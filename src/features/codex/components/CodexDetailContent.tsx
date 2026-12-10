@@ -269,6 +269,7 @@ export function CodexDetailContent({
   const [draftTokens, setDraftTokens] = useState({ content: 0, notes: 0 });
   const [isReloading, setIsReloading] = useState(false);
   const detailRef = useRef<HTMLDivElement>(null);
+  const detailCompositionStartsRef = useRef(0);
   const readComposition = useCompositionActivity(
     detailRef,
     isDetailCompositionTarget,
@@ -1097,6 +1098,9 @@ export function CodexDetailContent({
     };
     assertCurrent();
     const initialReadingDraft = readingDraftRef.current;
+    const editGeneration = reloadEditGenerationRef.current;
+    const initialComposition = readComposition();
+    const compositionStarts = detailCompositionStartsRef.current;
     let latest: Awaited<ReturnType<typeof getCodexEntry>>;
     try {
       latest = await getCodexEntry(projectId, entry.id);
@@ -1126,6 +1130,18 @@ export function CodexDetailContent({
     ) {
       throw new AlreadyNotifiedSaveError(
         `codex keep would discard a reading: ${entry.id}`,
+      );
+    }
+    const composition = readComposition();
+    if (
+      reloadEditGenerationRef.current !== editGeneration ||
+      initialComposition.isComposing ||
+      composition.isComposing ||
+      composition.generation !== initialComposition.generation ||
+      detailCompositionStartsRef.current !== compositionStarts
+    ) {
+      throw new AlreadyNotifiedSaveError(
+        `codex keep text changed: ${entry.id}`,
       );
     }
     loadedVersionRef.current = latest.version;
@@ -1249,6 +1265,7 @@ export function CodexDetailContent({
     markDirty,
     persistStructuralPatch,
     readChangedReadingDraft,
+    readComposition,
     readTrackingComposition,
     scheduleContentSave,
     scheduleNotesSave,
@@ -1688,7 +1705,13 @@ export function CodexDetailContent({
       data-testid="codex-detail-content"
       className="flex h-full flex-col"
       onChangeCapture={({ target }) => rememberReadingDraft(target)}
-      onCompositionStartCapture={({ target }) => rememberReadingDraft(target)}
+      onCompositionStartCapture={({ target }) => {
+        rememberReadingDraft(target);
+        // 確定を伴わない変換開始も、押下後なら同意に含まれない。
+        if (target instanceof Element && isDetailCompositionTarget(target)) {
+          detailCompositionStartsRef.current += 1;
+        }
+      }}
       onBlurCapture={({ target }) => finishReadingDraft(target)}
       onKeyDownCapture={({ target, key, nativeEvent }) => {
         if (!nativeEvent.isComposing && (key === "Enter" || key === "Escape")) {

@@ -1907,6 +1907,101 @@ describe("読み直しと版の組", () => {
   );
 });
 
+describe("保持中の文章入力", () => {
+  it.each([
+    "概要を追記",
+    "概要を元の値へ戻す",
+    "概要の変換開始のみ",
+    "応答前に概要の変換を取り消す",
+    "押下時の概要の変換を応答前に取り消す",
+    "変更なし",
+  ])(
+    "%s：同意した下書きだけを保持する",
+    async (mode) => {
+      const s = await setup(NARROW);
+      await s.detailReady("start.");
+      const base = useCodexStore.getState();
+      const external = { ...h.row, summary: "外の概要", version: 1 };
+      h.row = external;
+      act(() =>
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: { kind: "codex", id: s.id, phaseId: null },
+          sceneId: s.id,
+          domain: "codex",
+          opType: "entry.update",
+          entityId: s.id,
+        }),
+      );
+      const banner = s.view.getByTestId("external-edit-conflict");
+      const keep = s.view.getByTestId(
+        "external-edit-keep",
+      ) as HTMLButtonElement;
+      const summary = s.view.getByTestId(
+        "codex-detail-summary",
+      ) as HTMLTextAreaElement;
+      const initial = "テストの概要";
+      const added = "テストの概要に追記";
+      fireEvent.change(summary, { target: { value: initial } });
+      const toastError = vi.spyOn(toast, "error");
+
+      let release!: () => void;
+      const read = new Promise<void>((resolve) => (release = resolve));
+      const started = new Promise<void>((resolve) => {
+        h.holdEntryReadOnce = () => {
+          resolve();
+          return read;
+        };
+      });
+      const composingAtClick = mode === "押下時の概要の変換を応答前に取り消す";
+      if (composingAtClick) fireEvent.compositionStart(summary);
+      await userEvent.click(keep);
+      await started;
+      expect(keep.disabled).toBe(true);
+
+      if (mode === "概要を追記" || mode === "概要を元の値へ戻す") {
+        fireEvent.change(summary, { target: { value: added } });
+      }
+      if (mode === "概要を元の値へ戻す") {
+        fireEvent.change(summary, { target: { value: initial } });
+      }
+      const composingAtReply = mode === "概要の変換開始のみ";
+      const canceled = mode === "応答前に概要の変換を取り消す";
+      if (composingAtReply || canceled) fireEvent.compositionStart(summary);
+      if (composingAtClick || canceled) {
+        fireEvent.compositionEnd(summary, { data: "" });
+      }
+      await act(async () => release());
+
+      const expected = mode === "概要を追記" ? added : initial;
+      if (mode !== "変更なし") {
+        expect(s.view.queryByTestId("external-edit-conflict")).toBe(banner);
+        expect(keep.disabled).toBe(false);
+        expect(summary.value).toBe(expected);
+        expect(useCodexStore.getState().entries).toBe(base.entries);
+        expect(useCodexStore.getState().selectedEntry).toBe(base.selectedEntry);
+        expect(h.row).toBe(external);
+        expect(h.saves).toEqual([]);
+        expect(toastError).not.toHaveBeenCalled();
+        if (composingAtReply) fireEvent.compositionEnd(summary, { data: "" });
+        await userEvent.click(keep);
+      }
+
+      await waitFor(() =>
+        expect(s.view.queryByTestId("external-edit-conflict")).toBeNull(),
+      );
+      // IPC 模擬は baseVersion が現在の 1 と一致する書込みだけを通す。
+      await waitFor(
+        () =>
+          expect(h.row).toEqual({ ...external, summary: expected, version: 2 }),
+        SAVED,
+      );
+      expect(h.saves).toEqual([{ summary: expected, ok: true }]);
+      expect(toastError).not.toHaveBeenCalled();
+    },
+    T,
+  );
+});
+
 describe("保持中の追跡読み", () => {
   const conflictFor = (id: string) => ({
     documentKey: { kind: "codex", id, phaseId: null } as const,
