@@ -154,6 +154,139 @@ fn paragraph(content: Vec<Value>) -> Value {
     }
 }
 
+/// 呼び手がこの概要欄用に選んだ legacy summary lane の範囲。
+pub struct LegacySummarySpan<'a> {
+    /// 平文の UTF-16 での半開区間 [from, to)。改行も 1 と数える。
+    pub from: i64,
+    pub to: i64,
+    pub source: &'a str,
+    pub timestamp: &'a str,
+    pub chat_message_id: Option<&'a str>,
+    pub trace_id: Option<&'a str>,
+}
+
+pub enum LegacySummaryProjection<'a> {
+    /// NULL または既存文書。範囲を評価せず、保存値をそのまま返す。
+    Unchanged(Option<&'a str>),
+    Plain {
+        storage: String,
+        /// 元の範囲配列における不正な範囲の添字。
+        invalid_span_indices: Vec<usize>,
+        /// 元の範囲配列における、別の有効な非空範囲と重なる範囲の添字。
+        overlapping_span_indices: Vec<usize>,
+    },
+}
+
+/// 旧平文だけを文書へ写す。行の消費や記録は呼び手に委ねる。
+pub fn project_legacy_summary<'a>(
+    value: Option<&'a str>,
+    spans: &[LegacySummarySpan<'_>],
+) -> LegacySummaryProjection<'a> {
+    let Some(plain) = value.filter(|value| !is_summary_document(value)) else {
+        return LegacySummaryProjection::Unchanged(value);
+    };
+
+    let mut ranges = Vec::new();
+    let mut invalid_span_indices = Vec::new();
+    if !spans.is_empty() {
+        let mut boundaries = Vec::new();
+        for (byte, ch) in plain.char_indices() {
+            boundaries.push(Some(byte));
+            if ch.len_utf16() == 2 {
+                boundaries.push(None);
+            }
+        }
+        boundaries.push(Some(plain.len()));
+        let byte_at = |offset| {
+            boundaries
+                .get(usize::try_from(offset).ok()?)
+                .copied()
+                .flatten()
+        };
+        for (index, span) in spans.iter().enumerate() {
+            match (byte_at(span.from), byte_at(span.to)) {
+                (Some(from), Some(to)) if from < to => ranges.push((from, to, index)),
+                (Some(from), Some(to)) if from == to => {}
+                _ => invalid_span_indices.push(index),
+            }
+        }
+    }
+
+    ranges.sort_unstable();
+    let mut overlapping_span_indices = Vec::new();
+    let mut projected: Vec<(usize, usize, Value)> = Vec::new();
+    let mut furthest_end = 0;
+    for (i, &(from, to, index)) in ranges.iter().enumerate() {
+        // 先行範囲の最大終端と次の開始を見れば、重なる全範囲を除ける。
+        let overlaps = from < furthest_end || ranges.get(i + 1).is_some_and(|next| next.0 < to);
+        furthest_end = furthest_end.max(to);
+        if overlaps {
+            overlapping_span_indices.push(index);
+            continue;
+        }
+        let span = &spans[index];
+        let mark = authorship_mark(&json!({
+            "source": span.source,
+            "timestamp": span.timestamp,
+            "chatMessageId": span.chat_message_id,
+            "traceId": span.trace_id,
+        }));
+        if let Some((_, previous_end, previous_mark)) = projected.last_mut() {
+            if *previous_end == from && *previous_mark == mark {
+                *previous_end = to;
+                continue;
+            }
+        }
+        projected.push((from, to, mark));
+    }
+    overlapping_span_indices.sort_unstable();
+
+    let storage = if plain.is_empty() {
+        String::new()
+    } else if projected.is_empty() {
+        summary_doc_from_plain(plain)
+    } else {
+        doc_from_projected_spans(plain, &projected)
+    };
+    LegacySummaryProjection::Plain {
+        storage,
+        invalid_span_indices,
+        overlapping_span_indices,
+    }
+}
+
+fn doc_from_projected_spans(plain: &str, ranges: &[(usize, usize, Value)]) -> String {
+    let mut ranges = ranges.iter().peekable();
+    let mut line_start = 0;
+    let mut paragraphs = Vec::new();
+    for line in plain.split('\n') {
+        let line_end = line_start + line.len();
+        let mut cursor = line_start;
+        let mut content = Vec::new();
+        while let Some(&(from, to, ref mark)) = ranges.peek().copied().filter(|r| r.0 < line_end) {
+            let start = from.max(line_start);
+            let end = to.min(line_end);
+            if start < end {
+                if cursor < start {
+                    content.push(text_node(&plain[cursor..start], vec![]));
+                }
+                content.push(text_node(&plain[start..end], vec![mark.clone()]));
+                cursor = end;
+            }
+            if to > line_end {
+                break;
+            }
+            ranges.next();
+        }
+        if cursor < line_end {
+            content.push(text_node(&plain[cursor..line_end], vec![]));
+        }
+        paragraphs.push(paragraph(content));
+        line_start = line_end + 1;
+    }
+    json!({"type": "doc", "content": paragraphs}).to_string()
+}
+
 fn children(node: &Value) -> impl Iterator<Item = &Value> {
     node.get("content")
         .and_then(Value::as_array)
@@ -538,8 +671,9 @@ mod tests {
             legacy_span(0, 3, "ai"),
             legacy_span(9, 10, "human"),
             legacy_span(9, 9, "unknown"),
+            legacy_span(10, 11, "human"),
         ];
-        let (storage, invalid, overlaps) = project_plain("abcdefghij", &spans);
+        let (storage, invalid, overlaps) = project_plain("abcdefghijk", &spans);
         assert!(invalid.is_empty());
         assert_eq!(overlaps, [0, 1, 2, 3, 5]);
         let doc: Value = serde_json::from_str(&storage).unwrap();
@@ -548,7 +682,7 @@ mod tests {
             json!([
                 {"type":"text","text":"abcdefgh"},
                 {"type":"text","text":"i","marks":[expected_authorship("ai", Some("chat-1"), Some("trace-1"))]},
-                {"type":"text","text":"j","marks":[expected_authorship("human", Some("chat-1"), Some("trace-1"))]},
+                {"type":"text","text":"jk","marks":[expected_authorship("human", Some("chat-1"), Some("trace-1"))]},
             ])
         );
     }
