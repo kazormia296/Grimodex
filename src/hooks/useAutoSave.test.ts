@@ -354,54 +354,60 @@ describe("createAutoSave", () => {
     expect(saveFn).toHaveBeenCalledTimes(1);
   });
 
-  it("in-flight の通常保存が lease 中に拒否されたら permit 付きで一度だけ再試行する", async () => {
-    publishCurrentProjectId("project-autosave-race");
-    setCurrentWorkspaceIdentity({ path: "/workspace.gdx", openRevision: 1 });
+  it.each([false, true])(
+    "in-flight の通常保存が lease 中に拒否されたら permit 付きで一度だけ再試行する（退役 flush も待機: %s）",
+    async (retiring) => {
+      publishCurrentProjectId("project-autosave-race");
+      setCurrentWorkspaceIdentity({ path: "/workspace.gdx", openRevision: 1 });
 
-    let releaseFirst!: () => void;
-    const firstGate = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
-    });
-    const calls: Array<{ preexistingDraft?: boolean } | undefined> = [];
-    let firstError: unknown;
-    const saveFn = vi.fn(
-      async (options?: { preexistingDraft?: boolean }): Promise<void> => {
-        calls.push(options);
-        if (calls.length === 1) await firstGate;
-        try {
-          await runAfterTimelapseGenesis(
-            "project-autosave-race",
-            async () => {},
-            options,
-          );
-        } catch (error) {
-          if (calls.length === 1) firstError = error;
-          throw error;
-        }
-      },
-    );
-    const autoSave = createAutoSave(saveFn, 500);
-    const unregister = registerAutoSaveForQuiesce(autoSave);
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const calls: Array<{ preexistingDraft?: boolean } | undefined> = [];
+      let firstError: unknown;
+      const saveFn = vi.fn(
+        async (options?: { preexistingDraft?: boolean }): Promise<void> => {
+          calls.push(options);
+          if (calls.length === 1) await firstGate;
+          try {
+            await runAfterTimelapseGenesis(
+              "project-autosave-race",
+              async () => {},
+              options,
+            );
+          } catch (error) {
+            if (calls.length === 1) firstError = error;
+            throw error;
+          }
+        },
+      );
+      const autoSave = createAutoSave(saveFn, 500);
+      const unregister = registerAutoSaveForQuiesce(autoSave);
 
-    autoSave.schedule();
-    await vi.advanceTimersByTimeAsync(500);
-    expect(saveFn).toHaveBeenCalledOnce();
+      autoSave.schedule();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(saveFn).toHaveBeenCalledOnce();
 
-    const lease = acquireQuiescenceLease("workspace-open");
-    const flushing = flushAllAutoSaves({ preexistingDraft: true });
-    releaseFirst();
+      const lease = acquireQuiescenceLease("workspace-open");
+      const retirement = retiring
+        ? expect(autoSave.flush()).rejects.toThrow()
+        : undefined;
+      const flushing = flushAllAutoSaves({ preexistingDraft: true });
+      releaseFirst();
 
-    await flushing;
-    expect(firstError).toBeInstanceOf(TimelapseGenesisBarrierError);
-    expect(calls).toEqual([{ background: true }, { preexistingDraft: true }]);
+      await Promise.all([flushing, retirement]);
+      expect(firstError).toBeInstanceOf(TimelapseGenesisBarrierError);
+      expect(calls).toEqual([{ background: true }, { preexistingDraft: true }]);
 
-    lease.release();
-    expect(autoSave.schedule()).toBe(true);
-    await autoSave.flush();
-    expect(calls).toHaveLength(3);
-    expect(calls[2]).toBeUndefined();
-    unregister();
-  });
+      lease.release();
+      expect(autoSave.schedule()).toBe(true);
+      await autoSave.flush();
+      expect(calls).toHaveLength(3);
+      expect(calls[2]).toBeUndefined();
+      unregister();
+    },
+  );
 
   it("permit 付き再試行の失敗を伝播し、以後の通常保存へ permit を持ち越さない", async () => {
     publishCurrentProjectId("project-autosave-race-failure");

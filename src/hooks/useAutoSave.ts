@@ -471,7 +471,7 @@ export function createAutoSave(
    * unsaved, and let the author copy the text out.
    */
   let quarantineError: unknown = null;
-  let preexistingDraftPermit = false;
+  let permittedFlushes = 0;
   /** cancel() のたびに進む。実行中の保存が cancel をまたいだかを見分ける。 */
   let cancelEpoch = 0;
   /** 次に張る timer だけが使う間隔（延期の再試行）。使ったら null に戻す。 */
@@ -520,7 +520,7 @@ export function createAutoSave(
   ): Promise<"done" | "retry" | "defer"> {
     try {
       const options: AutoSaveSaveOptions = {
-        ...(preexistingDraftPermit ? { preexistingDraft: true } : {}),
+        ...(permittedFlushes > 0 ? { preexistingDraft: true } : {}),
         ...(label === "save" ? { background: true } : {}),
         ...(canSaveBeforeInlineAi ? { canSaveBeforeInlineAi } : {}),
       };
@@ -702,7 +702,7 @@ export function createAutoSave(
     pending = false;
     lastFailed = false;
     quarantineError = null;
-    preexistingDraftPermit = false;
+    permittedFlushes = 0;
     notifyAutoSaveUnsavedState();
   }
 
@@ -741,12 +741,9 @@ export function createAutoSave(
   async function flush(options?: AutoSaveFlushOptions) {
     flushing++;
     const singlePass = options?.editorStaysOpen === true;
-    if (options?.preexistingDraft === true) {
-      // A provider flush may arrive after a background drain has started. Keep
-      // the permit on the coalesced drain so any draft that was already queued
-      // before the lease remains admitted through its final save attempt.
-      preexistingDraftPermit = true;
-    }
+    // 同じ drain を待つ通常の退役 flush は、切替前 flush の許可を解除しない。
+    const permitEpoch = options?.preexistingDraft === true ? cancelEpoch : null;
+    if (permitEpoch !== null) permittedFlushes++;
     try {
       clearTimer();
       for (;;) {
@@ -790,8 +787,7 @@ export function createAutoSave(
         if (singlePass && !paused && quarantineError === null) return;
       }
     } finally {
-      // Do not let a lifecycle-only permit authorize a later ordinary save.
-      if (!inFlight) preexistingDraftPermit = false;
+      if (permitEpoch === cancelEpoch) permittedFlushes--;
       flushing--;
       notifyAutoSaveUnsavedState();
     }
