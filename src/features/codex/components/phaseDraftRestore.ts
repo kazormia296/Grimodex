@@ -5,7 +5,7 @@
  */
 import { useCallback, useEffect, useRef } from "react";
 import i18next from "i18next";
-import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { toast } from "sonner";
 import {
   holdDetachedDraft,
@@ -19,6 +19,7 @@ import {
   type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
 import { getPhase } from "../phaseApi";
+import { readPhaseSummary, samePhaseSummary } from "./phaseSummaryDocument";
 
 export type PhaseDraftField = "summary" | "content";
 
@@ -42,12 +43,6 @@ interface PhaseDraftRow {
   version?: number | null;
 }
 
-function phaseDraftValue(field: PhaseDraftField, phase?: PhaseDraftRow | null) {
-  return field === "summary"
-    ? summaryPlainOrNull(phase?.summaryOverride ?? null)
-    : (phase?.contentOverride ?? null);
-}
-
 /**
  * 打ち始めた時の土台。行が欄の持つ版より新しい（欄の裏で変わった）時は行の値を
  * 土台にせず、戻した後に必ず帯にする。
@@ -58,7 +53,9 @@ export function phaseDraftBase(
   loadedVersion: number | undefined,
 ): string | null | undefined {
   if (loadedVersion !== (phase.version ?? 0)) return undefined;
-  return phaseDraftValue(field, phase);
+  return field === "summary"
+    ? phase.summaryOverride
+    : (phase.contentOverride ?? null);
 }
 
 /** 版を取り直した下書きは、欄の値で比べる。 */
@@ -70,8 +67,22 @@ export async function assertPhaseStillBased(
 ): Promise<void> {
   if (!draft.verify) return;
   const latest = await getPhase(phaseId);
-  const stored = phaseDraftValue(field, latest);
-  if (latest && (stored === draft.base || stored === draft.value)) return;
+  const { base, value } = draft;
+  if (latest && field === "summary") {
+    const stored = latest.summaryOverride;
+    // 比較の生値一致でも、読めない文書は土台にしない。欄の入力は常に平文。
+    if (
+      base !== undefined &&
+      (base === null || readPhaseSummary(base) !== null) &&
+      (samePhaseSummary(stored, base) ||
+        samePhaseSummary(stored, summaryDocFromPlain(value)))
+    ) {
+      return;
+    }
+  } else if (latest) {
+    const stored = latest.contentOverride ?? null;
+    if (stored === base || stored === value) return;
+  }
   const message = `phase changed since the draft: ${phaseId}`;
   if (view.retired) {
     // 帯は出せないので、版の衝突と同じ文で知らせる（内部の文は画面に出さない）。
@@ -88,17 +99,18 @@ export async function assertPhaseStillBased(
   throw new AlreadyNotifiedSaveError(message);
 }
 
-/** 書けた下書きを外す。書く間に打ち足された下書きは、書けた値を土台にする。 */
+/** 書けた下書きを外す。書く間に打ち足された下書きには、次の土台を渡す。 */
 export function settlePhaseDraft(
   drafts: Map<string, PhaseDraft>,
   phaseId: string,
   written: PhaseDraft,
+  nextBase: PhaseDraft["base"],
 ): void {
   const current = drafts.get(phaseId);
   if (current === written) {
     drafts.delete(phaseId);
   } else if (current) {
-    current.base = written.value;
+    current.base = nextBase;
     current.verify = false;
   }
 }

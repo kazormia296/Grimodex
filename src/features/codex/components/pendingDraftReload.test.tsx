@@ -382,10 +382,12 @@ describe("段階の詳細欄の読み直し", () => {
       change(field, "二打");
       const raw = doc("一打");
       await act(async () => {
-        finishFirst(attachWrittenVersion(
-          { ...initialPhase, summaryOverride: raw, version },
-          written,
-        ));
+        finishFirst(
+          attachWrittenVersion(
+            { ...initialPhase, summaryOverride: raw, version },
+            written,
+          ),
+        );
       });
       await advance(1000);
       expect(screen.getByTestId(conflictTestId)).toBeVisible();

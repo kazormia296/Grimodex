@@ -16,7 +16,11 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
-import { writtenVersionOf } from "@/features/codex/writtenVersion";
+import {
+  returnedWrittenVersionOf,
+  writtenVersionOf,
+} from "@/features/codex/writtenVersion";
+import type { CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import { useCodexStore } from "../codexStore";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -94,6 +98,14 @@ interface DetailsTabProps {
   /** この tab が持つ Phase の未保存を、親が保存し切るための口。 */
   phaseBodyFlushes?: Set<() => Promise<void>>;
   onBodySaved?: () => void;
+}
+
+function phaseSummaryBaseAfterWrite(phaseId: string, row: CodexEntryPhase) {
+  // 読み直した行の版だけでは、この書込みが残した値か分からない。
+  const written = returnedWrittenVersionOf(row);
+  return row.id === phaseId && written !== undefined && row.version === written
+    ? row.summaryOverride
+    : undefined;
 }
 
 export function DetailsTab({
@@ -541,7 +553,7 @@ export function DetailsTab({
             entryId: entry.id,
             retired: phaseRetiredRef.current,
           });
-          await persistPhasePatch(
+          const updated = await persistPhasePatch(
             phaseId,
             snapshot.initialVersion,
             {
@@ -549,7 +561,12 @@ export function DetailsTab({
             },
             context,
           );
-          settlePhaseDraft(pendingPhaseSummariesRef.current, phaseId, snapshot);
+          settlePhaseDraft(
+            pendingPhaseSummariesRef.current,
+            phaseId,
+            snapshot,
+            phaseSummaryBaseAfterWrite(phaseId, updated),
+          );
           clearPhaseDirtyIfSettled(phaseId);
         }
       },
@@ -591,7 +608,12 @@ export function DetailsTab({
             },
             context,
           );
-          settlePhaseDraft(pendingPhaseContentsRef.current, phaseId, snapshot);
+          settlePhaseDraft(
+            pendingPhaseContentsRef.current,
+            phaseId,
+            snapshot,
+            snapshot.value,
+          );
           clearPhaseDirtyIfSettled(phaseId);
           onBodySaved?.();
         }
@@ -830,10 +852,17 @@ export function DetailsTab({
       phaseVersionsRef.current.set(phaseSessionId, latest.version ?? 0);
     }
     // 打って土台から変えた欄は、手元の版を残すと選んだので比べずに書く。
-    for (const drafts of [pendingPhaseSummariesRef, pendingPhaseContentsRef]) {
-      const draft = drafts.current.get(phaseSessionId);
+    for (const [field, drafts] of [
+      ["summary", pendingPhaseSummariesRef.current],
+      ["content", pendingPhaseContentsRef.current],
+    ] as const) {
+      const draft = drafts.get(phaseSessionId);
       if (!draft) continue;
-      if (draft.value === draft.base) drafts.current.delete(phaseSessionId);
+      const base =
+        field === "summary" && typeof draft.base === "string"
+          ? summaryPlain(draft.base)
+          : draft.base;
+      if (draft.value === base) drafts.delete(phaseSessionId);
       else draft.verify = false;
     }
     // ほかの欄は読み直した値を表示する。古い表示に打ち足すと、外の値が消える。
@@ -859,11 +888,18 @@ export function DetailsTab({
       // base の帯と同じ順：要約を書き切ってから、中央に版を取り直させる。
       const summaryDraft = pendingPhaseSummariesRef.current.get(phaseSessionId);
       if (summaryDraft) {
-        await persistPhasePatch(phaseSessionId, summaryDraft.initialVersion, {
-          summaryOverride: summaryDraft.value,
-        });
+        const updated = await persistPhasePatch(
+          phaseSessionId,
+          summaryDraft.initialVersion,
+          { summaryOverride: summaryDraft.value },
+        );
         const pending = pendingPhaseSummariesRef.current;
-        settlePhaseDraft(pending, phaseSessionId, summaryDraft);
+        settlePhaseDraft(
+          pending,
+          phaseSessionId,
+          summaryDraft,
+          phaseSummaryBaseAfterWrite(phaseSessionId, updated),
+        );
         if (pending.size === 0) cancelPhaseSummarySave();
         clearPhaseDirtyIfSettled(phaseSessionId);
       }
