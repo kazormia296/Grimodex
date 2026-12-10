@@ -22,7 +22,11 @@ import {
 } from "lucide-react";
 import { useRevisionStore } from "@/features/revision/revisionStore";
 import { createRevision, pruneRevisions } from "@/features/revision/api";
-import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
+import {
+  captureMutationAuthority,
+  captureWorkspaceWriteScope,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { toast } from "sonner";
@@ -957,9 +961,40 @@ export function SnippetDetailContent({
   });
 
   const handleKeepMine = useCallback(async () => {
-    const latest = await getSnippet(getCurrentProjectId(), snippet.id);
+    const authority = captureMutationAuthority(
+      snippet.projectId,
+      getCurrentProjectId,
+    );
+    const editGeneration = editGenerationRef.current;
+    const compositionAtStart = readComposition();
+    const assertCurrentTarget = () => {
+      if (
+        openDocumentRef.current !== documentKey ||
+        !isCurrentMutationAuthority(authority)
+      ) {
+        throw new AlreadyNotifiedSaveError("Snippet keep target changed");
+      }
+    };
+    assertCurrentTarget();
+    const latest = await getSnippet(authority.projectId, snippet.id).catch(
+      (error: unknown) => {
+        assertCurrentTarget();
+        throw error;
+      },
+    );
+    assertCurrentTarget();
     if (!latest) {
       throw new Error(`Snippet '${snippet.id}' no longer exists`);
+    }
+    // 値を元に戻した入力も、押下時の選択では保存しない。
+    const composition = readComposition();
+    if (
+      editGenerationRef.current !== editGeneration ||
+      compositionAtStart.isComposing ||
+      composition.isComposing ||
+      composition.generation !== compositionAtStart.generation
+    ) {
+      throw new AlreadyNotifiedSaveError("Snippet keep draft changed");
     }
     loadedVersionRef.current = latest.version;
     savedTitleRef.current = latest.title;
@@ -1000,10 +1035,12 @@ export function SnippetDetailContent({
     draftBase,
     editor,
     flushAutoSave,
+    readComposition,
     resumeAutoSave,
     scheduleAutoSave,
     snippet.title,
     snippet.id,
+    snippet.projectId,
   ]);
 
   /** 履歴とコピーに渡す本文。読めない間は editor の中身ではなく原文。 */

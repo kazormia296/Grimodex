@@ -13,7 +13,7 @@
  * hold への変更は web にも及ぶ）。IO 境界（native の IPC と DB 読み）だけが fake。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
@@ -33,6 +33,7 @@ const h = vi.hoisted(() => ({
   }[],
   /** 設定すると snippet_update の応答を待たせる。 */
   holdUpdate: null as null | { release: () => void; promise: Promise<void> },
+  nextSnippetRead: null as null | (() => Promise<void>),
   /** DB 上の行（getSnippet が返す）。 */
   row: null as null | Record<string, unknown>,
   seq: 0,
@@ -74,6 +75,7 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
 import { claimCenterBody } from "@/features/editor/centerBodyClaims";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { _resetTimelapseBodyWriteTailsForTests } from "@/features/timelapse/bodyWriteMode";
 import {
   _inspectOwnSaveCapturesForTests,
@@ -144,6 +146,9 @@ function installBridge() {
       if (cmd === "db_execute") {
         const sql = args?.sql ?? "";
         if (/from "snippets"/.test(sql) && h.row) {
+          const read = h.nextSnippetRead;
+          h.nextSnippetRead = null;
+          await read?.();
           return { ok: true, value: { rows: [dbRow(h.row)] } };
         }
         return { ok: true, value: { rows: [] } };
@@ -166,7 +171,14 @@ function installBridge() {
           baseVersion: args?.payload?.baseVersion,
         });
         if (h.holdUpdate) await h.holdUpdate.promise;
-        const version = Number(args?.payload?.baseVersion ?? 0) + 1;
+        const baseVersion = Number(args?.payload?.baseVersion ?? 0);
+        if (baseVersion !== h.row?.version) {
+          return {
+            ok: false,
+            error: `Snippet '${SNIPPET_ID}' version conflict: expected ${baseVersion} but database has ${h.row?.version}`,
+          };
+        }
+        const version = baseVersion + 1;
         h.row = { ...h.row, content, version };
         return {
           ok: true,
@@ -184,10 +196,7 @@ function installBridge() {
   };
 }
 
-async function mountDetail(): Promise<{
-  editor: TiptapEditor;
-  pm: HTMLElement;
-}> {
+async function mountDetail() {
   const view = render(
     <SnippetDetailContent
       snippet={SNIPPET}
@@ -213,13 +222,14 @@ async function mountDetail(): Promise<{
     },
     { timeout: 10_000 },
   );
-  return { editor: latestEditor(), pm };
+  return { editor: latestEditor(), pm, view };
 }
 
 beforeEach(() => {
   h.editors.length = 0;
   h.saves.length = 0;
   h.holdUpdate = null;
+  h.nextSnippetRead = null;
   h.seq = 0;
   h.row = { ...SNIPPET };
 
@@ -233,6 +243,7 @@ beforeEach(() => {
 afterEach(async () => {
   discardAllAutoSaves();
   cleanup();
+  useExternalWriteStore.getState().clear();
   await nextFrame();
   _resetTimelapseBodyWriteTailsForTests();
   _resetRecorderForTests();
@@ -300,6 +311,62 @@ describe("断片本文の autosave と editor focus（実 Chromium）", () => {
     await userEvent.keyboard("Z");
     expect(editor.state.doc.textContent).toBe("startABXYZ");
   }, 40_000);
+
+  it.each(["本文の入力", "本文の変換開始"])(
+    "保持の読取り待ちに%sがあれば旧い押下で本文を保存しない",
+    async (change) => {
+      installBridge();
+      const { editor, pm, view } = await mountDetail();
+      const external = { content: "<p>外の本文</p>", version: 1 };
+      h.row = { ...h.row, ...external };
+      editor.commands.focus("end");
+      await nextFrame();
+      await userEvent.keyboard("AB");
+      const keep = await view.findByTestId(
+        "external-edit-keep",
+        {},
+        { timeout: 8_000 },
+      );
+      expect(h.saves).toHaveLength(1);
+      const banner = view.getByTestId("external-edit-conflict");
+
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => (release = resolve));
+      const read = vi.fn(() => pending);
+      h.nextSnippetRead = read;
+      await act(async () => userEvent.click(keep));
+      await waitFor(() => expect(read).toHaveBeenCalledOnce());
+      expect(keep).toBeDisabled();
+
+      editor.commands.focus("end");
+      await nextFrame();
+      expect(document.activeElement).toBe(pm);
+      const typing = change === "本文の入力";
+      if (typing) await userEvent.keyboard("XY");
+      else
+        pm.dispatchEvent(
+          new CompositionEvent("compositionstart", { bubbles: true }),
+        );
+      const text = typing ? "startABXY" : "startAB";
+      expect(editor.state.doc.textContent).toBe(text);
+      await act(async () => release());
+      await waitFor(() =>
+        expect(
+          view.queryByTestId("external-edit-keep")?.hasAttribute("disabled"),
+        ).not.toBe(true),
+      );
+      expect(h.saves).toHaveLength(1);
+      expect(view.getByTestId("external-edit-conflict")).toBe(banner);
+      expect(editor.state.doc.textContent).toBe(text);
+      expect(isDirty()).toBe(true);
+      expect(h.row).toMatchObject(external);
+      if (!typing)
+        pm.dispatchEvent(
+          new CompositionEvent("compositionend", { bubbles: true }),
+        );
+    },
+    30_000,
+  );
 });
 
 describe("中央のタブが持つ断片の詳細欄（実 Chromium）", () => {
