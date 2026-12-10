@@ -1820,9 +1820,21 @@ describe("読み直しと版の組", () => {
     T,
   );
 
-  it(
-    "同じ Phase の帯の再読み込みだけに失敗しても下書きと帯が残り、押し直せる",
-    async () => {
+  it.each([
+    { next: "押し直せる", switchTabs: false, bodyConflict: false },
+    {
+      next: "別タブを往復しても要約が戻る",
+      switchTabs: true,
+      bodyConflict: false,
+    },
+    {
+      next: "別タブを往復しても競合した両欄が戻る",
+      switchTabs: true,
+      bodyConflict: true,
+    },
+  ])(
+    "同じ Phase の帯の再読み込みだけに失敗しても下書きと帯が残り、$next",
+    async ({ switchTabs, bodyConflict }) => {
       const s = await setup(NARROW, { phase: true });
       await s.detailReady("phase.");
       const key = {
@@ -1836,6 +1848,7 @@ describe("読み直しと版の組", () => {
       const toastError = vi.spyOn(toast, "error");
       const baseVersion = Number(h.phase!.version);
       peerWritesPhaseSummary("external");
+      if (bodyConflict) h.phase!.contentOverride = doc("peer.");
       const external = h.phase;
       await userEvent.type(phaseSummary(s), "draft");
       await waitFor(() => expect(banner()).toBeVisible(), SAVED);
@@ -1869,6 +1882,7 @@ describe("読み直しと版の組", () => {
         expect(toastError).not.toHaveBeenCalled();
       };
 
+      if (bodyConflict) await s.typeAtEnd(s.detail()!, "x");
       await reloadPhase(true);
       expect({
         summary: phaseSummary(s).value,
@@ -1878,6 +1892,18 @@ describe("読み直しと版の組", () => {
       expect(cached()).toBe(cachedBefore);
       expect(s.view.getByTestId("external-edit-reload")).toBe(button);
       expect(button).toBeEnabled();
+
+      if (switchTabs) {
+        await userEvent.click(s.view.getByTestId("detail-tab-tracking"));
+        await userEvent.click(s.view.getByTestId("detail-tab-details"));
+        await waitFor(() => expect(phaseSummary(s).value).toBe("draft"), SAVED);
+        if (bodyConflict) await s.detailReady("phase.x");
+        expect(isDirty()).toBe(true);
+        expect(banner()).toBeVisible();
+        expect(h.saves).toEqual([{ summary: "draft", baseVersion, ok: false }]);
+        expect(h.phase).toBe(external);
+        return;
+      }
 
       await reloadPhase(false);
       expect(phaseSummary(s).value).toBe("external");

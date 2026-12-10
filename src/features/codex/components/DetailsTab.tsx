@@ -772,6 +772,13 @@ export function DetailsTab({
             .getState()
             .conflicts.includes(clickedSaveConflict)
         ) {
+          // 帯で保存は止まったまま。欄を閉じても下書きを引き継げるよう未保存に戻す。
+          if (pendingPhaseSummariesRef.current.has(phaseSessionId)) {
+            schedulePhaseSummarySave();
+          }
+          if (pendingPhaseContentsRef.current.has(phaseSessionId)) {
+            schedulePhaseContentSave();
+          }
           return;
         }
 
@@ -845,6 +852,8 @@ export function DetailsTab({
     phaseSessionId,
     phaseSessionReloadNonce,
     refreshPhaseBinding,
+    schedulePhaseContentSave,
+    schedulePhaseSummarySave,
     t,
   ]);
 
