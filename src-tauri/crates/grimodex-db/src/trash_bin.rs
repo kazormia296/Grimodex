@@ -1064,6 +1064,9 @@ pub fn restore(
             &payload.project_id,
             &serde_json::to_value(&result)?,
         )?;
+        if trash_row.1 == "codex-entry" {
+            crate::codex_fts::flush_codex_fts_before_commit(&tx);
+        }
         tx.commit()?;
         Ok(result)
     })

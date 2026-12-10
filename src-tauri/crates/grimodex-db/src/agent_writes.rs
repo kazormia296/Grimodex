@@ -24,6 +24,7 @@ use crate::agent_event_write_probe::{
     event_snapshot_fingerprint, event_write_approval_fields, AgentEventWriteProbeField,
 };
 use crate::change_events::{append_change_events_in_tx, AppendChangeEvent};
+use crate::codex_fts::flush_codex_fts_before_commit;
 use crate::idempotency::{
     insert_idempotent_response, load_idempotent_response, IdempotencyRequest,
 };
@@ -4071,6 +4072,7 @@ fn agent_codex_create_internal(
 
         match result {
             Ok(res) => {
+                flush_codex_fts_before_commit(conn);
                 grimodex_core::commit_or_rollback(conn)?;
                 if renderer_context.is_some() {
                     attach_maintenance_transaction_id(conn, &payload.project_id, &res)
@@ -4384,6 +4386,7 @@ fn agent_codex_update_internal(
 
         match result {
             Ok(res) => {
+                flush_codex_fts_before_commit(conn);
                 grimodex_core::commit_or_rollback(conn)?;
                 if renderer_context.is_some() {
                     let mut value =
@@ -4643,6 +4646,7 @@ fn agent_codex_delete_internal(
 
         match result {
             Ok(res) => {
+                flush_codex_fts_before_commit(conn);
                 grimodex_core::commit_or_rollback(conn)?;
                 if renderer_context.is_some() {
                     attach_maintenance_transaction_id(conn, &payload.project_id, &res)
@@ -6571,6 +6575,7 @@ pub fn agent_undo_journal_impl(
         })();
         match result {
             Ok(response) => {
+                flush_codex_fts_before_commit(conn);
                 grimodex_core::commit_or_rollback(conn)?;
                 Ok(response)
             }

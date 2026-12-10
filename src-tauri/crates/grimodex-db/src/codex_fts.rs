@@ -37,6 +37,13 @@ pub fn flush_codex_fts_dirty(conn: &Connection) -> Result<usize> {
     })
 }
 
+/// Refresh derived text without failing the writer; a failed flush leaves dirty IDs for retry.
+pub(crate) fn flush_codex_fts_before_commit(conn: &Connection) {
+    if let Err(error) = flush_codex_fts_dirty(conn) {
+        tracing::warn!(%error, "failed to flush Codex FTS before commit");
+    }
+}
+
 pub fn rebuild_codex_fts(conn: &Connection) -> Result<()> {
     in_fts_transaction(conn, |conn| {
         conn.execute_batch("DELETE FROM codex_fts; DELETE FROM codex_fts_en;")?;
@@ -188,6 +195,34 @@ mod tests {
         }
         assert_equivalent(&conn);
         assert_eq!(flush_codex_fts_dirty(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn codex_fts_flush_failure_does_not_abort_writer() -> Result<()> {
+        let mut conn = fixture();
+        conn.execute_batch(
+            "INSERT INTO codex_entries(id, project_id, name) VALUES ('a', 'p', 'Old name');
+             CREATE TRIGGER reject_dirty_delete BEFORE DELETE ON codex_fts_dirty
+             BEGIN SELECT RAISE(ABORT, 'synthetic flush failure'); END;",
+        )?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE codex_entries SET name = 'New name' WHERE id = 'a'",
+            [],
+        )?;
+        flush_codex_fts_before_commit(&tx);
+        tx.commit()?;
+
+        // Failure after both FTS inserts must undo both inserts, not the base write.
+        assert!(rows(&conn, "codex_fts").is_empty());
+        assert!(rows(&conn, "codex_fts_en").is_empty());
+        assert!(codex_fts_pending(&conn)?);
+        conn.execute_batch("DROP TRIGGER reject_dirty_delete")?;
+        assert_eq!(flush_codex_fts_dirty(&conn)?, 1);
+        for table in ["codex_fts", "codex_fts_en"] {
+            assert_eq!(rows(&conn, table)[0][1], "New name");
+        }
+        Ok(())
     }
 
     #[test]

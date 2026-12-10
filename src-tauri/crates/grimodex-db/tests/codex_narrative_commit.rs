@@ -1,3 +1,5 @@
+#[path = "support/codex_fts.rs"]
+mod codex_fts;
 #[path = "../test-support/adapter.rs"]
 mod test_support;
 
@@ -2966,6 +2968,32 @@ fn apply_entry_commit(db: &Database, tag: &str, entry_id: &str) -> String {
     );
     assert_eq!(applied["status"], "applied");
     applied["commitId"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn nex_codex_apply_undo_redo_flush_both_indexes() -> anyhow::Result<()> {
+    let db = migrated_db();
+    db.with_conn(|conn| {
+        conn.execute("UPDATE projects SET language='en' WHERE id='project-1'", [])?;
+        Ok(())
+    })?;
+    let commit = apply_entry_commit(&db, "fts-nex-needle", "fts-nex-entry");
+    codex_fts::assert_writer_fts(&db, "NEX Apply", None)?;
+
+    for (boundary, status, removed) in [
+        ("NEX Undo", "undone", Some("fts-nex-needle")),
+        ("NEX Redo", "redone", None),
+    ] {
+        let payload = commit_replay_payload(&commit, boundary);
+        let receipt = if status == "undone" {
+            narrative_extraction::narrative_extraction_undo_commit(&db, payload)?
+        } else {
+            narrative_extraction::narrative_extraction_redo_commit(&db, payload)?
+        };
+        assert_eq!(receipt["status"], status);
+        codex_fts::assert_writer_fts(&db, boundary, removed)?;
+    }
+    Ok(())
 }
 
 #[test]

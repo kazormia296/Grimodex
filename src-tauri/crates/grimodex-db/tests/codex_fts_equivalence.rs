@@ -2,17 +2,12 @@ use std::path::Path;
 
 use grimodex_db::codex_fts::{codex_fts_pending, flush_codex_fts_dirty, rebuild_codex_fts};
 use grimodex_db::Database;
-use rusqlite::Connection;
+#[path = "support/codex_fts.rs"]
+mod fts;
+#[path = "support/codex_fts_main_writers.rs"]
+mod main_writers;
 
-const INDEXES: [&str; 2] = ["codex_fts", "codex_fts_en"];
-
-fn rows(conn: &Connection, table: &str) -> rusqlite::Result<Vec<[String; 6]>> {
-    conn.prepare(&format!(
-        "SELECT entry_id, name, aliases, summary, tags_cache, content FROM {table} ORDER BY entry_id, rowid"
-    ))?
-    .query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?]))?
-    .collect()
-}
+use fts::{rows, INDEXES};
 
 #[test]
 fn codex_fts_incremental_matches_rebuild_across_writes() -> anyhow::Result<()> {
