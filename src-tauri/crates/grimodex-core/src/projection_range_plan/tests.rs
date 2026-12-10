@@ -116,10 +116,6 @@ fn unknown_binding_or_incompatible_attributes_do_not_clear_a_competing_row() {
         basis: BASIS,
         runs: &[("abcd", Writable)],
     };
-    let unbound = Row {
-        basis: None,
-        ..row(1, 2)
-    };
     let bad_attrs = Row {
         attributes_compatible: false,
         ..row(2, 3)
@@ -127,13 +123,111 @@ fn unknown_binding_or_incompatible_attributes_do_not_clear_a_competing_row() {
     expect_plan(
         Some(&doc),
         &[
-            (unbound, UnconfirmedBasis),
-            (row(0, 2), Overlap),
+            (row(0, 2), New),
             (bad_attrs, Outcome::IncompatibleAttributes),
             (row(2, 3), Overlap),
             (row(3, 4), New),
         ],
     );
+    for basis in [
+        None,
+        Some(Basis {
+            field: " ",
+            ..BASIS
+        }),
+        Some(Basis {
+            version: "",
+            ..BASIS
+        }),
+        Some(Basis {
+            coordinates: "",
+            ..BASIS
+        }),
+    ] {
+        expect_plan(
+            Some(&doc),
+            &[
+                (Row { basis, ..row(1, 2) }, UnconfirmedBasis),
+                (row(0, 2), UnconfirmedBasis),
+                (bad_attrs, Outcome::IncompatibleAttributes),
+                (row(2, 3), Overlap), // 同じ座標で確認できた重複は残す
+                (row(3, 4), UnconfirmedBasis),
+                (row(2, 2), Empty),
+                (row(5, 6), InvalidRange),
+            ],
+        );
+    }
+}
+
+#[test]
+fn rows_after_a_beat_cannot_be_compared_across_coordinate_systems() {
+    let counting = Document {
+        basis: BASIS,
+        runs: &[("b", Excluded), ("x", Writable)],
+    };
+    let skipping = Document {
+        basis: Basis {
+            coordinates: "skip-beats-utf16",
+            ..BASIS
+        },
+        runs: &[("x", Writable)],
+    };
+    let counted = row(1, 2);
+    let skipped = Row {
+        basis: Some(skipping.basis),
+        ..row(0, 1)
+    };
+    for (doc, target, other) in [(&counting, counted, skipped), (&skipping, skipped, counted)] {
+        expect_plan(
+            Some(doc),
+            &[(target, UnconfirmedBasis), (other, UnconfirmedBasis)],
+        );
+        expect_plan(
+            Some(doc),
+            &[
+                (target, New),
+                (
+                    Row {
+                        to: other.from,
+                        ..other
+                    },
+                    UnconfirmedBasis,
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+fn identical_offsets_from_another_stored_field_or_version_do_not_compete() {
+    let doc = Document {
+        basis: BASIS,
+        runs: &[("x", Writable)],
+    };
+    for basis in [
+        Basis {
+            field: "p1/entry1/phase2/body",
+            ..BASIS
+        },
+        Basis {
+            version: "v2",
+            ..BASIS
+        },
+    ] {
+        expect_plan(
+            Some(&doc),
+            &[
+                (row(0, 1), New),
+                (
+                    Row {
+                        basis: Some(basis),
+                        ..row(0, 1)
+                    },
+                    UnconfirmedBasis,
+                ),
+            ],
+        );
+    }
 }
 
 #[test]

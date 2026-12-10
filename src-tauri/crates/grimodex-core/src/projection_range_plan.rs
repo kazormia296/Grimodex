@@ -11,6 +11,13 @@ pub(crate) struct Basis<'a> {
     pub(crate) coordinates: &'a str,
 }
 
+impl Basis<'_> {
+    fn is_other_stored_value(self, target: Self) -> bool {
+        (!self.field.trim().is_empty() && self.field != target.field)
+            || (!self.version.trim().is_empty() && self.version != target.version)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Coverage {
     Writable,
@@ -58,6 +65,7 @@ struct Prefix {
 fn boundaries(doc: &Document<'_>, rows: &[Row<'_>]) -> BTreeMap<i64, Option<Prefix>> {
     let mut points: BTreeMap<_, _> = rows
         .iter()
+        .filter(|r| r.basis == Some(doc.basis))
         .flat_map(|r| [(r.from, None), (r.to, None)])
         .collect();
     let mut chars = doc
@@ -84,19 +92,25 @@ fn boundaries(doc: &Document<'_>, rows: &[Row<'_>]) -> BTreeMap<i64, Option<Pref
     points
 }
 
-fn overlaps(rows: &[Row<'_>]) -> Vec<bool> {
-    // 不正・未確定の行も競合の相手から消さない。逆順は競合検出だけに両端の間を使う。
-    let mut ranges: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.from != r.to)
-        .map(|(i, r)| (r.from.min(r.to), r.from.max(r.to), i))
-        .collect();
+fn conflicts(target: Basis<'_>, rows: &[Row<'_>]) -> Vec<Option<Outcome>> {
+    let mut ranges = Vec::new();
+    let mut unmapped = false;
+    for (i, r) in rows.iter().enumerate().filter(|(_, r)| r.from != r.to) {
+        match r.basis {
+            // 不正行も同じ座標なら競合し得る。逆順は競合検出だけに両端の間を使う。
+            Some(b) if b == target => ranges.push((r.from.min(r.to), r.from.max(r.to), i)),
+            Some(b) if b.is_other_stored_value(target) => (),
+            // 座標間の対応表はない。対象値の行かもしれなければ、端点で競合を否定しない。
+            _ => unmapped = true,
+        }
+    }
     ranges.sort_unstable();
-    let mut conflicts = vec![false; rows.len()];
+    let mut conflicts = vec![unmapped.then_some(Outcome::UnconfirmedBasis); rows.len()];
     let mut furthest = i64::MIN;
     for (n, &(start, end, i)) in ranges.iter().enumerate() {
-        conflicts[i] = start < furthest || ranges.get(n + 1).is_some_and(|next| next.0 < end);
+        if start < furthest || ranges.get(n + 1).is_some_and(|next| next.0 < end) {
+            conflicts[i] = Some(Outcome::Overlap);
+        }
         furthest = furthest.max(end);
     }
     conflicts
@@ -115,7 +129,7 @@ pub(crate) fn plan(document: Option<&Document<'_>>, rows: &[Row<'_>]) -> Vec<Out
     }
     let points = boundaries(doc, rows);
     rows.iter()
-        .zip(overlaps(rows))
+        .zip(conflicts(doc.basis, rows))
         .map(|(row, conflict)| {
             if row.basis != Some(doc.basis) {
                 return Outcome::UnconfirmedBasis;
@@ -129,8 +143,8 @@ pub(crate) fn plan(document: Option<&Document<'_>>, rows: &[Row<'_>]) -> Vec<Out
                 Outcome::Empty
             } else if !row.attributes_compatible {
                 Outcome::IncompatibleAttributes
-            } else if conflict {
-                Outcome::Overlap
+            } else if let Some(reason) = conflict {
+                reason
             } else if end.excluded != start.excluded {
                 Outcome::Excluded
             } else if end.marked == start.marked {
