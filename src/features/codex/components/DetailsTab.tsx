@@ -53,6 +53,7 @@ import {
   externalDocumentStateKey,
   useExternalWriteStore,
   isDraftConflict,
+  type ExternalEditConflict,
 } from "@/features/concurrency/externalWriteStore";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { useCompositionActivity } from "@/hooks/useCompositionActivity";
@@ -229,6 +230,9 @@ export function DetailsTab({
   const pendingPhaseContentsRef = useRef(new Map<string, PhaseDraft>());
   const phaseRetiredRef = useRef(false);
   const phaseReloadingRef = useRef(0);
+  const phaseSaveConflictsRef = useRef(
+    new WeakMap<ExternalEditConflict, number | null>(),
+  );
   const activePhaseId = isActivePhaseContentMode
     ? (activePhase?.id ?? null)
     : null;
@@ -429,13 +433,15 @@ export function DetailsTab({
               ) {
                 return;
               }
-              useExternalWriteStore.getState().pushConflict({
+              const conflict: ExternalEditConflict = {
                 documentKey: detailDraftKey(documentKeyForPhase(phaseId)),
                 sceneId: entry.id,
                 domain: "codex",
                 opType: "codex.update",
                 entityId: entry.id,
-              });
+              };
+              phaseSaveConflictsRef.current.set(conflict, null);
+              useExternalWriteStore.getState().pushConflict(conflict);
             },
           });
           if (!updated) {
@@ -675,7 +681,7 @@ export function DetailsTab({
   const refreshPhaseBinding = useCallback(
     async (phaseId: string, allowMissing = false) => {
       await (phaseWriteTailsRef.current.get(phaseId) ?? Promise.resolve());
-      await loadPhasesForEntry(entry.id);
+      const readFailed = (await loadPhasesForEntry(entry.id)) === false;
 
       const phaseState = usePhaseStore.getState();
       const latest = phaseState.phasesByEntry[entry.id]?.find(
@@ -683,7 +689,7 @@ export function DetailsTab({
       );
       if (!latest) {
         if (allowMissing) {
-          return { latest: null, editState: null };
+          return { latest: null, editState: null, readFailed };
         }
         throw new Error(`Phase '${phaseId}' no longer exists`);
       }
@@ -698,6 +704,7 @@ export function DetailsTab({
         : null;
       return {
         latest,
+        readFailed,
         editState: resolution
           ? resolvePhaseEditState(resolution, {
               summary: entry.summary ?? null,
@@ -726,6 +733,20 @@ export function DetailsTab({
     seen.nonce = phaseSessionReloadNonce;
     seen.draftNonce = draft.reloadNonce;
 
+    const clickedSaveConflict =
+      !shared && activePhaseId === phaseSessionId
+        ? useExternalWriteStore
+            .getState()
+            .conflicts.find(
+              (conflict) =>
+                phaseSaveConflictsRef.current.get(conflict) ===
+                  draft.reloadNonce &&
+                conflict.documentKey?.kind === "codex" &&
+                conflict.documentKey.id === entry.id &&
+                conflict.documentKey.phaseId === phaseSessionId,
+            )
+        : undefined;
+
     let cancelled = false;
     phaseReloadingRef.current += 1;
     const isExplicitReload =
@@ -738,11 +759,21 @@ export function DetailsTab({
       pendingPhaseContentsRef.current.get(phaseSessionId)?.value;
     void (async () => {
       try {
-        const { latest, editState } = await refreshPhaseBinding(
+        const { latest, editState, readFailed } = await refreshPhaseBinding(
           phaseSessionId,
           true,
         );
         if (cancelled) return;
+        if (
+          readFailed &&
+          clickedSaveConflict &&
+          shownPhaseIdRef.current === phaseSessionId &&
+          useExternalWriteStore
+            .getState()
+            .conflicts.includes(clickedSaveConflict)
+        ) {
+          return;
+        }
 
         // 読む間に打った文は捨てない。利用者が選んでいない読み直しでは、
         // 保存待ちの文も捨てない。帯に回る時は版を取り込まない。
@@ -896,9 +927,19 @@ export function DetailsTab({
     if (hasOthers(pendingPhaseContentsRef.current)) {
       schedulePhaseContentSave();
     }
+    if (
+      entryPhaseConflict &&
+      phaseSaveConflictsRef.current.has(entryPhaseConflict)
+    ) {
+      // 帯がこの押下の後に発行する nonce。自動の読み直しには引き継がない。
+      const key = externalDocumentStateKey(entryPhaseConflict.documentKey!);
+      const nonce = useExternalWriteStore.getState().reloadNonce[key] ?? 0;
+      phaseSaveConflictsRef.current.set(entryPhaseConflict, nonce + 1);
+    }
   }, [
     cancelPhaseContentSave,
     cancelPhaseSummarySave,
+    entryPhaseConflict,
     phaseSessionId,
     schedulePhaseContentSave,
     schedulePhaseSummarySave,

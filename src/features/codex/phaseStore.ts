@@ -43,7 +43,7 @@ export interface PhaseState {
   cachedNodes: TreeNodeData[];
 
   resetForProject(): void;
-  loadPhasesForEntry(entryId: string): Promise<void>;
+  loadPhasesForEntry(entryId: string): Promise<false | void>;
   createPhase(data: {
     entryId: string;
     label: string;
@@ -330,13 +330,12 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       allOverrides = await phaseApi.listDetailOverridesByPhaseIds(phaseIds);
       if (restartIfSuperseded()) return;
     } catch {
-      return; // DB未接続時などは無視
+      return false; // DB未接続時などは控えを維持
     }
 
     const overridesByPhase: Record<string, CodexPhaseDetailOverride[]> = {};
     for (const ov of allOverrides) {
-      if (!overridesByPhase[ov.phaseId]) overridesByPhase[ov.phaseId] = [];
-      overridesByPhase[ov.phaseId].push(ov);
+      (overridesByPhase[ov.phaseId] ??= []).push(ov);
     }
 
     if (restartIfSuperseded()) return;

@@ -19,7 +19,12 @@ const h = vi.hoisted(() => ({
   /** Phase の試験だけが持つ Phase の行。 */
   phase: null as null | Record<string, unknown>,
   /** codex_update の記録。 */
-  saves: [] as { content?: string; summary?: string; ok: boolean }[],
+  saves: [] as {
+    content?: string;
+    summary?: string;
+    baseVersion?: number;
+    ok: boolean;
+  }[],
   /** true の間は本文の保存を失敗させる。 */
   failContent: false,
   /** true の間は項目の読込みを失敗させる。 */
@@ -30,7 +35,7 @@ const h = vi.hoisted(() => ({
   /** 設定すると要約とメモの保存の応答を待たせる。 */
   holdText: null as null | Promise<void>,
   /** 次の Phase の行の読込み 1 回だけを待たせる（行は要求の時点のもの）。 */
-  holdPhaseReadOnce: null as null | Promise<void>,
+  holdPhaseReadOnce: null as null | (() => Promise<void>),
   /** 設定すると、項目の読込みはこの古い行を返す。 */
   oldRead: null as null | Record<string, unknown>,
   /** 設定すると Phase の行の読込みの応答を待たせる。 */
@@ -152,7 +157,7 @@ function installBridge() {
         if (/from "codex_entry_phases"/.test(sql)) {
           const once = h.holdPhaseReadOnce;
           h.holdPhaseReadOnce = null;
-          if (once) await once;
+          if (once) await once();
           if (h.holdPhaseRead) await h.holdPhaseRead;
         }
         if (/from "codex_entry_phases"/.test(sql) && phaseAtRequest) {
@@ -187,6 +192,7 @@ function installBridge() {
           ...(summaryOverride !== undefined
             ? { summary: summaryOverride }
             : {}),
+          baseVersion,
           ok,
         });
         if (!ok) return { ok: false, error: "version conflict" };
@@ -1593,7 +1599,8 @@ describe("読み直しと版の組", () => {
         phase ? textOf(h.phase!.contentOverride) : dbText();
       await s.centralReady(initial);
       let release!: () => void;
-      h.holdPhaseReadOnce = new Promise<void>((resolve) => (release = resolve));
+      const pendingRead = new Promise<void>((resolve) => (release = resolve));
+      h.holdPhaseReadOnce = () => pendingRead;
       s.resize(NARROW);
       await sleep(400);
       // 読み直しの応答待ちに、タブを開いて打つ。
@@ -1809,6 +1816,85 @@ describe("読み直しと版の組", () => {
         SAVED,
       );
       expect(h.phase!.summaryOverride).toBe("peer");
+    },
+    T,
+  );
+
+  it(
+    "同じ Phase の帯の再読み込みだけに失敗しても下書きと帯が残り、押し直せる",
+    async () => {
+      const s = await setup(NARROW, { phase: true });
+      await s.detailReady("phase.");
+      const key = {
+        kind: "codex",
+        id: s.id,
+        phaseId: h.phase!.id as string,
+      } as const;
+      const isDirty = () =>
+        useEditorSessionStore.getState().isDocumentDirty(key);
+      const banner = () => s.view.queryByTestId("external-edit-conflict");
+      const toastError = vi.spyOn(toast, "error");
+      const baseVersion = Number(h.phase!.version);
+      peerWritesPhaseSummary("external");
+      const external = h.phase;
+      await userEvent.type(phaseSummary(s), "draft");
+      await waitFor(() => expect(banner()).toBeVisible(), SAVED);
+      expect(h.saves).toEqual([{ summary: "draft", baseVersion, ok: false }]);
+      expect(isDirty()).toBe(true);
+      const sameBanner = banner();
+      const button = s.view.getByTestId("external-edit-reload");
+      const cached = () => usePhaseStore.getState().phasesByEntry[s.id];
+      const cachedBefore = cached();
+      toastError.mockClear();
+
+      const reloadPhase = async (fail: boolean) => {
+        let started!: () => void;
+        let release!: () => void;
+        const reading = new Promise<void>((resolve) => (started = resolve));
+        const pending = new Promise<void>((resolve) => (release = resolve));
+        h.holdPhaseReadOnce = () => {
+          started();
+          return pending;
+        };
+        await act(async () => userEvent.click(button));
+        await reading;
+        expect(phaseSummary(s).value).toBe("draft");
+        await act(async () => {
+          h.failPhaseRead = fail;
+          release();
+        });
+        h.failPhaseRead = false;
+        expect(h.saves).toHaveLength(1);
+        expect(h.phase).toBe(external);
+        expect(toastError).not.toHaveBeenCalled();
+      };
+
+      await reloadPhase(true);
+      expect({
+        summary: phaseSummary(s).value,
+        dirty: isDirty(),
+        sameBanner: banner() === sameBanner,
+      }).toEqual({ summary: "draft", dirty: true, sameBanner: true });
+      expect(cached()).toBe(cachedBefore);
+      expect(s.view.getByTestId("external-edit-reload")).toBe(button);
+      expect(button).toBeEnabled();
+
+      await reloadPhase(false);
+      expect(phaseSummary(s).value).toBe("external");
+      expect(isDirty()).toBe(false);
+      expect(banner()).toBeNull();
+
+      await userEvent.type(phaseSummary(s), "{End}x");
+      await waitFor(
+        () => expect(h.phase!.summaryOverride).toBe("externalx"),
+        SAVED,
+      );
+      expect(h.saves).toHaveLength(2);
+      expect(h.saves[1]).toEqual({
+        summary: "externalx",
+        baseVersion: external!.version,
+        ok: true,
+      });
     },
     T,
   );

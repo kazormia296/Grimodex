@@ -24,7 +24,7 @@ export interface CodexDocumentLoadServices {
       }
     | undefined
   >;
-  loadPhasesForEntry: (id: string) => Promise<void>;
+  loadPhasesForEntry: (id: string) => Promise<false | void>;
   getPhasesForEntry: (
     id: string,
   ) => ReturnType<typeof usePhaseStore.getState>["phasesByEntry"][string];
