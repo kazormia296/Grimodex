@@ -19,6 +19,7 @@ import { userEvent } from "vitest/browser";
 import type { Editor as TiptapEditor, JSONContent } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
+import { toast } from "sonner";
 
 const PROJECT_ID = "project-1";
 const ID_A = "entry-a";
@@ -148,7 +149,10 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { debugLog } from "@/lib/debugLog";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
+import { _resetRetainedEditorRecoveryDraftsForTests } from "./editorSaveRegistry";
 import { _resetTimelapseBodyWriteTailsForTests } from "@/features/timelapse/bodyWriteMode";
 import { _resetRecorderForTests } from "@/features/timelapse/recorder";
 
@@ -229,7 +233,9 @@ function dbRow(source: Record<string, unknown>): Record<string, unknown> {
   return row;
 }
 
-function installBridge() {
+function installBridge(
+  rejectEventUpdate?: (base: number | undefined) => Promise<string>,
+) {
   (window as unknown as { grimodex: unknown }).grimodex = {
     shell: "electron",
     invoke: async (
@@ -265,6 +271,12 @@ function installBridge() {
         const content =
           (cmd === "snippet_update" ? payload.content : payload.detail) ?? "";
         h.writes.push({ command: cmd, id, content });
+        if (cmd === "event_update" && rejectEventUpdate) {
+          return {
+            ok: false,
+            error: await rejectEventUpdate(payload.baseVersion),
+          };
+        }
         const row = h.rows[id];
         const version = Number(payload.baseVersion ?? 0) + 1;
         if (row) h.rows[id] = { ...row, content, version };
@@ -475,6 +487,7 @@ afterEach(async () => {
   cleanup();
   await nextFrame();
   _resetDocumentSaveCoordinatorForTests();
+  _resetRetainedEditorRecoveryDraftsForTests();
   _resetTimelapseBodyWriteTailsForTests();
   _resetRecorderForTests();
   useExternalWriteStore.getState().clear();
@@ -675,6 +688,120 @@ describe.each<[string, Kind]>([
     await settle();
     expect(h.writes).toEqual([]);
   }, 40_000);
+});
+
+describe("中央の出来事の通知重複（実 Chromium）", () => {
+  it.each([
+    { name: "版違いは帯だけ", showsBanner: true },
+    { name: "通信失敗はトースト", offline: true },
+    { name: "Undo 応答待ちの版違いはトースト", duringUndo: true },
+  ])(
+    "$name",
+    async ({ showsBanner, offline, duringUndo }) => {
+      const key = { kind: "chronicle-event", id: ID_A } as const;
+      const view = await open("chronicle_event", {
+        [ID_A]: readable("chronicle_event", TEXT_A),
+      });
+      const editor = latestEditor();
+      const reason = offline
+        ? "IPC_BACKEND_UNAVAILABLE: connection failed"
+        : `event '${ID_A}' version conflict: expected 3, found 4`;
+      let refuse!: (error: string) => void;
+      const response = new Promise<string>((resolve) => {
+        refuse = resolve;
+      });
+      const rejectWrite = vi.fn((_base: number | undefined) => response);
+      installBridge(rejectWrite);
+      const toastError = vi.spyOn(toast, "error");
+      const saveError = vi.spyOn(debugLog, "error");
+      let finishUndo = () => {};
+      let undo: Promise<void> | undefined;
+      try {
+        const banner = () => view.queryByTestId("external-edit-conflict");
+        const outside = {
+          ...h.rows[ID_A]!,
+          content: readable("chronicle_event", "外の本文"),
+          version: 4,
+        };
+        await userEvent.click(proseMirror(view));
+        await userEvent.keyboard(`{End}${TYPED}`);
+        h.rows[ID_A] = outside;
+        await waitFor(
+          () => expect(rejectWrite).toHaveBeenCalledExactlyOnceWith(3),
+          {
+            timeout: 8_000,
+          },
+        );
+        expect(useGlobalHistoryStore.getState().isReplaying).toBe(false);
+        expect(banner()).toBeNull();
+        if (duringUndo) {
+          useGlobalHistoryStore.getState().push({
+            kind: "chronicle",
+            label: "テストの Undo",
+            undo: () =>
+              new Promise<void>((resolve) => {
+                finishUndo = resolve;
+              }),
+            redo: async () => {},
+          });
+          undo = useGlobalHistoryStore.getState().undo();
+          expect(useGlobalHistoryStore.getState().isReplaying).toBe(true);
+        }
+
+        // IPC を返しただけでなく、AutoSave がこの拒否を失敗と記録するまで待つ。
+        refuse(reason);
+        await waitFor(() =>
+          expect(saveError).toHaveBeenCalledWith(
+            "AutoSave",
+            "save failed",
+            expect.stringContaining(reason),
+          ),
+        );
+        if (showsBanner) {
+          expectVisible(await view.findByTestId("external-edit-conflict"));
+          expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+            {
+              documentKey: key,
+              domain: "event",
+              opType: "event.update",
+              entityId: ID_A,
+            },
+          ]);
+        } else {
+          expect(banner()).toBeNull();
+          expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+        }
+        expect(editor.getText()).toBe(TEXT_A + TYPED);
+        expect(useEditorSessionStore.getState().isDocumentDirty(key)).toBe(
+          true,
+        );
+        expect(h.commands).toEqual(["event_update"]);
+        expect(h.writes).toEqual([
+          {
+            command: "event_update",
+            id: ID_A,
+            content: expect.stringContaining(TEXT_A + TYPED),
+          },
+        ]);
+        expect(h.rows).toEqual({ [ID_A]: outside });
+        const failedToast = i18next.t("autoSave.failed", { reason });
+        expect(failedToast).not.toBe("autoSave.failed");
+        expect(toastError.mock.calls).toEqual(
+          showsBanner ? [] : [[failedToast]],
+        );
+      } finally {
+        refuse(reason);
+        finishUndo();
+        if (undo) {
+          await undo;
+          useGlobalHistoryStore.getState().clear();
+        }
+        toastError.mockRestore();
+        saveError.mockRestore();
+      }
+    },
+    35_000,
+  );
 });
 
 describe("中央の断片の題名の入力欄（実 Chromium）", () => {

@@ -261,13 +261,14 @@ export function useEditorPaneSave({
         debugLog.warn("EditorPane", "saveFn skipped: document is not loaded");
         return { persisted: false, committed: false };
       }
-      const heldKey = documentKeyFromBinding(snapshot.binding);
+      const { binding: base } = snapshot;
+      const heldKey = documentKeyFromBinding(base);
       const codexBody = heldKey.kind === "codex" && heldKey.phaseId === null;
       const snippetOrEvent =
         heldKey.kind === "snippet" || heldKey.kind === "chronicle-event";
       const heldStateKey = externalDocumentStateKey(heldKey);
       if (
-        snapshot.binding.restoredFrom &&
+        base.restoredFrom &&
         hasExternalEditConflictForStateKey(heldStateKey)
       ) {
         throw new AlreadyNotifiedSaveError(
@@ -321,9 +322,9 @@ export function useEditorPaneSave({
         splitLineage.noteSaveResult(true);
       } catch (error) {
         splitLineage.noteSaveResult(false);
-        const conflict = centralSaveConflict(snapshot.binding, error);
+        const conflict = centralSaveConflict(base, error);
         if (
-          snapshot.binding.restoredFrom &&
+          base.restoredFrom &&
           (heldKey.kind === "codex" || heldKey.kind === "tree") &&
           (isVersionConflictError(error) ||
             (heldKey.kind === "tree" &&
@@ -340,10 +341,10 @@ export function useEditorPaneSave({
           !useGlobalHistoryStore.getState().isReplaying &&
           isCurrentWorkspaceIdentity(workspaceAtStart) &&
           discardCountRef.current === discardCountAtIssue &&
-          mutationGate.captureSave()?.binding === snapshot.binding &&
+          mutationGate.captureSave()?.binding === base &&
           registeredEditorInstances(heldKey.id).has(editorInstanceIdRef.current)
         ) {
-          if (snapshot.binding.restoredFrom && snippetOrEvent) {
+          if (base.restoredFrom && snippetOrEvent) {
             notifySameRendererDocumentWrite(heldKey, conflict);
           } else {
             useExternalWriteStore.getState().pushConflict({
@@ -351,6 +352,9 @@ export function useEditorPaneSave({
               sceneId: heldKey.id,
               ...conflict,
             });
+            throw !staged && context.background && conflict.domain === "event"
+              ? new AlreadyNotifiedSaveError(conflict.opType, { cause: error })
+              : error;
           }
         }
         throw error;
@@ -378,7 +382,8 @@ export function useEditorPaneSave({
       if (staged && !staged.isCurrentScope()) {
         return { persisted: true, committed: false };
       }
-      const persistedForeshadows = result.persistedSceneBody?.foreshadowRows;
+      const body = result.persistedSceneBody;
+      const persistedForeshadows = body?.foreshadowRows;
       const currentEditor = editorRef.current;
       if (
         projected &&
@@ -443,19 +448,17 @@ export function useEditorPaneSave({
             result.binding,
             committed || (staged && !projected) ? doc.toJSON() : undefined,
             savedLineage && {
-              baseVersion:
-                result.persistedSceneBody?.rebasedBaseVersion ??
-                snapshot.binding.loadedVersion,
+              baseVersion: body?.rebasedBaseVersion ?? base.loadedVersion,
               lineage: savedLineage,
               savedDoc: doc,
               foreshadowRows: persistedForeshadows,
             },
             undefined,
-            snapshot.binding.loadedVersion,
+            base.loadedVersion,
           );
         }
         if (
-          result.persistedSceneBody?.proseReverted &&
+          body?.proseReverted &&
           mutationGate.captureSave()?.binding === result.binding
         ) {
           useProseStagingStore.getState().requestResurface(result.binding.id);
@@ -467,12 +470,8 @@ export function useEditorPaneSave({
 
       // Auto-revision is non-critical and uses the exact JSON that reached the
       // durable scene write. The scoped queue flushes before workspace switches.
-      if (
-        snapshot.binding.kind === "tree" &&
-        result.persistedSceneBody &&
-        useTreeStore.getState().projectId
-      ) {
-        const id = snapshot.binding.id;
+      if (base.kind === "tree" && body && useTreeStore.getState().projectId) {
+        const id = base.id;
         const intervalMs =
           useSettingsStore.getState().getNumber("revision.autoInterval", 5) *
           60 *
@@ -481,13 +480,13 @@ export function useEditorPaneSave({
         // stage. It should now measure only the exact-string handoff and remain
         // near zero because `doc.toJSON()` is not called here.
         markStart("editor.autoRevision.serialize");
-        const revisionContentJson = result.persistedSceneBody.contentJson;
+        const revisionContentJson = body.contentJson;
         markEnd("editor.autoRevision.serialize");
         scheduleAutoRevision({
           workspaceIdentity: getCurrentWorkspaceIdentity(),
           projectId: useTreeStore.getState().projectId,
           sceneId: id,
-          contentVersion: result.persistedSceneBody.contentVersion,
+          contentVersion: body.contentVersion,
           contentJson: revisionContentJson,
           intervalMs,
           keepCount: useSettingsStore
