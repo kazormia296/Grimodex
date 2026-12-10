@@ -293,6 +293,8 @@ fn slim_backup_copy(conn: &Connection) -> anyhow::Result<()> {
     for fts in SLIM_STANDALONE_FTS_TABLES {
         conn.execute(&format!("DELETE FROM {fts}"), [])?;
     }
+    // 全件 rebuild が失敗しても、検索側は Codex の未反映を検知できるようにする。
+    codex_fts::mark_all_codex_fts_dirty(conn)?;
     // 復元側が「FTS を rebuild すべき slim バックアップ」と確実に分かるようマーカーを立てる。
     // external content FTS は索引を空にしても `SELECT`/`count(*)` が content 表を読むため
     // 索引の空判定ができない。app_settings のマーカーで検知する（rebuild_fts_if_stale）。

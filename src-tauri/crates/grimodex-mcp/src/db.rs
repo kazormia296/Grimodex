@@ -774,6 +774,18 @@ pub fn search_fts(
     }
 
     if scope == "all" || scope == "codex" {
+        // Keep the dirty check and MATCH in one read snapshot, even across processes.
+        let snapshot = if !use_like && conn.is_autocommit() {
+            Some(rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Deferred,
+            )?)
+        } else {
+            None
+        };
+        let conn = snapshot.as_deref().unwrap_or(conn);
+        let codex_use_like =
+            use_like || grimodex_db::codex_fts::codex_fts_pending(conn).unwrap_or(true);
         let map_codex_hit = |row: &rusqlite::Row<'_>| {
             Ok(SearchResult {
                 source_type: "codex".to_string(),
@@ -782,7 +794,7 @@ pub fn search_fts(
                 excerpt: summary_plain(&row.get::<_, String>(2)?),
             })
         };
-        if use_like {
+        if codex_use_like {
             let mut stmt = conn.prepare(&format!(
                 "SELECT e.id, e.name, COALESCE(e.summary, '')
                  FROM codex_entries e
@@ -806,6 +818,9 @@ pub fn search_fts(
             for r in rows {
                 results.push(r.context("search codex")?);
             }
+        }
+        if let Some(snapshot) = snapshot {
+            snapshot.commit()?;
         }
     }
 
@@ -6120,6 +6135,171 @@ pub(crate) mod tests {
     #[test]
     fn mcp_codex_rank_ties_porter() {
         assert_mcp_codex_tie_order("porter unicode61", "study");
+    }
+
+    #[test]
+    fn search_codex_pending_reads_current_plain_text_without_writing() {
+        let conn = make_simple_db();
+        conn.execute_batch(grimodex_core::workspace_schema::CODEX_FTS_V55_DDL)
+            .unwrap();
+        insert_project(&conn, "p1", "Synthetic");
+        insert_codex_entry(&conn, "e1", "p1", "Entry", "character");
+        conn.execute("UPDATE codex_entries SET summary = 'oldneedle'", [])
+            .unwrap();
+        grimodex_db::codex_fts::flush_codex_fts_dirty(&conn).unwrap();
+        assert_eq!(
+            search_fts(&conn, "p1", "oldneedle", "codex", 20)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        conn.execute(
+            "UPDATE codex_entries SET summary = ?1",
+            [r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"new"},{"type":"text","text":"needle"}]}]}"#],
+        )
+        .unwrap();
+        let assert_fresh = |reader: &Connection| {
+            let hits = search_fts(reader, "p1", "newneedle", "codex", 20).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, "e1");
+            assert_eq!(hits[0].excerpt, "newneedle");
+            assert!(search_fts(reader, "p1", "oldneedle", "codex", 20)
+                .unwrap()
+                .is_empty());
+        };
+        assert_fresh(&conn);
+        assert_eq!(table_count(&conn, "codex_fts_dirty"), 1);
+        let indexed: String = conn
+            .query_row("SELECT summary FROM codex_fts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(indexed, "oldneedle");
+        assert_eq!(table_count(&conn, "codex_fts_en"), 0);
+
+        let path = std::env::temp_dir().join(format!("mcp-codex-{}.db", uuid::Uuid::new_v4()));
+        conn.backup(
+            rusqlite::MAIN_DB,
+            &path,
+            None::<fn(rusqlite::backup::Progress)>,
+        )
+        .unwrap();
+        let reader =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert!(reader.is_readonly(rusqlite::MAIN_DB).unwrap());
+        assert_fresh(&reader);
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn search_codex_without_dirty_table_uses_plain_text() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Synthetic");
+        insert_codex_entry(&conn, "e1", "p1", "Legacyneedle", "character");
+        let hits = search_fts(&conn, "p1", "legacyneedle", "codex", 20).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "e1");
+    }
+
+    #[test]
+    fn search_codex_after_slim_restore_with_failed_rebuild() {
+        use grimodex_db::open::{open_workspace_sync, OpenDeps};
+        use grimodex_db::{
+            with_db_state, GlobalSettingsPath, WorkspaceLifecycleCompatibilityView, WorkspaceState,
+        };
+        use std::sync::Mutex;
+
+        let dir = std::env::temp_dir().join(format!("mcp-slim-{}", uuid::Uuid::new_v4()));
+        let workspace = dir.join("ws");
+        let state = WorkspaceState {
+            inner: Mutex::new(None),
+            safe_mode: Default::default(),
+            switching: WorkspaceLifecycleCompatibilityView::new(false),
+            open_lock: Mutex::new(Default::default()),
+        };
+        let settings = GlobalSettingsPath {
+            path: dir.join("settings.json"),
+            write_lock: Mutex::new(()),
+        };
+        open_workspace_sync(
+            &state,
+            &mut OpenDeps {
+                gs_path: &settings,
+                on_swapped: &mut || {},
+            },
+            workspace.to_str().unwrap(),
+        )
+        .unwrap();
+        let backup_name = "grimodex-20200101-000000.db.gz";
+        std::fs::create_dir_all(workspace.join("backups")).unwrap();
+        with_db_state(&state, |db| {
+            db.with_conn(|conn| {
+                conn.execute("UPDATE projects SET language = 'en' WHERE id = 'default-project'", [])?;
+                conn.execute(
+                    "INSERT INTO codex_entries(id, project_id, type, name, summary, created_at, updated_at)
+                     VALUES ('c1', 'default-project', 'character', 'Synthetic', ?1, datetime('now'), datetime('now'))",
+                    [r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"restore"},{"type":"text","text":"needle"}]}]}"#],
+                )?;
+                grimodex_db::codex_fts::flush_codex_fts_dirty(conn)?;
+                assert_eq!(table_count(conn, "codex_fts_dirty"), 0);
+                // Fail both the staged rebuild and the desktop retry at the end of
+                // their transaction, after the two indexes would have been filled.
+                conn.execute_batch(
+                    "CREATE TRIGGER fixture_fail_fts_refresh BEFORE DELETE ON codex_fts_dirty
+                     BEGIN SELECT RAISE(ABORT, 'fixture FTS rebuild failure'); END;",
+                )?;
+                Ok(())
+            })?;
+            db.backup_to(&workspace.join("backups").join(backup_name))
+        }).unwrap();
+        grimodex_db::backup_restore::restore_backup_core(&state, backup_name, || {})
+            .expect("failed FTS rebuild is non-fatal");
+
+        let conn = Connection::open_with_flags(
+            workspace.join("grimodex.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let assert_unindexed = || {
+            assert_eq!(table_count(&conn, "codex_fts"), 0);
+            assert_eq!(table_count(&conn, "codex_fts_en"), 0);
+            assert_eq!(table_count(&conn, "codex_fts_dirty"), 1);
+        };
+        assert_unindexed();
+        let hits = search_fts(&conn, "default-project", "restoreneedle", "codex", 20).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "c1");
+        assert_eq!(hits[0].excerpt, "restoreneedle");
+        assert_unindexed();
+
+        with_db_state(&state, |db| {
+            let hits = db.search_fts("default-project", "restoreneedle", "codex", 20)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0]["id"], "c1");
+            assert_eq!(hits[0]["excerpt"], "restoreneedle");
+            Ok(())
+        })
+        .unwrap();
+        assert_unindexed();
+        with_db_state(&state, |db| {
+            db.with_conn(|conn| {
+                conn.execute_batch("DROP TRIGGER fixture_fail_fts_refresh")?;
+                Ok(())
+            })?;
+            assert_eq!(
+                db.search_fts("default-project", "restoreneedle", "codex", 20)?
+                    .len(),
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(table_count(&conn, "codex_fts"), 1);
+        assert_eq!(table_count(&conn, "codex_fts_en"), 1);
+        assert_eq!(table_count(&conn, "codex_fts_dirty"), 0);
+        drop(conn);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

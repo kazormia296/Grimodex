@@ -4095,6 +4095,19 @@ fn test_backup_to_slim_strips_chunks_and_fts_index() {
         .execute("SELECT count(*) AS n FROM codex_entries", &[], "get")
         .expect("count bk codex");
     assert_eq!(content[0]["n"], Value::from(1), "slim は content 表は残す");
+    db.with_conn(|conn| {
+        assert!(!crate::codex_fts::codex_fts_pending(conn)?);
+        Ok(())
+    })
+    .expect("live Codex indexes are still current");
+    bk.with_conn(|conn| {
+        assert!(
+            crate::codex_fts::codex_fts_pending(conn)?,
+            "slim copy must leave an FTS repair queue"
+        );
+        Ok(())
+    })
+    .expect("slim dirty table");
 
     drop(db);
     drop(bk);
@@ -4181,6 +4194,26 @@ fn test_rebuild_fts_if_stale_repopulates_empty_index() {
         )
         .expect("q before");
     assert_eq!(before[0]["n"], Value::from(0), "索引は空になっている");
+
+    // A pre-queue slim image must also leave a repair queue if rebuilding fails.
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fixture_fail_fts_refresh BEFORE DELETE ON codex_fts_dirty
+             BEGIN SELECT RAISE(ABORT, 'fixture FTS rebuild failure'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let error = db
+        .rebuild_fts_if_stale()
+        .expect_err("fail rebuilding indexes");
+    assert!(error.to_string().contains("fixture FTS rebuild failure"));
+    db.with_conn(|conn| {
+        assert!(crate::codex_fts::codex_fts_pending(conn)?);
+        conn.execute_batch("DROP TRIGGER fixture_fail_fts_refresh")?;
+        Ok(())
+    })
+    .unwrap();
 
     db.rebuild_fts_if_stale().expect("self-heal");
 

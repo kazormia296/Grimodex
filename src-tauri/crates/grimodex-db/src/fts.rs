@@ -410,6 +410,8 @@ impl Database {
         })?;
         if pending {
             tracing::info!("open: slim backup restore detected — rebuilding FTS index");
+            // Older slim copies could have empty Codex indexes without a repair queue.
+            self.with_conn(|conn| Ok(crate::codex_fts::mark_all_codex_fts_dirty(conn)?))?;
             self.fts_rebuild()?;
             self.with_conn(|conn| {
                 conn.execute("DELETE FROM app_settings WHERE key='fts.slim_backup'", [])?;
@@ -417,6 +419,15 @@ impl Database {
             })?;
         }
         Ok(())
+    }
+
+    pub(crate) fn flush_pending_codex_fts(&self) -> anyhow::Result<()> {
+        self.with_conn(|conn| {
+            if crate::codex_fts::codex_fts_pending(conn)? {
+                crate::codex_fts::flush_codex_fts_dirty(conn)?;
+            }
+            Ok(())
+        })
     }
 
     /// Rebuild all `_en` FTS tables from English-project content. Used on a
