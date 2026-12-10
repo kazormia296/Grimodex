@@ -73,6 +73,7 @@ vi.mock("./CodexIntegrityReport", () => ({
 
 import { CodexManagementPanel } from "./CodexManagementPanel";
 import { useCodexStore } from "./codexStore";
+import { announceOwnWrite } from "./announceOwnWrite";
 import type { CodexEntry } from "./api";
 import { codexEntries, codexEntryPhases } from "@/db/schema";
 import { usePhaseStore } from "./phaseStore";
@@ -276,7 +277,10 @@ function installBridge() {
 
 let counter = 0;
 
-async function setup(width: number, options: { phase?: boolean } = {}) {
+async function setup(
+  width: number,
+  options: { phase?: boolean; aliases?: string[] } = {},
+) {
   counter += 1;
   const stamp = "2026-01-01T00:00:00.000Z";
   const row = {
@@ -287,7 +291,7 @@ async function setup(width: number, options: { phase?: boolean } = {}) {
     summary: "",
     content: doc("start."),
     icon: null,
-    aliases: "[]",
+    aliases: JSON.stringify(options.aliases ?? []),
     excludedAliases: "[]",
     readings: null,
     tagsCache: null,
@@ -1921,14 +1925,18 @@ describe("保持中の追跡読み", () => {
     const s = await setup(NARROW);
     await s.detailReady("start.");
     await userEvent.click(s.view.getByTestId("codex-hero-reading-manage"));
-    const row = useCodexStore.getState().selectedEntry!;
-    act(() => useExternalWriteStore.getState().pushConflict(conflictFor(s.id)));
     h.row = {
       ...h.row,
       name: outsideName,
       readings: JSON.stringify({ [outsideName]: ["そとのよみ"] }),
       version: 1,
     };
+    return startKeep(s);
+  }
+
+  async function startKeep(s: Awaited<ReturnType<typeof setup>>) {
+    const row = useCodexStore.getState().selectedEntry!;
+    act(() => useExternalWriteStore.getState().pushConflict(conflictFor(s.id)));
     let release!: () => void;
     const read = new Promise<void>((resolve) => (release = resolve));
     const started = new Promise<void>((resolve) => {
@@ -1987,6 +1995,85 @@ describe("保持中の追跡読み", () => {
       }
       expect(h.saves).toEqual([]);
       expect(toastError).not.toHaveBeenCalled();
+    },
+    T,
+  );
+
+  it(
+    "保存待ちの改名で昇格した別名の欄が消えるなら、入力と帯を残し再保存しない",
+    async () => {
+      useSettingsStore.setState({ projectLanguage: "ja" });
+      const s = await setup(NARROW, { aliases: ["甲"] });
+      await s.detailReady("start.");
+      h.row = { ...h.row, name: "甲", aliases: "[]", version: 1 };
+      const name = s.view.getByTestId("codex-detail-name") as HTMLInputElement;
+      await userEvent.fill(name, "乙");
+      await userEvent.tab();
+      await waitFor(() => expect(h.saves).toEqual([{ ok: false }]));
+      await userEvent.click(s.view.getByTestId("codex-hero-reading-manage"));
+      const pending = await startKeep(s);
+      await userEvent.click(s.view.getByTestId("reading-1-add-button"));
+      const input = s.view.getByTestId("reading-1-input") as HTMLInputElement;
+      expect(
+        input
+          .closest("[data-reading-surface]")
+          ?.getAttribute("data-reading-surface"),
+      ).toBe("甲");
+      await userEvent.type(input, "kou");
+      await pending.reply();
+      expect(s.view.queryByTestId("reading-1-input")).toBe(input);
+      expect(input.value).toBe("kou");
+      expect(pending.keep().disabled).toBe(false);
+      expect(name.value).toBe("乙");
+      expect(h.saves).toEqual([{ ok: false }]);
+    },
+    T,
+  );
+
+  it(
+    "別面の保存完了で表記が残れば、同じ入力欄を保って帯を閉じる",
+    async () => {
+      const s = await setupPendingKeep();
+      await userEvent.click(s.view.getByTestId("reading-0-add-button"));
+      const input = s.view.getByTestId("reading-0-input") as HTMLInputElement;
+      await userEvent.type(input, "tesuto");
+      act(() => {
+        const peer = { ...s.row, name: String(h.row!.name), version: 1 };
+        useCodexStore.setState({ entries: [peer], selectedEntry: peer });
+        announceOwnWrite("codex", s.id, peer.version);
+      });
+      await s.reply();
+      expect(s.view.queryByTestId("external-edit-conflict")).toBeNull();
+      expect(input.isConnected).toBe(true);
+      expect(input.value).toBe("tesuto");
+      expect(h.saves).toEqual([]);
+    },
+    T,
+  );
+
+  it(
+    "中断後の Enter は押下前の版で読みを保存し、外の版に拒まれる",
+    async () => {
+      const s = await setupPendingKeep();
+      await userEvent.click(s.view.getByTestId("reading-0-add-button"));
+      const input = s.view.getByTestId("reading-0-input") as HTMLInputElement;
+      await userEvent.type(input, "tesuto");
+      await s.reply();
+      expect(s.keep().disabled).toBe(false);
+      expect(h.saves).toEqual([]);
+      const invoke = vi.spyOn(window.grimodex!, "invoke");
+      await userEvent.keyboard("{Enter}");
+      await waitFor(() => expect(h.saves).toEqual([{ ok: false }]));
+      expect(invoke).toHaveBeenCalledWith(
+        "codex_update",
+        expect.objectContaining({
+          payload: expect.objectContaining({
+            baseVersion: s.row.version,
+            readings: JSON.stringify({ N: ["tesuto"] }),
+          }),
+        }),
+      );
+      expect(h.row!.version).toBe(1);
     },
     T,
   );

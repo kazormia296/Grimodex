@@ -290,6 +290,7 @@ export function CodexDetailContent({
     isReplacedBy: (latest: CodexEntry, displayedName: string) => boolean;
   } | null>(null);
   const [heldReadingSurface, setHeldReadingSurface] = useState<string>();
+  const heldSurfaceRef = useRef<string>(undefined);
   const summaryRef = useRef(summary);
   const loadedVersionRef = useRef(entry.version);
   const writeTailRef = useRef<Promise<void>>(Promise.resolve());
@@ -514,7 +515,10 @@ export function CodexDetailContent({
         const surface = readingDraftRef.current?.input.closest<HTMLElement>(
           "[data-reading-surface]",
         )?.dataset.readingSurface;
-        if (surface) setHeldReadingSurface(surface);
+        if (surface) {
+          heldSurfaceRef.current = surface;
+          setHeldReadingSurface(surface);
+        }
         showStructural(latest, {
           ...pendingStructuralPatchRef.current,
           ...(nameDraftRef.current ? { name: true } : {}),
@@ -785,6 +789,7 @@ export function CodexDetailContent({
   useEffect(() => {
     if (previousEntryIdRef.current === entry.id) return;
     previousEntryIdRef.current = entry.id;
+    heldSurfaceRef.current = undefined;
     setHeldReadingSurface(undefined);
     if (controlledActiveTab === undefined) {
       setInternalActiveTab(initialTab);
@@ -1090,19 +1095,14 @@ export function CodexDetailContent({
         getCurrentProjectId() !== projectId ||
         !workspace.isCurrent()
       ) {
-        throw new AlreadyNotifiedSaveError(
-          `codex keep target changed: ${entry.id}`,
-        );
+        throw new AlreadyNotifiedSaveError(`stale codex keep: ${entry.id}`);
       }
     };
     assertCurrent();
     const initialReadingDraft = readingDraftRef.current;
-    let latest: Awaited<ReturnType<typeof getCodexEntry>>;
-    try {
-      latest = await getCodexEntry(projectId, entry.id);
-    } finally {
-      assertCurrent();
-    }
+    const latest = await getCodexEntry(projectId, entry.id).finally(
+      assertCurrent,
+    );
     if (!latest) {
       throw new Error(`Codex entry '${entry.id}' no longer exists`);
     }
@@ -1110,23 +1110,23 @@ export function CodexDetailContent({
     const typing =
       typedName !== undefined && typedName !== savedNameRef.current;
     const readingDraft = readingDraftRef.current;
-    const pendingAliases = pendingStructuralPatchRef.current.aliases;
+    const pending = pendingStructuralPatchRef.current;
+    const surface = readingDraft?.input.closest<HTMLElement>(
+      "[data-reading-surface]",
+    )?.dataset.readingSurface;
     if (
       readingDraft &&
       readingDraft !== initialReadingDraft &&
       root?.contains(readingDraft.input) &&
-      isTrackingReadingTarget(readingDraft.input) &&
+      surface &&
+      surface !== heldSurfaceRef.current &&
       readingDraft.isReplacedBy(
-        pendingAliases === undefined
-          ? latest
-          : { ...latest, aliases: pendingAliases },
-        typing ? typedName : latest.name,
+        { ...latest, ...pending },
+        typing || "name" in pending ? shownNameRef.current : latest.name,
       ) &&
       (readTrackingComposition().isComposing || readChangedReadingDraft())
     ) {
-      throw new AlreadyNotifiedSaveError(
-        `codex keep would discard a reading: ${entry.id}`,
-      );
+      throw new AlreadyNotifiedSaveError(`codex reading changed: ${entry.id}`);
     }
     loadedVersionRef.current = latest.version;
     // 打った（戻した下書きの）欄で土台と違うものだけが手元の変更。ほかの本文の欄は
@@ -1494,6 +1494,7 @@ export function CodexDetailContent({
   const finishReadingDraft = (target: EventTarget) => {
     if (readingDraftRef.current?.input !== target) return;
     readingDraftRef.current = null;
+    heldSurfaceRef.current = undefined;
     setHeldReadingSurface(undefined);
   };
 
