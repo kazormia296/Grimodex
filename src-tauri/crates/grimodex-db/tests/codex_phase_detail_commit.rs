@@ -3,7 +3,9 @@ mod snapshot_restore;
 #[path = "../test-support/adapter.rs"]
 mod test_support;
 
-use grimodex_core::summary_document::summary_doc_from_plain;
+use grimodex_core::summary_document::{
+    normalize_summary_for_storage, summary_doc_from_plain, SummaryOrigin,
+};
 use grimodex_db::narrative_extraction::{
     self, AppendDecisionPayload, ApplyCommitPayload, CommitApplicationRef, CommitOperation,
     CreateRunPayload, CreateTaskSeed, EntityBindingSeed, PrepareCommitPayload, ProposalSeed,
@@ -609,13 +611,19 @@ fn phase_summaries_round_trip_through_nex_undo() {
     )
     .unwrap();
     let before = summary_doc_from_plain("Before");
+    let marked = normalize_summary_for_storage(
+        r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Keep","marks":[{"type":"authorship","attrs":{"source":"ai"}}]}]}]}"#,
+        &SummaryOrigin::Unmarked,
+        None,
+    );
     db.execute(
         "INSERT INTO codex_entry_phases (id, entry_id, summary_override)
          VALUES ('phase-to-null', 'entry-summary', ?1),
                 ('phase-to-doc', 'entry-summary', NULL),
                 ('phase-to-empty', 'entry-summary', ?1),
-                ('phase-leave', 'entry-summary', 'Legacy')",
-        &[json!(before)],
+                ('phase-leave', 'entry-summary', 'Legacy'),
+                ('phase-same-text', 'entry-summary', ?2)",
+        &[json!(before), json!(marked)],
         "run",
     )
     .unwrap();
@@ -668,6 +676,13 @@ fn phase_summaries_round_trip_through_nex_undo() {
                 "phaseId": "phase-leave", "baseVersion": 0, "detailOverrides": [], "label": "Renamed",
             }),
         ),
+        (
+            "codex.phase.patch",
+            json!({
+                "phaseId": "phase-same-text", "baseVersion": 0, "detailOverrides": [],
+                "summary": { "kind": "set", "value": "Keep" },
+            }),
+        ),
     ];
     let pairs = seed_approved_proposals(&db, "run-summary", "set-summary", &items);
     let ops = pairs
@@ -687,6 +702,7 @@ fn phase_summaries_round_trip_through_nex_undo() {
         ),
     );
     let commit_id = applied["commitId"].as_str().unwrap();
+    assert_eq!(phase_summary(&db, "phase-same-text"), Some(marked));
     assert_eq!(
         phase_summary(&db, "phase-created"),
         Some(summary_doc_from_plain("New"))
