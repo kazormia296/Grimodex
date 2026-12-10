@@ -177,6 +177,18 @@ export function SnippetDetailContent({
     detailRef,
     isDetailCompositionTarget,
   );
+  const compositionStartGenerationRef = useRef(0);
+  useLayoutEffect(() => {
+    const root = detailRef.current;
+    if (!root) return;
+    const start = ({ target }: CompositionEvent) => {
+      if (target instanceof Element && isDetailCompositionTarget(target)) {
+        compositionStartGenerationRef.current += 1;
+      }
+    };
+    root.addEventListener("compositionstart", start, true);
+    return () => root.removeEventListener("compositionstart", start, true);
+  }, []);
 
   const titleRef = useRef(title);
   const titleDirtyRef = useRef(false);
@@ -966,6 +978,7 @@ export function SnippetDetailContent({
       getCurrentProjectId,
     );
     const editGeneration = editGenerationRef.current;
+    const compositionStartGeneration = compositionStartGenerationRef.current;
     const compositionAtStart = readComposition();
     const assertCurrentTarget = () => {
       if (
@@ -986,10 +999,11 @@ export function SnippetDetailContent({
     if (!latest) {
       throw new Error(`Snippet '${snippet.id}' no longer exists`);
     }
-    // 値を元に戻した入力も、押下時の選択では保存しない。
+    // 値を元に戻した入力や取り消した変換も、押下時の選択では保存しない。
     const composition = readComposition();
     if (
       editGenerationRef.current !== editGeneration ||
+      compositionStartGenerationRef.current !== compositionStartGeneration ||
       compositionAtStart.isComposing ||
       composition.isComposing ||
       composition.generation !== compositionAtStart.generation

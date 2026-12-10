@@ -17,6 +17,7 @@ import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
+import { toast } from "sonner";
 
 const SNIPPET_ID = "snippet-focus";
 const PROJECT_ID = "project-1";
@@ -29,6 +30,7 @@ const h = vi.hoisted(() => ({
     active: string;
     text: string;
     content: string;
+    title: string | undefined;
     baseVersion: number | undefined;
   }[],
   /** 設定すると snippet_update の応答を待たせる。 */
@@ -139,7 +141,7 @@ function installBridge() {
       cmd: string,
       args?: {
         sql?: string;
-        payload?: { content?: string; baseVersion?: number };
+        payload?: { content?: string; title?: string; baseVersion?: number };
         events?: Array<{ domain: string; opType: string }>;
       },
     ) => {
@@ -168,6 +170,7 @@ function installBridge() {
           active: describeActive(),
           text: ed?.state.doc.textContent ?? "",
           content,
+          title: args?.payload?.title,
           baseVersion: args?.payload?.baseVersion,
         });
         if (h.holdUpdate) await h.holdUpdate.promise;
@@ -367,6 +370,85 @@ describe("断片本文の autosave と editor focus（実 Chromium）", () => {
     },
     30_000,
   );
+
+  it("保持中の変換取消しでは旧い押下を止め、押し直すと本文だけを保存する", async ({
+    onTestFinished,
+  }) => {
+    installBridge();
+    const { editor, pm, view } = await mountDetail();
+    const external = {
+      content: "<p>外の本文</p>",
+      title: "外の題",
+      version: 1,
+    };
+    h.row = { ...h.row, ...external };
+    editor.commands.focus("end");
+    await nextFrame();
+    await userEvent.keyboard("AB");
+    const content = editor.getHTML();
+    expect(content).toContain("startAB");
+    const keep = await view.findByTestId(
+      "external-edit-keep",
+      {},
+      { timeout: 8_000 },
+    );
+    const banner = view.getByTestId("external-edit-conflict");
+    expect(h.saves).toHaveLength(1);
+    expect(h.saves[0]).toMatchObject({ baseVersion: 0, content });
+    const notify = vi.spyOn(toast, "error");
+    onTestFinished(() => notify.mockRestore());
+
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => (release = resolve));
+    const read = vi.fn(() => pending);
+    h.nextSnippetRead = read;
+    try {
+      await act(async () => userEvent.click(keep));
+      await waitFor(() => expect(read).toHaveBeenCalledOnce());
+      expect(keep).toBeDisabled();
+
+      editor.commands.focus("end");
+      await nextFrame();
+      expect(document.activeElement).toBe(pm);
+      pm.dispatchEvent(
+        new CompositionEvent("compositionstart", { bubbles: true }),
+      );
+      pm.dispatchEvent(
+        new CompositionEvent("compositionend", { bubbles: true, data: "" }),
+      );
+      expect(editor.getHTML()).toBe(content);
+    } finally {
+      await act(async () => release());
+    }
+    await waitFor(() =>
+      expect(
+        view.queryByTestId("external-edit-keep")?.hasAttribute("disabled"),
+      ).not.toBe(true),
+    );
+    expect(h.saves).toHaveLength(1);
+    expect(view.getByTestId("external-edit-conflict")).toBe(banner);
+    expect(keep).toBeEnabled();
+    expect(editor.getHTML()).toBe(content);
+    expect(isDirty()).toBe(true);
+    expect(h.row).toMatchObject(external);
+    expect(notify).not.toHaveBeenCalled();
+
+    await act(async () => userEvent.click(keep));
+    await waitFor(() =>
+      expect(
+        view.queryByTestId("external-edit-conflict"),
+      ).not.toBeInTheDocument(),
+    );
+    expect(h.saves).toHaveLength(2);
+    expect(h.saves[1]).toMatchObject({
+      baseVersion: 1,
+      title: undefined,
+      content,
+    });
+    expect(h.row).toMatchObject({ ...external, content, version: 2 });
+    expect(isDirty()).toBe(false);
+    expect(notify).not.toHaveBeenCalled();
+  }, 30_000);
 });
 
 describe("中央のタブが持つ断片の詳細欄（実 Chromium）", () => {
