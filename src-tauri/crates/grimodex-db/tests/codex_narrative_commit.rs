@@ -1305,7 +1305,7 @@ fn nex_summary_replay_patch_undo_redo_undo() {
         let commit = apply_summary_replay_patch(&db);
         let applied_summary = read_summary_for_replay(&db).expect("apply must fill the summary");
         assert!(!applied_summary.is_empty());
-        // 本番の apply は現行の NULL 行を読めないため、適用前の NULL は旧 journal として試す。
+        // 空文字以外は旧 journal に保存されていた値として試す。
         if snapshot_summary.as_ref().and_then(Value::as_str) != Some("") {
             seed_summary_replay_snapshot(&db, &commit, "beforeSnapshot", snapshot_summary);
         }
@@ -1336,6 +1336,51 @@ fn nex_summary_replay_patch_undo_redo_undo() {
         );
         undo("summary-undo-2");
     }
+}
+
+#[test]
+fn nex_summary_replay_new_alias_patch_preserves_restored_null() {
+    let db = migrated_db();
+    let commit = apply_summary_replay_patch(&db);
+    seed_summary_replay_snapshot(&db, &commit, "beforeSnapshot", Some(Value::Null));
+    let undone = narrative_extraction::narrative_extraction_undo_commit(
+        &db,
+        commit_replay_payload(&commit, "undo-before-alias"),
+    )
+    .expect("undo summary patch");
+    assert_eq!(undone["status"], "undone");
+    assert_eq!(read_summary_for_replay(&db), None);
+
+    let version = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT version FROM codex_entries WHERE id = ?1",
+                [REPLAY_ENTRY],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("read version after undo");
+    let entity = "ent:summary-replay";
+    let items = [(
+        "codex.entry.patch",
+        alias_patch_op(REPLAY_ENTRY, entity, version, &["別名"]),
+    )];
+    let pairs = seed_approved_proposals(&db, "run-alias", "set-alias", &items);
+    let applied = prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-alias",
+            "digest-alias",
+            "set-alias",
+            "run-alias",
+            ops_from_pairs(&pairs, &items),
+            vec![existing_binding(entity, REPLAY_ENTRY)],
+        ),
+    );
+    assert_eq!(applied["status"], "applied");
+    let aliases: Value = serde_json::from_str(&entry_aliases(&db, REPLAY_ENTRY)).unwrap();
+    assert_eq!(aliases, json!(["別名"]));
+    assert_eq!(read_summary_for_replay(&db), None);
 }
 
 fn assert_summary_replay_redo(apply: impl Fn(&Database) -> String) {
