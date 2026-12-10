@@ -4,6 +4,7 @@ import { isAgentRunResumeResponse } from "../shared/agentRunResumeWire.js";
 import { buildSceneTimeIndex } from "../shared/readDomain/features/codex/context/sceneTimeIndex.js";
 import { ReadFailure } from "./agentRunInterrupted.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
+import { buildAdoptedBatchCheckpoint } from "./agentRunResumeAdopted.js";
 import { assembleBatchResume } from "./agentRunResumeAssemble.js";
 import * as resumeContent from "./agentRunResumeContent.js";
 import * as toolKinds from "./agentRunToolKind.js";
@@ -485,6 +486,86 @@ it.each([
           },
         ],
       },
+    });
+  },
+);
+
+it.each(["create_codex_entry", "update_codex_entry"])(
+  "%s の確定済み履歴は台帳に対応する受領通知だけを再生する",
+  async (name) => {
+    const { deps, input, interactionState } = fixture();
+    const create = name === "create_codex_entry";
+    input.checkpoint.phase = "awaiting_response";
+    input.ledger[0] = {
+      ...ledgerRow("call", name),
+      canonicalArgs: create ? { name: " 甲 ", type: " 型 " } : { id: "entry" },
+      capabilityState: "consumed",
+      executionState: "committed",
+    };
+    interactionState.mockReturnValue("approved");
+    const id = create
+      ? "codex-entry:agent-tool:b7722fa71055a196dba72014afe2485e0556f16f31960dd0cf592bed2d9bf62e"
+      : "entry";
+    const content = create ? { id, name: "甲", type: "型" } : { id };
+    const result = {
+      toolUseId: "call",
+      isError: false,
+      tokensUsed: 7,
+      exposure: [],
+      content: JSON.stringify(content),
+      summary: create
+        ? "Created codex entry '甲' (型)"
+        : "Updated codex entry entry",
+    };
+    const response = input.checkpoint.conversation[0];
+    response.results = [result];
+    await expect(assembleBatchResume(deps, input)).resolves.toMatchObject({
+      kind: "ok",
+      batch: { turns: [{ results: [{ content: result.content }] }] },
+    });
+    for (const change of [
+      { content: JSON.stringify({ ...content, summary: "余分" }) },
+      { content: JSON.stringify({ ...content, id: "別" }) },
+      { content: JSON.stringify({ ...content, name: "別" }) },
+      { summary: "余分" },
+    ]) {
+      response.results = [{ ...result, ...change }];
+      await expect(assembleBatchResume(deps, input)).resolves.toMatchObject({
+        kind: "stop",
+        reason: "unverifiable_result",
+      });
+    }
+  },
+);
+
+it.each([
+  ["committed", "consumed", "fixed_executed"],
+  ["pending", "issued", "fixed_unexecuted"],
+] as const)(
+  "承認後・結果保存前の %s は固定文を保存した次の再開で止まる",
+  async (executionState, capabilityState, fixed) => {
+    const { deps, input, interactionState } = fixture();
+    input.checkpoint.conversation[0].results = [];
+    input.ledger[0] = {
+      ...ledgerRow("call", "update_codex_entry"),
+      executionState,
+      capabilityState,
+    };
+    interactionState.mockReturnValue("approved");
+    const first = await assembleBatchResume(deps, input);
+    if (first.kind !== "ok") throw new Error(first.reason);
+    const checkpoint = buildAdoptedBatchCheckpoint(
+      input.checkpoint,
+      first.batch,
+    )!;
+    const [result] = checkpoint.conversation[0].results;
+    expect(result.summary).toBe(input.fixedTexts[fixed]);
+    expect(result).not.toHaveProperty("exposure");
+    await expect(
+      assembleBatchResume(deps, { ...input, checkpoint }),
+    ).resolves.toMatchObject({
+      kind: "stop",
+      reason: "records_incomplete",
     });
   },
 );

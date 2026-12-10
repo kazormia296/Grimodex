@@ -2057,10 +2057,24 @@ it.each([
   const live = await openRunFixture({ responseSource: "approval" });
   const { projectId, expectedWorkspacePath } = live.scope;
   const create = name === "create_codex_entry";
-  fixtureSql(live.file, {
-    sql: "INSERT INTO chat_messages (id, session_id, role, content) VALUES (?, ?, 'assistant', '')",
-    params: [live.turn.assistantMessageId, live.scope.chatSessionId],
-  });
+  const reply = (
+    JSON.parse(live.snapshot().run.checkpoint!) as AgentRunCheckpointV1
+  ).origin.assistant;
+  if (!create) {
+    fixtureSql(live.file, {
+      sql: "INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES (?, ?, 'assistant', '', ?)",
+      params: [reply.id, live.scope.chatSessionId, reply.createdAt],
+    });
+  }
+  const assistantRows = () =>
+    fixtureSql<[{ created_at: string }[]]>(live.file, {
+      sql: "SELECT created_at FROM chat_messages WHERE id = ? AND session_id = ? AND role = 'assistant'",
+      params: [reply.id, live.scope.chatSessionId],
+      mode: "all",
+    })[0];
+  expect(assistantRows()).toEqual(
+    create ? [] : [{ created_at: reply.createdAt }],
+  );
   const tool = {
     id: "codex-write",
     name,
@@ -2160,12 +2174,26 @@ it.each([
     tokenBudget: 19_200,
     assertTurnAuthority,
   }) as { executeTool: typeof executeTool };
+  const { createAssistantRowReservation } = await renderer(
+    "@/application/chat/chatAssistantRowReservation",
+  );
+  const assistantRow = createAssistantRowReservation({
+    chatApi: await renderer("@/features/chat/chatApi"),
+    getSessionId: () => f.scope.chatSessionId,
+    message: reply,
+    resume: { alreadyReserved: !create },
+    getMessages: () => [],
+    assertCurrent: assertTurnAuthority,
+    writeGuards: [],
+    debugLog: { warn: vi.fn() },
+    errorDetail: String,
+  }) as { before: (...args: unknown[]) => unknown };
   const execute = createGuardedExecuteTool({
     executeTool: context.executeTool,
     assertTurnAuthority,
     handleAskUserTool: () => null,
     runResearchSubagent: () => null,
-    beforeExecute: async () => null,
+    beforeExecute: assistantRow.before,
     fullyInjectedIds: new Set(),
     chatMessageId: f.turn.assistantMessageId,
     approval: {
@@ -2191,16 +2219,21 @@ it.each([
     expect(result).toMatchObject({ content: null, error: expect.any(String) });
     expect(result).not.toHaveProperty("exposure");
     expect(writer).not.toHaveBeenCalled();
+    expect(assistantRows()).toEqual(
+      create ? [] : [{ created_at: reply.createdAt }],
+    );
     return;
   }
   expect(result).not.toHaveProperty("error");
-  expect(result).toMatchObject({
-    exposure: [],
-    content: create
-      ? { id: expect.any(String), ...tool.input }
-      : { id: entryId },
-  });
+  const receipt = create
+    ? {
+        id: `codex-entry:${agentAuthorityRequestId({ projectId, toolName: name, ...call })}`,
+        ...tool.input,
+      }
+    : { id: entryId };
+  expect(result).toMatchObject({ exposure: [], content: receipt });
   expect(writer).toHaveBeenCalledOnce();
+  expect(assistantRows()).toEqual([{ created_at: reply.createdAt }]);
   const { formatAgentLoopToolResult } = await renderer(
     "@/features/chat/agent/agentLoopResume",
   );
@@ -2214,7 +2247,16 @@ it.each([
   ).resolves.toEqual(recorded);
   expect(JSON.parse(f.snapshot().run.checkpoint!)).toMatchObject({
     conversation: [
-      { results: [{ toolUseId: tool.id, isError: false, exposure: [] }] },
+      {
+        results: [
+          {
+            toolUseId: tool.id,
+            content: JSON.stringify(receipt),
+            isError: false,
+            exposure: [],
+          },
+        ],
+      },
     ],
   });
 });

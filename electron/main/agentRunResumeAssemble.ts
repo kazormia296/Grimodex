@@ -194,6 +194,7 @@ export async function assembleBatchResume(
       ? { kind: "strip", toolCallIds: strippedToolCallIds }
       : { kind: "continue" };
   const folded = foldBatchResume({
+    projectId,
     checkpoint,
     ledger,
     // fold は最後の応答の action を使うが、履歴の stop_and_show でも停止する。

@@ -13,12 +13,11 @@ import {
   type ConfirmBackgroundMemory,
 } from "./mastraBackgroundConsent.js";
 import { app, BrowserWindow, ipcMain } from "electron";
-import { createHash, randomUUID } from "node:crypto";
-
+import { randomUUID } from "node:crypto";
 import {
-  agentToolRequestIdInput,
-  type AgentToolRequestIdInput,
-} from "../shared/agentToolRequestId.js";
+  agentAuthorityRequestId,
+  createdCodexEntryId,
+} from "./agentAuthorityRequestId.js";
 import {
   bindCanonicalAuthorityContext,
   D2A_DB_OWN_DATA_READ,
@@ -485,14 +484,7 @@ function isNonEmptyTrimmedString(value: unknown): value is string {
   );
 }
 
-export function agentAuthorityRequestId(
-  input: AgentToolRequestIdInput,
-): string {
-  const digest = createHash("sha256")
-    .update(agentToolRequestIdInput(input))
-    .digest("hex");
-  return `agent-tool:${digest}`;
-}
+export { agentAuthorityRequestId };
 
 export interface PrepareAgentAuthorityCapabilityInput {
   readonly senderId: number;
@@ -849,7 +841,7 @@ function agentMutationProjectionMatches(
 function mainOwnedEntityId(toolName: string, requestId: string): string | null {
   switch (toolName) {
     case "create_codex_entry":
-      return `codex-entry:${requestId}`;
+      return createdCodexEntryId(requestId);
     case "create_snippet":
       return `snippet:${requestId}`;
     case "create_event":

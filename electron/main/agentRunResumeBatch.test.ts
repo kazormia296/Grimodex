@@ -66,6 +66,7 @@ function fixture(
   name = "get_codex_entry",
 ): FoldInput {
   return {
+    projectId: "project",
     checkpoint: {
       phase: "batch",
       counters: {

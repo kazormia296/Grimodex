@@ -4,6 +4,10 @@ import { AGENT_RUN_START_LIMIT_CEILINGS } from "../shared/agentRunLimits.js";
 import type { ResumeJudgement } from "../shared/agentRunResumeJudge.js";
 import { isAgentRunReadRecord } from "../shared/agentRunResumeWire.js";
 import { AGENT_RUN_TOOL_EXPOSURE } from "../shared/agentRunToolExposure.js";
+import {
+  agentAuthorityRequestId,
+  createdCodexEntryId,
+} from "./agentAuthorityRequestId.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import type { ApprovalLedgerAction } from "./agentRunReconcileApproval.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
@@ -114,7 +118,47 @@ function hasValidLimits(value: unknown): boolean {
   );
 }
 
+function matchesCodexWriteReceipt(
+  projectId: string,
+  row: AgentRunLedgerEntry,
+  args: Record<string, unknown>,
+  saved: Checkpoint["conversation"][number]["results"][number],
+): boolean {
+  if (
+    row.capabilityState !== "consumed" ||
+    row.executionState !== "committed" ||
+    !Array.isArray(saved.exposure) ||
+    saved.exposure.length !== 0
+  )
+    return false;
+  if (row.name === "update_codex_entry") {
+    const id = typeof args.id === "string" && args.id.trim();
+    return (
+      !!id &&
+      saved.content === JSON.stringify({ id }) &&
+      saved.summary === `Updated codex entry ${id}`
+    );
+  }
+  const name = typeof args.name === "string" && args.name.trim();
+  const type = typeof args.type === "string" && args.type.trim();
+  const id = createdCodexEntryId(
+    agentAuthorityRequestId({
+      projectId,
+      toolName: row.name,
+      executionId: row.executionId,
+      toolCallId: row.toolCallId,
+    }),
+  );
+  return (
+    !!name &&
+    !!type &&
+    saved.content === JSON.stringify({ id, name, type }) &&
+    saved.summary === `Created codex entry '${name}' (${type})`
+  );
+}
+
 export function foldBatchResume(input: {
+  projectId: string;
   checkpoint: Checkpoint;
   ledger: readonly AgentRunLedgerEntry[];
   actions: readonly { toolCallId: string; action: ApprovalLedgerAction }[];
@@ -220,6 +264,20 @@ export function foldBatchResume(input: {
 
         if (pending && !actionById.has(id)) return stop("malformed");
         const saved = savedResults.get(id);
+        // committed は書き込みの証拠であり、画面が保存した成功本文の証拠ではない。
+        if (
+          saved &&
+          !saved.isError &&
+          (name === "create_codex_entry" || name === "update_codex_entry") &&
+          !matchesCodexWriteReceipt(
+            input.projectId,
+            matches[0],
+            canonicalArgs,
+            saved,
+          )
+        ) {
+          return stop("unverifiable_result");
+        }
         const action = pending
           ? actionById.get(id)
           : saved?.isError === true && fixedExecutedHistoryIds.has(id)
