@@ -161,7 +161,7 @@ fn mutate_commit(
                 .cloned()
                 .unwrap_or(Value::Null);
 
-            match direction {
+            let receipt = match direction {
                 UndoDirection::Undo => {
                     anyhow::ensure!(
                         commit.status == STATUS_APPLIED || commit.status == STATUS_REDONE,
@@ -425,7 +425,7 @@ fn mutate_commit(
                         &payload.project_id,
                         &receipt,
                     )?;
-                    Ok(receipt)
+                    receipt
                 }
                 UndoDirection::Redo => {
                     anyhow::ensure!(
@@ -1083,9 +1083,11 @@ fn mutate_commit(
                         &payload.project_id,
                         &receipt,
                     )?;
-                    Ok(receipt)
+                    receipt
                 }
-            }
+            };
+            crate::codex_fts::flush_codex_fts_before_commit(conn);
+            Ok(receipt)
         })
     })
 }

@@ -501,6 +501,9 @@ pub fn seed_sample_workspace(
             now_ms,
             bundle.extra_sql,
         )?;
+        if let Err(error) = crate::codex_fts::flush_codex_fts_dirty(conn) {
+            tracing::warn!(%error, "failed to flush Codex FTS after seeding sample workspace");
+        }
         Ok(())
     })?;
 
