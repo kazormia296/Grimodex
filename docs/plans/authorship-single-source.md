@@ -46,7 +46,7 @@
 - **平文化**（`summary_plain`。TS と Rust に 1 つずつ。共通 fixture）：値が NULL なら NULL。文書の形（3 節の 1）なら、段落を `\n` で連結し、`hardBreak` も `\n`。文書でなければ、値をそのまま平文として返す（古い形式の読み取りを残す）。
 - **平文→文書**（`summary_doc_from_plain`）：`\n` で分割し、1 行を 1 段落にする（空行は text の無い段落、`\r` は行の中に残す）。平文→文書→平文が **1 byte も変わらない**ことを fixture で固定する。
 - **判定の規則**：3 節と同じ 1 つの規則（parse できて `type` が `"doc"` のオブジェクト）。利用者が概要にその JSON 文字列そのものを平文として書いた場合だけ誤判定する（残る制限）。
-- **Phase の `summary_override`**：NULL は継承、空の文書（空段落 1 つ）は「空に上書き」、それ以外は上書き。この 3 つの意味を保つ。
+- **Phase の `summary_override`**：NULL は継承、空（`''`、または平文が空の文書）は「空に上書き」、それ以外は上書き。この 3 つの意味を保つ。書く時、平文が空の入力は `''` に寄せる（DR-M3-66）。
 - **長さ**：MCP の入力の制限（制御文字除去・trim 後 2,000 UTF-8 byte）は、平文に対して今のまま。画面の編集欄・Native の代入に、新しい上限は足さない。
 - **AI の出所**：agent・MCP が概要を書く時は、Native が平文から文書を作り、全 text に `source: "ai"` の mark（`model`・`timestamp`・`chatMessageId`・`traceId` を付ける）を付ける。`__lane_summary__` の行は書かない。
 
@@ -134,7 +134,7 @@
 
 **B：書く側を文書に**
 
-- B1 Native の `normalize_summary_for_storage` と呼び手（画面・agent・MCP・取込み・複製）、B2 画面の入力（概要）、B3 Phase・Timeline・モバイル・抽出 dialog、B4 AI 生成ボタンの出所と rename、B5 undo・ゴミ箱・スナップショット・baseline の旧形式、B6 seed（sample・Python・ブラウザ mock）
+- B1 Native の `normalize_summary_for_storage`（DR-M3-66。B1a 関数と fixture／B1b Codex 本体の呼び手〔画面・agent・MCP・取込み・複製〕／B1c Phase の上書き列）、B2 画面の入力（概要）、B3 Phase・Timeline・モバイル・抽出 dialog、B4 AI 生成ボタンの出所と rename、B5 undo・ゴミ箱・スナップショット・baseline の旧形式、B6 seed（sample・Python・ブラウザ mock）
 
 **C：移行の関数（code と試験だけ。起動の経路には配線しない。8 節）**
 
