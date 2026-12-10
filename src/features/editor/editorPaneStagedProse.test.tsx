@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { redo, redoDepth } from "@tiptap/pm/history";
 import { Plugin } from "@tiptap/pm/state";
 import { Step } from "@tiptap/pm/transform";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
@@ -208,6 +209,10 @@ let foreshadowVersion: number | null;
 let savedForeshadows: { id: string; version: number }[];
 let duringSidecarRead: (() => void) | undefined;
 let atomicPayloads: SaveSceneBodyBundlePayload[];
+let revertRequests: { stagingId: string; body: SaveSceneBodyBundlePayload }[];
+let ordinaryPayloads: SaveSceneBodyBundlePayload[];
+let revertFault: string | null;
+let revertGate: ReturnType<typeof deferred> | null;
 let bodyReads: number;
 let discards: number;
 let saveFault: "none" | "fail";
@@ -256,16 +261,29 @@ function installBridge() {
       }
       if (
         cmd === "save_scene_body_bundle" ||
-        cmd === "agent_apply_prose_stage"
+        cmd === "agent_apply_prose_stage" ||
+        cmd === "agent_revert_prose_stage"
       ) {
         const atomic = cmd === "agent_apply_prose_stage";
+        const reverting = cmd === "agent_revert_prose_stage";
         const request = args?.payload as {
           stagingId: string;
           body: SaveSceneBodyBundlePayload;
         };
-        const payload = atomic
-          ? request.body
-          : (args?.payload as SaveSceneBodyBundlePayload);
+        const payload =
+          atomic || reverting
+            ? request.body
+            : (args?.payload as SaveSceneBodyBundlePayload);
+        if (reverting) {
+          revertRequests.push(request);
+          if (revertGate) await revertGate.promise;
+          if (revertFault) return failure(revertFault);
+          if (staging !== "accepted") {
+            return failure("staging entry is not in accepted status");
+          }
+        } else if (!atomic) {
+          ordinaryPayloads.push(payload);
+        }
         if (atomic) {
           atomicPayloads.push(payload);
           expect(request.stagingId).toBe(STAGING);
@@ -308,6 +326,10 @@ function installBridge() {
           version: body.version + 1,
           updatedAt: payload.updatedAt,
         };
+        if (reverting) {
+          staging = "proposed";
+          deferralMarker = "1";
+        }
         if (atomic) {
           staging = "accepted";
           if (acceptFault === "hold") await acceptGate.promise;
@@ -551,6 +573,10 @@ beforeEach(() => {
   proposalGate = deferred();
   acceptRequests = [];
   atomicPayloads = [];
+  revertRequests = [];
+  ordinaryPayloads = [];
+  revertFault = null;
+  revertGate = null;
   recoveryReadFailures = recoveryReads = 0;
   recoveryReadGate = null;
   foreshadowVersion = null;
@@ -620,11 +646,119 @@ afterEach(async () => {
     discardAllAutoSaves();
     acceptGate.release();
     proposalGate.release();
+    revertGate?.release();
     await awaitAllPendingSceneWrites().catch(() => {});
   });
   resetRenderer();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe("作者の本文提案の取り消し", () => {
+  async function accepted() {
+    await start();
+    const editor = useEditorStore.getState().editor!;
+    await apply();
+    await waitFor(() => expect(diff()).toBeNull());
+    expect(staging).toBe("accepted");
+    return editor;
+  }
+
+  it("自動保存で提案を戻して差分を表示し、反映のやり直しだけを止める", async () => {
+    const editor = await accepted();
+    revertGate = deferred();
+    act(() => expect(editor.commands.undo()).toBe(true));
+    expect(editor.state.doc.textContent).toBe(ORIGINAL);
+    const undone = editor.state.doc;
+    await waitFor(() => expect(revertRequests).toHaveLength(1));
+    expect(revertRequests[0]).toMatchObject({
+      stagingId: STAGING,
+      body: {
+        origin: "human",
+        baseVersion: 1,
+        contentJson: JSON.stringify(undone.toJSON()),
+      },
+    });
+    expect(staging).toBe("accepted");
+    expect(diff()).toBeNull();
+    expect(redoDepth(editor.state)).toBeGreaterThan(0);
+    act(() => redo(editor.state, editor.view.dispatch));
+    expect(editor.state.doc.eq(undone)).toBe(true);
+
+    await act(async () => revertGate?.release());
+    await waitFor(() => expect(diff()).toBe(PROPOSAL));
+    expect(staging).toBe("proposed");
+    expect(deferralMarker).toBe("1");
+    expect(ordinaryPayloads).toHaveLength(0);
+    expect(harness.toasts).toEqual([]);
+
+    // 差分のロックでなく redo 自体が止まることを、差分を閉じて確かめる。
+    act(() => fireEvent.click(screen.getByRole("button", { name: "あとで" })));
+    await waitFor(() => expect(diff()).toBeNull());
+    act(() => redo(editor.state, editor.view.dispatch));
+    expect(editor.state.doc.eq(undone)).toBe(true);
+    act(() => {
+      editor.commands.insertContent("手入力");
+      const edited = editor.state.doc;
+      expect(edited.eq(undone)).toBe(false);
+      expect(editor.commands.undo()).toBe(true);
+      expect(editor.state.doc.eq(undone)).toBe(true);
+      expect(redo(editor.state, editor.view.dispatch)).toBe(true);
+      expect(editor.state.doc.eq(edited)).toBe(true);
+    });
+  });
+
+  it("先に打鍵を保存したら、後で反映前に戻っても通常保存だけを使う", async () => {
+    const editor = await accepted();
+    act(() => editor.commands.insertContent("手入力"));
+    await waitFor(() => expect(ordinaryPayloads).toHaveLength(1));
+    act(() => {
+      expect(editor.commands.undo()).toBe(true);
+      expect(editor.commands.undo()).toBe(true);
+    });
+    expect(editor.state.doc.textContent).toBe(ORIGINAL);
+    await waitFor(() => expect(ordinaryPayloads).toHaveLength(2));
+    expect(revertRequests).toHaveLength(0);
+    expect(staging).toBe("accepted");
+  });
+
+  it.each(["staging entry is not in accepted status", "stage revert deferred"])(
+    "%s なら同じ本文を一度だけ通常保存する",
+    async (reason) => {
+      const editor = await accepted();
+      revertFault = reason;
+      act(() => editor.commands.undo());
+      await waitFor(() => expect(body.version).toBe(2));
+      expect(revertRequests).toHaveLength(1);
+      expect(ordinaryPayloads).toEqual([revertRequests[0].body]);
+      expect(harness.toasts).toEqual([]);
+      expect(diff()).toBeNull();
+      act(() => {
+        expect(redo(editor.state, editor.view.dispatch)).toBe(true);
+        expect(editor.state.doc.textContent).toContain(PROPOSAL);
+        expect(editor.commands.undo()).toBe(true);
+      });
+      await waitFor(() => expect(body.version).toBe(3));
+      expect(revertRequests).toHaveLength(1);
+    },
+  );
+
+  it("版の競合では通常保存に切り替えず、既存の自動保存失敗として扱う", async () => {
+    const editor = await accepted();
+    body = { content: paragraph(EXTERNAL), version: 2, updatedAt: DATE };
+    act(() => editor.commands.undo());
+    await waitFor(() => expect(harness.toastError).toHaveBeenCalledOnce());
+    expect(revertRequests).toHaveLength(1);
+    expect(ordinaryPayloads).toHaveLength(0);
+    expect(body.content).toBe(paragraph(EXTERNAL));
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+    act(() => {
+      expect(redo(editor.state, editor.view.dispatch)).toBe(true);
+      expect(editor.commands.undo()).toBe(true);
+    });
+    await waitFor(() => expect(ordinaryPayloads).toHaveLength(1));
+    expect(revertRequests).toHaveLength(1);
+  });
 });
 
 describe("本文提案を『あとで』にする", () => {
@@ -1550,7 +1684,7 @@ describe("確定の後の取り消し", () => {
     ["replace", null],
     ["replace", 3],
   ] as const)(
-    "提案の %s は取り消し 1 回で反映の前に戻り、やり直せる（伏線の版 %s）",
+    "提案の %s は取り消し 1 回で反映の前に戻り、保存前はやり直せる（伏線の版 %s）",
     async (kind, version) => {
       mode = kind;
       foreshadowVersion = version;
@@ -1576,8 +1710,8 @@ describe("確定の後の取り消し", () => {
       await settle();
       expectBody(after);
 
-      await step("undo");
-      expectBody(before);
+      act(() => editor().commands.undo());
+      expect(editor().state.doc.eq(before)).toBe(true);
       expect(editor().state.selection.toJSON()).toEqual(caret);
       // 反映の分は保存と一緒に、取り消しとやり直しは打鍵と同じ経路で記録する。
       const timeline = () => [
@@ -1594,8 +1728,10 @@ describe("確定の後の取り消し", () => {
       expect(replay(before, recorded).toJSON()).toEqual(after.toJSON());
 
       // 反映より前の打鍵の履歴も残る。
-      await step("undo");
-      await step("undo");
+      act(() => {
+        editor().commands.undo();
+        editor().commands.undo();
+      });
       expect(editor().state.doc.textContent).toBe(ORIGINAL);
     },
     20_000,
@@ -1721,15 +1857,17 @@ describe("確定の後の取り消し", () => {
     await waitFor(() => expect(diff()).toBeNull());
     await settle();
     expect(savedBeats).toContain("beat-1");
-    const after = editor().state.doc;
 
-    await step("undo");
-    expectBody(before);
-    expect(savedBeats).not.toContain("beat-1");
-    expect(useUnplacedBeatsStore.getState().getBeats(SCENE)).toEqual([]);
-    await step("redo");
-    expectBody(after);
-    expect(savedBeats).toContain("beat-1");
+    // 差分の再表示を待たせて、取り消し直後の本文とビートを検証する。
+    proposalGate = deferred();
+    try {
+      await step("undo");
+      expectBody(before);
+      expect(savedBeats).not.toContain("beat-1");
+      expect(useUnplacedBeatsStore.getState().getBeats(SCENE)).toEqual([]);
+    } finally {
+      await act(async () => proposalGate.release());
+    }
     useTrashBinStore.setState({ activeProjectId: PROJECT, pendingQueue: [] });
     await flushQuiescenceParticipants();
     useTrashBinStore.setState({ pendingQueue: [] });

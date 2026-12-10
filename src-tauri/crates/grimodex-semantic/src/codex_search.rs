@@ -23,7 +23,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use crate::search::dot_product;
-use grimodex_db::Database;
+use grimodex_db::{summary_document::summary_plain, Database};
 
 /// in-memory に保持される 1 entry のベクトル + 表示メタ。
 #[derive(Debug, Clone)]
@@ -288,7 +288,7 @@ pub fn load_codex_chunk_from_db(
             entry_id: entry_id.to_string(),
             entry_name,
             entry_type,
-            summary,
+            summary: summary_plain(&summary),
             embedding,
         }))
     })
@@ -388,6 +388,7 @@ pub fn run_codex_search(
 mod tests {
     use super::*;
     use crate::codex_index::{read_codex_for_index, upsert_codex_chunk};
+    use grimodex_db::summary_document::summary_doc_from_plain;
 
     const MODEL_ID: &str = "test/model";
     const VER: &str = "test-chunker-v1";
@@ -463,6 +464,21 @@ mod tests {
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].entry_id, "c1");
         assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn summary_document_is_plain_in_search_hit() {
+        let db = mem_db();
+        let plain = "テストの概要";
+        seed_codex(&db, "p1", "c1", "テスト", &summary_doc_from_plain(plain));
+        let dim = 8;
+        let query = unit_vec(dim, 0);
+        index_entry(&db, "c1", dim, &query, MODEL_ID, VER);
+
+        let cache = CodexSearchCache::new();
+        let hits = run_codex_search(&db, &cache, &query, "p1", 10, MODEL_ID, dim, VER).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].summary, plain);
     }
 
     #[test]

@@ -1,6 +1,20 @@
-import { and, eq, inArray, ne } from "drizzle-orm";
+import {
+  and,
+  eq,
+  inArray,
+  like,
+  ne,
+  notLike,
+  or,
+  type AnyColumn,
+  type SQL,
+} from "drizzle-orm";
 
-import type { CoreCodexReadContext } from "../../mastraRead/ports.js";
+import type {
+  CoreCodexReadContext,
+  CoreReadDb,
+} from "../../mastraRead/ports.js";
+import { summaryPlain } from "../../summaryDocument.js";
 import { codexEntries, codexEntryTags, codexTags } from "../db/schema.js";
 import {
   fuseCodexHybrid,
@@ -17,6 +31,7 @@ import { requireCoreProjectId } from "./readContext.js";
 import {
   buildLikeOrCondition,
   ftsHitIds,
+  likeContains,
   orderByIds,
   parseTagsCacheNames,
 } from "./searchHelpers.js";
@@ -25,9 +40,8 @@ import type { CoreToolResult } from "./toolResult.js";
 /**
  * The four Codex read tools that pass through the author's hidden marking, in the shared core
  * (Mastra migration MP-4b PR-8b, DR-MP4-40): `search_codex`, `list_codex_by_type`,
- * `search_codex_by_tags` and `find_related_entries`. The SQL, the order of the statements, the strings and
- * the key order of every result are those of the renderer's executors they were moved from (the PR-0
- * golden and `toolExecutors.codexCharacterization.test.ts` fix them).
+ * `search_codex_by_tags` and `find_related_entries`. The PR-0 golden fixes the result shape and order
+ * for plain summaries; the LIKE paths read document-shaped summaries separately (A10b).
  *
  * Each tool checks its arguments first (an empty query, tag list or id is answered before the project is
  * looked at; `list_codex_by_type` checks none), then takes the project once (`requireCoreProjectId`) before
@@ -47,6 +61,44 @@ const SEARCH_CODEX_LIMIT = 20;
 const SEARCH_CODEX_DENSE_LIMIT = 30;
 /** The most related entries `find_related_entries` returns. */
 const RELATED_LIMIT = 20;
+
+async function readCodexLikeRows(
+  db: CoreReadDb,
+  scope: SQL | undefined,
+  terms: string[],
+  columns: AnyColumn[],
+  limit: number,
+  withVersion = false,
+) {
+  const { id, name, type, summary, version } = codexEntries;
+  const selectRows = () =>
+    db
+      .select({ id, name, type, summary, ...(withVersion && { version }) })
+      .from(codexEntries);
+  const rows = await selectRows()
+    .where(
+      and(
+        scope,
+        or(
+          buildLikeOrCondition(terms, columns),
+          and(
+            notLike(summary, "{%"),
+            or(...terms.map((term) => like(summary, `%${term}%`))),
+          ),
+        ),
+      ),
+    )
+    .limit(limit);
+  // JSON のキー順を問わず拾い、平文化してから残りの枠に足す。
+  const candidates = await selectRows().where(and(scope, like(summary, "{%")));
+  const seen = new Set(rows.map((row) => row.id));
+  const matches = candidates.filter((row) => {
+    if (seen.has(row.id) || row.summary === null) return false;
+    const plain = summaryPlain(row.summary);
+    return terms.some((term) => likeContains(plain, term));
+  });
+  return rows.concat(matches).slice(0, limit);
+}
 
 /**
  * The dense read's answer as the fusion takes it. Narrowed fail closed, like `ftsHitIds`: a result that is
@@ -156,27 +208,18 @@ export async function searchCodex(
     // `content` (the ProseMirror body) is matched too, so a short (1-2 code point) token, the LIKE-fallback
     // case and common in Japanese, can hit body text and not only metadata. The FTS route covers content
     // through `codex_fts`.
-    rows = await db
-      .select({
-        id: codexEntries.id,
-        name: codexEntries.name,
-        type: codexEntries.type,
-        summary: codexEntries.summary,
-      })
-      .from(codexEntries)
-      .where(
-        and(
-          eq(codexEntries.projectId, projectId),
-          buildLikeOrCondition(tokens.length > 0 ? tokens : [query], [
-            codexEntries.name,
-            codexEntries.summary,
-            codexEntries.tagsCache,
-            codexEntries.aliases,
-            codexEntries.content,
-          ]),
-        ),
-      )
-      .limit(SEARCH_CODEX_LIMIT);
+    rows = await readCodexLikeRows(
+      db,
+      eq(codexEntries.projectId, projectId),
+      tokens.length > 0 ? tokens : [query],
+      [
+        codexEntries.name,
+        codexEntries.tagsCache,
+        codexEntries.aliases,
+        codexEntries.content,
+      ],
+      SEARCH_CODEX_LIMIT,
+    );
   }
 
   const sparse: CodexHybridResult[] = rows.map((r) => ({
@@ -383,29 +426,18 @@ export async function findRelatedEntries(
 
   const typeFilter = params["type"] ? String(params["type"]).trim() : undefined;
 
-  const rows = await db
-    .select({
-      id: codexEntries.id,
-      name: codexEntries.name,
-      type: codexEntries.type,
-      summary: codexEntries.summary,
-      ...(ctx.exposure && { version: codexEntries.version }),
-    })
-    .from(codexEntries)
-    .where(
-      and(
-        eq(codexEntries.projectId, projectId),
-        ne(codexEntries.id, id),
-        buildLikeOrCondition(terms, [
-          codexEntries.name,
-          codexEntries.summary,
-          codexEntries.aliases,
-          codexEntries.tagsCache,
-        ]),
-        typeFilter ? eq(codexEntries.type, typeFilter) : undefined,
-      ),
-    )
-    .limit(RELATED_LIMIT);
+  const rows = await readCodexLikeRows(
+    db,
+    and(
+      eq(codexEntries.projectId, projectId),
+      ne(codexEntries.id, id),
+      typeFilter ? eq(codexEntries.type, typeFilter) : undefined,
+    ),
+    terms,
+    [codexEntries.name, codexEntries.aliases, codexEntries.tagsCache],
+    RELATED_LIMIT,
+    !!ctx.exposure,
+  );
 
   const content = (
     await dropHiddenCodexRows(ctx, rows, {

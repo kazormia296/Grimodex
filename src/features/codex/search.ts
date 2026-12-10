@@ -1,7 +1,8 @@
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { db } from "@/db/client";
 import { codexEntries } from "@/db/schema";
 import { invoke } from "@/lib/tauri";
-import { and, eq, inArray, like, or } from "drizzle-orm";
+import { and, eq, inArray, like, notLike, or } from "drizzle-orm";
 
 import type { CodexEntry } from "./api";
 
@@ -21,6 +22,28 @@ function orderByHitIds<T extends { id: string }>(
   });
 }
 
+/** 起動時に readDomain を引き込まないため、core/searchHelpers.ts の likeContains と揃える。 */
+function likeContains(text: string, token: string): boolean {
+  const fold = (s: string) => s.replace(/[A-Z]/gu, (c) => c.toLowerCase());
+  const [haystack = ""] = fold(text).split("\0", 1);
+  const [needle = "", nul] = fold(token).split("\0", 2);
+  const runs = needle.split("%");
+  let end = 0;
+  for (const [i, run] of runs.entries()) {
+    const literal = run
+      .replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")
+      .replace(/_/gu, ".");
+    const pattern = new RegExp(
+      literal + (nul !== undefined && i === runs.length - 1 ? "$" : ""),
+      "gsu",
+    );
+    pattern.lastIndex = end;
+    if (!pattern.test(haystack)) return false;
+    end = pattern.lastIndex;
+  }
+  return true;
+}
+
 /**
  * Search codex entries through the typed FTS repository, then hydrate the
  * complete Drizzle entity rows. `projectId` is required by app callsites; the
@@ -36,17 +59,31 @@ export async function searchCodexEntries(
 
   if (!projectId) {
     const pattern = `%${trimmed}%`;
-    return db
+    const { summary } = codexEntries;
+    const rows = await db
       .select()
       .from(codexEntries)
       .where(
         or(
           like(codexEntries.name, pattern),
-          like(codexEntries.summary, pattern),
+          and(notLike(summary, "{%"), like(summary, pattern)),
           like(codexEntries.tagsCache, pattern),
           like(codexEntries.content, pattern),
         ),
       );
+    const candidates = await db
+      .select()
+      .from(codexEntries)
+      .where(like(summary, "{%"));
+    const seen = new Set(rows.map((row) => row.id));
+    return rows.concat(
+      candidates.filter(
+        (row) =>
+          !seen.has(row.id) &&
+          row.summary !== null &&
+          likeContains(summaryPlain(row.summary), trimmed),
+      ),
+    );
   }
 
   const hits = await invoke<SparseSearchHit[]>("fts_search", {

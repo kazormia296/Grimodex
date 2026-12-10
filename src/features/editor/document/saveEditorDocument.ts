@@ -22,6 +22,9 @@ import {
   type TimelapseOwnSaveCapture,
 } from "@/features/timelapse/documentCoverage";
 import type { TimelapseDocumentIdentity } from "@/features/timelapse/bodyWriteMode";
+import { isElectron } from "@/lib/shell";
+import { blockProseRedo } from "../inlineAi/proseRedoGuard";
+import { proseRevertWatch } from "../inlineAi/proseRevertWatch";
 
 export interface TimelapseDocumentSaveOptions {
   /** Accepted doc.step capability from the loaded editor session. */
@@ -45,6 +48,7 @@ export interface EditorDocumentServices {
       writer?: "editor-autosave";
       unplacedBeatsDoc: string;
       proseStagingId?: string;
+      proseRevertStagingId?: string;
       timelapseSteps?: readonly unknown[];
     },
   ) => Promise<PersistedSceneBody>;
@@ -183,10 +187,25 @@ export async function saveEditorDocument(
       const unplacedBeatsDoc =
         stagedProse?.unplacedBeatsDoc ??
         services.readUnplacedBeatsDoc(binding.id);
-      const persistedSceneBody = await services.persistSceneBody(
-        binding.id,
-        doc,
-        {
+      const watch =
+        !stagedProse &&
+        binding.storage === "database" &&
+        binding.nodeType === "scene" &&
+        isElectron()
+          ? proseRevertWatch.get(binding.id)
+          : undefined;
+      const matched =
+        watch &&
+        proseRevertWatch.consume(binding.id, JSON.stringify(doc.toJSON()));
+      const proseRevertStagingId =
+        binding.loadedVersion != null ? matched : undefined;
+      const releaseRedo =
+        proseRevertStagingId && watch?.editor
+          ? blockProseRedo(watch.editor)
+          : undefined;
+      let persistedSceneBody: PersistedSceneBody | undefined;
+      try {
+        persistedSceneBody = await services.persistSceneBody(binding.id, doc, {
           baseVersion: binding.loadedVersion,
           ...timelapseOptions,
           // この関数の呼び手は作者自身の editor の autosave だけ（EAR-1）。
@@ -203,8 +222,11 @@ export async function saveEditorDocument(
             timelapseSteps: stagedProse.steps,
             beforeStagedProseSend: stagedProse.beforeSend,
           }),
-        },
-      );
+          ...(proseRevertStagingId && { proseRevertStagingId }),
+        });
+      } finally {
+        if (!persistedSceneBody?.proseReverted) releaseRedo?.();
+      }
       return {
         binding: {
           ...binding,

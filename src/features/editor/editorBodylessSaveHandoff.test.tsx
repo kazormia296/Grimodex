@@ -17,7 +17,7 @@ import {
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -275,6 +275,7 @@ const panelOrigin = createEditorInstanceId("test-panel");
  */
 function EventHost({ id }: { id: string }) {
   const row = h.row as unknown as EventRow;
+  const [title, setTitle] = useState(row.title);
   const versionRef = useRef(row.version);
   useEffect(() => {
     const instance = createEditorInstanceId("test-panel-version");
@@ -293,6 +294,7 @@ function EventHost({ id }: { id: string }) {
         { suppressDocumentNotification: true },
       );
       versionRef.current = result.version;
+      setTitle(title);
       announcePersistedBinding(
         { kind: "chronicle-event", id },
         panelOrigin,
@@ -306,7 +308,7 @@ function EventHost({ id }: { id: string }) {
   );
   return (
     <DraftTextField
-      value={row.title}
+      value={title}
       documentKey={{ kind: "chronicle-event", id }}
       onCommit={patchTitle}
       className="x"
