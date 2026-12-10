@@ -1,5 +1,6 @@
 //! Phase create / aggregate patch operations for narrative apply commits.
 
+use grimodex_core::summary_document::{normalize_summary_for_storage, SummaryOrigin};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -190,6 +191,10 @@ pub(crate) fn apply_phase_create_in_tx(
         ensure_definition_in_project(conn, project_id, &item.definition_id)?;
     }
 
+    let summary = payload
+        .summary_override
+        .as_deref()
+        .map(|value| normalize_summary_for_storage(value, &SummaryOrigin::Unmarked, None));
     // Extraction slice: never invent content/context overrides.
     conn.execute(
         "INSERT INTO codex_entry_phases
@@ -201,7 +206,7 @@ pub(crate) fn apply_phase_create_in_tx(
             entry_id,
             payload.anchor_node_id,
             payload.label,
-            payload.summary_override,
+            summary,
             now,
         ],
     )?;
@@ -257,7 +262,9 @@ pub(crate) fn apply_phase_patch_in_tx(
     let next_label = payload.label.clone().unwrap_or(live_label);
     let next_summary = match &payload.summary {
         PhaseSummaryPatch::Leave => live_summary,
-        PhaseSummaryPatch::Set { value } => value.clone(),
+        PhaseSummaryPatch::Set { value } => value.as_deref().map(|value| {
+            normalize_summary_for_storage(value, &SummaryOrigin::Unmarked, live_summary.as_deref())
+        }),
     };
 
     let updated = conn.execute(

@@ -3,6 +3,7 @@ mod snapshot_restore;
 #[path = "../test-support/adapter.rs"]
 mod test_support;
 
+use grimodex_core::summary_document::summary_doc_from_plain;
 use grimodex_db::narrative_extraction::{
     self, AppendDecisionPayload, ApplyCommitPayload, CommitApplicationRef, CommitOperation,
     CreateRunPayload, CreateTaskSeed, EntityBindingSeed, PrepareCommitPayload, ProposalSeed,
@@ -242,6 +243,17 @@ fn prepare_then_apply(db: &Database, prepare: PrepareCommitPayload) -> anyhow::R
     )
 }
 
+fn phase_summary(db: &Database, phase_id: &str) -> Option<String> {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT summary_override FROM codex_entry_phases WHERE id = ?1",
+            [phase_id],
+            |row| row.get(0),
+        )?)
+    })
+    .expect("read phase summary")
+}
+
 #[test]
 fn entity_base_detail_and_phase_atomic_commit() {
     let db = migrated_db();
@@ -329,6 +341,10 @@ fn entity_base_detail_and_phase_atomic_commit() {
     );
     assert_eq!(applied["status"], "applied");
     assert_eq!(applied["created"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        phase_summary(&db, "phase-1"),
+        Some(summary_doc_from_plain("導入"))
+    );
 
     db.with_conn(|conn| {
         let detail_count: i64 =
@@ -580,6 +596,127 @@ fn patch_and_create_phase_same_commit() {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn phase_summaries_round_trip_through_nex_undo() {
+    let db = migrated_db();
+    db.execute(
+        "INSERT INTO codex_entries (id, project_id, type, name)
+         VALUES ('entry-summary', 'project-1', 'character', 'Entry')",
+        &[],
+        "run",
+    )
+    .unwrap();
+    let before = summary_doc_from_plain("Before");
+    db.execute(
+        "INSERT INTO codex_entry_phases (id, entry_id, summary_override)
+         VALUES ('phase-to-null', 'entry-summary', ?1),
+                ('phase-to-doc', 'entry-summary', NULL),
+                ('phase-to-empty', 'entry-summary', ?1),
+                ('phase-leave', 'entry-summary', 'Legacy')",
+        &[json!(before)],
+        "run",
+    )
+    .unwrap();
+
+    let items = [
+        (
+            "codex.phase.create",
+            json!({
+                "phaseId": "phase-created", "entryId": "entry-summary", "label": "Created",
+                "summaryOverride": "New",
+            }),
+        ),
+        (
+            "codex.phase.create",
+            json!({
+                "phaseId": "phase-inherited", "entryId": "entry-summary", "label": "Inherited",
+            }),
+        ),
+        (
+            "codex.phase.create",
+            json!({
+                "phaseId": "phase-empty", "entryId": "entry-summary", "label": "Empty",
+                "summaryOverride": "",
+            }),
+        ),
+        (
+            "codex.phase.patch",
+            json!({
+                "phaseId": "phase-to-null", "baseVersion": 0, "detailOverrides": [],
+                "summary": { "kind": "set", "value": null },
+            }),
+        ),
+        (
+            "codex.phase.patch",
+            json!({
+                "phaseId": "phase-to-doc", "baseVersion": 0, "detailOverrides": [],
+                "summary": { "kind": "set", "value": "After" },
+            }),
+        ),
+        (
+            "codex.phase.patch",
+            json!({
+                "phaseId": "phase-to-empty", "baseVersion": 0, "detailOverrides": [],
+                "summary": { "kind": "set", "value": "" },
+            }),
+        ),
+        (
+            "codex.phase.patch",
+            json!({
+                "phaseId": "phase-leave", "baseVersion": 0, "detailOverrides": [], "label": "Renamed",
+            }),
+        ),
+    ];
+    let pairs = seed_approved_proposals(&db, "run-summary", "set-summary", &items);
+    let ops = pairs
+        .into_iter()
+        .zip(items)
+        .map(|((id, revision), (kind, payload))| (id, revision, kind.to_string(), payload))
+        .collect();
+    let applied = prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-summary",
+            "digest-summary",
+            "set-summary",
+            "run-summary",
+            ops,
+            vec![],
+        ),
+    );
+    let commit_id = applied["commitId"].as_str().unwrap();
+    assert_eq!(
+        phase_summary(&db, "phase-created"),
+        Some(summary_doc_from_plain("New"))
+    );
+    assert_eq!(phase_summary(&db, "phase-inherited"), None);
+    assert_eq!(phase_summary(&db, "phase-empty").as_deref(), Some(""));
+    assert_eq!(phase_summary(&db, "phase-to-null"), None);
+    assert_eq!(
+        phase_summary(&db, "phase-to-doc"),
+        Some(summary_doc_from_plain("After"))
+    );
+    assert_eq!(phase_summary(&db, "phase-to-empty").as_deref(), Some(""));
+    assert_eq!(phase_summary(&db, "phase-leave").as_deref(), Some("Legacy"));
+
+    let undone = narrative_extraction::narrative_extraction_undo_commit(
+        &db,
+        replay_payload(commit_id, "phase-summary-undo"),
+    )
+    .expect("undo phase commit");
+    assert_eq!(undone["status"], "undone");
+    assert_eq!(phase_rows(&db, "phase-created"), 0);
+    assert_eq!(phase_rows(&db, "phase-inherited"), 0);
+    assert_eq!(phase_rows(&db, "phase-empty"), 0);
+    assert_eq!(
+        phase_summary(&db, "phase-to-null").as_deref(),
+        Some(before.as_str())
+    );
+    assert_eq!(phase_summary(&db, "phase-to-doc"), None);
+    assert_eq!(phase_summary(&db, "phase-to-empty"), Some(before));
+    assert_eq!(phase_summary(&db, "phase-leave").as_deref(), Some("Legacy"));
 }
 
 #[test]
