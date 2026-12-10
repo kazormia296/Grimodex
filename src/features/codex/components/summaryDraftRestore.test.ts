@@ -103,7 +103,9 @@ function reorderedMarkedSummary() {
 
 it("Codex の同じ mark のキー順・空白の差は競合にしない", async () => {
   const base = restoredSummary(markedSummary("mock/one"));
-  vi.mocked(getCodexEntry).mockResolvedValue(storedRow(reorderedMarkedSummary()));
+  vi.mocked(getCodexEntry).mockResolvedValue(
+    storedRow(reorderedMarkedSummary()),
+  );
 
   await expect(
     base.assertStillBased({ summary: "下書き" }),
@@ -112,7 +114,9 @@ it("Codex の同じ mark のキー順・空白の差は競合にしない", asyn
 
 it("保存先が土台から動いても、取り戻した出典付き文書と同等なら許す", async () => {
   const base = restoredSummary("前の文");
-  vi.mocked(getCodexEntry).mockResolvedValue(storedRow(reorderedMarkedSummary()));
+  vi.mocked(getCodexEntry).mockResolvedValue(
+    storedRow(reorderedMarkedSummary()),
+  );
 
   await expect(
     base.assertStillBased({ summary: markedSummary("mock/one") }, "document"),

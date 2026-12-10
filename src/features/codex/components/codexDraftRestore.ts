@@ -26,6 +26,7 @@ export type CodexTextField = "summary" | "content" | "notes";
 const FIELDS: readonly CodexTextField[] = ["summary", "content", "notes"];
 
 type Texts = Partial<Record<CodexTextField, string | null>>;
+type SummaryDraftFormat = "plain" | "document";
 
 /** 読み込み時と同じ形にする（本文とメモの `{}` は空）。 */
 function textOf(source: Texts, field: CodexTextField): string {
@@ -49,8 +50,15 @@ export interface CodexDraftBase {
   /** 保存先を読み直している数。読み直す間は下書きを移さない。 */
   reloading: number;
   load: (latest: Texts, fields?: readonly CodexTextField[]) => void;
-  wrote: (data: object, writtenRow?: { summary: string | null }) => void;
-  assertStillBased: (data: Texts) => Promise<void>;
+  wrote: (
+    data: object,
+    writtenRow?: { summary: string | null },
+    summaryFormat?: SummaryDraftFormat,
+  ) => void;
+  assertStillBased: (
+    data: Texts,
+    summaryFormat?: SummaryDraftFormat,
+  ) => Promise<void>;
 }
 
 export function createCodexDraftBase(
@@ -76,7 +84,7 @@ export function createCodexDraftBase(
         base.restored.delete(field);
       }
     },
-    wrote(data, writtenRow) {
+    wrote(data, writtenRow, summaryFormat = "plain") {
       const written = data as Texts;
       for (const field of FIELDS) {
         if (written[field] === undefined) continue;
@@ -84,12 +92,16 @@ export function createCodexDraftBase(
           // 平文を送っても Native が現在の出典付き保存値を維持することがある。
           base.storedSummary = writtenRow ? textOf(writtenRow, field) : null;
         }
-        base.saved[field] = textOf(written, field);
+        const value = textOf(written, field);
+        base.saved[field] =
+          field === "summary" && summaryFormat === "document"
+            ? summaryPlain(value)
+            : value;
         base.restored.delete(field);
       }
     },
     // 版は項目全体で進むので、欄の値で比べる（DR-M4G-23）。
-    async assertStillBased(data) {
+    async assertStillBased(data, summaryFormat = "plain") {
       const fields = FIELDS.filter(
         (field) => data[field] !== undefined && base.restored.has(field),
       );
@@ -103,7 +115,12 @@ export function createCodexDraftBase(
           if (field === "summary") {
             return (
               !samePhaseSummary(stored, base.storedSummary) &&
-              !samePhaseSummary(stored, summaryDocFromPlain(draft))
+              !samePhaseSummary(
+                stored,
+                summaryFormat === "document"
+                  ? draft
+                  : summaryDocFromPlain(draft),
+              )
             );
           }
           return stored !== base.saved[field] && stored !== draft;
