@@ -8,10 +8,7 @@ import { generateSynopsisFromContent } from "@/features/chat/chatApi";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { getCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
-import {
-  listCodexIdsHiddenFromAi,
-  listCodexIdsHiddenFromAiWithEvidence,
-} from "../context/codexHiddenFromAi";
+import { listCodexIdsHiddenFromAiWithEvidence } from "../context/codexHiddenFromAi";
 import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
 import type { CodexEntryPhase } from "../phaseApi";
 import { extractPlainText } from "../prosemirrorTextExtractor";
@@ -21,18 +18,6 @@ interface CodexGenerateSummaryButtonProps {
   phases: CodexEntryPhase[] | undefined;
   emptyBaseSummaryWithBody: boolean;
   onSummaryChange: (value: string) => void;
-}
-
-async function canShowButton(id: string, projectId: string): Promise<boolean> {
-  try {
-    const hidden = await listCodexIdsHiddenFromAi({
-      entryIds: [id],
-      projectId,
-    });
-    return !hidden.has(id);
-  } catch {
-    return false;
-  }
 }
 
 async function isSavedBaseVisible(
@@ -65,45 +50,42 @@ export function CodexGenerateSummaryButton({
 }: CodexGenerateSummaryButtonProps) {
   const { t } = useTranslation();
   const { id, projectId, version, contextMode } = entry;
-  const eligible =
-    emptyBaseSummaryWithBody && !isCodexContextModeHiddenFromAi(contextMode);
   // 競合時、詳細欄は下書きの版を保つが、一覧には外部の保存が届く。
   const saved = useCodexStore((s) =>
     s.entries.find((e) => e.id === id && e.projectId === projectId),
   );
-  const [approval, setApproval] = useState<AbortSignal | null>(null);
+  const eligible =
+    emptyBaseSummaryWithBody &&
+    !isCodexContextModeHiddenFromAi(contextMode) &&
+    (!saved || !isCodexContextModeHiddenFromAi(saved.contextMode));
   const [isGenerating, setIsGenerating] = useState(false);
-  const busy = useRef(false);
+  const pending = useRef<AbortController | null>(null);
 
-  // 同じ項目に戻った場合も、切替前の表示・クリックの判定結果は使わない。
-  useLayoutEffect(() => {
-    setApproval(null);
-    if (!eligible) return;
-    const owner = new AbortController();
-    void canShowButton(id, projectId).then((visible) => {
-      if (visible && !owner.signal.aborted) setApproval(owner.signal);
-    });
-    return () => owner.abort();
-  }, [
-    eligible,
-    id,
-    projectId,
-    contextMode,
-    version,
-    saved?.version,
-    saved?.contextMode,
-    phases,
-  ]);
+  // 表示は同期で決める。切替・破棄は、押下済みの要求だけを失効させる。
+  useLayoutEffect(
+    () => () => pending.current?.abort(),
+    [
+      eligible,
+      id,
+      projectId,
+      contextMode,
+      version,
+      saved?.version,
+      saved?.contextMode,
+      phases,
+    ],
+  );
 
-  if (!eligible || !approval || approval.aborted) return null;
+  if (!eligible) return null;
   return (
     <button
       type="button"
       data-testid="codex-generate-summary"
       disabled={isGenerating}
       onClick={async () => {
-        if (busy.current || writeBlocked()) return;
-        busy.current = true;
+        if (pending.current || writeBlocked()) return;
+        const owner = new AbortController();
+        pending.current = owner;
         setIsGenerating(true);
         try {
           const generated = await generateSynopsisFromContent(
@@ -111,14 +93,10 @@ export function CodexGenerateSummaryButton({
             extractPlainText(entry.content ?? "{}"),
             projectId,
             {
-              checkSaved: async () => {
-                if (approval.aborted) return false;
-                const visible = await isSavedBaseVisible(id, projectId);
-                if (!visible && !approval.aborted) setApproval(null);
-                return visible;
-              },
+              checkSaved: async () =>
+                !owner.signal.aborted && isSavedBaseVisible(id, projectId),
               canSendNow: () =>
-                !approval.aborted &&
+                !owner.signal.aborted &&
                 getCurrentProjectId() === projectId &&
                 !writeBlocked(),
             },
@@ -127,7 +105,7 @@ export function CodexGenerateSummaryButton({
         } catch {
           toast.error(t("codex.detail.aiSummaryFailed"));
         } finally {
-          busy.current = false;
+          pending.current = null;
           setIsGenerating(false);
         }
       }}

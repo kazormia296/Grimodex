@@ -170,6 +170,7 @@ const phaseState = {
     },
   ]),
   resolutionMode: "reading" as const,
+  projectResolutionModeMissing: false,
   updatePhase: vi.fn(),
   loadPhasesForEntry: vi.fn(async () => {}),
 };
@@ -241,7 +242,6 @@ describe("DetailsTab 概要生成", () => {
       onContentChange={vi.fn()}
     />
   );
-  const check = () => vi.spyOn(visibility, "listCodexIdsHiddenFromAi");
   function holdPhaseRead() {
     let release!: () => void;
     const pending = new Promise<CodexEntryPhase[]>((resolve) => {
@@ -282,8 +282,10 @@ describe("DetailsTab 概要生成", () => {
     vi.mocked(blockIfPolicyOff).mockReset();
     vi.mocked(blockIfUnlicensed).mockReset();
     vi.spyOn(toast, "error");
+    codexState.entries = [];
     codexState.previewPhaseByEntry = {};
     phaseState.phasesByEntry = { "entry-1": [] };
+    phaseState.projectResolutionModeMissing = false;
     await db.delete(codexEntries).where(eq(codexEntries.id, base.id));
     await db.insert(codexEntries).values(base);
   });
@@ -292,27 +294,35 @@ describe("DetailsTab 概要生成", () => {
     vi.restoreAllMocks();
   });
 
-  it.each(["hidden", "missing", "failure"])(
-    "DB の判定が %s なら表示しない",
-    async (reason) => {
-      const lookup = check();
-      if (reason === "hidden") await setDbMode("hidden");
-      if (reason === "missing")
-        await db.delete(codexEntries).where(eq(codexEntries.id, base.id));
-      if (reason === "failure")
-        lookup.mockRejectedValueOnce(new Error("読取失敗"));
-      await act(async () => {
-        render(tab());
-      });
-      expect(lookup).toHaveBeenCalledWith({
-        entryIds: [base.id],
-        projectId: base.projectId,
-      });
+  it.each(["hidden", "unknown"])(
+    "詳細欄と一覧のどちらかが %s ならすぐ隠し、両方公開なら判定を待たずに出す",
+    (contextMode) => {
+      const lookup = vi.spyOn(visibility, "listCodexIdsHiddenFromAi");
+      const evidence = vi.spyOn(
+        visibility,
+        "listCodexIdsHiddenFromAiWithEvidence",
+      );
+      codexState.entries = [base];
+      const { rerender } = render(tab({ ...base, contextMode }));
       expect(screen.queryByTestId(buttonId)).toBeNull();
+      rerender(tab());
+      expect(screen.getByTestId(buttonId)).toBeEnabled();
+      codexState.entries = [{ ...base, contextMode }];
+      rerender(tab());
+      expect(screen.queryByTestId(buttonId)).toBeNull();
+      // 絞り込み等で対象行が一覧に無い時は詳細欄の値だけを見る。
+      codexState.entries = [{ ...base, projectId: "other", contextMode }];
+      rerender(tab());
+      expect(screen.getByTestId(buttonId)).toBeEnabled();
+      rerender(tab({ ...base, contextMode }));
+      expect(screen.queryByTestId(buttonId)).toBeNull();
+      expect(lookup).not.toHaveBeenCalled();
+      expect(evidence).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
     },
   );
 
-  it("hidden の Phase だけなら Base を送り、不明な Phase に変われば表示しない", async () => {
+  it("hidden の Phase だけなら Base の名前と本文だけを送る", async () => {
     const saved = {
       ...phase,
       anchorNodeId: null,
@@ -323,11 +333,8 @@ describe("DetailsTab 概要生成", () => {
     vi.spyOn(phaseApi, "listPhasesByEntryIds").mockImplementation(
       async () => phaseState.phasesByEntry["entry-1"],
     );
-    const { rerender } = render(tab());
-    const button = await screen.findByTestId(buttonId);
-    await act(async () => {
-      fireEvent.click(button);
-    });
+    render(tab());
+    await act(async () => fireEvent.click(screen.getByTestId(buttonId)));
     expect(send).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         messages: [
@@ -342,12 +349,25 @@ describe("DetailsTab 概要生成", () => {
       { projectId: base.projectId, pathId: "synopsis" },
     );
     expect(onSummaryChange).toHaveBeenCalledWith("概要");
-    phaseState.phasesByEntry = {
-      "entry-1": [{ ...saved, contextModeOverride: "unknown" }],
-    };
-    await act(async () => rerender(tab()));
-    expect(screen.queryByTestId(buttonId)).toBeNull();
   });
+
+  it.each(["Phase override", "作品の解決モード", "行の消失"])(
+    "%s を解決できなくても表示し、押したら通知も送信もしない",
+    async (reason) => {
+      if (reason === "Phase override")
+        vi.spyOn(phaseApi, "listPhasesByEntryIds").mockResolvedValue([
+          { ...phase, contextModeOverride: "unknown" },
+        ]);
+      else if (reason === "作品の解決モード")
+        phaseState.projectResolutionModeMissing = true;
+      else await db.delete(codexEntries).where(eq(codexEntries.id, base.id));
+      render(tab());
+      await act(async () => fireEvent.click(screen.getByTestId(buttonId)));
+      expect(send).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(screen.getByTestId(buttonId)).toBeEnabled();
+    },
+  );
 
   it.each(["方針", "ライセンス"])(
     "%s の拒否時は再判定も送信もしない",
@@ -366,7 +386,7 @@ describe("DetailsTab 概要生成", () => {
     },
   );
 
-  it("表示後に DB だけ hidden に変われば送らない", async () => {
+  it("一覧に対象がなく、表示後に DB だけ hidden に変われば送らない", async () => {
     render(tab());
     const button = await screen.findByTestId(buttonId);
     await setDbMode("hidden");
@@ -374,7 +394,7 @@ describe("DetailsTab 概要生成", () => {
       fireEvent.click(button);
     });
     expect(send).not.toHaveBeenCalled();
-    expect(screen.queryByTestId(buttonId)).toBeNull();
+    expect(screen.getByTestId(buttonId)).toBeEnabled();
     expect(toast.error).not.toHaveBeenCalled();
   });
 
@@ -387,7 +407,8 @@ describe("DetailsTab 概要生成", () => {
     });
     await act(async () => fireEvent.click(button));
     expect(send).not.toHaveBeenCalled();
-    expect(screen.queryByTestId(buttonId)).toBeNull();
+    expect(screen.getByTestId(buttonId)).toBeEnabled();
+    expect(toast.error).not.toHaveBeenCalled();
   });
 
   it.each(["hidden", "版違い", "削除"])(
@@ -417,7 +438,7 @@ describe("DetailsTab 概要生成", () => {
         await act(async () => fireEvent.click(button));
         expect(send).toHaveBeenCalledOnce();
       } else {
-        expect(screen.queryByTestId(buttonId)).toBeNull();
+        expect(screen.getByTestId(buttonId)).toBeEnabled();
         expect(toast.error).not.toHaveBeenCalled();
       }
     },
@@ -461,7 +482,6 @@ describe("DetailsTab 概要生成", () => {
         if (change === "欄のモード") next.contextMode = "hidden";
         if (change === "版") next.version++;
         rerender(tab(next));
-        expect(screen.queryByTestId(buttonId)).toBeNull();
       }
       await act(async () => release());
       expect(send).not.toHaveBeenCalled();
@@ -470,13 +490,16 @@ describe("DetailsTab 概要生成", () => {
     },
   );
 
-  it("表示の判定が別項目への切替後に返ってもボタンを出さない", async () => {
-    const { release, read } = holdPhaseRead();
+  it("判定中に別項目を経て元に戻っても、切替前の要求は送らない", async () => {
     const { rerender } = render(tab());
+    const { release, read } = holdPhaseRead();
+    fireEvent.click(screen.getByTestId(buttonId));
     await waitFor(() => expect(read).toHaveBeenCalled());
-    rerender(tab({ ...base, id: "missing" }));
+    rerender(tab({ ...base, id: "other" }));
+    rerender(tab());
     await act(async () => release());
-    expect(screen.queryByTestId(buttonId)).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    expect(screen.getByTestId(buttonId)).toBeEnabled();
   });
 
   it.each(["共通判定", "行照合"])(
@@ -501,17 +524,16 @@ describe("DetailsTab 概要生成", () => {
     },
   );
 
-  it("判定前は表示せず、クリック後の再判定中は連打しても一度だけ送る", async () => {
-    const show = holdPhaseRead();
-    render(tab());
-    expect(screen.queryByTestId(buttonId)).toBeNull();
-    await act(async () => show.release());
-    const button = screen.getByTestId(buttonId);
+  it("押すまで判定を始めず、判定中に連打しても一度だけ送る", async () => {
     const check = holdPhaseRead();
+    render(tab());
+    const button = screen.getByTestId(buttonId);
+    expect(check.read).not.toHaveBeenCalled();
     fireEvent.click(button);
     expect(button).toBeDisabled();
     fireEvent.click(button);
     expect(send).not.toHaveBeenCalled();
+    await waitFor(() => expect(check.read).toHaveBeenCalledOnce());
     await act(async () => check.release());
     expect(send).toHaveBeenCalledTimes(1);
     expect(button).toBeEnabled();
