@@ -658,12 +658,12 @@ struct PositionedEvent<'a> {
 }
 
 impl PositionedEvent<'_> {
-    fn recent(&self) -> bool {
+    fn known_by_date(&self) -> bool {
         matches!(self.relation, ChronicleRelation::Before | ChronicleRelation::Concurrent)
     }
 
     fn known(&self) -> bool {
-        self.recent() || self.current
+        self.known_by_date() || self.current
     }
 }
 
@@ -709,7 +709,7 @@ fn derive_unresolved_causal(events: &[PositionedEvent<'_>], relations: &[Relatio
         let (Some(cause), Some(effect)) = (by_id.get(&r.cause_id), by_id.get(&r.effect_id)) else {
             continue;
         };
-        if cause.known() && !effect.current && effect.relation == ChronicleRelation::After {
+        if cause.known_by_date() && !effect.current && effect.relation == ChronicleRelation::After {
             out.push(CausalPair {
                 cause_title: truncate(&cause.event.title, TITLE_CAP),
                 effect_title: truncate(&effect.event.title, TITLE_CAP),
@@ -806,7 +806,7 @@ fn derive_chronicle_snapshot(
                 derive_character_state_at(cid, anchor, &input.events, calendar);
             let pset = participants_by_codex.get(cid.as_str()).unwrap_or(&empty);
             let location = ordered.iter().find(|e| {
-                e.known() && e.event.location_codex_id.is_some()
+                e.known_by_date() && e.event.location_codex_id.is_some()
                     && (e.event.primary_codex_id.as_ref() == Some(cid) || pset.contains(&e.event.id))
             }).and_then(|e| e.event.location_codex_id.as_ref())
               .and_then(|id| input.codex_names.get(id)).cloned();
@@ -827,7 +827,7 @@ fn derive_chronicle_snapshot(
     let stamped: HashSet<_> = input.scene_events.iter().map(|link| &link.event_id).collect();
     let mut offpage: Vec<_> = ordered.iter()
         .filter(|e| !stamped.contains(&e.event.id))
-        .filter(|e| anchor.source == ChronicleAnchorSource::None || e.recent())
+        .filter(|e| anchor.source == ChronicleAnchorSource::None || e.known_by_date())
         .collect();
     offpage.sort_by_key(|e| (e.event.kind == "generic", !e.event.has_date()));
     let render = |e: &PositionedEvent<'_>| snapshot_event(e.event, anchor, calendar, lang);
@@ -841,7 +841,7 @@ fn derive_chronicle_snapshot(
             formatted_date,
         },
         characters,
-        recent_events: ordered.iter().filter(|e| e.event.kind == "generic" && e.recent())
+        recent_events: ordered.iter().filter(|e| e.event.kind == "generic" && e.known_by_date())
             .take(MAX_RECENT).map(render).collect(),
         unresolved_causal: derive_unresolved_causal(ordered, &input.relations),
         offpage: offpage.into_iter().take(MAX_OFFPAGE).map(render).collect(),
@@ -965,7 +965,9 @@ mod tests {
             value->>'$.chronicleStartTime' AS chronicle_start_time,
             value->>'$.chronicleStartMinute' AS chronicle_start_minute,
             coalesce(value->>'$.chronicleStartGranularity', 'none') AS chronicle_start_granularity,
-            NULL AS chronicle_end_time, NULL AS chronicle_end_minute, 'none' AS chronicle_end_granularity,
+            value->>'$.chronicleEndTime' AS chronicle_end_time,
+            value->>'$.chronicleEndMinute' AS chronicle_end_minute,
+            coalesce(value->>'$.chronicleEndGranularity', 'none') AS chronicle_end_granularity,
             coalesce(value->>'$.chroniclePrecision', 'exact') AS chronicle_precision
             FROM json_each(?1) WHERE type = 'object'", [nodes.to_string()]).unwrap();
         grimodex_db::chronicle_read::live_scenes(&db, "fixture").unwrap()
@@ -1158,7 +1160,8 @@ mod tests {
                 {"id":"period", "ordinal":"a9", "startTime":5, "startGranularity":"day",
                  "endTime":10, "endGranularity":"day"},
                 {"id":"future", "title":"Future", "startTime":40, "startGranularity":"day"},
-                {"id":"born", "kind":"birth", "primaryCodexId":"hero", "startTime":0, "startGranularity":"day"},
+                {"id":"born", "kind":"birth", "primaryCodexId":"hero", "startTime":0, "startGranularity":"day",
+                 "locationCodexId":"village"},
                 {"id":"died", "kind":"death", "primaryCodexId":"hero", "startTime":1,
                  "startGranularity":"day", "precision":"unknown"},
                 {"id":"legacy", "precision":"exact"}
@@ -1166,7 +1169,7 @@ mod tests {
             "sceneEvents":[{"sceneId":"s","eventId":"now"}, {"sceneId":"s","eventId":"legacy"}],
             "relations":[{"causeId":"now","effectId":"future"}, {"causeId":"period","effectId":"now"},
                          {"causeId":"now","effectId":"legacy"}],
-            "codexNames":{"port":"Port"}
+            "codexNames":{"hero":"Hero", "port":"Port", "village":"Village"}
         })).unwrap();
         let scenes = fixture_scenes(&serde_json::json!([{
             "id":"s", "nodeType":"scene", "sortOrder":"a0",
@@ -1177,12 +1180,11 @@ mod tests {
         assert_eq!(state.recent_events.len(), 1);
         assert_eq!(state.recent_events[0].event_id, "period");
         assert_eq!(state.characters.len(), 1);
+        assert_eq!(state.characters[0].name, "Hero");
         // "died" は現在地以前の不明の死亡なので、生死は "unknown"（CED/2）。
         assert_eq!(state.characters[0].status, "unknown");
-        assert_eq!(state.characters[0].location.as_deref(), Some("Port"));
-        assert_eq!(state.unresolved_causal.len(), 1);
-        assert_eq!(state.unresolved_causal[0].cause_title, "Later");
-        assert_eq!(state.unresolved_causal[0].effect_title, "Future");
+        assert_eq!(state.characters[0].location.as_deref(), Some("Village"));
+        assert!(state.unresolved_causal.is_empty());
     }
 
     fn cal_months() -> CalendarInput {

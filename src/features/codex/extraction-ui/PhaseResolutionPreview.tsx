@@ -1,4 +1,5 @@
 import type { CodexEntryPhase, CodexPhaseDetailOverride } from "@/db/schema";
+import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import {
   resolveApplicablePhases,
   type ApplicablePhaseResolution,
@@ -27,7 +28,7 @@ function formatResolved(state: ResolvedCodexState): string {
     .map(([id, value]) => `${id}=${value ?? "(null)"}`)
     .join(", ");
   return [
-    `summary: ${state.summary ?? "(null)"}`,
+    `summary: ${summaryPlainOrNull(state.summary) ?? "(null)"}`,
     `active: ${state.activePhaseLabel ?? "(base)"}`,
     details ? `details: ${details}` : "details: (none)",
   ].join(" · ");

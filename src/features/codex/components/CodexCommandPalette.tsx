@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Search } from "lucide-react";
 import { motion } from "motion/react";
 import type { CodexEntry } from "@/features/codex/api";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { getTypeLabel } from "@/features/chat/utils/typeLabels";
 import { DURATIONS, EASINGS, useReducedMotion } from "@/lib/animation";
 
@@ -87,29 +88,32 @@ export function CodexCommandPalette({
         </div>
         {results.length > 0 && (
           <ul className="max-h-64 overflow-y-auto p-1">
-            {results.map((entry) => (
-              <li key={entry.id}>
-                <button
-                  type="button"
-                  data-testid={`codex-command-result-${entry.id}`}
-                  onClick={() => {
-                    onSelect(entry);
-                    onClose();
-                  }}
-                  className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm hover:bg-accent"
-                >
-                  <span className="rounded-full bg-muted px-1.5 py-0.5 text-[9px] font-medium">
-                    {getTypeLabel(entry.type)}
-                  </span>
-                  <span className="truncate font-medium">{entry.name}</span>
-                  {entry.summary && (
-                    <span className="truncate text-xs text-muted-foreground">
-                      {entry.summary}
+            {results.map((entry) => {
+              const summary = summaryPlain(entry.summary ?? "");
+              return (
+                <li key={entry.id}>
+                  <button
+                    type="button"
+                    data-testid={`codex-command-result-${entry.id}`}
+                    onClick={() => {
+                      onSelect(entry);
+                      onClose();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm hover:bg-accent"
+                  >
+                    <span className="rounded-full bg-muted px-1.5 py-0.5 text-[9px] font-medium">
+                      {getTypeLabel(entry.type)}
                     </span>
-                  )}
-                </button>
-              </li>
-            ))}
+                    <span className="truncate font-medium">{entry.name}</span>
+                    {summary && (
+                      <span className="truncate text-xs text-muted-foreground">
+                        {summary}
+                      </span>
+                    )}
+                  </button>
+                </li>
+              );
+            })}
           </ul>
         )}
         {query.trim() !== "" && results.length === 0 && (

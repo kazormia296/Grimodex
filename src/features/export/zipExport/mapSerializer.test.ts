@@ -1,10 +1,54 @@
 import { describe, it, expect } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { buildMapJSON, buildMapSVG } from "@/features/map/mapExport";
 import { buildMapNodesFromData } from "@/features/map/boardToReactFlow";
 import { DEFAULT_SHOW } from "@/features/map/types";
 import { assignBoardSlugs } from "./mapSerializer";
 
 describe("mapSerializer (pure export path)", () => {
+  it("Codex ノードの概要を Map JSON に平文で出力する", () => {
+    const nodes = buildMapNodesFromData({
+      positions: [
+        {
+          id: "pos-1",
+          boardId: "b1",
+          nodeRefType: "codex",
+          treeNodeId: null,
+          codexEntryId: "entry-1",
+          snippetId: null,
+          stickyId: null,
+          aiBranchId: null,
+          x: 0,
+          y: 0,
+          pinned: 0,
+          zIndex: 0,
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+      ],
+      userEdges: [],
+      treeNodes: [],
+      codexEntries: [
+        {
+          id: "entry-1",
+          name: "テスト項目",
+          type: "character",
+          summary: summaryDocFromPlain("テストの概要"),
+        },
+      ],
+      snippets: [],
+      stickies: [],
+      aiBranches: [],
+      frames: [],
+      phasesByEntry: {},
+      show: DEFAULT_SHOW,
+    });
+
+    expect(JSON.parse(buildMapJSON(nodes, [])).nodes).toMatchObject([
+      { id: "codex:entry-1", data: { summary: "テストの概要" } },
+    ]);
+  });
+
   it("generates JSON and SVG from board nodes", () => {
     const nodes = buildMapNodesFromData({
       positions: [

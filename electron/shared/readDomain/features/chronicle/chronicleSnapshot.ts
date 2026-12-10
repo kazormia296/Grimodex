@@ -179,12 +179,11 @@ export function deriveLastKnownLocation(
   participantEventIds: Set<string>,
   codexNames: Map<string, string>,
   calendar: ChronicleCalendar | null = null,
-  positionOf: PositionOf = snapshotPosition(anchor, calendar),
 ): string | null {
   let best: EventRow | null = null;
   for (const e of events) {
     if (e.locationCodexId == null) continue;
-    if (!isKnown(positionOf(e))) continue;
+    if (!isKnown(classifyEventRelation(e, anchor, calendar))) continue;
     const involved =
       e.primaryCodexId === characterId || participantEventIds.has(e.id);
     if (!involved) continue;
@@ -245,6 +244,8 @@ function deriveRecentEvents(
 }
 
 function deriveUnresolvedCausal(
+  anchor: ChronicleAnchor,
+  calendar: ChronicleCalendar | null,
   positionOf: PositionOf,
   events: EventRow[],
   relations: EventRelationRow[],
@@ -256,7 +257,10 @@ function deriveUnresolvedCausal(
     const effect = byId.get(r.effectId);
     if (!cause || !effect) continue;
     // 原因は起きた（<=anchor）が結果は未到来（>anchor）。
-    if (isKnown(positionOf(cause)) && positionOf(effect) === "after") {
+    if (
+      isKnown(classifyEventRelation(cause, anchor, calendar)) &&
+      positionOf(effect) === "after"
+    ) {
       out.push({
         causeTitle: truncate(cause.title, TITLE_CAP),
         effectTitle: truncate(effect.title, TITLE_CAP),
@@ -364,7 +368,6 @@ export function deriveChronicleSnapshot(
         participantsByCodex.get(cid) ?? new Set(),
         input.codexNames,
         calendar,
-        positionOf,
       );
       return {
         codexId: cid,
@@ -396,7 +399,13 @@ export function deriveChronicleSnapshot(
       dateLang,
       revealOf,
     ),
-    unresolvedCausal: deriveUnresolvedCausal(positionOf, events, relations),
+    unresolvedCausal: deriveUnresolvedCausal(
+      anchor,
+      calendar,
+      positionOf,
+      events,
+      relations,
+    ),
     offpage: deriveOffpageEvents(
       anchor,
       events,
