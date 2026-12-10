@@ -688,8 +688,11 @@ pub fn install_staged_workspace_db(
         staged_database
             .with_conn(|conn| crate::write_clock::rotate_db_lineage(conn).map(drop))
             .map_err(|error| anyhow::anyhow!("RESTORE_LINEAGE_ROTATE_FAILED: {error}"))?;
-        if let Err(error) = staged_database.rebuild_fts_if_stale() {
-            tracing::warn!("restore: staged FTS rebuild after Epoch mint failed: {error}");
+        if let Err(error) = staged_database
+            .rebuild_fts_if_stale()
+            .and_then(|()| staged_database.flush_pending_codex_fts())
+        {
+            tracing::warn!("restore: staged FTS refresh after Epoch mint failed: {error}");
         }
         drop(staged_database);
         // Scrub before sealing the candidate and recording the installed digest.
@@ -3539,6 +3542,48 @@ mod tests {
         assert!(!state.switching.load(Ordering::SeqCst));
         assert!(dir.join("grimodex.db").is_file());
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_flushes_dirty_codex_fts_from_full_backup_before_publication() {
+        use crate::codex_fts::{codex_fts_pending, flush_codex_fts_dirty};
+
+        let (dir, state) = fixture("dirty-codex-fts");
+        with_db_state(&state, |db| {
+            db.with_conn(|conn| {
+                conn.execute_batch(
+                    "UPDATE projects SET language = 'en' WHERE id = 'default-project';
+                     INSERT INTO codex_entries(id, project_id, type, name, summary, created_at, updated_at)
+                     VALUES ('c1', 'default-project', 'character', 'Synthetic', 'oldneedle', datetime('now'), datetime('now'));",
+                )?;
+                flush_codex_fts_dirty(conn)?;
+                conn.execute("UPDATE codex_entries SET summary = 'freshneedle' WHERE id = 'c1'", [])?;
+                assert!(codex_fts_pending(conn)?);
+                Ok(())
+            })
+        }).unwrap();
+        let backup_name = "grimodex-20200101-000000.db";
+        capture_live_snapshot(&dir.join("grimodex.db"))
+            .unwrap()
+            .write_scrubbed(&dir.join("backups").join(backup_name))
+            .unwrap();
+
+        restore_backup_core(&state, backup_name, || {
+            let conn = rusqlite::Connection::open_with_flags(
+                dir.join("grimodex.db"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ).unwrap();
+            assert!(!codex_fts_pending(&conn).unwrap(), "published indexes must be current");
+            for table in ["codex_fts", "codex_fts_en"] {
+                let summary: String = conn.query_row(
+                    &format!("SELECT summary FROM {table} WHERE {table} MATCH 'freshneedle' AND entry_id = 'c1'"),
+                    [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(summary, "freshneedle");
+            }
+        }).expect("restore full backup");
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 

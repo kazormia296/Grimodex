@@ -15,6 +15,14 @@ pub fn codex_fts_pending(conn: &Connection) -> Result<bool> {
     })
 }
 
+pub(crate) fn mark_all_codex_fts_dirty(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT id FROM codex_entries",
+        [],
+    )?;
+    Ok(())
+}
+
 pub fn flush_codex_fts_dirty(conn: &Connection) -> Result<usize> {
     if !codex_fts_pending(conn)? {
         return Ok(0);

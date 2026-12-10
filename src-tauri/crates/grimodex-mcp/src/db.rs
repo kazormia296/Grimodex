@@ -6138,6 +6138,107 @@ pub(crate) mod tests {
         assert_eq!(hits[0].id, "e1");
     }
 
+    #[test]
+    fn search_codex_after_slim_restore_with_failed_rebuild() {
+        use grimodex_db::open::{open_workspace_sync, OpenDeps};
+        use grimodex_db::{
+            with_db_state, GlobalSettingsPath, WorkspaceLifecycleCompatibilityView, WorkspaceState,
+        };
+        use std::sync::Mutex;
+
+        let dir = std::env::temp_dir().join(format!("mcp-slim-{}", uuid::Uuid::new_v4()));
+        let workspace = dir.join("ws");
+        let state = WorkspaceState {
+            inner: Mutex::new(None),
+            safe_mode: Default::default(),
+            switching: WorkspaceLifecycleCompatibilityView::new(false),
+            open_lock: Mutex::new(Default::default()),
+        };
+        let settings = GlobalSettingsPath {
+            path: dir.join("settings.json"),
+            write_lock: Mutex::new(()),
+        };
+        open_workspace_sync(
+            &state,
+            &mut OpenDeps {
+                gs_path: &settings,
+                on_swapped: &mut || {},
+            },
+            workspace.to_str().unwrap(),
+        )
+        .unwrap();
+        let backup_name = "grimodex-20200101-000000.db.gz";
+        std::fs::create_dir_all(workspace.join("backups")).unwrap();
+        with_db_state(&state, |db| {
+            db.with_conn(|conn| {
+                conn.execute("UPDATE projects SET language = 'en' WHERE id = 'default-project'", [])?;
+                conn.execute(
+                    "INSERT INTO codex_entries(id, project_id, type, name, summary, created_at, updated_at)
+                     VALUES ('c1', 'default-project', 'character', 'Synthetic', ?1, datetime('now'), datetime('now'))",
+                    [r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"restore"},{"type":"text","text":"needle"}]}]}"#],
+                )?;
+                grimodex_db::codex_fts::flush_codex_fts_dirty(conn)?;
+                assert_eq!(table_count(conn, "codex_fts_dirty"), 0);
+                // Fail both the staged rebuild and the desktop retry at the end of
+                // their transaction, after the two indexes would have been filled.
+                conn.execute_batch(
+                    "CREATE TRIGGER fixture_fail_fts_refresh BEFORE DELETE ON codex_fts_dirty
+                     BEGIN SELECT RAISE(ABORT, 'fixture FTS rebuild failure'); END;",
+                )?;
+                Ok(())
+            })?;
+            db.backup_to(&workspace.join("backups").join(backup_name))
+        }).unwrap();
+        grimodex_db::backup_restore::restore_backup_core(&state, backup_name, || {})
+            .expect("failed FTS rebuild is non-fatal");
+
+        let conn = Connection::open_with_flags(
+            workspace.join("grimodex.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let assert_unindexed = || {
+            assert_eq!(table_count(&conn, "codex_fts"), 0);
+            assert_eq!(table_count(&conn, "codex_fts_en"), 0);
+            assert_eq!(table_count(&conn, "codex_fts_dirty"), 1);
+        };
+        assert_unindexed();
+        let hits = search_fts(&conn, "default-project", "restoreneedle", "codex", 20).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "c1");
+        assert_eq!(hits[0].excerpt, "restoreneedle");
+        assert_unindexed();
+
+        with_db_state(&state, |db| {
+            let hits = db.search_fts("default-project", "restoreneedle", "codex", 20)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0]["id"], "c1");
+            assert_eq!(hits[0]["excerpt"], "restoreneedle");
+            Ok(())
+        })
+        .unwrap();
+        assert_unindexed();
+        with_db_state(&state, |db| {
+            db.with_conn(|conn| {
+                conn.execute_batch("DROP TRIGGER fixture_fail_fts_refresh")?;
+                Ok(())
+            })?;
+            assert_eq!(
+                db.search_fts("default-project", "restoreneedle", "codex", 20)?
+                    .len(),
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(table_count(&conn, "codex_fts"), 1);
+        assert_eq!(table_count(&conn, "codex_fts_en"), 1);
+        assert_eq!(table_count(&conn, "codex_fts_dirty"), 0);
+        drop(conn);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn assert_mcp_codex_tie_order(tokenizer: &str, query: &str) {
         use grimodex_db::codex_fts::flush_codex_fts_dirty;
 
