@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
+import { ChevronDown, ChevronRight, ExternalLink } from "lucide-react";
 import type { CodexEntry } from "../api";
 import {
   summaryPlain,
@@ -11,9 +11,7 @@ import { CodexContentEditor } from "./CodexContentEditor";
 import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
 import { extractPlainText } from "../prosemirrorTextExtractor";
-import { generateSynopsisFromContent } from "@/features/chat/chatApi";
-import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
-import { blockIfUnlicensed } from "@/features/license/gate";
+import { CodexGenerateSummaryButton } from "./CodexGenerateSummaryButton";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { writtenVersionOf } from "@/features/codex/writtenVersion";
@@ -113,7 +111,6 @@ export function DetailsTab({
 }: DetailsTabProps) {
   const { t } = useTranslation();
   const emptyContent = !entry.content || entry.content === "{}";
-  const [isGenerating, setIsGenerating] = useState(false);
 
   // プレビューフェーズ管理（codexStore にリフトアップ済み — wide mode の中央 EditorPane と共有）
   const previewPhaseId = useCodexStore(
@@ -220,6 +217,11 @@ export function DetailsTab({
   const isPreviewMode = previewPhaseId != null;
   const isActivePhaseSummaryMode = !isPreviewMode && activePhase !== null;
   const isActivePhaseContentMode = !isPreviewMode && activePhase !== null;
+  const emptyBaseSummaryWithBody =
+    summary === "" &&
+    !emptyContent &&
+    !isActivePhaseSummaryMode &&
+    !isPreviewMode;
   const [phaseContentReloadToken, setPhaseContentReloadToken] = useState(0);
   const phaseVersionsRef = useRef(new Map<string, number>());
   const phaseWriteTailsRef = useRef(new Map<string, Promise<void>>());
@@ -1112,50 +1114,17 @@ export function DetailsTab({
           />
         )}
         {/* S5: hint when summary is empty but content exists */}
-        {summary === "" &&
-          !emptyContent &&
-          !isActivePhaseSummaryMode &&
-          !isPreviewMode && (
-            <p className="mt-1 text-[11px] text-muted-foreground">
-              {t("codex.detail.summaryHint")}
-            </p>
-          )}
-        {/* M4: AI auto-generate button */}
-        {summary === "" &&
-          !emptyContent &&
-          !isActivePhaseSummaryMode &&
-          !isPreviewMode && (
-            <button
-              type="button"
-              data-testid="codex-generate-summary"
-              disabled={isGenerating}
-              onClick={async () => {
-                // On-demand AI generation of persisted text → bodyWrite gate
-                // (same generateSynopsisFromContent primitive as scene synopsis).
-                if (blockIfPolicyOff("bodyWrite")) return;
-                if (blockIfUnlicensed()) return;
-                setIsGenerating(true);
-                try {
-                  const plainText = extractPlainText(entry.content ?? "{}");
-                  const generated = await generateSynopsisFromContent(
-                    entry.name,
-                    plainText,
-                  );
-                  onSummaryChange(generated);
-                } catch {
-                  toast.error(t("codex.detail.aiSummaryFailed"));
-                } finally {
-                  setIsGenerating(false);
-                }
-              }}
-              className="mt-1 flex items-center gap-1 rounded px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent disabled:opacity-50"
-            >
-              <Wand2 className="h-3 w-3" />
-              {isGenerating
-                ? t("codex.detail.generating")
-                : t("codex.detail.generateAiSummary")}
-            </button>
-          )}
+        {emptyBaseSummaryWithBody && (
+          <p className="mt-1 text-[11px] text-muted-foreground">
+            {t("codex.detail.summaryHint")}
+          </p>
+        )}
+        <CodexGenerateSummaryButton
+          entry={entry}
+          phases={phases}
+          emptyBaseSummaryWithBody={emptyBaseSummaryWithBody}
+          onSummaryChange={onSummaryChange}
+        />
       </div>
 
       {/* Content (TipTap) */}

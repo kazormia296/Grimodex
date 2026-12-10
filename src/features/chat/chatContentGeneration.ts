@@ -15,9 +15,10 @@ import { loadSingleShotTransport } from "./lazyTransportApi";
 export async function generateSynopsisFromContent(
   sceneTitle: string,
   sceneContent: string,
+  checkedProjectId?: string,
 ): Promise<string> {
   const { invokeSingleShotChat } = await loadSingleShotTransport();
-  const projectId = useTreeStore.getState().projectId;
+  const projectId = checkedProjectId ?? useTreeStore.getState().projectId;
   const project = await getProject(projectId).catch(() => null);
   const lang = project?.language ?? "ja";
   const messages = [
