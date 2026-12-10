@@ -184,7 +184,7 @@ impl Database {
                      FROM {fts}
                      JOIN codex_entries e ON e.id = {fts}.entry_id
                      WHERE {fts} MATCH ?1 AND e.project_id = ?2
-                     ORDER BY rank LIMIT ?3"
+                     ORDER BY rank, e.rowid LIMIT ?3"
                 );
                 let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt.query_map(

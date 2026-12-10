@@ -35,6 +35,70 @@ fn desktop_codex_search_flushes_and_joins_by_id() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn assert_desktop_codex_tie_order(language: &str, fts: &str, query: &str) -> anyhow::Result<()> {
+    let db = Database::new(Path::new(":memory:"))?;
+    db.migrate()?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects(id, language) VALUES ('p', ?1)",
+            [language],
+        )?;
+        conn.execute_batch(
+            "INSERT INTO codex_entries(rowid, id, project_id, type, name) VALUES
+                (42, 'z', 'p', 'character', 'synthetic studies'),
+                (84, 'a', 'p', 'character', 'synthetic studies'),
+                (126, 'm', 'p', 'character', 'synthetic studies');",
+        )?;
+        Ok(())
+    })?;
+
+    let hits = || -> anyhow::Result<Vec<Vec<String>>> {
+        let ids = (1..=3)
+            .map(|limit| {
+                Ok(db
+                    .search_fts("p", query, "codex", limit)?
+                    .into_iter()
+                    .map(|hit| hit["id"].as_str().unwrap().to_owned())
+                    .collect())
+            })
+            .collect::<anyhow::Result<_>>()?;
+        db.with_conn(|conn| {
+            let tied: bool = conn.query_row(
+                &format!(
+                    "SELECT count(*) = 3 AND min(rank) = max(rank) FROM {fts} WHERE {fts} MATCH ?1"
+                ),
+                [query],
+                |row| row.get(0),
+            )?;
+            assert!(tied, "{fts}: fixture must have three equal scores");
+            Ok(())
+        })?;
+        Ok(ids)
+    };
+    let before = hits()?;
+    assert_eq!(before, [vec!["z"], vec!["z", "a"], vec!["z", "a", "m"]]);
+    db.with_conn(|conn| {
+        // Changing only case preserves rank but moves the reinserted FTS row.
+        conn.execute(
+            "UPDATE codex_entries SET name = 'Synthetic studies' WHERE id = 'z'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(hits()?, before, "{fts}: after reindexing the first entry");
+    Ok(())
+}
+
+#[test]
+fn desktop_codex_rank_ties_trigram() -> anyhow::Result<()> {
+    assert_desktop_codex_tie_order("ja", "codex_fts", "studies")
+}
+
+#[test]
+fn desktop_codex_rank_ties_porter() -> anyhow::Result<()> {
+    assert_desktop_codex_tie_order("en", "codex_fts_en", "study")
+}
+
 #[test]
 fn desktop_codex_search_falls_back_and_keeps_dirty_after_failed_flush() -> anyhow::Result<()> {
     let db = Database::new(Path::new(":memory:"))?;
