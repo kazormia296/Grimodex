@@ -101,6 +101,18 @@ export const useExternalWriteStore = create<ExternalWriteState>((set, get) => ({
   },
 }));
 
+/** 押下後に同じキーで登録された別の競合には、解除も再読込も渡さない。 */
+export function completeConflictChoice(
+  conflict: ExternalEditConflict,
+  choice: "keep" | "reload",
+): void {
+  const store = useExternalWriteStore.getState();
+  if (!store.conflicts.includes(conflict)) return;
+  const document = conflict.documentKey ?? conflict.sceneId;
+  if (choice === "keep") store.shiftConflict(document);
+  else store.bumpReloadNonce(document);
+}
+
 subscribeExternalDocumentReloads((stateKey, nonce) => {
   useExternalWriteStore.setState((state) => ({
     reloadNonce: {

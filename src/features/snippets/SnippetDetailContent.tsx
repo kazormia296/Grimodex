@@ -1080,8 +1080,9 @@ export function SnippetDetailContent({
             setIsReloading(true);
             return bumpReloadNonce(draftConflictKey);
           }
+          const dropDraft = draft.captureDrop();
           await handleKeepMine();
-          draft.drop();
+          dropDraft();
         }}
       />
       {/* ===== Header (Codex-aligned) ===== */}

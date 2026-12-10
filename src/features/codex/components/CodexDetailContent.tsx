@@ -1660,8 +1660,9 @@ export function CodexDetailContent({
             setIsReloading(true);
             return bumpReloadNonce(draftConflictKey);
           }
+          const dropDraft = draft.captureDrop();
           await handleKeepMine();
-          draft.drop();
+          dropDraft();
         }}
       />
       {readOnly && <CodexEditLockBanner />}

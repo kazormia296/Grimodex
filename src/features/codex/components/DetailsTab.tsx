@@ -1042,8 +1042,9 @@ export function DetailsTab({
           editorInstanceId={phaseEditorInstanceIdRef.current}
           // 共有の帯で保持を選んだ時も、下書きの衝突を残さない。
           onKeepMine={async () => {
+            const dropDraft = draft.captureDrop();
             const needsBodyChoice = await handlePhaseKeepMine();
-            draft.drop();
+            dropDraft();
             if (
               needsBodyChoice &&
               entryPhaseConflict &&

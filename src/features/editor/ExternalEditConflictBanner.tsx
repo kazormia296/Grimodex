@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { AlertTriangle } from "lucide-react";
 import { toast } from "sonner";
 import {
+  completeConflictChoice,
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
@@ -39,8 +40,6 @@ export function ExternalEditConflictBanner({
         stateKey,
     ),
   );
-  const shiftConflict = useExternalWriteStore((s) => s.shiftConflict);
-  const bumpReloadNonce = useExternalWriteStore((s) => s.bumpReloadNonce);
 
   if (!conflict) return null;
 
@@ -52,28 +51,18 @@ export function ExternalEditConflictBanner({
     toast.error(t("autoSave.failed", { reason: rootCause(error) }));
   };
 
-  const handleReload = async () => {
-    if (guardInlineAiPending()) return;
+  const handleChoice = async (choice: "keep" | "reload") => {
+    if (
+      guardInlineAiPending() ||
+      !useExternalWriteStore.getState().conflicts.includes(conflict)
+    )
+      return;
     setResolving(true);
     try {
-      await onReload?.();
-      // Reload completion is owned by the document surface. It clears dirty
-      // and the conflict only after persisted content was actually applied;
-      // doing so here would turn a failed/asynchronous reload into data loss.
-      bumpReloadNonce(document);
-    } catch (error) {
-      notifyResolveFailure(error);
-    } finally {
-      setResolving(false);
-    }
-  };
-
-  const handleKeep = async () => {
-    if (guardInlineAiPending()) return;
-    setResolving(true);
-    try {
-      await onKeepMine?.();
-      shiftConflict(document);
+      if (choice === "keep") await onKeepMine?.();
+      else await onReload?.();
+      // 再読込では要求だけを出す。読んだ内容を適用して帯を解除するのは各文書面。
+      completeConflictChoice(conflict, choice);
     } catch (error) {
       notifyResolveFailure(error);
     } finally {
@@ -96,7 +85,7 @@ export function ExternalEditConflictBanner({
           type="button"
           data-testid="external-edit-keep"
           className="rounded border border-border px-2 py-1 text-xs hover:bg-accent"
-          onClick={() => void handleKeep()}
+          onClick={() => void handleChoice("keep")}
           disabled={resolving}
         >
           {t("externalWrite.keepMine")}
@@ -105,7 +94,7 @@ export function ExternalEditConflictBanner({
           type="button"
           data-testid="external-edit-reload"
           className="rounded bg-primary px-2 py-1 text-xs text-primary-foreground"
-          onClick={() => void handleReload()}
+          onClick={() => void handleChoice("reload")}
           disabled={resolving}
         >
           {t("externalWrite.reload")}

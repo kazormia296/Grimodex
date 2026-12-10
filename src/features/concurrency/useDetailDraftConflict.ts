@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import {
   detailDraftKey,
   type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
 import {
+  completeConflictChoice,
   externalDocumentStateKey,
+  type ExternalEditConflict,
   isDraftConflict,
   useExternalWriteStore,
 } from "./externalWriteStore";
@@ -40,19 +42,27 @@ export function useDetailDraftConflict(documentKey: DetailDraftSource | null) {
     [documentKey],
   );
   const stateKey = draftKey ? externalDocumentStateKey(draftKey) : null;
+  const matches = (conflict: ExternalEditConflict) =>
+    externalDocumentStateKey(conflict.documentKey ?? conflict.sceneId) ===
+    stateKey;
   const conflicted = useExternalWriteStore((state) =>
-    state.conflicts.some(
-      (conflict) =>
-        externalDocumentStateKey(conflict.documentKey ?? conflict.sceneId) ===
-        stateKey,
-    ),
+    state.conflicts.some(matches),
   );
   const reloadNonce = useExternalWriteStore((state) =>
     stateKey ? (state.reloadNonce[stateKey] ?? 0) : 0,
   );
-  const drop = useCallback(() => {
-    if (stateKey) useExternalWriteStore.getState().shiftConflict(stateKey);
-  }, [stateKey]);
-  useEffect(() => drop, [drop]);
-  return { draftKey, conflicted, reloadNonce, drop };
+  // 保持・再読込は押下時の実体だけを片付ける。離脱はその欄のキーを片付ける。
+  const captureDrop = () => {
+    const conflict = useExternalWriteStore.getState().conflicts.find(matches);
+    return () => {
+      if (conflict) completeConflictChoice(conflict, "keep");
+    };
+  };
+  useEffect(
+    () => () => {
+      if (stateKey) useExternalWriteStore.getState().shiftConflict(stateKey);
+    },
+    [stateKey],
+  );
+  return { draftKey, conflicted, reloadNonce, captureDrop };
 }

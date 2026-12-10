@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { snippets } from "@/db/schema";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { detailDraftKey } from "@/features/editor/document/documentKey";
+import { hasExternalEditConflictForId } from "@/lib/externalEditConflictRegistry";
 import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -194,6 +196,46 @@ describe("断片の詳細欄の保存競合", () => {
     });
     expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
   });
+
+  it.each(["存続", "差替え", "後から登録", "押下直前に登録"])(
+    "共有帯の保持で片付けるのは押下時の専用帯だけ（%s）",
+    async (scenario) => {
+      const detail = openDetail();
+      const store = useExternalWriteStore.getState();
+      const shared = {
+        documentKey,
+        sceneId: snippet.id,
+        domain: "snippet",
+        opType: "update",
+        entityId: snippet.id,
+      };
+      const draft = { ...shared, documentKey: detailDraftKey(documentKey) };
+      const next = { ...draft };
+      act(() => {
+        store.pushConflict(shared);
+        if (scenario === "存続" || scenario === "差替え")
+          store.pushConflict(draft);
+      });
+      await act(async () => {
+        if (scenario === "押下直前に登録") store.pushConflict(draft);
+        fireEvent.click(detail.getByTestId("external-edit-keep"));
+        if (scenario === "差替え") store.shiftConflict(draft.documentKey);
+        if (scenario === "後から登録" || scenario === "差替え")
+          store.pushConflict(next);
+      });
+      const { conflicts } = useExternalWriteStore.getState();
+      expect(conflicts).not.toContain(shared);
+      const replaced = scenario === "差替え" || scenario === "後から登録";
+      if (!replaced) {
+        expect(conflicts).toHaveLength(0);
+        expect(detail.queryByTestId(banner)).toBeNull();
+      } else {
+        expect(conflicts[0]).toBe(next);
+        expect(detail.getByTestId(banner)).toBeInTheDocument();
+      }
+      expect(hasExternalEditConflictForId(snippet.id)).toBe(replaced);
+    },
+  );
 
   it.each([
     ["通信障害", rejectedWrite("connection failed", "IPC_BACKEND_UNAVAILABLE")],

@@ -10,7 +10,11 @@ vi.mock("@/features/editor/inlineAi/pendingGuard", () => ({
 import { toast } from "sonner";
 import { ExternalEditConflictBanner } from "./ExternalEditConflictBanner";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
-import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  externalDocumentStateKey,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
+import { useCodexStore } from "@/features/codex/codexStore";
 
 function renderBanner(onKeepMine: () => Promise<void>) {
   act(() => {
@@ -26,12 +30,100 @@ function renderBanner(onKeepMine: () => Promise<void>) {
   );
 }
 
-describe("ExternalEditConflictBanner の失敗 toast", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    useExternalWriteStore.getState().clear();
+beforeEach(() => {
+  vi.clearAllMocks();
+  useExternalWriteStore.getState().clear();
+});
+
+describe("ExternalEditConflictBanner の完了", () => {
+  const documentKey = { kind: "codex", id: "entry", phaseId: "phase" } as const;
+  const key = externalDocumentStateKey(documentKey);
+
+  const a = {
+    documentKey,
+    sceneId: "entry",
+    domain: "codex",
+    opType: "update",
+    entityId: "entry",
+  };
+
+  it("押下前に差し替わった帯では処理を開始しない", async () => {
+    const store = useExternalWriteStore.getState();
+    store.pushConflict(a);
+    const start = vi.fn();
+    render(
+      <ExternalEditConflictBanner
+        nodeId="entry"
+        documentKey={documentKey}
+        onKeepMine={start}
+      />,
+    );
+    await act(async () => {
+      store.shiftConflict(documentKey);
+      store.pushConflict({ ...a });
+      fireEvent.click(screen.getByTestId("external-edit-keep"));
+    });
+    expect(start).not.toHaveBeenCalled();
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
   });
 
+  it.each([
+    ["keep", false],
+    ["keep", true],
+    ["reload", false],
+    ["reload", true],
+  ] as const)("%s の完了（同じキーで差替え: %s）", async (choice, replace) => {
+    const store = useExternalWriteStore.getState();
+    const codex = useCodexStore.getState();
+    codex.setPreviewPhase(documentKey.id, null);
+    const b = { ...a };
+    store.pushConflict(a);
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const start = vi.fn(() => pending);
+    render(
+      <>
+        <ExternalEditConflictBanner
+          nodeId="entry"
+          documentKey={documentKey}
+          onKeepMine={start}
+          onReload={start}
+        />
+        <ExternalEditConflictBanner nodeId="entry" documentKey={documentKey} />
+      </>,
+    );
+    fireEvent.click(screen.getAllByTestId(`external-edit-${choice}`)[0]!);
+    expect(start).toHaveBeenCalledOnce();
+    if (replace) {
+      await act(async () => {
+        fireEvent.click(screen.getAllByTestId("external-edit-keep")[1]!);
+      });
+      expect(useExternalWriteStore.getState().conflicts).toHaveLength(0);
+      act(() => store.pushConflict(b));
+    }
+    await act(async () => finish());
+
+    const { conflicts, reloadNonce } = useExternalWriteStore.getState();
+    expect(reloadNonce[key] ?? 0).toBe(choice === "reload" && !replace ? 1 : 0);
+    if (replace || choice === "reload") {
+      expect(conflicts).toHaveLength(1);
+      expect(conflicts[0]).toBe(replace ? b : a);
+      expect(screen.getAllByTestId("external-edit-conflict")).toHaveLength(2);
+      codex.setPreviewPhase("entry", "other");
+      expect(
+        useCodexStore.getState().previewPhaseByEntry.entry,
+      ).toBeUndefined();
+    } else {
+      expect(conflicts).toHaveLength(0);
+      codex.setPreviewPhase("entry", "other");
+      expect(useCodexStore.getState().previewPhaseByEntry.entry).toBe("other");
+    }
+  });
+});
+
+describe("ExternalEditConflictBanner の失敗 toast", () => {
   it("AlreadyNotifiedSaveError（store が通知済み）では toast を重ねない。cause があっても文面を変えない", async () => {
     renderBanner(() =>
       Promise.reject(

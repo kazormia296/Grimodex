@@ -132,7 +132,8 @@ export function useDetailRowSave({
     () => ({ kind: "codex" as const, id, phaseId: null }),
     [id],
   );
-  const { draftKey, conflicted, drop } = useDetailDraftConflict(documentKey);
+  const { draftKey, conflicted, captureDrop } =
+    useDetailDraftConflict(documentKey);
   const [value, setValue] = useState(initial.value ?? "");
   const [editorKey, setEditorKey] = useState(0);
   const valueRef = useRef(value);
@@ -260,6 +261,7 @@ export function useDetailRowSave({
         discardDetachedDrafts(detachedKey);
       }}
       onReload={async () => {
+        const drop = captureDrop();
         const generation = editGeneration.current;
         const latest = await read();
         if (retired.current || generation !== editGeneration.current) {
