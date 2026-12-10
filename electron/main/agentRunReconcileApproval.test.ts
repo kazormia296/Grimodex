@@ -8,6 +8,7 @@ import {
   type ApprovalLedgerAction,
   type ApprovalLedgerInput,
 } from "./agentRunReconcileApproval.js";
+import { AGENT_RUN_TOOL_KIND, agentRunToolKind } from "./agentRunToolKind.js";
 
 const interactionStates = [
   "none",
@@ -153,36 +154,59 @@ const combinations = interactionStates.flatMap((interactionState) =>
   ),
 );
 
+function expectedAction({
+  kind,
+  interactionState,
+  capabilityState,
+  executionState,
+  savedResult,
+  isProposal,
+}: ApprovalLedgerInput): ApprovalLedgerAction {
+  if (kind !== "write") {
+    if (interactionState !== "none" || executionState !== "pending")
+      return "stop_and_show";
+    return savedResult === "none" ? "execute" : "reuse_result";
+  }
+  const key: WriteRow = `${interactionState}/${capabilityState}/${executionState}`;
+  const row = (isProposal ? proposalRows[key] : undefined) ?? writeTable[key];
+  return typeof row === "string"
+    ? row
+    : (row?.[savedResults.indexOf(savedResult)] ?? "stop_and_show");
+}
+
+function expectAction(entry: ApprovalLedgerInput, kind = entry.kind) {
+  expect(reconcileApprovalLedger([{ ...entry, kind }])).toEqual([
+    { toolCallId: entry.toolCallId, action: expectedAction(entry) },
+  ]);
+}
+
+const caseLabel =
+  "$interactionState/$capabilityState/$executionState 結果=$savedResult 提案=$isProposal";
+
 describe("reconcileApprovalLedger", () => {
-  const caseLabel =
-    "$interactionState/$capabilityState/$executionState 結果=$savedResult 提案=$isProposal";
+  describe.each(["write", "ask_user", "ui_state", "read"] as const)(
+    "%s",
+    (kind) => {
+      it.each(combinations)(caseLabel, (entry) =>
+        expectAction({ ...entry, kind }),
+      );
+    },
+  );
 
-  it.each(combinations)(`write ${caseLabel}`, (entry) => {
-    const key: WriteRow = `${entry.interactionState}/${entry.capabilityState}/${entry.executionState}`;
-    const row =
-      (entry.isProposal ? proposalRows[key] : undefined) ?? writeTable[key];
-    const action =
-      typeof row === "string"
-        ? row
-        : (row?.[savedResults.indexOf(entry.savedResult)] ?? "stop_and_show");
-    expect(reconcileApprovalLedger([entry])).toEqual([
-      { toolCallId: "tool", action },
-    ]);
-  });
-
-  describe.each(["ask_user", "ui_state", "read"] as const)("%s", (kind) => {
-    it.each(combinations)(caseLabel, (entry) => {
-      const action =
-        entry.interactionState === "none" && entry.executionState === "pending"
-          ? entry.savedResult === "none"
-            ? "execute"
-            : "reuse_result"
-          : "stop_and_show";
-      expect(reconcileApprovalLedger([{ ...entry, kind }])).toEqual([
-        { toolCallId: "tool", action },
-      ]);
-    });
-  });
+  describe.each(Object.entries(AGENT_RUN_TOOL_KIND))(
+    "道具 %s",
+    (name, kind) => {
+      const isProposal = name === "propose_scene_body";
+      it.each(combinations.filter((entry) => entry.isProposal === isProposal))(
+        caseLabel,
+        (entry) => {
+          const classified = agentRunToolKind(name);
+          expect(classified).toBe(kind);
+          expectAction({ ...entry, kind }, classified);
+        },
+      );
+    },
+  );
 
   it("2 回目の再開では保存済みの「未実行」を返す", () => {
     expect(
