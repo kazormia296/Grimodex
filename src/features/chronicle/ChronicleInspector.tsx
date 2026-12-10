@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   Trash2,
@@ -252,8 +259,10 @@ export function DraftTextField({
         editGenerationRef.current === generation &&
         pendingRef.current === null
       ) {
-        if (p.edit) setDraft(lastValueRef.current);
-        else lastValueRef.current = p.value;
+        if (p.edit) {
+          p.edit.order.discard(p.edit);
+          setDraft(lastValueRef.current);
+        } else lastValueRef.current = p.value;
         useEditorSessionStore
           .getState()
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
@@ -270,8 +279,6 @@ export function DraftTextField({
     else {
       if (wasEventConflictedRef.current && pendingRef.current) {
         pendingRef.current.base = lastValueRef.current;
-        const edit = pendingRef.current.edit;
-        if (edit) edit.base = edit.order.confirmed;
         schedule();
       }
       resume();
@@ -391,6 +398,10 @@ export function ChronicleInspector({
 }: ChronicleInspectorProps) {
   const { t } = useTranslation();
   const titleActivityRef = useRef(0);
+  const titleEditRef = useRef<EventTitleEdit | undefined>(undefined);
+  useLayoutEffect(() => {
+    titleEditRef.current = undefined;
+  }, [event.id, event.projectId]);
   const readTitleActivity = useCallback(() => titleActivityRef.current, []);
   // 開示シーンの select の値。候補（scenes）に無い id（アーカイブ済みのシーンなど）が
   // 保存されているとき、option が無いと「指定なし」に見えて解除もできない。
@@ -493,7 +504,14 @@ export function ChronicleInspector({
                       titleActivityRef.current += 1;
                     }
               }
-              beginTitleEdit={beginTitleEdit}
+              beginTitleEdit={
+                beginTitleEdit &&
+                ((title, previous) => {
+                  const edit = beginTitleEdit(title, previous);
+                  titleEditRef.current = edit;
+                  return edit;
+                })
+              }
               onCommit={(v, options, edit) =>
                 (onPatchDraft ?? onPatch)({ title: v }, options, edit)
               }
@@ -843,7 +861,11 @@ export function ChronicleInspector({
               key={`detail-${event.id}`}
               event={event}
               readTitleActivity={readTitleActivity}
-              onResolveExternalVersion={onResolveExternalVersion}
+              onResolveExternalVersion={(row) => {
+                const edit = titleEditRef.current;
+                if (edit) edit.order.keep(edit, row);
+                onResolveExternalVersion?.(row.version);
+              }}
               onPatchDetail={
                 onPatchDetail ??
                 (async (detail, _baseVersion, options) => {

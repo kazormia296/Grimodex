@@ -83,7 +83,7 @@ interface ChronicleDetailFieldProps {
     options?: ChronicleWriteOptions,
   ) => Promise<{ version: number }>;
   /** Seed the owning Event aggregate queue before paused peer drafts resume. */
-  onResolveExternalVersion?: (version: number) => void;
+  onResolveExternalVersion?: (row: Pick<EventRow, "title" | "version">) => void;
 }
 
 /**
@@ -424,7 +424,10 @@ export function ChronicleDetailField({
       );
     }
     loadedVersionRef.current = latest.version;
-    onResolveExternalVersion?.(latest.version);
+    onResolveExternalVersion?.({
+      title: latest.title,
+      version: latest.version,
+    });
     if (
       detailDirtyRef.current &&
       !isSameDetail(contentRef.current, savedDetailRef.current)

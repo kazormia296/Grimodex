@@ -188,7 +188,10 @@ describe("ChronicleDetailField (label association)", () => {
       }),
     );
     await waitFor(() =>
-      expect(onResolveExternalVersion).toHaveBeenCalledWith(7),
+      expect(onResolveExternalVersion).toHaveBeenCalledWith({
+        title: event.title,
+        version: 7,
+      }),
     );
 
     expect(onPatchDetail).not.toHaveBeenCalled();

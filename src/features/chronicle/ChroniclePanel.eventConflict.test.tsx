@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { getTableColumns } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { events } from "@/db/schema";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -25,15 +26,23 @@ import type { EventRow } from "./api";
 vi.mock("./ChronicleViewport", () => ({
   ChronicleViewport: ({
     eventsById,
+    onAssignGroup,
   }: {
     eventsById: Map<string, EventRow>;
+    onAssignGroup: (group: null, lane: string) => Promise<void>;
   }) => (
-    <output
-      data-testid="listed-title"
-      data-kind={eventsById.get("event-1")?.kind}
-    >
-      {eventsById.get("event-1")?.title}
-    </output>
+    <>
+      <button
+        data-testid="assign-group"
+        onClick={() => void onAssignGroup(null, "lane")}
+      />
+      <output
+        data-testid="listed-title"
+        data-kind={eventsById.get("event-1")?.kind}
+      >
+        {eventsById.get("event-1")?.title}
+      </output>
+    </>
   ),
 }));
 
@@ -68,6 +77,7 @@ async function open() {
     title: "最初の題",
     detail: doc("最初の本文"),
     kind: "generic",
+    primaryCodexId: null as string | null,
     ordinal: "a0",
     precision: "exact",
     startGranularity: "none",
@@ -77,6 +87,30 @@ async function open() {
     updatedAt: "2026-01-01T00:00:00.000Z",
   };
   const list = vi.fn(async () => [{ ...row }]);
+  const count = vi.fn(() => ({
+    ok: true,
+    value: { total: 0, items: [], nextCursor: null, limit: 1 },
+  }));
+  const bulk = vi.fn(
+    ({
+      operations,
+    }: {
+      operations: { baseVersion: number; primaryCodexId: string }[];
+    }) => {
+      if (operations[0]?.baseVersion !== row.version)
+        return failure("bulk version conflict");
+      row.primaryCodexId = operations[0].primaryCodexId;
+      row.version++;
+      return {
+        ok: true,
+        value: {
+          undoJournalId: "bulk-undo",
+          eventResults: [],
+          sceneResults: [],
+        },
+      };
+    },
+  );
   const columns = Object.entries(getTableColumns(events));
   const update = vi.fn(
     async (payload: {
@@ -111,7 +145,10 @@ async function open() {
     listen: async () => () => {},
     invoke: async (
       command: string,
-      args?: { sql?: string; payload?: Parameters<typeof update>[0] },
+      args?: {
+        sql?: string;
+        payload?: Parameters<typeof update>[0] & Parameters<typeof bulk>[0];
+      },
     ) => {
       if (command === "db_execute") {
         const rows = args?.sql?.includes('from "events"')
@@ -129,6 +166,9 @@ async function open() {
       if (command === "event_get_version")
         return { ok: true, value: row.version };
       if (command === "event_update") return update(args!.payload!);
+      if (command === "chronicle_bulk_mutate") return bulk(args!.payload!);
+      if (command === "narrative_extraction_list_redecidable_proposals")
+        return count();
       return { ok: true, value: null };
     },
   });
@@ -147,7 +187,7 @@ async function open() {
   act(() => useChronicleStore.getState().setSelectedEventId(row.id));
   const title = await screen.findByDisplayValue<HTMLInputElement>(row.title);
   vi.useFakeTimers();
-  return { row, list, update, title, unmount: view.unmount };
+  return { row, list, count, bulk, update, title, unmount: view.unmount };
 }
 
 const mismatch = (id: string, base: number, actual: number) =>
@@ -221,6 +261,252 @@ afterEach(() => {
 });
 
 describe("出来事の詳細欄の外部編集の衝突", () => {
+  it.each(["到着後", "到着前"])(
+    "本文だけの保持後に始めた題は一覧%sの保存でも外の題を上書きしない",
+    async (timing) => {
+      const { row, list, update, title } = await open();
+      Object.assign(row, { title: "X", version: 2 });
+      fireEvent.click(screen.getByTestId("edit-body"));
+      await advance(2000);
+      expect(conflict()).toBeInTheDocument();
+      const read = deferred<(typeof row)[]>();
+      list
+        .mockResolvedValueOnce([{ ...row }])
+        .mockResolvedValueOnce([{ ...row }])
+        .mockReturnValueOnce(read.promise);
+      await act(async () =>
+        fireEvent.click(screen.getByTestId("external-edit-keep")),
+      );
+      expect(row).toMatchObject({
+        title: "X",
+        version: 3,
+        detail: doc("下書き本文"),
+      });
+      typeTitle(title, "C");
+      if (timing === "到着前") await advance(500);
+      await act(async () => read.resolve([{ ...row }]));
+      await advance(500);
+      expect(row).toMatchObject({ title: "X", version: 3 });
+      expect(listed()).toHaveTextContent(/^X$/);
+      expect(title).toHaveValue("C");
+      expect(conflict()).toBeInTheDocument();
+      if (timing === "到着後") expect(update).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(["成功", "失敗"])(
+    "切替前 flush は非表示の旧作業場の題の%sを伝える",
+    async (outcome) => {
+      const { row, update, title } = await open();
+      const write = update.getMockImplementation()!;
+      if (outcome === "失敗")
+        update.mockImplementation(async () => failure("Disk full"));
+      typeTitle(title, "B");
+      const lease = acquireQuiescenceLease("workspace-open");
+      try {
+        await act(async () =>
+          useWorkspaceStore.setState({
+            workspaceSwitchInProgress: true,
+            workspaceHydrated: false,
+          }),
+        );
+        const flush = () => flushAllAutoSaves({ preexistingDraft: true });
+        if (outcome === "成功") {
+          await act(flush);
+          expect(row).toMatchObject({ title: "B", version: 2 });
+          expect(update).toHaveBeenCalledTimes(1);
+        } else {
+          await act(async () => {
+            await expect(flush()).rejects.toThrow("Disk full");
+          });
+          expect(row.version).toBe(1);
+          expect(
+            useEditorSessionStore
+              .getState()
+              .isDocumentDirty({ kind: "chronicle-event", id: row.id }),
+          ).toBe(true);
+          update.mockImplementation(write);
+          await act(flush);
+          expect(row).toMatchObject({ title: "B", version: 2 });
+        }
+      } finally {
+        lease.release();
+      }
+    },
+  );
+
+  it("切替前にキューに並んだ後続稿も旧対象へ一度だけ保存する", async () => {
+    const { row, update, title } = await open();
+    const release = holdUpdate(update);
+    typeTitle(title, "B");
+    await advance(500);
+    select(null);
+    select(row.id);
+    typeTitle(screen.getByDisplayValue("B"), "C");
+    await advance(500);
+    expect(update).toHaveBeenCalledTimes(1);
+    const lease = acquireQuiescenceLease("workspace-open");
+    try {
+      await act(async () =>
+        useWorkspaceStore.setState({
+          workspaceSwitchInProgress: true,
+          workspaceHydrated: false,
+        }),
+      );
+      await Promise.all([
+        flushAllAutoSaves({ preexistingDraft: true }),
+        release(),
+      ]);
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(update).toHaveBeenLastCalledWith(
+        expect.objectContaining({ baseVersion: 2, title: "C" }),
+      );
+      expect(row).toMatchObject({ title: "C", version: 3 });
+    } finally {
+      lease.release();
+    }
+  });
+
+  it("退役稿は同じパス・IDでも実際に開き直した後は保存できない", async () => {
+    const { row, update, title, unmount } = await open();
+    const release = holdUpdate(update, "Disk full");
+    typeTitle(title, "B");
+    await advance(500);
+    unmount();
+    await release();
+    setCurrentWorkspaceIdentity({ path: WORKSPACE, openRevision: 2 });
+    await expect(
+      flushAllAutoSaves({ preexistingDraft: true }),
+    ).rejects.toThrow();
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(row.version).toBe(1);
+  });
+
+  it("パネルの再配置前に失敗した稿は、再配置後の同値戻しを上書きしない", async () => {
+    const { row, update, title, unmount } = await open();
+    const release = holdUpdate(update, "Disk full");
+    typeTitle(title, "B");
+    await advance(500);
+    unmount();
+    await release();
+    await act(async () => {
+      render(<ChroniclePanel />);
+    });
+    select(row.id);
+    const reopened = screen.getByDisplayValue(row.title);
+    typeTitle(reopened, "C");
+    typeTitle(reopened, row.title);
+    await advance(500);
+    await act(async () => flushAllAutoSaves());
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(row).toMatchObject({ title: "最初の題", version: 1 });
+  });
+
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+  ])(
+    "先行の応答だけ返っても次稿の一覧と開き直した欄は戻らない（後の版を先に読む: %s、再配置: %s）",
+    async (newerRead, remount) => {
+      const { row, list, update, title, unmount } = await open();
+      const receipt = deferred<void>();
+      const write = update.getMockImplementation()!;
+      update.mockImplementationOnce(async (payload) => {
+        const result = await write(payload);
+        await receipt.promise;
+        return result;
+      });
+      const releaseC = holdUpdate(update);
+      typeTitle(title, "B");
+      await advance(500);
+      if (remount) {
+        unmount();
+        await act(async () => {
+          render(<ChroniclePanel />);
+        });
+      } else select(null);
+      select(row.id);
+      typeTitle(screen.getByDisplayValue("B"), "C");
+      await advance(500);
+      const read = deferred<(typeof row)[]>();
+      if (newerRead) {
+        Object.assign(row, { kind: "birth", version: 3 });
+        await refresh();
+        expect(listed()).toHaveTextContent(/^C$/);
+      }
+      expect(update).toHaveBeenCalledTimes(1);
+      const baseVersion = row.version;
+      list.mockReturnValueOnce(read.promise);
+      await act(async () => receipt.resolve());
+      expect(update).toHaveBeenLastCalledWith(
+        expect.objectContaining({ title: "C", baseVersion }),
+      );
+      expect(listed()).toHaveTextContent(/^C$/);
+      select(null);
+      select(row.id);
+      expect(screen.getByDisplayValue("C")).toBeInTheDocument();
+      await releaseC();
+      await act(async () => read.resolve([{ ...row }]));
+      expect(row).toMatchObject({ title: "C", version: baseVersion + 1 });
+    },
+  );
+
+  it("題の成功後に旧行を受理しても一括割当は成功版を使う", async () => {
+    const { row, list, bulk, title } = await open();
+    list.mockResolvedValueOnce([{ ...row }]);
+    typeTitle(title, "B");
+    await advance(500);
+    expect(listed()).toHaveTextContent(/^B$/);
+    await act(async () => fireEvent.click(screen.getByTestId("assign-group")));
+    expect(bulk).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operations: [
+          expect.objectContaining({ kind: "eventSetLane", baseVersion: 2 }),
+        ],
+      }),
+    );
+    expect(row).toMatchObject({
+      title: "B",
+      version: 3,
+      primaryCodexId: "lane",
+    });
+  });
+
+  it("題の成功よりも前の別更新を飛び越えて一括操作を通さない", async () => {
+    const { row, list, bulk, title } = await open();
+    const stale = { ...row };
+    Object.assign(row, { kind: "birth", version: 2 });
+    await refresh();
+    list.mockResolvedValueOnce([stale]);
+    typeTitle(title, "B");
+    await advance(500);
+    expect(listed()).toHaveTextContent(/^B$/);
+    await act(async () => fireEvent.click(screen.getByTestId("assign-group")));
+    expect(bulk).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operations: [expect.objectContaining({ baseVersion: 1 })],
+      }),
+    );
+    expect(row.version).toBe(3);
+  });
+
+  it("同値戻しで書込みも一覧・再承認件数の追加読取りも行わない", async () => {
+    const { row, list, update, count, title } = await open();
+    await refresh();
+    await advance(500);
+    const counts = count.mock.calls.length;
+    const reads = list.mock.calls.length;
+    typeTitle(title, "B");
+    typeTitle(title, row.title);
+    await advance(500); // debounce と表示の commit
+    await advance(500); // 件数の timer
+    expect(counts).toBeGreaterThan(0);
+    expect(update).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledTimes(reads);
+    expect(count).toHaveBeenCalledTimes(counts);
+  });
+
   it.each([
     ["満了前", "旧行のみ"],
     ["満了後", "旧行のみ"],

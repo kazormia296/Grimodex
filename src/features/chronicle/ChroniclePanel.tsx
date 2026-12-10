@@ -8,6 +8,7 @@ import {
   useState,
   useCallback,
 } from "react";
+import { useStore } from "zustand";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Trash2, X } from "lucide-react";
@@ -91,7 +92,11 @@ import {
 import type { MarkerEvent } from "./EventMarker";
 import { ChronicleViewport } from "./ChronicleViewport";
 import { ChronicleToolbar } from "./ChronicleToolbar";
-import { EventTitleOrder, type EventTitleEdit } from "./eventTitleOrder";
+import {
+  EventTitleOrder,
+  eventTitleOrders,
+  type EventTitleEdit,
+} from "./eventTitleOrder";
 import { ChronicleInspector } from "./ChronicleInspector";
 import {
   ChronicleEventList,
@@ -308,14 +313,17 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   );
   const eventVersionScopeRef = useRef<string | null>(scopeKey);
   const eventVersionsRef = useRef(new Map<string, number>());
-  const titleOrders = useRef(new Map<string, EventTitleOrder>()).current;
-  const eventWriteChainsRef = useRef(new Map<string, Promise<unknown>>());
+  const titleOrders = useMemo(
+    () => eventTitleOrders(chronicleScope),
+    [chronicleScope],
+  );
+  const eventWriteChains = titleOrders.writeChains;
+  const titleRevision = useStore(titleOrders.revision);
   const bulkDateWriteChainsRef = useRef(new Map<string, Promise<void>>());
 
   if (eventVersionScopeRef.current !== scopeKey) {
     eventVersionScopeRef.current = scopeKey;
     eventVersionsRef.current.clear();
-    titleOrders.clear();
   }
 
   /**
@@ -330,9 +338,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       resolveBaseVersion?: () => Promise<number>,
     ): Promise<T> => {
       const writeScopeKey = scopeKey;
-      const chainKey = `${writeScopeKey ?? ""}\u0000${eventId}`;
-      const previous =
-        eventWriteChainsRef.current.get(chainKey) ?? Promise.resolve();
+      const previous = eventWriteChains.get(eventId) ?? Promise.resolve();
       const run = previous
         .catch(() => undefined)
         .then(async () => {
@@ -361,11 +367,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           return result;
         });
       trackPendingEditorWrite(run);
-      eventWriteChainsRef.current.set(chainKey, run);
+      eventWriteChains.set(eventId, run);
       void run
         .finally(() => {
-          if (eventWriteChainsRef.current.get(chainKey) === run) {
-            eventWriteChainsRef.current.delete(chainKey);
+          if (eventWriteChains.get(eventId) === run) {
+            eventWriteChains.delete(eventId);
           }
         })
         .catch(() => {
@@ -373,7 +379,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         });
       return run;
     },
-    [scopeKey],
+    [scopeKey, eventWriteChains],
   );
 
   const updateEvent = useCallback(
@@ -403,7 +409,8 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             if (decision === "skip") return { version: baseVersion };
             if (decision === "conflict")
               throw new TitleChangedError("Chronicle title changed");
-            baseVersion = Math.max(baseVersion, edit.order.confirmed.version);
+            // 本文の「保持」が採用した集約版だけでは、題は確認できない。
+            baseVersion = edit.order.confirmed.version;
             edit.order.writingFrom(edit, baseVersion);
           }
           options?.onBaseVersion?.(baseVersion);
@@ -419,7 +426,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
                 }
               : { suppressDocumentNotification: true },
           );
-          if (edit) edit.order.succeed(edit, result.version);
+          const order = titleOrders.get(input.eventId);
+          if (edit) edit.order.succeed(edit, baseVersion, result.version);
+          else if (input.title !== undefined)
+            order?.observe({ title: input.title, version: result.version });
+          else order?.unchanged(baseVersion, result.version);
           announcePersistedBinding(
             { kind: "chronicle-event", id: input.eventId },
             documentVersionOriginRef.current,
@@ -472,6 +483,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
                 baseVersion,
                 suppressDocumentNotification: true,
               });
+              titleOrders.get(eventId)?.unchanged(baseVersion, result.version);
               announcePersistedBinding(
                 { kind: "chronicle-event", id: eventId },
                 documentVersionOriginRef.current,
@@ -501,6 +513,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [
       projectId,
       enqueueEventAggregateWrite,
+      titleOrders,
       updateEvent,
       updateNodeTitle,
       updateSynopsis,
@@ -509,16 +522,6 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       updateChronicleDate,
     ],
   );
-
-  const [titleView, setTitleView] = useState<{
-    scopeKey: string | null;
-    titles: Map<string, string>;
-  } | null>(null);
-  const publishTitles = useCallback(() => {
-    const titles = new Map<string, string>();
-    for (const [id, order] of titleOrders) titles.set(id, order.displayedTitle);
-    setTitleView(titles.size ? { scopeKey, titles } : null);
-  }, [scopeKey, titleOrders]);
 
   const [reloadKey, setReloadKey] = useState(0);
   const [approvalsRevision, setApprovalsRevision] = useState(0);
@@ -529,7 +532,6 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   const resetProjectTransientState = useCallback(
     (nextScope: ChronicleScope | null) => {
       setSelectedEventId(null);
-      setTitleView(null);
       // 位置選択(ephemeral)も捨てる。残すと handleAdd が他プロジェクトの
       // codexId/日を新規イベントへ書き込みクロスプロジェクト参照を作る。
       setSelectedPosition(null);
@@ -553,12 +555,18 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         if (!ids.has(id)) titleOrders.delete(id);
       for (const id of sceneIds) ids.add(id);
       useChronicleStore.getState().sanitizeSelection(ids);
-      if (titleOrders.size) {
-        for (const row of rows) titleOrders.get(row.id)?.observe(row);
+      for (const row of rows) {
+        const order = titleOrders.get(row.id);
+        if (order) order.observe(row);
+        else
+          titleOrders.set(
+            row.id,
+            new EventTitleOrder(row, titleOrders.publish),
+          );
       }
-      publishTitles();
+      titleOrders.publish();
     },
-    [publishTitles, titleOrders],
+    [titleOrders],
   );
 
   const handleProjectLoaded = useCallback(
@@ -593,15 +601,12 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     onScopeLoaded: handleProjectLoaded,
     onEventsLoaded: handleProjectEventsLoaded,
   });
-  const events = useMemo(() => {
-    if (!titleView || titleView.scopeKey !== scopeKey) return queryEvents;
-    return queryEvents.map((row) => {
-      const title = titleView.titles.get(row.id);
-      return title !== undefined && title !== row.title
-        ? { ...row, title }
-        : row;
-    });
-  }, [queryEvents, scopeKey, titleView]);
+  const events = useMemo(
+    () =>
+      queryEvents.map((row) => titleOrders.get(row.id)?.project(row) ?? row),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 台帳内の変更は共有 revision で購読する。
+    [queryEvents, titleOrders, titleRevision],
+  );
   const chronicleSnapshotOwned =
     scopeKey !== null && snapshotScopeKey === scopeKey;
   const chronicleInteractive =
@@ -613,13 +618,13 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   const removedApprovalCount = useRemovedApprovalCount(
     projectId,
     chronicleInteractive,
-    events,
+    queryEvents,
     `${revisionCounter}:${reloadKey}:${approvalsRevision}`,
   );
 
   const latestEventsRef = useRef<EventRow[]>(queryEvents);
   latestEventsRef.current = queryEvents;
-  for (const event of queryEvents) {
+  for (const event of events) {
     if (!chronicleSnapshotOwned || event.projectId !== projectId) continue;
     eventVersionsRef.current.set(
       event.id,
@@ -647,17 +652,20 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       options?: PanelPatchOptions,
     ) => {
       const before = latestEventsRef.current.find((event) => event.id === id);
-      if (!before) return;
+      const edit = options?.titleEdit;
+      if (!before && !edit) {
+        if (options?.propagateFailure)
+          throw new Error(`Event not found: ${id}`);
+        return;
+      }
       const workspaceAtStart = getCurrentWorkspaceIdentity();
       const inspectorAtStart = inspectorOwnerRef.current;
       const replayingAtStart = useGlobalHistoryStore.getState().isReplaying;
       let attemptedBase: number | undefined;
-      const edit = options?.titleEdit;
       if (edit) {
         if (titleOrders.get(id) !== edit.order)
           throw new AlreadyNotifiedSaveError("Chronicle title target changed");
         if (!edit.order.start(edit)) return;
-        publishTitles();
       } else
         mutateEvents((current) =>
           current.map((event) =>
@@ -667,14 +675,18 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       try {
         const writeOptions = {
           ...options,
-          baseVersion: options?.baseVersion ?? before.version,
+          baseVersion: options?.baseVersion ?? before?.version,
           onBaseVersion: (version: number) => {
             attemptedBase = version;
           },
         };
         const result = edit
           ? await updateEvent(
-              { eventId: id, title: edit.title, baseVersion: before.version },
+              {
+                eventId: id,
+                title: edit.title,
+                baseVersion: edit.order.confirmed.version,
+              },
               writeOptions,
               edit,
             )
@@ -698,7 +710,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         }
         return result;
       } catch (error) {
-        if (!edit)
+        if (!edit && before)
           mutateEvents((current) =>
             current.map((event) =>
               event.id === id
@@ -741,20 +753,10 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               );
         }
       } finally {
-        if (edit) {
-          edit.order.finish(edit);
-          if (titleOrders.get(id) === edit.order) publishTitles();
-        }
+        if (edit) edit.order.finish(edit);
       }
     },
-    [
-      chronicleCommandPorts,
-      mutateEvents,
-      publishTitles,
-      t,
-      titleOrders,
-      updateEvent,
-    ],
+    [chronicleCommandPorts, mutateEvents, t, titleOrders, updateEvent],
   );
 
   // 表示オプション（ローカル・非永続）。
@@ -1224,17 +1226,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     showInspector && chronicleInspectorLive && multiCount <= 1
       ? selected?.id
       : undefined;
-  const beginTitleEdit: EventTitleOrder["edit"] | undefined =
+  const selectedOrder =
     selectedFromRows && !selectedIsScene
-      ? (title, previous) => {
-          let order = titleOrders.get(selectedFromRows.id);
-          if (!order) {
-            order = new EventTitleOrder(selectedFromRows);
-            titleOrders.set(selectedFromRows.id, order);
-          }
-          return order.edit(title, previous);
-        }
+      ? titleOrders.get(selectedFromRows.id)
       : undefined;
+  const beginTitleEdit = selectedOrder?.edit.bind(selectedOrder);
   useLayoutEffect(() => {
     if (!inspectorEventId) return;
     inspectorOwnerRef.current = { id: inspectorEventId };
@@ -1588,6 +1584,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             ),
           );
           for (const [eventId, version] of eventResults) {
+            const operation = eventOperations.get(eventId);
+            if (operation)
+              titleOrders
+                .get(eventId)
+                ?.unchanged(operation.baseVersion, version);
             eventVersionsRef.current.set(
               eventId,
               Math.max(eventVersionsRef.current.get(eventId) ?? 0, version),
@@ -1640,7 +1641,15 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           }
         });
     },
-    [selectedIdSet, projectId, scopeKey, rulerLevelRef, mutateEvents, t],
+    [
+      selectedIdSet,
+      projectId,
+      scopeKey,
+      rulerLevelRef,
+      mutateEvents,
+      titleOrders,
+      t,
+    ],
   );
 
   // 一括ドラッグ: primary の吸着先(newStartDay=グリッド吸着済)と元の先端の差分を全選択へ。
