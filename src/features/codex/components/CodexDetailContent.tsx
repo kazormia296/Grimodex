@@ -100,7 +100,11 @@ import {
   isCenterBodyClaimed,
   registerDetailBodySave,
 } from "@/features/editor/centerBodyClaims";
-import { createCodexDraftBase, useCodexFieldDraft } from "./codexDraftRestore";
+import {
+  createCodexDraftBase,
+  useCodexFieldDraft,
+  type CodexSummaryDraft,
+} from "./codexDraftRestore";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import {
@@ -287,7 +291,7 @@ export function CodexDetailContent({
     isReplacedBy: (latest: CodexEntry, displayedName: string) => boolean;
   } | null>(null);
   const [heldReadingSurface, setHeldReadingSurface] = useState<string>();
-  const summaryRef = useRef(summary);
+  const summaryRef = useRef<CodexSummaryDraft>(summary);
   const loadedVersionRef = useRef(entry.version);
   const writeTailRef = useRef<Promise<void>>(Promise.resolve());
   const queuedWritesRef = useRef(0);
@@ -326,7 +330,6 @@ export function CodexDetailContent({
   const contentRef = useRef(emptyContent ? "" : entry.content);
   const emptyNotes = !entry.notes || entry.notes === "{}";
   const notesRef = useRef(emptyNotes ? "" : (entry.notes ?? ""));
-  summaryRef.current = summary;
   notesRef.current = notes;
   const [draftBase] = useState(() => createCodexDraftBase(entry, documentKey));
   useEffect(() => {
@@ -681,9 +684,19 @@ export function CodexDetailContent({
 
   const persistTextPatch = useCallback(
     async (
-      data: Parameters<typeof updateText>[1],
+      patch: Omit<Parameters<typeof updateText>[1], "summary"> & {
+        summary?: CodexSummaryDraft;
+      },
       context?: QuiescenceProviderFlushOptions,
     ) => {
+      const { summary, ...otherFields } = patch;
+      const summaryFormat = typeof summary === "object" ? "document" : "plain";
+      const data = {
+        ...otherFields,
+        ...(summary !== undefined && {
+          summary: typeof summary === "object" ? summary.value : summary,
+        }),
+      };
       // content を捕捉した呼び手と同じ同期区間で hold を開く（EAR-12）。
       // `writeTailRef` の先行書込みを待つ間に打たれた step も hold に預かり、
       // 本文 snapshot の後に元の順で放流する。editor は read-only にならない。
@@ -702,7 +715,7 @@ export function CodexDetailContent({
       try {
         const outcome = await enqueueVersionedWrite(async (baseVersion) => {
           try {
-            await draftBase.assertStillBased(data);
+            await draftBase.assertStillBased(data, summaryFormat);
             const result = await updateText(entry.id, data, {
               baseVersion,
               ...(data.content !== undefined && timelapseDocumentRef.current
@@ -728,7 +741,7 @@ export function CodexDetailContent({
                   writtenRow = row;
                 }
               }
-              draftBase.wrote(data, writtenRow);
+              draftBase.wrote(data, writtenRow, summaryFormat);
             }
             return result;
           } finally {
@@ -1110,7 +1123,7 @@ export function CodexDetailContent({
       // `restored` は照合の印で、打った文の判定には使わない。
       if (
         draftBase.edited.has(field) &&
-        texts[field] !== draftBase.saved[field]
+        draftBase.hasChanged(field, texts[field])
       ) {
         local.add(field);
         draftBase.restored.delete(field);
@@ -1241,7 +1254,7 @@ export function CodexDetailContent({
       // 「保存中」は書いた後の版づくりの間も続くので、保存した値と違う時だけ数える。
       return (
         status === "unsaved" ||
-        (status === "saving" && value.current !== draftBase.saved[field])
+        (status === "saving" && draftBase.hasChanged(field, value.current))
       );
     }) ||
     // 一覧の控え（tagsCache）はタグの保存が書いているので、下書きに数えない。

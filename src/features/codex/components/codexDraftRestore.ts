@@ -28,13 +28,18 @@ const FIELDS: readonly CodexTextField[] = ["summary", "content", "notes"];
 type Texts = Partial<Record<CodexTextField, string | null>>;
 type SummaryDraftFormat = "plain" | "document";
 
+/** 文字列は平文。文書は呼び手が形式を明示する。 */
+export type CodexSummaryDraft =
+  | string
+  | Readonly<{ value: string; format: "document" }>;
+
 /** 読み込み時と同じ形にする（本文とメモの `{}` は空）。 */
 function textOf(source: Texts, field: CodexTextField): string {
   const raw = source[field] ?? "";
   return field !== "summary" && raw === "{}" ? "" : raw;
 }
 
-type DraftText = string | { plain: string; stored: string | null };
+type DraftText = CodexSummaryDraft | { plain: string; stored: string | null };
 
 export interface CodexDraftBase {
   /** 表示・未保存判定の土台。概要は平文。 */
@@ -49,6 +54,7 @@ export interface CodexDraftBase {
   retired: boolean;
   /** 保存先を読み直している数。読み直す間は下書きを移さない。 */
   reloading: number;
+  hasChanged: (field: CodexTextField, draft: CodexSummaryDraft) => boolean;
   load: (latest: Texts, fields?: readonly CodexTextField[]) => void;
   wrote: (
     data: object,
@@ -76,6 +82,11 @@ export function createCodexDraftBase(
     edited: new Set(),
     retired: false,
     reloading: 0,
+    hasChanged(field, draft) {
+      return typeof draft === "string"
+        ? draft !== base.saved[field]
+        : !samePhaseSummary(draft.value, base.storedSummary);
+    },
     load(latest, fields = FIELDS) {
       for (const field of fields) {
         const stored = textOf(latest, field);
@@ -148,16 +159,19 @@ export function createCodexDraftBase(
 /**
  * 1 欄の下書きの預かりと戻し。欄の `useAutoSave` より後に呼ぶ。
  */
-export function useCodexFieldDraft(options: {
-  entryId: string;
-  field: CodexTextField;
-  base: CodexDraftBase;
-  autoSave: ReturnType<typeof useAutoSave>;
-  value: { current: string };
-  canRestore: () => boolean;
-  /** 戻した値を表示に入れ、未保存の印を付ける。 */
-  show: (value: string) => void;
-}): void {
+export function useCodexFieldDraft(
+  options: {
+    entryId: string;
+    base: CodexDraftBase;
+    autoSave: ReturnType<typeof useAutoSave>;
+    canRestore: () => boolean;
+    /** 戻した値を表示に入れ、未保存の印を付ける。概要は常に平文で表示する。 */
+    show: (value: string) => void;
+  } & (
+    | { field: "summary"; value: { current: CodexSummaryDraft } }
+    | { field: "content" | "notes"; value: { current: string } }
+  ),
+): void {
   const { entryId, field, base, autoSave, value, canRestore, show } = options;
   useDetachedDraft<DraftText>(`codex:${entryId}:${field}`, autoSave, {
     read: () => ({
@@ -170,18 +184,26 @@ export function useCodexFieldDraft(options: {
     canRestore: () => base.reloading === 0 && canRestore(),
     isEdited: () => base.edited.has(field),
     restore: (draft) => {
-      if (typeof draft.value !== "string") return;
-      value.current = draft.value;
+      const text = draft.value;
+      if (
+        typeof text !== "string" &&
+        !("format" in text && text.format === "document")
+      ) {
+        return;
+      }
+      if (options.field === "summary") options.value.current = text;
+      else if (typeof text === "string") options.value.current = text;
+      else return;
       if (typeof draft.base === "string") {
         base.saved[field] = draft.base;
-      } else {
+      } else if (field === "summary" && "stored" in draft.base) {
         base.saved.summary = draft.base.plain;
         base.storedSummary = draft.base.stored;
       }
       base.restored.add(field);
       // 戻した下書きは手元の文。「保持」で書く側に数える。
       base.edited.add(field);
-      show(draft.value);
+      show(typeof text === "string" ? text : summaryPlain(text.value));
       autoSave.schedule();
       void autoSave.flush().catch(() => {});
     },

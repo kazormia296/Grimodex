@@ -328,24 +328,34 @@ describe("項目の詳細欄の保存待ち", () => {
 function markedSummary(model: string) {
   return JSON.stringify({
     type: "doc",
-    content: [{
-      type: "paragraph",
-      content: [{
-        type: "text",
-        text: initial.summary,
-        marks: [{ type: "authorship", attrs: { source: "ai", model } }],
-      }],
-    }],
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          {
+            type: "text",
+            text: initial.summary,
+            marks: [{ type: "authorship", attrs: { source: "ai", model } }],
+          },
+        ],
+      },
+    ],
   });
 }
 
-const markedDraft = { value: markedSummary("mock/local"), format: "document" } as const;
+const markedDraft = {
+  value: markedSummary("mock/local"),
+  format: "document",
+} as const;
 const reformattedDraft = JSON.stringify(JSON.parse(markedDraft.value), null, 2);
-const keep = () => act(async () => {
-  fireEvent.click(screen.getByTestId("external-edit-keep"));
-});
+const keep = () =>
+  act(async () => {
+    fireEvent.click(screen.getByTestId("external-edit-keep"));
+  });
 
-async function detachDraft(useDraft: (autoSave: ReturnType<typeof useAutoSave>) => void) {
+async function detachDraft(
+  useDraft: (autoSave: ReturnType<typeof useAutoSave>) => void,
+) {
   const probe = renderHook(() => {
     const autoSave = useAutoSave(async () => {
       throw new AlreadyNotifiedSaveError("mock: 未保存");
@@ -358,15 +368,14 @@ async function detachDraft(useDraft: (autoSave: ReturnType<typeof useAutoSave>) 
 }
 
 function holdSummary(value: string | typeof markedDraft, stored: string) {
-  holdDetachedDraft<string | typeof markedDraft | { plain: string; stored: string }>(
-    `codex:${initial.id}:summary`,
-    {
-      read: () => ({ value, base: { plain: initial.summary ?? "", stored } }),
-      status: () => "unsaved",
-      flush: async () => {},
-      cancel: () => {},
-    },
-  );
+  holdDetachedDraft<
+    string | typeof markedDraft | { plain: string; stored: string }
+  >(`codex:${initial.id}:summary`, {
+    read: () => ({ value, base: { plain: initial.summary ?? "", stored } }),
+    status: () => "unsaved",
+    flush: async () => {},
+    cancel: () => {},
+  });
 }
 
 describe("本体概要の明示文書の取り戻し", () => {
@@ -393,7 +402,9 @@ describe("本体概要の明示文書の取り戻し", () => {
     expect.soft(summary()).toHaveValue(initial.summary);
     if (accepted) {
       expect(writeText).toHaveBeenCalledExactlyOnceWith(
-        initial.id, { summary: markedDraft.value }, { baseVersion: 1 },
+        initial.id,
+        { summary: markedDraft.value },
+        { baseVersion: 1 },
       );
       expect(screen.queryByTestId(conflictTestId)).toBeNull();
     } else {
@@ -412,32 +423,46 @@ describe("本体概要の明示文書の取り戻し", () => {
     expect(writeText).not.toHaveBeenCalled();
   });
 
-  it.each(["content", "notes"] as const)("%s は値も土台も文字列のまま預ける", async (field) => {
-    const base = createCodexDraftBase(initial, entryKey);
-    const value = doc("手元");
-    await detachDraft(function useSourceText(autoSave) {
-      useCodexFieldDraft({
-        entryId: initial.id,
-        field,
-        autoSave,
-        base,
-        value: { current: value },
-        canRestore: () => true,
-        show: () => {},
+  it.each(["content", "notes"] as const)(
+    "%s は値も土台も文字列のまま預ける",
+    async (field) => {
+      const base = createCodexDraftBase(initial, entryKey);
+      const value = doc("手元");
+      await detachDraft(function useSourceText(autoSave) {
+        useCodexFieldDraft({
+          entryId: initial.id,
+          field,
+          autoSave,
+          base,
+          value: { current: value },
+          canRestore: () => true,
+          show: () => {},
+        });
       });
-    });
-    const restore = vi.fn();
-    takeDetachedDraft(`codex:${initial.id}:${field}`, () => ({
-      canRestore: () => true,
-      isEdited: () => false,
-      restore,
-    }), () => true);
-    expect(restore).toHaveBeenCalledExactlyOnceWith({ value, base: initial[field] });
-  });
+      const restore = vi.fn();
+      takeDetachedDraft(
+        `codex:${initial.id}:${field}`,
+        () => ({
+          canRestore: () => true,
+          isEdited: () => false,
+          restore,
+        }),
+        () => true,
+      );
+      expect(restore).toHaveBeenCalledExactlyOnceWith({
+        value,
+        base: initial[field],
+      });
+    },
+  );
 
   it("保持で出典だけの手元編集を残し、中央の本文を送らない", async () => {
     holdSummary(markedDraft, markedSummary("mock/base"));
-    persisted = { ...persisted, version: 2, summary: markedSummary("mock/remote") };
+    persisted = {
+      ...persisted,
+      version: 2,
+      summary: markedSummary("mock/remote"),
+    };
     writeText.mockResolvedValue({ persisted: true, version: 3 });
     await act(async () => render(detail("details", "mounted")));
     expect(writeText).not.toHaveBeenCalled();
@@ -445,15 +470,23 @@ describe("本体概要の明示文書の取り戻し", () => {
 
     await keep();
     expect(writeText).toHaveBeenCalledExactlyOnceWith(
-      initial.id, { summary: markedDraft.value }, { baseVersion: 2 },
+      initial.id,
+      { summary: markedDraft.value },
+      { baseVersion: 2 },
     );
   });
 
   it("先の文書を照合・保存中に同じ JSON を平文として打っても、保持で後続の書込みを残す", async () => {
     holdSummary(markedDraft, initial.summary ?? "");
-    const { promise, resolve } = Promise.withResolvers<CodexEntry>();
-    readEntry.mockReturnValueOnce(promise);
-    const written = attachWrittenVersion({ ...initial, summary: reformattedDraft, version: 2 }, 2);
+    let resolveRead!: (row: CodexEntry) => void;
+    const response = new Promise<CodexEntry>((resolve) => {
+      resolveRead = resolve;
+    });
+    readEntry.mockReturnValueOnce(response);
+    const written = attachWrittenVersion(
+      { ...initial, summary: reformattedDraft, version: 2 },
+      2,
+    );
     writeText.mockImplementationOnce(async () => {
       persisted = written;
       useCodexStore.setState({ selectedEntry: written, entries: [written] });
@@ -463,18 +496,7 @@ describe("本体概要の明示文書の取り戻し", () => {
     expect(readEntry).toHaveBeenCalledTimes(1);
     expect(writeText).not.toHaveBeenCalled();
     change(summary(), markedDraft.value);
-    await act(async () => resolve({ ...initial, summary: reformattedDraft }));
-    expect(writeText).toHaveBeenNthCalledWith(
-      1, initial.id, { summary: markedDraft.value }, { baseVersion: 1 },
-    );
-
-    const plainWritten = attachWrittenVersion({
-      ...written, summary: summaryDocFromPlain(markedDraft.value), version: 3,
-    }, 3);
-    writeText.mockImplementationOnce(async () => {
-      useCodexStore.setState({ selectedEntry: plainWritten, entries: [plainWritten] });
-      return { persisted: true, version: 3 };
-    });
+    // 先の保存は完了させ、後続の予約は帯で止めて保持に渡す。
     act(() => {
       external().pushConflict({
         documentKey: entryKey,
@@ -484,10 +506,37 @@ describe("本体概要の明示文書の取り戻し", () => {
         entityId: initial.id,
       });
     });
+    await act(async () =>
+      resolveRead({ ...initial, summary: reformattedDraft }),
+    );
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(
+      initial.id,
+      { summary: markedDraft.value },
+      { baseVersion: 1 },
+    );
+
+    const plainWritten = attachWrittenVersion(
+      {
+        ...written,
+        summary: summaryDocFromPlain(markedDraft.value),
+        version: 3,
+      },
+      3,
+    );
+    writeText.mockImplementationOnce(async () => {
+      useCodexStore.setState({
+        selectedEntry: plainWritten,
+        entries: [plainWritten],
+      });
+      return { persisted: true, version: 3 };
+    });
     await keep();
     expect(writeText).toHaveBeenCalledTimes(2);
     expect(writeText).toHaveBeenNthCalledWith(
-      2, initial.id, { summary: markedDraft.value }, { baseVersion: 2 },
+      2,
+      initial.id,
+      { summary: markedDraft.value },
+      { baseVersion: 2 },
     );
     expect(summary()).toHaveValue(markedDraft.value);
     expect(isDirty()).toBe(false);
@@ -497,20 +546,25 @@ describe("本体概要の明示文書の取り戻し", () => {
     ["確認済みの版", 2, 2, false],
     ["先に進んだ行", 3, 2, true],
     ["書込み版の印がない行", 2, undefined, true],
-  ])("文書の保存中は確認できた土台だけで未保存を判定する: %s", async (_label, version, returned, dirty) => {
-    holdSummary(markedDraft, initial.summary ?? "");
-    persisted = { ...persisted, summary: reformattedDraft };
-    writeText.mockImplementationOnce(async () => {
-      const row = attachWrittenVersion({ ...persisted, version }, returned);
-      useCodexStore.setState({ selectedEntry: row, entries: [row] });
-      return { persisted: true, version: 2 };
-    });
-    await act(async () => render(detail()));
-    expect(writeText).toHaveBeenCalledExactlyOnceWith(
-      initial.id, { summary: markedDraft.value }, { baseVersion: 1 },
-    );
-    expect(isDirty()).toBe(dirty);
-  });
+  ])(
+    "文書の保存中は確認できた土台だけで未保存を判定する: %s",
+    async (_label, version, returned, dirty) => {
+      holdSummary(markedDraft, initial.summary ?? "");
+      persisted = { ...persisted, summary: reformattedDraft };
+      writeText.mockImplementationOnce(async () => {
+        const row = attachWrittenVersion({ ...persisted, version }, returned);
+        useCodexStore.setState({ selectedEntry: row, entries: [row] });
+        return { persisted: true, version: 2 };
+      });
+      await act(async () => render(detail()));
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(
+        initial.id,
+        { summary: markedDraft.value },
+        { baseVersion: 1 },
+      );
+      expect(isDirty()).toBe(dirty);
+    },
+  );
 });
 
 const sceneNode = (id: string, sortOrder: string) => ({
