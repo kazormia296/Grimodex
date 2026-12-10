@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -38,6 +39,10 @@ import {
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getEvent } from "./api";
@@ -367,9 +372,38 @@ export function ChronicleDetailField({
     },
   });
 
+  const keepOwnerRef = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    keepOwnerRef.current = Symbol();
+    return () => {
+      keepOwnerRef.current = null;
+    };
+  }, [event.id, event.projectId]);
+
   const handleKeepMine = useCallback(async () => {
+    const owner = keepOwnerRef.current;
+    const authority = captureMutationAuthority(
+      getCurrentProjectId(),
+      getCurrentProjectId,
+    );
     const generation = editGenerationRef.current;
-    const latest = await getEvent(getCurrentProjectId(), event.id);
+    const assertCurrentOwner = () => {
+      if (
+        owner === null ||
+        keepOwnerRef.current !== owner ||
+        !isCurrentMutationAuthority(authority)
+      ) {
+        throw new AlreadyNotifiedSaveError("Chronicle detail owner changed");
+      }
+    };
+    let latest: EventRow | null;
+    try {
+      latest = await getEvent(authority.projectId, event.id);
+    } catch (error) {
+      assertCurrentOwner();
+      throw error;
+    }
+    assertCurrentOwner();
     if (!latest) throw new Error(`Event '${event.id}' no longer exists`);
     assertUntouchedSince(generation);
     loadedVersionRef.current = latest.version;

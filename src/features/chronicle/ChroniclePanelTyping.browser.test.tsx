@@ -2,8 +2,9 @@
  * 年表の出来事の詳細欄で打ち続ける間の自動保存（実 Chromium）。
  * 保存の後の一覧の読み直しで欄が作り直されると、フォーカスが外れ、続きの打鍵が消える。
  */
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor, within } from "@testing-library/react";
 import { getTableColumns } from "drizzle-orm";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cdp, userEvent } from "vitest/browser";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -15,6 +16,7 @@ import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import i18n from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { ChroniclePanel } from "./ChroniclePanel";
 import { useChronicleStore } from "./chronicleStore";
@@ -73,11 +75,41 @@ function makeRow(id: string, projectId: string) {
   };
 }
 
-async function open() {
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function open({
+  extraRows = [],
+  readDelay = 60,
+}: {
+  extraRows?: ReturnType<typeof makeRow>[];
+  readDelay?: number;
+} = {}) {
   const row = makeRow("event-1", "project-1");
-  const rows = [row, makeRow("event-2", "project-2")];
+  const rows = [row, makeRow("event-2", "project-2"), ...extraRows];
   const saved: string[] = [];
+  const writes: Record<string, unknown>[] = [];
   const columns = Object.entries(getTableColumns(events));
+  let heldRead: (() => Promise<number | string | undefined>) | undefined;
+  const holdNextEventRead = () => {
+    const started = deferred<void>();
+    const reply = deferred<number | string | undefined>();
+    heldRead = () => {
+      heldRead = undefined;
+      started.resolve();
+      return reply.promise;
+    };
+    return {
+      started: started.promise,
+      finish: (versionOrError?: number | string) =>
+        act(async () => reply.resolve(versionOrError)),
+    };
+  };
   vi.stubGlobal("grimodex", {
     shell: "electron",
     emit: async () => {},
@@ -94,23 +126,37 @@ async function open() {
         const sql = args!.sql!;
         if (!sql.startsWith("select ") || !sql.includes('from "events"'))
           return { ok: true, value: { rows: [] } };
-        // 実際の読み直しと同じく、少し時間がかかる。
-        await new Promise((resolve) => setTimeout(resolve, 60));
+        const params = args!.params!;
+        const eventId = sql.includes('"events"."id" = ?')
+          ? params[0]
+          : undefined;
+        // 自動保存の既存試験だけ、一覧の読み直しに時間をかける。
+        if (readDelay > 0)
+          await new Promise((resolve) => setTimeout(resolve, readDelay));
+        let matching = rows.filter(
+          (r) =>
+            params.includes(r.projectId) &&
+            (eventId === undefined || r.id === eventId),
+        );
+        if (eventId === row.id && matching.length === 1 && heldRead) {
+          const snapshot = { ...matching[0]! };
+          const outcome = await heldRead();
+          if (typeof outcome === "string") return { ok: false, error: outcome };
+          matching = [{ ...snapshot, version: outcome ?? snapshot.version }];
+        }
         const selected = sql.slice(7, sql.indexOf(" from ")).split(", ");
         return {
           ok: true,
           value: {
-            rows: rows
-              .filter((r) => args!.params!.includes(r.projectId))
-              .map((r) =>
-                Object.fromEntries(
-                  selected.map((field) => {
-                    const name = /"([^"]+)"$/.exec(field)![1]!;
-                    const key = columns.find(([, c]) => c.name === name)![0];
-                    return [name, r[key] ?? null];
-                  }),
-                ),
+            rows: matching.map((r) =>
+              Object.fromEntries(
+                selected.map((field) => {
+                  const name = /"([^"]+)"$/.exec(field)![1]!;
+                  const key = columns.find(([, c]) => c.name === name)![0];
+                  return [name, r[key] ?? null];
+                }),
               ),
+            ),
           },
         };
       }
@@ -118,6 +164,7 @@ async function open() {
         return { ok: true, value: row.version };
       if (command === "event_update") {
         const payload = args!.payload!;
+        writes.push(payload);
         if (payload.baseVersion !== row.version)
           return { ok: false, error: "event version conflict" };
         for (const [field] of columns) {
@@ -157,14 +204,15 @@ async function open() {
   useProjectStore.setState({ currentProjectId: "project-1" });
   useTreeStore.setState({ projectId: "project-1", nodes: [] });
 
-  const view = render(
+  const panel = (isActive: boolean) => (
     <div style={{ width: 1400, height: 800, display: "flex" }}>
-      <ChroniclePanel />
-    </div>,
+      <ChroniclePanel isActive={isActive} />
+    </div>
   );
+  const view = render(panel(true));
   await view.findAllByText("title event-1");
   act(() => useChronicleStore.getState().setSelectedEventId("event-1"));
-  const inspector = await view.findByTestId("chronicle-inspector");
+  await view.findByTestId("chronicle-inspector");
   const field = () =>
     view
       .queryByTestId("chronicle-inspector")
@@ -184,8 +232,10 @@ async function open() {
     row,
     rows,
     saved,
+    writes,
+    holdNextEventRead,
+    setPanelActive: (active: boolean) => view.rerender(panel(active)),
     view,
-    inspector,
     field,
     dom,
     focusEnd,
@@ -202,6 +252,8 @@ afterEach(() => {
   _resetDocumentSaveCoordinatorForTests();
   useEditorSessionStore.getState().resetForProject();
   useExternalWriteStore.getState().clear();
+  setCurrentWorkspaceIdentity(null);
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -304,4 +356,151 @@ describe("年表の詳細欄で打ち続ける間の自動保存", () => {
     await w.view.findAllByText("title event-2");
     expect(w.dom.isConnected).toBe(false);
   }, 30_000);
+});
+
+describe("保持中の詳細欄の切替", () => {
+  const outside = "outside";
+  const draft = "body mine";
+  const readError = "テストの読取り失敗";
+  const selectEvent = (id: string) =>
+    act(() => {
+      const chronicle = useChronicleStore.getState();
+      // 選択の UI は帯で止まるので、外から選択が切り替わる経路を使う。
+      chronicle.clearSelection();
+      chronicle.setSelectedEventId(id);
+    });
+
+  async function startKeep() {
+    const peer = { ...makeRow("event-3", "project-1"), detail: doc("peer") };
+    const w = await open({ extraRows: [peer], readDelay: 0 });
+    const toastError = vi.spyOn(toast, "error");
+    await w.focusEnd();
+    await userEvent.keyboard(" mine");
+    w.row.detail = doc(outside);
+    w.row.version += 1;
+    act(() => useChronicleStore.getState().bumpRevision());
+    await w.view.findByTestId("external-edit-conflict", {}, { timeout: 8000 });
+    const conflict = () => w.view.queryByTestId("external-edit-conflict");
+    const keep = () =>
+      act(() => userEvent.click(w.view.getByTestId("external-edit-keep")));
+    const read = w.holdNextEventRead();
+    await keep();
+    await read.started;
+    expect(w.view.getByTestId("external-edit-keep")).toBeDisabled();
+    expect(w.field()).toHaveTextContent(draft);
+    expect(w.writes).toEqual([]);
+    return { ...w, peer, toastError, read, conflict, keep };
+  }
+
+  it.each([
+    "別の出来事のまま",
+    "別の出来事から同じ ID に戻る",
+    "同じパスの open revision が変わる",
+  ])(
+    "%s：旧い成功応答を適用しない",
+    async (change) => {
+      const w = await startKeep();
+      const workspaceChanged = change === "同じパスの open revision が変わる";
+      if (!workspaceChanged) {
+        selectEvent(w.peer.id);
+        await waitFor(() => expect(w.field()).toHaveTextContent("peer"));
+        expect(w.dom).not.toBeInTheDocument();
+        if (change === "別の出来事から同じ ID に戻る") {
+          selectEvent(w.row.id);
+          await waitFor(() => expect(w.field()).toHaveTextContent(draft));
+          expect(w.field()).not.toBe(w.dom);
+        }
+      }
+      const field = w.field();
+      const band = w.conflict();
+      const before = field?.textContent;
+      try {
+        if (workspaceChanged) {
+          // store の再描画／欄の離脱より先に、作業場の authority が変わる。
+          act(() =>
+            setCurrentWorkspaceIdentity({ path: WORKSPACE, openRevision: 2 }),
+          );
+          expect(w.field()).toBe(w.dom);
+        }
+        await w.read.finish(99);
+      } finally {
+        if (workspaceChanged)
+          act(() =>
+            setCurrentWorkspaceIdentity({ path: WORKSPACE, openRevision: 1 }),
+          );
+      }
+      expect(w.writes).toEqual([]);
+      expect(docText(w.row.detail)).toBe(outside);
+      expect(w.field()).toBe(field);
+      expect(w.field()?.textContent).toBe(before);
+      expect(w.conflict()).toBe(band);
+      expect(w.toastError).not.toHaveBeenCalled();
+      if (change === "別の出来事のまま") {
+        selectEvent(w.row.id);
+        await w.view.findByTestId("external-edit-conflict");
+      } else {
+        expect(band).not.toBeNull();
+      }
+
+      // 後続の本文以外の操作で、パネルの版が 99 に進んでいないことを観測する。
+      const kind = within(
+        w.view.getByTestId("chronicle-inspector"),
+      ).getByRole<HTMLSelectElement>("combobox", {
+        name: i18n.t("chronicle.kindLabel"),
+      });
+      const baseVersion = w.row.version;
+      const nextKind = kind.options[1]!.value;
+      await act(() => userEvent.selectOptions(kind, nextKind));
+      await waitFor(() =>
+        expect(w.writes).toEqual([
+          expect.objectContaining({ baseVersion, kind: nextKind }),
+        ]),
+      );
+    },
+    20_000,
+  );
+
+  it("閉じて開き直した後は、旧い読取り失敗を通知しない", async () => {
+    const w = await startKeep();
+    w.setPanelActive(false);
+    expect(w.dom).not.toBeInTheDocument();
+    w.setPanelActive(true);
+    const band = await w.view.findByTestId("external-edit-conflict");
+    await waitFor(() => expect(w.field()).toHaveTextContent(draft));
+    await w.read.finish(readError);
+    expect(w.toastError).not.toHaveBeenCalled();
+    expect(w.writes).toEqual([]);
+    expect(w.conflict()).toBe(band);
+    expect(w.field()).toHaveTextContent(draft);
+  }, 20_000);
+
+  it("同じ欄なら、保持で打った本文だけを最新の版に保存する", async () => {
+    const w = await startKeep();
+    const baseVersion = w.row.version;
+    await w.read.finish();
+    expect(w.saved).toEqual([draft]);
+    expect(w.writes).toEqual([
+      expect.objectContaining({ baseVersion, detail: w.row.detail }),
+    ]);
+    expect(w.conflict()).toBeNull();
+    expect(w.field()).toHaveTextContent(draft);
+    expect(w.toastError).not.toHaveBeenCalled();
+  }, 20_000);
+
+  it("同じ欄で読取りが失敗したら、通知し、下書きと帯を残して押し直せる", async () => {
+    const w = await startKeep();
+    const band = w.conflict();
+    await w.read.finish(readError);
+    expect(w.toastError).toHaveBeenCalledTimes(1);
+    expect(w.toastError).toHaveBeenCalledWith(
+      expect.stringContaining(readError),
+    );
+    expect(w.writes).toEqual([]);
+    expect(w.field()).toHaveTextContent(draft);
+    expect(w.conflict()).toBe(band);
+    await w.keep();
+    await waitFor(() => expect(w.conflict()).toBeNull());
+    expect(w.saved).toEqual([draft]);
+    expect(w.toastError).toHaveBeenCalledTimes(1);
+  }, 20_000);
 });
