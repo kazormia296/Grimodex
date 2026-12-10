@@ -38,13 +38,15 @@ fn exercise_schema(db: &Database) -> anyhow::Result<()> {
              VALUES ('fixture-entry','fixture-project','character','Bramble Peak','cobalt meadow')",
             [],
         )?;
+        // Codex の索引は書込みの trigger が印を残し、flush で入る（schema 55）。
+        crate::codex_fts::flush_codex_fts_dirty(conn)?;
         for table in ["codex_fts", "codex_fts_en"] {
             let count: i64 = conn.query_row(
                 &format!("SELECT COUNT(*) FROM {table} WHERE {table} MATCH 'cobalt'"),
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(count, 1, "{table} trigger must remain active");
+            assert_eq!(count, 1, "{table} must index after the flush");
         }
         conn.execute(
             "INSERT INTO codex_entries(id,project_id,type,name)
