@@ -1023,6 +1023,7 @@ pub use execute::{
     SqlExecutionResult, SqlOrigin, RENDERER_SQL_SECURITY_ERROR,
     RENDERER_TYPED_PAYLOAD_ERROR,
 };
+pub use grimodex_core::summary_document;
 pub use integrity::{RepairIntegrityPayload, RepairIntegrityReport};
 pub use narrative_runtime_policy::{
     ensure_narrative_runtime_policy_row, load_narrative_runtime_policy,

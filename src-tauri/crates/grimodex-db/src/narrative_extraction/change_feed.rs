@@ -6,6 +6,7 @@
 //! transaction so domain mutation, Undo journal, canonical Change Event, and
 //! the maintenance feed commit or roll back together.
 
+use grimodex_core::summary_document::summary_plain;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -3625,6 +3626,8 @@ pub fn narrative_snapshot_digest(value: &Value) -> anyhow::Result<String> {
 }
 
 fn normalize_feed_snapshot(value: &mut Value) {
+    flatten_codex_summaries(value);
+
     let Some(object) = value.as_object_mut() else {
         return;
     };
@@ -3642,6 +3645,43 @@ fn normalize_feed_snapshot(value: &mut Value) {
         normalize_legacy_chronicle_minute(event_data, "endGranularity", "endMinute");
         normalize_legacy_chronicle_minute(event_data, "start_granularity", "start_minute");
         normalize_legacy_chronicle_minute(event_data, "end_granularity", "end_minute");
+    }
+}
+
+fn flatten_codex_summaries(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            if object.contains_key("contextMode") {
+                flatten_summary(object.get_mut("summary"));
+            }
+            flatten_summary(object.get_mut("summaryOverride"));
+
+            // Restore snapshots also include raw SQL rows keyed by table and row identity.
+            if let Some(rows) = object.get_mut("rows").and_then(Value::as_object_mut) {
+                for (key, row) in rows {
+                    if key.starts_with("codex_entries:") {
+                        flatten_summary(row.get_mut("summary"));
+                    } else if key.starts_with("codex_entry_phases:") {
+                        flatten_summary(row.get_mut("summary_override"));
+                    }
+                }
+            }
+            for child in object.values_mut() {
+                flatten_codex_summaries(child);
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                flatten_codex_summaries(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn flatten_summary(value: Option<&mut Value>) {
+    if let Some(Value::String(summary)) = value {
+        *summary = summary_plain(summary);
     }
 }
 
@@ -4180,6 +4220,179 @@ mod tests {
             narrative_snapshot_digest(&fixture).unwrap(),
             "sha256:c1f56a548e2a3ab4573fc13ad51436765db5616ebb773409d9eed7194d270a11"
         );
+    }
+
+    const SUMMARY: &str = "テストの概要\n二段落目";
+
+    fn codex_entry(summary: &str) -> Value {
+        json!({ "id": "entry-1", "summary": summary, "contextMode": "mentioned", "version": 1 })
+    }
+
+    fn codex_phase(summary: &str) -> Value {
+        json!({ "id": "phase-1", "entryId": "entry-1", "summaryOverride": summary })
+    }
+
+    fn nested_codex_entry(summary: &str) -> Value {
+        let mut entry = codex_entry(summary);
+        entry["phases"] = json!([codex_phase(summary)]);
+        entry
+    }
+
+    fn restore_state(summary: &str) -> Value {
+        json!({
+            r#"{"kind":"codex-entry","entryId":"entry-1"}"#: {
+                "objectKey": { "kind": "codex-entry", "entryId": "entry-1" },
+                "rows": { "codex_entries:entry-1": { "id": "entry-1", "summary": summary } },
+                "canonicalSnapshot": codex_entry(summary),
+                "version": 1,
+                "changeKind": "metadata",
+            },
+            r#"{"kind":"codex-phase","phaseId":"phase-1"}"#: {
+                "objectKey": { "kind": "codex-phase", "phaseId": "phase-1" },
+                "rows": { "codex_entry_phases:phase-1": { "id": "phase-1", "summary_override": summary } },
+                "canonicalSnapshot": codex_phase(summary),
+                "version": 0,
+                "changeKind": "metadata",
+            },
+        })
+    }
+
+    fn snapshot_hash(snapshot: &Value) -> String {
+        narrative_snapshot_digest(snapshot).unwrap()
+    }
+
+    use grimodex_core::summary_document::summary_doc_from_plain;
+
+    #[test]
+    fn plain_codex_snapshot_digests_are_stable() {
+        assert_eq!(
+            snapshot_hash(&codex_entry(SUMMARY)),
+            "sha256:56a4d83cfe299f89b9c13e060181635407275ff6dbd29ba44ed3768f388a3a19",
+        );
+        assert_eq!(
+            snapshot_hash(&codex_phase(SUMMARY)),
+            "sha256:5e65f0477529db0a66d3dc6df19ab426b1c7759e07be52694a27ab9215fa0c39",
+        );
+        assert_eq!(
+            snapshot_hash(&nested_codex_entry(SUMMARY)),
+            "sha256:190966f8c9ec231901636721178ce13b44d04fa8ece25f4533056fb26912b2d0",
+        );
+        assert_eq!(
+            snapshot_hash(&restore_state(SUMMARY)),
+            "sha256:5a73ebce386e722ea789eefa22ea72e7b0b2ceba83566572fe4fec1aa35eb4be",
+        );
+    }
+
+    #[test]
+    fn codex_entry_digest_is_independent_of_summary_storage() {
+        assert_eq!(
+            snapshot_hash(&codex_entry(&summary_doc_from_plain(SUMMARY))),
+            snapshot_hash(&codex_entry(SUMMARY)),
+        );
+    }
+
+    #[test]
+    fn codex_phase_digest_is_independent_of_summary_storage() {
+        assert_eq!(
+            snapshot_hash(&codex_phase(&summary_doc_from_plain(SUMMARY))),
+            snapshot_hash(&codex_phase(SUMMARY)),
+        );
+        let mut inherited = codex_phase("");
+        inherited["summaryOverride"] = Value::Null;
+        let empty_doc = codex_phase(&summary_doc_from_plain(""));
+        assert_eq!(snapshot_hash(&empty_doc), snapshot_hash(&codex_phase("")));
+        assert_ne!(snapshot_hash(&empty_doc), snapshot_hash(&inherited));
+    }
+
+    #[test]
+    fn nested_codex_phase_digest_is_independent_of_summary_storage() {
+        let plain = nested_codex_entry(SUMMARY);
+        let mut document = plain.clone();
+        document["phases"][0]["summaryOverride"] = json!(summary_doc_from_plain(SUMMARY));
+        assert_eq!(snapshot_hash(&document), snapshot_hash(&plain));
+    }
+
+    #[test]
+    fn codex_delete_journal_digest_normalizes_nested_entries_and_phases() {
+        let plain = json!({
+            "entry": codex_entry(SUMMARY),
+            "cascade": { "children": [nested_codex_entry(SUMMARY)], "phases": [codex_phase(SUMMARY)] },
+        });
+        for path in [
+            "/entry/summary",
+            "/cascade/children/0/summary",
+            "/cascade/phases/0/summaryOverride",
+        ] {
+            let mut document = plain.clone();
+            *document.pointer_mut(path).unwrap() = json!(summary_doc_from_plain(SUMMARY));
+            assert_eq!(snapshot_hash(&document), snapshot_hash(&plain), "{path}");
+        }
+    }
+
+    #[test]
+    fn restore_state_digest_normalizes_codex_sql_rows() {
+        assert_eq!(
+            snapshot_hash(&restore_state(&summary_doc_from_plain(SUMMARY))),
+            snapshot_hash(&restore_state(SUMMARY)),
+        );
+        let mut changed = restore_state(SUMMARY);
+        changed[r#"{"kind":"codex-entry","entryId":"entry-1"}"#]["rows"]["codex_entries:entry-1"]
+            ["summary"] = json!("別の概要");
+        assert_ne!(
+            snapshot_hash(&changed),
+            snapshot_hash(&restore_state(SUMMARY))
+        );
+    }
+
+    #[test]
+    fn digest_preserves_unrelated_summary_and_content() {
+        let doc = summary_doc_from_plain(SUMMARY);
+        let snapshot = json!({ "entry": { "summary": doc }, "summary": doc, "content": doc });
+        assert_eq!(snapshot_hash(&snapshot), digest_value(&snapshot).unwrap());
+        let codex = json!({ "summary": SUMMARY, "contextMode": "mentioned", "content": doc });
+        assert_eq!(snapshot_hash(&codex), digest_value(&codex).unwrap());
+    }
+
+    #[test]
+    fn restore_state_digest_preserves_unrelated_sql_rows() {
+        let doc = summary_doc_from_plain(SUMMARY);
+        let object_key = json!({ "kind": "component", "componentId": "project-snapshot:s1:codex" });
+        let row = json!({ "summary": doc, "summary_override": doc });
+        let state = json!({
+            (object_key.to_string()): {
+                "objectKey": object_key,
+                "rows": { "codex_entries_extra:unrelated": row },
+                "canonicalSnapshot": {
+                    "objectKey": object_key,
+                    "rows": [{ "identity": "codex_entries_extra:unrelated", "row": row }],
+                },
+                "version": null,
+                "changeKind": "metadata",
+            },
+        });
+        assert_eq!(snapshot_hash(&state), digest_value(&state).unwrap());
+    }
+
+    #[test]
+    fn codex_digest_distinguishes_different_summary_text() {
+        let other = "テストの概要\n別の段落";
+        let plain = snapshot_hash(&codex_entry(SUMMARY));
+        let document = snapshot_hash(&codex_entry(&summary_doc_from_plain(SUMMARY)));
+        assert_eq!(plain, document);
+        assert_ne!(plain, snapshot_hash(&codex_entry(other)));
+        assert_ne!(
+            document,
+            snapshot_hash(&codex_entry(&summary_doc_from_plain(other)))
+        );
+    }
+
+    #[test]
+    fn codex_digest_does_not_modify_the_input() {
+        let snapshot = nested_codex_entry(&summary_doc_from_plain(SUMMARY));
+        let original = snapshot.clone();
+        let digest = snapshot_hash(&snapshot);
+        assert_eq!(snapshot, original);
+        assert_eq!(digest, snapshot_hash(&nested_codex_entry(SUMMARY)));
     }
 
     #[test]
