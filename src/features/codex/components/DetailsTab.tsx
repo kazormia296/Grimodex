@@ -1115,16 +1115,16 @@ export function DetailsTab({
         )}
         {/* S5: hint when summary is empty but content exists */}
         {emptyBaseSummaryWithBody && (
-          <p className="mt-1 text-[11px] text-muted-foreground">
-            {t("codex.detail.summaryHint")}
-          </p>
+          <>
+            <p className="mt-1 text-[11px] text-muted-foreground">
+              {t("codex.detail.summaryHint")}
+            </p>
+            <CodexGenerateSummaryButton
+              entry={entry}
+              onSummaryChange={onSummaryChange}
+            />
+          </>
         )}
-        <CodexGenerateSummaryButton
-          entry={entry}
-          phases={phases}
-          emptyBaseSummaryWithBody={emptyBaseSummaryWithBody}
-          onSummaryChange={onSummaryChange}
-        />
       </div>
 
       {/* Content (TipTap) */}

@@ -10,13 +10,10 @@ import { getCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { listCodexIdsHiddenFromAiWithEvidence } from "../context/codexHiddenFromAi";
 import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
-import type { CodexEntryPhase } from "../phaseApi";
 import { extractPlainText } from "../prosemirrorTextExtractor";
 
 interface CodexGenerateSummaryButtonProps {
   entry: CodexEntry;
-  phases: CodexEntryPhase[] | undefined;
-  emptyBaseSummaryWithBody: boolean;
   onSummaryChange: (value: string) => void;
 }
 
@@ -44,39 +41,27 @@ function writeBlocked() {
 
 export function CodexGenerateSummaryButton({
   entry,
-  phases,
-  emptyBaseSummaryWithBody,
   onSummaryChange,
 }: CodexGenerateSummaryButtonProps) {
   const { t } = useTranslation();
-  const { id, projectId, version, contextMode } = entry;
+  const { id, projectId, contextMode } = entry;
   // 競合時、詳細欄は下書きの版を保つが、一覧には外部の保存が届く。
   const saved = useCodexStore((s) =>
     s.entries.find((e) => e.id === id && e.projectId === projectId),
   );
-  const eligible =
-    emptyBaseSummaryWithBody &&
-    !isCodexContextModeHiddenFromAi(contextMode) &&
-    (!saved || !isCodexContextModeHiddenFromAi(saved.contextMode));
+  const hidden =
+    isCodexContextModeHiddenFromAi(contextMode) ||
+    (saved !== undefined && isCodexContextModeHiddenFromAi(saved.contextMode));
   const [isGenerating, setIsGenerating] = useState(false);
   const pending = useRef<AbortController | null>(null);
 
-  // 表示は同期で決める。切替・破棄は、押下済みの要求だけを失効させる。
+  // 対象の切替・除外・破棄で失効させる。保存版は送信直前の DB 判定で照合する。
   useLayoutEffect(
     () => () => pending.current?.abort(),
-    [
-      eligible,
-      id,
-      projectId,
-      contextMode,
-      version,
-      saved?.version,
-      saved?.contextMode,
-      phases,
-    ],
+    [id, projectId, hidden],
   );
 
-  if (!eligible) return null;
+  if (hidden) return null;
   return (
     <button
       type="button"

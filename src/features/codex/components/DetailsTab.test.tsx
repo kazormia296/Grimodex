@@ -466,7 +466,20 @@ describe("DetailsTab 概要生成", () => {
     },
   );
 
-  it.each(["作品", "項目", "欄のモード", "版", "破棄"])(
+  it("詳細欄と一覧のモードが公開の範囲で変わっても一度だけ送る", async () => {
+    codexState.entries = [base];
+    const { rerender } = render(tab());
+    const { read, release } = holdSavedRead();
+    fireEvent.click(screen.getByTestId(buttonId));
+    await waitFor(() => expect(read).toHaveBeenCalled());
+    const next = { ...base, contextMode: "always" };
+    codexState.entries = [next];
+    rerender(tab(next));
+    await act(async () => release());
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it.each(["作品", "項目の作品", "項目", "欄のモード", "一覧のモード", "破棄"])(
     "最後の照合待ちの間に %s が変われば送らない",
     async (change) => {
       const { rerender, unmount } = render(tab());
@@ -479,13 +492,15 @@ describe("DetailsTab 概要生成", () => {
       else {
         const next = { ...base };
         if (change === "項目") next.id = "other";
+        if (change === "項目の作品") next.projectId = "other-project";
         if (change === "欄のモード") next.contextMode = "hidden";
-        if (change === "版") next.version++;
+        if (change === "一覧のモード")
+          codexState.entries = [{ ...base, contextMode: "hidden" }];
         rerender(tab(next));
       }
       await act(async () => release());
       expect(send).not.toHaveBeenCalled();
-      if (change === "欄のモード")
+      if (change === "欄のモード" || change === "一覧のモード")
         expect(screen.queryByTestId(buttonId)).toBeNull();
     },
   );

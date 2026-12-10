@@ -11,7 +11,7 @@ import {
   within,
 } from "@testing-library/react";
 import { getTableColumns, getTableName } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Editor } from "@tiptap/core";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -52,6 +52,8 @@ import {
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useCodexStore } from "./codexStore";
 import { usePhaseStore } from "./phaseStore";
+import * as phaseApi from "./phaseApi";
+import * as projectApi from "@/features/project/api";
 import { buildSceneTimeIndex } from "./context/sceneTimeIndex";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 
@@ -355,6 +357,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   stopExternalWriteFeed();
   discardAllAutoSaves();
   cleanup();
@@ -746,6 +749,66 @@ it.each([
     });
     expect(log.at(-1)).toMatchObject({ base: 1, ok: false });
     expect(row()).toMatchObject({ [field]: entry[field], version: 2 });
+  },
+);
+
+it.each(["初期 Phase 読込", "本文の自動保存", "一覧の再読込", "競合帯の表示"])(
+  "概要生成の準備中に %s が完了しても公開項目を一度だけ送る",
+  async (change) => {
+    await useProjectStore.getState().refreshProjects();
+    const initialRead = deferred<[]>();
+    if (change === "初期 Phase 読込") {
+      await usePhaseStore.getState().loadPhasesForEntry(entry.id);
+      vi.spyOn(phaseApi, "listPhasesByEntry").mockReturnValueOnce(
+        initialRead.promise,
+      );
+    }
+    await open("content");
+    if (change === "本文の自動保存") await edit("content");
+    const prep = deferred<undefined>();
+    const read = vi
+      .spyOn(projectApi, "getProject")
+      .mockReturnValueOnce(prep.promise);
+    summaryReply = Promise.resolve("生成した概要");
+    await click(screen.getByTestId("codex-generate-summary"));
+    await waitFor(() => expect(read).toHaveBeenCalledWith(projectId));
+    if (change === "初期 Phase 読込") {
+      const reloaded: [] = [];
+      expect(usePhaseStore.getState().phasesByEntry[entry.id]).toEqual([]);
+      await act(async () => initialRead.resolve(reloaded));
+      expect(usePhaseStore.getState().phasesByEntry[entry.id]).toBe(reloaded);
+    } else if (change === "本文の自動保存") {
+      expect(row().version).toBe(entry.version);
+      await act(async () => {
+        await flushAllAutoSaves();
+      });
+      expect(row().version).toBe(entry.version + 1);
+      expect(stored("content")).toBe(draft);
+    } else if (change === "一覧の再読込") {
+      const before = useCodexStore.getState().entries[0];
+      await act(async () => {
+        await useCodexStore.getState().loadEntries();
+      });
+      const after = useCodexStore.getState().entries[0];
+      expect(after).toEqual(before);
+      expect(after).not.toBe(before);
+    } else {
+      act(() =>
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: { kind: "codex", id: entry.id, phaseId: null },
+          sceneId: entry.id,
+          domain: "codex",
+          opType: "entry.update",
+          entityId: entry.id,
+        }),
+      );
+      expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+    }
+    await act(async () => prep.resolve(undefined));
+    await waitFor(() => expect(summaryInput()).toHaveValue("生成した概要"));
+    expect(summaryRequests).toBe(1);
+    if (change === "競合帯の表示")
+      act(() => useExternalWriteStore.getState().clear());
   },
 );
 
