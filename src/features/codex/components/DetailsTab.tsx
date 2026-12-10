@@ -10,6 +10,8 @@ import {
 import { CodexContentEditor } from "./CodexContentEditor";
 import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
+import { PhaseSummaryEditor } from "./PhaseSummaryEditor";
+import { samePhaseSummary } from "./phaseSummaryDocument";
 import { extractPlainText } from "../prosemirrorTextExtractor";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
@@ -98,6 +100,23 @@ interface DetailsTabProps {
   /** この tab が持つ Phase の未保存を、親が保存し切るための口。 */
   phaseBodyFlushes?: Set<() => Promise<void>>;
   onBodySaved?: () => void;
+}
+
+type PhaseSummaryInput = Pick<PhaseDraft, "value" | "summaryDocument">;
+
+function phaseSummaryInput(
+  raw: string | null | undefined,
+  resolved?: string | null,
+): PhaseSummaryInput {
+  return raw == null
+    ? { value: summaryPlain(resolved ?? "") }
+    : { value: raw, summaryDocument: true };
+}
+
+function phaseSummaryOverride(draft: PhaseSummaryInput): string {
+  return draft.summaryDocument && summaryPlain(draft.value) === ""
+    ? ""
+    : draft.value;
 }
 
 function phaseSummaryBaseAfterWrite(phaseId: string, row: CodexEntryPhase) {
@@ -502,26 +521,34 @@ export function DetailsTab({
     [documentKeyForPhase, entry.id, updatePhase],
   );
 
-  // フェーズsummaryのローカル状態（入力ラグ防止）
-  const activePhaseSummary = summaryPlainOrNull(
-    activePhaseEditState?.summary ?? null,
-  );
-  const [phaseSummaryLocal, setPhaseSummaryLocal] = useState(
-    activePhaseSummary ?? "",
-  );
-  // アクティブフェーズが変わったときにローカル状態を同期
-  useEffect(() => {
-    // 保存できていない下書きがある phase は、保存先でなく下書きを出す。
-    setPhaseSummaryLocal(
-      (activePhase &&
-        pendingPhaseSummariesRef.current.get(activePhase.id)?.value) ??
-        activePhaseSummary ??
-        "",
+  // 未保存なら下書きを、そうでなければ対象 Phase 自身の生値（継承なら平文）を出す。
+  const loadPhaseSummaryInput = () =>
+    (activePhaseId
+      ? pendingPhaseSummariesRef.current.get(activePhaseId)
+      : undefined) ??
+    phaseSummaryInput(
+      activePhase?.summaryOverride,
+      activePhaseEditState?.summary,
     );
-    // intentional: sync only when phase identity changes, not on value update.
-    // activePhaseId はプレビューの開閉でも変わる。版を取り直す時に表示も差し替える。
+  const [phaseSummaryLocal, setPhaseSummaryLocal] = useState(() => ({
+    key: activePhaseDocumentKey,
+    input: loadPhaseSummaryInput(),
+  }));
+  const shownPhaseSummary =
+    phaseSummaryLocal.key === activePhaseDocumentKey
+      ? phaseSummaryLocal.input
+      : loadPhaseSummaryInput();
+  const showPhaseSummary = useCallback((input: PhaseSummaryInput) => {
+    setPhaseSummaryLocal((current) => ({ ...current, input }));
+  }, []);
+  useEffect(() => {
+    setPhaseSummaryLocal({
+      key: activePhaseDocumentKey,
+      input: loadPhaseSummaryInput(),
+    });
+    // 版を取り直す切替とプレビューの開閉だけ。同じ Phase の更新で入力欄を差し替えない。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activePhase?.id, activePhaseId]);
+  }, [activePhaseDocumentKey]);
 
   // 中央が閉じて読み直した行は、版と要約を組で受ける。要約の下書き（未保存、
   // 失敗中）がある間は欄を残し、版も進めない（保存は版の拒否になり、通知が出る）。
@@ -529,7 +556,12 @@ export function DetailsTab({
     if (!bodyReloadToken || !activePhase || !activePhaseId) return;
     if (pendingPhaseSummariesRef.current.has(activePhaseId)) return;
     adoptPhaseVersion(activePhaseId, activePhase.version ?? 0);
-    setPhaseSummaryLocal(activePhaseSummary ?? "");
+    showPhaseSummary(
+      phaseSummaryInput(
+        activePhase.summaryOverride,
+        activePhaseEditState?.summary,
+      ),
+    );
     // intentional: only when the body was re-read
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bodyReloadToken]);
@@ -557,7 +589,7 @@ export function DetailsTab({
             phaseId,
             snapshot.initialVersion,
             {
-              summaryOverride: snapshot.value,
+              summaryOverride: phaseSummaryOverride(snapshot),
             },
             context,
           );
@@ -679,7 +711,7 @@ export function DetailsTab({
         drafts: pendingPhaseSummariesRef.current,
         autoSave: phaseSummaryAutoSave,
         canRestore: () => !readOnly && phaseReloadingRef.current === 0,
-        show: setPhaseSummaryLocal,
+        show: showPhaseSummary,
       },
       content: {
         drafts: pendingPhaseContentsRef.current,
@@ -801,12 +833,13 @@ export function DetailsTab({
         pendingPhaseSummariesRef.current.delete(phaseSessionId);
         pendingPhaseContentsRef.current.delete(phaseSessionId);
         if (latest && activePhaseId === phaseSessionId) {
-          setPhaseSummaryLocal(
-            summaryPlainOrNull(
+          showPhaseSummary(
+            phaseSummaryInput(
+              latest.summaryOverride,
               editState?.targetPhase?.id === phaseSessionId
                 ? editState.summary
-                : latest.summaryOverride,
-            ) ?? "",
+                : null,
+            ),
           );
           setPhaseContentReloadToken((token) => token + 1);
         }
@@ -842,6 +875,7 @@ export function DetailsTab({
     phaseSessionId,
     phaseSessionReloadNonce,
     refreshPhaseBinding,
+    showPhaseSummary,
     t,
   ]);
 
@@ -858,22 +892,26 @@ export function DetailsTab({
     ] as const) {
       const draft = drafts.get(phaseSessionId);
       if (!draft) continue;
-      const base =
-        field === "summary" && typeof draft.base === "string"
-          ? summaryPlain(draft.base)
-          : draft.base;
-      if (draft.value === base) drafts.delete(phaseSessionId);
+      const { base } = draft;
+      const unchanged =
+        field === "summary" && typeof base === "string"
+          ? draft.summaryDocument
+            ? samePhaseSummary(draft.value, base)
+            : draft.value === summaryPlain(base)
+          : draft.value === base;
+      if (unchanged) drafts.delete(phaseSessionId);
       else draft.verify = false;
     }
     // ほかの欄は読み直した値を表示する。古い表示に打ち足すと、外の値が消える。
     if (shownPhaseIdRef.current === phaseSessionId) {
       if (!pendingPhaseSummariesRef.current.has(phaseSessionId)) {
-        setPhaseSummaryLocal(
-          summaryPlainOrNull(
+        showPhaseSummary(
+          phaseSummaryInput(
+            latest?.summaryOverride,
             editState?.targetPhase?.id === phaseSessionId
               ? editState.summary
-              : (latest?.summaryOverride ?? null),
-          ) ?? "",
+              : null,
+          ),
         );
       }
       if (
@@ -891,7 +929,7 @@ export function DetailsTab({
         const updated = await persistPhasePatch(
           phaseSessionId,
           summaryDraft.initialVersion,
-          { summaryOverride: summaryDraft.value },
+          { summaryOverride: phaseSummaryOverride(summaryDraft) },
         );
         const pending = pendingPhaseSummariesRef.current;
         settlePhaseDraft(
@@ -925,6 +963,7 @@ export function DetailsTab({
     refreshPhaseBinding,
     schedulePhaseContentSave,
     schedulePhaseSummarySave,
+    showPhaseSummary,
   ]);
 
   const handlePhaseReload = useCallback(() => {
@@ -995,15 +1034,16 @@ export function DetailsTab({
       : null;
 
   // Summary変更ハンドラ
-  const handleSummaryChange = (value: string) => {
+  const handleSummaryChange = (value: string, summaryDocument?: true) => {
     if (isPreviewMode) return;
     if (isActivePhaseSummaryMode && activePhase) {
-      setPhaseSummaryLocal(value);
+      showPhaseSummary({ value, summaryDocument });
       markPhaseDirty(activePhase.id);
       markPhaseEdited("summary", activePhase.id);
       const prior = pendingPhaseSummariesRef.current.get(activePhase.id);
       pendingPhaseSummariesRef.current.set(activePhase.id, {
         value,
+        summaryDocument,
         base: prior
           ? prior.base
           : phaseDraftBase(
@@ -1136,13 +1176,31 @@ export function DetailsTab({
         ) : isActivePhaseSummaryMode ? (
           // アクティブフェーズがsummaryを上書き中: フェーズ値を編集可能表示
           <div className="border-l-2 border-primary pl-2">
-            <textarea
-              value={phaseSummaryLocal}
-              onChange={(e) => handleSummaryChange(e.target.value)}
-              rows={3}
-              className="w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-sm"
-              placeholder={t("codex.detail.phaseSummaryPlaceholder")}
-            />
+            {shownPhaseSummary.summaryDocument &&
+            activePhase?.summaryOverride != null &&
+            !readOnly ? (
+              <PhaseSummaryEditor
+                key={JSON.stringify(activePhaseDocumentKey)}
+                value={shownPhaseSummary.value}
+                onChange={(value) => handleSummaryChange(value, true)}
+                label={t("codex.detail.summaryLabel")}
+                placeholder={t("codex.detail.phaseSummaryPlaceholder")}
+                rows={3}
+              />
+            ) : (
+              <textarea
+                value={
+                  shownPhaseSummary.summaryDocument
+                    ? summaryPlain(shownPhaseSummary.value)
+                    : shownPhaseSummary.value
+                }
+                readOnly={shownPhaseSummary.summaryDocument}
+                onChange={(e) => handleSummaryChange(e.target.value)}
+                rows={3}
+                className="w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-sm"
+                placeholder={t("codex.detail.phaseSummaryPlaceholder")}
+              />
+            )}
             {baseSummary && (
               <p className="mt-0.5 text-[11px] text-muted-foreground">
                 Base: {baseSummary}

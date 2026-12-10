@@ -504,6 +504,36 @@ describe("段階の詳細欄の読み直し", () => {
     );
   });
 
+  it("保持を選んでも土台と同じ平文に戻した古い下書きは送らない", async () => {
+    persistedPhase = {
+      ...initialPhase,
+      summaryOverride: marked("new"),
+      version: 2,
+    };
+    usePhaseStore.setState({
+      phasesByEntry: { [initial.id]: [persistedPhase] },
+    });
+    vi.mocked(getPhase).mockResolvedValue(persistedPhase);
+    holdDetachedDraft(`codex-phase:${initial.id}:${initialPhase.id}:summary`, {
+      status: () => "unsaved",
+      cancel: vi.fn(),
+      flush: async () => {},
+      read: () => ({ value: "元", base: marked("old") }),
+    });
+    render(detail());
+    await advance(1000);
+    expect(screen.getByTestId(conflictTestId)).toBeVisible();
+    await act(async () =>
+      fireEvent.click(screen.getByTestId("external-edit-keep")),
+    );
+    await advance(1000);
+    expect(updatePhase).not.toHaveBeenCalled();
+    expect(phaseSummary().querySelector("[data-authorship]")).toHaveAttribute(
+      "model",
+      "new",
+    );
+  });
+
   it("入力なしなら読み直した値を表示し、読み直し中の入力は帯で再読み込みを選ぶまで残す", async () => {
     render(detail());
     expect(phaseSummary()).toHaveTextContent(initialPhase.summaryOverride!);

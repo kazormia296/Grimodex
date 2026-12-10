@@ -281,7 +281,7 @@ describe("DetailsTab Phase preview", () => {
   it("解釈不能な保存文書を編集できる空欄に置き換えない", async () => {
     codexState.previewPhaseByEntry = {};
     phaseState.phasesByEntry = {
-      [entry.id]: [
+      "entry-1": [
         {
           ...phase,
           summaryOverride: '{"type":"doc","content":[{"type":"unsupported"}]}',
@@ -713,9 +713,7 @@ describe("DetailsTab Phase preview", () => {
       id: entry.id,
       phaseId: phase.id,
     };
-    fireEvent.change(screen.getByDisplayValue("Preview summary"), {
-      target: { value: "discard me" },
-    });
+    changePhaseSummary("discard me");
     fireEvent.click(screen.getByTestId("mock-content-change"));
     act(() => {
       useExternalWriteStore.getState().pushConflict({

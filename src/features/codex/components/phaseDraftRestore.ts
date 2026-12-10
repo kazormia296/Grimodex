@@ -25,6 +25,8 @@ export type PhaseDraftField = "summary" | "content";
 
 export interface PhaseDraft {
   value: string;
+  /** 概要エディタの出力だけに付ける。未指定の下書きは平文のまま。 */
+  summaryDocument?: true;
   initialVersion: number;
   /** 下書きの土台の override（無ければ null、分からなければ undefined）。 */
   base: string | null | undefined;
@@ -34,6 +36,8 @@ export interface PhaseDraft {
    */
   verify?: boolean;
 }
+
+type DetachedPhaseValue = PhaseDraft["base"] | { document: string };
 
 const FIELDS: readonly PhaseDraftField[] = ["summary", "content"];
 
@@ -70,12 +74,16 @@ export async function assertPhaseStillBased(
   const { base, value } = draft;
   if (latest && field === "summary") {
     const stored = latest.summaryOverride;
-    // 比較の生値一致でも、読めない文書は土台にしない。欄の入力は常に平文。
+    // 生値が一致しても、解釈不能な文書を土台や下書きとして照合しない。
     if (
       base !== undefined &&
       (base === null || readPhaseSummary(base) !== null) &&
+      (!draft.summaryDocument || readPhaseSummary(value) !== null) &&
       (samePhaseSummary(stored, base) ||
-        samePhaseSummary(stored, summaryDocFromPlain(value)))
+        samePhaseSummary(
+          stored,
+          draft.summaryDocument ? value : summaryDocFromPlain(value),
+        ))
     ) {
       return;
     }
@@ -120,7 +128,7 @@ interface PhaseFieldHandle {
   autoSave: AutoSaveHandle & { schedule: () => void };
   canRestore: () => boolean;
   /** 戻した値を表示に入れる。 */
-  show: (value: string) => void;
+  show: (draft: PhaseDraft) => void;
 }
 
 /**
@@ -147,7 +155,7 @@ export function usePhaseDraftRestore(options: {
       for (const field of FIELDS) {
         const { drafts, autoSave } = fields[field];
         for (const phaseId of drafts.keys()) {
-          holdDetachedDraft<PhaseDraft["base"]>(
+          holdDetachedDraft<DetachedPhaseValue>(
             keyOf(entryId, phaseId, field),
             {
               status: () => (drafts.has(phaseId) ? autoSave.status() : "clean"),
@@ -160,7 +168,12 @@ export function usePhaseDraftRestore(options: {
               },
               read: () => {
                 const draft = drafts.get(phaseId)!;
-                return { value: draft.value, base: draft.base };
+                return {
+                  value: draft.summaryDocument
+                    ? { document: draft.value }
+                    : draft.value,
+                  base: draft.base,
+                };
               },
             },
           );
@@ -174,7 +187,7 @@ export function usePhaseDraftRestore(options: {
     if (!activePhaseId) return;
     let active = true;
     for (const field of FIELDS) {
-      takeDetachedDraft<PhaseDraft["base"]>(
+      takeDetachedDraft<DetachedPhaseValue>(
         keyOf(entryId, activePhaseId, field),
         () => ({
           canRestore: () => latest.current.fields[field].canRestore(),
@@ -184,13 +197,17 @@ export function usePhaseDraftRestore(options: {
           restore: ({ value, base }) => {
             const { fields, initialVersion, markDirty } = latest.current;
             const { drafts, autoSave, show } = fields[field];
-            drafts.set(activePhaseId, {
-              value: value!,
+            const restored: PhaseDraft = {
+              ...(typeof value === "object" && value !== null
+                ? { value: value.document, summaryDocument: true }
+                : { value: value! }),
               initialVersion: initialVersion(activePhaseId),
-              base,
+              base:
+                typeof base === "object" && base !== null ? undefined : base,
               verify: true,
-            });
-            show(value!);
+            };
+            drafts.set(activePhaseId, restored);
+            show(restored);
             markDirty(activePhaseId);
             autoSave.schedule();
             void autoSave.flush().catch(() => {});

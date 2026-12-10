@@ -11,15 +11,25 @@ import {
 interface PhaseSummaryEditorProps {
   value: string;
   onChange: (value: string) => void;
+  label?: string;
+  placeholder?: string;
+  rows?: 2 | 3;
 }
 
 export function PhaseSummaryEditor({
   value,
   onChange,
+  label: labelOverride,
+  placeholder: placeholderOverride,
+  rows = 2,
 }: PhaseSummaryEditorProps) {
   const { t } = useTranslation();
-  const label = t("phase.summary");
-  const placeholder = t("phase.summaryPlaceholder");
+  const label = labelOverride ?? t("phase.summary");
+  const placeholder = placeholderOverride ?? t("phase.summaryPlaceholder");
+  const fieldClass =
+    "w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm";
+  const margin = rows === 2 ? "mt-1.5" : "";
+  const height = rows === 2 ? "h-[3.375rem]" : "h-[4.625rem]";
   const content = useMemo(() => readPhaseSummary(value)?.toJSON(), [value]);
   const editor = useEditor({
     extensions: phaseSummaryExtensions,
@@ -31,8 +41,7 @@ export function PhaseSummaryEditor({
         "aria-label": label,
         "aria-placeholder": placeholder,
         "aria-multiline": "true",
-        class:
-          "h-[3.375rem] w-full overflow-y-auto rounded-md border border-input bg-background px-2 py-1.5 text-sm",
+        class: `${height} overflow-y-auto ${fieldClass}`,
       },
     },
     onUpdate: ({ editor: current }) => {
@@ -67,14 +76,14 @@ export function PhaseSummaryEditor({
         aria-label={label}
         value={summaryPlain(value)}
         readOnly
-        rows={2}
-        className="mt-1.5 w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-sm"
+        rows={rows}
+        className={`${margin} resize-none ${fieldClass}`}
         placeholder={placeholder}
       />
     );
   }
   return (
-    <div className="relative mt-1.5">
+    <div className={`relative ${margin}`}>
       <EditorContent editor={editor} />
       {empty && (
         <span
