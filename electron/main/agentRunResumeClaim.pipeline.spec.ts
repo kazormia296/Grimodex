@@ -84,6 +84,26 @@ vi.mock("./windows.js", async (importOriginal) => ({
   getWindow: ipc.getWindow,
 }));
 
+vi.mock("@/application/chat/agentApprovalAvailability", () => ({
+  AGENT_APPROVAL_ENABLED: true,
+}));
+vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
+  AGENT_RUN_NOTIFY_ENABLED: true,
+}));
+vi.mock("@/features/ime/scheduler", () => ({
+  scheduleImeExportRefresh: vi.fn(),
+}));
+vi.mock("@/features/semantic-search/scheduler", () => ({
+  scheduleCodexIndex: vi.fn(),
+}));
+
+// Renderer modules use a different tsconfig (including DOM and path aliases).
+async function renderer<T = Record<string, (...args: unknown[]) => unknown>>(
+  specifier: string,
+): Promise<T> {
+  return (await import(/* @vite-ignore */ specifier)) as T;
+}
+
 type NativeBackend = NapiBackendLike &
   Required<
     Pick<
@@ -2026,6 +2046,177 @@ it("承認待ちの ACK が同時に届いても保存後に再送されても�
   expect(approvalResume).toHaveBeenCalledOnce();
   expect(write).toHaveBeenCalledOnce();
   expect(f.snapshot()).toEqual(after);
+});
+
+it.each([
+  ["create_codex_entry", "approved"],
+  ["update_codex_entry", "approved"],
+  ["create_codex_entry", "rejected"],
+  ["update_codex_entry", "rejected"],
+] as const)("Codex の再提示: %s を %s にする", async (name, decision) => {
+  const live = await openRunFixture({ responseSource: "approval" });
+  const { projectId, expectedWorkspacePath } = live.scope;
+  const create = name === "create_codex_entry";
+  fixtureSql(live.file, {
+    sql: "INSERT INTO chat_messages (id, session_id, role, content) VALUES (?, ?, 'assistant', '')",
+    params: [live.turn.assistantMessageId, live.scope.chatSessionId],
+  });
+  const tool = {
+    id: "codex-write",
+    name,
+    input: create
+      ? { name: "試験項目", type: "character" }
+      : { id: entryId, summary: "試験概要" },
+  };
+  if (!create) {
+    fixtureSql(live.file, {
+      sql: "INSERT INTO codex_entries (id, project_id, name) VALUES (?, ?, ?)",
+      params: [entryId, projectId, "更新前の項目"],
+    });
+  }
+  const writer = vi.spyOn(
+    live.native,
+    create ? "agentCodexCreate" : "agentCodexUpdate",
+  );
+  onTestFinished(() => writer.mockRestore());
+  await sendFixtureResponse(live, [tool]);
+  const call = { executionId, toolCallId: tool.id };
+  const original = live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, call);
+  const interactionId = await readFixtureApproval(live, call);
+  const f = await interruptFixture(live);
+  await expect(raceDeadline(original, 5_000)).resolves.toEqual({
+    ok: true,
+    value: { kind: "aborted" },
+  });
+  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: {
+      status: "claimed",
+      bundle: { batch: { turns: [{ toolUses: [tool], results: [] }] } },
+    },
+  });
+  await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
+    recorded,
+  );
+  const turn = {
+    operationId: f.request.operationId,
+    projectId,
+    expectedWorkspacePath,
+  };
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      ...turn,
+      cut: {
+        kind: "injection",
+        items: [],
+        unrecorded: false,
+        generation: f.request.expectedVersion + 1,
+      },
+    }),
+  ).resolves.toEqual(recorded);
+
+  const controller = new AbortController();
+  vi.stubGlobal("window", {
+    grimodex: { invoke: f.route, listen: () => () => {} },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => true,
+  });
+  onTestFinished(() => {
+    controller.abort();
+    vi.unstubAllGlobals();
+  });
+  const { setCurrentWorkspaceIdentity } = await renderer(
+    "@/runtime/workspaceIdentity",
+  );
+  setCurrentWorkspaceIdentity({ path: f.workspace, openRevision: 1 });
+  const { publishCurrentProjectId } = await renderer(
+    "@/application/project/currentProjectAuthority",
+  );
+  publishCurrentProjectId(projectId);
+  const { useProjectStore } = await renderer<{
+    useProjectStore: { getState(): { refreshProjects(): Promise<void> } };
+  }>("@/features/project/projectStore");
+  await useProjectStore.getState().refreshProjects();
+  if (!create) {
+    const { useCodexStore } = await renderer<{
+      useCodexStore: { getState(): { loadEntries(): Promise<void> } };
+    }>("@/features/codex/codexStore");
+    await useCodexStore.getState().loadEntries();
+  }
+  const { executeTool, executeReadOnlyTool } = await renderer(
+    "@/features/chat/agent/toolExecutors",
+  );
+  const { createChatTurnToolContext, createGuardedExecuteTool } =
+    await renderer("@/application/chat/chatAgentToolHandlers");
+  const assertTurnAuthority = () => {};
+  const context = createChatTurnToolContext({
+    executeTool,
+    executeReadOnlyTool,
+    enabled: true,
+    projectId,
+    workspacePath: f.workspace,
+    currentSceneId: "",
+    tokenBudget: 19_200,
+    assertTurnAuthority,
+  }) as { executeTool: typeof executeTool };
+  const execute = createGuardedExecuteTool({
+    executeTool: context.executeTool,
+    assertTurnAuthority,
+    handleAskUserTool: () => null,
+    runResearchSubagent: () => null,
+    beforeExecute: async () => null,
+    fullyInjectedIds: new Set(),
+    chatMessageId: f.turn.assistantMessageId,
+    approval: {
+      projectId,
+      getConversationId: () => f.scope.chatSessionId,
+      getExecutionId: () => executionId,
+      getSignal: () => controller.signal,
+      abortTurn: () => controller.abort(),
+    },
+  }) as typeof executeTool;
+  const pending = execute(tool.name, tool.id, tool.input);
+  await expect(readFixtureApproval(f, call)).resolves.toBe(interactionId);
+  expect(writer).not.toHaveBeenCalled();
+  await expect(
+    f.invoke(AGENT_APPROVAL_ANSWER_COMMAND, {
+      projectId,
+      interactionId,
+      decision,
+    }),
+  ).resolves.toEqual({ ok: true, value: "accepted" });
+  const result = await pending;
+  if (decision === "rejected") {
+    expect(result).toMatchObject({ content: null, error: expect.any(String) });
+    expect(result).not.toHaveProperty("exposure");
+    expect(writer).not.toHaveBeenCalled();
+    return;
+  }
+  expect(result).not.toHaveProperty("error");
+  expect(result).toMatchObject({
+    exposure: [],
+    content: create
+      ? { id: expect.any(String), ...tool.input }
+      : { id: entryId },
+  });
+  expect(writer).toHaveBeenCalledOnce();
+  const { formatAgentLoopToolResult } = await renderer(
+    "@/features/chat/agent/agentLoopResume",
+  );
+  const cut = formatAgentLoopToolResult(
+    result,
+    19_200,
+    (text: string) => text.length,
+  );
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, { ...turn, cut }),
+  ).resolves.toEqual(recorded);
+  expect(JSON.parse(f.snapshot().run.checkpoint!)).toMatchObject({
+    conversation: [
+      { results: [{ toolUseId: tool.id, isError: false, exposure: [] }] },
+    ],
+  });
 });
 
 it("承認待ちと旧式の許可が同じ batch にある時は出し直したカードだけで書ける", async () => {

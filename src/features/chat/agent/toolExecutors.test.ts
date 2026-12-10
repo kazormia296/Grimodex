@@ -860,6 +860,110 @@ describe("Codex and Snippet rich-text write executors", () => {
   });
 });
 
+describe("Codex write receipts", () => {
+  const stored = {
+    id: "entry-1",
+    name: "stored-name",
+    type: "stored-type",
+    contextMode: "hidden",
+    summary: "stored-summary",
+    content: "stored-detail",
+  };
+  const create = "create_codex_entry";
+  const update = "update_codex_entry";
+  const input = { name: "  Input name  ", type: "  character  " };
+  const { id } = stored;
+
+  beforeEach(() => {
+    mockAgentCreateCodexEntry.mockReset().mockResolvedValue(stored);
+    mockAgentUpdateCodexEntry.mockReset().mockResolvedValue(stored);
+  });
+
+  it.each([undefined, false])(
+    "keeps the legacy result when includeSourceBasis is %s",
+    async (includeSourceBasis) => {
+      const { name, type } = stored;
+      const content = { id, name, type };
+      for (const [tool, params, summary] of [
+        [create, input, `Created codex entry '${name}' (${type})`],
+        [update, { id }, `Updated codex entry '${name}'`],
+      ] as const) {
+        expect(
+          await executeTool(
+            tool,
+            "call",
+            params,
+            mainGrant,
+            includeSourceBasis === undefined
+              ? undefined
+              : { includeSourceBasis },
+          ),
+        ).toStrictEqual({
+          toolCallId: "call",
+          name: tool,
+          content,
+          summary,
+          tokensUsed: JSON.stringify(content).length,
+        });
+      }
+    },
+  );
+
+  it.each([
+    [
+      create,
+      input,
+      { id, name: "Input name", type: "character" },
+      "Created codex entry 'Input name' (character)",
+    ],
+    [update, { id }, { id }, `Updated codex entry ${id}`],
+    [update, { id, name: "Renamed" }, { id }, `Updated codex entry ${id}`],
+  ] as const)(
+    "records only a receipt for %s (%j)",
+    async (tool, params, content, summary) => {
+      const result = await executeTool(tool, "call", params, mainGrant, {
+        includeSourceBasis: true,
+      });
+      expect(result).toStrictEqual({
+        toolCallId: "call",
+        name: tool,
+        content,
+        summary,
+        tokensUsed: JSON.stringify(content).length,
+        exposure: [],
+      });
+      const json = JSON.stringify(result);
+      for (const value of [
+        stored.name,
+        stored.type,
+        stored.summary,
+        stored.content,
+        stored.contextMode,
+      ]) {
+        expect(json).not.toContain(value);
+      }
+    },
+  );
+
+  it.each([
+    [create, {}, "type and name are required"],
+    [create, input, "write rejected"],
+    [update, {}, "id is required"],
+    [update, { id }, "write rejected"],
+  ] as const)(
+    "omits exposure for a %s error (%j)",
+    async (tool, params, error) => {
+      mockAgentCreateCodexEntry.mockRejectedValue(new Error("write rejected"));
+      mockAgentUpdateCodexEntry.mockRejectedValue(new Error("write rejected"));
+      const result = await executeTool(tool, "call", params, mainGrant, {
+        includeSourceBasis: true,
+      });
+      expect(result).toMatchObject({ content: null, error });
+      expect(result).not.toHaveProperty("exposure");
+    },
+  );
+});
+
 describe("durable mutation tool request identity", () => {
   beforeEach(() => {
     mockAgentCreateCodexEntry.mockReset();

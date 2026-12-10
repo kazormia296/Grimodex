@@ -112,6 +112,48 @@ it.each([
   },
 );
 
+it.each(["create_codex_entry", "update_codex_entry"])(
+  "%s は承認待ち・明示した露出を通し、旧形式は拒む",
+  (name) => {
+    const rows = [{ ...readTool, name }];
+    const batch = {
+      ...checkpoint,
+      phase: "batch" as const,
+      counters: { ...counters, userQuestionCalls: 0 },
+    };
+    for (const results of [
+      [],
+      [{ ...codexResult, exposure: [] }],
+      [
+        {
+          ...codexResult,
+          exposure: [
+            {
+              entryId: "entry",
+              entryVersion: 1,
+              appliedPhases: [],
+              released: false,
+            },
+          ],
+        },
+      ],
+    ]) {
+      expect(
+        judgeBatchResumeRecords(
+          { ...batch, conversation: [{ ...read, results }] },
+          rows,
+        ),
+      ).toEqual({ ok: true });
+    }
+    expect(
+      judgeBatchResumeRecords(
+        { ...batch, conversation: [{ ...read, results: [codexResult] }] },
+        rows,
+      ),
+    ).toEqual({ ok: false, reason: "records_incomplete" });
+  },
+);
+
 const { injection: _injection, ...withoutInjection } = checkpoint;
 
 it.each([

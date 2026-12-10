@@ -496,6 +496,7 @@ async function createCodexEntryTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const type = String(params["type"] ?? "").trim();
   const name = String(params["name"] ?? "").trim();
@@ -540,13 +541,16 @@ async function createCodexEntryTool(
           }
         : undefined,
     );
-    const content = { id: entry.id, name: entry.name, type: entry.type };
-    const json = JSON.stringify(content);
+    const recording = context?.includeSourceBasis === true;
+    const content = recording
+      ? { id: entry.id, name, type }
+      : { id: entry.id, name: entry.name, type: entry.type };
     return {
       name: "create_codex_entry",
       content,
-      summary: `Created codex entry '${entry.name}' (${entry.type})`,
-      tokensUsed: countTokens(json),
+      summary: `Created codex entry '${content.name}' (${content.type})`,
+      tokensUsed: countTokens(JSON.stringify(content)),
+      ...(recording ? { exposure: [] } : {}),
     };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -567,6 +571,7 @@ async function updateCodexEntryTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: AgentToolAuthorization,
+  context?: ChatToolRunContext,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const id = String(params["id"] ?? "").trim();
   if (!id) {
@@ -613,13 +618,18 @@ async function updateCodexEntryTool(
           : undefined,
       },
     );
-    const content = { id: entry.id, name: entry.name, type: entry.type };
-    const json = JSON.stringify(content);
+    const recording = context?.includeSourceBasis === true;
+    const content = recording
+      ? { id: entry.id }
+      : { id: entry.id, name: entry.name, type: entry.type };
     return {
       name: "update_codex_entry",
       content,
-      summary: `Updated codex entry '${entry.name}'`,
-      tokensUsed: countTokens(json),
+      summary: recording
+        ? `Updated codex entry ${entry.id}`
+        : `Updated codex entry '${entry.name}'`,
+      tokensUsed: countTokens(JSON.stringify(content)),
+      ...(recording ? { exposure: [] } : {}),
     };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);

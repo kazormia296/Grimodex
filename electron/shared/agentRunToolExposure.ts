@@ -9,8 +9,9 @@ export const AGENT_RUN_TOOL_EXPOSURE = Object.freeze({
   list_codex_tags: "none",
   search_codex_by_tags: "codex",
   find_related_entries: "codex",
-  create_codex_entry: "unsupported",
-  update_codex_entry: "unsupported",
+  // 記録が有効な回の受領通知は exposure: []。露出欄のない旧結果は再開しない（DR-A3R-30）。
+  create_codex_entry: "codex",
+  update_codex_entry: "codex",
   create_foreshadow: "none",
   update_foreshadow: "none",
   create_snippet: "none",

@@ -333,26 +333,29 @@ it.each([new ReadFailure("conflict"), new Error("AGENT_RUN_QUIESCING")])(
   },
 );
 
-it("露出と basis が空なら現在値を読まず、承認待ちの道具を再開対象にする", async () => {
-  const { deps, input, interactionState } = fixture();
-  input.checkpoint.phase = "approval";
-  input.checkpoint.conversation[0].results = [];
-  input.ledger[0] = ledgerRow("call", "update_foreshadow");
-  interactionState.mockReturnValue("pending");
+it.each(["update_foreshadow", "create_codex_entry", "update_codex_entry"])(
+  "露出と basis が空なら現在値を読まず、承認待ちの %s を再開対象にする",
+  async (name) => {
+    const { deps, input, interactionState } = fixture();
+    input.checkpoint.phase = "approval";
+    input.checkpoint.conversation[0].results = [];
+    input.ledger[0] = ledgerRow("call", name);
+    interactionState.mockReturnValue("pending");
 
-  expect(await assembleBatchResume(deps, input)).toMatchObject({
-    kind: "ok",
-    hasReissueCard: true,
-    strippedToolCallIds: [],
-    batch: {
-      phase: "batch",
-      turns: [{ toolUses: [{ id: "call" }], results: [] }],
-    },
-  });
-  expect(deps.readCurrent).not.toHaveBeenCalled();
-  expect(deps.readInteractionStates).toHaveBeenCalledTimes(1);
-  expect(interactionState).toHaveBeenCalledExactlyOnceWith("call");
-});
+    expect(await assembleBatchResume(deps, input)).toMatchObject({
+      kind: "ok",
+      hasReissueCard: true,
+      strippedToolCallIds: [],
+      batch: {
+        phase: "batch",
+        turns: [{ toolUses: [{ id: "call", name }], results: [] }],
+      },
+    });
+    expect(deps.readCurrent).not.toHaveBeenCalled();
+    expect(deps.readInteractionStates).toHaveBeenCalledTimes(1);
+    expect(interactionState).toHaveBeenCalledExactlyOnceWith("call");
+  },
+);
 
 it.each([false, true])(
   "最後の応答に未完了の読み取りがあれば batch を返す（書き換えあり: %s）",
@@ -447,13 +450,18 @@ it.each([
   },
 );
 
-it.each(["rejected", "superseded"] as const)(
-  "%s／failed の書き込みは固定のエラー結果を返す",
-  async (interaction) => {
+it.each([
+  ["rejected", "update_foreshadow"],
+  ["superseded", "update_foreshadow"],
+  ["rejected", "create_codex_entry"],
+  ["rejected", "update_codex_entry"],
+] as const)(
+  "%s／failed の %s は固定のエラー結果を返す",
+  async (interaction, name) => {
     const { deps, input, interactionState } = fixture();
     input.checkpoint.conversation[0].results = [];
     input.ledger[0] = {
-      ...ledgerRow("call", "update_foreshadow"),
+      ...ledgerRow("call", name),
       capabilityState: "awaiting_approval",
       executionState: "failed",
     };
