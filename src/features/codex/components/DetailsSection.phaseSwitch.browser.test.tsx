@@ -104,6 +104,13 @@ async function typeInPhaseA(text = "打ちかけ", composing = false) {
 }
 
 const writes = () => upsertOverride.mock.calls as unknown[][];
+// 上書き欄は、競合を下書きに任せる throwOnConflict と、欄の土台の値の照合 expectedValue を付けて書く。
+const opts = (baseVersion: number, expectedValue: string, extra = {}) => ({
+  baseVersion,
+  expectedValue,
+  throwOnConflict: true,
+  ...extra,
+});
 const toPhaseB = (view: ReturnType<typeof render>) =>
   view.rerender(<DetailsSection entry={entry} activePhase={phaseB} />);
 const shown = () => (screen.queryByTestId(TEST_ID) as HTMLInputElement)?.value;
@@ -123,9 +130,7 @@ describe("段階の独自テキスト：打っている途中の段階の切替"
     const { view } = await typeInPhaseA();
     toPhaseB(view);
     await waitFor(() => expect(shown()).toBe("乙"));
-    expect(writes()).toEqual([
-      ["phase-a", "def-1", "打ちかけ", { baseVersion: 3 }],
-    ]);
+    expect(writes()).toEqual([["phase-a", "def-1", "打ちかけ", opts(3, "甲")]]);
   });
 
   it("切り替え先に上書きが無くても、前の段階に保存する", async () => {
@@ -133,28 +138,22 @@ describe("段階の独自テキスト：打っている途中の段階の切替"
     const { view } = await typeInPhaseA();
     toPhaseB(view);
     await waitFor(() => expect(screen.queryByTestId(TEST_ID)).toBeNull());
-    expect(writes()).toEqual([
-      ["phase-a", "def-1", "打ちかけ", { baseVersion: 3 }],
-    ]);
+    expect(writes()).toEqual([["phase-a", "def-1", "打ちかけ", opts(3, "甲")]]);
   });
 
   it("変換中に切り替わっても、欄に出ている文を前の段階に保存する", async () => {
     const { view } = await typeInPhaseA("甲かんじ", true);
     toPhaseB(view);
     await waitFor(() => expect(shown()).toBe("乙"));
-    expect(writes()).toEqual([
-      ["phase-a", "def-1", "甲かんじ", { baseVersion: 3 }],
-    ]);
+    expect(writes()).toEqual([["phase-a", "def-1", "甲かんじ", opts(3, "甲")]]);
   });
 
-  it("切替と一緒に段階の版が進み、この項目が同じなら、今の版で書く", async () => {
+  it("切替と一緒に段階の版が進んでも、まず打ち始めた版で書く（版の競合の送り直しは hook が行う）", async () => {
     const { view } = await typeInPhaseA();
     phases.current = [{ ...phaseA, version: 4 }, phaseB];
     toPhaseB(view);
     await waitFor(() => expect(shown()).toBe("乙"));
-    expect(writes()).toEqual([
-      ["phase-a", "def-1", "打ちかけ", { baseVersion: 4 }],
-    ]);
+    expect(writes()).toEqual([["phase-a", "def-1", "打ちかけ", opts(3, "甲")]]);
   });
 
   it("この項目が外で変わっていたら、前の版のままで書く（照合で拒まれる）", async () => {
@@ -166,9 +165,7 @@ describe("段階の独自テキスト：打っている途中の段階の切替"
     };
     toPhaseB(view);
     await waitFor(() => expect(shown()).toBe("乙"));
-    expect(writes()).toEqual([
-      ["phase-a", "def-1", "打ちかけ", { baseVersion: 3 }],
-    ]);
+    expect(writes()).toEqual([["phase-a", "def-1", "打ちかけ", opts(3, "甲")]]);
   });
 
   it("打っている間に外の変更が画面に届いてから切り替わると、打ち始めた版で書く", async () => {
@@ -183,14 +180,15 @@ describe("段階の独自テキスト：打っている途中の段階の切替"
     expect(shown()).toBe("打ちかけ");
     toPhaseB(view);
     await waitFor(() => expect(shown()).toBe("乙"));
-    expect(writes()).toEqual([
-      ["phase-a", "def-1", "打ちかけ", { baseVersion: 3 }],
-    ]);
+    expect(writes()).toEqual([["phase-a", "def-1", "打ちかけ", opts(3, "甲")]]);
   });
 
   it("自分の直前の保存が届いた後の打ち直しは、今の版で書く", async () => {
     const { view, input } = await typeInPhaseA("一");
     input.blur();
+    // 自分の保存が届いてから打ち直す（届く前なら、二つの文は一回の書込みにまとまる）。
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     input.focus();
     fireEvent.change(input, { target: { value: "二" } });
     const advanced = { ...phaseA, version: 4 };
@@ -202,7 +200,9 @@ describe("段階の独自テキスト：打っている途中の段階の切替"
     view.rerender(<DetailsSection entry={entry} activePhase={advanced} />);
     toPhaseB(view);
     await waitFor(() => expect(shown()).toBe("乙"));
-    expect(writes()[1]).toEqual(["phase-a", "def-1", "二", { baseVersion: 4 }]);
+    await waitFor(() =>
+      expect(writes()[1]).toEqual(["phase-a", "def-1", "二", opts(4, "一")]),
+    );
   });
 
   it("空の上書きが外で消されていたら、前の版のままで書く（作り直さない）", async () => {
@@ -212,9 +212,7 @@ describe("段階の独自テキスト：打っている途中の段階の切替"
     overrides.current = {};
     toPhaseB(view);
     await waitFor(() => expect(screen.queryByTestId(TEST_ID)).toBeNull());
-    expect(writes()).toEqual([
-      ["phase-a", "def-1", "打ちかけ", { baseVersion: 3 }],
-    ]);
+    expect(writes()).toEqual([["phase-a", "def-1", "打ちかけ", opts(3, "")]]);
   });
 
   it("離れて保存した後に切り替わっても、二度は書かない", async () => {
@@ -236,8 +234,10 @@ describe("段階の独自テキスト：打っている途中の段階の切替"
   it("欄ごと閉じる場合も保存する", async () => {
     const { view } = await typeInPhaseA();
     view.unmount();
-    expect(writes()).toEqual([
-      ["phase-a", "def-1", "打ちかけ", { baseVersion: 3 }],
-    ]);
+    await waitFor(() =>
+      expect(writes()).toEqual([
+        ["phase-a", "def-1", "打ちかけ", opts(3, "甲")],
+      ]),
+    );
   });
 });

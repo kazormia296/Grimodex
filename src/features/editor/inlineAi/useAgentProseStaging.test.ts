@@ -1,7 +1,10 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderHook, waitFor } from "@testing-library/react";
-import type { PendingProseProposal } from "@/features/agent-writes/proseStagingStore";
+import {
+  useProseStagingStore,
+  type PendingProseProposal,
+} from "@/features/agent-writes/proseStagingStore";
 
 /**
  * Regression: when headless auto-apply is ON, an append proposal is applied by
@@ -28,16 +31,20 @@ const h = vi.hoisted(() => ({
   toastError: vi.fn(),
 }));
 
-vi.mock("@/features/agent-writes/proseStagingStore", () => {
+vi.mock("@/features/agent-writes/proseStagingStore", async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import("@/features/agent-writes/proseStagingStore")
+    >();
   const getState = () => ({
-    pending: null,
+    ...actual.useProseStagingStore.getState(),
     clear: h.clear,
     enqueue: h.enqueue,
   });
   return {
     useProseStagingStore: Object.assign(
       (selector: (s: unknown) => unknown) => selector(getState()),
-      { getState },
+      { getState, subscribe: actual.useProseStagingStore.subscribe },
     ),
   };
 });
@@ -98,6 +105,27 @@ beforeEach(() => {
 });
 
 describe("useAgentProseStaging — diff-UI surfacing vs auto-apply", () => {
+  it("再表示は指定した場面だけを読み直し、自動適用オンでも延期済みの提案を出す", async () => {
+    h.enabled = true;
+    renderHook(() => useAgentProseStaging(null, "scene-1", diffApi));
+    await flush();
+    h.loadLatestProposedProse.mockClear();
+    h.proposal = {
+      stagingId: "reverted",
+      sceneId: "scene-1",
+      text: "x",
+      mode: "append",
+    };
+    h.isProseDeferred.mockResolvedValueOnce(true);
+    const { requestResurface } = useProseStagingStore.getState();
+    requestResurface("scene-2");
+    expect(h.loadLatestProposedProse).not.toHaveBeenCalled();
+    requestResurface("scene-1");
+    await waitFor(() =>
+      expect(h.enqueue).toHaveBeenCalledExactlyOnceWith(h.proposal),
+    );
+  });
+
   it("does NOT surface an append proposal when auto-accept is enabled", async () => {
     h.enabled = true;
     h.proposal = {

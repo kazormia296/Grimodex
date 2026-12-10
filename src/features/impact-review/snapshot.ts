@@ -9,6 +9,10 @@
 
 import { db } from "@/db/client";
 import {
+  summaryPlain,
+  summaryPlainOrNull,
+} from "@/../electron/shared/summaryDocument";
+import {
   codexEntries,
   codexDetailValues,
   codexDetailDefinitions,
@@ -281,7 +285,7 @@ export async function buildCodexSnapshot(
     )
     .map(([phaseId]) => phaseId);
   const phases: PhaseSnapshot[] = [...phaseRows].flatMap(([phaseId, phase]) => {
-    const summary = phase.summary ?? null;
+    const summary = summaryPlainOrNull(phase.summary ?? null);
     const contentPlain =
       phase.content !== null ? extractPlainText(phase.content) : null;
     const hasOverride =
@@ -304,7 +308,7 @@ export async function buildCodexSnapshot(
   const snapshot: CodexSnapshot = {
     name: entry.entryName,
     aliases: parseAliases(entry.aliases),
-    summary: entry.summary ?? "",
+    summary: summaryPlain(entry.summary ?? ""),
     contentPlain: extractPlainText(entry.content),
     details,
     phases,

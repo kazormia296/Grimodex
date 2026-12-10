@@ -20,6 +20,7 @@ import { DetailValueVersionConflictError } from "../detailOcc";
 export interface DetailValueBase {
   value: string | null;
   version: number | null;
+  missing?: boolean;
 }
 
 export interface DetailValueFieldProps {
@@ -68,10 +69,65 @@ export function useDetailValueSave({
   entryId,
   onSaved,
 }: DetailValueFieldProps) {
-  const { t } = useTranslation();
   const definitionId = definition.id;
-  const id = `detail-value:${entryId}:${definitionId}`;
-  const detachedKey = `codex:${entryId}:detail:${definitionId}`;
+  return useDetailRowSave({
+    id: `detail-value:${entryId}:${definitionId}`,
+    detachedKey: `codex:${entryId}:detail:${definitionId}`,
+    opType: "detail.value.upsert",
+    initial,
+    onSaved,
+    read: async () =>
+      (await listValuesByEntry(entryId)).find(
+        (row) => row.value.definitionId === definitionId,
+      )?.value ?? { value: "", version: null },
+    write: (value, version) =>
+      upsertValue(
+        entryId,
+        definitionId,
+        value,
+        version === null ? undefined : { baseVersion: version },
+      ),
+    isConflict: (error) => error instanceof DetailValueVersionConflictError,
+    normalize: (stored) =>
+      definition.fieldType === "text"
+        ? normalizeText(stored ?? "")
+        : (stored ?? ""),
+  });
+}
+
+interface DetailRowSaveOptions {
+  id: string;
+  detachedKey: string;
+  opType: string;
+  initial: DetailValueBase;
+  read: () => Promise<DetailValueBase>;
+  write: (
+    value: string,
+    version: number | null,
+    baseValue: string | null,
+    opts?: { preexistingDraft?: boolean },
+  ) => Promise<DetailValueBase>;
+  isConflict: (error: unknown) => boolean;
+  normalize: (value: string | null) => string | null;
+  onSaved?: (row: DetailValueBase) => void;
+  followInitial?: boolean;
+  retryOnKeep?: boolean;
+}
+
+export function useDetailRowSave({
+  id,
+  detachedKey,
+  opType,
+  initial,
+  read,
+  write,
+  isConflict,
+  normalize,
+  onSaved,
+  followInitial = false,
+  retryOnKeep = true,
+}: DetailRowSaveOptions) {
+  const { t } = useTranslation();
   const documentKey = useMemo(
     () => ({ kind: "codex" as const, id, phaseId: null }),
     [id],
@@ -92,14 +148,6 @@ export function useDetailValueSave({
     show(next);
     setEditorKey((key) => key + 1);
   };
-  const read = async (): Promise<DetailValueBase> =>
-    (await listValuesByEntry(entryId)).find(
-      (row) => row.value.definitionId === definitionId,
-    )?.value ?? { value: "", version: null };
-  const normalize = (stored: string | null) =>
-    definition.fieldType === "text"
-      ? normalizeText(stored ?? "")
-      : (stored ?? "");
   const pauseForConflict = () => {
     // 「保持」の再失敗や、外れた欄でも保存を止める。
     baseRef.current = { ...baseRef.current, conflicted: true };
@@ -110,40 +158,44 @@ export function useDetailValueSave({
         documentKey: draftKey,
         sceneId: id,
         domain: "codex",
-        opType: "detail.value.upsert",
+        opType,
         entityId: id,
       });
     }
   };
 
   const autoSave = useAutoSave(
-    async () => {
+    async (options) => {
       const snapshot = valueRef.current;
       const base = baseRef.current;
-      const write = (version: number | null) =>
-        upsertValue(
-          entryId,
-          definitionId,
-          snapshot,
-          version === null ? undefined : { baseVersion: version },
-        );
+      const opts = options?.preexistingDraft
+        ? { preexistingDraft: true }
+        : undefined;
       const conflict = (): never => {
         pauseForConflict();
         throw new AlreadyNotifiedSaveError(conflictMessage);
       };
-      const saved = await write(base.version).catch(async (error: unknown) => {
-        if (!(error instanceof DetailValueVersionConflictError)) throw error;
-        const latest = await read().catch(() => null);
-        if (!latest || normalize(latest.value) !== normalize(base.value))
-          return conflict();
-        return write(latest.version).catch((retryError: unknown) => {
-          if (retryError instanceof DetailValueVersionConflictError)
+      const saved = await write(snapshot, base.version, base.value, opts).catch(
+        async (error: unknown) => {
+          if (!isConflict(error)) throw error;
+          if (!retryOnKeep && base.conflicted) return conflict();
+          const latest = await read().catch(() => null);
+          if (
+            !latest ||
+            (!base.missing && latest.missing) ||
+            normalize(latest.value) !== normalize(base.value)
+          )
             return conflict();
-          throw retryError;
-        });
-      });
+          return write(snapshot, latest.version, latest.value, opts).catch(
+            (retryError: unknown) => {
+              if (isConflict(retryError)) return conflict();
+              throw retryError;
+            },
+          );
+        },
+      );
       baseRef.current = saved;
-      onSaved(saved);
+      onSaved?.(saved);
     },
     2000,
     {
@@ -156,7 +208,15 @@ export function useDetailValueSave({
       },
     },
   );
-  const { schedule, flush, pause, resume, cancel } = autoSave;
+  const { schedule, flush, pause, resume, cancel, status } = autoSave;
+  const { value: incoming, version, missing } = initial;
+  useEffect(() => {
+    if (!followInitial || status() !== "clean") return;
+    baseRef.current = { value: incoming, version, missing };
+    valueRef.current = incoming ?? "";
+    setValue(valueRef.current);
+  }, [followInitial, incoming, version, missing, status]);
+
   useEffect(() => {
     if (conflicted || baseRef.current.conflicted) pause();
     else resume();
@@ -209,7 +269,7 @@ export function useDetailValueSave({
         cancel();
         baseRef.current = latest;
         replace(latest.value ?? "");
-        onSaved(latest);
+        onSaved?.(latest);
         drop();
         resume();
       }}
@@ -218,11 +278,23 @@ export function useDetailValueSave({
 
   const change = (next: string) => {
     editGeneration.current++;
+    if (
+      followInitial &&
+      status() !== "saving" &&
+      !baseRef.current.conflicted &&
+      next === (baseRef.current.value ?? "")
+    ) {
+      cancel();
+      baseRef.current = initial;
+      show(initial.value ?? "");
+      return;
+    }
     show(next);
     schedule();
   };
 
   return {
+    hasDraft: status() !== "clean" || conflicted,
     value,
     editorKey,
     banner,

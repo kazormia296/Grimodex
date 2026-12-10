@@ -10,6 +10,7 @@ import {
   type InlineAiProjectionAuthority,
 } from "./useInlineAiDiff";
 import { useInlineAiStore } from "./inlineAiStore";
+import { proseRevertWatch } from "./proseRevertWatch";
 
 interface EditorPaneInlineAiOptions {
   editor: Editor | null;
@@ -59,6 +60,15 @@ export function useEditorPaneInlineAi({
       mounted.current = false;
     };
   }, []);
+  useLayoutEffect(() => {
+    if (!dbNativeEditor || !isDatabaseScene) return;
+    const clear = () => proseRevertWatch.clear(nodeId, dbNativeEditor);
+    dbNativeEditor.on("destroy", clear);
+    return () => {
+      dbNativeEditor.off("destroy", clear);
+      clear();
+    };
+  }, [dbNativeEditor, isDatabaseScene, nodeId]);
   const stagedProse = useMemo(
     () =>
       isElectron() && isDatabaseScene

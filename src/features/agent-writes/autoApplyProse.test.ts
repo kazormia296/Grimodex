@@ -71,6 +71,7 @@ vi.mock("@/features/external-mount/externalRootStore", () => ({
 import { autoApplyProseProposal } from "@/features/agent-writes/autoApplyProse";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import { proseRevertWatch } from "@/features/editor/inlineAi/proseRevertWatch";
 import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
 import { IpcInvokeError } from "@/lib/tauri";
 
@@ -171,6 +172,17 @@ describe("autoApplyProseProposal — append", () => {
     expect(result.applied).toBe(true);
     const [, doc] = h.persistSceneBody.mock.calls[0];
     expect(aiMarkedText(doc)).toBe("World");
+  });
+
+  it("Electron の自動適用は取り消し用の watch を作らない", async () => {
+    h.electron = true;
+    const arm = vi.spyOn(proseRevertWatch, "arm");
+    try {
+      expect((await autoApplyProseProposal(proposal())).applied).toBe(true);
+      expect(arm).not.toHaveBeenCalled();
+    } finally {
+      arm.mockRestore();
+    }
   });
 
   it("Electron は確定を別に呼ばず、本文の書込みに提案を渡す", async () => {
