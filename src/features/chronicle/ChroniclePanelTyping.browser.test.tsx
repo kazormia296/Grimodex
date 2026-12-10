@@ -487,6 +487,53 @@ describe("保持中の詳細欄の切替", () => {
     expect(w.toastError).not.toHaveBeenCalled();
   }, 20_000);
 
+  it("保持中の変換取消しでは書かず、押し直したときだけ本文を保存する", async () => {
+    const w = await startKeep();
+    const band = w.conflict();
+    await w.focusEnd();
+    act(() => {
+      // 候補を確定しない取消し。入力イベントは送らない。
+      w.dom.dispatchEvent(
+        new CompositionEvent("compositionstart", { bubbles: true }),
+      );
+      w.dom.dispatchEvent(
+        new CompositionEvent("compositionend", { bubbles: true, data: "" }),
+      );
+    });
+    expect(w.dom.textContent).toBe(draft);
+
+    await w.read.finish(99);
+    expect(w.writes).toEqual([]);
+    expect(docText(w.row.detail)).toBe(outside);
+    expect(w.field()).toBe(w.dom);
+    expect(w.dom.textContent).toBe(draft);
+    expect(w.conflict()).toBe(band);
+    expect(w.toastError).not.toHaveBeenCalled();
+    expect(w.view.getByTestId("external-edit-keep")).toBeEnabled();
+
+    const baseVersion = w.row.version;
+    await w.keep();
+    await waitFor(() => expect(w.conflict()).toBeNull());
+    expect(w.saved).toEqual([draft]);
+    expect(w.writes).toEqual([
+      expect.objectContaining({ baseVersion, detail: w.row.detail }),
+    ]);
+
+    // 本文の保存は版を読み直すため、旧い応答の 99 がパネルに残っていないかは種別変更で見る。
+    const kind = within(
+      w.view.getByTestId("chronicle-inspector"),
+    ).getByRole<HTMLSelectElement>("combobox", {
+      name: i18n.t("chronicle.kindLabel"),
+    });
+    const nextKind = kind.options[1]!.value;
+    const savedVersion = w.row.version;
+    await act(() => userEvent.selectOptions(kind, nextKind));
+    expect(w.writes.slice(1)).toEqual([
+      expect.objectContaining({ baseVersion: savedVersion, kind: nextKind }),
+    ]);
+    expect(w.toastError).not.toHaveBeenCalled();
+  }, 20_000);
+
   it("同じ欄で読取りが失敗したら、通知し、下書きと帯を残して押し直せる", async () => {
     const w = await startKeep();
     const band = w.conflict();

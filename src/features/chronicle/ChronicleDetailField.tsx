@@ -116,6 +116,7 @@ export function ChronicleDetailField({
   rowVersionRef.current = event.version;
   const detailDirtyRef = useRef(false);
   const editGenerationRef = useRef(0);
+  const compositionGenerationRef = useRef(0);
   const composingRef = useRef(false);
   /** 「保持」で書く間は、押した時の編集の世代。 */
   const keepGenerationRef = useRef<number | null>(null);
@@ -387,6 +388,7 @@ export function ChronicleDetailField({
       getCurrentProjectId,
     );
     const generation = editGenerationRef.current;
+    const compositionGeneration = compositionGenerationRef.current;
     const assertCurrentOwner = () => {
       if (
         owner === null ||
@@ -406,6 +408,12 @@ export function ChronicleDetailField({
     assertCurrentOwner();
     if (!latest) throw new Error(`Event '${event.id}' no longer exists`);
     assertUntouchedSince(generation);
+    // 確定せずに取り消した変換も、読取り待ちの間に入力したものとして扱う。
+    if (compositionGenerationRef.current !== compositionGeneration) {
+      throw new AlreadyNotifiedSaveError(
+        "Chronicle detail composition started while it was being kept",
+      );
+    }
     loadedVersionRef.current = latest.version;
     onResolveExternalVersion?.(latest.version);
     if (
@@ -522,6 +530,7 @@ export function ChronicleDetailField({
       role="group"
       aria-labelledby={labelId}
       onCompositionStart={() => {
+        compositionGenerationRef.current += 1;
         composingRef.current = true;
       }}
       onCompositionEnd={() => {
