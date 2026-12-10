@@ -774,6 +774,18 @@ pub fn search_fts(
     }
 
     if scope == "all" || scope == "codex" {
+        // Keep the dirty check and MATCH in one read snapshot, even across processes.
+        let snapshot = if !use_like && conn.is_autocommit() {
+            Some(rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Deferred,
+            )?)
+        } else {
+            None
+        };
+        let conn = snapshot.as_deref().unwrap_or(conn);
+        let codex_use_like =
+            use_like || grimodex_db::codex_fts::codex_fts_pending(conn).unwrap_or(true);
         let map_codex_hit = |row: &rusqlite::Row<'_>| {
             Ok(SearchResult {
                 source_type: "codex".to_string(),
@@ -782,7 +794,7 @@ pub fn search_fts(
                 excerpt: summary_plain(&row.get::<_, String>(2)?),
             })
         };
-        if use_like {
+        if codex_use_like {
             let mut stmt = conn.prepare(&format!(
                 "SELECT e.id, e.name, COALESCE(e.summary, '')
                  FROM codex_entries e
@@ -806,6 +818,9 @@ pub fn search_fts(
             for r in rows {
                 results.push(r.context("search codex")?);
             }
+        }
+        if let Some(snapshot) = snapshot {
+            snapshot.commit()?;
         }
     }
 
@@ -6057,6 +6072,70 @@ pub(crate) mod tests {
         let mut ids: Vec<_> = hits.iter().map(|hit| hit.id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(ids, VISIBLE_CODEX_READ_IDS);
+    }
+
+    #[test]
+    fn search_codex_pending_reads_current_plain_text_without_writing() {
+        let conn = make_simple_db();
+        conn.execute_batch(grimodex_core::workspace_schema::CODEX_FTS_V55_DDL)
+            .unwrap();
+        insert_project(&conn, "p1", "Synthetic");
+        insert_codex_entry(&conn, "e1", "p1", "Entry", "character");
+        conn.execute("UPDATE codex_entries SET summary = 'oldneedle'", [])
+            .unwrap();
+        grimodex_db::codex_fts::flush_codex_fts_dirty(&conn).unwrap();
+        assert_eq!(
+            search_fts(&conn, "p1", "oldneedle", "codex", 20)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        conn.execute(
+            "UPDATE codex_entries SET summary = ?1",
+            [r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"new"},{"type":"text","text":"needle"}]}]}"#],
+        )
+        .unwrap();
+        let assert_fresh = |reader: &Connection| {
+            let hits = search_fts(reader, "p1", "newneedle", "codex", 20).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, "e1");
+            assert_eq!(hits[0].excerpt, "newneedle");
+            assert!(search_fts(reader, "p1", "oldneedle", "codex", 20)
+                .unwrap()
+                .is_empty());
+        };
+        assert_fresh(&conn);
+        assert_eq!(table_count(&conn, "codex_fts_dirty"), 1);
+        let indexed: String = conn
+            .query_row("SELECT summary FROM codex_fts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(indexed, "oldneedle");
+        assert_eq!(table_count(&conn, "codex_fts_en"), 0);
+
+        let path = std::env::temp_dir().join(format!("mcp-codex-{}.db", uuid::Uuid::new_v4()));
+        conn.backup(
+            rusqlite::MAIN_DB,
+            &path,
+            None::<fn(rusqlite::backup::Progress)>,
+        )
+        .unwrap();
+        let reader =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert!(reader.is_readonly(rusqlite::MAIN_DB).unwrap());
+        assert_fresh(&reader);
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn search_codex_without_dirty_table_uses_plain_text() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Synthetic");
+        insert_codex_entry(&conn, "e1", "p1", "Legacyneedle", "character");
+        let hits = search_fts(&conn, "p1", "legacyneedle", "codex", 20).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "e1");
     }
 
     fn assert_mcp_codex_tie_order(tokenizer: &str, query: &str) {
