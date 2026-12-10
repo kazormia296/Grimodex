@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import { toast } from "sonner";
+import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import type { CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import { SceneSelector } from "./SceneSelector";
@@ -65,7 +66,7 @@ export function PhaseDialog({
         : undefined,
     ) ?? phase;
   const storedLabel = current?.label ?? "";
-  const storedSummary = current?.summaryOverride ?? null;
+  const storedSummary = summaryPlainOrNull(current?.summaryOverride ?? null);
   const storedContent = current?.contentOverride ?? null;
   const storedExposure = current?.contextModeOverride ?? null;
 
@@ -151,8 +152,12 @@ export function PhaseDialog({
         ) => {
           if (!draft) return;
           const value = next();
-          if (value === row[key]) return;
-          if (row[key] !== draft.base) overwrites = true;
+          const stored =
+            key === "summaryOverride"
+              ? summaryPlainOrNull(row.summaryOverride)
+              : row[key];
+          if (value === stored) return;
+          if (stored !== draft.base) overwrites = true;
           else changed[key] = value as (typeof changed)[K];
         };
         take("label", labelDraft, () => data.label);

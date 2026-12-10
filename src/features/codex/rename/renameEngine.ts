@@ -1,4 +1,5 @@
 import { getSchema } from "@tiptap/core";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import i18next from "@/lib/i18n";
 import { Node as ProseMirrorNode, type Schema } from "@tiptap/pm/model";
 import { eq } from "drizzle-orm";
@@ -180,16 +181,18 @@ export async function gatherRenameSources(
     }
   }
 
-  // --- codex entries: summary (plain), content & notes (PM docs) ---
+  // --- codex entries: flattened summary, content & notes ---
   const entries = await listCodexEntriesForRename(projectId);
   for (const e of entries) {
-    if (e.summary) {
+    const summary = summaryPlain(e.summary ?? "");
+    if (summary) {
       sources.push({
         kind: "codex-summary",
         refId: e.id,
         baseVersion: e.version,
         refLabel: e.name,
-        text: e.summary,
+        text: summary,
+        rawContent: e.summary ?? undefined,
       });
     }
     for (const [kind, raw] of [
@@ -414,9 +417,9 @@ export async function applyRenamePropagation(
         });
       }
     } else {
-      oldValue = source.text;
       newValue = applyReplacementsToString(source.text, spans, newName);
-      if (newValue === oldValue) continue;
+      if (newValue === source.text) continue;
+      oldValue = source.rawContent ?? source.text;
       applied += spans.length;
     }
 

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
 const invokeMock = vi.fn();
@@ -84,6 +85,31 @@ beforeEach(() => {
 });
 
 describe("updateCodexEntry OCC (base_version)", () => {
+  it("保存された概要文書の平文から差分を作り、送信する概要は平文のままにする", async () => {
+    const plain = "合成の短い文";
+    const summary = `${plain}。`;
+    selectQueue.push(
+      [{ ...currentEntry, summary: summaryDocFromPlain(plain) }],
+      [{ ...currentEntry, version: 3, summary }],
+    );
+    await updateCodexEntry("p", "e1", { summary });
+    expect(invokeMock).toHaveBeenCalledWith("codex_update", {
+      payload: expect.objectContaining({
+        summary,
+        canonicalPayload: {
+          fields: ["summary"],
+          diffs: {
+            summary: {
+              segments: [
+                [0, plain],
+                [1, "。"],
+              ],
+            },
+          },
+        },
+      }),
+    });
+  });
   it("書込みが返した版を、読み直した行の版とは別に添える（行の写しには混ざらない）", async () => {
     // 書込みが作ったのは 3。読み直すまでの間に、外の書込みが 4 にしている。
     selectQueue.push([currentEntry], [{ ...currentEntry, version: 4 }]);

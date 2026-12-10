@@ -26,7 +26,7 @@ export type RenameSourceKind =
   | "scene-body" // tree_nodes.content (ProseMirror JSON)
   | "node-title" // tree_nodes.title (plain)
   | "node-synopsis" // tree_nodes.synopsis (plain)
-  | "codex-summary" // codex_entries.summary (plain)
+  | "codex-summary" // codex_entries.summary (flattened before matching)
   | "codex-content" // codex_entries.content (ProseMirror JSON)
   | "codex-notes" // codex_entries.notes (ProseMirror JSON)
   | "codex-detail" // codex_detail_values.value (plain, fieldType=text)
@@ -50,9 +50,8 @@ export interface RenameSourceText {
   /** For `codex-detail`: the detail definition id whose value holds the text. */
   detailDefinitionId?: string;
   /**
-   * Plain text to scan. For ProseMirror docs this is the `getDocText`-equivalent
-   * flattened text (see `flattenDocForCodex`); for plain DB columns it is the
-   * raw value.
+   * Plain text to scan. Documents are flattened before matching; plain DB
+   * columns can use their stored value directly.
    */
   text: string;
   /**
@@ -62,10 +61,8 @@ export interface RenameSourceText {
    */
   isRubyByOffset?: boolean[];
   /**
-   * For PM-doc kinds: the original ProseMirror JSON string. The apply layer
-   * reconstructs the doc from this and applies the flat-offset spans to it
-   * (the doc is quiescent between detect and apply because the preview is modal).
-   * Undefined for plain-text kinds (`text` itself is the stored value).
+   * Original stored value for undo. For PM-doc kinds, apply also reconstructs
+   * the doc from it. A summary uses only `text` for its forward replacement.
    */
   rawContent?: string;
 }

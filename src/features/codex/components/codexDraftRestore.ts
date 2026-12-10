@@ -3,6 +3,7 @@
  * DR-M4G-21〜27）。3 欄は 1 つの部品に同居するので、土台と印は欄ごとに持つ。
  */
 import i18next from "i18next";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { toast } from "sonner";
 import { useDetachedDraft } from "@/hooks/detachedDrafts";
 import {
@@ -28,6 +29,11 @@ function textOf(source: Texts, field: CodexTextField): string {
   return field !== "summary" && raw === "{}" ? "" : raw;
 }
 
+function storedTextOf(source: Texts, field: CodexTextField): string {
+  const text = textOf(source, field);
+  return field === "summary" ? summaryPlain(text) : text;
+}
+
 export interface CodexDraftBase {
   /** 欄ごとの土台：読んだ値か、最後に保存した値。 */
   saved: Record<CodexTextField, string>;
@@ -50,7 +56,7 @@ export function createCodexDraftBase(
 ): CodexDraftBase {
   const base: CodexDraftBase = {
     saved: {
-      summary: textOf(entry, "summary"),
+      summary: storedTextOf(entry, "summary"),
       content: textOf(entry, "content"),
       notes: textOf(entry, "notes"),
     },
@@ -60,16 +66,17 @@ export function createCodexDraftBase(
     reloading: 0,
     load(latest, fields = FIELDS) {
       for (const field of fields) {
-        base.saved[field] = textOf(latest, field);
+        base.saved[field] = storedTextOf(latest, field);
         base.restored.delete(field);
       }
     },
     wrote(data) {
       const written = data as Texts;
-      base.load(
-        written,
-        FIELDS.filter((field) => written[field] !== undefined),
-      );
+      for (const field of FIELDS) {
+        if (written[field] === undefined) continue;
+        base.saved[field] = textOf(written, field);
+        base.restored.delete(field);
+      }
     },
     // 版は項目全体で進むので、欄の値で比べる（DR-M4G-23）。
     async assertStillBased(data) {
@@ -81,7 +88,7 @@ export function createCodexDraftBase(
       const moved =
         !latest ||
         fields.some((field) => {
-          const stored = textOf(latest, field);
+          const stored = storedTextOf(latest, field);
           return stored !== base.saved[field] && stored !== textOf(data, field);
         });
       if (!moved) return;

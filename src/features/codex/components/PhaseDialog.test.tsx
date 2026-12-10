@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { PhaseDialog } from "./PhaseDialog";
 
 const mockCreatePhase = vi.fn().mockResolvedValue(undefined);
@@ -414,6 +415,33 @@ describe("PhaseDialog: 開いている間に保存された文を戻さない", 
   // 上書きのチェックは、概要・本文の順。
   const toggle = (index: 0 | 1) =>
     fireEvent.click(screen.getAllByRole("checkbox")[index]!);
+
+  it.each([null, "", "合成の短い文"])(
+    "継承・空・値を区別する (平文=%j)",
+    (plain) => {
+      open({
+        summaryOverride: plain === null ? null : summaryDocFromPlain(plain),
+      });
+      const input = screen.queryByPlaceholderText("このフェーズ以降の概要...");
+      if (plain === null) {
+        expect(screen.getAllByRole("checkbox")[0]).not.toBeChecked();
+        expect(input).not.toBeInTheDocument();
+      } else {
+        expect(screen.getAllByRole("checkbox")[0]).toBeChecked();
+        expect(input).toHaveValue(plain);
+      }
+    },
+  );
+
+  it("文書と同じ概要を入力し直しても保存しない", async () => {
+    open({ summaryOverride: summaryDocFromPlain("合成の短い文") });
+    const input = screen.getByPlaceholderText("このフェーズ以降の概要...");
+    fireEvent.change(input, { target: { value: "書きかけ" } });
+    fireEvent.change(input, { target: { value: "合成の短い文" } });
+    fireEvent.click(screen.getByRole("button", { name: /保存|Save/ }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(mockUpdatePhase).not.toHaveBeenCalled();
+  });
 
   it("本文と概要に触れなければ、どちらも送らない", async () => {
     open();

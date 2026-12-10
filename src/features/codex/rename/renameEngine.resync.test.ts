@@ -7,6 +7,7 @@
  * 場面（tree_nodes）の版は scene-body／node-title／node-synopsis で進む（1 件ごとに +1）ので、
  * その場面の面（tree の DocumentKey）にも同じ契約で通知する。file-backed の場面は storage "file"。
  */
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
@@ -50,11 +51,41 @@ vi.mock("@/features/project/projectStore", async (importOriginal) => ({
 
 vi.mock("../mentionRescanQueue", () => ({ enqueueRescan: vi.fn() }));
 
+vi.mock("@/db/client", () => ({
+  db: {
+    select: () => ({
+      from: () => ({ innerJoin: () => ({ where: async () => [] }) }),
+    }),
+  },
+}));
+vi.mock("@/features/tree/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/tree/api")>()),
+  listNodes: async () => [],
+  loadSceneContents: async () => new Map(),
+}));
+vi.mock("../api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api")>()),
+  listCodexEntriesForRename: vi.fn(),
+  listCodexMatchTargets: async () => [
+    { id: "e1", name: "Alice", aliases: null },
+  ],
+}));
+vi.mock("../codexRelationApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../codexRelationApi")>()),
+  listCodexRelations: async () => [],
+}));
+
+import { listCodexEntriesForRename } from "../api";
+
 import { useCodexStore } from "../codexStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
-import { applyRenamePropagation } from "./renameEngine";
+import {
+  applyRenamePropagation,
+  gatherRenameSources,
+  prepareRenamePropagation,
+} from "./renameEngine";
 import type { RenameOccurrence, RenameSourceText } from "./detectOccurrences";
 
 const PROJECT_ID = "project-1";
@@ -154,6 +185,48 @@ beforeEach(() => {
 
 afterEach(() => {
   useGlobalHistoryStore.getState().clear();
+});
+
+it("改名は概要の平文位置で検出・置換し、取り消しに出典付きの原文を渡す", async () => {
+  const plain = "Alice\n合成の短い文";
+  const doc = JSON.parse(summaryDocFromPlain(plain));
+  doc.content[0].content[0].marks = [
+    { type: "authorship", attrs: { source: "ai", model: "Alice" } },
+  ];
+  const raw = JSON.stringify(doc);
+  const base = { name: "項目", content: "{}", notes: null, version: 3 };
+  vi.mocked(listCodexEntriesForRename).mockResolvedValue([
+    { ...base, id: "e1", summary: raw },
+    { ...base, id: "e2", summary: summaryDocFromPlain("") },
+  ]);
+  const sources = await gatherRenameSources(PROJECT_ID);
+  expect.soft(sources.map((s) => s.text)).toEqual([plain]);
+
+  const { occurrences } = await prepareRenamePropagation({
+    projectId: PROJECT_ID,
+    entryId: "e1",
+    oldName: "Alice",
+    newName: "Bobby",
+  });
+  expect(occurrences).toMatchObject([{ from: 0, to: 5, hit: "Alice" }]);
+  await apply(occurrences);
+  expect(h.invoke).toHaveBeenCalledWith(
+    "codex_rename_apply",
+    expect.objectContaining({
+      payload: expect.objectContaining({
+        updates: [expect.objectContaining({ value: "Bobby\n合成の短い文" })],
+      }),
+    }),
+  );
+  await useGlobalHistoryStore.getState().undo();
+  expect(h.invoke).toHaveBeenCalledWith(
+    "codex_rename_undo",
+    expect.objectContaining({
+      payload: expect.objectContaining({
+        updates: [expect.objectContaining({ value: raw })],
+      }),
+    }),
+  );
 });
 
 describe("applyRenamePropagation の後の通知", () => {

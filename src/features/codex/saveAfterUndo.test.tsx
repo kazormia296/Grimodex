@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 // Renderer is real. Electron IPC uses an in-memory version-checked SQLite fixture.
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import {
   act,
@@ -748,6 +749,25 @@ it.each([
     expect(row()).toMatchObject({ [field]: entry[field], version: 2 });
   },
 );
+
+it("空の概要文書では本文からの生成とヒントを表示する", async () => {
+  await useProjectStore.getState().refreshProjects();
+  db.prepare("UPDATE codex_entries SET summary=? WHERE id=?").run(
+    summaryDocFromPlain(""),
+    entry.id,
+  );
+  mount();
+  await openDetail(1);
+  expect.soft(summaryInput()).toHaveValue("");
+  expect
+    .soft(
+      screen.queryByText(
+        "Summaryを記入するとAIチャットでのトークン消費を抑えられます",
+      ),
+    )
+    .toBeInTheDocument();
+  expect(screen.queryByTestId("codex-generate-summary")).toBeInTheDocument();
+});
 
 it("cannot overwrite restored summary with a delayed generated summary", async () => {
   await useProjectStore.getState().refreshProjects();

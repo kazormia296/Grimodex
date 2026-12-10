@@ -221,10 +221,10 @@ describe("DetailsTab Phase preview", () => {
   });
 
   it("同じ平文の Phase プレビューと文書の base を差分として表示しない", () => {
-    const summary = summaryDocFromPlain(phase.summaryOverride ?? "");
+    const summary = phase.summaryOverride ?? "";
     const { container } = render(
       <DetailsTab
-        entry={{ ...entry, summary }}
+        entry={{ ...entry, summary: summaryDocFromPlain(summary) }}
         summary={summary}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
@@ -239,7 +239,7 @@ describe("DetailsTab Phase preview", () => {
     "Base の概要を平文で表示する (preview=%s)",
     (preview) => {
       if (!preview) codexState.previewPhaseByEntry = {};
-      const summary = summaryDocFromPlain("テストの概要");
+      const summary = "テストの概要";
       phaseState.phasesByEntry = {
         "entry-1": [
           { ...phase, summaryOverride: summaryDocFromPlain("一行目") },
@@ -247,7 +247,7 @@ describe("DetailsTab Phase preview", () => {
       };
       render(
         <DetailsTab
-          entry={{ ...entry, summary }}
+          entry={{ ...entry, summary: summaryDocFromPlain(summary) }}
           summary={summary}
           onSummaryChange={vi.fn()}
           onContentChange={vi.fn()}
@@ -262,7 +262,7 @@ describe("DetailsTab Phase preview", () => {
       } else {
         expect(
           screen.getByPlaceholderText("このフェーズ以降の概要..."),
-        ).toHaveValue(summaryDocFromPlain("一行目"));
+        ).toHaveValue("一行目");
       }
     },
   );
@@ -621,6 +621,46 @@ describe("DetailsTab Phase preview", () => {
     expect(
       useEditorSessionStore.getState().isDocumentDirty(phaseDocumentKey),
     ).toBe(false);
+  });
+
+  it("Phase の編集欄は再読込した概要文書も平文で表示する", async () => {
+    codexState.previewPhaseByEntry = {};
+    phaseState.loadPhasesForEntry.mockImplementation(async () => {
+      phaseState.phasesByEntry = {
+        "entry-1": [
+          {
+            ...phase,
+            summaryOverride: summaryDocFromPlain("合成の短い文"),
+            version: 8,
+          },
+        ],
+      };
+    });
+    render(
+      <DetailsTab
+        entry={entry}
+        summary={entry.summary ?? ""}
+        onSummaryChange={vi.fn()}
+        onContentChange={vi.fn()}
+      />,
+    );
+    const key = { kind: "codex", id: entry.id, phaseId: phase.id } as const;
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: key,
+        sceneId: entry.id,
+        domain: "codex",
+        opType: "phase.update",
+        entityId: phase.id,
+      });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("phase-reload"));
+      useExternalWriteStore.getState().bumpReloadNonce(key);
+    });
+    expect(
+      screen.getByPlaceholderText("このフェーズ以降の概要..."),
+    ).toHaveValue("合成の短い文");
   });
 
   it("reload discards the Phase draft only after applying refreshed content and version", async () => {

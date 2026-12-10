@@ -313,20 +313,9 @@ function ConnectedCodexSurface() {
         : entries,
     [entries, selectedEntry],
   );
-  const codex = useMemo(
-    () =>
-      visibleEntries.map((entry) => ({
-        id: entry.id,
-        name: entry.name,
-        type: entry.type,
-        summary: entry.summary ?? undefined,
-      })),
-    [visibleEntries],
-  );
-
   return (
     <PhoneCodexNavigator
-      entries={codex}
+      entries={visibleEntries}
       entryTypes={entryTypes.map((entryType) => ({
         value: entryType.slug,
         label: entryType.label,

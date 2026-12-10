@@ -1,3 +1,4 @@
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { captureCodexDeletion } from "@/features/trash-bin/captureHooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setCodexEditConflictHandler, useCodexStore } from "./codexStore";
@@ -819,6 +820,57 @@ describe("codexStore", () => {
   });
 
   describe("saveTypeAndSummary", () => {
+    it("文書と同じ概要なら保存せず、種別だけ変えれば概要を送らない", async () => {
+      const summary = "合成の短い文";
+      const before = { ...mockEntry, summary: summaryDocFromPlain(summary) };
+      useCodexStore.setState({ entries: [before] });
+      mockUpdateCodexEntry.mockResolvedValue({ ...before, type: "location" });
+      const save = useCodexStore.getState().saveTypeAndSummary;
+
+      expect(await save(before.id, { type: before.type, summary })).toBe(true);
+      expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
+      expect(
+        await save(before.id, { type: "location", summary: ` ${summary} ` }),
+      ).toBe(true);
+      expect(mockUpdateCodexEntry).toHaveBeenCalledExactlyOnceWith(
+        "default-project",
+        before.id,
+        { type: "location" },
+        { baseVersion: before.version },
+      );
+    });
+
+    it("編集した概要は平文を送り、取り消しでは元の文書を送る", async () => {
+      const before = {
+        ...mockEntry,
+        summary: summaryDocFromPlain("合成の短い文"),
+      };
+      useCodexStore.setState({ entries: [before] });
+      mockUpdateCodexEntry
+        .mockResolvedValueOnce({
+          ...before,
+          summary: "変更",
+          version: before.version + 1,
+        })
+        .mockResolvedValueOnce({ ...before, version: before.version + 2 });
+
+      const save = useCodexStore.getState().saveTypeAndSummary;
+      await save(before.id, { type: before.type, summary: " 変更 " });
+      expect(mockUpdateCodexEntry).toHaveBeenLastCalledWith(
+        "default-project",
+        before.id,
+        { summary: "変更" },
+        { baseVersion: before.version },
+      );
+      await useGlobalHistoryStore.getState().undo();
+      expect(mockUpdateCodexEntry).toHaveBeenLastCalledWith(
+        "default-project",
+        before.id,
+        { summary: before.summary },
+        expect.anything(),
+      );
+    });
+
     it("type と summary を単一 OCC 更新し、全キャッシュ・履歴・summary diff を同期する", async () => {
       const before = { ...mockEntry, version: 7, summary: "古い要約" };
       const updated = {

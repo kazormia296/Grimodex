@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { toast } from "sonner";
 import i18next from "i18next";
 import { announce } from "@/lib/a11y/announcer";
@@ -239,12 +240,12 @@ interface CodexState {
     },
   ) => Promise<VersionedSaveOutcome>;
   /**
-   * Type + summary detail form save. Persists both fields in one OCC-protected
-   * write and reports whether the complete save was committed.
+   * Type + summary detail form save. Persists changed fields in one
+   * OCC-protected write; an omitted summary is left untouched.
    */
   saveTypeAndSummary: (
     id: string,
-    data: { type: CodexEntryType; summary: string },
+    data: { type: CodexEntryType; summary?: string },
   ) => Promise<boolean>;
   /**
    * 手動ルビを未設定の Codex 読みへ登録する。DB の最新行へ非破壊マージし、
@@ -728,10 +729,21 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       (snapshot.selectedEntry?.id === id ? snapshot.selectedEntry : undefined);
     if (!before) return false;
 
-    const changedFields: Array<"type" | "summary"> = [];
-    if (data.type !== before.type) changedFields.push("type");
-    if (data.summary !== (before.summary ?? "")) changedFields.push("summary");
-    if (changedFields.length === 0) return true;
+    const changedPatch: StructuralPatch = {};
+    const undoPatch: StructuralPatch = {};
+    if (data.type !== before.type) {
+      changedPatch.type = data.type;
+      undoPatch.type = before.type;
+    }
+    if (data.summary !== undefined) {
+      const summary = data.summary.trim();
+      const stored = summaryPlain(before.summary ?? "");
+      if (data.summary !== stored && summary !== stored) {
+        changedPatch.summary = summary;
+        undoPatch.summary = before.summary;
+      }
+    }
+    if (Object.keys(changedPatch).length === 0) return true;
 
     const authority = captureMutationAuthority(
       getCurrentProjectId(),
@@ -741,12 +753,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     let updated: CodexEntryWriteResult | undefined;
     try {
       const outcome = await runAuthoritativeMutation(authority, () =>
-        updateCodexEntry(
-          projectId,
-          id,
-          { type: data.type, summary: data.summary },
-          { baseVersion: before.version },
-        ),
+        updateCodexEntry(projectId, id, changedPatch, {
+          baseVersion: before.version,
+        }),
       );
       if (outcome.status === "stale") {
         // A completed old-scope write remains persisted, but must publish no
@@ -790,17 +799,6 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     // side effects belong to the newly active scope.
     if (!isCurrentMutationAuthority(authority)) return true;
     syncUpdatedEntry(updated);
-
-    const changedPatch: StructuralPatch = {};
-    const undoPatch: StructuralPatch = {};
-    if (changedFields.includes("type")) {
-      changedPatch.type = data.type;
-      undoPatch.type = before.type;
-    }
-    if (changedFields.includes("summary")) {
-      changedPatch.summary = data.summary;
-      undoPatch.summary = before.summary;
-    }
 
     if (!useGlobalHistoryStore.getState().isReplaying) {
       const redoPatch = { ...changedPatch };

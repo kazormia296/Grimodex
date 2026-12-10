@@ -8,6 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useCodexStore } from "@/features/codex/codexStore";
@@ -519,6 +520,45 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       await screen.findByRole("heading", { name: "葵" }),
     ).toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: "要約" })).toHaveValue("主人公");
+  });
+
+  it("モバイルの概要は平文で初期化し、種別だけの保存では空白付きの概要を送らない", async () => {
+    const saveTypeAndSummary = vi.fn().mockResolvedValue(true);
+    const plain = " 合成の短い文 ";
+    const entry = {
+      id: "codex-edit",
+      projectId: "project-mobile",
+      type: "character",
+      name: "葵",
+      summary: summaryDocFromPlain(plain),
+    };
+    useCodexStore.setState({
+      entries: [entry],
+      selectedEntry: entry,
+      types: [
+        { slug: "character", label: "キャラクター" },
+        { slug: "location", label: "場所" },
+      ],
+      saveTypeAndSummary,
+    } as never);
+    render(
+      <ConnectedMobileWorkspaceSurface
+        surface="codex"
+        onOpenSettings={() => {}}
+      />,
+    );
+
+    const summary = screen.getByRole("textbox", { name: "要約" });
+    expect.soft(summary).toHaveValue(plain);
+    fireEvent.change(screen.getByRole("combobox", { name: "種別" }), {
+      target: { value: "location" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(saveTypeAndSummary).toHaveBeenCalledOnce());
+    expect(saveTypeAndSummary).toHaveBeenCalledWith(entry.id, {
+      type: "location",
+    });
+    expect(summary).toHaveValue(plain);
   });
 
   it("persists phone Codex type and summary edits atomically through the canonical store path", async () => {

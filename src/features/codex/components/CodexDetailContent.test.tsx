@@ -7,6 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "../api";
 import { getCodexEntry } from "../api";
 import { inferReadings, listYomiHiddenIds } from "../codexYomi";
@@ -577,6 +578,31 @@ describe("CodexDetailContent draft integrity", () => {
       />,
     );
     expect(shown()).toBe("hidden");
+  });
+
+  it("概要文書の平文で初期化し、項目変更後は空の概要文書を空欄にする", () => {
+    const { rerender } = render(
+      <CodexDetailContent
+        entry={{
+          ...INITIAL_ENTRY,
+          summary: summaryDocFromPlain("合成の短い文"),
+        }}
+        onDelete={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("draft-summary")).toHaveValue("合成の短い文");
+
+    rerender(
+      <CodexDetailContent
+        entry={{
+          ...INITIAL_ENTRY,
+          id: "codex-2",
+          summary: summaryDocFromPlain(""),
+        }}
+        onDelete={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("draft-summary")).toHaveValue("");
   });
 
   it("initializes a fresh draft when the document identity changes", async () => {

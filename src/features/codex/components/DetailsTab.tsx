@@ -68,6 +68,7 @@ import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage
 
 interface DetailsTabProps {
   entry: CodexEntry;
+  /** Plain text in the Base summary draft. */
   summary: string;
   onSummaryChange: (value: string) => void;
   onContentChange: (
@@ -490,8 +491,11 @@ export function DetailsTab({
   );
 
   // フェーズsummaryのローカル状態（入力ラグ防止）
+  const activePhaseSummary = summaryPlainOrNull(
+    activePhaseEditState?.summary ?? null,
+  );
   const [phaseSummaryLocal, setPhaseSummaryLocal] = useState(
-    activePhaseEditState?.summary ?? "",
+    activePhaseSummary ?? "",
   );
   // アクティブフェーズが変わったときにローカル状態を同期
   useEffect(() => {
@@ -499,7 +503,7 @@ export function DetailsTab({
     setPhaseSummaryLocal(
       (activePhase &&
         pendingPhaseSummariesRef.current.get(activePhase.id)?.value) ??
-        activePhaseEditState?.summary ??
+        activePhaseSummary ??
         "",
     );
     // intentional: sync only when phase identity changes, not on value update.
@@ -513,7 +517,7 @@ export function DetailsTab({
     if (!bodyReloadToken || !activePhase || !activePhaseId) return;
     if (pendingPhaseSummariesRef.current.has(activePhaseId)) return;
     adoptPhaseVersion(activePhaseId, activePhase.version ?? 0);
-    setPhaseSummaryLocal(activePhaseEditState?.summary ?? "");
+    setPhaseSummaryLocal(activePhaseSummary ?? "");
     // intentional: only when the body was re-read
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bodyReloadToken]);
@@ -776,9 +780,11 @@ export function DetailsTab({
         pendingPhaseContentsRef.current.delete(phaseSessionId);
         if (latest && activePhaseId === phaseSessionId) {
           setPhaseSummaryLocal(
-            editState?.targetPhase?.id === phaseSessionId
-              ? (editState.summary ?? "")
-              : (latest.summaryOverride ?? ""),
+            summaryPlainOrNull(
+              editState?.targetPhase?.id === phaseSessionId
+                ? editState.summary
+                : latest.summaryOverride,
+            ) ?? "",
           );
           setPhaseContentReloadToken((token) => token + 1);
         }
@@ -834,9 +840,11 @@ export function DetailsTab({
     if (shownPhaseIdRef.current === phaseSessionId) {
       if (!pendingPhaseSummariesRef.current.has(phaseSessionId)) {
         setPhaseSummaryLocal(
-          editState?.targetPhase?.id === phaseSessionId
-            ? (editState.summary ?? "")
-            : (latest?.summaryOverride ?? ""),
+          summaryPlainOrNull(
+            editState?.targetPhase?.id === phaseSessionId
+              ? editState.summary
+              : (latest?.summaryOverride ?? null),
+          ) ?? "",
         );
       }
       if (
@@ -915,6 +923,11 @@ export function DetailsTab({
       : null;
   const hasPreviewSummary =
     previewSummary != null && previewSummary !== baseSummary;
+  const showSummarySuggestion =
+    summary === "" &&
+    !emptyContent &&
+    !isActivePhaseSummaryMode &&
+    !isPreviewMode;
 
   // Contentエディタのkeyとinitial content
   // - activePhaseContentMode: フェーズのcontentOverrideで初期化、フェーズ変更時に再マウント
@@ -1112,50 +1125,44 @@ export function DetailsTab({
           />
         )}
         {/* S5: hint when summary is empty but content exists */}
-        {summary === "" &&
-          !emptyContent &&
-          !isActivePhaseSummaryMode &&
-          !isPreviewMode && (
-            <p className="mt-1 text-[11px] text-muted-foreground">
-              {t("codex.detail.summaryHint")}
-            </p>
-          )}
+        {showSummarySuggestion && (
+          <p className="mt-1 text-[11px] text-muted-foreground">
+            {t("codex.detail.summaryHint")}
+          </p>
+        )}
         {/* M4: AI auto-generate button */}
-        {summary === "" &&
-          !emptyContent &&
-          !isActivePhaseSummaryMode &&
-          !isPreviewMode && (
-            <button
-              type="button"
-              data-testid="codex-generate-summary"
-              disabled={isGenerating}
-              onClick={async () => {
-                // On-demand AI generation of persisted text → bodyWrite gate
-                // (same generateSynopsisFromContent primitive as scene synopsis).
-                if (blockIfPolicyOff("bodyWrite")) return;
-                if (blockIfUnlicensed()) return;
-                setIsGenerating(true);
-                try {
-                  const plainText = extractPlainText(entry.content ?? "{}");
-                  const generated = await generateSynopsisFromContent(
-                    entry.name,
-                    plainText,
-                  );
-                  onSummaryChange(generated);
-                } catch {
-                  toast.error(t("codex.detail.aiSummaryFailed"));
-                } finally {
-                  setIsGenerating(false);
-                }
-              }}
-              className="mt-1 flex items-center gap-1 rounded px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent disabled:opacity-50"
-            >
-              <Wand2 className="h-3 w-3" />
-              {isGenerating
-                ? t("codex.detail.generating")
-                : t("codex.detail.generateAiSummary")}
-            </button>
-          )}
+        {showSummarySuggestion && (
+          <button
+            type="button"
+            data-testid="codex-generate-summary"
+            disabled={isGenerating}
+            onClick={async () => {
+              // On-demand AI generation of persisted text → bodyWrite gate
+              // (same generateSynopsisFromContent primitive as scene synopsis).
+              if (blockIfPolicyOff("bodyWrite")) return;
+              if (blockIfUnlicensed()) return;
+              setIsGenerating(true);
+              try {
+                const plainText = extractPlainText(entry.content ?? "{}");
+                const generated = await generateSynopsisFromContent(
+                  entry.name,
+                  plainText,
+                );
+                onSummaryChange(generated);
+              } catch {
+                toast.error(t("codex.detail.aiSummaryFailed"));
+              } finally {
+                setIsGenerating(false);
+              }
+            }}
+            className="mt-1 flex items-center gap-1 rounded px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent disabled:opacity-50"
+          >
+            <Wand2 className="h-3 w-3" />
+            {isGenerating
+              ? t("codex.detail.generating")
+              : t("codex.detail.generateAiSummary")}
+          </button>
+        )}
       </div>
 
       {/* Content (TipTap) */}

@@ -5,6 +5,7 @@
  */
 import { useCallback, useEffect, useRef } from "react";
 import i18next from "i18next";
+import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import { toast } from "sonner";
 import {
   holdDetachedDraft,
@@ -35,10 +36,17 @@ export interface PhaseDraft {
 
 const FIELDS: readonly PhaseDraftField[] = ["summary", "content"];
 
-const COLUMN = {
-  summary: "summaryOverride",
-  content: "contentOverride",
-} as const;
+interface PhaseDraftRow {
+  summaryOverride?: string | null;
+  contentOverride?: string | null;
+  version?: number | null;
+}
+
+function phaseDraftValue(field: PhaseDraftField, phase?: PhaseDraftRow | null) {
+  return field === "summary"
+    ? summaryPlainOrNull(phase?.summaryOverride ?? null)
+    : (phase?.contentOverride ?? null);
+}
 
 /**
  * 打ち始めた時の土台。行が欄の持つ版より新しい（欄の裏で変わった）時は行の値を
@@ -46,15 +54,11 @@ const COLUMN = {
  */
 export function phaseDraftBase(
   field: PhaseDraftField,
-  phase: {
-    summaryOverride?: string | null;
-    contentOverride?: string | null;
-    version?: number | null;
-  },
+  phase: PhaseDraftRow,
   loadedVersion: number | undefined,
 ): string | null | undefined {
   if (loadedVersion !== (phase.version ?? 0)) return undefined;
-  return phase[COLUMN[field]] ?? null;
+  return phaseDraftValue(field, phase);
 }
 
 /** 版を取り直した下書きは、欄の値で比べる。 */
@@ -66,7 +70,7 @@ export async function assertPhaseStillBased(
 ): Promise<void> {
   if (!draft.verify) return;
   const latest = await getPhase(phaseId);
-  const stored = latest?.[COLUMN[field]] ?? null;
+  const stored = phaseDraftValue(field, latest);
   if (latest && (stored === draft.base || stored === draft.value)) return;
   const message = `phase changed since the draft: ${phaseId}`;
   if (view.retired) {
