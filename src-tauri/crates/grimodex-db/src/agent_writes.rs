@@ -11786,6 +11786,92 @@ pub(crate) mod tests {
         crate::test_support::current_schema_memory().expect("current schema fixture")
     }
 
+    #[test]
+    fn mcp_codex_request_hash_legacy_summary() {
+        let empty = json!({"type": "doc", "content": []}).to_string();
+        let body = json!({"type": "doc", "content": [{
+            "type": "paragraph", "content": [{"type": "text", "text": "B🙂"}],
+        }]})
+        .to_string();
+        let tags = ["z".to_owned(), " a ".to_owned(), "z".to_owned()];
+        // SHA-256 of the pre-B1b-2 normalized [domain, payload] JSON (tags, when supplied,
+        // are part of the payload tuple). These pins keep the old shape independent of both writers.
+        for (summary, content, has_body, create_hash, update_hash) in [
+            (
+                Some("𠮷二"),
+                None,
+                false,
+                "76b9ee8dcbf7018392eff09e7f19f59203e83abf015b7e1e2548adc69a8a6fda",
+                "2b6c08faa2ebc36f04733a5ff381e295cf23ad036d45ac6e532b7dabb68df7e9",
+            ),
+            (
+                Some("𠮷二"),
+                Some(body.as_str()),
+                true,
+                "0980109a65aab94a537cea15dab2bf1285bfba7bb236629f7dc027b3436608a6",
+                "1ee43b789a1f95983a7ee32725c4dec405bc477776a1ed8c4c3050ec14f0d546",
+            ),
+            (
+                Some(""),
+                Some(empty.as_str()),
+                false,
+                "be46a8fea78de5fbf84962eed92c983ed52940a291dc860c0ebe124c048bc582",
+                "fe6f18771aaf42029a3fe71c2a4cba4e012f3e59de15b7d1948ab382df4092b7",
+            ),
+            (
+                None,
+                None,
+                false,
+                "be46a8fea78de5fbf84962eed92c983ed52940a291dc860c0ebe124c048bc582",
+                "745b551320b3e477df1e24e46ab76dd6817f2bd21ba92df967a269b662b64000",
+            ),
+        ] {
+            let span = |model: &str| {
+                json!({
+                    "fromPos": 0, "toPos": 3, "source": "ai", "model": model,
+                    "timestamp": null, "chatMsgId": null, "traceId": null,
+                })
+            };
+            let mut spans: Vec<Value> = has_body
+                .then(|| span("__lane_content__"))
+                .into_iter()
+                .collect();
+            let mut lanes: Vec<&str> = has_body.then_some("content").into_iter().collect();
+            for legacy in [true, false] {
+                if legacy && summary.is_some_and(|s| !s.is_empty()) {
+                    spans.insert(0, span("__lane_summary__"));
+                    lanes.insert(0, "summary");
+                }
+                let create: AgentCodexCreatePayload = serde_json::from_value(json!({
+                    "requestId": "create", "projectId": "p1", "sessionId": "sess", "surface": "mcp",
+                    "typeSlug": "character", "name": "A", "summary": summary.unwrap_or_default(),
+                    "content": content.unwrap_or(&empty), "authorshipSpans": spans,
+                }))
+                .unwrap();
+                let update: AgentCodexUpdatePayload = serde_json::from_value(json!({
+                    "projectId": "p1", "sessionId": "sess", "surface": "mcp", "entryId": "entry",
+                    "baseVersion": 1, "summary": summary, "content": content,
+                    "authorshipSpans": (!spans.is_empty()).then_some(&spans), "authorshipSpanLanes": lanes,
+                })).unwrap();
+                let tags = has_body.then_some(tags.as_slice());
+                assert_eq!(
+                    codex_create_request_hash(&create, tags).unwrap(),
+                    create_hash,
+                    "summary={summary:?}, has_body={has_body}, legacy={legacy}"
+                );
+                assert_eq!(
+                    codex_update_request_hash(&update, tags).unwrap(),
+                    update_hash,
+                    "summary={summary:?}, has_body={has_body}, legacy={legacy}"
+                );
+                if legacy && summary.is_some_and(|s| !s.is_empty()) {
+                    spans.remove(0);
+                    lanes.remove(0);
+                }
+            }
+        }
+    }
+
     fn renderer_authority_fields(route: &str, caller: &str) -> (String, String, Vec<String>) {
         (
             route.to_string(),

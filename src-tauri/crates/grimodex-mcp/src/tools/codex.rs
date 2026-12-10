@@ -501,6 +501,7 @@ mod tests {
     use crate::db::tests::make_simple_db;
     use crate::server::GrimodexServer;
     use crate::tools::{assert_body_authorship, write_result_body};
+    use serde_json::{json, Value};
 
     const FULL_POLICY: &str = r#"{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}"#;
 
@@ -759,11 +760,7 @@ mod tests {
         assert_eq!(updated, (2, "Updated name".to_string()));
     }
 
-    #[tokio::test]
-    async fn codex_span_journal_mcp_update_round_trips_through_native_history() {
-        use grimodex_db::agent_writes::{agent_undo_journal_impl, AgentUndoJournalPayload};
-        use serde_json::json;
-
+    fn make_migrated_server() -> GrimodexServer {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
         let server = GrimodexServer::new(
@@ -784,6 +781,100 @@ mod tests {
                 [FULL_POLICY],
             )
             .unwrap();
+        server
+    }
+
+    const CODEX_BODY_SPAN_QUERY: &str =
+        "SELECT from_pos, to_pos, source, model, timestamp, chat_msg_id, trace_id
+           FROM authorship_spans WHERE codex_entry_id = ?1 AND model = '__lane_content__'";
+
+    fn assert_summary_ai_mark(raw: &str, plain: &str) {
+        use grimodex_core::summary_document::summary_plain;
+
+        assert_eq!(summary_plain(raw), plain);
+        let doc: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(doc["type"], "doc");
+        let paragraphs = doc["content"].as_array().unwrap();
+        assert_eq!(paragraphs.len(), plain.split('\n').count());
+        for (paragraph, line) in paragraphs.iter().zip(plain.split('\n')) {
+            assert_eq!(paragraph["type"], "paragraph");
+            let text = &paragraph["content"][0];
+            assert_eq!(text["text"], line);
+            let timestamp = text["marks"][0]["attrs"]["timestamp"].as_str().unwrap();
+            chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
+            assert_eq!(
+                text["marks"],
+                json!([{"type": "authorship", "attrs": {
+                    "source": "ai", "model": null, "timestamp": timestamp,
+                    "chatMessageId": null, "traceId": null, "toolName": null, "toolVersion": null,
+                    "manualOverride": false, "originalLength": null,
+                }}])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_codex_authorship_create_stores_summary_only_in_document() {
+        let server = make_migrated_server();
+        for (request_id, summary, plain, content, has_body) in [
+            ("omitted", None, "", None, false),
+            ("empty", Some(" \0 "), "", Some(" \n\n "), false),
+            ("summary", Some("  𠮷\0\n短文  "), "𠮷\n短文", None, false),
+            ("body", None, "", Some("A🙂"), true),
+            ("both", Some("概要"), "概要", Some("A🙂"), true),
+        ] {
+            let result = create_codex_entry(
+                &server,
+                CreateCodexEntryParams {
+                    request_id: request_id.to_owned(),
+                    type_slug: "character".to_owned(),
+                    name: request_id.to_owned(),
+                    aliases: None,
+                    summary: summary.map(str::to_owned),
+                    content: content.map(str::to_owned),
+                    tags: None,
+                },
+            )
+            .await
+            .unwrap();
+            let result = write_result_body(result);
+            let id = result["id"].as_str().unwrap();
+            let conn = server.conn.lock().unwrap();
+            let (raw, body, span_count): (String, String, i64) = conn
+                .query_row(
+                    "SELECT summary, content,
+                            (SELECT COUNT(*) FROM authorship_spans WHERE codex_entry_id = ?1)
+                       FROM codex_entries WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            if plain.is_empty() {
+                assert_eq!(raw, "", "{request_id}");
+            } else {
+                assert_summary_ai_mark(&raw, plain);
+            }
+            if has_body {
+                assert_body_authorship(&conn, CODEX_BODY_SPAN_QUERY, id, &body, &["A🙂"], 3);
+            } else {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&body).unwrap(),
+                    json!({"type": "doc", "content": []})
+                );
+            }
+            assert_eq!(
+                span_count,
+                i64::from(has_body),
+                "{request_id}: only body rows"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_span_journal_mcp_update_round_trips_through_native_history() {
+        use grimodex_db::agent_writes::{agent_undo_journal_impl, AgentUndoJournalPayload};
+
+        let server = make_migrated_server();
         let created = create_codex_entry(
             &server,
             CreateCodexEntryParams {
@@ -813,23 +904,22 @@ mod tests {
             json!({"id": entry, "version": 1,
                 "message": format!("Codex entry 'Alice' created with id {entry}")})
         );
-        let body = || -> String {
+        let raw_values = || -> (String, String) {
             server
                 .conn
                 .lock()
                 .unwrap()
                 .query_row(
-                    "SELECT content FROM codex_entries WHERE id = ?1",
+                    "SELECT summary, content FROM codex_entries WHERE id = ?1",
                     [&entry],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .unwrap()
         };
         let assert_mark = |content: &str, paragraphs: &[&str], expected_len| {
             assert_body_authorship(
                 &server.conn.lock().unwrap(),
-                "SELECT from_pos, to_pos, source, model, timestamp, chat_msg_id, trace_id
-                   FROM authorship_spans WHERE codex_entry_id = ?1 AND model = '__lane_content__'",
+                CODEX_BODY_SPAN_QUERY,
                 &entry,
                 content,
                 paragraphs,
@@ -860,16 +950,51 @@ mod tests {
             rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
         };
 
+        let created_values = raw_values();
+        assert_summary_ai_mark(&created_values.0, "前");
+        assert_mark(&created_values.1, &["前の本文"], 4);
+
+        // Seed an old plain summary and its legacy AI row independently of the new tool.
+        {
+            let conn = server.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE codex_entries SET summary = '前' WHERE id = ?1",
+                [&entry],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND model = '__lane_summary__'",
+                [&entry],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO authorship_spans
+                    (id, codex_entry_id, from_pos, to_pos, source, model, timestamp)
+                 VALUES ('legacy-summary', ?1, 0, 1, 'ai', '__lane_summary__', '2026-01-01T00:00:00Z')",
+                [&entry],
+            ).unwrap();
+        }
         let before = spans();
-        let before_body = body();
+        let before_values = raw_values();
         assert_eq!(before.len(), 2);
-        assert_mark(&before_body, &["前の本文"], 4);
+        update_codex_entry(
+            &server,
+            serde_json::from_value(json!({
+                "request_id": "mcp-span-same", "entry_id": entry, "base_version": 1,
+                "summary": " 前 ",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(raw_values(), before_values);
+        assert_eq!(spans(), before);
+
         let updated = update_codex_entry(
             &server,
             UpdateCodexEntryParams {
                 request_id: "mcp-span-update".to_string(),
                 entry_id: entry.clone(),
-                base_version: 1,
+                base_version: 2,
                 name: None,
                 aliases: None,
                 summary: Some("𠮷後".to_string()),
@@ -881,31 +1006,25 @@ mod tests {
         .unwrap();
         assert_eq!(
             write_result_body(updated),
-            json!({"id": entry, "version": 2, "message": "Codex entry updated successfully"})
+            json!({"id": entry, "version": 3, "message": "Codex entry updated successfully"})
         );
         let after = spans();
-        let after_body = body();
-        assert_mark(&after_body, &["# 𠮷\n- 🙂", "```\nx\n```"], 18);
+        let after_values = raw_values();
+        assert_summary_ai_mark(&after_values.0, "𠮷後");
+        assert_mark(&after_values.1, &["# 𠮷\n- 🙂", "```\nx\n```"], 18);
         assert_eq!(
             after,
-            vec![
-                json!([0, 3, "ai", "__lane_summary__", null, null]),
-                json!([0, 18, "ai", "__lane_content__", null, null]),
-            ]
+            vec![json!([0, 18, "ai", "__lane_content__", null, null])]
         );
-        let journal: String = server.conn.lock().unwrap().query_row(
-            "SELECT id FROM undo_journal WHERE entity_id = ?1 AND op_kind = 'update' AND surface = 'mcp'",
-            [&entry],
-            |row| row.get(0),
-        ).unwrap();
-        for (direction, expected, expected_body) in
-            [("undo", before, before_body), ("redo", after, after_body)]
-        {
+        for (direction, expected, expected_values) in [
+            ("undo", before, before_values),
+            ("redo", after, after_values.clone()),
+        ] {
             let payload: AgentUndoJournalPayload = serde_json::from_value(json!({
                 "requestId": format!("mcp-span-{direction}"),
                 "projectId": "p1",
                 "sessionId": "native-history",
-                "journalId": journal,
+                "journalId": "mcp-span-update",
                 "direction": direction,
                 "authorityRoute": "history-replay",
                 "origin": direction,
@@ -916,7 +1035,7 @@ mod tests {
             .unwrap();
             agent_undo_journal_impl(&server.conn, payload).unwrap();
             assert_eq!(spans(), expected, "{direction}");
-            assert_eq!(body(), expected_body, "{direction}");
+            assert_eq!(raw_values(), expected_values, "{direction}");
         }
 
         update_codex_entry(
@@ -924,7 +1043,7 @@ mod tests {
             UpdateCodexEntryParams {
                 request_id: "mcp-span-clear".to_string(),
                 entry_id: entry.clone(),
-                base_version: 4,
+                base_version: 5,
                 name: None,
                 aliases: None,
                 summary: None,
@@ -934,14 +1053,155 @@ mod tests {
         )
         .await
         .unwrap();
+        let (summary, body) = raw_values();
+        assert_eq!(summary, after_values.0);
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&body()).unwrap(),
+            serde_json::from_str::<Value>(&body).unwrap(),
             json!({"type": "doc", "content": []})
         );
+        assert!(spans().is_empty());
+
+        update_codex_entry(
+            &server,
+            serde_json::from_value(json!({
+                "request_id": "mcp-summary-clear", "entry_id": entry, "base_version": 6,
+                "summary": " \t ",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(raw_values(), (String::new(), body));
+        assert!(spans().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mcp_codex_authorship_replays_legacy_create_and_update() {
+        use grimodex_db::agent_writes::{
+            agent_codex_create_with_tags_impl, agent_codex_update_with_request_impl,
+        };
+
+        let server = make_migrated_server();
+        let old_span = |model: &str| {
+            json!({
+                "fromPos": 0, "toPos": 3, "source": "ai", "model": model,
+                "timestamp": null, "chatMsgId": null, "traceId": null,
+            })
+        };
+        let old_spans = [old_span("__lane_summary__"), old_span("__lane_content__")];
+        let old_tags = ["b".to_owned(), "a".to_owned()];
+        let old_create = agent_codex_create_with_tags_impl(
+            &server.conn,
+            serde_json::from_value(json!({
+                "requestId": "old-create", "projectId": "p1", "sessionId": "old-session",
+                "surface": "mcp", "typeSlug": "character", "name": "A", "summary": "𠮷前",
+                "content": sanitize::markdown_to_prosemirror("A🙂"), "authorshipSpans": old_spans,
+            }))
+            .unwrap(),
+            Some(&old_tags),
+        )
+        .unwrap();
+        let id = old_create["entityId"].as_str().unwrap();
+        let old_update = agent_codex_update_with_request_impl(
+            &server.conn,
+            serde_json::from_value(json!({
+                "projectId": "p1", "sessionId": "old-session", "surface": "mcp",
+                "entryId": id, "baseVersion": 1, "summary": "𠮷後",
+                "content": sanitize::markdown_to_prosemirror("B🙂"),
+                "authorshipSpans": old_spans, "authorshipSpanLanes": ["summary", "content"],
+            }))
+            .unwrap(),
+            Some("old-update"),
+            Some(&old_tags),
+        )
+        .unwrap();
+        assert_eq!(old_create["version"], 1);
+        assert_eq!(old_update["version"], 2);
+        let counts_and_version = || -> (i64, i64, i64, i64, i64) {
+            server
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM change_events),
+                        (SELECT COUNT(*) FROM undo_journal),
+                        (SELECT COUNT(*) FROM narrative_change_events),
+                        (SELECT COUNT(*) FROM narrative_change_transactions),
+                        version FROM codex_entries WHERE id = ?1",
+                    [id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+        let before = counts_and_version();
+        assert_eq!(before.4, 2);
+
+        let create = json!({
+            "request_id": "old-create", "type_slug": "character", "name": "A",
+            "summary": " 𠮷\0前 ", "content": "A🙂", "tags": ["a", "b"],
+        });
+        let update = json!({
+            "request_id": "old-update", "entry_id": id, "base_version": 1,
+            "summary": " 𠮷\0後 ", "content": "B🙂", "tags": ["a", "b"],
+        });
+        let replay_create =
+            create_codex_entry(&server, serde_json::from_value(create.clone()).unwrap())
+                .await
+                .unwrap();
+        let replay_update =
+            update_codex_entry(&server, serde_json::from_value(update.clone()).unwrap())
+                .await
+                .unwrap();
         assert_eq!(
-            spans(),
-            vec![json!([0, 3, "ai", "__lane_summary__", null, null])]
+            write_result_body(replay_create),
+            json!({
+                "id": id, "version": old_create["version"],
+                "message": format!("Codex entry 'A' created with id {id}"),
+            })
         );
+        assert_eq!(
+            write_result_body(replay_update),
+            json!({
+                "id": id, "version": old_update["version"], "message": "Codex entry updated successfully",
+            })
+        );
+        assert_eq!(counts_and_version(), before);
+
+        for (field, replacement) in [
+            ("content", json!("C🙂")),
+            ("tags", json!(["c"])),
+            ("summary", json!("別")),
+        ] {
+            let mut conflict = create.clone();
+            conflict[field] = replacement.clone();
+            let err = create_codex_entry(&server, serde_json::from_value(conflict).unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                rmcp::model::ErrorCode::INTERNAL_ERROR,
+                "create: {field}"
+            );
+            let mut conflict = update.clone();
+            conflict[field] = replacement;
+            let err = update_codex_entry(&server, serde_json::from_value(conflict).unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                rmcp::model::ErrorCode::INTERNAL_ERROR,
+                "update: {field}"
+            );
+        }
+        assert_eq!(counts_and_version(), before);
     }
 
     #[tokio::test]
