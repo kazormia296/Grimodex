@@ -74,9 +74,8 @@ it("Codex の表示が同じでも出典の属性だけ変わったら競合に�
   );
 });
 
-it("Codex の同じ mark のキー順・空白の差は競合にしない", async () => {
-  const base = restoredSummary(markedSummary("mock/one"));
-  const serialized = JSON.stringify(
+function reorderedMarkedSummary() {
+  return JSON.stringify(
     {
       content: [
         {
@@ -100,11 +99,54 @@ it("Codex の同じ mark のキー順・空白の差は競合にしない", asyn
     null,
     2,
   );
-  vi.mocked(getCodexEntry).mockResolvedValue(storedRow(serialized));
+}
+
+it("Codex の同じ mark のキー順・空白の差は競合にしない", async () => {
+  const base = restoredSummary(markedSummary("mock/one"));
+  vi.mocked(getCodexEntry).mockResolvedValue(storedRow(reorderedMarkedSummary()));
 
   await expect(
     base.assertStillBased({ summary: "下書き" }),
   ).resolves.toBeUndefined();
+});
+
+it("保存先が土台から動いても、取り戻した出典付き文書と同等なら許す", async () => {
+  const base = restoredSummary("前の文");
+  vi.mocked(getCodexEntry).mockResolvedValue(storedRow(reorderedMarkedSummary()));
+
+  await expect(
+    base.assertStillBased({ summary: markedSummary("mock/one") }, "document"),
+  ).resolves.toBeUndefined();
+});
+
+it.each([
+  ["出典だけ違う", markedSummary("mock/another")],
+  [
+    "照合で落ちる属性がある",
+    markedSummary("mock/one").replace('"source"', '"unrecognized"'),
+  ],
+])("文書の表示が同じでも競合にする: %s", async (_label, live) => {
+  const base = restoredSummary("前の文");
+  vi.mocked(getCodexEntry).mockResolvedValue(storedRow(live));
+
+  await expect(
+    base.assertStillBased({ summary: markedSummary("mock/one") }, "document"),
+  ).rejects.toThrow("codex entry changed since the draft");
+});
+
+it("明示しない doc 形の下書きは JSON 文字列そのものと比べる", async () => {
+  const base = restoredSummary("前の文");
+  const summary = summaryDocFromPlain("元の文");
+  vi.mocked(getCodexEntry)
+    .mockResolvedValueOnce(storedRow(summary))
+    .mockResolvedValueOnce(storedRow(summaryDocFromPlain(summary)));
+
+  await expect(base.assertStillBased({ summary })).rejects.toThrow(
+    "codex entry changed since the draft",
+  );
+  await expect(base.assertStillBased({ summary })).resolves.toBeUndefined();
+  base.wrote({ summary });
+  expect(base.saved.summary).toBe(summary);
 });
 
 it.each([
@@ -195,6 +237,30 @@ it.each([
     await expect(base.assertStillBased({ summary: "次の文" })).rejects.toThrow(
       "codex entry changed since the draft",
     );
+  },
+);
+
+it.each([
+  ["書込み版あり", reorderedMarkedSummary()],
+  ["書込み版不明", null],
+])(
+  "Codex の文書保存後の控えは平文、照合の土台は確認できた保存値だけ: %s",
+  (_label, stored) => {
+    const base = restoredSummary("前の文");
+    const summary = markedSummary("mock/one");
+    base.wrote(
+      { summary, content: summary, notes: "{}" },
+      stored === null ? undefined : storedRow(stored),
+      "document",
+    );
+
+    expect.soft(base.saved).toEqual({
+      summary: "元の文",
+      content: summary,
+      notes: "",
+    });
+    expect(base.storedSummary).toBe(stored);
+    expect(base.restored.has("summary")).toBe(false);
   },
 );
 
