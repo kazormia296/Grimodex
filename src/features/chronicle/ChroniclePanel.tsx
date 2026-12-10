@@ -137,10 +137,9 @@ const ChronicleReapproveAllDialog = lazy(() =>
 type EventAggregateWriteResult = { version: number };
 type TitleVersion = Pick<EventRow, "title" | "version">;
 type OptimisticEventTitle = {
-  title: string;
-  base: TitleVersion;
-  lastRead: TitleVersion;
-  savedVersion?: number;
+  // 最新の保存応答から最後に受理した読みまで。楽観値を版と組にしない。
+  confirmed: TitleVersion[];
+  pending?: { title: string };
 };
 
 type ChronicleAbsoluteDateFields = Pick<
@@ -512,7 +511,22 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [setSelectedEventId, setSelectedPosition],
   );
 
+  const latestEventsRef = useRef<EventRow[]>([]);
   const handleProjectEventsLoaded = useCallback((rows: EventRow[]) => {
+    latestEventsRef.current = rows;
+    const writes = titleWritesRef.current;
+    if (writes.size) {
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      for (const [id, write] of writes) {
+        const row = byId.get(id);
+        const index = write.confirmed.findIndex(
+          ({ version, title }) =>
+            row?.version === version && row.title === title,
+        );
+        if (index < 0 || (index === 0 && !write.pending)) writes.delete(id);
+        else write.confirmed.splice(index + 1);
+      }
+    }
     const sceneIds = deriveSceneEventRows(useTreeStore.getState().nodes).map(
       (row) => row.id,
     );
@@ -534,32 +548,8 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [t],
   );
 
-  const latestEventsRef = useRef<EventRow[]>([]);
-  const reconcileEventTitles = useCallback((rows: EventRow[]) => {
-    const writes = titleWritesRef.current;
-    const retired = new Set(writes.keys());
-    const projectTitle = (row: EventRow) => {
-      const write = writes.get(row.id);
-      if (!write) return row;
-      const { savedVersion } = write;
-      if (savedVersion !== undefined && row.version >= savedVersion) return row;
-      const knownOld = [write.base, write.lastRead].some(
-        (old) => row.version === old.version && row.title === old.title,
-      );
-      if (!knownOld) return row;
-      retired.delete(row.id);
-      write.lastRead = row;
-      return { ...row, title: write.title };
-    };
-    const next = writes.size ? rows.map(projectTitle) : rows;
-    for (const id of retired) writes.delete(id);
-    // 保存の完了と同じ描画にまとまっても、巻き戻しは新しい一覧に適用する。
-    latestEventsRef.current = next;
-    return next;
-  }, []);
-
   const {
-    events,
+    events: readEvents,
     setEvents,
     sceneLinks,
     relations,
@@ -577,9 +567,20 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     revisionCounter,
     onScopeChanged: resetProjectTransientState,
     onScopeLoaded: handleProjectLoaded,
-    reconcileEvents: reconcileEventTitles,
     onEventsLoaded: handleProjectEventsLoaded,
   });
+  // 一覧だけが未確定の題を表示する。読みの行と詳細欄の照合値には混ぜない。
+  const events = useMemo(
+    () =>
+      titleWrites.size
+        ? readEvents.map((row) => {
+            const write = titleWrites.get(row.id);
+            const title = write?.pending?.title ?? write?.confirmed[0].title;
+            return title === undefined ? row : { ...row, title };
+          })
+        : readEvents,
+    [readEvents, titleWrites],
+  );
   const chronicleSnapshotOwned =
     scopeKey !== null && snapshotScopeKey === scopeKey;
   const chronicleInteractive =
@@ -595,7 +596,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     `${revisionCounter}:${reloadKey}:${approvalsRevision}`,
   );
 
-  latestEventsRef.current = events;
+  latestEventsRef.current = readEvents;
   for (const event of events) {
     if (!chronicleSnapshotOwned || event.projectId !== projectId) continue;
     eventVersionsRef.current.set(
@@ -634,26 +635,28 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         titleProjectionMountedRef.current &&
         titleWritesRef.current === titleWrites &&
         (!workspaceAtStart || isCurrentWorkspaceIdentity(workspaceAtStart));
-      let titleWrite: OptimisticEventTitle | undefined;
-      if (title !== undefined && ownsTitleScope()) {
-        const previous = titleWrites.get(id);
-        const lastRead = previous?.lastRead ?? before;
-        // 続けて保存しても、楽観表示の題と読みの版を証拠として組み合わせない。
-        const base =
-          previous?.savedVersion === undefined
-            ? (previous?.base ?? lastRead)
-            : { title: previous.title, version: previous.savedVersion };
-        titleWrite = { title, base, lastRead };
-        titleWrites.set(id, titleWrite);
+      const pending = title === undefined ? undefined : { title };
+      const write: OptimisticEventTitle = titleWrites.get(id) ?? {
+        confirmed: [before],
+      };
+      if (pending && ownsTitleScope()) {
+        write.pending = pending;
+        titleWrites.set(id, write);
       }
-      const ownsTitleWrite = () =>
-        titleWrite !== undefined &&
-        ownsTitleScope() &&
-        titleWrites.get(id) === titleWrite;
-      if (title === undefined || titleWrite) {
+      const finishTitle = (result?: EventAggregateWriteResult | void) => {
+        if (!pending) return true;
+        if (!ownsTitleScope() || titleWrites.get(id) !== write) return false;
+        if (result)
+          write.confirmed.unshift({ ...pending, version: result.version });
+        if (write.pending === pending) delete write.pending;
+        if (!write.pending && write.confirmed.length === 1)
+          titleWrites.delete(id);
+        return true;
+      };
+      if (!pending || ownsTitleScope()) {
         mutateEvents((current) =>
           current.map((event) =>
-            event.id === id ? { ...event, ...patch } : event,
+            event.id === id ? { ...event, ...otherPatch } : event,
           ),
         );
       }
@@ -670,8 +673,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             },
           },
         );
-        if (result && (title === undefined || ownsTitleWrite())) {
-          if (titleWrite) titleWrite.savedVersion = result.version;
+        if (finishTitle(result) && result) {
           mutateEvents((current) =>
             current.map((event) =>
               event.id === id
@@ -682,20 +684,15 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
                 : event,
             ),
           );
-        } else if (ownsTitleWrite()) titleWrites.delete(id);
+        }
         return result;
       } catch (error) {
-        const ownsTitle = ownsTitleWrite();
-        if (ownsTitle) titleWrites.delete(id);
-        const rollback = title === undefined || ownsTitle ? patch : otherPatch;
-        if (
-          (title === undefined || ownsTitleScope()) &&
-          Object.keys(rollback).length
-        ) {
+        finishTitle();
+        if (!pending || ownsTitleScope()) {
           mutateEvents((current) =>
             current.map((event) =>
               event.id === id
-                ? rollbackOptimisticEventPatch(event, before, rollback)
+                ? rollbackOptimisticEventPatch(event, before, otherPatch)
                 : event,
             ),
           );
@@ -1193,6 +1190,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     selectedSnapshotRef.current?.id === selectedEventId
       ? selectedSnapshotRef.current
       : null);
+  const selectedWrite = selected && titleWrites.get(selected.id);
   const selectedIsScene = selected != null && isSceneEventId(selected.id);
 
   // 複数選択集合（存在する出来事のみ＝削除済み id を除く）。ハイライト/一括操作に使う。
@@ -2548,7 +2546,14 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           selected &&
           multiCount <= 1 && (
             <ChronicleInspector
-              event={selected}
+              event={
+                selectedWrite
+                  ? {
+                      ...selected,
+                      title: selectedWrite.confirmed[0].title,
+                    }
+                  : selected
+              }
               width={inspectorWidth}
               onWidthChange={setInspectorWidth}
               laneOptions={laneOptions}

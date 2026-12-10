@@ -14,7 +14,7 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { IpcInvokeError } from "@/lib/tauri";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -406,6 +406,107 @@ describe("出来事の詳細欄の外部編集の衝突", () => {
       expect(conflict()).not.toBeInTheDocument();
     },
   );
+
+  it("題の再読込競合: 旧版を受けて詳細を閉じた後の失敗は明示 flush で再保存する", async () => {
+    const { row, update, title } = await open();
+    const release = holdUpdate(update, "Disk full");
+    fireEvent.change(title, { target: { value: "B" } });
+    await advance(500);
+    await refresh();
+    expect(listedTitle()).toHaveTextContent(/^B$/);
+    act(() => useChronicleStore.getState().setSelectedEventId(null));
+    expect(title).not.toBeInTheDocument();
+    await release();
+    const dirty = () =>
+      useEditorSessionStore
+        .getState()
+        .isDocumentDirty({ kind: "chronicle-event", id: row.id });
+    expect(dirty()).toBe(true);
+    expect(update).toHaveBeenCalledTimes(1);
+    await act(async () => flushAllAutoSaves());
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(row).toMatchObject({ title: "B", version: 2 });
+    expect(dirty()).toBe(false);
+  });
+
+  it.each(["成功", "失敗"])(
+    "題の再読込競合: 詳細だけ開き直し、先行保存が%sしても後続の題を所有する",
+    async (outcome) => {
+      const { row, update, title } = await open();
+      const original = row.title;
+      const releaseB = holdUpdate(
+        update,
+        outcome === "失敗" ? "Disk full" : undefined,
+      );
+      const releaseC = holdUpdate(
+        update,
+        outcome === "失敗" ? "Disk full" : undefined,
+      );
+      fireEvent.change(title, { target: { value: "B" } });
+      await advance(500);
+      act(() => useChronicleStore.getState().setSelectedEventId(null));
+      act(() => useChronicleStore.getState().setSelectedEventId(row.id));
+      const reopened = screen.getByPlaceholderText(title.placeholder);
+      fireEvent.change(reopened, { target: { value: "C" } });
+      await advance(500);
+      expect(listedTitle()).toHaveTextContent(/^C$/);
+      expect(update).toHaveBeenCalledTimes(1);
+      await refresh();
+      await releaseB();
+      expect(update).toHaveBeenCalledTimes(2);
+      await refresh();
+      expect(listedTitle()).toHaveTextContent(/^C$/);
+      expect(reopened).toHaveValue("C");
+      await releaseC();
+      const expected = outcome === "成功" ? "C" : original;
+      expect(row.title).toBe(expected);
+      expect(listedTitle()).toHaveTextContent(expected);
+      expect(reopened).toHaveValue("C");
+      expect(conflict()).not.toBeInTheDocument();
+    },
+  );
+
+  it("題の再読込競合: 後続保存の成功後に先行成功の版を初めて読んでも戻さない", async () => {
+    const { row, holdList, update, title } = await open();
+    const releaseB = holdUpdate(update);
+    const releaseC = holdUpdate(update);
+    fireEvent.change(title, { target: { value: "B" } });
+    await advance(500);
+    const readA = holdList();
+    await releaseB();
+    await readA();
+    fireEvent.change(title, { target: { value: "C" } });
+    await advance(500);
+    const readB = holdList();
+    await releaseC();
+    expect(row).toMatchObject({ title: "C", version: 3 });
+    await readB();
+    expect(listedTitle()).toHaveTextContent(/^C$/);
+    expect(title).toHaveValue("C");
+  });
+
+  it("題の再読込競合: 後続保存の失敗後も先行成功の版より古い読みだけを覆う", async () => {
+    const { row, holdList, update, title } = await open();
+    const original = row.title;
+    const releaseB = holdUpdate(update);
+    fireEvent.change(title, { target: { value: "B" } });
+    await advance(500);
+    const releaseOldRead = holdList();
+    await releaseB();
+    expect(row).toMatchObject({ title: "B", version: 2 });
+    update.mockResolvedValueOnce(failure("Disk full"));
+    fireEvent.change(title, { target: { value: "C" } });
+    await advance(500);
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(listedTitle()).toHaveTextContent(/^B$/);
+    await releaseOldRead();
+    expect(listedTitle()).toHaveTextContent(/^B$/);
+    row.title = original;
+    row.version = 3;
+    await refresh();
+    expect(listedTitle()).toHaveTextContent(original);
+    expect(title).toHaveValue("C");
+  });
 
   it("題の再読込競合: 成功後に外で旧題に変更された新しい版はそのまま通す", async () => {
     const { row, holdList, update, title } = await open();

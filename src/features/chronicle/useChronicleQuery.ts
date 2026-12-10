@@ -66,8 +66,6 @@ export interface ChronicleQueryOptions {
   onScopeChanged?: (scope: ChronicleScope | null) => void;
   /** Called after the first complete snapshot for an exact scope. */
   onScopeLoaded?: (eventCount: number) => void;
-  /** Project local event edits into an accepted read before publishing it. */
-  reconcileEvents?: (events: EventRow[]) => EventRow[];
   /** Lets the owner sanitize selection after a complete atomic snapshot. */
   onEventsLoaded?: (events: EventRow[]) => void;
 }
@@ -139,7 +137,6 @@ export function useChronicleQuery({
   revisionCounter,
   onScopeChanged,
   onScopeLoaded,
-  reconcileEvents,
   onEventsLoaded,
 }: ChronicleQueryOptions): ChronicleQueryResult {
   const [machine, setMachine] =
@@ -168,7 +165,6 @@ export function useChronicleQuery({
   const callbacksRef = useRef({
     onScopeChanged,
     onScopeLoaded,
-    reconcileEvents,
     onEventsLoaded,
   });
 
@@ -181,7 +177,6 @@ export function useChronicleQuery({
   callbacksRef.current = {
     onScopeChanged,
     onScopeLoaded,
-    reconcileEvents,
     onEventsLoaded,
   };
 
@@ -260,12 +255,10 @@ export function useChronicleQuery({
           return;
         }
 
-        const nextEvents =
-          callbacksRef.current.reconcileEvents?.(events) ?? events;
         const snapshot: ChronicleSnapshot = {
           scopeKey,
           requestGeneration,
-          data: { events: nextEvents, sceneLinks, relations, participants },
+          data: { events, sceneLinks, relations, participants },
         };
         lastGoodRef.current = snapshot;
         setMachine({
