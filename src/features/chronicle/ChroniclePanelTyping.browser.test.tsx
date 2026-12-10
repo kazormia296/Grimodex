@@ -10,9 +10,11 @@ import { cdp, userEvent } from "vitest/browser";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { events } from "@/db/schema";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { claimCenterBody } from "@/features/editor/centerBodyClaims";
 import { encodeDocumentKey } from "@/features/editor/document/documentKey";
 import { _resetDocumentSaveCoordinatorForTests } from "@/features/editor/document/documentSaveCoordinator";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { registerStandaloneKeepMine } from "@/features/editor/standaloneKeepMine";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -621,6 +623,92 @@ describe("保持中の詳細欄の切替", () => {
     },
     20_000,
   );
+
+  it.each(["応答まで残る", "応答前に読まずに下りる"])(
+    "出来事の保持中の中央登録が%s場合、旧い押下で解決しない",
+    async (order) => {
+      const w = await startKeep();
+      const band = w.conflict();
+      const key = { kind: "chronicle-event", id: w.row.id } as const;
+      const isDirty = () =>
+        useEditorSessionStore.getState().isDocumentDirty(key);
+      const baseVersion = w.row.version;
+      const delegate = vi.fn(async () => {});
+      const unregister = registerStandaloneKeepMine(key, delegate);
+      let release: (() => void) | undefined;
+      try {
+        act(() => {
+          const claim = claimCenterBody(key.kind, key.id);
+          release = claim.release;
+          if (order === "応答前に読まずに下りる") claim.release();
+        });
+        await w.read.finish(99);
+        expect(w.writes).toEqual([]);
+        expect(delegate).not.toHaveBeenCalled();
+        expect(w.conflict()).toBe(band);
+        expect(w.view.getByTestId("external-edit-keep")).toBeEnabled();
+        expect(w.field()).toBe(w.dom);
+        expect(w.dom).toHaveTextContent(draft);
+        expect(isDirty()).toBe(true);
+        expect(w.row).toMatchObject({
+          version: baseVersion,
+          detail: doc(outside),
+        });
+        expect(w.toastError).not.toHaveBeenCalled();
+      } finally {
+        act(() => release?.());
+        unregister();
+      }
+
+      // 保持はもう一度版を読むので、その前に種別変更でパネルの版を確かめる。
+      const kind = within(
+        w.view.getByTestId("chronicle-inspector"),
+      ).getByRole<HTMLSelectElement>("combobox", {
+        name: i18n.t("chronicle.kindLabel"),
+      });
+      const nextKind = kind.options[1]!.value;
+      await act(() => userEvent.selectOptions(kind, nextKind));
+      expect(w.writes).toEqual([
+        expect.objectContaining({ baseVersion, kind: nextKind }),
+      ]);
+      expect(w.conflict()).toBe(band);
+
+      const retryVersion = w.row.version;
+      expect(retryVersion).toBe(baseVersion + 1);
+      await w.keep();
+      await waitFor(() => expect(w.conflict()).toBeNull());
+      expect(w.writes.slice(1)).toEqual([
+        expect.objectContaining({
+          baseVersion: retryVersion,
+          detail: w.row.detail,
+        }),
+      ]);
+      expect(docText(w.row.detail)).toBe(draft);
+      expect(isDirty()).toBe(false);
+      expect(w.toastError).not.toHaveBeenCalled();
+    },
+    20_000,
+  );
+
+  it("出来事の保持中の中央登録が別の出来事なら、保持を止めない", async () => {
+    const w = await startKeep();
+    const baseVersion = w.row.version;
+    let release: (() => void) | undefined;
+    try {
+      act(() => {
+        release = claimCenterBody("chronicle-event", w.peer.id).release;
+      });
+      await w.read.finish();
+      expect(w.saved).toEqual([draft]);
+      expect(w.writes).toEqual([
+        expect.objectContaining({ baseVersion, detail: w.row.detail }),
+      ]);
+      expect(w.conflict()).toBeNull();
+      expect(w.toastError).not.toHaveBeenCalled();
+    } finally {
+      act(() => release?.());
+    }
+  }, 20_000);
 
   it("同じ欄で読取りが失敗したら、通知し、下書きと帯を残して押し直せる", async () => {
     const w = await startKeep();

@@ -51,6 +51,7 @@ import {
   isCenterBodyClaimed,
   isCenterBodyTakenOver,
   registerDetailBodySave,
+  subscribeCenterBodyClaims,
 } from "@/features/editor/centerBodyClaims";
 import { watchOpenedTabs } from "@/features/editor/centerOpenSaveFailure";
 import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
@@ -376,11 +377,14 @@ export function ChronicleDetailField({
     },
   });
 
-  const keepOwnerRef = useRef<symbol | null>(null);
+  const keepOwnerRef = useRef<Set<() => void> | null>(null);
   useLayoutEffect(() => {
-    keepOwnerRef.current = Symbol();
+    const owner = new Set<() => void>();
+    keepOwnerRef.current = owner;
     return () => {
       keepOwnerRef.current = null;
+      for (const stop of owner) stop();
+      owner.clear();
     };
   }, [event.id, event.projectId]);
 
@@ -402,15 +406,40 @@ export function ChronicleDetailField({
         throw new AlreadyNotifiedSaveError("Chronicle detail owner changed");
       }
     };
+    let sawCenterClaim = false;
+    let stopWatching: (() => void) | undefined;
+    if (
+      owner &&
+      !bodyBlockedRef.current &&
+      !isCenterBodyClaimed("chronicle-event", event.id)
+    ) {
+      // 読まずに登録を下ろした場合も、この押下では解決しない。
+      stopWatching = subscribeCenterBodyClaims(() => {
+        if (isCenterBodyClaimed("chronicle-event", event.id)) {
+          sawCenterClaim = true;
+        }
+      });
+      owner.add(stopWatching);
+    }
     let latest: EventRow | null;
     try {
       latest = await getEvent(authority.projectId, event.id);
     } catch (error) {
       assertCurrentOwner();
       throw error;
+    } finally {
+      if (stopWatching) {
+        stopWatching();
+        owner?.delete(stopWatching);
+      }
     }
     assertCurrentOwner();
     if (!latest) throw new Error(`Event '${event.id}' no longer exists`);
+    if (sawCenterClaim) {
+      throw new AlreadyNotifiedSaveError(
+        "Chronicle center claimed the body while its detail was being kept",
+      );
+    }
     assertUntouchedSince(generation);
     // 確定せずに取り消した変換も、読取り待ちの間に入力したものとして扱う。
     if (compositionGenerationRef.current !== compositionGeneration) {
