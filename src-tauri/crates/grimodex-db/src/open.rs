@@ -1186,9 +1186,10 @@ fn open_workspace_sync_impl(
         tracing::warn!("non-blocking PRAGMA optimize on workspace open skipped: {error}");
     }
     if let Err(e) = trace.record_result(NativeWorkspaceOpenSpanName::FtsCheck, || {
-        database.rebuild_fts_if_stale()
+        database.rebuild_fts_if_stale()?;
+        database.flush_pending_codex_fts()
     }) {
-        tracing::warn!("rebuild_fts_if_stale on workspace open failed: {e}");
+        tracing::warn!("FTS refresh on workspace open failed: {e}");
     }
     let wal_preparation = trace.record_result(NativeWorkspaceOpenSpanName::WalPrepare, || {
         prepare_wal(&database).map_err(AppError::from)
@@ -2017,6 +2018,92 @@ mod tests {
         assert_eq!(second_json["workspace"]["workspaceId"], first_workspace_id);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_codex_fts_converges_before_publication_without_waiting_when_clean() {
+        use crate::codex_fts::{codex_fts_pending, rebuild_codex_fts};
+
+        let dir =
+            std::env::temp_dir().join(format!("grimodex-open-codex-{}", uuid::Uuid::new_v4()));
+        let ws_dir = dir.join("ws");
+        let ws_path = ws_dir.to_str().expect("workspace path");
+        let gs_path = GlobalSettingsPath {
+            path: dir.join("global-settings.json"),
+            write_lock: Mutex::new(()),
+        };
+        let ws_state = WorkspaceState {
+            inner: Mutex::new(None),
+            safe_mode: crate::recovery::SafeModeState::default(),
+            switching: WorkspaceLifecycleCompatibilityView::new(false),
+            open_lock: Mutex::new(Default::default()),
+        };
+        let open = || {
+            let mut trace = NativeWorkspaceOpenTrace::new(true);
+            let outcome =
+                open_workspace_sync_traced(&ws_state, &gs_path, ws_path, &mut trace, &mut |_| {})
+                    .expect("FTS convergence failure must not prevent open");
+            assert_eq!(serde_json::to_value(outcome).unwrap()["status"], "ready");
+            trace
+                .spans
+                .iter()
+                .find(|span| span.name == NativeWorkspaceOpenSpanName::FtsCheck)
+                .expect("FTS check span")
+                .status
+        };
+        open(); // Scaffold and migrate without a competing writer.
+        let writer = rusqlite::Connection::open(ws_dir.join("grimodex.db")).unwrap();
+        assert!(!codex_fts_pending(&writer).unwrap());
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(
+            open(),
+            NativeWorkspaceOpenSpanStatus::Finished,
+            "clean open must not attempt an FTS write"
+        );
+        writer.execute_batch("ROLLBACK").unwrap();
+
+        writer.execute_batch(
+            "UPDATE projects SET language = 'en' WHERE id = 'default-project';
+             INSERT INTO codex_entries (id, project_id, type, name, summary, tags_cache, created_at, updated_at)
+             VALUES ('c1', 'default-project', 'character', 'Synthetic', 'freshneedle', '[]', datetime('now'), datetime('now'));",
+        ).unwrap();
+        assert!(codex_fts_pending(&writer).unwrap());
+        assert_eq!(open(), NativeWorkspaceOpenSpanStatus::Finished);
+        assert!(
+            !codex_fts_pending(&writer).unwrap(),
+            "published open must have drained the dirty table"
+        );
+        let snapshot = || {
+            ["codex_fts", "codex_fts_en"].map(|table| {
+                writer.prepare(&format!("SELECT entry_id, name, aliases, summary, tags_cache, content FROM {table} ORDER BY entry_id"))
+                    .unwrap()
+                    .query_map([], |row| (0..6).map(|i| row.get::<_, String>(i)).collect::<rusqlite::Result<Vec<_>>>())
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+            })
+        };
+        let opened = snapshot();
+        assert!(opened.iter().all(|rows| rows
+            .iter()
+            .any(|row| row[0] == "c1" && row[3] == "freshneedle")));
+        rebuild_codex_fts(&writer).unwrap();
+        assert_eq!(opened, snapshot());
+
+        writer
+            .execute_batch(
+                "UPDATE codex_entries SET summary = 'laterneedle' WHERE id = 'c1'; BEGIN IMMEDIATE",
+            )
+            .unwrap();
+        assert_eq!(
+            open(),
+            NativeWorkspaceOpenSpanStatus::Failed,
+            "dirty FTS cannot refresh under the writer lock"
+        );
+        assert!(codex_fts_pending(&writer).unwrap());
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        drop(ws_state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

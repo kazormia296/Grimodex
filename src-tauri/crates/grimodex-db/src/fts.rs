@@ -419,6 +419,15 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn flush_pending_codex_fts(&self) -> anyhow::Result<()> {
+        self.with_conn(|conn| {
+            if crate::codex_fts::codex_fts_pending(conn)? {
+                crate::codex_fts::flush_codex_fts_dirty(conn)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Rebuild all `_en` FTS tables from English-project content. Used on a
     /// project language change and as a manual repair.
     pub fn rebuild_en_fts(&self) -> anyhow::Result<()> {
