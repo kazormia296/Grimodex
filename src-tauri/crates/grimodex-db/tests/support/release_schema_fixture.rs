@@ -44,6 +44,7 @@ use rusqlite::{config::DbConfig, params, Connection, OptionalExtension};
 /// The schema-seed-ja.sql subset of v2.0.10 (Schema 2); startup-created tables
 /// are added separately below. Do not stamp with rolling PREVIOUS_COMPATIBLE_*.
 const PREVIOUS_RELEASE_SCHEMA_SQL: &str = include_str!("../../../../../scripts/schema-seed-ja.sql");
+const PREVIOUS_RELEASE_CODEX_FTS_SQL: &str = include_str!("release_codex_fts.sql");
 
 pub const PROJECT_ID: &str = "gate-a2-project";
 pub const SECOND_PROJECT_ID: &str = "default-project";
@@ -330,7 +331,16 @@ pub fn seed_previous_release_workspace(workspace: &Path) -> PathBuf {
     let db_path = workspace.join("grimodex.db");
     {
         let conn = Connection::open(&db_path).expect("open release fixture db");
-        conn.execute_batch(PREVIOUS_RELEASE_SCHEMA_SQL)
+        let legacy_schema = PREVIOUS_RELEASE_SCHEMA_SQL.replacen(
+            grimodex_core::workspace_schema::CODEX_FTS_V55_DDL,
+            PREVIOUS_RELEASE_CODEX_FTS_SQL,
+            1,
+        );
+        assert_ne!(
+            legacy_schema, PREVIOUS_RELEASE_SCHEMA_SQL,
+            "replace current Codex DDL with the public release shape"
+        );
+        conn.execute_batch(&legacy_schema)
             .expect("create previous-release seed schema");
         create_previous_release_startup_schema(&conn)
             .expect("create previous-release startup schema");
@@ -1070,8 +1080,12 @@ fn assert_release_rows_on_connection(conn: &Connection) {
 
     let codex_fts_row: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM codex_fts
-              WHERE rowid = (SELECT rowid FROM codex_entries WHERE id = ?1)",
+            if user_version(conn) == LAST_PUBLIC_RELEASE_SCHEMA_VERSION {
+                "SELECT COUNT(*) FROM codex_fts
+                 WHERE rowid = (SELECT rowid FROM codex_entries WHERE id = ?1)"
+            } else {
+                "SELECT COUNT(*) FROM codex_fts WHERE entry_id = ?1"
+            },
             [CODEX_ID],
             |row| row.get(0),
         )

@@ -69,6 +69,8 @@
 - 移行（schema 55）で、2 つの表を作り直し、全項目を作り直し待ちの状態にする。
 - LIKE を使う所（renderer の短い検索、DB の fallback、MCP の検索と関連項目、共有 readDomain）は、列を LIKE せず、平文を作って比べる。大きな作品で遅くなる所は、FTS を使うか、候補を絞ってから平文で比べる。
 
+細部（索引表の形・dirty 表・flush を呼ぶ所・MCP の扱い・write clock・移行の判定・受入れの試験・PR の割り方）は `docs/plans/nir1-lane-decisions/m3-decisions.md` の DR-M3-65。
+
 ## 7. digest・semantic
 
 原則：**hash・digest・索引・埋め込みが見る summary は、常に「文書から作った平文」。生の列の JSON は見ない。** 平文→文書→平文が一致するので、移行の前後で値が変わらない。
@@ -127,7 +129,8 @@
 - A1c codeBlock の text に mark を許す editor の schema（組み立てる全箇所：場面、Codex の本文、断片、agent-writes の `richTextInput`、未配置ビート、外部ファイル連携の editor、詳細値の codec）と、その往復の試験
 - A2〜A6 TS の読む所を `summary_plain` に通す（文脈・AI の他用途・表示・Mastra の readDomain〔Mastra へ先に知らせる〕・書き出しとゴミ箱と baseline）
 - A7 Rust MCP の読み、A8 semantic・identity search・source revision・NIR の証拠、A9 Feed の snapshot と phase snapshot（9 節の保存の往復の試験）
-- A10a schema 55（DDL、`codex_fts_dirty`、FTS を自分の文字を持つ表に作り直し、`flush_codex_fts_dirty`、書き手・検索・起動からの呼び出し）、A10b LIKE を使う所を平文で比べる形に直す
+- A10b-R（Rust の LIKE を、SQL のスカラー関数 `grimodex_summary_plain` で平文比較）、A10b-T（TS の LIKE。非文書の概要は今の SQL、`{` で始まる概要は TS で比べる）
+- A10a-1 schema 55 の核（DDL、`codex_fts_dirty`、FTS を自分の文字を持つ表に作り直し、`flush_codex_fts_dirty`、検索の入口、固定値・契約・seed）、A10a-2（MCP の検索の fallback、起動時の flush、backup restore、handoff の残り）、A10a-3（書き手の取引末尾の 14 境界。DR-M3-65）
 
 **B：書く側を文書に**
 

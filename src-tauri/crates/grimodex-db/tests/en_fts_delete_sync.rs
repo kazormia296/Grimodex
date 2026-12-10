@@ -1,4 +1,4 @@
-//! 英語 project 用 `_en` FTS 索引の AFTER DELETE trigger の回帰試験。
+//! FTS の cascade 削除と英語索引の旧 DELETE trigger 修復の回帰試験。
 //!
 //! 旧形の trigger は `projects.language` を引く WHEN を持っていた。FK の ON DELETE
 //! CASCADE は親行（projects／chat_sessions）を先に消すので、副照会が NULL になって
@@ -9,7 +9,7 @@
 //!
 //! 守る性質：
 //! * 3 つの削除の経路（session 削除、履歴の全消去、project 削除）の後に孤児が 0 で、
-//!   その後の保存が成功する（chat／codex／snippets）。
+//!   その後の保存が成功する（chat／snippets）。Codex は両索引とも flush で収束する。
 //! * 旧形の trigger を持つ現行版の DB は checkpoint が偽になり、`migrate()` で trigger が
 //!   差し替わって孤児が消える。版（`user_version`）は変わらず、英語の生きた行は残る。
 //! * 収束後の再 open は trigger を作り直さない。
@@ -26,27 +26,24 @@ use std::sync::{
 use grimodex_core::workspace_schema::{
     has_current_schema_checkpoint_invariants, has_en_fts_delete_triggers,
 };
+use grimodex_db::codex_fts::flush_codex_fts_dirty;
 use grimodex_db::domain_writes::{project_delete, ProjectDeletePayload};
 use grimodex_db::Database;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 /// `(本体, `_en` 索引表)`。tree_nodes と post_effect_annotations は PR #233 で guard が
 /// 外れていた表で、同じ性質が崩れていないことの対照にする。
-const SYNCED: [(&str, &str); 5] = [
+const SYNCED: [(&str, &str); 4] = [
     ("chat_messages", "chat_messages_fts_en"),
-    ("codex_entries", "codex_fts_en"),
     ("snippets", "snippets_fts_en"),
     ("tree_nodes", "tree_nodes_fts_en"),
     ("post_effect_annotations", "post_effect_annotations_fts_en"),
 ];
 
-/// 旧形（guard 付き）の `_ad` trigger。#233 が外し漏れた 3 本を verbatim で持つ。旧 build は
-/// `en_ad_unguarded` の旗を書かないので、旗も消す。
+/// Codex 以外の guard 付き `_ad` を再現する。旧 build は `en_ad_unguarded` を書かない。
 const LEGACY_GUARDED_DELETE_TRIGGERS: &str = "\
 DROP TRIGGER chat_messages_fts_en_ad;
 CREATE TRIGGER chat_messages_fts_en_ad AFTER DELETE ON chat_messages WHEN (SELECT language FROM projects WHERE id = (SELECT project_id FROM chat_sessions WHERE id = old.session_id)) LIKE 'en%' BEGIN DELETE FROM chat_messages_fts_en WHERE rowid = old.rowid; END;
-DROP TRIGGER codex_fts_en_ad;
-CREATE TRIGGER codex_fts_en_ad AFTER DELETE ON codex_entries WHEN (SELECT language FROM projects WHERE id = old.project_id) LIKE 'en%' BEGIN DELETE FROM codex_fts_en WHERE rowid = old.rowid; END;
 DROP TRIGGER snippets_fts_en_ad;
 CREATE TRIGGER snippets_fts_en_ad AFTER DELETE ON snippets WHEN (SELECT language FROM projects WHERE id = old.project_id) LIKE 'en%' BEGIN DELETE FROM snippets_fts_en WHERE rowid = old.rowid; END;
 DELETE FROM fts_meta WHERE key = 'en_ad_unguarded';";
@@ -82,7 +79,13 @@ INSERT INTO tree_nodes (id, project_id, node_type, title, content, sort_order) V
 fn seeded() -> Database {
     let db = test_support::current_schema_memory().expect("current-schema fixture");
     exec(&db, SEED).expect("seed");
+    flush_codex(&db);
     db
+}
+
+fn flush_codex(db: &Database) {
+    db.with_conn(|conn| Ok(flush_codex_fts_dirty(conn)?))
+        .expect("flush Codex indexes");
 }
 
 fn exec(db: &Database, sql: &str) -> Result<(), String> {
@@ -176,16 +179,12 @@ fn en_ad_unguarded_flag(db: &Database) -> i64 {
     )
 }
 
-/// 旧 build（master の `ensure_en_fts`）が full DDL で行う `_ad` trigger の処理を模す。
-/// `en_ad_unguarded` の旗が無ければ 5 本を DROP し、`CREATE TRIGGER IF NOT EXISTS` で旧形
-/// （chat／codex／snippets は guard 付き、tree_nodes／post_effect_annotations は guard なし）
-/// を入れる。旗があれば DROP せず、既存の trigger があるので CREATE は何もしない。
+/// Codex 以外で、旧 build の `en_ad_unguarded` による再作成の分岐を模す。
 fn replay_old_build_delete_trigger_ddl(db: &Database) {
     if en_ad_unguarded_flag(db) == 0 {
         exec(
             db,
-            "DROP TRIGGER IF EXISTS codex_fts_en_ad;
-             DROP TRIGGER IF EXISTS snippets_fts_en_ad;
+            "DROP TRIGGER IF EXISTS snippets_fts_en_ad;
              DROP TRIGGER IF EXISTS chat_messages_fts_en_ad;
              DROP TRIGGER IF EXISTS tree_nodes_fts_en_ad;
              DROP TRIGGER IF EXISTS post_effect_annotations_fts_en_ad;",
@@ -194,10 +193,7 @@ fn replay_old_build_delete_trigger_ddl(db: &Database) {
     }
     exec(
         db,
-        "CREATE TRIGGER IF NOT EXISTS codex_fts_en_ad AFTER DELETE ON codex_entries
-           WHEN (SELECT language FROM projects WHERE id = old.project_id) LIKE 'en%'
-         BEGIN DELETE FROM codex_fts_en WHERE rowid = old.rowid; END;
-         CREATE TRIGGER IF NOT EXISTS snippets_fts_en_ad AFTER DELETE ON snippets
+        "CREATE TRIGGER IF NOT EXISTS snippets_fts_en_ad AFTER DELETE ON snippets
            WHEN (SELECT language FROM projects WHERE id = old.project_id) LIKE 'en%'
          BEGIN DELETE FROM snippets_fts_en WHERE rowid = old.rowid; END;
          CREATE TRIGGER IF NOT EXISTS chat_messages_fts_en_ad AFTER DELETE ON chat_messages
@@ -236,7 +232,10 @@ fn assert_english_saves_succeed(db: &Database, session: &str, project: &str, tag
         en_hits(db, "chat_messages_fts_en", &format!("chatnew{tag}")),
         1
     );
-    assert_eq!(en_hits(db, "codex_fts_en", &format!("codexnew{tag}")), 1);
+    flush_codex(db);
+    for fts in ["codex_fts", "codex_fts_en"] {
+        assert_eq!(en_hits(db, fts, &format!("codexnew{tag}")), 1);
+    }
     assert_eq!(en_hits(db, "snippets_fts_en", &format!("snipnew{tag}")), 1);
 }
 
@@ -298,7 +297,12 @@ fn project_delete_leaves_no_en_orphan_in_any_table_and_the_next_save_succeeds() 
         },
     )
     .expect("project_delete(pe)");
-    for (_, fts) in SYNCED {
+    flush_codex(&db);
+    for fts in SYNCED
+        .into_iter()
+        .map(|(_, fts)| fts)
+        .chain(["codex_fts_en"])
+    {
         assert_eq!(
             count(&db, &format!("SELECT count(*) FROM {fts}")),
             0,
@@ -318,6 +322,53 @@ fn project_delete_leaves_no_en_orphan_in_any_table_and_the_next_save_succeeds() 
 }
 
 #[test]
+fn codex_cascade_and_reused_rowid_leave_no_fts_orphan_or_shadow_text() -> anyhow::Result<()> {
+    let db = seeded();
+    db.with_conn(|conn| {
+        let old_rowid: i64 = conn.query_row(
+            "SELECT rowid FROM codex_entries WHERE id='ce2'",
+            [],
+            |row| row.get(0),
+        )?;
+        conn.execute("DELETE FROM projects WHERE id='pe'", [])?;
+        conn.execute(
+            "INSERT INTO projects(id, language) VALUES ('new-en', 'en')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO codex_entries(rowid, id, project_id, name, content)
+             VALUES (?1, 'new-entry', 'new-en', 'Synthetic', 'replacementneedle')",
+            [old_rowid],
+        )?;
+        assert_eq!(flush_codex_fts_dirty(conn)?, 3);
+        for table in ["codex_fts", "codex_fts_en"] {
+            let old: i64 = conn.query_row(
+                &format!(
+                    "SELECT count(*) FROM {table}_content WHERE c5 IN ('ce1','ce2')
+                          OR c4 IN ('codexalpha uniqueword','codexbravo uniqueword')"
+                ),
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(old, 0, "{table} の shadow に削除済み項目が残っている");
+            let new: i64 = conn.query_row(
+                &format!(
+                    "SELECT count(*) FROM {table} WHERE entry_id='new-entry'
+                          AND {table} MATCH 'replacementneedle'"
+                ),
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                new, 1,
+                "{table} に再利用 rowid の新規項目がちょうど 1 行ある"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn japanese_project_deletes_leave_english_rows_and_trigram_index_intact() {
     let db = seeded();
     let english_before: Vec<i64> = SYNCED
@@ -334,6 +385,7 @@ fn japanese_project_deletes_leave_english_rows_and_trigram_index_intact() {
         },
     )
     .expect("project_delete(pj)");
+    flush_codex(&db);
 
     let english_after: Vec<i64> = SYNCED
         .iter()
@@ -394,7 +446,6 @@ fn legacy_database_with_orphans() -> Database {
 
     for (base, fts) in [
         ("chat_messages", "chat_messages_fts_en"),
-        ("codex_entries", "codex_fts_en"),
         ("snippets", "snippets_fts_en"),
     ] {
         assert!(
@@ -403,12 +454,11 @@ fn legacy_database_with_orphans() -> Database {
         );
         assert!(stray_en_content_rows(&db, base, fts) > 0);
     }
-    // バグの症状：英語の保存が rowid 重複で決まって失敗する（codex／snippets は
-    // 英語 project の最初の保存が、残った孤児の rowid と衝突する）。
+    // バグの症状：英語の保存が孤児の rowid と衝突する。
     let error = exec(
         &db,
-        "INSERT INTO codex_entries (id, project_id, name, content)
-           VALUES ('codex-x','pe2','Codexx','body');",
+        "INSERT INTO snippets (id, project_id, title, content)
+           VALUES ('snip-x','pe2','Snipx','body');",
     )
     .expect_err("旧形では孤児の rowid と衝突する");
     assert!(error.contains("constraint"), "{error}");
@@ -600,6 +650,7 @@ fn repair_rebuilds_the_en_index_when_a_reused_rowid_changed_language() {
     );
     // 作り直しで、日本語から英語に変わった project の未索引の行も入る。
     assert_eq!(en_hits(&db, "chat_messages_fts_en", "marker"), 2);
+    flush_codex(&db);
     assert_eq!(en_hits(&db, "codex_fts_en", "Japanese"), 1);
     assert_eq!(en_hits(&db, "snippets_fts_en", "Japanese"), 1);
     assert_no_stray_en_rows(&db, "repair の後");
@@ -615,8 +666,6 @@ fn repair_scrubs_deleted_text_from_the_fts_segments() {
         &db,
         "INSERT INTO chat_messages (id, session_id, role, content)
            VALUES ('zc','se3','assistant','zzorphanchat');
-         INSERT INTO codex_entries (id, project_id, name, content)
-           VALUES ('zx','pe','Mmmname','zzorphancodex');
          INSERT INTO snippets (id, project_id, title, content)
            VALUES ('zs','pe','Nnntitle','zzorphansnip');",
     )
@@ -624,10 +673,9 @@ fn repair_scrubs_deleted_text_from_the_fts_segments() {
     exec(&db, LEGACY_GUARDED_DELETE_TRIGGERS).expect("install legacy guarded triggers");
     // 旧形の trigger は、消した行の語を `_en` の segment に残す（行ごと孤児になる）。
     exec(&db, "DELETE FROM chat_sessions WHERE id = 'se3'").expect("orphan a chat row");
-    exec(&db, "DELETE FROM projects WHERE id = 'pe'").expect("orphan codex and snippets");
+    exec(&db, "DELETE FROM projects WHERE id = 'pe'").expect("orphan snippets");
     for (fts, term) in [
         ("chat_messages_fts_en", "zzorphanchat"),
-        ("codex_fts_en", "zzorphancodex"),
         ("snippets_fts_en", "zzorphansnip"),
     ] {
         assert!(
@@ -641,7 +689,6 @@ fn repair_scrubs_deleted_text_from_the_fts_segments() {
     // `optimize` が merge して、削除済みの語を segment から取り除く（VACUUM はしない）。
     for (fts, term) in [
         ("chat_messages_fts_en", "zzorphanchat"),
-        ("codex_fts_en", "zzorphancodex"),
         ("snippets_fts_en", "zzorphansnip"),
     ] {
         assert_eq!(

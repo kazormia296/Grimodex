@@ -52,7 +52,7 @@ fn fresh_and_v53_converge_without_mutating_existing_rows() -> anyhow::Result<()>
     db.migrate()?;
     assert_eq!(
         db.with_conn(version_and_total_changes)?,
-        (54, changes_before)
+        (55, changes_before)
     );
     assert_eq!(
         db.with_conn(inspect_connection)?,
@@ -114,7 +114,7 @@ fn v53_upgrade_rolls_back_partial_creation_and_can_retry() -> anyhow::Result<()>
         Ok(())
     })?;
     db.migrate()?;
-    assert_eq!(db.with_conn(version_and_total_changes)?.0, 54);
+    assert_eq!(db.with_conn(version_and_total_changes)?.0, 55);
     Ok(())
 }
 
@@ -167,7 +167,7 @@ fn v53_upgrade_rolls_back_when_a_write_clock_trigger_fails() -> anyhow::Result<(
         Ok(())
     })?;
     db.migrate()?;
-    assert_eq!(db.with_conn(version_and_total_changes)?.0, 54);
+    assert_eq!(db.with_conn(version_and_total_changes)?.0, 55);
     assert_eq!(
         db.with_conn(clock_triggers)?.len(),
         triggers_before.len() + 6
@@ -176,7 +176,7 @@ fn v53_upgrade_rolls_back_when_a_write_clock_trigger_fails() -> anyhow::Result<(
 }
 
 #[test]
-fn v54_marker_requires_both_tables_and_exact_index() -> anyhow::Result<()> {
+fn current_marker_requires_both_v54_tables_and_exact_index() -> anyhow::Result<()> {
     for ddl in [
         format!("DROP TABLE {CHANGES}"),
         format!("DROP TABLE {FINDINGS}"),
@@ -188,7 +188,7 @@ fn v54_marker_requires_both_tables_and_exact_index() -> anyhow::Result<()> {
         db.with_conn(|conn| {
             assert!(has_current_schema_checkpoint_invariants(conn)?);
             conn.execute_batch(&ddl)?;
-            assert_eq!(version_and_total_changes(conn)?.0, 54);
+            assert_eq!(version_and_total_changes(conn)?.0, 55);
             assert!(!has_current_schema_checkpoint_invariants(conn)?);
             Ok(())
         })?;

@@ -186,7 +186,7 @@ pub fn en_fts_delete_trigger_sql(trigger: &str, base_table: &str, fts_table: &st
 /// 入れた DB や、trigger が欠けた DB は偽になり、同版でも full migration が走って
 /// 差し替えと孤児の掃除が行われる。読み取りだけで、接続は変更しない。
 pub fn has_en_fts_delete_triggers(conn: &Connection) -> anyhow::Result<bool> {
-    for (trigger, base_table, fts_table) in EN_FTS_DELETE_TRIGGERS {
+    for (trigger, base_table, fts_table) in en_fts_delete_triggers_for_shape(conn)? {
         let actual: Option<String> = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
@@ -200,6 +200,70 @@ pub fn has_en_fts_delete_triggers(conn: &Connection) -> anyhow::Result<bool> {
         }
     }
     Ok(true)
+}
+
+pub fn en_fts_delete_triggers_for_shape(
+    conn: &Connection,
+) -> rusqlite::Result<impl Iterator<Item = (&'static str, &'static str, &'static str)>> {
+    // v55 Codex uses the dirty triggers instead of the old English DELETE trigger.
+    Ok(EN_FTS_DELETE_TRIGGERS
+        .into_iter()
+        .skip(usize::from(codex_fts_has_entry_id(conn)?)))
+}
+
+pub const CODEX_FTS_V55_DDL: &str = include_str!("codex_fts_v55.sql");
+pub const LEGACY_CODEX_FTS_TRIGGERS: [&str; 6] = [
+    "codex_fts_ai",
+    "codex_fts_ad",
+    "codex_fts_au",
+    "codex_fts_en_ai",
+    "codex_fts_en_ad",
+    "codex_fts_en_au",
+];
+pub const CODEX_FTS_DIRTY_TRIGGERS: [&str; 4] = [
+    "codex_fts_dirty_ai",
+    "codex_fts_dirty_au",
+    "codex_fts_dirty_ad",
+    "codex_fts_dirty_project_language",
+];
+
+pub fn codex_fts_has_entry_id(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare("SELECT 1 FROM pragma_table_info('codex_fts') WHERE name = 'entry_id'")?
+        .exists([])
+}
+
+pub fn has_v55_codex_fts(conn: &Connection) -> anyhow::Result<bool> {
+    let mut lookup =
+        conn.prepare("SELECT sql FROM main.sqlite_schema WHERE name = ?1 AND type = ?2")?;
+    for name in LEGACY_CODEX_FTS_TRIGGERS {
+        if lookup.exists([name, "trigger"])? {
+            return Ok(false);
+        }
+    }
+    let mut definitions = CODEX_FTS_V55_DDL
+        .trim_end()
+        .trim_end_matches(';')
+        .split(";\n\n");
+    for (name, kind) in ["codex_fts", "codex_fts_en", "codex_fts_dirty"]
+        .into_iter()
+        .map(|name| (name, "table"))
+        .chain(
+            CODEX_FTS_DIRTY_TRIGGERS
+                .into_iter()
+                .map(|name| (name, "trigger")),
+        )
+    {
+        let Some(ddl) = definitions.next() else {
+            return Ok(false);
+        };
+        let actual: Option<String> = lookup
+            .query_row([name, kind], |row| row.get(0))
+            .optional()?;
+        if actual.as_deref().map(compact_sql) != Some(compact_sql(ddl)) {
+            return Ok(false);
+        }
+    }
+    Ok(definitions.next().is_none())
 }
 
 pub const CHANGE_EVENTS_SCENE_REF_CAPTURE: &str = "change_events_scene_ref_capture";
@@ -842,14 +906,24 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// Version 52 adds the three session work tables (DR-RB-1).
 /// Version 53 extends the immutable identity rule CHECKs (DR-M3-50).
 /// v54 は構造の健全性の現在状態と変更履歴を追加する。
+/// v55 は Codex の自前 FTS と dirty 表を追加する。
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
-    Ok(SCHEMA_VERSION == 54
+    Ok(SCHEMA_VERSION == 55
+        && has_v55_codex_fts(conn)?
         && has_v54_structure_health_storage(conn)?
-        && has_v53_schema_checkpoint_invariants(conn)?)
+        && has_v53_common_invariants(conn)?)
+}
+
+pub fn has_v54_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(has_v54_structure_health_storage(conn)? && has_v53_schema_checkpoint_invariants(conn)?)
 }
 
 /// 健全な v53 は旧マイグレーションのデータ修復を再実行せずに更新できる。
 pub fn has_v53_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(!codex_fts_has_entry_id(conn)? && has_v53_common_invariants(conn)?)
+}
+
+pub fn has_v53_common_invariants(conn: &Connection) -> anyhow::Result<bool> {
     Ok(has_v3_physical_invariants(conn)?
         && has_v13_checkpoint_invariants(conn)?
         && table_exists(conn, "import_captures")?

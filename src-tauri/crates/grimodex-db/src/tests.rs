@@ -1169,6 +1169,11 @@ fn test_crud_settings() {
     assert_eq!(rows[0]["value"], Value::String("18".into()));
 }
 
+fn flush_test_codex_fts(db: &Database) {
+    db.with_conn(|conn| Ok(crate::codex_fts::flush_codex_fts_dirty(conn)?))
+        .expect("flush Codex FTS");
+}
+
 #[test]
 fn test_fts5_codex_search() {
     let db = current_schema_db();
@@ -1205,6 +1210,7 @@ fn test_fts5_codex_search() {
     )
     .expect("insert");
 
+    flush_test_codex_fts(&db);
     // Search by summary
     let rows = db
         .execute(
@@ -1256,6 +1262,7 @@ fn test_fts5_codex_search_matches_body_content() {
     )
     .expect("insert");
 
+    flush_test_codex_fts(&db);
     // 主席卒業 appears only in the body content, not name/summary/tags.
     let rows = db
         .execute(
@@ -1576,6 +1583,7 @@ fn test_fts5_sync_on_update() {
         "run",
     )
     .expect("insert");
+    flush_test_codex_fts(&db);
 
     db.execute(
         "UPDATE codex_entries SET name = ? WHERE id = ?",
@@ -1587,6 +1595,7 @@ fn test_fts5_sync_on_update() {
     )
     .expect("update");
 
+    flush_test_codex_fts(&db);
     // Old name should not match
     let rows = db
         .execute(
@@ -1627,6 +1636,7 @@ fn test_fts5_sync_on_delete() {
         "run",
     )
     .expect("insert");
+    flush_test_codex_fts(&db);
 
     let rows = db
         .execute(
@@ -1643,6 +1653,7 @@ fn test_fts5_sync_on_delete() {
         "run",
     )
     .expect("delete");
+    flush_test_codex_fts(&db);
 
     let rows = db
         .execute(
@@ -4012,7 +4023,13 @@ fn test_backup_to_slim_strips_chunks_and_fts_index() {
     let db = Database::new(&db_path).expect("open");
     db.migrate().expect("migrate");
 
-    // Codex entry → codex_fts をトリガで populate（識別語 スロウン）。
+    // Codex の両索引を埋めてから、slim ではコピーだけが空になることを確かめる。
+    db.execute(
+        "UPDATE projects SET language='en' WHERE id='default-project'",
+        &[],
+        "run",
+    )
+    .expect("set English project");
     db.execute(
         "INSERT INTO codex_entries (id, project_id, type, name, summary, tags_cache, created_at, updated_at) \
          VALUES ('c1','default-project','character','セラフ','古代の守護者スロウン','[]', datetime('now'), datetime('now'))",
@@ -4038,8 +4055,15 @@ fn test_backup_to_slim_strips_chunks_and_fts_index() {
         .expect("seed chunk");
     }
 
+    db.fts_rebuild().expect("populate Codex indexes");
     let dest = dir.join("grimodex-20260708-000000.db.gz");
     db.backup_to(&dest).expect("backup slim");
+    for fts in ["codex_fts", "codex_fts_en"] {
+        let live = db
+            .execute(&format!("SELECT count(*) AS n FROM {fts}"), &[], "get")
+            .expect("live index");
+        assert_eq!(live[0]["n"], Value::from(1));
+    }
 
     // live DB は無変更（slim はコピー側だけ触る）。
     let live = db
@@ -4063,6 +4087,10 @@ fn test_backup_to_slim_strips_chunks_and_fts_index() {
         )
         .expect("count bk fts");
     assert_eq!(fts[0]["n"], Value::from(0), "slim は FTS 索引を空にする");
+    let en = bk
+        .execute("SELECT count(*) AS n FROM codex_fts_en", &[], "get")
+        .expect("slim English index");
+    assert_eq!(en[0]["n"], Value::from(0));
     let content = bk
         .execute("SELECT count(*) AS n FROM codex_entries", &[], "get")
         .expect("count bk codex");
@@ -4075,7 +4103,7 @@ fn test_backup_to_slim_strips_chunks_and_fts_index() {
 
 #[test]
 fn test_slim_fts_lists_cover_all_fts_tables() {
-    // 新しい *_fts 表が追加されたのに SLIM_JA/EN_FTS_TABLES へ足し忘れると、slim
+    // 新しい *_fts 表を slim の対象に足し忘れると、slim
     // バックアップにその索引が残って容量を食う。schema の全 FTS5 表が slim リストで
     // カバーされることを parity gate する（seed_schema_parity と同じ流儀）。
     let db = current_schema_db();
@@ -4086,9 +4114,9 @@ fn test_slim_fts_lists_cover_all_fts_tables() {
             "all",
         )
         .expect("query fts tables");
-    let covered: std::collections::HashSet<&str> = SLIM_JA_FTS_TABLES
+    let covered: std::collections::HashSet<&str> = SLIM_EXTERNAL_FTS_TABLES
         .iter()
-        .chain(SLIM_EN_FTS_TABLES.iter())
+        .chain(SLIM_STANDALONE_FTS_TABLES.iter())
         .copied()
         .collect();
     let mut found = 0;
@@ -4096,7 +4124,7 @@ fn test_slim_fts_lists_cover_all_fts_tables() {
         if let Value::String(name) = &row["name"] {
             assert!(
                 covered.contains(name.as_str()),
-                "FTS 表 '{name}' が slim リストに無い — SLIM_JA/EN_FTS_TABLES に追加せよ"
+                "FTS 表 '{name}' が slim リストに無い"
             );
             found += 1;
         }
@@ -4136,7 +4164,8 @@ fn test_rebuild_fts_if_stale_repopulates_empty_index() {
     // slim 復元後を模す: FTS 索引を空にし、slim マーカーを立てる（slim_backup_copy と対）。
     {
         let conn = db.conn.lock().expect("lock");
-        conn.execute("INSERT INTO codex_fts(codex_fts) VALUES('delete-all')", [])
+        crate::codex_fts::flush_codex_fts_dirty(&conn).expect("populate fts and clear pending");
+        conn.execute_batch("DELETE FROM codex_fts; DELETE FROM codex_fts_en;")
             .expect("empty fts");
         conn.execute(
             "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('fts.slim_backup','1')",
@@ -4193,6 +4222,7 @@ fn test_rebuild_fts_if_stale_is_noop_when_populated() {
         "run",
     )
     .expect("seed codex");
+    db.fts_rebuild().expect("populate indexes");
     db.rebuild_fts_if_stale().expect("noop");
     let after = db
         .execute(

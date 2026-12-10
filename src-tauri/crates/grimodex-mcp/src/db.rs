@@ -798,9 +798,9 @@ pub fn search_fts(
             let mut stmt = conn.prepare(&format!(
                 "SELECT e.id, e.name, COALESCE(e.summary, '')
                  FROM codex_fts
-                 JOIN codex_entries e ON e.rowid = codex_fts.rowid
+                 JOIN codex_entries e ON e.id = codex_fts.entry_id
                  WHERE codex_fts MATCH ?1 AND e.project_id = ?2 AND {CODEX_VISIBLE_WITHOUT_SCENE}
-                 ORDER BY rank LIMIT ?3"
+                 ORDER BY rank, e.rowid LIMIT ?3"
             ))?;
             let rows = stmt.query_map(params![match_expr, project_id, lim], map_codex_hit)?;
             for r in rows {
@@ -5650,10 +5650,10 @@ pub(crate) mod tests {
     fn seed_codex_fts(conn: &Connection) {
         conn.execute_batch(
             "CREATE VIRTUAL TABLE codex_fts USING fts5(
-                 name, aliases, summary, tags_cache, content,
-                 content=codex_entries, content_rowid=rowid, tokenize='trigram'
+                 name, aliases, summary, tags_cache, content, entry_id UNINDEXED, tokenize='trigram'
              );
-             INSERT INTO codex_fts(codex_fts) VALUES('rebuild');",
+             INSERT INTO codex_fts(name, aliases, summary, tags_cache, content, entry_id)
+             SELECT name, aliases, summary, tags_cache, content, id FROM codex_entries;",
         )
         .unwrap();
     }
@@ -6057,6 +6057,69 @@ pub(crate) mod tests {
         let mut ids: Vec<_> = hits.iter().map(|hit| hit.id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(ids, VISIBLE_CODEX_READ_IDS);
+    }
+
+    fn assert_mcp_codex_tie_order(tokenizer: &str, query: &str) {
+        use grimodex_db::codex_fts::flush_codex_fts_dirty;
+
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Synthetic");
+        // MCP always queries codex_fts; vary its tokenizer only in this fixture.
+        conn.execute_batch(
+            &grimodex_core::workspace_schema::CODEX_FTS_V55_DDL
+                .replace("tokenize='trigram'", &format!("tokenize='{tokenizer}'")),
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO codex_entries(rowid, id, project_id, type, name) VALUES
+                (42, 'z', 'p1', 'character', 'synthetic studies'),
+                (84, 'a', 'p1', 'character', 'synthetic studies'),
+                (126, 'm', 'p1', 'character', 'synthetic studies');",
+        )
+        .unwrap();
+        let hits = || {
+            let tied: bool = conn
+                .query_row(
+                    "SELECT count(*) = 3 AND min(rank) = max(rank) FROM codex_fts WHERE codex_fts MATCH ?1",
+                    [query],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(tied, "{tokenizer}: fixture must have three equal scores");
+            (1..=3)
+                .map(|limit| {
+                    search_fts(&conn, "p1", query, "codex", limit)
+                        .unwrap()
+                        .into_iter()
+                        .map(|hit| hit.id)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flush_codex_fts_dirty(&conn).unwrap(), 3);
+        let before = hits();
+        assert_eq!(before, [vec!["z"], vec!["z", "a"], vec!["z", "a", "m"]]);
+        conn.execute(
+            "UPDATE codex_entries SET name = 'Synthetic studies' WHERE id = 'z'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(flush_codex_fts_dirty(&conn).unwrap(), 1);
+        assert_eq!(
+            hits(),
+            before,
+            "{tokenizer}: after reindexing the first entry"
+        );
+    }
+
+    #[test]
+    fn mcp_codex_rank_ties_trigram() {
+        assert_mcp_codex_tie_order("trigram", "studies");
+    }
+
+    #[test]
+    fn mcp_codex_rank_ties_porter() {
+        assert_mcp_codex_tie_order("porter unicode61", "study");
     }
 
     #[test]

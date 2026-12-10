@@ -80,7 +80,7 @@ fn live_table_exists(ws: &Path, table: &str) -> bool {
 
 #[test]
 fn same_schema_opens_without_migration_snapshot() {
-    assert_eq!(SCHEMA_VERSION, 54);
+    assert_eq!(SCHEMA_VERSION, 55);
     let ws = temp_workspace("same");
     let db_path = ws.join("grimodex.db");
     // Create a fully migrated live DB first.
@@ -122,8 +122,8 @@ fn same_schema_opens_without_migration_snapshot() {
 #[test]
 fn schema_20_shadow_migrates_through_21_to_22_and_preserves_existing_rows() {
     assert_eq!(
-        SCHEMA_VERSION, 54,
-        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; later schemas through 54 migrate on top"
+        SCHEMA_VERSION, 55,
+        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; later schemas through 55 migrate on top"
     );
     let ws = temp_workspace("schema-20-through-22");
     let db_path = ws.join("grimodex.db");
@@ -198,8 +198,8 @@ fn schema_20_shadow_migrates_through_21_to_22_and_preserves_existing_rows() {
 #[test]
 fn schema_21_shadow_migrates_to_22_and_backfills_transaction_origins() {
     assert_eq!(
-        SCHEMA_VERSION, 54,
-        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; later schemas through 54 migrate on top"
+        SCHEMA_VERSION, 55,
+        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; later schemas through 55 migrate on top"
     );
     let ws = temp_workspace("schema-21-to-22");
     let db_path = ws.join("grimodex.db");
@@ -660,10 +660,10 @@ fn current_marker_missing_invariants_uses_shadow_path() {
 }
 
 #[test]
-fn session_work_missing_tables_shadow_migrate_from_51_52_53_or_repair_54() {
+fn session_work_missing_tables_shadow_migrate_from_51_through_54_or_repair_current() {
     use grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants;
 
-    for from_version in [51, 52, 53, SCHEMA_VERSION] {
+    for from_version in [51, 52, 53, 54, SCHEMA_VERSION] {
         let ws = temp_workspace(&format!("missing-session-work-{from_version}"));
         let db_path = ws.join("grimodex.db");
         {
@@ -887,15 +887,11 @@ fn current_marker_with_guarded_en_fts_delete_triggers_is_shadow_repaired_then_fa
                  INSERT INTO chat_messages (id, session_id, role, content) VALUES
                    ('keep1','sk1','assistant','keepchat survives'),
                    ('gone1','se1','assistant','orphanchat leaves');
-                 INSERT INTO codex_entries (id, project_id, name, content) VALUES
-                   ('kc','pk','Keepcodex','keepcodexbody'), ('gc','pe','Gonecodex','orphancodexbody');
                  INSERT INTO snippets (id, project_id, title, content) VALUES
                    ('ks','pk','Keepsnip','keepsnipbody'), ('gs','pe','Gonesnip','orphansnipbody');
-                 -- 旧 build の状態：guard 付きの 3 本で、`en_ad_unguarded` の旗は無い。
+                 -- Codex 以外の旧 trigger の回帰。`en_ad_unguarded` の旗は無い。
                  DROP TRIGGER chat_messages_fts_en_ad;
                  CREATE TRIGGER chat_messages_fts_en_ad AFTER DELETE ON chat_messages WHEN (SELECT language FROM projects WHERE id = (SELECT project_id FROM chat_sessions WHERE id = old.session_id)) LIKE 'en%' BEGIN DELETE FROM chat_messages_fts_en WHERE rowid = old.rowid; END;
-                 DROP TRIGGER codex_fts_en_ad;
-                 CREATE TRIGGER codex_fts_en_ad AFTER DELETE ON codex_entries WHEN (SELECT language FROM projects WHERE id = old.project_id) LIKE 'en%' BEGIN DELETE FROM codex_fts_en WHERE rowid = old.rowid; END;
                  DROP TRIGGER snippets_fts_en_ad;
                  CREATE TRIGGER snippets_fts_en_ad AFTER DELETE ON snippets WHEN (SELECT language FROM projects WHERE id = old.project_id) LIKE 'en%' BEGIN DELETE FROM snippets_fts_en WHERE rowid = old.rowid; END;
                  DELETE FROM fts_meta WHERE key = 'en_ad_unguarded';
@@ -907,7 +903,6 @@ fn current_marker_with_guarded_en_fts_delete_triggers_is_shadow_repaired_then_fa
             );
             for (base, fts) in [
                 ("chat_messages", "chat_messages_fts_en"),
-                ("codex_entries", "codex_fts_en"),
                 ("snippets", "snippets_fts_en"),
             ] {
                 assert_eq!(orphan_rows(conn, base, fts)?, 1, "事前条件：{fts} に孤児が 1 行");
@@ -947,7 +942,6 @@ fn current_marker_with_guarded_en_fts_delete_triggers_is_shadow_repaired_then_fa
             );
             for (base, fts) in [
                 ("chat_messages", "chat_messages_fts_en"),
-                ("codex_entries", "codex_fts_en"),
                 ("snippets", "snippets_fts_en"),
             ] {
                 assert_eq!(orphan_rows(conn, base, fts)?, 0, "{fts} の孤児が消える");
@@ -963,8 +957,6 @@ fn current_marker_with_guarded_en_fts_delete_triggers_is_shadow_repaired_then_fa
             conn.execute_batch(
                 "INSERT INTO chat_messages (id, session_id, role, content)
                    VALUES ('new1','sk1','assistant','newchat fresh');
-                 INSERT INTO codex_entries (id, project_id, name, content)
-                   VALUES ('nc','pk','Newcodex','newcodexbody');
                  INSERT INTO snippets (id, project_id, title, content)
                    VALUES ('ns','pk','Newsnip','newsnipbody');",
             )?;

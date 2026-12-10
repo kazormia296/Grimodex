@@ -1845,10 +1845,16 @@ fn snapshot_rows(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!(
-        "SELECT {projection} FROM {} ORDER BY {order_by}",
+    let source = if table == "codex_fts"
+        && grimodex_core::workspace_schema::codex_fts_has_entry_id(conn)?
+    {
+        // Project the legacy fixture key via the source row, not the v55 FTS rowid.
+        "(SELECT e.rowid AS rowid, f.* FROM codex_fts f JOIN codex_entries e ON e.id = f.entry_id)"
+            .to_owned()
+    } else {
         quote_sql_identifier(table)
-    );
+    };
+    let sql = format!("SELECT {projection} FROM {source} ORDER BY {order_by}");
     let mut statement = conn.prepare(&sql)?;
     let rows = statement
         .query_map([], |row| {
@@ -2233,6 +2239,18 @@ impl LegacySnapshotBaseline {
             })?;
         }
         for check in release_schema_fixture::LEGACY_FTS_TOKEN_CHECKS {
+            if check.surface_table == "codex_fts" {
+                let ids = conn
+                    .prepare("SELECT entry_id FROM codex_fts WHERE codex_fts MATCH ?1")?
+                    .query_map([check.token], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                anyhow::ensure!(
+                    ids == [check.source_id],
+                    "Codex MATCH {} returned {ids:?}",
+                    check.token
+                );
+                continue;
+            }
             let source_sql = format!(
                 "SELECT rowid FROM {} WHERE id = ?1",
                 quote_sql_identifier(check.source_table)
@@ -2449,7 +2467,11 @@ fn legacy_snapshot_rejects_fts_index_delete_all_corruption() {
         "tree_nodes_fts",
     ] {
         assert_snapshot_rejects_mutation(&format!("{table}-delete-all"), |conn| {
-            let sql = format!("INSERT INTO {table}({table}) VALUES('delete-all')");
+            let sql = if table == "codex_fts" {
+                "DELETE FROM codex_fts".to_owned()
+            } else {
+                format!("INSERT INTO {table}({table}) VALUES('delete-all')")
+            };
             conn.execute(&sql, [])?;
             Ok(())
         });
@@ -2460,6 +2482,30 @@ fn replace_fts_index_with_only_manifest_tokens(
     conn: &Connection,
     surface: &str,
 ) -> anyhow::Result<()> {
+    if surface == "codex_fts" {
+        // Keep all stored values and seeded MATCH hits, but drop the other terms
+        // from the index. The standalone integrity-check must still reject it.
+        conn.execute_batch(
+            "CREATE TEMP TABLE saved_codex_fts AS SELECT * FROM codex_fts_content;
+             DELETE FROM codex_fts;",
+        )?;
+        for check in release_schema_fixture::LEGACY_FTS_TOKEN_CHECKS
+            .iter()
+            .filter(|check| check.surface_table == surface)
+        {
+            conn.execute(
+                "INSERT INTO codex_fts(rowid, aliases, entry_id)
+                 SELECT id, ?1, c5 FROM saved_codex_fts WHERE c5 = ?2",
+                params![check.token, check.source_id],
+            )?;
+        }
+        conn.execute_batch(
+            "DELETE FROM codex_fts_content;
+             INSERT INTO codex_fts_content SELECT * FROM saved_codex_fts;
+             DROP TABLE saved_codex_fts;",
+        )?;
+        return Ok(());
+    }
     let surface_identifier = quote_sql_identifier(surface);
     let delete_all_sql =
         format!("INSERT INTO {surface_identifier}({surface_identifier}) VALUES('delete-all')");
@@ -2475,9 +2521,6 @@ fn replace_fts_index_with_only_manifest_tokens(
         );
         let source_rowid: i64 = conn.query_row(&source_sql, [check.source_id], |row| row.get(0))?;
         let insert_sql = match surface {
-            "codex_fts" => {
-                format!("INSERT INTO {surface_identifier}(rowid, aliases) VALUES (?1, ?2)")
-            }
             "snippets_fts" => {
                 format!("INSERT INTO {surface_identifier}(rowid, title) VALUES (?1, ?2)")
             }
@@ -2495,7 +2538,7 @@ fn replace_fts_index_with_only_manifest_tokens(
 }
 
 #[test]
-fn legacy_snapshot_rejects_partial_fts_index_corruption_with_external_content_check() {
+fn legacy_snapshot_rejects_partial_fts_index_corruption_with_integrity_check() {
     let _test_guard = serialize_liveness_test();
     for table in [
         "codex_fts",

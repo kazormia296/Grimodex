@@ -5667,7 +5667,10 @@ mod tests {
         "codex_entry_tags",
         "codex_fts",
         "codex_fts_config",
+        // Codex FTS の派生表。英語 FTS の shadow と同じく台帳外。
+        "codex_fts_content",
         "codex_fts_data",
+        "codex_fts_dirty",
         "codex_fts_docsize",
         "codex_fts_en",
         "codex_fts_en_config",

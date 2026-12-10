@@ -58,6 +58,8 @@ impl Database {
         limit: u32,
     ) -> anyhow::Result<Vec<serde_json::Value>> {
         let conn = self.lock_conn()?;
+        let codex_use_like = (scope == "all" || scope == "codex")
+            && crate::codex_fts::flush_codex_fts_dirty(&conn).is_err();
         register_summary_plain(&conn)?;
         let mut results: Vec<serde_json::Value> = Vec::new();
         let lim = limit.min(50) as i64;
@@ -153,7 +155,7 @@ impl Database {
         }
 
         if scope == "all" || scope == "codex" {
-            if use_like {
+            if use_like || codex_use_like {
                 let mut stmt = conn.prepare(
                     "SELECT id, name, COALESCE(summary, '')
                      FROM codex_entries
@@ -180,9 +182,9 @@ impl Database {
                 let sql = format!(
                     "SELECT e.id, e.name, COALESCE(e.summary, '')
                      FROM {fts}
-                     JOIN codex_entries e ON e.rowid = {fts}.rowid
+                     JOIN codex_entries e ON e.id = {fts}.entry_id
                      WHERE {fts} MATCH ?1 AND e.project_id = ?2
-                     ORDER BY rank LIMIT ?3"
+                     ORDER BY rank, e.rowid LIMIT ?3"
                 );
                 let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt.query_map(
@@ -381,8 +383,7 @@ impl Database {
     pub fn fts_rebuild(&self) -> anyhow::Result<()> {
         let conn = self.lock_conn()?;
         conn.execute_batch(
-            "INSERT INTO codex_fts(codex_fts) VALUES('rebuild');
-             INSERT INTO snippets_fts(snippets_fts) VALUES('rebuild');
+            "INSERT INTO snippets_fts(snippets_fts) VALUES('rebuild');
              INSERT INTO chat_messages_fts(chat_messages_fts) VALUES('rebuild');
              INSERT INTO tree_nodes_fts(tree_nodes_fts) VALUES('rebuild');
              INSERT INTO post_effect_annotations_fts(post_effect_annotations_fts) VALUES('rebuild');",
@@ -444,19 +445,27 @@ fn to_fts_match(raw: &str) -> String {
         .join(" OR ")
 }
 
-/// Repopulate every `_en` FTS table from scratch, restricted to English
-/// projects (`projects.language LIKE 'en%'`). `_en` tables are non-external,
-/// so a plain `DELETE FROM` + filtered `INSERT ... SELECT` is correct and the
-/// FTS5 `('rebuild')` external-content footgun does not apply.
+/// Repopulate the English FTS tables and refresh both Codex tokenizers.
 pub fn rebuild_en_fts_sql(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "DELETE FROM codex_fts_en;
-         INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content)
-           SELECT rowid, COALESCE(name,''), COALESCE(aliases,''), COALESCE(summary,''), COALESCE(tags_cache,''), COALESCE(content,'')
-           FROM codex_entries
-           WHERE project_id IN (SELECT id FROM projects WHERE language LIKE 'en%');
+    crate::codex_fts::rebuild_codex_fts(conn)?;
+    rebuild_en_fts_for_migration(conn, false)
+}
 
-         DELETE FROM snippets_fts_en;
+pub(super) fn rebuild_en_fts_for_migration(
+    conn: &Connection,
+    legacy_codex: bool,
+) -> rusqlite::Result<()> {
+    if legacy_codex {
+        conn.execute_batch(
+            "DELETE FROM codex_fts_en;
+             INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content)
+               SELECT rowid, COALESCE(name,''), COALESCE(aliases,''), COALESCE(summary,''), COALESCE(tags_cache,''), COALESCE(content,'')
+               FROM codex_entries
+               WHERE project_id IN (SELECT id FROM projects WHERE language LIKE 'en%');",
+        )?;
+    }
+    conn.execute_batch(
+        "DELETE FROM snippets_fts_en;
          INSERT INTO snippets_fts_en(rowid, title, content, tags_cache)
            SELECT rowid, COALESCE(title,''), COALESCE(content,''), COALESCE(tags_cache,'')
            FROM snippets
