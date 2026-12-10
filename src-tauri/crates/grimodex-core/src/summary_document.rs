@@ -160,7 +160,7 @@ pub struct LegacySummarySpan<'a> {
     pub from: i64,
     pub to: i64,
     pub source: &'a str,
-    pub timestamp: &'a str,
+    pub timestamp: Option<&'a str>,
     pub chat_message_id: Option<&'a str>,
     pub trace_id: Option<&'a str>,
 }
@@ -531,7 +531,7 @@ mod tests {
             from,
             to,
             source,
-            timestamp: "2026-01-01T00:00:00Z",
+            timestamp: Some("2026-01-01T00:00:00Z"),
             chat_message_id: Some("chat-1"),
             trace_id: Some("trace-1"),
         }
@@ -595,6 +595,29 @@ mod tests {
             panic!("expected an unchanged document");
         };
         assert_eq!(value.as_bytes(), stored.as_bytes());
+    }
+
+    #[test]
+    fn project_preserves_nullable_timestamps() {
+        let spans = [
+            LegacySummarySpan {
+                timestamp: None,
+                ..legacy_span(0, 1, "ai")
+            },
+            legacy_span(1, 2, "ai"),
+        ];
+        let (storage, invalid, overlaps) = project_plain("ab", &spans);
+        assert!(invalid.is_empty() && overlaps.is_empty());
+        let doc: Value = serde_json::from_str(&storage).unwrap();
+        let nodes = &doc["content"][0]["content"];
+        for (node, text, timestamp) in [
+            (&nodes[0], "a", Value::Null),
+            (&nodes[1], "b", json!("2026-01-01T00:00:00Z")),
+        ] {
+            assert_eq!(node["text"], text);
+            assert_eq!(node["marks"][0]["type"], "authorship");
+            assert_eq!(node["marks"][0]["attrs"].get("timestamp"), Some(&timestamp));
+        }
     }
 
     #[test]
