@@ -12,13 +12,13 @@ vi.mock("@/lib/tauri", async (importOriginal) => ({
   invoke: vi.fn(),
 }));
 
-it("exports chat messages and pins without including Mastra observations, working memory or vectors", async () => {
+it("exports chat messages and pins without including Mastra memory or pending approvals", async () => {
   const browser = await createBrowserMock({
     allowProtectedWriterTestFixtures: true,
   });
   vi.mocked(invoke).mockImplementation(browser.invoke);
-  const run = (sql: string) =>
-    browser.invoke("db_execute", { sql, params: [], method: "run" });
+  const run = (sql: string, params: string[] = []) =>
+    browser.invoke("db_execute", { sql, params, method: "run" });
   const input = {
     projectId: "archive-project",
     settings: DEFAULT_ZIP_EXPORT_SETTINGS,
@@ -35,6 +35,8 @@ it("exports chat messages and pins without including Mastra observations, workin
       "mastra_observational_memory",
       "mastra_memory_vector_indexes",
       "mastra_memory_vectors",
+      "agent_runs",
+      "agent_run_interactions",
     ] as const) {
       await run(contract.tables[table].createSql);
     }
@@ -51,7 +53,13 @@ it("exports chat messages and pins without including Mastra observations, workin
       "INSERT INTO chat_session_pinned_codex (id, session_id, codex_entry_id, with_children) VALUES ('pin', 'session', 'character', 1)",
     );
 
-    // Keep the export timestamp stable across the two calls.
+    await run(`INSERT INTO agent_runs
+                 (run_id, root_run_id, project_id, chat_session_id, turn_id, route,
+                  origin_user_message_id, model_provider_id, model_id, endpoint_hash, execution_owner, status)
+               VALUES ('archive-run', 'archive-run', 'archive-project', 'session', 'turn', 'mastra',
+                       'message', 'provider', 'model', 'endpoint-hash', 'owner', 'waiting_approval')`);
+
+    // Keep the export timestamp stable across all three calls.
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
     const before = unzipSync(await buildArchive(input));
@@ -67,6 +75,36 @@ it("exports chat messages and pins without including Mastra observations, workin
 
     const after = unzipSync(await buildArchive(input));
     expect(after).toStrictEqual(before);
+
+    const request = '{"title":"synthetic approval"}';
+    const targetBasis = '[{"contentHash":"synthetic-hash"}]';
+    await run(
+      `INSERT INTO agent_run_interactions
+         (interaction_id, run_id, root_run_id, chat_session_id, kind, tool_call_id,
+          tool_name, args_digest, request, target_basis, status)
+       VALUES ('approval', 'archive-run', 'archive-run', 'session', 'approval', 'tool-call',
+               'set_event_participants', 'args-digest', ?, ?, 'pending')`,
+      [request, targetBasis],
+    );
+    const approval = await browser.invoke<{ rows: unknown[] }>("db_execute", {
+      sql: `SELECT run_id, kind, status, request, target_basis FROM agent_run_interactions
+            WHERE interaction_id = 'approval'`,
+      params: [],
+      method: "all",
+    });
+    expect(approval.rows).toEqual([
+      {
+        run_id: "archive-run",
+        kind: "approval",
+        status: "pending",
+        request,
+        target_basis: targetBasis,
+      },
+    ]);
+
+    const afterApproval = unzipSync(await buildArchive(input));
+    expect(afterApproval).toStrictEqual(after);
+
     const chat = JSON.parse(strFromU8(after["chats/_orphan/session.json"]));
     expect(chat.messages).toEqual([
       expect.objectContaining({ id: "message", content: "公開する発言" }),
