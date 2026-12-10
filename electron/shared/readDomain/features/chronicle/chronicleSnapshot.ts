@@ -1,4 +1,5 @@
 import {
+  chronicleSceneMarker,
   classifyEventRelation,
   compareChronicleEvents,
 } from "./chronicleOrder.js";
@@ -497,7 +498,20 @@ export function assembleChronicleSnapshotText(args: {
     { ...args, anchor, characterIds },
     args.lang,
   );
-  const text = renderChronicleSnapshot(snapshot, args.lang);
+  const markOf = chronicleSceneMarker({
+    ...args,
+    sceneId: args.readingOrder.has(args.sceneId) ? args.sceneId : null,
+    anchor,
+  });
+  const selectedIds = new Set(snapshot.recentEvents.map((e) => e.eventId));
+  const concurrentIds = new Set(
+    args.events
+      .filter(
+        (e) => selectedIds.has(e.id) && markOf(e).position === "concurrent",
+      )
+      .map((e) => e.id),
+  );
+  const text = renderChronicleSnapshot(snapshot, args.lang, concurrentIds);
   return text.trim() ? text : undefined;
 }
 
@@ -505,6 +519,7 @@ export function assembleChronicleSnapshotText(args: {
 interface Labels {
   timeSeason: (season: string) => string;
   timeOrderOnly: string;
+  timeUndetermined: string;
   timeProxySuffix: string;
   precisionSuffix: (p: "approx" | "unknown") => string;
   charactersHeader: string;
@@ -512,6 +527,8 @@ interface Labels {
   age: (n: number) => string;
   location: (loc: string) => string;
   recentHeader: string;
+  concurrentHeader: string;
+  concurrentIntro: string;
   causalHeader: string;
   causalLine: (cause: string, effect: string) => string;
   offpageHeader: string;
@@ -523,6 +540,7 @@ const LABELS: Record<"ja" | "en", Labels> = {
   ja: {
     timeSeason: (s) => `作中時刻: ${s}`,
     timeOrderOnly: "作中時刻: 作中順序のみ（暦未設定）",
+    timeUndetermined: "作中時刻: 未確定",
     timeProxySuffix: "（近傍シーンから推定）",
     precisionSuffix: (p) =>
       p === "approx" ? "（日付はおおよそ）" : "（日付は不確実）",
@@ -530,7 +548,9 @@ const LABELS: Record<"ja" | "en", Labels> = {
     status: { alive: "存命", dead: "故人", unborn: "未誕生", unknown: "不明" },
     age: (n) => `${n}歳`,
     location: (loc) => `所在: ${loc}`,
-    recentHeader: "直近の出来事:",
+    recentHeader: "これまでの主な出来事:",
+    concurrentHeader: "同じ頃の出来事:",
+    concurrentIntro: "今の場面と同じ頃に進んでいる。前後は決められない。",
     causalHeader: "未回収の因果:",
     causalLine: (c, e) => `「${c}」→ いずれ「${e}」`,
     offpageHeader: "本文未描写の背景:",
@@ -541,6 +561,7 @@ const LABELS: Record<"ja" | "en", Labels> = {
   en: {
     timeSeason: (s) => `Story time: ${s}`,
     timeOrderOnly: "Story time: narrative order only (no calendar)",
+    timeUndetermined: "Story time: not determined",
     timeProxySuffix: " (estimated from a nearby scene)",
     precisionSuffix: (p) =>
       p === "approx" ? " (date approximate)" : " (date uncertain)",
@@ -553,7 +574,10 @@ const LABELS: Record<"ja" | "en", Labels> = {
     },
     age: (n) => `age ${n}`,
     location: (loc) => `location: ${loc}`,
-    recentHeader: "Recent events:",
+    recentHeader: "Main events so far:",
+    concurrentHeader: "Events around the same time:",
+    concurrentIntro:
+      "These run around the same time as the current scene; their order cannot be determined.",
     causalHeader: "Unresolved causes:",
     causalLine: (c, e) => `"${c}" → will lead to "${e}"`,
     offpageHeader: "Off-page background:",
@@ -586,6 +610,7 @@ interface RenderLevel {
   charDetail: boolean;
 }
 // 縮約の優先順（spec §C4: offpage → recent → 詳細 note → 相対時間 の順に削る）。
+// recent の枠は「同じ頃」と共有し、「同じ頃」の行から先に落ちる（M1a）。
 // 相対時間（時間距離）は note より整合性価値が高いので note の後に落とす。
 const RENDER_LEVELS: RenderLevel[] = [
   {
@@ -614,16 +639,22 @@ function renderAtLevel(
   snapshot: ChronicleSnapshot,
   L: Labels,
   o: RenderLevel,
+  concurrentIds?: ReadonlySet<string>,
 ): string {
   const lines: string[] = [];
   const precisionSuffix = (p: EventPrecision | null) =>
     p === "approx" || p === "unknown" ? L.precisionSuffix(p) : "";
-  const recent = snapshot.recentEvents.slice(0, o.recent);
+  // 直近の採用枠を共有し、縮約時は「同じ頃」の行から落とす。
+  const recent = snapshot.recentEvents
+    .filter((e) => !concurrentIds?.has(e.eventId))
+    .slice(0, o.recent);
+  const concurrent = snapshot.recentEvents
+    .filter((e) => concurrentIds?.has(e.eventId))
+    .slice(0, o.recent - recent.length);
   const offpage = snapshot.offpage.slice(0, o.offpage);
   const unrevealed = (e: SnapshotEvent) =>
     e.revealScene?.revealedToReader === false;
 
-  // 時刻（none は出さない）
   // 整形済み日付があればそれを基底に（proxy/precision suffix は従来通り付与）。
   // 無ければ season → 暦未設定なら順序のみ、の従来フォールバック。
   if (snapshot.time.source !== "none") {
@@ -648,8 +679,8 @@ function renderAtLevel(
   }
 
   // 出来事行: タイトル（相対時間）（note）。相対時間は note より前・先に消えない。
-  const eventLine = (e: SnapshotEvent): string =>
-    `- ${e.title}${o.dates && e.relTime ? `（${e.relTime}）` : ""}${
+  const eventLine = (e: SnapshotEvent, includeDate = o.dates): string =>
+    `- ${e.title}${includeDate && e.relTime ? `（${e.relTime}）` : ""}${
       o.notes && e.note ? `（${e.note}）` : ""
     }${precisionSuffix(e.precision)}${unrevealed(e) ? L.unrevealedSuffix : ""}`;
 
@@ -657,6 +688,13 @@ function renderAtLevel(
     lines.push(L.recentHeader);
     for (const e of recent) {
       lines.push(eventLine(e));
+    }
+  }
+
+  if (concurrent.length > 0) {
+    lines.push(L.concurrentHeader, L.concurrentIntro);
+    for (const e of concurrent) {
+      lines.push(eventLine(e, false));
     }
   }
 
@@ -677,15 +715,22 @@ function renderAtLevel(
     }
   }
 
-  if (recent.some(unrevealed) || offpage.some(unrevealed))
+  if (snapshot.time.source === "none" && lines.length > 0)
+    lines.unshift(L.timeUndetermined);
+
+  if (
+    recent.some(unrevealed) ||
+    concurrent.some(unrevealed) ||
+    offpage.some(unrevealed)
+  )
     lines.unshift(L.unrevealedInstruction);
 
   return lines.join("\n");
 }
 
 /**
- * 構造化スナップショットを LLM 向けテキストへ（push の static 注入と pull の tool で共用）。
- * ≤600 トークンに収まる最初の詳細度を採用（超過時は offpage→recent→note の順に縮約）。
+ * 構造化スナップショットを自動注入用のテキストへ。
+ * ≤600 トークンに収まる最初の詳細度を採用。
  *
  * NOTE: ここの ≤600 は `estimateTokens`（heuristic）による soft-cap。実送信時の
  * 予算の正本は contextBuilder 側で、CHRONICLE レイヤは `trimChronicleText` により
@@ -695,11 +740,12 @@ function renderAtLevel(
 export function renderChronicleSnapshot(
   snapshot: ChronicleSnapshot,
   lang: string,
+  concurrentIds?: ReadonlySet<string>,
 ): string {
   const L = LABELS[lang === "en" ? "en" : "ja"];
   let out = "";
   for (const level of RENDER_LEVELS) {
-    out = renderAtLevel(snapshot, L, level);
+    out = renderAtLevel(snapshot, L, level, concurrentIds);
     if (estimateTokens(out) <= RENDER_TOKEN_BUDGET) return out;
   }
   return out;

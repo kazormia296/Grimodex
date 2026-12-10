@@ -2269,6 +2269,34 @@ it("承認待ちの回を再開し、カード待ちで再中断してもう一�
   ]);
 });
 
+it("製品の記録器は承認待ちを再開して実行した後も DB の resumable を 1 に保つ", async () => {
+  const live = await openRunFixture({
+    responseSource: "approval",
+    aiOwnedTitle: true,
+  });
+  await sendFixtureResponse(live, [writeTool]);
+  const original = live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall);
+  await readFixtureApproval(live);
+  const f = await interruptFixture(live);
+  await expect(raceDeadline(original, 5_000)).resolves.toEqual({
+    ok: true,
+    value: { kind: "aborted" },
+  });
+  await expect(f.route(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", runId: f.runId },
+  });
+  await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
+    recorded,
+  );
+  const grant = await approveFixtureWrite(f);
+  await expect(writeFixtureForeshadow(f, grant)).resolves.toMatchObject({
+    ok: true,
+  });
+  expect(readWriteLedger(f)).toMatchObject({ executionState: "committed" });
+  expect(f.snapshot().run).toMatchObject({ resumable: 1 });
+});
+
 it.each([true, false])(
   "却下した回は、固定の結果で再開できる（結果の記録: %s）",
   async (recordRejectedResult) => {
