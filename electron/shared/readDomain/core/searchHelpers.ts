@@ -106,6 +106,29 @@ export function buildLikeOrCondition(
   return condition;
 }
 
+/** SQLite LIKE '%token%': ASCII case folding and wildcards over Unicode code points. */
+export function likeContains(text: string, token: string): boolean {
+  const fold = (s: string) => s.replace(/[A-Z]/gu, (c) => c.toLowerCase());
+  const [haystack = ""] = fold(text).split("\0", 1);
+  const [needle = "", nul] = fold(token).split("\0", 2);
+  // Match the runs between % in order to avoid backtracking across wildcards.
+  const runs = needle.split("%");
+  let end = 0;
+  for (const [i, run] of runs.entries()) {
+    const literal = run
+      .replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")
+      .replace(/_/gu, ".");
+    const pattern = new RegExp(
+      literal + (nul !== undefined && i === runs.length - 1 ? "$" : ""),
+      "gsu",
+    );
+    pattern.lastIndex = end;
+    if (!pattern.test(haystack)) return false;
+    end = pattern.lastIndex;
+  }
+  return true;
+}
+
 /** The rows in the order of `ids`; an id with no row is left out. */
 export function orderByIds<T extends { id: string }>(
   rows: T[],

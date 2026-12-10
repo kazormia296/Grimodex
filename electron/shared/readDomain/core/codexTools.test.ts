@@ -377,7 +377,68 @@ describe("result strings and shape", () => {
   });
 });
 
+// `ab` と `c` は装飾境界をまたぐ。Rust と同様に content が type より先。
+const splitSummary = JSON.stringify({
+  content: [
+    {
+      type: "paragraph",
+      content: [
+        { type: "text", text: "ab", marks: [{ type: "bold" }] },
+        { type: "text", text: "c" },
+      ],
+    },
+  ],
+  type: "doc",
+});
+
 describe("search_codex", () => {
+  it("only matches document text, across marks and regardless of key order", async () => {
+    const h = harness({
+      entries: [
+        { id: "split", name: "One", summary: splitSummary },
+        { id: "doc", name: "Two", summary: summaryDocFromPlain("ABC") },
+        { id: "null", name: "Three", summary: null },
+        { id: "foreign", name: "Four", summary: splitSummary, project: "p-b" },
+      ],
+    });
+    for (const key of ["paragraph", "type", "content"]) {
+      expect(ids(await searchCodex(h.ctx, { query: `${key} 甲` }))).toEqual([]);
+    }
+    expect(ids(await searchCodex(h.ctx, { query: "a_c 甲" }))).toEqual([
+      "split",
+      "doc",
+    ]);
+    expect(h.fts).not.toHaveBeenCalled();
+  });
+
+  it("still compares a brace-leading malformed summary as literal text", async () => {
+    const h = harness({
+      entries: [
+        { id: "doc", name: "One", summary: splitSummary },
+        { id: "broken", name: "Two", summary: '{"type":"doc"' },
+        { id: "null", name: "Three", summary: null },
+      ],
+    });
+    expect(ids(await searchCodex(h.ctx, { query: "type 甲" }))).toEqual([
+      "broken",
+    ]);
+  });
+
+  it("drops a hidden summary-only hit after applying the combined limit", async () => {
+    const h = harness({
+      entries: [
+        { id: "hidden", name: "One", summary: splitSummary, mode: "hidden" },
+        ...Array.from({ length: 20 }, (_, i) => ({
+          id: `visible-${i}`,
+          name: "Two",
+          summary: splitSummary,
+        })),
+      ],
+    });
+    expect(ids(await searchCodex(h.ctx, { query: "abc 甲" }))).toEqual(
+      Array.from({ length: 19 }, (_, i) => `visible-${i}`),
+    );
+  });
   it.each(["検", "テスト"])(
     "returns plain sparse and dense summaries for %s",
     async (query) => {
@@ -455,10 +516,15 @@ describe("search_codex", () => {
     expect(h.sent[0]!.params).toEqual([
       "p-a",
       ...["dragon", "ab"].flatMap((t) =>
-        Array.from({ length: 5 }, () => `%${t}%`),
+        Array.from({ length: 4 }, () => `%${t}%`),
       ),
+      "{%",
+      "%dragon%",
+      "%ab%",
       20,
     ]);
+    expect(h.sent[1]!.params).toEqual(["p-a", "{%"]);
+    expect(h.sent[1]!.sql).not.toMatch(/limit/iu);
     expect(ids(result)).toContain("pub");
   });
 
@@ -713,7 +779,67 @@ describe("the hidden decision in list_codex_by_type, search_codex_by_tags and fi
   });
 });
 
+describe("Codex LIKE merge", () => {
+  it.each([2, 21])(
+    "keeps Q1 in order before deduplicated Q2 and cuts at 20 (%s Q1 hits)",
+    async (count) => {
+      const plain = Array.from({ length: count - 1 }, (_, i) => ({
+        id: `plain-${i}`,
+        name: "Entry",
+        summary: "test abc",
+      }));
+      const docs = [
+        { id: "only-q2", name: "One", summary: summaryDocFromPlain("abc") },
+        { id: "both", name: "abc", summary: splitSummary },
+      ];
+      const expected = ["both", ...plain.map(({ id }) => id), "only-q2"].slice(
+        0,
+        20,
+      );
+      const baseline = harness({ entries: plain });
+      expect(ids(await searchCodex(baseline.ctx, { query: "abc 甲" }))).toEqual(
+        plain.map(({ id }) => id).slice(0, 20),
+      );
+      const search = harness({ entries: [...docs, ...plain] });
+      expect(ids(await searchCodex(search.ctx, { query: "abc 甲" }))).toEqual(
+        expected,
+      );
+      const related = harness({
+        entries: [...docs, ...plain, { id: "src", name: "abc" }],
+      });
+      expect(ids(await findRelatedEntries(related.ctx, { id: "src" }))).toEqual(
+        expected,
+      );
+    },
+  );
+});
+
 describe("find_related_entries", () => {
+  it("matches the source's name and aliases against document text, with project, type and self filters", async () => {
+    const h = harness({
+      entries: [
+        { id: "src", name: "ABC", summary: splitSummary, aliases: '["def"]' },
+        { id: "split", name: "One", summary: splitSummary },
+        { id: "doc", name: "Two", summary: summaryDocFromPlain("def") },
+        { id: "foreign", name: "Three", summary: splitSummary, project: "p-b" },
+        { id: "place", name: "Four", summary: splitSummary, type: "place" },
+        { id: "hidden", name: "Five", summary: splitSummary, mode: "hidden" },
+      ],
+    });
+    expect(
+      ids(await findRelatedEntries(h.ctx, { id: "src", type: "character" })),
+    ).toEqual(["split", "doc"]);
+  });
+
+  it("does not match document structure to the source's name or aliases", async () => {
+    const h = harness({
+      entries: [
+        { id: "src", name: "paragraph", aliases: '["type","content"]' },
+        { id: "doc", name: "Test", summary: splitSummary },
+      ],
+    });
+    expect(ids(await findRelatedEntries(h.ctx, { id: "src" }))).toEqual([]);
+  });
   const dragonEntries: Entry[] = [
     {
       id: "src",
@@ -757,16 +883,21 @@ describe("find_related_entries", () => {
       id: "src",
       type: " place ",
     });
-    const related = h.sent.find((s) => /like/iu.test(s.sql))!;
-    expect(related.params).toEqual([
+    const [related, candidates] = h.sent.filter((s) => /like/iu.test(s.sql));
+    expect(related!.params).toEqual([
       "p-a",
       "src",
-      ...["Dragon", "Wyrm"].flatMap((t) =>
-        Array.from({ length: 4 }, () => `%${t}%`),
-      ),
       "place",
+      ...["Dragon", "Wyrm"].flatMap((t) =>
+        Array.from({ length: 3 }, () => `%${t}%`),
+      ),
+      "{%",
+      "%Dragon%",
+      "%Wyrm%",
       20,
     ]);
+    expect(candidates!.params).toEqual(["p-a", "src", "place", "{%"]);
+    expect(candidates!.sql).not.toMatch(/limit/iu);
     expect(ids(result)).toEqual(["r1"]);
     expect(result.summary).toBe("1 related to Dragon (type=place)");
     const none = await findRelatedEntries(
