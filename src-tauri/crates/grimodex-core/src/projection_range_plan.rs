@@ -2,20 +2,11 @@
 
 use std::collections::BTreeMap;
 
-/// 呼び手が確認した識別子。欄は作品・所有者・Phase 等を含む実際の格納先、
-/// 版は版 ID または検証済みの内容 digest（本文そのものではない）、座標は旧 writer の方式。
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Basis<'a> {
-    pub(crate) field: &'a str,
-    pub(crate) version: &'a str,
-    pub(crate) coordinates: &'a str,
-}
-
-impl Basis<'_> {
-    fn is_other_stored_value(self, target: Self) -> bool {
-        (!self.field.trim().is_empty() && self.field != target.field)
-            || (!self.version.trim().is_empty() && self.version != target.version)
-    }
+/// ID の名前空間、または内容 digest の方式・対象・表記が対象文書と比較可能な根拠だけを渡す。
+#[derive(Clone, Copy)]
+pub(crate) enum Version<'a> {
+    Id(&'a str),
+    Digest(&'a str),
 }
 
 #[derive(Clone, Copy)]
@@ -28,14 +19,21 @@ pub(crate) enum Coverage {
 /// 欄の読み手で検証済みの、旧座標を進める text だけを文書順に渡す。
 /// Marked は既存の出典、Excluded は出典がなく新しい印を置けない text。
 pub(crate) struct Document<'a> {
-    pub(crate) basis: Basis<'a>,
+    /// 作品・所有者・Phase 等を含む実際の格納先と、旧 writer の座標方式。
+    pub(crate) field: &'a str,
+    pub(crate) coordinates: &'a str,
+    /// この保存値について確認できたものだけを渡す。両方あれば同じ版の根拠。
+    pub(crate) version_id: Option<&'a str>,
+    pub(crate) content_digest: Option<&'a str>,
     pub(crate) runs: &'a [(&'a str, Coverage)],
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Row<'a> {
-    /// 根拠が一つでも欠けたときは None。範囲が収まることは根拠にならない。
-    pub(crate) basis: Option<Basis<'a>>,
+    /// 確認できた根拠を個別に渡す。不明な項目だけが None。範囲や本文長から補わない。
+    pub(crate) field: Option<&'a str>,
+    pub(crate) version: Option<Version<'a>>,
+    pub(crate) coordinates: Option<&'a str>,
     pub(crate) from: i64,
     pub(crate) to: i64,
     pub(crate) attributes_compatible: bool,
@@ -55,6 +53,35 @@ pub(crate) enum Outcome {
     DocumentHeld,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Binding {
+    Target,
+    OtherValue,
+    Unconfirmed,
+}
+
+fn compare(left: Option<&str>, right: Option<&str>) -> Option<bool> {
+    let (left, right) = (left?, right?);
+    (!left.trim().is_empty() && !right.trim().is_empty()).then_some(left == right)
+}
+
+impl Row<'_> {
+    fn binding(&self, doc: &Document<'_>) -> Binding {
+        let field = compare(self.field, Some(doc.field));
+        let version = match self.version {
+            Some(Version::Id(id)) => compare(Some(id), doc.version_id),
+            Some(Version::Digest(digest)) => compare(Some(digest), doc.content_digest),
+            None => None,
+        };
+        let coordinates = compare(self.coordinates, Some(doc.coordinates));
+        match (field, version, coordinates) {
+            (Some(false), _, _) | (_, Some(false), _) => Binding::OtherValue,
+            (Some(true), Some(true), Some(true)) => Binding::Target,
+            _ => Binding::Unconfirmed,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Prefix {
     marked: i64,
@@ -62,11 +89,11 @@ struct Prefix {
 }
 
 // 要求された端点にだけ累計を残す。文書の長さや text の分割数に比例する表は作らない。
-fn boundaries(doc: &Document<'_>, rows: &[Row<'_>]) -> BTreeMap<i64, Option<Prefix>> {
+fn boundaries(doc: &Document<'_>, rows: &[(&Row<'_>, Binding)]) -> BTreeMap<i64, Option<Prefix>> {
     let mut points: BTreeMap<_, _> = rows
         .iter()
-        .filter(|r| r.basis == Some(doc.basis))
-        .flat_map(|r| [(r.from, None), (r.to, None)])
+        .filter(|(_, binding)| *binding == Binding::Target)
+        .flat_map(|(r, _)| [(r.from, None), (r.to, None)])
         .collect();
     let mut chars = doc
         .runs
@@ -92,16 +119,19 @@ fn boundaries(doc: &Document<'_>, rows: &[Row<'_>]) -> BTreeMap<i64, Option<Pref
     points
 }
 
-fn conflicts(target: Basis<'_>, rows: &[Row<'_>]) -> Vec<Option<Outcome>> {
+fn conflicts(rows: &[(&Row<'_>, Binding)]) -> Vec<Option<Outcome>> {
     let mut ranges = Vec::new();
     let mut unmapped = false;
-    for (i, r) in rows.iter().enumerate().filter(|(_, r)| r.from != r.to) {
-        match r.basis {
+    for (i, (r, binding)) in rows.iter().enumerate() {
+        if r.from == r.to {
+            continue;
+        }
+        match binding {
             // 不正行も同じ座標なら競合し得る。逆順は競合検出だけに両端の間を使う。
-            Some(b) if b == target => ranges.push((r.from.min(r.to), r.from.max(r.to), i)),
-            Some(b) if b.is_other_stored_value(target) => (),
+            Binding::Target => ranges.push((r.from.min(r.to), r.from.max(r.to), i)),
+            Binding::OtherValue => (),
             // 座標間の対応表はない。対象値の行かもしれなければ、端点で競合を否定しない。
-            _ => unmapped = true,
+            Binding::Unconfirmed => unmapped = true,
         }
     }
     ranges.sort_unstable();
@@ -121,17 +151,14 @@ pub(crate) fn plan(document: Option<&Document<'_>>, rows: &[Row<'_>]) -> Vec<Out
     let Some(doc) = document else {
         return vec![Outcome::DocumentHeld; rows.len()];
     };
-    if [doc.basis.field, doc.basis.version, doc.basis.coordinates]
-        .iter()
-        .any(|id| id.trim().is_empty())
-    {
-        return vec![Outcome::UnconfirmedBasis; rows.len()];
-    }
-    let points = boundaries(doc, rows);
-    rows.iter()
-        .zip(conflicts(doc.basis, rows))
-        .map(|(row, conflict)| {
-            if row.basis != Some(doc.basis) {
+    let bound: Vec<_> = rows.iter().map(|r| (r, r.binding(doc))).collect();
+    let points = boundaries(doc, &bound);
+    let conflicts = conflicts(&bound);
+    bound
+        .into_iter()
+        .zip(conflicts)
+        .map(|((row, binding), conflict)| {
+            if binding != Binding::Target {
                 return Outcome::UnconfirmedBasis;
             }
             let (Some(start), Some(end)) = (points[&row.from], points[&row.to]) else {

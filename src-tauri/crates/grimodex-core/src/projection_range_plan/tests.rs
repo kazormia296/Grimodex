@@ -1,16 +1,20 @@
-use super::{plan, Basis, Coverage, Document, Outcome, Row};
+use super::{plan, Coverage, Document, Outcome, Row, Version};
 use Coverage::{Excluded, Marked, Writable};
 use Outcome::{Empty, FillUnmarked, FullyCovered, InvalidRange, New, Overlap, UnconfirmedBasis};
 
-const BASIS: Basis<'static> = Basis {
+const DOC: Document<'static> = Document {
     field: "p1/entry1/phase1/body",
-    version: "v1",
     coordinates: "writer-text-utf16",
+    version_id: Some("v1"),
+    content_digest: None,
+    runs: &[("x", Writable)],
 };
 
 fn row(from: i64, to: i64) -> Row<'static> {
     Row {
-        basis: Some(BASIS),
+        field: Some(DOC.field),
+        coordinates: Some(DOC.coordinates),
+        version: DOC.version_id.map(Version::Id),
         from,
         to,
         attributes_compatible: true,
@@ -30,7 +34,6 @@ fn expect_plan(doc: Option<&Document<'_>>, cases: &[(Row<'_>, Outcome)]) {
 #[test]
 fn mixed_coverage_is_classified_for_each_whole_row() {
     let doc = Document {
-        basis: BASIS,
         runs: &[
             ("ab", Writable),
             ("😀", Marked),
@@ -42,6 +45,7 @@ fn mixed_coverage_is_classified_for_each_whole_row() {
             ("j", Marked),
             ("kl", Writable),
         ],
+        ..DOC
     };
     expect_plan(
         Some(&doc),
@@ -62,8 +66,8 @@ fn mixed_coverage_is_classified_for_each_whole_row() {
 #[test]
 fn endpoints_are_exact_even_for_empty_rows() {
     let doc = Document {
-        basis: BASIS,
         runs: &[("a😀bc", Writable)],
+        ..DOC
     };
     expect_plan(
         Some(&doc),
@@ -92,8 +96,8 @@ fn endpoints_are_exact_even_for_empty_rows() {
 #[test]
 fn duplicates_containment_chains_and_adjacency_have_no_ordered_winner() {
     let doc = Document {
-        basis: BASIS,
         runs: &[("abcdefghijkl", Writable)],
+        ..DOC
     };
     expect_plan(
         Some(&doc),
@@ -113,8 +117,8 @@ fn duplicates_containment_chains_and_adjacency_have_no_ordered_winner() {
 #[test]
 fn unknown_binding_or_incompatible_attributes_do_not_clear_a_competing_row() {
     let doc = Document {
-        basis: BASIS,
         runs: &[("abcd", Writable)],
+        ..DOC
     };
     let bad_attrs = Row {
         attributes_compatible: false,
@@ -129,25 +133,43 @@ fn unknown_binding_or_incompatible_attributes_do_not_clear_a_competing_row() {
             (row(3, 4), New),
         ],
     );
-    for basis in [
-        None,
-        Some(Basis {
-            field: " ",
-            ..BASIS
-        }),
-        Some(Basis {
-            version: "",
-            ..BASIS
-        }),
-        Some(Basis {
-            coordinates: "",
-            ..BASIS
-        }),
+    let unknown = Row {
+        field: None,
+        version: None,
+        coordinates: None,
+        ..row(1, 2)
+    };
+    for unconfirmed in [
+        unknown,
+        Row {
+            field: Some(DOC.field),
+            ..unknown
+        },
+        Row {
+            version: Some(Version::Id("v1")),
+            ..unknown
+        },
+        Row {
+            coordinates: Some(DOC.coordinates),
+            ..unknown
+        },
+        Row {
+            field: Some(" "),
+            ..row(1, 2)
+        },
+        Row {
+            version: Some(Version::Id("")),
+            ..row(1, 2)
+        },
+        Row {
+            coordinates: Some(""),
+            ..row(1, 2)
+        },
     ] {
         expect_plan(
             Some(&doc),
             &[
-                (Row { basis, ..row(1, 2) }, UnconfirmedBasis),
+                (unconfirmed, UnconfirmedBasis),
                 (row(0, 2), UnconfirmedBasis),
                 (bad_attrs, Outcome::IncompatibleAttributes),
                 (row(2, 3), Overlap), // 同じ座標で確認できた重複は残す
@@ -162,19 +184,16 @@ fn unknown_binding_or_incompatible_attributes_do_not_clear_a_competing_row() {
 #[test]
 fn rows_after_a_beat_cannot_be_compared_across_coordinate_systems() {
     let counting = Document {
-        basis: BASIS,
         runs: &[("b", Excluded), ("x", Writable)],
+        ..DOC
     };
     let skipping = Document {
-        basis: Basis {
-            coordinates: "skip-beats-utf16",
-            ..BASIS
-        },
-        runs: &[("x", Writable)],
+        coordinates: "skip-beats-utf16",
+        ..DOC
     };
     let counted = row(1, 2);
     let skipped = Row {
-        basis: Some(skipping.basis),
+        coordinates: Some(skipping.coordinates),
         ..row(0, 1)
     };
     for (doc, target, other) in [(&counting, counted, skipped), (&skipping, skipped, counted)] {
@@ -200,31 +219,112 @@ fn rows_after_a_beat_cannot_be_compared_across_coordinate_systems() {
 
 #[test]
 fn identical_offsets_from_another_stored_field_or_version_do_not_compete() {
-    let doc = Document {
-        basis: BASIS,
-        runs: &[("x", Writable)],
+    let by_id = row(0, 1);
+    let other_phase = Row {
+        field: Some("p1/entry1/phase2/body"),
+        ..by_id
     };
-    for basis in [
-        Basis {
-            field: "p1/entry1/phase2/body",
-            ..BASIS
-        },
-        Basis {
-            version: "v2",
-            ..BASIS
-        },
+    expect_plan(Some(&DOC), &[(by_id, New), (other_phase, UnconfirmedBasis)]);
+    let digest_doc = Document {
+        version_id: None,
+        content_digest: Some("digest-1"),
+        ..DOC
+    };
+    let by_digest = Row {
+        version: Some(Version::Digest("digest-1")),
+        ..by_id
+    };
+    for (doc, target, version) in [
+        (&DOC, by_id, Version::Id("v2")),
+        (&digest_doc, by_digest, Version::Digest("digest-2")),
+    ] {
+        let other = Row {
+            version: Some(version),
+            ..target
+        };
+        for r in [
+            other,
+            Row {
+                field: None,
+                coordinates: None,
+                ..other
+            },
+        ] {
+            expect_plan(Some(doc), &[(target, New), (r, UnconfirmedBasis)]);
+        }
+    }
+}
+
+#[test]
+fn unlinked_id_and_digest_do_not_prove_a_match_or_a_different_version() {
+    for digest in ["digest-1", "v1"] {
+        let digest_doc = Document {
+            version_id: None,
+            content_digest: Some(digest),
+            ..DOC
+        };
+        let by_id = row(0, 1);
+        let by_digest = Row {
+            version: Some(Version::Digest(digest)),
+            ..by_id
+        };
+        for (doc, target, unlinked) in [(&DOC, by_id, by_digest), (&digest_doc, by_digest, by_id)] {
+            expect_plan(
+                Some(doc),
+                &[(target, UnconfirmedBasis), (unlinked, UnconfirmedBasis)],
+            );
+            expect_plan(Some(doc), &[(unlinked, UnconfirmedBasis)]);
+            expect_plan(Some(doc), &[(target, New)]);
+        }
+    }
+}
+
+#[test]
+fn verified_id_and_digest_share_boundaries_conflicts_and_coverage() {
+    let doc = Document {
+        content_digest: Some("digest-1"),
+        runs: &[("x", Writable), ("😀", Marked)],
+        ..DOC
+    };
+    let by_digest = Row {
+        version: Some(Version::Digest("digest-1")),
+        ..row(0, 1)
+    };
+    expect_plan(Some(&doc), &[(row(0, 1), Overlap), (by_digest, Overlap)]);
+    expect_plan(
+        Some(&doc),
+        &[
+            (row(0, 1), New),
+            (
+                Row {
+                    from: 1,
+                    to: 3,
+                    ..by_digest
+                },
+                FullyCovered,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_known_other_field_alone_rules_out_competition() {
+    let other = Row {
+        field: Some("p1/entry1/phase2/body"),
+        version: None,
+        coordinates: None,
+        ..row(0, 1)
+    };
+    for version in [
+        None,
+        Some(Version::Id("v1")),
+        Some(Version::Digest("digest-1")),
     ] {
         expect_plan(
-            Some(&doc),
+            Some(&DOC),
             &[
                 (row(0, 1), New),
-                (
-                    Row {
-                        basis: Some(basis),
-                        ..row(0, 1)
-                    },
-                    UnconfirmedBasis,
-                ),
+                (Row { version, ..other }, UnconfirmedBasis),
             ],
         );
     }
@@ -233,58 +333,60 @@ fn identical_offsets_from_another_stored_field_or_version_do_not_compete() {
 #[test]
 fn equal_lengths_or_identical_offsets_are_not_binding_evidence() {
     let old = Document {
-        basis: BASIS,
         runs: &[("ab", Writable)],
+        ..DOC
     };
     let replaced = Document {
-        basis: Basis {
-            version: "v2",
-            ..BASIS
-        },
+        version_id: Some("v2"),
         runs: &[("cd", Writable)],
+        ..DOC
     };
     let other_phase = Document {
-        basis: Basis {
-            field: "p1/entry1/phase2/body",
-            ..BASIS
-        },
-        runs: old.runs,
+        field: "p1/entry1/phase2/body",
+        ..old
     };
     let other_coordinates = Document {
-        basis: Basis {
-            coordinates: "other-writer",
-            ..BASIS
-        },
-        runs: old.runs,
+        coordinates: "other-writer",
+        ..old
     };
     expect_plan(Some(&old), &[(row(0, 2), New)]);
     for doc in [&replaced, &other_phase, &other_coordinates] {
         expect_plan(Some(doc), &[(row(0, 2), UnconfirmedBasis)]);
     }
-    for basis in [
-        Basis { field: "", ..BASIS },
-        Basis {
+    for doc in [
+        Document { field: "", ..old },
+        Document {
             field: " \t",
-            ..BASIS
+            ..old
         },
-        Basis {
-            version: "",
-            ..BASIS
+        Document {
+            version_id: Some(""),
+            ..old
         },
-        Basis {
+        Document {
+            version_id: None,
+            ..old
+        },
+        Document {
+            version_id: None,
+            content_digest: Some(" "),
+            ..old
+        },
+        Document {
             coordinates: "",
-            ..BASIS
+            ..old
         },
     ] {
-        let doc = Document {
-            basis,
-            runs: old.runs,
-        };
         expect_plan(
             Some(&doc),
             &[(
                 Row {
-                    basis: Some(basis),
+                    field: Some(doc.field),
+                    version: doc
+                        .version_id
+                        .map(Version::Id)
+                        .or_else(|| doc.content_digest.map(Version::Digest)),
+                    coordinates: Some(doc.coordinates),
                     ..row(0, 2)
                 },
                 UnconfirmedBasis,
@@ -305,10 +407,7 @@ fn equal_lengths_or_identical_offsets_are_not_binding_evidence() {
 fn long_reversed_chain_has_no_surviving_member() {
     const N: usize = 16_384;
     let runs = vec![("a", Writable); N + 1];
-    let doc = Document {
-        basis: BASIS,
-        runs: &runs,
-    };
+    let doc = Document { runs: &runs, ..DOC };
     let rows: Vec<_> = (0..N as i64).rev().map(|i| row(i, i + 2)).collect();
     let outcomes = plan(Some(&doc), &rows);
     assert_eq!(outcomes.len(), N);
