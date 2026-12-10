@@ -2,10 +2,11 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import { toast } from "sonner";
-import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import type { CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import { SceneSelector } from "./SceneSelector";
+import { PhaseSummaryEditor } from "./PhaseSummaryEditor";
+import { samePhaseSummary, trimPhaseSummary } from "./phaseSummaryDocument";
 import { AnimatedOverlay } from "@/components/ui/animated-overlay";
 import { useTreeStore } from "@/features/tree/treeStore";
 
@@ -19,7 +20,7 @@ function useDraft<V, B = V>() {
   const [draft, setDraft] = useState<Draft<V, B> | null>(null);
   const change = (value: V, stored: B) =>
     setDraft((prev) => ({ value, base: prev ? prev.base : stored }));
-  return [draft, change] as const;
+  return [draft, change, () => setDraft(null)] as const;
 }
 
 interface PhaseDialogProps {
@@ -43,7 +44,16 @@ interface PhaseDialogProps {
   isSelectableAnchor?: (nodeId: string) => boolean;
 }
 
-export function PhaseDialog({
+export function PhaseDialog(props: PhaseDialogProps) {
+  return (
+    <PhaseDialogFields
+      key={`${props.entryId}:${props.phase?.id ?? ""}`}
+      {...props}
+    />
+  );
+}
+
+function PhaseDialogFields({
   entryId,
   phase,
   onClose,
@@ -66,7 +76,7 @@ export function PhaseDialog({
         : undefined,
     ) ?? phase;
   const storedLabel = current?.label ?? "";
-  const storedSummary = summaryPlainOrNull(current?.summaryOverride ?? null);
+  const storedSummary = current?.summaryOverride ?? null;
   const storedContent = current?.contentOverride ?? null;
   const storedExposure = current?.contextModeOverride ?? null;
 
@@ -100,7 +110,7 @@ export function PhaseDialog({
   const aiExposureValue = exposureDraft?.value ?? storedExposure ?? "";
 
   // Override fields: チェックで有効化
-  const [summaryDraft, changeSummary] = useDraft<
+  const [summaryDraft, changeSummary, resetSummary] = useDraft<
     { enabled: boolean; text: string },
     string | null
   >();
@@ -108,6 +118,17 @@ export function PhaseDialog({
     ? summaryDraft.value.enabled
     : storedSummary !== null;
   const summaryValue = summaryDraft?.value.text ?? storedSummary ?? "";
+  const toggleSummary = (enabled: boolean) => {
+    if (
+      summaryDraft &&
+      enabled === (summaryDraft.base !== null) &&
+      summaryValue === (summaryDraft.base ?? "")
+    ) {
+      resetSummary();
+    } else {
+      changeSummary({ enabled, text: summaryValue }, storedSummary);
+    }
+  };
   const [contentDraft, changeContent] = useDraft<boolean, string | null>();
   const contentEnabled = contentDraft?.value ?? storedContent !== null;
 
@@ -129,13 +150,13 @@ export function PhaseDialog({
         anchorNodeId,
         contextModeOverride: aiExposureValue === "" ? null : aiExposureValue,
       };
-      const summaryOverride = summaryEnabled ? summaryValue.trim() || "" : null;
       const seedContent = () =>
         resolveCurrentContent?.(anchorNodeId, phase?.id) ?? null;
       if (isEditing) {
-        const list = usePhaseStore.getState().phasesByEntry[phase.entryId];
-        // 一覧にあるのに行が無ければ削除されている。開いた時の写しで比べて書かない。
-        const row = list ? list.find((p) => p.id === phase.id) : phase;
+        // 行や一覧が消えた時は、開いた時の写しで比べて書かない。
+        const row = usePhaseStore
+          .getState()
+          .phasesByEntry[phase.entryId]?.find((p) => p.id === phase.id);
         if (!row) {
           toast.error(t("phase.updateMissing"));
           return;
@@ -147,17 +168,15 @@ export function PhaseDialog({
         // 遅延保存が着くのは普通の順）。
         const take = <K extends keyof typeof changed>(
           key: K,
-          draft: { base: unknown } | null,
+          draft: { base: string | null } | null,
           next: () => NonNullable<(typeof changed)[K]> | null,
         ) => {
           if (!draft) return;
           const value = next();
-          const stored =
-            key === "summaryOverride"
-              ? summaryPlainOrNull(row.summaryOverride)
-              : row[key];
-          if (value === stored) return;
-          if (stored !== draft.base) overwrites = true;
+          const stored = row[key];
+          const same = key === "summaryOverride" ? samePhaseSummary : Object.is;
+          if (same(value, stored)) return;
+          if (!same(stored, draft.base)) overwrites = true;
           else changed[key] = value as (typeof changed)[K];
         };
         take("label", labelDraft, () => data.label);
@@ -167,7 +186,14 @@ export function PhaseDialog({
           exposureDraft,
           () => data.contextModeOverride,
         );
-        take("summaryOverride", summaryDraft, () => summaryOverride);
+        const rawSummary = summaryEnabled ? summaryValue : null;
+        if (summaryDraft && !samePhaseSummary(rawSummary, summaryDraft.base)) {
+          const summaryOverride =
+            rawSummary === null ? null : trimPhaseSummary(rawSummary);
+          if (rawSummary === null || summaryOverride !== null) {
+            take("summaryOverride", summaryDraft, () => summaryOverride);
+          }
+        }
         // 本文の上書きを足す時、先に誰かが書いていればそれを残す。
         take("contentOverride", contentDraft, () =>
           contentEnabled ? (row.contentOverride ?? seedContent()) : null,
@@ -187,7 +213,7 @@ export function PhaseDialog({
         await createPhase({
           entryId,
           ...data,
-          summaryOverride,
+          summaryOverride: summaryEnabled ? summaryValue.trim() : null,
           contentOverride: contentEnabled ? seedContent() : null,
         });
       }
@@ -302,32 +328,35 @@ export function PhaseDialog({
                   <input
                     type="checkbox"
                     checked={summaryEnabled}
-                    onChange={(e) =>
-                      changeSummary(
-                        { enabled: e.target.checked, text: summaryValue },
-                        storedSummary,
-                      )
-                    }
+                    onChange={(e) => toggleSummary(e.target.checked)}
                     className="h-3.5 w-3.5 rounded accent-primary"
                   />
                   <span className="text-xs font-medium">
                     {t("phase.summary")}
                   </span>
                 </label>
-                {summaryEnabled && (
-                  <textarea
-                    value={summaryValue}
-                    onChange={(e) =>
-                      changeSummary(
-                        { enabled: true, text: e.target.value },
-                        storedSummary,
-                      )
-                    }
-                    rows={2}
-                    className="mt-1.5 w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-sm"
-                    placeholder={t("phase.summaryPlaceholder")}
-                  />
-                )}
+                {summaryEnabled &&
+                  (isEditing ? (
+                    <PhaseSummaryEditor
+                      value={summaryValue}
+                      onChange={(text) =>
+                        changeSummary({ enabled: true, text }, storedSummary)
+                      }
+                    />
+                  ) : (
+                    <textarea
+                      value={summaryValue}
+                      onChange={(e) =>
+                        changeSummary(
+                          { enabled: true, text: e.target.value },
+                          storedSummary,
+                        )
+                      }
+                      rows={2}
+                      className="mt-1.5 w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-sm"
+                      placeholder={t("phase.summaryPlaceholder")}
+                    />
+                  ))}
               </div>
 
               {/* Content */}

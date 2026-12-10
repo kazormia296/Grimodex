@@ -99,7 +99,7 @@ it("実 Chromium の打鍵で挟んだ文字だけ無印になり、保存して
   screen.getByRole("checkbox", { name: i18n.t("phase.summary") }).focus();
   await userEvent.tab();
   await expect.element(summary()).toHaveFocus();
-  await userEvent.keyboard("{Home}{ArrowRight}x");
+  await act(() => userEvent.keyboard("{Home}{ArrowRight}x"));
   await expect.element(summary()).toHaveTextContent("AxB");
   await expect.poll(decoratedText).toEqual(["A", "B"]);
 
@@ -115,7 +115,7 @@ it("実 Chromium の打鍵で挟んだ文字だけ無印になり、保存して
   await expect
     .element(page.getByRole("button", { name: i18n.t("common.save") }))
     .toHaveFocus();
-  await userEvent.keyboard("{Enter}");
+  await act(() => userEvent.keyboard("{Enter}"));
   await expect.poll(() => close.mock.calls.length).toBe(1);
   expect(update).toHaveBeenCalledExactlyOnceWith(phase.id, {
     summaryOverride: expect.any(String),
@@ -151,7 +151,7 @@ it("未編集なら live に追従し、編集中に別 Phase へ切り替えて
   );
   await expect.element(summary()).toHaveTextContent("更新");
   await summary().click();
-  await userEvent.keyboard("{End}x");
+  await act(() => userEvent.keyboard("{End}x"));
   await expect.element(summary()).toHaveTextContent("更新x");
   act(() =>
     usePhaseStore.setState({
@@ -166,7 +166,7 @@ it("未編集なら live に追従し、編集中に別 Phase へ切り替えて
       [...summary().element().querySelectorAll("p")].map((p) => p.textContent),
     )
     .toEqual(["別", "", "行"]);
-  await save();
+  await act(save);
   await expect.poll(() => close.mock.calls.length).toBe(1);
   expect(update).not.toHaveBeenCalled();
 });
