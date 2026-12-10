@@ -123,6 +123,7 @@ interface DraftTextFieldProps {
   multiline?: boolean;
   rows?: number;
   delayMs?: number;
+  onEditActivity?: () => void;
 }
 
 /**
@@ -142,6 +143,7 @@ export function DraftTextField({
   multiline = false,
   rows,
   delayMs = 500,
+  onEditActivity,
 }: DraftTextFieldProps) {
   const [draft, setDraft] = useState(value);
   const editorInstanceIdRef = useRef(createEditorInstanceId("chronicle-draft"));
@@ -294,10 +296,12 @@ export function DraftTextField({
   );
   const common = {
     value: draft,
+    onInput: onEditActivity,
     onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
       handleChange(e.target.value),
     onCompositionStart: () => {
       composingRef.current = true;
+      onEditActivity?.();
     },
     onCompositionEnd: () => {
       composingRef.current = false;
@@ -365,6 +369,8 @@ export function ChronicleInspector({
   onChangeParticipants,
 }: ChronicleInspectorProps) {
   const { t } = useTranslation();
+  const titleActivityRef = useRef(0);
+  const readTitleActivity = useCallback(() => titleActivityRef.current, []);
   // 開示シーンの select の値。候補（scenes）に無い id（アーカイブ済みのシーンなど）が
   // 保存されているとき、option が無いと「指定なし」に見えて解除もできない。
   const revealSceneId = event.revealSceneId ?? "";
@@ -459,6 +465,13 @@ export function ChronicleInspector({
               key={`title-${event.id}`}
               value={event.title}
               documentKey={inspectorDocumentKey}
+              onEditActivity={
+                isScene
+                  ? undefined
+                  : () => {
+                      titleActivityRef.current += 1;
+                    }
+              }
               onCommit={(v, options) =>
                 (onPatchDraft ?? onPatch)({ title: v }, options)
               }
@@ -807,6 +820,7 @@ export function ChronicleInspector({
             <ChronicleDetailField
               key={`detail-${event.id}`}
               event={event}
+              readTitleActivity={readTitleActivity}
               onResolveExternalVersion={onResolveExternalVersion}
               onPatchDetail={
                 onPatchDetail ??

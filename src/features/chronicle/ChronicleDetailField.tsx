@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -38,6 +39,10 @@ import {
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getEvent } from "./api";
@@ -69,6 +74,8 @@ function isSameDetail(a: string, b: string): boolean {
 
 interface ChronicleDetailFieldProps {
   event: EventRow;
+  /** Event title input and composition starts in the owning inspector. */
+  readTitleActivity?: () => number;
   /** 詳細を patch 保存する（ChroniclePanel.handlePatch 経由の tracked-write）。 */
   onPatchDetail: (
     detail: string,
@@ -90,6 +97,7 @@ interface ChronicleDetailFieldProps {
  */
 export function ChronicleDetailField({
   event,
+  readTitleActivity,
   onPatchDetail,
   onResolveExternalVersion,
 }: ChronicleDetailFieldProps) {
@@ -111,6 +119,7 @@ export function ChronicleDetailField({
   rowVersionRef.current = event.version;
   const detailDirtyRef = useRef(false);
   const editGenerationRef = useRef(0);
+  const compositionGenerationRef = useRef(0);
   const composingRef = useRef(false);
   /** 「保持」で書く間は、押した時の編集の世代。 */
   const keepGenerationRef = useRef<number | null>(null);
@@ -367,11 +376,53 @@ export function ChronicleDetailField({
     },
   });
 
+  const keepOwnerRef = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    keepOwnerRef.current = Symbol();
+    return () => {
+      keepOwnerRef.current = null;
+    };
+  }, [event.id, event.projectId]);
+
   const handleKeepMine = useCallback(async () => {
+    const owner = keepOwnerRef.current;
+    const authority = captureMutationAuthority(
+      getCurrentProjectId(),
+      getCurrentProjectId,
+    );
     const generation = editGenerationRef.current;
-    const latest = await getEvent(getCurrentProjectId(), event.id);
+    const compositionGeneration = compositionGenerationRef.current;
+    const titleActivity = readTitleActivity?.();
+    const assertCurrentOwner = () => {
+      if (
+        owner === null ||
+        keepOwnerRef.current !== owner ||
+        !isCurrentMutationAuthority(authority)
+      ) {
+        throw new AlreadyNotifiedSaveError("Chronicle detail owner changed");
+      }
+    };
+    let latest: EventRow | null;
+    try {
+      latest = await getEvent(authority.projectId, event.id);
+    } catch (error) {
+      assertCurrentOwner();
+      throw error;
+    }
+    assertCurrentOwner();
     if (!latest) throw new Error(`Event '${event.id}' no longer exists`);
     assertUntouchedSince(generation);
+    // 確定せずに取り消した変換も、読取り待ちの間に入力したものとして扱う。
+    if (compositionGenerationRef.current !== compositionGeneration) {
+      throw new AlreadyNotifiedSaveError(
+        "Chronicle detail composition started while it was being kept",
+      );
+    }
+    if (readTitleActivity?.() !== titleActivity) {
+      throw new AlreadyNotifiedSaveError(
+        "Chronicle title was edited while its detail was being kept",
+      );
+    }
     loadedVersionRef.current = latest.version;
     onResolveExternalVersion?.(latest.version);
     if (
@@ -413,6 +464,7 @@ export function ChronicleDetailField({
     flush,
     onResolveExternalVersion,
     pause,
+    readTitleActivity,
     resume,
     schedule,
   ]);
@@ -488,6 +540,7 @@ export function ChronicleDetailField({
       role="group"
       aria-labelledby={labelId}
       onCompositionStart={() => {
+        compositionGenerationRef.current += 1;
         composingRef.current = true;
       }}
       onCompositionEnd={() => {
