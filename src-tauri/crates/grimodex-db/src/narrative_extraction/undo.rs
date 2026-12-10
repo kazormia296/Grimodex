@@ -13,6 +13,7 @@ use super::change_feed::{
     AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind, NarrativeChangeOrigin,
 };
 use super::chronicle_duplicate_recheck::LiveChronicleTitles;
+use super::codex_snapshots::summary_for_replay;
 use super::codex_undo::{
     delete_codex_relation_checked, ensure_patch_pre_redo_matches_before,
     reapply_codex_entry_create_snapshot, reapply_codex_relation_snapshot,
@@ -491,10 +492,7 @@ fn mutate_commit(
                                     )?;
                                     let aliases =
                                         snapshot.get("aliases").cloned().unwrap_or(Value::Null);
-                                    let summary = snapshot
-                                        .get("summary")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
+                                    let summary = summary_for_replay(&snapshot);
                                     let aliases_sql = match &aliases {
                                         Value::Null => None,
                                         Value::String(s) => Some(s.clone()),

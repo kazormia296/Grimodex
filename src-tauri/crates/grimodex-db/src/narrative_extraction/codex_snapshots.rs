@@ -134,6 +134,14 @@ pub(crate) fn delete_codex_relation_checked(
     Ok(())
 }
 
+pub(super) fn summary_for_replay(snapshot: &Value) -> Option<&str> {
+    match snapshot.get("summary") {
+        Some(Value::Null) => None,
+        // 欠落や文字列以外の旧 snapshot は従来どおり空文字に戻す。
+        summary => Some(summary.and_then(Value::as_str).unwrap_or("")),
+    }
+}
+
 pub(crate) fn restore_codex_entry_patch(
     conn: &Connection,
     project_id: &str,
@@ -157,10 +165,7 @@ pub(crate) fn restore_codex_entry_patch(
         .get("aliases")
         .cloned()
         .unwrap_or(Value::Null);
-    let summary = before_snapshot
-        .get("summary")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let summary = summary_for_replay(before_snapshot);
     let next_version = live_version
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("codex entry version overflow during undo"))?;
@@ -295,10 +300,7 @@ pub(crate) fn reapply_codex_entry_create_snapshot(
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("codex snapshot missing name"))?;
-    let summary = snapshot
-        .get("summary")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let summary = summary_for_replay(snapshot);
     let content = snapshot
         .get("content")
         .and_then(Value::as_str)
