@@ -91,6 +91,7 @@ import {
 import type { MarkerEvent } from "./EventMarker";
 import { ChronicleViewport } from "./ChronicleViewport";
 import { ChronicleToolbar } from "./ChronicleToolbar";
+import { EventTitleOrder, type EventTitleEdit } from "./eventTitleOrder";
 import { ChronicleInspector } from "./ChronicleInspector";
 import {
   ChronicleEventList,
@@ -135,6 +136,11 @@ const ChronicleReapproveAllDialog = lazy(() =>
 );
 
 type EventAggregateWriteResult = { version: number };
+class TitleChangedError extends Error {}
+type PanelPatchOptions = ChroniclePatchOptions & {
+  propagateFailure?: boolean;
+  titleEdit?: EventTitleEdit;
+};
 type ChronicleAbsoluteDateFields = Pick<
   Extract<ChronicleBulkOperation, { kind: "eventSetDate" }>,
   | "startTime"
@@ -302,12 +308,14 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   );
   const eventVersionScopeRef = useRef<string | null>(scopeKey);
   const eventVersionsRef = useRef(new Map<string, number>());
+  const titleOrders = useRef(new Map<string, EventTitleOrder>()).current;
   const eventWriteChainsRef = useRef(new Map<string, Promise<unknown>>());
   const bulkDateWriteChainsRef = useRef(new Map<string, Promise<void>>());
 
   if (eventVersionScopeRef.current !== scopeKey) {
     eventVersionScopeRef.current = scopeKey;
     eventVersionsRef.current.clear();
+    titleOrders.clear();
   }
 
   /**
@@ -368,44 +376,74 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [scopeKey],
   );
 
+  const updateEvent = useCallback(
+    (
+      input: Parameters<ChronicleCommandPorts["event"]["update"]>[0],
+      options?: ChronicleWriteOptions,
+      edit?: EventTitleEdit,
+    ) =>
+      enqueueEventAggregateWrite(
+        input.eventId,
+        input.baseVersion,
+        async (baseVersion) => {
+          if (edit) {
+            if (
+              !chronicleScope ||
+              titleOrders.get(input.eventId) !== edit.order ||
+              useProjectStore.getState().currentProjectId !==
+                chronicleScope.projectId ||
+              !isCurrentWorkspaceIdentity({
+                path: chronicleScope.workspacePath,
+                openRevision: chronicleScope.openRevision,
+              })
+            ) {
+              throw new Error("Chronicle title target changed");
+            }
+            const decision = edit.order.decision(edit);
+            if (decision === "skip") return { version: baseVersion };
+            if (decision === "conflict")
+              throw new TitleChangedError("Chronicle title changed");
+            baseVersion = Math.max(baseVersion, edit.order.confirmed.version);
+            edit.order.writingFrom(edit, baseVersion);
+          }
+          options?.onBaseVersion?.(baseVersion);
+          const result = await uiUpdateEvent(
+            {
+              ...(input as Parameters<typeof uiUpdateEvent>[0]),
+              baseVersion,
+            },
+            options?.preexistingDraft === true
+              ? {
+                  suppressDocumentNotification: true,
+                  preexistingDraft: true,
+                }
+              : { suppressDocumentNotification: true },
+          );
+          if (edit) edit.order.succeed(edit, result.version);
+          announcePersistedBinding(
+            { kind: "chronicle-event", id: input.eventId },
+            documentVersionOriginRef.current,
+            {
+              kind: "chronicle-event",
+              id: input.eventId,
+              loadedVersion: result.version,
+            },
+            undefined,
+            undefined,
+            input.detail === undefined ? baseVersion : undefined,
+          );
+          return result;
+        },
+        options?.resolveBaseVersion,
+      ),
+    [enqueueEventAggregateWrite, chronicleScope, titleOrders],
+  );
+
   const chronicleCommandPorts = useMemo<ChronicleCommandPorts>(
     () => ({
       event: {
         create: (input) => uiCreateEvent(input),
-        update: (input, options) =>
-          enqueueEventAggregateWrite(
-            input.eventId,
-            input.baseVersion,
-            async (baseVersion) => {
-              options?.onBaseVersion?.(baseVersion);
-              const result = await uiUpdateEvent(
-                {
-                  ...(input as Parameters<typeof uiUpdateEvent>[0]),
-                  baseVersion,
-                },
-                options?.preexistingDraft === true
-                  ? {
-                      suppressDocumentNotification: true,
-                      preexistingDraft: true,
-                    }
-                  : { suppressDocumentNotification: true },
-              );
-              announcePersistedBinding(
-                { kind: "chronicle-event", id: input.eventId },
-                documentVersionOriginRef.current,
-                {
-                  kind: "chronicle-event",
-                  id: input.eventId,
-                  loadedVersion: result.version,
-                },
-                undefined,
-                undefined,
-                input.detail === undefined ? baseVersion : undefined,
-              );
-              return result;
-            },
-            options?.resolveBaseVersion,
-          ),
+        update: updateEvent,
         delete: (eventId, options) =>
           enqueueEventAggregateWrite(
             eventId,
@@ -463,6 +501,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [
       projectId,
       enqueueEventAggregateWrite,
+      updateEvent,
       updateNodeTitle,
       updateSynopsis,
       updatePovCharacter,
@@ -470,6 +509,16 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       updateChronicleDate,
     ],
   );
+
+  const [titleView, setTitleView] = useState<{
+    scopeKey: string | null;
+    titles: Map<string, string>;
+  } | null>(null);
+  const publishTitles = useCallback(() => {
+    const titles = new Map<string, string>();
+    for (const [id, order] of titleOrders) titles.set(id, order.displayedTitle);
+    setTitleView(titles.size ? { scopeKey, titles } : null);
+  }, [scopeKey, titleOrders]);
 
   const [reloadKey, setReloadKey] = useState(0);
   const [approvalsRevision, setApprovalsRevision] = useState(0);
@@ -480,6 +529,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   const resetProjectTransientState = useCallback(
     (nextScope: ChronicleScope | null) => {
       setSelectedEventId(null);
+      setTitleView(null);
       // 位置選択(ephemeral)も捨てる。残すと handleAdd が他プロジェクトの
       // codexId/日を新規イベントへ書き込みクロスプロジェクト参照を作る。
       setSelectedPosition(null);
@@ -493,16 +543,23 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [setSelectedEventId, setSelectedPosition],
   );
 
-  const handleProjectEventsLoaded = useCallback((rows: EventRow[]) => {
-    const sceneIds = deriveSceneEventRows(useTreeStore.getState().nodes).map(
-      (row) => row.id,
-    );
-    useChronicleStore
-      .getState()
-      .sanitizeSelection(
-        new Set([...rows.map((event) => event.id), ...sceneIds]),
+  const handleProjectEventsLoaded = useCallback(
+    (rows: EventRow[]) => {
+      const sceneIds = deriveSceneEventRows(useTreeStore.getState().nodes).map(
+        (row) => row.id,
       );
-  }, []);
+      const ids = new Set(rows.map((event) => event.id));
+      for (const id of titleOrders.keys())
+        if (!ids.has(id)) titleOrders.delete(id);
+      for (const id of sceneIds) ids.add(id);
+      useChronicleStore.getState().sanitizeSelection(ids);
+      if (titleOrders.size) {
+        for (const row of rows) titleOrders.get(row.id)?.observe(row);
+      }
+      publishTitles();
+    },
+    [publishTitles, titleOrders],
+  );
 
   const handleProjectLoaded = useCallback(
     (count: number) => {
@@ -516,7 +573,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   );
 
   const {
-    events,
+    events: queryEvents,
     setEvents,
     sceneLinks,
     relations,
@@ -536,6 +593,15 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     onScopeLoaded: handleProjectLoaded,
     onEventsLoaded: handleProjectEventsLoaded,
   });
+  const events = useMemo(() => {
+    if (!titleView || titleView.scopeKey !== scopeKey) return queryEvents;
+    return queryEvents.map((row) => {
+      const title = titleView.titles.get(row.id);
+      return title !== undefined && title !== row.title
+        ? { ...row, title }
+        : row;
+    });
+  }, [queryEvents, scopeKey, titleView]);
   const chronicleSnapshotOwned =
     scopeKey !== null && snapshotScopeKey === scopeKey;
   const chronicleInteractive =
@@ -551,9 +617,9 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     `${revisionCounter}:${reloadKey}:${approvalsRevision}`,
   );
 
-  const latestEventsRef = useRef<EventRow[]>(events);
-  latestEventsRef.current = events;
-  for (const event of events) {
+  const latestEventsRef = useRef<EventRow[]>(queryEvents);
+  latestEventsRef.current = queryEvents;
+  for (const event of queryEvents) {
     if (!chronicleSnapshotOwned || event.projectId !== projectId) continue;
     eventVersionsRef.current.set(
       event.id,
@@ -578,7 +644,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     async (
       id: string,
       patch: Partial<EventRow>,
-      options?: ChroniclePatchOptions & { propagateFailure?: boolean },
+      options?: PanelPatchOptions,
     ) => {
       const before = latestEventsRef.current.find((event) => event.id === id);
       if (!before) return;
@@ -586,25 +652,39 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       const inspectorAtStart = inspectorOwnerRef.current;
       const replayingAtStart = useGlobalHistoryStore.getState().isReplaying;
       let attemptedBase: number | undefined;
-      mutateEvents((current) =>
-        current.map((event) =>
-          event.id === id ? { ...event, ...patch } : event,
-        ),
-      );
-      try {
-        const result = await patchChronicleItem(
-          { kind: "event", id },
-          patch,
-          chronicleCommandPorts,
-          {
-            ...options,
-            baseVersion: options?.baseVersion ?? before.version,
-            onBaseVersion: (version) => {
-              attemptedBase = version;
-            },
-          },
+      const edit = options?.titleEdit;
+      if (edit) {
+        if (titleOrders.get(id) !== edit.order)
+          throw new AlreadyNotifiedSaveError("Chronicle title target changed");
+        if (!edit.order.start(edit)) return;
+        publishTitles();
+      } else
+        mutateEvents((current) =>
+          current.map((event) =>
+            event.id === id ? { ...event, ...patch } : event,
+          ),
         );
-        if (result) {
+      try {
+        const writeOptions = {
+          ...options,
+          baseVersion: options?.baseVersion ?? before.version,
+          onBaseVersion: (version: number) => {
+            attemptedBase = version;
+          },
+        };
+        const result = edit
+          ? await updateEvent(
+              { eventId: id, title: edit.title, baseVersion: before.version },
+              writeOptions,
+              edit,
+            )
+          : await patchChronicleItem(
+              { kind: "event", id },
+              patch,
+              chronicleCommandPorts,
+              writeOptions,
+            );
+        if (result && !edit) {
           mutateEvents((current) =>
             current.map((event) =>
               event.id === id
@@ -618,17 +698,19 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         }
         return result;
       } catch (error) {
-        mutateEvents((current) =>
-          current.map((event) =>
-            event.id === id
-              ? rollbackOptimisticEventPatch(event, before, patch)
-              : event,
-          ),
-        );
+        if (!edit)
+          mutateEvents((current) =>
+            current.map((event) =>
+              event.id === id
+                ? rollbackOptimisticEventPatch(event, before, patch)
+                : event,
+            ),
+          );
         if (
           options?.propagateFailure &&
-          attemptedBase !== undefined &&
-          isEventVersionMismatch(error, id, attemptedBase) &&
+          (error instanceof TitleChangedError ||
+            (attemptedBase !== undefined &&
+              isEventVersionMismatch(error, id, attemptedBase))) &&
           workspaceAtStart &&
           isCurrentWorkspaceIdentity(workspaceAtStart) &&
           inspectorAtStart?.id === id &&
@@ -658,9 +740,21 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
                 { cause: error },
               );
         }
+      } finally {
+        if (edit) {
+          edit.order.finish(edit);
+          if (titleOrders.get(id) === edit.order) publishTitles();
+        }
       }
     },
-    [chronicleCommandPorts, mutateEvents, t],
+    [
+      chronicleCommandPorts,
+      mutateEvents,
+      publishTitles,
+      t,
+      titleOrders,
+      updateEvent,
+    ],
   );
 
   // 表示オプション（ローカル・非永続）。
@@ -1129,6 +1223,17 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   const inspectorEventId =
     showInspector && chronicleInspectorLive && multiCount <= 1
       ? selected?.id
+      : undefined;
+  const beginTitleEdit: EventTitleOrder["edit"] | undefined =
+    selectedFromRows && !selectedIsScene
+      ? (title, previous) => {
+          let order = titleOrders.get(selectedFromRows.id);
+          if (!order) {
+            order = new EventTitleOrder(selectedFromRows);
+            titleOrders.set(selectedFromRows.id, order);
+          }
+          return order.edit(title, previous);
+        }
       : undefined;
   useLayoutEffect(() => {
     if (!inspectorEventId) return;
@@ -1938,10 +2043,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   );
 
   const patchSelected = useCallback(
-    async (
-      patch: Partial<EventRow>,
-      options?: ChroniclePatchOptions & { propagateFailure?: boolean },
-    ) => {
+    async (patch: Partial<EventRow>, options?: PanelPatchOptions) => {
       if (!selected || !projectId) return;
       const id = selected.id;
       if (isSceneEventId(id)) {
@@ -1980,9 +2082,14 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [patchSelected],
   );
   const handlePatchDraft = useCallback(
-    async (patch: Partial<EventRow>, options?: ChronicleWriteOptions) => {
+    async (
+      patch: Partial<EventRow>,
+      options?: ChronicleWriteOptions,
+      titleEdit?: EventTitleEdit,
+    ) => {
       await patchSelected(patch, {
         propagateFailure: true,
+        titleEdit,
         ...(options?.preexistingDraft === true
           ? { preexistingDraft: true }
           : {}),
@@ -2508,6 +2615,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               onStamp={handleStamp}
               onPull={handlePull}
               onPatch={handlePatch}
+              beginTitleEdit={beginTitleEdit}
               onPatchDraft={handlePatchDraft}
               onPatchDetail={handlePatchDetail}
               onResolveExternalVersion={(version) => {

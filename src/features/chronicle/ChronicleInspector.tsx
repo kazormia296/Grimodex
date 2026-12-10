@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { EVENT_PRECISIONS, EVENT_KINDS } from "@/db/schema";
 import type { EventRow } from "./api";
+import type { EventTitleEdit, EventTitleOrder } from "./eventTitleOrder";
 import type { SeasonConflict } from "./seasonCheck";
 import type { AgeConflict } from "./ageCheck";
 import { type ChronicleCalendar, type DateLang } from "./chronicleTime";
@@ -82,10 +83,12 @@ export interface ChronicleInspectorProps {
     patch: Partial<EventRow>,
     options?: ChronicleWriteOptions,
   ) => void | Promise<void>;
+  beginTitleEdit?: EventTitleOrder["edit"];
   /** Debounced drafts need the rejection to preserve their dirty session. */
   onPatchDraft?: (
     patch: Partial<EventRow>,
     options?: ChronicleWriteOptions,
+    edit?: EventTitleEdit,
   ) => void | Promise<void>;
   /** Rich body save propagates persistence failure to useAutoSave/quiesce. */
   onPatchDetail?: (
@@ -113,9 +116,11 @@ const labelCls =
 
 interface DraftTextFieldProps {
   value: string;
+  beginTitleEdit?: EventTitleOrder["edit"];
   onCommit: (
     v: string,
     options?: ChronicleWriteOptions,
+    edit?: EventTitleEdit,
   ) => void | Promise<void>;
   documentKey: DocumentKey;
   placeholder?: string;
@@ -144,16 +149,15 @@ export function DraftTextField({
   rows,
   delayMs = 500,
   onEditActivity,
+  beginTitleEdit,
 }: DraftTextFieldProps) {
   const [draft, setDraft] = useState(value);
   const editorInstanceIdRef = useRef(createEditorInstanceId("chronicle-draft"));
   const editGenerationRef = useRef(0);
   const composingRef = useRef(false);
   const pendingRef = useRef<{
-    commit: (
-      v: string,
-      options?: ChronicleWriteOptions,
-    ) => void | Promise<void>;
+    commit: DraftTextFieldProps["onCommit"];
+    edit?: EventTitleEdit;
     value: string;
     base: string;
   } | null>(null);
@@ -188,7 +192,7 @@ export function DraftTextField({
       const current = lastValueRef.current;
 
       // 打ち消し合って元の値へ戻った下書きは書き込まない（無駄な再取得を防ぐ）。
-      if (p.value === current) {
+      if (!p.edit && p.value === current) {
         if (pendingRef.current === p) pendingRef.current = null;
         if (
           editGenerationRef.current === generation &&
@@ -201,7 +205,11 @@ export function DraftTextField({
         return;
       }
 
-      if (documentKey.kind === "chronicle-event" && p.base !== current) {
+      if (
+        !p.edit &&
+        documentKey.kind === "chronicle-event" &&
+        p.base !== current
+      ) {
         useExternalWriteStore.getState().pushConflict({
           documentKey,
           sceneId: documentKey.id,
@@ -213,7 +221,13 @@ export function DraftTextField({
       }
 
       try {
-        if (options?.preexistingDraft === true)
+        if (p.edit)
+          await p.commit(
+            p.value,
+            options?.preexistingDraft ? { preexistingDraft: true } : undefined,
+            p.edit,
+          );
+        else if (options?.preexistingDraft === true)
           await p.commit(p.value, { preexistingDraft: true });
         else await p.commit(p.value);
       } catch (error) {
@@ -238,7 +252,8 @@ export function DraftTextField({
         editGenerationRef.current === generation &&
         pendingRef.current === null
       ) {
-        lastValueRef.current = p.value;
+        if (p.edit) setDraft(lastValueRef.current);
+        else lastValueRef.current = p.value;
         useEditorSessionStore
           .getState()
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
@@ -255,6 +270,8 @@ export function DraftTextField({
     else {
       if (wasEventConflictedRef.current && pendingRef.current) {
         pendingRef.current.base = lastValueRef.current;
+        const edit = pendingRef.current.edit;
+        if (edit) edit.base = edit.order.confirmed;
         schedule();
       }
       resume();
@@ -266,6 +283,8 @@ export function DraftTextField({
     if (seenExternalReloadRef.current === externalReloadNonce) return;
     seenExternalReloadRef.current = externalReloadNonce;
     cancel();
+    const edit = pendingRef.current?.edit;
+    if (edit) edit.order.discard(edit);
     pendingRef.current = null;
     composingRef.current = false;
     lastValueRef.current = value;
@@ -289,10 +308,11 @@ export function DraftTextField({
         .getState()
         .setDocumentDirty(documentKey, true, editorInstanceIdRef.current);
       const base = pendingRef.current?.base ?? lastValueRef.current;
-      pendingRef.current = { commit: onCommit, value: v, base };
+      const edit = beginTitleEdit?.(v, pendingRef.current?.edit);
+      pendingRef.current = { commit: onCommit, value: v, base, edit };
       schedule();
     },
-    [onCommit, schedule, documentKey],
+    [onCommit, schedule, documentKey, beginTitleEdit],
   );
   const common = {
     value: draft,
@@ -358,6 +378,7 @@ export function ChronicleInspector({
   onPull,
   onPatch,
   onPatchDraft,
+  beginTitleEdit,
   onPatchDetail,
   onResolveExternalVersion,
   onDelete,
@@ -472,8 +493,9 @@ export function ChronicleInspector({
                       titleActivityRef.current += 1;
                     }
               }
-              onCommit={(v, options) =>
-                (onPatchDraft ?? onPatch)({ title: v }, options)
+              beginTitleEdit={beginTitleEdit}
+              onCommit={(v, options, edit) =>
+                (onPatchDraft ?? onPatch)({ title: v }, options, edit)
               }
               placeholder={t("chronicle.untitled", "無題のイベント")}
               className="min-w-0 flex-1 bg-transparent text-base font-semibold text-foreground outline-none"

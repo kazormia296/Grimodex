@@ -14,7 +14,7 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { IpcInvokeError } from "@/lib/tauri";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -28,7 +28,10 @@ vi.mock("./ChronicleViewport", () => ({
   }: {
     eventsById: Map<string, EventRow>;
   }) => (
-    <output data-testid="listed-title">
+    <output
+      data-testid="listed-title"
+      data-kind={eventsById.get("event-1")?.kind}
+    >
       {eventsById.get("event-1")?.title}
     </output>
   ),
@@ -73,6 +76,7 @@ async function open() {
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
   };
+  const list = vi.fn(async () => [{ ...row }]);
   const columns = Object.entries(getTableColumns(events));
   const update = vi.fn(
     async (payload: {
@@ -111,14 +115,14 @@ async function open() {
     ) => {
       if (command === "db_execute") {
         const rows = args?.sql?.includes('from "events"')
-          ? [
+          ? (await list()).map((r) =>
               Object.fromEntries(
                 columns.map(([key, c]) => [
                   c.name,
-                  Reflect.get(row, key) ?? null,
+                  Reflect.get(r, key) ?? null,
                 ]),
               ),
-            ]
+            )
           : [];
         return { ok: true, value: { rows } };
       }
@@ -143,12 +147,32 @@ async function open() {
   act(() => useChronicleStore.getState().setSelectedEventId(row.id));
   const title = await screen.findByDisplayValue<HTMLInputElement>(row.title);
   vi.useFakeTimers();
-  return { row, update, title, unmount: view.unmount };
+  return { row, list, update, title, unmount: view.unmount };
 }
 
 const mismatch = (id: string, base: number, actual: number) =>
   `event '${id}' version conflict: expected ${base}, found ${actual}`;
 const failure = (error: string) => ({ ok: false, error });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { resolve, promise };
+}
+
+function select(id: string | null) {
+  act(() => useChronicleStore.getState().setSelectedEventId(id));
+}
+
+function typeTitle(input: HTMLElement, value: string) {
+  fireEvent.change(input, { target: { value } });
+}
+
+const refresh = () =>
+  act(async () => useChronicleStore.getState().bumpRevision());
+const listed = () => screen.getByTestId("listed-title");
 
 function holdUpdate(
   update: Awaited<ReturnType<typeof open>>["update"],
@@ -197,6 +221,231 @@ afterEach(() => {
 });
 
 describe("出来事の詳細欄の外部編集の衝突", () => {
+  it.each([
+    ["満了前", "旧行のみ"],
+    ["満了後", "旧行のみ"],
+    ["満了前", "B/v2 も受理"],
+    ["満了後", "B/v2 も受理"],
+  ])(
+    "旧行で保存中の題を戻さず、開き直した次稿は先行の実版を継ぐ（%sに応答・%s）",
+    async (timing, snapshot) => {
+      const { row, list, update, title } = await open();
+      const initial = { ...row };
+      const apply = deferred<void>();
+      const receipt = deferred<void>();
+      const read = deferred<(typeof initial)[]>();
+      const write = update.getMockImplementation()!;
+      update.mockImplementationOnce(async (payload) => {
+        await apply.promise;
+        const result = await write(payload);
+        await receipt.promise;
+        return result;
+      });
+      typeTitle(title, "B");
+      await advance(500);
+      list.mockReturnValueOnce(read.promise);
+      await refresh();
+      await act(async () => apply.resolve());
+      expect(row).toMatchObject({ title: "B", version: 2 });
+      await act(async () => read.resolve([initial]));
+      expect(listed()).toHaveTextContent(/^B$/);
+      expect(title).toHaveValue("B");
+      select(null);
+      select(row.id);
+      const reopened = screen.getByDisplayValue("B");
+      typeTitle(reopened, "C");
+      if (timing === "満了後") await advance(500);
+      if (snapshot === "B/v2 も受理") await refresh();
+      expect(listed()).toHaveTextContent(timing === "満了前" ? /^B$/ : /^C$/);
+      expect(update).toHaveBeenCalledTimes(1);
+      list.mockResolvedValueOnce([initial]); // B の応答による再読込も旧行
+      await act(async () => receipt.resolve());
+      expect(reopened).toHaveValue("C");
+      if (timing === "満了前") {
+        expect(listed()).toHaveTextContent(/^B$/);
+        await advance(500);
+      }
+      await act(async () => flushAllAutoSaves());
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(update).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ title: "C", baseVersion: 2 }),
+      );
+      expect(row).toMatchObject({ title: "C", version: 3 });
+      expect(listed()).toHaveTextContent(/^C$/);
+      expect(conflict()).not.toBeInTheDocument();
+    },
+  );
+
+  it("成功後の旧行でも開き直した欄は戻さず、題以外の更新版は次の保存に使う", async () => {
+    const { row, list, title, update } = await open();
+    const initial = { ...row };
+    const stale = deferred<(typeof initial)[]>();
+    list.mockReturnValueOnce(stale.promise);
+    typeTitle(title, "B");
+    await advance(500);
+    expect(row).toMatchObject({ title: "B", version: 2 });
+    select(null);
+    select(row.id);
+    const reopened = screen.getByDisplayValue("B");
+    await act(async () => stale.resolve([initial]));
+    expect(listed()).toHaveTextContent(/^B$/);
+    expect(reopened).toHaveValue("B");
+    typeTitle(reopened, "C");
+    Object.assign(row, { version: 3, kind: "birth" });
+    await refresh();
+    expect(listed()).toHaveAttribute("data-kind", "birth");
+    const release = holdUpdate(update);
+    await advance(500);
+    await refresh(); // C の実際の基底 B/v3 が返っても C を表示し続ける
+    expect(listed()).toHaveTextContent(/^C$/);
+    const reads = list.mock.calls.length;
+    await release();
+    await act(async () => flushAllAutoSaves());
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: "C", baseVersion: 3 }),
+    );
+    expect(row).toMatchObject({ title: "C", kind: "birth", version: 4 });
+    expect(list).toHaveBeenCalledTimes(reads + 1); // 通常の成功による一覧再読込だけ
+  });
+
+  it("同じ欄で元の題に戻して閉じても、先行保存の実版で戻す", async () => {
+    const { row, update, title } = await open();
+    const a = row.title;
+    const release = holdUpdate(update);
+    typeTitle(title, "B");
+    await advance(500);
+    typeTitle(title, a);
+    select(null);
+    await release();
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: a, baseVersion: 2 }),
+    );
+    expect(row).toMatchObject({ title: a, version: 3 });
+  });
+
+  it("後続稿がない旧欄の失敗は明示 flush でだけ再試行する", async () => {
+    const { row, update, title } = await open();
+    const release = holdUpdate(update, "Disk full");
+    typeTitle(title, "B");
+    await advance(500);
+    select(null);
+    await release();
+    await advance(2000);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(listed()).toHaveTextContent(row.title);
+    await act(async () => flushAllAutoSaves());
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(row).toMatchObject({ title: "B", version: 2 });
+  });
+
+  it.each(["成功", "失敗"])(
+    "閉じた欄が失敗し、開き直した次稿が%sしても、旧稿は再送しない",
+    async (outcome) => {
+      const { row, update, title } = await open();
+      const initial = { ...row };
+      const release = holdUpdate(update, "Disk full");
+      typeTitle(title, "B");
+      await advance(500);
+      select(null);
+      select(row.id);
+      const reopened = screen.getByDisplayValue("B");
+      typeTitle(reopened, "C");
+      if (outcome === "失敗")
+        update.mockResolvedValueOnce(failure("Disk full"));
+      await advance(500);
+      await release();
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(update).toHaveBeenLastCalledWith(
+        expect.objectContaining({ title: "C", baseVersion: 1 }),
+      );
+      expect(reopened).toHaveValue("C");
+      if (outcome === "失敗") {
+        expect(row).toEqual(initial);
+        expect(listed()).toHaveTextContent(initial.title);
+        expect(
+          useEditorSessionStore
+            .getState()
+            .isDocumentDirty({ kind: "chronicle-event", id: row.id }),
+        ).toBe(true);
+      }
+      await act(async () => flushAllAutoSaves());
+      expect(update).toHaveBeenCalledTimes(outcome === "成功" ? 2 : 3);
+      expect(update.mock.calls.slice(1).map(([patch]) => patch.title)).toEqual(
+        outcome === "成功" ? ["C"] : ["C", "C"],
+      );
+      expect(row).toMatchObject({ title: "C", version: 2 });
+      expect(listed()).toHaveTextContent(/^C$/);
+    },
+  );
+
+  it("失敗した次稿を残し、旧行ではなく新版で戻された題だけを通す", async () => {
+    const { row, list, update, title } = await open();
+    const initial = { ...row };
+    typeTitle(title, "B");
+    await advance(500);
+    update.mockResolvedValueOnce(failure("Disk full"));
+    typeTitle(title, "C");
+    await advance(500);
+    list.mockResolvedValueOnce([initial]);
+    await refresh();
+    expect(listed()).toHaveTextContent(/^B$/);
+    expect(title).toHaveValue("C");
+    Object.assign(row, { title: initial.title, version: 3 });
+    await refresh();
+    expect(listed()).toHaveTextContent(initial.title);
+    expect(title).toHaveValue("C");
+    fireEvent.blur(title);
+    await advance(0);
+    expect(conflict()).toBeInTheDocument();
+    expect(update).toHaveBeenCalledTimes(2);
+    await act(async () =>
+      fireEvent.click(screen.getByTestId("external-edit-keep")),
+    );
+    await advance(500);
+    expect(update).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: "C", baseVersion: 3 }),
+    );
+    expect(row).toMatchObject({ title: "C", version: 4 });
+  });
+
+  it.each(["欠行", "別作品"])(
+    "遅い応答で%sに題を投影しない",
+    async (boundary) => {
+      const { row, list, update, title } = await open();
+      const done = deferred<void>();
+      const write = update.getMockImplementation()!;
+      update.mockImplementationOnce(async (payload) => {
+        const result = await write(payload);
+        await done.promise;
+        return result;
+      });
+      typeTitle(title, "B");
+      await advance(500);
+      if (boundary === "欠行") {
+        list.mockResolvedValue([]);
+        await refresh();
+      } else {
+        Object.assign(row, { projectId: "p2", version: 1, title: "X" });
+        await act(async () => {
+          publishCurrentProjectId(row.projectId);
+          useProjectStore.setState({ currentProjectId: row.projectId });
+        });
+        select(row.id);
+        expect(screen.getByDisplayValue("X")).toBeInTheDocument();
+      }
+      await act(async () => done.resolve());
+      if (boundary === "欠行") {
+        expect(screen.queryByTestId("listed-title")).not.toBeInTheDocument();
+        expect(screen.queryByDisplayValue("B")).not.toBeInTheDocument();
+        expect(useChronicleStore.getState().selectedEventId).toBeNull();
+      } else expect(listed()).toHaveTextContent(/^X$/);
+      expect(update).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("一覧で外の題が届くと書かず、保持で最新の版に書く（帯は出直さない）", async () => {
     const { row, update, title } = await editAgainstRefreshedTitle();
 
