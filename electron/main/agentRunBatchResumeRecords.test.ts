@@ -94,6 +94,24 @@ it.each([
   },
 );
 
+it.each([
+  [[{ ...codexResult, exposure: [] }], { ok: true }],
+  [[codexResult], { ok: false, reason: "records_incomplete" }],
+] as const)(
+  "search_codex の露出欄で記録の完全性を判定する (%j)",
+  (results, expected) => {
+    expect(
+      judgeBatchResumeRecords(
+        {
+          ...checkpoint,
+          conversation: [{ ...read, results: [...results] }, question],
+        },
+        [{ ...readTool, name: "search_codex" }, questionTool],
+      ),
+    ).toEqual(expected);
+  },
+);
+
 const { injection: _injection, ...withoutInjection } = checkpoint;
 
 it.each([
@@ -132,12 +150,6 @@ it.each([
     "道具名が分類表にない",
     checkpoint,
     [{ ...readTool, name: "toString" }, questionTool],
-    "records_incomplete",
-  ],
-  [
-    "未対応の道具を呼んだ",
-    checkpoint,
-    [{ ...readTool, name: "search_codex" }, questionTool],
     "records_incomplete",
   ],
   [

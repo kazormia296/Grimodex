@@ -42,12 +42,16 @@ const projected = (
 function ledgerRow(
   toolCallId: string,
   executionId: string,
+  name = "get_codex_entry",
 ): AgentRunLedgerEntry {
   return {
     toolCallId,
     executionId,
-    name: "get_codex_entry",
-    canonicalArgs: { id: "codex", fields: ["本文"] },
+    name,
+    canonicalArgs:
+      name === "search_codex"
+        ? { query: "テスト" }
+        : { id: "codex", fields: ["本文"] },
     argsDigest: "args",
     chatMessageId: "assistant",
     mainOwnedProvenanceId: "",
@@ -57,7 +61,10 @@ function ledgerRow(
   };
 }
 
-function fixture(action: ApprovalLedgerAction = "reuse_result"): FoldInput {
+function fixture(
+  action: ApprovalLedgerAction = "reuse_result",
+  name = "get_codex_entry",
+): FoldInput {
   return {
     checkpoint: {
       phase: "batch",
@@ -102,7 +109,10 @@ function fixture(action: ApprovalLedgerAction = "reuse_result"): FoldInput {
         },
       ],
     },
-    ledger: [ledgerRow("last", "response-2"), ledgerRow("prior", "response-1")],
+    ledger: [
+      ledgerRow("last", "response-2", name),
+      ledgerRow("prior", "response-1", name),
+    ],
     actions: [{ toolCallId: "last", action }],
     fixedExecutedHistoryIds: new Set(),
     judgement: { kind: "continue" },
@@ -153,12 +163,15 @@ describe("最後の応答の突き合わせ", () => {
     ]);
   });
 
-  it("reuse_result で保存した結果の 5 欄だけを写し、basis と露出は渡さない", () => {
-    const [result] = fold(fixture()).turns[1].results;
-    expect(result).toStrictEqual(projected(savedResult));
-    expect(Object.keys(result)).not.toContain("basis");
-    expect(Object.keys(result)).not.toContain("exposure");
-  });
+  it.each(["get_codex_entry", "search_codex"])(
+    "%s の reuse_result で保存した結果の 5 欄だけを写し、basis と露出は渡さない",
+    (name) => {
+      const [result] = fold(fixture("reuse_result", name)).turns[1].results;
+      expect(result).toStrictEqual(projected(savedResult));
+      expect(Object.keys(result)).not.toContain("basis");
+      expect(Object.keys(result)).not.toContain("exposure");
+    },
+  );
 
   it.each(["execute", "reissue_card"] as const)(
     "%s を未完了のままにする",
@@ -291,16 +304,18 @@ describe("再開判定", () => {
     },
   );
 
-  it.each([1, 0])(
-    "get_codex_entry の再利用で露出の欄が欠けた応答 %s を止める",
-    (turn) => {
-      const input = fixture();
-      const result = { ...input.checkpoint.conversation[turn].results[0] };
-      delete result.exposure;
-      input.checkpoint.conversation[turn].results = [result];
-      expectStop(input, "unverifiable_result");
-    },
-  );
+  it.each([
+    ["get_codex_entry", 1],
+    ["get_codex_entry", 0],
+    ["search_codex", 1],
+    ["search_codex", 0],
+  ] as const)("%s の再利用で露出の欄が欠けた応答 %s を止める", (name, turn) => {
+    const input = fixture("reuse_result", name);
+    const result = { ...input.checkpoint.conversation[turn].results[0] };
+    delete result.exposure;
+    input.checkpoint.conversation[turn].results = [result];
+    expectStop(input, "unverifiable_result");
+  });
 
   it.each([1, 0])(
     "basis の欄が無くても露出があれば再利用する（basis の照合は判定の入力を作る段）。応答 %s",

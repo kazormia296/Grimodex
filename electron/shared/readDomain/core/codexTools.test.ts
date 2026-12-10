@@ -237,6 +237,9 @@ function harness(
 const ids = (result: { content: unknown }): string[] =>
   (result.content as Array<{ id: string }>).map((r) => r.id);
 
+const isVersionSelect = ({ sql }: Harness["sent"][number]) =>
+  sql.includes('"version"') && sql.includes('"name"');
+
 describe("list_codex_tags", () => {
   it.each([undefined, "char"])(
     "counts only visible project entries and keeps zero-use tags (type=%s)",
@@ -593,6 +596,18 @@ describe("search_codex", () => {
     expect(ids(result)).toEqual(expect.arrayContaining(denseIds));
     expect(ids(result)).not.toContain("v17");
     expect(ids(result)).not.toContain("h1");
+
+    h.sent.length = 0;
+    const recorded = await createCodexReadExecutors(h.ctx).search_codex(
+      { query: "dragon" },
+      true,
+      true,
+    );
+    expect(recorded.exposure).toHaveLength(17);
+    const checks = h.sent.filter(isVersionSelect);
+    expect(checks).toHaveLength(1);
+    expect(checks[0]!.params).toHaveLength(21); // project ID + 20 final candidates
+    expect(checks[0]!.params).not.toContain("v17");
   });
 
   it("a dense hit that is not in the database is hidden; a dense summary is returned as it is for an entry that was not released; a released entry has the phase's summary", async () => {
@@ -810,6 +825,202 @@ describe("Codex LIKE merge", () => {
       expect(ids(await findRelatedEntries(related.ctx, { id: "src" }))).toEqual(
         expected,
       );
+    },
+  );
+});
+
+describe("search_codex の露出", () => {
+  const densePub = {
+    entryId: "pub",
+    entryName: "Pub",
+    entryType: "character",
+    summary: "テストの概要",
+    score: 1,
+  };
+  const ftsHit = (id: string) => ({
+    sourceType: "codex",
+    id,
+    title: "",
+    excerpt: "",
+  });
+  it.each([
+    {
+      arm: "FTS",
+      query: "test",
+      sparse: ["pub"],
+      dense: [],
+      expected: ["pub"],
+    },
+    { arm: "LIKE", query: "概", sparse: [], dense: [], expected: ["pub"] },
+    {
+      arm: "dense",
+      query: "test",
+      sparse: [],
+      dense: [densePub],
+      expected: ["pub"],
+    },
+    {
+      arm: "混在と重複 ID",
+      query: "test",
+      sparse: ["rel", "pub"],
+      dense: [
+        densePub,
+        { ...densePub, entryId: "empty", entryName: "Empty", summary: "" },
+      ],
+      expected: ["pub", "empty", "rel"],
+    },
+  ])(
+    "$arm の最終結果に DB の版を記録し、AI に返す値は変えない",
+    async ({ query, sparse, dense, expected }) => {
+      const h = harness({
+        scene: "s3",
+        entries: [
+          {
+            id: "pub",
+            name: "Pub",
+            summary: summaryDocFromPlain(densePub.summary),
+          },
+          { id: "empty", name: "Empty" },
+          {
+            id: "rel",
+            name: "Released",
+            summary: "テストの基礎情報",
+            mode: "hidden",
+          },
+        ],
+        fts: () => sparse.map(ftsHit),
+        dense: () => dense,
+      });
+      h.sqlite.exec(`
+      update codex_entries set version = case id when 'pub' then 7 when 'empty' then 8 else 9 end;
+      update codex_entry_phases set version = 4 where id = 'ph-rel';
+    `);
+      const run = createCodexReadExecutors(h.ctx).search_codex;
+      const ordinary = await run({ query }, true);
+      expect(h.sent.filter(isVersionSelect)).toHaveLength(0);
+      expect(ordinary.exposure).toBeUndefined();
+      const ordinaryReadCount = h.sent.length;
+      h.sent.length = 0;
+      const { exposure, ...result } = await run({ query }, true, true);
+      expect(result).toStrictEqual(ordinary);
+      expect(ids(result).sort()).toEqual([...expected].sort());
+      expect(result.content).toEqual(
+        expect.arrayContaining([
+          {
+            id: "pub",
+            name: "Pub",
+            type: "character",
+            summary: densePub.summary,
+          },
+        ]),
+      );
+      for (const row of result.content as object[])
+        expect(row).not.toHaveProperty("version");
+      const items = {
+        pub: {
+          entryId: "pub",
+          entryVersion: 7,
+          appliedPhases: [],
+          released: false,
+        },
+        empty: {
+          entryId: "empty",
+          entryVersion: 8,
+          appliedPhases: [],
+          released: false,
+        },
+        rel: {
+          entryId: "rel",
+          entryVersion: 9,
+          appliedPhases: [{ phaseId: "ph-rel", phaseVersion: 4 }],
+          released: true,
+        },
+      };
+      expect(exposure).toHaveLength(expected.length);
+      expect(exposure).toEqual(
+        expect.arrayContaining(
+          expected.map((id) => items[id as keyof typeof items]),
+        ),
+      );
+      const checks = h.sent.filter(isVersionSelect);
+      expect(checks).toHaveLength(1);
+      expect(h.sent).toHaveLength(ordinaryReadCount + 1);
+      expect(checks[0]!.params).toEqual(["p-a", ...ids(result)]);
+    },
+  );
+
+  it("版の select は可視性の select より先に行う", async () => {
+    const h = harness({
+      entries: [{ id: "pub", name: "Pub", summary: densePub.summary }],
+      dense: () => [densePub],
+    });
+    await createCodexReadExecutors(h.ctx).search_codex(
+      { query: "test" },
+      true,
+      true,
+    );
+    const versionRead = h.sent.findIndex(isVersionSelect);
+    const visibilityRead = h.sent.findIndex(({ sql }) =>
+      sql.includes('"context_mode"'),
+    );
+    expect(versionRead).toBeGreaterThanOrEqual(0);
+    expect(visibilityRead).toBeGreaterThan(versionRead);
+  });
+
+  it.each([
+    { field: "name", stale: { entryName: "古い名前" } },
+    { field: "summary", stale: { summary: "古い概要" } },
+    { field: "type", stale: { entryType: "place" } },
+  ])(
+    "dense の $field だけが古ければ、sparse に同じ ID があっても露出欄を付けない",
+    async ({ stale }) => {
+      const h = harness({
+        entries: [{ id: "pub", name: "Pub", summary: densePub.summary }],
+        fts: () => [ftsHit("pub")],
+        dense: () => [{ ...densePub, ...stale }],
+      });
+      const run = createCodexReadExecutors(h.ctx).search_codex;
+      const result = await run({ query: "test" }, true, true);
+      expect(ids(result)).toEqual(["pub"]);
+      expect(result.exposure).toBeUndefined();
+
+      h.sqlite.exec(
+        "update codex_entries set context_mode = 'hidden' where id = 'pub'",
+      );
+      const hidden = await run({ query: "test" }, true, true);
+      expect(hidden.content).toEqual([]);
+      expect(hidden.exposure).toEqual([]);
+    },
+  );
+
+  it.each([false, true])(
+    "版の照合時に行がなければ版を記録しない（可視性の読みで出現: %s）",
+    async (appears) => {
+      const h = harness({ entries: [], dense: () => [densePub] });
+      if (appears) {
+        h.onSql.current = (sql) => {
+          if (sql.includes('"context_mode"')) {
+            h.sqlite
+              .prepare(
+                "insert into codex_entries (id, project_id, name, summary, created_at, updated_at, version) values (?, 'p-a', ?, ?, ?, ?, 8)",
+              )
+              .run(
+                densePub.entryId,
+                densePub.entryName,
+                densePub.summary,
+                T,
+                T,
+              );
+          }
+        };
+      }
+      const result = await createCodexReadExecutors(h.ctx).search_codex(
+        { query: "test" },
+        true,
+        true,
+      );
+      expect(ids(result)).toEqual(appears ? ["pub"] : []);
+      expect(result.exposure).toEqual(appears ? undefined : []);
     },
   );
 });

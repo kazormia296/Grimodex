@@ -1,7 +1,7 @@
 // legacy の tool が返す Codex の内容を、再開時に照合できるかの分類。
 export const AGENT_RUN_TOOL_EXPOSURE = Object.freeze({
-  // dense の候補は索引の名前を優先し、その版を返さない。
-  search_codex: "unsupported",
+  // 融合後の候補が現行 DB と一致する場合だけ版を記録する（DR-A3R-28）。
+  search_codex: "codex",
   // 原稿由来 IR の旗（CHAT_AGENT_IR_ENABLED）が閉じている間の分類。
   search_events: "none",
   list_codex_by_type: "codex",

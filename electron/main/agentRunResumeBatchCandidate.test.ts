@@ -314,6 +314,128 @@ it.each([
   },
 );
 
+it.each([
+  { contextMode: "mentioned", version: 1, hasBasis: true, outcome: "keep" },
+  { contextMode: "mentioned", version: 2, hasBasis: true, outcome: "strip" },
+  { contextMode: "mentioned", version: 1, hasBasis: false, outcome: "strip" },
+  { contextMode: "hidden", version: 2, hasBasis: false, outcome: "block" },
+])(
+  "承認待ちの手前の search_codex を照合する (版 $version、basis $hasBasis → $outcome)",
+  async ({ contextMode, version, hasBasis, outcome }) => {
+    const f = fixture();
+    Object.assign(f.view, {
+      waitingFor: "approval",
+      pendingId: "approval",
+      pendingVersion: 1,
+      ledgerEntryCount: 2,
+    });
+    const approval = { ...f.ledgerEntry, name: "update_foreshadow" };
+    const search = {
+      ...f.ledgerEntry,
+      name: "search_codex",
+      toolCallId: "search",
+      executionId: "earlier",
+      canonicalArgs: { query: "テスト" },
+    };
+    f.state.ledger = [search, approval];
+    f.state.checkpoint.phase = "approval";
+    f.state.checkpoint.counters.totalCalls = 1;
+    f.state.checkpoint.turn.effectiveSceneId = "scene";
+    const saved = {
+      toolUseId: search.toolCallId,
+      content: "テストの結果",
+      summary: "1 件",
+      tokensUsed: 1,
+      isError: false,
+    };
+    f.state.checkpoint.conversation.unshift({
+      executionId: search.executionId,
+      text: "",
+      thinkingBlocks: [],
+      toolUseIds: [search.toolCallId],
+      results: [
+        {
+          ...saved,
+          // basis の strip と露出の strip を分けるための合成の欄。search_codex は basis を返さない。
+          ...(hasBasis ? { basis: [] } : {}),
+          exposure: [
+            {
+              entryId: "entry",
+              entryVersion: 1,
+              appliedPhases: [],
+              released: false,
+            },
+          ],
+        },
+      ],
+    });
+    f.backend.dbExecute.mockImplementation(async (sql) => {
+      const rows = sql.includes("FROM codex_entries")
+        ? [
+            {
+              id: "entry",
+              version,
+              context_mode: contextMode,
+              summary_present: "",
+            },
+          ]
+        : sql.includes("FROM tree_nodes")
+          ? [
+              {
+                id: "scene",
+                parent_id: null,
+                node_type: "scene",
+                sort_order: "a",
+                story_time_order: null,
+              },
+            ]
+          : sql.includes("FROM projects")
+            ? [{ phase_resolution_mode: "reading" }]
+            : [];
+      return JSON.stringify({ rows });
+    });
+    f.backend.agentRunReadInteractions.mockResolvedValueOnce(
+      JSON.stringify([
+        {
+          interactionId: "approval",
+          toolCallId: approval.toolCallId,
+          kind: "approval",
+          status: "pending",
+          resolution: null,
+          version: 1,
+        },
+      ]),
+    );
+
+    const candidate = await readBatchResumeBeforeClaim(f.view, f.candidate);
+    if (outcome === "block") {
+      expect(candidate).toEqual({
+        kind: "stop",
+        reason: "blocked_hidden",
+        markHidden: true,
+      });
+      expect(f.backend.agentRunReadInteractions).not.toHaveBeenCalled();
+      return;
+    }
+    if (candidate.kind !== "candidate") throw new Error(candidate.reason);
+    expect(candidate.reissueCardToolCallId).toBe(approval.toolCallId);
+    expect(candidate.strippedToolCallIds).toEqual(
+      outcome === "strip" ? [search.toolCallId] : [],
+    );
+    expect(candidate.batch.turns[0]!.results).toStrictEqual([
+      outcome === "keep"
+        ? saved
+        : {
+            toolUseId: search.toolCallId,
+            content: `Error: ${request.fixedTexts.staleResult}`,
+            summary: request.fixedTexts.staleResult,
+            tokensUsed: 0,
+            isError: true,
+          },
+    ]);
+  },
+);
+
 it.each<Partial<View>>([
   { resumable: false },
   { route: "mastra" },
