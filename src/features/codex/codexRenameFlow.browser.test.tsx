@@ -866,17 +866,26 @@ describe("改名の波及の後の保存", () => {
   );
 
   it(
-    "T9 狭い表示・要約・本文・メモを 1 回で適用した後の undo／redo：版の不一致にならず、全部が旧名／新名に戻る",
+    "T9 狭い表示・文書の概要・本文・メモの適用後の undo／redo：版を進め、概要の出典と原状を保つ",
     async () => {
       const spies = spyToasts();
       // payload は要約 → 本文 → メモ（gatherRenameSources の順）。native の sort key 順は
       // 本文 < メモ < 要約なので、versions は payload の index 順に [4,2,3]（名前の保存で版は 1）。
       // undo の baseVersion は payload の最後の index の版（3）ではなく、集約の最大（4）でなければならない。
-      const s = await setup(NARROW, {
-        summary: `${OLD} met`,
-        notes: `note ${OLD}`,
+      const tail = {
+        type: "text",
+        text: " met",
+        marks: [{ type: "authorship", attrs: { source: "ai", model: OLD } }],
+      };
+      const marked = { ...tail, text: OLD + tail.text };
+      const summaryDoc = (content: object[]) => ({
+        content: [{ type: "paragraph", content }],
+        type: "doc",
       });
+      const rawSummary = ` ${JSON.stringify(summaryDoc([marked]), null, 2)}\n`;
+      const s = await setup(NARROW, { summary: rawSummary, notes: `note ${OLD}` });
       await s.detailReady(`start. ${OLD}`);
+      expect(s.summaryField().value).toBe(`${OLD} met`);
       await commitName(s, NEW);
       expect(await waitDialog(8_000), logOf()).toBe(true);
       expect(await pressApply(), logOf()).toBe(true);
@@ -892,31 +901,38 @@ describe("改名の波及の後の保存", () => {
         notes: textOf(h.row!.notes),
         version: h.row!.version,
       });
+      const forwardSummary = h.row!.summary as string;
+      expect(JSON.parse(forwardSummary)).toEqual(
+        summaryDoc([{ type: "text", text: NEW }, tail]),
+      );
       expect(state(), logOf()).toEqual({
-        summary: `${NEW} met`,
+        summary: forwardSummary,
         content: `start. ${NEW}`,
         notes: `note ${NEW}`,
         version: 4,
       });
+      await waitFor(() => expect(s.summaryField().value).toBe(`${NEW} met`));
 
       await act(async () => {
         await useGlobalHistoryStore.getState().undo();
       });
       expect(state(), logOf()).toEqual({
-        summary: `${OLD} met`,
+        summary: rawSummary,
         content: `start. ${OLD}`,
         notes: `note ${OLD}`,
         version: 7,
       });
+      await waitFor(() => expect(s.summaryField().value).toBe(`${OLD} met`));
       await act(async () => {
         await useGlobalHistoryStore.getState().redo();
       });
       expect(state(), logOf()).toEqual({
-        summary: `${NEW} met`,
+        summary: forwardSummary,
         content: `start. ${NEW}`,
         notes: `note ${NEW}`,
         version: 10,
       });
+      await waitFor(() => expect(s.summaryField().value).toBe(`${NEW} met`));
       // 適用（1）→ undo（4）→ redo（7）の baseVersion が、直前の書込み後の版になっている。
       expect(
         h.log

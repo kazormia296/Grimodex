@@ -7,7 +7,7 @@
  * 場面（tree_nodes）の版は scene-body／node-title／node-synopsis で進む（1 件ごとに +1）ので、
  * その場面の面（tree の DocumentKey）にも同じ契約で通知する。file-backed の場面は storage "file"。
  */
-import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import { summaryDocFromPlain, summaryPlain } from "@/../electron/shared/summaryDocument";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
@@ -187,47 +187,146 @@ afterEach(() => {
   useGlobalHistoryStore.getState().clear();
 });
 
-it("改名は概要の平文位置で検出・置換し、取り消しに出典付きの原文を渡す", async () => {
-  const plain = "Alice\n合成の短い文";
-  const doc = JSON.parse(summaryDocFromPlain(plain));
-  doc.content[0].content[0].marks = [
-    { type: "authorship", attrs: { source: "ai", model: "Alice" } },
-  ];
-  const raw = JSON.stringify(doc);
+it("概要の改名は UTF-16 の選択範囲だけを無印で置換し、出典と undo の原状を保つ", async () => {
+  const left = {
+    type: "text",
+    marks: [{ type: "authorship", attrs: { source: "ai", model: "Alice", traceId: "t1" } }],
+    text: "😀 Al",
+  };
+  const right = {
+    type: "text",
+    marks: [{ type: "authorship", attrs: { source: "human" } }],
+    text: "ice / Alice",
+  };
+  const hardBreak = { type: "hardBreak" };
+  const paragraph = { type: "paragraph", attrs: { textAlign: "left" } };
+  const doc = {
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "先" }] },
+      { type: "paragraph" },
+      {
+        ...paragraph,
+        content: [hardBreak, left, right, hardBreak, { type: "text", text: "Alice!" }],
+      },
+    ],
+    type: "doc",
+  };
+  // 文書判定・undo は key の順や空白に依存しない。
+  const raw = ` ${JSON.stringify(doc, null, 2)}\n`;
   const base = { name: "項目", content: "{}", notes: null, version: 3 };
   vi.mocked(listCodexEntriesForRename).mockResolvedValue([
     { ...base, id: "e1", summary: raw },
     { ...base, id: "e2", summary: summaryDocFromPlain("") },
   ]);
   const sources = await gatherRenameSources(PROJECT_ID);
-  expect.soft(sources.map((s) => s.text)).toEqual([plain]);
+  expect(sources.map((s) => s.text)).toEqual(["先\n\n\n😀 Alice / Alice\nAlice!"]);
 
-  const { occurrences } = await prepareRenamePropagation({
+  const params = {
     projectId: PROJECT_ID,
     entryId: "e1",
     oldName: "Alice",
-    newName: "Bobby",
+    newName: "Bob",
+  };
+  const { occurrences } = await prepareRenamePropagation(params);
+  expect(occurrences).toMatchObject([
+    { from: 7, to: 12, hit: "Alice" },
+    { from: 15, to: 20, hit: "Alice" },
+    { from: 21, to: 26, hit: "Alice" },
+  ]);
+  const selected = [occurrences[2]!, occurrences[0]!];
+  expect(await applyRenamePropagation({ ...params, selected })).toEqual({ applied: 2 });
+  const update = () => h.invoke.mock.lastCall?.[1].payload.updates[0];
+  const forward: string = update().value;
+  expect(summaryPlain(forward)).toBe("先\n\n\n😀 Bob / Alice\nBob!");
+  expect(JSON.parse(forward)).toEqual({
+    ...doc,
+    content: [
+      ...doc.content.slice(0, 2),
+      {
+        ...paragraph,
+        content: [
+          hardBreak,
+          { ...left, text: "😀 " },
+          { type: "text", text: "Bob" },
+          { ...right, text: " / Alice" },
+          hardBreak,
+          { type: "text", text: "Bob" },
+          { type: "text", text: "!" },
+        ],
+      },
+    ],
   });
-  expect(occurrences).toMatchObject([{ from: 0, to: 5, hit: "Alice" }]);
-  await apply(occurrences);
-  expect(h.invoke).toHaveBeenCalledWith(
-    "codex_rename_apply",
-    expect.objectContaining({
-      payload: expect.objectContaining({
-        updates: [expect.objectContaining({ value: "Bobby\n合成の短い文" })],
-      }),
-    }),
-  );
+
   await useGlobalHistoryStore.getState().undo();
-  expect(h.invoke).toHaveBeenCalledWith(
-    "codex_rename_undo",
-    expect.objectContaining({
-      payload: expect.objectContaining({
-        updates: [expect.objectContaining({ value: raw })],
-      }),
-    }),
-  );
+  expect(h.invoke.mock.lastCall?.[0]).toBe("codex_rename_undo");
+  expect(update().value).toBe(raw);
+  await useGlobalHistoryStore.getState().redo();
+  expect(h.invoke.mock.lastCall?.[0]).toBe("codex_rename_apply");
+  expect(update().value).toBe(forward);
 });
+
+it("文書の概要で選択済みの表記が新名と同じなら書き換えず、件数にも含めない", async () => {
+  const marked = {
+    type: "text",
+    text: "ALICE Alice",
+    marks: [{ type: "authorship", attrs: { source: "ai" } }],
+  };
+  const rawContent = JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content: [marked] }],
+  });
+  const first = occurrence({ kind: "codex-summary", refId: "e1", text: marked.text, rawContent });
+  const selected = [{ ...first, hit: "ALICE" }, { ...first, from: 6, to: 11 }];
+  const result = await applyRenamePropagation({
+    projectId: PROJECT_ID,
+    entryId: "e1",
+    oldName: "Alice",
+    newName: "ALICE",
+    selected,
+  });
+  expect(result).toEqual({ applied: 1 });
+  const { value } = h.invoke.mock.lastCall?.[1].payload.updates[0];
+  expect(JSON.parse(value).content[0].content).toEqual([
+    { ...marked, text: "ALICE " },
+    { type: "text", text: "ALICE" },
+  ]);
+});
+
+it.each([
+  ["異なる検出文字列", "Alice!", pmDoc("Alice?"), 0, 5, "Alice"],
+  [
+    "未対応の node", "Alice",
+    '{"type":"doc","content":[{"type":"text","text":"Alice"}]}',
+    0, 5, "Alice",
+  ],
+  ["段落境界", "Ali\nce", summaryDocFromPlain("Ali\nce"), 0, 6, "Ali\nce"],
+  [
+    "hardBreak", "Ali\nce",
+    JSON.stringify({
+      type: "doc",
+      content: [{
+        type: "paragraph",
+        content: [{ type: "text", text: "Ali" }, { type: "hardBreak" }, { type: "text", text: "ce" }],
+      }],
+    }),
+    0, 6, "Ali\nce",
+  ],
+  ["範囲外", "Alice", pmDoc("Alice"), 0, 6, "Alice"],
+  ["サロゲートの途中", "😀", pmDoc("😀"), 1, 2, "\uDE00"],
+])(
+  "概要で安全に対応づけられない選択（%s）は IPC に渡さない",
+  async (_label, text, rawContent, from, to, oldName) => {
+    const item = occurrence({ kind: "codex-summary", refId: "e1", text, rawContent });
+    await expect(applyRenamePropagation({
+      projectId: PROJECT_ID,
+      entryId: "e1",
+      oldName,
+      newName: "Bob",
+      selected: [summaryOf("e2"), { ...item, from, to, hit: oldName }],
+    })).rejects.toThrow("Codex summary rename");
+    expect(h.invoke).not.toHaveBeenCalled();
+  },
+);
 
 describe("applyRenamePropagation の後の通知", () => {
   it("要約・本文・メモを書いた項目に、項目の書込みとして 1 回ずつ通知する", async () => {
