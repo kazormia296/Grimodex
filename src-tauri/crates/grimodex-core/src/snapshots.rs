@@ -137,15 +137,48 @@ pub fn restore_codex_authorship_spans(
     replace_codex_authorship_spans(conn, entry_id, spans)
 }
 
+/// Restore just the base summary lane; a patch replay does not own the body or phases.
+pub fn restore_codex_summary_lane(
+    conn: &Connection,
+    entry_id: &str,
+    snap: &Value,
+) -> anyhow::Result<()> {
+    let spans = if codex_snapshot_spans_usable(conn, entry_id, snap)? {
+        serde_json::from_value::<Vec<AuthorshipSpanSnap>>(snap["authorshipSpans"].clone())?
+            .into_iter()
+            .filter(|s| s.model.as_deref() == Some(LANE_SUMMARY_MODEL))
+            .collect()
+    } else {
+        let len = legacy_summary_len(snap["summary"].as_str());
+        (len > 0)
+            .then(|| AuthorshipSpanSnap {
+                from_pos: 0,
+                to_pos: len,
+                source: "unknown".into(),
+                model: Some(LANE_SUMMARY_MODEL.into()),
+                chat_msg_id: None,
+                trace_id: None,
+            })
+            .into_iter()
+            .collect()
+    };
+    conn.execute("DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL AND model = ?2", params![entry_id, LANE_SUMMARY_MODEL])?;
+    insert_codex_authorship_spans(conn, entry_id, spans)
+}
+
+fn legacy_summary_len(summary: Option<&str>) -> i64 {
+    summary
+        .filter(|value| !is_summary_document(value))
+        .map_or(0, |value| utf16_text_len(&summary_plain(value)))
+}
+
 pub(crate) fn restore_unknown_codex_authorship_spans(
     conn: &Connection,
     entry_id: &str,
     summary: Option<&str>,
     content: Option<&str>,
 ) -> anyhow::Result<()> {
-    let summary_len = summary
-        .filter(|value| !is_summary_document(value))
-        .map_or(0, |value| utf16_text_len(&summary_plain(value)));
+    let summary_len = legacy_summary_len(summary);
     let spans = [
         (LANE_SUMMARY_MODEL, summary_len),
         (LANE_CONTENT_MODEL, content.map_or(0, pm_doc_text_len)),
@@ -173,6 +206,14 @@ fn replace_codex_authorship_spans(
         "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL",
         params![entry_id],
     )?;
+    insert_codex_authorship_spans(conn, entry_id, spans)
+}
+
+fn insert_codex_authorship_spans(
+    conn: &Connection,
+    entry_id: &str,
+    spans: Vec<AuthorshipSpanSnap>,
+) -> anyhow::Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
     for span in spans {
         let span_id = uuid::Uuid::new_v4().to_string();

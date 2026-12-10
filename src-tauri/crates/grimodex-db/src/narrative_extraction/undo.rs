@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use chrono::Utc;
+use grimodex_core::writes::LANE_SUMMARY_MODEL;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -66,6 +67,51 @@ use crate::Database;
 const STATUS_APPLIED: &str = "applied";
 const STATUS_UNDONE: &str = "undone";
 const STATUS_REDONE: &str = "redone";
+
+fn has_summary_lane(snapshot: &Value) -> bool {
+    snapshot["authorshipSpans"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .any(|r| r["scope"] == "base" && r["model"] == LANE_SUMMARY_MODEL)
+    })
+}
+
+fn restore_consumed_summary_lane(
+    conn: &rusqlite::Connection,
+    commit_id: &str,
+    entry_id: &str,
+    entity: &Value,
+    live: &mut Value,
+) -> anyhow::Result<()> {
+    use grimodex_core::summary_document::{is_summary_document, summary_plain};
+    let before = &entity["beforeSnapshot"];
+    let Some(after) = entity["snapshot"]["summary"].as_str() else {
+        return Ok(());
+    };
+    if !has_summary_lane(before)
+        || !(after.is_empty() || is_summary_document(after))
+        || !summary_plain(before["summary"].as_str().unwrap_or_default())
+            .trim()
+            .is_empty()
+    {
+        return Ok(());
+    }
+    // Old journals have before-spans, not after-spans. Check the applied field and
+    // the still-live lane so alias-only patches never acquire summary ownership.
+    let consumed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM narrative_apply_operations
+                        WHERE commit_id = ?1 AND result_entity_id = ?2
+                          AND operation_kind = 'codex.entry.patch'
+                          AND json_extract(payload_json, '$.summary.kind') IN ('set', 'fill-if-empty'))
+            AND NOT EXISTS(SELECT 1 FROM authorship_spans
+                            WHERE codex_entry_id = ?2 AND phase_id IS NULL AND model = ?3)",
+        params![commit_id, entry_id, LANE_SUMMARY_MODEL], |r| r.get(0),
+    )?;
+    if consumed {
+        grimodex_core::snapshots::restore_codex_summary_lane(conn, entry_id, before)?;
+        live["authorshipSpans"] = before["authorshipSpans"].clone();
+    }
+    Ok(())
+}
 
 pub fn narrative_extraction_undo_commit(
     db: &Database,
@@ -245,7 +291,7 @@ fn mutate_commit(
                             .and_then(Value::as_str)
                             .unwrap_or("create");
                         if kind == "codex_entry" && op_kind == "patch" {
-                            let live = collect_codex_entry_snapshot(conn, id)?;
+                            let mut live = collect_codex_entry_snapshot(conn, id)?;
                             let live_version = live
                                 .get("version")
                                 .and_then(Value::as_i64)
@@ -259,6 +305,7 @@ fn mutate_commit(
                                 // Keep `snapshot` as the post-apply (redo) target.
                                 // Refresh beforeSnapshot to the restored live state so a
                                 // subsequent redo preflight compares against current OCC.
+                                restore_consumed_summary_lane(conn, &commit.commit_id, id, entity, &mut live)?;
                                 obj.insert("beforeSnapshot".to_string(), live);
                             }
                         } else if kind == "foreshadow" && op_kind == "patch" {
@@ -528,8 +575,10 @@ fn mutate_commit(
                                         updated == 1,
                                         "NEX_COMMIT_ENTRY_EDITED: entry '{entity_id}' redo patch conflict"
                                     );
-                                    let live_snapshot =
-                                        collect_codex_entry_snapshot(conn, entity_id)?;
+                                    if has_summary_lane(&entity["beforeSnapshot"]) {
+                                        conn.execute("DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL AND model = ?2", params![entity_id, LANE_SUMMARY_MODEL])?;
+                                    }
+                                    let live_snapshot = collect_codex_entry_snapshot(conn, entity_id)?;
                                     (next, live_snapshot)
                                 } else if journal_op_kind_is_bind(op_kind) {
                                     // bind は Entry を書かない。journal の行は元の

@@ -2490,6 +2490,7 @@ pub(crate) struct CodexEntryPatchTxInput<'a> {
     pub name: Option<&'a str>,
     pub summary: Option<&'a str>,
     pub summary_origin: CodexSummaryOrigin,
+    pub replay_origin: Option<NarrativeChangeOrigin>,
     /// When true, summary is applied only if the current summary is empty.
     pub summary_fill_if_empty: bool,
     pub content: Option<&'a str>,
@@ -2531,6 +2532,46 @@ pub(crate) struct CodexEntryPatchTxResult {
     pub before_snapshot: Value,
     pub after_snapshot: Value,
     pub canonical_event: AppendChangeEvent,
+}
+
+fn renderer_summary_snapshot(
+    conn: &rusqlite::Connection,
+    input: &CodexEntryPatchTxInput<'_>,
+    current: &Value,
+) -> anyhow::Result<Option<Value>> {
+    let (Some(requested), Some(direction)) = (input.summary, input.replay_origin) else {
+        return Ok(None);
+    };
+    let journal =
+        grimodex_core::undo_journal::load_undo_journal(conn, input.project_id, input.undo_id)?;
+    anyhow::ensure!(
+        journal.entity_kind == "codex_entry"
+            && journal.entity_id == input.entry_id
+            && journal.op_kind == "update",
+        "Codex summary replay journal target mismatch"
+    );
+    let (from, to) = match direction {
+        NarrativeChangeOrigin::Undo => (journal.after_json, journal.before_json),
+        NarrativeChangeOrigin::Redo => (journal.before_json, journal.after_json),
+        _ => anyhow::bail!("expected Codex replay direction"),
+    };
+    let parse = |s: Option<String>| -> anyhow::Result<Value> {
+        Ok(serde_json::from_str(&s.ok_or_else(|| {
+            anyhow::anyhow!("missing Codex replay snapshot")
+        })?)?)
+    };
+    let target = parse(to)?;
+    let raw = match target.get("summary") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(Value::Null) => "",
+        _ => anyhow::bail!("missing Codex replay summary"),
+    };
+    anyhow::ensure!(
+        parse(from)?.get("summary") == Some(current)
+            && (raw == requested || summary_plain(raw) == requested),
+        "Codex summary replay value mismatch"
+    );
+    Ok(Some(target))
 }
 
 /// Shared Codex entry patch body (OCC on base_version) inside a caller-owned transaction.
@@ -2596,15 +2637,12 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
         current_parent_id,
     )?;
 
-    let current_summary: Option<String> = conn.query_row(
-        "SELECT summary FROM codex_entries WHERE id = ?1 AND project_id = ?2",
-        rusqlite::params![input.entry_id, input.project_id],
-        |row| row.get(0),
-    )?;
+    let current_summary = before_snapshot["summary"].as_str();
+    let replay = renderer_summary_snapshot(conn, &input, &before_snapshot["summary"])?;
 
     let effective_summary = match input.summary {
         Some(value) if input.summary_fill_if_empty => {
-            if summary_plain(current_summary.as_deref().unwrap_or(""))
+            if summary_plain(current_summary.unwrap_or(""))
                 .trim()
                 .is_empty()
             {
@@ -2634,19 +2672,32 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
         param_idx += 1;
     }
     let stored_summary = effective_summary
+        .filter(|_| replay.is_none())
         .map(|summary| {
+            // A displayed literal may itself be a document; resending it is not a mark edit.
+            if matches!(input.summary_origin, CodexSummaryOrigin::Unmarked)
+                && is_summary_document(summary)
+            {
+                if let Some(raw) = current_summary.filter(|raw| summary_plain(raw) == summary) {
+                    return raw.to_owned();
+                }
+            }
             let origin = input.summary_origin.with_attrs(AiMarkAttrs {
                 model: input.model,
                 timestamp: input.now,
                 chat_message_id: input.chat_message_id,
                 trace_id: input.trace_id,
             });
-            normalize_summary_for_storage(summary, &origin, current_summary.as_deref())
+            normalize_summary_for_storage(summary, &origin, current_summary)
         })
         // The short circuit may return unchanged legacy plain text.
         .filter(|summary| summary.is_empty() || is_summary_document(summary));
     let writes_summary = stored_summary.is_some();
-    if let Some(summary) = stored_summary {
+    let summary_patch = match &replay {
+        Some(snap) => Some(snap["summary"].as_str().map(str::to_owned)),
+        None => stored_summary.map(Some),
+    };
+    if let Some(summary) = summary_patch {
         sets.push(format!("summary = ?{param_idx}"));
         params.push(Box::new(summary));
         param_idx += 1;
@@ -2741,6 +2792,9 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
                 trace_id: input.trace_id,
             },
         )?;
+    }
+    if let Some(snapshot) = replay.as_ref() {
+        grimodex_core::snapshots::restore_codex_summary_lane(conn, input.entry_id, snapshot)?;
     }
     let before_tags = input
         .tags
@@ -4344,6 +4398,10 @@ fn agent_codex_update_internal(
                     name: payload.name.as_deref(),
                     summary: payload.summary.as_deref(),
                     summary_origin,
+                    replay_origin: renderer_context
+                        .as_ref()
+                        .filter(|c| is_renderer_replay(Some(c)))
+                        .map(|c| c.origin),
                     summary_fill_if_empty: false,
                     content: payload.content.as_deref(),
                     aliases: payload.aliases.as_deref(),

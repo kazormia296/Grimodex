@@ -1103,16 +1103,43 @@ fn external_tag_dependency_blocks_undo() {
 
 #[test]
 fn patch_undo_redo_undo_cycle_refreshes_journal_versions() {
+    assert_patch_cycle("");
+}
+
+#[test]
+fn summary_storage_nex_patch_replays_only_consumed_summary_rows() {
+    assert_patch_cycle(" ");
+}
+
+fn assert_patch_cycle(original: &str) {
     let db = migrated_db();
     db.execute(
         "INSERT INTO codex_entries
             (id, project_id, type, name, aliases, summary, content, parent_id, version, created_at, updated_at)
-         VALUES (?, 'project-1', 'character', 'Existing', '[]', '', '{}', NULL, 3, 't', 't')",
-        &[Value::String("entry-patch-cycle".to_string())],
+         VALUES (?, 'project-1', 'character', 'Existing', '[]', ?, '{}', NULL, 3, 't', 't')",
+        &[json!("entry-patch-cycle"), json!(original)],
         "run",
     )
     .expect("seed existing");
 
+    if !original.is_empty() {
+        for model in ["__lane_summary__", "__lane_content__"] {
+            db.execute("INSERT INTO authorship_spans (id, codex_entry_id, from_pos, to_pos, source, model, timestamp) VALUES (?, 'entry-patch-cycle', 0, 1, 'ai', ?, 't')", &[json!(model), json!(model)], "run").unwrap();
+        }
+    }
+    let check_rows = |undo: bool| {
+        if original.is_empty() {
+            return;
+        }
+        let actual = db.execute("SELECT model, from_pos, to_pos, source FROM authorship_spans WHERE codex_entry_id = 'entry-patch-cycle' ORDER BY model", &[], "all").unwrap();
+        let mut expected =
+            vec![json!({"model":"__lane_content__", "from_pos":0, "to_pos":1, "source":"ai"})];
+        if undo {
+            expected
+                .push(json!({"model":"__lane_summary__", "from_pos":0, "to_pos":1, "source":"ai"}));
+        }
+        assert_eq!(json!(actual), json!(expected));
+    };
     let items = [(
         "codex.entry.patch",
         json!({
@@ -1151,6 +1178,7 @@ fn patch_undo_redo_undo_cycle_refreshes_journal_versions() {
         request_id: Some(request_id),
     };
 
+    check_rows(false);
     for cycle in 1..=2 {
         let undone = narrative_extraction::narrative_extraction_undo_commit(
             &db,
@@ -1172,7 +1200,8 @@ fn patch_undo_redo_undo_cycle_refreshes_journal_versions() {
             !aliases.contains("灰の目"),
             "undo must restore pre-patch aliases"
         );
-        assert_eq!(summary, "", "undo must restore empty summary");
+        assert_eq!(summary, original, "undo must restore the raw summary");
+        check_rows(true);
 
         let redone = narrative_extraction::narrative_extraction_redo_commit(
             &db,
@@ -1196,6 +1225,7 @@ fn patch_undo_redo_undo_cycle_refreshes_journal_versions() {
             grimodex_core::summary_document::summary_doc_from_plain("監察官")
         );
         assert!(version > 3);
+        check_rows(false);
     }
 
     let undone_final = narrative_extraction::narrative_extraction_undo_commit(

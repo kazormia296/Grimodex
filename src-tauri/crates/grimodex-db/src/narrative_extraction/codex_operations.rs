@@ -528,6 +528,7 @@ pub(crate) fn apply_codex_entry_patch(
             name: None,
             summary: summary_ref,
             summary_origin: CodexSummaryOrigin::Unmarked,
+            replay_origin: None,
             summary_fill_if_empty: fill_if_empty,
             content: None,
             aliases: aliases_json.as_deref(),

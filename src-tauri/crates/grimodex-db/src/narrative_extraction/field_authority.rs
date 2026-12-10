@@ -996,6 +996,21 @@ pub(crate) fn legacy_value_present(
     entity_id: &str,
     field_path: &str,
 ) -> anyhow::Result<bool> {
+    if (entity_kind, field_path) == ("codex-entry", "/summary") {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT summary FROM codex_entries WHERE id = ?1 AND project_id = ?2",
+                params![entity_id, project_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        return Ok(raw.is_some_and(|s| {
+            !grimodex_core::summary_document::summary_plain(&s)
+                .trim()
+                .is_empty()
+        }));
+    }
     let association_sql = match (entity_kind, field_path) {
         ("event", "/participants") => Some(
             "SELECT EXISTS(
@@ -1028,7 +1043,6 @@ pub(crate) fn legacy_value_present(
 
     let legacy_field = match (entity_kind, field_path) {
         ("codex-entry", "/name") => Some(("codex_entries", "name", "text")),
-        ("codex-entry", "/summary") => Some(("codex_entries", "summary", "text")),
         ("codex-entry", "/content") => Some(("codex_entries", "content", "text")),
         ("codex-entry", "/aliases") => Some(("codex_entries", "aliases", "text")),
         ("codex-entry", "/excludedAliases") => Some(("codex_entries", "excluded_aliases", "text")),

@@ -1388,6 +1388,57 @@ fn actual_scene_writer_invalidates_prepared_commit_on_scene_body_change() -> any
 }
 
 #[test]
+fn summary_storage_auto_approved_patch_respects_legacy_summary_text() -> anyhow::Result<()> {
+    const EMPTY: &str = r#"{"type":"doc","content":[{"type":"paragraph"}]}"#;
+    for (summary, owner, allowed) in [
+        (EMPTY, None, true),
+        ("X", None, false),
+        (EMPTY, Some(("ai", 1)), false),
+        (EMPTY, Some(("human", 0)), false),
+    ] {
+        let db = migrated_db();
+        let (run, set, proposal, revision) = seed_locked_entry_approved(&db)?;
+        db.execute(
+            "UPDATE codex_entries SET summary = ? WHERE id = 'entry-locked'",
+            &[json!(summary)],
+            "run",
+        )?;
+        if let Some((kind, lock)) = owner {
+            db.execute("INSERT INTO narrative_field_authority (project_id, entity_kind, entity_id, field_path, owner_kind, explicit_lock, version, updated_at) VALUES ('project-1','codex-entry','entry-locked','/summary',?,?,0,'t')", &[json!(kind), json!(lock)], "run")?;
+        }
+        enable_manual_apply(&db);
+        let prepared = narrative_extraction::narrative_extraction_prepare_commit(
+            &db,
+            build_locked_prepare(&run, &set, &proposal, &revision, "legacy-summary"),
+        );
+        if allowed {
+            apply_prepared_with_identity(&db, &prepared?, "legacy-summary", "sess-locked")?;
+        } else {
+            assert!(prepared
+                .unwrap_err()
+                .to_string()
+                .contains("NEX_FIELD_AUTHORITY_DENIED"));
+        }
+        let raw: String = db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT summary FROM codex_entries WHERE id = 'entry-locked'",
+                [],
+                |row| row.get(0),
+            )?)
+        })?;
+        if allowed {
+            assert_eq!(
+                raw,
+                grimodex_core::summary_document::summary_doc_from_plain("AI changed")
+            );
+        } else {
+            assert_eq!(raw, summary);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn locked_field_invalidates_ai_apply_without_partial_mutation() -> anyhow::Result<()> {
     let db = migrated_db();
     let (run_id, set_id, proposal_id, revision_id) = seed_locked_entry_approved(&db)?;
@@ -1485,14 +1536,17 @@ fn locked_field_invalidates_ai_apply_without_partial_mutation() -> anyhow::Resul
     let applied =
         apply_prepared_with_identity(&db, &override_prepared, "req-locked-2", "sess-locked")?;
     assert_eq!(applied["status"], "applied");
-    let name: String = db.with_conn(|conn| {
+    let summary: String = db.with_conn(|conn| {
         Ok(conn.query_row(
             "SELECT summary FROM codex_entries WHERE id = 'entry-locked'",
             [],
             |row| row.get(0),
         )?)
     })?;
-    assert_eq!(name, "AI changed");
+    assert_eq!(
+        summary,
+        grimodex_core::summary_document::summary_doc_from_plain("AI changed")
+    );
     Ok(())
 }
 
