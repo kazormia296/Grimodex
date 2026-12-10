@@ -148,7 +148,7 @@ import { useTabStore } from "./tabStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { debugLog } from "@/lib/debugLog";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
@@ -693,11 +693,13 @@ describe.each<[string, Kind]>([
 describe("中央の出来事の通知重複（実 Chromium）", () => {
   it.each([
     { name: "版違いは帯だけ", showsBanner: true },
+    { name: "参加者変更の帯が先着した版違いはトースト", participants: true },
+    { name: "合流した flush にも版違いを返す", showsBanner: true, join: true },
     { name: "通信失敗はトースト", offline: true },
     { name: "Undo 応答待ちの版違いはトースト", duringUndo: true },
   ])(
     "$name",
-    async ({ showsBanner, offline, duringUndo }) => {
+    async ({ showsBanner, participants, join, offline, duringUndo }) => {
       const key = { kind: "chronicle-event", id: ID_A } as const;
       const view = await open("chronicle_event", {
         [ID_A]: readable("chronicle_event", TEXT_A),
@@ -748,8 +750,27 @@ describe("中央の出来事の通知重複（実 Chromium）", () => {
           expect(useGlobalHistoryStore.getState().isReplaying).toBe(true);
         }
 
+        if (participants) {
+          useExternalWriteStore.getState().pushConflict({
+            documentKey: key,
+            sceneId: ID_A,
+            domain: "event",
+            opType: "event.participants",
+            entityId: ID_A,
+          });
+        }
+        const flush = join ? flushAllAutoSaves() : null;
         // IPC を返しただけでなく、AutoSave がこの拒否を失敗と記録するまで待つ。
         refuse(reason);
+        if (flush) {
+          await expect(flush).rejects.toMatchObject({
+            name: "AggregateError",
+            message: reason,
+            errors: [
+              { name: "AlreadyNotifiedSaveError", cause: { message: reason } },
+            ],
+          });
+        }
         await waitFor(() =>
           expect(saveError).toHaveBeenCalledWith(
             "AutoSave",
@@ -757,13 +778,13 @@ describe("中央の出来事の通知重複（実 Chromium）", () => {
             expect.stringContaining(reason),
           ),
         );
-        if (showsBanner) {
+        if (showsBanner || participants) {
           expectVisible(await view.findByTestId("external-edit-conflict"));
           expect(useExternalWriteStore.getState().conflicts).toMatchObject([
             {
               documentKey: key,
               domain: "event",
-              opType: "event.update",
+              opType: participants ? "event.participants" : "event.update",
               entityId: ID_A,
             },
           ]);

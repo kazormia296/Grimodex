@@ -261,7 +261,7 @@ export function useEditorPaneSave({
         debugLog.warn("EditorPane", "saveFn skipped: document is not loaded");
         return { persisted: false, committed: false };
       }
-      const { binding: base } = snapshot;
+      const base = snapshot.binding;
       const heldKey = documentKeyFromBinding(base);
       const codexBody = heldKey.kind === "codex" && heldKey.phaseId === null;
       const snippetOrEvent =
@@ -312,8 +312,8 @@ export function useEditorPaneSave({
       // 本文（doc）と同じ同期区間で取る。保存の完了後の表は、後の打鍵を含む。
       let savedLineage = splitLineage.current();
       const baselineAtStart = sceneBodyBaselineRef.current;
-      const workspaceAtStart =
-        heldKey.kind === "tree" ? null : getCurrentWorkspaceIdentity();
+      const isTree = heldKey.kind === "tree";
+      const workspaceAtStart = isTree ? null : getCurrentWorkspaceIdentity();
       // 取り消し・やり直しの返事を待つ間の拒否は、返事の後に版を取り直して通る。帯は出さない。
       const replayingAtStart = useGlobalHistoryStore.getState().isReplaying;
       let result: Awaited<ReturnType<typeof coreSave>>;
@@ -325,9 +325,9 @@ export function useEditorPaneSave({
         const conflict = centralSaveConflict(base, error);
         if (
           base.restoredFrom &&
-          (heldKey.kind === "codex" || heldKey.kind === "tree") &&
+          (heldKey.kind === "codex" || isTree) &&
           (isVersionConflictError(error) ||
-            (heldKey.kind === "tree" &&
+            (isTree && // tree の旧形式の拒否だけは文面で判定する。
               rootCause(error).includes("scene content conflict")))
         ) {
           notifySameRendererDocumentWrite(heldKey, {
@@ -347,13 +347,14 @@ export function useEditorPaneSave({
           if (base.restoredFrom && snippetOrEvent) {
             notifySameRendererDocumentWrite(heldKey, conflict);
           } else {
+            if (hasExternalEditConflictForStateKey(heldStateKey)) throw error;
             useExternalWriteStore.getState().pushConflict({
               documentKey: heldKey,
               sceneId: heldKey.id,
               ...conflict,
             });
             throw !staged && context.background && conflict.domain === "event"
-              ? new AlreadyNotifiedSaveError(conflict.opType, { cause: error })
+              ? new AlreadyNotifiedSaveError(String(error), { cause: error })
               : error;
           }
         }
@@ -382,8 +383,8 @@ export function useEditorPaneSave({
       if (staged && !staged.isCurrentScope()) {
         return { persisted: true, committed: false };
       }
-      const body = result.persistedSceneBody;
-      const persistedForeshadows = body?.foreshadowRows;
+      const { persistedSceneBody } = result;
+      const persistedForeshadows = persistedSceneBody?.foreshadowRows;
       const currentEditor = editorRef.current;
       if (
         projected &&
@@ -448,7 +449,8 @@ export function useEditorPaneSave({
             result.binding,
             committed || (staged && !projected) ? doc.toJSON() : undefined,
             savedLineage && {
-              baseVersion: body?.rebasedBaseVersion ?? base.loadedVersion,
+              baseVersion:
+                persistedSceneBody?.rebasedBaseVersion ?? base.loadedVersion,
               lineage: savedLineage,
               savedDoc: doc,
               foreshadowRows: persistedForeshadows,
@@ -458,7 +460,7 @@ export function useEditorPaneSave({
           );
         }
         if (
-          body?.proseReverted &&
+          persistedSceneBody?.proseReverted &&
           mutationGate.captureSave()?.binding === result.binding
         ) {
           useProseStagingStore.getState().requestResurface(result.binding.id);
@@ -470,7 +472,11 @@ export function useEditorPaneSave({
 
       // Auto-revision is non-critical and uses the exact JSON that reached the
       // durable scene write. The scoped queue flushes before workspace switches.
-      if (base.kind === "tree" && body && useTreeStore.getState().projectId) {
+      if (
+        base.kind === "tree" &&
+        persistedSceneBody &&
+        useTreeStore.getState().projectId
+      ) {
         const id = base.id;
         const intervalMs =
           useSettingsStore.getState().getNumber("revision.autoInterval", 5) *
@@ -480,13 +486,13 @@ export function useEditorPaneSave({
         // stage. It should now measure only the exact-string handoff and remain
         // near zero because `doc.toJSON()` is not called here.
         markStart("editor.autoRevision.serialize");
-        const revisionContentJson = body.contentJson;
+        const revisionContentJson = persistedSceneBody.contentJson;
         markEnd("editor.autoRevision.serialize");
         scheduleAutoRevision({
           workspaceIdentity: getCurrentWorkspaceIdentity(),
           projectId: useTreeStore.getState().projectId,
           sceneId: id,
-          contentVersion: body.contentVersion,
+          contentVersion: persistedSceneBody.contentVersion,
           contentJson: revisionContentJson,
           intervalMs,
           keepCount: useSettingsStore
