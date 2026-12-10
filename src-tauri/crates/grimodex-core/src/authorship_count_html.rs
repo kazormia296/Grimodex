@@ -1,5 +1,6 @@
 use crate::authorship_count::{count_doc, parse_doc, AuthorshipCounts};
-use std::{iter, rc::Rc};
+use std::collections::{BTreeMap, HashSet};
+use std::{borrow::Cow, iter, ops::Range, rc::Rc};
 
 fn entity(tail: &str) -> Option<(char, usize)> {
     let end = tail.bytes().take(9).position(|byte| byte == b';')?;
@@ -148,6 +149,303 @@ pub fn count_json_html_or_plain(text: &str) -> AuthorshipCounts {
             unmarked: text.encode_utf16().count() as u64,
             ..Default::default()
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum HtmlAuthorshipSource {
+    Human,
+    Ai,
+    Unknown,
+}
+
+pub struct HtmlAuthorshipSpan<'a> {
+    pub from: i64,
+    pub to: i64,
+    pub source: HtmlAuthorshipSource,
+    pub timestamp: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub chat_message_id: Option<&'a str>,
+    pub trace_id: Option<&'a str>,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum HtmlProjectionError {
+    #[error("HTML text boundaries cannot be determined safely")]
+    UnsafeHtml,
+    #[error("invalid UTF-16 range")]
+    InvalidRange,
+    #[error("overlapping UTF-16 ranges")]
+    Overlap,
+    #[error("authorship attribute contains a NUL")]
+    InvalidAttribute,
+}
+
+fn html_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
+}
+
+fn projection_attributes(mut rest: &str) -> Option<(&str, bool, bool)> {
+    let mut names = HashSet::new();
+    loop {
+        let next = rest.trim_start_matches(html_space);
+        let self_closing = next.starts_with("/>");
+        if let Some(tail) = next.strip_prefix(if self_closing { "/>" } else { ">" }) {
+            return Some((tail, names.contains("data-authorship"), self_closing));
+        }
+        let name = prefix(next, |c| !html_space(c) && !"=/<>'\"`".contains(c));
+        if next.len() == rest.len() || name.is_empty() || !names.insert(name.to_ascii_lowercase()) {
+            return None;
+        }
+        rest = &next[name.len()..];
+        if let Some(tail) = rest.trim_start_matches(html_space).strip_prefix('=') {
+            let value = tail.trim_start_matches(html_space);
+            if let Some(quote @ ('\'' | '"')) = value.chars().next() {
+                rest = value[1..].split_once(quote)?.1;
+            } else {
+                let raw = prefix(value, |c| !html_space(c) && !"=<>\"'`".contains(c));
+                (!raw.is_empty()).then_some(())?;
+                rest = &value[raw.len()..];
+            }
+        }
+    }
+}
+
+fn tag_in(tag: &str, names: &str) -> bool {
+    names.split_ascii_whitespace().any(|name| name == tag)
+}
+
+const TABLE_STRUCTURE: &str = "table colgroup thead tbody tfoot tr";
+
+// Reject contexts where browser parsing can change nesting or interpret text in another mode.
+fn stable_start(tag: &str, stack: &[(bool, String)]) -> bool {
+    let parent = stack.last().map_or("", |frame| frame.1.as_str());
+    let in_scope = |names: &[&str], stop: &[&str]| {
+        stack
+            .iter()
+            .rev()
+            .map(|frame| frame.1.as_str())
+            .take_while(|name| !stop.contains(name))
+            .any(|name| names.contains(&name))
+    };
+    if !match tag {
+        "caption" | "colgroup" | "thead" | "tbody" | "tfoot" => parent == "table",
+        "col" => parent == "colgroup",
+        "tr" => matches!(parent, "table" | "thead" | "tbody" | "tfoot"),
+        "td" | "th" => parent == "tr",
+        _ => !tag_in(parent, TABLE_STRUCTURE),
+    } {
+        return false;
+    }
+    const SPECIAL: &str = "html head body frameset frame template svg math script style title \
+        textarea xmp iframe noembed noframes noscript plaintext select option optgroup image keygen isindex";
+    const CLOSES_P: &str =
+        "address article aside blockquote center details dialog dir div dl dt dd \
+        fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr li listing main \
+        menu nav ol p pre search section summary table ul";
+    const HEADINGS: &str = "h1 h2 h3 h4 h5 h6";
+    if tag_in(tag, SPECIAL) || (tag_in(tag, CLOSES_P) && in_scope(&["p"], &[])) {
+        return false;
+    }
+    match tag {
+        "a" | "nobr" | "form" | "button" => !in_scope(&[tag], &[]),
+        "li" => !in_scope(&["li"], &["ul", "ol", "menu"]),
+        "dt" | "dd" => !in_scope(&["dt", "dd"], &["dl"]),
+        "rt" | "rp" => !in_scope(&["rt", "rp"], &["ruby"]),
+        _ => !(tag_in(tag, HEADINGS) && tag_in(parent, HEADINGS)),
+    }
+}
+
+fn projection_text_runs(html: &str) -> Option<Vec<(Range<usize>, bool)>> {
+    let mut rest = (!html.contains('\0')).then_some(html)?;
+    let (mut stack, mut runs) = (Vec::<(bool, String)>::new(), Vec::new());
+    while !rest.is_empty() {
+        let marked = stack.last().is_some_and(|frame| frame.0);
+        if let Some(tail) = rest.strip_prefix("<!--") {
+            let (body, next) = tail.split_once("-->")?;
+            if body.starts_with('>')
+                || body.starts_with("->")
+                || body.contains("<!--")
+                || body.contains("--!>")
+                || body.ends_with("<!-")
+            {
+                return None;
+            }
+            rest = next;
+        } else if let Some(tail) = rest.strip_prefix('<') {
+            let close = tail.starts_with('/');
+            let tail = tail.strip_prefix('/').unwrap_or(tail);
+            let name = prefix(tail, |c| c.is_ascii_alphanumeric() || c == '-');
+            name.as_bytes()
+                .first()
+                .filter(|b| b.is_ascii_alphabetic())?;
+            let tag = name.to_ascii_lowercase();
+            let tail = &tail[name.len()..];
+            if close {
+                (stack.pop()?.1 == tag).then_some(())?;
+                rest = tail.trim_start_matches(html_space).strip_prefix('>')?;
+            } else {
+                let (next, authorship, self_closing) = projection_attributes(tail)?;
+                let void = tag_in(
+                    &tag,
+                    "area base br col embed hr img input link meta param source track wbr",
+                );
+                if (self_closing && !void) || !stable_start(&tag, &stack) {
+                    return None;
+                }
+                if matches!(tag.as_str(), "pre" | "listing") {
+                    let reference = next.strip_prefix('&').and_then(entity);
+                    if next.starts_with('\n') || matches!(reference, Some(('\n', _))) {
+                        return None;
+                    }
+                }
+                if !void {
+                    stack.push((marked || (tag == "span" && authorship), tag));
+                }
+                rest = next;
+            }
+        } else {
+            let len = rest.find('<').unwrap_or(rest.len());
+            let start = html.len() - rest.len();
+            let raw = &rest[..len];
+            if raw.contains('\r') || stack.last().is_some_and(|f| tag_in(&f.1, TABLE_STRUCTURE)) {
+                return None;
+            }
+            // An unfamiliar reference may expand to a different number of UTF-16 units.
+            if raw.split('&').skip(1).any(|s| {
+                s.starts_with(|c: char| c == '#' || c.is_ascii_alphanumeric())
+                    && entity(s).is_none()
+            }) {
+                return None;
+            }
+            runs.push((start..start + len, marked));
+            rest = &rest[len..];
+        }
+    }
+    stack.is_empty().then_some(runs)
+}
+
+fn projection_atoms(html: &str, run: Range<usize>) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut end = run.start;
+    iter::from_fn(move || {
+        let text = &html[end..run.end];
+        let c = text.chars().next()?;
+        let (c, len) = text
+            .strip_prefix('&')
+            .and_then(entity)
+            .map_or((c, c.len_utf8()), |(c, n)| (c, 1 + n));
+        end += len;
+        Some((end, c.len_utf16()))
+    })
+}
+
+fn push_authorship_start(
+    out: &mut String,
+    span: &HtmlAuthorshipSpan<'_>,
+) -> Result<(), HtmlProjectionError> {
+    let source = match span.source {
+        HtmlAuthorshipSource::Human => "human",
+        HtmlAuthorshipSource::Ai => "ai",
+        HtmlAuthorshipSource::Unknown => "unknown",
+    };
+    out.push_str("<span");
+    for (name, value) in [
+        ("data-authorship", Some(source)),
+        ("source", Some(source)),
+        ("timestamp", span.timestamp),
+        ("model", span.model),
+        ("chatmessageid", span.chat_message_id),
+        ("traceid", span.trace_id),
+    ] {
+        let Some(value) = value else { continue };
+        out.push(' ');
+        out.push_str(name);
+        out.push_str("=\"");
+        for c in value.chars() {
+            out.push_str(match c {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                '"' => "&quot;",
+                '\'' => "&#39;",
+                '\r' => "&#13;",
+                '\0' => return Err(HtmlProjectionError::InvalidAttribute),
+                _ => {
+                    out.push(c);
+                    continue;
+                }
+            });
+        }
+        out.push('"');
+    }
+    out.push('>');
+    Ok(())
+}
+
+/// Projects caller-matched legacy ranges without rewriting original bytes. Errors produce no replacement.
+pub fn project_html_authorship<'a>(
+    html: &'a str,
+    spans: &[HtmlAuthorshipSpan<'_>],
+) -> Result<Cow<'a, str>, HtmlProjectionError> {
+    use HtmlProjectionError::{InvalidRange, Overlap, UnsafeHtml};
+    if spans.is_empty() {
+        return Ok(Cow::Borrowed(html));
+    }
+    if spans.iter().any(|s| s.from < 0 || s.from > s.to) {
+        return Err(InvalidRange);
+    }
+    let mut cuts: BTreeMap<_, _> = spans
+        .iter()
+        .flat_map(|s| [(s.from, 0), (s.to, 0)])
+        .collect();
+    let runs = projection_text_runs(html).ok_or(UnsafeHtml)?;
+    let mut atoms = runs
+        .iter()
+        .flat_map(|(run, _)| projection_atoms(html, run.clone()));
+    let (mut units, mut end) = (0, 0);
+    for (&target, cut) in &mut cuts {
+        let target = usize::try_from(target).map_err(|_| InvalidRange)?;
+        while units < target {
+            let (byte, len) = atoms.next().ok_or(InvalidRange)?;
+            (units, end) = (units + len, byte);
+        }
+        if units != target {
+            return Err(InvalidRange);
+        }
+        *cut = end;
+    }
+    let mut ranges: Vec<_> = spans
+        .iter()
+        .filter(|s| s.from != s.to)
+        .map(|s| (cuts[&s.from], cuts[&s.to], s))
+        .collect();
+    ranges.sort_unstable_by_key(|&(from, _, _)| from);
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(Overlap);
+    }
+    let mut ranges = ranges.into_iter().peekable();
+    let (mut out, mut cursor) = (String::new(), 0);
+    for (run, marked) in runs {
+        while let Some(&(from, to, span)) = ranges.peek().filter(|range| range.0 < run.end) {
+            let (from, stop) = (from.max(run.start), to.min(run.end));
+            if !marked && from < stop {
+                out.push_str(&html[cursor..from]);
+                push_authorship_start(&mut out, span)?;
+                out.push_str(&html[from..stop]);
+                out.push_str("</span>");
+                cursor = stop;
+            }
+            if to > run.end {
+                break;
+            }
+            ranges.next();
+        }
+    }
+    if cursor > 0 {
+        out.push_str(&html[cursor..]);
+        Ok(Cow::Owned(out))
+    } else {
+        Ok(Cow::Borrowed(html))
     }
 }
 
