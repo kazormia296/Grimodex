@@ -8,9 +8,9 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
  *
  * `db_execute` の（sql・params・method）と、fts_search・codex_semantic_search の引数を、case ごとに
  * fixture（`__fixtures__/codexReadCalls/codex-read-calls.golden.txt`）へ。**seed だけの world**（この file は
- * seed に行を足さない。足すと params が変わる）で、未変更の legacy から作った。共有 core へ移した後も
- * この file は無変更で通り（renderer の経路）、main の adapter 上の core が送る db_execute の列も同じ fixture と
- * 一致する（`readCore.mainAdapter.test.ts`）。
+ * seed に行を足さない。足すと params が変わる）で固定する。A10b では概要の LIKE が 2 本になったため、
+ * 該当する SQL の呼出しだけを更新した。main の adapter 上の core も同じ fixture と一致する
+ * （`readCore.mainAdapter.test.ts`）。
  *
  * fixture の再生成：該当 file を消して `pnpm exec vitest --run <この file>`（CI では書かれず落ちる）。
  * 再生成した差分は人が目で確認する。

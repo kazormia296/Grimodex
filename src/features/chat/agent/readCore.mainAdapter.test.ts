@@ -1650,7 +1650,7 @@ describe("共有 core の Codex の 4 本（main の DB adapter・turn の入力
   });
 
   for (const tool of toolsWithRecordedCalls) {
-    it(`${tool}：golden の全 case で結果が byte 一致し、送った呼出しの列（db_execute の sql・params・method、fts・dense の引数、その順）が legacy の fixture と一致する`, async () => {
+    it(`${tool}：golden の全 case で結果が byte 一致し、送った呼出しの列（db_execute の sql・params・method、fts・dense の引数、その順）が呼出しの fixture と一致する`, async () => {
       setLegacyReadWorkspaceIdentity();
       await seedLegacyReadFixture();
       const cases = goldenOf(tool);
@@ -1721,7 +1721,7 @@ describe("共有 core の Codex の 4 本（main の DB adapter・turn の入力
           content: golden.result.content,
         });
         expect(JSON.stringify(actual.content), label).toBe(golden.contentJson);
-        // 送った呼出しの列：legacy の fixture と同じ（sql・params・method・順）。dense の workspace は turn の identity。
+        // 送った呼出しの列：呼出しの fixture と同じ（A10b の LIKE 2 本を含む）。dense の workspace は turn の identity。
         expect(callLog, label).toEqual(
           expectedCalls.map((call) =>
             call["cmd"] === "codex_semantic_search"

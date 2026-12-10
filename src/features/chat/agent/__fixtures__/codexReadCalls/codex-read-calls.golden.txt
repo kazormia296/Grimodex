@@ -3,15 +3,25 @@
     "rows: 短い語 2 字（LIKE-OR の arm）。hidden の黒幕と幻の騎士は落ちる": [
       {
         "cmd": "db_execute",
-        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and (\"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?)) limit ?",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and ((\"codex_entries\".\"name\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?) or (\"codex_entries\".\"summary\" not like ? and \"codex_entries\".\"summary\" like ?))) limit ?",
         "params": [
           "p-main",
           "%魔法%",
           "%魔法%",
           "%魔法%",
           "%魔法%",
+          "{%",
           "%魔法%",
           20
+        ],
+        "method": "all"
+      },
+      {
+        "cmd": "db_execute",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"summary\" like ?)",
+        "params": [
+          "p-main",
+          "{%"
         ],
         "method": "all"
       },
@@ -152,15 +162,25 @@
     "hidden: base が hidden の c-secret は結果に出ない": [
       {
         "cmd": "db_execute",
-        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and (\"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?)) limit ?",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and ((\"codex_entries\".\"name\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?) or (\"codex_entries\".\"summary\" not like ? and \"codex_entries\".\"summary\" like ?))) limit ?",
         "params": [
           "p-main",
           "%黒幕%",
           "%黒幕%",
           "%黒幕%",
           "%黒幕%",
+          "{%",
           "%黒幕%",
           20
+        ],
+        "method": "all"
+      },
+      {
+        "cmd": "db_execute",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"summary\" like ?)",
+        "params": [
+          "p-main",
+          "{%"
         ],
         "method": "all"
       },
@@ -194,15 +214,25 @@
     "hidden: Phase 解除前（n-s1）は幻の騎士が出ない": [
       {
         "cmd": "db_execute",
-        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and (\"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?)) limit ?",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and ((\"codex_entries\".\"name\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?) or (\"codex_entries\".\"summary\" not like ? and \"codex_entries\".\"summary\" like ?))) limit ?",
         "params": [
           "p-main",
           "%騎士%",
           "%騎士%",
           "%騎士%",
           "%騎士%",
+          "{%",
           "%騎士%",
           20
+        ],
+        "method": "all"
+      },
+      {
+        "cmd": "db_execute",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"summary\" like ?)",
+        "params": [
+          "p-main",
+          "{%"
         ],
         "method": "all"
       },
@@ -236,15 +266,25 @@
     "hidden: Phase 解除後（n-s3）は幻の騎士が Phase 解決後の summary で出る": [
       {
         "cmd": "db_execute",
-        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and (\"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?)) limit ?",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and ((\"codex_entries\".\"name\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?) or (\"codex_entries\".\"summary\" not like ? and \"codex_entries\".\"summary\" like ?))) limit ?",
         "params": [
           "p-main",
           "%騎士%",
           "%騎士%",
           "%騎士%",
           "%騎士%",
+          "{%",
           "%騎士%",
           20
+        ],
+        "method": "all"
+      },
+      {
+        "cmd": "db_execute",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"summary\" like ?)",
+        "params": [
+          "p-main",
+          "{%"
         ],
         "method": "all"
       },
@@ -278,15 +318,25 @@
     "canned dense: sparse と RRF 融合し、融合の後に hidden を落とす（S1）": [
       {
         "cmd": "db_execute",
-        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and (\"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?)) limit ?",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and ((\"codex_entries\".\"name\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?) or (\"codex_entries\".\"summary\" not like ? and \"codex_entries\".\"summary\" like ?))) limit ?",
         "params": [
           "p-main",
           "%魔法%",
           "%魔法%",
           "%魔法%",
           "%魔法%",
+          "{%",
           "%魔法%",
           20
+        ],
+        "method": "all"
+      },
+      {
+        "cmd": "db_execute",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"summary\" like ?)",
+        "params": [
+          "p-main",
+          "{%"
         ],
         "method": "all"
       },
@@ -330,15 +380,25 @@
     "canned dense: Phase 解除後（S3）は幻の騎士が Phase 解決後の summary で残る": [
       {
         "cmd": "db_execute",
-        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and (\"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?)) limit ?",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and ((\"codex_entries\".\"name\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?) or (\"codex_entries\".\"summary\" not like ? and \"codex_entries\".\"summary\" like ?))) limit ?",
         "params": [
           "p-main",
           "%魔法%",
           "%魔法%",
           "%魔法%",
           "%魔法%",
+          "{%",
           "%魔法%",
           20
+        ],
+        "method": "all"
+      },
+      {
+        "cmd": "db_execute",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"summary\" like ?)",
+        "params": [
+          "p-main",
+          "{%"
         ],
         "method": "all"
       },
@@ -382,15 +442,25 @@
     "canned dense: dense が reject しても sparse だけに退避する": [
       {
         "cmd": "db_execute",
-        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and (\"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?)) limit ?",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and ((\"codex_entries\".\"name\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?) or (\"codex_entries\".\"summary\" not like ? and \"codex_entries\".\"summary\" like ?))) limit ?",
         "params": [
           "p-main",
           "%魔法%",
           "%魔法%",
           "%魔法%",
           "%魔法%",
+          "{%",
           "%魔法%",
           20
+        ],
+        "method": "all"
+      },
+      {
+        "cmd": "db_execute",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"summary\" like ?)",
+        "params": [
+          "p-main",
+          "{%"
         ],
         "method": "all"
       },
@@ -450,15 +520,25 @@
     "empty: 空の project": [
       {
         "cmd": "db_execute",
-        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and (\"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?)) limit ?",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and ((\"codex_entries\".\"name\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"content\" like ?) or (\"codex_entries\".\"summary\" not like ? and \"codex_entries\".\"summary\" like ?))) limit ?",
         "params": [
           "p-empty",
           "%魔法%",
           "%魔法%",
           "%魔法%",
           "%魔法%",
+          "{%",
           "%魔法%",
           20
+        ],
+        "method": "all"
+      },
+      {
+        "cmd": "db_execute",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"summary\" like ?)",
+        "params": [
+          "p-empty",
+          "{%"
         ],
         "method": "all"
       },
@@ -917,23 +997,34 @@
       },
       {
         "cmd": "db_execute",
-        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ? and (\"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ?)) limit ?",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where ((\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ?) and ((\"codex_entries\".\"name\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"name\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"name\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ?) or (\"codex_entries\".\"summary\" not like ? and (\"codex_entries\".\"summary\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"summary\" like ?)))) limit ?",
         "params": [
           "p-main",
           "c-mage",
           "%老魔術師%",
           "%老魔術師%",
           "%老魔術師%",
+          "%賢者%",
+          "%賢者%",
+          "%賢者%",
+          "%導師%",
+          "%導師%",
+          "%導師%",
+          "{%",
           "%老魔術師%",
           "%賢者%",
-          "%賢者%",
-          "%賢者%",
-          "%賢者%",
-          "%導師%",
-          "%導師%",
-          "%導師%",
           "%導師%",
           20
+        ],
+        "method": "all"
+      },
+      {
+        "cmd": "db_execute",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where ((\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ?) and \"codex_entries\".\"summary\" like ?)",
+        "params": [
+          "p-main",
+          "c-mage",
+          "{%"
         ],
         "method": "all"
       },
@@ -986,24 +1077,36 @@
       },
       {
         "cmd": "db_execute",
-        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ? and (\"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ?) and \"codex_entries\".\"type\" = ?) limit ?",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where ((\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ? and \"codex_entries\".\"type\" = ?) and ((\"codex_entries\".\"name\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"name\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"name\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ?) or (\"codex_entries\".\"summary\" not like ? and (\"codex_entries\".\"summary\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"summary\" like ?)))) limit ?",
         "params": [
           "p-main",
           "c-mage",
-          "%老魔術師%",
-          "%老魔術師%",
-          "%老魔術師%",
-          "%老魔術師%",
-          "%賢者%",
-          "%賢者%",
-          "%賢者%",
-          "%賢者%",
-          "%導師%",
-          "%導師%",
-          "%導師%",
-          "%導師%",
           "location",
+          "%老魔術師%",
+          "%老魔術師%",
+          "%老魔術師%",
+          "%賢者%",
+          "%賢者%",
+          "%賢者%",
+          "%導師%",
+          "%導師%",
+          "%導師%",
+          "{%",
+          "%老魔術師%",
+          "%賢者%",
+          "%導師%",
           20
+        ],
+        "method": "all"
+      },
+      {
+        "cmd": "db_execute",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where ((\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ? and \"codex_entries\".\"type\" = ?) and \"codex_entries\".\"summary\" like ?)",
+        "params": [
+          "p-main",
+          "c-mage",
+          "location",
+          "{%"
         ],
         "method": "all"
       },
@@ -1082,15 +1185,26 @@
       },
       {
         "cmd": "db_execute",
-        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ? and (\"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ?)) limit ?",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where ((\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ?) and ((\"codex_entries\".\"name\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ?) or (\"codex_entries\".\"summary\" not like ? and \"codex_entries\".\"summary\" like ?))) limit ?",
         "params": [
           "p-main",
           "c-released",
           "%幻の騎士%",
           "%幻の騎士%",
           "%幻の騎士%",
+          "{%",
           "%幻の騎士%",
           20
+        ],
+        "method": "all"
+      },
+      {
+        "cmd": "db_execute",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where ((\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ?) and \"codex_entries\".\"summary\" like ?)",
+        "params": [
+          "p-main",
+          "c-released",
+          "{%"
         ],
         "method": "all"
       }
@@ -1124,19 +1238,30 @@
       },
       {
         "cmd": "db_execute",
-        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ? and (\"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ?)) limit ?",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where ((\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ?) and ((\"codex_entries\".\"name\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"name\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ?) or (\"codex_entries\".\"summary\" not like ? and (\"codex_entries\".\"summary\" like ? or \"codex_entries\".\"summary\" like ?)))) limit ?",
         "params": [
           "p-main",
           "c-item",
           "%魔法の杖%",
           "%魔法の杖%",
           "%魔法の杖%",
+          "%杖%",
+          "%杖%",
+          "%杖%",
+          "{%",
           "%魔法の杖%",
           "%杖%",
-          "%杖%",
-          "%杖%",
-          "%杖%",
           20
+        ],
+        "method": "all"
+      },
+      {
+        "cmd": "db_execute",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where ((\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ?) and \"codex_entries\".\"summary\" like ?)",
+        "params": [
+          "p-main",
+          "c-item",
+          "{%"
         ],
         "method": "all"
       }
@@ -1192,19 +1317,30 @@
       },
       {
         "cmd": "db_execute",
-        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where (\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ? and (\"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"name\" like ? or \"codex_entries\".\"summary\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ?)) limit ?",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where ((\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ?) and ((\"codex_entries\".\"name\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ? or \"codex_entries\".\"name\" like ? or \"codex_entries\".\"aliases\" like ? or \"codex_entries\".\"tags_cache\" like ?) or (\"codex_entries\".\"summary\" not like ? and (\"codex_entries\".\"summary\" like ? or \"codex_entries\".\"summary\" like ?)))) limit ?",
         "params": [
           "p-other",
           "x-c-aria",
           "%アリア%",
           "%アリア%",
           "%アリア%",
+          "%アリー%",
+          "%アリー%",
+          "%アリー%",
+          "{%",
           "%アリア%",
           "%アリー%",
-          "%アリー%",
-          "%アリー%",
-          "%アリー%",
           20
+        ],
+        "method": "all"
+      },
+      {
+        "cmd": "db_execute",
+        "sql": "select \"id\", \"name\", \"type\", \"summary\" from \"codex_entries\" where ((\"codex_entries\".\"project_id\" = ? and \"codex_entries\".\"id\" <> ?) and \"codex_entries\".\"summary\" like ?)",
+        "params": [
+          "p-other",
+          "x-c-aria",
+          "{%"
         ],
         "method": "all"
       }

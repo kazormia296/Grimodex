@@ -783,15 +783,10 @@ describe("search_codex：fts・dense の hit の扱い", () => {
     expect(select.sql).toMatch(/limit \?$/iu);
     expect(select.params).toEqual([
       "p-main",
+      ...Array.from({ length: 4 }, () => "%魔法%"),
+      ...Array.from({ length: 4 }, () => "%老魔術師%"),
+      "{%",
       "%魔法%",
-      "%魔法%",
-      "%魔法%",
-      "%魔法%",
-      "%魔法%",
-      "%老魔術師%",
-      "%老魔術師%",
-      "%老魔術師%",
-      "%老魔術師%",
       "%老魔術師%",
       20,
     ]);
@@ -850,6 +845,7 @@ describe("find_related_entries の癖", () => {
       "%壊れた別名%",
       "%壊れた別名%",
       "%壊れた別名%",
+      "{%",
       "%壊れた別名%",
       20,
     ]);
@@ -861,18 +857,22 @@ describe("find_related_entries の癖", () => {
       "%別名が非配列%",
       "%別名が非配列%",
       "%別名が非配列%",
+      "{%",
       "%別名が非配列%",
       20,
     ]);
     legacyReadInvokeBridge.reset();
     await run("find_related_entries", { id: "cx-alias-mixed" });
-    // terms は name・別名甲・''（落ちる）・'  '（落ちる）・別名乙 の 3 つ。型の絞りが無いので params は 3 語×4 列。
+    // name と有効な別名 2 つ。概要以外の 3 列の後に、非文書の概要を比べる条件が続く。
+    const patterns = ["%別名に混在%", "%別名甲%", "%別名乙%"];
     expect(relatedSelect()?.params).toEqual([
       "p-main",
       "cx-alias-mixed",
-      ..."別名に混在 別名甲 別名乙"
-        .split(" ")
-        .flatMap((term) => Array.from({ length: 4 }, () => `%${term}%`)),
+      ...patterns.flatMap((pattern) =>
+        Array.from({ length: 3 }, () => pattern),
+      ),
+      "{%",
+      ...patterns,
       20,
     ]);
   });
