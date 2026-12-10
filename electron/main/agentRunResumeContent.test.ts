@@ -138,6 +138,14 @@ it.each([
     [injected, exposed],
   ],
   [
+    "search_codex の結果の露出あり",
+    { items: [], unrecorded: false },
+    "search_codex",
+    { ...result, exposure: [exposureItem] },
+    true,
+    [exposed],
+  ],
+  [
     "注入と結果の露出が空",
     { items: [], unrecorded: false },
     "get_codex_entry",
@@ -211,33 +219,33 @@ it.each([
   },
 );
 
-it("版が変わった露出は judgeResume が対応する結果 ID だけを返す", () => {
-  const first = response({ ...result, exposure: [exposureItem] });
-  const last = response(
-    {
-      ...result,
-      toolUseId: "call-2",
-      exposure: [{ ...exposureItem, entryVersion: 2 }],
-    },
-    "response-2",
-  );
-  const exposure = buildResumeExposure(
-    {
-      ...checkpoint,
-      injection,
-      counters: { ...checkpoint.counters, totalCalls: 2 },
-      conversation: [first, last],
-    },
-    [
-      ledgerEntry("get_codex_entry"),
-      ledgerEntry("get_codex_entry", last.executionId, "call-2"),
-    ],
-  );
-  expect(judgeResume(exposure, now)).toEqual({
-    kind: "strip",
-    toolCallIds: ["call-2"],
-  });
-});
+it.each(["get_codex_entry", "search_codex"])(
+  "%s の露出の版が変われば judgeResume が対応する結果 ID だけを返す",
+  (name) => {
+    const first = response({ ...result, exposure: [exposureItem] });
+    const last = response(
+      {
+        ...result,
+        toolUseId: "call-2",
+        exposure: [{ ...exposureItem, entryVersion: 2 }],
+      },
+      "response-2",
+    );
+    const exposure = buildResumeExposure(
+      {
+        ...checkpoint,
+        injection,
+        counters: { ...checkpoint.counters, totalCalls: 2 },
+        conversation: [first, last],
+      },
+      [ledgerEntry(name), ledgerEntry(name, last.executionId, "call-2")],
+    );
+    expect(judgeResume(exposure, now)).toEqual({
+      kind: "strip",
+      toolCallIds: ["call-2"],
+    });
+  },
+);
 
 const sceneBasis = {
   sourceKind: "tree_node",

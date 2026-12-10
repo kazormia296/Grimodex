@@ -143,7 +143,7 @@ export function narrowCodexDenseHits(raw: unknown): CodexDenseHit[] {
 }
 
 export async function searchCodex(
-  ctx: CoreCodexReadContext,
+  ctx: CoreCodexReadContext & CodexExposureContext,
   params: Record<string, unknown>,
 ): Promise<CoreToolResult> {
   const query = String(params["query"] ?? "").trim();
@@ -240,17 +240,48 @@ export async function searchCodex(
     }),
   );
 
-  // Hidden entries are dropped from both arms after the fusion and the cut (a dense hit does not go through
-  // the database and carries a name and summary, so it is judged by id). The summary after phase
+  const candidates =
+    dense.length > 0
+      ? fuseCodexHybrid(dense, sparse, SEARCH_CODEX_LIMIT)
+      : sparse;
+  if (ctx.exposure && candidates.length > 0) {
+    const { id, version, name, type, summary } = codexEntries;
+    const current = await db
+      .select({ id, version, name, type, summary })
+      .from(codexEntries)
+      .where(
+        and(
+          eq(codexEntries.projectId, projectId),
+          inArray(
+            id,
+            candidates.map((candidate) => candidate.id),
+          ),
+        ),
+      );
+    const byId = new Map(current.map((row) => [row.id, row]));
+    // 版は先勝ち。可視性の読みより先に、候補の内容と照合できた版だけを渡す。
+    for (const candidate of candidates) {
+      const row = byId.get(candidate.id);
+      const matches =
+        row !== undefined &&
+        row.name === candidate.name &&
+        row.type === candidate.type &&
+        summaryPlain(row.summary ?? "") === summaryPlain(candidate.summary);
+      ctx.exposure.read([
+        matches
+          ? { id: candidate.id, version: row.version }
+          : { id: candidate.id },
+      ]);
+    }
+  }
+
+  // Hidden entries are dropped from both arms after the fusion and the cut. The summary after phase
   // resolution can be null, so it is put back to the empty string.
   const content = (
-    await dropHiddenCodexRows(
-      ctx,
-      dense.length > 0
-        ? fuseCodexHybrid(dense, sparse, SEARCH_CODEX_LIMIT)
-        : sparse,
-      { projectId, sceneId: ctx.getTreeState().activeSceneId },
-    )
+    await dropHiddenCodexRows(ctx, candidates, {
+      projectId,
+      sceneId: ctx.getTreeState().activeSceneId,
+    })
   ).map((row) => ({ ...row, summary: row.summary ?? "" }));
   const json = JSON.stringify(content);
   return {

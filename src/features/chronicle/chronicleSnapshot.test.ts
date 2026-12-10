@@ -1141,6 +1141,194 @@ describe("pickSnapshotCharacters", () => {
 });
 
 describe("assembleChronicleSnapshotText", () => {
+  const sceneDate = {
+    id: "s1",
+    chronicleStartTime: 20,
+    chronicleStartMinute: null,
+    chronicleStartGranularity: "day",
+    chroniclePrecision: "exact",
+  };
+  const readingOrder = new Map([
+    ["s1", 0],
+    ["s2", 1],
+  ]);
+  const currentSceneHeader = "今の場面に結び付いた出来事:";
+
+  function assembleLinkedEvents(
+    events: EventRow[],
+    overrides: Partial<
+      Parameters<typeof assembleChronicleSnapshotText>[0]
+    > = {},
+  ) {
+    return assembleChronicleSnapshotText({
+      sceneId: "s1",
+      events,
+      participants: [],
+      relations: [],
+      sceneEvents: events.map(({ id }) => ({ sceneId: "s1", eventId: id })),
+      calendar: null,
+      readingOrder,
+      codexNames: new Map(),
+      nodes: [sceneDate],
+      lang: "ja",
+      ...overrides,
+    });
+  }
+
+  it("adds only dated, linked later events after the other event sections", () => {
+    const title = "題".repeat(40);
+    const note = "説明".repeat(15);
+    const events = [
+      mkEvent({
+        id: "Linked",
+        title: title + "末尾",
+        note: note + "末尾",
+        startTime: 21,
+        precision: "approx",
+        revealSceneId: "s2",
+      }),
+      mkEvent({ id: "Unlinked", startTime: 21 }),
+      mkEvent({ id: "Undated" }),
+      mkEvent({ id: "Uncertain", startTime: 22, precision: "unknown" }),
+      mkEvent({ id: "Concurrent", startTime: 20 }),
+      mkEvent({ id: "Background", startTime: 19 }),
+      mkEvent({ id: "Effect", startTime: 23 }),
+    ];
+    const text = assembleLinkedEvents(events, {
+      sceneEvents: ["Linked", "Undated", "Uncertain"].map((eventId) => ({
+        sceneId: "s1",
+        eventId,
+      })),
+      relations: [{ causeId: "Background", effectId: "Effect" }],
+      revealSceneView: {
+        nodes: [{ id: "s2", title: "開示の場面" }],
+        currentSceneId: "s1",
+        readingOrder,
+      },
+    });
+    expect(text).toBe(
+      [
+        "まだ明かされていない出来事は、本文で、読者が知っていることとして書かない。",
+        "作中時刻: 作中順序のみ（暦未設定）",
+        "これまでの主な出来事:",
+        "- Background",
+        "同じ頃の出来事:",
+        "今の場面と同じ頃に進んでいる。前後は決められない。",
+        "- Concurrent",
+        "未回収の因果:",
+        "- 「Background」→ いずれ「Effect」",
+        "本文未描写の背景:",
+        "- Concurrent",
+        "- Background",
+        currentSceneHeader,
+        `- ${title}…（この場面の日付より後）（${note}…）（日付はおおよそ）（読者にはまだ明かされていない）`,
+      ].join("\n"),
+    );
+  });
+
+  it("preserves the exact summary for same-day and undated links", () => {
+    const text = assembleLinkedEvents([
+      mkEvent({ id: "Same day", startTime: 20 }),
+      mkEvent({ id: "Undated" }),
+    ]);
+    expect(text).toBe(
+      "作中時刻: 作中順序のみ（暦未設定）\nこれまでの主な出来事:\n- Same day",
+    );
+  });
+
+  it("uses the start date of a scene that crosses midnight", () => {
+    const overnight = {
+      ...sceneDate,
+      chronicleEndTime: 21,
+      chronicleEndGranularity: "day",
+    };
+    const text = assembleLinkedEvents(
+      [mkEvent({ id: "Next day", startTime: 21 })],
+      {
+        nodes: [overnight],
+      },
+    );
+    expect(text).toContain(
+      `${currentSceneHeader}\n- Next day（この場面の日付より後）`,
+    );
+  });
+
+  it.each([
+    ["time", 540, "time", 600, true],
+    ["day", null, "time", 600, false],
+    ["time", 540, "day", null, false],
+  ] as const)(
+    "classifies a same-day link (scene %s at %s, event %s at %s) as later: %s",
+    (sceneGranularity, sceneMinute, eventGranularity, eventMinute, later) => {
+      const text = assembleLinkedEvents(
+        [
+          mkEvent({
+            id: "Meeting",
+            startTime: 20,
+            startGranularity: eventGranularity,
+            startMinute: eventMinute,
+          }),
+        ],
+        {
+          nodes: [
+            {
+              ...sceneDate,
+              chronicleStartGranularity: sceneGranularity,
+              chronicleStartMinute: sceneMinute,
+            },
+          ],
+        },
+      );
+      expect(text?.split("\n").slice(-2)).toEqual(
+        later
+          ? [currentSceneHeader, "- Meeting（この場面の日付より後）"]
+          : ["これまでの主な出来事:", "- Meeting"],
+      );
+    },
+  );
+
+  it("uses English labels and takes the first four by date, ordinal, and id", () => {
+    const text = assembleLinkedEvents(
+      [
+        mkEvent({ id: "Extra", startTime: 23 }),
+        mkEvent({ id: "A", startTime: 22, ordinal: "a1" }),
+        mkEvent({ id: "Earliest", startTime: 21 }),
+        mkEvent({ id: "C", startTime: 22 }),
+        mkEvent({ id: "B", startTime: 22 }),
+      ],
+      { lang: "en" },
+    );
+    expect(text).toBe(
+      [
+        "Story time: narrative order only (no calendar)",
+        "Events linked to the current scene:",
+        ...["Earliest", "B", "C", "A"].map(
+          (title) => `- ${title} (after this scene's date)`,
+        ),
+      ].join("\n"),
+    );
+  });
+
+  it("counts the new rows toward the budget and keeps them when dropping notes", () => {
+    const note = "説".repeat(30);
+    const events = Array.from({ length: 8 }, (_, i) =>
+      mkEvent({
+        id: `${i}`,
+        title: `${i}${"題".repeat(39)}`,
+        note,
+        startTime: 17 + i,
+      }),
+    );
+    expect(assembleLinkedEvents(events, { sceneEvents: [] })).toContain(note);
+
+    const text = assembleLinkedEvents(events) ?? "";
+    expect(countTokens(text)).toBeLessThanOrEqual(600);
+    expect(text).not.toContain(note);
+    expect(text.split(`${currentSceneHeader}\n`)[1]?.split("\n")).toEqual(
+      events.slice(4).map(({ title }) => `- ${title}（この場面の日付より後）`),
+    );
+  });
+
   it.each([
     {
       lang: "ja",
@@ -1191,7 +1379,10 @@ describe("assembleChronicleSnapshotText", () => {
         relations: [],
         sceneEvents: events.map(({ id }) => ({
           eventId: id,
-          sceneId: id === "Concurrent" || id.startsWith("Past") ? "s2" : "s1",
+          sceneId:
+            id === "Concurrent" || id === "Future" || id.startsWith("Past")
+              ? "s2"
+              : "s1",
         })),
         calendar: CAL,
         readingOrder,
