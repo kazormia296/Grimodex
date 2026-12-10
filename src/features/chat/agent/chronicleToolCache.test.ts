@@ -9,10 +9,12 @@ const apiMock = vi.hoisted(() => ({
 }));
 vi.mock("@/features/chronicle/api", () => apiMock);
 
-const codexMock = vi.hoisted(() => ({
-  listCodexMatchTargets: vi.fn(async () => [{ id: "c1", name: "アリス" }]),
+const selectCodexNames = vi.fn(async () => [
+  { id: "c1", name: "アリス", version: 1 },
+]);
+vi.mock("@/db/client", () => ({
+  db: { select: () => ({ from: () => ({ where: selectCodexNames }) }) },
 }));
-vi.mock("@/features/codex/api", () => codexMock);
 
 const phaseMock = vi.hoisted(() => ({
   computeGlobalSceneOrder: vi.fn(() => new Map([["s1", 0]])),
@@ -23,6 +25,7 @@ import {
   getSharedEvents,
   getSharedSceneEvents,
   getSharedCodexNames,
+  getSharedCodexNameRows,
   getSharedReadingOrder,
   invalidateChronicleToolCache,
 } from "./chronicleToolCache";
@@ -32,7 +35,7 @@ beforeEach(() => {
   invalidateChronicleToolCache();
   apiMock.listEvents.mockClear();
   apiMock.listSceneEventsForProject.mockClear();
-  codexMock.listCodexMatchTargets.mockClear();
+  selectCodexNames.mockClear();
   phaseMock.computeGlobalSceneOrder.mockClear();
 });
 
@@ -43,11 +46,14 @@ describe("chronicleToolCache", () => {
     await getSharedSceneEvents("p1");
     await getSharedSceneEvents("p1");
     const names = await getSharedCodexNames("p1");
-    await getSharedCodexNames("p1");
+    const rows = await getSharedCodexNameRows("p1");
+    expect(await getSharedCodexNames("p1")).toBe(names);
+    expect(await getSharedCodexNameRows("p1")).toBe(rows);
     expect(apiMock.listEvents).toHaveBeenCalledTimes(1);
     expect(apiMock.listSceneEventsForProject).toHaveBeenCalledTimes(1);
-    expect(codexMock.listCodexMatchTargets).toHaveBeenCalledTimes(1);
+    expect(selectCodexNames).toHaveBeenCalledTimes(1);
     expect(names.get("c1")).toBe("アリス");
+    expect(rows).toEqual([{ id: "c1", name: "アリス", version: 1 }]);
   });
 
   it("projectId が変わると再ロードする（プロジェクト切替で必ず無効化）", async () => {
@@ -67,7 +73,7 @@ describe("chronicleToolCache", () => {
     await getSharedCodexNames("p1");
     expect(apiMock.listEvents).toHaveBeenCalledTimes(2);
     expect(apiMock.listSceneEventsForProject).toHaveBeenCalledTimes(2);
-    expect(codexMock.listCodexMatchTargets).toHaveBeenCalledTimes(2);
+    expect(selectCodexNames).toHaveBeenCalledTimes(2);
   });
 
   it("beginAgentToolTurn（ターン境界）でも破棄される", async () => {

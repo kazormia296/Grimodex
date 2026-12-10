@@ -1,7 +1,9 @@
-import type {
-  CoreChronicleReadContext,
-  CoreChronicleSearchContext,
+import {
+  CoreProjectRequiredError,
+  type CoreChronicleReadContext,
+  type CoreChronicleSearchContext,
 } from "../../mastraRead/ports.js";
+import { requireCoreProjectId } from "./readContext.js";
 import { searchEvents } from "./chronicleSearchTools.js";
 import {
   getChronicleState,
@@ -38,10 +40,22 @@ export type ChronicleReadToolName = (typeof CHRONICLE_READ_TOOL_NAMES)[number];
 export function createChronicleReadExecutors(
   ctx: CoreChronicleReadContext,
 ): Readonly<Record<ChronicleReadToolName, CoreReadExecutor>> {
+  const withExposure =
+    (run: typeof listEvents): CoreReadExecutor =>
+    async (params, _includeSourceBasis, includeExposure) => {
+      if (!includeExposure) return run(ctx, params);
+      const projectId = requireCoreProjectId(ctx);
+      const { createCodexToolExposure } =
+        await import("./codexToolExposure.js");
+      if (projectId !== ctx.getTreeState().projectId) {
+        throw new CoreProjectRequiredError();
+      }
+      return run(ctx, params, createCodexToolExposure());
+    };
   return Object.freeze({
-    list_events: (params) => listEvents(ctx, params),
-    get_event_detail: (params) => getEventDetail(ctx, params),
-    get_character_timeline: (params) => getCharacterTimeline(ctx, params),
+    list_events: withExposure(listEvents),
+    get_event_detail: withExposure(getEventDetail),
+    get_character_timeline: withExposure(getCharacterTimeline),
     get_chronicle_state: (params) => getChronicleState(ctx, params),
   });
 }

@@ -1,4 +1,5 @@
 import { and, eq, inArray } from "drizzle-orm";
+import type { ChronicleCodexVisibility } from "@/../electron/shared/mastraRead/ports";
 import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import { db } from "@/db/client";
 import { codexEntries } from "@/db/schema";
@@ -26,6 +27,16 @@ export interface CodexAiResolution {
   texts: Map<string, CodexTextForAi>;
 }
 
+type CodexAiRequest = {
+  entryIds: readonly string[];
+  projectId?: string | null;
+  /** 現在の場面。空・未指定なら base で解決する。 */
+  sceneId?: string | null;
+  withContent?: boolean;
+  /** true なら、released の項目に Phase 解決後の詳細値（detailValues）を付ける。 */
+  withDetails?: boolean;
+};
+
 /**
  * 作者が hidden（AI に秘匿）と印した Codex の判定と、hidden でないものの Phase 解決後の
  * 文（summary・本文）を一度に返す。
@@ -52,19 +63,23 @@ export interface CodexAiResolution {
  * Phase による絞り込みは足さない（全部開示、hidden だけを守る）。
  * `withContent` が false なら本文は DB から読まず空文字で返す（要約だけの経路用）。
  */
-export async function resolveCodexForAi(input: {
-  entryIds: readonly string[];
-  projectId?: string | null;
-  /** 現在の場面。空・未指定なら base で解決する。 */
-  sceneId?: string | null;
-  withContent?: boolean;
-  /** true なら、released の項目に Phase 解決後の詳細値（detailValues）を付ける。 */
-  withDetails?: boolean;
-}): Promise<CodexAiResolution> {
+export function resolveCodexForAi(
+  input: CodexAiRequest,
+): Promise<CodexAiResolution> {
+  return resolveVisibility(input);
+}
+
+async function resolveVisibility(
+  input: CodexAiRequest,
+  includeEvidence = false,
+): Promise<CodexAiResolution & Pick<ChronicleCodexVisibility, "evidence">> {
   const ids = [...new Set(input.entryIds)];
   const hidden = new Set<string>();
   const texts = new Map<string, CodexTextForAi>();
-  if (ids.length === 0) return { hidden, texts };
+  const emptyEvidence = includeEvidence
+    ? { evidence: { rows: [], texts, phases: [] } }
+    : {};
+  if (ids.length === 0) return { hidden, texts, ...emptyEvidence };
   // DR-MP4-41 (b)：判定は DB の await をまたいで store（index・mode）を読む。その間に project が
   // 切り替わる（resetForProject で projectEpoch が進む）と、index は空・mode は前の値で、別の
   // project の判定になる。切替をまたいだら、渡された id を全部 hidden にして返す（fail-closed）。
@@ -74,6 +89,7 @@ export async function resolveCodexForAi(input: {
     id: codexEntries.id,
     summary: codexEntries.summary,
     contextMode: codexEntries.contextMode,
+    ...(includeEvidence && { version: codexEntries.version }),
   };
   const rows = await db
     .select(
@@ -102,7 +118,7 @@ export async function resolveCodexForAi(input: {
     });
   }
   for (const id of ids) if (!found.has(id)) hidden.add(id);
-  if (entries.length === 0) return { hidden, texts };
+  if (entries.length === 0) return { hidden, texts, ...emptyEvidence };
 
   const phases = await listPhasesByEntryIds(entries.map((entry) => entry.id));
   const phaseState = usePhaseStore.getState();
@@ -117,6 +133,7 @@ export async function resolveCodexForAi(input: {
     sceneId: input.sceneId,
     sceneTimeIndex,
     resolutionMode: resolveAiPhaseMode(resolutionMode),
+    includeExposure: includeEvidence,
   });
   for (const id of decision.hidden) hidden.add(id);
   for (const [id, text] of decision.texts) {
@@ -156,7 +173,17 @@ export async function resolveCodexForAi(input: {
       if (text && detailValues) texts.set(entry.id, { ...text, detailValues });
     }
   }
-  return { hidden, texts };
+  return {
+    hidden,
+    texts,
+    ...(includeEvidence && {
+      evidence: {
+        rows: rows.map(({ id, version }) => ({ id, version })),
+        texts,
+        phases,
+      },
+    }),
+  };
 }
 
 /** hidden の id だけが要るとき用。判定は `resolveCodexForAi` と同じ。 */
@@ -166,6 +193,14 @@ export async function listCodexIdsHiddenFromAi(input: {
   sceneId?: string | null;
 }): Promise<Set<string>> {
   return (await resolveCodexForAi(input)).hidden;
+}
+
+/** Chronicle の出力に残った参照用に、同じ判定で読んだ版も返す。 */
+export async function listCodexIdsHiddenFromAiWithEvidence(
+  input: Pick<CodexAiRequest, "entryIds" | "sceneId"> & { projectId: string },
+): Promise<ChronicleCodexVisibility> {
+  const { hidden, evidence } = await resolveVisibility(input, true);
+  return { hidden, evidence };
 }
 
 /**

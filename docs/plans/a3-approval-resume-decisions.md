@@ -528,3 +528,18 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   4. 画面と Mastra の呼び出しは変えない。AI に返す内容・要約・トークン数は変えず、結果の `content` に版を載せない。
 - 保存の範囲・信頼境界：問 107 の「道具で読んだ項目の ID・版」と適用 Phase の ID・版・解除の真偽だけを既存の欄に保存する。新しい送信先・保存の種類・契約はない。
 - 限界：dense の値が DB と異なり結果に残る回は続けられない。V7 の数は道具の軸だけの上限で、注入の `unrecorded` でも再開が止まる。Mastra は `includeExposure` を渡さず、露出を記録しない（別の本）。
+
+### DR-A3R-29 Chronicle の読み 3 本の Codex 露出を記録する（2026-12-10、5-3d の 6 本目、PR 1／2）
+
+- 経緯：V7 の合成再測定を受けた統合指示の優先順位 ②（Chronicle の読み 4 本）。この PR は `list_events`・`get_event_detail`・`get_character_timeline` のみ。
+- 事実：一覧は主役名、詳細は主役名・場所名・参加者の ID と名前、年表は対象の名前（なければ ID）を返す。従来の port は名前の Map と hidden 集合だけを返すが、`listHiddenCodexIds` の判定は既に適用 Phase も解決している。
+- 決定：
+  1. 共有 executor は `includeExposure` が真のときだけ既存の recorder を動的 import する。renderer は `includeSourceBasis` を渡す。Mastra の呼び出しは変えない。
+  2. renderer と Main は同じ project 条件の 1 SELECT で `id`・`name`・`version` を読み、同じ cache から従来の名前 Map と版つきの行を提供する。cache の寿命と無効化は変えない。
+  3. 露出を求めるときも可視性判定は 1 回で、同じ判定から可視かどうか・解除・適用 Phase の ID と版を得る。renderer の epoch と Main の project 照合を保つ。
+  4. 名前の版を可視性の読みより先に recorder へ渡す。予算適用後に残る一覧の主役、詳細に載る主役・場所・参加者、年表の見出しだけを記録する。ID だけが出て名前の行がなければ、可視性の読みの版を使う。hidden・出力外・出来事側の文や関係、役割は数えない。判定済みの `Character not found` は `[]`、版・証拠の欠落や上限超過、project 不明や実行失敗は欄なし。
+  5. 後段で本文を切り詰めても既存の露出欄を保持し、見落としを避ける。AI に返す内容・キー順・要約・トークン数は不変。
+  6. 上記 3 本を `codex` にする。`search_codex` と同じく出来事の `basis` は追加しない。再開時は露出を照合し、hidden なら停止、保存された読み結果は固定文に置き換える。
+  7. 起動時の Chronicle tool/core に DB・可視性・Phase store の静的依存を追加しない。
+- 保存の範囲・信頼境界：既存の露出欄に項目・適用 Phase の ID と版、解除の真偽だけを保存する。名前・本文を加えず、新しい送信先・保存の種類・契約はない。
+- 限界：名前を読んだ後の改名では古い版を記録し、再開時は保存結果を再利用しない側に倒す。証拠が上限を超えると欄が落ち、その回は続けられない。後段の切り詰めで多めに記録することがある。Mastra は露出を記録しない。V7 の数は道具の軸だけの上限。`get_chronicle_state` は `unsupported` のままとし、次の PR で扱う。

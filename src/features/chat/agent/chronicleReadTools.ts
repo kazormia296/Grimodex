@@ -61,7 +61,7 @@ function chronicleReadExecutor(
             resultTokenCap,
           })[name];
     try {
-      return await run(params);
+      return await run(params, undefined, context?.includeSourceBasis);
     } catch (e) {
       if (e instanceof CoreProjectRequiredError) {
         return {

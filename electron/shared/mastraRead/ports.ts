@@ -30,6 +30,7 @@ import type {
   ParticipantRow,
   SceneEventRow,
 } from "../readDomain/features/chronicle/eventRows.js";
+import type { CodexTextForAi } from "../readDomain/features/codex/context/codexAiVisibility.js";
 import type { SceneTimeIndex } from "../readDomain/features/codex/context/sceneTimeIndex.js";
 
 /**
@@ -176,7 +177,9 @@ export interface CoreNativeReads {
   }): Promise<unknown>;
   foreshadowOpen(args: { readonly projectId: string }): Promise<unknown>;
   /** 全件（回収済みを含む）を返す伏線 wire。`includeSettled` の道具だけが使う。 */
-  foreshadowListWithLabels(args: { readonly projectId: string }): Promise<unknown>;
+  foreshadowListWithLabels(args: {
+    readonly projectId: string;
+  }): Promise<unknown>;
 }
 
 export interface CoreLogger {
@@ -212,7 +215,10 @@ export type CoreReadContext = Pick<
   CoreReadPorts,
   "getDb" | "getTreeState" | "body" | "countTokens"
 > & {
-  readonly native: Pick<CoreNativeReads, "fts" | "foreshadowOpen" | "foreshadowListWithLabels">;
+  readonly native: Pick<
+    CoreNativeReads,
+    "fts" | "foreshadowOpen" | "foreshadowListWithLabels"
+  >;
 };
 
 /**
@@ -240,7 +246,9 @@ export interface CoreCodexDetailData {
   ): Promise<schema.CodexPhaseDetailOverride[]>;
   listRawDetailValues(
     entryIds: readonly string[],
-  ): Promise<Array<{ entryId: string; definitionId: string; value: string | null }>>;
+  ): Promise<
+    Array<{ entryId: string; definitionId: string; value: string | null }>
+  >;
 }
 
 /**
@@ -269,10 +277,7 @@ export type CoreCodexVisibilityPorts = Pick<
  * `get_codex_entry` の read path が使う context。renderer は読込中に live phase store が
  * 切り替わりうるため `getProjectEpoch` を渡す。Main は turn の入力から組み立て、epoch を持たない。
  */
-export type CoreCodexEntryContext = Omit<
-  CoreCodexVisibilityPorts,
-  "codex"
-> &
+export type CoreCodexEntryContext = Omit<CoreCodexVisibilityPorts, "codex"> &
   Pick<CoreReadPorts, "getTreeState" | "countTokens"> & {
     readonly codex: CoreCodexData & CoreCodexDetailData;
     readonly extractPlainText: (json: string) => string;
@@ -295,6 +300,24 @@ export type CoreCodexReadContext = CoreCodexVisibilityPorts &
     readonly native: Pick<CoreNativeReads, "fts" | "codexSemantic">;
   };
 
+export type ChronicleCodexNameRow = Pick<
+  typeof schema.codexEntries.$inferSelect,
+  "id" | "name" | "version"
+>;
+
+export interface ChronicleCodexVisibility {
+  readonly hidden: ReadonlySet<string>;
+  /** Missing when the visibility read was invalidated (e.g. a project switch). */
+  readonly evidence?: {
+    readonly rows: readonly { id: string; version?: number }[];
+    readonly texts: ReadonlyMap<
+      string,
+      Pick<CodexTextForAi, "released" | "appliedPhaseIds">
+    >;
+    readonly phases: readonly Pick<schema.CodexEntryPhase, "id" | "version">[];
+  };
+}
+
 /**
  * What the chronicle read tools (`list_events`, `get_event_detail`,
  * `get_character_timeline`, `get_chronicle_state`; PR-7a, DR-MP4-37) load. A
@@ -304,15 +327,18 @@ export type CoreCodexReadContext = CoreCodexVisibilityPorts &
  * (`readDomain/core/chronicleMainContext.ts`). The core never sees which.
  *
  * Which of them are cached is the implementation's business (the renderer
- * shares `getEvents`, `getSceneEvents`, `getCodexNames` and the reading order inside
- * a batch; `listParticipants`, `listRelations` and `getCalendar` read every call). The
- * arrays and maps are shared instances: the core reads them and never writes.
+ * shares events, scene events, Codex names and the reading order inside a batch;
+ * `listParticipants`, `listRelations` and `getCalendar` read every call).
+ * The arrays and maps are shared instances: the core reads them and never writes.
  */
 export interface CoreChronicleData {
   getEvents(projectId: string): Promise<EventRow[]>;
   getSceneEvents(projectId: string): Promise<SceneEventRow[]>;
   /** The codex id to name. Hidden entries are in it (DR-MP4-37: moved as it is). */
   getCodexNames(projectId: string): Promise<Map<string, string>>;
+  getCodexNameRows(
+    projectId: string,
+  ): Promise<readonly ChronicleCodexNameRow[]>;
   /**
    * Of these Codex entry ids, the ones the Chronicle tools must not show the AI: hidden at the context's
    * current scene, or not in the project (DR-MP4-39f). The scene is not an argument: it is the context's
@@ -322,6 +348,10 @@ export interface CoreChronicleData {
     projectId: string,
     ids: readonly string[],
   ): Promise<ReadonlySet<string>>;
+  listHiddenCodexIdsWithEvidence(
+    projectId: string,
+    ids: readonly string[],
+  ): Promise<ChronicleCodexVisibility>;
   /**
    * The reading order of the nodes the core was just given. The core passes the
    * array it got from `getTreeState().nodes` as it is (the renderer memoizes by

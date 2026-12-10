@@ -15,7 +15,10 @@ import {
   readSceneEventsForProject,
 } from "./chronicleReaders.js";
 import { createMainCodexVisibilityPorts } from "./codexMainContext.js";
-import { listHiddenCodexIds as listHiddenCodexIdsFromPorts } from "./codexVisibility.js";
+import {
+  listHiddenCodexIds as listHiddenCodexIdsFromPorts,
+  listHiddenCodexIdsWithEvidence,
+} from "./codexVisibility.js";
 import type { ChronicleReadInputs } from "./readInputsReader.js";
 import { SharedLoader } from "./sharedLoader.js";
 
@@ -79,6 +82,18 @@ export function createMainChronicleReadContext(
     readCodexNames(db, projectId),
   );
   const treeState = turnTreeState(turn);
+  const visibilityPorts = createMainCodexVisibilityPorts({
+    db,
+    inputs: turn.inputs,
+  });
+  const visibilityRequest = (
+    projectId: string,
+    entryIds: readonly string[],
+  ) => ({
+    projectId,
+    entryIds,
+    sceneId: turn.inputs.currentSceneId,
+  });
   const ctx: CoreChronicleReadContext = {
     getTreeState: () => treeState,
     countTokens: args.countTokens,
@@ -86,15 +101,19 @@ export function createMainChronicleReadContext(
     chronicle: {
       getEvents: (projectId) => events.get(projectId),
       getSceneEvents: (projectId) => sceneEvents.get(projectId),
-      getCodexNames: (projectId) => codexNames.get(projectId),
+      getCodexNames: async (projectId) =>
+        (await codexNames.get(projectId)).names,
+      getCodexNameRows: async (projectId) =>
+        (await codexNames.get(projectId)).rows,
       listHiddenCodexIds: (projectId, ids) =>
         listHiddenCodexIdsFromPorts(
-          createMainCodexVisibilityPorts({ db, inputs: turn.inputs }),
-          {
-            projectId,
-            entryIds: ids,
-            sceneId: turn.inputs.currentSceneId,
-          },
+          visibilityPorts,
+          visibilityRequest(projectId, ids),
+        ),
+      listHiddenCodexIdsWithEvidence: (projectId, ids) =>
+        listHiddenCodexIdsWithEvidence(
+          visibilityPorts,
+          visibilityRequest(projectId, ids),
         ),
       // The turn's reading order, whatever nodes are passed (they are the turn's).
       getReadingOrder: () => turn.inputs.readingOrder,

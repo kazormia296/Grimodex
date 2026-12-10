@@ -82,6 +82,7 @@ interface ProjectData {
   codex?: Array<{
     id: string;
     name: string;
+    version?: number;
     summary?: string | null;
     context_mode?: string;
   }>;
@@ -408,18 +409,19 @@ describe("event row changes during a turn", () => {
 });
 
 describe("the Codex names", () => {
-  it("returns every project's entry name by id, including hidden ones, from a two-column select", async () => {
+  it("shares all names and their versions, including hidden entries, from one select", async () => {
     const codex = [
-      { id: "c1", name: "Alice" },
+      { id: "c1", name: "Alice", version: 1 },
       {
         id: "c-hidden",
         name: "Hidden Person",
+        version: 3,
         summary: null,
         context_mode: "hidden",
       },
-      { id: "c3", name: "" },
+      { id: "c3", name: "", version: 0 },
     ];
-    const { client, statements } = makeClient({
+    const { client, count, statements } = makeClient({
       p1: {
         events: [eventRow("e1")],
         codex,
@@ -427,10 +429,61 @@ describe("the Codex names", () => {
     });
     const m = makeMain(client, turnOf("p1", ROWS, "s3"));
     const names = await m.ctx.chronicle.getCodexNames("p1");
+    const rows = await m.ctx.chronicle.getCodexNameRows("p1");
     expect([...names.entries()]).toEqual(codex.map((c) => [c.id, c.name]));
+    expect(rows).toEqual(
+      codex.map(({ id, name, version }) => ({ id, name, version })),
+    );
     const select = statements.find((s) => s.table === "codex_entries")!;
-    expect(selectColumns(select.sql).sort()).toEqual(["id", "name"]);
+    expect(count("codex_entries")).toBe(1);
+    expect(selectColumns(select.sql).sort()).toEqual(["id", "name", "version"]);
     expect(select.projectId).toBe("p1");
+  });
+
+  it("does not add selects with evidence and keeps the name and version from the earlier select", async () => {
+    const entry = {
+      id: "c1",
+      name: "Old",
+      version: 3,
+      summary: null,
+      context_mode: "always",
+    };
+    const { client, statements } = makeClient({
+      p1: {
+        events: [eventRow("e1", { primary_codex_id: entry.id })],
+        codex: [entry],
+      },
+    });
+    const turn = turnOf("p1", ROWS, "s3");
+    const plain = await makeMain(client, turn).executors.list_events({});
+    const plainTables = statements.splice(0).map(({ table }) => table);
+    const recording = makeMain(async (sql, params, method) => {
+      const response = await client(sql, params, method);
+      if (
+        /from "codex_entries"/u.test(sql) &&
+        selectColumns(sql).includes("name")
+      ) {
+        entry.name = "New";
+        entry.version = 4;
+      }
+      return response;
+    }, turn);
+    const { exposure, ...result } = await recording.executors.list_events(
+      {},
+      undefined,
+      true,
+    );
+    expect(statements.map(({ table }) => table)).toEqual(plainTables);
+    expect(
+      plainTables.filter((table) => table === "codex_entries"),
+    ).toHaveLength(2);
+    expect(
+      plainTables.filter((table) => table === "codex_entry_phases"),
+    ).toHaveLength(1);
+    expect(result).toEqual(plain);
+    expect(exposure).toEqual([
+      { entryId: "c1", entryVersion: 3, released: false, appliedPhases: [] },
+    ]);
   });
 });
 

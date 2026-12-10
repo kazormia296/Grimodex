@@ -329,17 +329,27 @@ describe("readProjectCalendar", () => {
 });
 
 describe("readCodexNames", () => {
-  it("is the id to name map of every entry of the project, from two columns and one project condition", async () => {
-    const { client, captured } = clientAnswering([
-      { id: "c1", name: "Alice" },
-      { id: "c2", name: "" },
-    ]);
-    const names = await readCodexNames(createCoreReadDb(client), "p1");
+  it("reads id, name and version of every entry of the project in one select", async () => {
+    const entries = [
+      { id: "c1", name: "Alice", version: 12 },
+      { id: "c2", name: "", version: 0 },
+    ];
+    const { client, captured } = clientAnswering(entries);
+    const { rows, names } = await readCodexNames(
+      createCoreReadDb(client),
+      "p1",
+    );
+    expect(rows).toEqual(entries);
     expect([...names]).toEqual([
       ["c1", "Alice"],
       ["c2", ""],
     ]);
-    expect(selectColumns(captured[0]!.sql).sort()).toEqual(["id", "name"]);
+    expect(captured).toHaveLength(1);
+    expect(selectColumns(captured[0]!.sql).sort()).toEqual([
+      "id",
+      "name",
+      "version",
+    ]);
     expect(captured[0]!.params).toEqual(["p1"]);
     expect(captured[0]!.sql.toLowerCase()).toContain(
       '"codex_entries"."project_id" = ?',

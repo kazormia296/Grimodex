@@ -12,6 +12,7 @@ import {
   getSharedEvents,
   getSharedSceneEvents,
   getSharedCodexNames,
+  getSharedCodexNameRows,
   getSharedReadingOrder,
 } from "./chronicleToolCache";
 
@@ -21,7 +22,7 @@ import {
  * 年表のデータは、今までと同じ loader を arrow の中で呼んで取る：
  * cache（`chronicleToolCache.ts` の module singleton。バッチごとに破棄される）、`chronicle/api`、
  * 読む順の memo（nodes の参照で key する）。import の束縛は arrow の中で読むので、試験の
- * `vi.mock`（`@/features/chronicle/api`・`@/features/codex/api`・`treeStore`・`phaseResolver`・
+ * `vi.mock`（`@/features/chronicle/api`・`treeStore`・`phaseResolver`・
  * `./chronicleToolCache`）が今までどおり効く。
  *
  * この module は `@/db/client` を import しない（年表の tool は DB を直接読まない。`chronicle/api` が
@@ -37,6 +38,14 @@ export function createLegacyChronicleReadContext(
       ? state
       : { ...state, activeSceneId: currentSceneId };
   };
+  const visibilityInput = (projectId: string, entryIds: readonly string[]) => ({
+    projectId,
+    entryIds,
+    sceneId:
+      currentSceneId === undefined
+        ? useTreeStore.getState().activeSceneId
+        : currentSceneId,
+  });
   return {
     getTreeState,
     countTokens: (text) => countTokens(text),
@@ -45,17 +54,18 @@ export function createLegacyChronicleReadContext(
       getEvents: (projectId) => getSharedEvents(projectId),
       getSceneEvents: (projectId) => getSharedSceneEvents(projectId),
       getCodexNames: (projectId) => getSharedCodexNames(projectId),
+      getCodexNameRows: (projectId) => getSharedCodexNameRows(projectId),
       listHiddenCodexIds: async (projectId, ids) => {
         const { listCodexIdsHiddenFromAi } =
           await import("@/features/codex/context/codexHiddenFromAi");
-        return listCodexIdsHiddenFromAi({
-          entryIds: ids,
-          projectId,
-          sceneId:
-            currentSceneId === undefined
-              ? useTreeStore.getState().activeSceneId
-              : currentSceneId,
-        });
+        return listCodexIdsHiddenFromAi(visibilityInput(projectId, ids));
+      },
+      listHiddenCodexIdsWithEvidence: async (projectId, ids) => {
+        const { listCodexIdsHiddenFromAiWithEvidence } =
+          await import("@/features/codex/context/codexHiddenFromAi");
+        return listCodexIdsHiddenFromAiWithEvidence(
+          visibilityInput(projectId, ids),
+        );
       },
       // core は getTreeState().nodes の参照をそのまま渡す（memo が外れない）。
       getReadingOrder: (nodes) =>
