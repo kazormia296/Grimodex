@@ -122,6 +122,8 @@ interface SnippetState {
     >,
     options?: {
       baseVersion?: number;
+      /** この保存の native 版違いを新しい帯で知らせた時だけ true。 */
+      presentVersionConflict?: () => boolean;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: QuiescenceProviderFlushOptions["preexistingDraft"];
       /** editor の autosave が開いた capture hold。api が引き取る（EAR-12）。 */
@@ -384,8 +386,13 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
       }));
     } catch (e) {
       if (e instanceof SnippetVersionConflictError) {
-        // 非破壊: store も timelapse も触らず、呼び出し側に再読み込みを促す。
-        snippetEditConflictHandler(id);
+        if (
+          !e.nativeMismatch ||
+          e.snippetId !== id ||
+          !options?.presentVersionConflict?.()
+        ) {
+          snippetEditConflictHandler(id);
+        }
         return notPersistedBecause(e);
       }
       if (!notifyIfWorkspaceQuarantined(e)) {

@@ -63,7 +63,6 @@ import { useLicenseEditableSync } from "@/features/license/useLicenseEditableSyn
 import { formatInstant } from "@/lib/time";
 import { saveOutcomeCause, type VersionedSaveOutcome } from "@/lib/saveOutcome";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
-import { centralSaveConflict } from "@/features/editor/document/centralSaveConflict";
 import {
   getCurrentWorkspaceIdentity,
   isCurrentWorkspaceIdentity,
@@ -71,6 +70,7 @@ import {
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import {
   createEditorInstanceId,
+  detailDraftKey,
   type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
 import type { LoadedEditorBinding } from "@/features/editor/document/types";
@@ -121,6 +121,7 @@ interface SnippetDetailContentProps {
     data: Partial<{ title: string; content: string }>,
     options: {
       baseVersion: number;
+      presentVersionConflict?: () => boolean;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
       /** autosave が content の捕捉と同じ区間で開いた hold（EAR-12）。 */
@@ -148,6 +149,38 @@ function isDetailCompositionTarget(target: Element) {
     target.closest(
       '[data-testid="snippet-detail-title"], [contenteditable="true"]',
     ) !== null
+  );
+}
+
+function registerSaveConflict(
+  documentKey: Extract<DetailDraftSource, { kind: "snippet" }>,
+  surface: HTMLElement | null,
+) {
+  const sharedKey = externalDocumentStateKey(documentKey);
+  const draftKey = externalDocumentStateKey(detailDraftKey(documentKey));
+  const { conflicts, pushConflict } = useExternalWriteStore.getState();
+  // 復元稿の専用帯から共有帯への切替も、同じ欄に既にあった帯のまま。
+  const hadBanner = conflicts.some((c) => {
+    const key = externalDocumentStateKey(c.documentKey ?? c.sceneId);
+    return key === sharedKey || key === draftKey;
+  });
+  const conflict = {
+    documentKey,
+    sceneId: documentKey.id,
+    domain: "snippet",
+    opType: "snippet.update",
+    entityId: documentKey.id,
+  };
+  pushConflict(conflict);
+  return (
+    !hadBanner &&
+    useExternalWriteStore.getState().conflicts.includes(conflict) &&
+    !!surface?.isConnected &&
+    !surface.closest('[inert], [hidden], [aria-hidden="true"]') &&
+    surface.checkVisibility?.({
+      opacityProperty: true,
+      visibilityProperty: true,
+    }) === true
   );
 }
 
@@ -195,8 +228,8 @@ export function SnippetDetailContent({
     () => bodyBlockedRef.current || isCenterBodyClaimed("snippet", snippet.id),
     [snippet.id],
   );
-  const documentKey = useMemo<DetailDraftSource>(
-    () => ({ kind: "snippet", id: snippet.id }),
+  const documentKey = useMemo(
+    () => ({ kind: "snippet", id: snippet.id }) as const,
     [snippet.id],
   );
   const openDocumentRef = useRef<DetailDraftSource | null>(null);
@@ -699,6 +732,14 @@ export function SnippetDetailContent({
       try {
         outcome = await onSave(snippetId, data, {
           baseVersion,
+          ...(workspaceAtStart && !replayingAtStart && {
+            presentVersionConflict: () =>
+              isCurrentWorkspaceIdentity(workspaceAtStart) &&
+              getCurrentProjectId() === snippet.projectId &&
+              openDocumentRef.current === documentKey &&
+              !useGlobalHistoryStore.getState().isReplaying &&
+              registerSaveConflict(documentKey, detailRef.current),
+          }),
           ...(loadedTimelapseAuthorityRef.current?.document
             ? {
                 timelapseDocument:
@@ -713,26 +754,10 @@ export function SnippetDetailContent({
         capture?.release();
       }
       if (!outcome.persisted) {
-        const error = new AlreadyNotifiedSaveError(
+        throw new AlreadyNotifiedSaveError(
           `snippet detail save not persisted: ${snippetId}`,
           { cause: saveOutcomeCause(outcome) },
         );
-        const conflict = centralSaveConflict({ ...documentKey, loadedVersion: baseVersion }, error);
-        if (
-          conflict &&
-          workspaceAtStart &&
-          isCurrentWorkspaceIdentity(workspaceAtStart) &&
-          openDocumentRef.current === documentKey &&
-          !replayingAtStart &&
-          !useGlobalHistoryStore.getState().isReplaying
-        ) {
-          useExternalWriteStore.getState().pushConflict({
-            documentKey,
-            sceneId: snippetId,
-            ...conflict,
-          });
-        }
-        throw error;
       }
       loadedVersionRef.current = outcome.version;
       draftBase.load(data);

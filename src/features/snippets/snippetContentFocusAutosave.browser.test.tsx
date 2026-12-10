@@ -13,7 +13,15 @@
  * hold への変更は web にも及ぶ）。IO 境界（native の IPC と DB 読み）だけが fake。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
+import i18next from "i18next";
+import { toast } from "sonner";
 import { userEvent } from "vitest/browser";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
@@ -32,7 +40,7 @@ const h = vi.hoisted(() => ({
     baseVersion: number | undefined;
   }[],
   /** 設定すると snippet_update の応答を待たせる。 */
-  holdUpdate: null as null | { release: () => void; promise: Promise<void> },
+  holdUpdate: null as Promise<void> | null,
   /** DB 上の行（getSnippet が返す）。 */
   row: null as null | Record<string, unknown>,
   seq: 0,
@@ -64,6 +72,15 @@ vi.mock("@/features/codex/tagApi", async (importOriginal) => {
   return { ...actual, listEntryTags: vi.fn(() => Promise.resolve([])) };
 });
 
+vi.mock("@/features/layout/panelComponents", async () => ({
+  PANEL_COMPONENT_MAP: {
+    snippets: (await import("./SnippetPanel")).SnippetPanel,
+  },
+}));
+
+import { OverlayLayer } from "@/features/layout/OverlayLayer";
+import { useLayoutStore } from "@/features/layout/layoutStore";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { SnippetDetailContent } from "./SnippetDetailContent";
 import { snippets } from "@/db/schema";
 import type { Snippet } from "./api";
@@ -72,7 +89,7 @@ import { useProjectStore } from "@/features/project/projectStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { claimCenterBody } from "@/features/editor/centerBodyClaims";
 import { _resetTimelapseBodyWriteTailsForTests } from "@/features/timelapse/bodyWriteMode";
 import {
@@ -165,7 +182,20 @@ function installBridge() {
           content,
           baseVersion: args?.payload?.baseVersion,
         });
-        if (h.holdUpdate) await h.holdUpdate.promise;
+        if (h.holdUpdate) await h.holdUpdate;
+        if (args?.payload?.baseVersion !== h.row?.version) {
+          const error = `Snippet '${SNIPPET_ID}' version conflict: expected ${args?.payload?.baseVersion} but database has ${h.row?.version}`;
+          return {
+            ok: false,
+            error,
+            errorInfo: {
+              code: "UNKNOWN",
+              message: error,
+              outcome: "failed",
+              retryable: false,
+            },
+          };
+        }
         const version = Number(args?.payload?.baseVersion ?? 0) + 1;
         h.row = { ...h.row, content, version };
         return {
@@ -182,6 +212,12 @@ function installBridge() {
       return { ok: true, value: null };
     },
   };
+}
+
+function holdUpdate() {
+  let release!: () => void;
+  h.holdUpdate = new Promise<void>((r) => (release = r));
+  return release;
 }
 
 async function mountDetail(): Promise<{
@@ -234,6 +270,8 @@ afterEach(async () => {
   discardAllAutoSaves();
   cleanup();
   await nextFrame();
+  useExternalWriteStore.getState().clear();
+  vi.restoreAllMocks();
   _resetTimelapseBodyWriteTailsForTests();
   _resetRecorderForTests();
   delete (window as unknown as { grimodex?: unknown }).grimodex;
@@ -248,11 +286,7 @@ describe("断片本文の autosave と editor focus（実 Chromium）", () => {
     installBridge();
     setRecorderEnabled(true);
     await initRecorderForProject(PROJECT_ID, "/workspace/browser-test.gdx");
-    let release!: () => void;
-    h.holdUpdate = {
-      release: () => release(),
-      promise: new Promise<void>((r) => (release = r)),
-    };
+    const release = holdUpdate();
     const { editor, pm } = await mountDetail();
     editor.commands.focus("end");
     await nextFrame();
@@ -277,7 +311,7 @@ describe("断片本文の autosave と editor focus（実 Chromium）", () => {
     expect(inWindow.queueLength).toBe(0);
     expect(isDirty()).toBe(true);
 
-    h.holdUpdate.release();
+    release();
     h.holdUpdate = null;
     await nextFrame();
     await nextFrame();
@@ -300,6 +334,58 @@ describe("断片本文の autosave と editor focus（実 Chromium）", () => {
     await userEvent.keyboard("Z");
     expect(editor.state.doc.textContent).toBe("startABXYZ");
   }, 40_000);
+});
+
+describe("断片詳細の帯とオーバーレイ（実 Chromium）", () => {
+  it.each([true, false])(
+    "拒否時に閉じている場合だけトーストを残す（閉=%s）",
+    async (closed) => {
+      installBridge();
+      const errors = vi.spyOn(toast, "error");
+      const layout = useLayoutStore.getState().layout;
+      useLayoutStore.getState().movePanelToOverlay("snippets", "left");
+      useLayoutStore.getState().showOverlay("left");
+      useSnippetStore.setState({ selectedSnippet: SNIPPET });
+      const view = render(<OverlayLayer side="left" />);
+      const title = view.getByTestId("snippet-detail-title");
+      const release = holdUpdate();
+      try {
+        fireEvent.change(title, { target: { value: "手元" } });
+        await waitFor(() => expect(h.saves).toHaveLength(1), {
+          timeout: 8_000,
+        });
+        if (closed) {
+          act(() => useLayoutStore.getState().closeOverlay());
+          expect(title.closest("[inert]")).not.toBeNull();
+        }
+        h.row = { ...h.row, title: "外の題", version: 1 };
+        await act(async () => release());
+        const banner = view.getByTestId("external-edit-conflict");
+        if (closed) {
+          expect(errors).toHaveBeenCalledExactlyOnceWith(
+            i18next.t("snippets.store.editConflict"),
+          );
+          expect(banner.closest("[inert]")).not.toBeNull();
+        } else {
+          expect(errors).not.toHaveBeenCalled();
+        }
+        await expect(flushAllAutoSaves()).rejects.toThrow(
+          "unresolved external edit conflict",
+        );
+        expect(h.saves).toHaveLength(1);
+        if (closed) act(() => useLayoutStore.getState().showOverlay("left"));
+        await waitFor(() => expect(banner).toBeVisible());
+        expect(view.getByTestId("snippet-detail-title")).toBe(title);
+        expect(title).toHaveValue("手元");
+        expect(h.row.title).toBe("外の題");
+      } finally {
+        release();
+        view.unmount();
+        useLayoutStore.setState({ layout, openOverlay: null });
+      }
+    },
+    20_000,
+  );
 });
 
 describe("中央のタブが持つ断片の詳細欄（実 Chromium）", () => {

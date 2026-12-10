@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { getTableColumns } from "drizzle-orm";
+import i18next from "i18next";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { snippets } from "@/db/schema";
@@ -9,6 +11,8 @@ import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import type { Snippet } from "./api";
+import { detailDraftKey } from "@/features/editor/document/documentKey";
+import { defaultEditorDocumentServices } from "@/features/editor/document/saveEditorDocument";
 import { SnippetDetailContent } from "./SnippetDetailContent";
 import { useSnippetStore } from "./snippetStore";
 
@@ -46,6 +50,8 @@ const documentKey = { kind: "snippet", id: snippet.id } as const;
 const banner = "external-edit-conflict";
 const draftTitle = "手元の題";
 let row: Snippet;
+const readRow = vi.fn((): Snippet | undefined => row);
+const conflictMessage = () => i18next.t("snippets.store.editConflict");
 
 function versionMismatch(id = snippet.id, base = 3, actual = 7) {
   return `Snippet '${id}' version conflict: expected ${base} but database has ${actual}`;
@@ -112,6 +118,7 @@ const runDebounce = () => act(() => vi.advanceTimersByTimeAsync(2_000));
 beforeEach(() => {
   vi.useFakeTimers();
   write.mockClear();
+  vi.spyOn(toast, "error").mockClear();
   row = { ...snippet, title: "外の題", version: 7 };
   publishCurrentProjectId(snippet.projectId);
   setCurrentWorkspaceIdentity(workspace);
@@ -126,16 +133,18 @@ beforeEach(() => {
     ) => {
       if (cmd === "snippet_update") return write(args.payload);
       if (cmd === "db_execute") {
+        const current = /from "snippets"/.test(args.sql ?? "") && readRow();
+        if (!current) return { ok: true, value: { rows: [] } };
         const columns = getTableColumns(snippets);
         const data = Object.fromEntries(
           Object.entries(columns).map(([key, column]) => [
             column.name,
-            row[key as keyof Snippet] ?? null,
+            current[key as keyof Snippet] ?? null,
           ]),
         );
         return {
           ok: true,
-          value: { rows: /from "snippets"/.test(args.sql ?? "") ? [data] : [] },
+          value: { rows: [data] },
         };
       }
       return { ok: true, value: null };
@@ -150,26 +159,125 @@ afterEach(() => {
   useGlobalHistoryStore.getState().clear();
   setCurrentWorkspaceIdentity(null);
   publishCurrentProjectId(null);
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
 describe("断片の詳細欄の保存競合", () => {
-  it("題の保存が native の版違いで拒まれると帯が出る", async () => {
+  it.each(["自動保存", "明示 flush"])(
+    "題だけの%sが初めて版違いで拒まれると帯だけで知らせる",
+    async (entry) => {
+      const detail = openDetail();
+      detail.editTitle();
+      if (entry === "自動保存") {
+        await runDebounce();
+      } else {
+        await act(async () => {
+          await expect(flushAllAutoSaves()).rejects.toMatchObject({
+            errors: [
+              { cause: { snippetId: snippet.id, nativeMismatch: true } },
+            ],
+          });
+        });
+      }
+
+      expect(write).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          snippetId: snippet.id,
+          baseVersion: 3,
+          title: draftTitle,
+        }),
+      );
+      expect(detail.getByTestId(banner)).toBeInTheDocument();
+      expect(detail.title).toHaveValue(draftTitle);
+      expect(row.title).toBe("外の題");
+      expect(write.mock.lastCall?.[0]).not.toHaveProperty("content");
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
+
+  it("詳細欄を開いていても中央からの更新は従来の通知と未保存結果を返す", async () => {
+    const detail = openDetail();
+    const outcome = await defaultEditorDocumentServices.updateSnippet(
+      snippet.id,
+      { content: "<p>中央</p>" },
+      { baseVersion: snippet.version },
+    );
+    expect(outcome).toMatchObject({
+      persisted: false,
+      cause: { nativeMismatch: true },
+    });
+    expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(conflictMessage());
+  });
+
+  it.each(["共有帯", "復元した題の専用帯"])(
+    "%sの保持直後に外部版が進むと、再拒否はトーストで知らせる",
+    async (source) => {
+      let detail = openDetail();
+      detail.editTitle();
+      if (source === "共有帯") {
+        await runDebounce();
+      } else {
+        // 離脱時の保存が失敗。開き直すと同じ題を回収して専用帯が出る。
+        await act(async () => detail.unmount());
+        expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+        detail = openDetail();
+        await runDebounce();
+      }
+      expect(detail.getByTestId(banner)).toBeVisible();
+      expect(detail.title).toHaveValue(draftTitle);
+      const keys = () =>
+        useExternalWriteStore.getState().conflicts.map((c) => c.documentKey);
+      const initialKey =
+        source === "共有帯" ? documentKey : detailDraftKey(documentKey);
+      expect(keys()).toEqual([initialKey]);
+      vi.mocked(toast.error).mockClear();
+      readRow.mockImplementationOnce(() => {
+        const read = row;
+        row = { ...row, version: 8 };
+        return read;
+      });
+      await act(async () => {
+        fireEvent.click(detail.getByTestId("external-edit-keep"));
+      });
+
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(write.mock.lastCall?.[0]).toMatchObject({
+        baseVersion: 7,
+        title: draftTitle,
+      });
+      expect(keys()).toEqual(
+        source === "共有帯" ? [documentKey] : [initialKey, documentKey],
+      );
+      expect(detail.getByTestId(banner)).toBeVisible();
+      expect(detail.title).toHaveValue(draftTitle);
+      expect(row.title).toBe("外の題");
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(conflictMessage());
+    },
+  );
+
+  it("拒否の応答より別の競合が先着すると、帯を置換せずトーストで知らせる", async () => {
+    const reply = delayWriteRejection();
     const detail = openDetail();
     detail.editTitle();
     await runDebounce();
-
-    expect(write).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        snippetId: snippet.id,
-        baseVersion: 3,
-        title: draftTitle,
-      }),
-    );
-    expect(detail.getByTestId(banner)).toBeInTheDocument();
-    expect(detail.title).toHaveValue(draftTitle);
-    expect(row.title).toBe("外の題");
+    expect(write).toHaveBeenCalledOnce();
+    const first = {
+      documentKey,
+      sceneId: snippet.id,
+      domain: "snippet",
+      opType: "snippet.delete",
+      entityId: snippet.id,
+    };
+    await act(async () => {
+      useExternalWriteStore.getState().pushConflict(first);
+      reply();
+    });
+    expect(useExternalWriteStore.getState().conflicts).toEqual([first]);
+    expect(detail.getByTestId(banner)).toBeVisible();
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(conflictMessage());
   });
 
   it("帯の「保持」で最新の版を使って題だけを保存できる", async () => {
@@ -218,6 +326,26 @@ describe("断片の詳細欄の保存競合", () => {
     expect(useExternalWriteStore.getState().conflicts).toEqual([]);
     expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
     expect(detail.title).toHaveValue(draftTitle);
+    expect(toast.error).toHaveBeenCalledOnce();
+  });
+
+  it.each(["対象なし", "読取り失敗"])("%sの通知を残す", async (failure) => {
+    const detail = openDetail();
+    readRow.mockImplementationOnce(() => {
+      if (failure === "読取り失敗") throw new Error("read failed");
+      return undefined;
+    });
+    detail.editTitle();
+    await runDebounce();
+    expect(write).not.toHaveBeenCalled();
+    expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      i18next.t(
+        failure === "対象なし"
+          ? "snippets.store.updateMissing"
+          : "snippets.store.updateFailed",
+      ),
+    );
   });
 
   it.each(["開始時", "拒否時"])(
@@ -237,30 +365,36 @@ describe("断片の詳細欄の保存競合", () => {
 
       expect(useExternalWriteStore.getState().conflicts).toEqual([]);
       expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(conflictMessage());
     },
   );
 
-  it.each(["作業場を開き直す", "別の断片を開く", "詳細欄を閉じる"])(
-    "保存中に%sと拒否の返事で帯を出さない",
-    async (change) => {
-      const reply = delayWriteRejection();
-      const detail = openDetail();
-      detail.editTitle();
-      await runDebounce();
-      expect(write).toHaveBeenCalledOnce();
+  it.each([
+    "作業場を開き直す",
+    "別の作品を開く",
+    "別の断片を開く",
+    "詳細欄を閉じる",
+  ])("保存中に%sと拒否の返事で帯を出さない", async (change) => {
+    const reply = delayWriteRejection();
+    const detail = openDetail();
+    detail.editTitle();
+    await runDebounce();
+    expect(write).toHaveBeenCalledOnce();
 
-      if (change === "作業場を開き直す") {
-        setCurrentWorkspaceIdentity({ ...workspace, openRevision: 2 });
-      } else if (change === "別の断片を開く") {
-        detail.switchSnippet();
-      } else {
-        detail.unmount();
-      }
-      await act(async () => reply());
+    if (change === "作業場を開き直す") {
+      setCurrentWorkspaceIdentity({ ...workspace, openRevision: 2 });
+    } else if (change === "別の作品を開く") {
+      publishCurrentProjectId("other-project");
+    } else if (change === "別の断片を開く") {
+      detail.switchSnippet();
+    } else {
+      detail.unmount();
+    }
+    await act(async () => reply());
 
-      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
-    },
-  );
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(conflictMessage());
+  });
 
   it("保存拒否で出た帯が残っている間は入力しても自動保存の書込みが増えない", async () => {
     const detail = openDetail();

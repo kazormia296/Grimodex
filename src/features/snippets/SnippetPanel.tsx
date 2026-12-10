@@ -25,8 +25,6 @@ import { matchesMod } from "@/lib/platform";
 import { compareInstantValues } from "@/lib/time";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import type { Snippet } from "./api";
-import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage";
-import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import { GridCardSkeletonList } from "@/components/ui/skeleton-patterns";
 
 export function SnippetPanel() {
@@ -363,19 +361,6 @@ export function SnippetPanel() {
     [],
   );
 
-  const handleSave = useCallback(
-    (
-      id: string,
-      data: Partial<{ title: string; content: string }>,
-      options: {
-        baseVersion: number;
-        timelapseDocument?: TimelapseDocumentRef;
-        preexistingDraft?: QuiescenceProviderFlushOptions["preexistingDraft"];
-      },
-    ) => update(id, data, options),
-    [update],
-  );
-
   const initiateDelete = useCallback((id: string) => {
     setDeleteConfirmId(id);
   }, []);
@@ -666,7 +651,7 @@ export function SnippetPanel() {
               <SnippetDetailContent
                 key={selectedSnippet.id}
                 snippet={selectedSnippet}
-                onSave={handleSave}
+                onSave={update}
                 onDelete={initiateDelete}
               />
             ) : (
