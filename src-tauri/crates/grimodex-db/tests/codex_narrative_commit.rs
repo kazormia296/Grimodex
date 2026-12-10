@@ -587,7 +587,10 @@ fn patch_create_and_relation_atomic() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         assert!(aliases.contains("灰の目"));
-        assert_eq!(summary, "監察官");
+        assert_eq!(
+            summary,
+            grimodex_core::summary_document::summary_doc_from_plain("監察官")
+        );
         assert_eq!(version, 4);
         Ok(())
     })
@@ -1188,7 +1191,10 @@ fn patch_undo_redo_undo_cycle_refreshes_journal_versions() {
             })
             .unwrap();
         assert!(aliases.contains("灰の目"));
-        assert_eq!(summary, "監察官");
+        assert_eq!(
+            summary,
+            grimodex_core::summary_document::summary_doc_from_plain("監察官")
+        );
         assert!(version > 3);
     }
 
@@ -3183,7 +3189,12 @@ fn undo_of_a_created_entry_after_a_codex_restore_and_a_later_edit_is_stopped_by_
     product_codex_update(&db, "entry-rc2", 1, "復元の前の編集");
     restore_codex(&db, "restore-rc2", "snap-rc2");
     product_codex_update(&db, "entry-rc2", 0, "復元の後の編集");
-    assert_eq!(entry_state(&db, "entry-rc2"), "復元の後の編集|[]|v1");
+    let after = entry_state(&db, "entry-rc2");
+    let summary = after.strip_suffix("|[]|v1").expect("aliases and version");
+    assert_eq!(
+        grimodex_core::summary_document::summary_plain(summary),
+        "復元の後の編集"
+    );
 
     assert_refused(
         narrative_extraction::narrative_extraction_undo_commit(
@@ -3193,7 +3204,7 @@ fn undo_of_a_created_entry_after_a_codex_restore_and_a_later_edit_is_stopped_by_
         &["NARRATIVE_CHANGE_FEED_DISCONTINUITY"],
         "undo after the Codex restore and a later edit",
     );
-    assert_eq!(entry_state(&db, "entry-rc2"), "復元の後の編集|[]|v1");
+    assert_eq!(entry_state(&db, "entry-rc2"), after);
 }
 
 /// (e) patch の commit も同じ：復元の後の編集で版が取り込んだ時の版と一致しても、
@@ -3244,9 +3255,13 @@ fn undo_of_a_patch_after_a_codex_restore_and_a_later_edit_is_stopped_by_the_feed
 
     // 復元の後の編集で、版が 1 に戻って一致する。守りは連続性の検査。
     product_codex_update(&db, "entry-rc3", 0, "復元の後の編集");
+    let after = entry_state(&db, "entry-rc3");
+    let summary = after
+        .strip_suffix("|[\"旧\",\"新\"]|v1")
+        .expect("aliases and version");
     assert_eq!(
-        entry_state(&db, "entry-rc3"),
-        "復元の後の編集|[\"旧\",\"新\"]|v1"
+        grimodex_core::summary_document::summary_plain(summary),
+        "復元の後の編集"
     );
     assert_refused(
         narrative_extraction::narrative_extraction_undo_commit(
@@ -3256,10 +3271,7 @@ fn undo_of_a_patch_after_a_codex_restore_and_a_later_edit_is_stopped_by_the_feed
         &["NARRATIVE_CHANGE_FEED_DISCONTINUITY"],
         "undo of the patch after the Codex restore and a later edit",
     );
-    assert_eq!(
-        entry_state(&db, "entry-rc3"),
-        "復元の後の編集|[\"旧\",\"新\"]|v1"
-    );
+    assert_eq!(entry_state(&db, "entry-rc3"), after);
 }
 
 // --- detail value の patch の commit と復元（確認 88 の条件を、版だけを比べる種類にも当てる） ---

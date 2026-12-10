@@ -1270,6 +1270,38 @@ fn codex_snapshot_restore_flushes_both_commit_paths() -> anyhow::Result<()> {
 }
 
 #[test]
+fn summary_storage_project_snapshot_keeps_ai_document_bytes() -> anyhow::Result<()> {
+    let db = new_db();
+    codex_create(&db, "c1")?;
+    let read = || {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT summary FROM codex_entries WHERE id = 'c1'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+    };
+    let original = read()?;
+    snapshot(&db, "summary-snapshot");
+    codex_delete(&db, "c1")?;
+    restore(
+        &db,
+        "summary-restore",
+        "summary-snapshot",
+        vec![RestoreScope::Codex],
+    )?;
+    let restored = read()?;
+    assert_eq!(restored.as_bytes(), original.as_bytes());
+    let doc: Value = serde_json::from_str(&restored).expect("restored AI summary document");
+    assert_eq!(
+        doc["content"][0]["content"][0]["marks"][0]["attrs"]["source"],
+        "ai"
+    );
+    Ok(())
+}
+
+#[test]
 fn codex_entry_edited_or_deleted_after_the_snapshot_is_writable_after_the_restore() {
     let db = new_db();
     must(codex_create(&db, "c1"), "create");

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use grimodex_core::summary_document::summary_plain;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -11,7 +12,7 @@ use crate::agent_writes::{agent_codex_update_impl, AgentCodexUpdatePayload};
 use crate::agent_writes::{
     apply_codex_entry_create_in_tx, apply_codex_entry_patch_in_tx, collect_codex_entry_snapshot,
     CodexEntryCreateTxInput, CodexEntryCreateTxResult, CodexEntryPatchTxInput,
-    CodexEntryPatchTxResult,
+    CodexEntryPatchTxResult, CodexSummaryOrigin,
 };
 use crate::codex_relation_keys::{build_codex_relation_semantic_key, normalize_relation_label};
 
@@ -406,6 +407,7 @@ pub(crate) fn apply_codex_entry_create(
             type_slug: &payload.type_slug,
             name: &payload.name,
             summary: &summary,
+            summary_origin: CodexSummaryOrigin::Unmarked,
             content: &content,
             aliases: Some(aliases.as_str()),
             excluded_aliases: None,
@@ -482,7 +484,7 @@ pub(crate) fn apply_codex_entry_patch(
         Some(field) if field.kind == "leave" => (None, false),
         Some(field) if field.kind == "set" => {
             anyhow::ensure!(
-                current_summary.trim().is_empty(),
+                summary_plain(&current_summary).trim().is_empty(),
                 "NEX_CODEX_PATCH_SUMMARY_OVERWRITE: summary.set refused for non-empty summary; use fill-if-empty"
             );
             (
@@ -525,6 +527,7 @@ pub(crate) fn apply_codex_entry_patch(
             type_slug: None,
             name: None,
             summary: summary_ref,
+            summary_origin: CodexSummaryOrigin::Unmarked,
             summary_fill_if_empty: fill_if_empty,
             content: None,
             aliases: aliases_json.as_deref(),
@@ -738,6 +741,83 @@ pub(crate) fn collect_codex_relation_snapshot(
         &project_id,
         relation_id,
     )
+}
+
+#[cfg(test)]
+mod summary_storage_tests {
+    use super::*;
+    use grimodex_core::summary_document::summary_doc_from_plain;
+
+    const NOW: &str = "2026-12-10T00:00:00Z";
+    const EMPTY: &str = r#"{ "type":"doc", "content":[{"type":"paragraph"}] }"#;
+
+    fn create(conn: &Connection, summary: &str) -> Value {
+        let payload = serde_json::from_value(json!({
+            "entryId": "nex-summary", "typeSlug": "character", "name": "Test", "summary": summary,
+        }))
+        .unwrap();
+        apply_codex_entry_create(conn, "default-project", "nex", None, &payload, NOW, 0)
+            .unwrap()
+            .after_snapshot
+    }
+
+    #[test]
+    fn summary_storage_nex_create_is_unmarked() {
+        let db = crate::test_support::current_schema_memory().unwrap();
+        db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let created = create(&tx, "概要");
+            assert_eq!(created["summary"], summary_doc_from_plain("概要"));
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn applies_patch_to_empty_document(kind: &str) {
+        let db = crate::test_support::current_schema_memory().unwrap();
+        db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            create(&tx, "");
+            tx.execute(
+                "UPDATE codex_entries SET summary = ?1 WHERE id = 'nex-summary'",
+                [EMPTY],
+            )?;
+            let payload = serde_json::from_value(json!({
+                "entryId": "nex-summary", "baseVersion": 1,
+                "summary": {"kind": kind, "value": "概要"},
+            }))?;
+            let patched =
+                apply_codex_entry_patch(&tx, "default-project", "nex", None, &payload, NOW, 0)?;
+            assert_eq!(
+                patched.after_snapshot["summary"],
+                summary_doc_from_plain("概要")
+            );
+            super::super::codex_snapshots::restore_codex_entry_patch(
+                &tx,
+                "default-project",
+                "nex-summary",
+                &patched.before_snapshot,
+                2,
+                NOW,
+            )?;
+            let restored = collect_codex_entry_snapshot(&tx, "nex-summary")?;
+            assert_eq!(restored["summary"], EMPTY);
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn summary_storage_nex_set_accepts_empty_document() {
+        applies_patch_to_empty_document("set");
+    }
+
+    #[test]
+    fn summary_storage_nex_fill_if_empty_accepts_empty_document() {
+        applies_patch_to_empty_document("fill-if-empty");
+    }
 }
 
 /// Test-only bridge for exercising the production Codex writer from a

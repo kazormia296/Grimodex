@@ -91,6 +91,37 @@ fn assert_table_fields(db: &Database, table: &str, pragma: &str, fields: &[&str]
 }
 
 #[test]
+fn summary_storage_trash_restore_keeps_ai_document_bytes() {
+    use crate::agent_writes::agent_codex_create_impl;
+
+    let db = test_db();
+    let payload = serde_json::from_value(json!({
+        "requestId": "create-for-trash", "entryId": "source-codex", "projectId": PROJECT,
+        "sessionId": "sess", "typeSlug": "lore", "name": "Test", "summary": "短文",
+        "model": "model-test", "authorshipSpans": [],
+    }))
+    .unwrap();
+    agent_codex_create_impl(&db, payload).unwrap();
+    let read = |id: &str| {
+        select_rows(&db, "SELECT summary FROM codex_entries WHERE id = ?1", id)[0]["summary"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let original = read("source-codex");
+    let mut fields = codex_payload();
+    fields["summary"] = json!(original);
+    let restored = restore_codex(&db, "trash-summary", fields);
+    let summary = read(&restored.new_id);
+    assert_eq!(summary.as_bytes(), original.as_bytes());
+    let doc: Value = serde_json::from_str(&summary).expect("restored AI summary document");
+    assert_eq!(
+        doc["content"][0]["content"][0]["marks"][0]["attrs"]["source"],
+        "ai"
+    );
+}
+
+#[test]
 fn restores_every_phase_and_override_column() {
     let db = test_db();
     assert_table_fields(

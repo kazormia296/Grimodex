@@ -13,6 +13,9 @@ use grimodex_core::chronicle_time::{
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
+use grimodex_core::summary_document::{
+    is_summary_document, normalize_summary_for_storage, summary_plain, AiMarkAttrs, SummaryOrigin,
+};
 use grimodex_core::undo_journal::{
     codex_tag_links, replay_codex_tag_delta_in_tx, with_codex_tag_delta, CodexTagLinks,
 };
@@ -2102,6 +2105,7 @@ struct CodexSpanMerge<'a> {
     lanes: Option<&'a [Option<String>]>,
     update_summary: bool,
     update_content: bool,
+    skip_summary_spans: bool,
     model: Option<&'a str>,
     chat_msg_id: Option<&'a str>,
     trace_id: Option<&'a str>,
@@ -2117,6 +2121,7 @@ fn merge_codex_authorship_spans(
         lanes,
         update_summary,
         update_content,
+        skip_summary_spans,
         model,
         chat_msg_id,
         trace_id,
@@ -2146,9 +2151,12 @@ fn merge_codex_authorship_spans(
     let now = chrono::Utc::now().to_rfc3339();
     for (i, span) in spans.iter().enumerate() {
         let span_lane = lanes.and_then(|l| l.get(i)).and_then(|x| x.as_deref());
-        let span_id = uuid::Uuid::new_v4().to_string();
         let resolved_model =
             lane_model(span_lane, span.model.as_deref()).or_else(|| model.map(str::to_string));
+        if skip_summary_spans && resolved_model.as_deref() == Some(LANE_SUMMARY_MODEL) {
+            continue;
+        }
+        let span_id = uuid::Uuid::new_v4().to_string();
         conn.execute(
             "INSERT INTO authorship_spans
              (id, codex_entry_id, from_pos, to_pos, source, model, chat_msg_id, trace_id, timestamp)
@@ -2225,6 +2233,21 @@ fn replace_codex_tags_in_tx(
     Ok(before)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CodexSummaryOrigin {
+    Unmarked,
+    Ai,
+}
+
+impl CodexSummaryOrigin {
+    fn with_attrs(self, attrs: AiMarkAttrs<'_>) -> SummaryOrigin<'_> {
+        match self {
+            Self::Unmarked => SummaryOrigin::Unmarked,
+            Self::Ai => SummaryOrigin::Ai(attrs),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CodexEntryCreateTxInput<'a> {
     pub project_id: &'a str,
@@ -2236,6 +2259,7 @@ pub(crate) struct CodexEntryCreateTxInput<'a> {
     pub type_slug: &'a str,
     pub name: &'a str,
     pub summary: &'a str,
+    pub summary_origin: CodexSummaryOrigin,
     pub content: &'a str,
     pub aliases: Option<&'a str>,
     pub excluded_aliases: Option<&'a str>,
@@ -2325,6 +2349,13 @@ pub(crate) fn apply_codex_entry_create_in_tx(
 ) -> anyhow::Result<CodexEntryCreateTxResult> {
     let parent_id = normalize_codex_parent_id(input.parent_id);
     validate_codex_parent_in_project(conn, input.project_id, input.entry_id, parent_id, None)?;
+    let origin = input.summary_origin.with_attrs(AiMarkAttrs {
+        model: input.model,
+        timestamp: input.now,
+        chat_message_id: input.chat_message_id,
+        trace_id: input.trace_id,
+    });
+    let summary = normalize_summary_for_storage(input.summary, &origin, None);
     conn.execute(
         "INSERT INTO codex_entries
          (id, project_id, type, name, aliases, excluded_aliases, readings,
@@ -2340,7 +2371,7 @@ pub(crate) fn apply_codex_entry_create_in_tx(
             input.excluded_aliases,
             input.readings,
             input.tags_cache,
-            input.summary,
+            summary,
             input.content,
             parent_id,
             input.source_chat_message_id,
@@ -2356,6 +2387,7 @@ pub(crate) fn apply_codex_entry_create_in_tx(
             lanes: None,
             update_summary: true,
             update_content: true,
+            skip_summary_spans: false,
             model: input.model,
             chat_msg_id: input.chat_message_id.or(input.source_chat_message_id),
             trace_id: input.trace_id,
@@ -2457,6 +2489,7 @@ pub(crate) struct CodexEntryPatchTxInput<'a> {
     pub type_slug: Option<&'a str>,
     pub name: Option<&'a str>,
     pub summary: Option<&'a str>,
+    pub summary_origin: CodexSummaryOrigin,
     /// When true, summary is applied only if the current summary is empty.
     pub summary_fill_if_empty: bool,
     pub content: Option<&'a str>,
@@ -2571,7 +2604,10 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
 
     let effective_summary = match input.summary {
         Some(value) if input.summary_fill_if_empty => {
-            if current_summary.as_deref().unwrap_or("").trim().is_empty() {
+            if summary_plain(current_summary.as_deref().unwrap_or(""))
+                .trim()
+                .is_empty()
+            {
                 Some(value)
             } else {
                 None
@@ -2597,9 +2633,22 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
         params.push(Box::new(name.to_string()));
         param_idx += 1;
     }
-    if let Some(summary) = effective_summary {
+    let stored_summary = effective_summary
+        .map(|summary| {
+            let origin = input.summary_origin.with_attrs(AiMarkAttrs {
+                model: input.model,
+                timestamp: input.now,
+                chat_message_id: input.chat_message_id,
+                trace_id: input.trace_id,
+            });
+            normalize_summary_for_storage(summary, &origin, current_summary.as_deref())
+        })
+        // The short circuit may return unchanged legacy plain text.
+        .filter(|summary| summary.is_empty() || is_summary_document(summary));
+    let writes_summary = stored_summary.is_some();
+    if let Some(summary) = stored_summary {
         sets.push(format!("summary = ?{param_idx}"));
-        params.push(Box::new(summary.to_string()));
+        params.push(Box::new(summary));
         param_idx += 1;
     }
     if let Some(content) = input.content {
@@ -2677,15 +2726,16 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
 
     let result_version = input.base_version + 1;
 
-    if let Some(spans) = input.authorship_spans {
+    if writes_summary || input.authorship_spans.is_some() {
         merge_codex_authorship_spans(
             conn,
             input.entry_id,
             CodexSpanMerge {
-                spans,
+                spans: input.authorship_spans.unwrap_or_default(),
                 lanes: input.authorship_span_lanes,
-                update_summary: effective_summary.is_some(),
-                update_content: input.content.is_some(),
+                update_summary: writes_summary,
+                update_content: input.content.is_some() && input.authorship_spans.is_some(),
+                skip_summary_spans: true,
                 model: input.model,
                 chat_msg_id: input.chat_message_id,
                 trace_id: input.trace_id,
@@ -3795,7 +3845,7 @@ pub fn agent_codex_create_impl(
     payload: AgentCodexCreatePayload,
 ) -> anyhow::Result<Value> {
     require_agent_request_id(payload.request_id.as_deref())?;
-    agent_codex_create_internal(db, payload, None, None, false)
+    agent_codex_create_internal(db, payload, None, None, false, CodexSummaryOrigin::Ai)
 }
 
 pub fn agent_codex_create_with_tags_impl(
@@ -3804,7 +3854,7 @@ pub fn agent_codex_create_with_tags_impl(
     tags: Option<&[String]>,
 ) -> anyhow::Result<Value> {
     require_agent_request_id(payload.request_id.as_deref())?;
-    agent_codex_create_internal(db, payload, tags, None, false)
+    agent_codex_create_internal(db, payload, tags, None, false, CodexSummaryOrigin::Ai)
 }
 
 pub fn renderer_codex_create_impl(
@@ -3813,7 +3863,14 @@ pub fn renderer_codex_create_impl(
     context: RendererCanonicalWriteContext,
 ) -> anyhow::Result<Value> {
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
-    agent_codex_create_internal(db, payload, None, Some(context), false)
+    agent_codex_create_internal(
+        db,
+        payload,
+        None,
+        Some(context),
+        false,
+        CodexSummaryOrigin::Ai,
+    )
 }
 
 /// `codex_create` only. The AI tool command shares `renderer_codex_create_impl`
@@ -3834,7 +3891,14 @@ pub fn renderer_codex_create_wire_impl(
 ) -> anyhow::Result<Value> {
     let payload = wire.payload;
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
-    agent_codex_create_internal(db, payload, None, Some(context), wire.require_scan_staging)
+    agent_codex_create_internal(
+        db,
+        payload,
+        None,
+        Some(context),
+        wire.require_scan_staging,
+        CodexSummaryOrigin::Unmarked,
+    )
 }
 
 fn agent_codex_create_internal(
@@ -3843,6 +3907,7 @@ fn agent_codex_create_internal(
     tags: Option<&[String]>,
     renderer_context: Option<RendererCanonicalWriteContext>,
     require_scan_staging: bool,
+    summary_origin: CodexSummaryOrigin,
 ) -> anyhow::Result<Value> {
     let request_hash = match renderer_context.as_ref() {
         Some(context) => {
@@ -3984,6 +4049,7 @@ fn agent_codex_create_internal(
                     type_slug: &payload.type_slug,
                     name: &payload.name,
                     summary: &summary,
+                    summary_origin,
                     content: &content,
                     aliases: aliases.as_deref(),
                     excluded_aliases: excluded_aliases.as_deref(),
@@ -4092,7 +4158,7 @@ pub fn agent_codex_update_impl(
     db: &Database,
     payload: AgentCodexUpdatePayload,
 ) -> anyhow::Result<Value> {
-    agent_codex_update_internal(db, payload, None, None, None, false)
+    agent_codex_update_internal(db, payload, None, None, None, false, CodexSummaryOrigin::Ai)
 }
 
 pub fn agent_codex_update_with_request_impl(
@@ -4101,7 +4167,15 @@ pub fn agent_codex_update_with_request_impl(
     request_id: Option<&str>,
     tags: Option<&[String]>,
 ) -> anyhow::Result<Value> {
-    agent_codex_update_internal(db, payload, request_id, tags, None, false)
+    agent_codex_update_internal(
+        db,
+        payload,
+        request_id,
+        tags,
+        None,
+        false,
+        CodexSummaryOrigin::Ai,
+    )
 }
 
 pub fn renderer_codex_update_impl(
@@ -4110,7 +4184,15 @@ pub fn renderer_codex_update_impl(
     context: RendererCanonicalWriteContext,
 ) -> anyhow::Result<Value> {
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
-    agent_codex_update_internal(db, payload, None, None, Some(context), false)
+    agent_codex_update_internal(
+        db,
+        payload,
+        None,
+        None,
+        Some(context),
+        false,
+        CodexSummaryOrigin::Ai,
+    )
 }
 
 /// `codex_update` only; see `RendererCodexCreateWire`.
@@ -4137,6 +4219,7 @@ pub fn renderer_codex_update_wire_impl(
         None,
         Some(context),
         wire.require_scan_staging,
+        CodexSummaryOrigin::Unmarked,
     )
 }
 
@@ -4147,6 +4230,7 @@ fn agent_codex_update_internal(
     tags: Option<&[String]>,
     renderer_context: Option<RendererCanonicalWriteContext>,
     require_scan_staging: bool,
+    summary_origin: CodexSummaryOrigin,
 ) -> anyhow::Result<Value> {
     let request_id = renderer_context
         .as_ref()
@@ -4259,6 +4343,7 @@ fn agent_codex_update_internal(
                     type_slug: payload.type_slug.as_deref(),
                     name: payload.name.as_deref(),
                     summary: payload.summary.as_deref(),
+                    summary_origin,
                     summary_fill_if_empty: false,
                     content: payload.content.as_deref(),
                     aliases: payload.aliases.as_deref(),
@@ -11684,6 +11769,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::Database;
 
+    mod summary_storage_tests;
+
     /// Same contract snapshots the grimodex-core (MCP path) tests assert —
     /// this is the in-app mirror side of the parity gate.
     const CODEX_FIXTURE: &str = include_str!(concat!(
@@ -11964,15 +12051,15 @@ pub(crate) mod tests {
         })
         .expect("remove generated Codex authority rows");
 
-        let version: i64 = db
+        let (version, before_summary): (i64, String) = db
             .with_conn(|conn| {
                 Ok(conn.query_row(
-                    "SELECT version FROM codex_entries WHERE id = 'legacy-update-entry'",
+                    "SELECT version, summary FROM codex_entries WHERE id = 'legacy-update-entry'",
                     [],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )?)
             })
-            .expect("read legacy Codex version");
+            .expect("read legacy Codex version and summary");
 
         let content_error = renderer_codex_update_impl(
             &db,
@@ -12052,7 +12139,7 @@ pub(crate) mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             assert_eq!(state.0, r#"{"name":"Legacy name"}"#);
-            assert_eq!(state.1, "Legacy name summary");
+            assert_eq!(state.1, before_summary);
             assert_eq!(state.2, version);
             Ok(())
         })
@@ -12476,7 +12563,11 @@ pub(crate) mod tests {
                 rusqlite::params![project_id, entry_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            assert_eq!(state, (Some("AI summary".to_string()), "ai".to_string()));
+            assert_eq!(
+                summary_plain(state.0.as_deref().expect("stored summary")),
+                "AI summary"
+            );
+            assert_eq!(state.1, "ai");
             Ok(())
         })
         .expect("inspect filled legacy summary");
@@ -15137,8 +15228,6 @@ pub(crate) mod tests {
 
         let unchanged = codex_spans(&db, entry);
         let unknown = json!([
-            {"phase":null,"detail":null,"from":0,"to":3,"source":"unknown",
-                "model":"__lane_summary__","chat":null,"trace":null},
             {"phase":null,"detail":null,"from":0,"to":4,"source":"unknown",
                 "model":"__lane_content__","chat":null,"trace":null}
         ]);
@@ -15157,10 +15246,9 @@ pub(crate) mod tests {
             span.source = "ai".to_string();
             agent_codex_update_impl(&db, update).unwrap();
             let replaced = codex_spans(&db, entry);
-            assert_eq!(replaced.as_array().unwrap().len(), 2);
-            assert_eq!(replaced[0], unknown[0]);
-            assert_eq!(replaced[1]["source"], "ai");
-            assert_eq!(replaced[1]["model"], "__lane_content__");
+            assert_eq!(replaced.as_array().unwrap().len(), 1);
+            assert_eq!(replaced[0]["source"], "ai");
+            assert_eq!(replaced[0]["model"], "__lane_content__");
         }
     }
 

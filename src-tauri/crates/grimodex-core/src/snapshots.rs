@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::pm_text::{pm_doc_text_len, utf16_text_len};
+use crate::summary_document::{is_summary_document, summary_plain};
 use crate::writes::{LANE_CONTENT_MODEL, LANE_SUMMARY_MODEL};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,8 +143,11 @@ pub(crate) fn restore_unknown_codex_authorship_spans(
     summary: Option<&str>,
     content: Option<&str>,
 ) -> anyhow::Result<()> {
+    let summary_len = summary
+        .filter(|value| !is_summary_document(value))
+        .map_or(0, |value| utf16_text_len(&summary_plain(value)));
     let spans = [
-        (LANE_SUMMARY_MODEL, summary.map_or(0, utf16_text_len)),
+        (LANE_SUMMARY_MODEL, summary_len),
         (LANE_CONTENT_MODEL, content.map_or(0, pm_doc_text_len)),
     ]
     .into_iter()

@@ -153,28 +153,20 @@ fn assert_feed(
 
 #[test]
 fn codex_change_feed_after_digest_matches_current_document_summary() {
-    use grimodex_core::summary_document::summary_doc_from_plain;
-
     let db = test_db();
     let summary = "テストの概要";
     let created = create_with_summary(&db, "Initial", Some(summary), None);
-    assert_eq!(entry(&db)["summary"], summary);
-
-    let document = summary_doc_from_plain(summary);
-    db.with_conn(|conn| {
-        assert_eq!(
-            conn.execute(
-                "UPDATE codex_entries SET summary = ?1 WHERE id = ?2 AND project_id = ?3",
-                rusqlite::params![document, ENTRY, PROJECT],
-            )?,
-            1,
-        );
-        Ok(())
-    })
-    .unwrap();
     let current = entry(&db);
-    assert_eq!(current["summary"], document);
+    assert_eq!(
+        grimodex_core::summary_document::summary_plain(current["summary"].as_str().unwrap()),
+        summary
+    );
     assert_feed(&db, &created, "create", None, Some(&current));
+
+    let mut alternate = current.clone();
+    alternate["summary"] = json!(summary);
+    assert_ne!(alternate["summary"], current["summary"]);
+    assert_feed(&db, &created, "create", None, Some(&alternate));
 }
 
 #[test]
