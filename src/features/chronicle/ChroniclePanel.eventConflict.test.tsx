@@ -26,11 +26,19 @@ vi.mock("./ChronicleViewport", () => ({
   ChronicleViewport: ({
     eventsById,
   }: {
-    eventsById: Map<string, EventRow>;
+    eventsById: Map<string, Pick<EventRow, "title" | "kind">>;
   }) => (
-    <output data-testid="listed-title">
-      {eventsById.get("event-1")?.title}
-    </output>
+    <>
+      <output data-testid="listed-title">
+        {eventsById.get("event-1")?.title}
+      </output>
+      <output data-testid="listed-kind">
+        {eventsById.get("event-1")?.kind}
+      </output>
+      <output data-testid="other-title">
+        {eventsById.get("event-2")?.title}
+      </output>
+    </>
   ),
 }));
 
@@ -64,7 +72,7 @@ async function open() {
     version: 1,
     title: "最初の題",
     detail: doc("最初の本文"),
-    kind: "generic",
+    kind: "generic" as EventRow["kind"],
     ordinal: "a0",
     precision: "exact",
     startGranularity: "none",
@@ -73,7 +81,24 @@ async function open() {
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
   };
+  const other = { ...row, id: "event-2", ordinal: "a1", title: "別の題" };
   const columns = Object.entries(getTableColumns(events));
+  const readRows = () =>
+    [row, other].map((event) =>
+      Object.fromEntries(
+        columns.map(([key, c]) => [c.name, Reflect.get(event, key) ?? null]),
+      ),
+    );
+  const list = vi.fn(async () => readRows());
+  const holdList = () => {
+    const snapshot = readRows();
+    let release!: (rows: typeof snapshot) => void;
+    const gate = new Promise<typeof snapshot>((resolve) => {
+      release = resolve;
+    });
+    list.mockImplementationOnce(() => gate);
+    return () => act(async () => release(snapshot));
+  };
   const update = vi.fn(
     async (payload: {
       baseVersion: number;
@@ -110,16 +135,7 @@ async function open() {
       args?: { sql?: string; payload?: Parameters<typeof update>[0] },
     ) => {
       if (command === "db_execute") {
-        const rows = args?.sql?.includes('from "events"')
-          ? [
-              Object.fromEntries(
-                columns.map(([key, c]) => [
-                  c.name,
-                  Reflect.get(row, key) ?? null,
-                ]),
-              ),
-            ]
-          : [];
+        const rows = args?.sql?.includes('from "events"') ? await list() : [];
         return { ok: true, value: { rows } };
       }
       if (command === "event_get_version")
@@ -143,7 +159,7 @@ async function open() {
   act(() => useChronicleStore.getState().setSelectedEventId(row.id));
   const title = await screen.findByDisplayValue<HTMLInputElement>(row.title);
   vi.useFakeTimers();
-  return { row, update, title, unmount: view.unmount };
+  return { row, other, list, holdList, update, title, unmount: view.unmount };
 }
 
 const mismatch = (id: string, base: number, actual: number) =>
@@ -168,6 +184,9 @@ function holdUpdate(
 
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 const conflict = () => screen.queryByTestId("external-edit-conflict");
+const refresh = () =>
+  act(async () => useChronicleStore.getState().bumpRevision());
+const listedTitle = () => screen.getByTestId("listed-title");
 
 async function editAgainstRefreshedTitle() {
   const panel = await open();
@@ -336,6 +355,142 @@ describe("出来事の詳細欄の外部編集の衝突", () => {
       expect(row.title).toBe(`${DRAFT}の続き`);
     },
   );
+
+  it.each(["成功前", "成功後"])(
+    "題の再読込競合: %sに旧版を受けても題を戻さず続きは一度だけ保存する",
+    async (order) => {
+      const { row, other, list, holdList, update, title } = await open();
+      const releaseSave = holdUpdate(update);
+      fireEvent.change(title, { target: { value: "B" } });
+      await advance(500);
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(listedTitle()).toHaveTextContent(/^B$/);
+
+      other.title = "一覧応答で届いた別の題";
+      const releaseRead = holdList();
+      await refresh();
+      expect(list).toHaveBeenCalledTimes(2);
+      if (order === "成功後") {
+        // 保存の通知が起こす現世代にも、保存前に採った一覧を返す。
+        const releaseCurrentRead = holdList();
+        await releaseSave();
+        expect(row).toMatchObject({ title: "B", version: 2 });
+        expect(list).toHaveBeenCalledTimes(3);
+        await releaseRead();
+        expect(screen.getByTestId("other-title")).not.toHaveTextContent(
+          other.title,
+        );
+        await releaseCurrentRead();
+      } else {
+        await releaseRead();
+      }
+      expect(screen.getByTestId("other-title")).toHaveTextContent(other.title);
+      expect(listedTitle()).toHaveTextContent(/^B$/);
+      expect(title).toHaveValue("B");
+
+      const releaseNextSave = holdUpdate(update);
+      fireEvent.change(title, { target: { value: "C" } });
+      if (order === "成功前") await releaseSave();
+      await advance(500);
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(update).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ baseVersion: 2, title: "C" }),
+      );
+      // B の保存版は C にとっては既知の旧版。
+      await refresh();
+      expect(listedTitle()).toHaveTextContent(/^C$/);
+      expect(title).toHaveValue("C");
+      await releaseNextSave();
+      expect(row).toMatchObject({ title: "C", version: 3 });
+      expect(conflict()).not.toBeInTheDocument();
+    },
+  );
+
+  it("題の再読込競合: 成功後に外で旧題に変更された新しい版はそのまま通す", async () => {
+    const { row, holdList, update, title } = await open();
+    const originalTitle = row.title;
+    const releaseSave = holdUpdate(update);
+    fireEvent.change(title, { target: { value: "B" } });
+    await advance(500);
+    const releaseRead = holdList();
+    await releaseSave();
+    expect(row).toMatchObject({ title: "B", version: 2 });
+    fireEvent.change(title, { target: { value: "C" } });
+    row.title = originalTitle;
+    row.version = 3;
+    row.kind = "birth";
+    await refresh();
+    await releaseRead();
+    expect(listedTitle()).toHaveTextContent(originalTitle);
+    expect(screen.getByTestId("listed-kind")).toHaveTextContent(row.kind);
+    expect(title).toHaveValue("C");
+    await advance(500);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(conflict()).toBeInTheDocument();
+  });
+
+  it("題の再読込競合: 保存が失敗したら保護を解いて一覧の題を巻き戻す", async () => {
+    const { row, holdList, update, title } = await open();
+    const releaseSave = holdUpdate(update, "Disk full");
+    fireEvent.change(title, { target: { value: "B" } });
+    await advance(500);
+    const releaseRead = holdList();
+    await refresh();
+    await releaseRead();
+    expect(listedTitle()).toHaveTextContent(/^B$/);
+    await releaseSave();
+    expect(listedTitle()).toHaveTextContent(row.title);
+    await refresh();
+    expect(listedTitle()).toHaveTextContent(row.title);
+    expect(title).toHaveValue("B");
+    expect(conflict()).not.toBeInTheDocument();
+  });
+
+  it("題の再読込競合: 拒否より先に届いた別の版を同じ題でも巻き戻さない", async () => {
+    const { row, update, title } = await open();
+    const releaseSave = holdUpdate(update);
+    fireEvent.change(title, { target: { value: "B" } });
+    await advance(500);
+    row.title = "B";
+    row.version = 2;
+    await refresh();
+    expect(listedTitle()).toHaveTextContent(/^B$/);
+    await releaseSave();
+    expect(listedTitle()).toHaveTextContent(/^B$/);
+    expect(conflict()).toBeInTheDocument();
+  });
+
+  it("題の再読込競合: 開き直した作業場の同じ ID を古い読みや拒否で戻さない", async () => {
+    const { row, other, holdList, update, title } = await open();
+    const releaseOldSave = holdUpdate(update, "Disk full");
+    fireEvent.change(title, { target: { value: "B" } });
+    await advance(500);
+    const releaseOldRead = holdList();
+    await refresh();
+    other.title = "開き直し後の別の題";
+    await act(async () => {
+      setCurrentWorkspaceIdentity({ path: WORKSPACE, openRevision: 2 });
+      useWorkspaceStore.setState({ workspaceOpenRevision: 2 });
+    });
+    await releaseOldRead();
+    expect(listedTitle()).toHaveTextContent(row.title);
+    expect(screen.getByTestId("other-title")).toHaveTextContent(other.title);
+
+    act(() => useChronicleStore.getState().setSelectedEventId(row.id));
+    const newTitle = screen.getByDisplayValue<HTMLInputElement>(row.title);
+    const releaseNewSave = holdUpdate(update);
+    fireEvent.change(newTitle, { target: { value: "B" } });
+    await advance(500);
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(listedTitle()).toHaveTextContent(/^B$/);
+    await releaseOldSave();
+    expect(listedTitle()).toHaveTextContent(/^B$/);
+    expect(newTitle).toHaveValue("B");
+    await releaseNewSave();
+    expect(row).toMatchObject({ title: "B", version: 2 });
+    expect(conflict()).not.toBeInTheDocument();
+  });
 
   it.each(["開始時", "拒否時"])(
     "取り消し・やり直しが%sに返事待ちなら帯を出さない",

@@ -135,6 +135,14 @@ const ChronicleReapproveAllDialog = lazy(() =>
 );
 
 type EventAggregateWriteResult = { version: number };
+type TitleVersion = Pick<EventRow, "title" | "version">;
+type OptimisticEventTitle = {
+  title: string;
+  base: TitleVersion;
+  lastRead: TitleVersion;
+  savedVersion?: number;
+};
+
 type ChronicleAbsoluteDateFields = Pick<
   Extract<ChronicleBulkOperation, { kind: "eventSetDate" }>,
   | "startTime"
@@ -304,11 +312,22 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   const eventVersionsRef = useRef(new Map<string, number>());
   const eventWriteChainsRef = useRef(new Map<string, Promise<unknown>>());
   const bulkDateWriteChainsRef = useRef(new Map<string, Promise<void>>());
+  const titleWritesRef = useRef(new Map<string, OptimisticEventTitle>());
+  const titleProjectionMountedRef = useRef(false);
 
   if (eventVersionScopeRef.current !== scopeKey) {
     eventVersionScopeRef.current = scopeKey;
     eventVersionsRef.current.clear();
+    titleWritesRef.current = new Map();
   }
+  const titleWrites = titleWritesRef.current;
+  useLayoutEffect(() => {
+    titleProjectionMountedRef.current = true;
+    return () => {
+      titleProjectionMountedRef.current = false;
+      titleWritesRef.current.clear();
+    };
+  }, []);
 
   /**
    * EventRow と participants は同じ Event aggregate version を共有する。
@@ -515,6 +534,30 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [t],
   );
 
+  const latestEventsRef = useRef<EventRow[]>([]);
+  const reconcileEventTitles = useCallback((rows: EventRow[]) => {
+    const writes = titleWritesRef.current;
+    const retired = new Set(writes.keys());
+    const projectTitle = (row: EventRow) => {
+      const write = writes.get(row.id);
+      if (!write) return row;
+      const { savedVersion } = write;
+      if (savedVersion !== undefined && row.version >= savedVersion) return row;
+      const knownOld = [write.base, write.lastRead].some(
+        (old) => row.version === old.version && row.title === old.title,
+      );
+      if (!knownOld) return row;
+      retired.delete(row.id);
+      write.lastRead = row;
+      return { ...row, title: write.title };
+    };
+    const next = writes.size ? rows.map(projectTitle) : rows;
+    for (const id of retired) writes.delete(id);
+    // 保存の完了と同じ描画にまとまっても、巻き戻しは新しい一覧に適用する。
+    latestEventsRef.current = next;
+    return next;
+  }, []);
+
   const {
     events,
     setEvents,
@@ -534,6 +577,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     revisionCounter,
     onScopeChanged: resetProjectTransientState,
     onScopeLoaded: handleProjectLoaded,
+    reconcileEvents: reconcileEventTitles,
     onEventsLoaded: handleProjectEventsLoaded,
   });
   const chronicleSnapshotOwned =
@@ -551,7 +595,6 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     `${revisionCounter}:${reloadKey}:${approvalsRevision}`,
   );
 
-  const latestEventsRef = useRef<EventRow[]>(events);
   latestEventsRef.current = events;
   for (const event of events) {
     if (!chronicleSnapshotOwned || event.projectId !== projectId) continue;
@@ -586,11 +629,34 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       const inspectorAtStart = inspectorOwnerRef.current;
       const replayingAtStart = useGlobalHistoryStore.getState().isReplaying;
       let attemptedBase: number | undefined;
-      mutateEvents((current) =>
-        current.map((event) =>
-          event.id === id ? { ...event, ...patch } : event,
-        ),
-      );
+      const { title, ...otherPatch } = patch;
+      const ownsTitleScope = () =>
+        titleProjectionMountedRef.current &&
+        titleWritesRef.current === titleWrites &&
+        (!workspaceAtStart || isCurrentWorkspaceIdentity(workspaceAtStart));
+      let titleWrite: OptimisticEventTitle | undefined;
+      if (title !== undefined && ownsTitleScope()) {
+        const previous = titleWrites.get(id);
+        const lastRead = previous?.lastRead ?? before;
+        // 続けて保存しても、楽観表示の題と読みの版を証拠として組み合わせない。
+        const base =
+          previous?.savedVersion === undefined
+            ? (previous?.base ?? lastRead)
+            : { title: previous.title, version: previous.savedVersion };
+        titleWrite = { title, base, lastRead };
+        titleWrites.set(id, titleWrite);
+      }
+      const ownsTitleWrite = () =>
+        titleWrite !== undefined &&
+        ownsTitleScope() &&
+        titleWrites.get(id) === titleWrite;
+      if (title === undefined || titleWrite) {
+        mutateEvents((current) =>
+          current.map((event) =>
+            event.id === id ? { ...event, ...patch } : event,
+          ),
+        );
+      }
       try {
         const result = await patchChronicleItem(
           { kind: "event", id },
@@ -604,7 +670,8 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             },
           },
         );
-        if (result) {
+        if (result && (title === undefined || ownsTitleWrite())) {
+          if (titleWrite) titleWrite.savedVersion = result.version;
           mutateEvents((current) =>
             current.map((event) =>
               event.id === id
@@ -615,16 +682,24 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
                 : event,
             ),
           );
-        }
+        } else if (ownsTitleWrite()) titleWrites.delete(id);
         return result;
       } catch (error) {
-        mutateEvents((current) =>
-          current.map((event) =>
-            event.id === id
-              ? rollbackOptimisticEventPatch(event, before, patch)
-              : event,
-          ),
-        );
+        const ownsTitle = ownsTitleWrite();
+        if (ownsTitle) titleWrites.delete(id);
+        const rollback = title === undefined || ownsTitle ? patch : otherPatch;
+        if (
+          (title === undefined || ownsTitleScope()) &&
+          Object.keys(rollback).length
+        ) {
+          mutateEvents((current) =>
+            current.map((event) =>
+              event.id === id
+                ? rollbackOptimisticEventPatch(event, before, rollback)
+                : event,
+            ),
+          );
+        }
         if (
           options?.propagateFailure &&
           attemptedBase !== undefined &&
@@ -660,7 +735,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         }
       }
     },
-    [chronicleCommandPorts, mutateEvents, t],
+    [chronicleCommandPorts, mutateEvents, t, titleWrites],
   );
 
   // 表示オプション（ローカル・非永続）。
