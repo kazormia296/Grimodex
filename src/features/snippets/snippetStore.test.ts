@@ -1,6 +1,7 @@
 import { captureSnippetDeletion } from "@/features/trash-bin/captureHooks";
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { useSnippetStore, setSnippetEditConflictHandler } from "./snippetStore";
+import i18next from "i18next";
+import { useSnippetStore } from "./snippetStore";
 import { SnippetVersionConflictError } from "./occ";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 
@@ -108,7 +109,6 @@ const fakeWriteSnippet = (
 describe("snippetStore", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    setSnippetEditConflictHandler(() => {}); // reset to no-op between tests
     useGlobalHistoryStore.getState().clear();
     useSnippetStore.setState({
       entries: [],
@@ -424,22 +424,24 @@ describe("snippetStore", () => {
       expect(useSnippetStore.getState().entries[0].version).toBe(6);
     });
 
-    it("OCC 衝突時は store を上書きせず conflict handler を id 付きで呼ぶ", async () => {
+    it("通知の重複: 帯のない OCC 衝突は store を上書きせず版違いを通知する", async () => {
       const original = fakeSnippet({
         id: "snippet-1",
         content: "old",
         version: 2,
       });
       useSnippetStore.setState({ entries: [original] });
-      mockUpdateSnippet.mockRejectedValueOnce(
-        new SnippetVersionConflictError("snippet-1"),
+      const cause = new SnippetVersionConflictError("snippet-1");
+      mockUpdateSnippet.mockRejectedValueOnce(cause);
+
+      const outcome = await useSnippetStore
+        .getState()
+        .update("snippet-1", { content: "new" });
+
+      expect(outcome).toEqual({ persisted: false, cause });
+      expect(toastError).toHaveBeenCalledExactlyOnceWith(
+        i18next.t("snippets.store.editConflict"),
       );
-      const handler = vi.fn();
-      setSnippetEditConflictHandler(handler);
-
-      await useSnippetStore.getState().update("snippet-1", { content: "new" });
-
-      expect(handler).toHaveBeenCalledWith("snippet-1");
       expect(useSnippetStore.getState().entries[0].content).toBe("old"); // 非破壊
       // 保存されていないので undo 履歴にも残さない
       expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
@@ -629,7 +631,9 @@ describe("snippetStore", () => {
         .update("snippet-1", { title: "x" });
       expect(outcome).toEqual({ persisted: false });
       expect(outcome).not.toHaveProperty("cause");
-      expect(toastError).toHaveBeenCalledTimes(1);
+      expect(toastError).toHaveBeenCalledExactlyOnceWith(
+        i18next.t("snippets.store.updateMissing"),
+      );
     });
 
     it("editor が渡した loadedVersion を store 内の行より優先する", async () => {

@@ -371,6 +371,7 @@ export function SnippetPanel() {
         baseVersion: number;
         timelapseDocument?: TimelapseDocumentRef;
         preexistingDraft?: QuiescenceProviderFlushOptions["preexistingDraft"];
+        banner?: (cause: unknown) => boolean;
       },
     ) => update(id, data, options),
     [update],

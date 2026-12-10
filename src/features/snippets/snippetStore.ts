@@ -40,23 +40,6 @@ import {
   LICENSE_WRITE_RESTRICTED_ERROR,
 } from "@/features/license/gate";
 
-/**
- * 別窓 / 別プロセスが同じ snippet を先に更新していて OCC 衝突した時のハンドラ。
- * 既定はトースト通知のみ。編集面が setSnippetEditConflictHandler で
- * 「最新を読み込む」導線に差し替える (codexStore の同名フックと対称)。
- * 本文を黙って上書きしないための非破壊フックなので、ここでは store も
- * timelapse も触らない。
- */
-let snippetEditConflictHandler: (snippetId: string) => void = () => {
-  toast.error(i18next.t("snippets.store.editConflict"));
-};
-
-export function setSnippetEditConflictHandler(
-  handler: (snippetId: string) => void,
-): void {
-  snippetEditConflictHandler = handler;
-}
-
 export type SnippetSourceFilter =
   | "all"
   | "from-chat"
@@ -124,6 +107,8 @@ interface SnippetState {
       baseVersion?: number;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: QuiescenceProviderFlushOptions["preexistingDraft"];
+      /** この版違いを帯で扱った時だけ true。 */
+      banner?: (error: SnippetVersionConflictError) => boolean;
       /** editor の autosave が開いた capture hold。api が引き取る（EAR-12）。 */
       ownSaveCapture?: TimelapseOwnSaveCapture;
     },
@@ -385,7 +370,9 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
     } catch (e) {
       if (e instanceof SnippetVersionConflictError) {
         // 非破壊: store も timelapse も触らず、呼び出し側に再読み込みを促す。
-        snippetEditConflictHandler(id);
+        if (!options?.banner?.(e)) {
+          toast.error(i18next.t("snippets.store.editConflict"));
+        }
         return notPersistedBecause(e);
       }
       if (!notifyIfWorkspaceQuarantined(e)) {

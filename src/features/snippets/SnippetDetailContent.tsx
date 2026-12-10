@@ -123,6 +123,7 @@ interface SnippetDetailContentProps {
       baseVersion: number;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
+      banner?: (cause: unknown) => boolean;
       /** autosave が content の捕捉と同じ区間で開いた hold（EAR-12）。 */
       ownSaveCapture?: TimelapseOwnSaveCapture;
     },
@@ -694,30 +695,13 @@ export function SnippetDetailContent({
             },
           })
         : undefined;
-      let outcome: Awaited<ReturnType<typeof onSave>>;
       const baseVersion = loadedVersionRef.current;
-      try {
-        outcome = await onSave(snippetId, data, {
-          baseVersion,
-          ...(loadedTimelapseAuthorityRef.current?.document
-            ? {
-                timelapseDocument:
-                  loadedTimelapseAuthorityRef.current.document,
-              }
-            : {}),
-          ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
-          ...(capture ? { ownSaveCapture: capture } : {}),
-        });
-      } finally {
-        // api に届いた場合は内側で release 済み（冪等）。届かない経路の owner。
-        capture?.release();
-      }
-      if (!outcome.persisted) {
-        const error = new AlreadyNotifiedSaveError(
-          `snippet detail save not persisted: ${snippetId}`,
-          { cause: saveOutcomeCause(outcome) },
-        );
-        const conflict = centralSaveConflict({ ...documentKey, loadedVersion: baseVersion }, error);
+      const saveError = (cause: unknown) =>
+        new AlreadyNotifiedSaveError(`snippet detail save not persisted: ${snippetId}`, { cause });
+      let versionConflict: AlreadyNotifiedSaveError | undefined;
+      const showVersionConflictBanner = (cause: unknown) => {
+        versionConflict = saveError(cause);
+        const conflict = centralSaveConflict({ ...documentKey, loadedVersion: baseVersion }, versionConflict);
         if (
           conflict &&
           workspaceAtStart &&
@@ -731,9 +715,29 @@ export function SnippetDetailContent({
             sceneId: snippetId,
             ...conflict,
           });
+          return true;
         }
-        throw error;
+        return false;
+      };
+      let outcome: Awaited<ReturnType<typeof onSave>>;
+      try {
+        outcome = await onSave(snippetId, data, {
+          baseVersion,
+          banner: showVersionConflictBanner,
+          ...(loadedTimelapseAuthorityRef.current?.document
+            ? {
+                timelapseDocument:
+                  loadedTimelapseAuthorityRef.current.document,
+              }
+            : {}),
+          ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
+          ...(capture ? { ownSaveCapture: capture } : {}),
+        });
+      } finally {
+        // api に届いた場合は内側で release 済み（冪等）。届かない経路の owner。
+        capture?.release();
       }
+      if (!outcome.persisted) throw versionConflict ?? saveError(saveOutcomeCause(outcome));
       loadedVersionRef.current = outcome.version;
       draftBase.load(data);
       announcePersistedBinding(documentKey, editorInstanceIdRef.current, {

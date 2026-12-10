@@ -374,9 +374,7 @@ describe("SnippetDetailContent — autosave flush on unmount", () => {
       {
         title: "編集後のタイトル",
       },
-      {
-        baseVersion: 0,
-      },
+      { baseVersion: 0, banner: expect.any(Function) },
     );
   });
 
@@ -401,7 +399,7 @@ describe("SnippetDetailContent — autosave flush on unmount", () => {
     expect(onSave).toHaveBeenCalledWith(
       "snippet-1",
       { title: "ライフサイクル中のタイトル" },
-      { baseVersion: 0, preexistingDraft: true },
+      { baseVersion: 0, preexistingDraft: true, banner: expect.any(Function) },
     );
   });
 
@@ -443,8 +441,14 @@ describe("SnippetDetailContent — autosave flush on unmount", () => {
       await flushAllAutoSaves();
     });
 
-    expect(onSave.mock.calls[0]?.[2]).toEqual({ baseVersion: 3 });
-    expect(onSave.mock.calls[1]?.[2]).toEqual({ baseVersion: 4 });
+    expect(onSave.mock.calls[0]?.[2]).toEqual({
+      baseVersion: 3,
+      banner: expect.any(Function),
+    });
+    expect(onSave.mock.calls[1]?.[2]).toEqual({
+      baseVersion: 4,
+      banner: expect.any(Function),
+    });
   });
 
   it("propagates a non-persisted save through explicit quiesce", async () => {
@@ -467,7 +471,10 @@ describe("SnippetDetailContent — autosave flush on unmount", () => {
     await expect(flushAllAutoSaves()).rejects.toThrow(
       "snippet detail save not persisted",
     );
-    expect(onSave.mock.calls[0]?.[2]).toEqual({ baseVersion: 6 });
+    expect(onSave.mock.calls[0]?.[2]).toEqual({
+      baseVersion: 6,
+      banner: expect.any(Function),
+    });
     onSave.mockResolvedValue({ persisted: true, version: 7 });
     await flushAllAutoSaves();
   });
