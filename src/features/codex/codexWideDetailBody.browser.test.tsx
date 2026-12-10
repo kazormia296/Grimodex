@@ -6,7 +6,13 @@
  * 偽物：native の IPC（版の一致だけを見る）と、一覧側の報告 2 つ。
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { userEvent } from "vitest/browser";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
@@ -82,6 +88,7 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import { _resetDocumentSaveCoordinatorForTests } from "@/features/editor/document/documentSaveCoordinator";
 import { _resetRetainedEditorRecoveryDraftsForTests } from "@/features/editor/editorSaveRegistry";
 import { EditorPane } from "@/features/editor/EditorPane";
+import { detailDraftKey } from "@/features/editor/document/documentKey";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useFocusedContentEditorStore } from "@/store/focusedContentEditorStore";
 import { processExternalEventsForTest } from "@/features/concurrency/externalWriteFeed";
@@ -1369,6 +1376,164 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
       }, SAVED);
       await sleep(1500);
       expect(h.saves.every((save) => save.ok)).toBe(true);
+    },
+    T,
+  );
+});
+
+describe("段階の保持の読取り待ち", () => {
+  async function openConflict() {
+    const s = await setup(NARROW, { phase: true });
+    await s.detailReady("phase.");
+    const summary = () =>
+      s.view.getByPlaceholderText(
+        i18n.t("codex.detail.phaseSummaryPlaceholder"),
+      ) as HTMLTextAreaElement;
+    const documentKey = {
+      kind: "codex",
+      id: s.id,
+      phaseId: String(h.phase!.id),
+    } as const;
+    const shared = {
+      documentKey,
+      sceneId: s.id,
+      domain: "codex",
+      opType: "phase.update",
+      entityId: documentKey.phaseId,
+    };
+    const draft = { ...shared, documentKey: detailDraftKey(documentKey) };
+    act(() => useExternalWriteStore.setState({ conflicts: [draft, shared] }));
+    h.phase = {
+      ...h.phase,
+      summaryOverride: "外の要約",
+      contentOverride: doc("外の本文"),
+      version: 1,
+    };
+    const keep = () => s.view.queryByTestId("external-edit-keep");
+    const startKeep = async () => {
+      let release!: () => void;
+      h.holdPhaseReadOnce = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await userEvent.click(keep()!);
+      await waitFor(() => expect(h.holdPhaseReadOnce).toBeNull());
+      expect(keep()).toBeDisabled();
+      return async () => {
+        await act(async () => release());
+        await waitFor(() =>
+          expect(keep()?.hasAttribute("disabled") ?? false).toBe(false),
+        );
+      };
+    };
+    const expectUnresolved = (button: HTMLElement | null) => {
+      expect(keep()).toBe(button);
+      expect(useExternalWriteStore.getState().conflicts).toEqual([
+        draft,
+        shared,
+      ]);
+      expect(h.saves).toEqual([]);
+      expect(h.phase!.version).toBe(1);
+    };
+    return { ...s, summary, keep, startKeep, expectUnresolved, shared };
+  }
+
+  it.each([
+    ["要約を打ち足す", "{End}2", "S12"],
+    ["要約を打って元の値に戻す", "{End}2{Backspace}", "S1"],
+  ])(
+    "%s：同じ帯で選び直すまで書かない",
+    async (_label, keys, text) => {
+      const s = await openConflict();
+      await userEvent.type(s.summary(), "S1");
+      const button = s.keep();
+      const toastError = vi.spyOn(toast, "error");
+      const finish = await s.startKeep();
+      await userEvent.type(s.summary(), keys);
+      await finish();
+
+      expect(s.summary().value).toBe(text);
+      s.expectUnresolved(button);
+      await s.detailReady("phase.");
+      expect(toastError).not.toHaveBeenCalled();
+      await userEvent.click(button!);
+      await waitFor(() => {
+        expect(s.keep()).toBeNull();
+        expect(h.saves).toEqual([{ summary: text, ok: true }]);
+      }, SAVED);
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+      await s.detailReady("外の本文");
+    },
+    T,
+  );
+
+  it.each([false, true])(
+    "本文で変換を始める（中断: %s）と欄を差し替えない",
+    async (cancel) => {
+      const s = await openConflict();
+      const button = s.keep();
+      const finish = await s.startKeep();
+      const body = s.detail()!.view.dom;
+      fireEvent.compositionStart(body);
+      if (cancel) fireEvent.compositionEnd(body, { data: "" });
+      await finish();
+
+      s.expectUnresolved(button);
+      expect(s.summary().value).toBe("");
+      expect(s.detail()!.view.dom).toBe(body);
+      expect(s.detail()!.state.doc.textContent).toBe("phase.");
+      if (!cancel) fireEvent.compositionEnd(body, { data: "" });
+    },
+    T,
+  );
+
+  it.each([false, true])(
+    "プレビューへ移る（元に戻る: %s）と古い選択を通さない",
+    async (back) => {
+      const s = await openConflict();
+      await userEvent.type(s.summary(), "S1");
+      const button = s.keep();
+      const finish = await s.startKeep();
+      await userEvent.click(s.view.getByRole("button", { name: /Phase: P/ }));
+      await userEvent.click(s.view.getByRole("button", { name: "Base state" }));
+      await s.detailReady("start.");
+      if (back) {
+        await userEvent.click(
+          s.view.getByTitle(i18n.t("codex.phaseIndicator.exitPreview")),
+        );
+        await s.detailReady("phase.");
+      }
+      await finish();
+
+      s.expectUnresolved(button);
+      await s.detailReady(back ? "phase." : "start.");
+      if (back) expect(s.summary().value).toBe("S1");
+      // プレビューのままでも、残った旧段階の帯は改めて選べる。
+      await userEvent.click(button!);
+      await waitFor(
+        () => expect(h.saves).toEqual([{ summary: "S1", ok: true }]),
+        SAVED,
+      );
+      if (!back) await s.detailReady("start.");
+    },
+    T,
+  );
+
+  it(
+    "詳細欄を外したら下書きの後始末を妨げない",
+    async () => {
+      const s = await openConflict();
+      await userEvent.type(s.summary(), "S1");
+      const finish = await s.startKeep();
+      await userEvent.click(s.view.getByTestId("detail-tab-tracking"));
+      expect(s.keep()).toBeNull();
+      expect(useExternalWriteStore.getState().conflicts).toEqual([s.shared]);
+      await finish();
+
+      expect(s.keep()).toBeNull();
+      expect(useExternalWriteStore.getState().conflicts).toEqual([s.shared]);
+      expect(h.saves).toEqual([]);
+      await userEvent.click(s.view.getByTestId("detail-tab-details"));
+      await waitFor(() => expect(s.summary().value).toBe("S1"), SAVED);
     },
     T,
   );

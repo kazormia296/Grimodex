@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
@@ -56,6 +63,7 @@ import {
 } from "@/features/concurrency/externalWriteStore";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { useCompositionActivity } from "@/hooks/useCompositionActivity";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import {
   useDetailDraftConflict,
@@ -232,9 +240,6 @@ export function DetailsTab({
   const activePhaseId = isActivePhaseContentMode
     ? (activePhase?.id ?? null)
     : null;
-  /** 今表示している phase。保存先を読む間に切り替わるので、読んだ後はこれを見る。 */
-  const shownPhaseIdRef = useRef(activePhaseId);
-  shownPhaseIdRef.current = activePhaseId;
   const activePhaseDocumentKey = useMemo<DetailDraftSource | null>(
     () =>
       activePhaseId
@@ -283,6 +288,30 @@ export function DetailsTab({
   const draft = useDetailDraftConflict(phaseSessionDocumentKey);
   const rootRef = useRef<HTMLDivElement>(null);
   const readComposition = useCompositionActivity(rootRef);
+  const compositionChanged = useCallback(
+    (generation: number) => {
+      const composition = readComposition();
+      return composition.isComposing || composition.generation !== generation;
+    },
+    [readComposition],
+  );
+  const keepGeneration = useRef(0);
+  const invalidateKeep = useCallback(() => {
+    keepGeneration.current += 1;
+  }, []);
+  // 同じ段階へ戻った時も、前の表示で押した保持は無効。
+  useLayoutEffect(
+    () => invalidateKeep,
+    [
+      activePhaseId,
+      activeSceneId,
+      entry.id,
+      entry.projectId,
+      entryPhaseConflict,
+      invalidateKeep,
+      previewPhaseId,
+    ],
+  );
   useDropPhaseDraftConflicts(entry.id);
   const hasEntryPhaseConflict = entryPhaseConflict !== undefined;
   const seenPhaseReloadRef = useRef({
@@ -673,8 +702,9 @@ export function DetailsTab({
   });
 
   const refreshPhaseBinding = useCallback(
-    async (phaseId: string, allowMissing = false) => {
+    async (phaseId: string, allowMissing = false, beforeRead?: () => void) => {
       await (phaseWriteTailsRef.current.get(phaseId) ?? Promise.resolve());
+      beforeRead?.();
       await loadPhasesForEntry(entry.id);
 
       const phaseState = usePhaseStore.getState();
@@ -746,15 +776,13 @@ export function DetailsTab({
 
         // 読む間に打った文は捨てない。利用者が選んでいない読み直しでは、
         // 保存待ちの文も捨てない。帯に回る時は版を取り込まない。
-        const composition = readComposition();
         const pendingSummary =
           pendingPhaseSummariesRef.current.get(phaseSessionId);
         const pendingContent =
           pendingPhaseContentsRef.current.get(phaseSessionId);
         if (
           latest &&
-          (composition.isComposing ||
-            composition.generation !== compositionAtStart ||
+          (compositionChanged(compositionAtStart) ||
             (pendingSummary && pendingSummary.value !== summaryAtStart) ||
             (pendingContent && pendingContent.value !== contentAtStart) ||
             (!isExplicitReload && (pendingSummary || pendingContent)))
@@ -805,6 +833,7 @@ export function DetailsTab({
     };
   }, [
     activePhaseId,
+    compositionChanged,
     draft.draftKey,
     draft.reloadNonce,
     entry.id,
@@ -819,7 +848,33 @@ export function DetailsTab({
 
   const handlePhaseKeepMine = useCallback(async () => {
     if (!phaseSessionId) return;
-    const { latest, editState } = await refreshPhaseBinding(phaseSessionId);
+    const workspace = captureWorkspaceWriteScope(entry.projectId);
+    const projectEpoch = usePhaseStore.getState().projectEpoch;
+    const generation = keepGeneration.current;
+    const composition = readComposition();
+    const summaryDraft = pendingPhaseSummariesRef.current.get(phaseSessionId);
+    const contentDraft = pendingPhaseContentsRef.current.get(phaseSessionId);
+    const assertCurrent = () => {
+      if (
+        !workspace.isCurrent() ||
+        usePhaseStore.getState().projectEpoch !== projectEpoch ||
+        keepGeneration.current !== generation ||
+        composition.isComposing ||
+        compositionChanged(composition.generation) ||
+        pendingPhaseSummariesRef.current.get(phaseSessionId) !== summaryDraft ||
+        pendingPhaseContentsRef.current.get(phaseSessionId) !== contentDraft
+      ) {
+        throw new AlreadyNotifiedSaveError(
+          "Phase keep selection is no longer current",
+        );
+      }
+    };
+    const { latest, editState } = await refreshPhaseBinding(
+      phaseSessionId,
+      false,
+      assertCurrent,
+    ).finally(assertCurrent);
+    assertCurrent();
     if (latest) {
       phaseVersionsRef.current.set(phaseSessionId, latest.version ?? 0);
     }
@@ -831,7 +886,7 @@ export function DetailsTab({
       else draft.verify = false;
     }
     // ほかの欄は読み直した値を表示する。古い表示に打ち足すと、外の値が消える。
-    if (shownPhaseIdRef.current === phaseSessionId) {
+    if (activePhaseId === phaseSessionId) {
       if (!pendingPhaseSummariesRef.current.has(phaseSessionId)) {
         setPhaseSummaryLocal(
           editState?.targetPhase?.id === phaseSessionId
@@ -871,13 +926,17 @@ export function DetailsTab({
       schedulePhaseContentSave();
     }
   }, [
+    activePhaseId,
     bodyWriteBlocked,
     cancelPhaseSummarySave,
     clearPhaseDirtyIfSettled,
+    compositionChanged,
     draft.conflicted,
+    entry.projectId,
     persistPhasePatch,
     phaseSessionDocumentKey,
     phaseSessionId,
+    readComposition,
     refreshPhaseBinding,
     schedulePhaseContentSave,
     schedulePhaseSummarySave,
@@ -948,6 +1007,7 @@ export function DetailsTab({
   // Summary変更ハンドラ
   const handleSummaryChange = (value: string) => {
     if (isPreviewMode) return;
+    invalidateKeep();
     if (isActivePhaseSummaryMode && activePhase) {
       setPhaseSummaryLocal(value);
       markPhaseDirty(activePhase.id);
@@ -980,6 +1040,7 @@ export function DetailsTab({
     timelapseDocument?: TimelapseDocumentRef,
   ) => {
     if (isPreviewMode) return;
+    invalidateKeep();
     if (isActivePhaseContentMode && activePhase) {
       markPhaseDirty(activePhase.id);
       markPhaseEdited("content", activePhase.id);
@@ -1030,7 +1091,11 @@ export function DetailsTab({
       : undefined;
 
   return (
-    <div ref={rootRef} className="space-y-3">
+    <div
+      ref={rootRef}
+      onCompositionStartCapture={invalidateKeep}
+      className="space-y-3"
+    >
       {phaseSessionDocumentKey && (
         <ExternalEditConflictBanner
           nodeId={entry.id}
