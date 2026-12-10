@@ -187,7 +187,7 @@ afterEach(() => {
   useGlobalHistoryStore.getState().clear();
 });
 
-it("改名は概要の平文位置で検出・置換し、取り消しに出典付きの原文を渡す", async () => {
+it("点検5: 改名は概要の平文位置で検出・置換し、取り消しにも平文を渡す", async () => {
   const plain = "Alice\n合成の短い文";
   const doc = JSON.parse(summaryDocFromPlain(plain));
   doc.content[0].content[0].marks = [
@@ -223,7 +223,7 @@ it("改名は概要の平文位置で検出・置換し、取り消しに出典�
     "codex_rename_undo",
     expect.objectContaining({
       payload: expect.objectContaining({
-        updates: [expect.objectContaining({ value: raw })],
+        updates: [expect.objectContaining({ value: plain })],
       }),
     }),
   );

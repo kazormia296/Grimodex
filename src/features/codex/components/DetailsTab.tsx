@@ -1,12 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
-import type { CodexEntry } from "../api";
-import {
-  summaryPlain,
-  summaryPlainOrNull,
-} from "@/../electron/shared/summaryDocument";
+import { getCodexEntry, type CodexEntry } from "../api";
+import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
+import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
+import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
@@ -96,6 +102,19 @@ interface DetailsTabProps {
   onBodySaved?: () => void;
 }
 
+// null を Base 継承の印にし、保存列を選んだ場合だけ文書として読む。
+function detailPhaseState(
+  resolution: ReturnType<typeof resolveApplicablePhases>,
+  content: string,
+  baseSummary: string,
+) {
+  const state = resolvePhaseEditState(resolution, { summary: null, content });
+  return {
+    ...state,
+    summary: summaryPlainOrNull(state.summary) ?? baseSummary,
+  };
+}
+
 export function DetailsTab({
   entry,
   summary,
@@ -154,12 +173,13 @@ export function DetailsTab({
   const activePhaseEditState = useMemo(
     () =>
       currentPhaseResolution
-        ? resolvePhaseEditState(currentPhaseResolution, {
-            summary: entry.summary ?? null,
-            content: entry.content ?? "{}",
-          })
+        ? detailPhaseState(
+            currentPhaseResolution,
+            entry.content ?? "{}",
+            summary,
+          )
         : null,
-    [currentPhaseResolution, entry.summary, entry.content],
+    [currentPhaseResolution, summary, entry.content],
   );
   const activePhase = activePhaseEditState?.targetPhase ?? null;
   const activeResolvedDetailValues = useMemo(() => {
@@ -195,7 +215,7 @@ export function DetailsTab({
 
     return resolveCodexState(
       {
-        summary: entry.summary ?? null,
+        summary: null,
         content: entry.content ?? "{}",
         contextMode: entry.contextMode ?? "mentioned",
       },
@@ -212,7 +232,6 @@ export function DetailsTab({
     detailOverrides,
     sceneTimeIndex,
     resolutionMode,
-    entry.summary,
     entry.content,
     entry.contextMode,
   ]);
@@ -414,6 +433,20 @@ export function DetailsTab({
           let failureCause: unknown;
           const baseVersion =
             phaseVersionsRef.current.get(phaseId) ?? initialVersion;
+          if (
+            data.summaryOverride !== undefined &&
+            Object.keys(data).length === 1
+          ) {
+            const row = usePhaseStore
+              .getState()
+              .phasesByEntry[entry.id]?.find((p) => p.id === phaseId);
+            if (
+              row &&
+              phaseDraftBase("summary", row, baseVersion) ===
+                data.summaryOverride
+            )
+              return row;
+          }
           const updated = await updatePhase(phaseId, data, {
             baseVersion,
             ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
@@ -491,9 +524,7 @@ export function DetailsTab({
   );
 
   // フェーズsummaryのローカル状態（入力ラグ防止）
-  const activePhaseSummary = summaryPlainOrNull(
-    activePhaseEditState?.summary ?? null,
-  );
+  const activePhaseSummary = activePhaseEditState?.summary;
   const [phaseSummaryLocal, setPhaseSummaryLocal] = useState(
     activePhaseSummary ?? "",
   );
@@ -703,14 +734,11 @@ export function DetailsTab({
       return {
         latest,
         editState: resolution
-          ? resolvePhaseEditState(resolution, {
-              summary: entry.summary ?? null,
-              content: entry.content ?? "{}",
-            })
+          ? detailPhaseState(resolution, entry.content ?? "{}", summary)
           : null,
       };
     },
-    [activeSceneId, entry.content, entry.id, entry.summary, loadPhasesForEntry],
+    [activeSceneId, entry.content, entry.id, summary, loadPhasesForEntry],
   );
 
   useEffect(() => {
@@ -780,11 +808,9 @@ export function DetailsTab({
         pendingPhaseContentsRef.current.delete(phaseSessionId);
         if (latest && activePhaseId === phaseSessionId) {
           setPhaseSummaryLocal(
-            summaryPlainOrNull(
-              editState?.targetPhase?.id === phaseSessionId
-                ? editState.summary
-                : latest.summaryOverride,
-            ) ?? "",
+            editState?.targetPhase?.id === phaseSessionId
+              ? editState.summary
+              : (summaryPlainOrNull(latest.summaryOverride) ?? ""),
           );
           setPhaseContentReloadToken((token) => token + 1);
         }
@@ -840,11 +866,9 @@ export function DetailsTab({
     if (shownPhaseIdRef.current === phaseSessionId) {
       if (!pendingPhaseSummariesRef.current.has(phaseSessionId)) {
         setPhaseSummaryLocal(
-          summaryPlainOrNull(
-            editState?.targetPhase?.id === phaseSessionId
-              ? editState.summary
-              : (latest?.summaryOverride ?? null),
-          ) ?? "",
+          editState?.targetPhase?.id === phaseSessionId
+            ? editState.summary
+            : (summaryPlainOrNull(latest?.summaryOverride ?? null) ?? ""),
         );
       }
       if (
@@ -916,10 +940,10 @@ export function DetailsTab({
   const [showBaseContent, setShowBaseContent] = useState(false);
 
   // プレビューsummary（プレビューモードのみ）
-  const baseSummary = summaryPlain(entry.summary ?? "");
+  const baseSummary = summary;
   const previewSummary =
     isPreviewMode && previewResolvedState != null
-      ? summaryPlainOrNull(previewResolvedState.summary)
+      ? (previewResolvedState.summary ?? baseSummary)
       : null;
   const hasPreviewSummary =
     previewSummary != null && previewSummary !== baseSummary;
@@ -928,6 +952,18 @@ export function DetailsTab({
     !emptyContent &&
     !isActivePhaseSummaryMode &&
     !isPreviewMode;
+
+  const canGenerate =
+    showSummarySuggestion &&
+    !readOnly &&
+    !isCodexContextModeHiddenFromAi(entry.contextMode);
+  const generation = useRef(0);
+  useLayoutEffect(
+    () => () => {
+      generation.current++;
+    },
+    [entry.id, entry.projectId, canGenerate],
+  );
 
   // Contentエディタのkeyとinitial content
   // - activePhaseContentMode: フェーズのcontentOverrideで初期化、フェーズ変更時に再マウント
@@ -960,7 +996,8 @@ export function DetailsTab({
 
   // Summary変更ハンドラ
   const handleSummaryChange = (value: string) => {
-    if (isPreviewMode) return;
+    if (isPreviewMode || readOnly) return;
+    generation.current++;
     if (isActivePhaseSummaryMode && activePhase) {
       setPhaseSummaryLocal(value);
       markPhaseDirty(activePhase.id);
@@ -1102,6 +1139,7 @@ export function DetailsTab({
           <div className="border-l-2 border-primary pl-2">
             <textarea
               value={phaseSummaryLocal}
+              readOnly={readOnly}
               onChange={(e) => handleSummaryChange(e.target.value)}
               rows={3}
               className="w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-sm"
@@ -1131,7 +1169,7 @@ export function DetailsTab({
           </p>
         )}
         {/* M4: AI auto-generate button */}
-        {showSummarySuggestion && (
+        {canGenerate && (
           <button
             type="button"
             data-testid="codex-generate-summary"
@@ -1141,14 +1179,28 @@ export function DetailsTab({
               // (same generateSynopsisFromContent primitive as scene synopsis).
               if (blockIfPolicyOff("bodyWrite")) return;
               if (blockIfUnlicensed()) return;
+              if (getLoadedProjectId() !== entry.projectId) return;
+              const request = ++generation.current;
+              const current = () =>
+                request === generation.current &&
+                getLoadedProjectId() === entry.projectId;
               setIsGenerating(true);
               try {
+                const row = await getCodexEntry(entry.projectId, entry.id);
+                if (
+                  !current() ||
+                  !row ||
+                  row.projectId !== entry.projectId ||
+                  row.id !== entry.id ||
+                  isCodexContextModeHiddenFromAi(row.contextMode)
+                )
+                  return;
                 const plainText = extractPlainText(entry.content ?? "{}");
                 const generated = await generateSynopsisFromContent(
                   entry.name,
                   plainText,
                 );
-                onSummaryChange(generated);
+                if (current()) onSummaryChange(generated);
               } catch {
                 toast.error(t("codex.detail.aiSummaryFailed"));
               } finally {

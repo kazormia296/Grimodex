@@ -61,8 +61,7 @@ export interface RenameSourceText {
    */
   isRubyByOffset?: boolean[];
   /**
-   * Original stored value for undo. For PM-doc kinds, apply also reconstructs
-   * the doc from it. A summary uses only `text` for its forward replacement.
+   * Original PM document for reconstruction and undo; summary uses plain text.
    */
   rawContent?: string;
 }

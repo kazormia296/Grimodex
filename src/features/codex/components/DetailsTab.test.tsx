@@ -267,6 +267,65 @@ describe("DetailsTab Phase preview", () => {
     },
   );
 
+  it("点検2: Phase の概要を元に戻して flush しても raw と版を変えない", async () => {
+    codexState.previewPhaseByEntry = {};
+    const doc = JSON.parse(summaryDocFromPlain("甲"));
+    doc.content[0].content[0].marks = [
+      { type: "authorship", attrs: { source: "ai" } },
+    ];
+    const raw = JSON.stringify(doc);
+    const row = { ...phase, summaryOverride: raw };
+    phaseState.phasesByEntry = { "entry-1": [row] };
+    phaseState.updatePhase.mockImplementation(async (_id, patch) =>
+      Object.assign(row, patch, { version: row.version + 1 }),
+    );
+    render(
+      <DetailsTab
+        entry={entry}
+        summary=""
+        onSummaryChange={vi.fn()}
+        onContentChange={vi.fn()}
+      />,
+    );
+    const input = screen.getByDisplayValue("甲");
+    fireEvent.change(input, { target: { value: "乙" } });
+    fireEvent.change(input, { target: { value: "甲" } });
+    await act(async () => {
+      await flushAllAutoSaves();
+    });
+    expect(phaseState.updatePhase).not.toHaveBeenCalled();
+    expect(row).toMatchObject({ summaryOverride: raw, version: phase.version });
+  });
+
+  it("点検2: 継承 null に空を入力したときは明示的な空として保存する", async () => {
+    codexState.previewPhaseByEntry = {};
+    phaseState.phasesByEntry = {
+      "entry-1": [{ ...phase, summaryOverride: null }],
+    };
+    phaseState.updatePhase.mockResolvedValue({
+      ...phase,
+      summaryOverride: "",
+      version: phase.version + 1,
+    });
+    render(
+      <DetailsTab
+        entry={entry}
+        summary="甲"
+        onSummaryChange={vi.fn()}
+        onContentChange={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByDisplayValue("甲"), { target: { value: "" } });
+    await act(async () => {
+      await flushAllAutoSaves();
+    });
+    expect(phaseState.updatePhase).toHaveBeenCalledWith(
+      phase.id,
+      { summaryOverride: "" },
+      expect.objectContaining({ baseVersion: phase.version }),
+    );
+  });
+
   it("carries the store's onFailure cause on the Phase save error", async () => {
     codexState.previewPhaseByEntry = {};
     const cause = Object.assign(new Error("WORKSPACE_QUARANTINED: fenced"), {

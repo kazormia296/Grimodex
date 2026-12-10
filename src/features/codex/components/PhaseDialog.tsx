@@ -151,11 +151,16 @@ export function PhaseDialog({
           next: () => NonNullable<(typeof changed)[K]> | null,
         ) => {
           if (!draft) return;
-          const value = next();
           const stored =
             key === "summaryOverride"
               ? summaryPlainOrNull(row.summaryOverride)
               : row[key];
+          if (
+            key === "summaryOverride" &&
+            stored === (summaryEnabled ? summaryValue : null)
+          )
+            return;
+          const value = next();
           if (value === stored) return;
           if (stored !== draft.base) overwrites = true;
           else changed[key] = value as (typeof changed)[K];

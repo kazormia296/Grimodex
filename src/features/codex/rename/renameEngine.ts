@@ -192,7 +192,6 @@ export async function gatherRenameSources(
         baseVersion: e.version,
         refLabel: e.name,
         text: summary,
-        rawContent: e.summary ?? undefined,
       });
     }
     for (const [kind, raw] of [
@@ -419,7 +418,7 @@ export async function applyRenamePropagation(
     } else {
       newValue = applyReplacementsToString(source.text, spans, newName);
       if (newValue === source.text) continue;
-      oldValue = source.rawContent ?? source.text;
+      oldValue = source.text;
       applied += spans.length;
     }
 

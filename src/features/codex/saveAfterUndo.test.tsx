@@ -12,7 +12,7 @@ import {
   within,
 } from "@testing-library/react";
 import { getTableColumns, getTableName } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Editor } from "@tiptap/core";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -44,6 +44,9 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { HistoryButtons } from "@/features/history/HistoryButtons";
+import * as chatApi from "@/features/chat/chatApi";
+import { CodexDetailContent } from "./components/CodexDetailContent";
+import { PhoneCodexNavigator } from "@/features/layout/adaptive/mobile/PhoneCodexNavigator";
 import { CodexManagementPanel } from "./CodexManagementPanel";
 import "@/application/composition/runtimeStoreComposition";
 import {
@@ -356,6 +359,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   stopExternalWriteFeed();
   discardAllAutoSaves();
   cleanup();
@@ -363,6 +367,7 @@ afterEach(() => {
   usePhaseStore.getState().resetForProject();
   useTreeStore.setState({
     projectId: useTreeStore.getInitialState().projectId,
+    activeSceneId: useTreeStore.getInitialState().activeSceneId,
   });
   useTabStore.setState(useTabStore.getInitialState());
   db.close();
@@ -749,6 +754,190 @@ it.each([
     expect(row()).toMatchObject({ [field]: entry[field], version: 2 });
   },
 );
+
+function markedSummary(plain: string) {
+  const doc = JSON.parse(summaryDocFromPlain(plain));
+  doc.content[0].content[0].marks = [
+    { type: "authorship", attrs: { source: "ai" } },
+  ];
+  return JSON.stringify(doc);
+}
+
+function seedSummary(raw: string) {
+  db.prepare("UPDATE codex_entries SET summary=? WHERE id=?").run(
+    raw,
+    entry.id,
+  );
+}
+
+it.each(["hidden", "unknown"])(
+  "点検1: 開いた後に Base が %s なら空の概要文書から送信しない",
+  async (mode) => {
+    await useProjectStore.getState().refreshProjects();
+    seedSummary(summaryDocFromPlain(""));
+    await open("summary");
+    db.prepare("UPDATE codex_entries SET context_mode=? WHERE id=?").run(
+      mode,
+      entry.id,
+    );
+    const generate = vi
+      .spyOn(chatApi, "generateSynopsisFromContent")
+      .mockResolvedValue("乙");
+    await click(screen.getByTestId("codex-generate-summary"));
+    expect(generate).not.toHaveBeenCalled();
+  },
+);
+
+it("点検2: Base の編集を戻すと raw と版を保つ", async () => {
+  const raw = markedSummary("甲");
+  seedSummary(raw);
+  await open("summary");
+  await edit("summary", "乙");
+  await edit("summary", "甲");
+  await flush();
+  expect(log).toHaveLength(0);
+  expect(row()).toMatchObject({ summary: raw, version: 0 });
+});
+
+it("点検2: 先行する概要保存の応答待ちに戻した値は直前の保存と比較する", async () => {
+  seedSummary(markedSummary("甲"));
+  await open("summary");
+  const reply = deferred<void>();
+  holdReply = reply.promise;
+  await edit("summary", "乙");
+  const saving = flushAllAutoSaves();
+  await waitFor(() => expect(row().summary).toBe("乙"));
+  await edit("summary", "甲");
+  await act(async () => {
+    reply.resolve();
+    await saving;
+  });
+  await flush();
+  expect(row()).toMatchObject({ summary: "甲", version: 2 });
+});
+
+it.each(["入力", "入力を戻す", "ロック"])(
+  "点検3: 応答待ちの%s後に生成結果を適用しない",
+  async (change) => {
+    await useProjectStore.getState().refreshProjects();
+    const props = {
+      entry: { ...entry, summary: summaryDocFromPlain("") },
+      onDelete: () => {},
+    };
+    const view = render(<CodexDetailContent {...props} />);
+    const reply = deferred<string>();
+    const generate = vi
+      .spyOn(chatApi, "generateSynopsisFromContent")
+      .mockReturnValue(reply.promise);
+    await click(screen.getByTestId("codex-generate-summary"));
+    await waitFor(() => expect(generate).toHaveBeenCalledOnce());
+    if (change.startsWith("入力")) {
+      await edit("summary", "甲");
+      if (change === "入力を戻す") await edit("summary", "");
+    } else view.rerender(<CodexDetailContent {...props} readOnly />);
+    await act(async () => reply.resolve("乙"));
+    expect(summaryInput()).toHaveValue(change === "入力" ? "甲" : "");
+    if (change === "ロック") {
+      const button = screen.queryByTestId("codex-generate-summary");
+      if (button) await click(button);
+      expect(generate).toHaveBeenCalledOnce();
+    }
+  },
+);
+
+it("点検6: モバイルの undo は raw を戻し、差分には平文だけを記録する", async () => {
+  const raw = markedSummary("甲");
+  seedSummary(raw);
+  await open("summary");
+  await act(async () => {
+    await useCodexStore
+      .getState()
+      .saveTypeAndSummary(entry.id, { type: entry.type, summary: "乙" });
+  });
+  await undo();
+  expect(row().summary).toBe(raw);
+  const event = db
+    .prepare("SELECT payload FROM change_events ORDER BY sequence DESC LIMIT 1")
+    .get();
+  expect(JSON.parse(String(event?.payload)).diffs.summary.segments).toEqual([
+    [-1, "乙"],
+    [1, "甲"],
+  ]);
+});
+
+it("点検7: モバイルで保存・undo・再編集し、古い版の下書きは保存しない", async () => {
+  seedSummary(markedSummary("甲"));
+  await open("summary");
+  function Phone() {
+    const entries = useCodexStore((s) => s.entries);
+    return (
+      <PhoneCodexNavigator
+        entries={entries}
+        selectedEntryId={entry.id}
+        onSaveEntry={useCodexStore.getState().saveTypeAndSummary}
+      />
+    );
+  }
+  const phone = within(render(<Phone />).container);
+  const input = phone.getByRole("textbox");
+  const save = () =>
+    click(
+      phone.getByRole("button", {
+        name: t("mobileWorkspace.surfaces.codex.save"),
+      }),
+    );
+  fireEvent.change(input, { target: { value: "乙" } });
+  await save();
+  await undo();
+  expect(input).toHaveValue("甲");
+  fireEvent.change(input, { target: { value: "乙" } });
+  await save();
+  expect(row()).toMatchObject({ summary: "乙", version: 3 });
+  fireEvent.change(input, { target: { value: "丙" } });
+  await act(async () => {
+    await useGlobalHistoryStore.getState().undo();
+  });
+  await save();
+  expect(input).toHaveValue("丙");
+  expect(phone.getByRole("alert")).toBeInTheDocument();
+  expect(row()).toMatchObject({ summary: markedSummary("甲"), version: 4 });
+});
+
+it("点検8: 文書形の文字列を Base と継承先で同じ平文として表示する", async () => {
+  const plain = '{"type":"doc"}';
+  seedSummary(markedSummary(plain));
+  await open("summary");
+  expect(summaryInput()).toHaveValue(plain);
+  act(() => {
+    usePhaseStore.setState({
+      phasesByEntry: {
+        [entry.id]: [
+          {
+            id: "p",
+            entryId: entry.id,
+            anchorNodeId: "s",
+            summaryOverride: null,
+            contentOverride: null,
+            version: 0,
+          } as never,
+        ],
+      },
+      sceneTimeIndex: buildSceneTimeIndex([
+        {
+          id: "s",
+          nodeType: "scene",
+          parentId: null,
+          sortOrder: "a0",
+        } as never,
+      ]),
+      resolutionMode: "reading",
+    });
+    useTreeStore.setState({ activeSceneId: "s" });
+  });
+  expect(
+    screen.getByPlaceholderText(t("codex.detail.phaseSummaryPlaceholder")),
+  ).toHaveValue(plain);
+});
 
 it("空の概要文書では本文からの生成とヒントを表示する", async () => {
   await useProjectStore.getState().refreshProjects();

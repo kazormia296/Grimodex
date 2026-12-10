@@ -433,6 +433,19 @@ describe("PhaseDialog: 開いている間に保存された文を戻さない", 
     },
   );
 
+  it("点検4: 上書きチェックの往復で前後の空白と出典を落とさない", async () => {
+    const doc = JSON.parse(summaryDocFromPlain(" 甲 \n"));
+    doc.content[0].content[0].marks = [
+      { type: "authorship", attrs: { source: "ai" } },
+    ];
+    open({ summaryOverride: JSON.stringify(doc) });
+    toggle(0);
+    toggle(0);
+    fireEvent.click(screen.getByRole("button", { name: /保存|Save/ }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(mockUpdatePhase).not.toHaveBeenCalled();
+  });
+
   it("文書と同じ概要を入力し直しても保存しない", async () => {
     open({ summaryOverride: summaryDocFromPlain("合成の短い文") });
     const input = screen.getByPlaceholderText("このフェーズ以降の概要...");

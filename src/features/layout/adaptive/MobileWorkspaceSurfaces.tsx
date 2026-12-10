@@ -334,6 +334,18 @@ function ConnectedCodexSurface() {
       }}
       onSaveEntry={async (entryId, edits) => {
         if (!canEditEntry(entryId)) return false;
+        // store 更新から再描画までの間も、表示していない版を保存の土台にしない。
+        const { entries: currentEntries, selectedEntry: currentSelected } =
+          useCodexStore.getState();
+        const latest =
+          currentEntries.find((row) => row.id === entryId) ?? currentSelected;
+        const shown = visibleEntries.find((row) => row.id === entryId);
+        if (
+          !shown ||
+          latest?.id !== entryId ||
+          latest.version !== shown.version
+        )
+          return false;
         return saveTypeAndSummary(entryId, edits);
       }}
       readOnly={!canEditSelected}

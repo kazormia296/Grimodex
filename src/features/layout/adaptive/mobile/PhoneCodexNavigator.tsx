@@ -7,6 +7,7 @@ export interface PhoneCodexEntry {
   name: string;
   type: string;
   summary?: string | null;
+  version?: number;
 }
 
 export interface PhoneCodexEntryType {
@@ -43,16 +44,35 @@ export function PhoneCodexNavigator({
 }: Props) {
   const { t } = useTranslation();
   const [localSelectedId, setLocalSelectedId] = useState<string | null>(null);
-  const [typeDraft, setTypeDraft] = useState("");
-  const [summaryDraft, setSummaryDraft] = useState("");
-  const savedSummaryRef = useRef("");
+  const [draft, setDraft] = useState<{
+    base: PhoneCodexEntry;
+    type?: string;
+    summary?: string;
+  } | null>(null);
+  // 一覧の更新が保存完了より後になる場合だけ、確定した入力を先に表示する。
+  const [committed, setCommitted] = useState<{
+    row: PhoneCodexEntry;
+    edits: PhoneCodexEntryEdits;
+  } | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(false);
   const isControlled = selectedEntryId !== undefined;
   const selectedId = isControlled ? selectedEntryId : localSelectedId;
   const selected = entries.find((entry) => entry.id === selectedId) ?? null;
-  const selectedRef = useRef(selected);
-  selectedRef.current = selected;
+  const saved =
+    committed && committed.row === selected ? committed.edits : null;
+  const savedType = saved?.type ?? selected?.type ?? "";
+  const savedSummary = saved?.summary ?? summaryPlain(selected?.summary ?? "");
+  const typeDraft = draft?.type ?? savedType;
+  const summaryDraft = draft?.summary ?? savedSummary;
+  const changeField = (key: "type" | "summary", value: string) => {
+    if (!selected) return;
+    const next = { ...draft, base: draft?.base ?? selected, [key]: value };
+    if (value === (key === "type" ? savedType : savedSummary)) delete next[key];
+    setDraft(
+      next.type === undefined && next.summary === undefined ? null : next,
+    );
+  };
   const selectedIdRef = useRef(selectedId);
   const saveGenerationRef = useRef(0);
   const savingRef = useRef(false);
@@ -63,10 +83,8 @@ export function PhoneCodexNavigator({
   }
 
   useEffect(() => {
-    const current = selectedRef.current;
-    setTypeDraft(current?.type ?? "");
-    savedSummaryRef.current = summaryPlain(current?.summary ?? "");
-    setSummaryDraft(savedSummaryRef.current);
+    setDraft(null);
+    setCommitted(null);
     setSaving(false);
     setSaveError(false);
   }, [selectedId]);
@@ -75,8 +93,11 @@ export function PhoneCodexNavigator({
     if (!selected || !onSaveEntry || readOnly || savingRef.current) return;
     const entryId = selected.id;
     const edits: PhoneCodexEntryEdits = { type: typeDraft };
-    if (summaryDraft !== savedSummaryRef.current)
-      edits.summary = summaryDraft.trim();
+    if (draft && draft.base.version !== selected.version) {
+      setSaveError(true);
+      return;
+    }
+    if (draft?.summary !== undefined) edits.summary = draft.summary.trim();
     const requestGeneration = saveGenerationRef.current + 1;
     saveGenerationRef.current = requestGeneration;
     savingRef.current = true;
@@ -94,11 +115,11 @@ export function PhoneCodexNavigator({
         setSaveError(true);
         return;
       }
-      setTypeDraft(edits.type);
-      if (edits.summary !== undefined) {
-        savedSummaryRef.current = edits.summary;
-        setSummaryDraft(edits.summary);
-      }
+      setCommitted({
+        row: selected,
+        edits: { type: edits.type, summary: edits.summary ?? savedSummary },
+      });
+      setDraft(null);
     } catch {
       if (
         saveGenerationRef.current === requestGeneration &&
@@ -178,7 +199,7 @@ export function PhoneCodexNavigator({
               <select
                 aria-label={t("mobileWorkspace.surfaces.codex.type")}
                 value={typeDraft}
-                onChange={(event) => setTypeDraft(event.target.value)}
+                onChange={(event) => changeField("type", event.target.value)}
                 disabled={saving || readOnly}
                 className="min-h-11 rounded border bg-background px-3"
               >
@@ -194,7 +215,7 @@ export function PhoneCodexNavigator({
               <textarea
                 aria-label={t("mobileWorkspace.surfaces.codex.summary")}
                 value={summaryDraft}
-                onChange={(event) => setSummaryDraft(event.target.value)}
+                onChange={(event) => changeField("summary", event.target.value)}
                 disabled={saving || readOnly}
                 rows={6}
                 className="min-h-32 resize-y rounded border bg-background p-3 font-normal"

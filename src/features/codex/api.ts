@@ -374,6 +374,7 @@ type CodexEntryUpdateData = Partial<
 function codexUpdateCanonicalPayload(
   current: CodexEntry,
   data: CodexEntryUpdateData,
+  origin: CanonicalWriteContext["origin"],
 ): { fields: string[]; diffs?: Record<string, BodyDiff> } {
   const fields = Object.keys(data).sort();
   const diffs: Record<string, BodyDiff> = {};
@@ -384,7 +385,9 @@ function codexUpdateCanonicalPayload(
   if (data.summary !== undefined) {
     const diff = computeBodyDiff(
       summaryPlain(current.summary ?? ""),
-      data.summary ?? "",
+      origin === "undo"
+        ? summaryPlain(data.summary ?? "")
+        : (data.summary ?? ""),
     );
     if (diff) diffs.summary = diff;
   }
@@ -459,7 +462,11 @@ async function commitCodexEntryUpdate(
     result = await invoke<NativeCodexWriteResult>("codex_update", {
       payload: {
         ...writeContext,
-        canonicalPayload: codexUpdateCanonicalPayload(current, data),
+        canonicalPayload: codexUpdateCanonicalPayload(
+          current,
+          data,
+          writeContext.origin,
+        ),
         projectId,
         surface: "manual",
         entryId: id,

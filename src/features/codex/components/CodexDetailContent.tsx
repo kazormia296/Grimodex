@@ -120,7 +120,9 @@ function isDetailCompositionTarget(target: Element) {
   );
 }
 
-type VersionedWriter = (baseVersion: number) => Promise<VersionedSaveOutcome>;
+type VersionedWriter<T extends VersionedSaveOutcome | null> = (
+  baseVersion: number,
+) => Promise<T>;
 
 function getTabs() {
   return [
@@ -412,7 +414,10 @@ export function CodexDetailContent({
   }, [documentKey]);
 
   const enqueueVersionedWrite = useCallback(
-    (writer: VersionedWriter, writesBody: boolean) => {
+    <T extends VersionedSaveOutcome | null>(
+      writer: VersionedWriter<T>,
+      writesBody: boolean,
+    ) => {
       queuedWritesRef.current += 1;
       const saveGeneration = editGenerationRef.current;
       let baseVersion = loadedVersionRef.current;
@@ -422,7 +427,7 @@ export function CodexDetailContent({
         .then(
           (outcome) => {
             queuedWritesRef.current -= 1;
-            if (outcome.persisted) {
+            if (outcome?.persisted) {
               loadedVersionRef.current = outcome.version;
               announcePersistedBinding(
                 documentKey,
@@ -438,22 +443,23 @@ export function CodexDetailContent({
                 writesBody ? undefined : baseVersion,
                 baseVersion,
               );
-              if (
-                queuedWritesRef.current === 0 &&
-                editGenerationRef.current === saveGeneration &&
-                Object.keys(pendingStructuralPatchRef.current).length === 0 &&
-                // ほかの欄が保存待ちの間は残す。消すと、外の知らせが帯でなく
-                // 自動の読み直しになって、その欄の文が消える。
-                !hasUnsavedDraftRef.current()
-              ) {
-                useEditorSessionStore
-                  .getState()
-                  .setDocumentDirty(
-                    documentKey,
-                    false,
-                    editorInstanceIdRef.current,
-                  );
-              }
+            }
+            if (
+              (outcome === null || outcome.persisted) &&
+              queuedWritesRef.current === 0 &&
+              editGenerationRef.current === saveGeneration &&
+              Object.keys(pendingStructuralPatchRef.current).length === 0 &&
+              // ほかの欄が保存待ちの間は残す。消すと、外の知らせが帯でなく
+              // 自動の読み直しになって、その欄の文が消える。
+              !hasUnsavedDraftRef.current()
+            ) {
+              useEditorSessionStore
+                .getState()
+                .setDocumentDirty(
+                  documentKey,
+                  false,
+                  editorInstanceIdRef.current,
+                );
             }
             return outcome;
           },
@@ -702,6 +708,11 @@ export function CodexDetailContent({
         const outcome = await enqueueVersionedWrite(async (baseVersion) => {
           try {
             await draftBase.assertStillBased(data);
+            if (
+              data.summary === draftBase.saved.summary &&
+              Object.keys(data).length === 1
+            )
+              return null;
             const result = await updateText(entry.id, data, {
               baseVersion,
               ...(data.content !== undefined && timelapseDocumentRef.current
@@ -718,7 +729,7 @@ export function CodexDetailContent({
             capture?.release();
           }
         }, data.content !== undefined);
-        if (!outcome.persisted) {
+        if (outcome && !outcome.persisted) {
           throw new AlreadyNotifiedSaveError(
             `codex text save not persisted: ${entry.id}`,
             { cause: saveOutcomeCause(outcome) },
