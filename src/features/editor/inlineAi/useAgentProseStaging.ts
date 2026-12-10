@@ -41,6 +41,10 @@ import {
 import { useTabStore, type GroupIndex } from "@/features/editor/tabStore";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { externalDocumentStateKey } from "@/features/concurrency/externalWriteStore";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import {
   isSceneDisplayedInBothGroups,
@@ -261,13 +265,33 @@ export function useAgentProseStaging(
   useEffect(() => {
     if (!sceneId) return;
     let cancelled = false;
-    void surfaceLatestProposal(sceneId, () => cancelled).catch((e) => {
-      // reject を握って unhandled rejection を防ぐ。取りこぼしても次回
-      // mount / accept 後チェーンで再ロードされる。
-      debugLog.warn("proseStaging", "proposal 再ロードに失敗", errorDetail(e));
+    const surface = (isCancelled: () => boolean) => {
+      void surfaceLatestProposal(sceneId, isCancelled).catch((e) => {
+        // reject を握って unhandled rejection を防ぐ。取りこぼしても次回
+        // mount / accept 後チェーンで再ロードされる。
+        debugLog.warn(
+          "proseStaging",
+          "proposal 再ロードに失敗",
+          errorDetail(e),
+        );
+      });
+    };
+    surface(() => cancelled);
+    const unsubscribe = useProseStagingStore.subscribe((state, previous) => {
+      if (
+        state.resurfaceSceneId !== sceneId ||
+        state.resurfaceNonce === previous.resurfaceNonce
+      )
+        return;
+      const authority = captureMutationAuthority(
+        getCurrentProjectId(),
+        getCurrentProjectId,
+      );
+      surface(() => cancelled || !isCurrentMutationAuthority(authority));
     });
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, [sceneId, surfaceLatestProposal]);
 
