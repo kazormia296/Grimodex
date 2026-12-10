@@ -10,6 +10,8 @@ import {
 } from "@testing-library/react";
 import { getTableColumns } from "drizzle-orm";
 import { toast } from "sonner";
+import type { Editor } from "@tiptap/core";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { codexEntryPhases } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -163,10 +165,12 @@ const submit = () =>
   act(async () => {
     fireEvent.click(saveButton());
   });
+const summaryField = () => screen.getByRole("textbox", { name: "概要" });
 const editSummary = (value: string) => {
   fireEvent.click(screen.getAllByRole("checkbox")[0]!);
-  fireEvent.change(screen.getByPlaceholderText("このフェーズ以降の概要..."), {
-    target: { value },
+  const { editor } = summaryField() as HTMLElement & { editor: Editor };
+  act(() => {
+    editor.commands.insertContent(value);
   });
 };
 const chooseExposure = (value: string) =>
@@ -206,7 +210,7 @@ describe("PhaseDialog：開いている間に出し方が hidden に変わる", 
 
     expect(persistedPhase).toMatchObject({
       ...hiddenElsewhere,
-      summaryOverride: "summary only",
+      summaryOverride: summaryDocFromPlain("summary only"),
     });
     expect(phaseWrites).toHaveLength(1);
     expect(phaseWrites[0]).not.toHaveProperty("contextModeOverride");
@@ -255,13 +259,13 @@ describe("PhaseDialog：開いている間に出し方が hidden に変わる", 
     await openDialog(visible);
     editSummary("typing summary");
     changeElsewhere(hiddenElsewhere);
-    expect(screen.getByDisplayValue("typing summary")).toBeTruthy();
+    expect(summaryField()).toHaveTextContent("typing summary");
     expect(exposure().value).toBe("hidden");
     await submit();
 
     expect(persistedPhase).toMatchObject({
       ...hiddenElsewhere,
-      summaryOverride: "typing summary",
+      summaryOverride: summaryDocFromPlain("typing summary"),
     });
   });
 
@@ -407,14 +411,11 @@ describe("PhaseDialog stale content", () => {
         );
     });
 
-    fireEvent.click(screen.getAllByRole("checkbox")[0]);
-    fireEvent.change(screen.getByPlaceholderText("このフェーズ以降の概要..."), {
-      target: { value: "summary only" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: /保存|Save/ }));
+    editSummary("summary only");
+    await submit();
 
-    await waitFor(() =>
-      expect(persistedPhase.summaryOverride).toBe("summary only"),
+    expect(persistedPhase.summaryOverride).toBe(
+      summaryDocFromPlain("summary only"),
     );
     expect(persistedPhase.contentOverride).toBe(appendedBody);
   });

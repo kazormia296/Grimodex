@@ -1,8 +1,53 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
+import type { Editor } from "@tiptap/core";
+import { toast } from "sonner";
+import {
+  summaryDocFromPlain,
+  summaryPlain,
+} from "@/../electron/shared/summaryDocument";
+import i18n from "@/lib/i18n";
 import { PhaseDialog } from "./PhaseDialog";
+
+const summaryPlaceholder = "このフェーズ以降の概要...";
+const summaryEditor = () =>
+  (
+    screen.getByRole("textbox", { name: "概要" }) as HTMLElement & {
+      editor: Editor;
+    }
+  ).editor;
+const marked = (model = "synthetic/model") => ({
+  type: "authorship",
+  attrs: {
+    source: "ai",
+    model,
+    timestamp: "2026-01-01T00:00:00Z",
+    traceId: "trace-1",
+  },
+});
+const storedDocument = (model?: string) =>
+  JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "  AB", marks: [marked(model)] },
+          { type: "hardBreak" },
+          { type: "text", text: "C" },
+        ],
+      },
+      { type: "paragraph" },
+      { type: "paragraph", content: [{ type: "text", text: "D  " }] },
+    ],
+  });
 
 const mockCreatePhase = vi.fn().mockResolvedValue(undefined);
 const mockUpdatePhase = vi.fn().mockResolvedValue({});
@@ -41,6 +86,7 @@ vi.mock("@/features/tree/treeStore", () => ({
 describe("PhaseDialog: AI 露出設定が主役化されている", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockPhaseState.phasesByEntry = {};
   });
 
   it("AI 露出のセクションが Override fields より前に登場する", () => {
@@ -132,6 +178,26 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
     });
   });
 
+  it("新規 Phase の概要は従来どおり textarea から平文で送る", async () => {
+    render(<PhaseDialog entryId="entry-1" onClose={vi.fn()} />);
+    fireEvent.change(screen.getByPlaceholderText(/追放後/), {
+      target: { value: "新規" },
+    });
+    fireEvent.change(document.querySelectorAll("select")[0], {
+      target: { value: "scene-1" },
+    });
+    fireEvent.click(screen.getAllByRole("checkbox")[0]!);
+    const input = screen.getByPlaceholderText(summaryPlaceholder);
+    expect(input.tagName).toBe("TEXTAREA");
+    fireEvent.change(input, { target: { value: " A\n\nB " } });
+    fireEvent.click(screen.getByRole("button", { name: /保存|Save/ }));
+    await waitFor(() =>
+      expect(mockCreatePhase).toHaveBeenCalledWith(
+        expect.objectContaining({ summaryOverride: "A\n\nB" }),
+      ),
+    );
+  });
+
   it("AI 露出デフォルト + summary/content 上書きなし → submit ブロック", () => {
     render(
       <PhaseDialog
@@ -152,21 +218,23 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
   });
 
   it("Detail-only Phase: existingDetailOverrideCount > 0 なら root override 無しでも保存できる", async () => {
+    const phase = {
+      id: "phase-1",
+      entryId: "entry-1",
+      label: "詳細のみ",
+      anchorNodeId: "scene-1",
+      summaryOverride: null,
+      contentOverride: null,
+      contextModeOverride: null,
+      version: 2,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    };
+    mockPhaseState.phasesByEntry = { "entry-1": [phase] };
     render(
       <PhaseDialog
         entryId="entry-1"
-        phase={{
-          id: "phase-1",
-          entryId: "entry-1",
-          label: "詳細のみ",
-          anchorNodeId: "scene-1",
-          summaryOverride: null,
-          contentOverride: null,
-          contextModeOverride: null,
-          version: 2,
-          createdAt: "2026-01-01T00:00:00Z",
-          updatedAt: "2026-01-01T00:00:00Z",
-        }}
+        phase={phase}
         onClose={() => {}}
         resolveCurrentContent={() => "{}"}
         existingDetailOverrideCount={2}
@@ -266,8 +334,10 @@ describe("PhaseDialog: 起点の場面を失った Phase の編集（DR-MP4-46�
 
   const renderDialog = (
     props: Partial<React.ComponentProps<typeof PhaseDialog>> = {},
-  ) =>
-    render(
+  ) => {
+    const row = props.phase ?? orphan;
+    mockPhaseState.phasesByEntry = { [row.entryId]: [row] };
+    return render(
       <PhaseDialog
         entryId="entry-1"
         phase={orphan}
@@ -276,6 +346,7 @@ describe("PhaseDialog: 起点の場面を失った Phase の編集（DR-MP4-46�
         {...props}
       />,
     );
+  };
   const anchorSelect = () =>
     document.querySelectorAll("select")[0] as HTMLSelectElement;
 
@@ -398,17 +469,22 @@ describe("PhaseDialog: 開いている間に保存された文を戻さない", 
   });
 
   const onClose = vi.fn();
-  const open = (over: Partial<typeof phase> = {}) =>
-    render(
+  const open = (over: Partial<typeof phase> = {}) => {
+    const row = { ...phase, ...over };
+    mockPhaseState.phasesByEntry = { [row.entryId]: [row] };
+    return render(
       <PhaseDialog
         entryId="entry-1"
-        phase={{ ...phase, ...over }}
+        phase={row}
         onClose={onClose}
         resolveCurrentContent={() => "seed"}
       />,
     );
-  const save = async () => {
+  };
+  const clickSave = () =>
     fireEvent.click(screen.getByRole("button", { name: /保存|Save/ }));
+  const save = async () => {
+    clickSave();
     await waitFor(() => expect(mockUpdatePhase).toHaveBeenCalledOnce());
     return mockUpdatePhase.mock.calls[0]![1] as Record<string, unknown>;
   };
@@ -422,29 +498,38 @@ describe("PhaseDialog: 開いている間に保存された文を戻さない", 
       open({
         summaryOverride: plain === null ? null : summaryDocFromPlain(plain),
       });
-      const input = screen.queryByPlaceholderText("このフェーズ以降の概要...");
+      const input = screen.queryByRole("textbox", { name: "概要" });
       if (plain === null) {
         expect(screen.getAllByRole("checkbox")[0]).not.toBeChecked();
         expect(input).not.toBeInTheDocument();
       } else {
         expect(screen.getAllByRole("checkbox")[0]).toBeChecked();
-        expect(input).toHaveValue(plain);
+        expect(input).toHaveAttribute("aria-placeholder", summaryPlaceholder);
+        expect(summaryEditor().getText()).toBe(plain);
       }
     },
   );
 
   it("文書と同じ概要を入力し直しても保存しない", async () => {
     open({ summaryOverride: summaryDocFromPlain("合成の短い文") });
-    const input = screen.getByPlaceholderText("このフェーズ以降の概要...");
-    fireEvent.change(input, { target: { value: "書きかけ" } });
-    fireEvent.change(input, { target: { value: "合成の短い文" } });
-    fireEvent.click(screen.getByRole("button", { name: /保存|Save/ }));
+    const editor = summaryEditor();
+    act(() => {
+      editor.chain().selectAll().insertContent("書きかけ").run();
+    });
+    act(() => {
+      editor.chain().selectAll().insertContent("合成の短い文").run();
+    });
+    // 表示を変更せずに保存形式だけが旧平文に変わっても競合しない。
+    mockPhaseState.phasesByEntry = {
+      "entry-1": [{ ...phase, summaryOverride: "合成の短い文" }],
+    };
+    clickSave();
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
     expect(mockUpdatePhase).not.toHaveBeenCalled();
   });
 
-  it("本文と概要に触れなければ、どちらも送らない", async () => {
-    open();
+  it("本文と出典付き概要に触れなければ、どちらも送らない", async () => {
+    open({ summaryOverride: storedDocument() });
     fireEvent.change(screen.getByDisplayValue("P"), {
       target: { value: "renamed" },
     });
@@ -454,14 +539,145 @@ describe("PhaseDialog: 開いている間に保存された文を戻さない", 
     expect(sent).not.toHaveProperty("contentOverride");
   });
 
-  it("概要を直した時は概要だけを送る", async () => {
-    open();
-    fireEvent.change(screen.getByDisplayValue("summary at open"), {
-      target: { value: "edited" },
-    });
+  it("概要だけを直すと、表示の端を trim した文書を出典・途中の改行付きで送る", async () => {
+    open({ summaryOverride: storedDocument() });
+    const legacy = screen.queryByPlaceholderText(summaryPlaceholder);
+    if (legacy) {
+      // B0 の平文欄でも同じ編集を行い、保存値の差を検出する。
+      fireEvent.change(legacy, { target: { value: "  AxB\nC\n\nD  " } });
+    } else {
+      const editor = summaryEditor();
+      act(() => {
+        editor.view.dispatch(editor.state.tr.insertText("x", 4));
+      });
+    }
     const sent = await save();
-    expect(sent.summaryOverride).toBe("edited");
     expect(sent).not.toHaveProperty("contentOverride");
+    expect(summaryPlain(sent.summaryOverride as string)).toBe("AxB\nC\n\nD");
+    const doc = JSON.parse(sent.summaryOverride as string);
+    expect(doc).toEqual({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text: "A",
+              marks: [
+                expect.objectContaining({
+                  attrs: expect.objectContaining(marked().attrs),
+                }),
+              ],
+            },
+            { type: "text", text: "x" },
+            {
+              type: "text",
+              text: "B",
+              marks: [
+                expect.objectContaining({
+                  attrs: expect.objectContaining(marked().attrs),
+                }),
+              ],
+            },
+            { type: "hardBreak" },
+            { type: "text", text: "C" },
+          ],
+        },
+        { type: "paragraph" },
+        { type: "paragraph", content: [{ type: "text", text: "D" }] },
+      ],
+    });
+  });
+
+  it.each([null, storedDocument()])(
+    "チェックを元に戻すと概要を送らない (%j)",
+    async (summaryOverride) => {
+      open({ summaryOverride });
+      toggle(0);
+      toggle(0);
+      clickSave();
+      await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+      expect(mockUpdatePhase).not.toHaveBeenCalled();
+    },
+  );
+
+  it("無印で同じ表示なら、保存形式だけの変更とは競合しない", async () => {
+    open({ summaryOverride: "AB\n\nC" });
+    act(() => {
+      summaryEditor().commands.insertContent("x");
+    });
+    mockPhaseState.phasesByEntry = {
+      "entry-1": [
+        { ...phase, summaryOverride: summaryDocFromPlain("AB\n\nC") },
+      ],
+    };
+    expect((await save()).summaryOverride).toBe(
+      summaryDocFromPlain("xAB\n\nC"),
+    );
+  });
+
+  it("保存直前に一覧が失われたら開いた時の写しで書かない", async () => {
+    open();
+    fireEvent.change(screen.getByDisplayValue("P"), {
+      target: { value: "別名" },
+    });
+    mockPhaseState.phasesByEntry = {};
+    await act(async () => {
+      clickSave();
+    });
+    expect(mockUpdatePhase).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("有効のまま消すと空文字を送る", async () => {
+    open({ summaryOverride: storedDocument() });
+    const legacy = screen.queryByPlaceholderText(summaryPlaceholder);
+    if (legacy) fireEvent.change(legacy, { target: { value: "" } });
+    else
+      act(() => {
+        summaryEditor().commands.clearContent();
+      });
+    expect((await save()).summaryOverride).toBe("");
+  });
+
+  it("出典だけでも別窓の変更と競合したら書かない", async () => {
+    open({ summaryOverride: storedDocument() });
+    const legacy = screen.queryByPlaceholderText(summaryPlaceholder);
+    if (legacy) fireEvent.change(legacy, { target: { value: "AxB\nC\n\nD" } });
+    else
+      act(() => {
+        summaryEditor().commands.insertContent("x");
+      });
+    mockPhaseState.phasesByEntry = {
+      "entry-1": [
+        { ...phase, summaryOverride: storedDocument("synthetic/other") },
+      ],
+    };
+    const error = vi.spyOn(toast, "error");
+    try {
+      await act(async () => {
+        clickSave();
+      });
+      expect(error).toHaveBeenCalledWith(i18n.t("phase.editConflict"));
+      expect(mockUpdatePhase).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("読めない文書は、他欄を保存しても空で上書きしない", async () => {
+    open({
+      summaryOverride: '{"type":"doc","content":[{"type":"unsupported"}]}',
+    });
+    expect(screen.getByRole("textbox", { name: "概要" })).toHaveAttribute(
+      "readonly",
+    );
+    fireEvent.change(screen.getByDisplayValue("P"), {
+      target: { value: "別名" },
+    });
+    expect(await save()).toEqual({ label: "別名" });
   });
 
   it.each([
