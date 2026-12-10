@@ -6074,6 +6074,69 @@ pub(crate) mod tests {
         assert_eq!(ids, VISIBLE_CODEX_READ_IDS);
     }
 
+    fn assert_mcp_codex_tie_order(tokenizer: &str, query: &str) {
+        use grimodex_db::codex_fts::flush_codex_fts_dirty;
+
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Synthetic");
+        // MCP always queries codex_fts; vary its tokenizer only in this fixture.
+        conn.execute_batch(
+            &grimodex_core::workspace_schema::CODEX_FTS_V55_DDL
+                .replace("tokenize='trigram'", &format!("tokenize='{tokenizer}'")),
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO codex_entries(rowid, id, project_id, type, name) VALUES
+                (42, 'z', 'p1', 'character', 'synthetic studies'),
+                (84, 'a', 'p1', 'character', 'synthetic studies'),
+                (126, 'm', 'p1', 'character', 'synthetic studies');",
+        )
+        .unwrap();
+        let hits = || {
+            let tied: bool = conn
+                .query_row(
+                    "SELECT count(*) = 3 AND min(rank) = max(rank) FROM codex_fts WHERE codex_fts MATCH ?1",
+                    [query],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(tied, "{tokenizer}: fixture must have three equal scores");
+            (1..=3)
+                .map(|limit| {
+                    search_fts(&conn, "p1", query, "codex", limit)
+                        .unwrap()
+                        .into_iter()
+                        .map(|hit| hit.id)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flush_codex_fts_dirty(&conn).unwrap(), 3);
+        let before = hits();
+        assert_eq!(before, [vec!["z"], vec!["z", "a"], vec!["z", "a", "m"]]);
+        conn.execute(
+            "UPDATE codex_entries SET name = 'Synthetic studies' WHERE id = 'z'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(flush_codex_fts_dirty(&conn).unwrap(), 1);
+        assert_eq!(
+            hits(),
+            before,
+            "{tokenizer}: after reindexing the first entry"
+        );
+    }
+
+    #[test]
+    fn mcp_codex_rank_ties_trigram() {
+        assert_mcp_codex_tie_order("trigram", "studies");
+    }
+
+    #[test]
+    fn mcp_codex_rank_ties_porter() {
+        assert_mcp_codex_tie_order("porter unicode61", "study");
+    }
+
     #[test]
     fn search_codex_pending_reads_current_plain_text_without_writing() {
         let conn = make_simple_db();

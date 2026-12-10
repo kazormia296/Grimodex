@@ -2728,6 +2728,31 @@ describe("prompt injection hardening", () => {
       expect(result.prompt).not.toContain(`</${PROMPT_DATA_TAGS.chronicle}>`);
     });
 
+    it.each([
+      [
+        "ja",
+        "ここに並べた出来事は、件数の上限で選んだ一部です。ここに無い出来事が、起きていないとは限りません。",
+      ],
+      [
+        "en",
+        "The events listed here are only a selection, limited by count. An event missing from this list may still have happened.",
+      ],
+    ] as const)(
+      "explains the event selection in the chronicle introduction (%s)",
+      (lang, intro) => {
+        const text = "- Coronation";
+        const result = buildSystemPrompt({
+          scene: { id: "s1", title: "t", content: "本文" },
+          chronicleSnapshotText: text,
+          lang,
+        });
+        const tag = PROMPT_DATA_TAGS.chronicle;
+        const block = result.prompt.split(`<${tag}>`)[1]?.split(`</${tag}>`)[0];
+        expect(block).toContain(intro);
+        expect(block?.trimEnd().endsWith(text)).toBe(true);
+      },
+    );
+
     it("excludeLayers CHRONICLE removes the chronicle layer", () => {
       const result = buildSystemPrompt({
         scene: { id: "s1", title: "t", content: "本文" },
