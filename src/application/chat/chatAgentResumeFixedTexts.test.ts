@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { AGENT_RUN_FIXED_TEXT_LOCALES } from "@/../electron/shared/agentRunFixedTextLocales";
 import {
   AGENT_RUN_FIXED_TEXT_KEYS,
   FIXED_TEXT_MAX_BYTES,
@@ -17,25 +18,31 @@ afterEach(async () => {
 it.each([
   ["ja", "作者が拒否したため、この書き換えは実行していません。"],
   ["en", "The author rejected this change, so nothing was changed."],
-])("%s の固定の文は、main の要求の検査を通る", async (language, rejected) => {
-  await i18next.changeLanguage(language);
-  const fixedTexts = readResumeFixedTexts();
+] as const)(
+  "%s の固定の文は、main の要求の検査を通る",
+  async (language, rejected) => {
+    await i18next.changeLanguage(language);
+    const fixedTexts = readResumeFixedTexts();
 
-  expect(Object.keys(fixedTexts ?? {})).toEqual([...AGENT_RUN_FIXED_TEXT_KEYS]);
-  expect(fixedTexts?.rejected).toBe(rejected);
-  expect(
-    parseAgentRunResumeRequest("agent_run_resume", {
-      projectId: "project",
-      chatSessionId: "session",
-      expectedWorkspacePath: "/workspace",
-      runId: "run",
-      expectedVersion: 3,
-      operationId: "operation",
-      requestId: "operation",
-      fixedTexts,
-    })?.fixedTexts,
-  ).toEqual(fixedTexts);
-});
+    expect(Object.keys(fixedTexts ?? {})).toEqual([
+      ...AGENT_RUN_FIXED_TEXT_KEYS,
+    ]);
+    expect(fixedTexts).toStrictEqual(AGENT_RUN_FIXED_TEXT_LOCALES[language]);
+    expect(fixedTexts?.rejected).toBe(rejected);
+    expect(
+      parseAgentRunResumeRequest("agent_run_resume", {
+        projectId: "project",
+        chatSessionId: "session",
+        expectedWorkspacePath: "/workspace",
+        runId: "run",
+        expectedVersion: 3,
+        operationId: "operation",
+        requestId: "operation",
+        fixedTexts,
+      })?.fixedTexts,
+    ).toEqual(fixedTexts);
+  },
+);
 
 // main の状態の照会は、上限の長さの代わりの文で大きさを見積もる（DR-A3R-22 の 5）。
 // JSON にすると伸びる文や、上限に近い文を足すと、その見積もりが成り立たなくなる。

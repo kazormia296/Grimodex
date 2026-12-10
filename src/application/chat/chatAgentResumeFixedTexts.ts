@@ -6,7 +6,7 @@ import { ensureAgentApprovalTranslations } from "@/features/chat/components/agen
 import i18next from "@/lib/i18n";
 
 /**
- * 再開の claim に載せる固定の結果の文（表示中の言語）。main は訳文を持たない。
+ * 再開の claim に載せる固定の結果の文（表示中の言語）。main は同梱の正本と照合する。
  * 1 つでも欠ければ載せない。載せない要求は main が claim の前に断る。
  */
 export function readResumeFixedTexts(): AgentRunFixedTexts | undefined {

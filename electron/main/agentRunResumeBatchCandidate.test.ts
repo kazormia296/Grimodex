@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
 import { isAgentRunResumeResponse } from "../shared/agentRunResumeWire.js";
 import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
@@ -21,13 +22,7 @@ const request = {
   projectId: "project",
   chatSessionId: "chat",
   runId: "run",
-  fixedTexts: {
-    alreadyExecuted: "実行済み",
-    executionFailed: "失敗",
-    rejected: "却下",
-    notExecuted: "未実行",
-    staleResult: "古い結果",
-  },
+  fixedTexts: AGENT_RUN_FIXED_TEXT_LOCALES.ja,
 } satisfies Request;
 
 function fixture() {
@@ -241,7 +236,7 @@ it("fixedTexts がなければ読みもチェックも始めない", async () =>
   expect(f.check).not.toHaveBeenCalled();
 });
 
-it("承認の却下を読み、要求の固定文で結果を組み立てる", async () => {
+it("承認の却下を読み、正規の固定文で結果を組み立てる", async () => {
   const f = fixture();
   f.view.waitingFor = "approval";
   f.state.checkpoint.phase = "approval";

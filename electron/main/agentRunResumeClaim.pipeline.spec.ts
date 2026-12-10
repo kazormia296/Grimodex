@@ -14,6 +14,7 @@ import {
   parseAgentApprovalGetResult,
 } from "../shared/agentApprovalChannel.js";
 import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
+import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import { AGENT_RUN_RESUME_ACK_REPLY_MS } from "../shared/agentRunLimits.js";
 import {
@@ -125,13 +126,7 @@ const writeTool = {
 };
 const readTool = { id: "read", name: "get_scene", input: { sceneId: "scene" } };
 const entryId = "fixture-hidden-entry";
-const fixedTexts = {
-  alreadyExecuted: "実行済み",
-  executionFailed: "失敗",
-  rejected: "却下",
-  notExecuted: "未実行",
-  staleResult: "古い結果",
-};
+const fixedTexts = AGENT_RUN_FIXED_TEXT_LOCALES.ja;
 const notResumable = { ok: true, value: { status: "not_resumable" } };
 const recorded = { ok: true, value: { status: "recorded" } };
 const unrecordedAck = { ok: true, value: { status: "unrecorded" } };
