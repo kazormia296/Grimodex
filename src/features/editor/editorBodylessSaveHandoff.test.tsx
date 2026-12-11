@@ -1536,9 +1536,11 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
       documentKey: { kind: "codex", id: d.id, phaseId: "phase-1" },
     });
     expect(pane.queryByTestId("scene-meta-panel")).toBeNull();
+    const entry = h.row as unknown as CodexEntry;
     const view = render(
       <DetailsTab
-        entry={h.row as unknown as CodexEntry}
+        entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
         summary=""
         onSummaryChange={() => {}}
         onContentChange={() => {}}
@@ -1602,15 +1604,18 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     return d;
   }
 
-  const tab = () =>
-    render(
+  const tab = () => {
+    const entry = h.row as unknown as CodexEntry;
+    return render(
       <DetailsTab
-        entry={h.row as unknown as CodexEntry}
+        entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
         summary=""
         onSummaryChange={() => {}}
         onContentChange={() => {}}
       />,
     );
+  };
 
   async function openCenter(d: Doc, text = "phase.") {
     const before = h.editors.length;

@@ -15,6 +15,11 @@ import { searchCodexEntries } from "../search";
 import type { CodexEntryPhase } from "../phaseApi";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
 import { DetailsTab } from "./DetailsTab";
+import { CodexDetailContent } from "./CodexDetailContent";
+import * as tracking from "./TrackingTab";
+import * as chatApi from "@/features/chat/chatApi";
+import * as policyGuard from "@/features/ai-policy/policyGuard";
+import * as licenseGate from "@/features/license/gate";
 import {
   AlreadyNotifiedSaveError,
   discardAllAutoSaves,
@@ -29,16 +34,9 @@ import {
 } from "@/features/editor/editorSaveRegistry";
 import { createEditorInstanceId } from "@/features/editor/document/documentKey";
 
-const generate = vi.hoisted(() =>
-  vi.fn<(name: string, text: string) => Promise<string>>(),
-);
-vi.mock("@/features/chat/chatApi", () => ({
-  generateSynopsisFromContent: generate,
-}));
-vi.mock("@/features/ai-policy/policyGuard", () => ({
-  blockIfPolicyOff: () => false,
-}));
-vi.mock("@/features/license/gate", () => ({ blockIfUnlicensed: () => false }));
+const generate = vi.spyOn(chatApi, "generateSynopsisFromContent");
+vi.spyOn(policyGuard, "blockIfPolicyOff").mockReturnValue(false);
+vi.spyOn(licenseGate, "blockIfUnlicensed").mockReturnValue(false);
 
 vi.mock("./CodexContentEditor", () => ({
   CodexContentEditor: ({
@@ -194,18 +192,12 @@ const entry: CodexEntry = {
 describe("DetailsTab Base の概要生成", () => {
   const buttonId = "codex-generate-summary";
   const base = { ...entry, summary: "", content: summaryDocFromPlain("本文") };
-  function Tab({
-    mode = base.contextMode,
-    draftModeRef,
-  }: {
-    mode?: string;
-    draftModeRef?: { current: string };
-  }) {
+  function Tab({ mode = base.contextMode }: { mode?: string }) {
     const [summary, setSummary] = useState("");
     return (
       <DetailsTab
         entry={{ ...base, contextMode: mode }}
-        draftContextModeRef={draftModeRef}
+        draftContextModeRef={{ current: mode }}
         summary={summary}
         onSummaryChange={setSummary}
         onContentChange={vi.fn()}
@@ -240,15 +232,48 @@ describe("DetailsTab Base の概要生成", () => {
     },
   );
 
-  it.each(["詳細欄", "一覧", "選択項目", "補完候補"])(
+  it("親で除外を選んだ直後、再描画前に概要生成を押しても送らない", ({
+    onTestFinished,
+  }) => {
+    // 二つのタブは排他なので、追跡タブに渡った設定変更操作だけを保持する。
+    const trackingTab = vi
+      .spyOn(tracking, "TrackingTab")
+      .mockReturnValue(<></>);
+    const { update } = useCodexStore.getState();
+    onTestFinished(() => {
+      trackingTab.mockRestore();
+      useCodexStore.setState({ update });
+    });
+    useCodexStore.setState({
+      update: async () => ({ persisted: true, version: 1 }),
+    });
+    const props = { entry: base, onDelete: vi.fn() };
+    const { rerender } = render(
+      <CodexDetailContent {...props} activeTab="tracking" />,
+    );
+    const { onContextModeChange } = trackingTab.mock.lastCall![0];
+    rerender(<CodexDetailContent {...props} activeTab="details" />);
+    const button = screen.getByTestId(buttonId);
+    return Promise.resolve(
+      act(async () => {
+        onContextModeChange("hidden");
+        expect(screen.getByTestId(buttonId)).toBe(button);
+        expect(button).toBeEnabled();
+        button.click();
+      }),
+    ).then(() => {
+      expect(generate).not.toHaveBeenCalled();
+      expect(screen.queryByTestId(buttonId)).toBeNull();
+    });
+  });
+
+  it.each(["一覧", "選択項目", "補完候補"])(
     "描画後に%sだけを除外にしても送らない",
     (source) => {
-      const draftModeRef = { current: base.contextMode };
-      render(<Tab draftModeRef={draftModeRef} />);
+      render(<Tab />);
       const button = screen.getByTestId(buttonId);
       const hidden = { ...base, contextMode: "hidden" };
       act(() => {
-        if (source === "詳細欄") draftModeRef.current = "hidden";
         if (source === "一覧") useCodexStore.setState({ entries: [hidden] });
         if (source === "選択項目")
           useCodexStore.getState().setSelectedEntry(hidden);
@@ -257,8 +282,7 @@ describe("DetailsTab Base の概要生成", () => {
         button.click();
       });
       expect(generate).not.toHaveBeenCalled();
-      if (source !== "詳細欄")
-        expect(screen.queryByTestId(buttonId)).toBeNull();
+      expect(screen.queryByTestId(buttonId)).toBeNull();
     },
   );
 
@@ -359,6 +383,7 @@ describe("DetailsTab Phase preview", () => {
     render(
       <DetailsTab
         entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
         summary={entry.summary ?? ""}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
@@ -377,6 +402,7 @@ describe("DetailsTab Phase preview", () => {
     const { container } = render(
       <DetailsTab
         entry={{ ...entry, summary }}
+        draftContextModeRef={{ current: entry.contextMode }}
         summary={summary}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
@@ -403,6 +429,7 @@ describe("DetailsTab Phase preview", () => {
       render(
         <DetailsTab
           entry={{ ...entry, summary }}
+          draftContextModeRef={{ current: entry.contextMode }}
           summary={summary}
           onSummaryChange={vi.fn()}
           onContentChange={vi.fn()}
@@ -439,6 +466,7 @@ describe("DetailsTab Phase preview", () => {
     render(
       <DetailsTab
         entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
         summary={entry.summary ?? ""}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
@@ -466,6 +494,7 @@ describe("DetailsTab Phase preview", () => {
     render(
       <DetailsTab
         entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
         summary={entry.summary ?? ""}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
@@ -523,6 +552,7 @@ describe("DetailsTab Phase preview", () => {
     render(
       <DetailsTab
         entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
         summary={entry.summary ?? ""}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
@@ -565,6 +595,7 @@ describe("DetailsTab Phase preview", () => {
     render(
       <DetailsTab
         entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
         summary={entry.summary ?? ""}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
@@ -615,6 +646,7 @@ describe("DetailsTab Phase preview", () => {
     render(
       <DetailsTab
         entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
         summary={entry.summary ?? ""}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
@@ -662,6 +694,7 @@ describe("DetailsTab Phase preview", () => {
     const { rerender } = render(
       <DetailsTab
         entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
         summary={entry.summary ?? ""}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
@@ -699,6 +732,7 @@ describe("DetailsTab Phase preview", () => {
     rerender(
       <DetailsTab
         entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
         summary={entry.summary ?? ""}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
@@ -722,6 +756,7 @@ describe("DetailsTab Phase preview", () => {
     render(
       <DetailsTab
         entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
         summary={entry.summary ?? ""}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
@@ -787,6 +822,7 @@ describe("DetailsTab Phase preview", () => {
     render(
       <DetailsTab
         entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
         summary={entry.summary ?? ""}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
@@ -841,6 +877,7 @@ describe("DetailsTab Phase preview", () => {
     render(
       <DetailsTab
         entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
         summary={entry.summary ?? ""}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
@@ -892,6 +929,7 @@ describe("DetailsTab Phase preview", () => {
       render(
         <DetailsTab
           entry={entry}
+          draftContextModeRef={{ current: entry.contextMode }}
           summary={entry.summary ?? ""}
           onSummaryChange={vi.fn()}
           onContentChange={vi.fn()}

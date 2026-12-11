@@ -763,6 +763,7 @@ it("欄の競合を項目・場面の守りに数えず、保持は段階の帯�
   render(
     <DetailsTab
       entry={entry}
+      draftContextModeRef={{ current: entry.contextMode }}
       summary={entry.summary ?? ""}
       onSummaryChange={vi.fn()}
       onContentChange={vi.fn()}

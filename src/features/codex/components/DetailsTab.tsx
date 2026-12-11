@@ -69,7 +69,7 @@ import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage
 
 interface DetailsTabProps {
   entry: CodexEntry;
-  draftContextModeRef?: React.RefObject<string>;
+  draftContextModeRef: React.RefObject<string>;
   summary: string;
   onSummaryChange: (value: string) => void;
   onContentChange: (
@@ -1166,7 +1166,7 @@ export function DetailsTab({
                 if (blockIfUnlicensed()) return;
                 if (
                   summaryHidden(
-                    draftContextModeRef?.current ?? entry.contextMode,
+                    draftContextModeRef.current,
                     useCodexStore.getState(),
                   )
                 )
