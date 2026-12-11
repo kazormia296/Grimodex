@@ -42,16 +42,21 @@ function extractUnplacedText(content: UnplacedBeat["content"]): string {
 export function buildPendingBeatsSection(
   input: BuildPendingBeatsInput,
 ): string {
-  const {
-    sceneDocJson,
+  return formatPendingBeatsSection(
+    listPlacedBeatsFromJson(input.sceneDocJson),
+    input,
+  );
+}
+
+export function formatPendingBeatsSection(
+  allPlaced: ReturnType<typeof listPlacedBeatsFromJson>,
+  {
     unplacedBeats,
     resolveCharacterName,
     currentBeatId,
     scenePovCharacterId,
-  } = input;
-
-  const allPlaced = listPlacedBeatsFromJson(sceneDocJson);
-
+  }: Omit<BuildPendingBeatsInput, "sceneDocJson">,
+): string {
   let pendingPlaced = allPlaced;
   if (currentBeatId !== null) {
     const currentIndex = allPlaced.findIndex((b) => b.beatId === currentBeatId);

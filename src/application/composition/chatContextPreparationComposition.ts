@@ -57,6 +57,7 @@ import {
 } from "@/features/chat/context/sources/sceneContextSource";
 import {
   createNonSceneContextSourceDeps,
+  type AggregatedSceneResult,
   type NonSceneContextSourceDeps,
 } from "@/features/chat/context/sources/nonSceneContextSource";
 import type { ChatContextPlan } from "@/features/chat/context/types";
@@ -98,7 +99,8 @@ import {
   useUnplacedBeatsStore,
   type UnplacedBeat,
 } from "@/features/editor/beat/unplacedBeatsStore";
-import { buildPendingBeatsSection } from "@/features/editor/beat/pendingBeatsContext";
+import { formatPendingBeatsSection } from "@/features/editor/beat/pendingBeatsContext";
+import { listPlacedBeatsFromJson } from "@/features/editor/beat/listPlacedBeats";
 import { useMapStore } from "@/features/map/mapStore";
 import {
   getMapBoard,
@@ -723,10 +725,7 @@ async function buildAggregatedScene(input: {
   injectBeats: boolean;
   agentMode: boolean;
   exposure?: InjectionExposureEvidence;
-}): Promise<{
-  aggregatedScene: { id: string; title: string; content: string };
-  aggregatedDetected: CodexContextEntry[];
-} | null> {
+}): Promise<AggregatedSceneResult | null> {
   const {
     anchorId,
     anchorTitle,
@@ -842,7 +841,11 @@ async function buildAggregatedScene(input: {
   }
 
   if (canTier2) {
-    const beatSectionBySceneId = new Map<string, string>();
+    const sections = new Map<
+      string,
+      (hidden?: ReadonlySet<string>) => string
+    >();
+    const povIds = new Set<string>();
     if (injectBeats && descendants.length > 0) {
       const loaded = await loadScenesFull(
         descendants.map((scene) => scene.id),
@@ -851,9 +854,9 @@ async function buildAggregatedScene(input: {
       );
       const resolveCharacterName = (id: string): string | null => {
         const name = allEntries.find((entry) => entry.id === id)?.name ?? null;
-        if (AGENT_RUN_NOTIFY_ENABLED && name && input.exposure) {
+        if (name) povIds.add(id);
+        if (AGENT_RUN_NOTIFY_ENABLED && name && input.exposure)
           input.exposure.aggregateBeatHasPov = true;
-        }
         return name;
       };
       for (const scene of descendants) {
@@ -877,28 +880,43 @@ async function buildAggregatedScene(input: {
         } catch {
           unplacedBeats = [];
         }
-        const section = buildPendingBeatsSection({
-          sceneDocJson: sceneDocument,
-          unplacedBeats,
-          resolveCharacterName,
-          currentBeatId: null,
-          scenePovCharacterId: scene.povCharacterId ?? null,
-        });
-        if (section) beatSectionBySceneId.set(scene.id, section);
+        const placed = listPlacedBeatsFromJson(sceneDocument);
+        if (!placed.length && !unplacedBeats.length) continue;
+        sections.set(scene.id, (hidden) =>
+          formatPendingBeatsSection(placed, {
+            unplacedBeats,
+            resolveCharacterName: (id) =>
+              hidden?.has(id) ? null : resolveCharacterName(id),
+            currentBeatId: null,
+            scenePovCharacterId: scene.povCharacterId ?? null,
+          }),
+        );
       }
     }
-    const parts = isProjectGrouped
-      ? buildProjectParts("tier2", new Map(), beatSectionBySceneId)
-      : descendants.map((scene) =>
-          formatAggregatedSceneSynopsis(
-            scene,
-            activeSceneId,
-            beatSectionBySceneId.get(scene.id),
-          ),
-        );
-    if (parts.length === 0) return null;
-    const joined = `${tier2Preface}\n\n${parts.join("\n\n")}`;
+    const render = (hidden?: ReadonlySet<string>) => {
+      const beatSectionBySceneId = new Map(
+        Array.from(sections, ([id, section]) => [id, section(hidden)] as const),
+      );
+      const parts = isProjectGrouped
+        ? buildProjectParts("tier2", new Map(), beatSectionBySceneId)
+        : descendants.map((scene) =>
+            formatAggregatedSceneSynopsis(
+              scene,
+              activeSceneId,
+              beatSectionBySceneId.get(scene.id),
+            ),
+          );
+      return parts.length ? `${tier2Preface}\n\n${parts.join("\n\n")}` : "";
+    };
+    const joined = render();
+    if (!joined) return null;
     return {
+      contentWithoutHiddenPovs: (hidden) => {
+        if (![...povIds].some((id) => hidden.has(id))) return joined;
+        if (AGENT_RUN_NOTIFY_ENABLED && input.exposure)
+          input.exposure.aggregateBeatHasPov = false;
+        return render(hidden);
+      },
       aggregatedScene: { id: anchorId, title: anchorTitle, content: joined },
       aggregatedDetected: await detectFromJoined(joined),
     };
@@ -1028,6 +1046,7 @@ export async function buildChronicleSnapshotTextForScene(
   mentionedCodexIds: string[],
   enabled: boolean,
   exposure?: InjectionExposureEvidence,
+  rereadHidden?: ReadonlySet<string>,
 ): Promise<string | undefined> {
   if (!enabled) return undefined;
   const events = await listEvents(projectId);
@@ -1083,7 +1102,10 @@ export async function buildChronicleSnapshotTextForScene(
       return undefined;
     }
   }
-  const visible = dropHiddenCodexFromChronicleInput(args, hidden);
+  const visible = dropHiddenCodexFromChronicleInput(
+    args,
+    new Set([...hidden, ...(rereadHidden ?? [])]),
+  );
   if (AGENT_RUN_NOTIFY_ENABLED && exposure) {
     // 人物選定で落ちる候補も含めて、Codex が出た可能性を残す。
     exposure.chronicleHasCodex = Boolean(
@@ -1215,6 +1237,7 @@ function createProductionSceneSourceDeps(input: {
       request,
       language,
       codexNames,
+      hiddenIds,
       sceneCodexIds,
       mentionedCodexIds,
       exposure,
@@ -1229,6 +1252,7 @@ function createProductionSceneSourceDeps(input: {
         mentionedCodexIds,
         request.settings.chronicleEnabled,
         exposure,
+        hiddenIds,
       ),
     buildPlotThreadScenes: (projectId, sceneId) =>
       projectId === input.projectId && sceneId === input.sceneId

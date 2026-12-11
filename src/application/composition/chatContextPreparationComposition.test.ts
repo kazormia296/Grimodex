@@ -40,6 +40,9 @@ const m = vi.hoisted(() => ({
   sceneContent: vi.fn(),
   scenesFull: vi.fn(),
   entries: vi.fn(),
+  match: vi.fn(async (input: string, rows: CodexContextEntry[]) =>
+    rows.filter((row) => input.includes(row.name)),
+  ),
   phases: vi.fn(),
   details: vi.fn(),
   relations: vi.fn(),
@@ -105,8 +108,7 @@ vi.mock("@/features/codex/detailApi", async (original) => ({
 }));
 vi.mock("@/features/codex/rustMatcher", async (original) => ({
   ...(await original()),
-  findMentionedEntriesAsync: async (input: string, rows: CodexContextEntry[]) =>
-    rows.filter((row) => input.includes(row.name)),
+  findMentionedEntriesAsync: m.match,
 }));
 vi.mock("@/features/codex/codexRelationApi", async (original) => ({
   ...(await original()),
@@ -1025,6 +1027,101 @@ describe("最初の送信に採択された Codex の露出", () => {
       expectExposure(await prepare(), [row], true);
     },
   );
+
+  it("再読で隠れた起点を関係経由にも年表の参加者にも戻さない", async () => {
+    const seed = codex("withheld-id", "除外起点", { contextMode: "always" });
+    const other = codex("other", "隠れた起点だけの関係先");
+    const kept = codex("keep", "公開項目", { contextMode: "always" });
+    m.entries
+      .mockResolvedValueOnce([seed, other, kept])
+      .mockResolvedValue([{ ...seed, contextMode: "hidden" }, other, kept]);
+    m.relations.mockResolvedValue(
+      [other, kept].map((row) => ({
+        fromCodexId: seed.id,
+        toCodexId: row.id,
+        label: "除外経由",
+        directionality: "directed",
+      })),
+    );
+    useTreeStore.setState({
+      nodes: [
+        folder,
+        { ...scene, chronicleStartTime: 100, chronicleStartGranularity: "day" },
+      ],
+    });
+    setChronicleRows([
+      event({
+        primaryCodexId: seed.id,
+        startTime: 10,
+        startGranularity: "day",
+      }),
+    ]);
+    const { prompt } = await prepare();
+    expect(prompt).toContain(kept.name);
+    expect(prompt).toContain("秘密の出来事");
+    expect(prompt).not.toMatch(
+      /除外起点|withheld-id|隠れた起点だけの関係先|除外経由/,
+    );
+  });
+
+  it("集約 Beat の本文・公開視点を残し、再読した段階で隠れた視点だけを送らない", async () => {
+    const hidden = codex("h", "除外視点", {
+      summary: "除外概要",
+      content: prosemirror("除外本文"),
+    });
+    const kept = codex("k", "公開視点");
+    m.entries
+      .mockResolvedValueOnce([hidden, kept])
+      .mockResolvedValue([{ ...hidden, contextMode: "hidden" }, kept]);
+    useTabStore.setState({
+      activeTabId: hidden.id,
+      tabs: [{ nodeId: hidden.id, contentType: "codex", isPreview: false }],
+    });
+    m.details.mockResolvedValue([
+      {
+        entryId: kept.id,
+        definitionId: "ref",
+        fieldName: "参照",
+        fieldType: "codex_reference",
+        value: hidden.id,
+      },
+    ]);
+    const beats = [hidden, kept].map((row) => ({
+      id: `beat-${row.id}`,
+      beatType: "free",
+      pov: row.id,
+      collapsed: false,
+      content: [{ type: "text", text: `本文-${row.id}` }],
+    }));
+    const placed = {
+      type: "sceneBeat",
+      attrs: { id: "placed", beatType: "free", pov: hidden.id },
+      content: [{ type: "text", text: "配置済み本文" }],
+    };
+    m.scenesFull.mockResolvedValue(
+      new Map([
+        [
+          scene.id,
+          {
+            content: JSON.stringify({ type: "doc", content: [placed] }),
+            unplacedBeatsDoc: JSON.stringify(beats),
+          },
+        ],
+      ]),
+    );
+    const { prompt } = await prepare({
+      chatScope: "folder",
+      effectiveSceneId: null,
+      scopeAnchorId: folder.id,
+      includeBodies: false,
+    });
+    expect(m.scenesFull).toHaveBeenCalledTimes(1);
+    expect(m.match).toHaveBeenCalledTimes(1);
+    expect(prompt).toContain("配置済み本文");
+    expect(prompt).toContain("本文-h");
+    expect(prompt).toContain("POV: 公開視点");
+    expect(prompt).not.toMatch(/除外視点|除外概要|除外本文/);
+  });
 
   it.each(["scene", "folder", "project", "thread"] as const)(
     "%s の保留ビートに出た POV 名の記録の欠けを示す",

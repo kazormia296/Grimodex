@@ -664,6 +664,129 @@ describe("collectSceneContext", () => {
     );
   });
 
+  it.each([false, true])(
+    "カスタム note の異名リンクを再読の除外時だけ落とす（除外: %s）",
+    async (hidden) => {
+      const kept = entry({ id: "k", name: "公開項目", contextMode: "always" });
+      const note = entry({
+        id: "n",
+        type: "note",
+        name: "注釈先",
+        parentId: kept.id,
+        contextMode: hidden ? "always" : "mentioned",
+        summary: summaryDocFromPlain("注釈概要"),
+        content: doc("注釈本文"),
+      });
+      const result = await collectSceneContext(
+        request({
+          purpose: "send",
+          prefetch: false,
+          sceneContent: "別の語句",
+          sceneContentJson: semanticDoc("別の語句", note.id, "旧名"),
+          activeTabId: hidden ? note.id : undefined,
+        }),
+        {
+          ...phaseDeps([], {
+            contextDetails: [
+              {
+                entryId: kept.id,
+                definitionId: "ref",
+                fieldName: "参照",
+                fieldType: "codex_reference",
+                value: note.id,
+              },
+            ],
+          }),
+          listTreeNodes: () => [{ ...sceneNode, povCharacterId: note.id }],
+          listCodexContextMetadata: async () => [note, kept],
+          listCodexEntriesByIds: async (_project, ids) => {
+            expect(ids.includes(note.id)).toBe(hidden);
+            return hidden ? [kept, { ...note, contextMode: "hidden" }] : [kept];
+          },
+          loadMapBoardMarkdown: async (_req, rows) =>
+            rows.map((row) => row.name).join(" "),
+        },
+      );
+      const { prompt } = buildSystemPrompt(result.promptInput);
+      expect(prompt).toContain("公開項目");
+      expect(prompt).toContain("別の語句");
+      if (hidden) expect(prompt).not.toMatch(/注釈先|注釈概要|注釈本文/);
+      else expect(prompt).toContain('"別の語句" → 注釈先');
+    },
+  );
+
+  it("先頭の子の除外で予算外だった索引のみの子を繰り上げない", async () => {
+    const root = entry({ id: "root", name: "公開親", contextMode: "always" });
+    const first = entry({
+      id: "a",
+      name: "先頭の子",
+      parentId: root.id,
+      contextMode: "always",
+      summary: summaryDocFromPlain("長い概要".repeat(10_000)),
+    });
+    const next = entry({ id: "b", name: "枠外の子", parentId: root.id });
+    const result = await collectSceneContext(
+      request({ purpose: "send", prefetch: false }),
+      {
+        ...phaseDeps([]),
+        listCodexContextMetadata: async () => [root, first, next],
+        listCodexEntriesByIds: async (_project, ids) => {
+          expect(ids).not.toContain(next.id);
+          return [root, { ...first, contextMode: "hidden", summary: null }];
+        },
+      },
+    );
+    const { prompt } = buildSystemPrompt(result.promptInput);
+    expect(prompt).toContain(root.name);
+    expect(prompt).not.toMatch(/先頭の子|枠外の子/);
+  });
+
+  it("関係先を再読で落としても13件目を読みも送信もしない", async () => {
+    const seed = entry({ id: "seed", name: "起点", contextMode: "always" });
+    const targets = Array.from({ length: 13 }, (_, i) =>
+      entry({ id: `id-${i}`, name: `関連[${i}]` }),
+    );
+    const rows = [seed, ...targets];
+    const result = await collectSceneContext(
+      request({ purpose: "send", prefetch: false }),
+      {
+        ...phaseDeps([]),
+        listCodexContextMetadata: async () => rows,
+        listCodexRelations: async () =>
+          targets.map((row) => ({
+            id: row.id,
+            projectId: seed.projectId,
+            fromCodexId: seed.id,
+            toCodexId: row.id,
+            relationType: "ally",
+            label: "ally",
+            directionality: "directed",
+            inverseLabel: null,
+            semanticKey: row.id,
+            version: 1,
+            depthHint: null,
+            sourceMapEdgeId: null,
+            createdAt: NOW,
+            updatedAt: NOW,
+          })),
+        listCodexEntriesByIds: async (_project, ids) => {
+          expect(ids).not.toContain(targets[12]!.id);
+          return rows
+            .filter((e) => ids.includes(e.id))
+            .map((e) =>
+              e === targets[0] ? { ...e, contextMode: "hidden" } : e,
+            );
+        },
+      },
+    );
+    expect(result.promptInput.relationCodexEntries?.map((e) => e.id)).toEqual(
+      targets.slice(1, 12).map((e) => e.id),
+    );
+    const { prompt } = buildSystemPrompt(result.promptInput);
+    expect(prompt).toContain("関連[1]");
+    expect(prompt).not.toMatch(/関連\[(0|12)\]/);
+  });
+
   it("selects a mentioned Codex entry from a semantic Mark and exposes its live-name mapping", async () => {
     const elara = entry({ id: "elara", name: "Elara" });
     const result = await collectSceneContext(
