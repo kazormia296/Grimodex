@@ -1,7 +1,7 @@
 //! 一つの断片の旧行を診断するだけで、保存値や旧行には書き戻さない。
 use crate::{
     projection_range_plan::{plan, Coverage, Document, Outcome, Row},
-    snippet_html_map::{snippet_html_map, stays_string, Region},
+    snippet_html_map::{projection_map, stays_string, Region},
 };
 
 pub(crate) struct Attributes<'a> {
@@ -71,7 +71,7 @@ pub(crate) fn project(
     }
     // 全文で CR/LF（参照も含む）等を排除してから分割する。これなら既存の印と
     // 再結合しても、reader が除去する「改行のみ／改行＋空白二つ」の text は生まれない。
-    let Some(letters) = snippet_html_map(html) else {
+    let Some(letters) = projection_map(html) else {
         return (None, vec![Outcome::DocumentHeld; rows.len()]);
     };
     let mut text = String::new();

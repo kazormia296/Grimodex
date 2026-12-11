@@ -9,10 +9,44 @@
     "candidate": "<p>x<strong><span data-authorship=\"ai\" source=\"ai\" timestamp=\"t-1\" model=\"p/m\" chatmessageid=\"q&quot;&amp;r\" traceid=\"id-1\">A&amp;</span></strong><span data-authorship='human' manualoverride='true' originallength='2' toolname='pen' toolversion='v1'>B</span><em><span data-authorship=\"ai\" source=\"ai\" timestamp=\"t-1\" model=\"p/m\" chatmessageid=\"q&quot;&amp;r\" traceid=\"id-1\">😀C</span></em>y</p><p><span data-authorship='unknown' source='unknown'>F</span></p>"
   },
   "code": {
-    "html":"<p><code>X</code>Y</p><pre><code>L&lt;R</code></pre>",
+    "html":"<p><code>X</code>Y</p><pre><code>L&lt;R.v</code></pre><p>Z. R</p>",
     "rows":[{"from":0,"to":2,"source":"ai"},{"from":3,"to":4,"source":"unknown"}],
     "outcomes":["Excluded","New"],
-    "candidate":"<p><code>X</code>Y</p><pre><code>L<span data-authorship=\"unknown\" source=\"unknown\">&lt;</span>R</code></pre>"
+    "candidate":"<p><code>X</code>Y</p><pre><code>L<span data-authorship=\"unknown\" source=\"unknown\">&lt;</span>R.v</code></pre><p>Z. R</p>"
+  },
+  "terminal-code": {
+    "html":"<p><code>X</code>Y</p><pre><code>L&lt;R</code></pre>",
+    "rows":[{"from":0,"to":2,"source":"ai"},{"from":3,"to":4,"source":"unknown"}],"outcomes":["DocumentHeld","DocumentHeld"],"candidate":null
+  },
+  "orphan": {
+    "html":"<div data-type='generated-prose-block' data-beat-id='b'><p><span data-authorship='human'>G</span></p></div><p>LR</p>",
+    "rows":[{"from":1,"to":2,"source":"ai"},{"from":2,"to":3,"source":"unknown"}],"outcomes":["DocumentHeld","DocumentHeld"],"candidate":null
+  },
+  "orphan-modified": {
+    "html":"<p>L</p><div data-type='generated-prose-block' data-modified='true' data-beat-id='b'><p><span data-authorship='human'>G</span></p></div><p>R</p>",
+    "rows":[{"from":0,"to":1,"source":"ai"},{"from":2,"to":3,"source":"unknown"}],"outcomes":["DocumentHeld","DocumentHeld"],"candidate":null
+  },
+  "generated-unmodified": {
+    "html":"<blockquote><div data-type='generated-prose-block'><p>G</p></div></blockquote><p>R</p>","rows":[{"from":1,"to":2,"source":"ai"}],"outcomes":["DocumentHeld"],"candidate":null
+  },
+  "generated-modified": {
+    "html":"<div data-type='generated-prose-block' data-modified='true'><p>G</p></div><p>R</p>","rows":[{"from":0,"to":1,"source":"ai"}],"outcomes":["New"],
+    "candidate":"<div data-type='generated-prose-block' data-modified='true'><p><span data-authorship=\"ai\" source=\"ai\">G</span></p></div><p>R</p>"
+  },
+  "terminal-quote": {
+    "html":"<p>L</p><blockquote><p>R</p></blockquote><!--<p></p>-->","rows":[{"from":0,"to":1,"source":"ai"}],"outcomes":["DocumentHeld"],"candidate":null
+  },
+  "terminal-break": {
+    "html":"<p>L</p><div class='scene-break'>* * *</div>","rows":[{"from":0,"to":1,"source":"ai"}],"outcomes":["DocumentHeld"],"candidate":null
+  },
+  "terminal-generated": {
+    "html":"<p>L</p><div data-type='generated-prose-block' data-modified='true'><p>R</p></div>","rows":[{"from":0,"to":1,"source":"ai"}],"outcomes":["DocumentHeld"],"candidate":null
+  },
+  "autolink": {
+    "html":"<p>https&#58;//x</p><p>R</p>","rows":[{"from":9,"to":10,"source":"ai"}],"outcomes":["DocumentHeld"],"candidate":null
+  },
+  "autolink-domain": {
+    "html":"<p>x<em>&#46;</em>com </p>","rows":[{"from":0,"to":1,"source":"ai"}],"outcomes":["DocumentHeld"],"candidate":null
   },
   "adjacent-safe": {
     "html":"<p>L<span data-authorship='ai' source='ai'>A</span>  BR</p>",

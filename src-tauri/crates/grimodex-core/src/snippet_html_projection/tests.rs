@@ -87,7 +87,7 @@ fn reversed_adjacent_rows_in_deep_quotes_do_not_cross_raw_boundaries() {
         .map(|i| (row(i, i + 1), attrs(&ai)))
         .collect();
     let raw = format!(
-        "{}<p>{}</p>{}",
+        "{}<p>{}</p>{}<p></p>",
         "<blockquote>".repeat(60),
         "X<!--b-->".repeat(rows.len()),
         "</blockquote>".repeat(60)

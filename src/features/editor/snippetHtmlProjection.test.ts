@@ -7,6 +7,8 @@ import {
   getDetailEditorExtensions,
   readDetailContent,
 } from "./detailEditorExtensions";
+import { BEAT_STREAM_META } from "./GeneratedProseBlockNode";
+import { getEditorExtensions } from "./extensions";
 import { centralSchema, readStoredBody } from "./document/readStoredBody";
 import { serializeSnippet } from "./document/saveEditorDocument";
 
@@ -16,8 +18,21 @@ const positive = [
   "adjacent-safe",
   "atoms",
   "attribute-types",
+  "generated-modified",
 ] as const;
+const trailing = [
+  "terminal-code",
+  "terminal-break",
+  "terminal-quote",
+  "terminal-generated",
+] as const;
+const autolink = ["autolink", "autolink-domain"] as const;
 const held = [
+  "orphan",
+  "orphan-modified",
+  "generated-unmodified",
+  ...trailing,
+  ...autolink,
   "terminal-lf",
   "adjacent-lf",
   "existing-lf",
@@ -44,10 +59,17 @@ it("共有する候補・保留の取りこぼしがない", () => {
 function detail(raw: string) {
   const read = readDetailContent(raw);
   if (!read.readable) throw new Error("unreadable");
-  return new Editor({
+  const editor = new Editor({
     extensions: getDetailEditorExtensions(),
     content: read.content,
   });
+  // 詳細欄の mount 後の再適用（useDetailContentGuard.apply）。
+  editor
+    .chain()
+    .setMeta(BEAT_STREAM_META, true)
+    .setContent(read.content, { emitUpdate: false })
+    .run();
+  return editor;
 }
 
 const central = (raw: string) =>
@@ -55,16 +77,23 @@ const central = (raw: string) =>
 
 type Surface = "中央" | "詳細";
 function save(raw: string, surface: Surface) {
-  if (surface === "中央") {
-    const doc = central(raw);
-    doc.check();
-    return { doc, html: serializeSnippet(doc) };
-  }
-  const editor = detail(raw);
+  const editor =
+    surface === "詳細"
+      ? detail(raw)
+      : new Editor({ extensions: getEditorExtensions() });
   try {
+    if (surface === "中央") {
+      editor.commands.setContent(readStoredBody(raw), {
+        emitUpdate: false,
+        errorOnInvalidContent: true,
+      });
+    }
     const doc = editor.state.doc;
     doc.check();
-    return { doc, html: editor.getHTML() };
+    return {
+      doc,
+      html: surface === "中央" ? serializeSnippet(doc) : editor.getHTML(),
+    };
   } finally {
     editor.destroy();
   }
@@ -142,13 +171,18 @@ it.each(positive)("%s: 原文・同じ候補を両方向で二度保存する", 
     [c.html, snapshot(original)],
     [c.candidate, snapshot(original, c)],
   ] as const) {
+    expect(snapshot(central(raw))).toEqual(expected);
     for (const first of ["中央", "詳細"] as const) {
       const a = save(raw, first);
-      const b = save(a.html, first === "中央" ? "詳細" : "中央");
-      for (const doc of [a.doc, b.doc, central(b.html)])
+      for (const doc of [a.doc, central(a.html)])
         expect(snapshot(doc)).toEqual(expected);
-      expect(b.html).toBe(a.html);
-      const dom = new DOMParser().parseFromString(b.html, "text/html");
+      for (const second of ["中央", "詳細"] as const) {
+        const b = save(a.html, second);
+        expect(snapshot(b.doc)).toEqual(expected);
+        expect(snapshot(central(b.html))).toEqual(expected);
+        expect(b.html).toBe(a.html);
+      }
+      const dom = new DOMParser().parseFromString(a.html, "text/html");
       for (const span of dom.querySelectorAll("span[data-authorship]")) {
         expect(span.getAttribute("source")).toBe(
           span.getAttribute("data-authorship"),
@@ -156,6 +190,47 @@ it.each(positive)("%s: 原文・同じ候補を両方向で二度保存する", 
       }
     }
   }
+});
+
+it.each([
+  ["orphan", 0],
+  ["orphan-modified", 1],
+] as const)("%s: 詳細欄で生成ブロックだけが外れる", (id, index) => {
+  const raw = cases[id].html;
+  const original = central(raw);
+  const block = original.child(index);
+  expect(block.attrs.beatId).toBe("b");
+  const { html } = save(raw, "詳細");
+  expect(html).not.toContain("data-beat-id");
+  const saved = central(html);
+  expect(saved.textContent).toBe(original.textContent);
+  expect(saved.child(index).eq(block.firstChild!)).toBe(true);
+  expect(saved.child(index).firstChild!.marks[0].attrs.source).toBe("human");
+});
+
+it("中央への読込は ID のない生成ブロックの modified も変える", () => {
+  const raw = cases["generated-unmodified"].html;
+  expect(central(raw).firstChild!.firstChild!.attrs.modified).toBe(false);
+  const saved = central(save(raw, "中央").html);
+  expect(saved.firstChild!.firstChild!.attrs.modified).toBe(true);
+});
+
+it.each(trailing)("%s: 両保存口で最上位の末尾に空段落が増える", (id) => {
+  const raw = cases[id].html;
+  const before = central(raw).toJSON().content;
+  for (const surface of ["中央", "詳細"] as const) {
+    const saved = central(save(raw, surface).html);
+    expect(saved.toJSON().content.slice(0, -1)).toEqual(before);
+    expect(saved.lastChild!.type.name).toBe("paragraph");
+    expect(saved.lastChild!.content.size).toBe(0);
+  }
+});
+
+it.each(autolink)("%s: 中央への読込で URL の表示文字に link が加わる", (id) => {
+  const raw = cases[id].html;
+  expect(central(raw).firstChild!.firstChild!.marks).toEqual([]);
+  const saved = central(save(raw, "中央").html);
+  expect(saved.firstChild!.firstChild!.marks[0]?.type.name).toBe("link");
 });
 
 // 保留した位置に仮に印を置くとどうなるか。成功候補の組み立てには使わない。
@@ -213,7 +288,7 @@ it("人が5字足した保存値そのものを Rust の旧行ゼロのケース
     editor.commands.insertContentAt(editor.state.doc.content.size - 1, "12345");
     const html = editor.getHTML();
     expect(html).toBe(cases["after-edit"].html);
-    expect(serializeSnippet(central(html))).toBe(html);
+    expect(save(html, "中央").html).toBe(html);
     expect(central(html).firstChild!.lastChild!.marks).toEqual([]);
   } finally {
     editor.destroy();
