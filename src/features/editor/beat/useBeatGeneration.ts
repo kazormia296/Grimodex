@@ -49,13 +49,19 @@ const DEFAULT_MODEL = "claude-sonnet-4-6";
 async function runRoleInference(
   editor: Editor,
   beatId: string,
+  sceneId: string,
   instructions: string,
   auditAuthority: AiOperationAuthority,
   documentKey: DocumentKey | null,
-  isDocumentCurrent?: () => boolean,
+  isDocumentCurrent: () => boolean,
 ): Promise<void> {
-  const settings = useSettingsStore.getState();
-  if (!settings.getBoolean("beat.inferRoles", true)) return;
+  const canInfer = () =>
+    isDocumentCurrent() &&
+    !editor.isDestroyed &&
+    useSettingsStore.getState().getBoolean("beat.inferRoles", true) &&
+    !isInlineAiPhaseBodyBlocked(documentKey) &&
+    !!findBeatById(editor, beatId);
+  if (!canInfer()) return;
 
   // Get the generated prose for this beat.
   // 生成ブロックが消えた瞬間（ユーザーが手動で削除等）に推論をスキップする
@@ -75,15 +81,25 @@ async function runRoleInference(
   const allMentions = extractBeatMentions(editor.state.doc);
   const beatMentions = allMentions.filter((m) => m.beatId === beatId);
   if (beatMentions.length === 0) return;
-  if (isInlineAiPhaseBodyBlocked(documentKey)) return;
+  const visible = await visibleCodexForAi(
+    beatMentions.map((m) => m.codexId),
+    { projectId: auditAuthority.projectId, sceneId },
+  );
+  if (!visible.ids.length || !canInfer()) return;
+  assertAiOperationAuthorityCurrent(
+    auditAuthority,
+    useTreeStore.getState().projectId,
+  );
 
-  // Resolve character names from codex.
+  const allowed = new Set(visible.ids);
   const codexEntries = useCodexStore.getState().entries;
-  const mentions = beatMentions.map((m) => ({
-    codexId: m.codexId,
-    name: codexEntries.find((e) => e.id === m.codexId)?.name ?? m.codexId,
-    currentRole: m.role,
-  }));
+  const mentions = beatMentions
+    .filter((m) => allowed.has(m.codexId))
+    .map((m) => ({
+      codexId: m.codexId,
+      name: codexEntries.find((e) => e.id === m.codexId)?.name ?? m.codexId,
+      currentRole: m.role,
+    }));
 
   const suggestions = await inferMentionRoles({
     beatInstructions: instructions,
@@ -97,39 +113,33 @@ async function runRoleInference(
   // Apply confidence threshold and exclude same-role / hallucinated suggestions.
   // Build a Map first so unknown codexIds returned by the AI are safely
   // rejected in O(1) rather than crashing via non-null assertion.
-  const beatMentionMap = new Map(beatMentions.map((m) => [m.codexId, m]));
-  const threshold = settings.getNumber(
-    "beat.roleInferenceConfidenceThreshold",
-    0.7,
-  );
+  const beatMentionMap = new Map(mentions.map((m) => [m.codexId, m]));
+  const threshold = useSettingsStore
+    .getState()
+    .getNumber("beat.roleInferenceConfidenceThreshold", 0.7);
   const filtered = suggestions.filter((s) => {
     const bm = beatMentionMap.get(s.codexId);
-    return bm !== undefined && s.confidence >= threshold && s.role !== bm.role;
+    return (
+      bm !== undefined && s.confidence >= threshold && s.role !== bm.currentRole
+    );
   });
-  if (filtered.length === 0) return;
-
-  // Orphan check: beat must still exist in doc.
-  if (!findBeatById(editor, beatId)) return;
+  if (filtered.length === 0 || !canInfer()) return;
+  assertAiOperationAuthorityCurrent(
+    auditAuthority,
+    useTreeStore.getState().projectId,
+  );
 
   const entries: RoleSuggestionEntry[] = filtered.map((s) => {
     const bm = beatMentionMap.get(s.codexId)!; // safe: all passed the filter above
     return {
       codexId: s.codexId,
-      name: codexEntries.find((e) => e.id === s.codexId)?.name ?? s.codexId,
-      currentRole: bm.role,
+      name: bm.name,
+      currentRole: bm.currentRole,
       suggestedRole: s.role,
       confidence: s.confidence,
       status: "pending",
     };
   });
-
-  // Re-check immediately before writing to the store. Between the orphan
-  // check above and here, an entries.map() / closure setup runs synchronously
-  // — but the AI request itself is async, so by now `clearBeat` from the
-  // SceneBeatNodeView unmount cleanup may already have wiped this beat's
-  // suggestions. Without this second check the store would be re-populated
-  // with stale entries pointing at a deleted beat.
-  if (!findBeatById(editor, beatId)) return;
 
   useRoleSuggestionsStore.getState().setSuggestions(beatId, entries);
 }
@@ -168,7 +178,12 @@ export function useBeatGeneration(
   // onDone / onError / re-entrant generate() can read+clear it without going
   // through React state (which is async and would race with chunk events).
   const cleanupRef = useRef<(() => void) | null>(null);
-  const releaseCleanup = useCallback(() => cleanupRef.current?.(), []);
+  // 役割推定は本文 stream の release 後にも続くため、世代は別に照合する。
+  const roleGeneration = useRef(0);
+  const releaseCleanup = useCallback(() => {
+    roleGeneration.current++;
+    cleanupRef.current?.();
+  }, []);
 
   // Tear down active listeners when the NodeView unmounts (otherwise a beat
   // deleted mid-stream leaves event listeners alive forever).
@@ -187,6 +202,7 @@ export function useBeatGeneration(
     if (blockIfUnlicensed()) return;
     if (isInlineAiPhaseBodyBlocked(documentKey)) return;
 
+    const generation = ++roleGeneration.current;
     let endStream: (() => void) | undefined;
     let streamCleanup: (() => void) | undefined;
     const release = () => {
@@ -383,10 +399,13 @@ export function useBeatGeneration(
             runRoleInference(
               editor,
               beatId,
+              sceneId,
               instructions,
               auditAuthority,
               documentKey,
-              isDocumentCurrent && (() => isDocumentCurrent(documentKey)),
+              () =>
+                generation === roleGeneration.current &&
+                (isDocumentCurrent?.(documentKey) ?? true),
             ).catch((err) => {
               console.warn("role inference failed", err);
             });
