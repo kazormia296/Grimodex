@@ -24,6 +24,7 @@ import { getCurrentProjectId } from "@/application/project/currentProjectAuthori
 import { resolvedChatTurnRouteAuthorityKey } from "@/features/chat/turn/resolveTurnRoute";
 
 let contextRefreshGeneration = 0;
+let latestPublishingGeneration = 0;
 let inputDraftProvider:
   | (() => {
       markdown: string;
@@ -197,7 +198,11 @@ export function createChatContextStoreActions(
       return parts.join("\n\n---\n\n");
     },
     refreshContextLayers: async (opts) => {
+      const purpose = opts?.purpose ?? "live";
       const refreshGeneration = ++contextRefreshGeneration;
+      // A read-only preview/copy cannot replace an in-flight update of the pills.
+      if (purpose === "live" || purpose === "send")
+        latestPublishingGeneration = refreshGeneration;
       const state = get();
       const seed = opts?.preparationSeed;
       const activeSceneId = seed?.activeSceneId ?? state.activeSceneId;
@@ -253,7 +258,6 @@ export function createChatContextStoreActions(
           : null;
       const projectId =
         seed?.projectId ?? activeProjectId ?? getCurrentProjectId();
-      const purpose = opts?.purpose ?? "live";
       const promptKey = contextPromptKey({
         chatScope,
         scopeAnchorId,
@@ -264,7 +268,10 @@ export function createChatContextStoreActions(
       const localAuthorityIsCurrent = (): boolean => {
         const current = get();
         return (
-          refreshGeneration === contextRefreshGeneration &&
+          refreshGeneration ===
+            (purpose === "live"
+              ? latestPublishingGeneration
+              : contextRefreshGeneration) &&
           (current.activeProjectId ?? getCurrentProjectId()) === projectId &&
           contextPromptKey(current) === promptKey
         );

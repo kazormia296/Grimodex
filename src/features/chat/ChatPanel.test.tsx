@@ -13,6 +13,15 @@ import {
   type CodexApproval,
 } from "./ChatPanel";
 import { useChatStore } from "./chatStore";
+import { ChatInput } from "./components/ChatInput";
+import { registerChatContextPreparation } from "@/application/chat/chatContextPreparation";
+import { chatContextPreparationComposition } from "@/application/composition/chatContextPreparationComposition";
+import * as codexApi from "@/features/codex/api";
+import * as detailApi from "@/features/codex/detailApi";
+import * as phaseApi from "@/features/codex/phaseApi";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import * as projectContext from "@/features/project/contextAtoms";
 import { useAiSettingsStore } from "./store";
 import { DEFAULT_AI_SETTINGS } from "./types";
 import { useLayoutStore } from "@/features/layout/layoutStore";
@@ -262,6 +271,148 @@ describe("ChatPanel", () => {
   beforeEach(() => {
     resetStore();
     vi.clearAllMocks();
+  });
+
+  it("開いたまま Phase のみを保存すると固定・入力中・固定親の子の札が送信プレビューと一致する", async () => {
+    const user = userEvent.setup();
+    const savedChat = useChatStore.getState();
+    const savedPhase = usePhaseStore.getState();
+    const savedHistory = useGlobalHistoryStore.getState();
+    const savedEntries = useCodexStore.getState().entries;
+    const unregister = registerChatContextPreparation(
+      chatContextPreparationComposition,
+    );
+    const entries = ["固定", "入力", "子"].map(
+      (name): codexApi.CodexEntry => ({
+        id: name,
+        name,
+        projectId: "proj-1",
+        parentId: name === "子" ? "固定" : null,
+        type: "character",
+        contextMode: "mentioned",
+        summary: "基点",
+        content: "{}",
+        childrenBudget: "compact",
+        createdAt: "",
+        updatedAt: "",
+        version: 0,
+        aliases: null,
+        excludedAliases: null,
+        icon: null,
+        notes: null,
+        readings: null,
+        tagsCache: null,
+        sourceChatMessageId: null,
+      }),
+    );
+    const phases = entries.map(
+      (e): phaseApi.CodexEntryPhase => ({
+        id: `p-${e.id}`,
+        entryId: e.id,
+        anchorNodeId: "phase-anchor",
+        label: "段階",
+        summaryOverride: `旧${e.name}`,
+        contextModeOverride: null,
+        contentOverride: null,
+        createdAt: "",
+        updatedAt: "",
+        version: 0,
+      }),
+    );
+    usePhaseStore.setState({
+      phasesByEntry: Object.fromEntries(phases.map((p) => [p.entryId, [p]])),
+      sceneTimeIndex: {
+        ...savedPhase.sceneTimeIndex,
+        readingOrder: new Map([
+          ["phase-anchor", 0],
+          ["scene-1", 1],
+        ]),
+        inheritedStoryOrder: new Map([
+          ["phase-anchor", "a1"],
+          ["scene-1", "a0"],
+        ]),
+        liveSceneCount: 2,
+      },
+      resolutionMode: "reading",
+      projectResolutionModeMissing: false,
+    });
+    useCodexStore.setState({ entries });
+    useTreeStore.setState({ activeSceneId: "scene-1" });
+    useChatStore.setState({
+      chatScope: "project",
+      activeSceneId: "scene-1",
+      activeSessionId: "s1",
+      loadSessions: async () => false,
+    });
+    vi.mocked(codexApi.listCodexEntriesForContext).mockResolvedValue(entries);
+    vi.mocked(chatApi.listPinnedCodexEntries).mockResolvedValue([
+      {
+        ...entries[0]!,
+        pinSource: "manual",
+        withChildren: true,
+        pinnedType: "codex",
+      },
+    ]);
+    vi.spyOn(detailApi, "listRawDetailValuesByEntryIds").mockResolvedValue([]);
+    vi.spyOn(detailApi, "listContextDetailsByEntryIds").mockResolvedValue([]);
+    vi.spyOn(projectContext, "fetchProjectContext").mockResolvedValue({
+      title: "P",
+      language: "en",
+    });
+    vi.spyOn(phaseApi, "listDetailOverridesByPhaseIds").mockResolvedValue([]);
+    vi.spyOn(phaseApi, "listPhasesByEntryIds").mockImplementation(async (ids) =>
+      phases.filter((p) => ids.includes(p.entryId)),
+    );
+    vi.spyOn(phaseApi, "updatePhase").mockImplementation(async (id, patch) => {
+      const i = phases.findIndex((p) => p.id === id);
+      return (phases[i] = {
+        ...phases[i]!,
+        ...patch,
+        version: phases[i]!.version + 1,
+      });
+    });
+    const view = render(<ChatPanel />);
+    try {
+      act(() =>
+        vi.mocked(ChatInput).mock.lastCall![0].onDetectedEntries!(["入力"]),
+      );
+      for (const e of entries) {
+        await user.hover(await screen.findByTitle(e.name));
+        expect(await screen.findByText(`旧${e.name}`)).toBeVisible();
+        await act(async () => {
+          await usePhaseStore
+            .getState()
+            .updatePhase(
+              `p-${e.id}`,
+              { summaryOverride: `新${e.name}` },
+              { baseVersion: 0 },
+            );
+        });
+        expect(await screen.findByText(`新${e.name}`)).toBeVisible();
+        expect(screen.queryByText(`旧${e.name}`)).toBeNull();
+        await user.unhover(screen.getByTitle(e.name));
+      }
+      await user.click(screen.getByRole("button", { name: /~[\d,]+ tokens/ }));
+      const preview = await screen.findByText(/Summary: 新固定/);
+      for (const e of entries)
+        expect(preview).toHaveTextContent(`Summary: 新${e.name}`);
+      expect(preview).not.toHaveTextContent(/旧固定|旧入力|旧子/);
+      await user.click(screen.getByRole("button", { name: /閉じる|Close/ }));
+      await user.hover(screen.getByTitle("固定"));
+      act(() => usePhaseStore.getState().setResolutionMode("story"));
+      expect(await screen.findByText("基点")).toBeVisible();
+      expect(screen.queryByText("新固定")).toBeNull();
+    } finally {
+      view.unmount();
+      unregister();
+      useChatStore.setState(savedChat);
+      usePhaseStore.setState(savedPhase);
+      useGlobalHistoryStore.setState(savedHistory);
+      useCodexStore.setState({ entries: savedEntries });
+      vi.mocked(codexApi.listCodexEntriesForContext).mockResolvedValue([]);
+      vi.mocked(chatApi.listPinnedCodexEntries).mockResolvedValue([]);
+      vi.restoreAllMocks();
+    }
   });
 
   it("renders the chat panel with input area", () => {
