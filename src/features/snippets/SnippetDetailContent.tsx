@@ -82,6 +82,7 @@ import {
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   externalDocumentStateKey,
+  type ExternalEditConflict,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
@@ -142,6 +143,12 @@ const SOURCE_ICON = {
   human: UserIcon,
   unknown: FileText,
 } as const;
+
+function findConflict(conflicts: ExternalEditConflict[], stateKey: string) {
+  return conflicts.find(
+    (c) => externalDocumentStateKey(c.documentKey ?? c.sceneId) === stateKey,
+  );
+}
 
 function isDetailCompositionTarget(target: Element) {
   return (
@@ -210,17 +217,17 @@ export function SnippetDetailContent({
   const externalReloadNonce = useExternalWriteStore(
     (state) => state.reloadNonce[documentStateKey] ?? 0,
   );
-  const hasSharedConflict = useExternalWriteStore((state) =>
-    state.conflicts.some(
-      (conflict) =>
-        externalDocumentStateKey(conflict.documentKey ?? conflict.sceneId) ===
-        documentStateKey,
-    ),
-  );
   const draft = useDetailDraftConflict(documentKey);
-  const hasExternalConflict = hasSharedConflict || draft.conflicted;
+  const draftStateKey = externalDocumentStateKey(draft.draftKey!);
+  const sharedConflict = useExternalWriteStore((s) =>
+    findConflict(s.conflicts, documentStateKey),
+  );
+  const draftConflict = useExternalWriteStore((s) =>
+    findConflict(s.conflicts, draftStateKey),
+  );
+  const hasExternalConflict = !!(sharedConflict || draftConflict);
   const draftConflictKey =
-    draft.conflicted && !hasSharedConflict ? draft.draftKey : null;
+    draftConflict && !sharedConflict ? draft.draftKey : null;
   const seenExternalReloadRef = useRef({
     stateKey: documentStateKey,
     nonce: externalReloadNonce,
@@ -956,10 +963,28 @@ export function SnippetDetailContent({
     },
   });
 
-  const handleKeepMine = useCallback(async () => {
-    const latest = await getSnippet(getCurrentProjectId(), snippet.id);
+  async function handleKeepMine() {
+    const centralAtPress = isBodyBlockedNow();
+    const workspace = getCurrentWorkspaceIdentity();
+    const projectId = getCurrentProjectId();
+    const latest = await getSnippet(projectId, snippet.id);
     if (!latest) {
       throw new Error(`Snippet '${snippet.id}' no longer exists`);
+    }
+    if (!centralAtPress && !isBodyBlockedNow()) {
+      const { conflicts } = useExternalWriteStore.getState();
+      if (
+        openDocumentRef.current !== documentKey ||
+        projectId !== snippet.projectId ||
+        getCurrentProjectId() !== projectId ||
+        !workspace ||
+        !isCurrentWorkspaceIdentity(workspace) ||
+        findConflict(conflicts, documentStateKey) !== sharedConflict ||
+        findConflict(conflicts, draftStateKey) !== draftConflict
+      ) {
+        // 正常終了すると詳細欄と共通帯が後着の競合まで解除してしまう。
+        throw new AlreadyNotifiedSaveError("stale snippet keep");
+      }
     }
     loadedVersionRef.current = latest.version;
     savedTitleRef.current = latest.title;
@@ -995,16 +1020,7 @@ export function SnippetDetailContent({
     }
     // 本文は中央が持つ。題を書き切った後に、中央に版を取り直させて保存させる。
     if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
-  }, [
-    documentKey,
-    draftBase,
-    editor,
-    flushAutoSave,
-    resumeAutoSave,
-    scheduleAutoSave,
-    snippet.title,
-    snippet.id,
-  ]);
+  }
 
   /** 履歴とコピーに渡す本文。読めない間は editor の中身ではなく原文。 */
   function currentContent(read: (live: NonNullable<typeof editor>) => string) {

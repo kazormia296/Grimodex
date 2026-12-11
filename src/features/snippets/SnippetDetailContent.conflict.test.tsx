@@ -1,10 +1,21 @@
 // @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import type { Editor } from "@tiptap/core";
+import { toast } from "sonner";
 import { getTableColumns } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { snippets } from "@/db/schema";
-import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  externalDocumentStateKey,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
+import {
+  detailDraftKey,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
+import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -46,6 +57,35 @@ const documentKey = { kind: "snippet", id: snippet.id } as const;
 const banner = "external-edit-conflict";
 const draftTitle = "手元の題";
 let row: Snippet;
+const draftKey = detailDraftKey(documentKey);
+const readSnippetRow = vi.fn<() => Promise<void>>();
+
+function pushConflict(key: DocumentKey) {
+  useExternalWriteStore.getState().pushConflict({
+    documentKey: key,
+    sceneId: key.id,
+    domain: "snippet",
+    opType: "snippet.update",
+    entityId: key.id,
+  });
+}
+
+async function pressKeepDuringRead(detail: ReturnType<typeof openDetail>) {
+  let release!: () => void;
+  readSnippetRow.mockClear().mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+  );
+  const button = detail.getByTestId("external-edit-keep");
+  await act(async () => {
+    fireEvent.click(button);
+  });
+  expect(readSnippetRow).toHaveBeenCalledOnce();
+  expect(button).toBeDisabled();
+  return () => act(async () => release());
+}
 
 function versionMismatch(id = snippet.id, base = 3, actual = 7) {
   return `Snippet '${id}' version conflict: expected ${base} but database has ${actual}`;
@@ -66,14 +106,20 @@ const write = vi.fn(
   async (payload: {
     snippetId: string;
     baseVersion: number;
-    title: string;
+    title?: string;
+    content?: string;
   }): Promise<GrimodexInvokeEnvelope> => {
     if (payload.baseVersion !== row.version) {
       return rejectedWrite(
         versionMismatch(payload.snippetId, payload.baseVersion, row.version),
       );
     }
-    row = { ...row, title: payload.title, version: row.version + 1 };
+    row = {
+      ...row,
+      ...(payload.title !== undefined && { title: payload.title }),
+      ...(payload.content !== undefined && { content: payload.content }),
+      version: row.version + 1,
+    };
     return { ok: true, value: { entityId: row.id, version: row.version } };
   },
 );
@@ -88,18 +134,20 @@ function delayWriteRejection() {
   return reply;
 }
 
-function openDetail() {
+function openDetail(initial = snippet) {
+  const onSave = vi.fn(useSnippetStore.getState().update);
   const detail = (current: Snippet) => (
     <SnippetDetailContent
       snippet={current}
-      onSave={useSnippetStore.getState().update}
+      onSave={onSave}
       onDelete={vi.fn()}
     />
   );
-  const view = render(detail(snippet));
+  const view = render(detail(initial));
   const title = view.getByTestId("snippet-detail-title");
   return {
     ...view,
+    onSave,
     title,
     switchSnippet: () => view.rerender(detail({ ...snippet, id: "other" })),
     editTitle: (value = draftTitle) =>
@@ -126,6 +174,7 @@ beforeEach(() => {
     ) => {
       if (cmd === "snippet_update") return write(args.payload);
       if (cmd === "db_execute") {
+        if (/from "snippets"/.test(args.sql ?? "")) await readSnippetRow();
         const columns = getTableColumns(snippets);
         const data = Object.fromEntries(
           Object.entries(columns).map(([key, column]) => [
@@ -150,6 +199,7 @@ afterEach(() => {
   useGlobalHistoryStore.getState().clear();
   setCurrentWorkspaceIdentity(null);
   publishCurrentProjectId(null);
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -193,6 +243,119 @@ describe("断片の詳細欄の保存競合", () => {
       version: 9,
     });
     expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["共有A→共有B", documentKey, documentKey],
+    ["専用A→専用B", draftKey, draftKey],
+    ["共有に専用が後着", documentKey, draftKey],
+    ["専用に共有が後着", draftKey, documentKey],
+  ] as const)(
+    "保持の読取り中に%sなら旧押下から保存しない",
+    async (_label, first, next) => {
+      const detail = openDetail();
+      detail.editTitle();
+      act(() => {
+        pushConflict(first);
+      });
+      const finishRead = await pressKeepDuringRead(detail);
+      const notify = vi.spyOn(toast, "error");
+      const external = { ...row, content: "<p>外</p>" };
+      row = external;
+      act(() => {
+        if (first === next)
+          useExternalWriteStore.getState().shiftConflict(first);
+        pushConflict(next);
+      });
+      const pending = useExternalWriteStore.getState().conflicts;
+      await finishRead();
+
+      expect(detail.onSave).not.toHaveBeenCalled();
+      expect(row).toEqual(external);
+      expect(detail.title).toHaveValue(draftTitle);
+      expect(
+        useEditorSessionStore.getState().isDocumentDirty(documentKey),
+      ).toBe(true);
+      expect(useExternalWriteStore.getState().conflicts).toBe(pending);
+      for (const conflict of pending) {
+        expect(
+          hasExternalEditConflictForStateKey(
+            externalDocumentStateKey(conflict.documentKey!),
+          ),
+        ).toBe(true);
+      }
+      expect(useExternalWriteStore.getState().reloadNonce).toEqual({});
+      expect(detail.getByTestId("external-edit-keep")).toBeEnabled();
+      expect(notify).not.toHaveBeenCalled();
+      await runDebounce();
+      await act(async () => {
+        await expect(flushAllAutoSaves()).rejects.toThrow(
+          "unresolved external edit conflict",
+        );
+      });
+      expect(detail.onSave).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["作品変更", "同じ作業場所を開き直す", "別断片", "欄を閉じる"])(
+    "保持の読取り中の離脱（%s）で旧押下から保存しない",
+    async (change) => {
+      const detail = openDetail();
+      detail.editTitle();
+      act(() => {
+        pushConflict(documentKey);
+      });
+      const finishRead = await pressKeepDuringRead(detail);
+      if (change === "作品変更") publishCurrentProjectId("別作品");
+      else if (change === "同じ作業場所を開き直す")
+        setCurrentWorkspaceIdentity({ ...workspace, openRevision: 2 });
+      else {
+        detail.unmount(); // SnippetPanel は id を key にして詳細欄を開く。
+        if (change === "別断片") openDetail({ ...snippet, id: "other" });
+      }
+      await finishRead();
+      expect(detail.onSave).not.toHaveBeenCalled();
+      expect(
+        hasExternalEditConflictForStateKey(
+          externalDocumentStateKey(documentKey),
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it("保持の読取り中に別断片へ通知されても本文だけを保存する", async () => {
+    const detail = openDetail();
+    const editor = detail.container.querySelector<
+      HTMLElement & { editor: Editor }
+    >(".ProseMirror")!.editor;
+    act(() => {
+      editor.commands.setContent("<p>手元</p>", { emitUpdate: true });
+    });
+    act(() => {
+      pushConflict(draftKey);
+    });
+    const finishRead = await pressKeepDuringRead(detail);
+    act(() => {
+      pushConflict(detailDraftKey({ kind: "snippet", id: "other" }));
+    });
+    await finishRead();
+    expect(detail.onSave).toHaveBeenCalledExactlyOnceWith(
+      snippet.id,
+      { content: "<p>手元</p>" },
+      expect.objectContaining({ baseVersion: 7 }),
+    );
+    expect(write).toHaveBeenCalledOnce();
+    expect(write.mock.lastCall?.[0]).not.toHaveProperty("title");
+    expect(row).toMatchObject({
+      title: "外の題",
+      content: "<p>手元</p>",
+      version: 8,
+    });
+    expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
+    expect(
+      useExternalWriteStore.getState().conflicts.map((c) => c.entityId),
+    ).toEqual(["other"]);
   });
 
   it.each([
