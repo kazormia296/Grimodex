@@ -58,6 +58,9 @@ pub mod nir1_local_wire;
 pub mod pm_text;
 pub mod policy;
 pub mod snapshots;
+// 製品の入口には接続せず、後続の投影計画からだけ使う。
+#[cfg_attr(not(test), allow(dead_code))]
+mod snippet_html_map;
 pub mod summary_document;
 pub mod undo_journal;
 pub mod workspace_schema;

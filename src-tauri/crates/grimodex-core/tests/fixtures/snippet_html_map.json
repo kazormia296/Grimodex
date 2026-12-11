@@ -1,0 +1,66 @@
+{
+  "accepted": {
+    "marks-and-entities": [
+      "<p>", {"raw":"X","text":"X","pm":1,"kind":"Free"},
+      "<!-- note --><strong><em>", {"raw":"&amp;","text":"&","pm":2,"kind":"Free"},
+      "</em><span data-authorship=\"ai\" source=\"ai\" model=\"m>n\">", {"raw":"&#x1F600;","text":"😀","pm":3,"kind":"Covered"},
+      "</span></strong>", {"raw":"Y","text":"Y","pm":5,"kind":"Free"},
+      "</p><p>", {"raw":"😀","text":"😀","pm":8,"kind":"Free"},
+      "<br>", {"raw":"&#128512;","text":"😀","pm":11,"kind":"Free"}, "</p>"
+    ],
+    "paragraph-spaces": [
+      "<p></p><p>", {"raw":" ","text":" ","pm":3,"kind":"Free"},
+      "<span data-authorship='human' source='human'>", {"raw":" ","text":" ","pm":4,"kind":"Covered"}, "</span>",
+      "<span data-authorship='unknown' source='unknown'>", {"raw":"X","text":"X","pm":5,"kind":"Covered"}, "</span>",
+      {"raw":" ","text":" ","pm":6,"kind":"Free"}, "</p>"
+    ],
+    "scene-break": [
+      "<p>", {"raw":"X","text":"X","pm":1,"kind":"Free"},
+      "</p><div class=\"scene-break\">* * *</div><p>", {"raw":"Y","text":"Y","pm":5,"kind":"Free"}, "</p>"
+    ],
+    "mention": [
+      "<p>", {"raw":"X","text":"X","pm":1,"kind":"Free"},
+      "<span data-type=\"mention\" class=\"mention\" data-id=\"i\" data-label=\"N\" data-entry-id=\"i\" data-role=\"mentioned\">@N</span>",
+      {"raw":"Y","text":"Y","pm":3,"kind":"Free"}, "</p>"
+    ],
+    "generated-prose": [
+      "<div data-type=\"generated-prose-block\" class=\"generated-prose-block\" data-beat-id=\"b\"><p>", {"raw":"G","text":"G","pm":2,"kind":"Free"},
+      "</p></div><p>", {"raw":"Y","text":"Y","pm":6,"kind":"Free"}, "</p>"
+    ],
+    "code": [
+      "<pre><code>", {"raw":"&lt;","text":"<","pm":1,"kind":"Free"}, "</code></pre><p><code>",
+      {"raw":"C","text":"C","pm":4,"kind":"Excluded"}, "</code>", {"raw":" ","text":" ","pm":5,"kind":"Free"},
+      {"raw":"Y","text":"Y","pm":6,"kind":"Free"}, "</p>"
+    ]
+  },
+  "held": {
+    "leading-space": {"html":" <p>X</p>","reason":"Unsupported","readerText":" <p>X</p>"},
+    "leading-inline": {"html":"<strong>X</strong>","reason":"Unsupported","readerText":"<strong>X</strong>"},
+    "ruby": {"html":"<p><ruby data-base=\"R\" data-annotation=\"r\">R<rp>(</rp><rt>r</rt><rp>)</rp></ruby>Y</p>","reason":"Unsupported","readerText":"Y","node":"ruby"},
+    "beat": {"html":"<div data-type=\"scene-beat\" class=\"scene-beat\" data-beat-type=\"free\">B</div><p>Y</p>","reason":"Unsupported","readerText":"BY","node":"sceneBeat"},
+    "late-open": {"html":"<p>X</p><p><strong>Y</strong>","reason":"Malformed"},
+    "late-mismatch": {"html":"<p>X</p><p>Y</em></p>","reason":"Malformed"},
+    "implicit-paragraph-end": {"html":"<p>X<p>Y</p></p>","reason":"Malformed"},
+    "late-unsupported": {"html":"<p>X</p><ul><li><p>Y</p></li></ul>","reason":"Unsupported"},
+    "decoded-cr": {"html":"<p>X&#13;</p>","reason":"Unsupported","readerText":"X","node":"hardBreak"},
+    "decoded-crlf": {"html":"<pre><code>X&#13;&#10;Y</code></pre>","reason":"Unsupported","readerText":"X\nY","node":"codeBlock"},
+    "indentation": {"html":"<p>X</p>\n  <p>Y</p>","reason":"Unsupported"},
+    "raw-lf": {"html":"<p>X\nY</p>","reason":"Unsupported","readerText":"XY","node":"hardBreak"},
+    "ambiguous-entity": {"html":"<p>X&notinY</p>","reason":"Unsupported"},
+    "numeric-remap": {"html":"<p>X&#128;</p>","reason":"Unsupported"},
+    "unfinished-comment": {"html":"<p>X</p><!--Y","reason":"Malformed"},
+    "early-comment-end": {"html":"<p>X<!-->Y-->Z</p>","reason":"Malformed"},
+    "bad-atom-tail": {"html":"<p>X</p><div class=\"scene-break\">* * *</span>","reason":"Malformed"},
+    "unconfirmed-atom-children": {"html":"<p>X</p><div class=\"scene-break\">* * *<p>Y</div>","reason":"Unsupported"},
+    "mixed-code": {"html":"<p><span data-authorship='human'><code>X</code></span></p>","reason":"Unsupported"},
+    "unclosed-code": {"html":"<p>X</p><pre><code>C</code>","reason":"Malformed"},
+    "duplicate-attr": {"html":"<p>X</p><p><span source='human' source='ai'>Y</span></p>","reason":"Malformed"},
+    "empty-mark": {"html":"<p>X<span source='human' data-authorship='human'></span>Y</p>","reason":"Unsupported"},
+    "numeric-noncharacter": {"html":"<p>X&#xFFFF;</p>","reason":"Unsupported"},
+    "empty-quote": {"html":"<blockquote></blockquote><p>Y</p>","reason":"Unsupported"},
+    "long-reference": {"html":"<p>&#00000000000065;</p>","reason":"Unsupported"},
+    "ambiguous-span": {"html":"<p>X<span data-authorship=\"ai\" data-type=\"mention\">Y</span></p>","reason":"Unsupported"},
+    "style": {"html":"<p style=\"white-space:pre\">X</p>","reason":"Unsupported"},
+    "broken-attr": {"html":"<p>X</p><p title=\"Y>","reason":"Malformed"}
+  }
+}
