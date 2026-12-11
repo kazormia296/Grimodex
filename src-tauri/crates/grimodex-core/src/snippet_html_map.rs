@@ -87,7 +87,10 @@ fn only(attrs: &Attrs<'_>, keys: &[&str]) -> bool {
 }
 
 // TipTap の既定の fromString は符号付き十進数と真偽値を文字列のまま残さない。
-fn stays_string(value: &str) -> bool {
+pub(super) fn stays_string(value: &str) -> bool {
+    if value.chars().any(|c| c.is_control() || noncharacter(c)) {
+        return false;
+    }
     let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
     let (whole, fraction) = unsigned.split_once('.').unwrap_or(("", unsigned));
     let decimal = !fraction.is_empty()

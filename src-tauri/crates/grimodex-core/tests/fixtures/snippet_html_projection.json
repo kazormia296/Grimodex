@@ -1,0 +1,64 @@
+{
+  "decorated": {
+    "html": "<p>x<strong>A&amp;</strong><span data-authorship='human' manualoverride='true' originallength='2' toolname='pen' toolversion='v1'>B</span><em>😀C</em>y</p><p><span data-authorship='unknown' source='unknown'>F</span></p>",
+    "rows": [
+      {"from":8,"to":9,"source":"ai"},
+      {"from":1,"to":7,"source":"ai","timestamp":"t-1","model":"p/m","chatMessageId":"q\"&r","traceId":"id-1"}
+    ],
+    "outcomes": ["FullyCovered","FillUnmarked"],
+    "candidate": "<p>x<strong><span data-authorship=\"ai\" source=\"ai\" timestamp=\"t-1\" model=\"p/m\" chatmessageid=\"q&quot;&amp;r\" traceid=\"id-1\">A&amp;</span></strong><span data-authorship='human' manualoverride='true' originallength='2' toolname='pen' toolversion='v1'>B</span><em><span data-authorship=\"ai\" source=\"ai\" timestamp=\"t-1\" model=\"p/m\" chatmessageid=\"q&quot;&amp;r\" traceid=\"id-1\">😀C</span></em>y</p><p><span data-authorship='unknown' source='unknown'>F</span></p>"
+  },
+  "code": {
+    "html":"<p><code>X</code>Y</p><pre><code>L&lt;R</code></pre>",
+    "rows":[{"from":0,"to":2,"source":"ai"},{"from":3,"to":4,"source":"unknown"}],
+    "outcomes":["Excluded","New"],
+    "candidate":"<p><code>X</code>Y</p><pre><code>L<span data-authorship=\"unknown\" source=\"unknown\">&lt;</span>R</code></pre>"
+  },
+  "adjacent-safe": {
+    "html":"<p>L<span data-authorship='ai' source='ai'>A</span>  BR</p>",
+    "rows":[{"from":3,"to":5,"source":"ai"},{"from":2,"to":3,"source":"ai"}],
+    "outcomes":["New","New"],
+    "candidate":"<p>L<span data-authorship='ai' source='ai'>A</span><span data-authorship=\"ai\" source=\"ai\"> </span><span data-authorship=\"ai\" source=\"ai\"> B</span>R</p>"
+  },
+  "atoms": {
+    "html":"<p>L<span data-type='mention' data-id='a'>@a</span>M</p><div class='scene-break'>* * *</div><p>NR</p>",
+    "rows":[{"from":1,"to":3,"source":"human"}],"outcomes":["New"],
+    "candidate":"<p>L<span data-type='mention' data-id='a'>@a</span><span data-authorship=\"human\" source=\"human\">M</span></p><div class='scene-break'>* * *</div><p><span data-authorship=\"human\" source=\"human\">N</span>R</p>"
+  },
+  "attribute-types": {
+    "html":"<p>abcdefLMR</p>",
+    "rows":[{"from":0,"to":1,"source":"ai","model":"x\ry"},{"from":1,"to":2,"source":"ai","traceId":"x\r\ny"},{"from":2,"to":3,"source":"ai","chatMessageId":"00042"},{"from":3,"to":4,"source":"ai","traceId":"9007199254740993"},{"from":4,"to":5,"source":"ai","timestamp":"false"},{"from":5,"to":6,"source":"ai","model":"true"},{"from":7,"to":8,"source":"ai"}],
+    "outcomes":["IncompatibleAttributes","IncompatibleAttributes","IncompatibleAttributes","IncompatibleAttributes","IncompatibleAttributes","IncompatibleAttributes","New"],
+    "candidate":"<p>abcdefL<span data-authorship=\"ai\" source=\"ai\">M</span>R</p>"
+  },
+  "after-edit": {
+    "html":"<p>abcdefL<span data-authorship=\"ai\" source=\"ai\" manualoverride=\"false\">M</span>R12345</p>","rows":[],"outcomes":[],"candidate":null
+  },
+  "terminal-lf": {
+    "html":"<pre><code>A\n</code></pre>","rows":[{"from":0,"to":1,"source":"ai"}],"outcomes":["DocumentHeld"],"candidate":null
+  },
+  "adjacent-lf": {
+    "html":"<pre><code>A\n  B</code></pre>","rows":[{"from":1,"to":3,"source":"ai"},{"from":3,"to":4,"source":"ai"}],"outcomes":["DocumentHeld","DocumentHeld"],"candidate":null
+  },
+  "existing-lf": {
+    "html":"<pre><code>A<span data-authorship='ai' source='ai'>\n </span> B</code></pre>","rows":[{"from":3,"to":4,"source":"ai"}],"outcomes":["DocumentHeld"],"candidate":null
+  },
+  "whitespace-only": {
+    "html":"<pre><code>\n  </code></pre>","rows":[{"from":0,"to":2,"source":"ai"}],"outcomes":["DocumentHeld"],"candidate":null
+  },
+  "terminal-cr": {
+    "html":"<pre><code>A&#13;</code></pre>","rows":[{"from":1,"to":2,"source":"ai"}],"outcomes":["DocumentHeld"],"candidate":null
+  },
+  "between-cr-lf": {
+    "html":"<pre><code>A&#13;&#10;B</code></pre>","rows":[{"from":0,"to":2,"source":"ai"}],"outcomes":["DocumentHeld"],"candidate":null
+  },
+  "ruby": {
+    "html":"<p>L<ruby data-base='X' data-annotation='r'>X<rt>r</rt></ruby>R</p>","rows":[{"from":1,"to":2,"source":"ai"}],"outcomes":["DocumentHeld"],"candidate":null
+  },
+  "beat": {
+    "html":"<p>L</p><div data-type='scene-beat'>B</div><p>R</p>","rows":[{"from":1,"to":2,"source":"ai"}],"outcomes":["DocumentHeld"],"candidate":null
+  },
+  "broken-tail": {
+    "html":"<p>LXR</p><p><em>Z</p>","rows":[{"from":1,"to":2,"source":"ai"},{"from":3,"to":4,"source":"human"}],"outcomes":["DocumentHeld","DocumentHeld"],"candidate":null
+  }
+}
