@@ -88,6 +88,8 @@ interface AgentWriteResult {
   maintenanceTransactionId: string;
 }
 
+type CodexCreateCommit = Pick<AgentWriteResult, "entityId" | "version">;
+
 function agentCodexWriteContext(
   surface: string | undefined,
   requestId?: string,
@@ -250,11 +252,23 @@ export async function projectCodexWrite(
   return entry;
 }
 
+export function agentCreateCodexEntry(
+  input: AgentCodexCreateInput,
+  chatMessageId?: string | null,
+  writeOpts?: TrackedWriteOpts,
+): Promise<CodexEntry>;
+export function agentCreateCodexEntry(
+  input: AgentCodexCreateInput,
+  chatMessageId: string | null | undefined,
+  writeOpts: TrackedWriteOpts | undefined,
+  returnCommit: boolean,
+): Promise<CodexEntry | CodexCreateCommit>;
 export async function agentCreateCodexEntry(
   input: AgentCodexCreateInput,
   chatMessageId?: string | null,
   writeOpts?: TrackedWriteOpts,
-): Promise<CodexEntry> {
+  returnCommit = false,
+) {
   if (!writeOpts?.skipPolicyGate && blockIfPolicyOff("knowledgeWrite")) {
     throw new AiPolicyWriteBlockedError("knowledgeWrite");
   }
@@ -291,7 +305,7 @@ export async function agentCreateCodexEntry(
     writeOpts,
   );
 
-  const write = async (): Promise<CodexEntry> => {
+  const write = async () => {
     const result = await invoke<AgentWriteResult>("agent_codex_create", {
       payload: {
         ...writeContext,
@@ -327,6 +341,9 @@ export async function agentCreateCodexEntry(
       result.undoJournalId,
       true,
     );
+    if (returnCommit) {
+      return { entityId: result.entityId, version: result.version };
+    }
     if (!entry) {
       throw new Error(
         `Created codex entry ${result.entityId} not found after reload`,
