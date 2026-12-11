@@ -1,7 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { DEFAULT_SETTINGS } from "@/features/settings/types";
-import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 const mockSendChatMessageWithThinking = vi.hoisted(() => vi.fn());
 
@@ -135,7 +134,7 @@ describe("auditChapter", () => {
     expect(prompt).toContain("scene-1");
   });
 
-  it("文書の概要を章監査のプロンプトに平文で渡す", async () => {
+  it("検出済みの概要を章監査のプロンプトに平文で渡す", async () => {
     mockSendChatMessageWithThinking.mockResolvedValue({
       text: '{"candidates":[]}',
     });
@@ -154,7 +153,7 @@ describe("auditChapter", () => {
         {
           id: "c-1",
           name: "テスト項目",
-          summary: summaryDocFromPlain("テストの概要"),
+          summary: "テストの概要",
         },
       ],
     });
