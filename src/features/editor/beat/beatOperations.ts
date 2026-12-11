@@ -10,6 +10,7 @@ import {
 // ため、エディタ側のゲートだけでは本文編集を塞げない（設計書 §13.2）。
 import { BEAT_STREAM_META } from "@/features/editor/GeneratedProseBlockNode";
 import { findBeatById, findGeneratedBlockForBeat } from "./insertBeatStream";
+import { extractBeatTextFromNode } from "./listPlacedBeats";
 import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import { useRoleSuggestionsStore } from "./roleSuggestionsStore";
 import type { BeatType } from "./beatTypes";
@@ -88,6 +89,9 @@ export function replaceBeatBlock(editor: Editor, beatId: string): boolean {
   if (blockIfUnlicensed()) return false;
   const block = findGeneratedBlockForBeat(editor, beatId);
   if (!block) return false;
+  // リンクされたブロックの直前は対象の beat。空指示の通知は generate() に任せる。
+  const beatNode = editor.state.doc.resolve(block.blockPos).nodeBefore;
+  if (!beatNode || !extractBeatTextFromNode(beatNode).trim()) return false;
 
   const blockType = editor.schema.nodes["generatedProseBlock"];
   const paraType = editor.schema.nodes["paragraph"];
