@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 
 // Mock Tauri streaming primitives BEFORE importing the hook so the import
 // chain picks up the stub.
@@ -43,13 +43,14 @@ vi.mock("@/lib/tauri", () => ({
   }),
 }));
 
-// hidden の判定（DB）は buildBeatContext.codexHidden.test.ts が検証する。ここは素通し。
+// DB 判定は buildBeatContext.codexHidden.test.ts、ここでは判定結果から送信文までを検証する。
 vi.mock("@/features/codex/context/codexHiddenFromAi", () => ({
   visibleCodexIdsForAi: async (ids: readonly string[]) => [...ids],
-  visibleCodexForAi: async (ids: readonly string[]) => ({
+  visibleCodexForAi: vi.fn(async (ids: readonly string[]) => ({
     ids: [...ids],
     summaries: new Map(),
-  }),
+    suppressed: new Set(),
+  })),
 }));
 
 vi.mock("@/features/project/api", () => ({
@@ -96,6 +97,8 @@ import {
 } from "./insertBeatStream";
 import { generateBeatOnce } from "./generateBeatOnce";
 import { useRoleSuggestionsStore } from "./roleSuggestionsStore";
+import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
+import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import { useBeatGeneration } from "./useBeatGeneration";
 import { seedWritableProject } from "@/test-utils/writableProject";
 
@@ -187,6 +190,121 @@ describe("useBeatGeneration", () => {
     // 素通りさせ、既存テストの generate を従来どおり走らせる。
     useProjectStore.setState({ currentProjectId: null, projects: [] });
     seedWritableProject();
+  });
+
+  describe("予定ビートの POV", () => {
+    const visible = vi.mocked(visibleCodexForAi);
+    beforeEach(() => {
+      useCodexStore.setState({
+        entries: [
+          { id: "x", name: "ミヌ", summary: "予定の要約" },
+          { id: "y", name: "ルポ", summary: "予定の要約" },
+        ] as CodexEntry[],
+      });
+      useUnplacedBeatsStore.getState().setBeats(
+        "scene-1",
+        [
+          {
+            id: "u1",
+            beatType: "free",
+            pov: "x",
+            collapsed: false,
+            content: [{ type: "text", text: "戻る" }],
+          },
+          {
+            id: "u2",
+            beatType: "free",
+            pov: "y",
+            collapsed: false,
+            content: [{ type: "text", text: "待つ" }],
+          },
+        ],
+        "load",
+      );
+    });
+    afterEach(() => {
+      visible.mockReset();
+      useUnplacedBeatsStore.getState().clearScene("scene-1");
+    });
+
+    it.each([false, true])(
+      "配置済み・未配置の指示を残し、許可された名前だけを送る（判定失敗: %s）",
+      async (failed) => {
+        // 判定失敗時の visibleCodexForAi の契約は空の許可一覧。
+        visible.mockImplementation(async (ids) => ({
+          ids: failed ? [] : ids.filter((id) => id === "y"),
+          summaries: new Map(),
+          suppressed: new Set(),
+        }));
+        const editor = createEditorWithBeat("b1");
+        editor.commands.insertContentAt(editor.state.doc.content.size, {
+          type: "sceneBeat",
+          attrs: { id: "b2", pov: "x" },
+          content: [{ type: "text", text: "進む" }],
+        });
+        const { result } = renderHook(() =>
+          useBeatGeneration(editor, "b1", "scene-1"),
+        );
+        try {
+          await act(async () => {
+            await result.current.generate();
+          });
+          const call = invokeMock.mock.calls.find(
+            ([cmd]) => cmd === "send_inline_ai_stream",
+          );
+          const prompt = call?.[1].messages
+            .map((m: { content: string }) => m.content)
+            .join("\n");
+          expect(prompt).toContain("] 進む");
+          expect(prompt).toContain("] 戻る");
+          expect(prompt).not.toContain("ミヌ");
+          expect(prompt).toContain(
+            failed ? "[Unplaced / free] 待つ" : "POV: ルポ] 待つ",
+          );
+          if (failed) expect(prompt).not.toContain("ルポ");
+          expect(prompt).not.toContain("予定の要約");
+          expect(visible).toHaveBeenCalledWith(["x", "y"], {
+            projectId: "p1",
+            sceneId: "scene-1",
+          });
+        } finally {
+          editor.destroy();
+        }
+      },
+    );
+
+    it("判定を待つ間に reset されたらブロックを作らず送信しない", async () => {
+      let resume!: () => void;
+      visible.mockImplementation(async (ids) => {
+        if (ids.includes("x"))
+          await new Promise<void>((resolve) => {
+            resume = resolve;
+          });
+        return { ids: [...ids], summaries: new Map(), suppressed: new Set() };
+      });
+      const editor = createEditorWithBeat("b1");
+      const { result } = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      try {
+        let pending!: Promise<void>;
+        await act(async () => {
+          pending = result.current.generate();
+        });
+        expect(resume).toBeTypeOf("function");
+        act(() => result.current.reset());
+        resume();
+        await pending;
+        expect(findGeneratedBlockForBeat(editor, "b1")).toBeNull();
+        expect(
+          invokeMock.mock.calls.some(
+            ([cmd]) => cmd === "send_inline_ai_stream",
+          ),
+        ).toBe(false);
+      } finally {
+        editor.destroy();
+      }
+    });
   });
 
   it("検出 codex の summary が system prompt の 関連設定 に注入される", async () => {

@@ -224,48 +224,52 @@ async function waitForApproval() {
   return { audit, signal };
 }
 
-it("作成の通常承認は、予約した行と記録指定を一度だけ executor に渡す", async () => {
-  const name = "create_codex_entry";
-  const input = { name: "N", type: "T" };
-  vi.mocked(chatApi.sendAgentMessage)
-    .mockReset()
-    .mockResolvedValueOnce({
-      blocks: [{ type: "tool_use", id: "tool", name, input }],
-      stopReason: "tool_use",
-    })
-    .mockResolvedValue({ blocks: [], stopReason: "end_turn" });
-  executeTool.mockResolvedValueOnce({
-    name,
-    toolCallId: "tool",
-    content: {},
-    summary: "ok",
-    tokensUsed: 1,
-  });
-  const { decide } = deferApproval();
-  const sending = useChatStore.getState().sendMessage("作成");
-  try {
-    await vi.waitFor(() => expect(begin).toHaveBeenCalledOnce());
-    const audit = vi.mocked(chatApi.sendAgentMessage).mock.calls[0]![2]!;
-    const grant = {
-      executionId: audit.executionId!,
-      chatMessageId: audit.chatMessageId!,
-      capability: "cap",
-      mainOwnedProvenanceId: "origin",
-    };
-    decide({ kind: "approved", interactionId: "interaction", grant });
-    await sending;
-    expect(executeTool).toHaveBeenCalledExactlyOnceWith(
+it.each([
+  { name: "create_codex_entry", input: { name: "N", type: "T" } },
+  { name: "update_codex_entry", input: { id: "entry", summary: "S" } },
+])(
+  "$name の通常承認は、予約した行と記録指定を一度だけ executor に渡す",
+  async ({ name, input }) => {
+    vi.mocked(chatApi.sendAgentMessage)
+      .mockReset()
+      .mockResolvedValueOnce({
+        blocks: [{ type: "tool_use", id: "tool", name, input }],
+        stopReason: "tool_use",
+      })
+      .mockResolvedValue({ blocks: [], stopReason: "end_turn" });
+    executeTool.mockResolvedValueOnce({
       name,
-      "tool",
-      input,
-      { ...grant, toolCallId: "tool" },
-      expect.objectContaining({ includeSourceBasis: true }),
-    );
-  } finally {
-    decide({ kind: "aborted" });
-    await sending;
-  }
-});
+      toolCallId: "tool",
+      content: {},
+      summary: "ok",
+      tokensUsed: 1,
+    });
+    const { decide } = deferApproval();
+    const sending = useChatStore.getState().sendMessage("作成");
+    try {
+      await vi.waitFor(() => expect(begin).toHaveBeenCalledOnce());
+      const audit = vi.mocked(chatApi.sendAgentMessage).mock.calls[0]![2]!;
+      const grant = {
+        executionId: audit.executionId!,
+        chatMessageId: audit.chatMessageId!,
+        capability: "cap",
+        mainOwnedProvenanceId: "origin",
+      };
+      decide({ kind: "approved", interactionId: "interaction", grant });
+      await sending;
+      expect(executeTool).toHaveBeenCalledExactlyOnceWith(
+        name,
+        "tool",
+        input,
+        { ...grant, toolCallId: "tool" },
+        expect.objectContaining({ includeSourceBasis: true }),
+      );
+    } finally {
+      decide({ kind: "aborted" });
+      await sending;
+    }
+  },
+);
 
 function notificationEvents() {
   return notify.mock.calls.map(([request]) =>

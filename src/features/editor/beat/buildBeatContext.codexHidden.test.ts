@@ -56,7 +56,28 @@ import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import type { CodexEntry } from "@/features/codex/api";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
+import * as visibility from "@/features/codex/context/codexHiddenFromAi";
 import { buildBeatContextForGeneration } from "./buildBeatContext";
+import { buildBeatMessages } from "./beatPromptBuilder";
+
+const scene = {
+  id: "scene-1",
+  projectId: "p1",
+  parentId: null,
+  nodeType: "scene" as const,
+  title: "場面",
+  synopsis: null,
+  intent: null,
+  sortOrder: "a0",
+  status: null,
+  storyTimeOrder: null,
+  storyTimeLabel: null,
+  povCharacterId: null,
+  locationId: null,
+  charCount: 0,
+  createdAt: "2026-01-01",
+  updatedAt: "2026-01-01",
+};
 
 function makeEntry(
   id: string,
@@ -85,7 +106,10 @@ function makeEntry(
   } as CodexEntry;
 }
 
-function createEditorWithBeat(content: Record<string, unknown>[]) {
+function createEditorWithBeat(
+  content: Record<string, unknown>[],
+  pov: string | null = null,
+) {
   const editor = new Editor({
     extensions: getEditorExtensions({ setMentionPopup: vi.fn() }),
     content: "<p>シーン冒頭の文。</p>",
@@ -95,7 +119,7 @@ function createEditorWithBeat(content: Record<string, unknown>[]) {
     .focus("end")
     .insertContent({
       type: "sceneBeat",
-      attrs: { id: "b1", beatType: "free", pov: null, collapsed: false },
+      attrs: { id: "b1", beatType: "free", pov, collapsed: false },
       content,
     })
     .run();
@@ -120,6 +144,78 @@ describe("buildBeatContextForGeneration — hidden の Codex", () => {
     useWorkspaceStore.setState({ activeWorkspaceName: "テスト作品" });
     useTreeStore.setState({ nodes: [] });
     useCodexHighlightStore.setState({ matchedEntryIds: [] });
+  });
+
+  it.each([
+    [
+      "Beat の除外を場面の公開 POV で置き換えない",
+      "char-rin",
+      "char-akane",
+      false,
+      null,
+    ],
+    ["場面から継承した除外 POV", null, "char-rin", false, null],
+    ["公開の Beat POV", "char-akane", "char-rin", false, "朱音"],
+    ["場面から継承した公開 POV", null, "char-akane", false, "朱音"],
+    ["判定失敗", "char-akane", null, true, null],
+  ] as const)(
+    "送信文の視点名: %s",
+    async (_, beatPov, scenePov, failDb, expected) => {
+      h.failDb = failDb;
+      useTreeStore.setState({
+        nodes: [{ ...scene, povCharacterId: scenePov }],
+      });
+      const editor = createEditorWithBeat(
+        [{ type: "text", text: "歩く" }],
+        beatPov,
+      );
+      try {
+        const result = await buildBeatContextForGeneration(
+          editor,
+          "b1",
+          scene.id,
+          "p1",
+        );
+        expect(result.ok).toBe(true);
+        if (!result.ok) return;
+        const prompt = buildBeatMessages(result.ctx)
+          .map((m) => m.content)
+          .join("\n");
+        expect(prompt).not.toContain("凛");
+        if (expected) expect(prompt).toContain(expected);
+        else expect(prompt).not.toContain("朱音");
+        expect(result.ctx.povName).toBe(expected);
+        expect(result.ctx.codexSummaries).toBe("");
+      } finally {
+        editor.destroy();
+      }
+    },
+  );
+
+  it("POV を含む照会だけ DB が失敗しても検出した公開要約は残る", async () => {
+    const resolve = visibility.visibleCodexForAi;
+    const lookup = vi
+      .spyOn(visibility, "visibleCodexForAi")
+      .mockImplementation((ids, scope) => {
+        h.failDb = ids.includes("char-sup");
+        return resolve(ids, scope);
+      });
+    const editor = createEditorWithBeat(
+      [{ type: "text", text: "歩く" }],
+      "char-sup",
+    );
+    useCodexHighlightStore.setState({ matchedEntryIds: ["char-akane"] });
+    try {
+      expect(
+        await buildBeatContextForGeneration(editor, "b1", scene.id, "p1"),
+      ).toMatchObject({
+        ok: true,
+        ctx: { povName: null, codexSummaries: "- 朱音: 主人公。雨を嫌う。" },
+      });
+    } finally {
+      lookup.mockRestore();
+      editor.destroy();
+    }
   });
 
   it("検出済みの hidden は要約を渡さない（それ以外は今のまま）", async () => {
@@ -277,7 +373,10 @@ describe("buildBeatContextForGeneration — hidden の Codex", () => {
         updatedAt: now,
       },
     ];
-    const editor = createEditorWithBeat([{ type: "text", text: "雨の夜" }]);
+    const editor = createEditorWithBeat(
+      [{ type: "text", text: "雨の夜" }],
+      "char-rin",
+    );
     useCodexHighlightStore.setState({ matchedEntryIds: ["char-rin"] });
     const result = await buildBeatContextForGeneration(
       editor,
@@ -287,6 +386,7 @@ describe("buildBeatContextForGeneration — hidden の Codex", () => {
     );
     expect(result.ok).toBe(true);
     if (result.ok) {
+      expect(result.ctx.povName).toBe("凛");
       expect(result.ctx.codexSummaries).toBe("- 凛: 公開された要約");
     }
     editor.destroy();
@@ -295,26 +395,7 @@ describe("buildBeatContextForGeneration — hidden の Codex", () => {
   it("起点を失った hidden Phase を飛ばし、ビートには base の要約だけを渡す（N5）", async () => {
     const now = "2026-01-01T00:00:00.000Z";
     usePhaseStore.setState({
-      sceneTimeIndex: buildSceneTimeIndex([
-        {
-          id: "scene-1",
-          projectId: "p1",
-          parentId: null,
-          nodeType: "scene" as const,
-          title: "scene-1",
-          synopsis: null,
-          intent: null,
-          sortOrder: "a0",
-          status: null,
-          storyTimeOrder: null,
-          storyTimeLabel: null,
-          povCharacterId: null,
-          locationId: null,
-          charCount: 0,
-          createdAt: now,
-          updatedAt: now,
-        },
-      ]),
+      sceneTimeIndex: buildSceneTimeIndex([scene]),
       resolutionMode: "reading",
     });
     h.phases = [

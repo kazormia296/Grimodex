@@ -564,11 +564,14 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   記録の有無で既存出力・読み回数が同じこと、露出欄のない旧結果では承認待ち再開を拒むこと、#1706 の自動のまとめが変わらないことも確かめる。実装時は先に失敗する試験を確認する。
 - 実装は今回は行わない。③ Codex の作成・更新の後、かつこの追補が master に merge された後に、別 brief で扱う。起動時 JS を増やさず、本番コード 300 行以内に収まる根拠を得てから実装 brief を出す。未証明なら出さない。
 
-### DR-A3R-30 legacy Codex 書き込みの受領：作成分
+### DR-A3R-30 legacy Codex 書き込みの受領：作成・更新
 
-- 通常承認・再提示とも、`includeSourceBasis === true` の作成だけが対象。承認と行予約を変えず、書き直しはしない。期待 ID は main と同じ `codex-entry:${requestId}`。Native の commit 応答から、この呼び出しだけに ID と版を控える。
+- 作成の対象は、通常承認・再提示とも `includeSourceBasis === true` の呼び出しだけ。承認と行予約を変えず、書き直しはしない。期待 ID は main と同じ `codex-entry:${requestId}`。Native の commit 応答から、この呼び出しだけに ID と版を控える。
 - 問194：一覧の更新は記録の有無によらず基点どおり。パネルと同じ取得に相乗りし、索引・IME・条件付き Undo の順序を保つ。一覧の失敗、検索・再読込による追い越し、表示行の有無は受領の根拠にせず、採否の監視や追加取得はしない。
 - writer が正常に返り本文 fence を解放した後、元の作品・workspace（同一 path の openRevision を含む）で個別に版だけを読む。所有者を読みの前後で照合し、期待 ID と Native ID が一致し正の安全な整数版が完全一致するときだけ確認済みとする。欠落の 0・他の版・読取り失敗などでは成功にも再試行にもせず、露出欄を付けない。
 - 所有者は request ID の計算前に固定する。未読込を実在する `default-project` と同一視せず、作品・workspace の path・openRevision が揃わなかった開始を後から補わない。受領照合に失敗した場合は既存の `common.error` を返し、項目の不在や Native の未実行を断定しない。
 - 成功は `{id,name,type}`（この順。名前と種別は承認入力の trim 値）、`Created codex entry '<name>' (<type>)`、本文 JSON の既定計数、`exposure: []`。`basis` は付けない。確定後でも Stop が先なら loop は結果を記録しない。版・journal・DB 側の名前や本文を受領に含めず、新しい保存・送信先は作らない。
-- 記録なし・偽は追加の版照会なし、従来の DB 行由来の結果。更新も従来のまま。生成は再開許可ではなく、両道具の分類は `unsupported`。
+- 更新も通常承認・再提示の `includeSourceBasis === true` に限り同じ照合を使う。承認対象 ID の一覧内事前条件と書込み前の OCC は従来どおり。成功の根拠はその更新の Native 応答と確定後の個別版であり、事前の版・投影・別 execution の応答ではない。検索中の Undo／Redo や通知の順序は変えない。
+- 更新の記録付き成功は改名に関係なく `{id}`、`Updated codex entry <id>`、本文 JSON の既定計数、`exposure: []` のみ（`basis` なし）。照合失敗は本文 fence の確定・解放後のエラーで、露出欄も再書込みもない。確定後・結果記録前に Stop した場合は結果を積まず、受領を後から補わない。
+- 記録付きの作成・更新で writer・Native・個別確認が失敗した場合、`error` と `summary` はともに既存の `common.error` とする。通常・再提示ともモデル本文・checkpoint・画面要約へ例外の詳細を渡さない。
+- 記録なし・偽は追加の版照会なし、従来の DB 行由来の結果・失敗時の診断を保つ。生成は再開許可ではなく、両道具の分類は `unsupported`。

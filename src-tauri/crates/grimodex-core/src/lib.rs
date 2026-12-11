@@ -39,6 +39,9 @@ pub mod chronicle_calendar;
 pub mod chronicle_order;
 pub mod chronicle_time;
 pub mod codex_matching;
+// 旧範囲の診断専用。保存・起動経路には接続しない。
+#[cfg_attr(not(test), allow(dead_code))]
+mod codex_pm_domain;
 pub mod contract_string;
 pub mod license;
 pub mod narrative_change_review;
