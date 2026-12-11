@@ -5,7 +5,6 @@ import type { MentionRole } from "@/features/codex/CodexMentionExtension";
 import { getPromptCatalog } from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { getProject } from "@/features/project/api";
 import type { DocumentKey } from "../document/documentKey";
 import {
   InlineAiPhaseBodyBlockedError,
@@ -46,16 +45,6 @@ function isValidRole(value: unknown): value is MentionRole {
   return value === "actor" || value === "target" || value === "mentioned";
 }
 
-async function getPromptLang(projectId: string): Promise<string> {
-  let project;
-  try {
-    project = await getProject(projectId);
-  } catch {
-    // ignore
-  }
-  return project?.language ?? "ja";
-}
-
 function buildPrompt(input: RoleInferenceInput, lang: string): string {
   return getPromptCatalog(lang).inferMentionRoles.buildPrompt(input);
 }
@@ -67,21 +56,17 @@ function buildPrompt(input: RoleInferenceInput, lang: string): string {
  */
 export async function inferMentionRoles(
   input: RoleInferenceInput,
+  lang = "ja",
 ): Promise<RoleSuggestion[]> {
   if (input.mentions.length === 0) return [];
 
   const auditAuthority =
     input.auditAuthority ??
     captureAiOperationAuthority(useTreeStore.getState().projectId, "beat_role");
-  const lang = await getPromptLang(auditAuthority.projectId);
   const prompt = buildPrompt(input, lang);
   const { documentKey, isDocumentCurrent } = input;
-  const allowCodexBody =
-    documentKey?.kind === "codex"
-      ? () =>
-          (isDocumentCurrent?.() ?? true) &&
-          !isInlineAiPhaseBodyBlocked(documentKey)
-      : undefined;
+  const allow = () =>
+    (isDocumentCurrent?.() ?? true) && !isInlineAiPhaseBodyBlocked(documentKey);
 
   let responseText: string;
   try {
@@ -91,19 +76,14 @@ export async function inferMentionRoles(
       {
         ...aiAuditContextForOperation(auditAuthority, "beat_role"),
         pathId: "beat_role",
-        ...(allowCodexBody
-          ? {
-              onResolvedRouteMetadata: () => {
-                if (!allowCodexBody())
-                  throw new InlineAiPhaseBodyBlockedError();
-                return {};
-              },
-              ipcDispatchGuard: {
-                allow: allowCodexBody,
-                cancellationReason: "inline-ai-phase-body-blocked",
-              },
-            }
-          : {}),
+        onResolvedRouteMetadata: () => {
+          if (!allow()) throw new InlineAiPhaseBodyBlockedError();
+          return {};
+        },
+        ipcDispatchGuard: {
+          allow,
+          cancellationReason: "inline-ai-phase-body-blocked",
+        },
       },
       undefined, // thinkingParams
       undefined, // systemCacheSegments

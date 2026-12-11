@@ -20,6 +20,8 @@ import {
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
+import { readAiPhaseModeValue } from "@/features/codex/context/aiPhaseResolution";
+import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { buildBeatMessages, type BeatPromptInput } from "./beatPromptBuilder";
 import { buildBeatContextForGeneration } from "./buildBeatContext";
@@ -27,13 +29,13 @@ import {
   appendBeatChunk,
   beginBeatStream,
   ensureGeneratedBlock,
-  findBeatById,
   findGeneratedBlockForBeat,
 } from "./insertBeatStream";
 import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import { buildPendingBeatsSection } from "./pendingBeatsContext";
 import { inferMentionRoles } from "./inferMentionRoles";
 import { extractBeatMentions } from "./extractBeatMentions";
+import { extractBeatTextFromNode } from "./listPlacedBeats";
 import { useRoleSuggestionsStore } from "./roleSuggestionsStore";
 import type { RoleSuggestionEntry } from "./roleSuggestionsStore";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -46,54 +48,97 @@ import {
 
 const DEFAULT_MODEL = "claude-sonnet-4-6";
 
+// 許可の正本は visibleCodexForAi。同期の送信口では、その読みを古くする保存・切替だけを検出する。
+function mentionVisibilityStamp(id: string): string {
+  const { entries, completionTargets, selectedEntry } =
+    useCodexStore.getState();
+  const entry = entries.find((e) => e.id === id);
+  // 詳細欄だけが先に読み直される場合もある。同じ値の項目を選ぶだけなら失効させない。
+  const detail = selectedEntry?.id === id ? selectedEntry : entry;
+  const completion = completionTargets.find((e) => e.id === id);
+  const phaseState = usePhaseStore.getState();
+  return JSON.stringify([
+    entry && [entry.version, entry.contextMode],
+    detail && [detail.version, detail.contextMode],
+    completion && [completion.contextMode],
+    phaseState.projectEpoch,
+    phaseState.sceneTimeIndex.revision,
+    readAiPhaseModeValue(phaseState),
+    phaseState.phasesByEntry[id]
+      ?.map(
+        (p) =>
+          [
+            p.id,
+            p.version,
+            p.contextModeOverride,
+            p.anchorNodeId,
+            p.createdAt,
+          ] as const,
+      )
+      .sort(([a], [b]) => a.localeCompare(b)),
+  ]);
+}
+
 async function runRoleInference(
   editor: Editor,
   beatId: string,
   sceneId: string,
-  instructions: string,
+  lang: string,
   auditAuthority: AiOperationAuthority,
   documentKey: DocumentKey | null,
   isDocumentCurrent: () => boolean,
 ): Promise<void> {
-  const canInfer = () =>
-    isDocumentCurrent() &&
-    !editor.isDestroyed &&
-    useSettingsStore.getState().getBoolean("beat.inferRoles", true) &&
-    !isInlineAiPhaseBodyBlocked(documentKey) &&
-    !!findBeatById(editor, beatId);
-  if (!canInfer()) return;
+  const readSource = () => {
+    if (
+      !isDocumentCurrent() ||
+      editor.isDestroyed ||
+      !useSettingsStore.getState().getBoolean("beat.inferRoles", true) ||
+      isInlineAiPhaseBodyBlocked(documentKey)
+    )
+      return null;
+    try {
+      assertAiOperationAuthorityCurrent(
+        auditAuthority,
+        useTreeStore.getState().projectId,
+      );
+    } catch {
+      return null;
+    }
+    const linked = findGeneratedBlockForBeat(editor, beatId);
+    if (!linked) return null;
+    const { nodeBefore: beat, nodeAfter: block } = editor.state.doc.resolve(
+      linked.blockPos,
+    );
+    return beat && block ? { beat, block } : null;
+  };
+  const initial = readSource();
+  if (!initial) return;
+  useRoleSuggestionsStore.getState().clearBeat(beatId);
+  if (!initial.block.textContent.trim()) return;
 
-  // Get the generated prose for this beat.
-  // 生成ブロックが消えた瞬間（ユーザーが手動で削除等）に推論をスキップする
-  // ガード: nodeAt が null を返す場合は block 情報が stale。
-  const block = findGeneratedBlockForBeat(editor, beatId);
-  if (!block) return;
-  if (!editor.state.doc.nodeAt(block.blockPos)) return;
-  const generatedProse = editor.state.doc.textBetween(
-    block.blockPos,
-    block.blockPos + block.blockSize,
+  const readMentions = () =>
+    extractBeatMentions(editor.state.doc).filter((m) => m.beatId === beatId);
+  const ids = readMentions().map((m) => m.codexId);
+  if (!ids.length) return;
+  const stamps = new Map(ids.map((id) => [id, mentionVisibilityStamp(id)]));
+  const visible = await visibleCodexForAi(ids, {
+    projectId: auditAuthority.projectId,
+    sceneId,
+  });
+  if (!visible.ids.length) return;
+  const source = readSource();
+  if (!source || source.block !== initial.block) return;
+  const generatedProse = source.block.textBetween(
+    0,
+    source.block.content.size,
     "\n",
     " ",
   );
   if (!generatedProse.trim()) return;
 
-  // Extract @mentions from this beat.
-  const allMentions = extractBeatMentions(editor.state.doc);
-  const beatMentions = allMentions.filter((m) => m.beatId === beatId);
-  if (beatMentions.length === 0) return;
-  const visible = await visibleCodexForAi(
-    beatMentions.map((m) => m.codexId),
-    { projectId: auditAuthority.projectId, sceneId },
-  );
-  if (!visible.ids.length || !canInfer()) return;
-  assertAiOperationAuthorityCurrent(
-    auditAuthority,
-    useTreeStore.getState().projectId,
-  );
-
   const allowed = new Set(visible.ids);
   const codexEntries = useCodexStore.getState().entries;
-  const mentions = beatMentions
+  const mentions = readMentions()
     .filter((m) => allowed.has(m.codexId))
     .map((m) => ({
       codexId: m.codexId,
@@ -101,14 +146,31 @@ async function runRoleInference(
       currentRole: m.role,
     }));
 
-  const suggestions = await inferMentionRoles({
-    beatInstructions: instructions,
-    generatedProse,
-    mentions,
-    auditAuthority,
-    documentKey,
-    isDocumentCurrent,
-  });
+  const visibilityCurrent = () =>
+    mentions.every(
+      (m) => stamps.get(m.codexId) === mentionVisibilityStamp(m.codexId),
+    );
+  if (!mentions.length || !visibilityCurrent()) return;
+  const requestCurrent = () => {
+    const current = readSource();
+    // PM ノードは不変。別の場所の編集で位置がずれても、この本文と指示が残ればよい。
+    return (
+      current?.block === source.block &&
+      current.beat.content.eq(source.beat.content) &&
+      visibilityCurrent()
+    );
+  };
+  const suggestions = await inferMentionRoles(
+    {
+      beatInstructions: extractBeatTextFromNode(source.beat),
+      generatedProse,
+      mentions,
+      auditAuthority,
+      documentKey,
+      isDocumentCurrent: requestCurrent,
+    },
+    lang,
+  );
 
   // Apply confidence threshold and exclude same-role / hallucinated suggestions.
   // Build a Map first so unknown codexIds returned by the AI are safely
@@ -123,11 +185,7 @@ async function runRoleInference(
       bm !== undefined && s.confidence >= threshold && s.role !== bm.currentRole
     );
   });
-  if (filtered.length === 0 || !canInfer()) return;
-  assertAiOperationAuthorityCurrent(
-    auditAuthority,
-    useTreeStore.getState().projectId,
-  );
+  if (filtered.length === 0 || !requestCurrent()) return;
 
   const entries: RoleSuggestionEntry[] = filtered.map((s) => {
     const bm = beatMentionMap.get(s.codexId)!; // safe: all passed the filter above
@@ -400,7 +458,7 @@ export function useBeatGeneration(
               editor,
               beatId,
               sceneId,
-              instructions,
+              ctx.lang,
               auditAuthority,
               documentKey,
               () =>
