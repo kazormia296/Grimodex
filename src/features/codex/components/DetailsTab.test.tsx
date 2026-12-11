@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   act,
@@ -25,6 +26,17 @@ import {
   unregisterPersistedBindingHandler,
 } from "@/features/editor/editorSaveRegistry";
 import { createEditorInstanceId } from "@/features/editor/document/documentKey";
+
+const generate = vi.hoisted(() =>
+  vi.fn<(name: string, text: string) => Promise<string>>(),
+);
+vi.mock("@/features/chat/chatApi", () => ({
+  generateSynopsisFromContent: generate,
+}));
+vi.mock("@/features/ai-policy/policyGuard", () => ({
+  blockIfPolicyOff: () => false,
+}));
+vi.mock("@/features/license/gate", () => ({ blockIfUnlicensed: () => false }));
 
 vi.mock("./CodexContentEditor", () => ({
   CodexContentEditor: ({
@@ -145,16 +157,20 @@ vi.mock("../phaseStore", () => {
 });
 
 const codexState: {
+  entries: CodexEntry[];
   previewPhaseByEntry: Record<string, string | null>;
   setPreviewPhase: ReturnType<typeof vi.fn>;
 } = {
+  entries: [],
   previewPhaseByEntry: { "entry-1": phase.id },
   setPreviewPhase: vi.fn(),
 };
 
 vi.mock("../codexStore", () => ({
-  useCodexStore: (selector: (state: typeof codexState) => unknown) =>
-    selector(codexState),
+  useCodexStore: Object.assign(
+    (selector: (state: typeof codexState) => unknown) => selector(codexState),
+    { getState: () => codexState },
+  ),
 }));
 
 vi.mock("@/features/tree/treeStore", () => ({
@@ -183,6 +199,85 @@ const entry: CodexEntry = {
   createdAt: "2026-01-01T00:00:00.000Z",
   updatedAt: "2026-01-01T00:00:00.000Z",
 };
+
+describe("DetailsTab Base の概要生成", () => {
+  const buttonId = "codex-generate-summary";
+  const base = { ...entry, summary: "", content: summaryDocFromPlain("本文") };
+  function Tab({
+    mode = base.contextMode,
+    draftModeRef,
+  }: {
+    mode?: string;
+    draftModeRef?: { current: string };
+  }) {
+    const [summary, setSummary] = useState("");
+    return (
+      <DetailsTab
+        entry={{ ...base, contextMode: mode }}
+        draftContextModeRef={draftModeRef}
+        summary={summary}
+        onSummaryChange={setSummary}
+        onContentChange={vi.fn()}
+      />
+    );
+  }
+
+  beforeEach(() => {
+    generate.mockReset().mockResolvedValue("概要");
+    codexState.entries = [base];
+    codexState.previewPhaseByEntry = {};
+    phaseState.phasesByEntry = { "entry-1": [] };
+  });
+
+  it.each(["hidden", "unknown"])(
+    "詳細欄か一覧の保存値が %s ならボタンを隠す",
+    (mode) => {
+      const { rerender } = render(<Tab mode={mode} />);
+      expect(screen.queryByTestId(buttonId)).toBeNull();
+      rerender(<Tab />);
+      expect(screen.getByTestId(buttonId)).toBeEnabled();
+      rerender(<Tab mode={mode} />);
+      expect(screen.queryByTestId(buttonId)).toBeNull();
+      codexState.entries = [{ ...base, contextMode: mode }];
+      rerender(<Tab />);
+      expect(screen.queryByTestId(buttonId)).toBeNull();
+    },
+  );
+
+  it.each(["詳細欄", "一覧"])(
+    "描画後に%sだけを除外にしても送らない",
+    (source) => {
+      const draftModeRef = { current: base.contextMode };
+      render(<Tab draftModeRef={draftModeRef} />);
+      const button = screen.getByTestId(buttonId);
+      if (source === "詳細欄") draftModeRef.current = "hidden";
+      else codexState.entries = [{ ...base, contextMode: "hidden" }];
+      fireEvent.click(button);
+      expect(generate).not.toHaveBeenCalled();
+    },
+  );
+
+  it("公開なら一度生成し、生成中に概要を入力して消しても二度送らない", async () => {
+    let finish!: (value: string) => void;
+    generate.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<Tab />);
+    fireEvent.click(screen.getByTestId(buttonId));
+    const summary = screen.getByTestId("codex-detail-summary");
+    fireEvent.change(summary, { target: { value: "手入力" } });
+    expect(screen.queryByTestId(buttonId)).toBeNull();
+    fireEvent.change(summary, { target: { value: "" } });
+    const button = screen.getByTestId(buttonId);
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(generate).toHaveBeenCalledExactlyOnceWith(base.name, "本文");
+    await act(() => finish("概要"));
+    expect(summary).toHaveValue("概要");
+  });
+});
 
 describe("DetailsTab Phase preview", () => {
   beforeEach(() => {

@@ -229,9 +229,15 @@ export function CodexDetailContent({
   const timelapseDocumentRef = useRef<TimelapseDocumentRef | undefined>(
     undefined,
   );
-  const [contextMode, setContextMode] = useState<CodexContextMode>(
+  const [contextMode, setContextModeState] = useState<CodexContextMode>(
     (entry.contextMode as CodexContextMode) ?? "mentioned",
   );
+  // 再描画前のクリックでも、直前に選んだ除外を見落とさない。
+  const draftContextModeRef = useRef(contextMode);
+  const setContextMode = useCallback((mode: CodexContextMode) => {
+    draftContextModeRef.current = mode;
+    setContextModeState(mode);
+  }, []);
   const [aliases, setAliases] = useState<string[]>(() => {
     try {
       return JSON.parse(entry.aliases ?? "[]") as string[];
@@ -335,43 +341,46 @@ export function CodexDetailContent({
   /** 保存先の読み（読み込んだ値か、最後に保存した値）。 */
   const readingsBaseRef = useRef(entry.readings);
   /** 構造の欄を行の値にする。`kept` にある欄は手元のまま。 */
-  const showStructural = useCallback((latest: CodexEntry, kept: object) => {
-    savedNameRef.current = latest.name;
-    readingsBaseRef.current = latest.readings;
-    if (!("name" in kept)) {
-      nameDraftRef.current = null;
-      setName(latest.name);
-    }
-    if (!("type" in kept)) setType(latest.type as CodexEntryType);
-    if (!("contextMode" in kept)) {
-      setContextMode(
-        (latest.contextMode as CodexContextMode | null) ?? "mentioned",
-      );
-    }
-    if (!("aliases" in kept)) {
-      try {
-        setAliases(JSON.parse(latest.aliases ?? "[]") as string[]);
-      } catch {
-        setAliases([]);
+  const showStructural = useCallback(
+    (latest: CodexEntry, kept: object) => {
+      savedNameRef.current = latest.name;
+      readingsBaseRef.current = latest.readings;
+      if (!("name" in kept)) {
+        nameDraftRef.current = null;
+        setName(latest.name);
       }
-    }
-    if (!("excludedAliases" in kept)) {
-      try {
-        setExcludedAliases(
-          JSON.parse(latest.excludedAliases ?? "[]") as string[],
+      if (!("type" in kept)) setType(latest.type as CodexEntryType);
+      if (!("contextMode" in kept)) {
+        setContextMode(
+          (latest.contextMode as CodexContextMode | null) ?? "mentioned",
         );
-      } catch {
-        setExcludedAliases([]);
       }
-    }
-    if (!("readings" in kept)) setReadings(parseReadings(latest.readings));
-    if (!("childrenBudget" in kept)) {
-      setChildrenBudget(
-        (latest.childrenBudget as ChildrenBudgetPreset | null) ?? "compact",
-      );
-    }
-    if (!("icon" in kept)) setIcon((latest.icon as string | null) ?? null);
-  }, []);
+      if (!("aliases" in kept)) {
+        try {
+          setAliases(JSON.parse(latest.aliases ?? "[]") as string[]);
+        } catch {
+          setAliases([]);
+        }
+      }
+      if (!("excludedAliases" in kept)) {
+        try {
+          setExcludedAliases(
+            JSON.parse(latest.excludedAliases ?? "[]") as string[],
+          );
+        } catch {
+          setExcludedAliases([]);
+        }
+      }
+      if (!("readings" in kept)) setReadings(parseReadings(latest.readings));
+      if (!("childrenBudget" in kept)) {
+        setChildrenBudget(
+          (latest.childrenBudget as ChildrenBudgetPreset | null) ?? "compact",
+        );
+      }
+      if (!("icon" in kept)) setIcon((latest.icon as string | null) ?? null);
+    },
+    [setContextMode],
+  );
 
   // 中央の題などで改名された時、名前の欄に手を付けていなければ新しい名前を入れる。
   // 古い名前が残ると、欄に触れて離れるだけで改名が戻る。
@@ -792,7 +801,7 @@ export function CodexDetailContent({
     if (pendingStructuralPatchRef.current.contextMode === undefined) {
       setContextMode((entry.contextMode as CodexContextMode) ?? "mentioned");
     }
-  }, [entry.contextMode]);
+  }, [entry.contextMode, setContextMode]);
 
   useEffect(() => {
     setTagsLoading(true);
@@ -1736,6 +1745,7 @@ export function CodexDetailContent({
         {activeTab === "details" && (
           <DetailsTab
             entry={draftEntry}
+            draftContextModeRef={draftContextModeRef}
             summary={summary}
             onSummaryChange={handleSummaryChange}
             onContentChange={handleContentChange}
