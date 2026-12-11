@@ -16,7 +16,7 @@ import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import i18n from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { ChroniclePanel } from "./ChroniclePanel";
@@ -488,6 +488,29 @@ describe("保持中の詳細欄の切替", () => {
     expect(docText(w.row.detail)).toBe(outside);
     expect(w.field()).toHaveTextContent(draft);
     expect(useExternalWriteStore.getState().conflicts[0]).toBe(next);
+  }, 20_000);
+
+  it("キュー内の読取りで帯が替わった後は、別面の解決後の flush でも外の本文を残す", async () => {
+    const w = await startKeep();
+    const second = w.holdNextEventRead();
+    await w.read.finish();
+    await second.started;
+    const store = useExternalWriteStore.getState();
+    const next = { ...store.conflicts[0]! };
+    act(() => {
+      store.shiftConflict(next.documentKey!);
+      store.pushConflict(next);
+    });
+    await second.finish();
+    expect(w.writes).toEqual([]);
+    expect(useExternalWriteStore.getState().conflicts[0]).toBe(next);
+    act(() => store.shiftConflict(next.documentKey!));
+    await act(async () => {
+      await expect(flushAllAutoSaves()).rejects.toThrow();
+    });
+    expect(w.writes).toEqual([]);
+    expect(docText(w.row.detail)).toBe(outside);
+    expect(w.field()).toHaveTextContent(draft);
   }, 20_000);
 
   it("同じ欄なら、保持で打った本文だけを最新の版に保存する", async () => {

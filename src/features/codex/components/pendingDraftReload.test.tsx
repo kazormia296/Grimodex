@@ -19,6 +19,7 @@ import { useCodexStore } from "../codexStore";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
 import { PhaseVersionConflictError } from "../phaseOcc";
 import {
+  getPhase,
   listPhasesByEntry,
   updatePhase,
   type CodexEntryPhase,
@@ -47,6 +48,7 @@ vi.mock("../tagApi", async (importOriginal) => ({
 }));
 vi.mock("../phaseApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../phaseApi")>()),
+  getPhase: vi.fn(),
   listPhasesByEntry: vi.fn(),
   listDetailOverridesByPhaseIds: vi.fn(async () => []),
   updatePhase: vi.fn(),
@@ -155,6 +157,9 @@ beforeEach(() => {
   persistedPhase = { ...initialPhase };
   readEntry.mockReset().mockImplementation(async () => persisted);
   readPhases.mockReset().mockImplementation(async () => [persistedPhase]);
+  vi.mocked(getPhase).mockImplementation(async (id) =>
+    id === persistedPhase.id ? persistedPhase : undefined,
+  );
   vi.mocked(updatePhase)
     .mockReset()
     .mockRejectedValue(new Error("Unexpected phase write"));
@@ -568,10 +573,10 @@ describe("段階の詳細欄の読み直し", () => {
         async () => {
           await advance(250);
           expect(persistedPhase.summaryOverride).toBe("拒まれた文");
+          expect(screen.queryByTestId(conflictTestId)).toBeNull();
         },
         { timeout: 10000 },
       );
-      expect(screen.queryByTestId(conflictTestId)).toBeNull();
       usePhaseStore.setState({ sceneTimeIndex: index });
     });
 

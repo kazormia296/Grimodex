@@ -562,6 +562,25 @@ it("保持は最新の版で自分の欄だけを書き、流しを通す", asyn
   expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
 });
 
+it("独自項目の書込み内の読取りで帯が替わったら送信しない", async () => {
+  await mountDetails();
+  await createConflict();
+  const store = useExternalWriteStore.getState();
+  const next = { ...store.conflicts[0]! };
+  read.mockImplementation(async (sql, params) => {
+    if (sql.startsWith('select "project_id" from "codex_entries"')) {
+      store.shiftConflict(next.documentKey!);
+      store.pushConflict(next);
+    }
+    return readRows(sql, params);
+  });
+  await clickFieldAction(keepId);
+  expect(useExternalWriteStore.getState().conflicts[0]).toBe(next);
+  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(savedDetail()).toMatchObject({ value: doc(remote), version: 2 });
+  expect(textEditor().getText()).toBe(local);
+});
+
 it("保持の読み取り後に再び外部変更が来ると、帯と入力が残る", async () => {
   await mountDetails();
   await createConflict();

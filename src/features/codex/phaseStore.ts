@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { debugLog, errorDetail } from "@/lib/debugLog";
@@ -67,6 +68,7 @@ export interface PhaseState {
     opts?: {
       baseVersion?: number;
       preexistingDraft?: boolean;
+      beforeWrite?: () => void;
       /**
        * 保存の拒否（衝突以外）を握りつぶして null を返すとき、元の error を
        * 呼び出し側へ渡す。AutoSave が quarantine の印を見分けるのに使う。
@@ -87,6 +89,7 @@ export interface PhaseState {
       throwOnConflict?: boolean;
       expectedValue?: string | null;
       preexistingDraft?: boolean;
+      beforeWrite?: () => void;
     },
   ): Promise<void>;
   deleteDetailOverride(
@@ -178,6 +181,7 @@ async function patchPhaseFields(input: {
   baseVersion: number;
   detailOverrides: phaseApi.PatchPhaseAggregateInput["detailOverrides"];
   preexistingDraft?: boolean;
+  beforeWrite?: () => void;
 }): Promise<phaseApi.PatchPhaseAggregateResult> {
   const result = await phaseApi.patchPhaseAggregate(input);
   const documentKey = {
@@ -510,9 +514,14 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
     try {
       updated = await phaseApi.updatePhase(id, data, {
         baseVersion: opts?.baseVersion ?? before?.version ?? 0,
+        ...(opts?.beforeWrite && { beforeWrite: opts.beforeWrite }),
         ...(opts?.preexistingDraft ? { preexistingDraft: true } : {}),
       });
     } catch (error) {
+      if (opts?.beforeWrite && error instanceof AlreadyNotifiedSaveError) {
+        opts.onFailure?.(error);
+        return null;
+      }
       if (error instanceof PhaseVersionConflictError) {
         toast.error(i18next.t("phase.editConflict"));
         opts?.onConflict?.(error);
@@ -915,6 +924,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         phaseId,
         baseVersion: loadedVersion,
         detailOverrides,
+        ...(opts?.beforeWrite && { beforeWrite: opts.beforeWrite }),
         ...(opts?.preexistingDraft ? { preexistingDraft: true } : {}),
       });
     } catch (error) {

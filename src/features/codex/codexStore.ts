@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import { toast } from "sonner";
 import i18next from "i18next";
 import { announce } from "@/lib/a11y/announcer";
@@ -235,6 +236,8 @@ interface CodexState {
     data: StructuralPatch,
     options?: {
       baseVersion?: number;
+      beforeWrite?: () => void;
+      before?: CodexEntry;
       timelapseDocument?: TimelapseDocumentRef;
     },
   ) => Promise<VersionedSaveOutcome>;
@@ -264,6 +267,7 @@ interface CodexState {
     data: TextPatch,
     options?: {
       baseVersion?: number;
+      beforeWrite?: () => void;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
       /** editor の autosave が開いた capture hold。api が引き取る（EAR-12）。 */
@@ -598,6 +602,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   update: async (id, data, options) => {
     const snapshot = get();
     const before =
+      options?.before ??
       snapshot.entries.find((e) => e.id === id) ??
       (snapshot.selectedEntry?.id === id ? snapshot.selectedEntry : undefined);
     let updated: CodexEntryWriteResult | undefined;
@@ -608,6 +613,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           ? await updateCodexEntry(getCurrentProjectId(), id, data)
           : await updateCodexEntry(getCurrentProjectId(), id, data, {
               baseVersion: options.baseVersion,
+              ...(options.beforeWrite && { beforeWrite: options.beforeWrite }),
             });
       if (!updated) {
         toast.error(i18next.t("codex.store.updateFailed"));
@@ -627,6 +633,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       if (options?.baseVersion === undefined)
         announceStructuralWrite(saved, data);
     } catch (e) {
+      if (options?.beforeWrite && e instanceof AlreadyNotifiedSaveError)
+        return notPersistedBecause(e);
       if (e instanceof CodexVersionConflictError) {
         codexEditConflictHandler(id);
         return SAVE_NOT_PERSISTED;
@@ -984,6 +992,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       // 先に書いていれば衝突として弾かれ、本文を黙って上書きしない。
       updated = await updateCodexEntry(getCurrentProjectId(), id, data, {
         baseVersion: options?.baseVersion ?? before?.version ?? 0,
+        ...(options?.beforeWrite && { beforeWrite: options.beforeWrite }),
         ...(options?.timelapseDocument
           ? { timelapseDocument: options.timelapseDocument }
           : {}),
@@ -1003,6 +1012,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           state.selectedEntry?.id === id ? updated! : state.selectedEntry,
       }));
     } catch (e) {
+      if (options?.beforeWrite && e instanceof AlreadyNotifiedSaveError)
+        return notPersistedBecause(e);
       if (e instanceof CodexVersionConflictError) {
         // 非破壊: store も timelapse も触らず、呼び出し側に再読み込みを促す。
         codexEditConflictHandler(id);

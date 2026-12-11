@@ -107,6 +107,7 @@ export const useExternalWriteStore = create<ExternalWriteState>((set, get) => ({
 export function captureConflictChoice(
   document: DocumentKey,
   includeDraft = false,
+  pressed?: ExternalEditConflict,
 ) {
   const key = externalDocumentStateKey(document);
   const draftKey =
@@ -123,9 +124,11 @@ export function captureConflictChoice(
               externalDocumentStateKey(item.documentKey ?? item.sceneId) ===
               key,
           );
-  const conflict = find(key);
-  const draft = find(draftKey);
-  return {
+  // 専用帯を押した場合、未描画の共有帯を同じ押下の対象に含めない。
+  const pressedDraft = includeDraft && pressed && isDraftConflict(pressed);
+  const conflict = pressedDraft ? undefined : (pressed ?? find(key));
+  const draft = pressedDraft ? pressed : find(draftKey);
+  const choice = {
     conflict,
     draft,
     assertCurrent() {
@@ -134,12 +137,21 @@ export function captureConflictChoice(
       }
     },
     // 中央への委譲が不要なら、共有帯を終えて後着の専用帯で選び直せる。
-    supersededByDraft() {
+    deferToNewDraft(
+      expected: ExternalEditConflict | undefined,
+      centralOwnsBody: boolean,
+    ) {
       const next = find(draftKey);
-      return !!conflict && find(key) === conflict && !!next && next !== draft;
+      if (!conflict || find(key) !== conflict || !next || next === expected)
+        return false;
+      if (centralOwnsBody)
+        throw new AlreadyNotifiedSaveError("Conflict choice changed");
+      return true;
     },
     hasConflict: () => !!find(key) || !!find(draftKey),
   };
+  choice.assertCurrent();
+  return choice;
 }
 
 /** 押下後に同じキーで登録された別の競合には、解除も再読込も渡さない。 */

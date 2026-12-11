@@ -37,6 +37,7 @@ import {
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   captureConflictChoice,
+  type ExternalEditConflict,
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
@@ -124,6 +125,7 @@ export function ChronicleDetailField({
   const composingRef = useRef(false);
   /** 「保持」の書込みキューでも、押した帯と入力世代を照合する。 */
   const keepRef = useRef<{
+    baseVersion: number;
     generation: number;
     assertCurrent: () => void;
   } | null>(null);
@@ -276,8 +278,8 @@ export function ChronicleDetailField({
       if (isCenterBodyTakenOver("chronicle-event", event.id)) return;
       const saveGeneration = editGenerationRef.current;
       const detail = contentRef.current;
-      const baseVersion = loadedVersionRef.current;
       const keep = keepRef.current;
+      const baseVersion = keep?.baseVersion ?? loadedVersionRef.current;
       // 欄が外れた後のやり直し、戻した下書き、触らず「保持」した後の最初の保存、手元より
       // 新しい版の行を見た後の保存は、土台の詳細が変わっていたら書かない。パネルは版を
       // 大きい方で書くので、版の衝突では上書きが止まらない。読みと書きは順番待ちの中で行う。
@@ -288,8 +290,7 @@ export function ChronicleDetailField({
         if (keep) {
           keep.assertCurrent();
           assertUntouchedSince(keep.generation);
-          // 保持を選んだ時の詳細を、外れた後の比較の土台にする。
-          savedDetailRef.current = currentDetail;
+          return keep.baseVersion;
         } else if (
           currentDetail !== savedDetailRef.current &&
           currentDetail !== detail
@@ -316,6 +317,7 @@ export function ChronicleDetailField({
         return latest.version;
       };
       const writeOptions: ChronicleWriteOptions = {
+        ...(keep && { beforeWrite: keep.assertCurrent }),
         ...(options?.preexistingDraft === true
           ? { preexistingDraft: true }
           : {}),
@@ -390,8 +392,8 @@ export function ChronicleDetailField({
     };
   }, [event.id, event.projectId]);
 
-  const handleKeepMine = useCallback(async () => {
-    const choice = captureConflictChoice(documentKey);
+  async function handleKeepMine(pressed: ExternalEditConflict) {
+    const choice = captureConflictChoice(documentKey, false, pressed);
     const owner = keepOwnerRef.current;
     const authority = captureMutationAuthority(
       getCurrentProjectId(),
@@ -431,13 +433,16 @@ export function ChronicleDetailField({
         "Chronicle title was edited while its detail was being kept",
       );
     }
-    loadedVersionRef.current = latest.version;
-    onResolveExternalVersion?.(latest.version);
     if (
       detailDirtyRef.current &&
       !isSameDetail(contentRef.current, savedDetailRef.current)
     ) {
-      keepRef.current = { generation, assertCurrent: choice.assertCurrent };
+      verifyBaseRef.current = true;
+      keepRef.current = {
+        baseVersion: latest.version,
+        generation,
+        assertCurrent: choice.assertCurrent,
+      };
       try {
         resume();
         schedule();
@@ -452,7 +457,13 @@ export function ChronicleDetailField({
       choice.assertCurrent();
     } else {
       // 触っていない本文は書かず、外の変更を残す。土台は動かさず、次の保存は照合する。
+      if (bodyBlockedRef.current) {
+        await keepMineInStandaloneEditor(documentKey);
+        choice.assertCurrent();
+      }
       verifyBaseRef.current = true;
+      loadedVersionRef.current = latest.version;
+      onResolveExternalVersion?.(latest.version);
       if (detailDirtyRef.current) {
         cancel();
         detailDirtyRef.current = false;
@@ -460,21 +471,11 @@ export function ChronicleDetailField({
           .getState()
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
       }
+      return;
     }
     // 本文は中央が持つ。中央に版を取り直させて保存させる。
     if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
-  }, [
-    assertUntouchedSince,
-    cancel,
-    documentKey,
-    event.id,
-    flush,
-    onResolveExternalVersion,
-    pause,
-    readTitleActivity,
-    resume,
-    schedule,
-  ]);
+  }
 
   const handleReload = useCallback(() => {
     cancel();

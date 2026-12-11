@@ -121,6 +121,8 @@ function isDetailCompositionTarget(target: Element) {
   );
 }
 
+type KeepWrite = { baseVersion: number; beforeWrite: () => void };
+
 type VersionedWriter = (baseVersion: number) => Promise<VersionedSaveOutcome>;
 
 function getTabs() {
@@ -411,13 +413,15 @@ export function CodexDetailContent({
   }, [documentKey]);
 
   const enqueueVersionedWrite = useCallback(
-    (writer: VersionedWriter, writesBody: boolean) => {
+    (writer: VersionedWriter, writesBody: boolean, keep?: KeepWrite) => {
       queuedWritesRef.current += 1;
       const saveGeneration = editGenerationRef.current;
       let baseVersion = loadedVersionRef.current;
       const run = writeTailRef.current
         .catch(() => {})
-        .then(() => writer((baseVersion = loadedVersionRef.current)))
+        .then(() =>
+          writer((baseVersion = keep?.baseVersion ?? loadedVersionRef.current)),
+        )
         .then(
           (outcome) => {
             queuedWritesRef.current -= 1;
@@ -681,7 +685,7 @@ export function CodexDetailContent({
     async (
       data: Parameters<typeof updateText>[1],
       context?: QuiescenceProviderFlushOptions,
-      assertChoice?: () => void,
+      keep?: KeepWrite,
     ) => {
       // content を捕捉した呼び手と同じ同期区間で hold を開く（EAR-12）。
       // `writeTailRef` の先行書込みを待つ間に打たれた step も hold に預かり、
@@ -699,26 +703,33 @@ export function CodexDetailContent({
             })
           : undefined;
       try {
-        const outcome = await enqueueVersionedWrite(async (baseVersion) => {
-          try {
-            await draftBase.assertStillBased(data);
-            assertChoice?.();
-            const result = await updateText(entry.id, data, {
-              baseVersion,
-              ...(data.content !== undefined && timelapseDocumentRef.current
-                ? { timelapseDocument: timelapseDocumentRef.current }
-                : {}),
-              ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
-              ...(capture ? { ownSaveCapture: capture } : {}),
-            });
-            if (result.persisted) draftBase.wrote(data);
-            return result;
-          } finally {
-            // api に届いた場合は内側で release 済み（冪等）。届かない経路
-            // （store の早期 return、例外）の release の owner はここと下の finally。
-            capture?.release();
-          }
-        }, data.content !== undefined);
+        const outcome = await enqueueVersionedWrite(
+          async (baseVersion) => {
+            try {
+              if (keep) keep.beforeWrite();
+              else await draftBase.assertStillBased(data);
+              const result = await updateText(entry.id, data, {
+                baseVersion,
+                ...(keep && { beforeWrite: keep.beforeWrite }),
+                ...(data.content !== undefined && timelapseDocumentRef.current
+                  ? { timelapseDocument: timelapseDocumentRef.current }
+                  : {}),
+                ...(context?.preexistingDraft
+                  ? { preexistingDraft: true }
+                  : {}),
+                ...(capture ? { ownSaveCapture: capture } : {}),
+              });
+              if (result.persisted) draftBase.wrote(data);
+              return result;
+            } finally {
+              // api に届いた場合は内側で release 済み（冪等）。届かない経路
+              // （store の早期 return、例外）の release の owner はここと下の finally。
+              capture?.release();
+            }
+          },
+          data.content !== undefined,
+          keep,
+        );
         if (!outcome.persisted) {
           throw new AlreadyNotifiedSaveError(
             `codex text save not persisted: ${entry.id}`,
@@ -734,7 +745,10 @@ export function CodexDetailContent({
   );
 
   const persistStructuralPatch = useCallback(
-    (data: Parameters<typeof update>[1], assertChoice?: () => void) => {
+    (
+      data: Parameters<typeof update>[1],
+      keep?: KeepWrite & { before: CodexEntry },
+    ) => {
       const patch = { ...data };
       pendingStructuralPatchRef.current = {
         ...pendingStructuralPatchRef.current,
@@ -748,29 +762,37 @@ export function CodexDetailContent({
       // 先に保存し切る（handleNameBlur）ので、詳細欄の本文が中央の保存より後に版を進めて、
       // 波及が詳細欄の未保存の本文を上書きする、という並びは成り立たない。
       const writesBody = patch.content !== undefined;
-      const write = enqueueVersionedWrite(async (baseVersion) => {
-        // 列で待つ間にタグが変わったら、古い集合ではなく最後の集合を送る。
-        if (patch.tagsCache !== undefined) {
-          patch.tagsCache = latestTagsCacheRef.current ?? patch.tagsCache;
-        }
-        assertChoice?.();
-        const outcome = await update(entry.id, patch, { baseVersion });
-        if (outcome.persisted) {
-          if (typeof patch.name === "string") savedNameRef.current = patch.name;
-          if (typeof patch.readings === "string") {
-            readingsBaseRef.current = patch.readings;
+      const write = enqueueVersionedWrite(
+        async (baseVersion) => {
+          // 列で待つ間にタグが変わったら、古い集合ではなく最後の集合を送る。
+          if (patch.tagsCache !== undefined) {
+            patch.tagsCache = latestTagsCacheRef.current ?? patch.tagsCache;
           }
-          draftBase.wrote(patch);
-          const pending = { ...pendingStructuralPatchRef.current };
-          for (const key of Object.keys(patch) as Array<keyof typeof patch>) {
-            if (Object.is(pending[key], patch[key])) {
-              delete pending[key];
+          keep?.beforeWrite();
+          const outcome = await update(entry.id, patch, {
+            baseVersion,
+            ...keep,
+          });
+          if (outcome.persisted) {
+            if (typeof patch.name === "string")
+              savedNameRef.current = patch.name;
+            if (typeof patch.readings === "string") {
+              readingsBaseRef.current = patch.readings;
             }
+            draftBase.wrote(patch);
+            const pending = { ...pendingStructuralPatchRef.current };
+            for (const key of Object.keys(patch) as Array<keyof typeof patch>) {
+              if (Object.is(pending[key], patch[key])) {
+                delete pending[key];
+              }
+            }
+            pendingStructuralPatchRef.current = pending;
           }
-          pendingStructuralPatchRef.current = pending;
-        }
-        return outcome;
-      }, writesBody);
+          return outcome;
+        },
+        writesBody,
+        keep,
+      );
       return trackPendingEditorWrite(write);
     },
     [draftBase, enqueueVersionedWrite, entry.id, markDirty, update],
@@ -840,56 +862,61 @@ export function CodexDetailContent({
   } = summaryAutoSave;
 
   // Auto-save: content (2 second debounce)
-  const contentAutoSave = useAutoSave(
-    useCallback(
-      async (context?: QuiescenceProviderFlushOptions) => {
-        const content = contentRef.current;
-        // The entry's project and the workspace of this save (DR-DA2B-R3).
-        const revisionScope = captureWorkspaceWriteScope(entry.projectId);
-        await persistTextPatch({ content }, context);
-        bodySavedRef.current();
-        try {
-          const intervalMs =
-            useSettingsStore.getState().getNumber("revision.autoInterval", 5) *
-            60 *
-            1000;
-          if (shouldAutoRevision(entry.id, intervalMs)) {
-            const rev = await createRevision({
-              scope: revisionScope,
-              entityType: "codex_entry",
-              entityId: entry.id,
-              content,
-              snapshotType: "auto",
-            });
-            if (rev) {
-              recordAutoRevision(entry.id);
-              const keepCount = useSettingsStore
-                .getState()
-                .getNumber("revision.keepCount", 50);
-              pruneRevisions(
-                revisionScope,
-                "codex_entry",
-                entry.id,
-                keepCount,
-              ).catch(console.error);
-            }
+  const saveBodyPatch = useCallback(
+    async (
+      data: Parameters<typeof updateText>[1] & { content: string },
+      context?: QuiescenceProviderFlushOptions,
+      keep?: KeepWrite,
+    ) => {
+      const { content } = data;
+      // The entry's project and the workspace of this save (DR-DA2B-R3).
+      const revisionScope = captureWorkspaceWriteScope(entry.projectId);
+      await persistTextPatch(data, context, keep);
+      bodySavedRef.current();
+      try {
+        const intervalMs =
+          useSettingsStore.getState().getNumber("revision.autoInterval", 5) *
+          60 *
+          1000;
+        if (shouldAutoRevision(entry.id, intervalMs)) {
+          const rev = await createRevision({
+            scope: revisionScope,
+            entityType: "codex_entry",
+            entityId: entry.id,
+            content,
+            snapshotType: "auto",
+          });
+          if (rev) {
+            recordAutoRevision(entry.id);
+            const keepCount = useSettingsStore
+              .getState()
+              .getNumber("revision.keepCount", 50);
+            pruneRevisions(
+              revisionScope,
+              "codex_entry",
+              entry.id,
+              keepCount,
+            ).catch(console.error);
           }
-        } catch (e) {
-          debugLog.warn(
-            "AutoSave",
-            "revision failed (content saved)",
-            errorDetail(e),
-          );
         }
-      },
-      [
-        entry.id,
-        entry.projectId,
-        persistTextPatch,
-        shouldAutoRevision,
-        recordAutoRevision,
-      ],
-    ),
+      } catch (e) {
+        debugLog.warn(
+          "AutoSave",
+          "revision failed (content saved)",
+          errorDetail(e),
+        );
+      }
+    },
+    [
+      entry.id,
+      entry.projectId,
+      persistTextPatch,
+      shouldAutoRevision,
+      recordAutoRevision,
+    ],
+  );
+  const contentAutoSave = useAutoSave(
+    (context) => saveBodyPatch({ content: contentRef.current }, context),
     2000,
     { detachedOwner: () => `codex:${entry.id}` },
   );
@@ -1074,15 +1101,27 @@ export function CodexDetailContent({
     },
   });
 
-  const handleKeepMine = useCallback(async () => {
-    const choice = captureConflictChoice(documentKey, true);
+  async function handleKeepMine(
+    choice: ReturnType<typeof captureConflictChoice>,
+  ) {
     const latest = await getCodexEntry(getCurrentProjectId(), entry.id);
-    if (!bodyWriteBlockedRef.current && choice.supersededByDraft()) return;
+    if (
+      choice.deferToNewDraft(
+        hasUnsavedDraftRef.current() || bodyWriteBlockedRef.current
+          ? draft.conflict
+          : choice.draft,
+        bodyWriteBlockedRef.current,
+      )
+    )
+      return;
     choice.assertCurrent();
     if (!latest) {
       throw new Error(`Codex entry '${entry.id}' no longer exists`);
     }
-    loadedVersionRef.current = latest.version;
+    const keep = {
+      baseVersion: latest.version,
+      beforeWrite: choice.assertCurrent,
+    };
     // 打った（戻した下書きの）欄で土台と違うものだけが手元の変更。ほかの本文の欄は
     // 書かず、後で書く時に保存先と照合する。
     const texts = {
@@ -1099,10 +1138,8 @@ export function CodexDetailContent({
         texts[field] !== draftBase.saved[field]
       ) {
         local.add(field);
-        draftBase.restored.delete(field);
-      } else {
-        draftBase.restored.add(field);
       }
+      draftBase.restored.add(field);
     }
     if (!local.has("summary")) cancelSummarySave();
     // 中央が本文を持つ間の予約には触らない。
@@ -1111,15 +1148,6 @@ export function CodexDetailContent({
     }
     if (!local.has("notes")) cancelNotesSave();
 
-    // 一覧と選択中の行も読んだ行にする。別名の保存は、その名前を基準に読みを整理する。
-    useCodexStore.setState((state) => ({
-      entries: state.entries.map((row) =>
-        row.id === latest.id ? latest : row,
-      ),
-      // 詳細欄は選択中の行を受ける。絞り込みで一覧に無い時は、これが基準になる。
-      selectedEntry:
-        state.selectedEntry?.id === latest.id ? latest : state.selectedEntry,
-    }));
     // 未保存でない構造の欄は、読んだ行の値にする。以後の保存が古い一覧を送らない。
     const unsent = { ...pendingStructuralPatchRef.current };
     if (typeof unsent.readings === "string") {
@@ -1129,31 +1157,28 @@ export function CodexDetailContent({
         parseReadings(latest.readings),
       );
       unsent.readings = serializeReadings(merged);
-      pendingStructuralPatchRef.current = unsent;
       setReadings(merged);
     }
     const typedName = nameDraftRef.current?.value;
     const typing =
       typedName !== undefined && typedName !== savedNameRef.current;
     showStructural(latest, typing ? { ...unsent, name: typedName } : unsent);
-
-    const pendingStructuralPatch = {
-      ...pendingStructuralPatchRef.current,
-    };
+    const pendingStructuralPatch = { ...unsent };
     // タグは関連の保存が tags_cache まで書いている。保存待ちに残った一覧は送り直さない。
     delete pendingStructuralPatch.tagsCache;
     pendingStructuralPatchRef.current = { ...pendingStructuralPatch };
     if (Object.keys(pendingStructuralPatch).length > 0) {
-      const outcome = await persistStructuralPatch(
-        pendingStructuralPatch,
-        choice.assertCurrent,
-      );
+      const outcome = await persistStructuralPatch(pendingStructuralPatch, {
+        ...keep,
+        before: latest,
+      });
       if (!outcome.persisted) {
         throw new AlreadyNotifiedSaveError(
           `codex structural save not persisted: ${entry.id}`,
           { cause: saveOutcomeCause(outcome) },
         );
       }
+      keep.baseVersion = outcome.version;
     }
 
     choice.assertCurrent();
@@ -1168,55 +1193,54 @@ export function CodexDetailContent({
         .getState()
         .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
     }
+    const summary = summaryRef.current;
+    const notes = notesRef.current;
+    const content = contentRef.current;
+    const texted = {
+      ...(local.has("summary") && { summary }),
+      ...(local.has("notes") && { notes }),
+    };
+    const writesBody = local.has("content") && !bodyWriteBlockedRef.current;
+    if (writesBody)
+      await saveBodyPatch({ ...texted, content }, undefined, keep);
+    else if (Object.keys(texted).length > 0)
+      await persistTextPatch(texted, undefined, keep);
+    if (writesBody && contentRef.current === content) cancelContentSave();
+    // 書けた分の予約だけを捨てる（失敗した時と、待つ間の入力は予約に残る）。
+    if (local.has("summary") && summaryRef.current === summary) {
+      cancelSummarySave();
+    }
+    if (local.has("notes") && notesRef.current === notes) cancelNotesSave();
+    // 待つ間に打った欄が未保存なら、書いた欄の保存が消した印を付け直す。予約が
+    // 残っていなければ消す（直接の保存は、取り消す前の予約があるので消さない）。
+    if (hasUnsavedDraftRef.current()) markDirty();
+    else if (Object.keys(pendingStructuralPatchRef.current).length === 0) {
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+    }
+    choice.assertCurrent();
     if (bodyWriteBlockedRef.current) {
-      // 本文は中央が持つ。中央が版を取り直す前に要約とメモを書き切る。後から
-      // 書くと版が進み、中央の保存が拒まれる。
-      const summary = summaryRef.current;
-      const notes = notesRef.current;
-      const texted = {
-        ...(local.has("summary") && { summary }),
-        ...(local.has("notes") && { notes }),
-      };
-      if (Object.keys(texted).length > 0)
-        await persistTextPatch(texted, undefined, choice.assertCurrent);
-      // 書けた分の予約だけを捨てる（失敗した時と、待つ間の入力は予約に残る）。
-      if (local.has("summary") && summaryRef.current === summary) {
-        cancelSummarySave();
-      }
-      if (local.has("notes") && notesRef.current === notes) cancelNotesSave();
-      // 待つ間に打った欄が未保存なら、書いた欄の保存が消した印を付け直す。予約が
-      // 残っていなければ消す（直接の保存は、取り消す前の予約があるので消さない）。
-      if (hasUnsavedDraftRef.current()) markDirty();
-      else if (Object.keys(pendingStructuralPatchRef.current).length === 0) {
-        useEditorSessionStore
-          .getState()
-          .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
-      }
-      choice.assertCurrent();
       await keepMineInStandaloneEditor(documentKey);
       choice.assertCurrent();
-    } else {
-      if (local.has("summary")) scheduleSummarySave();
-      if (local.has("content")) scheduleContentSave();
-      if (local.has("notes")) scheduleNotesSave();
+    }
+    if (
+      !writesBody &&
+      !Object.keys(texted).length &&
+      !Object.keys(pendingStructuralPatch).length
+    ) {
+      // 書くものがない正常な保持だけは、読んだ行がそのまま次の編集の基底。
+      loadedVersionRef.current = latest.version;
+      useCodexStore.setState((state) => ({
+        entries: state.entries.map((row) =>
+          row.id === latest.id ? latest : row,
+        ),
+        selectedEntry:
+          state.selectedEntry?.id === latest.id ? latest : state.selectedEntry,
+      }));
     }
     if (choice.draft) completeConflictChoice(choice.draft, "keep");
-  }, [
-    cancelContentSave,
-    bodyWriteBlockedRef,
-    cancelNotesSave,
-    cancelSummarySave,
-    documentKey,
-    draftBase,
-    persistTextPatch,
-    entry.id,
-    markDirty,
-    persistStructuralPatch,
-    scheduleContentSave,
-    scheduleNotesSave,
-    scheduleSummarySave,
-    showStructural,
-  ]);
+  }
 
   cancelTextSavesRef.current = () => {
     cancelSummarySave();
@@ -1663,7 +1687,8 @@ export function CodexDetailContent({
         documentKey={draftConflictKey ?? documentKey}
         editorInstanceId={editorInstanceIdRef.current}
         // 共有の帯で保持を選んだ時も、下書きの衝突を残さない。
-        onKeepMine={async () => {
+        onKeepMine={async (pressed) => {
+          const choice = captureConflictChoice(documentKey, true, pressed);
           const savedName = savedNameRef.current;
           const draftName = nameDraftRef.current?.value ?? savedName;
           if (
@@ -1676,7 +1701,7 @@ export function CodexDetailContent({
             setIsReloading(true);
             return bumpReloadNonce(draftConflictKey);
           }
-          await handleKeepMine();
+          await handleKeepMine(choice);
         }}
       />
       {readOnly && <CodexEditLockBanner />}

@@ -826,6 +826,7 @@ export function ChronicleInspector({
                 onPatchDetail ??
                 (async (detail, _baseVersion, options) => {
                   await options?.resolveBaseVersion?.();
+                  options?.beforeWrite?.();
                   await onPatch({ detail });
                   return { version: event.version };
                 })

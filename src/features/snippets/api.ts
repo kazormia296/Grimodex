@@ -2,6 +2,7 @@ import { attachWrittenVersion } from "@/features/codex/writtenVersion";
 import { db } from "@/db/client";
 import { snippets } from "@/db/schema";
 import { eq, and, sql, desc } from "drizzle-orm";
+import { checkedWrite } from "@/lib/invokeCheckedWrite";
 import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { SnippetVersionConflictError } from "./occ";
 import { chatPersistenceDeletionGuard } from "@/lib/chatPersistenceDeletionGuard";
@@ -153,6 +154,7 @@ export async function updateSnippet(
   data: SnippetUpdateData,
   opts?: {
     baseVersion?: number;
+    beforeWrite?: () => void;
     writeContext?: CanonicalWriteContext;
     timelapseDocument?: TimelapseDocumentRef;
     preexistingDraft?: boolean;
@@ -178,7 +180,8 @@ export async function updateSnippet(
     const baseVersion = opts?.baseVersion ?? current.version;
     let result: NativeSnippetWriteResult;
     try {
-      result = await invoke<NativeSnippetWriteResult>("snippet_update", {
+      const write = checkedWrite(opts?.beforeWrite);
+      result = await write<NativeSnippetWriteResult>("snippet_update", {
         payload: {
           ...writeContext,
           projectId,

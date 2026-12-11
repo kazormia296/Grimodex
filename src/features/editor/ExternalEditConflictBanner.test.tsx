@@ -82,7 +82,7 @@ describe("ExternalEditConflictBanner の完了", () => {
     const pending = new Promise<void>((resolve) => {
       finish = resolve;
     });
-    const start = vi.fn(() => pending);
+    const start = vi.fn<(pressed: unknown) => Promise<void>>(() => pending);
     render(
       <>
         <ExternalEditConflictBanner
@@ -96,6 +96,7 @@ describe("ExternalEditConflictBanner の完了", () => {
     );
     fireEvent.click(screen.getAllByTestId(`external-edit-${choice}`)[0]!);
     expect(start).toHaveBeenCalledOnce();
+    expect(start.mock.calls[0]?.[0]).toBe(a);
     if (replace) {
       await act(async () => {
         fireEvent.click(screen.getAllByTestId("external-edit-keep")[1]!);

@@ -252,6 +252,81 @@ describe("断片の詳細欄の保存競合", () => {
     },
   );
 
+  it.each(["保存内の再読取り", "専用帯の再描画前", "共有帯の再描画前"])(
+    "%sで後着の帯の版を使って書かない",
+    async (timing) => {
+      const detail = openDetail();
+      detail.editTitle();
+      const store = useExternalWriteStore.getState();
+      const next = {
+        documentKey:
+          timing === "共有帯の再描画前"
+            ? detailDraftKey(documentKey)
+            : documentKey,
+        sceneId: snippet.id,
+        domain: "snippet",
+        opType: "update",
+        entityId: snippet.id,
+      };
+      const before = {
+        ...next,
+        documentKey:
+          timing === "専用帯の再描画前"
+            ? detailDraftKey(documentKey)
+            : documentKey,
+      };
+      act(() => store.pushConflict(before));
+      row = { ...row, version: 8 };
+      if (timing === "保存内の再読取り") {
+        let finish!: () => void;
+        holdRead = vi
+          .fn()
+          .mockResolvedValueOnce(undefined)
+          .mockImplementationOnce(
+            () =>
+              new Promise<void>((resolve) => {
+                finish = resolve;
+              }),
+          );
+        await act(async () =>
+          fireEvent.click(detail.getByTestId("external-edit-keep")),
+        );
+        expect(holdRead).toHaveBeenCalledTimes(2);
+        await act(async () => {
+          store.shiftConflict(documentKey);
+          store.pushConflict(next);
+          finish();
+        });
+      } else {
+        const button = detail.getByTestId("external-edit-keep");
+        await act(async () => {
+          store.pushConflict(next);
+          fireEvent.click(button);
+        });
+      }
+      await runDebounce();
+      expect(write).not.toHaveBeenCalled();
+      expect(row.title).toBe("外の題");
+      expect(detail.title).toHaveValue(draftTitle);
+      expect(useExternalWriteStore.getState().conflicts).toContain(next);
+      expect(hasExternalEditConflictForId(snippet.id)).toBe(true);
+      act(() => {
+        store.shiftConflict(documentKey);
+        store.shiftConflict(detailDraftKey(documentKey));
+      });
+      await act(async () => {
+        await expect(flushAllAutoSaves()).rejects.toThrow();
+      });
+      expect(
+        write.mock.calls.every(
+          ([patch]) => patch.baseVersion === snippet.version,
+        ),
+      ).toBe(true);
+      expect(row.title).toBe("外の題");
+      expect(detail.title).toHaveValue(draftTitle);
+    },
+  );
+
   it.each(["存続", "差替え", "後から登録", "押下直前に登録"])(
     "共有帯の保持で片付けるのは押下時の専用帯だけ（%s）",
     async (scenario) => {

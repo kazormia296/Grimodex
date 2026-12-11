@@ -4,6 +4,7 @@ import { AlertTriangle } from "lucide-react";
 import { toast } from "sonner";
 import {
   completeConflictChoice,
+  type ExternalEditConflict,
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
@@ -19,8 +20,8 @@ interface Props {
   nodeId: string;
   documentKey?: DocumentKey | null;
   editorInstanceId?: EditorInstanceId;
-  onKeepMine?: () => void | Promise<void>;
-  onReload?: () => void | Promise<void>;
+  onKeepMine?: (pressed: ExternalEditConflict) => void | Promise<void>;
+  onReload?: (pressed: ExternalEditConflict) => void | Promise<void>;
 }
 
 export function ExternalEditConflictBanner({
@@ -59,8 +60,8 @@ export function ExternalEditConflictBanner({
       return;
     setResolving(true);
     try {
-      if (choice === "keep") await onKeepMine?.();
-      else await onReload?.();
+      if (choice === "keep") await onKeepMine?.(conflict);
+      else await onReload?.(conflict);
       // 再読込では要求だけを出す。読んだ内容を適用して帯を解除するのは各文書面。
       completeConflictChoice(conflict, choice);
     } catch (error) {

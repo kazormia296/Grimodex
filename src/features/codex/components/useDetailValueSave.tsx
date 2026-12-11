@@ -84,13 +84,11 @@ export function useDetailValueSave({
       (await listValuesByEntry(entryId)).find(
         (row) => row.value.definitionId === definitionId,
       )?.value ?? { value: "", version: null },
-    write: (value, version) =>
-      upsertValue(
-        entryId,
-        definitionId,
-        value,
-        version === null ? undefined : { baseVersion: version },
-      ),
+    write: (value, version, _base, opts) =>
+      upsertValue(entryId, definitionId, value, {
+        ...(version !== null && { baseVersion: version }),
+        beforeWrite: opts?.beforeWrite,
+      }),
     isConflict: (error) => error instanceof DetailValueVersionConflictError,
     normalize: (stored) =>
       definition.fieldType === "text"
@@ -109,7 +107,7 @@ interface DetailRowSaveOptions {
     value: string,
     version: number | null,
     baseValue: string | null,
-    opts?: { preexistingDraft?: boolean },
+    opts?: { preexistingDraft?: boolean; beforeWrite?: () => void },
   ) => Promise<DetailValueBase>;
   isConflict: (error: unknown) => boolean;
   normalize: (value: string | null) => string | null;
@@ -138,7 +136,10 @@ export function useDetailRowSave({
   );
   const { draftKey, conflict: draftConflict } =
     useDetailDraftConflict(documentKey);
-  const keepCheckRef = useRef<(() => void) | null>(null);
+  const keepRef = useRef<{
+    base: DetailValueBase;
+    beforeWrite: () => void;
+  } | null>(null);
   const [value, setValue] = useState(initial.value ?? "");
   const [editorKey, setEditorKey] = useState(0);
   const valueRef = useRef(value);
@@ -172,12 +173,14 @@ export function useDetailRowSave({
 
   const autoSave = useAutoSave(
     async (options) => {
-      keepCheckRef.current?.();
+      const keep = keepRef.current;
+      keep?.beforeWrite();
       const snapshot = valueRef.current;
-      const base = baseRef.current;
-      const opts = options?.preexistingDraft
-        ? { preexistingDraft: true }
-        : undefined;
+      const base = keep?.base ?? baseRef.current;
+      const opts = {
+        ...(options?.preexistingDraft && { preexistingDraft: true }),
+        ...(keep && { beforeWrite: keep.beforeWrite }),
+      };
       const conflict = (): never => {
         pauseForConflict();
         throw new AlreadyNotifiedSaveError(conflictMessage);
@@ -185,7 +188,8 @@ export function useDetailRowSave({
       const saved = await write(snapshot, base.version, base.value, opts).catch(
         async (error: unknown) => {
           if (!isConflict(error)) throw error;
-          if (!retryOnKeep && base.conflicted) return conflict();
+          if (!retryOnKeep && (keep || baseRef.current.conflicted))
+            return conflict();
           const latest = await read().catch(() => null);
           if (
             !latest ||
@@ -193,7 +197,7 @@ export function useDetailRowSave({
             normalize(latest.value) !== normalize(base.value)
           )
             return conflict();
-          keepCheckRef.current?.();
+          keep?.beforeWrite();
           return write(snapshot, latest.version, latest.value, opts).catch(
             (retryError: unknown) => {
               if (isConflict(retryError)) return conflict();
@@ -251,14 +255,13 @@ export function useDetailRowSave({
     <ExternalEditConflictBanner
       nodeId={id}
       documentKey={draftKey}
-      onKeepMine={async () => {
-        const choice = captureConflictChoice(draftKey);
+      onKeepMine={async (pressed) => {
+        const choice = captureConflictChoice(documentKey, true, pressed);
         const latest = await read();
         choice.assertCurrent();
         if (retired.current)
           throw new AlreadyNotifiedSaveError(conflictMessage);
-        baseRef.current = { ...latest, conflicted: true };
-        keepCheckRef.current = choice.assertCurrent;
+        keepRef.current = { base: latest, beforeWrite: choice.assertCurrent };
         resume();
         try {
           await flush();
@@ -266,15 +269,15 @@ export function useDetailRowSave({
           pause();
           throw error;
         } finally {
-          keepCheckRef.current = null;
+          keepRef.current = null;
         }
         choice.assertCurrent();
         if (retired.current)
           throw new AlreadyNotifiedSaveError(conflictMessage);
         discardDetachedDrafts(detachedKey);
       }}
-      onReload={async () => {
-        const choice = captureConflictChoice(draftKey);
+      onReload={async (pressed) => {
+        const choice = captureConflictChoice(draftKey, false, pressed);
         const generation = editGeneration.current;
         const latest = await read();
         choice.assertCurrent();

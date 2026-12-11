@@ -1,6 +1,7 @@
 import { db } from "@/db/client";
 import { codexEntries } from "@/db/schema";
 import { eq, and, inArray } from "drizzle-orm";
+import { checkedWrite } from "@/lib/invokeCheckedWrite";
 import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { enqueueRescan } from "./mentionRescanQueue";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
@@ -388,6 +389,7 @@ function codexUpdateCanonicalPayload(
 }
 
 interface CodexEntryUpdateOptions {
+  beforeWrite?: () => void;
   baseVersion?: number;
   suppressImeExport?: boolean;
   writeContext?: CanonicalWriteContext;
@@ -452,7 +454,8 @@ async function commitCodexEntryUpdate(
   const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
   let result: NativeCodexWriteResult;
   try {
-    result = await invoke<NativeCodexWriteResult>("codex_update", {
+    const write = checkedWrite(opts?.beforeWrite);
+    result = await write<NativeCodexWriteResult>("codex_update", {
       payload: {
         ...writeContext,
         canonicalPayload: codexUpdateCanonicalPayload(current, data),

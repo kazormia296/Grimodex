@@ -589,6 +589,25 @@ it("保持は最新の版でその欄だけを書き、隣の欄・要約・本�
   expect(await saveOutcome()).toBeUndefined();
 });
 
+it("段階の独自項目の集約書込み内の読取りで帯が替わったら送信しない", async () => {
+  await mountDetails();
+  await conflict();
+  const store = useExternalWriteStore.getState();
+  const next = { ...store.conflicts[0]! };
+  read.mockImplementation(async (sql, params) => {
+    if (sql.startsWith('select "project_id" from "codex_entries"')) {
+      store.shiftConflict(next.documentKey!);
+      store.pushConflict(next);
+    }
+    return readRows(sql, params);
+  });
+  await choose("keep");
+  expect(useExternalWriteStore.getState().conflicts[0]).toBe(next);
+  expect(mutate).not.toHaveBeenCalled();
+  expect(savedValue()).toBe(remote);
+  expect(input()).toHaveValue(local);
+});
+
 it("保持の書き込み直前に版が進むと帯と下書きが残る", async () => {
   seedNeighbor();
   await mountDetails();

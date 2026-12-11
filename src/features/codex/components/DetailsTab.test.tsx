@@ -71,28 +71,6 @@ vi.mock("./PhaseIndicator", () => ({
   PhaseIndicator: () => <div data-testid="mock-phase-indicator" />,
 }));
 
-vi.mock("@/features/editor/ExternalEditConflictBanner", () => ({
-  ExternalEditConflictBanner: (props: {
-    onKeepMine?: () => void | Promise<void>;
-    onReload?: () => void | Promise<void>;
-  }) => (
-    <div>
-      <button
-        data-testid="phase-keep-mine"
-        onClick={() => void props.onKeepMine?.()}
-      >
-        keep
-      </button>
-      <button
-        data-testid="phase-reload"
-        onClick={() => void props.onReload?.()}
-      >
-        reload
-      </button>
-    </div>
-  ),
-}));
-
 const phase: CodexEntryPhase = {
   id: "phase-1",
   entryId: "entry-1",
@@ -560,7 +538,7 @@ describe("DetailsTab Phase preview", () => {
       "unresolved external edit conflict",
     );
     expect(phaseState.updatePhase).not.toHaveBeenCalled();
-    expect(screen.getByTestId("phase-keep-mine")).toBeInTheDocument();
+    expect(screen.getByTestId("external-edit-keep")).toBeInTheDocument();
   });
 
   it("rebases Keep Mine on the refreshed Phase version before resuming autosave", async () => {
@@ -597,14 +575,14 @@ describe("DetailsTab Phase preview", () => {
         entityId: phase.id,
       });
     });
-    fireEvent.click(screen.getByTestId("phase-keep-mine"));
+    fireEvent.click(screen.getByTestId("external-edit-keep"));
     await waitFor(() =>
       expect(phaseState.loadPhasesForEntry).toHaveBeenCalledWith(entry.id),
     );
 
-    act(() => {
-      useExternalWriteStore.getState().shiftConflict(phaseDocumentKey);
-    });
+    await waitFor(() =>
+      expect(useExternalWriteStore.getState().conflicts).toHaveLength(0),
+    );
     await act(async () => {
       await flushAllAutoSaves();
     });
@@ -614,6 +592,7 @@ describe("DetailsTab Phase preview", () => {
       { summaryOverride: "local winner" },
       {
         baseVersion: 8,
+        beforeWrite: expect.any(Function),
         onFailure: expect.any(Function),
         onConflict: expect.any(Function),
       },
@@ -665,10 +644,7 @@ describe("DetailsTab Phase preview", () => {
       });
     });
 
-    fireEvent.click(screen.getByTestId("phase-reload"));
-    act(() => {
-      useExternalWriteStore.getState().bumpReloadNonce(phaseDocumentKey);
-    });
+    fireEvent.click(screen.getByTestId("external-edit-reload"));
 
     await waitFor(() =>
       expect(screen.getByDisplayValue("persisted winner")).toBeInTheDocument(),
@@ -718,10 +694,7 @@ describe("DetailsTab Phase preview", () => {
       });
     });
 
-    fireEvent.click(screen.getByTestId("phase-reload"));
-    act(() => {
-      useExternalWriteStore.getState().bumpReloadNonce(phaseDocumentKey);
-    });
+    fireEvent.click(screen.getByTestId("external-edit-reload"));
 
     await waitFor(() =>
       expect(useExternalWriteStore.getState().conflicts).toHaveLength(0),

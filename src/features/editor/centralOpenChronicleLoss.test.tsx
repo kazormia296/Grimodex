@@ -220,6 +220,7 @@ function Detail({ event }: { event: EventRow }) {
               update: (input, opts) =>
                 uiUpdateEvent(input, {
                   suppressDocumentNotification: true,
+                  beforeWrite: opts?.beforeWrite,
                   ...(opts?.preexistingDraft ? { preexistingDraft: true } : {}),
                 }),
               delete: async () => ({ version: 0 }),
@@ -239,6 +240,7 @@ function Detail({ event }: { event: EventRow }) {
           },
           {
             baseVersion: exact ?? panelVersion(baseVersion),
+            beforeWrite: options?.beforeWrite,
             ...(options?.preexistingDraft ? { preexistingDraft: true } : {}),
           },
         );
@@ -770,7 +772,7 @@ describe(
       pane.unmount();
     });
 
-    it("「自分の版を残す」の後の保存が失敗して外れた下書きは、後で保存できる", async () => {
+    it("保持の保存に失敗して外れた下書きは、flush ではなく次の明示的な保持で保存できる", async () => {
       const detail = openDetail(seed());
       await type(detail.editor, "[D]");
       pushOutsideWrite("outside.");
@@ -787,9 +789,14 @@ describe(
       await sleep(40);
       h.failBody = false;
 
-      await flushAllAutoSaves();
-
-      expect(saved()).toBe("start.[D]");
+      await expect(flushAllAutoSaves()).rejects.toThrow();
+      expect(saved()).toBe("outside.");
+      const reopened = openDetail(h.row as unknown as EventRow);
+      await waitFor(() =>
+        expect(detailEditor(reopened.view).getText()).toBe("start.[D]"),
+      );
+      await clickKeep(reopened.view);
+      await waitFor(() => expect(saved()).toBe("start.[D]"));
     });
 
     const clickKeep = (view: ReturnType<typeof openDetail>["view"]) =>

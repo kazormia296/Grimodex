@@ -1875,10 +1875,13 @@ describe(
       await waitFor(() => expect(banner(view, "keep")).not.toBeNull(), {
         timeout: 8_000,
       });
-      // 1 回目の保持の後の保存は失敗させる。
+      // 保持の書込み自体を失敗させる。失敗した選択では帯も稿も解決しない。
       setFailing(["summary"], true);
+      const first = useExternalWriteStore.getState().conflicts[0];
       const toasts = h.toasts.length;
-      await keepMineFrom(view);
+      await act(async () => fireEvent.click(banner(view, "keep")!));
+      expect(useExternalWriteStore.getState().conflicts[0]).toBe(first);
+      expect(shown(view, "summary")).toBe("[D]");
       await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
         timeout: 8_000,
       });

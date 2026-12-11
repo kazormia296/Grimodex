@@ -209,21 +209,17 @@ vi.mock("./TimelineTab", () => ({ TimelineTab: () => null }));
 vi.mock("./ForeshadowTab", () => ({ ForeshadowTab: () => null }));
 vi.mock("./ConsistencyTab", () => ({ ConsistencyTab: () => null }));
 
-vi.mock("@/features/editor/ExternalEditConflictBanner", () => ({
-  ExternalEditConflictBanner: (props: {
-    onKeepMine?: () => void | Promise<void>;
-    onReload?: () => void | Promise<void>;
-  }) => (
-    <div>
-      <button data-testid="keep-mine" onClick={() => void props.onKeepMine?.()}>
-        keep
-      </button>
-      <button data-testid="reload" onClick={() => void props.onReload?.()}>
-        reload
-      </button>
-    </div>
-  ),
-}));
+function showEntryConflict() {
+  act(() =>
+    useExternalWriteStore.getState().pushConflict({
+      documentKey: { kind: "codex", id: INITIAL_ENTRY.id, phaseId: null },
+      sceneId: INITIAL_ENTRY.id,
+      domain: "codex",
+      opType: "codex.update",
+      entityId: INITIAL_ENTRY.id,
+    }),
+  );
+}
 
 const INITIAL_ENTRY: CodexEntry = {
   id: "codex-1",
@@ -635,12 +631,17 @@ describe("CodexDetailContent draft integrity", () => {
     expect(updateText).toHaveBeenCalled();
     expect(hasUnresolvedEditorChanges()).toBe(true);
 
-    fireEvent.click(screen.getByTestId("keep-mine"));
+    showEntryConflict();
+    fireEvent.click(screen.getByTestId("external-edit-keep"));
     await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
     expect(update.mock.calls[1]).toEqual([
       INITIAL_ENTRY.id,
       { type: "location" },
-      { baseVersion: 10 },
+      {
+        baseVersion: 10,
+        before: { ...INITIAL_ENTRY, version: 10 },
+        beforeWrite: expect.any(Function),
+      },
     ]);
   });
 
@@ -693,24 +694,8 @@ describe("CodexDetailContent draft integrity", () => {
     fireEvent.click(screen.getByTestId("change-type"));
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
 
-    // 実際の帯は、衝突が登録されている時だけ出る（差し替えた帯は常に出るので足す）。
-    act(() => {
-      useExternalWriteStore.getState().pushConflict({
-        documentKey: { kind: "codex", id: INITIAL_ENTRY.id, phaseId: null },
-        sceneId: INITIAL_ENTRY.id,
-        domain: "codex",
-        opType: "codex.update",
-        entityId: INITIAL_ENTRY.id,
-      });
-    });
-    fireEvent.click(screen.getByTestId("reload"));
-    act(() => {
-      useExternalWriteStore.getState().bumpReloadNonce({
-        kind: "codex",
-        id: INITIAL_ENTRY.id,
-        phaseId: null,
-      });
-    });
+    showEntryConflict();
+    fireEvent.click(screen.getByTestId("external-edit-reload"));
     await waitFor(() =>
       expect(screen.getByTestId("draft-name")).toHaveValue("Persisted winner"),
     );
@@ -718,7 +703,8 @@ describe("CodexDetailContent draft integrity", () => {
       "persisted-content",
     );
 
-    fireEvent.click(screen.getByTestId("keep-mine"));
+    showEntryConflict();
+    fireEvent.click(screen.getByTestId("external-edit-keep"));
     await waitFor(() => expect(mockGetCodexEntry).toHaveBeenCalledTimes(2));
     expect(update).toHaveBeenCalledTimes(1);
   });

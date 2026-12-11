@@ -159,6 +159,7 @@ const h = Object.assign(paneMockState, {
   failBodyFor: null as null | string,
   failPhase: false,
   failHeld: false,
+  onRead: null as null | ((sql: string) => void),
   /** Phase の読みを待たせる（再読み込みの途中を作る）。 */
   phaseReadGate: null as Promise<void> | null,
   saves: [] as Save[],
@@ -199,6 +200,7 @@ function installBridge() {
     ) => {
       if (cmd === "db_execute") {
         const sql = args?.sql ?? "";
+        h.onRead?.(sql);
         if (/^select "project_id" from "codex_entries"/.test(sql)) {
           return { ok: true, value: { rows: [{ project_id: PROJECT_ID }] } };
         }
@@ -502,6 +504,7 @@ afterEach(async () => {
   h.afterWrite = null;
   h.failHeld = false;
   h.phaseReadGate = null;
+  h.onRead = null;
   h.holdArrival = null;
   oldEntry.left = 0;
   await new Promise((resolve) => setTimeout(resolve, 80));
@@ -763,6 +766,51 @@ describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () =>
   }
   const written = (field: string) =>
     h.saves.filter((save) => save.ok && save.fields.includes(field));
+
+  it.each([false, true])(
+    "要約の書込み内の読取りで帯が替わると保存しない（段階: %s）",
+    async (phase) => {
+      const d = seed();
+      if (phase) seedPhase(d.a);
+      const detail = await openDetail(d.a, phase ? "phase." : "start.");
+      const key = phase
+        ? ({ kind: "codex", id: d.a, phaseId: "phase-1" } as const)
+        : d.key;
+      const summary = phase
+        ? detail.getByDisplayValue("s0")
+        : summaryField(detail);
+      fireEvent.change(summary, { target: { value: "手元" } });
+      if (phase)
+        Object.assign(h.phase!, { summaryOverride: "外部", version: 8 });
+      else external(d.a, { summary: "外部" });
+      conflict(d.a, key);
+      const store = useExternalWriteStore.getState();
+      const next = { ...store.conflicts[0]! };
+      let entryReads = 0;
+      h.onRead = (sql) => {
+        if (
+          phase
+            ? !sql.startsWith('select "project_id" from "codex_entries"')
+            : !sql.includes('from "codex_entries"') || ++entryReads !== 2
+        )
+          return;
+        h.onRead = null;
+        store.shiftConflict(key);
+        store.pushConflict(next);
+      };
+      await act(async () =>
+        fireEvent.click(detail.getByTestId("external-edit-keep")),
+      );
+      await waitFor(() => expect(h.onRead).toBeNull());
+      expect(useExternalWriteStore.getState().conflicts[0]).toBe(next);
+      expect(h.saves).toHaveLength(0);
+      expect(h.phaseWrites).toHaveLength(0);
+      expect(phase ? h.phase!.summaryOverride : h.rows.get(d.a)!.summary).toBe(
+        "外部",
+      );
+      expect(summary).toHaveValue("手元");
+    },
+  );
 
   it("打った要約だけを書き、打っていない本文とメモの外の値を残す", async () => {
     const d = seed();

@@ -11,6 +11,7 @@ import {
   DetailDefinitionVersionConflictError,
   DetailValueVersionConflictError,
 } from "./detailOcc";
+import { checkedWrite } from "@/lib/invokeCheckedWrite";
 import { invoke } from "@/lib/tauri";
 import {
   createCanonicalWriteContext,
@@ -281,6 +282,7 @@ export async function upsertValue(
   value: string | null,
   opts?: {
     baseVersion?: number;
+    beforeWrite?: () => void;
     raw?: boolean;
     writeContext?: CanonicalWriteContext;
   },
@@ -302,6 +304,7 @@ export async function upsertValue(
       ),
     );
 
+  const write = checkedWrite(opts?.beforeWrite);
   if (existing.length === 0) {
     if (opts?.baseVersion !== undefined) {
       throw new DetailValueVersionConflictError(entryId, definitionId);
@@ -312,7 +315,7 @@ export async function upsertValue(
       .where(eq(codexEntries.id, entryId))
       .limit(1);
     if (!entry[0]) throw new Error(`Codex entry '${entryId}' not found`);
-    await invoke("codex_mutate", {
+    await write("codex_mutate", {
       payload: {
         operation: "detail.value.upsert",
         projectId: entry[0].projectId,
@@ -352,7 +355,7 @@ export async function upsertValue(
     .limit(1);
   if (!entry[0]) throw new Error(`Codex entry '${entryId}' not found`);
   try {
-    await invoke("codex_mutate", {
+    await write("codex_mutate", {
       payload: {
         operation: "detail.value.upsert",
         projectId: entry[0].projectId,

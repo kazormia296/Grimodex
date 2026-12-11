@@ -8,6 +8,7 @@ import {
   type CodexPhaseDetailOverride,
 } from "@/db/schema";
 import { eq, inArray } from "drizzle-orm";
+import { checkedWrite } from "@/lib/invokeCheckedWrite";
 import { invoke } from "@/lib/tauri";
 import { attachWrittenVersion } from "./writtenVersion";
 import {
@@ -214,7 +215,11 @@ export async function updatePhase(
       | "contextModeOverride"
     >
   >,
-  opts: { baseVersion: number; preexistingDraft?: boolean },
+  opts: {
+    baseVersion: number;
+    preexistingDraft?: boolean;
+    beforeWrite?: () => void;
+  },
 ): Promise<CodexEntryPhase | undefined> {
   const changesContextMode = Object.prototype.hasOwnProperty.call(
     data,
@@ -244,7 +249,8 @@ export async function updatePhase(
       }
       let written: { version?: number } | null | undefined;
       try {
-        written = await invoke<{ version?: number } | null>("codex_mutate", {
+        const write = checkedWrite(opts.beforeWrite);
+        written = await write<{ version?: number } | null>("codex_mutate", {
           payload: {
             operation: "phase.update",
             projectId,
@@ -377,6 +383,7 @@ export type PatchPhaseAggregateInput = {
   phaseId: string;
   baseVersion: number;
   preexistingDraft?: boolean;
+  beforeWrite?: () => void;
   label?: string;
   anchorNodeId?: string | null;
   summary?: string | null;
@@ -440,7 +447,8 @@ export async function patchPhaseAggregate(
     }
 
     try {
-      await invoke("codex_mutate", {
+      const write = checkedWrite(input.beforeWrite);
+      await write("codex_mutate", {
         payload: {
           operation: "phase.aggregate",
           projectId,

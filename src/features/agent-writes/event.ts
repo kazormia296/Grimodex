@@ -1,5 +1,5 @@
 import i18next from "i18next";
-import { invoke } from "@/lib/tauri";
+import { checkedWrite } from "@/lib/invokeCheckedWrite";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { AiPolicyWriteBlockedError } from "@/features/ai-policy/writeBlockedError";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
@@ -52,6 +52,7 @@ export interface TrackedWriteOpts {
   requestId?: string;
   /** Registered local draft draining across an active lifecycle lease. */
   preexistingDraft?: boolean;
+  beforeWrite?: () => void;
   /** Main-issued capability for the exact interactive agent tool call. */
   agentAuthorityCapability?: string;
   /** Persisted assistant message and model tool-call identities. */
@@ -242,7 +243,8 @@ async function trackedEventWrite(
   const outcome = await runAuthoritativeMutation(
     authority,
     async () => {
-      const result = await invoke<AgentWriteResult>(invokeCommand, {
+      const write = checkedWrite(opts?.beforeWrite);
+      const result = await write<AgentWriteResult>(invokeCommand, {
         payload: {
           projectId,
           sessionId: getRecorderSessionId(),
@@ -640,6 +642,7 @@ export function uiUpdateEvent(
   options?: {
     suppressDocumentNotification?: boolean;
     preexistingDraft?: boolean;
+    beforeWrite?: () => void;
   },
 ): Promise<AgentWriteResult> {
   return agentUpdateEvent(input, {
@@ -647,6 +650,7 @@ export function uiUpdateEvent(
     requestId: crypto.randomUUID(),
     suppressDocumentNotification: options?.suppressDocumentNotification,
     preexistingDraft: options?.preexistingDraft,
+    beforeWrite: options?.beforeWrite,
   });
 }
 

@@ -1,3 +1,4 @@
+import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import { writtenVersionOf } from "@/features/codex/writtenVersion";
 import { announceOwnWrite } from "@/features/codex/announceOwnWrite";
 import { create } from "zustand";
@@ -122,6 +123,7 @@ interface SnippetState {
     >,
     options?: {
       baseVersion?: number;
+      beforeWrite?: () => void;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: QuiescenceProviderFlushOptions["preexistingDraft"];
       /** editor の autosave が開いた capture hold。api が引き取る（EAR-12）。 */
@@ -356,6 +358,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
         data,
         {
           baseVersion: options?.baseVersion ?? before?.version ?? 0,
+          ...(options?.beforeWrite && { beforeWrite: options.beforeWrite }),
           ...(options?.timelapseDocument
             ? { timelapseDocument: options.timelapseDocument }
             : {}),
@@ -383,6 +386,8 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
           state.selectedSnippet?.id === id ? saved : state.selectedSnippet,
       }));
     } catch (e) {
+      if (options?.beforeWrite && e instanceof AlreadyNotifiedSaveError)
+        return notPersistedBecause(e);
       if (e instanceof SnippetVersionConflictError) {
         // 非破壊: store も timelapse も触らず、呼び出し側に再読み込みを促す。
         snippetEditConflictHandler(id);

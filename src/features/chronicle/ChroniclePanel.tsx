@@ -383,12 +383,13 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
                   ...(input as Parameters<typeof uiUpdateEvent>[0]),
                   baseVersion,
                 },
-                options?.preexistingDraft === true
-                  ? {
-                      suppressDocumentNotification: true,
-                      preexistingDraft: true,
-                    }
-                  : { suppressDocumentNotification: true },
+                {
+                  suppressDocumentNotification: true,
+                  ...(options?.preexistingDraft && { preexistingDraft: true }),
+                  ...(options?.beforeWrite && {
+                    beforeWrite: options.beforeWrite,
+                  }),
+                },
               );
               announcePersistedBinding(
                 { kind: "chronicle-event", id: input.eventId },
@@ -2007,6 +2008,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           ...(options?.resolveBaseVersion
             ? { resolveBaseVersion: options.resolveBaseVersion }
             : {}),
+          ...(options?.beforeWrite && { beforeWrite: options.beforeWrite }),
         },
       );
       if (!result) throw new Error("Chronicle detail save returned no version");

@@ -51,6 +51,7 @@ import {
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   captureConflictChoice,
+  type ExternalEditConflict,
   completeConflictChoice,
   externalDocumentStateKey,
   useExternalWriteStore,
@@ -399,9 +400,9 @@ export function DetailsTab({
       initialVersion: number,
       data: Parameters<typeof updatePhase>[1],
       context?: QuiescenceProviderFlushOptions,
-      assertChoice?: () => void,
+      beforeWrite?: () => void,
     ) => {
-      if (!phaseVersionsRef.current.has(phaseId)) {
+      if (!beforeWrite && !phaseVersionsRef.current.has(phaseId)) {
         phaseVersionsRef.current.set(phaseId, initialVersion);
       }
       phaseQueuedWritesRef.current.set(
@@ -413,12 +414,14 @@ export function DetailsTab({
       const run = prior
         .catch(() => {})
         .then(async () => {
-          assertChoice?.();
+          beforeWrite?.();
           let failureCause: unknown;
-          const baseVersion =
-            phaseVersionsRef.current.get(phaseId) ?? initialVersion;
+          const baseVersion = beforeWrite
+            ? initialVersion
+            : (phaseVersionsRef.current.get(phaseId) ?? initialVersion);
           const updated = await updatePhase(phaseId, data, {
             baseVersion,
+            ...(beforeWrite && { beforeWrite }),
             ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
             onFailure: (cause) => {
               failureCause = cause;
@@ -821,21 +824,33 @@ export function DetailsTab({
     t,
   ]);
 
-  const handlePhaseKeepMine = useCallback(async () => {
+  async function handlePhaseKeepMine(pressed: ExternalEditConflict) {
     if (!phaseSessionId || !phaseSessionDocumentKey) return;
-    const choice = captureConflictChoice(phaseSessionDocumentKey, true);
+    const choice = captureConflictChoice(
+      phaseSessionDocumentKey,
+      true,
+      pressed,
+    );
     const { latest, editState } = await refreshPhaseBinding(phaseSessionId);
-    if (!bodyWriteBlocked && choice.supersededByDraft()) return;
+    const writesDraft =
+      pendingPhaseSummariesRef.current.has(phaseSessionId) ||
+      pendingPhaseContentsRef.current.has(phaseSessionId);
+    if (
+      choice.deferToNewDraft(
+        writesDraft && !bodyWriteBlocked ? draft.conflict : choice.draft,
+        bodyWriteBlocked,
+      )
+    )
+      return;
     choice.assertCurrent();
-    if (latest) {
-      phaseVersionsRef.current.set(phaseSessionId, latest.version ?? 0);
-    }
-    // 打って土台から変えた欄は、手元の版を残すと選んだので比べずに書く。
+    if (!latest) return;
+    let writtenVersion: number | undefined;
+    // この押下だけが土台の比較を省く。片方の欄だけ書けた後の通常保存も再照合する。
     for (const drafts of [pendingPhaseSummariesRef, pendingPhaseContentsRef]) {
       const draft = drafts.current.get(phaseSessionId);
       if (!draft) continue;
       if (draft.value === draft.base) drafts.current.delete(phaseSessionId);
-      else draft.verify = false;
+      else draft.verify = true;
     }
     // ほかの欄は読み直した値を表示する。古い表示に打ち足すと、外の値が消える。
     if (shownPhaseIdRef.current === phaseSessionId) {
@@ -854,53 +869,55 @@ export function DetailsTab({
       }
     }
     clearPhaseDirtyIfSettled(phaseSessionId);
+    for (const [field, pending, cancel] of [
+      [
+        "summaryOverride",
+        pendingPhaseSummariesRef.current,
+        cancelPhaseSummarySave,
+      ],
+      [
+        "contentOverride",
+        pendingPhaseContentsRef.current,
+        cancelPhaseContentSave,
+      ],
+    ] as const) {
+      const snapshot = pending.get(phaseSessionId);
+      if (!snapshot || (field === "contentOverride" && bodyWriteBlocked))
+        continue;
+      const updated = await persistPhasePatch(
+        phaseSessionId,
+        writtenVersion ?? latest.version,
+        { [field]: snapshot.value },
+        undefined,
+        choice.assertCurrent,
+      );
+      writtenVersion = writtenVersionOf(updated);
+      settlePhaseDraft(pending, phaseSessionId, snapshot);
+      if (pending.size === 0) cancel();
+      clearPhaseDirtyIfSettled(phaseSessionId);
+      if (field === "contentOverride") onBodySaved?.();
+    }
+    choice.assertCurrent();
     if (bodyWriteBlocked) {
-      // base の帯と同じ順：要約を書き切ってから、中央に版を取り直させる。
-      const summaryDraft = pendingPhaseSummariesRef.current.get(phaseSessionId);
-      if (summaryDraft) {
-        await persistPhasePatch(
-          phaseSessionId,
-          summaryDraft.initialVersion,
-          {
-            summaryOverride: summaryDraft.value,
-          },
-          undefined,
-          choice.assertCurrent,
-        );
-        const pending = pendingPhaseSummariesRef.current;
-        settlePhaseDraft(pending, phaseSessionId, summaryDraft);
-        if (pending.size === 0) cancelPhaseSummarySave();
-        clearPhaseDirtyIfSettled(phaseSessionId);
-      }
-      choice.assertCurrent();
       const needsBodyChoice = await keepMineInStandaloneEditor(
         phaseSessionDocumentKey,
         !!choice.draft,
       );
       // 専用帯だけなら中央がここで共有帯を新設する。
-      if (!needsBodyChoice) choice.assertCurrent();
-      if (choice.draft) completeConflictChoice(choice.draft, "keep");
-      if (needsBodyChoice && choice.conflict) {
-        throw new AlreadyNotifiedSaveError("The shared conflict is still open");
+      if (needsBodyChoice) {
+        if (choice.draft) completeConflictChoice(choice.draft, "keep");
+        if (choice.conflict)
+          throw new AlreadyNotifiedSaveError(
+            "The shared conflict is still open",
+          );
+        return;
       }
-    } else {
-      if (pendingPhaseSummariesRef.current.has(phaseSessionId))
-        schedulePhaseSummarySave();
-      if (pendingPhaseContentsRef.current.has(phaseSessionId))
-        schedulePhaseContentSave();
-      if (choice.draft) completeConflictChoice(choice.draft, "keep");
+      choice.assertCurrent();
     }
-  }, [
-    bodyWriteBlocked,
-    cancelPhaseSummarySave,
-    clearPhaseDirtyIfSettled,
-    persistPhasePatch,
-    phaseSessionDocumentKey,
-    phaseSessionId,
-    refreshPhaseBinding,
-    schedulePhaseContentSave,
-    schedulePhaseSummarySave,
-  ]);
+    if (writtenVersion === undefined)
+      phaseVersionsRef.current.set(phaseSessionId, latest.version);
+    if (choice.draft) completeConflictChoice(choice.draft, "keep");
+  }
 
   const handlePhaseReload = useCallback(() => {
     cancelPhaseSummarySave();

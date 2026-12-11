@@ -123,6 +123,7 @@ interface SnippetDetailContentProps {
     data: Partial<{ title: string; content: string }>,
     options: {
       baseVersion: number;
+      beforeWrite?: () => void;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
       /** autosave が content の捕捉と同じ区間で開いた hold（EAR-12）。 */
@@ -192,7 +193,10 @@ export function SnippetDetailContent({
   const cancelAutoSaveRef = useRef<() => void>(() => {});
   /** 中央がこの本文を持つ間と、その後の読み直しまで true。受け渡しの hook が設定する。 */
   const bodyBlockedRef = useRef(false);
-  const keepCheckRef = useRef<(() => void) | null>(null);
+  const keepRef = useRef<{
+    baseVersion: number;
+    beforeWrite: () => void;
+  } | null>(null);
   /** 描画の値と、再描画の前の登録の両方を見る。 */
   const isBodyBlockedNow = useCallback(
     () => bodyBlockedRef.current || isCenterBodyClaimed("snippet", snippet.id),
@@ -654,7 +658,8 @@ export function SnippetDetailContent({
       // 下の本文の捕捉と hold の間には待ちを挟めないので、先に比べる。
       // 照合を待つ間に打ち始めた欄も、照合してから書く。
       let checked = "";
-      while (draftBase.restored.size > 0) {
+      const keep = keepRef.current;
+      while (!keep && draftBase.restored.size > 0) {
         const current = {
           ...(titleDirtyRef.current && { title: titleRef.current.trim() }),
           ...(contentDirtyRef.current && {
@@ -670,7 +675,7 @@ export function SnippetDetailContent({
       const content = editor && !editor.isDestroyed
         ? editor.getHTML()
         : latestContentRef.current;
-      keepCheckRef.current?.();
+      keep?.beforeWrite();
       const saveGeneration = editGenerationRef.current;
       const saveTitle = titleDirtyRef.current;
       // 読めない本文の間は、editor の中身で原文を上書きしない。
@@ -698,10 +703,11 @@ export function SnippetDetailContent({
           })
         : undefined;
       let outcome: Awaited<ReturnType<typeof onSave>>;
-      const baseVersion = loadedVersionRef.current;
+      const baseVersion = keep?.baseVersion ?? loadedVersionRef.current;
       try {
         outcome = await onSave(snippetId, data, {
           baseVersion,
+          ...(keep && { beforeWrite: keep.beforeWrite }),
           ...(loadedTimelapseAuthorityRef.current?.document
             ? {
                 timelapseDocument:
@@ -961,16 +967,22 @@ export function SnippetDetailContent({
     },
   });
 
-  const handleKeepMine = useCallback(async () => {
-    const choice = captureConflictChoice(documentKey, true);
+  async function handleKeepMine(
+    choice: ReturnType<typeof captureConflictChoice>,
+  ) {
     const latest = await getSnippet(getCurrentProjectId(), snippet.id);
-    if (!bodyBlockedRef.current && choice.supersededByDraft()) return;
+    const writesDraft = titleDirtyRef.current || contentDirtyRef.current;
+    if (
+      choice.deferToNewDraft(
+        writesDraft || bodyBlockedRef.current ? draft.conflict : choice.draft,
+        bodyBlockedRef.current,
+      )
+    )
+      return;
     choice.assertCurrent();
     if (!latest) {
       throw new Error(`Snippet '${snippet.id}' no longer exists`);
     }
-    loadedVersionRef.current = latest.version;
-    savedTitleRef.current = latest.title;
     // 打った欄のうち、書く値が土台と違うものだけを手元で変えた欄とする。
     const titleChanged =
       titleDirtyRef.current &&
@@ -981,14 +993,8 @@ export function SnippetDetailContent({
         : latestContentRef.current;
     const contentChanged =
       contentDirtyRef.current && content !== draftBase.saved.content;
-    for (const [field, changed] of [
-      ["title", titleChanged],
-      ["content", contentChanged],
-    ] as const) {
-      if (field === "content" && bodyBlockedRef.current) continue;
-      if (changed) draftBase.restored.delete(field);
-      else draftBase.restored.add(field);
-    }
+    draftBase.restored.add("title");
+    if (!bodyBlockedRef.current) draftBase.restored.add("content");
     titleDirtyRef.current = titleChanged;
     if (!bodyBlockedRef.current) contentDirtyRef.current = contentChanged;
     if (!titleDirtyRef.current && !contentDirtyRef.current) {
@@ -997,13 +1003,19 @@ export function SnippetDetailContent({
         .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
     }
     if (titleChanged || (!bodyBlockedRef.current && contentChanged)) {
-      keepCheckRef.current = choice.assertCurrent;
+      keepRef.current = {
+        baseVersion: latest.version,
+        beforeWrite: choice.assertCurrent,
+      };
       try {
         resumeAutoSave();
         scheduleAutoSave();
         await flushAutoSave();
+      } catch (error) {
+        if (choice.hasConflict()) pauseAutoSave();
+        throw error;
       } finally {
-        keepCheckRef.current = null;
+        keepRef.current = null;
       }
       choice.assertCurrent();
     }
@@ -1012,17 +1024,11 @@ export function SnippetDetailContent({
       await keepMineInStandaloneEditor(documentKey);
       choice.assertCurrent();
     }
+    if (!titleChanged && !contentChanged)
+      loadedVersionRef.current = latest.version;
+    if (!titleChanged) savedTitleRef.current = latest.title;
     if (choice.draft) completeConflictChoice(choice.draft, "keep");
-  }, [
-    documentKey,
-    draftBase,
-    editor,
-    flushAutoSave,
-    resumeAutoSave,
-    scheduleAutoSave,
-    snippet.title,
-    snippet.id,
-  ]);
+  }
 
   /** 履歴とコピーに渡す本文。読めない間は editor の中身ではなく原文。 */
   function currentContent(read: (live: NonNullable<typeof editor>) => string) {
@@ -1091,14 +1097,15 @@ export function SnippetDetailContent({
         documentKey={draftConflictKey ?? documentKey}
         editorInstanceId={editorInstanceIdRef.current}
         // 共有の帯で保持を選んだ時も、下書きの衝突を残さない。
-        onKeepMine={async () => {
+        onKeepMine={async (pressed) => {
+          const choice = captureConflictChoice(documentKey, true, pressed);
           const hasDraft = titleDirtyRef.current || contentDirtyRef.current;
           if (draftConflictKey && !hasDraft) {
             const { bumpReloadNonce } = useExternalWriteStore.getState();
             setIsReloading(true);
             return bumpReloadNonce(draftConflictKey);
           }
-          await handleKeepMine();
+          await handleKeepMine(choice);
         }}
       />
       {/* ===== Header (Codex-aligned) ===== */}
