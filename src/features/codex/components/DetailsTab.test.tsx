@@ -9,7 +9,9 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
-import type { CodexEntry } from "../api";
+import { listCodexEntries, updateCodexEntry, type CodexEntry } from "../api";
+import { useCodexStore } from "../codexStore";
+import { searchCodexEntries } from "../search";
 import type { CodexEntryPhase } from "../phaseApi";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
 import { DetailsTab } from "./DetailsTab";
@@ -156,22 +158,11 @@ vi.mock("../phaseStore", () => {
   };
 });
 
-const codexState: {
-  entries: CodexEntry[];
-  previewPhaseByEntry: Record<string, string | null>;
-  setPreviewPhase: ReturnType<typeof vi.fn>;
-} = {
-  entries: [],
-  previewPhaseByEntry: { "entry-1": phase.id },
-  setPreviewPhase: vi.fn(),
-};
-
-vi.mock("../codexStore", () => ({
-  useCodexStore: Object.assign(
-    (selector: (state: typeof codexState) => unknown) => selector(codexState),
-    { getState: () => codexState },
-  ),
+vi.mock("../api", () => ({
+  listCodexEntries: vi.fn(),
+  updateCodexEntry: vi.fn(),
 }));
+vi.mock("../search", () => ({ searchCodexEntries: vi.fn() }));
 
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: (selector: (state: { activeSceneId: string }) => unknown) =>
@@ -224,8 +215,11 @@ describe("DetailsTab Base の概要生成", () => {
 
   beforeEach(() => {
     generate.mockReset().mockResolvedValue("概要");
-    codexState.entries = [base];
-    codexState.previewPhaseByEntry = {};
+    useCodexStore.setState({
+      entries: [base],
+      selectedEntry: base,
+      completionTargets: [base],
+    });
     phaseState.phasesByEntry = { "entry-1": [] };
   });
 
@@ -238,22 +232,80 @@ describe("DetailsTab Base の概要生成", () => {
       expect(screen.getByTestId(buttonId)).toBeEnabled();
       rerender(<Tab mode={mode} />);
       expect(screen.queryByTestId(buttonId)).toBeNull();
-      codexState.entries = [{ ...base, contextMode: mode }];
+      act(() =>
+        useCodexStore.setState({ entries: [{ ...base, contextMode: mode }] }),
+      );
       rerender(<Tab />);
       expect(screen.queryByTestId(buttonId)).toBeNull();
     },
   );
 
-  it.each(["詳細欄", "一覧"])(
+  it.each(["詳細欄", "一覧", "選択項目", "補完候補"])(
     "描画後に%sだけを除外にしても送らない",
     (source) => {
       const draftModeRef = { current: base.contextMode };
       render(<Tab draftModeRef={draftModeRef} />);
       const button = screen.getByTestId(buttonId);
-      if (source === "詳細欄") draftModeRef.current = "hidden";
-      else codexState.entries = [{ ...base, contextMode: "hidden" }];
-      fireEvent.click(button);
+      const hidden = { ...base, contextMode: "hidden" };
+      act(() => {
+        if (source === "詳細欄") draftModeRef.current = "hidden";
+        if (source === "一覧") useCodexStore.setState({ entries: [hidden] });
+        if (source === "選択項目")
+          useCodexStore.getState().setSelectedEntry(hidden);
+        if (source === "補完候補")
+          useCodexStore.setState({ completionTargets: [hidden] });
+        button.click();
+      });
       expect(generate).not.toHaveBeenCalled();
+      if (source !== "詳細欄")
+        expect(screen.queryByTestId(buttonId)).toBeNull();
+    },
+  );
+
+  it("別項目または別作品の保存値が除外でも、公開項目は生成できる", () => {
+    const other = { ...base, id: "other", contextMode: "hidden" };
+    useCodexStore.setState({
+      entries: [other],
+      selectedEntry: { ...other, id: base.id, projectId: "other-project" },
+      completionTargets: [other],
+    });
+    render(<Tab />);
+    expect(screen.getByTestId(buttonId)).toBeEnabled();
+  });
+
+  it.each(["検索", "種別"])(
+    "%sで一覧から外れた選択項目は、公開への保存中も失敗後も生成できない",
+    (filter) => {
+      const hidden = { ...base, contextMode: "hidden" };
+      const store = useCodexStore.getState();
+      useCodexStore.setState({ entries: [hidden] });
+      store.setSelectedEntry(hidden);
+      vi.mocked(searchCodexEntries).mockResolvedValue([]);
+      vi.mocked(listCodexEntries).mockResolvedValue([]);
+      const filtered =
+        filter === "検索"
+          ? store.search("別項目")
+          : store.setFilterType("location");
+      return filtered.then(() => {
+        expect(useCodexStore.getState().entries).toEqual([]);
+        expect(useCodexStore.getState().selectedEntry).toBe(hidden);
+        let fail!: () => void;
+        vi.mocked(updateCodexEntry).mockReturnValueOnce(
+          new Promise((resolve) => {
+            fail = () => resolve(undefined);
+          }),
+        );
+        const saving = store.update(base.id, { contextMode: base.contextMode });
+        const { rerender } = render(<Tab />);
+        expect(screen.queryByTestId(buttonId)).toBeNull();
+        fail();
+        return saving.then((result) => {
+          expect(result.persisted).toBe(false);
+          rerender(<Tab />);
+          expect(screen.queryByTestId(buttonId)).toBeNull();
+          expect(generate).not.toHaveBeenCalled();
+        });
+      });
     },
   );
 
@@ -282,7 +334,10 @@ describe("DetailsTab Base の概要生成", () => {
 describe("DetailsTab Phase preview", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    codexState.previewPhaseByEntry = { "entry-1": phase.id };
+    useCodexStore.setState({
+      previewPhaseByEntry: {},
+      setPreviewPhase: vi.fn(),
+    });
     phaseState.phasesByEntry = { "entry-1": [{ ...phase }] };
     phaseState.updatePhase.mockReset();
     phaseState.loadPhasesForEntry.mockReset();
@@ -300,6 +355,7 @@ describe("DetailsTab Phase preview", () => {
   });
 
   it("forces the content editor read-only while previewing an exact Phase", () => {
+    useCodexStore.setState({ previewPhaseByEntry: { [entry.id]: phase.id } });
     render(
       <DetailsTab
         entry={entry}
@@ -316,6 +372,7 @@ describe("DetailsTab Phase preview", () => {
   });
 
   it("同じ平文の Phase プレビューと文書の base を差分として表示しない", () => {
+    useCodexStore.setState({ previewPhaseByEntry: { [entry.id]: phase.id } });
     const summary = summaryDocFromPlain(phase.summaryOverride ?? "");
     const { container } = render(
       <DetailsTab
@@ -333,7 +390,10 @@ describe("DetailsTab Phase preview", () => {
   it.each([true, false])(
     "Base の概要を平文で表示する (preview=%s)",
     (preview) => {
-      if (!preview) codexState.previewPhaseByEntry = {};
+      if (preview)
+        useCodexStore.setState({
+          previewPhaseByEntry: { [entry.id]: phase.id },
+        });
       const summary = summaryDocFromPlain("テストの概要");
       phaseState.phasesByEntry = {
         "entry-1": [
@@ -363,7 +423,6 @@ describe("DetailsTab Phase preview", () => {
   );
 
   it("carries the store's onFailure cause on the Phase save error", async () => {
-    codexState.previewPhaseByEntry = {};
     const cause = Object.assign(new Error("WORKSPACE_QUARANTINED: fenced"), {
       code: "WORKSPACE_QUARANTINED",
     });
@@ -401,7 +460,6 @@ describe("DetailsTab Phase preview", () => {
   });
 
   it("serializes Phase summary/content with the loaded and returned versions", async () => {
-    codexState.previewPhaseByEntry = {};
     phaseState.updatePhase
       .mockResolvedValueOnce({ ...phase, version: 4 })
       .mockResolvedValueOnce({ ...phase, version: 5 });
@@ -461,7 +519,6 @@ describe("DetailsTab Phase preview", () => {
   });
 
   it("uses the exact Phase DocumentKey for live sync and dirty tracking", async () => {
-    codexState.previewPhaseByEntry = {};
     phaseState.updatePhase.mockResolvedValue({ ...phase, version: 4 });
     render(
       <DetailsTab
@@ -504,7 +561,6 @@ describe("DetailsTab Phase preview", () => {
   });
 
   it("drops an older Phase debounce snapshot when the exact peer body takes ownership", async () => {
-    codexState.previewPhaseByEntry = {};
     phaseState.updatePhase.mockResolvedValue({ ...phase, version: 5 });
     render(
       <DetailsTab
@@ -555,7 +611,6 @@ describe("DetailsTab Phase preview", () => {
   });
 
   it("pauses the exact Phase autosaves while its external conflict is unresolved", async () => {
-    codexState.previewPhaseByEntry = {};
     phaseState.updatePhase.mockResolvedValue({ ...phase, version: 4 });
     render(
       <DetailsTab
@@ -604,7 +659,6 @@ describe("DetailsTab Phase preview", () => {
   });
 
   it("active Phase が変わっても旧 Phase conflict の queued draft を再開しない", async () => {
-    codexState.previewPhaseByEntry = {};
     const { rerender } = render(
       <DetailsTab
         entry={entry}
@@ -659,7 +713,6 @@ describe("DetailsTab Phase preview", () => {
   });
 
   it("rebases Keep Mine on the refreshed Phase version before resuming autosave", async () => {
-    codexState.previewPhaseByEntry = {};
     phaseState.updatePhase.mockResolvedValue({ ...phase, version: 9 });
     phaseState.loadPhasesForEntry.mockImplementation(async () => {
       phaseState.phasesByEntry = {
@@ -719,7 +772,6 @@ describe("DetailsTab Phase preview", () => {
   });
 
   it("reload discards the Phase draft only after applying refreshed content and version", async () => {
-    codexState.previewPhaseByEntry = {};
     phaseState.loadPhasesForEntry.mockImplementation(async () => {
       phaseState.phasesByEntry = {
         "entry-1": [
@@ -783,7 +835,6 @@ describe("DetailsTab Phase preview", () => {
   });
 
   it("reload accepts an externally deleted Phase and releases its dirty conflict", async () => {
-    codexState.previewPhaseByEntry = {};
     phaseState.loadPhasesForEntry.mockImplementation(async () => {
       phaseState.phasesByEntry = { "entry-1": [] };
     });
@@ -833,7 +884,6 @@ describe("DetailsTab Phase preview", () => {
   it.each(["hidden", "unknown-mode"])(
     "起点を失った %s の Phase があっても警告帯を出さない",
     (mode) => {
-      codexState.previewPhaseByEntry = {};
       phaseState.phasesByEntry = {
         "entry-1": [
           { ...phase, anchorNodeId: null, contextModeOverride: mode },

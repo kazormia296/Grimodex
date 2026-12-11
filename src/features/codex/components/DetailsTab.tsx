@@ -117,17 +117,31 @@ export function DetailsTab({
   const { t } = useTranslation();
   const emptyContent = !entry.content || entry.content === "{}";
   const [isGenerating, setIsGenerating] = useState(false);
-  const summaryHidden = (draftMode: string, entries: CodexEntry[]) => {
-    if (isCodexContextModeHiddenFromAi(draftMode)) return true;
-    const saved = entries.find(
-      (row) => row.id === entry.id && row.projectId === entry.projectId,
-    );
+  const summaryHidden = (
+    draftMode: string,
+    {
+      entries,
+      selectedEntry,
+      completionTargets,
+    }: ReturnType<typeof useCodexStore.getState>,
+  ) => {
+    const hiddenEntry = (row: CodexEntry) =>
+      row.id === entry.id &&
+      row.projectId === entry.projectId &&
+      isCodexContextModeHiddenFromAi(row.contextMode);
     return (
-      saved !== undefined && isCodexContextModeHiddenFromAi(saved.contextMode)
+      isCodexContextModeHiddenFromAi(draftMode) ||
+      (selectedEntry !== null && hiddenEntry(selectedEntry)) ||
+      entries.some(hiddenEntry) ||
+      completionTargets.some(
+        (row) =>
+          row.id === entry.id &&
+          isCodexContextModeHiddenFromAi(row.contextMode ?? ""),
+      )
     );
   };
   const hideGenerateSummary = useCodexStore((s) =>
-    summaryHidden(entry.contextMode, s.entries),
+    summaryHidden(entry.contextMode, s),
   );
 
   // プレビューフェーズ管理（codexStore にリフトアップ済み — wide mode の中央 EditorPane と共有）
@@ -1153,7 +1167,7 @@ export function DetailsTab({
                 if (
                   summaryHidden(
                     draftContextModeRef?.current ?? entry.contextMode,
-                    useCodexStore.getState().entries,
+                    useCodexStore.getState(),
                   )
                 )
                   return;

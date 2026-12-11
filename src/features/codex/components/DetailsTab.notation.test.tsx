@@ -69,6 +69,8 @@ vi.mock("../phaseStore", () => ({
 vi.mock("../codexStore", () => {
   const codexState = {
     entries: [],
+    selectedEntry: null,
+    completionTargets: [],
     previewPhaseByEntry: {},
     setPreviewPhase: () => {},
   };
