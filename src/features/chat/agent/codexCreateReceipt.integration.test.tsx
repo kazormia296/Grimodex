@@ -434,6 +434,14 @@ it.each(["一覧拒否", "別 ID の応答"])(
   },
 );
 
+it("Native 応答と個別読取りがともに版1なら承認入力由来の受領を返す", async () => {
+  native.mockResolvedValueOnce({ ...commit, version: 1 });
+  version().mockResolvedValueOnce(1);
+  expect(await create(true)).toStrictEqual(expected(true));
+  expect(native).toHaveBeenCalledOnce();
+  expect(version()).toHaveBeenCalledExactlyOnceWith("p", id);
+});
+
 it.each([0, 1, 3])("欠落または別の確定版 %s", async (v) => {
   version().mockResolvedValueOnce(v);
   failed(await create(true));
