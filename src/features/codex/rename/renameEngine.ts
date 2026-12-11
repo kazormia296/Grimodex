@@ -46,7 +46,10 @@ import { notifySameRendererDocumentWrite } from "@/features/concurrency/document
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { runOrdinaryTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
 import { treeStorageOf } from "@/features/editor/document/treeDocumentStorage";
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
+import {
+  isSummaryDocument,
+  summaryPlain,
+} from "@/../electron/shared/summaryDocument";
 import { dropChangedSceneFiles, withSceneFiles } from "./renameSceneFiles";
 import { collectRenameWriteTargets } from "./renameWriteTargets";
 
@@ -418,6 +421,13 @@ export async function applyRenamePropagation(
       oldValue = source.text;
       newValue = applyReplacementsToString(source.text, spans, newName);
       if (newValue === oldValue) continue;
+      // B0 writes plain text in both directions. Reject the whole selection before either value can be reinterpreted on read.
+      if (
+        source.kind === "codex-summary" &&
+        (isSummaryDocument(oldValue) || isSummaryDocument(newValue))
+      ) {
+        throw new Error("Codex summary cannot round-trip as plain text");
+      }
       applied += spans.length;
     }
 
