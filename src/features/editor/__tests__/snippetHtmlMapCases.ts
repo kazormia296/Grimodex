@@ -27,6 +27,7 @@ type ReaderLetter = {
   pm: number;
   text: string;
   kind: string;
+  marks?: string[];
   authorship?: Record<string, unknown>;
 };
 
@@ -55,7 +56,7 @@ export function checkAccepted(id: keyof typeof nodes) {
       structure.push(node.type.name);
       return;
     }
-    const marks = node.marks.map((mark) => mark.type.name);
+    const marks = node.marks.map((mark) => mark.type.name).sort();
     const authorship = node.marks.find(
       (mark) => mark.type.name === "authorship",
     );
@@ -64,14 +65,12 @@ export function checkAccepted(id: keyof typeof nodes) {
       : marks.includes("code")
         ? "Excluded"
         : "Free";
-    if (id === "marks-and-entities" && pos === 2) {
-      expect(marks.sort()).toEqual(["bold", "italic"]);
-    }
     for (const text of node.text!) {
       actual.push({
         pm: pos,
         text,
         kind,
+        ...(marks.length > 0 && { marks }),
         ...(authorship && { authorship: { ...authorship.attrs } }),
       });
       pos += text.length;
