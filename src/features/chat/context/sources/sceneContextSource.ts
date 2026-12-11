@@ -97,6 +97,7 @@ import { CHAT_APPROVED_CODEX_RANK_ENABLED } from "../approvedCodexRankAvailabili
 import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import {
   orderEntriesByIds,
+  rereadAutoCandidates,
   stripCodexContent,
   toCodexContextIndexEntries,
   uniqueIds,
@@ -728,25 +729,6 @@ export async function collectSceneContext(
     .filter((entry) =>
       canIncludeResolvedCodexContext(entry.contextMode, "current-mention"),
     );
-  const eligibleSemanticLinks: NonNullable<
-    BuildSystemPromptInput["scene"]["semanticLinks"]
-  > = declaredSemanticLinks.flatMap((link) => {
-    const entry = effectiveIndexById.get(link.entryId);
-    if (
-      !entry ||
-      excludedAutoIds.has(entry.id) ||
-      !canIncludeResolvedCodexContext(entry.contextMode, "current-mention")
-    ) {
-      return [];
-    }
-    return [
-      {
-        entryId: entry.id,
-        entryName: entry.name,
-        text: link.text,
-      },
-    ];
-  });
   const mentionedNotes = mentionedAll.filter((entry) => entry.type === "note");
   const mentionedIds = new Set(mentionedIndex.map((entry) => entry.id));
   const alwaysNotMentionedIndex = alwaysCodexIndex.filter(
@@ -764,15 +746,6 @@ export async function collectSceneContext(
   const childTraversalEntries = effectiveIndexEntries.filter(
     (entry) =>
       l4SeedIds.has(entry.id) || childIdentityEligibleIds.has(entry.id),
-  );
-  const detailReferenceEntries = effectiveIndexEntries.filter(
-    (entry) =>
-      l4SeedIds.has(entry.id) ||
-      manualDirectChildIds.has(entry.id) ||
-      detailIdentityEligibleIds.has(entry.id),
-  );
-  const contextEligibleIds = new Set(
-    relationTraversalEntries.map((entry) => entry.id),
   );
   const relationContextIds = new Set<string>();
   let relations: CodexRelationRow[] = [];
@@ -875,10 +848,54 @@ export async function collectSceneContext(
   const automaticChildEntries = childTraversalEntries.map(
     (entry) => effectiveEntryById.get(entry.id) ?? entry,
   );
-  const rawCodexEntries = stableSortEntries(
-    rawCodexIds
-      .map((id) => effectiveEntryById.get(id))
-      .filter((entry): entry is CodexContextEntry => entry !== undefined),
+  const mentioned = rereadAutoCandidates(
+    mentionedIndex,
+    effectiveEntryById,
+    "current-mention",
+  );
+  const always = rereadAutoCandidates(
+    alwaysCodexIndex,
+    effectiveEntryById,
+    "always",
+  );
+  const rawCodexEntries = stableSortEntries([
+    ...mentioned,
+    ...always.filter((entry) => !mentionedIds.has(entry.id)),
+  ]);
+  const acceptedMentionIds = new Set(mentioned.map((entry) => entry.id));
+  const eligibleSemanticLinks = declaredSemanticLinks.flatMap((link) => {
+    const entry = effectiveIndexById.get(link.entryId);
+    return entry && acceptedMentionIds.has(entry.id)
+      ? [{ entryId: entry.id, entryName: entry.name, text: link.text }]
+      : [];
+  });
+  const isVisiblePin = (id: string) => {
+    const entry = effectiveEntryById.get(id);
+    return (
+      entry && canIncludeResolvedCodexContext(entry.contextMode, "explicit-pin")
+    );
+  };
+  const promptSeedIds = new Set([
+    ...rawCodexEntries.map((entry) => entry.id),
+    ...[...visiblePinnedIds].filter(isVisiblePin),
+  ]);
+  const latestMode = (entry: CodexContextIndexEntry) =>
+    (effectiveEntryById.get(entry.id) ?? entry).contextMode;
+  const relationNameEntries = relationTraversalEntries.filter(
+    (entry) =>
+      promptSeedIds.has(entry.id) ||
+      (relationIdentityEligibleIds.has(entry.id) &&
+        canExposeResolvedCodexIdentity(latestMode(entry), "relation")),
+  );
+  const contextEligibleIds = new Set(
+    relationNameEntries.map((entry) => entry.id),
+  );
+  const detailReferenceEntries = effectiveIndexEntries.filter(
+    (entry) =>
+      promptSeedIds.has(entry.id) ||
+      (manualDirectChildIds.has(entry.id) && isVisiblePin(entry.id)) ||
+      (detailIdentityEligibleIds.has(entry.id) &&
+        canExposeResolvedCodexIdentity(latestMode(entry), "detail-reference")),
   );
 
   const buildCodexContext = (entry: CodexContextEntry): CodexContext => {
@@ -1027,20 +1044,15 @@ export async function collectSceneContext(
   }));
   const pinnedIds = new Set(pinnedCodexEntries.map((entry) => entry.id));
   const explicitPinnedIds = new Set([...pinnedIds, ...manualDirectChildIds]);
-  const detectedEntries = mentionedIndex
-    .filter((entry) => !explicitPinnedIds.has(entry.id))
-    .map((entry) => effectiveEntryById.get(entry.id))
-    .filter((entry): entry is CodexContextEntry => entry !== undefined);
-  const alwaysEntries = alwaysCodexIndex
-    .filter(
-      (entry) =>
-        !explicitPinnedIds.has(entry.id) && !mentionedIds.has(entry.id),
-    )
-    .map((entry) => effectiveEntryById.get(entry.id))
-    .filter((entry): entry is CodexContextEntry => entry !== undefined);
+  const detectedEntries = mentioned.filter(
+    (entry) => !explicitPinnedIds.has(entry.id),
+  );
+  const alwaysEntries = always.filter(
+    (entry) => !explicitPinnedIds.has(entry.id) && !mentionedIds.has(entry.id),
+  );
   // UI lists deduplicate mentioned-vs-always, but priority is semantic. An
   // effective always entry remains always even when its name also matched.
-  const alwaysEntryIdsForPrompt = alwaysCodexIndex
+  const alwaysEntryIdsForPrompt = always
     .filter((entry) => !explicitPinnedIds.has(entry.id))
     .map((entry) => entry.id);
 
@@ -1171,7 +1183,9 @@ export async function collectSceneContext(
       () =>
         deps.loadMapBoardMarkdown(
           request,
-          mapIdentityEligibleIndexEntries,
+          mapIdentityEligibleIndexEntries.filter((entry) =>
+            canExposeResolvedCodexIdentity(latestMode(entry), "map-reference"),
+          ),
           AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
         ),
       undefined,
@@ -1467,26 +1481,26 @@ export async function collectSceneContext(
     scene.id,
   );
 
-  if (l4SeedIds.size > 0) {
-    const relationExpansionEntries = relationTraversalEntries.map(
-      (entry) => effectiveEntryById.get(entry.id) ?? entry,
-    );
-    const excludedRelationIds = new Set([
-      ...l4SeedIds,
-      ...collectBudgetedDescendantIds(l4SeedIds, childTraversalEntries),
-    ]);
+  if (promptSeedIds.size > 0) {
+    // Removing a hidden neighbor must not promote an unread one beyond the BFS cap.
+    const relationExpansionEntries = relationNameEntries
+      .filter(
+        (entry) =>
+          promptSeedIds.has(entry.id) || relationContextIds.has(entry.id),
+      )
+      .flatMap((entry) => effectiveEntryById.get(entry.id) ?? []);
     const expanded = expandCodexRelationsBFS(
-      [...l4SeedIds],
+      [...promptSeedIds],
       relations,
       relationExpansionEntries,
-      excludedRelationIds,
+      promptSeedIds,
       { maxDepth: 1 },
     );
     relationCodexEntries = expanded.length > 0 ? expanded : undefined;
     const intra = collectIntraContextRelations(
-      [...l4SeedIds],
+      [...promptSeedIds],
       relations,
-      relationTraversalEntries,
+      relationNameEntries,
     );
     intraContextRelations = intra.length > 0 ? intra : undefined;
   }
@@ -1509,7 +1523,7 @@ export async function collectSceneContext(
               : {}),
             language: project?.language ?? "ja",
             codexNames: new Map(
-              relationTraversalEntries.map(
+              relationNameEntries.map(
                 (entry) => [entry.id, entry.name] as const,
               ),
             ),
@@ -1545,7 +1559,9 @@ export async function collectSceneContext(
   const scenePovEntry =
     scenePovId !== null ? effectiveIndexById.get(scenePovId) : undefined;
   const scenePovName =
-    scenePovEntry && !isCodexContextModeHiddenFromAi(scenePovEntry.contextMode)
+    scenePovEntry &&
+    !isCodexContextModeHiddenFromAi(scenePovEntry.contextMode) &&
+    !isCodexContextModeHiddenFromAi(latestMode(scenePovEntry))
       ? scenePovEntry.name?.trim() || undefined
       : undefined;
   const sceneWithSemanticLinks = {

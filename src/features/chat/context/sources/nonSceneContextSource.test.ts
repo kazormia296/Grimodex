@@ -298,6 +298,74 @@ describe("collectNonSceneContext", () => {
     expect(prompt).toContain("テストの本文");
     expect(prompt).not.toContain('"type":"doc"');
   });
+  it.each([false, true])(
+    "再読で除外された常時・入力・集約の候補を札、計画、派生名にも残さない (Beat: %s)",
+    async (injectBeats) => {
+      const always = codexEntry("a", {
+        name: "常時の名前",
+        contextMode: "always",
+      });
+      const input = codexEntry("i", { name: "入力の名前" });
+      const aggregate = codexEntry("g", { name: "集約の名前" });
+      const kept = codexEntry("k", { name: "残す項目", contextMode: "always" });
+      const index = [always, input, aggregate, kept];
+      const result = await collectNonSceneContext(
+        request({
+          purpose: "send",
+          inputPinnedEntryIds: [input.id],
+          activeTab: { contentType: "codex", nodeId: input.id },
+          settings: { ...request().settings, injectBeats },
+        }),
+        createNonSceneContextSourceDeps({
+          fetchProjectContext: async () => ({ title: "P", language: "en" }),
+          listCodexContextMetadata: async () => index,
+          loadMapBoardMarkdown: async (_request, names) =>
+            names.map((e) => e.name).join(" "),
+          buildAggregatedScene: async ({ allEntries, detectableEntries }) => ({
+            aggregatedScene: {
+              id: "s",
+              title: "場面",
+              content:
+                (injectBeats &&
+                  allEntries.find((e) => e.id === aggregate.id)?.name) ||
+                "場面本文",
+            },
+            aggregatedDetected: detectableEntries.filter(
+              (e) => e.id === aggregate.id,
+            ),
+          }),
+          listCodexEntriesByIds: async (_project, ids) => {
+            expect([...ids].sort()).toEqual(["a", "g", "i", "k"]);
+            return index.map((e) =>
+              e === kept
+                ? kept
+                : {
+                    ...e,
+                    contextMode: "hidden",
+                    summary:
+                      e === always ? summaryDocFromPlain("除外概要") : "",
+                    content: doc("除外本文"),
+                  },
+            );
+          },
+        }),
+      );
+      const { prompt, contextPlan } = buildSystemPrompt(result.promptInput);
+      expect(prompt).toContain(kept.name);
+      expect(prompt).not.toMatch(
+        /常時の名前|入力の名前|集約の名前|除外概要|除外本文/,
+      );
+      expect(
+        contextPlan!.items
+          .filter((i) => i.payload.kind === "codex")
+          .map((i) => i.key),
+      ).toEqual(["codex:k"]);
+      expect(result.alwaysEntries.map((e) => e.id)).toEqual([kept.id]);
+      expect(result.detectedEntries).toEqual([]);
+      expect(result.promptInput.alwaysEntryIds).toEqual([kept.id]);
+    },
+  );
+
   it("uses Codex metadata first and loads full bodies only for selected non-scene context ids", async () => {
     const alice = codexEntry("alice");
     const bob = codexEntry("bob");

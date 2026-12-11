@@ -631,6 +631,73 @@ describe("collectSceneContext", () => {
     );
   });
 
+  it("再読で除外された常時・検出候補を札、計画、派生名にも残さない", async () => {
+    const always = entry({
+      id: "a",
+      name: "常時の名前",
+      contextMode: "always",
+    });
+    const mentioned = entry({ id: "m", name: "検出の名前" });
+    const kept = entry({ id: "k", name: "残す項目", contextMode: "always" });
+    const result = await collectSceneContext(
+      request({
+        purpose: "send",
+        prefetch: false,
+        sceneContentJson: semanticDoc("参照", mentioned.id, "旧表示"),
+      }),
+      {
+        ...phaseDeps([], {
+          contextDetails: [
+            {
+              entryId: kept.id,
+              definitionId: "ref",
+              fieldName: "参照",
+              fieldType: "codex_reference",
+              value: always.id,
+            },
+          ],
+        }),
+        loadMapBoardMarkdown: async (_request, names) =>
+          names.map((e) => e.name).join(" "),
+        listTreeNodes: () => [{ ...sceneNode, povCharacterId: always.id }],
+        listCodexContextMetadata: async () => [always, mentioned, kept],
+        listCodexEntriesByIds: async (_project, ids) => {
+          expect([...ids].sort()).toEqual(["a", "k", "m"]);
+          return [
+            {
+              ...always,
+              contextMode: "hidden",
+              summary: summaryDocFromPlain("除外概要"),
+              content: "",
+            },
+            {
+              ...mentioned,
+              contextMode: "hidden",
+              summary: "",
+              content: doc("除外本文"),
+            },
+            kept,
+          ];
+        },
+      },
+    );
+    const { prompt, contextPlan } = buildSystemPrompt(result.promptInput);
+    expect(result.promptInput.codexEntries?.map((e) => e.id)).toEqual([
+      kept.id,
+    ]);
+    expect(prompt).toContain(kept.name);
+    expect(prompt).not.toMatch(/常時の名前|検出の名前|除外概要|除外本文/);
+    expect(
+      contextPlan!.items
+        .filter((i) => i.payload.kind === "codex")
+        .map((i) => i.key),
+    ).toEqual(["codex:k"]);
+    expect(result.alwaysEntries.map((e) => e.id)).toEqual([kept.id]);
+    expect(result.detectedEntries).toEqual([]);
+    expect(result.promptInput.alwaysEntryIds).toEqual([kept.id]);
+    expect(result.stableCodexIds).toEqual([kept.id, "active-board"]);
+  });
+
   it("uses only the current turn and structured mentions as chat triggers", async () => {
     const alice = entry({ id: "alice", name: "Alice" });
     const historicalMessage: ChatMessage = {
@@ -1351,6 +1418,44 @@ describe("collectSceneContext", () => {
     );
     expect(JSON.stringify(result.promptInput)).not.toContain(
       "Excluded relation summary",
+    );
+  });
+
+  it("関連候補が再読で除外されても上限外の未読候補を繰り上げない", async () => {
+    const seed = entry({ id: "seed", name: "起点", contextMode: "always" });
+    const targets = Array.from({ length: 13 }, (_, i) =>
+      entry({ id: `r${i}`, name: `関連${i}` }),
+    );
+    const index = [seed, ...targets];
+    const result = await collectSceneContext(request({ prefetch: false }), {
+      ...phaseDeps([]),
+      listCodexContextMetadata: async () => index,
+      listCodexRelations: async () =>
+        targets.map((e) => ({
+          id: `rel-${e.id}`,
+          fromCodexId: seed.id,
+          toCodexId: e.id,
+          projectId: seed.projectId,
+          relationType: "ally",
+          label: "ally",
+          directionality: "directed",
+          inverseLabel: null,
+          semanticKey: e.id,
+          version: 1,
+          depthHint: null,
+          sourceMapEdgeId: null,
+          createdAt: NOW,
+          updatedAt: NOW,
+        })),
+      listCodexEntriesByIds: async (_project, ids) => {
+        expect(ids).not.toContain("r12");
+        return index
+          .filter((e) => ids.includes(e.id))
+          .map((e) => (e.id === "r0" ? { ...e, contextMode: "hidden" } : e));
+      },
+    });
+    expect(result.promptInput.relationCodexEntries?.map((e) => e.id)).toEqual(
+      targets.slice(1, 12).map((e) => e.id),
     );
   });
 

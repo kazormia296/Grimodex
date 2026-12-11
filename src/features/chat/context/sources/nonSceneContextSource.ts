@@ -70,6 +70,7 @@ import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import type { ContextDiagnostic } from "../contextPlannerDeps";
 import {
   orderEntriesByIds,
+  rereadAutoCandidates,
   stripCodexContent,
   toCodexContextIndexEntries,
   uniqueIds,
@@ -796,8 +797,7 @@ export async function collectNonSceneContext(
     throw new Error("required project context is unavailable");
   }
 
-  let aggregatedScene: AggregatedSceneResult["aggregatedScene"] | null = null;
-  let aggregatedDetected: CodexContextIndexEntry[] = [];
+  let aggregateInput: AggregatedSceneInput | undefined;
   if (request.scope.kind === "thread") {
     const threadScope = request.scope;
     const memberIds = new Set(
@@ -809,7 +809,7 @@ export async function collectNonSceneContext(
       (node) => node.nodeType === "scene" && memberIds.has(node.id),
     );
     if (descendants.length > 0) {
-      const result = await deps.buildAggregatedScene({
+      aggregateInput = {
         anchorId: threadScope.threadId,
         anchorTitle: threadScope.title,
         descendants,
@@ -820,17 +820,13 @@ export async function collectNonSceneContext(
         detectableEntries: mentionEligibleIndexEntries,
         agentMode: request.agentToolsAvailable,
         injectBeats: request.settings.injectBeats,
-      });
-      if (result) {
-        aggregatedScene = result.aggregatedScene;
-        aggregatedDetected = filterDetectedEntries(result.aggregatedDetected);
-      }
+      };
     }
   } else if (request.scope.kind === "folder") {
     const folderScope = request.scope;
     const anchor = allNodes.find((node) => node.id === folderScope.folderId);
     if (anchor) {
-      const result = await deps.buildAggregatedScene({
+      aggregateInput = {
         anchorId: anchor.id,
         anchorTitle: anchor.title,
         descendants: getDescendantScenesInOrder(allNodes, anchor.id),
@@ -841,14 +837,10 @@ export async function collectNonSceneContext(
         detectableEntries: mentionEligibleIndexEntries,
         agentMode: request.agentToolsAvailable,
         injectBeats: request.settings.injectBeats,
-      });
-      if (result) {
-        aggregatedScene = result.aggregatedScene;
-        aggregatedDetected = filterDetectedEntries(result.aggregatedDetected);
-      }
+      };
     }
   } else if (request.scope.kind === "project") {
-    const result = await deps.buildAggregatedScene({
+    aggregateInput = {
       anchorId: request.projectId,
       anchorTitle: project?.title ?? "Project",
       descendants: getAllProjectScenesInOrder(allNodes),
@@ -860,12 +852,14 @@ export async function collectNonSceneContext(
       allNodes,
       agentMode: request.agentToolsAvailable,
       injectBeats: request.settings.injectBeats,
-    });
-    if (result) {
-      aggregatedScene = result.aggregatedScene;
-      aggregatedDetected = filterDetectedEntries(result.aggregatedDetected);
-    }
+    };
   }
+  let aggregate = aggregateInput
+    ? await deps.buildAggregatedScene(aggregateInput)
+    : null;
+  let aggregatedDetected = filterDetectedEntries(
+    aggregate?.aggregatedDetected ?? [],
+  );
 
   const globalAlwaysIndexEntries = effectiveIndexEntries.filter(
     (entry) => entry.contextMode === "always" && !excludedAutoIds.has(entry.id),
@@ -1016,12 +1010,37 @@ export async function collectNonSceneContext(
     }
   }
 
-  const mentionEligibleEntries = mentionEligibleIndexEntries
+  const latestMode = (entry: CodexContextIndexEntry) =>
+    (effectiveById.get(entry.id) ?? entry).contextMode;
+  const mentionEligibleEntries = rereadAutoCandidates(
+    mentionEligibleIndexEntries,
+    effectiveById,
+    "current-mention",
+  );
+  const visibleNames = identityEligibleIndexEntries.filter((entry) =>
+    canExposeResolvedCodexIdentity(latestMode(entry), "relation"),
+  );
+  const identityEligibleEntries = visibleNames
     .map((entry) => effectiveById.get(entry.id))
     .filter((entry): entry is CodexContextEntry => entry !== undefined);
-  const identityEligibleEntries = identityEligibleIndexEntries
-    .map((entry) => effectiveById.get(entry.id))
-    .filter((entry): entry is CodexContextEntry => entry !== undefined);
+  // The aggregate may already contain a Beat POV label from the index.
+  if (
+    aggregateInput?.injectBeats &&
+    aggregate &&
+    visibleNames.length !== identityEligibleIndexEntries.length
+  ) {
+    aggregate = await deps.buildAggregatedScene({
+      ...aggregateInput,
+      allEntries: visibleNames,
+      detectableEntries: aggregatedDetected.filter((entry) =>
+        canIncludeResolvedCodexContext(latestMode(entry), "current-mention"),
+      ),
+    });
+    aggregatedDetected = filterDetectedEntries(
+      aggregate?.aggregatedDetected ?? [],
+    );
+  }
+  const aggregatedScene = aggregate?.aggregatedScene;
 
   const codexBlocks =
     request.scope.kind === "codex"
@@ -1135,16 +1154,14 @@ export async function collectNonSceneContext(
     ...manualDirectChildIds,
     ...(codexBlocks?.selectedPinned ? [codexBlocks.selectedPinned.id] : []),
   ]);
-  const detailReferenceEntries = effectiveIndexEntries.filter(
-    (entry) =>
+  const detailReferenceEntries = effectiveIndexEntries.filter((entry) => {
+    const canReference = (mode: string) =>
       (!excludedAutoIds.has(entry.id) &&
-        canExposeResolvedCodexIdentity(
-          entry.contextMode,
-          "detail-reference",
-        )) ||
+        canExposeResolvedCodexIdentity(mode, "detail-reference")) ||
       (explicitlyVisibleIds.has(entry.id) &&
-        canIncludeResolvedCodexContext(entry.contextMode, "explicit-pin")),
-  );
+        canIncludeResolvedCodexContext(mode, "explicit-pin"));
+    return canReference(entry.contextMode) && canReference(latestMode(entry));
+  });
   const pinnedContextsToEnrich = pinnedCodex.flatMap<CodexContext>((pinned) => [
     pinned,
     ...(pinned.children ?? []),
@@ -1181,42 +1198,30 @@ export async function collectNonSceneContext(
       (entry) =>
         !mergedPinnedIds.has(entry.id) && !excludedAutoIds.has(entry.id),
     ) ?? [];
+  const detected = rereadAutoCandidates(
+    [...aggregatedDetected, ...currentMentionIndexEntries],
+    effectiveById,
+    "current-mention",
+  );
   const detectedById = new Map(
-    [
-      ...aggregatedDetected
-        .filter(
-          (entry) =>
-            !mergedPinnedIds.has(entry.id) && !excludedAutoIds.has(entry.id),
-        )
-        .flatMap((entry) => {
-          const full = effectiveById.get(entry.id);
-          return full ? [full] : [];
-        }),
-      ...currentMentionIndexEntries
-        .filter(
-          (entry) =>
-            !mergedPinnedIds.has(entry.id) && !excludedAutoIds.has(entry.id),
-        )
-        .flatMap((entry) => {
-          const full = effectiveById.get(entry.id);
-          return full ? [full] : [];
-        }),
-    ].map((entry) => [entry.id, entry] as const),
+    detected
+      .filter((entry) => !mergedPinnedIds.has(entry.id))
+      .map((entry) => [entry.id, entry] as const),
   );
   const detectedNotPinned = stableSortById([...detectedById.values()]);
   const detectedIds = new Set(detectedNotPinned.map((entry) => entry.id));
   const relatedIdentityEntries = relatedNotPinned.filter(
     (entry) => !detectedIds.has(entry.id),
   );
+  const always = rereadAutoCandidates(
+    globalAlwaysIndexEntries,
+    effectiveById,
+    "always",
+  );
   const alwaysNotDetected = stableSortById(
-    globalAlwaysIndexEntries
-      .filter(
-        (entry) => !mergedPinnedIds.has(entry.id) && !detectedIds.has(entry.id),
-      )
-      .flatMap((entry) => {
-        const full = effectiveById.get(entry.id);
-        return full ? [full] : [];
-      }),
+    always.filter(
+      (entry) => !mergedPinnedIds.has(entry.id) && !detectedIds.has(entry.id),
+    ),
   );
   const baseGlobalCodexEntries: CodexContext[] = [
     ...detectedNotPinned,
@@ -1270,13 +1275,18 @@ export async function collectNonSceneContext(
 
   const mapBoardMarkdown = await deps.loadMapBoardMarkdown(
     request,
-    mapIdentityEligibleIndexEntries,
+    mapIdentityEligibleIndexEntries.filter((entry) =>
+      canExposeResolvedCodexIdentity(latestMode(entry), "map-reference"),
+    ),
   );
   let activeTabContent: BuildSystemPromptInput["activeTabContent"];
   try {
     if (visibleActiveTabCodexId) {
       const entry = effectiveById.get(visibleActiveTabCodexId);
-      if (entry) {
+      if (
+        entry &&
+        canIncludeResolvedCodexContext(entry.contextMode, activeTabReason)
+      ) {
         if (AGENT_RUN_NOTIFY_ENABLED && deps.injectionExposure) {
           deps.injectionExposure.activeTabId = entry.id;
         }
@@ -1380,7 +1390,7 @@ export async function collectNonSceneContext(
               ...(codexBlocks?.relationExpanded ?? []),
             ]
           : undefined,
-      alwaysEntryIds: globalAlwaysIndexEntries
+      alwaysEntryIds: always
         .filter((entry) => !mergedPinnedIds.has(entry.id))
         .map((entry) => entry.id),
       contextTemporal,
