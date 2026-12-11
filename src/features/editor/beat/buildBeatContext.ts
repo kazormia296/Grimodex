@@ -127,9 +127,6 @@ export async function buildBeatContextForGeneration(
   const lang = project?.language ?? "ja";
 
   const povCharId = beatPov ?? node?.povCharacterId ?? null;
-  const povName = povCharId
-    ? (codexEntries.find((e) => e.id === povCharId)?.name ?? null)
-    : null;
 
   const sceneTextSoFar = doc.textBetween(0, beat.beatPos, "\n", " ");
 
@@ -141,12 +138,15 @@ export async function buildBeatContextForGeneration(
   }
   // 作者が hidden（AI に秘匿）と印した Codex は、検出・@mention のどちらでも要約を渡さない。
   // Phase で hidden を解除された Codex は、base ではなく Phase 解決後の要約を渡す。
-  const visible = await visibleCodexForAi([...matchedIds], {
-    projectId,
-    sceneId,
-  });
+  const candidateIds = [...matchedIds];
+  if (povCharId && !matchedIds.has(povCharId)) candidateIds.push(povCharId);
+  const visible = await visibleCodexForAi(candidateIds, { projectId, sceneId });
+  const povName =
+    povCharId && visible.ids.includes(povCharId)
+      ? (codexEntries.find((e) => e.id === povCharId)?.name ?? null)
+      : null;
   const codexSummaries = buildBeatCodexSummaries(
-    visible.ids,
+    visible.ids.filter((id) => matchedIds.has(id)),
     codexEntries ?? [],
     visible.summaries,
   );
