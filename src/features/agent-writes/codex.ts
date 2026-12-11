@@ -1,4 +1,5 @@
 import i18next from "i18next";
+import { shallow } from "zustand/vanilla/shallow";
 import { invoke } from "@/lib/tauri";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { AiPolicyWriteBlockedError } from "@/features/ai-policy/writeBlockedError";
@@ -90,6 +91,7 @@ interface AgentWriteResult {
 
 /** Evidence for one recorded legacy invocation, never shared with other writers. */
 export interface CodexCreateObservation {
+  isCurrentOwner: () => boolean;
   committed?: Pick<AgentWriteResult, "entityId" | "version">;
   reloadFailed?: true;
 }
@@ -198,6 +200,60 @@ function applyAiMarkToDoc(
   }
 }
 
+/** Resolve in the same Promise turn as the legacy load's catch, even for a shared panel read. */
+async function loadRecordedCreateEntries(
+  observation: CodexCreateObservation,
+): Promise<CodexEntry[] | undefined> {
+  let applied: CodexEntry[] | undefined;
+  let uncontested = observation.isCurrentOwner();
+  let starting = true;
+  const unsubscribe = useCodexStore.subscribe((next, prev) => {
+    if (!uncontested) return;
+    // Even a same-key restart publishes loading (possibly without any field changing).
+    if (
+      next.isLoading &&
+      (!prev.isLoading ||
+        next.searchQuery !== prev.searchQuery ||
+        next.filterType !== prev.filterType ||
+        shallow(next, prev))
+    ) {
+      uncontested = starting;
+      starting = false;
+    } else if (prev.isLoading && !next.isLoading) {
+      // Credit only loadEntries' list publication, not a reset or a cancelled afterWrite.
+      if (
+        next.entries !== prev.entries &&
+        (next.types !== prev.types ||
+          next.completionTargets !== prev.completionTargets) &&
+        shallow(next, {
+          ...prev,
+          entries: next.entries,
+          types: next.types,
+          completionTargets: next.completionTargets,
+          isLoading: false,
+        })
+      ) {
+        applied = next.entries;
+      }
+      uncontested = false;
+    }
+  });
+  try {
+    const reload = useCodexStore
+      .getState()
+      .loadEntries({ propagateError: true });
+    starting = false;
+    try {
+      await reload;
+    } catch {
+      observation.reloadFailed = true;
+    }
+    return applied;
+  } finally {
+    unsubscribe();
+  }
+}
+
 /** Project a completed Native write into the renderer without issuing the write again. */
 export async function projectCodexWrite(
   tool: "create_codex_entry" | "update_codex_entry",
@@ -234,21 +290,16 @@ export async function projectCodexWrite(
   };
   // The verified Native journal remains undoable even if this view cannot refresh.
   if (isCurrent) registerUndo();
-  const reload = useCodexStore
-    .getState()
-    .loadEntries(
-      isCurrent
-        ? { afterWrite: isCurrent, propagateError: true }
-        : observation
-          ? { propagateError: true }
-          : undefined,
-    );
-  // Mirror the legacy store's catch before awaiting, so projection cannot overtake a panel sharing the read.
-  await (observation && !isCurrent
-    ? reload.catch(() => {
-        observation.reloadFailed = true;
-      })
-    : reload);
+  const appliedEntries =
+    observation && !isCurrent
+      ? await loadRecordedCreateEntries(observation)
+      : await useCodexStore
+          .getState()
+          .loadEntries(
+            isCurrent
+              ? { afterWrite: isCurrent, propagateError: true }
+              : undefined,
+          );
   if (isCurrent && !isCurrent()) return;
 
   if (updated) {
@@ -260,9 +311,11 @@ export async function projectCodexWrite(
   scheduleCodexIndex(entityId);
   if (refreshIme) scheduleImeExportRefresh(projectId);
 
-  const entry = useCodexStore
-    .getState()
-    .entries.find((item) => item.id === entityId);
+  const { entries } = useCodexStore.getState();
+  const entry = entries.find((item) => item.id === entityId);
+  if (observation && !isCurrent && !entry && entries !== appliedEntries) {
+    throw new Error(i18next.t("common.error"));
+  }
   if (!isCurrent && entry) registerUndo();
   return entry;
 }
@@ -356,7 +409,9 @@ export async function agentCreateCodexEntry(
     if (!entry) {
       if (
         observation &&
-        (observation.reloadFailed || result.entityId !== entryId)
+        (observation.reloadFailed ||
+          result.entityId !== entryId ||
+          !observation.isCurrentOwner())
       ) {
         throw new Error(i18next.t("common.error"));
       }

@@ -6,6 +6,7 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { useCodexStore } from "@/features/codex/codexStore";
 import * as api from "@/features/codex/api";
 import * as typeApi from "@/features/codex/typeApi";
+import * as searchApi from "@/features/codex/search";
 import * as versions from "@/features/codex/version";
 import * as fences from "@/features/timelapse/documentCoverage";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -248,6 +249,132 @@ it("先行一覧に作成行がなければ投影失敗を救済しない", asyn
   expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
 });
 
+it.each([
+  ["空検索", true],
+  ["種別", true],
+  ["種別失敗", true],
+  ["履歴再読込", true],
+  ["reset", true],
+  ["空検索", false],
+  ["空検索", undefined],
+] as const)(
+  "後発の %s が先に完了した場合の不在文言（記録 %s）",
+  async (action, record) => {
+    const first = deferred<api.CodexEntry[]>();
+    list().mockReturnValueOnce(first.promise);
+    if (action === "種別失敗")
+      list().mockRejectedValueOnce(new Error("read-detail"));
+    else list().mockResolvedValueOnce([]);
+    const pending = create(record);
+    await vi.waitFor(() => expect(list()).toHaveBeenCalledOnce());
+    const store = useCodexStore.getState();
+    if (action === "空検索") await store.search("");
+    else if (action === "種別" || action === "種別失敗")
+      await store.setFilterType("other");
+    else if (action === "履歴再読込")
+      await store.loadEntries({ afterWrite: () => true });
+    else store.resetForProject();
+    first.resolve([row]);
+    failed(
+      await pending,
+      record
+        ? i18next.t("common.error")
+        : `Created codex entry ${id} not found after reload`,
+    );
+    expect(list()).toHaveBeenCalledTimes(action === "reset" ? 1 : 2);
+    expect(useCodexStore.getState().entries).toEqual([]);
+    expect(native).toHaveBeenCalledOnce();
+    expect(version()).not.toHaveBeenCalled();
+  },
+);
+
+it("相乗りした履歴の owner が離脱して未適用なら不在を断定しない", async () => {
+  const first = deferred<api.CodexEntry[]>();
+  list().mockReturnValueOnce(first.promise);
+  const history = useCodexStore
+    .getState()
+    .loadEntries({ afterWrite: () => false });
+  const pending = create(true);
+  await vi.waitFor(() =>
+    expect(useCodexStore.getState().loadEntries).toHaveBeenCalledTimes(2),
+  );
+  first.resolve([row]);
+  await history;
+  failed(await pending);
+  expect(list()).toHaveBeenCalledOnce();
+  expect(native).toHaveBeenCalledOnce();
+  expect(version()).not.toHaveBeenCalled();
+});
+
+it("一覧の公開直後、writer が読む前に別の表示に変わっても不在を断定しない", async () => {
+  const first = deferred<api.CodexEntry[]>();
+  list().mockReturnValueOnce(first.promise).mockResolvedValueOnce([]);
+  const pending = create(true);
+  await vi.waitFor(() => expect(list()).toHaveBeenCalledOnce());
+  const unsubscribe = useCodexStore.subscribe((next) => {
+    if (!next.isLoading && next.entries[0] === row) {
+      unsubscribe();
+      void next.setFilterType("other");
+    }
+  });
+  first.resolve([row]);
+  failed(await pending);
+  expect(list()).toHaveBeenCalledTimes(2);
+  expect(native).toHaveBeenCalledOnce();
+  expect(version()).not.toHaveBeenCalled();
+});
+
+it.each([true, false])(
+  "後発の検索が作成行を先に表示した場合は旧投影を保つ（記録 %s）",
+  async (record) => {
+    const first = deferred<api.CodexEntry[]>();
+    list().mockReturnValueOnce(first.promise);
+    const pending = create(record);
+    await vi.waitFor(() => expect(list()).toHaveBeenCalledOnce());
+    const search = vi
+      .spyOn(searchApi, "searchCodexEntries")
+      .mockResolvedValueOnce([row]);
+    await useCodexStore.getState().search("N");
+    first.resolve([row]);
+    expect(await pending).toStrictEqual(expected(record));
+    expect(native).toHaveBeenCalledOnce();
+    expect(list()).toHaveBeenCalledOnce();
+    expect(search).toHaveBeenCalledOnce();
+    expect(version()).toHaveBeenCalledTimes(record ? 1 : 0);
+    expect(useGlobalHistoryStore.getState().past).toMatchObject([
+      { entityId: id },
+    ]);
+  },
+);
+
+it("一覧の取得中に選択だけが変わっても、採用した空の一覧は区別する", async () => {
+  const first = deferred<api.CodexEntry[]>();
+  list().mockReturnValueOnce(first.promise);
+  const pending = create(true);
+  await vi.waitFor(() => expect(list()).toHaveBeenCalledOnce());
+  useCodexStore.getState().requestSelectEntry("other");
+  first.resolve([]);
+  failed(await pending, `Created codex entry ${id} not found after reload`);
+  expect(native).toHaveBeenCalledOnce();
+  expect(version()).not.toHaveBeenCalled();
+});
+
+it.each(["project", "workspace"])(
+  "%s 切替後の一覧では元の項目の不在を断定しない",
+  async (owner) => {
+    native.mockImplementationOnce(() => {
+      if (owner === "project") publishCurrentProjectId("other");
+      else setCurrentWorkspaceIdentity({ ...workspace, openRevision: 2 });
+      return commit;
+    });
+    list().mockResolvedValueOnce([]);
+    failed(await create(true));
+    expect(native).toHaveBeenCalledOnce();
+    expect(list()).toHaveBeenCalledOnce();
+    expect(version()).not.toHaveBeenCalled();
+  },
+);
+
 it.each(["一覧拒否", "別 ID の応答"])(
   "表示行がなくても不在を断定しない：%s",
   async (reason) => {
@@ -410,7 +537,7 @@ it("同じ toolCallId の別 execution の受領を流用しない", async () =>
   expect(version()).toHaveBeenCalledTimes(2);
 });
 
-it.each(["confirmed", "stop", "later-version", "rejected"])(
+it.each(["confirmed", "stop", "later-version", "rejected", "search-pending"])(
   "loop のモデル本文・checkpoint・画面要約（%s）",
   async (outcome) => {
     let aborted = false;
@@ -428,7 +555,10 @@ it.each(["confirmed", "stop", "later-version", "rejected"])(
       })
       .mockResolvedValue({ stopReason: "end_turn", blocks: [] });
     const checkpoint = vi.fn();
-    const result = await runAgentLoop({
+    const first = deferred<api.CodexEntry[]>();
+    const later = deferred<api.CodexEntry[]>();
+    if (outcome === "search-pending") list().mockReturnValueOnce(first.promise);
+    const pending = runAgentLoop({
       messages: [],
       tools: [
         {
@@ -448,6 +578,34 @@ it.each(["confirmed", "stop", "later-version", "rejected"])(
       tokenBudgetMessage: "T",
       callLimitMessage: "C",
     });
+    let search: Promise<void> | undefined;
+    if (outcome === "search-pending") {
+      await vi.waitFor(() => expect(list()).toHaveBeenCalledOnce());
+      vi.spyOn(searchApi, "searchCodexEntries").mockReturnValueOnce(
+        later.promise,
+      );
+      search = useCodexStore.getState().search("N");
+      first.resolve([row]);
+    }
+    const result = await pending;
+    if (search) {
+      expect(useCodexStore.getState()).toMatchObject({
+        entries: [],
+        isLoading: true,
+      });
+      later.resolve([row]);
+      await search;
+      expect(useCodexStore.getState()).toMatchObject({
+        entries: [row],
+        isLoading: false,
+      });
+      expect(list()).toHaveBeenCalledOnce();
+      expect(searchApi.searchCodexEntries).toHaveBeenCalledExactlyOnceWith(
+        "N",
+        "p",
+      );
+      expect(version()).not.toHaveBeenCalled();
+    }
     expect(native).toHaveBeenCalledOnce();
     if (outcome === "stop") {
       expect(result.toolCallRecords).toEqual([]);

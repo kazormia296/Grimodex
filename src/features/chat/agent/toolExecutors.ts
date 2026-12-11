@@ -507,6 +507,17 @@ function isCurrentToolOwner(
   );
 }
 
+function isCurrentCodexCreateOwner(owner?: MutationAuthority): boolean {
+  return (
+    !!owner?.projectId.trim() &&
+    !!owner.workspacePath?.trim() &&
+    owner.workspaceOpenRevision !== null &&
+    Number.isSafeInteger(owner.workspaceOpenRevision) &&
+    owner.workspaceOpenRevision >= 0 &&
+    isCurrentToolOwner(owner, owner.projectId)
+  );
+}
+
 async function createCodexEntryTool(
   params: Record<string, unknown>,
   requestId?: string,
@@ -534,7 +545,9 @@ async function createCodexEntryTool(
       throw new Error("create_codex_entry request identity is missing");
     }
     const observation: CodexCreateObservation | undefined =
-      context?.includeSourceBasis === true ? {} : undefined;
+      context?.includeSourceBasis === true
+        ? { isCurrentOwner: () => isCurrentCodexCreateOwner(owner) }
+        : undefined;
     const entry = await agentCreateCodexEntry(
       {
         requestId,
@@ -565,16 +578,12 @@ async function createCodexEntryTool(
       const id = `codex-entry:${requestId}`;
       const write = observation.committed;
       if (
-        !owner?.projectId.trim() ||
-        !owner.workspacePath?.trim() ||
-        owner.workspaceOpenRevision === null ||
-        !Number.isSafeInteger(owner.workspaceOpenRevision) ||
-        owner.workspaceOpenRevision < 0 ||
+        !owner ||
+        !observation.isCurrentOwner() ||
         observation.reloadFailed ||
         write?.entityId !== id ||
         !Number.isSafeInteger(write.version) ||
-        write.version <= 0 ||
-        !isCurrentToolOwner(owner, owner.projectId)
+        write.version <= 0
       ) {
         throw new Error(i18next.t("common.error"));
       }
@@ -582,10 +591,7 @@ async function createCodexEntryTool(
       const version = await getCodexEntryVersion(owner.projectId, id).catch(
         () => 0,
       );
-      if (
-        version !== write.version ||
-        !isCurrentToolOwner(owner, owner.projectId)
-      ) {
+      if (version !== write.version || !observation.isCurrentOwner()) {
         throw new Error(i18next.t("common.error"));
       }
       content = { id, name, type };
