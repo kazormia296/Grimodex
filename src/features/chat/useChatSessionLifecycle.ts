@@ -1,8 +1,6 @@
 import { useEffect, useReducer } from "react";
 import { useChatStore } from "./chatStore";
 import { resolveScopeSessionKey, type ChatScope } from "./chatScope";
-import { usePhaseStore } from "@/features/codex/phaseStore";
-import { readAiPhaseModeValue } from "@/features/codex/context/aiPhaseResolution";
 import { markEnd, markStart } from "@/lib/perfLog";
 import { subscribeQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 
@@ -56,9 +54,6 @@ export function useChatSessionLifecycle({
   selectSession,
   refreshContextLayers,
 }: ChatSessionLifecycleOptions): void {
-  const phasesByEntry = usePhaseStore((s) => s.phasesByEntry);
-  const resolutionMode = usePhaseStore(readAiPhaseModeValue);
-  const sceneTimeIndex = usePhaseStore((s) => s.sceneTimeIndex);
   const [authorityResumeRevision, notifyAuthorityResumed] = useReducer(
     (revision: number) => revision + 1,
     0,
@@ -164,9 +159,6 @@ export function useChatSessionLifecycle({
     includeMapBoard,
     mapBoardId,
     allCodexEntries,
-    phasesByEntry,
-    resolutionMode,
-    sceneTimeIndex,
     refreshContextLayers,
   ]);
 }

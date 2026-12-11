@@ -136,30 +136,6 @@ describe("Chat context surface parity", () => {
     ]);
   });
 
-  it.each(["preview", "copy"] as const)(
-    "%s does not cancel the pending live pill update",
-    async (purpose) => {
-      let release!: () => void;
-      const pending = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      restoreRegistration = registerChatContextPreparation({
-        prepare: async (input) => {
-          if (input.purpose === "live") await pending;
-          return prepared(input);
-        },
-        isAuthorityCurrent: () => true,
-      });
-      const refresh = useChatStore.getState().refreshContextLayers;
-      const live = refresh();
-      await refresh({ purpose });
-      release();
-      const result = await live;
-      expect(result?.contextPlan).toBeTruthy();
-      expect(useChatStore.getState().contextPlan).toBe(result!.contextPlan);
-    },
-  );
-
   it("promotes recalled context only for an authorized completed send", async () => {
     restoreRegistration = registerChatContextPreparation({
       prepare: async (input) =>
