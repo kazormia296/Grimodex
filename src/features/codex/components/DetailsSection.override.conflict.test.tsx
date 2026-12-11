@@ -6,6 +6,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { getTableColumns, getTableName } from "drizzle-orm";
@@ -479,19 +480,17 @@ it("段階の上書き欄が blur で競合しても、保存待ちと再表示�
   );
   expect(mutate).toHaveReturnedWith(versionConflict);
 
-  const failure = await saveOutcome();
-  const pending = hasAnyPendingOrFailedAutoSave();
+  expect(await saveOutcome()).toEqual(expectedSaveFailure);
+  expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
   expect(input()).toHaveValue(local);
   view.unmount();
   await usePhaseStore.getState().loadPhasesForEntry(entry.id);
   render(<PhaseDetails />);
-  await screen.findByTestId(fieldTestId());
-  expect({ saveFailure: failure, pending, reopened: input().value }).toEqual({
-    saveFailure: expectedSaveFailure,
-    pending: true,
-    reopened: local,
+  // 欄の初回描画ではなく、退避した下書きが戻った描画を待つ。
+  await waitFor(() => {
+    expect(input()).toHaveValue(local);
+    expect(banner()).toBeInTheDocument();
   });
-  expect(banner()).toBeInTheDocument();
   expect(savedValue()).toBe(remote);
   expect(mutate).toHaveBeenCalledTimes(1);
 });
@@ -763,6 +762,7 @@ it("欄の競合を項目・場面の守りに数えず、保持は段階の帯�
   render(
     <DetailsTab
       entry={entry}
+      summaryOwner={{ projectId: entry.projectId, workspace: null }}
       draftContextModeRef={{ current: entry.contextMode }}
       summary={entry.summary ?? ""}
       onSummaryChange={vi.fn()}

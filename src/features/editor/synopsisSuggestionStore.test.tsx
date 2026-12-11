@@ -1,0 +1,150 @@
+// @vitest-environment happy-dom
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { toast, Toaster } from "sonner";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+
+const {
+  mockBlockIfPolicyOff,
+  mockIsBlocked,
+  mockUpdateSynopsis,
+  mockGenerate,
+  mockLoadScene,
+} = vi.hoisted(() => ({
+  mockBlockIfPolicyOff: vi.fn(() => false),
+  mockIsBlocked: vi.fn(() => false),
+  mockUpdateSynopsis: vi.fn().mockResolvedValue(undefined),
+  mockGenerate: vi.fn().mockResolvedValue("生成あらすじ"),
+  mockLoadScene: vi.fn().mockResolvedValue({ type: "doc" }),
+}));
+
+vi.mock("@/features/ai-policy/policyGuard", () => ({
+  blockIfPolicyOff: mockBlockIfPolicyOff,
+  isAiFeatureBlockedByPolicy: mockIsBlocked,
+}));
+vi.mock("@/features/tree/treeStore", () => ({
+  useTreeStore: {
+    getState: () => ({
+      nodes: [{ id: "s1", projectId: "owner", title: "T", nodeType: "scene" }],
+      updateSynopsis: mockUpdateSynopsis,
+    }),
+  },
+}));
+vi.mock("@/features/tree/api", () => ({ loadSceneContent: mockLoadScene }));
+vi.mock("@/features/chat/chatApi", () => ({
+  generateSynopsisFromContent: mockGenerate,
+}));
+vi.mock("@/lib/prosemirror", () => ({
+  prosemirrorToText: () => "本文テキスト",
+}));
+vi.mock("i18next", () => ({ default: { t: (k: string) => k } }));
+
+import { useSynopsisSuggestionStore } from "./synopsisSuggestionStore";
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mockBlockIfPolicyOff.mockReturnValue(false);
+  mockIsBlocked.mockReturnValue(false);
+  useSynopsisSuggestionStore.setState({ pending: null });
+  publishCurrentProjectId("owner");
+  setCurrentWorkspaceIdentity({ path: "/a", openRevision: 1 });
+});
+
+afterEach(() => {
+  publishCurrentProjectId(null);
+  setCurrentWorkspaceIdentity(null);
+});
+
+function acceptProposal() {
+  useSynopsisSuggestionStore.getState().propose("s1");
+  const { generate, pending } = useSynopsisSuggestionStore.getState();
+  if (!pending) throw new Error("提案がない");
+  return generate(pending);
+}
+
+describe("生成提案の通知", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each(["Dismiss", "Generate", "自動終了", "表示中に置き換え"])(
+    "%s: 旧通知の退場後も、同じ場面 ID の新しいボタンで一度だけ生成できる",
+    async (exit) => {
+      vi.useFakeTimers();
+      render(<Toaster />);
+      const advance = (ms: number) => {
+        act(() => {
+          vi.advanceTimersByTime(ms);
+        });
+      };
+      const { propose } = useSynopsisSuggestionStore.getState();
+      toast("別の通知", { duration: Infinity });
+      propose("s1");
+      advance(0);
+      const workspace = { path: "/b", openRevision: 2 };
+      setCurrentWorkspaceIdentity(workspace);
+      if (exit === "Dismiss" || exit === "Generate") {
+        fireEvent.click(screen.getByRole("button", { name: exit }));
+      } else if (exit === "自動終了") {
+        advance(10000);
+      }
+      propose("s1");
+      advance(48); // Sonner の表示予約と dismiss の animation frame を通す。
+      advance(200); // 旧通知の退場タイマーが DOM から削除する。
+      expect(mockLoadScene).not.toHaveBeenCalled();
+      expect(screen.getByText("別の通知")).toBeInTheDocument();
+      const generate = screen.getByRole("button", { name: "Generate" });
+      await act(async () => {
+        fireEvent.click(generate);
+        fireEvent.click(generate);
+      });
+      expect(mockGenerate).toHaveBeenCalledExactlyOnceWith(
+        "T",
+        "本文テキスト",
+        { projectId: "owner", workspace },
+      );
+      expect(mockUpdateSynopsis).toHaveBeenCalledExactlyOnceWith(
+        "s1",
+        "生成あらすじ",
+      );
+    },
+  );
+});
+
+describe("synopsisSuggestionStore — bodyWrite gate", () => {
+  it("propose: bodyWrite=off なら提案を出さない", () => {
+    mockIsBlocked.mockReturnValue(true);
+    useSynopsisSuggestionStore.getState().propose("s1");
+    expect(useSynopsisSuggestionStore.getState().pending).toBeNull();
+  });
+
+  it("propose: 許可時は場面の提案を保持する", () => {
+    mockIsBlocked.mockReturnValue(false);
+    useSynopsisSuggestionStore.getState().propose("s1");
+    expect(useSynopsisSuggestionStore.getState().pending?.sceneId).toBe("s1");
+  });
+
+  it("generate: bodyWrite=off なら生成を呼ばず即 return", async () => {
+    mockBlockIfPolicyOff.mockReturnValue(true);
+    await acceptProposal();
+    expect(mockBlockIfPolicyOff).toHaveBeenCalledWith("bodyWrite");
+    expect(mockGenerate).not.toHaveBeenCalled();
+    expect(mockUpdateSynopsis).not.toHaveBeenCalled();
+  });
+
+  it("generate: 本文の読取り前の持ち主を渡し、成功時に updateSynopsis を呼ぶ", async () => {
+    const workspace = { path: "/a", openRevision: 1 };
+    setCurrentWorkspaceIdentity(workspace);
+    mockLoadScene.mockImplementationOnce(async () => {
+      setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
+      return { type: "doc" };
+    });
+    await acceptProposal();
+    expect(mockGenerate).toHaveBeenCalledWith("T", "本文テキスト", {
+      projectId: "owner",
+      workspace,
+    });
+    expect(mockUpdateSynopsis).toHaveBeenCalledWith("s1", "生成あらすじ");
+  });
+});
