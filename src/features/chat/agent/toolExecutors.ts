@@ -27,6 +27,7 @@ import { getCurrentProjectId } from "@/features/project/projectStore";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
+  type MutationAuthority,
 } from "@/features/concurrency/mutationAuthority";
 import {
   readForeshadowListWithLabelsWire,
@@ -58,7 +59,9 @@ import { UNSUPPORTED_FORESHADOW_SECRET_ERROR } from "./toolWriteInputError";
 import {
   agentCreateCodexEntry,
   agentUpdateCodexEntry,
+  type CodexCreateObservation,
 } from "@/features/agent-writes/codex";
+import { getCodexEntryVersion } from "@/features/codex/version";
 import { agentCreateSnippet } from "@/features/agent-writes/snippet";
 import { agentMarkdownToProseMirrorJson } from "@/features/agent-writes/richTextInput";
 import {
@@ -496,6 +499,8 @@ async function createCodexEntryTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: AgentToolAuthorization,
+  context?: ChatToolRunContext,
+  owner?: MutationAuthority,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const type = String(params["type"] ?? "").trim();
   const name = String(params["name"] ?? "").trim();
@@ -516,6 +521,8 @@ async function createCodexEntryTool(
     if (!requestId) {
       throw new Error("create_codex_entry request identity is missing");
     }
+    const observation: CodexCreateObservation | undefined =
+      context?.includeSourceBasis === true ? {} : undefined;
     const entry = await agentCreateCodexEntry(
       {
         requestId,
@@ -539,14 +546,41 @@ async function createCodexEntryTool(
             mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
           }
         : undefined,
+      observation,
     );
-    const content = { id: entry.id, name: entry.name, type: entry.type };
+    let content: { id: string; name: string; type: string };
+    if (observation) {
+      const id = `codex-entry:${requestId}`;
+      const write = observation.committed;
+      const unconfirmed = `Created codex entry ${id} not found after reload`;
+      if (
+        !owner ||
+        observation.reloadFailed ||
+        write?.entityId !== id ||
+        !Number.isSafeInteger(write.version) ||
+        write.version <= 0 ||
+        !isCurrentMutationAuthority(owner)
+      ) {
+        throw new Error(unconfirmed);
+      }
+      // Read outside the writer's body fence. Neither missing (0) nor rejection confirms a commit.
+      const version = await getCodexEntryVersion(owner.projectId, id).catch(
+        () => 0,
+      );
+      if (version !== write.version || !isCurrentMutationAuthority(owner)) {
+        throw new Error(unconfirmed);
+      }
+      content = { id, name, type };
+    } else {
+      content = { id: entry.id, name: entry.name, type: entry.type };
+    }
     const json = JSON.stringify(content);
     return {
       name: "create_codex_entry",
       content,
-      summary: `Created codex entry '${entry.name}' (${entry.type})`,
+      summary: `Created codex entry '${content.name}' (${content.type})`,
       tokensUsed: countTokens(json),
+      ...(observation ? { exposure: [] } : {}),
     };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -644,6 +678,7 @@ type Executor = (
   requestId?: string,
   authorization?: AgentToolAuthorization,
   context?: ChatToolRunContext,
+  owner?: MutationAuthority,
 ) => Promise<Omit<ToolResult, "toolCallId">>;
 
 // ---------------------------------------------------------------------------
@@ -1373,6 +1408,7 @@ export async function executeTool(
       requestId,
       boundAuthorization,
       context,
+      mutationAuthority ?? undefined,
     );
     return { toolCallId, ...result };
   } catch (e) {

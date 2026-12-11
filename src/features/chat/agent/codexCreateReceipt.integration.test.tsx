@@ -1,0 +1,430 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { useCodexStore } from "@/features/codex/codexStore";
+import * as api from "@/features/codex/api";
+import * as typeApi from "@/features/codex/typeApi";
+import * as versions from "@/features/codex/version";
+import * as fences from "@/features/timelapse/documentCoverage";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { countTokens } from "../contextBuilder";
+import { runAgentLoop, type AgentLoopOptions } from "./agentLoop";
+import { executeTool } from "./toolExecutors";
+
+const { native, index, ime, notify } = vi.hoisted(() => ({
+  native: vi.fn(),
+  index: vi.fn(),
+  ime: vi.fn(),
+  notify: vi.fn(),
+}));
+vi.mock("../contextBuilder", async (original) => ({
+  ...(await original<typeof import("../contextBuilder")>()),
+  ensureTokenizer: async () => {},
+}));
+vi.mock("@/lib/tauri", async (original) => ({
+  ...(await original<typeof import("@/lib/tauri")>()),
+  invoke: (command: string, args: unknown) => {
+    if (command === "agent_codex_create") return native(args);
+    throw new Error(command);
+  },
+}));
+vi.mock("@/features/ai-policy/policyGuard", async (original) => ({
+  ...(await original<typeof import("@/features/ai-policy/policyGuard")>()),
+  blockIfPolicyOff: () => false,
+}));
+vi.mock("@/features/semantic-search/scheduler", () => ({
+  scheduleCodexIndex: index,
+}));
+vi.mock("@/features/ime/scheduler", () => ({ scheduleImeExportRefresh: ime }));
+vi.mock("@/features/concurrency/documentWriteNotification", () => ({
+  notifySameRendererDocumentWrite: notify,
+}));
+
+const tool = "create_codex_entry";
+const id =
+  "codex-entry:agent-tool:908e5994c090644a05a5d49ff8054ef8fe5cec1531f3f4f84582aa72044dd437";
+const params = { name: " N ", type: " T ", content: "x" };
+const grant = {
+  capability: "cap",
+  chatMessageId: "msg",
+  executionId: "exec",
+  mainOwnedProvenanceId: "origin",
+};
+const workspace = { path: "/work", openRevision: 1 };
+const row = {
+  projectId: "p",
+  id,
+  name: "DB-N",
+  type: "DB-T",
+  contextMode: "hidden",
+  version: 91,
+} as api.CodexEntry;
+const commit = { entityId: id, version: 2, undoJournalId: "undo" };
+const list = () => vi.mocked(api.listCodexEntries);
+const version = () => vi.mocked(versions.getCodexEntryVersion);
+const create = (includeSourceBasis?: boolean) =>
+  executeTool(
+    tool,
+    "call",
+    params,
+    grant,
+    includeSourceBasis === undefined ? undefined : { includeSourceBasis },
+  );
+const loadEntries = useCodexStore.getState().loadEntries;
+
+function expected(record: boolean) {
+  const content = {
+    id,
+    name: record ? "N" : row.name,
+    type: record ? "T" : row.type,
+  };
+  return {
+    toolCallId: "call",
+    name: tool,
+    content,
+    summary: `Created codex entry '${content.name}' (${content.type})`,
+    tokensUsed: countTokens(JSON.stringify(content)),
+    ...(record ? { exposure: [] } : {}),
+  };
+}
+function failed(result: Awaited<ReturnType<typeof create>>) {
+  expect(result).toStrictEqual({
+    toolCallId: "call",
+    name: tool,
+    content: null,
+    tokensUsed: 0,
+    summary: expect.any(String),
+    error: expect.any(String),
+  });
+  expect(JSON.stringify(result)).not.toMatch(/DB-|read-detail/);
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((yes) => {
+    resolve = yes;
+  });
+  return { promise, resolve };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  publishCurrentProjectId("p");
+  setCurrentWorkspaceIdentity(workspace);
+  useGlobalHistoryStore.getState().clear();
+  useCodexStore.getState().resetForProject();
+  useCodexStore.setState({ loadEntries: vi.fn(loadEntries) });
+  native.mockResolvedValue(commit);
+  vi.spyOn(api, "listCodexEntries").mockResolvedValue([row]);
+  vi.spyOn(api, "listCodexMatchTargets").mockResolvedValue([
+    { id, type: "DB-T", name: "DB-N", aliases: null, excludedAliases: null },
+  ]);
+  vi.spyOn(typeApi, "listCodexTypes").mockResolvedValue([]);
+  vi.spyOn(typeApi, "ensureBuiltinTypes").mockResolvedValue(undefined);
+  vi.spyOn(versions, "getCodexEntryVersion").mockResolvedValue(2);
+});
+afterEach(() => {
+  useCodexStore.setState({ loadEntries });
+  vi.restoreAllMocks();
+});
+
+it.each([true, false, undefined])(
+  "記録 %s：返す値とキー、個別読取りの回数",
+  async (record) => {
+    const result = await create(record);
+    expect(result).toStrictEqual(expected(record === true));
+    expect(native).toHaveBeenCalledExactlyOnceWith({
+      payload: expect.objectContaining({ entryId: id, projectId: "p" }),
+    });
+    expect(version()).toHaveBeenCalledTimes(record ? 1 : 0);
+    if (record) expect(version()).toHaveBeenCalledWith("p", id);
+  },
+);
+
+it.each([true, false])(
+  "先行パネルへの相乗りと最終表示を保つ（記録 %s）",
+  async (record) => {
+    const first = deferred<api.CodexEntry[]>();
+    list().mockReturnValueOnce(first.promise);
+    version().mockRejectedValueOnce(new Error("read-detail"));
+    useCodexStore.setState({
+      filterType: "DB-T",
+      searchQuery: "query",
+      selectedEntry: row,
+    });
+    const panelReady = vi.fn();
+    const panel = useCodexStore
+      .getState()
+      .ensureEntriesLoaded()
+      .then(panelReady);
+    const acquire = fences.acquireTimelapseReplacementFence;
+    const acquired = vi
+      .spyOn(fences, "acquireTimelapseReplacementFence")
+      .mockImplementation((options) => {
+        const fence = acquire(options);
+        return { commit: vi.fn(fence.commit), release: vi.fn(fence.release) };
+      });
+    const pending = create(record);
+    await vi.waitFor(() =>
+      expect(useCodexStore.getState().loadEntries).toHaveBeenCalledTimes(2),
+    );
+    first.resolve([row]);
+    await panel;
+    const result = await pending;
+    expect(acquired).toHaveBeenCalledOnce();
+    const { commit: fenceCommit, release } = acquired.mock.results[0]!.value!;
+    if (record) {
+      failed(result);
+      expect(version()).toHaveBeenCalledExactlyOnceWith("p", id);
+      expect(release).toHaveBeenCalledBefore(version());
+    } else {
+      expect(result).toStrictEqual(expected(false));
+      expect(version()).not.toHaveBeenCalled();
+    }
+    expect(fenceCommit).toHaveBeenCalledOnce();
+    expect(release).toHaveBeenCalledOnce();
+    expect(fenceCommit).toHaveBeenCalledBefore(release);
+    expect(native).toHaveBeenCalledOnce();
+    expect(list()).toHaveBeenCalledExactlyOnceWith("p", "DB-T");
+    expect(typeApi.listCodexTypes).toHaveBeenCalledTimes(1);
+    expect(api.listCodexMatchTargets).toHaveBeenCalledTimes(1);
+    expect(useCodexStore.getState()).toMatchObject({
+      entries: [row],
+      types: [],
+      completionTargets: [{ id }],
+      isLoading: false,
+      selectedEntry: row,
+      searchQuery: "query",
+      filterType: "DB-T",
+    });
+    expect(useGlobalHistoryStore.getState().past).toMatchObject([
+      { entityId: id, operationId: "undo" },
+    ]);
+    expect(index).toHaveBeenCalledExactlyOnceWith(id);
+    expect(panelReady).toHaveBeenCalledBefore(index);
+    expect(ime).toHaveBeenCalledExactlyOnceWith("p");
+    expect(notify).not.toHaveBeenCalled();
+  },
+);
+
+it.each([false, true])(
+  "古い同 ID 行が残る一覧エラーでは既存の Undo と投影を保つ（記録 %s）",
+  async (record) => {
+    useCodexStore.setState({ entries: [row] });
+    list().mockRejectedValueOnce(new Error("read-detail"));
+    const result = await create(record);
+    if (record) failed(result);
+    else expect(result).toStrictEqual(expected(false));
+    expect(useCodexStore.getState().entries).toEqual([row]);
+    expect(useGlobalHistoryStore.getState().past).toMatchObject([
+      { entityId: id },
+    ]);
+    expect(index).toHaveBeenCalledOnce();
+    expect(ime).toHaveBeenCalledOnce();
+    expect(native).toHaveBeenCalledOnce();
+    expect(version()).not.toHaveBeenCalled();
+  },
+);
+
+it("先行一覧に作成行がなければ投影失敗を救済しない", async () => {
+  const first = deferred<api.CodexEntry[]>();
+  list().mockReturnValueOnce(first.promise);
+  const panel = useCodexStore.getState().ensureEntriesLoaded();
+  const pending = create(true);
+  await vi.waitFor(() =>
+    expect(useCodexStore.getState().loadEntries).toHaveBeenCalledTimes(2),
+  );
+  first.resolve([]);
+  await panel;
+  failed(await pending);
+  expect(native).toHaveBeenCalledOnce();
+  expect(list()).toHaveBeenCalledOnce();
+  expect(version()).not.toHaveBeenCalled();
+  expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+});
+
+it.each([0, 1, 3])("欠落または別の確定版 %s", async (v) => {
+  version().mockResolvedValueOnce(v);
+  failed(await create(true));
+  expect(version()).toHaveBeenCalledExactlyOnceWith("p", id);
+  expect(native).toHaveBeenCalledOnce();
+});
+it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+  "不正な Native 版 %s",
+  async (v) => {
+    native.mockResolvedValueOnce({ ...commit, version: v });
+    version().mockResolvedValueOnce(v);
+    failed(await create(true));
+    expect(version()).not.toHaveBeenCalled();
+    expect(native).toHaveBeenCalledOnce();
+  },
+);
+it("投影できても別 ID の Native 応答は採用しない", async () => {
+  native.mockResolvedValueOnce({ ...commit, entityId: "other" });
+  list().mockResolvedValueOnce([{ ...row, id: "other" }]);
+  failed(await create(true));
+  expect(version()).not.toHaveBeenCalled();
+  expect(native).toHaveBeenCalledOnce();
+});
+it.each([
+  ["before", "project"],
+  ["after", "project"],
+  ["before", "workspace"],
+  ["after", "workspace"],
+])("版照合 %s の owner 変更（%s）", async (when, changed) => {
+  const switchOwner = () =>
+    changed === "project"
+      ? publishCurrentProjectId("other")
+      : setCurrentWorkspaceIdentity({ ...workspace, openRevision: 2 });
+  if (when === "before") {
+    list().mockImplementationOnce(async () => {
+      switchOwner();
+      return [row];
+    });
+  } else {
+    version().mockImplementationOnce(async () => {
+      switchOwner();
+      return 2;
+    });
+  }
+  failed(await create(true));
+  expect(native).toHaveBeenCalledOnce();
+  expect(version()).toHaveBeenCalledTimes(when === "before" ? 0 : 1);
+});
+
+it("同じ toolCallId の別 execution の受領を流用しない", async () => {
+  const reading = deferred<number>();
+  version().mockReturnValueOnce(reading.promise);
+  const first = create(true);
+  await vi.waitFor(() => expect(version()).toHaveBeenCalledOnce());
+  native.mockImplementationOnce(({ payload: { entryId } }) => {
+    list().mockResolvedValueOnce([{ ...row, id: entryId }]);
+    return { ...commit, entityId: entryId, version: 3 };
+  });
+  version().mockResolvedValueOnce(3);
+  const second = await executeTool(
+    tool,
+    "call",
+    params,
+    { ...grant, executionId: "other" },
+    { includeSourceBasis: true },
+  );
+  expect(second).toMatchObject({
+    content: { name: "N", type: "T" },
+    exposure: [],
+  });
+  expect(second.content).not.toHaveProperty("id", id);
+  reading.resolve(3); // 後発の版は先発の書込みの証拠にならない。
+  failed(await first);
+  expect(native).toHaveBeenCalledTimes(2);
+  expect(version()).toHaveBeenCalledTimes(2);
+});
+
+it.each([false, true])(
+  "loop のモデル本文・checkpoint・画面要約（確定後 Stop %s）",
+  async (stop) => {
+    let aborted = false;
+    version().mockImplementationOnce(async () => {
+      aborted = stop;
+      return 2;
+    });
+    const send = vi
+      .fn<AgentLoopOptions["sendToLLM"]>()
+      .mockResolvedValueOnce({
+        stopReason: "tool_use",
+        blocks: [{ type: "tool_use", id: "call", name: tool, input: params }],
+        agentAuthorityCapabilities: { call: grant },
+      })
+      .mockResolvedValue({ stopReason: "end_turn", blocks: [] });
+    const checkpoint = vi.fn();
+    const result = await runAgentLoop({
+      messages: [],
+      tools: [
+        {
+          name: tool,
+          description: "T",
+          inputSchema: { type: "object", properties: {}, required: [] },
+        },
+      ],
+      executeTool: (name, call, input, auth) =>
+        executeTool(name, call, input, auth, { includeSourceBasis: true }),
+      sendToLLM: send,
+      shouldAbort: () => aborted,
+      onCheckpoint: checkpoint,
+      tokenBudget: 4000,
+      onTextChunk: vi.fn(),
+      onProgress: vi.fn(),
+      tokenBudgetMessage: "T",
+      callLimitMessage: "C",
+    });
+    expect(native).toHaveBeenCalledOnce();
+    if (stop) {
+      expect(result.toolCallRecords).toEqual([]);
+      expect(result.stoppedReason).toBe("aborted");
+      expect(send).toHaveBeenCalledOnce();
+      expect(checkpoint).not.toHaveBeenCalled();
+    } else {
+      const { content, summary, tokensUsed } = expected(true);
+      const body = JSON.stringify(content);
+      expect(send.mock.calls[1]![0].at(-1)).toStrictEqual({
+        role: "tool_result",
+        toolUseId: "call",
+        content: body,
+        isError: false,
+      });
+      expect(checkpoint.mock.calls[0]).toStrictEqual([
+        {
+          kind: "tool_result",
+          toolUseId: "call",
+          content: body,
+          isError: false,
+          exposure: [],
+          summary,
+          tokensUsed,
+        },
+      ]);
+      expect(result.toolCallRecords).toStrictEqual([
+        { name: tool, params, resultSummary: summary, tokensUsed },
+      ]);
+    }
+  },
+);
+
+// 詳細エディタを開かずに、実パネルのタブ・戻るのハンドラを駆動する。
+vi.mock("@/features/codex/components/CodexDetailContent", () => ({
+  CodexDetailContent: ({
+    activeTab,
+    onTabChange,
+    onBack,
+  }: {
+    activeTab: string;
+    onTabChange(tab: string): void;
+    onBack(): void;
+  }) => (
+    <>
+      <button onClick={() => onTabChange("notes")}>{activeTab}</button>
+      <button onClick={onBack}>Back</button>
+    </>
+  ),
+}));
+it("照合中にタブ移動、狭幅の戻る、パネルを閉じても元の呼出しだけに返す", async () => {
+  const { CodexManagementPanel } =
+    await import("@/features/codex/CodexManagementPanel");
+  const panel = render(<CodexManagementPanel initialStackMode />);
+  fireEvent.click(await screen.findByTestId(`codex-entry-${id}`));
+  const reading = deferred<number>();
+  version().mockReturnValueOnce(reading.promise);
+  const pending = create(true);
+  await vi.waitFor(() => expect(version()).toHaveBeenCalledOnce());
+  fireEvent.click(screen.getByText("details"));
+  expect(screen.getByText("notes")).toBeDefined();
+  fireEvent.click(screen.getByText("Back"));
+  expect(useCodexStore.getState().selectedEntry).toBeNull();
+  panel.unmount();
+  reading.resolve(2);
+  expect(await pending).toStrictEqual(expected(true));
+  expect(native).toHaveBeenCalledOnce();
+  expect(list()).toHaveBeenCalledTimes(2); // mount と書込みの投影
+  expect(useCodexStore.getState().selectedEntry).toBeNull();
+});

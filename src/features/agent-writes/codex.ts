@@ -88,6 +88,12 @@ interface AgentWriteResult {
   maintenanceTransactionId: string;
 }
 
+/** Evidence for one recorded legacy invocation, never shared with other writers. */
+export interface CodexCreateObservation {
+  committed?: Pick<AgentWriteResult, "entityId" | "version">;
+  reloadFailed?: true;
+}
+
 function agentCodexWriteContext(
   surface: string | undefined,
   requestId?: string,
@@ -200,6 +206,7 @@ export async function projectCodexWrite(
   journalId: string,
   refreshIme: boolean,
   isCurrent?: () => boolean,
+  observation?: CodexCreateObservation,
 ): Promise<CodexEntry | undefined> {
   if (isCurrent && !isCurrent()) return;
   const updated = tool === "update_codex_entry";
@@ -227,11 +234,21 @@ export async function projectCodexWrite(
   };
   // The verified Native journal remains undoable even if this view cannot refresh.
   if (isCurrent) registerUndo();
-  await useCodexStore
+  const reload = useCodexStore
     .getState()
     .loadEntries(
-      isCurrent ? { afterWrite: isCurrent, propagateError: true } : undefined,
+      isCurrent
+        ? { afterWrite: isCurrent, propagateError: true }
+        : observation
+          ? { propagateError: true }
+          : undefined,
     );
+  // Mirror the legacy store's catch before awaiting, so projection cannot overtake a panel sharing the read.
+  await (observation && !isCurrent
+    ? reload.catch(() => {
+        observation.reloadFailed = true;
+      })
+    : reload);
   if (isCurrent && !isCurrent()) return;
 
   if (updated) {
@@ -254,6 +271,7 @@ export async function agentCreateCodexEntry(
   input: AgentCodexCreateInput,
   chatMessageId?: string | null,
   writeOpts?: TrackedWriteOpts,
+  observation?: CodexCreateObservation,
 ): Promise<CodexEntry> {
   if (!writeOpts?.skipPolicyGate && blockIfPolicyOff("knowledgeWrite")) {
     throw new AiPolicyWriteBlockedError("knowledgeWrite");
@@ -320,12 +338,20 @@ export async function agentCreateCodexEntry(
       },
     });
 
+    if (observation) {
+      observation.committed = {
+        entityId: result.entityId,
+        version: result.version,
+      };
+    }
     const entry = await projectCodexWrite(
       "create_codex_entry",
       projectId,
       result.entityId,
       result.undoJournalId,
       true,
+      undefined,
+      observation,
     );
     if (!entry) {
       throw new Error(
