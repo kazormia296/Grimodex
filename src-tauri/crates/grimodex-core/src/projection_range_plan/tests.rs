@@ -154,10 +154,6 @@ fn unknown_binding_or_incompatible_attributes_do_not_clear_a_competing_row() {
             ..unknown
         },
         Row {
-            field: Some(" "),
-            ..row(1, 2)
-        },
-        Row {
             version: Some(Version::Id("")),
             ..row(1, 2)
         },
@@ -176,6 +172,131 @@ fn unknown_binding_or_incompatible_attributes_do_not_clear_a_competing_row() {
                 (row(3, 4), UnconfirmedBasis),
                 (row(2, 2), Empty),
                 (row(5, 6), InvalidRange),
+            ],
+        );
+    }
+}
+
+#[test]
+fn basis_decision_table_limits_the_effect_on_target_rows() {
+    use Outcome::UnconfirmedBasis as Held;
+    // (行自身, 交差する対象, 隣接・離隔した対象)。各軸の順は同じ・違う・不明。
+    let target = (Overlap, Overlap, New);
+    let other = (Held, New, New);
+    let local = (Held, Held, New);
+    let global = (Held, Held, Held);
+    // 欄ごとに一段、版ごとに一列、各配列の中は座標方式。
+    let table = [
+        [[target, global, global], [other; 3], [global; 3]],
+        [[other; 3]; 3],
+        [[local, global, global], [other; 3], [global; 3]],
+    ];
+    let doc = Document {
+        content_digest: Some("d1"),
+        runs: &[("abcdefg", Writable)],
+        ..DOC
+    };
+    for (field_idx, field) in [
+        (0, Some(doc.field)),
+        (1, Some("other")),
+        (2, None),
+        (2, Some(" ")),
+    ] {
+        for (version_idx, version) in [
+            (0, Some(Version::Id("v1"))),
+            (0, Some(Version::Digest("d1"))),
+            (1, Some(Version::Id("d1"))),
+            (1, Some(Version::Digest("v1"))),
+            (2, None),
+        ] {
+            for (coord_idx, coordinates) in [Some(doc.coordinates), Some("other"), None]
+                .into_iter()
+                .enumerate()
+            {
+                let (own, crossing, apart) = table[field_idx][version_idx][coord_idx];
+                let candidate = Row {
+                    field,
+                    version,
+                    coordinates,
+                    ..row(2, 4)
+                };
+                for (from, to) in [(2, 4), (4, 2), (3, 3)] {
+                    let empty = from == to;
+                    let self_result = if own == Overlap && empty {
+                        Empty
+                    } else if own == Overlap && from > to {
+                        InvalidRange
+                    } else {
+                        own
+                    };
+                    expect_plan(
+                        Some(&doc),
+                        &[
+                            (
+                                Row {
+                                    from,
+                                    to,
+                                    ..candidate
+                                },
+                                self_result,
+                            ),
+                            (row(0, 2), if empty { New } else { apart }),
+                            (row(2, 4), if empty { New } else { crossing }),
+                            (row(4, 5), if empty { New } else { apart }),
+                            (row(6, 7), if empty { New } else { apart }),
+                            (row(3, 3), Empty),
+                        ],
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multiple_unknown_fields_hold_only_intersecting_targets() {
+    let doc = Document {
+        runs: &[("abcdefgh", Writable)],
+        ..DOC
+    };
+    let unknown = |from, to| {
+        (
+            Row {
+                field: None,
+                ..row(from, to)
+            },
+            UnconfirmedBasis,
+        )
+    };
+    expect_plan(
+        Some(&doc),
+        &[
+            unknown(6, 5),
+            unknown(1, 3),
+            unknown(2, 3),
+            (row(0, 2), UnconfirmedBasis),
+            (row(2, 3), UnconfirmedBasis),
+            (row(3, 5), New),
+            (row(5, 7), UnconfirmedBasis),
+            (row(7, 8), New),
+        ],
+    );
+}
+
+#[test]
+fn confirmed_overlap_takes_priority_over_local_or_global_uncertainty() {
+    for version in [Some(Version::Id("v1")), None] {
+        let unknown = Row {
+            field: None,
+            version,
+            ..row(0, 1)
+        };
+        expect_plan(
+            Some(&DOC),
+            &[
+                (row(0, 1), Overlap),
+                (unknown, UnconfirmedBasis),
+                (row(0, 1), Overlap),
             ],
         );
     }
@@ -272,6 +393,20 @@ fn unlinked_id_and_digest_do_not_prove_a_match_or_a_different_version() {
             expect_plan(
                 Some(doc),
                 &[(target, UnconfirmedBasis), (unlinked, UnconfirmedBasis)],
+            );
+            expect_plan(
+                Some(doc),
+                &[
+                    (target, UnconfirmedBasis),
+                    (
+                        Row {
+                            from: 2,
+                            to: 3,
+                            ..unlinked
+                        },
+                        UnconfirmedBasis,
+                    ),
+                ],
             );
             expect_plan(Some(doc), &[(unlinked, UnconfirmedBasis)]);
             expect_plan(Some(doc), &[(target, New)]);

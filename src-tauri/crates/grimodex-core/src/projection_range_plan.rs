@@ -57,7 +57,8 @@ pub(crate) enum Outcome {
 enum Binding {
     Target,
     OtherValue,
-    Unconfirmed,
+    UnknownField,
+    Unmapped,
 }
 
 fn compare(left: Option<&str>, right: Option<&str>) -> Option<bool> {
@@ -77,7 +78,8 @@ impl Row<'_> {
         match (field, version, coordinates) {
             (Some(false), _, _) | (_, Some(false), _) => Binding::OtherValue,
             (Some(true), Some(true), Some(true)) => Binding::Target,
-            _ => Binding::Unconfirmed,
+            (None, Some(true), Some(true)) => Binding::UnknownField,
+            _ => Binding::Unmapped,
         }
     }
 }
@@ -121,25 +123,33 @@ fn boundaries(doc: &Document<'_>, rows: &[(&Row<'_>, Binding)]) -> BTreeMap<i64,
 
 fn conflicts(rows: &[(&Row<'_>, Binding)]) -> Vec<Option<Outcome>> {
     let mut ranges = Vec::new();
+    let mut unknown_fields = Vec::new();
     let mut unmapped = false;
     for (i, (r, binding)) in rows.iter().enumerate() {
         if r.from == r.to {
             continue;
         }
+        // 逆順でも競合検出だけには両端の間を使う。
+        let (start, end) = (r.from.min(r.to), r.from.max(r.to));
         match binding {
-            // 不正行も同じ座標なら競合し得る。逆順は競合検出だけに両端の間を使う。
-            Binding::Target => ranges.push((r.from.min(r.to), r.from.max(r.to), i)),
+            Binding::Target => ranges.push((start, end, i)),
             Binding::OtherValue => (),
-            // 座標間の対応表はない。対象値の行かもしれなければ、端点で競合を否定しない。
-            Binding::Unconfirmed => unmapped = true,
+            Binding::UnknownField => unknown_fields.push((start, end)),
+            Binding::Unmapped => unmapped = true,
         }
     }
     ranges.sort_unstable();
+    unknown_fields.sort_unstable();
+    let mut unknown_fields = unknown_fields.into_iter().peekable();
     let mut conflicts = vec![unmapped.then_some(Outcome::UnconfirmedBasis); rows.len()];
     let mut furthest = i64::MIN;
     for (n, &(start, end, i)) in ranges.iter().enumerate() {
+        // 両列とも開始順。対象の開始以前に終わった不明欄は以後も交差しない。
+        while unknown_fields.next_if(|&(_, to)| to <= start).is_some() {}
         if start < furthest || ranges.get(n + 1).is_some_and(|next| next.0 < end) {
             conflicts[i] = Some(Outcome::Overlap);
+        } else if unknown_fields.peek().is_some_and(|&(from, _)| from < end) {
+            conflicts[i] = Some(Outcome::UnconfirmedBasis);
         }
         furthest = furthest.max(end);
     }
