@@ -492,6 +492,34 @@ function optionalMarkdownBody(value: unknown): string | undefined {
   return agentMarkdownToProseMirrorJson(value);
 }
 
+function codexToolProjection(
+  authorization: AgentToolAuthorization | undefined,
+  record: boolean | undefined,
+) {
+  let appliedId: string | undefined;
+  return {
+    writeOpts: authorization && {
+      agentAuthorityCapability: authorization.capability,
+      chatMessageId: authorization.chatMessageId,
+      toolCallId: authorization.toolCallId,
+      executionId: authorization.executionId,
+      mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
+      ...(record && {
+        onEntryApplied: (id: string) => {
+          appliedId = id;
+        },
+      }),
+    },
+    verify(id: string, operation: "Created" | "Updated") {
+      if (record && appliedId !== id) {
+        throw new Error(
+          `${operation} codex entry ${id} not found after reload`,
+        );
+      }
+    },
+  };
+}
+
 async function createCodexEntryTool(
   params: Record<string, unknown>,
   requestId?: string,
@@ -517,6 +545,8 @@ async function createCodexEntryTool(
     if (!requestId) {
       throw new Error("create_codex_entry request identity is missing");
     }
+    const record = context?.includeSourceBasis;
+    const projection = codexToolProjection(authorization, record);
     const entry = await agentCreateCodexEntry(
       {
         requestId,
@@ -531,17 +561,9 @@ async function createCodexEntryTool(
         parentId: params["parentId"] ? String(params["parentId"]) : undefined,
       },
       authorization?.chatMessageId,
-      authorization
-        ? {
-            agentAuthorityCapability: authorization.capability,
-            chatMessageId: authorization.chatMessageId,
-            toolCallId: authorization.toolCallId,
-            executionId: authorization.executionId,
-            mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
-          }
-        : undefined,
+      projection.writeOpts,
     );
-    const record = context?.includeSourceBasis;
+    projection.verify(entry.id, "Created");
     const content = record
       ? { id: entry.id, name, type }
       : { id: entry.id, name: entry.name, type: entry.type };
@@ -588,6 +610,8 @@ async function updateCodexEntryTool(
       "update_codex_entry",
       params,
     );
+    const record = context?.includeSourceBasis;
+    const projection = codexToolProjection(authorization, record);
     const entry = await agentUpdateCodexEntry(
       {
         requestId,
@@ -606,19 +630,9 @@ async function updateCodexEntryTool(
         aliases: normalized["aliases"] as string | undefined,
       },
       authorization?.chatMessageId,
-      {
-        writeOpts: authorization
-          ? {
-              agentAuthorityCapability: authorization.capability,
-              chatMessageId: authorization.chatMessageId,
-              toolCallId: authorization.toolCallId,
-              executionId: authorization.executionId,
-              mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
-            }
-          : undefined,
-      },
+      { writeOpts: projection.writeOpts },
     );
-    const record = context?.includeSourceBasis;
+    projection.verify(entry.id, "Updated");
     const content = record
       ? { id: entry.id }
       : { id: entry.id, name: entry.name, type: entry.type };

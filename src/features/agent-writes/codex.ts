@@ -44,6 +44,8 @@ export interface AgentCodexCreateInput {
 }
 
 export interface TrackedWriteOpts {
+  /** Notify only when the committed target was in this write's applied reload. */
+  onEntryApplied?: (entityId: string) => void;
   /** undo_journal/change-event に記録する書き込み面。 */
   surface?: string;
   /** AI policy gate を UI の手動編集経路では省略する。 */
@@ -200,6 +202,7 @@ export async function projectCodexWrite(
   journalId: string,
   refreshIme: boolean,
   isCurrent?: () => boolean,
+  onEntryApplied?: TrackedWriteOpts["onEntryApplied"],
 ): Promise<CodexEntry | undefined> {
   if (isCurrent && !isCurrent()) return;
   const updated = tool === "update_codex_entry";
@@ -227,11 +230,19 @@ export async function projectCodexWrite(
   };
   // The verified Native journal remains undoable even if this view cannot refresh.
   if (isCurrent) registerUndo();
-  await useCodexStore
-    .getState()
-    .loadEntries(
-      isCurrent ? { afterWrite: isCurrent, propagateError: true } : undefined,
-    );
+  await useCodexStore.getState().loadEntries({
+    afterWrite: isCurrent,
+    propagateError: !!isCurrent,
+    onApplied:
+      onEntryApplied &&
+      ((entries) => {
+        if (
+          entries.some((e) => e.id === entityId && e.projectId === projectId)
+        ) {
+          onEntryApplied(entityId);
+        }
+      }),
+  });
   if (isCurrent && !isCurrent()) return;
 
   if (updated) {
@@ -326,6 +337,8 @@ export async function agentCreateCodexEntry(
       result.entityId,
       result.undoJournalId,
       true,
+      undefined,
+      writeOpts?.onEntryApplied,
     );
     if (!entry) {
       throw new Error(
@@ -473,6 +486,8 @@ export async function agentUpdateCodexEntry(
       result.entityId,
       result.undoJournalId,
       input.name !== undefined || input.aliases !== undefined,
+      undefined,
+      options?.writeOpts?.onEntryApplied,
     );
     if (!entry) {
       throw new Error(

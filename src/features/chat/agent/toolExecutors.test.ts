@@ -898,7 +898,14 @@ describe("legacy Codex 書き込みの受領通知", () => {
             name === "create_codex_entry"
               ? mockAgentCreateCodexEntry
               : mockAgentUpdateCodexEntry;
-          writer.mockReset().mockResolvedValue(stored);
+          writer
+            .mockReset()
+            .mockImplementation(async (_input, _message, options) => {
+              const writeOpts =
+                name === "create_codex_entry" ? options : options.writeOpts;
+              writeOpts?.onEntryApplied?.(stored.id);
+              return stored;
+            });
           const toolCallId = "call-1";
           const context =
             record === undefined ? undefined : { includeSourceBasis: record };

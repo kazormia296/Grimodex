@@ -206,6 +206,8 @@ interface CodexState {
   loadEntries: (options?: {
     propagateError?: boolean;
     afterWrite?: () => boolean;
+    /** Observe only rows applied by this read, never a pre-write in-flight load. */
+    onApplied?: (entries: readonly CodexEntry[]) => void;
   }) => Promise<void>;
   /** mount 用の dedup 付きロード。同一キー (projectId|filterType) のロードが
    *  進行中ならそれに相乗りする。settle 後は毎回ロードする (remount での
@@ -391,7 +393,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const afterWrite = options?.afterWrite;
     const query = afterWrite && entriesUseSearch ? get().searchQuery : "";
     // A read already in flight can predate the committed write.
-    const inFlight = !afterWrite && entriesLoadTracker.peek(key);
+    const inFlight =
+      !afterWrite && !options?.onApplied && entriesLoadTracker.peek(key);
     if (inFlight) {
       return options?.propagateError
         ? inFlight
@@ -415,6 +418,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           return;
         }
         set({ entries, types, completionTargets, isLoading: false });
+        options?.onApplied?.(entries);
       } catch (e) {
         if (generation === entriesLoadGeneration) {
           set({ isLoading: false });
