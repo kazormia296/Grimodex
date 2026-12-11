@@ -29,6 +29,7 @@ struct Frame<'a> {
     tag: &'a str,
     marks: u8,
     content_start: usize,
+    first_letter: usize,
 }
 
 impl Frame<'_> {
@@ -87,7 +88,10 @@ fn only(attrs: &Attrs<'_>, keys: &[&str]) -> bool {
 }
 
 // TipTap の既定の fromString は符号付き十進数と真偽値を文字列のまま残さない。
-fn stays_string(value: &str) -> bool {
+pub(super) fn stays_string(value: &str) -> bool {
+    if value.chars().any(|c| c.is_control() || noncharacter(c)) {
+        return false;
+    }
     let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
     let (whole, fraction) = unsigned.split_once('.').unwrap_or(("", unsigned));
     let decimal = !fraction.is_empty()
@@ -207,6 +211,21 @@ struct Map {
     letters: Vec<Letter>,
     legacy: usize,
     pm: usize,
+    ends_in_paragraph: bool,
+    rewritten_on_load: bool,
+}
+
+// StarterKit の自動リンクを Rust に再実装せず、段落に URL の綴りがあり得れば保留する。
+// 本文は復号済み。装飾の境界は単語を切らず、空白・atom は切る。
+fn may_autolink(letters: &[Letter]) -> bool {
+    letters.windows(3).any(|w| {
+        matches!(w[1].text, '.' | ':')
+            && w[1].region != Region::Excluded
+            && w[0].text != ' '
+            && w[2].text != ' '
+            && w[0].pm.end == w[1].pm.start
+            && w[1].pm.end == w[2].pm.start
+    })
 }
 
 impl Map {
@@ -250,9 +269,18 @@ impl Map {
         if depth > MAX_DEPTH || block != parent.expects_blocks() || parent.tag == "code" {
             return None;
         }
+        if stack.is_empty() {
+            // trailingNode が見るのは最上位の最後のノード。コメントや子段落ではない。
+            self.ends_in_paragraph = tag == "p";
+        }
         let mark = match tag {
             "p" | "blockquote" if attrs.is_empty() => 0,
-            "div" if generated_prose(&attrs) => 0,
+            "div" if generated_prose(&attrs) => {
+                // sceneBeat は対応表の対象外。ID 付きは再適用で外れ、ID なしは中央で modified になる。
+                self.rewritten_on_load |=
+                    attrs.contains_key("data-beat-id") || !attrs.contains_key("data-modified");
+                0
+            }
             "div" if attrs.get("class") == Some(&"scene-break") && attrs.len() == 1 => {
                 if take_text(rest) != "* * *" {
                     return None;
@@ -300,6 +328,7 @@ impl Map {
             tag,
             marks: parent.marks | mark,
             content_start: self.pm,
+            first_letter: self.letters.len(),
         });
         Some(())
     }
@@ -345,6 +374,16 @@ fn is_stored_html(html: &str) -> bool {
 /// 旧 PM writer の text の連結（UTF-16）に限る。atom は PM で 1、旧座標では 0。
 /// 端点を返すのは文書の末尾まで実 reader と対応した場合だけ。
 pub(crate) fn snippet_html_map(html: &str) -> Option<Vec<Letter>> {
+    parse(html).map(|map| map.letters)
+}
+
+/// 座標が合っても、Editor に渡した時点でノードや属性が変わる文書は投影しない。
+pub(super) fn projection_map(html: &str) -> Option<Vec<Letter>> {
+    let map = parse(html)?;
+    (map.ends_in_paragraph && !map.rewritten_on_load).then_some(map.letters)
+}
+
+fn parse(html: &str) -> Option<Map> {
     if !is_stored_html(html) {
         return None;
     }
@@ -361,6 +400,7 @@ pub(crate) fn snippet_html_map(html: &str) -> Option<Vec<Letter>> {
         tag: "",
         marks: 0,
         content_start: 0,
+        first_letter: 0,
     };
     let mut stack: Vec<Frame<'_>> = Vec::new();
     while !rest.is_empty() {
@@ -382,6 +422,9 @@ pub(crate) fn snippet_html_map(html: &str) -> Option<Vec<Letter>> {
             if parent.tag != "p" && parent.content_start == map.pm {
                 return None;
             }
+            if parent.tag == "p" {
+                map.rewritten_on_load |= may_autolink(&map.letters[parent.first_letter..]);
+            }
             if parent.expects_blocks() || parent.tag == "p" {
                 map.pm += 1;
             }
@@ -396,7 +439,7 @@ pub(crate) fn snippet_html_map(html: &str) -> Option<Vec<Letter>> {
             map.text(take_text(&mut rest), start, parent.marks)?;
         }
     }
-    stack.is_empty().then_some(map.letters)
+    stack.is_empty().then_some(map)
 }
 
 #[cfg(test)]
