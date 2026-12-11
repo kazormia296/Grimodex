@@ -13,6 +13,7 @@ const generate = vi.hoisted(() => vi.fn(async () => "生成されたあらすじ
 const update = vi.hoisted(() => vi.fn(async () => undefined));
 const node = vi.hoisted(() => ({
   id: "s1",
+  projectId: "scene-owner",
   nodeType: "scene",
   title: "場面",
   synopsis: "" as string,
@@ -83,6 +84,7 @@ describe("SynopsisArea AI generation and the AI policy", () => {
     await waitFor(() =>
       expect(update).toHaveBeenCalledWith("s1", "生成されたあらすじ"),
     );
+    expect(generate).toHaveBeenCalledWith("場面", "本文", "scene-owner");
   });
 
   it("does not generate from the overwrite button once the policy turns off", async () => {

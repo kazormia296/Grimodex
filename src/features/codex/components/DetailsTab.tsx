@@ -1140,6 +1140,7 @@ export function DetailsTab({
                   const generated = await generateSynopsisFromContent(
                     entry.name,
                     plainText,
+                    entry.projectId,
                   );
                   onSummaryChange(generated);
                 } catch {

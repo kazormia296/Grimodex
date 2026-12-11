@@ -73,6 +73,7 @@ export const useSynopsisSuggestionStore = create<SynopsisSuggestionState>(
         const generated = await generateSynopsisFromContent(
           node.title,
           content,
+          node.projectId,
         );
         await updateTreeSynopsis(id, generated.trim());
         toast.success(i18next.t("editor.status.synopsisGenerated"));

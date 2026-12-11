@@ -7,6 +7,8 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import * as chatApi from "@/features/chat/chatApi";
+import * as policyGuard from "@/features/ai-policy/policyGuard";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "../api";
 import type { CodexEntryPhase } from "../phaseApi";
@@ -202,6 +204,28 @@ describe("DetailsTab Phase preview", () => {
     // 保存できなかった下書きは次の表示へ戻るので、試験どうしでは破棄する。
     discardAllAutoSaves();
     useEditorSessionStore.getState().resetForProject();
+    vi.restoreAllMocks();
+  });
+
+  it("概要を生成するときは項目の名前・本文・作品 ID を一緒に渡す", async () => {
+    codexState.previewPhaseByEntry = {};
+    phaseState.phasesByEntry = { "entry-1": [] };
+    vi.spyOn(policyGuard, "blockIfPolicyOff").mockReturnValue(false);
+    const generate = vi
+      .spyOn(chatApi, "generateSynopsisFromContent")
+      .mockResolvedValue("概要");
+    const onSummaryChange = vi.fn();
+    render(
+      <DetailsTab
+        entry={{ ...entry, summary: "", content: summaryDocFromPlain("本文") }}
+        summary=""
+        onSummaryChange={onSummaryChange}
+        onContentChange={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("codex-generate-summary"));
+    await waitFor(() => expect(onSummaryChange).toHaveBeenCalledWith("概要"));
+    expect(generate).toHaveBeenCalledWith(entry.name, "本文", entry.projectId);
   });
 
   it("forces the content editor read-only while previewing an exact Phase", () => {

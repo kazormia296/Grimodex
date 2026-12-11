@@ -44,7 +44,11 @@ export function SynopsisArea({ nodeId, bare = false }: SynopsisAreaProps) {
       }
       // 読込みと生成の待ちの間にオフになり得るため、AI の呼び出し前と保存前に読む。
       if (blockIfPolicyOff("bodyWrite")) return;
-      const generated = await generateSynopsisFromContent(node.title, content);
+      const generated = await generateSynopsisFromContent(
+        node.title,
+        content,
+        node.projectId,
+      );
       if (blockIfPolicyOff("bodyWrite")) return;
       const trimmed = generated.trim();
       await updateSynopsis(nodeId, trimmed);

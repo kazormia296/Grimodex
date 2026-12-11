@@ -84,6 +84,7 @@ export function StorySoFarCoverage() {
           const synopsis = await generateSynopsisFromContent(
             scene.title,
             content,
+            scene.projectId,
           );
           await updateSynopsis(scene.id, synopsis.trim());
         }

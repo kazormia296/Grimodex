@@ -1,6 +1,7 @@
 import { buildThinkingParams, getEffortForTask } from "./agent/modelLimits";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { requireAuditProjectId } from "@/features/ai-audit/projectScope";
+import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import { getProject } from "@/features/project/api";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getPromptCatalog } from "@/prompts/index";
@@ -15,11 +16,18 @@ import { loadSingleShotTransport } from "./lazyTransportApi";
 export async function generateSynopsisFromContent(
   sceneTitle: string,
   sceneContent: string,
+  projectId: string,
 ): Promise<string> {
   const { invokeSingleShotChat } = await loadSingleShotTransport();
-  const projectId = useTreeStore.getState().projectId;
-  const project = await getProject(projectId).catch(() => null);
-  const lang = project?.language ?? "ja";
+  const project = await getProject(projectId);
+  if (
+    !project ||
+    getLoadedProjectId() !== projectId ||
+    requireAuditProjectId(projectId) !== projectId
+  ) {
+    throw new Error();
+  }
+  const lang = project.language ?? "ja";
   const messages = [
     {
       role: "user",
@@ -43,7 +51,7 @@ export async function generateSynopsisFromContent(
       endpointId: ov.endpointId,
     },
     {
-      projectId: requireAuditProjectId(projectId),
+      projectId,
       pathId: "synopsis",
     },
   );

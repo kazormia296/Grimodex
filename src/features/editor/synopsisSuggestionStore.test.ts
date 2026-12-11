@@ -19,10 +19,13 @@ vi.mock("@/features/ai-policy/policyGuard", () => ({
   blockIfPolicyOff: mockBlockIfPolicyOff,
   isAiFeatureBlockedByPolicy: mockIsBlocked,
 }));
-vi.mock("@/features/tree/treeProjection", () => ({
-  findTreeNodeSummary: (id: string) =>
-    id === "s1" ? { id: "s1", title: "T", nodeType: "scene" } : null,
-  updateTreeSynopsis: mockUpdateSynopsis,
+vi.mock("@/features/tree/treeStore", () => ({
+  useTreeStore: {
+    getState: () => ({
+      nodes: [{ id: "s1", projectId: "owner", title: "T", nodeType: "scene" }],
+      updateSynopsis: mockUpdateSynopsis,
+    }),
+  },
 }));
 vi.mock("@/features/tree/api", () => ({ loadSceneContent: mockLoadScene }));
 vi.mock("@/features/chat/chatApi", () => ({
@@ -75,7 +78,7 @@ describe("synopsisSuggestionStore — bodyWrite gate", () => {
     mockBlockIfPolicyOff.mockReturnValue(false);
     useSynopsisSuggestionStore.setState({ pendingSceneId: "s1" });
     await useSynopsisSuggestionStore.getState().generate();
-    expect(mockGenerate).toHaveBeenCalled();
+    expect(mockGenerate).toHaveBeenCalledWith("T", "本文テキスト", "owner");
     expect(mockUpdateSynopsis).toHaveBeenCalledWith("s1", "生成あらすじ");
   });
 });

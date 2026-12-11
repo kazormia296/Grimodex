@@ -1,6 +1,15 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import * as chatApi from "@/features/chat/chatApi";
+import * as treeApi from "@/features/tree/api";
+import * as policyGuard from "@/features/ai-policy/policyGuard";
 import { useSceneStore } from "@/features/tree/store";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import { StorySoFarCoverage } from "./StorySoFarCoverage";
@@ -36,9 +45,17 @@ function node(
 describe("StorySoFarCoverage reading order", () => {
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
   });
 
-  it("counts only scenes before the current one in reading order, not a later chapter", () => {
+  it("generates only for preceding scenes in reading order, using their owner", async () => {
+    vi.spyOn(policyGuard, "blockIfPolicyOff").mockReturnValue(false);
+    vi.spyOn(treeApi, "loadSceneContents").mockResolvedValue(
+      new Map([["c1s1", "本文"]]),
+    );
+    const generate = vi
+      .spyOn(chatApi, "generateSynopsisFromContent")
+      .mockRejectedValue(new Error());
     // 章 2 の 1 場面目は sortOrder(a0) が現在場面(a1)より小さいが、読む順では後。
     useTreeStore.setState({
       nodes: [
@@ -70,6 +87,9 @@ describe("StorySoFarCoverage reading order", () => {
     render(<StorySoFarCoverage />);
 
     // 前にあるのは c1s1 だけ（あらすじなし）→ 0/1。章 2 を数えると 1/2 になる。
-    expect(screen.getByText("storySoFar: 0/1")).toBeTruthy();
+    fireEvent.click(screen.getByText("storySoFar: 0/1"));
+    fireEvent.click(await screen.findByText("chat.storySoFar.generateAll"));
+    await waitFor(() => expect(generate).toHaveBeenCalledTimes(1));
+    expect(generate).toHaveBeenCalledWith("c1s1", "本文", "project-1");
   });
 });
