@@ -58,7 +58,8 @@ const banner = "external-edit-conflict";
 const draftTitle = "手元の題";
 let row: Snippet;
 const draftKey = detailDraftKey(documentKey);
-const readSnippetRow = vi.fn<() => Promise<void>>();
+type ReadResult = "1行" | "0行" | "例外";
+const readSnippetRow = vi.fn<() => Promise<boolean>>().mockResolvedValue(true);
 
 function pushConflict(key: DocumentKey) {
   useExternalWriteStore.getState().pushConflict({
@@ -71,11 +72,14 @@ function pushConflict(key: DocumentKey) {
 }
 
 async function pressKeepDuringRead(detail: ReturnType<typeof openDetail>) {
-  let release!: () => void;
+  let release!: (result: ReadResult) => void;
   readSnippetRow.mockClear().mockImplementationOnce(
     () =>
-      new Promise<void>((resolve) => {
-        release = resolve;
+      new Promise<boolean>((resolve, reject) => {
+        release = (result) => {
+          if (result === "例外") reject(new Error("read failed"));
+          else resolve(result === "1行");
+        };
       }),
   );
   const button = detail.getByTestId("external-edit-keep");
@@ -84,7 +88,7 @@ async function pressKeepDuringRead(detail: ReturnType<typeof openDetail>) {
   });
   expect(readSnippetRow).toHaveBeenCalledOnce();
   expect(button).toBeDisabled();
-  return () => act(async () => release());
+  return (result: ReadResult = "1行") => act(async () => release(result));
 }
 
 function versionMismatch(id = snippet.id, base = 3, actual = 7) {
@@ -174,7 +178,8 @@ beforeEach(() => {
     ) => {
       if (cmd === "snippet_update") return write(args.payload);
       if (cmd === "db_execute") {
-        if (/from "snippets"/.test(args.sql ?? "")) await readSnippetRow();
+        const found =
+          /from "snippets"/.test(args.sql ?? "") && (await readSnippetRow());
         const columns = getTableColumns(snippets);
         const data = Object.fromEntries(
           Object.entries(columns).map(([key, column]) => [
@@ -184,7 +189,7 @@ beforeEach(() => {
         );
         return {
           ok: true,
-          value: { rows: /from "snippets"/.test(args.sql ?? "") ? [data] : [] },
+          value: { rows: found ? [data] : [] },
         };
       }
       return { ok: true, value: null };
@@ -246,13 +251,15 @@ describe("断片の詳細欄の保存競合", () => {
   });
 
   it.each([
-    ["共有A→共有B", documentKey, documentKey],
-    ["専用A→専用B", draftKey, draftKey],
-    ["共有に専用が後着", documentKey, draftKey],
-    ["専用に共有が後着", draftKey, documentKey],
+    ["共有A→共有B", "1行", documentKey, documentKey],
+    ["専用A→専用B", "1行", draftKey, draftKey],
+    ["共有に専用が後着", "1行", documentKey, draftKey],
+    ["専用に共有が後着", "1行", draftKey, documentKey],
+    ["共有A→共有B", "0行", documentKey, documentKey],
+    ["専用A→専用B", "例外", draftKey, draftKey],
   ] as const)(
-    "保持の読取り中に%sなら旧押下から保存しない",
-    async (_label, first, next) => {
+    "保持の読取り中に%s（%s）なら旧押下から保存しない",
+    async (_label, result, first, next) => {
       const detail = openDetail();
       detail.editTitle();
       act(() => {
@@ -268,7 +275,7 @@ describe("断片の詳細欄の保存競合", () => {
         pushConflict(next);
       });
       const pending = useExternalWriteStore.getState().conflicts;
-      await finishRead();
+      await finishRead(result);
 
       expect(detail.onSave).not.toHaveBeenCalled();
       expect(row).toEqual(external);
@@ -295,6 +302,28 @@ describe("断片の詳細欄の保存競合", () => {
       });
       expect(detail.onSave).not.toHaveBeenCalled();
       expect(write).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["0行", `Snippet '${snippet.id}' no longer exists`],
+    ["例外", "read failed"],
+  ] as const)(
+    "同じ帯なら保持の読取り失敗（%s）を通知する",
+    async (result, reason) => {
+      const detail = openDetail();
+      detail.editTitle();
+      act(() => pushConflict(documentKey));
+      const finishRead = await pressKeepDuringRead(detail);
+      const notify = vi.spyOn(toast, "error");
+      await finishRead(result);
+
+      expect(notify).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining(reason),
+      );
+      expect(detail.onSave).not.toHaveBeenCalled();
+      expect(detail.title).toHaveValue(draftTitle);
+      expect(detail.getByTestId("external-edit-keep")).toBeEnabled();
     },
   );
 

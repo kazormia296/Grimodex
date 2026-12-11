@@ -967,11 +967,8 @@ export function SnippetDetailContent({
     const centralAtPress = isBodyBlockedNow();
     const workspace = getCurrentWorkspaceIdentity();
     const projectId = getCurrentProjectId();
-    const latest = await getSnippet(projectId, snippet.id);
-    if (!latest) {
-      throw new Error(`Snippet '${snippet.id}' no longer exists`);
-    }
-    if (!centralAtPress && !isBodyBlockedNow()) {
+    function assertKeepCurrent() {
+      if (centralAtPress || isBodyBlockedNow()) return;
       const { conflicts } = useExternalWriteStore.getState();
       if (
         openDocumentRef.current !== documentKey ||
@@ -985,6 +982,17 @@ export function SnippetDetailContent({
         // 正常終了すると詳細欄と共通帯が後着の競合まで解除してしまう。
         throw new AlreadyNotifiedSaveError("stale snippet keep");
       }
+    }
+
+    let latest: Snippet | undefined;
+    try {
+      latest = await getSnippet(projectId, snippet.id);
+    } finally {
+      // 読取り失敗も、失効した押下からは通知しない。
+      assertKeepCurrent();
+    }
+    if (!latest) {
+      throw new Error(`Snippet '${snippet.id}' no longer exists`);
     }
     loadedVersionRef.current = latest.version;
     savedTitleRef.current = latest.title;
