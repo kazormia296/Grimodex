@@ -8,61 +8,80 @@ import {
 import { loadSceneContent } from "@/features/tree/api";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
 import {
+  captureSynopsisOwner,
+  isCurrentSynopsisOwner,
+  type SynopsisContentOwner,
+} from "@/features/chat/synopsisContentOwner";
+import {
   blockIfPolicyOff,
   isAiFeatureBlockedByPolicy,
 } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { prosemirrorToText } from "@/lib/prosemirror";
 
-const TOAST_ID = "synopsis-suggestion";
+interface Proposal {
+  toastId: string;
+  sceneId: string;
+  owner: SynopsisContentOwner;
+}
 
 interface SynopsisSuggestionState {
-  pendingSceneId: string | null;
+  pending: Proposal | null;
   /** Show a synopsis-empty suggestion for the given scene, replacing any
    *  prior pending suggestion (only one at a time per design). */
   propose: (sceneId: string) => void;
   /** User dismissed without acting. */
-  dismiss: () => void;
+  dismiss: (proposal: Proposal) => void;
   /** User accepted: run the AI generation. */
-  generate: () => Promise<void>;
+  generate: (proposal: Proposal) => Promise<void>;
 }
 
 export const useSynopsisSuggestionStore = create<SynopsisSuggestionState>(
   (set, get) => ({
-    pendingSceneId: null,
+    pending: null,
     propose(sceneId) {
       // Synopsis generation is on-demand AI body-write; when bodyWrite is off
       // don't even offer the prompt (silent — blockIfPolicyOff would toast on
       // every status transition). generate() keeps the hard gate as defense.
       if (isAiFeatureBlockedByPolicy("bodyWrite")) return;
-      set({ pendingSceneId: sceneId });
+      const node = findTreeNodeSummary(sceneId);
+      if (!node) return;
+      const previous = get().pending;
+      if (previous) toast.dismiss(previous.toastId);
+      const proposal = {
+        toastId: crypto.randomUUID(),
+        sceneId,
+        owner: captureSynopsisOwner(node.projectId),
+      };
+      set({ pending: proposal });
       toast(i18next.t("editor.status.synopsisEmpty"), {
-        id: TOAST_ID,
+        id: proposal.toastId,
         description: i18next.t("editor.status.synopsisPrompt"),
         duration: 10000,
         action: {
           label: "Generate",
-          onClick: () => void get().generate(),
+          onClick: () => get().generate(proposal),
         },
         cancel: {
           label: "Dismiss",
-          onClick: () => get().dismiss(),
+          onClick: () => get().dismiss(proposal),
         },
       });
     },
-    dismiss() {
-      toast.dismiss(TOAST_ID);
-      set({ pendingSceneId: null });
+    dismiss(proposal) {
+      if (get().pending !== proposal) return;
+      set({ pending: null });
+      toast.dismiss(proposal.toastId);
     },
-    async generate() {
+    async generate(proposal) {
+      if (get().pending !== proposal) return;
+      get().dismiss(proposal);
+      const { sceneId: id, owner } = proposal;
+      if (!isCurrentSynopsisOwner(owner)) return;
       if (blockIfPolicyOff("bodyWrite")) return;
       if (blockIfUnlicensed()) return;
-      const id = get().pendingSceneId;
-      if (!id) return;
-      set({ pendingSceneId: null });
-      toast.dismiss(TOAST_ID);
       const node = findTreeNodeSummary(id);
-      if (!node) return;
+      if (!node || node.projectId !== owner.projectId) return;
       try {
         const rawContent = await loadSceneContent(id);
         const content = prosemirrorToText(rawContent);
@@ -73,6 +92,7 @@ export const useSynopsisSuggestionStore = create<SynopsisSuggestionState>(
         const generated = await generateSynopsisFromContent(
           node.title,
           content,
+          owner,
         );
         await updateTreeSynopsis(id, generated.trim());
         toast.success(i18next.t("editor.status.synopsisGenerated"));

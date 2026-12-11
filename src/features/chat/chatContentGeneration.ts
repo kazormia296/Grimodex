@@ -1,12 +1,19 @@
 import { buildThinkingParams, getEffortForTask } from "./agent/modelLimits";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { requireAuditProjectId } from "@/features/ai-audit/projectScope";
+import {
+  isCurrentSynopsisOwner,
+  type SynopsisContentOwner,
+} from "./synopsisContentOwner";
 import { getProject } from "@/features/project/api";
+import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getPromptCatalog } from "@/prompts/index";
 import { resolveRoleSendOverride } from "./modelRouting";
 import { sanitizeSceneContent } from "./contextBuilder";
 import { loadSingleShotTransport } from "./lazyTransportApi";
+
+export type { SynopsisContentOwner } from "./synopsisContentOwner";
 
 /**
  * B-8: One-shot synopsis generation from scene content.
@@ -15,11 +22,20 @@ import { loadSingleShotTransport } from "./lazyTransportApi";
 export async function generateSynopsisFromContent(
   sceneTitle: string,
   sceneContent: string,
+  owner: SynopsisContentOwner,
 ): Promise<string> {
+  const { projectId, workspace } = owner;
+  if (!workspace || requireAuditProjectId(projectId) !== projectId) {
+    throw new Error();
+  }
+  const isOwnerCurrent = () => isCurrentSynopsisOwner(owner);
   const { invokeSingleShotChat } = await loadSingleShotTransport();
-  const projectId = useTreeStore.getState().projectId;
-  const project = await getProject(projectId).catch(() => null);
-  const lang = project?.language ?? "ja";
+  if (!isOwnerCurrent()) throw new Error();
+  const project = await getProject(projectId);
+  if (!project || !isOwnerCurrent()) {
+    throw new Error();
+  }
+  const lang = project.language ?? "ja";
   const messages = [
     {
       role: "user",
@@ -43,17 +59,24 @@ export async function generateSynopsisFromContent(
       endpointId: ov.endpointId,
     },
     {
-      projectId: requireAuditProjectId(projectId),
+      projectId,
+      expectedWorkspacePath: workspace.path,
       pathId: "synopsis",
+      ipcDispatchGuard: {
+        allow: isOwnerCurrent,
+        cancellationReason: "workspace-scope-changed",
+      },
     },
   );
-  // N4: あらすじ生成の usage を台帳に記録する。
-  void recordAiUsage({
-    surface: "synopsis",
-    tokensIn: response.inputTokens,
-    tokensOut: response.outputTokens,
-    projectId,
-  });
+  // 使用量の台帳は現在の DB に書く。別の DB に元の作品 ID で記録しない。
+  if (isCurrentWorkspaceIdentity(workspace)) {
+    void recordAiUsage({
+      surface: "synopsis",
+      tokensIn: response.inputTokens,
+      tokensOut: response.outputTokens,
+      projectId,
+    });
+  }
   return response.blocks
     .filter((b) => b.type === "text")
     .map((b) => (b as { type: "text"; content: string }).content)

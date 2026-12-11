@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { useState } from "react";
+import { type ComponentProps, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   act,
@@ -8,13 +8,14 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { listCodexEntries, updateCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { searchCodexEntries } from "../search";
 import type { CodexEntryPhase } from "../phaseApi";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
-import { DetailsTab } from "./DetailsTab";
+import { DetailsTab as DetailFields } from "./DetailsTab";
 import { CodexDetailContent } from "./CodexDetailContent";
 import * as tracking from "./TrackingTab";
 import * as chatApi from "@/features/chat/chatApi";
@@ -189,7 +190,16 @@ const entry: CodexEntry = {
   updatedAt: "2026-01-01T00:00:00.000Z",
 };
 
+const workspace = { path: "/a", openRevision: 1 };
+const summaryOwner = { projectId: entry.projectId, workspace };
+function DetailsTab(
+  props: Omit<ComponentProps<typeof DetailFields>, "summaryOwner">,
+) {
+  return <DetailFields {...props} summaryOwner={summaryOwner} />;
+}
+
 describe("DetailsTab Base の概要生成", () => {
+  afterEach(() => setCurrentWorkspaceIdentity(null));
   const buttonId = "codex-generate-summary";
   const base = { ...entry, summary: "", content: summaryDocFromPlain("本文") };
   function Tab({ mode = base.contextMode }: { mode?: string }) {
@@ -333,6 +343,33 @@ describe("DetailsTab Base の概要生成", () => {
     },
   );
 
+  it.each(["details", "tracking"])(
+    "親が %s で本文を取り込んだ後、同じ項目の再描画で持ち主を付け替えない",
+    async (activeTab) => {
+      setCurrentWorkspaceIdentity(workspace);
+      generate.mockRejectedValueOnce(new Error());
+      const props = { entry: base, onDelete: vi.fn() };
+      const { rerender } = render(
+        <CodexDetailContent {...props} activeTab={activeTab} />,
+      );
+      setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
+      rerender(
+        <CodexDetailContent
+          {...props}
+          entry={{ ...base }}
+          activeTab="details"
+        />,
+      );
+      fireEvent.click(screen.getByTestId(buttonId));
+      await waitFor(() =>
+        expect(generate).toHaveBeenCalledExactlyOnceWith(base.name, "本文", {
+          projectId: base.projectId,
+          workspace,
+        }),
+      );
+    },
+  );
+
   it("公開項目の概要を編集しなければ、生成結果が概要欄に入る", async () => {
     render(<Tab />);
     fireEvent.click(screen.getByTestId(buttonId));
@@ -357,7 +394,11 @@ describe("DetailsTab Base の概要生成", () => {
     const button = screen.getByTestId(buttonId);
     expect(button).toBeDisabled();
     fireEvent.click(button);
-    expect(generate).toHaveBeenCalledExactlyOnceWith(base.name, "本文");
+    expect(generate).toHaveBeenCalledExactlyOnceWith(
+      base.name,
+      "本文",
+      summaryOwner,
+    );
     await act(() => finish("概要"));
   });
 });
@@ -383,6 +424,35 @@ describe("DetailsTab Phase preview", () => {
     // 保存できなかった下書きは次の表示へ戻るので、試験どうしでは破棄する。
     discardAllAutoSaves();
     useEditorSessionStore.getState().resetForProject();
+    vi.restoreAllMocks();
+    setCurrentWorkspaceIdentity(null);
+  });
+
+  it("概要を生成するときは表示した項目の名前・本文・持ち主を一緒に渡す", async () => {
+    setCurrentWorkspaceIdentity(workspace);
+    useCodexStore.setState({ previewPhaseByEntry: {} });
+    phaseState.phasesByEntry = { "entry-1": [] };
+    vi.spyOn(policyGuard, "blockIfPolicyOff").mockReturnValue(false);
+    const generate = vi
+      .spyOn(chatApi, "generateSynopsisFromContent")
+      .mockResolvedValue("概要");
+    const onSummaryChange = vi.fn();
+    render(
+      <DetailsTab
+        entry={{ ...entry, summary: "", content: summaryDocFromPlain("本文") }}
+        draftContextModeRef={{ current: entry.contextMode }}
+        summary=""
+        onSummaryChange={onSummaryChange}
+        onContentChange={vi.fn()}
+      />,
+    );
+    setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
+    fireEvent.click(screen.getByTestId("codex-generate-summary"));
+    await waitFor(() => expect(onSummaryChange).toHaveBeenCalledWith("概要"));
+    expect(generate).toHaveBeenCalledWith(entry.name, "本文", {
+      projectId: entry.projectId,
+      workspace,
+    });
   });
 
   it("forces the content editor read-only while previewing an exact Phase", () => {
