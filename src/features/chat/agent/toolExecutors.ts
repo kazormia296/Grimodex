@@ -1,3 +1,4 @@
+import i18next from "i18next";
 import { invoke } from "@/lib/tauri";
 import {
   getNode,
@@ -24,9 +25,11 @@ import {
 import { countTokens } from "../contextBuilder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
+  type MutationAuthority,
 } from "@/features/concurrency/mutationAuthority";
 import {
   readForeshadowListWithLabelsWire,
@@ -58,7 +61,9 @@ import { UNSUPPORTED_FORESHADOW_SECRET_ERROR } from "./toolWriteInputError";
 import {
   agentCreateCodexEntry,
   agentUpdateCodexEntry,
+  type CodexWriteCommit,
 } from "@/features/agent-writes/codex";
+import { getCodexEntryVersion } from "@/features/codex/version";
 import { agentCreateSnippet } from "@/features/agent-writes/snippet";
 import { agentMarkdownToProseMirrorJson } from "@/features/agent-writes/richTextInput";
 import {
@@ -492,10 +497,78 @@ function optionalMarkdownBody(value: unknown): string | undefined {
   return agentMarkdownToProseMirrorJson(value);
 }
 
+function isCurrentToolOwner(
+  owner: MutationAuthority,
+  loadedProjectId?: string | null,
+): boolean {
+  return (
+    isCurrentMutationAuthority(owner) &&
+    (loadedProjectId === undefined || getLoadedProjectId() === loadedProjectId)
+  );
+}
+
+function isCurrentCodexOwner(
+  owner?: MutationAuthority,
+): owner is MutationAuthority {
+  return (
+    !!owner?.projectId.trim() &&
+    !!owner.workspacePath?.trim() &&
+    owner.workspaceOpenRevision !== null &&
+    Number.isSafeInteger(owner.workspaceOpenRevision) &&
+    owner.workspaceOpenRevision >= 0 &&
+    isCurrentToolOwner(owner, owner.projectId)
+  );
+}
+
+async function confirmCodexWrite(
+  id: string,
+  commit: CodexWriteCommit,
+  owner?: MutationAuthority,
+): Promise<string> {
+  if (
+    !isCurrentCodexOwner(owner) ||
+    commit.entityId !== id ||
+    !Number.isSafeInteger(commit.version) ||
+    commit.version <= 0
+  ) {
+    throw new Error(i18next.t("common.error"));
+  }
+  // Read after the writer releases its fence. Missing (0) and rejection cannot confirm a commit.
+  const version = await getCodexEntryVersion(owner.projectId, id).catch(
+    () => 0,
+  );
+  if (version !== commit.version || !isCurrentCodexOwner(owner)) {
+    throw new Error(i18next.t("common.error"));
+  }
+  return id;
+}
+
+function codexWriteFailure(
+  name: "create_codex_entry" | "update_codex_entry",
+  e: unknown,
+  recordReceipt: boolean,
+): Omit<ToolResult, "toolCallId"> {
+  const error = recordReceipt
+    ? i18next.t("common.error")
+    : e instanceof Error
+      ? e.message
+      : String(e);
+  return {
+    name,
+    content: null,
+    // summary も checkpoint に保存されるため、記録時は画面専用の理由を使わない。
+    summary: recordReceipt ? error : toolFailureScreenText(e, error),
+    tokensUsed: 0,
+    error,
+  };
+}
+
 async function createCodexEntryTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: AgentToolAuthorization,
+  context?: ChatToolRunContext,
+  owner?: MutationAuthority,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const type = String(params["type"] ?? "").trim();
   const name = String(params["name"] ?? "").trim();
@@ -508,6 +581,7 @@ async function createCodexEntryTool(
       error: "type and name are required",
     };
   }
+  const recordReceipt = context?.includeSourceBasis === true;
   try {
     const normalized = normalizeMastraAgentWriteInput(
       "create_codex_entry",
@@ -516,7 +590,7 @@ async function createCodexEntryTool(
     if (!requestId) {
       throw new Error("create_codex_entry request identity is missing");
     }
-    const entry = await agentCreateCodexEntry(
+    const result = await agentCreateCodexEntry(
       {
         requestId,
         type,
@@ -539,24 +613,30 @@ async function createCodexEntryTool(
             mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
           }
         : undefined,
+      recordReceipt,
     );
-    const content = { id: entry.id, name: entry.name, type: entry.type };
+    let content: { id: string; name: string; type: string };
+    const recorded = "entityId" in result;
+    if (recorded) {
+      const id = await confirmCodexWrite(
+        `codex-entry:${requestId}`,
+        result,
+        owner,
+      );
+      content = { id, name, type };
+    } else {
+      content = { id: result.id, name: result.name, type: result.type };
+    }
     const json = JSON.stringify(content);
     return {
       name: "create_codex_entry",
       content,
-      summary: `Created codex entry '${entry.name}' (${entry.type})`,
+      summary: `Created codex entry '${content.name}' (${content.type})`,
       tokensUsed: countTokens(json),
+      ...(recorded ? { exposure: [] } : {}),
     };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return {
-      name: "create_codex_entry",
-      content: null,
-      summary: toolFailureScreenText(e, msg),
-      tokensUsed: 0,
-      error: msg,
-    };
+    return codexWriteFailure("create_codex_entry", e, recordReceipt);
   } finally {
     // DB 書込成功後に store 再ロード等で throw しても stale 化しないよう finally で破棄。
     invalidateChronicleToolCache();
@@ -567,6 +647,8 @@ async function updateCodexEntryTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: AgentToolAuthorization,
+  context?: ChatToolRunContext,
+  owner?: MutationAuthority,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const id = String(params["id"] ?? "").trim();
   if (!id) {
@@ -578,6 +660,7 @@ async function updateCodexEntryTool(
       error: "id is required",
     };
   }
+  const recordReceipt = context?.includeSourceBasis === true;
   try {
     const normalized = normalizeMastraAgentWriteInput(
       "update_codex_entry",
@@ -612,24 +695,23 @@ async function updateCodexEntryTool(
             }
           : undefined,
       },
+      recordReceipt,
     );
-    const content = { id: entry.id, name: entry.name, type: entry.type };
-    const json = JSON.stringify(content);
+    const recorded = "entityId" in entry;
+    const content = recorded
+      ? { id: await confirmCodexWrite(id, entry, owner) }
+      : { id: entry.id, name: entry.name, type: entry.type };
     return {
       name: "update_codex_entry",
       content,
-      summary: `Updated codex entry '${entry.name}'`,
-      tokensUsed: countTokens(json),
+      summary: recorded
+        ? `Updated codex entry ${id}`
+        : `Updated codex entry '${entry.name}'`,
+      tokensUsed: countTokens(JSON.stringify(content)),
+      ...(recorded ? { exposure: [] } : {}),
     };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return {
-      name: "update_codex_entry",
-      content: null,
-      summary: toolFailureScreenText(e, msg),
-      tokensUsed: 0,
-      error: msg,
-    };
+    return codexWriteFailure("update_codex_entry", e, recordReceipt);
   } finally {
     invalidateChronicleToolCache();
   }
@@ -644,6 +726,7 @@ type Executor = (
   requestId?: string,
   authorization?: AgentToolAuthorization,
   context?: ChatToolRunContext,
+  owner?: MutationAuthority,
 ) => Promise<Omit<ToolResult, "toolCallId">>;
 
 // ---------------------------------------------------------------------------
@@ -1354,6 +1437,12 @@ export async function executeTool(
     const mutationAuthority = DURABLE_MUTATION_TOOLS.has(name)
       ? captureMutationAuthority(getCurrentProjectId(), getCurrentProjectId)
       : null;
+    // An unloaded project and the real default-project share the legacy write ID.
+    const receiptProjectId =
+      (name === "create_codex_entry" || name === "update_codex_entry") &&
+      context?.includeSourceBasis === true
+        ? getLoadedProjectId()
+        : undefined;
     const requestId =
       mutationAuthority && authorization?.executionId
         ? await toolMutationRequestId({
@@ -1365,7 +1454,10 @@ export async function executeTool(
         : undefined;
     // SHA-256 yields before the domain writer captures its own Project. Do not
     // let a pre-switch tool call resume against a replacement Project/Workspace.
-    if (mutationAuthority && !isCurrentMutationAuthority(mutationAuthority)) {
+    if (
+      mutationAuthority &&
+      !isCurrentToolOwner(mutationAuthority, receiptProjectId)
+    ) {
       throw new Error("agent tool mutation authority changed");
     }
     const result = await executor(
@@ -1373,6 +1465,9 @@ export async function executeTool(
       requestId,
       boundAuthorization,
       context,
+      mutationAuthority && receiptProjectId === mutationAuthority.projectId
+        ? mutationAuthority
+        : undefined,
     );
     return { toolCallId, ...result };
   } catch (e) {

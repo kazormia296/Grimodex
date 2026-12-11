@@ -334,6 +334,50 @@ async function setup(
   };
 }
 
+it.each([
+  { name: "create_codex_entry", input: { name: "N", type: "T" } },
+  { name: "update_codex_entry", input: { id: "entry", summary: "S" } },
+])(
+  "$name の再提示は、新しい承認と記録指定を一度だけ executor に渡す",
+  async ({ name, input }) => {
+    const batch = seedResumeToolCalls(agentResumeBatch());
+    const executionId = "last-exec";
+    batch.turns.push({
+      ...batch.turns[0]!,
+      executionId,
+      results: [],
+      toolUses: [{ name, id: "tool", input }],
+    });
+    const run = await setup(textBeforeApproval, batch);
+    const grant = {
+      executionId,
+      chatMessageId: assistant.id,
+      capability: "cap",
+      mainOwnedProvenanceId: "origin",
+    };
+    executeTool.mockResolvedValueOnce({
+      name,
+      toolCallId: "tool",
+      content: {},
+      summary: "ok",
+      tokensUsed: 1,
+    });
+    // バッチ完了後の応答に、新たな道具を含めない。
+    vi.mocked(chatApi.sendAgentMessage)
+      .mockReset()
+      .mockResolvedValue({ blocks: [], stopReason: "end_turn" });
+    run.decide({ kind: "approved", interactionId: "interaction", grant });
+    await run.task;
+    expect(executeTool).toHaveBeenCalledExactlyOnceWith(
+      name,
+      "tool",
+      input,
+      { ...grant, toolCallId: "tool" },
+      expect.objectContaining({ includeSourceBasis: true }),
+    );
+  },
+);
+
 it("最後の executionId で承認を待ち、再満了時に本文と道具の記録を残す", async () => {
   const batch = seedResumeToolCalls(agentResumeBatch());
   batch.turns.push({
