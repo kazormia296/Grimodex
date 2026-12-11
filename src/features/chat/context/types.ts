@@ -6,6 +6,13 @@ import type {
   PinnedStickyContext,
 } from "../contextBuilder";
 
+/** L4 の概要行と、その項目の参照ピルが表示する同じ平文。 */
+export function codexContextSummary(entry: CodexContext): string {
+  return entry.relationVia
+    ? ""
+    : entry.summary.trim() || entry.contentFallback || "";
+}
+
 export type ChatContextPayload =
   | {
       kind: "codex";
