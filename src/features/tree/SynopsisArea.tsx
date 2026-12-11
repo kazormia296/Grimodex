@@ -1,10 +1,12 @@
 import { Sparkles } from "lucide-react";
-import { useState, useCallback } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useTreeStore } from "./treeStore";
 import { loadSceneContent } from "./api";
 import { prosemirrorToText } from "@/lib/prosemirror";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
+import type { SynopsisContentOwner } from "@/features/chat/chatContentGeneration";
+import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useAiGate } from "@/features/ai-policy/useAiGate";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { toast } from "sonner";
@@ -25,21 +27,31 @@ export function SynopsisArea({ nodeId, bare = false }: SynopsisAreaProps) {
   const updateSynopsis = useTreeStore((s) => s.updateSynopsis);
   const node = nodes.find((n) => n.id === nodeId);
   const [isGenerating, setIsGenerating] = useState(false);
-  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+  const [overwriteOwner, setOverwriteOwner] =
+    useState<SynopsisContentOwner | null>(null);
   const { t } = useTranslation();
   // AI のあらすじは本文の提案（bodyWrite）。オフなら入口を隠し、実行も止める。
   const bodyWriteGate = useAiGate("bodyWrite");
 
-  const doGenerate = useCallback(async () => {
+  async function handleGenerate(confirmedOwner?: SynopsisContentOwner) {
     if (!node) return;
-    setConfirmOverwrite(false);
+    setOverwriteOwner(null);
     if (blockIfPolicyOff("bodyWrite")) return;
     setIsGenerating(true);
     try {
+      const owner = confirmedOwner ?? {
+        projectId: node.projectId,
+        workspace: getCurrentWorkspaceIdentity(),
+      };
+      if (owner.projectId !== node.projectId) throw new Error();
       const rawContent = await loadSceneContent(nodeId);
       const content = prosemirrorToText(rawContent);
       if (!content?.trim()) {
         toast.warning(t("tree.synopsis.emptySceneWarning"));
+        return;
+      }
+      if (!confirmedOwner && node.synopsis?.trim()) {
+        setOverwriteOwner(owner);
         return;
       }
       // 読込みと生成の待ちの間にオフになり得るため、AI の呼び出し前と保存前に読む。
@@ -47,7 +59,7 @@ export function SynopsisArea({ nodeId, bare = false }: SynopsisAreaProps) {
       const generated = await generateSynopsisFromContent(
         node.title,
         content,
-        node.projectId,
+        owner,
       );
       if (blockIfPolicyOff("bodyWrite")) return;
       const trimmed = generated.trim();
@@ -58,23 +70,7 @@ export function SynopsisArea({ nodeId, bare = false }: SynopsisAreaProps) {
     } finally {
       setIsGenerating(false);
     }
-  }, [node, nodeId, updateSynopsis, t]);
-
-  const handleGenerate = useCallback(async () => {
-    if (!node) return;
-    if (blockIfPolicyOff("bodyWrite")) return;
-    const rawContent = await loadSceneContent(nodeId);
-    const content = prosemirrorToText(rawContent);
-    if (!content?.trim()) {
-      toast.warning(t("tree.synopsis.emptySceneWarning"));
-      return;
-    }
-    if (node.synopsis?.trim()) {
-      setConfirmOverwrite(true);
-      return;
-    }
-    await doGenerate();
-  }, [node, nodeId, doGenerate, t]);
+  }
 
   // Scene と folder で synopsis を兼用する。folder の場合はラベルを "Outline" に
   // 切り替え、AI 生成ボタンは隠す（folder には自動要約の元になる本文が無い）。
@@ -96,7 +92,7 @@ export function SynopsisArea({ nodeId, bare = false }: SynopsisAreaProps) {
         {!isFolder && bodyWriteGate.presentation !== "hidden" && (
           <button
             type="button"
-            onClick={handleGenerate}
+            onClick={() => handleGenerate()}
             disabled={isGenerating}
             title={t("tree.synopsis.generateTitle")}
             className="flex items-center gap-0.5 rounded px-1 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
@@ -114,21 +110,21 @@ export function SynopsisArea({ nodeId, bare = false }: SynopsisAreaProps) {
       </div>
 
       {/* Inline overwrite confirmation (replaces window.confirm) */}
-      {confirmOverwrite && (
+      {overwriteOwner && (
         <div className="mb-2 flex items-center gap-2 rounded border border-border bg-muted/40 px-2 py-1.5 text-xs">
           <span className="flex-1 text-muted-foreground">
             {t("tree.synopsis.overwriteConfirm")}
           </span>
           <button
             type="button"
-            onClick={doGenerate}
+            onClick={() => handleGenerate(overwriteOwner)}
             className="rounded bg-primary px-2 py-0.5 text-xs text-primary-foreground"
           >
             {t("tree.synopsis.overwrite")}
           </button>
           <button
             type="button"
-            onClick={() => setConfirmOverwrite(false)}
+            onClick={() => setOverwriteOwner(null)}
             className="rounded px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent"
           >
             {t("common.cancel")}

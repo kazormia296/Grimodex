@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 const {
   mockBlockIfPolicyOff,
@@ -53,6 +54,8 @@ beforeEach(() => {
   useSynopsisSuggestionStore.setState({ pendingSceneId: null });
 });
 
+afterEach(() => setCurrentWorkspaceIdentity(null));
+
 describe("synopsisSuggestionStore — bodyWrite gate", () => {
   it("propose: bodyWrite=off なら提案を出さない (pendingSceneId 据え置き)", () => {
     mockIsBlocked.mockReturnValue(true);
@@ -74,11 +77,19 @@ describe("synopsisSuggestionStore — bodyWrite gate", () => {
     expect(mockUpdateSynopsis).not.toHaveBeenCalled();
   });
 
-  it("generate: 許可時は生成して updateSynopsis を呼ぶ", async () => {
-    mockBlockIfPolicyOff.mockReturnValue(false);
+  it("generate: 本文の読取り前の持ち主を渡し、成功時に updateSynopsis を呼ぶ", async () => {
+    const workspace = { path: "/a", openRevision: 1 };
+    setCurrentWorkspaceIdentity(workspace);
+    mockLoadScene.mockImplementationOnce(async () => {
+      setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
+      return { type: "doc" };
+    });
     useSynopsisSuggestionStore.setState({ pendingSceneId: "s1" });
     await useSynopsisSuggestionStore.getState().generate();
-    expect(mockGenerate).toHaveBeenCalledWith("T", "本文テキスト", "owner");
+    expect(mockGenerate).toHaveBeenCalledWith("T", "本文テキスト", {
+      projectId: "owner",
+      workspace,
+    });
     expect(mockUpdateSynopsis).toHaveBeenCalledWith("s1", "生成あらすじ");
   });
 });

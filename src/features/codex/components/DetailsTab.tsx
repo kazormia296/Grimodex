@@ -12,6 +12,7 @@ import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
 import { extractPlainText } from "../prosemirrorTextExtractor";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
+import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
@@ -112,6 +113,13 @@ export function DetailsTab({
   onBodySaved,
 }: DetailsTabProps) {
   const { t } = useTranslation();
+  const summaryOwner = useMemo(
+    () => ({
+      projectId: entry.projectId,
+      workspace: getCurrentWorkspaceIdentity(),
+    }),
+    [entry],
+  );
   const emptyContent = !entry.content || entry.content === "{}";
   const [isGenerating, setIsGenerating] = useState(false);
 
@@ -1140,7 +1148,7 @@ export function DetailsTab({
                   const generated = await generateSynopsisFromContent(
                     entry.name,
                     plainText,
-                    entry.projectId,
+                    summaryOwner,
                   );
                   onSummaryChange(generated);
                 } catch {

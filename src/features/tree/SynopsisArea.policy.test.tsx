@@ -7,7 +7,9 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { loadSceneContent } from "./api";
 
 const generate = vi.hoisted(() => vi.fn(async () => "生成されたあらすじ"));
 const update = vi.hoisted(() => vi.fn(async () => undefined));
@@ -60,7 +62,10 @@ const setPolicy = (aiPolicy: string) =>
   });
 const generateButton = () => screen.queryByTitle("tree.synopsis.generateTitle");
 
+const workspace = { path: "/a", openRevision: 1 };
+afterEach(() => setCurrentWorkspaceIdentity(null));
 beforeEach(() => {
+  setCurrentWorkspaceIdentity(workspace);
   generate.mockClear();
   update.mockClear();
   node.synopsis = "";
@@ -84,8 +89,35 @@ describe("SynopsisArea AI generation and the AI policy", () => {
     await waitFor(() =>
       expect(update).toHaveBeenCalledWith("s1", "生成されたあらすじ"),
     );
-    expect(generate).toHaveBeenCalledWith("場面", "本文", "scene-owner");
+    expect(generate).toHaveBeenCalledWith("場面", "本文", {
+      projectId: "scene-owner",
+      workspace,
+    });
   });
+
+  it.each([false, true])(
+    "keeps the owner from before the first body read (overwrite=%s)",
+    async (overwrite) => {
+      setPolicy(policy(true));
+      if (overwrite) node.synopsis = "今のあらすじ";
+      vi.mocked(loadSceneContent).mockImplementationOnce(async () => {
+        setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
+        return "本文";
+      });
+      generate.mockRejectedValueOnce(new Error());
+      render(<SynopsisArea nodeId="s1" />);
+      fireEvent.click(generateButton() as HTMLElement);
+      if (overwrite)
+        fireEvent.click(await screen.findByText("tree.synopsis.overwrite"));
+      await waitFor(() =>
+        expect(generate).toHaveBeenCalledWith("場面", "本文", {
+          projectId: "scene-owner",
+          workspace,
+        }),
+      );
+      expect(update).not.toHaveBeenCalled();
+    },
+  );
 
   it("does not generate from the overwrite button once the policy turns off", async () => {
     node.synopsis = "今のあらすじ";

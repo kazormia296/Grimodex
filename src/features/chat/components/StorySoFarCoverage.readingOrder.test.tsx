@@ -8,6 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import * as chatApi from "@/features/chat/chatApi";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import * as treeApi from "@/features/tree/api";
 import * as policyGuard from "@/features/ai-policy/policyGuard";
 import { useSceneStore } from "@/features/tree/store";
@@ -45,14 +46,18 @@ function node(
 describe("StorySoFarCoverage reading order", () => {
   afterEach(() => {
     cleanup();
+    setCurrentWorkspaceIdentity(null);
     vi.restoreAllMocks();
   });
 
   it("generates only for preceding scenes in reading order, using their owner", async () => {
     vi.spyOn(policyGuard, "blockIfPolicyOff").mockReturnValue(false);
-    vi.spyOn(treeApi, "loadSceneContents").mockResolvedValue(
-      new Map([["c1s1", "本文"]]),
-    );
+    const workspace = { path: "/a", openRevision: 1 };
+    setCurrentWorkspaceIdentity(workspace);
+    vi.spyOn(treeApi, "loadSceneContents").mockImplementationOnce(async () => {
+      setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
+      return new Map([["c1s1", "本文"]]);
+    });
     const generate = vi
       .spyOn(chatApi, "generateSynopsisFromContent")
       .mockRejectedValue(new Error());
@@ -90,6 +95,9 @@ describe("StorySoFarCoverage reading order", () => {
     fireEvent.click(screen.getByText("storySoFar: 0/1"));
     fireEvent.click(await screen.findByText("chat.storySoFar.generateAll"));
     await waitFor(() => expect(generate).toHaveBeenCalledTimes(1));
-    expect(generate).toHaveBeenCalledWith("c1s1", "本文", "project-1");
+    expect(generate).toHaveBeenCalledWith("c1s1", "本文", {
+      projectId: "project-1",
+      workspace,
+    });
   });
 });

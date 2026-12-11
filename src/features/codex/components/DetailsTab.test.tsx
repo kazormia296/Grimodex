@@ -8,6 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import * as chatApi from "@/features/chat/chatApi";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import * as policyGuard from "@/features/ai-policy/policyGuard";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "../api";
@@ -205,9 +206,12 @@ describe("DetailsTab Phase preview", () => {
     discardAllAutoSaves();
     useEditorSessionStore.getState().resetForProject();
     vi.restoreAllMocks();
+    setCurrentWorkspaceIdentity(null);
   });
 
-  it("概要を生成するときは項目の名前・本文・作品 ID を一緒に渡す", async () => {
+  it("概要を生成するときは表示した項目の名前・本文・持ち主を一緒に渡す", async () => {
+    const workspace = { path: "/a", openRevision: 1 };
+    setCurrentWorkspaceIdentity(workspace);
     codexState.previewPhaseByEntry = {};
     phaseState.phasesByEntry = { "entry-1": [] };
     vi.spyOn(policyGuard, "blockIfPolicyOff").mockReturnValue(false);
@@ -223,9 +227,13 @@ describe("DetailsTab Phase preview", () => {
         onContentChange={vi.fn()}
       />,
     );
+    setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
     fireEvent.click(screen.getByTestId("codex-generate-summary"));
     await waitFor(() => expect(onSummaryChange).toHaveBeenCalledWith("概要"));
-    expect(generate).toHaveBeenCalledWith(entry.name, "本文", entry.projectId);
+    expect(generate).toHaveBeenCalledWith(entry.name, "本文", {
+      projectId: entry.projectId,
+      workspace,
+    });
   });
 
   it("forces the content editor read-only while previewing an exact Phase", () => {

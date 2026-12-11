@@ -8,6 +8,7 @@ import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTi
 import { loadSceneContents } from "@/features/tree/api";
 import { prosemirrorToText } from "@/lib/prosemirror";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
+import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { toast } from "sonner";
@@ -64,7 +65,14 @@ export function StorySoFarCoverage() {
   const handleGenerateAll = useCallback(async () => {
     if (blockIfPolicyOff("bodyWrite")) return;
     if (blockIfUnlicensed()) return;
-    const missing = precedingScenes.filter((n) => !n.synopsis?.trim());
+    const workspace = getCurrentWorkspaceIdentity();
+    const missing = precedingScenes
+      .filter((n) => !n.synopsis?.trim())
+      .map(({ id, title, projectId }) => ({
+        id,
+        title,
+        owner: { projectId, workspace },
+      }));
     setTotal(missing.length);
     setProgress(0);
     setFailedCount(0);
@@ -84,7 +92,7 @@ export function StorySoFarCoverage() {
           const synopsis = await generateSynopsisFromContent(
             scene.title,
             content,
-            scene.projectId,
+            scene.owner,
           );
           await updateSynopsis(scene.id, synopsis.trim());
         }

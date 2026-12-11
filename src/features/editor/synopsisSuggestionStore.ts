@@ -7,6 +7,7 @@ import {
 } from "@/features/tree/treeProjection";
 import { loadSceneContent } from "@/features/tree/api";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
+import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
   blockIfPolicyOff,
   isAiFeatureBlockedByPolicy,
@@ -64,6 +65,10 @@ export const useSynopsisSuggestionStore = create<SynopsisSuggestionState>(
       const node = findTreeNodeSummary(id);
       if (!node) return;
       try {
+        const owner = {
+          projectId: node.projectId,
+          workspace: getCurrentWorkspaceIdentity(),
+        };
         const rawContent = await loadSceneContent(id);
         const content = prosemirrorToText(rawContent);
         if (!content?.trim()) {
@@ -73,7 +78,7 @@ export const useSynopsisSuggestionStore = create<SynopsisSuggestionState>(
         const generated = await generateSynopsisFromContent(
           node.title,
           content,
-          node.projectId,
+          owner,
         );
         await updateTreeSynopsis(id, generated.trim());
         toast.success(i18next.t("editor.status.synopsisGenerated"));
