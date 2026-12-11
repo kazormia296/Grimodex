@@ -219,8 +219,7 @@ it.each([false, true])(
     useCodexStore.setState({ entries: [row] });
     list().mockRejectedValueOnce(new Error("read-detail"));
     const result = await create(record);
-    if (record) failed(result);
-    else expect(result).toStrictEqual(expected(false));
+    expect(result).toStrictEqual(expected(record));
     expect(useCodexStore.getState().entries).toEqual([row]);
     expect(useGlobalHistoryStore.getState().past).toMatchObject([
       { entityId: id },
@@ -228,11 +227,11 @@ it.each([false, true])(
     expect(index).toHaveBeenCalledOnce();
     expect(ime).toHaveBeenCalledOnce();
     expect(native).toHaveBeenCalledOnce();
-    expect(version()).not.toHaveBeenCalled();
+    expect(version()).toHaveBeenCalledTimes(record ? 1 : 0);
   },
 );
 
-it("先行一覧に作成行がなければ投影失敗を救済しない", async () => {
+it("先行一覧に作成行がなくても、元の作品と ID の個別版で確認する", async () => {
   const first = deferred<api.CodexEntry[]>();
   list().mockReturnValueOnce(first.promise);
   const panel = useCodexStore.getState().ensureEntriesLoaded();
@@ -242,10 +241,10 @@ it("先行一覧に作成行がなければ投影失敗を救済しない", asyn
   );
   first.resolve([]);
   await panel;
-  failed(await pending, `Created codex entry ${id} not found after reload`);
+  expect(await pending).toStrictEqual(expected(true));
   expect(native).toHaveBeenCalledOnce();
   expect(list()).toHaveBeenCalledOnce();
-  expect(version()).not.toHaveBeenCalled();
+  expect(version()).toHaveBeenCalledExactlyOnceWith("p", id);
   expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
 });
 
@@ -258,7 +257,7 @@ it.each([
   ["空検索", false],
   ["空検索", undefined],
 ] as const)(
-  "後発の %s が先に完了した場合の不在文言（記録 %s）",
+  "後発の %s が先に完了しても記録時だけ直接確認する（記録 %s）",
   async (action, record) => {
     const first = deferred<api.CodexEntry[]>();
     list().mockReturnValueOnce(first.promise);
@@ -275,20 +274,17 @@ it.each([
       await store.loadEntries({ afterWrite: () => true });
     else store.resetForProject();
     first.resolve([row]);
-    failed(
-      await pending,
-      record
-        ? i18next.t("common.error")
-        : `Created codex entry ${id} not found after reload`,
-    );
+    const result = await pending;
+    if (record) expect(result).toStrictEqual(expected(true));
+    else failed(result, `Created codex entry ${id} not found after reload`);
     expect(list()).toHaveBeenCalledTimes(action === "reset" ? 1 : 2);
     expect(useCodexStore.getState().entries).toEqual([]);
     expect(native).toHaveBeenCalledOnce();
-    expect(version()).not.toHaveBeenCalled();
+    expect(version()).toHaveBeenCalledTimes(record ? 1 : 0);
   },
 );
 
-it("相乗りした履歴の owner が離脱して未適用なら不在を断定しない", async () => {
+it("相乗りした履歴の owner が離脱して未適用でも個別版で確認する", async () => {
   const first = deferred<api.CodexEntry[]>();
   list().mockReturnValueOnce(first.promise);
   const history = useCodexStore
@@ -300,13 +296,55 @@ it("相乗りした履歴の owner が離脱して未適用なら不在を断定
   );
   first.resolve([row]);
   await history;
-  failed(await pending);
+  expect(await pending).toStrictEqual(expected(true));
   expect(list()).toHaveBeenCalledOnce();
   expect(native).toHaveBeenCalledOnce();
-  expect(version()).not.toHaveBeenCalled();
+  expect(version()).toHaveBeenCalledExactlyOnceWith("p", id);
 });
 
-it("一覧の公開直後、writer が読む前に別の表示に変わっても不在を断定しない", async () => {
+it.each([2, 3])(
+  "相乗り先が拒否を吸収して古い行が残っても個別版 %s だけで判定する",
+  async (v) => {
+    useCodexStore.setState({ entries: [row] });
+    const first = deferred<void>();
+    list().mockImplementationOnce(async () => {
+      await first.promise;
+      throw new Error("read-detail");
+    });
+    let current = true;
+    const history = useCodexStore
+      .getState()
+      .loadEntries({ afterWrite: () => current });
+    version().mockResolvedValueOnce(v);
+    const pending = executeTool(
+      tool,
+      "call",
+      { name: params.name, type: params.type },
+      grant,
+      { includeSourceBasis: true },
+    );
+    await vi.waitFor(() =>
+      expect(useCodexStore.getState().loadEntries).toHaveBeenCalledTimes(2),
+    );
+    current = false;
+    first.resolve();
+    await history;
+    const result = await pending;
+    if (v === commit.version) expect(result).toStrictEqual(expected(true));
+    else failed(result);
+    expect(useCodexStore.getState().entries).toStrictEqual([row]);
+    expect(useGlobalHistoryStore.getState().past).toMatchObject([
+      { entityId: id },
+    ]);
+    expect(index).toHaveBeenCalledExactlyOnceWith(id);
+    expect(ime).toHaveBeenCalledExactlyOnceWith("p");
+    expect(list()).toHaveBeenCalledOnce();
+    expect(native).toHaveBeenCalledOnce();
+    expect(version()).toHaveBeenCalledExactlyOnceWith("p", id);
+  },
+);
+
+it("一覧の公開直後、writer が読む前に別の表示に変わっても個別版で確認する", async () => {
   const first = deferred<api.CodexEntry[]>();
   list().mockReturnValueOnce(first.promise).mockResolvedValueOnce([]);
   const pending = create(true);
@@ -318,10 +356,10 @@ it("一覧の公開直後、writer が読む前に別の表示に変わっても
     }
   });
   first.resolve([row]);
-  failed(await pending);
+  expect(await pending).toStrictEqual(expected(true));
   expect(list()).toHaveBeenCalledTimes(2);
   expect(native).toHaveBeenCalledOnce();
-  expect(version()).not.toHaveBeenCalled();
+  expect(version()).toHaveBeenCalledExactlyOnceWith("p", id);
 });
 
 it.each([true, false])(
@@ -347,16 +385,16 @@ it.each([true, false])(
   },
 );
 
-it("一覧の取得中に選択だけが変わっても、採用した空の一覧は区別する", async () => {
+it("一覧の取得中に選択だけが変わっても、空の一覧と受領は独立する", async () => {
   const first = deferred<api.CodexEntry[]>();
   list().mockReturnValueOnce(first.promise);
   const pending = create(true);
   await vi.waitFor(() => expect(list()).toHaveBeenCalledOnce());
   useCodexStore.getState().requestSelectEntry("other");
   first.resolve([]);
-  failed(await pending, `Created codex entry ${id} not found after reload`);
+  expect(await pending).toStrictEqual(expected(true));
   expect(native).toHaveBeenCalledOnce();
-  expect(version()).not.toHaveBeenCalled();
+  expect(version()).toHaveBeenCalledExactlyOnceWith("p", id);
 });
 
 it.each(["project", "workspace"])(
@@ -368,7 +406,10 @@ it.each(["project", "workspace"])(
       return commit;
     });
     list().mockResolvedValueOnce([]);
-    failed(await create(true));
+    failed(
+      await create(true),
+      "Timelapse genesis barrier for Project p: mutation authority is not current",
+    );
     expect(native).toHaveBeenCalledOnce();
     expect(list()).toHaveBeenCalledOnce();
     expect(version()).not.toHaveBeenCalled();
@@ -381,9 +422,15 @@ it.each(["一覧拒否", "別 ID の応答"])(
     if (reason === "一覧拒否")
       list().mockRejectedValueOnce(new Error("read-detail"));
     else native.mockResolvedValueOnce({ ...commit, entityId: "other" });
-    failed(await create(true));
+    const result = await create(true);
+    if (reason === "一覧拒否") {
+      expect(result).toStrictEqual(expected(true));
+      expect(version()).toHaveBeenCalledExactlyOnceWith("p", id);
+    } else {
+      failed(result);
+      expect(version()).not.toHaveBeenCalled();
+    }
     expect(native).toHaveBeenCalledOnce();
-    expect(version()).not.toHaveBeenCalled();
   },
 );
 
@@ -537,13 +584,23 @@ it("同じ toolCallId の別 execution の受領を流用しない", async () =>
   expect(version()).toHaveBeenCalledTimes(2);
 });
 
-it.each(["confirmed", "stop", "later-version", "rejected", "search-pending"])(
+const loopOutcomes = [
+  "confirmed",
+  "stop",
+  "later-version",
+  "rejected",
+  "search-pending",
+  "filtered",
+  "filtered-back",
+  "filtered-back-rejected",
+];
+it.each(loopOutcomes)(
   "loop のモデル本文・checkpoint・画面要約（%s）",
   async (outcome) => {
     let aborted = false;
     version().mockImplementationOnce(async () => {
       aborted = outcome === "stop";
-      if (outcome === "rejected") throw new Error("read-detail");
+      if (outcome.endsWith("rejected")) throw new Error("read-detail");
       return outcome === "later-version" ? 3 : 2;
     });
     const send = vi
@@ -557,7 +614,17 @@ it.each(["confirmed", "stop", "later-version", "rejected", "search-pending"])(
     const checkpoint = vi.fn();
     const first = deferred<api.CodexEntry[]>();
     const later = deferred<api.CodexEntry[]>();
-    if (outcome === "search-pending") list().mockReturnValueOnce(first.promise);
+    const filtered = outcome.startsWith("filtered");
+    const other = { ...row, id: "other", type: "other" };
+    if (filtered) {
+      useCodexStore.setState({
+        entries: [other],
+        selectedEntry: other,
+        filterType: other.type,
+      });
+    }
+    if (outcome === "search-pending" || filtered)
+      list().mockReturnValueOnce(first.promise);
     const pending = runAgentLoop({
       messages: [],
       tools: [
@@ -586,8 +653,28 @@ it.each(["confirmed", "stop", "later-version", "rejected", "search-pending"])(
       );
       search = useCodexStore.getState().search("N");
       first.resolve([row]);
+    } else if (filtered) {
+      await vi.waitFor(() => expect(list()).toHaveBeenCalledOnce());
+      const store = useCodexStore.getState();
+      expect(store.pendingEntryId).toBeNull();
+      if (outcome.startsWith("filtered-back")) {
+        // MobileWorkspaceSurfaces の onClearSelection と同じ順。
+        store.clearPendingEntry();
+        store.setSelectedEntry(null);
+      }
+      first.resolve([other]);
     }
     const result = await pending;
+    if (filtered) {
+      expect(list()).toHaveBeenCalledExactlyOnceWith("p", "other");
+      expect(useCodexStore.getState()).toMatchObject({
+        entries: [other],
+        selectedEntry: outcome === "filtered" ? other : null,
+        filterType: "other",
+        isLoading: false,
+      });
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+    }
     if (search) {
       expect(useCodexStore.getState()).toMatchObject({
         entries: [],
@@ -604,8 +691,8 @@ it.each(["confirmed", "stop", "later-version", "rejected", "search-pending"])(
         "N",
         "p",
       );
-      expect(version()).not.toHaveBeenCalled();
     }
+    expect(version()).toHaveBeenCalledExactlyOnceWith("p", id);
     expect(native).toHaveBeenCalledOnce();
     if (outcome === "stop") {
       expect(result.toolCallRecords).toEqual([]);
@@ -613,7 +700,8 @@ it.each(["confirmed", "stop", "later-version", "rejected", "search-pending"])(
       expect(send).toHaveBeenCalledOnce();
       expect(checkpoint).not.toHaveBeenCalled();
     } else {
-      const isError = outcome !== "confirmed";
+      const isError =
+        outcome === "later-version" || outcome.endsWith("rejected");
       const { content, summary, tokensUsed } = isError
         ? { content: null, summary: i18next.t("common.error"), tokensUsed: 0 }
         : expected(true);

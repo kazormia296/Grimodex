@@ -61,7 +61,6 @@ import { UNSUPPORTED_FORESHADOW_SECRET_ERROR } from "./toolWriteInputError";
 import {
   agentCreateCodexEntry,
   agentUpdateCodexEntry,
-  type CodexCreateObservation,
 } from "@/features/agent-writes/codex";
 import { getCodexEntryVersion } from "@/features/codex/version";
 import { agentCreateSnippet } from "@/features/agent-writes/snippet";
@@ -544,11 +543,7 @@ async function createCodexEntryTool(
     if (!requestId) {
       throw new Error("create_codex_entry request identity is missing");
     }
-    const observation: CodexCreateObservation | undefined =
-      context?.includeSourceBasis === true
-        ? { isCurrentOwner: () => isCurrentCodexCreateOwner(owner) }
-        : undefined;
-    const entry = await agentCreateCodexEntry(
+    const result = await agentCreateCodexEntry(
       {
         requestId,
         type,
@@ -571,19 +566,18 @@ async function createCodexEntryTool(
             mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
           }
         : undefined,
-      observation,
+      context?.includeSourceBasis === true,
     );
     let content: { id: string; name: string; type: string };
-    if (observation) {
+    const recorded = "entityId" in result;
+    if (recorded) {
       const id = `codex-entry:${requestId}`;
-      const write = observation.committed;
       if (
         !owner ||
-        !observation.isCurrentOwner() ||
-        observation.reloadFailed ||
-        write?.entityId !== id ||
-        !Number.isSafeInteger(write.version) ||
-        write.version <= 0
+        !isCurrentCodexCreateOwner(owner) ||
+        result.entityId !== id ||
+        !Number.isSafeInteger(result.version) ||
+        result.version <= 0
       ) {
         throw new Error(i18next.t("common.error"));
       }
@@ -591,12 +585,12 @@ async function createCodexEntryTool(
       const version = await getCodexEntryVersion(owner.projectId, id).catch(
         () => 0,
       );
-      if (version !== write.version || !observation.isCurrentOwner()) {
+      if (version !== result.version || !isCurrentCodexCreateOwner(owner)) {
         throw new Error(i18next.t("common.error"));
       }
       content = { id, name, type };
     } else {
-      content = { id: entry.id, name: entry.name, type: entry.type };
+      content = { id: result.id, name: result.name, type: result.type };
     }
     const json = JSON.stringify(content);
     return {
@@ -604,7 +598,7 @@ async function createCodexEntryTool(
       content,
       summary: `Created codex entry '${content.name}' (${content.type})`,
       tokensUsed: countTokens(json),
-      ...(observation ? { exposure: [] } : {}),
+      ...(recorded ? { exposure: [] } : {}),
     };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
