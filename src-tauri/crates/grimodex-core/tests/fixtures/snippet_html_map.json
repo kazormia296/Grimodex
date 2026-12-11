@@ -3,7 +3,7 @@
     "marks-and-entities": [
       "<p>", {"raw":"X","text":"X","pm":1,"kind":"Free"},
       "<!-- note --><strong><em>", {"raw":"&amp;","text":"&","pm":2,"kind":"Free"},
-      "</em><span data-authorship=\"ai\" source=\"ai\" model=\"m>n\">", {"raw":"&#x1F600;","text":"😀","pm":3,"kind":"Covered"},
+      "</em><span data-authorship=\"ai\" source=\"ai\" model=\"m>n\">", {"raw":"&#x1F600;","text":"😀","pm":3,"kind":"Covered","authorship":{"source":"ai","model":"m>n"}},
       "</span></strong>", {"raw":"Y","text":"Y","pm":5,"kind":"Free"},
       "</p><p>", {"raw":"😀","text":"😀","pm":8,"kind":"Free"},
       "<br>", {"raw":"&#128512;","text":"😀","pm":11,"kind":"Free"}, "</p>"
@@ -14,8 +14,8 @@
     ],
     "paragraph-spaces": [
       "<p></p><p>", {"raw":" ","text":" ","pm":3,"kind":"Free"},
-      "<span data-authorship='human' source='human'>", {"raw":" ","text":" ","pm":4,"kind":"Covered"}, "</span>",
-      "<span data-authorship='unknown' source='unknown'>", {"raw":"X","text":"X","pm":5,"kind":"Covered"}, "</span>",
+      "<span data-authorship='human' source='human'>", {"raw":" ","text":" ","pm":4,"kind":"Covered","authorship":{"source":"human"}}, "</span>",
+      "<span data-authorship='unknown' source='unknown'>", {"raw":"X","text":"X","pm":5,"kind":"Covered","authorship":{"source":"unknown"}}, "</span>",
       {"raw":" ","text":" ","pm":6,"kind":"Free"}, "</p>"
     ],
     "scene-break": [
@@ -33,8 +33,8 @@
     ],
     "modified-prose-mention": [
       "<div data-type='generated-prose-block' data-modified='true'><p><span data-type='mention' data-id='007' data-role='target' data-kind='scene'>@007</span>",
-      "<span data-authorship='ai' source='ai' manualoverride='false' originallength='1' traceid='t1'>",
-      {"raw":"Y","text":"Y","pm":3,"kind":"Covered"}, "</span></p></div>"
+      "<span data-authorship='ai' source='ai' manualoverride='false' originallength='1' traceid='t1' timestamp='2026-01-01' chatmessageid='c1' toolname='tool' toolversion='v1'>",
+      {"raw":"Y","text":"Y","pm":3,"kind":"Covered","authorship":{"source":"ai","manualOverride":false,"originalLength":1,"traceId":"t1","timestamp":"2026-01-01","chatMessageId":"c1","toolName":"tool","toolVersion":"v1"}}, "</span></p></div>"
     ],
     "code": [
       "<pre><code>", {"raw":"&lt;","text":"<","pm":1,"kind":"Free"}, "</code></pre><p><code>",
@@ -45,6 +45,12 @@
   "held": {
     "leading-space": {"html":" <p>X</p>","reason":"Unsupported","readerText":" <p>X</p>"},
     "leading-inline": {"html":"<strong>X</strong>","reason":"Unsupported","readerText":"<strong>X</strong>"},
+    "leading-close": {"html":"</p>","reason":"Unsupported","readerText":"</p>"},
+    "leading-incomplete-block": {"html":"<p","reason":"Unsupported","readerText":"<p"},
+    "leading-incomplete-inline": {"html":"<span title='","reason":"Unsupported","readerText":"<span title='"},
+    "plain-prefix-with-nul": {"html":"<prelude>X\u0000","reason":"Unsupported","readerText":"<prelude>X\u0000"},
+    "heading-with-nul": {"html":"<h6>X\u0000</h6>","reason":"Malformed"},
+    "late-extra-close": {"html":"<p>X</p></p>","reason":"Malformed","readerText":"X"},
     "ruby": {"html":"<p><ruby data-base=\"R\" data-annotation=\"r\">R<rp>(</rp><rt>r</rt><rp>)</rp></ruby>Y</p>","reason":"Unsupported","readerText":"Y","node":"ruby"},
     "beat": {"html":"<div data-type=\"scene-beat\" class=\"scene-beat\" data-beat-type=\"free\">B</div><p>Y</p>","reason":"Unsupported","readerText":"BY","node":"sceneBeat"},
     "late-open": {"html":"<p>X</p><p><strong>Y</strong>","reason":"Malformed"},

@@ -343,10 +343,33 @@ fn take_text<'a>(rest: &mut &'a str) -> &'a str {
     text
 }
 
+// readStoredBody.ts の STORED_HTML_START と同じ。形式の識別と投影できるタグの判定は別。
+fn is_stored_html(html: &str) -> bool {
+    [
+        "<p",
+        "<h1",
+        "<h2",
+        "<h3",
+        "<h4",
+        "<h5",
+        "<h6",
+        "<blockquote",
+        "<ul",
+        "<ol",
+        "<pre",
+        "<table",
+        "<div",
+        "<hr",
+    ]
+    .iter()
+    .filter_map(|tag| html.strip_prefix(tag))
+    .any(|tail| tail.starts_with([' ', '\t', '\r', '\n', '\x0c', '/', '>']))
+}
+
 /// 旧 PM writer の text の連結（UTF-16）に限る。atom は PM で 1、旧座標では 0。
 /// 端点を返すのは文書の末尾まで実 reader と対応した場合だけ。
 pub(crate) fn snippet_html_map(html: &str) -> Result<Vec<Letter>, Hold> {
-    if !html.starts_with('<') || html.starts_with("<!") {
+    if !is_stored_html(html) {
         return Err(Unsupported);
     }
     // HTML 入力自体の parse error は、読み飛ばすコメント・atom・属性の中でも同じ。

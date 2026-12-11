@@ -23,13 +23,21 @@ const nodes = {
 
 export const acceptedIds = Object.keys(nodes) as (keyof typeof nodes)[];
 
+type ReaderLetter = {
+  pm: number;
+  text: string;
+  kind: string;
+  authorship?: Record<string, unknown>;
+};
+
 export function checkAccepted(id: keyof typeof nodes) {
-  const parts = cases.accepted[id];
+  const parts: (string | (ReaderLetter & { raw: string }))[] =
+    cases.accepted[id];
   const html = parts
     .map((part) => (typeof part === "string" ? part : part.raw))
     .join("");
   const expected = parts.filter((part) => typeof part !== "string");
-  const actual: { pm: number; text: string; kind: string }[] = [];
+  const actual: ReaderLetter[] = [];
   const structure: string[] = [];
   const doc = read(html);
   if (id === "modified-prose-mention") {
@@ -40,11 +48,7 @@ export function checkAccepted(id: keyof typeof nodes) {
       role: "target",
       kind: "scene",
     });
-    expect(block.child(0).child(1).marks[0].attrs).toMatchObject({
-      manualOverride: false,
-      originalLength: 1,
-      traceId: "t1",
-    });
+    expect(block.child(0).child(1).marks[0].type.name).toBe("authorship");
   }
   doc.descendants((node, pos) => {
     if (!node.isText) {
@@ -52,7 +56,10 @@ export function checkAccepted(id: keyof typeof nodes) {
       return;
     }
     const marks = node.marks.map((mark) => mark.type.name);
-    const kind = marks.includes("authorship")
+    const authorship = node.marks.find(
+      (mark) => mark.type.name === "authorship",
+    );
+    const kind = authorship
       ? "Covered"
       : marks.includes("code")
         ? "Excluded"
@@ -61,12 +68,34 @@ export function checkAccepted(id: keyof typeof nodes) {
       expect(marks.sort()).toEqual(["bold", "italic"]);
     }
     for (const text of node.text!) {
-      actual.push({ pm: pos, text, kind });
+      actual.push({
+        pm: pos,
+        text,
+        kind,
+        ...(authorship && { authorship: { ...authorship.attrs } }),
+      });
       pos += text.length;
     }
   });
   expect(structure).toEqual(nodes[id]);
-  expect(actual).toEqual(
-    expected.map(({ pm, text, kind }) => ({ pm, text, kind })),
+  expect(actual).toStrictEqual(
+    expected.map(({ raw: _raw, ...letter }) =>
+      "authorship" in letter
+        ? {
+            ...letter,
+            authorship: {
+              timestamp: null,
+              model: null,
+              chatMessageId: null,
+              traceId: null,
+              toolName: null,
+              toolVersion: null,
+              manualOverride: false,
+              originalLength: null,
+              ...letter.authorship,
+            },
+          }
+        : letter,
+    ),
   );
 }
