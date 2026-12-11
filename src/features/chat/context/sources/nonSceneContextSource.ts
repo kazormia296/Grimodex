@@ -70,7 +70,6 @@ import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import type { ContextDiagnostic } from "../contextPlannerDeps";
 import {
   orderEntriesByIds,
-  rereadVisibility,
   stripCodexContent,
   toCodexContextIndexEntries,
   uniqueIds,
@@ -108,7 +107,6 @@ export interface AggregatedSceneInput {
 }
 
 export interface AggregatedSceneResult {
-  contentWithoutHiddenPovs?: (hiddenIds: ReadonlySet<string>) => string;
   aggregatedScene: { id: string; title: string; content: string };
   aggregatedDetected: CodexContextEntry[];
 }
@@ -264,7 +262,6 @@ function buildChildrenCtxForEntry(
   entry: Pick<CodexEntry, "id" | "childrenBudget">,
   allEntries: CodexContextEntry[],
   l4Budget: number,
-  hiddenIds: ReadonlySet<string>,
   excludeIds?: Set<string>,
   resolvedById?: ReadonlyMap<string, ResolvedCodexState>,
   exposure?: InjectionExposureEvidence,
@@ -280,13 +277,12 @@ function buildChildrenCtxForEntry(
     AGENT_RUN_NOTIFY_ENABLED && exposure ? ([] as string[]) : undefined;
   for (const descendant of getDescendantsBFS(entry.id, allEntries)) {
     if (excludeIds?.has(descendant.id)) continue;
-    const state = resolvedById?.get(descendant.id);
-    const resolved = hiddenIds.has(descendant.id) ? undefined : state;
+    const resolved = resolvedById?.get(descendant.id);
     const mode = resolved?.contextMode ?? descendant.contextMode;
     if (!canExposeResolvedCodexIdentity(mode, "child")) continue;
 
     const resolvedSummary = contextSummary(descendant, resolved);
-    const resolvedContent = state?.content ?? descendant.content;
+    const resolvedContent = resolved ? resolved.content : descendant.content;
     const summary =
       resolvedSummary?.trim() || extractPlainText(resolvedContent) || "";
     const line =
@@ -295,10 +291,9 @@ function buildChildrenCtxForEntry(
         : `  - ${descendant.name} (${descendant.type}; id: ${descendant.id})`;
     const lineTokens = countTokens(line);
     if (usedTokens + lineTokens > budget) break;
-    usedTokens += lineTokens;
-    if (hiddenIds.has(descendant.id)) continue;
     if (AGENT_RUN_NOTIFY_ENABLED) childIds?.push(descendant.id);
     lines.push(line);
+    usedTokens += lineTokens;
   }
   if (AGENT_RUN_NOTIFY_ENABLED && childIds?.length) {
     if (exposure && inFocus) exposure.focusChildren = childIds;
@@ -404,8 +399,6 @@ async function resolveEntriesForContext(
 async function buildResolvedCodexScopeBlocks(input: {
   request: NonSceneTurnContextRequest;
   selectedEntryId: string;
-  hiddenIds: ReadonlySet<string>;
-  budgetEntries: CodexContextEntry[];
   effectiveEntries: CodexContextEntry[];
   mentionEligibleEntries: CodexContextEntry[];
   identityEligibleEntries: CodexContextEntry[];
@@ -460,9 +453,8 @@ async function buildResolvedCodexScopeBlocks(input: {
       : "";
   const childrenContext = buildChildrenCtxForEntry(
     selected,
-    input.budgetEntries,
+    effectiveEntries,
     60_000,
-    input.hiddenIds,
     new Set([selected.id]),
     resolvedById,
     AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
@@ -489,12 +481,7 @@ async function buildResolvedCodexScopeBlocks(input: {
   selectedPinned = (
     await enrichWithCustomDetails(
       [selectedPinned],
-      [
-        selected,
-        ...identityEligibleEntries.filter(
-          (entry) => !input.hiddenIds.has(entry.id),
-        ),
-      ],
+      [selected, ...identityEligibleEntries],
       resolvedById,
       deps,
     )
@@ -562,10 +549,7 @@ async function buildResolvedCodexScopeBlocks(input: {
     ]),
     { maxDepth: 1 },
   );
-  const visibleRelations = relationContexts.filter(
-    (entry) => !input.hiddenIds.has(entry.id),
-  );
-  const relationExpanded = visibleRelations.map<CodexContext>((entry) => ({
+  const relationExpanded = relationContexts.map<CodexContext>((entry) => ({
     id: entry.id,
     type: entry.type,
     name: entry.name,
@@ -812,7 +796,8 @@ export async function collectNonSceneContext(
     throw new Error("required project context is unavailable");
   }
 
-  let aggregate: AggregatedSceneResult | null = null;
+  let aggregatedScene: AggregatedSceneResult["aggregatedScene"] | null = null;
+  let aggregatedDetected: CodexContextIndexEntry[] = [];
   if (request.scope.kind === "thread") {
     const threadScope = request.scope;
     const memberIds = new Set(
@@ -824,7 +809,7 @@ export async function collectNonSceneContext(
       (node) => node.nodeType === "scene" && memberIds.has(node.id),
     );
     if (descendants.length > 0) {
-      aggregate = await deps.buildAggregatedScene({
+      const result = await deps.buildAggregatedScene({
         anchorId: threadScope.threadId,
         anchorTitle: threadScope.title,
         descendants,
@@ -836,12 +821,16 @@ export async function collectNonSceneContext(
         agentMode: request.agentToolsAvailable,
         injectBeats: request.settings.injectBeats,
       });
+      if (result) {
+        aggregatedScene = result.aggregatedScene;
+        aggregatedDetected = filterDetectedEntries(result.aggregatedDetected);
+      }
     }
   } else if (request.scope.kind === "folder") {
     const folderScope = request.scope;
     const anchor = allNodes.find((node) => node.id === folderScope.folderId);
     if (anchor) {
-      aggregate = await deps.buildAggregatedScene({
+      const result = await deps.buildAggregatedScene({
         anchorId: anchor.id,
         anchorTitle: anchor.title,
         descendants: getDescendantScenesInOrder(allNodes, anchor.id),
@@ -853,9 +842,13 @@ export async function collectNonSceneContext(
         agentMode: request.agentToolsAvailable,
         injectBeats: request.settings.injectBeats,
       });
+      if (result) {
+        aggregatedScene = result.aggregatedScene;
+        aggregatedDetected = filterDetectedEntries(result.aggregatedDetected);
+      }
     }
   } else if (request.scope.kind === "project") {
-    aggregate = await deps.buildAggregatedScene({
+    const result = await deps.buildAggregatedScene({
       anchorId: request.projectId,
       anchorTitle: project?.title ?? "Project",
       descendants: getAllProjectScenesInOrder(allNodes),
@@ -868,10 +861,11 @@ export async function collectNonSceneContext(
       agentMode: request.agentToolsAvailable,
       injectBeats: request.settings.injectBeats,
     });
+    if (result) {
+      aggregatedScene = result.aggregatedScene;
+      aggregatedDetected = filterDetectedEntries(result.aggregatedDetected);
+    }
   }
-  const aggregatedDetected = filterDetectedEntries(
-    aggregate?.aggregatedDetected ?? [],
-  );
 
   const globalAlwaysIndexEntries = effectiveIndexEntries.filter(
     (entry) => entry.contextMode === "always" && !excludedAutoIds.has(entry.id),
@@ -1009,19 +1003,8 @@ export async function collectNonSceneContext(
     ].filter((id) => childContentEligibleIds.has(id)),
   ]);
   const resolvedFull = await resolveFullEntries(contentSeedIds);
-  const {
-    hiddenIds,
-    visible,
-    budgetEntries,
-    byId: effectiveById,
-  } = rereadVisibility(resolvedFull.effective, effectiveIndexById);
-  const aggregatedScene =
-    aggregate?.contentWithoutHiddenPovs && hiddenIds.size
-      ? {
-          ...aggregate.aggregatedScene,
-          content: aggregate.contentWithoutHiddenPovs(hiddenIds),
-        }
-      : aggregate?.aggregatedScene;
+  const effectiveEntries = resolvedFull.effective;
+  const effectiveById = resolvedFull.byId;
   const resolvedContexts = resolvedFull.resolved;
   const automaticChildEntries = childIdentityEligibleIndexEntries.map(
     (entry) => effectiveById.get(entry.id) ?? entry,
@@ -1036,9 +1019,8 @@ export async function collectNonSceneContext(
   const mentionEligibleEntries = mentionEligibleIndexEntries
     .map((entry) => effectiveById.get(entry.id))
     .filter((entry): entry is CodexContextEntry => entry !== undefined);
-  // 関係の枠は元の候補で消費し、除外は展開した後で適用する。
   const identityEligibleEntries = identityEligibleIndexEntries
-    .map((entry) => resolvedFull.byId.get(entry.id))
+    .map((entry) => effectiveById.get(entry.id))
     .filter((entry): entry is CodexContextEntry => entry !== undefined);
 
   const codexBlocks =
@@ -1046,9 +1028,7 @@ export async function collectNonSceneContext(
       ? await buildResolvedCodexScopeBlocks({
           request,
           selectedEntryId: request.scope.entryId,
-          hiddenIds,
-          budgetEntries,
-          effectiveEntries: resolvedFull.effective,
+          effectiveEntries,
           mentionEligibleEntries,
           identityEligibleEntries,
           resolvedById: resolvedContexts.resolvedById,
@@ -1069,14 +1049,13 @@ export async function collectNonSceneContext(
       return null;
     }
     const directChildren = withChildren
-      ? getChildrenFromArray(entry.id, budgetEntries)
+      ? getChildrenFromArray(entry.id, effectiveEntries)
           .filter((child) => !allPinnedIds.has(child.id))
           .filter((child) =>
             canIncludeResolvedCodexContext(child.contextMode, "explicit-pin"),
           )
       : [];
-    const visibleChildren = directChildren.filter(visible);
-    const children = visibleChildren.map<CodexContext>((child) => {
+    const children = directChildren.map<CodexContext>((child) => {
       const aliases = parseAliases(child.aliases);
       const tags = parseTags(child.tagsCache);
       const childResolved = resolvedContexts.resolvedById.get(child.id);
@@ -1103,7 +1082,6 @@ export async function collectNonSceneContext(
       entry,
       automaticChildEntries,
       l4Budget,
-      hiddenIds,
       automaticChildExclusions,
       resolvedContexts.resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
@@ -1157,8 +1135,7 @@ export async function collectNonSceneContext(
     ...manualDirectChildIds,
     ...(codexBlocks?.selectedPinned ? [codexBlocks.selectedPinned.id] : []),
   ]);
-  const visibleIndexEntries = effectiveIndexEntries.filter(visible);
-  const detailReferenceEntries = visibleIndexEntries.filter(
+  const detailReferenceEntries = effectiveIndexEntries.filter(
     (entry) =>
       (!excludedAutoIds.has(entry.id) &&
         canExposeResolvedCodexIdentity(
@@ -1271,7 +1248,6 @@ export async function collectNonSceneContext(
       entry,
       automaticChildEntries,
       l4Budget,
-      hiddenIds,
       allPinnedIds,
       resolvedContexts.resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
@@ -1294,7 +1270,7 @@ export async function collectNonSceneContext(
 
   const mapBoardMarkdown = await deps.loadMapBoardMarkdown(
     request,
-    mapIdentityEligibleIndexEntries.filter(visible),
+    mapIdentityEligibleIndexEntries,
   );
   let activeTabContent: BuildSystemPromptInput["activeTabContent"];
   try {
@@ -1405,7 +1381,6 @@ export async function collectNonSceneContext(
             ]
           : undefined,
       alwaysEntryIds: globalAlwaysIndexEntries
-        .filter(visible)
         .filter((entry) => !mergedPinnedIds.has(entry.id))
         .map((entry) => entry.id),
       contextTemporal,

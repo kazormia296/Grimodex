@@ -2,29 +2,6 @@ import type {
   CodexContextEntry,
   CodexContextMetadataEntry,
 } from "@/features/codex/api";
-import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
-
-export function rereadVisibility(
-  entries: CodexContextEntry[],
-  index: ReadonlyMap<string, CodexContextIndexEntry>,
-) {
-  const hiddenIds = new Set(
-    entries
-      .filter((entry) => isCodexContextModeHiddenFromAi(entry.contextMode))
-      .map((entry) => entry.id),
-  );
-  const visible = ({ id }: { id: string }) => !hiddenIds.has(id);
-  // 子の予算計算だけは、除外で空いた枠を詰めず元の候補を数える。
-  const budgetEntries = hiddenIds.size
-    ? entries.map((e) => (visible(e) ? e : (index.get(e.id) ?? e)))
-    : entries;
-  return {
-    hiddenIds,
-    visible,
-    budgetEntries,
-    byId: entriesById(entries.filter(visible)),
-  };
-}
 
 const EMPTY_CODEX_CONTENT = "{}";
 

@@ -97,7 +97,6 @@ import { CHAT_APPROVED_CODEX_RANK_ENABLED } from "../approvedCodexRankAvailabili
 import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import {
   orderEntriesByIds,
-  rereadVisibility,
   stripCodexContent,
   toCodexContextIndexEntries,
   uniqueIds,
@@ -201,7 +200,6 @@ export interface SceneContextSourceDeps {
     request: SceneTurnContextRequest;
     language: string;
     codexNames: Map<string, string>;
-    hiddenIds: ReadonlySet<string>;
     sceneCodexIds: string[];
     mentionedCodexIds: string[];
     exposure?: InjectionExposureEvidence;
@@ -446,7 +444,6 @@ function buildChildrenContextForEntry(
   entry: Pick<CodexContextEntry, "id" | "childrenBudget">,
   allEntries: CodexContextEntry[],
   l4Budget: number,
-  hiddenIds: ReadonlySet<string>,
   excludeIds?: Set<string>,
   resolvedById?: ReadonlyMap<
     string,
@@ -464,13 +461,12 @@ function buildChildrenContextForEntry(
     AGENT_RUN_NOTIFY_ENABLED && exposure ? ([] as string[]) : undefined;
   for (const descendant of getDescendantsBFS(entry.id, allEntries)) {
     if (excludeIds?.has(descendant.id)) continue;
-    const state = resolvedById?.get(descendant.id);
-    const resolved = hiddenIds.has(descendant.id) ? undefined : state;
+    const resolved = resolvedById?.get(descendant.id);
     const mode = resolved?.contextMode ?? descendant.contextMode;
     if (!canExposeResolvedCodexIdentity(mode, "child")) continue;
 
     const resolvedSummary = contextSummary(descendant, resolved);
-    const resolvedContent = state?.content ?? descendant.content;
+    const resolvedContent = resolved ? resolved.content : descendant.content;
     const summary =
       resolvedSummary?.trim() || extractPlainText(resolvedContent) || "";
     const line =
@@ -479,10 +475,9 @@ function buildChildrenContextForEntry(
         : `  - ${descendant.name} (${descendant.type}; id: ${descendant.id})`;
     const lineTokens = countTokens(line);
     if (usedTokens + lineTokens > budget) break;
-    usedTokens += lineTokens;
-    if (hiddenIds.has(descendant.id)) continue;
     if (AGENT_RUN_NOTIFY_ENABLED) childIds?.push(descendant.id);
     lines.push(line);
+    usedTokens += lineTokens;
   }
   if (AGENT_RUN_NOTIFY_ENABLED && childIds?.length) {
     exposure?.children.set(entry.id, childIds);
@@ -863,7 +858,7 @@ export async function collectSceneContext(
     );
   if (AGENT_RUN_NOTIFY_ENABLED)
     deps.injectionExposure?.read(loadedEntries, resolvedById, phasesByEntry);
-  const rereadEntries = loadedEntries.map((entry) => {
+  const effectiveEntries = loadedEntries.map((entry) => {
     const resolved = resolvedById.get(entry.id);
     return resolved
       ? materializeResolvedCodexContext(
@@ -873,18 +868,10 @@ export async function collectSceneContext(
         )
       : entry;
   });
-  const {
-    hiddenIds,
-    visible,
-    budgetEntries,
-    byId: effectiveEntryById,
-  } = rereadVisibility(rereadEntries, effectiveIndexById);
-  for (const id of hiddenIds) {
-    effectiveIndexById.delete(id);
-    contextEligibleIds.delete(id);
-  }
-  const visibleDetails = detailReferenceEntries.filter(visible);
   const contextTemporalBySourceId = indexContextTemporalBySourceId;
+  const effectiveEntryById = new Map(
+    effectiveEntries.map((entry) => [entry.id, entry]),
+  );
   const automaticChildEntries = childTraversalEntries.map(
     (entry) => effectiveEntryById.get(entry.id) ?? entry,
   );
@@ -922,7 +909,6 @@ export async function collectSceneContext(
       full,
       automaticChildEntries,
       l4Budget,
-      hiddenIds,
       allPinnedIds,
       resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
@@ -932,7 +918,7 @@ export async function collectSceneContext(
   deps.markStart("buildSceneCtx.enrichWithCustomDetails");
   const enrichedCodexEntries = await enrichWithCustomDetails(
     withChildren,
-    visibleDetails,
+    detailReferenceEntries,
     resolvedById,
     deps,
   );
@@ -954,14 +940,13 @@ export async function collectSceneContext(
       return null;
     }
     const directChildren = withChildren
-      ? getChildrenFromArray(entry.id, budgetEntries)
+      ? getChildrenFromArray(entry.id, effectiveEntries)
           .filter((child) => !allPinnedIds.has(child.id))
           .filter((child) =>
             canIncludeResolvedCodexContext(child.contextMode, "explicit-pin"),
           )
       : [];
-    const visibleChildren = directChildren.filter(visible);
-    const children = visibleChildren.map<CodexContext>((child) => {
+    const children = directChildren.map<CodexContext>((child) => {
       const aliases = parseAliases(child.aliases);
       const tags = parseTags(child.tagsCache);
       const childResolved = resolvedById.get(child.id);
@@ -988,7 +973,6 @@ export async function collectSceneContext(
       entry,
       automaticChildEntries,
       l4Budget,
-      hiddenIds,
       automaticChildExclusions,
       resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
@@ -1027,7 +1011,7 @@ export async function collectSceneContext(
   );
   const enrichedPinnedContexts = await enrichWithCustomDetails(
     pinnedContextsToEnrich,
-    visibleDetails,
+    detailReferenceEntries,
     resolvedById,
     deps,
   );
@@ -1057,7 +1041,6 @@ export async function collectSceneContext(
   // UI lists deduplicate mentioned-vs-always, but priority is semantic. An
   // effective always entry remains always even when its name also matched.
   const alwaysEntryIdsForPrompt = alwaysCodexIndex
-    .filter(visible)
     .filter((entry) => !explicitPinnedIds.has(entry.id))
     .map((entry) => entry.id);
 
@@ -1188,7 +1171,7 @@ export async function collectSceneContext(
       () =>
         deps.loadMapBoardMarkdown(
           request,
-          mapIdentityEligibleIndexEntries.filter(visible),
+          mapIdentityEligibleIndexEntries,
           AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
         ),
       undefined,
@@ -1485,24 +1468,23 @@ export async function collectSceneContext(
   );
 
   if (l4SeedIds.size > 0) {
-    const seeds = [...l4SeedIds].filter((id) => !hiddenIds.has(id));
-    const relationExpansionEntries = relationTraversalEntries
-      .filter(
-        (entry) =>
-          visible(entry) &&
-          (l4SeedIds.has(entry.id) || relationContextIds.has(entry.id)),
-      )
-      .map((entry) => effectiveEntryById.get(entry.id) ?? entry);
+    const relationExpansionEntries = relationTraversalEntries.map(
+      (entry) => effectiveEntryById.get(entry.id) ?? entry,
+    );
+    const excludedRelationIds = new Set([
+      ...l4SeedIds,
+      ...collectBudgetedDescendantIds(l4SeedIds, childTraversalEntries),
+    ]);
     const expanded = expandCodexRelationsBFS(
-      seeds,
+      [...l4SeedIds],
       relations,
       relationExpansionEntries,
-      l4SeedIds,
+      excludedRelationIds,
       { maxDepth: 1 },
     );
     relationCodexEntries = expanded.length > 0 ? expanded : undefined;
     const intra = collectIntraContextRelations(
-      seeds,
+      [...l4SeedIds],
       relations,
       relationTraversalEntries,
     );
@@ -1526,11 +1508,10 @@ export async function collectSceneContext(
               ? { exposure: deps.injectionExposure }
               : {}),
             language: project?.language ?? "ja",
-            hiddenIds,
             codexNames: new Map(
-              relationTraversalEntries
-                .filter(visible)
-                .map((entry) => [entry.id, entry.name] as const),
+              relationTraversalEntries.map(
+                (entry) => [entry.id, entry.name] as const,
+              ),
             ),
             sceneCodexIds: codexEntries.map((entry) => entry.id),
             mentionedCodexIds: Array.from(
@@ -1567,12 +1548,10 @@ export async function collectSceneContext(
     scenePovEntry && !isCodexContextModeHiddenFromAi(scenePovEntry.contextMode)
       ? scenePovEntry.name?.trim() || undefined
       : undefined;
-  const visibleLinks = eligibleSemanticLinks.filter(
-    (link) => !hiddenIds.has(link.entryId),
-  );
   const sceneWithSemanticLinks = {
     ...scene,
-    semanticLinks: visibleLinks.length > 0 ? visibleLinks : undefined,
+    semanticLinks:
+      eligibleSemanticLinks.length > 0 ? eligibleSemanticLinks : undefined,
     povName: scenePovName,
   };
 
