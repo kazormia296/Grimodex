@@ -17,12 +17,14 @@ import { codexContextSummary } from "../context/types";
 interface ChatPillSummaryProps {
   id: string;
   projectId: string;
+  parentId?: string | null;
   pinned: boolean;
 }
 
 export function ChatPillSummary({
   id,
   projectId,
+  parentId,
   pinned,
 }: ChatPillSummaryProps) {
   const present = useIsPresent();
@@ -37,6 +39,9 @@ export function ChatPillSummary({
       !s.threadFocusOverride && s.chatScope === "codex" && !!s.scopeAnchorId,
   );
   const phaseRows = usePhaseStore((s) => s.phasesByEntry[id]);
+  const parentPhases = usePhaseStore((s) =>
+    parentId == null ? undefined : s.phasesByEntry[parentId],
+  );
   const sceneTimeIndex = usePhaseStore((s) => s.sceneTimeIndex);
   const resolutionMode = usePhaseStore(readAiPhaseModeValue);
   const readable = present && projectId === activeProject;
@@ -47,8 +52,23 @@ export function ChatPillSummary({
       : sceneId?.trim()
         ? { kind: "scene", sceneId }
         : { kind: "base" };
-    return { anchor, phaseRows, sceneTimeIndex, resolutionMode, readable };
-  }, [latest, sceneId, phaseRows, sceneTimeIndex, resolutionMode, readable]);
+    return {
+      anchor,
+      phaseRows,
+      parentPhases,
+      sceneTimeIndex,
+      resolutionMode,
+      readable,
+    };
+  }, [
+    latest,
+    sceneId,
+    phaseRows,
+    parentPhases,
+    sceneTimeIndex,
+    resolutionMode,
+    readable,
+  ]);
   const [result, setResult] = useState<{
     owner: typeof owner;
     summary: string;
@@ -57,25 +77,35 @@ export function ChatPillSummary({
     if (!owner.readable) return;
     let open = true;
     async function read() {
-      const entries = await listCodexEntriesForContextByIds(projectId, [id]);
+      const ids = parentId == null ? [id] : [id, parentId];
+      const entries = await listCodexEntriesForContextByIds(projectId, ids);
       if (
         !open ||
-        entries.length !== 1 ||
-        entries[0]?.id !== id ||
-        entries[0].projectId !== projectId
+        entries.length !== ids.length ||
+        !ids.every((key) =>
+          entries.some((e) => e.id === key && e.projectId === projectId),
+        ) ||
+        (parentId != null &&
+          entries.find((e) => e.id === id)?.parentId !== parentId)
       )
         return;
-      const phases = await listPhasesByEntryIds([id]);
-      if (!open || phases.some((p) => p.entryId !== id)) return;
+      const phases = await listPhasesByEntryIds(ids);
+      if (!open || phases.some((p) => !ids.includes(p.entryId))) return;
       const { resolvedById, phasesByEntry } = resolveCodexContextsForAi({
         ...owner,
         entries,
         phases,
       });
+      const closed = listEntryIdsClosedForAi({ ...owner, phasesByEntry });
       const state = resolvedById.get(id);
       if (
         !state ||
-        listEntryIdsClosedForAi({ ...owner, phasesByEntry }).has(id) ||
+        ids.some((key) => closed.has(key)) ||
+        (parentId != null &&
+          !canIncludeResolvedCodexContext(
+            resolvedById.get(parentId)?.contextMode ?? "hidden",
+            "explicit-pin",
+          )) ||
         !canIncludeResolvedCodexContext(
           state.contextMode,
           pinned ? "explicit-pin" : "current-mention",
@@ -100,6 +130,6 @@ export function ChatPillSummary({
     return () => {
       open = false;
     };
-  }, [owner, id, projectId, pinned]);
+  }, [owner, id, parentId, projectId, pinned]);
   return result?.owner === owner ? result.summary : null;
 }

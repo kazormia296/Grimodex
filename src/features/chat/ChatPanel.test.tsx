@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { useState } from "react";
 import { render, screen, waitFor, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
@@ -275,9 +276,16 @@ describe("ChatPanel", () => {
     vi.clearAllMocks();
   });
 
-  it.each([false, true])(
-    "開いた概要だけが保存・Undo・Redo に追従しプレビューと一致する（グループ=%s）",
-    async (grouped) => {
+  it.each(
+    [false, true].flatMap((grouped) =>
+      ["保存・Undo・Redo", "固定親", "パネル切替"].map((scenario) => ({
+        grouped,
+        scenario,
+      })),
+    ),
+  )(
+    "開いた概要がプレビューと一致する（$scenario、グループ=$grouped）",
+    async ({ grouped, scenario }) => {
       const user = userEvent.setup();
       const savedChat = useChatStore.getState();
       const savedPhase = usePhaseStore.getState();
@@ -309,8 +317,13 @@ describe("ChatPanel", () => {
           projectId: "proj-1",
           parentId: name === "子" ? "固定" : null,
           type: "character",
-          contextMode: "mentioned",
-          summary: "基点",
+          contextMode:
+            scenario === "固定親" && name === "固定"
+              ? "hidden"
+              : scenario === "固定親" && name === "子"
+                ? "suppress"
+                : "mentioned",
+          summary: scenario === "固定親" && name === "子" ? "旧子" : "基点",
           content: "{}",
           childrenBudget: "compact",
           createdAt: "",
@@ -332,7 +345,8 @@ describe("ChatPanel", () => {
           anchorNodeId: "anchor",
           label: "段階",
           summaryOverride: `旧${e.name}`,
-          contextModeOverride: null,
+          contextModeOverride:
+            scenario === "固定親" && e.id === "固定" ? "mentioned" : null,
           contentOverride: summaryDocFromPlain(`本文${e.name}`),
           createdAt: "",
           updatedAt: "",
@@ -400,7 +414,20 @@ describe("ChatPanel", () => {
           });
         },
       );
-      const view = render(<ChatPanel />);
+      function PanelSlot() {
+        const [active, setActive] = useState(true);
+        return (
+          <>
+            <button onClick={() => setActive(!active)}>パネル切替</button>
+            <div hidden={!active}>
+              <ChatPanel isActive={active} />
+            </div>
+          </>
+        );
+      }
+      const view = render(
+        scenario === "パネル切替" ? <PanelSlot /> : <ChatPanel />,
+      );
       try {
         act(() =>
           vi.mocked(ChatInput).mock.lastCall![0].onDetectedEntries!(["入力"]),
@@ -424,6 +451,69 @@ describe("ChatPanel", () => {
         expect(bodies.mock.calls.every(([, ids]) => ids.length !== 1)).toBe(
           true,
         );
+        if (scenario === "固定親") {
+          await user.hover(button("子"));
+          expect(await screen.findByText("旧子")).toBeVisible();
+          const preview = () => useChatStore.getState().buildPreviewPrompt();
+          expect((await preview()).prompt).toContain("Summary: 旧子");
+          for (const change of ["軸", "削除"]) {
+            act(() => {
+              if (change === "軸")
+                usePhaseStore.getState().setResolutionMode("story");
+              else {
+                phases.splice(
+                  phases.findIndex((p) => p.entryId === "固定"),
+                  1,
+                );
+                usePhaseStore.setState({ phasesByEntry: { 固定: [] } });
+              }
+            });
+            const fresh = await preview();
+            expect(fresh.status).toBe("ready");
+            expect(fresh.prompt).not.toContain("Summary: 旧子");
+            await waitFor(() => expect(screen.queryByText("旧子")).toBeNull());
+            if (change === "軸") {
+              act(() => usePhaseStore.getState().setResolutionMode("reading"));
+              expect(await screen.findByText("旧子")).toBeVisible();
+            }
+          }
+          return;
+        }
+        if (scenario === "パネル切替") {
+          let finish!: (value: phaseApi.CodexEntryPhase[]) => void;
+          vi.mocked(phaseApi.listPhasesByEntryIds).mockReturnValueOnce(
+            new Promise((r) => {
+              finish = r;
+            }),
+          );
+          await user.hover(button("入力"));
+          await waitFor(() =>
+            expect(
+              vi.mocked(phaseApi.listPhasesByEntryIds).mock.lastCall?.[0],
+            ).toEqual(["入力"]),
+          );
+          await user.hover(
+            screen.getByRole("button", { name: "Open in Codex" }),
+          );
+          const reads = bodies.mock.calls.length;
+          screen.getByRole("button", { name: "パネル切替" }).focus();
+          await user.keyboard("{Enter}");
+          await act(async () =>
+            finish(phases.filter((p) => p.entryId === "入力")),
+          );
+          expect(bodies).toHaveBeenCalledTimes(reads);
+          expect(screen.queryByText("旧入力")).toBeNull();
+          expect(screen.queryByText("Open in Codex")).toBeNull();
+          expect(screen.queryByTestId("group-popup")).toBeNull();
+          await user.keyboard("{Enter}");
+          if (grouped)
+            await user.click(
+              await screen.findByRole("button", { name: /キャラクター/ }),
+            );
+          await user.hover(button("入力"));
+          expect(await screen.findByText("旧入力")).toBeVisible();
+          return;
+        }
         const save = async (name: string, text: string) => {
           await act(async () => {
             await usePhaseStore

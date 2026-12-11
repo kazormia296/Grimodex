@@ -77,6 +77,7 @@ type ViaChild = {
 };
 
 interface ContextBarProps {
+  isPanelVisible?: boolean;
   /**
    * プレビューを所有する workspace / project / scope / session の immutable
    * snapshot。値が変わった時点で、構築中・表示中の旧プレビューを失効させる。
@@ -152,6 +153,7 @@ interface ContextBarProps {
 }
 
 export function ContextBar({
+  isPanelVisible = true,
   previewAuthorityKey,
   scopeAnchor = null,
   pinnedEntries: candidatePinnedEntries,
@@ -328,26 +330,40 @@ export function ContextBar({
       }));
   });
 
-  const pillProjects = new Map(
+  const pillEntries = new Map(
     [...pinnedEntries, ...viaChildren.map(({ child }) => child)].map((e) => [
       e.id,
-      e.projectId,
+      e,
     ]),
   );
   const resolvedSummaryFor = (id: string) => {
     const payload = selectedItems?.get(`codex:${id}`);
-    const projectId = pillProjects.get(id);
-    if (projectId !== undefined) {
+    const entry = pillEntries.get(id);
+    if (entry) {
       if (payload?.kind !== "codex" || payload.entry.relationVia) return "";
+      const { projectId } = entry;
+      const parentId =
+        payload.includePinnedExtras &&
+        !pinnedCodexIds.has(id) &&
+        candidatePinnedEntries.some(
+          (p) =>
+            p.id === entry.parentId &&
+            p.withChildren &&
+            p.pinSource !== "chat_mention",
+        )
+          ? entry.parentId
+          : null;
       return (
         <ChatPillSummary
           key={JSON.stringify([
             previewAuthorityKey,
             projectId,
             id,
+            parentId,
             payload.includePinnedExtras,
           ])}
           id={id}
+          parentId={parentId}
           projectId={projectId}
           pinned={payload.includePinnedExtras}
         />
@@ -391,7 +407,7 @@ export function ContextBar({
   // "Maximum update depth exceeded" を踏むことがある（レイアウトプリセット切替時等）。
   useLayoutEffect(() => {
     checkGrouping();
-  }, [checkGrouping]);
+  }, [checkGrouping, isPanelVisible]);
 
   // パネル幅変化にも追従
   useEffect(() => {
@@ -400,7 +416,7 @@ export function ContextBar({
     const ro = new ResizeObserver(checkGrouping);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [checkGrouping]);
+  }, [checkGrouping, isPanelVisible]);
 
   // type別グループマップ（pinned + via + auto を統合、pinned が先頭）
   type MergedGroup = {
@@ -774,8 +790,8 @@ export function ContextBar({
           </div>
         </div>
 
-        {/* ピル行 */}
-        {!collapsed && (
+        {/* 非表示のパネルにポータルや概要の読取を残さない。 */}
+        {!collapsed && isPanelVisible && (
           <div
             data-testid="context-bar-pills"
             className="flex items-center px-4 pb-0.5 pt-1"
