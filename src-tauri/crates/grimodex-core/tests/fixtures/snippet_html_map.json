@@ -8,6 +8,10 @@
       "</p><p>", {"raw":"😀","text":"😀","pm":8,"kind":"Free"},
       "<br>", {"raw":"&#128512;","text":"😀","pm":11,"kind":"Free"}, "</p>"
     ],
+    "comment-with-lt": [
+      "<p>", {"raw":"A","text":"A","pm":1,"kind":"Free"}, "<!--<x-->",
+      {"raw":"Y","text":"Y","pm":2,"kind":"Free"}, "</p>"
+    ],
     "paragraph-spaces": [
       "<p></p><p>", {"raw":" ","text":" ","pm":3,"kind":"Free"},
       "<span data-authorship='human' source='human'>", {"raw":" ","text":" ","pm":4,"kind":"Covered"}, "</span>",
@@ -26,6 +30,11 @@
     "generated-prose": [
       "<div data-type=\"generated-prose-block\" class=\"generated-prose-block\" data-beat-id=\"b\"><p>", {"raw":"G","text":"G","pm":2,"kind":"Free"},
       "</p></div><p>", {"raw":"Y","text":"Y","pm":6,"kind":"Free"}, "</p>"
+    ],
+    "modified-prose-mention": [
+      "<div data-type='generated-prose-block' data-modified='true'><p><span data-type='mention' data-id='007' data-role='target' data-kind='scene'>@007</span>",
+      "<span data-authorship='ai' source='ai' manualoverride='false' originallength='1' traceid='t1'>",
+      {"raw":"Y","text":"Y","pm":3,"kind":"Covered"}, "</span></p></div>"
     ],
     "code": [
       "<pre><code>", {"raw":"&lt;","text":"<","pm":1,"kind":"Free"}, "</code></pre><p><code>",
@@ -61,6 +70,20 @@
     "long-reference": {"html":"<p>&#00000000000065;</p>","reason":"Unsupported"},
     "ambiguous-span": {"html":"<p>X<span data-authorship=\"ai\" data-type=\"mention\">Y</span></p>","reason":"Unsupported"},
     "style": {"html":"<p style=\"white-space:pre\">X</p>","reason":"Unsupported"},
+    "late-comment-nul": {"html":"<p>X</p><!--A\u0000B-->","reason":"Malformed","readerText":"X"},
+    "comment-control": {"html":"<p>X<!--\u000b-->Y</p>","reason":"Malformed"},
+    "attribute-noncharacter": {"html":"<p>X</p><div data-type='generated-prose-block' data-beat-id='\ufdd0'><p>Y</p></div>","reason":"Malformed"},
+    "late-modified": {"html":"<p>X</p><div data-type='generated-prose-block' data-modified='typo'><p>Y</p></div>","reason":"Unsupported","node":"generatedProseBlock"},
+    "empty-beat-id": {"html":"<p>X</p><div data-type='generated-prose-block' data-beat-id=''><p>Y</p></div>","reason":"Unsupported"},
+    "late-mention-ids": {"html":"<p>X</p><p><span data-type='mention' data-id='a' data-entry-id='b' data-label='N'>@N</span></p>","reason":"Unsupported","node":"mention"},
+    "mention-unread-id": {"html":"<p>X<span data-type='mention' data-entry-id='b' data-label='N'>@N</span></p>","reason":"Unsupported"},
+    "empty-mention-label": {"html":"<p>X<span data-type='mention' data-id='a' data-label=''>@</span></p>","reason":"Unsupported"},
+    "unknown-mention-role": {"html":"<p>X<span data-type='mention' data-id='a' data-role='other'>@a</span></p>","reason":"Unsupported"},
+    "unknown-mention-kind": {"html":"<p>X<span data-type='mention' data-id='a' data-kind='other'>@a</span></p>","reason":"Unsupported"},
+    "authorship-override": {"html":"<p>X<span data-authorship='human' manualoverride='typo'>Y</span></p>","reason":"Unsupported"},
+    "authorship-length": {"html":"<p>X<span data-authorship='human' originallength='9007199254740993'>Y</span></p>","reason":"Unsupported"},
+    "authorship-string-id": {"html":"<p>X<span data-authorship='human' traceid='007'>Y</span></p>","reason":"Unsupported"},
+    "authorship-string-model": {"html":"<p>X<span data-authorship='human' model='false'>Y</span></p>","reason":"Unsupported"},
     "broken-attr": {"html":"<p>X</p><p title=\"Y>","reason":"Malformed"}
   }
 }

@@ -104,25 +104,33 @@ fn only(attrs: &Attrs<'_>, keys: &[&str]) -> bool {
     attrs.keys().all(|key| keys.contains(key))
 }
 
+// TipTap の既定の fromString は符号付き十進数と真偽値を文字列のまま残さない。
+fn stays_string(value: &str) -> bool {
+    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or(("", unsigned));
+    let decimal = !fraction.is_empty()
+        && whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit());
+    !decimal && !matches!(value, "true" | "false")
+}
+
 fn authorship(attrs: &Attrs<'_>) -> bool {
     let source = attrs.get("source").copied().unwrap_or("human");
     matches!(source, "human" | "ai" | "unknown")
         && attrs.get("data-authorship") == Some(&source)
-        && only(
-            attrs,
-            &[
-                "data-authorship",
-                "source",
-                "timestamp",
-                "model",
-                "chatmessageid",
-                "traceid",
-                "toolname",
-                "toolversion",
-                "manualoverride",
-                "originallength",
-            ],
-        )
+        && attrs.iter().all(|(&key, &value)| match key {
+            "data-authorship" | "source" => true,
+            "timestamp" | "model" | "chatmessageid" | "traceid" | "toolname" | "toolversion" => {
+                stays_string(value)
+            }
+            "manualoverride" => matches!(value, "true" | "false"),
+            "originallength" => value
+                .parse::<u64>()
+                .is_ok_and(|n| n < (1 << 53) && n.to_string() == value),
+            _ => false,
+        })
 }
 
 fn generated_prose(attrs: &Attrs<'_>) -> bool {
@@ -130,6 +138,8 @@ fn generated_prose(attrs: &Attrs<'_>) -> bool {
         && attrs
             .get("class")
             .is_none_or(|s| *s == "generated-prose-block")
+        && attrs.get("data-modified").is_none_or(|s| *s == "true")
+        && attrs.get("data-beat-id").is_none_or(|s| !s.is_empty())
         && only(
             attrs,
             &["data-type", "class", "data-beat-id", "data-modified"],
@@ -137,7 +147,17 @@ fn generated_prose(attrs: &Attrs<'_>) -> bool {
 }
 
 fn mention_label<'a>(attrs: &Attrs<'a>) -> Option<&'a str> {
+    let id = attrs.get("data-id");
     if attrs.get("data-type") != Some(&"mention")
+        || id.is_some_and(|s| s.is_empty())
+        || attrs
+            .get("data-entry-id")
+            .is_some_and(|entry| Some(entry) != id)
+        || attrs.get("data-label").is_some_and(|s| s.is_empty())
+        || attrs
+            .get("data-role")
+            .is_some_and(|s| !matches!(*s, "mentioned" | "actor" | "target"))
+        || attrs.get("data-kind").is_some_and(|s| *s != "scene")
         || attrs.get("class").is_some_and(|s| *s != "mention")
         || attrs
             .get("data-mention-suggestion-char")
@@ -158,7 +178,11 @@ fn mention_label<'a>(attrs: &Attrs<'a>) -> Option<&'a str> {
     {
         return None;
     }
-    attrs.get("data-label").or(attrs.get("data-id")).copied()
+    attrs.get("data-label").or(id).copied()
+}
+
+fn noncharacter(c: char) -> bool {
+    ('\u{fdd0}'..='\u{fdef}').contains(&c) || (c as u32 & 0xffff) >= 0xfffe
 }
 
 fn scalar(text: &str) -> Result<(char, usize), Hold> {
@@ -193,8 +217,7 @@ fn scalar(text: &str) -> Result<(char, usize), Hold> {
         (c, c.len_utf8())
     };
     // CR/LF、HTML の制御文字再写像、空白の正規化を座標に含めない。
-    let noncharacter = ('\u{fdd0}'..='\u{fdef}').contains(&c) || (c as u32 & 0xffff) >= 0xfffe;
-    if c.is_control() || noncharacter || (c != ' ' && c.is_whitespace()) {
+    if c.is_control() || noncharacter(c) || (c != ' ' && c.is_whitespace()) {
         return Err(Unsupported);
     }
     Ok((c, bytes))
@@ -325,6 +348,13 @@ fn take_text<'a>(rest: &mut &'a str) -> &'a str {
 pub(crate) fn snippet_html_map(html: &str) -> Result<Vec<Letter>, Hold> {
     if !html.starts_with('<') || html.starts_with("<!") {
         return Err(Unsupported);
+    }
+    // HTML 入力自体の parse error は、読み飛ばすコメント・atom・属性の中でも同じ。
+    if html
+        .chars()
+        .any(|c| noncharacter(c) || (c.is_control() && !c.is_ascii_whitespace()))
+    {
+        return Err(Malformed);
     }
     let mut rest = html;
     let mut map = Map::default();

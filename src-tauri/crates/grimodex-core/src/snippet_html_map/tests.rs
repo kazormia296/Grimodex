@@ -42,18 +42,19 @@ fn matches_each_scalar_in_the_shared_reader_cases() {
 
 #[test]
 fn holds_the_entire_document() {
+    let mut mismatches = Vec::new();
     for (id, case) in cases()["held"].as_object().unwrap() {
         let reason = match case["reason"].as_str().unwrap() {
             "Malformed" => Hold::Malformed,
             "Unsupported" => Hold::Unsupported,
             other => panic!("{other}"),
         };
-        assert_eq!(
-            snippet_html_map(case["html"].as_str().unwrap()),
-            Err(reason),
-            "{id}"
-        );
+        let result = snippet_html_map(case["html"].as_str().unwrap());
+        if result != Err(reason) {
+            mismatches.push(format!("{id}: {result:?} (expected Err({reason:?}))"));
+        }
     }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 #[test]
