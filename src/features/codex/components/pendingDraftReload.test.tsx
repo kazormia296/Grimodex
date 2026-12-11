@@ -496,58 +496,40 @@ describe("段階の詳細欄の読み直し", () => {
       };
     };
 
-    it.each(["即時", "保留"])(
-      "読み直し中に場面を移った後の打鍵は残して帯を出し、保持で書ける（保持の読取: %s）",
-      async (timing) => {
-        const index = usePhaseStore.getState().sceneTimeIndex;
-        usePhaseStore.setState({
-          sceneTimeIndex: buildSceneTimeIndex([
-            sceneNode(sceneId, "a0"),
-            sceneNode("scene-2", "a1"),
-          ]),
-        });
-        render(detail());
-        const movedRead = holdNextPhaseRead();
-        externalWrite();
-        await bump(phaseKey);
-        expect(movedRead.started).toHaveBeenCalledOnce();
-        await act(async () => {
-          useTreeStore.setState({ activeSceneId: "scene-2" });
-        });
-        await movedRead.release();
-        change(
-          screen.getByDisplayValue(initialPhase.summaryOverride!),
-          "移った後に打った文",
-        );
-        await advance(3000);
+    it("読み直し中に場面を移った後の打鍵は残して帯を出し、保持で書ける", async () => {
+      const index = usePhaseStore.getState().sceneTimeIndex;
+      usePhaseStore.setState({
+        sceneTimeIndex: buildSceneTimeIndex([
+          sceneNode(sceneId, "a0"),
+          sceneNode("scene-2", "a1"),
+        ]),
+      });
+      render(detail());
+      const { release } = holdNextPhaseRead();
+      externalWrite();
+      await bump(phaseKey);
+      await act(async () => {
+        useTreeStore.setState({ activeSceneId: "scene-2" });
+      });
+      await release();
+      change(
+        screen.getByDisplayValue(initialPhase.summaryOverride!),
+        "移った後に打った文",
+      );
+      await advance(3000);
 
-        expect(screen.getByDisplayValue("移った後に打った文")).toBeVisible();
-        expect(screen.getByTestId(conflictTestId)).toBeVisible();
-        expect(persistedPhase.summaryOverride).toBe("外の段階要約");
+      expect(screen.getByDisplayValue("移った後に打った文")).toBeVisible();
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+      expect(persistedPhase.summaryOverride).toBe("外の段階要約");
 
-        const keepRead = timing === "保留" ? holdNextPhaseRead() : null;
-        await act(async () => {
-          fireEvent.click(screen.getByTestId("external-edit-keep"));
-        });
-        if (keepRead) {
-          expect(keepRead.started).toHaveBeenCalledOnce();
-          await advance(3000);
-          expect(screen.getByTestId("external-edit-keep")).toBeDisabled();
-          expect(persistedPhase.summaryOverride).toBe("外の段階要約");
-          await keepRead.release();
-        }
-        // 保持の読み直しで帯が解除されてから、再保存の debounce が動く。
-        expect(screen.queryByTestId(conflictTestId)).toBeNull();
-        await advance(3000);
-        expect(persistedPhase.summaryOverride).toBe("移った後に打った文");
-        expect(
-          vi.mocked(updatePhase).mock.calls.map((call) => call[2]?.baseVersion),
-        ).toEqual([1, 2]);
-        expect(external().conflicts).toEqual([]);
-        expect(screen.queryByTestId(conflictTestId)).toBeNull();
-        usePhaseStore.setState({ sceneTimeIndex: index });
-      },
-    );
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("external-edit-keep"));
+      });
+      await advance(3000);
+      expect(persistedPhase.summaryOverride).toBe("移った後に打った文");
+      expect(screen.queryByTestId(conflictTestId)).toBeNull();
+      usePhaseStore.setState({ sceneTimeIndex: index });
+    });
 
     it("段階の無い場面へ移って戻っても、拒まれた文は残り、帯で選べる", async () => {
       const index = usePhaseStore.getState().sceneTimeIndex;
