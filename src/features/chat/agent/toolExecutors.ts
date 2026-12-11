@@ -61,6 +61,7 @@ import { UNSUPPORTED_FORESHADOW_SECRET_ERROR } from "./toolWriteInputError";
 import {
   agentCreateCodexEntry,
   agentUpdateCodexEntry,
+  type CodexWriteCommit,
 } from "@/features/agent-writes/codex";
 import { getCodexEntryVersion } from "@/features/codex/version";
 import { agentCreateSnippet } from "@/features/agent-writes/snippet";
@@ -506,7 +507,9 @@ function isCurrentToolOwner(
   );
 }
 
-function isCurrentCodexCreateOwner(owner?: MutationAuthority): boolean {
+function isCurrentCodexOwner(
+  owner?: MutationAuthority,
+): owner is MutationAuthority {
   return (
     !!owner?.projectId.trim() &&
     !!owner.workspacePath?.trim() &&
@@ -515,6 +518,49 @@ function isCurrentCodexCreateOwner(owner?: MutationAuthority): boolean {
     owner.workspaceOpenRevision >= 0 &&
     isCurrentToolOwner(owner, owner.projectId)
   );
+}
+
+async function confirmCodexWrite(
+  id: string,
+  commit: CodexWriteCommit,
+  owner?: MutationAuthority,
+): Promise<string> {
+  if (
+    !isCurrentCodexOwner(owner) ||
+    commit.entityId !== id ||
+    !Number.isSafeInteger(commit.version) ||
+    commit.version <= 0
+  ) {
+    throw new Error(i18next.t("common.error"));
+  }
+  // Read after the writer releases its fence. Missing (0) and rejection cannot confirm a commit.
+  const version = await getCodexEntryVersion(owner.projectId, id).catch(
+    () => 0,
+  );
+  if (version !== commit.version || !isCurrentCodexOwner(owner)) {
+    throw new Error(i18next.t("common.error"));
+  }
+  return id;
+}
+
+function codexWriteFailure(
+  name: "create_codex_entry" | "update_codex_entry",
+  e: unknown,
+  recordReceipt: boolean,
+): Omit<ToolResult, "toolCallId"> {
+  const error = recordReceipt
+    ? i18next.t("common.error")
+    : e instanceof Error
+      ? e.message
+      : String(e);
+  return {
+    name,
+    content: null,
+    // summary も checkpoint に保存されるため、記録時は画面専用の理由を使わない。
+    summary: recordReceipt ? error : toolFailureScreenText(e, error),
+    tokensUsed: 0,
+    error,
+  };
 }
 
 async function createCodexEntryTool(
@@ -535,6 +581,7 @@ async function createCodexEntryTool(
       error: "type and name are required",
     };
   }
+  const recordReceipt = context?.includeSourceBasis === true;
   try {
     const normalized = normalizeMastraAgentWriteInput(
       "create_codex_entry",
@@ -566,28 +613,16 @@ async function createCodexEntryTool(
             mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
           }
         : undefined,
-      context?.includeSourceBasis === true,
+      recordReceipt,
     );
     let content: { id: string; name: string; type: string };
     const recorded = "entityId" in result;
     if (recorded) {
-      const id = `codex-entry:${requestId}`;
-      if (
-        !owner ||
-        !isCurrentCodexCreateOwner(owner) ||
-        result.entityId !== id ||
-        !Number.isSafeInteger(result.version) ||
-        result.version <= 0
-      ) {
-        throw new Error(i18next.t("common.error"));
-      }
-      // Read outside the writer's body fence. Neither missing (0) nor rejection confirms a commit.
-      const version = await getCodexEntryVersion(owner.projectId, id).catch(
-        () => 0,
+      const id = await confirmCodexWrite(
+        `codex-entry:${requestId}`,
+        result,
+        owner,
       );
-      if (version !== result.version || !isCurrentCodexCreateOwner(owner)) {
-        throw new Error(i18next.t("common.error"));
-      }
       content = { id, name, type };
     } else {
       content = { id: result.id, name: result.name, type: result.type };
@@ -601,14 +636,7 @@ async function createCodexEntryTool(
       ...(recorded ? { exposure: [] } : {}),
     };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return {
-      name: "create_codex_entry",
-      content: null,
-      summary: toolFailureScreenText(e, msg),
-      tokensUsed: 0,
-      error: msg,
-    };
+    return codexWriteFailure("create_codex_entry", e, recordReceipt);
   } finally {
     // DB 書込成功後に store 再ロード等で throw しても stale 化しないよう finally で破棄。
     invalidateChronicleToolCache();
@@ -619,6 +647,8 @@ async function updateCodexEntryTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: AgentToolAuthorization,
+  context?: ChatToolRunContext,
+  owner?: MutationAuthority,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const id = String(params["id"] ?? "").trim();
   if (!id) {
@@ -630,6 +660,7 @@ async function updateCodexEntryTool(
       error: "id is required",
     };
   }
+  const recordReceipt = context?.includeSourceBasis === true;
   try {
     const normalized = normalizeMastraAgentWriteInput(
       "update_codex_entry",
@@ -664,24 +695,23 @@ async function updateCodexEntryTool(
             }
           : undefined,
       },
+      recordReceipt,
     );
-    const content = { id: entry.id, name: entry.name, type: entry.type };
-    const json = JSON.stringify(content);
+    const recorded = "entityId" in entry;
+    const content = recorded
+      ? { id: await confirmCodexWrite(id, entry, owner) }
+      : { id: entry.id, name: entry.name, type: entry.type };
     return {
       name: "update_codex_entry",
       content,
-      summary: `Updated codex entry '${entry.name}'`,
-      tokensUsed: countTokens(json),
+      summary: recorded
+        ? `Updated codex entry ${id}`
+        : `Updated codex entry '${entry.name}'`,
+      tokensUsed: countTokens(JSON.stringify(content)),
+      ...(recorded ? { exposure: [] } : {}),
     };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return {
-      name: "update_codex_entry",
-      content: null,
-      summary: toolFailureScreenText(e, msg),
-      tokensUsed: 0,
-      error: msg,
-    };
+    return codexWriteFailure("update_codex_entry", e, recordReceipt);
   } finally {
     invalidateChronicleToolCache();
   }
@@ -1409,7 +1439,8 @@ export async function executeTool(
       : null;
     // An unloaded project and the real default-project share the legacy write ID.
     const receiptProjectId =
-      name === "create_codex_entry" && context?.includeSourceBasis === true
+      (name === "create_codex_entry" || name === "update_codex_entry") &&
+      context?.includeSourceBasis === true
         ? getLoadedProjectId()
         : undefined;
     const requestId =

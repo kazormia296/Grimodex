@@ -88,7 +88,7 @@ interface AgentWriteResult {
   maintenanceTransactionId: string;
 }
 
-type CodexCreateCommit = Pick<AgentWriteResult, "entityId" | "version">;
+export type CodexWriteCommit = Pick<AgentWriteResult, "entityId" | "version">;
 
 function agentCodexWriteContext(
   surface: string | undefined,
@@ -262,7 +262,7 @@ export function agentCreateCodexEntry(
   chatMessageId: string | null | undefined,
   writeOpts: TrackedWriteOpts | undefined,
   returnCommit: boolean,
-): Promise<CodexEntry | CodexCreateCommit>;
+): Promise<CodexEntry | CodexWriteCommit>;
 export async function agentCreateCodexEntry(
   input: AgentCodexCreateInput,
   chatMessageId?: string | null,
@@ -368,11 +368,28 @@ export async function agentCreateCodexEntry(
   return runOrdinaryTimelapseMutation(projectId, write);
 }
 
+type CodexUpdateOptions = {
+  restoreHuman?: boolean;
+  writeOpts?: TrackedWriteOpts;
+};
+
+export function agentUpdateCodexEntry(
+  input: AgentCodexUpdateInput,
+  chatMessageId?: string | null,
+  options?: CodexUpdateOptions,
+): Promise<CodexEntry>;
+export function agentUpdateCodexEntry(
+  input: AgentCodexUpdateInput,
+  chatMessageId: string | null | undefined,
+  options: CodexUpdateOptions | undefined,
+  returnCommit: boolean,
+): Promise<CodexEntry | CodexWriteCommit>;
 export async function agentUpdateCodexEntry(
   input: AgentCodexUpdateInput,
   chatMessageId?: string | null,
-  options?: { restoreHuman?: boolean; writeOpts?: TrackedWriteOpts },
-): Promise<CodexEntry> {
+  options?: CodexUpdateOptions,
+  returnCommit = false,
+) {
   if (
     !options?.writeOpts?.skipPolicyGate &&
     blockIfPolicyOff("knowledgeWrite")
@@ -413,7 +430,7 @@ export async function agentUpdateCodexEntry(
     options?.writeOpts,
   );
 
-  const write = async (): Promise<CodexEntry> => {
+  const write = async () => {
     const before = useCodexStore
       .getState()
       .entries.find((e) => e.id === input.entryId);
@@ -491,6 +508,9 @@ export async function agentUpdateCodexEntry(
       result.undoJournalId,
       input.name !== undefined || input.aliases !== undefined,
     );
+    if (returnCommit) {
+      return { entityId: result.entityId, version: result.version };
+    }
     if (!entry) {
       throw new Error(
         `Updated codex entry ${result.entityId} not found after reload`,
