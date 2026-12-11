@@ -563,3 +563,16 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 - 後続の合成試験：2 つの正常空と欄なしの対照、出力人物と名前が出た所在地の ID 集合の一致（同名の別 ID、非選定・hidden を含む）、名前と可視性の読みの間で版が変わっても古い版を使うことを確かめる。
   記録の有無で既存出力・読み回数が同じこと、露出欄のない旧結果では承認待ち再開を拒むこと、#1706 の自動のまとめが変わらないことも確かめる。実装時は先に失敗する試験を確認する。
 - 実装は今回は行わない。③ Codex の作成・更新の後、かつこの追補が master に merge された後に、別 brief で扱う。起動時 JS を増やさず、本番コード 300 行以内に収まる根拠を得てから実装 brief を出す。未証明なら出さない。
+
+### DR-A3R-30 legacy の Codex 書き込み成功を受領通知として記録する（5-3d、生成側）
+
+- 通常・再提示とも、承認を照合し、共有 writer が確定と store への反映を終えた後、`includeSourceBasis: true` のときだけ次の結果を返す。`toolCallId` と `name` はその呼び出しの ID と道具名。作成の `id` は確定した項目 ID、`name` と `type` は再読込した値ではなく承認入力を trim した値。更新の `id` は書き込んだ対象 ID で、改名の有無によらない。
+
+  | 道具 | `content`（キー順） | `summary`（画面の `resultSummary` にも使う） |
+  |---|---|---|
+  | `create_codex_entry` | `{id, name, type}` | `Created codex entry '<name>' (<type>)` |
+  | `update_codex_entry` | `{id}` | `Updated codex entry <id>` |
+
+- どちらも `tokensUsed: countTokens(JSON.stringify(content))`、`exposure: []`。`error`・`sourceBasis` は付けない。モデルには既存 loop が整形した JSON、checkpoint には同じ本文と要約・計数・空の露出（`basis` なし）が届く。既存の切り詰め・容量制限はそのまま。Codex 画面の現在値と Undo は従来どおり `projectCodexWrite` が扱い、その後の編集や Undo で過去の通知は変わらない。
+- 記録指定なし・偽では従来の DB 由来の `{id, name, type}` と名前を含む要約・計数を返し、露出欄なし。入力不足・却下・writer 失敗・反映失敗は通常のエラーで、空の露出で補わない。確定後でも結果 cut の前に中断すれば通知が保存されたとは限らない。
+- これは生成側の変更だけ。空配列は台帳の確定証拠でも再実行の許可でもない。両道具は依然 `unsupported` で、成功通知を保存しても対象の回の再開は開けない。記録旗・認可・IPC・schema・保存範囲・Mastra・MCP は不変。

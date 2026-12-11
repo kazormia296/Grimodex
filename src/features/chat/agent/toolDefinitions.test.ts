@@ -24,6 +24,11 @@ describe("toolDefinitions", () => {
     );
   });
 
+  it("受領通知の生成だけでは Codex 書き込みの再開を開けない", () => {
+    expect(AGENT_RUN_TOOL_EXPOSURE.create_codex_entry).toBe("unsupported");
+    expect(AGENT_RUN_TOOL_EXPOSURE.update_codex_entry).toBe("unsupported");
+  });
+
   it("原稿由来 IR を返す旗を開ける時は search_events の露出の分類を見直す", () => {
     expect([
       CHAT_AGENT_IR_ENABLED,

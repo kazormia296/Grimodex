@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { AgentRunCheckpointRequest } from "@/../electron/shared/agentRunCheckpointWire";
 import type { AgentApprovalBeginResult } from "@/../electron/shared/agentApprovalWire";
 import { getPendingAgentApproval } from "@/application/chat/agentApprovalRegistry";
 
@@ -480,6 +481,62 @@ it("承認待ちに作者が止めると承認待機も中断し、作者の停�
   expect(JSON.parse(saved![3]!.metadata!)).toMatchObject({ stopped: true });
   expect(JSON.parse(saved![3]!.metadata!)).not.toHaveProperty("stop_reason");
 });
+
+it.each(["approved", "rejected"] as const)(
+  "通常のカードで %s: 記録要求は承認後だけ executor に届く",
+  async (kind) => {
+    const { decide } = deferApproval();
+    executeTool.mockResolvedValue({
+      name: toolCall.name,
+      toolCallId: toolCall.id,
+      content: { id: "entry" },
+      summary: "更新",
+      tokensUsed: 1,
+    });
+    const sending = useChatStore.getState().sendMessage("更新して");
+    try {
+      const { audit } = await waitForApproval();
+      if (!audit?.executionId || !audit.chatMessageId)
+        throw new Error("送信の識別子なし");
+      expect(executeTool).not.toHaveBeenCalled();
+      const grant = {
+        capability: "cap",
+        executionId: audit.executionId,
+        chatMessageId: audit.chatMessageId,
+        mainOwnedProvenanceId: "audit",
+        expectedEntityId: toolCall.input.id,
+      };
+      decide(
+        kind === "approved"
+          ? { kind, interactionId: "approval", grant }
+          : { kind },
+      );
+      await sending;
+      if (kind === "approved") {
+        expect(executeTool).toHaveBeenCalledExactlyOnceWith(
+          toolCall.name,
+          toolCall.id,
+          toolCall.input,
+          { ...grant, toolCallId: toolCall.id },
+          expect.objectContaining({ includeSourceBasis: true }),
+        );
+      } else {
+        expect(executeTool).not.toHaveBeenCalled();
+        const request = checkpoint.mock.calls
+          .map(([r]) => r as AgentRunCheckpointRequest)
+          .find(({ cut }) => cut.kind === "tool_result");
+        expect(request?.cut).toMatchObject({
+          toolUseId: toolCall.id,
+          isError: true,
+        });
+        expect(request?.cut).not.toHaveProperty("exposure");
+      }
+    } finally {
+      decide({ kind: "aborted" });
+      await sending;
+    }
+  },
+);
 
 it("承認が返った直後に作者が止めると書き換えを実行しない", async () => {
   const { decide } = deferApproval();

@@ -203,6 +203,42 @@ describe("agentUpdateCodexEntry document notification", () => {
     );
   });
 
+  it.each(["create_codex_entry", "update_codex_entry"] as const)(
+    "%s は writer または確定後の store 反映が失敗すると受領通知を返さない",
+    async (name) => {
+      const { executeTool } =
+        await import("@/features/chat/agent/toolExecutors");
+      const grant = {
+        capability: "cap",
+        executionId: "exec",
+        chatMessageId: "message",
+        mainOwnedProvenanceId: "audit",
+      };
+      const params =
+        name === "create_codex_entry"
+          ? { type: "place", name: "入力" }
+          : { id: "entry-1", name: "入力" };
+      mockInvoke.mockRejectedValueOnce(new Error("書込失敗"));
+      mockLoadEntries.mockRejectedValueOnce(new Error("反映失敗"));
+      for (const [index, error] of ["書込失敗", "反映失敗"].entries()) {
+        const toolCallId = `call-${index}`;
+        const result = await executeTool(name, toolCallId, params, grant, {
+          includeSourceBasis: true,
+        });
+        expect(result).toStrictEqual({
+          toolCallId,
+          name,
+          content: null,
+          summary: error,
+          error,
+          tokensUsed: 0,
+        });
+        expect(mockInvoke).toHaveBeenCalledTimes(index + 1);
+        expect(mockLoadEntries).toHaveBeenCalledTimes(index);
+      }
+    },
+  );
+
   it("passes a caller-reusable entryId through the create payload", async () => {
     await agentCreateCodexEntry({
       requestId: "agent-tool:codex-request",

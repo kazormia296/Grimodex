@@ -860,6 +860,166 @@ describe("Codex and Snippet rich-text write executors", () => {
   });
 });
 
+describe("legacy Codex 書き込みの受領通知", () => {
+  const stored = {
+    id: "row-1",
+    name: "DB名",
+    type: "db-type",
+    summary: "DB概要",
+    content: "DB詳細",
+  };
+  const fields = { summary: "入力概要", content: "入力詳細" };
+  const cases = [
+    {
+      label: "作成",
+      name: "create_codex_entry",
+      params: { type: "  place ", name: " 入力名  ", ...fields },
+      receipt: { id: "row-1", name: "入力名", type: "place" },
+      summary: "Created codex entry '入力名' (place)",
+      oldSummary: "Created codex entry 'DB名' (db-type)",
+    },
+    ...[{ name: "変更名" }, {}].map((rename) => ({
+      label: rename.name ? "名前あり更新" : "名前なし更新",
+      name: "update_codex_entry",
+      params: { id: "row-1", ...rename, ...fields },
+      receipt: { id: "row-1" },
+      summary: "Updated codex entry row-1",
+      oldSummary: "Updated codex entry 'DB名'",
+    })),
+  ];
+
+  describe.each(cases)(
+    "$label",
+    ({ name, params, receipt, summary, oldSummary }) => {
+      it.each([true, false, undefined])(
+        "記録指定 %s の結果・会話・checkpoint・画面要約",
+        async (record) => {
+          const writer =
+            name === "create_codex_entry"
+              ? mockAgentCreateCodexEntry
+              : mockAgentUpdateCodexEntry;
+          writer.mockReset().mockResolvedValue(stored);
+          const toolCallId = "call-1";
+          const context =
+            record === undefined ? undefined : { includeSourceBasis: record };
+          const execute = vi.fn<AgentLoopOptions["executeTool"]>(
+            (tool, id, input, grant) =>
+              executeTool(tool, id, input, grant, context),
+          );
+          const sendToLLM = vi
+            .fn<AgentLoopOptions["sendToLLM"]>()
+            .mockResolvedValueOnce({
+              blocks: [
+                { type: "tool_use", name, id: toolCallId, input: params },
+              ],
+              stopReason: "tool_use",
+              agentAuthorityCapabilities: { [toolCallId]: mainGrant },
+            })
+            .mockResolvedValueOnce({ blocks: [], stopReason: "end_turn" });
+          const onCheckpoint = vi.fn();
+          const loop = await runAgentLoop({
+            messages: [],
+            tools: getDeterministicAgentTools(),
+            tokenBudget: 4000,
+            executeTool: execute,
+            sendToLLM,
+            onCheckpoint,
+            onProgress: vi.fn(),
+            onTextChunk: vi.fn(),
+            callLimitMessage: "上限",
+            tokenBudgetMessage: "上限",
+          });
+
+          const content = record
+            ? receipt
+            : { id: "row-1", name: "DB名", type: "db-type" };
+          const json = JSON.stringify(content);
+          const tokensUsed = json.length; // この suite の countTokens
+          const resultSummary = record ? summary : oldSummary;
+          const exposure = record ? { exposure: [] } : {};
+          expect(writer).toHaveBeenCalledTimes(1);
+          await expect(execute.mock.results[0]!.value).resolves.toStrictEqual({
+            toolCallId,
+            name,
+            content,
+            summary: resultSummary,
+            tokensUsed,
+            ...exposure,
+          });
+          expect(
+            sendToLLM.mock.calls[1]![0].filter((m) => m.role === "tool_result"),
+          ).toStrictEqual([
+            {
+              role: "tool_result",
+              toolUseId: toolCallId,
+              content: json,
+              isError: false,
+            },
+          ]);
+          expect(onCheckpoint.mock.calls[0]).toStrictEqual([
+            {
+              kind: "tool_result",
+              toolUseId: toolCallId,
+              content: json,
+              isError: false,
+              summary: resultSummary,
+              tokensUsed,
+              ...exposure,
+            },
+          ]);
+          expect(loop.toolCallRecords).toStrictEqual([
+            { name, params, resultSummary, tokensUsed },
+          ]);
+        },
+      );
+    },
+  );
+
+  it.each([
+    [
+      "create_codex_entry",
+      { type: "place", name: " " },
+      "type and name are required",
+    ],
+    ["update_codex_entry", { id: " " }, "id is required"],
+  ] as const)(
+    "%s の入力不足・許可なしでは露出欄も書き込みもない",
+    async (name, params, error) => {
+      const writer =
+        name === "create_codex_entry"
+          ? mockAgentCreateCodexEntry
+          : mockAgentUpdateCodexEntry;
+      writer.mockClear();
+      const context = { includeSourceBasis: true };
+      const invalid = await executeTool(
+        name,
+        "call",
+        params,
+        mainGrant,
+        context,
+      );
+      expect(invalid).toStrictEqual({
+        toolCallId: "call",
+        name,
+        content: null,
+        summary: error,
+        error,
+        tokensUsed: 0,
+      });
+      const denied = await executeTool(
+        name,
+        "call",
+        params,
+        undefined,
+        context,
+      );
+      expect(denied.error).toBeTruthy();
+      expect(denied).not.toHaveProperty("exposure");
+      expect(writer).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe("durable mutation tool request identity", () => {
   beforeEach(() => {
     mockAgentCreateCodexEntry.mockReset();
