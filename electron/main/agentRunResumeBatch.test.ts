@@ -113,8 +113,11 @@ function fixture(
       ledgerRow("last", "response-2", name),
       ledgerRow("prior", "response-1", name),
     ],
-    actions: [{ toolCallId: "last", action }],
-    fixedExecutedHistoryIds: new Set(),
+    projectId: "project",
+    actions: [
+      { toolCallId: "last", action },
+      { toolCallId: "prior", action: "reuse_result" },
+    ],
     judgement: { kind: "continue" },
     fixedTexts,
     maxBytes: 40_000,
@@ -207,7 +210,10 @@ describe("最後の応答の突き合わせ", () => {
       capabilityState: "consumed",
       executionState: "committed",
     }));
-    input.fixedExecutedHistoryIds = new Set(["prior"]);
+    input.actions = input.actions.map((row) => ({
+      ...row,
+      action: "fixed_executed",
+    }));
     const batch = fold(input);
     expect(batch.turns.map(({ results }) => results)).toEqual(
       ["prior", "last"].map((toolUseId) => [
@@ -244,10 +250,13 @@ describe("最後の応答の突き合わせ", () => {
   ])("actions の $label を止める", ({ ids, tools = ["last"] }) => {
     const input = fixture();
     input.checkpoint.conversation[1].toolUseIds = tools;
-    input.actions = ids.map((toolCallId) => ({
-      toolCallId,
-      action: "reuse_result",
-    }));
+    input.actions = [
+      input.actions[1],
+      ...ids.map((toolCallId) => ({
+        toolCallId,
+        action: "reuse_result" as const,
+      })),
+    ];
     expectStop(input, "malformed");
   });
 
@@ -516,9 +525,12 @@ it("renderer の done に再利用結果と固定結果だけを載せる", asyn
     action === "reuse_result" ? "last" : action,
   );
   input.checkpoint.conversation[1].toolUseIds = ids;
-  input.actions = orderedActions
-    .map((action, index) => ({ toolCallId: ids[index], action }))
-    .reverse();
+  input.actions = [
+    input.actions[1],
+    ...orderedActions
+      .map((action, index) => ({ toolCallId: ids[index], action }))
+      .reverse(),
+  ];
   input.ledger = [
     ...input.ledger,
     ...ids

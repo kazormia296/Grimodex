@@ -1,4 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { AGENT_RUN_FIXED_TEXT_LOCALES as locales } from "../shared/agentRunFixedTextLocales.js";
+import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
+import { createResumeFixture } from "../test-fixtures/codexCreateResume.js";
+import { buildAgentRunCutCheckpoint } from "./agentRunCheckpoint.js";
+import { buildAgentRunAdoptBatch } from "./agentRunAdoptBatch.js";
 import * as resumeJudge from "../shared/agentRunResumeJudge.js";
 import { isAgentRunResumeResponse } from "../shared/agentRunResumeWire.js";
 import { buildSceneTimeIndex } from "../shared/readDomain/features/codex/context/sceneTimeIndex.js";
@@ -538,6 +543,213 @@ it.each(["rejected", "superseded"] as const)(
           },
         ],
       },
+    });
+  },
+);
+
+const createdId =
+  "codex-entry:agent-tool:b7722fa71055a196dba72014afe2485e0556f16f31960dd0cf592bed2d9bf62e";
+const name = 'N"\nX';
+const type = "T";
+const receipt = {
+  toolUseId: "call",
+  content: JSON.stringify({ id: createdId, name, type }),
+  summary: `Created codex entry '${name}' (${type})`,
+  tokensUsed: 7,
+  isError: false,
+};
+const adoptedJa = {
+  ...receipt,
+  content: locales.ja.alreadyExecuted,
+  summary: locales.ja.alreadyExecuted,
+  tokensUsed: 0,
+};
+
+for (const history of [false, true]) {
+  it.each([
+    ["受領", receipt, "approved", true],
+    ["旧式の確定", receipt, "none", true],
+    ["採用済みの日訳", adoptedJa, "approved", true],
+    ["確定 action のない日訳", adoptedJa, "none", false],
+    [
+      "別 ID",
+      { ...receipt, content: JSON.stringify({ id: "other", name, type }) },
+      "approved",
+      false,
+    ],
+    [
+      "キー順",
+      { ...receipt, content: JSON.stringify({ name, id: createdId, type }) },
+      "approved",
+      false,
+    ],
+    [
+      "余分なキー",
+      {
+        ...receipt,
+        content: JSON.stringify({ id: createdId, name, type, other: 1 }),
+      },
+      "approved",
+      false,
+    ],
+    ["別要約", { ...receipt, summary: "other" }, "approved", false],
+    [
+      "切り詰め",
+      { ...receipt, content: receipt.content.slice(0, -1) },
+      "approved",
+      false,
+    ],
+    ["露出", { ...receipt, exposure: [exposedEntry] }, "approved", false],
+    ["空の basis", { ...receipt, basis: [] }, "approved", false],
+    ["負の計数", { ...receipt, tokensUsed: -1 }, "approved", false],
+    ["固定結果の計数", { ...adoptedJa, tokensUsed: 1 }, "approved", false],
+    [
+      "混在訳",
+      { ...adoptedJa, summary: locales.en.alreadyExecuted },
+      "approved",
+      false,
+    ],
+    ["エラー", { ...adoptedJa, isError: true }, "approved", false],
+  ] as const)(
+    `作成（履歴=${history}）: %s`,
+    async (_label, value, interaction, accept) => {
+      const { deps, input, interactionState } = fixture();
+      input.ledger[0] = {
+        ...ledgerRow("call", "create_codex_entry"),
+        canonicalArgs: { name: ` ${name} `, type: ` ${type} ` },
+        capabilityState: "consumed",
+        executionState: "committed",
+      };
+      input.checkpoint.phase = history ? "awaiting_response" : "batch";
+      input.checkpoint.conversation[0].results = [{ exposure: [], ...value }];
+      input.fixedTexts.fixed_executed = locales.en.alreadyExecuted;
+      interactionState.mockReturnValue(interaction);
+      const result = await assembleBatchResume(deps, input);
+      if (!accept) return expect(result.kind).toBe("stop");
+      if (result.kind !== "ok") throw new Error(result.reason);
+      expect(result.batch.turns[0].results).toStrictEqual([
+        history || interaction === "none"
+          ? value
+          : {
+              ...adoptedJa,
+              content: locales.en.alreadyExecuted,
+              summary: locales.en.alreadyExecuted,
+            },
+      ]);
+    },
+  );
+}
+
+it.each(["N\uFFFD", "N\uD800"])(
+  "作成時の toWellFormed 後も台帳と全文一致する場合だけ採用する：%j",
+  async (name) => {
+    const f = createResumeFixture("project", "assistant");
+    f.response("latest", [
+      { id: "call", name: "create_codex_entry", input: { name, type } },
+      {
+        id: "card",
+        name: "update_foreshadow",
+        input: { id: "f", title: "F", baseVersion: 1 },
+      },
+    ]);
+    f.interaction("call", "approved");
+    f.commit("call");
+    f.cut({
+      kind: "tool_result",
+      ...receipt,
+      content: JSON.stringify({ id: createdId, name, type }),
+      summary: `Created codex entry '${name}' (${type})`,
+      exposure: [],
+    });
+    f.interaction("card", "pending");
+    const resume = f.resume("ja", 4);
+    if (name.isWellFormed())
+      await expect(resume).resolves.toMatchObject({
+        turns: [{ results: [adoptedJa] }],
+      });
+    else await expect(resume).rejects.toThrow("候補なし");
+  },
+);
+
+it.each([0, 1])(
+  "保存上限ちょうどと 1 byte 超を区別し、脱落した露出を補わない：+%i",
+  async (extra) => {
+    const { input, deps, interactionState } = fixture();
+    input.ledger[0] = {
+      ...ledgerRow("call", "create_codex_entry"),
+      canonicalArgs: { name, type },
+      capabilityState: "consumed",
+      executionState: "committed",
+    };
+    const checkpoint = { ...input.checkpoint, phase: "batch" as const };
+    const [response] = checkpoint.conversation;
+    response.results = [{ ...receipt, exposure: [] }];
+    const cap = deriveCheckpointByteCap(checkpoint.limits.tokenBudget);
+    response.text += "x".repeat(
+      cap - Buffer.byteLength(JSON.stringify(checkpoint)) + extra,
+    );
+    response.results = [];
+    const next = buildAgentRunCutCheckpoint(
+      checkpoint,
+      buildAgentRunAdoptBatch(checkpoint, input.ledger),
+      { kind: "tool_result", ...receipt, exposure: [] },
+    );
+    if (!next || typeof next === "string") throw new Error("保存できません");
+    interactionState.mockReturnValue("approved");
+    const assembled = await assembleBatchResume(deps, {
+      ...input,
+      checkpoint: next.checkpoint,
+      maxBytes: cap * 2,
+    });
+    if (extra) {
+      expect(next.checkpoint.conversation[0].results[0]).not.toHaveProperty(
+        "exposure",
+      );
+      expect(assembled).toMatchObject({
+        kind: "stop",
+        reason: "records_incomplete",
+      });
+    } else {
+      expect(next.checkpoint.conversation[0].results[0]).toStrictEqual({
+        ...receipt,
+        exposure: [],
+      });
+      expect(assembled.kind).toBe("ok");
+    }
+  },
+);
+
+it.each(["台帳の重複", "別応答の同一 call", "execution の重複", "未消費"])(
+  "曖昧または未確定の作成を固定文で覆わない：%s",
+  async (condition) => {
+    const { input, deps, interactionState } = fixture();
+    const row: AgentRunLedgerEntry = {
+      ...ledgerRow("call", "create_codex_entry"),
+      canonicalArgs: { name, type },
+      capabilityState: condition === "未消費" ? "issued" : "consumed",
+      executionState: "committed",
+    };
+    input.ledger = [row];
+    const [response] = input.checkpoint.conversation;
+    response.results = [{ ...receipt, exposure: [] }];
+    interactionState.mockReturnValue("approved");
+    if (condition === "台帳の重複") input.ledger.push(row);
+    if (condition === "別応答の同一 call" || condition === "execution の重複") {
+      const executionId =
+        condition === "execution の重複" ? row.executionId : "earlier";
+      const toolCallId =
+        condition === "execution の重複" ? "another" : row.toolCallId;
+      input.ledger.unshift({ ...row, executionId, toolCallId });
+      input.checkpoint.conversation.unshift({
+        ...response,
+        executionId,
+        toolUseIds: [toolCallId],
+        results: [{ ...adoptedJa, toolUseId: toolCallId, exposure: [] }],
+      });
+      input.checkpoint.counters.totalCalls = 2;
+    }
+    await expect(assembleBatchResume(deps, input)).resolves.toMatchObject({
+      kind: "stop",
     });
   },
 );

@@ -1853,6 +1853,187 @@ it("承認待ちを一覧から claim し、ACK で開いた待ちを再中断�
   });
 });
 
+it.each([true, false])(
+  "Codex 作成を確定し、結果未着または別カード待ちで中断する（成功受領保存 %s）",
+  async (saved) => {
+    const live = await openRunFixture({ responseSource: "approval" });
+    const tool = {
+      id: "create",
+      name: "create_codex_entry",
+      input: { type: "character", name: "N" },
+    };
+    const call = { executionId, toolCallId: tool.id };
+    const { projectId, expectedWorkspacePath } = live.scope;
+    await sendFixtureResponse(live, [tool, saved ? writeTool : readTool]);
+    const send = vi
+      .spyOn(live.native, "sendAgentMessage")
+      .mockRejectedValue(new Error("再開判定では送信しない"));
+    const grant = await approveFixtureWrite(live, call);
+    const requestId = agentAuthorityRequestId({
+      ...call,
+      projectId,
+      toolName: tool.name,
+    });
+    const id = `codex-entry:${requestId}`;
+    const checkpoint = () =>
+      JSON.parse(live.snapshot().run.checkpoint!) as AgentRunCheckpointV1;
+    const assistant = checkpoint().origin.assistant;
+    fixtureSql(live.file, {
+      sql: "INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES (?, ?, 'assistant', '', ?)",
+      params: [assistant.id, live.scope.chatSessionId, assistant.createdAt],
+    });
+    const writer = vi.spyOn(live.native, "agentCodexCreate");
+    const { name, type } = tool.input;
+    const written = await live.route("agent_codex_create", {
+      payload: {
+        ...call,
+        projectId,
+        requestId,
+        eventUid: `${requestId}:event`,
+        sessionId: "writer-session",
+        origin: "ai-apply",
+        entryId: id,
+        name,
+        typeSlug: type,
+        canonicalPayload: { type, name, parentId: null },
+        sourceChatMessageId: grant.chatMessageId,
+        authorshipSpans: [],
+        chatMessageId: grant.chatMessageId,
+        agentAuthorityCapability: grant.capability,
+        mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+      },
+    });
+    expect(written).toMatchObject({
+      ok: true,
+      value: { entityId: id, version: 1 },
+    });
+    expect(
+      fixtureSql(live.file, {
+        sql: "SELECT name, version FROM codex_entries WHERE project_id = ? AND id = ?",
+        params: [projectId, id],
+        mode: "get",
+      }),
+    ).toEqual([{ name, version: 1 }]);
+    expect(JSON.parse(live.snapshot().run.tool_call_ledger)).toContainEqual(
+      expect.objectContaining({
+        ...call,
+        capabilityState: "consumed",
+        executionState: "committed",
+      }),
+    );
+    if (saved)
+      await expect(
+        live.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+          projectId,
+          expectedWorkspacePath,
+          operationId: live.turn.operationId,
+          cut: {
+            kind: "tool_result",
+            toolUseId: tool.id,
+            content: JSON.stringify({ id, name, type }),
+            summary: `Created codex entry '${name}' (${type})`,
+            isError: false,
+            tokensUsed: 7,
+            exposure: [],
+          },
+        }),
+      ).resolves.toEqual(recorded);
+    const pending = saved
+      ? live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall)
+      : undefined;
+    if (pending) await readFixtureApproval(live);
+    const f = await interruptFixture(live);
+    if (pending)
+      await expect(raceDeadline(pending, 5_000)).resolves.toMatchObject({
+        ok: true,
+        value: { kind: "aborted" },
+      });
+    const fixed = {
+      toolUseId: tool.id,
+      content: fixedTexts.alreadyExecuted,
+      summary: fixedTexts.alreadyExecuted,
+      isError: false,
+      tokensUsed: 0,
+    };
+    await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject({
+      ok: true,
+      value: { resumable: true, waitingFor: saved ? "approval" : null },
+    });
+    await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+      ok: true,
+      value: {
+        status: "claimed",
+        bundle: { batch: { turns: [{ results: [fixed] }] } },
+      },
+    });
+    const claimed = f.snapshot();
+    await expect(f.invoke(resume, f.request)).resolves.toEqual(notResumable);
+    await expect(
+      acknowledgeFixtureResume(f, { ...f.request, operationId: "wrong" }),
+    ).resolves.toEqual(unrecordedAck);
+    expect(f.snapshot()).toEqual(claimed);
+    await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
+      recorded,
+    );
+    expect(checkpoint().conversation[0].results).toStrictEqual([
+      saved ? { ...fixed, exposure: [] } : fixed,
+    ]);
+    await expect(
+      f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+        projectId,
+        expectedWorkspacePath,
+        operationId: f.request.operationId,
+        cut: {
+          kind: "injection",
+          items: [],
+          unrecorded: false,
+          generation: f.request.expectedVersion + 1,
+        },
+      }),
+    ).resolves.toEqual(recorded);
+    await expect(
+      f.recorder.interruptSender(f.sender.id, "renderer_lost"),
+    ).resolves.toEqual([]);
+    const retry = {
+      ...f.resumeRequest(f.snapshot().run.version),
+      fixedTexts: AGENT_RUN_FIXED_TEXT_LOCALES.en,
+      operationId: "retry",
+      requestId: "retry",
+    };
+    if (saved) {
+      await expect(f.invoke(resume, retry)).resolves.toMatchObject({
+        ok: true,
+        value: {
+          status: "claimed",
+          bundle: {
+            batch: {
+              turns: [
+                {
+                  results: [
+                    {
+                      ...fixed,
+                      content: retry.fixedTexts.alreadyExecuted,
+                      summary: retry.fixedTexts.alreadyExecuted,
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      });
+    } else {
+      await expect(f.readCandidate(retry)).resolves.toMatchObject({
+        kind: "stop",
+        reason: "records_incomplete",
+      });
+      await expect(f.invoke(resume, retry)).resolves.toEqual(notResumable);
+    }
+    expect(writer).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+  },
+);
+
 it("承認待ちの claim を ACK 前に再送しても書き込まず not_resumable を返す", async () => {
   const f = await openFixture({ pending: true });
   const claim = vi.spyOn(f.native, "agentRunClaim");

@@ -2,8 +2,16 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import i18next from "i18next";
+import type { CreateResumeFixture } from "../../../../electron/test-fixtures/codexCreateResumeDriver";
+import { AGENT_RUN_FIXED_TEXT_LOCALES as locales } from "../../../../electron/shared/agentRunFixedTextLocales";
+import type { ChatMessage } from "../chatTypes";
+import { createAssistantRowReservation } from "@/application/chat/chatAssistantRowReservation";
+import { createGuardedExecuteTool } from "@/application/chat/chatAgentToolHandlers";
+import { beginAgentApproval } from "@/lib/agentApprovalApi";
+import { rebuildAgentLoopResume } from "./agentLoopResume";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useCodexStore } from "@/features/codex/codexStore";
+import { CodexManagementPanel } from "@/features/codex/CodexManagementPanel";
 import * as api from "@/features/codex/api";
 import * as typeApi from "@/features/codex/typeApi";
 import * as searchApi from "@/features/codex/search";
@@ -20,6 +28,14 @@ const { native, index, ime, notify } = vi.hoisted(() => ({
   index: vi.fn(),
   ime: vi.fn(),
   notify: vi.fn(),
+}));
+vi.mock("@/application/chat/agentApprovalAvailability", () => ({
+  AGENT_APPROVAL_ENABLED: true,
+}));
+vi.mock("@/lib/agentApprovalApi", () => ({
+  beginAgentApproval: vi.fn(),
+  onAgentApprovalChanged: () => () => {},
+  getAgentApproval: async () => ({ kind: "unavailable" }),
 }));
 vi.mock("../contextBuilder", async (original) => ({
   ...(await original<typeof import("../contextBuilder")>()),
@@ -730,6 +746,297 @@ it.each(loopOutcomes)(
   },
 );
 
+it.each(["通常", "再提示", "再提示後に読みで中断", "予約失敗"] as const)(
+  "%s：行予約、作成、採用後の done と履歴を writer に戻さない",
+  async (mode) => {
+    const { createResumeFixture } = await vi.importActual<{
+      createResumeFixture: CreateResumeFixture;
+    }>("../../../../electron/test-fixtures/codexCreateResume");
+    const main = createResumeFixture("p", grant.chatMessageId);
+    const first = { id: "call", name: tool, input: params };
+    const second = {
+      id: "other",
+      name: "update_foreshadow",
+      input: { id: "f", title: "F", baseVersion: 1 },
+    };
+    const stopOnRead = mode === "再提示後に読みで中断";
+    const read = { id: "read", name: "get_scene", input: { sceneId: "s" } };
+    const uses = stopOnRead ? [first, second, read] : [first, second];
+    main.response(grant.executionId, uses);
+    const rows: ChatMessage[] = [];
+    const addMessage = vi.fn<typeof import("../chatApi").addMessage>(
+      async (sessionId, role, content, extra) => {
+        if (mode === "予約失敗") throw new Error("reservation failed");
+        const row = {
+          sessionId,
+          role,
+          content,
+          id: extra!.id!,
+          createdAt: extra!.createdAt!,
+        };
+        rows.push(row);
+        return row;
+      },
+    );
+    const reissue = mode === "再提示" || stopOnRead;
+    const assertCurrent = vi.fn();
+    const reservation = createAssistantRowReservation({
+      chatApi: { addMessage, listMessages: async () => rows },
+      message: main.checkpoint.origin.assistant,
+      ...(reissue && { resume: { alreadyReserved: false } }),
+      getSessionId: () => "s",
+      getMessages: () => rows,
+      assertCurrent,
+      writeGuards: [],
+      debugLog: { warn: vi.fn() },
+      errorDetail: String,
+    });
+    let signal = new AbortController();
+    const readScene = vi.fn(() => ({
+      toolCallId: read.id,
+      name: read.name,
+      content: "S",
+      summary: "S",
+      tokensUsed: 1,
+    }));
+    const guarded = createGuardedExecuteTool({
+      executeTool: async (name, call, input, auth) => {
+        if (call === read.id) {
+          if (readScene.mock.calls.length === 0) signal.abort();
+          return readScene();
+        }
+        return executeTool(name, call, input, auth, {
+          includeSourceBasis: true,
+        });
+      },
+      assertTurnAuthority: assertCurrent,
+      handleAskUserTool: () => null,
+      runResearchSubagent: () => null,
+      beforeExecute: reservation.before,
+      fullyInjectedIds: new Set(),
+      chatMessageId: grant.chatMessageId,
+      approval: {
+        projectId: "p",
+        getConversationId: () => "s",
+        getExecutionId: () => main.checkpoint.conversation.at(-1)!.executionId,
+        getSignal: () => signal.signal,
+        abortTurn: () => signal.abort(),
+      },
+    });
+    const begin = vi.mocked(beginAgentApproval);
+    const awaitCard = () =>
+      begin.mockImplementationOnce(async ({ toolCallId }, abort) => {
+        main.interaction(toolCallId, "pending");
+        return new Promise((resolve) =>
+          abort.addEventListener("abort", () => resolve({ kind: "aborted" }), {
+            once: true,
+          }),
+        );
+      });
+    const approve = () =>
+      begin.mockImplementationOnce(async () => {
+        main.interaction(first.id, "approved");
+        return { kind: "approved", interactionId: "first", grant };
+      });
+    native.mockImplementation(() => {
+      expect(rows).toStrictEqual([
+        {
+          ...main.checkpoint.origin.assistant,
+          sessionId: "s",
+          role: "assistant",
+          content: "",
+        },
+      ]);
+      main.commit(first.id);
+      return commit;
+    });
+    const send = vi.fn<AgentLoopOptions["sendToLLM"]>().mockResolvedValueOnce({
+      stopReason: "tool_use",
+      blocks: uses.map((use) => ({ type: "tool_use", ...use })),
+    });
+    const options: AgentLoopOptions = {
+      messages: [],
+      tokenBudget: 4000,
+      callLimitMessage: "C",
+      tokenBudgetMessage: "T",
+      onProgress: vi.fn(),
+      onTextChunk: vi.fn(),
+      tools: uses.map(({ name }) => ({
+        name,
+        description: "T",
+        inputSchema: { type: "object", properties: {}, required: [] },
+      })),
+      executeTool: guarded,
+      shouldAbort: () => signal.signal.aborted,
+      sendToLLM: send,
+      onCheckpoint: (cut) =>
+        main.cut(
+          cut.kind === "counters"
+            ? {
+                ...cut,
+                counters: { ...main.checkpoint.counters, ...cut.counters },
+              }
+            : cut,
+        ),
+    };
+    let generation = 1;
+    const resumeLoop = async (lang: keyof typeof locales) => {
+      const batch = await main.resume(lang, ++generation);
+      signal = new AbortController();
+      return runAgentLoop({
+        ...options,
+        ...rebuildAgentLoopResume({
+          ...batch,
+          currentLimits: batch.savedLimits,
+          callLimitMessage: "C",
+          tokenBudgetMessage: "T",
+        }),
+      });
+    };
+    const interrupt = async (
+      pending: ReturnType<typeof runAgentLoop>,
+      id: string,
+    ) => {
+      await vi.waitFor(() =>
+        expect(begin.mock.calls.at(-1)?.[0].toolCallId).toBe(id),
+      );
+      signal.abort();
+      const stopped = await pending;
+      expect(stopped.stoppedReason).toBe("aborted");
+      return stopped;
+    };
+    if (reissue) awaitCard();
+    else approve();
+    if (!reissue) awaitCard();
+    const initial = runAgentLoop(options);
+    if (reissue) {
+      await interrupt(initial, first.id);
+      expect(addMessage).not.toHaveBeenCalled();
+      approve();
+    } else await interrupt(initial, second.id);
+    if (mode === "予約失敗") {
+      expect(rows).toEqual([]);
+      expect(native).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledOnce();
+      expect(main.checkpoint.conversation[0].results[0]).toMatchObject({
+        isError: true,
+      });
+      await expect(main.resume("ja", ++generation)).rejects.toThrow("候補なし");
+      return;
+    }
+    // 再提示で別の未承認書込みは fixed_unexecuted。未完了の読みが残れば、同じ応答の done でも作成を検証できる。
+    if (stopOnRead) {
+      expect((await resumeLoop("en")).stoppedReason).toBe("aborted");
+      expect(send).toHaveBeenCalledOnce();
+    }
+    const receipt = expected(true);
+    if (!reissue || stopOnRead) {
+      expect(
+        main.checkpoint.conversation[0].results.find(
+          (r) => r.toolUseId === first.id,
+        ),
+      ).toStrictEqual({
+        toolUseId: first.id,
+        content: JSON.stringify(receipt.content),
+        summary: receipt.summary,
+        isError: false,
+        tokensUsed: receipt.tokensUsed,
+        exposure: [],
+      });
+    }
+    if (!reissue) {
+      awaitCard();
+      const atSecond = resumeLoop("ja");
+      await vi.waitFor(() => expect(begin).toHaveBeenCalledTimes(3));
+      await interrupt(atSecond, second.id);
+      begin.mockImplementationOnce(async () => {
+        main.interaction(second.id, "rejected");
+        return { kind: "rejected" };
+      });
+    }
+    const next = { ...second, id: "next" };
+    send.mockImplementationOnce(async () => {
+      main.response("next-exec", [next]);
+      return {
+        stopReason: "tool_use",
+        blocks: [{ type: "tool_use", ...next }],
+      };
+    });
+    awaitCard();
+    const atNext = await interrupt(resumeLoop("en"), next.id);
+    const expectedBody =
+      mode === "再提示"
+        ? JSON.stringify(receipt.content)
+        : locales.en.alreadyExecuted;
+    const expectedSummary =
+      mode === "再提示" ? receipt.summary : locales.en.alreadyExecuted;
+    const sentCreation = () =>
+      send.mock.calls
+        .at(-1)![0]
+        .filter((m) => m.role === "tool_result" && m.toolUseId === first.id);
+    expect(sentCreation()).toStrictEqual([
+      {
+        role: "tool_result",
+        toolUseId: first.id,
+        content: expectedBody,
+        isError: false,
+      },
+    ]);
+    expect(
+      atNext.toolCallRecords
+        .filter((r) => r.name === tool)
+        .map((r) => r.resultSummary),
+    ).toStrictEqual([expectedSummary]);
+    if (reissue) {
+      const summary = locales.en.notExecuted;
+      expect(
+        main.checkpoint.conversation[0].results.find(
+          (r) => r.toolUseId === second.id,
+        ),
+      ).toStrictEqual({
+        toolUseId: second.id,
+        content: `Error: ${summary}`,
+        summary,
+        isError: true,
+        tokensUsed: 0,
+      });
+    }
+    expect(main.checkpoint.counters.totalCalls).toBe(uses.length);
+    expect(
+      main.checkpoint.conversation[0].results.find(
+        (r) => r.toolUseId === first.id,
+      )?.summary,
+    ).toBe(expectedSummary);
+    begin.mockImplementationOnce(async ({ toolCallId }) => {
+      main.interaction(toolCallId, "rejected");
+      return { kind: "rejected" };
+    });
+    send.mockResolvedValueOnce({ stopReason: "end_turn", blocks: [] });
+    const completed = await resumeLoop("ja");
+    expect(completed.stoppedReason).toBe("completed");
+    expect(sentCreation()).toStrictEqual([
+      {
+        role: "tool_result",
+        toolUseId: first.id,
+        content: expectedBody,
+        isError: false,
+      },
+    ]);
+    expect(
+      completed.toolCallRecords
+        .filter((r) => r.name === tool)
+        .map((r) => r.resultSummary),
+    ).toStrictEqual([expectedSummary]);
+    expect(addMessage).toHaveBeenCalledOnce();
+    expect(native).toHaveBeenCalledOnce();
+    expect(begin.mock.calls.map(([call]) => call.toolCallId)).toEqual(
+      reissue
+        ? ["call", "call", "next", "next"]
+        : ["call", "other", "other", "other", "next", "next"],
+    );
+  },
+);
+
 // 詳細エディタを開かずに、実パネルのタブ・戻るのハンドラを駆動する。
 vi.mock("@/features/codex/components/CodexDetailContent", () => ({
   CodexDetailContent: ({
@@ -748,8 +1055,6 @@ vi.mock("@/features/codex/components/CodexDetailContent", () => ({
   ),
 }));
 it("照合中にタブ移動、狭幅の戻る、パネルを閉じても元の呼出しだけに返す", async () => {
-  const { CodexManagementPanel } =
-    await import("@/features/codex/CodexManagementPanel");
   const panel = render(<CodexManagementPanel initialStackMode />);
   fireEvent.click(await screen.findByTestId(`codex-entry-${id}`));
   const reading = deferred<number>();

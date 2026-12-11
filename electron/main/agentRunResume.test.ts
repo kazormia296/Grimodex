@@ -18,6 +18,7 @@ import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
 import { ReadFailure } from "./agentRunInterrupted.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
+import { agentAuthorityRequestId } from "./agentAuthorityRequestId.js";
 import { revokeAgentRunCapabilities } from "./agentRunResume.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
 import * as batchCandidate from "./agentRunResumeBatchCandidate.js";
@@ -233,7 +234,13 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
       }),
     ),
     agentRunAddAuditExecutionId: vi.fn(async () => "null"),
-    agentRunWriteCheckpoint: vi.fn(async () => "null"),
+    agentRunWriteCheckpoint: vi.fn(
+      async (_payload: {
+        step: number;
+        checkpoint: typeof state.checkpoint;
+        digest: string;
+      }) => "null",
+    ),
     agentRunMarkNotResumable: vi.fn(async () => "null"),
     agentRunDiscard: vi.fn(async () =>
       JSON.stringify({ ...running, status: "discarded" }),
@@ -1674,6 +1681,160 @@ it("最後の turn の結果がすべて固定された場合は executionId を
   expect(f.adoptResume).toHaveBeenCalledOnce();
   expect(f.adoptResume.mock.calls[0][6]).toBeUndefined();
 });
+
+it.each(["受領", "未着", "common.error"])(
+  "別カード待ちで中断した Codex 作成：%s の照会・採用・再々開",
+  async (which) => {
+    const f = await batchFixture();
+    const { pending } = waitForApproval(f);
+    const create = {
+      ...f.ledgerEntry,
+      name: "create_codex_entry",
+      toolCallId: "created",
+      canonicalArgs: { name: "N", type: "T" },
+      capabilityState: "consumed",
+      executionState: "committed",
+    } as const;
+    f.state.ledger.unshift(create);
+    f.row.ledgerEntryCount++;
+    const last = f.state.checkpoint.conversation.at(-1)!;
+    last.toolUseIds.unshift(create.toolCallId);
+    f.backend.agentRunReadInteractions.mockResolvedValue(
+      JSON.stringify([
+        {
+          interactionId: "approved",
+          kind: "approval",
+          version: 1,
+          toolCallId: create.toolCallId,
+          status: "resolved",
+          resolution: "approved",
+        },
+        {
+          interactionId: pending.interactionId,
+          kind: "approval",
+          version: 1,
+          toolCallId: pending.toolCallId,
+          status: "pending",
+          resolution: null,
+        },
+      ]),
+    );
+    const id = `codex-entry:${agentAuthorityRequestId({ projectId, ...create, toolName: create.name })}`;
+    if (which !== "未着")
+      last.results.push(
+        which === "受領"
+          ? {
+              toolUseId: create.toolCallId,
+              content: JSON.stringify({ id, ...create.canonicalArgs }),
+              summary: "Created codex entry 'N' (T)",
+              exposure: [],
+              isError: false,
+              tokensUsed: 7,
+            }
+          : {
+              toolUseId: create.toolCallId,
+              content: "Error: An error occurred",
+              summary: "An error occurred",
+              isError: true,
+              tokensUsed: 0,
+            },
+      );
+    f.refreshDigest();
+    if (which === "common.error") {
+      await expect(f.status()).resolves.toMatchObject({ resumable: false });
+      await expect(f.resume()).resolves.toEqual(notResumable);
+      await expect(
+        f.readCandidate.mock.results.at(-1)!.value,
+      ).resolves.toMatchObject({
+        kind: "stop",
+        reason: "records_incomplete",
+      });
+      expect(f.claim).not.toHaveBeenCalled();
+      return;
+    }
+    Object.assign(f.lifecycle!, {
+      approvalResume: async () => ({ kind: "opened" }),
+    });
+    f.backend.agentRunWriteCheckpoint.mockImplementation(
+      async ({ step, checkpoint, digest }) => {
+        Object.assign(f.state, { checkpoint, checkpointDigest: digest });
+        f.row.checkpointStep = step;
+        return "null";
+      },
+    );
+    await expect(f.status()).resolves.toMatchObject({
+      resumable: true,
+      waitingFor: "approval",
+    });
+    const fixed = fixedResult(
+      create.toolCallId,
+      "alreadyExecuted",
+      ja.alreadyExecuted,
+    );
+    await expect(f.resume()).resolves.toMatchObject({
+      status: "claimed",
+      bundle: { batch: { turns: [expect.anything(), { results: [fixed] }] } },
+    });
+    await expect(f.resume()).resolves.toEqual(notResumable);
+    await expect(
+      f.notify("resume_ack", { operationId: "wrong" }),
+    ).resolves.toEqual({ status: "unrecorded" });
+    expect(f.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+    await expect(f.notify("resume_ack")).resolves.toEqual({
+      status: "recorded",
+    });
+    expect(f.state.checkpoint.conversation.at(-1)!.results).toStrictEqual([
+      which === "受領" ? { ...fixed, exposure: [] } : fixed,
+    ]);
+    const generation = f.row.version;
+    expect(f.state.checkpoint.injection?.awaiting).toBe(generation);
+    await expect(
+      f.recorder.recordCheckpointCut(
+        { senderId: f.sender.id, projectId, operationId: request.operationId },
+        {
+          kind: "injection",
+          items: [],
+          unrecorded: false,
+          generation,
+        },
+      ),
+    ).resolves.toBe("recorded");
+    await f.recorder.interruptSender(f.sender.id, "renderer_lost");
+    const retry = {
+      ...batchRequest,
+      requestId: "retry",
+      operationId: "retry",
+      expectedVersion: f.row.version,
+      fixedTexts: en,
+    };
+    if (which === "受領") {
+      await expect(f.resume(retry)).resolves.toMatchObject({
+        status: "claimed",
+        bundle: {
+          batch: {
+            turns: [
+              expect.anything(),
+              {
+                results: [
+                  fixedResult(
+                    create.toolCallId,
+                    "alreadyExecuted",
+                    en.alreadyExecuted,
+                  ),
+                ],
+              },
+            ],
+          },
+        },
+      });
+    } else {
+      await expect(f.resume(retry)).resolves.toEqual(notResumable);
+      await expect(
+        f.readCandidate.mock.results.at(-1)!.value,
+      ).resolves.toMatchObject({ kind: "stop", reason: "records_incomplete" });
+    }
+  },
+);
 
 it("最後の応答に再発行するカードがあると実状態と承認の控えを渡す", async () => {
   const f = await batchFixture();
