@@ -19,9 +19,8 @@ import {
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { prosemirrorToText } from "@/lib/prosemirror";
 
-const TOAST_ID = "synopsis-suggestion";
-
 interface Proposal {
+  toastId: string;
   sceneId: string;
   owner: SynopsisContentOwner;
 }
@@ -47,10 +46,16 @@ export const useSynopsisSuggestionStore = create<SynopsisSuggestionState>(
       if (isAiFeatureBlockedByPolicy("bodyWrite")) return;
       const node = findTreeNodeSummary(sceneId);
       if (!node) return;
-      const proposal = { sceneId, owner: captureSynopsisOwner(node.projectId) };
+      const previous = get().pending;
+      if (previous) toast.dismiss(previous.toastId);
+      const proposal = {
+        toastId: crypto.randomUUID(),
+        sceneId,
+        owner: captureSynopsisOwner(node.projectId),
+      };
       set({ pending: proposal });
       toast(i18next.t("editor.status.synopsisEmpty"), {
-        id: TOAST_ID,
+        id: proposal.toastId,
         description: i18next.t("editor.status.synopsisPrompt"),
         duration: 10000,
         action: {
@@ -66,7 +71,7 @@ export const useSynopsisSuggestionStore = create<SynopsisSuggestionState>(
     dismiss(proposal) {
       if (get().pending !== proposal) return;
       set({ pending: null });
-      toast.dismiss(TOAST_ID);
+      toast.dismiss(proposal.toastId);
     },
     async generate(proposal) {
       if (get().pending !== proposal) return;

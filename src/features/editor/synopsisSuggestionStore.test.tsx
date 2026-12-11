@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { toast, Toaster } from "sonner";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
@@ -36,14 +38,6 @@ vi.mock("@/features/chat/chatApi", () => ({
 vi.mock("@/lib/prosemirror", () => ({
   prosemirrorToText: () => "本文テキスト",
 }));
-vi.mock("sonner", () => ({
-  toast: Object.assign(vi.fn(), {
-    dismiss: vi.fn(),
-    success: vi.fn(),
-    warning: vi.fn(),
-    error: vi.fn(),
-  }),
-}));
 vi.mock("i18next", () => ({ default: { t: (k: string) => k } }));
 
 import { useSynopsisSuggestionStore } from "./synopsisSuggestionStore";
@@ -68,6 +62,55 @@ function acceptProposal() {
   if (!pending) throw new Error("提案がない");
   return generate(pending);
 }
+
+describe("生成提案の通知", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each(["Dismiss", "Generate", "自動終了", "表示中に置き換え"])(
+    "%s: 旧通知の退場後も、同じ場面 ID の新しいボタンで一度だけ生成できる",
+    async (exit) => {
+      vi.useFakeTimers();
+      render(<Toaster />);
+      const advance = (ms: number) => {
+        act(() => {
+          vi.advanceTimersByTime(ms);
+        });
+      };
+      const { propose } = useSynopsisSuggestionStore.getState();
+      toast("別の通知", { duration: Infinity });
+      propose("s1");
+      advance(0);
+      const workspace = { path: "/b", openRevision: 2 };
+      setCurrentWorkspaceIdentity(workspace);
+      if (exit === "Dismiss" || exit === "Generate") {
+        fireEvent.click(screen.getByRole("button", { name: exit }));
+      } else if (exit === "自動終了") {
+        advance(10000);
+      }
+      propose("s1");
+      advance(48); // Sonner の表示予約と dismiss の animation frame を通す。
+      advance(200); // 旧通知の退場タイマーが DOM から削除する。
+      expect(mockLoadScene).not.toHaveBeenCalled();
+      expect(screen.getByText("別の通知")).toBeInTheDocument();
+      const generate = screen.getByRole("button", { name: "Generate" });
+      await act(async () => {
+        fireEvent.click(generate);
+        fireEvent.click(generate);
+      });
+      expect(mockGenerate).toHaveBeenCalledExactlyOnceWith(
+        "T",
+        "本文テキスト",
+        { projectId: "owner", workspace },
+      );
+      expect(mockUpdateSynopsis).toHaveBeenCalledExactlyOnceWith(
+        "s1",
+        "生成あらすじ",
+      );
+    },
+  );
+});
 
 describe("synopsisSuggestionStore — bodyWrite gate", () => {
   it("propose: bodyWrite=off なら提案を出さない", () => {
