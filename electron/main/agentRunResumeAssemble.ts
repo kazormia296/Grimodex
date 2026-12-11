@@ -48,7 +48,10 @@ export async function assembleBatchResume(
       (toolCallId: string) => ApprovalLedgerInput["interactionState"]
     >;
   },
-  input: Pick<FoldInput, "ledger" | "fixedTexts" | "maxBytes"> & {
+  input: Pick<
+    FoldInput,
+    "ledger" | "fixedTexts" | "maxBytes" | "adoptedCreateIds"
+  > & {
     projectId: string;
     checkpoint: Omit<AgentRunCheckpointV1, "phase"> &
       Pick<FoldInput["checkpoint"], "phase">;
@@ -58,6 +61,7 @@ export async function assembleBatchResume(
       kind: "ok";
       batch: AgentRunResumeBatch;
       hasReissueCard: boolean;
+      adoptedCreateIds: readonly string[];
       reissueCardToolCallId: string | null;
       strippedToolCallIds: readonly string[];
     }
@@ -184,6 +188,7 @@ export async function assembleBatchResume(
       ? { kind: "strip", toolCallIds: strippedToolCallIds }
       : { kind: "continue" };
   const folded = foldBatchResume({
+    adoptedCreateIds: input.adoptedCreateIds,
     checkpoint,
     ledger,
     projectId,

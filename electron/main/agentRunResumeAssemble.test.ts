@@ -66,7 +66,10 @@ function ledgerRow(
     toolCallId,
     executionId,
     name,
-    canonicalArgs: { id: "scene", parts: ["概要"] },
+    canonicalArgs: {
+      id: name === "get_codex_entry" ? "entry" : "scene",
+      parts: ["概要"],
+    },
     argsDigest: "digest",
     chatMessageId: "assistant",
     mainOwnedProvenanceId: "",
@@ -269,7 +272,7 @@ it.each([
         toolCallIds: [],
         unverifiable: false,
       });
-      vi.spyOn(toolKinds, "agentRunToolKind").mockReturnValueOnce(undefined);
+      vi.spyOn(toolKinds, "agentRunToolKind").mockReturnValue(undefined);
     },
   },
   {
@@ -479,6 +482,125 @@ it.each(["list_events", "get_event_detail", "get_character_timeline"])(
   },
 );
 
+it.each([
+  "list_events",
+  "get_event_detail",
+  "get_character_timeline",
+  "search_codex",
+  "search_snippets",
+])(
+  "%s の完了履歴は basis なしで固定文、ありなら現在値を読む前に停止",
+  async (name) => {
+    const { deps, input } = fixture();
+    input.checkpoint.phase = "awaiting_response";
+    input.ledger[0] = ledgerRow("call", name);
+    const response = input.checkpoint.conversation[0];
+    response.results = [saved("call", { exposure: [] })];
+    await expect(assembleBatchResume(deps, input)).resolves.toMatchObject({
+      kind: "ok",
+      batch: {
+        turns: [
+          {
+            results: [
+              {
+                content: `Error: ${input.fixedTexts.stripped}`,
+                summary: input.fixedTexts.stripped,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    deps.readInteractionStates.mockClear();
+    for (const basis of [[], [codexBasis]]) {
+      response.results = [saved("call", { exposure: [], basis })];
+      await expect(assembleBatchResume(deps, input)).resolves.toEqual({
+        kind: "stop",
+        reason: "records_incomplete",
+        markHidden: false,
+      });
+      expect(deps.readCurrent).not.toHaveBeenCalled();
+      expect(deps.readInteractionStates).not.toHaveBeenCalled();
+    }
+  },
+);
+
+it.each([
+  "list_chapters",
+  "get_chapter_summaries",
+  "search_scenes",
+  "get_scene",
+  "get_codex_entry",
+])(
+  "%s が作る版の根拠なら現在版の一致を条件に履歴を再利用する",
+  async (name) => {
+    const { deps, input } = fixture();
+    const basis = name === "get_codex_entry" ? codexBasis : sceneBasis;
+    input.ledger = [ledgerRow("call", name)];
+    input.checkpoint.phase = "awaiting_response";
+    input.checkpoint.conversation[0].results = [
+      saved("call", {
+        basis: [basis],
+        ...(name === "get_codex_entry" ? { exposure: [] } : {}),
+      }),
+    ];
+    for (const version of ["1", "2"]) {
+      deps.readCurrent.mockResolvedValueOnce({
+        kind: "ok",
+        now,
+        current: new Map([[`${basis.sourceKind}:${basis.sourceId}`, version]]),
+      });
+      await expect(assembleBatchResume(deps, input)).resolves.toMatchObject({
+        kind: "ok",
+        batch: {
+          turns: [
+            {
+              results: [
+                {
+                  content:
+                    version === basis.version
+                      ? saved("call").content
+                      : `Error: ${input.fixedTexts.stripped}`,
+                },
+              ],
+            },
+          ],
+        },
+      });
+    }
+  },
+);
+
+it.each([
+  ["get_scene", { basis: [] }],
+  ["get_scene", { basis: [codexBasis] }],
+  ["get_scene", { basis: [sceneBasis, sceneBasis] }],
+  ["get_scene", { basis: [{ ...sceneBasis, sourceId: "other" }] }],
+  ["get_codex_entry", { basis: [{ ...codexBasis, sourceId: "other" }] }],
+  [
+    "get_codex_entry",
+    { basis: [{ ...codexBasis, sourceKind: "codex_detail_value" }] },
+  ],
+  ["get_codex_entry", { basis: [sceneBasis] }],
+  ["get_scene", { basis: [sceneBasis], isError: true }],
+  ["get_scene", { contentOmitted: true }],
+  ["get_scene", { content: undefined }],
+] as const)("%s が生成しない欄 %j を集計しない", async (name, fields) => {
+  const { deps, input } = fixture();
+  input.ledger[0] = ledgerRow("call", name);
+  Object.assign(
+    input.checkpoint.conversation[0].results[0],
+    { exposure: [] },
+    fields,
+  );
+  await expect(assembleBatchResume(deps, input)).resolves.toEqual({
+    kind: "stop",
+    reason: "records_incomplete",
+    markHidden: false,
+  });
+  expect(deps.readCurrent).not.toHaveBeenCalled();
+});
+
 it.each([false, true])(
   "最後の応答に未完了の読み取りがあれば batch を返す（書き換えあり: %s）",
   async (withWrite) => {
@@ -628,7 +750,7 @@ for (const history of [false, true]) {
   it.each([
     ["受領", receipt, "approved", true],
     ["旧式の確定", receipt, "none", true],
-    ["採用済みの日訳", adoptedJa, "approved", true],
+    ["出所不明の日訳", adoptedJa, "approved", false],
     ["確定 action のない日訳", adoptedJa, "none", false],
     [
       "別 ID",
@@ -829,13 +951,18 @@ it.each([false, true])(
       text: "前の応答",
       thinkingBlocks: [],
       toolUseIds: ["earlier-call"],
-      results: [saved("earlier-call", { basis: [], exposure: [exposedEntry] })],
+      results: [
+        saved("earlier-call", {
+          basis: [codexBasis],
+          exposure: [exposedEntry],
+        }),
+      ],
     });
     const last = input.checkpoint.conversation[1];
     last.toolUseIds = ["call", "both", "kept", "rejected", "pending"];
     last.results.push(
       saved("both", { basis: [codexBasis], exposure: [exposedEntry] }),
-      saved("kept", { basis: [], exposure: [] }),
+      saved("kept", { basis: [{ ...codexBasis, version: "2" }], exposure: [] }),
     );
     input.ledger.push(
       ledgerRow("pending", "get_scene"),
@@ -871,7 +998,9 @@ it.each([false, true])(
         })),
       },
       basis: [
+        { sourceKind: "codex_entry", sourceId: "entry" },
         { sourceKind: "tree_node", sourceId: "scene" },
+        { sourceKind: "codex_entry", sourceId: "entry" },
         { sourceKind: "codex_entry", sourceId: "entry" },
       ],
     });

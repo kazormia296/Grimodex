@@ -195,7 +195,11 @@ describe("reconcileApprovalLedger", () => {
 
   describe.each(Object.entries(AGENT_RUN_TOOL_KIND))(
     "道具 %s",
-    (name, kind) => {
+    (name, classification) => {
+      const kind =
+        classification === "codex_basis" || classification === "tree_basis"
+          ? "read"
+          : classification;
       const isProposal = name === "propose_scene_body";
       it.each(combinations.filter((entry) => entry.isProposal === isProposal))(
         caseLabel,

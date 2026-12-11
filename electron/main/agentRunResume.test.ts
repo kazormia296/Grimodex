@@ -1678,6 +1678,7 @@ it("台帳付きの claim は batch 全応答の許可を失効し、再読し�
         injection: { items: [], unrecorded: false, awaiting: 5 },
       },
       step: after.step,
+      adoptedCreateIds: [],
     },
     expect.any(Number),
     { providerId: f.row.modelProviderId, endpointHash: f.row.endpointHash },
@@ -1734,7 +1735,7 @@ it("最後の turn の結果がすべて固定された場合は executionId を
   expect(f.adoptResume.mock.calls[0][6]).toBeUndefined();
 });
 
-it.each(["受領", "未着", "common.error"])(
+it.each(["受領", "未着", "固定文のみ", "common.error", "再claim後に旧digest"])(
   "別カード待ちで中断した Codex 作成：%s の照会・採用・再々開",
   async (which) => {
     const f = await batchFixture();
@@ -1772,27 +1773,31 @@ it.each(["受領", "未着", "common.error"])(
       ]),
     );
     const id = `codex-entry:${agentAuthorityRequestId({ projectId, ...create, toolName: create.name })}`;
-    if (which !== "未着")
-      last.results.push(
-        which === "受領"
-          ? {
-              toolUseId: create.toolCallId,
-              content: JSON.stringify({ id, ...create.canonicalArgs }),
-              summary: "Created codex entry 'N' (T)",
-              exposure: [],
-              isError: false,
-              tokensUsed: 7,
-            }
-          : {
-              toolUseId: create.toolCallId,
-              content: "Error: An error occurred",
-              summary: "An error occurred",
-              isError: true,
-              tokensUsed: 0,
-            },
-      );
+    const fixed = fixedResult(
+      create.toolCallId,
+      "alreadyExecuted",
+      ja.alreadyExecuted,
+    );
+    if (which === "固定文のみ") last.results.push({ ...fixed, exposure: [] });
+    else if (which === "common.error")
+      last.results.push({
+        toolUseId: create.toolCallId,
+        content: "Error: An error occurred",
+        summary: "An error occurred",
+        isError: true,
+        tokensUsed: 0,
+      });
+    else if (which !== "未着")
+      last.results.push({
+        toolUseId: create.toolCallId,
+        content: JSON.stringify({ id, ...create.canonicalArgs }),
+        summary: "Created codex entry 'N' (T)",
+        exposure: [],
+        isError: false,
+        tokensUsed: 7,
+      });
     f.refreshDigest();
-    if (which === "common.error") {
+    if (which === "common.error" || which === "固定文のみ") {
       await expect(f.status()).resolves.toMatchObject({ resumable: false });
       await expect(f.resume()).resolves.toEqual(notResumable);
       await expect(
@@ -1818,11 +1823,6 @@ it.each(["受領", "未着", "common.error"])(
       resumable: true,
       waitingFor: "approval",
     });
-    const fixed = fixedResult(
-      create.toolCallId,
-      "alreadyExecuted",
-      ja.alreadyExecuted,
-    );
     await expect(f.resume()).resolves.toMatchObject({
       status: "claimed",
       bundle: { batch: { turns: [expect.anything(), { results: [fixed] }] } },
@@ -1836,7 +1836,7 @@ it.each(["受領", "未着", "common.error"])(
       status: "recorded",
     });
     expect(f.state.checkpoint.conversation.at(-1)!.results).toStrictEqual([
-      which === "受領" ? { ...fixed, exposure: [] } : fixed,
+      which === "未着" ? fixed : { ...fixed, exposure: [] },
     ]);
     const generation = f.row.version;
     expect(f.state.checkpoint.injection?.awaiting).toBe(generation);
@@ -1859,7 +1859,14 @@ it.each(["受領", "未着", "common.error"])(
       expectedVersion: f.row.version,
       fixedTexts: en,
     };
-    if (which === "受領") {
+    if (which === "再claim後に旧digest") {
+      await expect(f.status()).resolves.toMatchObject({ resumable: true });
+      f.afterClaim(f.refreshDigest);
+      await expect(f.resume(retry)).resolves.toEqual(notResumable);
+      expect(f.adoptResume).toHaveBeenCalledTimes(1);
+      expect(f.interruptClaim).toHaveBeenCalledOnce();
+      expect(f.markHidden).not.toHaveBeenCalled();
+    } else if (which === "受領") {
       await expect(f.resume(retry)).resolves.toMatchObject({
         status: "claimed",
         bundle: {

@@ -1,10 +1,10 @@
 import type { AgentRunCheckpointCut } from "../shared/agentRunCheckpointWire.js";
-import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { readRequiredFields } from "../shared/agentRunLifecycleWire.js";
 import { AGENT_RUN_START_LIMIT_CEILINGS } from "../shared/agentRunLimits.js";
 import type { ResumeJudgement } from "../shared/agentRunResumeJudge.js";
 import { isAgentRunReadRecord } from "../shared/agentRunResumeWire.js";
 import { AGENT_RUN_TOOL_EXPOSURE } from "../shared/agentRunToolExposure.js";
+import { isAlreadyExecuted } from "./agentRunAdoptedCreateDigest.js";
 import { agentAuthorityRequestId } from "./agentAuthorityRequestId.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import type { ApprovalLedgerAction } from "./agentRunReconcileApproval.js";
@@ -48,7 +48,12 @@ type FoldStopReason =
   | "too_large";
 
 export type FoldedBatchResult =
-  | { kind: "ok"; batch: AgentRunResumeBatch; hasReissueCard: boolean }
+  | {
+      kind: "ok";
+      batch: AgentRunResumeBatch;
+      hasReissueCard: boolean;
+      adoptedCreateIds: string[];
+    }
   | { kind: "stop"; reason: FoldStopReason };
 
 const stop = (reason: FoldStopReason): FoldedBatchResult => ({
@@ -121,6 +126,7 @@ function canResumeCreatedEntry(
   row: AgentRunLedgerEntry,
   args: Record<string, unknown>,
   action: ApprovalLedgerAction,
+  adopted: boolean,
   saved: Checkpoint["conversation"][number]["results"][number] | undefined,
 ): boolean {
   const committed =
@@ -144,9 +150,8 @@ function canResumeCreatedEntry(
     action === "fixed_executed" &&
     saved.tokensUsed === 0 &&
     saved.content === saved.summary &&
-    Object.values(AGENT_RUN_FIXED_TEXT_LOCALES).some(
-      ({ alreadyExecuted }) => saved.content === alreadyExecuted,
-    )
+    adopted &&
+    isAlreadyExecuted(saved.content)
   )
     return true;
 
@@ -167,6 +172,7 @@ function canResumeCreatedEntry(
 export function foldBatchResume(input: {
   projectId: string;
   checkpoint: Checkpoint;
+  adoptedCreateIds?: ReadonlySet<string>;
   ledger: readonly AgentRunLedgerEntry[];
   actions: readonly { toolCallId: string; action: ApprovalLedgerAction }[];
   judgement: ResumeJudgement;
@@ -210,6 +216,7 @@ export function foldBatchResume(input: {
     );
     if (actionById.size !== actions.length) return stop("malformed");
     const turns: AgentRunResumeBatch["turns"] = [];
+    const adoptedCreateIds: string[] = [];
     let hasReissueCard = false;
     for (const [index, response] of conversation.entries()) {
       const { executionId, text, toolUseIds } = response;
@@ -274,6 +281,7 @@ export function foldBatchResume(input: {
               matches[0],
               canonicalArgs,
               reconciled,
+              input.adoptedCreateIds?.has(id) === true,
               saved,
             ))
         ) {
@@ -283,6 +291,13 @@ export function foldBatchResume(input: {
           pending || (saved?.isError && reconciled === "fixed_executed")
             ? reconciled
             : "reuse_result";
+        // 上で照合した受領の置換、またはその採用行の引継ぎだけを ACK の digest に結ぶ。
+        if (
+          name === "create_codex_entry" &&
+          saved &&
+          (action === "fixed_executed" || input.adoptedCreateIds?.has(id))
+        )
+          adoptedCreateIds.push(id);
         // 本文を保存しない結果（search_events）は、再開では必ず外す（A3 DR-A3-6、5-3a）。
         const stripped =
           saved !== undefined &&
@@ -365,7 +380,7 @@ export function foldBatchResume(input: {
     if (Buffer.byteLength(JSON.stringify(batch), "utf8") > maxBytes) {
       return stop("too_large");
     }
-    return { kind: "ok", batch, hasReissueCard };
+    return { kind: "ok", batch, hasReissueCard, adoptedCreateIds };
   } catch {
     return stop("malformed");
   }

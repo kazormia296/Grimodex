@@ -1,6 +1,7 @@
 // renderer 結合試験の合成台帳。結果、計数、採用、注入は main と同じ関数で保存する。
 import type { AgentRunCheckpointCut } from "../shared/agentRunCheckpointWire.js";
 import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
+import { bindAdoptedCreateDigest } from "../main/agentRunAdoptedCreateDigest.js";
 import { buildAgentRunAdoptBatch } from "../main/agentRunAdoptBatch.js";
 import {
   buildAgentRunCutCheckpoint,
@@ -42,6 +43,12 @@ export const createResumeFixture: CreateResumeFixture = (
     },
   })!;
   let checkpoint = initial.checkpoint;
+  let digest = initial.digest;
+  let adoptedCalls: readonly string[] = [];
+  const persist = (next: typeof initial) => {
+    checkpoint = structuredClone(next.checkpoint);
+    digest = bindAdoptedCreateDigest(next.digest, "run", adoptedCalls);
+  };
   const ledger: AgentRunLedgerEntry[] = [];
   const interactions = new Map<
     string,
@@ -55,7 +62,7 @@ export const createResumeFixture: CreateResumeFixture = (
     );
     if (!next || typeof next === "string")
       throw new Error("cut を保存できません");
-    checkpoint = next.checkpoint;
+    persist(next);
   };
   cut({ kind: "injection", items: [], unrecorded: false });
   return {
@@ -80,10 +87,9 @@ export const createResumeFixture: CreateResumeFixture = (
       executionId: string,
       toolUses: { id: string; name: string; input: Record<string, unknown> }[],
     ) {
-      checkpoint = buildAgentRunResponseCheckpoint(checkpoint, {
-        executionId,
-        toolUses,
-      })!.checkpoint;
+      persist(
+        buildAgentRunResponseCheckpoint(checkpoint, { executionId, toolUses })!,
+      );
       for (const { id, name, input } of toolUses)
         ledger.push({
           executionId,
@@ -148,6 +154,7 @@ export const createResumeFixture: CreateResumeFixture = (
         },
         adoptResume: (input, _fingerprint, saved) => {
           adopted = saved.value;
+          adoptedCalls = saved.adoptedCreateIds ?? [];
           ack.approval = input.approval;
         },
         interruptClaim: async () => {},
@@ -170,7 +177,7 @@ export const createResumeFixture: CreateResumeFixture = (
               ...view,
               checkpoint,
               ledger,
-              checkpointDigest: sha256Hex(canonicalJson(checkpoint)),
+              checkpointDigest: digest,
             };
           if (method === "agentRunGetPendingApproval" && pending)
             return {
@@ -244,7 +251,10 @@ export const createResumeFixture: CreateResumeFixture = (
         closeApproval: () => {},
         interrupt: async () => {},
         persist: async () => {
-          checkpoint = structuredClone(adopted!);
+          persist({
+            checkpoint: adopted!,
+            digest: sha256Hex(canonicalJson(adopted)),
+          });
           return true;
         },
       });

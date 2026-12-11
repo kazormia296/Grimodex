@@ -310,13 +310,33 @@ it.each([
 );
 
 it.each([
-  { contextMode: "mentioned", version: 1, hasBasis: true, outcome: "keep" },
-  { contextMode: "mentioned", version: 2, hasBasis: true, outcome: "strip" },
+  {
+    name: "get_codex_entry",
+    contextMode: "mentioned",
+    version: 1,
+    hasBasis: true,
+    outcome: "keep",
+  },
+  {
+    name: "get_codex_entry",
+    contextMode: "mentioned",
+    version: 2,
+    hasBasis: true,
+    outcome: "strip",
+  },
+  { contextMode: "mentioned", version: 1, hasBasis: true, outcome: "invalid" },
+  { contextMode: "mentioned", version: 2, hasBasis: true, outcome: "invalid" },
   { contextMode: "mentioned", version: 1, hasBasis: false, outcome: "strip" },
   { contextMode: "hidden", version: 2, hasBasis: false, outcome: "block" },
 ])(
-  "承認待ちの手前の search_codex を照合する (版 $version、basis $hasBasis → $outcome)",
-  async ({ contextMode, version, hasBasis, outcome }) => {
+  "承認待ちの手前の Codex 読みを照合する (版 $version、basis $hasBasis → $outcome)",
+  async ({
+    name = "search_codex",
+    contextMode,
+    version,
+    hasBasis,
+    outcome,
+  }) => {
     const f = fixture();
     Object.assign(f.view, {
       waitingFor: "approval",
@@ -327,10 +347,11 @@ it.each([
     const approval = { ...f.ledgerEntry, name: "update_foreshadow" };
     const search = {
       ...f.ledgerEntry,
-      name: "search_codex",
+      name,
       toolCallId: "search",
       executionId: "earlier",
-      canonicalArgs: { query: "テスト" },
+      canonicalArgs:
+        name === "get_codex_entry" ? { id: "entry" } : { query: "テスト" },
     };
     f.state.ledger = [search, approval];
     f.state.checkpoint.phase = "approval";
@@ -351,8 +372,21 @@ it.each([
       results: [
         {
           ...saved,
-          // basis の strip と露出の strip を分けるための合成の欄。search_codex は basis を返さない。
-          ...(hasBasis ? { basis: [] } : {}),
+          // search_codex が生成しない欄は、露出を照合する前に拒む。
+          ...(hasBasis
+            ? {
+                basis:
+                  name === "get_codex_entry"
+                    ? [
+                        {
+                          sourceKind: "codex_entry" as const,
+                          sourceId: "entry",
+                          version: String(version),
+                        },
+                      ]
+                    : [],
+              }
+            : {}),
           exposure: [
             {
               entryId: "entry",
@@ -403,6 +437,16 @@ it.each([
     );
 
     const candidate = await readBatchResumeBeforeClaim(f.view, f.candidate);
+    if (outcome === "invalid") {
+      expect(candidate).toEqual({
+        kind: "stop",
+        reason: "records_incomplete",
+        markHidden: false,
+      });
+      expect(f.backend.dbExecute).not.toHaveBeenCalled();
+      expect(f.backend.agentRunReadInteractions).not.toHaveBeenCalled();
+      return;
+    }
     if (outcome === "block") {
       expect(candidate).toEqual({
         kind: "stop",

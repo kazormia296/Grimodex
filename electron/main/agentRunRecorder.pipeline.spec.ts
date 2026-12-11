@@ -1987,6 +1987,7 @@ describe("AgentRun recorder against the real Native addon", () => {
         "fingerprint",
         {
           value: markAdoptedCheckpointAwaiting(adopted, before.version + 1),
+          adoptedCreateIds: candidate.adoptedCreateIds,
           step: before.checkpointStep,
         },
         claimAt,

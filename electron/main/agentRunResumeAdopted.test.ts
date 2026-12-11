@@ -106,7 +106,7 @@ function fixture() {
     {
       id: "search",
       name: "search_events",
-      before: { ...search, basis: [], contentOmitted: true },
+      before: { ...search, contentOmitted: true },
     },
     {
       id: "stale",
@@ -141,7 +141,10 @@ function fixture() {
       name,
       chatMessageId: "assistant",
       model: "fixture",
-      canonicalArgs: {},
+      canonicalArgs:
+        name === "get_codex_entry"
+          ? { id: id === "kept" ? "current" : "changed" }
+          : {},
       argsDigest: "digest",
       mainOwnedProvenanceId: "",
       capabilityState: interaction === "approved" ? "consumed" : "not_issued",

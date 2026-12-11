@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
 import {
   buildAgentRunCutCheckpoint,
@@ -133,6 +134,31 @@ const result = {
   tokensUsed: 0,
   contentOmitted: true,
 };
+it.each(Object.values(AGENT_RUN_FIXED_TEXT_LOCALES))(
+  "作成の新規 cut に採用専用の固定文 $alreadyExecuted を保存しない",
+  ({ alreadyExecuted }) => {
+    expect(
+      buildAgentRunCutCheckpoint(
+        { ...w0, phase: "batch", conversation: [entry] },
+        {
+          tools: new Map([["tool", { name: "create_codex_entry" }]]),
+          totalCalls: 1,
+          userQuestionCalls: 0,
+        },
+        {
+          kind: "tool_result",
+          toolUseId: "tool",
+          summary: alreadyExecuted,
+          content: alreadyExecuted,
+          tokensUsed: 0,
+          isError: false,
+          exposure: [],
+        },
+      ),
+    ).toBeUndefined();
+  },
+);
+
 const terminal = { ...entry, executionId: "terminal", toolUseIds: [] };
 const w1 = {
   ...w0,
