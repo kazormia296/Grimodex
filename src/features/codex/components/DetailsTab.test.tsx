@@ -17,6 +17,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import i18next from "@/lib/i18n";
 import { listCodexEntries, updateCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { searchCodexEntries } from "../search";
@@ -244,6 +245,32 @@ describe("DetailsTab Base の概要生成", () => {
     });
     phaseState.phasesByEntry = { "entry-1": [] };
   });
+
+  it.each([true, false])(
+    "空段落の保存値では概要生成もヒントも出さない (readOnly=%s)",
+    async (readOnly) => {
+      const summary = summaryDocFromPlain("");
+      const onSummaryChange = vi.fn();
+      render(
+        <DetailsTab
+          entry={{ ...base, summary }}
+          summary={summary}
+          draftContextModeRef={{ current: base.contextMode }}
+          readOnly={readOnly}
+          onSummaryChange={onSummaryChange}
+          onContentChange={vi.fn()}
+        />,
+      );
+      const button = screen.queryByTestId(buttonId);
+      await act(async () => button?.click());
+      expect(generate).not.toHaveBeenCalled();
+      expect(onSummaryChange).not.toHaveBeenCalled();
+      expect(button).toBeNull();
+      expect(
+        screen.queryByText(i18next.t("codex.detail.summaryHint")),
+      ).toBeNull();
+    },
+  );
 
   it.each(['{"type":"doc"}', "<甲>\n\n乙", "", null])(
     "読み取り専用の Base は平文で表示する (%s)",

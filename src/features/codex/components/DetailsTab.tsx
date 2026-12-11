@@ -1137,7 +1137,7 @@ export function DetailsTab({
           />
         )}
         {/* S5: hint when summary is empty but content exists */}
-        {baseSummary === "" &&
+        {summary === "" &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (
@@ -1147,7 +1147,7 @@ export function DetailsTab({
           )}
         {/* M4: AI auto-generate button */}
         {!hideGenerateSummary &&
-          baseSummary === "" &&
+          summary === "" &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (
