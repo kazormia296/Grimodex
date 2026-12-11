@@ -19,6 +19,7 @@ import {
 } from "@/features/attribution/generationLogApi";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { useCodexStore } from "@/features/codex/codexStore";
+import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { buildBeatMessages, type BeatPromptInput } from "./beatPromptBuilder";
 import { buildBeatContextForGeneration } from "./buildBeatContext";
@@ -240,17 +241,37 @@ export function useBeatGeneration(
         .getBoolean("beat.injectIntoContext", true);
       let pendingBeatsSection: string | undefined;
       if (injectEnabled) {
-        const unplacedBeats = useUnplacedBeatsStore
-          .getState()
-          .getBeats(sceneId);
-        pendingBeatsSection = buildPendingBeatsSection({
+        const input = {
           sceneDocJson: doc.toJSON(),
-          unplacedBeats,
-          resolveCharacterName: (id) =>
-            codexEntries.find((e) => e.id === id)?.name ?? null,
+          unplacedBeats: useUnplacedBeatsStore.getState().getBeats(sceneId),
           currentBeatId: beatId,
           scenePovCharacterId: node?.povCharacterId ?? null,
+        };
+        const povIds = new Set<string>();
+        pendingBeatsSection = buildPendingBeatsSection({
+          ...input,
+          resolveCharacterName: (id) => {
+            povIds.add(id);
+            return null;
+          },
         });
+        if (povIds.size > 0) {
+          const visible = await visibleCodexForAi([...povIds], {
+            projectId: auditAuthority.projectId,
+            sceneId,
+          });
+          if (!isActive() || editor.isDestroyed) return;
+          if (visible.ids.length > 0) {
+            const allowed = new Set(visible.ids);
+            pendingBeatsSection = buildPendingBeatsSection({
+              ...input,
+              resolveCharacterName: (id) =>
+                allowed.has(id)
+                  ? (codexEntries.find((e) => e.id === id)?.name ?? null)
+                  : null,
+            });
+          }
+        }
       }
 
       const promptInput: BeatPromptInput = {

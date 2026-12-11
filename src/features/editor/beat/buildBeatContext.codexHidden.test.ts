@@ -56,6 +56,7 @@ import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import type { CodexEntry } from "@/features/codex/api";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
+import * as visibility from "@/features/codex/context/codexHiddenFromAi";
 import { buildBeatContextForGeneration } from "./buildBeatContext";
 import { buildBeatMessages } from "./beatPromptBuilder";
 
@@ -190,6 +191,32 @@ describe("buildBeatContextForGeneration — hidden の Codex", () => {
       }
     },
   );
+
+  it("POV を含む照会だけ DB が失敗しても検出した公開要約は残る", async () => {
+    const resolve = visibility.visibleCodexForAi;
+    const lookup = vi
+      .spyOn(visibility, "visibleCodexForAi")
+      .mockImplementation((ids, scope) => {
+        h.failDb = ids.includes("char-sup");
+        return resolve(ids, scope);
+      });
+    const editor = createEditorWithBeat(
+      [{ type: "text", text: "歩く" }],
+      "char-sup",
+    );
+    useCodexHighlightStore.setState({ matchedEntryIds: ["char-akane"] });
+    try {
+      expect(
+        await buildBeatContextForGeneration(editor, "b1", scene.id, "p1"),
+      ).toMatchObject({
+        ok: true,
+        ctx: { povName: null, codexSummaries: "- 朱音: 主人公。雨を嫌う。" },
+      });
+    } finally {
+      lookup.mockRestore();
+      editor.destroy();
+    }
+  });
 
   it("検出済みの hidden は要約を渡さない（それ以外は今のまま）", async () => {
     const editor = createEditorWithBeat([{ type: "text", text: "雨の夜" }]);

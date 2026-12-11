@@ -138,18 +138,23 @@ export async function buildBeatContextForGeneration(
   }
   // 作者が hidden（AI に秘匿）と印した Codex は、検出・@mention のどちらでも要約を渡さない。
   // Phase で hidden を解除された Codex は、base ではなく Phase 解決後の要約を渡す。
-  const candidateIds = [...matchedIds];
-  if (povCharId && !matchedIds.has(povCharId)) candidateIds.push(povCharId);
-  const visible = await visibleCodexForAi(candidateIds, { projectId, sceneId });
-  const povName =
-    povCharId && visible.ids.includes(povCharId)
-      ? (codexEntries.find((e) => e.id === povCharId)?.name ?? null)
-      : null;
+  const visible = await visibleCodexForAi([...matchedIds], {
+    projectId,
+    sceneId,
+  });
   const codexSummaries = buildBeatCodexSummaries(
-    visible.ids.filter((id) => matchedIds.has(id)),
+    visible.ids,
     codexEntries ?? [],
     visible.summaries,
   );
+
+  let povName: string | null = null;
+  if (povCharId) {
+    const pov = await visibleCodexForAi([povCharId], { projectId, sceneId });
+    if (pov.ids.includes(povCharId)) {
+      povName = codexEntries.find((e) => e.id === povCharId)?.name ?? null;
+    }
+  }
 
   return {
     ok: true,
