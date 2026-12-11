@@ -128,7 +128,7 @@ fn unknown_binding_or_incompatible_attributes_do_not_clear_a_competing_row() {
         Some(&doc),
         &[
             (row(0, 2), New),
-            (bad_attrs, Outcome::IncompatibleAttributes),
+            (bad_attrs, Overlap),
             (row(2, 3), Overlap),
             (row(3, 4), New),
         ],
@@ -167,11 +167,52 @@ fn unknown_binding_or_incompatible_attributes_do_not_clear_a_competing_row() {
             &[
                 (unconfirmed, UnconfirmedBasis),
                 (row(0, 2), UnconfirmedBasis),
-                (bad_attrs, Outcome::IncompatibleAttributes),
+                (bad_attrs, Overlap),
                 (row(2, 3), Overlap), // 同じ座標で確認できた重複は残す
                 (row(3, 4), UnconfirmedBasis),
                 (row(2, 2), Empty),
                 (row(5, 6), InvalidRange),
+            ],
+        );
+    }
+}
+
+#[test]
+fn incompatible_attributes_yield_to_uncertainty_but_not_to_coverage() {
+    let doc = Document {
+        runs: &[("ab", Excluded)],
+        ..DOC
+    };
+    let bad = Row {
+        attributes_compatible: false,
+        ..row(0, 1)
+    };
+    let incompatible = Outcome::IncompatibleAttributes;
+    expect_plan(Some(&doc), &[(bad, incompatible)]);
+    for (uncertain, adjacent_result) in [
+        (Row { field: None, ..bad }, incompatible),
+        (
+            Row {
+                version: None,
+                ..bad
+            },
+            UnconfirmedBasis,
+        ),
+    ] {
+        expect_plan(
+            Some(&doc),
+            &[
+                (uncertain, UnconfirmedBasis),
+                (bad, UnconfirmedBasis),
+                (
+                    Row {
+                        from: 1,
+                        to: 2,
+                        ..bad
+                    },
+                    adjacent_result,
+                ),
+                (Row { to: 0, ..bad }, incompatible),
             ],
         );
     }

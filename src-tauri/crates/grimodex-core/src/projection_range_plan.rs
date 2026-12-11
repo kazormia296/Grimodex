@@ -141,14 +141,14 @@ fn conflicts(rows: &[(&Row<'_>, Binding)]) -> Vec<Option<Outcome>> {
     ranges.sort_unstable();
     unknown_fields.sort_unstable();
     let mut unknown_fields = unknown_fields.into_iter().peekable();
-    let mut conflicts = vec![unmapped.then_some(Outcome::UnconfirmedBasis); rows.len()];
+    let mut conflicts = vec![None; rows.len()];
     let mut furthest = i64::MIN;
     for (n, &(start, end, i)) in ranges.iter().enumerate() {
         // 両列とも開始順。対象の開始以前に終わった不明欄は以後も交差しない。
         while unknown_fields.next_if(|&(_, to)| to <= start).is_some() {}
         if start < furthest || ranges.get(n + 1).is_some_and(|next| next.0 < end) {
             conflicts[i] = Some(Outcome::Overlap);
-        } else if unknown_fields.peek().is_some_and(|&(from, _)| from < end) {
+        } else if unmapped || unknown_fields.peek().is_some_and(|&(from, _)| from < end) {
             conflicts[i] = Some(Outcome::UnconfirmedBasis);
         }
         furthest = furthest.max(end);
@@ -176,12 +176,12 @@ pub(crate) fn plan(document: Option<&Document<'_>>, rows: &[Row<'_>]) -> Vec<Out
             };
             if row.from > row.to {
                 Outcome::InvalidRange
-            } else if row.from == row.to {
-                Outcome::Empty
-            } else if !row.attributes_compatible {
-                Outcome::IncompatibleAttributes
             } else if let Some(reason) = conflict {
                 reason
+            } else if !row.attributes_compatible {
+                Outcome::IncompatibleAttributes
+            } else if row.from == row.to {
+                Outcome::Empty
             } else if end.excluded != start.excluded {
                 Outcome::Excluded
             } else if end.marked == start.marked {
