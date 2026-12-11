@@ -36,47 +36,44 @@ fn matches_each_scalar_in_the_shared_reader_cases() {
             });
             legacy += width;
         }
-        assert_eq!(snippet_html_map(&html), Ok(expected), "{id}");
+        assert_eq!(snippet_html_map(&html), Some(expected), "{id}");
     }
 }
 
 #[test]
 fn holds_the_entire_document() {
-    let mut mismatches = Vec::new();
     for (id, case) in cases()["held"].as_object().unwrap() {
-        let reason = match case["reason"].as_str().unwrap() {
-            "Malformed" => Hold::Malformed,
-            "Unsupported" => Hold::Unsupported,
-            other => panic!("{other}"),
-        };
-        let result = snippet_html_map(case["html"].as_str().unwrap());
-        if result != Err(reason) {
-            mismatches.push(format!("{id}: {result:?} (expected Err({reason:?}))"));
-        }
+        assert_eq!(
+            snippet_html_map(case["html"].as_str().unwrap()),
+            None,
+            "{id}"
+        );
     }
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 #[test]
 fn nested_quotes_keep_only_the_confirmed_reader_depth() {
-    let quoted = |n| {
+    let quoted = |n, inner| {
         format!(
-            "{}<p>X</p>{}",
+            "{}{inner}{}",
             "<blockquote>".repeat(n),
             "</blockquote>".repeat(n)
         )
     };
-    let html = quoted(63);
-    let x = html.find('X').unwrap();
-    assert_eq!(
-        snippet_html_map(&html),
-        Ok(vec![Letter {
-            text: 'X',
-            bytes: x..x + 1,
-            legacy: 0..1,
-            pm: 64..65,
-            region: Region::Free,
-        }])
-    );
-    assert_eq!(snippet_html_map(&quoted(8192)), Err(Hold::Unsupported));
+    for (inner, n, pm) in [("<p>X</p>", 63, 64), ("<pre><code>X</code></pre>", 62, 63)] {
+        let html = quoted(n, inner);
+        let x = html.find('X').unwrap();
+        assert_eq!(
+            snippet_html_map(&html),
+            Some(vec![Letter {
+                text: 'X',
+                bytes: x..x + 1,
+                legacy: 0..1,
+                pm: pm..pm + 1,
+                region: Region::Free,
+            }])
+        );
+        assert_eq!(snippet_html_map(&quoted(n + 1, inner)), None);
+    }
+    assert_eq!(snippet_html_map(&quoted(8192, "<p>X</p>")), None);
 }

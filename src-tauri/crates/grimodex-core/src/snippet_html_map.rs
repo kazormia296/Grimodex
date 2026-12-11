@@ -1,8 +1,6 @@
 //! 保存 HTML の確認済み部分集合。HTML の修復も、旧行の所属・版の推定もしない。
 use std::{collections::BTreeMap, ops::Range};
 
-use Hold::{Malformed, Unsupported};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Region {
     Free,
@@ -17,12 +15,6 @@ pub(crate) struct Letter {
     pub(crate) legacy: Range<usize>,
     pub(crate) pm: Range<usize>,
     pub(crate) region: Region,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Hold {
-    Unsupported,
-    Malformed,
 }
 
 // 読み手自身は DOM を再帰的に下る。未検証の深さを Rust だけで受理しない。
@@ -47,54 +39,44 @@ impl Frame<'_> {
 
 type Attrs<'a> = BTreeMap<&'a str, &'a str>;
 
-fn name<'a>(rest: &mut &'a str) -> Result<&'a str, Hold> {
+fn name<'a>(rest: &mut &'a str) -> Option<&'a str> {
     let end = rest
         .bytes()
         .take_while(|b| b.is_ascii_lowercase() || *b == b'-')
         .count();
-    if end == 0 {
-        return Err(Unsupported);
-    }
     let (name, tail) = rest.split_at(end);
     *rest = tail;
-    Ok(name)
+    (!name.is_empty()).then_some(name)
 }
 
 // 保存時の小文字名と引用された属性値だけ。値の中の '>' ではタグを閉じない。
-fn start_tag<'a>(rest: &mut &'a str) -> Result<(&'a str, Attrs<'a>), Hold> {
+fn start_tag<'a>(rest: &mut &'a str) -> Option<(&'a str, Attrs<'a>)> {
     let tag = name(rest)?;
     let mut attrs = Attrs::new();
     loop {
         if let Some(tail) = rest.strip_prefix('>') {
             *rest = tail;
-            return Ok((tag, attrs));
+            return Some((tag, attrs));
         }
-        if rest.is_empty() {
-            return Err(Malformed);
-        }
-        let tail = rest
-            .strip_prefix(' ')
-            .ok_or(Unsupported)?
-            .trim_start_matches(' ');
-        *rest = tail;
+        *rest = rest.strip_prefix(' ')?.trim_start_matches(' ');
         if rest.starts_with('>') {
             continue;
         }
         if attrs.len() == 16 {
-            return Err(Unsupported);
+            return None;
         }
         let key = name(rest)?;
-        let value = rest.strip_prefix('=').ok_or(Unsupported)?;
-        let quote = value.chars().next().ok_or(Malformed)?;
+        let value = rest.strip_prefix('=')?;
+        let quote = value.chars().next()?;
         if !matches!(quote, '\'' | '"') {
-            return Err(Unsupported);
+            return None;
         }
-        let (value, tail) = value[1..].split_once(quote).ok_or(Malformed)?;
+        let (value, tail) = value[1..].split_once(quote)?;
         if value.contains(['&', '<']) || value.chars().any(char::is_control) {
-            return Err(Unsupported);
+            return None;
         }
         if attrs.insert(key, value).is_some() {
-            return Err(Malformed);
+            return None;
         }
         *rest = tail;
     }
@@ -185,11 +167,11 @@ fn noncharacter(c: char) -> bool {
     ('\u{fdd0}'..='\u{fdef}').contains(&c) || (c as u32 & 0xffff) >= 0xfffe
 }
 
-fn scalar(text: &str) -> Result<(char, usize), Hold> {
+fn scalar(text: &str) -> Option<(char, usize)> {
     let (c, bytes) = if let Some(tail) = text.strip_prefix('&') {
-        let (entity, _) = tail.split_once(';').ok_or(Unsupported)?;
+        let (entity, _) = tail.split_once(';')?;
         if entity.len() > 8 {
-            return Err(Unsupported);
+            return None;
         }
         let c = match entity {
             "amp" => '&',
@@ -198,29 +180,26 @@ fn scalar(text: &str) -> Result<(char, usize), Hold> {
             "quot" => '"',
             "apos" => '\'',
             _ => {
-                let digits = entity.strip_prefix('#').ok_or(Unsupported)?;
+                let digits = entity.strip_prefix('#')?;
                 let (digits, radix) = digits
                     .strip_prefix(['x', 'X'])
                     .map_or((digits, 10), |s| (s, 16));
                 if !digits.chars().all(|c| c.is_digit(radix)) {
-                    return Err(Unsupported);
+                    return None;
                 }
-                u32::from_str_radix(digits, radix)
-                    .ok()
-                    .and_then(char::from_u32)
-                    .ok_or(Unsupported)?
+                char::from_u32(u32::from_str_radix(digits, radix).ok()?)?
             }
         };
         (c, entity.len() + 2)
     } else {
-        let c = text.chars().next().ok_or(Malformed)?;
+        let c = text.chars().next()?;
         (c, c.len_utf8())
     };
     // CR/LF、HTML の制御文字再写像、空白の正規化を座標に含めない。
     if c.is_control() || noncharacter(c) || (c != ' ' && c.is_whitespace()) {
-        return Err(Unsupported);
+        return None;
     }
-    Ok((c, bytes))
+    Some((c, bytes))
 }
 
 #[derive(Default)]
@@ -231,7 +210,7 @@ struct Map {
 }
 
 impl Map {
-    fn text(&mut self, mut text: &str, mut start: usize, marks: u8) -> Result<(), Hold> {
+    fn text(&mut self, mut text: &str, mut start: usize, marks: u8) -> Option<()> {
         let region = if marks & AUTHORSHIP != 0 {
             Region::Covered
         } else if marks & INLINE_CODE != 0 {
@@ -254,7 +233,7 @@ impl Map {
             start += bytes;
             text = &text[bytes..];
         }
-        Ok(())
+        Some(())
     }
 
     fn open<'a>(
@@ -262,79 +241,76 @@ impl Map {
         rest: &mut &'a str,
         total: usize,
         parent: Frame<'_>,
-    ) -> Result<Option<Frame<'a>>, Hold> {
+        stack: &mut Vec<Frame<'a>>,
+    ) -> Option<()> {
         let (tag, attrs) = start_tag(rest)?;
+        // pre/code はまとめて読むが、reader が下る HTML 要素は二つ。
+        let depth = stack.len() + if tag == "pre" { 2 } else { 1 };
         let block = matches!(tag, "p" | "div" | "blockquote" | "pre");
-        if block != parent.expects_blocks() {
-            return Err(if block { Malformed } else { Unsupported });
-        }
-        if parent.tag == "code" {
-            return Err(Unsupported);
+        if depth > MAX_DEPTH || block != parent.expects_blocks() || parent.tag == "code" {
+            return None;
         }
         let mark = match tag {
             "p" | "blockquote" if attrs.is_empty() => 0,
             "div" if generated_prose(&attrs) => 0,
             "div" if attrs.get("class") == Some(&"scene-break") && attrs.len() == 1 => {
                 if take_text(rest) != "* * *" {
-                    return Err(Unsupported);
+                    return None;
                 }
                 close(rest, tag)?;
                 self.pm += 1;
-                return Ok(None);
+                return Some(());
             }
             "span" if attrs.contains_key("data-type") => {
-                let label = mention_label(&attrs).ok_or(Unsupported)?;
+                let label = mention_label(&attrs)?;
                 if take_text(rest).strip_prefix('@') != Some(label) {
-                    return Err(Unsupported);
+                    return None;
                 }
                 close(rest, tag)?;
                 self.pm += 1;
-                return Ok(None);
+                return Some(());
             }
             "br" if attrs.is_empty() => {
                 self.pm += 1;
-                return Ok(None);
+                return Some(());
             }
             "pre" if attrs.is_empty() => {
-                *rest = rest.strip_prefix("<code>").ok_or(Unsupported)?;
+                *rest = rest.strip_prefix("<code>")?;
                 self.pm += 1;
                 let start = total - rest.len();
                 self.text(take_text(rest), start, 0)?;
                 close(rest, "code")?;
                 close(rest, tag)?;
                 self.pm += 1;
-                return Ok(None);
+                return Some(());
             }
             "strong" if attrs.is_empty() => BOLD,
             "em" if attrs.is_empty() => ITALIC,
             "span" if authorship(&attrs) => AUTHORSHIP,
             "code" if attrs.is_empty() && parent.marks == 0 => INLINE_CODE,
-            _ => return Err(Unsupported), // ruby・sceneBeat など、座標方式を推定しない。
+            _ => return None, // ruby・sceneBeat など、座標方式を推定しない。
         };
         if parent.marks & mark != 0 {
-            return Err(Unsupported);
+            return None;
         }
         if block {
             self.pm += 1;
         }
-        Ok(Some(Frame {
+        stack.push(Frame {
             tag,
             marks: parent.marks | mark,
             content_start: self.pm,
-        }))
+        });
+        Some(())
     }
 }
 
-fn close(rest: &mut &str, tag: &str) -> Result<(), Hold> {
-    if rest.is_empty() {
-        return Err(Malformed);
-    }
-    let mut tail = rest.strip_prefix("</").ok_or(Unsupported)?;
-    if name(&mut tail)? != tag || tail.is_empty() {
-        return Err(Malformed);
-    }
-    *rest = tail.strip_prefix('>').ok_or(Unsupported)?;
-    Ok(())
+fn close(rest: &mut &str, tag: &str) -> Option<()> {
+    *rest = rest
+        .strip_prefix("</")?
+        .strip_prefix(tag)?
+        .strip_prefix('>')?;
+    Some(())
 }
 
 fn take_text<'a>(rest: &mut &'a str) -> &'a str {
@@ -368,16 +344,16 @@ fn is_stored_html(html: &str) -> bool {
 
 /// 旧 PM writer の text の連結（UTF-16）に限る。atom は PM で 1、旧座標では 0。
 /// 端点を返すのは文書の末尾まで実 reader と対応した場合だけ。
-pub(crate) fn snippet_html_map(html: &str) -> Result<Vec<Letter>, Hold> {
+pub(crate) fn snippet_html_map(html: &str) -> Option<Vec<Letter>> {
     if !is_stored_html(html) {
-        return Err(Unsupported);
+        return None;
     }
     // HTML 入力自体の parse error は、読み飛ばすコメント・atom・属性の中でも同じ。
     if html
         .chars()
         .any(|c| noncharacter(c) || (c.is_control() && !c.is_ascii_whitespace()))
     {
-        return Err(Malformed);
+        return None;
     }
     let mut rest = html;
     let mut map = Map::default();
@@ -390,45 +366,37 @@ pub(crate) fn snippet_html_map(html: &str) -> Result<Vec<Letter>, Hold> {
     while !rest.is_empty() {
         let parent = stack.last().copied().unwrap_or(root);
         if let Some(tail) = rest.strip_prefix("<!--") {
-            let (comment, tail) = tail.split_once("-->").ok_or(Malformed)?;
-            if comment.starts_with('>') || comment.starts_with("->") || comment.contains("--!>") {
-                return Err(Malformed);
-            }
-            if comment.contains("--") || comment.ends_with('-') {
-                return Err(Unsupported);
+            let (comment, tail) = tail.split_once("-->")?;
+            if comment.starts_with('>')
+                || comment.starts_with("->")
+                || comment.contains("--")
+                || comment.ends_with('-')
+            {
+                return None;
             }
             rest = tail;
         } else if rest.starts_with("</") {
-            stack.pop().ok_or(Malformed)?;
+            stack.pop()?;
             close(&mut rest, parent.tag)?;
             // 空段落は保存形式だが、空の装飾が消える／引用に段落が補われる場合は保留。
             if parent.tag != "p" && parent.content_start == map.pm {
-                return Err(Unsupported);
+                return None;
             }
             if parent.expects_blocks() || parent.tag == "p" {
                 map.pm += 1;
             }
         } else if let Some(tail) = rest.strip_prefix('<') {
             rest = tail;
-            if stack.len() >= MAX_DEPTH {
-                return Err(Unsupported);
-            }
-            if let Some(frame) = map.open(&mut rest, html.len(), parent)? {
-                stack.push(frame);
-            }
+            map.open(&mut rest, html.len(), parent, &mut stack)?;
         } else {
             if parent.expects_blocks() {
-                return Err(Unsupported);
+                return None;
             }
             let start = html.len() - rest.len();
             map.text(take_text(&mut rest), start, parent.marks)?;
         }
     }
-    if stack.is_empty() {
-        Ok(map.letters)
-    } else {
-        Err(Malformed)
-    }
+    stack.is_empty().then_some(map.letters)
 }
 
 #[cfg(test)]
