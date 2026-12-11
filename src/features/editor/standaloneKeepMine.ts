@@ -52,10 +52,10 @@ function elect(all: Face[]) {
 /** 選出は押下時だけ。登録の解除・差替えをまたいで他面を選び直さない。 */
 export function selectSnippetKeepOwner(documentKey: DocumentKey) {
   const key = encodeDocumentKey(documentKey);
-  const all = faces.get(key);
-  const face = elect(all ?? []);
+  const face = elect(faces.get(key) ?? []);
   return {
-    current: () => faces.get(key) === all,
+    current: () =>
+      face ? faces.get(key)?.includes(face) === true : !faces.has(key),
     save: face?.captureSnippet?.(),
   };
 }

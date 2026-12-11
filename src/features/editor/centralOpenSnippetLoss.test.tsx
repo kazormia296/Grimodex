@@ -14,6 +14,8 @@ import {
 } from "@testing-library/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
+import { closeHistory } from "@tiptap/pm/history";
+import { enqueueIpc } from "@/lib/ipcQueue";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as coverage from "@/features/timelapse/documentCoverage";
 
@@ -500,6 +502,124 @@ describe("断片を詳細欄と中央タブで同時に開く", { timeout: 35_00
     view.container.querySelector(
       '[data-testid="snippet-detail-title"]',
     ) as HTMLInputElement;
+
+  const key = { kind: "snippet", id: SNIPPET_ID } as const;
+  const conflict = (documentKey: typeof key & { draftOnly?: true } = key) => ({
+    documentKey,
+    sceneId: key.id,
+    entityId: key.id,
+    domain: "snippet",
+    opType: "update",
+  });
+
+  it.each(["読込", "保存成功"])(
+    "中央で%s時の本文までUndoしたら、題だけを送り外の出典を残す",
+    async (base) => {
+      const detail = await openDetail();
+      const { pane, editor } = openCentral();
+      await waitEditor(editor, "start.");
+      if (base === "保存成功") {
+        await type(editor()!, "[S]");
+        await saveCentral(SNIPPET_ID);
+      }
+      const saved = editor()!.state.doc;
+      act(() => editor()!.view.dispatch(closeHistory(editor()!.state.tr)));
+      await type(editor()!, "[T]");
+      act(() => expect(editor()!.commands.undo()).toBe(true));
+      expect(editor()!.state.doc.eq(saved)).toBe(true);
+      const outside = `<p><span data-authorship="ai" source="ai">${saved.textContent}</span></p>`;
+      h.row = { ...h.row!, content: outside, version: 8 };
+      const attempts = h.attempts;
+      fireEvent.change(titleInput(detail), { target: { value: "題" } });
+      act(() => useExternalWriteStore.getState().pushConflict(conflict()));
+      await act(async () =>
+        fireEvent.click(detail.getByTestId("external-edit-keep")),
+      );
+      expect(h.bases.slice(attempts)).toEqual([8]);
+      expect(h.row).toMatchObject({
+        title: "題",
+        content: outside,
+        version: 9,
+      });
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+      await type(editor()!, "[N]");
+      await act(async () => {
+        await flushAllAutoSaves().catch(() => {});
+      });
+      expect(h.row!.content).toBe(outside);
+      expect(h.attempts).toBe(attempts + 1);
+      expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+      act(() => discardRegisteredDocumentDrafts(key));
+      pane.unmount();
+    },
+  );
+
+  it.each(["追記", "Undo"])(
+    "中央のbridgeキュー待ちで%sしたら捕捉済みの古い本文を送らない",
+    async (edit) => {
+      const detail = await openDetail();
+      const { pane, editor } = openCentral();
+      await waitEditor(editor, "start.");
+      await type(editor()!, "[A]");
+      h.row = { ...h.row!, content: html("外"), version: 8 };
+      const a = conflict();
+      act(() => useExternalWriteStore.getState().pushConflict(a));
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      let reads = 0;
+      h.beforeSnippetRead = async () => {
+        if (++reads === 3) {
+          for (let i = 0; i < 4; i++) void enqueueIpc("hold", () => gate, null);
+        }
+      };
+      await act(async () =>
+        fireEvent.click(detail.getByTestId("external-edit-keep")),
+      );
+      await waitFor(() => expect(reads).toBe(3));
+      expect(h.attempts).toBe(0);
+      if (edit === "Undo")
+        act(() => expect(editor()!.commands.undo()).toBe(true));
+      else await type(editor()!, "[B]");
+      expect(useExternalWriteStore.getState().conflicts[0]).toBe(a);
+      await act(async () => release());
+      expect(h.saves).toEqual(edit === "Undo" ? [] : ["start.[A][B]"]);
+      expect(h.bases).toEqual(edit === "Undo" ? [] : [8]);
+      expect(savedText()).toBe(edit === "Undo" ? "外" : "start.[A][B]");
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+      pane.unmount();
+    },
+  );
+
+  it("選出していない中央だけが閉じても専用帯の押下は題と選出本文を保存する", async () => {
+    const detail = await openDetail();
+    const left = openCentral();
+    await waitEditor(left.editor, "start.");
+    const right = openCentral(1);
+    await waitEditor(right.editor, "start.");
+    await type(left.editor()!, "[L]");
+    fireEvent.change(titleInput(detail), { target: { value: "題" } });
+    h.row = { ...h.row!, content: html("外"), version: 8 };
+    const a = conflict(detailDraftKey(key));
+    act(() => useExternalWriteStore.getState().pushConflict(a));
+    let release!: () => void;
+    h.readGate = new Promise<void>((r) => {
+      release = r;
+    });
+    h.onReadGate = vi.fn();
+    await act(async () =>
+      fireEvent.click(detail.getByTestId("external-edit-keep")),
+    );
+    expect(h.onReadGate).toHaveBeenCalled();
+    right.pane.unmount();
+    expect(useExternalWriteStore.getState().conflicts[0]).toBe(a);
+    await act(async () => release());
+    expect(h.bases).toEqual([8, 9]);
+    expect(savedText()).toBe("start.[L]");
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    left.pane.unmount();
+  });
 
   it.each(["成功", "中央の読取で交替", "中央 writer の読取で離脱"])(
     "題→選出済み中央の本文：%s",

@@ -95,7 +95,11 @@ export interface EditorCursorState {
 interface EditorPaneDocumentLoadOptions {
   documentSession: Pick<
     EditorDocumentSession,
-    "mutationGate" | "sceneBodyBaselineRef" | "setDirtyRef" | "setLoadedPhaseId"
+    | "mutationGate"
+    | "sceneBodyBaselineRef"
+    | "savedSnippetDoc"
+    | "setDirtyRef"
+    | "setLoadedPhaseId"
   >;
   editor: TiptapEditor | null;
   nodeId: string;
@@ -184,6 +188,7 @@ export function useEditorPaneDocumentLoad({
   const {
     mutationGate,
     sceneBodyBaselineRef,
+    savedSnippetDoc,
     setDirtyRef: setIsDirtyRef,
     setLoadedPhaseId,
   } = documentSession;
@@ -210,7 +215,7 @@ export function useEditorPaneDocumentLoad({
   );
   const loadedCodexTabOverrideRef = useRef<string | null>(null);
   // この呼び出しは useAutoSave（useEditorPaneSave）より後。順を変えない。
-  const beginCenterBody = useCenterBodyPaneClaims();
+  const beginCenterBody = useCenterBodyPaneClaims(flush);
   const externalReloadRef = useRef({
     key: activeDocumentStateKey,
     nonce: externalReloadNonce,
@@ -463,6 +468,9 @@ export function useEditorPaneDocumentLoad({
             });
             markEnd(`sceneLoad.setContent.${loaded.binding.kind}`);
           });
+          // 復元稿を載せる前の、mark を含む保存済み本文。
+          savedSnippetDoc.current =
+            loaded.binding.kind === "snippet" ? editor!.state.doc : null;
           // editor の本文が入れ替わったのはここ。後の段で失敗しても、残る本文はこの文書のもの。
           shownRef.current = { editor: editor!, key: attemptedKey };
           clearStaleBodyMark(
@@ -911,6 +919,7 @@ export function useEditorPaneDocumentLoad({
     beginApplyingExternalUpdate,
     mutationGate,
     sceneBodyBaselineRef,
+    savedSnippetDoc,
     runProgrammaticProjectionUpdate,
     setIsDirtyRef,
     setLoadedPhaseId,

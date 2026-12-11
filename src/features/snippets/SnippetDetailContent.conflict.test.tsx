@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import type { Editor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
+import { useEditorStore } from "@/features/editor/editorStore";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { snippets } from "@/db/schema";
@@ -93,14 +95,20 @@ const write = vi.fn(
   async (payload: {
     snippetId: string;
     baseVersion: number;
-    title: string;
+    title?: string;
+    content?: string;
   }): Promise<GrimodexInvokeEnvelope> => {
     if (payload.baseVersion !== row.version) {
       return rejectedWrite(
         versionMismatch(payload.snippetId, payload.baseVersion, row.version),
       );
     }
-    row = { ...row, title: payload.title, version: row.version + 1 };
+    row = {
+      ...row,
+      ...(payload.title !== undefined && { title: payload.title }),
+      ...(payload.content !== undefined && { content: payload.content }),
+      version: row.version + 1,
+    };
     return {
       ok: true,
       value: {
@@ -440,6 +448,122 @@ describe("断片の詳細欄の保存競合", () => {
       mode === "投影失敗" ? undefined : a,
     );
   });
+
+  it("投影の読取失敗後も一覧からの再選択と挿入は保存した本文を使う", async () => {
+    row = { ...snippet };
+    const view = render(<SnippetPanel />);
+    await act(async () => {});
+    const editor = () =>
+      view.container.querySelector<HTMLElement & { editor: Editor }>(
+        ".ProseMirror",
+      )!.editor;
+    fireEvent.change(view.getByTestId("snippet-detail-title"), {
+      target: { value: draftTitle },
+    });
+    act(() =>
+      editor().commands.setContent("<p>手元の本文</p>", { emitUpdate: true }),
+    );
+    row = { ...row, version: 7 };
+    act(() =>
+      useExternalWriteStore.getState().pushConflict(notice(documentKey)),
+    );
+    const save = write.getMockImplementation()!;
+    write.mockImplementationOnce(async (p) => {
+      const result = await save(p);
+      fireEvent.contextMenu(view.getByTestId(`snippet-item-${snippet.id}`));
+      select.mockRejectedValueOnce(new Error("projection"));
+      return result;
+    });
+    await act(async () =>
+      fireEvent.click(view.getByTestId("external-edit-keep")),
+    );
+    expect(write).toHaveBeenCalledOnce();
+    expect(view.queryByTestId(banner)).toBeNull();
+    expect(row).toMatchObject({ title: draftTitle, version: 8 });
+    expect(useSnippetStore.getState().selectedSnippet).toMatchObject(row);
+    const insert = vi
+      .spyOn(useEditorStore.getState(), "insertFromSnippet")
+      .mockReturnValue(false);
+    try {
+      fireEvent.click(view.getByTestId("snippet-context-insert"));
+      expect(insert).toHaveBeenCalledWith(
+        snippet.id,
+        row.content,
+        "human",
+        null,
+        undefined,
+        null,
+      );
+      insert.mockClear();
+      const panel = view.getByTestId("snippet-panel");
+      fireEvent.keyDown(panel, { key: "Escape" });
+      fireEvent.click(view.getByTestId(`snippet-item-${snippet.id}`));
+      expect(view.getByTestId("snippet-detail-title")).toHaveValue(draftTitle);
+      expect(editor().getText()).toBe("手元の本文");
+      fireEvent.keyDown(panel, { key: "Enter", ctrlKey: true, metaKey: true });
+      expect(insert).toHaveBeenCalledWith(
+        snippet.id,
+        row.content,
+        "human",
+        null,
+        undefined,
+        null,
+      );
+      expect(
+        useGlobalHistoryStore.getState().past.map((c) => c.operationId),
+      ).toEqual(["undo-8"]);
+      expect(write).toHaveBeenCalledOnce();
+    } finally {
+      insert.mockRestore();
+    }
+  });
+
+  it.each(["読取不能", "作品の切替", "同じパスの開き直し"])(
+    "投影の回復中に%sなら古い一覧を使わず、新しい作品には触れない",
+    async (mode) => {
+      const detail = openDetail();
+      detail.editTitle();
+      act(() =>
+        useExternalWriteStore.getState().pushConflict(notice(documentKey)),
+      );
+      const other = {
+        ...snippet,
+        title: "別の行",
+        projectId: mode === "作品の切替" ? "Y" : snippet.projectId,
+      };
+      const save = write.getMockImplementation()!;
+      write.mockImplementationOnce(async (p) => {
+        const result = await save(p);
+        select
+          .mockRejectedValueOnce(new Error("projection"))
+          .mockImplementationOnce(async () => {
+            if (mode === "読取不能") throw new Error("read");
+            publishCurrentProjectId(other.projectId);
+            if (mode === "同じパスの開き直し")
+              setCurrentWorkspaceIdentity({ ...workspace, openRevision: 2 });
+            useSnippetStore.setState({
+              entries: [other],
+              selectedSnippet: other,
+            });
+          });
+        return result;
+      });
+      await act(async () =>
+        fireEvent.click(detail.getByTestId("external-edit-keep")),
+      );
+      expect(write).toHaveBeenCalledOnce();
+      expect(row.title).toBe(draftTitle);
+      expect(useSnippetStore.getState().entries).toEqual(
+        mode === "読取不能" ? [] : [other],
+      );
+      expect(useSnippetStore.getState().selectedSnippet).toBe(
+        mode === "読取不能" ? null : other,
+      );
+      expect(
+        useGlobalHistoryStore.getState().past.map((c) => c.operationId),
+      ).toEqual(mode === "読取不能" ? ["undo-8"] : []);
+    },
+  );
 
   it.each(["作品", "同じパス"])(
     "送信後に%sを開き直しても、旧作品の成功は一覧・選択・履歴へ投影しない",

@@ -22,6 +22,11 @@ import {
   handleCopyWithAttribution,
 } from "@/lib/clipboardAttribution";
 import { matchesMod } from "@/lib/platform";
+import {
+  getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
+  type WorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { compareInstantValues } from "@/lib/time";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import type { Snippet } from "./api";
@@ -72,10 +77,24 @@ export function SnippetPanel({ isActive = true }: { isActive?: boolean }) {
   const [gridCols, setGridCols] = useState(1);
   const [focusedIndex, setFocusedIndex] = useState(-1);
   const [contextMenu, setContextMenu] = useState<{
-    snippet: Snippet;
+    id: string;
+    projectId: string;
+    workspace: WorkspaceIdentity | null;
     x: number;
     y: number;
   } | null>(null);
+
+  const menuSnippet =
+    contextMenu &&
+    (contextMenu.workspace
+      ? isCurrentWorkspaceIdentity(contextMenu.workspace)
+      : !getCurrentWorkspaceIdentity())
+      ? entries.find(
+          (row) =>
+            row.projectId === contextMenu.projectId &&
+            row.id === contextMenu.id,
+        )
+      : undefined;
 
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -537,7 +556,9 @@ export function SnippetPanel({ isActive = true }: { isActive?: boolean }) {
                         onContextMenu={(e) => {
                           e.preventDefault();
                           setContextMenu({
-                            snippet,
+                            id: snippet.id,
+                            projectId: snippet.projectId,
+                            workspace: getCurrentWorkspaceIdentity(),
                             x: e.clientX,
                             y: e.clientY,
                           });
@@ -704,9 +725,9 @@ export function SnippetPanel({ isActive = true }: { isActive?: boolean }) {
         </div>
       )}
 
-      {contextMenu && (
+      {contextMenu && menuSnippet && (
         <SnippetContextMenu
-          snippet={contextMenu.snippet}
+          snippet={menuSnippet}
           x={contextMenu.x}
           y={contextMenu.y}
           onClose={() => setContextMenu(null)}

@@ -358,6 +358,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
         : !getCurrentWorkspaceIdentity());
     let version: number;
     let journalId: CanonicalWriteReceipt["undoJournalId"];
+    let projected: Snippet | undefined;
 
     try {
       // OCC: 読み込み時点の version を baseVersion として渡す。別窓 / 別プロセスが
@@ -392,16 +393,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
       }
       version = writtenVersionOf(saved);
       journalId = saved.__writeReceipt.undoJournalId;
-      if (!sameScope()) return persistedVersion(version);
-      set((state) => ({
-        entries: state.entries.map((e) => (e.id === id ? saved : e)),
-        // 詳細欄を出し直した時に、古い版の行で始まらないようにする。
-        selectedSnippet:
-          state.selectedSnippet?.id === id &&
-          options?.allowDispatch?.() !== false
-            ? saved
-            : state.selectedSnippet,
-      }));
+      projected = saved;
     } catch (e) {
       if (
         options?.allowDispatch &&
@@ -409,11 +401,17 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
       ) {
         version = e.committed.version;
         journalId = e.committed.undoJournalId;
-        debugLog.warn(
-          "SnippetStore",
-          "committed update not projected",
-          errorDetail(e),
-        );
+        if (!sameScope()) return persistedVersion(version);
+        // 書いた版と journal は確定済み。再試行は投影用の読取りだけ。
+        try {
+          projected = await snippetApi.getSnippet(projectId, id);
+        } catch (readError) {
+          debugLog.warn(
+            "SnippetStore",
+            "committed update not projected",
+            errorDetail(readError),
+          );
+        }
       } else {
         if (
           e instanceof SnippetDispatchCancelled ||
@@ -429,6 +427,22 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
         return notPersistedBecause(e);
       }
     }
+
+    if (!sameScope()) return persistedVersion(version);
+    const saved = projected;
+    const projectRow = (row: Snippet) => {
+      if (row.id !== id) return row;
+      if (saved) return row.version > saved.version ? row : saved;
+      // 再取得もできなければ古い行からの再選択・挿入を許さない。
+      return row.version < version ? null : row;
+    };
+    set((state) => ({
+      entries: state.entries.flatMap((row) => projectRow(row) ?? []),
+      selectedSnippet:
+        state.selectedSnippet && options?.allowDispatch?.() !== false
+          ? projectRow(state.selectedSnippet)
+          : state.selectedSnippet,
+    }));
 
     // ここから先は保存成功 (undo 履歴の登録可否は成否と無関係)
     if (!before || !sameScope() || useGlobalHistoryStore.getState().isReplaying)

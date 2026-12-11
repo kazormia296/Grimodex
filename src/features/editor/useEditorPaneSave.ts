@@ -2,6 +2,7 @@ import i18next from "i18next";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import { getSnippet } from "@/features/snippets/api";
+import { SnippetDispatchCancelled } from "@/features/snippets/occ";
 import { getCodexEntry } from "@/features/codex/api";
 import { centralSaveConflict } from "./document/centralSaveConflict";
 import { getCurrentProjectId } from "@/features/project/projectStore";
@@ -140,6 +141,7 @@ interface EditorPaneSaveOptions {
     EditorDocumentSession,
     | "mutationGate"
     | "sceneBodyBaselineRef"
+    | "savedSnippetDoc"
     | "isDirty"
     | "isDirtyRef"
     | "setDirtyRef"
@@ -181,6 +183,7 @@ export function useEditorPaneSave({
   const {
     mutationGate,
     sceneBodyBaselineRef,
+    savedSnippetDoc,
     isDirty,
     isDirtyRef,
     setDirtyRef: setIsDirtyRef,
@@ -210,7 +213,14 @@ export function useEditorPaneSave({
           {
             sceneBodyBaseline: sceneBodyBaselineRef.current ?? undefined,
             ...(stagedProse && { stagedProse }),
-            ...(snippetKeep && { allowSnippetDispatch: snippetKeep.allow }),
+            ...(snippetKeep && {
+              snippetDispatch: {
+                allowDispatch: () =>
+                  snippetKeep.allow() &&
+                  mutationGate.captureSave()?.binding === snapshot.binding,
+                matchesSnapshot: () => mutationGate.mayClearDirty(snapshot),
+              },
+            }),
             timelapseDocument: loadedTimelapseDescriptorRef.current?.document,
             timelapseDocumentIdentity:
               loadedTimelapseDescriptorRef.current?.documentIdentity,
@@ -221,7 +231,7 @@ export function useEditorPaneSave({
         markEnd("editor.coreSave");
       }
     },
-    [loadedTimelapseDescriptorRef, sceneBodyBaselineRef],
+    [loadedTimelapseDescriptorRef, mutationGate, sceneBodyBaselineRef],
   );
 
   // 伏線 mark の baseVersion の更新（pending）を適用する囲み。dirty を立てない
@@ -347,15 +357,20 @@ export function useEditorPaneSave({
           doc,
           context,
           staged?.payload,
-          snippetKeep && {
-            version: snippetKeep.version,
-            allow: () =>
-              snippetKeep.allow() &&
-              mutationGate.captureSave()?.binding === snapshot.binding,
-          },
+          snippetKeep,
         );
         splitLineage.noteSaveResult(true);
       } catch (error) {
+        if (
+          snippetKeep &&
+          error instanceof AlreadyNotifiedSaveError &&
+          error.cause instanceof SnippetDispatchCancelled &&
+          snippetKeep.allow() &&
+          mutationGate.captureSave()?.binding === snapshot.binding
+        ) {
+          // 同じ押下・同じ binding で取り消すのは、未送信の本文が打ち直された時だけ。
+          return { persisted: false, committed: false };
+        }
         splitLineage.noteSaveResult(false);
         const conflict = centralSaveConflict(snapshot.binding, error);
         if (
@@ -396,6 +411,12 @@ export function useEditorPaneSave({
       }
       const comparedVersion =
         snippetKeep?.version ?? snapshot.binding.loadedVersion;
+      if (
+        result.binding.kind === "snippet" &&
+        mutationGate.captureSave()?.binding === snapshot.binding
+      ) {
+        savedSnippetDoc.current = doc;
+      }
       if (snippetKeep && result.binding.kind === "snippet") {
         snippetKeep.version = result.binding.loadedVersion;
         if (!snippetKeep.allow()) {
@@ -560,6 +581,7 @@ export function useEditorPaneSave({
       editorRef,
       mutationGate,
       sceneBodyBaselineRef,
+      savedSnippetDoc,
       runForeshadowRefresh,
       setIsDirtyRef,
       setIsSaving,
@@ -892,6 +914,8 @@ export function useEditorPaneSave({
           const persistedDoc = currentEditor.schema.nodeFromJSON(content);
           if (currentEditor.state.doc.eq(persistedDoc)) {
             if (!mutationGate.advancePeerSave(binding)) return;
+            if (binding.kind === "snippet")
+              savedSnippetDoc.current = persistedDoc;
             // 表示は保存された本文と同じ。
             clearStaleBodyMark(
               externalDocumentStateKey(documentKeyFromBinding(binding)),
@@ -957,7 +981,11 @@ export function useEditorPaneSave({
       if (context && !unsaved) cancel();
       if (!currentEditor || currentEditor.isDestroyed) return;
       // 本文を当てた時だけ、回数表を当てた本文のものにする。
-      if (content) splitLineage.adopt(context?.lineage);
+      if (content) {
+        splitLineage.adopt(context?.lineage);
+        if (binding.kind === "snippet")
+          savedSnippetDoc.current = currentEditor.state.doc;
+      }
       // 未保存の印と保存の予約は残す。保存中なら、その保存で「保存済み」にしない。
       if (step === "adopt" && unsaved) {
         setIsDirtyRef.current(true);
@@ -1019,6 +1047,7 @@ export function useEditorPaneSave({
     loadedTimelapseDescriptorRef,
     mutationGate,
     sceneBodyBaselineRef,
+    savedSnippetDoc,
     runProgrammaticProjectionUpdate,
     saveFn,
     sceneDocumentKey,
@@ -1195,6 +1224,10 @@ export function useEditorPaneSave({
   ]);
 
   // 詳細からの押下だけが持つ保存。通常の schedule には照合した版を渡さない。
+  const hasSnippetDraft = useCallback(() => {
+    const doc = editorRef.current?.state.doc;
+    return isDirtyRef.current && !!doc && !savedSnippetDoc.current?.eq(doc);
+  }, [editorRef, isDirtyRef, savedSnippetDoc]);
   const saveSnippetChoice = useRef<
     (pass: SnippetKeepPass, basedOn: (raw: string) => boolean) => Promise<void>
   >(async () => {});
@@ -1212,7 +1245,7 @@ export function useEditorPaneSave({
           const binding = mutationGate.captureSave()?.binding;
           if (binding?.kind !== "snippet" || binding.id !== key.id)
             throw new AlreadyNotifiedSaveError("Snippet editor closed");
-          if (!wrote) {
+          if (!wrote || !hasSnippetDraft()) {
             const row = await getSnippet(getCurrentProjectId(), key.id);
             if (!pass.allow()) return false;
             if (
@@ -1222,7 +1255,7 @@ export function useEditorPaneSave({
             ) {
               throw new Error(i18next.t("snippets.store.editConflict"));
             }
-            if (!isDirtyRef.current) {
+            if (!hasSnippetDraft()) {
               const shown = editorRef.current;
               if (!shown || shown.isDestroyed)
                 throw new AlreadyNotifiedSaveError("Snippet editor closed");
@@ -1239,9 +1272,21 @@ export function useEditorPaneSave({
                 ...binding,
                 loadedVersion: row.version,
               });
+              if (isDirtyRef.current) {
+                cancel();
+                setIsDirtyRef.current(false);
+                splitLineage.markSaved();
+                useEditorSessionStore
+                  .getState()
+                  .setDocumentDirty(key, false, editorInstanceIdRef.current);
+                clearRetainedEditorRecoveryDraft(
+                  key,
+                  editorInstanceIdRef.current,
+                );
+              }
               return false;
             }
-            if (!basedOn(row.content))
+            if (!wrote && !basedOn(row.content))
               throw new Error(i18next.t("snippets.store.editConflict"));
           }
           const result = await saveLatestFn(
@@ -1250,8 +1295,7 @@ export function useEditorPaneSave({
             undefined,
             pass,
           );
-          if (!result.persisted)
-            throw new AlreadyNotifiedSaveError("Snippet was not saved");
+          if (!result.persisted) return false;
           if (result.committed && !isDirtyRef.current) {
             cancel();
             clearRetainedEditorRecoveryDraft(key, editorInstanceIdRef.current);
@@ -1286,10 +1330,12 @@ export function useEditorPaneSave({
         return detailKeep?.needsBodyChoice;
       },
       phaseIdOverride !== undefined,
-      () => isDirtyRef.current,
+      activeLoadedDocumentKey.kind === "snippet"
+        ? hasSnippetDraft
+        : () => isDirtyRef.current,
       activeLoadedDocumentKey.kind === "snippet"
         ? () => {
-            let acceptedBody = isDirtyRef.current;
+            let acceptedBody = hasSnippetDraft();
             const editor = editorRef.current;
             const shown = editor?.state.doc;
             return async (pass) => {
@@ -1309,6 +1355,7 @@ export function useEditorPaneSave({
   }, [
     activeLoadedDocumentKey,
     handleKeepExternalEdit,
+    hasSnippetDraft,
     editorRef,
     isDirtyRef,
     phaseIdOverride,

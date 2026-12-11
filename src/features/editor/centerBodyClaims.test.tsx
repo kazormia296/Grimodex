@@ -76,7 +76,8 @@ describe("詳細欄の保存の登録", () => {
 });
 
 describe("pane の読込みの試行ごとの登録", () => {
-  const claimsOf = () => renderHook(() => useCenterBodyPaneClaims());
+  const flushPane = async () => {};
+  const claimsOf = () => renderHook(() => useCenterBodyPaneClaims(flushPane));
   const codex = (id: string) => ({ kind: "codex" as const, id });
 
   it("古い試行は、後の試行が扱った登録を下ろさない", () => {

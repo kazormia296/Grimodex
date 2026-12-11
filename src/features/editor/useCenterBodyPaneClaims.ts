@@ -48,9 +48,9 @@ export interface CenterBodyAttempt {
  * pane の useAutoSave の effect より後に宣言される位置で呼ぶこと。外れる時に、
  * AutoSave が退いてから保存を待つ。
  */
-export function useCenterBodyPaneClaims(): (
-  target: CenterBodyTarget | null,
-) => CenterBodyAttempt {
+export function useCenterBodyPaneClaims(
+  flushPane: () => Promise<void>,
+): (target: CenterBodyTarget | null) => CenterBodyAttempt {
   const heldRef = useRef(new Map<string, HeldClaim>());
 
   useEffect(() => {
@@ -58,7 +58,12 @@ export function useCenterBodyPaneClaims(): (
     return () => {
       for (const entry of held.values()) {
         // 保存に失敗しても下ろす。失敗した下書きは AutoSave が持ち続ける。
-        void flushAutoSavesForEntity(entry.target.kind, entry.target.id)
+        // 断片の分割を閉じても、存続する中央の通常保存で詳細の「保持」に割り込まない。
+        const saving =
+          entry.target.kind === "snippet"
+            ? flushPane()
+            : flushAutoSavesForEntity(entry.target.kind, entry.target.id);
+        void saving
           .catch((error: unknown) => {
             debugLog.warn(
               "CenterBodyClaims",
@@ -70,7 +75,7 @@ export function useCenterBodyPaneClaims(): (
       }
       held.clear();
     };
-  }, []);
+  }, [flushPane]);
 
   return useCallback((target: CenterBodyTarget | null) => {
     const held = heldRef.current;

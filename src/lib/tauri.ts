@@ -788,13 +788,13 @@ async function invokeCommand<T = unknown>(
       cmd,
       async () => {
         const mock = await getBrowserMock();
+        if (guard && !guard.allow()) return guard.cancelledValue;
         return mock.invoke<T>(cmd, args);
       },
       ms,
       ipcCategoryForCommand(cmd, args),
       null,
       urgentMutation,
-      guard,
     );
   } catch (error) {
     throw normalizeIpcFailure(cmd, error);
