@@ -48,6 +48,8 @@ import { prepareRenamePropagation } from "../rename/renameEngine";
 import { useRenamePropagationStore } from "../rename/renamePropagationStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getSessionTitleForMessage } from "@/features/chat/chatApi";
+import { captureSynopsisOwner } from "@/features/chat/synopsisContentOwner";
+import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { getCodexEntry, type CodexEntry, type CodexEntryType } from "../api";
 import { usePhaseStore } from "../phaseStore";
 import {
@@ -219,6 +221,21 @@ export function CodexDetailContent({
     },
     [controlledActiveTab, onTabChange],
   );
+  // 同じ項目の再描画・タブ切替では、下書きの本文も持ち主も取り直さない。
+  const [summaryOwner, setSummaryOwner] = useState(() =>
+    captureSynopsisOwner(entry.projectId),
+  );
+  const readEntryForDraft = useCallback(async () => {
+    const { projectId, workspace } = summaryOwner;
+    const checkWorkspace = () => {
+      if (workspace && !isCurrentWorkspaceIdentity(workspace))
+        throw new Error();
+    };
+    checkWorkspace();
+    const row = await getCodexEntry(projectId, entry.id);
+    checkWorkspace();
+    return row;
+  }, [entry.id, summaryOwner]);
   const [type, setType] = useState<CodexEntryType>(
     entry.type as CodexEntryType,
   );
@@ -607,7 +624,7 @@ export function CodexDetailContent({
         // reading the persisted winner. A failed OCC write resolves as
         // persisted:false, so this never turns a conflict into an overwrite.
         await writeTailRef.current;
-        const latest = await getCodexEntry(getCurrentProjectId(), entry.id);
+        const latest = await readEntryForDraft();
         if (!latest) {
           throw new Error(`Codex entry '${entry.id}' no longer exists`);
         }
@@ -679,6 +696,7 @@ export function CodexDetailContent({
     draft.reloadNonce,
     draftBase,
     entry.id,
+    readEntryForDraft,
     externalReloadNonce,
     readChangedReadingDraft,
     readComposition,
@@ -794,6 +812,7 @@ export function CodexDetailContent({
     }
     pendingStructuralPatchRef.current = {};
     editGenerationRef.current = 0;
+    setSummaryOwner(captureSynopsisOwner(entry.projectId));
     replaceDraftFromEntry(entry);
   }, [controlledActiveTab, entry.id, entry, initialTab, replaceDraftFromEntry]);
 
@@ -1003,7 +1022,7 @@ export function CodexDetailContent({
       let latest: Awaited<ReturnType<typeof getCodexEntry>>;
       for (let attempt = 1; ; attempt += 1) {
         await writeTailRef.current;
-        latest = await getCodexEntry(getCurrentProjectId(), entry.id);
+        latest = await readEntryForDraft();
         await usePhaseStore.getState().loadPhasesForEntry(entry.id);
         if (!latest || latest.version >= loadedVersionRef.current) break;
         if (attempt === MAX_BODY_RELOADS) {
@@ -1745,6 +1764,7 @@ export function CodexDetailContent({
         {activeTab === "details" && (
           <DetailsTab
             entry={draftEntry}
+            summaryOwner={summaryOwner}
             draftContextModeRef={draftContextModeRef}
             summary={summary}
             onSummaryChange={handleSummaryChange}

@@ -3,6 +3,7 @@ import { useTreeStore, type TreeNodeData } from "./treeStore";
 
 export interface TreeNodeSummary {
   id: string;
+  projectId: string;
   nodeType: string;
   title: string;
 }
@@ -20,7 +21,12 @@ export function findTreeNodeSummary(id: string): TreeNodeSummary | null {
     .getState()
     .nodes.find((candidate) => candidate.id === id);
   return node
-    ? { id: node.id, nodeType: node.nodeType, title: node.title }
+    ? {
+        id: node.id,
+        projectId: node.projectId,
+        nodeType: node.nodeType,
+        title: node.title,
+      }
     : null;
 }
 

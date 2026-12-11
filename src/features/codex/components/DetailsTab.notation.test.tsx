@@ -167,6 +167,7 @@ async function openAndType(contentOverride: string) {
   render(
     <DetailsTab
       entry={entry}
+      summaryOwner={{ projectId: entry.projectId, workspace: null }}
       draftContextModeRef={{ current: entry.contextMode }}
       summary={entry.summary ?? ""}
       onSummaryChange={vi.fn()}

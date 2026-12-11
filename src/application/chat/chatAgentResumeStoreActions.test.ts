@@ -1048,6 +1048,18 @@ it("batch の再開は、固定の結果の文 5 つを claim に載せる", asy
     expect(text).not.toMatch(/^$|^chat\./);
 });
 
+it("batch の claim が not_resumable なら ACK せず、モデルにも送信しない", async () => {
+  claimBatch();
+  claim = () => ({ status: "not_resumable" });
+  const { resume } = await setup();
+  await resume!();
+  expect(
+    mocks.invoke.mock.calls.some(([cmd]) => cmd === "agent_run_resume"),
+  ).toBe(true);
+  expect(events()).toEqual([]);
+  expect(mocks.send).not.toHaveBeenCalled();
+});
+
 it("再開した承認のカードは batch の最後の応答の executionId で開く", async () => {
   mocks.approvalEnabled = true;
   const batch = agentResumeBatch();

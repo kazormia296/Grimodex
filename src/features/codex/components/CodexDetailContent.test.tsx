@@ -6,9 +6,18 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import type { CodexEntry } from "../api";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { getCodexEntry } from "../api";
 import { inferReadings, listYomiHiddenIds } from "../codexYomi";
 import { useCodexStore } from "../codexStore";
@@ -720,6 +729,35 @@ describe("CodexDetailContent draft integrity", () => {
     expect(updateText).toHaveBeenCalledTimes(calls);
     discardAllAutoSaves();
   });
+
+  it.each(["読取前", "読取中"])(
+    "%sの場所切替で旧下書きに別の場所の本文を取り込まない",
+    async (when) => {
+      setCurrentWorkspaceIdentity({ path: "/a", openRevision: 1 });
+      onTestFinished(() => setCurrentWorkspaceIdentity(null));
+      const switchWorkspace = () =>
+        setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
+      mockGetCodexEntry.mockImplementation(async () => {
+        if (when === "読取中") switchWorkspace();
+        return { ...INITIAL_ENTRY, content: "other-content" };
+      });
+      render(<CodexDetailContent entry={INITIAL_ENTRY} onDelete={vi.fn()} />);
+      if (when === "読取前") switchWorkspace();
+      await act(async () => {
+        useExternalWriteStore.getState().bumpReloadNonce({
+          kind: "codex",
+          id: INITIAL_ENTRY.id,
+          phaseId: null,
+        });
+      });
+      expect(mockGetCodexEntry).toHaveBeenCalledTimes(
+        when === "読取前" ? 0 : 1,
+      );
+      expect(screen.getByTestId("draft-content")).toHaveTextContent(
+        "initial-content",
+      );
+    },
+  );
 
   it("discards a pending structural patch only after persisted reload succeeds", async () => {
     const update = vi.fn(async () => ({ persisted: false, version: 0 }));

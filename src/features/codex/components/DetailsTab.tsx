@@ -9,6 +9,7 @@ import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
 import { extractPlainText } from "../prosemirrorTextExtractor";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
+import type { SynopsisContentOwner } from "@/features/chat/synopsisContentOwner";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
@@ -66,6 +67,7 @@ import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage
 
 interface DetailsTabProps {
   entry: CodexEntry;
+  summaryOwner: SynopsisContentOwner;
   draftContextModeRef: React.RefObject<string>;
   summary: string;
   onSummaryChange: (value: string) => void;
@@ -96,6 +98,7 @@ interface DetailsTabProps {
 
 export function DetailsTab({
   entry,
+  summaryOwner,
   draftContextModeRef,
   summary,
   onSummaryChange,
@@ -1173,6 +1176,7 @@ export function DetailsTab({
                   const generated = await generateSynopsisFromContent(
                     entry.name,
                     plainText,
+                    summaryOwner,
                   );
                   onSummaryChange(generated);
                 } catch {
