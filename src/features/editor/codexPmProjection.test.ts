@@ -141,6 +141,29 @@ describe("Codex の合成投影候補", () => {
     expect(Object.keys(cases).sort()).toEqual(["basic", "body"]);
   });
 
+  it("64重の引用は basic のスキーマで読み直しても本文と構造を保つ", () => {
+    let block: JSONContent = {
+      type: "paragraph",
+      content: [{ type: "text", text: "AB" }],
+    };
+    for (let i = 0; i < 64; i++) {
+      block = { type: "blockquote", content: [block] };
+    }
+    const input = { type: "doc", content: [block] };
+    const { editor, unmount } = openDetail("", true);
+    try {
+      const doc = editor.schema.nodeFromJSON(input);
+      doc.check();
+      const reopened = editor.schema.nodeFromJSON(
+        JSON.parse(JSON.stringify(doc.toJSON())),
+      );
+      reopened.check();
+      expect(reopened.toJSON()).toEqual(input);
+    } finally {
+      unmount();
+    }
+  });
+
   it.each([null, "f"])(
     "中央: 取出した JSON を再読込・再保存する (phase=%s)",
     async (phaseId) => {

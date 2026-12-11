@@ -156,6 +156,41 @@ fn document_hold_reason_distinguishes_unsupported_from_invalid() {
 }
 
 #[test]
+fn nested_quotes_are_unsupported_and_only_depth_limited_inputs_skip_validation() {
+    // doc・段落・text で深さ5。引用ごとに object と content 配列で +2、marks 配列で +1。
+    for (quotes, marks, within_limit) in [
+        (64, "", false), // 点検例: serde_json の上限も超える
+        (1, "", true),
+        (4, "", true),
+        (29, "", true),               // 63
+        (29, r#","marks":[]"#, true), // 64
+        (30, "", false),              // 65
+    ] {
+        let open = r#"{"type":"blockquote","content":["#.repeat(quotes);
+        let close = "]}".repeat(quotes);
+        let para =
+            format!(r#"{{"type":"paragraph","content":[{{"type":"text","text":"AB"{marks}}}]}}"#);
+        let doc = |tail| format!(r#"{{"type":"doc","content":[{open}{para}{close}{tail}]}}"#);
+        assert_document_held(&doc(""), Held::Unsupported);
+        assert_document_held(
+            &doc(r#",{"type":"text","text":"C"}"#),
+            if within_limit {
+                Held::Invalid
+            } else {
+                Held::Unsupported
+            },
+        );
+    }
+}
+
+#[test]
+fn escaped_quotes_backslashes_and_brackets_in_text_do_not_use_depth_budget() {
+    let text = format!("\"{}{}\\", "[{".repeat(64), "}]".repeat(64));
+    let raw = json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":text}]}]}).to_string();
+    assert_eq!(body(&raw, &[]), (Ok(None), vec![]));
+}
+
+#[test]
 fn ambiguous_source_model_or_binding_never_paints() {
     let cases = cases();
     let raw = cases["body"]["input"].to_string();

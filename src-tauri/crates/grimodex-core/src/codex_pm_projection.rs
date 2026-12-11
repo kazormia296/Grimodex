@@ -5,7 +5,6 @@ use crate::codex_pm_domain::{inspect, Field, Held, Run};
 use crate::projection_range_plan::{plan, Coverage, Document, Outcome, Row};
 use serde_json::{json, Value};
 use std::ops::Range;
-use unique_json::UniqueValue;
 
 pub(crate) struct LegacyRow<'a> {
     pub(crate) range: Row<'a>,
@@ -46,8 +45,9 @@ pub(crate) fn project(
     rows: &[LegacyRow<'_>],
 ) -> Projection {
     let held = |reason| (Err(reason), vec![Outcome::DocumentHeld; rows.len()]);
-    let Ok(UniqueValue(doc)) = serde_json::from_str(raw) else {
-        return held(Held::Invalid);
+    let doc = match unique_json::parse(raw) {
+        Ok(doc) => doc,
+        Err(reason) => return held(reason),
     };
     let runs = match inspect(field, &doc) {
         Ok(runs) => runs,
