@@ -127,9 +127,6 @@ export async function buildBeatContextForGeneration(
   const lang = project?.language ?? "ja";
 
   const povCharId = beatPov ?? node?.povCharacterId ?? null;
-  const povName = povCharId
-    ? (codexEntries.find((e) => e.id === povCharId)?.name ?? null)
-    : null;
 
   const sceneTextSoFar = doc.textBetween(0, beat.beatPos, "\n", " ");
 
@@ -150,6 +147,14 @@ export async function buildBeatContextForGeneration(
     codexEntries ?? [],
     visible.summaries,
   );
+
+  let povName: string | null = null;
+  if (povCharId) {
+    const pov = await visibleCodexForAi([povCharId], { projectId, sceneId });
+    if (pov.ids.includes(povCharId)) {
+      povName = codexEntries.find((e) => e.id === povCharId)?.name ?? null;
+    }
+  }
 
   return {
     ok: true,
