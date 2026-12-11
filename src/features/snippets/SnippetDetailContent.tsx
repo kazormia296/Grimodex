@@ -690,7 +690,8 @@ export function SnippetDetailContent({
         : latestContentRef.current;
       const saveGeneration = editGenerationRef.current;
       const generations = { ...fieldGeneration.current };
-      const titleSnapshot = titleRef.current.trim() || snippet.title;
+      const normalizedTitle = () => titleRef.current.trim() || snippet.title;
+      const titleSnapshot = normalizedTitle();
       if (keep) {
         if (!keep.allow()) return;
         if (titleSnapshot === draftBase.saved.title) titleDirtyRef.current = false;
@@ -791,7 +792,9 @@ export function SnippetDetailContent({
         loadedVersion: outcome.version,
       }, undefined, undefined, saveContent ? undefined : baseVersion, baseVersion);
       if (saveTitle && (!keep || sameScope)) savedTitleRef.current = titleSnapshot;
-      if (saveTitle && (!keep || generations.title === fieldGeneration.current.title) && titleRef.current.trim() === titleSnapshot) {
+      if (saveTitle && (keep
+        ? generations.title === fieldGeneration.current.title && normalizedTitle() === titleSnapshot
+        : titleRef.current.trim() === titleSnapshot)) {
         titleDirtyRef.current = false;
       }
       if (saveContent && (!keep || generations.content === fieldGeneration.current.content) && content === (editor && !editor.isDestroyed ? editor.getHTML() : latestContentRef.current)) {

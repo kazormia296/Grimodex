@@ -608,6 +608,42 @@ describe("断片の詳細欄の保存競合", () => {
     expect(row.title).toBe(draftTitle);
   });
 
+  it("追記で空欄に戻した題の保存が開き直し後に成功しても、退避元はclean", async () => {
+    const detail = openDetail();
+    detail.editTitle();
+    act(() =>
+      useExternalWriteStore.getState().pushConflict(notice(documentKey)),
+    );
+    const one = gate(),
+      two = gate(),
+      save = write.getMockImplementation()!;
+    write.mockImplementationOnce(async (p) => {
+      await one.promise;
+      return save(p);
+    });
+    write.mockImplementationOnce(async (p) => {
+      await two.promise;
+      return save(p);
+    });
+    await act(async () =>
+      fireEvent.click(detail.getByTestId("external-edit-keep")),
+    );
+    detail.editTitle("");
+    await act(async () => one.release());
+    expect(write.mock.calls.map(([p]) => p.title)).toEqual([
+      draftTitle,
+      snippet.title,
+    ]);
+    await act(async () => {
+      setCurrentWorkspaceIdentity({ ...workspace, openRevision: 2 });
+      two.release();
+    });
+    detail.unmount();
+    await act(async () => flushAllAutoSaves());
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(row.title).toBe(snippet.title);
+  });
+
   it("実overlayを閉じて再表示しても、保持のSELECTは書込みに進まない", async () => {
     const layout = buildDefaultLayoutState({ allInactive: true });
     layout.overlays = { left: { panel: "snippets" }, right: { panel: null } };

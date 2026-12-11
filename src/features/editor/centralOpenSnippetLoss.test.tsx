@@ -749,6 +749,57 @@ describe("断片を詳細欄と中央タブで同時に開く", { timeout: 35_00
     },
   );
 
+  it("押下時cleanの中央で保存→詳細の題→中央の追記を、自己成功版から保存する", async () => {
+    const detail = await openDetail();
+    const { pane, editor } = openCentral();
+    await waitEditor(editor, "start.");
+    const key = { kind: "snippet", id: SNIPPET_ID } as const;
+    const a = {
+      documentKey: key,
+      sceneId: key.id,
+      entityId: key.id,
+      domain: "snippet",
+      opType: "update",
+    };
+    h.row = { ...h.row!, version: 8 };
+    act(() => useExternalWriteStore.getState().pushConflict(a));
+    let reads = 0,
+      read!: () => void,
+      body!: () => void,
+      title!: () => void;
+    const gate = new Promise<void>((r) => {
+      read = r;
+    });
+    h.beforeSnippetRead = async () => {
+      if (++reads === 2) await gate;
+    };
+    await act(async () =>
+      fireEvent.click(
+        detail.container.querySelector('[data-testid="external-edit-keep"]')!,
+      ),
+    );
+    await type(editor()!, "[1]");
+    h.saveGate = new Promise<void>((r) => {
+      body = r;
+    });
+    await act(async () => read());
+    await waitFor(() => expect(h.bases).toEqual([8]));
+    fireEvent.change(titleInput(detail), { target: { value: "題" } });
+    h.saveGate = new Promise<void>((r) => {
+      title = r;
+    });
+    await act(async () => body());
+    await waitFor(() => expect(h.bases).toEqual([8, 9]));
+    await type(editor()!, "[2]");
+    expect(useExternalWriteStore.getState().conflicts[0]).toBe(a);
+    await act(async () => title());
+    expect(h.bases).toEqual([8, 9, 10]);
+    expect(savedText()).toBe("start.[1][2]");
+    expect(h.row).toMatchObject({ title: "題", version: 11 });
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    pane.unmount();
+  });
+
   it("題だけの失敗した下書きは、中央を塞がない", async () => {
     const detail = await openDetail();
     h.failTitle = true;

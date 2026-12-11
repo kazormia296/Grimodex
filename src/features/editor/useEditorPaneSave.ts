@@ -1289,16 +1289,20 @@ export function useEditorPaneSave({
       () => isDirtyRef.current,
       activeLoadedDocumentKey.kind === "snippet"
         ? () => {
-            const dirty = isDirtyRef.current;
+            let acceptedBody = isDirtyRef.current;
             const editor = editorRef.current;
             const shown = editor?.state.doc;
-            return (pass) =>
-              saveSnippetChoice.current(
+            return async (pass) => {
+              const before = pass.version;
+              await saveSnippetChoice.current(
                 pass,
                 (raw) =>
-                  dirty ||
+                  acceptedBody ||
                   (!!editor && !!shown && showsStoredBody(editor, raw, shown)),
               );
+              // 間に詳細の題を挟んでも、同じ押下で書けた本文は押下時の旧本文と比べない。
+              if (pass.version !== before) acceptedBody = true;
+            };
           }
         : undefined,
     );
