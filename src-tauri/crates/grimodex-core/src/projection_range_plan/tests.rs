@@ -218,80 +218,142 @@ fn incompatible_attributes_yield_to_uncertainty_but_not_to_coverage() {
     }
 }
 
-#[test]
-fn basis_decision_table_limits_the_effect_on_target_rows() {
-    use Outcome::UnconfirmedBasis as Held;
-    // (行自身, 交差する対象, 隣接・離隔した対象)。各軸の順は同じ・違う・不明。
-    let target = (Overlap, Overlap, New);
-    let other = (Held, New, New);
-    let local = (Held, Held, New);
-    let global = (Held, Held, Held);
-    // 欄ごとに一段、版ごとに一列、各配列の中は座標方式。
-    let table = [
-        [[target, global, global], [other; 3], [global; 3]],
-        [[other; 3]; 3],
-        [[local, global, global], [other; 3], [global; 3]],
-    ];
-    let doc = Document {
-        content_digest: Some("d1"),
-        runs: &[("abcdefg", Writable)],
-        ..DOC
+#[derive(Clone, Copy, Debug)]
+enum BasisCase {
+    Target,
+    Other,
+    UnknownField,
+    Uncomparable,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Forward,
+    Reversed,
+    Empty,
+    Negative,
+    PastEnd,
+    SplitPair,
+}
+
+// 決定表の各行と範囲の種類だけから期待値を得る。本文・端点・実装側の比較関数は使わない。
+// peer は None: 相手なし、Some(true): 同じ場所、Some(false): 離れた場所。
+fn expected_pair(
+    basis: BasisCase,
+    shape: Shape,
+    compatible: bool,
+    peer: Option<bool>,
+) -> (Outcome, Option<Outcome>) {
+    use BasisCase::*;
+    let crossing = peer == Some(true) && !matches!(shape, Shape::Empty);
+    let effect = match basis {
+        Target if crossing => Overlap,
+        UnknownField if crossing => UnconfirmedBasis,
+        Uncomparable if !matches!(shape, Shape::Empty) => UnconfirmedBasis,
+        _ => New,
     };
-    for (field_idx, field) in [
-        (0, Some(doc.field)),
+    let own = match (basis, shape) {
+        (Other, _) => UnconfirmedBasis,
+        (_, Shape::Reversed | Shape::Negative) | (Target, Shape::PastEnd | Shape::SplitPair) => {
+            InvalidRange
+        }
+        (UnknownField | Uncomparable, _) => UnconfirmedBasis,
+        (Target, _) if crossing => Overlap,
+        (Target, _) if !compatible => Outcome::IncompatibleAttributes,
+        (Target, Shape::Empty) => Empty,
+        (Target, Shape::Forward) => New,
+    };
+    (own, peer.map(|_| effect))
+}
+
+#[test]
+fn every_basis_range_attribute_and_peer_combination() {
+    use BasisCase::*;
+    // 欄・版・座標方式の順。各軸の添字は同じ・違う・不明。
+    let table = [
+        [
+            [Target, Uncomparable, Uncomparable],
+            [Other; 3],
+            [Uncomparable; 3],
+        ],
+        [[Other; 3]; 3],
+        [
+            [UnknownField, Uncomparable, Uncomparable],
+            [Other; 3],
+            [Uncomparable; 3],
+        ],
+    ];
+    let mut count = 0;
+    for (f, field) in [
+        (0, Some(DOC.field)),
         (1, Some("other")),
         (2, None),
         (2, Some(" ")),
     ] {
-        for (version_idx, version) in [
-            (0, Some(Version::Id("v1"))),
-            (0, Some(Version::Digest("d1"))),
-            (1, Some(Version::Id("d1"))),
-            (1, Some(Version::Digest("v1"))),
-            (2, None),
+        for (v, version, digest) in [
+            (0, Some(Version::Id("v1")), Some("d1")),
+            (1, Some(Version::Id("d1")), Some("d1")),
+            (0, Some(Version::Digest("d1")), Some("d1")),
+            (1, Some(Version::Digest("v1")), Some("d1")),
+            (2, None, Some("d1")),
+            (2, Some(Version::Digest("v1")), None),
         ] {
-            for (coord_idx, coordinates) in [Some(doc.coordinates), Some("other"), None]
+            let doc = Document {
+                content_digest: digest,
+                runs: &[("ab😀cdef", Writable)],
+                ..DOC
+            };
+            for (c, coordinates) in [Some(DOC.coordinates), Some("other"), None]
                 .into_iter()
                 .enumerate()
             {
-                let (own, crossing, apart) = table[field_idx][version_idx][coord_idx];
-                let candidate = Row {
-                    field,
-                    version,
-                    coordinates,
-                    ..row(2, 4)
-                };
-                for (from, to) in [(2, 4), (4, 2), (3, 3)] {
-                    let empty = from == to;
-                    let self_result = if own == Overlap && empty {
-                        Empty
-                    } else if own == Overlap && from > to {
-                        InvalidRange
-                    } else {
-                        own
-                    };
-                    expect_plan(
-                        Some(&doc),
-                        &[
-                            (
-                                Row {
-                                    from,
-                                    to,
-                                    ..candidate
-                                },
-                                self_result,
-                            ),
-                            (row(0, 2), if empty { New } else { apart }),
-                            (row(2, 4), if empty { New } else { crossing }),
-                            (row(4, 5), if empty { New } else { apart }),
-                            (row(6, 7), if empty { New } else { apart }),
-                            (row(3, 3), Empty),
-                        ],
-                    );
+                for (shape, from, to) in [
+                    (Shape::Forward, 2, 4),
+                    (Shape::Reversed, 4, 2),
+                    (Shape::Empty, 4, 4),
+                    (Shape::Negative, -1, 4),
+                    (Shape::PastEnd, 2, 9),
+                    (Shape::SplitPair, 3, 4),
+                ] {
+                    for compatible in [true, false] {
+                        let candidate = Row {
+                            field,
+                            version,
+                            coordinates,
+                            attributes_compatible: compatible,
+                            ..row(from, to)
+                        };
+                        for peer in [None, Some(true), Some(false)] {
+                            let (own, other) =
+                                expected_pair(table[f][v][c], shape, compatible, peer);
+                            let mut rows = vec![candidate];
+                            if let Some(same_place) = peer {
+                                rows.push(match (same_place, shape) {
+                                    (true, _) => row(2, 5), // 空の端点も内包するが交差はしない
+                                    (false, Shape::PastEnd) => row(0, 1),
+                                    (false, _) => row(6, 7),
+                                });
+                            }
+                            let mut expected = vec![own];
+                            expected.extend(other);
+                            for _ in 0..2 {
+                                assert_eq!(plan(Some(&doc), &rows), expected,
+                                    "case={count} field={field:?} version_class={v} coord={c} shape={shape:?} compatible={compatible} peer={peer:?}");
+                                assert_eq!(
+                                    plan(None, &rows),
+                                    vec![Outcome::DocumentHeld; rows.len()]
+                                );
+                                rows.reverse();
+                                expected.reverse();
+                            }
+                            count += 1;
+                        }
+                    }
                 }
             }
         }
     }
+    assert_eq!(count, 2592);
 }
 
 #[test]
@@ -300,21 +362,16 @@ fn multiple_unknown_fields_hold_only_intersecting_targets() {
         runs: &[("abcdefgh", Writable)],
         ..DOC
     };
-    let unknown = |from, to| {
-        (
-            Row {
-                field: None,
-                ..row(from, to)
-            },
-            UnconfirmedBasis,
-        )
+    let unknown = |from, to| Row {
+        field: None,
+        ..row(from, to)
     };
     expect_plan(
         Some(&doc),
         &[
-            unknown(6, 5),
-            unknown(1, 3),
-            unknown(2, 3),
+            (unknown(6, 5), InvalidRange),
+            (unknown(1, 3), UnconfirmedBasis),
+            (unknown(2, 3), UnconfirmedBasis),
             (row(0, 2), UnconfirmedBasis),
             (row(2, 3), UnconfirmedBasis),
             (row(3, 5), New),

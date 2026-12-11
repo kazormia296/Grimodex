@@ -168,15 +168,20 @@ pub(crate) fn plan(document: Option<&Document<'_>>, rows: &[Row<'_>]) -> Vec<Out
         .into_iter()
         .zip(conflicts)
         .map(|((row, binding), conflict)| {
+            if binding == Binding::OtherValue {
+                return Outcome::UnconfirmedBasis;
+            }
+            // 逆順・負値は、どの文書の範囲か分からなくても不正と確定する。
+            if row.from > row.to || row.from < 0 {
+                return Outcome::InvalidRange;
+            }
             if binding != Binding::Target {
                 return Outcome::UnconfirmedBasis;
             }
             let (Some(start), Some(end)) = (points[&row.from], points[&row.to]) else {
                 return Outcome::InvalidRange;
             };
-            if row.from > row.to {
-                Outcome::InvalidRange
-            } else if let Some(reason) = conflict {
+            if let Some(reason) = conflict {
                 reason
             } else if !row.attributes_compatible {
                 Outcome::IncompatibleAttributes
