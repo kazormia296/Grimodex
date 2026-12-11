@@ -17,6 +17,9 @@ import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import type { Snippet } from "./api";
 import { SnippetDetailContent } from "./SnippetDetailContent";
 import { SnippetPanel } from "./SnippetPanel";
+import { OverlayLayer } from "@/features/layout/OverlayLayer";
+import { buildDefaultLayoutState } from "@/features/layout/layoutStateUtils";
+import { useLayoutStore } from "@/features/layout/layoutStore";
 import { useSnippetStore } from "./snippetStore";
 
 // bridge の `invoke` の戻り。`@/types` の import は scope の walker が解決できないので、ここで写す。
@@ -560,6 +563,74 @@ describe("断片の詳細欄の保存競合", () => {
     expect(
       hasExternalEditConflictForStateKey(encodeDocumentKey(draftKey)),
     ).toBe(true);
+  });
+
+  it("APIのSELECT中に元に戻した題はbridgeに一度も送らない", async () => {
+    const detail = openDetail();
+    detail.editTitle();
+    act(() =>
+      useExternalWriteStore.getState().pushConflict(notice(documentKey)),
+    );
+    const stop = gate();
+    select.mockResolvedValueOnce(undefined).mockReturnValueOnce(stop.promise);
+    await act(async () =>
+      fireEvent.click(detail.getByTestId("external-edit-keep")),
+    );
+    detail.editTitle(snippet.title);
+    await act(async () => stop.release());
+    expect(write).not.toHaveBeenCalled();
+    expect(row.title).toBe("外の題");
+    expect(detail.queryByTestId(banner)).toBeNull();
+  });
+
+  it("作業場を開き直した後に書けた題だけの退避元は全体flushを塞がない", async () => {
+    const detail = openDetail();
+    detail.editTitle();
+    act(() =>
+      useExternalWriteStore.getState().pushConflict(notice(documentKey)),
+    );
+    const stop = gate(),
+      save = write.getMockImplementation()!;
+    write.mockImplementationOnce(async (p) => {
+      await stop.promise;
+      return save(p);
+    });
+    await act(async () =>
+      fireEvent.click(detail.getByTestId("external-edit-keep")),
+    );
+    await act(async () => {
+      setCurrentWorkspaceIdentity({ ...workspace, openRevision: 2 });
+      stop.release();
+    });
+    detail.unmount();
+    await act(async () => flushAllAutoSaves());
+    expect(write).toHaveBeenCalledOnce();
+    expect(row.title).toBe(draftTitle);
+  });
+
+  it("実overlayを閉じて再表示しても、保持のSELECTは書込みに進まない", async () => {
+    const layout = buildDefaultLayoutState({ allInactive: true });
+    layout.overlays = { left: { panel: "snippets" }, right: { panel: null } };
+    useLayoutStore.setState({ layout, openOverlay: null });
+    const view = render(<OverlayLayer side="left" />);
+    const toggle = () => useLayoutStore.getState().toggleOverlay("left");
+    await act(async () => toggle());
+    const title = view.getByTestId("snippet-detail-title");
+    fireEvent.change(title, { target: { value: draftTitle } });
+    const a = notice(documentKey);
+    act(() => useExternalWriteStore.getState().pushConflict(a));
+    const stop = gate();
+    select.mockReturnValueOnce(stop.promise);
+    await act(async () =>
+      fireEvent.click(view.getByTestId("external-edit-keep")),
+    );
+    act(toggle);
+    expect(title.closest("[inert]")).not.toBeNull();
+    act(toggle);
+    await act(async () => stop.release());
+    expect(write).not.toHaveBeenCalled();
+    expect(title).toHaveValue(draftTitle);
+    expect(useExternalWriteStore.getState().conflicts[0]).toBe(a);
   });
 
   it("稿のない専用帯の保持も、読取中の後着を消さない", async () => {

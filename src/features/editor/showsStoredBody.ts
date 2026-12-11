@@ -1,4 +1,5 @@
-import type { Editor } from "@tiptap/core";
+import { isNodeEmpty, type Editor } from "@tiptap/core";
+import type { Node } from "@tiptap/pm/model";
 
 import { blankIfEmptyDoc } from "./document/blankIfEmptyDoc";
 import { readStoredBody } from "./document/readStoredBody";
@@ -7,11 +8,12 @@ import { readStoredBody } from "./document/readStoredBody";
 export function showsStoredBody(
   editor: Editor,
   raw: string | null | undefined,
+  shown?: Node,
 ): boolean {
   try {
     const content = blankIfEmptyDoc(readStoredBody(raw));
-    if (content === "") return editor.isEmpty;
-    return editor.schema.nodeFromJSON(content).eq(editor.state.doc);
+    if (content === "") return shown ? isNodeEmpty(shown) : editor.isEmpty;
+    return editor.schema.nodeFromJSON(content).eq(shown ?? editor.state.doc);
   } catch {
     return false;
   }

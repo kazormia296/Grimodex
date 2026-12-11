@@ -89,6 +89,7 @@ import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConfli
 import { useDetailDraftConflict } from "@/features/concurrency/useDetailDraftConflict";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
 import { getSnippet } from "./api";
+import { SnippetDispatchCancelled } from "./occ";
 import {
   createSnippetDraftBase,
   useSnippetFieldDraft,
@@ -125,6 +126,7 @@ interface SnippetDetailContentProps {
     options: {
       baseVersion: number;
       allowDispatch?: () => boolean;
+      matchesSnapshot?: () => boolean;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
       /** autosave が content の捕捉と同じ区間で開いた hold（EAR-12）。 */
@@ -692,7 +694,7 @@ export function SnippetDetailContent({
       if (keep) {
         if (!keep.allow()) return;
         if (titleSnapshot === draftBase.saved.title) titleDirtyRef.current = false;
-        if (content === draftBase.saved.content) contentDirtyRef.current = false;
+        if (contentDirtyRef.current && (content === draftBase.saved.content || holdsBodyRef.current(draftBase.saved.content))) contentDirtyRef.current = false;
       }
       const saveTitle = titleDirtyRef.current;
       // 読めない本文の間は、editor の中身で原文を上書きしない。
@@ -704,7 +706,7 @@ export function SnippetDetailContent({
       if (keep) {
         for (const [field, dirty] of [["title", saveTitle], ["content", saveContent]] as const) {
           if (dirty && !keep.fields.has(field) && keep.latest[field] !== draftBase.saved[field]) {
-            throw new AlreadyNotifiedSaveError("New field has another base");
+            throw new Error(t("snippets.store.editConflict"));
           }
         }
       }
@@ -731,7 +733,9 @@ export function SnippetDetailContent({
       try {
         outcome = await onSave(snippetId, data, {
           baseVersion,
-          ...(allowDispatch && { allowDispatch }),
+          ...(allowDispatch && { allowDispatch, matchesSnapshot: () =>
+            (!saveTitle || generations.title === fieldGeneration.current.title) &&
+            (!saveContent || generations.content === fieldGeneration.current.content) }),
           ...(loadedTimelapseAuthorityRef.current?.document
             ? {
                 timelapseDocument:
@@ -746,6 +750,8 @@ export function SnippetDetailContent({
         capture?.release();
       }
       if (!outcome.persisted) {
+        // 未送信のまま打ち直した回だけを組み直す。送信済みの拒否では再試行しない。
+        if (keep && saveOutcomeCause(outcome) instanceof SnippetDispatchCancelled) return;
         const error = new AlreadyNotifiedSaveError(
           `snippet detail save not persisted: ${snippetId}`,
           { cause: saveOutcomeCause(outcome) },
@@ -769,22 +775,22 @@ export function SnippetDetailContent({
       }
       if (keep) {
         keep.version = outcome.version;
-        if (openDocumentRef.current && (openDocumentRef.current !== documentKey ||
-          !workspaceAtStart || !isCurrentWorkspaceIdentity(workspaceAtStart) || getCurrentProjectId() !== snippet.projectId)) return;
+        if (openDocumentRef.current && openDocumentRef.current !== documentKey) return;
         // 書かなかった欄の古い表示に、新しい版だけを渡さない。
         for (const field of ["title", "content"] as const) {
           if (data[field] === undefined) draftBase.restored.add(field);
           else { keep.fields.add(field); keep.unwritten.delete(field); }
         }
       }
-      loadedVersionRef.current = outcome.version;
+      const sameScope = workspaceAtStart && isCurrentWorkspaceIdentity(workspaceAtStart) && getCurrentProjectId() === snippet.projectId;
+      if (!keep || sameScope) loadedVersionRef.current = outcome.version;
       draftBase.load(data);
       if (keep?.allow() !== false) announcePersistedBinding(documentKey, editorInstanceIdRef.current, {
         kind: "snippet",
         id: snippetId,
         loadedVersion: outcome.version,
       }, undefined, undefined, saveContent ? undefined : baseVersion, baseVersion);
-      if (saveTitle) savedTitleRef.current = titleSnapshot;
+      if (saveTitle && (!keep || sameScope)) savedTitleRef.current = titleSnapshot;
       if (saveTitle && (!keep || generations.title === fieldGeneration.current.title) && titleRef.current.trim() === titleSnapshot) {
         titleDirtyRef.current = false;
       }
@@ -800,7 +806,7 @@ export function SnippetDetailContent({
           .getState()
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
       }
-      if (saveContent && (!keep || (workspaceAtStart && isCurrentWorkspaceIdentity(workspaceAtStart) && getCurrentProjectId() === snippet.projectId)))
+      if (saveContent && (!keep || sameScope))
         try {
           const intervalMs =
             useSettingsStore.getState().getNumber("revision.autoInterval", 5) *
@@ -843,6 +849,7 @@ export function SnippetDetailContent({
       shouldAutoRevision,
       recordAutoRevision,
       isBodyBlockedNow,
+      t,
     ]);
   const autoSave = useAutoSave(
     saveFields,
@@ -1016,7 +1023,12 @@ export function SnippetDetailContent({
       (titleRef.current.trim() || snippet.title) !== draftBase.saved.title
     )
       fields.add("title");
-    if (contentDirtyRef.current && !blocked && !unreadableRef.current)
+    if (
+      contentDirtyRef.current &&
+      !blocked &&
+      !unreadableRef.current &&
+      !holdsBodyRef.current(draftBase.saved.content)
+    )
       fields.add("content");
     await autoSave.runPaused(
       async (notDiscarded) => {

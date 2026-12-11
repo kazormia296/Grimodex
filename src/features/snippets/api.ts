@@ -3,7 +3,7 @@ import { db } from "@/db/client";
 import { snippets } from "@/db/schema";
 import { eq, and, sql, desc } from "drizzle-orm";
 import { invoke, IpcInvokeError } from "@/lib/tauri";
-import { SnippetVersionConflictError } from "./occ";
+import { SnippetDispatchCancelled, SnippetVersionConflictError } from "./occ";
 import { chatPersistenceDeletionGuard } from "@/lib/chatPersistenceDeletionGuard";
 import {
   ChatAnchorDeletionBlockedError,
@@ -176,6 +176,17 @@ export async function updateSnippet(
   },
 ): Promise<SnippetWriteResult | undefined> {
   const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
+  // 外側の作品スコープが後から失効しても、送信済み native の成功は退避元へ返す。
+  let receipt: NativeSnippetWriteResult | undefined;
+  const settle = async (task: Promise<SnippetWriteResult | undefined>) => {
+    try {
+      return await task;
+    } catch (error) {
+      if (opts?.allowDispatch && receipt)
+        throw new SnippetProjectionFailed(receipt, error);
+      throw error;
+    }
+  };
   type CommittedUpdate = {
     current: Snippet;
     result: NativeSnippetWriteResult;
@@ -185,7 +196,7 @@ export async function updateSnippet(
   ): Promise<CommittedUpdate | null> => {
     const current = await getSnippet(projectId, id);
     const allow = opts?.allowDispatch;
-    if (allow && !allow()) throw new Error("Snippet choice expired");
+    if (allow && !allow()) throw new SnippetDispatchCancelled();
     if (!current) return null;
     const baseVersion = opts?.baseVersion ?? current.version;
     let result: NativeSnippetWriteResult;
@@ -215,7 +226,7 @@ export async function updateSnippet(
             { allow, cancelledValue: null },
           )
         : await invoke<NativeSnippetWriteResult>("snippet_update", args);
-      if (!receipt) throw new Error("Snippet choice expired");
+      if (!receipt) throw new SnippetDispatchCancelled();
       result = receipt;
     } catch (error) {
       const message = String(error);
@@ -234,20 +245,14 @@ export async function updateSnippet(
       }
       throw error;
     }
+    receipt = result;
     return { current, result };
   };
   const project = async (
     committed: CommittedUpdate | null,
   ): Promise<SnippetWriteResult | undefined> => {
     if (!committed) return undefined;
-    let updated: Snippet | undefined;
-    try {
-      updated = await getSnippet(projectId, id);
-    } catch (error) {
-      if (opts?.allowDispatch)
-        throw new SnippetProjectionFailed(committed.result, error);
-      throw error;
-    }
+    const updated = await getSnippet(projectId, id);
     if (!updated) {
       if (opts?.allowDispatch)
         throw new SnippetProjectionFailed(committed.result);
@@ -270,19 +275,21 @@ export async function updateSnippet(
     entityId: id,
   };
   if (data.content !== undefined && opts?.ownSaveCapture) {
-    return runTimelapseEditorBodyWrite(
-      {
-        projectId,
-        allowDegraded: true,
-        documentIdentity,
-        capture: opts.ownSaveCapture,
-        ...(opts.preexistingDraft ? { preexistingDraft: true } : {}),
-      },
-      {
-        commit: () => commit(undefined),
-        didCommit: (committed) => committed !== null,
-        project,
-      },
+    return settle(
+      runTimelapseEditorBodyWrite(
+        {
+          projectId,
+          allowDegraded: true,
+          documentIdentity,
+          capture: opts.ownSaveCapture,
+          ...(opts.preexistingDraft ? { preexistingDraft: true } : {}),
+        },
+        {
+          commit: () => commit(undefined),
+          didCommit: (committed) => committed !== null,
+          project,
+        },
+      ),
     );
   }
   if (data.content !== undefined) {
@@ -314,15 +321,17 @@ export async function updateSnippet(
             project,
           },
         );
-    return write;
+    return settle(write);
   }
-  return runOrdinaryTimelapseMutation(
-    projectId,
-    async () => project(await commit(undefined)),
-    {
-      ...(opts?.preexistingDraft ? { preexistingDraft: true } : {}),
-      didCommit: (updated) => updated !== undefined,
-    },
+  return settle(
+    runOrdinaryTimelapseMutation(
+      projectId,
+      async () => project(await commit(undefined)),
+      {
+        ...(opts?.preexistingDraft ? { preexistingDraft: true } : {}),
+        didCommit: (updated) => updated !== undefined,
+      },
+    ),
   );
 }
 

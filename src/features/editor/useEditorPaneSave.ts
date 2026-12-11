@@ -1,3 +1,4 @@
+import i18next from "i18next";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import { getSnippet } from "@/features/snippets/api";
@@ -1194,21 +1195,24 @@ export function useEditorPaneSave({
   ]);
 
   // 詳細からの押下だけが持つ保存。通常の schedule には照合した版を渡さない。
-  const saveSnippetChoice = useRef<(pass: SnippetKeepPass) => Promise<void>>(
-    async () => {},
-  );
-  saveSnippetChoice.current = async (pass) => {
+  const saveSnippetChoice = useRef<
+    (pass: SnippetKeepPass, basedOn: (raw: string) => boolean) => Promise<void>
+  >(async () => {});
+  saveSnippetChoice.current = async (pass, basedOn) => {
     const key = activeLoadedDocumentKey;
-    if (key?.kind !== "snippet" || !pass.allow()) return;
+    if (!pass.allow()) return;
+    if (key?.kind !== "snippet")
+      throw new Error(i18next.t("snippets.store.editConflict"));
+    let wrote = false;
     for (let i = 0; i < MAX_DRAIN_RUNS; i++) {
-      await runCoordinatedDocumentSave(
+      const saved = await runCoordinatedDocumentSave(
         key,
         async () => {
           if (!pass.allow()) return false;
           const binding = mutationGate.captureSave()?.binding;
           if (binding?.kind !== "snippet" || binding.id !== key.id)
             throw new AlreadyNotifiedSaveError("Snippet editor closed");
-          if (i === 0) {
+          if (!wrote) {
             const row = await getSnippet(getCurrentProjectId(), key.id);
             if (!pass.allow()) return false;
             if (
@@ -1216,9 +1220,7 @@ export function useEditorPaneSave({
               row.version !== pass.version ||
               mutationGate.captureSave()?.binding !== binding
             ) {
-              throw new AlreadyNotifiedSaveError(
-                "Snippet changed while resolving conflict",
-              );
+              throw new Error(i18next.t("snippets.store.editConflict"));
             }
             if (!isDirtyRef.current) {
               const shown = editorRef.current;
@@ -1239,6 +1241,8 @@ export function useEditorPaneSave({
               });
               return false;
             }
+            if (!basedOn(row.content))
+              throw new Error(i18next.t("snippets.store.editConflict"));
           }
           const result = await saveLatestFn(
             {},
@@ -1256,6 +1260,7 @@ export function useEditorPaneSave({
         },
         { session: documentSaveSession, didPersist: (saved) => saved },
       );
+      wrote ||= saved;
       if (!pass.allow() || !isDirtyRef.current) return;
     }
     throw new Error("AutoSave queue did not reach quiescence");
@@ -1283,12 +1288,24 @@ export function useEditorPaneSave({
       phaseIdOverride !== undefined,
       () => isDirtyRef.current,
       activeLoadedDocumentKey.kind === "snippet"
-        ? (pass) => saveSnippetChoice.current(pass)
+        ? () => {
+            const dirty = isDirtyRef.current;
+            const editor = editorRef.current;
+            const shown = editor?.state.doc;
+            return (pass) =>
+              saveSnippetChoice.current(
+                pass,
+                (raw) =>
+                  dirty ||
+                  (!!editor && !!shown && showsStoredBody(editor, raw, shown)),
+              );
+          }
         : undefined,
     );
   }, [
     activeLoadedDocumentKey,
     handleKeepExternalEdit,
+    editorRef,
     isDirtyRef,
     phaseIdOverride,
   ]);

@@ -16,7 +16,7 @@ export interface SnippetKeepPass {
 }
 
 interface Face {
-  saveSnippet?: (pass: SnippetKeepPass) => Promise<void>;
+  captureSnippet?: () => (pass: SnippetKeepPass) => Promise<void>;
   /** true は中央で本文の選択が必要なことを示す。 */
   handler: (draftOnly?: true) => Promise<boolean | void>;
   wide: boolean;
@@ -31,10 +31,10 @@ export function registerStandaloneKeepMine(
   handler: Face["handler"],
   wide = false,
   unsaved: () => boolean = () => false,
-  saveSnippet?: Face["saveSnippet"],
+  captureSnippet?: Face["captureSnippet"],
 ): () => void {
   const encoded = encodeDocumentKey(documentKey);
-  const face = { handler, wide, unsaved, saveSnippet };
+  const face = { handler, wide, unsaved, captureSnippet };
   faces.set(encoded, [...(faces.get(encoded) ?? []), face]);
   return () => {
     const left = (faces.get(encoded) ?? []).filter((it) => it !== face);
@@ -54,7 +54,10 @@ export function selectSnippetKeepOwner(documentKey: DocumentKey) {
   const key = encodeDocumentKey(documentKey);
   const all = faces.get(key);
   const face = elect(all ?? []);
-  return { current: () => faces.get(key) === all, save: face?.saveSnippet };
+  return {
+    current: () => faces.get(key) === all,
+    save: face?.captureSnippet?.(),
+  };
 }
 
 /** その本文を持つ中央が無ければ何もしない。 */

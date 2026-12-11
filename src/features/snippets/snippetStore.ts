@@ -12,7 +12,7 @@ import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import { announce } from "@/lib/a11y/announcer";
 import * as snippetApi from "./api";
 import type { Snippet, NewSnippet } from "./api";
-import { SnippetVersionConflictError } from "./occ";
+import { SnippetDispatchCancelled, SnippetVersionConflictError } from "./occ";
 import { searchSnippets } from "./search";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import {
@@ -127,6 +127,7 @@ interface SnippetState {
     options?: {
       baseVersion?: number;
       allowDispatch?: () => boolean;
+      matchesSnapshot?: () => boolean;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: QuiescenceProviderFlushOptions["preexistingDraft"];
       /** editor の autosave が開いた capture hold。api が引き取る（EAR-12）。 */
@@ -365,7 +366,10 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
       // ので、in-memory の version が DB に追従し、連続保存でも自己衝突しない。
       const saved = await snippetApi.updateSnippet(projectId, id, data, {
         baseVersion: options?.baseVersion ?? before?.version ?? 0,
-        ...(options?.allowDispatch && { allowDispatch: options.allowDispatch }),
+        ...(options?.allowDispatch && {
+          allowDispatch: () =>
+            options.allowDispatch!() && options.matchesSnapshot?.() !== false,
+        }),
         ...(options?.timelapseDocument
           ? { timelapseDocument: options.timelapseDocument }
           : {}),
@@ -411,7 +415,11 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
           errorDetail(e),
         );
       } else {
-        if (!sameScope() || options?.allowDispatch?.() === false)
+        if (
+          e instanceof SnippetDispatchCancelled ||
+          !sameScope() ||
+          options?.allowDispatch?.() === false
+        )
           return notPersistedBecause(e);
         if (e instanceof SnippetVersionConflictError)
           snippetEditConflictHandler(id);

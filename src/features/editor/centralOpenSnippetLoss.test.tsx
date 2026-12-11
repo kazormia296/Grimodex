@@ -14,7 +14,8 @@ import {
 } from "@testing-library/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as coverage from "@/features/timelapse/documentCoverage";
 
 import { EditorPane } from "./EditorPane";
 import { discardRegisteredDocumentDrafts } from "./editorSaveRegistry";
@@ -198,7 +199,7 @@ function seed() {
   setCurrentWorkspaceIdentity({ path: "/test.gdx", openRevision: 1 });
   useEditorSessionStore.getState().resetForProject();
   useSceneContentStore.getState().resetForProject();
-  useExternalWriteStore.setState({ conflicts: [] });
+  useExternalWriteStore.getState().clear();
   useProjectStore.setState({ currentProjectId: PROJECT_ID });
   useTreeStore.setState({ projectId: PROJECT_ID });
   installBridge();
@@ -261,13 +262,13 @@ const notice = (view: ReturnType<typeof render>) =>
 
 const savedText = () => textFromHtml(h.row!.content as string);
 
-function openCentral() {
+function openCentral(groupIndex: 0 | 1 = 0) {
   const before = h.editors.length;
   const pane = render(
     <EditorPane
       nodeId={SNIPPET_ID}
       contentType="snippet"
-      groupIndex={0}
+      groupIndex={groupIndex}
       onFocus={() => {}}
     />,
   );
@@ -561,6 +562,190 @@ describe("断片を詳細欄と中央タブで同時に開く", { timeout: 35_00
       );
       act(() => discardRegisteredDocumentDrafts(key));
       pane.unmount();
+    },
+  );
+
+  it("押下時にcleanの中央の読取待ちで初編集しても、外の本文を消さない", async () => {
+    const detail = await openDetail();
+    const { pane, editor } = openCentral();
+    await waitEditor(editor, "start.");
+    const key = { kind: "snippet", id: SNIPPET_ID } as const;
+    const a = {
+      documentKey: key,
+      sceneId: key.id,
+      entityId: key.id,
+      domain: "snippet",
+      opType: "update",
+    };
+    fireEvent.change(titleInput(detail), { target: { value: "題" } });
+    h.row = { ...h.row!, content: html("外"), version: 8 };
+    act(() => useExternalWriteStore.getState().pushConflict(a));
+    let reads = 0,
+      release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    h.beforeSnippetRead = async () => {
+      if (++reads === 4) await gate;
+    };
+    await act(async () =>
+      fireEvent.click(
+        detail.container.querySelector('[data-testid="external-edit-keep"]')!,
+      ),
+    );
+    await waitFor(() => expect(reads).toBe(4));
+    await type(editor()!, "[C]");
+    await act(async () => release());
+    expect(h.bases).toEqual([8]);
+    expect(h.row).toMatchObject({
+      version: 9,
+      title: "題",
+      content: html("外"),
+    });
+    expect(editor()!.state.doc.textContent).toBe("start.[C]");
+    expect(useExternalWriteStore.getState().conflicts[0]).toBe(a);
+    act(() => discardRegisteredDocumentDrafts(key));
+    pane.unmount();
+  });
+
+  it("保持前に元に戻した本文は、読取中に再編集しても選択済みにならない", async () => {
+    const detail = await openDetail();
+    const editor = detailEditor(detail);
+    await type(editor, "[D]");
+    act(() => editor.commands.setContent(html("start."), { emitUpdate: true }));
+    const key = { kind: "snippet", id: SNIPPET_ID } as const;
+    const a = {
+      documentKey: key,
+      sceneId: key.id,
+      entityId: key.id,
+      domain: "snippet",
+      opType: "update",
+    };
+    h.row = { ...h.row!, content: html("外"), version: 8 };
+    act(() => useExternalWriteStore.getState().pushConflict(a));
+    const before = h.toasts.length;
+    let release!: () => void;
+    h.readGate = new Promise<void>((r) => {
+      release = r;
+    });
+    await act(async () =>
+      fireEvent.click(detail.getByTestId("external-edit-keep")),
+    );
+    await type(editor, "[B]");
+    h.readGate = null;
+    await act(async () => release());
+    expect(h.attempts).toBe(0);
+    expect(savedText()).toBe("外");
+    expect(editor.state.doc.textContent).toBe("start.[B]");
+    expect(useExternalWriteStore.getState().conflicts[0]).toBe(a);
+    expect(h.toasts).toHaveLength(before + 1);
+  });
+
+  it("選出した中央を外し別の中央だけが残っても、旧押下は転送されない", async () => {
+    const detail = await openDetail();
+    const old = openCentral();
+    await waitEditor(old.editor, "start.");
+    const next = openCentral(1);
+    await waitEditor(next.editor, "start.");
+    await type(old.editor()!, "[A]");
+    const key = { kind: "snippet", id: SNIPPET_ID } as const;
+    const a = {
+      documentKey: key,
+      sceneId: key.id,
+      entityId: key.id,
+      domain: "snippet",
+      opType: "update",
+    };
+    h.row = { ...h.row!, content: html("外"), version: 8 };
+    act(() => useExternalWriteStore.getState().pushConflict(a));
+    let reads = 0,
+      release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    h.beforeSnippetRead = async () => {
+      if (++reads === 2) await gate;
+    };
+    await act(async () =>
+      fireEvent.click(
+        detail.container.querySelector('[data-testid="external-edit-keep"]')!,
+      ),
+    );
+    await waitFor(() => expect(reads).toBe(2));
+    old.pane.unmount();
+    await type(next.editor()!, "[B]");
+    await act(async () => release());
+    expect(h.attempts).toBe(0);
+    expect(savedText()).toBe("外");
+    expect(next.editor()!.state.doc.textContent).toContain("[B]");
+    expect(useExternalWriteStore.getState().conflicts[0]).toBe(a);
+    act(() => discardRegisteredDocumentDrafts(key));
+    next.pane.unmount();
+  });
+
+  it.each(["成功", "拒否", "取消"])(
+    "詳細本文の保持で開いたholdを%sでも解放する",
+    async (mode) => {
+      const detail = await openDetail();
+      await type(detailEditor(detail), "[D]");
+      const key = { kind: "snippet", id: SNIPPET_ID } as const;
+      const a = {
+        documentKey: key,
+        sceneId: key.id,
+        entityId: key.id,
+        domain: "snippet",
+        opType: "update",
+      };
+      const b = { ...a };
+      const store = useExternalWriteStore.getState();
+      act(() => store.pushConflict(a));
+      const open = coverage.openOwnSaveCapture;
+      let held = 0,
+        committed = 0,
+        opened = 0;
+      const spy = vi
+        .spyOn(coverage, "openOwnSaveCapture")
+        .mockImplementation((opts) => {
+          const capture = open(opts);
+          let released = false;
+          opened++;
+          held++;
+          return {
+            ...capture,
+            commit() {
+              committed++;
+              capture.commit();
+            },
+            release() {
+              if (!released) held--;
+              released = true;
+              capture.release();
+            },
+          };
+        });
+      try {
+        h.failBody = mode === "拒否";
+        let reads = 0;
+        h.beforeSnippetRead = async () => {
+          if (++reads === 2 && mode === "取消") {
+            store.shiftConflict(key);
+            store.pushConflict(b);
+          }
+        };
+        await act(async () =>
+          fireEvent.click(detail.getByTestId("external-edit-keep")),
+        );
+        expect(opened).toBe(1);
+        expect(held).toBe(0);
+        expect(committed).toBe(mode === "成功" ? 1 : 0);
+        expect(h.attempts).toBe(mode === "取消" ? 0 : 1);
+        expect(savedText()).toBe(mode === "成功" ? "start.[D]" : "start.");
+        expect(useExternalWriteStore.getState().conflicts[0]).toBe(
+          mode === "成功" ? undefined : mode === "拒否" ? a : b,
+        );
+      } finally {
+        spy.mockRestore();
+      }
     },
   );
 

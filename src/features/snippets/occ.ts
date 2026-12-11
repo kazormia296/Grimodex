@@ -18,3 +18,6 @@ export class SnippetVersionConflictError extends Error {
     this.snippetId = snippetId;
   }
 }
+
+/** renderer のみ。native が保存を拒否した場合と区別する。 */
+export class SnippetDispatchCancelled extends Error {}
