@@ -1259,7 +1259,7 @@ fn has_v51_mastra_step_storage(conn: &Connection) -> anyhow::Result<bool> {
         "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='mastra_memory_turn_immutable' AND tbl_name='agent_runs'",
         [], |row| row.get(0),
     ).optional()?;
-    if !guard.is_some_and(|sql| compact_sql(&sql) == compact_sql(MASTRA_MEMORY_TURN_GUARD)) {
+    if guard.is_none_or(|sql| compact_sql(&sql) != compact_sql(MASTRA_MEMORY_TURN_GUARD)) {
         return Ok(false);
     }
     for &(table, name, ddl) in MASTRA_STEP_PARENT_INDEXES
@@ -1273,7 +1273,7 @@ fn has_v51_mastra_step_storage(conn: &Connection) -> anyhow::Result<bool> {
                 |row| row.get(0),
             )
             .optional()?;
-        if !sql.is_some_and(|sql| compact_sql(&sql) == compact_sql(ddl)) {
+        if sql.is_none_or(|sql| compact_sql(&sql) != compact_sql(ddl)) {
             return Ok(false);
         }
     }
