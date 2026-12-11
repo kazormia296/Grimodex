@@ -722,8 +722,8 @@ async function buildAggregatedScene(input: {
   allNodes?: TreeNodeData[];
   injectBeats: boolean;
   agentMode: boolean;
-  exposure?: InjectionExposureEvidence;
 }): Promise<{
+  aggregateBeatHasPov?: boolean;
   aggregatedScene: { id: string; title: string; content: string };
   aggregatedDetected: CodexContextEntry[];
 } | null> {
@@ -842,6 +842,7 @@ async function buildAggregatedScene(input: {
   }
 
   if (canTier2) {
+    let aggregateBeatHasPov = false;
     const beatSectionBySceneId = new Map<string, string>();
     if (injectBeats && descendants.length > 0) {
       const loaded = await loadScenesFull(
@@ -851,9 +852,7 @@ async function buildAggregatedScene(input: {
       );
       const resolveCharacterName = (id: string): string | null => {
         const name = allEntries.find((entry) => entry.id === id)?.name ?? null;
-        if (AGENT_RUN_NOTIFY_ENABLED && name && input.exposure) {
-          input.exposure.aggregateBeatHasPov = true;
-        }
+        if (AGENT_RUN_NOTIFY_ENABLED && name) aggregateBeatHasPov = true;
         return name;
       };
       for (const scene of descendants) {
@@ -899,6 +898,7 @@ async function buildAggregatedScene(input: {
     if (parts.length === 0) return null;
     const joined = `${tier2Preface}\n\n${parts.join("\n\n")}`;
     return {
+      aggregateBeatHasPov,
       aggregatedScene: { id: anchorId, title: anchorTitle, content: joined },
       aggregatedDetected: await detectFromJoined(joined),
     };
@@ -1306,10 +1306,7 @@ function createProductionNonSceneSourceDeps(
       );
     },
     getSnippet,
-    buildAggregatedScene:
-      AGENT_RUN_NOTIFY_ENABLED && exposure
-        ? (input) => buildAggregatedScene({ ...input, exposure })
-        : buildAggregatedScene,
+    buildAggregatedScene,
     listPinnedCodex: chatApi.listPinnedCodexEntries,
     listPinnedSnippets: chatApi.listPinnedSnippetEntries,
     listContextDetails: listContextDetailsByEntryIds,

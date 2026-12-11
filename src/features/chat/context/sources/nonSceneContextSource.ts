@@ -70,6 +70,8 @@ import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import type { ContextDiagnostic } from "../contextPlannerDeps";
 import {
   orderEntriesByIds,
+  retryCodexVisibilityConflict,
+  type CheckCodexVisibility,
   stripCodexContent,
   toCodexContextIndexEntries,
   uniqueIds,
@@ -107,6 +109,7 @@ export interface AggregatedSceneInput {
 }
 
 export interface AggregatedSceneResult {
+  aggregateBeatHasPov?: boolean;
   aggregatedScene: { id: string; title: string; content: string };
   aggregatedDetected: CodexContextEntry[];
 }
@@ -569,6 +572,16 @@ export async function collectNonSceneContext(
   request: NonSceneTurnContextRequest,
   deps: NonSceneContextSourceDeps,
 ): Promise<NonSceneContextCollection> {
+  return retryCodexVisibilityConflict((check) =>
+    collectNonSceneAttempt(request, deps, check),
+  );
+}
+
+async function collectNonSceneAttempt(
+  request: NonSceneTurnContextRequest,
+  deps: NonSceneContextSourceDeps,
+  check: CheckCodexVisibility,
+): Promise<NonSceneContextCollection> {
   const diagnostics: ContextDiagnostic[] = [];
   const mentionedScenes = await deps.loadMentionedScenes(
     request.projectId,
@@ -648,12 +661,6 @@ export async function collectNonSceneContext(
     request,
     deps,
   );
-  if (AGENT_RUN_NOTIFY_ENABLED)
-    deps.injectionExposure?.read(
-      indexEntries,
-      resolvedIndexContexts.resolvedById,
-      resolvedIndexContexts.phasesByEntry,
-    );
   const effectiveIndexEntries: CodexContextIndexEntry[] = indexEntries.map(
     (entry) => {
       const resolved = resolvedIndexContexts.resolvedById.get(entry.id);
@@ -763,12 +770,6 @@ export async function collectNonSceneContext(
       request,
       deps,
     );
-    if (AGENT_RUN_NOTIFY_ENABLED)
-      deps.injectionExposure?.read(
-        entries,
-        resolved.resolvedById,
-        resolved.phasesByEntry,
-      );
     const effective = entries.map((entry) => {
       const state = resolved.resolvedById.get(entry.id);
       return state
@@ -779,6 +780,21 @@ export async function collectNonSceneContext(
           )
         : entry;
     });
+    check(effectiveIndexById, effective);
+    if (AGENT_RUN_NOTIFY_ENABLED && deps.injectionExposure) {
+      deps.injectionExposure.read(
+        indexEntries,
+        resolvedIndexContexts.resolvedById,
+        resolvedIndexContexts.phasesByEntry,
+      );
+      deps.injectionExposure.read(
+        entries,
+        resolved.resolvedById,
+        resolved.phasesByEntry,
+      );
+      if (aggregate?.aggregateBeatHasPov)
+        deps.injectionExposure.aggregateBeatHasPov = true;
+    }
     const byId = new Map(effective.map((entry) => [entry.id, entry] as const));
     return { effective, byId, resolved };
   };
@@ -796,8 +812,7 @@ export async function collectNonSceneContext(
     throw new Error("required project context is unavailable");
   }
 
-  let aggregatedScene: AggregatedSceneResult["aggregatedScene"] | null = null;
-  let aggregatedDetected: CodexContextIndexEntry[] = [];
+  let aggregate: AggregatedSceneResult | null = null;
   if (request.scope.kind === "thread") {
     const threadScope = request.scope;
     const memberIds = new Set(
@@ -809,7 +824,7 @@ export async function collectNonSceneContext(
       (node) => node.nodeType === "scene" && memberIds.has(node.id),
     );
     if (descendants.length > 0) {
-      const result = await deps.buildAggregatedScene({
+      aggregate = await deps.buildAggregatedScene({
         anchorId: threadScope.threadId,
         anchorTitle: threadScope.title,
         descendants,
@@ -821,16 +836,12 @@ export async function collectNonSceneContext(
         agentMode: request.agentToolsAvailable,
         injectBeats: request.settings.injectBeats,
       });
-      if (result) {
-        aggregatedScene = result.aggregatedScene;
-        aggregatedDetected = filterDetectedEntries(result.aggregatedDetected);
-      }
     }
   } else if (request.scope.kind === "folder") {
     const folderScope = request.scope;
     const anchor = allNodes.find((node) => node.id === folderScope.folderId);
     if (anchor) {
-      const result = await deps.buildAggregatedScene({
+      aggregate = await deps.buildAggregatedScene({
         anchorId: anchor.id,
         anchorTitle: anchor.title,
         descendants: getDescendantScenesInOrder(allNodes, anchor.id),
@@ -842,13 +853,9 @@ export async function collectNonSceneContext(
         agentMode: request.agentToolsAvailable,
         injectBeats: request.settings.injectBeats,
       });
-      if (result) {
-        aggregatedScene = result.aggregatedScene;
-        aggregatedDetected = filterDetectedEntries(result.aggregatedDetected);
-      }
     }
   } else if (request.scope.kind === "project") {
-    const result = await deps.buildAggregatedScene({
+    aggregate = await deps.buildAggregatedScene({
       anchorId: request.projectId,
       anchorTitle: project?.title ?? "Project",
       descendants: getAllProjectScenesInOrder(allNodes),
@@ -861,11 +868,11 @@ export async function collectNonSceneContext(
       agentMode: request.agentToolsAvailable,
       injectBeats: request.settings.injectBeats,
     });
-    if (result) {
-      aggregatedScene = result.aggregatedScene;
-      aggregatedDetected = filterDetectedEntries(result.aggregatedDetected);
-    }
   }
+  const aggregatedScene = aggregate?.aggregatedScene;
+  const aggregatedDetected = filterDetectedEntries(
+    aggregate?.aggregatedDetected ?? [],
+  );
 
   const globalAlwaysIndexEntries = effectiveIndexEntries.filter(
     (entry) => entry.contextMode === "always" && !excludedAutoIds.has(entry.id),

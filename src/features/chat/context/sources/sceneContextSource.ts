@@ -97,6 +97,8 @@ import { CHAT_APPROVED_CODEX_RANK_ENABLED } from "../approvedCodexRankAvailabili
 import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import {
   orderEntriesByIds,
+  retryCodexVisibilityConflict,
+  type CheckCodexVisibility,
   stripCodexContent,
   toCodexContextIndexEntries,
   uniqueIds,
@@ -502,6 +504,16 @@ export async function collectSceneContext(
 ): Promise<RequiredSceneContext> {
   if (AGENT_RUN_NOTIFY_ENABLED && exposure)
     deps = { ...deps, injectionExposure: exposure };
+  return retryCodexVisibilityConflict((check) =>
+    collectSceneAttempt(request, deps, check),
+  );
+}
+
+async function collectSceneAttempt(
+  request: SceneTurnContextRequest,
+  deps: SceneContextSourceDeps,
+  check: CheckCodexVisibility,
+): Promise<RequiredSceneContext> {
   const diagnostics: ContextDiagnostic[] = [];
   const snapshot = request.sourceSnapshot;
   const scene = {
@@ -542,8 +554,6 @@ export async function collectSceneContext(
   const indexEntries = toCodexContextIndexEntries(allMetadata);
   const { resolved: resolvedIndexById, phases: indexPhases } =
     await resolveEntriesForContext(indexEntries, temporalAnchor, request, deps);
-  if (AGENT_RUN_NOTIFY_ENABLED)
-    deps.injectionExposure?.read(indexEntries, resolvedIndexById, indexPhases);
   const effectiveIndexEntries: CodexContextIndexEntry[] = indexEntries.map(
     (entry) => {
       const resolved = resolvedIndexById.get(entry.id);
@@ -856,8 +866,6 @@ export async function collectSceneContext(
       request,
       deps,
     );
-  if (AGENT_RUN_NOTIFY_ENABLED)
-    deps.injectionExposure?.read(loadedEntries, resolvedById, phasesByEntry);
   const effectiveEntries = loadedEntries.map((entry) => {
     const resolved = resolvedById.get(entry.id);
     return resolved
@@ -868,6 +876,11 @@ export async function collectSceneContext(
         )
       : entry;
   });
+  check(effectiveIndexById, effectiveEntries);
+  if (AGENT_RUN_NOTIFY_ENABLED) {
+    deps.injectionExposure?.read(indexEntries, resolvedIndexById, indexPhases);
+    deps.injectionExposure?.read(loadedEntries, resolvedById, phasesByEntry);
+  }
   const contextTemporalBySourceId = indexContextTemporalBySourceId;
   const effectiveEntryById = new Map(
     effectiveEntries.map((entry) => [entry.id, entry]),

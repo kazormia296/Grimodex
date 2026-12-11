@@ -282,6 +282,53 @@ function phaseDeps(phases: CodexEntryPhase[], options: PhaseDepsOptions = {}) {
 }
 
 describe("collectSceneContext", () => {
+  it("prefetch の公開 Phase が本文再読前に消えたら同じ Base だけで組み直す", async () => {
+    const row = entry({ id: "x", name: "除外候補", contextMode: "hidden" });
+    const listPhases = vi
+      .fn()
+      .mockResolvedValueOnce([
+        phase({
+          id: "released",
+          entryId: row.id,
+          contextModeOverride: "always",
+        }),
+      ])
+      .mockResolvedValue([]);
+    const listCodexContextMetadata = vi.fn();
+    const listCodexEntriesByIds = vi.fn();
+    const args = request({ entries: [row] });
+    const deps = {
+      ...phaseDeps([]),
+      listPhases,
+      listCodexContextMetadata,
+      listCodexEntriesByIds,
+    };
+    const result = await collectSceneContext(args, deps);
+    expect(listPhases).toHaveBeenCalledTimes(3);
+    expect(result.promptInput).toEqual(
+      (await collectSceneContext(args, deps)).promptInput,
+    );
+    expect(listCodexContextMetadata).not.toHaveBeenCalled();
+    expect(listCodexEntriesByIds).not.toHaveBeenCalled();
+  });
+
+  it.each(["再競合", "再公開"])("%s は2巡で失敗する", async (mode) => {
+    const row = entry({ id: "x", name: "候補", contextMode: "always" });
+    const hidden = { ...row, contextMode: "hidden" };
+    const listCodexContextMetadata = vi.fn().mockResolvedValue([row]);
+    const listCodexEntriesByIds = vi
+      .fn()
+      .mockResolvedValueOnce([hidden])
+      .mockResolvedValue([mode === "再競合" ? hidden : row]);
+    await expect(
+      collectSceneContext(request({ prefetch: false }), {
+        ...phaseDeps([]),
+        listCodexContextMetadata,
+        listCodexEntriesByIds,
+      }),
+    ).rejects.toThrow();
+    expect(listCodexContextMetadata).toHaveBeenCalledTimes(2);
+  });
   it("renders document summaries for base, child and manual Phase contexts as plain text", async () => {
     const parent = entry({
       id: "parent",

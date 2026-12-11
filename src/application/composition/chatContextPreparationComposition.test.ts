@@ -28,6 +28,8 @@ import {
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 
+import type { CodexMatchTarget } from "@/features/codex/codexMatcher";
+
 const m = vi.hoisted(() => ({
   getProjectCalendar: vi.fn(),
   listEventParticipantsForProject: vi.fn(),
@@ -40,6 +42,9 @@ const m = vi.hoisted(() => ({
   sceneContent: vi.fn(),
   scenesFull: vi.fn(),
   entries: vi.fn(),
+  match: vi.fn(async (input: string, rows: CodexMatchTarget[]) =>
+    rows.filter((row) => input.includes(row.name)),
+  ),
   phases: vi.fn(),
   details: vi.fn(),
   relations: vi.fn(),
@@ -105,8 +110,7 @@ vi.mock("@/features/codex/detailApi", async (original) => ({
 }));
 vi.mock("@/features/codex/rustMatcher", async (original) => ({
   ...(await original()),
-  findMentionedEntriesAsync: async (input: string, rows: CodexContextEntry[]) =>
-    rows.filter((row) => input.includes(row.name)),
+  findMentionedEntriesAsync: m.match,
 }));
 vi.mock("@/features/codex/codexRelationApi", async (original) => ({
   ...(await original()),
@@ -642,6 +646,118 @@ describe("最初の送信に採択された Codex の露出", () => {
     const { injectionExposure: _exposure, ...result } = withExposure;
     expect(result).toEqual(withoutExposure);
   });
+
+  it.each(["scene", "folder"] as const)(
+    "%s: 再読の除外は最初から除外した計画・予算・配信文・証跡と一致する",
+    async (scope) => {
+      const root = codex("root", "公開親", { contextMode: "always" });
+      const long = codex("long", "除外名", {
+        aliases: '["南北門"]',
+        summary: "除外概要",
+        content: prosemirror("除外本文"),
+      });
+      const short = codex("short", "短い別名の候補", { aliases: '["北門"]' });
+      const note = codex("note-link", "公開注釈", { type: "note" });
+      const child = codex("a-child", "先頭の子", {
+        parentId: root.id,
+        contextMode: "always",
+        summary: "",
+      });
+      const next = codex("b-child", "次の子", { parentId: root.id });
+      const relations = Array.from({ length: 13 }, (_, i) =>
+        codex(`rel-${i}`, `関係先[${i}]`),
+      );
+      const rows = [root, long, short, note, child, next, ...relations];
+      const hidden = new Set([long.id, child.id, relations[0]!.id]);
+      const saved = rows.map((row) =>
+        hidden.has(row.id) ? { ...row, contextMode: "hidden" } : row,
+      );
+      m.relations.mockResolvedValue(
+        relations.map((row) => ({
+          fromCodexId: root.id,
+          toCodexId: row.id,
+          label: "隣接",
+          directionality: "directed",
+        })),
+      );
+      m.phases.mockResolvedValue([
+        {
+          id: "long-body",
+          entryId: child.id,
+          anchorNodeId: scene.id,
+          label: "長文",
+          summaryOverride: "",
+          contentOverride: prosemirror("合成本文".repeat(2000)),
+          contextModeOverride: null,
+          version: 1,
+        },
+      ]);
+      m.sceneContent.mockResolvedValue(
+        prosemirror("著者のリンク語句", [
+          {
+            type: "codexSemanticLink",
+            attrs: { entryId: note.id, label: "過去名" },
+          },
+        ]),
+      );
+      m.scenesFull.mockResolvedValue(
+        new Map([
+          [
+            scene.id,
+            {
+              content: "",
+              unplacedBeatsDoc: JSON.stringify([
+                {
+                  id: "beat",
+                  beatType: "free",
+                  pov: long.id,
+                  content: [{ type: "text", text: "予定" }],
+                },
+              ]),
+            },
+          ],
+        ]),
+      );
+      const { findMentionedEntries } =
+        await import("@/features/codex/codexMatcher");
+      const args = {
+        chatScope: scope,
+        effectiveSceneId: scope === "scene" ? scene.id : null,
+        scopeAnchorId: scope === "scene" ? null : folder.id,
+        includeBodies: scope === "scene",
+        outgoingUserMessage: "南北門",
+      };
+      await m.match.withImplementation(
+        async (text, candidates) => findMentionedEntries(text, candidates),
+        async () => {
+          m.entries.mockResolvedValue(saved);
+          const baseline = await prepare(args);
+          expect(m.entries).toHaveBeenCalledTimes(2);
+          expect(baseline.prompt).toContain(short.name);
+          expect(baseline.prompt).toContain(next.name);
+          if (scope === "scene") {
+            expect(baseline.prompt).toContain(note.name);
+            expect(baseline.prompt).toContain(relations[12]!.name);
+          } else {
+            expect(baseline.prompt).toContain("予定");
+            expect(baseline.injectionExposure?.unrecorded).toBe(false);
+          }
+          m.entries.mockClear().mockResolvedValueOnce(rows);
+          const retried = await prepare(args);
+          expect(m.entries).toHaveBeenCalledTimes(4);
+          expect(retried).toEqual(baseline);
+          if (scope === "folder") expect(m.scenesFull).toHaveBeenCalledTimes(3);
+          else {
+            // 公開のままなら先頭の子の長い Phase 本文で子の枠を使い切る。
+            m.entries.mockResolvedValue(rows);
+            const visible = await prepare(args);
+            expect(visible.prompt).not.toContain(next.name);
+            expect(visible.prompt).not.toContain(short.name);
+          }
+        },
+      );
+    },
+  );
 
   it("Codex focus の年表と同じ読みから解除と全適用 Phase の版を記録する", async () => {
     const focus = codex("focus", "航路を記す人", { contextMode: "hidden" });
