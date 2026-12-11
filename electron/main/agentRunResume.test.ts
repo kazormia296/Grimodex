@@ -1385,6 +1385,58 @@ it("台帳付きの候補が読めなければ unavailable を返して claim �
   expect(f.order()).toEqual(["view", "persistence", "checkpoint"]);
 });
 
+it.each(["未完了応答", "完了履歴", "claim 後の再読"])(
+  "%s：作成結果だけが非公開 ID を指しても、送信歴を保存しない",
+  async (when) => {
+    const f = await batchFixture();
+    const row = {
+      ...f.ledgerEntry,
+      name: "create_codex_entry",
+      canonicalArgs: { name: "N", type: "T" },
+      capabilityState: "consumed",
+      executionState: "committed",
+    } as const;
+    f.state.ledger = [row];
+    const { checkpoint } = f.state;
+    const last = checkpoint.conversation.at(-1)!;
+    checkpoint.phase = when === "完了履歴" ? "awaiting_response" : "batch";
+    checkpoint.counters = { ...checkpoint.counters, totalCalls: 1 };
+    const id = `codex-entry:${agentAuthorityRequestId({ projectId, ...row, toolName: row.name })}`;
+    last.results = [
+      {
+        toolUseId: row.toolCallId,
+        content: JSON.stringify({ id, ...row.canonicalArgs }),
+        summary: "Created codex entry 'N' (T)",
+        isError: false,
+        tokensUsed: 1,
+        exposure: [],
+      },
+    ];
+    f.refreshDigest();
+    const invalidReceipt = () => {
+      f.hideEntry();
+      last.results[0].exposure = checkpoint.injection!.items;
+      checkpoint.injection = { items: [], unrecorded: false };
+      f.refreshDigest();
+    };
+    const afterClaim = when === "claim 後の再読";
+    if (afterClaim) f.afterClaim(invalidReceipt);
+    else invalidReceipt();
+    await expect(f.status()).resolves.toMatchObject({ resumable: afterClaim });
+    await expect(f.resume()).resolves.toEqual(notResumable);
+    expect(f.markHidden).not.toHaveBeenCalled();
+    expect(f.backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+    expect(
+      f.backend.dbExecute.mock.calls.some(([sql]) =>
+        sql.includes("FROM codex_entries"),
+      ),
+    ).toBe(false);
+    expect(f.claim).toHaveBeenCalledTimes(afterClaim ? 1 : 0);
+    expect(f.interruptClaim).toHaveBeenCalledTimes(afterClaim ? 1 : 0);
+    expect(f.adoptResume).not.toHaveBeenCalled();
+  },
+);
+
 it.each(["interrupted", "running", "waiting_approval"] as const)(
   "台帳付きの候補で非公開になった項目は %s で印を付ける",
   async (status) => {

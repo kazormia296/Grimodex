@@ -277,6 +277,8 @@ it.each([
     reason: "stop_and_show",
     reads: [1, 1],
     setup: ({ input, interactionState }) => {
+      input.checkpoint.injection = { items: [exposedEntry], unrecorded: false };
+      input.checkpoint.conversation[0].results = [saved("call")];
       input.ledger[0] = {
         ...ledgerRow("call", "update_foreshadow"),
         capabilityState: "consumed",
@@ -310,7 +312,7 @@ it.each([
 });
 
 it.each(["update_foreshadow", "ask_user", "run_app_command"])(
-  "read 以外の %s は露出の版が変わっても結果を外さない",
+  "read 以外の %s の非空露出は、現在版を読まず結果ごと拒む",
   async (name) => {
     const { deps, input } = fixture();
     input.ledger[0] = ledgerRow("call", name);
@@ -319,10 +321,67 @@ it.each(["update_foreshadow", "ask_user", "run_app_command"])(
     ];
     expect(await assembleBatchResume(deps, input)).toEqual({
       kind: "stop",
-      reason: "strip_on_non_read",
+      reason: "records_incomplete",
       markHidden: false,
     });
-    expect(deps.readCurrent).toHaveBeenCalledTimes(1);
+    expect(deps.readCurrent).not.toHaveBeenCalled();
+    expect(deps.readInteractionStates).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["create_codex_entry", { exposure: [], basis: [codexBasis] }],
+  ["update_foreshadow", { basis: [codexBasis] }],
+  ["get_scene", { exposure: [exposedEntry] }],
+] as const)(
+  "%s が出さない欄を可視性判定の入力にしない",
+  async (name, fields) => {
+    const { input, deps } = fixture();
+    input.ledger[0] = ledgerRow("call", name);
+    input.checkpoint.conversation[0].results = [saved("call", fields)];
+    await expect(assembleBatchResume(deps, input)).resolves.toEqual({
+      kind: "stop",
+      reason: "records_incomplete",
+      markHidden: false,
+    });
+    expect(deps.readCurrent).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["孤立結果", "別応答の結果", "台帳重複", "別応答の同一 ID"])(
+  "%s を可視性判定の入力にしない",
+  async (which) => {
+    const { input, deps } = fixture();
+    const [response] = input.checkpoint.conversation;
+    input.ledger[0] = ledgerRow("call", "get_codex_entry");
+    response.results = [saved("call", { exposure: [exposedEntry] })];
+    if (which === "孤立結果" || which === "別応答の結果") {
+      response.results.push(saved("other", { exposure: [exposedEntry] }));
+      if (which === "別応答の結果") {
+        input.ledger.push(ledgerRow("other", "get_codex_entry", "earlier"));
+        input.checkpoint.conversation.unshift({
+          ...response,
+          executionId: "earlier",
+          toolUseIds: ["other"],
+          results: [saved("other", { exposure: [] })],
+        });
+        input.checkpoint.counters.totalCalls++;
+      }
+    } else if (which === "台帳重複") {
+      input.ledger.push(input.ledger[0]);
+    } else {
+      input.ledger.push(ledgerRow("call", "get_codex_entry", "earlier"));
+      input.checkpoint.conversation.unshift({
+        ...response,
+        executionId: "earlier",
+      });
+      input.checkpoint.counters.totalCalls++;
+    }
+    await expect(assembleBatchResume(deps, input)).resolves.toMatchObject({
+      kind: "stop",
+      markHidden: false,
+    });
+    expect(deps.readCurrent).not.toHaveBeenCalled();
     expect(deps.readInteractionStates).not.toHaveBeenCalled();
   },
 );

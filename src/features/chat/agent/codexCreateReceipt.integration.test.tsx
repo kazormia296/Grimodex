@@ -746,7 +746,12 @@ it.each(loopOutcomes)(
   },
 );
 
-it.each(["通常", "再提示", "再提示後に読みで中断", "予約失敗"] as const)(
+it.each([
+  "通常承認後に同じ応答の別カードで中断",
+  "再提示後に次の応答のカードで中断",
+  "再提示後に読みで中断",
+  "予約失敗",
+] as const)(
   "%s：行予約、作成、採用後の done と履歴を writer に戻さない",
   async (mode) => {
     const { createResumeFixture } = await vi.importActual<{
@@ -778,7 +783,8 @@ it.each(["通常", "再提示", "再提示後に読みで中断", "予約失敗"
         return row;
       },
     );
-    const reissue = mode === "再提示" || stopOnRead;
+    const stopAtNextCard = mode === "再提示後に次の応答のカードで中断";
+    const reissue = stopAtNextCard || stopOnRead;
     const assertCurrent = vi.fn();
     const reservation = createAssistantRowReservation({
       chatApi: { addMessage, listMessages: async () => rows },
@@ -912,6 +918,7 @@ it.each(["通常", "再提示", "再提示後に読みで中断", "予約失敗"
     if (reissue) {
       await interrupt(initial, first.id);
       expect(addMessage).not.toHaveBeenCalled();
+      expect(native).not.toHaveBeenCalled();
       approve();
     } else await interrupt(initial, second.id);
     if (mode === "予約失敗") {
@@ -927,6 +934,12 @@ it.each(["通常", "再提示", "再提示後に読みで中断", "予約失敗"
     // 再提示で別の未承認書込みは fixed_unexecuted。未完了の読みが残れば、同じ応答の done でも作成を検証できる。
     if (stopOnRead) {
       expect((await resumeLoop("en")).stoppedReason).toBe("aborted");
+      expect(readScene).toHaveBeenCalledOnce();
+      expect(main.checkpoint.conversation).toHaveLength(1);
+      expect(
+        main.checkpoint.conversation[0].results.map((r) => r.toolUseId),
+      ).not.toContain(read.id);
+      expect(native).toHaveBeenCalledOnce();
       expect(send).toHaveBeenCalledOnce();
     }
     const receipt = expected(true);
@@ -964,12 +977,14 @@ it.each(["通常", "再提示", "再提示後に読みで中断", "予約失敗"
     });
     awaitCard();
     const atNext = await interrupt(resumeLoop("en"), next.id);
-    const expectedBody =
-      mode === "再提示"
-        ? JSON.stringify(receipt.content)
-        : locales.en.alreadyExecuted;
-    const expectedSummary =
-      mode === "再提示" ? receipt.summary : locales.en.alreadyExecuted;
+    expect(native).toHaveBeenCalledOnce();
+    expect(main.checkpoint.conversation.at(-1)?.executionId).toBe("next-exec");
+    const expectedBody = stopAtNextCard
+      ? JSON.stringify(receipt.content)
+      : locales.en.alreadyExecuted;
+    const expectedSummary = stopAtNextCard
+      ? receipt.summary
+      : locales.en.alreadyExecuted;
     const sentCreation = () =>
       send.mock.calls
         .at(-1)![0]

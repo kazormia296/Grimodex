@@ -5,6 +5,7 @@ import {
   type AgentRunCheckpointV1,
 } from "./agentRunCheckpoint.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
+import { AGENT_RUN_TOOL_KIND } from "./agentRunToolKind.js";
 
 type LedgerTool = Pick<
   AgentRunLedgerEntry,
@@ -75,45 +76,47 @@ export function judgeBatchResumeRecords(
   if (!Array.isArray(injection.items))
     return { ok: false, reason: "records_incomplete" };
 
-  const responses = new Map(
-    checkpoint.conversation.map((response) => [response.executionId, response]),
-  );
-  for (const { executionId, toolCallId, name } of tools) {
-    if (!Object.hasOwn(AGENT_RUN_TOOL_EXPOSURE, name))
-      return { ok: false, reason: "records_incomplete" };
-    const exposure =
-      AGENT_RUN_TOOL_EXPOSURE[name as keyof typeof AGENT_RUN_TOOL_EXPOSURE];
-    if (exposure === "unsupported")
-      return { ok: false, reason: "records_incomplete" };
-    if (exposure === "codex") {
-      const result = responses
-        .get(executionId)
-        ?.results.find(({ toolUseId }) => toolUseId === toolCallId);
-      if (result && !Array.isArray(result.exposure))
+  // 結果は同じ応答の呼び出しに限る。露出を集計する前に全件を台帳と一対一に照合する。
+  type Result = AgentRunCheckpointV1["conversation"][number]["results"][number];
+  const calls = new Map<string, { executionId: string; result?: Result }>();
+  for (const { executionId, toolUseIds, results } of checkpoint.conversation) {
+    for (const id of toolUseIds) {
+      if (calls.has(id)) return { ok: false, reason: "records_incomplete" };
+      calls.set(id, { executionId });
+    }
+    for (const result of results) {
+      const call = calls.get(result.toolUseId);
+      if (!call || call.executionId !== executionId || call.result)
         return { ok: false, reason: "records_incomplete" };
+      call.result = result;
     }
   }
-
-  // checkpoint は道具名を保存しないため、応答 ID と呼び出し ID で突き合わせる。
-  if (
-    tools.some(
-      ({ executionId, toolCallId }) =>
-        !responses.get(executionId)?.toolUseIds.includes(toolCallId),
+  for (const { executionId, toolCallId, name } of tools) {
+    const call = calls.get(toolCallId);
+    if (!call || call.executionId !== executionId)
+      return { ok: false, reason: "ledger_not_covered" };
+    calls.delete(toolCallId);
+    if (!Object.hasOwn(AGENT_RUN_TOOL_EXPOSURE, name))
+      return { ok: false, reason: "records_incomplete" };
+    const tool = name as keyof typeof AGENT_RUN_TOOL_EXPOSURE;
+    const source = AGENT_RUN_TOOL_EXPOSURE[tool];
+    if (source === "unsupported")
+      return { ok: false, reason: "records_incomplete" };
+    if (!call.result) continue;
+    const { exposure } = call.result;
+    const read = AGENT_RUN_TOOL_KIND[tool] === "read";
+    if (
+      (source === "codex" || Object.hasOwn(call.result, "exposure")) &&
+      !Array.isArray(exposure)
     )
-  )
-    return { ok: false, reason: "ledger_not_covered" };
-  if (
-    checkpoint.conversation.some(({ executionId, toolUseIds }) =>
-      toolUseIds.some(
-        (id) =>
-          !tools.some(
-            (tool) =>
-              tool.executionId === executionId && tool.toolCallId === id,
-          ),
-      ),
+      return { ok: false, reason: "records_incomplete" };
+    if (
+      (exposure && exposure.length > 0 && (source !== "codex" || !read)) ||
+      (!read && Object.hasOwn(call.result, "basis"))
     )
-  )
-    return { ok: false, reason: "records_incomplete" };
-
-  return { ok: true };
+      return { ok: false, reason: "records_incomplete" };
+  }
+  return calls.size === 0
+    ? { ok: true }
+    : { ok: false, reason: "records_incomplete" };
 }
