@@ -20,6 +20,7 @@ import {
   replaceBeatBlock,
   unplaceBeat,
 } from "./beatOperations";
+import { useRoleSuggestionsStore } from "./roleSuggestionsStore";
 
 function createEditor(content = "") {
   return new Editor({
@@ -203,6 +204,37 @@ describe("orphan-block unwrap (appendTransaction)", () => {
     editor.destroy();
   });
 });
+
+it.each([replaceBeatBlock, deleteBeatOnly, deleteBeatAndProse])(
+  "$name で同じ beatId の別場面の提案を消さない",
+  (operate) => {
+    const editor = createEditor();
+    insertBeat(editor, "b1");
+    ensureGeneratedBlock(editor, "b1");
+    const entries = ["a", "b"].map(
+      (sceneId) =>
+        ({
+          sceneId,
+          codexId: "c",
+          name: "甲",
+          currentRole: "mentioned",
+          suggestedRole: "actor",
+          confidence: 1,
+          status: "pending",
+        }) as const,
+    );
+    useRoleSuggestionsStore.setState({ byBeatId: { b1: entries } });
+    try {
+      expect(operate(editor, "b1", "a")).toBe(true);
+      expect(useRoleSuggestionsStore.getState().getActive("b1")).toEqual([
+        entries[1],
+      ]);
+    } finally {
+      editor.destroy();
+      useRoleSuggestionsStore.setState({ byBeatId: {} });
+    }
+  },
+);
 
 describe("replaceBeatBlock", () => {
   it("既存の generatedProseBlock を空ブロックに差し替える", () => {

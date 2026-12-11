@@ -21,6 +21,10 @@ import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
 import { readAiPhaseModeValue } from "@/features/codex/context/aiPhaseResolution";
+import {
+  isAutoStoryReady,
+  type SceneTimeIndex,
+} from "@/features/codex/context/sceneTimeIndex";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { buildBeatMessages, type BeatPromptInput } from "./beatPromptBuilder";
@@ -62,7 +66,6 @@ function mentionVisibilityStamp(id: string): string {
     detail && [detail.version, detail.contextMode],
     completion && [completion.contextMode],
     phaseState.projectEpoch,
-    phaseState.sceneTimeIndex.revision,
     readAiPhaseModeValue(phaseState),
     phaseState.phasesByEntry[id]
       ?.map(
@@ -77,6 +80,30 @@ function mentionVisibilityStamp(id: string): string {
       )
       .sort(([a], [b]) => a.localeCompare(b)),
   ]);
+}
+
+function sceneOrderUnchanged(before: SceneTimeIndex): boolean {
+  const { sceneTimeIndex: now, resolutionMode } = usePhaseStore.getState();
+  if (before === now) return true;
+  if (before.readingOrder.size !== now.readingOrder.size) return false;
+  const storyKeys = (index: SceneTimeIndex) => {
+    if (resolutionMode === "story") return index.inheritedStoryOrder;
+    if (resolutionMode === "auto" && isAutoStoryReady(index))
+      return index.explicitStoryOrder;
+    return null;
+  };
+  const oldStory = storyKeys(before);
+  const newStory = storyKeys(now);
+  if ((oldStory === null) !== (newStory === null)) return false;
+  // DB が解決した Phase の起点は画面に未ロードの場合もある。全ての到達可能な場面を比べる。
+  for (const [id, order] of before.readingOrder) {
+    if (
+      order !== now.readingOrder.get(id) ||
+      oldStory?.get(id) !== newStory?.get(id)
+    )
+      return false;
+  }
+  return true;
 }
 
 async function runRoleInference(
@@ -113,13 +140,14 @@ async function runRoleInference(
   };
   const initial = readSource();
   if (!initial) return;
-  useRoleSuggestionsStore.getState().clearBeat(beatId);
+  useRoleSuggestionsStore.getState().clearBeat(beatId, sceneId);
   if (!initial.block.textContent.trim()) return;
 
   const readMentions = () =>
     extractBeatMentions(editor.state.doc).filter((m) => m.beatId === beatId);
   const ids = readMentions().map((m) => m.codexId);
   if (!ids.length) return;
+  const { sceneTimeIndex } = usePhaseStore.getState();
   const stamps = new Map(ids.map((id) => [id, mentionVisibilityStamp(id)]));
   const visible = await visibleCodexForAi(ids, {
     projectId: auditAuthority.projectId,
@@ -147,6 +175,7 @@ async function runRoleInference(
     }));
 
   const visibilityCurrent = () =>
+    sceneOrderUnchanged(sceneTimeIndex) &&
     mentions.every(
       (m) => stamps.get(m.codexId) === mentionVisibilityStamp(m.codexId),
     );
@@ -190,6 +219,7 @@ async function runRoleInference(
   const entries: RoleSuggestionEntry[] = filtered.map((s) => {
     const bm = beatMentionMap.get(s.codexId)!; // safe: all passed the filter above
     return {
+      sceneId,
       codexId: s.codexId,
       name: bm.name,
       currentRole: bm.currentRole,

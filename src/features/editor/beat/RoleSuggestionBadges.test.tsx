@@ -105,6 +105,19 @@ describe("RoleSuggestionBadges", () => {
     expect(applyRoleSuggestion).not.toHaveBeenCalled();
   });
 
+  it("同じ人物の提案が別場面にもあるときは選んだバッジだけを処理する", () => {
+    const entries = ["a", "b"].map((sceneId) =>
+      makeEntry("c1", { sceneId, name: sceneId }),
+    );
+    useRoleSuggestionsStore.getState().setSuggestions("b1", entries);
+    render(<RoleSuggestionBadges editor={mockEditor} beatId="b1" />);
+    fireEvent.click(screen.getByText("a"));
+    fireEvent.click(screen.getByText("editor.beat.roleSuggestion.reject"));
+    expect(useRoleSuggestionsStore.getState().getActive("b1")).toEqual([
+      entries[1],
+    ]);
+  });
+
   it("4件以上のとき +N バッジを表示する", () => {
     useRoleSuggestionsStore
       .getState()

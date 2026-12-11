@@ -992,6 +992,69 @@ describe("runRoleInference (C-7)", () => {
       ).toEqual(originalBeat);
     });
 
+    it("コピー先で通常生成しても同じ beatId のコピー元の提案は消さない", async () => {
+      const copy = new Editor({
+        extensions: editor.options.extensions,
+        content: editor.getJSON(),
+      });
+      const original = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      const copied = renderHook(() => useBeatGeneration(copy, "b1", "scene-2"));
+      const store = useRoleSuggestionsStore.getState();
+      const response = [{ codexId: "public-id", role: "actor", confidence: 1 }];
+      inferMentionRolesMock.mockResolvedValue(response);
+      try {
+        await runGeneration(original.result);
+        const [first] = store.getActive("b1");
+        expect(first.codexId).toBe("public-id");
+        // 出所を持たない旧形式の項目も混ぜ、コピー先の新しい推定で失効させる。
+        useRoleSuggestionsStore.setState({
+          byBeatId: { b1: [first, { ...first, sceneId: undefined }] },
+        });
+        visible.mockResolvedValue({
+          ids: [],
+          summaries: new Map(),
+          suppressed: new Set(),
+        });
+        await runGeneration(copied.result);
+        expect(inferMentionRolesMock).toHaveBeenCalledTimes(1);
+        expect(store.getActive("b1")).toEqual([first]);
+
+        // コピー先の応答が、コピー元の次の推定より遅れても上書きしない。
+        visible.mockResolvedValue({
+          ids: ["public-id"],
+          summaries: new Map(),
+          suppressed: new Set(),
+        });
+        let resume!: () => void;
+        inferMentionRolesMock.mockImplementationOnce(async () => {
+          await new Promise<void>((resolve) => {
+            resume = resolve;
+          });
+          return response;
+        });
+        await runGeneration(copied.result);
+        await runGeneration(original.result);
+        await act(async () => resume());
+        expect(store.getActive("b1").map((s) => s.sceneId)).toEqual([
+          "scene-1",
+          "scene-2",
+        ]);
+        visible.mockResolvedValue({
+          ids: [],
+          summaries: new Map(),
+          suppressed: new Set(),
+        });
+        await runGeneration(original.result);
+        expect(store.getActive("b1").map((s) => s.sceneId)).toEqual([
+          "scene-2",
+        ]);
+      } finally {
+        copy.destroy();
+      }
+    });
+
     it.each(["全員除外", "有効な応答なし"])(
       "通常生成で前回の提案を失効させる: %s",
       async (mode) => {
@@ -1036,12 +1099,16 @@ describe("runRoleInference (C-7)", () => {
         "ビート削除",
         "本文破棄",
         "同値の再読込",
+        "時系列ラベルのみ",
+        "場面の読む順",
         ...(stage === "IPCキュー"
           ? [
               "選択項目の再読で除外",
               "候補一覧で除外",
               "Baseの版変更",
               "Phaseの版変更",
+              "場面の時系列",
+              "autoの軸切替",
               "本文編集",
             ]
           : []),
@@ -1060,12 +1127,40 @@ describe("runRoleInference (C-7)", () => {
             model: "gpt-5.6",
           },
         });
-        const { phasesByEntry } = usePhaseStore.getState();
+        const previousPhaseState = usePhaseStore.getState();
+        const scene = {
+          ...useTreeStore.getState().nodes[0],
+          storyTimeOrder: "a0",
+        };
+        const anchor = {
+          ...scene,
+          id: "anchor",
+          sortOrder: "a1",
+          storyTimeOrder: "a1",
+        };
+        const temporal = [
+          "時系列ラベルのみ",
+          "場面の読む順",
+          "場面の時系列",
+          "autoの軸切替",
+        ].includes(change);
+        if (temporal) {
+          previousPhaseState.setResolutionMode(
+            change === "autoの軸切替"
+              ? "auto"
+              : change === "場面の時系列"
+                ? "story"
+                : "reading",
+          );
+          // auto は読む順と時系列が逆。別の場面を未配置にすると読む順に戻る。
+          if (change === "autoの軸切替") anchor.sortOrder = "Zz";
+          previousPhaseState.recomputeSceneOrder([scene, anchor]);
+        }
         const phase = {
           id: "ph",
           version: 1,
-          anchorNodeId: "scene-1",
-          contextModeOverride: "mentioned",
+          anchorNodeId: temporal ? anchor.id : "scene-1",
+          contextModeOverride: temporal ? "hidden" : "mentioned",
         } as CodexEntryPhase;
         usePhaseStore.setState({ phasesByEntry: { "public-id": [phase] } });
         const { selectedEntry, completionTargets, entries } =
@@ -1083,6 +1178,37 @@ describe("runRoleInference (C-7)", () => {
         );
         const mutate = vi.fn(() => {
           switch (change) {
+            case "時系列ラベルのみ":
+              previousPhaseState.recomputeSceneOrder([
+                { ...scene, storyTimeLabel: "朝" },
+                anchor,
+              ]);
+              break;
+            case "場面の読む順":
+              previousPhaseState.recomputeSceneOrder([
+                scene,
+                { ...anchor, sortOrder: "Zz" },
+              ]);
+              break;
+            case "場面の時系列":
+              previousPhaseState.recomputeSceneOrder([
+                scene,
+                { ...anchor, storyTimeOrder: "Zz" },
+              ]);
+              break;
+            case "autoの軸切替":
+              // 並びの対象外の孤児でも live/scheduled の網羅率は変わる。
+              previousPhaseState.recomputeSceneOrder([
+                scene,
+                anchor,
+                {
+                  ...scene,
+                  id: "orphan",
+                  parentId: "none",
+                  storyTimeOrder: null,
+                },
+              ]);
+              break;
             case "場面切替":
               currentScene = "scene-2";
               break;
@@ -1209,7 +1335,8 @@ describe("runRoleInference (C-7)", () => {
             await inferMentionRolesMock.mock.results[0]?.value;
           });
           expect(mutate).toHaveBeenCalledOnce();
-          const unchanged = change === "同値の再読込";
+          const unchanged =
+            change === "同値の再読込" || change === "時系列ラベルのみ";
           expect(
             bridge.mock.calls.filter(([cmd]) => cmd === "send_chat_message"),
           ).toHaveLength(unchanged || stage === "応答待ち" ? 1 : 0);
@@ -1234,7 +1361,7 @@ describe("runRoleInference (C-7)", () => {
           releaseQueue();
           await Promise.all(busy);
           vi.unstubAllGlobals();
-          usePhaseStore.setState({ phasesByEntry });
+          usePhaseStore.setState(previousPhaseState, true);
           useCodexStore.setState({ selectedEntry, completionTargets });
           useAiSettingsStore.setState({ settings });
         }
