@@ -12,7 +12,7 @@ import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
 import { extractPlainText } from "../prosemirrorTextExtractor";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
-import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import type { SynopsisContentOwner } from "@/features/chat/synopsisContentOwner";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
@@ -70,6 +70,7 @@ import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage
 
 interface DetailsTabProps {
   entry: CodexEntry;
+  summaryOwner: SynopsisContentOwner;
   draftContextModeRef: React.RefObject<string>;
   summary: string;
   onSummaryChange: (value: string) => void;
@@ -100,6 +101,7 @@ interface DetailsTabProps {
 
 export function DetailsTab({
   entry,
+  summaryOwner,
   draftContextModeRef,
   summary,
   onSummaryChange,
@@ -116,13 +118,6 @@ export function DetailsTab({
   onBodySaved,
 }: DetailsTabProps) {
   const { t } = useTranslation();
-  const summaryOwner = useMemo(
-    () => ({
-      projectId: entry.projectId,
-      workspace: getCurrentWorkspaceIdentity(),
-    }),
-    [entry],
-  );
   const emptyContent = !entry.content || entry.content === "{}";
   const [isGenerating, setIsGenerating] = useState(false);
   const summaryHidden = (

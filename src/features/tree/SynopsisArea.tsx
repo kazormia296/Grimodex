@@ -5,8 +5,11 @@ import { useTreeStore } from "./treeStore";
 import { loadSceneContent } from "./api";
 import { prosemirrorToText } from "@/lib/prosemirror";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
-import type { SynopsisContentOwner } from "@/features/chat/chatContentGeneration";
-import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import {
+  captureSynopsisOwner,
+  isCurrentSynopsisOwner,
+  type SynopsisContentOwner,
+} from "@/features/chat/synopsisContentOwner";
 import { useAiGate } from "@/features/ai-policy/useAiGate";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { toast } from "sonner";
@@ -27,23 +30,27 @@ export function SynopsisArea({ nodeId, bare = false }: SynopsisAreaProps) {
   const updateSynopsis = useTreeStore((s) => s.updateSynopsis);
   const node = nodes.find((n) => n.id === nodeId);
   const [isGenerating, setIsGenerating] = useState(false);
-  const [overwriteOwner, setOverwriteOwner] =
-    useState<SynopsisContentOwner | null>(null);
+  const [overwrite, setOverwrite] = useState<{
+    nodeId: string;
+    owner: SynopsisContentOwner;
+  } | null>(null);
+  if (overwrite && overwrite.nodeId !== nodeId) setOverwrite(null);
   const { t } = useTranslation();
   // AI のあらすじは本文の提案（bodyWrite）。オフなら入口を隠し、実行も止める。
   const bodyWriteGate = useAiGate("bodyWrite");
 
   async function handleGenerate(confirmedOwner?: SynopsisContentOwner) {
     if (!node) return;
-    setOverwriteOwner(null);
+    setOverwrite(null);
     if (blockIfPolicyOff("bodyWrite")) return;
     setIsGenerating(true);
     try {
-      const owner = confirmedOwner ?? {
-        projectId: node.projectId,
-        workspace: getCurrentWorkspaceIdentity(),
-      };
-      if (owner.projectId !== node.projectId) throw new Error();
+      const owner = confirmedOwner ?? captureSynopsisOwner(node.projectId);
+      if (
+        confirmedOwner &&
+        (owner.projectId !== node.projectId || !isCurrentSynopsisOwner(owner))
+      )
+        throw new Error();
       const rawContent = await loadSceneContent(nodeId);
       const content = prosemirrorToText(rawContent);
       if (!content?.trim()) {
@@ -51,7 +58,7 @@ export function SynopsisArea({ nodeId, bare = false }: SynopsisAreaProps) {
         return;
       }
       if (!confirmedOwner && node.synopsis?.trim()) {
-        setOverwriteOwner(owner);
+        setOverwrite({ nodeId, owner });
         return;
       }
       // 読込みと生成の待ちの間にオフになり得るため、AI の呼び出し前と保存前に読む。
@@ -110,21 +117,21 @@ export function SynopsisArea({ nodeId, bare = false }: SynopsisAreaProps) {
       </div>
 
       {/* Inline overwrite confirmation (replaces window.confirm) */}
-      {overwriteOwner && (
+      {overwrite && (
         <div className="mb-2 flex items-center gap-2 rounded border border-border bg-muted/40 px-2 py-1.5 text-xs">
           <span className="flex-1 text-muted-foreground">
             {t("tree.synopsis.overwriteConfirm")}
           </span>
           <button
             type="button"
-            onClick={() => handleGenerate(overwriteOwner)}
+            onClick={() => handleGenerate(overwrite.owner)}
             className="rounded bg-primary px-2 py-0.5 text-xs text-primary-foreground"
           >
             {t("tree.synopsis.overwrite")}
           </button>
           <button
             type="button"
-            onClick={() => setOverwriteOwner(null)}
+            onClick={() => setOverwrite(null)}
             className="rounded px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent"
           >
             {t("common.cancel")}

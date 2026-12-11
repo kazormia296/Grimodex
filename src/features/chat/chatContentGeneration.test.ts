@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { toast } from "sonner";
+import { toast, type ExternalToast } from "sonner";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { cancelAiAuditExecution } from "@/features/ai-audit/api";
 import { useSynopsisSuggestionStore } from "@/features/editor/synopsisSuggestionStore";
@@ -15,6 +15,7 @@ const { tree, getProject, beginAudit, invoke, recordUsage } = vi.hoisted(
     tree: {
       projectId: "A",
       nodes: [{ id: "scene", title: "題", projectId: "A" }],
+      updateSynopsis: vi.fn(),
     },
     getProject: vi.fn(),
     beginAudit: vi.fn(
@@ -29,9 +30,16 @@ vi.mock("@/features/tree/treeStore", () => ({
 }));
 vi.mock("@/features/project/api", () => ({ getProject }));
 vi.mock("@/features/tree/api", () => ({ loadSceneContent: vi.fn() }));
-vi.mock("sonner", () => ({ toast: { dismiss: vi.fn(), error: vi.fn() } }));
+vi.mock("sonner", () => ({
+  toast: Object.assign(vi.fn(), {
+    dismiss: vi.fn(),
+    error: vi.fn(),
+    success: vi.fn(),
+  }),
+}));
 vi.mock("@/features/ai-policy/policyGuard", () => ({
   blockIfPolicyOff: () => false,
+  isAiFeatureBlockedByPolicy: () => false,
 }));
 vi.mock("./chatApi", async () => import("./chatContentGeneration"));
 vi.mock("@/features/ai-usage/recordAiUsage", () => ({
@@ -91,14 +99,66 @@ describe("generateSynopsisFromContent の作品境界", () => {
     setCurrentWorkspaceIdentity(null);
   });
 
+  function propose() {
+    useSynopsisSuggestionStore.getState().propose("scene");
+    const options = vi.mocked(toast).mock.lastCall?.[1];
+    const click = (action: ExternalToast["action"]) => {
+      if (!action || typeof action !== "object" || !("onClick" in action)) {
+        throw new Error("提案がない");
+      }
+      return action.onClick({} as never);
+    };
+    return {
+      accept: () => click(options?.action),
+      dismiss: () => click(options?.cancel),
+    };
+  }
+
+  it.each(["別の場所", "開き直し", "別作品"])(
+    "通知を出した後に%sになれば、同じ場面IDでも本文読取・監査・送信・保存は0件",
+    async (change) => {
+      const { accept } = propose();
+      if (change === "別作品") publishCurrentProjectId("B");
+      else
+        setCurrentWorkspaceIdentity(
+          change === "別の場所"
+            ? otherWorkspace
+            : { ...workspace, openRevision: 2 },
+        );
+      await accept();
+      expect(loadSceneContent).not.toHaveBeenCalled();
+      expect(beginAudit).not.toHaveBeenCalled();
+      expect(invoke).not.toHaveBeenCalled();
+      expect(recordUsage).not.toHaveBeenCalled();
+      expect(tree.updateSynopsis).not.toHaveBeenCalled();
+    },
+  );
+
+  it("古い通知では同じIDの新しい提案を実行も取り消しもできない", async () => {
+    const old = propose();
+    setCurrentWorkspaceIdentity(otherWorkspace);
+    const current = propose();
+    vi.mocked(loadSceneContent).mockResolvedValue("本文");
+    old.dismiss();
+    await old.accept();
+    expect(loadSceneContent).not.toHaveBeenCalled();
+    await current.accept();
+    await vi.waitFor(() =>
+      expect(tree.updateSynopsis).toHaveBeenCalledExactlyOnceWith(
+        "scene",
+        "概要",
+      ),
+    );
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
   it("場面の本文を待つ間に別の作業場所の同じ作品 ID に替わったら送らない", async () => {
     const reading = gate();
     vi.mocked(loadSceneContent).mockImplementationOnce(async () => {
       await reading.wait;
       return "本文";
     });
-    useSynopsisSuggestionStore.setState({ pendingSceneId: "scene" });
-    const result = useSynopsisSuggestionStore.getState().generate();
+    const result = propose().accept();
     expect(loadSceneContent).toHaveBeenCalledWith("scene");
     setCurrentWorkspaceIdentity(otherWorkspace);
     reading.release();

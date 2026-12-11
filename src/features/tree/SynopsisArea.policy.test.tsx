@@ -57,8 +57,8 @@ const policy = (bodyWrite: boolean) =>
   });
 const setPolicy = (aiPolicy: string) =>
   useProjectStore.setState({
-    currentProjectId: "p1",
-    projects: [{ id: "p1", aiPolicy } as never],
+    currentProjectId: node.projectId,
+    projects: [{ id: node.projectId, aiPolicy } as never],
   });
 const generateButton = () => screen.queryByTitle("tree.synopsis.generateTitle");
 
@@ -68,6 +68,7 @@ beforeEach(() => {
   setCurrentWorkspaceIdentity(workspace);
   generate.mockClear();
   update.mockClear();
+  node.id = "s1";
   node.synopsis = "";
   setAiProviderReady();
 });
@@ -99,7 +100,10 @@ describe("SynopsisArea AI generation and the AI policy", () => {
     "keeps the owner from before the first body read (overwrite=%s)",
     async (overwrite) => {
       setPolicy(policy(true));
-      if (overwrite) node.synopsis = "今のあらすじ";
+      if (overwrite) {
+        node.synopsis = "今のあらすじ";
+        vi.mocked(loadSceneContent).mockResolvedValueOnce("本文");
+      }
       vi.mocked(loadSceneContent).mockImplementationOnce(async () => {
         setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
         return "本文";
@@ -118,6 +122,39 @@ describe("SynopsisArea AI generation and the AI policy", () => {
       expect(update).not.toHaveBeenCalled();
     },
   );
+
+  it("最初の読取中に同一作品IDの別の場所へ移れば、上書き確認で本文を読み直さない", async () => {
+    node.synopsis = "既存";
+    setPolicy(policy(true));
+    vi.mocked(loadSceneContent)
+      .mockClear()
+      .mockImplementationOnce(async () => {
+        setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
+        return "本文";
+      });
+    render(<SynopsisArea nodeId="s1" />);
+    fireEvent.click(generateButton() as HTMLElement);
+    fireEvent.click(await screen.findByText("tree.synopsis.overwrite"));
+    expect(loadSceneContent).toHaveBeenCalledTimes(1);
+    expect(generate).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("場面を切り替えたら元の上書き確認を破棄し、次の場面を読まない", async () => {
+    node.synopsis = "既存";
+    setPolicy(policy(true));
+    const { rerender } = render(<SynopsisArea nodeId="s1" />);
+    fireEvent.click(generateButton() as HTMLElement);
+    const overwrite = await screen.findByText("tree.synopsis.overwrite");
+    vi.mocked(loadSceneContent).mockClear();
+    node.id = "s2";
+    rerender(<SynopsisArea nodeId="s2" />);
+    fireEvent.click(overwrite);
+    expect(screen.queryByText("tree.synopsis.overwrite")).toBeNull();
+    expect(loadSceneContent).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  });
 
   it("does not generate from the overwrite button once the policy turns off", async () => {
     node.synopsis = "今のあらすじ";

@@ -1540,6 +1540,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     const view = render(
       <DetailsTab
         entry={entry}
+        summaryOwner={{ projectId: entry.projectId, workspace: null }}
         draftContextModeRef={{ current: entry.contextMode }}
         summary=""
         onSummaryChange={() => {}}
@@ -1609,6 +1610,7 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     return render(
       <DetailsTab
         entry={entry}
+        summaryOwner={{ projectId: entry.projectId, workspace: null }}
         draftContextModeRef={{ current: entry.contextMode }}
         summary=""
         onSummaryChange={() => {}}

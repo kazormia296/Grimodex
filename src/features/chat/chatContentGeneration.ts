@@ -1,22 +1,19 @@
 import { buildThinkingParams, getEffortForTask } from "./agent/modelLimits";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { requireAuditProjectId } from "@/features/ai-audit/projectScope";
-import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
-import { getProject } from "@/features/project/api";
 import {
-  isCurrentWorkspaceIdentity,
-  type WorkspaceIdentity,
-} from "@/runtime/workspaceIdentity";
+  isCurrentSynopsisOwner,
+  type SynopsisContentOwner,
+} from "./synopsisContentOwner";
+import { getProject } from "@/features/project/api";
+import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getPromptCatalog } from "@/prompts/index";
 import { resolveRoleSendOverride } from "./modelRouting";
 import { sanitizeSceneContent } from "./contextBuilder";
 import { loadSingleShotTransport } from "./lazyTransportApi";
 
-export interface SynopsisContentOwner {
-  readonly projectId: string;
-  readonly workspace: WorkspaceIdentity | null;
-}
+export type { SynopsisContentOwner } from "./synopsisContentOwner";
 
 /**
  * B-8: One-shot synopsis generation from scene content.
@@ -25,13 +22,13 @@ export interface SynopsisContentOwner {
 export async function generateSynopsisFromContent(
   sceneTitle: string,
   sceneContent: string,
-  { projectId, workspace }: SynopsisContentOwner,
+  owner: SynopsisContentOwner,
 ): Promise<string> {
+  const { projectId, workspace } = owner;
   if (!workspace || requireAuditProjectId(projectId) !== projectId) {
     throw new Error();
   }
-  const isOwnerCurrent = () =>
-    isCurrentWorkspaceIdentity(workspace) && getLoadedProjectId() === projectId;
+  const isOwnerCurrent = () => isCurrentSynopsisOwner(owner);
   const { invokeSingleShotChat } = await loadSingleShotTransport();
   if (!isOwnerCurrent()) throw new Error();
   const project = await getProject(projectId);

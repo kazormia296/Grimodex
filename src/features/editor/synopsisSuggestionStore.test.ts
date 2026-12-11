@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 const {
@@ -51,28 +52,40 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockBlockIfPolicyOff.mockReturnValue(false);
   mockIsBlocked.mockReturnValue(false);
-  useSynopsisSuggestionStore.setState({ pendingSceneId: null });
+  useSynopsisSuggestionStore.setState({ pending: null });
+  publishCurrentProjectId("owner");
+  setCurrentWorkspaceIdentity({ path: "/a", openRevision: 1 });
 });
 
-afterEach(() => setCurrentWorkspaceIdentity(null));
+afterEach(() => {
+  publishCurrentProjectId(null);
+  setCurrentWorkspaceIdentity(null);
+});
+
+function acceptProposal() {
+  useSynopsisSuggestionStore.getState().propose("s1");
+  const { generate, pending } = useSynopsisSuggestionStore.getState();
+  if (!pending) throw new Error("提案がない");
+  return generate(pending);
+}
 
 describe("synopsisSuggestionStore — bodyWrite gate", () => {
-  it("propose: bodyWrite=off なら提案を出さない (pendingSceneId 据え置き)", () => {
+  it("propose: bodyWrite=off なら提案を出さない", () => {
     mockIsBlocked.mockReturnValue(true);
     useSynopsisSuggestionStore.getState().propose("s1");
-    expect(useSynopsisSuggestionStore.getState().pendingSceneId).toBeNull();
+    expect(useSynopsisSuggestionStore.getState().pending).toBeNull();
   });
 
-  it("propose: 許可時は pendingSceneId をセット", () => {
+  it("propose: 許可時は場面の提案を保持する", () => {
     mockIsBlocked.mockReturnValue(false);
     useSynopsisSuggestionStore.getState().propose("s1");
-    expect(useSynopsisSuggestionStore.getState().pendingSceneId).toBe("s1");
+    expect(useSynopsisSuggestionStore.getState().pending?.sceneId).toBe("s1");
   });
 
   it("generate: bodyWrite=off なら生成を呼ばず即 return", async () => {
     mockBlockIfPolicyOff.mockReturnValue(true);
-    useSynopsisSuggestionStore.setState({ pendingSceneId: "s1" });
-    await useSynopsisSuggestionStore.getState().generate();
+    await acceptProposal();
+    expect(mockBlockIfPolicyOff).toHaveBeenCalledWith("bodyWrite");
     expect(mockGenerate).not.toHaveBeenCalled();
     expect(mockUpdateSynopsis).not.toHaveBeenCalled();
   });
@@ -84,8 +97,7 @@ describe("synopsisSuggestionStore — bodyWrite gate", () => {
       setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
       return { type: "doc" };
     });
-    useSynopsisSuggestionStore.setState({ pendingSceneId: "s1" });
-    await useSynopsisSuggestionStore.getState().generate();
+    await acceptProposal();
     expect(mockGenerate).toHaveBeenCalledWith("T", "本文テキスト", {
       projectId: "owner",
       workspace,
