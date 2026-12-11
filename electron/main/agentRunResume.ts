@@ -31,6 +31,7 @@ import {
   revokeAgentRunCapabilities,
   type AgentRunResumeDeps,
 } from "./agentRunResumeClaim.js";
+import { matchFixedTextLocale } from "./agentRunResumeFixedTexts.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import type { MastraAgentTurnInvokeContext } from "./mastraAgentTurnGate.js";
 
@@ -205,6 +206,8 @@ export async function resumeInterruptedRun(
             gate,
             deps,
           });
+        if (request.fixedTexts && !matchFixedTextLocale(request.fixedTexts))
+          return { status: "not_resumable" };
         const before = await beforeResponse(reader, request, current);
         if (!before) return { status: "not_resumable" };
         const gateBeforeClaim = await checkGates(

@@ -19,6 +19,7 @@ import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigation
 import { writtenVersionOf } from "@/features/codex/writtenVersion";
 import { usePhaseStore } from "../phaseStore";
 import { useCodexStore } from "../codexStore";
+import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { resolveCodexState } from "../phaseResolver";
 import type { TemporalAnchor } from "../phaseResolver";
@@ -68,6 +69,7 @@ import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage
 
 interface DetailsTabProps {
   entry: CodexEntry;
+  draftContextModeRef: React.RefObject<string>;
   summary: string;
   onSummaryChange: (value: string) => void;
   onContentChange: (
@@ -97,6 +99,7 @@ interface DetailsTabProps {
 
 export function DetailsTab({
   entry,
+  draftContextModeRef,
   summary,
   onSummaryChange,
   onContentChange,
@@ -114,6 +117,32 @@ export function DetailsTab({
   const { t } = useTranslation();
   const emptyContent = !entry.content || entry.content === "{}";
   const [isGenerating, setIsGenerating] = useState(false);
+  const summaryHidden = (
+    draftMode: string,
+    {
+      entries,
+      selectedEntry,
+      completionTargets,
+    }: ReturnType<typeof useCodexStore.getState>,
+  ) => {
+    const hiddenEntry = (row: CodexEntry) =>
+      row.id === entry.id &&
+      row.projectId === entry.projectId &&
+      isCodexContextModeHiddenFromAi(row.contextMode);
+    return (
+      isCodexContextModeHiddenFromAi(draftMode) ||
+      (selectedEntry !== null && hiddenEntry(selectedEntry)) ||
+      entries.some(hiddenEntry) ||
+      completionTargets.some(
+        (row) =>
+          row.id === entry.id &&
+          isCodexContextModeHiddenFromAi(row.contextMode ?? ""),
+      )
+    );
+  };
+  const hideGenerateSummary = useCodexStore((s) =>
+    summaryHidden(entry.contextMode, s),
+  );
 
   // プレビューフェーズ管理（codexStore にリフトアップ済み — wide mode の中央 EditorPane と共有）
   const previewPhaseId = useCodexStore(
@@ -1121,7 +1150,8 @@ export function DetailsTab({
             </p>
           )}
         {/* M4: AI auto-generate button */}
-        {summary === "" &&
+        {!hideGenerateSummary &&
+          summary === "" &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (
@@ -1134,6 +1164,13 @@ export function DetailsTab({
                 // (same generateSynopsisFromContent primitive as scene synopsis).
                 if (blockIfPolicyOff("bodyWrite")) return;
                 if (blockIfUnlicensed()) return;
+                if (
+                  summaryHidden(
+                    draftContextModeRef.current,
+                    useCodexStore.getState(),
+                  )
+                )
+                  return;
                 setIsGenerating(true);
                 try {
                   const plainText = extractPlainText(entry.content ?? "{}");

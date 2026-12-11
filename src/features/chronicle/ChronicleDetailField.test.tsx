@@ -91,6 +91,18 @@ function eventRow(): EventRow {
   };
 }
 
+function showConflict(event: EventRow) {
+  act(() => {
+    useExternalWriteStore.getState().pushConflict({
+      documentKey: { kind: "chronicle-event", id: event.id },
+      sceneId: event.id,
+      domain: "event",
+      opType: "event.update",
+      entityId: event.id,
+    });
+  });
+}
+
 describe("ChronicleDetailField (label association)", () => {
   beforeEach(() => {
     autoSaveHarness.save = null;
@@ -172,15 +184,7 @@ describe("ChronicleDetailField (label association)", () => {
         onResolveExternalVersion={onResolveExternalVersion}
       />,
     );
-    act(() => {
-      useExternalWriteStore.getState().pushConflict({
-        documentKey: { kind: "chronicle-event", id: event.id },
-        sceneId: event.id,
-        domain: "event",
-        opType: "event.update",
-        entityId: event.id,
-      });
-    });
+    showConflict(event);
 
     fireEvent.click(
       getByRole("button", {
@@ -195,4 +199,49 @@ describe("ChronicleDetailField (label association)", () => {
     expect(autoSaveHarness.schedule).not.toHaveBeenCalled();
     expect(autoSaveHarness.flush).not.toHaveBeenCalled();
   });
+
+  it.each(["本文の変換取消し", "題の入力"])(
+    "保持中の%sで応答を拒否した後、本文の保存には押下前の版を渡す",
+    async (activity) => {
+      const event = { ...eventRow(), version: 3 };
+      let finishRead!: (row: EventRow) => void;
+      mockGetEvent.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishRead = resolve;
+        }),
+      );
+      let titleActivity = 0;
+      const onPatchDetail = vi.fn().mockResolvedValue({ version: 4 });
+      const { getByTestId } = render(
+        <ChronicleDetailField
+          event={event}
+          onPatchDetail={onPatchDetail}
+          readTitleActivity={() => titleActivity}
+        />,
+      );
+      const editor = getByTestId("mini-editor");
+      fireEvent.click(editor);
+      showConflict(event);
+      const keep = getByTestId("external-edit-keep");
+      fireEvent.click(keep);
+      expect(mockGetEvent).toHaveBeenCalledTimes(1);
+      expect(keep).toBeDisabled();
+      if (activity === "本文の変換取消し") {
+        fireEvent.compositionStart(editor);
+        fireEvent.compositionEnd(editor, { data: "" });
+      } else {
+        titleActivity++;
+      }
+      await act(async () => finishRead({ ...event, version: 99 }));
+      expect(getByTestId("external-edit-keep")).toBeEnabled();
+      expect(onPatchDetail).not.toHaveBeenCalled();
+
+      // 押し直すと版を読み直すので、その前に詳細欄自身の保存を観測する。
+      await act(async () => autoSaveHarness.save!());
+      expect(onPatchDetail).toHaveBeenCalledExactlyOnceWith(
+        "changed detail",
+        event.version,
+      );
+    },
+  );
 });

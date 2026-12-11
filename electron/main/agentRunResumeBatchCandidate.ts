@@ -4,7 +4,10 @@ import {
   deriveCheckpointByteCap,
 } from "../shared/agentRunLimits.js";
 import {
+  AGENT_RUN_FIXED_TEXT_KEYS,
+  FIXED_TEXT_MAX_BYTES,
   isAgentRunResumeBatch,
+  type AgentRunFixedTexts,
   type AgentRunResumeRequests,
 } from "../shared/agentRunResumeWire.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
@@ -19,7 +22,10 @@ import {
 import { parseAgentRunLedger } from "./agentRunLedgerRead.js";
 import { buildAdoptedBatchCheckpoint } from "./agentRunResumeAdopted.js";
 import type { assembleBatchResume } from "./agentRunResumeAssemble.js";
-import { toBatchFixedTexts } from "./agentRunResumeFixedTexts.js";
+import {
+  matchFixedTextLocale,
+  toBatchFixedTexts,
+} from "./agentRunResumeFixedTexts.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
 type Request = Pick<
@@ -32,6 +38,7 @@ type Checkpoint = Parameters<typeof assembleBatchResume>[1]["checkpoint"];
 function stop(
   reason:
     | "missing_fixed_texts"
+    | "invalid_fixed_texts"
     | "waiting"
     | "pending"
     | "ineligible_view"
@@ -49,6 +56,44 @@ export async function readBatchResumeCandidate(
   backend: Backend,
 ) {
   if (!request.fixedTexts) return stop("missing_fixed_texts");
+  const texts = matchFixedTextLocale(request.fixedTexts);
+  if (!texts) return stop("invalid_fixed_texts");
+  return readCandidate(reader, request, view, backend, texts);
+}
+
+// 照会専用。上限長で batch と採用 checkpoint の両方を測り、その中身は返さない。
+const estimateText = "x".repeat(FIXED_TEXT_MAX_BYTES);
+const estimateTexts = Object.fromEntries(
+  AGENT_RUN_FIXED_TEXT_KEYS.map((key) => [key, estimateText]),
+) as AgentRunFixedTexts;
+
+export async function readBatchResumeStatus(
+  reader: Reader,
+  scope: Omit<Request, "fixedTexts" | "runId">,
+  view: RunView,
+  backend: Backend,
+): Promise<boolean | "injection_awaiting"> {
+  const result = await readBatchResumeBeforeClaim(view, () =>
+    readCandidate(
+      reader,
+      { ...scope, runId: view.runId },
+      view,
+      backend,
+      estimateTexts,
+    ),
+  );
+  if (result.kind === "stop" && result.reason === "injection_awaiting")
+    return result.reason;
+  return result.kind === "candidate";
+}
+
+async function readCandidate(
+  reader: Reader,
+  request: Omit<Request, "fixedTexts">,
+  view: RunView,
+  backend: Backend,
+  texts: AgentRunFixedTexts,
+) {
   // 状態は view の run、承認の状態は要求の run から読むので、食い違いは読まずに拒む。
   if (view.runId !== request.runId) return unavailable();
   if (
@@ -132,7 +177,7 @@ export async function readBatchResumeCandidate(
       projectId: request.projectId,
       checkpoint: verifiedCheckpoint,
       ledger,
-      fixedTexts: toBatchFixedTexts(request.fixedTexts),
+      fixedTexts: toBatchFixedTexts(texts),
       maxBytes:
         deriveCheckpointByteCap(w0.limits.tokenBudget) +
         AGENT_RUN_LEDGER_MAX_BYTES,
