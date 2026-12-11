@@ -447,7 +447,12 @@ registerQuiescenceProvider({
   discard: discardAllAutoSaves,
 });
 
-const MAX_DRAIN_RUNS = 20;
+export const MAX_DRAIN_RUNS = 20;
+
+type PausedSave = (
+  run: (notDiscarded: () => boolean) => Promise<void>,
+  hasDraft: () => boolean,
+) => Promise<void>;
 let nextAutoSaveSchedulerId = 0;
 
 function normalizeDelay(delayMs: number): number {
@@ -457,7 +462,7 @@ function normalizeDelay(delayMs: number): number {
 export function createAutoSave(
   saveFn: (options?: AutoSaveSaveOptions) => Promise<void>,
   initialDelayMs: number,
-): AutoSave {
+): AutoSave & { runPaused: PausedSave } {
   const schedulerKey = `autosave:${nextAutoSaveSchedulerId++}`;
   let timerArmed = false;
   let delayMs = normalizeDelay(initialDelayMs);
@@ -802,7 +807,42 @@ export function createAutoSave(
     return pending || lastFailed ? "unsaved" : "clean";
   }
 
+  // 明示した選択だけを通常 drain の列に載せる。flush と退避元も実際の決着を待つ。
+  const runPaused: PausedSave = (run, hasDraft) => {
+    if (
+      !paused ||
+      quarantineError !== null ||
+      !canScheduleQuiescenceMutation()
+    ) {
+      return Promise.reject(
+        new AlreadyNotifiedSaveError("Cannot admit conflict resolution"),
+      );
+    }
+    const previous = inFlight;
+    const epoch = cancelEpoch;
+    const task = Promise.resolve(previous)
+      .catch(() => {})
+      .then(() => {
+        if (quarantineError !== null) throw quarantineError;
+        return run(() => epoch === cancelEpoch);
+      })
+      .finally(() => {
+        // 失効後でも、送信済みの成功で残稿が尽きた退避元は flush を塞がない。
+        if (epoch === cancelEpoch && !hasDraft()) {
+          pending = false;
+          lastFailed = false;
+        }
+        if (inFlight !== task) return;
+        inFlight = null;
+        if (pending && !timerArmed) armTimer();
+        notifyAutoSaveUnsavedState();
+      });
+    inFlight = task;
+    notifyAutoSaveUnsavedState();
+    return task;
+  };
   const instance = {
+    runPaused,
     schedule,
     cancel,
     pause,
@@ -826,8 +866,8 @@ export function useAutoSave(
   saveFn: (options?: AutoSaveSaveOptions) => Promise<void>,
   delayMs = 2000,
   lifecycle?: AutoSaveLifecycle,
-): AutoSave {
-  const autoSaveRef = useRef<AutoSave | null>(null);
+): AutoSave & { runPaused: PausedSave } {
+  const autoSaveRef = useRef<ReturnType<typeof createAutoSave> | null>(null);
   const latestSaveFnRef = useRef(saveFn);
   const lifecycleRef = useRef(lifecycle);
   latestSaveFnRef.current = saveFn;
@@ -917,5 +957,14 @@ export function useAutoSave(
     };
   }, []);
 
-  return { schedule, cancel, pause, resume, flush, setDelay, status };
+  return {
+    schedule,
+    cancel,
+    pause,
+    resume,
+    flush,
+    setDelay,
+    status,
+    runPaused: autoSaveRef.current.runPaused,
+  };
 }

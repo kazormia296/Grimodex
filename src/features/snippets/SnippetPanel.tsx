@@ -25,11 +25,9 @@ import { matchesMod } from "@/lib/platform";
 import { compareInstantValues } from "@/lib/time";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import type { Snippet } from "./api";
-import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage";
-import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import { GridCardSkeletonList } from "@/components/ui/skeleton-patterns";
 
-export function SnippetPanel() {
+export function SnippetPanel({ isActive = true }: { isActive?: boolean }) {
   const { t } = useTranslation();
 
   const SOURCE_FILTER_OPTIONS: { value: SnippetSourceFilter; label: string }[] =
@@ -363,19 +361,6 @@ export function SnippetPanel() {
     [],
   );
 
-  const handleSave = useCallback(
-    (
-      id: string,
-      data: Partial<{ title: string; content: string }>,
-      options: {
-        baseVersion: number;
-        timelapseDocument?: TimelapseDocumentRef;
-        preexistingDraft?: QuiescenceProviderFlushOptions["preexistingDraft"];
-      },
-    ) => update(id, data, options),
-    [update],
-  );
-
   const initiateDelete = useCallback((id: string) => {
     setDeleteConfirmId(id);
   }, []);
@@ -664,9 +649,13 @@ export function SnippetPanel() {
           <div data-testid="snippet-detail-panel" className="h-full">
             {selectedSnippet ? (
               <SnippetDetailContent
-                key={selectedSnippet.id}
+                key={JSON.stringify([
+                  selectedSnippet.projectId,
+                  selectedSnippet.id,
+                ])}
                 snippet={selectedSnippet}
-                onSave={handleSave}
+                isActive={isActive}
+                onSave={update}
                 onDelete={initiateDelete}
               />
             ) : (

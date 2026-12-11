@@ -17,6 +17,7 @@ import { getTableColumns } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { EditorPane } from "./EditorPane";
+import { discardRegisteredDocumentDrafts } from "./editorSaveRegistry";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
 import { createEditorInstanceId, detailDraftKey } from "./document/documentKey";
 import { announcePersistedBinding } from "./editorSaveRegistry";
@@ -61,6 +62,7 @@ const h = Object.assign(paneMockState, {
   saveGate: null as Promise<void> | null,
   readGate: null as Promise<void> | null,
   onReadGate: null as (() => void) | null,
+  beforeSnippetRead: null as (() => Promise<void>) | null,
   attempts: 0,
   bases: [] as number[],
 });
@@ -87,6 +89,8 @@ function installBridge() {
       if (cmd === "db_execute") {
         const sql = args?.sql ?? "";
         const row = h.row;
+        if (/from "snippets"/.test(sql) && h.beforeSnippetRead)
+          await h.beforeSnippetRead();
         if (/from "snippets"/.test(sql) && h.readGate) {
           h.onReadGate?.();
           await h.readGate;
@@ -181,6 +185,7 @@ function seed() {
   h.saveGate = null;
   h.readGate = null;
   h.onReadGate = null;
+  h.beforeSnippetRead = null;
   h.attempts = 0;
   h.bases.length = 0;
   useSnippetStore.setState({
@@ -480,6 +485,8 @@ describe("断片を詳細欄と中央タブで同時に開く", { timeout: 35_00
         () => expect(useExternalWriteStore.getState().conflicts).toEqual([]),
         { timeout: 8_000 },
       );
+      // 解決後の別の flush でなく、この押下の完了で中央本文が保存されている。
+      expect(savedText()).toBe("start.[C]");
       await saveCentral(SNIPPET_ID);
       await waitFor(() => expect(savedText()).toBe("start.[C]"), {
         timeout: 8_000,
@@ -492,6 +499,70 @@ describe("断片を詳細欄と中央タブで同時に開く", { timeout: 35_00
     view.container.querySelector(
       '[data-testid="snippet-detail-title"]',
     ) as HTMLInputElement;
+
+  it.each(["成功", "中央の読取で交替", "中央 writer の読取で離脱"])(
+    "題→選出済み中央の本文：%s",
+    async (scenario) => {
+      const detail = await openDetail();
+      const { pane, editor } = openCentral();
+      await waitEditor(editor, "start.");
+      await type(editor()!, "[C]");
+      fireEvent.change(titleInput(detail), { target: { value: "題" } });
+      const key = { kind: "snippet", id: SNIPPET_ID } as const;
+      const a = {
+        documentKey: key,
+        sceneId: key.id,
+        entityId: key.id,
+        domain: "snippet",
+        opType: "update",
+      };
+      const b = { ...a };
+      const store = useExternalWriteStore.getState();
+      h.row = { ...h.row!, content: html("外"), version: 8 };
+      act(() => store.pushConflict(a));
+      let reads = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const at = scenario === "中央 writer の読取で離脱" ? 5 : 4;
+      h.beforeSnippetRead = async () => {
+        if (++reads === at) await gate;
+      };
+      await act(async () =>
+        fireEvent.click(
+          detail.container.querySelector('[data-testid="external-edit-keep"]')!,
+        ),
+      );
+      await waitFor(() => expect(reads).toBe(at));
+      expect(h.bases).toEqual([8]);
+      expect(h.row).toMatchObject({
+        title: "題",
+        content: html("外"),
+        version: 9,
+      });
+      expect(useExternalWriteStore.getState().conflicts[0]).toBe(a);
+      await act(async () => {
+        if (scenario === "中央の読取で交替") {
+          store.shiftConflict(key);
+          store.pushConflict(b);
+        }
+        if (scenario === "中央 writer の読取で離脱") detail.unmount();
+        release();
+      });
+      expect(h.bases).toEqual(scenario === "成功" ? [8, 9] : [8]);
+      expect(savedText()).toBe(scenario === "成功" ? "start.[C]" : "外");
+      expect(useExternalWriteStore.getState().conflicts[0]).toBe(
+        scenario === "成功"
+          ? undefined
+          : scenario === "中央の読取で交替"
+            ? b
+            : a,
+      );
+      act(() => discardRegisteredDocumentDrafts(key));
+      pane.unmount();
+    },
+  );
 
   it("題だけの失敗した下書きは、中央を塞がない", async () => {
     const detail = await openDetail();

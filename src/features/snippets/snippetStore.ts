@@ -1,3 +1,7 @@
+import {
+  getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { writtenVersionOf } from "@/features/codex/writtenVersion";
 import { announceOwnWrite } from "@/features/codex/announceOwnWrite";
 import { create } from "zustand";
@@ -122,6 +126,7 @@ interface SnippetState {
     >,
     options?: {
       baseVersion?: number;
+      allowDispatch?: () => boolean;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: QuiescenceProviderFlushOptions["preexistingDraft"];
       /** editor の autosave が開いた capture hold。api が引き取る（EAR-12）。 */
@@ -343,67 +348,85 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
 
   update: async (id, data, options) => {
     const before = get().entries.find((e) => e.id === id);
-    let updated: snippetApi.SnippetWriteResult | undefined;
+    const projectId = getCurrentProjectId();
+    const workspace = getCurrentWorkspaceIdentity();
+    const sameScope = () =>
+      projectId === getCurrentProjectId() &&
+      (workspace
+        ? isCurrentWorkspaceIdentity(workspace)
+        : !getCurrentWorkspaceIdentity());
+    let version: number;
+    let journalId: CanonicalWriteReceipt["undoJournalId"];
 
     try {
       // OCC: 読み込み時点の version を baseVersion として渡す。別窓 / 別プロセスが
       // 先に書いていれば衝突として弾かれ、本文を黙って上書きしない。
       // 成功時は .returning() の行 (version = base + 1) で entries を置き換える
       // ので、in-memory の version が DB に追従し、連続保存でも自己衝突しない。
-      const saved = await snippetApi.updateSnippet(
-        getCurrentProjectId(),
-        id,
-        data,
-        {
-          baseVersion: options?.baseVersion ?? before?.version ?? 0,
-          ...(options?.timelapseDocument
-            ? { timelapseDocument: options.timelapseDocument }
-            : {}),
-          ...(options?.preexistingDraft ? { preexistingDraft: true } : {}),
-          ...(options?.ownSaveCapture
-            ? { ownSaveCapture: options.ownSaveCapture }
-            : {}),
-        },
-      );
+      const saved = await snippetApi.updateSnippet(projectId, id, data, {
+        baseVersion: options?.baseVersion ?? before?.version ?? 0,
+        ...(options?.allowDispatch && { allowDispatch: options.allowDispatch }),
+        ...(options?.timelapseDocument
+          ? { timelapseDocument: options.timelapseDocument }
+          : {}),
+        ...(options?.preexistingDraft ? { preexistingDraft: true } : {}),
+        ...(options?.ownSaveCapture
+          ? { ownSaveCapture: options.ownSaveCapture }
+          : {}),
+      });
       // 行なし (スコープ miss / 削除済み) = 保存されていない。
       // false の全経路はここで必ず通知する契約 (衝突=conflict handler /
       // 失敗・行なし=toast)。EditorPane は false を「通知済み」marker
       // (AlreadyNotifiedSaveError) で throw し autoSave.failed を重ねない
       // ため、無通知の false 経路を作ると保存失敗が完全無音になる。
       if (!saved) {
+        if (!sameScope() || options?.allowDispatch?.() === false)
+          return SAVE_NOT_PERSISTED;
         toast.error(i18next.t("snippets.store.updateMissing"));
         debugLog.warn("SnippetStore", `update target missing: ${id}`);
         return SAVE_NOT_PERSISTED;
       }
-      updated = saved;
+      version = writtenVersionOf(saved);
+      journalId = saved.__writeReceipt.undoJournalId;
+      if (!sameScope()) return persistedVersion(version);
       set((state) => ({
         entries: state.entries.map((e) => (e.id === id ? saved : e)),
         // 詳細欄を出し直した時に、古い版の行で始まらないようにする。
         selectedSnippet:
-          state.selectedSnippet?.id === id ? saved : state.selectedSnippet,
+          state.selectedSnippet?.id === id &&
+          options?.allowDispatch?.() !== false
+            ? saved
+            : state.selectedSnippet,
       }));
     } catch (e) {
-      if (e instanceof SnippetVersionConflictError) {
-        // 非破壊: store も timelapse も触らず、呼び出し側に再読み込みを促す。
-        snippetEditConflictHandler(id);
+      if (
+        options?.allowDispatch &&
+        e instanceof snippetApi.SnippetProjectionFailed
+      ) {
+        version = e.committed.version;
+        journalId = e.committed.undoJournalId;
+        debugLog.warn(
+          "SnippetStore",
+          "committed update not projected",
+          errorDetail(e),
+        );
+      } else {
+        if (!sameScope() || options?.allowDispatch?.() === false)
+          return notPersistedBecause(e);
+        if (e instanceof SnippetVersionConflictError)
+          snippetEditConflictHandler(id);
+        else if (!notifyIfWorkspaceQuarantined(e))
+          toast.error(i18next.t("snippets.store.updateFailed"));
+        debugLog.error("SnippetStore", "update", errorDetail(e));
         return notPersistedBecause(e);
       }
-      if (!notifyIfWorkspaceQuarantined(e)) {
-        toast.error(i18next.t("snippets.store.updateFailed"));
-      }
-      debugLog.error("SnippetStore", "update", errorDetail(e));
-      return notPersistedBecause(e);
     }
 
     // ここから先は保存成功 (undo 履歴の登録可否は成否と無関係)
-    if (!before) return persistedVersion(writtenVersionOf(updated));
-    if (useGlobalHistoryStore.getState().isReplaying) {
-      return persistedVersion(writtenVersionOf(updated));
-    }
+    if (!before || !sameScope() || useGlobalHistoryStore.getState().isReplaying)
+      return persistedVersion(version);
 
-    const journalId = updated.__writeReceipt.undoJournalId;
     if (journalId) {
-      const projectId = updated.projectId;
       const heldVersion = () => get().entries.find((e) => e.id === id)?.version;
       const syncReplayed = async (from?: number): Promise<void> => {
         const replayed = await snippetApi.getSnippet(projectId, id);
@@ -436,7 +459,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
         },
       });
     }
-    return persistedVersion(writtenVersionOf(updated));
+    return persistedVersion(version);
   },
 
   remove: async (id) => {

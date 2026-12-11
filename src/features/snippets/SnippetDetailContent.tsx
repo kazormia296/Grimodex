@@ -6,7 +6,8 @@ import {
   useCallback,
   useMemo,
 } from "react";
-import { useAutoSave } from "@/hooks/useAutoSave";
+import { useSnippetConflictChoice } from "./useSnippetConflictChoice";
+import { MAX_DRAIN_RUNS, useAutoSave } from "@/hooks/useAutoSave";
 import { useCompositionActivity } from "@/hooks/useCompositionActivity";
 import { useTranslation } from "react-i18next";
 import {
@@ -91,6 +92,7 @@ import { getSnippet } from "./api";
 import {
   createSnippetDraftBase,
   useSnippetFieldDraft,
+  type SnippetField,
 } from "./snippetDraftRestore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import {
@@ -112,15 +114,17 @@ import {
   subscribeCenterBodyClaims,
 } from "@/features/editor/centerBodyClaims";
 import { watchOpenedTabs } from "@/features/editor/centerOpenSaveFailure";
-import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
+import { selectSnippetKeepOwner } from "@/features/editor/standaloneKeepMine";
 
 interface SnippetDetailContentProps {
   snippet: Snippet;
+  isActive?: boolean;
   onSave: (
     id: string,
     data: Partial<{ title: string; content: string }>,
     options: {
       baseVersion: number;
+      allowDispatch?: () => boolean;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
       /** autosave が content の捕捉と同じ区間で開いた hold（EAR-12）。 */
@@ -153,6 +157,7 @@ function isDetailCompositionTarget(target: Element) {
 
 export function SnippetDetailContent({
   snippet,
+  isActive = true,
   onSave,
   onDelete,
 }: SnippetDetailContentProps) {
@@ -184,6 +189,7 @@ export function SnippetDetailContent({
   /** 保存された本文を詳細欄が持っているか。editor を作った後に設定する。 */
   const holdsBodyRef = useRef<(content: string) => boolean>(() => false);
   const editGenerationRef = useRef(0);
+  const fieldGeneration = useRef({ title: 0, content: 0 });
   const editorInstanceIdRef = useRef(createEditorInstanceId("snippet-mini"));
   const scheduleAutoSaveRef = useRef<() => void>(() => {});
   /** 読み直しの適用で取り消す自動保存。hook は下で作るので ref 経由。 */
@@ -210,17 +216,18 @@ export function SnippetDetailContent({
   const externalReloadNonce = useExternalWriteStore(
     (state) => state.reloadNonce[documentStateKey] ?? 0,
   );
-  const hasSharedConflict = useExternalWriteStore((state) =>
-    state.conflicts.some(
-      (conflict) =>
-        externalDocumentStateKey(conflict.documentKey ?? conflict.sceneId) ===
-        documentStateKey,
-    ),
-  );
   const draft = useDetailDraftConflict(documentKey);
-  const hasExternalConflict = hasSharedConflict || draft.conflicted;
+  const choice = useSnippetConflictChoice(
+    snippet.projectId,
+    snippet.id,
+    documentStateKey,
+    externalDocumentStateKey(draft.draftKey!),
+    isActive,
+    detailRef,
+  );
+  const hasExternalConflict = !!(choice.shared || choice.draft);
   const draftConflictKey =
-    draft.conflicted && !hasSharedConflict ? draft.draftKey : null;
+    choice.draft && !choice.shared ? draft.draftKey : null;
   const seenExternalReloadRef = useRef({
     stateKey: documentStateKey,
     nonce: externalReloadNonce,
@@ -242,6 +249,7 @@ export function SnippetDetailContent({
       if (lane === "title") titleDirtyRef.current = true;
       else contentDirtyRef.current = true;
       editGenerationRef.current += 1;
+      fieldGeneration.current[lane]++;
       useEditorSessionStore
         .getState()
         .setDocumentDirty(documentKey, true, editorInstanceIdRef.current);
@@ -410,6 +418,31 @@ export function SnippetDetailContent({
     return editor.state.doc.eq(editor.schema.nodeFromJSON(saved.content));
   };
 
+  const applyReload = useCallback(
+    (latest: Snippet) => {
+      if (!editor || editor.isDestroyed) return;
+      draftBase.load(latest);
+      loadedVersionRef.current = latest.version;
+      savedTitleRef.current = latest.title;
+      titleRef.current = latest.title;
+      titleDirtyRef.current = false;
+      contentDirtyRef.current = false;
+      setTitle(latest.title);
+      reloadedContentRef.current = latest.content;
+      isApplyingExternalUpdate.current = true;
+      try {
+        applyDetailContent(editor, readDetailContent(latest.content));
+        resetEditorHistory(editor.view);
+      } finally {
+        isApplyingExternalUpdate.current = false;
+      }
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+    },
+    [applyDetailContent, documentKey, draftBase, editor],
+  );
+
   useEffect(() => {
     const seen = seenExternalReloadRef.current;
     seenExternalReloadRef.current = {
@@ -467,24 +500,7 @@ export function SnippetDetailContent({
         // 下書きは保存先を読めてから捨てる。先に捨てると、読みに失敗した時に保存も
         // 退避もされなくなる（帯が出ている間は、自動保存は止まっている）。
         cancelAutoSaveRef.current();
-        draftBase.load(latest);
-        loadedVersionRef.current = latest.version;
-        savedTitleRef.current = latest.title;
-        titleRef.current = latest.title;
-        titleDirtyRef.current = false;
-        contentDirtyRef.current = false;
-        setTitle(latest.title);
-        reloadedContentRef.current = latest.content;
-        isApplyingExternalUpdate.current = true;
-        try {
-          applyDetailContent(editor, readDetailContent(latest.content));
-          resetEditorHistory(editor.view);
-        } finally {
-          isApplyingExternalUpdate.current = false;
-        }
-        useEditorSessionStore
-          .getState()
-          .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+        applyReload(latest);
         const { shiftConflict } = useExternalWriteStore.getState();
         if (shared) shiftConflict(documentKey);
         shiftConflict(draft.draftKey!);
@@ -526,7 +542,7 @@ export function SnippetDetailContent({
     draftBase,
     editor,
     externalReloadNonce,
-    applyDetailContent,
+    applyReload,
     readComposition,
     snippet.id,
     t,
@@ -641,9 +657,11 @@ export function SnippetDetailContent({
   // edits are persisted when SnippetPanel swaps to a different entry within
   // the 2-second debounce window (the panel keys this component by
   // snippet.id, so id-change → unmount → flush).
-  const autoSave = useAutoSave(
-    // prettier-ignore
-    useCallback(async (context?: QuiescenceProviderFlushOptions) => {
+  // 通常の予約には keep を渡さない。共有するのは各回の writer と成功後の処理だけ。
+  // prettier-ignore
+  const saveFields = useCallback(async (context?: QuiescenceProviderFlushOptions, keep?: {
+    version: number; allow: () => boolean; fields: Set<SnippetField>; unwritten: Set<SnippetField>; latest: Snippet;
+  }) => {
       const snippetId = snippet.id;
       const workspaceAtStart = getCurrentWorkspaceIdentity();
       const replayingAtStart = useGlobalHistoryStore.getState().isReplaying;
@@ -652,7 +670,7 @@ export function SnippetDetailContent({
       // 下の本文の捕捉と hold の間には待ちを挟めないので、先に比べる。
       // 照合を待つ間に打ち始めた欄も、照合してから書く。
       let checked = "";
-      while (draftBase.restored.size > 0) {
+      while (!keep && draftBase.restored.size > 0) {
         const current = {
           ...(titleDirtyRef.current && { title: titleRef.current.trim() }),
           ...(contentDirtyRef.current && {
@@ -669,14 +687,27 @@ export function SnippetDetailContent({
         ? editor.getHTML()
         : latestContentRef.current;
       const saveGeneration = editGenerationRef.current;
+      const generations = { ...fieldGeneration.current };
+      const titleSnapshot = titleRef.current.trim() || snippet.title;
+      if (keep) {
+        if (!keep.allow()) return;
+        if (titleSnapshot === draftBase.saved.title) titleDirtyRef.current = false;
+        if (content === draftBase.saved.content) contentDirtyRef.current = false;
+      }
       const saveTitle = titleDirtyRef.current;
       // 読めない本文の間は、editor の中身で原文を上書きしない。
       // 中央が読んだ後は本文を書かない（中央が読む前の保存は通す）。
       const saveContent =
         contentDirtyRef.current &&
         !unreadableRef.current &&
-        !isCenterBodyTakenOver("snippet", snippetId);
-      const titleSnapshot = titleRef.current.trim() || snippet.title;
+        !(keep ? isBodyBlockedNow() : isCenterBodyTakenOver("snippet", snippetId));
+      if (keep) {
+        for (const [field, dirty] of [["title", saveTitle], ["content", saveContent]] as const) {
+          if (dirty && !keep.fields.has(field) && keep.latest[field] !== draftBase.saved[field]) {
+            throw new AlreadyNotifiedSaveError("New field has another base");
+          }
+        }
+      }
       const data: Partial<{ title: string; content: string }> = {};
       if (saveTitle) data.title = titleSnapshot;
       if (saveContent) data.content = content;
@@ -695,10 +726,12 @@ export function SnippetDetailContent({
           })
         : undefined;
       let outcome: Awaited<ReturnType<typeof onSave>>;
-      const baseVersion = loadedVersionRef.current;
+      const baseVersion = keep?.version ?? loadedVersionRef.current;
+      const allowDispatch = keep && (() => keep.allow() && (!saveContent || !isBodyBlockedNow()));
       try {
         outcome = await onSave(snippetId, data, {
           baseVersion,
+          ...(allowDispatch && { allowDispatch }),
           ...(loadedTimelapseAuthorityRef.current?.document
             ? {
                 timelapseDocument:
@@ -719,7 +752,7 @@ export function SnippetDetailContent({
         );
         const conflict = centralSaveConflict({ ...documentKey, loadedVersion: baseVersion }, error);
         if (
-          conflict &&
+          conflict && keep?.allow() !== false &&
           workspaceAtStart &&
           isCurrentWorkspaceIdentity(workspaceAtStart) &&
           openDocumentRef.current === documentKey &&
@@ -734,18 +767,28 @@ export function SnippetDetailContent({
         }
         throw error;
       }
+      if (keep) {
+        keep.version = outcome.version;
+        if (openDocumentRef.current && (openDocumentRef.current !== documentKey ||
+          !workspaceAtStart || !isCurrentWorkspaceIdentity(workspaceAtStart) || getCurrentProjectId() !== snippet.projectId)) return;
+        // 書かなかった欄の古い表示に、新しい版だけを渡さない。
+        for (const field of ["title", "content"] as const) {
+          if (data[field] === undefined) draftBase.restored.add(field);
+          else { keep.fields.add(field); keep.unwritten.delete(field); }
+        }
+      }
       loadedVersionRef.current = outcome.version;
       draftBase.load(data);
-      announcePersistedBinding(documentKey, editorInstanceIdRef.current, {
+      if (keep?.allow() !== false) announcePersistedBinding(documentKey, editorInstanceIdRef.current, {
         kind: "snippet",
         id: snippetId,
         loadedVersion: outcome.version,
       }, undefined, undefined, saveContent ? undefined : baseVersion, baseVersion);
       if (saveTitle) savedTitleRef.current = titleSnapshot;
-      if (saveTitle && titleRef.current.trim() === titleSnapshot) {
+      if (saveTitle && (!keep || generations.title === fieldGeneration.current.title) && titleRef.current.trim() === titleSnapshot) {
         titleDirtyRef.current = false;
       }
-      if (saveContent && content === (editor && !editor.isDestroyed ? editor.getHTML() : latestContentRef.current)) {
+      if (saveContent && (!keep || generations.content === fieldGeneration.current.content) && content === (editor && !editor.isDestroyed ? editor.getHTML() : latestContentRef.current)) {
         contentDirtyRef.current = false;
       }
       if (
@@ -757,7 +800,7 @@ export function SnippetDetailContent({
           .getState()
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
       }
-      if (saveContent)
+      if (saveContent && (!keep || (workspaceAtStart && isCurrentWorkspaceIdentity(workspaceAtStart) && getCurrentProjectId() === snippet.projectId)))
         try {
           const intervalMs =
             useSettingsStore.getState().getNumber("revision.autoInterval", 5) *
@@ -799,7 +842,10 @@ export function SnippetDetailContent({
       onSave,
       shouldAutoRevision,
       recordAutoRevision,
-    ]),
+      isBodyBlockedNow,
+    ]);
+  const autoSave = useAutoSave(
+    saveFields,
     2000,
     // 題だけの下書きは、中央を止めない（流す時に評価される）。
     {
@@ -956,55 +1002,91 @@ export function SnippetDetailContent({
     },
   });
 
-  const handleKeepMine = useCallback(async () => {
-    const latest = await getSnippet(getCurrentProjectId(), snippet.id);
-    if (!latest) {
-      throw new Error(`Snippet '${snippet.id}' no longer exists`);
-    }
-    loadedVersionRef.current = latest.version;
-    savedTitleRef.current = latest.title;
-    // 打った欄のうち、書く値が土台と違うものだけを手元で変えた欄とする。
-    const titleChanged =
+  const handleKeepMine = async () => {
+    if (!choice.allow() || isReloading || draftBase.reloading) return;
+    const center = selectSnippetKeepOwner(documentKey);
+    const blocked = isBodyBlockedNow();
+    const generation = editGenerationRef.current;
+    const composition = readComposition().generation;
+    const reload =
+      draftConflictKey && !titleDirtyRef.current && !contentDirtyRef.current;
+    const fields = new Set<SnippetField>();
+    if (
       titleDirtyRef.current &&
-      (titleRef.current.trim() || snippet.title) !== draftBase.saved.title;
-    const content =
-      editor && !editor.isDestroyed
-        ? editor.getHTML()
-        : latestContentRef.current;
-    const contentChanged =
-      contentDirtyRef.current && content !== draftBase.saved.content;
-    for (const [field, changed] of [
-      ["title", titleChanged],
-      ["content", contentChanged],
-    ] as const) {
-      if (field === "content" && bodyBlockedRef.current) continue;
-      if (changed) draftBase.restored.delete(field);
-      else draftBase.restored.add(field);
-    }
-    titleDirtyRef.current = titleChanged;
-    if (!bodyBlockedRef.current) contentDirtyRef.current = contentChanged;
-    if (!titleDirtyRef.current && !contentDirtyRef.current) {
-      useEditorSessionStore
-        .getState()
-        .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
-    }
-    resumeAutoSave();
-    if (titleChanged || (!bodyBlockedRef.current && contentChanged)) {
-      scheduleAutoSave();
-      await flushAutoSave();
-    }
-    // 本文は中央が持つ。題を書き切った後に、中央に版を取り直させて保存させる。
-    if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
-  }, [
-    documentKey,
-    draftBase,
-    editor,
-    flushAutoSave,
-    resumeAutoSave,
-    scheduleAutoSave,
-    snippet.title,
-    snippet.id,
-  ]);
+      (titleRef.current.trim() || snippet.title) !== draftBase.saved.title
+    )
+      fields.add("title");
+    if (contentDirtyRef.current && !blocked && !unreadableRef.current)
+      fields.add("content");
+    await autoSave.runPaused(
+      async (notDiscarded) => {
+        const allow = () =>
+          choice.allow() &&
+          notDiscarded() &&
+          center.current() &&
+          blocked === isBodyBlockedNow();
+        if (!allow()) return;
+        const latest = await getSnippet(snippet.projectId, snippet.id);
+        if (!allow()) return;
+        if (!latest)
+          throw new Error(`Snippet '${snippet.id}' no longer exists`);
+        if (reload) {
+          if (
+            editGenerationRef.current !== generation ||
+            readComposition().generation !== composition ||
+            readComposition().isComposing ||
+            !editor ||
+            editor.isDestroyed
+          )
+            return;
+          applyReload(latest);
+        } else {
+          const pass = {
+            allow,
+            version: latest.version,
+            latest,
+            fields,
+            unwritten: new Set<SnippetField>(["title", "content"]),
+          };
+          for (let i = 0; ; i++) {
+            if (i === MAX_DRAIN_RUNS)
+              throw new Error("AutoSave queue did not reach quiescence");
+            await saveFields(undefined, pass);
+            if (!allow()) return;
+            if (
+              titleDirtyRef.current ||
+              (!blocked && !unreadableRef.current && contentDirtyRef.current)
+            )
+              continue;
+            // 題の決着後、本文を所有する中央だけが読む／書く。
+            if (blocked) {
+              if (!center.save && isCenterBodyClaimed("snippet", snippet.id))
+                return;
+              await center.save?.(pass);
+              if (!allow()) return;
+            }
+            if (!titleDirtyRef.current) break;
+          }
+          loadedVersionRef.current = pass.version;
+          for (const field of pass.unwritten) draftBase.restored.add(field);
+        }
+        if (!titleDirtyRef.current && !contentDirtyRef.current) {
+          useEditorSessionStore
+            .getState()
+            .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+        }
+        const store = useExternalWriteStore.getState();
+        if (choice.draft && store.conflicts.includes(choice.draft))
+          store.shiftConflict(draft.draftKey!);
+        if (
+          choice.shared &&
+          useExternalWriteStore.getState().conflicts.includes(choice.shared)
+        )
+          store.shiftConflict(documentKey);
+      },
+      () => titleDirtyRef.current || contentDirtyRef.current,
+    );
+  };
 
   /** 履歴とコピーに渡す本文。読めない間は editor の中身ではなく原文。 */
   function currentContent(read: (live: NonNullable<typeof editor>) => string) {
@@ -1069,20 +1151,12 @@ export function SnippetDetailContent({
       className="flex h-full flex-col"
     >
       <ExternalEditConflictBanner
+        key={choice.id}
+        choice={choice}
         nodeId={snippet.id}
         documentKey={draftConflictKey ?? documentKey}
         editorInstanceId={editorInstanceIdRef.current}
-        // 共有の帯で保持を選んだ時も、下書きの衝突を残さない。
-        onKeepMine={async () => {
-          const hasDraft = titleDirtyRef.current || contentDirtyRef.current;
-          if (draftConflictKey && !hasDraft) {
-            const { bumpReloadNonce } = useExternalWriteStore.getState();
-            setIsReloading(true);
-            return bumpReloadNonce(draftConflictKey);
-          }
-          await handleKeepMine();
-          draft.drop();
-        }}
+        onKeepMine={handleKeepMine}
       />
       {/* ===== Header (Codex-aligned) ===== */}
       <div className="shrink-0 px-7 pt-3">
@@ -1161,6 +1235,7 @@ export function SnippetDetailContent({
               value={title}
               placeholder={t("snippets.detail.titlePlaceholder")}
               onChange={(e) => {
+                titleRef.current = e.target.value;
                 setTitle(e.target.value);
                 draftBase.edited.add("title");
                 markDirty("title");

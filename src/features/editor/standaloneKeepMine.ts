@@ -10,7 +10,13 @@ import {
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
 
+export interface SnippetKeepPass {
+  version: number;
+  allow: () => boolean;
+}
+
 interface Face {
+  saveSnippet?: (pass: SnippetKeepPass) => Promise<void>;
   /** true は中央で本文の選択が必要なことを示す。 */
   handler: (draftOnly?: true) => Promise<boolean | void>;
   wide: boolean;
@@ -25,9 +31,10 @@ export function registerStandaloneKeepMine(
   handler: Face["handler"],
   wide = false,
   unsaved: () => boolean = () => false,
+  saveSnippet?: Face["saveSnippet"],
 ): () => void {
   const encoded = encodeDocumentKey(documentKey);
-  const face = { handler, wide, unsaved };
+  const face = { handler, wide, unsaved, saveSnippet };
   faces.set(encoded, [...(faces.get(encoded) ?? []), face]);
   return () => {
     const left = (faces.get(encoded) ?? []).filter((it) => it !== face);
@@ -36,14 +43,25 @@ export function registerStandaloneKeepMine(
   };
 }
 
+function elect(all: Face[]) {
+  const dirty = all.filter((it) => it.unsaved());
+  const pool = dirty.length > 0 ? dirty : all;
+  return pool.filter((it) => it.wide).at(-1) ?? pool.at(-1);
+}
+
+/** 選出は押下時だけ。登録の解除・差替えをまたいで他面を選び直さない。 */
+export function selectSnippetKeepOwner(documentKey: DocumentKey) {
+  const key = encodeDocumentKey(documentKey);
+  const all = faces.get(key);
+  const face = elect(all ?? []);
+  return { current: () => faces.get(key) === all, save: face?.saveSnippet };
+}
+
 /** その本文を持つ中央が無ければ何もしない。 */
 export async function keepMineInStandaloneEditor(
   documentKey: DocumentKey,
   draftOnly?: boolean,
 ): Promise<boolean | void> {
-  const all = faces.get(encodeDocumentKey(documentKey)) ?? [];
-  const dirty = all.filter((it) => it.unsaved());
-  const pool = dirty.length > 0 ? dirty : all;
-  const face = pool.filter((it) => it.wide).at(-1) ?? pool.at(-1);
+  const face = elect(faces.get(encodeDocumentKey(documentKey)) ?? []);
   return draftOnly ? face?.handler(true) : face?.handler();
 }

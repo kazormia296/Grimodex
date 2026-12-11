@@ -81,6 +81,7 @@ export interface EditorDocumentServices {
     data: { content: string },
     options: {
       baseVersion: number;
+      allowDispatch?: () => boolean;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
       /** 本文の捕捉と同じ同期区間で開いた hold。store／api が引き取る（EAR-24）。 */
@@ -176,10 +177,12 @@ export async function saveEditorDocument(
   {
     sceneBodyBaseline,
     stagedProse,
+    allowSnippetDispatch,
     ...timelapseOptions
   }: TimelapseDocumentSaveOptions & {
     sceneBodyBaseline?: SceneBodyBaseline;
     stagedProse?: StagedProseSave;
+    allowSnippetDispatch?: () => boolean;
   } = {},
 ): Promise<SaveEditorDocumentResult> {
   switch (binding.kind) {
@@ -272,6 +275,9 @@ export async function saveEditorDocument(
           { content: services.serializeSnippet(doc) },
           {
             baseVersion: binding.loadedVersion,
+            ...(allowSnippetDispatch && {
+              allowDispatch: allowSnippetDispatch,
+            }),
             ...(timelapseOptions.timelapseDocument
               ? { timelapseDocument: timelapseOptions.timelapseDocument }
               : {}),

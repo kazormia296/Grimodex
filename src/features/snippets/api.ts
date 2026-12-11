@@ -147,12 +147,22 @@ function snippetUpdateCanonicalPayload(
   return diff ? { fields, diffs: { content: diff } } : { fields };
 }
 
+export class SnippetProjectionFailed extends Error {
+  constructor(
+    readonly committed: NativeSnippetWriteResult,
+    cause?: unknown,
+  ) {
+    super("Could not read the committed snippet", { cause });
+  }
+}
+
 export async function updateSnippet(
   projectId: string,
   id: string,
   data: SnippetUpdateData,
   opts?: {
     baseVersion?: number;
+    allowDispatch?: () => boolean;
     writeContext?: CanonicalWriteContext;
     timelapseDocument?: TimelapseDocumentRef;
     preexistingDraft?: boolean;
@@ -174,11 +184,13 @@ export async function updateSnippet(
     coverage: TimelapseCoverageProof | undefined,
   ): Promise<CommittedUpdate | null> => {
     const current = await getSnippet(projectId, id);
+    const allow = opts?.allowDispatch;
+    if (allow && !allow()) throw new Error("Snippet choice expired");
     if (!current) return null;
     const baseVersion = opts?.baseVersion ?? current.version;
     let result: NativeSnippetWriteResult;
     try {
-      result = await invoke<NativeSnippetWriteResult>("snippet_update", {
+      const args = {
         payload: {
           ...writeContext,
           projectId,
@@ -195,7 +207,16 @@ export async function updateSnippet(
             ? { sceneId: nativeNullable(data.sceneId) }
             : {}),
         },
-      });
+      };
+      const receipt = allow
+        ? await invoke<NativeSnippetWriteResult | null>(
+            "snippet_update",
+            args,
+            { allow, cancelledValue: null },
+          )
+        : await invoke<NativeSnippetWriteResult>("snippet_update", args);
+      if (!receipt) throw new Error("Snippet choice expired");
+      result = receipt;
     } catch (error) {
       const message = String(error);
       if (message.toLowerCase().includes("version conflict")) {
@@ -219,8 +240,19 @@ export async function updateSnippet(
     committed: CommittedUpdate | null,
   ): Promise<SnippetWriteResult | undefined> => {
     if (!committed) return undefined;
-    const updated = await getSnippet(projectId, id);
-    if (!updated) return undefined;
+    let updated: Snippet | undefined;
+    try {
+      updated = await getSnippet(projectId, id);
+    } catch (error) {
+      if (opts?.allowDispatch)
+        throw new SnippetProjectionFailed(committed.result, error);
+      throw error;
+    }
+    if (!updated) {
+      if (opts?.allowDispatch)
+        throw new SnippetProjectionFailed(committed.result);
+      return undefined;
+    }
     // 読み直した行の版は間の外の書込みを含みうるので、書いた版を添える。
     return attachWriteReceipt(
       attachWrittenVersion(updated, committed.result.version),

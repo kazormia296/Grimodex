@@ -6,7 +6,13 @@ import { centralSaveConflict } from "./document/centralSaveConflict";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getEvent } from "@/features/chronicle/api";
 import { getSceneVersion } from "@/features/tree/api";
-import { useState, useEffect, useRef, useCallback } from "react";
+import {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useCallback,
+} from "react";
 import type { useEditor } from "@tiptap/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
@@ -25,6 +31,7 @@ import {
 } from "@/features/concurrency/externalWriteStore";
 import {
   useAutoSave,
+  MAX_DRAIN_RUNS,
   resolveRetiringEditorSave,
   type AutoSaveSaveOptions,
 } from "@/hooks/useAutoSave";
@@ -73,7 +80,10 @@ import {
   type PersistedPeerContext,
 } from "@/features/editor/editorSaveRegistry";
 import { applyPeerDocument, resetPeerUndo } from "./document/applyPeerDocument";
-import { registerStandaloneKeepMine } from "./standaloneKeepMine";
+import {
+  registerStandaloneKeepMine,
+  type SnippetKeepPass,
+} from "./standaloneKeepMine";
 import { peerSaveStep } from "./document/splitLineage";
 import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
 import {
@@ -186,16 +196,20 @@ export function useEditorPaneSave({
       doc: ProseMirrorNode,
       context: DocumentSaveContext = {},
       stagedProse?: StagedProseSave,
+      snippetKeep?: SnippetKeepPass,
     ) => {
       markStart("editor.coreSave");
       try {
         return await saveEditorDocument(
-          snapshot.binding,
+          snippetKeep && snapshot.binding.kind === "snippet"
+            ? { ...snapshot.binding, loadedVersion: snippetKeep.version }
+            : snapshot.binding,
           doc,
           defaultEditorDocumentServices,
           {
             sceneBodyBaseline: sceneBodyBaselineRef.current ?? undefined,
             ...(stagedProse && { stagedProse }),
+            ...(snippetKeep && { allowSnippetDispatch: snippetKeep.allow }),
             timelapseDocument: loadedTimelapseDescriptorRef.current?.document,
             timelapseDocumentIdentity:
               loadedTimelapseDescriptorRef.current?.documentIdentity,
@@ -228,6 +242,7 @@ export function useEditorPaneSave({
       // 列に並んでいる間に閉じられた保存も数えるため、依頼の時の値を受ける。
       discardCountAtIssue: number = discardCountRef.current,
       staged?: StagedProseApply,
+      snippetKeep?: SnippetKeepPass,
     ): Promise<EditorSaveAttemptResult> => {
       // T0 の直前（doc の捕捉より前）：前の保存で未適用の伏線 mark の baseVersion を
       // 適用する。適用できない（日本語の変換中）背景の保存は、doc の捕捉・setIsSaving・
@@ -261,12 +276,19 @@ export function useEditorPaneSave({
         debugLog.warn("EditorPane", "saveFn skipped: document is not loaded");
         return { persisted: false, committed: false };
       }
+      if (
+        snippetKeep &&
+        (snapshot.binding.kind !== "snippet" || !snippetKeep.allow())
+      ) {
+        throw new AlreadyNotifiedSaveError("Snippet choice expired");
+      }
       const heldKey = documentKeyFromBinding(snapshot.binding);
       const codexBody = heldKey.kind === "codex" && heldKey.phaseId === null;
       const snippetOrEvent =
         heldKey.kind === "snippet" || heldKey.kind === "chronicle-event";
       const heldStateKey = externalDocumentStateKey(heldKey);
       if (
+        !snippetKeep &&
         snapshot.binding.restoredFrom &&
         hasExternalEditConflictForStateKey(heldStateKey)
       ) {
@@ -275,6 +297,7 @@ export function useEditorPaneSave({
         );
       }
       if (
+        !snippetKeep &&
         (codexBody || snippetOrEvent) &&
         hasExternalEditConflictForStateKey(heldStateKey)
       ) {
@@ -282,6 +305,7 @@ export function useEditorPaneSave({
       }
       if (
         !staged &&
+        !snippetKeep &&
         hasStaleBodyMark(heldStateKey, editorInstanceIdRef.current, "body")
       ) {
         // 打っていないなら書くものが無い。打っていれば、帯を出し直して作者に選ばせる。
@@ -317,7 +341,18 @@ export function useEditorPaneSave({
       const replayingAtStart = useGlobalHistoryStore.getState().isReplaying;
       let result: Awaited<ReturnType<typeof coreSave>>;
       try {
-        result = await coreSave(snapshot, doc, context, staged?.payload);
+        result = await coreSave(
+          snapshot,
+          doc,
+          context,
+          staged?.payload,
+          snippetKeep && {
+            version: snippetKeep.version,
+            allow: () =>
+              snippetKeep.allow() &&
+              mutationGate.captureSave()?.binding === snapshot.binding,
+          },
+        );
         splitLineage.noteSaveResult(true);
       } catch (error) {
         splitLineage.noteSaveResult(false);
@@ -335,6 +370,7 @@ export function useEditorPaneSave({
           });
         } else if (
           conflict &&
+          snippetKeep?.allow() !== false &&
           workspaceAtStart &&
           !replayingAtStart &&
           !useGlobalHistoryStore.getState().isReplaying &&
@@ -356,6 +392,23 @@ export function useEditorPaneSave({
         throw error;
       } finally {
         setIsSaving(false);
+      }
+      const comparedVersion =
+        snippetKeep?.version ?? snapshot.binding.loadedVersion;
+      if (snippetKeep && result.binding.kind === "snippet") {
+        snippetKeep.version = result.binding.loadedVersion;
+        if (!snippetKeep.allow()) {
+          // 実際に書けた分だけを元の中央に記録し、別の欄には通知しない。
+          const committed = mutationGate.commitSave(snapshot, result.binding);
+          if (committed) {
+            setIsDirtyRef.current(false);
+            useEditorSessionStore
+              .getState()
+              .setDocumentDirty(heldKey, false, editorInstanceIdRef.current);
+          }
+          return { persisted: true, committed };
+        }
+        clearStaleBodyMark(heldStateKey, editorInstanceIdRef.current, "body");
       }
       let projected = !staged;
       if (staged) {
@@ -451,7 +504,7 @@ export function useEditorPaneSave({
               foreshadowRows: persistedForeshadows,
             },
             undefined,
-            snapshot.binding.loadedVersion,
+            comparedVersion,
           );
         }
         if (
@@ -1140,8 +1193,76 @@ export function useEditorPaneSave({
     splitLineage,
   ]);
 
+  // 詳細からの押下だけが持つ保存。通常の schedule には照合した版を渡さない。
+  const saveSnippetChoice = useRef<(pass: SnippetKeepPass) => Promise<void>>(
+    async () => {},
+  );
+  saveSnippetChoice.current = async (pass) => {
+    const key = activeLoadedDocumentKey;
+    if (key?.kind !== "snippet" || !pass.allow()) return;
+    for (let i = 0; i < MAX_DRAIN_RUNS; i++) {
+      await runCoordinatedDocumentSave(
+        key,
+        async () => {
+          if (!pass.allow()) return false;
+          const binding = mutationGate.captureSave()?.binding;
+          if (binding?.kind !== "snippet" || binding.id !== key.id)
+            throw new AlreadyNotifiedSaveError("Snippet editor closed");
+          if (i === 0) {
+            const row = await getSnippet(getCurrentProjectId(), key.id);
+            if (!pass.allow()) return false;
+            if (
+              !row ||
+              row.version !== pass.version ||
+              mutationGate.captureSave()?.binding !== binding
+            ) {
+              throw new AlreadyNotifiedSaveError(
+                "Snippet changed while resolving conflict",
+              );
+            }
+            if (!isDirtyRef.current) {
+              const shown = editorRef.current;
+              if (!shown || shown.isDestroyed)
+                throw new AlreadyNotifiedSaveError("Snippet editor closed");
+              const stateKey = externalDocumentStateKey(key);
+              if (!showsStoredBody(shown, row.content))
+                markStaleBody(stateKey, editorInstanceIdRef.current, "body");
+              else
+                clearStaleBodyMark(
+                  stateKey,
+                  editorInstanceIdRef.current,
+                  "body",
+                );
+              mutationGate.advancePeerSave({
+                ...binding,
+                loadedVersion: row.version,
+              });
+              return false;
+            }
+          }
+          const result = await saveLatestFn(
+            {},
+            discardCountRef.current,
+            undefined,
+            pass,
+          );
+          if (!result.persisted)
+            throw new AlreadyNotifiedSaveError("Snippet was not saved");
+          if (result.committed && !isDirtyRef.current) {
+            cancel();
+            clearRetainedEditorRecoveryDraft(key, editorInstanceIdRef.current);
+          }
+          return true;
+        },
+        { session: documentSaveSession, didPersist: (saved) => saved },
+      );
+      if (!pass.allow() || !isDirtyRef.current) return;
+    }
+    throw new Error("AutoSave queue did not reach quiescence");
+  };
+
   // Codex パネルの中央（standalone）と Codex・断片・年表のタブは、詳細欄の帯の選択も受ける。
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!activeLoadedDocumentKey) return;
     if (
       phaseIdOverride === undefined &&
@@ -1161,6 +1282,9 @@ export function useEditorPaneSave({
       },
       phaseIdOverride !== undefined,
       () => isDirtyRef.current,
+      activeLoadedDocumentKey.kind === "snippet"
+        ? (pass) => saveSnippetChoice.current(pass)
+        : undefined,
     );
   }, [
     activeLoadedDocumentKey,

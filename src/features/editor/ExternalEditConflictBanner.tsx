@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle } from "lucide-react";
 import { toast } from "sonner";
@@ -18,6 +18,8 @@ interface Props {
   nodeId: string;
   documentKey?: DocumentKey | null;
   editorInstanceId?: EditorInstanceId;
+  /** 詳細欄が表示した組の確認と解除を所有する場合。 */
+  choice?: { allow: () => boolean };
   onKeepMine?: () => void | Promise<void>;
   onReload?: () => void | Promise<void>;
 }
@@ -27,9 +29,11 @@ export function ExternalEditConflictBanner({
   documentKey,
   onKeepMine,
   onReload,
+  choice,
 }: Props) {
   const { t } = useTranslation();
   const [resolving, setResolving] = useState(false);
+  const busy = useRef(false);
   const document = documentKey ?? nodeId;
   const stateKey = externalDocumentStateKey(document);
   const conflict = useExternalWriteStore((s) =>
@@ -52,32 +56,41 @@ export function ExternalEditConflictBanner({
     toast.error(t("autoSave.failed", { reason: rootCause(error) }));
   };
 
-  const handleReload = async () => {
-    if (guardInlineAiPending()) return;
+  const begin = () => {
+    if (busy.current || choice?.allow() === false || guardInlineAiPending())
+      return false;
+    busy.current = true;
     setResolving(true);
+    return true;
+  };
+  const finish = () => {
+    busy.current = false;
+    setResolving(false);
+  };
+  const handleReload = async () => {
+    if (!begin()) return;
     try {
       await onReload?.();
       // Reload completion is owned by the document surface. It clears dirty
       // and the conflict only after persisted content was actually applied;
       // doing so here would turn a failed/asynchronous reload into data loss.
-      bumpReloadNonce(document);
+      if (choice?.allow() !== false) bumpReloadNonce(document);
     } catch (error) {
-      notifyResolveFailure(error);
+      if (choice?.allow() !== false) notifyResolveFailure(error);
     } finally {
-      setResolving(false);
+      finish();
     }
   };
 
   const handleKeep = async () => {
-    if (guardInlineAiPending()) return;
-    setResolving(true);
+    if (!begin()) return;
     try {
       await onKeepMine?.();
-      shiftConflict(document);
+      if (!choice) shiftConflict(document);
     } catch (error) {
-      notifyResolveFailure(error);
+      if (choice?.allow() !== false) notifyResolveFailure(error);
     } finally {
-      setResolving(false);
+      finish();
     }
   };
 
