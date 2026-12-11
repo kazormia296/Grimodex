@@ -69,6 +69,8 @@ vi.mock("../phaseStore", () => ({
 vi.mock("../codexStore", () => {
   const codexState = {
     entries: [],
+    selectedEntry: null,
+    completionTargets: [],
     previewPhaseByEntry: {},
     setPreviewPhase: () => {},
   };
@@ -165,6 +167,7 @@ async function openAndType(contentOverride: string) {
   render(
     <DetailsTab
       entry={entry}
+      draftContextModeRef={{ current: entry.contextMode }}
       summary={entry.summary ?? ""}
       onSummaryChange={vi.fn()}
       onContentChange={onContentChange}

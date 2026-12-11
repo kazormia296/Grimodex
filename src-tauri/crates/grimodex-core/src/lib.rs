@@ -57,6 +57,9 @@ pub mod nir1_local_send_policy;
 pub mod nir1_local_wire;
 pub mod pm_text;
 pub mod policy;
+// C2・C3 の診断用。保存・起動経路には接続しない。
+#[cfg_attr(not(test), allow(dead_code))]
+mod projection_range_plan;
 pub mod snapshots;
 // 製品の入口には接続せず、後続の投影計画からだけ使う。
 #[cfg_attr(not(test), allow(dead_code))]

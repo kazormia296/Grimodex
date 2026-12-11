@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AgentRunErrorCode } from "../shared/agentRunTypes.js";
+import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
 import {
   AGENT_RUN_NOTIFY_COMMAND,
@@ -1877,13 +1878,7 @@ describe("AgentRun recorder against the real Native addon", () => {
         projectId: turn.projectId,
         chatSessionId: turn.chatSessionId,
         runId,
-        fixedTexts: {
-          alreadyExecuted: "実行済み",
-          executionFailed: "失敗",
-          rejected: "却下",
-          notExecuted: "未実行",
-          staleResult: "古い結果",
-        },
+        fixedTexts: AGENT_RUN_FIXED_TEXT_LOCALES.ja,
       };
       const readCandidate = async () => {
         const row = JSON.parse(
