@@ -20,13 +20,16 @@ import { countTokens } from "../contextBuilder";
 import { runAgentLoop, type AgentLoopOptions } from "./agentLoop";
 import { executeTool } from "./toolExecutors";
 
-const { native, journal, index, ime, notify } = vi.hoisted(() => ({
-  native: vi.fn(),
-  journal: vi.fn(),
-  index: vi.fn(),
-  ime: vi.fn(),
-  notify: vi.fn(),
-}));
+const { native, nativeCreate, journal, index, ime, notify } = vi.hoisted(
+  () => ({
+    native: vi.fn(),
+    nativeCreate: vi.fn(),
+    journal: vi.fn(),
+    index: vi.fn(),
+    ime: vi.fn(),
+    notify: vi.fn(),
+  }),
+);
 vi.mock("../contextBuilder", async (original) => ({
   ...(await original<typeof import("../contextBuilder")>()),
   ensureTokenizer: async () => {},
@@ -35,6 +38,7 @@ vi.mock("@/lib/tauri", async (original) => ({
   ...(await original<typeof import("@/lib/tauri")>()),
   invoke: (command: string, args: unknown) => {
     if (command === "agent_codex_update") return native(args);
+    if (command === "agent_codex_create") return nativeCreate(args);
     if (command === "agent_apply_undo_journal") return journal(args);
     throw new Error(command);
   },
@@ -368,9 +372,23 @@ it("同じ toolCallId を使う別 execution の確定版を先発に流用し�
 });
 
 for (const resumed of [false, true]) {
-  it.each(["確定", "確認失敗", "Stop"])(
-    `モデル本文・checkpoint・表示要約（再提示 ${resumed}）：%s`,
-    async (outcome) => {
+  it.each([
+    [tool, params, "確定"],
+    [tool, params, "確認失敗"],
+    [tool, params, "Stop"],
+    [tool, params, "Native拒否"],
+    ["create_codex_entry", { name: "N", type: "T" }, "Native拒否"],
+  ] as const)(
+    `モデル本文・checkpoint・表示要約（再提示 ${resumed}）：%s %j %s`,
+    async (name, input, outcome) => {
+      const create = name === "create_codex_entry";
+      if (outcome === "Native拒否") {
+        (create ? nativeCreate : native).mockRejectedValueOnce(
+          new Error(
+            "codex parent 'DB-parent' is not found in project 'DB-project'",
+          ),
+        );
+      }
       let stopped = false;
       version().mockImplementation(async () => {
         stopped = outcome === "Stop";
@@ -379,9 +397,7 @@ for (const resumed of [false, true]) {
       });
       const response = {
         stopReason: "tool_use" as const,
-        blocks: [
-          { type: "tool_use" as const, id: "call", name: tool, input: params },
-        ],
+        blocks: [{ type: "tool_use" as const, id: "call", name, input }],
         agentAuthorityCapabilities: { call: grant },
       };
       const send = vi.fn<AgentLoopOptions["sendToLLM"]>();
@@ -392,7 +408,7 @@ for (const resumed of [false, true]) {
         messages: [],
         tools: [
           {
-            name: tool,
+            name,
             description: "T",
             inputSchema: { type: "object", properties: {}, required: [] },
           },
@@ -427,7 +443,12 @@ for (const resumed of [false, true]) {
         tokenBudgetMessage: "T",
         callLimitMessage: "C",
       });
-      expect(native).toHaveBeenCalledOnce();
+      expect(nativeCreate).toHaveBeenCalledTimes(create ? 1 : 0);
+      expect(native).toHaveBeenCalledTimes(create ? 0 : 1);
+      if (outcome === "Native拒否") {
+        expect(version()).toHaveBeenCalledTimes(create ? 0 : 1); // 更新の事前 OCC のみ
+        expect(list()).not.toHaveBeenCalled();
+      }
       if (outcome === "Stop") {
         expect(result.stoppedReason).toBe("aborted");
         expect(result.toolCallRecords).toStrictEqual([]);
@@ -435,7 +456,7 @@ for (const resumed of [false, true]) {
         expect(send).toHaveBeenCalledTimes(resumed ? 0 : 1);
         return;
       }
-      const isError = outcome === "確認失敗";
+      const isError = outcome === "確認失敗" || outcome === "Native拒否";
       const { content, summary, tokensUsed } = isError
         ? failure()
         : success(true);
@@ -458,7 +479,7 @@ for (const resumed of [false, true]) {
         },
       ]);
       expect(result.toolCallRecords).toStrictEqual([
-        { name: tool, params, resultSummary: summary, tokensUsed },
+        { name, params: input, resultSummary: summary, tokensUsed },
       ]);
     },
   );

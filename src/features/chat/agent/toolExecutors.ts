@@ -543,6 +543,26 @@ async function confirmCodexWrite(
   return id;
 }
 
+function codexWriteFailure(
+  name: "create_codex_entry" | "update_codex_entry",
+  e: unknown,
+  recordReceipt: boolean,
+): Omit<ToolResult, "toolCallId"> {
+  const error = recordReceipt
+    ? i18next.t("common.error")
+    : e instanceof Error
+      ? e.message
+      : String(e);
+  return {
+    name,
+    content: null,
+    // summary も checkpoint に保存されるため、記録時は画面専用の理由を使わない。
+    summary: recordReceipt ? error : toolFailureScreenText(e, error),
+    tokensUsed: 0,
+    error,
+  };
+}
+
 async function createCodexEntryTool(
   params: Record<string, unknown>,
   requestId?: string,
@@ -561,6 +581,7 @@ async function createCodexEntryTool(
       error: "type and name are required",
     };
   }
+  const recordReceipt = context?.includeSourceBasis === true;
   try {
     const normalized = normalizeMastraAgentWriteInput(
       "create_codex_entry",
@@ -592,7 +613,7 @@ async function createCodexEntryTool(
             mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
           }
         : undefined,
-      context?.includeSourceBasis === true,
+      recordReceipt,
     );
     let content: { id: string; name: string; type: string };
     const recorded = "entityId" in result;
@@ -615,14 +636,7 @@ async function createCodexEntryTool(
       ...(recorded ? { exposure: [] } : {}),
     };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return {
-      name: "create_codex_entry",
-      content: null,
-      summary: toolFailureScreenText(e, msg),
-      tokensUsed: 0,
-      error: msg,
-    };
+    return codexWriteFailure("create_codex_entry", e, recordReceipt);
   } finally {
     // DB 書込成功後に store 再ロード等で throw しても stale 化しないよう finally で破棄。
     invalidateChronicleToolCache();
@@ -646,6 +660,7 @@ async function updateCodexEntryTool(
       error: "id is required",
     };
   }
+  const recordReceipt = context?.includeSourceBasis === true;
   try {
     const normalized = normalizeMastraAgentWriteInput(
       "update_codex_entry",
@@ -680,7 +695,7 @@ async function updateCodexEntryTool(
             }
           : undefined,
       },
-      context?.includeSourceBasis === true,
+      recordReceipt,
     );
     const recorded = "entityId" in entry;
     const content = recorded
@@ -696,14 +711,7 @@ async function updateCodexEntryTool(
       ...(recorded ? { exposure: [] } : {}),
     };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return {
-      name: "update_codex_entry",
-      content: null,
-      summary: toolFailureScreenText(e, msg),
-      tokensUsed: 0,
-      error: msg,
-    };
+    return codexWriteFailure("update_codex_entry", e, recordReceipt);
   } finally {
     invalidateChronicleToolCache();
   }

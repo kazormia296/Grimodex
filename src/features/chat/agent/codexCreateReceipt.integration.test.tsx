@@ -406,10 +406,7 @@ it.each(["project", "workspace"])(
       return commit;
     });
     list().mockResolvedValueOnce([]);
-    failed(
-      await create(true),
-      "Timelapse genesis barrier for Project p: mutation authority is not current",
-    );
+    failed(await create(true));
     expect(native).toHaveBeenCalledOnce();
     expect(list()).toHaveBeenCalledOnce();
     expect(version()).not.toHaveBeenCalled();
@@ -493,12 +490,7 @@ it.each([
       return 2;
     });
   }
-  failed(
-    await create(true),
-    when === "before"
-      ? "Timelapse genesis barrier for Project p: mutation authority is not current"
-      : i18next.t("common.error"),
-  );
+  failed(await create(true));
   expect(native).toHaveBeenCalledOnce();
   expect(version()).toHaveBeenCalledTimes(when === "before" ? 0 : 1);
 });
