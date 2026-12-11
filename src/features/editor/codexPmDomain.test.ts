@@ -2,12 +2,15 @@
 import { createElement } from "react";
 import { render } from "@testing-library/react";
 import { beforeAll, describe, expect, it } from "vitest";
-import type { Editor } from "@tiptap/core";
-import type { Schema } from "@tiptap/pm/model";
+import { getSchema, type Editor, type JSONContent } from "@tiptap/core";
+import type { Node as PMNode, Schema } from "@tiptap/pm/model";
 import { CodexContentEditor } from "@/features/codex/components/CodexContentEditor";
 import { extractAiSpansFromPmJson } from "@/features/agent-writes/authorshipSpans";
 import cases from "../../../src-tauri/crates/grimodex-core/tests/fixtures/codex_pm_domain.json";
-import { checkDetailDocument } from "./detailEditorExtensions";
+import {
+  checkDetailDocument,
+  getDetailEditorExtensions,
+} from "./detailEditorExtensions";
 import {
   centralSchema,
   readCheckedStoredBody,
@@ -32,7 +35,68 @@ beforeAll(() => {
   }
 });
 
+function checkAccepted(doc: PMNode, input: JSONContent, table: unknown[][]) {
+  const schema = doc.type.schema;
+  const runs: unknown[][] = [];
+  const authorship = schema.mark("authorship");
+  let offset = 0;
+
+  function visit(raw: JSONContent, node: PMNode, parent?: PMNode) {
+    const { content = [], marks = [], ...props } = raw;
+    expect(node.toJSON()).toMatchObject(props);
+    expect(node.marks).toHaveLength(marks.length);
+    for (const mark of marks) {
+      const decoded = schema.marks[mark.type].isInSet(node.marks);
+      expect(
+        decoded && { type: decoded.type.name, attrs: decoded.attrs },
+      ).toEqual({
+        ...mark,
+        attrs: { ...schema.mark(mark.type).attrs, ...mark.attrs },
+      });
+    }
+    if (node.isText) {
+      const from = offset;
+      offset += raw.text!.length;
+      const existing = marks.find((m) => m.type === "authorship");
+      const canAdd =
+        !existing &&
+        parent!.type.allowsMarkType(authorship.type) &&
+        authorship.isInSet(authorship.addToSet(node.marks));
+      runs.push([node.text, from, offset, existing?.attrs ?? null, canAdd]);
+    }
+
+    // PM が結合した text だけを入力の境界で切る。親や atom の境界は越えない。
+    let pos = 0;
+    for (const child of content) {
+      const { node: decoded, offset: start } = node.childAfter(pos);
+      if (!decoded) throw new Error("schema で子が欠落した");
+      const piece =
+        decoded.isText && child.type === "text"
+          ? decoded.cut(pos - start, pos - start + child.text!.length)
+          : decoded;
+      visit(child, piece, node);
+      pos += piece.nodeSize;
+    }
+    expect(pos).toBe(node.content.size);
+  }
+
+  visit(input, doc);
+  expect(runs).toEqual(table);
+}
+
 describe("Codex 旧範囲の欄別対応表", () => {
+  it("入力の traceId が対応表だけから落ちると照合に失敗する", () => {
+    const { doc, runs } = cases.documents.common;
+    const incomplete = structuredClone(runs);
+    for (const [, , , attrs] of incomplete) {
+      if (attrs && typeof attrs === "object") {
+        Reflect.deleteProperty(attrs, "traceId");
+      }
+    }
+    const decoded = centralSchema().nodeFromJSON(doc);
+    expect(() => checkAccepted(decoded, doc, incomplete)).toThrow();
+  });
+
   it("必須の合成ケースを両言語で共有する", () => {
     expect(Object.keys(cases.documents).sort()).toEqual([
       "beat",
@@ -64,6 +128,7 @@ describe("Codex 旧範囲の欄別対応表", () => {
       expect(checkDetailDocument(c.doc).readable).toBe(c.body !== "invalid");
       for (const [schema, status] of [
         [centralSchema(), c.body],
+        [getSchema(getDetailEditorExtensions()), c.body],
         [basic, c.basic],
       ] as const) {
         const read = () => {
@@ -77,23 +142,8 @@ describe("Codex 旧範囲の欄別対応表", () => {
         }
         const doc = read();
         if (status !== "accepted") continue;
-        expect(doc.toJSON()).toMatchObject(c.doc);
         if (!("runs" in c)) throw new Error("受理ケースに旧座標がない");
-        const runs: unknown[] = [];
-        let offset = 0;
-        doc.descendants((node, _pos, parent) => {
-          if (!node.isText) return;
-          const from = offset;
-          offset += node.text!.length;
-          const existing = schema.marks.authorship.isInSet(node.marks);
-          const mark = schema.mark("authorship");
-          const canAdd =
-            !existing &&
-            parent!.type.allowsMarkType(mark.type) &&
-            mark.isInSet(mark.addToSet(node.marks));
-          runs.push([node.text, from, offset, existing?.attrs ?? null, canAdd]);
-        });
-        expect(runs).toMatchObject(c.runs);
+        checkAccepted(doc, c.doc, c.runs);
       }
     },
   );

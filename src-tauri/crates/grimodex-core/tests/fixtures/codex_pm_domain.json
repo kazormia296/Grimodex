@@ -36,9 +36,19 @@
       "doc":{"type":"doc","content":[{"type":"paragraph","content":[
         {"type":"text","text":"I","marks":[{"type":"italic"}]},
         {"type":"text","text":"S","marks":[{"type":"strike"}]},
-        {"type":"text","text":"U","marks":[{"type":"underline"}]}
+        {"type":"text","text":"U","marks":[{"type":"underline"}]},
+        {"type":"text","text":"A"}, {"type":"text","text":"B"},
+        {"type":"text","text":"😀","marks":[{"type":"authorship","attrs":{"source":"ai"}}]},
+        {"type":"text","text":"C","marks":[{"type":"authorship","attrs":{"source":"ai","manualOverride":false}}]},
+        {"type":"text","text":"D","marks":[{"type":"authorship","attrs":{"source":"ai","traceId":"03"}}]},
+        {"type":"text","text":"E","marks":[{"type":"code"}]}, {"type":"text","text":"F","marks":[{"type":"code"}]}
       ]}]},
-      "runs":[["I",0,1,null,true],["S",1,2,null,true],["U",2,3,null,true]]
+      "runs":[
+        ["I",0,1,null,true],["S",1,2,null,true],["U",2,3,null,true],
+        ["A",3,4,null,true],["B",4,5,null,true],
+        ["😀",5,7,{"source":"ai"},false],["C",7,8,{"source":"ai","manualOverride":false},false],
+        ["D",8,9,{"source":"ai","traceId":"03"},false],["E",9,10,null,false],["F",10,11,null,false]
+      ]
     },
     "body-attrs": {
       "body":"accepted", "basic":"unsupported",
