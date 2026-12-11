@@ -271,7 +271,7 @@ describe("CodexDetailContent draft integrity", () => {
   });
 
   it.each(['{"type":"doc"}', "<甲>\n\n乙", "", null])(
-    "保存行と詳細欄の平文を分ける (%s)",
+    "保存行の形式を編集欄でも保ち、表示だけでは保存しない (%s)",
     (plain) => {
       const summary = plain === null ? null : summaryDocFromPlain(plain);
       render(
@@ -280,7 +280,7 @@ describe("CodexDetailContent draft integrity", () => {
           onDelete={vi.fn()}
         />,
       );
-      expect(screen.getByTestId("draft-summary")).toHaveValue(plain ?? "");
+      expect(screen.getByTestId("draft-summary")).toHaveValue(summary ?? "");
       expect(screen.getByTestId("stored-summary").textContent).toBe(
         summary ?? "",
       );
@@ -611,7 +611,7 @@ describe("CodexDetailContent draft integrity", () => {
       ...INITIAL_ENTRY,
       id: "codex-2",
       name: "Next entry",
-      summary: "Next summary",
+      summary: summaryDocFromPlain("Next summary"),
       content: "next-content",
       aliases: JSON.stringify(["next-alias"]),
       version: 4,
@@ -621,11 +621,36 @@ describe("CodexDetailContent draft integrity", () => {
     await waitFor(() =>
       expect(screen.getByTestId("draft-name")).toHaveValue("Next entry"),
     );
-    expect(screen.getByTestId("draft-summary")).toHaveValue("Next summary");
+    expect(screen.getByTestId("draft-summary")).toHaveValue(nextEntry.summary);
     expect(screen.getByTestId("draft-content")).toHaveTextContent(
       "next-content",
     );
     expect(screen.getByTestId("draft-aliases")).toHaveTextContent("next-alias");
+  });
+
+  it("「保持」で入力前に戻した概要を、他の版へのローカル変更に数えない", async () => {
+    const entry = {
+      ...INITIAL_ENTRY,
+      summary: summaryDocFromPlain('{"type":"doc"}'),
+    };
+    mockGetCodexEntry.mockResolvedValue({
+      ...entry,
+      summary: "外の変更",
+      version: 2,
+    });
+    render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
+    const field = screen.getByTestId<HTMLTextAreaElement>("draft-summary");
+    const initial = field.value;
+    fireEvent.change(field, { target: { value: `${initial}甲` } });
+    fireEvent.change(field, { target: { value: initial } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("keep-mine"));
+    });
+    expect(mockGetCodexEntry).toHaveBeenCalledOnce();
+    await act(async () => {
+      await flushAllAutoSaves();
+    });
+    expect(useCodexStore.getState().updateText).not.toHaveBeenCalled();
   });
 
   it("keeps a failed structural patch dirty after a text save and rebases it on Keep Mine", async () => {

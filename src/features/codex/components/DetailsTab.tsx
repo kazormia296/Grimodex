@@ -3,10 +3,7 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
-import {
-  summaryPlain,
-  summaryPlainOrNull,
-} from "@/../electron/shared/summaryDocument";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
@@ -66,18 +63,6 @@ import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine
 import { rootCause } from "@/lib/debugLog";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage";
-
-function phaseDisplayState(
-  resolution: ReturnType<typeof resolveApplicablePhases>,
-  baseSummary: string,
-  content: string,
-) {
-  const state = resolvePhaseEditState(resolution, { summary: null, content });
-  return {
-    ...state,
-    summary: summaryPlainOrNull(state.summary) ?? baseSummary,
-  };
-}
 
 interface DetailsTabProps {
   entry: CodexEntry;
@@ -194,11 +179,10 @@ export function DetailsTab({
   const activePhaseEditState = useMemo(
     () =>
       currentPhaseResolution
-        ? phaseDisplayState(
-            currentPhaseResolution,
+        ? resolvePhaseEditState(currentPhaseResolution, {
             summary,
-            entry.content ?? "{}",
-          )
+            content: entry.content ?? "{}",
+          })
         : null,
     [currentPhaseResolution, summary, entry.content],
   );
@@ -740,7 +724,10 @@ export function DetailsTab({
       return {
         latest,
         editState: resolution
-          ? phaseDisplayState(resolution, summary, entry.content ?? "{}")
+          ? resolvePhaseEditState(resolution, {
+              summary,
+              content: entry.content ?? "{}",
+            })
           : null,
       };
     },
@@ -816,7 +803,7 @@ export function DetailsTab({
           setPhaseSummaryLocal(
             editState?.targetPhase?.id === phaseSessionId
               ? (editState.summary ?? "")
-              : summaryPlain(latest.summaryOverride ?? ""),
+              : (latest.summaryOverride ?? ""),
           );
           setPhaseContentReloadToken((token) => token + 1);
         }
@@ -874,7 +861,7 @@ export function DetailsTab({
         setPhaseSummaryLocal(
           editState?.targetPhase?.id === phaseSessionId
             ? (editState.summary ?? "")
-            : summaryPlain(latest?.summaryOverride ?? ""),
+            : (latest?.summaryOverride ?? ""),
         );
       }
       if (
@@ -946,7 +933,7 @@ export function DetailsTab({
   const [showBaseContent, setShowBaseContent] = useState(false);
 
   // プレビューsummary（プレビューモードのみ）
-  const baseSummary = summary;
+  const baseSummary = summaryPlain(summary);
   const previewSummary =
     isPreviewMode && previewResolvedState != null
       ? previewResolvedState.summary
@@ -1141,7 +1128,7 @@ export function DetailsTab({
         ) : (
           <textarea
             data-testid="codex-detail-summary"
-            value={summary}
+            value={readOnly || isPreviewMode ? baseSummary : summary}
             onChange={(e) => handleSummaryChange(e.target.value)}
             readOnly={readOnly || isPreviewMode}
             rows={3}
@@ -1150,7 +1137,7 @@ export function DetailsTab({
           />
         )}
         {/* S5: hint when summary is empty but content exists */}
-        {summary === "" &&
+        {baseSummary === "" &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (
@@ -1160,7 +1147,7 @@ export function DetailsTab({
           )}
         {/* M4: AI auto-generate button */}
         {!hideGenerateSummary &&
-          summary === "" &&
+          baseSummary === "" &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (

@@ -223,9 +223,7 @@ export function CodexDetailContent({
     entry.type as CodexEntryType,
   );
   const [name, setName] = useState(entry.name);
-  const [summary, setSummary] = useState(() =>
-    summaryPlain(entry.summary ?? ""),
-  );
+  const [summary, setSummary] = useState(entry.summary ?? "");
   const [notes, setNotes] = useState(
     !entry.notes || entry.notes === "{}" ? "" : entry.notes,
   );
@@ -401,7 +399,7 @@ export function CodexDetailContent({
       loadedVersionRef.current = latest.version;
       draftBase.load(latest);
       showStructural(latest, preserveName ? { name: true } : {});
-      summaryRef.current = summaryPlain(latest.summary ?? "");
+      summaryRef.current = latest.summary ?? "";
       setSummary(summaryRef.current);
       contentRef.current =
         !latest.content || latest.content === "{}" ? "" : latest.content;
@@ -1808,7 +1806,7 @@ export function CodexDetailContent({
           />
         )}
         {activeTab === "timeline" && (
-          <TimelineTab entry={draftEntry} baseSummary={summary} />
+          <TimelineTab entry={draftEntry} baseSummary={summaryPlain(summary)} />
         )}
         {activeTab === "foreshadow" && (
           <ForeshadowTab codexEntryId={entry.id} />
