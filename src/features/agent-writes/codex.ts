@@ -354,6 +354,12 @@ export async function agentCreateCodexEntry(
       observation,
     );
     if (!entry) {
+      if (
+        observation &&
+        (observation.reloadFailed || result.entityId !== entryId)
+      ) {
+        throw new Error(i18next.t("common.error"));
+      }
       throw new Error(
         `Created codex entry ${result.entityId} not found after reload`,
       );

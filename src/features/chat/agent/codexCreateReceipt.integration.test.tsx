@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
+import i18next from "i18next";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useCodexStore } from "@/features/codex/codexStore";
 import * as api from "@/features/codex/api";
@@ -89,14 +90,17 @@ function expected(record: boolean) {
     ...(record ? { exposure: [] } : {}),
   };
 }
-function failed(result: Awaited<ReturnType<typeof create>>) {
+function failed(
+  result: Awaited<ReturnType<typeof create>>,
+  message = i18next.t("common.error"),
+) {
   expect(result).toStrictEqual({
     toolCallId: "call",
     name: tool,
     content: null,
     tokensUsed: 0,
-    summary: expect.any(String),
-    error: expect.any(String),
+    summary: message,
+    error: message,
   });
   expect(JSON.stringify(result)).not.toMatch(/DB-|read-detail/);
 }
@@ -237,12 +241,24 @@ it("先行一覧に作成行がなければ投影失敗を救済しない", asyn
   );
   first.resolve([]);
   await panel;
-  failed(await pending);
+  failed(await pending, `Created codex entry ${id} not found after reload`);
   expect(native).toHaveBeenCalledOnce();
   expect(list()).toHaveBeenCalledOnce();
   expect(version()).not.toHaveBeenCalled();
   expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
 });
+
+it.each(["一覧拒否", "別 ID の応答"])(
+  "表示行がなくても不在を断定しない：%s",
+  async (reason) => {
+    if (reason === "一覧拒否")
+      list().mockRejectedValueOnce(new Error("read-detail"));
+    else native.mockResolvedValueOnce({ ...commit, entityId: "other" });
+    failed(await create(true));
+    expect(native).toHaveBeenCalledOnce();
+    expect(version()).not.toHaveBeenCalled();
+  },
+);
 
 it.each([0, 1, 3])("欠落または別の確定版 %s", async (v) => {
   version().mockResolvedValueOnce(v);
@@ -272,11 +288,18 @@ it.each([
   ["after", "project"],
   ["before", "workspace"],
   ["after", "workspace"],
+  ["before", "path"],
+  ["after", "path"],
+  ["before", "close"],
+  ["after", "close"],
 ])("版照合 %s の owner 変更（%s）", async (when, changed) => {
-  const switchOwner = () =>
-    changed === "project"
-      ? publishCurrentProjectId("other")
-      : setCurrentWorkspaceIdentity({ ...workspace, openRevision: 2 });
+  const switchOwner = () => {
+    if (changed === "project") publishCurrentProjectId("other");
+    else if (changed === "path")
+      setCurrentWorkspaceIdentity({ ...workspace, path: "/other" });
+    else if (changed === "close") setCurrentWorkspaceIdentity(null);
+    else setCurrentWorkspaceIdentity({ ...workspace, openRevision: 2 });
+  };
   if (when === "before") {
     list().mockImplementationOnce(async () => {
       switchOwner();
@@ -288,10 +311,76 @@ it.each([
       return 2;
     });
   }
-  failed(await create(true));
+  failed(
+    await create(true),
+    when === "before"
+      ? "Timelapse genesis barrier for Project p: mutation authority is not current"
+      : i18next.t("common.error"),
+  );
   expect(native).toHaveBeenCalledOnce();
   expect(version()).toHaveBeenCalledTimes(when === "before" ? 0 : 1);
 });
+
+it.each([null, { ...workspace, path: "" }, { ...workspace, openRevision: -1 }])(
+  "開始時の workspace が特定できなければ受領しない：%j",
+  async (identity) => {
+    setCurrentWorkspaceIdentity(identity);
+    failed(await create(true));
+    expect(native).toHaveBeenCalledOnce();
+    expect(version()).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["loaded", "unloaded", "late-load", "unload-before", "unload-during"])(
+  "実際の default-project と未読込を区別する：%s",
+  async (phase) => {
+    const projectId = "default-project";
+    publishCurrentProjectId(
+      phase === "unloaded" || phase === "late-load" ? null : projectId,
+    );
+    native.mockImplementationOnce(({ payload: { entryId } }) => {
+      list().mockImplementationOnce(async () => {
+        if (phase === "late-load") publishCurrentProjectId(projectId);
+        if (phase === "unload-before") publishCurrentProjectId(null);
+        return [{ ...row, projectId, id: entryId }];
+      });
+      return { ...commit, entityId: entryId };
+    });
+    version().mockImplementationOnce(async () => {
+      if (phase === "unload-during") publishCurrentProjectId(null);
+      return commit.version;
+    });
+    const result = await create(true);
+    expect(native).toHaveBeenCalledOnce();
+    const { entryId } = native.mock.calls[0]![0].payload;
+    if (phase === "loaded" || phase === "unload-during") {
+      expect(version()).toHaveBeenCalledExactlyOnceWith(projectId, entryId);
+    } else {
+      expect(version()).not.toHaveBeenCalled();
+    }
+    if (phase === "loaded") {
+      expect(result).toMatchObject({
+        content: { id: entryId, name: "N", type: "T" },
+        exposure: [],
+      });
+      expect(result.error).toBeUndefined();
+    } else failed(result);
+  },
+);
+
+it.each([true, false])(
+  "request ID 計算中の default-project の読込状態変更（開始時 loaded %s）",
+  async (loaded) => {
+    publishCurrentProjectId(loaded ? "default-project" : null);
+    const pending = create(true);
+    publishCurrentProjectId(loaded ? null : "default-project");
+    const result = await pending;
+    expect(result.error).toBe("agent tool mutation authority changed");
+    expect(result).not.toHaveProperty("exposure");
+    expect(native).not.toHaveBeenCalled();
+    expect(version()).not.toHaveBeenCalled();
+  },
+);
 
 it("同じ toolCallId の別 execution の受領を流用しない", async () => {
   const reading = deferred<number>();
@@ -321,13 +410,14 @@ it("同じ toolCallId の別 execution の受領を流用しない", async () =>
   expect(version()).toHaveBeenCalledTimes(2);
 });
 
-it.each([false, true])(
-  "loop のモデル本文・checkpoint・画面要約（確定後 Stop %s）",
-  async (stop) => {
+it.each(["confirmed", "stop", "later-version", "rejected"])(
+  "loop のモデル本文・checkpoint・画面要約（%s）",
+  async (outcome) => {
     let aborted = false;
     version().mockImplementationOnce(async () => {
-      aborted = stop;
-      return 2;
+      aborted = outcome === "stop";
+      if (outcome === "rejected") throw new Error("read-detail");
+      return outcome === "later-version" ? 3 : 2;
     });
     const send = vi
       .fn<AgentLoopOptions["sendToLLM"]>()
@@ -359,27 +449,30 @@ it.each([false, true])(
       callLimitMessage: "C",
     });
     expect(native).toHaveBeenCalledOnce();
-    if (stop) {
+    if (outcome === "stop") {
       expect(result.toolCallRecords).toEqual([]);
       expect(result.stoppedReason).toBe("aborted");
       expect(send).toHaveBeenCalledOnce();
       expect(checkpoint).not.toHaveBeenCalled();
     } else {
-      const { content, summary, tokensUsed } = expected(true);
-      const body = JSON.stringify(content);
+      const isError = outcome !== "confirmed";
+      const { content, summary, tokensUsed } = isError
+        ? { content: null, summary: i18next.t("common.error"), tokensUsed: 0 }
+        : expected(true);
+      const body = isError ? `Error: ${summary}` : JSON.stringify(content);
       expect(send.mock.calls[1]![0].at(-1)).toStrictEqual({
         role: "tool_result",
         toolUseId: "call",
         content: body,
-        isError: false,
+        isError,
       });
       expect(checkpoint.mock.calls[0]).toStrictEqual([
         {
           kind: "tool_result",
           toolUseId: "call",
           content: body,
-          isError: false,
-          exposure: [],
+          isError,
+          ...(isError ? {} : { exposure: [] }),
           summary,
           tokensUsed,
         },

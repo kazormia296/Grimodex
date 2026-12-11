@@ -1,3 +1,4 @@
+import i18next from "i18next";
 import { invoke } from "@/lib/tauri";
 import {
   getNode,
@@ -24,6 +25,7 @@ import {
 import { countTokens } from "../contextBuilder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -495,6 +497,16 @@ function optionalMarkdownBody(value: unknown): string | undefined {
   return agentMarkdownToProseMirrorJson(value);
 }
 
+function isCurrentToolOwner(
+  owner: MutationAuthority,
+  loadedProjectId?: string | null,
+): boolean {
+  return (
+    isCurrentMutationAuthority(owner) &&
+    (loadedProjectId === undefined || getLoadedProjectId() === loadedProjectId)
+  );
+}
+
 async function createCodexEntryTool(
   params: Record<string, unknown>,
   requestId?: string,
@@ -552,23 +564,29 @@ async function createCodexEntryTool(
     if (observation) {
       const id = `codex-entry:${requestId}`;
       const write = observation.committed;
-      const unconfirmed = `Created codex entry ${id} not found after reload`;
       if (
-        !owner ||
+        !owner?.projectId.trim() ||
+        !owner.workspacePath?.trim() ||
+        owner.workspaceOpenRevision === null ||
+        !Number.isSafeInteger(owner.workspaceOpenRevision) ||
+        owner.workspaceOpenRevision < 0 ||
         observation.reloadFailed ||
         write?.entityId !== id ||
         !Number.isSafeInteger(write.version) ||
         write.version <= 0 ||
-        !isCurrentMutationAuthority(owner)
+        !isCurrentToolOwner(owner, owner.projectId)
       ) {
-        throw new Error(unconfirmed);
+        throw new Error(i18next.t("common.error"));
       }
       // Read outside the writer's body fence. Neither missing (0) nor rejection confirms a commit.
       const version = await getCodexEntryVersion(owner.projectId, id).catch(
         () => 0,
       );
-      if (version !== write.version || !isCurrentMutationAuthority(owner)) {
-        throw new Error(unconfirmed);
+      if (
+        version !== write.version ||
+        !isCurrentToolOwner(owner, owner.projectId)
+      ) {
+        throw new Error(i18next.t("common.error"));
       }
       content = { id, name, type };
     } else {
@@ -1389,6 +1407,11 @@ export async function executeTool(
     const mutationAuthority = DURABLE_MUTATION_TOOLS.has(name)
       ? captureMutationAuthority(getCurrentProjectId(), getCurrentProjectId)
       : null;
+    // An unloaded project and the real default-project share the legacy write ID.
+    const receiptProjectId =
+      name === "create_codex_entry" && context?.includeSourceBasis === true
+        ? getLoadedProjectId()
+        : undefined;
     const requestId =
       mutationAuthority && authorization?.executionId
         ? await toolMutationRequestId({
@@ -1400,7 +1423,10 @@ export async function executeTool(
         : undefined;
     // SHA-256 yields before the domain writer captures its own Project. Do not
     // let a pre-switch tool call resume against a replacement Project/Workspace.
-    if (mutationAuthority && !isCurrentMutationAuthority(mutationAuthority)) {
+    if (
+      mutationAuthority &&
+      !isCurrentToolOwner(mutationAuthority, receiptProjectId)
+    ) {
       throw new Error("agent tool mutation authority changed");
     }
     const result = await executor(
@@ -1408,7 +1434,9 @@ export async function executeTool(
       requestId,
       boundAuthorization,
       context,
-      mutationAuthority ?? undefined,
+      mutationAuthority && receiptProjectId === mutationAuthority.projectId
+        ? mutationAuthority
+        : undefined,
     );
     return { toolCallId, ...result };
   } catch (e) {
