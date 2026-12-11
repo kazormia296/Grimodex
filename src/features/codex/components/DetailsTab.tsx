@@ -67,6 +67,18 @@ import { rootCause } from "@/lib/debugLog";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage";
 
+function phaseDisplayState(
+  resolution: ReturnType<typeof resolveApplicablePhases>,
+  baseSummary: string,
+  content: string,
+) {
+  const state = resolvePhaseEditState(resolution, { summary: null, content });
+  return {
+    ...state,
+    summary: summaryPlainOrNull(state.summary) ?? baseSummary,
+  };
+}
+
 interface DetailsTabProps {
   entry: CodexEntry;
   draftContextModeRef: React.RefObject<string>;
@@ -182,12 +194,13 @@ export function DetailsTab({
   const activePhaseEditState = useMemo(
     () =>
       currentPhaseResolution
-        ? resolvePhaseEditState(currentPhaseResolution, {
-            summary: entry.summary ?? null,
-            content: entry.content ?? "{}",
-          })
+        ? phaseDisplayState(
+            currentPhaseResolution,
+            summary,
+            entry.content ?? "{}",
+          )
         : null,
-    [currentPhaseResolution, entry.summary, entry.content],
+    [currentPhaseResolution, summary, entry.content],
   );
   const activePhase = activePhaseEditState?.targetPhase ?? null;
   const activeResolvedDetailValues = useMemo(() => {
@@ -223,7 +236,7 @@ export function DetailsTab({
 
     return resolveCodexState(
       {
-        summary: entry.summary ?? null,
+        summary: null,
         content: entry.content ?? "{}",
         contextMode: entry.contextMode ?? "mentioned",
       },
@@ -240,7 +253,6 @@ export function DetailsTab({
     detailOverrides,
     sceneTimeIndex,
     resolutionMode,
-    entry.summary,
     entry.content,
     entry.contextMode,
   ]);
@@ -728,14 +740,11 @@ export function DetailsTab({
       return {
         latest,
         editState: resolution
-          ? resolvePhaseEditState(resolution, {
-              summary: entry.summary ?? null,
-              content: entry.content ?? "{}",
-            })
+          ? phaseDisplayState(resolution, summary, entry.content ?? "{}")
           : null,
       };
     },
-    [activeSceneId, entry.content, entry.id, entry.summary, loadPhasesForEntry],
+    [activeSceneId, entry.content, entry.id, summary, loadPhasesForEntry],
   );
 
   useEffect(() => {
@@ -807,7 +816,7 @@ export function DetailsTab({
           setPhaseSummaryLocal(
             editState?.targetPhase?.id === phaseSessionId
               ? (editState.summary ?? "")
-              : (latest.summaryOverride ?? ""),
+              : summaryPlain(latest.summaryOverride ?? ""),
           );
           setPhaseContentReloadToken((token) => token + 1);
         }
@@ -865,7 +874,7 @@ export function DetailsTab({
         setPhaseSummaryLocal(
           editState?.targetPhase?.id === phaseSessionId
             ? (editState.summary ?? "")
-            : (latest?.summaryOverride ?? ""),
+            : summaryPlain(latest?.summaryOverride ?? ""),
         );
       }
       if (
@@ -937,10 +946,10 @@ export function DetailsTab({
   const [showBaseContent, setShowBaseContent] = useState(false);
 
   // プレビューsummary（プレビューモードのみ）
-  const baseSummary = summaryPlain(entry.summary ?? "");
+  const baseSummary = summary;
   const previewSummary =
     isPreviewMode && previewResolvedState != null
-      ? summaryPlainOrNull(previewResolvedState.summary)
+      ? previewResolvedState.summary
       : null;
   const hasPreviewSummary =
     previewSummary != null && previewSummary !== baseSummary;

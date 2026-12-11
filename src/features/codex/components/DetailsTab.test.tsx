@@ -403,12 +403,32 @@ describe("DetailsTab Phase preview", () => {
     );
   });
 
+  it("上書きが無い Phase は base の表示文字そのものを継承する", () => {
+    const plain = '{"type":"doc"}';
+    phaseState.phasesByEntry = {
+      "entry-1": [{ ...phase, summaryOverride: null }],
+    };
+    render(
+      <DetailsTab
+        entry={{ ...entry, summary: summaryDocFromPlain(plain) }}
+        draftContextModeRef={{ current: entry.contextMode }}
+        summary={plain}
+        onSummaryChange={vi.fn()}
+        onContentChange={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByPlaceholderText("このフェーズ以降の概要..."),
+    ).toHaveValue(plain);
+    expect(screen.getByText(`Base: ${plain}`)).toBeInTheDocument();
+  });
+
   it("同じ平文の Phase プレビューと文書の base を差分として表示しない", () => {
     useCodexStore.setState({ previewPhaseByEntry: { [entry.id]: phase.id } });
-    const summary = summaryDocFromPlain(phase.summaryOverride ?? "");
+    const summary = phase.summaryOverride ?? "";
     const { container } = render(
       <DetailsTab
-        entry={{ ...entry, summary }}
+        entry={{ ...entry, summary: summaryDocFromPlain(summary) }}
         draftContextModeRef={{ current: entry.contextMode }}
         summary={summary}
         onSummaryChange={vi.fn()}
@@ -427,15 +447,15 @@ describe("DetailsTab Phase preview", () => {
         useCodexStore.setState({
           previewPhaseByEntry: { [entry.id]: phase.id },
         });
-      const summary = summaryDocFromPlain("テストの概要");
+      const summary = "テストの概要";
       phaseState.phasesByEntry = {
         "entry-1": [
-          { ...phase, summaryOverride: summaryDocFromPlain("一行目") },
+          { ...phase, summaryOverride: summaryDocFromPlain('{"type":"doc"}') },
         ],
       };
       render(
         <DetailsTab
-          entry={{ ...entry, summary }}
+          entry={{ ...entry, summary: summaryDocFromPlain(summary) }}
           draftContextModeRef={{ current: entry.contextMode }}
           summary={summary}
           onSummaryChange={vi.fn()}
@@ -446,12 +466,12 @@ describe("DetailsTab Phase preview", () => {
       const base = screen.getByText("Base: テストの概要");
       expect(base).toBeInTheDocument();
       if (preview) {
-        expect(screen.getByText("一行目")).toBeInTheDocument();
-        expect(base.parentElement).not.toHaveTextContent('"type":"doc"');
+        expect(screen.getByText('{"type":"doc"}')).toBeInTheDocument();
+        expect(base.parentElement).not.toHaveTextContent('"content":');
       } else {
         expect(
           screen.getByPlaceholderText("このフェーズ以降の概要..."),
-        ).toHaveValue(summaryDocFromPlain("一行目"));
+        ).toHaveValue('{"type":"doc"}');
       }
     },
   );

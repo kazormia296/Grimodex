@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodexEntry } from "../api";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { getCodexEntry } from "../api";
 import { inferReadings, listYomiHiddenIds } from "../codexYomi";
 import { useCodexStore } from "../codexStore";
@@ -175,6 +176,7 @@ vi.mock("./DetailsTab", () => ({
         value={props.summary}
         onChange={(event) => props.onSummaryChange(event.currentTarget.value)}
       />
+      <output data-testid="stored-summary">{props.entry.summary}</output>
       <output data-testid="draft-content">{props.entry.content}</output>
     </div>
   ),
@@ -267,6 +269,24 @@ describe("CodexDetailContent draft integrity", () => {
     });
     mockGetCodexEntry.mockResolvedValue(INITIAL_ENTRY);
   });
+
+  it.each(['{"type":"doc"}', "<甲>\n\n乙", "", null])(
+    "保存行と詳細欄の平文を分ける (%s)",
+    (plain) => {
+      const summary = plain === null ? null : summaryDocFromPlain(plain);
+      render(
+        <CodexDetailContent
+          entry={{ ...INITIAL_ENTRY, summary }}
+          onDelete={vi.fn()}
+        />,
+      );
+      expect(screen.getByTestId("draft-summary")).toHaveValue(plain ?? "");
+      expect(screen.getByTestId("stored-summary").textContent).toBe(
+        summary ?? "",
+      );
+      expect(useCodexStore.getState().updateText).not.toHaveBeenCalled();
+    },
+  );
 
   it("詳細タブの『タイムラインを開く』は timeline タブへの切り替えを通知する（DR-MP4-46、Q-G3）", () => {
     const onTabChange = vi.fn();

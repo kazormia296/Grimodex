@@ -99,6 +99,7 @@ import {
   registerDetailBodySave,
 } from "@/features/editor/centerBodyClaims";
 import { createCodexDraftBase, useCodexFieldDraft } from "./codexDraftRestore";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import {
@@ -222,7 +223,9 @@ export function CodexDetailContent({
     entry.type as CodexEntryType,
   );
   const [name, setName] = useState(entry.name);
-  const [summary, setSummary] = useState(entry.summary ?? "");
+  const [summary, setSummary] = useState(() =>
+    summaryPlain(entry.summary ?? ""),
+  );
   const [notes, setNotes] = useState(
     !entry.notes || entry.notes === "{}" ? "" : entry.notes,
   );
@@ -398,8 +401,8 @@ export function CodexDetailContent({
       loadedVersionRef.current = latest.version;
       draftBase.load(latest);
       showStructural(latest, preserveName ? { name: true } : {});
-      setSummary(latest.summary ?? "");
-      summaryRef.current = latest.summary ?? "";
+      summaryRef.current = summaryPlain(latest.summary ?? "");
+      setSummary(summaryRef.current);
       contentRef.current =
         !latest.content || latest.content === "{}" ? "" : latest.content;
       const latestNotes =
@@ -1587,7 +1590,6 @@ export function CodexDetailContent({
     ...entry,
     type,
     name,
-    summary,
     content: contentRef.current,
     notes,
     contextMode,
@@ -1805,7 +1807,9 @@ export function CodexDetailContent({
             readOnly={readOnly}
           />
         )}
-        {activeTab === "timeline" && <TimelineTab entry={draftEntry} />}
+        {activeTab === "timeline" && (
+          <TimelineTab entry={draftEntry} baseSummary={summary} />
+        )}
         {activeTab === "foreshadow" && (
           <ForeshadowTab codexEntryId={entry.id} />
         )}

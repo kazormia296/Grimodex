@@ -285,6 +285,43 @@ describe("TimelineTab", () => {
     expect(container.textContent).not.toContain('"type":"doc"');
   });
 
+  it.each([null, summaryDocFromPlain('{"type":"doc"}')])(
+    "継承・上書きの表示と露出文字数が一致する (%s)",
+    (summaryOverride) => {
+      const plain = '{"type":"doc"}';
+      mockPhaseState.phasesByEntry = {
+        "entry-1": [
+          {
+            id: "p",
+            entryId: "entry-1",
+            label: "P",
+            anchorNodeId: "scene-1",
+            summaryOverride,
+            contentOverride: null,
+            contextModeOverride: null,
+            version: 0,
+            createdAt: mockEntry.createdAt,
+            updatedAt: mockEntry.updatedAt,
+          },
+        ],
+      };
+      render(
+        <TimelineTab
+          entry={{
+            ...mockEntry,
+            summary: summaryDocFromPlain(summaryOverride ? "別" : plain),
+          }}
+        />,
+      );
+      expect(
+        screen.getByText(summaryOverride ? `「${plain}」` : plain),
+      ).toBeInTheDocument();
+      expect(screen.getByTestId("phase-exposure-ai")).toHaveTextContent(
+        `(〜${plain.length} 文字)`,
+      );
+    },
+  );
+
   describe("現在地マーカー", () => {
     const makePhase = (
       id: string,

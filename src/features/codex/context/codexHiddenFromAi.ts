@@ -1,6 +1,5 @@
 import { and, eq, inArray } from "drizzle-orm";
 import type { ChronicleCodexVisibility } from "@/../electron/shared/mastraRead/ports";
-import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import { db } from "@/db/client";
 import { codexEntries } from "@/db/schema";
 import { debugLog, errorDetail } from "@/lib/debugLog";
@@ -136,9 +135,7 @@ async function resolveVisibility(
     includeExposure: includeEvidence,
   });
   for (const id of decision.hidden) hidden.add(id);
-  for (const [id, text] of decision.texts) {
-    texts.set(id, { ...text, summary: summaryPlainOrNull(text.summary) });
-  }
+  for (const [id, text] of decision.texts) texts.set(id, text);
   const { released, anchor } = decision;
   if (input.withDetails && released.length > 0) {
     // 詳細は Phase の override と base の値から解決する（chat の sceneContextSource と同じ形）。

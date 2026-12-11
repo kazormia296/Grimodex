@@ -46,6 +46,7 @@ import { notifySameRendererDocumentWrite } from "@/features/concurrency/document
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { runOrdinaryTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
 import { treeStorageOf } from "@/features/editor/document/treeDocumentStorage";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { dropChangedSceneFiles, withSceneFiles } from "./renameSceneFiles";
 import { collectRenameWriteTargets } from "./renameWriteTargets";
 
@@ -180,7 +181,7 @@ export async function gatherRenameSources(
     }
   }
 
-  // --- codex entries: summary (plain), content & notes (PM docs) ---
+  // B0: summary offsets, forward and Undo all use the same display text.
   const entries = await listCodexEntriesForRename(projectId);
   for (const e of entries) {
     if (e.summary) {
@@ -189,7 +190,7 @@ export async function gatherRenameSources(
         refId: e.id,
         baseVersion: e.version,
         refLabel: e.name,
-        text: e.summary,
+        text: summaryPlain(e.summary),
       });
     }
     for (const [kind, raw] of [

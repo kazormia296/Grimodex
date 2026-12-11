@@ -27,6 +27,7 @@ export type {
 };
 
 export interface ResolvedCodexState {
+  /** 表示用の平文。保存値として解析し直さない。 */
   summary: string | null;
   content: string;
   contextMode: string;
@@ -245,13 +246,14 @@ function isAiVisibleMode(mode: string): boolean {
  * Phases は anchor シーン順にソート済みである前提。
  */
 export function computePhaseExposureBreakdown(input: {
+  /** Display text, including an unsaved Base draft. */
   baseSummary: string | null;
   baseContextMode: string;
   phases: CodexEntryPhase[];
 }): PhaseExposureBreakdown {
   const { baseSummary, baseContextMode, phases } = input;
   let currentMode = baseContextMode;
-  let currentSummary = summaryPlain(baseSummary ?? "");
+  let currentSummary = baseSummary ?? "";
   const baseIsAiVisible = isAiVisibleMode(baseContextMode);
   let maxChars = baseIsAiVisible ? currentSummary.length : 0;
 

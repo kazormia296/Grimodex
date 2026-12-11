@@ -208,20 +208,23 @@ describe("buildChildrenContext", () => {
     expect(buildChildrenContext([child], line.length)).toBe(line);
   });
 
-  it("uses resolved body when an empty document overrides a child summary", () => {
-    const resolved = new Map([
-      [
-        CHILD_A.id,
-        {
-          summary: summaryDocFromPlain(""),
-          content: '{"text":"テストの本文"}',
-        },
-      ],
-    ]);
-    expect(buildChildrenContext([CHILD_A], 1000, resolved)).toBe(
-      "  - ChildA: テストの本文",
-    );
-  });
+  it.each([
+    [null, "別本文"],
+    ["", "別本文"],
+    ['{"type":"doc"}', '{"type":"doc"}'],
+  ])(
+    "解決済みの概要と本文 fallback を表示長で計量する (%s)",
+    (summary, expected) => {
+      const resolved = new Map([
+        [CHILD_A.id, { summary, content: '{"text":"別本文"}' }],
+      ]);
+      const line = `  - ChildA: ${expected}`;
+      expect(buildChildrenContext([CHILD_A], line.length, resolved)).toBe(line);
+      expect(buildChildrenContext([CHILD_A], line.length - 1, resolved)).toBe(
+        "",
+      );
+    },
+  );
 
   it("stops adding entries when budget is exhausted", () => {
     // "  - ChildA: Child A summary" = 27 chars (with mock countTokens = s.length)

@@ -54,7 +54,10 @@ import { useCodexStore } from "../codexStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
-import { applyRenamePropagation } from "./renameEngine";
+import {
+  applyRenamePropagation,
+  prepareRenamePropagation,
+} from "./renameEngine";
 import type { RenameOccurrence, RenameSourceText } from "./detectOccurrences";
 
 const PROJECT_ID = "project-1";
@@ -154,6 +157,59 @@ beforeEach(() => {
 
 afterEach(() => {
   useGlobalHistoryStore.getState().clear();
+});
+
+it("概要の表示文字だけを検出し、forward と Undo は平文を渡す", async () => {
+  const marked = (text: string) =>
+    JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text,
+              marks: [{ type: "authorship", attrs: { traceId: "Alice" } }],
+            },
+          ],
+        },
+      ],
+    });
+  h.invoke.mockImplementation(async (command, { sql }) => {
+    if (command !== "db_execute")
+      return { maintenanceTransactionId: "tx", undoJournalId: "undo" };
+    if (!sql.includes('from "codex_entries"')) return { rows: [] };
+    return {
+      rows: sql.includes('"summary"')
+        ? [
+            ["a", "A", 3, marked("😺 Alice"), "", null],
+            ["b", "B", 3, marked("別"), "", null],
+          ]
+        : [["e1", "Bobby", "person", null, null, null, "mentioned"]],
+    };
+  });
+  const { occurrences } = await prepareRenamePropagation({
+    projectId: PROJECT_ID,
+    entryId: "e1",
+    oldName: "Alice",
+    newName: "Bobby",
+  });
+  expect(occurrences.map((o) => [o.source.refId, o.from, o.to])).toEqual([
+    ["a", 3, 8],
+  ]);
+  await apply(occurrences);
+  await useGlobalHistoryStore.getState().undo();
+  for (const [command, value] of [
+    ["codex_rename_apply", "😺 Bobby"],
+    ["codex_rename_undo", "😺 Alice"],
+  ]) {
+    expect(h.invoke).toHaveBeenCalledWith(command, {
+      payload: expect.objectContaining({
+        updates: [expect.objectContaining({ refId: "a", value })],
+      }),
+    });
+  }
 });
 
 describe("applyRenamePropagation の後の通知", () => {

@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // beat が AI へ送る Codex の要約は、作者が hidden（AI に秘匿）と印したものを含まない。
@@ -236,61 +237,67 @@ describe("buildBeatContextForGeneration — hidden の Codex", () => {
     editor.destroy();
   });
 
-  it("Phase で hidden が解除された項目は解決後の要約を渡す", async () => {
-    const now = "2026-01-01T00:00:00.000Z";
-    const node = (id: string, sortOrder: string) => ({
-      id,
-      projectId: "p1",
-      parentId: null,
-      nodeType: "scene" as const,
-      title: id,
-      synopsis: null,
-      intent: null,
-      sortOrder,
-      status: null,
-      storyTimeOrder: null,
-      storyTimeLabel: null,
-      povCharacterId: null,
-      locationId: null,
-      charCount: 0,
-      createdAt: now,
-      updatedAt: now,
-    });
-    usePhaseStore.setState({
-      sceneTimeIndex: buildSceneTimeIndex([
-        node("scene-1", "a0"),
-        node("scene-2", "a1"),
-      ]),
-      resolutionMode: "reading",
-    });
-    h.phases = [
-      {
-        id: "ph-rin",
-        entryId: "char-rin",
-        anchorNodeId: "scene-2",
-        label: "公開",
-        summaryOverride: "公開された要約",
-        contentOverride: null,
-        contextModeOverride: "mentioned",
-        version: 0,
+  it.each([null, summaryDocFromPlain('{"type":"doc"}')])(
+    "Phase で公開された項目は解決後の要約を渡す (%s)",
+    async (summaryOverride) => {
+      if (summaryOverride === null)
+        h.rows.find((row) => row.id === "char-rin")!.summary =
+          summaryDocFromPlain('{"type":"doc"}');
+      const now = "2026-01-01T00:00:00.000Z";
+      const node = (id: string, sortOrder: string) => ({
+        id,
+        projectId: "p1",
+        parentId: null,
+        nodeType: "scene" as const,
+        title: id,
+        synopsis: null,
+        intent: null,
+        sortOrder,
+        status: null,
+        storyTimeOrder: null,
+        storyTimeLabel: null,
+        povCharacterId: null,
+        locationId: null,
+        charCount: 0,
         createdAt: now,
         updatedAt: now,
-      },
-    ];
-    const editor = createEditorWithBeat([{ type: "text", text: "雨の夜" }]);
-    useCodexHighlightStore.setState({ matchedEntryIds: ["char-rin"] });
-    const result = await buildBeatContextForGeneration(
-      editor,
-      "b1",
-      "scene-2",
-      "p1",
-    );
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.ctx.codexSummaries).toBe("- 凛: 公開された要約");
-    }
-    editor.destroy();
-  });
+      });
+      usePhaseStore.setState({
+        sceneTimeIndex: buildSceneTimeIndex([
+          node("scene-1", "a0"),
+          node("scene-2", "a1"),
+        ]),
+        resolutionMode: "reading",
+      });
+      h.phases = [
+        {
+          id: "ph-rin",
+          entryId: "char-rin",
+          anchorNodeId: "scene-2",
+          label: "公開",
+          summaryOverride,
+          contentOverride: null,
+          contextModeOverride: "mentioned",
+          version: 0,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ];
+      const editor = createEditorWithBeat([{ type: "text", text: "雨の夜" }]);
+      useCodexHighlightStore.setState({ matchedEntryIds: ["char-rin"] });
+      const result = await buildBeatContextForGeneration(
+        editor,
+        "b1",
+        "scene-2",
+        "p1",
+      );
+      editor.destroy();
+      expect(result).toMatchObject({
+        ok: true,
+        ctx: { codexSummaries: '- 凛: {"type":"doc"}' },
+      });
+    },
+  );
 
   it("起点を失った hidden Phase を飛ばし、ビートには base の要約だけを渡す（N5）", async () => {
     const now = "2026-01-01T00:00:00.000Z";
