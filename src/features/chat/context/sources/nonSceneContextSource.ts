@@ -72,6 +72,8 @@ import {
   orderEntriesByIds,
   retryCodexVisibilityConflict,
   type CheckCodexVisibility,
+  type RetryCodexUse,
+  type RetrySelection,
   stripCodexContent,
   toCodexContextIndexEntries,
   uniqueIds,
@@ -94,6 +96,7 @@ export interface NonSceneContextCollection {
 }
 
 export interface AggregatedSceneInput {
+  onBeatPov?: (id: string) => void;
   anchorId: string;
   anchorTitle: string;
   descendants: TreeNodeData[];
@@ -121,6 +124,8 @@ export interface CodexScopeBlocks {
 }
 
 export interface NonSceneContextSourceDeps {
+  retryUse?: RetryCodexUse;
+  retrySelection?: RetrySelection;
   injectionExposure?: InjectionExposureEvidence;
   fetchProjectContext: (projectId: string) => Promise<ProjectContext | null>;
   listCodexEntries: (projectId: string) => Promise<CodexContextEntry[]>;
@@ -176,6 +181,7 @@ export interface NonSceneContextSourceDeps {
   loadMapBoardMarkdown: (
     request: NonSceneTurnContextRequest,
     entries: CodexNameLookupEntry[],
+    retryUse?: RetryCodexUse,
   ) => Promise<string | undefined>;
 }
 
@@ -269,6 +275,7 @@ function buildChildrenCtxForEntry(
   resolvedById?: ReadonlyMap<string, ResolvedCodexState>,
   exposure?: InjectionExposureEvidence,
   inFocus = false,
+  retryUse?: RetryCodexUse,
 ): string | undefined {
   const preset = entry.childrenBudget ?? "compact";
   if (preset === "none") return undefined;
@@ -295,6 +302,7 @@ function buildChildrenCtxForEntry(
     const lineTokens = countTokens(line);
     if (usedTokens + lineTokens > budget) break;
     if (AGENT_RUN_NOTIFY_ENABLED) childIds?.push(descendant.id);
+    retryUse?.used(descendant.id, inFocus ? "FOCUS" : `codex:${entry.id}`);
     lines.push(line);
     usedTokens += lineTokens;
   }
@@ -310,6 +318,7 @@ async function enrichWithCustomDetails<T extends CodexContext>(
   allEntries: readonly CodexNameLookupEntry[],
   resolvedById: ReadonlyMap<string, ResolvedCodexState>,
   deps: NonSceneContextSourceDeps,
+  inFocus = false,
 ): Promise<T[]> {
   if (entries.length === 0) return entries;
   const details = await deps.listContextDetails(
@@ -332,6 +341,11 @@ async function enrichWithCustomDetails<T extends CodexContext>(
         ? (allEntries.find((entry) => entry.id === effectiveValue)?.name ?? "")
         : detailValueToPlainText(effectiveValue);
     if (!value.trim()) continue;
+    if (detail.fieldType === "codex_reference")
+      deps.retryUse?.used(
+        effectiveValue,
+        inFocus ? "FOCUS" : `codex:${detail.entryId}`,
+      );
     const values = byEntryId.get(detail.entryId) ?? [];
     if (AGENT_RUN_NOTIFY_ENABLED && detail.fieldType === "codex_reference") {
       deps.injectionExposure?.referenceDetails.add(detail.entryId);
@@ -462,6 +476,7 @@ async function buildResolvedCodexScopeBlocks(input: {
     resolvedById,
     AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
     true,
+    deps.retryUse,
   );
   const aliases = parseAliases(selected.aliases);
   const tags = parseTags(selected.tagsCache);
@@ -487,6 +502,7 @@ async function buildResolvedCodexScopeBlocks(input: {
       [selected, ...identityEligibleEntries],
       resolvedById,
       deps,
+      true,
     )
   )[0]!;
 
@@ -572,8 +588,14 @@ export async function collectNonSceneContext(
   request: NonSceneTurnContextRequest,
   deps: NonSceneContextSourceDeps,
 ): Promise<NonSceneContextCollection> {
-  return retryCodexVisibilityConflict((check) =>
-    collectNonSceneAttempt(request, deps, check),
+  return retryCodexVisibilityConflict(
+    (check, retryUse) =>
+      collectNonSceneAttempt(
+        request,
+        retryUse ? { ...deps, retryUse } : deps,
+        check,
+      ),
+    deps.retrySelection,
   );
 }
 
@@ -825,6 +847,7 @@ async function collectNonSceneAttempt(
     );
     if (descendants.length > 0) {
       aggregate = await deps.buildAggregatedScene({
+        onBeatPov: deps.retryUse && ((id) => deps.retryUse!.used(id, "FOCUS")),
         anchorId: threadScope.threadId,
         anchorTitle: threadScope.title,
         descendants,
@@ -842,6 +865,7 @@ async function collectNonSceneAttempt(
     const anchor = allNodes.find((node) => node.id === folderScope.folderId);
     if (anchor) {
       aggregate = await deps.buildAggregatedScene({
+        onBeatPov: deps.retryUse && ((id) => deps.retryUse!.used(id, "L3")),
         anchorId: anchor.id,
         anchorTitle: anchor.title,
         descendants: getDescendantScenesInOrder(allNodes, anchor.id),
@@ -856,6 +880,7 @@ async function collectNonSceneAttempt(
     }
   } else if (request.scope.kind === "project") {
     aggregate = await deps.buildAggregatedScene({
+      onBeatPov: deps.retryUse && ((id) => deps.retryUse!.used(id, "L3")),
       anchorId: request.projectId,
       anchorTitle: project?.title ?? "Project",
       descendants: getAllProjectScenesInOrder(allNodes),
@@ -1092,6 +1117,8 @@ async function collectNonSceneAttempt(
       automaticChildExclusions,
       resolvedContexts.resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
+      false,
+      deps.retryUse,
     );
     const aliases = parseAliases(entry.aliases);
     const tags = parseTags(entry.tagsCache);
@@ -1258,6 +1285,8 @@ async function collectNonSceneAttempt(
       allPinnedIds,
       resolvedContexts.resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
+      false,
+      deps.retryUse,
     );
     return childrenContext ? { ...context, childrenContext } : context;
   });
@@ -1278,6 +1307,7 @@ async function collectNonSceneAttempt(
   const mapBoardMarkdown = await deps.loadMapBoardMarkdown(
     request,
     mapIdentityEligibleIndexEntries,
+    ...(deps.retryUse ? ([deps.retryUse] as const) : []),
   );
   let activeTabContent: BuildSystemPromptInput["activeTabContent"];
   try {
@@ -1364,6 +1394,19 @@ async function collectNonSceneAttempt(
     };
   }
 
+  if (deps.retryUse) {
+    const { used } = deps.retryUse;
+    if (codexBlocks) {
+      for (const entry of [
+        ...relatedIdentityEntries,
+        ...codexBlocks.relationExpanded,
+      ]) {
+        used(codexBlocks.selectedPinned.id, `codex:${entry.id}`);
+      }
+    }
+    if (activeTabContent?.type === "codex" && visibleActiveTabCodexId)
+      used(visibleActiveTabCodexId, "L3");
+  }
   return {
     promptInput: {
       approvedCodexRanker,

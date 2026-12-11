@@ -724,10 +724,19 @@ describe("useChatStore", () => {
     );
   });
 
-  it.each(["preview", "send", "agent"])(
-    "%s: 再読が2巡とも除外なら送信もプレビューへの公開もしない",
-    async (surface) => {
+  it.each(
+    ["preview", "send", "agent"].flatMap((surface) =>
+      ["hidden", "always"].map((mode) => ({ surface, mode })),
+    ),
+  )(
+    "$surface: 再読が再競合または再公開（$mode）なら送信もプレビューへの公開もしない",
+    async ({ surface, mode }) => {
       const api = await import("@/features/codex/api");
+      if (mode === "always") {
+        const actual =
+          await vi.importActual<typeof contextBuilder>("./contextBuilder");
+        mockBuildSystemPrompt.mockImplementationOnce(actual.buildSystemPrompt);
+      }
       const row = {
         id: "racing",
         projectId: session1.projectId,
@@ -742,7 +751,7 @@ describe("useChatStore", () => {
       const bodies = vi
         .mocked(api.listCodexEntriesForContextByIds)
         .mockResolvedValueOnce([{ ...row, contextMode: "hidden" }] as never)
-        .mockResolvedValueOnce([{ ...row, contextMode: "hidden" }] as never);
+        .mockResolvedValueOnce([{ ...row, contextMode: mode }] as never);
       const previous = useAiSettingsStore.getState().settings;
       useAiSettingsStore.setState({
         settings: {
