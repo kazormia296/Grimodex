@@ -50,6 +50,7 @@ import type { AiProvider } from "../types";
 import { estimateInputCost, formatCost } from "../modelPricing";
 import { CircularProgress } from "@/components/ui/circular-progress";
 import { getTypeLabel } from "../utils/typeLabels";
+import { ChatPillSummary } from "./ChatPillSummary";
 import { ContextPillGroup } from "./ContextPillGroup";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import { getChildrenFromArray } from "@/features/codex/childrenBudget";
@@ -279,12 +280,6 @@ export function ContextBar({
     : null;
   const isSelected = (kind: string, id: string) =>
     selectedItems === null || selectedItems.has(`${kind}:${id}`);
-  const resolvedSummaryFor = (id: string) => {
-    const payload = selectedItems?.get(`codex:${id}`);
-    return payload?.kind === "codex"
-      ? codexContextSummary(payload.entry)
-      : undefined;
-  };
   const pinnedEntries = candidatePinnedEntries.filter((entry) =>
     isSelected("codex", entry.id),
   );
@@ -332,6 +327,36 @@ export function ContextBar({
         viaParentName: entry.name,
       }));
   });
+
+  const pillProjects = new Map(
+    [...pinnedEntries, ...viaChildren.map(({ child }) => child)].map((e) => [
+      e.id,
+      e.projectId,
+    ]),
+  );
+  const resolvedSummaryFor = (id: string) => {
+    const payload = selectedItems?.get(`codex:${id}`);
+    const projectId = pillProjects.get(id);
+    if (projectId !== undefined) {
+      if (payload?.kind !== "codex" || payload.entry.relationVia) return "";
+      return (
+        <ChatPillSummary
+          key={JSON.stringify([
+            previewAuthorityKey,
+            projectId,
+            id,
+            payload.includePinnedExtras,
+          ])}
+          id={id}
+          projectId={projectId}
+          pinned={payload.includePinnedExtras}
+        />
+      );
+    }
+    return payload?.kind === "codex"
+      ? codexContextSummary(payload.entry)
+      : undefined;
+  };
 
   // 幅ベースのグルーピング判定
   const pillsColumnRef = useRef<HTMLDivElement>(null);

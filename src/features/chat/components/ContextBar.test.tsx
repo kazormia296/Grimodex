@@ -12,7 +12,10 @@ import {
 } from "../context/sources/sceneContextSource";
 import { createSceneTurnContextRequest } from "../context/turnContextRequest";
 import { buildSystemPrompt } from "../contextBuilder";
+import * as codexApi from "@/features/codex/api";
 import type { CodexEntry } from "@/features/codex/api";
+import * as phaseApi from "@/features/codex/phaseApi";
+import { usePhaseStore } from "@/features/codex/phaseStore";
 import type { PinnedCodexEntryWithData } from "../chatApi";
 import type { ChatPromptPreviewResult } from "../chatStore";
 import { useCodexStore } from "@/features/codex/codexStore";
@@ -33,10 +36,14 @@ vi.mock("../chatStore", () => ({
     (
       selector: (state: {
         buildPreviewPrompt: typeof chatStoreMocks.buildPreviewPrompt;
+        activeProjectId: string;
+        activeSceneId: string;
       }) => unknown,
     ) =>
       selector({
         buildPreviewPrompt: chatStoreMocks.buildPreviewPrompt,
+        activeProjectId: "p1",
+        activeSceneId: "s",
       }),
   ),
 }));
@@ -65,6 +72,7 @@ vi.mock("motion/react", async () => {
     motion: { div: el("div"), span: el("span") },
     AnimatePresence: ({ children }: { children: React.ReactNode }) => children,
     useReducedMotion: () => false,
+    useIsPresent: () => true,
   };
 });
 
@@ -972,7 +980,7 @@ describe("ContextBar グループ化", () => {
       expect(prompt).not.toContain(base.summary);
       const grouped = mode === "always";
       const onPin = vi.fn();
-      const { rerender } = render(
+      const { rerender, unmount } = render(
         <ContextBar
           {...defaultProps}
           detectedEntries={result.detectedEntries}
@@ -1021,32 +1029,59 @@ describe("ContextBar グループ化", () => {
         );
         return built;
       };
-      const built = await refreshPins();
-      for (const entry of [base, input, child]) {
-        const expected = phaseText.get(entry.id) || "入力本文";
-        expect(built.prompt).toContain(`Summary: ${expected}`);
-        expect(built.prompt).not.toContain(entry.summary);
-        const button = grouped
-          ? list.getByRole("button", { name: entry.name })
-          : list.getByTitle(entry.name);
-        await user.hover(button);
-        expect(screen.getByText(expected)).toBeVisible();
-        expect(screen.queryByText(entry.summary)).not.toBeInTheDocument();
-        if (entry === child) {
-          // ホバーしたまま明示的な空に切替。古い概要も Base への逆戻りも不可。
-          phaseText.set(child.id, "");
-          const next = await refreshPins();
-          expect(next.prompt).not.toContain(expected);
-          expect(
-            screen.getByRole("button", { name: "Open in Codex" }),
-          ).toBeVisible();
-          expect(screen.queryByText(expected)).not.toBeInTheDocument();
-          expect(screen.queryByText(child.summary)).not.toBeInTheDocument();
-        }
-        await user.unhover(button);
-        await waitFor(() =>
-          expect(screen.queryByText(expected)).not.toBeInTheDocument(),
+      const savedPhase = usePhaseStore.getState();
+      usePhaseStore.setState({
+        sceneTimeIndex: deps.getTemporalResolution(base.projectId)
+          .sceneTimeIndex,
+        resolutionMode: "reading",
+        projectResolutionModeMissing: false,
+      });
+      const bodies = vi
+        .spyOn(codexApi, "listCodexEntriesForContextByIds")
+        .mockImplementation(async (_, ids) =>
+          entries.filter((e) => ids.includes(e.id)),
         );
+      const phases = vi
+        .spyOn(phaseApi, "listPhasesByEntryIds")
+        .mockImplementation(async (ids) =>
+          (await deps.listPhases(ids)).filter((p) => ids.includes(p.entryId)),
+        );
+      try {
+        const built = await refreshPins();
+        for (const entry of [base, input, child]) {
+          const expected = phaseText.get(entry.id) || "入力本文";
+          expect(built.prompt).toContain(`Summary: ${expected}`);
+          expect(built.prompt).not.toContain(entry.summary);
+          const button = grouped
+            ? list.getByRole("button", { name: entry.name })
+            : list.getByTitle(entry.name);
+          await act(() => user.hover(button));
+          expect(await screen.findByText(expected)).toBeVisible();
+          expect(screen.queryByText(entry.summary)).not.toBeInTheDocument();
+          if (entry === child) {
+            // ホバーしたまま明示的な空に切替。古い概要も Base への逆戻りも不可。
+            phaseText.set(child.id, "");
+            await act(async () => {
+              usePhaseStore.setState({ phasesByEntry: { [child.id]: [] } });
+            });
+            const next = await refreshPins();
+            expect(next.prompt).not.toContain(expected);
+            expect(
+              screen.getByRole("button", { name: "Open in Codex" }),
+            ).toBeVisible();
+            expect(screen.queryByText(expected)).not.toBeInTheDocument();
+            expect(screen.queryByText(child.summary)).not.toBeInTheDocument();
+          }
+          await user.unhover(button);
+          await waitFor(() =>
+            expect(screen.queryByText(expected)).not.toBeInTheDocument(),
+          );
+        }
+      } finally {
+        unmount();
+        bodies.mockRestore();
+        phases.mockRestore();
+        usePhaseStore.setState(savedPhase);
       }
     },
   );
