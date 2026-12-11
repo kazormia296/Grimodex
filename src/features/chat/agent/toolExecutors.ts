@@ -1,3 +1,4 @@
+import i18next from "i18next";
 import { invoke } from "@/lib/tauri";
 import {
   getNode,
@@ -24,9 +25,11 @@ import {
 import { countTokens } from "../contextBuilder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
+  type MutationAuthority,
 } from "@/features/concurrency/mutationAuthority";
 import {
   readForeshadowListWithLabelsWire,
@@ -59,6 +62,7 @@ import {
   agentCreateCodexEntry,
   agentUpdateCodexEntry,
 } from "@/features/agent-writes/codex";
+import { getCodexEntryVersion } from "@/features/codex/version";
 import { agentCreateSnippet } from "@/features/agent-writes/snippet";
 import { agentMarkdownToProseMirrorJson } from "@/features/agent-writes/richTextInput";
 import {
@@ -492,10 +496,33 @@ function optionalMarkdownBody(value: unknown): string | undefined {
   return agentMarkdownToProseMirrorJson(value);
 }
 
+function isCurrentToolOwner(
+  owner: MutationAuthority,
+  loadedProjectId?: string | null,
+): boolean {
+  return (
+    isCurrentMutationAuthority(owner) &&
+    (loadedProjectId === undefined || getLoadedProjectId() === loadedProjectId)
+  );
+}
+
+function isCurrentCodexCreateOwner(owner?: MutationAuthority): boolean {
+  return (
+    !!owner?.projectId.trim() &&
+    !!owner.workspacePath?.trim() &&
+    owner.workspaceOpenRevision !== null &&
+    Number.isSafeInteger(owner.workspaceOpenRevision) &&
+    owner.workspaceOpenRevision >= 0 &&
+    isCurrentToolOwner(owner, owner.projectId)
+  );
+}
+
 async function createCodexEntryTool(
   params: Record<string, unknown>,
   requestId?: string,
   authorization?: AgentToolAuthorization,
+  context?: ChatToolRunContext,
+  owner?: MutationAuthority,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const type = String(params["type"] ?? "").trim();
   const name = String(params["name"] ?? "").trim();
@@ -516,7 +543,7 @@ async function createCodexEntryTool(
     if (!requestId) {
       throw new Error("create_codex_entry request identity is missing");
     }
-    const entry = await agentCreateCodexEntry(
+    const result = await agentCreateCodexEntry(
       {
         requestId,
         type,
@@ -539,14 +566,39 @@ async function createCodexEntryTool(
             mainOwnedProvenanceId: authorization.mainOwnedProvenanceId,
           }
         : undefined,
+      context?.includeSourceBasis === true,
     );
-    const content = { id: entry.id, name: entry.name, type: entry.type };
+    let content: { id: string; name: string; type: string };
+    const recorded = "entityId" in result;
+    if (recorded) {
+      const id = `codex-entry:${requestId}`;
+      if (
+        !owner ||
+        !isCurrentCodexCreateOwner(owner) ||
+        result.entityId !== id ||
+        !Number.isSafeInteger(result.version) ||
+        result.version <= 0
+      ) {
+        throw new Error(i18next.t("common.error"));
+      }
+      // Read outside the writer's body fence. Neither missing (0) nor rejection confirms a commit.
+      const version = await getCodexEntryVersion(owner.projectId, id).catch(
+        () => 0,
+      );
+      if (version !== result.version || !isCurrentCodexCreateOwner(owner)) {
+        throw new Error(i18next.t("common.error"));
+      }
+      content = { id, name, type };
+    } else {
+      content = { id: result.id, name: result.name, type: result.type };
+    }
     const json = JSON.stringify(content);
     return {
       name: "create_codex_entry",
       content,
-      summary: `Created codex entry '${entry.name}' (${entry.type})`,
+      summary: `Created codex entry '${content.name}' (${content.type})`,
       tokensUsed: countTokens(json),
+      ...(recorded ? { exposure: [] } : {}),
     };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -644,6 +696,7 @@ type Executor = (
   requestId?: string,
   authorization?: AgentToolAuthorization,
   context?: ChatToolRunContext,
+  owner?: MutationAuthority,
 ) => Promise<Omit<ToolResult, "toolCallId">>;
 
 // ---------------------------------------------------------------------------
@@ -1354,6 +1407,11 @@ export async function executeTool(
     const mutationAuthority = DURABLE_MUTATION_TOOLS.has(name)
       ? captureMutationAuthority(getCurrentProjectId(), getCurrentProjectId)
       : null;
+    // An unloaded project and the real default-project share the legacy write ID.
+    const receiptProjectId =
+      name === "create_codex_entry" && context?.includeSourceBasis === true
+        ? getLoadedProjectId()
+        : undefined;
     const requestId =
       mutationAuthority && authorization?.executionId
         ? await toolMutationRequestId({
@@ -1365,7 +1423,10 @@ export async function executeTool(
         : undefined;
     // SHA-256 yields before the domain writer captures its own Project. Do not
     // let a pre-switch tool call resume against a replacement Project/Workspace.
-    if (mutationAuthority && !isCurrentMutationAuthority(mutationAuthority)) {
+    if (
+      mutationAuthority &&
+      !isCurrentToolOwner(mutationAuthority, receiptProjectId)
+    ) {
       throw new Error("agent tool mutation authority changed");
     }
     const result = await executor(
@@ -1373,6 +1434,9 @@ export async function executeTool(
       requestId,
       boundAuthorization,
       context,
+      mutationAuthority && receiptProjectId === mutationAuthority.projectId
+        ? mutationAuthority
+        : undefined,
     );
     return { toolCallId, ...result };
   } catch (e) {
