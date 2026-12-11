@@ -190,6 +190,141 @@ fn escaped_quotes_backslashes_and_brackets_in_text_do_not_use_depth_budget() {
     assert_eq!(body(&raw, &[]), (Ok(None), vec![]));
 }
 
+fn paragraph(inline: &str) -> String {
+    format!(r#"{{"type":"doc","content":[{{"type":"paragraph","content":[{inline}]}}]}}"#)
+}
+
+#[test]
+fn split_emoji_is_a_document_limit_not_a_syntax_or_structure_error() {
+    let split = include_str!("../../tests/fixtures/codex_pm_split_emoji.json").trim_end();
+    assert_document_held(split, Held::Unsupported);
+    assert_document_held(&split[..split.len() - 1], Held::Invalid);
+    let blocks = split.strip_suffix("]}").unwrap();
+    for tail in [
+        r#",{"type":"text","text":"C"}]}"#,
+        ",]}",
+        "}}",
+        r#"],"type":"doc"}"#,
+    ] {
+        assert_document_held(&format!("{blocks}{tail}"), Held::Invalid);
+    }
+    for bad in [
+        r#"{"type":"text","text":42}"#,
+        r#"{"type":"hardBreak","marks":false}"#,
+    ] {
+        let half = r#"{"type":"text","text":"\uD800"}"#;
+        for children in [format!("{half},{bad}"), format!("{bad},{half}")] {
+            assert_document_held(&paragraph(&children), Held::Invalid);
+        }
+    }
+}
+
+#[test]
+fn unreadable_scalars_do_not_bypass_field_or_depth_rules() {
+    let mention = paragraph(r#"{"type":"mention","attrs":{"id":"\ud800"}}"#);
+    for (_, field, key) in FIELDS {
+        let reason = if field == Field::Body {
+            Held::Unsupported
+        } else {
+            Held::Invalid
+        };
+        assert_eq!(
+            project(field, key, Some("1"), None, &mention, &[row(0, 1)]),
+            (Err(reason), vec![Outcome::DocumentHeld])
+        );
+    }
+    for (quotes, reason) in [(29, Held::Invalid), (30, Held::Unsupported)] {
+        let open = r#"{"type":"blockquote","content":["#.repeat(quotes);
+        let close = "]}".repeat(quotes);
+        let raw = format!(
+            r#"{{"type":"doc","content":[{open}{{"type":"paragraph","content":[{{"type":"text","text":"\ud800"}}]}}{close},false]}}"#
+        );
+        assert_document_held(&raw, reason);
+    }
+}
+
+#[test]
+fn unpaired_units_in_attributes_and_keys_preserve_types_and_key_identity() {
+    for attrs in [
+        r#"{"source":"human","traceId":"\udfff"}"#,
+        r#"{"source":"human","\uD800":1,"\uD801":2,"�":3,"\\ud800":4,"\\xed\\xa0\\x80":5}"#,
+        r#"{"source":"human","traceId":"\ud800\ud800\u0041\udc00"}"#,
+    ] {
+        let text = format!(
+            r#"{{"type":"text","text":"AB","marks":[{{"type":"authorship","attrs":{attrs}}}]}}"#
+        );
+        assert_document_held(&paragraph(&text), Held::Unsupported);
+    }
+    for duplicate in [
+        r#""\uD8FF":1,"\ud8ff":2"#,
+        r#""😀":1,"\ud83d\ude00":2"#,
+        r#""source":"human","\u0073ource":"ai""#,
+    ] {
+        let text = format!(r#"{{"type":"text","text":"\ud800",{duplicate}}}"#);
+        assert_document_held(&paragraph(&text), Held::Invalid);
+    }
+    assert_document_held(&paragraph(r#"{"type":"\ud800","text":"A"}"#), Held::Invalid);
+}
+
+#[test]
+fn json_numbers_follow_the_saved_value_and_existing_attribute_domain() {
+    let marked = |n| {
+        paragraph(&format!(
+            r#"{{"type":"text","text":"A","marks":[{{"type":"authorship","attrs":{{"source":"human","originalLength":{n}}}}}]}}"#
+        ))
+    };
+    for n in ["null", "0", "9007199254740991"] {
+        assert_eq!(
+            body(&marked(n), &[row(0, 1)]),
+            (Ok(None), vec![Outcome::FullyCovered])
+        );
+    }
+    for n in [
+        "-0",
+        "9007199254740992",
+        "100000000000000000000",
+        "1.25",
+        "5e-324",
+        "1.7976931348623157e+308",
+        "1e400",
+    ] {
+        assert_document_held(&marked(n), Held::Unsupported);
+    }
+    for n in ["01", "1e", "1e+", "NaN", "Infinity", "+1", "1."] {
+        assert_document_held(&marked(n), Held::Invalid);
+    }
+    assert_document_held(&paragraph(r#"{"type":"text","text":1e400}"#), Held::Invalid);
+}
+
+#[test]
+fn scalar_strings_controls_whitespace_and_long_text_keep_their_exact_value() {
+    for text in [
+        "😀",
+        "\\ud800",
+        "\0\u{1f}\t\r\n\u{2028}\u{2029}\u{feff}",
+        &"x".repeat(65536),
+    ] {
+        let inline = json!({"type":"text","text":text});
+        let raw = format!(" \r\n{}\t", paragraph(&inline.to_string()));
+        let end = text.encode_utf16().count() as i64;
+        let candidate = body(&raw, &[row(0, end)]).0.unwrap().unwrap();
+        assert_eq!(candidate["content"][0]["content"][0]["text"], text);
+    }
+    let paired = paragraph(r#"{"type":"text","text":"\uD83D\uDE00"}"#);
+    assert_eq!(body(&paired, &[row(0, 2)]).1, [Outcome::New]);
+    for raw in [
+        format!("\u{feff}{paired}"),
+        format!("{paired}\u{a0}"),
+        format!("{paired}//x"),
+    ] {
+        assert_document_held(&raw, Held::Invalid);
+    }
+    for bad in ["\u{0}", "\n", r"\u12xz", r"\x20", r"\v"] {
+        let raw = paragraph(&format!(r#"{{"type":"text","text":"\ud800{bad}"}}"#));
+        assert_document_held(&raw, Held::Invalid);
+    }
+}
+
 #[test]
 fn ambiguous_source_model_or_binding_never_paints() {
     let cases = cases();

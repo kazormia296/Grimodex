@@ -45,7 +45,7 @@ pub(crate) fn project(
     rows: &[LegacyRow<'_>],
 ) -> Projection {
     let held = |reason| (Err(reason), vec![Outcome::DocumentHeld; rows.len()]);
-    let doc = match unique_json::parse(raw) {
+    let doc = match unique_json::parse(field, raw) {
         Ok(doc) => doc,
         Err(reason) => return held(reason),
     };

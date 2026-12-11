@@ -7,6 +7,7 @@ import { Transform } from "@tiptap/pm/transform";
 import { describe, expect, it, vi } from "vitest";
 import { CodexContentEditor } from "@/features/codex/components/CodexContentEditor";
 import cases from "../../../src-tauri/crates/grimodex-core/tests/fixtures/codex_pm_projection.json";
+import splitEmojiRaw from "../../../src-tauri/crates/grimodex-core/tests/fixtures/codex_pm_split_emoji.json?raw";
 import {
   centralSchema,
   readCheckedStoredBody,
@@ -159,6 +160,100 @@ describe("Codex の合成投影候補", () => {
       );
       reopened.check();
       expect(reopened.toJSON()).toEqual(input);
+    } finally {
+      unmount();
+    }
+  });
+
+  it("basic で絵文字の前半だけを太字にしても、両方の text と印が保存・再読込できる", () => {
+    const { editor, saved, unmount } = openDetail("😀", true);
+    const raw = splitEmojiRaw.trimEnd();
+    try {
+      act(() =>
+        editor.view.dispatch(
+          editor.state.tr.addMark(1, 2, editor.schema.marks.bold.create()),
+        ),
+      );
+      editor.state.doc.check();
+      expect(saved.mock.lastCall![0]).toBe(raw);
+    } finally {
+      unmount();
+    }
+    const reopened = openDetail(raw, true);
+    try {
+      reopened.editor.state.doc.check();
+      expect(reopened.editor.state.doc.textContent).toBe("😀");
+      expect(JSON.stringify(reopened.editor.getJSON())).toBe(raw);
+    } finally {
+      reopened.unmount();
+    }
+  });
+
+  it.each([null, "f"])(
+    "中央の本体・Phase でも分割した絵文字を保存できる (phase=%s)",
+    async (phaseId) => {
+      const doc = centralRead(splitEmojiRaw);
+      const raw = await centralSave(doc, phaseId);
+      const reopened = centralRead(raw);
+      expect(reopened.eq(doc)).toBe(true);
+      expect(reopened.firstChild!.toJSON().content).toEqual(
+        JSON.parse(splitEmojiRaw).content[0].content,
+      );
+    },
+  );
+
+  it("JS が読める綴りと保存で出る綴りを区別する", () => {
+    expect(
+      JSON.stringify(JSON.parse(String.raw`{"\ud800":1,"\uD800":2}`)),
+    ).toBe(String.raw`{"\ud800":2}`);
+    expect(JSON.stringify([JSON.parse("1e400"), -0, undefined])).toBe(
+      "[null,0,null]",
+    );
+    expect(JSON.stringify({ a: undefined })).toBe("{}");
+    expect(() => JSON.stringify(1n)).toThrow(TypeError);
+    for (const raw of ["\ufeff{}", "{}\u00a0", "[1,]", '"\n"']) {
+      expect(() => JSON.parse(raw)).toThrow(SyntaxError);
+    }
+  });
+
+  it("basic の本文と既存印の属性が JS の保存表現で往復する", () => {
+    const { editor, unmount } = openDetail("", true);
+    try {
+      const { schema } = editor;
+      const text =
+        "\\ud800\u0000\u001f\t\r\n\u2028\u2029\ufeff" + "x".repeat(65536);
+      for (const n of [
+        -0,
+        1.25,
+        Number.MAX_SAFE_INTEGER,
+        2 ** 53,
+        1e20,
+        Number.MIN_VALUE,
+        Number.MAX_VALUE,
+        Infinity,
+      ]) {
+        const mark = schema.marks.authorship.create({
+          source: "human",
+          traceId: "\udfff",
+          originalLength: n,
+        });
+        const doc = schema.node(
+          "doc",
+          null,
+          schema.node("paragraph", null, schema.text(text, [mark])),
+        );
+        doc.check();
+        const raw = JSON.stringify(doc.toJSON());
+        const loaded = schema.nodeFromJSON(JSON.parse(` \t${raw}\r\n`));
+        loaded.check();
+        expect(loaded.textContent).toBe(text);
+        const attrs = loaded.firstChild!.firstChild!.marks[0].attrs;
+        expect(attrs.traceId).toBe("\udfff");
+        expect(attrs.originalLength).toBe(
+          n === Infinity ? null : n === 0 ? 0 : n,
+        );
+        expect(JSON.stringify(loaded.toJSON())).toBe(raw);
+      }
     } finally {
       unmount();
     }
