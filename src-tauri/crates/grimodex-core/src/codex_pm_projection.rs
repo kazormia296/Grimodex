@@ -1,8 +1,11 @@
 //! 一文書の候補と旧行別の診断だけを作る。保存・再適用はしない。
-use crate::codex_pm_domain::{inspect, Field, Run};
+mod unique_json;
+
+use crate::codex_pm_domain::{inspect, Field, Held, Run};
 use crate::projection_range_plan::{plan, Coverage, Document, Outcome, Row};
 use serde_json::{json, Value};
 use std::ops::Range;
+use unique_json::UniqueValue;
 
 pub(crate) struct LegacyRow<'a> {
     pub(crate) range: Row<'a>,
@@ -30,6 +33,9 @@ impl LegacyRow<'_> {
     }
 }
 
+/// 文書単位の結果（候補・無変更・保留理由）と、入力順の行別結果。
+pub(crate) type Projection = (Result<Option<Value>, Held>, Vec<Outcome>);
+
 /// storage_key は作品・所有者を含む確認済みの格納先。欄種別や版を本文から逆算しない。
 pub(crate) fn project(
     field: Field,
@@ -38,13 +44,14 @@ pub(crate) fn project(
     content_digest: Option<&str>,
     raw: &str,
     rows: &[LegacyRow<'_>],
-) -> (Option<Value>, Vec<Outcome>) {
-    let held = || (None, vec![Outcome::DocumentHeld; rows.len()]);
-    let Ok(doc) = serde_json::from_str::<Value>(raw) else {
-        return held();
+) -> Projection {
+    let held = |reason| (Err(reason), vec![Outcome::DocumentHeld; rows.len()]);
+    let Ok(UniqueValue(doc)) = serde_json::from_str(raw) else {
+        return held(Held::Invalid);
     };
-    let Ok(runs) = inspect(field, &doc) else {
-        return held();
+    let runs = match inspect(field, &doc) {
+        Ok(runs) => runs,
+        Err(reason) => return held(reason),
     };
     let coverage: Vec<_> = runs
         .iter()
@@ -83,7 +90,7 @@ pub(crate) fn project(
         .map(|(r, _)| (r.range.from..r.range.to, r.mark()))
         .collect();
     if writes.is_empty() {
-        return (None, outcomes);
+        return (Ok(None), outcomes);
     }
     writes.sort_unstable_by_key(|(r, _)| r.start);
     // 同じ属性の隣接行は、行別結果を残し、text の切れ目にはしない。
@@ -101,11 +108,13 @@ pub(crate) fn project(
         &mut writes.as_slice(),
     )
     .is_none()
-        || inspect(field, &candidate).is_err()
     {
-        return held();
+        return held(Held::Invalid);
     }
-    (Some(candidate), outcomes)
+    if let Err(reason) = inspect(field, &candidate) {
+        return held(reason);
+    }
+    (Ok(Some(candidate)), outcomes)
 }
 
 type Write = (Range<i64>, Value);

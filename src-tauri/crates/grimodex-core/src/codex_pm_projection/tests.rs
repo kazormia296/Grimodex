@@ -51,11 +51,7 @@ fn rows<'a>(case: &'a Value, key: &'static str) -> Vec<LegacyRow<'a>> {
 fn exact_candidates_and_outcomes_for_each_storage_field() {
     let cases = cases();
     assert_eq!(cases.as_object().unwrap().len(), 2);
-    for (name, field, key) in [
-        ("body", Field::Body, "p/e/body"),
-        ("body", Field::Body, "p/e/phase/f/body"),
-        ("basic", Field::Basic, "p/e/detail/d"),
-    ] {
+    for (name, field, key) in FIELDS {
         let c = &cases[name];
         let (candidate, results) = project(
             field,
@@ -70,11 +66,17 @@ fn exact_candidates_and_outcomes_for_each_storage_field() {
             c["outcomes"],
             "{key}"
         );
-        assert_eq!(candidate.as_ref(), Some(&c["candidate"]), "{key}");
+        assert_eq!(candidate, Ok(Some(c["candidate"].clone())), "{key}");
     }
 }
 
-fn body(raw: &str, rows: &[LegacyRow<'_>]) -> (Option<Value>, Vec<Outcome>) {
+const FIELDS: [(&str, Field, &str); 3] = [
+    ("body", Field::Body, "p/e/body"),
+    ("body", Field::Body, "p/e/phase/f/body"),
+    ("basic", Field::Basic, "p/e/detail/d"),
+];
+
+fn body(raw: &str, rows: &[LegacyRow<'_>]) -> Projection {
     project(Field::Body, "p/e/body", Some("1"), None, raw, rows)
 }
 
@@ -83,16 +85,19 @@ fn no_candidate_for_covered_rows_or_after_five_new_characters() {
     let cases = cases();
     let c = &cases["body"];
     let rows = rows(c, "p/e/body");
-    let mut doc = body(&c["input"].to_string(), &rows).0.unwrap();
+    let mut doc = body(&c["input"].to_string(), &rows).0.unwrap().unwrap();
     let content = serde_json::to_string_pretty(&doc["content"]).unwrap();
     let pretty = format!(r#"{{ "content": {content}, "type": "doc" }}"#);
-    assert_eq!(body(&pretty, &rows), (None, vec![Outcome::FullyCovered; 3]));
+    assert_eq!(
+        body(&pretty, &rows),
+        (Ok(None), vec![Outcome::FullyCovered; 3])
+    );
     let inserted = json!({"text":"abcde", "type":"text"});
     doc["content"][0]["content"]
         .as_array_mut()
         .unwrap()
         .insert(0, inserted.clone());
-    assert_eq!(body(&doc.to_string(), &[]), (None, vec![]));
+    assert_eq!(body(&doc.to_string(), &[]), (Ok(None), vec![]));
     assert_eq!(doc["content"][0]["content"][0], inserted);
 }
 
@@ -102,7 +107,7 @@ fn malformed_tail_or_wrong_schema_holds_even_good_prefix() {
     let c = &cases["body"];
     let rows = rows(c, "p/e/body");
     let raw = c["input"].to_string();
-    let held = (None, vec![Outcome::DocumentHeld; 3]);
+    let held = (Err(Held::Invalid), vec![Outcome::DocumentHeld; 3]);
     assert_eq!(
         project(Field::Basic, "p/e/body", Some("1"), None, &raw, &rows),
         held
@@ -115,6 +120,39 @@ fn malformed_tail_or_wrong_schema_holds_even_good_prefix() {
     for raw in [&doc.to_string(), "{", "null", "<p>A</p>"] {
         assert_eq!(body(raw, &rows), held);
     }
+}
+
+fn assert_document_held(raw: &str, reason: Held) {
+    for (_, field, key) in FIELDS {
+        let mut rows = [row(0, 1), row(1, 2)];
+        for r in &mut rows {
+            r.range.field = Some(key);
+        }
+        for spans in [rows.as_slice(), &[]] {
+            let (doc, results) = project(field, key, Some("1"), None, raw, spans);
+            assert_eq!(doc.as_ref(), Err(&reason), "{key}: {raw}");
+            assert_eq!(results, vec![Outcome::DocumentHeld; spans.len()], "{key}");
+        }
+    }
+}
+
+#[test]
+fn duplicate_keys_hold_the_whole_document_before_values_are_lost() {
+    for raw in [
+        r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"AB","marks":[{"type":"authorship","attrs":{"source":"human"}}],"marks":[]}]}]}"#,
+        r#"{"type":"doc","content":[],"content":[{"type":"paragraph","content":[{"type":"text","text":"AB"}]}]}"#,
+        r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"AB"},{"type":"text","text":"C","marks":[{"type":"authorship","attrs":{"source":"human","\u0073ource":"ai"}}]}]}]}"#,
+    ] {
+        assert_document_held(raw, Held::Invalid);
+    }
+}
+
+#[test]
+fn document_hold_reason_distinguishes_unsupported_from_invalid() {
+    let quote = r#"{"type":"doc","content":[{"type":"blockquote","content":[{"type":"paragraph","content":[{"type":"text","text":"A"}]}]}]}"#;
+    let invalid = r#"{"type":"doc","content":[{"type":"text","text":"A"}]}"#;
+    assert_document_held(quote, Held::Unsupported);
+    assert_document_held(invalid, Held::Invalid);
 }
 
 #[test]
@@ -135,12 +173,15 @@ fn ambiguous_source_model_or_binding_never_paints() {
                     ..row(0, 1)
                 }]
             ),
-            (None, vec![Outcome::IncompatibleAttributes])
+            (Ok(None), vec![Outcome::IncompatibleAttributes])
         );
     }
     let mut r = row(0, 1);
     r.range.version = None;
-    assert_eq!(body(&raw, &[r]), (None, vec![Outcome::UnconfirmedBasis]));
+    assert_eq!(
+        body(&raw, &[r]),
+        (Ok(None), vec![Outcome::UnconfirmedBasis])
+    );
 }
 
 #[test]
@@ -164,7 +205,7 @@ fn invalid_overlapping_and_empty_rows_do_not_change_independent_candidate() {
             InvalidRange
         ]
     );
-    assert_eq!(candidate.as_ref(), Some(&c["candidate"]));
+    assert_eq!(candidate, Ok(Some(c["candidate"].clone())));
 }
 
 #[test]
@@ -176,7 +217,7 @@ fn only_necessary_cuts_even_for_many_adjacent_reversed_rows() {
     let (doc, results) = body(&raw, &rows);
     assert_eq!(results.len(), n);
     assert!(results.iter().all(|r| *r == Outcome::New));
-    let doc = doc.unwrap();
+    let doc = doc.unwrap().unwrap();
     let children = doc["content"][0]["content"].as_array().unwrap();
     assert_eq!(children.len(), 1);
     assert_eq!(children[0]["text"], text);
