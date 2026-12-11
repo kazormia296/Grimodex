@@ -298,9 +298,11 @@ export function ContextBar({
   // M10: detected/always は icon 列を持たない projection 行。ピルのホバー
   // ポップオーバーに出すアイコンは codexStore の全列行から補完する
   // (store 未 hydrate 時は従来の色ドット表示にフォールバック)。
-  const fullEntryById = new Map(allCodexEntries.map((e) => [e.id, e]));
-  const toPillEntry = (e: CodexContextEntry): CodexPillEntry =>
-    fullEntryById.get(e.id) ?? e;
+  const iconById = new Map(allCodexEntries.map((e) => [e.id, e.icon]));
+  const toPillEntry = (e: CodexContextEntry): CodexPillEntry => {
+    const icon = iconById.get(e.id);
+    return icon === undefined ? e : { ...e, icon };
+  };
 
   // via表示の子エントリを計算（既に pinned/detected/always に含まれるものと dismissed は除外）
   const alreadyShownIds = new Set([
