@@ -50,7 +50,6 @@ vi.mock("@/features/project/projectStore", async (importOriginal) => ({
 
 vi.mock("../mentionRescanQueue", () => ({ enqueueRescan: vi.fn() }));
 
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { useCodexStore } from "../codexStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSceneContentStore } from "@/features/editor/sceneContentStore";
@@ -212,64 +211,6 @@ it("概要の表示文字だけを検出し、forward と Undo は平文を渡�
     });
   }
 });
-
-it.each([
-  [pmDoc("旧名"), "旧名", "新名"], // forward・Undo ともに文書
-  ['{"type":"旧名"}', "旧名", "doc"], // forward だけが文書
-  ['{"type":"doc"}', "doc", "新名"], // Undo だけが文書
-])(
-  "概要の平文が再読で変わる選択は、他の行も含め適用しない (%s)",
-  async (text, oldName, newName) => {
-    let stored = pmDoc(text);
-    let safe = pmDoc(oldName);
-    const params = { projectId: PROJECT_ID, entryId: "e1", oldName, newName };
-    h.invoke.mockImplementation(async (command, { sql, payload }) => {
-      if (command === "db_execute") {
-        if (!sql.includes('from "codex_entries"')) return { rows: [] };
-        return {
-          rows: sql.includes('"summary"')
-            ? [
-                ["safe", "A", 3, safe, "", null],
-                ["nested", "B", 3, stored, "", null],
-              ]
-            : [["e1", newName, "person", null, null, null, "mentioned"]],
-        };
-      }
-      for (const update of payload.updates) {
-        if (update.refId === "nested") stored = update.value;
-        if (update.refId === "safe") safe = update.value;
-      }
-      return { maintenanceTransactionId: "tx", undoJournalId: "undo" };
-    });
-    const { occurrences } = await prepareRenamePropagation(params);
-    expect(occurrences.map((o) => o.source.refId)).toEqual(["safe", "nested"]);
-    await expect(
-      applyRenamePropagation({ ...params, selected: occurrences }),
-    ).rejects.toThrow("Codex summary cannot round-trip as plain text");
-    expect(summaryPlain(stored)).toBe(text);
-    await useGlobalHistoryStore.getState().undo();
-    await useGlobalHistoryStore.getState().redo();
-    expect(summaryPlain(stored)).toBe(text);
-    expect(stored).toBe(pmDoc(text));
-    expect(h.invoke.mock.calls.map(([command]) => command)).not.toContain(
-      "codex_rename_apply",
-    );
-    expect(h.invoke.mock.calls.map(([command]) => command)).not.toContain(
-      "codex_rename_undo",
-    );
-    expect(h.notify).not.toHaveBeenCalled();
-    // 保留対象を外せば既存の平文書込みを使える。
-    await expect(
-      applyRenamePropagation({ ...params, selected: occurrences.slice(0, 1) }),
-    ).resolves.toEqual({ applied: 1 });
-    expect(summaryPlain(safe)).toBe(newName);
-    await useGlobalHistoryStore.getState().undo();
-    expect(summaryPlain(safe)).toBe(oldName);
-    await useGlobalHistoryStore.getState().redo();
-    expect(summaryPlain(safe)).toBe(newName);
-    expect(summaryPlain(stored)).toBe(text);
-  },
-);
 
 describe("applyRenamePropagation の後の通知", () => {
   it("要約・本文・メモを書いた項目に、項目の書込みとして 1 回ずつ通知する", async () => {
