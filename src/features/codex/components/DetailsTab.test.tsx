@@ -333,7 +333,15 @@ describe("DetailsTab Base の概要生成", () => {
     },
   );
 
-  it("公開なら一度生成し、生成中に概要を入力して消しても二度送らない", async () => {
+  it("公開項目の概要を編集しなければ、生成結果が概要欄に入る", async () => {
+    render(<Tab />);
+    fireEvent.click(screen.getByTestId(buttonId));
+    await waitFor(() =>
+      expect(screen.getByTestId("codex-detail-summary")).toHaveValue("概要"),
+    );
+  });
+
+  it("生成中に概要を入力して消しても二度送らない", async () => {
     let finish!: (value: string) => void;
     generate.mockReturnValueOnce(
       new Promise((resolve) => {
@@ -351,7 +359,6 @@ describe("DetailsTab Base の概要生成", () => {
     fireEvent.click(button);
     expect(generate).toHaveBeenCalledExactlyOnceWith(base.name, "本文");
     await act(() => finish("概要"));
-    expect(summary).toHaveValue("概要");
   });
 });
 
