@@ -46,8 +46,20 @@ interface BeforeState {
   version: number;
 }
 
+interface DialogAttempt {
+  key: string;
+  assertCurrent: () => void;
+}
+
+const pendingDialogs = new Map<string, () => Promise<ApplyResult>>();
+
+export function retryAiTreeDialogPlan(key: string) {
+  return pendingDialogs.get(key)?.();
+}
+
 interface InitialTreePlanAttempt {
   requestId: string;
+  sessionId: string;
   updatedAt: string;
   createdIds: Array<[string, string]>;
 }
@@ -135,9 +147,10 @@ export async function applyAiTreePlan(
 export async function applyAiTreeDialogPlan(
   plan: AiTreePlan,
   ctx: ApplyContext,
+  dialog?: DialogAttempt,
 ): Promise<ApplyResult> {
   return runTreeTopologyMutation(() =>
-    applyAiTreePlanWithAuthority(plan, ctx, "ai_tree_dialog_apply"),
+    applyAiTreePlanWithAuthority(plan, ctx, "ai_tree_dialog_apply", dialog),
   );
 }
 
@@ -145,6 +158,7 @@ async function applyAiTreePlanWithAuthority(
   plan: AiTreePlan,
   ctx: ApplyContext,
   initialCommand: "ai_tree_plan_apply" | "ai_tree_dialog_apply",
+  dialog?: DialogAttempt,
 ): Promise<ApplyResult> {
   const nodes = useTreeStore.getState().nodes;
   const v = validateAiTreePlan(plan, nodes, ctx.projectId, ctx.scope);
@@ -225,6 +239,7 @@ async function applyAiTreePlanWithAuthority(
     initialSignature,
     (requestId) => ({
       requestId: ctx.requestId ?? requestId,
+      sessionId: getRecorderSessionId(),
       updatedAt: new Date().toISOString(),
       createdIds: [...v.tempIds].map((tempId) => [tempId, crypto.randomUUID()]),
     }),
@@ -294,6 +309,22 @@ async function applyAiTreePlanWithAuthority(
   const undoRequests =
     createPendingCreateRequestRegistry<Record<string, unknown>>();
 
+  // 初回に検査した計画・配置・OCC 版をそのまま使う。受領回収時の木では再検査しない。
+  let retrying: Promise<ApplyResult> | undefined;
+  const retry = () => {
+    dialog?.assertCurrent();
+    return (retrying ??= runTreeTopologyMutation(applyInitial).finally(() => {
+      retrying = undefined;
+    }));
+  };
+  const releaseInitial = () => {
+    pendingInitialTreePlanAttempts.release(initialRequest);
+    if (dialog && pendingDialogs.get(dialog.key) === retry) {
+      pendingDialogs.delete(dialog.key);
+    }
+    dialog = undefined;
+  };
+
   const runForwardBatch = async () => {
     return runOrdinaryTimelapseMutation(ctx.projectId, async () => {
       const redo = originalMaintenanceTransactionId !== null;
@@ -324,7 +355,7 @@ async function applyAiTreePlanWithAuthority(
       const payload = redoRequest?.payload ?? {
         requestId: initialRequest.payload.requestId,
         projectId: ctx.projectId,
-        sessionId: getRecorderSessionId(),
+        sessionId: initialRequest.payload.sessionId,
         surface: "in-app-agent",
         kind: plan.kind,
         updatedAt: initialRequest.payload.updatedAt,
@@ -404,7 +435,7 @@ async function applyAiTreePlanWithAuthority(
         if (!redo) {
           originalMaintenanceTransactionId = receipt.maintenanceTransactionId;
           originalUndoJournalId = receipt.undoJournalId;
-          pendingInitialTreePlanAttempts.release(initialRequest);
+          releaseInitial();
         } else if (redoRequest) {
           redoRequests.release(redoRequest);
         }
@@ -416,8 +447,10 @@ async function applyAiTreePlanWithAuthority(
           if (redoRequest) {
             redoRequests.release(redoRequest);
           } else {
-            pendingInitialTreePlanAttempts.release(initialRequest);
+            releaseInitial();
           }
+        } else if (!redo && dialog) {
+          pendingDialogs.set(dialog.key, retry);
         }
         throw error;
       }
@@ -502,37 +535,40 @@ async function applyAiTreePlanWithAuthority(
     });
   };
 
-  // ── forward 適用 ─────────────────────────────────────────────────
-  await runForwardBatch();
+  return applyInitial();
 
-  // Domain更新 + change_event + undo_journal + Change Feed は Native writer で同一 tx 済み。
-  // reload の成否に依存せず composite undo push を必ず行う(M1)。
+  async function applyInitial(): Promise<ApplyResult> {
+    await runForwardBatch();
 
-  // ── 単一 composite undo を push(redo は forward を直接再実行=二重 push 回避) ──
-  if (!useGlobalHistoryStore.getState().isReplaying) {
-    // 作った node の付箋は削除の cascade で消えるため控える（付箋があれば Native が断る）。
-    const stickies = createOwnerStickyMemory(ctx.projectId);
-    useGlobalHistoryStore.getState().push({
-      kind: "scenes",
-      label:
-        plan.kind === "scaffold"
-          ? i18next.t("aiTree.historyScaffold")
-          : i18next.t("aiTree.historyReorganize"),
-      undo: async () => {
-        for (const id of createdIds) {
-          await stickies.capture(id, treeStickyKeys(id));
-        }
-        await runTreeTopologyMutation(runUndoBatch);
-      },
-      redo: async () => {
-        await runTreeTopologyMutation(runForwardBatch);
-        for (const id of createdIds) await stickies.restore(id);
-      },
-    });
+    // Domain更新 + change_event + undo_journal + Change Feed は Native writer で同一 tx 済み。
+    // reload の成否に依存せず composite undo push を必ず行う(M1)。
+
+    // ── 単一 composite undo を push(redo は forward を直接再実行=二重 push 回避) ──
+    if (!useGlobalHistoryStore.getState().isReplaying) {
+      // 作った node の付箋は削除の cascade で消えるため控える（付箋があれば Native が断る）。
+      const stickies = createOwnerStickyMemory(ctx.projectId);
+      useGlobalHistoryStore.getState().push({
+        kind: "scenes",
+        label:
+          plan.kind === "scaffold"
+            ? i18next.t("aiTree.historyScaffold")
+            : i18next.t("aiTree.historyReorganize"),
+        undo: async () => {
+          for (const id of createdIds) {
+            await stickies.capture(id, treeStickyKeys(id));
+          }
+          await runTreeTopologyMutation(runUndoBatch);
+        },
+        redo: async () => {
+          await runTreeTopologyMutation(runForwardBatch);
+          for (const id of createdIds) await stickies.restore(id);
+        },
+      });
+    }
+
+    if (!originalUndoJournalId) {
+      throw new Error("AI tree plan Native undo receipt is unavailable");
+    }
+    return { createdIds, movedIds, renamedIds, undoId: originalUndoJournalId };
   }
-
-  if (!originalUndoJournalId) {
-    throw new Error("AI tree plan Native undo receipt is unavailable");
-  }
-  return { createdIds, movedIds, renamedIds, undoId: originalUndoJournalId };
 }

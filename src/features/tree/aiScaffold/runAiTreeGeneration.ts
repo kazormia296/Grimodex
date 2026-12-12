@@ -17,7 +17,7 @@ import {
   buildOutlineContext,
   stripSynopsisIfDisabled,
 } from "./generate";
-import { applyAiTreeDialogPlan } from "./applyPlan";
+import { applyAiTreeDialogPlan, retryAiTreeDialogPlan } from "./applyPlan";
 import { collectDescendants } from "./validate";
 import type { AiTreeScope, ApplyResult } from "./types";
 
@@ -42,8 +42,19 @@ export async function runAiTreeGeneration(
     throw new Error("bodyWrite policy is disabled");
   }
 
+  const projectId = getCurrentProjectId();
+  const key = JSON.stringify([
+    projectId,
+    input.mode,
+    input.rootRef,
+    input.instruction,
+    input.withSynopsis,
+  ]);
+  const retry = retryAiTreeDialogPlan(key);
+  if (retry) return retry;
+
   const auditAuthority = captureAiOperationAuthority(
-    getCurrentProjectId(),
+    projectId,
     input.rootRef ?? "project",
   );
   const nodes = useTreeStore.getState().nodes;
@@ -90,12 +101,18 @@ export async function runAiTreeGeneration(
         : new Set(),
   };
 
-  assertAiOperationAuthorityCurrent(auditAuthority, getCurrentProjectId());
-  return applyAiTreeDialogPlan(safePlan, {
-    projectId: auditAuthority.projectId,
-    source: "ai",
-    model: useAiSettingsStore.getState().settings?.model ?? null,
-    traceId: auditAuthority.operationId,
-    scope,
-  });
+  const assertCurrent = () =>
+    assertAiOperationAuthorityCurrent(auditAuthority, getCurrentProjectId());
+  assertCurrent();
+  return applyAiTreeDialogPlan(
+    safePlan,
+    {
+      projectId: auditAuthority.projectId,
+      source: "ai",
+      model: useAiSettingsStore.getState().settings?.model ?? null,
+      traceId: auditAuthority.operationId,
+      scope,
+    },
+    { key, assertCurrent },
+  );
 }
