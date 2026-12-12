@@ -17,8 +17,8 @@ import {
   buildOutlineContext,
   stripSynopsisIfDisabled,
 } from "./generate";
-import { applyAiTreePlan } from "./applyPlan";
-import { collectDescendants } from "./validate";
+import { applyAiTreeDialogPlan } from "./applyPlan";
+import { collectOutlineDescendants } from "./validate";
 import type { AiTreeScope, ApplyResult } from "./types";
 
 export interface RunAiTreeInput {
@@ -77,21 +77,18 @@ export async function runAiTreeGeneration(
   // gate を素通りさせない)。toggle を唯一の権威にする。
   const safePlan = stripSynopsisIfDisabled(plan, input.withSynopsis);
 
-  // editableIds = scope root 配下の既存ノード。validate の scope 判定(parentInScope)
-  // と同じ collectDescendants を共有し、folder のみ walk する buildOutlineContext と
-  // 乖離しないようにする(N2)。scaffold は move/rename しないので空。
   const scope: AiTreeScope = {
     allowedOps:
       input.mode === "scaffold" ? ["create"] : ["create", "move", "rename"],
     rootRef: input.rootRef,
     editableIds:
       input.mode === "reorganize"
-        ? collectDescendants(nodes, input.rootRef)
+        ? collectOutlineDescendants(nodes, input.rootRef)
         : new Set(),
   };
 
   assertAiOperationAuthorityCurrent(auditAuthority, getCurrentProjectId());
-  return applyAiTreePlan(safePlan, {
+  return applyAiTreeDialogPlan(safePlan, {
     projectId: auditAuthority.projectId,
     source: "ai",
     model: useAiSettingsStore.getState().settings?.model ?? null,

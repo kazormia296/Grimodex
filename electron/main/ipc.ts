@@ -13,12 +13,8 @@ import {
   type ConfirmBackgroundMemory,
 } from "./mastraBackgroundConsent.js";
 import { app, BrowserWindow, ipcMain } from "electron";
-import { createHash, randomUUID } from "node:crypto";
-
-import {
-  agentToolRequestIdInput,
-  type AgentToolRequestIdInput,
-} from "../shared/agentToolRequestId.js";
+import { randomUUID } from "node:crypto";
+import { agentAuthorityRequestId } from "./agentAuthorityRequestId.js";
 import {
   bindCanonicalAuthorityContext,
   D2A_DB_OWN_DATA_READ,
@@ -383,6 +379,7 @@ const HISTORY_JOURNAL_WRITER_COMMANDS = new Set([
   "tree_node_create",
   "tree_node_patch",
   "tree_node_delete",
+  "ai_tree_dialog_apply",
   "ai_tree_plan_apply",
   "ai_tree_plan_undo",
   "foreshadow_create",
@@ -485,14 +482,7 @@ function isNonEmptyTrimmedString(value: unknown): value is string {
   );
 }
 
-export function agentAuthorityRequestId(
-  input: AgentToolRequestIdInput,
-): string {
-  const digest = createHash("sha256")
-    .update(agentToolRequestIdInput(input))
-    .digest("hex");
-  return `agent-tool:${digest}`;
-}
+export { agentAuthorityRequestId };
 
 export interface PrepareAgentAuthorityCapabilityInput {
   readonly senderId: number;
@@ -1720,7 +1710,7 @@ function authorityRouteForRendererCommand(
   if (isHistoryReplayCommand(cmd, payload)) {
     return "history-replay";
   }
-  if (AGENT_AUTHORITY_COMMANDS.has(cmd)) {
+  if (cmd === "ai_tree_dialog_apply" || AGENT_AUTHORITY_COMMANDS.has(cmd)) {
     return "interactive-agent-command";
   }
 
@@ -1837,6 +1827,7 @@ function commandRequiresRendererAuthority(cmd: string): boolean {
     cmd === "tree_node_create" ||
     cmd === "tree_node_patch" ||
     cmd === "tree_node_delete" ||
+    cmd === "ai_tree_dialog_apply" ||
     cmd === "ai_tree_plan_apply" ||
     cmd === "ai_tree_plan_undo"
   );
@@ -1950,6 +1941,22 @@ export function bindRendererAuthorityForIpc(
     const authoritySession =
       rendererAuthoritySessions.get(senderId) ?? randomUUID();
     rendererAuthoritySessions.set(senderId, authoritySession);
+  }
+  if (cmd === "ai_tree_dialog_apply") {
+    // The dialog has no agent grant. Do not attest renderer-supplied agent identities.
+    payloadForBinding = {
+      ...payload,
+      origin: "ai-apply",
+      surface: "in-app-agent",
+    };
+    for (const key of [
+      "agentAuthorityCapability",
+      "chatMessageId",
+      "toolCallId",
+      "executionId",
+      "mainOwnedProvenanceId",
+    ])
+      delete payloadForBinding[key];
   }
   const boundPayload = bindCanonicalAuthorityContext(payloadForBinding, route);
   // The approval exchange owns Native's optional expected snapshot.
@@ -2387,6 +2394,27 @@ export function registerIpcRouter(
         } catch (error) {
           if (ledger) await ledger.failBeforeDispatch();
           return { ok: false, error: toErrorString(error) };
+        }
+        if (cmd === "ai_tree_dialog_apply") {
+          const payload = canonicalArgs.payload;
+          if (
+            !backend ||
+            !isRecord(payload) ||
+            !isNonEmptyTrimmedString(payload.projectId) ||
+            !approvalOwnerIsCurrent() ||
+            !(await isAgentToolPolicyAllowed(
+              backend,
+              payload.projectId,
+              "apply_ai_tree_plan",
+              callerIdentity,
+              agentApprovalRequiresBodyWrite("apply_ai_tree_plan", {
+                ops: payload.ops,
+              }),
+            ).catch(() => false)) ||
+            !approvalOwnerIsCurrent()
+          ) {
+            return { ok: false, error: "AGENT_TOOL_POLICY_DENIED" };
+          }
         }
         // DR-JF-14: a panel window never switches the workspace itself. Main
         // answers it before any lease, capture or lifecycle observation.

@@ -18,6 +18,7 @@ import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
 import { ReadFailure } from "./agentRunInterrupted.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
+import { agentAuthorityRequestId } from "./agentAuthorityRequestId.js";
 import { revokeAgentRunCapabilities } from "./agentRunResume.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
 import * as batchCandidate from "./agentRunResumeBatchCandidate.js";
@@ -233,7 +234,13 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
       }),
     ),
     agentRunAddAuditExecutionId: vi.fn(async () => "null"),
-    agentRunWriteCheckpoint: vi.fn(async () => "null"),
+    agentRunWriteCheckpoint: vi.fn(
+      async (_payload: {
+        step: number;
+        checkpoint: typeof state.checkpoint;
+        digest: string;
+      }) => "null",
+    ),
     agentRunMarkNotResumable: vi.fn(async () => "null"),
     agentRunDiscard: vi.fn(async () =>
       JSON.stringify({ ...running, status: "discarded" }),
@@ -1378,6 +1385,58 @@ it("台帳付きの候補が読めなければ unavailable を返して claim �
   expect(f.order()).toEqual(["view", "persistence", "checkpoint"]);
 });
 
+it.each(["未完了応答", "完了履歴", "claim 後の再読"])(
+  "%s：作成結果だけが非公開 ID を指しても、送信歴を保存しない",
+  async (when) => {
+    const f = await batchFixture();
+    const row = {
+      ...f.ledgerEntry,
+      name: "create_codex_entry",
+      canonicalArgs: { name: "N", type: "T" },
+      capabilityState: "consumed",
+      executionState: "committed",
+    } as const;
+    f.state.ledger = [row];
+    const { checkpoint } = f.state;
+    const last = checkpoint.conversation.at(-1)!;
+    checkpoint.phase = when === "完了履歴" ? "awaiting_response" : "batch";
+    checkpoint.counters = { ...checkpoint.counters, totalCalls: 1 };
+    const id = `codex-entry:${agentAuthorityRequestId({ projectId, ...row, toolName: row.name })}`;
+    last.results = [
+      {
+        toolUseId: row.toolCallId,
+        content: JSON.stringify({ id, ...row.canonicalArgs }),
+        summary: "Created codex entry 'N' (T)",
+        isError: false,
+        tokensUsed: 1,
+        exposure: [],
+      },
+    ];
+    f.refreshDigest();
+    const invalidReceipt = () => {
+      f.hideEntry();
+      last.results[0].exposure = checkpoint.injection!.items;
+      checkpoint.injection = { items: [], unrecorded: false };
+      f.refreshDigest();
+    };
+    const afterClaim = when === "claim 後の再読";
+    if (afterClaim) f.afterClaim(invalidReceipt);
+    else invalidReceipt();
+    await expect(f.status()).resolves.toMatchObject({ resumable: afterClaim });
+    await expect(f.resume()).resolves.toEqual(notResumable);
+    expect(f.markHidden).not.toHaveBeenCalled();
+    expect(f.backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+    expect(
+      f.backend.dbExecute.mock.calls.some(([sql]) =>
+        sql.includes("FROM codex_entries"),
+      ),
+    ).toBe(false);
+    expect(f.claim).toHaveBeenCalledTimes(afterClaim ? 1 : 0);
+    expect(f.interruptClaim).toHaveBeenCalledTimes(afterClaim ? 1 : 0);
+    expect(f.adoptResume).not.toHaveBeenCalled();
+  },
+);
+
 it.each(["interrupted", "running", "waiting_approval"] as const)(
   "台帳付きの候補で非公開になった項目は %s で印を付ける",
   async (status) => {
@@ -1619,6 +1678,7 @@ it("台帳付きの claim は batch 全応答の許可を失効し、再読し�
         injection: { items: [], unrecorded: false, awaiting: 5 },
       },
       step: after.step,
+      adoptedCreateIds: [],
     },
     expect.any(Number),
     { providerId: f.row.modelProviderId, endpointHash: f.row.endpointHash },
@@ -1674,6 +1734,182 @@ it("最後の turn の結果がすべて固定された場合は executionId を
   expect(f.adoptResume).toHaveBeenCalledOnce();
   expect(f.adoptResume.mock.calls[0][6]).toBeUndefined();
 });
+
+it.each(
+  ["受領", "未着", "固定文のみ", "common.error", "再claim後に旧digest"].flatMap(
+    (which) => [
+      { operation: "作成", which },
+      { operation: "更新", which },
+    ],
+  ),
+)(
+  "別カード待ちで中断した Codex $operation：$which の照会・採用・再々開",
+  async ({ operation, which }) => {
+    const f = await batchFixture();
+    const { pending } = waitForApproval(f);
+    const update = operation === "更新";
+    const entry = {
+      ...f.ledgerEntry,
+      name: update ? "update_codex_entry" : "create_codex_entry",
+      toolCallId: update ? "updated" : "created",
+      canonicalArgs: update
+        ? { id: "entry", name: "N" }
+        : { name: "N", type: "T" },
+      capabilityState: "consumed",
+      executionState: "committed",
+    } as const;
+    f.state.ledger.unshift(entry);
+    f.row.ledgerEntryCount++;
+    const last = f.state.checkpoint.conversation.at(-1)!;
+    last.toolUseIds.unshift(entry.toolCallId);
+    f.backend.agentRunReadInteractions.mockResolvedValue(
+      JSON.stringify([
+        {
+          interactionId: "approved",
+          kind: "approval",
+          version: 1,
+          toolCallId: entry.toolCallId,
+          status: "resolved",
+          resolution: "approved",
+        },
+        {
+          interactionId: pending.interactionId,
+          kind: "approval",
+          version: 1,
+          toolCallId: pending.toolCallId,
+          status: "pending",
+          resolution: null,
+        },
+      ]),
+    );
+    const id = update
+      ? "entry"
+      : `codex-entry:${agentAuthorityRequestId({ projectId, ...entry, toolName: entry.name })}`;
+    const fixed = fixedResult(
+      entry.toolCallId,
+      "alreadyExecuted",
+      ja.alreadyExecuted,
+    );
+    if (which === "固定文のみ") last.results.push({ ...fixed, exposure: [] });
+    else if (which === "common.error")
+      last.results.push({
+        toolUseId: entry.toolCallId,
+        content: "Error: An error occurred",
+        summary: "An error occurred",
+        isError: true,
+        tokensUsed: 0,
+      });
+    else if (which !== "未着")
+      last.results.push({
+        toolUseId: entry.toolCallId,
+        content: JSON.stringify(
+          update ? { id } : { id, ...entry.canonicalArgs },
+        ),
+        summary: update
+          ? `Updated codex entry ${id}`
+          : "Created codex entry 'N' (T)",
+        exposure: [],
+        isError: false,
+        tokensUsed: 7,
+      });
+    f.refreshDigest();
+    if (which === "common.error" || which === "固定文のみ") {
+      await expect(f.status()).resolves.toMatchObject({ resumable: false });
+      await expect(f.resume()).resolves.toEqual(notResumable);
+      await expect(
+        f.readCandidate.mock.results.at(-1)!.value,
+      ).resolves.toMatchObject({
+        kind: "stop",
+        reason: "records_incomplete",
+      });
+      expect(f.claim).not.toHaveBeenCalled();
+      return;
+    }
+    Object.assign(f.lifecycle!, {
+      approvalResume: async () => ({ kind: "opened" }),
+    });
+    f.backend.agentRunWriteCheckpoint.mockImplementation(
+      async ({ step, checkpoint, digest }) => {
+        Object.assign(f.state, { checkpoint, checkpointDigest: digest });
+        f.row.checkpointStep = step;
+        return "null";
+      },
+    );
+    await expect(f.status()).resolves.toMatchObject({
+      resumable: true,
+      waitingFor: "approval",
+    });
+    await expect(f.resume()).resolves.toMatchObject({
+      status: "claimed",
+      bundle: { batch: { turns: [expect.anything(), { results: [fixed] }] } },
+    });
+    await expect(f.resume()).resolves.toEqual(notResumable);
+    await expect(
+      f.notify("resume_ack", { operationId: "wrong" }),
+    ).resolves.toEqual({ status: "unrecorded" });
+    expect(f.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+    await expect(f.notify("resume_ack")).resolves.toEqual({
+      status: "recorded",
+    });
+    expect(f.state.checkpoint.conversation.at(-1)!.results).toStrictEqual([
+      which === "未着" ? fixed : { ...fixed, exposure: [] },
+    ]);
+    const generation = f.row.version;
+    expect(f.state.checkpoint.injection?.awaiting).toBe(generation);
+    await expect(
+      f.recorder.recordCheckpointCut(
+        { senderId: f.sender.id, projectId, operationId: request.operationId },
+        {
+          kind: "injection",
+          items: [],
+          unrecorded: false,
+          generation,
+        },
+      ),
+    ).resolves.toBe("recorded");
+    await f.recorder.interruptSender(f.sender.id, "renderer_lost");
+    const retry = {
+      ...batchRequest,
+      requestId: "retry",
+      operationId: "retry",
+      expectedVersion: f.row.version,
+      fixedTexts: en,
+    };
+    if (which === "再claim後に旧digest") {
+      await expect(f.status()).resolves.toMatchObject({ resumable: true });
+      f.afterClaim(f.refreshDigest);
+      await expect(f.resume(retry)).resolves.toEqual(notResumable);
+      expect(f.adoptResume).toHaveBeenCalledTimes(1);
+      expect(f.interruptClaim).toHaveBeenCalledOnce();
+      expect(f.markHidden).not.toHaveBeenCalled();
+    } else if (which === "受領") {
+      await expect(f.resume(retry)).resolves.toMatchObject({
+        status: "claimed",
+        bundle: {
+          batch: {
+            turns: [
+              expect.anything(),
+              {
+                results: [
+                  fixedResult(
+                    entry.toolCallId,
+                    "alreadyExecuted",
+                    en.alreadyExecuted,
+                  ),
+                ],
+              },
+            ],
+          },
+        },
+      });
+    } else {
+      await expect(f.resume(retry)).resolves.toEqual(notResumable);
+      await expect(
+        f.readCandidate.mock.results.at(-1)!.value,
+      ).resolves.toMatchObject({ kind: "stop", reason: "records_incomplete" });
+    }
+  },
+);
 
 it("最後の応答に再発行するカードがあると実状態と承認の控えを渡す", async () => {
   const f = await batchFixture();

@@ -1,8 +1,11 @@
-import { describe, it, expect, vi, beforeEach, type Mock } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // L1: runtime policy gate lives at the top of runAiTreeGeneration, independent of
 // the React dialog. These tests drive it directly via a mocked policyGuard.
-const h = vi.hoisted(() => ({ blocked: new Set<string>() }));
+const h = vi.hoisted(() => ({
+  blocked: new Set<string>(),
+  nodes: [] as TreeNodeData[],
+}));
 
 vi.mock("@/features/ai-policy/policyGuard", () => ({
   isAiFeatureBlockedByPolicy: (f: string) => h.blocked.has(f),
@@ -19,19 +22,29 @@ vi.mock("@/features/chat/store", () => ({
 }));
 vi.mock("../treeStore", () => ({
   useTreeStore: {
-    getState: () => ({ nodes: [], reloadTreeOrThrow: vi.fn() }),
+    getState: () => ({ nodes: h.nodes, reloadTreeOrThrow: vi.fn() }),
   },
 }));
 
 import { runAiTreeGeneration } from "./runAiTreeGeneration";
 import { invoke } from "@/lib/tauri";
+import { makeNodeData } from "@/test-utils/nodeFixture";
+import { useWorkspaceStore } from "@/features/workspace/store";
+import type { TreeNodeData } from "../treeStore";
+import * as generate from "./generate";
+import * as apply from "./applyPlan";
+
+beforeEach(() => {
+  h.blocked.clear();
+  h.nodes = [];
+  vi.mocked(invoke).mockClear();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("runAiTreeGeneration — runtime policy gate (L1 / double-gate #11)", () => {
-  beforeEach(() => {
-    h.blocked = new Set();
-    (invoke as Mock).mockClear();
-  });
-
   it("throws and never calls invoke when structureWrite is blocked", async () => {
     h.blocked = new Set(["structureWrite"]);
     await expect(
@@ -71,4 +84,50 @@ describe("runAiTreeGeneration — runtime policy gate (L1 / double-gate #11)", (
       }),
     ).rejects.not.toThrow(/policy is disabled/);
   });
+});
+
+it("excludes hidden notes from generation and editing and rejects their rename", async () => {
+  vi.spyOn(useWorkspaceStore, "getState").mockReturnValue({
+    ...useWorkspaceStore.getState(),
+    activeWorkspacePath: "dummy-workspace",
+  });
+  const folder = makeNodeData({
+    id: "dummy-folder",
+    nodeType: "folder",
+    projectId: "proj-1",
+  });
+  const note = makeNodeData({
+    id: "dummy-private",
+    nodeType: "note",
+    projectId: folder.projectId,
+    parentId: folder.id,
+    contextMode: "hidden",
+  });
+  const manual = {
+    ...note,
+    id: "dummy-manual",
+    contextMode: "suppress",
+    sortOrder: "a1",
+  };
+  h.nodes = [folder, note, manual];
+  const generatePlan = vi
+    .spyOn(generate, "generateAiTreePlan")
+    .mockResolvedValue({
+      kind: "reorganize",
+      ops: [{ op: "rename", nodeId: note.id, title: "dummy-new" }],
+    });
+  const applyPlan = vi.spyOn(apply, "applyAiTreeDialogPlan");
+
+  await expect(
+    runAiTreeGeneration({
+      mode: "reorganize",
+      rootRef: folder.id,
+      instruction: "dummy",
+      withSynopsis: false,
+    }),
+  ).rejects.toMatchObject({ errors: [{ code: "out_of_scope" }] });
+  const { outline } = generatePlan.mock.calls[0][0];
+  const { scope } = applyPlan.mock.calls[0][1];
+  expect(outline.map((n) => n.id)).toEqual([manual.id]);
+  expect(scope.editableIds).toEqual(new Set([manual.id]));
 });

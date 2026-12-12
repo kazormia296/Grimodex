@@ -84,6 +84,18 @@ export function collectDescendants(
   return out;
 }
 
+export function isOutlineNode(node: TreeNodeData): boolean {
+  return node.nodeType !== "note" || node.contextMode !== "hidden";
+}
+
+/** ダイアログの生成時・適用時に使う編集対象。親の検証と配置は全ノードで行う。 */
+export function collectOutlineDescendants(
+  nodes: TreeNodeData[],
+  rootRef: string | null,
+): Set<string> {
+  return collectDescendants(nodes.filter(isOutlineNode), rootRef);
+}
+
 export function validateAiTreePlan(
   plan: AiTreePlan,
   nodes: TreeNodeData[],

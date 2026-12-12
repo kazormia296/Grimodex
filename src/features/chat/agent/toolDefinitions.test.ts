@@ -24,9 +24,9 @@ describe("toolDefinitions", () => {
     );
   });
 
-  it("作成受領だけでは Codex の書き込みを再開できない", () => {
-    expect(AGENT_RUN_TOOL_EXPOSURE.create_codex_entry).toBe("unsupported");
-    expect(AGENT_RUN_TOOL_EXPOSURE.update_codex_entry).toBe("unsupported");
+  it("Codex 書き込みの再開照合は作成・更新を対象にする", () => {
+    expect(AGENT_RUN_TOOL_EXPOSURE.create_codex_entry).toBe("codex");
+    expect(AGENT_RUN_TOOL_EXPOSURE.update_codex_entry).toBe("codex");
   });
 
   it("原稿由来 IR を返す旗を開ける時は search_events の露出の分類を見直す", () => {

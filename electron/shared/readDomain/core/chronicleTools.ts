@@ -1,14 +1,14 @@
 import type {
   ChronicleCodexNameRow,
   CoreChronicleReadContext,
-  CoreTreeNode,
+  CoreTreeState,
 } from "../../mastraRead/ports.js";
 import {
   collectChronicleCandidateCodexIds,
   dropHiddenCodexFromChronicleInput,
 } from "../features/chronicle/chronicleHiddenCodex.js";
 import {
-  deriveChronicleSnapshot,
+  deriveChronicleSnapshotWithRefs,
   pickSnapshotCharacters,
 } from "../features/chronicle/chronicleSnapshot.js";
 import { chronicleRevealMarks } from "../features/chronicle/chronicleRevealMark.js";
@@ -470,10 +470,10 @@ export async function getCharacterTimeline(
 export async function getChronicleState(
   ctx: CoreChronicleReadContext,
   params: Record<string, unknown>,
+  exposure?: Exposure,
+  admitted?: (tree: CoreTreeState) => boolean,
 ): Promise<CoreToolResult> {
   const projectId = requireCoreProjectId(ctx);
-  // The model's sceneId wins over the active scene for the snapshot anchor.
-  // The tree state is read only when no sceneId was given.
   const sceneId =
     String(params["sceneId"] ?? "").trim() || ctx.getTreeState().activeSceneId;
   if (!sceneId)
@@ -482,35 +482,44 @@ export async function getChronicleState(
       content: null,
       summary: "No sceneId and no active scene",
       tokensUsed: 0,
+      ...exposure?.finish(),
     };
 
   const events = await ctx.chronicle.getEvents(projectId);
+  if (exposure && !admitted?.(ctx.getTreeState())) exposure = undefined;
   if (events.length === 0)
     return {
       name: "get_chronicle_state",
       content: null,
       summary: "No chronicle events",
       tokensUsed: 0,
+      ...exposure?.finish(),
     };
 
-  const [participants, sceneEvents, calendarRow, relations, names] =
+  const [participants, sceneEvents, calendarRow, relations, { names, rows }] =
     await Promise.all([
       ctx.chronicle.listParticipants(projectId),
       ctx.chronicle.getSceneEvents(projectId),
       ctx.chronicle.getCalendar(projectId),
       ctx.chronicle.listRelations(projectId),
-      ctx.chronicle.getCodexNames(projectId),
+      readNames(ctx, projectId, exposure),
     ]);
-  const nodes: readonly CoreTreeNode[] = ctx.getTreeState().nodes;
+  const tree = ctx.getTreeState();
+  if (exposure && !admitted?.(tree)) exposure = undefined;
+  const { nodes } = tree;
   const readingOrder = new Map(ctx.chronicle.getReadingOrder(nodes));
   const ids = collectChronicleCandidateCodexIds({
     events,
     participants,
     codexNames: names,
   });
-  const hidden = ids.length
-    ? await ctx.chronicle.listHiddenCodexIds(projectId, ids)
-    : new Set<string>();
+  const { hidden, finishExposure } = await readVisibility(
+    ctx,
+    projectId,
+    ids,
+    rows,
+    exposure,
+  );
   const input = dropHiddenCodexFromChronicleInput(
     { events, participants, codexNames: names },
     hidden,
@@ -525,7 +534,7 @@ export async function getChronicleState(
   };
   const anchor = resolveSnapshotSceneAnchor(sceneId, args);
   const characterIds = pickSnapshotCharacters({ ...args, anchor });
-  const snapshot = deriveChronicleSnapshot(
+  const { snapshot, locationCodexIds } = deriveChronicleSnapshotWithRefs(
     {
       ...args,
       anchor,
@@ -549,10 +558,16 @@ export async function getChronicleState(
         },
       }
     : snapshot;
-  return result(
-    ctx,
-    "get_chronicle_state",
-    content,
-    `Chronicle state at scene (${anchor.source})`,
-  );
+  return {
+    ...result(
+      ctx,
+      "get_chronicle_state",
+      content,
+      `Chronicle state at scene (${anchor.source})`,
+    ),
+    ...finishExposure?.([
+      ...snapshot.characters.map(({ codexId }) => codexId),
+      ...locationCodexIds,
+    ]),
+  };
 }

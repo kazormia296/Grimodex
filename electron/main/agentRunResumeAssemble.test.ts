@@ -1,4 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { AGENT_RUN_FIXED_TEXT_LOCALES as locales } from "../shared/agentRunFixedTextLocales.js";
+import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
+import { createResumeFixture } from "../test-fixtures/codexCreateResume.js";
+import { buildAgentRunCutCheckpoint } from "./agentRunCheckpoint.js";
+import { buildAgentRunAdoptBatch } from "./agentRunAdoptBatch.js";
 import * as resumeJudge from "../shared/agentRunResumeJudge.js";
 import { isAgentRunResumeResponse } from "../shared/agentRunResumeWire.js";
 import { buildSceneTimeIndex } from "../shared/readDomain/features/codex/context/sceneTimeIndex.js";
@@ -272,6 +277,9 @@ it.each([
     reason: "stop_and_show",
     reads: [1, 1],
     setup: ({ input, interactionState }) => {
+      // 読み取り以外の結果は basis を持たない。現在値の照会が 1 回になるよう露出は注入で置く。
+      input.checkpoint.injection = { items: [exposedEntry], unrecorded: false };
+      input.checkpoint.conversation[0].results = [saved("call")];
       input.ledger[0] = {
         ...ledgerRow("call", "update_foreshadow"),
         capabilityState: "consumed",
@@ -305,7 +313,7 @@ it.each([
 });
 
 it.each(["update_foreshadow", "ask_user", "run_app_command"])(
-  "read 以外の %s は露出の版が変わっても結果を外さない",
+  "read 以外の %s の非空露出は、現在版を読まず結果ごと拒む",
   async (name) => {
     const { deps, input } = fixture();
     input.ledger[0] = ledgerRow("call", name);
@@ -314,11 +322,29 @@ it.each(["update_foreshadow", "ask_user", "run_app_command"])(
     ];
     expect(await assembleBatchResume(deps, input)).toEqual({
       kind: "stop",
-      reason: "strip_on_non_read",
+      reason: "records_incomplete",
       markHidden: false,
     });
-    expect(deps.readCurrent).toHaveBeenCalledTimes(1);
+    expect(deps.readCurrent).not.toHaveBeenCalled();
     expect(deps.readInteractionStates).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["create_codex_entry", { exposure: [], basis: [codexBasis] }],
+  ["update_foreshadow", { basis: [codexBasis] }],
+] as const)(
+  "%s が出さない欄を可視性判定の入力にしない",
+  async (name, fields) => {
+    const { input, deps } = fixture();
+    input.ledger[0] = ledgerRow("call", name);
+    input.checkpoint.conversation[0].results = [saved("call", fields)];
+    await expect(assembleBatchResume(deps, input)).resolves.toEqual({
+      kind: "stop",
+      reason: "records_incomplete",
+      markHidden: false,
+    });
+    expect(deps.readCurrent).not.toHaveBeenCalled();
   },
 );
 
@@ -354,7 +380,12 @@ it("露出と basis が空なら現在値を読まず、承認待ちの道具を
   expect(interactionState).toHaveBeenCalledExactlyOnceWith("call");
 });
 
-it.each(["list_events", "get_event_detail", "get_character_timeline"])(
+it.each([
+  "list_events",
+  "get_event_detail",
+  "get_character_timeline",
+  "get_chronicle_state",
+])(
   "%s の後の承認待ち: 読みを固定文にして承認カードを再提示し、後から hidden なら停止",
   async (name) => {
     const { deps, input, interactionState } = fixture();
@@ -412,6 +443,52 @@ it.each(["list_events", "get_event_detail", "get_character_timeline"])(
       reason: "blocked_hidden",
       markHidden: true,
     });
+  },
+);
+
+it.each([
+  "list_chapters",
+  "get_chapter_summaries",
+  "search_scenes",
+  "get_scene",
+  "get_codex_entry",
+])(
+  "%s が作る版の根拠なら現在版の一致を条件に履歴を再利用する",
+  async (name) => {
+    const { deps, input } = fixture();
+    const basis = name === "get_codex_entry" ? codexBasis : sceneBasis;
+    input.ledger = [ledgerRow("call", name)];
+    input.checkpoint.phase = "awaiting_response";
+    input.checkpoint.conversation[0].results = [
+      saved("call", {
+        basis: [basis],
+        ...(name === "get_codex_entry" ? { exposure: [] } : {}),
+      }),
+    ];
+    for (const version of ["1", "2"]) {
+      deps.readCurrent.mockResolvedValueOnce({
+        kind: "ok",
+        now,
+        current: new Map([[`${basis.sourceKind}:${basis.sourceId}`, version]]),
+      });
+      await expect(assembleBatchResume(deps, input)).resolves.toMatchObject({
+        kind: "ok",
+        batch: {
+          turns: [
+            {
+              results: [
+                {
+                  content:
+                    version === basis.version
+                      ? saved("call").content
+                      : `Error: ${input.fixedTexts.stripped}`,
+                },
+              ],
+            },
+          ],
+        },
+      });
+    }
   },
 );
 
@@ -538,6 +615,444 @@ it.each(["rejected", "superseded"] as const)(
           },
         ],
       },
+    });
+  },
+);
+
+const updateReceipt = {
+  toolUseId: "call",
+  content: JSON.stringify({ id: "target" }),
+  summary: "Updated codex entry target",
+  tokensUsed: 7,
+  isError: false,
+};
+
+function updateFixture() {
+  const f = fixture();
+  f.input.ledger[0] = {
+    ...ledgerRow("call", "update_codex_entry"),
+    canonicalArgs: { id: " target ", name: "N" },
+    capabilityState: "consumed",
+    executionState: "committed",
+  };
+  f.input.checkpoint.conversation[0].results = [
+    { ...updateReceipt, exposure: [] },
+  ];
+  f.input.fixedTexts.fixed_executed = locales.en.alreadyExecuted;
+  f.interactionState.mockReturnValue("approved");
+  return f;
+}
+
+for (const history of [false, true]) {
+  it.each(["改名", "概要", "旧式の確定", "採用済み"])(
+    `更新（履歴=${history}）: %s は対象 ID だけで照合する`,
+    async (mode) => {
+      const { deps, input, interactionState } = updateFixture();
+      const adopted = mode === "採用済み";
+      if (mode === "概要")
+        input.ledger[0] = {
+          ...input.ledger[0],
+          canonicalArgs: { id: " target ", summary: "S" },
+        };
+      if (mode === "旧式の確定") interactionState.mockReturnValue("none");
+      input.checkpoint.phase = history ? "awaiting_response" : "batch";
+      const saved = adopted ? adoptedJa : updateReceipt;
+      input.checkpoint.conversation[0].results = [{ ...saved, exposure: [] }];
+      const result = await assembleBatchResume(deps, {
+        ...input,
+        adoptedCreateIds: adopted ? new Set(["call"]) : undefined,
+      });
+      if (result.kind !== "ok") throw new Error(result.reason);
+      const replace = !history && mode !== "旧式の確定";
+      expect(result.adoptedCreateIds).toEqual(
+        replace || adopted ? ["call"] : [],
+      );
+      expect(result.batch.turns[0].results).toStrictEqual([
+        replace
+          ? {
+              ...adoptedJa,
+              content: locales.en.alreadyExecuted,
+              summary: locales.en.alreadyExecuted,
+            }
+          : saved,
+      ]);
+      expect(deps.readCurrent).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["旧本文", { content: '{"id":"target","name":"N","type":"T"}' }],
+    ["旧要約", { summary: "Updated codex entry 'N'" }],
+    [
+      "別 ID",
+      { content: '{"id":"other"}', summary: "Updated codex entry other" },
+    ],
+    ["空 ID", { content: '{"id":""}', summary: "Updated codex entry " }],
+    ["別 execution", {}],
+    ["未消費", {}],
+    ["未確定", {}],
+    ["非空露出", { exposure: [exposedEntry] }],
+    ["basis", { basis: [] }],
+    ["計数", { tokensUsed: -1 }],
+    [
+      "common.error",
+      {
+        isError: true,
+        tokensUsed: 0,
+        content: "Error: An error occurred",
+        summary: "An error occurred",
+      },
+    ],
+    ["採用なし", {}],
+    ["action 不一致", {}],
+    ["固定文の計数", { tokensUsed: 1 }],
+    ["固定文の言語混在", { summary: locales.en.alreadyExecuted }],
+  ] as const)(
+    `更新（履歴=${history}）: %s を再利用も置換もしない`,
+    async (mode, patch) => {
+      const { deps, input, interactionState } = updateFixture();
+      const row = input.ledger[0];
+      if (mode === "空 ID")
+        input.ledger[0] = { ...row, canonicalArgs: { id: " " } };
+      if (mode === "別 execution")
+        input.ledger[0] = { ...row, executionId: "other" };
+      if (mode === "未消費")
+        input.ledger[0] = { ...row, capabilityState: "issued" };
+      if (mode === "未確定")
+        input.ledger[0] = { ...row, executionState: "pending" };
+      if (mode === "action 不一致") interactionState.mockReturnValue("none");
+      input.checkpoint.phase = history ? "awaiting_response" : "batch";
+      const fixed =
+        mode === "採用なし" ||
+        mode === "action 不一致" ||
+        mode.startsWith("固定文");
+      input.checkpoint.conversation[0].results = [
+        {
+          ...(fixed ? adoptedJa : updateReceipt),
+          ...(mode === "common.error" ? {} : { exposure: [] }),
+          ...patch,
+        },
+      ];
+      const result = await assembleBatchResume(deps, {
+        ...input,
+        adoptedCreateIds:
+          fixed && mode !== "採用なし" ? new Set(["call"]) : undefined,
+      });
+      expect(result).toEqual({
+        kind: "stop",
+        reason: ["非空露出", "basis", "common.error", "別 execution"].includes(
+          mode,
+        )
+          ? "records_incomplete"
+          : mode === "未確定"
+            ? "stop_and_show"
+            : "unverifiable_result",
+        markHidden: false,
+      });
+      expect(deps.readCurrent).not.toHaveBeenCalled();
+    },
+  );
+}
+
+it.each(["読み", "注入"])(
+  "更新とは別の%sが hidden なら回全体を止める",
+  async (mode) => {
+    const { deps, input } = updateFixture();
+    if (mode === "読み") {
+      input.ledger.push({
+        ...ledgerRow("read", "get_codex_entry"),
+        canonicalArgs: { id: "entry" },
+      });
+      const [turn] = input.checkpoint.conversation;
+      turn.toolUseIds.push("read");
+      turn.results.push(
+        saved("read", { exposure: [exposedEntry], basis: [codexBasis] }),
+      );
+      input.checkpoint.counters.totalCalls++;
+    } else {
+      input.checkpoint.injection = { items: [exposedEntry], unrecorded: false };
+    }
+    deps.readCurrent.mockResolvedValue({
+      kind: "ok",
+      now: { ...now, entries: [{ ...entryNow, contextMode: "hidden" }] },
+      current: new Map(),
+    });
+    expect(await assembleBatchResume(deps, input)).toEqual({
+      kind: "stop",
+      reason: "blocked_hidden",
+      markHidden: true,
+    });
+    expect(deps.readInteractionStates).not.toHaveBeenCalled();
+  },
+);
+
+const createdId =
+  "codex-entry:agent-tool:b7722fa71055a196dba72014afe2485e0556f16f31960dd0cf592bed2d9bf62e";
+const name = 'N"\nX';
+const type = "T";
+const receipt = {
+  toolUseId: "call",
+  content: JSON.stringify({ id: createdId, name, type }),
+  summary: `Created codex entry '${name}' (${type})`,
+  tokensUsed: 7,
+  isError: false,
+};
+const adoptedJa = {
+  ...receipt,
+  content: locales.ja.alreadyExecuted,
+  summary: locales.ja.alreadyExecuted,
+  tokensUsed: 0,
+};
+
+for (const history of [false, true]) {
+  it.each([
+    ["受領", receipt, "approved", true],
+    ["旧式の確定", receipt, "none", true],
+    ["出所不明の日訳", adoptedJa, "approved", false],
+    ["採用済みの日訳", adoptedJa, "approved", true],
+    ["確定 action のない日訳", adoptedJa, "none", false],
+    [
+      "別 ID",
+      { ...receipt, content: JSON.stringify({ id: "other", name, type }) },
+      "approved",
+      false,
+    ],
+    [
+      "キー順",
+      { ...receipt, content: JSON.stringify({ name, id: createdId, type }) },
+      "approved",
+      false,
+    ],
+    [
+      "余分なキー",
+      {
+        ...receipt,
+        content: JSON.stringify({ id: createdId, name, type, other: 1 }),
+      },
+      "approved",
+      false,
+    ],
+    ["別要約", { ...receipt, summary: "other" }, "approved", false],
+    [
+      "切り詰め",
+      { ...receipt, content: receipt.content.slice(0, -1) },
+      "approved",
+      false,
+    ],
+    ["露出", { ...receipt, exposure: [exposedEntry] }, "approved", false],
+    ["空の basis", { ...receipt, basis: [] }, "approved", false],
+    ["負の計数", { ...receipt, tokensUsed: -1 }, "approved", false],
+    ["固定結果の計数", { ...adoptedJa, tokensUsed: 1 }, "approved", false],
+    [
+      "混在訳",
+      { ...adoptedJa, summary: locales.en.alreadyExecuted },
+      "approved",
+      false,
+    ],
+    ["エラー", { ...adoptedJa, isError: true }, "approved", false],
+  ] as const)(
+    `作成（履歴=${history}）: %s`,
+    async (_label, value, interaction, accept) => {
+      const { deps, input, interactionState } = fixture();
+      input.ledger[0] = {
+        ...ledgerRow("call", "create_codex_entry"),
+        canonicalArgs: { name: ` ${name} `, type: ` ${type} ` },
+        capabilityState: "consumed",
+        executionState: "committed",
+      };
+      input.checkpoint.phase = history ? "awaiting_response" : "batch";
+      input.checkpoint.conversation[0].results = [{ exposure: [], ...value }];
+      // 採用の証拠（ACK の digest に結んだ call）は「出所不明」以外に渡し、各拒否は
+      // 証拠の有無ではなく、その行が壊した条件だけで落ちることを確かめる。
+      const adoptedCreateIds =
+        _label === "出所不明の日訳" ? undefined : new Set(["call"]);
+      input.fixedTexts.fixed_executed = locales.en.alreadyExecuted;
+      interactionState.mockReturnValue(interaction);
+      const result = await assembleBatchResume(deps, {
+        ...input,
+        adoptedCreateIds,
+      });
+      if (!accept) return expect(result.kind).toBe("stop");
+      if (result.kind !== "ok") throw new Error(result.reason);
+      expect(result.batch.turns[0].results).toStrictEqual([
+        history || interaction === "none"
+          ? value
+          : {
+              ...adoptedJa,
+              content: locales.en.alreadyExecuted,
+              summary: locales.en.alreadyExecuted,
+            },
+      ]);
+    },
+  );
+}
+
+it("同じ応答の作成と更新を別々の call として採用し、両方を再々開する", async () => {
+  const f = createResumeFixture("project", "assistant");
+  const id = 'E"\nX';
+  f.response("latest", [
+    { id: "call", name: "create_codex_entry", input: { name, type } },
+    {
+      id: "update",
+      name: "update_codex_entry",
+      input: { id: ` ${id} `, summary: "S" },
+    },
+    { id: "read", name: "get_scene", input: { sceneId: "s" } },
+  ]);
+  for (const result of [
+    receipt,
+    {
+      ...updateReceipt,
+      toolUseId: "update",
+      content: JSON.stringify({ id }),
+      summary: `Updated codex entry ${id}`,
+    },
+  ]) {
+    f.interaction(result.toolUseId, "approved");
+    f.commit(result.toolUseId);
+    f.cut({ kind: "tool_result", ...result, exposure: [] });
+  }
+  for (const [language, generation] of [
+    ["ja", 2],
+    ["en", 3],
+  ] as const) {
+    const batch = await f.resume(language, generation);
+    const summary = locales[language].alreadyExecuted;
+    const fixed = ["call", "update"].map((toolUseId) => ({
+      ...adoptedJa,
+      toolUseId,
+      content: summary,
+      summary,
+    }));
+    expect(batch.turns[0].results).toStrictEqual(fixed);
+    expect(f.checkpoint.conversation[0].results).toStrictEqual(
+      fixed.map((value) => ({ ...value, exposure: [] })),
+    );
+  }
+});
+
+it.each(["N\uFFFD", "N\uD800"])(
+  "作成時の toWellFormed 後も台帳と全文一致する場合だけ採用する：%j",
+  async (name) => {
+    const f = createResumeFixture("project", "assistant");
+    f.response("latest", [
+      { id: "call", name: "create_codex_entry", input: { name, type } },
+      {
+        id: "card",
+        name: "update_foreshadow",
+        input: { id: "f", title: "F", baseVersion: 1 },
+      },
+    ]);
+    f.interaction("call", "approved");
+    f.commit("call");
+    f.cut({
+      kind: "tool_result",
+      ...receipt,
+      content: JSON.stringify({ id: createdId, name, type }),
+      summary: `Created codex entry '${name}' (${type})`,
+      exposure: [],
+    });
+    f.interaction("card", "pending");
+    const resume = f.resume("ja", 4);
+    if (name.isWellFormed())
+      await expect(resume).resolves.toMatchObject({
+        turns: [{ results: [adoptedJa] }],
+      });
+    else await expect(resume).rejects.toThrow("候補なし");
+  },
+);
+
+it.each([0, 1])(
+  "保存上限ちょうどと 1 byte 超を区別し、脱落した露出を補わない：+%i",
+  async (extra) => {
+    const { input, deps, interactionState } = fixture();
+    input.ledger[0] = {
+      ...ledgerRow("call", "create_codex_entry"),
+      canonicalArgs: { name, type },
+      capabilityState: "consumed",
+      executionState: "committed",
+    };
+    const checkpoint = { ...input.checkpoint, phase: "batch" as const };
+    const [response] = checkpoint.conversation;
+    response.results = [{ ...receipt, exposure: [] }];
+    const cap = deriveCheckpointByteCap(checkpoint.limits.tokenBudget);
+    response.text += "x".repeat(
+      cap - Buffer.byteLength(JSON.stringify(checkpoint)) + extra,
+    );
+    response.results = [];
+    const next = buildAgentRunCutCheckpoint(
+      checkpoint,
+      buildAgentRunAdoptBatch(checkpoint, input.ledger),
+      { kind: "tool_result", ...receipt, exposure: [] },
+    );
+    if (!next || typeof next === "string") throw new Error("保存できません");
+    interactionState.mockReturnValue("approved");
+    const assembled = await assembleBatchResume(deps, {
+      ...input,
+      checkpoint: next.checkpoint,
+      maxBytes: cap * 2,
+    });
+    if (extra) {
+      expect(next.checkpoint.conversation[0].results[0]).not.toHaveProperty(
+        "exposure",
+      );
+      expect(assembled).toMatchObject({
+        kind: "stop",
+        reason: "records_incomplete",
+      });
+    } else {
+      expect(next.checkpoint.conversation[0].results[0]).toStrictEqual({
+        ...receipt,
+        exposure: [],
+      });
+      expect(assembled.kind).toBe("ok");
+    }
+  },
+);
+
+it.each(["台帳の重複", "別応答の同一 call", "execution の重複", "未消費"])(
+  "曖昧または未確定の作成を固定文で覆わない：%s",
+  async (condition) => {
+    const { input, deps, interactionState } = fixture();
+    const row: AgentRunLedgerEntry = {
+      ...ledgerRow("call", "create_codex_entry"),
+      canonicalArgs: { name, type },
+      capabilityState: condition === "未消費" ? "issued" : "consumed",
+      executionState: "committed",
+    };
+    input.ledger = [row];
+    const [response] = input.checkpoint.conversation;
+    response.results = [{ ...receipt, exposure: [] }];
+    interactionState.mockReturnValue("approved");
+    if (condition === "台帳の重複") input.ledger.push(row);
+    if (condition === "別応答の同一 call" || condition === "execution の重複") {
+      const executionId =
+        condition === "execution の重複" ? row.executionId : "earlier";
+      const toolCallId =
+        condition === "execution の重複" ? "another" : row.toolCallId;
+      input.ledger.unshift({ ...row, executionId, toolCallId });
+      input.checkpoint.conversation.unshift({
+        ...response,
+        executionId,
+        toolUseIds: [toolCallId],
+        results: [{ ...adoptedJa, toolUseId: toolCallId, exposure: [] }],
+      });
+      input.checkpoint.counters.totalCalls = 2;
+    }
+    // 採用の証拠は渡し、停止が「採用の出所不明」ではなく、その曖昧さのためだと確かめる。
+    const result = await assembleBatchResume(deps, {
+      ...input,
+      adoptedCreateIds: new Set(["call", "another"]),
+    });
+    expect(result).toEqual({
+      kind: "stop",
+      reason: {
+        台帳の重複: "unverifiable",
+        "別応答の同一 call": "unverifiable",
+        "execution の重複": "malformed",
+        未消費: "unverifiable_result",
+      }[condition],
+      markHidden: false,
     });
   },
 );

@@ -31,7 +31,10 @@ import {
   addPinnedCodex,
   removePinnedCodex,
 } from "./codexQuickPinApi";
-import { recomputeCodexSceneOrder } from "@/features/codex/phaseProjection";
+import {
+  readScenePhase,
+  recomputeCodexSceneOrder,
+} from "@/features/codex/phaseProjection";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { cmpKeys, generateKeyBetween } from "./fractionalIndex";
 import { moveTreeNode } from "@/application/tree/moveTreeNode";
@@ -79,6 +82,7 @@ import { acquireExclusiveDocumentMutationLease } from "@/features/editor/documen
 import { flushCreateUndoTrash } from "./flushCreateUndoTrash";
 
 export type { NodeType, SceneStatus, TreeNodeData } from "./types";
+export { readScenePhase };
 
 function activeEditorHasExternalConflict(): boolean {
   const tabs = activeEditorDocumentIds();

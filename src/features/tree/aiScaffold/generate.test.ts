@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   parseTreePlan,
   buildOutlineContext,
+  buildUserPrompt,
   stripSynopsisIfDisabled,
 } from "./generate";
 import type { AiTreePlan } from "./types";
@@ -14,6 +15,7 @@ function mkNode(p: {
   sortOrder: string;
   title?: string;
   synopsis?: string | null;
+  contextMode?: string | null;
 }): TreeNodeData {
   return {
     projectId: "proj-1",
@@ -135,6 +137,60 @@ describe("buildOutlineContext", () => {
       title: "S2",
     }),
   ];
+
+  const hidden = mkNode({
+    id: "dummy-hidden-id",
+    nodeType: "note",
+    parentId: "F2",
+    sortOrder: "a0",
+    contextMode: "hidden",
+    title: "dummy-private-title",
+    synopsis: "dummy-private-summary",
+  });
+
+  it("omits only hidden notes from the outline", () => {
+    const notes = ["suppress", "always", "mentioned", null].map((mode, i) =>
+      mkNode({
+        id: `note-${mode}`,
+        nodeType: "note",
+        parentId: "F2",
+        sortOrder: `a${i + 1}`,
+        contextMode: mode,
+      }),
+    );
+    const outline = buildOutlineContext([...nodes, hidden, ...notes], null);
+    expect(outline.map((n) => n.id)).toEqual([
+      "F1",
+      "s1",
+      "s2",
+      "F2",
+      "note-suppress",
+      "note-always",
+      "note-mentioned",
+      "note-null",
+    ]);
+  });
+
+  it.each([
+    ["ja", "(現在このスコープは空です)"],
+    ["en", "(This scope is currently empty)"],
+  ])(
+    "keeps hidden note metadata out of the %s user prompt",
+    (language, empty) => {
+      const prompt = buildUserPrompt({
+        kind: "scaffold",
+        instruction: "dummy",
+        withSynopsis: true,
+        rootRef: "F2",
+        outline: buildOutlineContext([...nodes, hidden], "F2"),
+        project: { language },
+      });
+      expect(prompt).not.toContain(hidden.id);
+      expect(prompt).not.toContain(hidden.title);
+      expect(prompt).not.toContain(hidden.synopsis);
+      expect(prompt).toContain(empty);
+    },
+  );
 
   it("returns DFS pre-order sorted by sortOrder with depth (whole project)", () => {
     const out = buildOutlineContext(nodes, null);

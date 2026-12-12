@@ -17,6 +17,7 @@ import { cmpKeys } from "../fractionalIndex";
 import type { TreeNodeData, NodeType } from "../treeStore";
 import type { AiTreePlan, AiTreeOp } from "./types";
 import { TEMP_ID_PREFIX } from "./types";
+import { isOutlineNode } from "./validate";
 
 interface LLMResponsePayload {
   blocks: Array<
@@ -68,7 +69,7 @@ export interface GenerateTreePlanInput {
 /**
  * treeStore.nodes から DFS pre-order の OutlineNode 列を作る。rootRef が null なら
  * top-level から、非 null ならその folder の配下(自身は含めない)を返す。
- * 全 nodeType(folder/scene/note)を含み、各レベル sortOrder 順。
+ * hidden の note だけを除き、各レベル sortOrder 順。
  */
 export function buildOutlineContext(
   nodes: TreeNodeData[],
@@ -87,7 +88,7 @@ export function buildOutlineContext(
   const guard = new Set<string>();
   const walk = (parentId: string | null, depth: number) => {
     for (const n of childrenByParent.get(parentId) ?? []) {
-      if (guard.has(n.id)) continue;
+      if (guard.has(n.id) || !isOutlineNode(n)) continue;
       guard.add(n.id);
       out.push({
         id: n.id,

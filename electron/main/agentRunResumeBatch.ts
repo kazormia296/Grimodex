@@ -4,6 +4,11 @@ import { AGENT_RUN_START_LIMIT_CEILINGS } from "../shared/agentRunLimits.js";
 import type { ResumeJudgement } from "../shared/agentRunResumeJudge.js";
 import { isAgentRunReadRecord } from "../shared/agentRunResumeWire.js";
 import { AGENT_RUN_TOOL_EXPOSURE } from "../shared/agentRunToolExposure.js";
+import {
+  isAlreadyExecuted,
+  isCodexEntryWrite,
+} from "./agentRunAdoptedCreateDigest.js";
+import { agentAuthorityRequestId } from "./agentAuthorityRequestId.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import type { ApprovalLedgerAction } from "./agentRunReconcileApproval.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
@@ -46,7 +51,12 @@ type FoldStopReason =
   | "too_large";
 
 export type FoldedBatchResult =
-  | { kind: "ok"; batch: AgentRunResumeBatch; hasReissueCard: boolean }
+  | {
+      kind: "ok";
+      batch: AgentRunResumeBatch;
+      hasReissueCard: boolean;
+      adoptedCreateIds: string[];
+    }
   | { kind: "stop"; reason: FoldStopReason };
 
 const stop = (reason: FoldStopReason): FoldedBatchResult => ({
@@ -114,11 +124,70 @@ function hasValidLimits(value: unknown): boolean {
   );
 }
 
+function canResumeCodexWrite(
+  projectId: string,
+  row: AgentRunLedgerEntry,
+  args: Record<string, unknown>,
+  action: ApprovalLedgerAction,
+  adopted: boolean,
+  saved: Checkpoint["conversation"][number]["results"][number] | undefined,
+): boolean {
+  const committed =
+    row.capabilityState === "consumed" && row.executionState === "committed";
+  if (!saved && action !== "fixed_executed") return true;
+  if (!committed) return false;
+  const update = row.name === "update_codex_entry";
+  const target = update ? String(args.id ?? "").trim() : "";
+  const name = typeof args.name === "string" && args.name.trim();
+  const type = typeof args.type === "string" && args.type.trim();
+  if (update ? !target || !target.isWellFormed() : !name || !type) return false;
+  if (!saved) return true;
+  if (
+    (action !== "reuse_result" && action !== "fixed_executed") ||
+    saved.isError !== false ||
+    !isCount(saved.tokensUsed) ||
+    !Array.isArray(saved.exposure) ||
+    saved.exposure.length !== 0 ||
+    Object.hasOwn(saved, "basis") ||
+    Object.hasOwn(saved, "contentOmitted")
+  )
+    return false;
+  if (
+    action === "fixed_executed" &&
+    saved.tokensUsed === 0 &&
+    saved.content === saved.summary &&
+    adopted &&
+    isAlreadyExecuted(saved.content)
+  )
+    return true;
+
+  // 改名の有無にかかわらず、更新の受領は承認対象の ID だけ。現在の項目を読み直さない。
+  if (update) {
+    return (
+      saved.content === JSON.stringify({ id: target }) &&
+      saved.summary === `Updated codex entry ${target}`
+    );
+  }
+  const requestId = agentAuthorityRequestId({
+    projectId,
+    executionId: row.executionId,
+    toolCallId: row.toolCallId,
+    toolName: row.name,
+  });
+  const id = `codex-entry:${requestId}`;
+  return (
+    saved.content === JSON.stringify({ id, name, type }) &&
+    saved.summary === `Created codex entry '${name}' (${type})` &&
+    saved.summary.isWellFormed()
+  );
+}
+
 export function foldBatchResume(input: {
+  projectId: string;
   checkpoint: Checkpoint;
+  adoptedCreateIds?: ReadonlySet<string>;
   ledger: readonly AgentRunLedgerEntry[];
   actions: readonly { toolCallId: string; action: ApprovalLedgerAction }[];
-  fixedExecutedHistoryIds: ReadonlySet<string>;
   judgement: ResumeJudgement;
   fixedTexts: Readonly<Record<FixedResultKey, string>>;
   maxBytes: number;
@@ -128,7 +197,7 @@ export function foldBatchResume(input: {
       checkpoint,
       ledger,
       actions,
-      fixedExecutedHistoryIds,
+      projectId,
       judgement,
       fixedTexts,
       maxBytes,
@@ -158,18 +227,13 @@ export function foldBatchResume(input: {
     const actionById = new Map(
       actions.map(({ toolCallId, action }) => [toolCallId, action]),
     );
+    if (actionById.size !== actions.length) return stop("malformed");
     const turns: AgentRunResumeBatch["turns"] = [];
+    const adoptedCreateIds: string[] = [];
     let hasReissueCard = false;
     for (const [index, response] of conversation.entries()) {
       const { executionId, text, toolUseIds } = response;
       const pending = phase === "batch" && index === conversation.length - 1;
-      if (
-        pending &&
-        (actions.length !== toolUseIds.length ||
-          actionById.size !== actions.length)
-      ) {
-        return stop("malformed");
-      }
       const savedResults = new Map(
         response.results.map((result) => [result.toolUseId, result]),
       );
@@ -218,13 +282,36 @@ export function foldBatchResume(input: {
         }
         turn.toolUses.push({ id, name, input: canonicalArgs });
 
-        if (pending && !actionById.has(id)) return stop("malformed");
+        const reconciled = actionById.get(id);
+        if (!reconciled) return stop("malformed");
         const saved = savedResults.get(id);
-        const action = pending
-          ? actionById.get(id)
-          : saved?.isError === true && fixedExecutedHistoryIds.has(id)
-            ? "fixed_executed"
+        // 履歴の再利用でも固定文への置換でも、保存済みの受領を先に検証する。
+        const codexWrite = isCodexEntryWrite(name);
+        if (
+          codexWrite &&
+          (stripIds.has(id) ||
+            !canResumeCodexWrite(
+              projectId,
+              matches[0],
+              canonicalArgs,
+              reconciled,
+              input.adoptedCreateIds?.has(id) === true,
+              saved,
+            ))
+        ) {
+          return stop("unverifiable_result");
+        }
+        const action =
+          pending || (saved?.isError && reconciled === "fixed_executed")
+            ? reconciled
             : "reuse_result";
+        // 上で照合した受領の置換、またはその採用行の引継ぎだけを ACK の digest に結ぶ。
+        if (
+          codexWrite &&
+          saved &&
+          (action === "fixed_executed" || input.adoptedCreateIds?.has(id))
+        )
+          adoptedCreateIds.push(id);
         // 本文を保存しない結果（search_events）は、再開では必ず外す（A3 DR-A3-6、5-3a）。
         const stripped =
           saved !== undefined &&
@@ -295,6 +382,7 @@ export function foldBatchResume(input: {
       }
       turns.push(turn);
     }
+    if (seenIds.size !== actionById.size) return stop("malformed");
     if (stripIds.size > 0) return stop("unverifiable_result");
 
     const batch: AgentRunResumeBatch = {
@@ -306,7 +394,7 @@ export function foldBatchResume(input: {
     if (Buffer.byteLength(JSON.stringify(batch), "utf8") > maxBytes) {
       return stop("too_large");
     }
-    return { kind: "ok", batch, hasReissueCard };
+    return { kind: "ok", batch, hasReissueCard, adoptedCreateIds };
   } catch {
     return stop("malformed");
   }

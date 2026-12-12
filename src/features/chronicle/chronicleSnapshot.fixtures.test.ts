@@ -15,6 +15,7 @@ import type { TreeNodeData } from "@/features/tree/treeStore";
 import { computeGlobalSceneOrder } from "@/features/codex/phaseResolver";
 import {
   deriveChronicleSnapshot,
+  deriveChronicleSnapshotWithRefs,
   pickSnapshotCharacters,
   type ChronicleSnapshot,
 } from "./chronicleSnapshot";
@@ -64,28 +65,34 @@ function runPipeline(input: FixtureInput): ChronicleSnapshot {
     readingOrder,
   });
   const characterIds = pickSnapshotCharacters({ ...input, anchor });
-  return deriveChronicleSnapshot(
-    {
-      anchor,
-      sceneId: input.sceneId,
-      events: input.events,
-      participants: input.participants,
-      relations: input.relations,
-      sceneEvents: input.sceneEvents,
-      calendar: input.calendar,
-      characterIds,
-      codexNames: new Map(Object.entries(input.codexNames)),
-      revealSceneView: {
-        nodes: revealNodes.map((node) => ({
-          id: node.id!,
-          title: node.title ?? "",
-        })),
-        currentSceneId: input.sceneId,
-        readingOrder: revealReadingOrder,
-      },
+  const args = {
+    anchor,
+    sceneId: input.sceneId,
+    events: input.events,
+    participants: input.participants,
+    relations: input.relations,
+    sceneEvents: input.sceneEvents,
+    calendar: input.calendar,
+    characterIds,
+    codexNames: new Map(Object.entries(input.codexNames)),
+    revealSceneView: {
+      nodes: revealNodes.map((node) => ({
+        id: node.id!,
+        title: node.title ?? "",
+      })),
+      currentSceneId: input.sceneId,
+      readingOrder: revealReadingOrder,
     },
-    input.lang ?? "ja",
+  };
+  const snapshot = deriveChronicleSnapshot(args, input.lang);
+  const refs = deriveChronicleSnapshotWithRefs(args, input.lang);
+  expect(refs.snapshot).toEqual(snapshot);
+  expect(refs.locationCodexIds.map((id) => args.codexNames.get(id))).toEqual(
+    snapshot.characters.flatMap(({ location }) =>
+      location === null ? [] : [location],
+    ),
   );
+  return snapshot;
 }
 
 const fixturesDir = join(

@@ -1844,6 +1844,11 @@
       "routes": [
         {
           "surface": "electron-ipc",
+          "name": "ai_tree_dialog_apply",
+          "module": "electron/shared/ipcContract.ts"
+        },
+        {
+          "surface": "electron-ipc",
           "name": "ai_tree_plan_apply",
           "module": "electron/shared/ipcContract.ts"
         },

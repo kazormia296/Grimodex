@@ -13,6 +13,10 @@ import {
   isAgentRunReadRecord,
   isAgentRunReadWord,
 } from "../shared/agentRunResumeWire.js";
+import {
+  isAlreadyExecuted,
+  isCodexEntryWrite,
+} from "./agentRunAdoptedCreateDigest.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
 type AgentRunCheckpointResult = Omit<
@@ -313,6 +317,14 @@ export function buildAgentRunCutCheckpoint(
 
   if (resultIds.has(cut.toolUseId))
     return tool.cutDigest === cutDigest ? null : undefined;
+  // 固定文は main の採用専用。容量超過で禁止欄だけが落ち、正規の受領に見える前に拒む。
+  if (
+    isCodexEntryWrite(tool.name) &&
+    (isAlreadyExecuted(cut.content) ||
+      cut.basis !== undefined ||
+      (cut.exposure?.length ?? 0) > 0)
+  )
+    return;
   const result: AgentRunCheckpointResult = {
     toolUseId: cut.toolUseId,
     isError: cut.isError,

@@ -421,7 +421,7 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   - 確定の記録だけが失敗した回は止める。中断の後に `consumed` だけが書かれ writer に進まない回も、書いていないのに続けられない。
   - 本文の提案で結果が無いか失敗の、確定の行は止める。
   - 「未実行」を返した回は、AI の応答が 1 回増える。
-  - **Codex の項目の作成・更新**などの未対応の道具を含む回は、結果の有無に関係なく続けられない（5-3d のまま。今回は変えない）。この製品で AI に頼む書き換えの中心なので、見える残る制限の一覧の上の方に置き、旗を開ける前の V7 の測定でその回の割合を必ず出す。多ければ、旗の前に対応するかを利用者に伺う（統合の指示、2026-12-09）。
+  - **Codex の項目の作成・更新**などの未対応の道具を含む回は、結果の有無に関係なく続けられない（5-3d のまま。今回は変えない）。**（作成・更新は DR-A3R-30 で置き換え済み。保存された受領は台帳と一致する場合に限り再利用する。）**この製品で AI に頼む書き換えの中心なので、見える残る制限の一覧の上の方に置き、旗を開ける前の V7 の測定でその回の割合を必ず出す。多ければ、旗の前に対応するかを利用者に伺う（統合の指示、2026-12-09）。
 
 ### DR-A3R-24 5b：再開した回の注入の到着と、止める境界の移動（2026-12-09、コードの編集の前。DR-A3R-8 の決定 (2) を置き換える）
 
@@ -544,7 +544,7 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   6. 上記 3 本を `codex` にする。`search_codex` と同じく出来事の `basis` は追加しない。再開時は露出を照合し、hidden なら停止、保存された読み結果は固定文に置き換える。
   7. 起動時の Chronicle tool/core に DB・可視性・Phase store の静的依存を追加しない。
 - 保存の範囲・信頼境界：既存の露出欄に項目・適用 Phase の ID と版、解除の真偽だけを保存する。名前・本文を加えず、新しい送信先・保存の種類・契約はない。
-- 限界：名前を読んだ後の改名では古い版を記録し、再開時は保存結果を再利用しない側に倒す。証拠が上限を超えると欄が落ち、その回は続けられない。後段の切り詰めで多めに記録することがある。Mastra は露出を記録しない。V7 の数は道具の軸だけの上限。`get_chronicle_state` は `unsupported` のままとし、次の PR で扱う。
+- 限界：名前を読んだ後の改名では古い版を記録し、再開時は保存結果を再利用しない側に倒す。証拠が上限を超えると欄が落ち、その回は続けられない。後段の切り詰めで多めに記録することがある。Mastra は露出を記録しない。V7 の数は道具の軸だけの上限。PR 1 では `get_chronicle_state` を `unsupported` のままとし、PR 2 に分けた。
 
 **追補：② PR 2 の前提（12-10 22:00 の統合決定 ①、文書のみ）**
 
@@ -564,6 +564,14 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   記録の有無で既存出力・読み回数が同じこと、露出欄のない旧結果では承認待ち再開を拒むこと、#1706 の自動のまとめが変わらないことも確かめる。実装時は先に失敗する試験を確認する。
 - 実装は今回は行わない。③ Codex の作成・更新の後、かつこの追補が master に merge された後に、別 brief で扱う。起動時 JS を増やさず、本番コード 300 行以内に収まる根拠を得てから実装 brief を出す。未証明なら出さない。
 
+**追補：② PR 2（実装、12-12）**
+
+- `get_chronicle_state` を `codex` にし、PR 1 と同じ記録器と project 照合を使う。最終出力の人物 ID と、最新所在地の名前が出た項目の ID だけを記録する。`deriveLastKnownLocationRef` の 1 回の選定から名前と ID を得て、`deriveChronicleSnapshotWithRefs` は ID を出力とは別に返す。名前が引けないときは以前の所在地に戻らない。
+- 問216：年表の 4 道具は、記録要求時だけ `withExposure` で記録器の動的 import より前に状態の印を取る。project・読み込み済みの project と workspace の世代・nodes・active 場面（turn 固定時も画面の移動を含む）・Phase の projectEpoch と sceneTimeIndex と解決モード・言語を、結果を返す直前に 1 回照合する。違っていれば結果は返すが空配列も含め露出欄を付けない。印は保存しない。
+- 問220：印は露出欄の可否にだけ使い、Phase の追加も `phasesByEntry` の参照で検出する。場面・読む順・言語と可視性は記録なしと同じ時点で読み、Phase の取得後にその時点の索引と解決モードを使う。turn が指定した場面は維持し、モデル指定の場面は snapshot の基準だけに使う。読み込み前の `default-project` は未確認とし、状態の読みの途中で検出した作品・指定場面の失効は復元後も取り消さない。
+- 記録要求と照合がそろえば、場面なし・出来事 0 件は `exposure: []`。ただし指定された `sceneId` が通常のツリーの場面に一致しなければ、出来事 0 件でも露出欄を付けない。アーカイブ済みの場面は通常のツリー取得に含まれず、その ID を指定した回は続けられない。別の存在確認は行わない。
+- 露出欄のない旧結果では続けられない。Mastra は引き続き記録しない。AI 向けの内容、出来事の投影、保存・送信の範囲は変えない。
+
 ### DR-A3R-30 legacy Codex 書き込みの受領：作成・更新
 
 - 作成の対象は、通常承認・再提示とも `includeSourceBasis === true` の呼び出しだけ。承認と行予約を変えず、書き直しはしない。期待 ID は main と同じ `codex-entry:${requestId}`。Native の commit 応答から、この呼び出しだけに ID と版を控える。
@@ -574,4 +582,72 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 - 更新も通常承認・再提示の `includeSourceBasis === true` に限り同じ照合を使う。承認対象 ID の一覧内事前条件と書込み前の OCC は従来どおり。成功の根拠はその更新の Native 応答と確定後の個別版であり、事前の版・投影・別 execution の応答ではない。検索中の Undo／Redo や通知の順序は変えない。
 - 更新の記録付き成功は改名に関係なく `{id}`、`Updated codex entry <id>`、本文 JSON の既定計数、`exposure: []` のみ（`basis` なし）。照合失敗は本文 fence の確定・解放後のエラーで、露出欄も再書込みもない。確定後・結果記録前に Stop した場合は結果を積まず、受領を後から補わない。
 - 記録付きの作成・更新で writer・Native・個別確認が失敗した場合、`error` と `summary` はともに既存の `common.error` とする。通常・再提示ともモデル本文・checkpoint・画面要約へ例外の詳細を渡さない。
-- 記録なし・偽は追加の版照会なし、従来の DB 行由来の結果・失敗時の診断を保つ。生成は再開許可ではなく、両道具の分類は `unsupported`。
+- 記録なし・偽は追加の版照会なし、従来の DB 行由来の結果・失敗時の診断を保つ。受領の生成だけでは再開を許可しない。
+- 作成・更新を `codex` にする。成功受領保存済みなら、未完了応答・履歴ともに、同じ作品・execution・call の台帳が `consumed`・`committed` で、正規引数から再構成した本文と要約、非エラー、非負安全整数の計数、空露出、`basis` なしを満たすことを main で確かめる。未完了応答で承認の action が `fixed_executed` なら正規受領を固定文に置換し、採用時に元の `[]` を引き継ぐ。再々開では、同じ行の action が裏付ける同梱の日英いずれかの `alreadyExecuted`（本文＝要約・非エラー・計数 0）も受理する。履歴の正規受領は置換せず再利用する。
+- 更新は改名の有無を問わず、同じ `executionId`・`toolCallId` の `update_codex_entry` の正規引数から、生成時と同じ `String(args.id ?? "").trim()` で対象 ID を確定する。空または不正な Unicode の ID は受理しない。本文 `JSON.stringify({ id })` と要約 `Updated codex entry <id>` の両方を全文一致で照合し、余分なキーや名前を含む旧結果は置換前に拒む。確定後の改名・Undo にかかわらず、現在の名前・種別・版で受領を作り直さない。別の読みや注入が hidden なら回全体を止める。
+- 作成・更新の `alreadyExecuted` は main の採用専用で、renderer の新規 cut では保存しない。ACK で保存する既存の checkpoint digest は、正規受領から空露出を引き継いだ固定行がある時だけ、checkpoint 全体と run・その call 群を一緒に照合する。後続の cut は採用時の call 群を増やさない。旧 digest の固定行は正規受領を経たか識別できないので、初回・再々開とも候補にしない。新しい保存欄・永続タグは設けない。
+- 作成・更新の中断試験（DR-A3R-23）：通常承認では同じ応答の別 ID の承認待ちで止める。カードを再提示した場合、同じ応答の未承認の別書込みは `fixed_unexecuted` のまま。同じ応答の読み取り中、または次の応答の承認待ちで止め、どちらも再々開まで元の writer は累計 1 回とする。
+- 作成・更新結果の非空露出や `basis` は送信歴の根拠にならない。(1) 保存済みの記録：台帳が読み取り以外（作成・更新を含む書込み・質問・UI）の呼び出しで、その結果が非空の `exposure` か `basis` を持てば、照会・claim 前後とも可視性判定や `hidden_source_read` の保存より前に拒む。(2) 保存前（問206）：`create_codex_entry`・`update_codex_entry` の結果にこれらの欄が付いた切れ目は、容量の余裕に関係なく保存せず、再開できない側（`checkpoint_write_failed`）に倒す。（(2) の保存前の拒否のあと、「再開できない」の印の保存（`agentRunMarkNotResumable`）が一時的な DB エラーで失敗した場合は、結果未着の古い checkpoint が残る。その checkpoint に禁止欄は無く再送されない。確定済みの作成・更新と未完了の別呼び出しがあれば、次の中断後に固定文で再開できる。この印は既存の best-effort の扱いのまま、この例外を残る制限として記録する。）**この 2 道具以外の書込み系の結果に付いた欄は、容量上限付近の切れ目で脱落し得る**（脱落後は欄なしに見え、(1) では拒めない。master でも同じ動きで、この単位が悪化させたものではない。残る制限として記録し、強めるなら別の単位で扱う）。
+- **範囲と制限（問203、2026-12-12）：** 対象は作成・更新の受領の照合に限る。読みの記録（`get_codex_entry` の詳細欄・子項目・切り詰め、`list_events`／`get_event_detail` の主役・場所 ID など）について、保存本文と `exposure`／`basis` の内容が一致するかを main が突き合わせる検査は、DR-A3R-28／29 のまま（`codex` 分類の読みに `exposure` の配列があることだけを見る）で、この単位では強めない。強めるなら「ID 集合の完全一致を判定できる読みだけ再利用し、それ以外は保存本文を再送しない」形の別単位で、DR と利用者の確認を経る。信頼境界（A3 §5.1）は変えていない。
+- commit 後・結果保存前の中断は、台帳から初回の `fixed_executed` を作れても、採用行に露出欄を新設しない。その後の再開は `records_incomplete`。保存済みの `common.error` や容量制限で露出欄が脱落した結果は、初回から候補にしない。
+
+### DR-A3R-31 Mastra が発行した画面委譲の 2 道具を、記録の旗が開いても台帳の入口で拒まない（2026-12-12、旗の前の必須、実装は pi）
+
+- 経緯：記録の旗（`AGENT_RUN_RECORDING_ENABLED`、index.ts:730、false）が開くと、`createAgentLedgerSettle`（ipc.ts:2121-2127）が作られ、`AGENT_TOOL_COMMANDS` の全 command（`ai_tree_plan_apply`・`agent_propose_scene_body` を含む）の invoke が台帳の `beginInvoke` を通る。`assertAdmitted`（agentLedgerSettle.ts:147-157）は、許可が台帳の呼び出しに束ねられていない（`bound` が無い）かつ `authorityRoute` が `history-replay` でない invoke を `AGENT_LEDGER_RUN_UNAVAILABLE` で拒む。`bindCapability`（:138-146）が束ねるのは `capability.ledgerCall` がある許可か、`origin === "approval-exchange"` の許可だけ。
+- 事実（確認済み）：
+  1. Mastra の発行（index.ts:677-693 の `issueWriteCapabilities`）は `{ issuer: "mastra" }` だけを渡し、`ledger` を渡さない（legacy の発行 ipc.ts:2558-2572 は渡す）。したがって Mastra の許可は `ledgerCall` を持たない。#1642 は許可の record に `issuer: "mastra"` を足した（ipc.ts:282・509・553）。承認の旗の側（ipc.ts:1515-1523。保護の道具は「交換の許可か、Mastra の発行」だけ通す）は #1642 で対応済み。**台帳側は `issuer` を一切見ない**（agentLedgerSettle.ts に issuer の語なし。`ConsumedCapability` :19-22 に欄なし）。
+  2. Mastra が renderer に委譲する書込みは 2 つだけ（mastraTurnOwner.ts:1823-1840。`apply_ai_tree_plan`→`ai_tree_plan_apply`、`propose_scene_body`→`agent_propose_scene_body`）。renderer が許可つきで invoke し、Main が消費する。他の Mastra の書込み 13 本は main が直接 Native に書き（`spec.run`、:1802-1935）、台帳の入口を通らない（今も台帳の外）。
+  3. Mastra の許可は main の発行と消費の両方が main の持つ record（`agentAuthorityCapabilities` の Map）にある。`issuer` は main が発行時に書く欄で、画面・AI の payload からは入らない。
+  4. 台帳つきの Mastra 試験は無い。ipc.test.ts:757 の fixture は第 4 引数 `enabled=false`（台帳が無効）。
+- 決定：
+  1. `bindCapability` が受ける record の `issuer === "mastra"` かつ道具名が `apply_ai_tree_plan`／`propose_scene_body` の時だけ、`assertAdmitted` の対象外にする。**判定に使うのは main が持つ record の `issuer` と `toolName` だけ**で、payload の値（画面・AI が渡す欄）は使わない。他の 13 道具は Mastra 発行でも対象外にしない。許可なし・legacy 発行・承認交換以外は今のまま拒む。
+     この免除は画面に委譲する 2 道具（`apply_ai_tree_plan`／`propose_scene_body`）だけで、Mastra の書込みの直接発行を止める「②Mastra の本」とは独立している（②が入れば許可の発行もこの 2 本に狭まり、入らなくても免除は 2 本のまま）。
+  2. 対象外の呼び出しは、記録が無効な時（`ledger` が無い時）と同じ経路を通る：`ledger.dispatch` の unbound 分岐（agentLedgerSettle.ts:160-176）は `dispatch()` をそのまま呼び、台帳への書込み（consumed／committed）は行わない。それ以前の検査（`profileEgress.assertInvoke`、ipc.ts の consume の照合、`agentMutationProjectionMatches`、`bindMainOwnedAgentMutation`）は台帳の有無と無関係に走る。台帳の bound 経路が足す `assertInvoke` の再実行と `ownerIsCurrent` の確認は、対象外の経路では走らない（記録が無効の時と同じ）。受入れ条件に、対象外の経路が記録無効の時と同じ検査を通ることを入れる。
+  3. 台帳に Mastra の許可を載せる形（比較案）は採らない：Mastra の発行に ledger を渡すと、`resolveRun`（agentRunRecorder.ts:2264-）が `recorded` を返さない限り `issueAgentAuthorityCapabilitiesForSender` の `if (ledger && !ledgerCall) continue`（ipc.ts:1455）で許可自体が出ず、Mastra の書込み 15 本が全部止まる。`resolveRun` は `scope.executions` に登録された legacy の応答だけを `recorded` にする（読み。Mastra の応答を登録する結線は無い）。載せるには Mastra の応答ごとの登録（新しい結線・契約）が要り、Mastra の記録（mastra\_\* 表）と二重になる。さらに台帳の consumed／committed は **再開の突き合わせ**（DR-A3R-23）のためにあり、Mastra の回は再開しない（下）ので消費者がいない。
+- 二重実行しない根拠（統合の条件 (2)。台帳の外で何が守るか）：
+
+| 場面                                           | 守り                                                                                                                                                                                                                                                                      | 根拠（file:line、origin/master 288e74d02）                                                     |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| 同じ許可の再送（画面が同じ許可で 2 回 invoke） | 許可は 1 回限り。**消費は検査より前に Map から削除する**ので、不一致・拒否でも再利用できない。台帳の有無・記録の旗と無関係                                                                                                                                                | ipc.ts:1515（`agentAuthorityCapabilities.delete`。`consumeAgentAuthorityCapability` は :1502） |
+| Mastra 側の二重 execute                        | `writeCapabilities.get(toolCallId)` の直後に `delete`。2 回目は `MASTRA_AGENT_WRITE_CAPABILITY_MISSING`                                                                                                                                                                   | mastraTurnOwner.ts:1800-1801                                                                   |
+| 木の適用の書込み側                             | writer が `requestId` と payload の hash で冪等（同じ requestId は保存した応答を返し、payload が違えば `AI_TREE_PLAN_APPLY_REQUEST_CONFLICT`）                                                                                                                            | domain_writes.rs:5934-（`IdempotencyRequest`、`load_idempotent_response`）                     |
+| **本文の提案の書込み側**                       | **writer は冪等でない**。呼ぶたびに新しい `staging_id`（uuid）と `prose_staging` の行を作る。したがってこの道具の二重実行の守りは**許可の 1 回限りだけ**に依る（上 2 行）。提案時点では本文を変えないが、提案は後から個別の手動承認なしで自動適用されることがある（下記） | agent_writes.rs:5052-5135                                                                      |
+| 1 つの tool_use に許可が 2 つ出る              | 許可は応答の tool_use ごとに 1 回。`requestId` は道具名・作品（`projectId`）・`executionId`・`toolCallId` で決まり、応答ごとに `executionId` が違うため別になる。`chatMessageId` は含めず、消費時に payload と Main の record を別途照合。同じ toolCallId の許可は上書き  | agentToolRequestId.ts:8-14、ipc.ts:1402-1495・1549、mastraTurnOwner.ts:1033                    |
+| 再開（中断した回を「続ける」で戻す）           | **Mastra の回は legacy の再開に届かない**：Native は route が Mastra の回を再開の対象にしない（`Released => route != Mastra`）、main も `checkpoint.route !== "legacy"` を弾く。許可は main のメモリ上の Map で、再起動後は残らない                                       | agent_runs.rs:187-190、agentRunInterrupted.ts:499-503、ipc.ts の `agentAuthorityCapabilities`  |
+| 同じ toolCallId を別の応答が再び使う           | **この DR の範囲外**（引き継ぎの項目 2＝「Mastra の toolCallId の重複排除が粗すぎる」。mastraTurnOwner.ts:2140・2172・2194・1027-1033・1800）。別の許可で増えた提案も自動適用の候補になる。木の適用は応答ごとに requestId が違い、同じ内容でも新しい適用になり得る        | 項目 2 の直しで扱う                                                                            |
+
+- 本文への反映（問208 の判断根拠の訂正）：**提案と適用は別の処理だが、適用に個別の手動承認が必要とは限らない。**
+  - 自動適用には、利用者が作品ごとに有効にする `ai.autoAcceptBodyProposals`（既定 off）と、作品の AI 方針 `bodyWrite` の両方が必要。免除がなくても、同じ設定で MCP などの提案は自動適用され得る（settings/types.ts:228・530、autoAcceptGate.ts:64-78）。
+  - 両方が有効な作品を開いて外部書込みの監視が始まると、`drainProposedProse` が発行元を問わずその作品の未確定（`proposed`）行を古い順に読む。別セッションの `prose.propose` を受けた時も、該当場面の最新の未確定行について同じ自動適用の条件を調べる（projectRuntimeComposition.ts:88-96、autoAcceptFeed.ts:41-65・90-117、prose.ts:152-209、externalWriteFeed.ts:394-420）。
+  - Mastra の委譲で対象になるのは追記（`append`）。`insert` の自動適用には挿入先が一意に決まるアンカーが必要で、この道具は付けない。「あとで」の印がある行（取り消しで未確定に戻した行を含む）や空の提案文は対象外。対象作品の操作権限が有効で、DB の場面の本文を読み取れ、その場面でインライン AI が動作中でないことも必要（toolExecutors.ts:1108-1128、autoApplyProse.ts:144-184・230-249・275-296）。
+  - renderer は未保存の編集を保存してから提案時の `base_version` と場面の版を 1 回照合し、不一致なら手動確認に回す。Electron の自動適用（`agent_apply_prose_stage`）では、同じ作品・場面の行が未確定で「あとで」の印がないことを先に確かめ、本文を組み立てた時に読んだ版を条件に、本文の保存と提案の確定（`accepted`、`prose.accept`）を同じ取引で行う。照合後に版の競合で拒まれた時は本文を読み直して当て直す（初回を含め 3 回まで。autoApplyProse.ts:113・208-225・296-346、sceneBodyBundleApi.ts:66-75、[DR-PAA-1〜4](prose-apply-atomic-draft.md)）。
+- 残る制限：
+  1. 記録の旗が開いた時、**免除により Mastra の追記提案も既存の opt-in の自動反映の対象に加わる**。許可の 1 回限りが破れて増えた行も、`ai.autoAcceptBodyProposals` と `bodyWrite` が有効な作品を開いた時に未確定で「あとで」の印がなく、版などの条件を満たせば、個別の手動承認なしで本文に反映され得る。同じ場面の同じ版に対する提案を順に処理する場合、先の適用で版が進むと後の行は版が合わない。
+  2. 台帳の外なので、Mastra の 2 道具には consumed／committed の行が残らない（再開しないので使い道が無い）。
+  3. この DR は Mastra の経路そのものを開けるものではない（旗 L、`mastraTurnReadBindings`、露出の記録は別。項目 5・7）。
+- 旗が閉じている間の挙動：不変。`createAgentLedgerSettle` は記録の旗が開いた時だけ作られ（ipc.ts:2121）、記録が無効なら `ledger` は `undefined` で `assertAdmitted` は呼ばれない。Mastra の許可は Mastra の経路が開いた時だけ発行される。
+- 保存の範囲・信頼境界：新しい欄・schema・IPC・契約・送信先は無い。`ConsumedCapability` に `issuer?: "mastra"` を型として足すだけ（main の内部）。信頼の表：`issuer` を書く＝main の `issueWriteCapabilities`（index.ts）だけ／持つ＝main の `agentAuthorityCapabilities` の record／読む＝台帳の `bindCapability`。画面・AI・MCP は書けず、読めない。
+- 他の呼び手（初回調査は origin/master 0d5582182、人手の通常適用は 7a0296291 で再確認。この DR では直さない）：
+  - AGENT_TOOL_COMMANDS の 15 command のうち、画面から許可なしで呼ばれる入口は `ai_tree_plan_apply` の 1 つだけ。利用者が自分で押す「AI でアウトライン生成／構成を再編」（ScenesPanel.tsx:412・:188 → AiTreeDialog.tsx:58 → runAiTreeGeneration.ts:94 → applyPlan.ts:386）。他の 14 command は agent の道具の実行（toolExecutors.ts）からだけ呼ばれる（`agentProposeSceneBody` の呼び手は toolExecutors.ts だけ。インライン AI の `useAgentProseStaging` が扱う提案後の手動適用・破棄は台帳の対象ではない）。
+  - 人手の通常適用（`redo: false`）では、`runAiTreeGeneration.ts:94-100` の ctx に `agentAuthorityCapability` が無く、`applyPlan.ts:312-327・341-386` は `createCanonicalWriteContext` の `origin` も payload に写さない。Main は `interactive-agent-command` として許可を調べるが、`consumeAgentAuthorityCapability` が `null` を返す。`bindRendererAuthorityForIpc` は `authorityRoute: ""` に書き換えてすぐに返すため、`bindCanonicalAuthorityContext` による `origin` の補完に進まない（ipc.ts:1491-1498・1686-1714・1909-1923・1943、ipcContract.ts:4784-4792）。
+    - 記録の旗が閉じている今は `ledger` が無い。Main の `dispatch()` → `dispatchInvoke` で IPC 契約の `requireAiTreePlanApplyPayload` → `requireCanonicalWriterIdentity` に進むと、**`requireString` が `origin` の欠落を先に拒む**（ipc.ts:2714・2476、ipcContract.ts:14393・10770-10777・5316-5323・4531・1796-1804）。`ipc.test.ts:254` の補助関数 `agentCapabilityPayload` は `origin: "ai-apply"` を入れるため、実画面の入力とは異なる。人手の入力にその `origin` だけを補っても、次に `requireCanonicalAuthorityContext` の `requireNonEmptyString` が空の `authorityRoute` を拒み、Native には届かない（ipcContract.ts:4568・4701・3388-3399）。
+    - 記録の旗が開くと、許可が無く Mastra の免除にも当たらず、空の route は `history-replay` でもないので、IPC 契約の検査より前に台帳の受付 `ledger?.assertAdmitted(canonicalArgs)` が `AGENT_LEDGER_RUN_UNAVAILABLE` で拒む（ipc.ts:2374、agentLedgerSettle.ts:158-168）。
+  - 台帳との関係：記録の旗で拒否地点と理由は変わるが、**どちらでも人手の通常適用は通らない（コードの読み。実画面と同じ入力での往復は未確認。537 の spec で確認する）。** したがって **6 の対象外に人手を足す必要はない／足してはいけない**（新しい authority になる）。ただし「画面の人手の適用を通す」直しを将来入れる（Main が人手用の許可を発行する等）なら、その許可は台帳の `bound` を持たないので、記録の旗が開く前に台帳の免除の設計が要る。
+  - 別件（A3 の外、製品の不具合の疑い）：AGENT_TOOL_COMMANDS への `apply_ai_tree_plan` の登録は #532（2026-08-16）。人手の通常適用の確認には、許可も `origin` も付けずに実際の画面から Main に渡る入力を使う。
+
+### DR-A3R-33 人手の「AI でアウトライン生成」の初回適用
+
+- **決定（利用者の回答、問214）：** 初回適用は専用の入口 `ai_tree_dialog_apply` で通す。確認ダイアログは足さず、取り消しは undo。新しい画面の文言はない。
+- **事実：** 画面の初回適用は `origin` を転記せず、許可（`agentAuthorityCapability`）もない。Main の契約検査が `origin` の欠落で拒み、Native（Rust）には届かない。記録の旗とは無関係に起きる（証跡：CI の Electron native）。公開版 v2.0.10 には `ai_tree_plan_apply` がなく、画面が直接書いていたので公開版には出ていない。master の載せ替え（Gate C1・#532）で人手の入口だけが許可の経路を持たないまま残った。次の公開版の前に直す必要があり、A3 の旗の前提ではない。
+- **Main の扱い：** route（`interactive-agent-command`）・origin（`ai-apply`）・caller・controls・surface は Main が command 名から決める。許可は要求・消費しない。AI ポリシー（structureWrite、概要つきは bodyWrite も）は Main が検査する。許可つきの `ai_tree_plan_apply` と比べて失うものは、許可（1 回限りの印）、Main の計画の投影照合、Main 発行の provenance への置換。残るものは Native の `ops` からの再計算と field authority（route が同じため）、OCC、冪等。
+- **台帳：** `AGENT_TOOL_COMMANDS` に入れず、台帳の対象外とする。DR-A3R-31 の追補は不要。agent の経路（許可つきの `ai_tree_plan_apply`）は変えない。
+- **別の undo／redo と重なる場合（問225）：** 人手・agent とも、先行する再生があれば木の変更枠を取らずに終了を待ってから適用を始める。生成中は保持せず、適用中（Timelapse 待ち・書込み・再読込・履歴登録）だけ新しい undo／redo を始めさせない。通常の改名の redo は元から Native の OCC の版を進めないため、移動の確定と履歴登録の間に改名をやり直せると、移動の undo で改名まで戻りうる。
+- **残る制限（利用者に見せる）：** (a) command 名を選ぶのは画面側のコードであり、Main はボタンから来たかを自分では確かめられない。許可なしで AI 由来の木の書込みを起こせる入口が画面側の全コードに開く。agent の実行が呼ばないことは画面側のコードと試験が守る。(b) AI の計画の範囲（`AiTreeScope`）を再検査するのは画面側だけで、Main は見ない。範囲は、生成時に編集可とした集合と、適用の直前の木の配下との積で検査する（生成待ち中の移動を拾う）。人手の初回適用では、要求の予約前と `invoke` の直前にも、生成時と同じく `hidden` のメモを編集対象から除く（問219・227）。`invoke` の IPC キューの中で先行する移動は、renderer の木にはまだ見えないので、送信直前の検査でも検出できない。同じく、`invoke` を呼んでから実際に送られるまでの IPC の順番待ち（同時に送れるのは 4 件まで）の間に保存が完了した「hidden にする」設定も検出できない（`contextMode` の更新は版を進めず、Native も可視性を見ない）。その場合、hidden にした直後のメモの名前・場所を AI の案の反映が変える。メモの本文・内容は漏れない。直さず制限として記録する（利用者の決定、問229：6 回目は行わない）。根本は Native が rename・move の直前に「hidden でない」を確かめる新しい契約で、この DR の外の別の単位にする。Native の rename の検査は祖先を見ない。(c) 確認の段はなく、押下で即適用する。(d) 結果不明（応答が返らない）エラーの後の再押下は、新しい計画を生成して適用する（先の要求の回収は行わない）。先の書込みが確定済みなら重複しうる（undo で戻せる）。公開版 v2.0.10 と同じ。
+
+| 箇所                                                                             | `ai_tree_dialog_apply` の扱い          |
+| -------------------------------------------------------------------------------- | -------------------------------------- |
+| 履歴 journal の登録、`commandRequiresRendererAuthority`、`INTERNAL_COMMANDS`     | 入れる                                 |
+| route の選択・束縛                                                               | 許可を要求せず Main が決める分岐を足す |
+| Change Feed の書き手の検査と試験、IPC 契約の command 表・型                      | 入れる                                 |
+| `AGENT_TOOL_COMMANDS`・`AGENT_AUTHORITY_COMMANDS`、agent の承認の表・Mastra の表 | 入れない                               |
+| redo の束縛                                                                      | 変えない                               |
