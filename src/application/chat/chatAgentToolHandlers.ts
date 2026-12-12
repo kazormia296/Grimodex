@@ -1,3 +1,4 @@
+import i18next from "i18next";
 import { runAgentLoop } from "@/features/chat/agent/runAgentLoopLazy";
 import {
   PROTECTED_TOOLS,
@@ -30,6 +31,7 @@ import type {
   ApprovalGateTurn,
 } from "./agentApprovalGate";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
+import { createResearchExposureUnion } from "./researchExposure";
 import type { ChatStoreSet } from "./chatStoreActionPorts";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import {
@@ -92,10 +94,18 @@ type DispatchResearchSubagent = (
   params: Record<string, unknown>,
 ) => Promise<ToolResult> | null;
 
+interface ResearchTools {
+  sceneOrigin: {
+    activeSceneId: string | null;
+    effectiveSceneId: string | null;
+  };
+  executeReadOnlyTool: ExecuteReadOnlyTool;
+}
+
 interface ChatResearchSubagentOptions {
   set: ChatStoreSet;
   sendAgentMessage: SendAgentMessage;
-  executeReadOnlyTool: ExecuteReadOnlyTool;
+  research: ResearchTools;
   recordAiUsage: RecordAiUsage;
   assertTurnAuthority: () => void;
   isCurrentTurn: () => boolean;
@@ -125,7 +135,10 @@ interface ChatResearchSubagentOptions {
 export function createChatResearchSubagentHandler({
   set,
   sendAgentMessage,
-  executeReadOnlyTool,
+  research: {
+    executeReadOnlyTool,
+    sceneOrigin: { activeSceneId, effectiveSceneId },
+  },
   recordAiUsage,
   assertTurnAuthority,
   isCurrentTurn,
@@ -191,13 +204,17 @@ export function createChatResearchSubagentHandler({
       { role: "system", content: systemPrompt },
       { role: "user", content: task },
     ];
+    const union = AGENT_RUN_NOTIFY_ENABLED
+      ? createResearchExposureUnion(activeSceneId, effectiveSceneId)
+      : undefined;
     let researchInputTokenDrift = createInputTokenDriftTotals();
     let researchAuditExecutionId = getParentAuditExecutionId();
     let childResult: Awaited<ReturnType<typeof runAgentLoop>>;
     try {
+      const tools = getResearchSubagentTools();
       childResult = await runAgentLoop({
         messages: childMessages,
-        tools: getResearchSubagentTools(),
+        tools,
         tokenBudget: childTokenBudget,
         maxToolCalls: childMaxCalls,
         shouldAbort: shouldAbortTurn,
@@ -259,22 +276,41 @@ export function createChatResearchSubagentHandler({
         },
         executeTool: async (name, toolCallId, params) => {
           assertTurnAuthority();
-          return executeReadOnlyTool(name, toolCallId, params, {
+          if (!union)
+            return executeReadOnlyTool(name, toolCallId, params, {
+              resultTokenCap,
+            });
+          const result = await executeReadOnlyTool(name, toolCallId, params, {
             resultTokenCap,
+            // get_scene は版を求めると本文の書込み待ち後に題名も読み直す。
+            ...(union.needsExposure(name) && { includeSourceBasis: true }),
           });
+          union.add(name, result);
+          return result;
         },
         onProgress: (progress) => {
           if (isCurrentTurn()) set({ subAgentProgress: progress });
         },
         onTextChunk: () => {},
       });
+      // 宣言外の道具はループが executeTool の手前で拒否するため、露出欄がない。
+      if (union) {
+        for (const { name } of childResult.toolCallRecords) {
+          if (!tools.some((tool) => tool.name === name)) union.add(name, {});
+        }
+      }
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+      const redact = AGENT_RUN_NOTIFY_ENABLED;
+      const msg = redact
+        ? i18next.t("common.error")
+        : error instanceof Error
+          ? error.message
+          : String(error);
       return {
         toolCallId,
         name: RESEARCH_SUBAGENT_TOOL,
         content: null,
-        summary: `Research sub-agent failed: ${msg}`,
+        summary: redact ? msg : `Research sub-agent failed: ${msg}`,
         tokensUsed: 0,
         error: msg,
       };
@@ -318,6 +354,7 @@ export function createChatResearchSubagentHandler({
       content,
       summary: `Research sub-agent completed (${childResult.toolCallRecords.length} read calls)`,
       tokensUsed: countTokens(JSON.stringify(content)),
+      ...union?.finish(),
     };
   };
   const dispatch: DispatchResearchSubagent = (name, toolCallId, params) =>
@@ -559,17 +596,17 @@ export function createChatTurnToolContext(input: {
   enabled: boolean;
   projectId: string;
   workspacePath: string | null;
-  currentSceneId: string;
+  sceneOrigin: ResearchTools["sceneOrigin"];
   tokenBudget: number;
   initialIrCounts?: ChatIrCapability["counter"];
   assertTurnAuthority: () => void;
 }): {
   executeTool: ExecuteTool;
-  executeReadOnlyTool: ExecuteReadOnlyTool;
+  research: ResearchTools;
   attachUsedIds: (record: UsedIdsRecord) => void;
   irCounts: () => ChatIrCapability["counter"];
 } {
-  const currentSceneId = input.currentSceneId || null;
+  const currentSceneId = input.sceneOrigin.activeSceneId || null;
   const resultTokenCap = Math.max(
     1,
     Math.floor(input.tokenBudget * AGENT_LOOP_TOOL_RESULT_TOKEN_CAP_RATIO),
@@ -583,11 +620,15 @@ export function createChatTurnToolContext(input: {
           resultTokenCap,
           ...(AGENT_RUN_NOTIFY_ENABLED ? { includeSourceBasis: true } : {}),
         }),
-      executeReadOnlyTool: (name, toolCallId, params, capContext) =>
-        input.executeReadOnlyTool(name, toolCallId, params, {
-          ...(capContext && { resultTokenCap: capContext.resultTokenCap }),
-          currentSceneId,
-        }),
+      research: {
+        sceneOrigin: input.sceneOrigin,
+        executeReadOnlyTool: (name, toolCallId, params, capContext) =>
+          input.executeReadOnlyTool(name, toolCallId, params, {
+            ...(capContext && { resultTokenCap: capContext.resultTokenCap }),
+            ...(capContext?.includeSourceBasis && { includeSourceBasis: true }),
+            currentSceneId,
+          }),
+      },
       attachUsedIds: () => {},
       irCounts: () => ({ ...counter }),
     };
@@ -621,12 +662,16 @@ export function createChatTurnToolContext(input: {
         ir,
         ...(AGENT_RUN_NOTIFY_ENABLED ? { includeSourceBasis: true } : {}),
       }),
-    executeReadOnlyTool: (name, toolCallId, params, capContext) =>
-      executeReadOnlyTool(name, toolCallId, params, {
-        ...(capContext && { resultTokenCap: capContext.resultTokenCap }),
-        currentSceneId,
-        scope,
-      }),
+    research: {
+      sceneOrigin: input.sceneOrigin,
+      executeReadOnlyTool: (name, toolCallId, params, capContext) =>
+        executeReadOnlyTool(name, toolCallId, params, {
+          ...(capContext && { resultTokenCap: capContext.resultTokenCap }),
+          ...(capContext?.includeSourceBasis && { includeSourceBasis: true }),
+          currentSceneId,
+          scope,
+        }),
+    },
     attachUsedIds: (record) => {
       const note = used.get(record.params);
       if (note) record.usedIds = note;

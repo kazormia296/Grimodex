@@ -1242,6 +1242,33 @@ it.each(["拒否", "更新なし"])(
   },
 );
 
+it("未完了バッチのまとめ調べは完了済みの計数 3 から再送信し、完了時に 4 を記録する", async () => {
+  const batch = agentResumeBatch();
+  batch.counters.totalCalls = 3;
+  batch.counters.research.callCount = 3;
+  // main は版の根拠のない読みを未完了バッチの results から外す。
+  batch.turns[0]!.toolUses.push({
+    name: "run_research",
+    id: "research",
+    input: { task: "調査" },
+  });
+  claimBatch(batch);
+  const { resume } = await setup();
+  await resume!();
+
+  expect(mocks.send).toHaveBeenCalledTimes(2);
+  expect(mocks.send.mock.calls[0]![2].pathId).toBe("agent_research_subagent");
+  expect(mocks.send.mock.calls[1]![0]).toContainEqual(
+    expect.objectContaining({ toolUseId: "research", isError: false }),
+  );
+  expect(checkpointRequests().map(({ cut }) => cut)).toContainEqual(
+    expect.objectContaining({
+      kind: "counters",
+      counters: expect.objectContaining({ research: { callCount: 4 } }),
+    }),
+  );
+});
+
 it("保存済みの結果を再実行せず、本文・tool summary・使用量を一度だけ確定する", async () => {
   const batch = seedResumeToolCalls(agentResumeBatch());
   batch.counters.research.callCount = 4;

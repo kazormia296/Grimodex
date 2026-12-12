@@ -158,6 +158,13 @@ it.each([
     const research = await executeReadOnlyTool(name, callId, params);
     expect(research.error).toBeUndefined();
     expect(research).not.toHaveProperty("exposure");
+    const child = await executeReadOnlyTool(name, callId, params, {
+      includeSourceBasis: true,
+    });
+    expect(child.exposure).toEqual(recorded.exposure);
+    expect(formatAgentLoopToolResult(child, 4_000, countTokens).content).toBe(
+      formatAgentLoopToolResult(research, 4_000, countTokens).content,
+    );
   },
 );
 
@@ -336,6 +343,36 @@ it("プロジェクトが無いときは露出を記録しない", async () => {
   expect(await run("search_codex_by_tags", { tags: [] })).not.toHaveProperty(
     "exposure",
   );
+});
+
+it("記録時に可視性の SELECT が失敗しても親と子のモデルに候補 ID を渡さない", async () => {
+  legacyReadInvokeBridge.setOnCall(({ cmd, args }) => {
+    if (
+      cmd === "db_execute" &&
+      String(args?.["sql"]).includes('"context_mode"') &&
+      String(args?.["params"]).includes("c-secret")
+    )
+      throw new Error("可視性判定失敗");
+  });
+  try {
+    const params = { type: "character" };
+    const parent = await run("list_codex_by_type", params);
+    const child = await executeReadOnlyTool(
+      "list_codex_by_type",
+      callId,
+      params,
+      { includeSourceBasis: true },
+    );
+    for (const result of [parent, child]) {
+      expect(result.error).toBeTruthy();
+      expect(result).not.toHaveProperty("exposure");
+      expect(
+        JSON.stringify(formatAgentLoopToolResult(result, 4_000, countTokens)),
+      ).not.toMatch(/c-secret|select|params/i);
+    }
+  } finally {
+    legacyReadInvokeBridge.setOnCall(null);
+  }
 });
 
 it("読み取りに失敗したときは結果にも通知にも露出を持たない", async () => {

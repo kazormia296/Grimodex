@@ -198,6 +198,15 @@ async function readCandidate(
   if (assembled.kind === "stop") return assembled;
   // claim の前に main で形を確かめる（DR-A3R-13 の 3）。
   if (!isAgentRunResumeBatch(assembled.batch)) return unavailable();
+  // 承認の決着は書込みの実行順が来てから。それより前の子送信は waiting_approval では許されない。
+  const last = assembled.batch.turns.at(-1);
+  if (view.waitingFor === "approval" && last) {
+    const done = new Set(last.results.map(({ toolUseId }) => toolUseId));
+    for (const { id, name } of last.toolUses) {
+      if (id === assembled.reissueCardToolCallId) break;
+      if (name === "run_research" && !done.has(id)) return stop("pending");
+    }
+  }
   const adopted = buildAdoptedBatchCheckpoint(
     verifiedCheckpoint,
     assembled.batch,

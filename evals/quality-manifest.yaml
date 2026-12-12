@@ -30,6 +30,7 @@ requirements:
       - src/application/chat/chatAgentSendToLLM.ts
       - src/application/chat/chatTurnLifecycle.ts
       - src/application/chat/chatAgentToolHandlers.ts
+      - src/application/chat/researchExposure.ts
       - src/features/chat/chatContentGeneration.ts
       - src/features/chat/turn/turnCoordinator.ts
       - src/features/chat/chatStore.ts
@@ -42,6 +43,8 @@ requirements:
       - src/features/ai-verification/aiPathRegistry.webEditor.test.ts
       - src/features/chat/modelRouting.test.ts
       - src/features/chat/turn/resolveTurnRoute.test.ts
+      - src/application/chat/chatAgentToolHandlers.test.ts
+      - src/application/chat/researchExposure.test.ts
       - src/features/chat/chatApi.test.ts
       - src/features/chat/chatStore.test.ts
       - electron/preload/index.test.ts
@@ -94,6 +97,7 @@ requirements:
       - src/features/chat/chatApi.ts
       - src/features/chat/chatContentGeneration.ts
       - src/application/chat/chatAgentToolHandlers.ts
+      - src/application/chat/researchExposure.ts
       - src/features/chat/chatStreamTransport.ts
       - src/features/editor/inlineAi/inlineAiStreaming.ts
       - src/features/chat/cliApi.ts
@@ -112,6 +116,8 @@ requirements:
       - src/features/ai-audit/legacyEvidence.test.ts
       - src/features/ai-verification/aiPathRegistry.test.ts
       - src/features/chat/singleShotTransport.audit.test.ts
+      - src/application/chat/chatAgentToolHandlers.test.ts
+      - src/application/chat/researchExposure.test.ts
       - src/features/narrative-extraction/reconciler/stageProvenance.test.ts
       - src/application/narrative-extraction/aiTasks/chronicleStageAudit.test.ts
       - src/features/narrative-extraction/reconciler/chroniclePromptBuilder.test.ts
@@ -263,6 +269,7 @@ requirements:
       - src/features/chat/agent/toolExecutors.searchEventsCharacterization.test.ts
       - src/features/chat/agent/chronicleSearchPort.test.ts
       - src/features/chat/agent/toolExecutors.codexHidden.test.ts
+      - src/features/chat/agent/toolExecutors.codexExposure.test.ts
       - src/features/chat/agent/toolExecutors.codexCharacterization.test.ts
       - src/features/chat/agent/toolExecutors.codexEntryCharacterization.test.ts
       - src/features/chat/agent/toolExecutors.codexCalls.test.ts

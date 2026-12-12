@@ -1408,6 +1408,37 @@ async function toolMutationRequestId(
   return `agent-tool:${hex}`;
 }
 
+async function executorError(
+  name: string,
+  toolCallId: string,
+  e: unknown,
+  recording?: boolean,
+): Promise<ToolResult> {
+  let redact = false;
+  if (READ_ONLY_EXECUTORS[name]) {
+    const { AGENT_RUN_NOTIFY_ENABLED } =
+      await import("@/application/chat/agentRunNotifyAvailability");
+    // Native の例外にも SQL が入り得る。通知時は例外を調べず、文字列化もしない。
+    redact =
+      AGENT_RUN_NOTIFY_ENABLED ||
+      // 通知なしで記録だけを指定した呼び手には従来の保護を残す。
+      (recording === true && e instanceof Error && "query" in e);
+  }
+  const msg = redact
+    ? i18next.t("common.error")
+    : e instanceof Error
+      ? e.message
+      : String(e);
+  return {
+    toolCallId,
+    name,
+    content: null,
+    summary: `Error: ${msg}`,
+    tokensUsed: 0,
+    error: msg,
+  };
+}
+
 /** Execute a named tool and return a ToolResult (always succeeds — errors are wrapped). */
 export async function executeTool(
   name: string,
@@ -1471,15 +1502,7 @@ export async function executeTool(
     );
     return { toolCallId, ...result };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return {
-      toolCallId,
-      name,
-      content: null,
-      summary: `Error: ${msg}`,
-      tokensUsed: 0,
-      error: msg,
-    };
+    return executorError(name, toolCallId, e, context?.includeSourceBasis);
   }
 }
 
@@ -1513,14 +1536,6 @@ export async function executeReadOnlyTool(
     const result = await executor(params, undefined, undefined, context);
     return { toolCallId, ...result };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return {
-      toolCallId,
-      name,
-      content: null,
-      summary: `Error: ${msg}`,
-      tokensUsed: 0,
-      error: msg,
-    };
+    return executorError(name, toolCallId, e, context?.includeSourceBasis);
   }
 }

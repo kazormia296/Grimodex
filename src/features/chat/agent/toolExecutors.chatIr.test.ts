@@ -746,7 +746,7 @@ describe("the real agent loop (B-T7, B-T15)", () => {
       enabled: true,
       projectId: "p-turn",
       workspacePath: "/w",
-      currentSceneId: "s2",
+      sceneOrigin: { activeSceneId: "s2", effectiveSceneId: "s2" },
       tokenBudget: input.tokenBudget,
       assertTurnAuthority,
     });
@@ -895,7 +895,7 @@ describe("the real agent loop (B-T7, B-T15)", () => {
       enabled: true,
       projectId: "p-turn",
       workspacePath: "/w",
-      currentSceneId: "s2",
+      sceneOrigin: { activeSceneId: "s2", effectiveSceneId: "s2" },
       tokenBudget: 100_000,
       assertTurnAuthority,
     });

@@ -81,6 +81,9 @@ rules:
       - src/application/chat/chatAgentSendToLLM.ts
       - src/application/chat/chatTurnLifecycle.ts
       - src/application/chat/chatAgentToolHandlers.ts
+      - src/application/chat/chatAgentToolHandlers.test.ts
+      - src/application/chat/researchExposure.ts
+      - src/application/chat/researchExposure.test.ts
       - src/features/chat/chatContentGeneration.ts
       - src/features/chat/turn/**
       - electron/preload/index.test.ts
@@ -106,6 +109,9 @@ rules:
       - src/features/chat/chatApi.ts
       - src/features/chat/chatContentGeneration.ts
       - src/application/chat/chatAgentToolHandlers.ts
+      - src/application/chat/chatAgentToolHandlers.test.ts
+      - src/application/chat/researchExposure.ts
+      - src/application/chat/researchExposure.test.ts
       - src/features/chat/chatStreamTransport.ts
       - src/features/chat/semanticRecall.ts
       - src/features/chat/semanticRerankerApply.ts

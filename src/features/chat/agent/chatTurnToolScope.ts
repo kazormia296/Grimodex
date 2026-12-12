@@ -86,4 +86,5 @@ export interface ChatReadOnlyToolRunContext {
   readonly currentSceneId?: string | null;
   readonly resultTokenCap?: number;
   readonly scope?: ChatTurnToolScope;
+  readonly includeSourceBasis?: boolean;
 }
