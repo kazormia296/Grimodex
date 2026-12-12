@@ -19,6 +19,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
       ).ensureAgentRunInterruptTranslations(),
   },
   {
+    file: "features/export/zipExport/sessionTasksNoticeText.ts",
+    install: async () =>
+      (
+        await import("@/features/export/zipExport/sessionTasksNoticeText")
+      ).ensureSessionTasksNoticeTranslations(),
+  },
+  {
     file: "features/import/chatImportNotice.ts",
     install: async () =>
       (

@@ -275,7 +275,11 @@ export async function claimBatchResume({
     reader.port.adoptResume(
       { ...adoption, status: expectedStatus, ...(approval && { approval }) },
       fingerprint,
-      { value: markAdoptedCheckpointAwaiting(checkpoint, state.version), step },
+      {
+        value: markAdoptedCheckpointAwaiting(checkpoint, state.version),
+        step,
+        adoptedCreateIds: reread.adoptedCreateIds,
+      },
       claimAt,
       gateAfterClaim,
       ledger,

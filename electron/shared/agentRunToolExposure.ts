@@ -9,7 +9,7 @@ export const AGENT_RUN_TOOL_EXPOSURE = Object.freeze({
   list_codex_tags: "none",
   search_codex_by_tags: "codex",
   find_related_entries: "codex",
-  create_codex_entry: "unsupported",
+  create_codex_entry: "codex",
   update_codex_entry: "unsupported",
   create_foreshadow: "none",
   update_foreshadow: "none",
