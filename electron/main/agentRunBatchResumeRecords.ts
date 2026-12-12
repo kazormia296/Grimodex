@@ -5,6 +5,7 @@ import {
   type AgentRunCheckpointV1,
 } from "./agentRunCheckpoint.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
+import { AGENT_RUN_TOOL_KIND } from "./agentRunToolKind.js";
 
 type LedgerTool = Pick<
   AgentRunLedgerEntry,
@@ -85,13 +86,23 @@ export function judgeBatchResumeRecords(
       AGENT_RUN_TOOL_EXPOSURE[name as keyof typeof AGENT_RUN_TOOL_EXPOSURE];
     if (exposure === "unsupported")
       return { ok: false, reason: "records_incomplete" };
+    const result = responses
+      .get(executionId)
+      ?.results.find(({ toolUseId }) => toolUseId === toolCallId);
     if (exposure === "codex") {
-      const result = responses
-        .get(executionId)
-        ?.results.find(({ toolUseId }) => toolUseId === toolCallId);
       if (result && !Array.isArray(result.exposure))
         return { ok: false, reason: "records_incomplete" };
     }
+    // 読み取り以外（作成など）の結果は、Codex の露出も版の根拠も持たない。
+    // 不正な記録から、読んでいない内容の「送信した」印を残さない。
+    // 道具の種別は表から直接引く（未知の名前は上で拒否済み）。
+    const kind = AGENT_RUN_TOOL_KIND[name as keyof typeof AGENT_RUN_TOOL_KIND];
+    if (
+      result &&
+      kind !== "read" &&
+      (Object.hasOwn(result, "basis") || (result.exposure?.length ?? 0) > 0)
+    )
+      return { ok: false, reason: "records_incomplete" };
   }
 
   // checkpoint は道具名を保存しないため、応答 ID と呼び出し ID で突き合わせる。

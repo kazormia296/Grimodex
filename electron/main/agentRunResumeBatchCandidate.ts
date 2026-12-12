@@ -11,6 +11,10 @@ import {
   type AgentRunResumeRequests,
 } from "../shared/agentRunResumeWire.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
+import {
+  bindAdoptedCreateDigest,
+  fixedCreateCallIds,
+} from "./agentRunAdoptedCreateDigest.js";
 import { readAgentRunInteractionStates } from "./agentRunInteractions.js";
 import {
   readInterruptedOrigin,
@@ -44,7 +48,8 @@ function stop(
     | "ineligible_view"
     | "assistant_persisted"
     | "unsupported_checkpoint"
-    | "invalid_adopted_checkpoint",
+    | "invalid_adopted_checkpoint"
+    | "records_incomplete",
 ) {
   return { kind: "stop" as const, reason, markHidden: false };
 }
@@ -126,13 +131,19 @@ async function readCandidate(
     turn: checkpoint.turn,
     limits: checkpoint.limits,
   });
-  if (sha256Hex(canonicalJson(checkpoint)) !== digest || !w0)
-    return unavailable();
+  if (!w0) return unavailable();
   const ledger = parseAgentRunLedger(state.ledger);
   if (!ledger) return unavailable();
 
-  // 起点と digest を照合済み。会話の中身の形は、組み立てた後の batch の検査で確かめる。
+  // 固定文の形だけでは出所が分からない。採用行があれば run とその call も digest に照合する。
   const verifiedCheckpoint = checkpoint as Checkpoint;
+  const calls = fixedCreateCallIds(verifiedCheckpoint, ledger);
+  const plainDigest = sha256Hex(canonicalJson(checkpoint));
+  if (bindAdoptedCreateDigest(plainDigest, request.runId, calls) !== digest) {
+    if (calls.length && plainDigest === digest)
+      return stop("records_incomplete");
+    return unavailable();
+  }
   let interactionStateOf:
     | Awaited<ReturnType<typeof readAgentRunInteractionStates>>
     | undefined;
@@ -176,6 +187,7 @@ async function readCandidate(
     {
       projectId: request.projectId,
       checkpoint: verifiedCheckpoint,
+      adoptedCreateIds: new Set(calls),
       ledger,
       fixedTexts: toBatchFixedTexts(texts),
       maxBytes:
@@ -203,6 +215,7 @@ async function readCandidate(
     pending: [view.pendingId, view.pendingVersion] as const,
     digest,
     batch: assembled.batch,
+    adoptedCreateIds: assembled.adoptedCreateIds,
     hasReissueCard: assembled.hasReissueCard,
     reissueCardToolCallId: assembled.reissueCardToolCallId,
     strippedToolCallIds: assembled.strippedToolCallIds,
@@ -246,6 +259,7 @@ export function isSameBatchCandidate(
     a.reissueCardToolCallId === b.reissueCardToolCallId &&
     canonicalJson(a.batch) === canonicalJson(b.batch) &&
     canonicalJson(a.adopted) === canonicalJson(b.adopted) &&
+    canonicalJson(a.adoptedCreateIds) === canonicalJson(b.adoptedCreateIds) &&
     canonicalJson(a.ledger) === canonicalJson(b.ledger) &&
     canonicalJson(a.interactionStates) === canonicalJson(b.interactionStates) &&
     canonicalJson(a.pending) === canonicalJson(b.pending) &&

@@ -24,8 +24,8 @@ describe("toolDefinitions", () => {
     );
   });
 
-  it("作成受領だけでは Codex の書き込みを再開できない", () => {
-    expect(AGENT_RUN_TOOL_EXPOSURE.create_codex_entry).toBe("unsupported");
+  it("Codex 書き込みの再開照合は作成だけを対象にする", () => {
+    expect(AGENT_RUN_TOOL_EXPOSURE.create_codex_entry).toBe("codex");
     expect(AGENT_RUN_TOOL_EXPOSURE.update_codex_entry).toBe("unsupported");
   });
 

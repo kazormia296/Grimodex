@@ -48,7 +48,10 @@ export async function assembleBatchResume(
       (toolCallId: string) => ApprovalLedgerInput["interactionState"]
     >;
   },
-  input: Pick<FoldInput, "ledger" | "fixedTexts" | "maxBytes"> & {
+  input: Pick<
+    FoldInput,
+    "ledger" | "fixedTexts" | "maxBytes" | "adoptedCreateIds"
+  > & {
     projectId: string;
     checkpoint: Omit<AgentRunCheckpointV1, "phase"> &
       Pick<FoldInput["checkpoint"], "phase">;
@@ -58,6 +61,7 @@ export async function assembleBatchResume(
       kind: "ok";
       batch: AgentRunResumeBatch;
       hasReissueCard: boolean;
+      adoptedCreateIds: readonly string[];
       reissueCardToolCallId: string | null;
       strippedToolCallIds: readonly string[];
     }
@@ -73,12 +77,12 @@ export async function assembleBatchResume(
   const { conversation } = checkpoint;
   const pending =
     checkpoint.phase === "batch" ? conversation.at(-1) : undefined;
-  const pendingIds = pending && new Set(pending.toolUseIds);
   const resultsByExecution = new Map<
     string,
     Map<string, ApprovalLedgerInput["savedResult"]>
   >();
   for (const response of conversation) {
+    if (resultsByExecution.has(response.executionId)) return stop("malformed");
     const results = new Map<string, ApprovalLedgerInput["savedResult"]>();
     for (const { toolUseId, isError } of response.results) {
       if (typeof isError !== "boolean" || results.has(toolUseId)) {
@@ -179,29 +183,16 @@ export async function assembleBatchResume(
       interactionState: interactionState(entry.toolCallId),
     })),
   );
-  const fixedExecutedHistoryIds = new Set(
-    actions
-      .filter(
-        ({ toolCallId, action }) =>
-          !pendingIds?.has(toolCallId) &&
-          action === "fixed_executed" &&
-          tools.get(toolCallId)?.savedResult === "error",
-      )
-      .map(({ toolCallId }) => toolCallId),
-  );
   const judgement: ResumeJudgement =
     strippedToolCallIds.length > 0
       ? { kind: "strip", toolCallIds: strippedToolCallIds }
       : { kind: "continue" };
   const folded = foldBatchResume({
+    adoptedCreateIds: input.adoptedCreateIds,
     checkpoint,
     ledger,
-    // fold は最後の応答の action を使うが、履歴の stop_and_show でも停止する。
-    actions: actions.filter(
-      ({ toolCallId, action }) =>
-        action === "stop_and_show" || pendingIds?.has(toolCallId),
-    ),
-    fixedExecutedHistoryIds,
+    projectId,
+    actions,
     judgement,
     fixedTexts,
     maxBytes,
