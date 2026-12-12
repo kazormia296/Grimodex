@@ -539,6 +539,8 @@ describe("段階の詳細欄の読み直し", () => {
       });
 
     describe("API の省略と履歴", () => {
+      // 履歴の clear だけでは Undo / Redo の版の対応が次の同じ ID に残る。
+      afterEach(() => usePhaseStore.getState().resetForProject());
       const save = (data: Parameters<typeof updatePhase>[1]) =>
         usePhaseStore
           .getState()
@@ -700,7 +702,7 @@ describe("段階の詳細欄の読み直し", () => {
         });
         expect(
           vi.mocked(updatePhase).mock.calls.map(([, , options]) => options),
-        ).toEqual([
+        ).toStrictEqual([
           { baseVersion: 1, skipUnchangedSummary: true },
           { baseVersion: 1, skipUnchangedSummary: true },
           { baseVersion: 2 },
@@ -1052,7 +1054,7 @@ describe("段階の詳細欄の読み直し", () => {
         },
       );
 
-      async function holdSameSummaryRead() {
+      const holdSameSummaryRead = async () => {
         await open(marked("A"));
         const row = persistedPhase;
         let release!: () => void;
@@ -1068,7 +1070,7 @@ describe("段階の詳細欄の読み直し", () => {
         expect(ipc.reads).toHaveBeenCalledOnce();
         expect(isDirty(phaseKey)).toBe(true);
         return () => act(async () => release());
-      }
+      };
 
       it("R5 全省略の読取中に打った文はプレビュー往復後も元の文書で照合する", async () => {
         const release = await holdSameSummaryRead();
@@ -1178,6 +1180,22 @@ describe("段階の詳細欄の読み直し", () => {
           { baseVersion: 1, summaryOverride: "B" },
         ]);
         expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+
+        // 送出済みでも B は元の表示 A から変えた文。保持で外の C に替えない。
+        persistedPhase = {
+          ...persistedPhase,
+          summaryOverride: marked("C"),
+          version: 3,
+        };
+        await keep();
+        await flush();
+        expect(persistedPhase).toMatchObject({
+          summaryOverride: "B",
+          version: 4,
+        });
+        expect(stored()).toEqual(persistedPhase);
+        expect(isDirty(phaseKey)).toBe(false);
+        expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
       });
 
       it("T2 プレビュー往復で版を取り直したら、戻した入力も照合し、追記で外の値を消さない", async () => {

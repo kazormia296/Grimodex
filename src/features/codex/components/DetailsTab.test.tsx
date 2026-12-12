@@ -623,9 +623,13 @@ describe("DetailsTab Phase preview", () => {
       expect(dirty()).toBe(true);
       await act(async () => {
         if (end === "unmount") view.unmount();
-        else await vi.advanceTimersByTimeAsync(1000);
+        else {
+          await vi.advanceTimersByTimeAsync(999);
+          expect(dirty()).toBe(true);
+          await vi.advanceTimersByTimeAsync(1);
+        }
+        await vi.waitFor(() => expect(dirty()).toBe(false));
       });
-      expect(dirty()).toBe(false);
       expect(stored.summaryOverride).toBe(markedSummary);
       expect(stored.version).toBe(phase.version);
       expect(ipc.calls).toHaveLength(0);

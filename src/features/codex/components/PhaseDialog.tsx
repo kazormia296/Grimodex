@@ -4,7 +4,6 @@ import { X } from "lucide-react";
 import { toast } from "sonner";
 import type { CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
-import { storedSummaryEquals } from "../summaryUnchanged";
 import { phaseSummaryText } from "./phaseSummaryText";
 import { SceneSelector } from "./SceneSelector";
 import { AnimatedOverlay } from "@/components/ui/animated-overlay";
@@ -165,15 +164,7 @@ export function PhaseDialog({
           exposureDraft,
           () => data.contextModeOverride,
         );
-        if (
-          summaryDraft &&
-          (summaryEnabled
-            ? row.summaryOverride === null ||
-              !storedSummaryEquals(row.summaryOverride, summaryValue)
-            : row.summaryOverride !== null)
-        ) {
-          take("summaryOverride", summaryDraft, () => summaryOverride);
-        }
+        take("summaryOverride", summaryDraft, () => summaryOverride);
         // 本文の上書きを足す時、先に誰かが書いていればそれを残す。
         take("contentOverride", contentDraft, () =>
           contentEnabled ? (row.contentOverride ?? seedContent()) : null,
@@ -183,11 +174,14 @@ export function PhaseDialog({
           return;
         }
         // 保存できなければ（store が知らせる）、打った内容を残して窓を閉じない。
-        if (
-          Object.keys(changed).length > 0 &&
-          !(await updatePhase(phase.id, changed))
-        ) {
-          return;
+        if (Object.keys(changed).length > 0) {
+          const updated =
+            typeof changed.summaryOverride === "string"
+              ? await updatePhase(phase.id, changed, {
+                  alsoSameSummary: summaryValue,
+                })
+              : await updatePhase(phase.id, changed);
+          if (!updated) return;
         }
       } else {
         await createPhase({

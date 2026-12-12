@@ -4,7 +4,11 @@ import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
-import { summaryLF, wroteNothing } from "../summaryUnchanged";
+import {
+  storedSummaryEquals,
+  summaryLF,
+  wroteNothing,
+} from "../summaryUnchanged";
 import { phaseSummaryText } from "./phaseSummaryText";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { DetailsSection } from "./DetailsSection";
@@ -428,6 +432,7 @@ export function DetailsTab({
       initialVersion: number,
       data: Parameters<typeof updatePhase>[1],
       context?: QuiescenceProviderFlushOptions,
+      isCurrent?: () => boolean,
     ) => {
       if (!phaseVersionsRef.current.has(phaseId)) {
         phaseVersionsRef.current.set(phaseId, initialVersion);
@@ -444,6 +449,7 @@ export function DetailsTab({
           let failureCause: unknown;
           const baseVersion =
             phaseVersionsRef.current.get(phaseId) ?? initialVersion;
+          if (isCurrent && !isCurrent()) return null;
           const updated = await updatePhase(phaseId, data, {
             baseVersion,
             ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
@@ -564,25 +570,25 @@ export function DetailsTab({
   const phaseSummaryAutoSave = useAutoSave(
     useCallback(
       async (context?: QuiescenceProviderFlushOptions) => {
-        const pending = [...pendingPhaseSummariesRef.current.entries()];
-        for (const [phaseId, snapshot] of pending) {
+        const drafts = pendingPhaseSummariesRef.current;
+        for (const [phaseId, snapshot] of [...drafts]) {
+          const isCurrent = () => drafts.get(phaseId) === snapshot;
+          if (!isCurrent()) continue;
           await assertPhaseStillBased("summary", phaseId, snapshot, {
             documentKey: documentKeyForPhase(phaseId),
             entryId: entry.id,
             retired: phaseRetiredRef.current,
           });
+          if (!isCurrent()) continue;
           const result = await persistPhasePatch(
             phaseId,
             snapshot.initialVersion,
             { summaryOverride: snapshot.value },
             context,
+            isCurrent,
           );
-          settlePhaseDraft(
-            pendingPhaseSummariesRef.current,
-            phaseId,
-            snapshot,
-            result,
-          );
+          if (result === null) continue;
+          settlePhaseDraft(drafts, phaseId, snapshot, result);
           clearPhaseDirtyIfSettled(phaseId);
         }
       },
@@ -865,7 +871,11 @@ export function DetailsTab({
     for (const drafts of [pendingPhaseSummariesRef, pendingPhaseContentsRef]) {
       const draft = drafts.current.get(phaseSessionId);
       if (!draft) continue;
-      if (draft.value === draft.base) drafts.current.delete(phaseSessionId);
+      const unchanged =
+        drafts === pendingPhaseSummariesRef && draft.base !== null
+          ? storedSummaryEquals(draft.base, draft.value)
+          : draft.value === draft.base;
+      if (unchanged) drafts.current.delete(phaseSessionId);
       else draft.verify = false;
     }
     // ほかの欄は読み直した値を表示する。古い表示に打ち足すと、外の値が消える。
@@ -892,12 +902,11 @@ export function DetailsTab({
         const result = await persistPhasePatch(
           phaseSessionId,
           summaryDraft.initialVersion,
-          {
-            summaryOverride: summaryDraft.value,
-          },
+          { summaryOverride: summaryDraft.value },
         );
         const pending = pendingPhaseSummariesRef.current;
-        settlePhaseDraft(pending, phaseSessionId, summaryDraft, result);
+        if (result)
+          settlePhaseDraft(pending, phaseSessionId, summaryDraft, result);
         if (pending.size === 0) cancelPhaseSummarySave();
         clearPhaseDirtyIfSettled(phaseSessionId);
       }
@@ -957,7 +966,8 @@ export function DetailsTab({
       ? summaryLF(previewResolvedState.summary)
       : null;
   const hasPreviewSummary =
-    previewSummary != null && previewSummary !== summaryLF(baseSummary);
+    previewSummary != null &&
+    summaryLF(previewSummary) !== summaryLF(baseSummary);
 
   // Contentエディタのkeyとinitial content
   // - activePhaseContentMode: フェーズのcontentOverrideで初期化、フェーズ変更時に再マウント
