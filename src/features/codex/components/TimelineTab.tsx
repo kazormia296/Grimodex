@@ -22,6 +22,7 @@ import {
 } from "../phaseResolver";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { PhaseDialog } from "./PhaseDialog";
+import { phaseSummaryText } from "./phaseSummaryText";
 import {
   Popover,
   PopoverContent,
@@ -451,9 +452,7 @@ export function TimelineTab({
       {/* Sorted phases */}
       {sortedPhases.map((phase, i) => {
         const isActive = phase.id === activePhaseId;
-        const summaryOverride = summaryPlainOrNull(
-          phase.summaryOverride ?? null,
-        );
+        const summaryOverride = phaseSummaryText(phase.summaryOverride);
         return (
           <Fragment key={phase.id}>
             {!currentMarker.missing &&
