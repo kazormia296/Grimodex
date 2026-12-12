@@ -10,6 +10,7 @@ import {
 } from "@/features/project/projectStore";
 import { saveBinaryFile } from "@/lib/exportFile";
 import { buildArchive, defaultZipFilename } from "./zipExport/buildArchive";
+import { ensureSessionTasksNoticeTranslations } from "./zipExport/sessionTasksNoticeText";
 import {
   DEFAULT_ZIP_EXPORT_SETTINGS,
   type ZipExportSettings,
@@ -79,9 +80,13 @@ export function ZipExportBody({ onClose }: { onClose: () => void }) {
     setIsExporting(true);
     setProgress(t("zipExport.progress.preparing"));
     try {
+      let tasksOmitted = false;
       const zipBytes = await buildArchive({
         projectId,
         settings,
+        onNotice: ({ kind }) => {
+          tasksOmitted = kind === "session_tasks_omitted";
+        },
         onProgress: ({ phase, current, total }) => {
           setProgress(t("zipExport.progress.phase", { phase, current, total }));
         },
@@ -90,6 +95,10 @@ export function ZipExportBody({ onClose }: { onClose: () => void }) {
       const saved = await saveZipBlob(zipBytes, filename);
       if (saved) {
         toast.success(t("zipExport.success", { filename }));
+        if (tasksOmitted) {
+          ensureSessionTasksNoticeTranslations();
+          toast.info(t("zipExportSessionTasks.omitted"));
+        }
         onClose();
       }
     } catch (err) {
