@@ -159,6 +159,54 @@ it.each(Object.values(AGENT_RUN_FIXED_TEXT_LOCALES))(
   },
 );
 
+it.each([
+  [
+    "basis",
+    { basis: [{ sourceKind: "codex_entry", sourceId: "e", version: "1" }] },
+  ],
+  ["空の basis", { basis: [] }],
+  ["非空の露出", { exposure: [{ entryId: "e", entryVersion: 1 }] }],
+])(
+  "作成の新規 cut が %s を持てば保存しない（容量の余裕によらない）",
+  (_label, fields) => {
+    const cut = {
+      kind: "tool_result" as const,
+      toolUseId: "tool",
+      summary: "Created codex entry 'N' (T)",
+      content: '{"id":"codex-entry:x","name":"N","type":"T"}',
+      tokensUsed: 7,
+      isError: false,
+      exposure: [] as never[],
+      ...fields,
+    };
+    const batch = {
+      tools: new Map([["tool", { name: "create_codex_entry" }]]),
+      totalCalls: 1,
+      userQuestionCalls: 0,
+    };
+    const checkpoint = {
+      ...w0,
+      phase: "batch" as const,
+      conversation: [entry],
+    };
+    expect(
+      buildAgentRunCutCheckpoint(checkpoint, batch, cut as never),
+    ).toBeUndefined();
+    // 対照：欄のない正規の受領は保存でき、空の露出が残る。
+    const { basis: _basis, ...receipt } = { ...cut, basis: undefined };
+    void _basis;
+    const accepted = buildAgentRunCutCheckpoint(checkpoint, batch, {
+      ...receipt,
+      exposure: [],
+    } as never);
+    expect(accepted).toBeTruthy();
+    expect(
+      typeof accepted === "object" &&
+        accepted?.checkpoint.conversation.at(-1)?.results[0],
+    ).toMatchObject({ exposure: [] });
+  },
+);
+
 const terminal = { ...entry, executionId: "terminal", toolUseIds: [] };
 const w1 = {
   ...w0,

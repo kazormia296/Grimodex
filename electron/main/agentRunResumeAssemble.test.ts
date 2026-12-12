@@ -66,10 +66,7 @@ function ledgerRow(
     toolCallId,
     executionId,
     name,
-    canonicalArgs: {
-      id: name === "get_codex_entry" ? "entry" : "scene",
-      parts: ["概要"],
-    },
+    canonicalArgs: { id: "scene", parts: ["概要"] },
     argsDigest: "digest",
     chatMessageId: "assistant",
     mainOwnedProvenanceId: "",
@@ -272,7 +269,7 @@ it.each([
         toolCallIds: [],
         unverifiable: false,
       });
-      vi.spyOn(toolKinds, "agentRunToolKind").mockReturnValue(undefined);
+      vi.spyOn(toolKinds, "agentRunToolKind").mockReturnValueOnce(undefined);
     },
   },
   {
@@ -280,6 +277,7 @@ it.each([
     reason: "stop_and_show",
     reads: [1, 1],
     setup: ({ input, interactionState }) => {
+      // 読み取り以外の結果は basis を持たない。現在値の照会が 1 回になるよう露出は注入で置く。
       input.checkpoint.injection = { items: [exposedEntry], unrecorded: false };
       input.checkpoint.conversation[0].results = [saved("call")];
       input.ledger[0] = {

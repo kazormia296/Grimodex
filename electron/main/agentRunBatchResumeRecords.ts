@@ -5,7 +5,7 @@ import {
   type AgentRunCheckpointV1,
 } from "./agentRunCheckpoint.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
-import { agentRunToolKind } from "./agentRunToolKind.js";
+import { AGENT_RUN_TOOL_KIND } from "./agentRunToolKind.js";
 
 type LedgerTool = Pick<
   AgentRunLedgerEntry,
@@ -95,10 +95,10 @@ export function judgeBatchResumeRecords(
     }
     // 読み取り以外（作成など）の結果は、Codex の露出も版の根拠も持たない。
     // 不正な記録から、読んでいない内容の「送信した」印を残さない。
-    const kind = agentRunToolKind(name);
+    // 道具の種別は表から直接引く（未知の名前は上で拒否済み）。
+    const kind = AGENT_RUN_TOOL_KIND[name as keyof typeof AGENT_RUN_TOOL_KIND];
     if (
       result &&
-      kind !== undefined &&
       kind !== "read" &&
       (Object.hasOwn(result, "basis") || (result.exposure?.length ?? 0) > 0)
     )
