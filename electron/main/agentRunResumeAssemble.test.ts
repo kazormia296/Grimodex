@@ -825,8 +825,20 @@ it.each(["台帳の重複", "別応答の同一 call", "execution の重複", "�
       });
       input.checkpoint.counters.totalCalls = 2;
     }
-    await expect(assembleBatchResume(deps, input)).resolves.toMatchObject({
+    // 採用の証拠は渡し、停止が「採用の出所不明」ではなく、その曖昧さのためだと確かめる。
+    const result = await assembleBatchResume(deps, {
+      ...input,
+      adoptedCreateIds: new Set(["call", "another"]),
+    });
+    expect(result).toEqual({
       kind: "stop",
+      reason: {
+        台帳の重複: "unverifiable",
+        "別応答の同一 call": "unverifiable",
+        "execution の重複": "malformed",
+        未消費: "unverifiable_result",
+      }[condition],
+      markHidden: false,
     });
   },
 );
