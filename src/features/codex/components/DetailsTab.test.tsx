@@ -22,7 +22,9 @@ import i18next from "@/lib/i18n";
 import { listCodexEntries, updateCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { searchCodexEntries } from "../search";
-import { updatePhase, type CodexEntryPhase } from "../phaseApi";
+import type { CodexEntryPhase } from "../phaseApi";
+import { _resetEditorAnalysisSchedulerForTests } from "@/lib/editorAnalysisScheduler";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { phaseBoundary } from "./phaseSummary.testSupport";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
 import { DetailsTab as DetailFields } from "./DetailsTab";
@@ -576,9 +578,16 @@ describe("DetailsTab Phase preview", () => {
   it.each(["debounce", "unmount"])(
     "Phase の入力を保存前に戻すと出典付きの保存値が変わらない (%s)",
     async (end) => {
+      const { usePhaseStore } =
+        await vi.importActual<typeof import("../phaseStore")>("../phaseStore");
+      _resetEditorAnalysisSchedulerForTests();
       vi.useFakeTimers();
+      useGlobalHistoryStore.getState().clear();
       onTestFinished(() => {
+        _resetEditorAnalysisSchedulerForTests();
         vi.useRealTimers();
+        useGlobalHistoryStore.getState().clear();
+        usePhaseStore.getState().resetForProject();
       });
       let stored: CodexEntryPhase = {
         ...phase,
@@ -591,7 +600,10 @@ describe("DetailsTab Phase preview", () => {
           stored = row;
         },
       );
-      phaseState.updatePhase.mockImplementation(updatePhase);
+      usePhaseStore.setState({ phasesByEntry: phaseState.phasesByEntry });
+      phaseState.updatePhase.mockImplementation(
+        usePhaseStore.getState().updatePhase,
+      );
       const view = render(
         <DetailsTab
           entry={entry}
@@ -601,15 +613,24 @@ describe("DetailsTab Phase preview", () => {
           onContentChange={vi.fn()}
         />,
       );
+      const dirty = () =>
+        useEditorSessionStore.getState().isDocumentDirty({
+          kind: "codex",
+          id: entry.id,
+          phaseId: phase.id,
+        });
       editAndRevert(screen.getByPlaceholderText("このフェーズ以降の概要..."));
+      expect(dirty()).toBe(true);
       await act(async () => {
         if (end === "unmount") view.unmount();
         else await vi.advanceTimersByTimeAsync(1000);
       });
+      expect(dirty()).toBe(false);
       expect(stored.summaryOverride).toBe(markedSummary);
       expect(stored.version).toBe(phase.version);
       expect(ipc.calls).toHaveLength(0);
-      expect(ipc.reads).toHaveBeenCalledOnce();
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+      if (end === "unmount") expect(ipc.reads).toHaveBeenCalledOnce();
     },
   );
 

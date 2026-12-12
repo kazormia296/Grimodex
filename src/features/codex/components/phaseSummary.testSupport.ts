@@ -29,7 +29,8 @@ export function phaseBoundary(
   publishCurrentProjectId("project-1");
   setCurrentWorkspaceIdentity({ path: "/phase-summary.gdx", openRevision: 1 });
   const calls: Patch[] = [];
-  const reads = vi.fn((id: string) => read(id));
+  const reads =
+    vi.fn<(id: string) => CodexEntryPhase | Promise<CodexEntryPhase>>(read);
   vi.stubGlobal("grimodex", {
     shell: "electron",
     emit: async () => {},
@@ -40,7 +41,7 @@ export function phaseBoundary(
     ) => {
       if (command === "db_execute") {
         if (args.sql?.includes('from "codex_entry_phases"')) {
-          const phase = reads(args.params![0]);
+          const phase = await reads(args.params![0]);
           const row = Object.fromEntries(
             Object.entries(getTableColumns(codexEntryPhases)).map(
               ([k, col]) => [col.name, phase[k as keyof CodexEntryPhase]],

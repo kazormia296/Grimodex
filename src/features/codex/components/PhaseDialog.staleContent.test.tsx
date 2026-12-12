@@ -238,10 +238,23 @@ describe("Phase 概要の確定", () => {
         version: 1,
       });
       expect(stored()).toEqual(persistedPhase);
+      const text = same ? plain : kind === "N" ? "" : `  ${literal}  `;
+      const candidate = same
+        ? kind === "P" || kind === "M"
+          ? plain.trim()
+          : undefined
+        : next;
       expect(update).toHaveBeenCalledExactlyOnceWith(
         phase.id,
-        same ? { label: "改" } : { summaryOverride: next },
-        { baseVersion: 0 },
+        {
+          ...(same ? { label: "改" } : {}),
+          ...(candidate !== undefined ? { summaryOverride: candidate } : {}),
+        },
+        {
+          baseVersion: 0,
+          ...(candidate !== undefined ? { skipUnchangedSummary: true } : {}),
+          ...(typeof candidate === "string" ? { alsoSameSummary: text } : {}),
+        },
       );
       if (same) expect(phaseWrites[0]).not.toHaveProperty("summaryOverride");
       else expect(phaseWrites[0]).toHaveProperty("summaryOverride", next);
@@ -285,27 +298,70 @@ describe("Phase 概要の確定", () => {
     expect(dialogOpen()).toBe(false);
   });
 
-  it("r1 他で同じ平文が出典付きで保存されたら上書きせずに確定する", async () => {
+  it.each([
+    { raw: marked("A"), input: "A ", writes: 0 },
+    { raw: marked("A "), input: "A ", writes: 0 },
+    { raw: "A ", input: "A", writes: 1 },
+  ])(
+    "R4 trim 前後を保存行と比較する $raw → '$input'",
+    async ({ raw, input, writes }) => {
+      useGlobalHistoryStore.getState().clear();
+      await openDialog({ ...phase, summaryOverride: raw });
+      fireEvent.change(field(), { target: { value: "仮" } });
+      fireEvent.change(field(), { target: { value: input } });
+      await submit();
+      expect(dialogOpen()).toBe(false);
+      expect(persistedPhase).toMatchObject({
+        summaryOverride: writes ? "A" : raw,
+        version: writes,
+      });
+      expect(stored()).toEqual(persistedPhase);
+      expect(phaseWrites).toHaveLength(writes);
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(writes);
+    },
+  );
+
+  it("R4 同じ表示を残してチェックを外すと継承を保存する", async () => {
+    const update = vi.spyOn(phaseApi, "updatePhase");
+    await openDialog({ ...phase, summaryOverride: marked("A") });
+    expect(field()).toHaveValue("A");
+    toggle();
+    await submit();
+    expect(dialogOpen()).toBe(false);
+    expect(persistedPhase).toMatchObject({ summaryOverride: null, version: 1 });
+    expect(stored()).toEqual(persistedPhase);
+    expect(phaseWrites).toMatchObject([{ summaryOverride: null }]);
+    expect(update).toHaveBeenCalledExactlyOnceWith(
+      phase.id,
+      { summaryOverride: null },
+      { baseVersion: 0, skipUnchangedSummary: true },
+    );
+  });
+
+  it("r1 他で同じ平文が出典付きで保存されても生値の競合で閉じない", async () => {
     await openDialog({ ...phase, summaryOverride: marked("A") });
     fireEvent.change(field(), { target: { value: "B\n甲" } });
     const raw = marked("B\r\n甲");
     changeElsewhere({ summaryOverride: raw });
     await submit();
-    expect(dialogOpen()).toBe(false);
+    expect(dialogOpen()).toBe(true);
+    expect(field()).toHaveValue("B\n甲");
     expect(phaseWrites).toHaveLength(0);
     expect(persistedPhase).toMatchObject({ summaryOverride: raw, version: 1 });
     expect(stored()).toEqual(persistedPhase);
   });
 
-  it("r1 他で同じ前後空白を持つ文が確定した場合も trim より前に比較する", async () => {
+  it("r1 他で同じ前後空白を持つ文が確定しても生値の競合で閉じない", async () => {
     await openDialog({ ...phase, summaryOverride: marked("A") });
     fireEvent.change(field(), { target: { value: " B " } });
     const raw = marked(" B ");
     changeElsewhere({ summaryOverride: raw });
     await submit();
-    expect(dialogOpen()).toBe(false);
+    expect(dialogOpen()).toBe(true);
+    expect(field()).toHaveValue(" B ");
     expect(phaseWrites).toHaveLength(0);
     expect(persistedPhase).toMatchObject({ summaryOverride: raw, version: 1 });
+    expect(stored()).toEqual(persistedPhase);
   });
 
   it("T11 確定待ちに概要を打ち直しても閉じ、外で戻した hidden を再び解除しない", async () => {
@@ -350,7 +406,8 @@ describe("Phase 概要の確定", () => {
     expect(dialogOpen()).toBe(false);
   });
 
-  it("書込み後の読取失敗では閉じず、再確定は現在の表示行と同じ文を送らない", async () => {
+  it("R3 書込み後の読取失敗で元の表示に戻して再確定しても版の拒否で閉じない", async () => {
+    const error = vi.spyOn(toast, "error");
     await openDialog({ ...phase, summaryOverride: marked("A") });
     fireEvent.change(field(), { target: { value: "B" } });
     afterPhaseWrite = () => {
@@ -360,11 +417,20 @@ describe("Phase 概要の確定", () => {
     expect(dialogOpen()).toBe(true);
     expect(persistedPhase).toMatchObject({ summaryOverride: "B", version: 1 });
     expect(stored().summaryOverride).toBe(marked("A"));
+    error.mockClear();
     fireEvent.change(field(), { target: { value: "A" } });
     await submit();
-    expect(dialogOpen()).toBe(false);
-    expect(phaseWrites).toHaveLength(1);
-    expect(stored().summaryOverride).toBe(marked("A"));
+    expect(dialogOpen()).toBe(true);
+    expect(field()).toHaveValue("A");
+    expect(error).toHaveBeenCalledOnce();
+    expect(phaseWrites).toMatchObject([
+      { baseVersion: 0, summaryOverride: "B" },
+      { baseVersion: 0, summaryOverride: "A" },
+    ]);
+    expect(stored()).toMatchObject({
+      summaryOverride: marked("A"),
+      version: 0,
+    });
     expect(persistedPhase).toMatchObject({ summaryOverride: "B", version: 1 });
   });
 
