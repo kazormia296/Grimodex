@@ -1480,7 +1480,15 @@ fn cleanup_orphaned_staging_files(
             .map_err(|error| error.downcast().unwrap_or_else(io::Error::other))
     }
 
-    fn remove_if_staged(entry: fs::DirEntry, live_id: &str) -> io::Result<()> {
+    let upgrading = lease.mode() == workspace_lease::LeaseMode::Exclusive;
+    if upgrading && !fs::symlink_metadata(db_path)?.is_file() {
+        return Err(MigrationSupervisorError::Message(
+            "MIGRATION_LIVE_NOT_REGULAR: refusing staging cleanup".into(),
+        ));
+    }
+    let live = fs::canonicalize(db_path)?;
+    let live_id = file_identity(&live)?;
+    let remove_if_staged = |entry: fs::DirEntry| -> io::Result<()> {
         let name = entry.file_name();
         let Some((id, suffix)) = name
             .to_str()
@@ -1493,25 +1501,23 @@ fn cleanup_orphaned_staging_files(
             return Ok(());
         }
         let path = entry.path();
-        if !fs::symlink_metadata(&path)?.is_file() || file_identity(&path)? == live_id {
+        // SQLite names the WAL and SHM after the resolved symlink target.
+        if !fs::symlink_metadata(&path)?.is_file()
+            || fs::canonicalize(&path)? == sidecar(&live, suffix)
+            || file_identity(&path)? == live_id
+        {
             tracing::warn!("migration: skipping non-regular staging entry or live DB alias");
             return Ok(());
         }
         remove_file(path)
-    }
+    };
 
-    if !fs::symlink_metadata(db_path)?.is_file() {
-        return Err(MigrationSupervisorError::Message(
-            "MIGRATION_LIVE_NOT_REGULAR: refusing staging cleanup".into(),
-        ));
-    }
-    let live_id = file_identity(db_path)?;
     let workspace = lease
         .path()
         .parent()
         .ok_or_else(|| io::Error::other("missing workspace for staging cleanup"))?;
     for entry in fs::read_dir(workspace)? {
-        if let Err(error) = entry.and_then(|entry| remove_if_staged(entry, &live_id)) {
+        if let Err(error) = entry.and_then(remove_if_staged) {
             if error.kind() != io::ErrorKind::NotFound {
                 return Err(error.into());
             }
