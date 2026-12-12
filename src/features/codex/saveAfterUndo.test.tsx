@@ -49,6 +49,7 @@ import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { HistoryButtons } from "@/features/history/HistoryButtons";
 import { CodexManagementPanel } from "./CodexManagementPanel";
 import { CodexDetailContent } from "./components/CodexDetailContent";
+import { PhoneCodexNavigator } from "@/features/layout/adaptive/mobile/PhoneCodexNavigator";
 import "@/application/composition/runtimeStoreComposition";
 import {
   startExternalWriteFeed,
@@ -1501,6 +1502,82 @@ it.each([1, 2])(
   },
 );
 
+const settle = () =>
+  act(async () => {
+    await flushAllAutoSaves().catch(() => {});
+  });
+
+it("再読失敗のメモを同値確認した後、外部がメモを初期値に戻しても見ていない版で上書きしない", async () => {
+  db.prepare("UPDATE codex_entries SET summary='A', version=1").run();
+  await open("summary");
+  failReread();
+  await edit("notes", "M");
+  await settle();
+  expect(row().version).toBe(2);
+  expect(stored("notes")).toBe("M");
+  advanceOutside("summary", "X");
+  // 再試行：保存先の M を同値確認し、メモの土台だけ M にする。
+  await settle();
+  expect(log).toHaveLength(1);
+  db.prepare("UPDATE codex_entries SET summary='B', notes=?, version=4").run(
+    entry.notes,
+  );
+  await click(screen.getByTestId("detail-tab-details"));
+  await edit("summary", "B");
+  await flush();
+  expect(log).toHaveLength(1);
+  await click(screen.getByTestId("detail-tab-research"));
+  await edit("notes", "M2");
+  await settle();
+  expect(log.filter((write) => write.ok)).toHaveLength(1);
+  expect(row()).toMatchObject({ notes: entry.notes, version: 4 });
+});
+
+it("旧画面のメモ保存が成功した後、未編集で開き直した画面から概要だけを保存できる", async () => {
+  db.prepare("UPDATE codex_entries SET summary='A', version=1").run();
+  await open("notes");
+  const gate = deferred<void>();
+  holdReply = gate.promise;
+  await edit("notes", "B");
+  await reopenDetail(entry.name);
+  expect(stored("notes")).toBe("B");
+  expect(row().version).toBe(2);
+  await act(async () => gate.resolve());
+  await flush();
+  expect(log).toHaveLength(1);
+  await click(screen.getByTestId("detail-tab-details"));
+  await edit("summary", "S");
+  await flush();
+  expectSaved(1, 2, { summary: "S" });
+  expect(row()).toMatchObject({ summary: "S", version: 3 });
+  expect(stored("notes")).toBe("B");
+});
+
+// 同値で省いた時は共通版を進めない（残る制限：次の別欄は既存の拒否になり、開き直すと通る）。
+it("自分の保存の後に保存先が同値でも共通版を進めず、別欄は拒否の後に開き直して保存できる", async () => {
+  db.prepare("UPDATE codex_entries SET summary='A', version=1").run();
+  await open("summary");
+  await edit("summary", "S");
+  await flush();
+  expect(row()).toMatchObject({ summary: "S", version: 2 });
+  advanceOutside("summary", "B");
+  await edit("summary", "B");
+  await flush();
+  expect(log).toHaveLength(1);
+  await edit("content", "D");
+  await act(async () => {
+    await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+  });
+  expect(log.at(-1)).toMatchObject({ base: 2, ok: false });
+  expect(stored("content")).toBe(beforeBody);
+  expect(toasts()).toContain(t("codex.store.editConflict"));
+  await reopenDetail(entry.name);
+  await flush();
+  expect(log.at(-1)).toMatchObject({ base: 3, ok: true });
+  expect(row()).toMatchObject({ summary: "B", version: 4 });
+  expect(stored("content")).toBe("D");
+});
+
 it("概要を表示上の元の値に戻して開き直しても raw と版と Feed を保つ", async () => {
   const raw = marked("A\r\nA");
   db.prepare("UPDATE codex_entries SET summary=? WHERE id=?").run(
@@ -1595,6 +1672,51 @@ it("モバイルの種別だけの保存で出典付き概要を変更せず差�
     ).toBe(true);
   });
   expect(row()).toMatchObject({ type: "location", summary: raw, version: 1 });
+  const event = db.prepare("SELECT payload FROM change_events").get();
+  expect(JSON.parse(String(event?.payload))).toEqual({ fields: ["type"] });
+  expect(log).toEqual([{ base: 0, ok: true, sent: { type: "location" } }]);
+});
+
+// ConnectedCodexSurface（MobileWorkspaceSurfaces.tsx）と同じ配線で、モバイルの保存入口を通す。
+function MobileCodex() {
+  const entries = useCodexStore((state) => state.entries);
+  const selected = useCodexStore((state) => state.selectedEntry);
+  return (
+    <PhoneCodexNavigator
+      entries={entries.map((row) => ({
+        id: row.id,
+        name: row.name,
+        type: row.type,
+        summary: row.summary ?? undefined,
+      }))}
+      entryTypes={["character", "location"].map((value) => ({
+        value,
+        label: value,
+      }))}
+      selectedEntryId={selected?.id ?? null}
+      onSaveEntry={(entryId, edits) =>
+        useCodexStore.getState().saveTypeAndSummary(entryId, edits)
+      }
+    />
+  );
+}
+
+it("モバイル画面で前後に空白のある出典付き概要に触れず種別だけ保存しても概要を送らない", async () => {
+  const raw = `\n  ${marked("A")}\n`;
+  db.prepare("UPDATE codex_entries SET summary=?").run(raw);
+  await open("summary");
+  render(<MobileCodex />);
+  const phone = within(
+    document.querySelector<HTMLElement>("[data-phone-codex-navigator]")!,
+  );
+  const [select] = phone.getAllByRole("combobox");
+  expect(phone.getByRole("textbox")).toHaveValue(raw);
+  fireEvent.change(select!, { target: { value: "location" } });
+  await act(async () => {
+    fireEvent.submit(select!.closest("form")!);
+  });
+  await waitFor(() => expect(row().type).toBe("location"));
+  expect(row()).toMatchObject({ summary: raw, version: 1 });
   const event = db.prepare("SELECT payload FROM change_events").get();
   expect(JSON.parse(String(event?.payload))).toEqual({ fields: ["type"] });
   expect(log).toEqual([{ base: 0, ok: true, sent: { type: "location" } }]);
