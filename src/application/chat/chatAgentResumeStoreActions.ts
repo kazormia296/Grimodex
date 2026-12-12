@@ -567,13 +567,14 @@ export async function resumeAgentRun(
           );
         const { tokenBudget, maxToolCalls } = continuation ?? currentLimits;
         parentAuditExecutionId = continuation?.parentAuditExecutionId ?? null;
+        const { activeSceneId, effectiveSceneId } = turn;
         const toolContext = createChatTurnToolContext({
           executeTool,
           executeReadOnlyTool,
           enabled: true,
           projectId,
           workspacePath: expectedWorkspacePath,
-          currentSceneId: turn.activeSceneId ?? "",
+          sceneOrigin: { activeSceneId, effectiveSceneId },
           tokenBudget,
           initialIrCounts: continuation?.ir,
           assertTurnAuthority,
@@ -587,9 +588,7 @@ export async function resumeAgentRun(
         const runResearchSubagent = createChatResearchSubagentHandler({
           set,
           sendAgentMessage: chatApi.sendAgentMessage,
-          executeReadOnlyTool: toolContext.executeReadOnlyTool,
-          activeSceneId: turn.activeSceneId,
-          effectiveSceneId: turn.effectiveSceneId,
+          research: toolContext.research,
           recordAiUsage,
           assertTurnAuthority,
           isCurrentTurn: () => coordinator.isCurrent(control),

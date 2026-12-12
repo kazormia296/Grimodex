@@ -884,16 +884,14 @@ export function createChatTurnStoreActions(
             enabled: agentModeForThisSend,
             projectId: turnProjectId,
             workspacePath: turnWorkspaceIdentity?.path ?? null,
-            currentSceneId: activeSceneId,
+            sceneOrigin: { activeSceneId, effectiveSceneId },
             tokenBudget,
             assertTurnAuthority,
           });
           const runResearchSubagent = createChatResearchSubagentHandler({
             set,
             sendAgentMessage: chatApi.sendAgentMessage,
-            executeReadOnlyTool: toolContext.executeReadOnlyTool,
-            activeSceneId,
-            effectiveSceneId,
+            research: toolContext.research,
             recordAiUsage,
             assertTurnAuthority,
             isCurrentTurn,

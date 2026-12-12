@@ -90,11 +90,8 @@ function result(name: string, toolCallId: string): ToolResult {
 }
 
 describe("createChatResearchSubagentHandler", () => {
-  function setup(
-    activeSceneId: string | null = null,
-    effectiveSceneId: string | null = null,
-  ) {
-    type Options = Parameters<typeof createChatResearchSubagentHandler>[0];
+  type Options = Parameters<typeof createChatResearchSubagentHandler>[0];
+  function setup(sceneOrigin?: Options["research"]["sceneOrigin"]) {
     const send = vi.fn<Options["sendAgentMessage"]>().mockResolvedValue({
       blocks: [{ type: "text", content: "findings" }],
       stopReason: "end_turn",
@@ -107,9 +104,21 @@ describe("createChatResearchSubagentHandler", () => {
       createChatResearchSubagentHandler({
         set,
         sendAgentMessage: send,
-        activeSceneId,
-        effectiveSceneId,
-        executeReadOnlyTool,
+        research: sceneOrigin
+          ? createChatTurnToolContext({
+              executeTool: vi.fn(),
+              executeReadOnlyTool,
+              enabled: false,
+              projectId: "project",
+              workspacePath: null,
+              sceneOrigin,
+              tokenBudget: 8_000,
+              assertTurnAuthority: () => {},
+            }).research
+          : {
+              executeReadOnlyTool,
+              sceneOrigin: { activeSceneId: null, effectiveSceneId: null },
+            },
         recordAiUsage: vi.fn(),
         assertTurnAuthority: () => {},
         isCurrentTurn: () => true,
@@ -203,7 +212,10 @@ describe("createChatResearchSubagentHandler", () => {
     ];
     async function research(effectiveSceneId: string | null) {
       gate.notify = true;
-      const { createTurn, read, send } = setup("scene", effectiveSceneId);
+      const { createTurn, read, send } = setup({
+        activeSceneId: "scene",
+        effectiveSceneId,
+      });
       send.mockResolvedValueOnce({
         blocks: [
           { type: "tool_use", name: "search_codex", id: "r", input: {} },
@@ -801,16 +813,9 @@ describe("createChatResearchSubagentHandler", () => {
   });
 
   it("forwards the child's result cap and the pinned scene to a chronicle read", async () => {
-    const { createTurn, read, send } = setup();
-    const context = createChatTurnToolContext({
-      executeTool: vi.fn(),
-      executeReadOnlyTool: read,
-      enabled: false,
-      projectId: "project",
-      workspacePath: null,
-      currentSceneId: "scene",
-      tokenBudget: 8_000,
-      assertTurnAuthority: () => {},
+    const { createTurn, read, send } = setup({
+      activeSceneId: "scene",
+      effectiveSceneId: "scene",
     });
     send.mockResolvedValueOnce({
       blocks: [
@@ -818,7 +823,7 @@ describe("createChatResearchSubagentHandler", () => {
       ],
       stopReason: "tool_use",
     });
-    await createTurn(context.executeReadOnlyTool)("run_research", "child", {
+    await createTurn()("run_research", "child", {
       task: "Read the chronicle",
     });
 
@@ -1000,7 +1005,7 @@ describe("createChatTurnToolContext", () => {
     enabled: true,
     projectId: "p1",
     workspacePath: "/w" as string | null,
-    currentSceneId: "scene-1",
+    sceneOrigin: { activeSceneId: "scene-1", effectiveSceneId: "scene-1" },
     tokenBudget: 8_000,
     assertTurnAuthority,
   };
@@ -1018,7 +1023,7 @@ describe("createChatTurnToolContext", () => {
       gate.notify = true;
       const context = createChatTurnToolContext(input);
       await context.executeTool("get_scene", "t1", {});
-      await context.executeReadOnlyTool("get_scene", "t2", {});
+      await context.research.executeReadOnlyTool("get_scene", "t2", {});
       expect(executeTool.mock.calls[0]![4]).toHaveProperty(
         "includeSourceBasis",
         true,
@@ -1026,7 +1031,7 @@ describe("createChatTurnToolContext", () => {
       expect(executeReadOnlyTool.mock.calls[0]![3]).not.toHaveProperty(
         "includeSourceBasis",
       );
-      await context.executeReadOnlyTool(
+      await context.research.executeReadOnlyTool(
         "list_events",
         "t3",
         {},
@@ -1046,9 +1051,13 @@ describe("createChatTurnToolContext", () => {
   it("passes the pinned scene and the parent's result cap while the IR gate is false", async () => {
     const turn = { ...input };
     const context = createChatTurnToolContext(turn);
-    turn.currentSceneId = "scene-2";
+    turn.sceneOrigin = {
+      activeSceneId: "scene-2",
+      effectiveSceneId: "scene-2",
+    };
+    expect(context.research.sceneOrigin).toEqual(input.sceneOrigin);
     await context.executeTool("search_events", "t1", {});
-    await context.executeReadOnlyTool("search_events", "t2", {});
+    await context.research.executeReadOnlyTool("search_events", "t2", {});
     expect(executeTool.mock.calls[0]![4]).toEqual({
       currentSceneId: "scene-1",
       resultTokenCap: 2_000,
@@ -1074,7 +1083,7 @@ describe("createChatTurnToolContext", () => {
     gate.enabled = true;
     const context = createChatTurnToolContext({ ...input, enabled: false });
     await context.executeTool("search_events", "t1", {});
-    await context.executeReadOnlyTool("search_events", "t2", {});
+    await context.research.executeReadOnlyTool("search_events", "t2", {});
     expect(executeTool.mock.calls[0]![4]).toEqual({
       currentSceneId: "scene-1",
       resultTokenCap: 2_000,
@@ -1104,7 +1113,7 @@ describe("createChatTurnToolContext", () => {
       assertCurrent: assertTurnAuthority,
     });
 
-    await context.executeReadOnlyTool("search_events", "t2", params);
+    await context.research.executeReadOnlyTool("search_events", "t2", params);
     const sub = executeReadOnlyTool.mock.calls[0]![3];
     expect(sub).toEqual({
       currentSceneId: "scene-1",
@@ -1117,7 +1126,7 @@ describe("createChatTurnToolContext", () => {
     gate.enabled = true;
     const context = createChatTurnToolContext({
       ...input,
-      currentSceneId: "",
+      sceneOrigin: { activeSceneId: "", effectiveSceneId: null },
       workspacePath: null,
       tokenBudget: 3,
     });
@@ -1180,7 +1189,10 @@ describe("createChatTurnToolContext", () => {
     const context = createChatTurnToolContext(input);
     const option: Parameters<
       typeof createChatResearchSubagentHandler
-    >[0]["executeReadOnlyTool"] = context.executeReadOnlyTool;
-    expect(option).toBe(context.executeReadOnlyTool);
+    >[0]["research"] = context.research;
+    expect(option.executeReadOnlyTool).toBe(
+      context.research.executeReadOnlyTool,
+    );
+    expect(option.sceneOrigin).toEqual(input.sceneOrigin);
   });
 });

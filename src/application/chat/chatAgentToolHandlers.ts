@@ -94,12 +94,18 @@ type DispatchResearchSubagent = (
   params: Record<string, unknown>,
 ) => Promise<ToolResult> | null;
 
+interface ResearchTools {
+  sceneOrigin: {
+    activeSceneId: string | null;
+    effectiveSceneId: string | null;
+  };
+  executeReadOnlyTool: ExecuteReadOnlyTool;
+}
+
 interface ChatResearchSubagentOptions {
   set: ChatStoreSet;
   sendAgentMessage: SendAgentMessage;
-  executeReadOnlyTool: ExecuteReadOnlyTool;
-  activeSceneId: string | null;
-  effectiveSceneId: string | null;
+  research: ResearchTools;
   recordAiUsage: RecordAiUsage;
   assertTurnAuthority: () => void;
   isCurrentTurn: () => boolean;
@@ -129,9 +135,10 @@ interface ChatResearchSubagentOptions {
 export function createChatResearchSubagentHandler({
   set,
   sendAgentMessage,
-  executeReadOnlyTool,
-  activeSceneId,
-  effectiveSceneId,
+  research: {
+    executeReadOnlyTool,
+    sceneOrigin: { activeSceneId, effectiveSceneId },
+  },
   recordAiUsage,
   assertTurnAuthority,
   isCurrentTurn,
@@ -589,17 +596,17 @@ export function createChatTurnToolContext(input: {
   enabled: boolean;
   projectId: string;
   workspacePath: string | null;
-  currentSceneId: string;
+  sceneOrigin: ResearchTools["sceneOrigin"];
   tokenBudget: number;
   initialIrCounts?: ChatIrCapability["counter"];
   assertTurnAuthority: () => void;
 }): {
   executeTool: ExecuteTool;
-  executeReadOnlyTool: ExecuteReadOnlyTool;
+  research: ResearchTools;
   attachUsedIds: (record: UsedIdsRecord) => void;
   irCounts: () => ChatIrCapability["counter"];
 } {
-  const currentSceneId = input.currentSceneId || null;
+  const currentSceneId = input.sceneOrigin.activeSceneId || null;
   const resultTokenCap = Math.max(
     1,
     Math.floor(input.tokenBudget * AGENT_LOOP_TOOL_RESULT_TOKEN_CAP_RATIO),
@@ -613,12 +620,15 @@ export function createChatTurnToolContext(input: {
           resultTokenCap,
           ...(AGENT_RUN_NOTIFY_ENABLED ? { includeSourceBasis: true } : {}),
         }),
-      executeReadOnlyTool: (name, toolCallId, params, capContext) =>
-        input.executeReadOnlyTool(name, toolCallId, params, {
-          ...(capContext && { resultTokenCap: capContext.resultTokenCap }),
-          ...(capContext?.includeSourceBasis && { includeSourceBasis: true }),
-          currentSceneId,
-        }),
+      research: {
+        sceneOrigin: input.sceneOrigin,
+        executeReadOnlyTool: (name, toolCallId, params, capContext) =>
+          input.executeReadOnlyTool(name, toolCallId, params, {
+            ...(capContext && { resultTokenCap: capContext.resultTokenCap }),
+            ...(capContext?.includeSourceBasis && { includeSourceBasis: true }),
+            currentSceneId,
+          }),
+      },
       attachUsedIds: () => {},
       irCounts: () => ({ ...counter }),
     };
@@ -652,13 +662,16 @@ export function createChatTurnToolContext(input: {
         ir,
         ...(AGENT_RUN_NOTIFY_ENABLED ? { includeSourceBasis: true } : {}),
       }),
-    executeReadOnlyTool: (name, toolCallId, params, capContext) =>
-      executeReadOnlyTool(name, toolCallId, params, {
-        ...(capContext && { resultTokenCap: capContext.resultTokenCap }),
-        ...(capContext?.includeSourceBasis && { includeSourceBasis: true }),
-        currentSceneId,
-        scope,
-      }),
+    research: {
+      sceneOrigin: input.sceneOrigin,
+      executeReadOnlyTool: (name, toolCallId, params, capContext) =>
+        executeReadOnlyTool(name, toolCallId, params, {
+          ...(capContext && { resultTokenCap: capContext.resultTokenCap }),
+          ...(capContext?.includeSourceBasis && { includeSourceBasis: true }),
+          currentSceneId,
+          scope,
+        }),
+    },
     attachUsedIds: (record) => {
       const note = used.get(record.params);
       if (note) record.usedIds = note;
