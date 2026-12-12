@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import i18next from "i18next";
 import { toast } from "sonner";
 import {
+  acquireHistoryReplayHold,
   useGlobalHistoryStore,
   setHistoryDropHandler,
   setHistoryReplayGuard,
@@ -739,6 +740,68 @@ describe("useGlobalHistoryStore", () => {
     expect(after.canRedo).toBe(before.canRedo);
     expect(after.isReplaying).toBe(false);
     lease.release();
+  });
+
+  it("全員が保持を解除するまで両スタックを動かさず、同じ解除は二度数えない", async () => {
+    const { push, undo, redo } = useGlobalHistoryStore.getState();
+    const firstUndo = vi.fn(async () => {});
+    const nextRedo = vi.fn(async () => {});
+    push({ kind: "scenes", label: "A", undo: firstUndo, redo: async () => {} });
+    push({ kind: "scenes", label: "B", undo: async () => {}, redo: nextRedo });
+    await undo();
+    const before = useGlobalHistoryStore.getState();
+    const first = acquireHistoryReplayHold();
+    await undo(); // 再生中でなければ、取得を呼んだ同期区間から止まる。
+    const releaseFirst = await first;
+    const releaseSecond = await acquireHistoryReplayHold();
+    releaseFirst();
+    releaseFirst();
+    try {
+      await undo();
+      await redo();
+      expect(firstUndo).not.toHaveBeenCalled();
+      expect(nextRedo).not.toHaveBeenCalled();
+      expect(useGlobalHistoryStore.getState()).toBe(before);
+    } finally {
+      releaseSecond();
+    }
+    await redo();
+    await undo();
+    await undo();
+    expect(firstUndo).toHaveBeenCalledOnce();
+    expect(nextRedo).toHaveBeenCalledOnce();
+  });
+
+  it("先行 undo が終わるまで取得は解決せず、解決直後の同期 undo も止める", async () => {
+    const { push, undo } = useGlobalHistoryStore.getState();
+    const earlier = vi.fn(async () => {});
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    push({ kind: "scenes", label: "A", undo: earlier, redo: async () => {} });
+    push({ kind: "scenes", label: "B", undo: () => gate, redo: vi.fn() });
+    const replay = undo();
+    const acquired = vi.fn();
+    let pending;
+    try {
+      pending = acquireHistoryReplayHold().then((release) => {
+        acquired();
+        const blocked = undo();
+        release();
+        return blocked;
+      });
+      await Promise.resolve();
+      expect(acquired).not.toHaveBeenCalled();
+    } finally {
+      finish();
+      await replay;
+    }
+    await pending;
+    expect(acquired).toHaveBeenCalledOnce();
+    expect(earlier).not.toHaveBeenCalled();
+    await undo();
+    expect(earlier).toHaveBeenCalledOnce();
   });
 
   it("exposes an in-flight replay to strict quiescence", async () => {

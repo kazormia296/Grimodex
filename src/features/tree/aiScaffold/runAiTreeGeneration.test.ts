@@ -116,7 +116,7 @@ it("excludes hidden notes from generation and editing and rejects their rename",
       kind: "reorganize",
       ops: [{ op: "rename", nodeId: note.id, title: "dummy-new" }],
     });
-  const applyPlan = vi.spyOn(apply, "applyAiTreePlan");
+  const applyPlan = vi.spyOn(apply, "applyAiTreeDialogPlan");
 
   await expect(
     runAiTreeGeneration({

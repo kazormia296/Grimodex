@@ -5313,15 +5313,24 @@ function requireProjectDeletePayload(args: CommandArgs): CommandArgs {
   return payload;
 }
 
-function requireAiTreePlanApplyPayload(args: CommandArgs): CommandArgs {
-  const command = "ai_tree_plan_apply";
+function requireAiTreePlanApplyPayload(
+  args: CommandArgs,
+  command: "ai_tree_plan_apply" | "ai_tree_dialog_apply",
+): CommandArgs {
   const rawPayload = requireRecord(args, "payload", command);
   const redo = requireBoolean(rawPayload, "redo", command);
-  const payload = Object.hasOwn(rawPayload, "authorityRoute")
-    ? requireCanonicalWriterIdentity(args, command, [
-        redo ? "history-replay" : "interactive-agent-command",
-      ])
-    : rawPayload;
+  const dialog = command === "ai_tree_dialog_apply";
+  if (dialog && redo) {
+    throw new Error(
+      `invalid args \`redo\` for command \`${command}\`: expected false`,
+    );
+  }
+  const payload =
+    dialog || Object.hasOwn(rawPayload, "authorityRoute")
+      ? requireCanonicalWriterIdentity(args, command, [
+          redo ? "history-replay" : "interactive-agent-command",
+        ])
+      : rawPayload;
   const interactiveAgentTreePlan =
     !redo && payload.authorityRoute === "interactive-agent-command";
   for (const key of [
@@ -10767,6 +10776,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       return null;
     },
   },
+  ai_tree_dialog_apply: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.aiTreePlanApply,
+          "aiTreePlanApply",
+        )(requireAiTreePlanApplyPayload(a, "ai_tree_dialog_apply")),
+      ),
+  },
   ai_tree_plan_apply: {
     run: async (b, a) =>
       parseWire(
@@ -10774,7 +10793,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b,
           b.aiTreePlanApply,
           "aiTreePlanApply",
-        )(requireAiTreePlanApplyPayload(a)),
+        )(requireAiTreePlanApplyPayload(a, "ai_tree_plan_apply")),
       ),
   },
   ai_tree_plan_undo: {

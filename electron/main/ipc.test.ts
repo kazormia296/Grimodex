@@ -664,6 +664,104 @@ describe("legacy の台帳更新", () => {
     ],
   ];
 
+  function dialogPayload(synopsis: string | null = null) {
+    const [op] = treeInput.ops;
+    return {
+      projectId: "p1",
+      sessionId: "session",
+      requestId: "dialog-forward",
+      updatedAt: "2026-12-04T00:00:00.000Z",
+      model: null,
+      traceId: "dialog-trace",
+      kind: treeInput.kind,
+      ops: [{ ...op, synopsis }],
+      creates: [
+        {
+          id: "s",
+          tempId: op.tempId,
+          parentId: null,
+          synopsis,
+          nodeType: op.nodeType,
+          title: op.title,
+          sortOrder: "a0",
+        },
+      ],
+      updates: [],
+      redo: false,
+    };
+  }
+
+  it.each([
+    [false, true, null, false],
+    [true, false, "概要", false],
+    [true, false, null, true],
+    [true, true, "概要", true],
+  ] as const)(
+    "ダイアログの Main policy: structure=%s body=%s synopsis=%j",
+    async (structure, body, synopsis, allowed) => {
+      const f = fixture("apply_ai_tree_plan", treeInput, "aiTreePlanApply");
+      f.dbExecute.mockResolvedValue(policyRow(structure, body));
+      const result = await invokeHandler()(
+        { sender: f.sender },
+        "ai_tree_dialog_apply",
+        {
+          payload: dialogPayload(synopsis),
+        },
+      );
+      expect(result).toMatchObject(
+        allowed
+          ? { ok: true }
+          : { ok: false, error: "AGENT_TOOL_POLICY_DENIED" },
+      );
+      expect(f.calls).toEqual(allowed ? ["dispatch"] : []);
+      expect(f.recorder.resolveRun).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["unreadable", "closed"])(
+    "ダイアログの policy 読み取り中の失敗を拒む: %s",
+    async (failure) => {
+      const f = fixture("apply_ai_tree_plan", treeInput, "aiTreePlanApply");
+      f.dbExecute.mockImplementationOnce(async () => {
+        if (failure === "unreadable") throw new Error("unavailable");
+        f.sender.isDestroyed.mockReturnValue(true);
+        return policyRow(true, true);
+      });
+      expect(
+        await invokeHandler()({ sender: f.sender }, "ai_tree_dialog_apply", {
+          payload: dialogPayload(),
+        }),
+      ).toEqual({ ok: false, error: "AGENT_TOOL_POLICY_DENIED" });
+      expect(f.native).not.toHaveBeenCalled();
+    },
+  );
+
+  it("記録中もダイアログは許可を消費せず、agent の自称は拒む", async () => {
+    const f = fixture("apply_ai_tree_plan", treeInput, "aiTreePlanApply");
+    const grant = await f.send();
+    expect(grant?.capability).toBeTruthy();
+    const route = (cmd: string, payload: Record<string, unknown>) =>
+      invokeHandler()({ sender: f.sender }, cmd, { payload });
+    const payload = {
+      ...dialogPayload(),
+      origin: "ai-apply",
+      authorityRoute: "interactive-agent-command",
+      surface: "in-app-agent",
+    };
+    expect((await route("ai_tree_plan_apply", payload)).ok).toBe(false);
+    expect(
+      (
+        await route("ai_tree_dialog_apply", {
+          ...payload,
+          agentAuthorityCapability: grant!.capability,
+        })
+      ).ok,
+    ).toBe(true);
+    expect(f.calls).toEqual(["recordResponse", "issued", "dispatch"]);
+    const wire = toolCases.find(([name]) => name === "apply_ai_tree_plan")![3];
+    expect((await f.run(grant, wire)).ok).toBe(true);
+  });
+
   it.each(toolCases)("%s の台帳遷移", async (tool, method, input, wire) => {
     const f = fixture(tool, input, method);
     const grant = await f.send();
@@ -1667,6 +1765,81 @@ describe("プロット線の取り消し・やり直しの系譜", () => {
     const args = { payload: { origin: "human" } };
     expect(bindRendererAuthorityForIpc("plot_thread_create", args, 7)).toBe(
       args,
+    );
+  });
+});
+
+describe("AI tree dialog history", () => {
+  it("初回の journal を同じ sender の undo と redo で使える", async () => {
+    const receipt = {
+      undoJournalId: "dialog-journal",
+      maintenanceTransactionId: "tx",
+    };
+    const aiTreePlanApply = vi.fn(async () => JSON.stringify(receipt));
+    const aiTreePlanUndo = vi.fn(async () => JSON.stringify(receipt));
+    registerIpcRouter({
+      dbExecute: async () => policyRow(true, false),
+      aiTreePlanApply,
+      aiTreePlanUndo,
+    } as unknown as NapiBackendLike);
+    const route = (cmd: string, payload: Record<string, unknown>) =>
+      invokeHandler()({ sender: { id: 740 } }, cmd, { payload });
+    const common = {
+      projectId: "p1",
+      sessionId: "session",
+      updatedAt: "2026-12-04T00:00:00.000Z",
+    };
+    const plan = {
+      ...common,
+      kind: "reorganize",
+      surface: "in-app-agent",
+      traceId: null,
+      model: null,
+      creates: [],
+      updates: [{ id: "s", title: "new", placement: null, baseVersion: 1 }],
+    };
+    const lineage = {
+      originalTransactionId: "tx",
+      undoJournalId: "dialog-journal",
+    };
+    const undo = {
+      ...common,
+      ...lineage,
+      requestId: "undo",
+      expectedVersions: [{ id: "s", version: 2 }],
+    };
+    expect((await route("ai_tree_plan_undo", undo)).ok).toBe(false);
+    expect(
+      await route("ai_tree_dialog_apply", {
+        ...plan,
+        requestId: "apply",
+        redo: false,
+        ops: [{ op: "rename", nodeId: "s", title: "new" }],
+      }),
+    ).toEqual({ ok: true, value: receipt });
+    expect((await route("ai_tree_plan_undo", undo)).ok).toBe(true);
+    expect(
+      (
+        await route("ai_tree_plan_apply", {
+          ...plan,
+          ...lineage,
+          requestId: "redo",
+          redo: true,
+          updates: [{ ...plan.updates[0], baseVersion: 3 }],
+        })
+      ).ok,
+    ).toBe(true);
+    expect(aiTreePlanUndo).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        authorityRoute: "history-replay",
+        origin: "undo",
+      }),
+    );
+    expect(aiTreePlanApply).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        authorityRoute: "history-replay",
+        origin: "redo",
+      }),
     );
   });
 });

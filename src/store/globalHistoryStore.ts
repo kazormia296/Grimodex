@@ -251,6 +251,29 @@ export function setHistoryReplayGuard(guard: (() => boolean) | null): void {
   replayGuard = guard;
 }
 
+let replayHoldCount = 0;
+
+/** 先行する再生が使う変更枠は、保持を取得してから取ること。 */
+export function acquireHistoryReplayHold(): Promise<() => void> {
+  return new Promise((resolve) => {
+    const acquire = () => {
+      replayHoldCount++;
+      let released = false;
+      resolve(() => {
+        if (released) return;
+        released = true;
+        replayHoldCount--;
+      });
+    };
+    if (!useGlobalHistoryStore.getState().isReplaying) return acquire();
+    const unsubscribe = useGlobalHistoryStore.subscribe(({ isReplaying }) => {
+      if (isReplaying) return;
+      unsubscribe();
+      acquire();
+    });
+  });
+}
+
 /**
  * Explicit sink for one compound user operation. Feature mutations receive
  * this object as an argument; ambient global state is deliberately forbidden
@@ -330,7 +353,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
 
   async undo() {
     const { past, isReplaying } = get();
-    if (past.length === 0 || isReplaying) return;
+    if (past.length === 0 || isReplaying || replayHoldCount > 0) return;
     // Project / Workspace replacement and window close own a destructive
     // lifecycle lease. Refuse before touching either stack so a shortcut
     // cannot create a post-quiescence DB write or consume a no-op command.
@@ -427,7 +450,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
 
   async redo() {
     const { future, isReplaying } = get();
-    if (future.length === 0 || isReplaying) return;
+    if (future.length === 0 || isReplaying || replayHoldCount > 0) return;
     if (!canScheduleQuiescenceMutation() || isBlockingConfirmOpen()) return;
     // See undo: both guards must run before consuming the future entry.
     if (replayGuard?.() || isChatNavigationBlocked()) return;
