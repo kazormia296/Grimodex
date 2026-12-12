@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolResult } from "@/features/chat/agent/agentTypes";
 import type { ChatIrUsedIds } from "@/features/chat/agent/chatTurnToolScope";
 import { formatAgentLoopToolResult } from "@/features/chat/agent/agentLoopResume";
+import { getResearchSubagentTools } from "@/features/chat/agent/toolDefinitions";
+import { AGENT_RUN_TOOL_EXPOSURE } from "@/../electron/shared/agentRunToolExposure";
 import {
   ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
   alreadyInjectedCodexEntryContent,
@@ -174,6 +176,82 @@ describe("createChatResearchSubagentHandler", () => {
     expect(recorded.parent).toStrictEqual({ ...plain.parent, exposure });
     expect(recorded.parent).not.toHaveProperty("sourceBasis");
     expect(recorded.messages).toStrictEqual(plain.messages);
+  });
+
+  it.each(getResearchSubagentTools())(
+    "通知時も codex の子だけに記録を求める（$name）",
+    async ({ name }) => {
+      gate.notify = true;
+      const { createTurn, read, send } = setup();
+      send.mockResolvedValueOnce({
+        blocks: [{ type: "tool_use", name, id: "read", input: {} }],
+        stopReason: "tool_use",
+      });
+      await createTurn()("run_research", "child", { task: "調査" });
+      const table: Readonly<Record<string, string>> = AGENT_RUN_TOOL_EXPOSURE;
+      const expected = {
+        resultTokenCap: 1_000,
+        ...(table[name] === "codex" && { includeSourceBasis: true }),
+      };
+      expect(read.mock.calls).toStrictEqual([[name, "read", {}, expected]]);
+    },
+  );
+
+  it("子の get_scene は書込み待ち中に改名されても通知の有無でモデルに返す題名を変えない", async ({
+    onTestFinished,
+  }) => {
+    const { db } = await import("@/db/client");
+    const writes = await import("@/features/tree/pendingSceneWrites");
+    const { executeReadOnlyTool } =
+      await import("@/features/chat/agent/toolExecutors");
+    const select = vi.spyOn(db, "select");
+    const wait = vi.spyOn(writes, "awaitPendingSceneContentWrite");
+    onTestFinished(() => {
+      select.mockRestore();
+      wait.mockRestore();
+    });
+
+    async function research(notify: boolean) {
+      gate.notify = notify;
+      const { createTurn, send } = setup();
+      const id = "scene";
+      const initial = { id, nodeType: "scene", title: "旧題" };
+      const updated = {
+        ...initial,
+        title: "書込み後の新しい題名",
+        version: 2,
+        content: "本文",
+      };
+      let row = initial;
+      select.mockReturnValue({
+        from: () => ({ where: async () => [row] }),
+      } as never);
+      wait.mockImplementationOnce(async () => {
+        row = updated;
+      });
+      send.mockResolvedValueOnce({
+        blocks: [
+          { type: "tool_use", name: "get_scene", id: "read", input: { id } },
+        ],
+        stopReason: "tool_use",
+      });
+      const read = vi.fn(executeReadOnlyTool);
+      const parent = await createTurn(read)("run_research", "child", {
+        task: "調査",
+      });
+      const message = send.mock.calls[1]![0].find(
+        (m) => m.role === "tool_result",
+      );
+      return { parent, message, result: read.mock.settledResults[0]!.value };
+    }
+    const plain = await research(false);
+    const recorded = await research(true);
+    expect(plain.message?.content).toBe(
+      '{"id":"scene","title":"旧題","content":"本文"}',
+    );
+    expect(recorded.message).toStrictEqual(plain.message);
+    expect(recorded.result).toStrictEqual(plain.result);
+    expect(recorded.parent).toStrictEqual({ ...plain.parent, exposure: [] });
   });
 
   it("子のループが実行前に拒否した未知の名前も不完全とする", async () => {

@@ -21,6 +21,10 @@ export function createResearchExposureUnion(
   const items = new Map<string, CheckpointExposureItem>();
   let incomplete = false;
 
+  function kindOf(name: string) {
+    return Object.hasOwn(table, name) ? table[name] : undefined;
+  }
+
   function merge(item: CheckpointExposureItem) {
     const { entryId, entryVersion, released, appliedPhases } = item;
     const previous = items.get(entryId);
@@ -56,12 +60,13 @@ export function createResearchExposureUnion(
   }
 
   return {
+    needsExposure: (name: string) => kindOf(name) === "codex",
     add(
       name: string,
       result: { exposure?: readonly CheckpointExposureItem[]; error?: string },
     ) {
       if (incomplete) return;
-      const kind = Object.hasOwn(table, name) ? table[name] : undefined;
+      const kind = kindOf(name);
       if (kind === "none") return;
       incomplete =
         kind !== "codex" ||

@@ -270,7 +270,8 @@ export function createChatResearchSubagentHandler({
             });
           const result = await executeReadOnlyTool(name, toolCallId, params, {
             resultTokenCap,
-            includeSourceBasis: true,
+            // get_scene は版を求めると本文の書込み待ち後に題名も読み直す。
+            ...(union.needsExposure(name) && { includeSourceBasis: true }),
           });
           union.add(name, result);
           return result;
