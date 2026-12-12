@@ -328,6 +328,35 @@ describe("collectSceneContext", () => {
     expect(prompt).not.toContain('"type":"doc"');
   });
 
+  it.each([undefined, null, summaryDocFromPlain('{"type":"doc"}')])(
+    "解決済みの概要を本文 fallback に変えない (%s)",
+    async (summaryOverride) => {
+      const plain = '{"type":"doc"}';
+      const candidate = entry({
+        id: "x",
+        name: "項目",
+        contextMode: "always",
+        content: doc("別本文"),
+        summary: summaryDocFromPlain(summaryOverride ? "別概要" : plain),
+      });
+      const result = await collectSceneContext(
+        request({ entries: [candidate] }),
+        phaseDeps(
+          summaryOverride === undefined
+            ? []
+            : [phase({ id: "p", entryId: candidate.id, summaryOverride })],
+        ),
+      );
+      expect(result.promptInput.codexEntries?.[0]).toMatchObject({
+        summary: plain,
+        contentFallback: undefined,
+      });
+      const prompt = buildSystemPrompt(result.promptInput).prompt;
+      expect(prompt).toContain(`Summary: ${plain}`);
+      expect(prompt).not.toContain("別本文");
+    },
+  );
+
   it("uses body fallback when a Phase clears the summary with an empty document", async () => {
     const candidate = entry({
       id: "candidate",

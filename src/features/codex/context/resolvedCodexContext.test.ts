@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntryPhase } from "@/db/schema";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { buildSceneTimeIndex } from "./sceneTimeIndex";
@@ -60,7 +61,7 @@ describe("resolveCodexContexts", () => {
         phase({
           id: "phase-1",
           entryId: entry.id,
-          summaryOverride: "Phase summary",
+          summaryOverride: summaryDocFromPlain('{"type":"doc"}'),
           contentOverride: "Phase content",
           contextModeOverride: "mentioned",
         }),
@@ -71,12 +72,29 @@ describe("resolveCodexContexts", () => {
     });
 
     const resolved = result.resolvedById.get(entry.id)!;
-    expect(materializeResolvedCodexContext(entry, resolved)).toEqual({
+    expect(resolved.summary).toBe('{"type":"doc"}');
+    expect(
+      materializeResolvedCodexContext(
+        entry,
+        resolved,
+        result.phasesByEntry.get(entry.id),
+      ),
+    ).toEqual({
       id: "entry-1",
-      summary: "Phase summary",
+      summary: summaryDocFromPlain('{"type":"doc"}'),
       content: "Phase content",
       contextMode: "mentioned",
     });
+    const closed = {
+      ...resolved,
+      summary: null,
+      content: "",
+      contextMode: "hidden",
+      appliedPhaseIds: [],
+    };
+    expect(
+      materializeResolvedCodexContext(entry, closed, []).summary,
+    ).toBeNull();
   });
 });
 

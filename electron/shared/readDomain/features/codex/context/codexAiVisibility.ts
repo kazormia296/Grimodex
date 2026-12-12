@@ -1,3 +1,4 @@
+import { summaryPlainOrNull } from "../../../../summaryDocument.js";
 import type { CodexEntryPhase } from "../../../db/schema.js";
 import { isCodexContextModeHiddenFromAi } from "./codexVisibilityPolicy.js";
 import {
@@ -25,6 +26,7 @@ import type {
 
 /** Phase 解決後の、AI へ渡してよい Codex の文（hidden でないものだけ）。 */
 export interface CodexTextForAi {
+  /** Base・解除済み Phase のどちらも平文化済み。 */
   summary: string | null;
   content: string;
   /**
@@ -370,7 +372,7 @@ export function decideCodexAiVisibility<
     return { hidden, texts, released, anchor };
   }
   const { resolvedById, phasesByEntry } = resolveCodexContexts({
-    // Base summaries may already be plain. Resolve only the Phase overrides here.
+    // Resolve overrides separately: unreleased entries expose only their base text.
     entries: input.entries.map((entry) => ({ ...entry, summary: null })),
     phases: input.phases,
     anchor,
@@ -399,7 +401,7 @@ export function decideCodexAiVisibility<
     );
     if (releasedResolution) released.push(entry);
     texts.set(entry.id, {
-      summary: releasedResolution?.summary ?? entry.summary,
+      summary: releasedResolution?.summary ?? summaryPlainOrNull(entry.summary),
       content: releasedResolution ? releasedResolution.content : entry.content,
       released: releasedResolution !== undefined,
       mode,

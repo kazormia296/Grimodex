@@ -135,10 +135,10 @@ function buildCodexSummaries(
   let total = 0;
   for (const entry of entries) {
     if (!idSet.has(entry.id)) continue;
-    const summary = summaryPlain(
-      (resolvedSummaries?.has(entry.id)
-        ? resolvedSummaries.get(entry.id)
-        : entry.summary) ?? "",
+    const summary = (
+      resolvedSummaries?.has(entry.id)
+        ? (resolvedSummaries.get(entry.id) ?? "")
+        : summaryPlain(entry.summary ?? "")
     ).trim();
     if (!summary) continue;
     const line = `- ${entry.name}: ${summary}`;

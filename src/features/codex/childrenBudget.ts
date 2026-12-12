@@ -119,7 +119,7 @@ export function buildChildrenContext(
 
   for (const child of descendants) {
     const rs = resolvedById?.get(child.id);
-    const childSummary = summaryPlainOrNull(rs ? rs.summary : child.summary);
+    const childSummary = rs ? rs.summary : summaryPlainOrNull(child.summary);
     const childContent = rs ? rs.content : child.content;
     const summary =
       childSummary?.trim() || extractPlainText(childContent) || "";

@@ -26,10 +26,11 @@ import type {
   ContextDecision,
   PlannedContextUsage,
 } from "@/features/ai-context/types";
-import type {
-  ChatContextItem,
-  ChatContextPlan,
-  ChatContextPayload,
+import {
+  codexContextSummary,
+  type ChatContextItem,
+  type ChatContextPlan,
+  type ChatContextPayload,
 } from "./context/types";
 
 export interface SceneSemanticLink {
@@ -1390,9 +1391,7 @@ function buildSystemPromptWithActiveTokenMode(
     // (時系列矛盾・ネタバレ) ため、展開ブロックは関係ラベルのみ注入し summary /
     // content 本体は出さない。相手の詳細が要るなら seed (言及/pin) にすれば
     // フェーズ解決された summary が通常経路で入る。
-    const displaySummary = entry.relationVia
-      ? ""
-      : entry.summary.trim() || entry.contentFallback || "";
+    const displaySummary = codexContextSummary(entry);
     const phaseSuffix = entry.phaseLabel ? ` [${entry.phaseLabel}]` : "";
     const out = [
       `- **${entry.name}**${phaseSuffix} (${label})`,

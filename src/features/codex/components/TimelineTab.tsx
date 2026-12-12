@@ -32,6 +32,7 @@ import { resolveApplicablePhases } from "../context/resolveApplicablePhases";
 
 interface TimelineTabProps {
   entry: CodexEntry;
+  baseSummary?: string | null;
 }
 
 const EMPTY_PHASES: CodexEntryPhase[] = [];
@@ -84,7 +85,10 @@ export function resolvePhaseContentSeed(input: {
   return input.baseContent;
 }
 
-export function TimelineTab({ entry }: TimelineTabProps) {
+export function TimelineTab({
+  entry,
+  baseSummary = summaryPlainOrNull(entry.summary),
+}: TimelineTabProps) {
   const { t } = useTranslation();
   const rawPhases = usePhaseStore((s) => s.phasesByEntry[entry.id]);
   const phases = rawPhases ?? EMPTY_PHASES;
@@ -183,11 +187,11 @@ export function TimelineTab({ entry }: TimelineTabProps) {
   const exposure = useMemo(
     () =>
       computePhaseExposureBreakdown({
-        baseSummary: entry.summary,
+        baseSummary,
         baseContextMode: entry.contextMode,
         phases: latestPhaseResolution.orderedPhases,
       }),
-    [entry.summary, entry.contextMode, latestPhaseResolution],
+    [baseSummary, entry.contextMode, latestPhaseResolution],
   );
 
   const currentSceneTitle = activeSceneId
@@ -412,7 +416,6 @@ export function TimelineTab({ entry }: TimelineTabProps) {
     </div>
   ) : null;
 
-  const baseSummary = summaryPlainOrNull(entry.summary ?? null);
   return (
     <div className="space-y-0">
       {/* Exposure breakdown + Order mode badge + Scene 文脈なし pill */}

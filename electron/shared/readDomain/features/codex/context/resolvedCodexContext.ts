@@ -1,3 +1,4 @@
+import { summaryPlainOrNull } from "../../../../summaryDocument.js";
 import type {
   CodexEntryPhase,
   CodexPhaseDetailOverride,
@@ -90,12 +91,30 @@ export function resolveCodexContexts<
   return { resolvedById, phasesByEntry, entriesById };
 }
 
+export function contextSummary(
+  entry: Pick<ResolvableCodexContextEntry, "summary">,
+  resolved?: Pick<ResolvedCodexState, "summary">,
+): string | null {
+  return resolved ? resolved.summary : summaryPlainOrNull(entry.summary);
+}
+
 export function materializeResolvedCodexContext<
   TEntry extends ResolvableCodexContextEntry,
->(entry: TEntry, resolved: ResolvedCodexState): TEntry {
+>(
+  entry: TEntry,
+  resolved: ResolvedCodexState,
+  phases: readonly CodexEntryPhase[] | undefined,
+): TEntry {
+  // Row consumers (including the context bar) expect a stored summary, not resolved text.
+  let summary = entry.summary;
+  if (phases && resolved.appliedPhaseIds.length) {
+    const overrides = new Map(phases.map((p) => [p.id, p.summaryOverride]));
+    for (const id of resolved.appliedPhaseIds)
+      summary = overrides.get(id) ?? summary;
+  }
   return {
     ...entry,
-    summary: resolved.summary,
+    summary: resolved.summary === null ? null : summary,
     content: resolved.content,
     contextMode: resolved.contextMode,
   };

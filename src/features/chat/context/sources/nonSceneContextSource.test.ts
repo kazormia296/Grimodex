@@ -241,6 +241,41 @@ describe("collectNonSceneContext", () => {
     expect(prompt).not.toContain('"type":"doc"');
   });
 
+  it("選択 Phase の現在値と変遷に概要の文字そのものを載せる", async () => {
+    const plain = '{"type":"doc"}';
+    const selected = codexEntry("selected", {
+      summary: "別概要",
+      content: doc("別本文"),
+    });
+    const anchor = scene("scene-1", "a0");
+    const result = await collectNonSceneContext(
+      request({
+        scope: { kind: "codex", entryId: selected.id },
+        containerScope: "codex",
+        scopeAnchorId: selected.id,
+      }),
+      createNonSceneContextSourceDeps({
+        fetchProjectContext: async () => ({ title: "P", language: "en" }),
+        listCodexEntries: async () => [selected],
+        getTemporalResolution: () => ({
+          sceneTimeIndex: buildSceneTimeIndex([anchor]),
+          resolutionMode: "reading",
+        }),
+        listPhases: async () => [
+          phase("p", selected.id, anchor.id, {
+            summaryOverride: summaryDocFromPlain(plain),
+          }),
+        ],
+      }),
+    );
+    expect(result.promptInput.focusSubject).toMatchObject({
+      entry: { summary: plain },
+    });
+    const prompt = buildSystemPrompt(result.promptInput).prompt;
+    expect(prompt).toContain(`Current state: ${plain}`);
+    expect(prompt).toContain(`@ scene-1: ${plain}`);
+  });
+
   it("uses body fallback after flattening an empty document summary", async () => {
     const candidate = codexEntry("candidate", {
       contextMode: "always",

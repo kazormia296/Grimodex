@@ -1,6 +1,14 @@
 // @vitest-environment happy-dom
 import { type ComponentProps, useState } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import {
   act,
   fireEvent,
@@ -10,6 +18,7 @@ import {
 } from "@testing-library/react";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import i18next from "@/lib/i18n";
 import { listCodexEntries, updateCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { searchCodexEntries } from "../search";
@@ -190,6 +199,28 @@ const entry: CodexEntry = {
   updatedAt: "2026-01-01T00:00:00.000Z",
 };
 
+const markedSummary = JSON.stringify({
+  type: "doc",
+  content: [
+    {
+      type: "paragraph",
+      content: [
+        {
+          type: "text",
+          text: '{"type":"doc"}',
+          marks: [{ type: "authorship", attrs: { source: "human" } }],
+        },
+      ],
+    },
+  ],
+});
+
+function editAndRevert(field: HTMLTextAreaElement) {
+  const initial = field.value;
+  fireEvent.change(field, { target: { value: `${initial}甲` } });
+  fireEvent.change(field, { target: { value: initial } });
+}
+
 const workspace = { path: "/a", openRevision: 1 };
 const summaryOwner = { projectId: entry.projectId, workspace };
 function DetailsTab(
@@ -223,6 +254,74 @@ describe("DetailsTab Base の概要生成", () => {
       completionTargets: [base],
     });
     phaseState.phasesByEntry = { "entry-1": [] };
+  });
+
+  it.each([true, false])(
+    "空段落の保存値では概要生成もヒントも出さない (readOnly=%s)",
+    async (readOnly) => {
+      const summary = summaryDocFromPlain("");
+      const onSummaryChange = vi.fn();
+      render(
+        <DetailsTab
+          entry={{ ...base, summary }}
+          summary={summary}
+          draftContextModeRef={{ current: base.contextMode }}
+          readOnly={readOnly}
+          onSummaryChange={onSummaryChange}
+          onContentChange={vi.fn()}
+        />,
+      );
+      const button = screen.queryByTestId(buttonId);
+      await act(async () => button?.click());
+      expect(generate).not.toHaveBeenCalled();
+      expect(onSummaryChange).not.toHaveBeenCalled();
+      expect(button).toBeNull();
+      expect(
+        screen.queryByText(i18next.t("codex.detail.summaryHint")),
+      ).toBeNull();
+    },
+  );
+
+  it.each(['{"type":"doc"}', "<甲>\n\n乙", "", null])(
+    "読み取り専用の Base は平文で表示する (%s)",
+    (plain) => {
+      const summary = plain === null ? null : summaryDocFromPlain(plain);
+      render(
+        <CodexDetailContent
+          entry={{ ...base, summary }}
+          onDelete={vi.fn()}
+          readOnly
+        />,
+      );
+      expect(screen.getByTestId("codex-detail-summary")).toHaveValue(
+        plain ?? "",
+      );
+    },
+  );
+
+  it("Base の入力を保存前に戻すと出典付きの保存値が変わらない", async ({
+    onTestFinished,
+  }) => {
+    const { updateText } = useCodexStore.getState();
+    onTestFinished(() => useCodexStore.setState({ updateText }));
+    let stored = markedSummary;
+    useCodexStore.setState({
+      updateText: async (_id, patch) => {
+        if (patch.summary !== undefined) stored = patch.summary ?? "";
+        return { persisted: true, version: 1 };
+      },
+    });
+    render(
+      <CodexDetailContent
+        entry={{ ...base, summary: stored }}
+        onDelete={vi.fn()}
+      />,
+    );
+    editAndRevert(screen.getByTestId("codex-detail-summary"));
+    await act(async () => {
+      await flushAllAutoSaves();
+    });
+    expect(stored).toBe(markedSummary);
   });
 
   it.each(["hidden", "unknown"])(
@@ -473,14 +572,65 @@ describe("DetailsTab Phase preview", () => {
     );
   });
 
+  it.each(["debounce", "unmount"])(
+    "Phase の入力を保存前に戻すと出典付きの保存値が変わらない (%s)",
+    async (end) => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      let stored = { ...phase, summaryOverride: markedSummary };
+      phaseState.phasesByEntry = { "entry-1": [stored] };
+      phaseState.updatePhase.mockImplementation(async (_id, patch) => {
+        stored = { ...stored, ...patch, version: stored.version + 1 };
+        return stored;
+      });
+      const view = render(
+        <DetailsTab
+          entry={entry}
+          draftContextModeRef={{ current: entry.contextMode }}
+          summary={entry.summary ?? ""}
+          onSummaryChange={vi.fn()}
+          onContentChange={vi.fn()}
+        />,
+      );
+      editAndRevert(screen.getByPlaceholderText("このフェーズ以降の概要..."));
+      await act(async () => {
+        if (end === "unmount") view.unmount();
+        else await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(stored.summaryOverride).toBe(markedSummary);
+    },
+  );
+
+  it("上書きが無い Phase の入力欄は base の保存値を継承し、対照は平文で表示する", () => {
+    const plain = '{"type":"doc"}';
+    phaseState.phasesByEntry = {
+      "entry-1": [{ ...phase, summaryOverride: null }],
+    };
+    render(
+      <DetailsTab
+        entry={{ ...entry, summary: summaryDocFromPlain(plain) }}
+        draftContextModeRef={{ current: entry.contextMode }}
+        summary={summaryDocFromPlain(plain)}
+        onSummaryChange={vi.fn()}
+        onContentChange={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByPlaceholderText("このフェーズ以降の概要..."),
+    ).toHaveValue(summaryDocFromPlain(plain));
+    expect(screen.getByText(`Base: ${plain}`)).toBeInTheDocument();
+  });
+
   it("同じ平文の Phase プレビューと文書の base を差分として表示しない", () => {
     useCodexStore.setState({ previewPhaseByEntry: { [entry.id]: phase.id } });
-    const summary = summaryDocFromPlain(phase.summaryOverride ?? "");
+    const summary = phase.summaryOverride ?? "";
     const { container } = render(
       <DetailsTab
-        entry={{ ...entry, summary }}
+        entry={{ ...entry, summary: summaryDocFromPlain(summary) }}
         draftContextModeRef={{ current: entry.contextMode }}
-        summary={summary}
+        summary={summaryDocFromPlain(summary)}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
       />,
@@ -497,17 +647,17 @@ describe("DetailsTab Phase preview", () => {
         useCodexStore.setState({
           previewPhaseByEntry: { [entry.id]: phase.id },
         });
-      const summary = summaryDocFromPlain("テストの概要");
+      const summary = "テストの概要";
       phaseState.phasesByEntry = {
         "entry-1": [
-          { ...phase, summaryOverride: summaryDocFromPlain("一行目") },
+          { ...phase, summaryOverride: summaryDocFromPlain('{"type":"doc"}') },
         ],
       };
       render(
         <DetailsTab
-          entry={{ ...entry, summary }}
+          entry={{ ...entry, summary: summaryDocFromPlain(summary) }}
           draftContextModeRef={{ current: entry.contextMode }}
-          summary={summary}
+          summary={summaryDocFromPlain(summary)}
           onSummaryChange={vi.fn()}
           onContentChange={vi.fn()}
         />,
@@ -516,12 +666,12 @@ describe("DetailsTab Phase preview", () => {
       const base = screen.getByText("Base: テストの概要");
       expect(base).toBeInTheDocument();
       if (preview) {
-        expect(screen.getByText("一行目")).toBeInTheDocument();
-        expect(base.parentElement).not.toHaveTextContent('"type":"doc"');
+        expect(screen.getByText('{"type":"doc"}')).toBeInTheDocument();
+        expect(base.parentElement).not.toHaveTextContent('"content":');
       } else {
         expect(
           screen.getByPlaceholderText("このフェーズ以降の概要..."),
-        ).toHaveValue(summaryDocFromPlain("一行目"));
+        ).toHaveValue(summaryDocFromPlain('{"type":"doc"}'));
       }
     },
   );
@@ -889,7 +1039,7 @@ describe("DetailsTab Phase preview", () => {
         "entry-1": [
           {
             ...phase,
-            summaryOverride: "persisted winner",
+            summaryOverride: markedSummary,
             contentOverride: "persisted phase content",
             version: 8,
           },
@@ -931,7 +1081,7 @@ describe("DetailsTab Phase preview", () => {
     });
 
     await waitFor(() =>
-      expect(screen.getByDisplayValue("persisted winner")).toBeInTheDocument(),
+      expect(screen.getByDisplayValue(markedSummary)).toBeInTheDocument(),
     );
     expect(screen.getByTestId("mock-content-value")).toHaveTextContent(
       "persisted phase content",
