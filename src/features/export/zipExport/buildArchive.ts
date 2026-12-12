@@ -293,6 +293,9 @@ export async function buildArchive(
       );
       report("chats", i + 1, sessionRows.length);
     }
+    // A session may have appeared between the session and plan reads.
+    if (tasks.kind === "ok" && sessionsWithPlans.size !== tasks.bySession.size)
+      throw new Error("Invalid session_work_plans row");
   }
 
   if (settings.includeMaps) {

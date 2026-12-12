@@ -1,5 +1,4 @@
 // @vitest-environment happy-dom
-import { DatabaseSync } from "node:sqlite";
 import { sql } from "drizzle-orm";
 import { strFromU8, unzipSync } from "fflate";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -326,6 +325,66 @@ it.each([
   },
 );
 
+it.each([
+  ["missing", "'missing'"],
+  ["in another project", "'other'"],
+  ["only a match after TEXT replacement", "CAST(X'80' AS TEXT)"],
+])("rejects a plan whose parent session is %s", async (_, sessionId) => {
+  await seedPlans();
+  await run("INSERT INTO projects (id, title) VALUES ('q', 'Other')");
+  await run(
+    `INSERT INTO chat_sessions (id, project_id) VALUES ('other', 'q'), ('�', 'p')`,
+  );
+  // Simulate a stored foreign-key violation alongside valid plans.
+  await run("PRAGMA foreign_keys = OFF");
+  await run(
+    `UPDATE session_work_plans SET chat_session_id = ${sessionId} WHERE plan_id = 'hide-plan-y'`,
+  );
+  await run("PRAGMA foreign_keys = ON");
+  const onNotice = vi.fn();
+  await expect(buildArchive({ ...input, onNotice })).rejects.toThrow(
+    "Invalid session_work_plans row",
+  );
+  expect(onNotice).not.toHaveBeenCalled();
+});
+
+it("rejects a task whose missing plan only matches after TEXT replacement", async () => {
+  await seedPlans();
+  await run(`INSERT INTO session_work_plans (plan_id, project_id, chat_session_id, status)
+    VALUES ('�', 'p', 'b', 'closed')`);
+  await run("PRAGMA foreign_keys = OFF");
+  await run(
+    `UPDATE session_work_tasks SET plan_id = CAST(X'80' AS TEXT) WHERE task_id = 'hide-task-y'`,
+  );
+  await run("PRAGMA foreign_keys = ON");
+  const onNotice = vi.fn();
+  await expect(buildArchive({ ...input, onNotice })).rejects.toThrow(
+    "Invalid session_work_tasks row",
+  );
+  expect(onNotice).not.toHaveBeenCalled();
+});
+
+it("rejects a plan for a session created after listing the project's chats", async () => {
+  await seedPlans();
+  const onNotice = vi.fn();
+  const onProgress: BuildArchiveInput["onProgress"] = ({ phase, current }) => {
+    if (phase !== "chats" || current !== 0) return;
+    vi.mocked(invoke).mockImplementationOnce(async (cmd, args) => {
+      await run(
+        "INSERT INTO chat_sessions (id, project_id) VALUES ('later', 'p')",
+      );
+      await run(
+        "UPDATE session_work_plans SET chat_session_id = 'later' WHERE plan_id = 'hide-plan-y'",
+      );
+      return browser.invoke(cmd, args);
+    });
+  };
+  await expect(
+    buildArchive({ ...input, onNotice, onProgress }),
+  ).rejects.toThrow("Invalid session_work_plans row");
+  expect(onNotice).not.toHaveBeenCalled();
+});
+
 it("exports the Native replacement text, including unambiguous owner IDs", async () => {
   await addNativeTables();
   await run(
@@ -377,6 +436,8 @@ it("does not move tasks between plans with the same decoded ID", async () => {
 it.each(["UTF-8", "UTF-16le", "UTF-16be"])(
   "preserves TEXT from a %s work database",
   async (encoding) => {
+    // Vite cannot bundle a static node:sqlite import under happy-dom on Node 22.
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
     // sql.js strips a leading BOM on TEXT reads. Use SQLite's length-aware TEXT binding here.
     const sqlite = new DatabaseSync(":memory:");
     try {
@@ -398,13 +459,28 @@ it.each(["UTF-8", "UTF-16le", "UTF-16be"])(
         )
         .run(title, criterion, statusReason);
       vi.mocked(invoke).mockImplementation(async (cmd, args) => {
-        if (cmd === "db_execute" && String(args?.sql).includes("session_work"))
+        const query = String(args?.sql);
+        if (cmd !== "db_execute" || !query.includes("session_work"))
+          return browser.invoke(cmd, args);
+        const params = args?.params as string[];
+        // Node 22 truncates TEXT results at NUL. Escape the actual query result in SQLite.
+        if (
+          process.versions.node.startsWith("22.") &&
+          query.includes("session_work_tasks")
+        ) {
+          const rows = sqlite
+            .prepare(
+              `SELECT *, json_quote(status_reason) AS quoted FROM (${query})`,
+            )
+            .all(...params);
           return {
-            rows: sqlite
-              .prepare(String(args?.sql))
-              .all(...(args?.params as string[])),
+            rows: rows.map(({ quoted, ...row }) => ({
+              ...row,
+              status_reason: JSON.parse(String(quoted)),
+            })),
           };
-        return browser.invoke(cmd, args);
+        }
+        return { rows: sqlite.prepare(query).all(...params) };
       });
       const chat = JSON.parse((await files())["chats/Scene/a.json"]);
       expect(chat.sessionTasks.plans).toStrictEqual([
