@@ -81,8 +81,11 @@ vi.mock("@/db/client", async () => {
     h.entries.map((entry) => {
       if (!cols) return { ...entry };
       const row: Record<string, unknown> = {};
-      for (const key of Object.keys(cols)) {
-        row[key] = (entry as unknown as Record<string, unknown>)[key];
+      for (const [key, column] of Object.entries(cols)) {
+        row[key] =
+          column === codexEntries.summary
+            ? entry.summary
+            : (entry as unknown as Record<string, unknown>)[key];
       }
       return row;
     });
