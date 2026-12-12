@@ -19,6 +19,7 @@ import {
   buildAgentRunAdoptBatch,
   type AgentRunAdoptLedger,
 } from "./agentRunAdoptBatch.js";
+import { bindAdoptedCreateDigest } from "./agentRunAdoptedCreateDigest.js";
 import {
   releaseApprovalWaits,
   type AgentRunApprovalWaits,
@@ -267,6 +268,7 @@ interface TrackedRun {
     value: AgentRunCheckpointV1;
     step: number;
     batch?: AgentRunCheckpointBatch;
+    adoptedCreateIds?: readonly string[];
   };
   issuedProvenance: Map<string, string>;
   dirty: boolean;
@@ -934,15 +936,30 @@ export function createAgentRunRecorder({
       if (next === "injection_generation_mismatch") return next;
       if (next === null) return false;
       // 切れ目が一つでも欠けたら、後続の切れ目で上書きしない。
+      const adoptedCreateIds = run.checkpoint?.adoptedCreateIds;
       run.checkpoint = undefined;
       if (next) {
         await native(
           scope,
           "agentRunWriteCheckpoint",
-          { runId, step, ...next },
+          {
+            runId,
+            step,
+            ...next,
+            digest: bindAdoptedCreateDigest(
+              next.digest,
+              runId,
+              adoptedCreateIds,
+            ),
+          },
           runId,
         );
-        run.checkpoint = { value: next.checkpoint, step, batch };
+        run.checkpoint = {
+          value: next.checkpoint,
+          step,
+          batch,
+          adoptedCreateIds,
+        };
         return true;
       }
     } catch (error) {

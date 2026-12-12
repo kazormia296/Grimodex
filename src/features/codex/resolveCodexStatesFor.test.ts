@@ -85,6 +85,26 @@ describe("resolveCodexStatesFor", () => {
     expect(entry.summary).toBe(summary);
   });
 
+  it.each([null, summaryDocFromPlain('{"type":"doc"}')])(
+    "継承・上書きした概要を再解釈しない (%s)",
+    (summaryOverride) => {
+      const plain = '{"type":"doc"}';
+      const out = resolveCodexStatesFor(
+        [
+          makeEntry({
+            summary: summaryDocFromPlain(summaryOverride ? "別" : plain),
+          }),
+        ],
+        { e1: [makePhase({ summaryOverride })] },
+        {},
+        index,
+        "reading",
+        { kind: "scene", sceneId: "s3" },
+      );
+      expect(out.get("e1")?.resolvedSummary).toBe(plain);
+    },
+  );
+
   it("keeps an empty Phase document as an explicit clear in the badge", () => {
     const phases = {
       e1: [makePhase({ summaryOverride: summaryDocFromPlain("") })],

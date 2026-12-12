@@ -23,6 +23,7 @@ import {
 } from "../features/chat/agent/codexHybridSearch.js";
 import { codepointLength, tokenizeFtsQuery } from "../lib/fts.js";
 import {
+  codexToolRow,
   dropHiddenCodexRows,
   resolveCodexAiVisibility,
   type CodexExposureContext,
@@ -73,7 +74,13 @@ async function readCodexLikeRows(
   const { id, name, type, summary, version } = codexEntries;
   const selectRows = () =>
     db
-      .select({ id, name, type, summary, ...(withVersion && { version }) })
+      .select({
+        id,
+        name,
+        type,
+        storedSummary: summary,
+        ...(withVersion && { version }),
+      })
       .from(codexEntries);
   const rows = await selectRows()
     .where(
@@ -92,12 +99,14 @@ async function readCodexLikeRows(
   // JSON のキー順を問わず拾い、平文化してから残りの枠に足す。
   const candidates = await selectRows().where(and(scope, like(summary, "{%")));
   const seen = new Set(rows.map((row) => row.id));
-  const matches = candidates.filter((row) => {
-    if (seen.has(row.id) || row.summary === null) return false;
-    const plain = summaryPlain(row.summary);
-    return terms.some((term) => likeContains(plain, term));
-  });
-  return rows.concat(matches).slice(0, limit);
+  const matches = candidates
+    .filter((row) => !seen.has(row.id))
+    .map(codexToolRow)
+    .filter(
+      ({ summary }) =>
+        summary !== null && terms.some((term) => likeContains(summary, term)),
+    );
+  return rows.map(codexToolRow).concat(matches).slice(0, limit);
 }
 
 /**
@@ -192,7 +201,7 @@ export async function searchCodex(
             id: codexEntries.id,
             name: codexEntries.name,
             type: codexEntries.type,
-            summary: codexEntries.summary,
+            storedSummary: codexEntries.summary,
           })
           .from(codexEntries)
           .where(
@@ -202,7 +211,7 @@ export async function searchCodex(
             ),
           ),
         hitIds,
-      );
+      ).map(codexToolRow);
     }
   } else {
     // `content` (the ProseMirror body) is matched too, so a short (1-2 code point) token, the LIKE-fallback
@@ -266,7 +275,7 @@ export async function searchCodex(
         row !== undefined &&
         row.name === candidate.name &&
         row.type === candidate.type &&
-        summaryPlain(row.summary ?? "") === summaryPlain(candidate.summary);
+        summaryPlain(row.summary ?? "") === candidate.summary;
       ctx.exposure.read([
         matches
           ? { id: candidate.id, version: row.version }
@@ -304,7 +313,7 @@ export async function listCodexByType(
     .select({
       id: codexEntries.id,
       name: codexEntries.name,
-      summary: codexEntries.summary,
+      storedSummary: codexEntries.summary,
       tagsCache: codexEntries.tagsCache,
       ...(ctx.exposure && { version: codexEntries.version }),
     })
@@ -314,7 +323,7 @@ export async function listCodexByType(
     );
 
   const content = (
-    await dropHiddenCodexRows(ctx, rows, {
+    await dropHiddenCodexRows(ctx, rows.map(codexToolRow), {
       projectId,
       sceneId: ctx.getTreeState().activeSceneId,
     })
@@ -356,7 +365,7 @@ export async function searchCodexByTags(
       id: codexEntries.id,
       name: codexEntries.name,
       type: codexEntries.type,
-      summary: codexEntries.summary,
+      storedSummary: codexEntries.summary,
       ...(ctx.exposure && { version: codexEntries.version }),
     })
     .from(codexEntries)
@@ -367,7 +376,7 @@ export async function searchCodexByTags(
     );
 
   const content = (
-    await dropHiddenCodexRows(ctx, rows, {
+    await dropHiddenCodexRows(ctx, rows.map(codexToolRow), {
       projectId,
       sceneId: ctx.getTreeState().activeSceneId,
     })

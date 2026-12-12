@@ -11,6 +11,7 @@ import {
 } from "../db/schema.js";
 import type { CodexTextForAi } from "../features/codex/context/codexAiVisibility.js";
 import {
+  codexToolRow,
   dropHiddenCodexRows,
   resolveCodexAiVisibility,
   resolveCodexAiVisibilityWithDetails,
@@ -206,7 +207,7 @@ export async function getCodexEntry(
       id: codexEntries.id,
       name: codexEntries.name,
       type: codexEntries.type,
-      summary: codexEntries.summary,
+      storedSummary: codexEntries.summary,
       ...(includeSourceBasis && { version: codexEntries.version }),
     })
     .from(codexEntries)
@@ -216,7 +217,7 @@ export async function getCodexEntry(
         includeSourceBasis ? eq(codexEntries.projectId, projectId) : undefined,
       ),
     );
-  const children = await dropHiddenCodexRows(ctx, childRows, {
+  const children = await dropHiddenCodexRows(ctx, childRows.map(codexToolRow), {
     projectId,
     sceneId: ctx.getTreeState().activeSceneId,
   });

@@ -199,20 +199,20 @@ describe("buildBeatCodexSummaries", () => {
     expect(out).toBe("- B: 概要B");
   });
 
-  it("base と Phase 解決後の文書の概要を平文にし、空段落は含めない", () => {
+  it("base は保存値から読み、Phase の平文と明示空はそのまま使う", () => {
     const out = buildBeatCodexSummaries(
       ["a", "b", "c"],
       [
-        makeEntry("a", "A", summaryDocFromPlain("テストの概要")),
+        makeEntry("a", "A", summaryDocFromPlain('{"type":"doc"}')),
         makeEntry("b", "B", "base"),
         makeEntry("c", "C", "base"),
       ],
       new Map([
-        ["b", summaryDocFromPlain(" 一行目\n二行目 ")],
-        ["c", summaryDocFromPlain("")],
+        ["b", " <甲>\n\n乙 "],
+        ["c", ""],
       ]),
     );
-    expect(out).toBe("- A: テストの概要\n- B: 一行目\n二行目");
+    expect(out).toBe('- A: {"type":"doc"}\n- B: <甲>\n\n乙');
   });
 
   it("合計 3000 字を超える行は打ち切る (inline AI と同水準の cap)", () => {

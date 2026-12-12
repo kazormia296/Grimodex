@@ -27,6 +27,7 @@ export type CodexPillEntry = Pick<
 
 interface CodexPillProps {
   entry: CodexPillEntry;
+  resolvedSummary?: string;
   /** Explicit color override; defaults to typeColorMap[entry.type]. */
   resolvedColor?: ResolvedCodexColor;
   /** Reduce opacity to indicate auto/via state. */
@@ -50,6 +51,7 @@ const POPOVER_HIDE_DELAY = 200;
 
 export function CodexPill({
   entry,
+  resolvedSummary,
   resolvedColor,
   dim,
   size = "md",
@@ -168,6 +170,7 @@ export function CodexPill({
           >
             <CodexEntryPopoverContent
               entry={entry}
+              resolvedSummary={resolvedSummary}
               dotColor={color?.fg ?? "#888888"}
               typeLabel={getTypeLabel(entry.type)}
               onOpenInCodex={handleOpenInCodex}

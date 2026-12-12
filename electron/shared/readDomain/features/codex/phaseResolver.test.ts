@@ -67,7 +67,10 @@ it("reads document, plain and empty Phase overrides as text", () => {
 });
 
 it("counts the plain lengths of the visible Base and Phase summaries", () => {
-  const input = { baseSummary: base.summary, baseContextMode: "mentioned" };
+  const input = {
+    baseSummary: resolve([]).summary,
+    baseContextMode: "mentioned",
+  };
   expect(
     computePhaseExposureBreakdown({ ...input, phases: [] })
       .maxAiVisibleSummaryChars,

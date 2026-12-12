@@ -445,8 +445,8 @@ describe("search_codex", () => {
   it.each(["検", "テスト"])(
     "returns plain sparse and dense summaries for %s",
     async (query) => {
-      const sparse = "一行目\n二行目";
-      const dense = "テストの概要";
+      const sparse = "<甲>\n\n乙";
+      const dense = '{"type":"doc"}';
       const h = harness({
         entries: [
           { id: "sparse", name: "検索", summary: summaryDocFromPlain(sparse) },
@@ -460,7 +460,7 @@ describe("search_codex", () => {
             entryId: "dense",
             entryName: "別項目",
             entryType: "character",
-            summary: summaryDocFromPlain(dense),
+            summary: dense,
             score: 1,
           },
         ],
@@ -474,7 +474,7 @@ describe("search_codex", () => {
         ]),
       );
       const json = JSON.stringify(result.content);
-      expect(json).not.toContain('\\"type\\":\\"doc\\"');
+      expect(json).not.toContain('\\"content\\":');
       expect(result.tokensUsed).toBe(json.length);
     },
   );
@@ -948,6 +948,23 @@ describe("search_codex の露出", () => {
       expect(checks[0]!.params).toEqual(["p-a", ...ids(result)]);
     },
   );
+
+  it("空の保存概要を文書に似た dense 平文の版根拠にしない", async () => {
+    const summary = '{"type":"doc"}';
+    const h = harness({
+      entries: [{ id: "pub", name: "Pub", summary: "" }],
+      dense: () => [{ ...densePub, summary }],
+    });
+    const result = await createCodexReadExecutors(h.ctx).search_codex(
+      { query: "test" },
+      true,
+      true,
+    );
+    expect(result.content).toEqual([
+      { id: "pub", name: "Pub", type: "character", summary },
+    ]);
+    expect(result.exposure).toBeUndefined();
+  });
 
   it("版の select は可視性の select より先に行う", async () => {
     const h = harness({

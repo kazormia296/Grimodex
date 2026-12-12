@@ -16,6 +16,7 @@ import {
   vi,
 } from "vitest";
 import type { CodexEntry } from "../api";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { getCodexEntry } from "../api";
 import { inferReadings, listYomiHiddenIds } from "../codexYomi";
@@ -184,6 +185,7 @@ vi.mock("./DetailsTab", () => ({
         value={props.summary}
         onChange={(event) => props.onSummaryChange(event.currentTarget.value)}
       />
+      <output data-testid="stored-summary">{props.entry.summary}</output>
       <output data-testid="draft-content">{props.entry.content}</output>
     </div>
   ),
@@ -276,6 +278,24 @@ describe("CodexDetailContent draft integrity", () => {
     });
     mockGetCodexEntry.mockResolvedValue(INITIAL_ENTRY);
   });
+
+  it.each(['{"type":"doc"}', "<甲>\n\n乙", "", null])(
+    "保存行の形式を編集欄でも保ち、表示だけでは保存しない (%s)",
+    (plain) => {
+      const summary = plain === null ? null : summaryDocFromPlain(plain);
+      render(
+        <CodexDetailContent
+          entry={{ ...INITIAL_ENTRY, summary }}
+          onDelete={vi.fn()}
+        />,
+      );
+      expect(screen.getByTestId("draft-summary")).toHaveValue(summary ?? "");
+      expect(screen.getByTestId("stored-summary").textContent).toBe(
+        summary ?? "",
+      );
+      expect(useCodexStore.getState().updateText).not.toHaveBeenCalled();
+    },
+  );
 
   it("詳細タブの『タイムラインを開く』は timeline タブへの切り替えを通知する（DR-MP4-46、Q-G3）", () => {
     const onTabChange = vi.fn();
@@ -600,7 +620,7 @@ describe("CodexDetailContent draft integrity", () => {
       ...INITIAL_ENTRY,
       id: "codex-2",
       name: "Next entry",
-      summary: "Next summary",
+      summary: summaryDocFromPlain("Next summary"),
       content: "next-content",
       aliases: JSON.stringify(["next-alias"]),
       version: 4,
@@ -610,11 +630,36 @@ describe("CodexDetailContent draft integrity", () => {
     await waitFor(() =>
       expect(screen.getByTestId("draft-name")).toHaveValue("Next entry"),
     );
-    expect(screen.getByTestId("draft-summary")).toHaveValue("Next summary");
+    expect(screen.getByTestId("draft-summary")).toHaveValue(nextEntry.summary);
     expect(screen.getByTestId("draft-content")).toHaveTextContent(
       "next-content",
     );
     expect(screen.getByTestId("draft-aliases")).toHaveTextContent("next-alias");
+  });
+
+  it("「保持」で入力前に戻した概要を、他の版へのローカル変更に数えない", async () => {
+    const entry = {
+      ...INITIAL_ENTRY,
+      summary: summaryDocFromPlain('{"type":"doc"}'),
+    };
+    mockGetCodexEntry.mockResolvedValue({
+      ...entry,
+      summary: "外の変更",
+      version: 2,
+    });
+    render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
+    const field = screen.getByTestId<HTMLTextAreaElement>("draft-summary");
+    const initial = field.value;
+    fireEvent.change(field, { target: { value: `${initial}甲` } });
+    fireEvent.change(field, { target: { value: initial } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("keep-mine"));
+    });
+    expect(mockGetCodexEntry).toHaveBeenCalledOnce();
+    await act(async () => {
+      await flushAllAutoSaves();
+    });
+    expect(useCodexStore.getState().updateText).not.toHaveBeenCalled();
   });
 
   it("keeps a failed structural patch dirty after a text save and rebases it on Keep Mine", async () => {

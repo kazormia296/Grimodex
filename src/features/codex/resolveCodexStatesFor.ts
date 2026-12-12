@@ -53,7 +53,7 @@ export function resolveCodexStatesFor(
     );
     out.set(entry.id, {
       phaseLabel: resolved.activePhaseLabel ?? undefined,
-      resolvedSummary: summaryPlainOrNull(resolved.summary),
+      resolvedSummary: resolved.summary,
       appliedPhaseIds: resolved.appliedPhaseIds,
     });
   }
