@@ -1718,6 +1718,43 @@ it("cannot overwrite restored summary with a delayed generated summary", async (
   expect(log).toHaveLength(2);
 });
 
+// master の順序（Undo の完了後に応答が届く）も残す。履歴再生の後まで生成世代の失効が続く。
+it("Undo 完了後に届いた概要の生成応答も、復元した概要を上書きしない", async () => {
+  await useProjectStore.getState().refreshProjects();
+  db.prepare(
+    "UPDATE codex_entries SET summary='restored summary' WHERE id=?",
+  ).run(entry.id);
+  mount();
+  await openDetail(1);
+  await act(async () => {
+    await useCodexStore
+      .getState()
+      .saveTypeAndSummary(entry.id, { type: "character", summary: "" });
+  });
+  await act(async () => {
+    useCodexStore.getState().setSelectedEntry(null);
+  });
+  await openDetail(1);
+  const reply = deferred<string>();
+  summaryReply = reply.promise;
+  await click(screen.getByTestId("codex-generate-summary"));
+  await waitFor(() => expect(summaryRequests).toBe(1));
+  await undo();
+  expect(useGlobalHistoryStore.getState().isReplaying).toBe(false);
+  expect(summaryInput()).toHaveValue("restored summary");
+  const writes = log.length;
+  await act(async () => reply.resolve("late AI summary"));
+  await act(async () => new Promise((done) => setTimeout(done, 0)));
+  // 概要が空でなくなったので生成ボタンは出ない。
+  expect(screen.queryByTestId("codex-generate-summary")).toBeNull();
+  expect(summaryInput()).toHaveValue("restored summary");
+  expect(dirty()).toBe(false);
+  await flush();
+  expect(row()).toMatchObject({ summary: "restored summary", version: 2 });
+  expect(log).toHaveLength(writes);
+  expect(dirty()).toBe(false);
+});
+
 it.each(["central", "summary"] as const)(
   "does not adopt an external writer's version in %s",
   async (surface) => {
