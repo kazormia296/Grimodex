@@ -56,6 +56,7 @@ vi.mock("@/features/foreshadow/authoritativeRows", () => ({
 import { updateCodexEntry } from "./api";
 import { CodexVersionConflictError } from "./occ";
 import { writtenVersionOf } from "./writtenVersion";
+import * as barrier from "@/features/timelapse/genesisBarrier";
 
 const currentEntry = {
   id: "e1",
@@ -84,6 +85,42 @@ beforeEach(() => {
 });
 
 describe("updateCodexEntry OCC (base_version)", () => {
+  it.each([
+    [null, ""],
+    ["", null],
+  ] as const)(
+    "B3-T3 空の概要 %s → %s は再読・書込み・劣化通知なし",
+    async (stored, summary) => {
+      const notify = vi.fn();
+      const capture = vi
+        .spyOn(barrier, "captureTimelapseDegradedWrite")
+        .mockReturnValueOnce(notify);
+      try {
+        const current = { ...currentEntry, summary: stored };
+        selectQueue.push([current], [{ ...current, version: 3 }]);
+        const result = await updateCodexEntry(
+          "p",
+          "e1",
+          { summary },
+          {
+            baseVersion: 1,
+            skipUnchangedSummary: true,
+          },
+        );
+        expect(result).toBe(current);
+        expect(writtenVersionOf(result!)).toBe(1);
+        expect(result).not.toHaveProperty("__writeReceipt");
+        expect(selectQueue).toHaveLength(1);
+        expect(invokeMock).not.toHaveBeenCalled();
+        expect(scheduleImeExportRefreshMock).not.toHaveBeenCalled();
+        expect(capture).toHaveBeenCalledOnce();
+        expect(notify).not.toHaveBeenCalled();
+      } finally {
+        capture.mockRestore();
+      }
+    },
+  );
+
   it("書込みが返した版を、読み直した行の版とは別に添える（行の写しには混ざらない）", async () => {
     // 書込みが作ったのは 3。読み直すまでの間に、外の書込みが 4 にしている。
     selectQueue.push([currentEntry], [{ ...currentEntry, version: 4 }]);
