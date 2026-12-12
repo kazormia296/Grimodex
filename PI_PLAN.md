@@ -1,12 +1,11 @@
 # H2 計画：作者の未保存分を誰が保存するか
-**結論【読】**　根は AI 開始時の作者稿の保存予約取消。Codex の広い中央やパレットの `sceneBeat` からも届き得る。同一文書の左右表示は製品の再現に使わない。
-- 条件付き推奨 A＋：最新稿の確定後だけ本文を AI に渡す。列は変えず、所有前と採否後の保存を別々に M と比較する（④）。帯の手動レビューを維持する。**① E36 の先着を既存の判定で保証できず、追加設計は停止。実装には進めない。**
-- 比較は実行ごとに各枠、採用で本文開始を検査。先行するビート別案も継承元を再確認し、未配置欄の入力は反映まで優先。Undo の再提示優先は期限内だけ。Grid の明示取消は実保存決着で抑止解除。
-- 3 指摘反映分までの暫定値：M から 11 単位（本番 9、加除 760–1000 行）、pi 19–30 回。**U0 は別 job 585（`pi/m2-h2-u0-observe`）で先行。結果は前提の確認に使い、計画点検の合否とは独立**。修正は原則次版後、通常操作で消失を確認したら版より優先。
-- 要確認：版の順序、前倒しと待ち方、継承元による送信中止、再提示優先、操作制限、日英の文面案。静止の拒否は増やさない。
+**結論【確 U0】**　Codex の広い中央（パレットの `sceneBeat` 含む）・場面単面・Linear で作者の未保存分が消えた。喪失した実入口 12 件に共通するのは AI 所有開始での予約取消。最後は作品切替の境界呼出（⑦）。同一文書の左右表示は製品の再現に使わない。
+- 条件付き推奨 A＋：最新稿の確定後だけ本文を AI に渡す。列は変えず、所有前と採否後を別々に M と比較（④）。帯の手動レビューを維持し、静止拒否は増やさない。**① E36 の先着は保証できず、追加設計は停止。実装には進めない。**
+- 【読】M から 11 単位（本番 9、加除 760–1000 行）、pi 19–30 回。**U0 実施済み（job 585/589、枝 `pi/m2-h2-u0-observe`、tip `57213e1b7`）。版より修正を優先する提案。** 計画の合否・利用者の決定とは別。確認事項と文面案は⑦。
 
 **根拠の凡例（表も同じ）**　【確】確認済み（コード・試験の記述／過去報告の観測。今回の再実行ではない）、【読】読み（未再現。提案・見積り・将来の受入れもこちら）、【未】未確認。行番号は版ごとに記載。
-- 【確】M＝前回の調査開始時の origin/master `b92460dfe`（今回も計画書以外の追跡内容は同じ）、T＝旧枝 `3f04b4104`（T0＝その祖先、527 `93576c40b`）、V＝v2.0.10 `eeaf8b14f`。以下 **版を省いた印は M**。パスは原則 `src/`、editor は `features/editor/`（AI はその `inlineAi/`）、一意なファイル名は親を省略。試験 F＝`features/codex/retainedEditorDraft.browser.test.tsx`。静止＝strict quiescence、控え R＝`retainedRecoveryDrafts`、面＝1 編集欄、投影＝今その面に読み込んだ対象。着手後の origin/master は前回 `d0843127c`、今回は `c9b7e14ef`。M との差に `treeStore.ts`、`phaseProjection.ts` 等あり。`features/editor/`、AS、`phaseStore.ts` に差分なし。行は M で取り、取込みなし。
+- 【確 U0】観察枝（基点 `c9b7e14ef`）の `features/codex/h2Observation.browser.test.tsx`（以下 O試）:490–525,528–558,571–633 と同枝 `PI_REPORT.md`「観察結果」表の S 番号。X＝作者入力、Y＝未採用文、控＝R、書＝書出し対象、候＝base 付き復元候補。t1＝所有開始直後、t2＝旧欄/投影離脱直後、t3＝静止成功後の一括消去直後。
+- 【確】M＝前回の調査開始時の origin/master `b92460dfe`（今回も計画書以外の追跡内容は同じ）、T＝旧枝 `3f04b4104`（T0＝その祖先、527 `93576c40b`）、V＝v2.0.10 `eeaf8b14f`。以下 **版を省いた印は M**。パスは原則 `src/`、editor は `features/editor/`（AI はその `inlineAi/`）、一意なファイル名は親を省略。試験 F＝`features/codex/retainedEditorDraft.browser.test.tsx`。静止＝strict quiescence、控え R＝`retainedRecoveryDrafts`、面＝1 編集欄、投影＝今その面に読み込んだ対象。着手後の origin/master の既調査点は `d0843127c`、U0 基点は `c9b7e14ef`。後者と M の差に `treeStore.ts`、`phaseProjection.ts` 等あり。`features/editor/`、AS、`phaseStore.ts` に差分なし。行は M で取り、取込みなし。
 ## ① 根本原因
 **【読】破れは、未確定の作者の最新世代を保存する仕事を、保存確定・同じ稿への引継ぎ・本人の破棄のどれもないまま、AI の非 idle 化だけで取り消せること。** dirty と予約は別。面がある間は本文が残り、消えるのはまず予約。後の `onUpdate` は必ずしも来ず、面の登録も外れると R が唯一の写しになる。R の一括消去は最後の引き金であって、そこで稿を推定し直すのは遅い。
 ### 予約と控えの流れ
@@ -24,29 +23,28 @@
 |Linear|L:543–565,598–649,713–735（帯 pause/resume、保持、入力、未配置ビート）、829（所有 AI で cancel）、868–894（通常の直接 handler・layout cleanup の R、base なし）、974–994（破棄・dirty 解除）、554,1156,1301–1308（再読込）。L:410–420 も AI 中は保存拒否。`useLinearInlineAi.ts:90–108,199–222,236–254` で投影変更・旧所有・離脱時に rollback。|
 |別の AS|残る 9 個は詳細等。`CodexDetailContent.tsx:844–986,1128–1237,1276–78,1577–98`、`DetailsTab.tsx:554–665,887–925,999–1030`、`useDetailValueSave.tsx:154–307`、`SnippetDetailContent.tsx:476,594,651,818–844,911–913,1024–27,1191`、`ChronicleInspector.tsx:249–311`、`ChronicleDetailField.tsx:345–374,434–487,549`、`{codex,phase,snippet}DraftRestore.ts:132–133/138–180/116–128`。各自の予約・停止・破棄であり本文 R の作成者でも引受先でもない。|
 ### 無主になる分岐（同じ版・本文・出典 mark を保持する仕事で判定する）
-- **(a) 所有中に外れる。**【確】DIF:244–345,674–784 の start はストリーム（挿入/replace）、提供済み文（A/B・agent）共通の非 idle 入口。上記 effect が走った時点で pending/failed が消える。`editorEventPolicy.ts:13–42` は所有中の更新を捨てる。S:621–633,920–950,979–990 は dirty で生きた editor なら R を採り登録を外す。所有中は base なし。`EditorPane.tsx:620,853–864` の後続 cleanup の巻戻しより先に採り得る。【確 T0】F:1055–1111 は帯あり・混在・二択なし・静止成功→掃除の直接呼び。【確 T】F:1592–1643 は帯なし含む混在を確認（T の静止結果は別）。【読】生成中・部分中止後・error のままも同じ。最初の chunk がなくてもよい。外れた時に書き出し画面へ自動遷移はしない。
-- **(b) idle に戻っても仕事なし。**【確】DIF:210–214,428–466,561–626。初回前の中止→却下（⑥）、空応答、無生成の error を閉じると、範囲なし/空で装飾更新だけになり得る。`onUpdate` に必要な実変更がない。【確 T】F:1375–1431 `rejectBeforeFirstChunk`/P0-1 は dirty・予約なし→同一面 A→B→A。【読】その後の打鍵/外部保存なしなら AI ガードも既に解け、通常の離脱で発生。binding が残れば (a) と違い base 付きにもなるが、「保存済みを開く」は旧稿を保存しない。
+- **(a) 所有中に外れる。**【確】DIF:244–345,674–784 の start はストリーム（挿入/replace）、提供済み文（A/B・agent）共通の非 idle 入口。上記 effect が走った時点で pending/failed が消える。`editorEventPolicy.ts:13–42` は所有中の更新を捨てる。S:621–633,920–950,979–990 は dirty で生きた editor なら R を採り登録を外す。採取時点でも所有中なら base なし。`EditorPane.tsx:620,853–864` の後続 cleanup の巻戻しより先に採り得る。【確 T0】F:1055–1111 は帯あり・混在・二択なし・静止成功→掃除の直接呼び。【確 T】F:1592–1643 は帯なし含む混在（T の静止結果は別）。【確 U0】O試:635–669 S1（帯なし/あり/Phase）は差分中に幅 1400→1199→1400、S2 は広いまま B へ。t2 は控・書に X＋Y、S1 再表示で二択なし、S2 は⑤。【読】生成中・部分中止後・error のままも同じ。最初の chunk がなくてもよい。外れた時に書き出し画面へ自動遷移はしない。
+- **(b) idle に戻っても仕事なし。**【確】DIF:210–214,428–466,561–626。初回前の中止→却下（⑥）、空応答、無生成の error を閉じると、範囲なし/空で装飾更新だけになり得る。`onUpdate` に必要な実変更がない。【確 T】F:1375–1431 `rejectBeforeFirstChunk`/P0-1 は dirty・予約なし→同一面 A→B→A。【確 U0】O試:671–712 S3 は初回応答前に中止→却下しても予約は戻らず B→A で二択、未選択のまま t3 で候補も消失。直 reject 対照と却下後の所在は同じ。【読】binding が残れば base が付き得るが「保存済みを開く」は旧稿を保存しない。
 - **(c1) 採用・却下・再生成。**【確】DIF:480–555,561–667 は reset 後の実変更（採用の元文削除/出典付与、却下の生成範囲削除）が通れば通常再予約。空範囲、印なし、投影失効、`rollbackInlineAiSession` (115–166、preventUpdate)、hidden 拒否・書込失効 (408–466) では保証なし。retry は reject→50 ms 後に再生成、間に中止/変更もある。`inlineAiDrift.ts:6–16,45–69` は不一致時に両文を残し、一意なら印を付ける。【読】変更なしは (b)、出直せばまた (a)、印が付けば逆に却下した文ごと保存し得る。全文選択 replace は⑤。cancel 前に idle に戻っただけなら既存の仕事が残る場合もある。
-- **(c2) 到達できる入口と既存の防御。**【確】DIF:320–345,781–828 は同じ DB tree 本文の複数面でなければ既存の分割準備を通らない。通常の場面・Linear・Codex 中央にもこの直行経路がある。【読】最新稿が未確定なら (a)(b) の候補。詳細欄と file の差分開始は別（⑥）。
+- **(c2) 到達できる入口と既存の防御。**【確】DIF:320–345,781–828 は同じ DB tree 本文の複数面でなければ既存の分割準備を通らない。通常の場面・Linear・Codex 中央にもこの直行経路がある。【確 U0】O試:714–778 S5 で slash 続き・既定キー→▶・パレット `sceneBeat`→▶ は喪失、slash `sceneBeat` は構造挿入・送信 0・予約維持。S6 は比較 2 送信中も予約あり、候補選択で取消・喪失。【読】他の未確定稿も (a)(b) の候補。詳細・file は⑥。
   - 【確】**実画面**：別文書の左右表示、タブ替え、面間移動。`TabContextMenu.tsx:88–102,232–274` → `moveTabAfterSave.ts:39–65,78–120,140–148` → `tabStore.ts:638–713`。移動可かつ未保存なら対象の予約を流し、まだ dirty の面があれば `saveScene` 後に再確認。失敗は通知し移さず、待ち中に元のタブがなくなれば移さない。成功は複製でなく移動。
   - 【確】**同一文書二面は製品では不可**（問 135、`docs/plans/prose-apply-atomic-draft.md:185`）。`tabGroupInvariant.ts:31–92`、`tabStore.ts:312–329,934` が重複を除き、`tree/SceneEditor.tsx:419–427,474–477,541–544` も重複側を空枠にする。`prepareSplitInlineAi.ts:40–47,97–152` の防御は維持。`prepareSplitInlineAi.test.ts:58–75,192–216` は editor を直接登録する合成試験に限る。
-  - 【確】**slash で直接 `sceneBeat`**：中央 `EditorPane.tsx:1357–1367`、Linear `useLinearInlineAi.ts:185–198` は構造挿入して return。生成・比較なし。
-  - 【確】**パレットで `sceneBeat` を選択**：中央の通常送信と Linear の引数画面からは `generate`。中央の A/B は比較実行で送信、候補採用で差分開始。本文生成許可等が条件（⑥）。命令名で対象外にしない。
+  - 【確】**slash で直接 `sceneBeat`**：中央 `EditorPane.tsx:1357–1367`、Linear `useLinearInlineAi.ts:185–198` は構造挿入して return。生成・比較なし。【確】**パレットで `sceneBeat` を選択**：中央の通常送信と Linear の引数画面からは `generate`。中央の A/B は比較実行で送信、候補採用で差分開始。本文生成許可等が条件（⑥）。命令名で対象外にしない。
   - 【確】`useEditorPaneInlineAi.ts:73–108`、`useAgentProseStaging.ts:301–338,401–476,501–519`。Electron の DB 場面は ports（専用の保存・再読込口）あり。未保存なら事前保存、`captureStagedBase` 付きの提案は専用適用、連鎖にも保存あり。ports なしの単面は pending を先に外し plain（専用適用なし）表示。比較採用も plain。**比較と agent は別入口**。`features/agent-writes/autoApplyProse.ts:176–183,208–225` の直接保存→版違いの帯→`features/concurrency/externalWriteFeed.ts:394–420` の未適用提案の enqueue に対し、`useAgentProseStaging.ts:332–338` は帯中も dirty は数え、残予約を数えない。
   - 【確】**保存からの再入**：提案の手動反映→Undo→次の保存で、提案を `proposed` に戻して再提示を求め得る（③）。【読】自動保存前に別の AI を押すと、前倒し保存自身がこの入口になる。
-- **(c3) 表示中の変更。**【確】`InlineAIDiffPlugin.ts:129–158` は生成/差分/error の所有面で通常打鍵・paste を止めるが、非 staged では `addToHistory:false`（履歴外）**だけ**で本文挿入を通す（`InlineAIDiffPlugin.test.ts:209–218`）。`reorder/ParagraphReorderExtension.ts:175,213,224,262`、`reorderHistorySession.ts:59,113`、`inlineAiPeerGuard.ts:21–50,53–65` は peer と所有面が別。未配置ビートは中央と Linear の条件も違う（上表）。【読】並べ替え等が通れば予約だけでなく dirty すら立たず R なしにもなる。中央のビート等が途中で再予約しても次の status 変更で再取消の余地。開始前保存だけでは覆えない。【未】実操作別の通過は U0。
-- **(c4) 実行中・競合。**【確】AS:518–587,596–668。延期は通常 pending に戻るが cancelEpoch を跨げば戻らず、隔離/失敗は仕事を持つ。S:397–426,539–547、`document/mutationGate.ts:118–141`、L:500–527、`document/editorSaveResult.ts:17` は最新世代の確定時だけ dirty/R を解く。【読】旧世代の書込中に追加入力→cancel→旧成功だけでは最新稿は無主。反対にその稿が確定すれば消失なし。`documentWriteNotification.ts:25–41` は dirty/AI なら競合、clean なら再読込。帯の pause 自体は原因でなく、仕事があれば退役後も拒否（H1）、取消後なら止める仕事なし。外部ファイルの書戻しも R の再予約ではない。
-- **(c5) AI 外で同じ終状態になり得る境界。**【確】LOAD:306–308,355–369,599,744–758,762–837、S:637–641,928–976、L:1150–1171,1292–1308。再読込中断、失敗復帰/単なる依存変更の重複 R、`schedule=false` のまま dirty、未確定結果の後続なしも区別。明示破棄や保存済みの重複は作者の唯一の未保存稿とは限らない。【読】再読込失敗時に旧 binding/面を失うケース、lease と入力の隙間、直接保存と未解決の R の共存は独立の候補。**【未】** 実到達・唯一の写しかは U0 の対照。AI のない同型喪失を検出しても今回の入口対策で直ったとしない。
+- **(c3) 表示中の変更。**【確】`InlineAIDiffPlugin.ts:129–158` は生成/差分/error の所有面で通常打鍵・paste を止めるが、非 staged では `addToHistory:false`（履歴外）**だけ**で本文挿入を通す（`InlineAIDiffPlugin.test.ts:209–218`）。`reorder/ParagraphReorderExtension.ts:175,213,224,262`、`reorderHistorySession.ts:59,113`、`inlineAiPeerGuard.ts:21–50,53–65` は peer と所有面が別。未配置ビートは中央と Linear の条件も違う（上表）。【読】並べ替え等が通れば予約だけでなく dirty すら立たず R なしにもなる。中央のビート等が途中で再予約しても次の status 変更で再取消の余地。開始前保存だけでは覆えない。【未】表示中の実操作別の通過は U0 対象外。
+- **(c4) 実行中・競合。**【確】AS:518–587,596–668。延期は通常 pending に戻るが cancelEpoch を跨げば戻らず、隔離/失敗は仕事を持つ。S:397–426,539–547、`document/mutationGate.ts:118–141`、L:500–527、`document/editorSaveResult.ts:17` は最新世代の確定時だけ dirty/R を解く。【読】旧世代の書込中に追加入力→cancel→旧成功だけでは最新稿は無主。反対にその稿が確定すれば消失なし。`documentWriteNotification.ts:25–41` は dirty/AI なら競合、clean なら再読込。帯の pause 自体は原因でなく、仕事があれば退役後も拒否（H1）、取消後なら止める仕事なし。外部ファイルの書戻しも R の再予約ではない。【確 U0】S1-banner は取消後の模擬外部更新（保存中ではない）。S7 の設定保存拒否は⑤。
+- **(c5) AI 外で同じ終状態になり得る境界。**【確】LOAD:306–308,355–369,599,744–758,762–837、S:637–641,928–976、L:1150–1171,1292–1308。再読込中断、失敗復帰/単なる依存変更の重複 R、`schedule=false` のまま dirty、未確定結果の後続なしも区別。明示破棄や保存済みの重複は作者の唯一の未保存稿とは限らない。【読】再読込失敗時に旧 binding/面を失うケース、lease と入力の隙間、直接保存と未解決の R の共存は独立の候補。**【未】** 実到達・唯一の写しかは U0 で網羅せず。AI のない同型喪失を検出しても今回の入口対策で直ったとしない。
 - 【確】並べ替えの overlay は `EditorPane.tsx:819–822` で entry では停止。`beat/insertBeatStream.ts:104–105,157` は所有者も検査し、実際の追記は所有中なら拒否、挿入時は専用の印も付ける（:154–159,192–201）。対して `inlineAiPeerGuard.ts:53–77` の未配置ビート停止は同じ key かつ同一文書の複数面（合成）または staged（専用の提案差分）の時だけ。`inlineAiStore.ts:121` は `editorDocumentRegistry.ts:8–43` に依存し、`EditorPane.tsx:685–704` は tree を登録するが L:1069 は別の registry。中央 `useEditorPaneLiveSync.ts:248–280` は変更で予約、L:713–735 は AI 中なら予約しない。【読】U1（前段 U1a＝Grid、後段 U1b＝所有面全体）は `isEditorBusyWithInlineAi` と `blockUnplacedBeatEditing` を活用。未配置ビートの生成が先なら本文 AI を始めず、無期限待ち/結果喪失なら停止。
-- **E36 で停止。**【確】あらすじ→未配置ビートの `isGenerating` は `BeatsHeader.tsx:74,87–97,144` の局所値。`beat/generateBeatsFromSynopsis.ts:82–106` は `beginBeatStream` 未登録、同 `beat/generateBeatsFromSynopsis.ts:126–146` は結果追加前に解除を待つ。パネル離脱による取消なし。`inlineAiPeerGuard.ts:69–77` は期限なし。【読】読込中にパネルを閉じ（`LinearEditorView.tsx:430–433,594–613`）、同場面で本文 AI を開始→生成完了。単面のロック拡大で M にはない待ちが生じる。待ちを外すだけでは `unplacedBeatsStore.ts:117–126` が追加を拒む。`insertBeatStream.ts:10–30` は editor 別で再装着も覆えない。先着の印を足さず判断に戻す。
+- **E36 で停止。**【確】あらすじ→未配置ビートの `isGenerating` は `BeatsHeader.tsx:74,87–97,144` の局所値。`beat/generateBeatsFromSynopsis.ts:82–106` は `beginBeatStream` 未登録、同 `beat/generateBeatsFromSynopsis.ts:126–146` は結果追加前に解除を待つ。パネル離脱による取消なし。`inlineAiPeerGuard.ts:69–77` は期限なし。【読】読込中にパネルを閉じ（`LinearEditorView.tsx:430–433,594–613`）、同場面で本文 AI を開始→生成完了。単面のロック拡大で M にはない待ちが生じる。待ちを外すだけでは `unplacedBeatsStore.ts:117–126` が追加を拒む。`insertBeatStream.ts:10–30` は editor 別で再装着も覆えない。**停止事項（合計外）**：先着の印は足さない。M と同じ結果保持を優先し、必要なら scope・場面別にパネル外でも最初の await 前から追加/失敗まで先着を示す別の先行修正を推奨（本番加除 20–35 行、pi 1–2 回、要再承認）。
 - 【確 T】F:1281–1300 `生きた差分表示中の面は予約なしでも作品切替の静止を拒む` と 557 報告の本番変更前の観測（`056781fd9`）：広幅のまま lease＋strict を直接開始すると、生きた面の dirty で `unresolved-editor` 1 件、巻戻し後の作者文を書き出せた。T0 F:1100,1106 の `[再現しなかった]` は「離脱後に**拒否する**」という予想が外れた意味で、消失鎖を否定しない。いずれも実切替 UI 通しではない。
 ### 何が面を外すか・版差
 |入口|ガードと実際の境界|
 |---|---|
 |Codex|【確】`CodexManagementPanel.tsx:634–658,1149–1163,1182–1206` は **コンテナ** 幅 <1200px で無条件に wide を外し、<400px は stack 分岐自体が中央なし。選択なし・centerTab/claimed も外す。`:585,721–727,764,830–863,875–914`（要求、クリック/キー、作成・削除・複製・参照等）→ `codexStore.ts:353–362` は異なる選択に外部競合ガードのみ。別項目は同じ pane で投影/登録を替える（真の unmount 不要）。Phase・時点/nonce も `EditorPane.tsx:501–549,726–743`。|
 |枠・親|【確】`layoutStore.ts:648–701,935–948,1602` の editor 閉鎖・preset 等には pending ガード、**ツールの toggle は別分岐**。`CenterContent.tsx:60–82,200`、`AnimatedSlotPanel.tsx:69–110` は非表示と親ごと外れる場合が別（最大化だけで unmount としない）。`workspace/store.ts:188–189` は直接 launcher へ。【読】slot 消滅/移動・親再構築・ロックや scope 切替で面/投影が外れる。全操作が無条件とは言わない。|
-|本文・Linear|【確】`tabStore.ts:359,402–422,462–479,540–598,645`、`treeStore.ts:1294,1310`、`ExternalEditConflictBanner.tsx:56,72` にガード。`toggleLinearModeAfterSave.ts:30–62` は分割から入る時には追加保存、単面/戻りは別。`SceneEditor.tsx:229,369–418,469–544` は通常/別文書の分割・phone/zen で投影が変わり、AI 所有側を選ぶ配慮あり。`LinearEditorView.tsx:149–178,507–536` は dirty/競合を仮想行に固定。**スクロールだけで dirty が消えるとは言えない**。【読】(b) 後の表示切替・枠閉鎖・タブ替え、場面一覧からの脱落、親破棄が候補。|
-|静止成功後|【確】`quiescenceCoordinator.ts:208–239` は AS 等と生きた dirty を検査、REG:335–341 の R 自体は検査しない。`projectStore.ts:389–392`、`workspaceOpenLifecycle.ts:165,406`、`backupRestoreAuthority.ts:137–142` が clear。終了はメモリ寿命。pending のまま直接切り替えるガードは③。|
+|本文・Linear|【確】`tabStore.ts:359,402–422,462–479,540–598,645`、`treeStore.ts:1294,1310`、`ExternalEditConflictBanner.tsx:56,72` にガード。`toggleLinearModeAfterSave.ts:30–62` は分割から入る時には追加保存、単面/戻りは別。`SceneEditor.tsx:229,369–418,469–544` は通常/別文書の分割・phone/zen で投影が変わり、AI 所有側を選ぶ配慮あり。`LinearEditorView.tsx:149–178,507–536` は dirty/競合を仮想行に固定。**スクロールだけで dirty が消えるとは言えない**。【確 U0】O試:798–873 S7 の差分中は単面⇄Linear・タブ替えを AI が拒否、strict 未実行。(b) 後の別タブと切替後 500 ms 待つ両方向は喪失。【読】枠閉鎖・一覧脱落・親破棄も候補。|
+|静止成功後|【確】`quiescenceCoordinator.ts:208–239` は AS 等と生きた dirty を検査、REG:335–341 の R 自体は検査しない。`projectStore.ts:389–392`、`workspaceOpenLifecycle.ts:165,406`、`backupRestoreAuthority.ts:137–142` が clear。終了はメモリ寿命。pending のまま直接切り替えるガードは③。【確 U0】S1–3・S5 の生成・S6・上記 S7 と直呼び対照では静止成功直後まで控・書に X があり、t3 で DB・控・書・候とも X なし。|
 |公開版|【確 V】`EditorPane.tsx:1848–1852,848–856`、L:614–616,672、DIF:457–496、AS:410–425、`CodexManagementPanel.tsx:637`、REG:64,263–269,302–303、`projectStore.ts:531–532`、`workspace/store.ts:234–237`。取消→dirty 控え→空 flush→静止後消去と幅条件は同じ。base/二択はなく、作業場は native open **前**に消す。【確】M は hook 分離、LOAD:441–445,547–569 の二択、作業場の消去が後段、復元にも clear。【未】V の復元での同じ消去（`src` の同名 clear 呼出は作品/作業場のみ）、両版の実機頻度。【読】新規回帰ではない。|
 ## ② 方式の比較と推奨
 【読】M からの本番加除計、試験別。①の記号を使用。Q＝④の静止の全呼び手。窓＝`scene-writes` 等の待ち中／最後の検査後から破壊的操作までの離脱。**後者は検査を一段ずらしても消えない**（【確】`quiescenceProviders.ts:116–125` は段内並列、`quiescenceCoordinator.ts:208–239`、`workspaceOpenLifecycle.ts:164–199,318–323,406`）。
@@ -79,8 +77,9 @@
    - 【確】A/B は `useAbComparison.ts:158–183`、`abHarness.ts:104–110,221,312–329` が先頭の参照を保って逐次実行。`abDispatchers.ts:103–132` → `beat/streamInlineAiText.ts:75–82` も通常と同じ `inlineAiStreamLoader.ts:8–11` へ参照を渡す。
    - 【読】通常・retry・E33/34 も対象要求は送信口に渡す前に束縛を照合（現行 :85 の必須は A/B のみ。同じ `beat_generation` の E35 まで一律に必須化しない）。開始・retry 前から `inlineAiPhaseBody.ts:71` の早期 return とは別に固定元も検査。通常・retry・A/B 各枠・E33/34 で `inlineAiStreaming.ts:85–102,315–355` の監査前後と **IPC 待ち後の `allow`**（`lib/tauri.ts:665–680,736–749,774–778`、bridge 呼出直前）に方針・ライセンス、現行判定と固定した各出所の最新の可視性を検査。`allow` でもキーだけでなく当該 prompt の束縛を使う。通常・retry は既存 signal と所有 session の失効も対象（:349–355 の `allow` を当該要求では非 Codex にも適用）。不許可・hidden・削除・不明・束縛漏れは以降の実送信 0。既発行分を取り消せたとは数えない。
 4. **所有中の保存禁止は残し、破壊的 cancel は外す。**【確】S:299–309/L:410–420 と `editorEventPolicy.ts:13–42` は別の防御。【読】取消だけ先に外すと所有中の保存失敗→巻戻し後の混在保存を招く。**履歴外は入口で止める案 (A)。①c3 の既存試験を正本**とし、非 staged では `addToHistory:false` だけの本文変更もプラグインで通す。並べ替え（キー・ドラッグ・離鍵での積み直し）、Beat・Grid・パレットは変更前の入口で止め、並べ替えの履歴処理中も AI を始めない。staged の凍結・専用確定、通常採用後の保存を維持。却下/中止/離脱に再保存の経路を足さない。範囲誤りは⑤。
-   - 【確】未配置欄は別の TipTap。`UnplacedBeatItem.tsx:151–164,189–212` は変換中の入力を置き場へ書き、外から変わると確定 30 ms 後にも戻す。`beat/unplacedBeatsStore.ts:142–153` はロック時に更新・購読通知なしで戻る。`pendingForeshadowRefresh.ts:58–66` は渡した editor しか見ない。`UnplacedBeatItem.tsx:80–92,241–252` は場面別に欄の生存と現在の置き場との差を照会できる関数を登録済み（`useEditorPaneSceneVersionHandoff.ts:25–39,66–70,173`）。
-   - 【読】**O10 の先着**。欄の入力受付までに既存の登録を済ませ、`holds` の同場面の `active` を同期照会。AI からの照会時だけ欄自身の `view.composing`（`UnplacedBeatItem.tsx:45`）も問う。変換中は同文でも止め、確定後は欄の doc と置き場の同じ ID が `compareShown` で一致するまで止める。欠落・判読不能も不可。引数なしの版引継ぎと読込用の登録（LOAD:410）は変えない。同場面の全欄を **A 前、条件付き保存の捕捉前、通常 G（中央・L）と提案 G（中央）の直前**に検査。先着なら所有・ロックせず、既存の反映と予約に任せる。30 ms を測る印・待ち・強制反映は不要。
+   - 【確】未配置欄は別の TipTap。`UnplacedBeatItem.tsx:151–164,189–212,235` は変換中も置き場へ書き、外の変更には確定 30 ms 後にも戻す。`beat/unplacedBeatsStore.ts:142–153` はロック時に更新・通知なし。欄は `UnplacedBeatItem.tsx:80–92,241–252,253–255` で生存・置き場との差を登録済み（`useEditorPaneSceneVersionHandoff.ts:25–39,66–70,173`）。`useLicenseEditableSync.ts:92–115` は静止 lease で同期的に編集不可。`editorFocusAutosaveFence.browser.test.tsx:237–255` ではその間の end を PM が無視し、解除・blur 後も `view.composing` が真。M の DIF:250–275 は欄を検査せず、欄の追従用の生値（`UnplacedBeatItem.tsx:45`）を開始条件に転用すると悪化する。
+   - 【読】**O8→O10→O6**。欄の DOM 装着後、入力受付前に `holds` と、本文と同じ `installCompositionIdleListener` を欄自身に登録。読取専用でも外さず、欄交替・離脱時に解除。AI 照会にだけ `isEditorComposing(欄)` を使う。【確】`pendingForeshadowRefresh.ts:58–66` は渡した editor だけを見る。同 :29–43,58–87,191–256 は editor ごとに記録。真でも**編集可に戻り、最後が end（以後 start/update なし）**なら固着と判別できる。本文の登録（`EditorPane.tsx:1327–1339`、L:1136）だけでは欄の証拠にならない。
+   - 【読】**A 前、条件付き保存の捕捉前、通常 G（中央・L）と提案 G（中央）の直前**に同場面全欄の `active` を同期照会。実変換は同文でも止め、終了後も欄と置き場の同じ ID が `compareShown` で一致するまで止める。欠落・判読不能も不可。証拠なしの変換を時間・blur で解かず、強制反映・新しい印や待ちは不要。所有・ロックせず M の反映・予約に任せ、引数なしの版引継ぎ・読込用登録（LOAD:410）は不変。提案の再照合は③E28。
    - 【確】履歴外の他の発行元は DIF:149,229,758、`dispatchAsOneUndoStep.ts:67–83`、`inlineAiDrift.ts:45–65`（AI 自身）、`saveAnchors.ts:318–338`、`foreshadowHistoryVersions.ts:96–105`（伏線の版補正）、`useTrashBinCapture.ts:44–50`（本文変更なし）。【読】入口を限定できるので、試験の期待と各発行元の印を変える案 (B) は採らない。残る制限は⑦。
 5. **待ち方。**【読】保存待ち中は通常編集可、生成表示・送信・差分・自動再送なし。追加入力なら次の通常予約を残し元の AI 操作は終了。帯と既存の自動保存エラーを優先。**【確】**`locales/ja.json:4175–4177,4382–4387,4908–4912`, `en.json:4390–4395`。**【未】** 延期・期限超過・仕事なしを未保存表示から判別できるか（特に Linear）。未通知なら⑦の案を使い、単面で「左右」と案内しない。
 ## ③ 入口 × ライフサイクル（GDX-PRECHECK-001 の前提表）
@@ -104,7 +103,7 @@
 |入口・開始|持ち主と受付|再入・割込み|離脱・失敗|後始末・終端の条件|
 |---|---|---|---|---|
 |【読】準備共通、制限確認後・本文捕捉前|面が開始要求を持つ。未確定の通常 P→本人の I、I→合流、F 維持、C→該当する G、Ø/未読込は不可|同じ要求は一つ。違う面も所有公開時に一人だけ。別要求が所有→解除まで進んでも古い要求を復活させない|編集・選択/投影・権限・帯（②1 を除く）・IME・lease・離脱・期限で失効。IPC 拒否・延期・隔離・未確定では送信も挿入も 0|元要求の監視を全出口で解除。実保存・再提示優先は下記。再起動への持越しなし|
-|【読】直接保存→前倒し要求|実行中なら開始なし。確定後 dirty=false＋P は②1 の重複だけ書かず C へ|帯中は提案 G だけ。保持・再予約を消さない|失敗・不明なら仕事を維持|旧 timer 後も直接保存直後から版差 0|
+|【読】直接保存→前倒し要求|列中は開始なし。確定後 dirty=false＋P は②1 の重複だけ書かず C へ|帯中は提案 G だけ。保持・再予約を消さない|失敗・不明なら仕事を維持|通常は新操作、pending は下記 E28。旧 timer 後も直保存直後から版差 0|
 |【読】前倒し I→外部直接保存|dirty 時の受付は列に残す。I のみで合流扱いしない|後続は列頭で本文・版を再取得。別の列仕事が残れば G 不可|先行失敗でも後続は走り得る。後続失敗は呼出元へ|所有前の比較は④(1) U2/6。列は変えない|
 |【読】Grid の未配置ビート追加・編集|同一 scope・場面の所有中は開く前、読込後、開いた欄の入力前と `onChange` の `markDirty` 前で止める。読込だけ・未変更欄は未受理。途中で所有/対象交替なら古い読込で開かない|逆順は下記の受理済み・確定中なら両 G 不可。別場面は編集続行|未取消の失敗だけ既存参加者が保持。AI から確定/破棄しない|確定中の明示取消は下記の独立終端。静止の拒否を増やさない|
 |【読】Codex 本体/Phase、snippet、年表、DB 場面/ノートの選択メニュー・slash・キー/引数パレット|通常/replace は A→context→G。slash 削除後の世代が対象|待ち中の打鍵・二重起動で送信しない|保存失敗は F/帯、context/秘匿失敗は開始なし。離脱は通常退役|確定 C で start。未採用中の本文書込なし|
@@ -116,12 +115,12 @@
 |【読】A/B を開く→実行・再実行|DB は A→context→対象照合、開くだけ。ボタンごとに既存の bodyWrite、各実送信は②3 の出所・許可だけ|枠変更・連打・再利用は E11–15。帯・他 AI は送信の拒否理由にしない|投影変更で閉鎖、旧ボタンなし。閉鎖を発行済み run の中止としない|G 不要。比較の結果・履歴・監査だけで、本文所有も予約取消もない（④U5）|
 |【読】各候補採用→plain|履歴選択後、現候補と対象 doc/範囲を照合→A→通常 G|二重決定・閉鎖・旧候補を拒否|同期/非同期 false は閉じない。対象変更時は既存の失効動作|差分開始成功で閉じる。履歴選択も差分表示も本文確定でない|
 |【読】再入：反映→Undo→即 AI|`proseReverted` なら通知前に元要求失効、版取込後 `requestResurface`|優先中だけ所有枠を空ける。元要求の待ち開始から最長 10 秒|未決着・応答未着でも期限で優先解除。離脱・scope 変更は即解除|遅着成功は既存の通知・再読込へ。元要求の復活なし（下記）|
-|【読】agent/MCP の mount・再表示通知・連鎖、insert/append/replace|pending は提案側。ports 有は②1 を保存前にも適用→提案 G、無は A→通常 G。stagingId 単独は専用扱いしない|既存の受取面、failedAttempt、Beat/IME 待ちを維持。置換座標が動けば再利用しない|先に pending を消して非同期失敗を無視しない。古い置換は再読込時に取り直し、保存失敗で DB 提案を破棄しない|成功時のみ同一 pending を渡す。離脱時に購読/試行解除、勝手に finalize/再送しない|
+|【読】agent/MCP の mount・再表示通知・連鎖、insert/append/replace|pending は提案側。ports 有は②1 を保存前にも適用→提案 G、無は A→通常 G。stagingId 単独は専用扱いしない|一時抑止は先消し・失敗固定前に E28。実失敗の failedAttempt は維持。置換元が動けば座標を再利用しない|先に pending を消して非同期失敗を無視しない。古い置換は再読込時に取り直し、保存失敗で DB 提案を破棄しない|同一 pending のみ渡し、単面 plain の同期引渡しは④U5。離脱時に購読/試行解除、勝手に finalize/再送しない|
 |【読】Linear の各 DB block の slash・引数・再生成|L の本人が②1 で P/I を分類し A→G。`documentKey` と読込世代を明示（pane の ref がない）|他 block の生成、先行 palette、仮想行の再利用で toolbar の主を取り違えない|F/帯/離脱で旧 block の開始なし。所有前の owner 指名だけ残さない|成功時の sceneId・editor・session 一致、解除は同じ主だけ。file は生成対象外|
 |【読】通信開始・chunk・中止・error|確定 C。session が AbortController を持つ。設定読取後・実送信直前も失効と②3 の出所を確認|遅着 chunk は所有者/投影/session/status を照合。所有面への打鍵/paste/並べ替え等は変更前に止める|中止は部分結果で diffShown、error も所有を保持。離脱後の callback は他面に触らない|UI の終了と transport の実終端を分離。差分待ち C、R なし。監査は下記|
 |【読】採用/却下（空・部分・全文 replace 含む）|④(2) 空の却下/変更なしは C。実採用は確定 tr で C→P。非空却下の通常削除も既存予約を維持|二重決定・失効 session は無効。lease 時は確定 tr 自体を開始しない|不明範囲・drift は新規再予約/強制保存に使わない。確定後の IPC 失敗は F|採用後の本文・印・Undo と次回保存を照合。混在/元文消失なら⑤で停止。空却下は AS の仕事/R なし（登録 C）|
 |【読】retry・差分なしで終了・巻戻し|元 session を閉じた後、再生成は改めて A。元の要求の継承元も維持|50 ms 内の入力/再入、元範囲・選択の変化、別 session 後は送信不可|失敗/期限で再送なし。巻戻し失敗を保存成功としない|旧 timer を無効化/解除。通常入力 P は残し、cleanup に削除処理を増やさない|
-|【読】staged の採用/却下/あとで・次候補|開始前 C、専用保存が I を持つ（通常 AS と別）。決定中の操作抑止|session・scope が一致した返事のみ反映。次候補も保存前に②1、表示前に提案 G|IPC 不明なら専用再照合、uncertain の既存離脱例外を維持。却下/延期失敗を採用扱いしない|専用の投影確定/再読込/再提示。②1 の重複以外の AS 予約を消さない|
+|【読】提案の反映・破棄・あとで|開始前 C。専用反映だけ O2・再照合、延期は同場面・session で閉じ連鎖なし|専用反映・延期の `applying` は既存。破棄と ID 付き plain 反映は U5 で再入抑止・返答照合を補う（下記）|専用反映不明は uncertain の離脱例外を維持。延期失敗は閉じず、破棄失敗時の現差分の終了は M 通り|専用投影確定/再読込/再提示、連鎖は E29→②1→該当 G。②1 の重複以外の AS 予約を消さない|
 |【読】Codex 幅 <1200 / <400、選択解除、中央タブへの引渡し|準備中なら P/I/F の通常退役、dirty の時だけ R 採取。所有中なら C で本文 R なし|往復や再作成は別の要求。旧予約を新面に見せかけない|帯/失敗中の退役は保持、既存の復元/保持を使う|成功なら同じ稿の R のみ消え Ø。所有中なら旧 session を閉じるだけ|
 |【読】別項目・Phase/時点・同一面のタブ変更・nonce 更新|旧登録 cleanup と LOAD の切替前 flush。A は失効。所有中 C なら混在 R を作らない|A→B→A でも前の要求を使わない。保存失敗で戻る同じ投影も別要求|F は元 binding/復帰手順を維持。外部再読込は元の選択条件のみ|新しい load 確定で別の C。戻した稿は P 成立後に旧仕事を解く。保存済み選択は旧 R を消さない|
 |【読】枠/タブ閉鎖・別文書との分割・親 slot 消滅、zen/phone、launcher、Linear 切替・仮想行/一覧からの離脱|①のガードが先。通った場合は実 unmount で P/I/F は退役、同面再利用なら前行、C は Ø|保存確認中の別操作、再 mount、StrictMode の再登録でも旧要求失効|保存失敗は既存の拒否・復帰。単に非表示なら unmount と仮定しない|成功なら R なし。明示の保存せず閉じるは現面だけで、旧 R を掃除しない|
@@ -131,20 +130,23 @@
 |【読】終了・取消・明示破棄|即時 veto→lease・権限待ち・strict。C/Ø は H2 分なし|重複要求なし。終了取消でも開始要求を復活させない|F なら通常の失敗画面。異常終了は⑤。abort は終了証拠でない|通常終了でメモリ消滅、明示破棄は既存 pagehide。取消は lease 解放|
 |【読】監査書出し・会話履歴消去・profile 再試行|前二者は lease 下の既存 strict、後者は自前 lease なし。P/I/F を通常通り扱う|監査は実行中なら busy。profile は他 lease 中は skip。後者の並行開始も G が必要|拒否なら読取/消去しない。再試行枠を AI の再送に使わない|前二者 finally 解放、後者は最大 4 回。scope clear 非該当（本文の交換なし）|
 
-**Grid の先着判定**　【確】`latestValueDraftController.ts:18–27,69–127` の `inFlight` は非公開。保存中の reset は世代を進め dirty を維持。先行成功なら元値への戻しも同じ `save` で処理し、失敗なら dirty が残り得る。`gridBeatMutationQueue.ts:10–30` は各書込みを場面別に直列化するが、戻しまでの一連の決着は示さない。
-- 【確】O4 の `cancelBeat`/`cancel` は編集中 ref を下ろす。`useQuiescentDraftParticipant.ts:51–64,86–112` は `isDirty()` が偽なら解除。未取消の離脱失敗は保持するが、取消後の controller の dirty だけでは再試行されない。`quiescenceParticipants.ts:76–90,116–121` の照会は欄別でもない。
-- 【読】ゆえに参加者だけに頼らず、前版の欄別の印（scope・場面・controller・世代、本文なし）を使う。入力受理（`markDirty` 後 dirty）・変換中・確定中の印が一つでもあるか `isGridBeatMutationRunning(sceneId)` なら両 G を止める。未保存の通常離脱は参加者へ引継ぎ、再試行成功/明示破棄で外す。元値に戻り clean、未確定操作の取消も即解除。
-- 【読】**Enter/blur 確定中の Escape・明示破棄**は印を reset 後の取消世代に更新し、参加解除後も当該 `commitBeat`/`commit` の `save` が決着するまでだけ残す。`finally` で同じ欄・controller・取消世代なら、先行失敗／成功後の戻し成功・失敗／途中離脱の全てで外す。取消を DB 復元成功とせず、再試行を新設しない。別欄・再編集分を旧完了で解かない。【確】`GridSceneCard.tsx:160–170` は dirty だけでも追加を断る。【読】解除するのは AI の抑止だけで、M の追加欄の再開条件は変えない。
+**E28 の解除契機（O2→O6）**　【確】S:416–426 の dirty 解除は `saveLatestFn` 内。`documentSaveCoordinator.ts:285–307`（以下 DC）が末尾を消す前で、S:539–547,604–615 の直接保存は AS 外。REG:468–495,563–570 の戻りは呼出元だけ。`useAgentProseStaging.ts`（ST）:332–338,380–396,461–478 は列を購読せず、`EditorPane.tsx:1317–1320`、AS:709–719 で帯中は timer もなく、resume 自体も通知しない。
+- 【読】ST の `tryShow` で単面 plain の先消し・`failedAttempt`・保存より前に判定。DC:151–158 は排他だけでも真なので、先に `isExclusiveDocumentLeaseActive` を分ける。列中は `attempting` で重複を防ぎ、既存の `awaitCoordinatedDocumentMutationsForDocuments([key])`（DC:162–189、対象の末尾と後続を最大 50 周）の `then` で成否とも解除。成功後だけ `retry`、新しい末尾は同じ入口へ。拒否・上限で当該試行終了、自動反復なし。未着で開始権・優先を延長しない。保存を発行せず、列内・静止側から待たない。
+- 【読】再入時も ST:339–379,462–489 の `cancelled`・`isCurrent`（同じ pending 参照・受取面）と同一読込・投影・scope（`mutationAuthority.ts:21–46`）を確認。単面 plain には :353–354 の両面条件を課さず :299–328 の受取条件＋通常 G。交替・離脱は継続無効、他の pending に触れない。replace は見送り前から元 doc を照合、移動・照合不能なら旧座標を捨て再読へ。列・排他なし、世代確定・idle・②1・各 G で一度だけ表示。途中で一時抑止なら失敗にせず、試行中に解除済みなら ST:369–370 の Beat と同じく終了時に再検査。保存失敗時の再試行制限は残す。
+- 【読】E28 は ST:462 の `retry` に集約。O1 は AS:653–667,794–796、O7 は帯の有無も effect 依存に含め pause/resume 反映後の microtask、O8 は `subscribeExclusiveDocumentLease` の解除通知（DC:131–140,191–205）・静止の受付復帰（準備取消も `waitForQuiescenceMutationAdmission` の true、`quiescenceLease.ts:381–387,397–414,551–580`）と編集可の再登録（`EditorPane.tsx:712–725,816–817`→`useEditorPaneInlineAi.ts:102–108`）。解除だけでは開始せず全条件を再検査。終了・scope 変更なら戻さない。
+- 【読】本文の変換終了・履歴終了（`ReorderInteractionExtension.ts:136–138,593–605`）・Beat 終了は ST:462–476 の購読を単面 plain にも適用。未配置欄の `onIdle`（同文の変換終了も）と `holds` 解除後は U1a で予定済みの同場面の Grid 解消と同じ `retry` 接続を使う。欄の反映は transaction と置き場の更新（`unplacedBeatsStore.ts:106–115,142–153`、`useEditorPaneLiveSync.ts:248–280`）。U3.2 の優先解除時も残る pending を再照合。旧生成の再送・新しい通知機構なし。
+- 【確】**E30/31**：ST:530–559,603–647 と違い :562–601 の plain 反映・提案破棄は `applying` を取らず返答時の元 session 照合なし。`InlineAIToolbar.tsx:109–130,174–183` は再受付可、DIF:480–494,611–626 は呼出時の差分を操作。【読】優先は所有を奪わないが、旧応答が残る間に別決定→Undo→前倒しで M より早く再提示し得る。古い返事でそれを閉じないよう U5 で補う。破棄の DB 処理・成否の扱いは変えない。
+- **Grid の先着判定**　【確】`latestValueDraftController.ts:18–27,69–127` の `inFlight` は非公開。保存中の reset は世代を進め dirty を維持。先行成功なら元値への戻しも同じ `save` で処理し、失敗なら dirty が残り得る。`gridBeatMutationQueue.ts:10–30` は各書込みを場面別に直列化するが、戻しまでの一連の決着は示さない。【確】O4 の `cancelBeat`/`cancel` は編集中 ref を下ろす。`useQuiescentDraftParticipant.ts:51–64,86–112` は `isDirty()` が偽なら解除。未取消の離脱失敗は保持するが、取消後の controller の dirty だけでは再試行されない。`quiescenceParticipants.ts:76–90,116–121` の照会は欄別でもない。
+- 【読】参加者だけに頼らず、前版の欄別の印（scope・場面・controller・世代、本文なし）を使う。入力受理（`markDirty` 後 dirty）・変換中・確定中の印が一つでもあるか `isGridBeatMutationRunning(sceneId)` なら両 G を止める。未保存の通常離脱は参加者へ引継ぎ、再試行成功/明示破棄で外す。元値に戻り clean、未確定操作の取消も即解除。
+- 【読】**Enter/blur 確定中の Escape・明示破棄**は印を reset 後の取消世代に更新し、参加解除後も当該 `commitBeat`/`commit` の `save` が決着するまでだけ残す。`finally` で同じ欄・controller・取消世代なら、先行失敗／成功後の戻し成功・失敗／途中離脱の全てで外す。取消を DB 復元成功とせず、再試行を新設しない。別欄・再編集分を旧完了で解かない。最後の印の解除と `gridBeatMutationQueue.ts:19–25` の末尾削除の両順で、後の解消時に E28。【確】`GridSceneCard.tsx:160–170` は dirty だけでも追加を断る。【読】解除するのは AI の抑止だけで、M の追加欄の再開条件は変えない。
 ### 保存から再提示への引渡し（問 167）
-- 【確】`applyStagedProse.ts:316–325` → `proseRevertWatch.ts:12–23` → `document/saveEditorDocument.ts:190–205,220–228`。Electron の DB 場面で反映後最初の通常保存が記録を消費し、反映前 JSON と完全一致かつ版ありなら提案取消を書き込む。`persistSceneBody.ts:143–166,534–543` → `sceneBodyBundleApi.ts:77–85` の書込みに呼出側の時間上限なし（`lib/tauri.ts:283–329,438–452,736–775`）。S:457–462 は成功かつ現 binding なら通知。
-- 【確】`src-tauri/crates/grimodex-db/src/scene_body.rs:1244–1252,2601–2649`、`agent_writes.rs:5251–5271` は本文と同じ取引で `accepted`→`proposed` と「あとで」の印を保存。`useAgentProseStaging.ts:207–211,244–296,301–306,519–522` は初読後に非 idle なら中断。既に pending なら idle 待ち。再マウント/場面変更・決定後の連鎖で最新の対象を再読する（`features/agent-writes/prose.ts:151–175`）。
+- 【確】`applyStagedProse.ts:316–325` → `proseRevertWatch.ts:12–23` → `document/saveEditorDocument.ts:190–205,220–228`。Electron の DB 場面で反映後最初の通常保存が記録を消費し、反映前 JSON と完全一致かつ版ありなら提案取消を書き込む。`persistSceneBody.ts:143–166,534–543` → `sceneBodyBundleApi.ts:77–85` の書込みに呼出側の時間上限なし（`lib/tauri.ts:283–329,438–452,736–775`）。S:457–462 は成功かつ現 binding なら通知。【確】`src-tauri/crates/grimodex-db/src/scene_body.rs:1244–1252,2601–2649`、`agent_writes.rs:5251–5271` は本文と同じ取引で `accepted`→`proposed` と「あとで」の印を保存。`useAgentProseStaging.ts:207–211,244–296,301–306,519–522` は初読後に非 idle なら中断。既に pending なら idle 待ち。再マウント/場面変更・決定後の連鎖で最新の対象を再読する（`features/agent-writes/prose.ts:151–175`）。
 - 【読】**元要求の期限**は保存待ち（要求ごと 1 回）の開始から 10 秒とする案（比較用の既存値【確】`document/previousSceneSave.ts:9–10`。既存閾値は不変）。【読】**実保存の所有**は既存 AS と保存列。**再提示の優先権**は全画面で一つの所有枠（`inlineAiStore.ts:89–125`）を空け、他の開始を見送る権利。取消候補の前倒し直前に同期取得し、合流・通知・読込で当初の期限を延長しない。通常保存なら解除し、有効な要求だけ該当する G へ。
 - 【読】取消成功なら S の通知前に合流分も含め元要求を失効。期限内で優先が残る時だけ場面・投影・scope・通知番号（`proseStagingStore.ts:30–46`）で引き渡す。既存の自動適用除外→最新 `proposed` の同一 ID 再照合→pending→保存列確定後の提案 G→所有公開。enqueue だけで解除せず、既に pending/表示中の同じ ID は重ねない。別 ID に交替したら旧優先だけ解放し、旧通知で新 pending を消さない（単一枠 `proseStagingStore.ts:30–51`）。
 - 【読】**優先解除**：表示成立／対象なし／既存の抑止／保存・読込・表示失敗／未決着の期限切れ（応答未着・読込中含む）／離脱・投影/scope 変更・lease。元要求の失効後も応答とは独立の timer と各入口の時刻照合で期限を守る。期限で元要求も優先も終了。同じ保存で再取得せず、各終端で当該監視だけ外し、古い完了で新しい優先を解かない。期限後は別文書の開始可、実保存は AS の drain と coordinator の settle に任せる。未着を成功扱いせず、strict と相互待ちしない。
 - 【読】解除後の遅着成功も現対象・scope なら既存通知へ。進行中の読込と pending は優先なしで通常の受取を続け、各読込の前後と表示前に再照合。初読後に別 AI で中断しても DB から消えず、次の再選択・再マウント等で idle かつ最新の対象なら一度表示（`editorPaneStagedProse.test.tsx:671–706,839–846`、`useAgentProseStaging.test.ts:108–127,184–203,272–316`）。M と同じで、即時表示は保証しない。初読中断では enqueue されず、idle 復帰だけで拾うには新たな待ち列が要るので作らない。
 - 【読】`docs/plans/prose-apply-atomic-draft.md:226–230`、`proseRedoGuard.ts:8–25` 通り、取消送信中から成功後の次の編集まで古い redo を止め、失敗・通常保存への切替時は解除。確定的な対象外のみ通常保存 1 回、競合・結果不明の再送なし。
-
-【読】以下は同じ表の例外・復帰側。M の AS:394–448,535–586,620–667、REG:371–422、LOAD:547–569、`retainedEditorDraft.tsx:6–52`、S:637–642、L:974–994 が根拠。T の F:1281–1373,1464–1489 が原型。F は表内の状態では failed、ファイル参照では試験名。
+- 【読】以下は同じ表の例外・復帰側。M の AS:394–448,535–586,620–667、REG:371–422、LOAD:547–569、`retainedEditorDraft.tsx:6–52`、S:637–642、L:974–994 が根拠。T の F:1281–1373,1464–1489 が原型。F は表内の状態では failed、ファイル参照では試験名。
 
 |入口・開始|持ち主と受付|再入・割込み|離脱・失敗|後始末・終端の条件|
 |---|---|---|---|---|
@@ -158,7 +160,7 @@
 - 【確】同一文書二面の防御（合成のみ）は `prepareSplitInlineAi.ts:93–152` で変換待ち上限 30 秒・初回＋再判定最大 3 回。AS:119,205,450,604–645 は登録再走最大 50 周・drain 20 回、延期は再武装。全 IPC の実時間上限を意味しない。`inlineAiApi.ts:92–115,149–160` の UI abort 後も `inlineAiStreaming.ts:185–306,325–404` の相関する done/error・監査終端は別。新規の transport/onClosed 担当は作らない。`inlineAiStreaming.ts:114–146,312–355,369–404` の listener 設定・送信拒否・監査失敗時は既存側が解放・記録を担当し、UI の reject や中止要求だけを実通信終了の証拠にしない。監査の記録以外に AI 開始要求を再起動へ持ち越さない。`applyStagedProse.ts:175–184,201–220,272–305,328–393` の専用処理と、`AbInlineDialog.tsx:110–117` → `useAbComparison.ts:265–282` が挿入前に記録する選択を変更しない。
 - **【読】P0-2 の扱い**：待ちに入る前から A のままなら旧 P/I/F を維持して既存 strict が回収、既に所有中/空却下後なら C。最終検査後も lease 中は両 G を通さず、②4 の入口で作者変更を止めるため、**この AI 起因の R** を生まない（U1–U6、U7 で双方を試験）。lease を取らない profile はそもそも clear なし。一般の `schedule=false`、既存 R、検査後の任意の新規編集まで閉じる保証ではない。【未】lease と React 再描画の間に確定操作/作者変更だけ通るなら、U7 で止めて別途入力受付境界を再設計。
 ## ④ 単位への分割
-**影響一覧（実装前に単位ごとに更新）**　【確】M の `flushStrictQuiescence` の import・注入先・wrapper と REG の関数名/Map への全参照。各行は【確】。下の各 U はこの一覧を参照し、変更がなくても書込順と消去の前提を検査する。
+**影響一覧（実装前に単位ごとに更新）**　【確】M の `flushStrictQuiescence` の import・注入先・wrapper と REG の関数名/Map への全参照。各行は【確】。各 U で書込順と消去の前提を検査。【読】Q全＝Q1–7（新たな拒否・呼出側変更は各 0）、R全＝R1–5。下表は回帰点、直接の編集先とは別。
 
 |記号|呼出点・影響境界|
 |---|---|
@@ -177,11 +179,10 @@
 |R5 scope|REG:340–342 の全 clear は Q1–3 の 3 点だけ。Q6 の通常終了は R のある renderer 自体がなくなる。|
 
 【確】静止末尾は生きた dirty の同期検査→実 IPC→timelapse→実 IPC（`quiescenceCoordinator.ts:214–239`）。Q1 切替/Q3 は strict 復帰後に追加の await なしで消去、Q2 は native open 発行後に応答・準備・作品解決・設定・両 hydrate を待って消去、Q6 は authority の再待機後に close。Q4 は再 drain、Q7 は直後に履歴削除、Q5 は戻るだけ。【読】解決済み Promise の継続だけに通常のリサイズ割込みを仮定しない。実 IPC や別 lifecycle が保留中なら待ち時間は不定。最後の段に並列 provider を置くだけではこの窓は残る。
-- 【読】次の対応が各 U の事前リスト。Q全＝Q1–7（新たな拒否・呼出側変更は各 0）、R全＝R1–5。記号は通過・回帰点で、直接編集するファイルとは別。
 
 |単位|Q の影響|R の読書き・非対象|
 |---|---|---|
-|U0（別 job 585）|Q全の現状を採る。試験のみ|R全を観測、clear 前後を分ける|
+|U0（実施済み 585/589）|【確 U0】Q1 の境界を実行。Q全ではない|R1/2・R3 の収集・R5 の clear 前後。R4 や実ファイル出力は未観察|
 |U1a・U1b|Q全の Grid 参加者と dirty 発生条件、Q4/5 中の再入|Grid は R と別。R1/2 の採取元、R3–5 の出力・消去不変|
 |U2|Q全の AS 共用、帯中も非 Q も通常 flush 不変|R1/2 の保存確定、R3–5 の操作を増やさない|
 |U3|Q全の両 G 失効、Q5 の同時実行|R1/2 の発生前、R3 存在照合、R4/5 は期限と競合|
@@ -192,33 +193,31 @@
 |U6|Q全の Linear、Q5 並行|R2/3–5。R1 は通常表示への復帰先|
 |U7|Q全・非 Q の実呼出順。試験のみ|R全。旧稿・新稿の本文と出典を別々に照合|
 
-**基点・試験の移植**　【確】M は `0d5582182`（T0 の親）に対し F・S・REG・AS・L・`EditorPane.tsx`・`inlineAi/` に差分なし。`git diff 93576c40b 3f04b4104` は F と本番 4 ファイル。T では T0 の H2 2 件は既に置換されている。**【読】全単位は M 系**（U0 は M そのもの、以後は M＋下記の受入済み先行分）。T の本番を含む枝をベースにしない。
-- 【読】U0 で T0 `93576c40b` の F の差分だけを移植（11 件。H2 以外の 9 件は期待不変。H3/Z′・H6 の解決は本件と関係なし）。T の F:953–1165 の補助・正常系、1166–1247 の生成/提案スタブ、1281–1517 の生稿・追加入力・失敗・`rejectBeforeFirstChunk`・P0-1/2・debounce/I・別項目、1519–1643 の交換・staged・rewrite、1644–1826 の破棄・再読込の操作を**必要な単位で選択移植**。`627734f17`,`dafd42b72` の commit 一括適用や T 版 F への全置換はしない。
+**基点・試験の移植**　【確】M は `0d5582182`（T0 の親）に対し F・S・REG・AS・L・`EditorPane.tsx`・`inlineAi/` に差分なし。`git diff 93576c40b 3f04b4104` は F と本番 4 ファイル。T では T0 の H2 2 件は既に置換されている。【確 U0】観察枝は O試のみ追加、F 不変。**【読】以後は M＋受入済み先行分**。T の本番は使わない。
+- 【読】T0 `93576c40b` の F 差分（11 件、H2 以外の 9 件は期待不変）は移植済みとせず各対象の対照に使う。T の F:953–1165 の補助・正常系、1166–1247 の生成/提案スタブ、1281–1517 の生稿・追加入力・失敗・`rejectBeforeFirstChunk`・P0-1/2・debounce/I・別項目、1519–1643 の交換・staged・rewrite、1644–1826 の破棄・再読込の操作を**必要な単位で選択移植**。`627734f17`,`dafd42b72` の commit 一括適用や T 版 F への全置換はしない。
 - 【読】hook 直呼び＋偽投影を UI 成功の根拠にしない。U0 の生の対照と、実 production 配線を通す受入れを分ける。T の provider 名・拒否 2 件・旧掃除・`pending=false` 単独を正解にしない。T0 の 2 件は U5 で同じ順序の **実 plain 入口**に差し替え、従来の混在/消失から、差分開始**前**の作者 JSON 確定・R なしへ期待を反転。先に M で赤を保存。帯ありは外の更新を実際の新しい版に対して行い、更新前の作者保存と更新後の外の版の非上書きを別に見る。外の更新後も作者文が DB 最新とは要求しない。
 - 【読】539 `c6994112d` の live rollback、550 `056781fd9` の仮削除/一致推定は不採用。T の S の `retainedKeyRef`/`dirtyEditor`（再登録掃除）、REG の group 破棄掃除/静止 provider、AS の `hasAutoSaveForEditor`、L の `detachedOwner`/再登録・再読込掃除も**全不採用**。拒否のための後始末を入れず、同じキーの別稿を消さない。M に元々ある S:566 の detachedOwner、通常の確定掃除と `base.scope` は残す。
 ### 投入順と合否
-【読】全て直前までの受入れを前提に直列。1 回＝pi の実装/試験 job（独立点検は別）。**各単位で**変える挙動の失敗を先に確認、修正後に同じ試験と `pnpm test:browser run src/features/codex/retainedEditorDraft.browser.test.tsx`（F、実 Chromium）＋下記対象を一つずつ。Node 22、模擬境界・合成文・メモリ内 DB、実送信なし。`pnpm exec vitest run <対象>`、tsc、変更 eslint/prettier、diff、必要な architecture 検査。テストのみの U0/U7 は現状/統合の観測が目的、製品差分なし。試験は以後の新規仕様を先取りして常時赤にしない。
-【読】付録の全セルを以下の受入れに割り当てる。例 `U2:O1→O2:f` は先行保存の失敗を保留して直接保存を呼び、列と版を検査。`U5:E12:送信直前` は再実行の枠別送信数。複数 U は各層で同じ順序を確認（U0 は M の対照のみ）。「なし」は門を呼ばないことと「結末・接続先」を検査する。実画面にない枝は合成で区別。
+【読】全て直前までの受入れを前提に直列。1 回＝pi の実装/試験 job（独立点検は別）。**各単位で**変える挙動の失敗を先に確認、修正後に同じ試験と `pnpm test:browser run src/features/codex/retainedEditorDraft.browser.test.tsx`（F、実 Chromium）＋下記対象を一つずつ。Node 22、模擬境界・合成文・メモリ内 DB、実送信なし。`pnpm exec vitest run <対象>`、tsc、変更 eslint/prettier、diff、必要な architecture 検査。後続仕様を先取りして常時赤にしない。【読】付録の全セルを各層で検査（「なし」は不呼出と結末、合成は実画面と区別）。U0 は観察済みの対照だけ。
 
 |M 系単位・依存|対象と見込み（本番加除）|受入れ（F に追加する実 Chromium 操作を含む）|停止条件／pi 回数／確認|
 |---|---|---|---|
-|U0 観察・M（別 job 585、`pi/m2-h2-u0-observe` で先行。前提確認用、計画の点検とは独立）|観察試験のみ、製品不変。F、必要なら editor の browser fixture、0|T0 を固定。実選択→bubble rewrite、`/`、既定キー、比較選択、場面/Linear、下記 `sceneBeat`、hidden/読取専用対照。実 toolbar 中止→却下と直 reject を分離。打鍵直後・帯有無・1199/1200/399・別項目・枠・親破棄で予約/登録/DB/mark/R を記録|画面で想定の start や予約消失がない、既に保存される等なら対象を再確認。H2 期待はまだ反転しない／2–3／不要|
+|U0 観察・実施済み（job 585/589、枝 `pi/m2-h2-u0-observe`、tip `57213e1b7`）|【確 U0】O試のみ、製品 0|実 Chromium 24 場面×最終 3 回で全観測値一致。各回、静止成功 19、設定拒否 2、AI 離脱拒否 3。喪失は実入口 12＋直呼び対照 1（①、⑦）。F は別に 27/27|期待反転なし。限界は⑦／見積 2–3（実績 2）／不要|
 |U1a Grid の先着判定・U0|`GridSceneCard.tsx`, `GridCardBody.tsx`, `gridBeatMutationQueue.ts`, `inlineAiPeerGuard.ts`, DIF, L, `EditorPane.tsx`, `useAgentProseStaging.ts`、承認後の日英。90–120|実 Chromium で追加・編集各々、AI 先（読込途中・未変更欄も入力 0）／Grid 先（入力済み・確定中・未取消の失敗は AI 開始 0）。取消は下記。静止は AI なしと同じ成否、未取消離脱後も再試行。別場面は編集続行|共通ロック拡大前に両順を守れない、入力消失、静止の拒否増、案内未承認なら停止／2–3／⑦操作制限・案内|
-|U1b 所有中の変更境界・U1a|`ParagraphReorderExtension.ts`, `ReorderInteractionExtension.ts`, `reorderHistorySession.ts`, `inlineAiPeerGuard.ts`, `BeatsHeader.tsx`, `generateBeatsFromSynopsis.ts`, `UnplacedBeatItem.tsx`, `useEditorPaneSceneVersionHandoff.ts`, DIF、承認後の日英。70–95|下記の欄変換＋AI、U1a の両順を共通ロック拡大後も確認。並替キー/ドラッグ/途中で開始、打鍵、paste、Undo、ビート、パレット、L。`useBeatDragDrop.browser.test.tsx`、`InlineAIDiffPlugin.test.ts:209–256` の印だけの履歴外挿入・通常入力拒否・生成、版補正を維持。実 Beat は `inlineAiBeatRace.test.ts:138–185` 通り|① E36 先着は未解決で停止。入口の漏れ、履歴外の一律禁止・期待変更が必要、別場面停止、受理済み欄の反映拒否・Beat の保存破壊なら停止／2–3／⑦操作制限・案内|
-|U2 既存保存の前倒し・U1b|AS と S の予約識別・直接保存確定・帯の判別、95–120|(1) 通常 P は一度、I は合流、C は書込 0。直接保存両順と保持は下記。失敗/隔離/延期は不可。退役・競合・I 中入力、`useAutoSave.test` の通常手動/全体 flush 不変|(1) 所有前の対応仕事が AI なし M の同順序より書込み・版増、必要な予約消失、他 AS の再試行・許可・timer 変更、離脱で延期消失、明示破棄後の書込みなら停止／1–2／⑦保存|
+|U1b 所有中の変更境界・U1a|`ParagraphReorderExtension.ts`, `ReorderInteractionExtension.ts`, `reorderHistorySession.ts`, `inlineAiPeerGuard.ts`, `BeatsHeader.tsx`, `generateBeatsFromSynopsis.ts`, `UnplacedBeatItem.tsx`, `useEditorPaneSceneVersionHandoff.ts`, ST, DIF、承認後の日英。70–95|実 Chromium の欄変換＋AI（静止 lease 中の終了を含む）、U1a の両順を共通ロック拡大後も確認。並替キー/ドラッグ/途中で開始、打鍵、paste、Undo、ビート、パレット、L。`useBeatDragDrop.browser.test.tsx`、`InlineAIDiffPlugin.test.ts:209–256` の印だけの履歴外挿入・通常入力拒否・生成、版補正を維持。実 Beat は `inlineAiBeatRace.test.ts:138–185` 通り|① E36 先着は未解決で停止。入口の漏れ、履歴外の一律禁止・期待変更が必要、別場面停止、受理済み欄の反映拒否・Beat の保存破壊なら停止／2–3／⑦操作制限・案内|
+|U2 既存保存の前倒し・U1b|AS・S の予約識別・直接保存確定・帯の判別、ST の E28 列決着接続、95–120|(1) 通常 P は一度、I は合流、C は書込 0。直保存両順・保留中に帯＋提案・保持は下記。失敗/隔離/延期は不可。退役・競合・I 中入力、`useAutoSave.test` の通常手動/全体 flush 不変|(1) 所有前の対応仕事が AI なし M の同順序より書込み・版増、必要な予約消失、他 AS の再試行・許可・timer 変更、離脱で延期消失、明示破棄後の書込みなら停止／1–2／⑦保存|
 |U3 開始権・U2|`inlineAi/prepareInlineAi.ts`（仮の局所関数）、DIF の両 G、承認後の日英。85–110|遅い保存で二重、IME、期限、lease、取消、Grid/別面先着、A→B→A、登録なし/直列保存中。実 Chromium で直接保存直後の AI、帯で通常 G 拒否、別文書の左右表示・移動・失敗・離脱。合成の防御は下記|dirty だけで通す、(1) の上限超過、二重 start/残 timer、scope 比較不能、同一文書二面の防御低下・問 135 変更なら停止／1–2／⑦待ち方|
 |U3.1 出所と実送信・U3|`inlineAiPhaseBody.ts`, `inlineAiApi.ts`, `inlineAiStreaming.ts`, `generateBeatAlternative.ts`, `useBeatGeneration.ts`。②3 の要求別束縛と `allow`、70–85|下記 E33/34。監査待ち・IPC 待ちとも別案送信 0、公開維持・通常保存後の別要求は許可、拒否時の監査・listener 解放を固定|出所の脱落、保存後の別要求への波及、新契約・IPC 等が必要なら停止／2–3／⑦送信|
 |U3.2 再提示の優先・U3.1|S、`useAgentProseStaging.ts`、元要求の失効と優先の引渡し・解除、承認後の日英。75–110|③の全出口・再入、下記 U3.2/4/5 の期限超過・未着・離脱/scope 変更。`editorPaneStagedProse.test.tsx:671–796` の redo、通常保存への切替と再送禁止を維持|提案消失、二重表示、優先の延長・解除漏れ、問 167 の変更が必要なら停止／2–3／⑦再提示|
 |U4 通常生成・U3.2|`EditorPane.tsx`, `useEditorPaneInlineAi.ts`, DIF→`inlineAiApi.ts`、必要時 `sendWhenFresh.ts`。出所引継ぎ・再提示優先を接続、90–120|UI ストリーム版 (a)(b)、保存 (1)(2)。Codex/Phase・場面・ノート・他 entry、選択/キー/slash/パレット `sceneBeat`、空・部分・error・retry・replace。禁止時は通常/再試行の送信 0、即生成で下記 U3.2/4/5 の期限・未着・離脱/scope 変更|許可外/古い送信、別文書適用、採用文/mark 喪失、却下文保存、③の再提示・再読不能なら停止。提供文対応まで cancel は残す／2–3／⑦送信・再提示・案内|
-|U5 比較・提供文・U4|`EditorPane.tsx`, `useAbComparison.ts` の inline 選択、`useAgentProseStaging.ts`, DIF, `useEditorPaneInlineAi.ts`。105–130。両 start を守って中央 AI cancel 撤去|T0 **H2 2 件**を赤→緑。保存 (1)(2)。実 A/B（`sceneBeat` 含む）初回・再実行・枠・候補は下記。帯・保持、即比較で再提示、別文書の左右、plain/ports、連鎖・適用不明・あとで、別項目で混在 base なし|許可外送信、同期 false で閉じる、候補/提案消失・誤適用、再入ループ、専用保存二重化、問 135/167 変更なら停止／3–4／⑦送信・再提示・案内|
+|U5 比較・提供文・U4|`EditorPane.tsx`, `useAbComparison.ts` の inline 選択、`useAgentProseStaging.ts`, DIF, `useEditorPaneInlineAi.ts`。105–130（うち E30/31 共用の再入・遅着対策 15–20）。両 start を守って中央 AI cancel 撤去|T0 **H2 2 件**を赤→緑。保存 (1)(2)。実 A/B（`sceneBeat` 含む）初回・再実行・枠・候補は下記。帯・保持・直保存中の提案、即比較で再提示、別文書の左右、plain/ports、決定連打・遅着・連鎖・適用不明・あとで、別項目で混在 base なし|許可外送信、同期 false で閉じる、候補/提案消失・誤適用、再入ループ、専用保存二重化、問 135/167 変更なら停止／3–4／⑦送信・再提示・案内|
 |U6 Linear・U5|L、`useLinearInlineAi.ts`、必要時 DIF。80–110。②1 の直接保存識別、列内の本文捕捉前検査と G 後に L の AI cancel 撤去|DB の slash/引数パレット→`sceneBeat`、(1) 所有前・直接保存の両順、(2) 採用・部分/非空却下・retry 後と空却下追加 0、隣の block、load 交替、仮想行と実表示切替、競合。`linearSceneBlockFocusAutosave.browser.test.tsx:378–457`、`LinearSceneBlock.inlineAiBake.test.tsx:180–301` の未採用非保存・採用 Undo 不変|別 scene への書込み、(1) 上限超過・(2) 同じ AI 操作の M と不一致・必要な予約消失、早い owner 指名の取り残し、file 生成、履歴/時間記録の破壊なら停止／1–2／⑦保存・案内|
 |U7 結合・U6|F と各境界の試験のみ、0|T の P0-1/2 を UI から再現。準備中・生成中・空却下後・採用直後に Q 全を駆動。`scene-writes`、最後の IPC、strict 復帰後の native open/hydrate、close の authority 待ちを個別に保留して離脱。launcher から再 open、復元画面、実 controller、通知/復旧 JSON、同面旧稿と別面も検査|新しい拒否、未保存なのに成功、書出し漏れ/別稿消去を誘発、lease 中の無予約発生、前提と違う呼び手なら停止。本番修正を同梱しない／1–2／不要|
 
-- 【読】U0：中央の既定キー→パレット→`sceneBeat`→通常送信、同じ選択→A/B 実行→採用、Linear の引数付き slash→パレットで `sceneBeat` に変更→送信。直接 slash の構造挿入は両画面で送信・start 0。I 中入力、退役順・実 Alt+Shift、未配置ビート・旧 R 衝突も対照。
-- U1a（O4→O4/6/8）：実 Chromium の追加・編集双方で Enter→保存保留→blur 重複・Escape→先行失敗／先行成功→戻し成功・失敗を、在席/途中離脱で確認。決着前の開始 0、決着後は他の印がなければ両 G 可。参加解除・再試行の有無、DB・欄の値、同場面の別欄と再編集も照合。取消なしの失敗は逆に印が必要。
-- U1b（O10→O6、U3–6 で本配線。通常 G は中央・L、提案 G は中央のみ）：`UnplacedBeatItem.follow.test.tsx:442–453` の対照（同 :41–47,92–111 は外からの store 更新・ロック模擬）。実ロックの中央・L で変換開始→打鍵→外から更新→確定→30 ms 後の反映。AI なし／変換中（外の更新前も）／確定後 30 ms 未満に AI、逆に準備中に同じ入力を始め両 G に割込み。該当中は前倒し新規発行・所有・後着ロック 0。発行済み保存は通常決着。反映→通常保存後、欄・置き場・DB の `unplacedBeatsDoc`・離脱再読後の値と印が AI なしの作者入力に一致。別場面は開始可、解消後の新操作も可。
-- U1b/5：Grid 実書込みも別に重ね、版を渡せない時は DB の Grid 分を上書きせず、作者稿と失敗の出口を M 通り維持（`sceneVersionHandoff.ts:58–80`、`sceneBodySaveRetry.ts:90–112`）。自動受取は先消し・失敗固定の前に見送り、反映後は E28 の既存通知で再照合。通知なしに即時再開を約束せず、次の受取でも同じ提案を確認。
-- U2/5 とも `editorPaneStagedProse.test.tsx:1535–1579`（直接保存→帯→差分→反映/破棄とも打鍵と帯が残る）、`:1615–1664`（保持→次の帯では予約維持、保存後だけ表示・反映）を維持。U2 は②1 の判別、U5 は実配線で通常生成・比較・plain への例外漏れなし、帯中の専用反映以外の本文書込み 0 も検査。
+- 【読】U1a（O4→O4/6/8）：実 Chromium の追加・編集双方で Enter→保存保留→blur 重複・Escape→先行失敗／先行成功→戻し成功・失敗を、在席/途中離脱で確認。決着前の開始 0、決着後は他の印がなければ両 G 可。参加解除・再試行の有無、DB・欄の値、同場面の別欄と再編集も照合。取消なしの失敗は逆に印が必要。
+- U1b（O8→O10→O6、U3–6 で本配線）：実 Chromium、中央・L の実ロックで①変換開始→打鍵→外から更新→確定→30 ms 後反映（`UnplacedBeatItem.follow.test.tsx:442–453`、同 :41–47,92–111 は模擬）、②変換中→静止 lease で読取専用→DOM end→解除→blur 後も生値は真。①反映前も②読取専用中も、逆に準備中に変換開始でも、新規前倒し・所有・後着ロック 0。既発行分は通常決着。終了証拠なし・再 start/update・不一致は時間経過でも不可。編集可・一致・保存後は同じ場面で通常生成（中央・L）／比較準備／提案表示（後二者は中央）を別々に通す。欄・置き場・DB の `unplacedBeatsDoc`・離脱再読後の値と印は AI なしと一致。別場面は止めない。
+- U1b/5：Grid 実書込みも別に重ね、版を渡せない時は DB の Grid 分を上書きせず、作者稿と失敗の出口を M 通り維持（`sceneVersionHandoff.ts:58–80`、`sceneBodySaveRetry.ts:90–112`）。同文のまま変換終了、反映遅延、欄離脱、本文の変換・履歴終了、静止準備取消・解除、文書排他解除でも同じ pending を先消し・失敗固定せず E28 で再照合。解除順を入れ替え、他入力なしで全条件成立後だけ 1 回。
+- U2/5 とも `editorPaneStagedProse.test.tsx:1535–1579`（直接保存→帯→差分→反映/破棄とも打鍵と帯が残る）、`:1615–1664`（保持→次の帯では予約維持、保存後だけ表示・反映）を維持。**逆順 O2→O6/E28**：直接保存を本文捕捉後に保留→帯・手動提案を先着→dirty 解除時も列中なら表示 0→最後の決着後、他入力なしで同じ提案を 1 回表示、帯・pause 維持、直保存以外の本文書込・版増 0。U2 は②1 と再照合、U5 は実表示まで。後続列・失敗・交替・離脱・scope 変更、通常生成・比較・plain への例外漏れなしも検査。
 - U2/5（O7→O6）：【確】帯の保持は `ExternalEditConflictBanner.tsx:71–80` の入口検査後、S:1092–1132 で版待ち。【読】待ち中に専用差分が先着したら、版適用直前も同じ所有面を検査し既存の通知済み拒否で帯を残す。保持が先に予約した逆順は表示 0。別面と通常の直保存は変えない。
 - (1) U2（準備処理）・U3（実操作）・U6（Linear）：帯なし、入力→`saveScene` 直接成功→元の debounce 発火前に AI 起動。開始直前に重複 P がなく、応答保留中に旧期限を過ぎても保存 1 回のまま、直接保存直後から版差 0。保持・通番変更・失敗残り・識別不能は書かず開始せず予約維持、通常処理による必要な保存は別に確認。
 - **(1) U2（中央）/U6（Linear）逆順 O1→O2**：【確】REG:563–570 の dirty 検査は受付時。S:225–264,285–309,397–426,515–547,604–608（:288 は古い本文の印がある時だけ）、L:397–445,500–530,868–881。`documentSaveCoordinator.ts:285–307` は先行失敗でも次を呼び、列頭で dirty は再検査しない。`persistSceneBody.ts:505–545`→`scene_body.rs:658–679` は同一本文でも版を進める。
@@ -226,7 +225,7 @@
 - U2/5/6（O2↔O6）：【確】`autoApplyProse.ts:279–295,310–354` の無人適用本体は面の直保存とは別（`persistSceneBody.ts:481–491`、`pendingSceneWrites.ts:42–65`）。【読】所有先着なら適用せず手動へ。先に発行した無人書込みは M 通り、`useEditorPaneSceneVersionHandoff.ts:115–200` の解除後再照合・dirty なら競合を試す。面の列だけで無人書込みも止めたとはしない。
 - U1a/2/4/6/7：O1 確定の前後で O4 読込・O7 通知を差し込む。`tree/api.ts:1263–1295,1377–1384` の場面列・版条件を維持し、Grid 先着中は両 G 不可。①c4 通り dirty/所有中は帯、確定後 clean・AI なしなら再読込で旧要求失効（再描画前も `EditorPane.tsx:485–487,541`、L:264–272 の投影の nonce を照合）。O8 移動も現予約で再判定。U5 の E37 あらすじは `tree/api.ts:1240–1248` で既に確定した稿だけ（空→非空も）。U1b の E35/36 は `EditorPane.tsx:1201–1204`、`SceneMetaPanel.tsx:91–96`、`LinearEditorView.tsx:604` の非 entry。いずれも前倒しを跨いで未採用文の送信 0。E36 前者は①で停止、M との対照は読込中・応答中にパネルを閉じた順も必要。
 - U3：実 Chromium で 2 文書を開きタブメニューから右へ移す。未保存なら保存後に移動、失敗なら元面に残る。移動待ちでのタブ替え・離脱、戻った後の旧要求不発、隣の編集可を確認。**合成のみ** `prepareSplitInlineAi.test.ts:58–75,110–289,340–477` の単面同期、両面保存・変換待ち・再判定上限、版補正、古い置換と受取先を維持。
-- U4/5/6：U0 の DB パレット経路で A の確定前に生成・比較を開く・差分開始は 0。開いた後の比較は下記。応答を保留し、旧 I→追加入力、前倒し保存の直前/直後で競合・hidden 化・投影変更・離脱も検査。
+- U4/5/6：U0 の中央パレット経路に加え L の引数 slash→`sceneBeat` に選び直し。A の確定前に生成・比較を開く・差分開始は 0。直接 slash の構造挿入は両画面で送信・start 0。退役順・実 Alt+Shift・未配置ビート・旧 R 衝突も対照。開いた後の比較は下記。応答を保留し、旧 I→追加入力、前倒し保存の直前/直後で競合・hidden 化・投影変更・離脱も検査。
 - U3.1（O9→O6/5）：`generateBeatAlternative.test.ts:270–311,313–337,339–355` は対象自身の対照。:201–207 の簡易データでなく `contentOverride: null`・公開の先行 Phase・読込元記録を用意し、継承・打鍵→E34→同一 Phase の後着の通常生成／比較準備で上書き確定→元だけ hidden→別案 dispatch。通常 debounce 前、context・監査・IPC の各待ちで別案だけを保留（同 :35–44 の `allow` 直前等、保存は通す）。上書きなしの M と同じく別案の `send_inline_ai_stream` の bridge 呼出・断片作成 0、監査開始済みなら取消 1・listener 残り 0。公開維持／通常保存後に元が hidden のまま同じキーで始めた別要求は各 1 送信。U3.1 は保存口まで、U4/5 は後着も実入口。
 - U3.1：E33 の登録前にも同じ上書き（後着は比較を開くだけ、所有なし）、元 hidden で生成送信 0。解除後の役割推論にも同じ割込み。`inferMentionRoles.dispatch.test.ts:100–154` に倣い監査・IPC 待ちとも `send_chat_message` 0。E34 とも読込元≠解決元で片方ずつ hidden・削除・不明、同時要求の混同なし。U5 は保存不要で開いた比較→別の入力・前倒し→元 hidden→再実行も送信 0。
 - U4（通常・retry）/U5（A/B 各枠）：公開の継承元→前倒し上書き後、監査待ち・IPC 待ちの各々で元を hidden 化。retry は初回成功後の再試行中、U5 は先行枠の実行中と再実行前も試す。方針・ライセンス失効も同じ位置で確認。**以降の `send_inline_ai_stream` の bridge 呼出 0**（先行分は数えない）。`inlineAiStreaming.dispatch.test.ts:107–176` に倣い枠の再利用なしで測り、公開維持と通常保存後の許可（同じキーの別要求）も確認。Linear に Phase 本文はない。
@@ -240,29 +239,32 @@
 - U5（E10–16）：【確】`EditorPaneOverlays.tsx:124–134`→`AbInlineDialog.tsx:98–108,128–158` の `handleRun` は bodyWrite→`useAbComparison.ts:56–107,158–259` の run→②3。本文 start・AS 操作なし。【読】開いた後に帯/別 AI を挟み、出所・許可が有効なら初回・設定変更後の再実行は送信可否・回数が M 同等、所有・予約変化 0、採用開始 0。対象変更は閉鎖、旧採用 0。O9 禁止なら両実行で新規送信 0、再利用だけの run も区別。
 - U5：各枠選択で `useAbComparison.ts:84–101,265–282` の履歴待ち中に枠変更・削除（`AbConfigForm.tsx:45–55`）や別 run 完了なら、inline だけ既存 `lastRunRef` の選択項目を再照合し古い本文を渡さない。ダイアログ閉鎖・再開は `EditorPane.tsx:1674–1698` の参照も照合。
 - U5：`EditorPane.tsx:1699–1715` は**同期の false でも閉じる**。`AbInlineDialog.tsx:112–114` に false を返すところまで検査。`useAgentProseStaging.test.ts:389` は連鎖前の保存、合成の `prepareSplitInlineAi.test.ts:373` は clean の単面提案の先消しを明示。先消しのまま非同期化せず、待ちが必要なら先に保存、対象が同じで成功可能な同期区間に入ってから引き渡す。従来の同期仕様と両立できなければ期待を緩めず確認。
+- U5（E30/31）：提案破棄・plain 提案反映も既存 `applying` と表示用 `applyingSession` を決定前に取得。破棄応答保留中の連打・Esc・反映・延期で発行計 1。成否とも元 session・提案 ID・面/投影・scope の照合後だけ現差分を処理。別 session 成立後の遅着（既処理エラー含む）では閉鎖・適用・連鎖 0。反映・破棄・延期とも入口の抑止と `finally` 解除は当該 session のみ（ST:531,558–559,589,607,640–646）、新決定を塞がず解かない。ID なしの中止/却下と `useAgentProseStaging.test.ts:318–412` の連鎖を維持。
 
 【読】共通の判定：`作者入力→保存受付→保存結果と世代確定→start→最初の挿入→採否→離脱→strict→破壊操作` を latch で分離。DB の版・本文・ProseMirror JSON/出典、送信回数、通常/退役仕事、live dirty、R（base 有無と export の両方）、二択・採用後 Undo を照合。**静止の成否だけで緑にしない。必要な予約を消して回数を合わせない**。書込発行数と確定版の増分を各区間で別々に比較し、相殺しない。所有中の未採用本文の書込みは 0。
 - **(1) 前倒し・直接保存**（U2/3/3.2、U4–7 の所有前）：所有開始までの対応仕事だけ **AI なし M の同順序以下**（今回の開始要求だけを除き、直前の Undo 等は共通）。前倒し 1 回を通常 AS 1 回に置換し、本文捕捉・直保存受付・追加入力・成否の順を揃える。開始なし（比較を開くだけ・失効含む）はその仕事の決着まで。追加入力で開始をやめても最新稿まで保存。成功でその R・仕事 0、真の失敗は元の仕事と出口を維持。
 - **(2) 採用・非空却下・retry 後**（U4–7、U5 の専用・連鎖も同じ方式同士）：同じ確定稿 C から **M の同じ AI 操作**で予約・書込み・版増分を一致させる。【確】DIF:30,574–600 の `META_SKIP` は Trash Bin 用で `editorEventPolicy.ts:34–42` の除外ではない。reset 後の実削除は `useEditorPaneTipTap.ts:269–335`、L:598–649 で通常の P へ。【読】同じ DB 場面、成功・他操作なしで旧期限と採否後の debounce を過ぎるまで測り、作者入力→前倒し (1) 1 回→生成→通常の非空却下 (2) 1 回（実採用も 1 回）、空却下なら (2) 追加 0。
 - **retry の境界**（E32）：DIF:628–665 の却下から次の A までは (2)。50 ms 後の次の A に引き継ぐ P/I は、予約成立を (2) で確認し、実保存は次の (1) にだけ帰属（対照は M で次の生成だけ発火させず通常保存）。既に決着または次の A なしなら (2) のみ。再生成開始後の採否はまた (2)。M の次の cancel による消失を正解にしない。
-- 【読】同一条件の成功は再利用。本番目安は U5 の上限 130 行、他は各 120 行以内。**各 150 行到達、合計 1000 行超、単位・状態・印・待ちの追加や列変更が必要と分かったら足さずに停止**。新しい破棄・許可・文言等も同様。H2 以外の特性化を変えず、途中単位の単独出荷なし。実装前に統合が基点・候補/検証台帳を固定、実装と独立受入れを分離し P2 以上を解消。今回の計画は承認/実行記録ではない。
+- 【読】同一条件の成功は再利用。本番目安は U5 の上限 130 行、他は各 120 行以内。**各 150 行到達、合計 1000 行超、単位・状態・印・待ち・通知機構の追加や列変更が必要と分かったら足さずに停止**。新しい破棄・許可・文言等も同様。H2 以外の特性化を変えず、途中単位の単独出荷なし。実装前に統合が基点・候補/検証台帳を固定、実装と独立受入れを分離し P2 以上を解消。今回の計画は承認/実行記録ではない。
 ## ⑤ 既存の P0・P1 との関係
-【確】550 `verdict.prev.json`（`056781fd9`）と 557 `verdict.json`（T）の **preexisting** を M で引き直した。P は点検の区分。右列は【読】。**H2 と同時に既存の破棄・送信・生成範囲の仕様を変更しない。既存でも H2 の安全条件を破るなら当該 U の前で独立に直す。**
+【確】550 `verdict.prev.json`（`056781fd9`）と 557 `verdict.json`（T）の **preexisting** を M で引き直した。U0 の観測も併記。P は点検の区分。右列は【読】。**既存の破棄対象・送信先・生成範囲の仕様は変更しない。既存でも H2 の安全条件を破るなら当該 U の前で独立に直す。**
 
 |既存問題|根拠・観測の限界|推奨との関係／別件での赤|
 |---|---|---|
+|P0 AI 所有開始で予約取消|【確】`useEditorPaneInlineAi.ts:109–123`／L:825–832。採否後の再予約を見込むが、【確 U0】喪失した実入口 12 件すべてで予約・timer が消え、以後本文書込 0。S3 でも復活せず|**H2 の根本原因、修正対象**。U4 で通常入口を守り、U5 で提供文も守って中央の cancel を外す。L は U6。|
 |P0 書出し中の追加入力を全破棄|【確】`exportRecoveryDrafts.ts:19–38` は先に直列化、`electron/main/shellCommands.ts:676–681` で選択/書込待ち、`switchBlockedNotice.ts:32–43` → `closeUnload.ts:8–12` は成功後に世代照合なし。取消/失敗とは別。【未】実待ち中の入力|A＋はこの出口に新しく誘導しない。旧失敗の解消は保証しない。独立して JSON 作成後に別欄も変更し、未収録稿が一つでもあれば破棄も再実行もしない試験。D/E を選ぶなら先行必須。|
 |P0 R だけなら Main に未保存なし|【確】AS:144–155,378–385,697–708 → `unsavedEditsBootstrap.ts:21–24` → `electron/main/unsavedEditsGuard.ts:75–97`。他の仕事もなければ fatal exit の確認対象にならない。通常の Q6 と別。【未】実異常終了|A＋は H2 分の報告空白を作らない。既存 R や他の無予約には効かない。独立して最後の仕事→R 単独→解消の boolean 通知を試す。本文や ID の追加送信は不要。|
 |P0 plain 却下が作者の文を削り得る|【確】`inlineAiStore.ts:106–115,126–129`、DIF:755–778 は plain で `appendChunk` なし。`inlineAiDrift.ts:6–16` は空なら通し DIF:574–600 が旧範囲を削除。rollback:130–162 も位置だけで削り得る。【確 T】F:1508–1517,1592–1642 は交換まで、実却下は【未】|U1 で変更経路を閉じても削除の正しさは証明されない。位置が動いたまま実却下、rollback、retry を試す。作者と生成文の同じ末尾、異なる mark も含める。別の範囲修正では生成前 doc と挿入の来歴で確認、文字一致だけで削らない。**U5 前**に通常操作で残れば先に解決。|
-|P1 投影変更で混在 R が復元候補|【確】`EditorPane.tsx:726–742` の layout → DIF:130–162 は削除不能でも reset → S:928–942 の passive が base を付け得る。【確 T】F:1490–1507 `広幅で差分のまま別項目…` は B へ移った時点で base あり|**同じ発生源**。所有中 dirty がなければ R 自体不要。U4/5 で A→B→A の表示・DB まで試し、新規の混在 R が出たら不合格。旧稿への base 付け直し、一般の layout 順変更はしない。|
+|P1 投影変更で混在 R が復元候補|【確】`EditorPane.tsx:726–742` の layout → DIF:130–162 は削除不能でも reset → S:928–942 の passive が base を付け得る。【確 T】F:1490–1507 は B 移行時に base あり。【確 U0】S2（O試:571–585,635–669、S:937）で B 表示中に A の X＋Y が A の復元候補（base 版 0）。B の本文になった意味ではない|**既存 P1・記録のみ**。base や layout 順は直さない。発生源の対策で新しい混在 R が出ないことは U4/5 で A→B→A の表示・DB まで検査。|
+|P1 表示切替直後の設定保存拒否|【確 U0】S7 単面⇄Linear の中止・却下後（O試:798–873）。幅 `editor.sceneMetaPanelWidth` の保存（300 ms 遅延）を `project-load` lease 下で流すと `get_global_settings` 拒否で静止失敗。控を検査しての拒否ではない。500 ms 待つ別試行は成功・喪失|**既存 P1・記録のみ**。`EditorPane.tsx:1214–1223`／`LinearEditorView.tsx:439–448`→`settingsStore.ts:172–190,303–323`→`lib/globalSettings/repository.ts:22–31,43–51`、`quiescenceLease.ts:300`、`ipcQueue.ts:200–209`。実切替一般に広げない（⑦）。|
 |P1 全文選択 replace の範囲不足|【確】DIF:224–233,353–354,389–394 は mapping の結果でなく文字数で進む。【確 T】F:1603–1615 は「乙。」のうち「乙」のみ。DIF:518–538,582–589 の drift へ進む読み。実際の採否結果は【未】|事前保存により消失前の版は残せても、却下後の mark 付与→混在の再保存を正当化しない。単/複数 chunk、複数段落、末尾、空の replace（DIF:428–439,508–525、`stagedProsePreview.ts:84–92` は範囲が空でも元範囲の削除に進み得る）、採否・Undo・retry・再読込を検査。**U4 前**に実操作で不成立なら、実挿入位置と逆操作を別単位で先に直す。|
 
-- 【読】特に **次の AI で前回の未採用文を前倒し保存しないこと**。U0 で「交換/全文置換→却下・中止・rollback→再試行または別の AI」を、意図して予約の発火より早く実行する。前回の混在が通常予約に残るなら A はその予約の中身を区別できない。保存を早める前に上記の別修正が必要。新しい永続フラグでごまかさない。
+- 【読】特に **次の AI で前回の未採用文を前倒し保存しないこと**。【未】U0 未観察の「交換/全文置換→却下・中止・rollback→再試行または別の AI」は U4/5 前に予約発火より早く試す。前回の混在が通常予約に残るなら A はその予約の中身を区別できない。保存を早める前に上記の別修正が必要。新しい永続フラグでごまかさない。
 - 【確 T】557 の introduced/unmet は、group の旧稿削除、別稿の JSON 漏れ、launcher の袋小路、復元画面の案内なし。後三者には M にも前提があるが、T の拒否/掃除そのものは M にない。**【読】** U7 では (i) AI 操作から発生しないこと、(ii) 旧 R を独立に用意した同じ面での別入力→AI 要求→保存せず閉じる/新規保存/書出しで、前倒し・新しい消去・新しい拒否を発生させないことを別に比較。M 自体の異世代重複排除や通常成功時消去は未解決。**旧 R を救済する計画とはしない**。H3/Z′・H6 も別件。
 ### 範囲外の既存の問題
 【確】点検が見つけた P0：場面の生成後に関連 Codex を hidden にして保存しても、retry で以前の要約を再送し得る（`inlineAiContext.ts:108–123`、DIF:363,628–665、`inlineAiPhaseBody.ts:47–50`）。H2 には取り込まず、統合が別単位にするか利用者に伺う。
 ## ⑥ Codex 項目の画面からインライン AI に届くか
-**【確】コード上は届く。** 「DB-native」は「場面のみ」ではない。画面からの線と、試験で短絡した線を分ける。
+**【確 U0】実画面から届いた。** O試:440–488,635–712,714–778 の S1–3・S5・S6 で広い中央から選択バブル・slash・既定キー・パレット・A/B 候補選択を実行。S7（:798–873）は場面単面のバブル・Linear の slash。**【確】** DB-native は場面限定ではない。
 
 |段|確認した接続と条件|
 |---|---|
@@ -276,17 +278,17 @@
 |生成・書込み|【確】`EditorPane.tsx:1380–1403,1575–1606` → `buildInlineAiContextForPane.ts:14–32`（tree node なしでも可）、鮮度確認 → `useEditorPaneInlineAi.ts:44–50` → `useInlineAiDiff.ts:244–275,296–345,363–394`。方針・ライセンス・投影・他 AI 等の検査後、**送信の前**に startGeneration。`inlineAiApi.ts:56–61,113–123`、`inlineAiPhaseBody.ts:50–95`、`inlineAiStreaming.ts:157–185,318–355`（上書き後は継承元を見ない。②3）→ `electron/shared/ipcContract.ts:13871–13887` → `electron/native/grimodex-node/src/lib.rs:17881`。応答 chunk で `useInlineAiDiff.ts:224–233,390–394` が TipTap 本文に挿入。DB は別経路（`useEditorPaneSave.ts:192,299–320` → `document/saveEditorDocument.ts:255,314–373`、Phase/本体の元版付き更新）。|
 |他画面・到達性|【確】`tree/SceneEditor.tsx:378,419–427,474–477,541–544` の通常・別文書の左右表示も同じ pane。重複側は空枠（①c2）。file は中央・Linear とも diff hook の editor が null（`EditorPane.tsx:816–817,1292–1298`、L:854）。中央の比較準備自体は :1609–1619 で別判定。|
 
-**【確 T】試験との差**：F:1166–1247,1375–1405 は実中央でも hook の `generate`/`showProvidedText`/`reject` を直接呼ぶ。**【確】画面で生成中の却下は一度では idle にしない**。`InlineAIToolbar.tsx:109–130,175–183` → `useAgentProseStaging.ts:588–600` → `useInlineAiDiff.ts:611–626` → `inlineAiStore.ts:144–149` でまず中止→diffShown、次の却下で reject。error からの却下は直接。**【読】** 初回未受信のまま中止→却下なら同型。**【未】** 実際のキー/クリック、応答競合、可視性設定別の到達と頻度は U0。**【確 V】** `CodexManagementPanel.tsx:1139–1170` → `EditorPane.tsx:297,364–367,1285,1375–1376,1822,1927–1983,2849,2860–2933,3068–3072` も entry 除外ではない。
+**【確 T】試験との差**：F:1166–1247,1375–1405 は実中央でも hook の `generate`/`showProvidedText`/`reject` を直接呼ぶ。**【確】画面で生成中の却下は一度では idle にしない**。`InlineAIToolbar.tsx:109–130,175–183` → `useAgentProseStaging.ts:588–600` → `useInlineAiDiff.ts:611–626` → `inlineAiStore.ts:144–149` でまず中止→diffShown、次の却下で reject。error からの却下は直接。【確 U0】S3 は「破棄」1 回目で中止・2 回目で idle、直呼び対照も①b。S8（O試:875–915）で hidden は送信 0・予約維持、別窓ロック・期限切れは編集不可、選択・キーで起動せず。【読】他の応答前却下も同型の可能性。【未】応答競合、全設定・頻度。**【確 V】** `CodexManagementPanel.tsx:1139–1170` → `EditorPane.tsx:297,364–367,1285,1375–1376,1822,1927–1983,2849,2860–2933,3068–3072` も entry 除外ではない。
 ## ⑦ リスクと版との順序
-**【読】U0 を次版判断の前に、製品修正は原則として版の後の最優先にする提案。** ただし U0 で標準設定の通常操作だけで作者文を失う経路が確認できたら、**版を待たせてでも修正を先にする**。これは公開の許可ではない。再現に失敗しても「発生しない」とはしない。残すリスクを利用者が認めない場合も修正を先にする。
-
+**【確 U0】標準設定の通常操作と下記の切替境界で作者文の喪失を確認済み。【読】条件が成立したため、版より修正を優先する提案。** 順序は利用者が決める。公開・実装の許可ではない。Linux の Chromium、sql.js メモリ内 DB・試験用 bridge・模擬ストリーム、既定 2000 ms、実時間。3 回の件数は発生率ではない。**【未】実機（Electron・実 DB・実 AI）、頻度、復旧書出しの画面案内・実ファイル、V 実行（読みの対照のみ）**。macOS は `shortcut()` が Control 固定（O試:714–715）で S5-key／S5-beat／S6／S8 のキー経路が通らない（hidden はキーなし）。
+- 【確 U0】t3 は作品切替ボタンではなく `projectStore.ts:224–235,348–392` と同順の**境界呼出**（O試:600–633、実関数で lease→AI 離脱ガード→strict→成功時のみ clear）。【確】作品側では lease 前に設定等を流し得る（`genesisQuiescence.ts:28–53`、`quiescenceCoordinator.ts:251–275,315–333`）。U0 はこの前段と切替要求の直列化を通していない。【未】実切替 UI から次作品の読込完了まで。
 - 【確】`design.md` §10.1–3 の当初判断は「文が消える・保存できない」に該当し版の前、40–80 行。根拠の一つ「拒否すれば書出しで守れる」は⑤と T の点検で崩れた。`h2-opinions-20261212.md` の両意見の **A＝見送り** と②の **A＝事前保存** は別。【読】M で新設された喪失ではない一方、V にもあることは安全性の根拠ではない。重大度は高い。反復頻度・対象者数は【未】。事前保存も新たな書込み時点を作るため、短期の部分投入より、⑧の限界を明示した上で全体を独立に受け入れる方がよい。
-- 【読】① E36 の解決費を含めない暫定値。11 単位＝観察 1＋本番 9（U1a/b・U3.1・U3.2 を別々に計上）＋結合 1、**本番加除計 760–1000 行、pi 19–30 回**（別 job 585 を一度だけ含む。再点検・⑤の別修正・利用者判断待ちを除く）。U0 を理由に入口を推測で省かない。U1–U6 のいずれかが成立しなければ止め、別設計 F または原因別の先行修正を再見積り。D/E へ自動で戻らない。
+- 【読】① E36 の解決費を含めない暫定値。11 単位＝観察 1＋本番 9（U1a/b・U3.1・U3.2 を別々に計上）＋結合 1、**本番加除計 760–1000 行、pi 19–30 回**（U0 の 585/589 を 1 単位として含む。再点検・⑤の別修正・利用者判断待ちを除く）。U0 を理由に入口を推測で省かない。U1–U6 のいずれかが成立しなければ止め、別設計 F または原因別の先行修正を再見積り。D/E へ自動で戻らない。
 
 |危険|【読】採否の境界|
 |---|---|
 |早い保存で古い本文・別稿・未採用文を確定する|ports でも `saveDocument` 前に R・無予約 dirty・失敗・帯を確認。`useAgentProseStaging.ts:333–338` の手動レビューは②1 の提案 G で維持。帯を解かず反映・破棄可能。⑤の再生成対照も必須。|
-|ビートの入力を後から拒む|②4 の未配置欄と③の Grid の先着順を守る。提案は pending を外す前に検査し、下書きと保存列の解消時に同じ pending・対象だけ再確認。見送った生成は自動再開しない。|
+|ビートの入力を後から拒む|②4 の未配置欄と③の Grid の先着順を守る。提案は先消し前に検査し、欄・下書き・保存列・lease の解消後に③E28 で同一 pending・受取面・scope を再確認。見送った生成は自動再開しない。|
 |履歴外の残る制限|非 staged では、入口を経ない直接 dispatch による出所不明の履歴外挿入・削除や、履歴外や `inlineAiInsert` の印だけを付ける新規拡張は防げない。製品の作者操作で通れば U1 で停止。|
 |前倒しで継承元の検査が抜ける|②3 の全進行要求（先行の比較・ビート生成・役割推論・別案も）で監査後と IPC 待ち後の実送信直前にも元の Phase を再確認。hidden/不明なら以後送信 0。通常保存後の別要求の許可・監査終端を維持。新しい権限・送信先・本文ログ・プロセスなし。|
 |表示だけ clean、実は未確定／巻戻し失敗|発行した保存の世代が確定したことと `hasPendingCoordinatedDocumentMutation` が偽であることを別に見る。プレビューの前後で本文・mark が戻らない限り次の保存を早めない。この判定自体ができなければ U4/5 前で停止。|
@@ -294,7 +296,7 @@
 ### 利用者に先に確認すること（すべて提案、未承認）
 計画点検後、統合がまとめて確認する（問 222）。⑤の別修正・問 135/167・受取先・既存試験の期待・旧 R 回収・保存範囲や寿命・復元 JSON・不可逆操作・権限や送信先・契約/schema/IPC・閾値緩和・信頼境界の弱化・静止条件の変更は含めない。必要が生じた時だけ止めて別途確認する。
 
-1. **版**：上記の順序、未修正で出す場合の消失リスクと⑧の制約を受け入れるか。U0 の結果を添えて統合が再確認する。
+1. **版**：上記の順序、未修正で出す場合の消失リスクと⑧の制約を受け入れるか。統合が U0 の結果と限界を添えて伺う。
 2. **保存と待ち方**：通常保存の対象の作者稿だけを AI 操作時に前倒ししてよいか。比較・提案の表示前にも版が進み、その後の実採否で通常保存も起こり得る。②1 の重複だけは書かない。待ち中の編集は許し、変化・上限（案 10 秒）で元要求を取りやめる。
 3. **送信中止**：継承時に始めた要求は、誰の保存で上書きされても継承元が禁止・不明なら、retry・比較の残り枠・ビート生成・役割推論・別案を含め以後の送信を止めてよいか。通常保存後の別要求には広げない。
 4. **再提示優先**：Undo 後の前倒しでは上記期限まで他の開始を見送り、取消成功なら元の AI を自動再開せず再操作に委ねてよいか。期限後は M と同じで、別の AI が進行中なら次の再読込まで差分が出ないことがある。
@@ -306,8 +308,7 @@
    - 同じ本文の並べ替え・未配置ビートを止めた時：「AI 編集が終わってから、もう一度操作してください。」／“Try again after AI editing ends.”
    - 再提示優先で別の開始を止めた時：「前の提案を確認中です。少し待ってから、もう一度お試しください。」／“Checking the previous suggestion. Please wait a moment and try again.”
 
-【確】`ja.json:4393–4398`、`en.json:4401–4406` の「AI の差分を表示している間は、左右どちらでも未配置ビートを編集できません」／“Unplaced beats can’t be changed in either pane while an AI diff is shown.” は左右を前提とし Grid 先・生成中も説明しない。`ja.json:4386`、`en.json:4394` の「左右の画面の保存が終わらなかったため、AIの差分を開始できませんでした」／“The AI diff could not start because both panes could not be saved.” も単面には不適。
-【確】`ja.json:4908,4912`、`en.json:4920,4924` の「自動保存に失敗しました: {{reason}}」／“Auto-save failed: {{reason}}” は実失敗の通知に足りるが、延期は失敗でない。「未保存または競合中の変更があるため、ワークスペースを切り替えませんでした」／“The workspace was not switched because some changes are unsaved or still in conflict” は切替専用。
+【確】`ja.json:4393–4398`、`en.json:4401–4406` の「AI の差分を表示している間は、左右どちらでも未配置ビートを編集できません」／“Unplaced beats can’t be changed in either pane while an AI diff is shown.” は左右を前提とし Grid 先・生成中も説明しない。`ja.json:4386`、`en.json:4394` の「左右の画面の保存が終わらなかったため、AIの差分を開始できませんでした」／“The AI diff could not start because both panes could not be saved.” も単面には不適。【確】`ja.json:4908,4912`、`en.json:4920,4924` の「自動保存に失敗しました: {{reason}}」／“Auto-save failed: {{reason}}” は実失敗の通知に足りるが、延期は失敗でない。「未保存または競合中の変更があるため、ワークスペースを切り替えませんでした」／“The workspace was not switched because some changes are unsaved or still in conflict” は切替専用。
 【読】変更（未配置欄の反映未完了を含む）・競合する生成・変換は既存の文で足りる（`ja.json:4383–4385`、`en.json:4391–4393`）。「本文や選択範囲、編集状態が変わったため、AIの差分を開始できませんでした」／“The text, selection, or editor state changed. The AI diff could not start.”、「別のAI差分が進行中のため、開始できませんでした」／“Another AI diff is already in progress.”、「文字変換が続いているため、AIの差分を開始できませんでした」／“The AI diff could not start while text composition was still in progress.”
 【読】E36 の先着を知らせる文自体は既存の `ja.json:4394`、`en.json:4402` で足りる。比較再実行は G で止めず、出所不明は `ja.json:4381`、`en.json:4389` の「Phase の AI 露出設定を確認できないため、本文を送れません。」／“The Phase body can't be sent because its AI exposure setting couldn't be verified.” 等、②3 の既存理由で足りる。
 ## ⑧ 直さない場合に画面について言える事実
@@ -315,23 +316,22 @@
 
 |問い|どこまで言えるか|
 |---|---|
-|どこで、いつか|【確】⑥の編集可能な Codex 管理画面の広い中央。本体/Phase の本文が対象。詳細欄・一覧・AI チャット一般ではない。通常の自動保存の遅延は設定可、既定 2000 ms（`useEditorSettings.ts:49`, `EditorCategory.tsx:174`）。【読】未保存のままインライン AI の生成/差分表示に進み、予約が取り消された後の問題。毎回発生、2 秒待てば必ず安全、とは言えない。|
+|どこで、いつか|【確】⑥の編集可能な Codex 管理画面の広い中央。本体/Phase の本文が対象。詳細欄・一覧・AI チャット一般ではない。通常の自動保存の遅延は設定可、既定 2000 ms（`useEditorSettings.ts:49`, `EditorCategory.tsx:174`）。【確 U0】未保存で生成/差分表示→予約取消。DB 場面でも①b を確認。【読】毎回発生、2 秒待てば必ず安全、とは言えない。|
 |離脱のきっかけは何か|【確】広い表示でパネル自体の表示域が 1200px 未満になると中央が外れる。ウィンドウ幅の閾値ではない。別項目選択も旧本文を外す。帯は必須でない。通常の editor 枠閉鎖にはガードがある（①）。【確 T0】F:1055–1111 は差分を入れて帯→幅縮小→再表示。【確 T】F:1490,1592 は帯なしの項目変更・幅縮小も含む。親ごとの破棄は通常の閉じる操作の証拠ではない。|
-|採用または却下すれば十分か|【確】生成中の却下はまず中止。差分表示後の却下とは別。最初の応答前に中止→却下しても、本文が変化しないため新予約を作る保証がない（①b、⑥）。【読】見た目から差分が消えても、そのまま離脱してよいとは言えない。部分結果・error・retry・採用後は実際の保存を別に確認する。|
-|広げ直すと戻せるか|【確】M では所有中と判定した R は base なしで二択に出ない。idle 後等で有効な base が残れば二択に出る場合もある。**「保存済みの本文を開く」は旧稿を保存する操作ではない**。投影交換時に混在したまま候補になる例もある（⑤）。V はこの二択なし。|
-|書き出しで必ず守れるか|【確】M で復旧書出しは終了失敗画面と切替拒否後の通知から（④R3）。別の原因で止まらなければ、R だけでは静止成功で案内なし。失敗時にも常設の取り出し口ではない（⑤）。【読】二択にも出ない稿は、離脱時点で利用者が取り出せるとは約束できない。|
-|何で最後の写しが消えるか|【確】M では作品/作業場の切替・バックアップ復元で R を全消去する点がある（④Q1–3）。復元は成功前にも消す。終了するとメモリは残らない。AI 中に直接これらの操作が常にできるわけではなく、先に幅変更等で外れた後ならガード対象がなくなる。V の作品/作業場は①、復元は【未】。|
+|採用または却下すれば十分か|【確】生成中の却下はまず中止。差分表示後の却下とは別。【確 U0】初回応答前の中止→却下では新予約なし（S3・S7、①b、⑥）。【読】見た目から差分が消えても、そのまま離脱してよいとは言えない。部分結果・error・retry・採用後は実際の保存を別に確認する。|
+|広げ直すと戻せるか|【確】M では所有中と判定した R は base なしで二択に出ない。idle 後等で有効な base が残れば二択に出る場合もある。**「保存済みの本文を開く」は旧稿を保存する操作ではない**。V はこの二択なし。【確 U0】S1 は幅往復で二択なし。S2 は混在候補（⑤）。S3 は A に戻ると二択、t3 でボタンが残っても候補なし。|
+|書き出しで必ず守れるか|【確】M で復旧書出しは終了失敗画面と切替拒否後の通知から（④R3）。R だけでは静止を拒まない。成功は拒否通知の経路に入らず、失敗時にも常設の取り出し口ではない（⑤）。【未】案内の実表示。【読】二択にも出ない稿は、離脱時点で利用者が取り出せるとは約束できない。|
+|何で最後の写しが消えるか|【確】M では作品/作業場の切替・バックアップ復元で R を全消去する点がある（④Q1–3）。復元は成功前にも消す。終了するとメモリは残らない。AI 中に直接これらの操作が常にできるわけではなく、先に幅変更等で外れた後ならガード対象がなくなる。【確 U0】喪失時は t2 でなく静止成功後の clear で控・書からも消滅（⑦の境界）。V の作品/作業場は①、復元は【未】。|
 |Ctrl+S / ⌘S は有効か|【確】既定 `Mod+S`、面内 focus が必要（`keybindings.ts:176`, `useEditorKeyboard.ts:52–60`）。`EditorPane.tsx:1064–1096` は所有 AI 中は拒否、idle 後も `flush({editorStaysOpen:true})` のみ。P なら前倒し可能、I は待ち、帯等なら失敗し得る。**予約・実行中・失敗が全てない (b) では AS:753–785 は保存を発行しない**。entry は直後に return、場面の手動 revision は本文保存とは別。外部の `saveScene` とも別。【確 V】同 `useEditorKeyboard.ts:58–60`、`EditorPane.tsx:1601–1624` と AS:425 も空なら同じ。|
 |何を確認できるか|【確】`EditorPane.tsx:1814–1824` → `EditorPaneStatusBar.tsx:152–162` は entry でも保存中→未保存→保存済みの優先順（`ja.json:4175–4177`）。予約表示ではない。`useEditorPaneTipTap.ts:104–106,325–335` で dirty、S:397–423 で世代確定時に解除、AI の cancel だけでは解除しない。【確 V】`EditorPane.tsx:3057–3058`、同 status bar:152–161 も表示。【読】(b) では未保存表示が続き得る。再表示後の「保存済み」は今の面の状態で、消えた旧稿の証明ではない。|
 ### 避け方の限界
-- 【読】この原因を確実に避けるには、未保存分がある間はその本文でインライン AI を開始しない。**AI を呼ぶ前**に、打ち終えた同じ本文が表示されたまま、競合や失敗がなく、未保存から「保存済み」になったことを確かめる。確認できなければ使わない。本文を変えない選択/キー操作を選ぶ。`/` は入力と削除自体で新たな変更を作り得る。既に不安な状態なら幅・項目を変える前に見えている作者文を別途手元に控える。これは mark や履歴の復旧ではない。
+- 【確 U0】S4-saved（O試:635–669）は 2200 ms 待ち AI 前に版 1、X は DB に残り Y なし。S4-clean は未入力。【読】この原因を避けるには、未保存分がある間はその本文でインライン AI を開始しない。**AI を呼ぶ前**に、打ち終えた同じ本文が表示されたまま、競合や失敗がなく、未保存から「保存済み」になったことを確かめる。確認できなければ使わない。本文を変えない選択/キー操作を選ぶ。`/` は入力と削除自体で新たな変更を作り得る。既に不安な状態なら幅・項目を変える前に見えている作者文を別途手元に控える。これは mark や履歴の復旧ではない。
 - 【読】①(b) 後でも、同じ書込可能な面で次の実編集が正常に `schedule` されれば保存が再開し得る。ただし却下後の混在、帯、書込制限、lease もある。**空白を足して戻す・Ctrl+S・採用/却下だけを確実な復旧手段にしない**。AI を使わないことは H2 の回避であって他の消失防止の保証ではない。
-- 【未】M/V の実機 UI からの一連の発生・頻度、Linear/場面/他 entry での同じ画面症状、実際の終了・交換・復元での最終結果。既知の hook 試験と掃除関数の直接呼出を、製品上の一連の操作での再現と書かない。
-
+- 【未】⑦の限界に加え、他 entry、実際の終了・交換・復元の最終結果。hook 直呼びや境界呼出を実機 UI 通しの再現と書かない。
 ## 付録：持ち主の全組合せ／入口ごとの門
 
 **表 1【読】**　行は進行中 X→後着 Y。列は X の決着（③の持ち主に帰属）、セルはその順での Y の処置（無記名は Y が担当、数字付き O は引渡先）。＝は M の規則を維持（根拠は③の X・Y 両行）、＋は H2 の条件・前倒しで変わる分岐。試験 ID は④の U 列の各番号＋行＋列。両表とも保存は④(1) 所有前、(2) 採否・retry 後を別計上。
-同じ対象を優先し、別対象は独立（O3 の優先と O6 の所有枠は全体）。「止」はその操作を見送り、解除後は新操作のみ。発行済みは元の主が決着まで持つ。t は期限では権利だけ、離脱では旧面も失効。O5 は開く時と採用時、実行だけは表 2 の送信条件。O8 の受付停止は lease 中のみ。
+同じ対象を優先し、別対象は独立（O3 の優先と O6 の所有枠は全体）。「止」は見送り、解除後は新操作のみ。例外は受取中の提案（E28 で再照合、旧開始権は使わない）。発行済みは元の主が決着まで持つ。t は期限では権利だけ、離脱では旧面も失効。O5 は開く時と採用時、実行だけは表 2 の送信条件。O8 の受付停止は lease 中のみ。
 
 |X→Y|U|s 成功|f 失敗・不明|c 取消・撤回|t 期限切れ・離脱|
 |---|---|---|---|---|---|
@@ -340,17 +340,17 @@
 |O1→O3|3.2/4/5|＋取消成立なら通知へ|＋優先解放、再送なし|＝未消費なら監視のまま|＋現対象の遅着は通常通知|
 |O1→O4|1a/2/6/7|＋前倒し後の版で読込、確定中は両 G 止|＝本文 F と分離、旧版の拒否は O4|＝下書きを消さない|＝欄が外れれば O8|
 |O1→O5|5|＋確定後だけ開く|＋開かず候補適用も止|＋旧要求止|＋開かず旧候補は失効|
-|O1→O6|2/3/4/6|＋同世代確定なら G|＋F・延期・隔離は止|＋未確定は止|＋開始権だけ失効|
+|O1→O6|2/3/4/5/6|＋同世代確定なら G、提案は AS 決着通知→E28|＋F・延期・隔離は止、回復後 E28|＋未確定は止|＋開始権だけ失効|
 |O1→O7|2/4/6/7|＋確定後 clean・AI なしの通知は reload、dirty/AI なら帯、既存帯は維持|＝帯と F を維持|＝帯は解かない|＝退役失敗も保持|
 |O1→O8|3/7|＋確定分だけ解消、移動時も現 dirty・残予約で判定|＝strict 再試行か拒否|＝明示対象だけ除外|＝退役 I を追う|
 |O1→O9|3.1/4/5|＋上書き前から進行する各要求の出所を照合|＋保存依頼元は送信止、別要求は自身の出所で判定|＋元の許可で再開せず|＋遅着確定でも別要求の出所は残る|
 |O1→O10|1b/2/6|＋捕捉後の変更は次 P/O4、旧開始止|＝入力を F と別に保持|＝新入力は新予約|＝生きた面だけ受付|
 |O2→O1|2/6|＋(1) AI 準備時だけ確定済み通常 P 解消、追加 0|＋P/F 維持、前倒し止|＋照合不能なら P 維持|＝元の退役条件で処理|
 |O2→O2|2/6|＝各受付を順に再捕捉|＝後続は列で独立|＝後続を巻き込まない|＝旧 session 照合|
-|O2→O3|3.2/5|＝直保存でも取消なら通知|＝失敗で redo 解放|＝非該当なら通常保存|＝旧面に表示しない|
+|O2→O3|3.2/5|＝中央の通常直保存で取消成立かつ現 binding なら通知。現面への専用反映成功は監視を設定、L は通知元でない|＝失敗で redo 解放|＝非該当なら通常保存|＝旧面に表示しない|
 |O2→O4|1a/7|＝下書きは別、場面の書込列・版照合は共通|＝下書きは独立|＝欄を捨てない|＝外れた欄だけ O8|
 |O2→O5|5|＋直列中は開く/採用止、後は再判定|＋未確定で止|＋版不明で止|＋旧面へ採用止|
-|O2→O6|2/3/5/6|＋面の列中は止、確定後②1、無人は版照合|＋未確定で止|＋証拠なしで止|＋旧要求止|
+|O2→O6|2/3/5/6|＋面の列中は止。提案は文書排他を先に除き、対象キーの既存 drain（③）成功→列・排他なし→同一 pending・受取面・scope で E28→②1。確定済みなら帯維持、追加書込 0、専用表示 1。無人は別途版照合|＋失敗・周回上限・未確定は止、再送なし|＋証拠なしで止、交替先を消さない|＋旧要求止、旧面・旧 scope の継続無効|
 |O2→O7|2/5|＝版違いなら帯|＝保持失敗は帯継続|＝勝手に帯を解かない|＝旧応答で新面を解かない|
 |O2→O8|7|＝列の決着を確認|＝失敗と dirty を検査|＝列を勝手に中断しない|＝退役の鮮度を照合|
 |O2→O9|3.1|＝通常保存後に始めた別要求は現行判定、＋進行中は固定元も照合|＝元の出所で判定|＝上書き済みとしない|＝別要求へ引き継がない|
@@ -360,7 +360,7 @@
 |O3→O3|3.2/5|＋同一 ID 一度、別 ID は再照合|＋失敗分だけ解放|＋置換済みの優先を解放|＋旧完了で新優先を解かない|
 |O3→O4|1a/5|＋入力先着なら表示止|＝下書き保持|＝下書き独立|＋優先解除、欄に干渉せず|
 |O3→O5|3.2/5|＋元の比較止、採用も優先に譲る|＋旧比較再開なし|＋通常保存なら有効分のみ|＋旧要求止、新操作可|
-|O3→O6|3.2/4/5|＋同じ再提示だけ提案 G|＋優先解除、失敗分止|＋通常保存なら元の G|＋新開始可、遅着は通常受取|
+|O3→O6|3.2/4/5|＋優先中は同じ再提示だけ提案 G。優先解除で残る pending は E28|＋優先解除、失敗分止|＋通常保存なら元の G|＋期限で新開始可、遅着は通常受取、離脱先へ移さない|
 |O3→O7|3.2/5|＋帯維持、表示は提案 G|＝競合保持、再送なし|＝帯に従う|＋優先だけ解放|
 |O3→O8|3.2/7|＋優先解放、実保存は strict|＝失敗保持|＋開始権は戻さず|＋応答待ちと優先を分離|
 |O3→O9|3.1/3.2|＋再提示も現権限照合|＋不許可なら表示止|＋通常移行も再照合|＋遅着に旧許可を使わない|
@@ -370,7 +370,7 @@
 |O4→O3|1a/3.2/5|＋解消後だけ再提示可|＋未取消は表示止|＋実決着後に再照合|＋優先の延長なし|
 |O4→O4|1a|＝Enter/blur 合流、別欄は直列|＝未取消は再試行可|＋旧取消で別欄を解かない|＋旧完了で新世代を解かない|
 |O4→O5|1a/5|＋確定後に開く/採用可|＋未取消なら止|＋実決着まで止|＋再試行中も止|
-|O4→O6|1a/3/5/6|＋未入力か最新確定後なら両 G へ|＋未取消は止、取消済みは解放|＋先行・戻しの成否決着で解放|＋取消済みは決着後解放、他は再試行へ|
+|O4→O6|1a/3/5/6|＋未入力か最新確定後なら両 G へ。最後の印・場面列の両方が解けた時に E28|＋未取消は止、取消済みは解放|＋先行・戻しの成否決着で解放|＋取消済みは決着後解放、他は再試行へ|
 |O4→O7|1a/7|＝版引継ぎ、帯は独立|＝失敗分を帯で捨てない|＝取消書戻しも版照合|＝別面の帯を解かない|
 |O4→O8|1a/7|＝既存 flush へ合流|＋未取消は参加者、取消済みは決着で解放|＋参加解除後も実決着で印終了|＋未取消の失敗だけ参加者保持|
 |O4→O9|1a/3|＝設定は別、保存を許可扱いせず|＝許可と下書きは独立|＝設定に触れない|＝新対象で読み直す|
@@ -385,14 +385,14 @@
 |O5→O8|5/7|＋投影変更で閉鎖、旧採用止|＝監査の終端は別|＝閉鎖は通信終了でない|＝発行済みは監査側|
 |O5→O9|3.1/5|＋他要求が上書きしても開く前の出所で各新規枠を照合|＋不明なら後続送信止|＋次の実送信で再照合|＋別比較へ出所を流用せず|
 |O5→O10|1b/5|＋変更後は旧候補止|＝編集は独立|＝編集の予約を残す|＝旧面への変更なし|
-|O6→O1|2/4/5/6|＋(1) 所有時 C、(2) 実採用 P|＋error 中も C|＋(2) 空却下追加 0、非空削除 P、retry は次 A と区分|＋準備中は元の仕事、所有中 C|
-|O6→O2|2/5/6|＋前倒し後 clean なら直保存は素通り、所有中の本文書込・無人適用 0、専用は別|＝error 中も本文を拒否|＝解除後 dirty 時のみ、連鎖は (2)|＝元の列で決着|
+|O6→O1|2/4/5/6|【確 U0】喪失全場面で予約→所有時取消、以後本文書込 0。＋(1) 所有時 C、(2) 通常の実採用 P、専用は O2|＋error 中も C|＋(2) 空却下追加 0、非空削除 P、retry は次 A と区分|＋準備中は元の仕事、所有中 C|
+|O6→O2|2/5/6|＋前倒し後 clean なら通常直保存は素通り。所有中は通常書込・無人適用 0、専用反映は E31|＝error 中も通常本文を拒否|＝通常直保存は解除後 dirty 時のみ。＋連鎖は E29（延期なし）|＝元の列で決着|
 |O6→O3|3.2/5|＋取消成功で元要求失効|＋失敗で優先解放|＝専用反映前なら監視を作らない|＋遅着に優先を戻さない|
 |O6→O4|1a/6|＋所有中は読込後も入力止|＋error 中も止|＋解放後は新操作|＋旧読込で開かない|
 |O6→O5|3/5|＋別所有なら開く/採用止|＋error 中も止|＋旧開始権は復活なし|＋新要求のみ可|
-|O6→O6|3/4/5/6|＋先着一人、次候補も再判定|＋retry は同じ生成だけ|＋中止は表示、却下後は新要求|＋旧 timer・chunk 無効|
+|O6→O6|3/4/5/6|＋先着一人。idle 復帰で pending は E28、次候補は E29|＋retry は同じ生成だけ|＋中止は表示、通常却下後は新要求。提案の破棄・延期は E30/31|＋旧 timer・chunk・決定の遅着で新差分を閉じない|
 |O6→O7|2/5/6|＋準備中は O1→O7、所有中は clean でも帯と pause|＝error でも帯あり|＝却下で帯を消さない|＋準備失効、仕事は O1|
-|O6→O8|3/7|＋(1) 所有 C、(2) 実採否後 P を検査|＋error は所有、保存 F は別|＋空却下 C のまま|＋旧開始失効、I は O1|
+|O6→O8|3/5/7|＋(1) 所有 C、(2) 通常の実採否後 P、専用保存は O2 を検査|＋error は所有、保存 F は別|＋空却下 C のまま|＋旧開始失効、I は O1|
 |O6→O9|3.1/4/5/6|＋先行 E33/34 も含め上書き前の各出所と現許可を照合|＋不明なら送信止|＋旧送信を再開せず|＋所有終了で別要求の束縛を解かない|
 |O6→O10|1a/1b/5/6|＋準備中の欄入力は可、両 G で再検査、所有後は変更前に止|＋error 中も止|＋中止中は止、解除後可|＋旧面へ遅着適用せず|
 |O7→O1|2/6|＋保持後 P は重複解消不可、解決まで pause|＝帯と P/F 維持|＝明示再読込は対象だけ取消|＝退役の失敗保持|
@@ -400,21 +400,21 @@
 |O7→O3|3.2/5|＋帯だけなら提案 G|＋未保存なら表示止|＋再読込なら旧表示止|＋優先解放、DB 提案保持|
 |O7→O4|1a/7|＝欄の版照合を維持|＝欄の失敗は別管理|＝帯操作で欄を捨てない|＝未取消は参加者へ|
 |O7→O5|5|＋通常の開く/採用止|＋帯中は採用止|＋解決後も旧稿を照合|＋旧候補適用止|
-|O7→O6|2/3/5/6|＋帯だけ提案 G、先着保持 P は止、後着保持は拒否|＋理由不明なら両 G 止|＋再読込で失効|＋新投影で再判定|
+|O7→O6|2/3/5/6|＋帯だけ提案 G、先着保持 P は止、後着保持は拒否。帯・pause 反映後と解除後、保存決着は別に E28|＋理由不明なら両 G 止|＋再読込で失効|＋新投影で再判定|
 |O7→O7|2/7|＝解決した帯だけ外す|＝失敗した帯を残す|＝再読込確定までは保持|＝別面の帯を解かない|
 |O7→O8|7|＝解決後の予約を検査|＝未解決仕事は拒否|＝再読込結果を検査|＝退役 P/F は保持|
 |O7→O9|3.1/5|＝許可変更は独立|＝帯の失敗で許可せず|＝現設定を維持|＝新対象の設定で判定|
 |O7→O10|1b/6|＝編集可なら停止中 P|＝受理分を保持|＝明示再読込は O7|＝旧面には入れない|
 |O8→O1|2/6/7|＋strict は既存分だけ、文書排他で前倒し延期|＝失敗保持|＝解放後通常受付|＝退役で決着|
 |O8→O2|2/7|＝列を静止対象に含む|＝新しい許可を出さない|＝解放後に通常受付|＝旧列の鮮度検査|
-|O8→O3|3.2/7|＋優先なし、取消保存は継続|＋優先復活なし|＋次の受取は再照合|＋旧通知で表示なし|
+|O8→O3|3.2/7|＋優先なし、取消保存は継続。別件の R は O8→O8（Q1 成功→clear）|＋優先復活なし|＋次の受取は再照合|＋旧通知で表示なし|
 |O8→O4|1a/7|＋読込後に受付再検査|＋参加者が未取消分保持|＋旧読込は再開せず|＋取消済みは決着で解放|
 |O8→O5|5/7|＋開始権失効、旧採用止|＋古い要求を再開せず|＋新操作で再判定|＋旧面の候補失効|
-|O8→O6|3/7|＋lease 中は両 G 止|＋拒否でも旧開始なし|＋解放後に新要求|＋旧 session 失効|
+|O8→O6|1b/3/5/7|＋静止準備・lease・文書排他中は両 G 止。解除→編集可で同じ提案のみ E28、欄は O8→O10|＋拒否でも旧開始なし|＋準備取消でも受付復帰を確認、新操作可|＋旧 session 失効、移行・終了先に表示なし|
 |O8→O7|7|＝元の競合判定|＝失敗と帯を保持|＝解除後も帯は別|＝旧面に再読込なし|
-|O8→O8|7|＝各 Q の専有・終了条件|＝拒否、旧仕事維持|＝権限を解放|＝次の scope へ旧稿を流さない|
+|O8→O8|7|＝各 Q の専有・終了条件。【確 U0】Q1 境界の静止成功→clear 直後 t3 で X は DB・控・書・候の 4 か所から消滅（DB は元から未反映）|＝拒否、旧仕事維持|＝権限を解放|＝次の scope へ旧稿を流さない|
 |O8→O9|3.1/7|＝新対象は現設定|＝権限を付け足さない|＝設定を戻さない|＝旧許可を持ち越さない|
-|O8→O10|1a/1b/7|＋lease 中の新受付止|＋解放後は新操作|＋旧操作を再生せず|＋離脱先へ遅着させず|
+|O8→O10|1a/1b/5/7|＋実 Chromium：未配置欄の変換→静止 lease で読取専用（新受付止）→終了を DOM で記録→解除・編集可→O10→O6。欄・置き場・保存済みビートを照合|＋静止拒否後も解除時に同じ判定|＋旧操作を再生せず|＋欄の監視解除、離脱先へ遅着させず|
 |O9→O1|2/3.1|＋依頼元の送信不可なら前倒し止、別要求の出所は個別保持|＋不明も止|＋新要求だけ再判定|＝発行済み保存は継続|
 |O9→O2|2/6|＝通常の書込権を検査|＝送信判定で直保存を代替せず|＝元の許可条件|＝元の列で決着|
 |O9→O3|3.2/5|＋表示不可なら優先解放|＋不明も解放|＋自動再送なし|＋旧権限で表示なし|
@@ -430,7 +430,7 @@
 |O10→O3|1b/3.2|＝次の編集で redo 解放|＝失敗操作で新しい取消なし|＝未変更は監視継続|＝面解除で監視を外す|
 |O10→O4|1a|＋入力受理と同時に抑止|＋未受理分で塞がない|＋取消は O4 の決着へ|＋未取消は参加者へ|
 |O10→O5|1b/5|＋履歴処理・欄の変換/未反映中は開く/採用止、実行は別|＋不明な範囲へ採用止|＋変化なしなら再判定|＋旧候補を捨てる|
-|O10→O6|1a/1b/3/4/5/6|＋未配置欄の変換中・確定後の反映未完了は A 前・両 G で止。E36 先着は①で計画停止|＋不一致・不明なら止、受理分はロックしない|＋解消後の新要求だけ、提案は E28|＋旧開始なし、反映済み P は通常退役|
+|O10→O6|1a/1b/3/4/5/6|＋欄別 `isEditorComposing`・反映未完了は A 前・捕捉前・両 G で止。O8 後も最後が end なら固着を除外、一致・保存確定で同場面の通常生成・比較準備・提案表示可。E36 は①で停止|＋終了証拠なしの変換・再開・不一致・不明は時間で解かず、受理分はロックしない|＋解消後は新操作、提案は欄終了・反映・履歴終了→E28|＋旧開始なし、反映済み P は通常退役|
 |O10→O7|1b/2/6|＝dirty は帯と pause、欄不一致時は版引継ぎの既存条件を維持|＝受理済み分保持|＝clean は既存の再読込|＝旧面への反映なし|
 |O10→O8|1a/1b/7|＝予約・参加者を検査|＝未解決なら拒否|＝明示対象のみ除外|＝元の主で退役|
 |O10→O9|3.1/4/5|＋E33 登録前・役割推論、E34 先着→同一 Phase の前倒し→元 hidden でも dispatch 0|＝編集失敗で許可しない|＝撤回前の許可を流用せず|＝別対象で再判定|
@@ -441,37 +441,37 @@
 
 |入口・M の呼び手|準備|所有直前|送信直前|採用時|結末・接続先|U|
 |---|---|---|---|---|---|---|
-|E01 選択→即時 `BubbleAiMenu.tsx:32–41,84–87`→EP:1563,1357–1403|＋A|＋G|＋出|＋決|rewrite/shorten/expand→E08|0/4|
+|E01 選択→即時 `BubbleAiMenu.tsx:32–41,84–87`→EP:1563,1357–1403|＋A|＋G|＋出|＋決|rewrite/shorten/expand→E08。【確 U0】S1–3 書直|0/4|
 |E02 選択→引数 tone/translate、EP:1368–1373|なし|なし|なし|なし|開くだけ、E06/07/10|0/4/5|
-|E03 slash クリック/Enter `SlashCommandPopup.tsx:74–76,101–103,182`→`SlashCommandExtension.ts:61–74`→EP:1417–1428,1357–1403|＋A|＋G|＋出|＋決|即時は削除後 E08。引数ありは E02 と同じ|0/4|
-|E04 slash 直選択 `sceneBeat` EP:1359–1367、LI:185–198|なし|なし|なし|なし|構造挿入のみ、作者操作 O10|0/1b/6|
-|E05 設定キー `useEditorKeyboard.ts:52–60,80–92`→EP:1098–1108,1828–1834|なし|なし|なし|なし|パレットを開くだけ。既定は⑥|0/4|
-|E06 中央パレット Enter/▶ PA:72–75,135–165→EP:1574–1606|＋A|＋G|＋出|＋決|全通常コマンド→E08|0/4|
-|E07 同じボタン/Enter で `sceneBeat` PA:40–47,113–127→EP:1603|＋A|＋G|＋出|＋決|構造挿入でなく E08|0/4|
+|E03 slash クリック/Enter `SlashCommandPopup.tsx:74–76,101–103,182`→`SlashCommandExtension.ts:61–74`→EP:1417–1428,1357–1403|＋A|＋G|＋出|＋決|即時は削除後 E08。引数ありは E02 と同じ。【確 U0】S5-slash 続き生成|0/4|
+|E04 slash 直選択 `sceneBeat` EP:1359–1367、LI:185–198|なし|なし|なし|なし|構造挿入のみ、作者操作 O10。【確 U0】中央 S5-insert 送信 0・予約維持|0/1b/6|
+|E05 設定キー `useEditorKeyboard.ts:52–60,80–92`→EP:1098–1108,1828–1834|なし|なし|なし|なし|パレットを開くだけ。既定は⑥。【確 U0】S5-key 既定キー→E06|0/4|
+|E06 中央パレット Enter/▶ PA:72–75,135–165→EP:1574–1606|＋A|＋G|＋出|＋決|全通常コマンド→E08。【確 U0】S5-key ▶で続き生成|0/4|
+|E07 同じボタン/Enter で `sceneBeat` PA:40–47,113–127→EP:1603|＋A|＋G|＋出|＋決|構造挿入でなく E08。【確 U0】S5-beat で到達|0/4|
 |E08 中央・L `generate` EP:1401,1603、LI:160、DIF:665→244–345,364|＋A|＋G|＋出|＋決|同じ準備を重ねず :308 で所有→E09|3/4/6|
 |E09 `generateInlineAi`→`sendInlineAiStream` `inlineAiApi.ts:38–58,92–123`、`inlineAiStreamLoader.ts:8–11`|なし|なし|＋出|なし|所有済み。`inlineAiStreaming.ts:85–102,315–355` で実送信、遅い中止も照合|3.1/4/6|
-|E10 パレット A/B（通常・`sceneBeat` 各々）PA:77–80,150–156→EP:1609–1668|＋A 前に出所固定|なし|なし|なし|DB の比較準備・束縛・開くまで。後着保存を跨いでも E11 以降へ同じ出所|0/5|
+|E10 パレット A/B（通常・`sceneBeat` 各々）PA:77–80,150–156→EP:1609–1668|＋A 前に出所固定|なし|なし|なし|DB の比較準備・束縛・開くまで。後着保存を跨いでも E11 以降へ同じ出所。【確 U0】S6 `sceneBeat`→比較 2 送信、予約あり|0/5|
 |E11 初回実行 `EditorPaneOverlays.tsx:124–134`→AB:98–108,150–158|なし|なし|＋出|なし|唯一の実行ボタン、bodyWrite→run→E13|5|
 |E12 同じボタン再実行、設定変更/枠増減 AB:128–158、`AbConfigForm.tsx:45–62`、比較 hook:84–108|なし|なし|＋出|なし|二重 run は runningRef で抑止、失効枠も E13|5|
 |E13 `runAbComparison` 比較 hook:108–187→`abHarness.ts:209–248,312–329`|なし|なし|＋出|なし|逐次。新規各枠は E14、再利用は E15|3.1/5|
 |E14 `createInlineAbDispatcher` AB:63–71→`abDispatchers.ts:103–132`→`streamInlineAiText.ts:75–82`|なし|なし|＋出|なし|各枠の bodyWrite と E09 の送信口。開始権を取らない|3.1/5|
 |E15 再利用枠 比較 hook:114–155、`abHarness.ts:248–305`|なし|なし|なし|なし|監査はあるが dispatch なし。選択は E16|5|
-|E16 各枠の採用 `AbCompareColumn.tsx:111–114`→`AbComparePanel.tsx:48–51`→AB:110–117→比較 hook:265–282→EP:1679–1715|＋A|＋G|なし|＋候補・決|履歴記録とは別に現候補から E26、本文確定は E30|5|
+|E16 各枠の採用 `AbCompareColumn.tsx:111–114`→`AbComparePanel.tsx:48–51`→AB:110–117→比較 hook:265–282→EP:1679–1715|＋A|＋G|なし|＋候補・決|履歴記録とは別に現候補から E26、本文確定は E30。【確 U0】S6 候補選択で差分・予約取消|5|
 |E17 中央 file のキー→PA→EP:816–817,1574–1619,1829–1834|なし|なし|＋出|なし|通常/採用は DIF:249–251,672–675 の null で止。比較だけ開ける条件なら E11–15、file 保存を足さない|0/5|
-|E18 Linear slash 直生成 LI:185–230,117–160|＋A|＋G|＋出|＋決|DB block→E08、構造挿入は E04|0/6|
+|E18 Linear slash 直生成 LI:185–230,117–160|＋A|＋G|＋出|＋決|DB block→E08、構造挿入は E04。【確 U0】S7-linear 系 slash で続き生成|0/6|
 |E19 Linear 引数→選び直し→Enter/▶（`sceneBeat` 含む）L:1478–1498、LI:166–174,222–228|＋A|＋G|＋出|＋決|E08。比較ボタンなし、file は L:854, LI:119,199|0/6|
 |E20 agent `propose_scene_body` `toolExecutors.ts:1092–1137,1333`|なし|なし|なし|なし|insert/append を enqueue するだけ→E25/26|5|
 |E21 MCP 等の live `externalWriteFeed.ts:394–420`、`autoAcceptFeed.ts:42–93`|なし|なし|なし|なし|無人適用は O2、未適用だけ enqueue→E25/26|2/5|
 |E22 起動時の未処理分 `projectRuntimeComposition.ts:88–96`→`autoAcceptFeed.ts:101–132`|なし|なし|なし|なし|現 scope の未適用分だけ→E25/26|5|
 |E23 mount/再選択 ST:190–280、`prose.ts:151–175`|なし|なし|なし|なし|抑止・最新 ID 再読後 enqueue→E25/26|5|
 |E24 Undo→保存→`requestResurface` S:457–462→`proseStagingStore.ts:42–46`→ST:280–296|なし|なし|なし|なし|③の優先と期限。通知自体は表示でなく E23→E25|3.2/4/5|
-|E25 pending→ports あり ST:301–306,332–459、`useEditorPaneInlineAi.ts:73–108`|＋A|＋提案 G|なし|＝専|insert/append/replace、事前保存は一度、E27→E31|1a/5|
-|E26 ports なし ST:309–328、比較 EP:1699–1715|＋A|＋G|なし|＋決|plain、非同期の先消し禁止、E27→E30|5|
+|E25 pending→ports あり ST:301–306,332–459、`useEditorPaneInlineAi.ts:73–108`|＋A|＋提案 G|なし|E31 別判定|insert/append/replace、事前保存は一度、E27→E31|1a/5|
+|E26 ports なし ST:309–328、比較 EP:1699–1715|＋A|＋G|なし|＋決|plain。提案は非同期の先消し禁止、単面も E28（両面表示は不要）。比較は pending なし。E27→E30|5|
 |E27 `showProvidedText` ST:316,418、EP:1699→DIF:672–828|＋A|＋G/提案 G|なし|＋決/専|提供文は無送信。専用捕捉成立時だけ例外、:734 で所有|3/5|
-|E28 再試行イベント ST:347–396,462–476、③O4|＋A|＋G/提案 G|なし|＋決/専|transaction・変換終了・dirty・AS・Beat 終了、U1a で Grid 解消も。欄反映前は pending を残し、既存契機で再照合→E25/26|1a/1b/5|
-|E29 決定後の連鎖 ST:501–522,536–600、`applyStagedProse.ts:233–239,325,346–352,393–401`|＋A|＋G/提案 G|なし|＋決/専|(2) 連鎖保存→再読、次の A (1) と二重計上しない。競合後も E25/26、replace 再利用なし|3.2/5|
-|E30 通常/比較/plain の反映ボタン・Tab、破棄/中止・Esc EP:1838–1842、L:1493–1495、`InlineAIToolbar.tsx:109–130,157–183`|なし|なし|なし|＋決|DIF:480–626、ST:552–600。中止はまだ所有。(2) 実採用・非空却下の P 維持、空却下追加 0。連鎖は E29|4/5/6|
-|E31 専用の反映/再照合・破棄・あとで 同 toolbar:157–199、ST:530–640|なし|なし|なし|＝専|`applyStagedProse.ts:201–305,328–401`。(2) 専用保存。次は E29、あとでは連鎖なし|5|
+|E28 再照合 ST:347–396,462–476、③O2–4/8/10|＋A|＋G/提案 G|なし|E30/31|本文 transaction・変換終了・dirty・AS・Beat 終了に加え、欄 idle/反映・Grid 解消・帯/lease/優先の解除→`retry`。直接保存中は先消し・失敗固定前に `awaitCoordinatedDocumentMutationsForDocuments([key])` の成功後、列・排他なし、同一 pending 参照・受取面・scope だけ再照合→E25/26。成功 1 回で終了、失敗・失効・交替・離脱で当該試行終了、他を消さない|1a/1b/2/3.2/5|
+|E29 決定後の連鎖 ST:501–522,536–600、`applyStagedProse.ts:233–239,325,346–352,393–401`|＋A|＋G/提案 G|なし|E30/31|(2) 現対象だけ連鎖保存（ports は条件付、plain は直）→再読、次の A (1) と二重計上しない。専用競合の再提示は再読込後 E25、replace 再利用なし。延期・旧応答から連鎖なし|3.2/5|
+|E30 通常/比較/plain の反映ボタン・Tab、破棄/中止・Esc EP:1838–1842、L:1493–1495、`InlineAIToolbar.tsx:109–130,157–183`|なし|なし|なし|＋決|DIF:480–626、ST:552–600。中止はまだ所有。(2) 通常の実採用・非空却下 P、空却下追加 0。ID 付き plain だけ反映・破棄の非同期決定も＋E31 と同じ再入・返答照合→E29、延期は E31|4/5/6|
+|E31 専用の反映/再照合・破棄・あとで 同 toolbar:157–199、ST:530–640|なし|なし|なし|＋再入抑止を元 session に限定。＝専用反映/再照合、＝延期、＋破棄|反映だけ (2) 専用保存・不明時再照合 `applyStagedProse.ts:201–305,328–401`。延期は同場面・session 照合、連鎖なし。破棄 ST:588–601 は M にない `applying` 取得と成否両方の返答時照合を U5 で追加。元 session・提案・面・scope 一致時だけ閉じて E29、連打・旧応答は無効|5|
 |E32 両 toolbar の retry（差分/error）同 :199–208、EP:1842、L:1495、LI:264→DIF:628–665|＋A|＋G|＋出|＋決|同じ生成 session のみ (2) 却下→50 ms 後 E08 (1)→再生成後 (2)。提供文で前の生成を拾わない|3.1/4/5/6|
 |E33 Beat 生成/再生成/再試行 `SceneBeatNodeView.tsx:78–85,203–233,473–474,597–598,670–673`→`useBeatGeneration.ts:283–291,395–427`|＋:291 で出所固定、A なし|なし|＋出（役割推論も）|なし|O10。登録前と解除後 :462,487–497→`inferMentionRoles.ts:67–86` も O9。本文 AI の所有なし|1b/3.1|
 |E34 同メニュー別案 `SceneBeatNodeView.tsx:253–266,458–460`→`generateBeatAlternative.ts:41–43,66–85,111–119`|＋:43 で出所固定、A なし|なし|＋出|なし|O9→O6/5：E34 先着→同一 Phase の生成/比較準備の前倒し→継承元 hidden→別案 dispatch 0、断片作成 0|1b/3.1|
