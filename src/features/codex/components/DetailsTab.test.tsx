@@ -262,6 +262,14 @@ describe("DetailsTab Base の概要生成", () => {
     phaseState.phasesByEntry = { "entry-1": [] };
   });
 
+  it("保存済み概要が空文字でも読み取り専用の生成ボタンは無効で送信しない", async () => {
+    render(<CodexDetailContent entry={base} onDelete={vi.fn()} readOnly />);
+    const button = screen.getByTestId(buttonId);
+    expect(button).toBeDisabled();
+    await act(async () => button.click());
+    expect(generate).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])(
     "空段落の保存値では概要生成もヒントも出さない (readOnly=%s)",
     async (readOnly) => {

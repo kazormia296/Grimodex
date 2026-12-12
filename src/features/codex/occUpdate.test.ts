@@ -87,6 +87,18 @@ beforeEach(() => {
 });
 
 describe("updateCodexEntry OCC (base_version)", () => {
+  it("種別と一緒に未変更の概要の生値が渡っても概要差分を作らない", async () => {
+    const summary = summaryDocFromPlain("A");
+    selectQueue.push(
+      [{ ...currentEntry, summary }],
+      [{ ...currentEntry, version: 3, type: "location", summary }],
+    );
+    await updateCodexEntry("p", "e1", { type: "location", summary });
+    expect(invokeMock.mock.calls[0][1].payload.canonicalPayload).toEqual({
+      fields: ["summary", "type"],
+    });
+  });
+
   it.each(["undo", "human"] as const)(
     "概要の %s は保存値でなく平文同士の差分を記録する",
     async (origin) => {

@@ -322,8 +322,10 @@ describe("項目の詳細欄の保存待ち", () => {
           : richText().getText();
       let fail!: () => void;
       writeText.mockImplementationOnce(
-        () =>
+        (_id, _patch, options) =>
           new Promise((resolve) => {
+            // IPC 送出後の失敗。再試行は実際の保存と同じく保存先を読む。
+            options!.draft!.dispatched = true;
             fail = () => resolve({ persisted: false });
           }),
       );
@@ -349,6 +351,8 @@ describe("項目の詳細欄の保存待ち", () => {
       expect(value()).toBe("C");
       expect(persisted[field]).toContain("C");
       expect(persisted.version).toBe(2);
+      expect(isDirty()).toBe(false);
+      expect(screen.queryByTestId(conflictTestId)).toBeNull();
       // 再試行でも別画面の失敗した下書きを消したり書き戻したりしない。
       await act(async () => {
         await expect(flushAllAutoSaves()).rejects.toThrow();
