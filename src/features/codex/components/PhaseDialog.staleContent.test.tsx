@@ -297,6 +297,17 @@ describe("Phase 概要の確定", () => {
     expect(stored()).toEqual(persistedPhase);
   });
 
+  it("r1 他で同じ前後空白を持つ文が確定した場合も trim より前に比較する", async () => {
+    await openDialog({ ...phase, summaryOverride: marked("A") });
+    fireEvent.change(field(), { target: { value: " B " } });
+    const raw = marked(" B ");
+    changeElsewhere({ summaryOverride: raw });
+    await submit();
+    expect(dialogOpen()).toBe(false);
+    expect(phaseWrites).toHaveLength(0);
+    expect(persistedPhase).toMatchObject({ summaryOverride: raw, version: 1 });
+  });
+
   it("r1 確定待ちに元へ戻した入力を閉じず、保存した文を土台に次を確定する", async () => {
     await openDialog({ ...phase, summaryOverride: marked("A") });
     fireEvent.change(field(), { target: { value: "B" } });

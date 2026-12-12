@@ -549,6 +549,43 @@ describe("段階の詳細欄の読み直し", () => {
         },
       );
 
+      it("保持の読取中に継承元が変わっても最新の Base を表示する", async () => {
+        const view = await open(null);
+        change(field(), "B");
+        change(field(), "A");
+        conflict();
+        const { release } = holdNextPhaseRead();
+        await keep();
+        view.rerender(show("C"));
+        await release();
+        await flush();
+        expect(field()).toHaveValue("C");
+        expect(persistedPhase.summaryOverride).toBeNull();
+        expect(updatePhase).not.toHaveBeenCalled();
+        expect(isDirty(phaseKey)).toBe(false);
+      });
+
+      it.each([false, true])(
+        "保持で取り込む出典付きの最新値と同じ入力は送らない（中央=%s）",
+        async (central) => {
+          await open("A", central);
+          change(field(), "B");
+          const outside = {
+            ...persistedPhase,
+            summaryOverride: marked("B"),
+            version: 2,
+          };
+          persistedPhase = outside;
+          conflict();
+          await keep();
+          await flush();
+          expect(persistedPhase).toEqual(outside);
+          expect(field()).toHaveValue("B");
+          expect(updatePhase).not.toHaveBeenCalled();
+          expect(isDirty(phaseKey)).toBe(false);
+        },
+      );
+
       it("版の拒否なら元の表示への戻しを保持で書き戻さない", async () => {
         await open(marked("A"));
         change(field(), "B");
