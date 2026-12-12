@@ -486,6 +486,8 @@ fn shadow_migrate(
         verify_migrated_db(&staged)?;
         // Seal staged before publish so live replace never carries WAL/SHM.
         drop(db);
+        #[cfg(test)]
+        agent_runs_snapshot_tests::before_seal(&staged);
         seal_sqlite_image(&staged)?;
         // Capture CAS token from the sealed staged image *before* live replace so
         // post-replace seal/sync is not required to know what we installed.
@@ -1799,12 +1801,19 @@ mod agent_runs_snapshot_tests {
     type StagedHook = Cell<Option<fn(&Path)>>;
     thread_local! {
         static AFTER_SNAPSHOT: StagedHook = const { Cell::new(None) };
+        static BEFORE_SEAL: StagedHook = const { Cell::new(None) };
         static BEFORE_REPLACE: StagedHook = const { Cell::new(None) };
         static BLOCK_REMOVE: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(super) fn after_snapshot(path: &Path) {
         if let Some(change) = AFTER_SNAPSHOT.take() {
+            change(path);
+        }
+    }
+
+    pub(super) fn before_seal(path: &Path) {
+        if let Some(change) = BEFORE_SEAL.take() {
             change(path);
         }
     }
@@ -1882,6 +1891,47 @@ mod agent_runs_snapshot_tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn agent_runs_migration_guard_fast_path_follows_live_link_not_orphan_link() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+        let dir = temp_workspace();
+        let live = dir.join("grimodex.db");
+        let target = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        let db = seed_snapshot_contents(&target);
+        let before = db.with_conn(run_contents).unwrap();
+        if let Err(error) = symlink(&target, &live) {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(1314) {
+                drop(db);
+                fs::remove_dir_all(dir).unwrap();
+                return;
+            }
+            panic!("create symlink: {error}");
+        }
+        let link = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        let orphan = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        symlink(&target, &link).unwrap();
+        fs::write(&orphan, b"orphan").unwrap();
+        // Keep a writer open: the current runs still depend on the target's WAL.
+        let result = open_or_migrate_workspace_db(&dir).unwrap();
+        let WorkspaceOpenDbOutcome::Ready { opened, .. } = result else {
+            panic!("expected fast path, got {result:?}");
+        };
+        assert_eq!(opened.database.with_conn(run_contents).unwrap(), before);
+        assert!(live.is_symlink() && link.is_symlink() && target.is_file());
+        for suffix in ["-wal", "-shm"] {
+            assert!(sidecar(&target, suffix).is_file());
+        }
+        assert!(!orphan.exists());
+        drop(opened);
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn agent_runs_migration_guard_never_unlinks_live_hard_links() {
         let (dir, live) = previous_workspace();
@@ -1891,9 +1941,44 @@ mod agent_runs_snapshot_tests {
         for path in [&alias, &side] {
             fs::hard_link(&live, path).unwrap();
         }
-        drop(open_or_migrate_workspace_db(&dir));
+        let first = open_or_migrate_workspace_db(&dir).unwrap();
+        assert!(
+            matches!(first, WorkspaceOpenDbOutcome::Migrated { .. }),
+            "{first:?}"
+        );
+        drop(first);
         for path in [&alias, &side] {
             assert_eq!(sha256_file(path).expect("alias must survive"), before);
+        }
+        let second = open_or_migrate_workspace_db(&dir).unwrap();
+        assert!(
+            matches!(second, WorkspaceOpenDbOutcome::Ready { .. }),
+            "{second:?}"
+        );
+        drop(second);
+        for path in [&alias, &side] {
+            assert_eq!(
+                sha256_file(path).expect("alias must survive reopen"),
+                before
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_single_alias_cannot_become_an_orphan() {
+        let (dir, live) = previous_workspace();
+        let before = sha256_file(&live).unwrap();
+        let alias = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        fs::hard_link(&live, &alias).unwrap();
+        for _ in 0..2 {
+            let result = open_or_migrate_workspace_db(&dir).unwrap();
+            assert!(
+                matches!(result, WorkspaceOpenDbOutcome::SafeMode { .. }),
+                "{result:?}"
+            );
+            assert_eq!(sha256_file(&live).unwrap(), before);
+            assert_eq!(sha256_file(&alias).unwrap(), before);
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1933,6 +2018,73 @@ mod agent_runs_snapshot_tests {
                 .unwrap();
         }));
         expect_damaged_stage_refused();
+    }
+
+    fn remove_checkpoint_without_resizing(path: &Path) {
+        let before = fs::metadata(path).unwrap().len();
+        let conn = rusqlite::Connection::open(path).unwrap();
+        assert_eq!(
+            conn.execute(
+                "UPDATE agent_runs SET checkpoint=NULL, checkpoint_step=0, checkpoint_digest=NULL
+                 WHERE run_id='r' AND checkpoint IS NOT NULL",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+        drop(conn);
+        let db = Database::open_existing(path).unwrap();
+        assert_eq!(db.quick_check().unwrap(), None);
+        drop(db);
+        assert_eq!(fs::metadata(path).unwrap().len(), before);
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_same_length_change_after_snapshot() {
+        AFTER_SNAPSHOT.set(Some(remove_checkpoint_without_resizing));
+        expect_damaged_stage_refused();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_sidecars_outside_staged_digest() {
+        AFTER_SNAPSHOT.set(Some(write_sidecars));
+        expect_damaged_stage_refused();
+        BEFORE_REPLACE.set(Some(write_sidecars));
+        expect_damaged_stage_refused();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_missing_before_seal() {
+        BEFORE_SEAL.set(Some(|path| fs::remove_file(path).unwrap()));
+        expect_damaged_stage_refused();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_empty_before_seal() {
+        BEFORE_SEAL.set(Some(|path| fs::write(path, []).unwrap()));
+        expect_damaged_stage_refused();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_same_length_change_before_seal() {
+        BEFORE_SEAL.set(Some(remove_checkpoint_without_resizing));
+        expect_damaged_stage_refused();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_no_creation_during_verification_or_seal() {
+        let dir = temp_workspace();
+        let path = dir.join("missing");
+        assert!(verify_migrated_db(&path).is_err());
+        assert!(!path.exists());
+        assert!(seal_sqlite_image(&path).is_err());
+        assert!(!path.exists());
+        assert!(installed_image_token_from_sealed(&path, SCHEMA_VERSION, None).is_err());
+        assert!(!path.exists());
+        fs::write(&path, []).unwrap();
+        assert!(seal_sqlite_image(&path).is_err());
+        assert!(installed_image_token_from_sealed(&path, SCHEMA_VERSION, None).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
