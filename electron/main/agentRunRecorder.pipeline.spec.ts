@@ -1762,11 +1762,33 @@ describe("AgentRun recorder against the real Native addon", () => {
   });
 
   it.each([
-    { label: "残りの cut を記録", writeCuts: true },
-    { label: "cut を書かずに再中断", writeCuts: false },
+    {
+      label: "残りの cut を記録",
+      writeCuts: true,
+      create: false,
+      receipt: false,
+    },
+    {
+      label: "cut を書かずに再中断",
+      writeCuts: false,
+      create: false,
+      receipt: false,
+    },
+    {
+      label: "Codex 作成・成功受領保存済み",
+      writeCuts: true,
+      create: true,
+      receipt: true,
+    },
+    {
+      label: "Codex 作成・確定後の結果未着",
+      writeCuts: true,
+      create: true,
+      receipt: false,
+    },
   ])(
     "台帳のある回を実 Native で adopt する（$label）",
-    async ({ writeCuts }) => {
+    async ({ writeCuts, create, receipt }) => {
       const { native, recorder, turn, runId, digest } = await openFixture({
         w0: {
           userCreatedAt: "2026-12-03T03:00:00.000Z",
@@ -1786,9 +1808,10 @@ describe("AgentRun recorder against the real Native addon", () => {
         },
       });
       const call = { executionId: "execution", toolCallId: "write" };
-      const toolName = "update_foreshadow";
+      const toolName = create ? "create_codex_entry" : "update_foreshadow";
+      const input = create ? { name: "N", type: "character" } : {};
       const toolUses = [
-        { id: call.toolCallId, name: toolName, input: {} },
+        { id: call.toolCallId, name: toolName, input },
         { id: "read", name: "get_scene", input: { sceneId: "s" } },
         { id: "search", name: "search_events", input: {} },
       ];
@@ -1855,6 +1878,16 @@ describe("AgentRun recorder against the real Native addon", () => {
         capabilityState: "consumed",
         executionState: "committed",
       });
+      if (receipt) {
+        const id = `codex-entry:${agentAuthorityRequestId({ projectId: turn.projectId, toolName, ...call })}`;
+        await expect(
+          recorder.recordCheckpointCut(turn, {
+            ...record(JSON.stringify({ id, ...input }), call.toolCallId),
+            summary: "Created codex entry 'N' (character)",
+            exposure: [],
+          }),
+        ).resolves.toBe("recorded");
+      }
       expect(
         await recorder.interruptSender(turn.senderId, "renderer_lost"),
       ).toEqual([]);
@@ -1930,7 +1963,11 @@ describe("AgentRun recorder against the real Native addon", () => {
         candidate.batch,
       )!;
       expect(adopted).toEqual(candidate.adopted);
-      expect(adopted.conversation[0].results).toEqual([fixedResult]);
+      const savedFixed = receipt
+        ? { ...fixedResult, exposure: [] }
+        : fixedResult;
+      expect(candidate.batch.turns[0].results).toStrictEqual([fixedResult]);
+      expect(adopted.conversation[0].results).toStrictEqual([savedFixed]);
       const resumeTurn = { ...turn, senderId: 8, operationId: "resumed" };
       const claim = {
         runId,
@@ -1950,6 +1987,7 @@ describe("AgentRun recorder against the real Native addon", () => {
         "fingerprint",
         {
           value: markAdoptedCheckpointAwaiting(adopted, before.version + 1),
+          adoptedCreateIds: candidate.adoptedCreateIds,
           step: before.checkpointStep,
         },
         claimAt,
@@ -2009,7 +2047,7 @@ describe("AgentRun recorder against the real Native addon", () => {
         },
       });
       expect(after.checkpoint.conversation[0].results).toEqual([
-        fixedResult,
+        savedFixed,
         {
           toolUseId: "read",
           content: "新しい本文",
@@ -2032,7 +2070,16 @@ describe("AgentRun recorder against the real Native addon", () => {
         reason: "injection_awaiting",
       });
 
-      // 続きの応答も同じ回に記録でき、その後の中断は読み直しで止まる。
+      if (create)
+        await expect(
+          recorder.recordCheckpointCut(resumeTurn, {
+            kind: "injection",
+            items: [],
+            unrecorded: false,
+            generation: before.version + 1,
+          }),
+        ).resolves.toBe("recorded");
+      // 世代の合う注入と元の露出欄の両方がある場合だけ、次の応答から再開できる。
       await expect(
         recorder.recordResponse({
           ...resumeTurn,
@@ -2052,11 +2099,20 @@ describe("AgentRun recorder against the real Native addon", () => {
       expect(
         await recorder.interruptSender(resumeTurn.senderId, "renderer_lost"),
       ).toEqual([]);
-      await expect(readCandidate()).resolves.toEqual({
-        kind: "stop",
-        reason: "injection_awaiting",
-        markHidden: false,
-      });
+      if (receipt) {
+        const next = await readCandidate();
+        if (next.kind !== "candidate") throw new Error(next.reason);
+        expect(next.batch.turns[0].results[0]).toStrictEqual(fixedResult);
+        expect(next.adopted.conversation[0].results[0]).toStrictEqual(
+          savedFixed,
+        );
+      } else {
+        await expect(readCandidate()).resolves.toEqual({
+          kind: "stop",
+          reason: create ? "records_incomplete" : "injection_awaiting",
+          markHidden: false,
+        });
+      }
     },
   );
 
