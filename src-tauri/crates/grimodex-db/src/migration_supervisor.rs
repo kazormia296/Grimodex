@@ -1522,7 +1522,7 @@ fn cleanup_orphaned_staging_files(
     // SQLite may name sidecars after the resolved target. Compare identities, not paths.
     let mut protected = Vec::new();
     for base in [db_path, &fs::canonicalize(db_path)?] {
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
             let path = sidecar(base, suffix);
             let meta = match fs::symlink_metadata(&path) {
                 Err(e) if !suffix.is_empty() && e.kind() == io::ErrorKind::NotFound => continue,
@@ -2024,6 +2024,30 @@ mod agent_runs_snapshot_tests {
         assert_eq!(fs::read(orphan).unwrap(), b"orphan");
         drop(exclusive);
         drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_runs_migration_guard_live_journal_survives_cleanup() {
+        use std::os::unix::fs::symlink;
+        let (dir, live) = previous_workspace();
+        let target = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        let journal = sidecar(&target, "-journal");
+        fs::rename(&live, &target).unwrap();
+        symlink(&target, &live).unwrap();
+        fs::write(&journal, b"hot journal").unwrap();
+        let exclusive = workspace_lease::acquire_exclusive_for_migration(&dir).unwrap();
+        let error = cleanup_orphaned_staging_files(&exclusive, &live).unwrap_err();
+        assert!(error.to_string().contains("MIGRATION_LIVE_NOT_REGULAR"));
+        assert_eq!(fs::read(&journal).unwrap(), b"hot journal");
+
+        // A regular live DB with only its journal linked reaches the identity check.
+        fs::rename(&target, &live).unwrap();
+        symlink(&journal, sidecar(&live, "-journal")).unwrap();
+        cleanup_orphaned_staging_files(&exclusive, &live).unwrap();
+        assert_eq!(fs::read(&journal).unwrap(), b"hot journal");
+        drop(exclusive);
         fs::remove_dir_all(dir).unwrap();
     }
 
