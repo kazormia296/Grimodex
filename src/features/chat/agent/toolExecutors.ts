@@ -1408,36 +1408,27 @@ async function toolMutationRequestId(
   return `agent-tool:${hex}`;
 }
 
-function isQueryError(error: unknown): boolean {
-  const seen = new Set<object>();
-  while (error && typeof error === "object" && !seen.has(error)) {
-    if ("query" in error || "sql" in error || "params" in error) return true;
-    seen.add(error);
-    error = "cause" in error ? error.cause : undefined;
-  }
-  return false;
-}
-
 async function executorError(
   name: string,
   toolCallId: string,
   e: unknown,
   recording?: boolean,
 ): Promise<ToolResult> {
-  let msg = e instanceof Error ? e.message : String(e);
-  // 露出を記録しない読みでも、照会の引数には非公開の候補 ID が入る。
-  if (
-    READ_ONLY_EXECUTORS[name] &&
-    (isQueryError(e) || /Failed query:|^\s*params:/im.test(msg))
-  ) {
+  let redact = false;
+  if (READ_ONLY_EXECUTORS[name]) {
     const { AGENT_RUN_NOTIFY_ENABLED } =
       await import("@/application/chat/agentRunNotifyAvailability");
-    if (
+    // Native の例外にも SQL が入り得る。通知時は例外を調べず、文字列化もしない。
+    redact =
       AGENT_RUN_NOTIFY_ENABLED ||
-      (recording && e instanceof Error && "query" in e)
-    )
-      msg = i18next.t("common.error");
+      // 通知なしで記録だけを指定した呼び手には従来の保護を残す。
+      (recording === true && e instanceof Error && "query" in e);
   }
+  const msg = redact
+    ? i18next.t("common.error")
+    : e instanceof Error
+      ? e.message
+      : String(e);
   return {
     toolCallId,
     name,

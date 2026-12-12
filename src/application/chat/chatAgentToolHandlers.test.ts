@@ -342,12 +342,71 @@ describe("createChatResearchSubagentHandler", () => {
     );
     expect(failed.parent).not.toHaveProperty("exposure");
 
-    // 記録と無関係な検索段階のエラーを通知の有無で変えない。
+    // 記録と無関係な検索段階でも、通知時は例外の文面だけを置き換える。
     fts.mockRejectedValue(new Error("fts unavailable"));
     const unavailable = await research(false);
     expect(unavailable.message?.content).toBe("Error: fts unavailable");
-    expect(await research(true)).toStrictEqual(unavailable);
+    expect(await research(true)).toStrictEqual({
+      ...unavailable,
+      message: {
+        ...unavailable.message,
+        content: `Error: ${i18next.t("common.error")}`,
+      },
+    });
   });
+
+  async function ftsFailure() {
+    const { IpcInvokeError } = await import("@/lib/tauri");
+    return new IpcInvokeError("fts_search", {
+      code: "UNKNOWN",
+      message:
+        "no such column: title in SELECT title FROM codex_fts WHERE id = 'hidden-id' at offset 7",
+      retryable: false,
+      outcome: "failed",
+    });
+  }
+
+  it.for(["search_codex", "search_scenes", "search_snippets"])(
+    "%s の fts_search が失敗したら通知時だけ親と子の結果から SQL を除く",
+    async (name, { onTestFinished }) => {
+      const tauri = await import("@/lib/tauri");
+      const { executeTool, executeReadOnlyTool } =
+        await import("@/features/chat/agent/toolExecutors");
+      const failure = await ftsFailure();
+      const invoke = vi.spyOn(tauri, "invoke").mockRejectedValue(failure);
+      onTestFinished(() => {
+        invoke.mockRestore();
+      });
+      const input = { query: "test" };
+      for (const notify of [false, true]) {
+        gate.notify = notify;
+        const expected = `Error: ${notify ? i18next.t("common.error") : failure.message}`;
+        const parent = await executeTool(name, "read", input, undefined, {
+          ...(notify && { includeSourceBasis: true }),
+        });
+        expect(parent.summary).toBe(expected);
+        const cut = formatAgentLoopToolResult(parent, 4_000, (s) => s.length);
+        expect(cut).toMatchObject({ content: expected, isError: true });
+        const { createTurn, send } = setup();
+        send.mockResolvedValueOnce({
+          blocks: [{ type: "tool_use", name, id: "read", input }],
+          stopReason: "tool_use",
+        });
+        const read = vi.fn(executeReadOnlyTool);
+        await createTurn(read)("run_research", "child", { task: "調査" });
+        expect(read.mock.settledResults[0]!.value).toStrictEqual(parent);
+        expect(send.mock.calls[1]![0]).toContainEqual({
+          role: "tool_result",
+          toolUseId: "read",
+          content: expected,
+          isError: true,
+        });
+      }
+      expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual(
+        Array(4).fill("fts_search"),
+      );
+    },
+  );
 
   it.for(["codex_entries", "codex_entry_phases"])(
     "子の list_codex_tags の %s 照会失敗で次の送信に hidden の ID を渡さない",
@@ -408,18 +467,31 @@ describe("createChatResearchSubagentHandler", () => {
     },
   );
 
-  it.for(getResearchSubagentTools())(
-    "記録指定なしでも通知時は親と子の照会例外を定型文にする（$name）",
-    async ({ name }, { onTestFinished }) => {
+  const failures = [
+    {
+      kind: "Drizzle",
+      create: () =>
+        new DrizzleQueryError(
+          "select * from codex_entries where id = ?",
+          ["hidden-id"],
+          new Error("照会失敗"),
+        ),
+    },
+    { kind: "Native", create: ftsFailure },
+    { kind: "Error", create: () => new Error("hidden-id") },
+  ];
+  it.for(
+    getResearchSubagentTools().flatMap(({ name }) =>
+      failures.map((failure) => ({ name, ...failure })),
+    ),
+  )(
+    "記録指定なしでも通知時は親と子の例外を定型文にする（$name・$kind）",
+    async ({ name, create }, { onTestFinished }) => {
       const { executeTool, executeReadOnlyTool } =
         await import("@/features/chat/agent/toolExecutors");
       const { useTreeStore } = await import("@/features/tree/treeStore");
       const help = await import("@/features/chat/agent/appHelpTools");
-      const failure = new DrizzleQueryError(
-        "select * from codex_entries where id = ?",
-        ["hidden-id"],
-        new Error("照会失敗"),
-      );
+      const failure = await create();
       // 作品を読む道具は共通の project 取得時に、作品を読まない 3 本は実装の入口で同じ例外を投げる。
       const spies = [
         vi.spyOn(useTreeStore, "getState").mockImplementation(() => {
@@ -459,7 +531,25 @@ describe("createChatResearchSubagentHandler", () => {
     },
   );
 
-  it("照会例外を別のエラーで包んだり文字列で受けたりしても引数を渡さない", async ({
+  it("list_open_foreshadows の引数の例外も通知時だけ定型文にする", async () => {
+    const { executeTool, executeReadOnlyTool } =
+      await import("@/features/chat/agent/toolExecutors");
+    for (const notify of [false, true]) {
+      gate.notify = notify;
+      for (const dispatch of [executeTool, executeReadOnlyTool]) {
+        const result = await dispatch("list_open_foreshadows", "read", {
+          includeSettled: "true",
+        });
+        expect(result.error).toBe(
+          notify
+            ? i18next.t("common.error")
+            : "includeSettled must be a boolean",
+        );
+      }
+    }
+  });
+
+  it("通知時は文字列・ラップ済み・文字列化できない例外も定型文にする", async ({
     onTestFinished,
   }) => {
     const { executeReadOnlyTool } =
@@ -478,6 +568,7 @@ describe("createChatResearchSubagentHandler", () => {
       cause.message,
       new Error("hidden-id", { cause }),
       Object.assign(new Error("hidden-id"), { sql: "select ?" }),
+      Object.create(null),
     ]) {
       state.mockImplementation(() => {
         throw failure;
