@@ -1553,6 +1553,27 @@ it("旧画面のメモ保存が成功した後、未編集で開き直した画�
   expect(stored("notes")).toBe("B");
 });
 
+it("旧画面のメモ保存の後に外部が概要を変えたら、欄の照合版で概要を上書きしない", async () => {
+  db.prepare("UPDATE codex_entries SET summary='A', version=1").run();
+  await open("notes");
+  const gate = deferred<void>();
+  holdReply = gate.promise;
+  await edit("notes", "B");
+  await reopenDetail(entry.name);
+  await act(async () => gate.resolve());
+  await flush();
+  advanceOutside("summary", "X");
+  await click(screen.getByTestId("detail-tab-details"));
+  await edit("summary", "S");
+  await act(async () => {
+    await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+  });
+  expect(log.at(-1)).toMatchObject({ base: 2, ok: false });
+  expect(row()).toMatchObject({ summary: "X", version: 3 });
+  expect(stored("notes")).toBe("B");
+  expect(toasts()).toContain(t("codex.store.editConflict"));
+});
+
 // 同値で省いた時は共通版を進めない（残る制限：次の別欄は既存の拒否になり、開き直すと通る）。
 it("自分の保存の後に保存先が同値でも共通版を進めず、別欄は拒否の後に開き直して保存できる", async () => {
   db.prepare("UPDATE codex_entries SET summary='A', version=1").run();
