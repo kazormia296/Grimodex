@@ -120,9 +120,9 @@ export function SceneBeatNodeView({
   useEffect(() => {
     const id = beatId;
     return () => {
-      if (id) useRoleSuggestionsStore.getState().clearBeat(id);
+      if (id) useRoleSuggestionsStore.getState().clearBeat(id, sceneId);
     };
-  }, [beatId]);
+  }, [beatId, sceneId]);
 
   const generateTooltip =
     bodyWriteGate.tooltip ??
@@ -211,7 +211,7 @@ export function SceneBeatNodeView({
         if (isModified && !window.confirm(t("editor.beat.regenerateConfirm"))) {
           return;
         }
-        replaceBeatBlock(editor, beatId);
+        replaceBeatBlock(editor, beatId, sceneId);
       }
       void generate();
     });
@@ -229,7 +229,7 @@ export function SceneBeatNodeView({
     if (!editor || !beatId) return;
     if (isInlineAiPhaseBodyBlocked(documentKey)) return;
     setShowActionBar(false);
-    replaceBeatBlock(editor, beatId);
+    replaceBeatBlock(editor, beatId, sceneId);
     void generate();
   };
 
@@ -522,7 +522,8 @@ export function SceneBeatNodeView({
                   data-testid="beat-menu-delete-only"
                   onClick={() =>
                     runMenuAction(() => {
-                      if (editor && beatId) deleteBeatOnly(editor, beatId);
+                      if (editor && beatId)
+                        deleteBeatOnly(editor, beatId, sceneId);
                     })
                   }
                   className="block w-full px-3 py-1.5 text-left hover:bg-primary hover:text-primary-foreground"
@@ -537,7 +538,8 @@ export function SceneBeatNodeView({
                   data-testid="beat-menu-delete-with-prose"
                   onClick={() =>
                     runMenuAction(() => {
-                      if (editor && beatId) deleteBeatAndProse(editor, beatId);
+                      if (editor && beatId)
+                        deleteBeatAndProse(editor, beatId, sceneId);
                     })
                   }
                   className="block w-full px-3 py-1.5 text-left text-red-600 hover:bg-primary hover:text-primary-foreground dark:text-red-400"

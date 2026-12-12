@@ -10,6 +10,7 @@ import {
 // ため、エディタ側のゲートだけでは本文編集を塞げない（設計書 §13.2）。
 import { BEAT_STREAM_META } from "@/features/editor/GeneratedProseBlockNode";
 import { findBeatById, findGeneratedBlockForBeat } from "./insertBeatStream";
+import { extractBeatTextFromNode } from "./listPlacedBeats";
 import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import { useRoleSuggestionsStore } from "./roleSuggestionsStore";
 import type { BeatType } from "./beatTypes";
@@ -21,14 +22,18 @@ import type { BeatType } from "./beatTypes";
  *
  * Returns true if a beat was found and removed.
  */
-export function deleteBeatOnly(editor: Editor, beatId: string): boolean {
+export function deleteBeatOnly(
+  editor: Editor,
+  beatId: string,
+  sceneId?: string | null,
+): boolean {
   if (blockIfUnlicensed()) return false;
   const beat = findBeatById(editor, beatId);
   if (!beat) return false;
   const { tr } = editor.state;
   tr.delete(beat.beatPos, beat.beatPos + beat.beatSize);
   editor.view.dispatch(tr);
-  useRoleSuggestionsStore.getState().clearBeat(beatId);
+  useRoleSuggestionsStore.getState().clearBeat(beatId, sceneId);
   return true;
 }
 
@@ -36,7 +41,11 @@ export function deleteBeatOnly(editor: Editor, beatId: string): boolean {
  * Delete the sceneBeat and its linked generatedProseBlock (if it sits as
  * the immediate next sibling). Done in one transaction so undo is one step.
  */
-export function deleteBeatAndProse(editor: Editor, beatId: string): boolean {
+export function deleteBeatAndProse(
+  editor: Editor,
+  beatId: string,
+  sceneId?: string | null,
+): boolean {
   if (blockIfUnlicensed()) return false;
   const beat = findBeatById(editor, beatId);
   if (!beat) return false;
@@ -51,7 +60,7 @@ export function deleteBeatAndProse(editor: Editor, beatId: string): boolean {
     : beat.beatPos + beat.beatSize;
   tr.delete(from, to);
   editor.view.dispatch(tr);
-  useRoleSuggestionsStore.getState().clearBeat(beatId);
+  useRoleSuggestionsStore.getState().clearBeat(beatId, sceneId);
   return true;
 }
 
@@ -83,11 +92,18 @@ export function convertBeatToText(editor: Editor, beatId: string): boolean {
  * Uses BEAT_STREAM_META so appendTransaction does not flip modified=true.
  * The caller should then invoke generate() to stream new content.
  */
-export function replaceBeatBlock(editor: Editor, beatId: string): boolean {
+export function replaceBeatBlock(
+  editor: Editor,
+  beatId: string,
+  sceneId?: string | null,
+): boolean {
   if (isEditorLockedByInlineAiPeer(editor)) return false;
   if (blockIfUnlicensed()) return false;
   const block = findGeneratedBlockForBeat(editor, beatId);
   if (!block) return false;
+  // リンクされたブロックの直前は対象の beat。空指示の通知は generate() に任せる。
+  const beatNode = editor.state.doc.resolve(block.blockPos).nodeBefore;
+  if (!beatNode || !extractBeatTextFromNode(beatNode).trim()) return false;
 
   const blockType = editor.schema.nodes["generatedProseBlock"];
   const paraType = editor.schema.nodes["paragraph"];
@@ -101,7 +117,7 @@ export function replaceBeatBlock(editor: Editor, beatId: string): boolean {
   tr.setMeta(BEAT_STREAM_META, true);
   tr.replaceWith(block.blockPos, block.blockPos + block.blockSize, emptyBlock);
   editor.view.dispatch(tr);
-  useRoleSuggestionsStore.getState().clearBeat(beatId);
+  useRoleSuggestionsStore.getState().clearBeat(beatId, sceneId);
   return true;
 }
 
