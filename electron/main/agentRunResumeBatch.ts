@@ -3,7 +3,7 @@ import { readRequiredFields } from "../shared/agentRunLifecycleWire.js";
 import { AGENT_RUN_START_LIMIT_CEILINGS } from "../shared/agentRunLimits.js";
 import type { ResumeJudgement } from "../shared/agentRunResumeJudge.js";
 import { isAgentRunReadRecord } from "../shared/agentRunResumeWire.js";
-import { AGENT_RUN_TOOL_EXPOSURE } from "../shared/agentRunToolExposure.js";
+import { validToolResultRecord } from "./agentRunToolResultRecord.js";
 import { isAlreadyExecuted } from "./agentRunAdoptedCreateDigest.js";
 import { agentAuthorityRequestId } from "./agentAuthorityRequestId.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
@@ -316,15 +316,8 @@ export function foldBatchResume(input: {
               fixed = "stripped";
               break;
             }
-            const { content, isError, summary, tokensUsed, exposure } = saved;
-            const exposureKind = Object.hasOwn(AGENT_RUN_TOOL_EXPOSURE, name)
-              ? AGENT_RUN_TOOL_EXPOSURE[
-                  name as keyof typeof AGENT_RUN_TOOL_EXPOSURE
-                ]
-              : undefined;
-            // 露出の欄が無い Codex の結果は「判定できない」（A3 DR 5-3a。agentRunBatchResumeRecords と同じ）。
-            // basis の欄が無い結果を外すのは、判定の入力を作る段が strip に足す（この関数は strip の ID を外すだけ）。
-            if (exposureKind === "codex" && !Array.isArray(exposure)) {
+            const { content, isError, summary, tokensUsed } = saved;
+            if (!validToolResultRecord(name, canonicalArgs, saved)) {
               return stop("unverifiable_result");
             }
             if (

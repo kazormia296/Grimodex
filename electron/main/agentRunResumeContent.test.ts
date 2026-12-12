@@ -6,12 +6,20 @@ import {
   type ResumeJudgeNow,
 } from "../shared/agentRunResumeJudge.js";
 import { buildSceneTimeIndex } from "../shared/readDomain/features/codex/context/sceneTimeIndex.js";
+import { judgeBatchResumeRecords } from "./agentRunBatchResumeRecords.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
 import {
-  buildResumeExposure,
+  buildResumeExposure as buildExposure,
   collectBasisStrips,
 } from "./agentRunResumeContent.js";
+
+function buildResumeExposure(
+  checkpoint: AgentRunCheckpointV1,
+  ledger: AgentRunLedgerEntry[],
+) {
+  return buildExposure(checkpoint, judgeBatchResumeRecords(checkpoint, ledger));
+}
 
 type Response = AgentRunCheckpointV1["conversation"][number];
 type Result = Response["results"][number];
@@ -20,7 +28,7 @@ type Basis = NonNullable<Result["basis"]>;
 const result: Result = {
   toolUseId: "call-1",
   isError: false,
-  content: "結果",
+  content: '{"id":"entry","children":[],"details":[]}',
   summary: "結果",
   tokensUsed: 0,
 };
@@ -42,7 +50,7 @@ const ledgerEntry = (
   name,
   executionId,
   toolCallId,
-  canonicalArgs: {},
+  canonicalArgs: { id: "entry", query: "q" },
   argsDigest: "digest",
   chatMessageId: "assistant",
   mainOwnedProvenanceId: "",
@@ -141,7 +149,7 @@ it.each([
     "search_codex の結果の露出あり",
     { items: [], unrecorded: false },
     "search_codex",
-    { ...result, exposure: [exposureItem] },
+    { ...result, content: '[{"id":"entry"}]', exposure: [exposureItem] },
     true,
     [exposed],
   ],
@@ -149,7 +157,7 @@ it.each([
     "注入と結果の露出が空",
     { items: [], unrecorded: false },
     "get_codex_entry",
-    { ...result, exposure: [] },
+    { ...result, content: "Entry not found", exposure: [] },
     true,
     [],
   ],
@@ -222,11 +230,14 @@ it.each([
 it.each(["get_codex_entry", "search_codex"])(
   "%s の露出の版が変われば judgeResume が対応する結果 ID だけを返す",
   (name) => {
-    const first = response({ ...result, exposure: [exposureItem] });
+    const content =
+      name === "search_codex" ? '[{"id":"entry"}]' : result.content;
+    const first = response({ ...result, content, exposure: [exposureItem] });
     const last = response(
       {
         ...result,
         toolUseId: "call-2",
+        content,
         exposure: [{ ...exposureItem, entryVersion: 2 }],
       },
       "response-2",

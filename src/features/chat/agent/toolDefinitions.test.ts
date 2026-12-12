@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { AGENT_RUN_TOOL_EXPOSURE } from "@/../electron/shared/agentRunToolExposure";
+import { AGENT_RUN_TOOL_RECORDS } from "@/../electron/shared/agentRunToolExposure";
 import {
   AGENT_TOOLS,
   getDeterministicAgentTools,
@@ -19,20 +19,24 @@ import {
 
 describe("toolDefinitions", () => {
   it("legacy の全 tool が再開時の露出の分類表に載っている", () => {
-    expect(Object.keys(AGENT_RUN_TOOL_EXPOSURE).sort()).toEqual(
+    expect(Object.keys(AGENT_RUN_TOOL_RECORDS).sort()).toEqual(
       AGENT_TOOLS.map(({ name }) => name).sort(),
     );
   });
 
   it("Codex 書き込みの再開照合は作成だけを対象にする", () => {
-    expect(AGENT_RUN_TOOL_EXPOSURE.create_codex_entry).toBe("codex");
-    expect(AGENT_RUN_TOOL_EXPOSURE.update_codex_entry).toBe("unsupported");
+    expect(AGENT_RUN_TOOL_RECORDS.create_codex_entry.exposure).toBe(
+      "empty_receipt",
+    );
+    expect(AGENT_RUN_TOOL_RECORDS.update_codex_entry.exposure).toBe(
+      "unsupported",
+    );
   });
 
   it("原稿由来 IR を返す旗を開ける時は search_events の露出の分類を見直す", () => {
     expect([
       CHAT_AGENT_IR_ENABLED,
-      AGENT_RUN_TOOL_EXPOSURE.search_events,
+      AGENT_RUN_TOOL_RECORDS.search_events.exposure,
     ]).toEqual([false, "none"]);
   });
 

@@ -107,7 +107,7 @@ export async function assembleBatchResume(
         : "records_incomplete",
     );
 
-  const exposure = buildResumeExposure(checkpoint, ledger);
+  const exposure = buildResumeExposure(checkpoint, records);
   const basis = conversation.flatMap(({ results }) =>
     results.flatMap(({ basis }) =>
       (basis ?? []).map(({ sourceKind, sourceId }) => ({

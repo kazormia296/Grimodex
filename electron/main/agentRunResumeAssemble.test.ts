@@ -68,6 +68,9 @@ function ledgerRow(
     name,
     canonicalArgs: {
       id: name === "get_codex_entry" ? "entry" : "scene",
+      ...(name === "get_character_timeline" && { codexId: " entry " }),
+      ...(name === "get_event_detail" && { eventId: "e" }),
+      ...(name === "search_scenes" && { query: "q" }),
       parts: ["概要"],
     },
     argsDigest: "digest",
@@ -82,10 +85,13 @@ function ledgerRow(
 function saved(
   toolUseId: string,
   fields: Pick<SavedResult, "basis" | "exposure"> = {},
-): SavedResult {
+): Extract<SavedResult, { content: string }> {
   return {
     toolUseId,
-    content: "保存済みの本文",
+    content:
+      fields.basis?.[0]?.sourceKind === "tree_node"
+        ? '{"id":"scene","content":"場面"}'
+        : '{"id":"entry","body":"保存済みの本文","details":[],"children":[]}',
     isError: false,
     summary: "要約",
     tokensUsed: 7,
@@ -433,7 +439,17 @@ it.each(["list_events", "get_event_detail", "get_character_timeline"])(
       text: "前の応答",
       thinkingBlocks: [],
       toolUseIds: ["chronicle"],
-      results: [saved("chronicle", { exposure: [exposedEntry] })],
+      results: [
+        {
+          ...saved("chronicle", { exposure: [exposedEntry] }),
+          content:
+            name === "list_events"
+              ? '{"events":[{"primaryCharacter":"A"}]}'
+              : name === "get_event_detail"
+                ? '{"id":"e","primaryCharacter":null,"location":null,"participants":[{"codexId":"entry"}]}'
+                : '{"character":"A","events":[]}',
+        },
+      ],
     });
     input.ledger[0] = ledgerRow("call", "update_event");
     input.ledger.unshift(ledgerRow("chronicle", name, "earlier"));
@@ -495,7 +511,15 @@ it.each([
     input.checkpoint.phase = "awaiting_response";
     input.ledger[0] = ledgerRow("call", name);
     const response = input.checkpoint.conversation[0];
-    response.results = [saved("call", { exposure: [] })];
+    const content =
+      name === "list_events"
+        ? '{"events":[]}'
+        : name === "get_event_detail"
+          ? '{"id":"e","primaryCharacter":null,"location":null,"participants":[]}'
+          : name === "get_character_timeline"
+            ? "Character not found"
+            : "[]";
+    response.results = [{ ...saved("call", { exposure: [] }), content }];
     await expect(assembleBatchResume(deps, input)).resolves.toMatchObject({
       kind: "ok",
       batch: {
@@ -513,7 +537,9 @@ it.each([
     });
     deps.readInteractionStates.mockClear();
     for (const basis of [[], [codexBasis]]) {
-      response.results = [saved("call", { exposure: [], basis })];
+      response.results = [
+        { ...saved("call", { exposure: [], basis }), content },
+      ];
       await expect(assembleBatchResume(deps, input)).resolves.toEqual({
         kind: "stop",
         reason: "records_incomplete",
@@ -538,16 +564,25 @@ it.each([
     const basis = name === "get_codex_entry" ? codexBasis : sceneBasis;
     input.ledger = [ledgerRow("call", name)];
     input.checkpoint.phase = "awaiting_response";
+    const content =
+      name === "get_codex_entry"
+        ? '{"id":"entry","children":[],"details":[]}'
+        : name === "get_scene"
+          ? '{"id":"scene"}'
+          : '[{"id":"scene","scenes":[]}]';
     input.checkpoint.conversation[0].results = [
-      saved("call", {
-        basis: [basis],
-        ...(name === "get_codex_entry" ? { exposure: [] } : {}),
-      }),
+      {
+        ...saved("call", {
+          basis: [basis],
+          ...(name === "get_codex_entry" ? { exposure: [exposedEntry] } : {}),
+        }),
+        content,
+      },
     ];
     for (const version of ["1", "2"]) {
       deps.readCurrent.mockResolvedValueOnce({
         kind: "ok",
-        now,
+        now: { ...now, entries: [{ ...entryNow, version: Number(version) }] },
         current: new Map([[`${basis.sourceKind}:${basis.sourceId}`, version]]),
       });
       await expect(assembleBatchResume(deps, input)).resolves.toMatchObject({
@@ -559,7 +594,7 @@ it.each([
                 {
                   content:
                     version === basis.version
-                      ? saved("call").content
+                      ? content
                       : `Error: ${input.fixedTexts.stripped}`,
                 },
               ],
@@ -572,6 +607,18 @@ it.each([
 );
 
 it.each([
+  ["get_codex_entry", { basis: [codexBasis], exposure: [] }],
+  [
+    "get_codex_entry",
+    { basis: [codexBasis], exposure: [{ ...exposedEntry, entryId: "other" }] },
+  ],
+  [
+    "get_codex_entry",
+    {
+      basis: [codexBasis, { ...codexBasis, sourceId: "child" }],
+      exposure: [exposedEntry],
+    },
+  ],
   ["get_scene", { basis: [] }],
   ["get_scene", { basis: [codexBasis] }],
   ["get_scene", { basis: [sceneBasis, sceneBasis] }],
@@ -600,6 +647,78 @@ it.each([
   });
   expect(deps.readCurrent).not.toHaveBeenCalled();
 });
+
+it("他の結果と注入の露出で、詳細自身が記録しなかった子を補わない", async () => {
+  const { input, deps } = fixture();
+  const child = { ...exposedEntry, entryId: "child" };
+  input.checkpoint.injection = { items: [child], unrecorded: false };
+  const [response] = input.checkpoint.conversation;
+  response.toolUseIds.push("second");
+  input.ledger = [
+    ledgerRow("call", "get_codex_entry"),
+    {
+      ...ledgerRow("second", "get_character_timeline"),
+      canonicalArgs: { codexId: "child" },
+    },
+  ];
+  input.checkpoint.counters.totalCalls = 2;
+  response.results = [
+    {
+      ...saved("call", {
+        basis: [codexBasis, { ...codexBasis, sourceId: "child" }],
+        exposure: [exposedEntry],
+      }),
+      content: '{"id":"entry","children":[{"id":"child"}],"details":[]}',
+    },
+    {
+      ...saved("second", { exposure: [child] }),
+      content: '{"character":"C","events":[]}',
+    },
+  ];
+  await expect(assembleBatchResume(deps, input)).resolves.toEqual({
+    kind: "stop",
+    reason: "records_incomplete",
+    markHidden: false,
+  });
+  expect(deps.readCurrent).not.toHaveBeenCalled();
+});
+
+it.each([false, true])(
+  "解除 Phase が外れた項目は同じ版でも再送しない（露出あり: %s）",
+  async (recorded) => {
+    const { deps, input } = fixture();
+    input.checkpoint.phase = "awaiting_response";
+    input.ledger = [ledgerRow("call", "get_codex_entry")];
+    input.checkpoint.conversation[0].results = [
+      saved("call", {
+        basis: [codexBasis],
+        exposure: recorded
+          ? [
+              {
+                ...exposedEntry,
+                released: true,
+                appliedPhases: [{ phaseId: "release", phaseVersion: 1 }],
+              },
+            ]
+          : [],
+      }),
+    ];
+    deps.readCurrent.mockResolvedValue({
+      kind: "ok",
+      now: {
+        ...now,
+        entries: [{ ...entryNow, version: 1, contextMode: "hidden" }],
+      },
+      current: new Map([["codex_entry:entry", "1"]]),
+    });
+    await expect(assembleBatchResume(deps, input)).resolves.toEqual({
+      kind: "stop",
+      reason: recorded ? "blocked_hidden" : "records_incomplete",
+      markHidden: recorded,
+    });
+    expect(deps.readCurrent).toHaveBeenCalledTimes(recorded ? 1 : 0);
+  },
+);
 
 it.each([false, true])(
   "最後の応答に未完了の読み取りがあれば batch を返す（書き換えあり: %s）",
@@ -962,7 +1081,10 @@ it.each([false, true])(
     last.toolUseIds = ["call", "both", "kept", "rejected", "pending"];
     last.results.push(
       saved("both", { basis: [codexBasis], exposure: [exposedEntry] }),
-      saved("kept", { basis: [{ ...codexBasis, version: "2" }], exposure: [] }),
+      saved("kept", {
+        basis: [{ ...codexBasis, version: "2" }],
+        exposure: [{ ...exposedEntry, entryVersion: 2 }],
+      }),
     );
     input.ledger.push(
       ledgerRow("pending", "get_scene"),
@@ -991,8 +1113,9 @@ it.each([false, true])(
       exposure: {
         anchorSceneId: "scene",
         complete: true,
-        items: ["earlier-call", "both"].map((toolCallId) => ({
+        items: ["earlier-call", "both", "kept"].map((toolCallId) => ({
           ...exposedEntry,
+          entryVersion: toolCallId === "kept" ? 2 : 1,
           source: "tool",
           toolCallId,
         })),

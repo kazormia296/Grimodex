@@ -359,7 +359,10 @@ it.each([
     f.state.checkpoint.turn.effectiveSceneId = "scene";
     const saved = {
       toolUseId: search.toolCallId,
-      content: "テストの結果",
+      content:
+        name === "get_codex_entry"
+          ? '{"id":"entry","children":[],"details":[]}'
+          : '[{"id":"entry"}]',
       summary: "1 件",
       tokensUsed: 1,
       isError: false,

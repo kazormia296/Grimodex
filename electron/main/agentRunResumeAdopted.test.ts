@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
 import { buildSceneTimeIndex } from "../shared/readDomain/features/codex/context/sceneTimeIndex.js";
 import { buildAgentRunAdoptBatch } from "./agentRunAdoptBatch.js";
@@ -25,7 +26,7 @@ const fixedTexts = toBatchFixedTexts({
   executionFailed: "失敗",
   rejected: "却下",
   notExecuted: "未実行",
-  staleResult: "保存結果が古くなりました",
+  staleResult: AGENT_RUN_FIXED_TEXT_LOCALES.ja.staleResult,
 });
 
 const exposure = (entryId: string) => ({
@@ -48,6 +49,12 @@ const saved = (toolUseId: string) => ({
 });
 const codexResult = (toolUseId: string, sourceId: string): Result => ({
   ...saved(toolUseId),
+  content: JSON.stringify({
+    id: sourceId,
+    body: toolUseId,
+    children: [],
+    details: [],
+  }),
   exposure: [exposure(sourceId)],
   basis: [basis(sourceId)],
 });

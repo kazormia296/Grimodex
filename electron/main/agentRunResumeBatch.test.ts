@@ -21,7 +21,7 @@ const fixedTexts = {
 
 const savedResult = {
   toolUseId: "last",
-  content: "保存済みの本文",
+  content: '{"id":"codex","body":"保存済みの本文","details":[],"children":[]}',
   isError: false,
   summary: "保存済みの要約",
   tokensUsed: 7,
@@ -65,6 +65,14 @@ function fixture(
   action: ApprovalLedgerAction = "reuse_result",
   name = "get_codex_entry",
 ): FoldInput {
+  const saved =
+    name === "search_codex"
+      ? {
+          ...projected(savedResult),
+          content: '[{"id":"codex"}]',
+          exposure: savedResult.exposure,
+        }
+      : savedResult;
   return {
     checkpoint: {
       phase: "batch",
@@ -88,7 +96,7 @@ function fixture(
           text: "最初の応答",
           thinkingBlocks: [],
           toolUseIds: ["prior"],
-          results: [{ ...savedResult, toolUseId: "prior" }],
+          results: [{ ...saved, toolUseId: "prior" }],
         },
         {
           executionId: "response-2",
@@ -105,7 +113,7 @@ function fixture(
             { type: "text", content: "thinking 以外", signature: "sig" },
           ],
           toolUseIds: ["last"],
-          results: [savedResult],
+          results: [saved],
         },
       ],
     },
@@ -170,7 +178,11 @@ describe("最後の応答の突き合わせ", () => {
     "%s の reuse_result で保存した結果の 5 欄だけを写し、basis と露出は渡さない",
     (name) => {
       const [result] = fold(fixture("reuse_result", name)).turns[1].results;
-      expect(result).toStrictEqual(projected(savedResult));
+      expect(result).toStrictEqual({
+        ...projected(savedResult),
+        content:
+          name === "search_codex" ? '[{"id":"codex"}]' : savedResult.content,
+      });
       expect(Object.keys(result)).not.toContain("basis");
       expect(Object.keys(result)).not.toContain("exposure");
     },
@@ -503,7 +515,7 @@ describe("バッチの形と整合性", () => {
 
   it("JSON 化できない引数は停止結果で返す", () => {
     const input = fixture();
-    const canonicalArgs: Record<string, unknown> = {};
+    const canonicalArgs: Record<string, unknown> = { id: "codex" };
     canonicalArgs.self = canonicalArgs;
     input.ledger = [{ ...input.ledger[0], canonicalArgs }, input.ledger[1]];
     expectStop(input, "malformed");

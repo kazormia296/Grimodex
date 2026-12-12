@@ -8,7 +8,8 @@ import {
   type ApprovalLedgerAction,
   type ApprovalLedgerInput,
 } from "./agentRunReconcileApproval.js";
-import { AGENT_RUN_TOOL_KIND, agentRunToolKind } from "./agentRunToolKind.js";
+import { AGENT_RUN_TOOL_RECORDS } from "../shared/agentRunToolExposure.js";
+import { agentRunToolKind } from "./agentRunToolKind.js";
 
 const interactionStates = [
   "none",
@@ -193,13 +194,9 @@ describe("reconcileApprovalLedger", () => {
     },
   );
 
-  describe.each(Object.entries(AGENT_RUN_TOOL_KIND))(
+  describe.each(Object.entries(AGENT_RUN_TOOL_RECORDS))(
     "道具 %s",
-    (name, classification) => {
-      const kind =
-        classification === "codex_basis" || classification === "tree_basis"
-          ? "read"
-          : classification;
+    (name, { kind }) => {
       const isProposal = name === "propose_scene_body";
       it.each(combinations.filter((entry) => entry.isProposal === isProposal))(
         caseLabel,

@@ -2,14 +2,14 @@ import type {
   ResumeExposure,
   ResumeExposureItem,
 } from "../shared/agentRunResumeJudge.js";
-import { judgeBatchResumeRecords } from "./agentRunBatchResumeRecords.js";
+import type { judgeBatchResumeRecords } from "./agentRunBatchResumeRecords.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
 import { agentRunToolKind } from "./agentRunToolKind.js";
 
 export function buildResumeExposure(
   checkpoint: AgentRunCheckpointV1,
-  ledger: readonly AgentRunLedgerEntry[],
+  records: ReturnType<typeof judgeBatchResumeRecords>,
 ): ResumeExposure {
   const { turn, injection, conversation } = checkpoint;
   const items: ResumeExposureItem[] = (injection?.items ?? []).map((item) => ({
@@ -25,7 +25,7 @@ export function buildResumeExposure(
   }
   return {
     anchorSceneId: turn.effectiveSceneId,
-    complete: judgeBatchResumeRecords(checkpoint, ledger).ok,
+    complete: records.ok,
     items,
   };
 }

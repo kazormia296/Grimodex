@@ -1437,6 +1437,62 @@ it.each(["未完了応答", "完了履歴", "claim 後の再読"])(
   },
 );
 
+it.each([false, true])(
+  "年表が別の非公開人物を指しても送信歴にしない（claim 後: %s）",
+  async (afterClaim) => {
+    const f = await batchFixture();
+    f.state.ledger = [
+      {
+        ...f.ledgerEntry,
+        name: "get_character_timeline",
+        canonicalArgs: { codexId: "speaker" },
+      },
+    ];
+    const { checkpoint } = f.state;
+    checkpoint.phase = "awaiting_response";
+    checkpoint.counters = { ...checkpoint.counters, totalCalls: 1 };
+    const last = checkpoint.conversation.at(-1)!;
+    last.results = [
+      {
+        toolUseId: f.ledgerEntry.toolCallId,
+        content: "Character not found",
+        summary: "Character not found",
+        isError: false,
+        tokensUsed: 0,
+        exposure: [],
+      },
+    ];
+    f.refreshDigest();
+    const change = () => {
+      f.hideEntry();
+      Object.assign(last.results[0], {
+        content: '{"character":"S","events":[]}',
+        summary: "0 events for S",
+        exposure: checkpoint.injection!.items,
+      });
+      checkpoint.injection = { items: [], unrecorded: false };
+      f.refreshDigest();
+    };
+    if (afterClaim) f.afterClaim(change);
+    else change();
+    await expect(f.status()).resolves.toMatchObject({ resumable: afterClaim });
+    await expect(f.resume()).resolves.toEqual(notResumable);
+    await expect(
+      f.readCandidate.mock.results.at(-1)!.value,
+    ).resolves.toMatchObject({ kind: "stop", reason: "records_incomplete" });
+    expect(f.markHidden).not.toHaveBeenCalled();
+    expect(f.backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+    expect(
+      f.backend.dbExecute.mock.calls.some(([sql]) =>
+        sql.includes("FROM codex_entries"),
+      ),
+    ).toBe(false);
+    expect(f.claim).toHaveBeenCalledTimes(afterClaim ? 1 : 0);
+    expect(f.interruptClaim).toHaveBeenCalledTimes(afterClaim ? 1 : 0);
+    expect(f.adoptResume).not.toHaveBeenCalled();
+  },
+);
+
 it.each(["interrupted", "running", "waiting_approval"] as const)(
   "台帳付きの候補で非公開になった項目は %s で印を付ける",
   async (status) => {
