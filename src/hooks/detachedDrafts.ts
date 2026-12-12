@@ -28,7 +28,7 @@ export interface DetachedTarget<T, B = T> {
   /** この欄が、開いた後に編集されたか。 */
   isEdited: () => boolean;
   /** 再表示後の入力も、外れた欄の保存の決着を待ってから照合する。 */
-  waitForSave?: (source: DetachedSource<T, B>, settled: Promise<void>) => void;
+  waitForSave?: (settled: Promise<void>) => void;
   /** 下書きを未保存の値として欄に入れる。 */
   restore: (draft: DetachedDraft<T, B>) => void;
 }
@@ -110,7 +110,7 @@ export function takeDetachedDraft<T, B = T>(
   if (found?.status() === "saving") {
     const settled = () => take(found);
     const done = found.flush().then(settled, settled);
-    target().waitForSave?.(found, done);
+    target().waitForSave?.(done);
   } else if (found) {
     take(found);
   }

@@ -971,8 +971,8 @@ export function DetailsTab({
     const invalidate = () => {
       generation.current++;
     };
-    const unsubscribe = useGlobalHistoryStore.subscribe((state, previous) => {
-      if (state.isReplaying && !previous.isReplaying) invalidate();
+    const unsubscribe = useGlobalHistoryStore.subscribe((state, before) => {
+      if (state.isReplaying && !before.isReplaying) invalidate();
     });
     // 中央の本文の描画は次フレームだが、古い生成結果は通知時点で失効させる。
     const unsubscribeBody = useSceneContentStore
@@ -1223,7 +1223,7 @@ export function DetailsTab({
             <button
               type="button"
               data-testid="codex-generate-summary"
-              disabled={isGenerating}
+              disabled={readOnly || isGenerating}
               onClick={async () => {
                 // On-demand AI generation of persisted text → bodyWrite gate
                 // (same generateSynopsisFromContent primitive as scene synopsis).

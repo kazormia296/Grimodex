@@ -748,7 +748,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         updateCodexEntry(
           projectId,
           id,
-          { type: data.type, summary: data.summary },
+          {
+            type: data.type,
+            ...(changedFields.includes("summary") && { summary: data.summary }),
+          },
           { baseVersion: before.version },
         ),
       );

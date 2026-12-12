@@ -382,7 +382,7 @@ function codexUpdateCanonicalPayload(
     const diff = computeDocDiff(current.content ?? "", data.content ?? "");
     if (diff) diffs.content = diff;
   }
-  if (data.summary !== undefined) {
+  if (data.summary !== undefined && data.summary !== current.summary) {
     const next = data.summary ?? "";
     const diff = computeBodyDiff(
       summaryPlain(current.summary ?? ""),

@@ -112,7 +112,9 @@ import {
 } from "@/features/editor/centerBodyClaims";
 import {
   createCodexDraftBase,
+  savedText,
   summaryDisplay,
+  summaryInput,
   useCodexFieldDraft,
 } from "./codexDraftRestore";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
@@ -415,17 +417,16 @@ function OwnedCodexDetail({
         if (from !== undefined) {
           confirmWrite(from, row.version, field === "content");
         } else if (
-          field === "summary" &&
           loadedVersionRef.current === entry.version &&
           (Object.keys(row) as (keyof CodexEntry)[]).every(
             (key) =>
               key === "version" ||
               key === "updatedAt" ||
-              key === "summary" ||
+              key === field ||
               row[key] === entry[key],
           )
         ) {
-          // 同値の概要以外も表示元と一致した。自分の書込みとしては通知しない。
+          // 同値の欄以外も表示元と一致した。自分の書込みとしては通知しない。
           loadedVersionRef.current = row.version;
         }
       },
@@ -600,14 +601,26 @@ function OwnedCodexDetail({
         ) {
           return;
         }
-        loadedVersionRef.current = binding.loadedVersion;
-        if (bodylessFrom === undefined) return;
         const { selectedEntry, entries } = useCodexStore.getState();
         const latest =
           selectedEntry?.id === entry.id
             ? selectedEntry
             : entries.find((row) => row.id === entry.id);
-        if (latest?.version !== binding.loadedVersion) return;
+        // 照合待ちの欄は、未表示の変更に版の通知だけで追従しない。
+        for (const field of draftBase.restored) {
+          if (
+            latest?.version !== binding.loadedVersion ||
+            (savedText(latest, field) !== draftBase.saved[field] &&
+              (field !== "summary" || draftBase.edited.size > 0))
+          )
+            return;
+        }
+        loadedVersionRef.current = binding.loadedVersion;
+        if (
+          bodylessFrom === undefined ||
+          latest?.version !== binding.loadedVersion
+        )
+          return;
         // Tracking groups are keyed by surface. Keep a reading input mounted
         // while its user finishes typing, even if replay removed its surface.
         const surface = readingDraftRef.current?.input.closest<HTMLElement>(
@@ -631,7 +644,7 @@ function OwnedCodexDetail({
         .getState()
         .setDocumentDirty(documentKey, false, instanceId);
     };
-  }, [documentKey, entry.id, showStructural]);
+  }, [documentKey, draftBase, entry.id, showStructural]);
 
   /** 読み直しの適用で取り消す自動保存。hook は下で作るので ref 経由。 */
   const cancelTextSavesRef = useRef<() => void>(() => {});
@@ -803,8 +816,7 @@ function OwnedCodexDetail({
             })
           : undefined;
       const generation = summaryGeneration.current;
-      const summaryIsCurrent = () =>
-        !draftBase.superseded && generation === summaryGeneration.current;
+      const summaryIsCurrent = () => generation === summaryGeneration.current;
       try {
         const outcome = await enqueueVersionedWrite(async (baseVersion) => {
           try {
@@ -1015,14 +1027,16 @@ function OwnedCodexDetail({
   useLayoutEffect(() => {
     if (
       summaryStatus() !== "clean" ||
-      draftBase.restored.has("summary") ||
+      (draftBase.restored.has("summary") && draftBase.edited.size > 0) ||
       entry.version < (draftBase.summaryVersion ?? loadedVersionRef.current) ||
       queuedWritesRef.current ||
       draftBase.reloading ||
       writtenVersionOf(entry) !== entry.version
     )
       return;
-    draftBase.load(entry, ["summary"]);
+    // props の再表示だけでは先行保存との照合待ちを解除しない。
+    draftBase.saved.summary = entry.summary;
+    draftBase.summaryVersion = entry.version;
     summaryRef.current = summaryDisplay(entry.summary);
     setSummary(summaryRef.current);
   }, [draftBase, entry, summaryStatus]);
@@ -1087,6 +1101,7 @@ function OwnedCodexDetail({
     pause: pauseContentSave,
     resume: resumeContentSave,
     flush: flushContentSave,
+    status: contentStatus,
   } = contentAutoSave;
 
   // Auto-save: notes (2 second debounce)
@@ -1105,6 +1120,7 @@ function OwnedCodexDetail({
     pause: pauseNotesSave,
     resume: resumeNotesSave,
     flush: flushNotesSave,
+    status: notesStatus,
   } = notesAutoSave;
 
   useLayoutEffect(() => {
@@ -1289,18 +1305,21 @@ function OwnedCodexDetail({
       content: contentRef.current,
       notes: notesRef.current,
     };
+    const status = {
+      summary: summaryStatus,
+      content: contentStatus,
+      notes: notesStatus,
+    };
     const local = new Set<keyof typeof texts>();
     for (const field of ["summary", "content", "notes"] as const) {
       if (field === "content" && bodyWriteBlockedRef.current) continue;
       // 元の土台から変えた欄でも、保持先に既に同じ値があれば再送しない。
       const changed =
-        draftBase.edited.has(field) && !draftBase.matches(field, texts[field]);
+        draftBase.edited.has(field) &&
+        status[field]() !== "clean" &&
+        !draftBase.matches(field, texts[field]);
       if (changed) draftBase.load(latest, [field]);
-      if (
-        changed &&
-        !draftBase.matches(field, texts[field]) &&
-        (field !== "summary" || summaryStatus() !== "clean")
-      ) {
+      if (changed && !draftBase.matches(field, texts[field])) {
         local.add(field);
       } else {
         draftBase.restored.add(field);
@@ -1412,6 +1431,8 @@ function OwnedCodexDetail({
     cancelContentSave,
     readEntryForDraft,
     summaryStatus,
+    contentStatus,
+    notesStatus,
     bodyWriteBlockedRef,
     cancelNotesSave,
     cancelSummarySave,
@@ -1767,23 +1788,17 @@ function OwnedCodexDetail({
     });
   };
 
-  const handleSummaryChange = (value: string) => {
+  const handleSummaryChange = (input: string) => {
+    const value = summaryInput(input);
     summaryGeneration.current++;
     reloadEditGenerationRef.current += 1;
     setSummary(value);
     summaryRef.current = value;
     draftBase.edited.add("summary");
-    // 再表示の前に予約した同じ欄の古い入力も、未送出なら送らない。
-    let previous = draftBase.previous.get("summary");
-    while (previous) {
-      if (!previous.parked.has("summary")) previous.superseded = true;
-      previous = previous.previous.get("summary");
-    }
     markDirty();
     if (
       queuedWritesRef.current === 0 &&
       summaryStatus() !== "saving" &&
-      !draftBase.restored.has("summary") &&
       draftBase.matches("summary", value)
     ) {
       cancelSummarySave();

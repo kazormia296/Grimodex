@@ -1574,7 +1574,9 @@ it("生成結果の CRLF が表示と同値なら概要の raw・版・Feed を�
   await flush();
   expect(row()).toMatchObject({ summary: raw, version: 0 });
   expect(log).toEqual([]);
-  expect(db.prepare("SELECT count(*) AS n FROM change_events").get()?.n).toBe(0);
+  expect(db.prepare("SELECT count(*) AS n FROM change_events").get()?.n).toBe(
+    0,
+  );
   expect(summaryInput()).toHaveValue("a\nb");
   expect(dirty()).toBe(false);
 });
