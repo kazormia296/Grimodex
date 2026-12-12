@@ -1337,10 +1337,21 @@ it.each(
     await act(async () => {
       expect.soft(await (saving ?? trySave())).toBeInstanceOf(AggregateError);
     });
-    expect(stored(field)).toBe("AB");
-    expect(log).toHaveLength(1);
-    expect(value()).toBe("AC");
-    expect(dirty()).toBe(true);
+    expect({
+      writes: log.map(({ base, ok }) => ({ base, ok })),
+      version: row().version,
+      stored: stored(field),
+      shown: value(),
+      dirty: dirty(),
+      banner: !!within(detail()).queryByTestId("external-edit-conflict"),
+    }).toEqual({
+      writes: [{ base: 0, ok: true }],
+      version: 1,
+      stored: "AB",
+      shown: "AC",
+      dirty: true,
+      banner: true,
+    });
     expectDraftConflict();
     await click(screen.getByTestId("external-edit-keep"));
     await flush();
