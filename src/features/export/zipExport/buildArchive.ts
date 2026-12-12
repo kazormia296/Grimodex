@@ -29,6 +29,7 @@ import {
   buildCodexNameMap,
 } from "./foreshadowSerializer";
 import { serializeChatSession } from "./chatSerializer";
+import { readSessionTasks } from "./sessionTasksReader";
 import { serializeSnippets } from "./snippetSerializer";
 import { serializeMapBoard, assignBoardSlugs } from "./mapSerializer";
 import { slugifyTitle } from "./slug";
@@ -46,6 +47,7 @@ export interface BuildArchiveInput {
   projectId: string;
   settings: ZipExportSettings;
   onProgress?: (progress: BuildArchiveProgress) => void;
+  onNotice?: (notice: { kind: "session_tasks_omitted" }) => void;
 }
 
 function toTreeNodeData(row: typeof treeNodes.$inferSelect): TreeNodeData {
@@ -231,6 +233,9 @@ export async function buildArchive(
       .from(chatSessions)
       .where(eq(chatSessions.projectId, projectId));
     report("chats", 0, sessionRows.length);
+    const tasks = await readSessionTasks(projectId);
+    if (tasks.kind === "denied")
+      input.onNotice?.({ kind: "session_tasks_omitted" });
 
     for (let i = 0; i < sessionRows.length; i++) {
       const sessionRow = sessionRows[i];
@@ -261,6 +266,7 @@ export async function buildArchive(
         summaries,
         pinnedCodex,
         pinnedSnippets,
+        tasks.kind === "ok" ? tasks.bySession.get(session.id) : undefined,
       );
 
       const dir =
