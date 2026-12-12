@@ -265,13 +265,22 @@ impl SnapshotCopy {
         Ok(Self(copy))
     }
 
-    /// Named files contain only live, scrubbed rows, including after a crash
-    /// partway through writing. VACUUM INTO also omits source freelist pages.
+    /// Only for the staged image that will become live. Never use for `backups/`.
+    fn write_unscrubbed(&self, destination: &Path) -> anyhow::Result<()> {
+        self.vacuum_into(destination)
+    }
+
+    /// The named file written here contains only live, scrubbed rows, even if
+    /// writing is interrupted. VACUUM INTO also omits source freelist pages.
     fn write_scrubbed(mut self, destination: &Path) -> anyhow::Result<()> {
         agent_runs::scrub_snapshot_copy_on_connection(&mut self.0).map_err(|error| {
             let message = format!("AGENT_RUN_SNAPSHOT_SCRUB_FAILED: {error:#}");
             error.context(message)
         })?;
+        self.vacuum_into(destination)
+    }
+
+    fn vacuum_into(&self, destination: &Path) -> anyhow::Result<()> {
         let path = destination
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("backup path is not valid UTF-8"))?;

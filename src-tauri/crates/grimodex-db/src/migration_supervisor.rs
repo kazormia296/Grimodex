@@ -5,8 +5,9 @@
 //! 1. acquires a shared lease and inspects the live DB
 //! 2. on upgrade: drops shared, takes exclusive, re-inspects, and refuses while
 //!    another connection is attached to the live DB (`live_db_watch`)
-//! 3. creates a checksummed migration snapshot under `backups/migrations/`
-//! 4. migrates a staged copy, seals it, and records an installed-image digest
+//! 3. stages the live image, then writes a scrubbed, checksummed snapshot
+//!    from the same capture under `backups/migrations/`
+//! 4. migrates the staged image, seals it, and records an installed-image digest
 //!    from that sealed staged file
 //! 5. takes the live DB exclusively (refusing if somebody else attached or
 //!    committed meanwhile) and atomically replaces it; post-replace failures **while exclusive
@@ -375,6 +376,7 @@ fn shadow_migrate(
     failpoint: Option<Failpoint>,
 ) -> Result<WorkspaceOpenDbOutcome, MigrationSupervisorError> {
     let exclusive = workspace_lease::acquire_exclusive_for_migration(workspace)?;
+    cleanup_orphaned_staging_files(workspace);
 
     // Exclusive 取得後に再検査 — inspect→exclusive の間に状態が変わり得る。
     let inspection = match inspect_workspace_schema(workspace, db_path) {
@@ -423,7 +425,23 @@ fn shadow_migrate(
         }
     };
 
-    let snapshot = match create_migration_snapshot(workspace, watch.connection(), &inspection) {
+    let staged = sibling(db_path, &format!(".migration-{}", Uuid::new_v4()));
+    // Keep the private permissions previously inherited from the snapshot.
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.write(true).create_new(true).open(&staged)?;
+    let mut staged_cleanup = Cleanup::new(staged.clone());
+    let snapshot = match create_migration_snapshot(
+        workspace,
+        watch.connection(),
+        &inspection,
+        &staged,
+        failpoint,
+    ) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             drop(exclusive);
@@ -446,21 +464,6 @@ fn shadow_migrate(
         });
     }
     if let Err(error) = verify_snapshot_checksum(&snapshot) {
-        drop(exclusive);
-        return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
-    }
-
-    let staged = sibling(db_path, &format!(".migration-{}", Uuid::new_v4()));
-    let mut staged_cleanup = Cleanup::new(staged.clone());
-    if let Err(error) = fs::copy(&snapshot.db_path, &staged) {
-        drop(exclusive);
-        return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
-    }
-    if let Err(error) = remove_db_sidecars(&staged) {
-        drop(exclusive);
-        return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
-    }
-    if let Err(error) = hit_failpoint(failpoint, Failpoint::AfterStagedCopy) {
         drop(exclusive);
         return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
     }
@@ -961,6 +964,8 @@ fn create_migration_snapshot(
     workspace: &Path,
     live: &rusqlite::Connection,
     inspection: &WorkspaceSchemaInspection,
+    staged: &Path,
+    failpoint: Option<Failpoint>,
 ) -> Result<SnapshotArtifacts, MigrationSupervisorError> {
     let migrations_dir = workspace.join("backups/migrations");
     fs::create_dir_all(&migrations_dir)?;
@@ -983,6 +988,14 @@ fn create_migration_snapshot(
     // A pre-migration copy keeps derived tables that older schemas may lack.
     live_db_watch::checkpoint_truncate(live)?;
     let snapshot = crate::SnapshotCopy::capture(live)?;
+    // Scrubbing mutates the capture, so stage the future live DB first.
+    snapshot.write_unscrubbed(staged)?;
+    hit_failpoint(failpoint, Failpoint::AfterStagedCopy)?;
+    if let Some(error) = Database::new(staged)?.quick_check()? {
+        return Err(MigrationSupervisorError::Message(format!(
+            "MIGRATION_SOURCE_INTEGRITY_FAILED: staged quick_check failed: {error}"
+        )));
+    }
     snapshot.write_scrubbed(&pending.path)?;
     if let Some(error) = Database::new(&pending.path)?.quick_check()? {
         return Err(MigrationSupervisorError::Message(format!(
@@ -1441,6 +1454,40 @@ pub fn list_recovery_candidates(workspace: &Path) -> Vec<BackupInfo> {
     out
 }
 
+/// Only the exclusive migration lease rules out an active staged image.
+fn cleanup_orphaned_staging_files(workspace: &Path) {
+    fn remove_if_staged(entry: fs::DirEntry) -> io::Result<()> {
+        let name = entry.file_name();
+        let Some((id, suffix)) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("grimodex.db.migration-"))
+            .and_then(|tail| tail.split_at_checked(36))
+        else {
+            return Ok(());
+        };
+        if matches!(suffix, "" | "-wal" | "-shm" | "-journal")
+            && Uuid::try_parse(id).is_ok()
+            && entry.file_type()?.is_file()
+        {
+            fs::remove_file(entry.path())?;
+        }
+        Ok(())
+    }
+
+    let entries = match fs::read_dir(workspace) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!("migration: cannot list orphaned staging files: {error}");
+            return;
+        }
+    };
+    for entry in entries {
+        if let Err(error) = entry.and_then(remove_if_staged) {
+            tracing::warn!("migration: cannot clean up orphaned staging file: {error}");
+        }
+    }
+}
+
 struct Cleanup {
     path: PathBuf,
     armed: bool,
@@ -1460,6 +1507,7 @@ impl Drop for Cleanup {
         if self.armed {
             let _ = fs::remove_file(&self.path);
             let _ = remove_db_sidecars(&self.path);
+            let _ = remove_path_not_found_ok(&sidecar(&self.path, "-journal"));
         }
     }
 }
@@ -1559,9 +1607,12 @@ mod agent_runs_snapshot_tests {
         drop(seed_snapshot_contents(&live));
         let inspection = inspect_workspace_schema(&dir, &live).expect("inspect live");
         let source = rusqlite::Connection::open(&live).expect("open live");
-        let snapshot = create_migration_snapshot(&dir, &source, &inspection).expect("snapshot");
+        let staged = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        let snapshot =
+            create_migration_snapshot(&dir, &source, &inspection, &staged, None).expect("snapshot");
         drop(source);
 
+        assert_snapshot_body_bytes(&staged, true);
         assert_scrubbed_snapshot(&snapshot.db_path);
         verify_snapshot_checksum(&snapshot).expect("checksum reflects scrubbed bytes");
         assert_snapshot_body_bytes(&live, true);
@@ -1596,7 +1647,6 @@ mod agent_runs_snapshot_tests {
     }
 
     #[test]
-    #[ignore = "DR-A3-7: 版上げの移行で本番側の中断中の回が空になる。直しの単位で外す"]
     fn agent_runs_survive_schema_upgrade_migration() {
         let dir = temp_workspace();
         let live = dir.join("grimodex.db");
@@ -1635,33 +1685,145 @@ mod agent_runs_snapshot_tests {
         assert_eq!(after, before, "only the backup should be scrubbed");
     }
 
+    fn assert_no_staging_or_copied_bodies(workspace: &Path) {
+        let mut dirs = vec![workspace.to_owned()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).expect("list fixture") {
+                let path = entry.expect("fixture entry").path();
+                let relative = path.strip_prefix(workspace).expect("workspace file");
+                let name = relative.to_str().expect("fixture name");
+                assert!(!name.starts_with("grimodex.db.migration-"), "{name}");
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if !matches!(
+                    name,
+                    "grimodex.db" | "grimodex.db-wal" | "grimodex.db-shm" | "grimodex.db-journal"
+                ) {
+                    assert_snapshot_body_bytes(&path, false);
+                }
+            }
+        }
+    }
+
     #[test]
     fn agent_runs_migration_snapshot_removes_copy_on_scrub_failure() {
         let dir = temp_workspace();
         let live = dir.join("grimodex.db");
         let db = seed_snapshot_contents(&live);
-        db.with_conn(|conn| Ok(conn.execute_batch("DROP TABLE agent_run_interactions")?))
-            .expect("break scrub schema");
+        db.with_conn(|conn| {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)?;
+            Ok(conn.execute_batch("DROP TABLE agent_run_interactions")?)
+        })
+        .expect("break scrub schema");
         drop(db);
 
-        let inspection = inspect_workspace_schema(&dir, &live).expect("inspect live");
-        let source = rusqlite::Connection::open(&live).expect("open live");
-        let Err(error) = create_migration_snapshot(&dir, &source, &inspection) else {
-            panic!("scrub must fail");
+        let outcome = open_or_migrate_workspace_db(&dir).expect("open workspace");
+        let WorkspaceOpenDbOutcome::SafeMode { reason, .. } = outcome else {
+            panic!("scrub must fail, got {outcome:?}");
         };
         assert!(
-            error
-                .to_string()
-                .contains("AGENT_RUN_SNAPSHOT_SCRUB_FAILED"),
-            "{error}"
+            reason.contains("AGENT_RUN_SNAPSHOT_SCRUB_FAILED"),
+            "{reason}"
         );
         assert!(live.is_file());
+        assert_no_staging_or_copied_bodies(&dir);
         assert_eq!(
             fs::read_dir(dir.join("backups/migrations"))
                 .expect("list snapshots")
                 .count(),
             0
         );
+        fs::remove_dir_all(dir).expect("clean migration fixture");
+    }
+
+    #[cfg(feature = "test-failpoints")]
+    #[test]
+    fn agent_runs_migration_failure_removes_staged_bodies() {
+        for point in [
+            Failpoint::AfterStagedCopy,
+            Failpoint::AfterSnapshot,
+            Failpoint::AfterMigrate,
+        ] {
+            let dir = temp_workspace();
+            let live = dir.join("grimodex.db");
+            let db = seed_snapshot_contents(&live);
+            db.with_conn(|conn| {
+                Ok(conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)?)
+            })
+            .expect("set previous schema marker");
+            drop(db);
+
+            let outcome = open_or_migrate_workspace_db_with_failpoint(&dir, Some(point))
+                .expect("open workspace");
+            let WorkspaceOpenDbOutcome::SafeMode {
+                reason,
+                available_backups,
+            } = outcome
+            else {
+                panic!("expected SafeMode at {point:?}, got {outcome:?}");
+            };
+            assert!(reason.contains(point.as_str()), "{reason}");
+            assert_snapshot_body_bytes(&live, true);
+            assert_no_staging_or_copied_bodies(&dir);
+            assert_eq!(
+                available_backups.iter().any(|b| b.format == "migration-db"),
+                point != Failpoint::AfterStagedCopy,
+                "the staged image must be written before publishing the snapshot"
+            );
+            fs::remove_dir_all(dir).expect("clean migration fixture");
+        }
+    }
+
+    #[test]
+    fn agent_runs_migration_removes_only_orphan_staging_files() {
+        let dir = temp_workspace();
+        let live = dir.join("grimodex.db");
+        drop(seed_snapshot_contents(&live));
+        let id = Uuid::new_v4();
+        let staged = format!("grimodex.db.migration-{id}");
+        let orphans = [
+            dir.join(&staged),
+            dir.join(format!("{staged}-wal")),
+            dir.join(format!("{staged}-shm")),
+            dir.join(format!("{staged}-journal")),
+            dir.join(format!("grimodex.db.migration-{}-wal", Uuid::new_v4())),
+        ];
+        let nested = dir.join(format!("grimodex.db.migration-{}", Uuid::new_v4()));
+        fs::create_dir(&nested).expect("staging-like directory");
+        let keep = [
+            dir.join("grimodex.db.migration-notes"),
+            dir.join(format!("grimodex.db.migration-rollback-{id}")),
+            dir.join(format!("grimodex.db.handoff-rollback-{id}")),
+            dir.join("grimodex.db.bak"),
+            dir.join(format!("grimodex.db.migration-{}", id.simple())),
+            dir.join("grimodex.db.migration-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"),
+            dir.join(format!("{staged}-wal.bak")),
+            nested.join(&staged),
+        ];
+        let marker = b"staged body marker";
+        for path in orphans.iter().chain(&keep) {
+            fs::write(path, marker).expect("write fixture");
+        }
+        let outcome = open_or_migrate_workspace_db(&dir).expect("same schema");
+        assert!(matches!(outcome, WorkspaceOpenDbOutcome::Ready { .. }));
+        drop(outcome);
+        for path in orphans.iter().chain(&keep) {
+            assert_eq!(fs::read(path).expect("fast path must keep files"), marker);
+        }
+
+        rusqlite::Connection::open(&live)
+            .expect("open live")
+            .pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+            .expect("set previous schema marker");
+        let outcome = open_or_migrate_workspace_db(&dir).expect("upgrade");
+        assert!(matches!(outcome, WorkspaceOpenDbOutcome::Migrated { .. }));
+        drop(outcome);
+        for path in orphans {
+            assert!(!path.exists(), "orphan survived: {path:?}");
+        }
+        for path in keep {
+            assert_eq!(fs::read(path).expect("unrelated file"), marker);
+        }
         fs::remove_dir_all(dir).expect("clean migration fixture");
     }
 }
