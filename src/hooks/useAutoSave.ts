@@ -322,7 +322,7 @@ function autoSaveTargetsDocument(
   }
 }
 
-/** 同じ文書を開き直した別の面は、以前の面の控えの持ち主ではない。 */
+/** 同じ面で保存済みの本文を開き直しても、未解決の仕事がなければ旧稿の持ち主ではない。 */
 export function hasAutoSaveForEditor(
   documentKey: string,
   instanceId: string,
@@ -330,7 +330,8 @@ export function hasAutoSaveForEditor(
   return [...activeAutoSaves.keys(), ...retiringAutoSaves.keys()].some(
     (save) =>
       autoSaveTargetsDocument(save, documentKey) &&
-      autoSaveDetachedOwners.get(save)?.() === instanceId,
+      autoSaveDetachedOwners.get(save)?.() === instanceId &&
+      autoSavePendingWorkChecks.get(save)?.(),
   );
 }
 

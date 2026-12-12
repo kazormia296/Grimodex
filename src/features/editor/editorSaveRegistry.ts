@@ -90,10 +90,10 @@ const retainedRecoveryDrafts = new Map<
   EditorRecoveryDraft & { base?: RetainedBase }
 >();
 
-// 自動保存・参加者を流した後に調べる。退役保存の成功時は控えが消え、失敗時は持ち主が拒む。
+// scene-writes の待ち中にも面は外れる。生きた面の dirty 検査後、timelapse の前後で控えを調べる。
 registerQuiescenceProvider({
   id: createQuiescenceProviderId("retained-editor-drafts"),
-  stage: "scene-writes",
+  stage: "ipc-actual-tasks",
   flush: async () => {
     for (const { documentKey, instanceId } of retainedRecoveryDrafts.values()) {
       if (!hasAutoSaveForEditor(documentKey, instanceId)) {

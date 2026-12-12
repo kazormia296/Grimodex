@@ -8,11 +8,7 @@ import { getEvent } from "@/features/chronicle/api";
 import { getSceneVersion } from "@/features/tree/api";
 import { useState, useEffect, useRef, useCallback } from "react";
 import type { useEditor } from "@tiptap/react";
-import {
-  getText,
-  getTextSerializersFromSchema,
-  type Editor as TiptapEditor,
-} from "@tiptap/core";
+import type { Editor as TiptapEditor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { useTreeStore } from "@/features/tree/treeStore";
 import {
@@ -57,8 +53,6 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useEditorSettings } from "@/features/settings/hooks/useEditorSettings";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
-import { getStagedProsePreview } from "./inlineAi/stagedProsePreview";
-import { rangeHoldsText } from "./inlineAi/inlineAiDrift";
 import { peerPersistedBindingDisposition } from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
@@ -117,40 +111,6 @@ import type {
   StagedProseApply,
 } from "./inlineAi/applyStagedProse";
 import { notifyDiscardedSave } from "./notifyDiscardedSave";
-
-// cleanup は文書の切替失敗でも走る。生きた編集欄と AI セッションには触れない。
-function verifiedAuthorDraft(
-  editor: TiptapEditor,
-  ai: ReturnType<typeof useInlineAiStore.getState>,
-) {
-  const staged = getStagedProsePreview(editor, ai.sessionId);
-  const range = ai.generatedRange;
-  const { tr } = editor.state;
-  try {
-    if (staged) {
-      if (!tr.doc.eq(staged.doc)) return null;
-      for (const step of staged.inverse) tr.step(step);
-    } else if (
-      ai.generatedText &&
-      range &&
-      0 <= range.from &&
-      range.from < range.to &&
-      range.to <= tr.doc.content.size &&
-      rangeHoldsText(editor, range, ai.generatedText)
-    ) {
-      tr.delete(range.from, range.to);
-    } else return null;
-    return {
-      plainText: getText(tr.doc, {
-        textSerializers: getTextSerializersFromSchema(editor.schema),
-      }),
-      prosemirror: tr.doc.toJSON(),
-    };
-  } catch {
-    // 仮の変更を完了できなければ、差分を含む元の稿を書き出し専用に残す。
-    return null;
-  }
-}
 
 export interface DeferredPeerPersist {
   binding: LoadedEditorBinding;
@@ -978,17 +938,13 @@ export function useEditorPaneSave({
         persistedBindingHandlerRef.current = null;
       }
       deferredPeerPersistRef.current = null;
-      const editor = dirtyEditor();
-      const ai = useInlineAiStore.getState();
-      const preview =
-        editor && ai.activeEditor === editor && ai.status !== "idle";
-      const loaded = loadedDocumentKeyRef.current === activeLoadedDocumentKey;
-      const authorDraft =
-        preview && loaded ? verifiedAuthorDraft(editor, ai) : null;
-      const draft = authorDraft ?? recoveryProvider();
+      const draft = recoveryProvider();
       if (draft) {
+        const pendingDiff =
+          useInlineAiStore.getState().activeEditor === editorRef.current;
         const binding =
-          loaded && (!preview || authorDraft)
+          !pendingDiff &&
+          loadedDocumentKeyRef.current === activeLoadedDocumentKey
             ? mutationGate.captureSave()?.binding
             : undefined;
         retainedKeyRef.current = activeLoadedDocumentKey;
