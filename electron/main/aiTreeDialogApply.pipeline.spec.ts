@@ -5,11 +5,24 @@ import path from "node:path";
 
 import { afterAll, expect, it, vi } from "vitest";
 
+import type { publishCurrentProjectId } from "../../src/application/project/currentProjectAuthority.js";
 import type { setCurrentWorkspaceIdentity } from "../../src/runtime/workspaceIdentity.js";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 
+interface RootNode {
+  id: string;
+  projectId: string;
+  parentId: null;
+  nodeType: string;
+  sortOrder: string;
+}
+
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
+  workspace: { path: "", projectId: "" },
+  nodes: [] as RootNode[],
+  aiPolicy:
+    '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
 }));
 
 vi.mock("electron", () => ({
@@ -39,6 +52,52 @@ vi.mock("./windows.js", () => ({
 vi.mock("@/features/timelapse/recorder", () => ({
   getRecorderSessionId: vi.fn(() => "t-session"),
   recordChangeEvent: vi.fn(),
+}));
+
+// Supply the open dialog's state and a generated plan, not its IPC payload.
+vi.mock("@/features/workspace/store", () => ({
+  useWorkspaceStore: {
+    getState: () => ({
+      activeWorkspacePath: mocks.workspace.path,
+      workspaceSwitchInProgress: false,
+    }),
+  },
+}));
+vi.mock("@/features/project/projectStore", () => ({
+  getCurrentProjectId: () => mocks.workspace.projectId,
+  useProjectStore: {
+    getState: () => ({
+      projects: [{ id: mocks.workspace.projectId, aiPolicy: mocks.aiPolicy }],
+    }),
+  },
+}));
+vi.mock("@/features/project/contextAtoms", () => ({
+  fetchProjectContext: async () => null,
+}));
+vi.mock("@/features/chat/store", () => ({
+  useAiSettingsStore: {
+    getState: () => ({ settings: { model: "test-model" } }),
+  },
+}));
+vi.mock("@/features/tree/treeStore", () => ({
+  useTreeStore: {
+    getState: () => ({ nodes: mocks.nodes, reloadTreeOrThrow: vi.fn() }),
+  },
+}));
+vi.mock("@/features/tree/aiScaffold/generate", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  generateAiTreePlan: async () => ({
+    kind: "scaffold",
+    ops: [
+      {
+        op: "create",
+        tempId: "tmp:scene",
+        parentRef: null,
+        nodeType: "scene",
+        title: "Opening",
+      },
+    ],
+  }),
 }));
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -109,25 +168,16 @@ interface RendererModules {
   "@/runtime/workspaceIdentity": {
     setCurrentWorkspaceIdentity: typeof setCurrentWorkspaceIdentity;
   };
-  "@/features/native-writes/writeContext": {
-    createCanonicalWriteContext(
-      origin: "ai-apply",
-      lineage: undefined,
-      requestId: string,
-      options: {
-        authorityRoute: "interactive-agent-command";
-        provenance: { requestId: string; traceId: string };
-      },
-    ): {
-      sessionId: string;
-      eventUid: string;
-      origin: string;
-      authorityRoute: string;
-      caller: string;
-      controls: readonly string[];
-      provenance: unknown;
-      writesAuthorityProtectedField: boolean;
-    };
+  "@/application/project/currentProjectAuthority": {
+    publishCurrentProjectId: typeof publishCurrentProjectId;
+  };
+  "@/features/tree/aiScaffold/runAiTreeGeneration": {
+    runAiTreeGeneration(input: {
+      mode: "scaffold";
+      rootRef: null;
+      instruction: string;
+      withSynopsis: boolean;
+    }): Promise<{ createdIds: string[] }>;
   };
 }
 
@@ -137,13 +187,20 @@ function renderer<K extends keyof RendererModules>(
   return import(/* @vite-ignore */ specifier) as Promise<RendererModules[K]>;
 }
 
-function installRendererBridge(rig: Rig): void {
+function installRendererBridge(rig: Rig): Envelope[] {
+  const applies: Envelope[] = [];
+  const invoke: Rig["route"] = async (cmd, args) => {
+    const envelope = await rig.route(cmd, args);
+    if (cmd === "ai_tree_plan_apply") applies.push(envelope);
+    return envelope;
+  };
   (globalThis as Record<string, unknown>).window = {
-    grimodex: { invoke: rig.route },
+    grimodex: { invoke },
     addEventListener: () => undefined,
     removeEventListener: () => undefined,
     dispatchEvent: () => true,
   };
+  return applies;
 }
 
 it("applies the first AI tree dialog plan through Main and Native without an agent capability", async () => {
@@ -155,68 +212,51 @@ it("applies the first AI tree dialog plan through Main and Native without an age
   const seeded = ok<{ path: string; projectId: string }>(
     await rig.route("seed_sample_workspace", {
       language: "ja",
-      aiPolicy:
-        '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
+      aiPolicy: mocks.aiPolicy,
     }),
   );
   ok(await rig.route("open_workspace", { path: seeded.path }));
-  installRendererBridge(rig);
+  mocks.workspace = seeded;
+  // Let applyPlan compute the append key against the same siblings as Native.
+  mocks.nodes = ok<{ rows: RootNode[] }>(
+    await rig.route("db_execute", {
+      sql: `SELECT id, project_id AS projectId, parent_id AS parentId,
+                   node_type AS nodeType, sort_order AS sortOrder
+              FROM tree_nodes WHERE project_id = ? AND parent_id IS NULL`,
+      params: [seeded.projectId],
+      method: "all",
+    }),
+  ).rows;
+  const applies = installRendererBridge(rig);
   const { setCurrentWorkspaceIdentity } = await renderer(
     "@/runtime/workspaceIdentity",
   );
   setCurrentWorkspaceIdentity({ path: seeded.path, openRevision: 1 });
 
-  const { createCanonicalWriteContext } = await renderer(
-    "@/features/native-writes/writeContext",
+  const { publishCurrentProjectId } = await renderer(
+    "@/application/project/currentProjectAuthority",
   );
-  const requestId = "dialog-request";
-  const traceId = "dialog-trace";
-  const context = createCanonicalWriteContext(
-    "ai-apply",
-    undefined,
-    requestId,
-    {
-      authorityRoute: "interactive-agent-command",
-      provenance: { requestId, traceId },
-    },
-  );
-  const sceneId = "dialog-scene";
-  const scene = { tempId: "tmp:scene", nodeType: "scene", title: "Opening" };
-  const payload = {
-    requestId,
-    projectId: seeded.projectId,
-    sessionId: context.sessionId,
-    surface: "in-app-agent",
-    kind: "scaffold",
-    updatedAt: new Date().toISOString(),
-    model: "test-model",
-    traceId,
-    creates: [
-      {
-        ...scene,
-        id: sceneId,
-        parentId: null,
-        sortOrder: "a0",
-        synopsis: null,
-      },
-    ],
-    updates: [],
-    ops: [{ op: "create", ...scene, parentRef: null }],
-    redo: false,
-    originalTransactionId: null,
-    undoJournalId: null,
-    eventUid: context.eventUid,
-    origin: context.origin,
-    authorityRoute: context.authorityRoute,
-    caller: context.caller,
-    controls: context.controls,
-    provenance: context.provenance,
-    writesAuthorityProtectedField: context.writesAuthorityProtectedField,
-  };
+  publishCurrentProjectId(seeded.projectId);
 
-  const envelope = await rig.route("ai_tree_plan_apply", { payload });
-  expect(envelope.ok, JSON.stringify(envelope)).toBe(true);
-  expect(ok(envelope)).toMatchObject({
+  // This loads the real applyPlan and createCanonicalWriteContext transitively.
+  const { runAiTreeGeneration } = await renderer(
+    "@/features/tree/aiScaffold/runAiTreeGeneration",
+  );
+  const { createdIds } = await runAiTreeGeneration({
+    mode: "scaffold",
+    rootRef: null,
+    instruction: "Opening",
+    withSynopsis: false,
+  }).finally(() => {
+    // The renderer throws on refusal; retain the original Main envelope.
+    for (const envelope of applies) {
+      expect(envelope.ok, JSON.stringify(envelope)).toBe(true);
+    }
+  });
+  expect(applies).toHaveLength(1);
+  expect(createdIds).toHaveLength(1);
+  const [sceneId] = createdIds;
+  expect(ok(applies[0])).toMatchObject({
     versions: [{ id: sceneId, version: expect.any(Number) }],
     changeEventUid: expect.stringMatching(/.+/),
     maintenanceTransactionId: expect.stringMatching(/.+/),
