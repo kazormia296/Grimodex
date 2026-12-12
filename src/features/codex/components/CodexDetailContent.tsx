@@ -33,6 +33,7 @@ import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { useAutoSave } from "@/hooks/useAutoSave";
+import { settleSavingDrafts } from "@/hooks/detachedDrafts";
 import { useCompositionActivity } from "@/hooks/useCompositionActivity";
 import { useCodexStore } from "../codexStore";
 import { writtenVersionOf } from "../writtenVersion";
@@ -111,8 +112,8 @@ import {
   registerDetailBodySave,
 } from "@/features/editor/centerBodyClaims";
 import {
+  codexDraftOwnerKey,
   createCodexDraftBase,
-  savedText,
   summaryDisplay,
   summaryInput,
   useCodexFieldDraft,
@@ -221,10 +222,53 @@ interface CodexDetailContentProps {
 
 export function CodexDetailContent(props: CodexDetailContentProps) {
   return (
-    <OwnedCodexDetail
+    <SettledCodexDetail
       key={JSON.stringify([props.entry.projectId, props.entry.id])}
       {...props}
     />
+  );
+}
+
+/** 外れた同じ項目の欄が保存中なら、決着を待ってから開く（問224）。 */
+function SettledCodexDetail(props: CodexDetailContentProps) {
+  const [prefix] = useState(
+    () =>
+      codexDraftOwnerKey(
+        captureSynopsisOwner(props.entry.projectId),
+        props.entry,
+      ) + ":",
+  );
+  const [saving, setSaving] = useState(() => settleSavingDrafts(prefix));
+  useEffect(() => {
+    // 同じ commit で外れた欄は、描画の後に預かりへ入る。
+    if (!saving) {
+      setSaving(settleSavingDrafts(prefix));
+      return;
+    }
+    let active = true;
+    void saving.then(() => active && setSaving(settleSavingDrafts(prefix)));
+    return () => {
+      active = false;
+    };
+  }, [prefix, saving]);
+  if (!saving) return <OwnedCodexDetail {...props} />;
+  return (
+    <div data-testid="codex-detail-saving" className="flex h-full flex-col p-3">
+      {props.onBack && (
+        <button
+          type="button"
+          data-testid="codex-back-button"
+          onClick={props.onBack}
+          className="self-start rounded p-1.5 text-muted-foreground hover:bg-accent"
+          title={i18next.t("codex.detail.back")}
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+        </button>
+      )}
+      <p role="status" className="m-auto text-xs text-muted-foreground">
+        {i18next.t("editor.status.saving")}
+      </p>
+    </div>
   );
 }
 
@@ -580,21 +624,6 @@ function OwnedCodexDetail({
         binding.phaseId === null &&
         comparedVersion === loadedVersionRef.current
       ) {
-        const { selectedEntry, entries } = useCodexStore.getState();
-        const latest =
-          selectedEntry?.id === entry.id
-            ? selectedEntry
-            : entries.find((row) => row.id === entry.id);
-        // 共通版を据え置く場合も、通知の行と土台が一致する欄はその欄の照合版にする。
-        const fresh = latest?.version === binding.loadedVersion;
-        for (const field of ["summary", "content", "notes"] as const) {
-          if (
-            fresh &&
-            !draftBase.restored.has(field) &&
-            savedText(latest, field) === draftBase.saved[field]
-          )
-            draftBase.checked[field] = binding.loadedVersion;
-        }
         if (
           bodylessFrom !== undefined &&
           (queuedWritesRef.current > 0 ||
@@ -604,21 +633,14 @@ function OwnedCodexDetail({
         ) {
           return;
         }
-        // 照合待ちの欄は、未表示の変更に版の通知だけで追従しない。
-        for (const field of draftBase.restored) {
-          if (
-            !fresh ||
-            (savedText(latest, field) !== draftBase.saved[field] &&
-              (field !== "summary" || draftBase.edited.size > 0))
-          )
-            return;
-        }
         loadedVersionRef.current = binding.loadedVersion;
-        if (
-          bodylessFrom === undefined ||
-          latest?.version !== binding.loadedVersion
-        )
-          return;
+        if (bodylessFrom === undefined) return;
+        const { selectedEntry, entries } = useCodexStore.getState();
+        const latest =
+          selectedEntry?.id === entry.id
+            ? selectedEntry
+            : entries.find((row) => row.id === entry.id);
+        if (latest?.version !== binding.loadedVersion) return;
         // Tracking groups are keyed by surface. Keep a reading input mounted
         // while its user finishes typing, even if replay removed its surface.
         const surface = readingDraftRef.current?.input.closest<HTMLElement>(
@@ -642,7 +664,7 @@ function OwnedCodexDetail({
         .getState()
         .setDocumentDirty(documentKey, false, instanceId);
     };
-  }, [documentKey, draftBase, entry.id, showStructural]);
+  }, [documentKey, entry.id, showStructural]);
 
   /** 読み直しの適用で取り消す自動保存。hook は下で作るので ref 経由。 */
   const cancelTextSavesRef = useRef<() => void>(() => {});
@@ -749,6 +771,7 @@ function OwnedCodexDetail({
         pendingStructuralPatchRef.current = {};
         editGenerationRef.current += 1;
         replaceDraftFromEntry(latest, preserveName);
+        reflectVerifiedEntry(latest);
         useCodexStore.getState().setSelectedEntry(latest);
         setContentReloadToken((token) => token + 1);
         useEditorSessionStore
@@ -1237,14 +1260,8 @@ function OwnedCodexDetail({
 
   // 保存できなかった下書きを、開き直した欄へ戻す（問 90）。
   const draftField = {
-    ownerKey: JSON.stringify([
-      summaryOwner.workspace?.path,
-      summaryOwner.workspace?.openRevision,
-      entry.projectId,
-      entry.id,
-    ]),
+    ownerKey: codexDraftOwnerKey(summaryOwner, entry),
     base: draftBase,
-    writeTail: writeTailRef,
     ownsDraft,
   };
   useCodexFieldDraft({

@@ -233,12 +233,24 @@ export function createCodexDraftBase(
   return base;
 }
 
+/** 下書きの預かりの鍵。開き直しは、この鍵の保存の決着を待つ（問224）。 */
+export function codexDraftOwnerKey(
+  owner: { workspace?: { path: string; openRevision: number } | null },
+  entry: Pick<CodexEntry, "projectId" | "id">,
+): string {
+  return JSON.stringify([
+    owner.workspace?.path,
+    owner.workspace?.openRevision,
+    entry.projectId,
+    entry.id,
+  ]);
+}
+
 /**
  * 1 欄の下書きの預かりと戻し。欄の `useAutoSave` より後に呼ぶ。
  */
 export function useCodexFieldDraft(options: {
   ownerKey: string;
-  writeTail: { current: Promise<void> };
   ownsDraft: () => boolean;
   field: CodexTextField;
   base: CodexDraftBase;
@@ -266,14 +278,6 @@ export function useCodexFieldDraft(options: {
   };
   useDetachedDraft(`${ownerKey}:${field}`, handle, {
     read: () => ({ value: value.current, base }),
-    waitForSave: (settled) => {
-      // 待っている間の明示的な戻しも、表示した土台で保存先と照合する。
-      base.restored.add(field);
-      options.writeTail.current = Promise.all([
-        options.writeTail.current,
-        settled,
-      ]).then(() => {});
-    },
     canRestore: () =>
       options.ownsDraft() && base.reloading === 0 && canRestore(),
     isEdited: () => base.edited.has(field),

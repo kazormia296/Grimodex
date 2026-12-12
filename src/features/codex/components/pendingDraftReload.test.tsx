@@ -13,7 +13,7 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves } from "@/hooks/useAutoSave";
 import { getCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
@@ -342,76 +342,34 @@ describe("項目の詳細欄の保存待ち", () => {
     },
   );
 
-  it.each(
-    (["summary", "content", "notes"] as const).flatMap((field) =>
-      ["未編集", "入力済み", "保存開始済み"].map((order) => ({ field, order })),
-    ),
-  )(
-    "再表示後に退避元の $field が失敗しても旧下書きを回収できる（$order）",
-    async ({ field, order }) => {
-      const show = () =>
-        render(
-          <CodexDetailContent
-            entry={persisted}
-            activeTab={field === "notes" ? "research" : "details"}
-            onDelete={vi.fn()}
-          />,
-        );
-      const type = (text: string) =>
-        field === "summary" ? change(summary(), text) : replaceRichText(text);
-      const value = () =>
-        field === "summary"
-          ? (summary() as HTMLTextAreaElement).value
-          : richText().getText();
-      let fail!: () => void;
-      writeText.mockImplementationOnce(
-        (_id, _patch, options) =>
-          new Promise((resolve) => {
-            // IPC 送出後の失敗。再試行は実際の保存と同じく保存先を読む。
-            options!.draft!.dispatched = true;
-            fail = () => resolve({ persisted: false });
-          }),
-      );
-      const first = show();
-      type("B");
-      await act(async () => first.unmount());
-      expect(writeText).toHaveBeenCalledTimes(1);
-      const second = show();
-      if (order !== "未編集") type("C");
-      if (order === "保存開始済み") {
-        await advance(2000);
-        expect(writeText).toHaveBeenCalledTimes(1);
-      }
-      await act(async () => fail());
-      await advance(2000);
-      if (order === "未編集") {
-        expect(value()).toBe("B");
-        expect(persisted[field]).toContain("B");
-        expect(persisted.version).toBe(2);
-        expect(isDirty()).toBe(false);
-        return;
-      }
-      expect(value()).toBe("C");
-      expect(persisted[field]).toContain("C");
-      expect(persisted.version).toBe(2);
-      expect(isDirty()).toBe(false);
-      expect(screen.queryByTestId(conflictTestId)).toBeNull();
-      // 再試行でも別画面の失敗した下書きを消したり書き戻したりしない。
-      await act(async () => {
-        await expect(flushAllAutoSaves()).rejects.toThrow();
-      });
-      await act(async () => second.unmount());
-      show();
-      await advance(0);
-      expect(value()).toBe("B");
-      expect(screen.getByTestId(conflictTestId)).not.toBeNull();
-      expect(persisted[field]).toContain("C");
-      expect(writeText).toHaveBeenCalledTimes(2);
-      await clickReload();
-      expect(value()).toBe("C");
-      expect(isDirty()).toBe(false);
-    },
-  );
+  it("同じ commit で付け替えた詳細欄も、外れた欄の保存の決着まで出さない", async () => {
+    let done!: () => void;
+    writeText.mockImplementationOnce(
+      (_id, _patch, options) =>
+        new Promise((resolve) => {
+          options!.draft!.dispatched = true;
+          done = () => {
+            persisted = { ...persisted, summary: "B", version: 2 };
+            resolve({ persisted: true, version: 2 });
+          };
+        }),
+    );
+    const view = (key: number) => (
+      <div key={key}>
+        <CodexDetailContent entry={persisted} onDelete={vi.fn()} />
+      </div>
+    );
+    const { rerender } = render(view(1));
+    change(summary(), "B");
+    await act(async () => rerender(view(2)));
+    await advance(0);
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("codex-detail-content")).toBeNull();
+    await act(async () => done());
+    await advance(0);
+    expect(screen.getByTestId("codex-detail-content")).toBeTruthy();
+    expect(writeText).toHaveBeenCalledTimes(1);
+  });
 
   it("別名の確定後もメモの保存が終わるまで dirty を残す", async () => {
     render(detail("research"));
