@@ -1502,11 +1502,36 @@ fn cleanup_orphaned_staging_files(
         }
         let path = entry.path();
         // SQLite names the WAL and SHM after the resolved symlink target.
-        if !fs::symlink_metadata(&path)?.is_file()
-            || fs::canonicalize(&path)? == sidecar(&live, suffix)
-            || file_identity(&path)? == live_id
-        {
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_file() || fs::canonicalize(&path)? == sidecar(&live, suffix) {
             tracing::warn!("migration: skipping non-regular staging entry or live DB alias");
+            return Ok(());
+        }
+        #[cfg(unix)]
+        let links = std::os::unix::fs::MetadataExt::nlink(&meta);
+        #[cfg(windows)]
+        let links = {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+            let file = File::open(&path)?;
+            let mut info = std::mem::MaybeUninit::uninit();
+            // SAFETY: file owns the handle; only success initializes the output.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) }
+                == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            unsafe { info.assume_init() }.nNumberOfLinks
+        };
+        #[cfg(not(any(unix, windows)))]
+        let links = 0;
+        let aliases_live = file_identity(&path)? == live_id;
+        // Replacement would leave this alias indistinguishable from an orphan on reopen.
+        if upgrading && aliases_live && links == 2 {
+            return Err(io::Error::other("MIGRATION_LIVE_ALIAS: refusing replacement"));
+        }
+        if links != 1 || aliases_live {
+            tracing::warn!("migration: skipping hard-linked staging entry");
             return Ok(());
         }
         remove_file(path)
