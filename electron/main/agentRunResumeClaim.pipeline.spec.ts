@@ -1863,7 +1863,14 @@ const createTool = {
 };
 const createCall = { executionId, toolCallId: createTool.id };
 
-function reserveFixtureCodexWriter(f: RunFixture) {
+const updateTool = {
+  id: "update",
+  name: "update_codex_entry",
+  input: { id: "update-entry", summary: "S" },
+};
+const updateCall = { executionId, toolCallId: updateTool.id };
+
+function reserveFixtureCodexWriter(f: RunFixture, update = false) {
   const { projectId, chatSessionId } = f.scope;
   const checkpoint = JSON.parse(
     f.snapshot().run.checkpoint!,
@@ -1874,10 +1881,32 @@ function reserveFixtureCodexWriter(f: RunFixture) {
     params: [assistant.id, chatSessionId, assistant.createdAt],
   });
   const requestId = agentAuthorityRequestId({
-    ...createCall,
+    ...(update ? updateCall : createCall),
     projectId,
-    toolName: createTool.name,
+    toolName: update ? updateTool.name : createTool.name,
   });
+  if (update) {
+    const { id, summary } = updateTool.input;
+    const write = (grant: AgentAuthorityCapabilityGrant) =>
+      f.route("agent_codex_update", {
+        payload: {
+          ...updateCall,
+          projectId,
+          requestId,
+          eventUid: `${requestId}:event`,
+          sessionId: "writer-session",
+          origin: "ai-apply",
+          entryId: id,
+          baseVersion: 1,
+          summary,
+          canonicalPayload: { fields: ["summary"] },
+          chatMessageId: grant.chatMessageId,
+          agentAuthorityCapability: grant.capability,
+          mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+        },
+      });
+    return { id, write };
+  }
   const id = `codex-entry:${requestId}`;
   const { name, type } = createTool.input;
   const write = (grant: AgentAuthorityCapabilityGrant) =>
@@ -1977,37 +2006,58 @@ it("Codex 作成カードを ACK で再提示し、その回答の許可で同�
   ]);
 });
 
-it.each(["成功受領保存", "結果未着", "作成行だけに非公開 ID の露出"])(
-  "Codex 作成を確定し、結果未着または別カード待ちで中断する（%s）",
-  async (which) => {
+it.each([
+  ["作成", "成功受領保存"],
+  ["作成", "結果未着"],
+  ["作成", "作成行だけに非公開 ID の露出"],
+  ["更新", "成功受領保存"],
+  ["更新", "結果未着"],
+  ["更新", "更新行だけに非公開 ID の露出"],
+])(
+  "Codex %sを確定し、結果未着または別カード待ちで中断する（%s）",
+  async (operation, which) => {
+    const update = operation === "更新";
+    const tool = update ? updateTool : createTool;
+    const call = update ? updateCall : createCall;
     const saved = which !== "結果未着";
-    const invalidExposure = which === "作成行だけに非公開 ID の露出";
+    const invalidExposure = which.endsWith("非公開 ID の露出");
     const live = await openRunFixture({ responseSource: "approval" });
     const { projectId, expectedWorkspacePath } = live.scope;
-    await sendFixtureResponse(live, [createTool, saved ? writeTool : readTool]);
+    if (update)
+      fixtureSql(live.file, {
+        sql: "INSERT INTO codex_entries (id, project_id, version) VALUES (?, ?, 1)",
+        params: [updateTool.input.id, projectId],
+      });
+    await sendFixtureResponse(live, [tool, saved ? writeTool : readTool]);
     const send = vi
       .spyOn(live.native, "sendAgentMessage")
       .mockRejectedValue(new Error("再開判定では送信しない"));
-    const grant = await approveFixtureWrite(live, createCall);
-    const { id, write } = reserveFixtureCodexWriter(live);
+    const grant = await approveFixtureWrite(live, call);
+    const { id, write } = reserveFixtureCodexWriter(live, update);
     const checkpoint = () =>
       JSON.parse(live.snapshot().run.checkpoint!) as AgentRunCheckpointV1;
-    const writer = vi.spyOn(live.native, "agentCodexCreate");
+    const writer = vi.spyOn(
+      live.native,
+      update ? "agentCodexUpdate" : "agentCodexCreate",
+    );
     const { name, type } = createTool.input;
+    const version = update ? 2 : 1;
     expect(await write(grant)).toMatchObject({
       ok: true,
-      value: { entityId: id, version: 1 },
+      value: { entityId: id, version },
     });
     expect(
       fixtureSql(live.file, {
-        sql: "SELECT name, version FROM codex_entries WHERE project_id = ? AND id = ?",
+        sql: update
+          ? "SELECT summary, version FROM codex_entries WHERE project_id = ? AND id = ?"
+          : "SELECT name, version FROM codex_entries WHERE project_id = ? AND id = ?",
         params: [projectId, id],
         mode: "get",
       }),
-    ).toEqual([{ name, version: 1 }]);
+    ).toEqual([update ? { summary: "S", version: 2 } : { name, version: 1 }]);
     expect(JSON.parse(live.snapshot().run.tool_call_ledger)).toContainEqual(
       expect.objectContaining({
-        ...createCall,
+        ...call,
         capabilityState: "consumed",
         executionState: "committed",
       }),
@@ -2025,16 +2075,18 @@ it.each(["成功受領保存", "結果未着", "作成行だけに非公開 ID �
           operationId: live.turn.operationId,
           cut: {
             kind: "tool_result",
-            toolUseId: createTool.id,
-            content: JSON.stringify({ id, name, type }),
-            summary: `Created codex entry '${name}' (${type})`,
+            toolUseId: tool.id,
+            content: JSON.stringify(update ? { id } : { id, name, type }),
+            summary: update
+              ? `Updated codex entry ${id}`
+              : `Created codex entry '${name}' (${type})`,
             isError: false,
             tokensUsed: 7,
             exposure: invalidExposure
               ? [
                   {
                     entryId: id,
-                    entryVersion: 1,
+                    entryVersion: version,
                     appliedPhases: [],
                     released: false,
                   },
@@ -2047,7 +2099,7 @@ it.each(["成功受領保存", "結果未着", "作成行だけに非公開 ID �
       ? live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall)
       : undefined;
     if (pending) await readFixtureApproval(live);
-    // 作成の結果に非空の露出が付いた切れ目は保存されず、再開できない側に倒れる
+    // 作成・更新の結果に非空の露出が付いた切れ目は保存されず、再開できない側に倒れる
     // （checkpoint_write_failed）。保存前の拒否なので、容量の余裕に左右されない。
     const f = await interruptFixture(
       live,
@@ -2071,7 +2123,7 @@ it.each(["成功受領保存", "結果未着", "作成行だけに非公開 ID �
       return;
     }
     const fixed = {
-      toolUseId: createTool.id,
+      toolUseId: tool.id,
       content: fixedTexts.alreadyExecuted,
       summary: fixedTexts.alreadyExecuted,
       isError: false,
@@ -2105,7 +2157,7 @@ it.each(["成功受領保存", "結果未着", "作成行だけに非公開 ID �
     const plainDigest = sha256Hex(canonicalJson(checkpoint()));
     expect(f.snapshot().run.checkpoint_digest).toBe(
       saved
-        ? bindAdoptedCreateDigest(plainDigest, f.runId, [createTool.id])
+        ? bindAdoptedCreateDigest(plainDigest, f.runId, [tool.id])
         : plainDigest,
     );
     await expect(

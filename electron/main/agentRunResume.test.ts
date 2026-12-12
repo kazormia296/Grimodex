@@ -1735,30 +1735,40 @@ it("最後の turn の結果がすべて固定された場合は executionId を
   expect(f.adoptResume.mock.calls[0][6]).toBeUndefined();
 });
 
-it.each(["受領", "未着", "固定文のみ", "common.error", "再claim後に旧digest"])(
-  "別カード待ちで中断した Codex 作成：%s の照会・採用・再々開",
-  async (which) => {
+it.each(
+  ["受領", "未着", "固定文のみ", "common.error", "再claim後に旧digest"].flatMap(
+    (which) => [
+      { operation: "作成", which },
+      { operation: "更新", which },
+    ],
+  ),
+)(
+  "別カード待ちで中断した Codex $operation：$which の照会・採用・再々開",
+  async ({ operation, which }) => {
     const f = await batchFixture();
     const { pending } = waitForApproval(f);
-    const create = {
+    const update = operation === "更新";
+    const entry = {
       ...f.ledgerEntry,
-      name: "create_codex_entry",
-      toolCallId: "created",
-      canonicalArgs: { name: "N", type: "T" },
+      name: update ? "update_codex_entry" : "create_codex_entry",
+      toolCallId: update ? "updated" : "created",
+      canonicalArgs: update
+        ? { id: "entry", name: "N" }
+        : { name: "N", type: "T" },
       capabilityState: "consumed",
       executionState: "committed",
     } as const;
-    f.state.ledger.unshift(create);
+    f.state.ledger.unshift(entry);
     f.row.ledgerEntryCount++;
     const last = f.state.checkpoint.conversation.at(-1)!;
-    last.toolUseIds.unshift(create.toolCallId);
+    last.toolUseIds.unshift(entry.toolCallId);
     f.backend.agentRunReadInteractions.mockResolvedValue(
       JSON.stringify([
         {
           interactionId: "approved",
           kind: "approval",
           version: 1,
-          toolCallId: create.toolCallId,
+          toolCallId: entry.toolCallId,
           status: "resolved",
           resolution: "approved",
         },
@@ -1772,16 +1782,18 @@ it.each(["受領", "未着", "固定文のみ", "common.error", "再claim後に�
         },
       ]),
     );
-    const id = `codex-entry:${agentAuthorityRequestId({ projectId, ...create, toolName: create.name })}`;
+    const id = update
+      ? "entry"
+      : `codex-entry:${agentAuthorityRequestId({ projectId, ...entry, toolName: entry.name })}`;
     const fixed = fixedResult(
-      create.toolCallId,
+      entry.toolCallId,
       "alreadyExecuted",
       ja.alreadyExecuted,
     );
     if (which === "固定文のみ") last.results.push({ ...fixed, exposure: [] });
     else if (which === "common.error")
       last.results.push({
-        toolUseId: create.toolCallId,
+        toolUseId: entry.toolCallId,
         content: "Error: An error occurred",
         summary: "An error occurred",
         isError: true,
@@ -1789,9 +1801,13 @@ it.each(["受領", "未着", "固定文のみ", "common.error", "再claim後に�
       });
     else if (which !== "未着")
       last.results.push({
-        toolUseId: create.toolCallId,
-        content: JSON.stringify({ id, ...create.canonicalArgs }),
-        summary: "Created codex entry 'N' (T)",
+        toolUseId: entry.toolCallId,
+        content: JSON.stringify(
+          update ? { id } : { id, ...entry.canonicalArgs },
+        ),
+        summary: update
+          ? `Updated codex entry ${id}`
+          : "Created codex entry 'N' (T)",
         exposure: [],
         isError: false,
         tokensUsed: 7,
@@ -1876,7 +1892,7 @@ it.each(["受領", "未着", "固定文のみ", "common.error", "再claim後に�
               {
                 results: [
                   fixedResult(
-                    create.toolCallId,
+                    entry.toolCallId,
                     "alreadyExecuted",
                     en.alreadyExecuted,
                   ),

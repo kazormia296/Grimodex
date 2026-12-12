@@ -4,7 +4,10 @@ import { AGENT_RUN_START_LIMIT_CEILINGS } from "../shared/agentRunLimits.js";
 import type { ResumeJudgement } from "../shared/agentRunResumeJudge.js";
 import { isAgentRunReadRecord } from "../shared/agentRunResumeWire.js";
 import { AGENT_RUN_TOOL_EXPOSURE } from "../shared/agentRunToolExposure.js";
-import { isAlreadyExecuted } from "./agentRunAdoptedCreateDigest.js";
+import {
+  isAlreadyExecuted,
+  isCodexEntryWrite,
+} from "./agentRunAdoptedCreateDigest.js";
 import { agentAuthorityRequestId } from "./agentAuthorityRequestId.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import type { ApprovalLedgerAction } from "./agentRunReconcileApproval.js";
@@ -121,7 +124,7 @@ function hasValidLimits(value: unknown): boolean {
   );
 }
 
-function canResumeCreatedEntry(
+function canResumeCodexWrite(
   projectId: string,
   row: AgentRunLedgerEntry,
   args: Record<string, unknown>,
@@ -132,9 +135,12 @@ function canResumeCreatedEntry(
   const committed =
     row.capabilityState === "consumed" && row.executionState === "committed";
   if (!saved && action !== "fixed_executed") return true;
+  if (!committed) return false;
+  const update = row.name === "update_codex_entry";
+  const target = update ? String(args.id ?? "").trim() : "";
   const name = typeof args.name === "string" && args.name.trim();
   const type = typeof args.type === "string" && args.type.trim();
-  if (!committed || !name || !type) return false;
+  if (update ? !target || !target.isWellFormed() : !name || !type) return false;
   if (!saved) return true;
   if (
     (action !== "reuse_result" && action !== "fixed_executed") ||
@@ -155,6 +161,13 @@ function canResumeCreatedEntry(
   )
     return true;
 
+  // 改名の有無にかかわらず、更新の受領は承認対象の ID だけ。現在の項目を読み直さない。
+  if (update) {
+    return (
+      saved.content === JSON.stringify({ id: target }) &&
+      saved.summary === `Updated codex entry ${target}`
+    );
+  }
   const requestId = agentAuthorityRequestId({
     projectId,
     executionId: row.executionId,
@@ -272,11 +285,12 @@ export function foldBatchResume(input: {
         const reconciled = actionById.get(id);
         if (!reconciled) return stop("malformed");
         const saved = savedResults.get(id);
-        // 履歴の再利用でも固定文への置換でも、保存済みの作成結果を先に検証する。
+        // 履歴の再利用でも固定文への置換でも、保存済みの受領を先に検証する。
+        const codexWrite = isCodexEntryWrite(name);
         if (
-          name === "create_codex_entry" &&
+          codexWrite &&
           (stripIds.has(id) ||
-            !canResumeCreatedEntry(
+            !canResumeCodexWrite(
               projectId,
               matches[0],
               canonicalArgs,
@@ -293,7 +307,7 @@ export function foldBatchResume(input: {
             : "reuse_result";
         // 上で照合した受領の置換、またはその採用行の引継ぎだけを ACK の digest に結ぶ。
         if (
-          name === "create_codex_entry" &&
+          codexWrite &&
           saved &&
           (action === "fixed_executed" || input.adoptedCreateIds?.has(id))
         )
