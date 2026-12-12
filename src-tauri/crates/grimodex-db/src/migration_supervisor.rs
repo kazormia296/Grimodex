@@ -471,7 +471,7 @@ fn shadow_migrate(
                 "MIGRATION_SOURCE_INTEGRITY_FAILED: invalid staged image".into(),
             ));
         }
-        let db = Database::open_existing(&staged)?;
+        let db = Database::open_existing(existing_image(&staged)?)?;
         #[cfg(feature = "test-failpoints")]
         install_scene_ref_repair_failpoint(&db, failpoint)?;
         db.migrate_for_restore_preflight()?;
@@ -705,7 +705,7 @@ pub fn installed_image_token_from_sealed(
     schema_version: i32,
     migration_id: Option<String>,
 ) -> Result<InstalledImageToken, MigrationSupervisorError> {
-    let digest = sha256_file(sealed_path).map_err(|error| {
+    let digest = sha256_file(existing_image(sealed_path)?).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -983,7 +983,7 @@ fn create_migration_snapshot(
     // Scrubbing mutates the capture, so stage the future live DB first.
     snapshot.write_unscrubbed(staged)?;
     hit_failpoint(failpoint, Failpoint::AfterStagedCopy)?;
-    if let Some(error) = Database::open_existing(staged)?.quick_check()? {
+    if let Some(error) = Database::open_existing(existing_image(staged)?)?.quick_check()? {
         return Err(MigrationSupervisorError::Message(format!(
             "MIGRATION_SOURCE_INTEGRITY_FAILED: staged quick_check failed: {error}"
         )));
@@ -1113,7 +1113,7 @@ fn live_invariants_ok(db_path: &Path) -> Result<bool, MigrationSupervisorError> 
 
 /// Shared post-migrate verification used by Migration Supervisor and restore preflight.
 pub fn verify_migrated_db(path: &Path) -> anyhow::Result<()> {
-    let db = Database::new(path)?;
+    let db = Database::open_existing(existing_image(path)?)?;
     let version: i32 =
         db.with_conn(|conn| Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?))?;
     anyhow::ensure!(
@@ -1132,7 +1132,7 @@ pub fn verify_migrated_db(path: &Path) -> anyhow::Result<()> {
     })?;
     anyhow::ensure!(fk_violations == 0, "foreign_key_check reported violations");
     drop(db);
-    let _reopen = Database::new(path)?;
+    let _reopen = Database::open_existing(existing_image(path)?)?;
     Ok(())
 }
 
@@ -1207,7 +1207,10 @@ fn available_bytes(path: &Path) -> Option<u64> {
 /// sync the main DB file.
 pub fn seal_sqlite_image(db_path: &Path) -> Result<(), MigrationSupervisorError> {
     {
-        let conn = rusqlite::Connection::open(db_path)?;
+        let conn = rusqlite::Connection::open_with_flags(
+            existing_image(db_path)?,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
         let (busy, _log, _checkpointed): (i64, i64, i64) =
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -1297,11 +1300,15 @@ fn park_subprocess_failpoint_if_requested(
     }
 }
 
-fn staged_digest(path: &Path) -> io::Result<String> {
+fn existing_image(path: &Path) -> io::Result<&Path> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() || meta.len() == 0 {
         return Err(io::Error::other("MIGRATION_STAGED_CONFLICT: invalid image"));
     }
+    Ok(path)
+}
+
+fn staged_digest(path: &Path) -> io::Result<String> {
     for suffix in ["-wal", "-shm", "-journal"] {
         match fs::symlink_metadata(sidecar(path, suffix)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -1309,7 +1316,7 @@ fn staged_digest(path: &Path) -> io::Result<String> {
             Ok(_) => return Err(io::Error::other("MIGRATION_STAGED_CONFLICT: sidecar")),
         }
     }
-    sha256_file(path)
+    sha256_file(existing_image(path)?)
 }
 
 fn sha256_file(path: &Path) -> io::Result<String> {
