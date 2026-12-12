@@ -245,6 +245,8 @@ export function CodexDetailContent({
   );
   const [name, setName] = useState(entry.name);
   const [summary, setSummary] = useState(() => summaryDisplay(entry.summary));
+  // 空段落の文書は表示が空でも、生成の対象だった空文字・null とは区別する。
+  const [summaryEmpty, setSummaryEmpty] = useState(!entry.summary);
   const [notes, setNotes] = useState(
     !entry.notes || entry.notes === "{}" ? "" : entry.notes,
   );
@@ -425,6 +427,7 @@ export function CodexDetailContent({
       showStructural(latest, preserveName ? { name: true } : {});
       summaryRef.current = summaryDisplay(latest.summary);
       setSummary(summaryRef.current);
+      setSummaryEmpty(!latest.summary);
       contentRef.current =
         !latest.content || latest.content === "{}" ? "" : latest.content;
       const latestNotes =
@@ -1099,6 +1102,7 @@ export function CodexDetailContent({
       // 未保存で戻った同値の下書きも、古い土台だけでは成功にできない。
       summaryUncertainRef.current = draftBase.matches(value);
       setSummary(value);
+      setSummaryEmpty(value === "");
       markDirty();
     },
   });
@@ -1623,6 +1627,7 @@ export function CodexDetailContent({
   const handleSummaryChange = (value: string) => {
     reloadEditGenerationRef.current += 1;
     setSummary(value);
+    setSummaryEmpty(value === "");
     summaryRef.current = value;
     draftBase.edited.add("summary");
     markDirty();
@@ -1819,6 +1824,7 @@ export function CodexDetailContent({
             summaryOwner={summaryOwner}
             draftContextModeRef={draftContextModeRef}
             summary={summary}
+            summaryEmpty={summaryEmpty}
             onSummaryChange={handleSummaryChange}
             onContentChange={handleContentChange}
             onExternalSync={(content) => {

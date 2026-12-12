@@ -1519,6 +1519,15 @@ describe("Base 概要", () => {
       async (route) => {
         const plain = format === "D" ? '{"type":"doc"}' : "<甲>\n乙";
         const raw = format === "D" ? marked(plain) : "<甲>\r\n乙";
+        // Phase が 0 件の Timeline は空状態だけで、Base の表示欄がない。
+        insert(codexEntryPhases, {
+          id: "phase-1",
+          entryId: entry.id,
+          label: "段階",
+          version: 0,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        });
         const { panel, rerender } = show(route === "初期" ? raw : "A");
         if (route !== "初期") {
           advanceOutside("summary", raw);

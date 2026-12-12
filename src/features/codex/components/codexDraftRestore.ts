@@ -23,7 +23,7 @@ const FIELDS: readonly CodexTextField[] = ["summary", "content", "notes"];
 
 type Texts = Partial<Record<CodexTextField, string | null>>;
 
-function normalizeLF(value: string): string {
+export function normalizeLF(value: string): string {
   return value.replace(/\r\n?/g, "\n");
 }
 

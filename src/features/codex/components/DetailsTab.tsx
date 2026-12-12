@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
 import { CodexContentEditor } from "./CodexContentEditor";
+import { normalizeLF } from "./codexDraftRestore";
 import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
 import { extractPlainText } from "../prosemirrorTextExtractor";
@@ -69,6 +70,7 @@ interface DetailsTabProps {
   summaryOwner: SynopsisContentOwner;
   draftContextModeRef: React.RefObject<string>;
   summary: string;
+  summaryEmpty?: boolean;
   onSummaryChange: (value: string) => void;
   onContentChange: (
     content: string,
@@ -100,6 +102,7 @@ export function DetailsTab({
   summaryOwner,
   draftContextModeRef,
   summary,
+  summaryEmpty = summary === "",
   onSummaryChange,
   onContentChange,
   onExternalSync,
@@ -941,7 +944,8 @@ export function DetailsTab({
       ? previewResolvedState.summary
       : null;
   const hasPreviewSummary =
-    previewSummary != null && previewSummary !== baseSummary;
+    previewSummary != null &&
+    normalizeLF(previewSummary) !== normalizeLF(baseSummary);
 
   // Contentエディタのkeyとinitial content
   // - activePhaseContentMode: フェーズのcontentOverrideで初期化、フェーズ変更時に再マウント
@@ -1139,7 +1143,7 @@ export function DetailsTab({
           />
         )}
         {/* S5: hint when summary is empty but content exists */}
-        {summary === "" &&
+        {summaryEmpty &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (
@@ -1149,7 +1153,7 @@ export function DetailsTab({
           )}
         {/* M4: AI auto-generate button */}
         {!hideGenerateSummary &&
-          summary === "" &&
+          summaryEmpty &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (
