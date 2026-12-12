@@ -2279,6 +2279,16 @@ mod agent_runs_snapshot_tests {
         assert!(reason.contains("MIGRATION_STAGED_CONFLICT"), "{reason}");
     }
 
+    #[test]
+    fn agent_runs_migration_guard_same_length_change_before_replace() {
+        BEFORE_REPLACE.set(Some(remove_checkpoint_without_resizing));
+        let reason = expect_damaged_stage_refused();
+        assert!(
+            reason.contains("MIGRATION_STAGED_CONFLICT: sealed image changed"),
+            "{reason}"
+        );
+    }
+
     fn write_sidecars(staged: &Path) {
         for suffix in ["-wal", "-shm", "-journal"] {
             fs::write(sidecar(staged, suffix), b"orphan").unwrap();
