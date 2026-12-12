@@ -1,0 +1,52 @@
+{
+  "body": {
+    "input": {"type":"doc","content":[
+      {"type":"paragraph","attrs":{"lintDisabled":["x"]},"content":[
+        {"type":"text","text":"a😀b","marks":[{"type":"bold"}]},
+        {"type":"text","text":"H","marks":[{"type":"authorship","attrs":{"source":"human","manualOverride":true,"originalLength":1}}]},
+        {"type":"hardBreak"},
+        {"type":"mention","attrs":{"id":"m","label":"AB","kind":"codex","role":"target"}},
+        {"type":"text","text":"I","marks":[{"type":"authorship","attrs":{"source":"ai","model":"m0","chatMessageId":"01","traceId":"001","toolName":"t","toolVersion":"02"}}]},
+        {"type":"text","text":"xy","marks":[{"type":"italic"}]},
+        {"type":"text","text":"U","marks":[{"type":"authorship","attrs":{"source":"unknown","timestamp":"t0"}}]}
+      ]},
+      {"type":"paragraph","content":[{"type":"text","text":"rs"}]},
+      {"type":"codeBlock","attrs":{"language":"ts"},"content":[{"type":"text","text":"K\nL"}]},
+      {"type":"paragraph","content":[{"type":"text","text":"z"}]}
+    ]},
+    "rows": [
+      {"from":10,"to":13,"source":"human"},
+      {"from":8,"to":9,"source":"ai"},
+      {"from":1,"to":7,"source":"ai","timestamp":"t1","model":"p/m","chatMessageId":"00042","traceId":"9007199254740993"}
+    ],
+    "outcomes": ["New","FullyCovered","FillUnmarked"],
+    "candidate": {"type":"doc","content":[
+      {"type":"paragraph","attrs":{"lintDisabled":["x"]},"content":[
+        {"type":"text","text":"a","marks":[{"type":"bold"}]},
+        {"type":"text","text":"😀b","marks":[{"type":"bold"},{"type":"authorship","attrs":{"source":"ai","timestamp":"t1","model":"p/m","chatMessageId":"00042","traceId":"9007199254740993","toolName":null,"toolVersion":null,"manualOverride":false,"originalLength":null}}]},
+        {"type":"text","text":"H","marks":[{"type":"authorship","attrs":{"source":"human","manualOverride":true,"originalLength":1}}]},
+        {"type":"hardBreak"},
+        {"type":"mention","attrs":{"id":"m","label":"AB","kind":"codex","role":"target"}},
+        {"type":"text","text":"I","marks":[{"type":"authorship","attrs":{"source":"ai","model":"m0","chatMessageId":"01","traceId":"001","toolName":"t","toolVersion":"02"}}]},
+        {"type":"text","text":"x","marks":[{"type":"italic"},{"type":"authorship","attrs":{"source":"ai","timestamp":"t1","model":"p/m","chatMessageId":"00042","traceId":"9007199254740993","toolName":null,"toolVersion":null,"manualOverride":false,"originalLength":null}}]},
+        {"type":"text","text":"y","marks":[{"type":"italic"}]},
+        {"type":"text","text":"U","marks":[{"type":"authorship","attrs":{"source":"unknown","timestamp":"t0"}}]}
+      ]},
+      {"type":"paragraph","content":[{"type":"text","text":"r"},{"type":"text","text":"s","marks":[{"type":"authorship","attrs":{"source":"human","timestamp":null,"model":null,"chatMessageId":null,"traceId":null,"toolName":null,"toolVersion":null,"manualOverride":false,"originalLength":null}}]}]},
+      {"type":"codeBlock","attrs":{"language":"ts"},"content":[{"type":"text","text":"K\n","marks":[{"type":"authorship","attrs":{"source":"human","timestamp":null,"model":null,"chatMessageId":null,"traceId":null,"toolName":null,"toolVersion":null,"manualOverride":false,"originalLength":null}}]},{"type":"text","text":"L"}]},
+      {"type":"paragraph","content":[{"type":"text","text":"z"}]}
+    ]}
+  },
+  "basic": {
+    "input": {"type":"doc","content":[{"type":"paragraph","content":[
+      {"type":"text","text":"ab"},{"type":"text","text":"X","marks":[{"type":"code"}]},{"type":"text","text":"cdZ"}
+    ]}]},
+    "rows": [{"from":1,"to":4,"source":"ai"},{"from":4,"to":5,"source":"unknown"}],
+    "outcomes": ["Excluded","New"],
+    "candidate": {"type":"doc","content":[{"type":"paragraph","content":[
+      {"type":"text","text":"ab"},{"type":"text","text":"X","marks":[{"type":"code"}]},{"type":"text","text":"c"},
+      {"type":"text","text":"d","marks":[{"type":"authorship","attrs":{"source":"unknown","timestamp":null,"model":null,"chatMessageId":null,"traceId":null,"toolName":null,"toolVersion":null,"manualOverride":false,"originalLength":null}}]},
+      {"type":"text","text":"Z"}
+    ]}]}
+  }
+}
