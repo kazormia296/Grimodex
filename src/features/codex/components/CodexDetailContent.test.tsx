@@ -280,7 +280,7 @@ describe("CodexDetailContent draft integrity", () => {
   });
 
   it.each(['{"type":"doc"}', "<甲>\n\n乙", "", null])(
-    "保存行の形式を編集欄でも保ち、表示だけでは保存しない (%s)",
+    "保存行の形式を保ち、編集欄は平文で表示して保存しない (%s)",
     (plain) => {
       const summary = plain === null ? null : summaryDocFromPlain(plain);
       render(
@@ -289,7 +289,7 @@ describe("CodexDetailContent draft integrity", () => {
           onDelete={vi.fn()}
         />,
       );
-      expect(screen.getByTestId("draft-summary")).toHaveValue(summary ?? "");
+      expect(screen.getByTestId("draft-summary")).toHaveValue(plain ?? "");
       expect(screen.getByTestId("stored-summary").textContent).toBe(
         summary ?? "",
       );
@@ -630,7 +630,7 @@ describe("CodexDetailContent draft integrity", () => {
     await waitFor(() =>
       expect(screen.getByTestId("draft-name")).toHaveValue("Next entry"),
     );
-    expect(screen.getByTestId("draft-summary")).toHaveValue(nextEntry.summary);
+    expect(screen.getByTestId("draft-summary")).toHaveValue("Next summary");
     expect(screen.getByTestId("draft-content")).toHaveTextContent(
       "next-content",
     );

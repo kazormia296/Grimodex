@@ -603,7 +603,7 @@ describe("DetailsTab Phase preview", () => {
     },
   );
 
-  it("上書きが無い Phase の入力欄は base の保存値を継承し、対照は平文で表示する", () => {
+  it("上書きが無い Phase の入力欄は base の平文を継承し、対照も平文で表示する", () => {
     const plain = '{"type":"doc"}';
     phaseState.phasesByEntry = {
       "entry-1": [{ ...phase, summaryOverride: null }],
@@ -612,14 +612,14 @@ describe("DetailsTab Phase preview", () => {
       <DetailsTab
         entry={{ ...entry, summary: summaryDocFromPlain(plain) }}
         draftContextModeRef={{ current: entry.contextMode }}
-        summary={summaryDocFromPlain(plain)}
+        summary={plain}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
       />,
     );
     expect(
       screen.getByPlaceholderText("このフェーズ以降の概要..."),
-    ).toHaveValue(summaryDocFromPlain(plain));
+    ).toHaveValue(plain);
     expect(screen.getByText(`Base: ${plain}`)).toBeInTheDocument();
   });
 
@@ -630,7 +630,7 @@ describe("DetailsTab Phase preview", () => {
       <DetailsTab
         entry={{ ...entry, summary: summaryDocFromPlain(summary) }}
         draftContextModeRef={{ current: entry.contextMode }}
-        summary={summaryDocFromPlain(summary)}
+        summary={summary}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
       />,
@@ -657,7 +657,7 @@ describe("DetailsTab Phase preview", () => {
         <DetailsTab
           entry={{ ...entry, summary: summaryDocFromPlain(summary) }}
           draftContextModeRef={{ current: entry.contextMode }}
-          summary={summaryDocFromPlain(summary)}
+          summary={summary}
           onSummaryChange={vi.fn()}
           onContentChange={vi.fn()}
         />,
