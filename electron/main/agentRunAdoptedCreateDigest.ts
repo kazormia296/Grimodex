@@ -3,6 +3,11 @@ import type { AgentRunAdoptLedger } from "./agentRunAdoptBatch.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
+// 既存の採用記録（adoptedCreateIds）に、作成と同じ条件で更新の call も束縛する。
+export function isCodexEntryWrite(name: string): boolean {
+  return name === "create_codex_entry" || name === "update_codex_entry";
+}
+
 export function isAlreadyExecuted(content: unknown): boolean {
   return Object.values(AGENT_RUN_FIXED_TEXT_LOCALES).some(
     ({ alreadyExecuted }) => content === alreadyExecuted,
@@ -14,17 +19,17 @@ export function fixedCreateCallIds(
   checkpoint: Pick<AgentRunCheckpointV1, "conversation">,
   ledger: AgentRunAdoptLedger,
 ): string[] {
-  const creates = new Map(
+  const writes = new Map(
     ledger
-      .filter(({ name }) => name === "create_codex_entry")
+      .filter(({ name }) => isCodexEntryWrite(name))
       .map(({ executionId, toolCallId }) => [toolCallId, executionId]),
   );
   const ids: string[] = [];
-  if (creates.size) {
+  if (writes.size) {
     for (const { executionId, results } of checkpoint.conversation) {
       for (const { toolUseId, content, exposure } of results) {
         if (
-          creates.get(toolUseId) === executionId &&
+          writes.get(toolUseId) === executionId &&
           Array.isArray(exposure) &&
           exposure.length === 0 &&
           isAlreadyExecuted(content)

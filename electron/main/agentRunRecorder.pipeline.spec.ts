@@ -1765,30 +1765,42 @@ describe("AgentRun recorder against the real Native addon", () => {
     {
       label: "残りの cut を記録",
       writeCuts: true,
-      create: false,
+      toolName: "update_foreshadow",
       receipt: false,
     },
     {
       label: "cut を書かずに再中断",
       writeCuts: false,
-      create: false,
+      toolName: "update_foreshadow",
       receipt: false,
     },
     {
       label: "Codex 作成・成功受領保存済み",
       writeCuts: true,
-      create: true,
+      toolName: "create_codex_entry",
       receipt: true,
     },
     {
       label: "Codex 作成・確定後の結果未着",
       writeCuts: true,
-      create: true,
+      toolName: "create_codex_entry",
+      receipt: false,
+    },
+    {
+      label: "Codex 更新・成功受領保存済み",
+      writeCuts: true,
+      toolName: "update_codex_entry",
+      receipt: true,
+    },
+    {
+      label: "Codex 更新・確定後の結果未着",
+      writeCuts: true,
+      toolName: "update_codex_entry",
       receipt: false,
     },
   ])(
     "台帳のある回を実 Native で adopt する（$label）",
-    async ({ writeCuts, create, receipt }) => {
+    async ({ writeCuts, toolName, receipt }) => {
       const { native, recorder, turn, runId, digest } = await openFixture({
         w0: {
           userCreatedAt: "2026-12-03T03:00:00.000Z",
@@ -1808,8 +1820,13 @@ describe("AgentRun recorder against the real Native addon", () => {
         },
       });
       const call = { executionId: "execution", toolCallId: "write" };
-      const toolName = create ? "create_codex_entry" : "update_foreshadow";
-      const input = create ? { name: "N", type: "character" } : {};
+      const create = toolName === "create_codex_entry";
+      const update = toolName === "update_codex_entry";
+      const input = create
+        ? { name: "N", type: "character" }
+        : update
+          ? { id: "entry", name: "N" }
+          : {};
       const toolUses = [
         { id: call.toolCallId, name: toolName, input },
         { id: "read", name: "get_scene", input: { sceneId: "s" } },
@@ -1879,11 +1896,18 @@ describe("AgentRun recorder against the real Native addon", () => {
         executionState: "committed",
       });
       if (receipt) {
-        const id = `codex-entry:${agentAuthorityRequestId({ projectId: turn.projectId, toolName, ...call })}`;
+        const body = update
+          ? { id: "entry" }
+          : {
+              id: `codex-entry:${agentAuthorityRequestId({ projectId: turn.projectId, toolName, ...call })}`,
+              ...input,
+            };
         await expect(
           recorder.recordCheckpointCut(turn, {
-            ...record(JSON.stringify({ id, ...input }), call.toolCallId),
-            summary: "Created codex entry 'N' (character)",
+            ...record(JSON.stringify(body), call.toolCallId),
+            summary: update
+              ? "Updated codex entry entry"
+              : "Created codex entry 'N' (character)",
             exposure: [],
           }),
         ).resolves.toBe("recorded");
@@ -1947,6 +1971,12 @@ describe("AgentRun recorder against the real Native addon", () => {
         expect.objectContaining({
           toolCallId: "write",
           executionState: "committed",
+          ...(update && {
+            executionId: call.executionId,
+            name: toolName,
+            canonicalArgs: input,
+            capabilityState: "consumed",
+          }),
         }),
       );
       const candidate = await readCandidate();
@@ -1963,6 +1993,10 @@ describe("AgentRun recorder against the real Native addon", () => {
         candidate.batch,
       )!;
       expect(adopted).toEqual(candidate.adopted);
+      if (update)
+        expect(candidate.adoptedCreateIds).toEqual(
+          receipt ? [call.toolCallId] : [],
+        );
       const savedFixed = receipt
         ? { ...fixedResult, exposure: [] }
         : fixedResult;
@@ -2070,7 +2104,7 @@ describe("AgentRun recorder against the real Native addon", () => {
         reason: "injection_awaiting",
       });
 
-      if (create)
+      if (create || update)
         await expect(
           recorder.recordCheckpointCut(resumeTurn, {
             kind: "injection",
@@ -2109,7 +2143,8 @@ describe("AgentRun recorder against the real Native addon", () => {
       } else {
         await expect(readCandidate()).resolves.toEqual({
           kind: "stop",
-          reason: create ? "records_incomplete" : "injection_awaiting",
+          reason:
+            create || update ? "records_incomplete" : "injection_awaiting",
           markHidden: false,
         });
       }
