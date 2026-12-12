@@ -29,6 +29,7 @@ import {
   captureWorkspaceWriteScope,
 } from "@/features/concurrency/mutationAuthority";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { useAutoSave } from "@/hooks/useAutoSave";
@@ -411,8 +412,22 @@ function OwnedCodexDetail({
       (row, field, from) => {
         if (!ownsDraft()) return;
         reflectVerifiedEntry(row);
-        if (from !== undefined)
+        if (from !== undefined) {
           confirmWrite(from, row.version, field === "content");
+        } else if (
+          field === "summary" &&
+          loadedVersionRef.current === entry.version &&
+          (Object.keys(row) as (keyof CodexEntry)[]).every(
+            (key) =>
+              key === "version" ||
+              key === "updatedAt" ||
+              key === "summary" ||
+              row[key] === entry[key],
+          )
+        ) {
+          // 同値の概要以外も表示元と一致した。自分の書込みとしては通知しない。
+          loadedVersionRef.current = row.version;
+        }
       },
     ),
   );
@@ -836,6 +851,13 @@ function OwnedCodexDetail({
                 result.cause.nativeMismatch
               )
             ) {
+              // 再読が失敗すると API の再索引を通らず、同値の再試行でも書き直さない。
+              if (
+                attempt.receipt !== undefined &&
+                (patch.summary !== undefined || patch.content !== undefined) &&
+                ownsDraft()
+              )
+                scheduleCodexIndex(entry.id);
               for (const field of Object.keys(patch) as Array<
                 keyof typeof patch
               >)
