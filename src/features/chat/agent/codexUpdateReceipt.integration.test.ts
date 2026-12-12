@@ -1,6 +1,12 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import i18next from "i18next";
+import type { CreateResumeFixture } from "../../../../electron/test-fixtures/codexCreateResumeDriver";
+import { AGENT_RUN_FIXED_TEXT_LOCALES as locales } from "../../../../electron/shared/agentRunFixedTextLocales";
+import { createGuardedExecuteTool } from "@/application/chat/chatAgentToolHandlers";
+import { createAssistantRowReservation } from "@/application/chat/chatAssistantRowReservation";
+import { beginAgentApproval } from "@/lib/agentApprovalApi";
+import { rebuildAgentLoopResume } from "./agentLoopResume";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { projectCodexWrite } from "@/features/agent-writes/codex";
 import * as api from "@/features/codex/api";
@@ -30,6 +36,14 @@ const { native, nativeCreate, journal, index, ime, notify } = vi.hoisted(
     notify: vi.fn(),
   }),
 );
+vi.mock("@/application/chat/agentApprovalAvailability", () => ({
+  AGENT_APPROVAL_ENABLED: true,
+}));
+vi.mock("@/lib/agentApprovalApi", () => ({
+  beginAgentApproval: vi.fn(),
+  onAgentApprovalChanged: () => () => {},
+  getAgentApproval: async () => ({ kind: "unavailable" }),
+}));
 vi.mock("../contextBuilder", async (original) => ({
   ...(await original<typeof import("../contextBuilder")>()),
   ensureTokenizer: async () => {},
@@ -226,6 +240,32 @@ it.each([
   );
 });
 
+it.each(["一覧失敗", "追い越し", "個別失敗"])(
+  "一覧に古い行が残っても更新前の OCC ではなく確定後の個別版を使う：%s",
+  async (mode) => {
+    const first = deferred<api.CodexEntry[]>();
+    if (mode === "一覧失敗") list().mockRejectedValueOnce(new Error("list"));
+    else
+      list().mockReturnValueOnce(first.promise).mockResolvedValueOnce([before]);
+    if (mode === "個別失敗") version().mockRejectedValue(new Error("read"));
+    const pending = update(true);
+    if (mode !== "一覧失敗") {
+      await vi.waitFor(() => expect(list()).toHaveBeenCalledOnce());
+      await useCodexStore.getState().search("");
+      first.resolve([row]);
+    }
+    expect(await pending).toStrictEqual(
+      mode === "個別失敗" ? failure() : success(true),
+    );
+    expect(useCodexStore.getState().entries).toEqual([before]);
+    expect(version().mock.calls).toEqual([
+      ["p", id],
+      ["p", id],
+    ]);
+    expect(native).toHaveBeenCalledOnce();
+  },
+);
+
 it("request ID 算出中に未読込から既定作品へ変わったら書かない", async () => {
   publishCurrentProjectId(null);
   const pending = update(true);
@@ -370,6 +410,235 @@ it("同じ toolCallId を使う別 execution の確定版を先発に流用し�
   expect(native).toHaveBeenCalledTimes(2);
   expect(version()).toHaveBeenCalledTimes(4);
 });
+
+for (const reissue of [false, true]) {
+  for (const rename of [false, true]) {
+    it.each([false, true])(
+      `更新を一度だけ確定し、受領を再々開する（再提示=${reissue}、改名=${rename}、履歴=%s）`,
+      async (completedTurn) => {
+        const { createResumeFixture } = await vi.importActual<{
+          createResumeFixture: CreateResumeFixture;
+        }>("../../../../electron/test-fixtures/codexCreateResume");
+        const main = createResumeFixture("p", grant.chatMessageId);
+        const call = {
+          id: "call",
+          name: tool,
+          input: rename ? { id, name: "N" } : params,
+        };
+        const card = {
+          id: "card",
+          name: "update_foreshadow",
+          input: { id: "f", title: "F", baseVersion: 1 },
+        };
+        const read = { id: "read", name: "get_scene", input: { sceneId: "s" } };
+        // 再提示時は未承認の別書込みが未実行に固定されるため、同じ応答では読みで止める。
+        const uses = completedTurn ? [call] : [call, reissue ? read : card];
+        main.response(grant.executionId, uses);
+        const assistant = {
+          ...main.checkpoint.origin.assistant,
+          role: "assistant" as const,
+          sessionId: "s",
+          content: "",
+        };
+        const addMessage = vi.fn<typeof import("../chatApi").addMessage>();
+        const reservation = createAssistantRowReservation({
+          chatApi: { addMessage, listMessages: async () => [assistant] },
+          message: main.checkpoint.origin.assistant,
+          resume: { alreadyReserved: true },
+          getSessionId: () => "s",
+          getMessages: () => [assistant],
+          assertCurrent: vi.fn(),
+          writeGuards: [],
+          debugLog: { warn: vi.fn() },
+          errorDetail: String,
+        });
+        let controller = new AbortController();
+        let approved = !reissue;
+        let replay = false;
+        const begin = vi.mocked(beginAgentApproval);
+        begin.mockImplementation(async ({ toolCallId }) => {
+          if (toolCallId === call.id && approved) {
+            main.interaction(call.id, "approved");
+            return { kind: "approved", interactionId: "first", grant };
+          }
+          if (replay) {
+            main.interaction(toolCallId, "rejected");
+            return { kind: "rejected" };
+          }
+          main.interaction(toolCallId, "pending");
+          controller.abort();
+          return { kind: "aborted" };
+        });
+        native.mockImplementation(() => {
+          main.commit(call.id);
+          return commit;
+        });
+        const execute = createGuardedExecuteTool({
+          executeTool: async (name, toolCallId, input, auth) => {
+            if (toolCallId === read.id) {
+              if (!replay) controller.abort();
+              return {
+                name,
+                toolCallId,
+                content: "S",
+                summary: "S",
+                tokensUsed: 1,
+              };
+            }
+            return executeTool(name, toolCallId, input, auth, {
+              includeSourceBasis: true,
+            });
+          },
+          assertTurnAuthority: vi.fn(),
+          handleAskUserTool: () => null,
+          runResearchSubagent: () => null,
+          beforeExecute: reservation.before,
+          fullyInjectedIds: new Set(),
+          chatMessageId: grant.chatMessageId,
+          approval: {
+            projectId: "p",
+            getConversationId: () => "s",
+            getExecutionId: () =>
+              main.checkpoint.conversation.at(-1)!.executionId,
+            getSignal: () => controller.signal,
+            abortTurn: () => controller.abort(),
+          },
+        });
+        const send = vi
+          .fn<AgentLoopOptions["sendToLLM"]>()
+          .mockResolvedValueOnce({
+            stopReason: "tool_use",
+            blocks: uses.map((use) => ({ type: "tool_use", ...use })),
+          });
+        if (completedTurn)
+          send.mockImplementationOnce(async () => {
+            main.response("next", [card]);
+            return {
+              stopReason: "tool_use",
+              blocks: [{ type: "tool_use", ...card }],
+            };
+          });
+        send.mockResolvedValue({ stopReason: "end_turn", blocks: [] });
+        const options: AgentLoopOptions = {
+          messages: [],
+          tokenBudget: 4000,
+          callLimitMessage: "C",
+          tokenBudgetMessage: "T",
+          onProgress: vi.fn(),
+          onTextChunk: vi.fn(),
+          tools: [call, card, read].map(({ name }) => ({
+            name,
+            description: "T",
+            inputSchema: { type: "object", properties: {}, required: [] },
+          })),
+          executeTool: execute,
+          shouldAbort: () => controller.signal.aborted,
+          sendToLLM: send,
+          onCheckpoint: (cut) =>
+            main.cut(
+              cut.kind === "counters"
+                ? {
+                    ...cut,
+                    counters: { ...main.checkpoint.counters, ...cut.counters },
+                  }
+                : cut,
+            ),
+        };
+        let generation = 1;
+        const resume = async (language: keyof typeof locales) => {
+          const batch = await main.resume(language, ++generation);
+          controller = new AbortController();
+          return runAgentLoop({
+            ...options,
+            ...rebuildAgentLoopResume({
+              ...batch,
+              currentLimits: batch.savedLimits,
+              callLimitMessage: "C",
+              tokenBudgetMessage: "T",
+            }),
+          });
+        };
+        expect((await runAgentLoop(options)).stoppedReason).toBe("aborted");
+        if (reissue) {
+          expect(native).not.toHaveBeenCalled();
+          approved = true;
+          expect((await resume("ja")).stoppedReason).toBe("aborted");
+        }
+        expect(native).toHaveBeenCalledOnce();
+        expect(main.checkpoint.conversation).toHaveLength(
+          completedTurn ? 2 : 1,
+        );
+        const { summary, tokensUsed } = success(true);
+        const receipt = {
+          toolUseId: call.id,
+          content: JSON.stringify({ id }),
+          summary,
+          tokensUsed,
+          isError: false,
+          exposure: [],
+        };
+        expect(main.checkpoint.conversation[0].results).toStrictEqual([
+          receipt,
+        ]);
+        if (rename) {
+          useCodexStore.setState({
+            entries: [{ ...row, name: "manual", type: "other", version: 3 }],
+          });
+        } else {
+          list().mockResolvedValueOnce([{ ...before, version: 3 }]);
+          await history().undo();
+          expect(journal).toHaveBeenCalledExactlyOnceWith({
+            payload: expect.objectContaining({
+              journalId: "new",
+              direction: "undo",
+            }),
+          });
+        }
+        version().mockResolvedValue(3);
+        // 日本語で採用・ACK・注入後に再度中断し、英語で同じ回を続ける。
+        await main.resume("ja", ++generation);
+        expect(main.checkpoint.conversation[0].results).toStrictEqual([
+          completedTurn
+            ? receipt
+            : {
+                ...receipt,
+                content: locales.ja.alreadyExecuted,
+                summary: locales.ja.alreadyExecuted,
+                tokensUsed: 0,
+              },
+        ]);
+        replay = true;
+        const result = await resume("en");
+        expect(result.stoppedReason).toBe("completed");
+        expect(
+          send.mock.calls
+            .at(-1)![0]
+            .filter((m) => m.role === "tool_result" && m.toolUseId === call.id),
+        ).toStrictEqual([
+          {
+            role: "tool_result",
+            toolUseId: call.id,
+            content: completedTurn
+              ? receipt.content
+              : locales.en.alreadyExecuted,
+            isError: false,
+          },
+        ]);
+        expect(
+          result.toolCallRecords
+            .filter((r) => r.name === tool)
+            .map((r) => r.resultSummary),
+        ).toEqual([completedTurn ? summary : locales.en.alreadyExecuted]);
+        expect(addMessage).not.toHaveBeenCalled();
+        expect(
+          begin.mock.calls.filter(([c]) => c.toolCallId === call.id),
+        ).toHaveLength(reissue ? 2 : 1);
+        expect(native).toHaveBeenCalledOnce();
+        expect(version()).toHaveBeenCalledTimes(2);
+      },
+    );
+  }
+}
 
 for (const resumed of [false, true]) {
   it.each([

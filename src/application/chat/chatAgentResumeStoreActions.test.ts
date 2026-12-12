@@ -1060,6 +1060,90 @@ it("batch の claim が not_resumable なら ACK せず、モデルにも送信�
   expect(mocks.send).not.toHaveBeenCalled();
 });
 
+it.each([true, false])(
+  "Codex 更新の再提示は既存 assistant 行の ID と時刻を照合する（一致: %s）",
+  async (matches) => {
+    mocks.approvalEnabled = true;
+    const batch = agentResumeBatch();
+    const executionId = "update-exec";
+    batch.turns = [
+      {
+        executionId,
+        text: "",
+        thinkingBlocks: [],
+        toolUses: [
+          {
+            id: "update",
+            name: "update_codex_entry",
+            input: { id: "e", name: "N" },
+          },
+        ],
+        results: [],
+      },
+    ];
+    claimBatch(batch);
+    Object.assign(storedReply(), {
+      content: "",
+      metadata: null,
+      createdAt: matches ? assistant.createdAt : time("05"),
+    });
+    const invoke = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (command, request) =>
+      command === AGENT_APPROVAL_BEGIN_COMMAND
+        ? {
+            kind: "approved",
+            interactionId: "approval",
+            grant: {
+              executionId,
+              chatMessageId: assistant.id,
+              capability: "cap",
+              mainOwnedProvenanceId: "origin",
+            },
+          }
+        : invoke(command, request),
+    );
+    const { resume } = await setup();
+    const original = structuredClone(db);
+    await resume!();
+    if (!matches) {
+      expect(events()).toEqual(["resume_ack", "closed"]);
+      expect(
+        mocks.invoke.mock.calls.some(
+          ([cmd]) => cmd === AGENT_APPROVAL_BEGIN_COMMAND,
+        ),
+      ).toBe(false);
+      expect(mocks.tool).not.toHaveBeenCalled();
+      expect(mocks.add).not.toHaveBeenCalled();
+      expect(mocks.send).not.toHaveBeenCalled();
+      expect(db).toEqual(original);
+      return;
+    }
+    expect(mocks.tool).toHaveBeenCalledOnce();
+    expect(mocks.tool.mock.calls[0].slice(0, 2)).toEqual([
+      "update_codex_entry",
+      "update",
+    ]);
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expect(db.filter(({ role }) => role === "assistant")).toEqual([
+      expect.objectContaining(assistant),
+    ]);
+    expect(
+      mocks.add.mock.calls.filter(([, role]) => role === "assistant"),
+    ).toEqual([
+      [
+        "session",
+        "assistant",
+        "続き",
+        expect.objectContaining({
+          ...assistant,
+          replaceReservedAssistant: true,
+          requireReservedAssistantCreatedAt: true,
+        }),
+      ],
+    ]);
+  },
+);
+
 it("再開した承認のカードは batch の最後の応答の executionId で開く", async () => {
   mocks.approvalEnabled = true;
   const batch = agentResumeBatch();
