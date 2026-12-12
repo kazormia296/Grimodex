@@ -282,6 +282,35 @@ describe("DetailsTab Base の概要生成", () => {
     },
   );
 
+  it.each([true, false])(
+    "R3 詳細欄が空段落を平文化しても生成とヒントを出さない (readOnly=%s)",
+    async (readOnly) => {
+      const panel = (id: string, summary: string) => (
+        <CodexDetailContent
+          entry={{ ...base, id, summary }}
+          onDelete={vi.fn()}
+          readOnly={readOnly}
+        />
+      );
+      const raw = summaryDocFromPlain("");
+      const view = render(panel(base.id, raw));
+      const expectEmptyDocument = () => {
+        expect(screen.getByTestId("codex-detail-summary")).toHaveValue("");
+        expect(screen.queryByTestId(buttonId)).toBeNull();
+        expect(
+          screen.queryByText(i18next.t("codex.detail.summaryHint")),
+        ).toBeNull();
+      };
+      expectEmptyDocument();
+      view.rerender(panel("entry-2", ""));
+      if (!readOnly) expect(screen.getByTestId(buttonId)).toBeEnabled();
+      view.rerender(panel(base.id, raw));
+      await act(async () => screen.queryByTestId(buttonId)?.click());
+      expect(generate).not.toHaveBeenCalled();
+      expectEmptyDocument();
+    },
+  );
+
   it.each(['{"type":"doc"}', "<甲>\n\n乙", "", null])(
     "読み取り専用の Base は平文で表示する (%s)",
     (plain) => {
@@ -621,6 +650,47 @@ describe("DetailsTab Phase preview", () => {
       screen.getByPlaceholderText("このフェーズ以降の概要..."),
     ).toHaveValue(plain);
     expect(screen.getByText(`Base: ${plain}`)).toBeInTheDocument();
+  });
+
+  it.each(["平文", "文書"])(
+    "R4 Base と Phase の改行が同じなら二段表示しない（%s）",
+    (format) => {
+      const text = "甲\r\n乙\r丙";
+      const raw = format === "文書" ? summaryDocFromPlain(text) : text;
+      phaseState.phasesByEntry = {
+        "entry-1": [{ ...phase, summaryOverride: raw }],
+      };
+      useCodexStore.setState({ previewPhaseByEntry: { [entry.id]: phase.id } });
+      const { container } = render(
+        <CodexDetailContent
+          entry={{ ...entry, summary: raw }}
+          onDelete={vi.fn()}
+        />,
+      );
+      expect(container.textContent).not.toContain("Base:");
+      expect(screen.getByTestId("codex-detail-summary")).toHaveValue(
+        "甲\n乙\n丙",
+      );
+      expect(phaseState.updatePhase).not.toHaveBeenCalled();
+    },
+  );
+
+  it("R4 Base の入力だけが CRLF でも Phase の LF と同じなら差分を出さない", () => {
+    phaseState.phasesByEntry = {
+      "entry-1": [{ ...phase, summaryOverride: "甲\n乙" }],
+    };
+    useCodexStore.setState({ previewPhaseByEntry: { [entry.id]: phase.id } });
+    render(
+      <DetailsTab
+        entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
+        summary={"甲\r\n乙"}
+        onSummaryChange={vi.fn()}
+        onContentChange={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText(/^Base:/)).toBeNull();
+    expect(screen.getByTestId("codex-detail-summary")).toBeInTheDocument();
   });
 
   it("同じ平文の Phase プレビューと文書の base を差分として表示しない", () => {

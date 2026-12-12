@@ -93,6 +93,7 @@ type Append = { opType: string; entityId: string; payload: string };
 let log: Write[];
 let previousToasts: Set<ReturnType<typeof toast.getHistory>[number]>;
 let afterWrite: (() => void) | undefined;
+let failNextEntryRead: boolean;
 let holdReply: Promise<void> | undefined;
 let summaryReply: Promise<string> | undefined;
 let summaryRequests: number;
@@ -211,6 +212,7 @@ const row = () =>
 beforeEach(async () => {
   db = new sqlite.DatabaseSync(":memory:");
   log = [];
+  failNextEntryRead = false;
   afterWrite = undefined;
   holdReply = undefined;
   summaryReply = undefined;
@@ -270,6 +272,13 @@ beforeEach(async () => {
         },
       ) => {
         if (command === "db_execute") {
+          if (
+            failNextEntryRead &&
+            /from "codex_entries"/i.test(args?.sql ?? "")
+          ) {
+            failNextEntryRead = false;
+            return { ok: false, error: "entry read failed after commit" };
+          }
           try {
             const statement = db.prepare(args?.sql ?? "");
             const params = args?.params ?? [];
@@ -1549,6 +1558,132 @@ describe("Base 概要", () => {
       },
     );
   }
+
+  function conflict() {
+    act(() =>
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: key,
+        sceneId: entry.id,
+        domain: "codex",
+        opType: "codex.update",
+        entityId: entry.id,
+      }),
+    );
+  }
+
+  function failReadAfterWrite() {
+    afterWrite = () => {
+      afterWrite = undefined;
+      failNextEntryRead = true;
+    };
+  }
+
+  it.each(["離脱", "再読", "保持", "中央の保持"])(
+    "R1 DB 確定後の再取得失敗で、元に戻した概要を保存済みにしない（%s）",
+    async (route) => {
+      const view = show("A");
+      if (route === "中央の保持") view.rerender(view.panel("mounted"));
+      await edit("summary", "B");
+      failReadAfterWrite();
+      if (route === "中央の保持") {
+        conflict();
+        await click(screen.getByTestId("external-edit-keep"));
+        expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+      } else {
+        await act(async () => {
+          await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+        });
+      }
+      expect(row()).toMatchObject({ summary: "B", version: 1 });
+      expect(useCodexStore.getState().selectedEntry?.summary).toBe("A");
+      await edit("summary", "A");
+      if (route === "離脱") {
+        await act(async () => view.unmount());
+        expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+        expect(row()).toMatchObject({ summary: "B", version: 1 });
+        await act(async () => {
+          render(view.panel("none"));
+        });
+        expect(summaryInput()).toHaveValue("A");
+        expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+      }
+      await act(async () => {
+        await expect(flushAllAutoSaves()).rejects.toThrow();
+      });
+      expect(dirty()).toBe(true);
+      expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+      expect(summaryInput()).toHaveValue("A");
+      expect(feed()).toHaveLength(1);
+      if (route === "再読") {
+        await click(screen.getByTestId("external-edit-reload"));
+        expect(summaryInput()).toHaveValue("B");
+        await edit("summary", "仮");
+        await edit("summary", "B");
+        await flush();
+        expectStored("B", 1);
+      } else {
+        await click(screen.getByTestId("external-edit-keep"));
+        await flush();
+        expectStored("A", 2);
+      }
+    },
+  );
+
+  it("R1 先行する概要の応答待ちに保持しても最後の入力を取り消さない", async () => {
+    show("A");
+    vi.useFakeTimers();
+    const reply = deferred<void>();
+    holdReply = reply.promise;
+    await edit("summary", "B");
+    await act(() => vi.advanceTimersByTimeAsync(1001));
+    expect(row()).toMatchObject({ summary: "B", version: 1 });
+    await edit("summary", "A");
+    conflict();
+    await click(screen.getByTestId("external-edit-keep"));
+    await act(async () => reply.resolve());
+    await flush();
+    expectStored("A", 2);
+  });
+
+  it.each([false, true])(
+    "R2 中央の保持で構造の再送中に概要を戻しても mark と後続入力を残す（メモ=%s）",
+    async (withNotes) => {
+      const raw = marked("A\r\n甲");
+      const view = show(raw);
+      view.rerender(view.panel("mounted"));
+      advanceOutside("content", entry.content!);
+      await changeDetailType("location");
+      expect(log).toEqual([{ base: 0, ok: false, sent: { type: "location" } }]);
+      if (withNotes) {
+        await edit("notes", "メモ");
+        await click(screen.getByTestId("detail-tab-details"));
+      }
+      await edit("summary", "B");
+      conflict();
+      const structure = deferred<void>();
+      holdReply = structure.promise;
+      await click(screen.getByTestId("external-edit-keep"));
+      expect(row()).toMatchObject({ type: "location", version: 2 });
+      expect(screen.getByTestId("external-edit-keep")).toBeDisabled();
+      await edit("summary", "A\n甲");
+      const notes = deferred<void>();
+      if (withNotes) holdReply = notes.promise;
+      await act(async () => structure.resolve());
+      expect(row()).toMatchObject({ summary: raw, version: withNotes ? 3 : 2 });
+      expect(log.some(({ sent }) => "summary" in sent)).toBe(false);
+      if (withNotes) {
+        expect(stored("notes")).toBe("メモ");
+        await edit("summary", "後続");
+        await act(async () => notes.resolve());
+        expect(dirty()).toBe(true);
+      }
+      await flush();
+      expectStored(withNotes ? "後続" : raw, withNotes ? 4 : 2);
+      expect(log.filter(({ sent }) => "summary" in sent)).toHaveLength(
+        Number(withNotes),
+      );
+    },
+  );
 
   it("T3 A→B の保存後に A を打つと B から一度だけ書く", async () => {
     show("A");
