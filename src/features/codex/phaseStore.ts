@@ -566,7 +566,9 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
     for (const key of skippedKeysOf(updated)) {
       delete redoPatch[key as keyof typeof redoPatch];
     }
-    (Object.keys(redoPatch) as (keyof typeof redoPatch)[]).forEach(restoreField);
+    (Object.keys(redoPatch) as (keyof typeof redoPatch)[]).forEach(
+      restoreField,
+    );
     const cap = {
       id,
       before: { ...before },

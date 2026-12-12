@@ -1,11 +1,12 @@
-import { useMemo, useRef, useState } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import { toast } from "sonner";
 import type { CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
+import { storedSummaryEquals } from "../summaryUnchanged";
+import { phaseSummaryText } from "./phaseSummaryText";
 import { SceneSelector } from "./SceneSelector";
-import { phaseSummaryText, sameSummaryText } from "./phaseSummaryText";
 import { AnimatedOverlay } from "@/components/ui/animated-overlay";
 import { useTreeStore } from "@/features/tree/treeStore";
 
@@ -19,7 +20,7 @@ function useDraft<V, B = V>() {
   const [draft, setDraft] = useState<Draft<V, B> | null>(null);
   const change = (value: V, stored: B) =>
     setDraft((prev) => ({ value, base: prev ? prev.base : stored }));
-  return [draft, change, setDraft] as const;
+  return [draft, change] as const;
 }
 
 interface PhaseDialogProps {
@@ -66,11 +67,7 @@ export function PhaseDialog({
         : undefined,
     ) ?? phase;
   const storedLabel = current?.label ?? "";
-  const rawSummary = current?.summaryOverride ?? null;
-  const storedSummary = useMemo(
-    () => ({ raw: rawSummary, text: phaseSummaryText(rawSummary) }),
-    [rawSummary],
-  );
+  const storedSummary = current?.summaryOverride ?? null;
   const storedContent = current?.contentOverride ?? null;
   const storedExposure = current?.contextModeOverride ?? null;
 
@@ -104,17 +101,15 @@ export function PhaseDialog({
   const aiExposureValue = exposureDraft?.value ?? storedExposure ?? "";
 
   // Override fields: チェックで有効化
-  const [summaryDraft, changeSummary, setSummaryDraft] = useDraft<
+  const [summaryDraft, changeSummary] = useDraft<
     { enabled: boolean; text: string },
-    typeof storedSummary
+    string | null
   >();
-  const latestSummary = useRef(summaryDraft);
-  latestSummary.current = summaryDraft;
-  const summaryUnconfirmed = useRef(false);
   const summaryEnabled = summaryDraft
     ? summaryDraft.value.enabled
-    : storedSummary.text !== null;
-  const summaryValue = summaryDraft?.value.text ?? storedSummary.text ?? "";
+    : storedSummary !== null;
+  const summaryValue =
+    summaryDraft?.value.text ?? phaseSummaryText(storedSummary) ?? "";
   const [contentDraft, changeContent] = useDraft<boolean, string | null>();
   const contentEnabled = contentDraft?.value ?? storedContent !== null;
 
@@ -136,8 +131,7 @@ export function PhaseDialog({
         anchorNodeId,
         contextModeOverride: aiExposureValue === "" ? null : aiExposureValue,
       };
-      const summaryOverride = () =>
-        summaryEnabled ? summaryValue.trim() || "" : null;
+      const summaryOverride = summaryEnabled ? summaryValue.trim() || "" : null;
       const seedContent = () =>
         resolveCurrentContent?.(anchorNodeId, phase?.id) ?? null;
       if (isEditing) {
@@ -171,22 +165,14 @@ export function PhaseDialog({
           exposureDraft,
           () => data.contextModeOverride,
         );
-        if (summaryDraft) {
-          const currentText =
-            row.summaryOverride === storedSummary.raw
-              ? storedSummary.text
-              : phaseSummaryText(row.summaryOverride);
-          const input = summaryEnabled ? summaryValue : null;
-          // 変更判定は trim 前。書く必要がある時だけ保存行同士の競合も調べる。
-          if (
-            sameSummaryText(summaryDraft.base.text, input) ||
-            sameSummaryText(currentText, input) ||
-            sameSummaryText(currentText, summaryOverride())
-          ) {
-            if (summaryUnconfirmed.current) overwrites = true;
-          } else if (row.summaryOverride !== summaryDraft.base.raw)
-            overwrites = true;
-          else changed.summaryOverride = summaryOverride();
+        if (
+          summaryDraft &&
+          (summaryEnabled
+            ? row.summaryOverride === null ||
+              !storedSummaryEquals(row.summaryOverride, summaryValue)
+            : row.summaryOverride !== null)
+        ) {
+          take("summaryOverride", summaryDraft, () => summaryOverride);
         }
         // 本文の上書きを足す時、先に誰かが書いていればそれを残す。
         take("contentOverride", contentDraft, () =>
@@ -197,27 +183,17 @@ export function PhaseDialog({
           return;
         }
         // 保存できなければ（store が知らせる）、打った内容を残して窓を閉じない。
-        if (Object.keys(changed).length > 0) {
-          const sent = changed.summaryOverride;
-          if (sent !== undefined) summaryUnconfirmed.current = true;
-          if (!(await updatePhase(phase.id, changed))) return;
-          summaryUnconfirmed.current = false;
-          if (latestSummary.current !== summaryDraft) {
-            // 確定待ちの打ち直しは窓に残し、送った文を次の比較の土台にする。
-            if (sent !== undefined) {
-              setSummaryDraft(
-                (draft) =>
-                  draft && { ...draft, base: { raw: sent, text: sent } },
-              );
-            }
-            return;
-          }
+        if (
+          Object.keys(changed).length > 0 &&
+          !(await updatePhase(phase.id, changed))
+        ) {
+          return;
         }
       } else {
         await createPhase({
           entryId,
           ...data,
-          summaryOverride: summaryOverride(),
+          summaryOverride,
           contentOverride: contentEnabled ? seedContent() : null,
         });
       }
