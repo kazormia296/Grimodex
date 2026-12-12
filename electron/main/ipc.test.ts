@@ -690,11 +690,29 @@ describe("legacy の台帳更新", () => {
     },
   );
 
+  it.each(["unreadable", "closed"])(
+    "ダイアログの policy 読み取り中の失敗を拒む: %s",
+    async (failure) => {
+      const f = fixture("apply_ai_tree_plan", treeInput, "aiTreePlanApply");
+      f.dbExecute.mockImplementationOnce(async () => {
+        if (failure === "unreadable") throw new Error("unavailable");
+        f.sender.isDestroyed.mockReturnValue(true);
+        return policyRow(true, true);
+      });
+      expect(
+        await invokeHandler()({ sender: f.sender }, "ai_tree_dialog_apply", {
+          payload: dialogPayload(),
+        }),
+      ).toEqual({ ok: false, error: "AGENT_TOOL_POLICY_DENIED" });
+      expect(f.native).not.toHaveBeenCalled();
+    },
+  );
+
   it("記録中もダイアログは許可を消費せず、agent の自称は拒む", async () => {
     const f = fixture("apply_ai_tree_plan", treeInput, "aiTreePlanApply");
     const grant = await f.send();
     expect(grant?.capability).toBeTruthy();
-    const invoke = (cmd: string, payload: Record<string, unknown>) =>
+    const route = (cmd: string, payload: Record<string, unknown>) =>
       invokeHandler()({ sender: f.sender }, cmd, { payload });
     const payload = {
       ...dialogPayload(),
@@ -702,10 +720,10 @@ describe("legacy の台帳更新", () => {
       authorityRoute: "interactive-agent-command",
       surface: "in-app-agent",
     };
-    expect((await invoke("ai_tree_plan_apply", payload)).ok).toBe(false);
+    expect((await route("ai_tree_plan_apply", payload)).ok).toBe(false);
     expect(
       (
-        await invoke("ai_tree_dialog_apply", {
+        await route("ai_tree_dialog_apply", {
           ...payload,
           agentAuthorityCapability: grant!.capability,
         })
@@ -1683,7 +1701,7 @@ describe("AI tree dialog history", () => {
       aiTreePlanApply,
       aiTreePlanUndo,
     } as unknown as NapiBackendLike);
-    const invoke = (cmd: string, payload: Record<string, unknown>) =>
+    const route = (cmd: string, payload: Record<string, unknown>) =>
       invokeHandler()({ sender: { id: 740 } }, cmd, { payload });
     const common = {
       projectId: "p1",
@@ -1709,19 +1727,19 @@ describe("AI tree dialog history", () => {
       requestId: "undo",
       expectedVersions: [{ id: "s", version: 2 }],
     };
-    expect((await invoke("ai_tree_plan_undo", undo)).ok).toBe(false);
+    expect((await route("ai_tree_plan_undo", undo)).ok).toBe(false);
     expect(
-      await invoke("ai_tree_dialog_apply", {
+      await route("ai_tree_dialog_apply", {
         ...plan,
         requestId: "apply",
         redo: false,
         ops: [{ op: "rename", nodeId: "s", title: "new" }],
       }),
     ).toEqual({ ok: true, value: receipt });
-    expect((await invoke("ai_tree_plan_undo", undo)).ok).toBe(true);
+    expect((await route("ai_tree_plan_undo", undo)).ok).toBe(true);
     expect(
       (
-        await invoke("ai_tree_plan_apply", {
+        await route("ai_tree_plan_apply", {
           ...plan,
           ...lineage,
           requestId: "redo",

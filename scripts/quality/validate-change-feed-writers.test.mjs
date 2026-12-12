@@ -197,8 +197,15 @@ describe("validate-change-feed-writers", () => {
       "project-wide redecidable proposals must not be registered as an MCP tool",
     );
 
+    for (const inventory of [routes, KNOWN_CHANGE_FEED_ROUTES]) {
+      assert.deepEqual(
+        inventory
+          .filter(({ name }) => name === "ai_tree_dialog_apply")
+          .map(({ surface }) => surface),
+        ["electron-ipc"],
+      );
+    }
     for (const route of [
-      "ai_tree_dialog_apply",
       "ai_tree_plan_apply",
       "ai_tree_plan_undo",
       "revision_scene_restore",
