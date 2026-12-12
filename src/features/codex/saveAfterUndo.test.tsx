@@ -1620,7 +1620,13 @@ describe("Base 概要", () => {
         await edit("summary", "仮");
         await edit("summary", "B");
         await flush();
-        expectStored("B", 1);
+        expect(row()).toMatchObject({ summary: "B", version: 1 });
+        const { selectedEntry, entries } = useCodexStore.getState();
+        expect(selectedEntry).toMatchObject({ summary: "B", version: 1 });
+        // 明示再読は選択行だけを替える。同値の省略で一覧まで進めない。
+        expect(entries[0]).toMatchObject({ summary: "A", version: 0 });
+        expect(dirty()).toBe(false);
+        expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
       } else {
         await click(screen.getByTestId("external-edit-keep"));
         await flush();

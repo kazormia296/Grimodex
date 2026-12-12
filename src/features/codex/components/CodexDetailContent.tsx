@@ -31,6 +31,7 @@ import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRe
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useCompositionActivity } from "@/hooks/useCompositionActivity";
 import { useCodexStore } from "../codexStore";
+import { CodexVersionConflictError } from "../occ";
 import { parseAliases } from "../codexMatcher";
 import {
   deriveReading,
@@ -311,6 +312,8 @@ export function CodexDetailContent({
   } | null>(null);
   const [heldReadingSurface, setHeldReadingSurface] = useState<string>();
   const summaryRef = useRef(summary);
+  // DB 確定後の行の再取得だけが失敗することもある。
+  const summaryUncertainRef = useRef(false);
   const loadedVersionRef = useRef(entry.version);
   const writeTailRef = useRef<Promise<void>>(Promise.resolve());
   const queuedWritesRef = useRef(0);
@@ -418,6 +421,7 @@ export function CodexDetailContent({
     (latest: CodexEntry, preserveName = false) => {
       loadedVersionRef.current = latest.version;
       draftBase.load(latest);
+      summaryUncertainRef.current = false;
       showStructural(latest, preserveName ? { name: true } : {});
       summaryRef.current = summaryDisplay(latest.summary);
       setSummary(summaryRef.current);
@@ -577,6 +581,16 @@ export function CodexDetailContent({
     return null;
   }, []);
 
+  const holdDraft = useCallback(() => {
+    useExternalWriteStore.getState().pushConflict({
+      documentKey: draft.draftKey!,
+      sceneId: entry.id,
+      domain: "codex",
+      opType: "codex.update",
+      entityId: entry.id,
+    });
+  }, [draft.draftKey, entry.id]);
+
   useEffect(() => {
     const seen = seenExternalReloadRef.current;
     const next = {
@@ -615,15 +629,6 @@ export function CodexDetailContent({
     // 共有の帯は中央の読み直しの成功でも消える。下書きがある欄は、自分の読み直しが
     // 成功するまで自分の帯で自動保存を止める（止めないと、版だけ届いた後に下書きが
     // 外の値を上書きする）。
-    const holdDraft = () => {
-      useExternalWriteStore.getState().pushConflict({
-        documentKey: draft.draftKey!,
-        sceneId: entry.id,
-        domain: "codex",
-        opType: "codex.update",
-        entityId: entry.id,
-      });
-    };
     if (hasUnsavedDraftRef.current()) holdDraft();
     void (async () => {
       try {
@@ -703,6 +708,7 @@ export function CodexDetailContent({
     draft.reloadNonce,
     draftBase,
     entry.id,
+    holdDraft,
     readEntryForDraft,
     externalReloadNonce,
     readChangedReadingDraft,
@@ -734,6 +740,8 @@ export function CodexDetailContent({
         const outcome = await enqueueVersionedWrite(async (baseVersion) => {
           try {
             await draftBase.assertStillBased(data);
+            const wasUncertain = summaryUncertainRef.current;
+            if (data.summary !== undefined) summaryUncertainRef.current = true;
             const result = await updateText(entry.id, data, {
               baseVersion,
               ...(data.content !== undefined && timelapseDocumentRef.current
@@ -743,6 +751,13 @@ export function CodexDetailContent({
               ...(capture ? { ownSaveCapture: capture } : {}),
             });
             if (result.persisted) draftBase.wrote(data);
+            if (data.summary !== undefined) {
+              if (result.persisted) summaryUncertainRef.current = false;
+              else if (result.cause instanceof CodexVersionConflictError) {
+                // 版の拒否は今回の不成立だけを保証し、前回の成否は確定しない。
+                summaryUncertainRef.current = wasUncertain;
+              }
+            }
             return result;
           } finally {
             // api に届いた場合は内側で release 済み（冪等）。届かない経路
@@ -856,12 +871,16 @@ export function CodexDetailContent({
           // 同じ画面の先行保存は古い編集世代なので、決着後にこちらで印を外す。
           const generation = editGenerationRef.current;
           if (queuedWritesRef.current > 0) await writeTailRef.current;
+          if (summaryUncertainRef.current) {
+            if (!draftBase.retired) holdDraft();
+            throw new AlreadyNotifiedSaveError("codex summary save uncertain");
+          }
           clearDirtyAfterSave(generation, true);
           return;
         }
         await persistTextPatch({ summary }, context);
       },
-      [clearDirtyAfterSave, draftBase, persistTextPatch],
+      [clearDirtyAfterSave, draftBase, holdDraft, persistTextPatch],
     ),
     1000,
   );
@@ -871,6 +890,7 @@ export function CodexDetailContent({
     pause: pauseSummarySave,
     resume: resumeSummarySave,
     flush: flushSummarySave,
+    status: summaryStatus,
   } = summaryAutoSave;
 
   // Auto-save: content (2 second debounce)
@@ -1076,6 +1096,8 @@ export function CodexDetailContent({
     value: summaryRef,
     canRestore: () => !readOnly,
     show: (value) => {
+      // 未保存で戻った同値の下書きも、古い土台だけでは成功にできない。
+      summaryUncertainRef.current = draftBase.matches(value);
       setSummary(value);
       markDirty();
     },
@@ -1109,11 +1131,18 @@ export function CodexDetailContent({
   });
 
   const handleKeepMine = useCallback(async () => {
+    // 先行する概要の結果が出る前に、古い土台との一致で予約を捨てない。
+    if (summaryStatus() === "saving") await writeTailRef.current;
     const latest = await getCodexEntry(getCurrentProjectId(), entry.id);
     if (!latest) {
       throw new Error(`Codex entry '${entry.id}' no longer exists`);
     }
     loadedVersionRef.current = latest.version;
+    if (summaryUncertainRef.current) {
+      // 「保持」が読み直した行で、成否が不明だった概要だけを確定する。
+      draftBase.load(latest, ["summary"]);
+      summaryUncertainRef.current = false;
+    }
     // 打った（戻した下書きの）欄で土台と違うものだけが手元の変更。ほかの本文の欄は
     // 書かず、後で書く時に保存先と照合する。
     const texts = {
@@ -1186,6 +1215,13 @@ export function CodexDetailContent({
       }
     }
 
+    // 構造の再送を待つ間にも入力できる。直送・再予約とも実際の値で決める。
+    const summary = summaryRef.current;
+    if (local.has("summary") && draftBase.matches(summary)) {
+      local.delete("summary");
+      draftBase.restored.add("summary");
+      cancelSummarySave();
+    }
     // 構造の保存が共有の未保存の印を消すので、書く欄があれば付け直す。
     if (local.size > 0) {
       markDirty();
@@ -1200,7 +1236,6 @@ export function CodexDetailContent({
     if (bodyWriteBlockedRef.current) {
       // 本文は中央が持つ。中央が版を取り直す前に要約とメモを書き切る。後から
       // 書くと版が進み、中央の保存が拒まれる。
-      const summary = summaryRef.current;
       const notes = notesRef.current;
       const texted = {
         ...(local.has("summary") && { summary }),
@@ -1241,6 +1276,7 @@ export function CodexDetailContent({
     scheduleNotesSave,
     scheduleSummarySave,
     showStructural,
+    summaryStatus,
   ]);
 
   cancelTextSavesRef.current = () => {
@@ -1256,7 +1292,10 @@ export function CodexDetailContent({
         ["notes", notesAutoSave, notesRef],
       ] as const
     ).some(([field, autoSave, value]) => {
-      if (skipSummary && field === "summary") return false;
+      if (field === "summary") {
+        if (skipSummary) return false;
+        if (summaryUncertainRef.current) return true;
+      }
       const status = autoSave.status();
       // 「保存中」は書いた後の版づくりの間も続くので、保存した値と違う時だけ数える。
       return (
