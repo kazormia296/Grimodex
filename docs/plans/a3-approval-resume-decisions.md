@@ -635,10 +635,10 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 - **台帳：** `AGENT_TOOL_COMMANDS` に入れず、台帳の対象外とする。DR-A3R-31 の追補は不要。agent の経路（許可つきの `ai_tree_plan_apply`）は変えない。
 - **残る制限（利用者に見せる）：** (a) command 名を選ぶのは画面側のコードであり、Main はボタンから来たかを自分では確かめられない。許可なしで AI 由来の木の書込みを起こせる入口が画面側の全コードに開く。agent の実行が呼ばないことは画面側のコードと試験が守る。(b) AI の計画の範囲（`AiTreeScope`）を再検査するのは画面側だけで、Main は見ない。範囲は、生成時に編集可とした集合と、適用の直前の木の配下との積で検査する（生成待ち中の移動を拾う）。(c) 確認の段はなく、押下で即適用する。
 
-| 箇所 | `ai_tree_dialog_apply` の扱い |
-| --- | --- |
-| 履歴 journal の登録、`commandRequiresRendererAuthority`、`INTERNAL_COMMANDS` | 入れる |
-| route の選択・束縛 | 許可を要求せず Main が決める分岐を足す |
-| Change Feed の書き手の検査と試験、IPC 契約の command 表・型 | 入れる |
-| `AGENT_TOOL_COMMANDS`・`AGENT_AUTHORITY_COMMANDS`、agent の承認の表・Mastra の表 | 入れない |
-| redo の束縛 | 変えない |
+| 箇所                                                                             | `ai_tree_dialog_apply` の扱い          |
+| -------------------------------------------------------------------------------- | -------------------------------------- |
+| 履歴 journal の登録、`commandRequiresRendererAuthority`、`INTERNAL_COMMANDS`     | 入れる                                 |
+| route の選択・束縛                                                               | 許可を要求せず Main が決める分岐を足す |
+| Change Feed の書き手の検査と試験、IPC 契約の command 表・型                      | 入れる                                 |
+| `AGENT_TOOL_COMMANDS`・`AGENT_AUTHORITY_COMMANDS`、agent の承認の表・Mastra の表 | 入れない                               |
+| redo の束縛                                                                      | 変えない                               |
