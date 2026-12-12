@@ -336,9 +336,6 @@ fn open_same_schema_fast_path(
     db_path: &Path,
     inspection: &WorkspaceSchemaInspection,
 ) -> Result<WorkspaceOpenDbOutcome, MigrationSupervisorError> {
-    if let Err(error) = cleanup_orphaned_staging_files(&shared, db_path) {
-        tracing::warn!("migration: skipping staging cleanup: {error}");
-    }
     let database = Database::new(db_path)?;
     // Gate A: never run full schema DDL on the live fast path.
     database.recover_open_time_state_without_schema_ddl()?;
@@ -1477,7 +1474,6 @@ pub fn list_recovery_candidates(workspace: &Path) -> Vec<BackupInfo> {
     out
 }
 
-/// Both lease modes exclude any other migration; shared cleaners can race each other.
 fn cleanup_orphaned_staging_files(
     lease: &WorkspaceLease,
     db_path: &Path,
@@ -1515,8 +1511,10 @@ fn cleanup_orphaned_staging_files(
         Err(io::Error::other("file identity unavailable"))
     }
 
-    let upgrading = lease.mode() == workspace_lease::LeaseMode::Exclusive;
-    if upgrading && !fs::symlink_metadata(db_path)?.is_file() {
+    if lease.mode() != workspace_lease::LeaseMode::Exclusive {
+        return Err(io::Error::other("MIGRATION_CLEANUP_REQUIRES_EXCLUSIVE").into());
+    }
+    if !fs::symlink_metadata(db_path)?.is_file() {
         return Err(MigrationSupervisorError::Message(
             "MIGRATION_LIVE_NOT_REGULAR: refusing staging cleanup".into(),
         ));
@@ -1537,7 +1535,7 @@ fn cleanup_orphaned_staging_files(
         }
     }
     // If replacement could strand a live hard link, inspecting aliases is mandatory.
-    let check_alias = upgrading && protected.iter().any(|&(_, links)| links == 2);
+    let check_alias = protected.iter().any(|&(_, links)| links == 2);
     let remove_if_staged = |entry: fs::DirEntry| -> io::Result<()> {
         let name = entry.file_name();
         let Some((id, suffix)) = name
@@ -1991,7 +1989,7 @@ mod agent_runs_snapshot_tests {
 
     #[cfg(any(unix, windows))]
     #[test]
-    fn agent_runs_migration_guard_fast_path_follows_live_link_not_orphan_link() {
+    fn agent_runs_migration_guard_exclusive_cleanup_refuses_live_link_with_wal() {
         #[cfg(unix)]
         use std::os::unix::fs::symlink;
         #[cfg(windows)]
@@ -2015,17 +2013,16 @@ mod agent_runs_snapshot_tests {
         symlink(&target, &link).unwrap();
         fs::write(&orphan, b"orphan").unwrap();
         // Keep a writer open: the current runs still depend on the target's WAL.
-        let result = open_or_migrate_workspace_db(&dir).unwrap();
-        let WorkspaceOpenDbOutcome::Ready { opened, .. } = result else {
-            panic!("expected fast path, got {result:?}");
-        };
-        assert_eq!(opened.database.with_conn(run_contents).unwrap(), before);
+        let exclusive = workspace_lease::acquire_exclusive_for_migration(&dir).unwrap();
+        let error = cleanup_orphaned_staging_files(&exclusive, &live).unwrap_err();
+        assert!(error.to_string().contains("MIGRATION_LIVE_NOT_REGULAR"));
+        assert_eq!(db.with_conn(run_contents).unwrap(), before);
         assert!(live.is_symlink() && link.is_symlink() && target.is_file());
         for suffix in ["-wal", "-shm"] {
             assert!(sidecar(&target, suffix).is_file());
         }
-        assert!(!orphan.exists());
-        drop(opened);
+        assert_eq!(fs::read(orphan).unwrap(), b"orphan");
+        drop(exclusive);
         drop(db);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2036,34 +2033,38 @@ mod agent_runs_snapshot_tests {
         use std::os::unix::fs::symlink;
         let dir = temp_workspace();
         let live = dir.join("grimodex.db");
-        let target = dir.join("target.db");
-        fs::write(&target, b"live").unwrap();
-        symlink(&target, &live).unwrap();
-        let shared = workspace_lease::try_acquire_shared(&dir).unwrap();
+        fs::write(&live, b"live").unwrap();
+        let exclusive = workspace_lease::acquire_exclusive_for_migration(&dir).unwrap();
         for hard_link in [true, false] {
-            for base in [&live, &target] {
-                let staged = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
-                for suffix in ["-wal", "-shm"] {
-                    let alias = sidecar(&staged, suffix);
-                    let original = sidecar(base, suffix);
-                    fs::write(&alias, suffix).unwrap();
-                    if hard_link {
-                        fs::hard_link(&alias, &original).unwrap();
-                    } else {
-                        symlink(&alias, &original).unwrap();
-                    }
-                }
-                cleanup_orphaned_staging_files(&shared, &live).unwrap();
-                for suffix in ["-wal", "-shm"] {
-                    let original = sidecar(base, suffix);
-                    let alias = sidecar(&staged, suffix);
-                    assert_eq!(fs::read(alias).unwrap(), suffix.as_bytes());
-                    assert_eq!(fs::read(&original).unwrap(), suffix.as_bytes());
-                    fs::remove_file(original).unwrap();
+            let staged = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+            for suffix in ["-wal", "-shm"] {
+                let alias = sidecar(&staged, suffix);
+                let original = sidecar(&live, suffix);
+                fs::write(&alias, suffix).unwrap();
+                if hard_link {
+                    fs::hard_link(&alias, &original).unwrap();
+                } else {
+                    symlink(&alias, &original).unwrap();
                 }
             }
+            let result = cleanup_orphaned_staging_files(&exclusive, &live);
+            if hard_link {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("MIGRATION_LIVE_ALIAS"));
+            } else {
+                result.unwrap();
+            }
+            for suffix in ["-wal", "-shm"] {
+                let original = sidecar(&live, suffix);
+                let alias = sidecar(&staged, suffix);
+                assert_eq!(fs::read(alias).unwrap(), suffix.as_bytes());
+                assert_eq!(fs::read(&original).unwrap(), suffix.as_bytes());
+                fs::remove_file(original).unwrap();
+            }
         }
-        drop(shared);
+        drop(exclusive);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2314,41 +2315,57 @@ mod agent_runs_snapshot_tests {
         outcome
     }
 
-    fn assert_orphan_removal_retry(upgrade: bool) {
-        let (dir, live) = if upgrade {
-            previous_workspace()
-        } else {
-            let dir = temp_workspace();
-            let live = dir.join("grimodex.db");
-            drop(seed_snapshot_contents(&live));
-            (dir, live)
-        };
+    #[test]
+    fn agent_runs_migration_guard_orphan_removal_failure_warns_and_retries_after_upgrade() {
+        let (dir, live) = previous_workspace();
         let staged = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
         fs::copy(&live, &staged).unwrap();
         write_sidecars(&staged);
         let result = open_with_blocked_removal(&dir, None);
-        assert!(matches!(
-            (upgrade, &result),
-            (true, WorkspaceOpenDbOutcome::Migrated { .. })
-                | (false, WorkspaceOpenDbOutcome::Ready { .. })
-        ));
+        assert!(matches!(result, WorkspaceOpenDbOutcome::Migrated { .. }));
         drop(result);
         assert_snapshot_body_bytes(&staged, true);
+        rusqlite::Connection::open(&live)
+            .unwrap()
+            .pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+            .unwrap();
         let retry = open_or_migrate_workspace_db(&dir).unwrap();
-        assert!(matches!(retry, WorkspaceOpenDbOutcome::Ready { .. }));
+        assert!(matches!(retry, WorkspaceOpenDbOutcome::Migrated { .. }));
         drop(retry);
         assert_no_staging_or_copied_bodies(&dir);
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn agent_runs_migration_guard_orphan_removal_failure_warns_and_retries_after_upgrade() {
-        assert_orphan_removal_retry(true);
+    fn agent_runs_migration_guard_fast_path_leaves_orphans_untouched() {
+        let dir = temp_workspace();
+        let live = dir.join("grimodex.db");
+        drop(seed_snapshot_contents(&live));
+        let before = sha256_file(&live).unwrap();
+        let staged = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        fs::copy(&live, &staged).unwrap();
+        write_sidecars(&staged);
+        let outcome = open_or_migrate_workspace_db(&dir).unwrap();
+        assert!(matches!(outcome, WorkspaceOpenDbOutcome::Ready { .. }));
+        drop(outcome);
+        assert_eq!(sha256_file(&live).unwrap(), before);
+        assert_eq!(sha256_file(&staged).unwrap(), before);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert_eq!(fs::read(sidecar(&staged, suffix)).unwrap(), b"orphan");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn agent_runs_migration_guard_orphan_removal_failure_warns_and_retries_on_fast_path() {
-        assert_orphan_removal_retry(false);
+    fn agent_runs_migration_guard_cleanup_rejects_shared_lease() {
+        let (dir, live) = previous_workspace();
+        let shared = workspace_lease::try_acquire_shared(&dir).unwrap();
+        let error = cleanup_orphaned_staging_files(&shared, &live).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("MIGRATION_CLEANUP_REQUIRES_EXCLUSIVE"));
+        drop(shared);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(feature = "test-failpoints")]
@@ -2372,9 +2389,7 @@ mod agent_runs_snapshot_tests {
 
     #[test]
     fn agent_runs_migration_removes_only_orphan_staging_files() {
-        let dir = temp_workspace();
-        let live = dir.join("grimodex.db");
-        drop(seed_snapshot_contents(&live));
+        let (dir, _) = previous_workspace();
         let id = Uuid::new_v4();
         let staged = format!("grimodex.db.migration-{id}");
         let orphans = [
@@ -2400,24 +2415,6 @@ mod agent_runs_snapshot_tests {
         for path in orphans.iter().chain(&keep) {
             fs::write(path, marker).expect("write fixture");
         }
-        let outcome = open_or_migrate_workspace_db(&dir).expect("same schema");
-        assert!(matches!(outcome, WorkspaceOpenDbOutcome::Ready { .. }));
-        drop(outcome);
-        for path in &orphans {
-            assert!(!path.exists(), "fast path left orphan: {path:?}");
-            fs::write(path, marker).expect("recreate orphan for upgrade");
-        }
-        for path in &keep {
-            assert_eq!(
-                fs::read(path).expect("fast path must keep unrelated files"),
-                marker
-            );
-        }
-
-        rusqlite::Connection::open(&live)
-            .expect("open live")
-            .pragma_update(None, "user_version", SCHEMA_VERSION - 1)
-            .expect("set previous schema marker");
         let outcome = open_or_migrate_workspace_db(&dir).expect("upgrade");
         assert!(matches!(outcome, WorkspaceOpenDbOutcome::Migrated { .. }));
         drop(outcome);
