@@ -185,7 +185,13 @@ DR-M3-64／問 171 と統合の 12-10 22:00 の決定 C4＝①：**既存の exa
 - D4 行から mark を貼り直す処理の撤去、D5〜D8 書き手の撤去（場面の保存、agent_writes、core の writes・snapshots・undo_journal、project_snapshots・map・domain、main の ipc・digest、MCP の stamp）
 - D9 **移行を起動の経路に配線して 1 回流す**（8 節）＋完了印＋行の全削除＋`phase_snapshots` の undo 拒否の撤去＋受入れ spec（今回の 6 通り〔Codex・場面・断片 × 削除の取り消し・ゴミ箱の復元〕＋リビジョン復元・スナップショット復元で、「復元の直後の表示値＝本文から数えた値」）
 
-順の規則：A の全部が merge される前に、B の書く側（文書を書く PR）を merge しない。C は B の後。D9 より前に、移行を起動の経路へ配線しない。
+順の規則：A の全部が merge される前に、B の書く側（文書を書く PR）を merge しない。D9 より前に、移行を起動の経路へ配線しない。
+
+C の順（統合の 2026-12-11 の決定で、当初の「C は B の後」から変えた）：
+
+- 呼び手の無い純粋な関数（C1〜C3 の概要・Codex 文書・断片の HTML の投影と、その前の範囲の判定）は、B と並行して master に入れてよい。製品の読み書きに接続しないので、挙動は変わらない。作り直しの設計は、`projection-range-plan` →（`codex-pm-domain` → `codex-pm-projection`）と（`snippet-html-map` → `snippet-html-projection`）の 5 単位に切ってある。
+- C4（記録の鎖への追記）の**書き込み**は、保存値と記録の鎖に触れるので、B の後に作る（9 節の C4 追補の受入れ）。C4 の決定記録の追補は merge 済みで、実装の依頼はそれには含まれない。
+- どの C も、起動の経路・IPC・MCP・renderer には配線しない（D9 だけが配線する）。
 
 ## 12. 残る制限
 
