@@ -456,11 +456,23 @@ describe("Chronicle Codex exposure", () => {
     },
   );
 
-  it.each([[], world.events!].map((events) => ({ events })))(
-    "uses the plain path for a missing requested scene even with no events (%#)",
-    async ({ events }) => {
-      const c = makeCtx({ ...world, events });
-      const params = { sceneId: "gone" };
+  it.each(
+    ["gone", "folder", "note"].flatMap((sceneId) =>
+      [[], world.events!].map((events) => ({ sceneId, events })),
+    ),
+  )(
+    "uses the plain path for an invalid requested scene: $sceneId ($events.length events)",
+    async ({ sceneId, events }) => {
+      const c = makeCtx({
+        ...world,
+        events,
+        nodes: [
+          ...NODES,
+          scene("folder", "a3", { nodeType: "folder" }),
+          scene("note", "a4", { nodeType: "note" }),
+        ],
+      });
+      const params = { sceneId };
       const plain = await c.executors.get_chronicle_state(params);
       const recorded = await c.executors.get_chronicle_state(
         params,
@@ -473,6 +485,96 @@ describe("Chronicle Codex exposure", () => {
       expect(c.chronicle.listHiddenCodexIdsWithEvidence).not.toHaveBeenCalled();
     },
   );
+
+  describe.each([
+    ["project switch", { projectId: "p2" }],
+    ["removed scene", { nodes: [] }],
+    ["replaced scene", { nodes: [scene("s3", "a2", { nodeType: "note" })] }],
+  ] as const)("state exposure after a %s", (_reason, change) => {
+    const params = { sceneId: "s3" };
+
+    it("does not record an empty event read", async () => {
+      const c = makeCtx();
+      const plain = await c.executors.get_chronicle_state(params);
+      expect(c.log).toEqual(["getTreeState", "getEvents"]);
+      c.chronicle.getEvents.mockImplementationOnce(async () => {
+        c.getTreeState.mockReturnValue({ ...c.getTreeState(), ...change });
+        return [];
+      });
+      expect(
+        await c.executors.get_chronicle_state(params, undefined, true),
+      ).toStrictEqual(plain);
+    });
+
+    it("does not resume recording if the tree recovers after the event read", async () => {
+      const c = makeCtx(stateWorld);
+      const plain = await c.executors.get_chronicle_state(params);
+      const initial = c.getTreeState();
+      c.chronicle.getEvents.mockImplementationOnce(async () => {
+        c.getTreeState.mockReturnValue({ ...initial, ...change });
+        return stateWorld.events!;
+      });
+      c.chronicle.getCalendar.mockImplementationOnce(async () => {
+        c.getTreeState.mockReturnValue(initial);
+        return CALENDAR;
+      });
+      expect(
+        await c.executors.get_chronicle_state(params, undefined, true),
+      ).toStrictEqual(plain);
+    });
+
+    it("checks the actual anchor tree even if it recovers before the result", async () => {
+      const c = makeCtx(stateWorld);
+      const anchorTree = { ...c.getTreeState(), ...change };
+      c.chronicle.getCalendar.mockImplementationOnce(async () => {
+        c.getTreeState.mockReturnValueOnce(anchorTree);
+        return CALENDAR;
+      });
+      const result = await c.executors.get_chronicle_state(
+        params,
+        undefined,
+        true,
+      );
+      expect(c.chronicle.getReadingOrder).toHaveBeenCalledWith(
+        anchorTree.nodes,
+      );
+      const plain = makeCtx({ ...stateWorld, nodes: [...anchorTree.nodes] });
+      expect(result).toStrictEqual(
+        await plain.executors.get_chronicle_state(params),
+      );
+    });
+
+    it("keeps the snapshot but omits exposure after a change during visibility", async () => {
+      const c = makeCtx(stateWorld);
+      const plain = await c.executors.get_chronicle_state(params);
+      const visibility = c.chronicle.listHiddenCodexIdsWithEvidence;
+      const decide = visibility.getMockImplementation()!;
+      visibility.mockImplementationOnce(async (p, ids) => {
+        c.getTreeState.mockReturnValue({ ...c.getTreeState(), ...change });
+        return decide(p, ids);
+      });
+      expect(
+        await c.executors.get_chronicle_state(params, undefined, true),
+      ).toStrictEqual(plain);
+    });
+  });
+
+  it("checks the project at completion even with an implicit scene and no Codex candidates", async () => {
+    const c = makeCtx({ events: [event("event")] });
+    const plain = await c.executors.get_chronicle_state({});
+    expect(
+      await c.executors.get_chronicle_state({}, undefined, true),
+    ).toStrictEqual({ ...plain, exposure: [] });
+    const order = c.chronicle.getReadingOrder.getMockImplementation()!;
+    c.chronicle.getReadingOrder.mockImplementationOnce((nodes) => {
+      c.getTreeState.mockReturnValue({ ...c.getTreeState(), projectId: "p2" });
+      return order(nodes);
+    });
+    expect(
+      await c.executors.get_chronicle_state({}, undefined, true),
+    ).toStrictEqual(plain);
+    expect(c.chronicle.listHiddenCodexIdsWithEvidence).not.toHaveBeenCalled();
+  });
 
   it("accepts an archived requested scene present in the tree", async () => {
     const c = makeCtx({

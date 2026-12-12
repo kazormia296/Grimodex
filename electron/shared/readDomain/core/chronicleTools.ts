@@ -1,7 +1,6 @@
 import type {
   ChronicleCodexNameRow,
   CoreChronicleReadContext,
-  CoreTreeNode,
 } from "../../mastraRead/ports.js";
 import {
   collectChronicleCandidateCodexIds,
@@ -474,15 +473,16 @@ export async function getChronicleState(
 ): Promise<CoreToolResult> {
   const projectId = requireCoreProjectId(ctx);
   const requested = String(params["sceneId"] ?? "").trim();
-  const sceneId = requested || ctx.getTreeState().activeSceneId;
-  // 指定場面がツリーにない読みは、出来事 0 件でも正常な空と区別する。
-  if (
-    exposure &&
-    requested &&
-    !ctx.getTreeState().nodes.some((node) => node.id === requested)
-  ) {
-    exposure = undefined;
-  }
+  const initialTree = exposure || !requested ? ctx.getTreeState() : undefined;
+  const sceneId = requested || initialTree?.activeSceneId;
+  const matchesRead = (tree = ctx.getTreeState()) =>
+    tree.projectId === projectId &&
+    (!requested ||
+      tree.nodes.some(
+        (node) => node.id === requested && node.nodeType === "scene",
+      ));
+  // 読みの途中で一度でも不一致なら、返却時に元に戻っていても記録しない。
+  if (exposure && !matchesRead(initialTree)) exposure = undefined;
   if (!sceneId)
     return {
       name: "get_chronicle_state",
@@ -493,6 +493,7 @@ export async function getChronicleState(
     };
 
   const events = await ctx.chronicle.getEvents(projectId);
+  if (exposure && !matchesRead()) exposure = undefined;
   if (events.length === 0)
     return {
       name: "get_chronicle_state",
@@ -510,7 +511,9 @@ export async function getChronicleState(
       ctx.chronicle.listRelations(projectId),
       readNames(ctx, projectId, exposure),
     ]);
-  const nodes: readonly CoreTreeNode[] = ctx.getTreeState().nodes;
+  const anchorTree = ctx.getTreeState();
+  if (exposure && !matchesRead(anchorTree)) exposure = undefined;
+  const { nodes } = anchorTree;
   const readingOrder = new Map(ctx.chronicle.getReadingOrder(nodes));
   const ids = collectChronicleCandidateCodexIds({
     events,
@@ -569,9 +572,11 @@ export async function getChronicleState(
       content,
       `Chronicle state at scene (${anchor.source})`,
     ),
-    ...finishExposure?.([
-      ...snapshot.characters.map(({ codexId }) => codexId),
-      ...locationCodexIds,
-    ]),
+    ...(finishExposure &&
+      matchesRead() &&
+      finishExposure([
+        ...snapshot.characters.map(({ codexId }) => codexId),
+        ...locationCodexIds,
+      ])),
   };
 }
