@@ -13,7 +13,7 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { getCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
@@ -295,6 +295,58 @@ describe("項目の詳細欄の保存待ち", () => {
 
       await advance(1000);
       expect(persisted[field]).toContain("手元の文");
+      expect(isDirty()).toBe(false);
+    },
+  );
+
+  it.each(["summary", "content", "notes"] as const)(
+    "再表示して編集した後に退避元の %s が失敗しても、次に旧下書きを回収できる",
+    async (field) => {
+      const show = () =>
+        render(
+          <CodexDetailContent
+            entry={persisted}
+            activeTab={field === "notes" ? "research" : "details"}
+            onDelete={vi.fn()}
+          />,
+        );
+      const type = (text: string) =>
+        field === "summary" ? change(summary(), text) : replaceRichText(text);
+      const value = () =>
+        field === "summary"
+          ? (summary() as HTMLTextAreaElement).value
+          : richText().getText();
+      let fail!: () => void;
+      writeText.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            fail = () => resolve({ persisted: false });
+          }),
+      );
+      const first = show();
+      type("B");
+      await act(async () => first.unmount());
+      expect(writeText).toHaveBeenCalledTimes(1);
+      const second = show();
+      type("C");
+      await act(async () => fail());
+      await advance(2000);
+      expect(value()).toBe("C");
+      expect(persisted[field]).toContain("C");
+      expect(persisted.version).toBe(2);
+      // 再試行でも別画面の失敗した下書きを消したり書き戻したりしない。
+      await act(async () => {
+        await expect(flushAllAutoSaves()).rejects.toThrow();
+      });
+      await act(async () => second.unmount());
+      show();
+      await advance(0);
+      expect(value()).toBe("B");
+      expect(screen.getByTestId(conflictTestId)).not.toBeNull();
+      expect(persisted[field]).toContain("C");
+      expect(writeText).toHaveBeenCalledTimes(2);
+      await clickReload();
+      expect(value()).toBe("C");
       expect(isDirty()).toBe(false);
     },
   );

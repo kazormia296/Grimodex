@@ -11,7 +11,7 @@ import {
   within,
 } from "@testing-library/react";
 import { getTableColumns, getTableName } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Editor } from "@tiptap/core";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -26,6 +26,8 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import i18next from "@/lib/i18n";
 import { enqueueIpc } from "@/lib/ipcQueue";
 import { useTabStore } from "@/features/editor/tabStore";
+import { useSceneContentStore } from "@/features/editor/sceneContentStore";
+import { encodeDocumentKey } from "@/features/editor/document/documentKey";
 import { EditorContextMenu } from "@/features/editor/EditorContextMenu";
 import { EditorPane } from "@/features/editor/EditorPane";
 import { useCodexReadingRegistrationPrompt } from "@/features/editor/useCodexReadingRegistrationPrompt";
@@ -960,6 +962,51 @@ it("中央の保持で IPC 前に取り消した概要はメモの patch と Fee
   expect(dirty()).toBe(false);
 });
 
+it.each(["summary", "content", "notes"] as const)(
+  "再読失敗後、同じ %s の再試行は再送せず一覧と選択行を復旧する",
+  async (field) => {
+    await open(field);
+    failReread();
+    await edit(field, "B");
+    await act(async () => {
+      await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+    });
+    const confirmed = row();
+    expect(stored(field)).toBe("B");
+    expect(confirmed.version).toBe(1);
+    expect(dirty()).toBe(true);
+    await flush();
+    expect.soft(log).toHaveLength(1);
+    expect.soft(row()).toEqual(confirmed);
+    expect
+      .soft(db.prepare("SELECT count(*) AS n FROM change_events").get()?.n)
+      .toBe(1);
+    expect(dirty()).toBe(false);
+    const { entries, selectedEntry } = useCodexStore.getState();
+    expect.soft(entries[0]).toMatchObject(confirmed);
+    expect.soft(selectedEntry).toMatchObject(confirmed);
+    if (field !== "summary") {
+      if (field === "notes")
+        await click(screen.getByTestId("detail-tab-details"));
+      await edit("summary", "S");
+      await flush();
+      expect(log.at(-1)).toEqual({ base: 1, ok: true, sent: { summary: "S" } });
+    }
+    await reopenDetail(entry.name);
+    if (field === "summary") expect(summaryInput()).toHaveValue("B");
+    else {
+      if (field === "notes")
+        await click(screen.getByTestId("detail-tab-research"));
+      await waitFor(() => expect(editorIn(detail())?.getText()).toBe("B"));
+    }
+    await edit(field, "C");
+    await flush();
+    expect(stored(field)).toBe("C");
+    expect(row().version).toBe(field === "summary" ? 2 : 3);
+    expect(dirty()).toBe(false);
+  },
+);
+
 it.each([false, true])(
   "確定後の再読だけ失敗しても A への編集を残す (応答前の入力=%s)",
   async (during) => {
@@ -1069,6 +1116,52 @@ it.each(["先に戻す", "応答後に戻す", "再読失敗", "再離脱"])(
     expect(dirty()).toBe(false);
     await reopenDetail(entry.name);
     expect(summaryInput()).toHaveValue("A");
+  },
+);
+
+it.each(
+  (["summary", "content", "notes"] as const).flatMap((field) =>
+    ["入力済み", "保存開始済み", "再読失敗"].map((order) => ({ field, order })),
+  ),
+)(
+  "退避元の応答前に再表示した $field は未表示の追記を上書きしない（$order）",
+  async ({ field, order }) => {
+    await open(field);
+    const gate = deferred<void>();
+    holdReply = gate.promise;
+    if (order === "再読失敗") failReread();
+    await edit(field, "AB");
+    await act(async () => useCodexStore.getState().setSelectedEntry(null));
+    await waitFor(() => expect(stored(field)).toBe("AB"));
+    await openDetail(1);
+    if (field === "notes")
+      await click(screen.getByTestId("detail-tab-research"));
+    const value = () =>
+      field === "summary"
+        ? summaryInput().value
+        : editorIn(detail())?.getText();
+    await waitFor(() =>
+      expect(value()).toBe(field === "summary" ? "" : body(entry[field])),
+    );
+    await edit(field, "AC");
+    const trySave = () => flushAllAutoSaves().catch((error: unknown) => error);
+    const saving = order === "保存開始済み" ? trySave() : null;
+    await act(async () => {
+      await Promise.resolve();
+      gate.resolve();
+    });
+    await act(async () => {
+      expect.soft(await (saving ?? trySave())).toBeInstanceOf(AggregateError);
+    });
+    expect(stored(field)).toBe("AB");
+    expect(log).toHaveLength(1);
+    expect(value()).toBe("AC");
+    expect(dirty()).toBe(true);
+    await click(screen.getByTestId("external-edit-keep"));
+    await flush();
+    expect(log.at(-1)).toMatchObject({ base: 1, ok: true });
+    expect(stored(field)).toBe("AC");
+    expect(dirty()).toBe(false);
   },
 );
 
@@ -1248,6 +1341,41 @@ it.each(["概要を消去", "別欄を保存", "本文を編集"])(
       expect(log.at(-1)).toEqual({ base: 1, ok: true, sent: { summary: "G" } });
   },
 );
+
+it("中央の入力直後、描画フレーム前に返った概要を適用しない", async () => {
+  await useProjectStore.getState().refreshProjects();
+  await open("central");
+  const reply = deferred<string>();
+  summaryReply = reply.promise;
+  await click(screen.getByTestId("codex-generate-summary"));
+  await waitFor(() => expect(summaryRequests).toBe(1));
+  const frames: FrameRequestCallback[] = [];
+  const raf = vi
+    .spyOn(globalThis, "requestAnimationFrame")
+    .mockImplementation((cb) => frames.push(cb));
+  try {
+    await edit("central", "D");
+    const live =
+      useSceneContentStore.getState().liveContent[encodeDocumentKey(detailKey)];
+    expect(body(JSON.stringify(live))).toBe("D");
+    expect(frames.length).toBeGreaterThan(0);
+    await act(async () => reply.resolve("G"));
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId<HTMLButtonElement>("codex-generate-summary")
+          ?.disabled,
+      ).not.toBe(true),
+    );
+    expect.soft(summaryInput()).toHaveValue("");
+  } finally {
+    raf.mockRestore();
+    await act(async () => frames.forEach((frame) => frame(performance.now())));
+  }
+  await flush();
+  expect(stored("content")).toBe("D");
+  expect(row().summary).toBe("");
+  expect(log.some(({ sent }) => "summary" in sent)).toBe(false);
+});
 
 it("cannot overwrite restored summary with a delayed generated summary", async () => {
   await useProjectStore.getState().refreshProjects();
