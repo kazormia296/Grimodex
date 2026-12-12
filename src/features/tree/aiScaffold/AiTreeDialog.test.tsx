@@ -70,10 +70,15 @@ beforeEach(() => {
   h.nodes = [];
   vi.mocked(generateAiTreePlan).mockResolvedValue(plan);
   h.invoke.mockImplementation(async (_, { payload }) => ({
-    versions: payload.creates.map(({ id }: { id: string }) => ({
-      id,
-      version: 1,
-    })),
+    versions: [
+      ...payload.creates.map(({ id }: { id: string }) => ({ id, version: 1 })),
+      ...payload.updates.map(
+        ({ id, baseVersion }: { id: string; baseVersion: number }) => ({
+          id,
+          version: baseVersion + 1,
+        }),
+      ),
+    ],
     changeEventUid: payload.requestId,
     maintenanceTransactionId: "tx",
     undoJournalId: "journal",
@@ -142,6 +147,75 @@ it("未確定がなければ一度で生成と適用が完了する", async () =
   });
   expect(generateAiTreePlan).toHaveBeenCalledTimes(1);
   expect(h.invoke).toHaveBeenCalledTimes(1);
+  expect(h.push).toHaveBeenCalledTimes(1);
+});
+
+const reorganize = { ...input, mode: "reorganize" as const, rootRef: "F" };
+const rename = { op: "rename", nodeId: "x", title: "X" } as const;
+const move = { op: "move", nodeId: "x", newParentRef: "F" } as const;
+
+function tree(parentId: string, version = 1) {
+  const common = { projectId: "p", version: 1, title: "scene" };
+  return [
+    { ...common, id: "F", nodeType: "folder", parentId: null, sortOrder: "a0" },
+    { ...common, id: "G", nodeType: "folder", parentId: null, sortOrder: "a1" },
+    {
+      ...common,
+      id: "x",
+      nodeType: "scene",
+      parentId,
+      sortOrder: "a0",
+      version,
+    },
+    { ...common, id: "y", nodeType: "scene", parentId: "F", sortOrder: "a1" },
+  ];
+}
+
+it.each<[string, AiTreePlan["ops"], string, string]>([
+  ["rename", [rename], "F", "G"],
+  ["move", [move], "F", "G"],
+  ["有効な対象を含む計画全体", [{ ...rename, nodeId: "y" }, rename], "F", "G"],
+  ["生成時に範囲外だった対象", [rename], "G", "F"],
+])("生成待ち中の移動で %s を書込み前に拒否する", async (_, ops, from, to) => {
+  h.nodes = tree(from);
+  vi.mocked(generateAiTreePlan).mockImplementationOnce(async () => {
+    h.nodes = tree(to, 2);
+    return { kind: "reorganize", ops };
+  });
+  await expect(runAiTreeGeneration(reorganize)).rejects.toMatchObject({
+    errors: [{ code: "out_of_scope", opIndex: ops.length - 1 }],
+  });
+  expect(h.invoke).not.toHaveBeenCalled();
+  expect(h.push).not.toHaveBeenCalled();
+});
+
+it("配下に残った対象は改名・移動できる", async () => {
+  h.nodes = tree("F");
+  vi.mocked(generateAiTreePlan).mockResolvedValueOnce({
+    kind: "reorganize",
+    ops: [rename, move],
+  });
+  await expect(runAiTreeGeneration(reorganize)).resolves.toMatchObject({
+    renamedIds: ["x"],
+    movedIds: ["x"],
+  });
+  expect(h.invoke).toHaveBeenCalledTimes(1);
+});
+
+it("未確定後に対象が範囲外に移っても初回の版と配置で再送する", async () => {
+  h.nodes = tree("F");
+  vi.mocked(generateAiTreePlan).mockResolvedValue({
+    kind: "reorganize",
+    ops: [move],
+  });
+  h.invoke.mockRejectedValueOnce(new Error("no response"));
+  await expect(runAiTreeGeneration(reorganize)).rejects.toThrow("no response");
+  h.nodes = tree("G", 3);
+  await expect(runAiTreeGeneration(reorganize)).resolves.toMatchObject({
+    undoId: "journal",
+  });
+  expect(generateAiTreePlan).toHaveBeenCalledTimes(1);
+  expect(h.invoke.mock.calls[1]).toEqual(h.invoke.mock.calls[0]);
   expect(h.push).toHaveBeenCalledTimes(1);
 });
 

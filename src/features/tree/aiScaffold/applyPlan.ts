@@ -18,7 +18,11 @@ import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useTreeStore } from "../treeStore";
-import { validateAiTreePlan, type ValidationError } from "./validate";
+import {
+  collectDescendants,
+  validateAiTreePlan,
+  type ValidationError,
+} from "./validate";
 import { assignNodePlacements } from "./placement";
 import type { AiTreePlan, ApplyContext, ApplyResult } from "./types";
 import { runTreeTopologyMutation } from "@/application/tree/treeTopologyMutationRegistry";
@@ -161,7 +165,18 @@ async function applyAiTreePlanWithAuthority(
   dialog?: DialogAttempt,
 ): Promise<ApplyResult> {
   const nodes = useTreeStore.getState().nodes;
-  const v = validateAiTreePlan(plan, nodes, ctx.projectId, ctx.scope);
+  // 生成待ち中に配下を出入りした対象は除く。要求の署名には元の scope を使う。
+  let scope = ctx.scope;
+  if (scope.editableIds.size) {
+    const current = collectDescendants(nodes, scope.rootRef);
+    scope = {
+      ...scope,
+      editableIds: new Set(
+        [...scope.editableIds].filter((id) => current.has(id)),
+      ),
+    };
+  }
+  const v = validateAiTreePlan(plan, nodes, ctx.projectId, scope);
   if (!v.ok) throw new AiTreePlanError(v.errors);
 
   // A deterministic placeholder pass proves that every placement is resolvable
