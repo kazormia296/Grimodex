@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
 import { CodexContentEditor } from "./CodexContentEditor";
-import { normalizeLF } from "./codexDraftRestore";
+import { summaryLF } from "../summaryUnchanged";
 import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
 import { extractPlainText } from "../prosemirrorTextExtractor";
@@ -945,7 +945,7 @@ export function DetailsTab({
       : null;
   const hasPreviewSummary =
     previewSummary != null &&
-    normalizeLF(previewSummary) !== normalizeLF(baseSummary);
+    summaryLF(previewSummary) !== summaryLF(baseSummary);
 
   // Contentエディタのkeyとinitial content
   // - activePhaseContentMode: フェーズのcontentOverrideで初期化、フェーズ変更時に再マウント

@@ -16,6 +16,7 @@ import {
   type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
 import { getCodexEntry } from "../api";
+import { summaryLF } from "../summaryUnchanged";
 
 export type CodexTextField = "summary" | "content" | "notes";
 
@@ -23,25 +24,22 @@ const FIELDS: readonly CodexTextField[] = ["summary", "content", "notes"];
 
 type Texts = Partial<Record<CodexTextField, string | null>>;
 
-export function normalizeLF(value: string): string {
-  return value.replace(/\r\n?/g, "\n");
-}
-
 export function summaryDisplay(stored: string | null): string {
-  return normalizeLF(summaryPlain(stored ?? ""));
+  return summaryLF(summaryPlain(stored ?? ""));
 }
 
 /** 読み込み時と同じ形にする（本文とメモの `{}` は空）。 */
 function textOf(source: Texts, field: CodexTextField): string {
   const raw = source[field] ?? "";
-  // 行だけを表示形にする。wrote の patch は既に入力欄の値。
-  if (field === "summary" && "id" in source) return summaryDisplay(raw);
-  return field !== "summary" && raw === "{}" ? "" : raw;
+  if (field === "summary")
+    return "id" in source ? summaryDisplay(raw) : summaryLF(raw);
+  return raw === "{}" ? "" : raw;
 }
 
 export interface CodexDraftBase {
   /** 欄ごとの土台：読んだ値か、最後に保存した値。 */
   saved: Record<CodexTextField, string>;
+  same: (field: CodexTextField, value: string) => boolean;
   /** 戻した下書きで、まだ書けていない欄。書く前に保存先を読む。 */
   restored: Set<CodexTextField>;
   /** この表示で打った欄。打った欄には戻さない。 */
@@ -65,6 +63,8 @@ export function createCodexDraftBase(
       content: textOf(entry, "content"),
       notes: textOf(entry, "notes"),
     },
+    same: (field, value) =>
+      base.saved[field] === (field === "summary" ? summaryLF(value) : value),
     restored: new Set(),
     edited: new Set(),
     retired: false,

@@ -1123,10 +1123,7 @@ export function CodexDetailContent({
     for (const field of ["summary", "content", "notes"] as const) {
       if (field === "content" && bodyWriteBlockedRef.current) continue;
       // `restored` は照合の印で、打った文の判定には使わない。
-      if (
-        draftBase.edited.has(field) &&
-        texts[field] !== draftBase.saved[field]
-      ) {
+      if (draftBase.edited.has(field) && !draftBase.same(field, texts[field])) {
         local.add(field);
         draftBase.restored.delete(field);
       } else {
@@ -1256,7 +1253,7 @@ export function CodexDetailContent({
       // 「保存中」は書いた後の版づくりの間も続くので、保存した値と違う時だけ数える。
       return (
         status === "unsaved" ||
-        (status === "saving" && value.current !== draftBase.saved[field])
+        (status === "saving" && !draftBase.same(field, value.current))
       );
     }) ||
     // 一覧の控え（tagsCache）はタグの保存が書いているので、下書きに数えない。

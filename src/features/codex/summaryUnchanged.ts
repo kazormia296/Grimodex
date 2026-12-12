@@ -1,4 +1,3 @@
-// src/features/codex/summaryUnchanged.ts（新規。Base と Phase の 2 本で**逐語同一**。一字も変えない）
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 
 /** 改行は LF にそろえる（CRLF／CR の平文と LF の入力を同じ文として扱う）。 */
