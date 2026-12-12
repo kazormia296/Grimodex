@@ -1666,7 +1666,8 @@ describe("Base 概要", () => {
     await click(screen.getByTestId("external-edit-keep"));
     expect(row()).toMatchObject({ type: "location", version: 2 });
     await edit("summary", "A");
-    advanceOutside("summary", marked("C"));
+    // 構造更新の再読で A/2 を得た直後、概要の直送より先に C/3 が入る。
+    afterEntryRead = () => advanceOutside("summary", marked("C"));
     await act(async () => structure.resolve());
     expect(row()).toMatchObject({ summary: marked("C"), version: 3 });
     expect(dirty()).toBe(true);
@@ -1927,7 +1928,7 @@ describe("Base 概要", () => {
   });
 
   it.each(["離脱", "再読", "保持", "中央の保持"])(
-    "R1 DB 確定後の再取得失敗で、元に戻した概要を保存済みにしない（%s）",
+    "R1 再取得失敗後の A を未保存に残し、再読した B を基に保存する（%s）",
     async (route) => {
       const view = show("A");
       if (route === "中央の保持") view.rerender(view.panel("mounted"));
@@ -1962,9 +1963,13 @@ describe("Base 概要", () => {
       expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
       expect(summaryInput()).toHaveValue("A");
       expect(feed()).toHaveLength(1);
+      if (route === "再読" || route === "保持") {
+        expect(toasts()).toContain(t("codex.store.editConflict"));
+        conflict();
+      }
+      await click(screen.getByTestId("external-edit-reload"));
+      expect(summaryInput()).toHaveValue("B");
       if (route === "再読") {
-        await click(screen.getByTestId("external-edit-reload"));
-        expect(summaryInput()).toHaveValue("B");
         await edit("summary", "仮");
         await edit("summary", "B");
         await flush();
@@ -1976,14 +1981,22 @@ describe("Base 概要", () => {
         expect(dirty()).toBe(false);
         expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
       } else {
+        // 読み直す前の A は元の土台と同じで、保持の対象ではない。
+        await edit("summary", "A");
+        conflict();
         await click(screen.getByTestId("external-edit-keep"));
         await flush();
         expectStored("A", 2);
+        expect(log.at(-1)).toEqual({
+          base: 1,
+          ok: true,
+          sent: { summary: "A" },
+        });
       }
     },
   );
 
-  it("R1 先行する概要の応答待ちに保持しても最後の入力を取り消さない", async () => {
+  it("R1 先行する概要の応答待ちに保持し、その間に戻した A を保存する", async () => {
     show("A");
     vi.useFakeTimers();
     const reply = deferred<void>();
@@ -1991,9 +2004,10 @@ describe("Base 概要", () => {
     await edit("summary", "B");
     await act(() => vi.advanceTimersByTimeAsync(1001));
     expect(row()).toMatchObject({ summary: "B", version: 1 });
-    await edit("summary", "A");
     conflict();
     await click(screen.getByTestId("external-edit-keep"));
+    await edit("summary", "A");
+    expect(dirty()).toBe(true);
     await act(async () => reply.resolve());
     await flush();
     expectStored("A", 2);

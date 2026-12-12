@@ -34,6 +34,8 @@ export function summaryDisplay(stored: string | null): string {
 /** 読み込み時と同じ形にする（本文とメモの `{}` は空）。 */
 function textOf(source: Texts, field: CodexTextField): string {
   const raw = source[field] ?? "";
+  // 行だけを表示形にする。wrote の patch は既に入力欄の値。
+  if (field === "summary" && "id" in source) return summaryDisplay(raw);
   return field !== "summary" && raw === "{}" ? "" : raw;
 }
 
@@ -50,8 +52,6 @@ export interface CodexDraftBase {
   reloading: number;
   load: (latest: Texts, fields?: readonly CodexTextField[]) => void;
   wrote: (data: object) => void;
-  /** 文書として読むのは土台だけ。入力は常に平文。 */
-  matches: (value: string) => boolean;
   assertStillBased: (data: Texts) => Promise<void>;
 }
 
@@ -81,9 +81,6 @@ export function createCodexDraftBase(
         written,
         FIELDS.filter((field) => written[field] !== undefined),
       );
-    },
-    matches(value) {
-      return summaryDisplay(base.saved.summary) === normalizeLF(value);
     },
     // 版は項目全体で進むので、欄の値で比べる（DR-M4G-23）。
     async assertStillBased(data) {
