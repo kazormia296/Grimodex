@@ -58,6 +58,7 @@ vi.mock("./windows.js", () => ({
   hasPanelWindow: vi.fn(),
 }));
 
+const researchSubagentPathId = "agent_research_subagent";
 const request = {
   projectId: "project",
   chatSessionId: "chat",
@@ -2204,7 +2205,7 @@ it("先に承認を決着できる順なら決着後だけ子を再送でき、�
         operationId: request.operationId,
         executionId: "child-send",
         parentExecutionId: executionId,
-        pathId: "agent_research_subagent",
+        pathId: researchSubagentPathId,
       },
     });
   expect(f.row.status).toBe("waiting_approval");
