@@ -336,7 +336,9 @@ fn open_same_schema_fast_path(
     db_path: &Path,
     inspection: &WorkspaceSchemaInspection,
 ) -> Result<WorkspaceOpenDbOutcome, MigrationSupervisorError> {
-    cleanup_orphaned_staging_files(&shared, db_path)?;
+    if let Err(error) = cleanup_orphaned_staging_files(&shared, db_path) {
+        tracing::warn!("migration: skipping staging cleanup: {error}");
+    }
     let database = Database::new(db_path)?;
     // Gate A: never run full schema DDL on the live fast path.
     database.recover_open_time_state_without_schema_ddl()?;
@@ -451,10 +453,7 @@ fn shadow_migrate(
         failpoint,
     ) {
         Ok(snapshot) => snapshot,
-        Err(error) => {
-            staged_cleanup.remove()?;
-            return disposition_pre_replace_failure(workspace, error);
-        }
+        Err(error) => return disposition_pre_replace_failure(workspace, error),
     };
     #[cfg(test)]
     agent_runs_snapshot_tests::after_snapshot(&staged);
@@ -522,7 +521,6 @@ fn shadow_migrate(
     let installed = match migrate_result {
         Ok(token) => token,
         Err(error) => {
-            staged_cleanup.remove()?;
             return match error {
                 MigrationSupervisorError::DatabaseInUse => Err(error),
                 error => safe_mode_after_snapshot(workspace, &snapshot, error.to_string()),
@@ -1532,12 +1530,14 @@ fn cleanup_orphaned_staging_files(
                 Err(e) if !suffix.is_empty() && e.kind() == io::ErrorKind::NotFound => continue,
                 result => result?,
             };
-            protected.push(identity(&path, &meta)?.0);
+            protected.push(identity(&path, &meta)?);
             if meta.is_symlink() {
-                protected.push(identity(&path, &fs::metadata(&path)?)?.0);
+                protected.push(identity(&path, &fs::metadata(&path)?)?);
             }
         }
     }
+    // If replacement could strand a live hard link, inspecting aliases is mandatory.
+    let check_alias = upgrading && protected.iter().any(|&(_, links)| links == 2);
     let remove_if_staged = |entry: fs::DirEntry| -> io::Result<()> {
         let name = entry.file_name();
         let Some((id, suffix)) = name
@@ -1557,9 +1557,8 @@ fn cleanup_orphaned_staging_files(
             return Ok(());
         }
         let (id, links) = identity(&path, &meta)?;
-        let aliases_live = protected.contains(&id);
-        // Replacement would leave this alias indistinguishable from an orphan on reopen.
-        if upgrading && aliases_live && links == 2 {
+        let aliases_live = protected.iter().any(|&(live, _)| live == id);
+        if check_alias && aliases_live && links == 2 {
             return Err(io::Error::other(
                 "MIGRATION_LIVE_ALIAS: refusing replacement",
             ));
@@ -1568,21 +1567,36 @@ fn cleanup_orphaned_staging_files(
             tracing::warn!("migration: skipping hard-linked staging entry or live DB alias");
             return Ok(());
         }
-        remove_file(path)
+        remove_staging_file(&path);
+        Ok(())
     };
 
     let workspace = lease
         .path()
         .parent()
         .ok_or_else(|| io::Error::other("missing workspace for staging cleanup"))?;
-    for entry in fs::read_dir(workspace)? {
-        if let Err(error) = entry.and_then(remove_if_staged) {
-            if error.kind() != io::ErrorKind::NotFound {
-                return Err(error.into());
-            }
+    let entries = match fs::read_dir(workspace) {
+        Err(error) if !check_alias => {
+            tracing::warn!("migration: cannot list staging files: {error}");
+            return Ok(());
+        }
+        result => result?,
+    };
+    for entry in entries {
+        match entry.and_then(remove_if_staged) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) if check_alias => return Err(e.into()),
+            Err(e) => tracing::warn!("migration: cannot inspect staging entry: {e}"),
         }
     }
     Ok(())
+}
+
+fn remove_staging_file(path: &Path) {
+    if let Err(error) = remove_path_not_found_ok(path) {
+        tracing::warn!("migration: cannot remove {}: {error}", path.display());
+    }
 }
 
 struct Cleanup {
@@ -1597,25 +1611,14 @@ impl Cleanup {
     fn disarm(&mut self) {
         self.armed = false;
     }
-
-    fn remove(&mut self) -> io::Result<()> {
-        self.disarm();
-        let mut result = Ok(());
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            if let Err(error) = remove_path_not_found_ok(&sidecar(&self.path, suffix)) {
-                tracing::warn!("migration: cannot remove staged file (suffix '{suffix}'): {error}");
-                result = Err(error);
-            }
-        }
-        result
-    }
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
         if self.armed {
-            // Each failure is logged by remove, including on unwinding.
-            drop(self.remove());
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                remove_staging_file(&sidecar(&self.path, suffix));
+            }
         }
     }
 }
@@ -1919,7 +1922,9 @@ mod agent_runs_snapshot_tests {
 
     pub(super) fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
+        // Sealing also tries to unlink already-absent sidecars; keep their NotFound.
         if BLOCK_REMOVE.get()
+            && path.exists()
             && path
                 .file_name()
                 .unwrap()
@@ -2255,51 +2260,114 @@ mod agent_runs_snapshot_tests {
         }
     }
 
-    fn assert_removal_retry(
-        dir: &Path,
-        result: Result<WorkspaceOpenDbOutcome, MigrationSupervisorError>,
-        before: String,
-    ) {
+    use std::sync::{Arc, Mutex};
+    use tracing::span::{Attributes, Id, Record};
+
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            *meta.level() == tracing::Level::WARN
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = String::new();
+            event.record(
+                &mut |_: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    line.push_str(&format!("{value:?}"));
+                },
+            );
+            self.0.lock().unwrap().push(line);
+        }
+    }
+
+    fn open_with_blocked_removal(dir: &Path, point: Option<Failpoint>) -> WorkspaceOpenDbOutcome {
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        BLOCK_REMOVE.set(true);
+        let result = tracing::subscriber::with_default(Warnings(warnings.clone()), || {
+            open_or_migrate_workspace_db_with_failpoint(dir, point)
+        });
         BLOCK_REMOVE.set(false);
-        let error = result.expect_err("must report staging unlink failure");
-        assert!(
-            error.to_string().contains("blocked staging unlink"),
-            "{error}"
-        );
-        assert_eq!(sha256_file(&dir.join("grimodex.db")).unwrap(), before);
-        let result = open_or_migrate_workspace_db(dir).unwrap();
-        assert!(
-            matches!(result, WorkspaceOpenDbOutcome::Migrated { .. }),
-            "{result:?}"
-        );
+        let outcome = result.expect("cleanup must not replace the open outcome");
+        let warnings = warnings.lock().unwrap();
+        let mut retained = 0;
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name.to_str().unwrap().starts_with("grimodex.db.migration-") {
+                let path = entry.path().display().to_string();
+                assert!(
+                    warnings.iter().any(|line| line.contains(&path)
+                        && line.contains("blocked staging unlink")),
+                    "missing warning for {path}: {warnings:?}"
+                );
+                retained += 1;
+            }
+        }
+        assert_eq!(retained, 4, "expected W and its three sidecars");
+        outcome
+    }
+
+    fn assert_orphan_removal_retry(upgrade: bool) {
+        let (dir, live) = if upgrade {
+            previous_workspace()
+        } else {
+            let dir = temp_workspace();
+            let live = dir.join("grimodex.db");
+            drop(seed_snapshot_contents(&live));
+            (dir, live)
+        };
+        let staged = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        fs::copy(&live, &staged).unwrap();
+        write_sidecars(&staged);
+        let result = open_with_blocked_removal(&dir, None);
+        assert!(matches!(
+            (upgrade, &result),
+            (true, WorkspaceOpenDbOutcome::Migrated { .. })
+                | (false, WorkspaceOpenDbOutcome::Ready { .. })
+        ));
         drop(result);
-        assert_no_staging_or_copied_bodies(dir);
+        assert_snapshot_body_bytes(&staged, true);
+        let retry = open_or_migrate_workspace_db(&dir).unwrap();
+        assert!(matches!(retry, WorkspaceOpenDbOutcome::Ready { .. }));
+        drop(retry);
+        assert_no_staging_or_copied_bodies(&dir);
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn agent_runs_migration_guard_orphan_removal_failure_retries_before_upgrade() {
-        let (dir, live) = previous_workspace();
-        let before = sha256_file(&live).unwrap();
-        let staged = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
-        fs::copy(&live, &staged).unwrap();
-        write_sidecars(&staged);
-        BLOCK_REMOVE.set(true);
-        let result = open_or_migrate_workspace_db(&dir);
-        assert!(!dir.join("backups/migrations").exists());
-        assert_removal_retry(&dir, result, before);
+    fn agent_runs_migration_guard_orphan_removal_failure_warns_and_retries_after_upgrade() {
+        assert_orphan_removal_retry(true);
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_orphan_removal_failure_warns_and_retries_on_fast_path() {
+        assert_orphan_removal_retry(false);
     }
 
     #[cfg(feature = "test-failpoints")]
     #[test]
-    fn agent_runs_migration_guard_failed_migration_reports_cleanup_error_and_retries() {
+    fn agent_runs_migration_guard_failed_migration_preserves_reason_warns_and_retries() {
         let (dir, live) = previous_workspace();
         let before = sha256_file(&live).unwrap();
         AFTER_SNAPSHOT.set(Some(write_sidecars));
-        BLOCK_REMOVE.set(true);
-        let result =
-            open_or_migrate_workspace_db_with_failpoint(&dir, Some(Failpoint::AfterSnapshot));
-        assert_removal_retry(&dir, result, before);
+        let result = open_with_blocked_removal(&dir, Some(Failpoint::AfterSnapshot));
+        assert!(
+            matches!(result, WorkspaceOpenDbOutcome::SafeMode { reason, .. }
+            if reason.contains(Failpoint::AfterSnapshot.as_str()))
+        );
+        assert_eq!(sha256_file(&live).unwrap(), before);
+        let retry = open_or_migrate_workspace_db(&dir).unwrap();
+        assert!(matches!(retry, WorkspaceOpenDbOutcome::Migrated { .. }));
+        drop(retry);
+        assert_no_staging_or_copied_bodies(&dir);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
