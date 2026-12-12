@@ -1475,9 +1475,37 @@ fn cleanup_orphaned_staging_files(
     lease: &WorkspaceLease,
     db_path: &Path,
 ) -> Result<(), MigrationSupervisorError> {
-    fn file_identity(path: &Path) -> io::Result<String> {
-        crate::state::WorkspaceAuthority::database_file_identity_for_path(path)
-            .map_err(|error| error.downcast().unwrap_or_else(io::Error::other))
+    fn identity(_path: &Path, meta: &fs::Metadata) -> io::Result<((u64, u64), u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(((meta.dev(), meta.ino()), meta.nlink()))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFileInformationByHandle, FILE_FLAG_OPEN_REPARSE_POINT,
+            };
+            let mut options = File::options();
+            if meta.is_symlink() {
+                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            let file = options.read(true).open(_path)?;
+            let mut info = std::mem::MaybeUninit::uninit();
+            // SAFETY: file owns the handle; only success initializes the output.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) }
+                == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let info = unsafe { info.assume_init() };
+            let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            let id = (info.dwVolumeSerialNumber.into(), index);
+            Ok((id, info.nNumberOfLinks.into()))
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(io::Error::other("file identity unavailable"))
     }
 
     let upgrading = lease.mode() == workspace_lease::LeaseMode::Exclusive;
@@ -1486,8 +1514,21 @@ fn cleanup_orphaned_staging_files(
             "MIGRATION_LIVE_NOT_REGULAR: refusing staging cleanup".into(),
         ));
     }
-    let live = fs::canonicalize(db_path)?;
-    let live_id = file_identity(&live)?;
+    // SQLite may name sidecars after the resolved target. Compare identities, not paths.
+    let mut protected = Vec::new();
+    for base in [db_path, &fs::canonicalize(db_path)?] {
+        for suffix in ["", "-wal", "-shm"] {
+            let path = sidecar(base, suffix);
+            let meta = match fs::symlink_metadata(&path) {
+                Err(e) if !suffix.is_empty() && e.kind() == io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            protected.push(identity(&path, &meta)?.0);
+            if meta.is_symlink() {
+                protected.push(identity(&path, &fs::metadata(&path)?)?.0);
+            }
+        }
+    }
     let remove_if_staged = |entry: fs::DirEntry| -> io::Result<()> {
         let name = entry.file_name();
         let Some((id, suffix)) = name
@@ -1501,37 +1542,21 @@ fn cleanup_orphaned_staging_files(
             return Ok(());
         }
         let path = entry.path();
-        // SQLite names the WAL and SHM after the resolved symlink target.
         let meta = fs::symlink_metadata(&path)?;
-        if !meta.is_file() || fs::canonicalize(&path)? == sidecar(&live, suffix) {
-            tracing::warn!("migration: skipping non-regular staging entry or live DB alias");
+        if !meta.is_file() {
+            tracing::warn!("migration: skipping non-regular staging entry");
             return Ok(());
         }
-        #[cfg(unix)]
-        let links = std::os::unix::fs::MetadataExt::nlink(&meta);
-        #[cfg(windows)]
-        let links = {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
-            let file = File::open(&path)?;
-            let mut info = std::mem::MaybeUninit::uninit();
-            // SAFETY: file owns the handle; only success initializes the output.
-            if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) }
-                == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            unsafe { info.assume_init() }.nNumberOfLinks
-        };
-        #[cfg(not(any(unix, windows)))]
-        let links = 0;
-        let aliases_live = file_identity(&path)? == live_id;
+        let (id, links) = identity(&path, &meta)?;
+        let aliases_live = protected.contains(&id);
         // Replacement would leave this alias indistinguishable from an orphan on reopen.
         if upgrading && aliases_live && links == 2 {
-            return Err(io::Error::other("MIGRATION_LIVE_ALIAS: refusing replacement"));
+            return Err(io::Error::other(
+                "MIGRATION_LIVE_ALIAS: refusing replacement",
+            ));
         }
         if links != 1 || aliases_live {
-            tracing::warn!("migration: skipping hard-linked staging entry");
+            tracing::warn!("migration: skipping hard-linked staging entry or live DB alias");
             return Ok(());
         }
         remove_file(path)
@@ -1981,6 +2006,43 @@ mod agent_runs_snapshot_tests {
         assert!(!orphan.exists());
         drop(opened);
         drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_runs_migration_guard_live_sidecar_aliases_survive_cleanup() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_workspace();
+        let live = dir.join("grimodex.db");
+        let target = dir.join("target.db");
+        fs::write(&target, b"live").unwrap();
+        symlink(&target, &live).unwrap();
+        let shared = workspace_lease::try_acquire_shared(&dir).unwrap();
+        for hard_link in [true, false] {
+            for base in [&live, &target] {
+                let staged = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+                for suffix in ["-wal", "-shm"] {
+                    let alias = sidecar(&staged, suffix);
+                    let original = sidecar(base, suffix);
+                    fs::write(&alias, suffix).unwrap();
+                    if hard_link {
+                        fs::hard_link(&alias, &original).unwrap();
+                    } else {
+                        symlink(&alias, &original).unwrap();
+                    }
+                }
+                cleanup_orphaned_staging_files(&shared, &live).unwrap();
+                for suffix in ["-wal", "-shm"] {
+                    let original = sidecar(base, suffix);
+                    let alias = sidecar(&staged, suffix);
+                    assert_eq!(fs::read(alias).unwrap(), suffix.as_bytes());
+                    assert_eq!(fs::read(&original).unwrap(), suffix.as_bytes());
+                    fs::remove_file(original).unwrap();
+                }
+            }
+        }
+        drop(shared);
         fs::remove_dir_all(dir).unwrap();
     }
 
