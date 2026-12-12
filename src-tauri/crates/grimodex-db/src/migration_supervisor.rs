@@ -2295,7 +2295,7 @@ mod agent_runs_snapshot_tests {
         assert_eq!(
             conn.execute(
                 "UPDATE agent_runs SET checkpoint=NULL, checkpoint_step=0, checkpoint_digest=NULL
-                 WHERE run_id='r' AND checkpoint IS NOT NULL",
+                 WHERE run_id='r' AND status='running' AND checkpoint IS NOT NULL",
                 [],
             )
             .unwrap(),
@@ -2329,7 +2329,24 @@ mod agent_runs_snapshot_tests {
             assert_eq!(
                 conn.execute(
                     "UPDATE agent_run_interactions SET request=replace(request,'marker','MARKER')
-                     WHERE interaction_id='q' AND instr(request,'marker')>0",
+                     WHERE interaction_id='q' AND instr(request,'marker')>0
+                       AND run_id IN (SELECT run_id FROM agent_runs WHERE run_id='r' AND status='running')",
+                    [],
+                )
+                .unwrap(),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_capture_ledger_changed() {
+        expect_capture_mismatch(|path| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE agent_runs SET tool_call_ledger=replace(tool_call_ledger,'marker','MARKER')
+                     WHERE run_id='r' AND status='running' AND instr(tool_call_ledger,'marker')>0",
                     [],
                 )
                 .unwrap(),

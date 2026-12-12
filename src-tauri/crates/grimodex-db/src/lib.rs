@@ -301,12 +301,22 @@ impl SnapshotCopy {
         };
         let mut tables = conn.prepare(
             r"SELECT name FROM main.sqlite_master WHERE type='table'
-              AND name LIKE 'agent\_run%' ESCAPE '\' ORDER BY name",
+              AND name LIKE 'agent\_run%' ESCAPE '\'
+              AND EXISTS (SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='agent_runs')
+              ORDER BY name",
         )?;
         let columns = "SELECT name, pk>0 FROM pragma_table_info(?1, 'main') ORDER BY pk=0, pk, cid";
         let mut info = conn.prepare(columns)?;
+        let active = "status NOT IN ('completed','failed','cancelled','discarded')";
         for name in tables.query_map([], |row| row.get::<_, String>(0))? {
             let name = name?;
+            let filter = match name.as_str() {
+                "agent_runs" => active.to_owned(),
+                "agent_run_interactions" => {
+                    format!("run_id IN (SELECT run_id FROM main.agent_runs WHERE {active})")
+                }
+                _ => continue,
+            };
             field(b'T', name.as_bytes());
             let table = quote_identifier(&name);
             let mut meta = info.query([name])?;
@@ -318,7 +328,10 @@ impl SnapshotCopy {
                 keys += usize::from(col.get::<_, bool>(1)?);
             }
             let order = if keys == 0 { "rowid".into() } else { cols[..keys].join(",") };
-            let sql = format!("SELECT {} FROM main.{table} ORDER BY {order}", cols.join(","));
+            let sql = format!(
+                "SELECT {} FROM main.{table} WHERE {filter} ORDER BY {order}",
+                cols.join(",")
+            );
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
