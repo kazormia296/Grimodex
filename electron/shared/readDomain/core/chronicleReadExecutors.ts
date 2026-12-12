@@ -56,7 +56,7 @@ export function createChronicleReadExecutors(
     list_events: withExposure(listEvents),
     get_event_detail: withExposure(getEventDetail),
     get_character_timeline: withExposure(getCharacterTimeline),
-    get_chronicle_state: (params) => getChronicleState(ctx, params),
+    get_chronicle_state: withExposure(getChronicleState),
   });
 }
 

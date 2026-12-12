@@ -117,6 +117,28 @@ describe("年表 4 本の legacy の特性（移す前に通し、移した後�
     legacyReadInvokeBridge.reset();
   });
 
+  it.each(["codex_entries", "codex_entry_phases"])(
+    "get_chronicle_state：%s の読みが失敗したら露出欄のないエラー結果を返す",
+    async (table) => {
+      await setLegacyReadWorld(MAIN_S3);
+      const hook = onFirstRead(table, () => {
+        throw new Error("read failed");
+      });
+      const result = await executeTool(
+        "get_chronicle_state",
+        "c",
+        {},
+        undefined,
+        {
+          includeSourceBasis: true,
+        },
+      );
+      expect(hook.fired()).toBe(true);
+      expect(result.error).toBeDefined();
+      expect(result).not.toHaveProperty("exposure");
+    },
+  );
+
   describe("store の読取り位置", () => {
     it("get_event_detail：現在の場面は events の読みの後で読む（events の最中に n-s3 へ切り替えると戦争が見える）", async () => {
       await setLegacyReadWorld(MAIN_S1);

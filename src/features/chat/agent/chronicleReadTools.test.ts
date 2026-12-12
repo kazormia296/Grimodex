@@ -201,10 +201,14 @@ describe("renderer Chronicle exposure", () => {
     [listEventsTool, {}],
     [getEventDetailTool, { eventId: "event" }],
     [getCharacterTimelineTool, { codexId: "character" }],
+    [getChronicleStateTool, {}],
   ] as const)(
     "passes includeSourceBasis and keeps the cached name's version at the turn scene (%#)",
     async (tool, input) => {
-      events.push(ev({ id: "event", primaryCodexId: "character" }));
+      events.push(
+        ev({ id: "event", primaryCodexId: "character", startTime: 1 }),
+      );
+      sceneEvents.push({ sceneId: "s1", eventId: "event" });
       codexEntries.push({ id: "character", name: "Old", version: 1 });
       const plain = await tool(input);
       codexEntries[0] = { id: "character", name: "New", version: 2 };

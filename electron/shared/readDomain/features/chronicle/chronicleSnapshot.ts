@@ -182,6 +182,25 @@ export function deriveLastKnownLocation(
   codexNames: Map<string, string>,
   calendar: ChronicleCalendar | null = null,
 ): string | null {
+  const ref = deriveLastKnownLocationRef(
+    characterId,
+    anchor,
+    events,
+    participantEventIds,
+    codexNames,
+    calendar,
+  );
+  return ref?.name ?? null;
+}
+
+export function deriveLastKnownLocationRef(
+  characterId: string,
+  anchor: ChronicleAnchor,
+  events: EventRow[],
+  participantEventIds: Set<string>,
+  codexNames: Map<string, string>,
+  calendar: ChronicleCalendar | null = null,
+): { codexId: string; name: string } | null {
   let best: EventRow | null = null;
   for (const e of events) {
     if (e.locationCodexId == null) continue;
@@ -192,7 +211,8 @@ export function deriveLastKnownLocation(
     if (best == null || compareChronicleEvents(e, best, calendar) > 0) best = e;
   }
   if (!best || best.locationCodexId == null) return null;
-  return codexNames.get(best.locationCodexId) ?? null;
+  const name = codexNames.get(best.locationCodexId);
+  return name == null ? null : { codexId: best.locationCodexId, name };
 }
 
 // 粗い粒度（日より粗い＝厳密な日差にならない）。相対時間を「約」化する判定に使う。
@@ -342,6 +362,13 @@ export function deriveChronicleSnapshot(
   input: ChronicleSnapshotInput,
   lang: string = "ja",
 ): ChronicleSnapshot {
+  return deriveChronicleSnapshotWithRefs(input, lang).snapshot;
+}
+
+export function deriveChronicleSnapshotWithRefs(
+  input: ChronicleSnapshotInput,
+  lang: string = "ja",
+): { snapshot: ChronicleSnapshot; locationCodexIds: string[] } {
   const { anchor, events, participants, relations, sceneEvents, calendar } =
     input;
 
@@ -377,6 +404,7 @@ export function deriveChronicleSnapshot(
     else participantsByCodex.set(p.codexEntryId, new Set([p.eventId]));
   }
 
+  const locationCodexIds: string[] = [];
   const characters: CharacterState[] = input.characterIds
     .slice(0, MAX_CHARACTERS)
     .map((cid) => {
@@ -386,7 +414,7 @@ export function deriveChronicleSnapshot(
         events,
         calendar,
       );
-      const location = deriveLastKnownLocation(
+      const location = deriveLastKnownLocationRef(
         cid,
         anchor,
         events,
@@ -394,12 +422,13 @@ export function deriveChronicleSnapshot(
         input.codexNames,
         calendar,
       );
+      if (location) locationCodexIds.push(location.codexId);
       return {
         codexId: cid,
         name: input.codexNames.get(cid) ?? cid,
         status,
         age,
-        location,
+        location: location?.name ?? null,
       };
     });
 
@@ -408,7 +437,7 @@ export function deriveChronicleSnapshot(
   const revealOf: ReturnType<typeof chronicleRevealMarks> = revealView
     ? chronicleRevealMarks(events, () => revealView)
     : () => ({});
-  return {
+  const snapshot: ChronicleSnapshot = {
     time: {
       source: anchor.source,
       startTime: anchor.startTime,
@@ -440,6 +469,7 @@ export function deriveChronicleSnapshot(
       revealOf,
     ),
   };
+  return { snapshot, locationCodexIds };
 }
 
 const MAX_PICK_CHARACTERS = 10;

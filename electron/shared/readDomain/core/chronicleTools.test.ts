@@ -219,15 +219,50 @@ describe("Chronicle Codex exposure", () => {
     resultTokenCap: 850,
   };
 
+  const stateWorld: World = {
+    ...world,
+    nodes: [
+      scene("s3", "a2", {
+        chronicleStartTime: 3,
+        chronicleStartGranularity: "day",
+      }),
+    ],
+    names: { ...world.names, otherPlace: "Place", visitor: "Visitor" },
+    events: [
+      ...world.events!,
+      event("old", {
+        primaryCodexId: "visitor",
+        locationCodexId: "otherPlace",
+        startTime: 1,
+      }),
+      event("latest", {
+        primaryCodexId: "visitor",
+        locationCodexId: "hiddenPlace",
+        startTime: 2,
+      }),
+      event("unnamed", {
+        primaryCodexId: "idOnly",
+        locationCodexId: "missingPlace",
+        startTime: 3,
+      }),
+      event("future", {
+        primaryCodexId: "omitted",
+        locationCodexId: "otherPlace",
+        startTime: 4,
+      }),
+    ],
+  };
+
   it.each([
     ["list_events", {}],
+    ["get_chronicle_state", { sceneId: "s3" }],
     ["get_event_detail", { eventId: "event" }],
     ["get_character_timeline", { codexId: "primary" }],
     ["get_character_timeline", { codexId: "idOnly" }],
   ] as const)(
     "%s %j: output references and only those references are recorded",
     async (name, params) => {
-      const c = makeCtx(world);
+      const c = makeCtx(name === "get_chronicle_state" ? stateWorld : world);
       const decide = vi.fn(
         (ids: readonly string[]) =>
           new Set(ids.filter((id) => id.startsWith("hidden"))),
@@ -326,6 +361,37 @@ describe("Chronicle Codex exposure", () => {
         if (content.location !== null) ids.add(row.locationCodexId!);
         for (const participant of content.participants)
           ids.add(participant.codexId);
+      } else if (name === "get_chronicle_state") {
+        const { characters } = recorded.content as {
+          characters: { codexId: string; location: string | null }[];
+        };
+        expect(
+          Object.fromEntries(
+            characters.map(({ codexId, location }) => [codexId, location]),
+          ),
+        ).toEqual({
+          primary: "Place",
+          withName: "Place",
+          visitor: null,
+          idOnly: null,
+        });
+        for (const { codexId } of characters) ids.add(codexId);
+        ids.add("place");
+        expect(exposure).toHaveLength(ids.size);
+        for (const port of [
+          c.chronicle.getEvents,
+          c.chronicle.listParticipants,
+          c.chronicle.getSceneEvents,
+          c.chronicle.getCalendar,
+          c.chronicle.listRelations,
+          c.chronicle.getReadingOrder,
+        ]) {
+          expect(port.mock.calls[0]).toBeDefined();
+          expect(port.mock.calls).toEqual([
+            port.mock.calls[0],
+            port.mock.calls[0],
+          ]);
+        }
       } else {
         expect(recorded.content).toMatchObject({
           character: world.names![params.codexId] ?? params.codexId,
@@ -346,6 +412,81 @@ describe("Chronicle Codex exposure", () => {
       }
     },
   );
+
+  it("records the location version read before a rename during visibility resolution", async () => {
+    const c = makeCtx(stateWorld);
+    const place = { id: "place", name: "Old", version: 1 };
+    c.chronicle.getCodexNameRows.mockResolvedValue([place]);
+    const decide =
+      c.chronicle.listHiddenCodexIdsWithEvidence.getMockImplementation()!;
+    c.chronicle.listHiddenCodexIdsWithEvidence.mockImplementation(
+      async (p, ids) => {
+        place.name = "New";
+        place.version = 2;
+        return decide(p, ids);
+      },
+    );
+    const result = await c.executors.get_chronicle_state({}, undefined, true);
+    expect(result.content).toMatchObject({
+      characters: expect.arrayContaining([
+        expect.objectContaining({ codexId: "primary", location: "Old" }),
+      ]),
+    });
+    expect(result.exposure).toContainEqual(
+      expect.objectContaining({ entryId: "place", entryVersion: 1 }),
+    );
+  });
+
+  it.each([{ activeSceneId: null }, { events: [] }])(
+    "only records a confirmed empty state on request: %j",
+    async (empty) => {
+      const c = makeCtx({ ...world, ...empty });
+      const plain = await c.executors.get_chronicle_state({});
+      expect(plain.content).toBeNull();
+      expect(plain).not.toHaveProperty("exposure");
+      expect(
+        await c.executors.get_chronicle_state({}, undefined, true),
+      ).toEqual({ ...plain, exposure: [] });
+      expect(c.chronicle.getEvents).toHaveBeenCalledTimes(
+        "events" in empty ? 2 : 0,
+      );
+      for (const [key, port] of Object.entries(c.chronicle)) {
+        if (key !== "getEvents") expect(port).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each([[], world.events!].map((events) => ({ events })))(
+    "uses the plain path for a missing requested scene even with no events (%#)",
+    async ({ events }) => {
+      const c = makeCtx({ ...world, events });
+      const params = { sceneId: "gone" };
+      const plain = await c.executors.get_chronicle_state(params);
+      const recorded = await c.executors.get_chronicle_state(
+        params,
+        undefined,
+        true,
+      );
+      expect(JSON.stringify(recorded)).toBe(JSON.stringify(plain));
+      expect(recorded).not.toHaveProperty("exposure");
+      expect(c.chronicle.getCodexNameRows).not.toHaveBeenCalled();
+      expect(c.chronicle.listHiddenCodexIdsWithEvidence).not.toHaveBeenCalled();
+    },
+  );
+
+  it("accepts an archived requested scene present in the tree", async () => {
+    const c = makeCtx({
+      ...world,
+      nodes: [scene("archived", "a1", { archivedAt: "2026-01-01" })],
+    });
+    expect(
+      await c.executors.get_chronicle_state(
+        { sceneId: "archived" },
+        undefined,
+        true,
+      ),
+    ).toMatchObject({ content: { characters: [] }, exposure: [] });
+  });
 
   it("keeps the version from before visibility, so a concurrent rename is stripped on resume", async () => {
     const c = makeCtx(world);
@@ -434,7 +575,11 @@ describe("Chronicle Codex exposure", () => {
   it.each(["version", "phaseVersion", "phaseLimit", "noEvidence"] as const)(
     "keeps the result but omits incomplete exposure: %s",
     async (missing) => {
-      const c = makeCtx(world);
+      const c = makeCtx({
+        names: { primary: "Same name" },
+        events: [event("event", { primaryCodexId: "primary", startTime: 1 })],
+        sceneEvents: [{ sceneId: "s3", eventId: "event" }],
+      });
       if (missing === "version")
         c.chronicle.getCodexNameRows.mockResolvedValue([
           { id: "primary", name: "Same name", version: NaN },
@@ -469,6 +614,11 @@ describe("Chronicle Codex exposure", () => {
       );
       expect(result.content).toMatchObject({ character: "Same name" });
       expect(result).not.toHaveProperty("exposure");
+      const state = await c.executors.get_chronicle_state({}, undefined, true);
+      expect(state.content).toMatchObject({
+        characters: [{ codexId: "primary", name: "Same name" }],
+      });
+      expect(state).not.toHaveProperty("exposure");
     },
   );
 
@@ -499,6 +649,9 @@ describe("Chronicle Codex exposure", () => {
         undefined,
         true,
       ),
+    ).rejects.toBe(error);
+    await expect(
+      c.executors.get_chronicle_state({}, undefined, true),
     ).rejects.toBe(error);
     const noProject = makeCtx({ projectId: "" });
     await expect(

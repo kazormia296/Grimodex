@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   deriveChronicleSnapshot,
+  deriveChronicleSnapshotWithRefs,
   renderChronicleSnapshot,
   pickSnapshotCharacters,
   assembleChronicleSnapshotText,
@@ -285,6 +286,33 @@ describe("deriveChronicleSnapshot — location", () => {
     );
     expect(snap.characters[0].location).toBe("城"); // a4 が anchor 以前で最新
   });
+
+  it.each([true, false])(
+    "最新の所在地と ID を同じ選定から得て、名前がなければ以前の場所に戻らない（名前あり: %s）",
+    (named) => {
+      const codexNames = new Map([["old", "城"]]);
+      if (named) codexNames.set("latest", "城");
+      const { snapshot, locationCodexIds } = deriveChronicleSnapshotWithRefs(
+        input({
+          anchor: stamped("a5", 5),
+          events: [
+            mkEvent({
+              id: "e1",
+              primaryCodexId: "c1",
+              locationCodexId: "old",
+              startTime: 1,
+            }),
+            mkEvent({ id: "e2", locationCodexId: "latest", startTime: 4 }),
+          ],
+          participants: [{ eventId: "e2", codexEntryId: "c1", role: null }],
+          characterIds: ["c1"],
+          codexNames,
+        }),
+      );
+      expect(snapshot.characters[0].location).toBe(named ? "城" : null);
+      expect(locationCodexIds).toEqual(named ? ["latest"] : []);
+    },
+  );
 
   it("participant としての関与でも居場所を拾う", () => {
     const snap = deriveChronicleSnapshot(
