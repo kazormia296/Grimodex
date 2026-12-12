@@ -11,7 +11,7 @@ import {
   within,
 } from "@testing-library/react";
 import { getTableColumns, getTableName } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { Editor } from "@tiptap/core";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -22,6 +22,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { _resetRetainedEditorRecoveryDraftsForTests } from "@/features/editor/editorSaveRegistry";
 import { useProjectStore } from "@/features/project/projectStore";
+import * as semanticScheduler from "@/features/semantic-search/scheduler";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import i18next from "@/lib/i18n";
 import { enqueueIpc } from "@/lib/ipcQueue";
@@ -963,9 +964,13 @@ it("中央の保持で IPC 前に取り消した概要はメモの patch と Fee
 });
 
 it.each(["summary", "content", "notes"] as const)(
-  "再読失敗後、同じ %s の再試行は再送せず一覧と選択行を復旧する",
+  "再読失敗後、同じ %s の再試行は再送せず一覧と選択行と索引を復旧する",
   async (field) => {
     await open(field);
+    const index = vi.spyOn(semanticScheduler, "scheduleCodexIndex");
+    onTestFinished(() => {
+      index.mockRestore();
+    });
     failReread();
     await edit(field, "B");
     await act(async () => {
@@ -985,6 +990,7 @@ it.each(["summary", "content", "notes"] as const)(
     const { entries, selectedEntry } = useCodexStore.getState();
     expect.soft(entries[0]).toMatchObject(confirmed);
     expect.soft(selectedEntry).toMatchObject(confirmed);
+    expect(index.mock.calls).toEqual(field === "notes" ? [] : [[entry.id]]);
     if (field !== "summary") {
       if (field === "notes")
         await click(screen.getByTestId("detail-tab-details"));
@@ -1118,6 +1124,105 @@ it("送出後に receipt を失ったら旧土台で取り消さず、競合を�
   expect(dirty()).toBe(false);
 });
 
+function expectDraftConflict() {
+  const banner = within(detail()).getByTestId("external-edit-conflict");
+  expect(banner).toHaveTextContent(t("externalWrite.conflictBody"));
+  expect(within(banner).getByTestId("external-edit-keep")).toHaveTextContent(
+    t("externalWrite.keepMine"),
+  );
+  expect(within(banner).getByTestId("external-edit-reload")).toHaveTextContent(
+    t("externalWrite.reload"),
+  );
+}
+
+it("失敗済みの概要の離脱時再試行を再表示先の入力で消さない", async () => {
+  await open("summary");
+  db.exec(`CREATE TRIGGER reject_b BEFORE UPDATE ON codex_entries
+    WHEN NEW.summary = 'B' BEGIN SELECT RAISE(ABORT, 'failed'); END`);
+  await edit("summary", "B");
+  await act(async () => {
+    await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+  });
+  const read = pauseRead(1);
+  await reopenDetail(entry.name);
+  await read.wait();
+  await edit("summary", "C");
+  await act(async () => read.resume());
+  expect(summaryInput()).toHaveValue("C");
+  await reopenDetail(entry.name);
+  expect(row()).toMatchObject({ summary: "C", version: 1 });
+  expect(summaryInput()).toHaveValue("B");
+  expect(dirty()).toBe(true);
+  expectDraftConflict();
+  await click(screen.getByTestId("external-edit-reload"));
+  expect(summaryInput()).toHaveValue("C");
+  expect(dirty()).toBe(false);
+});
+
+it.each(["keep", "reload"])(
+  "先行保存中に表示へ戻した概要が再退避後も帯の選択に従う（%s）",
+  async (choice) => {
+    db.prepare("UPDATE codex_entries SET summary='A', version=1").run();
+    await open("summary");
+    const reread = pauseRead(3);
+    await edit("summary", "B");
+    await reopenDetail(entry.name);
+    await reread.wait();
+    expect(row()).toMatchObject({ summary: "B", version: 2 });
+    expect(summaryInput()).toHaveValue("A");
+    await edit("summary", "C");
+    await edit("summary", "A");
+    beforeEntryRead = async () => {
+      beforeEntryRead = undefined;
+      throw new Error("read failed");
+    };
+    await act(async () => useCodexStore.getState().setSelectedEntry(null));
+    await act(async () => reread.resume());
+    await openDetail(1);
+    expect(summaryInput()).toHaveValue("A");
+    expectDraftConflict();
+    expect(log).toEqual([{ base: 1, ok: true, sent: { summary: "B" } }]);
+    await click(screen.getByTestId(`external-edit-${choice}`));
+    await flush();
+    const kept = choice === "keep";
+    expect(row()).toMatchObject({
+      summary: kept ? "A" : "B",
+      version: kept ? 3 : 2,
+    });
+    expect(dirty()).toBe(false);
+    await reopenDetail(entry.name);
+    expect(summaryInput()).toHaveValue(kept ? "A" : "B");
+  },
+);
+
+it.each(["content", "notes"] as const)(
+  "先行応答前に同じ概要を flush しても次の %s を保存できる",
+  async (field) => {
+    db.prepare("UPDATE codex_entries SET summary='A', version=1").run();
+    await open("summary");
+    const gate = deferred<void>();
+    holdReply = gate.promise;
+    await edit("summary", "B");
+    await reopenDetail(entry.name);
+    expect(row()).toMatchObject({ summary: "B", version: 2 });
+    expect(summaryInput()).toHaveValue("A");
+    await edit("summary", "B");
+    const saving = flushAllAutoSaves();
+    await act(async () => {
+      await Promise.resolve();
+      gate.resolve();
+      await saving;
+    });
+    expect(log).toEqual([{ base: 1, ok: true, sent: { summary: "B" } }]);
+    expect(dirty()).toBe(false);
+    await edit(field, "D");
+    await flush();
+    expectSaved(1, 2, { [field]: row()[field] });
+    expect(stored(field)).toBe("D");
+    expect(row()).toMatchObject({ summary: "B", version: 3 });
+  },
+);
+
 it.each(["先に戻す", "応答後に戻す", "再読失敗", "再離脱"])(
   "退避元の B の応答待ちで再表示し C→A と編集する（%s）",
   async (order) => {
@@ -1236,6 +1341,7 @@ it.each(
     expect(log).toHaveLength(1);
     expect(value()).toBe("AC");
     expect(dirty()).toBe(true);
+    expectDraftConflict();
     await click(screen.getByTestId("external-edit-keep"));
     await flush();
     expect(log.at(-1)).toMatchObject({ base: 1, ok: true });
