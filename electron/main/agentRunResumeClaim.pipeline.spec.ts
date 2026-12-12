@@ -655,14 +655,15 @@ async function openRunFixture({
 
 type RunFixture = Awaited<ReturnType<typeof openRunFixture>>;
 
-async function interruptFixture(f: RunFixture) {
+async function interruptFixture(f: RunFixture, notResumableReason?: string) {
   await expect(
     f.recorder.interruptSender(f.turn.senderId, "renderer_lost"),
   ).resolves.toEqual([]);
   const before = f.snapshot();
   expect(before.run).toMatchObject({
     status: "interrupted",
-    resumable: 1,
+    resumable: notResumableReason ? 0 : 1,
+    ...(notResumableReason ? { not_resumable_reason: notResumableReason } : {}),
     resume_block_detail: null,
     resume_blocked_at: null,
   });
@@ -2044,14 +2045,18 @@ it.each(["成功受領保存", "結果未着", "作成行だけに非公開 ID �
       ? live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall)
       : undefined;
     if (pending) await readFixtureApproval(live);
-    const f = await interruptFixture(live);
+    // 作成の結果に非空の露出が付いた切れ目は保存されず、再開できない側に倒れる
+    // （checkpoint_write_failed）。保存前の拒否なので、容量の余裕に左右されない。
+    const f = await interruptFixture(
+      live,
+      invalidExposure ? "checkpoint_write_failed" : undefined,
+    );
     if (pending)
       await expect(raceDeadline(pending, 5_000)).resolves.toMatchObject({
         ok: true,
         value: { kind: "aborted" },
       });
     if (invalidExposure) {
-      expect(f.before.run).toMatchObject({ not_resumable_reason: null });
       await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject(
         {
           ok: true,
