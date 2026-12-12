@@ -62,6 +62,7 @@ import {
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useCodexStore } from "./codexStore";
 import { usePhaseStore } from "./phaseStore";
+import { useRenamePropagationStore } from "./rename/renamePropagationStore";
 import { buildSceneTimeIndex } from "./context/sceneTimeIndex";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 
@@ -1425,6 +1426,11 @@ it("keeps a list rename when Escape restores the focused detail name", async () 
 });
 
 describe("Base 概要", () => {
+  beforeEach(() => {
+    // 前の改名試験の確認ダイアログが、次のパネルを aria-hidden にしないようにする。
+    useRenamePropagationStore.getState().close();
+  });
+
   const key = { kind: "codex", id: entry.id, phaseId: null } as const;
   const marked = (text: string, source = "ai") =>
     JSON.stringify({
@@ -1717,14 +1723,10 @@ describe("Base 概要", () => {
       expect(mutations).toBe(0);
       expect(feed()).toEqual([]);
       expect(useGlobalHistoryStore.getState().past).toEqual([]);
-      if (stale) {
-        expectStored(raw, 2);
-      } else {
-        expect(useCodexStore.getState().entries).toBe(before.entries);
-        expect(useCodexStore.getState().selectedEntry).toBe(
-          before.selectedEntry,
-        );
-      }
+      const { entries, selectedEntry } = useCodexStore.getState();
+      if (stale) expect(entries[0]).toMatchObject({ summary: raw, version: 2 });
+      else expect(entries).toBe(before.entries);
+      expect(selectedEntry).toBe(before.selectedEntry);
       expect(before.selectedEntry).toMatchObject({ summary: raw, version: 1 });
       expect(dirty()).toBe(false);
       expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
@@ -1760,17 +1762,17 @@ describe("Base 概要", () => {
     expect(saved).toEqual({ persisted: true, skipped: true, version: 1 });
     expect(row()).toMatchObject({ summary: raw, notes: "outside", version: 2 });
     const { entries, selectedEntry } = useCodexStore.getState();
-    for (const current of [entries[0]!, selectedEntry!]) {
-      expect(current).not.toBe(old);
-      expect(current).toMatchObject({
-        summary: raw,
-        notes: "outside",
-        version: 2,
-      });
-      expect(current).not.toHaveProperty("__skippedKeys");
-      expect(current).not.toHaveProperty("__writtenVersion");
-      expect(writtenVersionOf(current)).toBe(2);
-    }
+    expect(selectedEntry).toBe(old);
+    const current = entries[0]!;
+    expect(current).not.toBe(old);
+    expect(current).toMatchObject({
+      summary: raw,
+      notes: "outside",
+      version: 2,
+    });
+    expect(current).not.toHaveProperty("__skippedKeys");
+    expect(current).not.toHaveProperty("__writtenVersion");
+    expect(writtenVersionOf(current)).toBe(2);
     expect(log).toEqual([]);
     expect(toasts()).toEqual([]);
   });
@@ -1894,6 +1896,8 @@ describe("Base 概要", () => {
       render(<CodexDetailContent entry={stale} onDelete={vi.fn()} />);
     });
     expect(summaryInput()).toHaveValue("B");
+    const recovered = useCodexStore.getState().entries[0];
+    expect(recovered).toMatchObject({ summary: "B", version: 1 });
     await edit("summary", "A");
     await refused();
     expect(summaryInput()).toHaveValue("A");
@@ -1903,7 +1907,8 @@ describe("Base 概要", () => {
     ]);
     expect(toasts()).toContain(t("codex.store.editConflict"));
     expect(row()).toMatchObject({ summary: "B", version: 1 });
-    expect(useCodexStore.getState().entries[0]).toBe(stale);
+    expect(useCodexStore.getState().entries[0]).toBe(recovered);
+    expect(useCodexStore.getState().selectedEntry).toBe(stale);
   });
 
   it.each(["none", "mounted"] as const)(
@@ -2103,18 +2108,20 @@ describe("Base 概要", () => {
     try {
       expect(stored("content")).toBe("本文1");
       expect(row().version).toBe(1);
-      expect(useCodexStore.getState().selectedEntry?.version).toBe(0);
+      const before = useCodexStore.getState();
+      expect(before.entries[0]?.version).toBe(0);
+      expect(before.selectedEntry?.version).toBe(0);
       await edit("summary", "仮");
       await edit("summary", "A");
       await act(async () => {
         await saveDetailBodies("codex", entry.id);
       });
       const { entries, selectedEntry } = useCodexStore.getState();
-      for (const current of [entries[0], selectedEntry]) {
-        expect
-          .soft(current)
-          .toMatchObject({ version: 1, summary: raw, content: row().content });
-      }
+      expect
+        .soft(entries[0])
+        .toMatchObject({ version: 1, summary: raw, content: row().content });
+      // 全省略時は一覧だけ。選択行は中央の本当の保存応答で追いつく。
+      expect(selectedEntry).toBe(before.selectedEntry);
       expect.soft(announce).not.toHaveBeenCalled();
       expect(summaryInput()).toHaveValue("A");
       expect(dirty()).toBe(true);
@@ -2124,7 +2131,7 @@ describe("Base 概要", () => {
         await saving;
       });
     }
-    expect.soft(dirty()).toBe(false);
+    expectStored(raw, 1);
     expect
       .soft(announce.mock.calls.map((call) => call[2].loadedVersion))
       .toEqual([1]);
@@ -2218,7 +2225,7 @@ describe("Base 概要", () => {
   );
 
   it.each([true, false])(
-    "B3-T19 一覧と選択行を読取完了時の版で個別に比較する（一覧が古い=%s）",
+    "B3-T19 読取完了時の一覧の版で比較し、選択行は維持する（一覧が古い=%s）",
     async (olderList) => {
       const old = seed("A");
       advanceOutside("summary", "B");
@@ -2237,12 +2244,13 @@ describe("Base 概要", () => {
           { baseVersion: 0, skipUnchangedSummary: true },
         );
       const state = useCodexStore.getState();
-      expect(olderList ? state.selectedEntry : state.entries[0]).toBe(newer);
-      if (!olderList) expect(state.entries).toBe(entries);
-      expect(olderList ? state.entries[0] : state.selectedEntry).toMatchObject({
-        summary: "B",
-        version: 1,
-      });
+      expect(state.selectedEntry).toBe(olderList ? newer : old);
+      if (olderList) {
+        expect(state.entries[0]).toMatchObject({ summary: "B", version: 1 });
+      } else {
+        expect(state.entries).toBe(entries);
+        expect(state.entries[0]).toBe(newer);
+      }
     },
   );
 
@@ -2287,11 +2295,7 @@ describe("Base 概要", () => {
       summary: "B",
       version: 1,
     });
-    expect(selectedEntry).toMatchObject({
-      id: entry.id,
-      summary: "B",
-      version: 1,
-    });
+    expect(selectedEntry).toBe(before.selectedEntry);
     expect(completionTargets).toBe(before.completionTargets);
     expect(index).not.toHaveBeenCalled();
     expect(summaryInput()).toHaveValue("下書き");
