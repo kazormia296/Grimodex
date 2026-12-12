@@ -212,6 +212,8 @@ let atomicPayloads: SaveSceneBodyBundlePayload[];
 let revertRequests: { stagingId: string; body: SaveSceneBodyBundlePayload }[];
 let ordinaryPayloads: SaveSceneBodyBundlePayload[];
 let revertFault: string | null;
+/** 応答が返らなかった通信の失敗（書けたか不明）。bridge が例外を投げる。 */
+let revertThrow: string | null;
 let revertGate: ReturnType<typeof deferred> | null;
 let bodyReads: number;
 let discards: number;
@@ -277,6 +279,7 @@ function installBridge() {
         if (reverting) {
           revertRequests.push(request);
           if (revertGate) await revertGate.promise;
+          if (revertThrow) throw new Error(revertThrow);
           if (revertFault) return failure(revertFault);
           if (staging !== "accepted") {
             return failure("staging entry is not in accepted status");
@@ -576,6 +579,7 @@ beforeEach(() => {
   revertRequests = [];
   ordinaryPayloads = [];
   revertFault = null;
+  revertThrow = null;
   revertGate = null;
   recoveryReadFailures = recoveryReads = 0;
   recoveryReadGate = null;
@@ -759,6 +763,39 @@ describe("作者の本文提案の取り消し", () => {
     await waitFor(() => expect(ordinaryPayloads).toHaveLength(1));
     expect(revertRequests).toHaveLength(1);
   });
+
+  // 書けたか不明な revert は、再送も通常保存への切り替えもしない。bridge の例外は
+  // 「失敗の文言が fallback の対象でも」止まる（文言でなく通信の失敗かどうかで決める）。
+  it.each([
+    [
+      "応答を受け取れなかった通信の失敗",
+      "staging entry is not in accepted status",
+    ],
+    [
+      "応答待ちの時間切れ",
+      "IPC timeout after 30000ms: staging entry is not in accepted status",
+    ],
+  ])(
+    "%sでは、書けたか不明の revert を再送せず通常保存にも切り替えない",
+    async (_label, thrown) => {
+      const editor = await accepted();
+      revertThrow = thrown;
+      act(() => editor.commands.undo());
+      await waitFor(() => expect(harness.toastError).toHaveBeenCalledOnce());
+      expect(revertRequests).toHaveLength(1);
+      expect(ordinaryPayloads).toHaveLength(0);
+      expect(staging).toBe("accepted");
+      expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+      // 次の保存は通常の自動保存で、revert は再送されない。
+      revertThrow = null;
+      act(() => {
+        expect(redo(editor.state, editor.view.dispatch)).toBe(true);
+        expect(editor.commands.undo()).toBe(true);
+      });
+      await waitFor(() => expect(ordinaryPayloads).toHaveLength(1));
+      expect(revertRequests).toHaveLength(1);
+    },
+  );
 });
 
 describe("本文提案を『あとで』にする", () => {
