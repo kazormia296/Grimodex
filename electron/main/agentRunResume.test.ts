@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import type { CheckpointExposureItem } from "../shared/agentRunCheckpointWire.js";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import {
@@ -737,6 +738,26 @@ async function batchFixture() {
       )
       .sort((a, b) => a.index - b.index)
       .map(({ name }) => name);
+  const dbExecute = f.backend.dbExecute.getMockImplementation()!;
+  const setEntryMode = (mode: "mentioned" | "hidden") => {
+    f.backend.dbExecute.mockImplementation(async (sql, params) => {
+      if (sql.includes("ai_policy")) return dbExecute(sql, params);
+      if (sql.includes("phase_resolution_mode"))
+        return JSON.stringify({ rows: [{ phase_resolution_mode: "reading" }] });
+      return JSON.stringify({
+        rows: sql.includes("FROM codex_entries")
+          ? [
+              {
+                id: "entry",
+                version: mode === "hidden" ? 2 : 1,
+                context_mode: mode,
+                summary_present: "",
+              },
+            ]
+          : [],
+      });
+    });
+  };
   const hideEntry = () => {
     f.state.checkpoint.injection = {
       items: [
@@ -750,20 +771,7 @@ async function batchFixture() {
       unrecorded: false,
     };
     refreshDigest();
-    f.backend.dbExecute.mockImplementation(async (sql) =>
-      JSON.stringify({
-        rows: sql.includes("FROM codex_entries")
-          ? [
-              {
-                id: "entry",
-                version: 2,
-                context_mode: "hidden",
-                summary_present: "",
-              },
-            ]
-          : [],
-      }),
-    );
+    setEntryMode("hidden");
   };
   const resume = (input: unknown = batchRequest) => f.resume(input);
   return {
@@ -774,6 +782,7 @@ async function batchFixture() {
     readCandidate,
     ledgerEntry,
     refreshDigest,
+    setEntryMode,
     hideEntry,
     order,
     claim,
@@ -1924,6 +1933,7 @@ it.each(
 async function researchWithApproval(
   order: "先に調査" | "先に承認" | "履歴",
   saved: boolean,
+  exposure: readonly CheckpointExposureItem[] = [],
 ) {
   const f = await batchFixture();
   const { pending } = waitForApproval(f);
@@ -1952,7 +1962,7 @@ async function researchWithApproval(
     summary: "調査済み",
     isError: false,
     tokensUsed: 7,
-    exposure: [],
+    exposure,
   };
   if (saved) turn.results.push(result);
   f.refreshDigest();
@@ -2013,6 +2023,50 @@ it("履歴の調査は固定文になり、後の応答で待つ承認の再提�
   expect(f.reopen).toHaveBeenCalledOnce();
   expect(f.state.checkpoint.conversation[0].results[0].exposure).toEqual([]);
 });
+
+async function researchHistoryWithExposure() {
+  const f = await researchWithApproval("履歴", true, [
+    { entryId: "entry", entryVersion: 1, appliedPhases: [], released: false },
+  ]);
+  // 注入には加えず、子が読んだ項目の公開状態だけを変える。
+  f.setEntryMode("mentioned");
+  return { ...f, hideEntry: () => f.setEntryMode("hidden") };
+}
+
+it("履歴の run_research が読んだ項目が公開のままなら固定文で再開する", async () => {
+  const f = await researchHistoryWithExposure();
+  await expect(f.resume()).resolves.toMatchObject({
+    status: "claimed",
+    bundle: {
+      batch: {
+        turns: [
+          { results: [fixedResult("research", "staleResult", ja.staleResult)] },
+          { results: [] },
+        ],
+      },
+    },
+  });
+});
+
+it.each(["interrupted", "waiting_approval"] as const)(
+  "履歴の run_research が読んだ項目が %s で非公開になると固定文の採用前に回全体を止める",
+  async (status) => {
+    const f = await researchHistoryWithExposure();
+    if (status === "interrupted") f.hideEntry();
+    else f.afterClaim(f.hideEntry);
+    const before = structuredClone(f.state);
+
+    await expect(f.resume()).resolves.toEqual(notResumable);
+    expect(f.markHidden).toHaveBeenCalledExactlyOnceWith(request.runId, status);
+    const claimed = status === "waiting_approval";
+    expect(f.claim).toHaveBeenCalledTimes(claimed ? 1 : 0);
+    expect(f.interruptClaim).toHaveBeenCalledTimes(claimed ? 1 : 0);
+    expect(f.adoptResume).not.toHaveBeenCalled();
+    expect(f.reopen).not.toHaveBeenCalled();
+    expect(f.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+    expect(f.state).toStrictEqual(before);
+  },
+);
 
 it("先に承認を決着できる順なら決着後だけ子を再送でき、再中断に調査結果と計数を残す", async () => {
   const f = await researchWithApproval("先に承認", false);
