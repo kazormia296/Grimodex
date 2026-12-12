@@ -17,6 +17,9 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
 import type { CodexEntryPhase } from "../phaseApi";
+import * as phaseApi from "../phaseApi";
+import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { literal, marked, summaryCases } from "./phaseSummary.testSupport";
 import { usePhaseStore } from "../phaseStore";
 import { TimelineTab } from "./TimelineTab";
 
@@ -196,6 +199,101 @@ const hiddenElsewhere = {
   contextModeOverride: "hidden",
   label: "Hidden phase",
 };
+
+describe("Phase 概要の確定", () => {
+  const field = () => screen.getByPlaceholderText("このフェーズ以降の概要...");
+  const toggle = () => fireEvent.click(screen.getAllByRole("checkbox")[0]);
+  const rename = () =>
+    fireEvent.change(screen.getByDisplayValue(phase.label), {
+      target: { value: "改" },
+    });
+  const stored = () => usePhaseStore.getState().phasesByEntry[phase.entryId][0];
+
+  it.each(
+    summaryCases.map((row) => ({ ...row, id: `D${row.kind}${row.result}` })),
+  )(
+    "$id 上書きの有無と平文で更新を決める",
+    async ({ raw, plain, kind, result }) => {
+      const update = vi.spyOn(phaseApi, "updatePhase");
+      await openDialog({ ...phase, summaryOverride: raw });
+      if (raw !== null) expect.soft(field()).toHaveValue(plain);
+      const same = result === "=";
+      const next = kind === "N" ? "" : kind === "E" ? null : literal;
+      if (same) {
+        toggle();
+        toggle();
+        rename();
+      } else if (kind === "N" || kind === "E") toggle();
+      else fireEvent.change(field(), { target: { value: `  ${literal}  ` } });
+      await submit();
+      expect(dialogOpen()).toBe(false);
+      expect(persistedPhase).toMatchObject({
+        label: same ? "改" : phase.label,
+        summaryOverride: same ? raw : next,
+        version: 1,
+      });
+      expect(stored()).toEqual(persistedPhase);
+      expect(update).toHaveBeenCalledExactlyOnceWith(
+        phase.id,
+        same ? { label: "改" } : { summaryOverride: next },
+        { baseVersion: 0 },
+      );
+      if (same) expect(phaseWrites[0]).not.toHaveProperty("summaryOverride");
+      else expect(phaseWrites[0]).toHaveProperty("summaryOverride", next);
+      expect(
+        useEditorSessionStore.getState().isDocumentDirty({
+          kind: "codex",
+          id: phase.entryId,
+          phaseId: phase.id,
+        }),
+      ).toBe(false);
+    },
+  );
+
+  it("T2 名前だけを直しても前後の空白と mark を残す", async () => {
+    const raw = marked(" 甲 ");
+    await openDialog({ ...phase, summaryOverride: raw });
+    expect.soft(field()).toHaveValue(" 甲 ");
+    rename();
+    await submit();
+    expect(phaseWrites[0]).not.toHaveProperty("summaryOverride");
+    expect(persistedPhase).toMatchObject({
+      label: "改",
+      summaryOverride: raw,
+      version: 1,
+    });
+    expect(stored()).toEqual(persistedPhase);
+  });
+
+  it("T5 改行の差だけなら書かずに閉じる", async () => {
+    const raw = "甲\r\n乙\r丙";
+    await openDialog({ ...phase, summaryOverride: raw });
+    expect
+      .soft(screen.getByText("summary →").parentElement?.textContent)
+      .toContain("甲\n乙\n丙");
+    fireEvent.change(field(), { target: { value: "仮" } });
+    fireEvent.change(field(), { target: { value: "甲\n乙\n丙" } });
+    await submit();
+    expect(persistedPhase).toEqual({ ...phase, summaryOverride: raw });
+    expect(stored()).toEqual(persistedPhase);
+    expect(phaseWrites).toHaveLength(0);
+    expect(dialogOpen()).toBe(false);
+  });
+
+  it("T6 年表と未編集欄は更新に追従し、更新前の文に戻すと保存する", async () => {
+    await openDialog({ ...phase, summaryOverride: marked("前") });
+    expect(field()).toHaveValue("前");
+    expect(screen.getByText("「前」")).toBeVisible();
+    changeElsewhere({ summaryOverride: marked(literal) });
+    expect(field()).toHaveValue(literal);
+    expect(screen.getByText(`「${literal}」`)).toBeVisible();
+    fireEvent.change(field(), { target: { value: "前" } });
+    await submit();
+    expect(phaseWrites[0]).toHaveProperty("summaryOverride", "前");
+    expect(persistedPhase).toMatchObject({ summaryOverride: "前", version: 2 });
+    expect(stored()).toEqual(persistedPhase);
+  });
+});
 
 describe("PhaseDialog：開いている間に出し方が hidden に変わる", () => {
   it("触れていない項目は送らず、概要だけを直しても hidden と名前は残る", async () => {

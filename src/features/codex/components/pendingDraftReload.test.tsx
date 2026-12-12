@@ -13,7 +13,10 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { DetailsTab } from "./DetailsTab";
+import { literal, marked, summaryCases } from "./phaseSummary.testSupport";
 import { getCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
@@ -336,6 +339,223 @@ describe("段階の詳細欄の読み直し", () => {
       sceneTimeIndex: buildSceneTimeIndex([sceneNode(sceneId, "a0")]),
       resolutionMode: "reading",
     });
+  });
+
+  describe("Phase 概要", () => {
+    const field = () =>
+      screen.getByPlaceholderText("このフェーズ以降の概要...");
+    const flush = () => act(() => flushAllAutoSaves());
+    const stored = () => usePhaseStore.getState().phasesByEntry[initial.id][0];
+    const show = (summary = "A", bodyReloadToken = 0) => (
+      <DetailsTab
+        entry={initial}
+        summaryOwner={{ projectId: initial.projectId, workspace: null }}
+        draftContextModeRef={{ current: initial.contextMode }}
+        summary={summary}
+        bodyReloadToken={bodyReloadToken}
+        onSummaryChange={vi.fn()}
+        onContentChange={vi.fn()}
+      />
+    );
+    async function open(summaryOverride: string | null) {
+      persistedPhase = { ...initialPhase, summaryOverride };
+      const phases = [
+        persistedPhase,
+        {
+          ...initialPhase,
+          id: "phase-2",
+          anchorNodeId: "scene-2",
+          summaryOverride: marked(literal),
+        },
+      ];
+      readPhases.mockResolvedValueOnce(phases);
+      usePhaseStore.setState({
+        phasesByEntry: { [initial.id]: phases },
+        sceneTimeIndex: buildSceneTimeIndex([
+          sceneNode(sceneId, "a0"),
+          sceneNode("scene-2", "a1"),
+        ]),
+      });
+      const view = render(show());
+      await advance(0); // PhaseIndicator の初回読み込み
+      return view;
+    }
+
+    beforeEach(() => {
+      useGlobalHistoryStore.getState().clear();
+      vi.mocked(updatePhase).mockImplementation(async (id, patch, opts) => {
+        if (
+          id !== persistedPhase.id ||
+          opts.baseVersion !== persistedPhase.version
+        )
+          throw new PhaseVersionConflictError(id);
+        persistedPhase = {
+          ...persistedPhase,
+          ...patch,
+          version: persistedPhase.version + 1,
+        };
+        return persistedPhase;
+      });
+    });
+    afterEach(() => useGlobalHistoryStore.getState().clear());
+
+    it.each(
+      ["A", "F", "U", "S"].flatMap((path) =>
+        summaryCases.map((row) => ({
+          ...row,
+          path,
+          id: path + row.kind + row.result,
+        })),
+      ),
+    )("$id 保存先・版・履歴・dirty", async ({ raw, plain, result, path }) => {
+      const view = await open(raw);
+      const same = result === "=";
+      expect.soft(field()).toHaveValue(plain);
+      change(field(), "B");
+      if (same) change(field(), plain);
+      expect(isDirty(phaseKey)).toBe(true);
+      if (path === "A") await advance(3000);
+      if (path === "F") await flush();
+      if (path === "U") await act(async () => view.unmount());
+      if (path === "S") {
+        act(() => useTreeStore.setState({ activeSceneId: "scene-2" }));
+        expect.soft(field()).toHaveValue(literal);
+        await advance(3000);
+      }
+      expect(persistedPhase).toMatchObject({
+        summaryOverride: same ? raw : "B",
+        version: same ? 1 : 2,
+      });
+      expect(stored()).toEqual(persistedPhase);
+      expect(isDirty(phaseKey)).toBe(false);
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(same ? 0 : 1);
+      if (same) expect(updatePhase).not.toHaveBeenCalled();
+      else
+        expect(updatePhase).toHaveBeenCalledExactlyOnceWith(
+          initialPhase.id,
+          { summaryOverride: "B" },
+          { baseVersion: 1 },
+        );
+    });
+
+    it("T1 未入力とプレビューの往復で文書内の文字列を読み直さない", async () => {
+      const raw = marked(literal);
+      await open(raw);
+      expect(field()).toHaveValue(literal);
+      act(() =>
+        useCodexStore.getState().setPreviewPhase(initial.id, initialPhase.id),
+      );
+      expect(screen.getByText(literal)).toBeVisible();
+      act(() => useCodexStore.getState().setPreviewPhase(initial.id, null));
+      await flush();
+      expect(field()).toHaveValue(literal);
+      expect(stored()).toEqual({ ...initialPhase, summaryOverride: raw });
+      expect(persistedPhase).toEqual(stored());
+      expect(isDirty(phaseKey)).toBe(false);
+      expect(updatePhase).not.toHaveBeenCalled();
+    });
+
+    it("T3 前段の文書を継承している時も、表示に戻せば null を維持する", async () => {
+      await open(null);
+      const previous = {
+        ...initialPhase,
+        id: "earlier",
+        createdAt: "2025-01-01T00:00:00.000Z",
+        summaryOverride: marked(literal),
+      };
+      act(() => {
+        usePhaseStore.setState({
+          phasesByEntry: { [initial.id]: [previous, persistedPhase] },
+        });
+        useCodexStore.getState().setPreviewPhase(initial.id, initialPhase.id);
+      });
+      act(() => useCodexStore.getState().setPreviewPhase(initial.id, null));
+      expect(field()).toHaveValue(literal);
+      change(field(), "B");
+      change(field(), literal);
+      await flush();
+      expect(persistedPhase.summaryOverride).toBeNull();
+      expect(updatePhase).not.toHaveBeenCalled();
+      expect(isDirty(phaseKey)).toBe(false);
+    });
+
+    it("T3 入力を戻した後も Base を継承する", async () => {
+      const view = await open(null);
+      change(field(), "B");
+      change(field(), "A");
+      await flush();
+      view.rerender(show("C"));
+      expect(field()).toHaveValue("C");
+      change(field(), "B");
+      change(field(), "C");
+      await flush();
+      expect(persistedPhase.summaryOverride).toBeNull();
+      expect(stored().version).toBe(1);
+      expect(updatePhase).not.toHaveBeenCalled();
+    });
+
+    it.each(["中央を閉じた後", "再読み込み", "保持", "プレビュー解除"])(
+      "T6 %s に取り込んだ文と保存した文がそれぞれ次の比較対象になる",
+      async (route) => {
+        const view = await open("前");
+        persistedPhase = {
+          ...persistedPhase,
+          summaryOverride: marked(literal),
+          version: 2,
+        };
+        if (route === "再読み込み") await bump(phaseKey);
+        else if (route === "保持") {
+          act(() =>
+            external().pushConflict({
+              documentKey: phaseKey,
+              sceneId: initial.id,
+              domain: "codex",
+              opType: "phase.update",
+              entityId: initialPhase.id,
+            }),
+          );
+          await act(async () => {
+            fireEvent.click(screen.getByTestId("external-edit-keep"));
+          });
+        } else {
+          act(() =>
+            usePhaseStore.setState({
+              phasesByEntry: { [initial.id]: [persistedPhase] },
+            }),
+          );
+          expect(field()).toHaveValue("前");
+          if (route === "中央を閉じた後") view.rerender(show("A", 1));
+          else {
+            act(() =>
+              useCodexStore
+                .getState()
+                .setPreviewPhase(initial.id, initialPhase.id),
+            );
+            act(() =>
+              useCodexStore.getState().setPreviewPhase(initial.id, null),
+            );
+          }
+        }
+        expect(field()).toHaveValue(literal);
+        change(field(), "前");
+        await flush();
+        expect(persistedPhase).toMatchObject({
+          summaryOverride: "前",
+          version: 3,
+        });
+        change(field(), "仮");
+        change(field(), "前");
+        await flush();
+        expect(stored().version).toBe(3);
+        change(field(), literal);
+        await flush();
+        expect(stored()).toMatchObject({
+          summaryOverride: literal,
+          version: 4,
+        });
+        expect(isDirty(phaseKey)).toBe(false);
+      },
+    );
   });
 
   function holdNextPhaseRead() {

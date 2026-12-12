@@ -671,7 +671,7 @@ describe("DetailsTab Phase preview", () => {
       } else {
         expect(
           screen.getByPlaceholderText("このフェーズ以降の概要..."),
-        ).toHaveValue(summaryDocFromPlain('{"type":"doc"}'));
+        ).toHaveValue('{"type":"doc"}');
       }
     },
   );
@@ -1081,7 +1081,7 @@ describe("DetailsTab Phase preview", () => {
     });
 
     await waitFor(() =>
-      expect(screen.getByDisplayValue(markedSummary)).toBeInTheDocument(),
+      expect(screen.getByDisplayValue('{"type":"doc"}')).toBeInTheDocument(),
     );
     expect(screen.getByTestId("mock-content-value")).toHaveTextContent(
       "persisted phase content",
