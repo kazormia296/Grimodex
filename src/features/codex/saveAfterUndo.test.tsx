@@ -11,7 +11,9 @@ import {
   within,
 } from "@testing-library/react";
 import { getTableColumns, getTableName } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as scheduler from "@/features/semantic-search/scheduler";
+import { CodexDetailContent } from "./components/CodexDetailContent";
 import type { Editor } from "@tiptap/core";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -19,7 +21,11 @@ import { useRef } from "react";
 import { AppToaster } from "@/components/AppToaster";
 import { SceneEditor } from "@/features/tree/SceneEditor";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+  hasAnyPendingOrFailedAutoSave,
+} from "@/hooks/useAutoSave";
 import { _resetRetainedEditorRecoveryDraftsForTests } from "@/features/editor/editorSaveRegistry";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -1372,4 +1378,245 @@ it("keeps a list rename when Escape restores the focused detail name", async () 
   await reopenDetail(listName);
   await changeDetailName("Name after reopening");
   expect(row()).toMatchObject({ name: "Name after reopening", version: 3 });
+});
+
+describe("Base 概要", () => {
+  const key = { kind: "codex", id: entry.id, phaseId: null } as const;
+  const marked = (text: string, source = "ai") =>
+    JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text,
+              marks: [{ type: "authorship", attrs: { source } }],
+            },
+          ],
+        },
+      ],
+    });
+  const dirty = () => useEditorSessionStore.getState().isDocumentDirty(key);
+  const feed = () =>
+    db
+      .prepare("SELECT payload FROM change_events ORDER BY sequence")
+      .all()
+      .map(({ payload }) => JSON.parse(String(payload)));
+
+  function seed(summary: string) {
+    db.prepare("UPDATE codex_entries SET summary=? WHERE id=?").run(
+      summary,
+      entry.id,
+    );
+    const initial = { ...entry, summary };
+    useCodexStore.setState({ entries: [initial], selectedEntry: initial });
+    return initial;
+  }
+
+  function show(summary: string) {
+    const initial = seed(summary);
+    const panel = (center: "mounted" | "none") => (
+      <CodexDetailContent entry={initial} center={center} onDelete={vi.fn()} />
+    );
+    const view = render(panel("none"));
+    return { ...view, panel };
+  }
+
+  function expectStored(summary: string, version: number) {
+    expect(row()).toMatchObject({ summary, version });
+    const { selectedEntry, entries } = useCodexStore.getState();
+    expect(selectedEntry).toMatchObject({ summary, version });
+    expect(entries[0]).toMatchObject({ summary, version });
+    expect(dirty()).toBe(false);
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("T1 他欄だけの保存では概要の mark と生値を残し、版は他欄の分だけ進む", async () => {
+    const raw = marked("甲");
+    show(raw);
+    await changeDetailType("location");
+    await flush();
+    expectStored(raw, 1);
+    expect(log).toEqual([{ base: 0, ok: true, sent: { type: "location" } }]);
+    expect(feed()).toEqual([{ fields: ["type"] }]);
+    expect(summaryInput()).toHaveValue("甲");
+  });
+
+  for (const format of ["P", "D"]) {
+    for (const same of [true, false]) {
+      const cell = `${format}${same ? "=" : "≠"}`;
+      it.each(["自動", "明示", "離脱", "改名"])(
+        `${format === "D" ? "T2" : "T3"}%s${cell} 入力を戻した時だけ省く`,
+        async (route) => {
+          const index = vi.spyOn(scheduler, "scheduleCodexIndex");
+          const raw = format === "D" ? marked("A\r\nB\rC") : "A";
+          const original = format === "D" ? "A\nB\nC" : "A";
+          const changed = " B ";
+          const view = show(raw);
+          if (route === "自動") vi.useFakeTimers();
+          await edit("summary", changed);
+          if (same) await edit("summary", original);
+          expect(dirty()).toBe(true);
+          if (route === "自動")
+            await act(() => vi.advanceTimersByTimeAsync(1001));
+          if (route === "明示") await flush();
+          if (route === "離脱") await act(async () => view.unmount());
+          if (route === "改名") await changeDetailName("別名");
+
+          const rename = Number(route === "改名");
+          const writes = rename + Number(!same);
+          expectStored(same ? raw : changed, writes);
+          expect(log).toHaveLength(writes);
+          expect(log.filter(({ sent }) => "summary" in sent)).toEqual(
+            same
+              ? []
+              : [{ base: rename, ok: true, sent: { summary: changed } }],
+          );
+          expect(feed()).toHaveLength(writes);
+          expect(index).toHaveBeenCalledTimes(writes);
+          expect(useGlobalHistoryStore.getState().past).toHaveLength(rename);
+        },
+      );
+
+      it(`T7${cell} 生成結果の CRLF は比較だけ LF に揃える`, async () => {
+        await useProjectStore.getState().refreshProjects();
+        const raw = format === "D" ? marked("A\nB") : "A\nB";
+        const generated = same ? "A\r\nB" : "A\r\nC";
+        show(raw);
+        await edit("summary", "");
+        summaryReply = Promise.resolve(generated);
+        await click(screen.getByTestId("codex-generate-summary"));
+        await waitFor(() =>
+          expect(summaryInput().value.replace(/\r\n/g, "\n")).toBe(
+            same ? "A\nB" : "A\nC",
+          ),
+        );
+        expect(summaryRequests).toBe(1);
+        await flush();
+        expectStored(same ? raw : generated, Number(!same));
+        expect(log).toHaveLength(Number(!same));
+      });
+    }
+
+    it.each(["初期", "再読", "中央"])(
+      `T4/T5 %s${format} 編集・preview・Timeline に一度だけ平文化し、土台も替える`,
+      async (route) => {
+        const plain = format === "D" ? '{"type":"doc"}' : "<甲>\n乙";
+        const raw = format === "D" ? marked(plain) : "<甲>\r\n乙";
+        const { panel, rerender } = show(route === "初期" ? raw : "A");
+        if (route !== "初期") {
+          advanceOutside("summary", raw);
+          if (route === "再読") {
+            await edit("summary", "未保存");
+            await act(async () =>
+              useExternalWriteStore.getState().bumpReloadNonce(key),
+            );
+            await click(screen.getByTestId("external-edit-reload"));
+          } else {
+            rerender(panel("mounted"));
+            rerender(panel("none"));
+          }
+        }
+        await waitFor(() => expect(summaryInput()).toHaveValue(plain));
+        act(() =>
+          useCodexStore.getState().setPreviewPhase(entry.id, "__base__"),
+        );
+        expect(summaryInput().readOnly).toBe(true);
+        expect(summaryInput()).toHaveValue(plain);
+        await click(screen.getByTestId("detail-tab-timeline"));
+        expect(
+          within(detail()).getByText(plain, { normalizer: (s) => s }),
+        ).toBeVisible();
+        await click(screen.getByTestId("detail-tab-details"));
+        await edit("summary", "仮");
+        await edit("summary", plain);
+        await flush();
+        const base = Number(route !== "初期");
+        expect(row()).toMatchObject({ summary: raw, version: base });
+        expect(dirty()).toBe(false);
+        expect(log).toHaveLength(0);
+        await edit("summary", "A");
+        await flush();
+        expectStored("A", base + 1);
+        expectSaved(0, base, { summary: "A" });
+      },
+    );
+  }
+
+  it("T3 A→B の保存後に A を打つと B から一度だけ書く", async () => {
+    show("A");
+    await edit("summary", "B");
+    await flush();
+    expectStored("B", 1);
+    await edit("summary", "A");
+    await flush();
+    expectStored("A", 2);
+    expectSaved(1, 1, { summary: "A" });
+  });
+
+  it("T2 他欄の保存中に同値へ戻すと、その保存が終わるまでだけ dirty を保つ", async () => {
+    const raw = marked("甲");
+    show(raw);
+    const reply = deferred<void>();
+    holdReply = reply.promise;
+    await changeDetailType("location");
+    vi.useFakeTimers();
+    await edit("summary", "乙");
+    await edit("summary", "甲");
+    await act(() => vi.advanceTimersByTimeAsync(1001));
+    expect(dirty()).toBe(true);
+    await act(async () => reply.resolve());
+    expectStored(raw, 1);
+    expect(log).toHaveLength(1);
+  });
+
+  it.each(["甲", "乙"])(
+    "T6 履歴は生値を復元し、Feed は平文の差だけを残す (%s)",
+    async (text) => {
+      const original = marked("甲");
+      const next = marked(text, "human");
+      seed(original);
+      await useCodexStore.getState().update(entry.id, { summary: next });
+      await useGlobalHistoryStore.getState().undo();
+      expectStored(original, 2);
+      await useGlobalHistoryStore.getState().redo();
+      expectStored(next, 3);
+      const event = (from: string, to: string) => ({
+        fields: ["summary"],
+        ...(from !== to && {
+          diffs: {
+            summary: {
+              segments: [
+                [-1, from],
+                [1, to],
+              ],
+            },
+          },
+        }),
+      });
+      expect(feed()).toEqual([
+        event("甲", text),
+        event(text, "甲"),
+        event("甲", text),
+      ]);
+    },
+  );
+
+  it("T6 種別だけの保存で生値を渡しても概要の差分は残らない", async () => {
+    const raw = marked("甲");
+    seed(raw);
+    await useCodexStore
+      .getState()
+      .saveTypeAndSummary(entry.id, { type: "location", summary: raw });
+    expectStored(raw, 1);
+    expect(row().type).toBe("location");
+    expect(feed()).toEqual([{ fields: ["summary", "type"] }]);
+  });
 });
