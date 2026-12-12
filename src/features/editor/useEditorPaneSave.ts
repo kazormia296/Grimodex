@@ -8,7 +8,11 @@ import { getEvent } from "@/features/chronicle/api";
 import { getSceneVersion } from "@/features/tree/api";
 import { useState, useEffect, useRef, useCallback } from "react";
 import type { useEditor } from "@tiptap/react";
-import type { Editor as TiptapEditor } from "@tiptap/core";
+import {
+  getText,
+  getTextSerializersFromSchema,
+  type Editor as TiptapEditor,
+} from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { useTreeStore } from "@/features/tree/treeStore";
 import {
@@ -53,7 +57,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useEditorSettings } from "@/features/settings/hooks/useEditorSettings";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
-import { rollbackInlineAiSession } from "./inlineAi/useInlineAiDiff";
+import { getStagedProsePreview } from "./inlineAi/stagedProsePreview";
 import { rangeHoldsText } from "./inlineAi/inlineAiDrift";
 import { peerPersistedBindingDisposition } from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
@@ -113,6 +117,40 @@ import type {
   StagedProseApply,
 } from "./inlineAi/applyStagedProse";
 import { notifyDiscardedSave } from "./notifyDiscardedSave";
+
+// cleanup は文書の切替失敗でも走る。生きた編集欄と AI セッションには触れない。
+function verifiedAuthorDraft(
+  editor: TiptapEditor,
+  ai: ReturnType<typeof useInlineAiStore.getState>,
+) {
+  const staged = getStagedProsePreview(editor, ai.sessionId);
+  const range = ai.generatedRange;
+  const { tr } = editor.state;
+  try {
+    if (staged) {
+      if (!tr.doc.eq(staged.doc)) return null;
+      for (const step of staged.inverse) tr.step(step);
+    } else if (
+      ai.generatedText &&
+      range &&
+      0 <= range.from &&
+      range.from < range.to &&
+      range.to <= tr.doc.content.size &&
+      rangeHoldsText(editor, range, ai.generatedText)
+    ) {
+      tr.delete(range.from, range.to);
+    } else return null;
+    return {
+      plainText: getText(tr.doc, {
+        textSerializers: getTextSerializersFromSchema(editor.schema),
+      }),
+      prosemirror: tr.doc.toJSON(),
+    };
+  } catch {
+    // 仮の変更を完了できなければ、差分を含む元の稿を書き出し専用に残す。
+    return null;
+  }
+}
 
 export interface DeferredPeerPersist {
   binding: LoadedEditorBinding;
@@ -178,6 +216,7 @@ export function useEditorPaneSave({
     setSaving: setIsSaving,
   } = documentSession;
   const [documentSaveSession] = useState(createDocumentSaveSession);
+  const retainedKeyRef = useRef<DocumentKey | null>(null);
   const deferredPeerPersistRef = useRef<DeferredPeerPersist | null>(null);
   const persistedBindingHandlerRef = useRef<PersistedBindingHandler | null>(
     null,
@@ -620,9 +659,14 @@ export function useEditorPaneSave({
       });
     };
     registerSaveHandler(activeLoadedDocumentKey, editorInstanceId, handler);
-    const recoveryProvider = () => {
+    const dirtyEditor = () => {
       const editor = editorRef.current;
       if (!isDirtyRef.current || !editor || editor.isDestroyed) return null;
+      return editor;
+    };
+    const recoveryProvider = () => {
+      const editor = dirtyEditor();
+      if (!editor) return null;
       return {
         plainText: editor.getText(),
         prosemirror: editor.getJSON(),
@@ -633,6 +677,13 @@ export function useEditorPaneSave({
       editorInstanceId,
       recoveryProvider,
     );
+    // 同じ読み込みに戻った面は再び生の稿を提供する。再読込のキーは別オブジェクト。
+    if (retainedKeyRef.current === activeLoadedDocumentKey && dirtyEditor()) {
+      clearRetainedEditorRecoveryDraft(
+        activeLoadedDocumentKey,
+        editorInstanceId,
+      );
+    }
     const restoredFrom = mutationGate.captureSave()?.binding.restoredFrom;
     if (
       restoredFrom &&
@@ -919,47 +970,6 @@ export function useEditorPaneSave({
       persistedBindingHandler,
     );
     persistedBindingHandlerRef.current = persistedBindingHandler;
-    const retainDraft = () => {
-      const editor = editorRef.current;
-      const ai = useInlineAiStore.getState();
-      const range = ai.generatedRange;
-      let previewRemains = false;
-      if (
-        isDirtyRef.current &&
-        editor &&
-        !editor.isDestroyed &&
-        loadedDocumentKeyRef.current === activeLoadedDocumentKey &&
-        ai.activeEditor === editor &&
-        ai.status !== "idle" &&
-        (!range || rangeHoldsText(editor, range, ai.generatedText))
-      ) {
-        const before = editor.state.doc;
-        rollbackInlineAiSession(
-          editor,
-          { keyRef: inputProjectionKeyRef, readyRef: inputProjectionReadyRef },
-          ai.sessionId,
-        );
-        // 投影違いや dispatch 失敗でも store は reset される。文が残れば書き出し専用。
-        previewRemains =
-          !!range && range.from < range.to && editor.state.doc === before;
-      }
-      const draft = recoveryProvider();
-      if (draft) {
-        const pendingDiff =
-          previewRemains || useInlineAiStore.getState().activeEditor === editor;
-        const binding =
-          !pendingDiff &&
-          loadedDocumentKeyRef.current === activeLoadedDocumentKey
-            ? mutationGate.captureSave()?.binding
-            : undefined;
-        retainEditorRecoveryDraft(
-          activeLoadedDocumentKey,
-          editorInstanceId,
-          draft,
-          binding && { scope: recoveryScope, version: binding.loadedVersion },
-        );
-      }
-    };
     return () => {
       unsubscribeSceneBody?.();
       unsubscribeInlineAi?.();
@@ -968,7 +978,27 @@ export function useEditorPaneSave({
         persistedBindingHandlerRef.current = null;
       }
       deferredPeerPersistRef.current = null;
-      retainDraft();
+      const editor = dirtyEditor();
+      const ai = useInlineAiStore.getState();
+      const preview =
+        editor && ai.activeEditor === editor && ai.status !== "idle";
+      const loaded = loadedDocumentKeyRef.current === activeLoadedDocumentKey;
+      const authorDraft =
+        preview && loaded ? verifiedAuthorDraft(editor, ai) : null;
+      const draft = authorDraft ?? recoveryProvider();
+      if (draft) {
+        const binding =
+          loaded && (!preview || authorDraft)
+            ? mutationGate.captureSave()?.binding
+            : undefined;
+        retainedKeyRef.current = activeLoadedDocumentKey;
+        retainEditorRecoveryDraft(
+          activeLoadedDocumentKey,
+          editorInstanceId,
+          draft,
+          binding && { scope: recoveryScope, version: binding.loadedVersion },
+        );
+      }
       unregisterSaveHandler(activeLoadedDocumentKey, editorInstanceId, handler);
       unregisterRecoveryDraftProvider(
         activeLoadedDocumentKey,

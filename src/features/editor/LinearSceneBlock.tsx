@@ -881,6 +881,8 @@ function MountedSceneBlock({
     };
     registerSaveHandler(documentKey, instanceId, handler);
     registerRecoveryDraftProvider(documentKey, instanceId, recoveryProvider);
+    if (isDirtyRef.current && editorRef.current?.isDestroyed === false)
+      clearRetainedEditorRecoveryDraft(documentKey, instanceId);
     return () => {
       const draft = recoveryProvider();
       if (draft) {
@@ -1301,6 +1303,10 @@ function MountedSceneBlock({
 
       if (!cancelled) {
         resetEditorHistory(editor!.view);
+        clearRetainedEditorRecoveryDraft(
+          documentKey,
+          editorInstanceIdRef.current,
+        );
         isDirtyRef.current = false;
         useEditorSessionStore
           .getState()

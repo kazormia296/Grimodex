@@ -432,10 +432,12 @@ export function discardDocumentInGroup(
   documentId: string,
   groupIndex: number,
 ): void {
-  for (const bucket of discardHandlers.values()) {
+  for (const [encoded, bucket] of discardHandlers) {
     if (bucket.documentId !== documentId) continue;
-    for (const registered of bucket.handlers.values()) {
-      if (registered.groupIndex === groupIndex) registered.handler();
+    for (const [instanceId, registered] of bucket.handlers) {
+      if (registered.groupIndex !== groupIndex) continue;
+      registered.handler();
+      retainedRecoveryDrafts.delete(`${encoded}\u0000${instanceId}`);
     }
   }
 }

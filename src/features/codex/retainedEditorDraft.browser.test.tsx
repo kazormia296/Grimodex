@@ -1160,9 +1160,15 @@ describe("競合と幅変更後の自動保存", () => {
     seedWritableProject();
     const editor = await setup(route);
     await act(async () => {
-      editor.commands.setContent(JSON.parse(doc(author)));
+      if (author === draft) return input(editor, author);
+      editor.commands.setContent(
+        author.split("\n\n").map((text) => ({
+          type: "paragraph",
+          content: [{ type: "text", text }],
+        })),
+      );
       if (kind === "rewrite") editor.commands.selectAll();
-      else editor.commands.setTextSelection(author.length + 1);
+      else editor.commands.setTextSelection(editor.state.doc.content.size - 1);
     });
     expect(pending()).toBe(true);
     const authorDoc = editor.getJSON();
@@ -1270,13 +1276,14 @@ describe("競合と幅変更後の自動保存", () => {
   ] as const)(
     "H2-b %s（文交換=%s）：文書キー変更による保存 hook の cleanup は生きた本文と AI を変更しない",
     async (kind, swapped) => {
-      const { editor, projection, ai } = await showDiff(kind);
+      const { editor, projection, ai, authorDoc } = await showDiff(kind);
       if (swapped) swap(editor);
       // EditorPane 自身の rollback effect を走らせず、保存 hook の登録だけを外す。
       const pane = createPaneSessionBinding();
       pane.mutationGate.commitLoad({ ...key, loadedVersion: 0 });
       pane.setDirtyRef.current(true);
       const instanceId = createEditorInstanceId();
+      const editorRef: { current: Editor | null } = { current: editor };
       const options = {
         documentSession: {
           ...pane,
@@ -1284,7 +1291,7 @@ describe("競合と幅変更後の自動保存", () => {
           sceneBodyBaselineRef: { current: null },
         },
         sceneDocumentKey: null,
-        editorRef: { current: editor },
+        editorRef,
         editorInstanceIdRef: { current: instanceId },
         loadedDocumentKeyRef: { current: key },
         loadedTimelapseDescriptorRef: { current: null },
@@ -1315,7 +1322,21 @@ describe("競合と幅変更後の自動保存", () => {
       dispatch.mockRestore();
       expect(editor.state.doc).toBe(before);
       expect(useInlineAiStore.getState()).toBe(ai);
+      const verified = !swapped && (kind === "stream" || kind === "staged");
+      const snapshot = collectEditorRecoveryDrafts().find(
+        (r) => r.instanceId === instanceId,
+      );
+      expect(snapshot?.plainText).toBe(verified ? "甲。" : text);
+      expect(snapshot?.prosemirror).toEqual(
+        verified ? authorDoc : before.toJSON(),
+      );
+      expect(!!retainedDraftFor(key, draftScope())).toBe(verified);
+      // キーだけ戻っても、生の稿を提供できない間は控えを消さない。
+      editorRef.current = null;
+      rerender(true);
       expect(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
+      rerender(false);
+      editorRef.current = editor;
       rerender(true);
       expect(hasRetainedRecoveryDraftForDocument(key)).toBe(false);
     },
@@ -1390,6 +1411,24 @@ describe("競合と幅変更後の自動保存", () => {
     },
   );
 
+  it.each(["stream", "staged"] as const)(
+    "H2-b %s 段落の区切りを保って作者の稿を採る",
+    async (kind) => {
+      const author = "序。\n\n甲。";
+      const { authorDoc, ai } = await showDiff(kind, "width", author);
+      // staged は絶対位置ではなく inverse を使う。
+      if (kind === "staged")
+        act(() => ai.setGeneratedRange({ from: 1, to: 3 }));
+      await leave("width");
+      expect(retained()).toMatchObject({
+        plainText: author,
+        prosemirror: authorDoc,
+      });
+      await expectUnownedDraftFailure();
+      await exportH2(author, authorDoc);
+    },
+  );
+
   it.each([
     ["plain", "生成文が空"],
     ["plain", "文を交換"],
@@ -1410,6 +1449,8 @@ describe("競合と幅変更後の自動保存", () => {
         ),
       );
       expect(editor.getText()).toBe("甲。乙。追");
+      // 文が一致しても staged の不一致から範囲削除へ落とさない。
+      act(() => ai.appendChunk(addition));
     }
     if (reason === "範囲外")
       act(() =>
