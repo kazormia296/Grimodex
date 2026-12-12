@@ -220,6 +220,70 @@ it("D5: PhaseDialog は平文を表示し、入力後に別の文書に変わっ
   expect(summary).toHaveValue(jsonText);
 });
 
+function markedSummary(source: "human" | "ai") {
+  return JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          {
+            type: "text",
+            text: "P",
+            marks: [{ type: "authorship", attrs: { source } }],
+          },
+        ],
+      },
+    ],
+  });
+}
+
+function editMarkedSummary() {
+  const opened = { ...phase, summaryOverride: markedSummary("human") };
+  showPhases(opened);
+  const error = vi.spyOn(toast, "error");
+  const save = vi.spyOn(usePhaseStore.getState(), "updatePhase");
+  const close = vi.fn();
+  render(<PhaseDialog entryId={entry.id} phase={opened} onClose={close} />);
+  const summary = screen.getByPlaceholderText(
+    i18next.t("phase.summaryPlaceholder"),
+  );
+  expect(summary).toHaveValue("P");
+  fireEvent.change(summary, { target: { value: jsonText } });
+  const submit = () =>
+    act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: i18next.t("common.save") }),
+      );
+    });
+  return { summary, error, save, close, submit };
+}
+
+it("D5a: 外部変更がなければ出典付きの概要を編集して保存し、閉じる", async () => {
+  const { error, save, close, submit } = editMarkedSummary();
+  const patch = { summaryOverride: jsonText };
+  vi.mocked(updatePhase).mockResolvedValue({ ...phase, ...patch, version: 4 });
+  await submit();
+  expect(error).not.toHaveBeenCalledWith(i18next.t("phase.editConflict"));
+  expect(save).toHaveBeenCalledExactlyOnceWith(phase.id, patch);
+  expect(updatePhase).toHaveBeenCalledExactlyOnceWith(phase.id, patch, {
+    baseVersion: 3,
+  });
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it("D5b: 平文が同じでも出典だけが変われば競合を知らせ、書かずに入力を残す", async () => {
+  const { summary, error, save, close, submit } = editMarkedSummary();
+  act(() => {
+    showPhases({ ...phase, summaryOverride: markedSummary("ai"), version: 4 });
+  });
+  await submit();
+  expect(error).toHaveBeenCalledWith(i18next.t("phase.editConflict"));
+  expect(save).not.toHaveBeenCalled();
+  expect(close).not.toHaveBeenCalled();
+  expect(summary).toHaveValue(jsonText);
+});
+
 it("D6: 平文の編集は入力をそのまま版 3 で 1 回保存し、履歴を 1 件積む", async () => {
   showPhases(phase);
   const save = vi.spyOn(usePhaseStore.getState(), "updatePhase");
