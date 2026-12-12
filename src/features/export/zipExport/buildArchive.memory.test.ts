@@ -12,7 +12,7 @@ vi.mock("@/lib/tauri", async (importOriginal) => ({
   invoke: vi.fn(),
 }));
 
-it("exports chat messages and pins without including Mastra memory or pending approvals", async () => {
+it("exports chat messages and pins without including Mastra memory, approvals or answers", async () => {
   const browser = await createBrowserMock({
     allowProtectedWriterTestFixtures: true,
   });
@@ -419,20 +419,58 @@ it("exports chat messages and pins without including Mastra memory or pending ap
     const request = '{"title":"private-approval-title-7f3a"}';
     const targetBasis =
       '[{"sourceKind":"codex","sourceId":"character","contentHash":"private-approval-hash-7f3a"}]';
-    // Keep resolution coverage on a finished interaction, not on the pending one.
-    await insert(
-      "agent_run_interactions",
-      ["tool_call_id", "tool_name", "args_digest"],
-      {
-        interaction_id: "private-previous-approval-7f3a",
-        run_id: marker("agent_runs", "run_id"),
-        root_run_id: marker("agent_runs", "root_run_id"),
-        chat_session_id: "session",
-        kind: "approval",
-        status: "approved",
-        request: "{}",
-        resolution: '{"text":"private-resolution-7f3a"}',
-      },
+    const resolved = {
+      run_id: runId,
+      root_run_id: runId,
+      chat_session_id: "session",
+      status: "resolved",
+      version: 1,
+    };
+    await insert("agent_run_interactions", [], {
+      ...resolved,
+      interaction_id: "private-previous-approval-7f3a",
+      kind: "approval",
+      tool_call_id: marker("approval", "call"),
+      tool_name: toolName,
+      args_digest: marker("approval", "digest"),
+      request: '{"title":"private-previous-title-7f3a"}',
+      resolution: "approved",
+    });
+    await insert("agent_run_interactions", [], {
+      ...resolved,
+      interaction_id: "private-previous-question-7f3a",
+      kind: "user_question",
+      tool_call_id: marker("question", "call"),
+      tool_name: "ask_user",
+      args_digest: marker("question", "digest"),
+      request: '{"question":"private-question-7f3a"}',
+      resolution: "private-resolution-7f3a",
+    });
+    // read_run_interactions exposes only approval decisions, not the stored answer text.
+    await checkRows(
+      `SELECT i.interaction_id, i.kind, i.status, i.resolution AS stored,
+        CASE WHEN i.kind='approval' THEN NULLIF(i.resolution,'') END AS visible
+      FROM agent_runs r JOIN agent_run_interactions i ON i.run_id=r.run_id
+        AND i.root_run_id=r.root_run_id AND i.chat_session_id=r.chat_session_id
+      WHERE r.project_id=? AND r.chat_session_id='session' AND r.run_id=?
+      ORDER BY i.interaction_id`,
+      [input.projectId, runId],
+      [
+        {
+          interaction_id: "private-previous-approval-7f3a",
+          kind: "approval",
+          status: "resolved",
+          stored: "approved",
+          visible: "approved",
+        },
+        {
+          interaction_id: "private-previous-question-7f3a",
+          kind: "user_question",
+          status: "resolved",
+          stored: "private-resolution-7f3a",
+          visible: null,
+        },
+      ],
     );
     await insert("agent_run_interactions", ["interaction_id"], {
       run_id: runId,
@@ -474,6 +512,7 @@ it("exports chat messages and pins without including Mastra memory or pending ap
     expect(allFiles).not.toContain("private-");
     expect(allFiles).not.toContain(index);
     expect(allFiles).not.toContain(toolName);
+    expect(allFiles).not.toContain("ask_user");
     for (const visible of ["show-title", "show-criterion", "show-reason"])
       expect(allFiles).toContain(visible);
 
