@@ -347,6 +347,7 @@ describe("applyAiTreePlan — orchestration", () => {
     const genesis = beginTimelapseGenesisBarrier("proj-1");
     const uuid = vi.spyOn(crypto, "randomUUID");
     const pending = applyAiTreeDialogPlan(rename, renameContext);
+    await Promise.resolve(); // 保持を取得し、Timelapse 待ちに入ってから予約を確認する。
     const reserved = uuid.mock.results[0]?.value;
     uuid.mockRestore();
     expect(reserved).toEqual(expect.any(String));
@@ -457,49 +458,110 @@ describe("applyAiTreePlan — orchestration", () => {
     expect(retryPayload.creates).not.toEqual(firstPayload.creates);
   });
 
-  it.each([
+  describe.each([
     { route: "agent", apply: applyAiTreePlan },
     { route: "dialog", apply: applyAiTreeDialogPlan },
-  ])(
-    "$route は木の変更枠を解放し、先行 undo の終了後に履歴を一件登録してから返る",
-    async ({ apply }) => {
+  ])("$route の適用と履歴再生", ({ apply }) => {
+    it("木の変更枠を取らずに先行 undo を待ち、終了後に書込みと登録を一度だけ行う", async () => {
       setGroupNodes();
       const history = useGlobalHistoryStore.getState();
       let finish!: () => void;
-      const hold = new Promise<void>((resolve) => {
+      const gate = new Promise<void>((resolve) => {
         finish = resolve;
       });
-      const otherMutation = vi.fn(async () => hold);
       history.push({
         kind: "scenes",
-        label: "Earlier edit",
-        undo: async () => {
-          await waitForTreeTopologyMutationsIdle();
-          await runTreeTopologyMutation(otherMutation);
-        },
+        label: "先行編集",
+        undo: () => gate,
         redo: async () => {},
       });
-      h.reloadImpl.mockImplementationOnce(async () => {
-        void history.undo();
-      });
-      const completed = vi.fn();
-      const result = apply(groupPlan, ctx()).then((value) => {
-        completed();
-        return value;
-      });
+      const replay = history.undo();
+      const result = apply(groupPlan, ctx());
       try {
-        await vi.waitFor(() => expect(otherMutation).toHaveBeenCalledOnce());
-        expect(invoke).toHaveBeenCalledOnce();
+        const otherMutation = vi.fn(async () => {});
+        await runTreeTopologyMutation(otherMutation);
+        await waitForTreeTopologyMutationsIdle();
+        expect(otherMutation).toHaveBeenCalledOnce();
         expect(useGlobalHistoryStore.getState().isReplaying).toBe(true);
-        expect(completed).not.toHaveBeenCalled();
+        expect(invoke).not.toHaveBeenCalled();
       } finally {
         finish();
+        await replay;
+        await expect(result).resolves.toMatchObject({
+          undoId: "tree-journal-1",
+        });
       }
-      await expect(result).resolves.toMatchObject({ undoId: "tree-journal-1" });
+      expect(invoke).toHaveBeenCalledOnce();
       expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
       expect(useGlobalHistoryStore.getState().future).toEqual([]);
-    },
-  );
+    });
+
+    it.each(["成功", "reload 失敗"])(
+      "移動の reload 中は改名の redo も undo も始めず、適用後は移動だけを取り消す（%s）",
+      async (outcome) => {
+        setRenameTree("f");
+        const history = useGlobalHistoryStore.getState();
+        const undo = vi.fn(async () => {});
+        const redo = vi.fn(async () => {});
+        const earlier = { kind: "scenes" as const, label: "作成", undo, redo };
+        history.push(earlier);
+        history.push({ ...earlier, label: "改名 A→B" });
+        await history.undo();
+        undo.mockClear();
+        h.reloadImpl.mockImplementationOnce(async () => {
+          await history.redo();
+          await history.undo();
+          if (outcome === "reload 失敗") throw new Error("reload failed");
+        });
+        const move: AiTreePlan = {
+          kind: "reorganize",
+          ops: [{ op: "move", nodeId: "x1", newParentRef: "g" }],
+        };
+        const { undoId } = await apply(move, ctx());
+        expect(h.reloadImpl).toHaveBeenCalledOnce();
+        expect(redo).not.toHaveBeenCalled();
+        expect(undo).not.toHaveBeenCalled();
+        const { past, future } = useGlobalHistoryStore.getState();
+        expect(past).toHaveLength(2);
+        expect(future).toEqual([]);
+        await history.undo();
+        expect(invoke).toHaveBeenCalledTimes(2);
+        expect(invoke).toHaveBeenLastCalledWith("ai_tree_plan_undo", {
+          payload: expect.objectContaining({ undoJournalId: undoId }),
+        });
+        expect(useGlobalHistoryStore.getState().past).toEqual([earlier]);
+        expect(undo).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["検証", "Timelapse", "invoke"])(
+      "%s の失敗後は先行編集を undo できる",
+      async (stage) => {
+        const history = useGlobalHistoryStore.getState();
+        const undo = vi.fn(async () => {});
+        history.push({ kind: "scenes", label: "編集", undo, redo: vi.fn() });
+        if (stage !== "検証") setGroupNodes();
+        const genesis =
+          stage === "Timelapse" && beginTimelapseGenesisBarrier("proj-1");
+        const failure = ipcFailure("failed", "failed");
+        if (stage === "invoke") (invoke as Mock).mockRejectedValueOnce(failure);
+        const result = apply(groupPlan, ctx());
+        if (genesis) {
+          await Promise.resolve();
+          await history.undo();
+          genesis.abort("aborted");
+          await expect(result).rejects.toThrow("aborted");
+        } else if (stage === "検証") {
+          await expect(result).rejects.toBeInstanceOf(AiTreePlanError);
+        } else {
+          await expect(result).rejects.toBe(failure);
+        }
+        expect(undo).not.toHaveBeenCalled();
+        await history.undo();
+        expect(undo).toHaveBeenCalledOnce();
+      },
+    );
+  });
 
   it("undo tolerates a reload failure after its commit (no throw → no history wipe) [M1]", async () => {
     setGroupNodes();

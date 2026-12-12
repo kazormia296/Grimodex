@@ -2,7 +2,9 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { agentApplyTreePlan } from "@/features/agent-writes/tree";
 import { useWorkspaceStore } from "@/features/workspace/store";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { generateAiTreePlan } from "./generate";
 import { AiTreeDialog } from "./AiTreeDialog";
 import { runAiTreeGeneration } from "./runAiTreeGeneration";
@@ -10,7 +12,9 @@ import type { AiTreePlan } from "./types";
 
 const h = vi.hoisted(() => ({
   invoke: vi.fn(),
-  push: vi.fn(),
+  get past() {
+    return useGlobalHistoryStore.getState().past;
+  },
   reload: vi.fn(),
   nodes: [] as unknown[],
 }));
@@ -34,9 +38,6 @@ vi.mock("../treeStore", () => ({
   useTreeStore: {
     getState: () => ({ nodes: h.nodes, reloadTreeOrThrow: h.reload }),
   },
-}));
-vi.mock("@/store/globalHistoryStore", () => ({
-  useGlobalHistoryStore: { getState: () => ({ push: h.push }) },
 }));
 vi.mock("./generate", async (original) => ({
   ...(await original<typeof import("./generate")>()),
@@ -64,6 +65,7 @@ const plan: AiTreePlan = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  useGlobalHistoryStore.getState().clear();
   publishCurrentProjectId("p");
   useWorkspaceStore.setState({ activeWorkspacePath: "/workspace" });
   h.nodes = [];
@@ -90,7 +92,46 @@ it("未確定がなければ一度で生成と適用が完了する", async () =
   });
   expect(generateAiTreePlan).toHaveBeenCalledTimes(1);
   expect(h.invoke).toHaveBeenCalledTimes(1);
-  expect(h.push).toHaveBeenCalledTimes(1);
+  expect(h.past).toHaveLength(1);
+});
+
+it("agent-writes の入口でも再読込中の undo を止め、agent 用の結果を返す", async () => {
+  const history = useGlobalHistoryStore.getState();
+  const undo = vi.fn(async () => {});
+  history.push({ kind: "scenes", label: "先行編集", undo, redo: vi.fn() });
+  h.reload.mockImplementationOnce(() => history.undo());
+  await expect(agentApplyTreePlan(plan)).resolves.toMatchObject({
+    undoId: "journal",
+  });
+  expect(h.invoke).toHaveBeenCalledExactlyOnceWith(
+    "ai_tree_plan_apply",
+    expect.anything(),
+  );
+  expect(h.reload).toHaveBeenCalledOnce();
+  expect(undo).not.toHaveBeenCalled();
+  expect(h.past).toHaveLength(2);
+});
+
+it("生成結果を待つ間は undo と redo が動く", async () => {
+  const history = useGlobalHistoryStore.getState();
+  const undo = vi.fn(async () => {});
+  const redo = vi.fn(async () => {});
+  history.push({ kind: "scenes", label: "先行編集", undo, redo });
+  let finish!: (value: AiTreePlan) => void;
+  const generating = new Promise<AiTreePlan>((resolve) => {
+    finish = resolve;
+  });
+  vi.mocked(generateAiTreePlan).mockReturnValueOnce(generating);
+  const pending = runAiTreeGeneration(input);
+  await waitFor(() => expect(generateAiTreePlan).toHaveBeenCalledOnce());
+  await history.undo();
+  await history.redo();
+  expect(undo).toHaveBeenCalledOnce();
+  expect(redo).toHaveBeenCalledOnce();
+  expect(h.invoke).not.toHaveBeenCalled();
+  finish(plan);
+  await expect(pending).resolves.toMatchObject({ undoId: "journal" });
+  expect(h.past).toHaveLength(2);
 });
 
 const reorganize = { ...input, mode: "reorganize" as const, rootRef: "F" };
@@ -129,7 +170,7 @@ it.each<[string, AiTreePlan["ops"], string, string]>([
     errors: [{ code: "out_of_scope", opIndex: ops.length - 1 }],
   });
   expect(h.invoke).not.toHaveBeenCalled();
-  expect(h.push).not.toHaveBeenCalled();
+  expect(h.past).toHaveLength(0);
 });
 
 it("配下に残った対象は改名・移動できる", async () => {
@@ -160,7 +201,7 @@ it("応答が返らないエラーの後に生成ボタンを再度押すと新�
     expect(button.hasAttribute("disabled")).toBe(false);
   });
   expect(onClose).not.toHaveBeenCalled();
-  expect(h.push).not.toHaveBeenCalled();
+  expect(h.past).toHaveLength(0);
   fireEvent.click(button);
   await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   expect(generateAiTreePlan).toHaveBeenCalledTimes(2);
@@ -169,5 +210,5 @@ it("応答が返らないエラーの後に生成ボタンを再度押すと新�
   expect(command).toBe("ai_tree_dialog_apply");
   expect(second.payload.requestId).toEqual(expect.any(String));
   expect(second.payload.requestId).not.toBe(first.payload.requestId);
-  expect(h.push).toHaveBeenCalledTimes(1);
+  expect(h.past).toHaveLength(1);
 });

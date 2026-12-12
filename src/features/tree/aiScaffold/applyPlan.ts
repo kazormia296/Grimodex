@@ -15,8 +15,8 @@ import { rootCause } from "@/lib/debugLog";
 import { hasPendingOrFailedAutoSaveForEntity } from "@/hooks/useAutoSave";
 import { createPendingCreateRequestRegistry } from "@/lib/pendingCreateRequestRegistry";
 import {
+  acquireHistoryReplayHold,
   useGlobalHistoryStore,
-  type HistoryCommand,
 } from "@/store/globalHistoryStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
@@ -151,21 +151,15 @@ async function applyAndRecord(
   ctx: ApplyContext,
   initialCommand: InitialCommand,
 ): Promise<ApplyResult> {
-  const { result, command } = await runTreeTopologyMutation(() =>
-    applyAiTreePlanWithAuthority(plan, ctx, initialCommand),
-  );
-  // 再生側も木の変更を待ちうる。lease を手放してから待ち、再確認と push は同期で行う。
-  while (useGlobalHistoryStore.getState().isReplaying) {
-    await new Promise<void>((resolve) => {
-      const unsubscribe = useGlobalHistoryStore.subscribe(({ isReplaying }) => {
-        if (isReplaying) return;
-        unsubscribe();
-        resolve();
-      });
-    });
+  // 先行する再生も木の変更枠を使う。枠の外で待ち、履歴登録まで次の再生を止める。
+  const release = await acquireHistoryReplayHold();
+  try {
+    return await runTreeTopologyMutation(() =>
+      applyAiTreePlanWithAuthority(plan, ctx, initialCommand),
+    );
+  } finally {
+    release();
   }
-  useGlobalHistoryStore.getState().push(command);
-  return result;
 }
 
 function validateCurrentTree(plan: AiTreePlan, ctx: ApplyContext) {
@@ -190,7 +184,7 @@ async function applyAiTreePlanWithAuthority(
   plan: AiTreePlan,
   ctx: ApplyContext,
   initialCommand: InitialCommand,
-): Promise<{ result: ApplyResult; command: HistoryCommand }> {
+): Promise<ApplyResult> {
   const { nodes, v } = validateCurrentTree(plan, ctx);
 
   // A deterministic placeholder pass proves that every placement is resolvable
@@ -556,14 +550,10 @@ async function applyAiTreePlanWithAuthority(
   // ── forward 適用 ─────────────────────────────────────────────────
   await runForwardBatch();
 
-  if (!originalUndoJournalId) {
-    throw new Error("AI tree plan Native undo receipt is unavailable");
-  }
-  // 作った node の付箋は削除の cascade で消えるため控える（付箋があれば Native が断る）。
-  const stickies = createOwnerStickyMemory(ctx.projectId);
-  return {
-    result: { createdIds, movedIds, renamedIds, undoId: originalUndoJournalId },
-    command: {
+  if (!useGlobalHistoryStore.getState().isReplaying) {
+    // 作った node の付箋は削除の cascade で消えるため控える（付箋があれば Native が断る）。
+    const stickies = createOwnerStickyMemory(ctx.projectId);
+    useGlobalHistoryStore.getState().push({
       kind: "scenes",
       label:
         plan.kind === "scaffold"
@@ -579,6 +569,11 @@ async function applyAiTreePlanWithAuthority(
         await runTreeTopologyMutation(runForwardBatch);
         for (const id of createdIds) await stickies.restore(id);
       },
-    },
-  };
+    });
+  }
+
+  if (!originalUndoJournalId) {
+    throw new Error("AI tree plan Native undo receipt is unavailable");
+  }
+  return { createdIds, movedIds, renamedIds, undoId: originalUndoJournalId };
 }
