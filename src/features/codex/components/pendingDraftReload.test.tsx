@@ -187,6 +187,96 @@ afterEach(async () => {
 });
 
 describe("項目の詳細欄の保存待ち", () => {
+  const marked = (text: string) =>
+    JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text,
+              marks: [{ type: "authorship", attrs: { source: "ai" } }],
+            },
+          ],
+        },
+      ],
+    });
+  const open = (entry: CodexEntry) =>
+    render(<CodexDetailContent entry={entry} onDelete={() => {}} />);
+
+  it("出典付きの CRLF に表示上戻れば dirty・書込み・版増分はない", async () => {
+    const raw = marked("A\r\nA");
+    persisted = { ...initial, summary: raw };
+    open(persisted);
+    expect(summary()).toHaveValue("A\nA");
+    change(summary(), "B");
+    expect(isDirty()).toBe(true);
+    change(summary(), "A\nA");
+    expect(isDirty()).toBe(false);
+    await advance(1000);
+    expect(writeText).not.toHaveBeenCalled();
+    expect(persisted).toMatchObject({ summary: raw, version: 1 });
+  });
+
+  it("保存先を読んでいる間に元へ戻せば古い入力を送らない", async () => {
+    open(persisted);
+    let release!: (row: CodexEntry) => void;
+    readEntry.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    change(summary(), "B");
+    await advance(1000);
+    change(summary(), initial.summary!);
+    await act(async () => release(persisted));
+    await advance(1000);
+    expect(writeText).not.toHaveBeenCalled();
+    expect(isDirty()).toBe(false);
+    expect(persisted.version).toBe(1);
+  });
+
+  it.each([false, true])(
+    "退避元だけが下書きを受け取り、保存済みの B は送らない (別作品=%s)",
+    async (other) => {
+      const first = open(persisted);
+      change(summary(), "B");
+      writeText.mockResolvedValueOnce({ persisted: false });
+      await act(async () => first.unmount());
+      writeText.mockClear();
+      if (other) {
+        const unrelated = open({
+          ...initial,
+          projectId: "other",
+          summary: "X",
+        });
+        await advance(1000);
+        expect(summary()).toHaveValue("X");
+        expect(writeText).not.toHaveBeenCalled();
+        unrelated.unmount();
+      }
+      persisted = {
+        ...initial,
+        summary: other ? initial.summary : marked("B"),
+        version: 2,
+      };
+      open(persisted);
+      await advance(1000);
+      expect(summary()).toHaveValue("B");
+      expect(isDirty()).toBe(false);
+      if (other) {
+        expect(writeText).toHaveBeenCalledTimes(1);
+        expect(persisted).toMatchObject({ summary: "B", version: 3 });
+      } else {
+        expect(writeText).not.toHaveBeenCalled();
+        expect(persisted).toMatchObject({ summary: marked("B"), version: 2 });
+      }
+    },
+  );
+
   it.each([
     { label: "メモ", field: "notes", tab: "research" },
     { label: "本文", field: "content", tab: "details" },

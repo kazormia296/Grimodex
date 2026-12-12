@@ -280,7 +280,7 @@ describe("CodexDetailContent draft integrity", () => {
   });
 
   it.each(['{"type":"doc"}', "<甲>\n\n乙", "", null])(
-    "保存行の形式を編集欄でも保ち、表示だけでは保存しない (%s)",
+    "保存行は生値、編集欄は平文で、表示だけでは保存しない (%s)",
     (plain) => {
       const summary = plain === null ? null : summaryDocFromPlain(plain);
       render(
@@ -289,7 +289,7 @@ describe("CodexDetailContent draft integrity", () => {
           onDelete={vi.fn()}
         />,
       );
-      expect(screen.getByTestId("draft-summary")).toHaveValue(summary ?? "");
+      expect(screen.getByTestId("draft-summary")).toHaveValue(plain ?? "");
       expect(screen.getByTestId("stored-summary").textContent).toBe(
         summary ?? "",
       );
@@ -630,7 +630,7 @@ describe("CodexDetailContent draft integrity", () => {
     await waitFor(() =>
       expect(screen.getByTestId("draft-name")).toHaveValue("Next entry"),
     );
-    expect(screen.getByTestId("draft-summary")).toHaveValue(nextEntry.summary);
+    expect(screen.getByTestId("draft-summary")).toHaveValue("Next summary");
     expect(screen.getByTestId("draft-content")).toHaveTextContent(
       "next-content",
     );
@@ -953,6 +953,12 @@ describe("CodexDetailContent の改名（名前の確定）の順序", () => {
 
   /** 要約を打ち（未保存の下書き）、名前を変えて確定する。 */
   async function renameWithSummaryDraft() {
+    // 概要の flush が保存先を読む時点では、先行する改名が版 2 を書き終えている。
+    mockGetCodexEntry.mockResolvedValue({
+      ...INITIAL_ENTRY,
+      name: "Renamed",
+      version: 2,
+    });
     render(<CodexDetailContent entry={INITIAL_ENTRY} onDelete={vi.fn()} />);
     fireEvent.change(screen.getByTestId("draft-summary"), {
       target: { value: "Local summary" },

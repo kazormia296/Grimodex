@@ -749,6 +749,80 @@ it.each([
   },
 );
 
+it("概要を表示上の元の値に戻して開き直しても raw と版と Feed を保つ", async () => {
+  const raw = JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          {
+            type: "text",
+            text: "A\r\nA",
+            marks: [{ type: "authorship", attrs: { source: "ai" } }],
+          },
+        ],
+      },
+    ],
+  });
+  db.prepare("UPDATE codex_entries SET summary=? WHERE id=?").run(
+    raw,
+    entry.id,
+  );
+  await open("summary");
+  expect(summaryInput()).toHaveValue("A\nA");
+  await edit("summary", "B");
+  await edit("summary", "A\nA");
+  await flush();
+  expect(log).toEqual([]);
+  expect(row()).toMatchObject({ summary: raw, version: entry.version });
+  expect(db.prepare("SELECT count(*) AS n FROM change_events").get()?.n).toBe(
+    0,
+  );
+  await act(async () => useCodexStore.getState().setSelectedEntry(null));
+  await openDetail(1);
+  expect(summaryInput()).toHaveValue("A\nA");
+  await edit("summary", "B");
+  await flush();
+  expectSaved(0, entry.version, { summary: "B" });
+  expect(row()).toMatchObject({ summary: "B", version: entry.version + 1 });
+});
+
+it.each([false, true])(
+  "先行保存中に元に戻すと実書込版で後続保存する (再読の追越し=%s)",
+  async (outside) => {
+    db.prepare(
+      "UPDATE codex_entries SET version=1, summary='A' WHERE id=?",
+    ).run(entry.id);
+    await open("summary");
+    const receipt = deferred<void>();
+    holdReply = receipt.promise;
+    await edit("summary", "B");
+    const saving = flushAllAutoSaves();
+    await waitFor(() =>
+      expect(row()).toMatchObject({ version: 2, summary: "B" }),
+    );
+    await edit("summary", "A");
+    if (outside) advanceOutside("summary", "C");
+    await act(async () => {
+      receipt.resolve();
+      if (outside) await expect(saving).rejects.toThrow("not persisted");
+      else await saving;
+    });
+    expect(summaryInput()).toHaveValue("A");
+    expect(log).toEqual([
+      { base: 1, ok: true, sent: { summary: "B" } },
+      { base: 2, ok: !outside, sent: { summary: "A" } },
+    ]);
+    expect(row()).toMatchObject({ version: 3, summary: outside ? "C" : "A" });
+    expect(
+      useEditorSessionStore
+        .getState()
+        .isDocumentDirty({ kind: "codex", id: entry.id, phaseId: null }),
+    ).toBe(outside);
+  },
+);
+
 it("cannot overwrite restored summary with a delayed generated summary", async () => {
   await useProjectStore.getState().refreshProjects();
   db.prepare(
@@ -769,16 +843,25 @@ it("cannot overwrite restored summary with a delayed generated summary", async (
   summaryReply = reply.promise;
   await click(screen.getByTestId("codex-generate-summary"));
   await waitFor(() => expect(summaryRequests).toBe(1));
-  await undo();
-  await act(async () => {
-    reply.resolve("late AI summary");
-  });
-  await waitFor(() => expect(summaryInput()).toHaveValue("late AI summary"));
-  await act(async () => {
-    await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
-  });
+  const undoReply = deferred<void>();
+  holdReply = undoReply.promise;
+  await click(screen.getByTestId("history-undo"));
+  expect(useGlobalHistoryStore.getState().isReplaying).toBe(true);
+  await act(async () => reply.resolve("late AI summary"));
+  await waitFor(() =>
+    expect(screen.getByTestId("codex-generate-summary")).toBeEnabled(),
+  );
+  expect(summaryInput()).toHaveValue("");
+  expect(
+    useEditorSessionStore
+      .getState()
+      .isDocumentDirty({ kind: "codex", id: entry.id, phaseId: null }),
+  ).toBe(false);
+  await act(async () => undoReply.resolve());
+  expect(summaryInput()).toHaveValue("restored summary");
+  await flush();
   expect(row()).toMatchObject({ summary: "restored summary", version: 2 });
-  expect(log.at(-1)).toMatchObject({ base: 1, ok: false });
+  expect(log).toHaveLength(2);
 });
 
 it.each(["central", "summary"] as const)(

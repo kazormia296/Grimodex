@@ -1,15 +1,26 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
+import { summaryDisplay } from "./codexDraftRestore";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
 import { extractPlainText } from "../prosemirrorTextExtractor";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
-import type { SynopsisContentOwner } from "@/features/chat/synopsisContentOwner";
+import {
+  isCurrentSynopsisOwner,
+  type SynopsisContentOwner,
+} from "@/features/chat/synopsisContentOwner";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
@@ -179,15 +190,18 @@ export function DetailsTab({
     [activeSceneId, phases, sceneTimeIndex, resolutionMode],
   );
 
+  // Phase の入力形式はこの変更の対象外。未編集の継承元は従来どおり生値を渡す。
+  const phaseBaseSummary =
+    summary === summaryDisplay(entry.summary) ? (entry.summary ?? "") : summary;
   const activePhaseEditState = useMemo(
     () =>
       currentPhaseResolution
         ? resolvePhaseEditState(currentPhaseResolution, {
-            summary,
+            summary: phaseBaseSummary,
             content: entry.content ?? "{}",
           })
         : null,
-    [currentPhaseResolution, summary, entry.content],
+    [currentPhaseResolution, phaseBaseSummary, entry.content],
   );
   const activePhase = activePhaseEditState?.targetPhase ?? null;
   const activeResolvedDetailValues = useMemo(() => {
@@ -728,13 +742,19 @@ export function DetailsTab({
         latest,
         editState: resolution
           ? resolvePhaseEditState(resolution, {
-              summary,
+              summary: phaseBaseSummary,
               content: entry.content ?? "{}",
             })
           : null,
       };
     },
-    [activeSceneId, entry.content, entry.id, summary, loadPhasesForEntry],
+    [
+      activeSceneId,
+      entry.content,
+      entry.id,
+      phaseBaseSummary,
+      loadPhasesForEntry,
+    ],
   );
 
   useEffect(() => {
@@ -936,7 +956,31 @@ export function DetailsTab({
   const [showBaseContent, setShowBaseContent] = useState(false);
 
   // プレビューsummary（プレビューモードのみ）
-  const baseSummary = summaryPlain(summary);
+  const baseSummary = summary;
+  const generation = useRef(0);
+  useLayoutEffect(() => {
+    const invalidate = () => {
+      generation.current++;
+    };
+    const unsubscribe = useGlobalHistoryStore.subscribe((state, previous) => {
+      if (state.isReplaying && !previous.isReplaying) invalidate();
+    });
+    return () => {
+      invalidate();
+      unsubscribe();
+    };
+  }, [
+    entry.id,
+    entry.projectId,
+    entry.version,
+    entry.summary,
+    entry.content,
+    summary,
+    contentReloadToken,
+    readOnly,
+    isActivePhaseSummaryMode,
+    isPreviewMode,
+  ]);
   const previewSummary =
     isPreviewMode && previewResolvedState != null
       ? previewResolvedState.summary
@@ -975,6 +1019,7 @@ export function DetailsTab({
 
   // Summary変更ハンドラ
   const handleSummaryChange = (value: string) => {
+    generation.current++;
     if (isPreviewMode) return;
     if (isActivePhaseSummaryMode && activePhase) {
       setPhaseSummaryLocal(value);
@@ -1131,7 +1176,7 @@ export function DetailsTab({
         ) : (
           <textarea
             data-testid="codex-detail-summary"
-            value={readOnly || isPreviewMode ? baseSummary : summary}
+            value={summary}
             onChange={(e) => handleSummaryChange(e.target.value)}
             readOnly={readOnly || isPreviewMode}
             rows={3}
@@ -1140,7 +1185,7 @@ export function DetailsTab({
           />
         )}
         {/* S5: hint when summary is empty but content exists */}
-        {summary === "" &&
+        {phaseBaseSummary === "" &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (
@@ -1150,7 +1195,7 @@ export function DetailsTab({
           )}
         {/* M4: AI auto-generate button */}
         {!hideGenerateSummary &&
-          summary === "" &&
+          phaseBaseSummary === "" &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (
@@ -1170,6 +1215,9 @@ export function DetailsTab({
                   )
                 )
                   return;
+                if (readOnly || useGlobalHistoryStore.getState().isReplaying)
+                  return;
+                const started = generation.current;
                 setIsGenerating(true);
                 try {
                   const plainText = extractPlainText(entry.content ?? "{}");
@@ -1178,7 +1226,12 @@ export function DetailsTab({
                     plainText,
                     summaryOwner,
                   );
-                  onSummaryChange(generated);
+                  if (
+                    generation.current === started &&
+                    isCurrentSynopsisOwner(summaryOwner) &&
+                    !useGlobalHistoryStore.getState().isReplaying
+                  )
+                    onSummaryChange(generated);
                 } catch {
                   toast.error(t("codex.detail.aiSummaryFailed"));
                 } finally {

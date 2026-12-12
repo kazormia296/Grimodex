@@ -6,10 +6,10 @@ import { useEffect, useRef } from "react";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import type { AutoSaveStatus } from "./useAutoSave";
 
-export interface DetachedDraft<T> {
+export interface DetachedDraft<T, B = T> {
   value: T;
   /** 下書きの土台：読んだ値か、最後に保存した値。 */
-  base: T;
+  base: B;
 }
 
 export interface AutoSaveHandle {
@@ -18,17 +18,17 @@ export interface AutoSaveHandle {
   cancel: () => void;
 }
 
-export interface DetachedSource<T> extends AutoSaveHandle {
-  read: () => DetachedDraft<T>;
+export interface DetachedSource<T, B = T> extends AutoSaveHandle {
+  read: () => DetachedDraft<T, B>;
 }
 
-export interface DetachedTarget<T> {
+export interface DetachedTarget<T, B = T> {
   /** 今この欄に戻せるか（中央が本文を持つ間は戻さない）。 */
   canRestore: () => boolean;
   /** この欄が、開いた後に編集されたか。 */
   isEdited: () => boolean;
   /** 下書きを未保存の値として欄に入れる。 */
-  restore: (draft: DetachedDraft<T>) => void;
+  restore: (draft: DetachedDraft<T, B>) => void;
 }
 
 /** 鍵ごとの外れた欄。後ろほど新しい。 */
@@ -59,9 +59,9 @@ export function discardDetachedDrafts(key: string): void {
 }
 
 /** 外れた欄の下書きを鍵で預かる。 */
-export function holdDetachedDraft<T>(
+export function holdDetachedDraft<T, B = T>(
   key: string,
-  source: DetachedSource<T>,
+  source: DetachedSource<T, B>,
 ): void {
   // 保存し終えた欄は持ち続けない。
   for (const [heldKey, list] of sources) {
@@ -80,12 +80,12 @@ export function holdDetachedDraft<T>(
  * 預かった下書きのうち最も新しいものを欄へ移す。`isActive` は、待った後も同じ欄が
  * 出ているかを返す。
  */
-export function takeDetachedDraft<T>(
+export function takeDetachedDraft<T, B = T>(
   key: string,
-  target: () => DetachedTarget<T>,
+  target: () => DetachedTarget<T, B>,
   isActive: () => boolean,
 ): void {
-  const take = (found: DetachedSource<T>) => {
+  const take = (found: DetachedSource<T, B>) => {
     if (!sources.get(key)?.includes(found)) return;
     const current = target();
     if (!isActive() || found.status() !== "unsaved") return;
@@ -100,7 +100,9 @@ export function takeDetachedDraft<T>(
   };
   const found = [...(sources.get(key) ?? [])]
     .reverse()
-    .find((held) => held.status() !== "clean") as DetachedSource<T> | undefined;
+    .find((held) => held.status() !== "clean") as
+    | DetachedSource<T, B>
+    | undefined;
   // 保存の途中なら決着を待つ。書けていれば take は何もしない（帯で止まった欄の
   // flush は、書かずに成功で返る）。
   if (found?.status() === "saving") {
@@ -115,16 +117,16 @@ export function takeDetachedDraft<T>(
  * 欄の下書きを、外れた後も同じ鍵で預かり、開き直した欄へ戻す。`useAutoSave` より後に
  * 呼ぶ（外れる時に、AutoSave の保存が先に始まる）。
  */
-export function useDetachedDraft<T>(
+export function useDetachedDraft<T, B = T>(
   key: string,
   autoSave: AutoSaveHandle,
-  field: DetachedTarget<T> & { read: () => DetachedDraft<T> },
+  field: DetachedTarget<T, B> & { read: () => DetachedDraft<T, B> },
 ): void {
   const autoSaveRef = useRef(autoSave);
   autoSaveRef.current = autoSave;
   const fieldRef = useRef(field);
   fieldRef.current = field;
-  const sourceRef = useRef<DetachedSource<T> | null>(null);
+  const sourceRef = useRef<DetachedSource<T, B> | null>(null);
 
   useEffect(() => {
     const own = (sourceRef.current ??= {

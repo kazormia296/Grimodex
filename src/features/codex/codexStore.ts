@@ -52,6 +52,7 @@ import {
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
+  type MutationAuthority,
   runAuthoritativeMutation,
 } from "@/features/concurrency/mutationAuthority";
 import {
@@ -266,10 +267,11 @@ interface CodexState {
       baseVersion?: number;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
+      authority?: MutationAuthority;
       /** editor の autosave が開いた capture hold。api が引き取る（EAR-12）。 */
       ownSaveCapture?: TimelapseOwnSaveCapture;
     },
-  ) => Promise<VersionedSaveOutcome>;
+  ) => Promise<VersionedSaveOutcome & { reread?: CodexEntry }>;
   remove: (id: string) => Promise<void>;
   setFilterType: (type: CodexEntryType | null) => Promise<void>;
   requestSelectEntry: (id: string) => void;
@@ -974,6 +976,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   },
 
   updateText: async (id, data, options) => {
+    const authority = options?.authority;
+    if (authority && !isCurrentMutationAuthority(authority))
+      return SAVE_NOT_PERSISTED;
     const snapshot = get();
     const before =
       snapshot.entries.find((e) => e.id === id) ??
@@ -982,16 +987,26 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     try {
       // OCC: 読み込み時点の version を base_version として渡す。別窓 / 別プロセスが
       // 先に書いていれば衝突として弾かれ、本文を黙って上書きしない。
-      updated = await updateCodexEntry(getCurrentProjectId(), id, data, {
-        baseVersion: options?.baseVersion ?? before?.version ?? 0,
-        ...(options?.timelapseDocument
-          ? { timelapseDocument: options.timelapseDocument }
-          : {}),
-        ...(options?.preexistingDraft ? { preexistingDraft: true } : {}),
-        ...(options?.ownSaveCapture
-          ? { ownSaveCapture: options.ownSaveCapture }
-          : {}),
-      });
+      updated = await updateCodexEntry(
+        authority?.projectId ?? getCurrentProjectId(),
+        id,
+        data,
+        {
+          baseVersion: options?.baseVersion ?? before?.version ?? 0,
+          ...(options?.timelapseDocument
+            ? { timelapseDocument: options.timelapseDocument }
+            : {}),
+          ...(options?.preexistingDraft ? { preexistingDraft: true } : {}),
+          ...(options?.ownSaveCapture
+            ? { ownSaveCapture: options.ownSaveCapture }
+            : {}),
+        },
+      );
+      if (authority && !isCurrentMutationAuthority(authority)) {
+        return updated
+          ? { ...persistedVersion(writtenVersionOf(updated)), reread: updated }
+          : SAVE_NOT_PERSISTED;
+      }
       if (!updated) {
         toast.error(i18next.t("codex.store.updateFailed"));
         debugLog.warn("CodexStore", `updateText target missing: ${id}`);
@@ -1003,6 +1018,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           state.selectedEntry?.id === id ? updated! : state.selectedEntry,
       }));
     } catch (e) {
+      if (authority && !isCurrentMutationAuthority(authority))
+        return notPersistedBecause(e);
       if (e instanceof CodexVersionConflictError) {
         // 非破壊: store も timelapse も触らず、呼び出し側に再読み込みを促す。
         codexEditConflictHandler(id);
@@ -1015,7 +1032,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       return notPersistedBecause(e);
     }
 
-    return persistedVersion(writtenVersionOf(updated));
+    const receipt = persistedVersion(writtenVersionOf(updated));
+    return authority ? { ...receipt, reread: updated } : receipt;
   },
 
   remove: async (id) => {

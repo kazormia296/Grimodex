@@ -26,6 +26,7 @@ vi.mock(
 
 import { useCodexStore, setCodexEditConflictHandler } from "./codexStore";
 import { CodexVersionConflictError } from "./occ";
+import { captureMutationAuthority } from "@/features/concurrency/mutationAuthority";
 
 beforeEach(() => {
   updateCodexEntryMock.mockReset();
@@ -60,6 +61,31 @@ describe("codexStore.updateText OCC", () => {
       { baseVersion: 5 },
     );
   });
+
+  it.each([false, true])(
+    "所有者が替わった後の保存結果や競合は新しい同一 ID に適用しない (競合=%s)",
+    async (conflict) => {
+      let project = "p";
+      const authority = captureMutationAuthority(project, () => project);
+      const handler = vi.fn();
+      setCodexEditConflictHandler(handler);
+      updateCodexEntryMock.mockImplementationOnce(async () => {
+        project = "q";
+        if (conflict) throw new CodexVersionConflictError("e1");
+        return { id: "e1", projectId: "p", version: 6, summary: "B" };
+      });
+      const result = await useCodexStore
+        .getState()
+        .updateText("e1", { summary: "B" }, { authority, baseVersion: 5 });
+      expect(result.persisted).toBe(!conflict);
+      expect(handler).not.toHaveBeenCalled();
+      expect(useCodexStore.getState().entries[0].version).toBe(5);
+      await useCodexStore
+        .getState()
+        .updateText("e1", { summary: "C" }, { authority, baseVersion: 6 });
+      expect(updateCodexEntryMock).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("成功時は store の該当 entry を更新する", async () => {
     updateCodexEntryMock.mockResolvedValueOnce({

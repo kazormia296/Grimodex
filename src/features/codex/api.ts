@@ -5,6 +5,7 @@ import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { enqueueRescan } from "./mentionRescanQueue";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { CodexVersionConflictError } from "./occ";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { attachWrittenVersion } from "./writtenVersion";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
 import { markImpactBaselinePhasesRestricted } from "./impactBaselineVisibility";
@@ -373,6 +374,7 @@ type CodexEntryUpdateData = Partial<
 function codexUpdateCanonicalPayload(
   current: CodexEntry,
   data: CodexEntryUpdateData,
+  origin: CanonicalWriteContext["origin"],
 ): { fields: string[]; diffs?: Record<string, BodyDiff> } {
   const fields = Object.keys(data).sort();
   const diffs: Record<string, BodyDiff> = {};
@@ -381,7 +383,11 @@ function codexUpdateCanonicalPayload(
     if (diff) diffs.content = diff;
   }
   if (data.summary !== undefined) {
-    const diff = computeBodyDiff(current.summary ?? "", data.summary ?? "");
+    const next = data.summary ?? "";
+    const diff = computeBodyDiff(
+      summaryPlain(current.summary ?? ""),
+      origin === "undo" || origin === "redo" ? summaryPlain(next) : next,
+    );
     if (diff) diffs.summary = diff;
   }
   return Object.keys(diffs).length > 0 ? { fields, diffs } : { fields };
@@ -455,7 +461,11 @@ async function commitCodexEntryUpdate(
     result = await invoke<NativeCodexWriteResult>("codex_update", {
       payload: {
         ...writeContext,
-        canonicalPayload: codexUpdateCanonicalPayload(current, data),
+        canonicalPayload: codexUpdateCanonicalPayload(
+          current,
+          data,
+          writeContext.origin,
+        ),
         projectId,
         surface: "manual",
         entryId: id,

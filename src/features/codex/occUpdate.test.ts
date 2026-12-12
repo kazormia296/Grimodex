@@ -54,6 +54,9 @@ vi.mock("@/features/foreshadow/authoritativeRows", () => ({
 }));
 
 import { updateCodexEntry } from "./api";
+import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import { computeBodyDiff } from "@/features/timelapse/bodyDiff";
 import { CodexVersionConflictError } from "./occ";
 import { writtenVersionOf } from "./writtenVersion";
 
@@ -84,6 +87,41 @@ beforeEach(() => {
 });
 
 describe("updateCodexEntry OCC (base_version)", () => {
+  it.each(["undo", "human"] as const)(
+    "概要の %s は保存値でなく平文同士の差分を記録する",
+    async (origin) => {
+      const plain = '{"type":"doc"}';
+      const summary = origin === "undo" ? summaryDocFromPlain(plain) : plain;
+      selectQueue.push(
+        [{ ...currentEntry, summary: summaryDocFromPlain("A") }],
+        [{ ...currentEntry, version: 3, summary }],
+      );
+      await updateCodexEntry(
+        "p",
+        "e1",
+        { summary },
+        {
+          writeContext:
+            origin === "undo"
+              ? createCanonicalWriteContext(origin, {
+                  originalTransactionId: "tx",
+                  undoJournalId: "journal",
+                })
+              : undefined,
+        },
+      );
+      expect(invokeMock).toHaveBeenCalledWith("codex_update", {
+        payload: expect.objectContaining({
+          summary,
+          canonicalPayload: {
+            fields: ["summary"],
+            diffs: { summary: computeBodyDiff("A", plain) },
+          },
+        }),
+      });
+    },
+  );
+
   it("書込みが返した版を、読み直した行の版とは別に添える（行の写しには混ざらない）", async () => {
     // 書込みが作ったのは 3。読み直すまでの間に、外の書込みが 4 にしている。
     selectQueue.push([currentEntry], [{ ...currentEntry, version: 4 }]);

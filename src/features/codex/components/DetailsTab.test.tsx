@@ -17,6 +17,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import i18next from "@/lib/i18n";
 import { listCodexEntries, updateCodexEntry, type CodexEntry } from "../api";
@@ -230,7 +231,10 @@ function DetailsTab(
 }
 
 describe("DetailsTab Base の概要生成", () => {
-  afterEach(() => setCurrentWorkspaceIdentity(null));
+  afterEach(() => {
+    setCurrentWorkspaceIdentity(null);
+    publishCurrentProjectId(null);
+  });
   const buttonId = "codex-generate-summary";
   const base = { ...entry, summary: "", content: summaryDocFromPlain("本文") };
   function Tab({ mode = base.contextMode }: { mode?: string }) {
@@ -247,6 +251,8 @@ describe("DetailsTab Base の概要生成", () => {
   }
 
   beforeEach(() => {
+    setCurrentWorkspaceIdentity(workspace);
+    publishCurrentProjectId(base.projectId);
     generate.mockReset().mockResolvedValue("概要");
     useCodexStore.setState({
       entries: [base],
@@ -264,7 +270,7 @@ describe("DetailsTab Base の概要生成", () => {
       render(
         <DetailsTab
           entry={{ ...base, summary }}
-          summary={summary}
+          summary=""
           draftContextModeRef={{ current: base.contextMode }}
           readOnly={readOnly}
           onSummaryChange={onSummaryChange}
@@ -499,6 +505,7 @@ describe("DetailsTab Base の概要生成", () => {
       summaryOwner,
     );
     await act(() => finish("概要"));
+    expect(summary).toHaveValue("");
   });
 });
 
@@ -547,7 +554,8 @@ describe("DetailsTab Phase preview", () => {
     );
     setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
     fireEvent.click(screen.getByTestId("codex-generate-summary"));
-    await waitFor(() => expect(onSummaryChange).toHaveBeenCalledWith("概要"));
+    await act(async () => {});
+    expect(onSummaryChange).not.toHaveBeenCalled();
     expect(generate).toHaveBeenCalledWith(entry.name, "本文", {
       projectId: entry.projectId,
       workspace,
@@ -612,7 +620,7 @@ describe("DetailsTab Phase preview", () => {
       <DetailsTab
         entry={{ ...entry, summary: summaryDocFromPlain(plain) }}
         draftContextModeRef={{ current: entry.contextMode }}
-        summary={summaryDocFromPlain(plain)}
+        summary={plain}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
       />,
@@ -630,7 +638,7 @@ describe("DetailsTab Phase preview", () => {
       <DetailsTab
         entry={{ ...entry, summary: summaryDocFromPlain(summary) }}
         draftContextModeRef={{ current: entry.contextMode }}
-        summary={summaryDocFromPlain(summary)}
+        summary={summary}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
       />,
@@ -657,7 +665,7 @@ describe("DetailsTab Phase preview", () => {
         <DetailsTab
           entry={{ ...entry, summary: summaryDocFromPlain(summary) }}
           draftContextModeRef={{ current: entry.contextMode }}
-          summary={summaryDocFromPlain(summary)}
+          summary={summary}
           onSummaryChange={vi.fn()}
           onContentChange={vi.fn()}
         />,
