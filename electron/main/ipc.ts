@@ -13,12 +13,8 @@ import {
   type ConfirmBackgroundMemory,
 } from "./mastraBackgroundConsent.js";
 import { app, BrowserWindow, ipcMain } from "electron";
-import { createHash, randomUUID } from "node:crypto";
-
-import {
-  agentToolRequestIdInput,
-  type AgentToolRequestIdInput,
-} from "../shared/agentToolRequestId.js";
+import { randomUUID } from "node:crypto";
+import { agentAuthorityRequestId } from "./agentAuthorityRequestId.js";
 import {
   bindCanonicalAuthorityContext,
   D2A_DB_OWN_DATA_READ,
@@ -485,14 +481,7 @@ function isNonEmptyTrimmedString(value: unknown): value is string {
   );
 }
 
-export function agentAuthorityRequestId(
-  input: AgentToolRequestIdInput,
-): string {
-  const digest = createHash("sha256")
-    .update(agentToolRequestIdInput(input))
-    .digest("hex");
-  return `agent-tool:${digest}`;
-}
+export { agentAuthorityRequestId };
 
 export interface PrepareAgentAuthorityCapabilityInput {
   readonly senderId: number;

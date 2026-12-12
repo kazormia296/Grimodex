@@ -13,6 +13,7 @@ import {
   isAgentRunReadRecord,
   isAgentRunReadWord,
 } from "../shared/agentRunResumeWire.js";
+import { isAlreadyExecuted } from "./agentRunAdoptedCreateDigest.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
 type AgentRunCheckpointResult = Omit<
@@ -313,6 +314,8 @@ export function buildAgentRunCutCheckpoint(
 
   if (resultIds.has(cut.toolUseId))
     return tool.cutDigest === cutDigest ? null : undefined;
+  if (tool.name === "create_codex_entry" && isAlreadyExecuted(cut.content))
+    return;
   const result: AgentRunCheckpointResult = {
     toolUseId: cut.toolUseId,
     isError: cut.isError,
