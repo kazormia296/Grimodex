@@ -1568,6 +1568,73 @@ mod agent_runs_snapshot_tests {
         fs::remove_dir_all(dir).expect("clean migration fixture");
     }
 
+    fn run_contents(
+        conn: &rusqlite::Connection,
+    ) -> anyhow::Result<Vec<Vec<rusqlite::types::Value>>> {
+        let mut rows = Vec::new();
+        for sql in [
+            "SELECT run_id, status, interrupt_reason, resumable, not_resumable_reason,
+                    checkpoint, checkpoint_step, checkpoint_digest, tool_call_ledger
+             FROM agent_runs ORDER BY run_id",
+            "SELECT run_id, interaction_id, request, resolution, target_basis
+             FROM agent_run_interactions ORDER BY run_id, interaction_id",
+            "SELECT run_id, step_number, parts_json FROM mastra_message_parts
+             WHERE run_id IS NOT NULL ORDER BY run_id, step_number",
+        ] {
+            let mut statement = conn.prepare(sql)?;
+            let columns = statement.column_count();
+            let mut result = statement.query([])?;
+            while let Some(row) = result.next()? {
+                rows.push(
+                    (0..columns)
+                        .map(|i| row.get(i))
+                        .collect::<rusqlite::Result<_>>()?,
+                );
+            }
+        }
+        Ok(rows)
+    }
+
+    #[test]
+    #[ignore = "DR-A3-7: 版上げの移行で本番側の中断中の回が空になる。直しの単位で外す"]
+    fn agent_runs_survive_schema_upgrade_migration() {
+        let dir = temp_workspace();
+        let live = dir.join("grimodex.db");
+        let db = seed_snapshot_contents(&live);
+        let previous = SCHEMA_VERSION - 1;
+        db.with_conn(|conn| Ok(conn.pragma_update(None, "user_version", previous)?))
+            .expect("set previous schema marker");
+        let before = db.with_conn(run_contents).expect("read original runs");
+        drop(db);
+
+        let outcome = open_or_migrate_workspace_db(&dir).expect("open workspace");
+        let WorkspaceOpenDbOutcome::Migrated {
+            opened,
+            from_schema,
+            to_schema,
+            receipt_path,
+        } = outcome
+        else {
+            panic!("expected schema upgrade, got {outcome:?}");
+        };
+        assert_eq!((from_schema, to_schema), (previous, SCHEMA_VERSION));
+        let after = opened
+            .database
+            .with_conn(run_contents)
+            .expect("read migrated runs");
+        drop(opened);
+
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(receipt_path).expect("read receipt"))
+                .expect("receipt JSON");
+        let snapshot = dir
+            .join("backups/migrations")
+            .join(receipt["snapshot"].as_str().expect("snapshot name"));
+        assert_scrubbed_snapshot(&snapshot);
+        fs::remove_dir_all(dir).expect("clean migration fixture");
+        assert_eq!(after, before, "only the backup should be scrubbed");
+    }
+
     #[test]
     fn agent_runs_migration_snapshot_removes_copy_on_scrub_failure() {
         let dir = temp_workspace();
