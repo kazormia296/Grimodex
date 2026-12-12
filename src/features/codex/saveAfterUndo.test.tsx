@@ -1335,6 +1335,86 @@ it.each(["先に戻す", "応答後に戻す", "再読失敗", "再離脱"])(
   },
 );
 
+// 問224：保存中の項目は、外れた欄の保存の決着を待ってから開き直す。
+it.each(
+  (["summary", "content", "notes"] as const).flatMap((field) =>
+    ["成功", "再読失敗"].map((order) => ({ field, order })),
+  ),
+)(
+  "保存中に開き直した $field は決着まで出さず、決着後は 4 欄を続けて保存できる（$order）",
+  async ({ field, order }) => {
+    await open(field);
+    if (order === "再読失敗") failReread();
+    await edit(field, "AB");
+    const gate = deferred<void>();
+    holdReply = gate.promise;
+    await act(async () => useCodexStore.getState().setSelectedEntry(null));
+    await waitFor(() => expect(stored(field)).toBe("AB"));
+    await click(screen.getByTestId("codex-entry-entry-1"));
+    expect(screen.queryByTestId("codex-detail-content")).toBeNull();
+    expect(screen.getByTestId("codex-detail-saving")).toHaveTextContent(
+      t("editor.status.saving"),
+    );
+    await act(async () => gate.resolve());
+    await waitFor(() => expect(nameInput()).toHaveValue(entry.name));
+    if (field === "notes")
+      await click(screen.getByTestId("detail-tab-research"));
+    const value = () =>
+      field === "summary"
+        ? summaryInput().value
+        : editorIn(detail())?.getText();
+    await waitFor(() => expect(value()).toBe("AB"));
+    await flush();
+    expect(log).toEqual([{ base: 0, ok: true, sent: expect.anything() }]);
+    expect(dirty()).toBe(false);
+    if (field === "notes")
+      await click(screen.getByTestId("detail-tab-details"));
+    await edit("summary", "S");
+    await flush();
+    await edit("content", "D");
+    await flush();
+    await changeDetailType("location");
+    await waitFor(() => expect(row().type).toBe("location"));
+    await edit("notes", "N");
+    await flush();
+    expect(log.map(({ base, ok }) => ({ base, ok }))).toEqual(
+      [0, 1, 2, 3, 4].map((base) => ({ base, ok: true })),
+    );
+    expect(row()).toMatchObject({ summary: "S", type: "location", version: 5 });
+    expect([stored("content"), stored("notes")]).toEqual(["D", "N"]);
+    expect(toasts()).toEqual([]);
+  },
+);
+
+it("receipt を失った後に帯で再読み込みを選ぶと一覧も再読の行になり、開き直して保存できる", async () => {
+  db.prepare("UPDATE codex_entries SET summary='A', version=1").run();
+  await open("summary");
+  afterWrite = () => {
+    afterWrite = undefined;
+    throw new Error("missing receipt");
+  };
+  await edit("summary", "B");
+  await act(async () => {
+    await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+  });
+  await edit("summary", "A");
+  await act(async () => {
+    await expect(flushAllAutoSaves()).rejects.toThrow();
+  });
+  await click(screen.getByTestId("external-edit-reload"));
+  await waitFor(() => expect(summaryInput()).toHaveValue("B"));
+  expect(useCodexStore.getState().entries[0]).toMatchObject({
+    summary: "B",
+    version: 2,
+  });
+  await reopenDetail(entry.name);
+  expect(summaryInput()).toHaveValue("B");
+  await edit("summary", "C");
+  await flush();
+  expect(log.at(-1)).toMatchObject({ base: 2, ok: true });
+  expect(row()).toMatchObject({ summary: "C", version: 3 });
+});
+
 it.each(
   (["summary", "content", "notes"] as const).flatMap((field) =>
     [

@@ -299,6 +299,49 @@ describe("項目の詳細欄の保存待ち", () => {
     },
   );
 
+  it.each(["summary", "content", "notes"] as const)(
+    "退避元の %s の保存が失敗するまで開き直した欄を出さず、失敗後は旧下書きを戻して保存する",
+    async (field) => {
+      const show = () =>
+        render(
+          <CodexDetailContent
+            entry={persisted}
+            activeTab={field === "notes" ? "research" : "details"}
+            onDelete={vi.fn()}
+          />,
+        );
+      let fail!: () => void;
+      writeText.mockImplementationOnce(
+        (_id, _patch, options) =>
+          new Promise((resolve) => {
+            // IPC 送出後の失敗。
+            options!.draft!.dispatched = true;
+            fail = () => resolve({ persisted: false });
+          }),
+      );
+      const first = show();
+      if (field === "summary") change(summary(), "B");
+      else replaceRichText("B");
+      await act(async () => first.unmount());
+      expect(writeText).toHaveBeenCalledTimes(1);
+      show();
+      await advance(0);
+      expect(screen.queryByTestId("codex-detail-content")).toBeNull();
+      await act(async () => fail());
+      await advance(2000);
+      expect(
+        field === "summary"
+          ? (summary() as HTMLTextAreaElement).value
+          : richText().getText(),
+      ).toBe("B");
+      expect(persisted[field]).toContain("B");
+      expect(persisted.version).toBe(2);
+      expect(writeText).toHaveBeenCalledTimes(2);
+      expect(isDirty()).toBe(false);
+      expect(screen.queryByTestId(conflictTestId)).toBeNull();
+    },
+  );
+
   it.each(
     (["summary", "content", "notes"] as const).flatMap((field) =>
       ["未編集", "入力済み", "保存開始済み"].map((order) => ({ field, order })),
