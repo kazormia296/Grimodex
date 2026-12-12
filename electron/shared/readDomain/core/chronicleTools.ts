@@ -1,6 +1,7 @@
 import type {
   ChronicleCodexNameRow,
   CoreChronicleReadContext,
+  CoreTreeState,
 } from "../../mastraRead/ports.js";
 import {
   collectChronicleCandidateCodexIds,
@@ -470,7 +471,7 @@ export async function getChronicleState(
   ctx: CoreChronicleReadContext,
   params: Record<string, unknown>,
   exposure?: Exposure,
-  admitted?: () => boolean,
+  admitted?: (tree: CoreTreeState) => boolean,
 ): Promise<CoreToolResult> {
   const projectId = requireCoreProjectId(ctx);
   const sceneId =
@@ -485,7 +486,7 @@ export async function getChronicleState(
     };
 
   const events = await ctx.chronicle.getEvents(projectId);
-  if (exposure && !admitted?.()) exposure = undefined;
+  if (exposure && !admitted?.(ctx.getTreeState())) exposure = undefined;
   if (events.length === 0)
     return {
       name: "get_chronicle_state",
@@ -503,8 +504,9 @@ export async function getChronicleState(
       ctx.chronicle.listRelations(projectId),
       readNames(ctx, projectId, exposure),
     ]);
-  if (exposure && !admitted?.()) exposure = undefined;
-  const nodes = ctx.getTreeState().nodes;
+  const tree = ctx.getTreeState();
+  if (exposure && !admitted?.(tree)) exposure = undefined;
+  const { nodes } = tree;
   const readingOrder = new Map(ctx.chronicle.getReadingOrder(nodes));
   const ids = collectChronicleCandidateCodexIds({
     events,

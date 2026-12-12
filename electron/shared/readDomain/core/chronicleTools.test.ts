@@ -493,14 +493,17 @@ describe("Chronicle Codex exposure", () => {
       ["s3", "s1"],
       [null, "s3"],
     ])(
-      "pins the active scene before it changes from %s to %s",
+      "uses the live scene without recording after a change from %s to %s",
       async (from, to) => {
         const c = makeCtx({ ...stateWorld, activeSceneId: from });
         const plain = await c.executors.get_chronicle_state({});
         const initial = c.getTreeState();
         const pending = c.executors.get_chronicle_state({}, undefined, true);
         c.getTreeState.mockReturnValue({ ...initial, activeSceneId: to });
-        expect(await pending).toStrictEqual(plain);
+        const result = await pending;
+        expect(result.content).not.toEqual(plain.content);
+        expect(result).toStrictEqual(await c.executors.get_chronicle_state({}));
+        expect(result).not.toHaveProperty("exposure");
       },
     );
 
@@ -523,8 +526,11 @@ describe("Chronicle Codex exposure", () => {
           nodes,
           events: empty ? [] : stateWorld.events,
         };
-        const plain =
-          await makeCtx(input).executors.get_chronicle_state(params);
+        const liveNodes = restore ? [...nodes, ...stateWorld.nodes!] : nodes;
+        const plain = await makeCtx({
+          ...input,
+          nodes: liveNodes,
+        }).executors.get_chronicle_state(params);
         const c = makeCtx(input);
         const initial = c.getTreeState();
         const pending = c.executors.get_chronicle_state(
@@ -536,7 +542,7 @@ describe("Chronicle Codex exposure", () => {
         if (restore) {
           c.getTreeState.mockReturnValue({
             ...initial,
-            nodes: [...nodes, ...stateWorld.nodes!],
+            nodes: liveNodes,
           });
         }
         const result = await pending;
@@ -551,11 +557,15 @@ describe("Chronicle Codex exposure", () => {
     );
 
     it.each([false, true])(
-      "keeps the starting nodes but not the record after removal (restored during getEvents: %s)",
+      "uses live nodes without recording after removal (restored during getEvents: %s)",
       async (restore) => {
         const c = makeCtx(stateWorld);
-        const plain =
-          await makeCtx(stateWorld).executors.get_chronicle_state(params);
+        const removed: CoreTreeNode[] = [];
+        const nodes = restore ? c.nodes : removed;
+        const plain = await makeCtx({
+          ...stateWorld,
+          nodes,
+        }).executors.get_chronicle_state(params);
         const initial = c.getTreeState();
         c.chronicle.getEvents.mockImplementationOnce(async () => {
           if (restore) c.getTreeState.mockReturnValue(initial);
@@ -566,34 +576,39 @@ describe("Chronicle Codex exposure", () => {
           undefined,
           true,
         );
-        c.getTreeState.mockReturnValue({ ...initial, nodes: [] });
+        c.getTreeState.mockReturnValue({ ...initial, nodes: removed });
         expect(await pending).toStrictEqual(plain);
-        expect(c.chronicle.getReadingOrder.mock.calls[0]![0]).toBe(
-          initial.nodes,
-        );
+        expect(c.chronicle.getReadingOrder.mock.calls[0]![0]).toBe(nodes);
       },
     );
 
-    it("does not reuse changed arguments or nodes across concurrent calls", async () => {
+    it("keeps each call's arguments but reads live nodes across concurrent calls", async () => {
       const c = makeCtx(stateWorld);
       const initial = c.getTreeState();
       const input = { ...params };
       const first = c.executors.get_chronicle_state(input, undefined, true);
       input.sceneId = "s1";
-      c.getTreeState.mockReturnValue({ ...initial, nodes: NODES });
+      const nodes = [
+        ...NODES.slice(0, 2),
+        scene("s3", "a2", {
+          chronicleStartTime: 8,
+          chronicleStartGranularity: "day",
+        }),
+      ];
+      c.getTreeState.mockReturnValue({ ...initial, nodes });
       const second = c.executors.get_chronicle_state(input, undefined, true);
       const original = await makeCtx(stateWorld).executors.get_chronicle_state(
         params,
         undefined,
         true,
       );
-      const next = await makeCtx({
-        ...stateWorld,
-        nodes: NODES,
-      }).executors.get_chronicle_state(input, undefined, true);
-      expect(original.content).not.toEqual(next.content);
-      const { exposure, ...firstResult } = original;
-      expect(exposure).toBeDefined();
+      const live = makeCtx({ ...stateWorld, nodes }).executors;
+      const firstResult = await live.get_chronicle_state(params);
+      const next = await live.get_chronicle_state(input, undefined, true);
+      expect(original.exposure).toBeDefined();
+      expect(next.exposure).toBeDefined();
+      expect(original.content).not.toEqual(firstResult.content);
+      expect(firstResult.content).not.toEqual(next.content);
       expect(await first).toStrictEqual(firstResult);
       expect(await second).toStrictEqual(next);
       c.getTreeState.mockReturnValue(initial);
@@ -603,7 +618,7 @@ describe("Chronicle Codex exposure", () => {
     });
 
     it.each([null, "s3"])(
-      "pins one tree before import and rejects a project switch before any reads (active: %s)",
+      "checks the tree once before import and rejects a project switch before any reads (active: %s)",
       async (activeSceneId) => {
         const c = makeCtx({ activeSceneId });
         const pending = c.executors.get_chronicle_state({}, undefined, true);
@@ -672,7 +687,7 @@ describe("Chronicle Codex exposure", () => {
           undefined,
           record,
         );
-        const nodes = record ? initial.nodes : changed.nodes;
+        const nodes = changed.nodes;
         expect(c.chronicle.getReadingOrder.mock.calls[0]![0]).toBe(nodes);
         const plain = makeCtx({ ...stateWorld, nodes: [...nodes] });
         expect(result).toStrictEqual(

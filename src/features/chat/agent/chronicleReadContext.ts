@@ -19,7 +19,7 @@ import {
 /**
  * renderer の年表 read tool 4 本の ports（MP-4b PR-7a、DR-MP4-37）。通常は getter が tree store の
  * live な値を返し、turn の tool context があれば scene だけ開始時の値に固定する。
- * 記録時だけ開始時の Phase を可視性の両 port に渡す。DB・Phase store を直接 import せず、
+ * 記録の有無で可視性の入力を変えない。DB・Phase store を直接 import せず、
  * 読む順は nodes の参照、年表の行はバッチ単位の既存 cache から得る。
  */
 export function createLegacyChronicleReadContext(
@@ -29,15 +29,21 @@ export function createLegacyChronicleReadContext(
     currentSceneId === undefined
       ? tree
       : { ...tree, activeSceneId: currentSceneId };
+  const visibilityInput = (projectId: string, entryIds: readonly string[]) => ({
+    projectId,
+    entryIds,
+    sceneId:
+      currentSceneId === undefined
+        ? useTreeStore.getState().activeSceneId
+        : currentSceneId,
+  });
   return {
-    ...readContext(currentSceneId),
     getTreeState,
     // 未読込でも projectId は実在し得る default-project になる。
     isProjectHydrated: (tree) =>
       "hydratedProjectId" in tree && tree.hydratedProjectId === tree.projectId,
     readStateStamp() {
       const tree = useTreeStore.getState();
-      const phase = readScenePhase();
       return {
         tree: getTreeState(tree),
         // turn が固定した場面とは別に、画面側の移動も検出する。
@@ -46,28 +52,10 @@ export function createLegacyChronicleReadContext(
           tree.hydratedWorkspaceOpenRevision,
           tree.activeSceneId,
           i18next.language,
-          ...Object.values(phase),
+          ...Object.values(readScenePhase()),
         ],
-        pin: (sceneId) => readContext(sceneId, phase).chronicle,
       };
     },
-  };
-}
-
-function readContext(
-  currentSceneId: string | null | undefined,
-  phase?: ReturnType<typeof readScenePhase>,
-): Omit<ChronicleStateReadContext, "getTreeState"> {
-  const visibilityInput = (projectId: string, entryIds: readonly string[]) => ({
-    projectId,
-    entryIds,
-    ...(phase && { phase }),
-    sceneId:
-      currentSceneId === undefined
-        ? useTreeStore.getState().activeSceneId
-        : currentSceneId,
-  });
-  return {
     countTokens: (text) => countTokens(text),
     getUiLanguage: () => (i18next.language === "en" ? "en" : "ja"),
     chronicle: {

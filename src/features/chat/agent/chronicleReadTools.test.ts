@@ -264,7 +264,6 @@ describe("renderer Chronicle exposure", () => {
       ).toHaveBeenCalledExactlyOnceWith({
         projectId: "p1",
         sceneId: "s1",
-        phase,
         entryIds: ["character"],
       });
     },
@@ -372,7 +371,7 @@ describe("renderer Chronicle exposure", () => {
       };
     });
 
-    it("keeps the starting scene's hidden set after a switch during the recorder import", async () => {
+    it("reads the live scene and its hidden set after a switch during the recorder import", async () => {
       const baseline = await getChronicleStateTool({});
       expect(baseline.content).toMatchObject({
         characters: [{ codexId: "always", location: null }],
@@ -380,7 +379,13 @@ describe("renderer Chronicle exposure", () => {
       const first = record();
       treeState.activeSceneId = "s2";
       const stale = await first;
-      expect(stale).toStrictEqual(baseline);
+      expect(stale).toStrictEqual(await getChronicleStateTool({}));
+      expect(stale.content).toMatchObject({
+        time: { source: "proxy" },
+        characters: expect.arrayContaining([
+          expect.objectContaining({ codexId: "late", location: "Place" }),
+        ]),
+      });
       expect(stale).not.toHaveProperty("exposure");
     });
 
@@ -414,29 +419,38 @@ describe("renderer Chronicle exposure", () => {
       expect(visibility).toHaveBeenCalledTimes(1);
     });
 
-    it("isolates a second call during the parallel reads", async () => {
-      const baseline = await getChronicleStateTool({});
-      vi.mocked(chronicleApi.listEventRelations).mockImplementationOnce(
-        async () => {
-          treeState.activeSceneId = "s2";
-          const current = await record();
-          expect(current.content).toMatchObject({
-            characters: expect.arrayContaining([
-              expect.objectContaining({ codexId: "late", location: "Place" }),
-            ]),
-          });
-          expect(
-            current.exposure?.map(({ entryId }) => entryId).sort(),
-          ).toEqual(["always", "late", "place"]);
-          return [];
-        },
-      );
-      expect(await record()).toStrictEqual(baseline);
-      expect(treeState.activeSceneId).toBe("s2");
-    });
+    it.each([undefined, "s1"])(
+      "isolates a second call during the parallel reads (turn scene: %s)",
+      async (currentSceneId) => {
+        const baseline = await getChronicleStateTool({});
+        vi.mocked(chronicleApi.listEventRelations).mockImplementationOnce(
+          async () => {
+            treeState.activeSceneId = "s2";
+            const current = await record();
+            expect(current.content).toMatchObject({
+              characters: expect.arrayContaining([
+                expect.objectContaining({ codexId: "late", location: "Place" }),
+              ]),
+            });
+            expect(
+              current.exposure?.map(({ entryId }) => entryId).sort(),
+            ).toEqual(["always", "late", "place"]);
+            return [];
+          },
+        );
+        const first = await getChronicleStateTool({}, undefined, undefined, {
+          includeSourceBasis: true,
+          currentSceneId,
+        });
+        const live = await getChronicleStateTool({ sceneId: "s1" });
+        expect(live.content).not.toEqual(baseline.content);
+        expect(first).toStrictEqual(currentSceneId ? baseline : live);
+        expect(treeState.activeSceneId).toBe("s2");
+      },
+    );
 
     it.each(["s1", null])(
-      "uses active %s, not the requested or later scene, even when reading evidence",
+      "uses the turn scene %s, not the requested or later scene, even when reading evidence",
       async (active) => {
         treeState.activeSceneId = active;
         const params = { sceneId: "s2" };
@@ -448,7 +462,16 @@ describe("renderer Chronicle exposure", () => {
           treeState.activeSceneId = "s2";
           return order();
         });
-        const stale = await record(params, 1000);
+        const stale = await getChronicleStateTool(
+          params,
+          undefined,
+          undefined,
+          {
+            includeSourceBasis: true,
+            currentSceneId: active,
+            resultTokenCap: 1000,
+          },
+        );
         expect(stale).toStrictEqual(baseline);
         expect(stale).not.toHaveProperty("exposure");
         expect(
@@ -456,13 +479,34 @@ describe("renderer Chronicle exposure", () => {
         ).toHaveBeenCalledExactlyOnceWith({
           projectId: "p1",
           sceneId: active,
-          phase,
           entryIds: ["always", "late", "place"],
         });
       },
     );
 
-    it("keeps the snapshot's starting date language across the same wait", async () => {
+    it("reads the live scene at the evidence port, not the requested scene", async () => {
+      treeState.activeSceneId = "s2";
+      const params = { sceneId: "s2" };
+      const order = sceneOrder.getMockImplementation()!;
+      sceneOrder.mockImplementationOnce(() => {
+        treeState.activeSceneId = "s1";
+        return order();
+      });
+      const result = await record(params, 1000);
+      expect(result).toStrictEqual(await getChronicleStateTool(params));
+      expect(result.content).toMatchObject({
+        characters: [{ codexId: "always", location: null }],
+      });
+      expect(
+        hiddenCodex.listCodexIdsHiddenFromAiWithEvidence,
+      ).toHaveBeenCalledExactlyOnceWith({
+        projectId: "p1",
+        sceneId: "s1",
+        entryIds: ["always", "late", "place"],
+      });
+    });
+
+    it("formats dates in the live language without recording after a switch", async () => {
       calendarRow = calWithMonths();
       const language = i18next.language;
       try {
@@ -473,7 +517,10 @@ describe("renderer Chronicle exposure", () => {
         expect(exposure).toMatchObject([{ entryId: "always" }]);
         const pending = record();
         i18next.language = "en";
-        expect(await pending).toStrictEqual(baseline);
+        const current = await pending;
+        expect(current).toStrictEqual(await getChronicleStateTool({}));
+        expect(current.content).not.toEqual(baseline.content);
+        expect(current).not.toHaveProperty("exposure");
       } finally {
         i18next.language = language;
       }

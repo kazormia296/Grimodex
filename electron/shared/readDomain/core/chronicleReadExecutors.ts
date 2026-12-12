@@ -1,10 +1,10 @@
 import {
+  assertCoreProjectId,
   CoreProjectRequiredError,
   type CoreChronicleReadContext,
   type CoreChronicleSearchContext,
   type CoreTreeState,
 } from "../../mastraRead/ports.js";
-import { requireCoreProjectId } from "./readContext.js";
 import { searchEvents } from "./chronicleSearchTools.js";
 import {
   getChronicleState,
@@ -38,7 +38,6 @@ export type ChronicleStateReadContext = CoreChronicleReadContext & {
   readStateStamp?(): {
     tree: CoreTreeState;
     values: readonly unknown[];
-    pin(sceneId: string | null): CoreChronicleReadContext["chronicle"];
   };
 };
 
@@ -56,31 +55,24 @@ export function createChronicleReadExecutors(
     const tree = stamp?.tree ?? ctx.getTreeState();
     const extra = stamp?.values ?? [];
     const { projectId, activeSceneId, nodes } = tree;
-    const language = ctx.getUiLanguage();
     return {
       tree,
-      values: [projectId, activeSceneId, nodes, language, ...extra],
-      pin: () => ({
-        ...ctx,
-        getTreeState: () => ({ projectId, activeSceneId, nodes }),
-        getUiLanguage: () => language,
-        chronicle: stamp?.pin(activeSceneId) ?? ctx.chronicle,
-      }),
+      values: [projectId, activeSceneId, nodes, ctx.getUiLanguage(), ...extra],
     };
   };
   const withExposure =
     (run: typeof getChronicleState): CoreReadExecutor =>
     async (params, _includeSourceBasis, includeExposure) => {
       if (!includeExposure) return run(ctx, params);
+      // 印は記録の可否にだけ使い、後から読む Phase に開始時の索引を適用しない。
       const start = readStateStamp();
-      const pinned = start.pin();
-      const projectId = requireCoreProjectId(pinned);
-      const { activeSceneId } = start.tree;
+      const { projectId, activeSceneId } = start.tree;
+      assertCoreProjectId(projectId);
       const state = run === getChronicleState;
       const requested = state ? String(params["sceneId"] ?? "").trim() : "";
       const input = state ? { sceneId: requested } : { ...params };
       // 読みの前提を失ったら通常 port に戻し、後で復元されても記録を再開しない。
-      const admitted = (tree = ctx.getTreeState()) =>
+      const admitted = (tree: CoreTreeState) =>
         tree.projectId === projectId &&
         tree.activeSceneId === activeSceneId &&
         (ctx.isProjectHydrated?.(tree) ?? true) &&
@@ -91,13 +83,13 @@ export function createChronicleReadExecutors(
               n.nodeType === "scene" &&
               n.archivedAt == null,
           ));
-      if (!admitted(start.tree)) return run(pinned, input);
+      if (!admitted(start.tree)) return run(ctx, input);
       const { createCodexToolExposure } =
         await import("./codexToolExposure.js");
       const current = ctx.getTreeState();
       if (current.projectId !== projectId) throw new CoreProjectRequiredError();
       const { exposure, ...result } = await run(
-        pinned,
+        ctx,
         input,
         admitted(current) ? createCodexToolExposure() : undefined,
         admitted,

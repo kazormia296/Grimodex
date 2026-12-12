@@ -57,19 +57,27 @@ vi.mock("@/db/client", () => ({
 vi.mock("@/features/codex/phaseApi", () => ({
   listPhasesByEntryIds: async () => {
     await during.phases();
-    return [
-      {
-        id: "release",
-        entryId: "person",
-        anchorNodeId: "B",
-        contextModeOverride: "mentioned",
-        summaryOverride: null,
-        contentOverride: null,
-        version: 2,
-      },
-    ];
+    return phaseRows;
   },
 }));
+
+const release = {
+  id: "release",
+  entryId: "person",
+  anchorNodeId: "B",
+  label: "",
+  contextModeOverride: "mentioned",
+  summaryOverride: null,
+  contentOverride: null,
+  version: 2,
+  createdAt: "",
+  updatedAt: "",
+};
+let phaseRows: (typeof release)[];
+function setRelease(enabled: boolean) {
+  phaseRows = enabled ? [release] : [];
+  usePhaseStore.setState({ phasesByEntry: { person: phaseRows } });
+}
 
 function scene(
   id: string,
@@ -106,9 +114,9 @@ const nodes = [
   scene("B", "a3", "a1", 1),
 ];
 const moved = nodes.map((n) => (n.id === "B" ? { ...n, sortOrder: "a1" } : n));
-function moveScene() {
-  useTreeStore.setState({ nodes: moved });
-  usePhaseStore.getState().recomputeSceneOrder(moved);
+function moveScene(next = moved) {
+  useTreeStore.setState({ nodes: next });
+  usePhaseStore.getState().recomputeSceneOrder(next);
 }
 function reopen() {
   useTreeStore.setState({ hydratedWorkspaceOpenRevision: 2 });
@@ -130,6 +138,7 @@ beforeEach(() => {
     resolutionMode: "reading",
     projectResolutionModeMissing: false,
   });
+  setRelease(true);
   invalidateChronicleToolCache();
   during.events.mockReset();
   during.phases.mockReset();
@@ -171,6 +180,43 @@ describe.each([
     expect(JSON.stringify(atB.content)).toContain("Person");
   });
 
+  it.each(["events", "phases"] as const)(
+    "%s の待機中に B→A を A→B に変えてから B の解除 Phase を追加しても、A では非公開",
+    async (wait) => {
+      const a = scene("A", "a1", "a1", 10);
+      const before = [scene("B", "a0", "a0", 1), a];
+      moveScene(before);
+      setRelease(false);
+      const initial = await read();
+      expect(initial.exposure).toEqual([]);
+      expect(JSON.stringify(initial)).not.toContain("Person");
+      invalidateChronicleToolCache();
+      during[wait].mockImplementationOnce(() => {
+        moveScene([a, scene("B", "a2", "a0", 1)]);
+        setRelease(true);
+      });
+      const result = await read();
+      const live = await tool(params);
+      expect(JSON.stringify(live)).not.toContain("Person");
+      expect(result).not.toHaveProperty("exposure");
+      expect(result).toStrictEqual(live);
+      expect(await read()).toStrictEqual({ ...live, exposure: [] });
+      // 旧索引に新しい Phase を適用した場合だけ人物が出ることも確認する。
+      moveScene(before);
+      expect(JSON.stringify((await read()).content)).toContain("Person");
+    },
+  );
+
+  it("場面を動かさずに解除 Phase だけを追加しても、結果は返して記録しない", async () => {
+    usePhaseStore.setState({ resolutionMode: "story" });
+    setRelease(false);
+    during.events.mockImplementationOnce(() => setRelease(true));
+    const result = await read();
+    expect(JSON.stringify(result.content)).toContain("Person");
+    expect(result).toStrictEqual(await tool(params));
+    expect((await read()).exposure).toHaveLength(1);
+  });
+
   it.each([
     ["場面移動", moveScene],
     [
@@ -180,12 +226,15 @@ describe.each([
     ],
     ["mode", () => usePhaseStore.setState({ resolutionMode: "story" })],
   ] as const)(
-    "%s の後の解除を開始時の結果に混ぜない",
+    "%s の後の日時と可視性で結果を返し、記録しない",
     async (_label, change) => {
-      const plain = await tool(params);
+      const initial = await tool(params);
       invalidateChronicleToolCache();
       during.events.mockImplementationOnce(change);
-      expect(await read()).toStrictEqual(plain);
+      const result = await read();
+      expect(result).not.toStrictEqual(initial);
+      expect(result).toStrictEqual(await tool(params));
+      expect(result).not.toHaveProperty("exposure");
       expect(during.events).toHaveBeenCalledTimes(2);
     },
   );
@@ -238,12 +287,13 @@ describe.each([
     }
   });
 
-  it("Phase の待機中の mode 変更でも、開始時の判定を保ち記録しない", async () => {
-    const plain = await tool(params);
+  it("Phase の待機中に mode が変われば、変更後の判定で返して記録しない", async () => {
     during.phases.mockImplementationOnce(() =>
       usePhaseStore.setState({ resolutionMode: "story" }),
     );
-    expect(await read()).toStrictEqual(plain);
+    const result = await read();
+    expect(JSON.stringify(result.content)).toContain("Person");
+    expect(result).toStrictEqual(await tool(params));
     expect(during.phases).toHaveBeenCalledTimes(2);
   });
 
@@ -255,17 +305,28 @@ describe.each([
   });
 });
 
-it("読み込み解除で証拠なしの port に戻っても、後の Phase の解除は混ぜない", async () => {
-  const plain = await getChronicleStateTool({});
-  invalidateChronicleToolCache();
-  during.events.mockImplementationOnce(() => {
-    useTreeStore.setState({ hydratedProjectId: null });
-    moveScene();
-  });
-  expect(
-    await getChronicleStateTool({}, undefined, undefined, record),
-  ).toStrictEqual(plain);
-});
+it.each([
+  ["場面移動", moveScene],
+  ["mode 変更", () => usePhaseStore.setState({ resolutionMode: "story" })],
+] as const)(
+  "読み込み解除で証拠なしの port に戻っても、%s 後の結果を返す",
+  async (_label, change) => {
+    const initial = await getChronicleStateTool({});
+    invalidateChronicleToolCache();
+    during.events.mockImplementationOnce(() => {
+      useTreeStore.setState({ hydratedProjectId: null });
+      change();
+    });
+    const result = await getChronicleStateTool(
+      {},
+      undefined,
+      undefined,
+      record,
+    );
+    expect(result.content).not.toEqual(initial.content);
+    expect(result).toStrictEqual(await getChronicleStateTool({}));
+  },
+);
 
 it("場面を動かす前後どちらの完全な状態にも、5 日の人物は出ない", async () => {
   expect((await getChronicleStateTool({})).content).toMatchObject({

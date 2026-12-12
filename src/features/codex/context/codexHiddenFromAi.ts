@@ -68,14 +68,9 @@ export function resolveCodexForAi(
   return resolveVisibility(input);
 }
 
-type ScenePhase = ReturnType<
-  typeof import("../phaseProjection").readScenePhase
->;
-
 async function resolveVisibility(
   input: CodexAiRequest,
   includeEvidence = false,
-  pinned?: ScenePhase,
 ): Promise<CodexAiResolution & Pick<ChronicleCodexVisibility, "evidence">> {
   const ids = [...new Set(input.entryIds)];
   const hidden = new Set<string>();
@@ -87,8 +82,7 @@ async function resolveVisibility(
   // DR-MP4-41 (b)：判定は DB の await をまたいで store（index・mode）を読む。その間に project が
   // 切り替わる（resetForProject で projectEpoch が進む）と、index は空・mode は前の値で、別の
   // project の判定になる。切替をまたいだら、渡された id を全部 hidden にして返す（fail-closed）。
-  const startEpoch =
-    pinned?.projectEpoch ?? usePhaseStore.getState().projectEpoch;
+  const startEpoch = usePhaseStore.getState().projectEpoch;
 
   const baseColumns = {
     id: codexEntries.id,
@@ -130,10 +124,8 @@ async function resolveVisibility(
   if (phaseState.projectEpoch !== startEpoch) {
     return { hidden: new Set(ids), texts: new Map() };
   }
-  // 年表の記録時は snapshot と同じ時点で解決する。世代の失効は上の live 値で判定する。
-  const phase = pinned ?? phaseState;
-  const { sceneTimeIndex } = phase;
-  const resolutionMode = readAiPhaseModeValue(phase);
+  const { sceneTimeIndex } = phaseState;
+  const resolutionMode = readAiPhaseModeValue(phaseState);
   const decision = decideCodexAiVisibility({
     entries,
     phases,
@@ -196,23 +188,15 @@ export async function listCodexIdsHiddenFromAi(input: {
   entryIds: readonly string[];
   projectId?: string | null;
   sceneId?: string | null;
-  phase?: ScenePhase;
 }): Promise<Set<string>> {
-  return (await resolveVisibility(input, false, input.phase)).hidden;
+  return (await resolveCodexForAi(input)).hidden;
 }
 
 /** Chronicle の出力に残った参照用に、同じ判定で読んだ版も返す。 */
 export async function listCodexIdsHiddenFromAiWithEvidence(
-  input: Pick<CodexAiRequest, "entryIds" | "sceneId"> & {
-    projectId: string;
-    phase?: ScenePhase;
-  },
+  input: Pick<CodexAiRequest, "entryIds" | "sceneId"> & { projectId: string },
 ): Promise<ChronicleCodexVisibility> {
-  const { hidden, evidence } = await resolveVisibility(
-    input,
-    true,
-    input.phase,
-  );
+  const { hidden, evidence } = await resolveVisibility(input, true);
   return { hidden, evidence };
 }
 
