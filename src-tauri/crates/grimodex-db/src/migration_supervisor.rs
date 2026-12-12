@@ -478,7 +478,14 @@ fn shadow_migrate(
     }
 
     let migrate_result = (|| -> Result<InstalledImageToken, MigrationSupervisorError> {
-        let db = Database::new(&staged)?;
+        // Even an empty replacement DB can carry the expected user_version.
+        let meta = fs::symlink_metadata(&staged)?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() != snapshot.staged_len {
+            return Err(MigrationSupervisorError::Message(
+                "MIGRATION_SOURCE_INTEGRITY_FAILED: invalid staged image".into(),
+            ));
+        }
+        let db = Database::open_existing(&staged)?;
         #[cfg(feature = "test-failpoints")]
         install_scene_ref_repair_failpoint(&db, failpoint)?;
         db.migrate_for_restore_preflight()?;
@@ -529,6 +536,19 @@ fn shadow_migrate(
             };
         }
     };
+    #[cfg(test)]
+    agent_runs_snapshot_tests::before_replace(&staged);
+    match sha256_file(&staged) {
+        Ok(digest) if digest == installed.digest => {}
+        Ok(_) => {
+            return safe_mode_after_snapshot(
+                workspace,
+                &snapshot,
+                "MIGRATION_STAGED_CONFLICT: sealed image changed".into(),
+            );
+        }
+        Err(error) => return safe_mode_after_snapshot(workspace, &snapshot, error.to_string()),
+    }
     // Windows cannot delete or rename over a file this process has open, so the
     // lock ends here there. Elsewhere it lasts until the new image is in place.
     let held = if cfg!(windows) {
@@ -542,8 +562,6 @@ fn shadow_migrate(
         return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
     }
 
-    #[cfg(test)]
-    agent_runs_snapshot_tests::before_replace(&staged);
     if let Err(error) = atomic_replace(&staged, db_path) {
         drop(exclusive);
         return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
@@ -965,6 +983,7 @@ fn rollback_after_live_replaced(
 }
 
 struct SnapshotArtifacts {
+    staged_len: u64,
     db_path: PathBuf,
     manifest_path: PathBuf,
     sha256: String,
@@ -1002,7 +1021,8 @@ fn create_migration_snapshot(
     // Scrubbing mutates the capture, so stage the future live DB first.
     snapshot.write_unscrubbed(staged)?;
     hit_failpoint(failpoint, Failpoint::AfterStagedCopy)?;
-    if let Some(error) = Database::new(staged)?.quick_check()? {
+    let staged_len = fs::metadata(staged)?.len();
+    if let Some(error) = Database::open_existing(staged)?.quick_check()? {
         return Err(MigrationSupervisorError::Message(format!(
             "MIGRATION_SOURCE_INTEGRITY_FAILED: staged quick_check failed: {error}"
         )));
@@ -1037,6 +1057,7 @@ fn create_migration_snapshot(
     write_json_atomic(&manifest_path, &manifest)?;
 
     Ok(SnapshotArtifacts {
+        staged_len,
         db_path: snap_path,
         manifest_path,
         sha256,

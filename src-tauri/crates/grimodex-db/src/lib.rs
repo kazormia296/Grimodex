@@ -336,7 +336,14 @@ impl Database {
     }
 
     pub fn new(path: &Path) -> anyhow::Result<Self> {
-        Self::new_with_busy_timeout(path, Duration::from_millis(5_000))
+        Self::new_with_busy_timeout(Connection::open(path)?, Duration::from_secs(5))
+    }
+
+    fn open_existing(path: &Path) -> anyhow::Result<Self> {
+        use rusqlite::OpenFlags;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        Self::new_with_busy_timeout(conn, Duration::from_secs(5))
     }
 
     /// Open the detached workspace-maintenance connection without ever
@@ -344,11 +351,10 @@ impl Database {
     /// SQLITE_BUSY means "try again on a later workspace open", not that the
     /// editor should inherit the normal five-second busy timeout.
     pub(crate) fn new_for_workspace_maintenance(path: &Path) -> anyhow::Result<Self> {
-        Self::new_with_busy_timeout(path, Duration::ZERO)
+        Self::new_with_busy_timeout(Connection::open(path)?, Duration::ZERO)
     }
 
-    fn new_with_busy_timeout(path: &Path, busy_timeout: Duration) -> anyhow::Result<Self> {
-        let conn = Connection::open(path)?;
+    fn new_with_busy_timeout(conn: Connection, busy_timeout: Duration) -> anyhow::Result<Self> {
         // Set this before journal-mode negotiation. A detached maintenance
         // connection must fail fast even when opening while another writer is
         // active; setting it in the later PRAGMA batch would be too late.
