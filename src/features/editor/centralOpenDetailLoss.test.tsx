@@ -2197,41 +2197,44 @@ describe(
       },
     );
 
+    /**
+     * 問224：保存中に開き直した欄は、外れた欄の保存の決着まで出ない。失敗を決めて
+     * から開き、戻った下書きが表示と保存先で食い違わないことを見る。
+     */
+    async function reopenWhileFailing(
+      field: RestoreField,
+      during?: (id: string) => void,
+    ) {
+      const d = seed();
+      const first = await openField(d.a, field);
+      const arrival = gate();
+      h.holdArrival = arrival.promise;
+      setFailing([field], true);
+      await edit(first, field);
+      first.unmount();
+      const second = render(<CodexHost id={d.a} tab={tabOf(field)} />);
+      await sleep(30);
+      expect(second.getByTestId("codex-detail-saving")).toBeTruthy();
+      expect(second.queryByTestId("codex-detail-content")).toBeNull();
+      during?.(d.a);
+      const toasts = h.toasts.length;
+      await act(async () => arrival.open());
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+        timeout: 8_000,
+      });
+      setFailing([field], false);
+      await sleep(80);
+      // 戻った下書きは、失敗が続く間の保存では書けず、次の保存で書く。
+      expect(shown(second, field)).toBe(draftText(field));
+      await act(async () => flushAllAutoSaves());
+      expect(shown(second, field)).toBe(draftText(field));
+      expect(stored(d.a, field)).toBe(draftText(field));
+    }
+
     it.each(fieldTable)(
-      "%s：開き直した欄で打った後に失敗が決まった下書きは、打った文に重ねない",
+      "%s：保存中に開き直した欄は失敗が決まるまで出さず、戻った下書きを打った文に重ねない",
       async (_name, field) => {
-        const d = seed();
-        const first = await openField(d.a, field);
-        const arrival = gate();
-        h.holdArrival = arrival.promise;
-        setFailing([field], true);
-        await edit(first, field);
-        first.unmount();
-
-        const second = await openField(d.a, field);
-        if (field === "summary") changeSummary(second, "[N]");
-        else {
-          await type(
-            field === "content" ? bodyEditor(second) : noteEditor(second)!,
-            "[N]",
-          );
-        }
-        const typed = shown(second, field);
-        const toasts = h.toasts.length;
-        await act(async () => {
-          arrival.open();
-        });
-        await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
-          timeout: 8_000,
-        });
-        setFailing([field], false);
-
-        await waitFor(() => expect(stored(d.a, field)).toBe(typed), {
-          timeout: 8_000,
-        });
-        expect(shown(second, field)).toBe(typed);
-        expect(typed).toContain("[N]");
-        expect(typed).not.toContain("[D]");
+        await reopenWhileFailing(field);
       },
     );
 
@@ -2263,44 +2266,15 @@ describe(
     );
 
     it.each(fieldTable)(
-      "%s：再読み込みを読んでいる間に失敗が決まった下書きは移さず、次の開き直しで戻す",
+      "%s：開き直しを待つ間に再読み込みが来ても、失敗した下書きは表示と保存先で食い違わない",
       async (_name, field) => {
-        const d = seed();
-        const first = await openField(d.a, field);
-        const arrival = gate();
-        h.holdArrival = arrival.promise;
-        setFailing([field], true);
-        await edit(first, field);
-        first.unmount();
-        const second = await openField(d.a, field);
-        const read = gate();
-        reads.hold = read.promise;
-        act(() =>
-          useExternalWriteStore
-            .getState()
-            .bumpReloadNonce({ kind: "codex", id: d.a, phaseId: null }),
+        await reopenWhileFailing(field, (id) =>
+          act(() =>
+            useExternalWriteStore
+              .getState()
+              .bumpReloadNonce({ kind: "codex", id, phaseId: null }),
+          ),
         );
-
-        const toasts = h.toasts.length;
-        await act(async () => arrival.open());
-        await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
-          timeout: 8_000,
-        });
-        setFailing([field], false);
-        await sleep(80);
-        reads.hold = null;
-        await act(async () => read.open());
-        await sleep(80);
-
-        // 表示と保存先は食い違わない。
-        expect(stored(d.a, field)).toBe(beforeText(field));
-        expect(shown(second, field)).toBe(beforeText(field));
-        second.unmount();
-
-        await openField(d.a, field);
-        await waitFor(() => expect(stored(d.a, field)).toBe(draftText(field)), {
-          timeout: 8_000,
-        });
       },
     );
 
@@ -2323,38 +2297,11 @@ describe(
       expect(stored(d.a, "notes")).toBe("outside.[N]");
     });
 
-    it("本文：中央を閉じて読み直す間に失敗が決まった下書きは移さず、次の開き直しで戻す", async () => {
-      const d = seed();
-      const first = await openField(d.a, "content");
-      const arrival = gate();
-      h.holdArrival = arrival.promise;
-      h.failBody = true;
-      await edit(first, "content");
-      first.unmount();
-      const second = await openField(d.a, "content");
-      const read = gate();
-      reads.hold = read.promise;
-      const claim = claimCenterBody("codex", d.a);
-      act(() => claim.takeOver());
-      act(() => claim.release());
-
-      const toasts = h.toasts.length;
-      await act(async () => arrival.open());
-      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
-        timeout: 8_000,
-      });
-      h.failBody = false;
-      await sleep(80);
-      expect(shown(second, "content")).toBe("start.");
-      reads.hold = null;
-      await act(async () => read.open());
-      await sleep(80);
-      expect(stored(d.a, "content")).toBe("start.");
-      second.unmount();
-
-      await openField(d.a, "content");
-      await waitFor(() => expect(stored(d.a, "content")).toBe("start.[D]"), {
-        timeout: 8_000,
+    it("本文：開き直しを待つ間に中央を開いて閉じても、失敗した下書きは表示と保存先で食い違わない", async () => {
+      await reopenWhileFailing("content", (id) => {
+        const claim = claimCenterBody("codex", id);
+        act(() => claim.takeOver());
+        act(() => claim.release());
       });
     });
 
