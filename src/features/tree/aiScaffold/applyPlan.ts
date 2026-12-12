@@ -23,6 +23,7 @@ import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useTreeStore } from "../treeStore";
 import {
   collectDescendants,
+  collectOutlineDescendants,
   validateAiTreePlan,
   type ValidationError,
 } from "./validate";
@@ -162,12 +163,19 @@ async function applyAndRecord(
   }
 }
 
-function validateCurrentTree(plan: AiTreePlan, ctx: ApplyContext) {
+function validateCurrentTree(
+  plan: AiTreePlan,
+  ctx: ApplyContext,
+  initialCommand: InitialCommand,
+) {
   const nodes = useTreeStore.getState().nodes;
-  // 生成・送信待ち中に配下を出入りした対象は除く。要求の署名には元の scope を使う。
+  // 生成時と現在の両方で編集できる対象に限る。要求の署名には元の scope を使う。
   let scope = ctx.scope;
   if (scope.editableIds.size) {
-    const current = collectDescendants(nodes, scope.rootRef);
+    const current =
+      initialCommand === "ai_tree_dialog_apply"
+        ? collectOutlineDescendants(nodes, scope.rootRef)
+        : collectDescendants(nodes, scope.rootRef);
     scope = {
       ...scope,
       editableIds: new Set(
@@ -185,7 +193,7 @@ async function applyAiTreePlanWithAuthority(
   ctx: ApplyContext,
   initialCommand: InitialCommand,
 ): Promise<ApplyResult> {
-  const { nodes, v } = validateCurrentTree(plan, ctx);
+  const { nodes, v } = validateCurrentTree(plan, ctx, initialCommand);
 
   // A deterministic placeholder pass proves that every placement is resolvable
   // before reserving a durable request identity. No Native call can have run at
@@ -432,7 +440,7 @@ async function applyAiTreePlanWithAuthority(
       });
       if (!redo) {
         try {
-          validateCurrentTree(plan, ctx);
+          validateCurrentTree(plan, ctx, initialCommand);
         } catch (error) {
           pendingInitialTreePlanAttempts.release(initialRequest);
           throw error;

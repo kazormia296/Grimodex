@@ -342,6 +342,59 @@ describe("applyAiTreePlan — orchestration", () => {
     ];
   }
 
+  const note = {
+    ...mkNode({ id: "x1", nodeType: "note", parentId: null, sortOrder: "a0" }),
+    contextMode: "always",
+  };
+
+  it("先行 undo の待ち中に hidden になったメモの改名は要求予約前に拒否する", async () => {
+    h.nodes = [note];
+    const history = useGlobalHistoryStore.getState();
+    history.push({
+      kind: "scenes",
+      label: "先行編集",
+      undo: vi.fn(),
+      redo: vi.fn(),
+    });
+    const replay = history.undo();
+    expect(useGlobalHistoryStore.getState().isReplaying).toBe(true);
+    const uuid = vi.spyOn(crypto, "randomUUID");
+    try {
+      const pending = applyAiTreeDialogPlan(rename, ctx());
+      h.nodes = [{ ...note, contextMode: "hidden" }];
+      await replay;
+      await expect(pending).rejects.toMatchObject({
+        errors: [{ code: "out_of_scope", opIndex: 0 }],
+      });
+      expect(uuid).not.toHaveBeenCalled();
+    } finally {
+      uuid.mockRestore();
+    }
+    expect(invoke).not.toHaveBeenCalled();
+    expect(h.pushed).toBeUndefined();
+    expect(useGlobalHistoryStore.getState().future).toHaveLength(1);
+  });
+
+  it("Timelapse 待ち中に hidden になったメモの移動を含む計画は送信も登録もしない", async () => {
+    setGroupNodes();
+    h.nodes[0] = note;
+    const genesis = beginTimelapseGenesisBarrier("proj-1");
+    const uuid = vi.spyOn(crypto, "randomUUID");
+    const pending = applyAiTreeDialogPlan(groupPlan, ctx());
+    await Promise.resolve();
+    const reserved = uuid.mock.results[0]?.value;
+    uuid.mockRestore();
+    h.nodes = [{ ...note, contextMode: "hidden" }, h.nodes[1]];
+    genesis.complete();
+    await expect(pending).rejects.toMatchObject({
+      name: "AiTreePlanError",
+      errors: [{ code: "out_of_scope", opIndex: 1 }],
+    });
+    expect(reserved).toEqual(expect.any(String));
+    expect(invoke).not.toHaveBeenCalled();
+    expect(h.pushed).toBeUndefined();
+  });
+
   it("Timelapse 待ち中に配下を出た改名は送信せず要求を解放する", async () => {
     setRenameTree("f");
     const genesis = beginTimelapseGenesisBarrier("proj-1");

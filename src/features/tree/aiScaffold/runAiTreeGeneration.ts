@@ -15,11 +15,10 @@ import { useTreeStore } from "../treeStore";
 import {
   generateAiTreePlan,
   buildOutlineContext,
-  isOutlineNode,
   stripSynopsisIfDisabled,
 } from "./generate";
 import { applyAiTreeDialogPlan } from "./applyPlan";
-import { collectDescendants } from "./validate";
+import { collectOutlineDescendants } from "./validate";
 import type { AiTreeScope, ApplyResult } from "./types";
 
 export interface RunAiTreeInput {
@@ -78,14 +77,13 @@ export async function runAiTreeGeneration(
   // gate を素通りさせない)。toggle を唯一の権威にする。
   const safePlan = stripSynopsisIfDisabled(plan, input.withSynopsis);
 
-  // 再編の編集対象だけをアウトラインと同じ条件で絞る。親の検証・配置には全ノードを使う。
   const scope: AiTreeScope = {
     allowedOps:
       input.mode === "scaffold" ? ["create"] : ["create", "move", "rename"],
     rootRef: input.rootRef,
     editableIds:
       input.mode === "reorganize"
-        ? collectDescendants(nodes.filter(isOutlineNode), input.rootRef)
+        ? collectOutlineDescendants(nodes, input.rootRef)
         : new Set(),
   };
 

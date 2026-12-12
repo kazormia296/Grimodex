@@ -173,6 +173,85 @@ it.each<[string, AiTreePlan["ops"], string, string]>([
   expect(h.past).toHaveLength(0);
 });
 
+function treeWithNote(contextMode: string) {
+  return tree("F").map((node) =>
+    node.id === "x" ? { ...node, nodeType: "note", contextMode } : node,
+  );
+}
+
+it.each<[string, AiTreePlan["ops"], string | null]>([
+  ["rename", [rename], "F"],
+  ["move", [{ ...move, newParentRef: "G" }], null],
+  ["有効な対象を含む計画全体", [{ ...rename, nodeId: "y" }, move], "F"],
+])(
+  "生成待ち中にメモが hidden になったら %s を拒否する",
+  async (_, ops, rootRef) => {
+    h.nodes = treeWithNote("mentioned");
+    vi.mocked(generateAiTreePlan).mockImplementationOnce(
+      async ({ outline }) => {
+        expect(outline.map((node) => node.id)).toContain("x");
+        h.nodes = treeWithNote("hidden");
+        return { kind: "reorganize", ops };
+      },
+    );
+    await expect(
+      runAiTreeGeneration({ ...reorganize, rootRef }),
+    ).rejects.toMatchObject({
+      errors: [{ code: "out_of_scope", opIndex: ops.length - 1 }],
+    });
+    expect(h.invoke).not.toHaveBeenCalled();
+    expect(h.past).toHaveLength(0);
+  },
+);
+
+it("生成時に hidden だったメモを表示に戻しても編集対象に加えない", async () => {
+  h.nodes = treeWithNote("hidden");
+  vi.mocked(generateAiTreePlan).mockImplementationOnce(async () => {
+    h.nodes = treeWithNote("mentioned");
+    return { kind: "reorganize", ops: [rename] };
+  });
+  await expect(runAiTreeGeneration(reorganize)).rejects.toMatchObject({
+    errors: [{ code: "out_of_scope" }],
+  });
+  expect(h.invoke).not.toHaveBeenCalled();
+  expect(h.past).toHaveLength(0);
+});
+
+it("suppress のメモは編集でき、hidden の兄弟は配置の基準に残る", async () => {
+  h.nodes = [
+    ...treeWithNote("suppress"),
+    {
+      id: "z",
+      nodeType: "note",
+      projectId: "p",
+      parentId: "F",
+      sortOrder: "a2",
+      contextMode: "hidden",
+    },
+  ];
+  vi.mocked(generateAiTreePlan).mockResolvedValueOnce({
+    kind: "reorganize",
+    ops: [rename, { ...move, pos: { afterRef: "z" } }],
+  });
+  await expect(runAiTreeGeneration(reorganize)).resolves.toMatchObject({
+    renamedIds: ["x"],
+    movedIds: ["x"],
+  });
+  const [update] = h.invoke.mock.calls[0][1].payload.updates;
+  expect(update.placement.sortOrder).toBe("a3");
+});
+
+it("agent の編集範囲にダイアログの hidden 除外を適用しない", async () => {
+  h.nodes = treeWithNote("hidden");
+  await expect(
+    agentApplyTreePlan({ kind: "reorganize", ops: [rename] }),
+  ).resolves.toMatchObject({ renamedIds: ["x"] });
+  expect(h.invoke).toHaveBeenCalledExactlyOnceWith(
+    "ai_tree_plan_apply",
+    expect.anything(),
+  );
+});
+
 it("配下に残った対象は改名・移動できる", async () => {
   h.nodes = tree("F");
   vi.mocked(generateAiTreePlan).mockResolvedValueOnce({
