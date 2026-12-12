@@ -639,6 +639,7 @@ for (const history of [false, true]) {
     ["受領", receipt, "approved", true],
     ["旧式の確定", receipt, "none", true],
     ["出所不明の日訳", adoptedJa, "approved", false],
+    ["採用済みの日訳", adoptedJa, "approved", true],
     ["確定 action のない日訳", adoptedJa, "none", false],
     [
       "別 ID",
@@ -691,9 +692,16 @@ for (const history of [false, true]) {
       };
       input.checkpoint.phase = history ? "awaiting_response" : "batch";
       input.checkpoint.conversation[0].results = [{ exposure: [], ...value }];
+      // 採用の証拠（ACK の digest に結んだ call）は「出所不明」以外に渡し、各拒否は
+      // 証拠の有無ではなく、その行が壊した条件だけで落ちることを確かめる。
+      const adoptedCreateIds =
+        _label === "出所不明の日訳" ? undefined : new Set(["call"]);
       input.fixedTexts.fixed_executed = locales.en.alreadyExecuted;
       interactionState.mockReturnValue(interaction);
-      const result = await assembleBatchResume(deps, input);
+      const result = await assembleBatchResume(deps, {
+        ...input,
+        adoptedCreateIds,
+      });
       if (!accept) return expect(result.kind).toBe("stop");
       if (result.kind !== "ok") throw new Error(result.reason);
       expect(result.batch.turns[0].results).toStrictEqual([
@@ -839,18 +847,13 @@ it.each([false, true])(
       text: "前の応答",
       thinkingBlocks: [],
       toolUseIds: ["earlier-call"],
-      results: [
-        saved("earlier-call", {
-          basis: [codexBasis],
-          exposure: [exposedEntry],
-        }),
-      ],
+      results: [saved("earlier-call", { basis: [], exposure: [exposedEntry] })],
     });
     const last = input.checkpoint.conversation[1];
     last.toolUseIds = ["call", "both", "kept", "rejected", "pending"];
     last.results.push(
       saved("both", { basis: [codexBasis], exposure: [exposedEntry] }),
-      saved("kept", { basis: [{ ...codexBasis, version: "2" }], exposure: [] }),
+      saved("kept", { basis: [], exposure: [] }),
     );
     input.ledger.push(
       ledgerRow("pending", "get_scene"),
@@ -886,9 +889,7 @@ it.each([false, true])(
         })),
       },
       basis: [
-        { sourceKind: "codex_entry", sourceId: "entry" },
         { sourceKind: "tree_node", sourceId: "scene" },
-        { sourceKind: "codex_entry", sourceId: "entry" },
         { sourceKind: "codex_entry", sourceId: "entry" },
       ],
     });
