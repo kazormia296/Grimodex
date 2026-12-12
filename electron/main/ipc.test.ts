@@ -505,6 +505,35 @@ describe("legacy の台帳更新", () => {
         }
       );
     };
+    const issueWithoutLedger = async (options?: { issuer: "mastra" }) => {
+      const reply = {
+        blocks: [
+          { type: "tool_use", id: key.toolCallId, name: toolName, input },
+        ],
+      };
+      const issued = (await issueAgentAuthorityCapabilitiesForSender(
+        sender.id,
+        sendArgs,
+        reply,
+        backend,
+        undefined,
+        undefined,
+        options,
+      )) as {
+        agentAuthorityCapabilities: Record<
+          string,
+          AgentAuthorityCapabilityGrant
+        >;
+      };
+      return {
+        ...issued.agentAuthorityCapabilities[key.toolCallId],
+        requestId: agentAuthorityRequestId({
+          toolName,
+          projectId: "p1",
+          ...key,
+        }),
+      };
+    };
     const command = AGENT_TOOL_COMMANDS[toolName]?.command ?? "db_execute";
     const run = (
       grant: Awaited<ReturnType<typeof send>>,
@@ -531,10 +560,9 @@ describe("legacy の台帳更新", () => {
       assertPlaintextPublication,
       sender,
       isCurrent,
-      backend,
       register,
-      sendArgs,
       send,
+      issueWithoutLedger,
       run,
     };
   }
@@ -754,40 +782,93 @@ describe("legacy の台帳更新", () => {
     expect(f.native).toHaveBeenCalledOnce();
   });
 
-  it("Mastra から画面に委譲された保護対象の grant は承認の旗が開いても通る", async () => {
+  const delegatedTools = new Set(["apply_ai_tree_plan", "propose_scene_body"]);
+  const delegatedCases = toolCases.filter(([tool]) => delegatedTools.has(tool));
+  const unavailable = { ok: false, error: "AGENT_LEDGER_RUN_UNAVAILABLE" };
+
+  it.each(delegatedCases)(
+    "Mastra が画面に委譲した %s は承認・記録が有効でも台帳を更新せず一度だけ通る",
+    async (tool, method, input, wire) => {
+      const f = fixture(tool, input, method);
+      f.register(true);
+      const grant = await f.issueWithoutLedger({ issuer: "mastra" });
+      expect(await f.run(grant, wire)).toMatchObject({ ok: true });
+      expect(await f.run(grant, wire)).toMatchObject(unavailable);
+      expect(f.native).toHaveBeenCalledOnce();
+      expect(f.recorder.updateToolCall).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(delegatedCases)(
+    "Mastra が画面に委譲した %s は記録の有無によらず Native の前に受付を検査する",
+    async (tool, method, input, wire) => {
+      for (const enabled of [false, true]) {
+        const f = fixture(tool, input, method, enabled);
+        f.register(true);
+        const issue = () => f.issueWithoutLedger({ issuer: "mastra" });
+        expect(await f.run(await issue(), wire)).toMatchObject({ ok: true });
+        expect(f.assertInvoke).toHaveBeenCalledOnce();
+        expect(f.assertInvoke).toHaveBeenCalledBefore(f.native);
+        f.assertInvoke.mockImplementationOnce(() => {
+          throw new Error("受付を拒否");
+        });
+        expect(await f.run(await issue(), wire)).toMatchObject({
+          ok: false,
+          error: "受付を拒否",
+        });
+        expect(f.native).toHaveBeenCalledOnce();
+        expect(f.recorder.updateToolCall).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("画面が issuer を名乗っても台帳に束ねられていない木の適用は拒む", async () => {
     const treeCase = toolCases.find(([name]) => name === "apply_ai_tree_plan");
     if (!treeCase) throw new Error("Missing tree tool fixture");
     const [tool, method, input, wire] = treeCase;
-    const f = fixture(tool, input, method, false);
-    f.register(true);
-    const reply = {
-      blocks: [{ type: "tool_use", id: key.toolCallId, name: tool, input }],
-    };
-    const issued = (await issueAgentAuthorityCapabilitiesForSender(
-      f.sender.id,
-      f.sendArgs,
-      reply,
-      f.backend,
-      undefined,
-      undefined,
-      { issuer: "mastra" },
-    )) as {
-      agentAuthorityCapabilities: Record<
-        string,
-        Awaited<ReturnType<typeof issueAgentCapability>>
-      >;
-    };
-    const grant = {
-      ...issued.agentAuthorityCapabilities[key.toolCallId],
-      requestId: agentAuthorityRequestId({
-        toolName: tool,
-        projectId: "p1",
-        ...key,
-      }),
-    };
-    expect(await f.run(grant, wire)).toMatchObject({ ok: true });
-    expect(f.native).toHaveBeenCalledOnce();
+    const f = fixture(tool, input, method);
+    const grant = await f.issueWithoutLedger();
+    expect(await f.run(grant, { ...wire, issuer: "mastra" })).toMatchObject(
+      unavailable,
+    );
+    expect(f.native).not.toHaveBeenCalled();
   });
+
+  it.each(toolCases.filter(([tool]) => !delegatedTools.has(tool)))(
+    "Mastra 発行でも画面に委譲しない %s は台帳の入口で拒む",
+    async (tool, method, input, wire) => {
+      const f = fixture(tool, input, method);
+      const grant = await f.issueWithoutLedger({ issuer: "mastra" });
+      expect(await f.run(grant, wire)).toMatchObject(unavailable);
+      expect(f.native).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(delegatedCases)(
+    "%s の command でも Mastra 発行の record が別の道具なら拒む",
+    (tool) => {
+      const f = fixture();
+      const settle = agentLedgerSettle.createAgentLedgerSettle(
+        f.recorder,
+        AGENT_TOOL_COMMANDS,
+        f.workspaceBinding,
+      );
+      const ledger = settle.beginInvoke(
+        AGENT_TOOL_COMMANDS[tool].command,
+        f.isCurrent,
+      );
+      if (!ledger) throw new Error(`Missing ledger: ${tool}`);
+      ledger.bindCapability({
+        ...key,
+        senderId: f.sender.id,
+        projectId: "p1",
+        mainOwnedProvenanceId: "provenance",
+        issuer: "mastra",
+        toolName: defaultTool,
+      });
+      expect(() => ledger.assertAdmitted({})).toThrow(unavailable.error);
+    },
+  );
 
   it("旗が閉じていると発行・書換えを通しても台帳に触らない", async () => {
     const createSettle = vi.spyOn(agentLedgerSettle, "createAgentLedgerSettle");
