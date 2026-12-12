@@ -285,7 +285,55 @@ impl SnapshotCopy {
             }
             Ok(counts)
         }
-        Ok(counts(&self.0)? == staged.with_conn(counts)?)
+        Ok(counts(&self.0)? == staged.with_conn(counts)?
+            && Self::agent_run_digest(&self.0)? == staged.with_conn(Self::agent_run_digest)?)
+    }
+
+    fn agent_run_digest(conn: &Connection) -> anyhow::Result<[u8; 32]> {
+        use grimodex_core::write_clock::quote_identifier;
+        use rusqlite::types::ValueRef::*;
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let mut field = |tag: u8, bytes: &[u8]| {
+            hash.update([tag]);
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        };
+        let mut tables = conn.prepare(
+            r"SELECT name FROM main.sqlite_master WHERE type='table'
+              AND name LIKE 'agent\_run%' ESCAPE '\' ORDER BY name",
+        )?;
+        let columns = "SELECT name, pk>0 FROM pragma_table_info(?1, 'main') ORDER BY pk=0, pk, cid";
+        let mut info = conn.prepare(columns)?;
+        for name in tables.query_map([], |row| row.get::<_, String>(0))? {
+            let name = name?;
+            field(b'T', name.as_bytes());
+            let table = quote_identifier(&name);
+            let mut meta = info.query([name])?;
+            let (mut cols, mut keys) = (Vec::new(), 0);
+            while let Some(col) = meta.next()? {
+                let name: String = col.get(0)?;
+                field(b'C', name.as_bytes());
+                cols.push(quote_identifier(&name));
+                keys += usize::from(col.get::<_, bool>(1)?);
+            }
+            let order = if keys == 0 { "rowid".into() } else { cols[..keys].join(",") };
+            let sql = format!("SELECT {} FROM main.{table} ORDER BY {order}", cols.join(","));
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                for i in 0..cols.len() {
+                    match row.get_ref(i)? {
+                        Null => field(b'n', &[]),
+                        Integer(v) => field(b'i', &v.to_be_bytes()),
+                        Real(v) => field(b'r', &v.to_be_bytes()),
+                        Text(v) => field(b't', v),
+                        Blob(v) => field(b'b', v),
+                    }
+                }
+            }
+        }
+        Ok(hash.finalize().into())
     }
 
     /// The named file written here contains only live, scrubbed rows, even if

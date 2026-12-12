@@ -2224,6 +2224,36 @@ mod agent_runs_snapshot_tests {
         assert_eq!(fs::metadata(path).unwrap().len(), before);
     }
 
+    fn expect_capture_mismatch(change: fn(&Path)) {
+        AFTER_STAGED_COPY.set(Some(change));
+        let reason = expect_damaged_stage_refused();
+        assert!(
+            reason.contains("MIGRATION_SOURCE_INTEGRITY_FAILED: staged image differs from capture"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_capture_checkpoint_removed() {
+        expect_capture_mismatch(remove_checkpoint_without_resizing);
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_capture_interaction_changed() {
+        expect_capture_mismatch(|path| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE agent_run_interactions SET request=replace(request,'marker','MARKER')
+                     WHERE interaction_id='q' AND instr(request,'marker')>0",
+                    [],
+                )
+                .unwrap(),
+                1
+            );
+        });
+    }
+
     #[test]
     fn agent_runs_migration_guard_same_length_change_after_snapshot() {
         AFTER_SNAPSHOT.set(Some(remove_checkpoint_without_resizing));
