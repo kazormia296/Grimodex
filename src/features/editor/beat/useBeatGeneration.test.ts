@@ -75,9 +75,17 @@ vi.mock("./extractBeatMentions", () => ({
   extractBeatMentions: (...args: unknown[]) => extractBeatMentionsMock(...args),
 }));
 
-import { renderHook, act, waitFor } from "@testing-library/react";
+import { createElement } from "react";
+import { render, renderHook, act, waitFor } from "@testing-library/react";
+import { clearBeatContent, deleteBeatOnly } from "./beatOperations";
+import { RoleSuggestionBadges } from "./RoleSuggestionBadges";
+import { useAiSettingsStore } from "@/features/chat/store";
+import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
+import { getProject } from "@/features/project/api";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
+import { createCodexMentionNodeExtension } from "@/features/codex/CodexMentionExtension";
+import * as chatApi from "@/features/chat/chatApi";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { SceneBeatNode } from "@/features/editor/SceneBeatNode";
 import { GeneratedProseBlockNode } from "@/features/editor/GeneratedProseBlockNode";
@@ -883,6 +891,588 @@ describe("runRoleInference (C-7)", () => {
     expect(suggestions[0].suggestedRole).toBe("actor");
     expect(suggestions[0].codexId).toBe("c1");
     editor.destroy();
+  });
+
+  describe("役割推定の可視性", () => {
+    const visible = vi.mocked(visibleCodexForAi);
+    let editor: Editor;
+    beforeEach(async () => {
+      const { extractBeatMentions } = await vi.importActual<
+        typeof import("./extractBeatMentions")
+      >("./extractBeatMentions");
+      extractBeatMentionsMock.mockImplementation(extractBeatMentions);
+      editor = new Editor({
+        extensions: [
+          StarterKit,
+          AuthorshipMark,
+          SceneBeatNode,
+          GeneratedProseBlockNode,
+          createCodexMentionNodeExtension(),
+        ],
+        content: {
+          type: "doc",
+          content: [
+            {
+              type: "sceneBeat",
+              attrs: { id: "b1" },
+              content: [
+                {
+                  type: "mention",
+                  attrs: { id: "private-id", label: "旧名", role: "target" },
+                },
+                {
+                  type: "mention",
+                  attrs: { id: "public-id", label: "乙", role: "mentioned" },
+                },
+              ],
+            },
+          ],
+        },
+      });
+      useCodexStore.setState({
+        entries: [
+          { id: "private-id", name: "甲の新名" },
+          { id: "public-id", name: "乙の新名" },
+        ] as CodexEntry[],
+      });
+    });
+    afterEach(() => {
+      visible.mockReset();
+      vi.restoreAllMocks();
+      editor.destroy();
+    });
+
+    it("送信本文には作者の @ と許可人物だけを残し、除外 ID の応答は表示しない", async () => {
+      const originalBeat = editor.state.doc
+        .nodeAt(findBeatById(editor, "b1")!.beatPos)!
+        .toJSON();
+      visible.mockResolvedValue({
+        ids: ["public-id"],
+        summaries: new Map(),
+        suppressed: new Set(),
+      });
+      const { inferMentionRoles } = await vi.importActual<
+        typeof import("./inferMentionRoles")
+      >("./inferMentionRoles");
+      inferMentionRolesMock.mockImplementation(inferMentionRoles);
+      const send = vi
+        .spyOn(chatApi, "sendChatMessageWithThinking")
+        .mockResolvedValue({
+          text: JSON.stringify({
+            results: ["private-id", "public-id"].map((codexId) => ({
+              codexId,
+              role: "actor",
+              confidence: 1,
+            })),
+          }),
+          thinkingBlocks: [],
+          inputTokens: 0,
+          outputTokens: 0,
+        });
+      const { result } = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      await runGeneration(result, ["待つ。"]);
+      expect(send).toHaveBeenCalledOnce();
+      const prompt = send.mock.calls[0][0][0].content;
+      expect(prompt).toContain("@旧名@乙");
+      expect(prompt).toContain("public-id");
+      expect(prompt).toContain("乙の新名");
+      expect(prompt).not.toContain("private-id");
+      expect(prompt).not.toContain("甲の新名");
+      expect(visible).toHaveBeenLastCalledWith(["private-id", "public-id"], {
+        projectId: "p1",
+        sceneId: "scene-1",
+      });
+      expect(useRoleSuggestionsStore.getState().byBeatId.b1).toMatchObject([
+        { codexId: "public-id", name: "乙の新名", currentRole: "mentioned" },
+      ]);
+      expect(
+        editor.state.doc.nodeAt(findBeatById(editor, "b1")!.beatPos)!.toJSON(),
+      ).toEqual(originalBeat);
+    });
+
+    it("コピー先で通常生成しても同じ beatId のコピー元の提案は消さない", async () => {
+      const copy = new Editor({
+        extensions: editor.options.extensions,
+        content: editor.getJSON(),
+      });
+      const original = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      const copied = renderHook(() => useBeatGeneration(copy, "b1", "scene-2"));
+      const store = useRoleSuggestionsStore.getState();
+      const response = [{ codexId: "public-id", role: "actor", confidence: 1 }];
+      inferMentionRolesMock.mockResolvedValue(response);
+      try {
+        await runGeneration(original.result);
+        const [first] = store.getActive("b1");
+        expect(first.codexId).toBe("public-id");
+        // 出所を持たない旧形式の項目も混ぜ、コピー先の新しい推定で失効させる。
+        useRoleSuggestionsStore.setState({
+          byBeatId: { b1: [first, { ...first, sceneId: undefined }] },
+        });
+        visible.mockResolvedValue({
+          ids: [],
+          summaries: new Map(),
+          suppressed: new Set(),
+        });
+        await runGeneration(copied.result);
+        expect(inferMentionRolesMock).toHaveBeenCalledTimes(1);
+        expect(store.getActive("b1")).toEqual([first]);
+
+        // コピー先の応答が、コピー元の次の推定より遅れても上書きしない。
+        visible.mockResolvedValue({
+          ids: ["public-id"],
+          summaries: new Map(),
+          suppressed: new Set(),
+        });
+        let resume!: () => void;
+        inferMentionRolesMock.mockImplementationOnce(async () => {
+          await new Promise<void>((resolve) => {
+            resume = resolve;
+          });
+          return response;
+        });
+        await runGeneration(copied.result);
+        await runGeneration(original.result);
+        await act(async () => resume());
+        expect(store.getActive("b1").map((s) => s.sceneId)).toEqual([
+          "scene-1",
+          "scene-2",
+        ]);
+        visible.mockResolvedValue({
+          ids: [],
+          summaries: new Map(),
+          suppressed: new Set(),
+        });
+        await runGeneration(original.result);
+        expect(store.getActive("b1").map((s) => s.sceneId)).toEqual([
+          "scene-2",
+        ]);
+      } finally {
+        copy.destroy();
+      }
+    });
+
+    it.each(["全員除外", "有効な応答なし"])(
+      "通常生成で前回の提案を失効させる: %s",
+      async (mode) => {
+        inferMentionRolesMock.mockResolvedValue([
+          { codexId: "private-id", role: "actor", confidence: 1 },
+        ]);
+        const { result } = renderHook(() =>
+          useBeatGeneration(editor, "b1", "scene-1"),
+        );
+        const badges = render(
+          createElement(RoleSuggestionBadges, { editor, beatId: "b1" }),
+        );
+        await runGeneration(result);
+        const previous = badges.getByRole("button");
+        act(() => previous.click());
+        expect(badges.getAllByRole("button").length).toBeGreaterThan(1);
+        visible.mockResolvedValue({
+          ids: mode === "全員除外" ? [] : ["public-id"],
+          summaries: new Map(),
+          suppressed: new Set(),
+        });
+        await runGeneration(result);
+        expect(inferMentionRolesMock).toHaveBeenCalledTimes(
+          mode === "全員除外" ? 1 : 2,
+        );
+        expect(useRoleSuggestionsStore.getState().getActive("b1")).toEqual([]);
+        expect(badges.queryAllByRole("button")).toEqual([]);
+        badges.unmount();
+      },
+    );
+
+    describe.each([
+      "可視性の読取中",
+      "監査開始前",
+      "IPCキュー",
+      "応答待ち",
+    ] as const)("%s", (stage) => {
+      it.each([
+        "人物除外",
+        "Phase除外",
+        "場面切替",
+        "ビート削除",
+        "本文破棄",
+        "同値の再読込",
+        "時系列ラベルのみ",
+        "場面の読む順",
+        ...(stage === "IPCキュー"
+          ? [
+              "選択項目の再読で除外",
+              "候補一覧で除外",
+              "Baseの版変更",
+              "Phaseの版変更",
+              "場面の時系列",
+              "autoの軸切替",
+              "本文編集",
+            ]
+          : []),
+      ])("%s を bridge と提案の境界で照合する", async (change) => {
+        const { invoke } =
+          await vi.importActual<typeof import("@/lib/tauri")>("@/lib/tauri");
+        const { inferMentionRoles } = await vi.importActual<
+          typeof import("./inferMentionRoles")
+        >("./inferMentionRoles");
+        const { sendChatMessageWithThinking: send } = chatApi;
+        const { settings } = useAiSettingsStore.getState();
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "openrouter",
+            model: "gpt-5.6",
+          },
+        });
+        const previousPhaseState = usePhaseStore.getState();
+        const scene = {
+          ...useTreeStore.getState().nodes[0],
+          storyTimeOrder: "a0",
+        };
+        const anchor = {
+          ...scene,
+          id: "anchor",
+          sortOrder: "a1",
+          storyTimeOrder: "a1",
+        };
+        const temporal = [
+          "時系列ラベルのみ",
+          "場面の読む順",
+          "場面の時系列",
+          "autoの軸切替",
+        ].includes(change);
+        if (temporal) {
+          previousPhaseState.setResolutionMode(
+            change === "autoの軸切替"
+              ? "auto"
+              : change === "場面の時系列"
+                ? "story"
+                : "reading",
+          );
+          // auto は読む順と時系列が逆。別の場面を未配置にすると読む順に戻る。
+          if (change === "autoの軸切替") anchor.sortOrder = "Zz";
+          previousPhaseState.recomputeSceneOrder([scene, anchor]);
+        }
+        const phase = {
+          id: "ph",
+          version: 1,
+          anchorNodeId: temporal ? anchor.id : "scene-1",
+          contextModeOverride: temporal ? "hidden" : "mentioned",
+        } as CodexEntryPhase;
+        usePhaseStore.setState({ phasesByEntry: { "public-id": [phase] } });
+        const { selectedEntry, completionTargets, entries } =
+          useCodexStore.getState();
+        const target = entries.find((e) => e.id === "public-id")!;
+        let currentScene = "scene-1";
+        const { result } = renderHook(() =>
+          useBeatGeneration(
+            editor,
+            "b1",
+            "scene-1",
+            { kind: "tree", storage: "database", id: "scene-1" },
+            (key) => key?.id === currentScene,
+          ),
+        );
+        const mutate = vi.fn(() => {
+          switch (change) {
+            case "時系列ラベルのみ":
+              previousPhaseState.recomputeSceneOrder([
+                { ...scene, storyTimeLabel: "朝" },
+                anchor,
+              ]);
+              break;
+            case "場面の読む順":
+              previousPhaseState.recomputeSceneOrder([
+                scene,
+                { ...anchor, sortOrder: "Zz" },
+              ]);
+              break;
+            case "場面の時系列":
+              previousPhaseState.recomputeSceneOrder([
+                scene,
+                { ...anchor, storyTimeOrder: "Zz" },
+              ]);
+              break;
+            case "autoの軸切替":
+              // 並びの対象外の孤児でも live/scheduled の網羅率は変わる。
+              previousPhaseState.recomputeSceneOrder([
+                scene,
+                anchor,
+                {
+                  ...scene,
+                  id: "orphan",
+                  parentId: "none",
+                  storyTimeOrder: null,
+                },
+              ]);
+              break;
+            case "場面切替":
+              currentScene = "scene-2";
+              break;
+            case "ビート削除":
+              expect(deleteBeatOnly(editor, "b1")).toBe(true);
+              break;
+            case "本文破棄":
+              expect(clearBeatContent(editor, "b1")).toBe(true);
+              break;
+            case "人物除外":
+            case "同値の再読込":
+              useCodexStore.setState(({ entries }) => ({
+                entries: entries.map((e) =>
+                  e.id === "public-id" && change === "人物除外"
+                    ? { ...e, contextMode: "hidden" }
+                    : { ...e },
+                ),
+              }));
+              if (change === "人物除外") break;
+              // 同じ版・指定の新しい Phase オブジェクトでも推定を止めない。
+              usePhaseStore.setState({
+                phasesByEntry: { "public-id": [{ ...phase }] },
+              });
+              break;
+            case "選択項目の再読で除外":
+              useCodexStore.setState({
+                selectedEntry: { ...target, contextMode: "hidden" },
+              });
+              break;
+            case "候補一覧で除外":
+              useCodexStore.setState({
+                completionTargets: [{ ...target, contextMode: "hidden" }],
+              });
+              break;
+            case "Baseの版変更":
+              useCodexStore.setState({ entries: [{ ...target, version: 2 }] });
+              break;
+            case "Phaseの版変更":
+              usePhaseStore.setState({
+                phasesByEntry: { "public-id": [{ ...phase, version: 2 }] },
+              });
+              break;
+            case "本文編集": {
+              const { blockPos } = findGeneratedBlockForBeat(editor, "b1")!;
+              editor.view.dispatch(
+                editor.state.tr.insertText("別", blockPos + 2),
+              );
+              break;
+            }
+            case "Phase除外":
+              usePhaseStore.setState({
+                phasesByEntry: {
+                  "public-id": [{ ...phase, contextModeOverride: "hidden" }],
+                },
+              });
+              break;
+          }
+        });
+        auditMocks.begin.mockClear();
+        auditMocks.cancel.mockClear();
+        let releaseQueue!: () => void;
+        const queued = new Promise<void>((resolve) => {
+          releaseQueue = resolve;
+        });
+        const bridge = vi.fn(async (cmd: string) => {
+          if (cmd === "busy_mutation") await queued;
+          if (cmd === "send_chat_message" && stage === "応答待ち") mutate();
+          return {
+            ok: true,
+            value: {
+              blocks: [
+                {
+                  type: "text",
+                  content:
+                    '{"results":[{"codexId":"public-id","role":"actor","confidence":1}]}',
+                },
+              ],
+              stopReason: "end_turn",
+              inputTokens: 1,
+              outputTokens: 1,
+            },
+          };
+        });
+        vi.stubGlobal("grimodex", { shell: "electron", invoke: bridge });
+        const busy =
+          stage === "IPCキュー"
+            ? Array.from({ length: 4 }, () => invoke("busy_mutation"))
+            : [];
+        inferMentionRolesMock.mockImplementation(inferMentionRoles);
+        vi.spyOn(chatApi, "sendChatMessageWithThinking").mockImplementation(
+          (...args) => {
+            if (stage === "監査開始前") mutate();
+            return send(...args);
+          },
+        );
+        auditMocks.complete.mockImplementationOnce(async () => {
+          invokeMock.mockImplementation((cmd, args, guard) =>
+            cmd === "send_chat_message" ? invoke(cmd, args, guard) : undefined,
+          );
+          visible.mockImplementationOnce(async () => {
+            if (stage === "可視性の読取中") mutate();
+            return {
+              ids: ["public-id"],
+              summaries: new Map(),
+              suppressed: new Set(),
+            };
+          });
+        });
+        try {
+          await runGeneration(result);
+          if (stage === "IPCキュー") {
+            await waitFor(() =>
+              expect(
+                invokeMock.mock.calls.some(
+                  ([cmd]) => cmd === "send_chat_message",
+                ),
+              ).toBe(true),
+            );
+            expect(bridge.mock.calls.flat()).not.toContain("send_chat_message");
+            mutate();
+          }
+          releaseQueue();
+          await act(async () => {
+            await inferMentionRolesMock.mock.results[0]?.value;
+          });
+          expect(mutate).toHaveBeenCalledOnce();
+          const unchanged =
+            change === "同値の再読込" || change === "時系列ラベルのみ";
+          expect(
+            bridge.mock.calls.filter(([cmd]) => cmd === "send_chat_message"),
+          ).toHaveLength(unchanged || stage === "応答待ち" ? 1 : 0);
+          expect(
+            useRoleSuggestionsStore.getState().getActive("b1"),
+          ).toHaveLength(unchanged ? 1 : 0);
+          if (!unchanged && stage === "可視性の読取中")
+            expect(inferMentionRolesMock).not.toHaveBeenCalled();
+          if (!unchanged && stage === "監査開始前")
+            expect(
+              auditMocks.begin.mock.calls.map(([ctx]) => ctx.pathId),
+            ).not.toContain("beat_role");
+          if (!unchanged && stage === "IPCキュー")
+            expect(auditMocks.cancel).toHaveBeenCalledWith(expect.anything(), {
+              reason: "inline-ai-phase-body-blocked",
+              metadata: {
+                phase: "before-ipc-dispatch",
+                providerDispatched: false,
+              },
+            });
+        } finally {
+          releaseQueue();
+          await Promise.all(busy);
+          vi.unstubAllGlobals();
+          usePhaseStore.setState(previousPhaseState, true);
+          useCodexStore.setState({ selectedEntry, completionTargets });
+          useAiSettingsStore.setState({ settings });
+        }
+      });
+    });
+
+    it.each(["全員除外", "判定失敗"])("%s なら送信しない", async (mode) => {
+      auditMocks.complete.mockImplementationOnce(async () => {
+        if (mode === "判定失敗")
+          visible.mockRejectedValueOnce(new Error("判定失敗"));
+        else
+          visible.mockResolvedValueOnce({
+            ids: [],
+            summaries: new Map(),
+            suppressed: new Set(),
+          });
+      });
+      const { result } = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      await runGeneration(result);
+      expect(inferMentionRolesMock).not.toHaveBeenCalled();
+      expect(useRoleSuggestionsStore.getState().byBeatId.b1).toBeUndefined();
+    });
+
+    it("言語取得は可視性の読取より先に済ませ、判定後の指示と mention を使う", async () => {
+      const { inferMentionRoles } = await vi.importActual<
+        typeof import("./inferMentionRoles")
+      >("./inferMentionRoles");
+      inferMentionRolesMock.mockImplementation(inferMentionRoles);
+      const send = vi
+        .spyOn(chatApi, "sendChatMessageWithThinking")
+        .mockResolvedValue({ text: "{}", thinkingBlocks: [] });
+      auditMocks.complete.mockImplementationOnce(async () => {
+        visible.mockImplementationOnce(async (ids) => {
+          const { beatPos } = findBeatById(editor, "b1")!;
+          // 古い mention を取り消し、残した人物の指定を変更する。
+          const tr = editor.state.tr.delete(beatPos + 1, beatPos + 2);
+          const pos = beatPos + 1;
+          tr.setNodeMarkup(pos, undefined, {
+            ...tr.doc.nodeAt(pos)!.attrs,
+            role: "actor",
+          });
+          editor.view.dispatch(tr);
+          return { ids: [...ids], summaries: new Map(), suppressed: new Set() };
+        });
+      });
+      const { result } = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      await runGeneration(result);
+      expect(send).toHaveBeenCalledOnce();
+      expect(
+        vi.mocked(getProject).mock.invocationCallOrder.at(-1)!,
+      ).toBeLessThan(visible.mock.invocationCallOrder.at(-1)!);
+      expect(inferMentionRolesMock.mock.calls[0][0]).toMatchObject({
+        beatInstructions: "@乙",
+        mentions: [{ codexId: "public-id", currentRole: "actor" }],
+      });
+    });
+
+    it.each([
+      "文書切替",
+      "ビート削除",
+      "本文破棄",
+      "設定OFF",
+      "editor破棄",
+      "reset",
+    ])("判定を待つ間の %s では送信も提案もしない", async (change) => {
+      let resume!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      auditMocks.complete.mockImplementationOnce(async () => {
+        visible.mockImplementationOnce(async (ids) => {
+          await pending;
+          return {
+            ids: [...ids],
+            summaries: new Map(),
+            suppressed: new Set(),
+          };
+        });
+      });
+      let current = true;
+      const { result } = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1", null, () => current),
+      );
+      inferMentionRolesMock.mockResolvedValue([
+        { codexId: "public-id", role: "actor", confidence: 1 },
+      ]);
+      await runGeneration(result);
+      if (change === "文書切替") current = false;
+      if (change === "ビート削除") {
+        const beat = findBeatById(editor, "b1")!;
+        editor.commands.deleteRange({
+          from: beat.beatPos,
+          to: beat.beatPos + beat.beatSize,
+        });
+      }
+      if (change === "本文破棄")
+        expect(clearBeatContent(editor, "b1")).toBe(true);
+      if (change === "設定OFF")
+        useSettingsStore.setState((s) => ({
+          cache: { ...s.cache, "beat.inferRoles": "false" },
+        }));
+      if (change === "editor破棄") editor.destroy();
+      if (change === "reset") act(() => result.current.reset());
+      await act(async () => resume());
+      expect(inferMentionRolesMock).not.toHaveBeenCalled();
+      expect(useRoleSuggestionsStore.getState().byBeatId.b1).toBeUndefined();
+    });
   });
 
   it("生成中に hidden にした Phase ではビートの役割推論を始めない", async () => {
