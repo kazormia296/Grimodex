@@ -1,7 +1,6 @@
 import type {
   ChronicleCodexNameRow,
   CoreChronicleReadContext,
-  CoreTreeState,
 } from "../../mastraRead/ports.js";
 import {
   collectChronicleCandidateCodexIds,
@@ -466,53 +465,16 @@ export async function getCharacterTimeline(
   };
 }
 
-/** @internal renderer の live な読みだけを呼び出し単位で固定する。Main は turn 固定済み。 */
-export type ChronicleStateReadContext = CoreChronicleReadContext & {
-  isProjectHydrated?(tree: CoreTreeState): boolean;
-  pinStateRead?(currentSceneId: string | null): CoreChronicleReadContext;
-};
-
 /** 現在(または指定)シーンの作中時刻における世界状態スナップショット（構造化JSON）。 */
 export async function getChronicleState(
-  live: ChronicleStateReadContext,
+  ctx: CoreChronicleReadContext,
   params: Record<string, unknown>,
-  recorder?: {
-    load(): Promise<typeof import("./codexToolExposure.js")>;
-    checkedTree(projectId: string): CoreTreeState;
-  },
+  exposure?: Exposure,
+  admitted?: () => boolean,
 ): Promise<CoreToolResult> {
-  // 記録時は import の前に同じツリーから固定し、以後の live 値は照合にだけ使う。
-  const initial = recorder ? live.getTreeState() : undefined;
-  const projectId = requireCoreProjectId(
-    initial ? { getTreeState: () => initial } : live,
-  );
-  const requested = String(params["sceneId"] ?? "").trim();
-  const pinnedNodes = initial?.nodes;
-  const activeSceneId = initial?.activeSceneId ?? null;
+  const projectId = requireCoreProjectId(ctx);
   const sceneId =
-    requested || (initial ? activeSceneId : live.getTreeState().activeSceneId);
-  // 記録が失効して通常の可視性 port に戻っても、指定場面ではなく開始時の場面で判定する。
-  const ctx =
-    initial && sceneId && live.pinStateRead
-      ? live.pinStateRead(activeSceneId)
-      : live;
-  const matchesRead = (tree = live.getTreeState()) =>
-    tree.projectId === projectId &&
-    (live.isProjectHydrated?.(tree) ?? true) &&
-    tree.activeSceneId === activeSceneId &&
-    (!requested ||
-      tree.nodes.some(
-        (node) =>
-          node.id === requested &&
-          node.nodeType === "scene" &&
-          node.archivedAt == null,
-      ));
-  let exposure: Exposure | undefined;
-  if (recorder && matchesRead(initial)) {
-    const { createCodexToolExposure } = await recorder.load();
-    if (matchesRead(recorder.checkedTree(projectId)))
-      exposure = createCodexToolExposure();
-  }
+    String(params["sceneId"] ?? "").trim() || ctx.getTreeState().activeSceneId;
   if (!sceneId)
     return {
       name: "get_chronicle_state",
@@ -523,7 +485,7 @@ export async function getChronicleState(
     };
 
   const events = await ctx.chronicle.getEvents(projectId);
-  if (exposure && !matchesRead()) exposure = undefined;
+  if (exposure && !admitted?.()) exposure = undefined;
   if (events.length === 0)
     return {
       name: "get_chronicle_state",
@@ -541,8 +503,8 @@ export async function getChronicleState(
       ctx.chronicle.listRelations(projectId),
       readNames(ctx, projectId, exposure),
     ]);
-  if (exposure && !matchesRead()) exposure = undefined;
-  const nodes = pinnedNodes ?? ctx.getTreeState().nodes;
+  if (exposure && !admitted?.()) exposure = undefined;
+  const nodes = ctx.getTreeState().nodes;
   const readingOrder = new Map(ctx.chronicle.getReadingOrder(nodes));
   const ids = collectChronicleCandidateCodexIds({
     events,
@@ -601,11 +563,9 @@ export async function getChronicleState(
       content,
       `Chronicle state at scene (${anchor.source})`,
     ),
-    ...(finishExposure &&
-      matchesRead() &&
-      finishExposure([
-        ...snapshot.characters.map(({ codexId }) => codexId),
-        ...locationCodexIds,
-      ])),
+    ...finishExposure?.([
+      ...snapshot.characters.map(({ codexId }) => codexId),
+      ...locationCodexIds,
+    ]),
   };
 }

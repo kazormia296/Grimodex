@@ -592,8 +592,14 @@ describe("Chronicle Codex exposure", () => {
         nodes: NODES,
       }).executors.get_chronicle_state(input, undefined, true);
       expect(original.content).not.toEqual(next.content);
-      expect(await first).toStrictEqual(original);
+      const { exposure, ...firstResult } = original;
+      expect(exposure).toBeDefined();
+      expect(await first).toStrictEqual(firstResult);
       expect(await second).toStrictEqual(next);
+      c.getTreeState.mockReturnValue(initial);
+      expect(
+        await c.executors.get_chronicle_state(params, undefined, true),
+      ).toStrictEqual(original);
     });
 
     it.each([null, "s3"])(

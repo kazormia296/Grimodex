@@ -6,6 +6,7 @@ import i18next from "@/lib/i18n";
 const treeState = {
   projectId: "p1" as string,
   hydratedProjectId: "p1" as string | null,
+  hydratedWorkspaceOpenRevision: 1,
   nodes: [{ id: "s1", title: "シーン1" }] as { id: string; title: string }[],
   activeSceneId: "s1" as string | null,
 };
@@ -26,7 +27,13 @@ const hiddenCodex = vi.hoisted(() => ({
       }) => Promise<ChronicleCodexVisibility>
     >(),
 }));
+const phase = {
+  projectEpoch: 1,
+  sceneTimeIndex: {},
+  resolutionMode: "reading",
+};
 vi.mock("@/features/tree/treeStore", () => ({
+  readScenePhase: () => phase,
   useTreeStore: { getState: () => treeState },
 }));
 const sceneOrder = vi.hoisted(() =>
@@ -126,6 +133,7 @@ function calWithMonths(): Record<string, unknown> {
 beforeEach(() => {
   treeState.projectId = "p1";
   treeState.hydratedProjectId = "p1";
+  treeState.hydratedWorkspaceOpenRevision = 1;
   treeState.activeSceneId = "s1";
   events.length = 0;
   participants.length = 0;
@@ -256,8 +264,33 @@ describe("renderer Chronicle exposure", () => {
       ).toHaveBeenCalledExactlyOnceWith({
         projectId: "p1",
         sceneId: "s1",
+        phase,
         entryIds: ["character"],
       });
+    },
+  );
+
+  it.each(["scene", "events"])(
+    "drops an empty %s record when only the workspace generation changes",
+    async (empty) => {
+      const read = () =>
+        getChronicleStateTool({}, undefined, undefined, {
+          includeSourceBasis: true,
+        });
+      if (empty === "scene") treeState.activeSceneId = null;
+      const plain = await getChronicleStateTool({});
+      expect(await read()).toStrictEqual({ ...plain, exposure: [] });
+      invalidateChronicleToolCache();
+      if (empty === "events") {
+        vi.mocked(chronicleApi.listEvents).mockImplementationOnce(async () => {
+          treeState.hydratedWorkspaceOpenRevision++;
+          return [];
+        });
+      }
+      const pending = read();
+      if (empty === "scene") treeState.hydratedWorkspaceOpenRevision++;
+      expect(await pending).toStrictEqual(plain);
+      expect(treeState.hydratedWorkspaceOpenRevision).toBe(2);
     },
   );
 
@@ -423,6 +456,7 @@ describe("renderer Chronicle exposure", () => {
         ).toHaveBeenCalledExactlyOnceWith({
           projectId: "p1",
           sceneId: active,
+          phase,
           entryIds: ["always", "late", "place"],
         });
       },
@@ -434,11 +468,12 @@ describe("renderer Chronicle exposure", () => {
       try {
         i18next.language = "ja";
         const baseline = await getChronicleStateTool({});
-        const pending = record();
-        i18next.language = "en";
-        const { exposure, ...recorded } = await pending;
+        const { exposure, ...recorded } = await record();
         expect(recorded).toStrictEqual(baseline);
         expect(exposure).toMatchObject([{ entryId: "always" }]);
+        const pending = record();
+        i18next.language = "en";
+        expect(await pending).toStrictEqual(baseline);
       } finally {
         i18next.language = language;
       }
