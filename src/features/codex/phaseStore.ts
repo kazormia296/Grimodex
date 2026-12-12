@@ -68,7 +68,7 @@ export interface PhaseState {
     opts?: {
       baseVersion?: number;
       preexistingDraft?: boolean;
-      skipUnchangedSummary?: boolean;
+      alsoSameSummary?: string;
       /**
        * 保存の拒否（衝突以外）を握りつぶして null を返すとき、元の error を
        * 呼び出し側へ渡す。AutoSave が quarantine の印を見分けるのに使う。
@@ -513,7 +513,12 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       updated = await phaseApi.updatePhase(id, data, {
         baseVersion: opts?.baseVersion ?? before?.version ?? 0,
         ...(opts?.preexistingDraft ? { preexistingDraft: true } : {}),
-        ...(opts?.skipUnchangedSummary ? { skipUnchangedSummary: true } : {}),
+        ...(data.summaryOverride !== undefined
+          ? { skipUnchangedSummary: true }
+          : {}),
+        ...(opts?.alsoSameSummary !== undefined
+          ? { alsoSameSummary: opts.alsoSameSummary }
+          : {}),
       });
     } catch (error) {
       if (error instanceof PhaseVersionConflictError) {

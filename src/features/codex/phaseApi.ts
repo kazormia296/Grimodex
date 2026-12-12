@@ -223,6 +223,7 @@ export async function updatePhase(
     baseVersion: number;
     preexistingDraft?: boolean;
     skipUnchangedSummary?: boolean;
+    alsoSameSummary?: string;
   },
 ): Promise<CodexEntryPhase | undefined> {
   const changesContextMode = Object.prototype.hasOwnProperty.call(
@@ -251,11 +252,17 @@ export async function updatePhase(
       if (
         opts.skipUnchangedSummary &&
         current &&
+        current.version === opts.baseVersion &&
         summaryOverride !== undefined &&
         (summaryOverride === null
           ? current.summaryOverride === null
           : current.summaryOverride !== null &&
-            storedSummaryEquals(current.summaryOverride, summaryOverride))
+            (storedSummaryEquals(current.summaryOverride, summaryOverride) ||
+              (opts.alsoSameSummary !== undefined &&
+                storedSummaryEquals(
+                  current.summaryOverride,
+                  opts.alsoSameSummary,
+                ))))
       ) {
         skipped.push("summaryOverride");
         summaryOverride = undefined;

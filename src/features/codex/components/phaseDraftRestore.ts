@@ -89,11 +89,12 @@ export function settlePhaseDraft(
   drafts: Map<string, PhaseDraft>,
   phaseId: string,
   written: PhaseDraft,
+  result?: { wroteNothing: boolean },
 ): void {
   const current = drafts.get(phaseId);
   if (current === written) {
     drafts.delete(phaseId);
-  } else if (current) {
+  } else if (current && !result?.wroteNothing) {
     current.base = written.value;
     current.verify = false;
   }

@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
-import { summaryLF } from "../summaryUnchanged";
+import { summaryLF, wroteNothing } from "../summaryUnchanged";
 import { phaseSummaryText } from "./phaseSummaryText";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { DetailsSection } from "./DetailsSection";
@@ -446,7 +446,6 @@ export function DetailsTab({
             phaseVersionsRef.current.get(phaseId) ?? initialVersion;
           const updated = await updatePhase(phaseId, data, {
             baseVersion,
-            skipUnchangedSummary: true,
             ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
             onFailure: (cause) => {
               failureCause = cause;
@@ -476,6 +475,7 @@ export function DetailsTab({
               { cause: failureCause },
             );
           }
+          if (wroteNothing(data, updated)) return { wroteNothing: true };
           // 読み直した版は間の外の書込みを含みうる。この書込みが作った版を持つ。
           const written = writtenVersionOf(updated);
           phaseVersionsRef.current.set(phaseId, written);
@@ -498,7 +498,7 @@ export function DetailsTab({
             data.contentOverride === undefined ? baseVersion : undefined,
             baseVersion,
           );
-          return updated;
+          return { wroteNothing: false };
         })
         .finally(() => {
           const remaining =
@@ -571,15 +571,18 @@ export function DetailsTab({
             entryId: entry.id,
             retired: phaseRetiredRef.current,
           });
-          await persistPhasePatch(
+          const result = await persistPhasePatch(
             phaseId,
             snapshot.initialVersion,
-            {
-              summaryOverride: snapshot.value,
-            },
+            { summaryOverride: snapshot.value },
             context,
           );
-          settlePhaseDraft(pendingPhaseSummariesRef.current, phaseId, snapshot);
+          settlePhaseDraft(
+            pendingPhaseSummariesRef.current,
+            phaseId,
+            snapshot,
+            result,
+          );
           clearPhaseDirtyIfSettled(phaseId);
         }
       },
@@ -886,11 +889,15 @@ export function DetailsTab({
       // base の帯と同じ順：要約を書き切ってから、中央に版を取り直させる。
       const summaryDraft = pendingPhaseSummariesRef.current.get(phaseSessionId);
       if (summaryDraft) {
-        await persistPhasePatch(phaseSessionId, summaryDraft.initialVersion, {
-          summaryOverride: summaryDraft.value,
-        });
+        const result = await persistPhasePatch(
+          phaseSessionId,
+          summaryDraft.initialVersion,
+          {
+            summaryOverride: summaryDraft.value,
+          },
+        );
         const pending = pendingPhaseSummariesRef.current;
-        settlePhaseDraft(pending, phaseSessionId, summaryDraft);
+        settlePhaseDraft(pending, phaseSessionId, summaryDraft, result);
         if (pending.size === 0) cancelPhaseSummarySave();
         clearPhaseDirtyIfSettled(phaseSessionId);
       }
