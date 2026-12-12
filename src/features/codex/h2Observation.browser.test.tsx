@@ -66,6 +66,7 @@ import { CenterContent } from "@/features/layout/CenterContent";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import { useLicenseStore } from "@/features/license/store";
 import { useProjectStore } from "@/features/project/projectStore";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import { _resetRecorderForTests } from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -121,6 +122,12 @@ const other = "entry-2";
 const sceneId = "scene-1";
 const phaseId = "phase-1";
 const scene = makeNodeData({ id: sceneId, projectId, title: "Scene A" });
+const sceneB = makeNodeData({
+  id: "scene-2",
+  projectId,
+  title: "Scene B",
+  sortOrder: "a1",
+});
 const base = { kind: "codex", id: entryId, phaseId: null } as const;
 const phase = { ...base, phaseId } as const;
 const tree = { kind: "tree", id: sceneId, storage: "database" } as const;
@@ -151,7 +158,7 @@ function insert(table: SQLiteTable, values: Record<string, SqlValue>) {
 
 function row(id: string) {
   const table =
-    id === sceneId
+    id === sceneId || id === sceneB.id
       ? "tree_nodes"
       : id === phaseId
         ? "codex_entry_phases"
@@ -272,14 +279,23 @@ async function invoke(
   return success();
 }
 
-let log: (name: string, points: Observations) => Promise<void>;
-beforeEach(async ({ annotate }) => {
-  log = async (name, points) => {
-    const line = `H2OBS ${JSON.stringify({ name, ...points })}`;
-    console.info(line);
-    // Chromium の info が端末に転送されないときも verbose reporter で読めるようにする。
-    await annotate(line);
-  };
+function insertScene(node: typeof scene, text: string) {
+  insert(treeNodes, {
+    id: node.id,
+    projectId,
+    nodeType: node.nodeType,
+    title: node.title,
+    version: 0,
+    content: doc(text),
+    unplacedBeatsDoc: "[]",
+    sortOrder: node.sortOrder,
+    charCount: text.length,
+    createdAt,
+    updatedAt: createdAt,
+  });
+}
+
+beforeEach(async () => {
   await i18next.changeLanguage("ja");
   key = base;
   streams.length = writes.length = 0;
@@ -337,19 +353,7 @@ beforeEach(async ({ annotate }) => {
       updatedAt: createdAt,
     });
   }
-  insert(treeNodes, {
-    id: sceneId,
-    projectId,
-    nodeType: scene.nodeType,
-    title: scene.title,
-    version: 0,
-    content: doc(original),
-    unplacedBeatsDoc: "[]",
-    sortOrder: scene.sortOrder,
-    charCount: original.length,
-    createdAt,
-    updatedAt: createdAt,
-  });
+  insertScene(scene, original);
   Object.defineProperty(window, "grimodex", {
     configurable: true,
     value: {
@@ -394,6 +398,8 @@ afterEach(() => {
     useInlineAiStore.getState().reset();
   });
   cleanup();
+  useSettingsStore.getState().discardPending();
+  useSettingsStore.setState(useSettingsStore.getInitialState());
   useLicenseStore.setState(useLicenseStore.getInitialState());
   __resetCodexEditLockForTest();
   _resetQuiescenceParticipantsForTests();
@@ -592,6 +598,7 @@ async function detach(
 
 // 作品切替と同じ入口ガード・静止・消去まで。別作品の読込は行わない。
 async function boundary(name: string, points: Observations) {
+  points.pendingSettings = [...useSettingsStore.getState()._pending.keys()];
   await act(async () => {
     const lease = acquireQuiescenceLease("project-load");
     try {
@@ -611,6 +618,10 @@ async function boundary(name: string, points: Observations) {
           stage,
           providerId,
           reason: String(originalError),
+          causes:
+            originalError instanceof AggregateError
+              ? originalError.errors.map(String)
+              : undefined,
         }),
       );
       points.refused = snapshot();
@@ -618,7 +629,7 @@ async function boundary(name: string, points: Observations) {
       lease.release();
     }
   });
-  await log(name, points);
+  console.info(`H2OBS ${JSON.stringify({ name, ...points })}`);
 }
 
 it.each(["S1", "S1-banner", "S1-phase", "S2", "S4-saved", "S4-clean"])(
@@ -784,60 +795,82 @@ const toggleLinear = () =>
       .querySelector("button")!,
   );
 
-it.each(["S7-single", "S7-linear", "S7-single-stop", "S7-linear-stop"])(
-  "%s 場面の表示切替",
-  async (name) => {
-    key = tree;
-    const linear = name.includes("linear");
-    useLayoutStore.getState().setEditorOpen(true);
-    useTabStore.getState().ensureTab(sceneId);
-    useTreeStore.getState().setActiveScene(sceneId);
-    render(<EditorFrame />);
-    await until(
-      () => editor()?.isEditable && editor()?.getText() === original,
-      "単面",
-    );
-    if (linear) {
-      await toggleLinear();
-      await until(
-        () =>
-          pane()?.dataset.editorInputAuthority === "linear" &&
-          editor()?.isEditable &&
-          editor()?.getText() === original,
-        "Linear",
-      );
-    }
-    await typeX();
-    const points: Observations = { input: snapshot() };
-    if (linear) await slash("continue");
-    else await rewrite();
-    await start(points);
-    if (name.endsWith("stop")) {
-      await stopAndReject(points);
-      points.rejected = snapshot();
-    } else {
-      await finishStream();
-      await diff(points);
-    }
-    const old = editor();
+it.each([
+  "S7-single",
+  "S7-linear",
+  "S7-tab",
+  "S7-single-stop",
+  "S7-linear-stop",
+  "S7-tab-stop",
+  "S7-single-stop-settled",
+  "S7-linear-stop-settled",
+])("%s 場面の表示切替", async (name) => {
+  key = tree;
+  const linear = name.includes("linear");
+  const tab = name.includes("tab");
+  useLayoutStore.getState().setEditorOpen(true);
+  if (tab) {
+    insertScene(sceneB, "Other");
+    useTreeStore.setState({ nodes: [scene, sceneB] });
+    useTabStore.getState().ensureTab(sceneB.id);
+  }
+  useTabStore.getState().ensureTab(sceneId);
+  useTreeStore.getState().setActiveScene(sceneId);
+  render(<EditorFrame />);
+  await until(
+    () => editor()?.isEditable && editor()?.getText() === original,
+    "単面",
+  );
+  if (linear) {
     await toggleLinear();
-    await frames();
-    points.toggle = {
-      linear: useTabStore.getState().isLinearMode,
-      sameEditor: editor() === old,
-      ...snapshot(),
-    };
-    if (useTabStore.getState().isLinearMode !== linear) {
-      await until(
-        () =>
-          editor() !== old && editor() && (editor()?.isEditable || openSaved()),
-        "表示切替後",
-      );
-      points.t2 = snapshot();
-    }
-    await boundary(name, points);
-  },
-);
+    await until(
+      () =>
+        pane()?.dataset.editorInputAuthority === "linear" &&
+        editor()?.isEditable &&
+        editor()?.getText() === original,
+      "Linear",
+    );
+  }
+  await typeX();
+  const points: Observations = { input: snapshot() };
+  if (linear) await slash("continue");
+  else await rewrite();
+  await start(points);
+  if (name.includes("stop")) {
+    await stopAndReject(points);
+    points.rejected = snapshot();
+  } else {
+    await finishStream();
+    await diff(points);
+  }
+  const old = editor();
+  if (tab) await userEvent.click(screen.getByText(sceneB.title));
+  else await toggleLinear();
+  await frames();
+  const { activeTabId, isLinearMode } = useTabStore.getState();
+  points.toggle = {
+    activeTabId,
+    linear: isLinearMode,
+    sameEditor: editor() === old,
+    ...snapshot(),
+  };
+  if (tab ? activeTabId === sceneB.id : isLinearMode !== linear) {
+    await until(
+      () =>
+        tab
+          ? editor()?.getText() === "Other"
+          : editor() !== old &&
+            editor() &&
+            (editor()?.isEditable || openSaved()),
+      "表示切替後",
+    );
+    points.t2 = snapshot();
+    // 本文とは別のパネル幅の設定保存（300 ms）を待つ操作も、即時切替と分ける。
+    if (name.endsWith("settled"))
+      await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  await boundary(name, points);
+});
 
 it.each(["S8-hidden", "S8-readonly", "S8-license"])(
   "%s 開始制限",
