@@ -1,5 +1,8 @@
 // @vitest-environment happy-dom
 import { type ComponentProps, useState } from "react";
+import { getTableColumns } from "drizzle-orm";
+import { codexEntries } from "@/db/schema";
+import * as tauri from "@/lib/tauri";
 import {
   afterEach,
   beforeEach,
@@ -331,14 +334,29 @@ describe("DetailsTab Base の概要生成", () => {
   it("Base の入力を保存前に戻すと出典付きの保存値が変わらない", async ({
     onTestFinished,
   }) => {
-    const { updateText } = useCodexStore.getState();
-    onTestFinished(() => useCodexStore.setState({ updateText }));
+    const api = await vi.importActual<typeof import("../api")>("../api");
+    vi.mocked(updateCodexEntry).mockImplementationOnce(api.updateCodexEntry);
     let stored = markedSummary;
-    useCodexStore.setState({
-      updateText: async (_id, patch) => {
-        if (patch.summary !== undefined) stored = patch.summary ?? "";
-        return { persisted: true, version: 1 };
-      },
+    const invoke = vi.spyOn(tauri, "invoke");
+    onTestFinished(() => invoke.mockRestore());
+    invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "codex_update") {
+        const { summary } = args!.payload as { summary?: string };
+        if (summary !== undefined) stored = summary;
+        return { version: 1 };
+      }
+      if (
+        cmd === "db_execute" &&
+        /from "codex_entries"/i.test(String(args?.sql))
+      ) {
+        const row = { ...base, summary: stored };
+        // Drizzle は SELECT の列順で値を受け取る。
+        const columns = Object.keys(
+          getTableColumns(codexEntries),
+        ) as (keyof CodexEntry)[];
+        return { rows: [columns.map((key) => row[key])] };
+      }
+      return { rows: [] };
     });
     render(
       <CodexDetailContent
