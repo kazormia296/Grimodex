@@ -254,6 +254,99 @@ describe("createChatResearchSubagentHandler", () => {
     expect(recorded.parent).toStrictEqual({ ...plain.parent, exposure: [] });
   });
 
+  it("子の search_codex で記録用の版照合だけが失敗しても hidden の ID を送らず親の露出を省く", async ({
+    onTestFinished,
+  }) => {
+    const { LEGACY_CODEX_READ_CONTEXT: ctx } =
+      await import("@/features/chat/agent/codexReadContext");
+    const { executeReadOnlyTool } =
+      await import("@/features/chat/agent/toolExecutors");
+    const { createCoreReadDb } =
+      await import("@/../electron/shared/readDomain/core/readDb");
+    const versionReads: unknown[][] = [];
+    let failVisibility = false;
+    const db = createCoreReadDb(async (sql, params) => {
+      if (sql.includes('"name"') && sql.includes('"version"')) {
+        versionReads.push(params);
+        throw new Error("版照合失敗");
+      }
+      if (!sql.includes('"context_mode"')) throw new Error("想定外の照会");
+      if (failVisibility) throw new Error("可視性判定失敗");
+      return {
+        rows: [
+          ["visible", "", "mentioned", 1],
+          ["hidden-id", "", "hidden", 2],
+        ],
+      };
+    });
+    const fts = vi.spyOn(ctx.native, "fts").mockResolvedValue([]);
+    const spies = [
+      vi.spyOn(ctx, "getDb").mockReturnValue(db),
+      fts,
+      vi.spyOn(ctx.native, "codexSemantic").mockResolvedValue(
+        ["visible", "hidden-id"].map((entryId) => ({
+          entryId,
+          entryName: entryId,
+          entryType: "character",
+          summary: "",
+          score: 1,
+        })),
+      ),
+      vi.spyOn(ctx.codex, "listPhases").mockResolvedValue([]),
+    ];
+    onTestFinished(() => spies.forEach((spy) => spy.mockRestore()));
+    async function research(notify: boolean) {
+      gate.notify = notify;
+      const { createTurn, send } = setup();
+      send.mockResolvedValueOnce({
+        blocks: [
+          {
+            type: "tool_use",
+            id: "read",
+            name: "search_codex",
+            input: { query: "test" },
+          },
+        ],
+        stopReason: "tool_use",
+      });
+      const parent = await createTurn(executeReadOnlyTool)(
+        "run_research",
+        "child",
+        { task: "調査" },
+      );
+      const message = send.mock.calls[1]![0].find(
+        (m) => m.role === "tool_result",
+      );
+      return { parent, message };
+    }
+    const plain = await research(false);
+    expect(versionReads).toHaveLength(0);
+    expect(plain.message?.content).toBe(
+      '[{"id":"visible","name":"visible","type":"character","summary":""}]',
+    );
+    const recorded = await research(true);
+    expect(versionReads).toEqual([
+      expect.arrayContaining(["hidden-id", "visible"]),
+    ]);
+    expect(recorded.message).toStrictEqual(plain.message);
+    expect(recorded.parent).toStrictEqual(plain.parent);
+    expect(recorded.parent).not.toHaveProperty("exposure");
+
+    failVisibility = true;
+    const failed = await research(true);
+    expect(failed.message?.isError).toBe(true);
+    expect(failed.message?.content).not.toMatch(
+      /hidden-id|visible|select|params/i,
+    );
+    expect(failed.parent).not.toHaveProperty("exposure");
+
+    // 記録と無関係な検索段階のエラーを通知の有無で変えない。
+    fts.mockRejectedValue(new Error("fts unavailable"));
+    const unavailable = await research(false);
+    expect(unavailable.message?.content).toBe("Error: fts unavailable");
+    expect(await research(true)).toStrictEqual(unavailable);
+  });
+
   it("子のループが実行前に拒否した未知の名前も不完全とする", async () => {
     gate.notify = true;
     const { createTurn, read, send } = setup();

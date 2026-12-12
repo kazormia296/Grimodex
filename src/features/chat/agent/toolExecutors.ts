@@ -1408,6 +1408,13 @@ async function toolMutationRequestId(
   return `agent-tool:${hex}`;
 }
 
+function executorError(name: string, e: unknown, recording?: boolean) {
+  if (!(e instanceof Error)) return String(e);
+  if (recording && READ_ONLY_EXECUTORS[name] && "query" in e)
+    return i18next.t("common.error");
+  return e.message;
+}
+
 /** Execute a named tool and return a ToolResult (always succeeds — errors are wrapped). */
 export async function executeTool(
   name: string,
@@ -1471,7 +1478,7 @@ export async function executeTool(
     );
     return { toolCallId, ...result };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
+    const msg = executorError(name, e, context?.includeSourceBasis);
     return {
       toolCallId,
       name,
@@ -1513,7 +1520,7 @@ export async function executeReadOnlyTool(
     const result = await executor(params, undefined, undefined, context);
     return { toolCallId, ...result };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
+    const msg = executorError(name, e, context?.includeSourceBasis);
     return {
       toolCallId,
       name,
