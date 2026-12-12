@@ -892,6 +892,8 @@ export function createChatTurnStoreActions(
             set,
             sendAgentMessage: chatApi.sendAgentMessage,
             executeReadOnlyTool: toolContext.executeReadOnlyTool,
+            activeSceneId,
+            effectiveSceneId,
             recordAiUsage,
             assertTurnAuthority,
             isCurrentTurn,

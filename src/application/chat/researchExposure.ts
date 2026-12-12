@@ -1,12 +1,12 @@
-import type { CheckpointExposureItem } from "@/../electron/shared/agentRunCheckpointWire";
+import type { CheckpointExposureItem } from "../../../electron/shared/agentRunCheckpointWire.js";
 import {
   MAX_APPLIED_PHASES,
   MAX_EXPOSURE_ITEMS,
-} from "@/../electron/shared/agentRunLimits";
+} from "../../../electron/shared/agentRunLimits.js";
 import {
   AGENT_RUN_TOOL_EXPOSURE,
   type AgentRunToolExposure,
-} from "@/../electron/shared/agentRunToolExposure";
+} from "../../../electron/shared/agentRunToolExposure.js";
 
 function isVersion(value: number) {
   return Number.isSafeInteger(value) && value >= 0;
@@ -14,12 +14,15 @@ function isVersion(value: number) {
 
 /** 子のまとめに残った参照を区別できないため、読んだ全件を照合対象にする。 */
 export function createResearchExposureUnion(
+  activeSceneId: string | null,
+  effectiveSceneId: string | null,
   table: Readonly<
     Record<string, AgentRunToolExposure>
   > = AGENT_RUN_TOOL_EXPOSURE,
 ) {
   const items = new Map<string, CheckpointExposureItem>();
-  let incomplete = false;
+  // 子は active、再開判定は effective を起点に Phase の解除を判定する。
+  let incomplete = (activeSceneId || null) !== (effectiveSceneId || null);
 
   function kindOf(name: string) {
     return Object.hasOwn(table, name) ? table[name] : undefined;

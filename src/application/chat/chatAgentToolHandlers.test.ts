@@ -90,7 +90,10 @@ function result(name: string, toolCallId: string): ToolResult {
 }
 
 describe("createChatResearchSubagentHandler", () => {
-  function setup() {
+  function setup(
+    activeSceneId: string | null = null,
+    effectiveSceneId: string | null = null,
+  ) {
     type Options = Parameters<typeof createChatResearchSubagentHandler>[0];
     const send = vi.fn<Options["sendAgentMessage"]>().mockResolvedValue({
       blocks: [{ type: "text", content: "findings" }],
@@ -104,6 +107,8 @@ describe("createChatResearchSubagentHandler", () => {
       createChatResearchSubagentHandler({
         set,
         sendAgentMessage: send,
+        activeSceneId,
+        effectiveSceneId,
         executeReadOnlyTool,
         recordAiUsage: vi.fn(),
         assertTurnAuthority: () => {},
@@ -185,6 +190,37 @@ describe("createChatResearchSubagentHandler", () => {
     expect(recorded.parent).toStrictEqual({ ...plain.parent, exposure });
     expect(recorded.parent).not.toHaveProperty("sourceBasis");
     expect(recorded.messages).toStrictEqual(plain.messages);
+  });
+
+  it("場面で解除された子の読みは再開の起点が異なるときだけ露出欄を省く", async () => {
+    const exposure = [
+      {
+        entryId: "entry",
+        entryVersion: 2,
+        released: true,
+        appliedPhases: [{ phaseId: "phase", phaseVersion: 1 }],
+      },
+    ];
+    async function research(effectiveSceneId: string | null) {
+      gate.notify = true;
+      const { createTurn, read, send } = setup("scene", effectiveSceneId);
+      send.mockResolvedValueOnce({
+        blocks: [
+          { type: "tool_use", name: "search_codex", id: "r", input: {} },
+        ],
+        stopReason: "tool_use",
+      });
+      read.mockResolvedValueOnce({ ...result("search_codex", "r"), exposure });
+      const parent = await createTurn()("run_research", "child", {
+        task: "調査",
+      });
+      expect(read.mock.calls[0]![3]?.includeSourceBasis).toBe(true);
+      expect(parent?.content).toEqual({ findings: "findings", toolCalls: 1 });
+      return parent;
+    }
+    const mismatch = await research(null);
+    expect(mismatch).not.toHaveProperty("exposure");
+    expect(await research("scene")).toStrictEqual({ ...mismatch, exposure });
   });
 
   it.each(getResearchSubagentTools())(

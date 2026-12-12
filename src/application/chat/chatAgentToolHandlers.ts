@@ -98,6 +98,8 @@ interface ChatResearchSubagentOptions {
   set: ChatStoreSet;
   sendAgentMessage: SendAgentMessage;
   executeReadOnlyTool: ExecuteReadOnlyTool;
+  activeSceneId: string | null;
+  effectiveSceneId: string | null;
   recordAiUsage: RecordAiUsage;
   assertTurnAuthority: () => void;
   isCurrentTurn: () => boolean;
@@ -128,6 +130,8 @@ export function createChatResearchSubagentHandler({
   set,
   sendAgentMessage,
   executeReadOnlyTool,
+  activeSceneId,
+  effectiveSceneId,
   recordAiUsage,
   assertTurnAuthority,
   isCurrentTurn,
@@ -194,7 +198,7 @@ export function createChatResearchSubagentHandler({
       { role: "user", content: task },
     ];
     const union = AGENT_RUN_NOTIFY_ENABLED
-      ? createResearchExposureUnion()
+      ? createResearchExposureUnion(activeSceneId, effectiveSceneId)
       : undefined;
     let researchInputTokenDrift = createInputTokenDriftTotals();
     let researchAuditExecutionId = getParentAuditExecutionId();

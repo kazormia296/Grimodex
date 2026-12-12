@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { createResearchExposureUnion } from "../../src/application/chat/researchExposure.js";
 import type { CheckpointExposureItem } from "../shared/agentRunCheckpointWire.js";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
@@ -739,11 +740,38 @@ async function batchFixture() {
       .sort((a, b) => a.index - b.index)
       .map(({ name }) => name);
   const dbExecute = f.backend.dbExecute.getMockImplementation()!;
-  const setEntryMode = (mode: "mentioned" | "hidden") => {
+  const setEntryMode = (mode: "mentioned" | "hidden", releasedAt?: string) => {
     f.backend.dbExecute.mockImplementation(async (sql, params) => {
       if (sql.includes("ai_policy")) return dbExecute(sql, params);
       if (sql.includes("phase_resolution_mode"))
         return JSON.stringify({ rows: [{ phase_resolution_mode: "reading" }] });
+      if (releasedAt && sql.includes("FROM tree_nodes"))
+        return JSON.stringify({
+          rows: [
+            {
+              id: releasedAt,
+              parent_id: null,
+              node_type: "scene",
+              sort_order: "a0",
+              story_time_order: null,
+            },
+          ],
+        });
+      if (releasedAt && sql.includes("FROM codex_entry_phases"))
+        return JSON.stringify({
+          rows: [
+            {
+              id: "phase",
+              entry_id: "entry",
+              anchor_node_id: releasedAt,
+              version: 1,
+              context_mode_override: "mentioned",
+              created_at: "2026-12-01T00:00:00.000Z",
+              summary_override_present: null,
+              content_override_present: null,
+            },
+          ],
+        });
       return JSON.stringify({
         rows: sql.includes("FROM codex_entries")
           ? [
@@ -1933,7 +1961,7 @@ it.each(
 async function researchWithApproval(
   order: "先に調査" | "先に承認" | "履歴",
   saved: boolean,
-  exposure: readonly CheckpointExposureItem[] = [],
+  record: { exposure?: readonly CheckpointExposureItem[] } = { exposure: [] },
 ) {
   const f = await batchFixture();
   const { pending } = waitForApproval(f);
@@ -1962,7 +1990,7 @@ async function researchWithApproval(
     summary: "調査済み",
     isError: false,
     tokensUsed: 7,
-    exposure,
+    ...record,
   };
   if (saved) turn.results.push(result);
   f.refreshDigest();
@@ -2025,9 +2053,11 @@ it("履歴の調査は固定文になり、後の応答で待つ承認の再提�
 });
 
 async function researchHistoryWithExposure() {
-  const f = await researchWithApproval("履歴", true, [
-    { entryId: "entry", entryVersion: 1, appliedPhases: [], released: false },
-  ]);
+  const f = await researchWithApproval("履歴", true, {
+    exposure: [
+      { entryId: "entry", entryVersion: 1, appliedPhases: [], released: false },
+    ],
+  });
   // 注入には加えず、子が読んだ項目の公開状態だけを変える。
   f.setEntryMode("mentioned");
   return { ...f, hideEntry: () => f.setEntryMode("hidden") };
@@ -2065,6 +2095,47 @@ it.each(["interrupted", "waiting_approval"] as const)(
     expect(f.reopen).not.toHaveBeenCalled();
     expect(f.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
     expect(f.state).toStrictEqual(before);
+  },
+);
+
+it.each(["scene", null])(
+  "履歴の run_research で解除時の項目と Phase が不変なら hidden にしない（再開起点 %s）",
+  async (effectiveSceneId) => {
+    const activeSceneId = "scene";
+    const item = {
+      entryId: "entry",
+      entryVersion: 2,
+      released: true,
+      appliedPhases: [{ phaseId: "phase", phaseVersion: 1 }],
+    };
+    const union = createResearchExposureUnion(activeSceneId, effectiveSceneId);
+    union.add("search_codex", { exposure: [item] });
+    const f = await researchWithApproval("履歴", true, union.finish());
+    const checkpoint = f.state.checkpoint;
+    checkpoint.turn = { ...checkpoint.turn, activeSceneId, effectiveSceneId };
+    f.refreshDigest();
+    f.setEntryMode("hidden", activeSceneId);
+
+    const status = await f.status();
+    const response = await f.resume();
+    if (effectiveSceneId === null) {
+      expect(status).toMatchObject({ resumable: false });
+      expect(response).toEqual(notResumable);
+      await expect(
+        f.readCandidate.mock.results.at(-1)!.value,
+      ).resolves.toMatchObject({
+        kind: "stop",
+        reason: "records_incomplete",
+        markHidden: false,
+      });
+      expect(f.result).not.toHaveProperty("exposure");
+      expect(f.claim).not.toHaveBeenCalled();
+    } else {
+      expect(f.result.exposure).toEqual([item]);
+      expect(status).toMatchObject({ resumable: true });
+      expect(response).toMatchObject({ status: "claimed" });
+    }
+    expect(f.markHidden).not.toHaveBeenCalled();
   },
 );
 

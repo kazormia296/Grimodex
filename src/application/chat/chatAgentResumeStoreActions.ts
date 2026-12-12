@@ -588,6 +588,8 @@ export async function resumeAgentRun(
           set,
           sendAgentMessage: chatApi.sendAgentMessage,
           executeReadOnlyTool: toolContext.executeReadOnlyTool,
+          activeSceneId: turn.activeSceneId,
+          effectiveSceneId: turn.effectiveSceneId,
           recordAiUsage,
           assertTurnAuthority,
           isCurrentTurn: () => coordinator.isCurrent(control),
