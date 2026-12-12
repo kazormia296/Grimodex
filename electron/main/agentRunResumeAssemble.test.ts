@@ -614,6 +614,173 @@ it.each(["rejected", "superseded"] as const)(
   },
 );
 
+const updateReceipt = {
+  toolUseId: "call",
+  content: JSON.stringify({ id: "target" }),
+  summary: "Updated codex entry target",
+  tokensUsed: 7,
+  isError: false,
+};
+
+function updateFixture() {
+  const f = fixture();
+  f.input.ledger[0] = {
+    ...ledgerRow("call", "update_codex_entry"),
+    canonicalArgs: { id: " target ", name: "N" },
+    capabilityState: "consumed",
+    executionState: "committed",
+  };
+  f.input.checkpoint.conversation[0].results = [
+    { ...updateReceipt, exposure: [] },
+  ];
+  f.input.fixedTexts.fixed_executed = locales.en.alreadyExecuted;
+  f.interactionState.mockReturnValue("approved");
+  return f;
+}
+
+for (const history of [false, true]) {
+  it.each(["改名", "概要", "旧式の確定", "採用済み"])(
+    `更新（履歴=${history}）: %s は対象 ID だけで照合する`,
+    async (mode) => {
+      const { deps, input, interactionState } = updateFixture();
+      const adopted = mode === "採用済み";
+      if (mode === "概要")
+        input.ledger[0] = {
+          ...input.ledger[0],
+          canonicalArgs: { id: " target ", summary: "S" },
+        };
+      if (mode === "旧式の確定") interactionState.mockReturnValue("none");
+      input.checkpoint.phase = history ? "awaiting_response" : "batch";
+      const saved = adopted ? adoptedJa : updateReceipt;
+      input.checkpoint.conversation[0].results = [{ ...saved, exposure: [] }];
+      const result = await assembleBatchResume(deps, {
+        ...input,
+        adoptedCreateIds: adopted ? new Set(["call"]) : undefined,
+      });
+      if (result.kind !== "ok") throw new Error(result.reason);
+      const replace = !history && mode !== "旧式の確定";
+      expect(result.adoptedCreateIds).toEqual(
+        replace || adopted ? ["call"] : [],
+      );
+      expect(result.batch.turns[0].results).toStrictEqual([
+        replace
+          ? {
+              ...adoptedJa,
+              content: locales.en.alreadyExecuted,
+              summary: locales.en.alreadyExecuted,
+            }
+          : saved,
+      ]);
+      expect(deps.readCurrent).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["旧本文", { content: '{"id":"target","name":"N","type":"T"}' }],
+    ["旧要約", { summary: "Updated codex entry 'N'" }],
+    [
+      "別 ID",
+      { content: '{"id":"other"}', summary: "Updated codex entry other" },
+    ],
+    ["空 ID", { content: '{"id":""}', summary: "Updated codex entry " }],
+    ["別 execution", {}],
+    ["未消費", {}],
+    ["未確定", {}],
+    ["非空露出", { exposure: [exposedEntry] }],
+    ["basis", { basis: [] }],
+    ["計数", { tokensUsed: -1 }],
+    [
+      "common.error",
+      {
+        isError: true,
+        tokensUsed: 0,
+        content: "Error: An error occurred",
+        summary: "An error occurred",
+      },
+    ],
+    ["採用なし", {}],
+    ["action 不一致", {}],
+    ["固定文の計数", { tokensUsed: 1 }],
+    ["固定文の言語混在", { summary: locales.en.alreadyExecuted }],
+  ] as const)(
+    `更新（履歴=${history}）: %s を再利用も置換もしない`,
+    async (mode, patch) => {
+      const { deps, input, interactionState } = updateFixture();
+      const row = input.ledger[0];
+      if (mode === "空 ID")
+        input.ledger[0] = { ...row, canonicalArgs: { id: " " } };
+      if (mode === "別 execution")
+        input.ledger[0] = { ...row, executionId: "other" };
+      if (mode === "未消費")
+        input.ledger[0] = { ...row, capabilityState: "issued" };
+      if (mode === "未確定")
+        input.ledger[0] = { ...row, executionState: "pending" };
+      if (mode === "action 不一致") interactionState.mockReturnValue("none");
+      input.checkpoint.phase = history ? "awaiting_response" : "batch";
+      const fixed =
+        mode === "採用なし" ||
+        mode === "action 不一致" ||
+        mode.startsWith("固定文");
+      input.checkpoint.conversation[0].results = [
+        {
+          ...(fixed ? adoptedJa : updateReceipt),
+          ...(mode === "common.error" ? {} : { exposure: [] }),
+          ...patch,
+        },
+      ];
+      const result = await assembleBatchResume(deps, {
+        ...input,
+        adoptedCreateIds:
+          fixed && mode !== "採用なし" ? new Set(["call"]) : undefined,
+      });
+      expect(result).toEqual({
+        kind: "stop",
+        reason: ["非空露出", "basis", "common.error", "別 execution"].includes(
+          mode,
+        )
+          ? "records_incomplete"
+          : mode === "未確定"
+            ? "stop_and_show"
+            : "unverifiable_result",
+        markHidden: false,
+      });
+      expect(deps.readCurrent).not.toHaveBeenCalled();
+    },
+  );
+}
+
+it.each(["読み", "注入"])(
+  "更新とは別の%sが hidden なら回全体を止める",
+  async (mode) => {
+    const { deps, input } = updateFixture();
+    if (mode === "読み") {
+      input.ledger.push({
+        ...ledgerRow("read", "get_codex_entry"),
+        canonicalArgs: { id: "entry" },
+      });
+      const [turn] = input.checkpoint.conversation;
+      turn.toolUseIds.push("read");
+      turn.results.push(
+        saved("read", { exposure: [exposedEntry], basis: [codexBasis] }),
+      );
+      input.checkpoint.counters.totalCalls++;
+    } else {
+      input.checkpoint.injection = { items: [exposedEntry], unrecorded: false };
+    }
+    deps.readCurrent.mockResolvedValue({
+      kind: "ok",
+      now: { ...now, entries: [{ ...entryNow, contextMode: "hidden" }] },
+      current: new Map(),
+    });
+    expect(await assembleBatchResume(deps, input)).toEqual({
+      kind: "stop",
+      reason: "blocked_hidden",
+      markHidden: true,
+    });
+    expect(deps.readInteractionStates).not.toHaveBeenCalled();
+  },
+);
+
 const createdId =
   "codex-entry:agent-tool:b7722fa71055a196dba72014afe2485e0556f16f31960dd0cf592bed2d9bf62e";
 const name = 'N"\nX';
@@ -714,6 +881,50 @@ for (const history of [false, true]) {
     },
   );
 }
+
+it("同じ応答の作成と更新を別々の call として採用し、両方を再々開する", async () => {
+  const f = createResumeFixture("project", "assistant");
+  const id = 'E"\nX';
+  f.response("latest", [
+    { id: "call", name: "create_codex_entry", input: { name, type } },
+    {
+      id: "update",
+      name: "update_codex_entry",
+      input: { id: ` ${id} `, summary: "S" },
+    },
+    { id: "read", name: "get_scene", input: { sceneId: "s" } },
+  ]);
+  for (const result of [
+    receipt,
+    {
+      ...updateReceipt,
+      toolUseId: "update",
+      content: JSON.stringify({ id }),
+      summary: `Updated codex entry ${id}`,
+    },
+  ]) {
+    f.interaction(result.toolUseId, "approved");
+    f.commit(result.toolUseId);
+    f.cut({ kind: "tool_result", ...result, exposure: [] });
+  }
+  for (const [language, generation] of [
+    ["ja", 2],
+    ["en", 3],
+  ] as const) {
+    const batch = await f.resume(language, generation);
+    const summary = locales[language].alreadyExecuted;
+    const fixed = ["call", "update"].map((toolUseId) => ({
+      ...adoptedJa,
+      toolUseId,
+      content: summary,
+      summary,
+    }));
+    expect(batch.turns[0].results).toStrictEqual(fixed);
+    expect(f.checkpoint.conversation[0].results).toStrictEqual(
+      fixed.map((value) => ({ ...value, exposure: [] })),
+    );
+  }
+});
 
 it.each(["N\uFFFD", "N\uD800"])(
   "作成時の toWellFormed 後も台帳と全文一致する場合だけ採用する：%j",

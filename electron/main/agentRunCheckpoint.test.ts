@@ -134,6 +134,60 @@ const result = {
   tokensUsed: 0,
   contentOmitted: true,
 };
+it.each([
+  [
+    "日訳",
+    {
+      content: AGENT_RUN_FIXED_TEXT_LOCALES.ja.alreadyExecuted,
+      summary: AGENT_RUN_FIXED_TEXT_LOCALES.ja.alreadyExecuted,
+    },
+  ],
+  [
+    "英訳",
+    {
+      content: AGENT_RUN_FIXED_TEXT_LOCALES.en.alreadyExecuted,
+      summary: AGENT_RUN_FIXED_TEXT_LOCALES.en.alreadyExecuted,
+    },
+  ],
+  [
+    "basis",
+    { basis: [{ sourceKind: "codex_entry", sourceId: "e", version: "1" }] },
+  ],
+  ["空の basis", { basis: [] }],
+  [
+    "非空の露出",
+    {
+      exposure: [
+        { entryId: "e", entryVersion: 1, appliedPhases: [], released: false },
+      ],
+    },
+  ],
+] as const)("更新の新規 cut の %s は保存前に拒む", (_, patch) => {
+  const checkpoint = { ...w0, phase: "batch" as const, conversation: [entry] };
+  const batch = {
+    tools: new Map([["tool", { name: "update_codex_entry" }]]),
+    totalCalls: 1,
+    userQuestionCalls: 0,
+  };
+  const cut = {
+    kind: "tool_result" as const,
+    toolUseId: "tool",
+    summary: "Updated codex entry e",
+    content: '{"id":"e"}',
+    tokensUsed: 0,
+    isError: false,
+    exposure: [],
+  };
+  expect(
+    buildAgentRunCutCheckpoint(checkpoint, batch, { ...cut, ...patch }),
+  ).toBeUndefined();
+  expect(buildAgentRunCutCheckpoint(checkpoint, batch, cut)).toMatchObject({
+    checkpoint: {
+      conversation: [{ results: [{ content: cut.content, exposure: [] }] }],
+    },
+  });
+});
+
 it.each(Object.values(AGENT_RUN_FIXED_TEXT_LOCALES))(
   "作成の新規 cut に採用専用の固定文 $alreadyExecuted を保存しない",
   ({ alreadyExecuted }) => {
