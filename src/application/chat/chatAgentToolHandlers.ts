@@ -1,3 +1,4 @@
+import i18next from "i18next";
 import { runAgentLoop } from "@/features/chat/agent/runAgentLoopLazy";
 import {
   PROTECTED_TOOLS,
@@ -288,12 +289,17 @@ export function createChatResearchSubagentHandler({
         }
       }
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+      const redact = AGENT_RUN_NOTIFY_ENABLED;
+      const msg = redact
+        ? i18next.t("common.error")
+        : error instanceof Error
+          ? error.message
+          : String(error);
       return {
         toolCallId,
         name: RESEARCH_SUBAGENT_TOOL,
         content: null,
-        summary: `Research sub-agent failed: ${msg}`,
+        summary: redact ? msg : `Research sub-agent failed: ${msg}`,
         tokensUsed: 0,
         error: msg,
       };

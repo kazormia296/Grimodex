@@ -4,7 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolResult } from "@/features/chat/agent/agentTypes";
 import type { ChatIrUsedIds } from "@/features/chat/agent/chatTurnToolScope";
 import { formatAgentLoopToolResult } from "@/features/chat/agent/agentLoopResume";
-import { getResearchSubagentTools } from "@/features/chat/agent/toolDefinitions";
+import {
+  runAgentLoop,
+  type AgentLoopOptions,
+} from "@/features/chat/agent/agentLoop";
+import {
+  AGENT_TOOLS,
+  getResearchSubagentTools,
+} from "@/features/chat/agent/toolDefinitions";
 import { AGENT_RUN_TOOL_EXPOSURE } from "@/../electron/shared/agentRunToolExposure";
 import {
   ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
@@ -604,9 +611,87 @@ describe("createChatResearchSubagentHandler", () => {
     );
     send.mockRejectedValueOnce(new Error("送信失敗"));
     const failed = await run("run_research", "failed", task);
-    expect(failed?.error).toBe("送信失敗");
+    expect(failed?.error).toBe(i18next.t("common.error"));
     expect(failed).not.toHaveProperty("exposure");
   });
+
+  it.for(["送信", "監査保存"])(
+    "run_research 自身の%s失敗は通知時だけ親の記録と次の送信で定型文にする",
+    async (source, { onTestFinished }) => {
+      const audit = await import("@/features/ai-audit/api");
+      const { sendAgentMessage } = await import("@/features/chat/chatApi");
+      const failure = new DrizzleQueryError(
+        "insert into audit values (?)",
+        ["hidden-id"],
+        new Error("保存失敗"),
+      );
+      const begin = vi
+        .spyOn(audit, "beginAiAuditExecution")
+        .mockRejectedValue(failure);
+      onTestFinished(() => {
+        begin.mockRestore();
+      });
+      for (const notify of [false, true]) {
+        gate.notify = notify;
+        const { createTurn, send } = setup();
+        if (source === "監査保存")
+          send.mockImplementationOnce(sendAgentMessage);
+        else send.mockRejectedValueOnce(failure.message);
+        const run = createTurn();
+        const executeTool = vi.fn<AgentLoopOptions["executeTool"]>(
+          (name, id, params) => run(name, id, params)!,
+        );
+        const sendToLLM = vi
+          .fn<AgentLoopOptions["sendToLLM"]>()
+          .mockResolvedValueOnce({
+            blocks: [
+              {
+                type: "tool_use",
+                name: "run_research",
+                id: "child",
+                input: { task: "調査" },
+              },
+            ],
+            stopReason: "tool_use",
+          })
+          .mockResolvedValueOnce({ blocks: [], stopReason: "end_turn" });
+        const parent = await runAgentLoop({
+          messages: [],
+          tools: AGENT_TOOLS,
+          tokenBudget: 8_000,
+          sendToLLM,
+          executeTool,
+          onProgress: vi.fn(),
+          onTextChunk: vi.fn(),
+          callLimitMessage: "",
+          tokenBudgetMessage: "",
+        });
+        const error = notify ? i18next.t("common.error") : failure.message;
+        const summary = notify ? error : `Research sub-agent failed: ${error}`;
+        const result = executeTool.mock.settledResults[0]!.value;
+        const messages = sendToLLM.mock.calls[1]![0];
+        expect(result).toMatchObject({
+          content: null,
+          error,
+          summary,
+          tokensUsed: 0,
+        });
+        expect(result).not.toHaveProperty("exposure");
+        expect(parent.toolCallRecords[0]?.resultSummary).toBe(summary);
+        expect(messages).toContainEqual({
+          role: "tool_result",
+          toolUseId: "child",
+          content: `Error: ${error}`,
+          isError: true,
+        });
+        if (notify)
+          expect(JSON.stringify([result, messages])).not.toMatch(
+            /hidden-id|insert into|params/i,
+          );
+      }
+      expect(begin).toHaveBeenCalledTimes(source === "監査保存" ? 2 : 0);
+    },
+  );
 
   it("starts at most four research children per parent turn", async () => {
     const { createTurn, send } = setup();
