@@ -2,7 +2,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
-import { fetchProjectContext } from "@/features/project/contextAtoms";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { generateAiTreePlan } from "./generate";
 import { AiTreeDialog } from "./AiTreeDialog";
@@ -85,62 +84,6 @@ beforeEach(() => {
   }));
 });
 
-async function loseResponse() {
-  h.invoke.mockRejectedValueOnce(new Error("no response"));
-  await expect(runAiTreeGeneration(input)).rejects.toThrow("no response");
-  expect(h.push).not.toHaveBeenCalled();
-  return h.invoke.mock.calls[0][1].payload;
-}
-
-it("再押下は再生成せず同じ要求と作成 ID で受領と undo を回収する", async () => {
-  const first = await loseResponse();
-  const result = await runAiTreeGeneration(input);
-  expect(generateAiTreePlan).toHaveBeenCalledTimes(1);
-  expect(fetchProjectContext).toHaveBeenCalledTimes(1);
-  expect(h.invoke.mock.calls[1]).toEqual([
-    "ai_tree_dialog_apply",
-    { payload: first },
-  ]);
-  expect(result.createdIds).toEqual([first.creates[0].id]);
-  expect(result.undoId).toBe("journal");
-  expect(h.reload).toHaveBeenCalledTimes(1);
-  expect(h.push).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ undo: expect.any(Function) }),
-  );
-  await runAiTreeGeneration(input);
-  expect(generateAiTreePlan).toHaveBeenCalledTimes(2);
-});
-
-it("再送の確定失敗後は新規生成する", async () => {
-  const first = await loseResponse();
-  h.invoke.mockRejectedValueOnce({ outcome: "failed" });
-  await expect(runAiTreeGeneration(input)).rejects.toMatchObject({
-    outcome: "failed",
-  });
-  await runAiTreeGeneration(input);
-  expect(generateAiTreePlan).toHaveBeenCalledTimes(2);
-  expect(h.invoke.mock.calls[1][1].payload).toEqual(first);
-  expect(h.invoke.mock.calls[2][1].payload.requestId).not.toBe(first.requestId);
-});
-
-it.each(["instruction", "projectId"])(
-  "%s が異なれば新規生成する",
-  async (field) => {
-    const first = await loseResponse();
-    if (field === "projectId") publishCurrentProjectId("p2");
-    await runAiTreeGeneration(
-      field === "instruction" ? { ...input, instruction: "別案" } : input,
-    );
-    expect(generateAiTreePlan).toHaveBeenCalledTimes(2);
-    expect(h.invoke.mock.calls[1][1].payload.requestId).not.toBe(
-      first.requestId,
-    );
-    publishCurrentProjectId("p");
-    await runAiTreeGeneration(input);
-    expect(h.invoke.mock.calls[2][1].payload).toEqual(first);
-  },
-);
-
 it("未確定がなければ一度で生成と適用が完了する", async () => {
   await expect(runAiTreeGeneration(input)).resolves.toMatchObject({
     undoId: "journal",
@@ -202,24 +145,7 @@ it("配下に残った対象は改名・移動できる", async () => {
   expect(h.invoke).toHaveBeenCalledTimes(1);
 });
 
-it("未確定後に対象が範囲外に移っても初回の版と配置で再送する", async () => {
-  h.nodes = tree("F");
-  vi.mocked(generateAiTreePlan).mockResolvedValue({
-    kind: "reorganize",
-    ops: [move],
-  });
-  h.invoke.mockRejectedValueOnce(new Error("no response"));
-  await expect(runAiTreeGeneration(reorganize)).rejects.toThrow("no response");
-  h.nodes = tree("G", 3);
-  await expect(runAiTreeGeneration(reorganize)).resolves.toMatchObject({
-    undoId: "journal",
-  });
-  expect(generateAiTreePlan).toHaveBeenCalledTimes(1);
-  expect(h.invoke.mock.calls[1]).toEqual(h.invoke.mock.calls[0]);
-  expect(h.push).toHaveBeenCalledTimes(1);
-});
-
-it("AiTreeDialog の生成ボタンを再度押すと同じ要求で完了する", async () => {
+it("応答が返らないエラーの後に生成ボタンを再度押すと新しい計画を生成し、新しい requestId で適用する", async () => {
   const onClose = vi.fn();
   h.invoke.mockRejectedValueOnce(new Error("no response"));
   render(
@@ -234,8 +160,14 @@ it("AiTreeDialog の生成ボタンを再度押すと同じ要求で完了する
     expect(button.hasAttribute("disabled")).toBe(false);
   });
   expect(onClose).not.toHaveBeenCalled();
+  expect(h.push).not.toHaveBeenCalled();
   fireEvent.click(button);
   await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-  expect(generateAiTreePlan).toHaveBeenCalledTimes(1);
-  expect(h.invoke.mock.calls[1]).toEqual(h.invoke.mock.calls[0]);
+  expect(generateAiTreePlan).toHaveBeenCalledTimes(2);
+  expect(h.invoke).toHaveBeenCalledTimes(2);
+  const [[, first], [command, second]] = h.invoke.mock.calls;
+  expect(command).toBe("ai_tree_dialog_apply");
+  expect(second.payload.requestId).toEqual(expect.any(String));
+  expect(second.payload.requestId).not.toBe(first.payload.requestId);
+  expect(h.push).toHaveBeenCalledTimes(1);
 });
