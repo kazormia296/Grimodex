@@ -5,8 +5,9 @@
 //! 1. acquires a shared lease and inspects the live DB
 //! 2. on upgrade: drops shared, takes exclusive, re-inspects, and refuses while
 //!    another connection is attached to the live DB (`live_db_watch`)
-//! 3. creates a checksummed migration snapshot under `backups/migrations/`
-//! 4. migrates a staged copy, seals it, and records an installed-image digest
+//! 3. stages the live image, then writes a scrubbed, checksummed snapshot
+//!    from the same capture under `backups/migrations/`
+//! 4. migrates the staged image, seals it, and records an installed-image digest
 //!    from that sealed staged file
 //! 5. takes the live DB exclusively (refusing if somebody else attached or
 //!    committed meanwhile) and atomically replaces it; post-replace failures **while exclusive
@@ -38,6 +39,11 @@ use grimodex_core::SCHEMA_VERSION;
 
 pub(crate) mod live_db_watch;
 use live_db_watch::LiveDbWatch;
+
+#[cfg(test)]
+use agent_runs_snapshot_tests::remove_file;
+#[cfg(not(test))]
+use std::fs::remove_file;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failpoint {
@@ -375,6 +381,9 @@ fn shadow_migrate(
     failpoint: Option<Failpoint>,
 ) -> Result<WorkspaceOpenDbOutcome, MigrationSupervisorError> {
     let exclusive = workspace_lease::acquire_exclusive_for_migration(workspace)?;
+    if let Err(error) = cleanup_orphaned_staging_files(&exclusive, db_path) {
+        return disposition_pre_replace_failure(workspace, error);
+    }
 
     // Exclusive 取得後に再検査 — inspect→exclusive の間に状態が変わり得る。
     let inspection = match inspect_workspace_schema(workspace, db_path) {
@@ -423,50 +432,47 @@ fn shadow_migrate(
         }
     };
 
-    let snapshot = match create_migration_snapshot(workspace, watch.connection(), &inspection) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            drop(exclusive);
-            return disposition_pre_replace_failure(workspace, error);
-        }
-    };
-    if let Err(error) = hit_failpoint(failpoint, Failpoint::AfterSnapshot) {
-        drop(exclusive);
-        return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
-    }
-
-    if failpoint == Some(Failpoint::ChecksumMismatch) {
-        drop(exclusive);
-        return Ok(WorkspaceOpenDbOutcome::SafeMode {
-            reason: format!(
-                "WORKSPACE_SAFE_MODE: MIGRATION_SNAPSHOT_CHECKSUM_FAILED; snapshot={}",
-                snapshot.db_path.display()
-            ),
-            available_backups: list_recovery_candidates(workspace),
-        });
-    }
-    if let Err(error) = verify_snapshot_checksum(&snapshot) {
-        drop(exclusive);
-        return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
-    }
-
     let staged = sibling(db_path, &format!(".migration-{}", Uuid::new_v4()));
+    // Keep the private permissions previously inherited from the snapshot.
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.write(true).create_new(true).open(&staged)?;
     let mut staged_cleanup = Cleanup::new(staged.clone());
-    if let Err(error) = fs::copy(&snapshot.db_path, &staged) {
-        drop(exclusive);
-        return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
-    }
-    if let Err(error) = remove_db_sidecars(&staged) {
-        drop(exclusive);
-        return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
-    }
-    if let Err(error) = hit_failpoint(failpoint, Failpoint::AfterStagedCopy) {
-        drop(exclusive);
-        return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
-    }
-
+    #[cfg(unix)]
+    let reserved = file.metadata()?;
+    drop(file);
+    let snapshot = match create_migration_snapshot(
+        workspace,
+        watch.connection(),
+        &inspection,
+        &staged,
+        #[cfg(unix)]
+        reserved,
+        failpoint,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return disposition_pre_replace_failure(workspace, error),
+    };
+    #[cfg(test)]
+    agent_runs_snapshot_tests::after_snapshot(&staged);
     let migrate_result = (|| -> Result<InstalledImageToken, MigrationSupervisorError> {
-        let db = Database::new(&staged)?;
+        hit_failpoint(failpoint, Failpoint::AfterSnapshot)?;
+        if failpoint == Some(Failpoint::ChecksumMismatch) {
+            return Err(MigrationSupervisorError::Message(
+                "MIGRATION_SNAPSHOT_CHECKSUM_FAILED".into(),
+            ));
+        }
+        verify_snapshot_checksum(&snapshot)?;
+        if staged_digest(&staged)? != snapshot.staged_digest {
+            return Err(MigrationSupervisorError::Message(
+                "MIGRATION_SOURCE_INTEGRITY_FAILED: invalid staged image".into(),
+            ));
+        }
+        let db = Database::open_existing(existing_image(&staged)?)?;
         #[cfg(feature = "test-failpoints")]
         install_scene_ref_repair_failpoint(&db, failpoint)?;
         db.migrate_for_restore_preflight()?;
@@ -477,65 +483,53 @@ fn shadow_migrate(
         db.with_conn(|conn| crate::write_clock::rotate_db_lineage(conn).map(drop))
             .map_err(MigrationSupervisorError::from)?;
         verify_migrated_db(&staged)?;
-        // Seal staged before publish so live replace never carries WAL/SHM.
+        // Last close checkpoints the verified image; sealing must preserve it.
         drop(db);
+        let verified_digest = staged_digest(&staged)?;
+        #[cfg(test)]
+        agent_runs_snapshot_tests::before_seal(&staged);
         seal_sqlite_image(&staged)?;
         // Capture CAS token from the sealed staged image *before* live replace so
         // post-replace seal/sync is not required to know what we installed.
-        installed_image_token_from_sealed(
+        let installed = installed_image_token_from_sealed(
             &staged,
             SCHEMA_VERSION,
             Some(snapshot.migration_id.clone()),
-        )
+        )?;
+        hit_failpoint(failpoint, Failpoint::AfterMigrate)?;
+
+        #[cfg(feature = "test-failpoints")]
+        if failpoint == Some(Failpoint::ForeignCommitBeforeReplace) {
+            rusqlite::Connection::open(db_path)?.execute_batch("CREATE TABLE foreign_commit(x)")?;
+        }
+
+        let held = watch.lock_for_replacement()?;
+        #[cfg(test)]
+        agent_runs_snapshot_tests::before_replace(&staged);
+        if staged_digest(&staged)? != installed.digest || verified_digest != installed.digest {
+            return Err(MigrationSupervisorError::Message(
+                "MIGRATION_STAGED_CONFLICT: sealed image changed".into(),
+            ));
+        }
+        // Windows cannot rename over an open file. Elsewhere keep the lock through replace.
+        #[cfg(windows)]
+        drop(held);
+        remove_db_sidecars(db_path)?;
+        atomic_replace(&staged, db_path)?;
+        #[cfg(not(windows))]
+        drop(held);
+        Ok(installed)
     })();
     let installed = match migrate_result {
         Ok(token) => token,
         Err(error) => {
-            drop(exclusive);
-            return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
-        }
-    };
-    if let Err(error) = hit_failpoint(failpoint, Failpoint::AfterMigrate) {
-        drop(exclusive);
-        return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
-    }
-
-    #[cfg(feature = "test-failpoints")]
-    if failpoint == Some(Failpoint::ForeignCommitBeforeReplace) {
-        rusqlite::Connection::open(db_path)?.execute_batch("CREATE TABLE foreign_commit(x)")?;
-    }
-
-    // Seal live image before any replacement. Rollback source is the verified
-    // migration snapshot (not a raw main-file copy that can omit WAL frames).
-    let held = match watch.lock_for_replacement() {
-        Ok(held) => held,
-        Err(error) => {
-            drop(exclusive);
             return match error {
                 MigrationSupervisorError::DatabaseInUse => Err(error),
                 error => safe_mode_after_snapshot(workspace, &snapshot, error.to_string()),
             };
         }
     };
-    // Windows cannot delete or rename over a file this process has open, so the
-    // lock ends here there. Elsewhere it lasts until the new image is in place.
-    let held = if cfg!(windows) {
-        drop(held);
-        None
-    } else {
-        Some(held)
-    };
-    if let Err(error) = remove_db_sidecars(db_path) {
-        drop(exclusive);
-        return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
-    }
-
-    if let Err(error) = atomic_replace(&staged, db_path) {
-        drop(exclusive);
-        return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
-    }
     staged_cleanup.disarm();
-    drop(held);
 
     // --- LiveReplaced: failures while exclusive is still held roll back from
     // the verified snapshot. After exclusive→shared handoff, never blind-rollback.
@@ -711,7 +705,7 @@ pub fn installed_image_token_from_sealed(
     schema_version: i32,
     migration_id: Option<String>,
 ) -> Result<InstalledImageToken, MigrationSupervisorError> {
-    let digest = sha256_file(sealed_path).map_err(|error| {
+    let digest = sha256_file(existing_image(sealed_path)?).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -951,6 +945,7 @@ fn rollback_after_live_replaced(
 }
 
 struct SnapshotArtifacts {
+    staged_digest: String,
     db_path: PathBuf,
     manifest_path: PathBuf,
     sha256: String,
@@ -961,6 +956,9 @@ fn create_migration_snapshot(
     workspace: &Path,
     live: &rusqlite::Connection,
     inspection: &WorkspaceSchemaInspection,
+    staged: &Path,
+    #[cfg(unix)] reserved: fs::Metadata,
+    failpoint: Option<Failpoint>,
 ) -> Result<SnapshotArtifacts, MigrationSupervisorError> {
     let migrations_dir = workspace.join("backups/migrations");
     fs::create_dir_all(&migrations_dir)?;
@@ -983,6 +981,39 @@ fn create_migration_snapshot(
     // A pre-migration copy keeps derived tables that older schemas may lack.
     live_db_watch::checkpoint_truncate(live)?;
     let snapshot = crate::SnapshotCopy::capture(live)?;
+    // Scrubbing mutates the capture, so stage the future live DB first.
+    #[cfg(test)]
+    agent_runs_snapshot_tests::before_staged_write(staged);
+    snapshot.write_unscrubbed(staged)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !fs::symlink_metadata(staged).is_ok_and(|image| {
+            image.is_file()
+                && (image.dev(), image.ino()) == (reserved.dev(), reserved.ino())
+                && image.mode() & 0o077 == 0
+        }) {
+            return Err(MigrationSupervisorError::Message(
+                "MIGRATION_SOURCE_INTEGRITY_FAILED: staged image was replaced".into(),
+            ));
+        }
+    }
+    hit_failpoint(failpoint, Failpoint::AfterStagedCopy)?;
+    #[cfg(test)]
+    agent_runs_snapshot_tests::after_staged_copy(staged);
+    let image = Database::open_existing(existing_image(staged)?)?;
+    if !snapshot.matches_staged_counts(&image)? {
+        return Err(MigrationSupervisorError::Message(
+            "MIGRATION_SOURCE_INTEGRITY_FAILED: staged image differs from capture".into(),
+        ));
+    }
+    if let Some(error) = image.quick_check()? {
+        return Err(MigrationSupervisorError::Message(format!(
+            "MIGRATION_SOURCE_INTEGRITY_FAILED: staged quick_check failed: {error}"
+        )));
+    }
+    drop(image);
+    let staged_digest = staged_digest(staged)?;
     snapshot.write_scrubbed(&pending.path)?;
     if let Some(error) = Database::new(&pending.path)?.quick_check()? {
         return Err(MigrationSupervisorError::Message(format!(
@@ -1013,6 +1044,7 @@ fn create_migration_snapshot(
     write_json_atomic(&manifest_path, &manifest)?;
 
     Ok(SnapshotArtifacts {
+        staged_digest,
         db_path: snap_path,
         manifest_path,
         sha256,
@@ -1106,7 +1138,7 @@ fn live_invariants_ok(db_path: &Path) -> Result<bool, MigrationSupervisorError> 
 
 /// Shared post-migrate verification used by Migration Supervisor and restore preflight.
 pub fn verify_migrated_db(path: &Path) -> anyhow::Result<()> {
-    let db = Database::new(path)?;
+    let db = Database::open_existing(existing_image(path)?)?;
     let version: i32 =
         db.with_conn(|conn| Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?))?;
     anyhow::ensure!(
@@ -1125,7 +1157,7 @@ pub fn verify_migrated_db(path: &Path) -> anyhow::Result<()> {
     })?;
     anyhow::ensure!(fk_violations == 0, "foreign_key_check reported violations");
     drop(db);
-    let _reopen = Database::new(path)?;
+    let _reopen = Database::open_existing(existing_image(path)?)?;
     Ok(())
 }
 
@@ -1200,7 +1232,10 @@ fn available_bytes(path: &Path) -> Option<u64> {
 /// sync the main DB file.
 pub fn seal_sqlite_image(db_path: &Path) -> Result<(), MigrationSupervisorError> {
     {
-        let conn = rusqlite::Connection::open(db_path)?;
+        let conn = rusqlite::Connection::open_with_flags(
+            existing_image(db_path)?,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
         let (busy, _log, _checkpointed): (i64, i64, i64) =
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -1290,6 +1325,25 @@ fn park_subprocess_failpoint_if_requested(
     }
 }
 
+fn existing_image(path: &Path) -> io::Result<&Path> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(io::Error::other("MIGRATION_STAGED_CONFLICT: invalid image"));
+    }
+    Ok(path)
+}
+
+fn staged_digest(path: &Path) -> io::Result<String> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        match fs::symlink_metadata(sidecar(path, suffix)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+            Ok(_) => return Err(io::Error::other("MIGRATION_STAGED_CONFLICT: sidecar")),
+        }
+    }
+    sha256_file(existing_image(path)?)
+}
+
 fn sha256_file(path: &Path) -> io::Result<String> {
     sha256_reader(&mut File::open(path)?)
 }
@@ -1355,7 +1409,7 @@ fn remove_db_sidecars(db_path: &Path) -> io::Result<()> {
 }
 
 fn remove_path_not_found_ok(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
+    match remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -1441,6 +1495,129 @@ pub fn list_recovery_candidates(workspace: &Path) -> Vec<BackupInfo> {
     out
 }
 
+fn cleanup_orphaned_staging_files(
+    lease: &WorkspaceLease,
+    db_path: &Path,
+) -> Result<(), MigrationSupervisorError> {
+    fn identity(_path: &Path, meta: &fs::Metadata) -> io::Result<((u64, u64), u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(((meta.dev(), meta.ino()), meta.nlink()))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFileInformationByHandle, FILE_FLAG_OPEN_REPARSE_POINT,
+            };
+            let mut options = File::options();
+            if meta.is_symlink() {
+                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            let file = options.read(true).open(_path)?;
+            let mut info = std::mem::MaybeUninit::uninit();
+            // SAFETY: file owns the handle; only success initializes the output.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) }
+                == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let info = unsafe { info.assume_init() };
+            let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            let id = (info.dwVolumeSerialNumber.into(), index);
+            Ok((id, info.nNumberOfLinks.into()))
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(io::Error::other("file identity unavailable"))
+    }
+
+    if lease.mode() != workspace_lease::LeaseMode::Exclusive {
+        return Err(io::Error::other("MIGRATION_CLEANUP_REQUIRES_EXCLUSIVE").into());
+    }
+    if !fs::symlink_metadata(db_path)?.is_file() {
+        return Err(MigrationSupervisorError::Message(
+            "MIGRATION_LIVE_NOT_REGULAR: refusing staging cleanup".into(),
+        ));
+    }
+    // SQLite may name sidecars after the resolved target. Compare identities, not paths.
+    let mut protected = Vec::new();
+    for base in [db_path, &fs::canonicalize(db_path)?] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let path = sidecar(base, suffix);
+            let meta = match fs::symlink_metadata(&path) {
+                Err(e) if !suffix.is_empty() && e.kind() == io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            protected.push(identity(&path, &meta)?);
+            if meta.is_symlink() {
+                protected.push(identity(&path, &fs::metadata(&path)?)?);
+            }
+        }
+    }
+    // If replacement could strand a live hard link, inspecting aliases is mandatory.
+    let check_alias = protected.iter().any(|&(_, links)| links == 2);
+    let remove_if_staged = |entry: fs::DirEntry| -> io::Result<()> {
+        let name = entry.file_name();
+        let Some((id, suffix)) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("grimodex.db.migration-"))
+            .and_then(|tail| tail.split_at_checked(36))
+        else {
+            return Ok(());
+        };
+        if !matches!(suffix, "" | "-wal" | "-shm" | "-journal") || Uuid::try_parse(id).is_err() {
+            return Ok(());
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_file() {
+            tracing::warn!("migration: skipping non-regular staging entry");
+            return Ok(());
+        }
+        let (id, links) = identity(&path, &meta)?;
+        let aliases_live = protected.iter().any(|&(live, _)| live == id);
+        if check_alias && aliases_live && links == 2 {
+            return Err(io::Error::other(
+                "MIGRATION_LIVE_ALIAS: refusing replacement",
+            ));
+        }
+        if links != 1 || aliases_live {
+            tracing::warn!("migration: skipping hard-linked staging entry or live DB alias");
+            return Ok(());
+        }
+        remove_staging_file(&path);
+        Ok(())
+    };
+
+    let workspace = lease
+        .path()
+        .parent()
+        .ok_or_else(|| io::Error::other("missing workspace for staging cleanup"))?;
+    let entries = match fs::read_dir(workspace) {
+        Err(error) if !check_alias => {
+            tracing::warn!("migration: cannot list staging files: {error}");
+            return Ok(());
+        }
+        result => result?,
+    };
+    for entry in entries {
+        match entry.and_then(remove_if_staged) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) if check_alias => return Err(e.into()),
+            Err(e) => tracing::warn!("migration: cannot inspect staging entry: {e}"),
+        }
+    }
+    Ok(())
+}
+
+fn remove_staging_file(path: &Path) {
+    if let Err(error) = remove_path_not_found_ok(path) {
+        tracing::warn!("migration: cannot remove {}: {error}", path.display());
+    }
+}
+
 struct Cleanup {
     path: PathBuf,
     armed: bool,
@@ -1458,8 +1635,9 @@ impl Cleanup {
 impl Drop for Cleanup {
     fn drop(&mut self) {
         if self.armed {
-            let _ = fs::remove_file(&self.path);
-            let _ = remove_db_sidecars(&self.path);
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                remove_staging_file(&sidecar(&self.path, suffix));
+            }
         }
     }
 }
@@ -1559,13 +1737,122 @@ mod agent_runs_snapshot_tests {
         drop(seed_snapshot_contents(&live));
         let inspection = inspect_workspace_schema(&dir, &live).expect("inspect live");
         let source = rusqlite::Connection::open(&live).expect("open live");
-        let snapshot = create_migration_snapshot(&dir, &source, &inspection).expect("snapshot");
+        let staged = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        #[cfg(unix)]
+        let reserved = {
+            use std::os::unix::fs::OpenOptionsExt;
+            File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&staged)
+                .unwrap()
+                .metadata()
+                .unwrap()
+        };
+        let snapshot = create_migration_snapshot(
+            &dir,
+            &source,
+            &inspection,
+            &staged,
+            #[cfg(unix)]
+            reserved,
+            None,
+        )
+        .expect("snapshot");
         drop(source);
 
+        assert_snapshot_body_bytes(&staged, true);
         assert_scrubbed_snapshot(&snapshot.db_path);
         verify_snapshot_checksum(&snapshot).expect("checksum reflects scrubbed bytes");
         assert_snapshot_body_bytes(&live, true);
         fs::remove_dir_all(dir).expect("clean migration fixture");
+    }
+
+    fn run_contents(
+        conn: &rusqlite::Connection,
+    ) -> anyhow::Result<Vec<Vec<rusqlite::types::Value>>> {
+        let mut rows = Vec::new();
+        for sql in [
+            "SELECT run_id, status, interrupt_reason, resumable, not_resumable_reason,
+                    checkpoint, checkpoint_step, checkpoint_digest, tool_call_ledger
+             FROM agent_runs ORDER BY run_id",
+            "SELECT run_id, interaction_id, request, resolution, target_basis
+             FROM agent_run_interactions ORDER BY run_id, interaction_id",
+            "SELECT run_id, step_number, parts_json FROM mastra_message_parts
+             WHERE run_id IS NOT NULL ORDER BY run_id, step_number",
+        ] {
+            let mut statement = conn.prepare(sql)?;
+            let columns = statement.column_count();
+            let mut result = statement.query([])?;
+            while let Some(row) = result.next()? {
+                rows.push(
+                    (0..columns)
+                        .map(|i| row.get(i))
+                        .collect::<rusqlite::Result<_>>()?,
+                );
+            }
+        }
+        Ok(rows)
+    }
+
+    #[test]
+    fn agent_runs_survive_schema_upgrade_migration() {
+        let dir = temp_workspace();
+        let live = dir.join("grimodex.db");
+        let db = seed_snapshot_contents(&live);
+        let previous = SCHEMA_VERSION - 1;
+        db.with_conn(|conn| Ok(conn.pragma_update(None, "user_version", previous)?))
+            .expect("set previous schema marker");
+        let before = db.with_conn(run_contents).expect("read original runs");
+        drop(db);
+
+        let outcome = open_or_migrate_workspace_db(&dir).expect("open workspace");
+        let WorkspaceOpenDbOutcome::Migrated {
+            opened,
+            from_schema,
+            to_schema,
+            receipt_path,
+        } = outcome
+        else {
+            panic!("expected schema upgrade, got {outcome:?}");
+        };
+        assert_eq!((from_schema, to_schema), (previous, SCHEMA_VERSION));
+        let after = opened
+            .database
+            .with_conn(run_contents)
+            .expect("read migrated runs");
+        drop(opened);
+
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(receipt_path).expect("read receipt"))
+                .expect("receipt JSON");
+        let snapshot = dir
+            .join("backups/migrations")
+            .join(receipt["snapshot"].as_str().expect("snapshot name"));
+        assert_scrubbed_snapshot(&snapshot);
+        fs::remove_dir_all(dir).expect("clean migration fixture");
+        assert_eq!(after, before, "only the backup should be scrubbed");
+    }
+
+    fn assert_no_staging_or_copied_bodies(workspace: &Path) {
+        let mut dirs = vec![workspace.to_owned()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).expect("list fixture") {
+                let path = entry.expect("fixture entry").path();
+                let relative = path.strip_prefix(workspace).expect("workspace file");
+                let name = relative.to_str().expect("fixture name");
+                assert!(!name.starts_with("grimodex.db.migration-"), "{name}");
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if !matches!(
+                    name,
+                    "grimodex.db" | "grimodex.db-wal" | "grimodex.db-shm" | "grimodex.db-journal"
+                ) {
+                    assert_snapshot_body_bytes(&path, false);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1573,28 +1860,735 @@ mod agent_runs_snapshot_tests {
         let dir = temp_workspace();
         let live = dir.join("grimodex.db");
         let db = seed_snapshot_contents(&live);
-        db.with_conn(|conn| Ok(conn.execute_batch("DROP TABLE agent_run_interactions")?))
-            .expect("break scrub schema");
+        db.with_conn(|conn| {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)?;
+            Ok(conn.execute_batch("DROP TABLE agent_run_interactions")?)
+        })
+        .expect("break scrub schema");
         drop(db);
 
-        let inspection = inspect_workspace_schema(&dir, &live).expect("inspect live");
-        let source = rusqlite::Connection::open(&live).expect("open live");
-        let Err(error) = create_migration_snapshot(&dir, &source, &inspection) else {
-            panic!("scrub must fail");
+        let outcome = open_or_migrate_workspace_db(&dir).expect("open workspace");
+        let WorkspaceOpenDbOutcome::SafeMode { reason, .. } = outcome else {
+            panic!("scrub must fail, got {outcome:?}");
         };
         assert!(
-            error
-                .to_string()
-                .contains("AGENT_RUN_SNAPSHOT_SCRUB_FAILED"),
-            "{error}"
+            reason.contains("AGENT_RUN_SNAPSHOT_SCRUB_FAILED"),
+            "{reason}"
         );
         assert!(live.is_file());
+        assert_no_staging_or_copied_bodies(&dir);
         assert_eq!(
             fs::read_dir(dir.join("backups/migrations"))
                 .expect("list snapshots")
                 .count(),
             0
         );
+        fs::remove_dir_all(dir).expect("clean migration fixture");
+    }
+
+    #[cfg(feature = "test-failpoints")]
+    #[test]
+    fn agent_runs_migration_failure_removes_staged_bodies() {
+        for point in [
+            Failpoint::AfterStagedCopy,
+            Failpoint::AfterSnapshot,
+            Failpoint::AfterMigrate,
+        ] {
+            let dir = temp_workspace();
+            let live = dir.join("grimodex.db");
+            let db = seed_snapshot_contents(&live);
+            db.with_conn(|conn| {
+                Ok(conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)?)
+            })
+            .expect("set previous schema marker");
+            drop(db);
+
+            let outcome = open_or_migrate_workspace_db_with_failpoint(&dir, Some(point))
+                .expect("open workspace");
+            let WorkspaceOpenDbOutcome::SafeMode {
+                reason,
+                available_backups,
+            } = outcome
+            else {
+                panic!("expected SafeMode at {point:?}, got {outcome:?}");
+            };
+            assert!(reason.contains(point.as_str()), "{reason}");
+            assert_snapshot_body_bytes(&live, true);
+            assert_no_staging_or_copied_bodies(&dir);
+            assert_eq!(
+                available_backups.iter().any(|b| b.format == "migration-db"),
+                point != Failpoint::AfterStagedCopy,
+                "the staged image must be written before publishing the snapshot"
+            );
+            fs::remove_dir_all(dir).expect("clean migration fixture");
+        }
+    }
+
+    use std::cell::Cell;
+
+    type StagedHook = Cell<Option<fn(&Path)>>;
+    thread_local! {
+        static BEFORE_STAGED_WRITE: StagedHook = const { Cell::new(None) };
+        static AFTER_STAGED_COPY: StagedHook = const { Cell::new(None) };
+        static AFTER_SNAPSHOT: StagedHook = const { Cell::new(None) };
+        static BEFORE_SEAL: StagedHook = const { Cell::new(None) };
+        static BEFORE_REPLACE: StagedHook = const { Cell::new(None) };
+        static BLOCK_REMOVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn before_staged_write(path: &Path) {
+        if let Some(change) = BEFORE_STAGED_WRITE.take() {
+            change(path);
+        }
+    }
+
+    pub(super) fn after_staged_copy(path: &Path) {
+        if let Some(change) = AFTER_STAGED_COPY.take() {
+            change(path);
+        }
+    }
+
+    pub(super) fn after_snapshot(path: &Path) {
+        if let Some(change) = AFTER_SNAPSHOT.take() {
+            change(path);
+        }
+    }
+
+    pub(super) fn before_seal(path: &Path) {
+        if let Some(change) = BEFORE_SEAL.take() {
+            change(path);
+        }
+    }
+
+    pub(super) fn before_replace(path: &Path) {
+        if let Some(change) = BEFORE_REPLACE.take() {
+            change(path);
+        }
+    }
+
+    pub(super) fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        // Sealing also tries to unlink already-absent sidecars; keep their NotFound.
+        if BLOCK_REMOVE.get()
+            && path.exists()
+            && path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("grimodex.db.migration-")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "blocked staging unlink",
+            ));
+        }
+        fs::remove_file(path)
+    }
+
+    fn previous_workspace() -> (PathBuf, PathBuf) {
+        let dir = temp_workspace();
+        let live = dir.join("grimodex.db");
+        let db = seed_snapshot_contents(&live);
+        db.with_conn(|conn| Ok(conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)?))
+            .expect("previous version");
+        (dir, live)
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn agent_runs_migration_guard_live_symlink_preserves_target_and_orphans() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+        let (dir, live) = previous_workspace();
+        rusqlite::Connection::open(&live)
+            .unwrap()
+            .pragma_update(None, "journal_mode", "DELETE")
+            .unwrap();
+        let target = dir.join(format!("grimodex.db.migration-{}", Uuid::new_v4()));
+        // A journal belonging to the target can stop SQLite before orphan cleanup.
+        let orphan = dir.join(format!("grimodex.db.migration-{}-journal", Uuid::new_v4()));
+        fs::rename(&live, &target).unwrap();
+        fs::write(&orphan, b"reserved").unwrap();
+        let before = sha256_file(&target).unwrap();
+        if let Err(error) = symlink(&target, &live) {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(1314) {
+                fs::remove_dir_all(dir).unwrap();
+                return; // Creating symlinks requires Developer Mode or the symlink privilege.
+            }
+            panic!("create symlink: {error}");
+        }
+        assert_eq!(fs::read_link(&live).unwrap(), target);
+        let result = open_or_migrate_workspace_db(&dir);
+        assert!(
+            matches!(&result, Ok(WorkspaceOpenDbOutcome::SafeMode { reason, .. })
+                if reason.contains("MIGRATION_LIVE_NOT_REGULAR")),
+            "cleanup guard not reached: {result:?}"
+        );
+        assert!(live.is_symlink() && target.is_file(), "{result:?}");
+        assert_eq!(sha256_file(&target).unwrap(), before);
+        assert_eq!(fs::read(orphan).unwrap(), b"reserved");
+        assert_snapshot_body_bytes(&target, true);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn agent_runs_migration_guard_exclusive_cleanup_refuses_live_link_with_wal() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+        let dir = temp_workspace();
+        let live = dir.join("grimodex.db");
+        let target = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        let db = seed_snapshot_contents(&target);
+        let before = db.with_conn(run_contents).unwrap();
+        if let Err(error) = symlink(&target, &live) {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(1314) {
+                drop(db);
+                fs::remove_dir_all(dir).unwrap();
+                return;
+            }
+            panic!("create symlink: {error}");
+        }
+        let link = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        let orphan = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        symlink(&target, &link).unwrap();
+        fs::write(&orphan, b"orphan").unwrap();
+        // Keep a writer open: the current runs still depend on the target's WAL.
+        let exclusive = workspace_lease::acquire_exclusive_for_migration(&dir).unwrap();
+        let error = cleanup_orphaned_staging_files(&exclusive, &live).unwrap_err();
+        assert!(error.to_string().contains("MIGRATION_LIVE_NOT_REGULAR"));
+        assert_eq!(db.with_conn(run_contents).unwrap(), before);
+        assert!(live.is_symlink() && link.is_symlink() && target.is_file());
+        for suffix in ["-wal", "-shm"] {
+            assert!(sidecar(&target, suffix).is_file());
+        }
+        assert_eq!(fs::read(orphan).unwrap(), b"orphan");
+        drop(exclusive);
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_runs_migration_guard_live_journal_survives_cleanup() {
+        use std::os::unix::fs::symlink;
+        let (dir, live) = previous_workspace();
+        let target = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        let journal = sidecar(&target, "-journal");
+        fs::rename(&live, &target).unwrap();
+        symlink(&target, &live).unwrap();
+        fs::write(&journal, b"hot journal").unwrap();
+        let exclusive = workspace_lease::acquire_exclusive_for_migration(&dir).unwrap();
+        let error = cleanup_orphaned_staging_files(&exclusive, &live).unwrap_err();
+        assert!(error.to_string().contains("MIGRATION_LIVE_NOT_REGULAR"));
+        assert_eq!(fs::read(&journal).unwrap(), b"hot journal");
+
+        // A regular live DB with only its journal linked reaches the identity check.
+        fs::rename(&target, &live).unwrap();
+        symlink(&journal, sidecar(&live, "-journal")).unwrap();
+        cleanup_orphaned_staging_files(&exclusive, &live).unwrap();
+        assert_eq!(fs::read(&journal).unwrap(), b"hot journal");
+        drop(exclusive);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_runs_migration_guard_live_sidecar_aliases_survive_cleanup() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_workspace();
+        let live = dir.join("grimodex.db");
+        fs::write(&live, b"live").unwrap();
+        let exclusive = workspace_lease::acquire_exclusive_for_migration(&dir).unwrap();
+        for hard_link in [true, false] {
+            let staged = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+            for suffix in ["-wal", "-shm"] {
+                let alias = sidecar(&staged, suffix);
+                let original = sidecar(&live, suffix);
+                fs::write(&alias, suffix).unwrap();
+                if hard_link {
+                    fs::hard_link(&alias, &original).unwrap();
+                } else {
+                    symlink(&alias, &original).unwrap();
+                }
+            }
+            let result = cleanup_orphaned_staging_files(&exclusive, &live);
+            if hard_link {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("MIGRATION_LIVE_ALIAS"));
+            } else {
+                result.unwrap();
+            }
+            for suffix in ["-wal", "-shm"] {
+                let original = sidecar(&live, suffix);
+                let alias = sidecar(&staged, suffix);
+                assert_eq!(fs::read(alias).unwrap(), suffix.as_bytes());
+                assert_eq!(fs::read(&original).unwrap(), suffix.as_bytes());
+                fs::remove_file(original).unwrap();
+            }
+        }
+        drop(exclusive);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_never_unlinks_live_hard_links() {
+        let (dir, live) = previous_workspace();
+        let before = sha256_file(&live).unwrap();
+        let alias = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        let side = sibling(&alias, "-wal");
+        for path in [&alias, &side] {
+            fs::hard_link(&live, path).unwrap();
+        }
+        let first = open_or_migrate_workspace_db(&dir).unwrap();
+        assert!(
+            matches!(first, WorkspaceOpenDbOutcome::Migrated { .. }),
+            "{first:?}"
+        );
+        drop(first);
+        for path in [&alias, &side] {
+            assert_eq!(sha256_file(path).expect("alias must survive"), before);
+        }
+        let second = open_or_migrate_workspace_db(&dir).unwrap();
+        assert!(
+            matches!(second, WorkspaceOpenDbOutcome::Ready { .. }),
+            "{second:?}"
+        );
+        drop(second);
+        for path in [&alias, &side] {
+            assert_eq!(
+                sha256_file(path).expect("alias must survive reopen"),
+                before
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_single_alias_cannot_become_an_orphan() {
+        let (dir, live) = previous_workspace();
+        let before = sha256_file(&live).unwrap();
+        let alias = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        fs::hard_link(&live, &alias).unwrap();
+        for _ in 0..2 {
+            let result = open_or_migrate_workspace_db(&dir).unwrap();
+            assert!(
+                matches!(result, WorkspaceOpenDbOutcome::SafeMode { .. }),
+                "{result:?}"
+            );
+            assert_eq!(sha256_file(&live).unwrap(), before);
+            assert_eq!(sha256_file(&alias).unwrap(), before);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn expect_damaged_stage_refused() -> String {
+        let (dir, live) = previous_workspace();
+        let before = sha256_file(&live).unwrap();
+        let result = open_or_migrate_workspace_db(&dir).unwrap();
+        let WorkspaceOpenDbOutcome::SafeMode { reason, .. } = result else {
+            panic!("expected safe mode, got {result:?}");
+        };
+        assert_eq!(sha256_file(&live).unwrap(), before);
+        assert_snapshot_body_bytes(&live, true);
+        assert_no_staging_or_copied_bodies(&dir);
+        fs::remove_dir_all(dir).unwrap();
+        reason
+    }
+
+    #[cfg(unix)]
+    fn expect_reservation_refused(change: fn(&Path)) {
+        BEFORE_STAGED_WRITE.set(Some(change));
+        let reason = expect_damaged_stage_refused();
+        assert!(
+            reason.contains("MIGRATION_SOURCE_INTEGRITY_FAILED: staged image was replaced"),
+            "{reason}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_runs_migration_guard_reserved_stage_replaced() {
+        fn replace<const MODE: u32>(path: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::hard_link(path, path.with_file_name("held-inode")).unwrap();
+            fs::remove_file(path).unwrap();
+            File::create_new(path)
+                .unwrap()
+                .set_permissions(fs::Permissions::from_mode(MODE))
+                .unwrap();
+        }
+        expect_reservation_refused(replace::<0o644>);
+        // A private replacement must fail on identity alone.
+        expect_reservation_refused(replace::<0o600>);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_runs_migration_guard_reserved_stage_permissions_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        expect_reservation_refused(|path| {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        });
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_missing_stage_after_snapshot() {
+        AFTER_SNAPSHOT.set(Some(|path| fs::remove_file(path).unwrap()));
+        expect_damaged_stage_refused();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_truncated_stage_after_snapshot() {
+        AFTER_SNAPSHOT.set(Some(|path| fs::write(path, []).unwrap()));
+        expect_damaged_stage_refused();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_empty_workspace_before_first_digest() {
+        AFTER_STAGED_COPY.set(Some(|path| {
+            fs::remove_file(path).unwrap();
+            let empty = Database::new(path).unwrap();
+            empty.migrate().unwrap();
+            empty
+                .with_conn(|conn| {
+                    conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)?;
+                    conn.execute("DELETE FROM projects", [])?;
+                    let count: i64 =
+                        conn.query_row("SELECT count(*) FROM projects", [], |r| r.get(0))?;
+                    assert_eq!(count, 0);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(empty.quick_check().unwrap(), None);
+        }));
+        let reason = expect_damaged_stage_refused();
+        assert!(
+            reason.contains("MIGRATION_SOURCE_INTEGRITY_FAILED: staged image differs from capture"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_same_version_without_projects() {
+        AFTER_SNAPSHOT.set(Some(|path| {
+            fs::write(path, []).unwrap();
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+                .unwrap();
+        }));
+        expect_damaged_stage_refused();
+    }
+
+    fn remove_checkpoint_without_resizing(path: &Path) {
+        let before = fs::metadata(path).unwrap().len();
+        let conn = rusqlite::Connection::open(path).unwrap();
+        assert_eq!(
+            conn.execute(
+                "UPDATE agent_runs SET checkpoint=NULL, checkpoint_step=0, checkpoint_digest=NULL
+                 WHERE run_id='r' AND status='running' AND checkpoint IS NOT NULL",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+        drop(conn);
+        let db = Database::open_existing(path).unwrap();
+        assert_eq!(db.quick_check().unwrap(), None);
+        drop(db);
+        assert_eq!(fs::metadata(path).unwrap().len(), before);
+    }
+
+    fn expect_capture_mismatch(change: fn(&Path)) {
+        AFTER_STAGED_COPY.set(Some(change));
+        let reason = expect_damaged_stage_refused();
+        assert!(
+            reason.contains("MIGRATION_SOURCE_INTEGRITY_FAILED: staged image differs from capture"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_capture_checkpoint_removed() {
+        expect_capture_mismatch(remove_checkpoint_without_resizing);
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_capture_interaction_changed() {
+        expect_capture_mismatch(|path| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE agent_run_interactions SET request=replace(request,'marker','MARKER')
+                     WHERE interaction_id='q' AND instr(request,'marker')>0
+                       AND run_id IN (SELECT run_id FROM agent_runs WHERE run_id='r' AND status='running')",
+                    [],
+                )
+                .unwrap(),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_capture_ledger_changed() {
+        expect_capture_mismatch(|path| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE agent_runs SET tool_call_ledger=replace(tool_call_ledger,'marker','MARKER')
+                     WHERE run_id='r' AND status='running' AND instr(tool_call_ledger,'marker')>0",
+                    [],
+                )
+                .unwrap(),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_same_length_change_after_snapshot() {
+        AFTER_SNAPSHOT.set(Some(remove_checkpoint_without_resizing));
+        expect_damaged_stage_refused();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_sidecars_outside_staged_digest() {
+        AFTER_SNAPSHOT.set(Some(write_sidecars));
+        expect_damaged_stage_refused();
+        BEFORE_REPLACE.set(Some(write_sidecars));
+        expect_damaged_stage_refused();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_missing_before_seal() {
+        BEFORE_SEAL.set(Some(|path| fs::remove_file(path).unwrap()));
+        expect_damaged_stage_refused();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_empty_before_seal() {
+        BEFORE_SEAL.set(Some(|path| fs::write(path, []).unwrap()));
+        expect_damaged_stage_refused();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_same_length_change_before_seal() {
+        BEFORE_SEAL.set(Some(remove_checkpoint_without_resizing));
+        expect_damaged_stage_refused();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_no_creation_during_verification_or_seal() {
+        let dir = temp_workspace();
+        let path = dir.join("missing");
+        assert!(verify_migrated_db(&path).is_err());
+        assert!(!path.exists());
+        assert!(seal_sqlite_image(&path).is_err());
+        assert!(!path.exists());
+        assert!(installed_image_token_from_sealed(&path, SCHEMA_VERSION, None).is_err());
+        assert!(!path.exists());
+        fs::write(&path, []).unwrap();
+        assert!(seal_sqlite_image(&path).is_err());
+        assert!(installed_image_token_from_sealed(&path, SCHEMA_VERSION, None).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_truncated_sealed_stage() {
+        BEFORE_REPLACE.set(Some(|path| fs::write(path, []).unwrap()));
+        let reason = expect_damaged_stage_refused();
+        assert!(reason.contains("MIGRATION_STAGED_CONFLICT"), "{reason}");
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_same_length_change_before_replace() {
+        BEFORE_REPLACE.set(Some(remove_checkpoint_without_resizing));
+        let reason = expect_damaged_stage_refused();
+        assert!(
+            reason.contains("MIGRATION_STAGED_CONFLICT: sealed image changed"),
+            "{reason}"
+        );
+    }
+
+    fn write_sidecars(staged: &Path) {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            fs::write(sidecar(staged, suffix), b"orphan").unwrap();
+        }
+    }
+
+    use std::sync::{Arc, Mutex};
+    use tracing::span::{Attributes, Id, Record};
+
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            *meta.level() == tracing::Level::WARN
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = String::new();
+            event.record(
+                &mut |_: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    line.push_str(&format!("{value:?}"));
+                },
+            );
+            self.0.lock().unwrap().push(line);
+        }
+    }
+
+    fn open_with_blocked_removal(dir: &Path, point: Option<Failpoint>) -> WorkspaceOpenDbOutcome {
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        BLOCK_REMOVE.set(true);
+        let result = tracing::subscriber::with_default(Warnings(warnings.clone()), || {
+            open_or_migrate_workspace_db_with_failpoint(dir, point)
+        });
+        BLOCK_REMOVE.set(false);
+        let outcome = result.expect("cleanup must not replace the open outcome");
+        let warnings = warnings.lock().unwrap();
+        let mut retained = 0;
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name.to_str().unwrap().starts_with("grimodex.db.migration-") {
+                let path = entry.path().display().to_string();
+                assert!(
+                    warnings.iter().any(|line| line.contains(&path)
+                        && line.contains("blocked staging unlink")),
+                    "missing warning for {path}: {warnings:?}"
+                );
+                retained += 1;
+            }
+        }
+        assert_eq!(retained, 4, "expected W and its three sidecars");
+        outcome
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_orphan_removal_failure_warns_and_retries_after_upgrade() {
+        let (dir, live) = previous_workspace();
+        let staged = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        fs::copy(&live, &staged).unwrap();
+        write_sidecars(&staged);
+        let result = open_with_blocked_removal(&dir, None);
+        assert!(matches!(result, WorkspaceOpenDbOutcome::Migrated { .. }));
+        drop(result);
+        assert_snapshot_body_bytes(&staged, true);
+        rusqlite::Connection::open(&live)
+            .unwrap()
+            .pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+            .unwrap();
+        let retry = open_or_migrate_workspace_db(&dir).unwrap();
+        assert!(matches!(retry, WorkspaceOpenDbOutcome::Migrated { .. }));
+        drop(retry);
+        assert_no_staging_or_copied_bodies(&dir);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_fast_path_leaves_orphans_untouched() {
+        let dir = temp_workspace();
+        let live = dir.join("grimodex.db");
+        drop(seed_snapshot_contents(&live));
+        let before = sha256_file(&live).unwrap();
+        let staged = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
+        fs::copy(&live, &staged).unwrap();
+        write_sidecars(&staged);
+        let outcome = open_or_migrate_workspace_db(&dir).unwrap();
+        assert!(matches!(outcome, WorkspaceOpenDbOutcome::Ready { .. }));
+        drop(outcome);
+        assert_eq!(sha256_file(&live).unwrap(), before);
+        assert_eq!(sha256_file(&staged).unwrap(), before);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert_eq!(fs::read(sidecar(&staged, suffix)).unwrap(), b"orphan");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_cleanup_rejects_shared_lease() {
+        let (dir, live) = previous_workspace();
+        let shared = workspace_lease::try_acquire_shared(&dir).unwrap();
+        let error = cleanup_orphaned_staging_files(&shared, &live).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("MIGRATION_CLEANUP_REQUIRES_EXCLUSIVE"));
+        drop(shared);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "test-failpoints")]
+    #[test]
+    fn agent_runs_migration_guard_failed_migration_preserves_reason_warns_and_retries() {
+        let (dir, live) = previous_workspace();
+        let before = sha256_file(&live).unwrap();
+        AFTER_SNAPSHOT.set(Some(write_sidecars));
+        let result = open_with_blocked_removal(&dir, Some(Failpoint::AfterSnapshot));
+        assert!(
+            matches!(result, WorkspaceOpenDbOutcome::SafeMode { reason, .. }
+            if reason.contains(Failpoint::AfterSnapshot.as_str()))
+        );
+        assert_eq!(sha256_file(&live).unwrap(), before);
+        let retry = open_or_migrate_workspace_db(&dir).unwrap();
+        assert!(matches!(retry, WorkspaceOpenDbOutcome::Migrated { .. }));
+        drop(retry);
+        assert_no_staging_or_copied_bodies(&dir);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agent_runs_migration_removes_only_orphan_staging_files() {
+        let (dir, _) = previous_workspace();
+        let id = Uuid::new_v4();
+        let staged = format!("grimodex.db.migration-{id}");
+        let orphans = [
+            dir.join(&staged),
+            dir.join(format!("{staged}-wal")),
+            dir.join(format!("{staged}-shm")),
+            dir.join(format!("{staged}-journal")),
+            dir.join(format!("grimodex.db.migration-{}-wal", Uuid::new_v4())),
+        ];
+        let nested = dir.join(format!("grimodex.db.migration-{}", Uuid::new_v4()));
+        fs::create_dir(&nested).expect("staging-like directory");
+        let keep = [
+            dir.join("grimodex.db.migration-notes"),
+            dir.join(format!("grimodex.db.migration-rollback-{id}")),
+            dir.join(format!("grimodex.db.handoff-rollback-{id}")),
+            dir.join("grimodex.db.bak"),
+            dir.join(format!("grimodex.db.migration-{}", id.simple())),
+            dir.join("grimodex.db.migration-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"),
+            dir.join(format!("{staged}-wal.bak")),
+            nested.join(&staged),
+        ];
+        let marker = b"staged body marker";
+        for path in orphans.iter().chain(&keep) {
+            fs::write(path, marker).expect("write fixture");
+        }
+        let outcome = open_or_migrate_workspace_db(&dir).expect("upgrade");
+        assert!(matches!(outcome, WorkspaceOpenDbOutcome::Migrated { .. }));
+        drop(outcome);
+        for path in orphans {
+            assert!(!path.exists(), "orphan survived: {path:?}");
+        }
+        for path in keep {
+            assert_eq!(fs::read(path).expect("unrelated file"), marker);
+        }
         fs::remove_dir_all(dir).expect("clean migration fixture");
     }
 }
