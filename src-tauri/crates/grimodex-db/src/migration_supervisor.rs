@@ -466,9 +466,7 @@ fn shadow_migrate(
             ));
         }
         verify_snapshot_checksum(&snapshot)?;
-        // Even an empty replacement DB can carry the expected user_version.
-        let meta = fs::symlink_metadata(&staged)?;
-        if !meta.is_file() || meta.len() == 0 || meta.len() != snapshot.staged_len {
+        if staged_digest(&staged)? != snapshot.staged_digest {
             return Err(MigrationSupervisorError::Message(
                 "MIGRATION_SOURCE_INTEGRITY_FAILED: invalid staged image".into(),
             ));
@@ -484,8 +482,9 @@ fn shadow_migrate(
         db.with_conn(|conn| crate::write_clock::rotate_db_lineage(conn).map(drop))
             .map_err(MigrationSupervisorError::from)?;
         verify_migrated_db(&staged)?;
-        // Seal staged before publish so live replace never carries WAL/SHM.
+        // Last close checkpoints the verified image; sealing must preserve it.
         drop(db);
+        let verified_digest = staged_digest(&staged)?;
         #[cfg(test)]
         agent_runs_snapshot_tests::before_seal(&staged);
         seal_sqlite_image(&staged)?;
@@ -506,7 +505,7 @@ fn shadow_migrate(
         let held = watch.lock_for_replacement()?;
         #[cfg(test)]
         agent_runs_snapshot_tests::before_replace(&staged);
-        if sha256_file(&staged)? != installed.digest {
+        if staged_digest(&staged)? != installed.digest || verified_digest != installed.digest {
             return Err(MigrationSupervisorError::Message(
                 "MIGRATION_STAGED_CONFLICT: sealed image changed".into(),
             ));
@@ -946,7 +945,7 @@ fn rollback_after_live_replaced(
 }
 
 struct SnapshotArtifacts {
-    staged_len: u64,
+    staged_digest: String,
     db_path: PathBuf,
     manifest_path: PathBuf,
     sha256: String,
@@ -984,12 +983,12 @@ fn create_migration_snapshot(
     // Scrubbing mutates the capture, so stage the future live DB first.
     snapshot.write_unscrubbed(staged)?;
     hit_failpoint(failpoint, Failpoint::AfterStagedCopy)?;
-    let staged_len = fs::metadata(staged)?.len();
     if let Some(error) = Database::open_existing(staged)?.quick_check()? {
         return Err(MigrationSupervisorError::Message(format!(
             "MIGRATION_SOURCE_INTEGRITY_FAILED: staged quick_check failed: {error}"
         )));
     }
+    let staged_digest = staged_digest(staged)?;
     snapshot.write_scrubbed(&pending.path)?;
     if let Some(error) = Database::new(&pending.path)?.quick_check()? {
         return Err(MigrationSupervisorError::Message(format!(
@@ -1020,7 +1019,7 @@ fn create_migration_snapshot(
     write_json_atomic(&manifest_path, &manifest)?;
 
     Ok(SnapshotArtifacts {
-        staged_len,
+        staged_digest,
         db_path: snap_path,
         manifest_path,
         sha256,
@@ -1296,6 +1295,21 @@ fn park_subprocess_failpoint_if_requested(
     loop {
         std::thread::park_timeout(Duration::from_secs(3600));
     }
+}
+
+fn staged_digest(path: &Path) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(io::Error::other("MIGRATION_STAGED_CONFLICT: invalid image"));
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        match fs::symlink_metadata(sidecar(path, suffix)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+            Ok(_) => return Err(io::Error::other("MIGRATION_STAGED_CONFLICT: sidecar")),
+        }
+    }
+    sha256_file(path)
 }
 
 fn sha256_file(path: &Path) -> io::Result<String> {
