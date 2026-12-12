@@ -414,21 +414,9 @@ function OwnedCodexDetail({
       (row, field, from) => {
         if (!ownsDraft()) return;
         reflectVerifiedEntry(row);
-        if (from !== undefined) {
+        // 同値の確認だけでは共通版を進めない。進めるのは確定した書込みの受領だけ。
+        if (from !== undefined)
           confirmWrite(from, row.version, field === "content");
-        } else if (
-          loadedVersionRef.current === entry.version &&
-          (Object.keys(row) as (keyof CodexEntry)[]).every(
-            (key) =>
-              key === "version" ||
-              key === "updatedAt" ||
-              key === field ||
-              row[key] === entry[key],
-          )
-        ) {
-          // 同値の欄以外も表示元と一致した。自分の書込みとしては通知しない。
-          loadedVersionRef.current = row.version;
-        }
       },
     ),
   );
@@ -592,6 +580,21 @@ function OwnedCodexDetail({
         binding.phaseId === null &&
         comparedVersion === loadedVersionRef.current
       ) {
+        const { selectedEntry, entries } = useCodexStore.getState();
+        const latest =
+          selectedEntry?.id === entry.id
+            ? selectedEntry
+            : entries.find((row) => row.id === entry.id);
+        // 共通版を据え置く場合も、通知の行と土台が一致する欄はその欄の照合版にする。
+        const fresh = latest?.version === binding.loadedVersion;
+        for (const field of ["summary", "content", "notes"] as const) {
+          if (
+            fresh &&
+            !draftBase.restored.has(field) &&
+            savedText(latest, field) === draftBase.saved[field]
+          )
+            draftBase.checked[field] = binding.loadedVersion;
+        }
         if (
           bodylessFrom !== undefined &&
           (queuedWritesRef.current > 0 ||
@@ -601,15 +604,10 @@ function OwnedCodexDetail({
         ) {
           return;
         }
-        const { selectedEntry, entries } = useCodexStore.getState();
-        const latest =
-          selectedEntry?.id === entry.id
-            ? selectedEntry
-            : entries.find((row) => row.id === entry.id);
         // 照合待ちの欄は、未表示の変更に版の通知だけで追従しない。
         for (const field of draftBase.restored) {
           if (
-            latest?.version !== binding.loadedVersion ||
+            !fresh ||
             (savedText(latest, field) !== draftBase.saved[field] &&
               (field !== "summary" || draftBase.edited.size > 0))
           )

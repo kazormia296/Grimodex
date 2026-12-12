@@ -73,7 +73,11 @@ export function PhoneCodexNavigator({
     const entryId = selected.id;
     const edits = {
       type: typeDraft,
-      summary: summaryDraft.trim(),
+      // 触れていない概要は読んだ生値のまま渡す（出典付きの文書を整形し直さない）。
+      summary:
+        summaryDraft === (selected.summary ?? "")
+          ? summaryDraft
+          : summaryDraft.trim(),
     };
     const requestGeneration = saveGenerationRef.current + 1;
     saveGenerationRef.current = requestGeneration;
