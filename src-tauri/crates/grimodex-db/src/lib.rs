@@ -265,13 +265,101 @@ impl SnapshotCopy {
         Ok(Self(copy))
     }
 
-    /// Named files contain only live, scrubbed rows, including after a crash
-    /// partway through writing. VACUUM INTO also omits source freelist pages.
+    /// Only for the staged image that will become live. Never use for `backups/`.
+    fn write_unscrubbed(&self, destination: &Path) -> anyhow::Result<()> {
+        self.vacuum_into(destination)
+    }
+
+    fn matches_staged_counts(&self, staged: &Database) -> anyhow::Result<bool> {
+        fn counts(conn: &Connection) -> anyhow::Result<Vec<(String, i64)>> {
+            let mut tables = conn.prepare(
+                "SELECT name FROM main.sqlite_master
+                 WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )?;
+            let mut counts = Vec::new();
+            for name in tables.query_map([], |row| row.get::<_, String>(0))? {
+                let name = name?;
+                let table = grimodex_core::write_clock::quote_identifier(&name);
+                let sql = format!("SELECT count(*) FROM main.{table}");
+                counts.push((name, conn.query_row(&sql, [], |row| row.get(0))?));
+            }
+            Ok(counts)
+        }
+        Ok(counts(&self.0)? == staged.with_conn(counts)?
+            && Self::agent_run_digest(&self.0)? == staged.with_conn(Self::agent_run_digest)?)
+    }
+
+    fn agent_run_digest(conn: &Connection) -> anyhow::Result<[u8; 32]> {
+        use grimodex_core::write_clock::quote_identifier;
+        use rusqlite::types::ValueRef::*;
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let mut field = |tag: u8, bytes: &[u8]| {
+            hash.update([tag]);
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        };
+        let mut tables = conn.prepare(
+            r"SELECT name FROM main.sqlite_master WHERE type='table'
+              AND name LIKE 'agent\_run%' ESCAPE '\'
+              AND EXISTS (SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='agent_runs')
+              ORDER BY name",
+        )?;
+        let columns = "SELECT name, pk>0 FROM pragma_table_info(?1, 'main') ORDER BY pk=0, pk, cid";
+        let mut info = conn.prepare(columns)?;
+        let active = "status NOT IN ('completed','failed','cancelled','discarded')";
+        for name in tables.query_map([], |row| row.get::<_, String>(0))? {
+            let name = name?;
+            let filter = match name.as_str() {
+                "agent_runs" => active.to_owned(),
+                "agent_run_interactions" => {
+                    format!("run_id IN (SELECT run_id FROM main.agent_runs WHERE {active})")
+                }
+                _ => continue,
+            };
+            field(b'T', name.as_bytes());
+            let table = quote_identifier(&name);
+            let mut meta = info.query([name])?;
+            let (mut cols, mut keys) = (Vec::new(), 0);
+            while let Some(col) = meta.next()? {
+                let name: String = col.get(0)?;
+                field(b'C', name.as_bytes());
+                cols.push(quote_identifier(&name));
+                keys += usize::from(col.get::<_, bool>(1)?);
+            }
+            let order = if keys == 0 { "rowid".into() } else { cols[..keys].join(",") };
+            let sql = format!(
+                "SELECT {} FROM main.{table} WHERE {filter} ORDER BY {order}",
+                cols.join(",")
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                for i in 0..cols.len() {
+                    match row.get_ref(i)? {
+                        Null => field(b'n', &[]),
+                        Integer(v) => field(b'i', &v.to_be_bytes()),
+                        Real(v) => field(b'r', &v.to_be_bytes()),
+                        Text(v) => field(b't', v),
+                        Blob(v) => field(b'b', v),
+                    }
+                }
+            }
+        }
+        Ok(hash.finalize().into())
+    }
+
+    /// The named file written here contains only live, scrubbed rows, even if
+    /// writing is interrupted. VACUUM INTO also omits source freelist pages.
     fn write_scrubbed(mut self, destination: &Path) -> anyhow::Result<()> {
         agent_runs::scrub_snapshot_copy_on_connection(&mut self.0).map_err(|error| {
             let message = format!("AGENT_RUN_SNAPSHOT_SCRUB_FAILED: {error:#}");
             error.context(message)
         })?;
+        self.vacuum_into(destination)
+    }
+
+    fn vacuum_into(&self, destination: &Path) -> anyhow::Result<()> {
         let path = destination
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("backup path is not valid UTF-8"))?;
@@ -327,7 +415,14 @@ impl Database {
     }
 
     pub fn new(path: &Path) -> anyhow::Result<Self> {
-        Self::new_with_busy_timeout(path, Duration::from_millis(5_000))
+        Self::new_with_busy_timeout(Connection::open(path)?, Duration::from_secs(5))
+    }
+
+    fn open_existing(path: &Path) -> anyhow::Result<Self> {
+        use rusqlite::OpenFlags;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        Self::new_with_busy_timeout(conn, Duration::from_secs(5))
     }
 
     /// Open the detached workspace-maintenance connection without ever
@@ -335,11 +430,10 @@ impl Database {
     /// SQLITE_BUSY means "try again on a later workspace open", not that the
     /// editor should inherit the normal five-second busy timeout.
     pub(crate) fn new_for_workspace_maintenance(path: &Path) -> anyhow::Result<Self> {
-        Self::new_with_busy_timeout(path, Duration::ZERO)
+        Self::new_with_busy_timeout(Connection::open(path)?, Duration::ZERO)
     }
 
-    fn new_with_busy_timeout(path: &Path, busy_timeout: Duration) -> anyhow::Result<Self> {
-        let conn = Connection::open(path)?;
+    fn new_with_busy_timeout(conn: Connection, busy_timeout: Duration) -> anyhow::Result<Self> {
         // Set this before journal-mode negotiation. A detached maintenance
         // connection must fail fast even when opening while another writer is
         // active; setting it in the later PRAGMA batch would be too late.

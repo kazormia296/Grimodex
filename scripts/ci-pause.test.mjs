@@ -445,6 +445,8 @@ const failpointLibraryRequiredTests = [
   "backup_restore::tests::finalize_marker_failpoint_keeps_restored_authority_and_runs_hook_once",
   "backup_restore::tests::normal_restore_epoch_failpoints_never_leave_live_image_epochless",
   "backup_restore::tests::restore_failure_leaves_declarations_untouched",
+  "migration_supervisor::agent_runs_snapshot_tests::agent_runs_migration_failure_removes_staged_bodies",
+  "migration_supervisor::agent_runs_snapshot_tests::agent_runs_migration_guard_failed_migration_preserves_reason_warns_and_retries",
   "recovery::tests::atomic_replace_failure_republish_path_uses_pre_restore_digest",
   "recovery::tests::forensic_post_replace_failure_requires_recovery_not_main_only_success",
   "recovery::tests::safe_mode_restore_after_live_seal_failpoint_keeps_wal_commits_and_marker",
