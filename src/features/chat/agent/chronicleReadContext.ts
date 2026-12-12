@@ -6,7 +6,7 @@ import {
   listEventRelations,
   getProjectCalendar,
 } from "@/features/chronicle/api";
-import type { CoreChronicleReadContext } from "@/../electron/shared/mastraRead/ports";
+import type { ChronicleStateReadContext } from "@/../electron/shared/readDomain/core/chronicleTools";
 import { countTokens } from "../contextBuilder";
 import {
   getSharedEvents,
@@ -31,7 +31,20 @@ import {
  */
 export function createLegacyChronicleReadContext(
   currentSceneId?: string | null,
-): CoreChronicleReadContext {
+): ChronicleStateReadContext {
+  return {
+    ...readContext(currentSceneId, () => i18next.language),
+    pinStateRead(sceneId) {
+      const language = i18next.language;
+      return readContext(sceneId, () => language);
+    },
+  };
+}
+
+function readContext(
+  currentSceneId: string | null | undefined,
+  language: () => string,
+): ChronicleStateReadContext {
   const getTreeState = () => {
     const state = useTreeStore.getState();
     return currentSceneId === undefined
@@ -49,7 +62,7 @@ export function createLegacyChronicleReadContext(
   return {
     getTreeState,
     countTokens: (text) => countTokens(text),
-    getUiLanguage: () => (i18next.language === "en" ? "en" : "ja"),
+    getUiLanguage: () => (language() === "en" ? "en" : "ja"),
     chronicle: {
       getEvents: (projectId) => getSharedEvents(projectId),
       getSceneEvents: (projectId) => getSharedSceneEvents(projectId),

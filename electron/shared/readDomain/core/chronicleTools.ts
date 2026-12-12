@@ -466,9 +466,14 @@ export async function getCharacterTimeline(
   };
 }
 
+/** @internal renderer の live な読みだけを呼び出し単位で固定する。Main は turn 固定済み。 */
+export type ChronicleStateReadContext = CoreChronicleReadContext & {
+  pinStateRead?(currentSceneId: string | null): CoreChronicleReadContext;
+};
+
 /** 現在(または指定)シーンの作中時刻における世界状態スナップショット（構造化JSON）。 */
 export async function getChronicleState(
-  ctx: CoreChronicleReadContext,
+  live: ChronicleStateReadContext,
   params: Record<string, unknown>,
   recorder?: {
     load(): Promise<typeof import("./codexToolExposure.js")>;
@@ -476,16 +481,21 @@ export async function getChronicleState(
   },
 ): Promise<CoreToolResult> {
   // 記録時は import の前に同じツリーから固定し、以後の live 値は照合にだけ使う。
-  const initial = recorder ? ctx.getTreeState() : undefined;
+  const initial = recorder ? live.getTreeState() : undefined;
   const projectId = requireCoreProjectId(
-    initial ? { getTreeState: () => initial } : ctx,
+    initial ? { getTreeState: () => initial } : live,
   );
   const requested = String(params["sceneId"] ?? "").trim();
   const pinnedNodes = initial?.nodes;
-  const activeSceneId = initial?.activeSceneId;
+  const activeSceneId = initial?.activeSceneId ?? null;
   const sceneId =
-    requested || (initial ? activeSceneId : ctx.getTreeState().activeSceneId);
-  const matchesRead = (tree = ctx.getTreeState()) =>
+    requested || (initial ? activeSceneId : live.getTreeState().activeSceneId);
+  // 記録が失効して通常の可視性 port に戻っても、指定場面ではなく開始時の場面で判定する。
+  const ctx =
+    initial && sceneId && live.pinStateRead
+      ? live.pinStateRead(activeSceneId)
+      : live;
+  const matchesRead = (tree = live.getTreeState()) =>
     tree.projectId === projectId &&
     tree.activeSceneId === activeSceneId &&
     (!requested ||
