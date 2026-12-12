@@ -4,7 +4,11 @@ import { act, renderHook } from "@testing-library/react";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import i18next from "i18next";
 import { toast } from "sonner";
-import { applyAiTreePlan, AiTreePlanError } from "./applyPlan";
+import {
+  applyAiTreeDialogPlan,
+  applyAiTreePlan,
+  AiTreePlanError,
+} from "./applyPlan";
 import type { AiTreePlan, ApplyContext } from "./types";
 import type { TreeNodeData, NodeType } from "../treeStore";
 
@@ -127,7 +131,10 @@ beforeEach(() => {
       async (command: string, args: { payload: Record<string, unknown> }) => {
         receiptSequence += 1;
         const payload = args.payload;
-        if (command === "ai_tree_plan_apply") {
+        if (
+          command === "ai_tree_plan_apply" ||
+          command === "ai_tree_dialog_apply"
+        ) {
           const creates = payload.creates as Array<{ id: string }>;
           const updates = payload.updates as Array<{
             id: string;
@@ -326,6 +333,27 @@ describe("applyAiTreePlan — orchestration", () => {
       "commit failed",
     );
     expect(h.pushed).toBeUndefined();
+  });
+
+  it("ダイアログは初回と未確定の再送だけ専用 command を使う", async () => {
+    setGroupNodes();
+    const ipc = invoke as Mock;
+    ipc.mockRejectedValueOnce(ipcFailure("unknown", "unknown"));
+    await expect(applyAiTreeDialogPlan(groupPlan, ctx())).rejects.toThrow(
+      "unknown",
+    );
+    await applyAiTreeDialogPlan(groupPlan, ctx());
+    expect(ipc.mock.calls[1]).toEqual(ipc.mock.calls[0]);
+    expect(ipc.mock.calls[0][1].payload.redo).toBe(false);
+    await h.pushed!.undo();
+    await h.pushed!.redo();
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual([
+      "ai_tree_dialog_apply",
+      "ai_tree_dialog_apply",
+      "ai_tree_plan_undo",
+      "ai_tree_plan_apply",
+    ]);
+    expect(ipc.mock.calls[3][1].payload.redo).toBe(true);
   });
 
   it("retries an unknown initial outcome with the exact request and created IDs", async () => {

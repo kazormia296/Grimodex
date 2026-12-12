@@ -582,3 +582,19 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 - 作成・更新結果の非空露出や `basis` は送信歴の根拠にならない。(1) 保存済みの記録：台帳が読み取り以外（作成・更新を含む書込み・質問・UI）の呼び出しで、その結果が非空の `exposure` か `basis` を持てば、照会・claim 前後とも可視性判定や `hidden_source_read` の保存より前に拒む。(2) 保存前（問206）：`create_codex_entry`・`update_codex_entry` の結果にこれらの欄が付いた切れ目は、容量の余裕に関係なく保存せず、再開できない側（`checkpoint_write_failed`）に倒す。（(2) の保存前の拒否のあと、「再開できない」の印の保存（`agentRunMarkNotResumable`）が一時的な DB エラーで失敗した場合は、結果未着の古い checkpoint が残る。その checkpoint に禁止欄は無く再送されない。確定済みの作成・更新と未完了の別呼び出しがあれば、次の中断後に固定文で再開できる。この印は既存の best-effort の扱いのまま、この例外を残る制限として記録する。）**この 2 道具以外の書込み系の結果に付いた欄は、容量上限付近の切れ目で脱落し得る**（脱落後は欄なしに見え、(1) では拒めない。master でも同じ動きで、この単位が悪化させたものではない。残る制限として記録し、強めるなら別の単位で扱う）。
 - **範囲と制限（問203、2026-12-12）：** 対象は作成・更新の受領の照合に限る。読みの記録（`get_codex_entry` の詳細欄・子項目・切り詰め、`list_events`／`get_event_detail` の主役・場所 ID など）について、保存本文と `exposure`／`basis` の内容が一致するかを main が突き合わせる検査は、DR-A3R-28／29 のまま（`codex` 分類の読みに `exposure` の配列があることだけを見る）で、この単位では強めない。強めるなら「ID 集合の完全一致を判定できる読みだけ再利用し、それ以外は保存本文を再送しない」形の別単位で、DR と利用者の確認を経る。信頼境界（A3 §5.1）は変えていない。
 - commit 後・結果保存前の中断は、台帳から初回の `fixed_executed` を作れても、採用行に露出欄を新設しない。その後の再開は `records_incomplete`。保存済みの `common.error` や容量制限で露出欄が脱落した結果は、初回から候補にしない。
+
+### DR-A3R-33 人手の「AI でアウトライン生成」の初回適用
+
+- **決定（利用者の回答、問214）：** 初回適用と初回の再試行は専用の入口 `ai_tree_dialog_apply` で通す。確認ダイアログは足さず、取り消しは undo。新しい画面の文言はない。
+- **事実：** 画面の初回適用は `origin` を転記せず、許可（`agentAuthorityCapability`）もない。Main の契約検査が `origin` の欠落で拒み、Native（Rust）には届かない。記録の旗とは無関係に起きる（証跡：CI の Electron native）。公開版 v2.0.10 には `ai_tree_plan_apply` がなく、画面が直接書いていたので公開版には出ていない。master の載せ替え（Gate C1・#532）で人手の入口だけが許可の経路を持たないまま残った。次の公開版の前に直す必要があり、A3 の旗の前提ではない。
+- **Main の扱い：** route（`interactive-agent-command`）・origin（`ai-apply`）・caller・controls・surface は Main が command 名から決める。許可は要求・消費しない。AI ポリシー（structureWrite、概要つきは bodyWrite も）は Main が検査する。許可つきの `ai_tree_plan_apply` と比べて失うものは、許可（1 回限りの印）、Main の計画の投影照合、Main 発行の provenance への置換。残るものは Native の `ops` からの再計算と field authority（route が同じため）、OCC、冪等。
+- **台帳：** `AGENT_TOOL_COMMANDS` に入れず、台帳の対象外とする。DR-A3R-31 の追補は不要。agent の経路（許可つきの `ai_tree_plan_apply`）は変えない。
+- **残る制限（利用者に見せる）：** (a) command 名を選ぶのは画面側のコードであり、Main はボタンから来たかを自分では確かめられない。許可なしで AI 由来の木の書込みを起こせる入口が画面側の全コードに開く。agent の実行が呼ばないことは画面側のコードと試験が守る。(b) AI の計画の範囲（`AiTreeScope`）を再検査するのは画面側だけで、Main は見ない。(c) 確認の段はなく、押下で即適用する。
+
+| 箇所 | `ai_tree_dialog_apply` の扱い |
+| --- | --- |
+| 履歴 journal の登録、`commandRequiresRendererAuthority`、`INTERNAL_COMMANDS` | 入れる |
+| route の選択・束縛 | 許可を要求せず Main が決める分岐を足す |
+| Change Feed の書き手の検査と試験、IPC 契約の command 表・型 | 入れる |
+| `AGENT_TOOL_COMMANDS`・`AGENT_AUTHORITY_COMMANDS`、agent の承認の表・Mastra の表 | 入れない |
+| redo の束縛 | 変えない |

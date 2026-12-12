@@ -127,12 +127,24 @@ export async function applyAiTreePlan(
   plan: AiTreePlan,
   ctx: ApplyContext,
 ): Promise<ApplyResult> {
-  return runTreeTopologyMutation(() => applyAiTreePlanWithAuthority(plan, ctx));
+  return runTreeTopologyMutation(() =>
+    applyAiTreePlanWithAuthority(plan, ctx, "ai_tree_plan_apply"),
+  );
+}
+
+export async function applyAiTreeDialogPlan(
+  plan: AiTreePlan,
+  ctx: ApplyContext,
+): Promise<ApplyResult> {
+  return runTreeTopologyMutation(() =>
+    applyAiTreePlanWithAuthority(plan, ctx, "ai_tree_dialog_apply"),
+  );
 }
 
 async function applyAiTreePlanWithAuthority(
   plan: AiTreePlan,
   ctx: ApplyContext,
+  initialCommand: "ai_tree_plan_apply" | "ai_tree_dialog_apply",
 ): Promise<ApplyResult> {
   const nodes = useTreeStore.getState().nodes;
   const v = validateAiTreePlan(plan, nodes, ctx.projectId, ctx.scope);
@@ -207,7 +219,7 @@ async function applyAiTreePlanWithAuthority(
   // Initial retries can outlive this function invocation. Preserve both the
   // request/event identity and every created domain ID until Native confirms
   // success or explicitly reports a definite failure.
-  const initialSignature = initialTreePlanSignature(plan, ctx);
+  const initialSignature = `${initialCommand}:${initialTreePlanSignature(plan, ctx)}`;
   const initialRequest = pendingInitialTreePlanAttempts.acquire(
     initialSignature,
     initialSignature,
@@ -383,7 +395,10 @@ async function applyAiTreePlanWithAuthority(
       });
       let nativeResponseReceived = false;
       try {
-        const rawReceipt = await invoke("ai_tree_plan_apply", { payload });
+        const rawReceipt = await invoke(
+          redo ? "ai_tree_plan_apply" : initialCommand,
+          { payload },
+        );
         nativeResponseReceived = true;
         const receipt = readNativeTreePlanReceipt(rawReceipt);
         if (!redo) {

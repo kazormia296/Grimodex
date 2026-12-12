@@ -198,6 +198,7 @@ describe("validate-change-feed-writers", () => {
     );
 
     for (const route of [
+      "ai_tree_dialog_apply",
       "ai_tree_plan_apply",
       "ai_tree_plan_undo",
       "revision_scene_restore",

@@ -17,7 +17,7 @@ import {
   buildOutlineContext,
   stripSynopsisIfDisabled,
 } from "./generate";
-import { applyAiTreePlan } from "./applyPlan";
+import { applyAiTreeDialogPlan } from "./applyPlan";
 import { collectDescendants } from "./validate";
 import type { AiTreeScope, ApplyResult } from "./types";
 
@@ -91,7 +91,7 @@ export async function runAiTreeGeneration(
   };
 
   assertAiOperationAuthorityCurrent(auditAuthority, getCurrentProjectId());
-  return applyAiTreePlan(safePlan, {
+  return applyAiTreeDialogPlan(safePlan, {
     projectId: auditAuthority.projectId,
     source: "ai",
     model: useAiSettingsStore.getState().settings?.model ?? null,

@@ -202,6 +202,7 @@ const ELECTRON_MUTATING_ROUTES = [
   "entity_tags_set",
   "codex_rename_undo",
   "codex_rename_apply",
+  "ai_tree_dialog_apply",
   "ai_tree_plan_apply",
   "ai_tree_plan_undo",
   "tree_node_create",
