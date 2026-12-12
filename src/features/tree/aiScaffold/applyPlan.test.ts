@@ -2,6 +2,11 @@
 import { describe, it, expect, beforeEach, vi, type Mock } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import { useAutoSave } from "@/hooks/useAutoSave";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import {
+  runTreeTopologyMutation,
+  waitForTreeTopologyMutationsIdle,
+} from "@/application/tree/treeTopologyMutationRegistry";
 import i18next from "i18next";
 import { toast } from "sonner";
 import {
@@ -17,10 +22,9 @@ const h = vi.hoisted(() => ({
   reloadImpl: vi.fn().mockResolvedValue(undefined),
   closeTab: vi.fn(),
   closeSecondaryTab: vi.fn(),
-  pushed: undefined as
-    | { undo: () => Promise<void>; redo: () => Promise<void> }
-    | undefined,
-  isReplaying: false,
+  get pushed() {
+    return useGlobalHistoryStore.getState().past.at(-1);
+  },
   stickyCapture: vi.fn(async (_id: string) => undefined),
   stickyRestore: vi.fn(async (_id: string) => undefined),
 }));
@@ -53,16 +57,6 @@ vi.mock("@/features/editor/tabStore", () => ({
 }));
 vi.mock("@/features/timelapse/recorder", () => ({
   getRecorderSessionId: vi.fn().mockReturnValue("test-session"),
-}));
-vi.mock("@/store/globalHistoryStore", () => ({
-  useGlobalHistoryStore: {
-    getState: () => ({
-      isReplaying: h.isReplaying,
-      push: (cmd: { undo: () => Promise<void>; redo: () => Promise<void> }) => {
-        h.pushed = cmd;
-      },
-    }),
-  },
 }));
 
 import { invoke } from "@/lib/tauri";
@@ -175,8 +169,7 @@ beforeEach(() => {
   h.reloadImpl = vi.fn().mockResolvedValue(undefined);
   h.closeTab.mockClear();
   h.closeSecondaryTab.mockClear();
-  h.pushed = undefined;
-  h.isReplaying = false;
+  useGlobalHistoryStore.getState().clear();
   vi.mocked(toast.error).mockClear();
 });
 
@@ -259,14 +252,14 @@ describe("applyAiTreePlan — orchestration", () => {
       "x2",
     ]);
     expect(res.createdIds).toHaveLength(1);
-    expect(h.pushed).toBeDefined();
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
   });
 
   it("undo sends the typed restore snapshot and closes created tabs", async () => {
     setGroupNodes();
     await applyAiTreePlan(groupPlan, ctx());
     (invoke as Mock).mockClear();
-    h.isReplaying = true;
+    useGlobalHistoryStore.setState({ isReplaying: true });
     await h.pushed!.undo();
     expect(invoke).toHaveBeenCalledTimes(1);
     expect((invoke as Mock).mock.calls[0][0]).toBe("ai_tree_plan_undo");
@@ -292,7 +285,7 @@ describe("applyAiTreePlan — orchestration", () => {
     (invoke as Mock).mockClear();
     h.stickyCapture.mockClear();
     h.stickyRestore.mockClear();
-    h.isReplaying = true;
+    useGlobalHistoryStore.setState({ isReplaying: true });
 
     await h.pushed!.undo();
     expect(h.stickyCapture.mock.calls.map((call) => call[0])).toEqual(
@@ -406,14 +399,49 @@ describe("applyAiTreePlan — orchestration", () => {
     expect(retryPayload.creates).not.toEqual(firstPayload.creates);
   });
 
-  it("skips history push when isReplaying", async () => {
-    setGroupNodes();
-    h.isReplaying = true;
-    await applyAiTreePlan(groupPlan, ctx());
-    expect(h.pushed).toBeUndefined();
-    expect(invoke).toHaveBeenCalledTimes(1);
-    expect((invoke as Mock).mock.calls[0][0]).toBe("ai_tree_plan_apply");
-  });
+  it.each([
+    { route: "agent", apply: applyAiTreePlan },
+    { route: "dialog", apply: applyAiTreeDialogPlan },
+  ])(
+    "$route は木の変更枠を解放し、先行 undo の終了後に履歴を一件登録してから返る",
+    async ({ apply }) => {
+      setGroupNodes();
+      const history = useGlobalHistoryStore.getState();
+      let finish!: () => void;
+      const hold = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const otherMutation = vi.fn(async () => hold);
+      history.push({
+        kind: "scenes",
+        label: "Earlier edit",
+        undo: async () => {
+          await waitForTreeTopologyMutationsIdle();
+          await runTreeTopologyMutation(otherMutation);
+        },
+        redo: async () => {},
+      });
+      h.reloadImpl.mockImplementationOnce(async () => {
+        void history.undo();
+      });
+      const completed = vi.fn();
+      const result = apply(groupPlan, ctx()).then((value) => {
+        completed();
+        return value;
+      });
+      try {
+        await vi.waitFor(() => expect(otherMutation).toHaveBeenCalledOnce());
+        expect(invoke).toHaveBeenCalledOnce();
+        expect(useGlobalHistoryStore.getState().isReplaying).toBe(true);
+        expect(completed).not.toHaveBeenCalled();
+      } finally {
+        finish();
+      }
+      await expect(result).resolves.toMatchObject({ undoId: "tree-journal-1" });
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+      expect(useGlobalHistoryStore.getState().future).toEqual([]);
+    },
+  );
 
   it("undo tolerates a reload failure after its commit (no throw → no history wipe) [M1]", async () => {
     setGroupNodes();
@@ -421,7 +449,7 @@ describe("applyAiTreePlan — orchestration", () => {
     (invoke as Mock).mockClear();
     h.closeTab.mockClear();
     h.reloadImpl = vi.fn().mockRejectedValue(new Error("reload failed"));
-    h.isReplaying = true;
+    useGlobalHistoryStore.setState({ isReplaying: true });
     // resyncTree swallows the reload error, so undo resolves; if it threw, the global
     // history store would clear the whole undo/redo stack (finding #3/#4 worst case).
     await expect(h.pushed!.undo()).resolves.toBeUndefined();
@@ -433,7 +461,7 @@ describe("applyAiTreePlan — orchestration", () => {
     setGroupNodes();
     const res = await applyAiTreePlan(groupPlan, ctx());
     const createdId = res.createdIds[0];
-    h.isReplaying = true;
+    useGlobalHistoryStore.setState({ isReplaying: true });
     await h.pushed!.undo();
     (invoke as Mock).mockClear();
     await h.pushed!.redo();
@@ -475,9 +503,6 @@ describe("applyAiTreePlan — orchestration", () => {
   });
 
   it("notifies once and removes only the refused undo from global history", async () => {
-    const { useGlobalHistoryStore } = await vi.importActual<
-      typeof import("@/store/globalHistoryStore")
-    >("@/store/globalHistoryStore");
     const history = useGlobalHistoryStore.getState();
     history.clear();
     const earlier = {
@@ -489,13 +514,7 @@ describe("applyAiTreePlan — orchestration", () => {
     history.push(earlier);
     setGroupNodes();
     await applyAiTreePlan(groupPlan, ctx());
-    const undo = vi.fn(h.pushed!.undo);
-    history.push({
-      kind: "scenes",
-      label: "AI outline",
-      undo,
-      redo: h.pushed!.redo,
-    });
+    const undo = vi.spyOn(h.pushed!, "undo");
 
     const message =
       "AI_TREE_PLAN_UNDO_CONTENT_ADDED: version conflict: child node";
@@ -617,7 +636,7 @@ describe("applyAiTreePlan — orchestration", () => {
       title: "Renamed",
     });
     // undo restores parentId/sortOrder/title for x1 in a single before-state
-    h.isReplaying = true;
+    useGlobalHistoryStore.setState({ isReplaying: true });
     (invoke as Mock).mockClear();
     await h.pushed!.undo();
     expect((invoke as Mock).mock.calls[0][0]).toBe("ai_tree_plan_undo");

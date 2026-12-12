@@ -14,7 +14,10 @@ import { invoke } from "@/lib/tauri";
 import { rootCause } from "@/lib/debugLog";
 import { hasPendingOrFailedAutoSaveForEntity } from "@/hooks/useAutoSave";
 import { createPendingCreateRequestRegistry } from "@/lib/pendingCreateRequestRegistry";
-import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import {
+  useGlobalHistoryStore,
+  type HistoryCommand,
+} from "@/store/globalHistoryStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useTreeStore } from "../treeStore";
@@ -131,25 +134,45 @@ export async function applyAiTreePlan(
   plan: AiTreePlan,
   ctx: ApplyContext,
 ): Promise<ApplyResult> {
-  return runTreeTopologyMutation(() =>
-    applyAiTreePlanWithAuthority(plan, ctx, "ai_tree_plan_apply"),
-  );
+  return applyAndRecord(plan, ctx, "ai_tree_plan_apply");
 }
 
 export async function applyAiTreeDialogPlan(
   plan: AiTreePlan,
   ctx: ApplyContext,
 ): Promise<ApplyResult> {
-  return runTreeTopologyMutation(() =>
-    applyAiTreePlanWithAuthority(plan, ctx, "ai_tree_dialog_apply"),
+  return applyAndRecord(plan, ctx, "ai_tree_dialog_apply");
+}
+
+type InitialCommand = "ai_tree_plan_apply" | "ai_tree_dialog_apply";
+
+async function applyAndRecord(
+  plan: AiTreePlan,
+  ctx: ApplyContext,
+  initialCommand: InitialCommand,
+): Promise<ApplyResult> {
+  const { result, command } = await runTreeTopologyMutation(() =>
+    applyAiTreePlanWithAuthority(plan, ctx, initialCommand),
   );
+  // 再生側も木の変更を待ちうる。lease を手放してから待ち、再確認と push は同期で行う。
+  while (useGlobalHistoryStore.getState().isReplaying) {
+    await new Promise<void>((resolve) => {
+      const unsubscribe = useGlobalHistoryStore.subscribe(({ isReplaying }) => {
+        if (isReplaying) return;
+        unsubscribe();
+        resolve();
+      });
+    });
+  }
+  useGlobalHistoryStore.getState().push(command);
+  return result;
 }
 
 async function applyAiTreePlanWithAuthority(
   plan: AiTreePlan,
   ctx: ApplyContext,
-  initialCommand: "ai_tree_plan_apply" | "ai_tree_dialog_apply",
-): Promise<ApplyResult> {
+  initialCommand: InitialCommand,
+): Promise<{ result: ApplyResult; command: HistoryCommand }> {
   const nodes = useTreeStore.getState().nodes;
   // 生成待ち中に配下を出入りした対象は除く。要求の署名には元の scope を使う。
   let scope = ctx.scope;
@@ -520,14 +543,14 @@ async function applyAiTreePlanWithAuthority(
   // ── forward 適用 ─────────────────────────────────────────────────
   await runForwardBatch();
 
-  // Domain更新 + change_event + undo_journal + Change Feed は Native writer で同一 tx 済み。
-  // reload の成否に依存せず composite undo push を必ず行う(M1)。
-
-  // ── 単一 composite undo を push(redo は forward を直接再実行=二重 push 回避) ──
-  if (!useGlobalHistoryStore.getState().isReplaying) {
-    // 作った node の付箋は削除の cascade で消えるため控える（付箋があれば Native が断る）。
-    const stickies = createOwnerStickyMemory(ctx.projectId);
-    useGlobalHistoryStore.getState().push({
+  if (!originalUndoJournalId) {
+    throw new Error("AI tree plan Native undo receipt is unavailable");
+  }
+  // 作った node の付箋は削除の cascade で消えるため控える（付箋があれば Native が断る）。
+  const stickies = createOwnerStickyMemory(ctx.projectId);
+  return {
+    result: { createdIds, movedIds, renamedIds, undoId: originalUndoJournalId },
+    command: {
       kind: "scenes",
       label:
         plan.kind === "scaffold"
@@ -543,11 +566,6 @@ async function applyAiTreePlanWithAuthority(
         await runTreeTopologyMutation(runForwardBatch);
         for (const id of createdIds) await stickies.restore(id);
       },
-    });
-  }
-
-  if (!originalUndoJournalId) {
-    throw new Error("AI tree plan Native undo receipt is unavailable");
-  }
-  return { createdIds, movedIds, renamedIds, undoId: originalUndoJournalId };
+    },
+  };
 }
