@@ -8,6 +8,7 @@ import {
   cleanup,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
@@ -16,7 +17,13 @@ import { getTableColumns, getTableName } from "drizzle-orm";
 import type { SQLiteTable } from "drizzle-orm/sqlite-core";
 type SQLInputValue = SqlValue;
 import type { Editor } from "@tiptap/core";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { discardCloseDrafts } from "@/application/bootstrap/closeUnload";
+import { exportRecoveryDrafts } from "@/application/lifecycle/exportRecoveryDrafts";
+import {
+  flushStrictQuiescence,
+  StrictQuiescenceError,
+} from "@/application/lifecycle/quiescenceCoordinator";
 import {
   changeEvents,
   codexEntries,
@@ -28,7 +35,12 @@ import {
   treeNodes,
 } from "@/db/schema";
 import {
+  clearRetainedEditorRecoveryDraftsForScopeChange,
   collectEditorRecoveryDrafts,
+  discardAllRegisteredEditorDrafts,
+  draftScope,
+  hasRetainedRecoveryDraftForDocument,
+  retainedDraftFor,
   _resetRetainedEditorRecoveryDraftsForTests,
 } from "@/features/editor/editorSaveRegistry";
 import { _resetDocumentSaveCoordinatorForTests } from "@/features/editor/document/documentSaveCoordinator";
@@ -38,7 +50,18 @@ import { useProjectStore } from "@/features/project/projectStore";
 import { _resetRecorderForTests } from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
-import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  AlreadyNotifiedSaveError,
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+  flushDetachedAutoSaves,
+  hasPendingOrFailedAutoSaveForDocument,
+  hasRetiringSave,
+} from "@/hooks/useAutoSave";
+import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import { useInlineAiDiff } from "@/features/editor/inlineAi/useInlineAiDiff";
+import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
+import { seedWritableProject } from "@/test-utils/writableProject";
 import i18next from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -890,3 +913,349 @@ it.each([true, false])(
     expect(stored(entryId)).toEqual({ version: 1, text: "updated entry body" });
   },
 );
+
+describe("競合と幅変更後の自動保存", () => {
+  const key = { kind: "codex", id: entryId, phaseId: null } as const;
+  const retained = () => retainedDraftFor(key, draftScope(projectId));
+  const pending = () => hasPendingOrFailedAutoSaveForDocument(key);
+  const noChoice = () =>
+    expect(screen.queryByRole("button", { name: restoreLabel })).toBeNull();
+
+  afterEach(() => {
+    act(() => {
+      discardAllAutoSaves();
+      discardAllRegisteredEditorDrafts();
+      useExternalWriteStore.getState().clear();
+      useInlineAiStore.getState().reset();
+    });
+    vi.restoreAllMocks();
+  });
+
+  async function editWide() {
+    const editor = await setup("width");
+    await act(async () => input(editor, draft));
+    expect(pending()).toBe(true);
+    return editor;
+  }
+
+  async function narrowPaused() {
+    await editWide();
+    await showExistingConflict();
+    await leave("width");
+    expect(wide()).toBeUndefined();
+    expect(retained()).toMatchObject({
+      plainText: draft,
+      base: { version: 0 },
+    });
+    expect(writes).toEqual([]);
+    return retained()!.instanceId;
+  }
+
+  async function openSaved() {
+    const owner = await narrowPaused();
+    await reopen("width");
+    await choice();
+    await click(screen.getByRole("button", { name: openSavedLabel }));
+    await until(
+      () => wide()?.isEditable && wide()?.getText() === "external body",
+      "保存済みの本文を表示",
+    );
+    expect(conflict()).toBeNull();
+    return owner;
+  }
+
+  // hasRetiringSave は停止中も偽。外れた面の持ち主を指定して区別する。
+  async function expectPaused(owner: string) {
+    expect(pending()).toBe(true);
+    expect(retained()?.instanceId).toBe(owner);
+    expect(recovery()).toEqual([draft]);
+    await expect(flushDetachedAutoSaves(owner)).rejects.toMatchObject({
+      errors: [
+        expect.objectContaining({
+          message: expect.stringContaining("AutoSave is paused"),
+        }),
+      ],
+    });
+  }
+
+  async function pausedFailure() {
+    try {
+      await flushStrictQuiescence();
+    } catch (error) {
+      if (!(error instanceof StrictQuiescenceError)) throw error;
+      expect(error.failures).toMatchObject([
+        {
+          stage: "autosave",
+          providerId: "mounted-auto-saves",
+          originalError: {
+            message: expect.stringContaining("AutoSave is paused"),
+            errors: [expect.any(AlreadyNotifiedSaveError)],
+          },
+        },
+      ]);
+      return error.failures;
+    }
+    throw new Error("終了・切替の静止検査が通った");
+  }
+
+  async function exportAndDiscard(
+    text: string,
+    failures: StrictQuiescenceError["failures"],
+  ) {
+    const bridge = window.grimodex!;
+    const invoke = bridge.invoke;
+    let bundle: unknown;
+    vi.spyOn(bridge, "invoke").mockImplementation(async (cmd, args) => {
+      if (cmd !== "export_save_text") return invoke(cmd, args);
+      bundle = JSON.parse(String(args?.contents));
+      return { ok: true, value: "recovery.json" };
+    });
+    expect(await exportRecoveryDrafts(failures)).toBe("recovery.json");
+    expect(bundle).toMatchObject({
+      documents: [{ documentId: entryId, plainText: text }],
+    });
+    act(discardCloseDrafts);
+    expect(recovery()).toEqual([]);
+    expect(pending()).toBe(false);
+    await expect(flushStrictQuiescence()).resolves.toBeUndefined();
+    expect(stored()).toEqual({ version: 1, text: "external body" });
+  }
+
+  async function restoreWithBanner(owner: string) {
+    await click(await choice());
+    await until(
+      () => wide()?.getText() === draft && conflict(),
+      "復元した本文と帯",
+    );
+    expect(hasRetiringSave(key)).toBe(false);
+    expect(flushDetachedAutoSaves(owner)).toBeNull();
+    expect(hasRetainedRecoveryDraftForDocument(key)).toBe(false);
+    expect(recovery()).toEqual([draft]);
+  }
+
+  it("H0 戻すと旧面の保存と控えが外れ、版違いの帯から保持できる", async () => {
+    const owner = await narrowPaused();
+    await expectPaused(owner);
+    await reopen("width");
+    await restoreWithBanner(owner);
+    await click(center().getByTestId("external-edit-keep"));
+    await act(async () => flushStrictQuiescence());
+    expect(writes).toEqual([{ base: 1, before: 1, saved: true, body: draft }]);
+    expect(recovery()).toEqual([]);
+    // 作者から見た出口：3a 戻して保持。
+  });
+
+  it("H1 保存済みを開くと旧面の停止が残り、書き出して破棄すると静止する", async () => {
+    const owner = await openSaved();
+    await expectPaused(owner);
+    await exportAndDiscard(draft, await pausedFailure());
+    // 作者から見た出口：3b この面からは書き出して破棄。
+  });
+
+  async function detachWithDiff() {
+    seedWritableProject();
+    const editor = await editWide();
+    // 実際の面の投影キーを渡し、外れるときの差分の巻き戻しも通常どおりにする。
+    const projection = {
+      keyRef: { current: centralPane()!.dataset.editorLoadedProjectionKey! },
+      readyRef: { current: editor.isEditable },
+    };
+    expect(projection.keyRef.current).toBeTruthy();
+    const { result } = renderHook(() => useInlineAiDiff(editor, 0, projection));
+    const addition = "あいう";
+    await act(async () => {
+      expect(
+        await result.current.showProvidedText(addition, { mode: "insert" }),
+      ).toBe(true);
+    });
+    expect(pending()).toBe(false);
+    await showExistingConflict();
+    expect(useInlineAiStore.getState().activeEditor).toBe(editor);
+    expect(useInlineAiStore.getState().status).toBe("diffShown");
+    expect(editor.view.dom.querySelector(".diff-add")).toHaveTextContent(
+      addition,
+    );
+    await leave("width");
+    expect(wide()).toBeUndefined();
+    expect(useInlineAiStore.getState().status).toBe("idle");
+    expect(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
+    expect(retained()).toBeUndefined();
+    expect(recovery()).toEqual([draft + addition]);
+    const [snapshot] = collectEditorRecoveryDrafts();
+    await reopen("width");
+    await until(
+      () => wide()?.isEditable && wide()?.getText() === "external body",
+      "再表示",
+    );
+    noChoice();
+    expect(conflict()).toBeVisible();
+    expect(pending()).toBe(false);
+    expect(flushDetachedAutoSaves(snapshot.instanceId)).toBeNull();
+    await expect(flushStrictQuiescence()).resolves.toBeUndefined();
+    expect(collectEditorRecoveryDrafts()).toEqual([snapshot]);
+    expect(writes).toEqual([]);
+    return snapshot.plainText;
+  }
+
+  it("H2 [再現しなかった] 未採用の差分を含む控えだけが残り、静止は通る", async () => {
+    const text = await detachWithDiff();
+    await exportAndDiscard(text, []);
+    // 作者から見た出口：3a なし。3b の処理は通るが、静止失敗の案内は出ない。
+  });
+
+  it("H2 [再現しなかった] 静止後の切替時の掃除で、書き出し前でも控えが消える", async () => {
+    await detachWithDiff();
+    clearRetainedEditorRecoveryDraftsForScopeChange();
+    expect(recovery()).toEqual([]);
+    expect(stored()).toEqual({ version: 1, text: "external body" });
+    // 作者から見た出口：3a・3b ともに案内されず、切替時の掃除で旧稿を失う。
+  });
+
+  async function reloadCurrent() {
+    const current = wide()!;
+    await act(async () => input(current, "abc"));
+    await act(async () => {
+      externalWrite("かきく");
+      expect(
+        notifySameRendererDocumentWrite(key, {
+          domain: "codex",
+          opType: "codex.update",
+        }),
+      ).toBe("conflict");
+    });
+    await click(await center().findByTestId("external-edit-reload"));
+    await until(
+      () => wide()?.isEditable && wide()?.getText() === "かきく" && !conflict(),
+      "DB から再読み込み",
+    );
+    expect(wide()).toBe(current);
+    noChoice();
+    expect(centralPane()).not.toHaveTextContent(draft);
+  }
+
+  it("H3 保存済みを開いた面で再読み込みしても、画面にない旧稿が静止を拒む", async () => {
+    const owner = await openSaved();
+    await reloadCurrent();
+    await expectPaused(owner);
+    await pausedFailure();
+    expect(stored()).toEqual({ version: 2, text: "かきく" });
+    // 作者から見た出口：3b 再読み込みした面からは書き出して破棄。
+  });
+
+  it.each([
+    { route: "H1", reload: false },
+    { route: "H3 [再現しなかった]", reload: true },
+  ])(
+    "$route もう一度幅を往復すると旧稿に戻して保持できる",
+    async ({ reload }) => {
+      const owner = await openSaved();
+      if (reload) await reloadCurrent();
+      await leave("width");
+      await reopen("width");
+      await restoreWithBanner(owner);
+      await click(center().getByTestId("external-edit-keep"));
+      await act(async () => flushStrictQuiescence());
+      expect(stored().text).toBe(draft);
+      // 作者から見た出口：3a 幅を再度往復して戻し、保持。
+    },
+  );
+
+  it("H4 中央がない間の詳細欄の保持では停止が残り、広げると選び直せる", async () => {
+    const owner = await narrowPaused();
+    expect(await keepMineInStandaloneEditor(key)).toBeUndefined();
+    await expectPaused(owner);
+    const detail = within(screen.getByTestId("codex-detail-content"));
+    await click(await detail.findByTestId("external-edit-keep"));
+    await until(
+      () => !detail.queryByTestId("external-edit-conflict"),
+      "詳細欄の帯が消える",
+    );
+    await expectPaused(owner);
+    expect(writes).toEqual([]);
+    await reopen("width");
+    await restoreWithBanner(owner);
+    // 作者から見た出口：3a 広げて戻す。
+  });
+
+  it.each([
+    {
+      native: false,
+      result: "短い版違い応答では帯なしで退役し、静止時にも再度拒まれる",
+    },
+    {
+      native: true,
+      result: "[再現しなかった] 版を含む応答では退役前に帯が出て停止する",
+    },
+  ])("H5 $result", async ({ native }) => {
+    await editWide();
+    if (native) {
+      // SQLite で実際に拒まれた応答だけ、centralCodexSaveConflict と同じ版つきの文にする。
+      const bridge = window.grimodex!;
+      const invoke = bridge.invoke;
+      vi.spyOn(bridge, "invoke").mockImplementation(async (cmd, args) => {
+        const reply = await invoke(cmd, args);
+        if (
+          cmd !== "codex_update" ||
+          reply.ok ||
+          reply.error !== "Codex entry version conflict"
+        )
+          return reply;
+        const { base, before } = writes.at(-1)!;
+        return {
+          ok: false,
+          error: `Codex entry '${entryId}' version conflict: expected ${base} but database has ${before}`,
+        };
+      });
+    }
+    externalWrite("かきく");
+    expect(conflict()).toBeNull();
+    await act(async () => {
+      await expect(flushAllAutoSaves()).rejects.toThrow();
+    });
+    const rejected = { base: 0, before: 1, saved: false, body: draft };
+    expect(writes).toEqual([rejected]);
+    if (native) expect(conflict()).toBeVisible();
+    else expect(conflict()).toBeNull();
+    await leave("width");
+    expect(wide()).toBeUndefined();
+    await until(() => !hasRetiringSave(key), "退役時の保存が終了");
+    const owner = retained()!.instanceId;
+    await reopen("width");
+    await choice();
+    expect(pending()).toBe(true);
+    expect(recovery()).toEqual([draft]);
+    if (native) {
+      await pausedFailure();
+      expect(writes).toEqual([rejected]);
+    } else {
+      expect(writes).toEqual([rejected, rejected]);
+      await expect(flushStrictQuiescence()).rejects.toMatchObject({
+        name: "StrictQuiescenceError",
+        message: `Codex save not persisted: ${entryId}`,
+        failures: [{ stage: "autosave", providerId: "mounted-auto-saves" }],
+      });
+      expect(writes).toEqual([rejected, rejected, rejected]);
+    }
+    await restoreWithBanner(owner);
+    // 作者から見た出口：3a 戻して保持。
+  });
+
+  it("H6 終了の静止検査を二度再試行しても、旧面の停止と表示は変わらない", async () => {
+    const owner = await openSaved();
+    await pausedFailure();
+    const editor = wide();
+    for (let retry = 0; retry < 2; retry++) {
+      await pausedFailure();
+      expect(wide()).toBe(editor);
+      expect(wide()?.getText()).toBe("external body");
+      expect(wide()?.isEditable).toBe(true);
+      expect(conflict()).toBeNull();
+      noChoice();
+      expect(retained()?.instanceId).toBe(owner);
+      expect(recovery()).toEqual([draft]);
+      expect(pending()).toBe(true);
+      expect(writes).toEqual([]);
+    }
+    // 作者から見た出口：3b 再試行では解けず、書き出して破棄。
+  });
+});
