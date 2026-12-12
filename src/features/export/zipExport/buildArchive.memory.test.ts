@@ -58,15 +58,18 @@ it("exports chat messages and pins without including Mastra memory or pending ap
       await run(contract.tables[table].createSql);
     }
     await run(contract.indexes.idx_agent_runs_step_scope.createSql);
+    await run(contract.indexes.idx_agent_runs_one_active_session.createSql);
     await run(contract.indexes.idx_session_work_plans_scope.createSql);
     await run(
-      "INSERT INTO chat_sessions (id, project_id) VALUES ('session', 'archive-project')",
+      "INSERT INTO chat_sessions (id, project_id) VALUES ('session', 'archive-project'), ('step-session', 'archive-project')",
     );
     const metadata = { tool_calls: [{ params: { test: 1 } }], other: "keep" };
     await run(
       "INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES ('message', 'session', 'user', '公開する発言', ?)",
       [JSON.stringify(metadata)],
     );
+    await run(`INSERT INTO chat_messages (id, session_id, role, content)
+      VALUES ('step-message', 'step-session', 'user', 'Step')`);
     await run(
       "INSERT INTO codex_entries (id, project_id, type, name) VALUES ('character', 'archive-project', 'character', '登場人物')",
     );
@@ -276,12 +279,33 @@ it("exports chat messages and pins without including Mastra memory or pending ap
                VALUES (?, 'private-vector-id-7f3a', X'0000803f', '{"message_id":"message","text":"private-vector-meta-7f3a"}', 'message')`,
       [index],
     );
+    const stepRunId = marker("step", "run");
+    await insert(
+      "agent_runs",
+      ["model_provider_id", "model_id", "endpoint_hash"],
+      {
+        run_id: stepRunId,
+        root_run_id: stepRunId,
+        project_id: input.projectId,
+        chat_session_id: "step-session",
+        origin_user_message_id: "step-message",
+        turn_id: marker("step", "turn"),
+        execution_owner: marker("step", "owner"),
+        status: "running",
+        route: "mastra",
+        mastra_memory_turn: 1,
+        checkpoint_step: 1,
+      },
+    );
     await insert("mastra_message_parts", ["sdk_message_id"], {
-      run_id: runId,
+      run_id: stepRunId,
       project_id: input.projectId,
-      chat_session_id: "session",
+      chat_session_id: "step-session",
       step_number: 1,
-      parts_json: '["private-parts-7f3a"]',
+      parts_json: `{"format":2,"parts":[{"type":"tool-invocation","toolInvocation":{
+        "state":"result","toolCallId":"private-step-call","toolName":"get_scene",
+        "args":{"id":"private-step-arg"},"result":{"text":"private-step-result"}
+      }}]}`,
     });
     await insert("mastra_message_parts", [], {
       message_id: "message",
@@ -345,12 +369,43 @@ it("exports chat messages and pins without including Mastra memory or pending ap
       [],
       [{ text: "private-message-parts-7f3a" }],
     );
-    await checkRows(
-      `SELECT parts_json FROM mastra_message_parts
-      WHERE run_id=? AND project_id=? AND chat_session_id='session' AND step_number=1`,
-      [runId, input.projectId],
-      [{ parts_json: '["private-parts-7f3a"]' }],
+    // read_mastra_step: require_nonterminal_state + require_scope + existing_step.
+    const step = await browser.invoke<{
+      rows: { sdk_message_id: string; parts_json: string }[];
+    }>("db_execute", {
+      sql: `SELECT p.sdk_message_id, p.parts_json FROM agent_runs r
+        JOIN chat_sessions s ON s.id=r.chat_session_id AND s.project_id=r.project_id
+        JOIN mastra_message_parts p ON p.run_id=r.run_id AND p.project_id=r.project_id AND p.chat_session_id=s.id
+        WHERE r.run_id=? AND r.project_id=? AND s.id='step-session' AND r.turn_id=? AND r.execution_owner=?
+          AND r.status='running' AND r.route='mastra' AND r.mastra_memory_turn=1
+          AND s.id NOT LIKE 'nir1-local-%' AND p.step_number=1`,
+      params: [
+        stepRunId,
+        input.projectId,
+        marker("step", "turn"),
+        marker("step", "owner"),
+      ],
+      method: "all",
+    });
+    expect(step.rows).toHaveLength(1);
+    expect(step.rows[0].sdk_message_id).toBe(
+      marker("mastra_message_parts", "sdk_message_id"),
     );
+    expect(JSON.parse(step.rows[0].parts_json)).toStrictEqual({
+      format: 2,
+      parts: [
+        {
+          type: "tool-invocation",
+          toolInvocation: {
+            state: "result",
+            toolCallId: "private-step-call",
+            toolName: "get_scene",
+            args: { id: "private-step-arg" },
+            result: { text: "private-step-result" },
+          },
+        },
+      ],
+    });
     await checkRows(
       `SELECT json_extract(tm.metadata_json, '$.text') AS text FROM chat_sessions s
       JOIN mastra_thread_metadata tm ON tm.session_id=s.id WHERE s.id='session' AND s.project_id=?`,
