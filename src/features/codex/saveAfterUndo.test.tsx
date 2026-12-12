@@ -1927,6 +1927,111 @@ describe("Base 概要", () => {
     expect(useGlobalHistoryStore.getState().past).toEqual([]);
   });
 
+  async function startGeneration(
+    raw: string,
+    center: "none" | "mounted" = "none",
+  ) {
+    await useProjectStore.getState().refreshProjects();
+    const view = show(raw);
+    view.rerender(view.panel(center));
+    const reply = deferred<string>();
+    summaryReply = reply.promise;
+    await edit("summary", "");
+    await click(screen.getByTestId("codex-generate-summary"));
+    await waitFor(() => expect(summaryRequests).toBe(1));
+    expect(log).toEqual([]);
+    return {
+      unmount: view.unmount,
+      finish: async (value: string) => {
+        await act(async () => reply.resolve(value));
+        await waitFor(() =>
+          expect(summaryInput().value.replace(/\r\n/g, "\n")).toBe(
+            value.replace(/\r\n/g, "\n"),
+          ),
+        );
+        expect(dirty()).toBe(true);
+      },
+    };
+  }
+
+  it.each([
+    ["T12", "none"],
+    ["T13", "mounted"],
+  ] as const)(
+    "B3-%s 元と同じ CRLF の生成結果を保持しても外の C と mark が残る（%s）",
+    async (_, center) => {
+      const original = "A\r\nB";
+      const generation = await startGeneration(original, center);
+      const outside = marked("C", "human");
+      advanceOutside("summary", outside);
+      conflict();
+      await generation.finish(original);
+      expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+      await click(screen.getByTestId("external-edit-keep"));
+      await flush();
+      expectStored(outside, 1);
+      expect(log.filter(({ sent }) => "summary" in sent)).toEqual([]);
+      expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+    },
+  );
+
+  it("B3-T14 CRLF の離脱保存後に再取得だけ失敗しても復元で競合しない", async () => {
+    const generation = await startGeneration("A");
+    const generated = "B\r\nC";
+    await generation.finish(generated);
+    failReadAfterWrite();
+    await act(async () => generation.unmount());
+    expect(row()).toMatchObject({ summary: generated, version: 1 });
+    expect(toasts()).toContain(t("codex.store.updateFailed"));
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+    const stale = useCodexStore.getState().entries[0]!;
+    expect(stale).toMatchObject({ summary: "A", version: 0 });
+    await act(async () => {
+      render(<CodexDetailContent entry={stale} onDelete={vi.fn()} />);
+    });
+    expect(summaryInput().value.replace(/\r\n/g, "\n")).toBe("B\nC");
+    expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+    expect(dirty()).toBe(false);
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+    expect(log).toHaveLength(1);
+    expect(row()).toMatchObject({ summary: generated, version: 1 });
+    expect(useCodexStore.getState().entries[0]).toBe(stale);
+  });
+
+  it("B3-T15 保存中の同じ CRLF を自動再読で未保存の下書きに数えない", async ({
+    onTestFinished,
+  }) => {
+    const { updateText } = useCodexStore.getState();
+    onTestFinished(() => useCodexStore.setState({ updateText }));
+    const reply = deferred<void>();
+    // 実 API の同値判定後、wrote が土台を更新する前に再読を通知する。
+    const delayed = vi.fn<typeof updateText>(async (...args) => {
+      const result = await updateText(...args);
+      await reply.promise;
+      return result;
+    });
+    useCodexStore.setState({ updateText: delayed });
+    const raw = marked("A\nB");
+    const generation = await startGeneration(raw);
+    await generation.finish("A\r\nB");
+    let saving!: Promise<void>;
+    await act(async () => {
+      saving = flushAllAutoSaves();
+    });
+    expect(delayed).toHaveBeenCalledOnce();
+    await act(async () =>
+      useExternalWriteStore.getState().bumpReloadNonce(key),
+    );
+    const held = screen.queryByTestId("external-edit-conflict");
+    await act(async () => {
+      reply.resolve();
+      await saving;
+    });
+    expect(held).toBeNull();
+    expectStored(raw, 0);
+    expect(log).toEqual([]);
+  });
+
   it.each(["離脱", "再読", "保持", "中央の保持"])(
     "R1 再取得失敗後の A を未保存に残し、再読した B を基に保存する（%s）",
     async (route) => {
