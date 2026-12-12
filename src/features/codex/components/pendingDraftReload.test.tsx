@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import "@/features/editor/editorPaneMocks.testSupport";
+import { paneMockState } from "@/features/editor/editorPaneMocks.testSupport";
 import {
   act,
   cleanup,
@@ -13,10 +13,20 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+  hasAnyPendingOrFailedAutoSave,
+} from "@/hooks/useAutoSave";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { DetailsTab } from "./DetailsTab";
-import { literal, marked, summaryCases } from "./phaseSummary.testSupport";
+import {
+  literal,
+  marked,
+  phaseBoundary,
+  summaryCases,
+} from "./phaseSummary.testSupport";
+import { writtenVersionOf } from "../writtenVersion";
 import { getCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
@@ -387,21 +397,20 @@ describe("段階の詳細欄の読み直し", () => {
       return view;
     }
 
-    beforeEach(() => {
+    let ipc: ReturnType<typeof phaseBoundary>;
+    let second: CodexEntryPhase;
+    beforeEach(async () => {
       useGlobalHistoryStore.getState().clear();
-      vi.mocked(updatePhase).mockImplementation(async (id, patch, opts) => {
-        if (
-          id !== persistedPhase.id ||
-          opts.baseVersion !== persistedPhase.version
-        )
-          throw new PhaseVersionConflictError(id);
-        persistedPhase = {
-          ...persistedPhase,
-          ...patch,
-          version: persistedPhase.version + 1,
-        };
-        return persistedPhase;
-      });
+      paneMockState.toasts.length = 0;
+      ipc = phaseBoundary(
+        (id) => (id === initialPhase.id ? persistedPhase : second),
+        (row) => {
+          if (row.id === initialPhase.id) persistedPhase = row;
+          else second = row;
+        },
+      );
+      const api = await vi.importActual<typeof phaseApi>("../phaseApi");
+      vi.mocked(updatePhase).mockImplementation(api.updatePhase);
     });
     afterEach(() => useGlobalHistoryStore.getState().clear());
 
@@ -428,20 +437,21 @@ describe("段階の詳細欄の読み直し", () => {
         expect.soft(field()).toHaveValue(literal);
         await advance(3000);
       }
+      const skip = same && raw !== null;
+      const input = same ? plain : "B";
       expect(persistedPhase).toMatchObject({
-        summaryOverride: same ? raw : "B",
-        version: same ? 1 : 2,
+        summaryOverride: skip ? raw : input,
+        version: skip ? 1 : 2,
       });
       expect(stored()).toEqual(persistedPhase);
       expect(isDirty(phaseKey)).toBe(false);
-      expect(useGlobalHistoryStore.getState().past).toHaveLength(same ? 0 : 1);
-      if (same) expect(updatePhase).not.toHaveBeenCalled();
-      else
-        expect(updatePhase).toHaveBeenCalledExactlyOnceWith(
-          initialPhase.id,
-          { summaryOverride: "B" },
-          { baseVersion: 1 },
-        );
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(skip ? 0 : 1);
+      expect(ipc.calls).toHaveLength(skip ? 0 : 1);
+      expect(updatePhase).toHaveBeenCalledExactlyOnceWith(
+        initialPhase.id,
+        { summaryOverride: input },
+        { baseVersion: 1, skipUnchangedSummary: true },
+      );
     });
 
     it("T1 未入力とプレビューの往復で文書内の文字列を読み直さない", async () => {
@@ -461,7 +471,7 @@ describe("段階の詳細欄の読み直し", () => {
       expect(updatePhase).not.toHaveBeenCalled();
     });
 
-    it("T3 前段の文書を継承している時も、表示に戻せば null を維持する", async () => {
+    it("前段の文書の表示に戻すと継承から明示の上書きになる", async () => {
       await open(null);
       const previous = {
         ...initialPhase,
@@ -480,24 +490,27 @@ describe("段階の詳細欄の読み直し", () => {
       change(field(), "B");
       change(field(), literal);
       await flush();
-      expect(persistedPhase.summaryOverride).toBeNull();
-      expect(updatePhase).not.toHaveBeenCalled();
+      expect(persistedPhase).toMatchObject({
+        summaryOverride: literal,
+        version: 2,
+      });
+      expect(ipc.calls).toHaveLength(1);
       expect(isDirty(phaseKey)).toBe(false);
     });
 
-    it("T3 入力を戻した後も Base を継承する", async () => {
+    it("入力を戻した後は Base の変更で明示の上書きを差し替えない", async () => {
       const view = await open(null);
       change(field(), "B");
       change(field(), "A");
       await flush();
       view.rerender(show("C"));
-      expect(field()).toHaveValue("C");
+      expect(field()).toHaveValue("A");
       change(field(), "B");
       change(field(), "C");
       await flush();
-      expect(persistedPhase.summaryOverride).toBeNull();
-      expect(stored().version).toBe(1);
-      expect(updatePhase).not.toHaveBeenCalled();
+      expect(persistedPhase.summaryOverride).toBe("C");
+      expect(stored().version).toBe(3);
+      expect(ipc.calls).toHaveLength(2);
     });
 
     const preview = (id: string | null) =>
@@ -517,7 +530,206 @@ describe("段階の詳細欄の読み直し", () => {
         fireEvent.click(screen.getByTestId("external-edit-keep"));
       });
 
-    describe("r1 省略と競合", () => {
+    describe("API の省略と履歴", () => {
+      const opts = { baseVersion: 1, skipUnchangedSummary: true };
+      const save = (data: Parameters<typeof updatePhase>[1]) =>
+        usePhaseStore.getState().updatePhase(initialPhase.id, data, opts);
+      const seed = (summaryOverride: string | null) => {
+        persistedPhase = { ...initialPhase, summaryOverride };
+        usePhaseStore.setState({
+          phasesByEntry: { [initial.id]: [persistedPhase] },
+        });
+      };
+
+      it.each([
+        { raw: null, input: "", writes: 1 },
+        { raw: "", input: null, writes: 1 },
+        { raw: null, input: null, writes: 0 },
+        { raw: "", input: "", writes: 0 },
+        { raw: marked("A"), input: "", writes: 1 },
+        { raw: marked("A"), input: null, writes: 1 },
+        { raw: marked("A"), input: marked("A"), writes: 1 },
+        { raw: marked("A\r\nB"), input: "A\nB", writes: 0 },
+      ])(
+        "T6 継承と空を区別し、入力は平文のまま比較する $raw → $input",
+        async ({ raw, input, writes }) => {
+          seed(raw);
+          const result = await save({ summaryOverride: input });
+          expect(result).not.toBeNull();
+          expect(persistedPhase).toMatchObject({
+            summaryOverride: writes ? input : raw,
+            version: 1 + writes,
+          });
+          expect(stored()).toEqual(persistedPhase);
+          expect(useGlobalHistoryStore.getState().past).toHaveLength(writes);
+          expect(ipc.calls).toHaveLength(writes);
+          expect(ipc.reads).toHaveBeenCalledTimes(1 + writes);
+        },
+      );
+
+      it("T6 本文があれば待機後の再読と比較し、読みを増やさない", async () => {
+        seed(marked("A"));
+        const first = persistedPhase;
+        persistedPhase = { ...first, summaryOverride: marked("B") };
+        ipc.reads.mockImplementationOnce(() => first);
+        await save({ contentOverride: doc("改"), summaryOverride: "B" });
+        expect(stored()).toMatchObject({
+          summaryOverride: marked("B"),
+          contentOverride: doc("改"),
+          version: 2,
+        });
+        expect(stored()).toEqual(persistedPhase);
+        expect(ipc.reads).toHaveBeenCalledTimes(3);
+        expect(ipc.calls).toHaveLength(1);
+        expect(ipc.calls[0]).not.toHaveProperty("summaryOverride");
+      });
+
+      it("T6 キーが無ければ概要に触れない", async () => {
+        const raw = marked("A");
+        seed(raw);
+        await save({ label: "改" });
+        expect(stored()).toMatchObject({
+          label: "改",
+          summaryOverride: raw,
+          version: 2,
+        });
+        expect(ipc.calls).toHaveLength(1);
+        expect(ipc.calls[0]).not.toHaveProperty("summaryOverride");
+      });
+
+      it("T7 名前だけを保存し Undo と Redo のどちらでも mark を残す", async () => {
+        const raw = marked("A");
+        seed(raw);
+        const data = { label: "改", summaryOverride: "A" };
+        const updated = await save(data);
+        expect(data.summaryOverride).toBe("A");
+        expect
+          .soft(stored())
+          .toMatchObject({ label: "改", summaryOverride: raw, version: 2 });
+        expect
+          .soft(updated)
+          .toHaveProperty("__skippedKeys", ["summaryOverride"]);
+        expect({ ...updated }).not.toHaveProperty("__skippedKeys");
+        expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+        await useGlobalHistoryStore.getState().undo();
+        expect(stored()).toMatchObject({
+          label: initialPhase.label,
+          summaryOverride: raw,
+          version: 3,
+        });
+        await useGlobalHistoryStore.getState().redo();
+        expect
+          .soft(stored())
+          .toMatchObject({ label: "改", summaryOverride: raw, version: 4 });
+        expect(stored()).toEqual(persistedPhase);
+        expect(ipc.calls.map((p) => p.label)).toEqual([
+          "改",
+          initialPhase.label,
+          "改",
+        ]);
+        for (const patch of ipc.calls)
+          expect.soft(patch).not.toHaveProperty("summaryOverride");
+        expect(vi.mocked(updatePhase).mock.calls.slice(1)).toEqual([
+          [initialPhase.id, { label: initialPhase.label }, { baseVersion: 2 }],
+          [initialPhase.id, { label: "改" }, { baseVersion: 3 }],
+        ]);
+      });
+
+      it("T7-b 全省略で外の版を取り込まず、列挙しない書込み版だけを返す", async () => {
+        seed(marked("A"));
+        const original = stored();
+        persistedPhase = { ...original, version: 2, label: "外" };
+        const result = await save({ summaryOverride: "A", label: undefined });
+        expect(result).toEqual(persistedPhase);
+        expect(writtenVersionOf(result!)).toBe(1);
+        expect(result).toHaveProperty("__skippedKeys", ["summaryOverride"]);
+        expect({ ...result }).not.toHaveProperty("__skippedKeys");
+        expect(stored()).toBe(original);
+        expect(ipc.calls).toHaveLength(0);
+        expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+        expect(paneMockState.toasts).toEqual([]);
+      });
+
+      it("T8 印がなければ同じ平文でも従来通り書く", async () => {
+        seed(marked("A"));
+        await usePhaseStore
+          .getState()
+          .updatePhase(initialPhase.id, { summaryOverride: "A" });
+        expect(stored()).toMatchObject({ summaryOverride: "A", version: 2 });
+        expect(stored()).toEqual(persistedPhase);
+        expect(ipc.calls).toHaveLength(1);
+        expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+      });
+    });
+
+    it.each([1, 2])(
+      "T5 全省略で行・履歴・保持版を変えず dirty を外す（保存先の版=%s）",
+      async (version) => {
+        const raw = marked("A");
+        await open(raw);
+        const original = stored();
+        persistedPhase = { ...original, version };
+        change(field(), "B");
+        change(field(), "A");
+        await flush();
+        expect(stored()).toBe(original);
+        expect(persistedPhase).toMatchObject({ summaryOverride: raw, version });
+        expect(isDirty(phaseKey)).toBe(false);
+        expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+        expect(paneMockState.toasts).toEqual([]);
+        expect(ipc.calls).toHaveLength(0);
+        expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+        expect(ipc.reads).toHaveBeenCalledOnce();
+        change(field(), "追記");
+        await advance(2000);
+        expect(ipc.calls).toMatchObject([
+          { baseVersion: 1, summaryOverride: "追記" },
+        ]);
+        expect(isDirty(phaseKey)).toBe(version !== 1);
+        if (version !== 1) {
+          expect(screen.getByTestId(conflictTestId)).toBeVisible();
+          expect(persistedPhase.summaryOverride).toBe(raw);
+          expect(stored()).toBe(original);
+        }
+      },
+    );
+
+    it.each([
+      { kind: "出典を維持", raw: marked("A"), writes: 0 },
+      { kind: "継承なら明示上書き", raw: null, writes: 1 },
+    ])(
+      "T13 冒頭の getPhase 失敗後に A に戻すと $kind",
+      async ({ raw, writes }) => {
+        await open(raw);
+        const original = stored();
+        ipc.reads.mockImplementationOnce(() => {
+          throw new Error("read before write");
+        });
+        change(field(), "B");
+        await advance(2000);
+        expect(isDirty(phaseKey)).toBe(true);
+        expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+        expect(persistedPhase).toBe(original);
+        expect(ipc.calls).toHaveLength(0);
+        expect(paneMockState.toasts.length).toBeGreaterThan(0);
+        paneMockState.toasts.length = 0;
+        change(field(), "A");
+        await flush();
+        expect(persistedPhase).toMatchObject({
+          summaryOverride: raw ?? "A",
+          version: 1 + writes,
+        });
+        expect(stored()).toEqual(persistedPhase);
+        expect(field()).toHaveValue("A");
+        expect(isDirty(phaseKey)).toBe(false);
+        expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+        expect(paneMockState.toasts).toEqual([]);
+        expect(ipc.calls).toHaveLength(writes);
+        expect(useGlobalHistoryStore.getState().past).toHaveLength(writes);
+      },
+    );
+
+    describe("省略と競合", () => {
       beforeEach(() => {
         vi.spyOn(phaseApi, "getPhase").mockImplementation(
           async () => persistedPhase,
@@ -526,30 +738,56 @@ describe("段階の詳細欄の読み直し", () => {
       afterEach(() => vi.restoreAllMocks());
 
       it.each([false, true])(
-        "出典付きの表示に戻して保持すると外の概要を取り込む（中央=%s）",
+        "T4 出典付きの表示に戻して保持すると同じ行を省く（中央=%s）",
         async (central) => {
           await open(marked("A\r\n甲"), central);
           change(field(), "B");
           change(field(), "A\n甲");
-          const outside = {
-            ...persistedPhase,
-            summaryOverride: marked("C"),
-            version: 2,
-          };
+          const outside = { ...persistedPhase, label: "外", version: 2 };
           persistedPhase = outside;
           conflict();
           await keep();
           await flush();
-          expect.soft(field()).toHaveValue("C");
+          expect(field()).toHaveValue("A\n甲");
           expect(persistedPhase).toEqual(outside);
           expect(stored()).toEqual(outside);
-          expect(updatePhase).not.toHaveBeenCalled();
+          expect(ipc.calls).toHaveLength(0);
+          expect(ipc.reads).toHaveBeenCalledOnce();
+          expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
           expect(isDirty(phaseKey)).toBe(false);
           expect(screen.queryByTestId(conflictTestId)).toBeNull();
         },
       );
 
-      it("保持の読取中に継承元が変わっても最新の Base を表示する", async () => {
+      it.each([false, true])(
+        "T4 保持の再取得後に行が変われば版で拒否される（中央=%s）",
+        async (central) => {
+          await open(marked("A"), central);
+          change(field(), "B");
+          change(field(), "A");
+          const cached = { ...persistedPhase, version: 2 };
+          readPhases.mockResolvedValueOnce([cached]);
+          const outside = {
+            ...cached,
+            summaryOverride: marked("C"),
+            version: 3,
+          };
+          persistedPhase = outside;
+          conflict();
+          await keep();
+          await advance(2000);
+          expect(field()).toHaveValue("A");
+          expect(isDirty(phaseKey)).toBe(true);
+          expect(screen.getByTestId(conflictTestId)).toBeVisible();
+          expect(stored()).toBe(cached);
+          expect(persistedPhase).toEqual(outside);
+          expect(ipc.calls).toMatchObject([
+            { baseVersion: 2, summaryOverride: "A" },
+          ]);
+        },
+      );
+
+      it("保持の読取中に継承元が変わっても明示の上書きは入力した A", async () => {
         const view = await open(null);
         change(field(), "B");
         change(field(), "A");
@@ -559,9 +797,9 @@ describe("段階の詳細欄の読み直し", () => {
         view.rerender(show("C"));
         await release();
         await flush();
-        expect(field()).toHaveValue("C");
-        expect(persistedPhase.summaryOverride).toBeNull();
-        expect(updatePhase).not.toHaveBeenCalled();
+        expect(field()).toHaveValue("A");
+        expect(persistedPhase.summaryOverride).toBe("A");
+        expect(ipc.calls).toHaveLength(1);
         expect(isDirty(phaseKey)).toBe(false);
       });
 
@@ -581,12 +819,13 @@ describe("段階の詳細欄の読み直し", () => {
           await flush();
           expect(persistedPhase).toEqual(outside);
           expect(field()).toHaveValue("B");
-          expect(updatePhase).not.toHaveBeenCalled();
+          expect(ipc.calls).toHaveLength(0);
+          expect(ipc.reads).toHaveBeenCalledOnce();
           expect(isDirty(phaseKey)).toBe(false);
         },
       );
 
-      it("版の拒否なら元の表示への戻しを保持で書き戻さない", async () => {
+      it("版の拒否後に元の表示へ戻して保持すると最新行と違う文を保存する", async () => {
         await open(marked("A"));
         change(field(), "B");
         persistedPhase = {
@@ -598,12 +837,13 @@ describe("段階の詳細欄の読み直し", () => {
         change(field(), "A");
         await keep();
         await flush();
-        expect(field()).toHaveValue("C");
+        expect(field()).toHaveValue("A");
         expect(persistedPhase).toMatchObject({
-          summaryOverride: marked("C"),
-          version: 2,
+          summaryOverride: "A",
+          version: 3,
         });
-        expect(updatePhase).toHaveBeenCalledOnce();
+        expect(stored()).toEqual(persistedPhase);
+        expect(ipc.calls.map((p) => p.baseVersion)).toEqual([1, 2]);
         expect(isDirty(phaseKey)).toBe(false);
       });
 
@@ -627,7 +867,7 @@ describe("段階の詳細欄の読み直し", () => {
         expect(isDirty(phaseKey)).toBe(false);
       });
 
-      it("保持の読取中に打ち直した文は次の選択まで保留する", async () => {
+      it("保持の読取中に打ち直した文は直送時の下書きから保存する", async () => {
         await open(marked("A"), true);
         change(field(), "B");
         persistedPhase = {
@@ -640,16 +880,56 @@ describe("段階の詳細欄の読み直し", () => {
         await keep();
         change(field(), "D");
         await release();
-        expect(persistedPhase.summaryOverride).toBe(marked("C"));
-        expect(updatePhase).not.toHaveBeenCalled();
         expect(field()).toHaveValue("D");
-        expect(isDirty(phaseKey)).toBe(true);
-        expect(screen.getByTestId(conflictTestId)).toBeVisible();
-        await keep();
-        expect(persistedPhase.summaryOverride).toBe("D");
+        expect(isDirty(phaseKey)).toBe(false);
+        expect(screen.queryByTestId(conflictTestId)).toBeNull();
+        expect(ipc.calls).toMatchObject([
+          { baseVersion: 2, summaryOverride: "D" },
+        ]);
+        expect(persistedPhase).toMatchObject({
+          summaryOverride: "D",
+          version: 3,
+        });
       });
 
-      it("プレビュー往復で版を取り直したら、戻した入力も照合し、追記で外の値を消さない", async () => {
+      it.each([false, true])(
+        "T12 保持の一覧失敗でキャッシュ B と一致しても下書きを失わない（中央=%s）",
+        async (central) => {
+          await open("A", central);
+          change(field(), "B");
+          const cached = {
+            ...persistedPhase,
+            summaryOverride: "B",
+            version: 2,
+          };
+          const outside = {
+            ...persistedPhase,
+            summaryOverride: marked("C"),
+            version: 3,
+          };
+          persistedPhase = outside;
+          act(() =>
+            usePhaseStore.setState({
+              phasesByEntry: { [initial.id]: [cached] },
+            }),
+          );
+          conflict();
+          readPhases.mockRejectedValueOnce(new Error("list failed"));
+          await keep();
+          await advance(2000);
+          expect.soft(isDirty(phaseKey)).toBe(true);
+          expect.soft(screen.queryByTestId(conflictTestId)).not.toBeNull();
+          expect(field()).toHaveValue("B");
+          expect(stored()).toBe(cached);
+          expect(persistedPhase).toEqual(outside);
+          expect(ipc.calls).toMatchObject([
+            { baseVersion: 2, summaryOverride: "B" },
+          ]);
+          expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+        },
+      );
+
+      it("T2 プレビュー往復で版を取り直したら、戻した入力も照合し、追記で外の値を消さない", async () => {
         await open(marked("A"));
         change(field(), "B");
         change(field(), "A");
@@ -672,6 +952,9 @@ describe("段階の詳細欄の読み直し", () => {
         change(field(), "A追記");
         await advance(2000);
         expect(persistedPhase).toEqual(outside);
+        expect(stored()).toEqual(outside);
+        expect(ipc.calls).toHaveLength(0);
+        expect(phaseApi.getPhase).toHaveBeenCalledWith(initialPhase.id);
         expect(updatePhase).not.toHaveBeenCalled();
         expect(field()).toHaveValue("A追記");
         await clickReload();
@@ -679,39 +962,50 @@ describe("段階の詳細欄の読み直し", () => {
         expect(isDirty(phaseKey)).toBe(false);
       });
 
-      it("先の Phase の保存中に次の Phase を元へ戻すと古い入力を送らない", async () => {
-        await open("A");
-        let second = usePhaseStore.getState().phasesByEntry[initial.id][1];
-        const original = second;
-        let release!: () => void;
-        const waiting = new Promise<void>((resolve) => {
-          release = resolve;
-        });
-        vi.mocked(updatePhase).mockImplementation(async (id, patch) => {
-          if (id === second.id) {
-            second = { ...second, ...patch, version: second.version + 1 };
-            return second;
-          }
-          await waiting;
-          persistedPhase = { ...persistedPhase, ...patch, version: 2 };
-          return persistedPhase;
-        });
-        change(field(), "1");
-        act(() => useTreeStore.setState({ activeSceneId: "scene-2" }));
-        change(field(), "2");
-        await advance(1000);
-        expect(updatePhase).toHaveBeenCalledOnce();
-        change(field(), literal);
-        await act(async () => release());
-        await flush();
-        expect(persistedPhase.summaryOverride).toBe("1");
-        expect(second).toEqual(original);
-        expect(usePhaseStore.getState().phasesByEntry[initial.id][1]).toEqual(
-          original,
-        );
-        expect(updatePhase).toHaveBeenCalledOnce();
-        expect(isDirty({ ...phaseKey, phaseId: second.id })).toBe(false);
-      });
+      it.each([false, true])(
+        "T3 先の Phase の保存中に次の Phase を元へ戻すと古い入力を送らない（保存先が異なる=%s）",
+        async (different) => {
+          await open("A");
+          second = usePhaseStore.getState().phasesByEntry[initial.id][1];
+          const original = second;
+          let release!: () => void;
+          const waiting = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          const api = await vi.importActual<typeof phaseApi>("../phaseApi");
+          vi.mocked(updatePhase).mockImplementationOnce(async (...args) => {
+            await waiting;
+            return api.updatePhase(...args);
+          });
+          change(field(), "1");
+          act(() => useTreeStore.setState({ activeSceneId: "scene-2" }));
+          change(field(), "2");
+          await advance(1000);
+          expect(updatePhase).toHaveBeenCalledOnce();
+          change(field(), literal);
+          if (different) second = { ...second, summaryOverride: marked("外") };
+          await act(async () => release());
+          await flush();
+          expect(persistedPhase.summaryOverride).toBe("1");
+          expect
+            .soft(second)
+            .toEqual(
+              different
+                ? { ...original, summaryOverride: literal, version: 2 }
+                : original,
+            );
+          expect(usePhaseStore.getState().phasesByEntry[initial.id][1]).toEqual(
+            second,
+          );
+          expect(ipc.calls.map((patch) => patch.summaryOverride)).toEqual(
+            different ? ["1", literal] : ["1"],
+          );
+          expect(useGlobalHistoryStore.getState().past).toHaveLength(
+            different ? 2 : 1,
+          );
+          expect(isDirty({ ...phaseKey, phaseId: second.id })).toBe(false);
+        },
+      );
 
       it("verify の読取中に元へ戻すと差替後の下書きで照合し直す", async () => {
         await open(marked("A"));
@@ -774,23 +1068,25 @@ describe("段階の詳細欄の読み直し", () => {
       });
 
       it.each([false, true])(
-        "書込み後の getPhase だけが失敗したら旧値に戻しても保存を省かない（直送=%s）",
+        "T1 書込み後の getPhase だけが失敗したら旧値に戻しても保存を省かない（直送=%s）",
         async (direct) => {
-          const original = direct ? "A" : marked("A");
+          const original = marked("A");
           await open(original, direct);
-          vi.mocked(phaseApi.getPhase).mockRejectedValueOnce(
-            new Error("read after write"),
-          );
-          vi.mocked(updatePhase).mockImplementationOnce(async (id, patch) => {
-            persistedPhase = { ...persistedPhase, ...patch, version: 2 };
-            return phaseApi.getPhase(id);
-          });
+          ipc.reads
+            .mockImplementationOnce(() => persistedPhase)
+            .mockImplementationOnce(() => {
+              throw new Error("read after write");
+            });
           change(field(), "B");
           if (direct) {
             conflict();
             await keep();
           } else await advance(2000);
-          expect(persistedPhase.summaryOverride).toBe("B");
+          expect(persistedPhase).toMatchObject({
+            summaryOverride: "B",
+            version: 2,
+          });
+          expect(ipc.calls).toHaveLength(1);
           expect(stored().summaryOverride).toBe(original);
           expect(isDirty(phaseKey)).toBe(true);
           change(field(), "A");
@@ -799,6 +1095,16 @@ describe("段階の詳細欄の読み直し", () => {
               await expect(flushAllAutoSaves()).rejects.toThrow();
             });
             expect(isDirty(phaseKey)).toBe(true);
+            expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+            expect(ipc.calls).toMatchObject([
+              { baseVersion: 1, summaryOverride: "B" },
+              { baseVersion: 1, summaryOverride: "A" },
+            ]);
+            expect(persistedPhase).toMatchObject({
+              summaryOverride: "B",
+              version: 2,
+            });
+            expect(stored().version).toBe(1);
             expect(screen.getByTestId(conflictTestId)).toBeVisible();
           }
           await keep();
@@ -813,7 +1119,7 @@ describe("段階の詳細欄の読み直し", () => {
         },
       );
 
-      it("再読み込み中に同じ文字に打ち直した下書きも差替前のものとして消さない", async () => {
+      it("再読み込み中に同じ文字に戻したら master と同じく外の行を表示する", async () => {
         await open(marked("A"));
         change(field(), "B");
         persistedPhase = {
@@ -827,34 +1133,34 @@ describe("段階の詳細欄の読み直し", () => {
         change(field(), "D");
         change(field(), "B");
         await release();
-        expect(field()).toHaveValue("B");
-        expect(isDirty(phaseKey)).toBe(true);
-        expect(screen.getByTestId(conflictTestId)).toBeVisible();
+        expect(field()).toHaveValue("C");
+        expect(isDirty(phaseKey)).toBe(false);
+        expect(screen.queryByTestId(conflictTestId)).toBeNull();
         expect(updatePhase).not.toHaveBeenCalled();
+        expect(stored()).toEqual(persistedPhase);
       });
 
-      it("T3 未変更の保留中に変わった Base を省略後の欄と土台へ反映する", async () => {
+      it("T9 継承中に戻した A は保存前に Base が C になっても明示の上書きになる", async () => {
         const view = await open(null);
         change(field(), "B");
         change(field(), "A");
         view.rerender(show("C"));
         expect(field()).toHaveValue("A");
+        expect(screen.getByText("Base: C")).toBeVisible();
         await flush();
-        expect(field()).toHaveValue("C");
-        expect(persistedPhase.summaryOverride).toBeNull();
-        expect(stored().version).toBe(1);
-        expect(updatePhase).not.toHaveBeenCalled();
-        expect(isDirty(phaseKey)).toBe(false);
-        change(field(), "A");
-        await flush();
+        expect(field()).toHaveValue("A");
         expect(persistedPhase).toMatchObject({
           summaryOverride: "A",
           version: 2,
         });
+        expect(stored()).toEqual(persistedPhase);
+        expect(ipc.calls).toHaveLength(1);
+        expect(isDirty(phaseKey)).toBe(false);
+        expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
       });
 
       it.each(["甲\r\n乙", "甲\n乙"])(
-        "T5 Base と改行だけが違うプレビューで対照を出さない (%j)",
+        "T10 Base と改行だけが違うプレビューで対照を出さない (%j)",
         async (text) => {
           const view = await open(text);
           view.rerender(show("甲\r\n乙"));

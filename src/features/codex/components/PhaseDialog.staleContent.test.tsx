@@ -308,7 +308,36 @@ describe("Phase 概要の確定", () => {
     expect(persistedPhase).toMatchObject({ summaryOverride: raw, version: 1 });
   });
 
-  it("r1 確定待ちに元へ戻した入力を閉じず、保存した文を土台に次を確定する", async () => {
+  it("T11 確定待ちに概要を打ち直しても閉じ、外で戻した hidden を再び解除しない", async () => {
+    const update = vi.spyOn(phaseApi, "updatePhase");
+    const raw = marked("A");
+    await openDialog({
+      ...phase,
+      summaryOverride: raw,
+      contextModeOverride: "hidden",
+    });
+    chooseExposure("always");
+    afterPhaseWrite = () =>
+      fireEvent.change(field(), { target: { value: "B" } });
+    await submit();
+    expect(persistedPhase).toMatchObject({
+      contextModeOverride: "always",
+      version: 1,
+    });
+    expect.soft(dialogOpen()).toBe(false);
+    changeElsewhere({ contextModeOverride: "hidden" });
+    if (dialogOpen()) await submit();
+    expect.soft(persistedPhase).toMatchObject({
+      contextModeOverride: "hidden",
+      summaryOverride: raw,
+      version: 2,
+    });
+    expect(stored()).toEqual(persistedPhase);
+    expect.soft(phaseWrites).toHaveLength(1);
+    expect(update).toHaveBeenCalledOnce();
+  });
+
+  it("T11 確定待ちに元へ戻した入力を再送せず、成功時に閉じる", async () => {
     await openDialog({ ...phase, summaryOverride: marked("A") });
     fireEvent.change(field(), { target: { value: "B" } });
     afterPhaseWrite = () => {
@@ -316,15 +345,12 @@ describe("Phase 概要の確定", () => {
     };
     await submit();
     expect(persistedPhase).toMatchObject({ summaryOverride: "B", version: 1 });
-    expect(dialogOpen()).toBe(true);
-    expect(field()).toHaveValue("A");
-    await submit();
-    expect(persistedPhase).toMatchObject({ summaryOverride: "A", version: 2 });
+    expect(phaseWrites).toHaveLength(1);
     expect(stored()).toEqual(persistedPhase);
     expect(dialogOpen()).toBe(false);
   });
 
-  it("r1 書込み後の読取だけ失敗した時、元の表示に戻しても確定済みにしない", async () => {
+  it("書込み後の読取失敗では閉じず、再確定は現在の表示行と同じ文を送らない", async () => {
     await openDialog({ ...phase, summaryOverride: marked("A") });
     fireEvent.change(field(), { target: { value: "B" } });
     afterPhaseWrite = () => {
@@ -336,8 +362,9 @@ describe("Phase 概要の確定", () => {
     expect(stored().summaryOverride).toBe(marked("A"));
     fireEvent.change(field(), { target: { value: "A" } });
     await submit();
-    expect(dialogOpen()).toBe(true);
-    expect(field()).toHaveValue("A");
+    expect(dialogOpen()).toBe(false);
+    expect(phaseWrites).toHaveLength(1);
+    expect(stored().summaryOverride).toBe(marked("A"));
     expect(persistedPhase).toMatchObject({ summaryOverride: "B", version: 1 });
   });
 

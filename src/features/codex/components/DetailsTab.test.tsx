@@ -22,7 +22,8 @@ import i18next from "@/lib/i18n";
 import { listCodexEntries, updateCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { searchCodexEntries } from "../search";
-import type { CodexEntryPhase } from "../phaseApi";
+import { updatePhase, type CodexEntryPhase } from "../phaseApi";
+import { phaseBoundary } from "./phaseSummary.testSupport";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
 import { DetailsTab as DetailFields } from "./DetailsTab";
 import { CodexDetailContent } from "./CodexDetailContent";
@@ -579,12 +580,18 @@ describe("DetailsTab Phase preview", () => {
       onTestFinished(() => {
         vi.useRealTimers();
       });
-      let stored = { ...phase, summaryOverride: markedSummary };
+      let stored: CodexEntryPhase = {
+        ...phase,
+        summaryOverride: markedSummary,
+      };
       phaseState.phasesByEntry = { "entry-1": [stored] };
-      phaseState.updatePhase.mockImplementation(async (_id, patch) => {
-        stored = { ...stored, ...patch, version: stored.version + 1 };
-        return stored;
-      });
+      const ipc = phaseBoundary(
+        () => stored,
+        (row) => {
+          stored = row;
+        },
+      );
+      phaseState.updatePhase.mockImplementation(updatePhase);
       const view = render(
         <DetailsTab
           entry={entry}
@@ -600,6 +607,9 @@ describe("DetailsTab Phase preview", () => {
         else await vi.advanceTimersByTimeAsync(1000);
       });
       expect(stored.summaryOverride).toBe(markedSummary);
+      expect(stored.version).toBe(phase.version);
+      expect(ipc.calls).toHaveLength(0);
+      expect(ipc.reads).toHaveBeenCalledOnce();
     },
   );
 
