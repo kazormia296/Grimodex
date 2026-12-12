@@ -1327,17 +1327,14 @@ describe("search_codex hybrid fusion (段階3)", () => {
     mockInvoke.mockReset();
     mockTreeProjectId.mockReset();
     mockTreeProjectId.mockReturnValue("proj-A");
-  });
-
-  it("fuses dense and sparse results", async () => {
-    // どの select にも同じ行が返る。core の判定（entries の select）が読む contextMode を持たせ、
-    // dense の hit（e-dense）も DB に在る行にする（DB に無い id は hidden に数えて落ちる）。
+    // 同じ行で sparse の保存値（storedSummary）と dense の照合用の summary を返す。
     mockDbRows.mockReturnValue([
       {
         id: "e-sparse",
         name: "SparseHit",
         type: "location",
         summary: "s",
+        storedSummary: "s",
         contextMode: "mentioned",
       },
       {
@@ -1345,9 +1342,13 @@ describe("search_codex hybrid fusion (段階3)", () => {
         name: "DenseHit",
         type: "character",
         summary: "d",
+        storedSummary: "d",
         contextMode: "mentioned",
       },
     ]);
+  });
+
+  it("fuses dense and sparse results", async () => {
     mockInvoke.mockImplementation((cmd: string) => {
       if (cmd === "codex_semantic_search") {
         return Promise.resolve([
@@ -1382,24 +1383,6 @@ describe("search_codex hybrid fusion (段階3)", () => {
   });
 
   it("falls back to sparse-only when dense search rejects", async () => {
-    // どの select にも同じ行が返る。core の判定（entries の select）が読む contextMode を持たせ、
-    // dense の hit（e-dense）も DB に在る行にする（DB に無い id は hidden に数えて落ちる）。
-    mockDbRows.mockReturnValue([
-      {
-        id: "e-sparse",
-        name: "SparseHit",
-        type: "location",
-        summary: "s",
-        contextMode: "mentioned",
-      },
-      {
-        id: "e-dense",
-        name: "DenseHit",
-        type: "character",
-        summary: "d",
-        contextMode: "mentioned",
-      },
-    ]);
     mockInvoke.mockImplementation((cmd: string) => {
       if (cmd === "codex_semantic_search") {
         return Promise.reject(new Error("semantic-embedding disabled"));

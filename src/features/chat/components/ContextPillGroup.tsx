@@ -21,6 +21,7 @@ interface ContextPillGroupProps {
   label: string;
   /** ピン済みエントリ（先頭に表示） */
   pinnedEntries: PinnedCodexEntryWithData[];
+  resolvedSummaryFor?: (id: string) => string | undefined;
   /** autoエントリ（後ろに表示、Pinボタン）。M10: icon なし projection 行も可 */
   autoEntries: CodexPillEntry[];
   /** via表示の子エントリ（pinned の後、auto の前に表示） */
@@ -44,6 +45,7 @@ interface ContextPillGroupProps {
 export function ContextPillGroup({
   label,
   pinnedEntries,
+  resolvedSummaryFor,
   autoEntries,
   viaEntries = [],
   spotlightCandidateIds,
@@ -71,10 +73,14 @@ export function ContextPillGroup({
     : undefined;
 
   // Codex エントリ hover ポップオーバー
-  const [hoveredEntry, setHoveredEntry] = useState<{
-    entry: CodexPillEntry;
-    rect: DOMRect;
-  } | null>(null);
+  const [hover, setHover] = useState<{ id: string; rect: DOMRect } | null>(
+    null,
+  );
+  const hoveredEntry =
+    hover &&
+    (pinnedEntries.find((entry) => entry.id === hover.id) ??
+      autoEntries.find((entry) => entry.id === hover.id) ??
+      viaEntries.find(({ child }) => child.id === hover.id)?.child);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -85,7 +91,7 @@ export function ContextPillGroup({
 
   // ドロップダウンを閉じたらポップオーバーも閉じる
   useEffect(() => {
-    if (!open) setHoveredEntry(null);
+    if (!open) setHover(null);
   }, [open]);
 
   const handleEntryMouseEnter = useCallback(
@@ -95,19 +101,19 @@ export function ContextPillGroup({
         hideTimerRef.current = null;
       }
       const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-      setHoveredEntry({ entry, rect });
+      setHover({ id: entry.id, rect });
     },
     [],
   );
 
   const handleEntryMouseLeave = useCallback(() => {
     hideTimerRef.current = setTimeout(() => {
-      setHoveredEntry(null);
+      setHover(null);
     }, 200);
   }, []);
 
   function handleOpenInCodex(entryId: string) {
-    setHoveredEntry(null);
+    setHover(null);
     void requestOpenInCodex(entryId);
   }
 
@@ -343,8 +349,8 @@ export function ContextPillGroup({
           <div
             className="fixed z-[60] w-64 rounded-lg border border-border bg-popover p-3 shadow-md"
             style={{
-              left: hoveredEntry.rect.right + 4,
-              top: hoveredEntry.rect.top,
+              left: hover.rect.right + 4,
+              top: hover.rect.top,
             }}
             onMouseEnter={() => {
               if (hideTimerRef.current) {
@@ -352,13 +358,14 @@ export function ContextPillGroup({
                 hideTimerRef.current = null;
               }
             }}
-            onMouseLeave={() => setHoveredEntry(null)}
+            onMouseLeave={() => setHover(null)}
           >
             <CodexEntryPopoverContent
-              entry={hoveredEntry.entry}
+              entry={hoveredEntry}
+              resolvedSummary={resolvedSummaryFor?.(hoveredEntry.id)}
               dotColor={resolvedColor?.fg ?? "#888888"}
-              typeLabel={getTypeLabel(hoveredEntry.entry.type)}
-              onOpenInCodex={() => handleOpenInCodex(hoveredEntry.entry.id)}
+              typeLabel={getTypeLabel(hoveredEntry.type)}
+              onOpenInCodex={() => handleOpenInCodex(hoveredEntry.id)}
             />
           </div>,
           document.body,

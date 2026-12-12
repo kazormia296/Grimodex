@@ -4,6 +4,14 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ContextBar } from "./ContextBar";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
+import {
+  collectSceneContext,
+  createSceneContextSourceDeps,
+} from "../context/sources/sceneContextSource";
+import { createSceneTurnContextRequest } from "../context/turnContextRequest";
+import { buildSystemPrompt } from "../contextBuilder";
 import type { CodexEntry } from "@/features/codex/api";
 import type { PinnedCodexEntryWithData } from "../chatApi";
 import type { ChatPromptPreviewResult } from "../chatStore";
@@ -846,6 +854,202 @@ describe("ContextBar グループ化", () => {
     // グループピルは表示されない
     expect(within(pills).queryByText(/▾/)).not.toBeInTheDocument();
   });
+
+  it.each(["mentioned", "always"])(
+    "一覧読込後も %s ピルのホバーはプロンプトと同じ Phase 概要を表示する",
+    async (mode) => {
+      const user = userEvent.setup();
+      const base = {
+        ...makeEntry("c", "対象"),
+        contextMode: mode,
+        summary: "基点の概要",
+        icon: "data:image/webp;base64,AA==",
+      };
+      const plain = '{"type":"doc"}';
+      const child = {
+        ...makeEntry("child", "子", "character", base.id),
+        contextMode: "mentioned",
+        summary: "子の基点",
+      };
+      const input = {
+        ...makeEntry("input", "入力"),
+        contextMode: "mentioned",
+        summary: "入力の基点",
+        content: summaryDocFromPlain("入力本文"),
+      };
+      const fillers =
+        mode === "always"
+          ? Array.from({ length: 6 }, (_, i) => ({
+              ...makePinnedEntry(`p${i}`, `別${i}`),
+              contextMode: "mentioned",
+            }))
+          : [];
+      const entries = [base, child, input, ...fillers];
+      useCodexStore.setState({ entries });
+      const scene = {
+        id: "s",
+        title: "場面",
+        content: mode === "mentioned" ? base.name : "乙",
+      };
+      const req = createSceneTurnContextRequest({
+        purpose: "live",
+        requestId: "r",
+        projectId: base.projectId,
+        sessionId: null,
+        sceneId: scene.id,
+        sourceSnapshot: {
+          scene,
+          project: { title: "P", language: "en" },
+          prefetchedCodexEntries: entries,
+        },
+        mode: "chat",
+        route: null,
+        budget: { contextWindow: 16384, deliveryMode: "plain" },
+        messages: [],
+        outgoingUserMessage: "",
+        mentionedSceneIds: [],
+        mentionedCodexIds: [],
+        inputPinnedEntryIds: [],
+        excludedAutoEntryIds: [],
+        sessionStableCodexIds: [],
+        includeBodies: true,
+        map: { enabled: false, boardId: null, activeBoardId: null },
+        activeTab: null,
+        settings: {
+          injectBeats: false,
+          chronicleEnabled: false,
+          semanticRecallEnabled: false,
+          episodicRecallEnabled: false,
+          hybridRecallEnabled: false,
+          semanticRerankerMode: "off",
+          customChatInstruction: "",
+        },
+        trackRecallPromote: false,
+      });
+      const parentPin = {
+        ...makePinnedEntry(base.id, base.name, base.type, true),
+        ...base,
+      };
+      const inputPin = {
+        ...makePinnedEntry(input.id, input.name),
+        ...input,
+        pinSource: "chat_mention" as const,
+      };
+      const phaseText = new Map([
+        [base.id, plain],
+        [child.id, "子の段階"],
+        [input.id, mode === "always" ? "" : '{"type":"doc","id":"入力"}'],
+      ]);
+      const deps = createSceneContextSourceDeps({
+        listPinnedCodex: async () => [parentPin, ...fillers],
+        getTemporalResolution: () => ({
+          sceneTimeIndex: {
+            ...buildSceneTimeIndex([]),
+            readingOrder: new Map([[scene.id, 0]]),
+            liveSceneCount: 1,
+          },
+          resolutionMode: "reading",
+        }),
+        findMentionedEntries: async (text, entries) =>
+          entries.filter((e) => text.includes(e.name)),
+        listPhases: async () =>
+          Array.from(phaseText, ([entryId, text]) => ({
+            id: `p-${entryId}`,
+            entryId,
+            anchorNodeId: scene.id,
+            label: "段階",
+            summaryOverride: summaryDocFromPlain(text),
+            contentOverride: null,
+            contextModeOverride: null,
+            version: 0,
+            createdAt: base.createdAt,
+            updatedAt: base.updatedAt,
+          })),
+      });
+      const result = await collectSceneContext(req, deps);
+      const { prompt } = buildSystemPrompt(result.promptInput);
+      expect(prompt).toContain(`Summary: ${plain}`);
+      expect(prompt).not.toContain(base.summary);
+      const grouped = mode === "always";
+      const onPin = vi.fn();
+      const { rerender } = render(
+        <ContextBar
+          {...defaultProps}
+          detectedEntries={result.detectedEntries}
+          alwaysEntries={result.alwaysEntries}
+          onPin={onPin}
+          pinnedEntries={fillers}
+        />,
+      );
+      const pills = within(screen.getByTestId("pills-visible"));
+      if (grouped) {
+        await user.click(pills.getByRole("button", { name: /キャラクター/ }));
+        await user.hover(
+          within(screen.getByTestId("group-popup")).getByRole("button", {
+            name: base.name,
+          }),
+        );
+      } else {
+        await user.hover(pills.getByTitle(base.name));
+      }
+      expect(screen.getByText(plain)).toBeVisible();
+      expect(screen.queryByText(base.summary)).not.toBeInTheDocument();
+      expect(screen.getByRole("presentation")).toHaveAttribute(
+        "src",
+        base.icon,
+      );
+
+      const list = grouped ? within(screen.getByTestId("group-popup")) : pills;
+      await user.click(list.getByRole("button", { name: "対象 を Spotlight" }));
+      expect(onPin).toHaveBeenCalledWith(base.id);
+      const refreshPins = async () => {
+        const pinned = await collectSceneContext(
+          { ...req, sessionId: "session", inputPinnedEntryIds: [input.id] },
+          deps,
+        );
+        const built = buildSystemPrompt(pinned.promptInput);
+        rerender(
+          <ContextBar
+            {...defaultProps}
+            contextPlan={built.contextPlan}
+            detectedEntries={pinned.detectedEntries.filter(
+              (e) => e.id !== input.id,
+            )}
+            alwaysEntries={pinned.alwaysEntries}
+            pinnedEntries={[parentPin, inputPin, ...fillers]}
+          />,
+        );
+        return built;
+      };
+      const built = await refreshPins();
+      for (const entry of [base, input, child]) {
+        const expected = phaseText.get(entry.id) || "入力本文";
+        expect(built.prompt).toContain(`Summary: ${expected}`);
+        expect(built.prompt).not.toContain(entry.summary);
+        const button = grouped
+          ? list.getByRole("button", { name: entry.name })
+          : list.getByTitle(entry.name);
+        await user.hover(button);
+        expect(screen.getByText(expected)).toBeVisible();
+        expect(screen.queryByText(entry.summary)).not.toBeInTheDocument();
+        if (entry === child) {
+          // ホバーしたまま明示的な空に切替。古い概要も Base への逆戻りも不可。
+          phaseText.set(child.id, "");
+          const next = await refreshPins();
+          expect(next.prompt).not.toContain(expected);
+          expect(
+            screen.getByRole("button", { name: "Open in Codex" }),
+          ).toBeVisible();
+          expect(screen.queryByText(expected)).not.toBeInTheDocument();
+          expect(screen.queryByText(child.summary)).not.toBeInTheDocument();
+        }
+        await user.unhover(button);
+        await waitFor(() =>
+          expect(screen.queryByText(expected)).not.toBeInTheDocument(),
+        );
+      }
+    },
+  );
 
   it("7件以上ではグループ化ピルを表示する", () => {
     const entries = [

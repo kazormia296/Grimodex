@@ -33,7 +33,7 @@ import type {
   PinnedStickyEntryWithData,
 } from "../chatApi";
 import type { LayerBreakdown } from "../contextBuilder";
-import type { ChatContextPlan } from "../context/types";
+import { codexContextSummary, type ChatContextPlan } from "../context/types";
 import type { ContextWindowUsage } from "@/features/ai-context/contextWindowUsage";
 import { PromptPreviewModal } from "./PromptPreviewModal";
 import { ContextCreatorButton } from "./ContextCreatorButton";
@@ -274,11 +274,17 @@ export function ContextBar({
     setCreatorOpen(false);
   }, [spotlightDisabled]);
 
-  const selectedPlanKeys = contextPlan
-    ? new Set(contextPlan.items.map((item) => item.key))
+  const selectedItems = contextPlan
+    ? new Map(contextPlan.items.map((item) => [item.key, item.payload]))
     : null;
   const isSelected = (kind: string, id: string) =>
-    selectedPlanKeys === null || selectedPlanKeys.has(`${kind}:${id}`);
+    selectedItems === null || selectedItems.has(`${kind}:${id}`);
+  const resolvedSummaryFor = (id: string) => {
+    const payload = selectedItems?.get(`codex:${id}`);
+    return payload?.kind === "codex"
+      ? codexContextSummary(payload.entry)
+      : undefined;
+  };
   const pinnedEntries = candidatePinnedEntries.filter((entry) =>
     isSelected("codex", entry.id),
   );
@@ -298,9 +304,11 @@ export function ContextBar({
   // M10: detected/always は icon 列を持たない projection 行。ピルのホバー
   // ポップオーバーに出すアイコンは codexStore の全列行から補完する
   // (store 未 hydrate 時は従来の色ドット表示にフォールバック)。
-  const fullEntryById = new Map(allCodexEntries.map((e) => [e.id, e]));
-  const toPillEntry = (e: CodexContextEntry): CodexPillEntry =>
-    fullEntryById.get(e.id) ?? e;
+  const iconById = new Map(allCodexEntries.map((e) => [e.id, e.icon]));
+  const toPillEntry = (e: CodexContextEntry): CodexPillEntry => {
+    const icon = iconById.get(e.id);
+    return icon === undefined ? e : { ...e, icon };
+  };
 
   // via表示の子エントリを計算（既に pinned/detected/always に含まれるものと dismissed は除外）
   const alreadyShownIds = new Set([
@@ -932,6 +940,7 @@ export function ContextBar({
                         <ContextPillGroup
                           type={type}
                           label={getTypeLabel(type)}
+                          resolvedSummaryFor={resolvedSummaryFor}
                           pinnedEntries={group.pinned}
                           autoEntries={group.auto}
                           viaEntries={group.via.map((vc) => ({
@@ -975,6 +984,7 @@ export function ContextBar({
                         >
                           <CodexPill
                             entry={entry}
+                            resolvedSummary={resolvedSummaryFor(entry.id)}
                             actions={
                               <span className="inline-flex items-center gap-1 pr-1">
                                 {isManual && (
@@ -1015,6 +1025,7 @@ export function ContextBar({
                     <CodexPill
                       key={`via-${viaParentId}-${child.id}`}
                       entry={child}
+                      resolvedSummary={resolvedSummaryFor(child.id)}
                       suffix={
                         <span className="text-muted-foreground/70">
                           {t("chat.context.via", { name: viaParentName })}
@@ -1059,6 +1070,7 @@ export function ContextBar({
                       <CodexPill
                         key={entry.id}
                         entry={toPillEntry(entry)}
+                        resolvedSummary={resolvedSummaryFor(entry.id)}
                         dim
                         suffix={
                           isCandidate ? (

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EditorState, TextSelection } from "@tiptap/pm/state";
 import { schema } from "prosemirror-schema-basic";
 import type { Editor } from "@tiptap/core";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 // インライン AI が AI へ送る Codex の要約は、作者が hidden（AI に秘匿）と印したものを含まない。
 
@@ -164,7 +165,7 @@ describe("Phase が hidden を解除した Codex", () => {
         entryId: "b",
         anchorNodeId: "scene-2",
         label: "公開",
-        summaryOverride: "公開された要約",
+        summaryOverride: summaryDocFromPlain('{"type":"doc"}'),
         contentOverride: null,
         contextModeOverride: "mentioned",
         version: 0,
@@ -183,7 +184,7 @@ describe("Phase が hidden を解除した Codex", () => {
         sceneId,
       });
     expect((await send("scene-2")).codexSummaries).toBe(
-      "- Bob: 公開された要約",
+      '- Bob: {"type":"doc"}',
     );
     expect((await send("scene-1")).codexSummaries).toBe("");
     h.phases = [];

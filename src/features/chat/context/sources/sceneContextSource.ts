@@ -1,8 +1,4 @@
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
-import {
-  summaryPlain,
-  summaryPlainOrNull,
-} from "@/../electron/shared/summaryDocument";
 import type { InjectionExposureEvidence } from "../agentRunInjectionExposure";
 import type { CodexMatchTarget } from "@/features/codex/codexMatcher";
 import type {
@@ -29,6 +25,7 @@ import {
   canExposeResolvedCodexIdentity,
   canIncludeResolvedCodexContext,
   materializeResolvedCodexContext,
+  contextSummary,
 } from "@/features/codex/context/resolvedCodexContext";
 import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
 import {
@@ -468,9 +465,7 @@ function buildChildrenContextForEntry(
     const mode = resolved?.contextMode ?? descendant.contextMode;
     if (!canExposeResolvedCodexIdentity(mode, "child")) continue;
 
-    const resolvedSummary = summaryPlainOrNull(
-      resolved ? resolved.summary : descendant.summary,
-    );
+    const resolvedSummary = contextSummary(descendant, resolved);
     const resolvedContent = resolved ? resolved.content : descendant.content;
     const summary =
       resolvedSummary?.trim() || extractPlainText(resolvedContent) || "";
@@ -553,7 +548,11 @@ export async function collectSceneContext(
     (entry) => {
       const resolved = resolvedIndexById.get(entry.id);
       return resolved
-        ? materializeResolvedCodexContext(entry, resolved)
+        ? materializeResolvedCodexContext(
+            entry,
+            resolved,
+            indexPhases.get(entry.id),
+          )
         : entry;
     },
   );
@@ -861,7 +860,13 @@ export async function collectSceneContext(
     deps.injectionExposure?.read(loadedEntries, resolvedById, phasesByEntry);
   const effectiveEntries = loadedEntries.map((entry) => {
     const resolved = resolvedById.get(entry.id);
-    return resolved ? materializeResolvedCodexContext(entry, resolved) : entry;
+    return resolved
+      ? materializeResolvedCodexContext(
+          entry,
+          resolved,
+          phasesByEntry.get(entry.id),
+        )
+      : entry;
   });
   const contextTemporalBySourceId = indexContextTemporalBySourceId;
   const effectiveEntryById = new Map(
@@ -877,9 +882,9 @@ export async function collectSceneContext(
   );
 
   const buildCodexContext = (entry: CodexContextEntry): CodexContext => {
-    const summary = summaryPlain(entry.summary ?? "");
     const aliases = parseAliases(entry.aliases);
     const resolved = resolvedById.get(entry.id);
+    const summary = contextSummary(entry, resolved) ?? "";
     const phases = phasesByEntry.get(entry.id) ?? [];
     const activePhase = resolved?.activePhaseId
       ? phases.find((phase) => phase.id === resolved.activePhaseId)
@@ -953,7 +958,7 @@ export async function collectSceneContext(
         id: child.id,
         type: child.type,
         name: child.name,
-        summary: summaryPlain(child.summary ?? ""),
+        summary: contextSummary(child, childResolved) ?? "",
         fullContent: extractPlainText(child.content) || undefined,
         ...(aliases ? { aliases } : {}),
         ...(tags ? { tags } : {}),
@@ -983,7 +988,7 @@ export async function collectSceneContext(
       id: entry.id,
       type: entry.type,
       name: entry.name,
-      summary: summaryPlain(entry.summary ?? ""),
+      summary: contextSummary(entry, resolved) ?? "",
       fullContent: extractPlainText(entry.content) || undefined,
       withChildren,
       children: withChildren ? children : undefined,
@@ -1196,7 +1201,8 @@ export async function collectSceneContext(
           title: entry.name,
           content:
             extractPlainText(entry.content) ||
-            summaryPlain(entry.summary ?? ""),
+            contextSummary(entry, resolvedById.get(entry.id)) ||
+            "",
         };
       }
     } else if (request.activeTab?.contentType === "snippet") {

@@ -3,10 +3,7 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
-import {
-  summaryPlain,
-  summaryPlainOrNull,
-} from "@/../electron/shared/summaryDocument";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
@@ -186,11 +183,11 @@ export function DetailsTab({
     () =>
       currentPhaseResolution
         ? resolvePhaseEditState(currentPhaseResolution, {
-            summary: entry.summary ?? null,
+            summary,
             content: entry.content ?? "{}",
           })
         : null,
-    [currentPhaseResolution, entry.summary, entry.content],
+    [currentPhaseResolution, summary, entry.content],
   );
   const activePhase = activePhaseEditState?.targetPhase ?? null;
   const activeResolvedDetailValues = useMemo(() => {
@@ -226,7 +223,7 @@ export function DetailsTab({
 
     return resolveCodexState(
       {
-        summary: entry.summary ?? null,
+        summary: null,
         content: entry.content ?? "{}",
         contextMode: entry.contextMode ?? "mentioned",
       },
@@ -243,7 +240,6 @@ export function DetailsTab({
     detailOverrides,
     sceneTimeIndex,
     resolutionMode,
-    entry.summary,
     entry.content,
     entry.contextMode,
   ]);
@@ -732,13 +728,13 @@ export function DetailsTab({
         latest,
         editState: resolution
           ? resolvePhaseEditState(resolution, {
-              summary: entry.summary ?? null,
+              summary,
               content: entry.content ?? "{}",
             })
           : null,
       };
     },
-    [activeSceneId, entry.content, entry.id, entry.summary, loadPhasesForEntry],
+    [activeSceneId, entry.content, entry.id, summary, loadPhasesForEntry],
   );
 
   useEffect(() => {
@@ -940,10 +936,10 @@ export function DetailsTab({
   const [showBaseContent, setShowBaseContent] = useState(false);
 
   // プレビューsummary（プレビューモードのみ）
-  const baseSummary = summaryPlain(entry.summary ?? "");
+  const baseSummary = summaryPlain(summary);
   const previewSummary =
     isPreviewMode && previewResolvedState != null
-      ? summaryPlainOrNull(previewResolvedState.summary)
+      ? previewResolvedState.summary
       : null;
   const hasPreviewSummary =
     previewSummary != null && previewSummary !== baseSummary;
@@ -1135,7 +1131,7 @@ export function DetailsTab({
         ) : (
           <textarea
             data-testid="codex-detail-summary"
-            value={summary}
+            value={readOnly || isPreviewMode ? baseSummary : summary}
             onChange={(e) => handleSummaryChange(e.target.value)}
             readOnly={readOnly || isPreviewMode}
             rows={3}

@@ -30,7 +30,10 @@ export function CodexEntryPopoverContent({
   spoilerNote,
 }: CodexEntryPopoverContentProps) {
   const safeIcon = iconToDataUrl(entry.icon);
-  const summary = summaryPlain(resolvedSummary ?? entry.summary ?? "");
+  const summary =
+    resolvedSummary === undefined
+      ? summaryPlain(entry.summary ?? "")
+      : resolvedSummary;
   return (
     <>
       <div className="mb-1.5 flex items-center gap-2">

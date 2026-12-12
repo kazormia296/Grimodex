@@ -1,8 +1,4 @@
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
-import {
-  summaryPlain,
-  summaryPlainOrNull,
-} from "@/../electron/shared/summaryDocument";
 import type { InjectionExposureEvidence } from "../agentRunInjectionExposure";
 import type {
   CodexContextEntry,
@@ -24,6 +20,7 @@ import {
   canExposeResolvedCodexIdentity,
   canIncludeResolvedCodexContext,
   materializeResolvedCodexContext,
+  contextSummary,
 } from "@/features/codex/context/resolvedCodexContext";
 import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
@@ -284,9 +281,7 @@ function buildChildrenCtxForEntry(
     const mode = resolved?.contextMode ?? descendant.contextMode;
     if (!canExposeResolvedCodexIdentity(mode, "child")) continue;
 
-    const resolvedSummary = summaryPlainOrNull(
-      resolved ? resolved.summary : descendant.summary,
-    );
+    const resolvedSummary = contextSummary(descendant, resolved);
     const resolvedContent = resolved ? resolved.content : descendant.content;
     const summary =
       resolvedSummary?.trim() || extractPlainText(resolvedContent) || "";
@@ -449,21 +444,12 @@ async function buildResolvedCodexScopeBlocks(input: {
       )?.title ??
       phase.anchorNodeId ??
       "",
-    summaryOverride: summaryPlainOrNull(phase.summaryOverride),
+    summaryOverride: phase.summaryOverride,
   }));
   const finalContent = extractPlainText(selected.content) || "";
   const timelineText =
     timelinePhases.length > 0
-      ? formatTimelineContext(
-          {
-            name: selected.name,
-            type: selected.type,
-            summary: summaryPlainOrNull(selected.summary),
-          },
-          timelinePhases,
-          { ...resolved, summary: summaryPlainOrNull(resolved.summary) },
-          lang,
-        )
+      ? formatTimelineContext(selected, timelinePhases, resolved, lang)
       : "";
   const childrenContext = buildChildrenCtxForEntry(
     selected,
@@ -483,7 +469,7 @@ async function buildResolvedCodexScopeBlocks(input: {
     id: selected.id,
     type: selected.type,
     name: selected.name,
-    summary: summaryPlain(selected.summary ?? ""),
+    summary: resolved.summary ?? "",
     fullContent:
       [finalContent, timelineText].filter(Boolean).join("\n\n") || undefined,
     withChildren: false,
@@ -672,7 +658,11 @@ export async function collectNonSceneContext(
     (entry) => {
       const resolved = resolvedIndexContexts.resolvedById.get(entry.id);
       return resolved
-        ? materializeResolvedCodexContext(entry, resolved)
+        ? materializeResolvedCodexContext(
+            entry,
+            resolved,
+            resolvedIndexContexts.phasesByEntry.get(entry.id),
+          )
         : entry;
     },
   );
@@ -781,7 +771,13 @@ export async function collectNonSceneContext(
       );
     const effective = entries.map((entry) => {
       const state = resolved.resolvedById.get(entry.id);
-      return state ? materializeResolvedCodexContext(entry, state) : entry;
+      return state
+        ? materializeResolvedCodexContext(
+            entry,
+            state,
+            resolved.phasesByEntry.get(entry.id),
+          )
+        : entry;
     });
     const byId = new Map(effective.map((entry) => [entry.id, entry] as const));
     return { effective, byId, resolved };
@@ -1071,7 +1067,7 @@ export async function collectNonSceneContext(
         id: child.id,
         type: child.type,
         name: child.name,
-        summary: summaryPlain(child.summary ?? ""),
+        summary: contextSummary(child, childResolved) ?? "",
         fullContent: extractPlainText(child.content) || undefined,
         ...(aliases ? { aliases } : {}),
         ...(tags ? { tags } : {}),
@@ -1101,7 +1097,7 @@ export async function collectNonSceneContext(
       id: entry.id,
       type: entry.type,
       name: entry.name,
-      summary: summaryPlain(entry.summary ?? ""),
+      summary: contextSummary(entry, resolved) ?? "",
       fullContent: extractPlainText(entry.content) || undefined,
       withChildren,
       children: withChildren ? children : undefined,
@@ -1227,8 +1223,8 @@ export async function collectNonSceneContext(
     ...alwaysNotDetected,
   ].map((entry) => {
     const aliases = parseAliases(entry.aliases);
-    const summary = summaryPlain(entry.summary ?? "");
     const resolved = resolvedContexts.resolvedById.get(entry.id);
+    const summary = contextSummary(entry, resolved) ?? "";
     const phases = resolvedContexts.phasesByEntry.get(entry.id) ?? [];
     const activePhase = resolved?.activePhaseId
       ? phases.find((phase) => phase.id === resolved.activePhaseId)
@@ -1289,7 +1285,11 @@ export async function collectNonSceneContext(
           title: entry.name,
           content:
             extractPlainText(entry.content) ||
-            summaryPlain(entry.summary ?? ""),
+            contextSummary(
+              entry,
+              resolvedContexts.resolvedById.get(entry.id),
+            ) ||
+            "",
         };
       }
     } else if (
