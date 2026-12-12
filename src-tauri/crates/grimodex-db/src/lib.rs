@@ -270,6 +270,24 @@ impl SnapshotCopy {
         self.vacuum_into(destination)
     }
 
+    fn matches_staged_counts(&self, staged: &Database) -> anyhow::Result<bool> {
+        fn counts(conn: &Connection) -> anyhow::Result<Vec<(String, i64)>> {
+            let mut tables = conn.prepare(
+                "SELECT name FROM main.sqlite_master
+                 WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )?;
+            let mut counts = Vec::new();
+            for name in tables.query_map([], |row| row.get::<_, String>(0))? {
+                let name = name?;
+                let table = grimodex_core::write_clock::quote_identifier(&name);
+                let sql = format!("SELECT count(*) FROM main.{table}");
+                counts.push((name, conn.query_row(&sql, [], |row| row.get(0))?));
+            }
+            Ok(counts)
+        }
+        Ok(counts(&self.0)? == staged.with_conn(counts)?)
+    }
+
     /// The named file written here contains only live, scrubbed rows, even if
     /// writing is interrupted. VACUUM INTO also omits source freelist pages.
     fn write_scrubbed(mut self, destination: &Path) -> anyhow::Result<()> {

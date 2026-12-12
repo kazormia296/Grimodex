@@ -983,11 +983,20 @@ fn create_migration_snapshot(
     // Scrubbing mutates the capture, so stage the future live DB first.
     snapshot.write_unscrubbed(staged)?;
     hit_failpoint(failpoint, Failpoint::AfterStagedCopy)?;
-    if let Some(error) = Database::open_existing(existing_image(staged)?)?.quick_check()? {
+    #[cfg(test)]
+    agent_runs_snapshot_tests::after_staged_copy(staged);
+    let image = Database::open_existing(existing_image(staged)?)?;
+    if !snapshot.matches_staged_counts(&image)? {
+        return Err(MigrationSupervisorError::Message(
+            "MIGRATION_SOURCE_INTEGRITY_FAILED: staged image differs from capture".into(),
+        ));
+    }
+    if let Some(error) = image.quick_check()? {
         return Err(MigrationSupervisorError::Message(format!(
             "MIGRATION_SOURCE_INTEGRITY_FAILED: staged quick_check failed: {error}"
         )));
     }
+    drop(image);
     let staged_digest = staged_digest(staged)?;
     snapshot.write_scrubbed(&pending.path)?;
     if let Some(error) = Database::new(&pending.path)?.quick_check()? {
@@ -1877,10 +1886,17 @@ mod agent_runs_snapshot_tests {
 
     type StagedHook = Cell<Option<fn(&Path)>>;
     thread_local! {
+        static AFTER_STAGED_COPY: StagedHook = const { Cell::new(None) };
         static AFTER_SNAPSHOT: StagedHook = const { Cell::new(None) };
         static BEFORE_SEAL: StagedHook = const { Cell::new(None) };
         static BEFORE_REPLACE: StagedHook = const { Cell::new(None) };
         static BLOCK_REMOVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn after_staged_copy(path: &Path) {
+        if let Some(change) = AFTER_STAGED_COPY.take() {
+            change(path);
+        }
     }
 
     pub(super) fn after_snapshot(path: &Path) {
@@ -2121,6 +2137,31 @@ mod agent_runs_snapshot_tests {
     fn agent_runs_migration_guard_truncated_stage_after_snapshot() {
         AFTER_SNAPSHOT.set(Some(|path| fs::write(path, []).unwrap()));
         expect_damaged_stage_refused();
+    }
+
+    #[test]
+    fn agent_runs_migration_guard_empty_workspace_before_first_digest() {
+        AFTER_STAGED_COPY.set(Some(|path| {
+            fs::remove_file(path).unwrap();
+            let empty = Database::new(path).unwrap();
+            empty.migrate().unwrap();
+            empty
+                .with_conn(|conn| {
+                    conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)?;
+                    conn.execute("DELETE FROM projects", [])?;
+                    let count: i64 =
+                        conn.query_row("SELECT count(*) FROM projects", [], |r| r.get(0))?;
+                    assert_eq!(count, 0);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(empty.quick_check().unwrap(), None);
+        }));
+        let reason = expect_damaged_stage_refused();
+        assert!(
+            reason.contains("MIGRATION_SOURCE_INTEGRITY_FAILED: staged image differs from capture"),
+            "{reason}"
+        );
     }
 
     #[test]
