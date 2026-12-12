@@ -26,11 +26,11 @@ export const AGENT_RUN_TOOL_EXPOSURE = Object.freeze({
   list_open_foreshadows: "none",
   get_foreshadow_detail: "none",
   get_scene_timeline_neighbors: "none",
-  // 出力に残った Codex 参照だけを記録する（DR-A3R-29、PR 1／2）。
+  // 出力に残った Codex 参照だけを記録する（DR-A3R-29、PR 1・2）。
   list_events: "codex",
   get_event_detail: "codex",
   get_character_timeline: "codex",
-  get_chronicle_state: "unsupported",
+  get_chronicle_state: "codex",
   create_event: "none",
   update_event: "none",
   delete_event: "none",

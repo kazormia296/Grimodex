@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { judgeBatchResumeRecords } from "./agentRunBatchResumeRecords.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 
@@ -94,29 +94,34 @@ it.each([
   },
 );
 
-it.each([
+describe.each([
   "search_codex",
   "list_events",
   "get_event_detail",
   "get_character_timeline",
+  "get_chronicle_state",
 ])("%s の露出欄で記録の完全性を判定する", (name) => {
   const tools = [{ ...readTool, name }, questionTool];
-  expect(judgeBatchResumeRecords(checkpoint, tools)).toEqual({ ok: true });
-  expect(
-    judgeBatchResumeRecords(
-      {
-        ...checkpoint,
-        conversation: [{ ...read, results: [codexResult] }, question],
-      },
-      tools,
-    ),
-  ).toEqual({ ok: false, reason: "records_incomplete" });
+  it("露出欄があれば続けられる", () => {
+    expect(judgeBatchResumeRecords(checkpoint, tools)).toEqual({ ok: true });
+  });
+  it("露出欄のない旧結果では続けられない", () => {
+    expect(
+      judgeBatchResumeRecords(
+        {
+          ...checkpoint,
+          conversation: [{ ...read, results: [codexResult] }, question],
+        },
+        tools,
+      ),
+    ).toEqual({ ok: false, reason: "records_incomplete" });
+  });
 });
 
-it("get_chronicle_state は露出欄があっても再開対象外のまま", () => {
+it("run_research は露出欄があっても再開対象外のまま", () => {
   expect(
     judgeBatchResumeRecords(checkpoint, [
-      { ...readTool, name: "get_chronicle_state" },
+      { ...readTool, name: "run_research" },
       questionTool,
     ]),
   ).toEqual({

@@ -380,7 +380,12 @@ it("露出と basis が空なら現在値を読まず、承認待ちの道具を
   expect(interactionState).toHaveBeenCalledExactlyOnceWith("call");
 });
 
-it.each(["list_events", "get_event_detail", "get_character_timeline"])(
+it.each([
+  "list_events",
+  "get_event_detail",
+  "get_character_timeline",
+  "get_chronicle_state",
+])(
   "%s の後の承認待ち: 読みを固定文にして承認カードを再提示し、後から hidden なら停止",
   async (name) => {
     const { deps, input, interactionState } = fixture();

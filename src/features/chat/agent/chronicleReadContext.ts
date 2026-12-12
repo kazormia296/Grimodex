@@ -1,12 +1,12 @@
 import i18next from "@/lib/i18n";
-import { useTreeStore } from "@/features/tree/treeStore";
+import { readScenePhase, useTreeStore } from "@/features/tree/treeStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import {
   listEventParticipantsForProject,
   listEventRelations,
   getProjectCalendar,
 } from "@/features/chronicle/api";
-import type { CoreChronicleReadContext } from "@/../electron/shared/mastraRead/ports";
+import type { ChronicleStateReadContext } from "@/../electron/shared/readDomain/core/chronicleReadExecutors";
 import { countTokens } from "../contextBuilder";
 import {
   getSharedEvents,
@@ -19,25 +19,16 @@ import {
 /**
  * renderer の年表 read tool 4 本の ports（MP-4b PR-7a、DR-MP4-37）。通常は getter が tree store の
  * live な値を返し、turn の tool context があれば scene だけ開始時の値に固定する。
- * 年表のデータは、今までと同じ loader を arrow の中で呼んで取る：
- * cache（`chronicleToolCache.ts` の module singleton。バッチごとに破棄される）、`chronicle/api`、
- * 読む順の memo（nodes の参照で key する）。import の束縛は arrow の中で読むので、試験の
- * `vi.mock`（`@/features/chronicle/api`・`treeStore`・`phaseResolver`・
- * `./chronicleToolCache`）が今までどおり効く。
- *
- * この module は `@/db/client` を import しない（DB は、`chronicle/api` と `chronicleToolCache.ts` が自分の `db`
- * で共有の reader を呼んで読む）。UI 言語は `i18next.language === "en"` の完全一致だけが en
- * （`"en-US"` は ja）。Main の出所は未決（Q4）で、ここでは置かない。
+ * 記録の有無で可視性の入力を変えない。DB・Phase store を直接 import せず、
+ * 読む順は nodes の参照、年表の行はバッチ単位の既存 cache から得る。
  */
 export function createLegacyChronicleReadContext(
   currentSceneId?: string | null,
-): CoreChronicleReadContext {
-  const getTreeState = () => {
-    const state = useTreeStore.getState();
-    return currentSceneId === undefined
-      ? state
-      : { ...state, activeSceneId: currentSceneId };
-  };
+): ChronicleStateReadContext {
+  const getTreeState = (tree = useTreeStore.getState()) =>
+    currentSceneId === undefined
+      ? tree
+      : { ...tree, activeSceneId: currentSceneId };
   const visibilityInput = (projectId: string, entryIds: readonly string[]) => ({
     projectId,
     entryIds,
@@ -48,6 +39,23 @@ export function createLegacyChronicleReadContext(
   });
   return {
     getTreeState,
+    // 未読込でも projectId は実在し得る default-project になる。
+    isProjectHydrated: (tree) =>
+      "hydratedProjectId" in tree && tree.hydratedProjectId === tree.projectId,
+    readStateStamp() {
+      const tree = useTreeStore.getState();
+      return {
+        tree: getTreeState(tree),
+        // turn が固定した場面とは別に、画面側の移動も検出する。
+        values: [
+          tree.hydratedProjectId,
+          tree.hydratedWorkspaceOpenRevision,
+          tree.activeSceneId,
+          i18next.language,
+          ...Object.values(readScenePhase()),
+        ],
+      };
+    },
     countTokens: (text) => countTokens(text),
     getUiLanguage: () => (i18next.language === "en" ? "en" : "ja"),
     chronicle: {

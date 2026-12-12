@@ -15,6 +15,7 @@ import { useTreeStore } from "../treeStore";
 import {
   generateAiTreePlan,
   buildOutlineContext,
+  isOutlineNode,
   stripSynopsisIfDisabled,
 } from "./generate";
 import { applyAiTreeDialogPlan } from "./applyPlan";
@@ -77,16 +78,14 @@ export async function runAiTreeGeneration(
   // gate を素通りさせない)。toggle を唯一の権威にする。
   const safePlan = stripSynopsisIfDisabled(plan, input.withSynopsis);
 
-  // editableIds = scope root 配下の既存ノード。validate の scope 判定(parentInScope)
-  // と同じ collectDescendants を共有し、folder のみ walk する buildOutlineContext と
-  // 乖離しないようにする(N2)。scaffold は move/rename しないので空。
+  // 再編の編集対象だけをアウトラインと同じ条件で絞る。親の検証・配置には全ノードを使う。
   const scope: AiTreeScope = {
     allowedOps:
       input.mode === "scaffold" ? ["create"] : ["create", "move", "rename"],
     rootRef: input.rootRef,
     editableIds:
       input.mode === "reorganize"
-        ? collectDescendants(nodes, input.rootRef)
+        ? collectDescendants(nodes.filter(isOutlineNode), input.rootRef)
         : new Set(),
   };
 
