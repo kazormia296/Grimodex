@@ -279,6 +279,67 @@ it("rejects a malformed task instead of serializing it", async () => {
   expect(onNotice).not.toHaveBeenCalled();
 });
 
+it.each([
+  ["tasks", "title", "CAST(X'80' AS TEXT)"],
+  ["tasks", "criterion", "CAST(X'C328' AS TEXT)"],
+  ["tasks", "status_reason", "CAST(X'F09F' AS TEXT)"],
+  ["plans", "plan_id", "CAST(X'FF' AS TEXT)"],
+  ["plans", "chat_session_id", "CAST(X'FF' AS TEXT)"],
+  ["plans", "created_at", "CAST(X'FF' AS TEXT)"],
+  ["plans", "created_at", "X'6162'"],
+  ["tasks", "position", "'not a number'"],
+  ["tasks", "position", "1.5"],
+  ["tasks", "position", "-1"],
+])(
+  "rejects invalid %s.%s (%s) without notice",
+  async (table, column, value) => {
+    await seedPlans();
+    // The lower bound is normally enforced on write, but a corrupt row must not export either.
+    if (value === "-1") await run("PRAGMA ignore_check_constraints = ON");
+    if (column === "chat_session_id") {
+      await run(
+        `INSERT INTO chat_sessions (id, project_id) VALUES (${value}, 'p')`,
+      );
+    }
+    const where =
+      table === "plans"
+        ? "plan_id = 'hide-plan-empty'"
+        : "task_id = 'hide-task-1'";
+    await run(
+      `UPDATE session_work_${table} SET ${column} = ${value} WHERE ${where}`,
+    );
+    const onNotice = vi.fn();
+    await expect(buildArchive({ ...input, onNotice })).rejects.toThrow();
+    expect(onNotice).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["literal replacement character", "\uFFFD", "a\uFFFDb", "\uFFFD!"],
+  [
+    "UTF-8, BOM, line break and quotes",
+    '\uFEFF題「😀」\n"',
+    '条\n"件"',
+    "理\u0000由",
+  ],
+  ["empty optional text", "題", "", ""],
+])("preserves the bytes of %s", async (_, title, criterion, statusReason) => {
+  await seedPlans();
+  await run(
+    `UPDATE session_work_tasks SET title=?, criterion=?, status_reason=? WHERE task_id='hide-task-1'`,
+    [title, criterion, statusReason],
+  );
+  const chat = JSON.parse((await files())["chats/Scene/a.json"]);
+  const task = chat.sessionTasks.plans[2].tasks[1];
+  for (const [key, value] of Object.entries({
+    title,
+    criterion,
+    statusReason,
+  })) {
+    expect(Buffer.from(task[key], "utf8")).toEqual(Buffer.from(value, "utf8"));
+  }
+});
+
 it("does not read or announce task plans when chats are excluded", async () => {
   await seedPlans();
   const onNotice = vi.fn();

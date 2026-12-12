@@ -20,6 +20,23 @@ type ReadResult =
   | { kind: "ok"; bySession: Map<string, ExportedTaskPlan[]> }
   | { kind: "denied" };
 
+// db_execute replaces invalid UTF-8 in TEXT and renders BLOBs as strings. Preserve
+// text bytes, SQL NULL, and wrong storage classes as distinct results before IPC.
+function textBytes(name: string) {
+  const col = sql`w.${sql.identifier(name)}`;
+  return sql`CASE typeof(${col}) WHEN 'text' THEN hex(${col}) WHEN 'null' THEN NULL ELSE -1 END`;
+}
+
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+function decodeColumn(value: unknown): unknown {
+  if (typeof value !== "string") return value; // NULL, storage error, or order check
+  if (value.length % 2 || /[^0-9A-F]/.test(value)) return undefined;
+  const bytes = new Uint8Array(value.length / 2);
+  for (let i = 0; i < bytes.length; i++)
+    bytes[i] = parseInt(value.slice(2 * i, 2 * i + 2), 16);
+  return utf8.decode(bytes);
+}
+
 function nullableText(value: unknown): value is string | null {
   return value === null || typeof value === "string";
 }
@@ -29,22 +46,21 @@ function isTaskStatus(value: unknown): value is WorkTaskStatus {
 }
 
 export async function readSessionTasks(projectId: string): Promise<ReadResult> {
-  // Native renders BLOBs as strings. Check storage type before that conversion, not by inspecting text.
   const plans = new Map<
     string,
     { sessionId: string; plan: ExportedTaskPlan }
   >();
   try {
     const planRows = await db.all<unknown[]>(sql`
-      SELECT plan_id, chat_session_id, status,
-             'blob' IN (typeof(plan_id), typeof(chat_session_id)) AS has_blob
-      FROM session_work_plans
+      SELECT ${textBytes("plan_id")}, ${textBytes("chat_session_id")},
+             ${textBytes("status")}, ${textBytes("created_at")}
+      FROM session_work_plans AS w
       WHERE project_id = ${projectId} ORDER BY created_at, plan_id`);
     for (const row of planRows) {
-      const [planId, sessionId, status, hasBlob] = row;
+      const [planId, sessionId, status, createdAt] = row.map(decodeColumn);
       if (
         row.length !== 4 ||
-        hasBlob !== 0 ||
+        typeof createdAt !== "string" ||
         typeof planId !== "string" ||
         typeof sessionId !== "string" ||
         (status !== "active" && status !== "closed")
@@ -55,17 +71,19 @@ export async function readSessionTasks(projectId: string): Promise<ReadResult> {
     }
 
     const taskRows = await db.all<unknown[]>(sql`
-      SELECT plan_id, title, criterion, status, status_reason,
-             'blob' IN (typeof(plan_id), typeof(title), typeof(criterion), typeof(status_reason)) AS has_blob
-      FROM session_work_tasks
+      SELECT ${textBytes("plan_id")}, ${textBytes("title")}, ${textBytes("criterion")},
+             ${textBytes("status")}, ${textBytes("status_reason")},
+             typeof(position) = 'integer' AND position >= 0 AS valid_position
+      FROM session_work_tasks AS w
       WHERE project_id = ${projectId} ORDER BY plan_id, position`);
     for (const row of taskRows) {
-      const [planId, title, criterion, status, statusReason, hasBlob] = row;
+      const [planId, title, criterion, status, statusReason, validPosition] =
+        row.map(decodeColumn);
       const parent = typeof planId === "string" && plans.get(planId);
       if (
         !parent ||
         row.length !== 6 ||
-        hasBlob !== 0 ||
+        validPosition !== 1 ||
         typeof title !== "string" ||
         !nullableText(criterion) ||
         !isTaskStatus(status) ||
