@@ -440,13 +440,18 @@ fn shadow_migrate(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.write(true).create_new(true).open(&staged)?;
+    let file = options.write(true).create_new(true).open(&staged)?;
     let mut staged_cleanup = Cleanup::new(staged.clone());
+    #[cfg(unix)]
+    let reserved = file.metadata()?;
+    drop(file);
     let snapshot = match create_migration_snapshot(
         workspace,
         watch.connection(),
         &inspection,
         &staged,
+        #[cfg(unix)]
+        reserved,
         failpoint,
     ) {
         Ok(snapshot) => snapshot,
@@ -952,6 +957,7 @@ fn create_migration_snapshot(
     live: &rusqlite::Connection,
     inspection: &WorkspaceSchemaInspection,
     staged: &Path,
+    #[cfg(unix)] reserved: fs::Metadata,
     failpoint: Option<Failpoint>,
 ) -> Result<SnapshotArtifacts, MigrationSupervisorError> {
     let migrations_dir = workspace.join("backups/migrations");
@@ -976,7 +982,22 @@ fn create_migration_snapshot(
     live_db_watch::checkpoint_truncate(live)?;
     let snapshot = crate::SnapshotCopy::capture(live)?;
     // Scrubbing mutates the capture, so stage the future live DB first.
+    #[cfg(test)]
+    agent_runs_snapshot_tests::before_staged_write(staged);
     snapshot.write_unscrubbed(staged)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !fs::symlink_metadata(staged).is_ok_and(|image| {
+            image.is_file()
+                && (image.dev(), image.ino()) == (reserved.dev(), reserved.ino())
+                && image.mode() & 0o077 == 0
+        }) {
+            return Err(MigrationSupervisorError::Message(
+                "MIGRATION_SOURCE_INTEGRITY_FAILED: staged image was replaced".into(),
+            ));
+        }
+    }
     hit_failpoint(failpoint, Failpoint::AfterStagedCopy)?;
     #[cfg(test)]
     agent_runs_snapshot_tests::after_staged_copy(staged);
@@ -1717,8 +1738,28 @@ mod agent_runs_snapshot_tests {
         let inspection = inspect_workspace_schema(&dir, &live).expect("inspect live");
         let source = rusqlite::Connection::open(&live).expect("open live");
         let staged = sibling(&live, &format!(".migration-{}", Uuid::new_v4()));
-        let snapshot =
-            create_migration_snapshot(&dir, &source, &inspection, &staged, None).expect("snapshot");
+        #[cfg(unix)]
+        let reserved = {
+            use std::os::unix::fs::OpenOptionsExt;
+            File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&staged)
+                .unwrap()
+                .metadata()
+                .unwrap()
+        };
+        let snapshot = create_migration_snapshot(
+            &dir,
+            &source,
+            &inspection,
+            &staged,
+            #[cfg(unix)]
+            reserved,
+            None,
+        )
+        .expect("snapshot");
         drop(source);
 
         assert_snapshot_body_bytes(&staged, true);
@@ -1887,11 +1928,18 @@ mod agent_runs_snapshot_tests {
 
     type StagedHook = Cell<Option<fn(&Path)>>;
     thread_local! {
+        static BEFORE_STAGED_WRITE: StagedHook = const { Cell::new(None) };
         static AFTER_STAGED_COPY: StagedHook = const { Cell::new(None) };
         static AFTER_SNAPSHOT: StagedHook = const { Cell::new(None) };
         static BEFORE_SEAL: StagedHook = const { Cell::new(None) };
         static BEFORE_REPLACE: StagedHook = const { Cell::new(None) };
         static BLOCK_REMOVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn before_staged_write(path: &Path) {
+        if let Some(change) = BEFORE_STAGED_WRITE.take() {
+            change(path);
+        }
     }
 
     pub(super) fn after_staged_copy(path: &Path) {
@@ -2155,6 +2203,42 @@ mod agent_runs_snapshot_tests {
         assert_no_staging_or_copied_bodies(&dir);
         fs::remove_dir_all(dir).unwrap();
         reason
+    }
+
+    #[cfg(unix)]
+    fn expect_reservation_refused(change: fn(&Path)) {
+        BEFORE_STAGED_WRITE.set(Some(change));
+        let reason = expect_damaged_stage_refused();
+        assert!(
+            reason.contains("MIGRATION_SOURCE_INTEGRITY_FAILED: staged image was replaced"),
+            "{reason}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_runs_migration_guard_reserved_stage_replaced() {
+        fn replace<const MODE: u32>(path: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::hard_link(path, path.with_file_name("held-inode")).unwrap();
+            fs::remove_file(path).unwrap();
+            File::create_new(path)
+                .unwrap()
+                .set_permissions(fs::Permissions::from_mode(MODE))
+                .unwrap();
+        }
+        expect_reservation_refused(replace::<0o644>);
+        // A private replacement must fail on identity alone.
+        expect_reservation_refused(replace::<0o600>);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_runs_migration_guard_reserved_stage_permissions_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        expect_reservation_refused(|path| {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        });
     }
 
     #[test]
