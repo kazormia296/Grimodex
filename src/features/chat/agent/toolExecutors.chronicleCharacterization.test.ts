@@ -49,7 +49,11 @@ import { invalidateChronicleToolCache } from "./chronicleToolCache";
 bindLegacyReadHarnessPorts({
   executeRun: (sql, params) =>
     invoke("db_execute", { sql, params, method: "run" }),
-  setTreeState: (state) => useTreeStore.setState(state),
+  setTreeState: (state) =>
+    useTreeStore.setState({
+      ...state,
+      hydratedProjectId: state.projectId || null,
+    }),
   setPhaseState: (state) => usePhaseStore.setState(state),
 });
 
@@ -115,6 +119,39 @@ describe("年表 4 本の legacy の特性（移す前に通し、移した後�
   beforeEach(() => {
     setLegacyReadWorkspaceIdentity();
     legacyReadInvokeBridge.reset();
+  });
+
+  it("get_chronicle_state：初期状態と読み込み済みの default-project を区別する", async () => {
+    const previous = useTreeStore.getState();
+    const initial = useTreeStore.getInitialState();
+    expect(initial).toMatchObject({
+      projectId: "default-project",
+      hydratedProjectId: null,
+      activeSceneId: "",
+      nodes: [],
+    });
+    const read = (includeSourceBasis: boolean) =>
+      executeTool("get_chronicle_state", "c", {}, undefined, {
+        includeSourceBasis,
+      });
+    try {
+      useTreeStore.setState(initial);
+      const plain = await read(false);
+      expect(plain.summary).toBe("No sceneId and no active scene");
+      expect(plain).not.toHaveProperty("exposure");
+      expect(await read(true)).toStrictEqual(plain);
+
+      const beforeLoad = read(true);
+      useTreeStore.setState({ hydratedProjectId: initial.projectId });
+      expect(await beforeLoad).toStrictEqual(plain);
+      expect(await read(true)).toStrictEqual({ ...plain, exposure: [] });
+
+      const beforeUnload = read(true);
+      useTreeStore.setState({ hydratedProjectId: null });
+      expect(await beforeUnload).toStrictEqual(plain);
+    } finally {
+      useTreeStore.setState(previous);
+    }
   });
 
   it.each(["codex_entries", "codex_entry_phases"])(

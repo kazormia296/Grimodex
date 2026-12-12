@@ -5,6 +5,7 @@ import i18next from "@/lib/i18n";
 // データソースを mock し、executor の orchestration（XPROJ fail-closed・整形）を検証する。
 const treeState = {
   projectId: "p1" as string,
+  hydratedProjectId: "p1" as string | null,
   nodes: [{ id: "s1", title: "シーン1" }] as { id: string; title: string }[],
   activeSceneId: "s1" as string | null,
 };
@@ -124,6 +125,7 @@ function calWithMonths(): Record<string, unknown> {
 
 beforeEach(() => {
   treeState.projectId = "p1";
+  treeState.hydratedProjectId = "p1";
   treeState.activeSceneId = "s1";
   events.length = 0;
   participants.length = 0;
@@ -259,6 +261,19 @@ describe("renderer Chronicle exposure", () => {
     },
   );
 
+  it("does not record an empty event read if another project is hydrated at the turn scene", async () => {
+    vi.mocked(chronicleApi.listEvents).mockImplementationOnce(async () => {
+      treeState.hydratedProjectId = "p2";
+      return [];
+    });
+    const result = await getChronicleStateTool({}, undefined, undefined, {
+      includeSourceBasis: true,
+      currentSceneId: "s1",
+    });
+    expect(result.summary).toBe("No chronicle events");
+    expect(result).not.toHaveProperty("exposure");
+  });
+
   describe("get_chronicle_state with live scene visibility", () => {
     const record = (params = {}, resultTokenCap?: number) =>
       getChronicleStateTool(params, undefined, undefined, {
@@ -334,6 +349,36 @@ describe("renderer Chronicle exposure", () => {
       const stale = await first;
       expect(stale).toStrictEqual(baseline);
       expect(stale).not.toHaveProperty("exposure");
+    });
+
+    it("does not resume recording when hydration recovers after the parallel reads", async () => {
+      vi.mocked(chronicleApi.listEventRelations).mockImplementationOnce(
+        async () => {
+          treeState.hydratedProjectId = null;
+          return [];
+        },
+      );
+      const order = sceneOrder.getMockImplementation()!;
+      sceneOrder.mockImplementationOnce(() => {
+        treeState.hydratedProjectId = treeState.projectId;
+        return order();
+      });
+      const result = await record({ sceneId: "s1" }, 1000);
+      expect(treeState.hydratedProjectId).toBe("p1");
+      expect(result).not.toHaveProperty("exposure");
+      expect(hiddenCodex.listCodexIdsHiddenFromAi).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the snapshot without exposure if hydration is lost during visibility", async () => {
+      const baseline = await getChronicleStateTool({});
+      const visibility = hiddenCodex.listCodexIdsHiddenFromAiWithEvidence;
+      const resolve = visibility.getMockImplementation()!;
+      visibility.mockImplementationOnce(async (input) => {
+        treeState.hydratedProjectId = null;
+        return resolve(input);
+      });
+      expect(await record()).toStrictEqual(baseline);
+      expect(visibility).toHaveBeenCalledTimes(1);
     });
 
     it("isolates a second call during the parallel reads", async () => {

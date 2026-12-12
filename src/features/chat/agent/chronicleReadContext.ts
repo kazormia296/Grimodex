@@ -34,6 +34,9 @@ export function createLegacyChronicleReadContext(
 ): ChronicleStateReadContext {
   return {
     ...readContext(currentSceneId, () => i18next.language),
+    // 未読込でも projectId は実在し得る default-project になる。
+    isProjectHydrated: (tree) =>
+      "hydratedProjectId" in tree && tree.hydratedProjectId === tree.projectId,
     pinStateRead(sceneId) {
       const language = i18next.language;
       return readContext(sceneId, () => language);

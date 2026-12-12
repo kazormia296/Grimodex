@@ -468,6 +468,7 @@ export async function getCharacterTimeline(
 
 /** @internal renderer の live な読みだけを呼び出し単位で固定する。Main は turn 固定済み。 */
 export type ChronicleStateReadContext = CoreChronicleReadContext & {
+  isProjectHydrated?(tree: CoreTreeState): boolean;
   pinStateRead?(currentSceneId: string | null): CoreChronicleReadContext;
 };
 
@@ -497,6 +498,7 @@ export async function getChronicleState(
       : live;
   const matchesRead = (tree = live.getTreeState()) =>
     tree.projectId === projectId &&
+    (live.isProjectHydrated?.(tree) ?? true) &&
     tree.activeSceneId === activeSceneId &&
     (!requested ||
       tree.nodes.some(
