@@ -381,7 +381,9 @@ fn shadow_migrate(
     failpoint: Option<Failpoint>,
 ) -> Result<WorkspaceOpenDbOutcome, MigrationSupervisorError> {
     let exclusive = workspace_lease::acquire_exclusive_for_migration(workspace)?;
-    cleanup_orphaned_staging_files(workspace);
+    if let Err(error) = cleanup_orphaned_staging_files(workspace, db_path) {
+        return disposition_pre_replace_failure(workspace, error);
+    }
 
     // Exclusive 取得後に再検査 — inspect→exclusive の間に状態が変わり得る。
     let inspection = match inspect_workspace_schema(workspace, db_path) {
@@ -1464,8 +1466,16 @@ pub fn list_recovery_candidates(workspace: &Path) -> Vec<BackupInfo> {
 }
 
 /// Only the exclusive migration lease rules out an active staged image.
-fn cleanup_orphaned_staging_files(workspace: &Path) {
-    fn remove_if_staged(entry: fs::DirEntry) -> io::Result<()> {
+fn cleanup_orphaned_staging_files(
+    workspace: &Path,
+    db_path: &Path,
+) -> Result<(), MigrationSupervisorError> {
+    fn file_identity(path: &Path) -> io::Result<String> {
+        crate::state::WorkspaceAuthority::database_file_identity_for_path(path)
+            .map_err(|error| error.downcast::<io::Error>().unwrap_or_else(io::Error::other))
+    }
+
+    fn remove_if_staged(entry: fs::DirEntry, live_id: &str) -> io::Result<()> {
         let name = entry.file_name();
         let Some((id, suffix)) = name
             .to_str()
@@ -1474,27 +1484,36 @@ fn cleanup_orphaned_staging_files(workspace: &Path) {
         else {
             return Ok(());
         };
-        if matches!(suffix, "" | "-wal" | "-shm" | "-journal")
-            && Uuid::try_parse(id).is_ok()
-            && entry.file_type()?.is_file()
-        {
-            remove_file(entry.path())?;
+        if !matches!(suffix, "" | "-wal" | "-shm" | "-journal") || Uuid::try_parse(id).is_err() {
+            return Ok(());
         }
-        Ok(())
+        let path = entry.path();
+        if !fs::symlink_metadata(&path)?.is_file() || file_identity(&path)? == live_id {
+            tracing::warn!("migration: skipping non-regular staging entry or live DB alias");
+            return Ok(());
+        }
+        remove_file(path)
     }
 
+    if !fs::symlink_metadata(db_path)?.is_file() {
+        return Err(MigrationSupervisorError::Message(
+            "MIGRATION_LIVE_NOT_REGULAR: refusing staging cleanup".into(),
+        ));
+    }
+    let live_id = file_identity(db_path)?;
     let entries = match fs::read_dir(workspace) {
         Ok(entries) => entries,
         Err(error) => {
             tracing::warn!("migration: cannot list orphaned staging files: {error}");
-            return;
+            return Ok(());
         }
     };
     for entry in entries {
-        if let Err(error) = entry.and_then(remove_if_staged) {
+        if let Err(error) = entry.and_then(|entry| remove_if_staged(entry, &live_id)) {
             tracing::warn!("migration: cannot clean up orphaned staging file: {error}");
         }
     }
+    Ok(())
 }
 
 struct Cleanup {
