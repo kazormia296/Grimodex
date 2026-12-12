@@ -119,6 +119,31 @@ describe.each([
   });
 });
 
+const incomplete = { ok: false, reason: "records_incomplete" };
+const codexBasis = {
+  sourceKind: "codex_entry",
+  sourceId: "entry",
+  version: "1",
+} as const;
+
+it.each([
+  ["run_research", {}, { ok: true }],
+  ["run_research", { basis: [] }, incomplete],
+  ["run_research", { basis: [codexBasis] }, incomplete],
+  ["get_codex_entry", { basis: [] }, { ok: true }],
+] as const)(
+  "%s の結果の版の根拠 %j で記録の完全性を判定する",
+  (name, fields, expected) => {
+    const results = [{ ...codexResult, exposure: [], ...fields }];
+    expect(
+      judgeBatchResumeRecords(
+        { ...checkpoint, conversation: [{ ...read, results }] },
+        [{ ...readTool, name }],
+      ),
+    ).toEqual(expected);
+  },
+);
+
 const { injection: _injection, ...withoutInjection } = checkpoint;
 
 it.each([

@@ -2034,6 +2034,51 @@ it.each([true, false])(
   },
 );
 
+it("履歴の run_research は空の basis でも照会と直接再開を止め、欄がなければ保存本文を外す", async () => {
+  const f = await researchWithApproval("履歴", true);
+  const result = f.state.checkpoint.conversation[0].results[0];
+  result.basis = [];
+  f.refreshDigest();
+  const assemble = vi.spyOn(
+    await import("./agentRunResumeAssemble.js"),
+    "assembleBatchResume",
+  );
+  onTestFinished(() => assemble.mockRestore());
+  const stopped = {
+    kind: "stop",
+    reason: "records_incomplete",
+    markHidden: false,
+  };
+  await expect(f.status()).resolves.toMatchObject({ resumable: false });
+  await expect(assemble.mock.results[0].value).resolves.toEqual(stopped);
+  await expect(f.resume()).resolves.toEqual(notResumable);
+  await expect(f.readCandidate.mock.results[0].value).resolves.toEqual(stopped);
+  expect(f.claim).not.toHaveBeenCalled();
+  expect(f.adoptResume).not.toHaveBeenCalled();
+  expect(f.markHidden).not.toHaveBeenCalled();
+
+  delete result.basis;
+  f.refreshDigest();
+  await expect(f.status()).resolves.toMatchObject({ resumable: true });
+  await expect(f.resume()).resolves.toMatchObject({
+    status: "claimed",
+    bundle: {
+      batch: {
+        turns: [
+          { results: [fixedResult("research", "staleResult", ja.staleResult)] },
+          { results: [] },
+        ],
+      },
+    },
+  });
+  await expect(
+    f.readCandidate.mock.results.at(-1)!.value,
+  ).resolves.toMatchObject({
+    kind: "candidate",
+    strippedToolCallIds: ["research"],
+  });
+});
+
 it("履歴の調査は固定文になり、後の応答で待つ承認の再提示を妨げない", async () => {
   const f = await researchWithApproval("履歴", true);
   await expect(f.status()).resolves.toMatchObject({ resumable: true });
