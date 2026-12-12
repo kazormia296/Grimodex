@@ -12,6 +12,12 @@ import {
   type EditorInstanceId,
 } from "./document/documentKey";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { hasAutoSaveForEditor } from "@/hooks/useAutoSave";
+import i18next from "@/lib/i18n";
+import {
+  createQuiescenceProviderId,
+  registerQuiescenceProvider,
+} from "@/lib/quiescenceProviders";
 import type { LoadedEditorBinding } from "./document/types";
 import type { Lineage } from "./document/splitLineage";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
@@ -83,6 +89,19 @@ const retainedRecoveryDrafts = new Map<
   string,
   EditorRecoveryDraft & { base?: RetainedBase }
 >();
+
+// 自動保存・参加者を流した後に調べる。退役保存の成功時は控えが消え、失敗時は持ち主が拒む。
+registerQuiescenceProvider({
+  id: createQuiescenceProviderId("retained-editor-drafts"),
+  stage: "scene-writes",
+  flush: async () => {
+    for (const { documentKey, instanceId } of retainedRecoveryDrafts.values()) {
+      if (!hasAutoSaveForEditor(documentKey, instanceId)) {
+        throw new Error(i18next.t("autoSave.unresolvedChanges"));
+      }
+    }
+  },
+});
 
 export const draftScope = (projectId?: string) =>
   JSON.stringify([getCurrentWorkspaceIdentity(), projectId]);

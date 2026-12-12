@@ -537,6 +537,7 @@ function MountedSceneBlock({
       onActivate: documentSaveSession.activate,
       onRetire: () => documentSaveSession.retire(documentKey),
       documentKey: () => documentKey,
+      detachedOwner: () => editorInstanceIdRef.current,
     },
   );
 

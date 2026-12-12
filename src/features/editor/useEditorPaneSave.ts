@@ -53,6 +53,8 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useEditorSettings } from "@/features/settings/hooks/useEditorSettings";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import { rollbackInlineAiSession } from "./inlineAi/useInlineAiDiff";
+import { rangeHoldsText } from "./inlineAi/inlineAiDrift";
 import { peerPersistedBindingDisposition } from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
@@ -917,18 +919,34 @@ export function useEditorPaneSave({
       persistedBindingHandler,
     );
     persistedBindingHandlerRef.current = persistedBindingHandler;
-    return () => {
-      unsubscribeSceneBody?.();
-      unsubscribeInlineAi?.();
-      clearTimeout(reconcileTimer);
-      if (persistedBindingHandlerRef.current === persistedBindingHandler) {
-        persistedBindingHandlerRef.current = null;
+    const retainDraft = () => {
+      const editor = editorRef.current;
+      const ai = useInlineAiStore.getState();
+      const range = ai.generatedRange;
+      let previewRemains = false;
+      if (
+        isDirtyRef.current &&
+        editor &&
+        !editor.isDestroyed &&
+        loadedDocumentKeyRef.current === activeLoadedDocumentKey &&
+        ai.activeEditor === editor &&
+        ai.status !== "idle" &&
+        (!range || rangeHoldsText(editor, range, ai.generatedText))
+      ) {
+        const before = editor.state.doc;
+        rollbackInlineAiSession(
+          editor,
+          { keyRef: inputProjectionKeyRef, readyRef: inputProjectionReadyRef },
+          ai.sessionId,
+        );
+        // 投影違いや dispatch 失敗でも store は reset される。文が残れば書き出し専用。
+        previewRemains =
+          !!range && range.from < range.to && editor.state.doc === before;
       }
-      deferredPeerPersistRef.current = null;
       const draft = recoveryProvider();
       if (draft) {
         const pendingDiff =
-          useInlineAiStore.getState().activeEditor === editorRef.current;
+          previewRemains || useInlineAiStore.getState().activeEditor === editor;
         const binding =
           !pendingDiff &&
           loadedDocumentKeyRef.current === activeLoadedDocumentKey
@@ -941,6 +959,16 @@ export function useEditorPaneSave({
           binding && { scope: recoveryScope, version: binding.loadedVersion },
         );
       }
+    };
+    return () => {
+      unsubscribeSceneBody?.();
+      unsubscribeInlineAi?.();
+      clearTimeout(reconcileTimer);
+      if (persistedBindingHandlerRef.current === persistedBindingHandler) {
+        persistedBindingHandlerRef.current = null;
+      }
+      deferredPeerPersistRef.current = null;
+      retainDraft();
       unregisterSaveHandler(activeLoadedDocumentKey, editorInstanceId, handler);
       unregisterRecoveryDraftProvider(
         activeLoadedDocumentKey,

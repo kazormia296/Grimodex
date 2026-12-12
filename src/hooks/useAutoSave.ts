@@ -322,6 +322,18 @@ function autoSaveTargetsDocument(
   }
 }
 
+/** 同じ文書を開き直した別の面は、以前の面の控えの持ち主ではない。 */
+export function hasAutoSaveForEditor(
+  documentKey: string,
+  instanceId: string,
+): boolean {
+  return [...activeAutoSaves.keys(), ...retiringAutoSaves.keys()].some(
+    (save) =>
+      autoSaveTargetsDocument(save, documentKey) &&
+      autoSaveDetachedOwners.get(save)?.() === instanceId,
+  );
+}
+
 /**
  * True only when an active or retiring AutoSave for this exact document still
  * owns queued, in-flight, or failed persistence work. A clean mounted editor

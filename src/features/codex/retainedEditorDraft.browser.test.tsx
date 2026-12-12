@@ -1,4 +1,5 @@
 import { page, userEvent } from "vitest/browser";
+import { toast } from "sonner";
 import initSqlJs, { type Database, type SqlValue } from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -19,7 +20,11 @@ type SQLInputValue = SqlValue;
 import type { Editor } from "@tiptap/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { discardCloseDrafts } from "@/application/bootstrap/closeUnload";
-import { exportRecoveryDrafts } from "@/application/lifecycle/exportRecoveryDrafts";
+import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
+import {
+  exportRecoveryDrafts,
+  hasRecoverableDrafts,
+} from "@/application/lifecycle/exportRecoveryDrafts";
 import {
   flushStrictQuiescence,
   StrictQuiescenceError,
@@ -40,13 +45,21 @@ import {
   discardAllRegisteredEditorDrafts,
   draftScope,
   hasRetainedRecoveryDraftForDocument,
+  retainEditorRecoveryDraft,
   retainedDraftFor,
   _resetRetainedEditorRecoveryDraftsForTests,
 } from "@/features/editor/editorSaveRegistry";
 import { _resetDocumentSaveCoordinatorForTests } from "@/features/editor/document/documentSaveCoordinator";
+import {
+  createEditorInstanceId,
+  type EditorInstanceId,
+} from "@/features/editor/document/documentKey";
+import { LinearSceneBlock } from "@/features/editor/LinearSceneBlock";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTabStore } from "@/features/editor/tabStore";
+import { runProjectLoadWithFailureToast } from "@/features/project/projectLoadFailure";
 import { useProjectStore } from "@/features/project/projectStore";
+import { restoreBackupWithWorkspaceAuthority } from "@/features/settings/backupRestoreAuthority";
 import { _resetRecorderForTests } from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -57,9 +70,13 @@ import {
   flushDetachedAutoSaves,
   hasPendingOrFailedAutoSaveForDocument,
   hasRetiringSave,
+  useAutoSave,
 } from "@/hooks/useAutoSave";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
-import { useInlineAiDiff } from "@/features/editor/inlineAi/useInlineAiDiff";
+import {
+  rollbackInlineAiSession,
+  useInlineAiDiff,
+} from "@/features/editor/inlineAi/useInlineAiDiff";
 import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import i18next from "@/lib/i18n";
@@ -1052,9 +1069,86 @@ describe("競合と幅変更後の自動保存", () => {
     // 作者から見た出口：3b この面からは書き出して破棄。
   });
 
-  async function detachWithDiff() {
+  it.each(["中央", "LinearSceneBlock"])(
+    "H2 前提：帯なしで外れた%sの保存が成功すると控えが消え、静止する",
+    async (surface) => {
+      delaySave();
+      const linear = surface === "LinearSceneBlock";
+      if (linear) {
+        const view = render(
+          <LinearSceneBlock
+            sceneId={sceneId}
+            scene={scene}
+            isMounted
+            isActive
+            placeholderHeight={300}
+            onHeightChange={vi.fn()}
+            onFocus={vi.fn()}
+          />,
+        );
+        await until(
+          () =>
+            wide("tree")?.isEditable && wide("tree")?.getText() === original,
+          "リニアの本文を表示",
+        );
+        await input(wide("tree")!, draft);
+        view.unmount();
+      } else {
+        await editWide();
+        await leave("width");
+      }
+      expect(wide(linear ? "tree" : "codex")).toBeUndefined();
+      await until(() => saveCalls().length === 1, "退役した面の保存開始");
+      expect(recovery()).toEqual([draft]);
+      await act(async () => {
+        release();
+        await flushStrictQuiescence();
+      });
+      expect(stored(linear ? sceneId : entryId)).toEqual({
+        version: 1,
+        text: draft,
+      });
+      expect(collectEditorRecoveryDrafts()).toEqual([]);
+    },
+  );
+
+  it("H2 前提：戻した本文を保存すると控えが消え、静止する", async () => {
+    await editWide();
+    failDraft = true;
+    await leave("width");
+    await until(savingFailed, "退役した面の保存失敗");
+    expect(retained()?.plainText).toBe(draft);
+    await reopen("width");
+    const restore = await choice();
+    failDraft = false;
+    await click(restore);
+    await until(() => wide()?.getText() === draft, "旧稿を表示");
+    await act(async () => flushStrictQuiescence());
+    expect(stored()).toEqual({ version: 1, text: draft });
+    expect(collectEditorRecoveryDrafts()).toEqual([]);
+  });
+
+  it("H2 前提：明示の再読み込みは自分の控えを消し、静止する", async () => {
+    await editWide();
+    const [{ instanceId, plainText, prosemirror }] =
+      collectEditorRecoveryDrafts();
+    retainEditorRecoveryDraft(key, instanceId as EditorInstanceId, {
+      plainText,
+      prosemirror,
+    });
+    expect(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
+    await reloadCurrent();
+    expect(collectEditorRecoveryDrafts()).toEqual([]);
+    await expect(flushStrictQuiescence()).resolves.toBeUndefined();
+  });
+
+  const addition = "あいう";
+  async function showDiff(route: Route = "width") {
     seedWritableProject();
-    const editor = await editWide();
+    const editor = await setup(route);
+    await act(async () => input(editor, draft));
+    expect(pending()).toBe(true);
+    const authorDoc = editor.getJSON();
     // 実際の面の投影キーを渡し、外れるときの差分の巻き戻しも通常どおりにする。
     const projection = {
       keyRef: { current: centralPane()!.dataset.editorLoadedProjectionKey! },
@@ -1062,53 +1156,193 @@ describe("競合と幅変更後の自動保存", () => {
     };
     expect(projection.keyRef.current).toBeTruthy();
     const { result } = renderHook(() => useInlineAiDiff(editor, 0, projection));
-    const addition = "あいう";
     await act(async () => {
       expect(
         await result.current.showProvidedText(addition, { mode: "insert" }),
       ).toBe(true);
     });
     expect(pending()).toBe(false);
-    await showExistingConflict();
     expect(useInlineAiStore.getState().activeEditor).toBe(editor);
     expect(useInlineAiStore.getState().status).toBe("diffShown");
     expect(editor.view.dom.querySelector(".diff-add")).toHaveTextContent(
       addition,
     );
-    await leave("width");
-    expect(wide()).toBeUndefined();
-    expect(useInlineAiStore.getState().status).toBe("idle");
-    expect(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
-    expect(retained()).toBeUndefined();
-    expect(recovery()).toEqual([draft + addition]);
-    const [snapshot] = collectEditorRecoveryDrafts();
-    await reopen("width");
-    await until(
-      () => wide()?.isEditable && wide()?.getText() === "external body",
-      "再表示",
-    );
-    noChoice();
-    expect(conflict()).toBeVisible();
-    expect(pending()).toBe(false);
-    expect(flushDetachedAutoSaves(snapshot.instanceId)).toBeNull();
-    await expect(flushStrictQuiescence()).resolves.toBeUndefined();
-    expect(collectEditorRecoveryDrafts()).toEqual([snapshot]);
-    expect(writes).toEqual([]);
-    return snapshot.plainText;
+    return {
+      editor,
+      projection,
+      authorDoc,
+      sessionId: useInlineAiStore.getState().sessionId,
+    };
   }
 
-  it("H2 [再現しなかった] 未採用の差分を含む控えだけが残り、静止は通る", async () => {
-    const text = await detachWithDiff();
-    await exportAndDiscard(text, []);
-    // 作者から見た出口：3a なし。3b の処理は通るが、静止失敗の案内は出ない。
+  async function expectUnownedDraftFailure() {
+    await expect(flushStrictQuiescence()).rejects.toMatchObject({
+      name: "StrictQuiescenceError",
+      failures: [{ providerId: "retained-editor-drafts" }],
+    });
+  }
+
+  it.each([
+    { route: "width", banner: true, restore: true },
+    { route: "width", banner: false, restore: true },
+    { route: "width", banner: true, restore: false },
+    { route: "width", banner: false, restore: false },
+    { route: "frame", banner: false, restore: true },
+  ] as const)(
+    "H2-b $route 未採用の差分を除いた作者の控えを選べる（帯=$banner、戻す=$restore）",
+    async ({ route, banner, restore }) => {
+      const { editor, projection, authorDoc, sessionId } =
+        await showDiff(route);
+      if (banner) await showExistingConflict();
+      else expect(conflict()).toBeNull();
+      await leave(route);
+      if (route === "frame") {
+        // 通常の枠閉じは差分ガードが止める。親ごと外れる場合も同じ控えを採る。
+        expect(wide()).toBe(editor);
+        cleanup();
+      }
+      expect(wide()).toBeUndefined();
+      const rolledBack = useInlineAiStore.getState();
+      expect(rolledBack.status).toBe("idle");
+      expect(editor.getJSON()).toEqual(authorDoc);
+      const state = editor.state;
+      expect(rollbackInlineAiSession(editor, projection, sessionId)).toBe(
+        false,
+      );
+      expect(editor.state).toBe(state);
+      expect(useInlineAiStore.getState()).toBe(rolledBack);
+      expect(pending()).toBe(false);
+      expect(saveCalls()).toHaveLength(0);
+      expect(recovery()).toEqual([draft]);
+      await expectUnownedDraftFailure();
+      expect(retained()).toMatchObject({
+        base: { version: 0, scope: draftScope(projectId) },
+        prosemirror: authorDoc,
+      });
+      const owner = retained()!.instanceId;
+      expect(flushDetachedAutoSaves(owner)).toBeNull();
+      if (route === "frame") render(<EditorFrame />);
+      else await reopen(route);
+      const restoreButton = await choice();
+      if (!restore) {
+        await click(screen.getByRole("button", { name: openSavedLabel }));
+        await until(
+          () => wide()?.isEditable && wide()?.getText() === stored().text,
+          "保存済みの本文を表示",
+        );
+        expect(retained()?.instanceId).toBe(owner);
+        expect(recovery()).toEqual([draft]);
+        await expectUnownedDraftFailure();
+        expect(saveCalls()).toHaveLength(0);
+        return;
+      }
+      await click(restoreButton);
+      await until(() => wide()?.getText() === draft, "作者の本文だけを復元");
+      expect(wide()?.getJSON()).toEqual(authorDoc);
+      expect(retained()).toBeUndefined();
+      if (banner) {
+        expect(conflict()).toBeVisible();
+        expect(saveCalls()).toHaveLength(0);
+        await click(center().getByTestId("external-edit-keep"));
+      } else expect(conflict()).toBeNull();
+      await act(async () => flushStrictQuiescence());
+      const version = banner ? 1 : 0;
+      expect(writes).toEqual([
+        { base: version, before: version, saved: true, body: draft },
+      ]);
+      expect(stored()).toEqual({ version: version + 1, text: draft });
+      expect(recovery()).toEqual([]);
+    },
+  );
+
+  it("H2-b 巻き戻しが反映されなければ未採用の文を復元候補にしない", async () => {
+    const { editor } = await showDiff();
+    const dispatch = editor.view.dispatch.bind(editor.view);
+    vi.spyOn(editor.view, "dispatch").mockImplementation((tr) => {
+      if (!tr.getMeta("inlineAiRollback")) dispatch(tr);
+    });
+    await leave("width");
+    expect(useInlineAiStore.getState().status).toBe("idle");
+    expect(recovery()).toEqual([draft + addition]);
+    expect(retained()).toBeUndefined();
+    await expectUnownedDraftFailure();
+    expect(saveCalls()).toHaveLength(0);
   });
 
-  it("H2 [再現しなかった] 静止後の切替時の掃除で、書き出し前でも控えが消える", async () => {
-    await detachWithDiff();
-    clearRetainedEditorRecoveryDraftsForScopeChange();
+  it("H2-a 同じ文書と instance の自動保存がある間だけ新たな拒否を足さない", async () => {
+    const owner = createEditorInstanceId();
+    const { unmount } = renderHook(() =>
+      useAutoSave(async () => {}, 2000, {
+        documentKey: () => key,
+        detachedOwner: () => owner,
+      }),
+    );
+    retainEditorRecoveryDraft(key, owner, {
+      plainText: draft,
+      prosemirror: JSON.parse(doc(draft)),
+    });
+    await expect(flushStrictQuiescence()).resolves.toBeUndefined();
+    unmount();
+    await expectUnownedDraftFailure();
+  });
+
+  it("H2-a 持ち主も base もない控えは切替・復元・終了を止め、書き出し破棄で再試行できる", async () => {
+    retainEditorRecoveryDraft(key, createEditorInstanceId(), {
+      plainText: draft,
+      prosemirror: JSON.parse(doc(draft)),
+    });
+    const cleanupScope = vi.fn(clearRetainedEditorRecoveryDraftsForScopeChange);
+    const switchScope = () => flushStrictQuiescence().then(cleanupScope);
+    await expect(switchScope()).rejects.toBeInstanceOf(StrictQuiescenceError);
+    expect(cleanupScope).not.toHaveBeenCalled();
+    await expect(
+      restoreBackupWithWorkspaceAuthority("sample"),
+    ).rejects.toBeInstanceOf(StrictQuiescenceError);
+    const close = vi.fn(async () => {});
+    const onFailure = vi.fn();
+    const controller = createCloseQuiescenceController({
+      hasImmediateVeto: () => false,
+      close,
+      flush: flushStrictQuiescence,
+      onFailure,
+    });
+    controller.handleCloseRequest({ preventDefault: vi.fn() });
+    await until(() => onFailure.mock.calls.length, "終了の失敗画面へ通知");
+    expect(onFailure).toHaveBeenCalledWith(
+      expect.any(StrictQuiescenceError),
+      "strict-quiescence",
+    );
+    expect(close).not.toHaveBeenCalled();
+    controller.cancel();
+    expect(hasRecoverableDrafts()).toBe(true);
+    expect(recovery()).toEqual([draft]);
+
+    const bridge = window.grimodex!;
+    const invoke = bridge.invoke;
+    let bundle: unknown;
+    vi.spyOn(bridge, "invoke").mockImplementation(async (cmd, args) => {
+      if (cmd !== "export_save_text") return invoke(cmd, args);
+      bundle = JSON.parse(String(args?.contents));
+      return { ok: true, value: "recovery.json" };
+    });
+    const notice = vi.spyOn(toast, "error");
+    await runProjectLoadWithFailureToast(switchScope);
+    const options = notice.mock.lastCall?.[1];
+    expect(options).toMatchObject({
+      duration: Infinity,
+      action: { label: i18next.t("closeSaveFailure.switchExportDiscard") },
+    });
+    expect(cleanupScope).not.toHaveBeenCalled();
+    const action = options?.action;
+    if (!action || typeof action !== "object" || !("onClick" in action))
+      throw new Error("切替操作なし");
+    Reflect.apply(action.onClick, action, []);
+    await until(() => cleanupScope.mock.calls.length, "破棄後の静止が成功");
+    expect(bundle).toMatchObject({
+      documents: [{ documentId: entryId, plainText: draft }],
+    });
     expect(recovery()).toEqual([]);
-    expect(stored()).toEqual({ version: 1, text: "external body" });
-    // 作者から見た出口：3a・3b ともに案内されず、切替時の掃除で旧稿を失う。
+    expect(hasRecoverableDrafts()).toBe(false);
   });
 
   async function reloadCurrent() {
