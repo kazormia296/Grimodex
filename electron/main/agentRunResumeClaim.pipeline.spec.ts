@@ -37,6 +37,7 @@ import {
   createAgentApprovalChangedHandler,
   createAgentApprovalIpcWiring,
 } from "./agentApprovalWiring.js";
+import { bindAdoptedCreateDigest } from "./agentRunAdoptedCreateDigest.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import { AGENT_RUN_TAKEOVER_STALE_SECS } from "./agentRunHeartbeat.js";
 import { readyRead } from "./agentRunInterrupted.js";
@@ -55,6 +56,7 @@ import {
   type AgentAuthorityCapabilityGrant,
 } from "./ipc.js";
 import { createKeyStore } from "./keyStore.js";
+import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import { createProfileEgressGate } from "./profileEgress.js";
 import { getWindow } from "./windows.js";
 import { raceDeadline, TIMED_OUT } from "./workspaceSwitchOutcome.js";
@@ -2098,6 +2100,14 @@ it.each(["成功受領保存", "結果未着", "作成行だけに非公開 ID �
     expect(checkpoint().conversation[0].results).toStrictEqual([
       saved ? { ...fixed, exposure: [] } : fixed,
     ]);
+    // ACK で保存した checkpoint の digest：正規の受領から引き継いだ固定行がある時だけ、
+    // checkpoint・run・採用した call 群を結んだ digest になる。結果未着は通常の digest。
+    const plainDigest = sha256Hex(canonicalJson(checkpoint()));
+    expect(f.snapshot().run.checkpoint_digest).toBe(
+      saved
+        ? bindAdoptedCreateDigest(plainDigest, f.runId, [createTool.id])
+        : plainDigest,
+    );
     await expect(
       f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
         projectId,
