@@ -7,6 +7,11 @@ import { enqueueRescan } from "./mentionRescanQueue";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { CodexVersionConflictError } from "./occ";
 import { attachWrittenVersion } from "./writtenVersion";
+import {
+  attachSkippedKeys,
+  storedSummaryEquals,
+  wroteNothing,
+} from "./summaryUnchanged";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
 import { markImpactBaselinePhasesRestricted } from "./impactBaselineVisibility";
 import type { CodexEntryType } from "./codexMatchTargets";
@@ -393,6 +398,7 @@ function codexUpdateCanonicalPayload(
 
 interface CodexEntryUpdateOptions {
   baseVersion?: number;
+  skipUnchangedSummary?: boolean;
   suppressImeExport?: boolean;
   writeContext?: CanonicalWriteContext;
   /** Only the scan import passes this (see `runScanStagingMutation`). */
@@ -418,9 +424,13 @@ interface CodexEntryUpdateOptions {
   >;
 }
 
-interface CodexUpdateCommit {
-  result: NativeCodexWriteResult;
-}
+type CodexUpdateCommit =
+  | { unchanged: CodexEntry }
+  | {
+      result: NativeCodexWriteResult;
+      data: CodexEntryUpdateData;
+      skippedKeys: string[];
+    };
 
 async function commitCodexEntryUpdate(
   projectId: string,
@@ -453,6 +463,26 @@ async function commitCodexEntryUpdate(
     throw new CodexVersionConflictError(id);
   }
   const baseVersion = opts?.baseVersion ?? current.version;
+  const skippedKeys: string[] = [];
+  if (
+    opts?.skipUnchangedSummary &&
+    !opts.scanStagingImport &&
+    data.summary !== undefined &&
+    storedSummaryEquals(current.summary, data.summary)
+  ) {
+    data = { ...data };
+    delete data.summary;
+    skippedKeys.push("summary");
+    if (Object.values(data).every((value) => value === undefined)) {
+      // 外の変更を読んでも、書かなかった画面の版は進めない。
+      return {
+        unchanged: attachSkippedKeys(
+          attachWrittenVersion(current, baseVersion),
+          skippedKeys,
+        ),
+      };
+    }
+  }
   const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
   let result: NativeCodexWriteResult;
   try {
@@ -524,17 +554,18 @@ async function commitCodexEntryUpdate(
     }
     throw error;
   }
-  return { result };
+  return { result, data, skippedKeys };
 }
 
 async function projectCodexEntryUpdate(
   projectId: string,
   id: string,
-  data: CodexEntryUpdateData,
   opts: CodexEntryUpdateOptions | undefined,
   committed: CodexUpdateCommit | null,
-): Promise<CodexEntryWriteResult | undefined> {
+): Promise<CodexEntry | undefined> {
   if (!committed) return undefined;
+  if ("unchanged" in committed) return committed.unchanged;
+  const { data, skippedKeys } = committed;
   const updated = await getCodexEntry(projectId, id);
   if (!updated) return undefined;
   if (committed.result.relatedForeshadows?.length) {
@@ -567,7 +598,10 @@ async function projectCodexEntryUpdate(
     scheduleImeExportRefresh(projectId);
 
   return attachWriteReceipt(
-    attachWrittenVersion(updated, committed.result.version),
+    attachSkippedKeys(
+      attachWrittenVersion(updated, committed.result.version),
+      skippedKeys,
+    ),
     {
       changeEventUid: committed.result.changeEventUid,
       maintenanceTransactionId: committed.result.maintenanceTransactionId,
@@ -580,12 +614,24 @@ export function updateCodexEntry(
   projectId: string,
   id: string,
   data: CodexEntryUpdateData,
+  opts?: CodexEntryUpdateOptions & { skipUnchangedSummary?: false },
+): Promise<CodexEntryWriteResult | undefined>;
+export function updateCodexEntry(
+  projectId: string,
+  id: string,
+  data: CodexEntryUpdateData,
+  opts: CodexEntryUpdateOptions,
+): Promise<CodexEntry | undefined>;
+export function updateCodexEntry(
+  projectId: string,
+  id: string,
+  data: CodexEntryUpdateData,
   opts?: CodexEntryUpdateOptions,
-): Promise<CodexEntryWriteResult | undefined> {
+): Promise<CodexEntry | undefined> {
   const commit = (coverage: TimelapseCoverageProof | undefined) =>
     commitCodexEntryUpdate(projectId, id, data, opts, coverage);
   const project = (committed: CodexUpdateCommit | null) =>
-    projectCodexEntryUpdate(projectId, id, data, opts, committed);
+    projectCodexEntryUpdate(projectId, id, opts, committed);
 
   if (opts?.scanStagingImport) {
     return runScanStagingMutation(projectId, async () =>
@@ -645,7 +691,8 @@ export function updateCodexEntry(
     async () => project(await commit(undefined)),
     {
       ...(opts?.preexistingDraft ? { preexistingDraft: true } : {}),
-      didCommit: (updated) => updated !== undefined,
+      didCommit: (updated) =>
+        updated !== undefined && !wroteNothing(data, updated),
     },
   );
 }

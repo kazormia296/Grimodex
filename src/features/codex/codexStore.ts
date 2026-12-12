@@ -21,6 +21,7 @@ import type {
 import { CodexVersionConflictError } from "./occ";
 import { historyStepVersions, stopHistoryLinking } from "./historyVersionLink";
 import { returnedWrittenVersionOf, writtenVersionOf } from "./writtenVersion";
+import { wroteNothing } from "./summaryUnchanged";
 import { announceOwnWrite } from "./announceOwnWrite";
 import { listCodexTypes, type CodexType } from "./typeApi";
 import { searchCodexEntries } from "./search";
@@ -264,6 +265,7 @@ interface CodexState {
     data: TextPatch,
     options?: {
       baseVersion?: number;
+      skipUnchangedSummary?: boolean;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
       /** editor の autosave が開いた capture hold。api が引き取る（EAR-12）。 */
@@ -984,6 +986,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       // 先に書いていれば衝突として弾かれ、本文を黙って上書きしない。
       updated = await updateCodexEntry(getCurrentProjectId(), id, data, {
         baseVersion: options?.baseVersion ?? before?.version ?? 0,
+        ...(options?.skipUnchangedSummary
+          ? { skipUnchangedSummary: true }
+          : {}),
         ...(options?.timelapseDocument
           ? { timelapseDocument: options.timelapseDocument }
           : {}),
@@ -996,6 +1001,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         toast.error(i18next.t("codex.store.updateFailed"));
         debugLog.warn("CodexStore", `updateText target missing: ${id}`);
         return SAVE_NOT_PERSISTED;
+      }
+      if (wroteNothing(data, updated)) {
+        return persistedVersion(writtenVersionOf(updated));
       }
       set((state) => ({
         entries: state.entries.map((e) => (e.id === id ? updated! : e)),
