@@ -100,6 +100,7 @@ describe.each([
   "get_event_detail",
   "get_character_timeline",
   "get_chronicle_state",
+  "run_research",
 ])("%s の露出欄で記録の完全性を判定する", (name) => {
   const tools = [{ ...readTool, name }, questionTool];
   it("露出欄があれば続けられる", () => {
@@ -115,18 +116,6 @@ describe.each([
         tools,
       ),
     ).toEqual({ ok: false, reason: "records_incomplete" });
-  });
-});
-
-it("run_research は露出欄があっても再開対象外のまま", () => {
-  expect(
-    judgeBatchResumeRecords(checkpoint, [
-      { ...readTool, name: "run_research" },
-      questionTool,
-    ]),
-  ).toEqual({
-    ok: false,
-    reason: "records_incomplete",
   });
 });
 

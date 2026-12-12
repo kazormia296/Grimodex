@@ -158,6 +158,13 @@ it.each([
     const research = await executeReadOnlyTool(name, callId, params);
     expect(research.error).toBeUndefined();
     expect(research).not.toHaveProperty("exposure");
+    const child = await executeReadOnlyTool(name, callId, params, {
+      includeSourceBasis: true,
+    });
+    expect(child.exposure).toEqual(recorded.exposure);
+    expect(formatAgentLoopToolResult(child, 4_000, countTokens).content).toBe(
+      formatAgentLoopToolResult(research, 4_000, countTokens).content,
+    );
   },
 );
 

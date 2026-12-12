@@ -30,6 +30,7 @@ import type {
   ApprovalGateTurn,
 } from "./agentApprovalGate";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
+import { createResearchExposureUnion } from "./researchExposure";
 import type { ChatStoreSet } from "./chatStoreActionPorts";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import {
@@ -191,13 +192,17 @@ export function createChatResearchSubagentHandler({
       { role: "system", content: systemPrompt },
       { role: "user", content: task },
     ];
+    const union = AGENT_RUN_NOTIFY_ENABLED
+      ? createResearchExposureUnion()
+      : undefined;
     let researchInputTokenDrift = createInputTokenDriftTotals();
     let researchAuditExecutionId = getParentAuditExecutionId();
     let childResult: Awaited<ReturnType<typeof runAgentLoop>>;
     try {
+      const tools = getResearchSubagentTools();
       childResult = await runAgentLoop({
         messages: childMessages,
-        tools: getResearchSubagentTools(),
+        tools,
         tokenBudget: childTokenBudget,
         maxToolCalls: childMaxCalls,
         shouldAbort: shouldAbortTurn,
@@ -259,15 +264,28 @@ export function createChatResearchSubagentHandler({
         },
         executeTool: async (name, toolCallId, params) => {
           assertTurnAuthority();
-          return executeReadOnlyTool(name, toolCallId, params, {
+          if (!union)
+            return executeReadOnlyTool(name, toolCallId, params, {
+              resultTokenCap,
+            });
+          const result = await executeReadOnlyTool(name, toolCallId, params, {
             resultTokenCap,
+            includeSourceBasis: true,
           });
+          union.add(name, result);
+          return result;
         },
         onProgress: (progress) => {
           if (isCurrentTurn()) set({ subAgentProgress: progress });
         },
         onTextChunk: () => {},
       });
+      // 宣言外の道具はループが executeTool の手前で拒否するため、露出欄がない。
+      if (union) {
+        for (const { name } of childResult.toolCallRecords) {
+          if (!tools.some((tool) => tool.name === name)) union.add(name, {});
+        }
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       return {
@@ -318,6 +336,7 @@ export function createChatResearchSubagentHandler({
       content,
       summary: `Research sub-agent completed (${childResult.toolCallRecords.length} read calls)`,
       tokensUsed: countTokens(JSON.stringify(content)),
+      ...union?.finish(),
     };
   };
   const dispatch: DispatchResearchSubagent = (name, toolCallId, params) =>
@@ -586,6 +605,7 @@ export function createChatTurnToolContext(input: {
       executeReadOnlyTool: (name, toolCallId, params, capContext) =>
         input.executeReadOnlyTool(name, toolCallId, params, {
           ...(capContext && { resultTokenCap: capContext.resultTokenCap }),
+          ...(capContext?.includeSourceBasis && { includeSourceBasis: true }),
           currentSceneId,
         }),
       attachUsedIds: () => {},
@@ -624,6 +644,7 @@ export function createChatTurnToolContext(input: {
     executeReadOnlyTool: (name, toolCallId, params, capContext) =>
       executeReadOnlyTool(name, toolCallId, params, {
         ...(capContext && { resultTokenCap: capContext.resultTokenCap }),
+        ...(capContext?.includeSourceBasis && { includeSourceBasis: true }),
         currentSceneId,
         scope,
       }),

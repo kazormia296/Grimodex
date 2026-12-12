@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolResult } from "@/features/chat/agent/agentTypes";
 import type { ChatIrUsedIds } from "@/features/chat/agent/chatTurnToolScope";
 import { formatAgentLoopToolResult } from "@/features/chat/agent/agentLoopResume";
@@ -119,6 +119,91 @@ describe("createChatResearchSubagentHandler", () => {
       });
     return { createTurn, send, read, set };
   }
+
+  afterEach(() => {
+    gate.notify = false;
+  });
+
+  it("通知時だけ子の露出を束ね、子と親がモデルに返す本文は変えない", async () => {
+    const exposure = ["a", "b"].map((entryId) => ({
+      entryId,
+      entryVersion: 1,
+      released: false,
+      appliedPhases: [],
+    }));
+    async function research(notify: boolean) {
+      gate.notify = notify;
+      const { createTurn, read, send } = setup();
+      send.mockResolvedValueOnce({
+        blocks: [
+          { type: "tool_use", name: "search_codex", id: "a", input: {} },
+          { type: "tool_use", name: "list_events", id: "b", input: {} },
+        ],
+        stopReason: "tool_use",
+      });
+      read.mockImplementation(async (name, id, _params, context) => ({
+        ...result(name, id),
+        content: { id },
+        ...(context?.includeSourceBasis && {
+          exposure: exposure.filter((item) => item.entryId === id),
+          sourceBasis: [],
+        }),
+      }));
+      const parent = await createTurn()("run_research", "child", {
+        task: "調査",
+      });
+      expect(read).toHaveBeenCalledTimes(2);
+      for (const [, , , context] of read.mock.calls) {
+        expect(context).toStrictEqual({
+          resultTokenCap: 1_000,
+          ...(notify && { includeSourceBasis: true }),
+        });
+      }
+      const messages = send.mock.calls[1]![0].filter(
+        (message) => message.role === "tool_result",
+      );
+      expect(messages.map((message) => message.content)).toEqual([
+        '{"id":"a"}',
+        '{"id":"b"}',
+      ]);
+      return { parent, messages };
+    }
+    const plain = await research(false);
+    const recorded = await research(true);
+    expect(plain.parent).not.toHaveProperty("exposure");
+    expect(recorded.parent).toStrictEqual({ ...plain.parent, exposure });
+    expect(recorded.parent).not.toHaveProperty("sourceBasis");
+    expect(recorded.messages).toStrictEqual(plain.messages);
+  });
+
+  it("子のループが実行前に拒否した未知の名前も不完全とする", async () => {
+    gate.notify = true;
+    const { createTurn, read, send } = setup();
+    send.mockResolvedValueOnce({
+      blocks: [{ type: "tool_use", name: "unknown", id: "x", input: {} }],
+      stopReason: "tool_use",
+    });
+    const parent = await createTurn()("run_research", "child", {
+      task: "調査",
+    });
+    expect(read).not.toHaveBeenCalled();
+    expect(parent).not.toHaveProperty("exposure");
+  });
+
+  it("通知時に読みなしなら空配列、子のループが失敗したら欄なし", async () => {
+    gate.notify = true;
+    const { createTurn, send } = setup();
+    const run = createTurn();
+    const task = { task: "調査" };
+    expect(await run("run_research", "empty", task)).toHaveProperty(
+      "exposure",
+      [],
+    );
+    send.mockRejectedValueOnce(new Error("送信失敗"));
+    const failed = await run("run_research", "failed", task);
+    expect(failed?.error).toBe("送信失敗");
+    expect(failed).not.toHaveProperty("exposure");
+  });
 
   it("starts at most four research children per parent turn", async () => {
     const { createTurn, send } = setup();
@@ -403,7 +488,7 @@ describe("createChatTurnToolContext", () => {
   });
 
   it.each([false, true])(
-    "旗を開くと主のツールだけに版を求める（IR: %s）",
+    "通知時は主の版を求め、子は明示された記録指定を転送する（IR: %s）",
     async (irEnabled) => {
       gate.enabled = irEnabled;
       gate.notify = true;
@@ -417,6 +502,20 @@ describe("createChatTurnToolContext", () => {
       expect(executeReadOnlyTool.mock.calls[0]![3]).not.toHaveProperty(
         "includeSourceBasis",
       );
+      await context.executeReadOnlyTool(
+        "list_events",
+        "t3",
+        {},
+        {
+          resultTokenCap: 1_000,
+          includeSourceBasis: true,
+        },
+      );
+      expect(executeReadOnlyTool.mock.calls[1]![3]).toMatchObject({
+        currentSceneId: "scene-1",
+        resultTokenCap: 1_000,
+        includeSourceBasis: true,
+      });
     },
   );
 
