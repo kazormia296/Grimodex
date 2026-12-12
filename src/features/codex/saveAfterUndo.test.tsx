@@ -14,6 +14,7 @@ import { getTableColumns, getTableName } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as scheduler from "@/features/semantic-search/scheduler";
 import * as registry from "@/features/editor/editorSaveRegistry";
+import { saveDetailBodies } from "@/features/editor/centerBodyClaims";
 import { updateCodexEntry } from "./api";
 import { writtenVersionOf } from "./writtenVersion";
 import { CodexDetailContent } from "./components/CodexDetailContent";
@@ -97,7 +98,7 @@ let log: Write[];
 let previousToasts: Set<ReturnType<typeof toast.getHistory>[number]>;
 let afterWrite: (() => void) | undefined;
 let failNextEntryRead: boolean;
-let afterEntryRead: (() => void) | undefined;
+let afterEntryRead: (() => void | Promise<void>) | undefined;
 let mutations: number;
 let holdReply: Promise<void> | undefined;
 let summaryReply: Promise<string> | undefined;
@@ -297,7 +298,7 @@ beforeEach(async () => {
               ) {
                 const outside = afterEntryRead;
                 afterEntryRead = undefined;
-                outside();
+                await outside();
               }
               return ok({ rows });
             }
@@ -330,6 +331,22 @@ beforeEach(async () => {
         }
         if (command === "get_global_settings")
           return ok({ recentWorkspaces: [] });
+        if (command === "codex_create") {
+          const { entryId, name, summary, eventUid } = args!.payload!;
+          insert(codexEntries, {
+            ...entry,
+            id: String(entryId),
+            name: String(name),
+            summary: String(summary),
+          });
+          return ok({
+            entityId: entryId,
+            version: 0,
+            changeEventUid: eventUid,
+            maintenanceTransactionId: "transaction",
+            undoJournalId: "journal",
+          });
+        }
         if (command === "codex_mutate") mutations++;
         if (command === "codex_update") {
           const wait = holdReply;
@@ -1684,7 +1701,7 @@ describe("Base 概要", () => {
   });
 
   it.each([false, true])(
-    "B3-T3 同値なら行も通知の版も替えず dirty を解く（外のメモ=%s）",
+    "B3-T3 同値なら新しい行だけを取り込み、通知せず dirty を解く（外のメモ=%s）",
     async (stale) => {
       const raw = marked("A");
       const announce = vi.spyOn(registry, "announcePersistedBinding");
@@ -1700,15 +1717,19 @@ describe("Base 概要", () => {
       expect(mutations).toBe(0);
       expect(feed()).toEqual([]);
       expect(useGlobalHistoryStore.getState().past).toEqual([]);
-      expect(useCodexStore.getState().entries).toBe(before.entries);
-      expect(useCodexStore.getState().selectedEntry).toBe(before.selectedEntry);
+      if (stale) {
+        expectStored(raw, 2);
+      } else {
+        expect(useCodexStore.getState().entries).toBe(before.entries);
+        expect(useCodexStore.getState().selectedEntry).toBe(
+          before.selectedEntry,
+        );
+      }
       expect(before.selectedEntry).toMatchObject({ summary: raw, version: 1 });
       expect(dirty()).toBe(false);
       expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
       expect(toasts()).toEqual([]);
-      expect(announce.mock.calls.map((call) => call[2])).toEqual([
-        { ...key, loadedVersion: 1 },
-      ]);
+      expect(announce).not.toHaveBeenCalled();
       if (stale) {
         await edit("notes", "新メモ");
         await refused();
@@ -1736,10 +1757,20 @@ describe("Base 概要", () => {
         skipUnchangedSummary: true,
       },
     );
-    expect(saved).toEqual({ persisted: true, version: 1 });
+    expect(saved).toEqual({ persisted: true, skipped: true, version: 1 });
     expect(row()).toMatchObject({ summary: raw, notes: "outside", version: 2 });
-    expect(useCodexStore.getState().entries[0]).toBe(old);
-    expect(useCodexStore.getState().selectedEntry).toBe(old);
+    const { entries, selectedEntry } = useCodexStore.getState();
+    for (const current of [entries[0]!, selectedEntry!]) {
+      expect(current).not.toBe(old);
+      expect(current).toMatchObject({
+        summary: raw,
+        notes: "outside",
+        version: 2,
+      });
+      expect(current).not.toHaveProperty("__skippedKeys");
+      expect(current).not.toHaveProperty("__writtenVersion");
+      expect(writtenVersionOf(current)).toBe(2);
+    }
     expect(log).toEqual([]);
     expect(toasts()).toEqual([]);
   });
@@ -1975,27 +2006,52 @@ describe("Base 概要", () => {
     },
   );
 
-  it("B3-T14 CRLF の離脱保存後に再取得だけ失敗しても復元で競合しない", async () => {
-    const generation = await startGeneration("A");
+  it("B3-T14/T19 CRLF の離脱保存で再取得だけ失敗、復元後の再選択と複製にも B を使う", async () => {
+    await useProjectStore.getState().refreshProjects();
+    db.exec("UPDATE codex_entries SET summary='A'");
+    insert(codexEntries, { ...entry, id: "entry-2", name: "Entry Two" });
+    render(<CodexManagementPanel />);
+    await openDetail(1);
     const generated = "B\r\nC";
-    await generation.finish(generated);
+    summaryReply = Promise.resolve(generated);
+    await edit("summary", "");
+    await click(screen.getByTestId("codex-generate-summary"));
+    await waitFor(() =>
+      expect(summaryInput().value.replace(/\r\n/g, "\n")).toBe("B\nC"),
+    );
+    expect(summaryRequests).toBe(1);
+    expect(dirty()).toBe(true);
+    expect(log).toEqual([]);
     failReadAfterWrite();
-    await act(async () => generation.unmount());
+    await openDetail(2);
     expect(row()).toMatchObject({ summary: generated, version: 1 });
     expect(toasts()).toContain(t("codex.store.updateFailed"));
     expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
-    const stale = useCodexStore.getState().entries[0]!;
-    expect(stale).toMatchObject({ summary: "A", version: 0 });
-    await act(async () => {
-      render(<CodexDetailContent entry={stale} onDelete={vi.fn()} />);
-    });
+    const listed = () =>
+      useCodexStore.getState().entries.find((e) => e.id === entry.id);
+    expect(listed()).toMatchObject({ summary: "A", version: 0 });
+    await openDetail(1);
     expect(summaryInput().value.replace(/\r\n/g, "\n")).toBe("B\nC");
     expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
     expect(dirty()).toBe(false);
     expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
     expect(log).toHaveLength(1);
     expect(row()).toMatchObject({ summary: generated, version: 1 });
-    expect(useCodexStore.getState().entries[0]).toBe(stale);
+
+    await openDetail(2);
+    await flush();
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+    await openDetail(1);
+    expect.soft(summaryInput()).toHaveValue("B\nC");
+    expect.soft(listed()).toMatchObject({ summary: generated, version: 1 });
+    expect(row()).toMatchObject({ summary: generated, version: 1 });
+    expect(dirty()).toBe(false);
+    expect(log).toHaveLength(1);
+    fireEvent.contextMenu(screen.getByTestId("codex-entry-entry-1"));
+    await click(screen.getByTestId("entry-context-menu-duplicate"));
+    expect(nameInput()).toHaveValue("Entry One (copy)");
+    expect(summaryInput()).toHaveValue("B\nC");
+    expect(useCodexStore.getState().selectedEntry?.summary).toBe(generated);
   });
 
   it("B3-T15 保存中の同じ CRLF を自動再読で未保存の下書きに数えない", async ({
@@ -2030,6 +2086,223 @@ describe("Base 概要", () => {
     expect(held).toBeNull();
     expectStored(raw, 0);
     expect(log).toEqual([]);
+  });
+
+  it("B3-T16 中央の DB 確定後、応答前に同値 flush しても本文と概要の続きが書ける", async () => {
+    const raw = marked("A");
+    seed(raw);
+    await open("central");
+    const announce = vi.spyOn(registry, "announcePersistedBinding");
+    const reply = deferred<void>();
+    await edit("central", "本文1");
+    holdReply = reply.promise;
+    let saving!: Promise<void>;
+    await act(async () => {
+      saving = registry.saveDocument(key, () => true);
+    });
+    try {
+      expect(stored("content")).toBe("本文1");
+      expect(row().version).toBe(1);
+      expect(useCodexStore.getState().selectedEntry?.version).toBe(0);
+      await edit("summary", "仮");
+      await edit("summary", "A");
+      await act(async () => {
+        await saveDetailBodies("codex", entry.id);
+      });
+      const { entries, selectedEntry } = useCodexStore.getState();
+      for (const current of [entries[0], selectedEntry]) {
+        expect
+          .soft(current)
+          .toMatchObject({ version: 1, summary: raw, content: row().content });
+      }
+      expect.soft(announce).not.toHaveBeenCalled();
+      expect(summaryInput()).toHaveValue("A");
+      expect(dirty()).toBe(true);
+    } finally {
+      await act(async () => {
+        reply.resolve();
+        await saving;
+      });
+    }
+    expect.soft(dirty()).toBe(false);
+    expect
+      .soft(announce.mock.calls.map((call) => call[2].loadedVersion))
+      .toEqual([1]);
+    await edit("central", "本文2");
+    await flush();
+    expectSaved(1, 1, { content: row().content });
+    expect(stored("content")).toBe("本文2");
+    await edit("summary", "続き");
+    await flush();
+    expectSaved(2, 2, { summary: "続き" });
+    expectStored("続き", 3);
+  });
+
+  it("B3-T17 中央の通知後に版 0 の同値結果が届いても詳細は版 1 で保存する", async () => {
+    const raw = marked("A");
+    seed(raw);
+    await open("central");
+    const announce = vi.spyOn(registry, "announcePersistedBinding");
+    await edit("summary", "仮");
+    await edit("summary", "A");
+    const reply = deferred<void>();
+    // 概要用の SELECT は版 0 を取得済み。行を返す前に中央の書込み・通知を完了させる。
+    afterEntryRead = () => reply.promise;
+    let saving!: Promise<void>;
+    await act(async () => {
+      saving = saveDetailBodies("codex", entry.id)!;
+    });
+    try {
+      expect(afterEntryRead).toBeUndefined();
+      expect(row().version).toBe(0);
+      await edit("central", "本文1");
+      await act(async () => registry.saveDocument(key, () => true));
+      expect(stored("content")).toBe("本文1");
+      expect(announce.mock.calls.map((call) => call[2].loadedVersion)).toEqual([
+        1,
+      ]);
+    } finally {
+      await act(async () => {
+        reply.resolve();
+        await saving;
+      });
+    }
+    expectStored(raw, 1);
+    expect.soft(announce).toHaveBeenCalledOnce();
+    await edit("summary", "続き");
+    await flush();
+    expectSaved(1, 1, { summary: "続き" });
+    expectStored("続き", 2);
+    expect(stored("content")).toBe("本文1");
+  });
+
+  it("B3-T18 全省略の成功にだけ skipped が付く", async () => {
+    const raw = marked("A");
+    seed(raw);
+    const save = (summary: string) =>
+      useCodexStore
+        .getState()
+        .updateText(
+          entry.id,
+          { summary },
+          { baseVersion: 0, skipUnchangedSummary: true },
+        );
+    expect
+      .soft(await save("A"))
+      .toEqual({ persisted: true, skipped: true, version: 0 });
+    expectStored(raw, 0);
+    expect(await save("B")).toStrictEqual({ persisted: true, version: 1 });
+    expectStored("B", 1);
+    expectSaved(0, 0, { summary: "B" });
+  });
+
+  it.each([0, 1, null])(
+    "B3-T19 同版・古い読取行・対象なしでは store を更新しない（手元=%s）",
+    async (version) => {
+      const initial = seed("A");
+      const current = version === null ? null : { ...initial, version };
+      useCodexStore.setState({
+        entries: current ? [current] : [],
+        selectedEntry: current,
+      });
+      const before = useCodexStore.getState();
+      const result = await before.updateText(
+        entry.id,
+        { summary: "A" },
+        { baseVersion: 0, skipUnchangedSummary: true },
+      );
+      expect(useCodexStore.getState()).toBe(before);
+      expect(row()).toMatchObject({ summary: "A", version: 0 });
+      expect(result).toEqual({ persisted: true, version: 0, skipped: true });
+    },
+  );
+
+  it.each([true, false])(
+    "B3-T19 一覧と選択行を読取完了時の版で個別に比較する（一覧が古い=%s）",
+    async (olderList) => {
+      const old = seed("A");
+      advanceOutside("summary", "B");
+      const newer = { ...old, version: 2, summary: "C" };
+      const entries = [olderList ? old : newer];
+      afterEntryRead = () =>
+        useCodexStore.setState({
+          entries,
+          selectedEntry: olderList ? newer : old,
+        });
+      await useCodexStore
+        .getState()
+        .updateText(
+          entry.id,
+          { summary: "B" },
+          { baseVersion: 0, skipUnchangedSummary: true },
+        );
+      const state = useCodexStore.getState();
+      expect(olderList ? state.selectedEntry : state.entries[0]).toBe(newer);
+      if (!olderList) expect(state.entries).toBe(entries);
+      expect(olderList ? state.entries[0] : state.selectedEntry).toMatchObject({
+        summary: "B",
+        version: 1,
+      });
+    },
+  );
+
+  it("B3-T19 同値を省いた時に外の改名で開いた詳細の名前欄を替えない", async () => {
+    await open("summary");
+    await edit("summary", "仮");
+    await edit("summary", "");
+    db.exec("UPDATE codex_entries SET name='別名', version=1");
+    await flush();
+    expect(useCodexStore.getState().entries[0]).toMatchObject({
+      name: "別名",
+      version: 1,
+    });
+    expect(nameInput()).toHaveValue(entry.name);
+    expect(summaryInput()).toHaveValue("");
+    expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+    expect(dirty()).toBe(false);
+    expect(log).toEqual([]);
+  });
+
+  it("B3-T19 行の差し替えで開いている詳細の入力・版・帯・dirty を変えない", async () => {
+    await open("summary");
+    await edit("summary", "下書き");
+    conflict();
+    const banner = screen.getByTestId("external-edit-conflict");
+    expect(banner).toBeVisible();
+    expect(dirty()).toBe(true);
+    const index = vi.spyOn(scheduler, "scheduleCodexIndex");
+    const before = useCodexStore.getState();
+    advanceOutside("summary", "B");
+    await act(async () => {
+      await before.updateText(
+        entry.id,
+        { summary: "B" },
+        { baseVersion: 0, skipUnchangedSummary: true },
+      );
+    });
+    const { selectedEntry, entries, completionTargets } =
+      useCodexStore.getState();
+    expect(entries[0]).toMatchObject({
+      id: entry.id,
+      summary: "B",
+      version: 1,
+    });
+    expect(selectedEntry).toMatchObject({
+      id: entry.id,
+      summary: "B",
+      version: 1,
+    });
+    expect(completionTargets).toBe(before.completionTargets);
+    expect(index).not.toHaveBeenCalled();
+    expect(summaryInput()).toHaveValue("下書き");
+    expect(nameInput()).toHaveValue(entry.name);
+    expect(screen.getByTestId("external-edit-conflict")).toBe(banner);
+    expect(dirty()).toBe(true);
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+    act(() => useExternalWriteStore.getState().shiftConflict(key));
+    await refused();
+    expect(log).toEqual([{ base: 0, ok: false, sent: { summary: "下書き" } }]);
+    expect(row()).toMatchObject({ summary: "B", version: 1 });
   });
 
   it.each(["離脱", "再読", "保持", "中央の保持"])(
@@ -2081,8 +2354,8 @@ describe("Base 概要", () => {
         expect(row()).toMatchObject({ summary: "B", version: 1 });
         const { selectedEntry, entries } = useCodexStore.getState();
         expect(selectedEntry).toMatchObject({ summary: "B", version: 1 });
-        // 明示再読は選択行だけを替える。同値の省略で一覧まで進めない。
-        expect(entries[0]).toMatchObject({ summary: "A", version: 0 });
+        // 明示再読で選択行だけが進んだ後、同値の省略で一覧も追いつく。
+        expect(entries[0]).toMatchObject({ summary: "B", version: 1 });
         expect(dirty()).toBe(false);
         expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
       } else {
