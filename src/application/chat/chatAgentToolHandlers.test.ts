@@ -1,3 +1,5 @@
+import { DrizzleQueryError } from "drizzle-orm/errors";
+import i18next from "i18next";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolResult } from "@/features/chat/agent/agentTypes";
 import type { ChatIrUsedIds } from "@/features/chat/agent/chatTurnToolScope";
@@ -345,6 +347,145 @@ describe("createChatResearchSubagentHandler", () => {
     const unavailable = await research(false);
     expect(unavailable.message?.content).toBe("Error: fts unavailable");
     expect(await research(true)).toStrictEqual(unavailable);
+  });
+
+  it.for(["codex_entries", "codex_entry_phases"])(
+    "子の list_codex_tags の %s 照会失敗で次の送信に hidden の ID を渡さない",
+    async (table, { onTestFinished }) => {
+      const tauri = await import("@/lib/tauri");
+      const { executeReadOnlyTool } =
+        await import("@/features/chat/agent/toolExecutors");
+      const failed: unknown[] = [];
+      const invoke = vi
+        .spyOn(tauri, "invoke")
+        .mockImplementation(async (cmd, args) => {
+          const sql = String(args?.sql);
+          if (cmd !== "db_execute") throw new Error("想定外の呼出し");
+          if (sql.includes('from "codex_tags"')) {
+            return {
+              rows: [{ id: "tag", name: "タグ", entryId: "hidden-id" }],
+            };
+          }
+          if (sql.includes(`from "${table}"`)) {
+            failed.push(args?.params);
+            throw new Error("照会失敗");
+          }
+          if (sql.includes('from "codex_entries"')) {
+            return {
+              rows: [{ id: "hidden-id", summary: "", contextMode: "hidden" }],
+            };
+          }
+          throw new Error("想定外の照会");
+        });
+      onTestFinished(() => {
+        invoke.mockRestore();
+      });
+      gate.notify = true;
+      const { createTurn, send } = setup();
+      send.mockResolvedValueOnce({
+        blocks: [
+          { type: "tool_use", id: "tags", name: "list_codex_tags", input: {} },
+        ],
+        stopReason: "tool_use",
+      });
+      const parent = await createTurn(executeReadOnlyTool)(
+        "run_research",
+        "child",
+        { task: "調査" },
+      );
+      expect(failed).toEqual([expect.arrayContaining(["hidden-id"])]);
+      expect(parent?.exposure).toEqual([]);
+      const messages = send.mock.calls[1]![0];
+      expect(JSON.stringify(messages)).not.toMatch(
+        /hidden-id|select|params|照会失敗/i,
+      );
+      expect(messages).toContainEqual({
+        role: "tool_result",
+        toolUseId: "tags",
+        content: `Error: ${i18next.t("common.error")}`,
+        isError: true,
+      });
+    },
+  );
+
+  it.for(getResearchSubagentTools())(
+    "記録指定なしでも通知時は親と子の照会例外を定型文にする（$name）",
+    async ({ name }, { onTestFinished }) => {
+      const { executeTool, executeReadOnlyTool } =
+        await import("@/features/chat/agent/toolExecutors");
+      const { useTreeStore } = await import("@/features/tree/treeStore");
+      const help = await import("@/features/chat/agent/appHelpTools");
+      const failure = new DrizzleQueryError(
+        "select * from codex_entries where id = ?",
+        ["hidden-id"],
+        new Error("照会失敗"),
+      );
+      // 作品を読む道具は共通の project 取得時に、作品を読まない 3 本は実装の入口で同じ例外を投げる。
+      const spies = [
+        vi.spyOn(useTreeStore, "getState").mockImplementation(() => {
+          throw failure;
+        }),
+        vi.spyOn(help, "getAppHelpIndexTool").mockRejectedValue(failure),
+        vi.spyOn(help, "getAppHelpTool").mockRejectedValue(failure),
+        vi.spyOn(help, "getUiStateTool").mockRejectedValue(failure),
+      ];
+      onTestFinished(() => spies.forEach((spy) => spy.mockRestore()));
+      const params = {
+        id: "id",
+        query: "q",
+        tags: ["tag"],
+        sceneId: "s",
+        threadId: "t",
+      };
+      for (const notify of [false, true]) {
+        gate.notify = notify;
+        const expected = notify ? i18next.t("common.error") : failure.message;
+        for (const dispatch of [executeTool, executeReadOnlyTool]) {
+          const result = await dispatch(name, "read", params);
+          const cut = formatAgentLoopToolResult(
+            result,
+            4_000,
+            (text) => text.length,
+          );
+          expect(cut).toMatchObject({
+            isError: true,
+            content: `Error: ${expected}`,
+            summary: `Error: ${expected}`,
+          });
+          if (notify)
+            expect(JSON.stringify(cut)).not.toMatch(/hidden-id|select|params/i);
+        }
+      }
+    },
+  );
+
+  it("照会例外を別のエラーで包んだり文字列で受けたりしても引数を渡さない", async ({
+    onTestFinished,
+  }) => {
+    const { executeReadOnlyTool } =
+      await import("@/features/chat/agent/toolExecutors");
+    const { useTreeStore } = await import("@/features/tree/treeStore");
+    const state = vi.spyOn(useTreeStore, "getState");
+    onTestFinished(() => {
+      state.mockRestore();
+    });
+    const cause = new DrizzleQueryError(
+      "select ?",
+      ["hidden-id"],
+      new Error("照会失敗"),
+    );
+    for (const failure of [
+      cause.message,
+      new Error("hidden-id", { cause }),
+      Object.assign(new Error("hidden-id"), { sql: "select ?" }),
+    ]) {
+      state.mockImplementation(() => {
+        throw failure;
+      });
+      gate.notify = true;
+      const result = await executeReadOnlyTool("list_chapters", "read", {});
+      expect(result.error).toBe(i18next.t("common.error"));
+    }
   });
 
   it("子のループが実行前に拒否した未知の名前も不完全とする", async () => {

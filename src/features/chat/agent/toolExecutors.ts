@@ -1408,11 +1408,44 @@ async function toolMutationRequestId(
   return `agent-tool:${hex}`;
 }
 
-function executorError(name: string, e: unknown, recording?: boolean) {
-  if (!(e instanceof Error)) return String(e);
-  if (recording && READ_ONLY_EXECUTORS[name] && "query" in e)
-    return i18next.t("common.error");
-  return e.message;
+function isQueryError(error: unknown): boolean {
+  const seen = new Set<object>();
+  while (error && typeof error === "object" && !seen.has(error)) {
+    if ("query" in error || "sql" in error || "params" in error) return true;
+    seen.add(error);
+    error = "cause" in error ? error.cause : undefined;
+  }
+  return false;
+}
+
+async function executorError(
+  name: string,
+  toolCallId: string,
+  e: unknown,
+  recording?: boolean,
+): Promise<ToolResult> {
+  let msg = e instanceof Error ? e.message : String(e);
+  // 露出を記録しない読みでも、照会の引数には非公開の候補 ID が入る。
+  if (
+    READ_ONLY_EXECUTORS[name] &&
+    (isQueryError(e) || /Failed query:|^\s*params:/im.test(msg))
+  ) {
+    const { AGENT_RUN_NOTIFY_ENABLED } =
+      await import("@/application/chat/agentRunNotifyAvailability");
+    if (
+      AGENT_RUN_NOTIFY_ENABLED ||
+      (recording && e instanceof Error && "query" in e)
+    )
+      msg = i18next.t("common.error");
+  }
+  return {
+    toolCallId,
+    name,
+    content: null,
+    summary: `Error: ${msg}`,
+    tokensUsed: 0,
+    error: msg,
+  };
 }
 
 /** Execute a named tool and return a ToolResult (always succeeds — errors are wrapped). */
@@ -1478,15 +1511,7 @@ export async function executeTool(
     );
     return { toolCallId, ...result };
   } catch (e) {
-    const msg = executorError(name, e, context?.includeSourceBasis);
-    return {
-      toolCallId,
-      name,
-      content: null,
-      summary: `Error: ${msg}`,
-      tokensUsed: 0,
-      error: msg,
-    };
+    return executorError(name, toolCallId, e, context?.includeSourceBasis);
   }
 }
 
@@ -1520,14 +1545,6 @@ export async function executeReadOnlyTool(
     const result = await executor(params, undefined, undefined, context);
     return { toolCallId, ...result };
   } catch (e) {
-    const msg = executorError(name, e, context?.includeSourceBasis);
-    return {
-      toolCallId,
-      name,
-      content: null,
-      summary: `Error: ${msg}`,
-      tokensUsed: 0,
-      error: msg,
-    };
+    return executorError(name, toolCallId, e, context?.includeSourceBasis);
   }
 }
