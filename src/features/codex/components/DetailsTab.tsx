@@ -3,7 +3,6 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
@@ -936,7 +935,7 @@ export function DetailsTab({
   const [showBaseContent, setShowBaseContent] = useState(false);
 
   // プレビューsummary（プレビューモードのみ）
-  const baseSummary = summaryPlain(summary);
+  const baseSummary = summary;
   const previewSummary =
     isPreviewMode && previewResolvedState != null
       ? previewResolvedState.summary

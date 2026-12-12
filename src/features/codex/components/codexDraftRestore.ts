@@ -4,6 +4,7 @@
  */
 import i18next from "i18next";
 import { toast } from "sonner";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { useDetachedDraft } from "@/hooks/detachedDrafts";
 import {
   AlreadyNotifiedSaveError,
@@ -21,6 +22,14 @@ export type CodexTextField = "summary" | "content" | "notes";
 const FIELDS: readonly CodexTextField[] = ["summary", "content", "notes"];
 
 type Texts = Partial<Record<CodexTextField, string | null>>;
+
+function normalizeLF(value: string): string {
+  return value.replace(/\r\n?/g, "\n");
+}
+
+export function summaryDisplay(stored: string | null): string {
+  return normalizeLF(summaryPlain(stored ?? ""));
+}
 
 /** 読み込み時と同じ形にする（本文とメモの `{}` は空）。 */
 function textOf(source: Texts, field: CodexTextField): string {
@@ -41,6 +50,8 @@ export interface CodexDraftBase {
   reloading: number;
   load: (latest: Texts, fields?: readonly CodexTextField[]) => void;
   wrote: (data: object) => void;
+  /** 文書として読むのは土台だけ。入力は常に平文。 */
+  matches: (value: string) => boolean;
   assertStillBased: (data: Texts) => Promise<void>;
 }
 
@@ -70,6 +81,9 @@ export function createCodexDraftBase(
         written,
         FIELDS.filter((field) => written[field] !== undefined),
       );
+    },
+    matches(value) {
+      return summaryDisplay(base.saved.summary) === normalizeLF(value);
     },
     // 版は項目全体で進むので、欄の値で比べる（DR-M4G-23）。
     async assertStillBased(data) {

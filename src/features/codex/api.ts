@@ -1,4 +1,5 @@
 import { db } from "@/db/client";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { codexEntries } from "@/db/schema";
 import { eq, and, inArray } from "drizzle-orm";
 import { invoke, IpcInvokeError } from "@/lib/tauri";
@@ -381,7 +382,10 @@ function codexUpdateCanonicalPayload(
     if (diff) diffs.content = diff;
   }
   if (data.summary !== undefined) {
-    const diff = computeBodyDiff(current.summary ?? "", data.summary ?? "");
+    const diff = computeBodyDiff(
+      summaryPlain(current.summary ?? ""),
+      summaryPlain(data.summary ?? ""),
+    );
     if (diff) diffs.summary = diff;
   }
   return Object.keys(diffs).length > 0 ? { fields, diffs } : { fields };

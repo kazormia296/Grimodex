@@ -100,8 +100,11 @@ import {
   isCenterBodyClaimed,
   registerDetailBodySave,
 } from "@/features/editor/centerBodyClaims";
-import { createCodexDraftBase, useCodexFieldDraft } from "./codexDraftRestore";
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
+import {
+  createCodexDraftBase,
+  summaryDisplay,
+  useCodexFieldDraft,
+} from "./codexDraftRestore";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import {
@@ -240,7 +243,7 @@ export function CodexDetailContent({
     entry.type as CodexEntryType,
   );
   const [name, setName] = useState(entry.name);
-  const [summary, setSummary] = useState(entry.summary ?? "");
+  const [summary, setSummary] = useState(() => summaryDisplay(entry.summary));
   const [notes, setNotes] = useState(
     !entry.notes || entry.notes === "{}" ? "" : entry.notes,
   );
@@ -416,7 +419,7 @@ export function CodexDetailContent({
       loadedVersionRef.current = latest.version;
       draftBase.load(latest);
       showStructural(latest, preserveName ? { name: true } : {});
-      summaryRef.current = latest.summary ?? "";
+      summaryRef.current = summaryDisplay(latest.summary);
       setSummary(summaryRef.current);
       contentRef.current =
         !latest.content || latest.content === "{}" ? "" : latest.content;
@@ -434,6 +437,26 @@ export function CodexDetailContent({
       .getState()
       .setDocumentDirty(documentKey, true, editorInstanceIdRef.current);
   }, [documentKey]);
+
+  const hasUnsavedDraftRef = useRef<(skipSummary?: boolean) => boolean>(
+    () => false,
+  );
+  const clearDirtyAfterSave = useCallback(
+    (saveGeneration: number, skipSummary = false) => {
+      // 他欄の保存待ちを消すと、外の知らせが帯でなく自動の読み直しになる。
+      if (
+        queuedWritesRef.current === 0 &&
+        editGenerationRef.current === saveGeneration &&
+        Object.keys(pendingStructuralPatchRef.current).length === 0 &&
+        !hasUnsavedDraftRef.current(skipSummary)
+      ) {
+        useEditorSessionStore
+          .getState()
+          .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+      }
+    },
+    [documentKey],
+  );
 
   const enqueueVersionedWrite = useCallback(
     (writer: VersionedWriter, writesBody: boolean) => {
@@ -462,22 +485,7 @@ export function CodexDetailContent({
                 writesBody ? undefined : baseVersion,
                 baseVersion,
               );
-              if (
-                queuedWritesRef.current === 0 &&
-                editGenerationRef.current === saveGeneration &&
-                Object.keys(pendingStructuralPatchRef.current).length === 0 &&
-                // ほかの欄が保存待ちの間は残す。消すと、外の知らせが帯でなく
-                // 自動の読み直しになって、その欄の文が消える。
-                !hasUnsavedDraftRef.current()
-              ) {
-                useEditorSessionStore
-                  .getState()
-                  .setDocumentDirty(
-                    documentKey,
-                    false,
-                    editorInstanceIdRef.current,
-                  );
-              }
+              clearDirtyAfterSave(saveGeneration);
             }
             return outcome;
           },
@@ -492,7 +500,7 @@ export function CodexDetailContent({
       );
       return run;
     },
-    [documentKey, entry.id],
+    [clearDirtyAfterSave, documentKey, entry.id],
   );
 
   useEffect(() => {
@@ -556,7 +564,6 @@ export function CodexDetailContent({
 
   /** 読み直しの適用で取り消す自動保存。hook は下で作るので ref 経由。 */
   const cancelTextSavesRef = useRef<() => void>(() => {});
-  const hasUnsavedDraftRef = useRef<() => boolean>(() => false);
   const readChangedReadingDraft = useCallback(() => {
     const readingDraft = readingDraftRef.current;
     if (
@@ -844,14 +851,17 @@ export function CodexDetailContent({
   const summaryAutoSave = useAutoSave(
     useCallback(
       async (context?: QuiescenceProviderFlushOptions) => {
-        await persistTextPatch(
-          {
-            summary: summaryRef.current,
-          },
-          context,
-        );
+        const summary = summaryRef.current;
+        if (draftBase.matches(summary)) {
+          // 同じ画面の先行保存は古い編集世代なので、決着後にこちらで印を外す。
+          const generation = editGenerationRef.current;
+          if (queuedWritesRef.current > 0) await writeTailRef.current;
+          clearDirtyAfterSave(generation, true);
+          return;
+        }
+        await persistTextPatch({ summary }, context);
       },
-      [persistTextPatch],
+      [clearDirtyAfterSave, draftBase, persistTextPatch],
     ),
     1000,
   );
@@ -1117,7 +1127,9 @@ export function CodexDetailContent({
       // `restored` は照合の印で、打った文の判定には使わない。
       if (
         draftBase.edited.has(field) &&
-        texts[field] !== draftBase.saved[field]
+        (field === "summary"
+          ? !draftBase.matches(texts.summary)
+          : texts[field] !== draftBase.saved[field])
       ) {
         local.add(field);
         draftBase.restored.delete(field);
@@ -1236,7 +1248,7 @@ export function CodexDetailContent({
     cancelContentSave();
     cancelNotesSave();
   };
-  hasUnsavedDraftRef.current = () =>
+  hasUnsavedDraftRef.current = (skipSummary) =>
     (
       [
         ["summary", summaryAutoSave, summaryRef],
@@ -1244,6 +1256,7 @@ export function CodexDetailContent({
         ["notes", notesAutoSave, notesRef],
       ] as const
     ).some(([field, autoSave, value]) => {
+      if (skipSummary && field === "summary") return false;
       const status = autoSave.status();
       // 「保存中」は書いた後の版づくりの間も続くので、保存した値と違う時だけ数える。
       return (
@@ -1826,7 +1839,7 @@ export function CodexDetailContent({
           />
         )}
         {activeTab === "timeline" && (
-          <TimelineTab entry={draftEntry} baseSummary={summaryPlain(summary)} />
+          <TimelineTab entry={draftEntry} baseSummary={summary} />
         )}
         {activeTab === "foreshadow" && (
           <ForeshadowTab codexEntryId={entry.id} />
