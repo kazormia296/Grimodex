@@ -11,6 +11,7 @@ import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
 import { summaryDisplay } from "./codexDraftRestore";
+import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { DetailsSection } from "./DetailsSection";
@@ -973,8 +974,13 @@ export function DetailsTab({
     const unsubscribe = useGlobalHistoryStore.subscribe((state, previous) => {
       if (state.isReplaying && !previous.isReplaying) invalidate();
     });
+    // 中央の本文の描画は次フレームだが、古い生成結果は通知時点で失効させる。
+    const unsubscribeBody = useSceneContentStore
+      .getState()
+      .subscribe({ kind: "codex", id: entry.id, phaseId: null }, invalidate);
     return () => {
       invalidate();
+      unsubscribeBody();
       unsubscribe();
     };
   }, [

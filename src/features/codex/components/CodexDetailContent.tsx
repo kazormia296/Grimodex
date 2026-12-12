@@ -134,6 +134,19 @@ function isDetailCompositionTarget(target: Element) {
   );
 }
 
+function reflectVerifiedEntry(latest: CodexEntry) {
+  const replace = (row: CodexEntry) =>
+    row.id === latest.id &&
+    row.projectId === latest.projectId &&
+    row.version <= latest.version
+      ? latest
+      : row;
+  useCodexStore.setState((state) => ({
+    entries: state.entries.map(replace),
+    selectedEntry: state.selectedEntry && replace(state.selectedEntry),
+  }));
+}
+
 function getTabs() {
   return [
     {
@@ -374,8 +387,34 @@ function OwnedCodexDetail({
   const notesRef = useRef(emptyNotes ? "" : (entry.notes ?? ""));
   summaryRef.current = summary;
   notesRef.current = notes;
+  const confirmWrite = useCallback(
+    (from: number, version: number, wroteBody: boolean) => {
+      // 外部版の同値確認だけで未確認の本文の版まで進めない。
+      if (loadedVersionRef.current === from) loadedVersionRef.current = version;
+      announcePersistedBinding(
+        documentKey,
+        editorInstanceIdRef.current,
+        { kind: "codex", id: entry.id, phaseId: null, loadedVersion: version },
+        undefined,
+        undefined,
+        wroteBody ? undefined : from,
+        from,
+      );
+    },
+    [documentKey, entry.id],
+  );
   const [draftBase] = useState(() =>
-    createCodexDraftBase(entry, documentKey, readEntryForDraft),
+    createCodexDraftBase(
+      entry,
+      documentKey,
+      readEntryForDraft,
+      (row, field, from) => {
+        if (!ownsDraft()) return;
+        reflectVerifiedEntry(row);
+        if (from !== undefined)
+          confirmWrite(from, row.version, field === "content");
+      },
+    ),
   );
   useEffect(() => {
     draftBase.retired = false;
@@ -481,25 +520,12 @@ function OwnedCodexDetail({
           (outcome) => {
             queuedWritesRef.current -= 1;
             if (!ownsDraft()) return outcome;
-            if (outcome?.persisted) {
-              // 同値を確認できた欄だけで版を飛び越えた場合、未確認の本文まで進めない。
-              if (loadedVersionRef.current === baseVersion)
-                loadedVersionRef.current = outcome.version;
-              announcePersistedBinding(
-                documentKey,
-                editorInstanceIdRef.current,
-                {
-                  kind: "codex",
-                  id: entry.id,
-                  phaseId: null,
-                  loadedVersion: outcome.version,
-                },
-                undefined,
-                undefined,
-                patch.content === undefined ? baseVersion : undefined,
+            if (outcome?.persisted)
+              confirmWrite(
                 baseVersion,
+                outcome.version,
+                patch.content !== undefined,
               );
-            }
             if (
               (outcome === null || outcome.persisted) &&
               queuedWritesRef.current === 0 &&
@@ -530,7 +556,7 @@ function OwnedCodexDetail({
       );
       return run;
     },
-    [documentKey, draftBase, entry.id, ownsDraft],
+    [confirmWrite, documentKey, draftBase, ownsDraft],
   );
 
   useEffect(() => {
@@ -813,7 +839,11 @@ function OwnedCodexDetail({
               for (const field of Object.keys(patch) as Array<
                 keyof typeof patch
               >)
-                draftBase.uncertain.set(field, attempt.receipt);
+                draftBase.uncertain.set(field, {
+                  from: baseVersion,
+                  receipt: attempt.receipt,
+                  value: patch[field] ?? "",
+                });
             }
             const skipped = Object.keys(patch).length === 0;
             if (
@@ -920,14 +950,33 @@ function OwnedCodexDetail({
   const summaryAutoSave = useAutoSave(
     useCallback(
       async (context?: QuiescenceProviderFlushOptions) => {
-        await persistTextPatch(
-          {
-            summary: summaryRef.current,
-          },
-          context,
-        );
+        const summary = summaryRef.current;
+        const generation = summaryGeneration.current;
+        const from = loadedVersionRef.current;
+        try {
+          await persistTextPatch({ summary }, context);
+        } catch (error) {
+          if (
+            !(error instanceof AlreadyNotifiedSaveError) ||
+            !(error.cause instanceof CodexVersionConflictError) ||
+            !isCenterBodyClaimed("codex", entry.id)
+          )
+            throw error;
+          // 同じ flush の中央保存が先着した時だけ、通知と再読を照合して一度やり直す。
+          const row = await readEntryForDraft();
+          if (
+            !row ||
+            row.version <= from ||
+            row.version !== loadedVersionRef.current ||
+            row.summary !== draftBase.saved.summary ||
+            generation !== summaryGeneration.current ||
+            draftBase.retired
+          )
+            throw error;
+          await persistTextPatch({ summary }, context);
+        }
       },
-      [persistTextPatch],
+      [draftBase, entry.id, persistTextPatch, readEntryForDraft],
     ),
     1000,
   );
@@ -944,6 +993,7 @@ function OwnedCodexDetail({
   useLayoutEffect(() => {
     if (
       summaryStatus() !== "clean" ||
+      draftBase.restored.has("summary") ||
       entry.version < (draftBase.summaryVersion ?? loadedVersionRef.current) ||
       queuedWritesRef.current ||
       draftBase.reloading ||
@@ -1220,26 +1270,31 @@ function OwnedCodexDetail({
     const local = new Set<keyof typeof texts>();
     for (const field of ["summary", "content", "notes"] as const) {
       if (field === "content" && bodyWriteBlockedRef.current) continue;
-      // `restored` は照合の印で、打った文の判定には使わない。
+      // 元の土台から変えた欄でも、保持先に既に同じ値があれば再送しない。
+      const changed =
+        draftBase.edited.has(field) && !draftBase.matches(field, texts[field]);
+      if (changed) draftBase.load(latest, [field]);
       if (
-        draftBase.edited.has(field) &&
+        changed &&
         !draftBase.matches(field, texts[field]) &&
-        (field !== "summary" ||
-          (summaryStatus() !== "clean" &&
-            texts.summary !== summaryDisplay(latest.summary)))
+        (field !== "summary" || summaryStatus() !== "clean")
       ) {
         local.add(field);
-        draftBase.restored.delete(field);
-        if (draftBase.uncertain.has(field)) draftBase.load(latest, [field]);
       } else {
         draftBase.restored.add(field);
       }
     }
-    draftBase.load(latest, ["summary"]);
     if (!local.has("summary")) {
       cancelSummarySave();
-      summaryRef.current = summaryDisplay(latest.summary);
-      setSummary(summaryRef.current);
+      // 他欄の保持で未編集の概要まで外の値に替えず、次の編集で照合する。
+      if (
+        draftBase.edited.has("summary") ||
+        latest.summary === draftBase.saved.summary
+      ) {
+        draftBase.load(latest, ["summary"]);
+        summaryRef.current = summaryDisplay(latest.summary);
+        setSummary(summaryRef.current);
+      }
     }
     // 中央が本文を持つ間の予約には触らない。
     if (!local.has("content") && !bodyWriteBlockedRef.current) {
@@ -1248,14 +1303,7 @@ function OwnedCodexDetail({
     if (!local.has("notes")) cancelNotesSave();
 
     // 一覧と選択中の行も読んだ行にする。別名の保存は、その名前を基準に読みを整理する。
-    useCodexStore.setState((state) => ({
-      entries: state.entries.map((row) =>
-        row.id === latest.id ? latest : row,
-      ),
-      // 詳細欄は選択中の行を受ける。絞り込みで一覧に無い時は、これが基準になる。
-      selectedEntry:
-        state.selectedEntry?.id === latest.id ? latest : state.selectedEntry,
-    }));
+    reflectVerifiedEntry(latest);
     // 未保存でない構造の欄は、読んだ行の値にする。以後の保存が古い一覧を送らない。
     const unsent = { ...pendingStructuralPatchRef.current };
     if (typeof unsent.readings === "string") {
@@ -1706,7 +1754,7 @@ function OwnedCodexDetail({
     // 再表示の前に予約した同じ欄の古い入力も、未送出なら送らない。
     let previous = draftBase.previous.get("summary");
     while (previous) {
-      previous.superseded = true;
+      if (!previous.parked.has("summary")) previous.superseded = true;
       previous = previous.previous.get("summary");
     }
     markDirty();

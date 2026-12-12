@@ -41,14 +41,21 @@ export interface CodexDraftBase {
   /** 自分の receipt または同値を確認した版。別の欄の照合には流用しない。 */
   checked: Partial<Record<CodexTextField, number>>;
   /** 送出したが保存後の行を取得できなかった欄。 */
-  uncertain: Map<CodexTextField, number | undefined>;
+  uncertain: Map<
+    CodexTextField,
+    { from: number; receipt?: number; value: string }
+  >;
+  /** 別画面で編集済み。退避元では確定の照合だけを許す。 */
+  parked: Set<CodexTextField>;
+  /** 再表示時の値へ明示的に戻す場合だけ照合する、先行保存の結果。 */
+  priorSummary?: { raw: string | null; version: number };
   /** 中央の「保持」は AutoSave が停止中でも直接書く。 */
   direct: Map<CodexTextField, Promise<unknown>>;
   previous: Map<CodexTextField, CodexDraftBase>;
   superseded: boolean;
   versionFor: (data: Texts, loaded: number) => number;
   matches: (field: CodexTextField, value: string) => boolean;
-  /** 戻した下書きで、まだ書けていない欄。書く前に保存先を読む。 */
+  /** 下書きを戻した欄と、別画面の保存を待った欄。書く前に保存先を読む。 */
   restored: Set<CodexTextField>;
   /** この表示で打った欄。打った欄には戻さない。 */
   edited: Set<CodexTextField>;
@@ -78,10 +85,15 @@ export function createCodexDraftBase(
   entry: CodexEntry,
   documentKey: DetailDraftSource,
   read: () => Promise<CodexEntry | undefined>,
+  verified: (row: CodexEntry, field: CodexTextField, from?: number) => void,
 ): CodexDraftBase {
   const needsCheck = (patch: Texts, field: CodexTextField) =>
     patch[field] !== undefined &&
     (base.restored.has(field) || base.uncertain.has(field));
+  const priorForReturn = (patch: Texts) =>
+    base.priorSummary && patch.summary === summaryDisplay(base.saved.summary)
+      ? base.priorSummary
+      : undefined;
   const base: CodexDraftBase = {
     saved: {
       summary: entry.summary,
@@ -91,6 +103,7 @@ export function createCodexDraftBase(
     summaryVersion: entry.version,
     checked: {},
     uncertain: new Map(),
+    parked: new Set(),
     direct: new Map(),
     previous: new Map(),
     superseded: false,
@@ -100,12 +113,17 @@ export function createCodexDraftBase(
       if (!field) return loaded;
       return Math.max(
         loaded,
-        base.uncertain.get(field) ?? base.checked[field] ?? loaded,
+        base.uncertain.get(field)?.receipt ?? base.checked[field] ?? loaded,
+        priorForReturn(data)?.version ?? loaded,
       );
     },
     matches(field, value) {
       if (base.uncertain.has(field) || base.previous.has(field)) return false;
-      if (field === "summary" && base.summaryVersion === null) return false;
+      if (
+        field === "summary" &&
+        (base.summaryVersion === null || base.priorSummary)
+      )
+        return false;
       return (
         (field === "summary"
           ? summaryDisplay(base.saved.summary)
@@ -118,7 +136,10 @@ export function createCodexDraftBase(
     reloading: 0,
     load(latest, fields = FIELDS) {
       for (const field of fields) {
-        if (field === "summary") base.summaryVersion = latest.version;
+        if (field === "summary") {
+          base.summaryVersion = latest.version;
+          base.priorSummary = undefined;
+        }
         base.saved[field] =
           field === "summary"
             ? (latest.summary ?? null)
@@ -159,6 +180,10 @@ export function createCodexDraftBase(
         FIELDS.some((field) => needsCheck(patch, field))
       )
         base.verify(patch, await read(), version, summaryIsCurrent());
+      for (const field of base.parked) {
+        if (data[field] !== undefined)
+          throw new AlreadyNotifiedSaveError("Detached draft awaiting restore");
+      }
       return patch;
     },
     verify(patch, latest, version, current) {
@@ -166,38 +191,49 @@ export function createCodexDraftBase(
       const fields = FIELDS.filter((field) => needsCheck(patch, field));
       const sameOwner =
         latest?.id === entry.id && latest.projectId === entry.projectId;
-      if (sameOwner) {
-        for (const field of fields) {
-          // 再読だけが失敗した場合、後から同じ receipt の行を読めれば土台を復旧できる。
-          if (latest.version === base.uncertain.get(field)) {
-            base.checked[field] = latest.version;
-            base.load(latest, [field]);
-          }
-        }
-        if (
-          patch.summary !== undefined &&
-          latest.version >= Math.max(version, base.summaryVersion ?? version) &&
-          summaryDisplay(latest.summary) === patch.summary
-        ) {
-          delete patch.summary;
-          base.load(latest, ["summary"]);
-          base.checked.summary = latest.version;
+      if (sameOwner && latest.version >= version) {
+        for (const field of FIELDS) {
+          if (patch[field] === undefined) continue;
+          if (field !== "summary" && !fields.includes(field)) continue;
+          const stored =
+            field === "summary"
+              ? summaryDisplay(latest.summary)
+              : textOf(latest, field);
+          const sent = base.uncertain.get(field);
+          const recovered =
+            sent?.receipt === latest.version && sent.value === stored;
+          const same =
+            (field !== "summary" ||
+              latest.version >= (base.summaryVersion ?? 0)) &&
+            stored === textOf(patch, field);
+          if (!recovered && !same) continue;
+          if (same && recovered) base.parked.delete(field);
+          if (base.parked.has(field)) continue;
+          if (same) delete patch[field];
+          base.checked[field] = latest.version;
+          base.load(latest, [field]);
+          verified(latest, field, recovered ? sent.from : undefined);
         }
       }
+      const prior = priorForReturn(patch);
+      const expectedSummary =
+        prior?.version === version ? prior.raw : base.saved.summary;
       const moved =
         !sameOwner ||
         (patch.summary !== undefined &&
           (latest.version < version ||
             (latest.version === version &&
-              latest.summary !== base.saved.summary))) ||
+              latest.summary !== expectedSummary))) ||
         fields.some((field) => {
+          if (patch[field] === undefined) return false;
+          if (base.uncertain.get(field)?.receipt === latest.version)
+            return true;
           if (field === "summary")
             return (
-              patch.summary !== undefined &&
-              (latest.version !== version ||
-                base.summaryVersion === null ||
-                latest.version < base.summaryVersion ||
-                latest.summary !== base.saved.summary)
+              latest.version !== version ||
+              base.summaryVersion === null ||
+              latest.version < base.summaryVersion ||
+              latest.summary !== expectedSummary
             );
           const stored = textOf(latest, field);
           return (
@@ -244,8 +280,8 @@ export function useCodexFieldDraft(options: {
     base.saved[field] = earlier.saved[field];
     if (field === "summary") base.summaryVersion = earlier.summaryVersion;
     base.checked[field] = earlier.checked[field];
-    if (earlier.uncertain.has(field))
-      base.uncertain.set(field, earlier.uncertain.get(field));
+    const sent = earlier.uncertain.get(field);
+    if (sent) base.uncertain.set(field, sent);
   };
   const handle = {
     status: () =>
@@ -261,20 +297,29 @@ export function useCodexFieldDraft(options: {
       const earlier = source.read().base;
       if (earlier === base || !options.ownsDraft()) return;
       base.previous.set(field, earlier);
-      const inherit = settled.then(() => {
+      const inherit = settled.then(async () => {
+        if (base.edited.has(field) && source.status() === "unsaved") {
+          earlier.parked.add(field);
+          if (field === "summary") earlier.superseded = false;
+          const sent = earlier.uncertain.get(field);
+          // receipt がある同じ入力だけ再照合。確認できなければ退避元に残る。
+          if (sent?.receipt !== undefined && sent.value === source.read().value)
+            await source.flush().catch(() => {});
+        }
         base.previous.delete(field);
         if (!options.ownsDraft()) return;
-        // 先に入力されていたら、退避元から値は戻さず、比較の土台だけを渡す。
-        if (base.edited.has(field) && source.status() === "unsaved")
-          source.cancel();
+        // 実際に値を移す restore と違い、表示していない欄の土台は移さない。
+        if (field === "summary" && !base.edited.has(field)) return;
+        base.restored.add(field);
         const version = earlier.checked[field];
         if (
-          earlier.uncertain.has(field) ||
-          (version !== undefined &&
-            version >= (base.checked[field] ?? 0) &&
-            (field !== "summary" || version >= (base.summaryVersion ?? 0)))
+          field === "summary" &&
+          version !== undefined &&
+          version === earlier.summaryVersion &&
+          version > (base.summaryVersion ?? 0) &&
+          earlier.saved.summary !== base.saved.summary
         )
-          inheritBase(earlier);
+          base.priorSummary = { version, raw: earlier.saved.summary };
       });
       options.writeTail.current = Promise.all([
         options.writeTail.current,

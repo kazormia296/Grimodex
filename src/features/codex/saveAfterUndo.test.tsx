@@ -1007,6 +1007,25 @@ it.each(["summary", "content", "notes"] as const)(
   },
 );
 
+it.each(["content", "notes"] as const)(
+  "再読失敗後の保持でも確定済みの %s を再送しない",
+  async (field) => {
+    await open(field);
+    failReread();
+    await edit(field, "B");
+    await act(async () => {
+      await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+    });
+    conflict();
+    await click(screen.getByTestId("external-edit-keep"));
+    await flush();
+    expect(stored(field)).toBe("B");
+    expect(log).toHaveLength(1);
+    expect(row().version).toBe(1);
+    expect(dirty()).toBe(false);
+  },
+);
+
 it.each([false, true])(
   "確定後の再読だけ失敗しても A への編集を残す (応答前の入力=%s)",
   async (during) => {
@@ -1035,6 +1054,27 @@ it.each([false, true])(
     expect(summaryInput()).toHaveValue("A");
   },
 );
+
+it("本文だけを保持しても未編集の概要の土台を外の版に差し替えない", async () => {
+  await open("content");
+  await edit("content", "D");
+  const raw = marked("X");
+  advanceOutside("summary", raw);
+  conflict();
+  await click(screen.getByTestId("external-edit-keep"));
+  await flush();
+  expect(stored("content")).toBe("D");
+  expect(summaryInput()).toHaveValue("");
+  await edit("summary", "C");
+  await act(async () => {
+    await expect(flushAllAutoSaves()).rejects.toThrow();
+  });
+  expect(row()).toMatchObject({ summary: raw, version: 2 });
+  expect(summaryInput()).toHaveValue("C");
+  await click(screen.getByTestId("external-edit-keep"));
+  await flush();
+  expect(row()).toMatchObject({ summary: "C", version: 3 });
+});
 
 it("確定していないと分かる OCC 拒否の後は、表示を元に戻した概要を保持で上書きしない", async () => {
   db.prepare("UPDATE codex_entries SET summary='A'").run();
@@ -1121,18 +1161,32 @@ it.each(["先に戻す", "応答後に戻す", "再読失敗", "再離脱"])(
 
 it.each(
   (["summary", "content", "notes"] as const).flatMap((field) =>
-    ["入力済み", "保存開始済み", "再読失敗"].map((order) => ({ field, order })),
+    [
+      "未編集",
+      "入力済み",
+      "保存開始済み",
+      "未送出・未編集",
+      "未送出・入力済み",
+      "未送出・保存開始済み",
+      "再読失敗・未編集",
+      "再読失敗・入力済み",
+      "再読失敗・保存開始済み",
+    ].map((order) => ({ field, order })),
   ),
 )(
   "退避元の応答前に再表示した $field は未表示の追記を上書きしない（$order）",
   async ({ field, order }) => {
     await open(field);
     const gate = deferred<void>();
-    holdReply = gate.promise;
-    if (order === "再読失敗") failReread();
+    const rereadFailed = order.startsWith("再読失敗");
+    const untouched = order.endsWith("未編集");
+    if (rereadFailed) failReread();
     await edit(field, "AB");
+    const read = order.startsWith("未送出") ? pauseRead(1) : null;
+    if (!read) holdReply = gate.promise;
     await act(async () => useCodexStore.getState().setSelectedEntry(null));
-    await waitFor(() => expect(stored(field)).toBe("AB"));
+    if (read) await read.wait();
+    else await waitFor(() => expect(stored(field)).toBe("AB"));
     await openDetail(1);
     if (field === "notes")
       await click(screen.getByTestId("detail-tab-research"));
@@ -1143,13 +1197,38 @@ it.each(
     await waitFor(() =>
       expect(value()).toBe(field === "summary" ? "" : body(entry[field])),
     );
-    await edit(field, "AC");
+    if (!untouched) await edit(field, "AC");
     const trySave = () => flushAllAutoSaves().catch((error: unknown) => error);
-    const saving = order === "保存開始済み" ? trySave() : null;
+    const saving = order.endsWith("保存開始済み") ? trySave() : null;
     await act(async () => {
       await Promise.resolve();
+      read?.resume();
       gate.resolve();
     });
+    if (read && field === "summary" && !untouched) {
+      await act(async () =>
+        expect(await (saving ?? trySave())).toBeUndefined(),
+      );
+      expectSaved(0, 0, { summary: "AC" });
+      expect(row()).toMatchObject({ version: 1, summary: "AC" });
+      return;
+    }
+    if (untouched) {
+      if (rereadFailed || field === "summary") {
+        await waitFor(() => expect(value()).toBe("AB"));
+        await flush();
+        expect(log).toHaveLength(1);
+        expect(row().version).toBe(1);
+        expect(dirty()).toBe(false);
+        await edit(field, "AC");
+        await flush();
+        expect(stored(field)).toBe("AC");
+        expect(row().version).toBe(2);
+        return;
+      }
+      expect(value()).toBe(body(entry[field]));
+      await edit(field, "AC");
+    }
     await act(async () => {
       expect.soft(await (saving ?? trySave())).toBeInstanceOf(AggregateError);
     });
@@ -1224,6 +1303,9 @@ it.each([1, 2])(
     });
     expect(log).toEqual([]);
     expect(row()).toMatchObject({ version: 2, summary: raw });
+    const { entries, selectedEntry } = useCodexStore.getState();
+    expect(entries[0]).toMatchObject({ version: 2, summary: raw });
+    expect(selectedEntry).toMatchObject({ version: 2, summary: raw });
     expect(dirty()).toBe(false);
     await edit("summary", "C");
     await act(async () => {

@@ -299,9 +299,13 @@ describe("項目の詳細欄の保存待ち", () => {
     },
   );
 
-  it.each(["summary", "content", "notes"] as const)(
-    "再表示して編集した後に退避元の %s が失敗しても、次に旧下書きを回収できる",
-    async (field) => {
+  it.each(
+    (["summary", "content", "notes"] as const).flatMap((field) =>
+      ["未編集", "入力済み", "保存開始済み"].map((order) => ({ field, order })),
+    ),
+  )(
+    "再表示後に退避元の $field が失敗しても旧下書きを回収できる（$order）",
+    async ({ field, order }) => {
       const show = () =>
         render(
           <CodexDetailContent
@@ -328,9 +332,20 @@ describe("項目の詳細欄の保存待ち", () => {
       await act(async () => first.unmount());
       expect(writeText).toHaveBeenCalledTimes(1);
       const second = show();
-      type("C");
+      if (order !== "未編集") type("C");
+      if (order === "保存開始済み") {
+        await advance(2000);
+        expect(writeText).toHaveBeenCalledTimes(1);
+      }
       await act(async () => fail());
       await advance(2000);
+      if (order === "未編集") {
+        expect(value()).toBe("B");
+        expect(persisted[field]).toContain("B");
+        expect(persisted.version).toBe(2);
+        expect(isDirty()).toBe(false);
+        return;
+      }
       expect(value()).toBe("C");
       expect(persisted[field]).toContain("C");
       expect(persisted.version).toBe(2);
