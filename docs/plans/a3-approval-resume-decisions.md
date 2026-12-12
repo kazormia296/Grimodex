@@ -566,8 +566,9 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 
 **追補：② PR 2（実装、12-12）**
 
-- `get_chronicle_state` を `codex` にし、PR 1 の wrapper と照合を使う。最終出力の人物 ID と、最新所在地の名前が出た項目の ID だけを記録する。`deriveLastKnownLocationRef` の 1 回の選定から名前と ID を得て、`deriveChronicleSnapshotWithRefs` は ID を出力とは別に返す。名前が引けないときは以前の所在地に戻らない。
-- 記録要求と project 照合がそろえば、場面なし・出来事 0 件は `exposure: []`。ただしモデル指定の `sceneId` がツリーに存在しないときは、出来事 0 件でも従来の結果に露出欄を付けず、再開を止める。ツリーに残るアーカイブ済みの場面は不一致に含めない。
+- `get_chronicle_state` を `codex` にし、PR 1 と同じ記録器と project 照合を使う。最終出力の人物 ID と、最新所在地の名前が出た項目の ID だけを記録する。`deriveLastKnownLocationRef` の 1 回の選定から名前と ID を得て、`deriveChronicleSnapshotWithRefs` は ID を出力とは別に返す。名前が引けないときは以前の所在地に戻らない。
+- 記録要求時は、記録器の動的 import より前に project・指定場面または active 場面・ツリーの nodes を固定する。待機後のツリーは照合にだけ使い、一度検出した不一致は復元後も取り消さない。
+- 記録要求と照合がそろえば、場面なし・出来事 0 件は `exposure: []`。ただし指定された `sceneId` が通常のツリーの場面に一致しなければ、出来事 0 件でも露出欄を付けない。アーカイブ済みの場面は通常のツリー取得に含まれず、その ID を指定した回は続けられない。別の存在確認は行わない。
 - 露出欄のない旧結果では続けられない。Mastra は引き続き記録しない。AI 向けの内容、出来事の投影、保存・送信の範囲は変えない。
 
 ### DR-A3R-30 legacy Codex 書き込みの受領：作成・更新

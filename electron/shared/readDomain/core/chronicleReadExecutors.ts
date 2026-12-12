@@ -40,23 +40,29 @@ export type ChronicleReadToolName = (typeof CHRONICLE_READ_TOOL_NAMES)[number];
 export function createChronicleReadExecutors(
   ctx: CoreChronicleReadContext,
 ): Readonly<Record<ChronicleReadToolName, CoreReadExecutor>> {
+  const recorder = {
+    load: () => import("./codexToolExposure.js"),
+    checkedTree(projectId: string) {
+      const tree = ctx.getTreeState();
+      if (projectId !== tree.projectId) throw new CoreProjectRequiredError();
+      return tree;
+    },
+  };
   const withExposure =
     (run: typeof listEvents): CoreReadExecutor =>
     async (params, _includeSourceBasis, includeExposure) => {
       if (!includeExposure) return run(ctx, params);
       const projectId = requireCoreProjectId(ctx);
-      const { createCodexToolExposure } =
-        await import("./codexToolExposure.js");
-      if (projectId !== ctx.getTreeState().projectId) {
-        throw new CoreProjectRequiredError();
-      }
+      const { createCodexToolExposure } = await recorder.load();
+      recorder.checkedTree(projectId);
       return run(ctx, params, createCodexToolExposure());
     };
   return Object.freeze({
     list_events: withExposure(listEvents),
     get_event_detail: withExposure(getEventDetail),
     get_character_timeline: withExposure(getCharacterTimeline),
-    get_chronicle_state: withExposure(getChronicleState),
+    get_chronicle_state: (params, _includeSourceBasis, includeExposure) =>
+      getChronicleState(ctx, params, includeExposure ? recorder : undefined),
   });
 }
 

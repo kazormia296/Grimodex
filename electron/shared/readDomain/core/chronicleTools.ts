@@ -1,6 +1,7 @@
 import type {
   ChronicleCodexNameRow,
   CoreChronicleReadContext,
+  CoreTreeState,
 } from "../../mastraRead/ports.js";
 import {
   collectChronicleCandidateCodexIds,
@@ -469,20 +470,37 @@ export async function getCharacterTimeline(
 export async function getChronicleState(
   ctx: CoreChronicleReadContext,
   params: Record<string, unknown>,
-  exposure?: Exposure,
+  recorder?: {
+    load(): Promise<typeof import("./codexToolExposure.js")>;
+    checkedTree(projectId: string): CoreTreeState;
+  },
 ): Promise<CoreToolResult> {
-  const projectId = requireCoreProjectId(ctx);
+  // 記録時は import の前に同じツリーから固定し、以後の live 値は照合にだけ使う。
+  const initial = recorder ? ctx.getTreeState() : undefined;
+  const projectId = requireCoreProjectId(
+    initial ? { getTreeState: () => initial } : ctx,
+  );
   const requested = String(params["sceneId"] ?? "").trim();
-  const initialTree = exposure || !requested ? ctx.getTreeState() : undefined;
-  const sceneId = requested || initialTree?.activeSceneId;
+  const pinnedNodes = initial?.nodes;
+  const activeSceneId = initial?.activeSceneId;
+  const sceneId =
+    requested || (initial ? activeSceneId : ctx.getTreeState().activeSceneId);
   const matchesRead = (tree = ctx.getTreeState()) =>
     tree.projectId === projectId &&
+    tree.activeSceneId === activeSceneId &&
     (!requested ||
       tree.nodes.some(
-        (node) => node.id === requested && node.nodeType === "scene",
+        (node) =>
+          node.id === requested &&
+          node.nodeType === "scene" &&
+          node.archivedAt == null,
       ));
-  // 読みの途中で一度でも不一致なら、返却時に元に戻っていても記録しない。
-  if (exposure && !matchesRead(initialTree)) exposure = undefined;
+  let exposure: Exposure | undefined;
+  if (recorder && matchesRead(initial)) {
+    const { createCodexToolExposure } = await recorder.load();
+    if (matchesRead(recorder.checkedTree(projectId)))
+      exposure = createCodexToolExposure();
+  }
   if (!sceneId)
     return {
       name: "get_chronicle_state",
@@ -511,9 +529,8 @@ export async function getChronicleState(
       ctx.chronicle.listRelations(projectId),
       readNames(ctx, projectId, exposure),
     ]);
-  const anchorTree = ctx.getTreeState();
-  if (exposure && !matchesRead(anchorTree)) exposure = undefined;
-  const { nodes } = anchorTree;
+  if (exposure && !matchesRead()) exposure = undefined;
+  const nodes = pinnedNodes ?? ctx.getTreeState().nodes;
   const readingOrder = new Map(ctx.chronicle.getReadingOrder(nodes));
   const ids = collectChronicleCandidateCodexIds({
     events,
