@@ -138,9 +138,9 @@
 | 単位 | 収録する欄 | 順序・条件 |
 | --- | --- | --- |
 | plan | `status`（`active`／`closed`）、`tasks` 配列 | `created_at`, `plan_id` 昇順。task が 0 件の plan は除く |
-| task | `title`, `criterion`, `status`, `statusReason` | plan 内の `position` 昇順。`criterion` と `statusReason` が NULL なら鍵を残して `null` |
+| task | `title`, `criterion`, `status`, `statusReason` | plan 内の `position`, `task_id` 昇順（問204、Native の読みと同順）。`criterion` と `statusReason` が NULL なら鍵を残して `null` |
 
-作者自身の写しなので題・条件・理由は加工しない。内部 ID、版、時刻、`position`、`expects_write`、`done_by` は収録しない。links の参照・種類・効果・結果・集計値も収録せず、links の表を読まない。
+作者自身の写しなので題・条件・理由は加工しない。問204に従い TEXT は Native の読みを使うため、不正な符号列は置換文字になる。置換後の ID では手順の帰属を一意に決められない場合、別の会話へ収録せず書き出しを失敗とする。内部 ID、版、時刻、`position`、`expects_write`、`done_by` は収録しない。links の参照・種類・効果・結果・集計値も収録せず、links の表を読まない。
 
 - 出す plan が無い会話では `sessionTasks` の鍵自体を足さない。手順の無い作品では ZIP 内の全ファイルがバイト不変。手順を足しても、その会話以外のファイルは変わらない。
 - 手順の SELECT が D2a 拒否になった場合だけ、全会話の手順を一括で保留する。ZIP には案内を書かない。保存に成功した場合だけ、完了の toast に続けて次の案内を 1 回出す。

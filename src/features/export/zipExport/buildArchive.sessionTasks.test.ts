@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { DatabaseSync } from "node:sqlite";
 import { sql } from "drizzle-orm";
 import { strFromU8, unzipSync } from "fflate";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -187,6 +188,27 @@ it("exports only ordered nonempty plans, without changing other files or stored 
   expect(await snapshot()).toStrictEqual(before);
 });
 
+it("orders tied positions by task_id like the Native plan reader", async () => {
+  await seedPlans();
+  await run(contract.indexes.idx_session_work_tasks_plan_position.createSql);
+  await run(`INSERT INTO session_work_tasks (task_id, plan_id, project_id, position, title, status)
+    VALUES ('z', 'hide-plan-z', 'p', 3, 'Last', 'ready'), ('a', 'hide-plan-z', 'p', 3, 'First tied', 'ready')`);
+  const native = await db.all<[string]>(sql`
+    SELECT title FROM session_work_tasks WHERE project_id='p' AND plan_id='hide-plan-z'
+    ORDER BY position, task_id`);
+  expect(native.flat()).toEqual([
+    " show-title ",
+    "Middle",
+    "[blob 2 bytes]",
+    "First tied",
+    "Last",
+  ]);
+  const chat = JSON.parse((await files())["chats/Scene/a.json"]);
+  expect(
+    chat.sessionTasks.plans[2].tasks.map((t: { title: string }) => t.title),
+  ).toEqual(native.flat());
+});
+
 function failRead(table: string, error: Error) {
   vi.mocked(invoke).mockImplementation(async (cmd, args) => {
     if (cmd === "db_execute" && String(args?.sql).includes(table)) throw error;
@@ -280,12 +302,7 @@ it("rejects a malformed task instead of serializing it", async () => {
 });
 
 it.each([
-  ["tasks", "title", "CAST(X'80' AS TEXT)"],
-  ["tasks", "criterion", "CAST(X'C328' AS TEXT)"],
-  ["tasks", "status_reason", "CAST(X'F09F' AS TEXT)"],
-  ["plans", "plan_id", "CAST(X'FF' AS TEXT)"],
-  ["plans", "chat_session_id", "CAST(X'FF' AS TEXT)"],
-  ["plans", "created_at", "CAST(X'FF' AS TEXT)"],
+  ["tasks", "task_id", "X'6162'"],
   ["plans", "created_at", "X'6162'"],
   ["tasks", "position", "'not a number'"],
   ["tasks", "position", "1.5"],
@@ -296,11 +313,6 @@ it.each([
     await seedPlans();
     // The lower bound is normally enforced on write, but a corrupt row must not export either.
     if (value === "-1") await run("PRAGMA ignore_check_constraints = ON");
-    if (column === "chat_session_id") {
-      await run(
-        `INSERT INTO chat_sessions (id, project_id) VALUES (${value}, 'p')`,
-      );
-    }
     const where =
       table === "plans"
         ? "plan_id = 'hide-plan-empty'"
@@ -314,14 +326,101 @@ it.each([
   },
 );
 
+it("exports the Native replacement text, including unambiguous owner IDs", async () => {
+  await addNativeTables();
+  await run(
+    "INSERT INTO chat_sessions (id, project_id) VALUES (CAST(X'FF' AS TEXT), 'p')",
+  );
+  await run(`INSERT INTO session_work_plans (plan_id, chat_session_id, project_id, status, created_at)
+    VALUES (CAST(X'80' AS TEXT), CAST(X'FF' AS TEXT), 'p', 'active', CAST(X'80' AS TEXT))`);
+  await run(`INSERT INTO session_work_tasks (task_id, plan_id, project_id, position, title, criterion, status, status_reason)
+    VALUES ('t', CAST(X'80' AS TEXT), 'p', 0, CAST(X'80' AS TEXT), CAST(X'C328' AS TEXT), 'ready', CAST(X'F09F' AS TEXT))`);
+  const chat = JSON.parse((await files())["chats/_orphan/�.json"]);
+  expect(chat.sessionTasks.plans).toStrictEqual([
+    {
+      status: "active",
+      tasks: [
+        { title: "�", criterion: "�(", status: "ready", statusReason: "�" },
+      ],
+    },
+  ]);
+});
+
+it("does not attach one plan to two sessions with the same decoded ID", async () => {
+  await addNativeTables();
+  await run(`INSERT INTO chat_sessions (id, project_id, node_id)
+    VALUES (CAST(X'80' AS TEXT), 'p', 's'), ('�', 'p', NULL)`);
+  await run(`INSERT INTO session_work_plans (plan_id, project_id, chat_session_id, status)
+    VALUES ('plan', 'p', '�', 'active')`);
+  await run(`INSERT INTO session_work_tasks (task_id, plan_id, project_id, position, title, status)
+    VALUES ('t', 'plan', 'p', 0, 'Only for orphan', 'ready')`);
+  const onNotice = vi.fn();
+  await expect(buildArchive({ ...input, onNotice })).rejects.toThrow(
+    "Invalid session_work_plans row",
+  );
+  expect(onNotice).not.toHaveBeenCalled();
+});
+
+it("does not move tasks between plans with the same decoded ID", async () => {
+  await addNativeTables();
+  await run(`INSERT INTO session_work_plans (plan_id, project_id, chat_session_id, status)
+    VALUES (CAST(X'80' AS TEXT), 'p', 'a', 'active'), ('�', 'p', 'b', 'active')`);
+  await run(`INSERT INTO session_work_tasks (task_id, plan_id, project_id, position, title, status)
+    VALUES ('t', CAST(X'80' AS TEXT), 'p', 0, 'Only for scene', 'ready')`);
+  const onNotice = vi.fn();
+  await expect(buildArchive({ ...input, onNotice })).rejects.toThrow(
+    "Invalid session_work_plans row",
+  );
+  expect(onNotice).not.toHaveBeenCalled();
+});
+
+it.each(["UTF-8", "UTF-16le", "UTF-16be"])(
+  "preserves TEXT from a %s work database",
+  async (encoding) => {
+    // sql.js strips a leading BOM on TEXT reads. Use SQLite's length-aware TEXT binding here.
+    const sqlite = new DatabaseSync(":memory:");
+    try {
+      sqlite.exec(`PRAGMA encoding='${encoding}';
+      CREATE TABLE chat_sessions (id TEXT, project_id TEXT, UNIQUE(id, project_id));
+      INSERT INTO chat_sessions VALUES ('a', 'p')`);
+      sqlite.exec(contract.tables.session_work_plans.createSql);
+      sqlite.exec(contract.indexes.idx_session_work_plans_scope.createSql);
+      sqlite.exec(contract.tables.session_work_tasks.createSql);
+      sqlite.exec(`INSERT INTO session_work_plans (plan_id, project_id, chat_session_id, status)
+      VALUES ('計画', 'p', 'a', 'active')`);
+      const title = '\uFEFF題「😀」\n"',
+        criterion = '条\n"件"',
+        statusReason = "理\u0000由";
+      sqlite
+        .prepare(
+          `INSERT INTO session_work_tasks (task_id, plan_id, project_id, position, title, criterion, status, status_reason)
+      VALUES ('t', '計画', 'p', 0, ?, ?, 'ready', ?)`,
+        )
+        .run(title, criterion, statusReason);
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === "db_execute" && String(args?.sql).includes("session_work"))
+          return {
+            rows: sqlite
+              .prepare(String(args?.sql))
+              .all(...(args?.params as string[])),
+          };
+        return browser.invoke(cmd, args);
+      });
+      const chat = JSON.parse((await files())["chats/Scene/a.json"]);
+      expect(chat.sessionTasks.plans).toStrictEqual([
+        {
+          status: "active",
+          tasks: [{ title, criterion, status: "ready", statusReason }],
+        },
+      ]);
+    } finally {
+      sqlite.close();
+    }
+  },
+);
+
 it.each([
   ["literal replacement character", "\uFFFD", "a\uFFFDb", "\uFFFD!"],
-  [
-    "UTF-8, BOM, line break and quotes",
-    '\uFEFF題「😀」\n"',
-    '条\n"件"',
-    "理\u0000由",
-  ],
   ["empty optional text", "題", "", ""],
 ])("preserves the bytes of %s", async (_, title, criterion, statusReason) => {
   await seedPlans();

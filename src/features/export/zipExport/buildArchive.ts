@@ -237,8 +237,17 @@ export async function buildArchive(
     if (tasks.kind === "denied")
       input.onNotice?.({ kind: "session_tasks_omitted" });
 
+    const sessionsWithPlans = new Set<string>();
     for (let i = 0; i < sessionRows.length; i++) {
       const sessionRow = sessionRows[i];
+      const plans =
+        tasks.kind === "ok" ? tasks.bySession.get(sessionRow.id) : undefined;
+      if (plans) {
+        // Distinct stored IDs can be the same string after the Native TEXT read.
+        if (sessionsWithPlans.has(sessionRow.id))
+          throw new Error("Invalid session_work_plans row");
+        sessionsWithPlans.add(sessionRow.id);
+      }
       const session = {
         id: sessionRow.id,
         projectId: sessionRow.projectId,
@@ -266,7 +275,7 @@ export async function buildArchive(
         summaries,
         pinnedCodex,
         pinnedSnippets,
-        tasks.kind === "ok" ? tasks.bySession.get(session.id) : undefined,
+        plans,
       );
 
       const dir =
