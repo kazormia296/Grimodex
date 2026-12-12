@@ -98,10 +98,6 @@ import {
   useUnplacedBeatsStore,
   type UnplacedBeat,
 } from "@/features/editor/beat/unplacedBeatsStore";
-import type {
-  RetryCodexUse,
-  RetrySelection,
-} from "@/features/chat/context/sources/codexContextIndex";
 import { buildPendingBeatsSection } from "@/features/editor/beat/pendingBeatsContext";
 import { useMapStore } from "@/features/map/mapStore";
 import {
@@ -479,7 +475,6 @@ async function prepareCapturedScene(
     trackRecallPromote: input.trackRecallPromote,
     sourceSnapshot: { scene, project },
   });
-  const retrySelection: RetrySelection = {};
   const result = await prepareTurn(
     request,
     {
@@ -490,16 +485,13 @@ async function prepareCapturedScene(
         collectRequiredSceneContext: (sourceRequest) =>
           collectSceneContext(
             sourceRequest,
-            {
-              ...captured.sourceDeps,
-              retrySelection,
-              ...(input.omitUnboundedConversationContext
-                ? {
-                    listSummaries: async () => [],
-                    fetchChatRecall: async () => [],
-                  }
-                : {}),
-            },
+            input.omitUnboundedConversationContext
+              ? {
+                  ...captured.sourceDeps,
+                  listSummaries: async () => [],
+                  fetchChatRecall: async () => [],
+                }
+              : captured.sourceDeps,
             AGENT_RUN_NOTIFY_ENABLED ? exposure?.evidence : undefined,
           ),
       }),
@@ -509,7 +501,6 @@ async function prepareCapturedScene(
       planNonScene: planNonSceneChatContext,
     },
   );
-  retrySelection.validate?.(result);
   return preparedSceneResult(result, authority);
 }
 
@@ -550,7 +541,6 @@ async function prepareCapturedNonScene(
     agentToolsAvailable: input.agentToolsAvailable,
     sourceSnapshot: captured.sourceSnapshot,
   });
-  const retrySelection: RetrySelection = {};
   const result = await prepareTurn(
     request,
     {
@@ -559,14 +549,11 @@ async function prepareCapturedNonScene(
         renderPrompt:
           (AGENT_RUN_NOTIFY_ENABLED && exposure?.renderPrompt) ||
           buildSystemPrompt,
-        source: {
-          ...createProductionNonSceneSourceDeps(
-            request,
-            captured.temporalResolution,
-            AGENT_RUN_NOTIFY_ENABLED ? exposure?.evidence : undefined,
-          ),
-          retrySelection,
-        },
+        source: createProductionNonSceneSourceDeps(
+          request,
+          captured.temporalResolution,
+          AGENT_RUN_NOTIFY_ENABLED ? exposure?.evidence : undefined,
+        ),
       }),
     },
     {
@@ -574,7 +561,6 @@ async function prepareCapturedNonScene(
       planNonScene: planNonSceneChatContext,
     },
   );
-  retrySelection.validate?.(result);
   return preparedNonSceneResult(result, authority);
 }
 
@@ -725,7 +711,6 @@ function appendProjectGroupedParts(
 }
 
 async function buildAggregatedScene(input: {
-  onBeatPov?: (id: string) => void;
   anchorId: string;
   anchorTitle: string;
   descendants: TreeNodeData[];
@@ -737,8 +722,8 @@ async function buildAggregatedScene(input: {
   allNodes?: TreeNodeData[];
   injectBeats: boolean;
   agentMode: boolean;
+  exposure?: InjectionExposureEvidence;
 }): Promise<{
-  aggregateBeatHasPov?: boolean;
   aggregatedScene: { id: string; title: string; content: string };
   aggregatedDetected: CodexContextEntry[];
 } | null> {
@@ -857,7 +842,6 @@ async function buildAggregatedScene(input: {
   }
 
   if (canTier2) {
-    let aggregateBeatHasPov = false;
     const beatSectionBySceneId = new Map<string, string>();
     if (injectBeats && descendants.length > 0) {
       const loaded = await loadScenesFull(
@@ -867,8 +851,9 @@ async function buildAggregatedScene(input: {
       );
       const resolveCharacterName = (id: string): string | null => {
         const name = allEntries.find((entry) => entry.id === id)?.name ?? null;
-        if (name) input.onBeatPov?.(id);
-        if (AGENT_RUN_NOTIFY_ENABLED && name) aggregateBeatHasPov = true;
+        if (AGENT_RUN_NOTIFY_ENABLED && name && input.exposure) {
+          input.exposure.aggregateBeatHasPov = true;
+        }
         return name;
       };
       for (const scene of descendants) {
@@ -914,7 +899,6 @@ async function buildAggregatedScene(input: {
     if (parts.length === 0) return null;
     const joined = `${tier2Preface}\n\n${parts.join("\n\n")}`;
     return {
-      aggregateBeatHasPov,
       aggregatedScene: { id: anchorId, title: anchorTitle, content: joined },
       aggregatedDetected: await detectFromJoined(joined),
     };
@@ -940,7 +924,6 @@ async function loadMapBoardMarkdown(
     treeNodes: readonly TreeNodeData[];
   },
   exposure?: InjectionExposureEvidence,
-  retryUse?: RetryCodexUse,
 ): Promise<string | undefined> {
   if (!selection.enabled) return undefined;
   const boardId = selection.boardId ?? selection.activeBoardId;
@@ -1022,15 +1005,10 @@ async function loadMapBoardMarkdown(
       frames,
       positions,
       resolveLabel,
-      ...((AGENT_RUN_NOTIFY_ENABLED && exposure) || retryUse
+      ...(AGENT_RUN_NOTIFY_ENABLED && exposure
         ? {
-            onCodexEdge: (from, to) => {
-              if (AGENT_RUN_NOTIFY_ENABLED && exposure)
-                exposure.mapHasCodex = true;
-              if (from.nodeRefType === "codex" && from.codexEntryId)
-                retryUse?.used(from.codexEntryId, "map");
-              if (to.nodeRefType === "codex" && to.codexEntryId)
-                retryUse?.used(to.codexEntryId, "map");
+            onCodexEdge: () => {
+              exposure.mapHasCodex = true;
             },
           }
         : {}),
@@ -1050,7 +1028,6 @@ export async function buildChronicleSnapshotTextForScene(
   mentionedCodexIds: string[],
   enabled: boolean,
   exposure?: InjectionExposureEvidence,
-  retryUse?: RetryCodexUse,
 ): Promise<string | undefined> {
   if (!enabled) return undefined;
   const events = await listEvents(projectId);
@@ -1116,16 +1093,7 @@ export async function buildChronicleSnapshotTextForScene(
       visible.events.some((event) => event.primaryCodexId),
     );
   }
-  const text = assembleChronicleSnapshotText(visible);
-  if (text && retryUse) {
-    const closed = dropHiddenCodexFromChronicleInput(
-      visible,
-      retryUse.observed,
-    );
-    if (assembleChronicleSnapshotText(closed) !== text)
-      retryUse.conflict("CHRONICLE");
-  }
-  return text;
+  return assembleChronicleSnapshotText(visible);
 }
 
 function snapshotPlotThreadScenes(
@@ -1231,7 +1199,7 @@ function createProductionSceneSourceDeps(input: {
         ? loadMentionedScenes([...ids], currentSceneId, input.treeNodes)
         : Promise.resolve([]),
     listCodexRelations,
-    loadMapBoardMarkdown: (request, entries, exposure, retryUse) =>
+    loadMapBoardMarkdown: (request, entries, exposure) =>
       loadMapBoardMarkdown(
         entries,
         {
@@ -1242,7 +1210,6 @@ function createProductionSceneSourceDeps(input: {
           treeNodes: input.treeNodes,
         },
         exposure,
-        retryUse,
       ),
     buildChronicleSnapshot: ({
       request,
@@ -1251,7 +1218,6 @@ function createProductionSceneSourceDeps(input: {
       sceneCodexIds,
       mentionedCodexIds,
       exposure,
-      retryUse,
     }) =>
       buildChronicleSnapshotTextForScene(
         request.projectId,
@@ -1263,7 +1229,6 @@ function createProductionSceneSourceDeps(input: {
         mentionedCodexIds,
         request.settings.chronicleEnabled,
         exposure,
-        retryUse,
       ),
     buildPlotThreadScenes: (projectId, sceneId) =>
       projectId === input.projectId && sceneId === input.sceneId
@@ -1341,11 +1306,14 @@ function createProductionNonSceneSourceDeps(
       );
     },
     getSnippet,
-    buildAggregatedScene,
+    buildAggregatedScene:
+      AGENT_RUN_NOTIFY_ENABLED && exposure
+        ? (input) => buildAggregatedScene({ ...input, exposure })
+        : buildAggregatedScene,
     listPinnedCodex: chatApi.listPinnedCodexEntries,
     listPinnedSnippets: chatApi.listPinnedSnippetEntries,
     listContextDetails: listContextDetailsByEntryIds,
-    loadMapBoardMarkdown: (sourceRequest, entries, retryUse) =>
+    loadMapBoardMarkdown: (sourceRequest, entries) =>
       loadMapBoardMarkdown(
         entries,
         {
@@ -1356,7 +1324,6 @@ function createProductionNonSceneSourceDeps(
           treeNodes: sourceRequest.sourceSnapshot.treeNodes,
         },
         exposure,
-        retryUse,
       ),
   });
 }

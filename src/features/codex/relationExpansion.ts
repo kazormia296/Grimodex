@@ -27,8 +27,6 @@ export interface ExpandRelationsOptions {
   maxDepth?: number;
   /** Max total entries returned across the BFS (default 12). */
   maxEntries?: number;
-  /** 採用した経由名の出所。候補の走査時には通知しない。 */
-  onSelectedVia?: (entryId: string, viaId: string) => void;
 }
 
 function slugifyRelationType(label: string | null | undefined): string {
@@ -101,22 +99,12 @@ export function expandCodexRelationsBFS(
 
   const seeds = new Set(seedEntryIds);
   const visited = new Set<string>([...seeds, ...excludeIds]);
-  const queue: Array<{
-    id: string;
-    depth: number;
-    viaLabel: string;
-    viaId: string;
-  }> = [];
+  const queue: Array<{ id: string; depth: number; viaLabel: string }> = [];
 
   for (const seedId of seeds) {
     for (const n of adjacency.get(seedId) ?? []) {
       if (visited.has(n.entryId)) continue;
-      queue.push({
-        id: n.entryId,
-        depth: 1,
-        viaLabel: n.viaLabel,
-        viaId: seedId,
-      });
+      queue.push({ id: n.entryId, depth: 1, viaLabel: n.viaLabel });
     }
   }
 
@@ -142,7 +130,6 @@ export function expandCodexRelationsBFS(
         : extractPlainText(entry.content) || undefined,
     });
 
-    options.onSelectedVia?.(cur.id, cur.viaId);
     if (cur.depth >= maxDepth) continue;
     for (const n of adjacency.get(cur.id) ?? []) {
       if (visited.has(n.entryId)) continue;
@@ -150,7 +137,6 @@ export function expandCodexRelationsBFS(
         id: n.entryId,
         depth: cur.depth + 1,
         viaLabel: n.viaLabel,
-        viaId: cur.id,
       });
     }
   }

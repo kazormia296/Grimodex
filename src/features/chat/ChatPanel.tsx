@@ -1329,7 +1329,6 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
       />
 
       <ContextBar
-        isPanelVisible={isMessageViewportActive}
         previewAuthorityKey={contextPreviewAuthorityKey}
         scopeAnchor={currentScopeAnchor}
         contextPlan={contextPlan}

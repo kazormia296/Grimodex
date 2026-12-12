@@ -97,10 +97,6 @@ import { CHAT_APPROVED_CODEX_RANK_ENABLED } from "../approvedCodexRankAvailabili
 import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import {
   orderEntriesByIds,
-  retryCodexVisibilityConflict,
-  type CheckCodexVisibility,
-  type RetryCodexUse,
-  type RetrySelection,
   stripCodexContent,
   toCodexContextIndexEntries,
   uniqueIds,
@@ -109,8 +105,6 @@ import {
 } from "./codexContextIndex";
 
 export interface SceneContextSourceDeps {
-  retryUse?: RetryCodexUse;
-  retrySelection?: RetrySelection;
   injectionExposure?: InjectionExposureEvidence;
   listCodexEntries: (projectId: string) => Promise<CodexContextEntry[]>;
   listCodexContextMetadata: (
@@ -201,13 +195,11 @@ export interface SceneContextSourceDeps {
     request: SceneTurnContextRequest,
     entries: CodexNameLookupEntry[],
     exposure?: InjectionExposureEvidence,
-    retryUse?: RetryCodexUse,
   ) => Promise<string | undefined>;
   buildChronicleSnapshot: (input: {
     request: SceneTurnContextRequest;
     language: string;
     codexNames: Map<string, string>;
-    retryUse?: RetryCodexUse;
     sceneCodexIds: string[];
     mentionedCodexIds: string[];
     exposure?: InjectionExposureEvidence;
@@ -435,8 +427,6 @@ async function enrichWithCustomDetails<T extends CodexContext>(
       value = detailValueToPlainText(resolvedValue);
     }
     if (!value.trim()) continue;
-    if (detail.fieldType === "codex_reference")
-      deps.retryUse?.used(resolvedValue, `codex:${detail.entryId}`);
     const values = byEntry.get(detail.entryId) ?? [];
     if (AGENT_RUN_NOTIFY_ENABLED && detail.fieldType === "codex_reference") {
       deps.injectionExposure?.referenceDetails.add(detail.entryId);
@@ -460,7 +450,6 @@ function buildChildrenContextForEntry(
     { summary: string | null; content: string; contextMode: string }
   >,
   exposure?: InjectionExposureEvidence,
-  retryUse?: RetryCodexUse,
 ): string | undefined {
   const preset = entry.childrenBudget ?? "compact";
   if (preset === "none") return undefined;
@@ -487,7 +476,6 @@ function buildChildrenContextForEntry(
     const lineTokens = countTokens(line);
     if (usedTokens + lineTokens > budget) break;
     if (AGENT_RUN_NOTIFY_ENABLED) childIds?.push(descendant.id);
-    retryUse?.used(descendant.id, `codex:${entry.id}`);
     lines.push(line);
     usedTokens += lineTokens;
   }
@@ -514,22 +502,6 @@ export async function collectSceneContext(
 ): Promise<RequiredSceneContext> {
   if (AGENT_RUN_NOTIFY_ENABLED && exposure)
     deps = { ...deps, injectionExposure: exposure };
-  return retryCodexVisibilityConflict(
-    (check, retryUse) =>
-      collectSceneAttempt(
-        request,
-        retryUse ? { ...deps, retryUse } : deps,
-        check,
-      ),
-    deps.retrySelection,
-  );
-}
-
-async function collectSceneAttempt(
-  request: SceneTurnContextRequest,
-  deps: SceneContextSourceDeps,
-  check: CheckCodexVisibility,
-): Promise<RequiredSceneContext> {
   const diagnostics: ContextDiagnostic[] = [];
   const snapshot = request.sourceSnapshot;
   const scene = {
@@ -570,6 +542,8 @@ async function collectSceneAttempt(
   const indexEntries = toCodexContextIndexEntries(allMetadata);
   const { resolved: resolvedIndexById, phases: indexPhases } =
     await resolveEntriesForContext(indexEntries, temporalAnchor, request, deps);
+  if (AGENT_RUN_NOTIFY_ENABLED)
+    deps.injectionExposure?.read(indexEntries, resolvedIndexById, indexPhases);
   const effectiveIndexEntries: CodexContextIndexEntry[] = indexEntries.map(
     (entry) => {
       const resolved = resolvedIndexById.get(entry.id);
@@ -882,6 +856,8 @@ async function collectSceneAttempt(
       request,
       deps,
     );
+  if (AGENT_RUN_NOTIFY_ENABLED)
+    deps.injectionExposure?.read(loadedEntries, resolvedById, phasesByEntry);
   const effectiveEntries = loadedEntries.map((entry) => {
     const resolved = resolvedById.get(entry.id);
     return resolved
@@ -892,11 +868,6 @@ async function collectSceneAttempt(
         )
       : entry;
   });
-  check(effectiveIndexById, effectiveEntries);
-  if (AGENT_RUN_NOTIFY_ENABLED) {
-    deps.injectionExposure?.read(indexEntries, resolvedIndexById, indexPhases);
-    deps.injectionExposure?.read(loadedEntries, resolvedById, phasesByEntry);
-  }
   const contextTemporalBySourceId = indexContextTemporalBySourceId;
   const effectiveEntryById = new Map(
     effectiveEntries.map((entry) => [entry.id, entry]),
@@ -941,7 +912,6 @@ async function collectSceneAttempt(
       allPinnedIds,
       resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
-      deps.retryUse,
     );
     return childrenContext ? { ...context, childrenContext } : context;
   });
@@ -1006,7 +976,6 @@ async function collectSceneAttempt(
       automaticChildExclusions,
       resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
-      deps.retryUse,
     );
     const aliases = parseAliases(entry.aliases);
     const tags = parseTags(entry.tagsCache);
@@ -1204,7 +1173,6 @@ async function collectSceneAttempt(
           request,
           mapIdentityEligibleIndexEntries,
           AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
-          deps.retryUse,
         ),
       undefined,
     ),
@@ -1308,7 +1276,6 @@ async function collectSceneAttempt(
           const name = contextEligibleIds.has(id)
             ? (effectiveIndexById.get(id)?.name ?? null)
             : null;
-          if (name) deps.retryUse?.used(id, "L3");
           if (AGENT_RUN_NOTIFY_ENABLED && name && deps.injectionExposure) {
             deps.injectionExposure.beatHasPov = true;
           }
@@ -1513,12 +1480,7 @@ async function collectSceneAttempt(
       relations,
       relationExpansionEntries,
       excludedRelationIds,
-      {
-        maxDepth: 1,
-        onSelectedVia:
-          deps.retryUse &&
-          ((id, via) => deps.retryUse!.used(via, `codex:${id}`)),
-      },
+      { maxDepth: 1 },
     );
     relationCodexEntries = expanded.length > 0 ? expanded : undefined;
     const intra = collectIntraContextRelations(
@@ -1542,7 +1504,6 @@ async function collectSceneAttempt(
         () =>
           deps.buildChronicleSnapshot({
             request,
-            retryUse: deps.retryUse,
             ...(AGENT_RUN_NOTIFY_ENABLED
               ? { exposure: deps.injectionExposure }
               : {}),
@@ -1587,12 +1548,6 @@ async function collectSceneAttempt(
     scenePovEntry && !isCodexContextModeHiddenFromAi(scenePovEntry.contextMode)
       ? scenePovEntry.name?.trim() || undefined
       : undefined;
-  if (deps.retryUse) {
-    const { used } = deps.retryUse;
-    if (scenePovName && scenePovId !== null) used(scenePovId, "L3");
-    if (activeTabContent?.type === "codex" && activeTabCodexId)
-      used(activeTabCodexId, "L3");
-  }
   const sceneWithSemanticLinks = {
     ...scene,
     semanticLinks:

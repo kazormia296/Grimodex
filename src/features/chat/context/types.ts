@@ -7,9 +7,7 @@ import type {
 } from "../contextBuilder";
 
 /** L4 の概要行と、その項目の参照ピルが表示する同じ平文。 */
-export function codexContextSummary(
-  entry: Pick<CodexContext, "relationVia" | "summary" | "contentFallback">,
-): string {
+export function codexContextSummary(entry: CodexContext): string {
   return entry.relationVia
     ? ""
     : entry.summary.trim() || entry.contentFallback || "";

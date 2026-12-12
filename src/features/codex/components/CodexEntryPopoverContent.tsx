@@ -1,4 +1,3 @@
-import type { ReactNode } from "react";
 import { ExternalLink, EyeOff } from "lucide-react";
 import type { CodexEntry } from "@/features/codex/api";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
@@ -17,7 +16,7 @@ interface CodexEntryPopoverContentProps {
   typeLabel: string;
   onOpenInCodex?: () => void;
   phaseLabel?: string;
-  resolvedSummary?: ReactNode;
+  resolvedSummary?: string | null;
   spoilerNote?: string;
 }
 
@@ -64,7 +63,7 @@ export function CodexEntryPopoverContent({
         </span>
       )}
       {summary && (
-        <p className="mb-2 line-clamp-3 text-xs text-muted-foreground empty:hidden">
+        <p className="mb-2 line-clamp-3 text-xs text-muted-foreground">
           {summary}
         </p>
       )}

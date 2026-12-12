@@ -724,69 +724,6 @@ describe("useChatStore", () => {
     );
   });
 
-  it.each(
-    ["preview", "send", "agent"].flatMap((surface) =>
-      ["hidden", "always"].map((mode) => ({ surface, mode })),
-    ),
-  )(
-    "$surface: 再読が再競合または再公開（$mode）なら送信もプレビューへの公開もしない",
-    async ({ surface, mode }) => {
-      const api = await import("@/features/codex/api");
-      if (mode === "always") {
-        const actual =
-          await vi.importActual<typeof contextBuilder>("./contextBuilder");
-        mockBuildSystemPrompt.mockImplementationOnce(actual.buildSystemPrompt);
-      }
-      const row = {
-        id: "racing",
-        projectId: session1.projectId,
-        name: "競合項目",
-        type: "character",
-        contextMode: "always",
-      };
-      const index = vi
-        .mocked(api.listCodexContextMetadata)
-        .mockResolvedValueOnce([row] as never)
-        .mockResolvedValueOnce([row] as never);
-      const bodies = vi
-        .mocked(api.listCodexEntriesForContextByIds)
-        .mockResolvedValueOnce([{ ...row, contextMode: "hidden" }] as never)
-        .mockResolvedValueOnce([{ ...row, contextMode: mode }] as never);
-      const previous = useAiSettingsStore.getState().settings;
-      useAiSettingsStore.setState({
-        settings: {
-          ...DEFAULT_AI_SETTINGS,
-          provider: "anthropic",
-          model: "claude-test",
-        },
-      });
-      useChatStore.setState({
-        activeProjectId: session1.projectId,
-        activeSessionId: session1.id,
-        sessions: [session1],
-        activeSceneId: "",
-        chatScope: "project",
-        messages: [],
-        agentMode: surface === "agent",
-        ragEnabled: false,
-      });
-      try {
-        if (surface === "preview")
-          expect(
-            await useChatStore.getState().buildPreviewPrompt(),
-          ).toMatchObject({ status: "unavailable", prompt: "" });
-        else await useChatStore.getState().sendMessage("合成の依頼");
-        expect(index).toHaveBeenCalledTimes(2);
-        expect(bodies).toHaveBeenCalledTimes(2);
-        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
-        expect(mockSendAgentMessage).not.toHaveBeenCalled();
-      } finally {
-        useAiSettingsStore.setState({ settings: previous });
-        useChatStore.setState({ agentMode: false });
-      }
-    },
-  );
-
   it("invalidates a captured composer when a same-model endpoint changes", async () => {
     const previousSettings = useAiSettingsStore.getState().settings;
     useAiSettingsStore.setState({

@@ -4,7 +4,6 @@ import {
   useEffect,
   useCallback,
   type MouseEvent,
-  type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
 import { X, Sparkles, Spotlight, Undo2 } from "lucide-react";
@@ -22,7 +21,7 @@ interface ContextPillGroupProps {
   label: string;
   /** ピン済みエントリ（先頭に表示） */
   pinnedEntries: PinnedCodexEntryWithData[];
-  resolvedSummaryFor?: (id: string) => ReactNode;
+  resolvedSummaryFor?: (id: string) => string | undefined;
   /** autoエントリ（後ろに表示、Pinボタン）。M10: icon なし projection 行も可 */
   autoEntries: CodexPillEntry[];
   /** via表示の子エントリ（pinned の後、auto の前に表示） */
@@ -345,8 +344,7 @@ export function ContextPillGroup({
         )}
 
       {/* Codex エントリ hover ポップオーバー（ドロップダウン右側に表示） */}
-      {open &&
-        hoveredEntry &&
+      {hoveredEntry &&
         createPortal(
           <div
             className="fixed z-[60] w-64 rounded-lg border border-border bg-popover p-3 shadow-md"

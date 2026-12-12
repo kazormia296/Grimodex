@@ -27,7 +27,7 @@ export type CodexPillEntry = Pick<
 
 interface CodexPillProps {
   entry: CodexPillEntry;
-  resolvedSummary?: ReactNode;
+  resolvedSummary?: string;
   /** Explicit color override; defaults to typeColorMap[entry.type]. */
   resolvedColor?: ResolvedCodexColor;
   /** Reduce opacity to indicate auto/via state. */

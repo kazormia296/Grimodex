@@ -50,7 +50,6 @@ import type { AiProvider } from "../types";
 import { estimateInputCost, formatCost } from "../modelPricing";
 import { CircularProgress } from "@/components/ui/circular-progress";
 import { getTypeLabel } from "../utils/typeLabels";
-import { ChatPillSummary } from "./ChatPillSummary";
 import { ContextPillGroup } from "./ContextPillGroup";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import { getChildrenFromArray } from "@/features/codex/childrenBudget";
@@ -77,7 +76,6 @@ type ViaChild = {
 };
 
 interface ContextBarProps {
-  isPanelVisible?: boolean;
   /**
    * プレビューを所有する workspace / project / scope / session の immutable
    * snapshot。値が変わった時点で、構築中・表示中の旧プレビューを失効させる。
@@ -153,7 +151,6 @@ interface ContextBarProps {
 }
 
 export function ContextBar({
-  isPanelVisible = true,
   previewAuthorityKey,
   scopeAnchor = null,
   pinnedEntries: candidatePinnedEntries,
@@ -282,6 +279,12 @@ export function ContextBar({
     : null;
   const isSelected = (kind: string, id: string) =>
     selectedItems === null || selectedItems.has(`${kind}:${id}`);
+  const resolvedSummaryFor = (id: string) => {
+    const payload = selectedItems?.get(`codex:${id}`);
+    return payload?.kind === "codex"
+      ? codexContextSummary(payload.entry)
+      : undefined;
+  };
   const pinnedEntries = candidatePinnedEntries.filter((entry) =>
     isSelected("codex", entry.id),
   );
@@ -330,50 +333,6 @@ export function ContextBar({
       }));
   });
 
-  const pillEntries = new Map(
-    [...pinnedEntries, ...viaChildren.map(({ child }) => child)].map((e) => [
-      e.id,
-      e,
-    ]),
-  );
-  const resolvedSummaryFor = (id: string) => {
-    const payload = selectedItems?.get(`codex:${id}`);
-    const entry = pillEntries.get(id);
-    if (entry) {
-      if (payload?.kind !== "codex" || payload.entry.relationVia) return "";
-      const { projectId } = entry;
-      const parentId =
-        payload.includePinnedExtras &&
-        !pinnedCodexIds.has(id) &&
-        candidatePinnedEntries.some(
-          (p) =>
-            p.id === entry.parentId &&
-            p.withChildren &&
-            p.pinSource !== "chat_mention",
-        )
-          ? entry.parentId
-          : null;
-      return (
-        <ChatPillSummary
-          key={JSON.stringify([
-            previewAuthorityKey,
-            projectId,
-            id,
-            parentId,
-            payload.includePinnedExtras,
-          ])}
-          id={id}
-          parentId={parentId}
-          projectId={projectId}
-          pinned={payload.includePinnedExtras}
-        />
-      );
-    }
-    return payload?.kind === "codex"
-      ? codexContextSummary(payload.entry)
-      : undefined;
-  };
-
   // 幅ベースのグルーピング判定
   const pillsColumnRef = useRef<HTMLDivElement>(null);
   const measureRef = useRef<HTMLDivElement>(null);
@@ -407,7 +366,7 @@ export function ContextBar({
   // "Maximum update depth exceeded" を踏むことがある（レイアウトプリセット切替時等）。
   useLayoutEffect(() => {
     checkGrouping();
-  }, [checkGrouping, isPanelVisible]);
+  }, [checkGrouping]);
 
   // パネル幅変化にも追従
   useEffect(() => {
@@ -416,7 +375,7 @@ export function ContextBar({
     const ro = new ResizeObserver(checkGrouping);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [checkGrouping, isPanelVisible]);
+  }, [checkGrouping]);
 
   // type別グループマップ（pinned + via + auto を統合、pinned が先頭）
   type MergedGroup = {
@@ -790,8 +749,8 @@ export function ContextBar({
           </div>
         </div>
 
-        {/* 非表示のパネルにポータルや概要の読取を残さない。 */}
-        {!collapsed && isPanelVisible && (
+        {/* ピル行 */}
+        {!collapsed && (
           <div
             data-testid="context-bar-pills"
             className="flex items-center px-4 pb-0.5 pt-1"

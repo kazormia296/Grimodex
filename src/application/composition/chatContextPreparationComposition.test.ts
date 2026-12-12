@@ -28,8 +28,6 @@ import {
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 
-import type { CodexMatchTarget } from "@/features/codex/codexMatcher";
-
 const m = vi.hoisted(() => ({
   getProjectCalendar: vi.fn(),
   listEventParticipantsForProject: vi.fn(),
@@ -42,9 +40,6 @@ const m = vi.hoisted(() => ({
   sceneContent: vi.fn(),
   scenesFull: vi.fn(),
   entries: vi.fn(),
-  match: vi.fn(async (input: string, rows: CodexMatchTarget[]) =>
-    rows.filter((row) => input.includes(row.name)),
-  ),
   phases: vi.fn(),
   details: vi.fn(),
   relations: vi.fn(),
@@ -110,7 +105,8 @@ vi.mock("@/features/codex/detailApi", async (original) => ({
 }));
 vi.mock("@/features/codex/rustMatcher", async (original) => ({
   ...(await original()),
-  findMentionedEntriesAsync: m.match,
+  findMentionedEntriesAsync: async (input: string, rows: CodexContextEntry[]) =>
+    rows.filter((row) => input.includes(row.name)),
 }));
 vi.mock("@/features/codex/codexRelationApi", async (original) => ({
   ...(await original()),
@@ -645,270 +641,6 @@ describe("最初の送信に採択された Codex の露出", () => {
     expect(withoutExposure).not.toHaveProperty("injectionExposure");
     const { injectionExposure: _exposure, ...result } = withExposure;
     expect(result).toEqual(withoutExposure);
-  });
-
-  it.each(["scene", "folder"] as const)(
-    "%s: 再読の除外は最初から除外した計画・予算・配信文・証跡と一致する",
-    async (scope) => {
-      const root = codex("root", "公開親", { contextMode: "always" });
-      const long = codex("long", "除外名", {
-        aliases: '["南北門"]',
-        summary: "除外概要",
-        content: prosemirror("除外本文"),
-      });
-      const short = codex("short", "短い別名の候補", { aliases: '["北門"]' });
-      const note = codex("note-link", "公開注釈", { type: "note" });
-      const child = codex("a-child", "先頭の子", {
-        parentId: root.id,
-        contextMode: "always",
-        summary: "",
-      });
-      const next = codex("b-child", "次の子", { parentId: root.id });
-      const relations = Array.from({ length: 13 }, (_, i) =>
-        codex(`rel-${i}`, `関係先[${i}]`),
-      );
-      const rows = [root, long, short, note, child, next, ...relations];
-      const hidden = new Set([long.id, child.id, relations[0]!.id]);
-      const saved = rows.map((row) =>
-        hidden.has(row.id) ? { ...row, contextMode: "hidden" } : row,
-      );
-      m.relations.mockResolvedValue(
-        relations.map((row) => ({
-          fromCodexId: root.id,
-          toCodexId: row.id,
-          label: "隣接",
-          directionality: "directed",
-        })),
-      );
-      m.phases.mockResolvedValue([
-        {
-          id: "long-body",
-          entryId: child.id,
-          anchorNodeId: scene.id,
-          label: "長文",
-          summaryOverride: "",
-          contentOverride: prosemirror("合成本文".repeat(2000)),
-          contextModeOverride: null,
-          version: 1,
-        },
-      ]);
-      m.sceneContent.mockResolvedValue(
-        prosemirror("著者のリンク語句", [
-          {
-            type: "codexSemanticLink",
-            attrs: { entryId: note.id, label: "過去名" },
-          },
-        ]),
-      );
-      m.scenesFull.mockResolvedValue(
-        new Map([
-          [
-            scene.id,
-            {
-              content: "",
-              unplacedBeatsDoc: JSON.stringify([
-                {
-                  id: "beat",
-                  beatType: "free",
-                  pov: long.id,
-                  content: [{ type: "text", text: "予定" }],
-                },
-              ]),
-            },
-          ],
-        ]),
-      );
-      const { findMentionedEntries } =
-        await import("@/features/codex/codexMatcher");
-      const args = {
-        chatScope: scope,
-        effectiveSceneId: scope === "scene" ? scene.id : null,
-        scopeAnchorId: scope === "scene" ? null : folder.id,
-        includeBodies: scope === "scene",
-        outgoingUserMessage: "南北門",
-      };
-      await m.match.withImplementation(
-        async (text, candidates) => findMentionedEntries(text, candidates),
-        async () => {
-          m.entries.mockResolvedValue(saved);
-          const baseline = await prepare(args);
-          expect(m.entries).toHaveBeenCalledTimes(2);
-          expect(baseline.prompt).toContain(short.name);
-          expect(baseline.prompt).toContain(next.name);
-          if (scope === "scene") {
-            expect(baseline.prompt).toContain(note.name);
-            expect(baseline.prompt).toContain(relations[12]!.name);
-          } else {
-            expect(baseline.prompt).toContain("予定");
-            expect(baseline.injectionExposure?.unrecorded).toBe(false);
-          }
-          m.entries.mockClear().mockResolvedValueOnce(rows);
-          const retried = await prepare(args);
-          expect(m.entries).toHaveBeenCalledTimes(4);
-          expect(retried).toEqual(baseline);
-          if (scope === "folder") expect(m.scenesFull).toHaveBeenCalledTimes(3);
-          else {
-            // 公開のままなら先頭の子の長い Phase 本文で子の枠を使い切る。
-            m.entries.mockResolvedValue(rows);
-            const visible = await prepare(args);
-            expect(visible.prompt).not.toContain(next.name);
-            expect(visible.prompt).not.toContain(short.name);
-          }
-        },
-      );
-    },
-  );
-
-  it.each(["scene", "folder", "codex"] as const)(
-    "%s: 再公開された未採用の索引行だけでは送信を止めない",
-    async (scope) => {
-      const anchor = codex("anchor", "主題", { contextMode: "always" });
-      const row = codex("unused", "未使用", { contextMode: "always" });
-      const hidden = { ...row, contextMode: "hidden" };
-      const args = {
-        chatScope: scope,
-        effectiveSceneId: scope === "scene" ? scene.id : null,
-        scopeAnchorId: scope === "codex" ? anchor.id : folder.id,
-      };
-      const other = scope === "codex" ? [anchor] : [];
-      m.entries.mockResolvedValue([...other, hidden]);
-      const baseline = await prepare(args);
-      for (const contextMode of ["suppress", "mentioned"]) {
-        m.entries
-          .mockClear()
-          .mockResolvedValueOnce([...other, row])
-          .mockResolvedValueOnce([...other, hidden])
-          .mockResolvedValue([...other, { ...row, contextMode }]);
-        expect(await prepare(args)).toEqual(baseline);
-        expect(m.entries).toHaveBeenCalledTimes(4);
-      }
-    },
-  );
-
-  it.each(["scene", "folder"] as const)(
-    "%s: 再公開後に実際に採用した固定値は渡さない",
-    async (scope) => {
-      const pin = codex("pin", "固定", { contextMode: "always" });
-      m.pinned.mockResolvedValue([
-        { ...pin, pinSource: "manual", withChildren: false },
-      ]);
-      m.entries
-        .mockResolvedValueOnce([pin])
-        .mockResolvedValueOnce([{ ...pin, contextMode: "hidden" }])
-        .mockResolvedValue([{ ...pin, contextMode: "suppress" }]);
-      await expect(
-        prepare({
-          chatScope: scope,
-          sessionId: "session",
-          effectiveSceneId: scope === "scene" ? scene.id : null,
-          scopeAnchorId: scope === "folder" ? folder.id : null,
-        }),
-      ).rejects.toThrow(/visibility/);
-      expect(m.entries).toHaveBeenCalledTimes(4);
-    },
-  );
-
-  it.each(["scene", "folder"] as const)(
-    "%s: 地図に置いただけなら再公開を使わず、採用された辺の名前なら止める",
-    async (scope) => {
-      const row = codex("target", "地図の項目", { contextMode: "mentioned" });
-      const hidden = { ...row, contextMode: "hidden" };
-      const args = {
-        chatScope: scope,
-        effectiveSceneId: scope === "scene" ? scene.id : null,
-        scopeAnchorId: scope === "folder" ? folder.id : null,
-        includeMapBoard: true,
-        mapBoardId: "board",
-      };
-      m.positions.mockResolvedValue([
-        { id: "a", nodeRefType: "codex", codexEntryId: row.id },
-        { id: "b", nodeRefType: "scene", treeNodeId: scene.id },
-      ]);
-      m.entries.mockResolvedValue([hidden]);
-      const baseline = await prepare(args);
-      const race = () =>
-        m.entries
-          .mockResolvedValueOnce([{ ...row, contextMode: "always" }])
-          .mockResolvedValueOnce([hidden])
-          .mockResolvedValue([row]);
-      race();
-      expect(await prepare(args)).toEqual(baseline);
-      m.edges.mockResolvedValue([
-        { fromPositionId: "a", toPositionId: "b", direction: "forward" },
-      ]);
-      expect((await prepare(args)).prompt).toContain(row.name);
-      race();
-      await expect(prepare(args)).rejects.toThrow(/visibility/);
-    },
-  );
-
-  it("再公開された固定候補が L4 の選別で落ちれば送信を止めない", async () => {
-    const pin = codex("large-pin", "長い固定項目", {
-      contextMode: "suppress",
-      summary: "合成概要".repeat(800),
-    });
-    m.pinned.mockResolvedValue([
-      { ...pin, pinSource: "manual", withChildren: false },
-    ]);
-    const args = {
-      sessionId: "session",
-      budget: {
-        contextWindow: 2048,
-        deliveryMode: "plain" as const,
-        maxOutputTokens: 100,
-      },
-    };
-    m.entries.mockResolvedValue([pin]);
-    const stable = await prepare(args);
-    expect(stable.prompt).not.toContain(pin.name);
-    expect(
-      stable.contextPlan.items.some(({ key }) => key === `codex:${pin.id}`),
-    ).toBe(false);
-    m.entries
-      .mockResolvedValueOnce([pin])
-      .mockResolvedValueOnce([{ ...pin, contextMode: "hidden" }]);
-    expect(await prepare(args)).toEqual(stable);
-  });
-
-  it("FOCUS の本文だけで予算を使い切り、再公開された子の行まで届かない", async () => {
-    const focus = codex("focus-trim", "主題", {
-      content: prosemirror("長い合成本文".repeat(1200)),
-    });
-    const child = codex("child-trim", "末尾の合成人物", { parentId: focus.id });
-    const hidden = { ...child, contextMode: "hidden" };
-    const args = {
-      chatScope: "codex" as const,
-      effectiveSceneId: null,
-      scopeAnchorId: focus.id,
-      budget: {
-        contextWindow: 2048,
-        deliveryMode: "plain" as const,
-        maxOutputTokens: 100,
-      },
-    };
-    m.entries.mockResolvedValue([focus, hidden]);
-    const baseline = await prepare(args);
-    m.entries.mockResolvedValue([focus, child]);
-    const stable = await prepare(args);
-    expect(stable.prompt).toEqual(baseline.prompt);
-    expect(stable.prompt).not.toContain(child.name);
-    m.entries
-      .mockResolvedValueOnce([focus, { ...child, contextMode: "always" }])
-      .mockResolvedValueOnce([focus, hidden]);
-    expect((await prepare(args)).prompt).toBe(baseline.prompt);
-  });
-
-  it("本文が空でも再公開された場面の視点名を渡さない", async () => {
-    const pov = codex("pov", "視点", { contextMode: "always" });
-    useTreeStore.setState({
-      nodes: [folder, earlier, { ...scene, povCharacterId: pov.id }],
-    });
-    m.entries
-      .mockResolvedValueOnce([pov])
-      .mockResolvedValueOnce([{ ...pov, contextMode: "hidden" }])
-      .mockResolvedValue([{ ...pov, contextMode: "suppress" }]);
-    await expect(prepare()).rejects.toThrow(/visibility/);
-    expect(m.entries).toHaveBeenCalledTimes(4);
   });
 
   it("Codex focus の年表と同じ読みから解除と全適用 Phase の版を記録する", async () => {
