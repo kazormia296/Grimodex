@@ -1,11 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { ChronicleCodexVisibility } from "@/../electron/shared/mastraRead/ports";
+import i18next from "@/lib/i18n";
 
 // データソースを mock し、executor の orchestration（XPROJ fail-closed・整形）を検証する。
 const treeState = {
   projectId: "p1" as string,
+  hydratedProjectId: "p1" as string | null,
+  hydratedWorkspaceOpenRevision: 1,
   nodes: [{ id: "s1", title: "シーン1" }] as { id: string; title: string }[],
-  activeSceneId: "s1" as string,
+  activeSceneId: "s1" as string | null,
 };
 const hiddenCodex = vi.hoisted(() => ({
   listCodexIdsHiddenFromAi: vi.fn(
@@ -24,15 +27,26 @@ const hiddenCodex = vi.hoisted(() => ({
       }) => Promise<ChronicleCodexVisibility>
     >(),
 }));
+const phase = {
+  projectEpoch: 1,
+  sceneTimeIndex: {},
+  resolutionMode: "reading",
+};
 vi.mock("@/features/tree/treeStore", () => ({
+  readScenePhase: () => phase,
   useTreeStore: { getState: () => treeState },
 }));
+const sceneOrder = vi.hoisted(() =>
+  vi.fn(
+    () =>
+      new Map([
+        ["s1", 0],
+        ["s2", 1],
+      ]),
+  ),
+);
 vi.mock("@/features/codex/phaseResolver", () => ({
-  computeGlobalSceneOrder: () =>
-    new Map([
-      ["s1", 0],
-      ["s2", 1],
-    ]),
+  computeGlobalSceneOrder: sceneOrder,
 }));
 vi.mock("@/features/codex/context/codexHiddenFromAi", () => hiddenCodex);
 
@@ -118,6 +132,8 @@ function calWithMonths(): Record<string, unknown> {
 
 beforeEach(() => {
   treeState.projectId = "p1";
+  treeState.hydratedProjectId = "p1";
+  treeState.hydratedWorkspaceOpenRevision = 1;
   treeState.activeSceneId = "s1";
   events.length = 0;
   participants.length = 0;
@@ -201,10 +217,14 @@ describe("renderer Chronicle exposure", () => {
     [listEventsTool, {}],
     [getEventDetailTool, { eventId: "event" }],
     [getCharacterTimelineTool, { codexId: "character" }],
+    [getChronicleStateTool, {}],
   ] as const)(
     "passes includeSourceBasis and keeps the cached name's version at the turn scene (%#)",
     async (tool, input) => {
-      events.push(ev({ id: "event", primaryCodexId: "character" }));
+      events.push(
+        ev({ id: "event", primaryCodexId: "character", startTime: 1 }),
+      );
+      sceneEvents.push({ sceneId: "s1", eventId: "event" });
       codexEntries.push({ id: "character", name: "Old", version: 1 });
       const plain = await tool(input);
       codexEntries[0] = { id: "character", name: "New", version: 2 };
@@ -248,6 +268,279 @@ describe("renderer Chronicle exposure", () => {
       });
     },
   );
+
+  it.each(["scene", "events"])(
+    "drops an empty %s record when only the workspace generation changes",
+    async (empty) => {
+      const read = () =>
+        getChronicleStateTool({}, undefined, undefined, {
+          includeSourceBasis: true,
+        });
+      if (empty === "scene") treeState.activeSceneId = null;
+      const plain = await getChronicleStateTool({});
+      expect(await read()).toStrictEqual({ ...plain, exposure: [] });
+      invalidateChronicleToolCache();
+      if (empty === "events") {
+        vi.mocked(chronicleApi.listEvents).mockImplementationOnce(async () => {
+          treeState.hydratedWorkspaceOpenRevision++;
+          return [];
+        });
+      }
+      const pending = read();
+      if (empty === "scene") treeState.hydratedWorkspaceOpenRevision++;
+      expect(await pending).toStrictEqual(plain);
+      expect(treeState.hydratedWorkspaceOpenRevision).toBe(2);
+    },
+  );
+
+  it("does not record an empty event read if another project is hydrated at the turn scene", async () => {
+    vi.mocked(chronicleApi.listEvents).mockImplementationOnce(async () => {
+      treeState.hydratedProjectId = "p2";
+      return [];
+    });
+    const result = await getChronicleStateTool({}, undefined, undefined, {
+      includeSourceBasis: true,
+      currentSceneId: "s1",
+    });
+    expect(result.summary).toBe("No chronicle events");
+    expect(result).not.toHaveProperty("exposure");
+  });
+
+  describe("get_chronicle_state with live scene visibility", () => {
+    const record = (params = {}, resultTokenCap?: number) =>
+      getChronicleStateTool(params, undefined, undefined, {
+        includeSourceBasis: true,
+        resultTokenCap,
+      });
+
+    beforeEach(() => {
+      const previous = treeState.nodes;
+      treeState.nodes = ["s1", "s2"].map((id) => ({
+        id,
+        title: id,
+        nodeType: "scene",
+      }));
+      events.push(
+        ev({
+          id: "event",
+          startTime: 1,
+          primaryCodexId: "late",
+          locationCodexId: "place",
+        }),
+      );
+      participants.push({
+        eventId: "event",
+        codexEntryId: "always",
+        role: null,
+      });
+      sceneEvents.push({ sceneId: "s1", eventId: "event" });
+      codexEntries.push(
+        { id: "late", name: "Late" },
+        { id: "place", name: "Place" },
+      );
+      const releasedAtS2 = ["late", "place"];
+      const hiddenAt = (sceneId?: string | null) =>
+        new Set(sceneId === "s2" ? [] : releasedAtS2);
+      hiddenCodex.listCodexIdsHiddenFromAi.mockImplementation(
+        async ({ sceneId }) => hiddenAt(sceneId),
+      );
+      hiddenCodex.listCodexIdsHiddenFromAiWithEvidence.mockImplementation(
+        async ({ sceneId, entryIds }) => {
+          const hidden = hiddenAt(sceneId);
+          return {
+            hidden,
+            evidence: {
+              rows: entryIds.map((id) => ({ id, version: 1 })),
+              texts: new Map(
+                entryIds
+                  .filter((id) => !hidden.has(id))
+                  .map((id) => [
+                    id,
+                    releasedAtS2.includes(id)
+                      ? { released: true, appliedPhaseIds: ["phase"] }
+                      : { released: false },
+                  ]),
+              ),
+              phases: [{ id: "phase", version: 1 }],
+            },
+          };
+        },
+      );
+      return () => {
+        treeState.nodes = previous;
+      };
+    });
+
+    it("reads the live scene and its hidden set after a switch during the recorder import", async () => {
+      const baseline = await getChronicleStateTool({});
+      expect(baseline.content).toMatchObject({
+        characters: [{ codexId: "always", location: null }],
+      });
+      const first = record();
+      treeState.activeSceneId = "s2";
+      const stale = await first;
+      expect(stale).toStrictEqual(await getChronicleStateTool({}));
+      expect(stale.content).toMatchObject({
+        time: { source: "proxy" },
+        characters: expect.arrayContaining([
+          expect.objectContaining({ codexId: "late", location: "Place" }),
+        ]),
+      });
+      expect(stale).not.toHaveProperty("exposure");
+    });
+
+    it("does not resume recording when hydration recovers after the parallel reads", async () => {
+      vi.mocked(chronicleApi.listEventRelations).mockImplementationOnce(
+        async () => {
+          treeState.hydratedProjectId = null;
+          return [];
+        },
+      );
+      const order = sceneOrder.getMockImplementation()!;
+      sceneOrder.mockImplementationOnce(() => {
+        treeState.hydratedProjectId = treeState.projectId;
+        return order();
+      });
+      const result = await record({ sceneId: "s1" }, 1000);
+      expect(treeState.hydratedProjectId).toBe("p1");
+      expect(result).not.toHaveProperty("exposure");
+      expect(hiddenCodex.listCodexIdsHiddenFromAi).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the snapshot without exposure if hydration is lost during visibility", async () => {
+      const baseline = await getChronicleStateTool({});
+      const visibility = hiddenCodex.listCodexIdsHiddenFromAiWithEvidence;
+      const resolve = visibility.getMockImplementation()!;
+      visibility.mockImplementationOnce(async (input) => {
+        treeState.hydratedProjectId = null;
+        return resolve(input);
+      });
+      expect(await record()).toStrictEqual(baseline);
+      expect(visibility).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([undefined, "s1"])(
+      "isolates a second call during the parallel reads (turn scene: %s)",
+      async (currentSceneId) => {
+        const baseline = await getChronicleStateTool({});
+        vi.mocked(chronicleApi.listEventRelations).mockImplementationOnce(
+          async () => {
+            treeState.activeSceneId = "s2";
+            const current = await record();
+            expect(current.content).toMatchObject({
+              characters: expect.arrayContaining([
+                expect.objectContaining({ codexId: "late", location: "Place" }),
+              ]),
+            });
+            expect(
+              current.exposure?.map(({ entryId }) => entryId).sort(),
+            ).toEqual(["always", "late", "place"]);
+            return [];
+          },
+        );
+        const first = await getChronicleStateTool({}, undefined, undefined, {
+          includeSourceBasis: true,
+          currentSceneId,
+        });
+        const live = await getChronicleStateTool({ sceneId: "s1" });
+        expect(live.content).not.toEqual(baseline.content);
+        expect(first).toStrictEqual(currentSceneId ? baseline : live);
+        expect(treeState.activeSceneId).toBe("s2");
+      },
+    );
+
+    it.each(["s1", null])(
+      "uses the turn scene %s, not the requested or later scene, even when reading evidence",
+      async (active) => {
+        treeState.activeSceneId = active;
+        const params = { sceneId: "s2" };
+        const baseline = await getChronicleStateTool(params);
+        invalidateChronicleToolCache();
+        // 並列読みの照合後、可視性 port の呼び出し直前に切り替える。
+        const order = sceneOrder.getMockImplementation()!;
+        sceneOrder.mockImplementationOnce(() => {
+          treeState.activeSceneId = "s2";
+          return order();
+        });
+        const stale = await getChronicleStateTool(
+          params,
+          undefined,
+          undefined,
+          {
+            includeSourceBasis: true,
+            currentSceneId: active,
+            resultTokenCap: 1000,
+          },
+        );
+        expect(stale).toStrictEqual(baseline);
+        expect(stale).not.toHaveProperty("exposure");
+        expect(
+          hiddenCodex.listCodexIdsHiddenFromAiWithEvidence,
+        ).toHaveBeenCalledExactlyOnceWith({
+          projectId: "p1",
+          sceneId: active,
+          entryIds: ["always", "late", "place"],
+        });
+      },
+    );
+
+    it("reads the live scene at the evidence port, not the requested scene", async () => {
+      treeState.activeSceneId = "s2";
+      const params = { sceneId: "s2" };
+      const order = sceneOrder.getMockImplementation()!;
+      sceneOrder.mockImplementationOnce(() => {
+        treeState.activeSceneId = "s1";
+        return order();
+      });
+      const result = await record(params, 1000);
+      expect(result).toStrictEqual(await getChronicleStateTool(params));
+      expect(result.content).toMatchObject({
+        characters: [{ codexId: "always", location: null }],
+      });
+      expect(
+        hiddenCodex.listCodexIdsHiddenFromAiWithEvidence,
+      ).toHaveBeenCalledExactlyOnceWith({
+        projectId: "p1",
+        sceneId: "s1",
+        entryIds: ["always", "late", "place"],
+      });
+    });
+
+    it("formats dates in the live language without recording after a switch", async () => {
+      calendarRow = calWithMonths();
+      const language = i18next.language;
+      try {
+        i18next.language = "ja";
+        const baseline = await getChronicleStateTool({});
+        const { exposure, ...recorded } = await record();
+        expect(recorded).toStrictEqual(baseline);
+        expect(exposure).toMatchObject([{ entryId: "always" }]);
+        const pending = record();
+        i18next.language = "en";
+        const current = await pending;
+        expect(current).toStrictEqual(await getChronicleStateTool({}));
+        expect(current.content).not.toEqual(baseline.content);
+        expect(current).not.toHaveProperty("exposure");
+      } finally {
+        i18next.language = language;
+      }
+    });
+
+    it("still reads live visibility when no recording was requested", async () => {
+      const pending = getChronicleStateTool({});
+      treeState.activeSceneId = "s2";
+      const result = await pending;
+      expect(result.content).toMatchObject({
+        characters: expect.arrayContaining([
+          expect.objectContaining({ codexId: "late", location: "Place" }),
+        ]),
+      });
+      expect(result).not.toHaveProperty("exposure");
+      expect(
+        hiddenCodex.listCodexIdsHiddenFromAiWithEvidence,
+      ).not.toHaveBeenCalled();
+    });
+  });
 
   it("does not add exposure without a project", async () => {
     treeState.projectId = "";
