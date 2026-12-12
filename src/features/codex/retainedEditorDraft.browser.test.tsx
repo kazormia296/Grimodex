@@ -3,7 +3,10 @@ import { toast } from "sonner";
 import initSqlJs, { type Database, type SqlValue } from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
-import { _resetQuiescenceLeasesForTests } from "@/application/lifecycle/quiescenceLease";
+import {
+  _resetQuiescenceLeasesForTests,
+  acquireQuiescenceLease,
+} from "@/application/lifecycle/quiescenceLease";
 import {
   act,
   cleanup,
@@ -30,6 +33,10 @@ import {
   StrictQuiescenceError,
 } from "@/application/lifecycle/quiescenceCoordinator";
 import {
+  createQuiescenceProviderId,
+  registerQuiescenceProvider,
+} from "@/lib/quiescenceProviders";
+import {
   changeEvents,
   codexEntries,
   codexTypes,
@@ -51,6 +58,7 @@ import {
   _resetRetainedEditorRecoveryDraftsForTests,
 } from "@/features/editor/editorSaveRegistry";
 import { _resetDocumentSaveCoordinatorForTests } from "@/features/editor/document/documentSaveCoordinator";
+import { SaveDeferredError } from "@/features/editor/document/saveErrors";
 import {
   createEditorInstanceId,
   type EditorInstanceId,
@@ -69,6 +77,7 @@ import {
   discardAllAutoSaves,
   flushAllAutoSaves,
   flushDetachedAutoSaves,
+  hasAutoSaveForEditor,
   hasPendingOrFailedAutoSaveForDocument,
   hasRetiringSave,
   useAutoSave,
@@ -138,7 +147,9 @@ let events: unknown[];
 let gate: Promise<void> | undefined;
 let release: () => void;
 let failDraft: boolean;
-function delaySave() {
+let delayedText: string;
+function delaySave(text = draft) {
+  delayedText = text;
   gate = new Promise<void>((resolve) => {
     release = resolve;
   });
@@ -294,7 +305,7 @@ beforeEach(async () => {
               : payload.content;
           const savedText = content === undefined ? null : body(content);
           events.push(["call", id, baseVersion, savedText]);
-          if (savedText === draft && gate) await gate;
+          if (savedText === delayedText && gate) await gate;
           if (failDraft && (phaseWrite || savedText === draft)) {
             events.push(["general failure", id, row(id).version]);
             return { ok: false, error: "simulated database I/O failure" };
@@ -1160,7 +1171,6 @@ describe("競合と幅変更後の自動保存", () => {
     seedWritableProject();
     const editor = await setup(route);
     await act(async () => {
-      if (author === draft) return input(editor, author);
       editor.commands.setContent(
         author.split("\n\n").map((text) => ({
           type: "paragraph",
@@ -1172,12 +1182,7 @@ describe("競合と幅変更後の自動保存", () => {
     });
     expect(pending()).toBe(true);
     const authorDoc = editor.getJSON();
-    const projection = {
-      keyRef: { current: centralPane()!.dataset.editorLoadedProjectionKey! },
-      readyRef: { current: editor.isEditable },
-    };
-    expect(projection.keyRef.current).toBeTruthy();
-    const { result } = renderHook(() => useInlineAiDiff(editor, 0, projection));
+    const { projection, result } = inlineDiff(editor);
     await act(async () => {
       if (kind === "stream" || kind === "rewrite") {
         vi.mocked(generateInlineAi).mockImplementationOnce(
@@ -1194,12 +1199,7 @@ describe("競合と幅変更後の自動保存", () => {
         const id = kind === "rewrite" ? "rewrite" : "continue";
         await result.current.generate(
           getInlineAiCommands().find((cmd) => cmd.id === id)!,
-          {
-            projectTitle: "",
-            sceneTitle: "",
-            sceneText: author,
-            codexSummaries: "",
-          },
+          inlineContext(author),
         );
       } else {
         expect(
@@ -1229,11 +1229,34 @@ describe("競合と幅変更後の自動保存", () => {
     return { editor, projection, authorDoc, ai };
   }
 
-  async function expectUnownedDraftFailure() {
-    await expect(flushStrictQuiescence()).rejects.toMatchObject({
+  const inlineContext = (sceneText: string) => ({
+    projectTitle: "",
+    sceneTitle: "",
+    sceneText,
+    codexSummaries: "",
+  });
+
+  function inlineDiff(editor: Editor) {
+    const projection = {
+      keyRef: { current: centralPane()!.dataset.editorLoadedProjectionKey! },
+      readyRef: { current: editor.isEditable },
+    };
+    expect(projection.keyRef.current).toBeTruthy();
+    const { result } = renderHook(() => useInlineAiDiff(editor, 0, projection));
+    return { projection, result };
+  }
+
+  async function expectUnownedDraftFailure(flush = flushStrictQuiescence()) {
+    // strict は timelapse の前後で同じ段を流す。両方で同じ控えが拒む。
+    const failure = {
+      stage: "ipc-actual-tasks",
+      providerId: "retained-editor-drafts",
+    };
+    await expect(flush).rejects.toMatchObject({
       name: "StrictQuiescenceError",
-      failures: [{ providerId: "retained-editor-drafts" }],
+      failures: [failure, failure],
     });
+    expect(hasRecoverableDrafts()).toBe(true);
   }
 
   async function exportH2(plainText: string, prosemirror: unknown) {
@@ -1255,6 +1278,233 @@ describe("競合と幅変更後の自動保存", () => {
     await expect(flushStrictQuiescence()).resolves.toBeUndefined();
   }
 
+  it("H2 生きた差分表示中の面は予約なしでも作品切替の静止を拒む", async () => {
+    const { editor, authorDoc } = await showDiff("plain");
+    expect(hasRetainedRecoveryDraftForDocument(key)).toBe(false);
+    const lease = await act(() => acquireQuiescenceLease("project-load"));
+    try {
+      await expect(
+        flushStrictQuiescence(undefined, { transition: lease.transition }),
+      ).rejects.toMatchObject({
+        name: "StrictQuiescenceError",
+        failures: [{ stage: "unresolved-editor" }],
+      });
+      expect(wide()).toBe(editor);
+      expect(pending()).toBe(false);
+      expect(hasRecoverableDrafts()).toBe(true);
+    } finally {
+      act(() => lease.release());
+    }
+    // lease で編集不可になると、生きた面は表示中の差分を巻き戻す。
+    await exportH2("甲。", authorDoc);
+  });
+
+  it("H2 保存中の追加入力は先の保存成功では控えを消さず、追従保存で解消する", async () => {
+    delaySave();
+    const editor = await editWide();
+    const saving = flushAllAutoSaves();
+    await until(() => saveCalls().length === 1, "先の世代の保存開始");
+    const latest = `${draft}!`;
+    await input(editor, latest);
+    await leave("width");
+    const finishFirst = release;
+    delaySave(latest);
+    finishFirst();
+    await until(() => saveCalls().length === 2, "追従保存の開始");
+    expect(stored()).toEqual({ version: 1, text: draft });
+    expect(recovery()).toEqual([latest]);
+    expect(pending()).toBe(true);
+    release();
+    await saving;
+    await flushStrictQuiescence();
+    expect(stored()).toEqual({ version: 2, text: latest });
+    expect(pending()).toBe(false);
+    expect(hasRecoverableDrafts()).toBe(false);
+  });
+
+  function saveWithDraft(save: () => Promise<void>) {
+    const owner = createEditorInstanceId();
+    const hook = renderHook(() =>
+      useAutoSave(save, 1, {
+        documentKey: () => key,
+        detachedOwner: () => owner,
+      }),
+    );
+    retainEditorRecoveryDraft(key, owner, {
+      plainText: draft,
+      prosemirror: JSON.parse(doc(draft)),
+    });
+    expect(hook.result.current.schedule()).toBe(true);
+    return hook;
+  }
+
+  it.each([
+    Object.assign(new Error("隔離"), { code: "WORKSPACE_QUARANTINED" }),
+    new AlreadyNotifiedSaveError("競合"),
+  ])("H2 $message で止まった退役保存は仕事と控えを維持する", async (error) => {
+    const save = vi.fn().mockRejectedValue(error);
+    const { result, unmount } = saveWithDraft(save);
+    await expect(result.current.flush()).rejects.toBe(error);
+    unmount();
+    await expect(flushStrictQuiescence()).rejects.toMatchObject({
+      failures: [{ providerId: "mounted-auto-saves" }],
+    });
+    if (error.message === "隔離") expect(save).toHaveBeenCalledTimes(1);
+    expect(pending()).toBe(true);
+    expect(recovery()).toEqual([draft]);
+    await exportH2(draft, JSON.parse(doc(draft)));
+    expect(pending()).toBe(false);
+  });
+
+  it("H2 延期中は仕事が残り、cancel 後は控えだけが残る", async () => {
+    const save = vi.fn().mockRejectedValue(new SaveDeferredError());
+    const { result } = saveWithDraft(save);
+    await until(
+      () =>
+        save.mock.calls.length >= 2 && result.current.status() === "unsaved",
+      "背景保存を繰り返し延期",
+    );
+    expect(pending()).toBe(true);
+    expect(recovery()).toEqual([draft]);
+    result.current.cancel();
+    expect(pending()).toBe(false);
+    expect(recovery()).toEqual([draft]);
+    await exportH2(draft, JSON.parse(doc(draft)));
+  });
+
+  async function rejectBeforeFirstChunk() {
+    seedWritableProject();
+    const editor = await editWide();
+    const { result } = inlineDiff(editor);
+    const generate = vi.mocked(generateInlineAi).mockClear();
+    generate.mockImplementationOnce(async (_, __, ___, signal) => {
+      await new Promise<void>((resolve) =>
+        signal!.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      return { text: "", model: "test", stopReason: "stopped", promptText: "" };
+    });
+    let generating!: Promise<void>;
+    await act(async () => {
+      generating = result.current.generate(
+        getInlineAiCommands().find((cmd) => cmd.id === "continue")!,
+        inlineContext(draft),
+      );
+    });
+    await until(() => generate.mock.calls.length, "chunk を待つ");
+    expect(useInlineAiStore.getState().status).toBe("generating");
+    expect(pending()).toBe(false);
+    await act(async () => {
+      result.current.reject();
+      await generating;
+    });
+    expect(useInlineAiStore.getState().status).toBe("idle");
+    expect(editor.getText()).toBe(draft);
+    expect(pending()).toBe(false);
+    expect(hasRetainedRecoveryDraftForDocument(key)).toBe(false);
+    return editor;
+  }
+
+  it("H2-a P0-1 最初の chunk 前に却下→A→B→A で保存済みを開いても旧稿が静止を拒む", async () => {
+    const editor = await rejectBeforeFirstChunk();
+    const json = editor.getJSON();
+    const [live] = collectEditorRecoveryDrafts();
+    await select("entry-2");
+    await until(
+      () => centralPane()?.dataset.editorLoadedDocumentId === "entry-2",
+      "B を読み込む",
+    );
+    expect(retained()).toMatchObject(live);
+    await select(entryId);
+    await choice();
+    await click(screen.getByRole("button", { name: openSavedLabel }));
+    await until(
+      () => wide()?.isEditable && wide()?.getText() === original,
+      "保存済みの A",
+    );
+    expect(wide()).toBe(editor);
+    expect(pending()).toBe(false);
+    expect(retained()).toMatchObject(live);
+    await expectUnownedDraftFailure();
+    await exportH2(draft, json);
+    expect(saveCalls()).toHaveLength(0);
+  });
+
+  it("H2-a P0-2 scene-writes の待ち中に幅を狭めて生じた無主の控えが静止を拒む", async () => {
+    const editor = await rejectBeforeFirstChunk();
+    const json = editor.getJSON();
+    let resume!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const slow = vi.fn(() => waiting);
+    const unregister = registerQuiescenceProvider({
+      id: createQuiescenceProviderId("test-slow-scene-write"),
+      stage: "scene-writes",
+      flush: slow,
+    });
+    const lease = await act(() => acquireQuiescenceLease("project-load"));
+    try {
+      const flushing = flushStrictQuiescence();
+      await until(() => slow.mock.calls.length, "scene-writes 開始");
+      expect(hasRetainedRecoveryDraftForDocument(key)).toBe(false);
+      await leave("width");
+      expect(wide()).toBeUndefined();
+      expect(recovery()).toEqual([draft]);
+      expect(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
+      resume();
+      await expectUnownedDraftFailure(flushing);
+    } finally {
+      resume();
+      unregister();
+      act(() => lease.release());
+    }
+    await exportH2(draft, json);
+  });
+
+  it.each(["debounce", "in-flight"])(
+    "H2-a %s 中の幅縮小では退役保存を待って静止する",
+    async (when) => {
+      delaySave();
+      await editWide();
+      const [{ documentKey, instanceId }] = collectEditorRecoveryDrafts();
+      const ownsDraft = () => hasAutoSaveForEditor(documentKey, instanceId);
+      expect(ownsDraft()).toBe(true);
+      expect(saveCalls()).toHaveLength(0);
+      const flushing = when === "in-flight" ? flushStrictQuiescence() : null;
+      if (flushing)
+        await until(() => saveCalls().length === 1, "静止で保存開始");
+      await leave("width");
+      expect(wide()).toBeUndefined();
+      await until(() => saveCalls().length === 1, "退役保存中");
+      expect(ownsDraft()).toBe(true);
+      expect(recovery()).toEqual([draft]);
+      const completion = flushing ?? flushStrictQuiescence();
+      release();
+      await completion;
+      expect(ownsDraft()).toBe(false);
+      expect(stored()).toEqual({ version: 1, text: draft });
+      expect(hasRecoverableDrafts()).toBe(false);
+    },
+  );
+
+  it("H2 [元から・直していない] 広幅で差分のまま別項目を選ぶと AI の文を含む稿に base が付く", async () => {
+    const { editor } = await showDiff("plain");
+    expect(conflict()).toBeNull();
+    const json = editor.getJSON();
+    await select("entry-2");
+    await until(
+      () => centralPane()?.dataset.editorLoadedDocumentId === "entry-2",
+      "同じ面に B を読み込む",
+    );
+    expect(wide()).toBe(editor);
+    expect(useInlineAiStore.getState().status).toBe("idle");
+    expect(retained()).toMatchObject({
+      plainText: "甲。乙。",
+      prosemirror: json,
+      base: { version: 0, scope: draftScope(projectId) },
+    });
+  });
+
   const swap = (editor: Editor) => {
     act(() =>
       editor.view.dispatch(
@@ -1274,9 +1524,9 @@ describe("競合と幅変更後の自動保存", () => {
     ["plain", true],
     ["rewrite", false],
   ] as const)(
-    "H2-b %s（文交換=%s）：文書キー変更による保存 hook の cleanup は生きた本文と AI を変更しない",
+    "H2 %s（文交換=%s）：保存 hook の cleanup は生きた本文と AI を変更しない",
     async (kind, swapped) => {
-      const { editor, projection, ai, authorDoc } = await showDiff(kind);
+      const { editor, projection, ai } = await showDiff(kind);
       if (swapped) swap(editor);
       // EditorPane 自身の rollback effect を走らせず、保存 hook の登録だけを外す。
       const pane = createPaneSessionBinding();
@@ -1322,15 +1572,12 @@ describe("競合と幅変更後の自動保存", () => {
       dispatch.mockRestore();
       expect(editor.state.doc).toBe(before);
       expect(useInlineAiStore.getState()).toBe(ai);
-      const verified = !swapped && (kind === "stream" || kind === "staged");
       const snapshot = collectEditorRecoveryDrafts().find(
         (r) => r.instanceId === instanceId,
       );
-      expect(snapshot?.plainText).toBe(verified ? "甲。" : text);
-      expect(snapshot?.prosemirror).toEqual(
-        verified ? authorDoc : before.toJSON(),
-      );
-      expect(!!retainedDraftFor(key, draftScope())).toBe(verified);
+      expect(snapshot?.plainText).toBe(text);
+      expect(snapshot?.prosemirror).toEqual(before.toJSON());
+      expect(retainedDraftFor(key, draftScope())).toBeUndefined();
       // キーだけ戻っても、生の稿を提供できない間は控えを消さない。
       editorRef.current = null;
       rerender(true);
@@ -1342,143 +1589,50 @@ describe("競合と幅変更後の自動保存", () => {
     },
   );
 
-  it.each(
-    (["staged", "stream"] as const).flatMap(
-      (kind) =>
-        [
-          { kind, route: "width", banner: true, restore: true },
-          { kind, route: "width", banner: false, restore: true },
-          { kind, route: "width", banner: true, restore: false },
-          { kind, route: "width", banner: false, restore: false },
-          { kind, route: "frame", banner: false, restore: true },
-        ] as const,
-    ),
-  )(
-    "H2-b $kind $route 未採用の差分を除いた作者の控えを選べる（帯=$banner、戻す=$restore）",
-    async ({ kind, route, banner, restore }) => {
-      const { editor, authorDoc } = await showDiff(kind, route, draft);
-      if (banner) await showExistingConflict();
-      else expect(conflict()).toBeNull();
-      await leave(route);
-      if (route === "frame") {
-        // 通常の枠閉じは差分ガードが止める。親ごと外れる場合も同じ控えを採る。
-        expect(wide()).toBe(editor);
-        cleanup();
-      }
-      expect(wide()).toBeUndefined();
-      expect(pending()).toBe(false);
-      expect(saveCalls()).toHaveLength(0);
-      expect(recovery()).toEqual([draft]);
-      await expectUnownedDraftFailure();
-      expect(retained()).toMatchObject({
-        base: { version: 0, scope: draftScope(projectId) },
-        prosemirror: authorDoc,
-      });
-      const owner = retained()!.instanceId;
-      expect(flushDetachedAutoSaves(owner)).toBeNull();
-      if (route === "frame") render(<EditorFrame />);
-      else await reopen(route);
-      const restoreButton = await choice();
-      if (!restore) {
-        await click(screen.getByRole("button", { name: openSavedLabel }));
-        await until(
-          () => wide()?.isEditable && wide()?.getText() === stored().text,
-          "保存済みの本文を表示",
-        );
-        expect(retained()?.instanceId).toBe(owner);
-        expect(recovery()).toEqual([draft]);
-        await expectUnownedDraftFailure();
-        expect(saveCalls()).toHaveLength(0);
-        await exportH2(draft, authorDoc);
-        return;
-      }
-      await click(restoreButton);
-      await until(() => wide()?.getText() === draft, "作者の本文だけを復元");
-      expect(wide()?.getJSON()).toEqual(authorDoc);
-      expect(retained()).toBeUndefined();
-      if (banner) {
-        expect(conflict()).toBeVisible();
-        expect(saveCalls()).toHaveLength(0);
-        await click(center().getByTestId("external-edit-keep"));
-      } else expect(conflict()).toBeNull();
-      await act(async () => flushStrictQuiescence());
-      const version = banner ? 1 : 0;
-      expect(writes).toEqual([
-        { base: version, before: version, saved: true, body: draft },
-      ]);
-      expect(stored()).toEqual({ version: version + 1, text: draft });
-      expect(recovery()).toEqual([]);
-    },
-  );
-
-  it.each(["stream", "staged"] as const)(
-    "H2-b %s 段落の区切りを保って作者の稿を採る",
-    async (kind) => {
-      const author = "序。\n\n甲。";
-      const { authorDoc, ai } = await showDiff(kind, "width", author);
-      // staged は絶対位置ではなく inverse を使う。
-      if (kind === "staged")
-        act(() => ai.setGeneratedRange({ from: 1, to: 3 }));
-      await leave("width");
-      expect(retained()).toMatchObject({
-        plainText: author,
-        prosemirror: authorDoc,
-      });
-      await expectUnownedDraftFailure();
-      await exportH2(author, authorDoc);
-    },
-  );
-
   it.each([
-    ["plain", "生成文が空"],
+    ["plain", "帯なし"],
+    ["plain", "帯あり"],
     ["plain", "文を交換"],
+    ["stream", "帯なし"],
     ["stream", "文を交換"],
-    ["staged", "doc 不一致"],
-    ["stream", "範囲外"],
-    ["stream", "範囲なし"],
+    ["stream", "複数段落"],
+    ["staged", "帯なし"],
+    ["staged", "帯あり"],
+    ["staged", "枠"],
     ["rewrite", "全文選択"],
-  ] as const)("H2-b %s %s は差分ごと書き出し専用", async (kind, reason) => {
-    const { editor, ai } = await showDiff(kind);
+  ] as const)("H2 %s %s は差分ごと書き出し専用", async (kind, reason) => {
+    const route = reason === "枠" ? "frame" : "width";
+    const author = reason === "複数段落" ? "序。\n\n甲。" : "甲。";
+    const { editor, ai } = await showDiff(kind, route, author);
     if (reason === "文を交換") swap(editor);
-    if (reason === "doc 不一致") {
-      act(() =>
-        editor.view.dispatch(
-          editor.state.tr
-            .insertText("追", 5)
-            .setMeta("foreshadowVersionRefresh", true),
-        ),
-      );
-      expect(editor.getText()).toBe("甲。乙。追");
-      // 文が一致しても staged の不一致から範囲削除へ落とさない。
-      act(() => ai.appendChunk(addition));
-    }
-    if (reason === "範囲外")
-      act(() =>
-        ai.setGeneratedRange({
-          from: 3,
-          to: editor.state.doc.content.size + 1,
-        }),
-      );
-    if (reason === "範囲なし")
-      act(() => useInlineAiStore.setState({ generatedRange: null }));
     if (kind === "rewrite") {
       expect(ai.originalRange).toEqual({ from: 0, to: 4 });
       expect(ai.generatedRange).toEqual({ from: 4, to: 6 });
       expect(editor.state.doc.textBetween(4, 6)).toBe("乙");
       expect(editor.getText()).toBe("甲。\n\n乙。");
     }
+    if (reason === "帯あり") await showExistingConflict();
+    else expect(conflict()).toBeNull();
     const plainText = editor.getText();
     const prosemirror = editor.getJSON();
-    await leave("width");
+    expect(plainText).toContain(author);
+    expect(plainText).toContain(addition);
+    await leave(route);
+    if (route === "frame") {
+      // 通常の枠閉じは差分ガードが止めるので、親ごと外す。
+      expect(wide()).toBe(editor);
+      cleanup();
+    }
     expect(wide()).toBeUndefined();
+    expect(pending()).toBe(false);
     expect(recovery()).toEqual([plainText]);
     expect(collectEditorRecoveryDrafts()[0].prosemirror).toEqual(prosemirror);
     expect(retained()).toBeUndefined();
     await expectUnownedDraftFailure();
-    expect(hasRecoverableDrafts()).toBe(true);
-    await reopen("width");
+    if (route === "frame") render(<EditorFrame />);
+    else await reopen(route);
     await until(
-      () => wide()?.isEditable && wide()?.getText() === original,
+      () => wide()?.isEditable && wide()?.getText() === stored().text,
       "保存済みの本文を表示",
     );
     noChoice();
@@ -1594,7 +1748,7 @@ describe("競合と幅変更後の自動保存", () => {
     await expect(flushStrictQuiescence()).resolves.toBeUndefined();
   });
 
-  it("H2-a 同じ文書と instance の自動保存がある間だけ新たな拒否を足さない", async () => {
+  it("H2-a 同じ文書と instance でも clean な自動保存は控えの持ち主でない", async () => {
     const owner = createEditorInstanceId();
     const { unmount } = renderHook(() =>
       useAutoSave(async () => {}, 2000, {
@@ -1606,7 +1760,7 @@ describe("競合と幅変更後の自動保存", () => {
       plainText: draft,
       prosemirror: JSON.parse(doc(draft)),
     });
-    await expect(flushStrictQuiescence()).resolves.toBeUndefined();
+    await expectUnownedDraftFailure();
     unmount();
     await expectUnownedDraftFailure();
   });
