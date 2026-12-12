@@ -328,6 +328,64 @@ describe("applyAiTreePlan — orchestration", () => {
     expect(h.pushed).toBeUndefined();
   });
 
+  const rename: AiTreePlan = {
+    kind: "reorganize",
+    ops: [{ op: "rename", nodeId: "x1", title: "Renamed" }],
+  };
+  const renameContext = ctx({ rootRef: "f", editableIds: new Set(["x1"]) });
+  function setRenameTree(parentId: string) {
+    h.nodes = [
+      mkNode({ id: "f", nodeType: "folder", parentId: null, sortOrder: "a0" }),
+      mkNode({ id: "g", nodeType: "folder", parentId: null, sortOrder: "a1" }),
+      mkNode({ id: "sub", nodeType: "folder", parentId: "f", sortOrder: "a0" }),
+      mkNode({ id: "x1", nodeType: "scene", parentId, sortOrder: "a1" }),
+    ];
+  }
+
+  it("Timelapse 待ち中に配下を出た改名は送信せず要求を解放する", async () => {
+    setRenameTree("f");
+    const genesis = beginTimelapseGenesisBarrier("proj-1");
+    const uuid = vi.spyOn(crypto, "randomUUID");
+    const pending = applyAiTreeDialogPlan(rename, renameContext);
+    const reserved = uuid.mock.results[0]?.value;
+    uuid.mockRestore();
+    expect(reserved).toEqual(expect.any(String));
+    await Promise.resolve();
+    setRenameTree("g");
+    genesis.complete();
+    await expect(pending).rejects.toMatchObject({
+      name: "AiTreePlanError",
+      errors: [{ code: "out_of_scope", opIndex: 0 }],
+    });
+    expect(invoke).not.toHaveBeenCalled();
+    expect(h.pushed).toBeUndefined();
+
+    // 再生成の結果が同じ署名でも、送信前に断った要求を引き継がない。
+    setRenameTree("f");
+    await applyAiTreeDialogPlan({ ...rename }, renameContext);
+    expect(invoke).toHaveBeenCalledOnce();
+    const nextId = (invoke as Mock).mock.calls[0][1].payload.requestId;
+    expect(nextId).toEqual(expect.any(String));
+    expect(nextId).not.toBe(reserved);
+  });
+
+  it("Timelapse 待ち中の配下内の移動は通し、redo は範囲を再検査しない", async () => {
+    setRenameTree("f");
+    const genesis = beginTimelapseGenesisBarrier("proj-1");
+    const pending = applyAiTreeDialogPlan(rename, renameContext);
+    await Promise.resolve();
+    setRenameTree("sub");
+    genesis.complete();
+    await expect(pending).resolves.toMatchObject({ renamedIds: ["x1"] });
+    const history = useGlobalHistoryStore.getState();
+    await history.undo();
+    setRenameTree("g");
+    await history.redo();
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect((invoke as Mock).mock.calls[2][1].payload.redo).toBe(true);
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+  });
+
   it("ダイアログは初回と未確定の再送だけ専用 command を使う", async () => {
     setGroupNodes();
     const ipc = invoke as Mock;

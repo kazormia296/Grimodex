@@ -168,13 +168,9 @@ async function applyAndRecord(
   return result;
 }
 
-async function applyAiTreePlanWithAuthority(
-  plan: AiTreePlan,
-  ctx: ApplyContext,
-  initialCommand: InitialCommand,
-): Promise<{ result: ApplyResult; command: HistoryCommand }> {
+function validateCurrentTree(plan: AiTreePlan, ctx: ApplyContext) {
   const nodes = useTreeStore.getState().nodes;
-  // 生成待ち中に配下を出入りした対象は除く。要求の署名には元の scope を使う。
+  // 生成・送信待ち中に配下を出入りした対象は除く。要求の署名には元の scope を使う。
   let scope = ctx.scope;
   if (scope.editableIds.size) {
     const current = collectDescendants(nodes, scope.rootRef);
@@ -187,6 +183,15 @@ async function applyAiTreePlanWithAuthority(
   }
   const v = validateAiTreePlan(plan, nodes, ctx.projectId, scope);
   if (!v.ok) throw new AiTreePlanError(v.errors);
+  return { nodes, v };
+}
+
+async function applyAiTreePlanWithAuthority(
+  plan: AiTreePlan,
+  ctx: ApplyContext,
+  initialCommand: InitialCommand,
+): Promise<{ result: ApplyResult; command: HistoryCommand }> {
+  const { nodes, v } = validateCurrentTree(plan, ctx);
 
   // A deterministic placeholder pass proves that every placement is resolvable
   // before reserving a durable request identity. No Native call can have run at
@@ -431,6 +436,14 @@ async function applyAiTreePlanWithAuthority(
         writesAuthorityProtectedField:
           authorityContext.writesAuthorityProtectedField,
       });
+      if (!redo) {
+        try {
+          validateCurrentTree(plan, ctx);
+        } catch (error) {
+          pendingInitialTreePlanAttempts.release(initialRequest);
+          throw error;
+        }
+      }
       let nativeResponseReceived = false;
       try {
         const rawReceipt = await invoke(
