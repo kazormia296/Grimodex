@@ -19,6 +19,7 @@ import type {
   NewCodexEntry,
 } from "./api";
 import { CodexVersionConflictError } from "./occ";
+import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import { historyStepVersions, stopHistoryLinking } from "./historyVersionLink";
 import { returnedWrittenVersionOf, writtenVersionOf } from "./writtenVersion";
 import { announceOwnWrite } from "./announceOwnWrite";
@@ -268,6 +269,7 @@ interface CodexState {
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
       authority?: MutationAuthority;
+      draft?: NonNullable<Parameters<typeof updateCodexEntry>[3]>["draft"];
       /** editor の autosave が開いた capture hold。api が引き取る（EAR-12）。 */
       ownSaveCapture?: TimelapseOwnSaveCapture;
     },
@@ -993,6 +995,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         data,
         {
           baseVersion: options?.baseVersion ?? before?.version ?? 0,
+          ...(options?.draft ? { draft: options.draft } : {}),
           ...(options?.timelapseDocument
             ? { timelapseDocument: options.timelapseDocument }
             : {}),
@@ -1008,6 +1011,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           : SAVE_NOT_PERSISTED;
       }
       if (!updated) {
+        if (options?.draft && !Object.keys(data).length)
+          return SAVE_NOT_PERSISTED;
         toast.error(i18next.t("codex.store.updateFailed"));
         debugLog.warn("CodexStore", `updateText target missing: ${id}`);
         return SAVE_NOT_PERSISTED;
@@ -1020,6 +1025,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     } catch (e) {
       if (authority && !isCurrentMutationAuthority(authority))
         return notPersistedBecause(e);
+      if (e instanceof AlreadyNotifiedSaveError) return notPersistedBecause(e);
       if (e instanceof CodexVersionConflictError) {
         // 非破壊: store も timelapse も触らず、呼び出し側に再読み込みを促す。
         codexEditConflictHandler(id);

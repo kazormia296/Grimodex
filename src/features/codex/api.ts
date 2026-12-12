@@ -395,6 +395,12 @@ function codexUpdateCanonicalPayload(
 
 interface CodexEntryUpdateOptions {
   baseVersion?: number;
+  /** 詳細欄の今回の patch に限った送出記録。IPC には載せない。 */
+  draft?: {
+    filter: (current: CodexEntry) => void;
+    dispatched: boolean;
+    receipt?: number;
+  };
   suppressImeExport?: boolean;
   writeContext?: CanonicalWriteContext;
   /** Only the scan import passes this (see `runScanStagingMutation`). */
@@ -456,9 +462,12 @@ async function commitCodexEntryUpdate(
   }
   const baseVersion = opts?.baseVersion ?? current.version;
   const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
+  const draft = opts?.draft;
+  draft?.filter(current);
+  if (draft && !Object.keys(data).length) return null;
   let result: NativeCodexWriteResult;
   try {
-    result = await invoke<NativeCodexWriteResult>("codex_update", {
+    const request = {
       payload: {
         ...writeContext,
         canonicalPayload: codexUpdateCanonicalPayload(
@@ -513,7 +522,39 @@ async function commitCodexEntryUpdate(
         authorshipSpans: null,
         authorshipSpanLanes: null,
       },
-    });
+    };
+    if (draft) {
+      const sent = await invoke<NativeCodexWriteResult | null>(
+        "codex_update",
+        request,
+        {
+          allow: () => {
+            // IPC の列で待つ間にも概要だけが失効し得る。Feed と送信欄を揃える。
+            draft.filter(current);
+            if (!Object.keys(data).length) return false;
+            if (
+              request.payload.summary !== undefined &&
+              data.summary === undefined
+            ) {
+              delete request.payload.summary;
+              request.payload.canonicalPayload = codexUpdateCanonicalPayload(
+                current,
+                data,
+                writeContext.origin,
+              );
+            }
+            draft.dispatched = true;
+            return true;
+          },
+          cancelledValue: null,
+        },
+      );
+      if (!sent) return null;
+      result = sent;
+      draft.receipt = result.version;
+    } else {
+      result = await invoke<NativeCodexWriteResult>("codex_update", request);
+    }
   } catch (error) {
     const message = String(error);
     if (message.toLowerCase().includes("version conflict")) {

@@ -483,6 +483,55 @@ describe("DetailsTab Base の概要生成", () => {
     );
   });
 
+  it.each(["本文入力", "中央同期", "読取専用", "項目変更", "閉鎖", "改名"])(
+    "生成後の%sで遅い応答から概要を変更しない",
+    async (action) => {
+      let finish!: (value: string) => void;
+      generate.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      const onSummaryChange = vi.fn();
+      const props = {
+        entry: base,
+        summary: "",
+        draftContextModeRef: { current: base.contextMode },
+        onSummaryChange,
+        onContentChange: vi.fn(),
+        onExternalSync: vi.fn(),
+      };
+      const view = render(<DetailsTab {...props} />);
+      fireEvent.click(screen.getByTestId(buttonId));
+      if (action === "閉鎖") view.unmount();
+      else if (action === "本文入力" || action === "中央同期") {
+        const local = action === "本文入力";
+        fireEvent.click(
+          screen.getByTestId(
+            local ? "mock-content-change" : "mock-external-content",
+          ),
+        );
+        expect(
+          local ? props.onContentChange : props.onExternalSync,
+        ).toHaveBeenCalledOnce();
+      } else {
+        view.rerender(
+          <DetailsTab
+            {...props}
+            readOnly={action === "読取専用"}
+            entry={{
+              ...base,
+              id: action === "項目変更" ? "other" : base.id,
+              name: action === "改名" ? "new" : base.name,
+            }}
+          />,
+        );
+      }
+      await act(async () => finish("G"));
+      expect(onSummaryChange).not.toHaveBeenCalled();
+    },
+  );
+
   it("生成中に概要を入力して消しても二度送らない", async () => {
     let finish!: (value: string) => void;
     generate.mockReturnValueOnce(

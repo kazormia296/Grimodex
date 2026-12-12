@@ -958,6 +958,14 @@ export function DetailsTab({
   // プレビューsummary（プレビューモードのみ）
   const baseSummary = summary;
   const generation = useRef(0);
+  // 親は本文を ref に持つ。打鍵・中央同期から親の再描画までの間も同じ本文を参照する。
+  const baseContent = useRef(entry.content);
+  useLayoutEffect(() => {
+    if (baseContent.current !== entry.content) {
+      baseContent.current = entry.content;
+      generation.current++;
+    }
+  }, [entry.content]);
   useLayoutEffect(() => {
     const invalidate = () => {
       generation.current++;
@@ -972,10 +980,10 @@ export function DetailsTab({
   }, [
     entry.id,
     entry.projectId,
-    entry.version,
-    entry.summary,
-    entry.content,
+    entry.name,
+    // 既に表示していた入力の保存完了（版・保存列の変更）は新しい入力ではない。
     summary,
+    hideGenerateSummary,
     contentReloadToken,
     readOnly,
     isActivePhaseSummaryMode,
@@ -1074,6 +1082,8 @@ export function DetailsTab({
       });
       schedulePhaseContentSave();
     } else {
+      generation.current++;
+      baseContent.current = newContent;
       onContentChange(newContent, timelapseDocument);
     }
   };
@@ -1091,11 +1101,16 @@ export function DetailsTab({
     clearPhaseDirtyIfSettled(activePhaseId);
   }, [activePhaseId, clearPhaseDirtyIfSettled]);
 
+  const handleBaseExternalSync = (content: string) => {
+    generation.current++;
+    baseContent.current = content;
+    onExternalSync?.(content);
+  };
   const contentExternalSync = isPreviewMode
     ? undefined
     : isActivePhaseContentMode
       ? handlePhaseExternalSync
-      : onExternalSync;
+      : handleBaseExternalSync;
   const contentLiveDocumentKey = isPreviewMode
     ? null
     : isActivePhaseContentMode
@@ -1220,7 +1235,9 @@ export function DetailsTab({
                 const started = generation.current;
                 setIsGenerating(true);
                 try {
-                  const plainText = extractPlainText(entry.content ?? "{}");
+                  const plainText = extractPlainText(
+                    baseContent.current ?? "{}",
+                  );
                   const generated = await generateSynopsisFromContent(
                     entry.name,
                     plainText,

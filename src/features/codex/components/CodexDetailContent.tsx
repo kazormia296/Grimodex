@@ -35,6 +35,7 @@ import { useAutoSave } from "@/hooks/useAutoSave";
 import { useCompositionActivity } from "@/hooks/useCompositionActivity";
 import { useCodexStore } from "../codexStore";
 import { writtenVersionOf } from "../writtenVersion";
+import { CodexVersionConflictError } from "../occ";
 import { parseAliases } from "../codexMatcher";
 import {
   deriveReading,
@@ -465,20 +466,25 @@ function OwnedCodexDetail({
   const enqueueVersionedWrite = useCallback(
     <T extends VersionedSaveOutcome | null>(
       writer: (baseVersion: number) => Promise<T>,
-      writesBody: boolean,
+      patch: Parameters<typeof update>[1],
     ) => {
       queuedWritesRef.current += 1;
       const saveGeneration = editGenerationRef.current;
       let baseVersion = loadedVersionRef.current;
       const run = writeTailRef.current
         .catch(() => {})
-        .then(() => writer((baseVersion = loadedVersionRef.current)))
+        .then(() => {
+          baseVersion = draftBase.versionFor(patch, loadedVersionRef.current);
+          return writer(baseVersion);
+        })
         .then(
           (outcome) => {
             queuedWritesRef.current -= 1;
             if (!ownsDraft()) return outcome;
             if (outcome?.persisted) {
-              loadedVersionRef.current = outcome.version;
+              // 同値を確認できた欄だけで版を飛び越えた場合、未確認の本文まで進めない。
+              if (loadedVersionRef.current === baseVersion)
+                loadedVersionRef.current = outcome.version;
               announcePersistedBinding(
                 documentKey,
                 editorInstanceIdRef.current,
@@ -490,7 +496,7 @@ function OwnedCodexDetail({
                 },
                 undefined,
                 undefined,
-                writesBody ? undefined : baseVersion,
+                patch.content === undefined ? baseVersion : undefined,
                 baseVersion,
               );
             }
@@ -524,7 +530,7 @@ function OwnedCodexDetail({
       );
       return run;
     },
-    [documentKey, entry.id, ownsDraft],
+    [documentKey, draftBase, entry.id, ownsDraft],
   );
 
   useEffect(() => {
@@ -756,7 +762,8 @@ function OwnedCodexDetail({
             })
           : undefined;
       const generation = summaryGeneration.current;
-      const summaryIsCurrent = () => generation === summaryGeneration.current;
+      const summaryIsCurrent = () =>
+        !draftBase.superseded && generation === summaryGeneration.current;
       try {
         const outcome = await enqueueVersionedWrite(async (baseVersion) => {
           try {
@@ -771,9 +778,23 @@ function OwnedCodexDetail({
                 settledSummaryGeneration.current = generation;
               return null;
             }
+            const attempt = {
+              dispatched: false,
+              receipt: undefined as number | undefined,
+              filter: (current: CodexEntry) => {
+                if (!ownsDraft()) throw new Error("Codex draft owner changed");
+                draftBase.verify(
+                  patch,
+                  current,
+                  baseVersion,
+                  summaryIsCurrent(),
+                );
+              },
+            };
             const result = await updateText(entry.id, patch, {
               authority,
               baseVersion,
+              draft: attempt,
               ...(data.content !== undefined && timelapseDocumentRef.current
                 ? { timelapseDocument: timelapseDocumentRef.current }
                 : {}),
@@ -781,24 +802,33 @@ function OwnedCodexDetail({
               ...(capture ? { ownSaveCapture: capture } : {}),
             });
             if (result.persisted) {
-              if (!result.reread) draftBase.wrote(patch, result.version);
-              else if (result.reread.version === result.version) {
-                draftBase.load(
-                  result.reread,
-                  Object.keys(patch) as Array<keyof typeof patch>,
-                );
-              } else if (patch.summary !== undefined)
-                draftBase.summaryVersion = null;
-              if (data.summary !== undefined && summaryIsCurrent())
-                settledSummaryGeneration.current = generation;
+              draftBase.wrote(patch, result.version, result.reread);
+            } else if (
+              attempt.dispatched &&
+              !(
+                result.cause instanceof CodexVersionConflictError &&
+                result.cause.nativeMismatch
+              )
+            ) {
+              for (const field of Object.keys(patch) as Array<
+                keyof typeof patch
+              >)
+                draftBase.uncertain.set(field, attempt.receipt);
             }
-            return result;
+            const skipped = Object.keys(patch).length === 0;
+            if (
+              (result.persisted || skipped) &&
+              data.summary !== undefined &&
+              summaryIsCurrent()
+            )
+              settledSummaryGeneration.current = generation;
+            return skipped ? null : result;
           } finally {
             // api に届いた場合は内側で release 済み（冪等）。届かない経路
             // （store の早期 return、例外）の release の owner はここと下の finally。
             capture?.release();
           }
-        }, data.content !== undefined);
+        }, data);
         if (outcome && !outcome.persisted) {
           throw new AlreadyNotifiedSaveError(
             `codex text save not persisted: ${entry.id}`,
@@ -816,6 +846,7 @@ function OwnedCodexDetail({
       enqueueVersionedWrite,
       entry.id,
       entry.projectId,
+      ownsDraft,
       updateText,
     ],
   );
@@ -834,7 +865,6 @@ function OwnedCodexDetail({
       // 中央の保存が拒まれ続ける。改名の波及の前に、詳細欄の未保存（要約・メモ・本文）を
       // 先に保存し切る（handleNameBlur）ので、詳細欄の本文が中央の保存より後に版を進めて、
       // 波及が詳細欄の未保存の本文を上書きする、という並びは成り立たない。
-      const writesBody = patch.content !== undefined;
       const write = enqueueVersionedWrite(async (baseVersion) => {
         // 列で待つ間にタグが変わったら、古い集合ではなく最後の集合を送る。
         if (patch.tagsCache !== undefined) {
@@ -856,7 +886,7 @@ function OwnedCodexDetail({
           pendingStructuralPatchRef.current = pending;
         }
         return outcome;
-      }, writesBody);
+      }, patch);
       return trackPendingEditorWrite(write);
     },
     [draftBase, enqueueVersionedWrite, entry.id, markDirty, update],
@@ -1128,6 +1158,7 @@ function OwnedCodexDetail({
       entry.id,
     ]),
     base: draftBase,
+    writeTail: writeTailRef,
     ownsDraft,
   };
   useCodexFieldDraft({
@@ -1199,6 +1230,7 @@ function OwnedCodexDetail({
       ) {
         local.add(field);
         draftBase.restored.delete(field);
+        if (draftBase.uncertain.has(field)) draftBase.load(latest, [field]);
       } else {
         draftBase.restored.add(field);
       }
@@ -1278,7 +1310,15 @@ function OwnedCodexDetail({
         ...(local.has("summary") && { summary }),
         ...(local.has("notes") && { notes }),
       };
-      if (Object.keys(texted).length > 0) await persistTextPatch(texted);
+      if (Object.keys(texted).length > 0) {
+        const direct = persistTextPatch(texted);
+        for (const field of local) draftBase.direct.set(field, direct);
+        try {
+          await direct;
+        } finally {
+          for (const field of local) draftBase.direct.delete(field);
+        }
+      }
       // 書けた分の予約だけを捨てる（失敗した時と、待つ間の入力は予約に残る）。
       if (local.has("summary") && summaryGeneration.current === generation) {
         cancelSummarySave();
@@ -1663,6 +1703,12 @@ function OwnedCodexDetail({
     setSummary(value);
     summaryRef.current = value;
     draftBase.edited.add("summary");
+    // 再表示の前に予約した同じ欄の古い入力も、未送出なら送らない。
+    let previous = draftBase.previous.get("summary");
+    while (previous) {
+      previous.superseded = true;
+      previous = previous.previous.get("summary");
+    }
     markDirty();
     if (
       queuedWritesRef.current === 0 &&

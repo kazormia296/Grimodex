@@ -24,6 +24,7 @@ import { _resetRetainedEditorRecoveryDraftsForTests } from "@/features/editor/ed
 import { useProjectStore } from "@/features/project/projectStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import i18next from "@/lib/i18n";
+import { enqueueIpc } from "@/lib/ipcQueue";
 import { useTabStore } from "@/features/editor/tabStore";
 import { EditorContextMenu } from "@/features/editor/EditorContextMenu";
 import { EditorPane } from "@/features/editor/EditorPane";
@@ -44,6 +45,7 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { HistoryButtons } from "@/features/history/HistoryButtons";
 import { CodexManagementPanel } from "./CodexManagementPanel";
+import { CodexDetailContent } from "./components/CodexDetailContent";
 import "@/application/composition/runtimeStoreComposition";
 import {
   startExternalWriteFeed,
@@ -86,6 +88,7 @@ type Write = { base: number; ok: boolean; sent: Record<string, unknown> };
 type Append = { opType: string; entityId: string; payload: string };
 let log: Write[];
 let previousToasts: Set<ReturnType<typeof toast.getHistory>[number]>;
+let beforeEntryRead: (() => Promise<void>) | undefined;
 let afterWrite: (() => void) | undefined;
 let holdReply: Promise<void> | undefined;
 let summaryReply: Promise<string> | undefined;
@@ -205,6 +208,7 @@ const row = () =>
 beforeEach(async () => {
   db = new sqlite.DatabaseSync(":memory:");
   log = [];
+  beforeEntryRead = undefined;
   afterWrite = undefined;
   holdReply = undefined;
   summaryReply = undefined;
@@ -264,6 +268,12 @@ beforeEach(async () => {
         },
       ) => {
         if (command === "db_execute") {
+          if (
+            beforeEntryRead &&
+            args?.sql?.includes('from "codex_entries"') &&
+            args.params?.includes(entry.id)
+          )
+            await beforeEntryRead();
           try {
             const statement = db.prepare(args?.sql ?? "");
             const params = args?.params ?? [];
@@ -749,8 +759,8 @@ it.each([
   },
 );
 
-it("概要を表示上の元の値に戻して開き直しても raw と版と Feed を保つ", async () => {
-  const raw = JSON.stringify({
+const marked = (text: string) =>
+  JSON.stringify({
     type: "doc",
     content: [
       {
@@ -758,13 +768,387 @@ it("概要を表示上の元の値に戻して開き直しても raw と版と F
         content: [
           {
             type: "text",
-            text: "A\r\nA",
+            text,
             marks: [{ type: "authorship", attrs: { source: "ai" } }],
           },
         ],
       },
     ],
   });
+
+const detailKey = { kind: "codex", id: entry.id, phaseId: null } as const;
+const dirty = () => useEditorSessionStore.getState().isDocumentDirty(detailKey);
+function conflict() {
+  act(() => {
+    useExternalWriteStore.getState().pushConflict({
+      documentKey: detailKey,
+      sceneId: entry.id,
+      domain: "codex",
+      opType: "codex.update",
+      entityId: entry.id,
+    });
+  });
+}
+
+function failReread() {
+  afterWrite = () => {
+    afterWrite = undefined;
+    beforeEntryRead = async () => {
+      beforeEntryRead = undefined;
+      throw new Error("reread failed");
+    };
+  };
+}
+
+function pauseRead(n: number) {
+  const gate = deferred<void>();
+  let reached = false;
+  beforeEntryRead = async () => {
+    if (--n !== 0) return;
+    beforeEntryRead = undefined;
+    reached = true;
+    await gate.promise;
+  };
+  return {
+    wait: () => waitFor(() => expect(reached).toBe(true)),
+    resume: () => gate.resolve(),
+  };
+}
+
+it.each([false, true])(
+  "IPC 前の2回目の読取り中に表示を戻しても raw・版・Feed 不変 (再表示=%s)",
+  async (reopen) => {
+    const raw = marked("A\r\nA");
+    db.prepare("UPDATE codex_entries SET summary=?").run(raw);
+    await open("summary");
+    const read = pauseRead(2);
+    await edit("summary", "B");
+    const saving = flushAllAutoSaves();
+    await read.wait();
+    if (reopen) await reopenDetail(entry.name);
+    await edit("summary", "C");
+    await edit("summary", "A\nA");
+    await act(async () => {
+      read.resume();
+      await saving;
+    });
+    await flush();
+    expect(log).toEqual([]);
+    expect(row()).toMatchObject({ summary: raw, version: 0 });
+    expect(db.prepare("SELECT count(*) AS n FROM change_events").get()?.n).toBe(
+      0,
+    );
+    expect(dirty()).toBe(false);
+  },
+);
+
+it("IPC 列へ登録後も実送出前なら概要を取り消せる", async () => {
+  const raw = marked("A");
+  db.prepare("UPDATE codex_entries SET summary=?").run(raw);
+  await open("summary");
+  const gate = deferred<void>();
+  let slots: Promise<void>[] = [];
+  let reads = 0;
+  beforeEntryRead = async () => {
+    if (++reads !== 2) return;
+    // API が読取り結果を受け取る前に IPC の空き枠を使い切る。
+    slots = Array.from({ length: 4 }, () =>
+      enqueueIpc("hold", () => gate.promise, null),
+    );
+  };
+  await edit("summary", "B");
+  const saving = flushAllAutoSaves();
+  try {
+    await waitFor(() => expect(slots).toHaveLength(4));
+    await edit("summary", "A");
+  } finally {
+    gate.resolve();
+    await Promise.all(slots);
+  }
+  await act(async () => saving);
+  expect(log).toEqual([]);
+  expect(row()).toMatchObject({ summary: raw, version: 0 });
+  expect(dirty()).toBe(false);
+});
+
+it("2回目の読取りで同じ版の別の raw になったら下書きと保存値を両方残す", async () => {
+  db.prepare("UPDATE codex_entries SET summary='A'").run();
+  await open("summary");
+  const read = pauseRead(2);
+  await edit("summary", "B");
+  const saving = flushAllAutoSaves();
+  await read.wait();
+  const raw = marked("X");
+  db.prepare("UPDATE codex_entries SET summary=?").run(raw);
+  await act(async () => {
+    read.resume();
+    await expect(saving).rejects.toThrow();
+  });
+  expect(log).toEqual([]);
+  expect(row()).toMatchObject({ summary: raw, version: 0 });
+  expect(summaryInput()).toHaveValue("B");
+  expect(dirty()).toBe(true);
+  await click(screen.getByTestId("external-edit-reload"));
+  expect(summaryInput()).toHaveValue("X");
+  expect(dirty()).toBe(false);
+});
+
+it("中央の保持の直送も、再表示して元に戻したら未送出の概要を捨てる", async () => {
+  const raw = marked("A");
+  db.prepare("UPDATE codex_entries SET summary=?").run(raw);
+  const show = () =>
+    render(
+      <CodexDetailContent
+        entry={{ ...entry, summary: raw }}
+        center="mounted"
+        onDelete={() => {}}
+      />,
+    );
+  const old = show();
+  await edit("summary", "B");
+  conflict();
+  const read = pauseRead(3);
+  await click(within(detail()).getByTestId("external-edit-keep"));
+  await read.wait();
+  old.unmount();
+  show();
+  await edit("summary", "C");
+  await edit("summary", "A");
+  await act(async () => read.resume());
+  await waitFor(() =>
+    expect(within(detail()).queryByTestId("external-edit-conflict")).toBeNull(),
+  );
+  expect(log.some(({ sent }) => "summary" in sent)).toBe(false);
+  await flush();
+  expect(row().summary).toBe(raw);
+  expect(summaryInput()).toHaveValue("A");
+  expect(dirty()).toBe(false);
+});
+
+it("中央の保持で IPC 前に取り消した概要はメモの patch と Feed に混ぜない", async () => {
+  const raw = marked("A");
+  db.prepare("UPDATE codex_entries SET summary=?").run(raw);
+  await open("central");
+  await edit("summary", "B");
+  await edit("notes", "N");
+  await click(screen.getByTestId("detail-tab-details"));
+  conflict();
+  const read = pauseRead(3); // 保持の読取り、prepare、API
+  await click(within(detail()).getByTestId("external-edit-keep"));
+  await read.wait();
+  await edit("summary", "A");
+  await act(async () => read.resume());
+  await waitFor(() =>
+    expect(within(detail()).queryByTestId("external-edit-conflict")).toBeNull(),
+  );
+  expect(log[0]?.sent).not.toHaveProperty("summary");
+  await flush();
+  // 詳細欄のメモを確定してから、保持を委譲された中央が本文を保存する。
+  expect(log).toEqual([
+    { base: 0, ok: true, sent: { notes: row().notes } },
+    { base: 1, ok: true, sent: { content: row().content } },
+  ]);
+  expect(stored("notes")).toBe("N");
+  expect(stored("content")).toBe(beforeBody);
+  expect(row()).toMatchObject({ summary: raw, version: 2 });
+  const events = db
+    .prepare("SELECT payload FROM change_events ORDER BY sequence")
+    .all();
+  expect(
+    events.map(({ payload }) => JSON.parse(String(payload)).fields),
+  ).toEqual([["notes"], ["content"]]);
+  expect(dirty()).toBe(false);
+});
+
+it.each([false, true])(
+  "確定後の再読だけ失敗しても A への編集を残す (応答前の入力=%s)",
+  async (during) => {
+    db.prepare("UPDATE codex_entries SET summary='A', version=1").run();
+    await open("summary");
+    const gate = deferred<void>();
+    holdReply = gate.promise;
+    failReread();
+    await edit("summary", "B");
+    const saving = flushAllAutoSaves();
+    await waitFor(() =>
+      expect(row()).toMatchObject({ summary: "B", version: 2 }),
+    );
+    if (during) await edit("summary", "A");
+    await act(async () => {
+      gate.resolve();
+      await expect(saving).rejects.toThrow("not persisted");
+    });
+    if (!during) await edit("summary", "A");
+    expect(dirty()).toBe(true);
+    await flush();
+    expect(row()).toMatchObject({ summary: "A", version: 3 });
+    expect(log.at(-1)).toEqual({ base: 2, ok: true, sent: { summary: "A" } });
+    expect(dirty()).toBe(false);
+    await reopenDetail(entry.name);
+    expect(summaryInput()).toHaveValue("A");
+  },
+);
+
+it("確定していないと分かる OCC 拒否の後は、表示を元に戻した概要を保持で上書きしない", async () => {
+  db.prepare("UPDATE codex_entries SET summary='A'").run();
+  await open("summary");
+  advanceOutside("summary", "X");
+  await edit("summary", "B");
+  await act(async () => {
+    await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+  });
+  expect(log).toEqual([{ base: 0, ok: false, sent: { summary: "B" } }]);
+  await edit("summary", "A");
+  conflict();
+  await click(screen.getByTestId("external-edit-keep"));
+  await flush();
+  expect(row()).toMatchObject({ summary: "X", version: 1 });
+  expect(summaryInput()).toHaveValue("X");
+  expect(dirty()).toBe(false);
+});
+
+it("送出後に receipt を失ったら旧土台で取り消さず、競合を保持で解決する", async () => {
+  db.prepare("UPDATE codex_entries SET summary='A', version=1").run();
+  await open("summary");
+  afterWrite = () => {
+    afterWrite = undefined;
+    throw new Error("missing receipt");
+  };
+  await edit("summary", "B");
+  await act(async () => {
+    await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+  });
+  expect(row()).toMatchObject({ summary: "B", version: 2 });
+  await edit("summary", "A");
+  expect(dirty()).toBe(true);
+  await act(async () => {
+    await expect(flushAllAutoSaves()).rejects.toThrow();
+  });
+  expect(log).toHaveLength(1);
+  await click(screen.getByTestId("external-edit-keep"));
+  await flush();
+  expect(row()).toMatchObject({ summary: "A", version: 3 });
+  expect(dirty()).toBe(false);
+});
+
+it.each(["先に戻す", "応答後に戻す", "再読失敗", "再離脱"])(
+  "退避元の B の応答待ちで再表示し C→A と編集する（%s）",
+  async (order) => {
+    db.prepare("UPDATE codex_entries SET summary='A', version=1").run();
+    await open("summary");
+    const gate = deferred<void>();
+    holdReply = gate.promise;
+    if (order === "再読失敗") failReread();
+    await edit("summary", "B");
+    await act(async () => useCodexStore.getState().setSelectedEntry(null));
+    await waitFor(() =>
+      expect(row()).toMatchObject({ summary: "B", version: 2 }),
+    );
+    await openDetail(1);
+    expect(summaryInput()).toHaveValue("A");
+    await edit("summary", "C");
+    if (order !== "応答後に戻す") await edit("summary", "A");
+    if (order === "再離脱") {
+      await act(async () => useCodexStore.getState().setSelectedEntry(null));
+    }
+    await act(async () => gate.resolve());
+    if (order === "応答後に戻す") {
+      expect(summaryInput()).toHaveValue("C");
+      await edit("summary", "A");
+    }
+    if (order !== "再離脱") {
+      expect(summaryInput()).toHaveValue("A");
+      expect(dirty()).toBe(true);
+    }
+    await flush();
+    expect(log).toEqual([
+      { base: 1, ok: true, sent: { summary: "B" } },
+      { base: 2, ok: true, sent: { summary: "A" } },
+    ]);
+    expect(row()).toMatchObject({ summary: "A", version: 3 });
+    expect(dirty()).toBe(false);
+    await reopenDetail(entry.name);
+    expect(summaryInput()).toHaveValue("A");
+  },
+);
+
+it.each(["content", "notes"] as const)(
+  "再読の追越し後も %s は送った値が土台になり、戻して保持できる",
+  async (field) => {
+    await open(field);
+    await edit(field, "A");
+    await flush();
+    const original = row()[field];
+    afterWrite = () => {
+      afterWrite = undefined;
+      advanceOutside("summary", "X");
+    };
+    await edit(field, "B");
+    await flush();
+    expect(stored(field)).toBe("B");
+    expect(row().version).toBe(3);
+    expect.soft(dirty()).toBe(false);
+    await edit(field, "A");
+    conflict();
+    await click(screen.getByTestId("external-edit-keep"));
+    await flush();
+    expect(row()).toMatchObject({
+      [field]: original,
+      version: 4,
+      summary: "X",
+    });
+    expect(log.at(-1)).toEqual({
+      base: 3,
+      ok: true,
+      sent: { [field]: original },
+    });
+    expect(dirty()).toBe(false);
+    await reopenDetail(entry.name);
+    if (field === "notes")
+      await click(screen.getByTestId("detail-tab-research"));
+    await waitFor(() => expect(editorIn(detail())?.getText()).toBe("A"));
+  },
+);
+
+it.each([1, 2])(
+  "保存先が同値なら概要だけ次の照合版を進める（読取り%d）",
+  async (n) => {
+    db.prepare("UPDATE codex_entries SET summary='A', version=1").run();
+    await open("summary");
+    const read = pauseRead(n);
+    await edit("summary", "B");
+    const saving = flushAllAutoSaves();
+    await read.wait();
+    const raw = marked("B");
+    const outside = entry.content!.replace(beforeBody, "X");
+    db.prepare("UPDATE codex_entries SET version=2, summary=?, content=?").run(
+      raw,
+      outside,
+    );
+    await act(async () => {
+      read.resume();
+      await expect(saving).resolves.toBeUndefined();
+    });
+    expect(log).toEqual([]);
+    expect(row()).toMatchObject({ version: 2, summary: raw });
+    expect(dirty()).toBe(false);
+    await edit("summary", "C");
+    await act(async () => {
+      await expect(flushAllAutoSaves()).resolves.toBeUndefined();
+    });
+    expectSaved(0, 2, { summary: "C" });
+    expect(row()).toMatchObject({ version: 3, summary: "C" });
+    await edit("content", "D");
+    await act(async () => {
+      await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+    });
+    expect(log.at(-1)).toMatchObject({ base: 1, ok: false });
+    expect(stored("content")).toBe("X");
+  },
+);
+
+it("概要を表示上の元の値に戻して開き直しても raw と版と Feed を保つ", async () => {
+  const raw = marked("A\r\nA");
   db.prepare("UPDATE codex_entries SET summary=? WHERE id=?").run(
     raw,
     entry.id,
@@ -820,6 +1204,48 @@ it.each([false, true])(
         .getState()
         .isDocumentDirty({ kind: "codex", id: entry.id, phaseId: null }),
     ).toBe(outside);
+  },
+);
+
+it.each(["概要を消去", "別欄を保存", "本文を編集"])(
+  "生成の後に%s：開始済みの保存では破棄せず、新しい入力では破棄する",
+  async (order) => {
+    await useProjectStore.getState().refreshProjects();
+    if (order === "概要を消去")
+      db.prepare("UPDATE codex_entries SET summary='A'").run();
+    await open("summary");
+    if (order === "概要を消去") await edit("summary", "");
+    if (order === "別欄を保存") {
+      await edit("notes", "N");
+      await click(screen.getByTestId("detail-tab-details"));
+    }
+    const reply = deferred<string>();
+    summaryReply = reply.promise;
+    await click(screen.getByTestId("codex-generate-summary"));
+    await waitFor(() => expect(summaryRequests).toBe(1));
+    if (order === "本文を編集") {
+      await edit("content", "D");
+      expect(log).toEqual([]);
+    } else {
+      await waitFor(() => expect(row().version).toBe(1), { timeout: 4000 });
+      await waitFor(() => expect(dirty()).toBe(false));
+    }
+    await act(async () => reply.resolve("G"));
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId<HTMLButtonElement>("codex-generate-summary")
+          ?.disabled,
+      ).not.toBe(true),
+    );
+    const expected = order === "本文を編集" ? "" : "G";
+    expect.soft(summaryInput().value).toBe(expected);
+    await flush();
+    expect(row().summary).toBe(expected);
+    if (order === "本文を編集") {
+      expect(stored("content")).toBe("D");
+      expect(log.some(({ sent }) => "summary" in sent)).toBe(false);
+    } else
+      expect(log.at(-1)).toEqual({ base: 1, ok: true, sent: { summary: "G" } });
   },
 );
 
