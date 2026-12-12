@@ -11,6 +11,7 @@ import type {
 
 import {
   BACKEND_EVENT_CHANNEL_ALLOWLIST,
+  bindCanonicalAuthorityContext,
   classifyKnownIpcError,
   clampZoomFactor,
   dispatchInvoke,
@@ -4417,6 +4418,50 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     ).resolves.toEqual({ ok: true, value: undoResult });
     expect(aiTreePlanApply).toHaveBeenCalledExactlyOnceWith(applyPayload);
     expect(aiTreePlanUndo).toHaveBeenCalledExactlyOnceWith(undoPayload);
+
+    const command = "ai_tree_dialog_apply";
+    const dialog = bindCanonicalAuthorityContext(
+      {
+        ...applyPayload,
+        creates: [{ ...applyPayload.creates[0], tempId: "tmp:s" }],
+        ops: [
+          {
+            op: "create",
+            tempId: "tmp:s",
+            nodeType: "scene",
+            title: "Opening",
+            parentRef: null,
+          },
+        ],
+      },
+      "interactive-agent-command",
+    );
+    const dispatch = (payload: Record<string, unknown>) =>
+      dispatchInvoke(command, { payload }, { backend, shell: noShell });
+    expect(await dispatch(dialog)).toEqual({ ok: true, value: applyResult });
+    expect(aiTreePlanApply).toHaveBeenLastCalledWith(dialog);
+    for (const invalid of [
+      applyPayload,
+      { ...dialog, ops: [] },
+      bindCanonicalAuthorityContext(dialog, "human-direct"),
+      bindCanonicalAuthorityContext(
+        { ...dialog, ...undoPayload, redo: true, origin: "redo" },
+        "history-replay",
+      ),
+    ]) {
+      expect((await dispatch(invalid)).ok).toBe(false);
+    }
+    expect(aiTreePlanApply).toHaveBeenCalledTimes(2);
+    expect(
+      await dispatchInvoke(
+        command,
+        { payload: dialog },
+        { backend: null, shell: noShell },
+      ),
+    ).toMatchObject({
+      ok: false,
+      error: expect.stringContaining(IPC_BACKEND_UNAVAILABLE_MARKER),
+    });
   });
 
   it("renderer aggregate writes は typed payload を native へ明示写像する", async () => {
@@ -7918,6 +7963,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "ai_audit_append_batch",
       "ai_audit_read_snapshot",
       "ai_audit_verify",
+      "ai_tree_dialog_apply",
       "ai_tree_plan_apply",
       "ai_tree_plan_undo",
       "author_memory_note_get",

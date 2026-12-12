@@ -634,3 +634,20 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
     - 記録の旗が開くと、許可が無く Mastra の免除にも当たらず、空の route は `history-replay` でもないので、IPC 契約の検査より前に台帳の受付 `ledger?.assertAdmitted(canonicalArgs)` が `AGENT_LEDGER_RUN_UNAVAILABLE` で拒む（ipc.ts:2374、agentLedgerSettle.ts:158-168）。
   - 台帳との関係：記録の旗で拒否地点と理由は変わるが、**どちらでも人手の通常適用は通らない（コードの読み。実画面と同じ入力での往復は未確認。537 の spec で確認する）。** したがって **6 の対象外に人手を足す必要はない／足してはいけない**（新しい authority になる）。ただし「画面の人手の適用を通す」直しを将来入れる（Main が人手用の許可を発行する等）なら、その許可は台帳の `bound` を持たないので、記録の旗が開く前に台帳の免除の設計が要る。
   - 別件（A3 の外、製品の不具合の疑い）：AGENT_TOOL_COMMANDS への `apply_ai_tree_plan` の登録は #532（2026-08-16）。人手の通常適用の確認には、許可も `origin` も付けずに実際の画面から Main に渡る入力を使う。
+
+### DR-A3R-33 人手の「AI でアウトライン生成」の初回適用
+
+- **決定（利用者の回答、問214）：** 初回適用は専用の入口 `ai_tree_dialog_apply` で通す。確認ダイアログは足さず、取り消しは undo。新しい画面の文言はない。
+- **事実：** 画面の初回適用は `origin` を転記せず、許可（`agentAuthorityCapability`）もない。Main の契約検査が `origin` の欠落で拒み、Native（Rust）には届かない。記録の旗とは無関係に起きる（証跡：CI の Electron native）。公開版 v2.0.10 には `ai_tree_plan_apply` がなく、画面が直接書いていたので公開版には出ていない。master の載せ替え（Gate C1・#532）で人手の入口だけが許可の経路を持たないまま残った。次の公開版の前に直す必要があり、A3 の旗の前提ではない。
+- **Main の扱い：** route（`interactive-agent-command`）・origin（`ai-apply`）・caller・controls・surface は Main が command 名から決める。許可は要求・消費しない。AI ポリシー（structureWrite、概要つきは bodyWrite も）は Main が検査する。許可つきの `ai_tree_plan_apply` と比べて失うものは、許可（1 回限りの印）、Main の計画の投影照合、Main 発行の provenance への置換。残るものは Native の `ops` からの再計算と field authority（route が同じため）、OCC、冪等。
+- **台帳：** `AGENT_TOOL_COMMANDS` に入れず、台帳の対象外とする。DR-A3R-31 の追補は不要。agent の経路（許可つきの `ai_tree_plan_apply`）は変えない。
+- **別の undo／redo と重なる場合（問225）：** 人手・agent とも、先行する再生があれば木の変更枠を取らずに終了を待ってから適用を始める。生成中は保持せず、適用中（Timelapse 待ち・書込み・再読込・履歴登録）だけ新しい undo／redo を始めさせない。通常の改名の redo は元から Native の OCC の版を進めないため、移動の確定と履歴登録の間に改名をやり直せると、移動の undo で改名まで戻りうる。
+- **残る制限（利用者に見せる）：** (a) command 名を選ぶのは画面側のコードであり、Main はボタンから来たかを自分では確かめられない。許可なしで AI 由来の木の書込みを起こせる入口が画面側の全コードに開く。agent の実行が呼ばないことは画面側のコードと試験が守る。(b) AI の計画の範囲（`AiTreeScope`）を再検査するのは画面側だけで、Main は見ない。範囲は、生成時に編集可とした集合と、適用の直前の木の配下との積で検査する（生成待ち中の移動を拾う）。人手の初回適用では、要求の予約前と `invoke` の直前にも、生成時と同じく `hidden` のメモを編集対象から除く（問219・227）。`invoke` の IPC キューの中で先行する移動は、renderer の木にはまだ見えないので、送信直前の検査でも検出できない。同じく、`invoke` を呼んでから実際に送られるまでの IPC の順番待ち（同時に送れるのは 4 件まで）の間に保存が完了した「hidden にする」設定も検出できない（`contextMode` の更新は版を進めず、Native も可視性を見ない）。その場合、hidden にした直後のメモの名前・場所を AI の案の反映が変える。メモの本文・内容は漏れない。直さず制限として記録する（利用者の決定、問229：6 回目は行わない）。根本は Native が rename・move の直前に「hidden でない」を確かめる新しい契約で、この DR の外の別の単位にする。Native の rename の検査は祖先を見ない。(c) 確認の段はなく、押下で即適用する。(d) 結果不明（応答が返らない）エラーの後の再押下は、新しい計画を生成して適用する（先の要求の回収は行わない）。先の書込みが確定済みなら重複しうる（undo で戻せる）。公開版 v2.0.10 と同じ。
+
+| 箇所                                                                             | `ai_tree_dialog_apply` の扱い          |
+| -------------------------------------------------------------------------------- | -------------------------------------- |
+| 履歴 journal の登録、`commandRequiresRendererAuthority`、`INTERNAL_COMMANDS`     | 入れる                                 |
+| route の選択・束縛                                                               | 許可を要求せず Main が決める分岐を足す |
+| Change Feed の書き手の検査と試験、IPC 契約の command 表・型                      | 入れる                                 |
+| `AGENT_TOOL_COMMANDS`・`AGENT_AUTHORITY_COMMANDS`、agent の承認の表・Mastra の表 | 入れない                               |
+| redo の束縛                                                                      | 変えない                               |

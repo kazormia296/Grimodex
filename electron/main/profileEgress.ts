@@ -397,6 +397,7 @@ const INTERNAL_COMMANDS = new Set([
   "agent_snippet_create",
   "agent_write_bundle",
   "ai_audit_append_batch",
+  "ai_tree_dialog_apply",
   "ai_tree_plan_apply",
   "ai_tree_plan_undo",
   "authorship_replace_lane",

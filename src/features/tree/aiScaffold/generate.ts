@@ -17,6 +17,7 @@ import { cmpKeys } from "../fractionalIndex";
 import type { TreeNodeData, NodeType } from "../treeStore";
 import type { AiTreePlan, AiTreeOp } from "./types";
 import { TEMP_ID_PREFIX } from "./types";
+import { isOutlineNode } from "./validate";
 
 interface LLMResponsePayload {
   blocks: Array<
@@ -63,10 +64,6 @@ export interface GenerateTreePlanInput {
   project?: ProjectPromptContext | null;
   /** Captured before the orchestration's first await. Required for dispatch. */
   auditAuthority?: AiOperationAuthority;
-}
-
-export function isOutlineNode(node: TreeNodeData): boolean {
-  return node.nodeType !== "note" || node.contextMode !== "hidden";
 }
 
 /**
