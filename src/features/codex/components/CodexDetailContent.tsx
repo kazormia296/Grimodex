@@ -453,21 +453,23 @@ export function CodexDetailContent({
           (outcome) => {
             queuedWritesRef.current -= 1;
             if (outcome.persisted) {
-              loadedVersionRef.current = outcome.version;
-              announcePersistedBinding(
-                documentKey,
-                editorInstanceIdRef.current,
-                {
-                  kind: "codex",
-                  id: entry.id,
-                  phaseId: null,
-                  loadedVersion: outcome.version,
-                },
-                undefined,
-                undefined,
-                writesBody ? undefined : baseVersion,
-                baseVersion,
-              );
+              if (!outcome.skipped) {
+                loadedVersionRef.current = outcome.version;
+                announcePersistedBinding(
+                  documentKey,
+                  editorInstanceIdRef.current,
+                  {
+                    kind: "codex",
+                    id: entry.id,
+                    phaseId: null,
+                    loadedVersion: outcome.version,
+                  },
+                  undefined,
+                  undefined,
+                  writesBody ? undefined : baseVersion,
+                  baseVersion,
+                );
+              }
               if (
                 queuedWritesRef.current === 0 &&
                 editGenerationRef.current === saveGeneration &&

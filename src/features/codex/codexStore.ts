@@ -58,6 +58,7 @@ import {
 import {
   SAVE_NOT_PERSISTED,
   notPersistedBecause,
+  persistedUnchanged,
   persistedVersion,
   type VersionedSaveOutcome,
 } from "@/lib/saveOutcome";
@@ -1003,7 +1004,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         return SAVE_NOT_PERSISTED;
       }
       if (wroteNothing(data, updated)) {
-        return persistedVersion(writtenVersionOf(updated));
+        return persistedUnchanged(writtenVersionOf(updated));
       }
       set((state) => ({
         entries: state.entries.map((e) => (e.id === id ? updated! : e)),
