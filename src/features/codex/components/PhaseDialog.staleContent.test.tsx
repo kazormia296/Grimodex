@@ -42,6 +42,7 @@ let persistedPhase: CodexEntryPhase;
 let phaseWrites: Record<string, unknown>[] = [];
 /** 書込みが済んで、画面が読み直すまでの間に起きる外の変更。 */
 let afterPhaseWrite: (() => void) | null = null;
+let failNextPhaseRead = false;
 
 function installDatabaseBoundary() {
   (window as unknown as { grimodex: unknown }).grimodex = {
@@ -58,6 +59,10 @@ function installDatabaseBoundary() {
           return { ok: true, value: { rows: [{ project_id: projectId }] } };
         }
         if (/from "codex_entry_phases"/.test(sql)) {
+          if (failNextPhaseRead) {
+            failNextPhaseRead = false;
+            return { ok: false, error: "read after write" };
+          }
           const row: Record<string, unknown> = {};
           for (const [key, column] of Object.entries(
             getTableColumns(codexEntryPhases),
@@ -278,6 +283,51 @@ describe("Phase 概要の確定", () => {
     expect(stored()).toEqual(persistedPhase);
     expect(phaseWrites).toHaveLength(0);
     expect(dialogOpen()).toBe(false);
+  });
+
+  it("r1 他で同じ平文が出典付きで保存されたら上書きせずに確定する", async () => {
+    await openDialog({ ...phase, summaryOverride: marked("A") });
+    fireEvent.change(field(), { target: { value: "B\n甲" } });
+    const raw = marked("B\r\n甲");
+    changeElsewhere({ summaryOverride: raw });
+    await submit();
+    expect(dialogOpen()).toBe(false);
+    expect(phaseWrites).toHaveLength(0);
+    expect(persistedPhase).toMatchObject({ summaryOverride: raw, version: 1 });
+    expect(stored()).toEqual(persistedPhase);
+  });
+
+  it("r1 確定待ちに元へ戻した入力を閉じず、保存した文を土台に次を確定する", async () => {
+    await openDialog({ ...phase, summaryOverride: marked("A") });
+    fireEvent.change(field(), { target: { value: "B" } });
+    afterPhaseWrite = () => {
+      fireEvent.change(field(), { target: { value: "A" } });
+    };
+    await submit();
+    expect(persistedPhase).toMatchObject({ summaryOverride: "B", version: 1 });
+    expect(dialogOpen()).toBe(true);
+    expect(field()).toHaveValue("A");
+    await submit();
+    expect(persistedPhase).toMatchObject({ summaryOverride: "A", version: 2 });
+    expect(stored()).toEqual(persistedPhase);
+    expect(dialogOpen()).toBe(false);
+  });
+
+  it("r1 書込み後の読取だけ失敗した時、元の表示に戻しても確定済みにしない", async () => {
+    await openDialog({ ...phase, summaryOverride: marked("A") });
+    fireEvent.change(field(), { target: { value: "B" } });
+    afterPhaseWrite = () => {
+      failNextPhaseRead = true;
+    };
+    await submit();
+    expect(dialogOpen()).toBe(true);
+    expect(persistedPhase).toMatchObject({ summaryOverride: "B", version: 1 });
+    expect(stored().summaryOverride).toBe(marked("A"));
+    fireEvent.change(field(), { target: { value: "A" } });
+    await submit();
+    expect(dialogOpen()).toBe(true);
+    expect(field()).toHaveValue("A");
+    expect(persistedPhase).toMatchObject({ summaryOverride: "B", version: 1 });
   });
 
   it("T6 年表と未編集欄は更新に追従し、更新前の文に戻すと保存する", async () => {

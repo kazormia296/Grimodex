@@ -21,6 +21,7 @@ import { getCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
 import { PhaseVersionConflictError } from "../phaseOcc";
+import * as phaseApi from "../phaseApi";
 import {
   listPhasesByEntry,
   updatePhase,
@@ -346,18 +347,23 @@ describe("段階の詳細欄の読み直し", () => {
       screen.getByPlaceholderText("このフェーズ以降の概要...");
     const flush = () => act(() => flushAllAutoSaves());
     const stored = () => usePhaseStore.getState().phasesByEntry[initial.id][0];
-    const show = (summary = "A", bodyReloadToken = 0) => (
+    const show = (
+      summary = "A",
+      bodyReloadToken = 0,
+      bodyWriteBlocked = false,
+    ) => (
       <DetailsTab
         entry={initial}
         summaryOwner={{ projectId: initial.projectId, workspace: null }}
         draftContextModeRef={{ current: initial.contextMode }}
         summary={summary}
         bodyReloadToken={bodyReloadToken}
+        bodyWriteBlocked={bodyWriteBlocked}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
       />
     );
-    async function open(summaryOverride: string | null) {
+    async function open(summaryOverride: string | null, central = false) {
       persistedPhase = { ...initialPhase, summaryOverride };
       const phases = [
         persistedPhase,
@@ -376,7 +382,7 @@ describe("段階の詳細欄の読み直し", () => {
           sceneNode("scene-2", "a1"),
         ]),
       });
-      const view = render(show());
+      const view = render(show("A", 0, central));
       await advance(0); // PhaseIndicator の初回読み込み
       return view;
     }
@@ -492,6 +498,334 @@ describe("段階の詳細欄の読み直し", () => {
       expect(persistedPhase.summaryOverride).toBeNull();
       expect(stored().version).toBe(1);
       expect(updatePhase).not.toHaveBeenCalled();
+    });
+
+    const preview = (id: string | null) =>
+      act(() => useCodexStore.getState().setPreviewPhase(initial.id, id));
+    const conflict = () =>
+      act(() =>
+        external().pushConflict({
+          documentKey: phaseKey,
+          sceneId: initial.id,
+          domain: "codex",
+          opType: "phase.update",
+          entityId: initialPhase.id,
+        }),
+      );
+    const keep = () =>
+      act(async () => {
+        fireEvent.click(screen.getByTestId("external-edit-keep"));
+      });
+
+    describe("r1 省略と競合", () => {
+      beforeEach(() => {
+        vi.spyOn(phaseApi, "getPhase").mockImplementation(
+          async () => persistedPhase,
+        );
+      });
+      afterEach(() => vi.restoreAllMocks());
+
+      it.each([false, true])(
+        "出典付きの表示に戻して保持すると外の概要を取り込む（中央=%s）",
+        async (central) => {
+          await open(marked("A\r\n甲"), central);
+          change(field(), "B");
+          change(field(), "A\n甲");
+          const outside = {
+            ...persistedPhase,
+            summaryOverride: marked("C"),
+            version: 2,
+          };
+          persistedPhase = outside;
+          conflict();
+          await keep();
+          await flush();
+          expect.soft(field()).toHaveValue("C");
+          expect(persistedPhase).toEqual(outside);
+          expect(stored()).toEqual(outside);
+          expect(updatePhase).not.toHaveBeenCalled();
+          expect(isDirty(phaseKey)).toBe(false);
+          expect(screen.queryByTestId(conflictTestId)).toBeNull();
+        },
+      );
+
+      it("版の拒否なら元の表示への戻しを保持で書き戻さない", async () => {
+        await open(marked("A"));
+        change(field(), "B");
+        persistedPhase = {
+          ...persistedPhase,
+          summaryOverride: marked("C"),
+          version: 2,
+        };
+        await advance(2000);
+        change(field(), "A");
+        await keep();
+        await flush();
+        expect(field()).toHaveValue("C");
+        expect(persistedPhase).toMatchObject({
+          summaryOverride: marked("C"),
+          version: 2,
+        });
+        expect(updatePhase).toHaveBeenCalledOnce();
+        expect(isDirty(phaseKey)).toBe(false);
+      });
+
+      it("保持で外の版を受けた後に元の文へ戻しても古い土台で省かない", async () => {
+        await open(marked("A"));
+        change(field(), "B");
+        persistedPhase = {
+          ...persistedPhase,
+          summaryOverride: marked("C"),
+          version: 2,
+        };
+        conflict();
+        await keep();
+        change(field(), "A");
+        await flush();
+        expect(persistedPhase).toMatchObject({
+          summaryOverride: "A",
+          version: 3,
+        });
+        expect(field()).toHaveValue("A");
+        expect(isDirty(phaseKey)).toBe(false);
+      });
+
+      it("保持の読取中に打ち直した文は次の選択まで保留する", async () => {
+        await open(marked("A"), true);
+        change(field(), "B");
+        persistedPhase = {
+          ...persistedPhase,
+          summaryOverride: marked("C"),
+          version: 2,
+        };
+        conflict();
+        const { release } = holdNextPhaseRead();
+        await keep();
+        change(field(), "D");
+        await release();
+        expect(persistedPhase.summaryOverride).toBe(marked("C"));
+        expect(updatePhase).not.toHaveBeenCalled();
+        expect(field()).toHaveValue("D");
+        expect(isDirty(phaseKey)).toBe(true);
+        expect(screen.getByTestId(conflictTestId)).toBeVisible();
+        await keep();
+        expect(persistedPhase.summaryOverride).toBe("D");
+      });
+
+      it("プレビュー往復で版を取り直したら、戻した入力も照合し、追記で外の値を消さない", async () => {
+        await open(marked("A"));
+        change(field(), "B");
+        change(field(), "A");
+        const outside = {
+          ...persistedPhase,
+          summaryOverride: marked("C"),
+          version: 2,
+        };
+        persistedPhase = outside;
+        act(() =>
+          usePhaseStore.setState({
+            phasesByEntry: { [initial.id]: [outside] },
+          }),
+        );
+        preview(initialPhase.id);
+        preview(null);
+        await advance(2000);
+        expect.soft(isDirty(phaseKey)).toBe(true);
+        expect.soft(screen.queryByTestId(conflictTestId)).not.toBeNull();
+        change(field(), "A追記");
+        await advance(2000);
+        expect(persistedPhase).toEqual(outside);
+        expect(updatePhase).not.toHaveBeenCalled();
+        expect(field()).toHaveValue("A追記");
+        await clickReload();
+        expect(field()).toHaveValue("C");
+        expect(isDirty(phaseKey)).toBe(false);
+      });
+
+      it("先の Phase の保存中に次の Phase を元へ戻すと古い入力を送らない", async () => {
+        await open("A");
+        let second = usePhaseStore.getState().phasesByEntry[initial.id][1];
+        const original = second;
+        let release!: () => void;
+        const waiting = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        vi.mocked(updatePhase).mockImplementation(async (id, patch) => {
+          if (id === second.id) {
+            second = { ...second, ...patch, version: second.version + 1 };
+            return second;
+          }
+          await waiting;
+          persistedPhase = { ...persistedPhase, ...patch, version: 2 };
+          return persistedPhase;
+        });
+        change(field(), "1");
+        act(() => useTreeStore.setState({ activeSceneId: "scene-2" }));
+        change(field(), "2");
+        await advance(1000);
+        expect(updatePhase).toHaveBeenCalledOnce();
+        change(field(), literal);
+        await act(async () => release());
+        await flush();
+        expect(persistedPhase.summaryOverride).toBe("1");
+        expect(second).toEqual(original);
+        expect(usePhaseStore.getState().phasesByEntry[initial.id][1]).toEqual(
+          original,
+        );
+        expect(updatePhase).toHaveBeenCalledOnce();
+        expect(isDirty({ ...phaseKey, phaseId: second.id })).toBe(false);
+      });
+
+      it("verify の読取中に元へ戻すと差替後の下書きで照合し直す", async () => {
+        await open(marked("A"));
+        change(field(), "B");
+        preview(initialPhase.id);
+        preview(null);
+        let release!: (row: CodexEntryPhase) => void;
+        vi.mocked(phaseApi.getPhase).mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              release = resolve;
+            }),
+        );
+        await advance(1000);
+        expect(phaseApi.getPhase).toHaveBeenCalledOnce();
+        change(field(), "A");
+        await act(async () => release(persistedPhase));
+        expect(isDirty(phaseKey)).toBe(true);
+        await flush();
+        expect(persistedPhase).toMatchObject({
+          summaryOverride: marked("A"),
+          version: 1,
+        });
+        expect(phaseApi.getPhase).toHaveBeenCalledTimes(2);
+        expect(updatePhase).not.toHaveBeenCalled();
+        expect(isDirty(phaseKey)).toBe(false);
+      });
+
+      it("同じ Phase の本文の順番待ち中に元へ戻しても出典を残す", async () => {
+        persistedPhase = { ...initialPhase, summaryOverride: marked("A") };
+        usePhaseStore.setState({
+          phasesByEntry: { [initial.id]: [persistedPhase] },
+        });
+        render(detail());
+        await advance(0);
+        let release!: () => void;
+        vi.mocked(updatePhase).mockImplementationOnce(async (_id, patch) => {
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          persistedPhase = { ...persistedPhase, ...patch, version: 2 };
+          return persistedPhase;
+        });
+        replaceRichText("変更");
+        await advance(2000);
+        expect(updatePhase).toHaveBeenCalledOnce();
+        change(field(), "B");
+        await advance(1000);
+        change(field(), "A");
+        await act(async () => release());
+        await flush();
+        expect(persistedPhase).toMatchObject({
+          summaryOverride: marked("A"),
+          version: 2,
+        });
+        expect(persistedPhase.contentOverride).toContain("変更");
+        expect(stored()).toEqual(persistedPhase);
+        expect(updatePhase).toHaveBeenCalledOnce();
+        expect(isDirty(phaseKey)).toBe(false);
+      });
+
+      it.each([false, true])(
+        "書込み後の getPhase だけが失敗したら旧値に戻しても保存を省かない（直送=%s）",
+        async (direct) => {
+          const original = direct ? "A" : marked("A");
+          await open(original, direct);
+          vi.mocked(phaseApi.getPhase).mockRejectedValueOnce(
+            new Error("read after write"),
+          );
+          vi.mocked(updatePhase).mockImplementationOnce(async (id, patch) => {
+            persistedPhase = { ...persistedPhase, ...patch, version: 2 };
+            return phaseApi.getPhase(id);
+          });
+          change(field(), "B");
+          if (direct) {
+            conflict();
+            await keep();
+          } else await advance(2000);
+          expect(persistedPhase.summaryOverride).toBe("B");
+          expect(stored().summaryOverride).toBe(original);
+          expect(isDirty(phaseKey)).toBe(true);
+          change(field(), "A");
+          if (!direct) {
+            await act(async () => {
+              await expect(flushAllAutoSaves()).rejects.toThrow();
+            });
+            expect(isDirty(phaseKey)).toBe(true);
+            expect(screen.getByTestId(conflictTestId)).toBeVisible();
+          }
+          await keep();
+          await flush();
+          expect(persistedPhase).toMatchObject({
+            summaryOverride: "A",
+            version: 3,
+          });
+          expect(stored()).toEqual(persistedPhase);
+          expect(field()).toHaveValue("A");
+          expect(isDirty(phaseKey)).toBe(false);
+        },
+      );
+
+      it("再読み込み中に同じ文字に打ち直した下書きも差替前のものとして消さない", async () => {
+        await open(marked("A"));
+        change(field(), "B");
+        persistedPhase = {
+          ...persistedPhase,
+          summaryOverride: marked("C"),
+          version: 2,
+        };
+        conflict();
+        const { release } = holdNextPhaseRead();
+        await clickReload();
+        change(field(), "D");
+        change(field(), "B");
+        await release();
+        expect(field()).toHaveValue("B");
+        expect(isDirty(phaseKey)).toBe(true);
+        expect(screen.getByTestId(conflictTestId)).toBeVisible();
+        expect(updatePhase).not.toHaveBeenCalled();
+      });
+
+      it("T3 未変更の保留中に変わった Base を省略後の欄と土台へ反映する", async () => {
+        const view = await open(null);
+        change(field(), "B");
+        change(field(), "A");
+        view.rerender(show("C"));
+        expect(field()).toHaveValue("A");
+        await flush();
+        expect(field()).toHaveValue("C");
+        expect(persistedPhase.summaryOverride).toBeNull();
+        expect(stored().version).toBe(1);
+        expect(updatePhase).not.toHaveBeenCalled();
+        expect(isDirty(phaseKey)).toBe(false);
+        change(field(), "A");
+        await flush();
+        expect(persistedPhase).toMatchObject({
+          summaryOverride: "A",
+          version: 2,
+        });
+      });
+
+      it.each(["甲\r\n乙", "甲\n乙"])(
+        "T5 Base と改行だけが違うプレビューで対照を出さない (%j)",
+        async (text) => {
+          const view = await open(text);
+          view.rerender(show("甲\r\n乙"));
+          preview(initialPhase.id);
+          expect(screen.queryByText(/^Base:/)).toBeNull();
+          expect(summary()).toHaveAttribute("readonly");
+        },
+      );
     });
 
     it.each(["中央を閉じた後", "再読み込み", "保持", "プレビュー解除"])(
