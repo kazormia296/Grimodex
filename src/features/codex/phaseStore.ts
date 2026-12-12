@@ -6,6 +6,7 @@ import type { TreeNodeData } from "@/features/tree/types";
 import type { CodexEntry } from "./api";
 import * as phaseApi from "./phaseApi";
 import { writtenVersionOf } from "./writtenVersion";
+import { skippedKeysOf, wroteNothing } from "./summaryUnchanged";
 import { createOwnerStickyMemory } from "@/features/editor/stickies/ownerStickyMemory";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import type { CodexEntryPhase, CodexPhaseDetailOverride } from "./phaseApi";
@@ -67,6 +68,7 @@ export interface PhaseState {
     opts?: {
       baseVersion?: number;
       preexistingDraft?: boolean;
+      skipUnchangedSummary?: boolean;
       /**
        * 保存の拒否（衝突以外）を握りつぶして null を返すとき、元の error を
        * 呼び出し側へ渡す。AutoSave が quarantine の印を見分けるのに使う。
@@ -511,6 +513,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       updated = await phaseApi.updatePhase(id, data, {
         baseVersion: opts?.baseVersion ?? before?.version ?? 0,
         ...(opts?.preexistingDraft ? { preexistingDraft: true } : {}),
+        ...(opts?.skipUnchangedSummary ? { skipUnchangedSummary: true } : {}),
       });
     } catch (error) {
       if (error instanceof PhaseVersionConflictError) {
@@ -530,6 +533,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       toast.error(i18next.t("phase.updateMissing"));
       return null;
     }
+    if (wroteNothing(data, updated)) return updated;
     invalidatePhaseEntryLoads(updated.entryId);
     set((state) => {
       if (state.projectEpoch !== epoch) return state;
@@ -558,12 +562,16 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       // 履歴では、保存前の行で欠けていた値も null として復元する。
       undoPatch[key] = previous ?? (null as (typeof undoPatch)[K]);
     };
-    (Object.keys(data) as (keyof typeof data)[]).forEach(restoreField);
+    const redoPatch = { ...data };
+    for (const key of skippedKeysOf(updated)) {
+      delete redoPatch[key as keyof typeof redoPatch];
+    }
+    (Object.keys(redoPatch) as (keyof typeof redoPatch)[]).forEach(restoreField);
     const cap = {
       id,
       before: { ...before },
       undoPatch,
-      redoPatch: { ...data },
+      redoPatch,
       projectEpoch: epoch,
       logicalBaseVersion: before.version,
       // 読み直した行でなく、この書込みが作った版。間の外の変更を戻さない。

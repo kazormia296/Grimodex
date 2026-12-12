@@ -11,6 +11,11 @@ import { eq, inArray } from "drizzle-orm";
 import { invoke } from "@/lib/tauri";
 import { attachWrittenVersion } from "./writtenVersion";
 import {
+  attachSkippedKeys,
+  storedSummaryEquals,
+  wroteNothing,
+} from "./summaryUnchanged";
+import {
   clearImpactBaselinePhaseDeletion,
   markImpactBaselinePhasesRestricted,
   markImpactBaselinePhaseVisible,
@@ -214,7 +219,11 @@ export async function updatePhase(
       | "contextModeOverride"
     >
   >,
-  opts: { baseVersion: number; preexistingDraft?: boolean },
+  opts: {
+    baseVersion: number;
+    preexistingDraft?: boolean;
+    skipUnchangedSummary?: boolean;
+  },
 ): Promise<CodexEntryPhase | undefined> {
   const changesContextMode = Object.prototype.hasOwnProperty.call(
     data,
@@ -237,6 +246,30 @@ export async function updatePhase(
         current = await getPhase(id);
         if (!current) return undefined;
       }
+      const skipped: string[] = [];
+      let summaryOverride = data.summaryOverride;
+      if (
+        opts.skipUnchangedSummary &&
+        current &&
+        summaryOverride !== undefined &&
+        (summaryOverride === null
+          ? current.summaryOverride === null
+          : current.summaryOverride !== null &&
+            storedSummaryEquals(current.summaryOverride, summaryOverride))
+      ) {
+        skipped.push("summaryOverride");
+        summaryOverride = undefined;
+        if (
+          Object.entries(data).every(
+            ([key, value]) => key === "summaryOverride" || value === undefined,
+          )
+        ) {
+          return attachSkippedKeys(
+            attachWrittenVersion(current, opts.baseVersion),
+            skipped,
+          );
+        }
+      }
       const nextContextMode = data.contextModeOverride;
       if (current && changesContextMode && !isAiVisibleMode(nextContextMode)) {
         // null is inherited and therefore not proof of visibility.
@@ -256,9 +289,7 @@ export async function updatePhase(
             ...(data.anchorNodeId !== undefined
               ? { anchorNodeId: data.anchorNodeId }
               : {}),
-            ...(data.summaryOverride !== undefined
-              ? { summaryOverride: data.summaryOverride }
-              : {}),
+            ...(summaryOverride !== undefined ? { summaryOverride } : {}),
             ...(data.contentOverride !== undefined
               ? { contentOverride: data.contentOverride }
               : {}),
@@ -281,11 +312,15 @@ export async function updatePhase(
           () => {},
         );
       }
-      return attachWrittenVersion(updated, written?.version);
+      return attachSkippedKeys(
+        attachWrittenVersion(updated, written?.version),
+        skipped,
+      );
     },
     {
       ...(opts.preexistingDraft ? { preexistingDraft: true } : {}),
-      didCommit: (updated) => updated !== undefined,
+      didCommit: (updated) =>
+        updated !== undefined && !wroteNothing(data, updated),
     },
   );
 }
