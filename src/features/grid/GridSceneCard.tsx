@@ -30,6 +30,7 @@ import { useGridVirtualRowEditing } from "./gridVirtualEditingStore";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { useLatestValueDraftController } from "@/application/lifecycle/latestValueDraftController";
+import { useGridBeatDraft } from "@/features/editor/beat/gridBeatMutationQueue";
 import type { QuiescenceParticipantFlushOptions } from "@/application/lifecycle/quiescenceParticipants";
 
 interface Props {
@@ -86,6 +87,7 @@ function GridSceneCardImpl({
     },
     (left, right) => left.beatId === right.beatId && left.text === right.text,
   );
+  const field = useGridBeatDraft(scene.id, beatController, addingBeat);
   const isEditing = bodyEditing || titleEditing;
   useGridVirtualRowEditing(scene.id, isEditing || addingBeat);
 
@@ -198,7 +200,7 @@ function GridSceneCardImpl({
     options?: QuiescenceParticipantFlushOptions,
   ): Promise<void> {
     if (!addingBeatRef.current) return;
-    await beatController.save(options);
+    await beatController.save(options).finally(field.settled);
     addingBeatRef.current = false;
     if (mountedRef.current) {
       setAddingBeat(false);
@@ -210,6 +212,7 @@ function GridSceneCardImpl({
     if (!addingBeatRef.current) return;
     const current = beatController.latestValue;
     beatController.reset({ ...current, text: "" });
+    field.cancel();
     addingBeatRef.current = false;
     if (mountedRef.current) {
       setAddingBeat(false);
@@ -442,11 +445,13 @@ function GridSceneCardImpl({
                   "Beat を入力… (Enter で確定 / Shift+Enter で改行)",
                 )}
                 value={beatDraft}
+                {...field.composition}
                 onChange={(e) => {
                   beatController.markDirty({
                     ...beatController.latestValue,
                     text: e.target.value,
                   });
+                  field.update();
                   setBeatDraft(e.target.value);
                 }}
                 onKeyDown={handleBeatKeyDown}

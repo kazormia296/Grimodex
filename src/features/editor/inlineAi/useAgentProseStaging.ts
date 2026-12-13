@@ -33,6 +33,7 @@ import {
   subscribeBeatStreamEnd,
 } from "../beat/insertBeatStream";
 import { isEditorComposing } from "../pendingForeshadowRefresh";
+import * as grid from "../beat/gridBeatMutationQueue";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   hasPendingOrFailedAutoSaveForDocument,
@@ -158,6 +159,11 @@ export function useAgentProseStaging(
     pending: NonNullable<typeof pending>;
     doc: ProseMirrorNode;
     unsaved: boolean;
+  } | null>(null);
+  const gridBase = useRef<{
+    editor: Editor;
+    pending: NonNullable<typeof pending>;
+    doc: ProseMirrorNode;
   } | null>(null);
   const isSplit = useTabStore(
     (s) =>
@@ -339,7 +345,14 @@ export function useAgentProseStaging(
     let cancelled = false;
     let attempting = false;
     let deferredByBeat = false;
+    let deferredByGrid = false;
     let replacementBase: ProseMirrorNode | null = null;
+    const deferForGrid = () => {
+      deferredByGrid = true;
+      if (!originalRange) return;
+      const doc = replacementBase ?? editor.state.doc;
+      gridBase.current = { editor, pending, doc };
+    };
     const replacementMoved = () =>
       replacementBase !== null &&
       !(isSplit
@@ -366,6 +379,8 @@ export function useAgentProseStaging(
         // ここで手放し、場面を開き直したときに読み直す。画面の切替や分割の
         // 終わりでも出し直さない。
         if (useProseStagingStore.getState().pending === pending) clearPending();
+      } else if (deferredByGrid) {
+        if (!grid.isGridBeatPending(sceneId)) retry();
       } else if (deferredByBeat) {
         if (!isBeatStreaming(editor)) retry();
       } else if (!started && isCurrent()) {
@@ -387,6 +402,13 @@ export function useAgentProseStaging(
       ) {
         return;
       }
+      // Grid で見送った置換だけは effect が張り直されても元の座標で照合する。
+      const base = gridBase.current;
+      replacementBase =
+        base?.editor === editor && base.pending === pending ? base.doc : null;
+      if (grid.isGridBeatPending(sceneId)) return deferForGrid();
+      gridBase.current = null;
+      if (replacementMoved()) return finish(false);
       const failed = failedAttempt.current;
       if (failed?.editor === editor && failed.pending === pending) {
         const unsaved = hasUnsaved();
@@ -397,6 +419,7 @@ export function useAgentProseStaging(
       }
       attempting = true;
       deferredByBeat = false;
+      deferredByGrid = false;
       replacementBase = stagedProse && originalRange ? editor.state.doc : null;
       const captureStagedBase = stagedProse
         ? (sessionId: string) => {
@@ -413,7 +436,7 @@ export function useAgentProseStaging(
             return stagedBase.current !== null;
           }
         : undefined;
-      const atomic = captureStagedBase ? { captureStagedBase } : {};
+      const atomic = { captureStagedBase, deferForGrid };
       const show = () =>
         showProvidedText(
           text,
@@ -463,6 +486,7 @@ export function useAgentProseStaging(
     editor.on("transaction", retry);
     const compositionTarget = stagedProse && !isSplit ? editor.view.dom : null;
     compositionTarget?.addEventListener("compositionend", retry);
+    const offGrid = grid.subscribeGridBeatIdle(sceneId, retry);
     const unsubscribeDirty = useEditorSessionStore.subscribe(retry);
     const unsubscribeAutoSave = subscribeAutoSaveUnsavedState(retry);
     const unsubscribeBeat =
@@ -472,6 +496,7 @@ export function useAgentProseStaging(
       cancelled = true;
       editor.off("transaction", retry);
       compositionTarget?.removeEventListener("compositionend", retry);
+      offGrid();
       unsubscribeDirty();
       unsubscribeAutoSave();
       if (unsubscribeBeat) unsubscribeBeat();

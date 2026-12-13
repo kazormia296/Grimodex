@@ -17,6 +17,7 @@ import {
 import { useGridStore } from "./gridStore";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import { useLatestValueDraftController } from "@/application/lifecycle/latestValueDraftController";
+import { useGridBeatDraft } from "@/features/editor/beat/gridBeatMutationQueue";
 import type { QuiescenceParticipantFlushOptions } from "@/application/lifecycle/quiescenceParticipants";
 import { toast } from "sonner";
 
@@ -471,11 +472,14 @@ function BeatListItem({
     }
   }
 
+  const field = useGridBeatDraft(sceneId, draftController, editing);
   async function commit(
     options?: QuiescenceParticipantFlushOptions,
   ): Promise<void> {
     if (!editingRef.current) return;
-    await draftController.save(options);
+    const cancelled = field.mark.cancelled;
+    await draftController.save(options).finally(field.settled);
+    if (field.mark.cancelled !== cancelled) return;
     endEditingSession();
     if (mountedRef.current) setEditing(false);
   }
@@ -483,6 +487,7 @@ function BeatListItem({
   function cancel() {
     if (!editingRef.current) return;
     draftController.reset(savedDraft ?? previewText);
+    field.cancel();
     endEditingSession();
     if (mountedRef.current) setEditing(false);
   }
@@ -546,8 +551,10 @@ function BeatListItem({
           rows={1}
           className="flex-1 min-w-0 resize-none overflow-hidden rounded bg-accent px-1 py-0.5 text-[11px] leading-snug outline-none focus:ring-1 focus:ring-ring"
           value={draft}
+          {...field.composition}
           onChange={(e) => {
             draftController.markDirty(e.target.value);
+            field.update();
             setDraft(e.target.value);
           }}
           onBlur={() => void commit().catch(() => {})}
