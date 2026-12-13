@@ -7010,14 +7010,17 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       patch: { unplacedBeatsDoc: "[]", unplacedBeatPreview: null },
       baseVersion: 0,
       bumpVersion: true,
-      expectedFields: { liveSceneFileBacked: false },
+      expectedFields: { liveSceneFileBacked: false, sceneIncarnationId: "inc-1" },
     };
 
     it.each([false, true])(
       "passes the live scene condition through to Native (file backed: %s)",
       async (liveSceneFileBacked) => {
         const { backend, calls } = fakeBackend();
-        const guarded = { ...beats, expectedFields: { liveSceneFileBacked } };
+        const guarded = {
+          ...beats,
+          expectedFields: { ...beats.expectedFields, liveSceneFileBacked },
+        };
         expect(
           await dispatchInvoke(
             "tree_node_patch",
@@ -7030,8 +7033,13 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     );
 
     it.each([
-      { expectedFields: { liveSceneFileBacked: null } },
-      { expectedFields: { liveSceneFileBacked: "false" } },
+      { expectedFields: { liveSceneFileBacked: false } },
+      { expectedFields: { sceneIncarnationId: "inc-1" } },
+      { expectedFields: { ...beats.expectedFields, sceneIncarnationId: "" } },
+      { expectedFields: { ...beats.expectedFields, sceneIncarnationId: null } },
+      { expectedFields: { ...beats.expectedFields, sceneIncarnationId: 42 } },
+      { expectedFields: { ...beats.expectedFields, liveSceneFileBacked: null } },
+      { expectedFields: { ...beats.expectedFields, liveSceneFileBacked: "false" } },
       { baseVersion: undefined },
       { baseVersion: -1 },
       { bumpVersion: false },

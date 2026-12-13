@@ -26,10 +26,11 @@ pub(crate) fn check_text_fields(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::domain_writes::{
-        tree_node_create, tree_node_patch_with_expected_fields, TreeNodePatchPayload,
+        tree_node_create, tree_node_delete, tree_node_patch_with_expected_fields,
+        TreeNodePatchPayload,
     };
     use crate::test_support::current_schema_memory;
     use crate::Database;
@@ -51,6 +52,13 @@ mod tests {
                     [],
                 )?;
             }
+            crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+                conn,
+                "p1",
+                "s1",
+                "2026-12-13T00:00:00Z",
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+            )?;
             Ok(())
         })
         .unwrap();
@@ -72,6 +80,7 @@ mod tests {
             Database::execute_with_conn(
                 conn,
                 "SELECT *, (SELECT COUNT(*) FROM change_events) AS events,
+                           (SELECT COUNT(*) FROM narrative_scene_scope_bindings) AS bindings,
                            (SELECT COUNT(*) FROM undo_journal) AS journal,
                            (SELECT COUNT(*) FROM narrative_change_transactions) AS transactions,
                            (SELECT COUNT(*) FROM narrative_change_events) AS feed,
@@ -82,6 +91,65 @@ mod tests {
             )
         })
         .unwrap()
+    }
+
+    fn incarnation(db: &Database, scene_id: &str) -> String {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT b.scene_incarnation_id FROM tree_nodes t
+                   JOIN narrative_scene_scope_bindings b
+                     ON b.project_id = t.project_id AND b.scene_id = t.id
+                  WHERE t.project_id = 'p1' AND t.id = ?1 AND t.version = 0
+                    AND t.source_uri IS NULL AND t.archived_at IS NULL",
+                [scene_id],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap()
+    }
+
+    pub(crate) fn assert_replaced_scene_rejects_beats(
+        db: &Database,
+        scene_id: &str,
+        replace: impl FnOnce(),
+    ) {
+        let original = incarnation(db, scene_id);
+        let mut patch = beat_patch();
+        patch.node_id = scene_id.to_owned();
+        replace();
+        assert_ne!(incarnation(db, scene_id), original);
+        let before = snapshot(db);
+        let expected = json!({"liveSceneFileBacked": false});
+        let result = tree_node_patch_with_expected_fields(db, patch, None, expected.as_object());
+        assert_eq!(snapshot(db), before, "the stale patch must not write");
+        let error = result.unwrap_err();
+        assert!(error.to_string().starts_with("TREE_NODE_VERSION_MISMATCH:"));
+    }
+
+    #[test]
+    fn scene_beats_reject_same_id_recreation() {
+        let db = scene_tree(false);
+        assert_replaced_scene_rejects_beats(&db, "s1", || {
+            tree_node_delete(
+                &db,
+                serde_json::from_value(json!({
+                    "nodeId": "s1", "projectId": "p1", "origin": "human",
+                    "requestId": "delete", "sessionId": "session", "eventUid": "delete-event"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            tree_node_create(
+                &db,
+                serde_json::from_value(json!({
+                    "id": "s1", "projectId": "p1", "parentId": "chapter", "nodeType": "scene",
+                    "title": "A", "sortOrder": "a0", "origin": "human", "sessionId": "session",
+                    "requestId": "recreate", "eventUid": "recreate-event"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        });
     }
 
     #[test]
@@ -101,6 +169,9 @@ mod tests {
                 "UPDATE tree_nodes SET parent_id = 'foreign' WHERE id = 'chapter'",
                 "UPDATE tree_nodes SET parent_id = 'chapter' WHERE id = 'root'",
                 "UPDATE tree_nodes SET source_uri = x'ff' WHERE id = 's1'",
+                "DELETE FROM narrative_scene_scope_bindings WHERE scene_id = 's1'",
+                "UPDATE narrative_scene_scope_bindings SET scene_incarnation_id = x'ff'
+                   WHERE scene_id = 's1'",
             ] {
                 let db = scene_tree(file_backed);
                 let patch = beat_patch();

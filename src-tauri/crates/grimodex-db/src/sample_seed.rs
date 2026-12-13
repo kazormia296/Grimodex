@@ -758,6 +758,38 @@ mod tests {
     }
 
     #[test]
+    fn sample_scenes_have_bindings() {
+        let mut missing = Vec::new();
+        for (src, extra_sql, language) in [
+            (SEED_V2, SEED_V2_EXTRA, "ja"),
+            (SEED_V2_EN, SEED_V2_EXTRA_EN, "en"),
+        ] {
+            let (db, seed) = seed_test_database(src, extra_sql, language);
+            db.with_conn(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT t.id, t.archived_at IS NOT NULL FROM tree_nodes t
+                       LEFT JOIN narrative_scene_scope_bindings b
+                         ON b.project_id = t.project_id AND b.scene_id = t.id
+                      WHERE t.project_id = ?1 AND t.node_type = 'scene'
+                        AND b.scene_incarnation_id IS NULL",
+                )?;
+                let rows = query.query_map([&seed.project.id], |row| {
+                    Ok((language, row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                })?;
+                for row in rows {
+                    missing.push(row?);
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert!(
+            missing.is_empty(),
+            "missing (language, id, archived): {missing:?}"
+        );
+    }
+
+    #[test]
     fn seed_inserts_rich_feature_data() {
         for (src, extra_sql, language) in [
             (SEED_V2, SEED_V2_EXTRA, "ja"),
