@@ -28,13 +28,19 @@ import { useCodexStore } from "@/features/codex/codexStore";
 import { loadSceneFull, saveSceneBeatsOnly } from "@/features/tree/api";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { seedWritableProject } from "@/test-utils/writableProject";
-import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  getCurrentProjectId,
+  getLoadedProjectId,
+  publishCurrentProjectId,
+} from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { beginBeatStream } from "@/features/editor/beat/insertBeatStream";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import {
   _resetGridBeatMutationQueueForTests,
   isGridBeatMutationRunning,
   runGridBeatMutation,
+  subscribeGridBeatIdle,
 } from "@/features/editor/beat/gridBeatMutationQueue";
 import { UnplacedBeatItem } from "@/features/editor/UnplacedBeatItem";
 import { LinearSceneBlock } from "@/features/editor/LinearSceneBlock";
@@ -709,3 +715,195 @@ for (const order of ["初回", "事前保存中に先着", "分割準備中に�
     },
   );
 }
+
+function holdPreSave() {
+  const instance = createEditorInstanceId();
+  const gate = latch();
+  const save = vi.fn(async () => {
+    await gate.wait;
+    useEditorSessionStore.getState().setDocumentDirty(key, false, instance);
+  });
+  registerSaveHandler(key, instance, save);
+  disposers.push(() => unregisterSaveHandler(key, instance, save));
+  act(() =>
+    useEditorSessionStore.getState().setDocumentDirty(key, true, instance),
+  );
+  return { save, release: () => act(async () => gate.release()) };
+}
+
+it.each(["insert", "replace"] as const)(
+  "Grid 見送り %s: 解消後の事前保存中に project が替われば旧提案を失効",
+  async (mode) => {
+    const { input, editor, ports } = await deferProposal(mode, "初回");
+    const { save, release } = holdPreSave();
+    press(input, "Escape");
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    const previous = getLoadedProjectId();
+    disposers.push(() => publishCurrentProjectId(previous));
+    publishCurrentProjectId("other-project");
+    seedWritableProject();
+    const before = useProseStagingStore.getState().resurfaceNonce;
+    await release();
+    expect(starts).not.toHaveBeenCalled();
+    expect(ports.captureSave).not.toHaveBeenCalled();
+    expect(editor.getText()).toBe("abc");
+    expect(useProseStagingStore.getState()).toMatchObject({
+      pending: null,
+      resurfaceSceneId: "s",
+      resurfaceNonce: before + 1,
+    });
+  },
+);
+
+it("Grid 見送り: 旧事前保存の決着で交替後の pending を消さない", async () => {
+  const { input, pending } = await deferProposal("insert", "初回");
+  const { save, release } = holdPreSave();
+  press(input, "Escape");
+  await waitFor(() => expect(save).toHaveBeenCalledOnce());
+  const next = { ...pending, sceneId: "other" };
+  setCurrentWorkspaceIdentity({ path: "other", openRevision: 2 });
+  act(() => useProseStagingStore.getState().enqueue(next));
+  await release();
+  expect(useProseStagingStore.getState().pending).toBe(next);
+  expect(starts).not.toHaveBeenCalled();
+});
+
+it("Grid 解消後の事前保存 → 別場面 AI → 先頭入力で置換を失効", async () => {
+  const { input, editor, ports } = await deferProposal("replace", "初回");
+  const { save, release } = holdPreSave();
+  press(input, "Escape");
+  await waitFor(() => expect(save).toHaveBeenCalledOnce());
+  const other = pane(documentKeyForEditor("scene", "other"));
+  await act(() => other.diff.generate(command, context));
+  expect(ai.getState().activeEditor).toBe(other.editor);
+  starts.mockClear();
+  act(() => {
+    editor.commands.insertContentAt(1, "z");
+  });
+  act(() => ai.getState().reset());
+  await release();
+  expect(starts).not.toHaveBeenCalled();
+  expect(ports.captureSave).not.toHaveBeenCalled();
+  expect(editor.getText()).toBe("zabc");
+  expect(useProseStagingStore.getState().pending).toBeNull();
+  expect(save).toHaveBeenCalledOnce();
+});
+
+it.each([true, false])(
+  "Beat 延期中の先頭入力で置換基準を固定するのは Grid 見送り後だけ (Grid=%s)",
+  async (withGrid) => {
+    const { editor, diff } = pane();
+    const input = withGrid ? await grid(true).edit("new") : null;
+    const { save, release } = holdPreSave();
+    const pending = {
+      sceneId: "s",
+      stagingId: "p",
+      mode: "replace" as const,
+      text: "x",
+      replaceFrom: 1,
+      replaceTo: 2,
+    };
+    useProseStagingStore.getState().enqueue(pending);
+    const ports = {
+      isCurrentEditor: () => true,
+      captureSave: vi.fn(
+        () => ({ binding: { ...key, nodeType: "scene" } }) as never,
+      ),
+      persist: vi.fn(),
+      reload: vi.fn(),
+    };
+    renderHook(() => useAgentProseStaging(editor, "s", diff, 0, ports));
+    if (input) {
+      expect(save).not.toHaveBeenCalled();
+      press(input, "Escape");
+    }
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    const endBeat = beginBeatStream(editor);
+    await release();
+    expect(useProseStagingStore.getState().pending).toBe(pending);
+    expect(starts).not.toHaveBeenCalled();
+    act(() => {
+      editor.commands.insertContentAt(1, "z");
+    });
+    await act(async () => endBeat());
+    expect(starts).toHaveBeenCalledTimes(withGrid ? 0 : 1);
+    expect(ports.captureSave).toHaveBeenCalledTimes(withGrid ? 0 : 1);
+    expect(editor.getText()).toBe(withGrid ? "zabc" : "zxabc");
+    expect(useProseStagingStore.getState().pending).toBeNull();
+  },
+);
+
+const firstWorkspace = { path: "dummy", openRevision: 1 };
+const nextWorkspace = { ...firstWorkspace, openRevision: 2 };
+
+it("旧世代の保存列は新世代の同じ場面の AI を止めない", async () => {
+  setCurrentWorkspaceIdentity(firstWorkspace);
+  const gate = latch();
+  const queued = runGridBeatMutation("s", () => gate.wait);
+  try {
+    await checkAi(true);
+    setCurrentWorkspaceIdentity(nextWorkspace);
+    expect(isGridBeatMutationRunning("s")).toBe(true);
+    await checkAi(false);
+  } finally {
+    gate.release();
+    await queued;
+  }
+});
+
+it("保存列は別世代を挟んでも元の世代の解消で一度だけ再提示", async () => {
+  setCurrentWorkspaceIdentity(firstWorkspace);
+  const { input, editor } = await deferProposal("insert", "初回");
+  const gate = latch();
+  const queued = runGridBeatMutation("s", () => gate.wait);
+  press(input, "Escape");
+  await act(async () => {});
+  expect(starts).not.toHaveBeenCalled();
+  setCurrentWorkspaceIdentity(nextWorkspace);
+  const nextIdle = vi.fn();
+  disposers.push(subscribeGridBeatIdle("s", nextIdle));
+  setCurrentWorkspaceIdentity(firstWorkspace);
+  await act(async () => {
+    gate.release();
+    await queued;
+  });
+  expect(nextIdle).not.toHaveBeenCalled();
+  expect(starts).toHaveBeenCalledOnce();
+  expect(editor.getText()).toBe("xabc");
+});
+
+it.each([true, false])(
+  "欄の印は受理世代を通知し、残った欄の次の入力は新世代を止める (追加=%s)",
+  async (add) => {
+    setCurrentWorkspaceIdentity(firstWorkspace);
+    const view = grid(add);
+    const input = await view.edit("new");
+    const oldIdle = vi.fn();
+    disposers.push(subscribeGridBeatIdle("s", oldIdle));
+    setCurrentWorkspaceIdentity(nextWorkspace);
+    const nextIdle = vi.fn();
+    disposers.push(subscribeGridBeatIdle("s", nextIdle));
+    press(input, "Escape");
+    expect.soft(oldIdle).toHaveBeenCalledOnce();
+    expect.soft(nextIdle).not.toHaveBeenCalled();
+    const next = await view.edit();
+    fireEvent.compositionStart(next);
+    await checkAi(true);
+    fireEvent.compositionEnd(next);
+    fireEvent.change(next, { target: { value: "again" } });
+    await checkAi(true);
+    press(next, "Escape");
+    expect(nextIdle).toHaveBeenCalledTimes(2);
+    expect(oldIdle).toHaveBeenCalledOnce();
+
+    const retained = await view.edit();
+    setCurrentWorkspaceIdentity({ ...nextWorkspace, openRevision: 3 });
+    fireEvent.change(retained, { target: { value: "retained" } });
+    expect(retained.isConnected).toBe(true);
+    await checkAi(true);
+    press(retained, "Escape");
+    await checkAi(false);
+    expect(oldIdle).toHaveBeenCalledOnce();
+    expect(nextIdle).toHaveBeenCalledTimes(2);
+  },
+);

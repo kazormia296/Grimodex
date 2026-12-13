@@ -483,3 +483,59 @@ it("A/B 結果の採用時は Grid 先なら新しい開始も送信もない", 
   blocked();
   cancel();
 });
+
+for (const mode of ["insert", "replace"] as const) {
+  it.each([true, false])(
+    `Grid 見送り ${mode}: 別 workspace の同じ場面に持ち越さない (受取面作り直し=%s)`,
+    async (remount) => {
+      const center = await open();
+      const { change, cancel } = await add();
+      change();
+      const proposal = {
+        mode,
+        sceneId: scene.id,
+        stagingId: "same-id",
+        text: "old",
+        replaceFrom: 2,
+        replaceTo: 3,
+      };
+      act(() => staging().enqueue(proposal));
+      expect(staging().pending).toBe(proposal);
+      expect(starts).not.toHaveBeenCalled();
+      if (remount) {
+        center.unmount();
+        cancel();
+        useWorkspaceStore.setState({
+          activeWorkspacePath: "/other.gdx",
+          workspaceOpenRevision: 2,
+        });
+        setCurrentWorkspaceIdentity({ path: "/other.gdx", openRevision: 2 });
+        render(<EditorFrame />);
+        await until(() => body()?.isEditable || starts.mock.calls.length);
+      } else {
+        // 同じパスを開き直し、同じ行 ID でも切替先の DB から読み直す。
+        act(() =>
+          setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 2 }),
+        );
+        insert(proseStaging, {
+          id: proposal.stagingId,
+          projectId,
+          sceneId: scene.id,
+          status: "proposed",
+          createdAt,
+          proposedContent: JSON.stringify({ mode: "insert", text: "fresh" }),
+        });
+        await act(async () => {
+          cancel();
+          body()!.commands.setTextSelection(1);
+        });
+        await until(() => ai().status === "diffShown");
+      }
+      await act(async () => {});
+      expect(starts).toHaveBeenCalledTimes(remount ? 0 : 1);
+      expect(body()?.getText()).toBe(remount ? "Seed" : "freshSeed");
+      expect(staging().pending).toBeNull();
+      expect(streams).toHaveLength(0);
+    },
+  );
+}

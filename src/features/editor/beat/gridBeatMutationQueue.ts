@@ -3,19 +3,20 @@ import { getCurrentProjectId } from "@/application/project/currentProjectAuthori
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 const sceneTails = new Map<string, Promise<void>>();
-const marks = new Set<{ key: string }>();
+type Owner = { identity: string } | Promise<void>;
+const marks = new Map<Owner, string>();
 const listeners = new Map<() => void, string>();
-const scope = (id: string) =>
+export const scope = (id: string) =>
   JSON.stringify([getCurrentWorkspaceIdentity(), getCurrentProjectId(), id]);
 
-export function isGridBeatPending(id: string) {
-  const key = scope(id);
-  return isGridBeatMutationRunning(id) || [...marks].some((m) => m.key === key);
-}
+const pending = (key: string) => [...marks.values()].includes(key);
+export const isGridBeatPending = (id: string) => pending(scope(id));
 
-function notifyIdle(id: string) {
-  if (isGridBeatPending(id)) return;
-  for (const [retry, key] of listeners) if (key === scope(id)) retry();
+function release(owner: Owner) {
+  const key = marks.get(owner);
+  marks.delete(owner);
+  if (!key || pending(key)) return;
+  for (const [retry, target] of listeners) if (target === key) retry();
 }
 
 export function subscribeGridBeatIdle(id: string, retry: () => void) {
@@ -27,7 +28,6 @@ type Draft = { identity: string; generation: number; dirty: boolean };
 export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
   const field = useMemo(() => {
     const mark = {
-      key: scope(id),
       identity: draft.identity,
       generation: -1,
       cancelled: -1,
@@ -35,8 +35,8 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
     };
     function refresh(composing = mark.composing) {
       mark.composing = composing;
-      if (composing || mark.generation >= 0) marks.add(mark);
-      else if (marks.delete(mark)) notifyIdle(id);
+      if (!composing && mark.generation < 0) release(mark);
+      else if (!marks.has(mark)) marks.set(mark, scope(id));
     }
     function update() {
       mark.generation = draft.dirty ? draft.generation : -1;
@@ -82,10 +82,10 @@ export function runGridBeatMutation<T>(
     () => undefined,
   );
   sceneTails.set(sceneId, tail);
+  marks.set(tail, scope(sceneId));
   void tail.finally(() => {
-    if (sceneTails.get(sceneId) !== tail) return;
-    sceneTails.delete(sceneId);
-    notifyIdle(sceneId);
+    if (sceneTails.get(sceneId) === tail) sceneTails.delete(sceneId);
+    release(tail);
   });
   return run;
 }
