@@ -3160,8 +3160,14 @@ macro_rules! live_scene_path_cte {
 fn check_scene_beats_target(
     conn: &rusqlite::Connection,
     payload: &TreeNodePatchPayload,
-    expected: &Value,
+    expected: &serde_json::Map<String, Value>,
 ) -> anyhow::Result<()> {
+    use crate::tree_patch_expectations::{LIVE_SCENE_FILE_BACKED, SCENE_INCARNATION_ID};
+    let storage = expected.get(LIVE_SCENE_FILE_BACKED);
+    let incarnation = expected.get(SCENE_INCARNATION_ID);
+    if storage.is_none() && incarnation.is_none() {
+        return Ok(());
+    }
     let patch = &payload.patch;
     let conflict = || {
         anyhow::anyhow!(
@@ -3183,21 +3189,23 @@ fn check_scene_beats_target(
         conflict()
     );
     // A missing parent or a cycle cannot reach a live root.
-    let uri = conn
+    let (uri, current): (Option<String>, String) = conn
         .query_row(
             concat!(
                 live_scene_path_cte!("node.id = walk.parent_id AND node.node_type = 'folder'"),
-                "SELECT source_uri FROM tree_nodes
-                  WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene' AND version = ?3
+                "SELECT t.source_uri, b.scene_incarnation_id FROM tree_nodes t
+                   JOIN narrative_scene_scope_bindings b ON b.project_id = t.project_id AND b.scene_id = t.id
+                  WHERE t.id = ?1 AND t.project_id = ?2 AND t.node_type = 'scene' AND t.version = ?3
                     AND EXISTS (SELECT 1 FROM walk WHERE parent_id IS NULL AND path_live)"
             ),
             params![payload.node_id, payload.project_id, payload.base_version],
-            |row| row.get::<_, Option<String>>(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|_| conflict())?;
     // Match externalRootStore.isFileBackedNode, including its case-sensitive suffix.
     let file_backed = uri.is_some_and(|s| !s.is_empty() && !s.ends_with("/.mount"));
-    anyhow::ensure!(expected.as_bool() == Some(file_backed), conflict());
+    anyhow::ensure!(storage == Some(&Value::Bool(file_backed)), conflict());
+    anyhow::ensure!(incarnation == Some(&Value::String(current)), conflict());
     Ok(())
 }
 
@@ -4417,14 +4425,12 @@ pub fn tree_node_patch_with_expected_fields(
             &payload.node_id,
             "patch",
         )?;
-        if let Some(expected) = expected_fields
-            .and_then(|fields| fields.get(crate::tree_patch_expectations::LIVE_SCENE_FILE_BACKED))
-        {
+        if let Some(expected) = expected_fields {
             check_scene_beats_target(tx, &payload, expected)?;
         }
         let before = select_tree_node(tx, &payload.project_id, &payload.node_id)?;
         if let Some(expected_fields) = expected_fields {
-            crate::tree_patch_expectations::check_text_fields(&payload.node_id, &before, expected_fields)?;
+            crate::tree_patch_expectations::check(&payload.node_id, &before, expected_fields)?;
         }
         // T guarantee: a Scene rewrite that does not advance `version` must leave
         // `updated_at` strictly later (as an instant) than the row's current

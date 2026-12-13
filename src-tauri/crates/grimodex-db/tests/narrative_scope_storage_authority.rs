@@ -1746,7 +1746,7 @@ fn scene_scope_default_inheritance_is_reachable_only_from_the_three_creation_wri
         "only the three writers pass the decision's result"
     );
     // The production creations that never inherit (R10): body-save repair,
-    // sample, capacity fixtures (two), snapshot restore, performance seed and
+    // sample (two), capacity fixtures (two), snapshot restore, performance seed and
     // Trash restore. A new binding creation must be classified here.
     let literal: Vec<(&str, &str)> = literal_calls
         .iter()
@@ -1770,6 +1770,10 @@ fn scene_scope_default_inheritance_is_reachable_only_from_the_three_creation_wri
             (
                 "src-tauri/crates/grimodex-db/src/runtime_performance_seed.rs",
                 "seed_runtime_performance_fixture"
+            ),
+            (
+                "src-tauri/crates/grimodex-db/src/sample_seed.rs",
+                "insert_seed_rows"
             ),
             (
                 "src-tauri/crates/grimodex-db/src/sample_seed.rs",

@@ -7010,7 +7010,10 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       patch: { unplacedBeatsDoc: "[]", unplacedBeatPreview: null },
       baseVersion: 0,
       bumpVersion: true,
-      expectedFields: { liveSceneFileBacked: false, sceneIncarnationId: "inc-1" },
+      expectedFields: {
+        liveSceneFileBacked: false,
+        sceneIncarnationId: "inc-1",
+      },
     };
 
     it.each([false, true])(
@@ -7038,8 +7041,15 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       { expectedFields: { ...beats.expectedFields, sceneIncarnationId: "" } },
       { expectedFields: { ...beats.expectedFields, sceneIncarnationId: null } },
       { expectedFields: { ...beats.expectedFields, sceneIncarnationId: 42 } },
-      { expectedFields: { ...beats.expectedFields, liveSceneFileBacked: null } },
-      { expectedFields: { ...beats.expectedFields, liveSceneFileBacked: "false" } },
+      {
+        expectedFields: { ...beats.expectedFields, liveSceneFileBacked: null },
+      },
+      {
+        expectedFields: {
+          ...beats.expectedFields,
+          liveSceneFileBacked: "false",
+        },
+      },
       { baseVersion: undefined },
       { baseVersion: -1 },
       { bumpVersion: false },

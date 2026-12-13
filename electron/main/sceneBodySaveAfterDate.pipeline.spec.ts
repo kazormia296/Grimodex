@@ -110,7 +110,16 @@ interface Persisted {
   rebasedBaseVersion?: number;
 }
 
+interface BeatsRow {
+  version: number;
+  unplacedBeatsDoc: string;
+  sourceUri: string | null;
+  sceneIncarnationId: string;
+}
+
 interface Renderer {
+  createNode: (data: Record<string, string>) => Promise<unknown>;
+  deleteNode: (id: string, projectId: string) => Promise<unknown>;
   persistSceneBody: (
     id: string,
     doc: unknown,
@@ -122,7 +131,10 @@ interface Renderer {
       projectId: string;
       baseVersion: number;
       unplacedBeatsDoc: string;
-      expectedFileBacked: boolean;
+      expectedTarget: {
+        liveSceneFileBacked: boolean;
+        sceneIncarnationId: string;
+      };
     },
   ) => Promise<{ contentVersion: number }>;
   loadSceneFull: (
@@ -200,6 +212,9 @@ async function openSampleScene() {
   return {
     sceneId: rows[0]!.id,
     projectId: seeded.projectId,
+    route,
+    createNode: api.createNode,
+    deleteNode: api.deleteNode,
     saveSceneBeatsOnly: api.saveSceneBeatsOnly,
     updateNode: api.updateNode,
     loadSceneFull: api.loadSceneFull,
@@ -220,26 +235,69 @@ const body = (text: string) =>
     content: [{ type: "paragraph", content: [{ type: "text", text }] }],
   });
 
-it("saveSceneBeatsOnly checks a live DB scene even when archiving kept its version", async () => {
+it("saveSceneBeatsOnly rejects a replaced or archived DB scene even at the same version", async () => {
   const w = await openSampleScene();
-  const read = () => w.loadSceneFull(w.sceneId);
-  const save = (baseVersion: number, unplacedBeatsDoc: string) =>
-    w.saveSceneBeatsOnly(w.sceneId, {
-      projectId: w.projectId,
-      baseVersion,
-      unplacedBeatsDoc,
-      expectedFileBacked: false,
+  const id = "beats-target";
+  const projectId = w.projectId;
+  const create = () =>
+    w.createNode({
+      id,
+      projectId,
+      nodeType: "scene",
+      title: "A",
+      sortOrder: "a0",
     });
-  const { version } = await read();
-  const beats = JSON.stringify([{ id: "x", content: [{ text: "x" }] }]);
-  await expect(save(version, beats)).resolves.toMatchObject({
-    contentVersion: version + 1,
+  const read = async () => {
+    const { rows } = ok<{ rows: BeatsRow[] }>(
+      await w.route("db_execute", {
+        sql: `SELECT t.version, t.unplaced_beats_doc AS unplacedBeatsDoc,
+                     t.source_uri AS sourceUri, b.scene_incarnation_id AS sceneIncarnationId
+                FROM tree_nodes t JOIN narrative_scene_scope_bindings b
+                  ON b.project_id = t.project_id AND b.scene_id = t.id
+               WHERE t.project_id = ? AND t.id = ? AND t.node_type = 'scene'`,
+        params: [projectId, id],
+        method: "all",
+      }),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.sourceUri).toBeNull();
+    expect(rows[0]!.sceneIncarnationId).toBeTruthy();
+    return rows[0]!;
+  };
+  const save = (from: BeatsRow, unplacedBeatsDoc: string) =>
+    w.saveSceneBeatsOnly(id, {
+      projectId,
+      baseVersion: from.version,
+      unplacedBeatsDoc,
+      expectedTarget: {
+        liveSceneFileBacked: false,
+        sceneIncarnationId: from.sceneIncarnationId,
+      },
+    });
+
+  await create();
+  const original = await read();
+  await w.deleteNode(id, projectId);
+  await create();
+  const current = await read();
+  expect(current.version).toBe(original.version);
+  expect(current.sceneIncarnationId).not.toBe(original.sceneIncarnationId);
+  const beats = JSON.stringify([
+    ...JSON.parse(current.unplacedBeatsDoc),
+    { id: "x", content: [{ text: "x" }] },
+  ]);
+  await expect(save(original, beats)).rejects.toThrow(
+    /^TREE_NODE_VERSION_MISMATCH:/,
+  );
+  expect(await read()).toEqual(current);
+  await expect(save(current, beats)).resolves.toMatchObject({
+    contentVersion: current.version + 1,
   });
   const saved = await read();
   expect(saved.unplacedBeatsDoc).toBe(beats);
-  await w.updateNode(w.sceneId, { archivedAt: "2026-12-13T00:00:00Z" });
+  await w.updateNode(id, { archivedAt: "2026-12-13T00:00:00Z" });
   expect((await read()).version).toBe(saved.version);
-  await expect(save(saved.version, "[]")).rejects.toThrow(
+  await expect(save(saved, "[]")).rejects.toThrow(
     /^TREE_NODE_VERSION_MISMATCH:/,
   );
   expect(await read()).toEqual(saved);

@@ -417,6 +417,14 @@ fn insert_seed_rows(
     // versions, Editor stickies, and Trash all live here. The SQL runs only
     // after every referenced base entity exists.
     conn.execute_batch(extra_seed_src)?;
+    crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+        conn,
+        project_id,
+        "sample-scene-archived",
+        now_dt,
+        crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+    )
+    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
     Ok(())
 }
 

@@ -1,15 +1,16 @@
 use serde_json::{Map, Value};
 
 pub(crate) const LIVE_SCENE_FILE_BACKED: &str = "liveSceneFileBacked";
+pub(crate) const SCENE_INCARNATION_ID: &str = "sceneIncarnationId";
 
-pub(crate) fn check_text_fields(
+pub(crate) fn check(
     node_id: &str,
     before: &Value,
     expected_fields: &Map<String, Value>,
 ) -> anyhow::Result<()> {
     for (field, expected) in expected_fields {
         // Checked before select_tree_node so a missing target is also an OCC conflict.
-        if field == LIVE_SCENE_FILE_BACKED {
+        if field == LIVE_SCENE_FILE_BACKED || field == SCENE_INCARNATION_ID {
             continue;
         }
         anyhow::ensure!(
@@ -93,15 +94,15 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn incarnation(db: &Database, scene_id: &str) -> String {
+    fn incarnation(db: &Database, scene_id: &str, has_uri: bool) -> String {
         db.with_conn(|conn| {
             Ok(conn.query_row(
                 "SELECT b.scene_incarnation_id FROM tree_nodes t
                    JOIN narrative_scene_scope_bindings b
                      ON b.project_id = t.project_id AND b.scene_id = t.id
                   WHERE t.project_id = 'p1' AND t.id = ?1 AND t.version = 0
-                    AND t.source_uri IS NULL AND t.archived_at IS NULL",
-                [scene_id],
+                    AND (t.source_uri IS NOT NULL) = ?2 AND t.archived_at IS NULL",
+                (scene_id, has_uri),
                 |row| row.get(0),
             )?)
         })
@@ -113,13 +114,13 @@ pub(crate) mod tests {
         scene_id: &str,
         replace: impl FnOnce(),
     ) {
-        let original = incarnation(db, scene_id);
+        let original = incarnation(db, scene_id, false);
         let mut patch = beat_patch();
         patch.node_id = scene_id.to_owned();
         replace();
-        assert_ne!(incarnation(db, scene_id), original);
+        assert_ne!(incarnation(db, scene_id, false), original);
         let before = snapshot(db);
-        let expected = json!({"liveSceneFileBacked": false});
+        let expected = json!({"liveSceneFileBacked": false, "sceneIncarnationId": original});
         let result = tree_node_patch_with_expected_fields(db, patch, None, expected.as_object());
         assert_eq!(snapshot(db), before, "the stale patch must not write");
         let error = result.unwrap_err();
@@ -152,10 +153,32 @@ pub(crate) mod tests {
         });
     }
 
+    fn beat_expectations(db: &Database, file_backed: bool) -> Value {
+        json!({
+            "liveSceneFileBacked": file_backed,
+            "sceneIncarnationId": incarnation(db, "s1", file_backed),
+        })
+    }
+
+    #[test]
+    fn scene_beats_reject_partial_conditions_without_writes() {
+        let db = scene_tree(false);
+        let before = snapshot(&db);
+        for expected in [
+            json!({"liveSceneFileBacked": false}),
+            json!({"sceneIncarnationId": incarnation(&db, "s1", false)}),
+        ] {
+            let error =
+                tree_node_patch_with_expected_fields(&db, beat_patch(), None, expected.as_object())
+                    .unwrap_err();
+            assert!(error.to_string().starts_with("TREE_NODE_VERSION_MISMATCH:"));
+            assert_eq!(snapshot(&db), before);
+        }
+    }
+
     #[test]
     fn scene_beats_reject_changed_or_indeterminate_targets_without_writes() {
         for file_backed in [false, true] {
-            let expected = json!({"liveSceneFileBacked": file_backed});
             for change in [
                 "UPDATE tree_nodes SET archived_at = 'now' WHERE id = 's1'",
                 "UPDATE tree_nodes SET archived_at = 'now' WHERE id = 'chapter'",
@@ -174,6 +197,7 @@ pub(crate) mod tests {
                    WHERE scene_id = 's1'",
             ] {
                 let db = scene_tree(file_backed);
+                let expected = beat_expectations(&db, file_backed);
                 let patch = beat_patch();
                 db.with_conn(|conn| Ok(conn.execute(change, [])?)).unwrap();
                 let before = snapshot(&db);
@@ -199,7 +223,7 @@ pub(crate) mod tests {
         ] {
             let db = scene_tree(file_backed);
             let patch = beat_patch();
-            let expected = json!({"liveSceneFileBacked": file_backed});
+            let expected = beat_expectations(&db, file_backed);
             db.with_conn(|conn| {
                 conn.execute(
                     "UPDATE tree_nodes SET parent_id = ?1, sort_order = 'b0', source_uri = ?2
@@ -260,7 +284,7 @@ pub(crate) mod tests {
                     &db,
                     serde_json::from_value(payload).unwrap(),
                     None,
-                    json!({"liveSceneFileBacked": false}).as_object(),
+                    beat_expectations(&db, false).as_object(),
                 )
                 .is_err(),
                 "{invalid}"

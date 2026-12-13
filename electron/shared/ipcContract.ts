@@ -5675,7 +5675,12 @@ function requireTreeNodePatchPayload(args: CommandArgs): CommandArgs {
   if (Object.hasOwn(payload, "expectedFields")) {
     const fields = requireRecord(payload, "expectedFields", command);
     for (const [field, value] of Object.entries(fields)) {
+      if (field === "sceneIncarnationId") {
+        requireBoolean(fields, "liveSceneFileBacked", command);
+        continue;
+      }
       if (field === "liveSceneFileBacked") {
+        requireNonEmptyString(fields, "sceneIncarnationId", command);
         if (
           typeof value !== "boolean" ||
           !Object.hasOwn(payload, "baseVersion") ||

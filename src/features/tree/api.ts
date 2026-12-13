@@ -105,6 +105,11 @@ type TreeNodeExpectedFields = Partial<
   Record<"title" | "synopsis" | "intent", string | null>
 >;
 
+type SceneBeatsTarget = {
+  liveSceneFileBacked: boolean;
+  sceneIncarnationId: string;
+};
+
 export interface TreeNodeUpdateOptions {
   writeContext?: CanonicalWriteContext;
   expectedFields?: TreeNodeExpectedFields;
@@ -693,7 +698,7 @@ async function patchTreeNodeNative(
     bumpVersion: boolean;
     updatedAt?: string;
     writeContext?: LegacyTreeRestoreWriteContext | CanonicalWriteContext;
-    expectedFields?: TreeNodeExpectedFields | { liveSceneFileBacked: boolean };
+    expectedFields?: TreeNodeExpectedFields | SceneBeatsTarget;
     timelapseDocStepCoverage?: TimelapseCoverageProof;
   },
 ): Promise<TreeNodeWriteResult> {
@@ -1266,8 +1271,8 @@ export async function saveSceneBeatsOnly(
     unplacedBeatsDoc: string;
     projectId: string;
     baseVersion: number;
-    /** 読取時の isFileBackedNode。false でも生きた DB 場面を要求する。 */
-    expectedFileBacked?: boolean;
+    /** 読取時の isFileBackedNode と場面の識別値。false でも生きた DB 場面を要求する。 */
+    expectedTarget?: SceneBeatsTarget;
   },
 ): Promise<{
   unplacedBeatPreview: string | null;
@@ -1288,10 +1293,7 @@ export async function saveSceneBeatsOnly(
       {
         baseVersion: payload.baseVersion,
         bumpVersion: true,
-        expectedFields:
-          payload.expectedFileBacked === undefined
-            ? undefined
-            : { liveSceneFileBacked: payload.expectedFileBacked },
+        expectedFields: payload.expectedTarget,
       },
     );
     return [

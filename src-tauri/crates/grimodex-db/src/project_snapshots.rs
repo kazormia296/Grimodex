@@ -4149,15 +4149,19 @@ mod tests {
     fn scene_beats_reject_same_version_snapshot_restore() {
         let db = fixture();
         create_project_snapshot(&db, empty_snapshot("s-beats")).unwrap();
-        crate::tree_patch_expectations::tests::assert_replaced_scene_rejects_beats(&db, "t1", || {
-            let restore = canonical_restore_payload(
-                &db,
-                "restore-beats",
-                "s-beats",
-                vec![RestoreScope::Body],
-            );
-            apply_project_snapshot_restore(&db, restore).unwrap();
-        });
+        crate::tree_patch_expectations::tests::assert_replaced_scene_rejects_beats(
+            &db,
+            "t1",
+            || {
+                let restore = canonical_restore_payload(
+                    &db,
+                    "restore-beats",
+                    "s-beats",
+                    vec![RestoreScope::Body],
+                );
+                apply_project_snapshot_restore(&db, restore).unwrap();
+            },
+        );
     }
 
     /// X1-2 test 10 (binding side). A body restore replaces the Scene rows, so
