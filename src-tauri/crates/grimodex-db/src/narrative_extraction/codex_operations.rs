@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use grimodex_core::summary_document::summary_plain;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -455,7 +456,7 @@ pub(crate) fn apply_codex_entry_patch(
         );
     }
 
-    let (current_aliases_raw, current_summary): (Option<String>, String) = conn.query_row(
+    let (current_aliases_raw, current_summary): (Option<String>, Option<String>) = conn.query_row(
         "SELECT aliases, summary FROM codex_entries WHERE id = ?1 AND project_id = ?2",
         params![payload.entry_id, project_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -482,7 +483,9 @@ pub(crate) fn apply_codex_entry_patch(
         Some(field) if field.kind == "leave" => (None, false),
         Some(field) if field.kind == "set" => {
             anyhow::ensure!(
-                current_summary.trim().is_empty(),
+                summary_plain(current_summary.as_deref().unwrap_or_default())
+                    .trim()
+                    .is_empty(),
                 "NEX_CODEX_PATCH_SUMMARY_OVERWRITE: summary.set refused for non-empty summary; use fill-if-empty"
             );
             (
