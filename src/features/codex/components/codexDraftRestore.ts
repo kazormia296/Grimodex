@@ -4,6 +4,10 @@
  */
 import i18next from "i18next";
 import { toast } from "sonner";
+import {
+  summaryDisplay,
+  summaryLF,
+} from "@/../electron/shared/summaryDocument";
 import { useDetachedDraft } from "@/hooks/detachedDrafts";
 import {
   AlreadyNotifiedSaveError,
@@ -22,10 +26,17 @@ const FIELDS: readonly CodexTextField[] = ["summary", "content", "notes"];
 
 type Texts = Partial<Record<CodexTextField, string | null>>;
 
-/** 読み込み時と同じ形にする（本文とメモの `{}` は空）。 */
-function textOf(source: Texts, field: CodexTextField): string {
-  const raw = source[field] ?? "";
-  return field !== "summary" && raw === "{}" ? "" : raw;
+/** 送った概要は文書に見えても平文。本文とメモの `{}` は空。 */
+function sentText(data: Texts, field: CodexTextField): string {
+  const raw = data[field] ?? "";
+  if (field === "summary") return summaryLF(raw);
+  return raw === "{}" ? "" : raw;
+}
+
+function storedText(row: Texts, field: CodexTextField): string {
+  return field === "summary"
+    ? summaryDisplay(row.summary)
+    : sentText(row, field);
 }
 
 export interface CodexDraftBase {
@@ -41,6 +52,7 @@ export interface CodexDraftBase {
   reloading: number;
   load: (latest: Texts, fields?: readonly CodexTextField[]) => void;
   wrote: (data: object) => void;
+  same: (field: CodexTextField, value: string) => boolean;
   assertStillBased: (data: Texts) => Promise<void>;
 }
 
@@ -50,9 +62,9 @@ export function createCodexDraftBase(
 ): CodexDraftBase {
   const base: CodexDraftBase = {
     saved: {
-      summary: textOf(entry, "summary"),
-      content: textOf(entry, "content"),
-      notes: textOf(entry, "notes"),
+      summary: storedText(entry, "summary"),
+      content: storedText(entry, "content"),
+      notes: storedText(entry, "notes"),
     },
     restored: new Set(),
     edited: new Set(),
@@ -60,15 +72,21 @@ export function createCodexDraftBase(
     reloading: 0,
     load(latest, fields = FIELDS) {
       for (const field of fields) {
-        base.saved[field] = textOf(latest, field);
+        base.saved[field] = storedText(latest, field);
         base.restored.delete(field);
       }
     },
     wrote(data) {
       const written = data as Texts;
-      base.load(
-        written,
-        FIELDS.filter((field) => written[field] !== undefined),
+      for (const field of FIELDS) {
+        if (written[field] === undefined) continue;
+        base.saved[field] = sentText(written, field);
+        base.restored.delete(field);
+      }
+    },
+    same(field, value) {
+      return (
+        base.saved[field] === (field === "summary" ? summaryLF(value) : value)
       );
     },
     // 版は項目全体で進むので、欄の値で比べる（DR-M4G-23）。
@@ -81,8 +99,10 @@ export function createCodexDraftBase(
       const moved =
         !latest ||
         fields.some((field) => {
-          const stored = textOf(latest, field);
-          return stored !== base.saved[field] && stored !== textOf(data, field);
+          const stored = storedText(latest, field);
+          return (
+            stored !== base.saved[field] && stored !== sentText(data, field)
+          );
         });
       if (!moved) return;
       const message = `codex entry changed since the draft: ${entry.id}`;

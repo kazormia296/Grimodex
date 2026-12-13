@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
 import {
-  summaryPlain,
+  summaryLF,
   summaryPlainOrNull,
 } from "@/../electron/shared/summaryDocument";
 import { CodexContentEditor } from "./CodexContentEditor";
@@ -72,7 +72,10 @@ interface DetailsTabProps {
   entry: CodexEntry;
   summaryOwner: SynopsisContentOwner;
   draftContextModeRef: React.RefObject<string>;
+  /** Base の表示用の平文。 */
   summary: string;
+  /** 表示中の概要を読み出した行が空の文書だったか。 */
+  summaryFromBlankDoc?: boolean;
   onSummaryChange: (value: string) => void;
   onContentChange: (
     content: string,
@@ -104,6 +107,7 @@ export function DetailsTab({
   summaryOwner,
   draftContextModeRef,
   summary,
+  summaryFromBlankDoc,
   onSummaryChange,
   onContentChange,
   onExternalSync,
@@ -936,13 +940,15 @@ export function DetailsTab({
   const [showBaseContent, setShowBaseContent] = useState(false);
 
   // プレビューsummary（プレビューモードのみ）
-  const baseSummary = summaryPlain(summary);
+  const baseSummary = summary;
+  const summaryEmpty = summary === "" && !summaryFromBlankDoc;
   const previewSummary =
     isPreviewMode && previewResolvedState != null
       ? previewResolvedState.summary
       : null;
   const hasPreviewSummary =
-    previewSummary != null && previewSummary !== baseSummary;
+    previewSummary != null &&
+    summaryLF(previewSummary) !== summaryLF(baseSummary);
 
   // Contentエディタのkeyとinitial content
   // - activePhaseContentMode: フェーズのcontentOverrideで初期化、フェーズ変更時に再マウント
@@ -1107,7 +1113,7 @@ export function DetailsTab({
               )}
             </p>
             {baseSummary && (
-              <p className="mt-0.5 text-[11px] text-muted-foreground">
+              <p className="mt-0.5 whitespace-pre-wrap text-[11px] text-muted-foreground">
                 Base: {baseSummary}
               </p>
             )}
@@ -1123,7 +1129,7 @@ export function DetailsTab({
               placeholder={t("codex.detail.phaseSummaryPlaceholder")}
             />
             {baseSummary && (
-              <p className="mt-0.5 text-[11px] text-muted-foreground">
+              <p className="mt-0.5 whitespace-pre-wrap text-[11px] text-muted-foreground">
                 Base: {baseSummary}
               </p>
             )}
@@ -1131,7 +1137,7 @@ export function DetailsTab({
         ) : (
           <textarea
             data-testid="codex-detail-summary"
-            value={readOnly || isPreviewMode ? baseSummary : summary}
+            value={summary}
             onChange={(e) => handleSummaryChange(e.target.value)}
             readOnly={readOnly || isPreviewMode}
             rows={3}
@@ -1140,7 +1146,7 @@ export function DetailsTab({
           />
         )}
         {/* S5: hint when summary is empty but content exists */}
-        {summary === "" &&
+        {summaryEmpty &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (
@@ -1150,7 +1156,7 @@ export function DetailsTab({
           )}
         {/* M4: AI auto-generate button */}
         {!hideGenerateSummary &&
-          summary === "" &&
+          summaryEmpty &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (

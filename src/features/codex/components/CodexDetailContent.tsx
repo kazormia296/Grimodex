@@ -101,7 +101,7 @@ import {
   registerDetailBodySave,
 } from "@/features/editor/centerBodyClaims";
 import { createCodexDraftBase, useCodexFieldDraft } from "./codexDraftRestore";
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import {
@@ -111,6 +111,10 @@ import {
 
 /** 中央が閉じた後の読み直しで、古い行しか読めない時にやめる回数。 */
 const MAX_BODY_RELOADS = 3;
+
+function isBlankSummaryDoc(stored: CodexEntry["summary"]) {
+  return Boolean(stored) && summaryDisplay(stored) === "";
+}
 
 function isDetailCompositionTarget(target: Element) {
   return (
@@ -240,7 +244,10 @@ export function CodexDetailContent({
     entry.type as CodexEntryType,
   );
   const [name, setName] = useState(entry.name);
-  const [summary, setSummary] = useState(entry.summary ?? "");
+  const [summary, setSummary] = useState(() => summaryDisplay(entry.summary));
+  const [summaryFromBlankDoc, setSummaryFromBlankDoc] = useState(() =>
+    isBlankSummaryDoc(entry.summary),
+  );
   const [notes, setNotes] = useState(
     !entry.notes || entry.notes === "{}" ? "" : entry.notes,
   );
@@ -416,8 +423,9 @@ export function CodexDetailContent({
       loadedVersionRef.current = latest.version;
       draftBase.load(latest);
       showStructural(latest, preserveName ? { name: true } : {});
-      summaryRef.current = latest.summary ?? "";
+      summaryRef.current = summaryDisplay(latest.summary);
       setSummary(summaryRef.current);
+      setSummaryFromBlankDoc(isBlankSummaryDoc(latest.summary));
       contentRef.current =
         !latest.content || latest.content === "{}" ? "" : latest.content;
       const latestNotes =
@@ -1067,6 +1075,7 @@ export function CodexDetailContent({
     canRestore: () => !readOnly,
     show: (value) => {
       setSummary(value);
+      setSummaryFromBlankDoc(false);
       markDirty();
     },
   });
@@ -1115,10 +1124,7 @@ export function CodexDetailContent({
     for (const field of ["summary", "content", "notes"] as const) {
       if (field === "content" && bodyWriteBlockedRef.current) continue;
       // `restored` は照合の印で、打った文の判定には使わない。
-      if (
-        draftBase.edited.has(field) &&
-        texts[field] !== draftBase.saved[field]
-      ) {
+      if (draftBase.edited.has(field) && !draftBase.same(field, texts[field])) {
         local.add(field);
         draftBase.restored.delete(field);
       } else {
@@ -1248,7 +1254,7 @@ export function CodexDetailContent({
       // 「保存中」は書いた後の版づくりの間も続くので、保存した値と違う時だけ数える。
       return (
         status === "unsaved" ||
-        (status === "saving" && value.current !== draftBase.saved[field])
+        (status === "saving" && !draftBase.same(field, value.current))
       );
     }) ||
     // 一覧の控え（tagsCache）はタグの保存が書いているので、下書きに数えない。
@@ -1571,6 +1577,7 @@ export function CodexDetailContent({
   const handleSummaryChange = (value: string) => {
     reloadEditGenerationRef.current += 1;
     setSummary(value);
+    setSummaryFromBlankDoc(false);
     summaryRef.current = value;
     draftBase.edited.add("summary");
     markDirty();
@@ -1767,6 +1774,7 @@ export function CodexDetailContent({
             summaryOwner={summaryOwner}
             draftContextModeRef={draftContextModeRef}
             summary={summary}
+            summaryFromBlankDoc={summaryFromBlankDoc}
             onSummaryChange={handleSummaryChange}
             onContentChange={handleContentChange}
             onExternalSync={(content) => {
@@ -1826,7 +1834,7 @@ export function CodexDetailContent({
           />
         )}
         {activeTab === "timeline" && (
-          <TimelineTab entry={draftEntry} baseSummary={summaryPlain(summary)} />
+          <TimelineTab entry={draftEntry} baseSummary={summary} />
         )}
         {activeTab === "foreshadow" && (
           <ForeshadowTab codexEntryId={entry.id} />

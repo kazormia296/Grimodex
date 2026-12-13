@@ -19,6 +19,7 @@ import { useCodexStore } from "../codexStore";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
 import { PhaseVersionConflictError } from "../phaseOcc";
 import {
+  getPhase,
   listPhasesByEntry,
   updatePhase,
   type CodexEntryPhase,
@@ -47,6 +48,8 @@ vi.mock("../tagApi", async (importOriginal) => ({
 }));
 vi.mock("../phaseApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../phaseApi")>()),
+  // 本物の getPhase だと browser-mock の読み込みが実時間で進み、後の試験に割り込む。
+  getPhase: vi.fn(),
   listPhasesByEntry: vi.fn(),
   listDetailOverridesByPhaseIds: vi.fn(async () => []),
   updatePhase: vi.fn(),
@@ -141,6 +144,7 @@ const codexState = useCodexStore.getState();
 const phaseState = usePhaseStore.getState();
 const treeState = useTreeStore.getState();
 const readEntry = vi.mocked(getCodexEntry);
+const readPhase = vi.mocked(getPhase);
 const readPhases = vi.mocked(listPhasesByEntry);
 let persisted: CodexEntry;
 let persistedPhase: CodexEntryPhase;
@@ -154,6 +158,7 @@ beforeEach(() => {
   persisted = { ...initial };
   persistedPhase = { ...initialPhase };
   readEntry.mockReset().mockImplementation(async () => persisted);
+  readPhase.mockReset().mockImplementation(async () => persistedPhase);
   readPhases.mockReset().mockImplementation(async () => [persistedPhase]);
   vi.mocked(updatePhase)
     .mockReset()
