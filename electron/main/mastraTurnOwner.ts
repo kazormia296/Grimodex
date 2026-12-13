@@ -439,8 +439,11 @@ interface Turn {
   readInFlight: number;
   /** Resolvers waiting for `readInFlight` to reach 0. */
   readIdleWaiters: (() => void)[];
-  /** The raw response the adapter's send received and the sink completed. */
-  response: Record<string, unknown> | null;
+  /** The live handle may already belong to the next send. */
+  completed: {
+    executionId: string;
+    response: AgentAuditCompletion["response"];
+  } | null;
   /** The owner's caller is done (returned or rejected). */
   finished: boolean;
   slotReleased: boolean;
@@ -539,6 +542,13 @@ function findContextWindowExceeded(
 }
 
 export function findAgentLoopStopped(error: unknown): boolean {
+  return hasTurnError(error, MastraAgentLoopStopped);
+}
+
+function hasTurnError(
+  error: unknown,
+  type: typeof MastraAgentLoopStopped | typeof MastraTurnCancelled,
+): boolean {
   const seen = new Set<object>();
   let current = error;
   while (
@@ -546,7 +556,7 @@ export function findAgentLoopStopped(error: unknown): boolean {
     current !== null &&
     !seen.has(current)
   ) {
-    if (current instanceof MastraAgentLoopStopped) return true;
+    if (current instanceof type) return true;
     seen.add(current);
     if (isAgentModelError(current)) {
       current = current.origin;
@@ -914,7 +924,7 @@ export function createMastraTurnOwner(
     if (!projectAiChatPolicyAllows(rawPolicy)) {
       turn.userStop = true;
       turn.cancelObserved = true;
-      if (turn.response === null) throw new MastraTurnCancelled();
+      if (turn.completed === null) throw new MastraTurnCancelled();
       throw new MastraAgentLoopStopped();
     }
   };
@@ -947,10 +957,10 @@ export function createMastraTurnOwner(
         // A forced abort already closed the execution: the late completion is dropped.
         if (turn.forcedCause !== null) return;
         await inner.complete(handle, completion);
-        turn.response = completion.response as unknown as Record<
-          string,
-          unknown
-        >;
+        turn.completed = {
+          executionId: handle.executionId,
+          response: completion.response,
+        };
       },
       async fail(handle, error) {
         if (error instanceof MastraTurnCancelled) {
@@ -1604,7 +1614,7 @@ export function createMastraTurnOwner(
       nativeInFlight: 0,
       readInFlight: 0,
       readIdleWaiters: [],
-      response: null,
+      completed: null,
       finished: false,
       slotReleased: false,
       detach: () => undefined,
@@ -2353,10 +2363,9 @@ export function createMastraTurnOwner(
       // until its send settles; its late rejection is dropped.
       run.catch(() => undefined);
       await Promise.race([run, forcedRace]);
-      const { handle, response } = turn;
       if (turn.forcedCause !== null)
         throw new MastraTurnAborted(turn.forcedCause);
-      if (handle === null || response === null) {
+      if (turn.completed === null) {
         throw new Error(
           "MASTRA_AGENT_TURN_NO_RESPONSE: the turn ended without a provider response",
         );
@@ -2364,21 +2373,18 @@ export function createMastraTurnOwner(
       return {
         status: "completed",
         turnId: turn.turnId,
-        executionId: handle.executionId,
-        response,
+        ...turn.completed,
         loopResult: makeLoopResult(),
       };
     } catch (error) {
       const overflow = findContextWindowExceeded(error);
       const loopStopped =
         findAgentLoopStopped(error) ||
-        (overflow !== null &&
-          turn.userStop &&
-          turn.handle !== null &&
-          turn.response !== null);
+        (turn.userStop &&
+          turn.completed !== null &&
+          (overflow !== null || hasTurnError(error, MastraTurnCancelled)));
       if (loopStopped && turn.forcedCause === null) {
-        const { handle, response } = turn;
-        if (handle === null || response === null) throw endError(turn, error);
+        if (turn.completed === null) throw endError(turn, error);
         // Stop can skip the adapter's onToolResult after a successful write.
         // Normally that callback has already consumed the result and its tokens.
         for (const [key, write] of writeToolResults) {
@@ -2433,8 +2439,7 @@ export function createMastraTurnOwner(
           return {
             status: "completed",
             turnId: turn.turnId,
-            executionId: handle.executionId,
-            response,
+            ...turn.completed,
             loopResult: makeLoopResult("aborted"),
           };
         }
@@ -2447,7 +2452,7 @@ export function createMastraTurnOwner(
         overflow &&
         turn.forcedCause === null &&
         turn.userStop &&
-        (turn.handle === null || turn.response === null)
+        turn.completed === null
       ) {
         turn.cancelObserved = true;
       }
