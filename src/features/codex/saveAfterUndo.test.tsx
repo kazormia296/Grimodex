@@ -39,6 +39,7 @@ import {
   projects,
   projectSettings,
 } from "@/db/schema";
+import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -748,6 +749,22 @@ it.each([
     expect(row()).toMatchObject({ [field]: entry[field], version: 2 });
   },
 );
+
+it("終了の静止中は押し済みの種別・概要保存だけを書き切る", async () => {
+  const save = useCodexStore.getState().saveTypeAndSummary;
+  const edits = { type: entry.type, summary: "before close" };
+  const pending = save(entry.id, edits, entry);
+  const lease = acquireQuiescenceLease("window-close");
+  try {
+    const late = save(entry.id, { ...edits, summary: "too late" }, entry);
+    await expect(pending).resolves.toMatchObject({ status: "saved" });
+    await expect(late).resolves.toEqual({ status: "failed" });
+    expect(log).toEqual([{ base: entry.version, ok: true, sent: edits }]);
+    expect(row().summary).toBe(edits.summary);
+  } finally {
+    lease.release();
+  }
+});
 
 it("cannot overwrite restored summary with a delayed generated summary", async () => {
   await useProjectStore.getState().refreshProjects();

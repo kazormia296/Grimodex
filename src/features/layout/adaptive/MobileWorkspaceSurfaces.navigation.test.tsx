@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { awaitPendingAuthoritativeMutations } from "@/features/concurrency/mutationAuthority";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { CodexVersionConflictError } from "@/features/codex/occ";
 import { attachWrittenVersion } from "@/features/codex/writtenVersion";
@@ -20,7 +21,9 @@ import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import i18n from "@/lib/i18n";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { AdaptiveWorkspaceShell } from "./AdaptiveWorkspaceShell";
 import { ConnectedMobileWorkspaceSurface } from "./MobileWorkspaceSurfaces";
 import { useCompactNavigationStore } from "./compactNavigationStore";
 
@@ -539,7 +542,6 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       name: "葵",
       summary: "主人公",
     };
-    getCodexEntry.mockResolvedValue(entry);
     useCodexStore.setState({
       entries: [entry],
       selectedEntry: entry,
@@ -566,12 +568,14 @@ describe("ConnectedMobileWorkspaceSurface", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
 
     await waitFor(() => {
-      expect(saveTypeAndSummary).toHaveBeenCalledWith("codex-edit", edits, {
-        version: 3,
-        type: "character",
-        summary: "主人公",
-      });
+      expect(saveTypeAndSummary).toHaveBeenCalledWith(
+        "codex-edit",
+        edits,
+        { version: 3, type: "character", summary: "主人公" },
+        false,
+      );
     });
+    expect(getCodexEntry).not.toHaveBeenCalled();
   });
 
   it("開いた時の版で書き、行が返らなければ欄に失敗を伝える", async () => {
@@ -604,9 +608,14 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       "project-mobile",
       entry.id,
       edits,
-      { baseVersion: 3 },
+      { baseVersion: 3, preexistingDraft: true },
     );
-    expect(saveTypeAndSummary).toHaveBeenCalledWith(entry.id, edits, seen);
+    expect(saveTypeAndSummary).toHaveBeenCalledWith(
+      entry.id,
+      edits,
+      seen,
+      false,
+    );
   });
 
   describe("狭い画面の Codex の版競合", () => {
@@ -669,15 +678,26 @@ describe("ConnectedMobileWorkspaceSurface", () => {
         selectedEntry: initial,
         types: [{ slug: "location", label: "場所" }],
       } as never);
+      vi.stubGlobal("innerWidth", 390);
+      useCompactNavigationStore.getState().openSurface("codex");
       render(
-        <ConnectedMobileWorkspaceSurface
-          surface="codex"
-          onOpenSettings={vi.fn()}
+        <AdaptiveWorkspaceShell
+          editor={null}
+          mobileSurfaces={{
+            codex: (
+              <ConnectedMobileWorkspaceSurface
+                surface="codex"
+                onOpenSettings={vi.fn()}
+              />
+            ),
+          }}
         />,
       );
     });
 
     afterEach(() => {
+      vi.unstubAllGlobals();
+      setCurrentWorkspaceIdentity(null);
       useGlobalHistoryStore.getState().clear();
       updateCodexEntry.mockReset();
     });
@@ -758,17 +778,114 @@ describe("ConnectedMobileWorkspaceSurface", () => {
 
     it("一覧が更新されても開いた値と比較し、上書きせず帯を出す", conflict);
 
+    function widenDuringRead() {
+      expect(getCodexEntry).toHaveBeenCalledExactlyOnceWith(
+        initial.projectId,
+        initial.id,
+      );
+      expect(updateCodexEntry).not.toHaveBeenCalled();
+      const field = summary();
+      vi.stubGlobal("innerWidth", 720);
+      fireEvent(window, new Event("resize"));
+      expect(field).not.toBeInTheDocument();
+    }
+
+    it.each(["保存", keep])(
+      "%s の読込中に幅が 720px になっても元の項目を一度だけ書く",
+      async (action) => {
+        if (action === keep) await conflict();
+        else edit(" 下書き ");
+        await click(action);
+        widenDuringRead();
+        if (action === keep) row = { ...row, version: 3 };
+        const baseVersion = action === keep ? 3 : initial.version;
+        write.release();
+        await act(async () => read.release());
+        expect(updateCodexEntry).toHaveBeenCalledExactlyOnceWith(
+          initial.projectId,
+          initial.id,
+          { type: initial.type, summary: "下書き" },
+          { baseVersion, preexistingDraft: true },
+        );
+        expect(useCodexStore.getState().entries[0]).toMatchObject({
+          ...initial,
+          summary: "下書き",
+          version: baseVersion + 1,
+        });
+      },
+    );
+
+    it("幅が 720px になっても外で変わった概要は上書きせず、静止も失敗しない", async () => {
+      edit("下書き");
+      await click("保存");
+      widenDuringRead();
+      const drain = awaitPendingAuthoritativeMutations();
+      row = { ...initial, summary: "外の変更" };
+      write.release();
+      await act(async () => read.release());
+      await drain;
+      expect(updateCodexEntry).not.toHaveBeenCalled();
+    });
+
+    it("静止は保存を押した直後から読込と書込みの両方を待つ", async () => {
+      edit("下書き");
+      fireEvent.click(button("保存"));
+      const drained = vi.fn();
+      const drain = awaitPendingAuthoritativeMutations().then(drained);
+      await Promise.resolve();
+      expect(getCodexEntry).toHaveBeenCalledOnce();
+      expect(drained).not.toHaveBeenCalled();
+      await act(async () => read.release());
+      expect(updateCodexEntry).toHaveBeenCalledOnce();
+      expect(drained).not.toHaveBeenCalled();
+      await act(async () => write.release());
+      await drain;
+      expect(row.summary).toBe("下書き");
+      expect(drained).toHaveBeenCalledOnce();
+    });
+
+    it.each(["project", "workspace"])(
+      "保存の読込中に %s が変われば書き込まない",
+      async (scope) => {
+        edit("下書き");
+        await click("保存");
+        expect(getCodexEntry).toHaveBeenCalledOnce();
+        act(() => {
+          if (scope === "project") {
+            useProjectStore.setState({ currentProjectId: "other-project" });
+          } else {
+            setCurrentWorkspaceIdentity({ path: "other", openRevision: 2 });
+          }
+        });
+        write.release();
+        await act(async () => read.release());
+        expect(updateCodexEntry).not.toHaveBeenCalled();
+      },
+    );
+
+    it("未編集でも読んだ概要が違えば帯を出す", async () => {
+      row = { ...initial, summary: "外の変更" };
+      read.release();
+      await click("保存");
+      expect(updateCodexEntry).not.toHaveBeenCalled();
+      expect(button(keep)).toBeEnabled();
+    });
+
     it("名前だけが変われば開いた版で書き、版の競合で帯を出す", async () => {
       row = { ...initial, name: "別名", version: 2 };
       edit(" 下書き ");
       read.release();
-      write.release();
       await click("保存");
+      const drain = awaitPendingAuthoritativeMutations();
+      await act(async () => {
+        write.release();
+        await drain;
+      });
       expect(updateCodexEntry).toHaveBeenCalledExactlyOnceWith(
         initial.projectId,
         initial.id,
         { type: "custom", summary: "下書き" },
-        { baseVersion: 1 },
+        { baseVersion: 1, preexistingDraft: true },
       );
       expect(button(keep)).toBeEnabled();
     });
@@ -806,7 +923,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
           initial.projectId,
           initial.id,
           { type: "custom", summary: "下書き" },
-          { baseVersion: 3 },
+          { baseVersion: 3, preexistingDraft: true },
         );
         expect(getCodexEntry).toHaveBeenCalledOnce();
         if (race) {
@@ -828,6 +945,10 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       expect(getCodexEntry).toHaveBeenCalledOnce();
       expect(updateCodexEntry).not.toHaveBeenCalled();
       expect(screen.queryByRole("alert")).toBeNull();
+      edit("次");
+      write.release();
+      await click("保存");
+      expect(row).toMatchObject({ summary: "次", version: 4 });
     });
 
     it("再読み込みは書かずに欄と次の保存の版を置き換える", async () => {
@@ -865,7 +986,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
     });
 
     it.each(["保存", keep, reload])(
-      "%s の読み直し中に項目を替えたら結果を捨てる",
+      "%s の読込中に項目を替えても次の欄に結果を反映しない",
       async (action) => {
         if (action === "保存") edit(" 下書き ");
         else await conflict();
@@ -875,8 +996,12 @@ describe("ConnectedMobileWorkspaceSurface", () => {
           useCodexStore.setState({ selectedEntry: other } as never);
         });
         edit("港の下書き");
+        write.release();
         await act(async () => read.release());
-        expect(updateCodexEntry).not.toHaveBeenCalled();
+        expect(updateCodexEntry).toHaveBeenCalledTimes(
+          action === reload ? 0 : 1,
+        );
+        expect(useCodexStore.getState().selectedEntry).toEqual(other);
         expect(summary()).toHaveValue("港の下書き");
         expect(screen.queryByRole("alert")).toBeNull();
         expect(button("保存")).toBeEnabled();

@@ -347,9 +347,9 @@ function ConnectedCodexSurface() {
       onLoadEntry={async (entryId) =>
         projectId ? getCodexEntry(projectId, entryId) : undefined
       }
-      onSaveEntry={async (entryId, edits, seen) => {
+      onSaveEntry={async (entryId, edits, seen, keep) => {
         if (!canEditEntry(entryId)) return { status: "failed" };
-        return saveTypeAndSummary(entryId, edits, seen);
+        return saveTypeAndSummary(entryId, edits, seen, keep);
       }}
       readOnly={!canEditSelected}
     />

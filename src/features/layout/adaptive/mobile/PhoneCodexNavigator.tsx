@@ -37,6 +37,7 @@ interface Props {
     entryId: string,
     edits: PhoneCodexEntryEdits,
     seen: Seen,
+    keep?: boolean,
   ) => Promise<
     | { status: "saved"; seen: Seen }
     | { status: "conflict" }
@@ -108,29 +109,17 @@ export function PhoneCodexNavigator({
       saveGenerationRef.current === requestGeneration &&
       selectedIdRef.current === entryId;
     try {
-      const row = await onLoadEntry?.(entryId);
-      if (!isCurrent()) return;
-      if (!row) return setSaveError(true);
-      let base = seen;
-      if (action === "save") {
-        // 削除の取り消しで同じ版が再発行されても、通常保存の基準は開いた行のまま。
-        if (
-          row.type !== seen.type ||
-          (row.summary ?? "") !== (seen.summary ?? "")
-        ) {
-          return setConflict(true);
-        }
-      } else {
-        base = seenOf(row);
-        setSeen(base);
-        if (action === "reload") {
-          setTypeDraft(base.type);
-          setSummaryDraft(base.summary ?? "");
-          setConflict(false);
-          return;
-        }
+      if (action === "reload") {
+        const row = await onLoadEntry?.(entryId);
+        if (!isCurrent()) return;
+        if (!row) return setSaveError(true);
+        setSeen(seenOf(row));
+        setTypeDraft(row.type);
+        setSummaryDraft(row.summary ?? "");
+        setConflict(false);
+        return;
       }
-      const result = await onSaveEntry(entryId, edits, base);
+      const result = await onSaveEntry(entryId, edits, seen, action === "keep");
       if (!isCurrent()) return;
       if (result.status === "conflict") return setConflict(true);
       if (result.status === "failed") return setSaveError(true);

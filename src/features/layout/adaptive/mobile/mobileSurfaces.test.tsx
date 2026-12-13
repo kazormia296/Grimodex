@@ -24,12 +24,6 @@ afterEach(async () => {
 });
 
 describe("phone surfaces", () => {
-  const loadCharacter = async () => ({
-    version: 1,
-    type: "character",
-    summary: "主人公",
-  });
-
   it("searches scenes and exposes non-drag context actions", () => {
     const onOpen = vi.fn();
     const onAction = vi.fn();
@@ -151,7 +145,6 @@ describe("phone surfaces", () => {
             { value: "location", label: "Location" },
           ],
           selectedEntryId: "e1",
-          onLoadEntry: loadCharacter,
           onSaveEntry,
         } as React.ComponentProps<typeof PhoneCodexNavigator>)}
       />,
@@ -170,6 +163,7 @@ describe("phone surfaces", () => {
         "e1",
         { type: "location", summary: "New summary" },
         { version: 1, type: "character", summary: "主人公" },
+        false,
       );
     });
     expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
@@ -199,7 +193,6 @@ describe("phone surfaces", () => {
           { value: "location", label: "Location" },
         ]}
         selectedEntryId="e1"
-        onLoadEntry={loadCharacter}
         onSaveEntry={onSaveEntry}
       />,
     );
@@ -237,7 +230,6 @@ describe("phone surfaces", () => {
           },
         ]}
         selectedEntryId="e1"
-        onLoadEntry={loadCharacter}
         onSaveEntry={onSaveEntry}
       />,
     );
@@ -349,7 +341,6 @@ describe("phone surfaces", () => {
         entries={entries}
         entryTypes={entryTypes}
         selectedEntryId="e1"
-        onLoadEntry={loadCharacter}
         onSaveEntry={onSaveEntry}
       />,
     );

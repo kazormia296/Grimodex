@@ -52,7 +52,6 @@ import {
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
-  type MutationOutcome,
   runAuthoritativeMutation,
 } from "@/features/concurrency/mutationAuthority";
 import {
@@ -241,11 +240,12 @@ interface CodexState {
       timelapseDocument?: TimelapseDocumentRef;
     },
   ) => Promise<VersionedSaveOutcome>;
-  /** 呼び手が見た行を基準に、種別と指定された概要を一度に保存する。 */
+  /** 開いた行（保持時は読み直した行）を基準に、種別と指定された概要を一度に保存する。 */
   saveTypeAndSummary: (
     id: string,
     edits: { type: string; summary?: string },
     seen: TypeAndSummarySeen,
+    keep?: boolean,
   ) => Promise<
     | { status: "saved"; seen: TypeAndSummarySeen }
     | { status: "conflict" }
@@ -725,12 +725,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     return persistedVersion(writtenVersionOf(updated));
   },
 
-  saveTypeAndSummary: async (id, edits, seen) => {
+  saveTypeAndSummary: async (id, edits, opened, keep) => {
     if (blockIfUnlicensed()) return { status: "failed" };
-    const typeChanged = edits.type !== seen.type;
-    const summaryChanged =
-      edits.summary !== undefined && edits.summary !== (seen.summary ?? "");
-    if (!typeChanged && !summaryChanged) return { status: "saved", seen };
 
     const authority = captureMutationAuthority(
       getCurrentProjectId(),
@@ -741,15 +737,38 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       edits.summary === undefined
         ? { type: edits.type }
         : { type: edits.type, summary: edits.summary };
-    let outcome: MutationOutcome<CodexEntryWriteResult | undefined>;
+    let outcome;
     try {
-      outcome = await runAuthoritativeMutation(authority, () =>
-        updateCodexEntry(projectId, id, patch, { baseVersion: seen.version }),
-      );
+      outcome = await runAuthoritativeMutation(authority, async () => {
+        const row = await getCodexEntry(projectId, id);
+        if (!row || !isCurrentMutationAuthority(authority)) return;
+        const { version, type, summary } = row;
+        const seen = keep ? { version, type, summary } : opened;
+        const conflict = { status: "conflict" } as const;
+        // 削除の取り消しで同じ版が再発行されても、通常保存の基準は開いた行のまま。
+        if (type !== seen.type || (summary ?? "") !== (seen.summary ?? "")) {
+          return conflict;
+        }
+        const typeChanged = edits.type !== seen.type;
+        const summaryChanged =
+          edits.summary !== undefined && edits.summary !== (seen.summary ?? "");
+        if (!typeChanged && !summaryChanged) {
+          return { status: "saved", seen } as const;
+        }
+
+        try {
+          const updated = await updateCodexEntry(projectId, id, patch, {
+            baseVersion: seen.version,
+            // 読込中に静止が始まっても、受付済みの保存を内側の判定で落とさない。
+            preexistingDraft: true,
+          });
+          return { updated, seen, typeChanged, summaryChanged };
+        } catch (error) {
+          if (error instanceof CodexVersionConflictError) return conflict;
+          throw error;
+        }
+      });
     } catch (error) {
-      if (error instanceof CodexVersionConflictError) {
-        return { status: "conflict" };
-      }
       toast.error(i18next.t("codex.store.updateFailed"));
       debugLog.error(
         "CodexStore",
@@ -758,8 +777,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       );
       return { status: "failed" };
     }
-    const updated = outcome.value;
-    if (!updated) return { status: "failed" };
+    if (outcome.value?.status) return outcome.value;
+    if (!outcome.value?.updated) return { status: "failed" };
+    const { updated, seen, typeChanged, summaryChanged } = outcome.value;
     const version = writtenVersionOf(updated);
     const { type, summary } =
       updated.version === version
