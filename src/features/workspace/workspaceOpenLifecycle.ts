@@ -37,6 +37,7 @@ import { hydrateWorkspaceStores } from "@/application/workspace/workspaceHydrati
 import {
   getCurrentProjectId,
   getLoadedProjectId,
+  subscribeCurrentProjectChange,
 } from "@/application/project/currentProjectAuthority";
 import { cancelWorkspaceScopedSchedules } from "@/application/workspace/workspaceScheduleQuiescence";
 import type { GlobalSettings } from "@/lib/globalSettings/GlobalSettings";
@@ -117,6 +118,8 @@ export function createWorkspaceOpenHandler(
     let nativeOpenRequested = false;
     let panelCloseBlocked = false;
     const scope = captureSaveRefusalScope(get, getLoadedProjectId);
+    // 照合点の間に元の作品へ戻っても、交替した時点で当回の対象を失う。
+    const stopWatchingProject = subscribeCurrentProjectChange(scope);
     let saveRefused = false;
     try {
       // 生成中の応答があれば、静止の lease の前に中断を確認する（断れば開かない）。
@@ -425,8 +428,22 @@ export function createWorkspaceOpenHandler(
         const { same, valid } = scope();
         if (!same) return "failed";
         const error = i18next.t("workspace.switchBlockedBySave");
-        if (valid) setCurrentImeWorkspaceIdentity(previousImeWorkspaceIdentity);
-        set({ error, workspaceHydrated: valid });
+        if (valid) {
+          setCurrentImeWorkspaceIdentity(previousImeWorkspaceIdentity);
+          set({ error, workspaceHydrated: true });
+        } else if (previous.view === "editor") {
+          // Native 未発行の切替先を回復画面の再試行先にしない。
+          set({
+            view: "launcher",
+            activeWorkspacePath: null,
+            activeWorkspaceId: null,
+            activeWorkspaceName: null,
+            error,
+            workspaceHydrated: false,
+          });
+        } else {
+          set({ error });
+        }
         toast.error(error);
         return "failed";
       }
@@ -511,6 +528,7 @@ export function createWorkspaceOpenHandler(
       }
       return "failed";
     } finally {
+      stopWatchingProject();
       projectLoadLease?.release();
       quiescenceLease?.release();
       if (

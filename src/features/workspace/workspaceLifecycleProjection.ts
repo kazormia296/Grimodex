@@ -4,7 +4,10 @@ import {
   isCurrentImeWorkspaceIdentity,
   setCurrentImeWorkspaceIdentity,
 } from "@/features/ime/workspaceScope";
-import { invalidateWorkspaceProjectLoads } from "@/application/project/workspaceProjectCommands";
+import {
+  getProjectLoadGeneration,
+  invalidateWorkspaceProjectLoads,
+} from "@/application/project/workspaceProjectCommands";
 import {
   invalidateWorkspaceBindingForLifecycle,
   pauseWorkspaceBindingForLifecycle,
@@ -494,6 +497,9 @@ export function captureSaveRefusalScope(
   const identity = getCurrentImeWorkspaceIdentity();
   const page = globalThis.document;
   const id = project();
+  // 当回の作品 load lease が旧読込を無効にする 1 回だけを許す。
+  const expectedGeneration = getProjectLoadGeneration() + 1;
+  let same = true;
   let valid = !!(
     id &&
     page &&
@@ -510,9 +516,10 @@ export function captureSaveRefusalScope(
   );
   return (checkpoint?: "before-unbind" | IpcInvokeError) => {
     const state = get();
-    const same =
+    same &&=
       page === globalThis.document &&
       id === project() &&
+      getProjectLoadGeneration() === expectedGeneration &&
       state.workspaceSwitchInProgress &&
       !state.workspaceHydrated &&
       old.view === state.view &&

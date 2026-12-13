@@ -4,6 +4,13 @@ import { toast } from "sonner";
 import "@/application/composition/runtimeStoreComposition";
 import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { invalidateWorkspaceProjectLoads } from "@/application/project/workspaceProjectCommands";
+import { createEditorInstanceId } from "@/features/editor/document/documentKey";
+import {
+  clearRetainedEditorRecoveryDraft,
+  collectEditorRecoveryDrafts,
+  retainEditorRecoveryDraft,
+} from "@/features/editor/editorSaveRegistry";
 import {
   getCurrentImeWorkspaceIdentity,
   setCurrentImeWorkspaceIdentity,
@@ -121,6 +128,8 @@ describe("open_workspace: 実保存未決", () => {
     "作品不明",
     "静止中に交替",
     "受信時だけ別作品",
+    "照合点の間に作品 A→B→A",
+    "同じ作品の読込世代だけ交替",
     "復帰直前に交替",
     "作業場 ID 交替",
     "作品交替",
@@ -138,12 +147,19 @@ describe("open_workspace: 実保存未決", () => {
     vi.mocked(invoke).mockImplementationOnce(async () => {
       if (scenario === "静止中に交替")
         set({ workspaceLifecycleBindingToken: "old" });
+      set({ error: "new" });
       if (scenario === "受信時だけ別作品") {
         publishCurrentProjectId("different");
         queueMicrotask(() =>
           queueMicrotask(() => publishCurrentProjectId("project")),
         );
       }
+      if (scenario === "照合点の間に作品 A→B→A") {
+        publishCurrentProjectId("different");
+        publishCurrentProjectId("project");
+      }
+      if (scenario === "同じ作品の読込世代だけ交替")
+        invalidateWorkspaceProjectLoads();
       if (scenario === "復帰直前に交替") {
         queueMicrotask(() =>
           queueMicrotask(() =>
@@ -168,8 +184,41 @@ describe("open_workspace: 実保存未決", () => {
     await result;
     expect(getCurrentImeWorkspaceIdentity()).toBeNull();
     expect(get().workspaceHydrated).toBe(false);
-    if (scenario === "照合値なし" || scenario === "不一致")
+    if (scenario === "照合値なし" || scenario === "不一致") {
       expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
+      expect(get()).toMatchObject({
+        view: "launcher",
+        activeWorkspacePath: null,
+        activeWorkspaceId: null,
+        activeWorkspaceName: null,
+        error: message,
+      });
+    }
+    if (
+      scenario === "静止中に交替" ||
+      scenario === "受信時だけ別作品" ||
+      scenario === "照合点の間に作品 A→B→A" ||
+      scenario === "同じ作品の読込世代だけ交替"
+    ) {
+      expect.soft(get().error).toBe("new");
+      expect(toast.error).not.toHaveBeenCalled();
+    }
+  });
+
+  it("照合できず launcher に退いても保持済みの下書きを消さない", async () => {
+    const instance = createEditorInstanceId("retained");
+    const draft = { plainText: "draft", prosemirror: { type: "doc" } };
+    retainEditorRecoveryDraft("scene", instance, draft);
+    try {
+      vi.mocked(invoke).mockRejectedValueOnce(refusal(""));
+      await open();
+      expect(collectEditorRecoveryDrafts()).toContainEqual(
+        expect.objectContaining(draft),
+      );
+      expect(get().view).toBe("launcher");
+    } finally {
+      clearRetainedEditorRecoveryDraft("scene", instance);
+    }
   });
 
   it.each(["同じ path の再 open", "scope 消失", "回復画面へ交替"])(

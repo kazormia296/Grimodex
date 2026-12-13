@@ -1,10 +1,13 @@
 import {
+  getProjectLoadGeneration,
   invalidateProjectLoadsForWorkspaceSwitch as invalidateProjectLoads,
   useProjectStore,
 } from "@/features/project/projectStore";
 import type { ProjectLoadContext } from "@/features/project/projectLoadGate";
 import type { ProjectLifecycleTimingObserver } from "./ProjectLifecycleRegistry";
 import { getCurrentProjectId } from "./currentProjectAuthority";
+
+export { getProjectLoadGeneration };
 
 /** Invalidate Project reads before replacing the Workspace database binding. */
 export function invalidateWorkspaceProjectLoads(): void {

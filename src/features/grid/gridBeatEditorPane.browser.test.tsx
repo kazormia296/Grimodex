@@ -54,10 +54,16 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { _resetRecorderForTests } from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { WorkspaceViewHost } from "@/features/workspace/WorkspaceViewHost";
+import { useImeExportSync } from "@/features/ime/useImeExportSync";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import i18next from "@/lib/i18n";
 import { useViewportProfile } from "@/runtime/useViewportProfile";
-import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import {
+  getCurrentWorkspaceIdentity,
+  setCurrentWorkspaceIdentity,
+  subscribeCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { WorkspaceViewportProvider } from "@/runtime/workspaceViewportContext";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { seedWritableProject } from "@/test-utils/writableProject";
@@ -109,6 +115,7 @@ let failWrite: boolean;
 let beatRead: ReturnType<typeof latch> | undefined;
 const beatReads = vi.fn();
 const beatWrites = vi.fn();
+const openWorkspace = vi.fn();
 const success = (value: unknown = null) => ({ ok: true, value });
 async function invoke(
   command: string,
@@ -121,6 +128,7 @@ async function invoke(
     };
   } = {},
 ) {
+  if (command === "open_workspace") return openWorkspace();
   if (command === "db_execute") {
     if (
       args.sql?.includes('"unplaced_beats_doc"') &&
@@ -154,6 +162,21 @@ async function invoke(
     }
   }
   const p = args.payload;
+  if (command === "save_scene_body_bundle" && p) {
+    db.run(
+      "UPDATE tree_nodes SET content = ?, version = version + 1 WHERE id = ? AND version = ?",
+      [p.contentJson, p.sceneId, p.baseVersion],
+    );
+    if (db.getRowsModified() !== 1) throw new Error("conflict");
+    return success({
+      contentVersion: Number(p.baseVersion) + 1,
+      contentUpdatedAt: p.updatedAt,
+      placedBeatPreview: null,
+      unplacedBeatPreview: null,
+      foreshadowRows: [],
+      dbTransactionCount: 1,
+    });
+  }
   if (command === "tree_node_patch" && p?.patch?.unplacedBeatsDoc) {
     beatWrites();
     write?.entered();
@@ -247,6 +270,10 @@ beforeEach(async () => {
     configurable: true,
     value: {
       shell: "electron",
+      windowControls: {
+        isMaximized: async () => false,
+        onResized: () => () => {},
+      },
       emit: async () => {},
       listen: () => () => {},
       invoke,
@@ -323,8 +350,8 @@ async function open() {
   await until(() => body()?.isEditable && body()?.getText() === "Seed");
   return center;
 }
-async function add() {
-  const grid = render(
+function BeatCard() {
+  return (
     <GridSceneCard
       scene={scene}
       display={{
@@ -336,8 +363,11 @@ async function add() {
         showForeshadow: false,
         compactCards: false,
       }}
-    />,
+    />
   );
+}
+async function add() {
+  const grid = render(<BeatCard />);
   fireEvent.click(grid.getByText(i18next.t("grid.card.addBeatPrompt")));
   await until(() => grid.container.querySelector("textarea"));
   const input = grid.container.querySelector("textarea")!;
@@ -345,6 +375,104 @@ async function add() {
   const cancel = () => fireEvent.keyDown(input, { key: "Escape" });
   return { input, change, cancel };
 }
+// 画面切替と IME は本物を通し、編集画面の配置だけを固定する。
+vi.mock("@/features/editor/EditorWorkspaceController", () => ({
+  EditorWorkspaceController: function EditorWorkspaceController() {
+    useImeExportSync();
+    return (
+      <>
+        <BeatCard />
+        <EditorFrame />
+      </>
+    );
+  },
+}));
+
+it.each(["照合値なし", "不一致", "中央の書きかけ", "Grid の書きかけ"])(
+  "保存未決・%s: 切替前の入力だけを保存し、拒否後の Grid 追加と中央の打鍵では保存しない",
+  async (scenario) => {
+    const { getState, setState } = useWorkspaceStore;
+    setState({
+      view: "editor",
+      activeWorkspaceId: "grid",
+      workspaceHydrated: true,
+      workspaceLifecycleStatus: "ready",
+      workspaceLifecycleActivation: "ready",
+      workspaceLifecycleBindingToken: "old",
+    });
+    const code = "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE";
+    openWorkspace.mockReturnValueOnce({
+      ok: false,
+      error: code,
+      errorInfo: {
+        code,
+        message: code,
+        retryable: false,
+        outcome: "failed",
+        details: scenario === "不一致" ? { bindingToken: "other" } : undefined,
+      },
+    });
+    const bridge = vi.spyOn(window.grimodex!, "invoke");
+    render(<WorkspaceViewHost />);
+    await until(() => body()?.isEditable && body()?.getText() === "Seed");
+    const dom = body()!.view.dom;
+    const button = screen.getByText(i18next.t("grid.card.addBeatPrompt"));
+    const published = vi.fn();
+    const stop = subscribeCurrentWorkspaceIdentity(published);
+    try {
+      if (scenario === "中央の書きかけ") {
+        dom.focus();
+        await userEvent.keyboard("before");
+      }
+      if (scenario === "Grid の書きかけ") {
+        fireEvent.click(button);
+        await until(() => document.querySelector("textarea"));
+        await userEvent.keyboard("before");
+      }
+      await act(async () => {
+        expect(await getState().openWorkspace("/next")).toBe("failed");
+      });
+      expect(getState().error).toBe(i18next.t("workspace.switchBlockedBySave"));
+      expect(getState().workspaceSwitchInProgress).toBe(false);
+      if (scenario === "中央の書きかけ")
+        expect(
+          db.exec("SELECT content FROM tree_nodes")[0].values[0][0],
+        ).toContain("before");
+      if (scenario === "Grid の書きかけ")
+        expect(
+          db.exec("SELECT unplaced_beats_doc FROM tree_nodes")[0].values[0][0],
+        ).toContain("before");
+      // 退避後も、元の操作対象を使ってクリック・入力・確定と本文入力を送る。
+      await act(async () => {
+        fireEvent.click(button);
+      });
+      await userEvent.keyboard("beat{Enter}");
+      dom.focus();
+      await userEvent.keyboard("body");
+      await act(async () => flushAllAutoSaves());
+      const commands = bridge.mock.calls.map(([cmd]) => cmd);
+      expect(commands).toContain("open_workspace");
+      const after = commands.slice(commands.indexOf("open_workspace") + 1);
+      expect.soft(after).not.toContain("tree_node_patch");
+      expect.soft(after).not.toContain("save_scene_body_bundle");
+      expect.soft(button.isConnected).toBe(false);
+      expect.soft(dom.isConnected).toBe(false);
+      expect(getState()).toMatchObject({
+        view: "launcher",
+        workspaceHydrated: false,
+      });
+      expect(getCurrentWorkspaceIdentity()).toBeNull();
+      expect(published.mock.calls.every(([value]) => value === null)).toBe(
+        true,
+      );
+    } finally {
+      stop();
+      cleanup();
+      setState(useWorkspaceStore.getInitialState());
+    }
+  },
+);
+
 function run() {
   const command = getInlineAiCommands().find((cmd) => cmd.id === "continue");
   body()!.view.dom.dispatchEvent(
