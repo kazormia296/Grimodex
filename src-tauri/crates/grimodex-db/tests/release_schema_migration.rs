@@ -204,6 +204,76 @@ fn previous_public_codex_index_survives_v55() -> anyhow::Result<()> {
 }
 
 #[test]
+fn previous_release_phase_accepts_its_snapshot_version_after_migration() -> anyhow::Result<()> {
+    let workspace = temp_workspace("release-phase");
+    let db_path = seed_previous_release_workspace(&workspace);
+    let started = chrono::Utc::now().format("%F %T").to_string();
+    let WorkspaceOpenDbOutcome::Migrated { opened, .. } =
+        migration_supervisor::open_or_migrate_workspace_db(&workspace)?
+    else {
+        panic!("expected to migrate the public fixture");
+    };
+    let finished = chrono::Utc::now().format("%F %T").to_string();
+    let snapshot_path = latest_migration_snapshot(&workspace);
+    assert_previous_release_snapshot_rows(&snapshot_path);
+    assert_release_fixture_rows(&db_path);
+    let phase_id = "gate-a2-phase-1";
+    let base_version: i64 = rusqlite::Connection::open(snapshot_path)?.query_row(
+        "SELECT version FROM codex_entry_phases WHERE id = ?1",
+        [phase_id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(base_version, 7);
+
+    // Schema 8 adds OCC metadata; only the definition had a creation time in Schema 2.
+    opened.database.with_conn(|conn| {
+        let backfilled: bool = conn.query_row(
+            "SELECT d.version = 0 AND d.updated_at = d.created_at
+                AND v.version = 0 AND v.created_at = v.updated_at
+                AND v.created_at = datetime(v.created_at) AND v.created_at BETWEEN ?1 AND ?2
+             FROM codex_detail_values v JOIN codex_detail_definitions d ON d.id = v.definition_id
+             WHERE v.id = 'gate-a2-detail-value'",
+            (started, finished),
+            |row| row.get(0),
+        )?;
+        assert!(
+            backfilled,
+            "Schema 8 must initialize detail versions and timestamps"
+        );
+        Ok(())
+    })?;
+
+    let result = grimodex_db::codex_writes::agent_codex_mutate_impl(
+        &opened.database,
+        serde_json::from_value(serde_json::json!({
+            "operation": "phase.update",
+            "projectId": release_schema_fixture::PROJECT_ID,
+            "requestId": "gate-a2-phase-update",
+            "sessionId": "gate-a2-session",
+            "eventUid": "gate-a2-phase-update-event",
+            "origin": "human",
+            "surface": "manual",
+            "phaseId": phase_id,
+            "baseVersion": base_version,
+            "label": "移行後の出航",
+        }))?,
+    )?;
+    assert_eq!(result["version"], base_version + 1);
+    opened.database.with_conn(|conn| {
+        let updated: (String, i64) = conn.query_row(
+            "SELECT label, version FROM codex_entry_phases WHERE id = ?1",
+            [phase_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(updated, ("移行後の出航".into(), base_version + 1));
+        Ok(())
+    })?;
+    drop(opened);
+    fs::remove_dir_all(workspace)?;
+    Ok(())
+}
+
+#[test]
 fn previous_release_shaped_database_migrates_and_preserves_rows() {
     assert_eq!(
         SCHEMA_VERSION, 55,
