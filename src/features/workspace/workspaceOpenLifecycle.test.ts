@@ -21,6 +21,7 @@ import { IpcInvokeError, invoke } from "@/lib/tauri";
 import { useWorkspaceStore } from "./store";
 import {
   applyWorkspaceLifecycleProjectionForTest,
+  noteExplicitWorkspaceHydration,
   resetWorkspaceLifecycleProjectionForTest,
 } from "./workspaceLifecycleProjection";
 import ja from "@/locales/ja.json";
@@ -215,7 +216,9 @@ describe("open_workspace: 実保存未決", () => {
       scenario === "作業場 ID 交替" ||
       scenario === "文書交替"
     ) {
-      expect.soft(get().view).toBe("editor");
+      expect.soft(get().view).toBe("launcher");
+      expect(get().error).toBe("new");
+      expect(toast.error).not.toHaveBeenCalled();
     }
     if (scenario === "静止中に交替") {
       expect.soft(get().error).toBe("new");
@@ -239,14 +242,49 @@ describe("open_workspace: 実保存未決", () => {
     }
   });
 
-  it.each(["同じ path の再 open", "scope 消失", "回復画面へ交替"])(
-    "%s: 遅い拒否を反映しない",
+  it("launcher に退いた後は前回の Open の Ready で旧 editor を再表示しない", async () => {
+    noteExplicitWorkspaceHydration({
+      workspacePath: identity.path,
+      workspaceId: "workspace",
+      workspaceName: "Old",
+      openRevision: identity.openRevision,
+      lifecycleRevision: 8,
+      lifecycleBindingToken: "late",
+    });
+    get().showLauncher();
+    vi.mocked(invoke).mockRejectedValueOnce(refusal("late"));
+    await open();
+    applyWorkspaceLifecycleProjectionForTest(get, set, {
+      schemaVersion: 1,
+      revision: 8,
+      status: "ready",
+      activation: "ready",
+      bindingToken: "late",
+    });
+    expect(get()).toMatchObject({
+      view: "launcher",
+      workspaceHydrated: false,
+      activeWorkspacePath: null,
+      workspaceLifecycleRevision: 8,
+      error: message,
+    });
+    expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+  });
+
+  it.each(["同じ path の再 open", "別 path", "scope 消失", "回復画面へ交替"])(
+    "%s: 新しい identity・案内・回復画面を上書きしない",
     async (scenario) => {
-      const replacement = { ...identity, openRevision: 3 };
+      const replacement =
+        scenario === "別 path"
+          ? { ...identity, path: "/another" }
+          : { ...identity, openRevision: 3 };
+      const replaced = scenario === "同じ path の再 open" || scenario === "別 path";
       vi.mocked(invoke).mockImplementationOnce(async () => {
-        if (scenario === "同じ path の再 open") {
+        if (replaced) {
+          // 本番の通知では作れない新 identity を注入し、解除の照合を個別に検査する。
           set({
-            workspaceOpenRevision: 3,
+            activeWorkspacePath: replacement.path,
+            workspaceOpenRevision: replacement.openRevision,
             workspaceHydrated: true,
             error: "new",
           });
@@ -265,12 +303,12 @@ describe("open_workspace: 実保存未決", () => {
       });
       await open();
       expect(toast.error).not.toHaveBeenCalled();
-      if (scenario === "同じ path の再 open") {
+      if (replaced) {
         expect(getCurrentImeWorkspaceIdentity()).toEqual(replacement);
         expect(get()).toMatchObject({
-          view: "editor",
-          workspaceHydrated: true,
-          workspaceOpenRevision: 3,
+          view: "launcher",
+          workspaceHydrated: false,
+          workspaceOpenRevision: replacement.openRevision,
           error: "new",
         });
       } else {

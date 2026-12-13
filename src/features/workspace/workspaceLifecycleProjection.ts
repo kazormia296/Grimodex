@@ -499,6 +499,7 @@ export function captureSaveRefusalScope(
   const id = project();
   // 当回の作品 load lease が旧読込を無効にする 1 回だけを許す。
   const expectedGeneration = getProjectLoadGeneration() + 1;
+  let attached = true;
   let same = true;
   let valid = !!(
     id &&
@@ -516,17 +517,19 @@ export function captureSaveRefusalScope(
   );
   return (checkpoint?: "before-unbind" | IpcInvokeError) => {
     const state = get();
-    same &&=
-      id === project() && getProjectLoadGeneration() === expectedGeneration;
-    const sameView =
+    const sameGeneration = getProjectLoadGeneration() === expectedGeneration;
+    attached &&=
+      id === project() &&
+      (!id || sameGeneration) &&
       page === globalThis.document &&
-      old.view === state.view &&
       old.recoveryShell === state.recoveryShell &&
       old.activeWorkspaceId === state.activeWorkspaceId &&
       old.activeWorkspacePath === state.activeWorkspacePath &&
       old.workspaceOpenRevision === state.workspaceOpenRevision;
     same &&=
-      sameView &&
+      attached &&
+      sameGeneration &&
+      old.view === state.view &&
       state.workspaceSwitchInProgress &&
       !state.workspaceHydrated &&
       isSameLifecycleBinding(old, state);
@@ -540,7 +543,7 @@ export function captureSaveRefusalScope(
           checkpoint.details?.bindingToken ===
           old.workspaceLifecycleBindingToken;
     }
-    return { sameView, same, valid };
+    return { attached, same, valid };
   };
 }
 
@@ -682,8 +685,8 @@ export function isExplicitWorkspaceHydrationCurrent(
 }
 
 /** Drop an Open proof when the owned hydration fails or is superseded. */
-export function cancelExplicitWorkspaceHydration(): void {
-  if (pendingExplicitWorkspaceHydration?.phase === "pending") {
+export function cancelExplicitWorkspaceHydration(retire = false): void {
+  if (retire || pendingExplicitWorkspaceHydration?.phase === "pending") {
     pendingExplicitWorkspaceHydration = null;
   }
 }

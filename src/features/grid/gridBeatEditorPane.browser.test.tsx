@@ -448,8 +448,22 @@ const notifications = {
 interface RefusalOrder {
   scenario: string;
   events?: WorkspaceLifecycleProjection[];
+  start?: "showLauncher 未着";
 }
 const orders: RefusalOrder[] = [
+  {
+    start: "showLauncher 未着",
+    scenario: "Ready（前回の Open 証明）",
+    events: [notifications["Ready（前回の Open 証明）"]],
+  },
+  {
+    scenario: "Transition→Ready（同じ束縛）→Transition",
+    events: [
+      transition,
+      notifications["Ready（同じ束縛）"],
+      { ...notifications.Transition, revision: 4 },
+    ],
+  },
   ...["交替なし", "読込世代だけ", "A→B→A", "受信時だけ別作品"].map(
     (scenario) => ({ scenario }),
   ),
@@ -469,8 +483,8 @@ it.each<RefusalOrder & { token: string }>([
   { token: "照合値なし", scenario: "中央の書きかけ" },
   { token: "照合値なし", scenario: "Grid の書きかけ" },
 ])(
-  "保存未決・$token × $scenario: 完全復帰した時だけ Grid 追加と中央の打鍵を保存する",
-  async ({ token, scenario, events }) => {
+  "保存未決・$token × $scenario ($start): 完全復帰した時だけ Grid 追加と中央の打鍵を保存する",
+  async ({ token, scenario, events, start }) => {
     const { getState, setState } = useWorkspaceStore;
     const project = (event: WorkspaceLifecycleProjection) =>
       applyWorkspaceLifecycleProjectionForTest(getState, setState, event);
@@ -533,15 +547,20 @@ it.each<RefusalOrder & { token: string }>([
           details:
             token === "照合値なし"
               ? undefined
-              : { bindingToken: token === "一致" ? "old" : "other" },
+              : { bindingToken: token === "一致" ? (start ? "late" : "old") : "other" },
         },
       };
     });
     const bridge = vi.spyOn(window.grimodex!, "invoke");
     render(<WorkspaceViewHost />);
     await until(() => body()?.isEditable && body()?.getText() === "Seed");
-    const dom = body()!.view.dom;
-    const button = screen.getByText(i18next.t("grid.card.addBeatPrompt"));
+    let dom = body()!.view.dom;
+    let button = screen.getByText(i18next.t("grid.card.addBeatPrompt"));
+    if (start) {
+      await act(async () => getState().showLauncher());
+      expect(getState().view).toBe("launcher");
+      expect(button.isConnected).toBe(false);
+    }
     const published = vi.fn();
     const stop = subscribeCurrentWorkspaceIdentity(published);
     let beforeReply = 0;
@@ -560,6 +579,13 @@ it.each<RefusalOrder & { token: string }>([
         try {
           await until(() => reply.entered.mock.calls.length);
           for (const event of events) {
+            if (event.revision === 4) {
+              expect(getCurrentWorkspaceIdentity()).toEqual({
+                path: "/grid.gdx",
+                openRevision: 1,
+              });
+              beforeReply = published.mock.calls.length;
+            }
             expect(isQuiescenceLeaseActive("workspace-open")).toBe(true);
             await act(async () => project(event));
             expect(getState()).toMatchObject({
@@ -577,6 +603,11 @@ it.each<RefusalOrder & { token: string }>([
               workspaceHydrated: true,
               workspaceSwitchInProgress: false,
             });
+            if (start) {
+              await until(() => body());
+              dom = body()!.view.dom;
+              button = screen.getByText(i18next.t("grid.card.addBeatPrompt"));
+            }
             beforeReply = published.mock.calls.length;
           }
         } finally {
@@ -595,7 +626,7 @@ it.each<RefusalOrder & { token: string }>([
       const message = i18next.t("workspace.switchBlockedBySave");
       expect
         .soft(getState().error)
-        .toBe(changed ? "new" : notify ? message : null);
+        .toBe(changed ? "new" : notify || start ? message : null);
       if (reactivated) {
         // lease 中の再読込エラーは専用拒否の案内とは別。
         expect.soft(notice).not.toHaveBeenCalledWith(message);

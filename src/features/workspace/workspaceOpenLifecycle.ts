@@ -426,29 +426,36 @@ export function createWorkspaceOpenHandler(
     } catch (e) {
       trace.fail();
       if (saveRefused) {
-        const { sameView, same, valid } = scope();
-        // Ready が切替印を下ろしても、当回の lease は finally まで残る。
-        if (!quiescenceLease || !sameView) return "failed";
+        const { attached, same, valid } = scope();
         const error = i18next.t("workspace.switchBlockedBySave");
+        const state = get();
         if (valid) {
           setCurrentImeWorkspaceIdentity(previousImeWorkspaceIdentity);
           set({ error, workspaceHydrated: true });
-        } else if (previous.view === "editor") {
-          if (get().workspaceHydrated) {
-            invalidateWorkspaceBindingForLifecycle();
+        } else if (
+          state.view !== "recovery" &&
+          state.workspaceLifecycleStatus !== "recovery-required"
+        ) {
+          // Ready が切替印を下ろしても、当回の lease は finally まで残る。
+          cancelExplicitWorkspaceHydration(true);
+          invalidateWorkspaceBindingForLifecycle();
+          const identity = getCurrentImeWorkspaceIdentity();
+          if (
+            identity?.path === previous.activeWorkspacePath &&
+            identity.openRevision === previous.workspaceOpenRevision
+          )
             setCurrentImeWorkspaceIdentity(null);
-          }
           // Native 未発行の切替先を回復画面の再試行先にしない。
           set({
             view: "launcher",
             activeWorkspacePath: null,
             activeWorkspaceId: null,
             activeWorkspaceName: null,
-            ...(same && { error }),
+            ...((same || (attached && !state.error)) && { error }),
             workspaceHydrated: false,
+            workspaceSwitchInProgress: state.workspaceLifecycleStatus === "transition",
+            recoveryShell: null,
           });
-        } else if (same) {
-          set({ error });
         }
         if (same) toast.error(error);
         return "failed";
