@@ -5,11 +5,24 @@ import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 const sceneTails = new Map<string, Promise<void>>();
 type Owner = { identity: string } | Promise<void>;
 const marks = new Map<Owner, string>();
-const scope = (id: string) =>
+const listeners = new Map<() => void, string>();
+export const scope = (id: string) =>
   JSON.stringify([getCurrentWorkspaceIdentity(), getCurrentProjectId(), id]);
 
-export const isGridBeatPending = (id: string) =>
-  [...marks.values()].includes(scope(id));
+const pending = (key: string) => [...marks.values()].includes(key);
+export const isGridBeatPending = (id: string) => pending(scope(id));
+
+export function subscribeGridBeatIdle(id: string, retry: () => void) {
+  listeners.set(retry, scope(id));
+  return () => listeners.delete(retry);
+}
+
+function release(owner: Owner) {
+  const key = marks.get(owner);
+  marks.delete(owner);
+  if (!key || pending(key)) return;
+  for (const [retry, target] of listeners) if (target === key) retry();
+}
 
 type Draft = { identity: string; generation: number; dirty: boolean };
 export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
@@ -22,7 +35,7 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
     };
     function refresh(composing = mark.composing) {
       mark.composing = composing;
-      if (!composing && mark.generation < 0) marks.delete(mark);
+      if (!composing && mark.generation < 0) release(mark);
       else if (!marks.has(mark)) marks.set(mark, scope(id));
     }
     function update() {
@@ -72,7 +85,7 @@ export function runGridBeatMutation<T>(
   marks.set(tail, scope(sceneId));
   void tail.finally(() => {
     if (sceneTails.get(sceneId) === tail) sceneTails.delete(sceneId);
-    marks.delete(tail);
+    release(tail);
   });
   return run;
 }
@@ -85,4 +98,5 @@ export function isGridBeatMutationRunning(sceneId: string): boolean {
 export function _resetGridBeatMutationQueueForTests(): void {
   sceneTails.clear();
   marks.clear();
+  listeners.clear();
 }

@@ -9,7 +9,10 @@ import type { Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
-import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
+import {
+  type PendingProseProposal,
+  useProseStagingStore,
+} from "@/features/agent-writes/proseStagingStore";
 import {
   agentAcceptProseStage,
   agentDiscardProseStage,
@@ -27,11 +30,16 @@ import {
 } from "@/features/agent-writes/autoAcceptGate";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { saveDocument, saveScene } from "@/features/editor/editorSaveRegistry";
-import { documentKeyForEditor } from "@/features/editor/document/documentKey";
+import {
+  documentKeyForEditor,
+  encodeDocumentKey,
+} from "../document/documentKey";
+import { useTreeStore } from "@/features/tree/treeStore";
 import {
   isBeatStreaming,
   subscribeBeatStreamEnd,
 } from "../beat/insertBeatStream";
+import * as grid from "../beat/gridBeatMutationQueue";
 import { isEditorComposing } from "../pendingForeshadowRefresh";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
@@ -47,11 +55,15 @@ import {
 } from "@/features/concurrency/mutationAuthority";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import {
+  getEditorDocumentKey,
   isSceneDisplayedInBothGroups,
   isSceneDisplayedInGroup,
 } from "./editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAiStore";
-import { areSplitInlineAiDocumentsEqual } from "./prepareSplitInlineAi";
+import {
+  areSplitInlineAiDocumentsEqual,
+  needsSplitInlineAiPreparation,
+} from "./prepareSplitInlineAi";
 import type { ProvidedTextOptions } from "./useInlineAiDiff";
 
 import {
@@ -60,6 +72,12 @@ import {
   STAGED_PROSE_UNKNOWN_NOTICE_ID,
   type StagedProsePorts,
 } from "./applyStagedProse";
+
+// 最初の見送りから表示・失効まで、effect が替わっても元の置換座標を照合する。
+const gridBases = new WeakMap<
+  PendingProseProposal,
+  { scope: string; replacement?: WeakMap<Editor, ProseMirrorNode> }
+>();
 
 interface InlineAiDiffApi {
   showProvidedText: (
@@ -133,6 +151,7 @@ export function useAgentProseStaging(
   const applying = useRef<string | null>(null);
   const stagedBase = useRef<ReturnType<typeof captureStagedProse>>(null);
   const deferredInScene = useRef(new Set<string>());
+  const pendingRevision = useRef(0);
   useLayoutEffect(() => {
     return () => {
       deferredInScene.current = new Set();
@@ -193,10 +212,15 @@ export function useAgentProseStaging(
       targetSceneId: string,
       isCancelled?: () => boolean,
     ): Promise<void> => {
+      const current = useProseStagingStore.getState().pending;
+      if (current && gridBases.has(current)) return;
+      const revision = pendingRevision.current;
       const deferred = deferredInScene.current;
       const load = () => loadLatestProposedProse(targetSceneId, [...deferred]);
       const cancelled = () =>
-        isCancelled?.() || deferred !== deferredInScene.current;
+        isCancelled?.() ||
+        revision !== pendingRevision.current ||
+        deferred !== deferredInScene.current;
       const isDeferredHere = (stagingId: string) => {
         if (!deferred.has(stagingId)) return false;
         if (useProseStagingStore.getState().pending?.stagingId === stagingId) {
@@ -278,6 +302,7 @@ export function useAgentProseStaging(
     };
     surface(() => cancelled);
     const unsubscribe = useProseStagingStore.subscribe((state, previous) => {
+      if (state.pending !== previous.pending) pendingRevision.current++;
       if (
         state.resurfaceSceneId !== sceneId ||
         state.resurfaceNonce === previous.resurfaceNonce
@@ -299,18 +324,52 @@ export function useAgentProseStaging(
     if (!editor || !sceneId || pending?.sceneId !== sceneId || !isRecipient) {
       return;
     }
+    const key = documentKeyForEditor("scene", sceneId);
+    const plain = !isSplit && !stagedProse;
+    // 分割登録が残っている間は、表示中の一面だけが準備し、開始前には消費しない。
+    const immediate = plain && !needsSplitInlineAiPreparation(editor, key);
+    if (
+      plain &&
+      !immediate &&
+      groupIndex !== undefined &&
+      proseStagingRecipient(sceneId, useTabStore.getState()) !== groupIndex
+    )
+      return;
+    const isScene = () =>
+      getEditorDocumentKey(editor) === encodeDocumentKey(key) &&
+      useTreeStore
+        .getState()
+        .nodes.some((n) => n.id === sceneId && n.nodeType === "scene");
+    const checkScope = () => {
+      if (useProseStagingStore.getState().pending !== pending) return false;
+      const base = gridBases.get(pending);
+      if (!base) return true;
+      const scene = isScene();
+      const sameScope = base.scope === grid.scope(sceneId);
+      if (
+        scene &&
+        sameScope &&
+        (!base.replacement || base.replacement.has(editor))
+      )
+        return true;
+      clearPending();
+      // 同じ作品で受取面が替わった置換は、本文変更と同じく次の開き直しまで出さない。
+      if (scene && !sameScope)
+        useProseStagingStore.getState().requestResurface(sceneId);
+      return false;
+    };
+    if (!checkScope()) return;
     if (deferredInScene.current.has(pending.stagingId)) {
       clearPending();
       return;
     }
-    if (!idle || useInlineAiStore.getState().status !== "idle") return;
 
     const { stagingId, text, mode, replaceFrom, replaceTo } = pending;
     const originalRange =
       mode === "replace" && replaceFrom != null && replaceTo != null
         ? { from: replaceFrom, to: replaceTo }
         : null;
-    if (!isSplit && !stagedProse) {
+    const showImmediately = () => {
       failedAttempt.current = null;
       clearPending();
       void showProvidedText(
@@ -326,10 +385,8 @@ export function useAgentProseStaging(
                   : editor.state.doc.content.size,
             },
       );
-      return;
-    }
+    };
 
-    const key = documentKeyForEditor("scene", sceneId);
     // 競合の帯は自動保存の予約を止め、帯を解決するまで予約が残る。直接の保存で
     // 本文が保存済みなら、残った予約は数えずに差分を出す（未保存の印は数える）。
     const hasUnsaved = () =>
@@ -340,6 +397,20 @@ export function useAgentProseStaging(
     let attempting = false;
     let deferredByBeat = false;
     let replacementBase: ProseMirrorNode | null = null;
+    let deferredByGrid = false;
+    const deferForGrid = () => {
+      if (!grid.isGridBeatPending(sceneId) || !isScene()) return false;
+      deferredByGrid = true;
+      if (!gridBases.has(pending)) {
+        gridBases.set(pending, {
+          scope: grid.scope(sceneId),
+          replacement: originalRange
+            ? new WeakMap([[editor, replacementBase ?? editor.state.doc]])
+            : undefined,
+        });
+      }
+      return true;
+    };
     const replacementMoved = () =>
       replacementBase !== null &&
       !(isSplit
@@ -348,15 +419,20 @@ export function useAgentProseStaging(
     const isCurrent = () =>
       !cancelled &&
       !editor.isDestroyed &&
-      useProseStagingStore.getState().pending === pending &&
       acceptsStaging(sceneId, groupIndex, useTabStore.getState()) &&
-      (stagedProse?.isCurrentEditor(editor) ??
-        isSceneDisplayedInBothGroups(sceneId, useTabStore.getState()));
+      (plain ||
+        (stagedProse?.isCurrentEditor(editor) ??
+          isSceneDisplayedInBothGroups(sceneId, useTabStore.getState()))) &&
+      checkScope();
+    const canStart = () => isCurrent() && !deferForGrid();
     const finish = (started: boolean) => {
       attempting = false;
       if (started && useProseStagingStore.getState().pending === pending) {
+        gridBases.delete(pending);
         failedAttempt.current = null;
         clearPending();
+      } else if (deferredByGrid) {
+        if (!grid.isGridBeatPending(sceneId)) retry();
       } else if (
         !started &&
         originalRange &&
@@ -380,13 +456,19 @@ export function useAgentProseStaging(
     const tryShow = () => {
       if (
         attempting ||
-        !isCurrent() ||
+        !canStart() ||
+        !idle ||
         useInlineAiStore.getState().status !== "idle" ||
         (stagedProse &&
           (isBeatStreaming(editor) || (!isSplit && isEditorComposing(editor))))
       ) {
         return;
       }
+      deferredByGrid = false;
+      replacementBase =
+        gridBases.get(pending)?.replacement?.get(editor) ?? null;
+      if (replacementMoved()) return finish(false);
+      if (immediate) return showImmediately();
       const failed = failedAttempt.current;
       if (failed?.editor === editor && failed.pending === pending) {
         const unsaved = hasUnsaved();
@@ -397,7 +479,7 @@ export function useAgentProseStaging(
       }
       attempting = true;
       deferredByBeat = false;
-      replacementBase = stagedProse && originalRange ? editor.state.doc : null;
+      if (originalRange) replacementBase ??= editor.state.doc;
       const captureStagedBase = stagedProse
         ? (sessionId: string) => {
             if (isBeatStreaming(editor)) {
@@ -421,14 +503,14 @@ export function useAgentProseStaging(
             ? {
                 mode: "replace",
                 stagingId,
-                isCurrent,
+                isCurrent: canStart,
                 originalRange,
                 ...atomic,
               }
             : {
                 mode: "insert",
                 stagingId,
-                isCurrent,
+                isCurrent: canStart,
                 appendAtEnd: mode !== "insert",
                 ...atomic,
               },
@@ -460,6 +542,14 @@ export function useAgentProseStaging(
     };
     // 保存・transaction の処理中に、別の保存や差分を開始しない。
     const retry = () => queueMicrotask(tryShow);
+    const offGrid = grid.subscribeGridBeatIdle(sceneId, retry);
+    if (immediate) {
+      tryShow();
+      return () => {
+        cancelled = true;
+        offGrid();
+      };
+    }
     editor.on("transaction", retry);
     const compositionTarget = stagedProse && !isSplit ? editor.view.dom : null;
     compositionTarget?.addEventListener("compositionend", retry);
@@ -470,6 +560,7 @@ export function useAgentProseStaging(
     tryShow();
     return () => {
       cancelled = true;
+      offGrid();
       editor.off("transaction", retry);
       compositionTarget?.removeEventListener("compositionend", retry);
       unsubscribeDirty();

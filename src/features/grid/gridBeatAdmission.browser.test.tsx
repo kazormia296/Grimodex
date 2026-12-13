@@ -28,20 +28,31 @@ import { useCodexStore } from "@/features/codex/codexStore";
 import { loadSceneFull, saveSceneBeatsOnly } from "@/features/tree/api";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { seedWritableProject } from "@/test-utils/writableProject";
-import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  getCurrentProjectId,
+  getLoadedProjectId,
+  publishCurrentProjectId,
+} from "@/application/project/currentProjectAuthority";
+import { beginBeatStream } from "@/features/editor/beat/insertBeatStream";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import {
   _resetGridBeatMutationQueueForTests,
   isGridBeatMutationRunning,
+  isGridBeatPending,
   runGridBeatMutation,
 } from "@/features/editor/beat/gridBeatMutationQueue";
 import { UnplacedBeatItem } from "@/features/editor/UnplacedBeatItem";
 import { LinearSceneBlock } from "@/features/editor/LinearSceneBlock";
 import {
+  createEditorInstanceId,
   documentKeyForEditor,
   encodeDocumentKey,
 } from "@/features/editor/document/documentKey";
+import {
+  registerSaveHandler,
+  unregisterSaveHandler,
+} from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useInlineAiDiff } from "@/features/editor/inlineAi/useInlineAiDiff";
@@ -628,7 +639,7 @@ it.each(["変換終了", "離脱"])(
 
 for (const split of [false, true]) {
   it.each(["insert", "replace"] as const)(
-    `専用提案 %s: Grid 入力中でも${split ? "分割準備後" : "即時"}に一度だけ表示`,
+    `専用提案 %s: ${split ? "分割準備" : "即時表示"}を Grid 解消まで見送って一度だけ表示`,
     async (mode) => {
       const { editor, diff } = pane(key, split);
       if (split) {
@@ -658,17 +669,218 @@ for (const split of [false, true]) {
       });
       renderHook(() => useAgentProseStaging(editor, "s", diff, 0));
       await act(async () => {});
+      expect(useProseStagingStore.getState().pending?.stagingId).toBe("p");
+      expect(starts).not.toHaveBeenCalled();
+      expect(editor.getText()).toBe("abc");
+      await act(async () => {
+        press(input, "Escape");
+      });
       expect(ai.getState().status).toBe("diffShown");
       expect(ai.getState().stagingId).toBe("p");
       expect(editor.getText()).toBe(mode === "insert" ? "xabc" : "axbc");
       expect(useProseStagingStore.getState().pending).toBeNull();
       expect(toast.info).not.toHaveBeenCalled();
-      press(input, "Escape");
       expect(starts).toHaveBeenCalledOnce();
       expect(generateInlineAi).not.toHaveBeenCalled();
     },
   );
 }
+
+function holdPreSave() {
+  const instance = createEditorInstanceId();
+  const gate = latch();
+  const save = vi.fn(async () => {
+    await gate.wait;
+    useEditorSessionStore.getState().setDocumentDirty(key, false, instance);
+  });
+  registerSaveHandler(key, instance, save);
+  disposers.push(() => unregisterSaveHandler(key, instance, save));
+  act(() =>
+    useEditorSessionStore.getState().setDocumentDirty(key, true, instance),
+  );
+  return { save, release: () => act(async () => gate.release()) };
+}
+
+function stage(split: boolean, mode: "insert" | "replace", plain = false) {
+  const { editor, diff } = pane(key, split);
+  if (split) {
+    pane(key, true);
+    const tab = {
+      nodeId: "s",
+      isPreview: false,
+      contentType: "scene",
+    } as const;
+    useTabStore.setState({
+      tabs: [tab],
+      secondaryTabs: [tab],
+      activeTabId: "s",
+      secondaryActiveTabId: "s",
+      activeGroupIndex: 0,
+      secondaryGroupOpen: true,
+    });
+  }
+  const ports = {
+    isCurrentEditor: () => true,
+    captureSave: vi.fn(
+      () => ({ binding: { ...key, nodeType: "scene" } }) as never,
+    ),
+    persist: vi.fn(),
+    reload: vi.fn(),
+  };
+  const pending = {
+    sceneId: "s",
+    stagingId: "p",
+    mode,
+    text: "x",
+    replaceFrom: 1,
+    replaceTo: 2,
+  };
+  useProseStagingStore.getState().enqueue(pending);
+  const hook = renderHook(() =>
+    useAgentProseStaging(editor, "s", diff, 0, plain ? undefined : ports),
+  );
+  return { editor, pending, hook, ports };
+}
+
+it.each(["insert", "replace", "先頭入力"] as const)(
+  "分割準備中に Grid 先着: %s",
+  async (order) => {
+    const input = await grid(true).edit();
+    const { save, release } = holdPreSave();
+    const { editor, pending } = stage(
+      true,
+      order === "insert" ? order : "replace",
+      true,
+    );
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    fireEvent.change(input, { target: { value: "new" } });
+    expect(input.isConnected).toBe(true);
+    expect(isGridBeatPending("s")).toBe(true);
+    expect(useProseStagingStore.getState().pending).toBe(pending);
+    expect(starts).not.toHaveBeenCalled();
+    await release();
+    expect(isGridBeatPending("s")).toBe(true);
+    expect(starts).not.toHaveBeenCalled();
+    expect(useProseStagingStore.getState().pending).toBe(pending);
+    if (order === "先頭入力")
+      act(() => {
+        editor.commands.insertContentAt(1, "z");
+      });
+    await act(async () => {
+      press(input, "Escape");
+    });
+    expect(starts).toHaveBeenCalledTimes(order === "先頭入力" ? 0 : 1);
+    expect(editor.getText()).toBe(
+      order === "先頭入力" ? "zabc" : order === "insert" ? "xabc" : "axbc",
+    );
+    expect(useProseStagingStore.getState().pending).toBeNull();
+  },
+);
+
+it.each(["即時", "見送り中", "解消後の事前保存中"])(
+  "置換: %s に別場面の AI で effect を張り直しても先頭入力後は失効",
+  async (order) => {
+    const input = await grid(true).edit("new");
+    const { editor, pending, ports } = stage(
+      false,
+      "replace",
+      order === "即時",
+    );
+    expect(useProseStagingStore.getState().pending).toBe(pending);
+    const gate = order === "解消後の事前保存中" ? holdPreSave() : null;
+    if (gate) {
+      press(input, "Escape");
+      await waitFor(() => expect(gate.save).toHaveBeenCalledOnce());
+    }
+    const other = pane(documentKeyForEditor("scene", "other"));
+    await act(() => other.diff.generate(command, context));
+    expect(ai.getState().activeEditor).toBe(other.editor);
+    starts.mockClear();
+    act(() => {
+      editor.commands.insertContentAt(1, "z");
+    });
+    act(() => ai.getState().reset());
+    if (gate) await gate.release();
+    else
+      await act(async () => {
+        press(input, "Escape");
+      });
+    expect(starts).not.toHaveBeenCalled();
+    expect(ports.captureSave).not.toHaveBeenCalled();
+    expect(editor.getText()).toBe("zabc");
+    expect(useProseStagingStore.getState().pending).toBeNull();
+  },
+);
+
+it("別場面 AI 実行中に受け取った置換も Grid の先着時の本文で照合", async () => {
+  const input = await grid(true).edit("new");
+  const other = pane(documentKeyForEditor("scene", "other"));
+  await act(() => other.diff.generate(command, context));
+  expect(ai.getState().activeEditor).toBe(other.editor);
+  starts.mockClear();
+  const { editor, pending } = stage(false, "replace");
+  expect(useProseStagingStore.getState().pending).toBe(pending);
+  act(() => {
+    editor.commands.insertContentAt(1, "z");
+  });
+  press(input, "Escape");
+  await act(async () => ai.getState().reset());
+  expect(starts).not.toHaveBeenCalled();
+  expect(editor.getText()).toBe("zabc");
+  expect(useProseStagingStore.getState().pending).toBeNull();
+});
+
+it.each([true, false])(
+  "Beat 単独なら置換基準を取り直し、Grid が先なら維持 (Grid=%s)",
+  async (withGrid) => {
+    const input = withGrid ? await grid(true).edit("new") : null;
+    const gate = holdPreSave();
+    const { editor, pending } = stage(false, "replace");
+    if (input) {
+      expect(gate.save).not.toHaveBeenCalled();
+      press(input, "Escape");
+    }
+    await waitFor(() => expect(gate.save).toHaveBeenCalledOnce());
+    const end = beginBeatStream(editor);
+    await gate.release();
+    expect(useProseStagingStore.getState().pending).toBe(pending);
+    act(() => {
+      editor.commands.insertContentAt(1, "z");
+    });
+    await act(async () => end());
+    expect(starts).toHaveBeenCalledTimes(withGrid ? 0 : 1);
+    expect(editor.getText()).toBe(withGrid ? "zabc" : "zxabc");
+    expect(useProseStagingStore.getState().pending).toBeNull();
+  },
+);
+
+it.each(["insert", "replace", "後着"] as const)(
+  "解消後の事前保存中に project 交替: %s",
+  async (mode) => {
+    const input = await grid(true).edit("new");
+    const { editor, pending } = stage(
+      false,
+      mode === "replace" ? mode : "insert",
+    );
+    expect(useProseStagingStore.getState().pending).toBe(pending);
+    const { save, release } = holdPreSave();
+    press(input, "Escape");
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    const previous = getLoadedProjectId();
+    disposers.push(() => publishCurrentProjectId(previous));
+    publishCurrentProjectId("other-project");
+    seedWritableProject();
+    const next = { ...pending, sceneId: "other" };
+    if (mode === "後着")
+      act(() => useProseStagingStore.getState().enqueue(next));
+    await release();
+    expect(starts).not.toHaveBeenCalled();
+    expect(editor.getText()).toBe("abc");
+    expect(useProseStagingStore.getState().pending).toBe(
+      mode === "後着" ? next : null,
+    );
+  },
+);
 
 const firstWorkspace = { path: "dummy", openRevision: 1 };
 const nextWorkspace = { ...firstWorkspace, openRevision: 2 };
