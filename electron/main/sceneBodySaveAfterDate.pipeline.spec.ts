@@ -116,6 +116,15 @@ interface Renderer {
     doc: unknown,
     options: Record<string, unknown>,
   ) => Promise<Persisted>;
+  saveSceneBeatsOnly: (
+    id: string,
+    payload: {
+      projectId: string;
+      baseVersion: number;
+      unplacedBeatsDoc: string;
+      expectedFileBacked: boolean;
+    },
+  ) => Promise<{ contentVersion: number }>;
   loadSceneFull: (
     id: string,
   ) => Promise<{ content: string; unplacedBeatsDoc: string; version: number }>;
@@ -190,6 +199,8 @@ async function openSampleScene() {
   const body = await load<Renderer>("@/features/editor/persistSceneBody");
   return {
     sceneId: rows[0]!.id,
+    projectId: seeded.projectId,
+    saveSceneBeatsOnly: api.saveSceneBeatsOnly,
     updateNode: api.updateNode,
     loadSceneFull: api.loadSceneFull,
     persistSceneBody: body.persistSceneBody,
@@ -208,6 +219,31 @@ const body = (text: string) =>
     type: "doc",
     content: [{ type: "paragraph", content: [{ type: "text", text }] }],
   });
+
+it("saveSceneBeatsOnly checks a live DB scene even when archiving kept its version", async () => {
+  const w = await openSampleScene();
+  const read = () => w.loadSceneFull(w.sceneId);
+  const save = (baseVersion: number, unplacedBeatsDoc: string) =>
+    w.saveSceneBeatsOnly(w.sceneId, {
+      projectId: w.projectId,
+      baseVersion,
+      unplacedBeatsDoc,
+      expectedFileBacked: false,
+    });
+  const { version } = await read();
+  const beats = JSON.stringify([{ id: "x", content: [{ text: "x" }] }]);
+  await expect(save(version, beats)).resolves.toMatchObject({
+    contentVersion: version + 1,
+  });
+  const saved = await read();
+  expect(saved.unplacedBeatsDoc).toBe(beats);
+  await w.updateNode(w.sceneId, { archivedAt: "2026-12-13T00:00:00Z" });
+  expect((await read()).version).toBe(saved.version);
+  await expect(save(saved.version, "[]")).rejects.toThrow(
+    /^TREE_NODE_VERSION_MISMATCH:/,
+  );
+  expect(await read()).toEqual(saved);
+});
 
 describe("saving a scene body after a date change (real Main and N-API)", () => {
   it("retries once only while the body and beats are what the screen last saw", async () => {

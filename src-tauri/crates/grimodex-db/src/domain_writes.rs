@@ -3130,29 +3130,75 @@ fn select_tree_subtree(
         .collect()
 }
 
-/// Recursive walk over the subtree of `?1` in project `?2`. A Scene is live when
-/// neither it nor any node on the path from the root (inclusive) down to it is
-/// archived. Shared by the count and the id list so the two cannot disagree.
-macro_rules! live_scene_subtree_cte {
-    () => {
-        "WITH RECURSIVE subtree(id, node_type, ancestor_live, path) AS (
-           SELECT id,
-                  node_type,
+/// Walk from `?1` in project `?2`. A Scene is live when neither it nor any
+/// node on the path to the root (inclusive) is archived. Share that predicate
+/// between the downward subtree queries and the upward single-Scene check.
+macro_rules! live_scene_path_cte {
+    ($step:literal) => {
+        concat!(
+            "WITH RECURSIVE walk(id, parent_id, node_type, path_live, path) AS (
+           SELECT id, parent_id, node_type,
                   (archived_at IS NULL),
                   char(31) || id || char(31)
              FROM tree_nodes
             WHERE id = ?1 AND project_id = ?2
            UNION ALL
-           SELECT child.id,
-                  child.node_type,
-                  (subtree.ancestor_live AND child.archived_at IS NULL),
-                  subtree.path || child.id || char(31)
-             FROM tree_nodes child
-             JOIN subtree ON child.parent_id = subtree.id
-            WHERE child.project_id = ?2
-              AND instr(subtree.path, char(31) || child.id || char(31)) = 0
+           SELECT node.id, node.parent_id, node.node_type,
+                  (walk.path_live AND node.archived_at IS NULL),
+                  walk.path || node.id || char(31)
+             FROM tree_nodes node
+             JOIN walk ON ",
+            $step,
+            "
+            WHERE node.project_id = ?2
+              AND instr(walk.path, char(31) || node.id || char(31)) = 0
          )"
+        )
     };
+}
+
+fn check_scene_beats_target(
+    conn: &rusqlite::Connection,
+    payload: &TreeNodePatchPayload,
+    expected: &Value,
+) -> anyhow::Result<()> {
+    let patch = &payload.patch;
+    let conflict = || {
+        anyhow::anyhow!(
+            "TREE_NODE_VERSION_MISMATCH: node '{}' version conflict; invalid scene beats target",
+            payload.node_id
+        )
+    };
+    anyhow::ensure!(
+        payload.bump_version
+            && payload.base_version.is_some_and(|v| v >= 0)
+            && patch.len() == 2
+            && patch
+                .get("unplacedBeatPreview")
+                .is_some_and(|v| v.is_string() || v.is_null())
+            && patch
+                .get("unplacedBeatsDoc")
+                .and_then(Value::as_str)
+                .is_some_and(|doc| serde_json::from_str::<Value>(doc).is_ok_and(|v| v.is_array())),
+        conflict()
+    );
+    // A missing parent or a cycle cannot reach a live root.
+    let uri = conn
+        .query_row(
+            concat!(
+                live_scene_path_cte!("node.id = walk.parent_id AND node.node_type = 'folder'"),
+                "SELECT source_uri FROM tree_nodes
+                  WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene' AND version = ?3
+                    AND EXISTS (SELECT 1 FROM walk WHERE parent_id IS NULL AND path_live)"
+            ),
+            params![payload.node_id, payload.project_id, payload.base_version],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .map_err(|_| conflict())?;
+    // Match externalRootStore.isFileBackedNode, including its case-sensitive suffix.
+    let file_backed = uri.is_some_and(|s| !s.is_empty() && !s.ends_with("/.mount"));
+    anyhow::ensure!(expected.as_bool() == Some(file_backed), conflict());
+    Ok(())
 }
 
 fn live_scene_subtree_count(
@@ -3162,11 +3208,11 @@ fn live_scene_subtree_count(
 ) -> anyhow::Result<i64> {
     let count = conn.query_row(
         concat!(
-            live_scene_subtree_cte!(),
+            live_scene_path_cte!("node.parent_id = walk.id"),
             "
          SELECT COUNT(*)
-           FROM subtree
-          WHERE node_type = 'scene' AND ancestor_live"
+           FROM walk
+          WHERE node_type = 'scene' AND path_live"
         ),
         params![root_id, project_id],
         |row| row.get::<_, i64>(0),
@@ -3184,11 +3230,11 @@ fn live_scene_subtree_ids(
     root_id: &str,
 ) -> anyhow::Result<Vec<String>> {
     let mut statement = conn.prepare(concat!(
-        live_scene_subtree_cte!(),
+        live_scene_path_cte!("node.parent_id = walk.id"),
         "
          SELECT id
-           FROM subtree
-          WHERE node_type = 'scene' AND ancestor_live
+           FROM walk
+          WHERE node_type = 'scene' AND path_live
           ORDER BY id"
     ))?;
     let ids = statement
@@ -4371,9 +4417,14 @@ pub fn tree_node_patch_with_expected_fields(
             &payload.node_id,
             "patch",
         )?;
+        if let Some(expected) = expected_fields
+            .and_then(|fields| fields.get(crate::tree_patch_expectations::LIVE_SCENE_FILE_BACKED))
+        {
+            check_scene_beats_target(tx, &payload, expected)?;
+        }
         let before = select_tree_node(tx, &payload.project_id, &payload.node_id)?;
         if let Some(expected_fields) = expected_fields {
-            crate::tree_patch_expectations::check(&payload.node_id, &before, expected_fields)?;
+            crate::tree_patch_expectations::check_text_fields(&payload.node_id, &before, expected_fields)?;
         }
         // T guarantee: a Scene rewrite that does not advance `version` must leave
         // `updated_at` strictly later (as an instant) than the row's current

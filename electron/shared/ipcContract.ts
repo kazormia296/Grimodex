@@ -5675,6 +5675,23 @@ function requireTreeNodePatchPayload(args: CommandArgs): CommandArgs {
   if (Object.hasOwn(payload, "expectedFields")) {
     const fields = requireRecord(payload, "expectedFields", command);
     for (const [field, value] of Object.entries(fields)) {
+      if (field === "liveSceneFileBacked") {
+        if (
+          typeof value !== "boolean" ||
+          !Object.hasOwn(payload, "baseVersion") ||
+          payload.bumpVersion !== true ||
+          Object.keys(patch).length !== 2 ||
+          !Array.isArray(
+            parseWire(requireString(patch, "unplacedBeatsDoc", command)),
+          )
+        ) {
+          throw new Error(
+            `invalid args \`expectedFields.${field}\` for command \`${command}\`: expected a boolean on a versioned beats-only patch`,
+          );
+        }
+        requireNullableStringField(patch, "unplacedBeatPreview", command);
+        continue;
+      }
       if (
         !["title", "synopsis", "intent"].includes(field) ||
         (typeof value !== "string" && value !== null)
