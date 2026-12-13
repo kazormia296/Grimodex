@@ -109,8 +109,9 @@ let history: () => {
     redo: () => Promise<void>;
   }) => void;
 };
+type Seen = { version: number; type: string; summary: string | null };
 let codex: () => {
-  entries: { id: string; version: number }[];
+  entries: ({ id: string } & Seen)[];
   create: (data: {
     type: string;
     name: string;
@@ -125,8 +126,13 @@ let codex: () => {
   loadEntries: () => Promise<void>;
   saveTypeAndSummary: (
     id: string,
-    patch: { type: string; summary: string },
-  ) => Promise<boolean>;
+    patch: { type: string; summary?: string },
+    seen: Seen,
+  ) => Promise<
+    | { status: "saved"; seen: Seen }
+    | { status: "conflict" }
+    | { status: "failed" }
+  >;
   registerRubyReading: (
     id: string,
     name: string,
@@ -328,9 +334,10 @@ it("saves a Codex entry after undoing its type and summary change", async () => 
   const id = await createCodex("Type and summary", "Original summary");
   const read = () =>
     query("SELECT type, summary FROM codex_entries WHERE id = ?", [id]);
-  expect(
-    await codex().saveTypeAndSummary(id, { type, summary: "New summary" }),
-  ).toBe(true);
+  const seen = codex().entries.find((entry) => entry.id === id)!;
+  const edits = { type, summary: "New summary" };
+  const saved = await codex().saveTypeAndSummary(id, edits, seen);
+  expect(saved.status).toBe("saved");
   expect(await read()).toEqual([{ type, summary: "New summary" }]);
   await history().undo();
   expect(await read()).toEqual([
