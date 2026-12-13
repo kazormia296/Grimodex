@@ -12,6 +12,7 @@ import { BEAT_STREAM_META } from "@/features/editor/GeneratedProseBlockNode";
 import { findBeatById, findGeneratedBlockForBeat } from "./insertBeatStream";
 import { extractBeatTextFromNode } from "./listPlacedBeats";
 import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
+import { isUnplacedBeatLoading } from "./unplacedBeatLoad";
 import { useRoleSuggestionsStore } from "./roleSuggestionsStore";
 import type { BeatType } from "./beatTypes";
 
@@ -203,6 +204,7 @@ export function unplaceBeat(
   beatId: string,
   sceneId: string,
 ): boolean {
+  if (isUnplacedBeatLoading(sceneId)) return false;
   if (blockUnplacedBeatEditing(sceneId)) return false;
   if (isEditorLockedByInlineAiPeer(editor)) return false;
   if (blockIfUnlicensed()) return false;

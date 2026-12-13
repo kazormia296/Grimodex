@@ -6,6 +6,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import { useBeginUnplacedBeatLoad } from "./beat/unplacedBeatLoad";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import {
@@ -222,13 +223,13 @@ export function useEditorPaneDocumentLoad({
     };
   }
 
+  const beginBeatLoad = useBeginUnplacedBeatLoad();
   // Load content when nodeId changes
   useEffect(() => {
     if (!editor || !nodeId) return;
 
     let cancelled = false;
     const abandoned = new AbortController();
-    const retryLoad = () => setSaveFinishedNonce((n) => n + 1);
     setIsSceneContentLoading(true);
     setFailure(null);
     const loadWorkspacePath = activeWorkspacePath;
@@ -255,6 +256,12 @@ export function useEditorPaneDocumentLoad({
       };
     }
 
+    const beatLoad =
+      !isEntryMode && treeNodeType === "scene" ? beginBeatLoad(nodeId) : null;
+    const retryLoad = () => {
+      beatLoad?.retry();
+      setSaveFinishedNonce((n) => n + 1);
+    };
     const target = targetFromTab(contentType, nodeId, {
       tree: {
         nodeType: treeNodeType,
@@ -871,6 +878,7 @@ export function useEditorPaneDocumentLoad({
         }
         throw err;
       } finally {
+        if (!cancelled) beatLoad?.finish();
         centerBody?.abandon();
         markEnd("editor.switchScene");
       }
@@ -883,8 +891,10 @@ export function useEditorPaneDocumentLoad({
     return () => {
       cancelled = true;
       abandoned.abort();
+      beatLoad?.cancel();
     };
   }, [
+    beginBeatLoad,
     nodeId,
     editor,
     activeTreeProjectId,
