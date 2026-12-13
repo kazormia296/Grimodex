@@ -17,6 +17,10 @@ export function extractUnplacedBeatPreview(beats: UnplacedBeatLike[]): string {
 
 // 番号のない旧データも位置は詰めず、該当する行だけ空の番号にする。
 export function buildUnplacedBeatPreview(beats: UnplacedBeatLike[]) {
+  const counts = new Map<string, number>();
+  for (const beat of beats ?? []) {
+    if (beat?.id) counts.set(beat.id, (counts.get(beat.id) ?? 0) + 1);
+  }
   const items: string[] = [];
   const unplacedBeatIds: string[] = [];
   for (const beat of beats ?? []) {
@@ -29,7 +33,8 @@ export function buildUnplacedBeatPreview(beats: UnplacedBeatLike[]) {
     // Normalize whitespace (newlines, tabs → single space)
     const normalized = raw.replace(/[\n\r\t]+/g, " ").trim();
     items.push(normalized.slice(0, MAX_CHARS_PER_BEAT));
-    unplacedBeatIds.push(typeof beat.id === "string" ? beat.id : "");
+    const id = typeof beat.id === "string" ? beat.id : "";
+    unplacedBeatIds.push(counts.get(id) === 1 ? id : "");
   }
   return {
     unplacedBeatPreview: items.length ? JSON.stringify(items) : null,

@@ -60,6 +60,7 @@ import { _resetRecorderForTests } from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { _resetEditorAnalysisSchedulerForTests } from "@/lib/editorAnalysisScheduler";
 import i18next from "@/lib/i18n";
 import { useViewportProfile } from "@/runtime/useViewportProfile";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -324,6 +325,8 @@ afterEach(async () => {
   useUnplacedBeatsStore.getState().resetForProject();
   useSettingsStore.getState().discardPending();
   useSettingsStore.setState(useSettingsStore.getInitialState());
+  // 保存後の文脈更新による全列の SELECT を次の試験の番号補完に混ぜない。
+  _resetEditorAnalysisSchedulerForTests();
   _resetRecorderForTests();
   vi.restoreAllMocks();
   db.close();
@@ -836,12 +839,57 @@ describe("Grid の未配置ビートの番号", () => {
   async function cardFromDb() {
     await useTreeStore.getState().reloadTreeOrThrow(projectId);
     const grid = card();
-    await until(() => preview()?.unplacedBeatIds?.includes("B"));
+    await until(() => preview()?.unplacedBeatIds?.length);
     return grid;
   }
 
+  it("一覧で番号が重複した後方を選んでも読込時に残った先頭は開かない", async () => {
+    db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [
+      JSON.stringify([beat("B"), rubyB]),
+    ]);
+    const grid = await cardFromDb();
+    beatRead = latch();
+    await userEvent.dblClick(grid.getByText("後方"));
+    db.run(
+      "UPDATE tree_nodes SET unplaced_beats_doc = ?, version = version + 1",
+      [JSON.stringify([beat("B")])],
+    );
+    await act(async () => beatRead?.release());
+    grid.expectClosed();
+    expect(beatReads).toHaveBeenCalledOnce();
+    expect(saved()).toEqual([beat("B")]);
+  });
+
+  it("中央の保存完了で番号が重複した一覧が戻っても両方の行を開かない", async () => {
+    await open();
+    const beats = [beat("B"), rubyB];
+    act(() => store().setBeats(scene.id, beats));
+    const grid = card();
+    write = latch();
+    const saving = saveScene(scene.id);
+    await until(() => write?.entered.mock.calls.length);
+    act(() => store().setBeats(scene.id, [beats[0]]));
+    expect(preview().unplacedBeatIds).toEqual(["B"]);
+    await act(async () => {
+      write?.release();
+      await saving;
+    });
+    expect(Array.from(grid.rows(), (row) => row.textContent)).toEqual([
+      "B",
+      "後方",
+    ]);
+    expect(beatWrites).toHaveBeenCalledOnce();
+    beatWrites.mockClear();
+    for (const row of grid.rows()) {
+      await userEvent.dblClick(row);
+      grid.expectClosed();
+    }
+    expect(store().getBeats(scene.id)).toEqual([beats[0]]);
+    expect(saved()).toEqual(beats);
+  });
+
   it.each(["先頭", "後方", "表示範囲外", "空欄"])(
-    "番号が重複した B は開かない（%s）",
+    "一覧では一意でも読込時に番号が重複した B は開かない（%s）",
     async (row) => {
       const beats = [
         beat("B"),
@@ -850,10 +898,16 @@ describe("Grid の未配置ビートの番号", () => {
           : []),
         row === "空欄" ? beat("B", "  ") : rubyB,
       ];
+      const other = row === "後方" ? 0 : beats.length - 1;
+      db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [
+        JSON.stringify(
+          beats.map((b, i) => (i === other ? { ...b, id: "C" } : b)),
+        ),
+      ]);
+      const grid = await cardFromDb();
       db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [
         JSON.stringify(beats),
       ]);
-      const grid = await cardFromDb();
       await userEvent.dblClick(grid.getByText(row === "後方" ? "後方" : "B"));
       expect(store().getBeats(scene.id)).toEqual(beats);
       grid.expectClosed();
@@ -964,6 +1018,68 @@ describe("Grid の未配置ビートの番号", () => {
     });
     await grid.editB("B");
     expect(saved()).toEqual([beat("A"), beat("B", "B edited")]);
+  });
+
+  it("番号の補完中に配置済みだけを更新しても一度の読込で両方を表示する", async () => {
+    await useTreeStore.getState().reloadTreeOrThrow(projectId);
+    beatRead = latch();
+    const grid = card();
+    await until(() => beatRead?.entered.mock.calls.length);
+    await act(async () => {
+      useTreeStore
+        .getState()
+        .setNodePreview(scene.id, { placed: '["配置済み"]' });
+    });
+    await act(async () => beatRead?.release());
+    expect(beatReads).toHaveBeenCalledOnce();
+    expect(Array.from(grid.rows(), (row) => row.textContent)).toEqual([
+      "配置済み",
+      "A",
+      "B",
+    ]);
+    expect(preview().unplacedBeatIds).toEqual(["A", "B"]);
+    grid.expectClosed();
+  });
+
+  it("番号の補完中に同じ表示で未配置の番号が付いたら古い結果を載せない", async () => {
+    await useTreeStore.getState().reloadTreeOrThrow(projectId);
+    beatRead = latch();
+    const grid = card();
+    await until(() => beatRead?.entered.mock.calls.length);
+    const next = { unplaced: preview().unplaced, unplacedBeatIds: ["C"] };
+    await act(async () => {
+      useTreeStore.getState().setNodePreview(scene.id, next);
+      beatRead?.release();
+    });
+    expect(beatReads).toHaveBeenCalledOnce();
+    expect(preview()).toMatchObject(next);
+    grid.expectClosed();
+  });
+
+  it("番号の補完中に同じ表示の未配置一覧を再取得したら新しい読込だけを使う", async () => {
+    await useTreeStore.getState().reloadTreeOrThrow(projectId);
+    const old = latch();
+    beatRead = old;
+    const grid = card();
+    await until(() => old.entered.mock.calls.length);
+    beatRead = latch();
+    db.run(`UPDATE tree_nodes SET placed_beat_preview = '["配置済み"]'`);
+    await act(async () => useTreeStore.getState().reloadTreeOrThrow(projectId));
+    await act(async () => old.release());
+    expect(preview().unplaced).toBe('["古い一覧"]');
+    expect(preview().unplacedBeatIds).toBeUndefined();
+    expect(beatRead.entered).toHaveBeenCalledOnce();
+    db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [
+      JSON.stringify([beat("C")]),
+    ]);
+    await act(async () => beatRead?.release());
+    expect(beatReads).toHaveBeenCalledTimes(2);
+    expect(preview()).toMatchObject({
+      placed: '["配置済み"]',
+      unplaced: '["C"]',
+      unplacedBeatIds: ["C"],
+    });
+    grid.expectClosed();
   });
 
   it.each([

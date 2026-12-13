@@ -1,4 +1,4 @@
-import { useLayoutEffect } from "react";
+import { useLayoutEffect, useReducer } from "react";
 import { and, eq } from "drizzle-orm";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { db } from "@/db/client";
@@ -10,19 +10,19 @@ import { subscribeCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { gridBeatScope } from "../inlineAi/inlineAiPeerGuard";
 import { buildUnplacedBeatPreview } from "./unplacedBeatPreview";
 
+const pendingText = (preview: NodeBeatPreview | null) =>
+  preview?.unplacedBeatIds ? null : preview?.unplaced;
+
 // DB の一覧には番号がない。編集用の置き場は変更せず、表示と番号だけを補う。
 export function useGridBeatPreviewIds(
   sceneId: string,
   projectId: string,
   preview: NodeBeatPreview | null,
 ) {
+  const unplaced = pendingText(preview);
+  const [revision, refresh] = useReducer((n: number) => n + 1, 0);
   useLayoutEffect(() => {
-    if (
-      !preview?.unplaced ||
-      preview.unplaced === "[]" ||
-      preview.unplacedBeatIds ||
-      projectId !== getCurrentProjectId()
-    )
+    if (!unplaced || unplaced === "[]" || projectId !== getCurrentProjectId())
       return;
 
     const scope = gridBeatScope();
@@ -30,14 +30,29 @@ export function useGridBeatPreviewIds(
     const current = () =>
       active &&
       scope === gridBeatScope() &&
-      useTreeStore.getState().nodePreviews[sceneId] === preview;
+      pendingText(useTreeStore.getState().nodePreviews[sceneId]) === unplaced;
     const check = () => {
       if (!current()) cancel();
     };
     const stopWorkspace = subscribeCurrentWorkspaceIdentity(check);
     const stopProject = useProjectStore.subscribe(check);
+    const stopTree = useTreeStore.subscribe((state, prev) => {
+      const before = prev.nodePreviews[sceneId];
+      const next = state.nodePreviews[sceneId];
+      if (next === before) return;
+      // 配置済みだけなら継続。ツリー再取得では同じ表示でも nodes も替わる。
+      if (
+        state.nodes === prev.nodes &&
+        pendingText(next) === unplaced &&
+        next.placed !== before?.placed
+      )
+        return;
+      cancel();
+      refresh();
+    });
     function cancel() {
       active = false;
+      stopTree();
       stopWorkspace();
       stopProject();
     }
@@ -68,5 +83,5 @@ export function useGridBeatPreviewIds(
       })
       .finally(cancel);
     return cancel;
-  }, [sceneId, projectId, preview]);
+  }, [sceneId, projectId, unplaced, revision]);
 }
