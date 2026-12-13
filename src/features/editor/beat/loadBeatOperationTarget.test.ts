@@ -1,6 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { trackSceneContentWrite } from "@/features/tree/pendingSceneWrites";
+import { applyBeatOperation } from "./applyBeatOperation";
 import { loadBeatOperationTarget } from "./loadBeatOperationTarget";
 
 const execute = vi.hoisted(() => vi.fn());
@@ -32,7 +33,15 @@ beforeEach(() => {
         { sql, params }: { sql: string; params: SQLInputValue[] },
       ) => {
         expect(command).toBe("db_execute");
-        return { rows: sqlite.prepare(sql).all(...params) };
+        const rows = sqlite.prepare(sql).all(...params);
+        // Native の db_execute は SQLite の BLOB を文字列に変換する。
+        for (const row of rows) {
+          for (const [key, value] of Object.entries(row)) {
+            if (ArrayBuffer.isView(value))
+              row[key] = `[blob ${value.byteLength} bytes]`;
+          }
+        }
+        return { rows };
       },
     );
 });
@@ -77,6 +86,43 @@ describe("loadBeatOperationTarget", () => {
       expectedTarget: { liveSceneFileBacked: true, sceneIncarnationId: "inc" },
     });
     expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  const quote = {
+    type: "blockquote",
+    content: [{ type: "sceneBeat", attrs: { id: "X" } }],
+  };
+  describe.each([
+    ["引用内", quote],
+    ["二重引用内", { type: "blockquote", content: [quote] }],
+  ] as const)("%s の配置済みビート", (_, node) => {
+    const before = {
+      id: "X",
+      beatType: "free" as const,
+      pov: null,
+      collapsed: false,
+      content: [{ type: "text", text: "元" }],
+    };
+    const content = [{ type: "text", text: "新" }];
+    const add = { kind: "add", beat: before } as const;
+    const edit = { kind: "edit", before, content } as const;
+    it.each([
+      ["追加", [], add],
+      ["編集", [before], edit],
+      ["空で削除", [before], { kind: "delete", before }],
+      ["追加済み", [before], add],
+      ["編集済み", [{ ...before, content }], edit],
+    ] as const)("%s を拒否する", async (_, beats, op) => {
+      const doc = JSON.stringify({ type: "doc", content: [node] });
+      sqlite
+        .prepare("UPDATE tree_nodes SET content = ?, unplaced_beats_doc = ?")
+        .run(doc, JSON.stringify(beats));
+      const target = await loadBeatOperationTarget("s");
+      if (target.status !== "loaded") throw new Error(target.reason);
+      expect(
+        applyBeatOperation(target.beats, target.placedBeatIds, op),
+      ).toStrictEqual({ status: "rejected", reason: "placed" });
+    });
   });
 
   it.each(["", "{}", '{"type":"doc","content":[]}'])(

@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { db } from "@/db/client";
 import {
   narrativeSceneScopeBindings as binding,
@@ -9,14 +9,17 @@ import { awaitPendingSceneContentWrite } from "@/features/tree/pendingSceneWrite
 import { isObjectArray, rejectBeat } from "./applyBeatOperation";
 import { listPlacedBeatsFromJson } from "./listPlacedBeats";
 
-function validNodes(nodes: unknown): boolean {
+function collectBeats(
+  nodes: unknown,
+  beats: Record<string, unknown>[],
+): boolean {
   return (
     isObjectArray(nodes) &&
-    nodes.every(
-      (node) =>
-        typeof node.type === "string" &&
-        (node.content === undefined || validNodes(node.content)),
-    )
+    nodes.every((node) => {
+      if (typeof node.type !== "string") return false;
+      if (node.type === "sceneBeat") beats.push(node);
+      return node.content === undefined || collectBeats(node.content, beats);
+    })
   );
 }
 
@@ -26,8 +29,10 @@ function readPlacedIds(content: string) {
     if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null;
     if (!Object.keys(doc).length) return new Set<string>();
     if (!("type" in doc) || doc.type !== "doc") return null;
-    if ("content" in doc && !validNodes(doc.content)) return null;
-    return new Set(listPlacedBeatsFromJson(doc).map((beat) => beat.beatId));
+    const beats: Record<string, unknown>[] = [];
+    if ("content" in doc && !collectBeats(doc.content, beats)) return null;
+    const placed = listPlacedBeatsFromJson({ content: beats });
+    return new Set(placed.map((beat) => beat.beatId));
   } catch {
     return null;
   }
@@ -50,7 +55,11 @@ export async function loadBeatOperationTarget(sceneId: string) {
     .from(tree)
     .leftJoin(
       binding,
-      and(eq(binding.sceneId, tree.id), eq(binding.projectId, tree.projectId)),
+      and(
+        eq(binding.sceneId, tree.id),
+        eq(binding.projectId, tree.projectId),
+        sql`typeof(${binding.sceneIncarnationId}) = 'text'`,
+      ),
     )
     .where(eq(tree.id, sceneId));
   if (!row) return rejectBeat("missing-scene");
