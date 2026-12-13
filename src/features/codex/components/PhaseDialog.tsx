@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import { toast } from "sonner";
+import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import type { CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import { SceneSelector } from "./SceneSelector";
@@ -106,7 +107,8 @@ export function PhaseDialog({
   const summaryEnabled = summaryDraft
     ? summaryDraft.value.enabled
     : storedSummary !== null;
-  const summaryValue = summaryDraft?.value.text ?? storedSummary ?? "";
+  const summaryValue =
+    summaryDraft?.value.text ?? summaryPlainOrNull(storedSummary) ?? "";
   const [contentDraft, changeContent] = useDraft<boolean, string | null>();
   const contentEnabled = contentDraft?.value ?? storedContent !== null;
 
