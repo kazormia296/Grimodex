@@ -653,7 +653,12 @@ describe("ConnectedMobileWorkspaceSurface", () => {
           if (opts.baseVersion !== row.version)
             throw new CodexVersionConflictError(id);
           row = { ...row, ...patch, version: row.version + 1 };
-          return attachWrittenVersion({ ...row }, row.version);
+          const __writeReceipt = {
+            changeEventUid: `change-${row.version}`,
+            maintenanceTransactionId: `transaction-${row.version}`,
+            undoJournalId: `undo-${row.version}`,
+          };
+          return attachWrittenVersion({ ...row, __writeReceipt }, row.version);
         });
       useCodexStore.setState({
         entries: [initial, other],
