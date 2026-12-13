@@ -23,7 +23,7 @@ const editor = (id: string) =>
 const ready = (id: string) =>
   waitFor(() => expect(editor(id)?.isEditable).toBe(true), { timeout: 3500 });
 
-export async function later() {
+async function later() {
   const button = await screen.findByRole("button", {
     name: i18next.t("inlineAi.defer"),
   });
@@ -94,65 +94,38 @@ export function registerGridBeatStagingCases({
     },
   );
 
-  it.each([
-    "読込前",
-    "最終 DB 照合中",
-    "見送り後に再開",
-    "直接 enqueue",
-    "Grid なし",
-  ])("中央の二場面: %s、後着と先着を各一度だけ表示", async (order) => {
-    const other = addOtherScene();
-    const direct = order === "直接 enqueue";
-    const noGrid = order === "Grid なし";
-    const reopen = order === "見送り後に再開";
-    if (direct || noGrid || reopen)
+  it.each(["Grid なし", "別場面の Grid 入力中"])(
+    "中央の二場面: %s、最終 DB 照合中の提案を一度だけ表示",
+    async (order) => {
+      const other = addOtherScene();
       useTabStore.getState().openInSecondaryGroup(other.id);
-    render(<EditorFrame />);
-    await ready(scene.id);
-    if (direct || noGrid || reopen) await ready(other.id);
-    const grid = noGrid ? null : await add(other);
-    grid?.change();
-    if (!noGrid) propose("insert", other.id);
-    if (reopen) {
-      act(() => useTabStore.getState().closeSecondaryTab(other.id));
-      await waitFor(() => expect(editor(other.id)).toBeUndefined());
-      expect(editor(scene.id)?.getText()).toBe("Seed");
-    }
-    const held = order === "最終 DB 照合中" || noGrid || reopen;
-    if (!direct) freshProposal();
-    const read = held ? holdFinalRead() : null;
-    if (read) {
+      render(<EditorFrame />);
+      await ready(scene.id);
+      await ready(other.id);
+      const grid = order === "Grid なし" ? null : await add(other);
+      grid?.change();
+      freshProposal();
+      const read = holdFinalRead();
       act(() => staging().requestResurface(scene.id));
       await waitFor(() => expect(read.entered).toHaveBeenCalledTimes(2));
-    }
-    if (!direct && !noGrid) {
-      act(() => useTabStore.getState().openInSecondaryGroup(other.id));
-      await ready(other.id);
-    }
-    expect(starts).not.toHaveBeenCalled();
-    expect(editor(other.id)?.getText()).toBe("Other");
-    if (noGrid) propose("insert", other.id);
-    if (direct) propose("insert", scene.id);
-    await act(async () => {
-      if (read) read.release();
-      else if (!direct) staging().requestResurface(scene.id);
-    });
-    const [first, second] = noGrid ? [other, scene] : [scene, other];
-    await waitFor(() => expect(ai().stagingId).toBe(`proposal-${first.id}`));
-    expect(starts).toHaveBeenCalledOnce();
-    expect(editor(first.id)?.getText()).toContain(
-      direct || noGrid ? "_" : "fresh",
-    );
-    expect(editor(second.id)?.getText()).toBe(noGrid ? "Seed" : "Other");
-    if (order === "読込前") grid?.cancel();
-    await later();
-    if (order !== "読込前") grid?.cancel();
-    await waitFor(() => expect(ai().stagingId).toBe(`proposal-${second.id}`));
-    expect(editor(second.id)?.getText()).toContain(noGrid ? "fresh" : "_");
-    await later();
-    expect(starts).toHaveBeenCalledTimes(2);
-    expect(editor(scene.id)?.getText()).toBe("Seed");
-    expect(editor(other.id)?.getText()).toBe("Other");
-    expect(ai().status).toBe("idle");
-  });
+      expect(starts).not.toHaveBeenCalled();
+      propose("insert", other.id);
+      await act(async () => read.release());
+      if (!grid) {
+        expect(ai().stagingId).toBe(`proposal-${other.id}`);
+        expect(starts).toHaveBeenCalledOnce();
+        expect(editor(other.id)?.getText()).toContain("_");
+        expect(editor(scene.id)?.getText()).toBe("Seed");
+        await later();
+      }
+      await waitFor(() => expect(ai().stagingId).toBe(`proposal-${scene.id}`));
+      expect(editor(scene.id)?.getText()).toContain("fresh");
+      expect(editor(other.id)?.getText()).toBe("Other");
+      await later();
+      expect(starts).toHaveBeenCalledTimes(grid ? 1 : 2);
+      expect(editor(scene.id)?.getText()).toBe("Seed");
+      expect(ai().status).toBe("idle");
+      grid?.cancel();
+    },
+  );
 }

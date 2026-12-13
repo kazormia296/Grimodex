@@ -20,7 +20,10 @@ import {
   collectQuiescenceParticipantRecovery,
   hasPendingQuiescenceParticipantsForScopes,
 } from "@/application/lifecycle/quiescenceParticipants";
-import { isGridBeatPending } from "@/features/editor/beat/gridBeatMutationQueue";
+import {
+  isGridBeatMutationRunning,
+  isGridBeatPending,
+} from "@/features/editor/beat/gridBeatMutationQueue";
 import {
   abComparisonRuns,
   aiUsage,
@@ -30,24 +33,22 @@ import {
   proseStaging,
   treeNodes,
 } from "@/db/schema";
-import { isAutoAcceptEnabled } from "@/features/agent-writes/autoAcceptGate";
-import { markProseDeferred } from "@/features/agent-writes/proseDeferral";
+import {
+  isAutoAcceptEnabled,
+  setAutoApplyUnapplied,
+} from "@/features/agent-writes/autoAcceptGate";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
-import { runGridBeatMutation } from "@/features/editor/beat/gridBeatMutationQueue";
-import { beginBeatStream } from "@/features/editor/beat/insertBeatStream";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import {
   documentKeyForEditor,
   encodeDocumentKey,
 } from "@/features/editor/document/documentKey";
-import {
-  discardAllRegisteredEditorDrafts,
-  saveDocument,
-} from "@/features/editor/editorSaveRegistry";
+import { discardAllRegisteredEditorDrafts } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { LinearSceneBlock } from "@/features/editor/LinearSceneBlock";
+import { getSplitSceneEditors } from "@/features/editor/inlineAi/editorDocumentRegistry";
 import { getInlineAiCommands } from "@/features/editor/inlineAi/inlineAiCommands";
 import { assertInlineAiPromptCanSend } from "@/features/editor/inlineAi/inlineAiPhaseBody";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
@@ -69,10 +70,7 @@ import { WorkspaceViewportProvider } from "@/runtime/workspaceViewportContext";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import { GridSceneCard } from "./GridSceneCard";
-import {
-  later,
-  registerGridBeatStagingCases,
-} from "./__tests__/gridBeatStagingCases";
+import { registerGridBeatStagingCases } from "./__tests__/gridBeatStagingCases";
 
 const streams: InlineAiStreamCallbacks[] = [];
 vi.mock("@/features/editor/inlineAi/inlineAiStreamLoader", () => ({
@@ -117,12 +115,9 @@ function latch() {
 let context: ReturnType<typeof latch> | undefined;
 let write: ReturnType<typeof latch> | undefined;
 let bodyWrite: ReturnType<typeof latch> | undefined;
-let proposalRead:
-  | (ReturnType<typeof latch> & { finalOnly?: boolean })
-  | undefined;
+let proposalRead: ReturnType<typeof latch> | undefined;
+const stageWrites = vi.fn();
 let failWrite: boolean;
-let failBodyWrite: boolean;
-let checkRead: (ReturnType<typeof latch> & { fail?: boolean }) | undefined;
 let beatRead: ReturnType<typeof latch> | undefined;
 const beatReads = vi.fn();
 const beatWrites = vi.fn();
@@ -138,27 +133,15 @@ async function invoke(
     };
   } = {},
 ) {
+  if (command.endsWith("_prose_stage")) stageWrites(command);
   if (command === "db_execute") {
-    if (
-      checkRead &&
-      args.sql?.includes("prose_staging") &&
-      args.params?.length === 2
-    ) {
-      checkRead.entered();
-      await checkRead.wait;
-      if (checkRead.fail) throw new Error("read failed");
-    }
     if (
       proposalRead &&
       args.sql?.includes("prose_staging") &&
       args.params?.includes(scene.id)
     ) {
       proposalRead.entered();
-      if (
-        !proposalRead.finalOnly ||
-        proposalRead.entered.mock.calls.length === 2
-      )
-        await proposalRead.wait;
+      if (proposalRead.entered.mock.calls.length === 2) await proposalRead.wait;
     }
     if (
       args.sql?.includes('"unplaced_beats_doc"') &&
@@ -195,22 +178,11 @@ async function invoke(
   if (command === "save_scene_body_bundle" && p) {
     bodyWrite?.entered();
     await bodyWrite?.wait;
-    if (failBodyWrite) return { ok: false, error: "write failed" };
     db.run(
-      "UPDATE tree_nodes SET content = ?, unplaced_beats_doc = ?, version = version + 1 WHERE id = ? AND project_id = ? AND version = ?",
-      [
-        p.contentJson,
-        p.unplacedBeatsDoc,
-        p.sceneId,
-        p.projectId,
-        p.baseVersion,
-      ],
+      "UPDATE tree_nodes SET content = ?, version = version + 1 WHERE id = ? AND project_id = ? AND version = ?",
+      [p.contentJson, p.sceneId, p.projectId, p.baseVersion],
     );
-    if (db.getRowsModified() !== 1)
-      return {
-        ok: false,
-        error: "scene content conflict or scene not found in project",
-      };
+    if (db.getRowsModified() !== 1) throw new Error("conflict");
     return success({
       placedBeatPreview: null,
       unplacedBeatPreview: null,
@@ -265,8 +237,9 @@ beforeEach(async () => {
   await i18next.changeLanguage("ja");
   streams.length = 0;
   starts.mockClear();
-  context = write = bodyWrite = proposalRead = checkRead = undefined;
-  failWrite = failBodyWrite = false;
+  stageWrites.mockClear();
+  context = write = bodyWrite = proposalRead = undefined;
+  failWrite = false;
   vi.spyOn(toast, "info");
   unsubscribe = useInlineAiStore.subscribe((state, prev) => {
     if (prev.status === "idle" && state.status === "generating")
@@ -350,15 +323,15 @@ afterEach(async () => {
     write?.release();
     bodyWrite?.release();
     proposalRead?.release();
-    checkRead?.release();
     staging().clear();
     ai().reset();
     discardAllAutoSaves();
     discardAllRegisteredEditorDrafts();
   });
   cleanup();
-  setCurrentWorkspaceIdentity(null);
   await act(async () => {});
+  for (const node of useTreeStore.getState().nodes)
+    setAutoApplyUnapplied(`proposal-${node.id}`, false);
   useCodexHighlightStore.getState().setMatchedEntryIds([]);
   useUnplacedBeatsStore.getState().resetForProject();
   useSettingsStore.getState().discardPending();
@@ -372,7 +345,7 @@ afterEach(async () => {
 function EditorFrame() {
   const { profile, ref } = useViewportProfile();
   return (
-    <div ref={ref} data-profile={profile} className="h-screen w-screen">
+    <div ref={ref} className="h-screen w-screen">
       <WorkspaceViewportProvider profile={profile}>
         <CenterContent />
       </WorkspaceViewportProvider>
@@ -520,9 +493,7 @@ it.each(["離脱直後", "破棄後"])(
   },
 );
 
-async function linearPair() {
-  const { useLinearEditorStore } =
-    await import("@/features/editor/linearEditorStore");
+function addOtherScene() {
   const other = makeNodeData({ id: "scene-2", projectId });
   insert(treeNodes, {
     id: other.id,
@@ -538,6 +509,13 @@ async function linearPair() {
     updatedAt: createdAt,
   });
   useTreeStore.setState({ nodes: [scene, other] });
+  return other;
+}
+
+async function linearPair() {
+  const { useLinearEditorStore } =
+    await import("@/features/editor/linearEditorStore");
+  const other = addOtherScene();
   const linear = useLinearEditorStore.getState;
   linear().setInlineAiOwner(null);
   async function block(id: string) {
@@ -690,54 +668,177 @@ it("Linear 二場面: A 実行中の B のコマンド・パレット送信と A
   expect(ai().sessionId).toBeNull();
 });
 
-it.each(["insert", "replace"])(
-  "中央の専用提案 %s: Grid 入力中は表示せず、挿入は解消後、置換は再開時だけ表示",
-  async (mode) => {
-    const center = await open();
-    const { input, change, cancel } = await add();
-    change();
-    act(() => {
-      body()!.commands.setTextSelection(1);
+function storeProposal(
+  mode: "insert" | "append" | "replace",
+  sceneId = scene.id,
+  text = "_",
+) {
+  const proposal = {
+    mode,
+    sceneId,
+    stagingId: `proposal-${sceneId}`,
+    text,
+    replaceFrom: 2,
+    replaceTo: 3,
+  };
+  insert(proseStaging, {
+    id: proposal.stagingId,
+    projectId,
+    sceneId,
+    baseVersion: 0,
+    status: "proposed",
+    createdAt,
+    proposedContent: JSON.stringify(proposal),
+  });
+  return proposal;
+}
+
+registerGridBeatStagingCases({
+  scene,
+  addOtherScene,
+  switchWorkspace() {
+    db.run("DELETE FROM prose_staging");
+    useWorkspaceStore.setState({
+      activeWorkspacePath: "/other.gdx",
+      workspaceOpenRevision: 2,
     });
-    insert(proseStaging, {
-      id: "p",
-      projectId,
-      sceneId: scene.id,
-      status: "proposed",
-      createdAt,
-      proposedContent: JSON.stringify({
-        mode,
-        text: "_",
-        replaceFrom: 2,
-        replaceTo: 3,
-      }),
-    });
-    await act(async () => staging().requestResurface(scene.id));
-    expect(input.value).toBe("new");
-    expect(starts).not.toHaveBeenCalled();
-    expect(body()?.getText()).toBe("Seed");
-    await act(async () => {
-      cancel();
-    });
-    if (mode === "replace") {
+    setCurrentWorkspaceIdentity({ path: "/other.gdx", openRevision: 2 });
+  },
+  EditorFrame,
+  add,
+  propose(mode, id) {
+    const proposal = storeProposal(mode, id);
+    act(() => staging().enqueue(proposal));
+    return proposal;
+  },
+  freshProposal: () => storeProposal("insert", scene.id, "fresh"),
+  starts,
+  holdFinalRead: () => (proposalRead = latch()),
+});
+
+for (const mode of ["insert", "append", "replace"] as const) {
+  it.each([
+    "入力中",
+    "変換中",
+    "確定中",
+    "未取消失敗",
+    "事前保存中に入力",
+    "分割準備中に入力",
+  ])(
+    `中央の専用提案 ${mode}: Grid %s は tryShow で開始せず、開き直すと一度だけ表示`,
+    async (order) => {
+      const center = await open();
+      const { input, change, cancel } = await add();
+      const preSave = order === "事前保存中に入力";
+      // タブは重複を除くため、同じ文書の実ペインをもう一つ登録する。
+      const peer =
+        order === "分割準備中に入力" ? render(<EditorFrame />) : null;
+      if (peer) {
+        await until(
+          () => getSplitSceneEditors(encodeDocumentKey(key)).length === 2,
+        );
+      } else if (preSave) {
+        act(() => {
+          body()!.commands.insertContentAt(1, "z");
+        });
+        bodyWrite = latch();
+      } else if (order === "変換中") fireEvent.compositionStart(input);
+      else change();
+      if (order === "確定中" || order === "未取消失敗") {
+        write = latch();
+        fireEvent.keyDown(input, { key: "Enter" });
+        await until(() => write?.entered.mock.calls.length);
+        if (order === "未取消失敗") {
+          failWrite = true;
+          await act(async () => write?.release());
+          expect(isGridBeatMutationRunning(scene.id)).toBe(false);
+        }
+      }
+      const proposal = storeProposal(mode);
+      if (order === "入力中") {
+        act(() => {
+          body()!.commands.setTextSelection(1);
+        });
+        await act(async () => staging().requestResurface(scene.id));
+      } else {
+        act(() => staging().enqueue(proposal));
+      }
+      if (peer) {
+        // 分割準備の saveDocument が返る前に Grid を開始する。
+        expect(staging().pending).toBe(proposal);
+        expect(starts).not.toHaveBeenCalled();
+        change();
+      } else if (preSave) {
+        await until(() => bodyWrite?.entered.mock.calls.length);
+        change();
+        await act(async () => bodyWrite?.release());
+      }
+      await act(async () => {});
+      expect(isGridBeatPending(scene.id)).toBe(true);
       expect(starts).not.toHaveBeenCalled();
-      expect(body()?.getText()).toBe("Seed");
+      expect(body()?.getText()).toBe(preSave ? "zSeed" : "Seed");
+      expect(input.value).toBe(order === "変換中" ? "" : "new");
+      expect(staging().pending).toBeNull();
+      expect(db.exec("SELECT status FROM prose_staging")[0].values).toEqual([
+        ["proposed"],
+      ]);
+      expect(stageWrites).not.toHaveBeenCalled();
+      if (order === "確定中") await act(async () => write?.release());
+      else if (order === "変換中") fireEvent.compositionEnd(input);
+      else cancel();
+      await until(() => !isGridBeatPending(scene.id));
+      peer?.unmount();
       center.unmount();
       render(<EditorFrame />);
-    }
-    await until(() => ai().status === "diffShown");
-    expect(ai().activeEditor).toBe(body());
-    expect(ai().stagingId).toBe("p");
-    expect(ai().mode).toBe(mode);
-    expect(body()?.getText()).toBe(mode === "insert" ? "_Seed" : "Se_ed");
-    expect(staging().pending).toBeNull();
-    expect(toast.info).not.toHaveBeenCalledWith(
-      i18next.t("inlineAi.gridBeatPending"),
-    );
-    expect(starts).toHaveBeenCalledExactlyOnceWith(encodeDocumentKey(key));
-    expect(streams).toHaveLength(0);
-  },
-);
+      await until(() => ai().status === "diffShown");
+      expect(ai().activeEditor).toBe(body());
+      expect(ai().stagingId).toBe(proposal.stagingId);
+      expect(ai().mode).toBe(mode === "replace" ? "replace" : "insert");
+      const text = preSave ? "zSeed" : "Seed";
+      if (mode === "append") expect(body()?.getText()).toBe(`${text}\n\n_`);
+      else {
+        const at = mode === "replace" ? 2 : ai().insertPos! - 1;
+        expect(body()?.getText()).toBe(
+          `${text.slice(0, at)}_${text.slice(at)}`,
+        );
+      }
+      expect(staging().pending).toBeNull();
+      expect(toast.info).not.toHaveBeenCalledWith(
+        i18next.t("inlineAi.gridBeatPending"),
+      );
+      expect(starts).toHaveBeenCalledExactlyOnceWith(encodeDocumentKey(key));
+      expect(stageWrites).not.toHaveBeenCalled();
+      expect(streams).toHaveLength(0);
+    },
+  );
+}
+
+it("中央の専用提案: 自動反映オン・版不変の直接 enqueue の追記も開き直すと一度だけ表示", async () => {
+  const center = await open();
+  act(() =>
+    useSettingsStore.getState().set("ai.autoAcceptBodyProposals", "true"),
+  );
+  expect(await isAutoAcceptEnabled(projectId)).toBe(true);
+  const grid = await add();
+  grid.change();
+  const proposal = storeProposal("append");
+  act(() => staging().enqueue(proposal));
+  expect(starts).not.toHaveBeenCalled();
+  expect(staging().pending).toBeNull();
+  expect(body()?.getText()).toBe("Seed");
+  grid.cancel();
+  center.unmount();
+  expect(db.exec("SELECT version FROM tree_nodes")[0].values).toEqual([[0]]);
+  expect(await isAutoAcceptEnabled(projectId)).toBe(true);
+  render(<EditorFrame />);
+  await until(() => ai().status === "diffShown");
+  expect(await isAutoAcceptEnabled(projectId)).toBe(true);
+  expect(ai().stagingId).toBe(proposal.stagingId);
+  expect(body()?.getText()).toBe("Seed\n\n_");
+  expect(starts).toHaveBeenCalledOnce();
+  expect(stageWrites).not.toHaveBeenCalled();
+  expect(streams).toHaveLength(0);
+});
 
 it.each([0, 1])("A/B 候補 %i 採用: Grid 先で開始・送信 0", async (index) => {
   await open();
@@ -777,491 +878,6 @@ it.each([0, 1])("A/B 候補 %i 採用: Grid 先で開始・送信 0", async (ind
   expect(body()?.getText()).toBe("Seed");
   cancel();
 });
-
-function propose(
-  mode: "insert" | "append" | "replace",
-  sceneId = scene.id,
-  text = "_",
-) {
-  const proposal = {
-    mode,
-    sceneId,
-    stagingId: `proposal-${sceneId}${text === "_" ? "" : text}`,
-    text,
-    replaceFrom: 2,
-    replaceTo: 3,
-  };
-  insert(proseStaging, {
-    id: proposal.stagingId,
-    projectId,
-    sceneId,
-    baseVersion: 0,
-    status: "proposed",
-    createdAt,
-    proposedContent: JSON.stringify(proposal),
-  });
-  act(() => staging().enqueue(proposal));
-  return proposal;
-}
-
-function freshProposal(sceneId = scene.id) {
-  db.run("DELETE FROM prose_staging WHERE scene_id = ?", [sceneId]);
-  insert(proseStaging, {
-    id: `proposal-${sceneId}`,
-    projectId,
-    sceneId,
-    status: "proposed",
-    createdAt,
-    proposedContent: JSON.stringify({ mode: "insert", text: "fresh" }),
-  });
-}
-
-function switchWorkspace() {
-  db.run("DELETE FROM prose_staging");
-  useWorkspaceStore.setState({
-    activeWorkspacePath: "/other.gdx",
-    workspaceOpenRevision: 2,
-  });
-  setCurrentWorkspaceIdentity({ path: "/other.gdx", openRevision: 2 });
-}
-
-function prepend() {
-  act(() => {
-    body()!.commands.insertContentAt(1, "z");
-  });
-}
-
-for (const mode of ["insert", "replace"] as const) {
-  it.each(["変換中", "確定中", "失敗", "印が最後", "列が最後", "事前保存中"])(
-    `中央の専用提案 ${mode}: %s の先着中は開始せず、置換は開き直すまで出さない`,
-    async (order) => {
-      const center = await open();
-      const { input, change, cancel } = await add();
-      if (order === "事前保存中") {
-        prepend();
-        bodyWrite = latch();
-      } else if (order === "変換中") fireEvent.compositionStart(input);
-      else change();
-      if (order === "確定中" || order === "失敗") {
-        write = latch();
-        fireEvent.keyDown(input, { key: "Enter" });
-        await until(() => write?.entered.mock.calls.length);
-        if (order === "失敗") {
-          failWrite = true;
-          await act(async () => write?.release());
-        }
-      }
-      const pending = propose(mode);
-      if (bodyWrite) {
-        await until(() => bodyWrite?.entered.mock.calls.length);
-        change();
-        await act(async () => bodyWrite?.release());
-      }
-      if (order === "列が最後" || order === "印が最後") {
-        const tail = latch();
-        const queued = runGridBeatMutation(scene.id, () => tail.wait);
-        const finish = () =>
-          act(async () => {
-            tail.release();
-            await queued;
-          });
-        try {
-          if (order === "列が最後") cancel();
-          else await finish();
-          await act(async () => {});
-          expect(starts).not.toHaveBeenCalled();
-          expect(body()?.getText()).toBe("Seed");
-        } finally {
-          if (order === "列が最後") await finish();
-          else cancel();
-        }
-      } else {
-        await act(async () => {});
-        expect(starts).not.toHaveBeenCalled();
-        expect(body()?.getText()).toBe(bodyWrite ? "zSeed" : "Seed");
-        expect(input.isConnected).toBe(true);
-        if (order === "確定中") await act(async () => write?.release());
-        else if (order === "変換中") fireEvent.compositionEnd(input);
-        else cancel();
-      }
-      if (mode === "replace") {
-        await act(async () => {});
-        expect(starts).not.toHaveBeenCalled();
-        expect(body()?.getText()).toBe(bodyWrite ? "zSeed" : "Seed");
-        center.unmount();
-        render(<EditorFrame />);
-      }
-      await until(() => ai().status === "diffShown");
-      expect(starts).toHaveBeenCalledExactlyOnceWith(encodeDocumentKey(key));
-      expect(ai().stagingId).toBe(pending.stagingId);
-      expect(body()?.getText()).toContain("_");
-      expect(body()?.getText().replace("_", "")).toBe(
-        bodyWrite ? "zSeed" : "Seed",
-      );
-      expect(staging().pending).toBeNull();
-      expect(streams).toHaveLength(0);
-    },
-  );
-
-  it.each(["note", "codex", "scene"] as const)(
-    `中央の専用提案 ${mode}: 別 workspace の同じ ID の %s に旧提案を入れない`,
-    async (kind) => {
-      const center = await open();
-      const grid = await add();
-      grid.change();
-      propose(mode);
-      expect(body()?.getText()).toBe("Seed");
-      center.unmount();
-      grid.cancel();
-      await act(async () => {});
-      expect(starts).not.toHaveBeenCalled();
-      grid.unmount();
-      switchWorkspace();
-      if (kind === "codex") {
-        insert(codexEntries, {
-          id: scene.id,
-          projectId,
-          type: "character",
-          name: "Entry",
-          content: doc("Other"),
-          summary: "",
-          aliases: "[]",
-          tagsCache: "[]",
-          version: 0,
-          contextMode: "always",
-          createdAt,
-          updatedAt: createdAt,
-        });
-        useTabStore.setState(useTabStore.getInitialState());
-        useTabStore.getState().openCodexTab(scene.id, "__base__");
-      } else if (kind === "note") {
-        db.run("UPDATE tree_nodes SET node_type = 'note', content = ?", [
-          doc("Other"),
-        ]);
-        useTreeStore.setState({ nodes: [{ ...scene, nodeType: "note" }] });
-      }
-      const view = render(<EditorFrame />);
-      const target = () =>
-        view.container.querySelector<HTMLElement & { editor: Editor }>(
-          `[data-editor-loaded-document-kind="${kind === "codex" ? "codex" : "tree"}"] .ProseMirror`,
-        )?.editor;
-      await until(() => target()?.isEditable || starts.mock.calls.length);
-      await act(async () => {});
-      expect(starts).not.toHaveBeenCalled();
-      expect(target()?.getText()).toBe(kind === "scene" ? "Seed" : "Other");
-      expect(staging().pending).toBeNull();
-      expect(streams).toHaveLength(0);
-    },
-  );
-
-  it(`中央の専用提案 ${mode}: 同じ面で世代交替後は同じ ID の新しい行だけ表示`, async () => {
-    await open();
-    const grid = await add();
-    grid.change();
-    propose(mode);
-    expect(starts).not.toHaveBeenCalled();
-    freshProposal();
-    act(() => {
-      body()!.commands.setTextSelection(1);
-    });
-    setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 2 });
-    await act(async () => {
-      grid.cancel();
-    });
-    await until(() => ai().status === "diffShown");
-    expect(starts).toHaveBeenCalledOnce();
-    expect(body()?.getText()).toBe("freshSeed");
-    expect(staging().pending).toBeNull();
-  });
-}
-
-it.each([
-  "先頭入力",
-  "事前保存中",
-  "保存後に再作成",
-  "事前保存失敗",
-  "Beat と重複",
-  "受理時も Beat 中",
-])("中央の置換: %s で動いた本文に旧座標を使わない", async (order) => {
-  const center = await open();
-  const grid = await add();
-  if (order === "事前保存中" || order === "事前保存失敗") {
-    prepend();
-    bodyWrite = latch();
-  } else grid.change();
-  if (order === "保存後に再作成") {
-    failWrite = true;
-    write = latch();
-    fireEvent.keyDown(grid.input, { key: "Enter" });
-    await until(() => write?.entered.mock.calls.length);
-    await act(async () => write?.release());
-    await act(async () => saveDocument(key));
-  }
-  const beat = order === "受理時も Beat 中" ? beginBeatStream(body()!) : null;
-  propose("replace");
-  if (bodyWrite) {
-    await until(() => bodyWrite?.entered.mock.calls.length);
-    grid.change();
-    failBodyWrite = order === "事前保存失敗";
-    if (failBodyWrite) prepend();
-    await act(async () => bodyWrite?.release());
-    failBodyWrite = false;
-  }
-  await act(async () => {});
-  expect(starts).not.toHaveBeenCalled();
-  const end = order === "Beat と重複" ? beginBeatStream(body()!) : beat;
-  if (end) grid.cancel();
-  if (order !== "事前保存失敗") prepend();
-  if (order === "保存後に再作成") {
-    await act(async () => saveDocument(key));
-    expect(db.exec("SELECT content FROM tree_nodes")[0].values[0][0]).toContain(
-      "zSeed",
-    );
-    expect(starts).not.toHaveBeenCalled();
-    const old = body();
-    center.unmount();
-    render(<EditorFrame />);
-    await until(() => body()?.isEditable && body() !== old);
-  }
-  await act(async () => {
-    if (end) end();
-    else grid.cancel();
-  });
-  if (order === "事前保存失敗") await act(async () => saveDocument(key));
-  expect(starts).not.toHaveBeenCalled();
-  expect(body()?.getText()).toBe(bodyWrite ? "zzSeed" : "zSeed");
-  expect(staging().pending).toBeNull();
-  expect(streams).toHaveLength(0);
-});
-
-function addOtherScene() {
-  const other = makeNodeData({ id: "scene-2", projectId });
-  insert(treeNodes, {
-    id: other.id,
-    projectId,
-    nodeType: "scene",
-    title: other.title,
-    version: 0,
-    content: doc("Other"),
-    unplacedBeatsDoc: "[]",
-    sortOrder: 1,
-    charCount: 5,
-    createdAt,
-    updatedAt: createdAt,
-  });
-  useTreeStore.setState({ nodes: [scene, other] });
-  return other;
-}
-
-registerGridBeatStagingCases({
-  scene,
-  addOtherScene,
-  switchWorkspace,
-  EditorFrame,
-  add,
-  propose,
-  freshProposal,
-  starts,
-  holdFinalRead: () => (proposalRead = { ...latch(), finalOnly: true }),
-});
-
-it("中央の失効再読込: 後から届き別場面の Grid で見送った提案を上書きしない", async () => {
-  const other = addOtherScene();
-  useTabStore.getState().openInSecondaryGroup(other.id);
-  const center = await open();
-  const second = () =>
-    center.container.querySelector<HTMLElement & { editor: Editor }>(
-      `[data-editor-loaded-document-id="${other.id}"] .ProseMirror`,
-    )?.editor;
-  await until(() => second()?.isEditable);
-  const first = await add();
-  first.change();
-  propose("replace");
-  expect(starts).not.toHaveBeenCalled();
-  setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 2 });
-  freshProposal();
-  proposalRead = latch();
-  first.cancel();
-  await until(() => proposalRead?.entered.mock.calls.length);
-  first.unmount();
-  const next = await add(other);
-  next.change();
-  act(() => {
-    second()!.commands.setTextSelection(1);
-  });
-  const nextProposal = propose("insert", other.id);
-  await act(async () => proposalRead?.release());
-  expect(ai().stagingId).toBe(`proposal-${scene.id}`);
-  expect(starts).toHaveBeenCalledOnce();
-  expect(second()?.getText()).toBe("Other");
-  await later();
-  next.cancel();
-  await until(() => ai().status === "diffShown");
-  expect(starts).toHaveBeenCalledTimes(2);
-  expect(ai().stagingId).toBe(nextProposal.stagingId);
-  expect(body()?.getText()).toBe("Seed");
-  expect(second()?.getText()).toBe("_Other");
-  expect(staging().pending).toBeNull();
-  expect(streams).toHaveLength(0);
-});
-
-async function enableAutoAccept() {
-  useSettingsStore.setState(({ cache }) => ({
-    cache: { ...cache, "ai.autoAcceptBodyProposals": "true" },
-  }));
-  expect(await isAutoAcceptEnabled(projectId)).toBe(true);
-}
-
-it.each(["見送り前", "見送り後", "解消直前に閉じる"])(
-  "中央の枠: %s、閉じた別場面の自動反映対象の直接追記も失わない",
-  async (order) => {
-    const other = addOtherScene();
-    await enableAutoAccept();
-    await open();
-    const grid = await add();
-    grid.change();
-    if (order === "見送り前") propose("append", other.id);
-    const x = propose("append");
-    if (order === "見送り後") propose("append", other.id);
-    if (order === "解消直前に閉じる") {
-      act(() => useTabStore.getState().openInSecondaryGroup(other.id));
-      const second = () =>
-        document.querySelector<HTMLElement & { editor: Editor }>(
-          `[data-editor-loaded-document-id="${other.id}"] .ProseMirror`,
-        )?.editor;
-      await until(() => second()?.isEditable);
-      const end = beginBeatStream(second()!);
-      propose("append", other.id);
-      act(() => useTabStore.getState().closeSecondaryTab(other.id));
-      await until(() => !second());
-      end();
-    }
-    expect(starts).not.toHaveBeenCalled();
-    expect(body()?.getText()).toBe("Seed");
-    grid.cancel();
-    await until(() => ai().stagingId === x.stagingId);
-    expect(body()?.getText()).toContain("_");
-    await later();
-    expect(starts).toHaveBeenCalledOnce();
-    await enableAutoAccept();
-    act(() => useTabStore.getState().openInSecondaryGroup(other.id));
-    await until(() => ai().stagingId === `proposal-${other.id}`);
-    expect(ai().activeEditor?.getText()).toContain("Other");
-    expect(ai().activeEditor?.getText()).toContain("_");
-    await later();
-    expect(starts).toHaveBeenCalledTimes(2);
-    expect(ai().status).toBe("idle");
-  },
-);
-
-it("中央の phone 投影: desktop と違う場面を選び、解消後に元の追記を出す", async () => {
-  const other = addOtherScene();
-  await enableAutoAccept();
-  await open();
-  const grid = await add();
-  grid.change();
-  const x = propose("append");
-  await page.viewport(390, 844);
-  await until(() => document.querySelector('[data-profile="phone"]'));
-  freshProposal(other.id);
-  act(() => useTreeStore.getState().setActiveScene(other.id));
-  await until(() => ai().stagingId === `proposal-${other.id}`);
-  expect(body()?.getText()).toContain("fresh");
-  expect(useTabStore.getState().activeTabId).toBe(scene.id);
-  await later();
-  await act(async () => {
-    grid.cancel();
-  });
-  expect(starts).toHaveBeenCalledOnce();
-  expect(body()?.getText()).toBe("Other");
-  act(() => useTreeStore.getState().setActiveScene(scene.id));
-  await until(() => ai().stagingId === x.stagingId);
-  expect(starts).toHaveBeenCalledTimes(2);
-  expect(body()?.getText()).toContain("_");
-});
-
-it.each([
-  "あとで",
-  "確定済み",
-  "削除",
-  "同一場面の後着",
-  "同一 ID の再読込",
-  "読込失敗",
-])("中央の復帰照合: %s", async (order) => {
-  await open();
-  const grid = await add();
-  grid.change();
-  const x = propose("insert");
-  if (order === "あとで") await markProseDeferred(x.stagingId);
-  if (order === "確定済み")
-    db.run("UPDATE prose_staging SET status = 'accepted'");
-  if (order === "削除") act(() => useTreeStore.setState({ nodes: [] }));
-  if (order === "同一場面の後着") propose("insert", scene.id, "new");
-  if (order === "読込失敗" || order === "同一 ID の再読込") {
-    checkRead = { ...latch(), fail: order === "読込失敗" };
-    if (checkRead.fail) checkRead.release();
-  }
-  expect(starts).not.toHaveBeenCalled();
-  await act(async () => {
-    grid.cancel();
-  });
-  if (checkRead) {
-    expect(checkRead.entered).toHaveBeenCalledOnce();
-    if (checkRead.fail) {
-      expect(starts).not.toHaveBeenCalled();
-      prepend();
-      prepend();
-      expect(checkRead.entered).toHaveBeenCalledOnce();
-      checkRead.fail = false;
-      await act(async () => runGridBeatMutation(scene.id, async () => {}));
-    } else {
-      await act(async () => staging().requestResurface(scene.id));
-      expect(ai().stagingId).toBe(x.stagingId);
-      await later();
-      await act(async () => checkRead?.release());
-    }
-  }
-  if (order === "同一場面の後着" || checkRead) {
-    expect(starts).toHaveBeenCalledOnce();
-    if (order === "同一場面の後着") expect(body()?.getText()).toContain("new");
-    if (ai().status !== "idle") await later();
-    expect(starts).toHaveBeenCalledOnce();
-  } else {
-    expect(starts).not.toHaveBeenCalled();
-    if (order !== "削除") expect(body()?.getText()).toBe("Seed");
-  }
-});
-
-it.each(["再入力", "別場面が表示中", "離脱", "作品交替"])(
-  "中央の復帰照合を保留 → %s → 旧応答は表示しない",
-  async (order) => {
-    await enableAutoAccept();
-    const other = addOtherScene();
-    useTabStore.getState().openInSecondaryGroup(other.id);
-    const center = await open();
-    const grid = await add();
-    grid.change();
-    const x = propose("append");
-    checkRead = latch();
-    grid.cancel();
-    await until(() => checkRead?.entered.mock.calls.length);
-    grid.unmount();
-    const again = order === "再入力" ? await add() : null;
-    again?.change();
-    if (order === "離脱") center.unmount();
-    if (order === "作品交替") switchWorkspace();
-    const y = order === "別場面が表示中" ? propose("insert", other.id) : null;
-    await act(async () => checkRead?.release());
-    expect(starts).toHaveBeenCalledTimes(y ? 1 : 0);
-    expect(ai().stagingId).toBe(y?.stagingId ?? null);
-    if (order === "作品交替") return;
-    if (order === "離脱") render(<EditorFrame />);
-    if (y) await later();
-    again?.cancel();
-    await until(() => ai().stagingId === x.stagingId);
-    expect(starts).toHaveBeenCalledTimes(y ? 2 : 1);
-  },
-);
 
 const oldBeats = JSON.stringify([
   {

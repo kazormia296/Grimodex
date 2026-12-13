@@ -1,5 +1,4 @@
 import { create } from "zustand";
-import { scope } from "@/features/editor/beat/gridBeatMutationQueue";
 import type { ProseStagingMode } from "./prose";
 
 export interface PendingProseProposal {
@@ -29,9 +28,6 @@ export interface PendingProseProposal {
 
 interface ProseStagingState {
   pending: PendingProseProposal | null;
-  pendingScope: string;
-  parked: Map<string, PendingProseProposal>;
-  park: () => void;
   resurfaceNonce: number;
   resurfaceSceneId: string | null;
   requestResurface: (sceneId: string) => void;
@@ -39,21 +35,8 @@ interface ProseStagingState {
   clear: () => void;
 }
 
-// 自動反映対象の直接追記は、場面を開き直しても通常の読込では出てこない。
-const parkedProse = new Map<string, PendingProseProposal>();
-function keep({ pending, pendingScope }: ProseStagingState) {
-  if (!pending || pendingScope !== scope(pending.sceneId)) return;
-  if (pending.mode !== "replace") parkedProse.set(pendingScope, pending);
-}
-
-export const useProseStagingStore = create<ProseStagingState>((set, get) => ({
+export const useProseStagingStore = create<ProseStagingState>((set) => ({
   pending: null,
-  pendingScope: "",
-  parked: parkedProse,
-  park() {
-    keep(get());
-    get().clear();
-  },
   resurfaceNonce: 0,
   resurfaceSceneId: null,
   requestResurface(sceneId) {
@@ -63,11 +46,7 @@ export const useProseStagingStore = create<ProseStagingState>((set, get) => ({
     }));
   },
   enqueue(proposal) {
-    const pendingScope = scope(proposal.sceneId);
-    if (get().pendingScope !== pendingScope) keep(get());
-    if (parkedProse.get(pendingScope)?.stagingId === proposal.stagingId)
-      parkedProse.delete(pendingScope);
-    set({ pending: proposal, pendingScope });
+    set({ pending: proposal });
   },
   clear() {
     set({ pending: null });
