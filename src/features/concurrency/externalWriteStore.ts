@@ -14,6 +14,8 @@ import {
   subscribeExternalDocumentReloads,
 } from "@/lib/externalDocumentReloadRegistry";
 
+export const RETIRED_SAVE_OP_TYPE = "scene.retired-save";
+
 type DocumentReference = string | DocumentKey;
 
 export function externalDocumentStateKey(document: DocumentReference): string {
@@ -63,13 +65,20 @@ export const useExternalWriteStore = create<ExternalWriteState>((set, get) => ({
     const key = externalDocumentStateKey(
       conflict.documentKey ?? conflict.sceneId,
     );
-    const exists = get().conflicts.some(
+    const { conflicts } = get();
+    const index = conflicts.findIndex(
       (candidate) =>
         externalDocumentStateKey(candidate.documentKey ?? candidate.sceneId) ===
         key,
     );
-    if (exists) return;
-    set((s) => ({ conflicts: [...s.conflicts, conflict] }));
+    const replace =
+      conflicts[index]?.opType === RETIRED_SAVE_OP_TYPE &&
+      conflict.opType !== RETIRED_SAVE_OP_TYPE;
+    if (index !== -1 && !replace) return;
+    const next = [...conflicts];
+    if (replace) next[index] = conflict;
+    else next.push(conflict);
+    set({ conflicts: next });
     registerExternalEditConflict(key, {
       documentId: conflict.documentKey?.id ?? conflict.sceneId,
       documentKind: conflict.documentKey?.kind ?? null,
