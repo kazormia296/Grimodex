@@ -536,6 +536,56 @@ it("再編集の読込中に前の取消が成功しても新しい欄の参加�
   await checkAi(false);
 });
 
+for (const confirm of ["Enter", "blur", "静止"]) {
+  it.each(["再試行", "破棄"])(
+    `読込が重なる再編集: 無入力の${confirm}確定が失敗したら%sまで解放しない`,
+    async (resolve) => {
+      const view = grid(false);
+      const first = await view.edit("new");
+      const saving = latch();
+      const reopening = latch();
+      for (const gate of [saving, reopening]) {
+        reads.mockImplementationOnce(async () => {
+          await gate.wait;
+          return row();
+        });
+      }
+      const fail = holdWrite(true);
+      reads.mockClear();
+      press(first, "Enter");
+      await waitFor(() => expect(reads).toHaveBeenCalledOnce());
+      press(first, "Escape");
+      view.open();
+      expect(reads).toHaveBeenCalledTimes(2);
+      await act(async () => saving.release());
+      expect(writes).toHaveBeenCalledOnce();
+      await act(async () => reopening.release());
+      const next = view.field()!;
+      expect(next.value).toBe("new");
+      if (confirm === "Enter") press(next, "Enter");
+      if (confirm === "blur") fireEvent.blur(next);
+      const pending =
+        confirm === "静止" ? expect(flush()).rejects.toThrow() : null;
+      await fail();
+      await pending;
+      expect(isGridBeatMutationRunning(scene.id)).toBe(false);
+      expect(recovery()).toMatchObject([{ text: "new" }]);
+      expect(next.value).toBe("new");
+      await checkAi(true);
+      await act(async () => {
+        press(next, resolve === "再試行" ? "Enter" : "Escape");
+      });
+      expect(recovery()).toEqual([]);
+      expect(view.field()).toBeNull();
+      expect(writes).toHaveBeenCalledTimes(resolve === "再試行" ? 2 : 1);
+      expect(JSON.parse(row().unplacedBeatsDoc)[0].content[0].text).toBe(
+        resolve === "再試行" ? "new" : "old",
+      );
+      await checkAi(false);
+    },
+  );
+}
+
 it("旧取消の失敗で再編集分と別欄の印を外さない", async () => {
   const a = grid(false);
   const old = await a.edit("first");

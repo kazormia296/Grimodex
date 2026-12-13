@@ -478,6 +478,7 @@ function BeatListItem({
   ): Promise<void> {
     if (!editingRef.current) return;
     const cancelled = field.mark.cancelled;
+    field.update();
     await draftController.save(options).finally(field.settled);
     if (field.mark.cancelled !== cancelled) return;
     endEditingSession();

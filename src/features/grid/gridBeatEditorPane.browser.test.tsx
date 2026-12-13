@@ -35,6 +35,7 @@ import {
 } from "@/features/editor/document/documentKey";
 import { discardAllRegisteredEditorDrafts } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { LinearSceneBlock } from "@/features/editor/LinearSceneBlock";
 import { getInlineAiCommands } from "@/features/editor/inlineAi/inlineAiCommands";
 import { assertInlineAiPromptCanSend } from "@/features/editor/inlineAi/inlineAiPhaseBody";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
@@ -427,6 +428,176 @@ it.each(["離脱直後", "破棄後"])(
     expect(ai().activeEditor).toBeNull();
   },
 );
+
+async function linearPair() {
+  const { useLinearEditorStore } =
+    await import("@/features/editor/linearEditorStore");
+  const other = makeNodeData({ id: "scene-2", projectId });
+  insert(treeNodes, {
+    id: other.id,
+    projectId,
+    nodeType: "scene",
+    title: other.title,
+    version: 0,
+    content: doc("Other"),
+    unplacedBeatsDoc: "[]",
+    sortOrder: 1,
+    charCount: 5,
+    createdAt,
+    updatedAt: createdAt,
+  });
+  useTreeStore.setState({ nodes: [scene, other] });
+  const linear = useLinearEditorStore.getState;
+  linear().setInlineAiOwner(null);
+  async function block(id: string) {
+    const view = render(
+      <LinearSceneBlock
+        sceneId={id}
+        isMounted
+        isActive={id === scene.id}
+        placeholderHeight={300}
+        onHeightChange={() => {}}
+        onFocus={() => {}}
+      />,
+    );
+    await until(() => linear().editorsById[id]?.isEditable);
+    const editor = linear().editorsById[id];
+    function slash(commandId = "continue") {
+      const command = getInlineAiCommands().find((cmd) => cmd.id === commandId);
+      fireEvent(
+        editor.view.dom,
+        new CustomEvent("inlineai:slash-command", {
+          detail: { command },
+        }),
+      );
+    }
+    return { id, editor, slash, unmount: view.unmount };
+  }
+  const a = await block(other.id);
+  const b = await block(scene.id);
+  function owner() {
+    return linear().inlineAiOwnerSceneId;
+  }
+  async function holdContext(target: typeof a) {
+    context = latch();
+    useCodexHighlightStore.getState().setMatchedEntryIds(["matched-id"]);
+    target.slash();
+    await until(() => context?.entered.mock.calls.length);
+    useCodexHighlightStore.getState().setMatchedEntryIds([]);
+  }
+  return { a, b, owner, holdContext };
+}
+
+async function finishLinear() {
+  await act(async () => {
+    streams[0].onTextDelta("+");
+    streams[0].onDone({
+      stopReason: "end_turn",
+      inputTokens: null,
+      outputTokens: null,
+    });
+  });
+  expect(ai().status).toBe("diffShown");
+}
+
+it.each(["採用", "却下", "離脱"])(
+  "Linear 二場面: A 保留 → Grid で B 拒否 → A 開始後の%s",
+  async (action) => {
+    const { a, b, owner, holdContext } = await linearPair();
+    await holdContext(a);
+    const { change, cancel } = await add();
+    change();
+    b.slash();
+    await until(() => vi.mocked(toast.info).mock.calls.length);
+    blocked();
+    expect.soft(owner()).not.toBe(b.id);
+    await act(async () => context?.release());
+    await until(() => streams.length === 1);
+    expect(starts).toHaveBeenCalledOnce();
+    expect(ai().activeEditor === a.editor).toBe(true);
+    expect.soft(owner()).toBe(a.id);
+    if (action === "離脱") {
+      const signal = ai().abortController!.signal;
+      a.unmount();
+      expect.soft(signal.aborted).toBe(true);
+    } else {
+      await finishLinear();
+      expect(a.editor.getText()).toContain("+");
+      const label = action === "採用" ? "inlineAi.accept" : "inlineAi.reject";
+      fireEvent.click(screen.getByText(i18next.t(label)));
+      expect.soft(a.editor.getText().includes("+")).toBe(action === "採用");
+    }
+    expect(b.editor.getText()).toBe("Seed");
+    expect(ai().status).toBe("idle");
+    expect(ai().sessionId).toBeNull();
+    expect(ai().activeEditor).toBeNull();
+    expect(owner()).toBeNull();
+    cancel();
+  },
+);
+
+it("Linear 二場面: Grid なしなら先に開始した B を遅い A が奪わない", async () => {
+  const { a, b, owner, holdContext } = await linearPair();
+  await holdContext(a);
+  b.slash();
+  await until(() => streams.length === 1);
+  const session = ai().sessionId;
+  await act(async () => context?.release());
+  a.unmount();
+  expect(starts).toHaveBeenCalledOnce();
+  expect(streams).toHaveLength(1);
+  expect(ai().sessionId).toBe(session);
+  expect(ai().activeEditor === b.editor).toBe(true);
+  expect(owner()).toBe(b.id);
+  b.unmount();
+  expect(ai().sessionId).toBeNull();
+});
+
+it("Linear 二場面: B の遅い Grid 拒否と離脱は実行中の A を解放しない", async () => {
+  const { a, b, owner, holdContext } = await linearPair();
+  const { change, cancel } = await add();
+  change();
+  await holdContext(b);
+  a.slash();
+  await until(() => streams.length === 1);
+  const session = ai().sessionId;
+  await act(async () => context?.release());
+  expect(toast.info).toHaveBeenCalledWith(
+    i18next.t("inlineAi.gridBeatPending"),
+  );
+  b.unmount();
+  expect(starts).toHaveBeenCalledOnce();
+  expect(streams).toHaveLength(1);
+  expect(ai().sessionId).toBe(session);
+  expect(ai().activeEditor === a.editor).toBe(true);
+  expect(owner()).toBe(a.id);
+  cancel();
+});
+
+it("Linear 二場面: A 実行中の B のコマンド・パレット送信と A の再試行", async () => {
+  const { a, b, owner } = await linearPair();
+  b.slash("describe");
+  const submit = await screen.findByText("▶");
+  a.slash();
+  await until(() => streams.length === 1);
+  const session = ai().sessionId;
+  b.slash();
+  expect(toast.info).toHaveBeenCalledWith(i18next.t("inlineAi.sessionBusy"));
+  fireEvent.click(submit);
+  expect(starts).toHaveBeenCalledOnce();
+  expect(ai().sessionId).toBe(session);
+  expect(owner()).toBe(a.id);
+  await finishLinear();
+  fireEvent.click(screen.getByText(`↺ ${i18next.t("common.retry")}`));
+  await until(() => streams.length === 2);
+  expect(starts).toHaveBeenCalledTimes(2);
+  expect(ai().sessionId).not.toBe(session);
+  expect(ai().activeEditor === a.editor).toBe(true);
+  expect(a.editor.getText()).toBe("Other");
+  expect(owner()).toBe(a.id);
+  a.unmount();
+  expect(ai().sessionId).toBeNull();
+});
 
 it.each(["insert", "replace"])(
   "中央の専用提案 %s: Grid 入力中でも tryShow で一度だけ表示",
