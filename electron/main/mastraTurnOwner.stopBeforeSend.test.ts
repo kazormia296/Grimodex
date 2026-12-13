@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
 import { parseMastraAgentTurnStartResult } from "../shared/mastraAgentTurnWire.js";
 import { deferred } from "../test-fixtures/deferred.js";
+import { createAgentLanguageModel } from "./mastra/agentLanguageModel.js";
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
 import type {
   MemoryStepInput,
@@ -160,6 +161,38 @@ it.each([
     expect(result.loopResult.toolCallRecords).toEqual([records[0]]);
   },
 );
+
+it("Stop before a memory read between sends remains a cancellation", async () => {
+  const h = fixture([], "", {
+    ...memoryRun(),
+    loadRuntime: async () => ({
+      createMastraAgentRuntime: () => ({
+        async runTurn(input) {
+          const memory = input.memory!;
+          expect(memory.durableRun?.runId).toBe("trusted-run");
+          const { model } = createAgentLanguageModel({
+            ...input,
+            originalTools: [],
+            fixedRequestOptions: input,
+          });
+          await model.doGenerate({
+            prompt: [
+              { role: "system", content: input.instructions },
+              { role: "user", content: [{ type: "text", text: "start" }] },
+            ],
+          });
+          expect(h.stop()).toBe(true);
+          await memory.backend.memoryResourceRead({
+            operation: "get",
+            projectId: memory.projectId,
+          });
+        },
+      }),
+    }),
+  });
+  await expect(h.start()).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
+  expect(h.sends()).toBe(1);
+});
 
 it("S3: Stop before the first send remains a cancellation", async () => {
   const h = setup("first");

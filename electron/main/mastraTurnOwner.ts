@@ -439,6 +439,7 @@ interface Turn {
   readInFlight: number;
   /** Resolvers waiting for `readInFlight` to reach 0. */
   readIdleWaiters: (() => void)[];
+  followUpSendPending: boolean;
   /** The live handle may already belong to the next send. */
   completed: {
     executionId: string;
@@ -957,6 +958,7 @@ export function createMastraTurnOwner(
         // A forced abort already closed the execution: the late completion is dropped.
         if (turn.forcedCause !== null) return;
         await inner.complete(handle, completion);
+        turn.followUpSendPending = false;
         turn.completed = {
           executionId: handle.executionId,
           response: completion.response,
@@ -1614,6 +1616,7 @@ export function createMastraTurnOwner(
       nativeInFlight: 0,
       readInFlight: 0,
       readIdleWaiters: [],
+      followUpSendPending: false,
       completed: null,
       finished: false,
       slotReleased: false,
@@ -2095,6 +2098,7 @@ export function createMastraTurnOwner(
         prepareSend: (auditRequest, ctx) => {
           if (ctx.sendIndex > 0 && turn.userStop)
             throw new MastraAgentLoopStopped();
+          turn.followUpSendPending = ctx.sendIndex > 0;
           turn.assertCurrentMemoryRun?.();
 
           let messages = auditRequest.messages;
@@ -2382,7 +2386,9 @@ export function createMastraTurnOwner(
         findAgentLoopStopped(error) ||
         (turn.userStop &&
           turn.completed !== null &&
-          (overflow !== null || hasTurnError(error, MastraTurnCancelled)));
+          (overflow !== null ||
+            (turn.followUpSendPending &&
+              hasTurnError(error, MastraTurnCancelled))));
       if (loopStopped && turn.forcedCause === null) {
         if (turn.completed === null) throw endError(turn, error);
         // Stop can skip the adapter's onToolResult after a successful write.

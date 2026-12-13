@@ -65,9 +65,11 @@ export function fixture(
     input: object;
   }[] = writes,
   secondText = "",
-  memory: Pick<
-    MastraTurnOwnerOptions,
-    "memoryOwner" | "memoryRunRecorder"
+  overrides: Partial<
+    Pick<
+      MastraTurnOwnerOptions,
+      "memoryOwner" | "memoryRunRecorder" | "loadRuntime"
+    >
   > = {},
 ) {
   const context = {
@@ -145,7 +147,6 @@ export function fixture(
     ),
   );
   const owner = createMastraTurnOwner({
-    ...memory,
     open: true,
     backend,
     appVersion: "test",
@@ -158,6 +159,7 @@ export function fixture(
       isIssuedCallerIdentity: (identity) => identity === context.callerIdentity,
     },
     loadRuntime: () => import("./mastra/agentRuntime.js"),
+    ...overrides,
     issueWriteCapabilities,
     agentAuthorityRequestId,
     bindWriteCapability: consumeAndBindAgentAuthorityCapability,
