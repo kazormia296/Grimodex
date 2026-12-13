@@ -10,6 +10,7 @@ import {
   setCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
+import { _resetRetainedEditorRecoveryDraftsForTests } from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
 import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
@@ -245,9 +246,11 @@ export async function holdWriteResponse(
 
 const workspaceBeforeTests = getCurrentWorkspaceIdentity();
 afterEach(() => {
+  // 先に閉じると失敗した保存が再開し、bridge を外した後まで続いてしまう。
   discardAllAutoSaves();
   useInlineAiStore.getState().reset();
   cleanup();
+  _resetRetainedEditorRecoveryDraftsForTests();
   _resetDocumentSaveCoordinatorForTests();
   useEditorSessionStore.getState().resetForProject();
   useUnplacedBeatsStore.setState({ sceneBeats: {} });
