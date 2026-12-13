@@ -100,7 +100,8 @@ export async function saveUnplacedBeatDraftFromGrid(
       });
     }
 
-    const unplacedBeatsDoc = JSON.stringify(store.getBeats(sceneId));
+    const beats = store.getBeats(sceneId);
+    const unplacedBeatsDoc = JSON.stringify(beats);
     let unplacedBeatPreview: string | null;
     let unplacedBeatIds: string[] | undefined;
     let contentVersion: number;
@@ -120,6 +121,7 @@ export async function saveUnplacedBeatDraftFromGrid(
       to: contentVersion,
       unplacedBeatsDoc,
     });
+    if (store.getBeats(sceneId) !== beats) return;
     useTreeStore.getState().setNodePreview(sceneId, {
       unplaced: unplacedBeatPreview,
       unplacedBeatIds,
