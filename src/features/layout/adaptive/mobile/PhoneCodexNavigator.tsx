@@ -45,6 +45,7 @@ export function PhoneCodexNavigator({
   const [localSelectedId, setLocalSelectedId] = useState<string | null>(null);
   const [typeDraft, setTypeDraft] = useState("");
   const [summaryDraft, setSummaryDraft] = useState("");
+  const typeBaseRef = useRef("");
   const summaryBaseRef = useRef("");
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(false);
@@ -64,7 +65,8 @@ export function PhoneCodexNavigator({
 
   useEffect(() => {
     const current = selectedRef.current;
-    setTypeDraft(current?.type ?? "");
+    typeBaseRef.current = current?.type ?? "";
+    setTypeDraft(typeBaseRef.current);
     summaryBaseRef.current = summaryDisplay(current?.summary);
     setSummaryDraft(summaryBaseRef.current);
     setSaving(false);
@@ -76,11 +78,15 @@ export function PhoneCodexNavigator({
     const entryId = selected.id;
     const edits: PhoneCodexEntryEdits = { type: typeDraft };
     if (summaryDraft !== summaryBaseRef.current) edits.summary = summaryDraft;
+    setSaveError(false);
+    if (typeDraft === typeBaseRef.current && edits.summary === undefined) {
+      return;
+    }
+
     const requestGeneration = saveGenerationRef.current + 1;
     saveGenerationRef.current = requestGeneration;
     savingRef.current = true;
     setSaving(true);
-    setSaveError(false);
     try {
       const saved = await onSaveEntry(entryId, edits);
       if (
@@ -93,7 +99,7 @@ export function PhoneCodexNavigator({
         setSaveError(true);
         return;
       }
-      setTypeDraft(edits.type);
+      typeBaseRef.current = edits.type;
       if (edits.summary !== undefined) summaryBaseRef.current = edits.summary;
     } catch {
       if (

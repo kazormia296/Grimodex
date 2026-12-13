@@ -864,33 +864,39 @@ it("can save after undo, redo, and undo in succession", async () => {
   expectSaved(4, 4, { content: row().content });
 });
 
-it.each(["type form", "ruby registration"] as const)(
+it.each([
+  ["type form", { type: "location", summary: "" }],
+  ["type form without summary", { type: "location" }],
+  ["ruby registration", null],
+] as const)(
   "announces undo and redo from %s to the open renderers",
-  async (operation) => {
+  async (_, edits) => {
     mount();
     await openDetail(1);
     await act(async () => {
       const store = useCodexStore.getState();
-      const saved =
-        operation === "type form"
-          ? await store.saveTypeAndSummary(entry.id, { type: "location" })
-          : await store.registerRubyReading(
-              entry.id,
-              "original alias",
-              "ruby reading",
-            );
+      const saved = edits
+        ? await store.saveTypeAndSummary(entry.id, edits)
+        : await store.registerRubyReading(
+            entry.id,
+            "original alias",
+            "ruby reading",
+          );
       expect(saved).toBe(true);
       store.setSelectedEntry(null);
     });
     await openDetail(1);
     await openCenter(1);
     await undo();
-    if (operation === "type form")
+    if (edits) {
       expect(screen.getByTestId("codex-detail-type")).toHaveTextContent(
         t("codex.character"),
       );
-    else expect(row().readings).toBe(entry.readings);
+      expect(log[0].sent).toStrictEqual(edits);
+      expect(log[1].sent).toStrictEqual({ type: "character" });
+    } else expect(row().readings).toBe(entry.readings);
     await replay("redo");
+    if (edits) expect(log[2].sent).toStrictEqual({ type: "location" });
     await edit("summary");
     await flush();
     expectSaved(3, 3, { summary: draft });

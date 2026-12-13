@@ -728,13 +728,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     if (!before) return false;
 
     const patch: typeof data = { type: data.type };
-    const changedFields: Array<"type" | "summary"> = [];
-    if (data.type !== before.type) changedFields.push("type");
-    if (data.summary !== undefined) {
-      patch.summary = data.summary;
-      changedFields.push("summary");
-    }
-    if (changedFields.length === 0) return true;
+    if (data.summary !== undefined) patch.summary = data.summary;
 
     const authority = captureMutationAuthority(
       getCurrentProjectId(),
@@ -789,19 +783,22 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     if (!isCurrentMutationAuthority(authority)) return true;
     syncUpdatedEntry(updated);
 
-    const changedPatch: StructuralPatch = {};
-    const undoPatch: StructuralPatch = {};
-    if (changedFields.includes("type")) {
-      changedPatch.type = patch.type;
-      undoPatch.type = before.type;
-    }
-    if (changedFields.includes("summary")) {
-      changedPatch.summary = patch.summary;
-      undoPatch.summary = before.summary;
-    }
-
     if (!useGlobalHistoryStore.getState().isReplaying) {
-      const redoPatch = { ...changedPatch };
+      const changedPatch: StructuralPatch = {};
+      if (patch.type !== before.type) changedPatch.type = patch.type;
+      if (
+        patch.summary !== undefined &&
+        patch.summary !== (before.summary ?? "")
+      ) {
+        changedPatch.summary = patch.summary;
+      }
+      // 同値でも版は進むので、前の段へ版を引き継ぐために書いた項目を履歴に残す。
+      const redoPatch: StructuralPatch =
+        Object.keys(changedPatch).length === 0 ? patch : changedPatch;
+      const undoPatch: StructuralPatch = {};
+      if (redoPatch.type !== undefined) undoPatch.type = before.type;
+      if (redoPatch.summary !== undefined) undoPatch.summary = before.summary;
+
       const receipt = updated.__writeReceipt;
       const undoWrite = codexHistoryWriteLease("undo", receipt);
       const redoWrite = codexHistoryWriteLease("redo", receipt);
@@ -810,11 +807,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         id,
         before,
         updated,
-        changedPatch,
+        redoPatch,
       );
       useGlobalHistoryStore.getState().push({
         kind: "codex",
-        label: labelForPatch(changedPatch),
+        label: labelForPatch(redoPatch),
         entityId: id,
         async undo() {
           const restored = await updateCodexEntry(projectId, id, undoPatch, {
@@ -824,7 +821,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           if (!restored) return;
           versions.undone(restored);
           undoWrite.committed();
-          syncUpdatedEntry(restored, undoPatch);
+          syncUpdatedEntry(restored, changedPatch);
         },
         async redo() {
           const baseVersion = versions.redoBase();
@@ -839,7 +836,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           if (!reapplied) return;
           versions.redone(reapplied);
           redoWrite.committed();
-          syncUpdatedEntry(reapplied, redoPatch);
+          syncUpdatedEntry(reapplied, changedPatch);
         },
       });
     }

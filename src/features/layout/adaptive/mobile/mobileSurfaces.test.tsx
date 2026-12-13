@@ -144,6 +144,32 @@ describe("phone surfaces", () => {
     return { type, summary, save, onSaveEntry };
   }
 
+  it("未編集のときも、種別だけ変えて元に戻したときも保存しない", async () => {
+    const { type, save, onSaveEntry } = openCodexForm();
+    await save();
+    expect(onSaveEntry).not.toHaveBeenCalled();
+    fireEvent.change(type, { target: { value: "location" } });
+    fireEvent.change(type, { target: { value: "character" } });
+    await save();
+    expect(onSaveEntry).not.toHaveBeenCalled();
+  });
+
+  it("失敗後に直近の保存値へ戻して保存すると、再送せず失敗表示を消す", async () => {
+    const { type, summary, save, onSaveEntry } = openCodexForm();
+    fireEvent.change(type, { target: { value: "location" } });
+    await save();
+    onSaveEntry.mockResolvedValue(false);
+    fireEvent.change(type, { target: { value: "character" } });
+    await save();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    fireEvent.change(type, { target: { value: "location" } });
+    await save();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(onSaveEntry).toHaveBeenCalledTimes(2);
+    expect(type).toHaveValue("location");
+    expect(summary).toHaveValue("主人公");
+  });
+
   it("種別と概要を一緒に保存し、入力した前後の空白も残す", async () => {
     const { type, summary, save, onSaveEntry } = openCodexForm();
     fireEvent.change(type, { target: { value: "location" } });

@@ -854,14 +854,15 @@ describe("codexStore", () => {
     );
 
     it.each([
-      ["甲\r\n乙", "甲\n乙"],
-      ["甲", "甲"],
-    ])(
-      "保存後に古い一覧が届いても、打ち直した概要の版競合を成功扱いしない (%#)",
-      async (original, summary) => {
+      ["甲", "location", { type: "character" }],
+      ["甲\r\n乙", "character", { type: "character", summary: "甲\n乙" }],
+      ["甲", "character", { type: "character", summary: "甲" }],
+    ] as const)(
+      "保存後に古い一覧が届いても、戻した種別や概要の版競合を成功扱いしない (%#)",
+      async (original, type, edits) => {
         const before = { ...mockEntry, summary: original, version: 1 };
-        const updated = { ...before, summary: "丙", version: 2 };
-        const { id, type } = before;
+        const updated = { ...before, type, summary: "丙", version: 2 };
+        const { id } = before;
         useCodexStore.setState({ entries: [before], selectedEntry: before });
         let release!: (entries: CodexEntry[]) => void;
         mockListCodexEntries.mockReturnValueOnce(
@@ -885,16 +886,16 @@ describe("codexStore", () => {
             if (opts?.baseVersion === 1) {
               throw new CodexVersionConflictError(entryId);
             }
-            return { ...updated, summary, version: 3 };
+            return { ...updated, ...edits, version: 3 };
           },
         );
-        const saved = await saveTypeAndSummary(id, { type, summary });
+        const saved = await saveTypeAndSummary(id, edits);
         expect.soft(saved).toBe(false);
         expect(mockUpdateCodexEntry).toHaveBeenNthCalledWith(
           2,
           "default-project",
           id,
-          { type, summary },
+          edits,
           { baseVersion: 1 },
         );
       },
@@ -1443,6 +1444,24 @@ describe("codexStore", () => {
       await replay("redo");
       expect(row).toMatchObject({ name: "A", type: "location", summary: "B" });
     });
+
+    it.each([{ type: "location" }, { type: "location", summary: "古い要約" }])(
+      "同値の保存も渡した項目で履歴に積み、前の段へ版を引き継ぐ (%#)",
+      async (edits) => {
+        const store = useCodexStore.getState();
+        await store.update("codex-1", { type: "location" });
+        await store.saveTypeAndSummary("codex-1", edits);
+        expect(row?.version).toBe(5);
+        await replay("undo");
+        expect(mockUpdateCodexEntry.mock.calls[2][2]).toStrictEqual(edits);
+        await replay("undo");
+        expect(row).toMatchObject({ type: "character", version: 7 });
+        await replay("redo");
+        await replay("redo");
+        expect(mockUpdateCodexEntry.mock.calls[5][2]).toStrictEqual(edits);
+        expect(row).toMatchObject({ ...edits, version: 9 });
+      },
+    );
 
     it("取り消し後の新しい C を戻してから A も取り消せる", async () => {
       await useCodexStore.getState().update("codex-1", { name: "A" });
