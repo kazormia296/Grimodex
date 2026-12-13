@@ -23,6 +23,13 @@ const editor = (id: string) =>
 const ready = (id: string) =>
   waitFor(() => expect(editor(id)?.isEditable).toBe(true), { timeout: 3500 });
 
+export async function later() {
+  const button = await screen.findByRole("button", {
+    name: i18next.t("inlineAi.defer"),
+  });
+  await act(async () => fireEvent.click(button));
+}
+
 // gridBeatEditorPane の実中央・Grid・メモリ内 SQLite を共用する。
 export function registerGridBeatStagingCases({
   scene,
@@ -61,8 +68,8 @@ export function registerGridBeatStagingCases({
       await ready(other.id);
       const grid = await add(other);
       grid.change();
-      const pending = propose("insert", other.id);
-      expect(staging().pending).toBe(pending);
+      propose("insert", other.id);
+      expect(editor(other.id)?.getText()).toBe("Other");
       center.unmount();
       grid.cancel();
       grid.unmount();
@@ -87,48 +94,65 @@ export function registerGridBeatStagingCases({
     },
   );
 
-  it.each(["読込前", "最終 DB 照合中"])(
-    "中央の別場面 pending が%sに初めて Grid 延期になっても保持し、決定後に再読込",
-    async (order) => {
-      const other = addOtherScene();
-      render(<EditorFrame />);
-      await ready(scene.id);
-      const grid = await add(other);
-      grid.change();
-      const pending = propose("insert", other.id);
-      freshProposal();
-      const read = order === "最終 DB 照合中" ? holdFinalRead() : null;
-      if (read) {
-        act(() => staging().requestResurface(scene.id));
-        await waitFor(() => expect(read.entered).toHaveBeenCalledTimes(2));
-      }
+  it.each([
+    "読込前",
+    "最終 DB 照合中",
+    "見送り後に再開",
+    "直接 enqueue",
+    "Grid なし",
+  ])("中央の二場面: %s、後着と先着を各一度だけ表示", async (order) => {
+    const other = addOtherScene();
+    const direct = order === "直接 enqueue";
+    const noGrid = order === "Grid なし";
+    const reopen = order === "見送り後に再開";
+    if (direct || noGrid || reopen)
+      useTabStore.getState().openInSecondaryGroup(other.id);
+    render(<EditorFrame />);
+    await ready(scene.id);
+    if (direct || noGrid || reopen) await ready(other.id);
+    const grid = noGrid ? null : await add(other);
+    grid?.change();
+    if (!noGrid) propose("insert", other.id);
+    if (reopen) {
+      act(() => useTabStore.getState().closeSecondaryTab(other.id));
+      await waitFor(() => expect(editor(other.id)).toBeUndefined());
+      expect(editor(scene.id)?.getText()).toBe("Seed");
+    }
+    const held = order === "最終 DB 照合中" || noGrid || reopen;
+    if (!direct) freshProposal();
+    const read = held ? holdFinalRead() : null;
+    if (read) {
+      act(() => staging().requestResurface(scene.id));
+      await waitFor(() => expect(read.entered).toHaveBeenCalledTimes(2));
+    }
+    if (!direct && !noGrid) {
       act(() => useTabStore.getState().openInSecondaryGroup(other.id));
       await ready(other.id);
-      expect(staging().pending).toBe(pending);
-      await act(async () => {
-        if (read) read.release();
-        else staging().requestResurface(scene.id);
-      });
-      expect(staging().pending).toBe(pending);
-      expect(starts).not.toHaveBeenCalled();
-      await act(async () => {
-        grid.cancel();
-      });
-      expect(ai().stagingId).toBe(pending.stagingId);
-      expect(starts).toHaveBeenCalledOnce();
-      expect(editor(scene.id)?.getText()).toBe("Seed");
-      expect(editor(other.id)?.getText()).toContain("_");
-      expect(staging().pending).toBeNull();
-      const later = await screen.findByRole("button", {
-        name: i18next.t("inlineAi.defer"),
-      });
-      await act(async () => {
-        fireEvent.click(later);
-      });
-      await waitFor(() => expect(ai().stagingId).toBe(`proposal-${scene.id}`));
-      expect(starts).toHaveBeenCalledTimes(2);
-      expect(editor(scene.id)?.getText()).toContain("fresh");
-      expect(editor(other.id)?.getText()).toBe("Other");
-    },
-  );
+    }
+    expect(starts).not.toHaveBeenCalled();
+    expect(editor(other.id)?.getText()).toBe("Other");
+    if (noGrid) propose("insert", other.id);
+    if (direct) propose("insert", scene.id);
+    await act(async () => {
+      if (read) read.release();
+      else if (!direct) staging().requestResurface(scene.id);
+    });
+    const [first, second] = noGrid ? [other, scene] : [scene, other];
+    await waitFor(() => expect(ai().stagingId).toBe(`proposal-${first.id}`));
+    expect(starts).toHaveBeenCalledOnce();
+    expect(editor(first.id)?.getText()).toContain(
+      direct || noGrid ? "_" : "fresh",
+    );
+    expect(editor(second.id)?.getText()).toBe(noGrid ? "Seed" : "Other");
+    if (order === "読込前") grid?.cancel();
+    await later();
+    if (order !== "読込前") grid?.cancel();
+    await waitFor(() => expect(ai().stagingId).toBe(`proposal-${second.id}`));
+    expect(editor(second.id)?.getText()).toContain(noGrid ? "fresh" : "_");
+    await later();
+    expect(starts).toHaveBeenCalledTimes(2);
+    expect(editor(scene.id)?.getText()).toBe("Seed");
+    expect(editor(other.id)?.getText()).toBe("Other");
+    expect(ai().status).toBe("idle");
+  });
 }
