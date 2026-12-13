@@ -20,6 +20,7 @@ import {
   publishCurrentProjectId,
 } from "@/application/project/currentProjectAuthority";
 import { invalidateWorkspaceProjectLoads } from "@/application/project/workspaceProjectCommands";
+import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
 import {
   collectQuiescenceParticipantRecovery,
   hasPendingQuiescenceParticipantsForScopes,
@@ -63,6 +64,12 @@ import {
 } from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
+import {
+  applyWorkspaceLifecycleProjectionForTest,
+  noteExplicitWorkspaceHydration,
+  resetWorkspaceLifecycleProjectionForTest,
+  type WorkspaceLifecycleProjection,
+} from "@/features/workspace/workspaceLifecycleProjection";
 import { WorkspaceViewHost } from "@/features/workspace/WorkspaceViewHost";
 import { useImeExportSync } from "@/features/ime/useImeExportSync";
 import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
@@ -410,30 +417,90 @@ vi.mock(import("@/lib/tauri"), async (load) => {
   };
 });
 
-it.each([
+const ready = {
+  schemaVersion: 1,
+  revision: 1,
+  status: "ready",
+  activation: "ready",
+  bindingToken: "old",
+} as const;
+const transition = {
+  ...ready,
+  revision: 2,
+  status: "transition",
+  activation: "none",
+  bindingToken: "switch",
+} as const;
+const notifications = {
+  Transition: { ...transition, revision: 3, bindingToken: "next-switch" },
+  "Ready（同じ束縛）": { ...ready, revision: 3 },
+  "Ready（別の束縛）": { ...ready, revision: 3, bindingToken: "new" },
+  "Ready（前回の Open 証明）": { ...ready, revision: 3, bindingToken: "late" },
+  RecoveryRequired: {
+    ...ready,
+    revision: 3,
+    status: "recovery-required",
+    activation: "requires-open",
+    bindingToken: "recovery",
+  },
+  Closed: { ...transition, revision: 3, status: "closed", bindingToken: null },
+} satisfies Record<string, WorkspaceLifecycleProjection>;
+interface RefusalOrder {
+  scenario: string;
+  events?: WorkspaceLifecycleProjection[];
+}
+const orders: RefusalOrder[] = [
+  ...["交替なし", "読込世代だけ", "A→B→A", "受信時だけ別作品"].map(
+    (scenario) => ({ scenario }),
+  ),
+  ...Object.entries(notifications).flatMap(([name, event]) => [
+    { scenario: name, events: [event] },
+    { scenario: `Transition→${name}`, events: [transition, event] },
+  ]),
+  { scenario: "Ready 再送", events: [ready] },
+  { scenario: "Transition 再送", events: [transition, transition] },
+  { scenario: "前回の Open の Transition だけ", events: [transition] },
+];
+
+it.each<RefusalOrder & { token: string }>([
   ...["一致", "照合値なし", "不一致"].flatMap((token) =>
-    ["交替なし", "読込世代だけ", "A→B→A", "受信時だけ別作品"].map(
-      (scenario) => ({ token, scenario }),
-    ),
+    orders.map((order) => ({ token, ...order })),
   ),
   { token: "照合値なし", scenario: "中央の書きかけ" },
   { token: "照合値なし", scenario: "Grid の書きかけ" },
 ])(
   "保存未決・$token × $scenario: 完全復帰した時だけ Grid 追加と中央の打鍵を保存する",
-  async ({ token, scenario }) => {
+  async ({ token, scenario, events }) => {
     const { getState, setState } = useWorkspaceStore;
-    setState({
-      view: "editor",
-      activeWorkspaceId: "grid",
-      workspaceHydrated: true,
-      workspaceLifecycleStatus: "ready",
-      workspaceLifecycleActivation: "ready",
-      workspaceLifecycleBindingToken: "old",
-    });
+    const project = (event: WorkspaceLifecycleProjection) =>
+      applyWorkspaceLifecycleProjectionForTest(getState, setState, event);
+    const proof = {
+      workspaceId: "grid",
+      workspaceName: "Grid",
+      workspacePath: "/grid.gdx",
+      openRevision: 1,
+      lifecycleRevision: 1,
+      lifecycleBindingToken: "old",
+    };
+    resetWorkspaceLifecycleProjectionForTest();
+    noteExplicitWorkspaceHydration(proof);
+    project(ready);
+    if (scenario.includes("前回の Open"))
+      noteExplicitWorkspaceHydration({
+        ...proof,
+        lifecycleRevision: 3,
+        lifecycleBindingToken: "late",
+      });
     setRecorderEnabled(true);
     expect(await initRecorderForProject(projectId, "/grid.gdx")).toBe(true);
     const code = "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE";
-    const restored = token === "一致" && scenario === "交替なし";
+    const unchanged = scenario === "交替なし" || scenario === "Ready 再送";
+    const restored = unchanged && token === "一致";
+    const reactivated =
+      scenario === "Transition→Ready（同じ束縛）" ||
+      scenario.endsWith("Ready（前回の Open 証明）");
+    const recovery = events?.at(-1)?.status === "recovery-required";
+    const reply = latch();
     const changed = ["読込世代だけ", "A→B→A", "受信時だけ別作品"].includes(
       scenario,
     );
@@ -444,7 +511,11 @@ it.each([
         queueMicrotask(() => publishCurrentProjectId(projectId));
       });
     }
-    openWorkspace.mockImplementationOnce(() => {
+    openWorkspace.mockImplementationOnce(async () => {
+      if (events) {
+        reply.entered();
+        await reply.wait;
+      }
       if (changed) setState({ error: "new" });
       if (scenario === "読込世代だけ") invalidateWorkspaceProjectLoads();
       if (scenario === "A→B→A") {
@@ -473,6 +544,7 @@ it.each([
     const button = screen.getByText(i18next.t("grid.card.addBeatPrompt"));
     const published = vi.fn();
     const stop = subscribeCurrentWorkspaceIdentity(published);
+    let beforeReply = 0;
     try {
       if (scenario === "中央の書きかけ") {
         dom.focus();
@@ -483,14 +555,54 @@ it.each([
         await until(() => document.querySelector("textarea"));
         await userEvent.keyboard("before");
       }
-      await act(async () => {
-        expect(await getState().openWorkspace("/next")).toBe("failed");
-      });
+      if (events) {
+        const opening = getState().openWorkspace("/next");
+        try {
+          await until(() => reply.entered.mock.calls.length);
+          for (const event of events) {
+            expect(isQuiescenceLeaseActive("workspace-open")).toBe(true);
+            await act(async () => project(event));
+            expect(getState()).toMatchObject({
+              workspaceLifecycleRevision: event.revision,
+              workspaceLifecycleStatus: event.status,
+              workspaceLifecycleActivation: event.activation,
+              workspaceLifecycleBindingToken: event.bindingToken,
+            });
+          }
+          if (reactivated) {
+            // Ready 自身が切替印を下ろす。ここではまだ当回の lease がある。
+            expect(isQuiescenceLeaseActive("workspace-open")).toBe(true);
+            expect(getState()).toMatchObject({
+              view: "editor",
+              workspaceHydrated: true,
+              workspaceSwitchInProgress: false,
+            });
+            beforeReply = published.mock.calls.length;
+          }
+        } finally {
+          await act(async () => {
+            reply.release();
+            expect(await opening).toBe("failed");
+          });
+        }
+      } else {
+        await act(async () => {
+          expect(await getState().openWorkspace("/next")).toBe("failed");
+        });
+      }
+      expect(isQuiescenceLeaseActive()).toBe(false);
+      const notify = unchanged || (!events && !changed);
+      const message = i18next.t("workspace.switchBlockedBySave");
       expect
         .soft(getState().error)
-        .toBe(changed ? "new" : i18next.t("workspace.switchBlockedBySave"));
-      expect.soft(notice).toHaveBeenCalledTimes(changed ? 0 : 1);
-      expect(getState().workspaceSwitchInProgress).toBe(false);
+        .toBe(changed ? "new" : notify ? message : null);
+      if (reactivated) {
+        // lease 中の再読込エラーは専用拒否の案内とは別。
+        expect.soft(notice).not.toHaveBeenCalledWith(message);
+      } else expect.soft(notice).toHaveBeenCalledTimes(notify ? 1 : 0);
+      expect(getState().workspaceSwitchInProgress).toBe(
+        events?.at(-1)?.status === "transition",
+      );
       expect(getLoadedProjectId()).toBe(projectId);
       const resumed =
         recordChangeEvent({ domain: "editor", opType: "step", payload: {} }) !==
@@ -527,20 +639,27 @@ it.each([
         .soft({ grid, center })
         .toEqual(restored ? { grid: 1, center: 1 } : { grid: 0, center: 0 });
       expect.soft(getState()).toMatchObject({
-        view: restored ? "editor" : "launcher",
+        view: restored ? "editor" : recovery ? "recovery" : "launcher",
         workspaceHydrated: restored,
+        activeWorkspacePath: restored ? "/grid.gdx" : null,
+        activeWorkspaceId: restored ? "grid" : null,
+        workspaceOpenRevision: 1,
+        recoveryShell: recovery ? { workspacePath: "/grid.gdx" } : null,
       });
       expect.soft(resumed).toBe(restored);
       expect(getCurrentWorkspaceIdentity()).toEqual(
         restored ? { path: "/grid.gdx", openRevision: 1 } : null,
       );
       if (!restored)
-        expect(published.mock.calls.every(([value]) => value === null)).toBe(
-          true,
-        );
+        expect(
+          published.mock.calls
+            .slice(beforeReply)
+            .every(([value]) => value === null),
+        ).toBe(true);
     } finally {
       stop();
       cleanup();
+      resetWorkspaceLifecycleProjectionForTest();
       setState(useWorkspaceStore.getInitialState());
     }
   },

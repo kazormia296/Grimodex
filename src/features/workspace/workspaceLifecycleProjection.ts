@@ -520,13 +520,16 @@ export function captureSaveRefusalScope(
       id === project() && getProjectLoadGeneration() === expectedGeneration;
     const sameView =
       page === globalThis.document &&
-      state.workspaceSwitchInProgress &&
-      !state.workspaceHydrated &&
       old.view === state.view &&
       old.recoveryShell === state.recoveryShell &&
       old.activeWorkspaceId === state.activeWorkspaceId &&
+      old.activeWorkspacePath === state.activeWorkspacePath &&
+      old.workspaceOpenRevision === state.workspaceOpenRevision;
+    same &&=
+      sameView &&
+      state.workspaceSwitchInProgress &&
+      !state.workspaceHydrated &&
       isSameLifecycleBinding(old, state);
-    same &&= sameView;
     valid &&= same;
     if (checkpoint === "before-unbind") {
       valid &&= !!identity && isCurrentImeWorkspaceIdentity(identity);

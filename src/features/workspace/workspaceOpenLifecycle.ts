@@ -12,6 +12,7 @@ import { workspaceOpenErrorText } from "./workspaceOpenErrorText";
 import {
   beginWorkspaceSwitch,
   endWorkspaceSwitch,
+  invalidateWorkspaceBindingForLifecycle,
 } from "@/features/timelapse/recorder";
 import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelapse/genesisQuiescence";
 import {
@@ -426,12 +427,17 @@ export function createWorkspaceOpenHandler(
       trace.fail();
       if (saveRefused) {
         const { sameView, same, valid } = scope();
-        if (!sameView) return "failed";
+        // Ready が切替印を下ろしても、当回の lease は finally まで残る。
+        if (!quiescenceLease || !sameView) return "failed";
         const error = i18next.t("workspace.switchBlockedBySave");
         if (valid) {
           setCurrentImeWorkspaceIdentity(previousImeWorkspaceIdentity);
           set({ error, workspaceHydrated: true });
         } else if (previous.view === "editor") {
+          if (get().workspaceHydrated) {
+            invalidateWorkspaceBindingForLifecycle();
+            setCurrentImeWorkspaceIdentity(null);
+          }
           // Native 未発行の切替先を回復画面の再試行先にしない。
           set({
             view: "launcher",

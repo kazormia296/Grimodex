@@ -130,8 +130,10 @@ describe("open_workspace: 実保存未決", () => {
     "受信時だけ別作品",
     "照合点の間に作品 A→B→A",
     "同じ作品の読込世代だけ交替",
-    "復帰直前に交替",
+    "復帰直前に token だけ交替",
     "作業場 ID 交替",
+    "path 交替",
+    "openRevision 交替",
     "作品交替",
     "文書交替",
     "切替印消失",
@@ -160,7 +162,7 @@ describe("open_workspace: 実保存未決", () => {
       }
       if (scenario === "同じ作品の読込世代だけ交替")
         invalidateWorkspaceProjectLoads();
-      if (scenario === "復帰直前に交替") {
+      if (scenario === "復帰直前に token だけ交替") {
         queueMicrotask(() =>
           queueMicrotask(() =>
             set({ workspaceLifecycleBindingToken: "other" }),
@@ -168,6 +170,8 @@ describe("open_workspace: 実保存未決", () => {
         );
       }
       if (scenario === "作業場 ID 交替") set({ activeWorkspaceId: "another" });
+      if (scenario === "path 交替") set({ activeWorkspacePath: "/another" });
+      if (scenario === "openRevision 交替") set({ workspaceOpenRevision: 3 });
       if (scenario === "作品交替") publishCurrentProjectId("another");
       if (scenario === "切替印消失") set({ workspaceSwitchInProgress: false });
       if (scenario === "文書交替")
@@ -195,6 +199,7 @@ describe("open_workspace: 実保存未決", () => {
       });
     }
     if (
+      scenario === "復帰直前に token だけ交替" ||
       scenario === "作品交替" ||
       scenario === "受信時だけ別作品" ||
       scenario === "照合点の間に作品 A→B→A" ||
@@ -205,7 +210,8 @@ describe("open_workspace: 実保存未決", () => {
       expect(toast.error).not.toHaveBeenCalled();
     }
     if (
-      scenario === "復帰直前に交替" ||
+      scenario === "path 交替" ||
+      scenario === "openRevision 交替" ||
       scenario === "作業場 ID 交替" ||
       scenario === "文書交替"
     ) {
