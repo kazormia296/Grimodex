@@ -10,7 +10,6 @@ import {
 import { useChatStore } from "@/features/chat/chatStore";
 import * as chatApi from "@/features/chat/chatApi";
 import * as legacy from "@/features/chat/agent/runAgentLoopLazy";
-import type { AgentLoopResult } from "@/features/chat/agent/agentLoop";
 import { AGENT_TOOLS } from "@/features/chat/agent/toolDefinitions";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -24,6 +23,13 @@ import { MASTRA_UI_TOOL_NAMES } from "@/../electron/shared/mastraUiToolDefinitio
 import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefaults";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { shouldAbortMastraTurn } from "./shouldAbortMastraTurn";
+import type { MastraAgentTurnStartOutcome } from "@/lib/mastraAgentTurn";
+import {
+  parseMastraAgentTurnLoopResult,
+  parseMastraAgentTurnProgressPayload,
+  type MastraAgentTurnLoopResult,
+  type MastraAgentTurnProgressPayload,
+} from "@/../electron/shared/mastraAgentTurnWire";
 
 const mastraMocks = vi.hoisted(() => ({
   start: vi.fn(),
@@ -485,19 +491,50 @@ describe("Mastra の道具だけの返答の保存", () => {
     vi.restoreAllMocks();
   });
 
-  function respond(overrides: Partial<AgentLoopResult> = {}) {
-    const loopResult = { ...loop, ...overrides };
+  // Main の応答と受理通知は、本番の型と wire の検証を通る形にする。
+  function respond(overrides: Partial<MastraAgentTurnLoopResult> = {}) {
+    const loopResult: MastraAgentTurnLoopResult = {
+      ...loop,
+      usage: { totalTokens: 1, tokensIn: null, tokensOut: null, cost: null },
+      ...overrides,
+    };
+    expect(parseMastraAgentTurnLoopResult(loopResult)).not.toBeNull();
     mastraMocks.start.mockImplementation((_, dispatch) => {
       expect(dispatch()).toBe(true);
-      mastraMocks.listenProgress.mock.lastCall![1]({
+      const accepted = {
+        turnId: "00000000-0000-4000-8000-000000000001",
+        sequence: 1,
         event: {
           kind: "send-accepted",
-          usage: { inputTokens: 1, contextWindow: 8192 },
+          sendIndex: 1,
+          usage: {
+            contextTokens: 1,
+            toolTokens: 0,
+            envelopeTokens: 0,
+            safetyMarginTokens: 0,
+            inputTokens: 1,
+            outputReservedTokens: 0,
+            reservedTotalTokens: 1,
+            contextWindow: 8192,
+            remainingTokens: 8191,
+            overflowTokens: 0,
+          },
+          cacheDowngradeReason: null,
         },
+      } satisfies MastraAgentTurnProgressPayload;
+      expect(parseMastraAgentTurnProgressPayload(accepted)).toMatchObject({
+        ok: true,
       });
+      mastraMocks.listenProgress.mock.lastCall![1](accepted);
       if (loopResult.stoppedReason === "aborted")
         useChatStore.getState().stopGeneration();
-      return { kind: "completed", response: { blocks: [] }, loopResult };
+      return {
+        kind: "completed",
+        turnId: accepted.turnId,
+        executionId: "00000000-0000-4000-8000-000000000002",
+        response: { blocks: [] },
+        loopResult,
+      } satisfies MastraAgentTurnStartOutcome;
     });
   }
 
