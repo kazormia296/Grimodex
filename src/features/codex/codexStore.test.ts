@@ -819,11 +819,17 @@ describe("codexStore", () => {
   });
 
   describe("saveTypeAndSummary", () => {
-    it.each([{ type: "location" }, { type: "location", summary: "甲\n乙" }])(
-      "概要が省略または文書の平文と同じなら、保存と履歴には種別だけを含める (%#)",
-      async (edits) => {
+    it.each([
+      { edits: { type: "location" }, undo: { type: "character" } },
+      {
+        edits: { type: "location", summary: "甲\n乙" },
+        undo: { type: "character", summary: pmDoc("甲\r\n乙") },
+      },
+    ])(
+      "省略した概要は保存と履歴から除き、渡した概要は一覧の平文と同じでも版を添えて書く (%#)",
+      async ({ edits, undo }) => {
         const before = { ...mockEntry, summary: pmDoc("甲\r\n乙") };
-        const updated = { ...before, type: "location", version: 1 };
+        const updated = { ...before, ...edits, version: 1 };
         useCodexStore.setState({ entries: [before] });
         mockUpdateCodexEntry
           .mockResolvedValueOnce(updated)
@@ -833,15 +839,64 @@ describe("codexStore", () => {
         await expect(
           useCodexStore.getState().saveTypeAndSummary(before.id, edits),
         ).resolves.toBe(true);
+        expect(mockUpdateCodexEntry).toHaveBeenCalledWith(
+          "default-project",
+          before.id,
+          edits,
+          { baseVersion: before.version },
+        );
         await useGlobalHistoryStore.getState().undo();
         await useGlobalHistoryStore.getState().redo();
 
         const patches = mockUpdateCodexEntry.mock.calls.map((call) => call[2]);
-        expect(patches).toStrictEqual([
-          { type: "location" },
-          { type: "character" },
-          { type: "location" },
-        ]);
+        expect(patches).toStrictEqual([edits, undo, edits]);
+      },
+    );
+
+    it.each([
+      ["甲\r\n乙", "甲\n乙"],
+      ["甲", "甲"],
+    ])(
+      "保存後に古い一覧が届いても、打ち直した概要の版競合を成功扱いしない (%#)",
+      async (original, summary) => {
+        const before = { ...mockEntry, summary: original, version: 1 };
+        const updated = { ...before, summary: "丙", version: 2 };
+        const { id, type } = before;
+        useCodexStore.setState({ entries: [before], selectedEntry: before });
+        let release!: (entries: CodexEntry[]) => void;
+        mockListCodexEntries.mockReturnValueOnce(
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+        );
+        const { loadEntries, saveTypeAndSummary } = useCodexStore.getState();
+        const loading = loadEntries();
+        mockUpdateCodexEntry.mockReset().mockResolvedValueOnce(updated);
+        await expect(
+          saveTypeAndSummary(id, { type, summary: "丙" }),
+        ).resolves.toBe(true);
+        expect(useCodexStore.getState().entries).toEqual([updated]);
+
+        release([before]);
+        await loading;
+        expect(useCodexStore.getState().entries).toEqual([before]);
+        mockUpdateCodexEntry.mockImplementationOnce(
+          async (_, entryId, _patch, opts) => {
+            if (opts?.baseVersion === 1) {
+              throw new CodexVersionConflictError(entryId);
+            }
+            return { ...updated, summary, version: 3 };
+          },
+        );
+        const saved = await saveTypeAndSummary(id, { type, summary });
+        expect.soft(saved).toBe(false);
+        expect(mockUpdateCodexEntry).toHaveBeenNthCalledWith(
+          2,
+          "default-project",
+          id,
+          { type, summary },
+          { baseVersion: 1 },
+        );
       },
     );
 

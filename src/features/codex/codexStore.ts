@@ -1,7 +1,6 @@
 import { create } from "zustand";
 import { toast } from "sonner";
 import i18next from "i18next";
-import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { announce } from "@/lib/a11y/announcer";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
@@ -731,10 +730,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const patch: typeof data = { type: data.type };
     const changedFields: Array<"type" | "summary"> = [];
     if (data.type !== before.type) changedFields.push("type");
-    if (
-      data.summary !== undefined &&
-      data.summary !== summaryDisplay(before.summary)
-    ) {
+    if (data.summary !== undefined) {
       patch.summary = data.summary;
       changedFields.push("summary");
     }
