@@ -18,6 +18,16 @@ vi.mock("../../src/features/chat/contextBuilder", () => ({
 vi.mock("../../src/features/chat/agent/toolTurnCache", () => ({
   beginAgentToolTurn: () => undefined,
 }));
+vi.mock("../shared/mastraAgentTurnWire.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../shared/mastraAgentTurnWire.js")>();
+  return {
+    ...actual,
+    parseMastraAgentTurnLoopResult: vi.fn(
+      actual.parseMastraAgentTurnLoopResult,
+    ),
+  };
+});
 vi.mock("./events.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./events.js")>();
   return {
@@ -61,6 +71,8 @@ import type {
 import {
   MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS,
   MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
+  parseMastraAgentTurnLoopResult,
+  parseMastraAgentTurnStartResult,
 } from "../shared/mastraAgentTurnWire.js";
 import {
   ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
@@ -2875,6 +2887,69 @@ describe("loop results (R2-b2)", () => {
     expect(h.sends).toHaveLength(1);
   });
 
+  it("keeps only completed owner records for a reused toolCallId on Stop", async () => {
+    const call = { toolCallId: "reused-read", toolName: "get_scene" };
+    const h = harness({
+      responses: [1, 2, 3].map((id) => ({
+        blocks: [
+          {
+            type: "tool_use",
+            id: call.toolCallId,
+            name: call.toolName,
+            input: { id: `scene-${id}` },
+          },
+        ],
+        stopReason: "tool_use",
+      })),
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        for (const index of [0, 1, 2]) {
+          await sendPreparedRequest(input, request, index);
+          input.onToolStart?.(call);
+          if (index === 2) {
+            h.owner.cancel(context, { turnId: TURN_A });
+            break;
+          }
+          input.onToolResult?.({
+            ...call,
+            tokens: 1,
+            summary: `read-${index}`,
+          });
+        }
+        await sendPreparedRequest(input, request, 3);
+      },
+    });
+    const { context } = h.newContext();
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: ["get_scene"] }),
+      ),
+    );
+    expect(parseMastraAgentTurnStartResult(result)).not.toBeNull();
+    expect(result.loopResult).toMatchObject({
+      stoppedReason: "aborted",
+      usage: { totalTokens: 2 },
+      toolCallRecords: [
+        { params: { id: "scene-1" }, resultSummary: "read-0" },
+        { params: { id: "scene-2" }, resultSummary: "read-1" },
+      ],
+    });
+    const events = progressDeliveries
+      .map(
+        ([, , payload]) =>
+          (payload as { event: Record<string, unknown> }).event,
+      )
+      .filter((event) => event.kind === "tool");
+    expect(events.map(({ phase, toolCallId }) => [phase, toolCallId])).toEqual([
+      ["started", call.toolCallId],
+      ["finished", call.toolCallId],
+      ["started", call.toolCallId],
+      ["finished", call.toolCallId],
+      ["started", call.toolCallId],
+    ]);
+  });
+
   it("rejects invalid tool-result tokens synchronously without changing loop state", async () => {
     const invalidTokens = [Number.NaN, -1, 0.5, Number.POSITIVE_INFINITY];
     const h = harness({
@@ -2915,27 +2990,20 @@ describe("loop results (R2-b2)", () => {
     });
   });
 
-  it("records a duplicate callback for one toolCallId only once", async () => {
+  it("records duplicate blocks and callbacks for one toolCallId only once per response", async () => {
+    const block = {
+      type: "tool_use" as const,
+      id: "duplicate-call",
+      name: "get_scene",
+      input: { id: "scene-1" },
+    };
     const h = harness({
-      responses: [
-        {
-          blocks: [
-            {
-              type: "tool_use",
-              id: "duplicate-call",
-              name: "get_scene",
-              input: { id: "scene-1" },
-            },
-          ],
-          stopReason: "tool_use",
-        },
-      ],
+      responses: [{ blocks: [block, block], stopReason: "tool_use" }],
       runTurn: async (input) => {
         await sendPreparedRequest(input, auditRequestFor(input), 0);
-        input.onToolStart?.({
-          toolCallId: "duplicate-call",
-          toolName: "get_scene",
-        });
+        const start = { toolCallId: block.id, toolName: block.name };
+        input.onToolStart?.(start);
+        input.onToolStart?.(start);
         input.onToolResult?.({
           toolCallId: "duplicate-call",
           toolName: "get_scene",
@@ -6370,6 +6438,356 @@ describe("MP-5 main-owned question holds", () => {
     },
   );
 
+  function foreshadowWriteHarness(
+    responses: AgentWireResponse[],
+    agentForeshadowCreate: NapiBackendLike["agentForeshadowCreate"],
+    overrides: Parameters<typeof harness>[0] = {},
+  ) {
+    return harness({
+      responses,
+      nativeWriterMethods: { agentForeshadowCreate },
+      issueWriteCapabilities: (senderId, args, response, backend, identity) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          { ...args },
+          response,
+          backend,
+          identity as Parameters<
+            typeof issueAgentAuthorityCapabilitiesForSender
+          >[4],
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      sendWriteCompleted: () => true,
+      runTurn: driveCoreReadOwnerLoop,
+      ...overrides,
+    });
+  }
+
+  // 代替ループの送信は実行の確認用。保証するのは owner の記録で、実 SDK の履歴ではない（U2c）。
+  it("keeps both write records and undo IDs in the owner when two responses reuse a toolCallId", async () => {
+    const name = "create_foreshadow";
+    const id = "reused-write";
+    const writes = [1, 2].map((n) => ({
+      params: { title: `dummy-${n}` },
+      content: { entityId: `item-${n}`, undoJournalId: `undo-${n}` },
+    }));
+    const writer = vi
+      .fn<(payload: unknown) => Promise<string>>()
+      .mockResolvedValueOnce(JSON.stringify(writes[0]!.content))
+      .mockResolvedValueOnce(JSON.stringify(writes[1]!.content));
+    const h = foreshadowWriteHarness(
+      writes.map(({ params }) => ({
+        blocks: [{ type: "tool_use", id, name, input: params }],
+        stopReason: "tool_use",
+      })),
+      writer,
+    );
+    const { context } = h.newContext();
+    const result = completed(
+      await h.owner.start(context, startRequest(TURN_A, { tools: [name] })),
+    );
+
+    const executions = h.sends
+      .slice(0, 2)
+      .map(({ args }) => args.auditContext.executionId);
+    expect(new Set(executions).size).toBe(2);
+    expect(writer).toHaveBeenCalledTimes(2);
+    writes.forEach(({ params }, index) => {
+      expect(writer.mock.calls[index]?.[0]).toMatchObject({
+        ...params,
+        executionId: executions[index],
+        toolCallId: id,
+      });
+    });
+    expect(
+      h.sends[2]?.args.messages.filter(({ role }) => role === "tool_result"),
+    ).toEqual(
+      writes.map(({ content }) => ({
+        role: "tool_result",
+        toolUseId: id,
+        content: JSON.stringify(content),
+        isError: false,
+      })),
+    );
+    expect(parseMastraAgentTurnStartResult(result)).not.toBeNull();
+    expect(result.loopResult?.toolCallRecords).toMatchObject(
+      writes.map(({ params, content }) => ({
+        name,
+        params,
+        content,
+        undoId: content.undoJournalId,
+        resultSummary: `${name} completed`,
+      })),
+    );
+  });
+
+  function foreshadowWriteSequence(ids: string[]) {
+    const name = "create_foreshadow" as const;
+    const records = ids.map((_, i) => ({
+      name,
+      params: { title: `dummy-${i}` },
+      content: { entityId: `item-${i}`, undoJournalId: `undo-${i}` },
+      undoId: `undo-${i}`,
+      resultSummary: `${name} completed`,
+    }));
+    const responses: AgentWireResponse[] = ids.map((id, i) => ({
+      blocks: [{ type: "tool_use", id, name, input: records[i]!.params }],
+      stopReason: "tool_use",
+    }));
+    let n = 0;
+    const writer = async () => JSON.stringify(records[n++]!.content);
+    return { name, records, responses, writer };
+  }
+
+  it.each([
+    { ids: ["A", "A", "A"], checks: 1 },
+    { ids: ["A", "B", "C"], checks: 0 },
+  ])(
+    "validates the loop aggregate for three valid writes with IDs $ids (checks: $checks)",
+    async ({ ids, checks }) => {
+      const { name, records, responses, writer } = foreshadowWriteSequence(ids);
+      const h = foreshadowWriteHarness(responses, writer);
+      const { context } = h.newContext();
+      vi.mocked(parseMastraAgentTurnLoopResult).mockClear();
+      const result = completed(
+        await h.owner.start(context, startRequest(TURN_A, { tools: [name] })),
+      );
+      expect(parseMastraAgentTurnLoopResult).toHaveBeenCalledTimes(checks);
+      expect(parseMastraAgentTurnStartResult(result)).not.toBeNull();
+      expect(result.loopResult?.toolCallRecords).toMatchObject(records);
+    },
+  );
+
+  it("keeps the later A write before the first B write after skipping an unrecordable A read", async () => {
+    const { name, records, responses, writer } = foreshadowWriteSequence([
+      "A",
+      "A",
+      "B",
+    ]);
+    const readName = "list_open_foreshadows";
+    responses.splice(1, 0, {
+      blocks: [
+        {
+          type: "tool_use",
+          id: "A",
+          name: readName,
+          input: JSON.parse('{"constructor":1}'),
+        },
+      ],
+      stopReason: "tool_use",
+    });
+    const read = vi.fn(async () =>
+      JSON.stringify({ foreshadows: [], setups: [] }),
+    );
+    const h = foreshadowWriteHarness(responses, writer, {
+      nativeReadMethods: { foreshadowListOpenForContext: read },
+    });
+    const { context } = h.newContext();
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: [name, readName] }),
+      ),
+    );
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(parseMastraAgentTurnStartResult(result)).not.toBeNull();
+    expect(result.loopResult?.toolCallRecords).toMatchObject(records);
+  });
+
+  it("preserves the owner's first undo ID when a staged proposal reuses the toolCallId", async () => {
+    const id = "reused-write";
+    const written = { entityId: "item-1", undoJournalId: "undo-1" };
+    const staged = {
+      stagingId: "stage-1",
+      sceneId: "scene-1",
+      status: "proposed",
+    };
+    const calls = [
+      { name: "create_foreshadow", input: { title: "dummy" } },
+      {
+        name: "propose_scene_body",
+        input: { sceneId: staged.sceneId, text: "dummy", mode: "append" },
+      },
+    ] as const;
+    const h = foreshadowWriteHarness(
+      calls.map((call) => ({
+        blocks: [{ type: "tool_use", id, ...call }],
+        stopReason: "tool_use",
+      })),
+      async () => JSON.stringify(written),
+    );
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: calls.map(({ name }) => name) }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    const [first, second] = h.sends.map(
+      ({ args }) => args.auditContext.executionId,
+    );
+    expect(second).not.toBe(first);
+    expect(question.authorization?.executionId).toBe(second);
+    await h.owner.answer(context, {
+      requestId: question.requestId,
+      result: {
+        toolCallId: id,
+        name: "propose_scene_body",
+        content: staged,
+        summary: "staged",
+        tokensUsed: 1,
+      },
+    });
+    const result = completed(await started);
+    const records = result.loopResult!.toolCallRecords;
+    expect(records).toMatchObject([
+      {
+        name: "create_foreshadow",
+        content: written,
+        undoId: written.undoJournalId,
+      },
+      { name: "propose_scene_body", content: staged },
+    ]);
+    expect.soft(Object.hasOwn(records[1], "undoId")).toBe(false);
+    expect(parseMastraAgentTurnStartResult(result)?.status).toBe("completed");
+  });
+
+  it.each([
+    ["R1", '{"constructor":1}'],
+    ["R2", '{"__proto__":1}'],
+  ])(
+    "%s: the owner keeps the first write and runs the reused-ID read without recording %s",
+    async (_, json) => {
+      const id = "reused";
+      const name = "create_foreshadow";
+      const readName = "list_open_foreshadows";
+      const params = { title: "dummy" };
+      const content = { entityId: "item-1", undoJournalId: "undo-1" };
+      const read = vi.fn(async () =>
+        JSON.stringify({ foreshadows: [], setups: [] }),
+      );
+      const h = foreshadowWriteHarness(
+        [
+          {
+            blocks: [{ type: "tool_use", id, name, input: params }],
+            stopReason: "tool_use",
+          },
+          {
+            blocks: [
+              { type: "tool_use", id, name: readName, input: JSON.parse(json) },
+            ],
+            stopReason: "tool_use",
+          },
+        ],
+        async () => JSON.stringify(content),
+        { nativeReadMethods: { foreshadowListOpenForContext: read } },
+      );
+      const { context } = h.newContext();
+      const started = h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: [name, readName] }),
+      );
+      const result = completed(await started);
+      expect(h.sends[1]!.args.auditContext.executionId).not.toBe(
+        h.sends[0]!.args.auditContext.executionId,
+      );
+      expect(read).toHaveBeenCalledTimes(1);
+      const messages = h.sends.map(({ args }) => args.messages);
+      expect(messages[2]?.at(-1)).toEqual({
+        role: "tool_result",
+        toolUseId: id,
+        content: "[]",
+        isError: false,
+      });
+      expect(JSON.stringify([messages, result, h.logs])).not.toContain(
+        "MASTRA_AGENT_TOOL_INPUT_UNRECORDABLE",
+      );
+      const records = result.loopResult!.toolCallRecords;
+      expect(records[0]).toMatchObject({
+        name,
+        params,
+        content,
+        undoId: content.undoJournalId,
+      });
+      expect.soft(parseMastraAgentTurnStartResult(result)).not.toBeNull();
+      expect(records.length).toBe(1);
+    },
+  );
+
+  it.each([
+    ["R3", "completed"],
+    ["R4", "aborted"],
+  ])(
+    "%s: the owner keeps the first undo ID but omits a reused-ID write whose content exceeds aggregate depth (%s)",
+    async (_, reason) => {
+      const name = "create_foreshadow";
+      const id = "reused";
+      const stop = reason === "aborted";
+      const first = { entityId: "item-1", undoJournalId: "undo-1" };
+      // content 単体では深さ 62、集計内では 65（上限 64）。
+      let nested: unknown = "leaf";
+      for (let i = 0; i < 61; i++) nested = { child: nested };
+      const second = { entityId: "item-2", undoJournalId: "undo-2", nested };
+      const writer = vi
+        .fn<(payload: unknown) => Promise<string>>()
+        .mockResolvedValueOnce(JSON.stringify(first))
+        .mockResolvedValueOnce(JSON.stringify(second));
+      const pending = {
+        type: "tool_use" as const,
+        id: "pending",
+        name: "get_scene",
+        input: { id: "scene-1" },
+      };
+      const h = foreshadowWriteHarness(
+        [1, 2].map((n) => ({
+          blocks: [
+            ...(stop && n === 2 ? [pending] : []),
+            { type: "tool_use", id, name, input: { title: `dummy-${n}` } },
+          ],
+          stopReason: "tool_use",
+        })),
+        writer,
+        {
+          runTurn: (input) =>
+            driveCoreReadOwnerLoop({
+              ...input,
+              onToolResult(event) {
+                // Stop 時に後続の書込みより手前の未完了記録が取り除かれる。
+                if (event.toolCallId === pending.id) return;
+                input.onToolResult?.(event);
+                if (stop && h.sends.length === 2)
+                  h.owner.cancel(context, { turnId: TURN_A });
+              },
+            }),
+        },
+      );
+      const { context } = h.newContext();
+      const started = h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: [name, "get_scene"] }),
+      );
+      const result = completed(await started);
+      expect(writer).toHaveBeenCalledTimes(2);
+      expect(result.loopResult).toMatchObject({
+        stoppedReason: reason,
+        usage: {
+          totalTokens:
+            JSON.stringify(first).length + JSON.stringify(second).length,
+        },
+      });
+      const records = result.loopResult!.toolCallRecords;
+      expect(records[0]).toMatchObject({
+        name,
+        content: first,
+        undoId: first.undoJournalId,
+      });
+      expect.soft(parseMastraAgentTurnStartResult(result)).not.toBeNull();
+      expect(records.length).toBe(1);
+    },
+  );
+
   it("executes a one-shot foreshadow write before the next read and records its Native result", async () => {
     const order: string[] = [];
     const writeReceipt = vi.fn(() => true);
@@ -6879,10 +7297,13 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
       expect.anything(),
       "waiting_approval",
     );
-    expect(result.loopResult?.toolCallRecords[0]).toMatchObject({
+    const record = result.loopResult!.toolCallRecords[0];
+    expect(record).toMatchObject({
       name: "propose_scene_body",
       content: { stagingId: "stage-1", status: "proposed" },
     });
+    expect.soft(Object.hasOwn(record, "undoId")).toBe(false);
+    expect(parseMastraAgentTurnStartResult(result)?.status).toBe("completed");
     expect(sendWriteCompleted).not.toHaveBeenCalled();
   });
 
