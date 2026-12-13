@@ -1,5 +1,7 @@
 // legacy の tool が返す Codex の内容を、再開時に照合できるかの分類。
-export const AGENT_RUN_TOOL_EXPOSURE = Object.freeze({
+export type AgentRunToolExposure = "codex" | "none" | "unsupported";
+
+const toolExposure = {
   // 融合後の候補が現行 DB と一致する場合だけ版を記録する（DR-A3R-28）。
   search_codex: "codex",
   // 原稿由来 IR の旗（CHAT_AGENT_IR_ENABLED）が閉じている間の分類。
@@ -42,9 +44,15 @@ export const AGENT_RUN_TOOL_EXPOSURE = Object.freeze({
   get_app_help_index: "none",
   get_app_help: "none",
   get_ui_state: "none",
-  run_research: "unsupported",
+  // 子の読み取り結果にある Codex 露出の和集合を記録する（DR-A3R-32）。
+  run_research: "codex",
   ask_user: "none",
   run_app_command: "none",
   apply_layout_preset: "none",
   propose_setting_change: "none",
-} satisfies Record<string, "codex" | "none" | "unsupported">);
+} satisfies Record<string, AgentRunToolExposure>;
+
+// 未対応の道具が 0 件でも、再開判定には unsupported を残す。
+export const AGENT_RUN_TOOL_EXPOSURE: Readonly<
+  Record<keyof typeof toolExposure, AgentRunToolExposure>
+> = Object.freeze(toolExposure);

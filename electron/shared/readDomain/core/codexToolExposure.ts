@@ -53,6 +53,9 @@ export function createCodexToolExposure() {
   const items = new Map<string, CheckpointExposureItem>();
   let incomplete = false;
   return {
+    invalidate() {
+      incomplete = true;
+    },
     read(rows: readonly { id: string; version?: number }[]) {
       for (const { id, version } of rows) {
         if (!versions.has(id)) versions.set(id, version);

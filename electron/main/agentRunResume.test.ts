@@ -1,5 +1,7 @@
 import { EventEmitter } from "node:events";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { createResearchExposureUnion } from "../../src/application/chat/researchExposure.js";
+import type { CheckpointExposureItem } from "../shared/agentRunCheckpointWire.js";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import {
@@ -56,6 +58,7 @@ vi.mock("./windows.js", () => ({
   hasPanelWindow: vi.fn(),
 }));
 
+const researchSubagentPathId = "agent_research_subagent";
 const request = {
   projectId: "project",
   chatSessionId: "chat",
@@ -329,6 +332,39 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
 
 afterEach(() => vi.useRealTimers());
 
+function registerSend(
+  f: Pick<
+    Awaited<ReturnType<typeof fixture>>,
+    "deps" | "recorder" | "lifecycle"
+  >,
+) {
+  const sendAgentMessage = vi.fn(async (_args: unknown, _settings: unknown) =>
+    JSON.stringify({ blocks: [], stopReason: "end_turn" }),
+  );
+  handle.mockClear();
+  registerIpcRouter(
+    { ...f.deps.backend, sendAgentMessage },
+    {},
+    { ...f.deps.secrets, getApiKeyForRequest: () => null },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { enabled: true, recorder: f.recorder, lifecycle: f.lifecycle },
+  );
+  const invoke = handle.mock.calls.find(
+    ([channel]) => channel === IPC.invoke,
+  )![1];
+  return { sendAgentMessage, invoke };
+}
+
 it.each(["chat_agent_main", "agent_research_subagent"])(
   "再開後に同じ ID の URL が変わると %s の Native 送信を拒む",
   async (pathId) => {
@@ -345,30 +381,7 @@ it.each(["chat_agent_main", "agent_research_subagent"])(
       status: "recorded",
     });
 
-    const sendAgentMessage = vi.fn(async (_args: unknown, _settings: unknown) =>
-      JSON.stringify({ blocks: [], stopReason: "end_turn" }),
-    );
-    handle.mockClear();
-    registerIpcRouter(
-      { ...f.deps.backend, sendAgentMessage },
-      {},
-      { ...f.deps.secrets, getApiKeyForRequest: () => null },
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      { enabled: true, recorder: f.recorder, lifecycle: f.lifecycle },
-    );
-    const invoke = handle.mock.calls.find(
-      ([channel]) => channel === IPC.invoke,
-    )![1];
+    const { sendAgentMessage, invoke } = registerSend(f);
     const send = (operationId = request.operationId) =>
       invoke({ sender: f.sender }, "send_agent_message", {
         provider: settings.provider,
@@ -727,6 +740,53 @@ async function batchFixture() {
       )
       .sort((a, b) => a.index - b.index)
       .map(({ name }) => name);
+  const dbExecute = f.backend.dbExecute.getMockImplementation()!;
+  const setEntryMode = (mode: "mentioned" | "hidden", releasedAt?: string) => {
+    f.backend.dbExecute.mockImplementation(async (sql, params) => {
+      if (sql.includes("ai_policy")) return dbExecute(sql, params);
+      if (sql.includes("phase_resolution_mode"))
+        return JSON.stringify({ rows: [{ phase_resolution_mode: "reading" }] });
+      if (releasedAt && sql.includes("FROM tree_nodes"))
+        return JSON.stringify({
+          rows: [
+            {
+              id: releasedAt,
+              parent_id: null,
+              node_type: "scene",
+              sort_order: "a0",
+              story_time_order: null,
+            },
+          ],
+        });
+      if (releasedAt && sql.includes("FROM codex_entry_phases"))
+        return JSON.stringify({
+          rows: [
+            {
+              id: "phase",
+              entry_id: "entry",
+              anchor_node_id: releasedAt,
+              version: 1,
+              context_mode_override: "mentioned",
+              created_at: "2026-12-01T00:00:00.000Z",
+              summary_override_present: null,
+              content_override_present: null,
+            },
+          ],
+        });
+      return JSON.stringify({
+        rows: sql.includes("FROM codex_entries")
+          ? [
+              {
+                id: "entry",
+                version: mode === "hidden" ? 2 : 1,
+                context_mode: mode,
+                summary_present: "",
+              },
+            ]
+          : [],
+      });
+    });
+  };
   const hideEntry = () => {
     f.state.checkpoint.injection = {
       items: [
@@ -740,20 +800,7 @@ async function batchFixture() {
       unrecorded: false,
     };
     refreshDigest();
-    f.backend.dbExecute.mockImplementation(async (sql) =>
-      JSON.stringify({
-        rows: sql.includes("FROM codex_entries")
-          ? [
-              {
-                id: "entry",
-                version: 2,
-                context_mode: "hidden",
-                summary_present: "",
-              },
-            ]
-          : [],
-      }),
-    );
+    setEntryMode("hidden");
   };
   const resume = (input: unknown = batchRequest) => f.resume(input);
   return {
@@ -764,6 +811,7 @@ async function batchFixture() {
     readCandidate,
     ledgerEntry,
     refreshDigest,
+    setEntryMode,
     hideEntry,
     order,
     claim,
@@ -1910,6 +1958,366 @@ it.each(
     }
   },
 );
+
+async function researchWithApproval(
+  order: "先に調査" | "先に承認" | "履歴",
+  saved: boolean,
+  record: { exposure?: readonly CheckpointExposureItem[] } = { exposure: [] },
+) {
+  const f = await batchFixture();
+  const { pending } = waitForApproval(f);
+  const checkpoint = f.state.checkpoint;
+  checkpoint.counters = {
+    ...checkpoint.counters,
+    totalCalls: 3,
+    research: { callCount: 3 },
+  };
+  const turn = checkpoint.conversation[order === "履歴" ? 0 : 1];
+  const research = {
+    ...f.ledgerEntry,
+    executionId: turn.executionId,
+    toolCallId: "research",
+    name: "run_research",
+    canonicalArgs: { task: "調査" },
+  };
+  // 台帳順ではなく応答内の実行順で判定する。
+  f.state.ledger.push(research);
+  f.row.ledgerEntryCount++;
+  if (order === "先に承認") turn.toolUseIds.push(research.toolCallId);
+  else turn.toolUseIds.unshift(research.toolCallId);
+  const result = {
+    toolUseId: research.toolCallId,
+    content: JSON.stringify({ findings: "調査済み", toolCalls: 0 }),
+    summary: "調査済み",
+    isError: false,
+    tokensUsed: 7,
+    ...record,
+  };
+  if (saved) turn.results.push(result);
+  f.refreshDigest();
+  const reopen = vi.fn(async () => ({ kind: "opened" as const }));
+  Object.assign(f.lifecycle!, { approvalResume: reopen });
+  f.backend.agentRunWriteCheckpoint.mockImplementation(
+    async ({ step, checkpoint, digest }) => {
+      Object.assign(f.state, { checkpoint, checkpointDigest: digest });
+      f.row.checkpointStep = step;
+      return "null";
+    },
+  );
+  return { ...f, pending, reopen, result };
+}
+
+it.each([true, false])(
+  "承認待ちの前に調査を実行する回は照会と直接再開の両方で採用前に止める（保存結果: %s）",
+  async (saved) => {
+    const f = await researchWithApproval("先に調査", saved);
+    if (saved) {
+      f.row.interruptReason = "approval_timeout";
+      f.persistence.assistantContentPresent = true;
+      f.persistence.assistantPartial = true;
+    }
+    const before = structuredClone(f.state);
+    const status = await f.status();
+    const response = await f.resume();
+    expect(status).toMatchObject({ resumable: false, resumeKind: null });
+    expect(response).toEqual(notResumable);
+    expect(f.claim).not.toHaveBeenCalled();
+    expect(f.adoptResume).not.toHaveBeenCalled();
+    expect(f.markHidden).not.toHaveBeenCalled();
+    expect(f.reopen).not.toHaveBeenCalled();
+    expect(f.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+    expect(f.row).toMatchObject({
+      status: "interrupted",
+      pending: { interactionId: "approval" },
+    });
+    expect(f.state).toStrictEqual(before);
+  },
+);
+
+it("履歴の run_research は空の basis でも照会と直接再開を止め、欄がなければ保存本文を外す", async () => {
+  const f = await researchWithApproval("履歴", true);
+  const result = f.state.checkpoint.conversation[0].results[0];
+  result.basis = [];
+  f.refreshDigest();
+  const assemble = vi.spyOn(
+    await import("./agentRunResumeAssemble.js"),
+    "assembleBatchResume",
+  );
+  onTestFinished(() => assemble.mockRestore());
+  const stopped = {
+    kind: "stop",
+    reason: "records_incomplete",
+    markHidden: false,
+  };
+  await expect(f.status()).resolves.toMatchObject({ resumable: false });
+  await expect(assemble.mock.results[0].value).resolves.toEqual(stopped);
+  await expect(f.resume()).resolves.toEqual(notResumable);
+  await expect(f.readCandidate.mock.results[0].value).resolves.toEqual(stopped);
+  expect(f.claim).not.toHaveBeenCalled();
+  expect(f.adoptResume).not.toHaveBeenCalled();
+  expect(f.markHidden).not.toHaveBeenCalled();
+
+  delete result.basis;
+  f.refreshDigest();
+  await expect(f.status()).resolves.toMatchObject({ resumable: true });
+  await expect(f.resume()).resolves.toMatchObject({
+    status: "claimed",
+    bundle: {
+      batch: {
+        turns: [
+          { results: [fixedResult("research", "staleResult", ja.staleResult)] },
+          { results: [] },
+        ],
+      },
+    },
+  });
+  await expect(
+    f.readCandidate.mock.results.at(-1)!.value,
+  ).resolves.toMatchObject({
+    kind: "candidate",
+    strippedToolCallIds: ["research"],
+  });
+});
+
+it("履歴の調査は固定文になり、後の応答で待つ承認の再提示を妨げない", async () => {
+  const f = await researchWithApproval("履歴", true);
+  await expect(f.status()).resolves.toMatchObject({ resumable: true });
+  await expect(f.resume()).resolves.toMatchObject({
+    status: "claimed",
+    bundle: {
+      batch: {
+        turns: [
+          { results: [{ toolUseId: "research", summary: ja.staleResult }] },
+          { results: [] },
+        ],
+      },
+    },
+  });
+  await expect(f.notify("resume_ack")).resolves.toEqual({ status: "recorded" });
+  expect(f.reopen).toHaveBeenCalledOnce();
+  expect(f.state.checkpoint.conversation[0].results[0].exposure).toEqual([]);
+});
+
+async function researchHistoryWithExposure() {
+  const f = await researchWithApproval("履歴", true, {
+    exposure: [
+      { entryId: "entry", entryVersion: 1, appliedPhases: [], released: false },
+    ],
+  });
+  // 注入には加えず、子が読んだ項目の公開状態だけを変える。
+  f.setEntryMode("mentioned");
+  return { ...f, hideEntry: () => f.setEntryMode("hidden") };
+}
+
+it("履歴の run_research が読んだ項目が公開のままなら固定文で再開する", async () => {
+  const f = await researchHistoryWithExposure();
+  await expect(f.resume()).resolves.toMatchObject({
+    status: "claimed",
+    bundle: {
+      batch: {
+        turns: [
+          { results: [fixedResult("research", "staleResult", ja.staleResult)] },
+          { results: [] },
+        ],
+      },
+    },
+  });
+});
+
+it.each(["interrupted", "waiting_approval"] as const)(
+  "履歴の run_research が読んだ項目が %s で非公開になると固定文の採用前に回全体を止める",
+  async (status) => {
+    const f = await researchHistoryWithExposure();
+    if (status === "interrupted") f.hideEntry();
+    else f.afterClaim(f.hideEntry);
+    const before = structuredClone(f.state);
+
+    await expect(f.resume()).resolves.toEqual(notResumable);
+    expect(f.markHidden).toHaveBeenCalledExactlyOnceWith(request.runId, status);
+    const claimed = status === "waiting_approval";
+    expect(f.claim).toHaveBeenCalledTimes(claimed ? 1 : 0);
+    expect(f.interruptClaim).toHaveBeenCalledTimes(claimed ? 1 : 0);
+    expect(f.adoptResume).not.toHaveBeenCalled();
+    expect(f.reopen).not.toHaveBeenCalled();
+    expect(f.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+    expect(f.state).toStrictEqual(before);
+  },
+);
+
+it.each(["scene", null])(
+  "履歴の run_research で解除時の項目と Phase が不変なら hidden にしない（再開起点 %s）",
+  async (effectiveSceneId) => {
+    const activeSceneId = "scene";
+    const item = {
+      entryId: "entry",
+      entryVersion: 2,
+      released: true,
+      appliedPhases: [{ phaseId: "phase", phaseVersion: 1 }],
+    };
+    const union = createResearchExposureUnion(activeSceneId, effectiveSceneId);
+    union.add("search_codex", { exposure: [item] });
+    const f = await researchWithApproval("履歴", true, union.finish());
+    const checkpoint = f.state.checkpoint;
+    checkpoint.turn = { ...checkpoint.turn, activeSceneId, effectiveSceneId };
+    f.refreshDigest();
+    f.setEntryMode("hidden", activeSceneId);
+
+    const status = await f.status();
+    const response = await f.resume();
+    if (effectiveSceneId === null) {
+      expect(status).toMatchObject({ resumable: false });
+      expect(response).toEqual(notResumable);
+      await expect(
+        f.readCandidate.mock.results.at(-1)!.value,
+      ).resolves.toMatchObject({
+        kind: "stop",
+        reason: "records_incomplete",
+        markHidden: false,
+      });
+      expect(f.result).not.toHaveProperty("exposure");
+      expect(f.claim).not.toHaveBeenCalled();
+    } else {
+      expect(f.result.exposure).toEqual([item]);
+      expect(status).toMatchObject({ resumable: true });
+      expect(response).toMatchObject({ status: "claimed" });
+    }
+    expect(f.markHidden).not.toHaveBeenCalled();
+  },
+);
+
+it("先に承認を決着できる順なら決着後だけ子を再送でき、再中断に調査結果と計数を残す", async () => {
+  const f = await researchWithApproval("先に承認", false);
+  const { interactionId, interactionVersion, toolCallId, executionId } =
+    f.pending;
+  Object.assign(f.backend, {
+    agentRunDecideApproval: async () => {
+      f.row.pending = null;
+      f.row.status = "running";
+      f.row.version++;
+      f.backend.agentRunReadInteractions.mockResolvedValue(
+        JSON.stringify([
+          {
+            interactionId,
+            kind: "approval",
+            version: interactionVersion + 1,
+            toolCallId,
+            status: "resolved",
+            resolution: "rejected",
+          },
+        ]),
+      );
+      return JSON.stringify(f.row);
+    },
+  });
+  await expect(f.status()).resolves.toMatchObject({ resumable: true });
+  await expect(f.resume()).resolves.toMatchObject({
+    status: "claimed",
+    bundle: {
+      batch: {
+        counters: { research: { callCount: 3 } },
+        turns: [
+          expect.anything(),
+          { toolUses: [{ id: toolCallId }, { id: "research" }], results: [] },
+        ],
+      },
+    },
+  });
+  await expect(f.notify("resume_ack")).resolves.toEqual({ status: "recorded" });
+  expect(f.reopen).toHaveBeenCalledOnce();
+  const key = {
+    senderId: f.sender.id,
+    projectId,
+    operationId: request.operationId,
+  };
+  await expect(
+    f.recorder.recordCheckpointCut(key, {
+      kind: "injection",
+      items: [],
+      unrecorded: false,
+      generation: f.row.version,
+    }),
+  ).resolves.toBe("recorded");
+  const { sendAgentMessage, invoke } = registerSend(f);
+  const send = () =>
+    invoke({ sender: f.sender }, "send_agent_message", {
+      ...f.settings,
+      messages: [{ role: "user", content: "調査" }],
+      tools: [],
+      chatMessageId: "assistant",
+      auditContext: {
+        expectedWorkspacePath,
+        projectId,
+        operationId: request.operationId,
+        executionId: "child-send",
+        parentExecutionId: executionId,
+        pathId: researchSubagentPathId,
+      },
+    });
+  expect(f.row.status).toBe("waiting_approval");
+  await expect(send()).resolves.toMatchObject({ ok: false });
+  expect(sendAgentMessage).not.toHaveBeenCalled();
+  await f.recorder.decideApproval({
+    runId: request.runId,
+    expectedVersion: f.row.version,
+    interactionId,
+    interactionVersion,
+    decision: "rejected",
+  });
+  await expect(
+    f.recorder.recordCheckpointCut(key, {
+      kind: "tool_result",
+      ...fixedResult(toolCallId, "rejected", ja.rejected),
+    }),
+  ).resolves.toBe("recorded");
+  await expect(send()).resolves.toMatchObject({ ok: true });
+  expect(sendAgentMessage).toHaveBeenCalledOnce();
+  expect(f.backend.agentRunAddAuditExecutionId).toHaveBeenCalledWith({
+    runId: request.runId,
+    executionId: "child-send",
+  });
+  await expect(
+    f.recorder.recordCheckpointCut(key, {
+      kind: "tool_result",
+      ...f.result,
+    }),
+  ).resolves.toBe("recorded");
+  await expect(
+    f.recorder.recordCheckpointCut(key, {
+      kind: "counters",
+      counters: {
+        ...f.state.checkpoint.counters,
+        totalCalls: 5,
+        totalTokens: 7,
+        research: { callCount: 4 },
+      },
+    }),
+  ).resolves.toBe("recorded");
+  await f.recorder.interruptSender(f.sender.id, "renderer_lost");
+  expect(f.row.status).toBe("interrupted");
+  expect(f.state.checkpoint.conversation.at(-1)?.results.at(-1)).toStrictEqual(
+    f.result,
+  );
+  expect(f.state.checkpoint.counters.research.callCount).toBe(4);
+  await expect(f.status()).resolves.toMatchObject({ resumable: true });
+  await expect(
+    f.resume({
+      ...batchRequest,
+      operationId: "retry",
+      requestId: "retry",
+      expectedVersion: f.row.version,
+    }),
+  ).resolves.toMatchObject({
+    status: "claimed",
+    bundle: {
+      batch: {
+        phase: "awaiting_response",
+        counters: { research: { callCount: 4 } },
+      },
+    },
+  });
+  expect(f.reopen).toHaveBeenCalledOnce();
+  expect(sendAgentMessage).toHaveBeenCalledOnce();
+});
 
 it("最後の応答に再発行するカードがあると実状態と承認の控えを渡す", async () => {
   const f = await batchFixture();

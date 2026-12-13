@@ -966,6 +966,32 @@ describe("search_codex の露出", () => {
     expect(result.exposure).toBeUndefined();
   });
 
+  it.each(["FTS", "LIKE", "全候補が hidden"])(
+    "%s の版照合失敗では露出だけを省き、可視性の照会失敗は握りつぶさない",
+    async (arm) => {
+      const h = harness({
+        fts: () =>
+          arm === "FTS" ? [ftsHit("pub"), ftsHit("hid")] : [ftsHit("hid")],
+      });
+      const run = createCodexReadExecutors(h.ctx).search_codex;
+      const input = { query: arm === "LIKE" ? "dr" : "dragon" };
+      const plain = await run(input);
+      expect(ids(plain)).not.toContain("hid");
+      expect(ids(plain).length === 0).toBe(arm === "全候補が hidden");
+      let failVisibility = false;
+      h.onSql.current = (sql) => {
+        if (isVersionSelect({ sql, params: [] })) throw new Error("版照合失敗");
+        if (failVisibility && sql.includes('"context_mode"'))
+          throw new Error("可視性判定失敗");
+      };
+      expect(await run(input, true, true)).toStrictEqual(plain);
+      expect(h.sent.filter(isVersionSelect)).toHaveLength(1);
+      failVisibility = true;
+      await expect(run(input, true, true)).rejects.toThrow();
+      expect(h.sent.at(-1)?.sql).toContain('"context_mode"');
+    },
+  );
+
   it("版の select は可視性の select より先に行う", async () => {
     const h = harness({
       entries: [{ id: "pub", name: "Pub", summary: densePub.summary }],
