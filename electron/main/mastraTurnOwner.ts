@@ -1631,6 +1631,19 @@ export function createMastraTurnOwner(
     const repeated: boolean[] = [];
     const startedToolCallKeys = new Set<string>();
     const completedToolCallKeys = new Set<string>();
+    const uiToolResults = new Map<string, MastraAgentTurnUiToolResult>();
+    const writeToolResults = new Map<
+      string,
+      { readonly content: unknown; readonly undoId?: string }
+    >();
+    const nativeWriteOutput = (name: string, content: unknown) => {
+      const text = JSON.stringify(content);
+      return {
+        text,
+        summary: `${name} completed`,
+        tokensUsed: tokenizer.countTokens(text),
+      };
+    };
     let declaredToolNames = new Set<string>();
     const citations: MastraAgentTurnCitation[] = [];
     let finalThinkingBlocks: MastraAgentTurnThinkingBlock[] = [];
@@ -1794,12 +1807,7 @@ export function createMastraTurnOwner(
               ),
             });
       let uiOperationAttempts = 0;
-      const uiToolResults = new Map<string, MastraAgentTurnUiToolResult>();
       const writeCapabilities = new Map<string, AgentWireCapabilityGrant>();
-      const writeToolResults = new Map<
-        string,
-        { readonly content: unknown; readonly undoId?: string }
-      >();
       const uiToolBindings = uiToolNames.map((name) => {
         const definition = uiTools?.get(name);
         if (!definition) throw new Error("MASTRA_AGENT_UI_TOOL_MISSING");
@@ -2020,12 +2028,7 @@ export function createMastraTurnOwner(
             });
             successfulWriteProcessor?.(command, bound, content, turn.senderId);
             assertLive(turn);
-            const text = JSON.stringify(content);
-            return {
-              text,
-              summary: `${name} completed`,
-              tokensUsed: tokenizer.countTokens(text),
-            };
+            return nativeWriteOutput(name, content);
           },
         };
       });
@@ -2376,6 +2379,20 @@ export function createMastraTurnOwner(
       if (loopStopped && turn.forcedCause === null) {
         const { handle, response } = turn;
         if (handle === null || response === null) throw endError(turn, error);
+        // Stop can skip the adapter's onToolResult after a successful write.
+        // Normally that callback has already consumed the result and its tokens.
+        for (const [key, write] of writeToolResults) {
+          const i = toolCallRecordIndexes.get(key);
+          if (i === undefined || completedToolCallKeys.has(key)) continue;
+          const call = toolCallRecords[i]!;
+          if (call.name === "apply_ai_tree_plan" && !write.undoId) continue;
+          const { summary: resultSummary, tokensUsed } =
+            uiToolResults.get(key) ??
+            nativeWriteOutput(call.name, write.content);
+          toolCallRecords[i] = { ...call, ...write, resultSummary, tokensUsed };
+          loopState = recordToolResultTokens(loopState, tokensUsed);
+          completedToolCallKeys.add(key);
+        }
         const completedRecordIndexes = new Set(
           [...completedToolCallKeys]
             .map((key) => toolCallRecordIndexes.get(key))
