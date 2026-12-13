@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::snapshots::{
-    attach_codex_spans, attach_snippet_spans, codex_snapshot_spans_usable,
+    attach_codex_spans, attach_snippet_spans, codex_snapshot_spans_usable, codex_summary,
     restore_codex_authorship_spans, restore_snippet_authorship_spans,
     restore_unknown_codex_authorship_spans,
 };
@@ -235,8 +235,40 @@ pub fn replay_codex_tag_delta_in_tx(
     Ok(true)
 }
 
+pub fn codex_journal_snapshot(
+    row: &UndoJournalRow,
+    after: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let raw = if after { &row.after_json } else { &row.before_json };
+    let mut snap: serde_json::Value = serde_json::from_str(raw.as_deref().unwrap_or("null"))?;
+    if row.op_kind == "delete" && snap.get("entry").is_some() {
+        snap = snap["entry"].take();
+    }
+    anyhow::ensure!(
+        snap["id"] == row.entity_id && snap["projectId"] == row.project_id
+            && (snap["summary"].is_null() || snap["summary"].is_string()),
+        "Codex entry '{}' version conflict during journal restore", row.entity_id
+    );
+    Ok(snap)
+}
+
+pub fn checked_codex_source(
+    conn: &Connection,
+    row: &UndoJournalRow,
+    undo: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let snap = codex_journal_snapshot(row, undo)?;
+    let version = match (row.op_kind.as_str(), undo) {
+        ("update", false) => row.base_version,
+        _ => row.result_version,
+    };
+    crate::snapshots::check_codex_summary(conn, &row.entity_id, &row.project_id, version, &snap)?;
+    Ok(snap)
+}
+
 fn restore_codex_entry_fields(
     conn: &Connection,
+    source: &serde_json::Value,
     snap: &serde_json::Value,
     entity_id: &str,
     project_id: &str,
@@ -249,17 +281,14 @@ fn restore_codex_entry_fields(
     // The original workspace schema permits NULL summaries. Preserve an
     // explicit snapshot null; only a truly missing legacy key falls back to
     // the historical empty string.
-    let summary = snap
-        .get("summary")
-        .map(serde_json::Value::as_str)
-        .unwrap_or(Some(""));
+    let summary = codex_summary(snap);
     let content = snap["content"].as_str().unwrap_or("{}");
     let aliases = snap["aliases"].as_str();
     let excluded_aliases = snap["excludedAliases"].as_str();
     let readings = snap["readings"].as_str();
     let parent_id = snap["parentId"].as_str();
     let icon = snap["icon"].as_str();
-    let context_mode = snap["contextMode"].as_str().unwrap_or("mentioned");
+    let context_mode = snap["contextMode"].as_str();
     let children_budget = snap["childrenBudget"].as_str().unwrap_or("compact");
     let notes = snap["notes"].as_str();
     let spans_usable = codex_snapshot_spans_usable(conn, entity_id, snap)?;
@@ -277,7 +306,7 @@ fn restore_codex_entry_fields(
     let updated = conn.execute(
         "UPDATE codex_entries SET type = COALESCE(?1, type), name = ?2,
          summary = ?3, content = ?4, aliases = ?5, excluded_aliases = ?6,
-         readings = ?7, parent_id = ?8, icon = ?9, context_mode = ?10,
+         readings = ?7, parent_id = ?8, icon = ?9, context_mode = COALESCE(?10, context_mode),
          children_budget = ?11, notes = ?12, version = ?13, updated_at = datetime('now')
          WHERE id = ?14 AND project_id = ?15 AND version = ?16",
         params![
@@ -312,11 +341,14 @@ fn restore_codex_entry_fields(
                 serde_json::from_str::<serde_json::Value>(&live_content)
                     .is_ok_and(|live| live == doc)
             });
-        if live_summary.as_deref() != summary || !same_content {
-            restore_unknown_codex_authorship_spans(conn, entity_id, summary, Some(content))?;
+        let summary_changed = live_summary.as_deref() != summary;
+        if summary_changed || !same_content {
+            restore_unknown_codex_authorship_spans(
+                conn, entity_id, summary, Some(content), summary_changed, !same_content,
+            )?;
         }
     } else {
-        restore_codex_authorship_spans(conn, entity_id, snap)?;
+        crate::snapshots::restore_codex_span_changes(conn, entity_id, Some(source), snap, false)?;
     }
     Ok(())
 }
@@ -378,10 +410,7 @@ fn insert_codex_from_snap(
     );
     let entry_type = snap["type"].as_str().unwrap_or("lore");
     let name = snap["name"].as_str().unwrap_or("Untitled");
-    let summary = snap
-        .get("summary")
-        .map(serde_json::Value::as_str)
-        .unwrap_or(Some(""));
+    let summary = codex_summary(snap);
     let content = snap["content"].as_str().unwrap_or("{}");
     let aliases = snap["aliases"].as_str();
     let excluded_aliases = snap["excludedAliases"].as_str();
@@ -389,7 +418,7 @@ fn insert_codex_from_snap(
     let parent_id = snap["parentId"].as_str();
     let icon = snap["icon"].as_str();
     let tags_cache = snap["tagsCache"].as_str();
-    let context_mode = snap["contextMode"].as_str().unwrap_or("mentioned");
+    let context_mode = snap["contextMode"].as_str().unwrap_or("hidden");
     let children_budget = snap["childrenBudget"].as_str().unwrap_or("compact");
     let source_chat_message_id = snap["sourceChatMessageId"].as_str();
     let notes = snap["notes"].as_str();
@@ -826,6 +855,7 @@ pub fn revert_undo_journal_in_tx(
     match row.entity_kind.as_str() {
         "codex_entry" => match row.op_kind.as_str() {
             "create" => {
+                checked_codex_source(conn, &row, true)?;
                 let deleted = conn.execute(
                     "DELETE FROM codex_entries WHERE id = ?1 AND project_id = ?2 AND version = ?3",
                     params![row.entity_id, project_id, row.result_version],
@@ -847,6 +877,7 @@ pub fn revert_undo_journal_in_tx(
                 let replay_version = next_codex_replay_version(row.result_version, "undo update")?;
                 restore_codex_entry_fields(
                     conn,
+                    &checked_codex_source(conn, &row, true)?,
                     &snap,
                     &row.entity_id,
                     project_id,
@@ -1051,8 +1082,10 @@ pub fn apply_undo_journal_in_tx(
                     restore_unknown_codex_authorship_spans(
                         conn,
                         &row.entity_id,
-                        snap["summary"].as_str(),
+                        codex_summary(&snap),
                         snap["content"].as_str(),
+                        true,
+                        true,
                     )?;
                 }
                 advance_codex_journal_state_token(
@@ -1072,6 +1105,7 @@ pub fn apply_undo_journal_in_tx(
                 let replay_version = next_codex_replay_version(row.base_version, "redo update")?;
                 restore_codex_entry_fields(
                     conn,
+                    &checked_codex_source(conn, &row, false)?,
                     &snap,
                     &row.entity_id,
                     project_id,
@@ -1090,6 +1124,7 @@ pub fn apply_undo_journal_in_tx(
                 // Redoing a delete removes the row that undo just restored.
                 // The matching undo rewrites both sides of the delete journal
                 // to the fresh live token, so redo guards on result_version.
+                checked_codex_source(conn, &row, false)?;
                 let deleted = conn.execute(
                     "DELETE FROM codex_entries WHERE id = ?1 AND project_id = ?2 AND version = ?3",
                     params![row.entity_id, project_id, row.result_version],
@@ -1243,8 +1278,9 @@ pub fn codex_update_before_snapshot(
     conn: &Connection,
     entry_id: &str,
     base_json: &str,
+    record_summary_time: bool,
 ) -> anyhow::Result<String> {
-    attach_codex_spans(conn, entry_id, base_json)
+    attach_codex_spans(conn, entry_id, base_json, record_summary_time)
 }
 
 /// Build codex update after_json with authorship spans (call after mutation).
@@ -1252,8 +1288,9 @@ pub fn codex_update_after_snapshot(
     conn: &Connection,
     entry_id: &str,
     base_json: &str,
+    record_summary_time: bool,
 ) -> anyhow::Result<String> {
-    attach_codex_spans(conn, entry_id, base_json)
+    attach_codex_spans(conn, entry_id, base_json, record_summary_time)
 }
 
 /// Build snippet create after_json with authorship spans.
@@ -1320,6 +1357,7 @@ mod tests {
                 id TEXT PRIMARY KEY,
                 codex_entry_id TEXT REFERENCES codex_entries(id) ON DELETE CASCADE,
                 phase_id TEXT,
+                detail_value_id TEXT,
                 snippet_id TEXT REFERENCES snippets(id) ON DELETE CASCADE,
                 from_pos INTEGER NOT NULL,
                 to_pos INTEGER NOT NULL,
@@ -1396,7 +1434,7 @@ mod tests {
                 |row| row.get::<_, String>(0),
             )
             .unwrap();
-        let before_json = codex_update_before_snapshot(&conn, entry_id, &before_base).unwrap();
+        let before_json = codex_update_before_snapshot(&conn, entry_id, &before_base, true).unwrap();
 
         conn.execute(
             "UPDATE codex_entries
@@ -1423,7 +1461,7 @@ mod tests {
                 |row| row.get::<_, String>(0),
             )
             .unwrap();
-        let after_json = codex_update_after_snapshot(&conn, entry_id, &after_base).unwrap();
+        let after_json = codex_update_after_snapshot(&conn, entry_id, &after_base, true).unwrap();
 
         insert_undo_journal_in_tx(
             &conn,
