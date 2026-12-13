@@ -350,7 +350,8 @@ beforeEach(async () => {
                 "DELETE FROM codex_entries WHERE id=? AND project_id=? AND version=?",
               )
               .run(String(entryId), projectId, Number(baseVersion));
-            if (!result.changes) return { ok: false, error: "version conflict" };
+            if (!result.changes)
+              return { ok: false, error: "version conflict" };
             deletedVersion = Number(baseVersion);
           } else {
             insert(codexEntries, {

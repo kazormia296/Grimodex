@@ -1623,6 +1623,11 @@ describe("codexStore", () => {
   });
 
   describe("registerRubyReading", () => {
+    afterEach(() => {
+      // clearAllMocks では読取結果が残り、後続の削除にもこの版が渡る。
+      mockGetCodexEntry.mockReset();
+    });
+
     it("ライセンス書き込み制限中は DB を読み書きしない", async () => {
       mockBlockIfUnlicensed.mockReturnValue(true);
       mockListCodexMatchTargets.mockResolvedValue([

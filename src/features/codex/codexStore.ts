@@ -1028,18 +1028,25 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   },
 
   remove: async (id) => {
-    const before = get().entries.find((e) => e.id === id);
+    const listed = get().entries.find((e) => e.id === id);
     stopHistoryLinking(getCurrentProjectId(), id);
     const stickies = createOwnerStickyMemory(getCurrentProjectId());
     // フェーズ（hidden を含む）は削除で消えるので、ゴミ箱の記録のために削除の前に読む。
     let phases: CodexPhaseSnapshot | undefined;
-    if (before && !useGlobalHistoryStore.getState().isReplaying) {
+    if (listed && !useGlobalHistoryStore.getState().isReplaying) {
       await stickies.capture(id, codexStickyKeys(id));
       phases = await readCodexPhasesForTrash(id);
     }
+    let before: CodexEntry | undefined;
     let deletionReceipt: CanonicalWriteReceipt | undefined;
     try {
-      deletionReceipt = await deleteCodexEntry(getCurrentProjectId(), id);
+      // 一覧が古くても、ゴミ箱・Undo の控えと同じ版だけを削除する。
+      const projectId = getCurrentProjectId();
+      const latest = listed ? await getCodexEntry(projectId, id) : undefined;
+      before = latest ?? listed;
+      deletionReceipt = latest
+        ? await deleteCodexEntry(projectId, id, { baseVersion: latest.version })
+        : await deleteCodexEntry(projectId, id);
       await get().loadEntries();
     } catch (e) {
       toast.error(i18next.t("codex.store.deleteFailed"));
