@@ -345,7 +345,15 @@ function ConnectedCodexSurface() {
       }}
       onSaveEntry={async (entryId, edits) => {
         if (!canEditEntry(entryId)) return false;
-        return saveTypeAndSummary(entryId, edits);
+        const state = useCodexStore.getState();
+        const row =
+          state.entries.find((entry) => entry.id === entryId) ??
+          (state.selectedEntry?.id === entryId ? state.selectedEntry : null);
+        if (!row) return false;
+        const { version, type, summary } = row;
+        const seen = { version, type, summary };
+        const result = await saveTypeAndSummary(entryId, edits, seen);
+        return result.status === "saved";
       }}
       readOnly={!canEditSelected}
     />

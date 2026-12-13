@@ -757,9 +757,12 @@ it("cannot overwrite restored summary with a delayed generated summary", async (
   mount();
   await openDetail(1);
   await act(async () => {
-    await useCodexStore
-      .getState()
-      .saveTypeAndSummary(entry.id, { type: "character", summary: "" });
+    const store = useCodexStore.getState();
+    await store.saveTypeAndSummary(
+      entry.id,
+      { type: "character", summary: "" },
+      store.entries.find((item) => item.id === entry.id)!,
+    );
   });
   await act(async () => {
     useCodexStore.getState().setSelectedEntry(null);
@@ -873,10 +876,13 @@ it.each(["type form", "ruby registration"] as const)(
       const store = useCodexStore.getState();
       const saved =
         operation === "type form"
-          ? await store.saveTypeAndSummary(entry.id, {
-              type: "location",
-              summary: "",
-            })
+          ? (
+              await store.saveTypeAndSummary(
+                entry.id,
+                { type: "location", summary: "" },
+                store.entries.find((item) => item.id === entry.id)!,
+              )
+            ).status === "saved"
           : await store.registerRubyReading(
               entry.id,
               "original alias",

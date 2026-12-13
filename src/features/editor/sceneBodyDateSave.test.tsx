@@ -8,7 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { toast } from "sonner";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import i18next from "@/lib/i18n";
@@ -22,7 +22,6 @@ import { useLinearEditorStore } from "./linearEditorStore";
 
 import { EditorPane } from "./EditorPane";
 import {
-  _resetRetainedEditorRecoveryDraftsForTests,
   announcePersistedBinding,
   registerPersistedBindingHandler,
   unregisterPersistedBindingHandler,
@@ -42,11 +41,6 @@ import {
   ID,
   installSceneStorage,
 } from "./sceneBodyDateSave.testSupport";
-
-afterEach(() => {
-  cleanup();
-  _resetRetainedEditorRecoveryDraftsForTests();
-});
 
 const PROJECT = "scene-date-project";
 const WORKSPACE = "/scene-date.gdx";
