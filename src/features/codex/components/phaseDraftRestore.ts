@@ -68,10 +68,19 @@ export async function assertPhaseStillBased(
     isRetired: () => boolean;
   },
 ): Promise<void> {
-  if (!draft.verify) return;
-  const latest = await getPhase(phaseId);
-  const stored = latest?.[COLUMN[field]] ?? null;
-  if (latest && (stored === draft.base || stored === draft.value)) return;
+  if (field === "summary") {
+    const { base, initialVersion: version } = draft;
+    if (base !== undefined) {
+      if (!draft.verify) return;
+      const row = await getPhase(phaseId).catch(() => undefined);
+      if (row?.version === version && row.summaryOverride === base) return;
+    }
+  } else {
+    if (!draft.verify) return;
+    const latest = await getPhase(phaseId);
+    const stored = latest?.contentOverride ?? null;
+    if (latest && (stored === draft.base || stored === draft.value)) return;
+  }
   const message = `phase changed since the draft: ${phaseId}`;
   if (view.isRetired()) {
     // 帯は出せないので、版の衝突と同じ文で知らせる（内部の文は画面に出さない）。
@@ -93,9 +102,15 @@ export function settlePhaseDraft(
   drafts: Map<string, PhaseDraft>,
   phaseId: string,
   written: PhaseDraft,
+  summary?: { value: string | null; version: number },
 ): void {
   const current = drafts.get(phaseId);
-  if (current === written) {
+  if (summary && current !== written) return;
+  if (summary && written.value !== summary.value) {
+    // 同じ土台の追記だけを進める。保存中の切替で立った verify は残す。
+    written.base = summary.value;
+    written.initialVersion = summary.version;
+  } else if (current === written) {
     drafts.delete(phaseId);
   } else if (current) {
     current.base = written.value;
@@ -148,6 +163,7 @@ export function usePhaseDraftRestore(options: {
               },
               read: () => {
                 const draft = drafts.get(phaseId)!;
+                if (field === "summary") return draft;
                 return { value: draft.value, base: draft.base };
               },
             },
@@ -169,12 +185,16 @@ export function usePhaseDraftRestore(options: {
           isEdited: () =>
             edited.current.has(`${field}:${activePhaseId}`) ||
             latest.current.fields[field].drafts.has(activePhaseId),
-          restore: ({ value, base }) => {
+          restore: ({ value, base, ...held }) => {
             const { fields, initialVersion, markDirty } = latest.current;
             const { drafts, autoSave, show } = fields[field];
             drafts.set(activePhaseId, {
               value: value!,
-              initialVersion: initialVersion(activePhaseId),
+              initialVersion:
+                "initialVersion" in held &&
+                typeof held.initialVersion === "number"
+                  ? held.initialVersion
+                  : initialVersion(activePhaseId),
               base,
               verify: true,
             });
