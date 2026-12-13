@@ -7,7 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Editor } from "@tiptap/core";
 import { getTableColumns, getTableName } from "drizzle-orm";
 import type { SQLiteTable } from "drizzle-orm/sqlite-core";
@@ -16,6 +16,11 @@ import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import { toast } from "sonner";
 import "@/application/composition/runtimeStoreComposition";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  collectQuiescenceParticipantRecovery,
+  hasPendingQuiescenceParticipantsForScopes,
+} from "@/application/lifecycle/quiescenceParticipants";
+import { isGridBeatPending } from "@/features/editor/beat/gridBeatMutationQueue";
 import {
   abComparisonRuns,
   aiUsage,
@@ -111,6 +116,9 @@ let proposalRead:
   | (ReturnType<typeof latch> & { finalOnly?: boolean })
   | undefined;
 let failWrite: boolean;
+let beatRead: ReturnType<typeof latch> | undefined;
+const beatReads = vi.fn();
+const beatWrites = vi.fn();
 const success = (value: unknown = null) => ({ ok: true, value });
 async function invoke(
   command: string,
@@ -135,6 +143,16 @@ async function invoke(
         proposalRead.entered.mock.calls.length === 2
       )
         await proposalRead.wait;
+    }
+    if (
+      args.sql?.includes('"unplaced_beats_doc"') &&
+      args.params?.includes(scene.id)
+    ) {
+      beatReads();
+      if (beatRead && !beatRead.entered.mock.calls.length) {
+        beatRead.entered();
+        await beatRead.wait;
+      }
     }
     if (context && args.params?.includes("matched-id")) {
       context.entered();
@@ -186,6 +204,7 @@ async function invoke(
     });
   }
   if (command === "tree_node_patch" && p?.patch?.unplacedBeatsDoc) {
+    beatWrites();
     write?.entered();
     await write?.wait;
     if (failWrite) return { ok: false, error: "write failed" };
@@ -309,6 +328,8 @@ afterEach(async () => {
   unsubscribe();
   await act(async () => {
     context?.release();
+    beatRead?.release();
+    beatRead = undefined;
     write?.release();
     bodyWrite?.release();
     proposalRead?.release();
@@ -1035,4 +1056,233 @@ it("中央の失効再読込: 後から届き別場面の Grid で見送った�
   expect(second()?.getText()).toBe("_Other");
   expect(staging().pending).toBeNull();
   expect(streams).toHaveLength(0);
+});
+
+const oldBeats = JSON.stringify([
+  {
+    id: "b",
+    beatType: "free",
+    pov: null,
+    collapsed: false,
+    content: [{ type: "text", text: "old" }],
+  },
+]);
+const locked =
+  "この場面の AI 編集が終わってから、もう一度ビートを編集してください。";
+
+function expectClean() {
+  expect(isGridBeatPending(scene.id)).toBe(false);
+  expect(
+    hasPendingQuiescenceParticipantsForScopes([
+      { kind: "tree-node", entityId: scene.id },
+    ]),
+  ).toBe(false);
+  expect(beatWrites).not.toHaveBeenCalled();
+  expect(
+    db.exec("SELECT version, unplaced_beats_doc FROM tree_nodes WHERE id = ?", [
+      scene.id,
+    ])[0].values,
+  ).toEqual([[0, oldBeats]]);
+}
+
+async function rejectAi() {
+  const reject = () =>
+    fireEvent.click(screen.getByText(i18next.t("inlineAi.reject")));
+  if (ai().status === "generating") reject();
+  reject();
+  await until(() => ai().status === "idle");
+}
+
+describe.each(["追加", "編集"])("AI 先着 → Grid %s", (mode) => {
+  beforeEach(() => {
+    db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [oldBeats]);
+    useTreeStore.getState().setNodePreview(scene.id, { unplaced: '["old"]' });
+    beatWrites.mockClear();
+  });
+
+  function grid() {
+    const view = render(
+      <GridSceneCard
+        scene={scene}
+        display={{
+          showSynopsis: false,
+          showBeats: true,
+          showCodex: false,
+          showStatusLabel: false,
+          showLabelBar: false,
+          showForeshadow: false,
+          compactCards: false,
+        }}
+      />,
+    );
+    const start = () =>
+      mode === "追加"
+        ? fireEvent.click(view.container.querySelector("ol + div button")!)
+        : fireEvent.doubleClick(
+            view.container.querySelector("li span:last-child")!,
+          );
+    const field = () => view.container.querySelector("textarea");
+    async function edit() {
+      start();
+      await until(field);
+      expect(field()!.value).toBe(mode === "追加" ? "" : "old");
+      return field()!;
+    }
+    async function refused() {
+      vi.mocked(toast.info).mockClear();
+      beatReads.mockClear();
+      await act(async () => {
+        start();
+      });
+      expect.soft(field()).toBeNull();
+      expect.soft(beatReads).not.toHaveBeenCalled();
+      expect.soft(toast.info).toHaveBeenCalledWith(locked);
+      expect(collectQuiescenceParticipantRecovery()).toEqual([]);
+      expectClean();
+    }
+    return { start, edit, field, refused };
+  }
+
+  async function generate() {
+    run();
+    await until(() => streams.length === 1);
+    expect(ai().activeEditor).toBe(body());
+    expect(ai().activeDocumentKey).toBe(encodeDocumentKey(key));
+  }
+
+  it.each(["generating", "diffShown", "error"])(
+    "中央 %s 中は読込もせず、終了後の再操作で開く",
+    async (status) => {
+      await open();
+      const view = grid();
+      await generate();
+      if (status === "diffShown") await finishLinear();
+      if (status === "error") await act(async () => streams[0].onError("test"));
+      expect(ai().status).toBe(status);
+      await view.refused();
+      await rejectAi();
+      expect(view.field()).toBeNull();
+      await view.edit();
+      expectClean();
+      expect(streams).toHaveLength(1);
+    },
+  );
+
+  it.each(["入力", "変換開始"])(
+    "未変更欄の最初の%sで値・印・dirty を変えない",
+    async (event) => {
+      await open();
+      const view = grid();
+      const input = await view.edit();
+      const original = input.value;
+      await generate();
+      expect(input.isConnected).toBe(true);
+      if (event === "変換開始") {
+        fireEvent.compositionStart(input);
+        expect.soft(toast.info).toHaveBeenCalledWith(locked);
+        expectClean();
+        fireEvent.input(input, {
+          target: { value: "未確定" },
+          isComposing: true,
+        });
+        fireEvent.compositionEnd(input);
+      } else fireEvent.change(input, { target: { value: "new" } });
+      expect.soft(input.value).toBe(original);
+      expect.soft(toast.info).toHaveBeenCalledWith(locked);
+      expectClean();
+      await act(async () => {
+        fireEvent.blur(input);
+      });
+      expect(view.field()).toBeNull();
+      expectClean();
+    },
+  );
+
+  it.each(["所有中", "所有終了後"])(
+    "中央の%sに返った古い読込で開かない",
+    async (when) => {
+      await open();
+      const view = grid();
+      beatRead = latch();
+      view.start();
+      await until(() => beatRead?.entered.mock.calls.length);
+      expectClean();
+      await generate();
+      if (when === "所有終了後") await rejectAi();
+      await act(async () => beatRead?.release());
+      expect.soft(view.field()).toBeNull();
+      expect(toast.info).toHaveBeenCalledWith(locked);
+      expectClean();
+      if (when === "所有中") await rejectAi();
+      await view.edit();
+    },
+  );
+
+  it("所有終了後の新しい入力を遅い読込で消さない", async () => {
+    await open();
+    const view = grid();
+    beatRead = latch();
+    view.start();
+    await until(() => beatRead?.entered.mock.calls.length);
+    await generate();
+    await rejectAi();
+    const input = await view.edit();
+    fireEvent.change(input, { target: { value: "next" } });
+    await act(async () => beatRead?.release());
+    expect(view.field()?.value).toBe("next");
+    expect(isGridBeatPending(scene.id)).toBe(true);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await until(() => !view.field());
+    expect(beatWrites).toHaveBeenCalledOnce();
+  });
+
+  it.each(["同じ場面", "別の場面"])("Linear 生成中: %s", async (target) => {
+    const { a, b } = await linearPair();
+    const owner = target === "同じ場面" ? b : a;
+    owner.slash();
+    await until(() => streams.length === 1);
+    expect(ai().activeEditor).toBe(owner.editor);
+    expect(ai().activeDocumentKey).toBeNull();
+    expect(ai().status).toBe("generating");
+    const view = grid();
+    if (target === "同じ場面") {
+      await view.refused();
+      await rejectAi();
+    }
+    const input = await view.edit();
+    fireEvent.change(input, { target: { value: "new" } });
+    expect(isGridBeatPending(scene.id)).toBe(true);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await until(() => !view.field());
+    expect(beatWrites).toHaveBeenCalledOnce();
+    expect(
+      db.exec("SELECT unplaced_beats_doc FROM tree_nodes WHERE id = ?", [
+        scene.id,
+      ])[0].values[0][0],
+    ).toContain("new");
+    if (target === "別の場面") expect(ai().status).toBe("generating");
+  });
+
+  it.each(["workspace", "project"])(
+    "旧 %s の中央所有は同じ ID の欄を止めない",
+    async (scope) => {
+      await open();
+      await generate();
+      const view = grid();
+      try {
+        if (scope === "workspace")
+          setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 2 });
+        else publishCurrentProjectId("other");
+        const input = await view.edit();
+        fireEvent.change(input, { target: { value: "next" } });
+        expect(input.value).toBe("next");
+        expect(isGridBeatPending(scene.id)).toBe(true);
+        expect(ai().status).toBe("generating");
+        fireEvent.keyDown(input, { key: "Escape" });
+      } finally {
+        setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 1 });
+        publishCurrentProjectId(projectId);
+      }
+    },
+  );
 });

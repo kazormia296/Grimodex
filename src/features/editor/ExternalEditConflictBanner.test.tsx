@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
@@ -11,6 +11,92 @@ import { toast } from "sonner";
 import { ExternalEditConflictBanner } from "./ExternalEditConflictBanner";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+
+const { default: i18n } = await import("@/lib/i18n");
+
+describe("ExternalEditConflictBanner の競合の説明", () => {
+  const documentKey = {
+    kind: "tree",
+    id: "node-1",
+    storage: "database",
+  } as const;
+  const external = {
+    documentKey,
+    sceneId: documentKey.id,
+    domain: "tree",
+    opType: "update",
+    entityId: documentKey.id,
+  };
+  const retired = { ...external, opType: "scene.retired-save" };
+  const { pushConflict, shiftConflict, clear } =
+    useExternalWriteStore.getState();
+
+  afterEach(async () => {
+    await act(async () => {
+      clear();
+      await i18n.changeLanguage("ja");
+    });
+  });
+
+  function show(conflict: typeof external) {
+    pushConflict(conflict);
+    render(
+      <ExternalEditConflictBanner
+        nodeId={documentKey.id}
+        documentKey={documentKey}
+      />,
+    );
+  }
+
+  it.each([
+    [
+      "ja",
+      "前の画面で保存できていなかった変更が、いま保存されました。再読み込みすると、この内容の保存していない編集は失われます。編集中の内容を保持すると、保存するときにその変更を上書きすることがあります。",
+    ],
+    [
+      "en",
+      "Changes that couldn't be saved earlier from a previous view have now been saved. Reloading discards your unsaved edits to this content. Keeping your edits may overwrite those changes when they are saved.",
+    ],
+  ])("前の画面の保存が通ったことを示す (%s)", async (language, body) => {
+    await i18n.changeLanguage(language);
+    show(retired);
+    expect(screen.getByText(body)).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("externalWrite.conflictBody"))).toBeNull();
+  });
+
+  it("後から来た外部の競合に同じ位置で差し替え、解消すると帯が消える", () => {
+    show(retired);
+    const other = {
+      ...external,
+      documentKey: { ...documentKey, id: "node-2" },
+      sceneId: "node-2",
+      entityId: "node-2",
+    };
+    act(() => {
+      pushConflict(other);
+      pushConflict(external);
+    });
+    expect(
+      screen.getByText(i18n.t("externalWrite.conflictBody")),
+    ).toBeInTheDocument();
+    expect(useExternalWriteStore.getState().conflicts).toEqual([
+      external,
+      other,
+    ]);
+    act(() => shiftConflict(documentKey));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(useExternalWriteStore.getState().conflicts).toEqual([other]);
+  });
+
+  it("外部の競合の後に前の画面の保存が通っても従来の説明を保つ", () => {
+    show(external);
+    const body = i18n.t("externalWrite.conflictBody");
+    expect(screen.getByText(body)).toBeInTheDocument();
+    act(() => pushConflict(retired));
+    expect(screen.getByText(body)).toBeInTheDocument();
+    expect(useExternalWriteStore.getState().conflicts).toEqual([external]);
+  });
+});
 
 function renderBanner(onKeepMine: () => Promise<void>) {
   act(() => {
