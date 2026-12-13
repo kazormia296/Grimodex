@@ -1584,6 +1584,9 @@ export function validateObjectIdentityDeclarations(declarations, producerRegistr
     producerRegistry?.entries?.map((entry) => entry?.id).filter(isNonEmptyString) ?? [],
   );
   const declaredProducerIds = new Set();
+  const materialKinds = new Set();
+  const keyPrefixes = new Set();
+  const keyPattern = /^([a-z][a-z0-9-]*:)\{[a-z][a-z0-9_]*\}$/;
   for (const entry of declarations.entries) {
     const producerId = entry?.producerId;
     if (!isNonEmptyString(producerId)) continue;
@@ -1594,8 +1597,22 @@ export function validateObjectIdentityDeclarations(declarations, producerRegistr
     if (!producerIds.has(producerId)) {
       errors.push(`narrative object identity declarations reference unknown producerId: ${producerId}`);
     }
-    const materialKinds = new Set();
     for (const object of Array.isArray(entry.objects) ? entry.objects : []) {
+      const keyTemplate = object?.keyTemplate;
+      const prefix = isNonEmptyString(keyTemplate)
+        ? keyPattern.exec(keyTemplate)?.[1]
+        : undefined;
+      if (!prefix) {
+        errors.push(
+          `narrative object identity declarations invalid keyTemplate ${keyTemplate} for producerId: ${producerId}`,
+        );
+      } else if (keyPrefixes.has(prefix)) {
+        errors.push(
+          `narrative object identity declarations duplicate key prefix ${prefix} for producerId: ${producerId}`,
+        );
+      } else {
+        keyPrefixes.add(prefix);
+      }
       const materialKind = object?.materialKind;
       if (!isNonEmptyString(materialKind)) continue;
       if (materialKinds.has(materialKind)) {

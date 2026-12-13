@@ -197,6 +197,64 @@ describe("narrative object identity declarations", () => {
 
     assert.ok(errors.some((error) => error.includes("duplicate materialKind")));
   });
+
+  it("rejects malformed key templates", () => {
+    const { declarations, producerRegistry } = documents();
+    for (const keyTemplate of [
+      "Codex:{entity_id}",
+      "codex_key:{entity_id}",
+      "codex{entity_id}",
+      "codex:{1id}",
+      "codex:{entity-id}",
+      "codex:{entity_id}:{other_id}",
+      "codex:{entity_id}:suffix",
+    ]) {
+      declarations.entries[0].objects[0].keyTemplate = keyTemplate;
+      const errors = [];
+
+      validateObjectIdentityDeclarations(
+        declarations,
+        producerRegistry,
+        errors,
+      );
+
+      assert.ok(
+        errors.some((error) => error.includes("invalid keyTemplate")),
+        keyTemplate,
+      );
+    }
+  });
+
+  it("rejects a materialKind shared by different producers", () => {
+    const { declarations, producerRegistry } = documents();
+    const entry = declarations.entries[0];
+    declarations.entries.push({
+      ...entry,
+      producerId: "nir1-reviewed-chronicle-v1",
+      objects: [{ ...entry.objects[0], keyTemplate: "other:{entity_id}" }],
+    });
+    const errors = [];
+
+    validateObjectIdentityDeclarations(declarations, producerRegistry, errors);
+
+    assert.ok(errors.some((error) => error.includes("duplicate materialKind")));
+  });
+
+  it("rejects a key prefix shared across producers with different placeholders", () => {
+    const { declarations, producerRegistry } = documents();
+    const entry = declarations.entries[0];
+    const relation = entry.objects.pop();
+    declarations.entries.push({
+      ...entry,
+      producerId: "nir1-reviewed-chronicle-v1",
+      objects: [{ ...relation, keyTemplate: "codex:{edge_id}" }],
+    });
+    const errors = [];
+
+    validateObjectIdentityDeclarations(declarations, producerRegistry, errors);
+
+    assert.ok(errors.some((error) => error.includes("duplicate key prefix")));
+  });
 });
 
 function writeJson(root, relativePath, value) {
