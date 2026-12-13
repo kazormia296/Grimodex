@@ -58,6 +58,7 @@ import { LinearSceneBlock } from "./LinearSceneBlock";
 import { SceneBeatNode } from "./SceneBeatNode";
 import {
   doc,
+  docText,
   editorIn,
   flush,
   ID,
@@ -97,6 +98,7 @@ const saved: UnplacedBeat = {
   collapsed: false,
   content: [{ type: "text", text: "saved" }],
 };
+const generated = { content: [{ type: "text", text: "generated" }] };
 let db: ReturnType<typeof installSceneStorage>;
 
 beforeEach(() => {
@@ -188,14 +190,19 @@ function reload() {
   });
 }
 
-// 合成行のスナップショットを取ってから、指定の SELECT の応答を一度だけ止める。
-function holdSelect(table = "tree_nodes") {
-  const inner = window.grimodex!;
+function gate() {
   let release!: () => void;
   const wait = new Promise<void>((resolve) => {
     release = resolve;
   });
   onTestFinished(() => release());
+  return { wait, release };
+}
+
+// 合成行のスナップショットを取ってから、指定の SELECT の応答を一度だけ止める。
+function holdSelect(table = "tree_nodes") {
+  const inner = window.grimodex!;
+  const { wait, release } = gate();
   let held = false;
   vi.stubGlobal("grimodex", {
     ...inner,
@@ -236,7 +243,7 @@ async function pause(mode: Mode, when: string) {
   };
 }
 
-async function startGeneration() {
+function generationResponse() {
   let finish!: () => void;
   const response = new Promise<stream.InlineAiTextResult>((resolve) => {
     finish = () =>
@@ -245,11 +252,16 @@ async function startGeneration() {
         text: JSON.stringify({ beats: [{ instructions: "generated" }] }),
       });
   });
+  return { response, finish: () => act(async () => finish()) };
+}
+
+async function startGeneration() {
+  const { response, finish } = generationResponse();
   const send = vi.spyOn(stream, "streamInlineAiText").mockReturnValue(response);
   const onDone = vi.fn();
   const pending = generateBeatsFromSynopsis(ID, { onDone });
   await waitFor(() => expect(send).toHaveBeenCalledOnce());
-  return { finish: () => act(async () => finish()), pending, onDone };
+  return { finish, pending, onDone };
 }
 
 async function expectSaved() {
@@ -332,20 +344,19 @@ describe.each(["central", "linear"] as const)("%s", (mode) => {
       await expectSaved();
     });
 
-    it("完了した生成は読込み後に一度だけ足し DB に保存する", async () => {
+    it("完了した生成は読込み中に足し、読込み後も一度だけ残し DB に保存する", async () => {
       const generation = await startGeneration();
       const finish = await pause(mode, when);
       const before = current();
       await generation.finish();
-      expect.soft(current()).toEqual(before);
+      expect.soft(current()).toMatchObject([...before, generated]);
+      const added = current().at(-1);
       expect.soft(generation.onDone).not.toHaveBeenCalled();
       await finish();
       await generation.pending;
       expect(generation.onDone).toHaveBeenCalledOnce();
-      expect(current()).toMatchObject([
-        saved,
-        { content: [{ type: "text", text: "generated" }] },
-      ]);
+      expect(current()).toMatchObject([saved, generated]);
+      expect(current()[1]).toEqual(added);
       await expectSaved();
     });
 
@@ -379,20 +390,65 @@ describe.each(["central", "linear"] as const)("%s", (mode) => {
     });
   });
 
-  it("列の反映後も帰属の読込みが終わるまで止める", async () => {
+  it.each(["A", "C"])(
+    "%s: 読み直し中の生成に続く Grid 追加で両方が DB に一度ずつ残る",
+    async (order) => {
+      const generation = await startGeneration();
+      const finish = await pause(mode, "読み直し");
+      await generation.finish();
+      const added = current()[1];
+      expect(generation.onDone).not.toHaveBeenCalled();
+
+      // Grid が置き場から保存する列を作ったところで止める。書込み自体は実物を通す。
+      const { wait, release } = gate();
+      const save = treeApi.saveSceneBeatsOnly;
+      const write = vi
+        .spyOn(treeApi, "saveSceneBeatsOnly")
+        .mockImplementationOnce(async (...args) => {
+          await wait;
+          return save(...args);
+        });
+      const grid = addUnplacedBeatFromGrid(ID, "grid");
+      await waitFor(() => expect(write).toHaveBeenCalledOnce());
+      if (order === "C") await finish();
+      release();
+      await act(() => grid);
+      if (order === "A") await finish();
+      await generation.pending;
+      expect(generation.onDone).toHaveBeenCalledOnce();
+
+      // 古い読込み結果で Grid の版は引き継げない。通し表示は Grid 保存中は予約しない。
+      if (order === "A" || mode === "central")
+        await expect(flush()).rejects.toThrow("scene content conflict");
+      else await flush();
+      const persisted = JSON.parse(db.row.unplacedBeatsDoc);
+      expect(persisted).toMatchObject([
+        saved,
+        generated,
+        { content: [{ text: "grid" }] },
+      ]);
+      expect(persisted[1]).toEqual(added);
+      expect(current()).toEqual([saved, added]);
+    },
+  );
+
+  it("列の反映後は生成をすぐ足し、帰属の読込み後に一度だけ保存する", async () => {
     const generation = await startGeneration();
     header();
     const read = holdSelect("authorship_spans");
     const view = render(pane(mode));
     await read.held();
     await generation.finish();
-    expect(current()).toEqual([saved]);
+    expect(current()).toMatchObject([saved, generated]);
+    const added = current()[1];
+    expect(generation.onDone).not.toHaveBeenCalled();
     expect(add()).toBeDisabled();
     await read.release();
     await ready(view.container);
     await generation.pending;
+    expect(generation.onDone).toHaveBeenCalledOnce();
     expect(add()).toBeEnabled();
-    expect(current()).toHaveLength(2);
+    expect(current()).toEqual([saved, added]);
     await expectSaved();
   });
 
@@ -500,8 +556,7 @@ describe.each(["central", "linear"] as const)("%s", (mode) => {
   });
 });
 
-it("central 下書きの選択から再読込みまで生成を待たせ、保存する", async () => {
-  const generation = await startGeneration();
+async function openDraftChoice() {
   const instance = createEditorInstanceId();
   retainEditorRecoveryDraft(
     key,
@@ -512,6 +567,37 @@ it("central 下書きの選択から再読込みまで生成を待たせ、保�
   header();
   const view = render(pane("central"));
   const restore = await screen.findByText(i18next.t("sceneLoad.restoreDraft"));
+  return { instance, view, restore };
+}
+
+it.each([
+  ["sceneLoad.restoreDraft", "draft"],
+  ["sceneLoad.openSavedBody", "old body"],
+] as const)(
+  "central 下書きの選択中に生成を足し、%s 後も一度だけ DB に保存する",
+  async (choice, body) => {
+    const generation = await startGeneration();
+    const { view } = await openDraftChoice();
+    expect(add()).toBeDisabled();
+    await generation.finish();
+    expect(current()).toMatchObject([saved, generated]);
+    const added = current()[1];
+    expect(add()).toBeDisabled();
+    expect(generation.onDone).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText(i18next.t(choice)));
+    await ready(view.container, body);
+    await generation.pending;
+    expect(generation.onDone).toHaveBeenCalledOnce();
+    expect(add()).toBeEnabled();
+    expect(current()).toEqual([saved, added]);
+    await expectSaved();
+    expect(docText(db.row.content)).toBe(body);
+  },
+);
+
+it("central 下書きの選択から再読込みまで生成を待たせ、保存する", async () => {
+  const generation = await startGeneration();
+  const { instance, view, restore } = await openDraftChoice();
   expect(add()).toBeDisabled();
   await generation.finish();
   const retry = holdSelect();
@@ -529,6 +615,68 @@ it("central 下書きの選択から再読込みまで生成を待たせ、保�
     { content: [{ text: "generated" }] },
   ]);
   await expectSaved();
+});
+
+it("通しの読込み中に作品切替が先に始まったら、生成応答で表示を解除し足さない", async () => {
+  const { response, finish } = generationResponse();
+  const send = vi.spyOn(stream, "streamInlineAiText").mockReturnValue(response);
+  const error = vi.spyOn(console, "error");
+  header();
+  fireEvent.click(generate());
+  await waitFor(() => expect(send).toHaveBeenCalledOnce());
+  const message = i18next.t("editor.beat.generatingFromSynopsis");
+  expect(screen.getByText(message)).toBeVisible();
+  const read = holdSelect();
+  const view = render(pane("linear"));
+  await read.held();
+  act(() => useWorkspaceStore.setState({ workspaceSwitchInProgress: true }));
+  await finish();
+  expect.soft(screen.queryByText(message)).toBeNull();
+  expect(generate()).toBeDisabled();
+  expect(current()).toEqual([]);
+  await read.release();
+  act(() => useWorkspaceStore.setState({ workspaceSwitchInProgress: false }));
+  await ready(view.container);
+  expect(generate()).toBeEnabled();
+  expect(current()).toEqual([saved]);
+  expect(db.writeCommands()).toEqual([]);
+  expect(error).toHaveBeenCalledWith(expect.any(Error));
+});
+
+it("同じ欄で場面を往復しても生成中の表示とボタンは場面ごとに切り替わる", async () => {
+  const a = generationResponse();
+  const b = generationResponse();
+  const send = vi
+    .spyOn(stream, "streamInlineAiText")
+    .mockReturnValueOnce(a.response)
+    .mockReturnValueOnce(b.response);
+  const panel = (sceneId: string) => (
+    <BeatsHeader sceneId={sceneId} editor={null} setMentionPopup={noop} />
+  );
+  const view = render(panel(ID));
+  const message = i18next.t("editor.beat.generatingFromSynopsis");
+  fireEvent.click(generate());
+  await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+  expect(generate()).toBeDisabled();
+  expect(screen.getByText(message)).toBeVisible();
+  view.rerender(panel(other.id));
+  expect(generate()).toBeEnabled();
+  expect(screen.queryByText(message)).toBeNull();
+  fireEvent.click(generate());
+  await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+  expect(generate()).toBeDisabled();
+  view.rerender(panel(ID));
+  expect(generate()).toBeDisabled();
+  expect(screen.getByText(message)).toBeVisible();
+  await a.finish();
+  expect(generate()).toBeEnabled();
+  expect(screen.queryByText(message)).toBeNull();
+  view.rerender(panel(other.id));
+  expect(generate()).toBeDisabled();
+  expect(screen.getByText(message)).toBeVisible();
+  await b.finish();
+  expect(generate()).toBeEnabled();
+  expect(screen.queryByText(message)).toBeNull();
 });
 
 it("分割の inline AI は従来の停止の文を出し項目も止める", () => {

@@ -76,7 +76,8 @@ export function BeatsHeader({
     useDroppable({ id: "unplaced-drop-zone", disabled: locked || loading });
 
   const [collapsed, setCollapsed] = useState(false);
-  const [isGenerating, setIsGenerating] = useState(false);
+  const [generating, setGenerating] = useState<string[]>([]);
+  const isGenerating = generating.includes(sceneId);
 
   const handleAddBeat = useCallback(() => {
     if (isUnplacedBeatLoading(sceneId)) return;
@@ -92,15 +93,15 @@ export function BeatsHeader({
 
   const handleGenerateFromSynopsis = useCallback(() => {
     if (isUnplacedBeatLoading(sceneId)) return;
-    setIsGenerating(true);
+    setGenerating((ids) => [...ids, sceneId]);
+    const done = () => setGenerating((ids) => ids.filter((i) => i !== sceneId));
     if (collapsed) setCollapsed(false);
-    generateBeatsFromSynopsis(sceneId, {
-      onDone: () => setIsGenerating(false),
+    const generation = generateBeatsFromSynopsis(sceneId, {
       onError: (msg) => {
-        setIsGenerating(false);
         toast.error(msg);
       },
     });
+    generation.finally(done).catch(console.error);
   }, [sceneId, collapsed]);
 
   const badge = [

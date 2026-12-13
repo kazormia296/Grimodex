@@ -3,7 +3,10 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import { getProject } from "@/features/project/api";
 import { streamInlineAiText } from "./streamInlineAiText";
-import { pendingUnplacedBeatLoad } from "./unplacedBeatLoad";
+import {
+  isUnplacedBeatLoading,
+  pendingUnplacedBeatLoad,
+} from "./unplacedBeatLoad";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { isBeatType, type BeatType } from "./beatTypes";
 import { getPromptCatalog } from "@/prompts/index";
@@ -123,39 +126,55 @@ export async function generateBeatsFromSynopsis(
     return;
   }
 
-  // 一方を待つ間にもう一方が始まっても、差分と読込みの両方が終わってから足す。
-  let waitedForLoad = false;
-  for (;;) {
-    await waitForUnplacedBeatUnlock(sceneId);
-    const pending = pendingUnplacedBeatLoad(sceneId);
-    if (!pending) break;
-    waitedForLoad = true;
-    await pending;
-  }
-  try {
-    assertAiOperationAuthorityCurrent(
-      auditAuthority,
-      useTreeStore.getState().projectId,
-    );
-  } catch (error) {
-    if (!waitedForLoad) throw error;
-    // 読込み待ちの間に作品を離れた。切替先には書かず、生成中の表示を終える。
-    callbacks?.onDone?.();
-    return;
-  }
+  // 生成の間に差分が出たら、結果を捨てずに差分が終わってから足す。
+  await waitForUnplacedBeatUnlock(sceneId);
+  assertAiOperationAuthorityCurrent(
+    auditAuthority,
+    useTreeStore.getState().projectId,
+  );
   if (stopped()) return;
   const store = useUnplacedBeatsStore.getState();
+  const added: Parameters<typeof store.addBeat>[1][] = [];
   for (const rb of rawBeats) {
     const instructions =
       typeof rb.instructions === "string" ? rb.instructions.trim() : "";
     if (!instructions) continue;
-    store.addBeat(sceneId, {
+    added.push({
       id: crypto.randomUUID(),
       beatType: toBeatType(rb.beatType),
       pov: null,
       collapsed: false,
       content: [{ type: "text", text: instructions }],
     });
+  }
+
+  // 読込み中でもすぐ足す（Grid の書込みが一緒に運べる）。読込みで置き換わった分は足し直す。
+  const put = () => {
+    for (const beat of added) {
+      if (store.getBeats(sceneId).some((b) => b.id === beat.id))
+        store.updateBeat(sceneId, beat.id, {});
+      else store.addBeat(sceneId, beat);
+    }
+  };
+  const loading = isUnplacedBeatLoading(sceneId);
+  put();
+  if (loading) {
+    // 一方を待つ間にもう一方が始まっても、差分と読込みの両方が終わってから足し直す。
+    for (;;) {
+      await waitForUnplacedBeatUnlock(sceneId);
+      const pending = pendingUnplacedBeatLoad(sceneId);
+      if (!pending) break;
+      await pending;
+    }
+    try {
+      assertAiOperationAuthorityCurrent(
+        auditAuthority,
+        useTreeStore.getState().projectId,
+      );
+    } catch {
+      added.length = 0; // 読込み待ちの間に作品を離れた。切替先には足さない。
+    }
+    put();
   }
 
   callbacks?.onDone?.();
