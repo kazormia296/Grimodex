@@ -23,6 +23,7 @@ import {
   saveUnplacedBeatDraftFromGrid,
 } from "./beat/addUnplacedBeatFromGrid";
 import { placeBeatAtEnd } from "./beat/beatOperations";
+import { editUnplacedBeatFromGrid } from "./beat/editUnplacedBeatFromGrid";
 import { isGridBeatMutationRunning } from "./beat/gridBeatMutationQueue";
 import { listPlacedBeatsFromJson } from "./beat/listPlacedBeats";
 import {
@@ -422,6 +423,30 @@ async function leaveAfterRead() {
   return a;
 }
 
+it.each(["離脱時のまま", "読込み済み"])(
+  "再試行の応答待ちに生成した列を上書きしない: 印が%s",
+  async (state) => {
+    const loaded = state === "読込み済み";
+    const a = loaded ? await leaveAfterRead() : await failedA("linear", "text");
+    const save = await holdWriteResponse(
+      db,
+      "save_scene_body_bundle",
+      flushAllAutoSaves,
+    );
+    try {
+      store().addBeat(ID, beat("generated"));
+    } finally {
+      save.release();
+      await save.pending;
+    }
+    checkPair(a.body, a.beats);
+    expect(store().getBeats(ID)).toEqual([beat("u"), beat("generated")]);
+    expect(external().reloadNonce).toEqual(
+      loaded ? { [encodeDocumentKey(key)]: 1 } : {},
+    );
+  },
+);
+
 it("10・15 再失敗後、別場面の AI 保留だけなら同期し、Grid で足しても残る", async () => {
   const a = await leaveAfterRead();
   db.beforeBodySave.mockReturnValueOnce("again");
@@ -459,9 +484,12 @@ function holdGridWrite(fail = false) {
   return { held, release: gate.release };
 }
 
-async function pendingGrid(fail = false) {
+async function pendingGrid(fail = false, edit?: string) {
   const { held, release } = holdGridWrite(fail);
-  const pending = addUnplacedBeatFromGrid(ID, "Grid");
+  const pending =
+    edit === undefined
+      ? addUnplacedBeatFromGrid(ID, "Grid")
+      : editUnplacedBeatFromGrid(ID, "u", edit);
   await waitFor(() => expect(held).toHaveBeenCalledOnce());
   return async () => {
     release();
@@ -472,11 +500,110 @@ async function pendingGrid(fail = false) {
   };
 }
 
-it("19 Grid の往復中に外れ、巻き戻っても離脱時の 1 件を控え直さない", async () => {
+it.each([
+  ["linear", "削除", ""],
+  ["linear", "編集", "changed"],
+  ["central", "削除", ""],
+  ["central", "編集", "changed"],
+] as const)(
+  "指摘2 %s が外れた後に失敗した Grid の%sを再適用しない",
+  async (mode, _, value) => {
+    const u = beat("u");
+    u.content[0].marks = [{ type: "authorship", attrs: { source: "ai" } }];
+    db.row.unplacedBeatsDoc = JSON.stringify([u]);
+    const a = await editA(mode, "text");
+    const rollback = await pendingGrid(true, value);
+    try {
+      expect(store().getBeats(ID)).toEqual(
+        value ? [{ ...u, content: text(value) }] : [],
+      );
+      await retire(a.view);
+    } finally {
+      await rollback();
+    }
+    expect(store().getBeats(ID)).toEqual([u]);
+    await flush();
+    expect(db.row.version).toBe(1);
+    expect(docText(db.row.content)).toBe(a.edited);
+    expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([u]);
+    checkStore();
+  },
+);
+
+it("Grid の仮削除中に外れたら、巻き戻し後に読込みがあっても仮の列を書かない", async () => {
+  const a = await editA("linear", "text");
+  const rollback = await pendingGrid(true, "");
+  try {
+    await retire(a.view);
+  } finally {
+    await rollback();
+  }
+  store().setBeats(ID, JSON.parse(db.row.unplacedBeatsDoc), "load");
+  await flush();
+  checkPair([], ["u"]);
+  checkStore();
+});
+
+it.each(["linear", "central"] as const)(
+  "指摘3 %s の退役失敗後に読込みなしで生成したビートは再試行と次の Grid 保存後も残る",
+  async (mode) => {
+    const a = await failedA(mode, "text");
+    store().addBeat(ID, beat("generated"));
+    await flush();
+    expect(db.row.version).toBe(1);
+    checkPair([], ["u", "generated"]);
+    checkStore();
+    await saveUnplacedBeatDraftFromGrid(ID, "g", "Grid");
+    expect(db.row.version).toBe(2);
+    expect(docText(db.row.content)).toBe(a.edited);
+    checkPair([], ["u", "generated", "g"]);
+    checkStore();
+  },
+);
+
+it("指摘4 全体 flush で linear A の応答待ちに中央 B も外れても B の追加が残る", async () => {
+  const a = await failedA("linear", "text");
+  const b = mount("central");
+  await ready();
+  act(() => store().addBeat(ID, beat("v")));
+  const save = await holdWriteResponse(
+    db,
+    "save_scene_body_bundle",
+    flushAllAutoSaves,
+  );
+  try {
+    b.unmount();
+    expect(registeredEditorInstances(ID).size).toBe(0);
+  } finally {
+    save.release();
+    await act(async () => {
+      await expect(save.pending).rejects.toThrow(
+        "superseded by a newer saved version",
+      );
+    });
+  }
+  expect(db.row.version).toBe(1);
+  expect(docText(db.row.content)).toBe(a.edited);
+  checkPair([], ["u", "v"]);
+  checkStore();
+});
+
+it("残る順: 別画面の読込み後に生成して再試行すると master と同じく移動分は消える", async () => {
+  const a = await leaveAfterRead();
+  store().addBeat(ID, beat("generated"));
+  await flush();
+  expect(db.row.version).toBe(1);
+  expect(docText(db.row.content)).toBe(a.edited);
+  checkPair(a.body, ["u", "generated"]);
+  checkStore();
+  expect(external().reloadNonce).toEqual({});
+});
+
+it("19 Grid の追加中に外れても、巻き戻し後の再試行は失敗した追加を残さない", async () => {
   const a = await editA("linear", "delete");
   const rollback = await pendingGrid(true);
-  const grid = store().getBeats(ID).at(-1)!;
   try {
+    expect(store().getBeats(ID).at(-1)?.content).toEqual(text("Grid"));
     await retire(a.view);
   } finally {
     await rollback();
@@ -487,7 +614,8 @@ it("19 Grid の往復中に外れ、巻き戻っても離脱時の 1 件を控�
       .map((b) => b.id),
   ).toEqual(a.beats);
   await flush();
-  checkPair(a.body, [...a.beats, grid.id]);
+  expect(db.row.version).toBe(1);
+  checkPair(a.body, a.beats);
   checkStore();
 });
 
@@ -566,13 +694,15 @@ it("22 受け手のない文字だけの退役保存中に始めた Grid の追�
 });
 
 it.each(["same", "workspace", "project"])(
-  "21 残る順: Grid の往復中は合わせず、版違いの巻き戻し後の列が残る: %s",
+  "21 残る順: Grid の往復中の再試行は master と同じく移動分が消え、失敗した追加が残る: %s",
   async (scope) => {
     const a = await leaveAfterRead();
     const rollback = await pendingGrid();
+    const grid = store().getBeats(ID).at(-1)!;
     try {
+      expect(grid.content).toEqual(text("Grid"));
       await flush();
-      checkPair(a.body, a.beats);
+      checkPair(a.body, ["u", grid.id]);
       expect.soft(external().reloadNonce).toEqual({});
       if (scope === "workspace")
         setCurrentWorkspaceIdentity({ ...workspace, openRevision: 2 });
@@ -581,7 +711,8 @@ it.each(["same", "workspace", "project"])(
       await rollback();
     }
     expect(db.row.version).toBe(1);
-    checkPair(a.body, a.beats);
+    expect(docText(db.row.content)).toBe(a.edited);
+    checkPair(a.body, ["u", grid.id]);
     expect(store().getBeats(ID)).toEqual([beat("u")]);
     expect(external().reloadNonce).toEqual({});
   },

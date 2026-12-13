@@ -66,7 +66,14 @@ import {
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { subscribeLiveContentRafCoalesced } from "@/features/editor/sceneContentStore";
 import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
-import { readSceneBeatsDoc, syncRetiredSceneBeats } from "./sceneSaveBeats";
+import {
+  captureRetiredBeats,
+  readSceneBeatsDoc,
+  retiredBeatsToWrite,
+  syncRetiredSceneBeats,
+  type RetiredBeats,
+  type RetiredBeatsWrite,
+} from "./sceneSaveBeats";
 import { subscribeSceneBodyHandoff } from "./useEditorPaneSceneVersionHandoff";
 import {
   externalDocumentStateKey,
@@ -259,7 +266,7 @@ function MountedSceneBlock({
   );
   const editorInstanceIdRef = useRef(createEditorInstanceId("linear"));
   const [documentSaveSession] = useState(createDocumentSaveSession);
-  const retiredBeatsRef = useRef<string | undefined>(undefined);
+  const retiredBeatsRef = useRef<RetiredBeats | undefined>(undefined);
   const isDirtyRef = useRef(false);
   // 外部 write feed (別プロセスの MCP 等) が「dirty でない scene の外部更新」
   // を検知すると nonce を進める。dep に入れて DB から再ロードする
@@ -400,7 +407,7 @@ function MountedSceneBlock({
   const coreSave = useCallback(
     async (
       context: DocumentSaveContext = {},
-    ): Promise<EditorSaveAttemptResult & { retiredBeatsDoc?: string }> => {
+    ): Promise<EditorSaveAttemptResult & { retired?: RetiredBeatsWrite }> => {
       const ed = editorRef.current;
       if (!ed) return { persisted: false, committed: false };
       if (loadFailedRef.current) {
@@ -449,8 +456,8 @@ function MountedSceneBlock({
       const persistedContent = docAtStart.toJSON();
       const timelapseDescriptor = loadedTimelapseDescriptorRef.current;
       const baselineAtStart = sceneBodyBaselineRef.current;
-      const retiredBeatsDoc = retiredBeatsRef.current;
-      const unplacedBeatsDoc = retiredBeatsDoc ?? readSceneBeatsDoc(sceneId);
+      const retired = retiredBeatsToWrite(sceneId, retiredBeatsRef.current);
+      const unplacedBeatsDoc = retired?.doc ?? readSceneBeatsDoc(sceneId);
       const persisted = await persistSceneBody(sceneId, docAtStart, {
         baseVersion: sceneVersionRef.current,
         ...(baselineAtStart && { sceneBodyBaseline: baselineAtStart }),
@@ -509,7 +516,7 @@ function MountedSceneBlock({
           .getState()
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
       }
-      return { persisted: true, committed, retiredBeatsDoc };
+      return { persisted: true, committed, retired };
     },
     [documentKey, isFileBacked, runForeshadowRefresh, sceneId, treeNodeType],
   );
@@ -527,9 +534,7 @@ function MountedSceneBlock({
           documentKey,
           editorInstanceIdRef.current,
         );
-        if (result.retiredBeatsDoc !== undefined) {
-          syncRetiredSceneBeats(documentKey, result.retiredBeatsDoc);
-        }
+        if (result.retired) syncRetiredSceneBeats(documentKey, result.retired);
       }
     },
     [coreSave, documentKey, documentSaveSession],
@@ -546,7 +551,7 @@ function MountedSceneBlock({
       onRetire: () => {
         documentSaveSession.retire(documentKey);
         if (!isFileBacked && treeNodeType === "scene") {
-          retiredBeatsRef.current = readSceneBeatsDoc(sceneId);
+          retiredBeatsRef.current = captureRetiredBeats(sceneId);
         }
       },
       documentKey: () => documentKey,

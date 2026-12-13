@@ -99,7 +99,13 @@ import type { LoadedEditorBinding } from "./document/types";
 import type { SplitLineage } from "./document/splitLineage";
 import type { EditorDocumentSession } from "./document/useEditorDocumentSession";
 import { isHandedOffFrom } from "./sceneBodySaveRetry";
-import { readSceneBeatsDoc, syncRetiredSceneBeats } from "./sceneSaveBeats";
+import {
+  captureRetiredBeats,
+  retiredBeatsToWrite,
+  syncRetiredSceneBeats,
+  type RetiredBeats,
+  type RetiredBeatsWrite,
+} from "./sceneSaveBeats";
 import { subscribeSceneBodyHandoff } from "./useEditorPaneSceneVersionHandoff";
 import {
   clearStaleBodyMark,
@@ -177,7 +183,7 @@ export function useEditorPaneSave({
     setSaving: setIsSaving,
   } = documentSession;
   const [documentSaveSession] = useState(createDocumentSaveSession);
-  const retiredBeatsRef = useRef<string | undefined>(undefined);
+  const retiredBeatsRef = useRef<RetiredBeats | undefined>(undefined);
   const deferredPeerPersistRef = useRef<DeferredPeerPersist | null>(null);
   const persistedBindingHandlerRef = useRef<PersistedBindingHandler | null>(
     null,
@@ -232,7 +238,7 @@ export function useEditorPaneSave({
       // 列に並んでいる間に閉じられた保存も数えるため、依頼の時の値を受ける。
       discardCountAtIssue: number = discardCountRef.current,
       staged?: StagedProseApply,
-    ): Promise<EditorSaveAttemptResult & { retiredBeatsDoc?: string }> => {
+    ): Promise<EditorSaveAttemptResult & { retired?: RetiredBeatsWrite }> => {
       // T0 の直前（doc の捕捉より前）：前の保存で未適用の伏線 mark の baseVersion を
       // 適用する。適用できない（日本語の変換中）背景の保存は、doc の捕捉・setIsSaving・
       // hold・native の呼び出しより前に延期する（古い baseVersion で FORESHADOW_VERSION_MISMATCH
@@ -319,7 +325,10 @@ export function useEditorPaneSave({
         heldKey.kind === "tree" ? null : getCurrentWorkspaceIdentity();
       // 取り消し・やり直しの返事を待つ間の拒否は、返事の後に版を取り直して通る。帯は出さない。
       const replayingAtStart = useGlobalHistoryStore.getState().isReplaying;
-      const retiredBeatsDoc = retiredBeatsRef.current;
+      const retired = retiredBeatsToWrite(
+        snapshot.binding.id,
+        retiredBeatsRef.current,
+      );
       let result: Awaited<ReturnType<typeof coreSave>>;
       try {
         result = await coreSave(
@@ -327,7 +336,7 @@ export function useEditorPaneSave({
           doc,
           context,
           staged?.payload,
-          retiredBeatsDoc,
+          retired?.doc,
         );
         splitLineage.noteSaveResult(true);
       } catch (error) {
@@ -506,7 +515,7 @@ export function useEditorPaneSave({
             .getNumber("revision.keepCount", 50),
         });
       }
-      return { persisted: true, committed, retiredBeatsDoc };
+      return { persisted: true, committed, retired };
     },
     [
       coreSave,
@@ -555,9 +564,7 @@ export function useEditorPaneSave({
       });
       if (shouldClearRetainedEditorRecoveryDraft(result)) {
         clearRetainedEditorRecoveryDraft(saveKey, editorInstanceIdRef.current);
-        if (result.retiredBeatsDoc !== undefined) {
-          syncRetiredSceneBeats(saveKey, result.retiredBeatsDoc);
-        }
+        if (result.retired) syncRetiredSceneBeats(saveKey, result.retired);
       }
     },
     [
@@ -580,14 +587,14 @@ export function useEditorPaneSave({
       },
       onRetire: () => {
         documentSaveSession.retire(loadedDocumentKeyRef.current);
-        // 後の読込みや Grid の巻き戻しで、置き場はこの本文と組でなくなる。
+        // 別の画面が後から読み込むと、置き場はこの本文と組でなくなる。
         const binding = mutationGate.captureSave()?.binding;
         if (
           binding?.kind === "tree" &&
           binding.storage === "database" &&
           binding.nodeType === "scene"
         ) {
-          retiredBeatsRef.current = readSceneBeatsDoc(binding.id);
+          retiredBeatsRef.current = captureRetiredBeats(binding.id);
         }
       },
       documentKey: () => loadedDocumentKeyRef.current,

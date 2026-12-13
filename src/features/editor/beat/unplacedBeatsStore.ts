@@ -73,10 +73,16 @@ export function unplacedBeatEditRevision(
   return editRevisions.get(content) ?? 0;
 }
 
+// DB から読み込んだ列が、その後一度も変更されていない間だけ印を持つ。
+const loadedMarks = new Map<string, symbol>();
+export const unplacedBeatsLoadedMark = (sceneId: string) =>
+  loadedMarks.get(sceneId);
+
 // Subscribers stored outside Zustand state to avoid serialisation issues.
 const subscribers = new Map<string, Set<() => void>>();
 
 function notify(sceneId: string) {
+  loadedMarks.delete(sceneId);
   const cbs = subscribers.get(sceneId);
   if (cbs) {
     for (const cb of cbs) cb();
@@ -96,6 +102,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     sceneBeats: {},
 
     resetForProject() {
+      loadedMarks.clear();
       subscribers.clear();
       set({ sceneBeats: {} });
     },
@@ -107,6 +114,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     setBeats(sceneId, beats, source = "user") {
       // 保存済みの中身は、読み込む所で欄の形に直す。
       const next = source === "load" ? toInlineBeats(beats) : beats;
+      if (source === "load") loadedMarks.set(sceneId, Symbol());
       set((state) => ({
         sceneBeats: { ...state.sceneBeats, [sceneId]: next },
       }));
@@ -167,6 +175,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     },
 
     clearScene(sceneId) {
+      loadedMarks.delete(sceneId);
       set((state) => {
         const next = { ...state.sceneBeats };
         delete next[sceneId];
