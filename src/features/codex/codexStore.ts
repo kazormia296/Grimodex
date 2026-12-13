@@ -1004,16 +1004,6 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         return SAVE_NOT_PERSISTED;
       }
       if (wroteNothing(data, updated)) {
-        // 選択行を替えると外の改名が開いている名前欄に入る。再選択・複製用の一覧だけを補う。
-        const { entries } = get();
-        const listed = entries.find((row) => row.id === id);
-        if (listed && updated.version > listed.version) {
-          // 呼び手の基準版と省略キーは一覧に持ち込まない。
-          const current = { ...updated };
-          set({
-            entries: entries.map((row) => (row === listed ? current : row)),
-          });
-        }
         return persistedUnchanged(writtenVersionOf(updated));
       }
       set((state) => ({

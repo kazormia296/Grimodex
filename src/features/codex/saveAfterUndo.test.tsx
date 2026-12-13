@@ -332,22 +332,6 @@ beforeEach(async () => {
         }
         if (command === "get_global_settings")
           return ok({ recentWorkspaces: [] });
-        if (command === "codex_create") {
-          const { entryId, name, summary, eventUid } = args!.payload!;
-          insert(codexEntries, {
-            ...entry,
-            id: String(entryId),
-            name: String(name),
-            summary: String(summary),
-          });
-          return ok({
-            entityId: entryId,
-            version: 0,
-            changeEventUid: eventUid,
-            maintenanceTransactionId: "transaction",
-            undoJournalId: "journal",
-          });
-        }
         if (command === "codex_mutate") mutations++;
         if (command === "codex_update") {
           const wait = holdReply;
@@ -1707,7 +1691,7 @@ describe("Base 概要", () => {
   });
 
   it.each([false, true])(
-    "B3-T3 同値なら新しい行だけを取り込み、通知せず dirty を解く（外のメモ=%s）",
+    "B3-T3 同値なら行を替えず、通知せず dirty を解く（外のメモ=%s）",
     async (stale) => {
       const raw = marked("A");
       const announce = vi.spyOn(registry, "announcePersistedBinding");
@@ -1724,8 +1708,7 @@ describe("Base 概要", () => {
       expect(feed()).toEqual([]);
       expect(useGlobalHistoryStore.getState().past).toEqual([]);
       const { entries, selectedEntry } = useCodexStore.getState();
-      if (stale) expect(entries[0]).toMatchObject({ summary: raw, version: 2 });
-      else expect(entries).toBe(before.entries);
+      expect(entries).toBe(before.entries);
       expect(selectedEntry).toBe(before.selectedEntry);
       expect(before.selectedEntry).toMatchObject({ summary: raw, version: 1 });
       expect(dirty()).toBe(false);
@@ -1750,8 +1733,9 @@ describe("Base 概要", () => {
     const plain = '{"type":"doc"}';
     const raw = marked(plain);
     const old = seed(raw, 1);
+    const before = useCodexStore.getState();
     db.exec("UPDATE codex_entries SET notes='outside', version=2");
-    const saved = await useCodexStore.getState().updateText(
+    const saved = await before.updateText(
       entry.id,
       { summary: plain },
       {
@@ -1762,17 +1746,12 @@ describe("Base 概要", () => {
     expect(saved).toEqual({ persisted: true, skipped: true, version: 1 });
     expect(row()).toMatchObject({ summary: raw, notes: "outside", version: 2 });
     const { entries, selectedEntry } = useCodexStore.getState();
+    expect(entries).toBe(before.entries);
+    expect(entries[0]).toBe(old);
     expect(selectedEntry).toBe(old);
-    const current = entries[0]!;
-    expect(current).not.toBe(old);
-    expect(current).toMatchObject({
-      summary: raw,
-      notes: "outside",
-      version: 2,
-    });
-    expect(current).not.toHaveProperty("__skippedKeys");
-    expect(current).not.toHaveProperty("__writtenVersion");
-    expect(writtenVersionOf(current)).toBe(2);
+    expect(old).not.toHaveProperty("__skippedKeys");
+    expect(old).not.toHaveProperty("__writtenVersion");
+    expect(writtenVersionOf(old)).toBe(1);
     expect(log).toEqual([]);
     expect(toasts()).toEqual([]);
   });
@@ -1896,8 +1875,6 @@ describe("Base 概要", () => {
       render(<CodexDetailContent entry={stale} onDelete={vi.fn()} />);
     });
     expect(summaryInput()).toHaveValue("B");
-    const recovered = useCodexStore.getState().entries[0];
-    expect(recovered).toMatchObject({ summary: "B", version: 1 });
     await edit("summary", "A");
     await refused();
     expect(summaryInput()).toHaveValue("A");
@@ -1907,7 +1884,7 @@ describe("Base 概要", () => {
     ]);
     expect(toasts()).toContain(t("codex.store.editConflict"));
     expect(row()).toMatchObject({ summary: "B", version: 1 });
-    expect(useCodexStore.getState().entries[0]).toBe(recovered);
+    expect(useCodexStore.getState().entries[0]).toBe(stale);
     expect(useCodexStore.getState().selectedEntry).toBe(stale);
   });
 
@@ -2011,52 +1988,27 @@ describe("Base 概要", () => {
     },
   );
 
-  it("B3-T14/T19 CRLF の離脱保存で再取得だけ失敗、復元後の再選択と複製にも B を使う", async () => {
-    await useProjectStore.getState().refreshProjects();
-    db.exec("UPDATE codex_entries SET summary='A'");
-    insert(codexEntries, { ...entry, id: "entry-2", name: "Entry Two" });
-    render(<CodexManagementPanel />);
-    await openDetail(1);
+  it("B3-T14 CRLF の離脱保存後に再取得だけ失敗しても復元で競合しない", async () => {
+    const generation = await startGeneration("A");
     const generated = "B\r\nC";
-    summaryReply = Promise.resolve(generated);
-    await edit("summary", "");
-    await click(screen.getByTestId("codex-generate-summary"));
-    await waitFor(() =>
-      expect(summaryInput().value.replace(/\r\n/g, "\n")).toBe("B\nC"),
-    );
-    expect(summaryRequests).toBe(1);
-    expect(dirty()).toBe(true);
-    expect(log).toEqual([]);
+    await generation.finish(generated);
     failReadAfterWrite();
-    await openDetail(2);
+    await act(async () => generation.unmount());
     expect(row()).toMatchObject({ summary: generated, version: 1 });
     expect(toasts()).toContain(t("codex.store.updateFailed"));
     expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
-    const listed = () =>
-      useCodexStore.getState().entries.find((e) => e.id === entry.id);
-    expect(listed()).toMatchObject({ summary: "A", version: 0 });
-    await openDetail(1);
+    const stale = useCodexStore.getState().entries[0]!;
+    expect(stale).toMatchObject({ summary: "A", version: 0 });
+    await act(async () => {
+      render(<CodexDetailContent entry={stale} onDelete={vi.fn()} />);
+    });
     expect(summaryInput().value.replace(/\r\n/g, "\n")).toBe("B\nC");
     expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
     expect(dirty()).toBe(false);
     expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
     expect(log).toHaveLength(1);
     expect(row()).toMatchObject({ summary: generated, version: 1 });
-
-    await openDetail(2);
-    await flush();
-    expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
-    await openDetail(1);
-    expect.soft(summaryInput()).toHaveValue("B\nC");
-    expect.soft(listed()).toMatchObject({ summary: generated, version: 1 });
-    expect(row()).toMatchObject({ summary: generated, version: 1 });
-    expect(dirty()).toBe(false);
-    expect(log).toHaveLength(1);
-    fireEvent.contextMenu(screen.getByTestId("codex-entry-entry-1"));
-    await click(screen.getByTestId("entry-context-menu-duplicate"));
-    expect(nameInput()).toHaveValue("Entry One (copy)");
-    expect(summaryInput()).toHaveValue("B\nC");
-    expect(useCodexStore.getState().selectedEntry?.summary).toBe(generated);
+    expect(useCodexStore.getState().entries[0]).toBe(stale);
   });
 
   it("B3-T15 保存中の同じ CRLF を自動再読で未保存の下書きに数えない", async ({
@@ -2117,10 +2069,7 @@ describe("Base 概要", () => {
         await saveDetailBodies("codex", entry.id);
       });
       const { entries, selectedEntry } = useCodexStore.getState();
-      expect
-        .soft(entries[0])
-        .toMatchObject({ version: 1, summary: raw, content: row().content });
-      // 全省略時は一覧だけ。選択行は中央の本当の保存応答で追いつく。
+      expect(entries).toBe(before.entries);
       expect(selectedEntry).toBe(before.selectedEntry);
       expect.soft(announce).not.toHaveBeenCalled();
       expect(summaryInput()).toHaveValue("A");
@@ -2224,36 +2173,6 @@ describe("Base 概要", () => {
     },
   );
 
-  it.each([true, false])(
-    "B3-T19 読取完了時の一覧の版で比較し、選択行は維持する（一覧が古い=%s）",
-    async (olderList) => {
-      const old = seed("A");
-      advanceOutside("summary", "B");
-      const newer = { ...old, version: 2, summary: "C" };
-      const entries = [olderList ? old : newer];
-      afterEntryRead = () =>
-        useCodexStore.setState({
-          entries,
-          selectedEntry: olderList ? newer : old,
-        });
-      await useCodexStore
-        .getState()
-        .updateText(
-          entry.id,
-          { summary: "B" },
-          { baseVersion: 0, skipUnchangedSummary: true },
-        );
-      const state = useCodexStore.getState();
-      expect(state.selectedEntry).toBe(olderList ? newer : old);
-      if (olderList) {
-        expect(state.entries[0]).toMatchObject({ summary: "B", version: 1 });
-      } else {
-        expect(state.entries).toBe(entries);
-        expect(state.entries[0]).toBe(newer);
-      }
-    },
-  );
-
   it("B3-T20 全省略後に名前欄を未編集で離れ、外部通知で保持しても改名を戻さない", async () => {
     await open("summary");
     await edit("summary", "仮");
@@ -2282,7 +2201,7 @@ describe("Base 概要", () => {
     expect(dirty()).toBe(false);
   });
 
-  it("B3-T19 行の差し替えで開いている詳細の入力・版・帯・dirty を変えない", async () => {
+  it("B3-T19 全省略で一覧・選択行・開いている詳細を変えない", async () => {
     await open("summary");
     await edit("summary", "下書き");
     conflict();
@@ -2301,11 +2220,7 @@ describe("Base 概要", () => {
     });
     const { selectedEntry, entries, completionTargets } =
       useCodexStore.getState();
-    expect(entries[0]).toMatchObject({
-      id: entry.id,
-      summary: "B",
-      version: 1,
-    });
+    expect(entries).toBe(before.entries);
     expect(selectedEntry).toBe(before.selectedEntry);
     expect(completionTargets).toBe(before.completionTargets);
     expect(index).not.toHaveBeenCalled();
@@ -2363,14 +2278,15 @@ describe("Base 概要", () => {
       await click(screen.getByTestId("external-edit-reload"));
       expect(summaryInput()).toHaveValue("B");
       if (route === "再読") {
+        const before = useCodexStore.getState();
         await edit("summary", "仮");
         await edit("summary", "B");
         await flush();
         expect(row()).toMatchObject({ summary: "B", version: 1 });
         const { selectedEntry, entries } = useCodexStore.getState();
         expect(selectedEntry).toMatchObject({ summary: "B", version: 1 });
-        // 明示再読で選択行だけが進んだ後、同値の省略で一覧も追いつく。
-        expect(entries[0]).toMatchObject({ summary: "B", version: 1 });
+        expect(entries).toBe(before.entries);
+        expect(selectedEntry).toBe(before.selectedEntry);
         expect(dirty()).toBe(false);
         expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
       } else {
