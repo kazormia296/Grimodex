@@ -3,7 +3,10 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
+import {
+  summaryPlain,
+  summaryPlainOrNull,
+} from "@/../electron/shared/summaryDocument";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
@@ -183,11 +186,11 @@ export function DetailsTab({
     () =>
       currentPhaseResolution
         ? resolvePhaseEditState(currentPhaseResolution, {
-            summary,
+            summary: null,
             content: entry.content ?? "{}",
           })
         : null,
-    [currentPhaseResolution, summary, entry.content],
+    [currentPhaseResolution, entry.content],
   );
   const activePhase = activePhaseEditState?.targetPhase ?? null;
   const activeResolvedDetailValues = useMemo(() => {
@@ -517,18 +520,19 @@ export function DetailsTab({
     [documentKeyForPhase, entry.id, updatePhase],
   );
 
-  // フェーズsummaryのローカル状態（入力ラグ防止）
-  const [phaseSummaryLocal, setPhaseSummaryLocal] = useState(
-    activePhaseEditState?.summary ?? "",
+  // 平文に戻すのは Phase の保存値だけ。継承した Base の prop や下書きはそのまま出す。
+  const phaseSummary = useMemo(
+    () => summaryPlainOrNull(activePhaseEditState?.summary ?? null) ?? summary,
+    [activePhaseEditState?.summary, summary],
   );
+  const [phaseSummaryLocal, setPhaseSummaryLocal] = useState(phaseSummary);
   // アクティブフェーズが変わったときにローカル状態を同期
   useEffect(() => {
     // 保存できていない下書きがある phase は、保存先でなく下書きを出す。
     setPhaseSummaryLocal(
       (activePhase &&
         pendingPhaseSummariesRef.current.get(activePhase.id)?.value) ??
-        activePhaseEditState?.summary ??
-        "",
+        phaseSummary,
     );
     // intentional: sync only when phase identity changes, not on value update.
     // activePhaseId はプレビューの開閉でも変わる。版を取り直す時に表示も差し替える。
@@ -541,7 +545,7 @@ export function DetailsTab({
     if (!bodyReloadToken || !activePhase || !activePhaseId) return;
     if (pendingPhaseSummariesRef.current.has(activePhaseId)) return;
     adoptPhaseVersion(activePhaseId, activePhase.version ?? 0);
-    setPhaseSummaryLocal(activePhaseEditState?.summary ?? "");
+    setPhaseSummaryLocal(phaseSummary);
     // intentional: only when the body was re-read
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bodyReloadToken]);
@@ -711,7 +715,7 @@ export function DetailsTab({
       );
       if (!latest) {
         if (allowMissing) {
-          return { latest: null, editState: null };
+          return { latest: null, summaryValue: "" };
         }
         throw new Error(`Phase '${phaseId}' no longer exists`);
       }
@@ -724,14 +728,18 @@ export function DetailsTab({
             anchor: { kind: "scene", sceneId: activeSceneId },
           })
         : null;
+      const editState = resolution
+        ? resolvePhaseEditState(resolution, {
+            summary: null,
+            content: entry.content ?? "{}",
+          })
+        : null;
       return {
         latest,
-        editState: resolution
-          ? resolvePhaseEditState(resolution, {
-              summary,
-              content: entry.content ?? "{}",
-            })
-          : null,
+        summaryValue:
+          editState?.targetPhase?.id === phaseId
+            ? (summaryPlainOrNull(editState.summary) ?? summary)
+            : (summaryPlainOrNull(latest.summaryOverride) ?? ""),
       };
     },
     [activeSceneId, entry.content, entry.id, summary, loadPhasesForEntry],
@@ -766,7 +774,7 @@ export function DetailsTab({
       pendingPhaseContentsRef.current.get(phaseSessionId)?.value;
     void (async () => {
       try {
-        const { latest, editState } = await refreshPhaseBinding(
+        const { latest, summaryValue } = await refreshPhaseBinding(
           phaseSessionId,
           true,
         );
@@ -803,11 +811,7 @@ export function DetailsTab({
         pendingPhaseSummariesRef.current.delete(phaseSessionId);
         pendingPhaseContentsRef.current.delete(phaseSessionId);
         if (latest && activePhaseId === phaseSessionId) {
-          setPhaseSummaryLocal(
-            editState?.targetPhase?.id === phaseSessionId
-              ? (editState.summary ?? "")
-              : (latest.summaryOverride ?? ""),
-          );
+          setPhaseSummaryLocal(summaryValue);
           setPhaseContentReloadToken((token) => token + 1);
         }
         useEditorSessionStore
@@ -847,7 +851,7 @@ export function DetailsTab({
 
   const handlePhaseKeepMine = useCallback(async () => {
     if (!phaseSessionId) return;
-    const { latest, editState } = await refreshPhaseBinding(phaseSessionId);
+    const { latest, summaryValue } = await refreshPhaseBinding(phaseSessionId);
     if (latest) {
       phaseVersionsRef.current.set(phaseSessionId, latest.version ?? 0);
     }
@@ -861,11 +865,7 @@ export function DetailsTab({
     // ほかの欄は読み直した値を表示する。古い表示に打ち足すと、外の値が消える。
     if (shownPhaseIdRef.current === phaseSessionId) {
       if (!pendingPhaseSummariesRef.current.has(phaseSessionId)) {
-        setPhaseSummaryLocal(
-          editState?.targetPhase?.id === phaseSessionId
-            ? (editState.summary ?? "")
-            : (latest?.summaryOverride ?? ""),
-        );
+        setPhaseSummaryLocal(summaryValue);
       }
       if (
         !bodyWriteBlocked &&
