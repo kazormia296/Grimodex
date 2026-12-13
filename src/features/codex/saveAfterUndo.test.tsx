@@ -13,6 +13,7 @@ import {
 import { getTableColumns, getTableName } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as scheduler from "@/features/semantic-search/scheduler";
+import * as trash from "@/features/trash-bin/captureHooks";
 import * as registry from "@/features/editor/editorSaveRegistry";
 import { saveDetailBodies } from "@/features/editor/centerBodyClaims";
 import { updateCodexEntry } from "./api";
@@ -265,6 +266,7 @@ beforeEach(async () => {
       createdAt: timestamp,
     });
   }
+  let deletedVersion: number;
   Object.defineProperty(window, "grimodex", {
     configurable: true,
     value: {
@@ -339,6 +341,32 @@ beforeEach(async () => {
           const result = codexUpdate(args!.payload!);
           await wait;
           return result;
+        }
+        if (command === "codex_delete" || command === "codex_create") {
+          const { entryId, eventUid, baseVersion, summary } = args!.payload!;
+          if (command === "codex_delete") {
+            const result = db
+              .prepare(
+                "DELETE FROM codex_entries WHERE id=? AND project_id=? AND version=?",
+              )
+              .run(String(entryId), projectId, Number(baseVersion));
+            if (!result.changes) return { ok: false, error: "version conflict" };
+            deletedVersion = Number(baseVersion);
+          } else {
+            insert(codexEntries, {
+              ...entry,
+              id: String(entryId),
+              summary: summary as string | null,
+              version: deletedVersion + 1,
+            });
+          }
+          return ok({
+            entityId: entryId,
+            version: deletedVersion + 1,
+            changeEventUid: eventUid,
+            maintenanceTransactionId: "transaction",
+            undoJournalId: "journal",
+          });
         }
         if (command === "send_chat_message") {
           if (candidateEnabled)
@@ -2207,6 +2235,118 @@ describe("Base 概要", () => {
     expect(nameInput()).toHaveValue("別名");
     expect(dirty()).toBe(false);
   });
+
+  it("B3-T21 保持より前の同値応答が届いても、再入力で外の C と出典を消さない", async () => {
+    show(marked("A"));
+    await edit("summary", "仮");
+    await edit("summary", "A");
+    const reply = deferred<void>();
+    afterEntryRead = () => reply.promise;
+    let saving!: Promise<void>;
+    await act(async () => {
+      saving = saveDetailBodies("codex", entry.id)!;
+    });
+    const outside = marked("C");
+    try {
+      expect(afterEntryRead).toBeUndefined();
+      advanceOutside("summary", outside);
+      conflict();
+      await click(screen.getByTestId("external-edit-keep"));
+      expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+      expect(summaryInput()).toHaveValue("A");
+      expect(useCodexStore.getState().selectedEntry?.version).toBe(1);
+    } finally {
+      await act(async () => {
+        reply.resolve();
+        await saving;
+      });
+    }
+    await edit("summary", "仮");
+    await edit("summary", "A");
+    await act(async () => {
+      await saveDetailBodies("codex", entry.id);
+    });
+    expect.soft(log.filter(({ sent }) => sent.summary === "A")).toEqual([]);
+    expect.soft(row()).toMatchObject({ summary: outside, version: 1 });
+    expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+    expect(dirty()).toBe(true);
+  });
+
+  it("B3-T22 付け替えのない全省略は A を土台にし、旧版で拒否された B を保持で書く", async () => {
+    show("B");
+    const announce = vi.spyOn(registry, "announcePersistedBinding");
+    advanceOutside("summary", "A");
+    await edit("summary", "A");
+    await flush();
+    expect(row()).toMatchObject({ summary: "A", version: 1 });
+    expect(log).toEqual([]);
+    expect(announce).not.toHaveBeenCalled();
+    expect(dirty()).toBe(false);
+    await edit("summary", "B");
+    await refused();
+    expect(log).toEqual([{ base: 0, ok: false, sent: { summary: "B" } }]);
+    conflict();
+    await click(screen.getByTestId("external-edit-keep"));
+    await flush();
+    expectStored("B", 2);
+    expect(log.slice(1)).toEqual([
+      { base: 1, ok: true, sent: { summary: "B" } },
+    ]);
+  });
+
+  it("B3-T23 再読と全省略の後は一覧の A でなく DB の B をゴミ箱と Undo に残す", async () => {
+    const capture = vi.spyOn(trash, "captureCodexDeletion");
+    show("A");
+    await edit("summary", "B");
+    failReadAfterWrite();
+    await refused();
+    conflict();
+    await click(screen.getByTestId("external-edit-reload"));
+    expect(summaryInput()).toHaveValue("B");
+    await edit("summary", "仮");
+    await edit("summary", "B");
+    await flush();
+    expect(dirty()).toBe(false);
+    expect(row()).toMatchObject({ summary: "B", version: 1 });
+    const { entries, selectedEntry, remove } = useCodexStore.getState();
+    expect(entries[0]).toMatchObject({ summary: "A", version: 0 });
+    expect(selectedEntry).toMatchObject({ summary: "B", version: 1 });
+
+    await act(async () => remove(entry.id));
+    expect(row()).toBeUndefined();
+    expect.soft(capture.mock.calls[0]?.[0].entry).toMatchObject({
+      summary: "B",
+      version: 1,
+    });
+    await act(async () => useGlobalHistoryStore.getState().undo());
+    expect(row()).toMatchObject({ summary: "B", version: 2 });
+  });
+
+  it.each(["読取失敗", "削除済み", "読取直後の更新"])(
+    "B3-T24 削除できなければゴミ箱と Undo を作らない（%s）",
+    async (route) => {
+      const capture = vi.spyOn(trash, "captureCodexDeletion");
+      seed("A");
+      if (route === "読取失敗") failNextEntryRead = true;
+      if (route === "削除済み") db.exec("DELETE FROM codex_entries");
+      if (route === "読取直後の更新")
+        afterEntryRead = () => advanceOutside("summary", "C");
+      await useCodexStore.getState().remove(entry.id);
+      if (route === "削除済み") {
+        expect(row()).toBeUndefined();
+        expect(toasts()).not.toContain(t("codex.store.deleteFailed"));
+      } else {
+        expect(row()).toMatchObject(
+          route === "読取失敗"
+            ? { summary: "A", version: 0 }
+            : { summary: "C", version: 1 },
+        );
+        expect(toasts()).toContain(t("codex.store.deleteFailed"));
+      }
+      expect(capture).not.toHaveBeenCalled();
+      expect(useGlobalHistoryStore.getState().past).toEqual([]);
+    },
+  );
 
   it("B3-T19 全省略で一覧・選択行・開いている詳細を変えない", async () => {
     await open("summary");
