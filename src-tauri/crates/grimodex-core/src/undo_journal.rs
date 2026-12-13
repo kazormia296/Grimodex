@@ -266,6 +266,57 @@ pub fn checked_codex_source(
     Ok(snap)
 }
 
+// 画面が版を引き継いでも、patch が本文やメモまで戻したとは限らない。
+// 全体を復元・削除する agent 経路だけで、UPDATE が書く値と再生元を照合する。
+pub fn check_codex_restore_fields(
+    conn: &Connection,
+    row: &UndoJournalRow,
+    source: &serde_json::Value,
+) -> anyhow::Result<()> {
+    let matches = conn.query_row(
+        "SELECT type, name, content, aliases, excluded_aliases AS excludedAliases,
+                readings, parent_id AS parentId, icon, context_mode AS contextMode,
+                children_budget AS childrenBudget, notes
+         FROM codex_entries WHERE id = ?1 AND project_id = ?2",
+        params![row.entity_id, row.project_id],
+        |live| {
+            // summary は checked_codex_source が生値と出典を照合する。
+            for (index, key) in live.as_ref().column_names().enumerate() {
+                let Some(value) = source.get(key) else {
+                    continue;
+                };
+                let expected = match key {
+                    "type" | "contextMode" if value.as_str().is_none() => continue,
+                    "name" => Some(value.as_str().unwrap_or("")),
+                    "content" => Some(value.as_str().unwrap_or("{}")),
+                    "childrenBudget" => Some(value.as_str().unwrap_or("compact")),
+                    _ => value.as_str(),
+                };
+                if live.get::<_, Option<String>>(index)?.as_deref() != expected {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+    )?;
+    anyhow::ensure!(
+        matches,
+        "Codex entry '{}' version conflict during journal restore",
+        row.entity_id
+    );
+    Ok(())
+}
+
+fn checked_agent_codex_source(
+    conn: &Connection,
+    row: &UndoJournalRow,
+    undo: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let source = checked_codex_source(conn, row, undo)?;
+    check_codex_restore_fields(conn, row, &source)?;
+    Ok(source)
+}
+
 fn restore_codex_entry_fields(
     conn: &Connection,
     source: &serde_json::Value,
@@ -477,13 +528,26 @@ pub fn advance_codex_journal_state_token(
     previous_version: i64,
     replay_version: i64,
 ) -> anyhow::Result<()> {
+    advance_codex_replay_token(conn, project_id, entity_id, previous_version, replay_version, None)
+}
+
+pub fn advance_codex_replay_token(
+    conn: &Connection,
+    project_id: &str,
+    entity_id: &str,
+    previous_version: i64,
+    replay_version: i64,
+    renderer_journal_id: Option<&str>,
+) -> anyhow::Result<()> {
+    // 画面が版を引き継げるのは再生中の履歴と画面の履歴だけ。
     let updated = conn.execute(
         "UPDATE undo_journal
          SET base_version = CASE WHEN base_version = ?1 THEN ?2 ELSE base_version END,
              result_version = CASE WHEN result_version = ?1 THEN ?2 ELSE result_version END
          WHERE project_id = ?3 AND entity_kind = 'codex_entry' AND entity_id = ?4
+           AND (?5 IS NULL OR id = ?5 OR surface = 'manual')
            AND (base_version = ?1 OR result_version = ?1)",
-        params![previous_version, replay_version, project_id, entity_id],
+        params![previous_version, replay_version, project_id, entity_id, renderer_journal_id],
     )?;
     anyhow::ensure!(
         updated > 0,
@@ -855,7 +919,7 @@ pub fn revert_undo_journal_in_tx(
     match row.entity_kind.as_str() {
         "codex_entry" => match row.op_kind.as_str() {
             "create" => {
-                checked_codex_source(conn, &row, true)?;
+                checked_agent_codex_source(conn, &row, true)?;
                 let deleted = conn.execute(
                     "DELETE FROM codex_entries WHERE id = ?1 AND project_id = ?2 AND version = ?3",
                     params![row.entity_id, project_id, row.result_version],
@@ -877,7 +941,7 @@ pub fn revert_undo_journal_in_tx(
                 let replay_version = next_codex_replay_version(row.result_version, "undo update")?;
                 restore_codex_entry_fields(
                     conn,
-                    &checked_codex_source(conn, &row, true)?,
+                    &checked_agent_codex_source(conn, &row, true)?,
                     &snap,
                     &row.entity_id,
                     project_id,
@@ -1105,7 +1169,7 @@ pub fn apply_undo_journal_in_tx(
                 let replay_version = next_codex_replay_version(row.base_version, "redo update")?;
                 restore_codex_entry_fields(
                     conn,
-                    &checked_codex_source(conn, &row, false)?,
+                    &checked_agent_codex_source(conn, &row, false)?,
                     &snap,
                     &row.entity_id,
                     project_id,
@@ -1124,7 +1188,7 @@ pub fn apply_undo_journal_in_tx(
                 // Redoing a delete removes the row that undo just restored.
                 // The matching undo rewrites both sides of the delete journal
                 // to the fresh live token, so redo guards on result_version.
-                checked_codex_source(conn, &row, false)?;
+                checked_agent_codex_source(conn, &row, false)?;
                 let deleted = conn.execute(
                     "DELETE FROM codex_entries WHERE id = ?1 AND project_id = ?2 AND version = ?3",
                     params![row.entity_id, project_id, row.result_version],
