@@ -169,7 +169,11 @@ vi.mock("../phaseStore", () => {
   };
 });
 
+const getCodexEntry = vi.hoisted(() =>
+  vi.fn<typeof import("../api").getCodexEntry>(),
+);
 vi.mock("../api", () => ({
+  getCodexEntry,
   listCodexEntries: vi.fn(),
   updateCodexEntry: vi.fn(),
 }));
@@ -232,6 +236,12 @@ function DetailsTab(
   return <DetailFields {...props} summaryOwner={summaryOwner} />;
 }
 
+function renderSummary(row: CodexEntry, text: string, readOnly = false) {
+  const entry = { ...row, summary: summaryDocFromPlain(text) };
+  const props = { entry, readOnly, onDelete: vi.fn() };
+  render(<CodexDetailContent {...props} />);
+}
+
 describe("DetailsTab Base の概要生成", () => {
   afterEach(() => setCurrentWorkspaceIdentity(null));
   const buttonId = "codex-generate-summary";
@@ -268,6 +278,7 @@ describe("DetailsTab Base の概要生成", () => {
         <DetailsTab
           entry={{ ...base, summary }}
           summary=""
+          summaryFromBlankDoc
           draftContextModeRef={{ current: base.contextMode }}
           readOnly={readOnly}
           onSummaryChange={onSummaryChange}
@@ -302,40 +313,48 @@ describe("DetailsTab Base の概要生成", () => {
     },
   );
 
+  const hint = () => i18next.t("codex.detail.summaryHint");
   it.each([true, false])(
     "詳細欄で空の文書を開いても生成ボタンとヒントを出さない (readOnly=%s)",
     (readOnly) => {
-      render(
-        <CodexDetailContent
-          entry={{ ...base, summary: summaryDocFromPlain("") }}
-          readOnly={readOnly}
-          onDelete={vi.fn()}
-        />,
-      );
+      renderSummary(base, "", readOnly);
       expect(screen.getByTestId("codex-detail-summary")).toHaveValue("");
       expect(screen.queryByTestId(buttonId)).toBeNull();
-      expect(
-        screen.queryByText(i18next.t("codex.detail.summaryHint")),
-      ).toBeNull();
+      expect(screen.queryByText(hint())).toBeNull();
     },
   );
 
   it("文のある概要を消すとすぐ生成ボタンとヒントを出す", () => {
-    render(
-      <CodexDetailContent
-        entry={{ ...base, summary: summaryDocFromPlain("概要") }}
-        onDelete={vi.fn()}
-      />,
-    );
+    renderSummary(base, "概要");
     const field = screen.getByTestId("codex-detail-summary");
     expect(field).toHaveValue("概要");
     fireEvent.change(field, { target: { value: "" } });
     discardAllAutoSaves();
     expect(screen.getByTestId(buttonId)).toBeEnabled();
-    expect(
-      screen.getByText(i18next.t("codex.detail.summaryHint")),
-    ).toBeVisible();
+    expect(screen.getByText(hint())).toBeVisible();
   });
+
+  const blank = summaryDocFromPlain("");
+  it.each([
+    ["概要", blank, 0],
+    [blank, "", 1],
+  ])(
+    "中央を閉じたら読み直した概要で生成ボタンとヒントの有無を決める (%#)",
+    async (previous, summary, count) => {
+      const entry = { ...base, summary: previous };
+      const props = { entry, onDelete: vi.fn() };
+      const content = summaryDocFromPlain("更新後の本文");
+      getCodexEntry.mockResolvedValueOnce({ ...base, summary, content });
+      const { rerender } = render(
+        <CodexDetailContent {...props} center="mounted" />,
+      );
+      rerender(<CodexDetailContent {...props} center="none" />);
+      expect(await screen.findByText(content)).toBeVisible();
+      expect(screen.getByTestId("codex-detail-summary")).toHaveValue("");
+      expect.soft(screen.queryAllByTestId(buttonId)).toHaveLength(count);
+      expect.soft(screen.queryAllByText(hint())).toHaveLength(count);
+    },
+  );
 
   // 出典の保持は保存側。それまでは文書形の概要を打って戻すと出典が落ちる（利用者が了承した制限、問245）
   it("Base の入力を保存前に戻すと表示した平文を 1 回送る", async ({
@@ -671,16 +690,13 @@ describe("DetailsTab Phase preview", () => {
     phaseState.phasesByEntry = {
       "entry-1": [{ ...phase, summaryOverride: null }],
     };
-    render(
-      <CodexDetailContent
-        entry={{ ...entry, summary: summaryDocFromPlain("甲\r乙\n丙") }}
-        onDelete={vi.fn()}
-      />,
-    );
+    renderSummary(entry, "甲\r乙\n\n丙");
     expect(
       screen.getByPlaceholderText("このフェーズ以降の概要..."),
-    ).toHaveValue("甲\n乙\n丙");
-    expect(screen.getByText(/^Base:/).textContent).toBe("Base: 甲\n乙\n丙");
+    ).toHaveValue("甲\n乙\n\n丙");
+    const base = screen.getByText(/^Base:/);
+    expect(base.textContent).toBe("Base: 甲\n乙\n\n丙");
+    expect(base).toHaveClass("whitespace-pre-wrap");
     await act(async () => {
       await flushAllAutoSaves();
     });
@@ -693,12 +709,7 @@ describe("DetailsTab Phase preview", () => {
       "entry-1": [{ ...phase, summaryOverride: "甲\r\n乙" }],
     };
     useCodexStore.setState({ previewPhaseByEntry: { [entry.id]: phase.id } });
-    render(
-      <CodexDetailContent
-        entry={{ ...entry, summary: summaryDocFromPlain("甲\n乙") }}
-        onDelete={vi.fn()}
-      />,
-    );
+    renderSummary(entry, "甲\n乙");
     expect(screen.queryByText(/^Base:/)).toBeNull();
     expect(screen.getByTestId("codex-detail-summary")).toHaveValue("甲\n乙");
   });
@@ -765,6 +776,7 @@ describe("DetailsTab Phase preview", () => {
 
       const base = screen.getByText("Base: テストの概要");
       expect(base).toBeInTheDocument();
+      expect(base).toHaveClass("whitespace-pre-wrap");
       if (preview) {
         expect(screen.getByText('{"type":"doc"}')).toBeInTheDocument();
         expect(base.parentElement).not.toHaveTextContent('"content":');
