@@ -9,7 +9,6 @@ import type { Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
-import type { PendingProseProposal } from "@/features/agent-writes/proseStagingStore";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import {
   agentAcceptProseStage,
@@ -34,7 +33,6 @@ import {
   subscribeBeatStreamEnd,
 } from "../beat/insertBeatStream";
 import { isEditorComposing } from "../pendingForeshadowRefresh";
-import * as grid from "../beat/gridBeatMutationQueue";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   hasPendingOrFailedAutoSaveForDocument,
@@ -62,11 +60,6 @@ import {
   STAGED_PROSE_UNKNOWN_NOTICE_ID,
   type StagedProsePorts,
 } from "./applyStagedProse";
-
-const gridBases = new WeakMap<
-  PendingProseProposal,
-  { key: string; docs: WeakMap<Editor, ProseMirrorNode> }
->();
 
 interface InlineAiDiffApi {
   showProvidedText: (
@@ -347,21 +340,6 @@ export function useAgentProseStaging(
     let attempting = false;
     let deferredByBeat = false;
     let replacementBase: ProseMirrorNode | null = null;
-    const deferForGrid = () => {
-      deferredByBeat = true;
-      const base = gridBases.get(pending);
-      const docs = base?.docs ?? new WeakMap<Editor, ProseMirrorNode>();
-      if (originalRange && !docs.has(editor))
-        docs.set(editor, replacementBase ?? editor.state.doc);
-      if (!base) gridBases.set(pending, { key: grid.scope(sceneId), docs });
-    };
-    const checkGridScope = () => {
-      const base = gridBases.get(pending);
-      if (!base || base.key === grid.scope(sceneId)) return true;
-      clearPending();
-      useProseStagingStore.getState().requestResurface(sceneId);
-      return false;
-    };
     const replacementMoved = () =>
       replacementBase !== null &&
       !(isSplit
@@ -372,13 +350,11 @@ export function useAgentProseStaging(
       !editor.isDestroyed &&
       useProseStagingStore.getState().pending === pending &&
       acceptsStaging(sceneId, groupIndex, useTabStore.getState()) &&
-      checkGridScope() &&
       (stagedProse?.isCurrentEditor(editor) ??
         isSceneDisplayedInBothGroups(sceneId, useTabStore.getState()));
     const finish = (started: boolean) => {
       attempting = false;
       if (started && useProseStagingStore.getState().pending === pending) {
-        gridBases.delete(pending);
         failedAttempt.current = null;
         clearPending();
       } else if (
@@ -391,7 +367,6 @@ export function useAgentProseStaging(
         // 終わりでも出し直さない。
         if (useProseStagingStore.getState().pending === pending) clearPending();
       } else if (deferredByBeat) {
-        if (grid.isGridBeatPending(sceneId)) return;
         if (!isBeatStreaming(editor)) retry();
       } else if (!started && isCurrent()) {
         failedAttempt.current = {
@@ -412,10 +387,6 @@ export function useAgentProseStaging(
       ) {
         return;
       }
-      // Grid で見送った置換だけは effect が張り直されても元の座標で照合する。
-      replacementBase = gridBases.get(pending)?.docs.get(editor) ?? null;
-      if (grid.isGridBeatPending(sceneId)) return deferForGrid();
-      if (replacementMoved()) return finish(false);
       const failed = failedAttempt.current;
       if (failed?.editor === editor && failed.pending === pending) {
         const unsaved = hasUnsaved();
@@ -426,7 +397,7 @@ export function useAgentProseStaging(
       }
       attempting = true;
       deferredByBeat = false;
-      if (stagedProse && originalRange) replacementBase ??= editor.state.doc;
+      replacementBase = stagedProse && originalRange ? editor.state.doc : null;
       const captureStagedBase = stagedProse
         ? (sessionId: string) => {
             if (isBeatStreaming(editor)) {
@@ -442,7 +413,7 @@ export function useAgentProseStaging(
             return stagedBase.current !== null;
           }
         : undefined;
-      const atomic = { captureStagedBase, deferForGrid };
+      const atomic = captureStagedBase ? { captureStagedBase } : {};
       const show = () =>
         showProvidedText(
           text,
@@ -492,7 +463,6 @@ export function useAgentProseStaging(
     editor.on("transaction", retry);
     const compositionTarget = stagedProse && !isSplit ? editor.view.dom : null;
     compositionTarget?.addEventListener("compositionend", retry);
-    const offGrid = grid.subscribeGridBeatIdle(sceneId, retry);
     const unsubscribeDirty = useEditorSessionStore.subscribe(retry);
     const unsubscribeAutoSave = subscribeAutoSaveUnsavedState(retry);
     const unsubscribeBeat =
@@ -502,7 +472,6 @@ export function useAgentProseStaging(
       cancelled = true;
       editor.off("transaction", retry);
       compositionTarget?.removeEventListener("compositionend", retry);
-      offGrid();
       unsubscribeDirty();
       unsubscribeAutoSave();
       if (unsubscribeBeat) unsubscribeBeat();

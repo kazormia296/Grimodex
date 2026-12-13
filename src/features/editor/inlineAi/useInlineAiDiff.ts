@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useRef } from "react";
+import { useEffect, useCallback, useLayoutEffect, useRef } from "react";
 import type { Editor } from "@tiptap/core";
 import i18next from "i18next";
 import { toast } from "sonner";
@@ -63,7 +63,6 @@ export interface ProvidedTextOptions {
   model?: string;
   isCurrent?: () => boolean;
   captureStagedBase?: (sessionId: string) => boolean;
-  deferForGrid?: () => void;
 }
 
 export interface InlineAiProjectionAuthority {
@@ -73,16 +72,12 @@ export interface InlineAiProjectionAuthority {
   documentKeyRef?: { current: DocumentKey | null };
 }
 
-function gridBlocks(
-  projection?: InlineAiProjectionAuthority,
-  defer?: () => void,
-) {
+function gridBlocks(projection?: InlineAiProjectionAuthority) {
   const key = projection?.documentKeyRef?.current;
   if (key?.kind !== "tree" || !isGridBeatPending(key.id)) return false;
   const node = useTreeStore.getState().nodes.find((n) => n.id === key.id);
   if (node?.nodeType === "note") return false;
   toast.info(i18next.t("inlineAi.gridBeatPending"));
-  defer?.();
   return true;
 }
 
@@ -209,6 +204,15 @@ export function useInlineAiDiff(
     promptText?: string;
   } | null>(null);
 
+  // context の準備中に離脱したら、TipTap の破棄を待たずに旧要求を止める。
+  const currentEditor = useRef<Editor | null>(null);
+  useLayoutEffect(() => {
+    currentEditor.current = editor;
+    return () => {
+      currentEditor.current = null;
+    };
+  }, [editor]);
+
   useEffect(() => {
     if (!editor || !isEditorViewReady(editor)) return;
     const existing = editor.view.state.plugins.find(
@@ -262,7 +266,8 @@ export function useInlineAiDiff(
       context: InlineAiContext,
       retrySnapshot?: EditorSendSnapshot,
     ) => {
-      if (!editor) return;
+      if (!editor || editor.isDestroyed || currentEditor.current !== editor)
+        return;
       // Defense: bodyWrite がポリシーで OFF なら本文生成を弾く。UI の hide とは
       // 独立した実アクションのゲートで、slash / palette からの直接発火経路を
       // 塞ぐ。store 変異 (startGeneration) より前に判定する。
@@ -342,6 +347,7 @@ export function useInlineAiDiff(
           editor,
           splitKey,
           () =>
+            currentEditor.current === editor &&
             isProjectionCurrent(projection, projectionKey) &&
             isProjectionWritable(projection),
           () =>
@@ -692,9 +698,8 @@ export function useInlineAiDiff(
   const showProvidedText = useCallback(
     (text: string, opts: ProvidedTextOptions): boolean | Promise<boolean> => {
       if (!editor) return false;
-      const blocked = () => gridBlocks(projection, opts.deferForGrid);
-      if (blocked()) return false;
       const fromStaging = opts.stagingId != null;
+      if (!fromStaging && gridBlocks(projection)) return false;
       const splitKey = needsSplitInlineAiPreparation(editor, splitSceneKey)
         ? splitSceneKey
         : null;
@@ -735,7 +740,7 @@ export function useInlineAiDiff(
         : (opts.insertPos ?? editor.state.selection.from);
       let gridBusy = false;
       const start = () => {
-        if (splitKey) gridBusy = blocked();
+        if (splitKey && !fromStaging) gridBusy = gridBlocks(projection);
         if (gridBusy) return false;
         const insertPos =
           (silent || opts.captureStagedBase) && !originalRange

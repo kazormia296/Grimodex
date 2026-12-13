@@ -28,31 +28,20 @@ import { useCodexStore } from "@/features/codex/codexStore";
 import { loadSceneFull, saveSceneBeatsOnly } from "@/features/tree/api";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { seedWritableProject } from "@/test-utils/writableProject";
-import {
-  getCurrentProjectId,
-  getLoadedProjectId,
-  publishCurrentProjectId,
-} from "@/application/project/currentProjectAuthority";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { beginBeatStream } from "@/features/editor/beat/insertBeatStream";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import {
   _resetGridBeatMutationQueueForTests,
   isGridBeatMutationRunning,
   runGridBeatMutation,
-  subscribeGridBeatIdle,
 } from "@/features/editor/beat/gridBeatMutationQueue";
 import { UnplacedBeatItem } from "@/features/editor/UnplacedBeatItem";
 import { LinearSceneBlock } from "@/features/editor/LinearSceneBlock";
 import {
-  createEditorInstanceId,
   documentKeyForEditor,
   encodeDocumentKey,
 } from "@/features/editor/document/documentKey";
-import {
-  registerSaveHandler,
-  unregisterSaveHandler,
-} from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useInlineAiDiff } from "@/features/editor/inlineAi/useInlineAiDiff";
@@ -587,251 +576,49 @@ it.each(["変換終了", "離脱"])(
   },
 );
 
-async function deferProposal(mode: "insert" | "replace", order: string) {
-  const split = order === "分割準備中に先着";
-  const late = split || order === "事前保存中に先着";
-  const { editor, diff } = pane(key, split);
-  if (split) {
-    pane(key, true);
-    const tab = {
-      nodeId: "s",
-      isPreview: false,
-      contentType: "scene",
-    } as const;
-    useTabStore.setState({
-      tabs: [tab],
-      secondaryTabs: [tab],
-      activeTabId: "s",
-      secondaryActiveTabId: "s",
-      activeGroupIndex: 0,
-      secondaryGroupOpen: true,
-    });
-  }
-  const instance = createEditorInstanceId();
-  const gate = latch();
-  const save = vi.fn(async () => {
-    await gate.wait;
-    useEditorSessionStore.getState().setDocumentDirty(key, false, instance);
-  });
-  if (late) {
-    registerSaveHandler(key, instance, save);
-    disposers.push(() => unregisterSaveHandler(key, instance, save));
-    act(() =>
-      useEditorSessionStore.getState().setDocumentDirty(key, true, instance),
-    );
-  }
-  const ports = {
-    isCurrentEditor: () => true,
-    captureSave: vi.fn(
-      () => ({ binding: { ...key, nodeType: "scene" } }) as never,
-    ),
-    persist: vi.fn(),
-    reload: vi.fn(),
-  };
-  const gridView = grid(true);
-  const input = await gridView.edit();
-  const type = () => fireEvent.change(input, { target: { value: "new" } });
-  if (!late) type();
-  const pending = {
-    sceneId: "s",
-    stagingId: "p",
-    mode,
-    text: "x",
-    replaceFrom: 1,
-    replaceTo: 2,
-  };
-  useProseStagingStore.getState().enqueue(pending);
-  const staging = renderHook(() =>
-    useAgentProseStaging(editor, "s", diff, 0, ports),
-  );
-  if (late) {
-    await waitFor(() => expect(save).toHaveBeenCalledOnce());
-    type();
-    await act(async () => gate.release());
-  }
-  return { editor, ports, input, pending, staging, save, split, late };
-}
-
-for (const mode of ["insert", "replace"] as const) {
-  it.each(["印が最後", "列が最後", "事前保存中に先着", "分割準備中に先着"])(
-    `専用提案 ${mode}: %s で同じ pending を一度だけ表示`,
-    async (order) => {
-      const { editor, ports, input, pending, staging, save, split, late } =
-        await deferProposal(mode, order);
-      const tail = latch();
-      const queued = runGridBeatMutation("s", () => tail.wait);
-      const clearMark = () =>
-        act(async () => {
-          press(input, "Escape");
+for (const split of [false, true]) {
+  it.each(["insert", "replace"] as const)(
+    `専用提案 %s: Grid 入力中でも${split ? "分割準備後" : "即時"}に一度だけ表示`,
+    async (mode) => {
+      const { editor, diff } = pane(key, split);
+      if (split) {
+        pane(key, true);
+        const tab = {
+          nodeId: "s",
+          isPreview: false,
+          contentType: "scene",
+        } as const;
+        useTabStore.setState({
+          tabs: [tab],
+          secondaryTabs: [tab],
+          activeTabId: "s",
+          secondaryActiveTabId: "s",
+          activeGroupIndex: 0,
+          secondaryGroupOpen: true,
         });
-      const clearTail = () =>
-        act(async () => {
-          tail.release();
-          await queued;
-        });
-      const markLast = order === "印が最後";
-      await (markLast ? clearTail() : clearMark());
-      expect(useProseStagingStore.getState().pending).toBe(pending);
-      expect(starts).not.toHaveBeenCalled();
-      expect(ports.captureSave).not.toHaveBeenCalled();
-      await (markLast ? clearMark() : clearTail());
-      await waitFor(() => expect(ai.getState().status).toBe("diffShown"));
-      expect(starts).toHaveBeenCalledOnce();
-      expect(ports.captureSave).toHaveBeenCalledOnce();
+      }
+      const input = await grid(true).edit("new");
+      useProseStagingStore.getState().enqueue({
+        sceneId: "s",
+        stagingId: "p",
+        mode,
+        text: "x",
+        replaceFrom: 1,
+        replaceTo: 2,
+      });
+      renderHook(() => useAgentProseStaging(editor, "s", diff, 0));
+      await act(async () => {});
+      expect(ai.getState().status).toBe("diffShown");
+      expect(ai.getState().stagingId).toBe("p");
       expect(editor.getText()).toBe(mode === "insert" ? "xabc" : "axbc");
       expect(useProseStagingStore.getState().pending).toBeNull();
-      staging.unmount();
-      expect(save).toHaveBeenCalledTimes(split ? 2 : late ? 1 : 0);
-    },
-  );
-}
-
-for (const order of ["初回", "事前保存中に先着", "分割準備中に先着"]) {
-  it.each([false, true])(
-    `置換 ${order}: 見送り後の先頭入力を別の位置で置換しない (別場面 AI=%s)`,
-    async (restart) => {
-      const { editor, ports, input, pending } = await deferProposal(
-        "replace",
-        order,
-      );
-      expect(useProseStagingStore.getState().pending).toBe(pending);
-      if (restart) {
-        const other = pane(documentKeyForEditor("scene", "other"));
-        await act(() => other.diff.generate(command, context));
-        expect(ai.getState().activeEditor).toBe(other.editor);
-        starts.mockClear();
-      }
-      act(() => {
-        editor.commands.insertContentAt(1, "z");
-      });
-      if (restart) act(() => ai.getState().reset());
-      await act(async () => {
-        press(input, "Escape");
-      });
-      expect(starts).not.toHaveBeenCalled();
-      expect(ports.captureSave).not.toHaveBeenCalled();
-      expect(editor.getText()).toBe("zabc");
-      expect(useProseStagingStore.getState().pending).toBeNull();
-    },
-  );
-}
-
-function holdPreSave() {
-  const instance = createEditorInstanceId();
-  const gate = latch();
-  const save = vi.fn(async () => {
-    await gate.wait;
-    useEditorSessionStore.getState().setDocumentDirty(key, false, instance);
-  });
-  registerSaveHandler(key, instance, save);
-  disposers.push(() => unregisterSaveHandler(key, instance, save));
-  act(() =>
-    useEditorSessionStore.getState().setDocumentDirty(key, true, instance),
-  );
-  return { save, release: () => act(async () => gate.release()) };
-}
-
-it.each(["insert", "replace"] as const)(
-  "Grid 見送り %s: 解消後の事前保存中に project が替われば旧提案を失効",
-  async (mode) => {
-    const { input, editor, ports } = await deferProposal(mode, "初回");
-    const { save, release } = holdPreSave();
-    press(input, "Escape");
-    await waitFor(() => expect(save).toHaveBeenCalledOnce());
-    const previous = getLoadedProjectId();
-    disposers.push(() => publishCurrentProjectId(previous));
-    publishCurrentProjectId("other-project");
-    seedWritableProject();
-    const before = useProseStagingStore.getState().resurfaceNonce;
-    await release();
-    expect(starts).not.toHaveBeenCalled();
-    expect(ports.captureSave).not.toHaveBeenCalled();
-    expect(editor.getText()).toBe("abc");
-    expect(useProseStagingStore.getState()).toMatchObject({
-      pending: null,
-      resurfaceSceneId: "s",
-      resurfaceNonce: before + 1,
-    });
-  },
-);
-
-it("Grid 見送り: 旧事前保存の決着で交替後の pending を消さない", async () => {
-  const { input, pending } = await deferProposal("insert", "初回");
-  const { save, release } = holdPreSave();
-  press(input, "Escape");
-  await waitFor(() => expect(save).toHaveBeenCalledOnce());
-  const next = { ...pending, sceneId: "other" };
-  setCurrentWorkspaceIdentity({ path: "other", openRevision: 2 });
-  act(() => useProseStagingStore.getState().enqueue(next));
-  await release();
-  expect(useProseStagingStore.getState().pending).toBe(next);
-  expect(starts).not.toHaveBeenCalled();
-});
-
-it("Grid 解消後の事前保存 → 別場面 AI → 先頭入力で置換を失効", async () => {
-  const { input, editor, ports } = await deferProposal("replace", "初回");
-  const { save, release } = holdPreSave();
-  press(input, "Escape");
-  await waitFor(() => expect(save).toHaveBeenCalledOnce());
-  const other = pane(documentKeyForEditor("scene", "other"));
-  await act(() => other.diff.generate(command, context));
-  expect(ai.getState().activeEditor).toBe(other.editor);
-  starts.mockClear();
-  act(() => {
-    editor.commands.insertContentAt(1, "z");
-  });
-  act(() => ai.getState().reset());
-  await release();
-  expect(starts).not.toHaveBeenCalled();
-  expect(ports.captureSave).not.toHaveBeenCalled();
-  expect(editor.getText()).toBe("zabc");
-  expect(useProseStagingStore.getState().pending).toBeNull();
-  expect(save).toHaveBeenCalledOnce();
-});
-
-it.each([true, false])(
-  "Beat 延期中の先頭入力で置換基準を固定するのは Grid 見送り後だけ (Grid=%s)",
-  async (withGrid) => {
-    const { editor, diff } = pane();
-    const input = withGrid ? await grid(true).edit("new") : null;
-    const { save, release } = holdPreSave();
-    const pending = {
-      sceneId: "s",
-      stagingId: "p",
-      mode: "replace" as const,
-      text: "x",
-      replaceFrom: 1,
-      replaceTo: 2,
-    };
-    useProseStagingStore.getState().enqueue(pending);
-    const ports = {
-      isCurrentEditor: () => true,
-      captureSave: vi.fn(
-        () => ({ binding: { ...key, nodeType: "scene" } }) as never,
-      ),
-      persist: vi.fn(),
-      reload: vi.fn(),
-    };
-    renderHook(() => useAgentProseStaging(editor, "s", diff, 0, ports));
-    if (input) {
-      expect(save).not.toHaveBeenCalled();
+      expect(toast.info).not.toHaveBeenCalled();
       press(input, "Escape");
-    }
-    await waitFor(() => expect(save).toHaveBeenCalledOnce());
-    const endBeat = beginBeatStream(editor);
-    await release();
-    expect(useProseStagingStore.getState().pending).toBe(pending);
-    expect(starts).not.toHaveBeenCalled();
-    act(() => {
-      editor.commands.insertContentAt(1, "z");
-    });
-    await act(async () => endBeat());
-    expect(starts).toHaveBeenCalledTimes(withGrid ? 0 : 1);
-    expect(ports.captureSave).toHaveBeenCalledTimes(withGrid ? 0 : 1);
-    expect(editor.getText()).toBe(withGrid ? "zabc" : "zxabc");
-    expect(useProseStagingStore.getState().pending).toBeNull();
-  },
-);
+      expect(starts).toHaveBeenCalledOnce();
+      expect(generateInlineAi).not.toHaveBeenCalled();
+    },
+  );
+}
 
 const firstWorkspace = { path: "dummy", openRevision: 1 };
 const nextWorkspace = { ...firstWorkspace, openRevision: 2 };
@@ -851,41 +638,18 @@ it("旧世代の保存列は新世代の同じ場面の AI を止めない", asy
   }
 });
 
-it("保存列は別世代を挟んでも元の世代の解消で一度だけ再提示", async () => {
-  setCurrentWorkspaceIdentity(firstWorkspace);
-  const { input, editor } = await deferProposal("insert", "初回");
-  const gate = latch();
-  const queued = runGridBeatMutation("s", () => gate.wait);
-  press(input, "Escape");
-  await act(async () => {});
-  expect(starts).not.toHaveBeenCalled();
-  setCurrentWorkspaceIdentity(nextWorkspace);
-  const nextIdle = vi.fn();
-  disposers.push(subscribeGridBeatIdle("s", nextIdle));
-  setCurrentWorkspaceIdentity(firstWorkspace);
-  await act(async () => {
-    gate.release();
-    await queued;
-  });
-  expect(nextIdle).not.toHaveBeenCalled();
-  expect(starts).toHaveBeenCalledOnce();
-  expect(editor.getText()).toBe("xabc");
-});
-
 it.each([true, false])(
-  "欄の印は受理世代を通知し、残った欄の次の入力は新世代を止める (追加=%s)",
+  "欄の印は受理世代だけを止め、残った欄の次の入力は新世代を止める (追加=%s)",
   async (add) => {
     setCurrentWorkspaceIdentity(firstWorkspace);
     const view = grid(add);
     const input = await view.edit("new");
-    const oldIdle = vi.fn();
-    disposers.push(subscribeGridBeatIdle("s", oldIdle));
     setCurrentWorkspaceIdentity(nextWorkspace);
-    const nextIdle = vi.fn();
-    disposers.push(subscribeGridBeatIdle("s", nextIdle));
+    await checkAi(false);
     press(input, "Escape");
-    expect.soft(oldIdle).toHaveBeenCalledOnce();
-    expect.soft(nextIdle).not.toHaveBeenCalled();
+    setCurrentWorkspaceIdentity(firstWorkspace);
+    await checkAi(false);
+    setCurrentWorkspaceIdentity(nextWorkspace);
     const next = await view.edit();
     fireEvent.compositionStart(next);
     await checkAi(true);
@@ -893,8 +657,7 @@ it.each([true, false])(
     fireEvent.change(next, { target: { value: "again" } });
     await checkAi(true);
     press(next, "Escape");
-    expect(nextIdle).toHaveBeenCalledTimes(2);
-    expect(oldIdle).toHaveBeenCalledOnce();
+    await checkAi(false);
 
     const retained = await view.edit();
     setCurrentWorkspaceIdentity({ ...nextWorkspace, openRevision: 3 });
@@ -903,7 +666,5 @@ it.each([true, false])(
     await checkAi(true);
     press(retained, "Escape");
     await checkAi(false);
-    expect(oldIdle).toHaveBeenCalledOnce();
-    expect(nextIdle).toHaveBeenCalledTimes(2);
   },
 );

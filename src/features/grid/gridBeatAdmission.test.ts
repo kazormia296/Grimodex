@@ -3,7 +3,6 @@ import {
   isGridBeatMutationRunning,
   isGridBeatPending,
   runGridBeatMutation,
-  subscribeGridBeatIdle,
 } from "@/features/editor/beat/gridBeatMutationQueue";
 import {
   getCurrentWorkspaceIdentity,
@@ -21,7 +20,7 @@ it("Grid 先で AI を開始できないときの案内は計画 317 の承認�
   );
 });
 
-it("保存列の順は場面単位、解除通知は最後の書込みが決着した世代だけ", async () => {
+it("保存列の順は場面単位、書込みの印は受理された世代だけ", async () => {
   const previous = getCurrentWorkspaceIdentity();
   const old = { path: "dummy", openRevision: 1 };
   const next = { ...old, openRevision: 2 };
@@ -31,7 +30,6 @@ it("保存列の順は場面単位、解除通知は最後の書込みが決着�
     release = resolve;
   });
   setCurrentWorkspaceIdentity(old);
-  const offOld = subscribeGridBeatIdle("s", () => events.push("old-idle"));
   const first = runGridBeatMutation("s", async () => {
     events.push("first");
     await gate;
@@ -40,8 +38,9 @@ it("保存列の順は場面単位、解除通知は最後の書込みが決着�
     events.push("second");
     throw new Error("write failed");
   });
+  expect.soft(isGridBeatPending("s")).toBe(true);
   setCurrentWorkspaceIdentity(next);
-  const offNext = subscribeGridBeatIdle("s", () => events.push("next-idle"));
+  expect.soft(isGridBeatPending("s")).toBe(false);
   const last = runGridBeatMutation("s", async () => {
     events.push("last");
     expect(isGridBeatMutationRunning("s")).toBe(true);
@@ -56,16 +55,10 @@ it("保存列の順は場面単位、解除通知は最後の書込みが決着�
     await last;
     await Promise.resolve();
     expect(isGridBeatMutationRunning("s")).toBe(false);
-    expect(events).toEqual([
-      "first",
-      "second",
-      "old-idle",
-      "last",
-      "next-idle",
-    ]);
+    setCurrentWorkspaceIdentity(next);
+    expect(isGridBeatPending("s")).toBe(false);
+    expect(events).toEqual(["first", "second", "last"]);
   } finally {
-    offOld();
-    offNext();
     setCurrentWorkspaceIdentity(previous);
   }
 });

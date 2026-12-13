@@ -399,13 +399,44 @@ it.each([
   expect(ai().activeEditor).toBe(body());
 });
 
-it.each(["insert", "replace", "離脱", "先頭入力"])(
-  "中央の専用提案: %s",
+it.each(["離脱直後", "破棄後"])(
+  "中央コマンド → context 保留 → 中央離脱 → Grid 取消 → %sに解放しても開始しない",
   async (order) => {
     const center = await open();
-    const { change, cancel } = await add();
+    const editor = body()!;
+    const { input, change, cancel } = await add();
     change();
-    const mode = order === "insert" ? "insert" : "replace";
+    context = latch();
+    useCodexHighlightStore.getState().setMatchedEntryIds(["matched-id"]);
+    run();
+    await until(() => context?.entered.mock.calls.length);
+    expect(starts).not.toHaveBeenCalled();
+    center.unmount();
+    expect(pane()).toBeNull();
+    expect(input.value).toBe("new");
+    cancel();
+    expect(input.isConnected).toBe(false);
+    if (order === "破棄後") await until(() => editor.isDestroyed);
+    await act(async () => context?.release());
+    expect({
+      starts: starts.mock.calls.length,
+      sends: streams.length,
+      sessions: Number(ai().sessionId !== null),
+      status: ai().status,
+    }).toEqual({ starts: 0, sends: 0, sessions: 0, status: "idle" });
+    expect(ai().activeEditor).toBeNull();
+  },
+);
+
+it.each(["insert", "replace"])(
+  "中央の専用提案 %s: Grid 入力中でも tryShow で一度だけ表示",
+  async (mode) => {
+    await open();
+    const { input, change, cancel } = await add();
+    change();
+    act(() => {
+      body()!.commands.setTextSelection(1);
+    });
     insert(proseStaging, {
       id: "p",
       projectId,
@@ -414,40 +445,29 @@ it.each(["insert", "replace", "離脱", "先頭入力"])(
       createdAt,
       proposedContent: JSON.stringify({
         mode,
-        text: "x",
+        text: "_",
         replaceFrom: 2,
         replaceTo: 3,
       }),
     });
     await act(async () => staging().requestResurface(scene.id));
-    expect(staging().pending?.stagingId).toBe("p");
-    expect(starts).not.toHaveBeenCalled();
-    if (order === "離脱") center.unmount();
-    if (order === "先頭入力")
-      act(() => {
-        body()!.commands.insertContentAt(1, "z");
-      });
-    await act(async () => {
-      cancel();
-    });
-    if (order === "離脱" || order === "先頭入力") {
-      expect(starts).not.toHaveBeenCalled();
-      if (order === "先頭入力") {
-        expect(staging().pending).toBeNull();
-        expect(body()?.getText()).toBe("zSeed");
-      }
-    } else {
-      await until(() => ai().status === "diffShown");
-      expect(ai().activeEditor).toBe(body());
-      expect(ai().stagingId).toBe("p");
-      expect(starts).toHaveBeenCalledExactlyOnceWith(encodeDocumentKey(key));
-      expect(staging().pending).toBeNull();
-    }
+    expect(input.value).toBe("new");
+    expect(ai().status).toBe("diffShown");
+    expect(ai().activeEditor).toBe(body());
+    expect(ai().stagingId).toBe("p");
+    expect(ai().mode).toBe(mode);
+    expect(body()?.getText()).toBe(mode === "insert" ? "_Seed" : "Se_ed");
+    expect(staging().pending).toBeNull();
+    expect(toast.info).not.toHaveBeenCalledWith(
+      i18next.t("inlineAi.gridBeatPending"),
+    );
+    cancel();
+    expect(starts).toHaveBeenCalledExactlyOnceWith(encodeDocumentKey(key));
     expect(streams).toHaveLength(0);
   },
 );
 
-it("A/B 結果の採用時は Grid 先なら新しい開始も送信もない", async () => {
+it.each([0, 1])("A/B 候補 %i 採用: Grid 先で開始・送信 0", async (index) => {
   await open();
   const { input, change, cancel } = await add();
   change();
@@ -479,63 +499,9 @@ it("A/B 結果の採用時は Grid 先なら新しい開始も送信もない", 
     name: i18next.t("abTest.adopt"),
   });
   streams.length = 0;
-  await userEvent.click(choices[0]);
+  await userEvent.click(choices[index]);
   blocked();
+  expect(ai().sessionId).toBeNull();
+  expect(body()?.getText()).toBe("Seed");
   cancel();
 });
-
-for (const mode of ["insert", "replace"] as const) {
-  it.each([true, false])(
-    `Grid 見送り ${mode}: 別 workspace の同じ場面に持ち越さない (受取面作り直し=%s)`,
-    async (remount) => {
-      const center = await open();
-      const { change, cancel } = await add();
-      change();
-      const proposal = {
-        mode,
-        sceneId: scene.id,
-        stagingId: "same-id",
-        text: "old",
-        replaceFrom: 2,
-        replaceTo: 3,
-      };
-      act(() => staging().enqueue(proposal));
-      expect(staging().pending).toBe(proposal);
-      expect(starts).not.toHaveBeenCalled();
-      if (remount) {
-        center.unmount();
-        cancel();
-        useWorkspaceStore.setState({
-          activeWorkspacePath: "/other.gdx",
-          workspaceOpenRevision: 2,
-        });
-        setCurrentWorkspaceIdentity({ path: "/other.gdx", openRevision: 2 });
-        render(<EditorFrame />);
-        await until(() => body()?.isEditable || starts.mock.calls.length);
-      } else {
-        // 同じパスを開き直し、同じ行 ID でも切替先の DB から読み直す。
-        act(() =>
-          setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 2 }),
-        );
-        insert(proseStaging, {
-          id: proposal.stagingId,
-          projectId,
-          sceneId: scene.id,
-          status: "proposed",
-          createdAt,
-          proposedContent: JSON.stringify({ mode: "insert", text: "fresh" }),
-        });
-        await act(async () => {
-          cancel();
-          body()!.commands.setTextSelection(1);
-        });
-        await until(() => ai().status === "diffShown");
-      }
-      await act(async () => {});
-      expect(starts).toHaveBeenCalledTimes(remount ? 0 : 1);
-      expect(body()?.getText()).toBe(remount ? "Seed" : "freshSeed");
-      expect(staging().pending).toBeNull();
-      expect(streams).toHaveLength(0);
-    },
-  );
-}

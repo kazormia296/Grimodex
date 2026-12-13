@@ -5,24 +5,11 @@ import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 const sceneTails = new Map<string, Promise<void>>();
 type Owner = { identity: string } | Promise<void>;
 const marks = new Map<Owner, string>();
-const listeners = new Map<() => void, string>();
-export const scope = (id: string) =>
+const scope = (id: string) =>
   JSON.stringify([getCurrentWorkspaceIdentity(), getCurrentProjectId(), id]);
 
-const pending = (key: string) => [...marks.values()].includes(key);
-export const isGridBeatPending = (id: string) => pending(scope(id));
-
-function release(owner: Owner) {
-  const key = marks.get(owner);
-  marks.delete(owner);
-  if (!key || pending(key)) return;
-  for (const [retry, target] of listeners) if (target === key) retry();
-}
-
-export function subscribeGridBeatIdle(id: string, retry: () => void) {
-  listeners.set(retry, scope(id));
-  return () => listeners.delete(retry);
-}
+export const isGridBeatPending = (id: string) =>
+  [...marks.values()].includes(scope(id));
 
 type Draft = { identity: string; generation: number; dirty: boolean };
 export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
@@ -35,7 +22,7 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
     };
     function refresh(composing = mark.composing) {
       mark.composing = composing;
-      if (!composing && mark.generation < 0) release(mark);
+      if (!composing && mark.generation < 0) marks.delete(mark);
       else if (!marks.has(mark)) marks.set(mark, scope(id));
     }
     function update() {
@@ -85,7 +72,7 @@ export function runGridBeatMutation<T>(
   marks.set(tail, scope(sceneId));
   void tail.finally(() => {
     if (sceneTails.get(sceneId) === tail) sceneTails.delete(sceneId);
-    release(tail);
+    marks.delete(tail);
   });
   return run;
 }
