@@ -11,7 +11,7 @@ import {
   within,
 } from "@testing-library/react";
 import { getTableColumns, getTableName } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Editor } from "@tiptap/core";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -40,6 +40,12 @@ import {
   projectSettings,
 } from "@/db/schema";
 import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
+import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
+import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelapse/genesisQuiescence";
+import { AdaptiveWorkspaceShell } from "@/features/layout/adaptive/AdaptiveWorkspaceShell";
+import { ConnectedMobileWorkspaceSurface } from "@/features/layout/adaptive/MobileWorkspaceSurfaces";
+import { useCompactNavigationStore } from "@/features/layout/adaptive/compactNavigationStore";
+import { getCodexEntry } from "./api";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -88,6 +94,7 @@ type Append = { opType: string; entityId: string; payload: string };
 let log: Write[];
 let previousToasts: Set<ReturnType<typeof toast.getHistory>[number]>;
 let afterWrite: (() => void) | undefined;
+let holdRead: Promise<void> | undefined;
 let holdReply: Promise<void> | undefined;
 let summaryReply: Promise<string> | undefined;
 let summaryRequests: number;
@@ -268,6 +275,12 @@ beforeEach(async () => {
           try {
             const statement = db.prepare(args?.sql ?? "");
             const params = args?.params ?? [];
+            if (holdRead && args?.sql?.includes('from "codex_entries"')) {
+              expect(params).toEqual([entry.id, projectId]);
+              const wait = holdRead;
+              holdRead = undefined;
+              await wait;
+            }
             if (statement.columns().length)
               return ok({ rows: statement.all(...params) });
             statement.run(...params);
@@ -749,6 +762,118 @@ it.each([
     expect(row()).toMatchObject({ [field]: entry[field], version: 2 });
   },
 );
+
+const reasons = ["project-load", "workspace-open", "window-close"] as const;
+describe.each(reasons)("狭い画面の Codex 保存と静止: %s", (reason) => {
+  const button = (key: string) => screen.getByRole("button", { name: t(key) });
+  const save = "mobileWorkspace.surfaces.codex.save";
+  const keep = "externalWrite.keepMine";
+  const sent = { type: entry.type, summary: draft };
+
+  beforeEach(async () => {
+    vi.stubGlobal("innerWidth", 390);
+    useCompactNavigationStore.getState().openSurface("codex");
+    const codex = (
+      <ConnectedMobileWorkspaceSurface
+        surface="codex"
+        onOpenSettings={vi.fn()}
+      />
+    );
+    render(<AdaptiveWorkspaceShell editor={null} mobileSurfaces={{ codex }} />);
+    await click(await screen.findByRole("button", { name: /Entry One/ }));
+    const field = screen.getByRole("textbox");
+    fireEvent.change(field, { target: { value: ` ${draft} ` } });
+  });
+
+  afterEach(() => {
+    holdRead = undefined;
+    vi.unstubAllGlobals();
+    useCompactNavigationStore.getState().reset();
+  });
+
+  async function quiesce(release: () => void) {
+    let writesAtLease: number | undefined;
+    const pending = acquireQuiescenceLeaseAfterTimelapseGenesis(reason, {
+      allowDegraded: true,
+    }).then(async (lease) => {
+      try {
+        writesAtLease = log.length;
+        await flushStrictQuiescence();
+        if (reason !== "window-close") {
+          const read = getCodexEntry(projectId, entry.id);
+          await expect(read).rejects.toThrow("Failed query");
+        }
+      } finally {
+        lease.release();
+      }
+    });
+    // 切替は枠の前、終了は枠の中の editor-writes まで進ませる。
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const beforeRelease = writesAtLease;
+    release();
+    expect.soft(beforeRelease).toBe(reason === "window-close" ? 1 : undefined);
+    await pending;
+    expect(writesAtLease).toBe(log.length);
+  }
+
+  it("名前だけが変わった版競合の応答を待って成功する", async () => {
+    db.exec("UPDATE codex_entries SET name='other', version=1");
+    const reply = deferred<void>();
+    holdReply = reply.promise;
+    await click(button(save));
+    expect(log).toEqual([{ base: entry.version, ok: false, sent }]);
+    await act(() => quiesce(reply.resolve));
+    expect(button(keep)).toBeEnabled();
+  });
+
+  if (reason === "window-close") return;
+  it.each([
+    ["保存", false],
+    ["保持", false],
+    ["保存", true],
+    ["保持", true],
+    ["外の変更", true],
+    ["書込失敗", false],
+  ] as const)("%s の SELECT を待つ（幅変更: %s）", async (action, wide) => {
+    if (action === "保持") {
+      advanceOutside("summary", "outside");
+      await click(button(save));
+    }
+    const read = deferred<void>();
+    holdRead = read.promise;
+    await click(button(action === "保持" ? keep : save));
+    expect(holdRead).toBeUndefined();
+    expect(log).toEqual([]);
+    if (wide) {
+      vi.stubGlobal("innerWidth", 720);
+      fireEvent(window, new Event("resize"));
+      expect(screen.queryByRole("textbox")).toBeNull();
+    }
+    if (action === "保持" || action === "外の変更") {
+      advanceOutside("summary", "newer");
+    }
+    if (action === "書込失敗") {
+      db.exec(
+        "CREATE TRIGGER fail BEFORE UPDATE ON codex_entries BEGIN SELECT RAISE(ABORT, 'write failed'); END",
+      );
+      await act(async () => {
+        await expect(quiesce(read.resolve)).rejects.toThrow(
+          "One or more editor writes failed",
+        );
+      });
+      return;
+    }
+    await act(() => quiesce(read.resolve));
+    if (action === "外の変更") return expect(log).toEqual([]);
+    const base = action === "保持" ? 2 : entry.version;
+    expectSaved(0, base, sent);
+    expect(useCodexStore.getState().entries[0]).toMatchObject({
+      ...entry,
+      ...sent,
+      version: base + 1,
+    });
+  });
+});
 
 it("終了の静止中は押し済みの種別・概要保存だけを書き切る", async () => {
   const save = useCodexStore.getState().saveTypeAndSummary;

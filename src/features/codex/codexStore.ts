@@ -35,6 +35,7 @@ import {
 } from "@/features/trash-bin/codexPhaseSnapshot";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { createInFlightTracker } from "@/lib/inFlightTracker";
+import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import { _clearCodexCrossMentionCaches } from "./codexCrossMentions";
 import {
   blockIfUnlicensed,
@@ -739,7 +740,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         : { type: edits.type, summary: edits.summary };
     let outcome;
     try {
-      outcome = await runAuthoritativeMutation(authority, async () => {
+      const save = runAuthoritativeMutation(authority, async () => {
         const row = await getCodexEntry(projectId, id);
         if (!row || !isCurrentMutationAuthority(authority)) return;
         const { version, type, summary } = row;
@@ -768,6 +769,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           throw error;
         }
       });
+      // 切替が読み取りを閉じる前に、更新側の再読込まで待たせる。
+      outcome = await trackPendingEditorWrite(save);
     } catch (error) {
       toast.error(i18next.t("codex.store.updateFailed"));
       debugLog.error(
