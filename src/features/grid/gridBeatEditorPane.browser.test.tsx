@@ -21,6 +21,7 @@ import {
   hasPendingQuiescenceParticipantsForScopes,
 } from "@/application/lifecycle/quiescenceParticipants";
 import { isGridBeatPending } from "@/features/editor/beat/gridBeatMutationQueue";
+import { saveUnplacedBeatDraftFromGrid } from "@/features/editor/beat/addUnplacedBeatFromGrid";
 import {
   abComparisonRuns,
   aiUsage,
@@ -155,7 +156,7 @@ async function invoke(
   }
   const p = args.payload;
   if (command === "tree_node_patch" && p?.patch?.unplacedBeatsDoc) {
-    beatWrites();
+    beatWrites(p.patch);
     write?.entered();
     await write?.wait;
     if (failWrite) return { ok: false, error: "write failed" };
@@ -323,8 +324,8 @@ async function open() {
   await until(() => body()?.isEditable && body()?.getText() === "Seed");
   return center;
 }
-async function add() {
-  const grid = render(
+function renderGrid() {
+  return render(
     <GridSceneCard
       scene={scene}
       display={{
@@ -338,6 +339,9 @@ async function add() {
       }}
     />,
   );
+}
+async function add() {
+  const grid = renderGrid();
   fireEvent.click(grid.getByText(i18next.t("grid.card.addBeatPrompt")));
   await until(() => grid.container.querySelector("textarea"));
   const input = grid.container.querySelector("textarea")!;
@@ -696,6 +700,53 @@ it.each([0, 1])("A/B 候補 %i 採用: Grid 先で開始・送信 0", async (ind
   expect(ai().sessionId).toBeNull();
   expect(body()?.getText()).toBe("Seed");
   cancel();
+});
+
+it("Grid の追加・編集で空欄を飛ばし、表示と番号を一緒に更新する", async () => {
+  const beat = (id: string, text = id) => ({
+    id,
+    beatType: "free",
+    pov: null,
+    collapsed: false,
+    content: [{ type: "text", text }],
+  });
+  const preview = () => useTreeStore.getState().nodePreviews[scene.id];
+  const field = () => document.querySelector("textarea");
+  db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [
+    JSON.stringify([beat("A", " "), beat("B")]),
+  ]);
+  await saveUnplacedBeatDraftFromGrid(scene.id, "C", "C");
+  const grid = renderGrid();
+  expect(grid.queryByText("A")).toBeNull();
+  expect(grid.getByText("B")).toBeVisible();
+  expect(grid.getByText("C")).toBeVisible();
+  expect(preview()).toMatchObject({
+    unplaced: '["B","C"]',
+    unplacedBeatIds: ["B", "C"],
+  });
+  await userEvent.dblClick(grid.getByText("B"));
+  await until(field);
+  expect(field()?.value).toBe("B");
+  await userEvent.fill(field()!, "B edited");
+  await userEvent.keyboard("{Enter}");
+  await until(() => !field());
+  expect(grid.getByText("B edited")).toBeVisible();
+  expect(preview()).toMatchObject({
+    unplaced: '["B edited","C"]',
+    unplacedBeatIds: ["B", "C"],
+  });
+  const saved = JSON.stringify([
+    beat("A", " "),
+    beat("B", "B edited"),
+    beat("C"),
+  ]);
+  expect(beatWrites).toHaveBeenLastCalledWith({
+    unplacedBeatsDoc: saved,
+    unplacedBeatPreview: '["B edited","C"]',
+  });
+  expect(
+    db.exec("SELECT unplaced_beats_doc FROM tree_nodes")[0].values,
+  ).toEqual([[saved]]);
 });
 
 const oldBeats = JSON.stringify([

@@ -100,16 +100,15 @@ export async function editUnplacedBeatFromGrid(
     const unplacedBeatsDoc = JSON.stringify(beats);
 
     let unplacedBeatPreview: string | null;
+    let unplacedBeatIds: string[] | undefined;
     let contentVersion: number;
     try {
-      ({ unplacedBeatPreview, contentVersion } = await saveSceneBeatsOnly(
-        sceneId,
-        {
+      ({ unplacedBeatPreview, unplacedBeatIds, contentVersion } =
+        await saveSceneBeatsOnly(sceneId, {
           unplacedBeatsDoc,
           projectId: writeSnapshot.projectId,
           baseVersion: writeSnapshot.baseVersion,
-        },
-      ));
+        }));
     } catch (error) {
       store.setBeats(sceneId, prevBeats);
       throw error;
@@ -120,8 +119,9 @@ export async function editUnplacedBeatFromGrid(
       unplacedBeatsDoc,
     });
 
-    useTreeStore
-      .getState()
-      .setNodePreview(sceneId, { unplaced: unplacedBeatPreview });
+    useTreeStore.getState().setNodePreview(sceneId, {
+      unplaced: unplacedBeatPreview,
+      unplacedBeatIds,
+    });
   });
 }

@@ -1,7 +1,7 @@
 const MAX_BEATS = 8;
 const MAX_CHARS_PER_BEAT = 60;
 
-type UnplacedBeatLike = { content: { text?: string }[] };
+type UnplacedBeatLike = { id?: string; content: { text?: string }[] };
 
 /**
  * Unplaced beats の配列から先頭 MAX_BEATS 件 × MAX_CHARS_PER_BEAT 文字の
@@ -12,10 +12,14 @@ type UnplacedBeatLike = { content: { text?: string }[] };
  * バックエンドは値を opaque TEXT として保存するだけで中身を解釈しない。
  */
 export function extractUnplacedBeatPreview(beats: UnplacedBeatLike[]): string {
-  if (!beats?.length) return "[]";
+  return buildUnplacedBeatPreview(beats).unplacedBeatPreview ?? "[]";
+}
 
+// 番号のない旧データも位置は詰めず、該当する行だけ空の番号にする。
+export function buildUnplacedBeatPreview(beats: UnplacedBeatLike[]) {
   const items: string[] = [];
-  for (const beat of beats) {
+  const unplacedBeatIds: string[] = [];
+  for (const beat of beats ?? []) {
     if (items.length >= MAX_BEATS) break;
     const raw = (beat.content ?? [])
       .map((n) => n.text ?? "")
@@ -25,6 +29,10 @@ export function extractUnplacedBeatPreview(beats: UnplacedBeatLike[]): string {
     // Normalize whitespace (newlines, tabs → single space)
     const normalized = raw.replace(/[\n\r\t]+/g, " ").trim();
     items.push(normalized.slice(0, MAX_CHARS_PER_BEAT));
+    unplacedBeatIds.push(typeof beat.id === "string" ? beat.id : "");
   }
-  return JSON.stringify(items);
+  return {
+    unplacedBeatPreview: items.length ? JSON.stringify(items) : null,
+    unplacedBeatIds,
+  };
 }

@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { shallow } from "zustand/shallow";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import * as api from "./api";
@@ -581,6 +582,7 @@ function toNodeData(
 export interface NodeBeatPreview {
   placed: string | null;
   unplaced: string | null;
+  unplacedBeatIds?: string[];
 }
 
 export interface TreeHydrationSnapshot {
@@ -870,10 +872,7 @@ interface TreeState {
    * Beat preview を更新する。同値なら set 自体を skip して subscriber 全員への
    * notify を回避する (feedback_zustand_set_empty_object.md)。partial 指定可。
    */
-  setNodePreview: (
-    id: string,
-    next: { placed?: string | null; unplaced?: string | null },
-  ) => void;
+  setNodePreview: (id: string, next: Partial<NodeBeatPreview>) => void;
 
   // Display settings
   setCharCount: (id: string, count: number) => void;
@@ -2229,8 +2228,10 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       next.placed === undefined ? (prev?.placed ?? null) : next.placed;
     const unplacedNext =
       next.unplaced === undefined ? (prev?.unplaced ?? null) : next.unplaced;
+    const unplacedBeatIds = (next.unplaced === undefined ? prev : next)
+      ?.unplacedBeatIds;
     if (prev && prev.placed === placedNext && prev.unplaced === unplacedNext) {
-      return;
+      if (shallow(prev.unplacedBeatIds, unplacedBeatIds)) return;
     }
     if (!prev && placedNext === null && unplacedNext === null) {
       return;
@@ -2238,7 +2239,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
     set((state) => ({
       nodePreviews: {
         ...state.nodePreviews,
-        [id]: { placed: placedNext, unplaced: unplacedNext },
+        [id]: { placed: placedNext, unplaced: unplacedNext, unplacedBeatIds },
       },
     }));
   },
