@@ -303,7 +303,7 @@ function readSignature(providerOptions: unknown): string {
 }
 
 /** Mastra は応答をまたいで同じ ID の part を上書きする。同一応答内の重複は分けない。 */
-function aliasLiveToolCalls(
+export function aliasLiveToolCalls(
   blocks: AgentWireBlock[],
   providerIdsBySdkId: Map<string, string>,
   responseNumber: number,
@@ -907,7 +907,9 @@ export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   readonly originalTools: readonly AgentWireToolDefinition[];
   /** 同一ターンの完了済み応答で main が観測した tool use。SDK の履歴から失われた引数順だけを補う。 */
   readonly priorToolUses?: readonly AgentWireToolUse[];
-  /** 通常の turn だけで tool adapter と共有する SDK ID → 元 ID。 */
+  /** 再入時は検証済みの完了段の次から採番する。 */
+  readonly priorToolResponseCount?: number;
+  /** memory を使わない turn で tool adapter と共有する SDK ID → 元 ID。 */
   readonly providerIdsBySdkId?: Map<string, string>;
   /** Summary roles receive their route from Main, independent of the SDK call's options. */
   readonly fixedRequestOptions?: AgentGrimodexOptions;
@@ -941,7 +943,7 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     doStreamCalls: 0,
   };
   const { providerIdsBySdkId } = options;
-  let toolResponseNumber = 0;
+  let toolResponseNumber = options.priorToolResponseCount ?? 0;
   let sendIndex = 0;
   let previous: AgentPreviousSendObservation | null = null;
   const capabilities: AgentCapabilityStore = {
