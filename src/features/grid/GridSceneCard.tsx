@@ -16,7 +16,8 @@ import { cn } from "@/lib/utils";
 import { DURATIONS, EASINGS, useReducedMotion } from "@/lib/animation";
 import { markStart, markEnd, recordMark } from "@/lib/perfLog";
 import { GridCardHeader } from "./GridCardHeader";
-import { GridCardBody } from "./GridCardBody";
+import { GridCardBody, useGridBeatRead } from "./GridCardBody";
+import { blockGridBeatEditing } from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import { GridCardChips } from "./GridCardChips";
 import { GridCardLabelBar } from "./GridCardLabelBar";
 import { GridCardPovChips } from "./GridCardPovChips";
@@ -30,6 +31,7 @@ import { useGridVirtualRowEditing } from "./gridVirtualEditingStore";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { useLatestValueDraftController } from "@/application/lifecycle/latestValueDraftController";
+import { useGridBeatDraft } from "@/features/editor/beat/gridBeatMutationQueue";
 import type { QuiescenceParticipantFlushOptions } from "@/application/lifecycle/quiescenceParticipants";
 
 interface Props {
@@ -72,9 +74,7 @@ function GridSceneCardImpl({
   const beatInputRef = useRef<HTMLTextAreaElement>(null);
   const addingBeatRef = useRef(false);
   const mountedRef = useRef(true);
-  const beatPrepareInFlightRef = useRef<ReturnType<
-    typeof prepareUnplacedBeatsForGrid
-  > | null>(null);
+  const beginBeatRead = useGridBeatRead(scene.id);
   const beatController = useLatestValueDraftController(
     `grid-add-beat:${scene.id}`,
     { beatId: "", text: "" },
@@ -86,6 +86,7 @@ function GridSceneCardImpl({
     },
     (left, right) => left.beatId === right.beatId && left.text === right.text,
   );
+  const field = useGridBeatDraft(scene.id, beatController, addingBeat);
   const isEditing = bodyEditing || titleEditing;
   useGridVirtualRowEditing(scene.id, isEditing || addingBeat);
 
@@ -160,20 +161,19 @@ function GridSceneCardImpl({
   function startAddingBeat() {
     if (
       addingBeatRef.current ||
-      beatPrepareInFlightRef.current ||
       bodyEditing ||
       titleEditing ||
       beatController.dirty
     ) {
       return;
     }
-    const preparation = prepareUnplacedBeatsForGrid(scene.id);
-    beatPrepareInFlightRef.current = preparation;
-    void preparation
+    const read = beginBeatRead();
+    if (!read) return;
+    void prepareUnplacedBeatsForGrid(scene.id)
       .then(() => {
         if (
           !mountedRef.current ||
-          beatPrepareInFlightRef.current !== preparation ||
+          !read.current() ||
           !canScheduleQuiescenceMutation()
         ) {
           return;
@@ -187,18 +187,14 @@ function GridSceneCardImpl({
         // Do not open an editor whose aggregate could not be hydrated. Treating
         // an unavailable/malformed row as empty could overwrite existing Beats.
       })
-      .finally(() => {
-        if (beatPrepareInFlightRef.current === preparation) {
-          beatPrepareInFlightRef.current = null;
-        }
-      });
+      .finally(read.finish);
   }
 
   async function commitBeat(
     options?: QuiescenceParticipantFlushOptions,
   ): Promise<void> {
     if (!addingBeatRef.current) return;
-    await beatController.save(options);
+    await beatController.save(options).finally(field.settled);
     addingBeatRef.current = false;
     if (mountedRef.current) {
       setAddingBeat(false);
@@ -210,6 +206,7 @@ function GridSceneCardImpl({
     if (!addingBeatRef.current) return;
     const current = beatController.latestValue;
     beatController.reset({ ...current, text: "" });
+    field.cancel();
     addingBeatRef.current = false;
     if (mountedRef.current) {
       setAddingBeat(false);
@@ -442,11 +439,18 @@ function GridSceneCardImpl({
                   "Beat を入力… (Enter で確定 / Shift+Enter で改行)",
                 )}
                 value={beatDraft}
+                onCompositionStart={(e) => {
+                  if (blockGridBeatEditing(scene.id)) e.preventDefault();
+                  else field.composition.onCompositionStart();
+                }}
+                onCompositionEnd={field.composition.onCompositionEnd}
                 onChange={(e) => {
+                  if (blockGridBeatEditing(scene.id)) return;
                   beatController.markDirty({
                     ...beatController.latestValue,
                     text: e.target.value,
                   });
+                  field.update();
                   setBeatDraft(e.target.value);
                 }}
                 onKeyDown={handleBeatKeyDown}

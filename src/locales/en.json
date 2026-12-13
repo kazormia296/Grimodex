@@ -4403,6 +4403,8 @@
     "driftStopped": "The text changed while the AI result was shown, so it wasn't applied. The generated text stays in the scene as is.",
     "driftStoppedReplace": "The text changed while the AI result was shown, so it wasn't applied. Both the original and the generated text remain; please review and tidy them.",
     "peerLocked": "This pane is read-only while the other pane is showing an AI diff.",
+    "gridBeatPending": "A beat edit is pending in the grid. Once saving or cancellation finishes, try AI again.",
+    "gridBeatLocked": "Finish AI editing in this scene, then try editing the beat again.",
     "unplacedBeatsLocked": "Unplaced beats can’t be changed in either pane while an AI diff is shown.",
     "additionalPrompt": "Additional instructions (optional)",
     "commands": {
@@ -5287,6 +5289,7 @@
   },
   "externalWrite": {
     "conflictBody": "Another AI session or MCP changed this content. Reloading discards your unsaved edits to this content. Keeping your edits may overwrite this change when they are saved.",
+    "retiredSaveBody": "Changes that couldn't be saved earlier from a previous view have now been saved. Reloading discards your unsaved edits to this content. Keeping your edits may overwrite those changes when they are saved.",
     "keepMine": "Keep my edits",
     "reload": "Reload from database"
   },

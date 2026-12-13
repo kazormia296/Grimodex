@@ -95,9 +95,23 @@ export function getWindow(label: string): BrowserWindow | undefined {
   return win && !win.isDestroyed() ? win : undefined;
 }
 
+// 同じ窓名や WebContents でも、主文書が交替したら別の送信元。
+const documents = new WeakMap<Electron.WebContents, symbol>();
+
+export function senderDocument({
+  sender,
+  senderFrame,
+}: Electron.IpcMainInvokeEvent) {
+  if (senderFrame && !senderFrame.detached && senderFrame === sender.mainFrame)
+    return documents.get(sender);
+}
+
 function track(label: string, win: BrowserWindow): void {
   registry.set(label, win);
+  const sender = win.webContents;
+  sender.on("did-navigate", () => documents.set(sender, Symbol()));
   win.on("closed", () => {
+    documents.delete(sender);
     if (registry.get(label) === win) registry.delete(label);
   });
 }

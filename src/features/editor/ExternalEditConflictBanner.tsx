@@ -4,6 +4,7 @@ import { AlertTriangle } from "lucide-react";
 import { toast } from "sonner";
 import {
   externalDocumentStateKey,
+  RETIRED_SAVE_OP_TYPE,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
@@ -89,7 +90,9 @@ export function ExternalEditConflictBanner({
     >
       <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" aria-hidden />
       <p className="flex-1 text-amber-950 dark:text-amber-100">
-        {t("externalWrite.conflictBody")}
+        {conflict.opType === RETIRED_SAVE_OP_TYPE
+          ? t("externalWrite.retiredSaveBody")
+          : t("externalWrite.conflictBody")}
       </p>
       <div className="flex shrink-0 gap-2">
         <button

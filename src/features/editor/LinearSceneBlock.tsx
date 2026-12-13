@@ -358,8 +358,9 @@ function MountedSceneBlock({
       keyRef: inputProjectionKeyRef,
       readyRef: inputProjectionReadyRef,
       writableRef: editorWritableRef,
+      documentKeyRef: { current: documentKey },
     }),
-    [],
+    [documentKey],
   );
   const publishLoadReady = useCallback((ready: boolean) => {
     if (!ready) loadGenerationRef.current++;

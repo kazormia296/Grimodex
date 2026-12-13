@@ -1,8 +1,9 @@
-import { useEffect, useCallback, useRef } from "react";
+import { useEffect, useCallback, useLayoutEffect, useRef } from "react";
 import type { Editor } from "@tiptap/core";
 import i18next from "i18next";
 import { toast } from "sonner";
 import { isBeatStreaming } from "../beat/insertBeatStream";
+import { isGridBeatPending } from "../beat/gridBeatMutationQueue";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
 import { useInlineAiStore } from "./inlineAiStore";
 import {
@@ -69,6 +70,15 @@ export interface InlineAiProjectionAuthority {
   readyRef: { current: boolean };
   writableRef?: { current: boolean };
   documentKeyRef?: { current: DocumentKey | null };
+}
+
+function gridBlocks(projection?: InlineAiProjectionAuthority) {
+  const key = projection?.documentKeyRef?.current;
+  if (key?.kind !== "tree" || !isGridBeatPending(key.id)) return false;
+  const node = useTreeStore.getState().nodes.find((n) => n.id === key.id);
+  if (node?.nodeType === "note") return false;
+  toast.info(i18next.t("inlineAi.gridBeatPending"));
+  return true;
 }
 
 function isProjectionCurrent(
@@ -194,6 +204,15 @@ export function useInlineAiDiff(
     promptText?: string;
   } | null>(null);
 
+  // context の準備中に離脱したら、TipTap の破棄を待たずに旧要求を止める。
+  const currentEditor = useRef<Editor | null>(null);
+  useLayoutEffect(() => {
+    currentEditor.current = editor;
+    return () => {
+      currentEditor.current = null;
+    };
+  }, [editor]);
+
   useEffect(() => {
     if (!editor || !isEditorViewReady(editor)) return;
     const existing = editor.view.state.plugins.find(
@@ -247,12 +266,14 @@ export function useInlineAiDiff(
       context: InlineAiContext,
       retrySnapshot?: EditorSendSnapshot,
     ) => {
-      if (!editor) return;
+      if (!editor || editor.isDestroyed || currentEditor.current !== editor)
+        return;
       // Defense: bodyWrite がポリシーで OFF なら本文生成を弾く。UI の hide とは
       // 独立した実アクションのゲートで、slash / palette からの直接発火経路を
       // 塞ぐ。store 変異 (startGeneration) より前に判定する。
       if (blockIfPolicyOff("bodyWrite")) return;
       if (blockIfUnlicensed()) return;
+      if (gridBlocks(projection)) return;
       // Beat の生成が同じ画面へ書いている間は始めない（書き込み先の位置が動く）。
       if (isBeatStreaming(editor)) {
         toast.info(i18next.t("inlineAi.beatGeneratingBlocked"));
@@ -294,7 +315,10 @@ export function useInlineAiDiff(
       const insertPos = isReplace ? null : from;
 
       const abortController = new AbortController();
+      let gridBusy = false;
       const start = () => {
+        if (splitKey) gridBusy = gridBlocks(projection);
+        if (gridBusy) return false;
         lastCallRef.current = {
           command,
           context,
@@ -323,6 +347,7 @@ export function useInlineAiDiff(
           editor,
           splitKey,
           () =>
+            currentEditor.current === editor &&
             isProjectionCurrent(projection, projectionKey) &&
             isProjectionWritable(projection),
           () =>
@@ -336,6 +361,7 @@ export function useInlineAiDiff(
             !isWriteRestrictedByLicense(),
           start,
         );
+        if (gridBusy) return;
         if (failure) {
           notifySplitInlineAiFailure(failure);
           return;
@@ -673,6 +699,7 @@ export function useInlineAiDiff(
     (text: string, opts: ProvidedTextOptions): boolean | Promise<boolean> => {
       if (!editor) return false;
       const fromStaging = opts.stagingId != null;
+      if (!fromStaging && gridBlocks(projection)) return false;
       const splitKey = needsSplitInlineAiPreparation(editor, splitSceneKey)
         ? splitSceneKey
         : null;
@@ -711,7 +738,10 @@ export function useInlineAiDiff(
       const initialInsertPos = originalRange
         ? null
         : (opts.insertPos ?? editor.state.selection.from);
+      let gridBusy = false;
       const start = () => {
+        if (splitKey && !fromStaging) gridBusy = gridBlocks(projection);
+        if (gridBusy) return false;
         const insertPos =
           (silent || opts.captureStagedBase) && !originalRange
             ? opts.appendAtEnd
@@ -822,6 +852,7 @@ export function useInlineAiDiff(
           allowsWrite(),
         start,
       ).then((failure) => {
+        if (gridBusy) return false;
         if (failure && !fromStaging) notifySplitInlineAiFailure(failure);
         return failure === null;
       });
