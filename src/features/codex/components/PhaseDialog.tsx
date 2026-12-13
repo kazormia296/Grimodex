@@ -142,8 +142,7 @@ export function PhaseDialog({
           toast.error(t("phase.updateMissing"));
           return;
         }
-        const changed: Omit<Parameters<typeof updatePhase>[1], "comparedRow"> =
-          {};
+        const changed: Parameters<typeof updatePhase>[1] = {};
         let overwrites = false;
         // 触った項目だけを送る。今の値と同じなら送らず、触った後にほかでも
         // 変わっていれば上書きしない。版そのものは比べない（開いている間に本文の
@@ -166,14 +165,18 @@ export function PhaseDialog({
           exposureDraft,
           () => data.contextModeOverride,
         );
-        // チェックを戻しただけなら、保存済みの空白や文書形を残す。
-        if (
-          summaryDraft &&
-          (summaryEnabled !== (summaryDraft.base !== null) ||
+        if (summaryDraft) {
+          const { base } = summaryDraft;
+          const summaryChanged =
+            summaryEnabled !== (base !== null) ||
             (summaryEnabled &&
-              summaryValue !== (summaryPlainOrNull(summaryDraft.base) ?? "")))
-        ) {
-          take("summaryOverride", summaryDraft, summaryOverride);
+              summaryValue !== (summaryPlainOrNull(base) ?? ""));
+          // 元に戻した概要は送らないが、表示の土台が変わっていないかは照合する。
+          if (summaryChanged) {
+            take("summaryOverride", summaryDraft, summaryOverride);
+          } else if (row.summaryOverride !== base) {
+            overwrites = true;
+          }
         }
         // 本文の上書きを足す時、先に誰かが書いていればそれを残す。
         take("contentOverride", contentDraft, () =>
@@ -184,10 +187,11 @@ export function PhaseDialog({
           return;
         }
         // 保存できなければ（store が知らせる）、打った内容を残して窓を閉じない。
-        if (Object.keys(changed).length > 0) {
-          // 照合行は変更項目として列挙・転送しない。
-          Object.defineProperty(changed, "comparedRow", { value: row });
-          if (!(await updatePhase(phase.id, changed))) return;
+        if (
+          Object.keys(changed).length > 0 &&
+          !(await updatePhase(phase.id, changed, { comparedRow: row }))
+        ) {
+          return;
         }
       } else {
         await createPhase({

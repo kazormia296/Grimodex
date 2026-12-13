@@ -255,13 +255,47 @@ describe("PhaseDialog：概要の変更と照合した行", () => {
     });
   });
 
+  async function restoreSummaryCheck(summaryOverride: string) {
+    await openDialog({ ...phase, summaryOverride });
+    const checkbox = screen.getAllByRole("checkbox")[0]!;
+    fireEvent.click(checkbox);
+    fireEvent.click(checkbox);
+  }
+
+  it.each([null, "external"])(
+    "チェックを戻した概要が外で %s に変われば、ほかの項目も保存せず競合を知らせる",
+    async (summaryOverride) => {
+      const error = vi.spyOn(toast, "error");
+      await restoreSummaryCheck("summary");
+      changeElsewhere({ summaryOverride });
+      if (summaryOverride === null) {
+        fireEvent.click(screen.getAllByRole("checkbox")[1]!);
+      } else {
+        chooseExposure("always");
+      }
+      await submit();
+
+      expect.soft(phaseWrites).toHaveLength(0);
+      expect.soft(error).toHaveBeenCalledWith(i18next.t("phase.editConflict"));
+      expect.soft(dialogOpen()).toBe(true);
+      expect(screen.queryByDisplayValue("summary")).toBeTruthy();
+    },
+  );
+
+  it("戻した概要が外で変わっていなければ、本文の上書きだけを外せる", async () => {
+    await restoreSummaryCheck("summary");
+    fireEvent.click(screen.getAllByRole("checkbox")[1]!);
+    await submit();
+
+    expect(phaseWrites).toMatchObject([{ contentOverride: null }]);
+    expect(phaseWrites[0]).not.toHaveProperty("summaryOverride");
+    expect(dialogOpen()).toBe(false);
+  });
+
   it.each(["  summary  ", summaryDocFromPlain("summary")])(
     "概要のチェックを外して戻したら、別の変更に概要を混ぜない：%s",
     async (summaryOverride) => {
-      await openDialog({ ...phase, summaryOverride });
-      const checkbox = screen.getAllByRole("checkbox")[0]!;
-      fireEvent.click(checkbox);
-      fireEvent.click(checkbox);
+      await restoreSummaryCheck(summaryOverride);
       chooseExposure("always");
       await submit();
 
@@ -280,6 +314,19 @@ describe("PhaseDialog：概要の変更と照合した行", () => {
     expect(persistedPhase.summaryOverride).toBe("");
   });
 
+  it("照合行と明示版は同じ版でも併用できない", async () => {
+    preparePhase(phase);
+    const result = await usePhaseStore
+      .getState()
+      .updatePhase(
+        phase.id,
+        { summaryOverride: "edited" },
+        { comparedRow: phase, baseVersion: phase.version },
+      );
+    expect(result).toBeNull();
+    expect(phaseWrites).toHaveLength(0);
+  });
+
   it("updatePhase は一覧でなく照合行の版と概要で書込み・履歴を作り、中央に通知する", async () => {
     preparePhase(phase);
     changeElsewhere({ summaryOverride: "compared" }, { reload: false });
@@ -287,10 +334,13 @@ describe("PhaseDialog：概要の変更と照合した行", () => {
       useExternalWriteStore.getState(),
       "bumpReloadNonce",
     );
-    await usePhaseStore.getState().updatePhase(phase.id, {
-      summaryOverride: "edited",
-      comparedRow: persistedPhase,
-    });
+    await usePhaseStore
+      .getState()
+      .updatePhase(
+        phase.id,
+        { summaryOverride: "edited" },
+        { comparedRow: persistedPhase },
+      );
 
     expect(phaseWrites).toMatchObject([{ baseVersion: 1 }]);
     expect(reload).toHaveBeenCalledWith({

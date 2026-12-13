@@ -63,11 +63,10 @@ export interface PhaseState {
         | "contentOverride"
         | "contextModeOverride"
       >
-    > & {
-      /** 編集窓が下書きと照合した行。中央の editor の baseVersion とは別。 */
-      readonly comparedRow?: CodexEntryPhase;
-    },
+    >,
     opts?: {
+      /** 編集窓が下書きと照合した行。中央の editor の baseVersion とは別。 */
+      comparedRow?: CodexEntryPhase;
       baseVersion?: number;
       preexistingDraft?: boolean;
       /**
@@ -483,10 +482,10 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
     return phase;
   },
 
-  async updatePhase(id, { comparedRow, ...data }, opts) {
+  async updatePhase(id, data, opts) {
     const epoch = get().projectEpoch;
     // 照合した行があれば、保存の版と Undo の元の値を両方そこから取る。
-    let before = comparedRow;
+    let before = opts?.comparedRow;
     if (before && (before.id !== id || opts?.baseVersion !== undefined)) {
       toast.error(i18next.t("phase.editConflict"));
       return null;
