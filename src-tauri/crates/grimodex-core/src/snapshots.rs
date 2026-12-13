@@ -1,5 +1,8 @@
 //! Entity snapshots for undo-journal (entry fields + authorship spans).
 
+mod recovery;
+pub use recovery::restore_deleted_codex_spans;
+
 use anyhow::Context;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -8,7 +11,7 @@ use serde_json::{json, Value};
 use crate::pm_text::{pm_doc_text_len, utf16_text_len};
 use crate::writes::{LANE_CONTENT_MODEL, LANE_SUMMARY_MODEL};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthorshipSpanSnap {
     pub from_pos: i64,
@@ -17,6 +20,12 @@ pub struct AuthorshipSpanSnap {
     pub model: Option<String>,
     pub chat_msg_id: Option<String>,
     pub trace_id: Option<String>,
+}
+
+impl AuthorshipSpanSnap {
+    fn is_summary(&self) -> bool {
+        self.model.as_deref() == Some(LANE_SUMMARY_MODEL)
+    }
 }
 
 pub fn load_codex_authorship_spans(
