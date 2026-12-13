@@ -130,7 +130,8 @@ export function PhaseDialog({
         anchorNodeId,
         contextModeOverride: aiExposureValue === "" ? null : aiExposureValue,
       };
-      const summaryOverride = summaryEnabled ? summaryValue.trim() || "" : null;
+      const summaryOverride = () =>
+        summaryEnabled ? summaryValue.trim() : null;
       const seedContent = () =>
         resolveCurrentContent?.(anchorNodeId, phase?.id) ?? null;
       if (isEditing) {
@@ -141,7 +142,8 @@ export function PhaseDialog({
           toast.error(t("phase.updateMissing"));
           return;
         }
-        const changed: Parameters<typeof updatePhase>[1] = {};
+        const changed: Omit<Parameters<typeof updatePhase>[1], "comparedRow"> =
+          {};
         let overwrites = false;
         // 触った項目だけを送る。今の値と同じなら送らず、触った後にほかでも
         // 変わっていれば上書きしない。版そのものは比べない（開いている間に本文の
@@ -164,7 +166,15 @@ export function PhaseDialog({
           exposureDraft,
           () => data.contextModeOverride,
         );
-        take("summaryOverride", summaryDraft, () => summaryOverride);
+        // チェックを戻しただけなら、保存済みの空白や文書形を残す。
+        if (
+          summaryDraft &&
+          (summaryEnabled !== (summaryDraft.base !== null) ||
+            (summaryEnabled &&
+              summaryValue !== (summaryPlainOrNull(summaryDraft.base) ?? "")))
+        ) {
+          take("summaryOverride", summaryDraft, summaryOverride);
+        }
         // 本文の上書きを足す時、先に誰かが書いていればそれを残す。
         take("contentOverride", contentDraft, () =>
           contentEnabled ? (row.contentOverride ?? seedContent()) : null,
@@ -174,17 +184,16 @@ export function PhaseDialog({
           return;
         }
         // 保存できなければ（store が知らせる）、打った内容を残して窓を閉じない。
-        if (
-          Object.keys(changed).length > 0 &&
-          !(await updatePhase(phase.id, changed))
-        ) {
-          return;
+        if (Object.keys(changed).length > 0) {
+          // 照合行は変更項目として列挙・転送しない。
+          Object.defineProperty(changed, "comparedRow", { value: row });
+          if (!(await updatePhase(phase.id, changed))) return;
         }
       } else {
         await createPhase({
           entryId,
           ...data,
-          summaryOverride,
+          summaryOverride: summaryOverride(),
           contentOverride: contentEnabled ? seedContent() : null,
         });
       }
