@@ -94,6 +94,7 @@ interface Rig {
 function rig(
   send: (args: unknown) => Promise<string>,
   aiPolicy: unknown = null,
+  withIssuer = false,
 ): Rig {
   const sends: unknown[] = [];
   const rows: AiAuditEventInput[] = [];
@@ -146,6 +147,9 @@ function rig(
     },
     loadRuntime: () => loader.load(),
     loadReadBindings: () => import("../mastraTurnReadBindings.js"),
+    issueWriteCapabilities: withIssuer
+      ? async (_sender, _args, response) => response
+      : undefined,
     appVersion: "0.0.0-test",
     log: (_level, message) => logs.push(message),
   });
@@ -364,17 +368,29 @@ describe("the real Agent in the third bundle", () => {
     }
   }, 60_000);
 
-  it("an error the adapter makes keeps its kind in the failed row although the sink is in another bundle (`instanceof` would not hold)", async () => {
-    // Native answers with something that is not a response: the adapter's own error.
-    const r = rig(async () => JSON.stringify({ blocks: "not-an-array" }));
-    await expect(r.owner.start(r.context(), request())).rejects.toThrow();
-    expect(r.sends).toHaveLength(1);
-    const failed = r.rows.filter((row) => row.eventType === "execution.failed");
-    expect(failed).toHaveLength(1);
-    expect(JSON.stringify(failed[0]?.payload)).toContain(
-      '"agentErrorKind":"invalid-response"',
-    );
-  }, 60_000);
+  it.each([
+    { blocks: "not-an-array", withIssuer: false },
+    { blocks: [null], withIssuer: true },
+  ])(
+    "an error the adapter makes keeps its kind in the failed row across bundles (blocks: $blocks)",
+    async ({ blocks, withIssuer }) => {
+      const r = rig(
+        async () => JSON.stringify({ blocks, stopReason: "end_turn" }),
+        null,
+        withIssuer,
+      );
+      await expect(r.owner.start(r.context(), request())).rejects.toThrow();
+      expect(r.sends).toHaveLength(1);
+      const failed = r.rows.filter(
+        (row) => row.eventType === "execution.failed",
+      );
+      expect(failed).toHaveLength(1);
+      expect(JSON.stringify(failed[0]?.payload)).toContain(
+        '"agentErrorKind":"invalid-response"',
+      );
+    },
+    60_000,
+  );
 
   it("one step only: a response that asks for a tool does not start a second send", async () => {
     const r = rig(async () =>

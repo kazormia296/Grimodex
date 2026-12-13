@@ -1016,40 +1016,40 @@ export function createMastraTurnOwner(
       );
       const response = JSON.parse(raw) as AgentWireResponse;
       if (turn.assertCurrentMemoryRun) assertActionLive(turn);
+      if (!options.issueWriteCapabilities || !Array.isArray(response?.blocks))
+        return response;
       // An M run can change while the issuer reads policy for each tool. Keep
       // these grants inactive until the whole response is back in this turn.
       const pendingGrants: Array<() => void> = [];
       // Only the issuer sees filtered blocks; the adapter must still report the error.
       const blocks = response.blocks.filter(
-        (b) => b.type !== "tool_use" || recordFor(b),
+        (b) => b?.type !== "tool_use" || recordFor(b),
       );
-      const withCapabilities = options.issueWriteCapabilities
-        ? await options.issueWriteCapabilities(
-            turn.senderId,
-            args,
-            { ...response, blocks },
-            backend,
-            turn.identity,
-            turn.assertCurrentMemoryRun
-              ? (activate) => pendingGrants.push(activate)
-              : undefined,
-          )
-        : response;
+      const withCapabilities = (await options.issueWriteCapabilities(
+        turn.senderId,
+        args,
+        { ...response, blocks },
+        backend,
+        turn.identity,
+        turn.assertCurrentMemoryRun
+          ? (activate) => pendingGrants.push(activate)
+          : undefined,
+      )) as AgentWireResponse;
       if (turn.assertCurrentMemoryRun) assertActionLive(turn);
       for (const activate of pendingGrants) activate();
-      const result = withCapabilities as AgentWireResponse;
-      const issued = result.agentAuthorityCapabilities;
+      const issued = withCapabilities.agentAuthorityCapabilities;
       const writeToolNames = new Set<string>(MASTRA_AGENT_WRITE_TOOL_NAMES);
       for (const [toolCallId, grant] of Object.entries(issued ?? {})) {
+        if (typeof grant?.executionId !== "string") continue;
         const block = response.blocks.find(
           (candidate) =>
-            candidate.type === "tool_use" && candidate.id === toolCallId,
+            candidate?.type === "tool_use" && candidate.id === toolCallId,
         );
         if (block?.type === "tool_use" && writeToolNames.has(block.name)) {
           capabilities.set(toolCallKey(grant.executionId, toolCallId), grant);
         }
       }
-      return { ...result, blocks: response.blocks };
+      return { ...withCapabilities, blocks: response.blocks };
     };
   };
 
@@ -1664,6 +1664,9 @@ export function createMastraTurnOwner(
     });
     const recordFor = ({ name, input: params }: AgentWireToolUse) => {
       const record = { name, params, resultSummary: "", tokensUsed: 0 };
+      // The adapter already rejects non-object inputs before they reach the owner.
+      if (!params || typeof params !== "object" || Array.isArray(params))
+        return record;
       const loop = {
         ...makeLoopResult(),
         toolCallRecords: [...toolCallRecords, record],
@@ -1770,7 +1773,7 @@ export function createMastraTurnOwner(
             });
       let uiOperationAttempts = 0;
       const uiToolResults = new Map<string, MastraAgentTurnUiToolResult>();
-      const grants = new Map<string, AgentWireCapabilityGrant>();
+      const writeCapabilities = new Map<string, AgentWireCapabilityGrant>();
       const writeToolResults = new Map<
         string,
         { readonly content: unknown; readonly undoId?: string }
@@ -1824,8 +1827,8 @@ export function createMastraTurnOwner(
           ) => {
             assertActionLive(turn);
             const key = toolCallKey(turn.handle?.executionId, toolCallId);
-            const grant = grants.get(key);
-            grants.delete(key);
+            const grant = writeCapabilities.get(key);
+            writeCapabilities.delete(key);
             if (!grant || !options.issueWriteCapabilities) {
               throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_MISSING");
             }
@@ -2015,19 +2018,26 @@ export function createMastraTurnOwner(
         route: request.route as unknown as AgentRoute,
         systemCacheSegments: request.systemCacheSegments,
         systemVolatileTail: request.systemVolatileTail,
-        send: sendFor(turn, backend, credentials, grants, recordFor, () => {
-          const prepared = preparedSendProgress;
-          if (prepared === null) {
-            throw new Error("MASTRA_AGENT_SEND_PROGRESS_MISSING");
-          }
-          preparedSendProgress = null;
-          progress.send({
-            kind: "send-accepted",
-            sendIndex: prepared.sendIndex + 1,
-            usage: prepared.usage,
-            cacheDowngradeReason: prepared.cacheDowngradeReason,
-          });
-        }),
+        send: sendFor(
+          turn,
+          backend,
+          credentials,
+          writeCapabilities,
+          recordFor,
+          () => {
+            const prepared = preparedSendProgress;
+            if (prepared === null) {
+              throw new Error("MASTRA_AGENT_SEND_PROGRESS_MISSING");
+            }
+            preparedSendProgress = null;
+            progress.send({
+              kind: "send-accepted",
+              sendIndex: prepared.sendIndex + 1,
+              usage: prepared.usage,
+              cacheDowngradeReason: prepared.cacheDowngradeReason,
+            });
+          },
+        ),
         audit: guardedSink(turn),
         assertSendAllowed: async ({ sendIndex }) => {
           await assertTurnAuthority(turn, backend);
