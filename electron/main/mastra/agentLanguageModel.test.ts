@@ -129,6 +129,8 @@ afterAll(() => {
 
 interface Harness {
   audit: RecordingAudit;
+  observed: unknown[];
+  prepared: unknown[];
   sends: AgentWireArgs[];
   signals: (AbortSignal | undefined)[];
   model: ReturnType<typeof createAgentLanguageModel>["model"];
@@ -166,9 +168,19 @@ function harness(
     },
   };
   let call = 0;
+  const observed: unknown[] = [];
+  const prepared: unknown[] = [];
   const created = createAgentLanguageModel({
     originalTools: TOOLS,
     priorToolUses,
+    providerIdsBySdkId: priorToolUses ? undefined : new Map(),
+    observeResponse(response) {
+      observed.push(response);
+    },
+    prepareSend(request) {
+      prepared.push(structuredClone(request));
+      return request;
+    },
     audit,
     send: async (args, context) => {
       order.push("send");
@@ -178,7 +190,7 @@ function harness(
       return typeof next === "function" ? next() : structuredClone(next);
     },
   });
-  return { audit, sends, signals, order, ...created };
+  return { audit, observed, prepared, sends, signals, order, ...created };
 }
 
 function makeAgent(h: Harness, config: object = AGENT_NO_RETRY_CONFIG) {
@@ -985,6 +997,227 @@ describe("stopReason が tool_use 以外のとき tool を実行しない（現�
       unified: "other",
       raw: "pause_turn",
     });
+  });
+});
+
+describe("U2c live toolCallId", () => {
+  const opts: CallOptions = { prompt: [], providerOptions: providerOptions() };
+  const use = (id: string, name = "search_events", input = {}) => ({
+    type: "tool_use" as const,
+    id,
+    name,
+    input,
+  });
+
+  it.each(["generate", "stream"])(
+    "%s: 応答内の位置で採番し、同じ応答の重複・空 ID は分けない",
+    async (method) => {
+      const script: AgentWireResponse[] = [
+        { stopReason: "end_turn", blocks: [use("X")] },
+        {
+          stopReason: "tool_use",
+          blocks: [use("X"), use("Y"), use("X"), use("")],
+        },
+        { stopReason: "tool_use", blocks: [use("Z")] },
+        {
+          stopReason: "tool_use",
+          blocks: [
+            { type: "text", content: "t" },
+            use("Y"),
+            { type: "thinking", content: "r", signature: "sig" },
+            use("X"),
+            use("X", "get_scene"),
+            use(""),
+            use("u2c_custom"),
+          ],
+        },
+        { stopReason: "tool_use", blocks: [use("Z")] },
+        { stopReason: "tool_use", blocks: [use("X", "get_scene")] },
+      ];
+      const h = harness(script);
+      const batches = [
+        [],
+        ["X", "Y", "X", ""],
+        ["Z"],
+        ["u2c_l3_0", "u2c_l3_1", "u2c_l3_1", "", "u2c_l3_4"],
+        ["u2c_l4_0"],
+        ["u2c_l5_0"],
+      ];
+      for (const ids of batches) {
+        if (method === "generate") {
+          const { content } = await h.model.doGenerate(opts);
+          expect(
+            content.flatMap((p) =>
+              p.type === "tool-call" ? [p.toolCallId] : [],
+            ),
+          ).toEqual(ids);
+        } else {
+          const reader = (await h.model.doStream(opts)).stream.getReader();
+          const parts = [];
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value.type === "tool-call")
+              parts.push([value.type, value.toolCallId]);
+            else if (value.type.startsWith("tool-input-") && "id" in value)
+              parts.push([value.type, value.id]);
+          }
+          expect(parts).toEqual(
+            ids.flatMap((id) =>
+              [
+                "tool-input-start",
+                "tool-input-delta",
+                "tool-input-end",
+                "tool-call",
+              ].map((type) => [type, id]),
+            ),
+          );
+        }
+      }
+      expect(h.observed).toEqual(script);
+    },
+  );
+
+  it.each([
+    { raw: ["u2c_l3_0", "X", "X"], sdk: ["u2c_l1_0", "X", "u2c_l3_0"] },
+    { raw: ["X", "X", "u2c_l2_0"], sdk: ["X", "u2c_l2_0", "u2c_l3_0"] },
+  ])(
+    "予約名の先着・後着でも登録した ID だけを一段戻す: $raw",
+    async ({ raw, sdk }) => {
+      const h = harness([...raw.map((id) => toolStep(id)), endStep()]);
+      const prompt: CallOptions["prompt"] = [];
+      for (const id of sdk) {
+        const { content } = await h.model.doGenerate(opts);
+        expect(content).toMatchObject([{ toolCallId: id }]);
+        const call = { toolName: "search_events", toolCallId: id };
+        prompt.push(
+          {
+            role: "assistant",
+            content: [{ type: "tool-call", ...call, input: { id } }],
+          },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                ...call,
+                output: { type: "text", value: id },
+              },
+            ],
+          },
+        );
+      }
+      await h.model.doGenerate({ ...opts, prompt });
+      expect(h.sends.at(-1)!.messages).toMatchObject(
+        raw.flatMap((id, i) => [
+          { toolUses: [{ id, input: { id: sdk[i] } }] },
+          { toolUseId: id, content: sdk[i] },
+        ]),
+      );
+    },
+  );
+
+  it("S で入れ子の引数順を照合し、変更後の値・署名・失敗を保って prepare と audit より前に戻す", async () => {
+    const name = "search_events";
+    const original = { z: [{ b: 1, a: 2 }], a: 0 };
+    const reordered = { a: 0, z: [{ a: 2, b: 1 }] };
+    const changed = { a: 0, z: [{ a: 2, b: 9 }] };
+    const step = { stopReason: "tool_use", blocks: [use("X", name, original)] };
+    const h = harness([step, step, step, endStep()]);
+    const prompt: CallOptions["prompt"] = [];
+    for (const input of [reordered, reordered, changed]) {
+      const { content } = await h.model.doGenerate(opts);
+      const part = content[0]!;
+      if (part.type !== "tool-call") throw new Error("missing tool call");
+      const call = { toolName: name, toolCallId: part.toolCallId };
+      prompt.push(
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "reasoning",
+              text: "r",
+              providerOptions: { grimodex: { signature: "sig" } },
+            },
+            { type: "tool-call", ...call, input },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              ...call,
+              output: { type: "error-text", value: "failed" },
+            },
+          ],
+        },
+      );
+    }
+    await h.model.doGenerate({ ...opts, prompt });
+    const messages = h.sends.at(-1)!.messages;
+    expect(messages).toEqual(
+      [original, original, changed].flatMap((input) => [
+        {
+          role: "assistant",
+          content: "",
+          thinkingBlocks: [{ thinking: "r", signature: "sig" }],
+          toolUses: [{ id: "X", name, input }],
+        },
+        {
+          role: "tool_result",
+          toolUseId: "X",
+          content: "Error: failed",
+          isError: true,
+        },
+      ]),
+    );
+    expect(
+      messages.flatMap((m) =>
+        m.role === "assistant" ? [JSON.stringify(m.toolUses![0]!.input)] : [],
+      ),
+    ).toEqual([original, original, changed].map((v) => JSON.stringify(v)));
+    expect(h.prepared.at(-1)).toMatchObject({ messages });
+    expect(
+      h.audit.events.filter((event) => event.type === "begin").at(-1),
+    ).toMatchObject({ request: { messages } });
+    expect(
+      JSON.stringify([h.audit.events, h.observed, h.prepared, h.sends]),
+    ).not.toContain("u2c_");
+  });
+
+  it("同じ P の別 grant は各 S で一回だけ消費し、未付与の S・余った grant を使わない", async () => {
+    const grants = [1, 2].map((i) => ({
+      capability: `dummy-grant-${i}`,
+      executionId: `e${i}`,
+      chatMessageId: "m",
+      mainOwnedProvenanceId: "p",
+    }));
+    const script = [
+      ...grants.map((grant) =>
+        toolStep("X", {
+          agentAuthorityCapabilities: { X: grant, unused: grant },
+        }),
+      ),
+      toolStep("X"),
+    ];
+    const h = harness(script);
+    const results = [];
+    for (let i = 0; i < script.length; i++)
+      results.push(await h.model.doGenerate(opts));
+    expect(h.observed).toEqual(script);
+    expect(
+      JSON.stringify([results, h.audit.events, h.sends, h.prepared]),
+    ).not.toMatch(/dummy-grant|agentAuthorityCapabilities/);
+    expect(
+      JSON.stringify([h.audit.events, h.sends, h.prepared, h.observed]),
+    ).not.toContain("u2c_");
+    expect(h.capabilities.get("u2c_l3_0")).toBeUndefined();
+    for (const [index, id] of ["X", "u2c_l2_0"].entries()) {
+      expect(h.capabilities.get(id)).toEqual(grants[index]);
+      expect(h.capabilities.get(id)).toBeUndefined();
+    }
+    expect(h.capabilities.get("unused")).toBeUndefined();
   });
 });
 

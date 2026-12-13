@@ -470,11 +470,14 @@ function createRuntime(
                   })
                 : prepared.request;
             };
+      const providerIdsBySdkId =
+        memory || fixtureHistory ? undefined : new Map<string, string>();
       const tools =
         bindings.length > 0
           ? createMastraAgentTools({
               names: MASTRA_AGENT_TOOL_ALLOWLIST,
               bindings,
+              providerIdsBySdkId,
               tokenBudget: input.tokenBudget!,
               countTokens: input.countTokens!,
               signal: input.signal,
@@ -490,6 +493,7 @@ function createRuntime(
         audit: input.audit,
         originalTools: toolDefinitions,
         priorToolUses: fixtureHistory?.priorToolUses,
+        providerIdsBySdkId,
         prepareSend,
         assertSendAllowed: steps
           ? async (context) => {
