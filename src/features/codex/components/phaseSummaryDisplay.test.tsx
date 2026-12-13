@@ -265,7 +265,9 @@ it("D5a: 外部変更がなければ出典付きの概要を編集して保存�
   vi.mocked(updatePhase).mockResolvedValue({ ...phase, ...patch, version: 4 });
   await submit();
   expect(error).not.toHaveBeenCalledWith(i18next.t("phase.editConflict"));
-  expect(save).toHaveBeenCalledExactlyOnceWith(phase.id, patch);
+  expect(save).toHaveBeenCalledExactlyOnceWith(phase.id, patch, {
+    comparedRow: { ...phase, summaryOverride: markedSummary("human") },
+  });
   expect(updatePhase).toHaveBeenCalledExactlyOnceWith(phase.id, patch, {
     baseVersion: 3,
   });

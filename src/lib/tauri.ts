@@ -103,6 +103,7 @@ export type IpcInvokeErrorCode =
   | "AI_SETTINGS_CONFLICT"
   | "AI_KEY_DESTINATION_CHANGED"
   | "WORKSPACE_SWITCHING"
+  | "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE"
   | "TIMELAPSE_APPEND_AUTHORITY_CHANGED"
   | "WORKSPACE_QUARANTINED"
   | "NO_WORKSPACE_OPEN"
@@ -159,6 +160,19 @@ export class IpcInvokeError extends Error {
   override toString(): string {
     return this.message;
   }
+}
+
+export function isUnsettledSaveError(
+  error: unknown,
+  command: string,
+): error is IpcInvokeError {
+  return (
+    error instanceof IpcInvokeError &&
+    error.command === command &&
+    error.code === "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE" &&
+    error.outcome === "failed" &&
+    error.retryable === false
+  );
 }
 
 /**

@@ -130,7 +130,8 @@ export function PhaseDialog({
         anchorNodeId,
         contextModeOverride: aiExposureValue === "" ? null : aiExposureValue,
       };
-      const summaryOverride = summaryEnabled ? summaryValue.trim() || "" : null;
+      const summaryOverride = () =>
+        summaryEnabled ? summaryValue.trim() : null;
       const seedContent = () =>
         resolveCurrentContent?.(anchorNodeId, phase?.id) ?? null;
       if (isEditing) {
@@ -164,7 +165,19 @@ export function PhaseDialog({
           exposureDraft,
           () => data.contextModeOverride,
         );
-        take("summaryOverride", summaryDraft, () => summaryOverride);
+        if (summaryDraft) {
+          const { base } = summaryDraft;
+          const summaryChanged =
+            summaryEnabled !== (base !== null) ||
+            (summaryEnabled &&
+              summaryValue !== (summaryPlainOrNull(base) ?? ""));
+          // 元に戻した概要は送らないが、表示の土台が変わっていないかは照合する。
+          if (summaryChanged) {
+            take("summaryOverride", summaryDraft, summaryOverride);
+          } else if (row.summaryOverride !== base) {
+            overwrites = true;
+          }
+        }
         // 本文の上書きを足す時、先に誰かが書いていればそれを残す。
         take("contentOverride", contentDraft, () =>
           contentEnabled ? (row.contentOverride ?? seedContent()) : null,
@@ -176,7 +189,7 @@ export function PhaseDialog({
         // 保存できなければ（store が知らせる）、打った内容を残して窓を閉じない。
         if (
           Object.keys(changed).length > 0 &&
-          !(await updatePhase(phase.id, changed))
+          !(await updatePhase(phase.id, changed, { comparedRow: row }))
         ) {
           return;
         }
@@ -184,7 +197,7 @@ export function PhaseDialog({
         await createPhase({
           entryId,
           ...data,
-          summaryOverride,
+          summaryOverride: summaryOverride(),
           contentOverride: contentEnabled ? seedContent() : null,
         });
       }
