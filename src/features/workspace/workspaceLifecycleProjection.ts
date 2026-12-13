@@ -1,5 +1,9 @@
-import { listen } from "@/lib/tauri";
-import { setCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
+import { listen, type IpcInvokeError } from "@/lib/tauri";
+import {
+  getCurrentImeWorkspaceIdentity,
+  isCurrentImeWorkspaceIdentity,
+  setCurrentImeWorkspaceIdentity,
+} from "@/features/ime/workspaceScope";
 import { invalidateWorkspaceProjectLoads } from "@/application/project/workspaceProjectCommands";
 import {
   invalidateWorkspaceBindingForLifecycle,
@@ -479,6 +483,54 @@ export function isSameLifecycleBinding(
     (!!left.workspaceLifecycleBindingToken ||
       left.workspaceLifecycleRevision === right.workspaceLifecycleRevision)
   );
+}
+
+/** 静止前から当回の invoke・拒否受信・復帰まで、一度でも外れた照合は戻さない。 */
+export function captureSaveRefusalScope(
+  get: WorkspaceGetter,
+  project: () => string | null,
+) {
+  const old = get();
+  const identity = getCurrentImeWorkspaceIdentity();
+  const page = globalThis.document;
+  const id = project();
+  let valid = !!(
+    id &&
+    page &&
+    old.view === "editor" &&
+    old.workspaceHydrated &&
+    !old.workspaceSwitchInProgress &&
+    old.activeWorkspaceId &&
+    old.activeWorkspacePath &&
+    identity?.path === old.activeWorkspacePath &&
+    identity.openRevision === old.workspaceOpenRevision &&
+    old.workspaceLifecycleStatus === "ready" &&
+    old.workspaceLifecycleActivation === "ready" &&
+    old.workspaceLifecycleBindingToken
+  );
+  return (checkpoint?: "before-unbind" | IpcInvokeError) => {
+    const state = get();
+    const same =
+      page === globalThis.document &&
+      id === project() &&
+      state.workspaceSwitchInProgress &&
+      !state.workspaceHydrated &&
+      old.view === state.view &&
+      old.recoveryShell === state.recoveryShell &&
+      old.activeWorkspaceId === state.activeWorkspaceId &&
+      isSameLifecycleBinding(old, state);
+    valid &&= same;
+    if (checkpoint === "before-unbind") {
+      valid &&= !!identity && isCurrentImeWorkspaceIdentity(identity);
+    } else {
+      valid &&= !getCurrentImeWorkspaceIdentity();
+      if (checkpoint)
+        valid &&=
+          checkpoint.details?.bindingToken ===
+          old.workspaceLifecycleBindingToken;
+    }
+    return { same, valid };
+  };
 }
 
 export function applyWorkspaceLifecycleUnchangedProof(

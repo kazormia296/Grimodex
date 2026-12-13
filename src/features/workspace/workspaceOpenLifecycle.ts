@@ -1,5 +1,5 @@
 import i18next from "@/lib/i18n";
-import { invoke } from "@/lib/tauri";
+import { invoke, isUnsettledSaveError } from "@/lib/tauri";
 import { debugLog } from "@/lib/debugLog";
 import { globalSettingsRepository } from "@/lib/globalSettings/repository";
 import { toast } from "sonner";
@@ -34,7 +34,10 @@ import {
   type WorkspaceProjectLoadLease,
 } from "@/features/project/projectLoadGate";
 import { hydrateWorkspaceStores } from "@/application/workspace/workspaceHydration";
-import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  getCurrentProjectId,
+  getLoadedProjectId,
+} from "@/application/project/currentProjectAuthority";
 import { cancelWorkspaceScopedSchedules } from "@/application/workspace/workspaceScheduleQuiescence";
 import type { GlobalSettings } from "@/lib/globalSettings/GlobalSettings";
 import {
@@ -61,6 +64,7 @@ import type { WorkspaceState } from "./workspaceState";
 import {
   beginExplicitWorkspaceHydration,
   cancelExplicitWorkspaceHydration,
+  captureSaveRefusalScope,
   isExplicitWorkspaceHydrationCurrent,
   isSameLifecycleBinding,
   noteExplicitWorkspaceHydration,
@@ -112,6 +116,8 @@ export function createWorkspaceOpenHandler(
     let quiescenceLease: QuiescenceLease | null = null;
     let nativeOpenRequested = false;
     let panelCloseBlocked = false;
+    const scope = captureSaveRefusalScope(get, getLoadedProjectId);
+    let saveRefused = false;
     try {
       // 生成中の応答があれば、静止の lease の前に中断を確認する（断れば開かない）。
       const stopDecision = confirmStopActiveTurn("switch", "workspace_switch");
@@ -170,6 +176,7 @@ export function createWorkspaceOpenHandler(
       // have now settled. Keep the old identity published until this point so
       // an interrupted create/update can complete or roll back against the
       // database it actually owns; only the native swap window is unbound.
+      scope("before-unbind");
       setCurrentImeWorkspaceIdentity(null);
       // 切替開始 (r5 状態機械): recorder のキュー破棄 + 束縛無効化。切替中の
       // flush 再試行が open 完了後に新 workspace の hash chain へ旧イベントを
@@ -198,12 +205,16 @@ export function createWorkspaceOpenHandler(
         const nativeOpenOutcome = applyNativeOpenOutcome(
           await runWorkspaceOpenTraceStep(trace, "native-ipc", async () => {
             const before = get();
+            scope();
             try {
               return await invoke<NativeWorkspaceOpenResult>("open_workspace", {
                 path,
               });
             } catch (error) {
-              if (isPanelWindowsStillOpenError(error)) {
+              if (isUnsettledSaveError(error, "open_workspace")) {
+                saveRefused = true;
+                scope(error);
+              } else if (isPanelWindowsStillOpenError(error)) {
                 panelCloseBlocked = true;
                 // 静止の前に控えた束縛と、見えている lifecycle が同じ時だけ、境界の前とみなす。
                 nativeOpenRequested = ![before, get()].every((state) =>
@@ -276,6 +287,7 @@ export function createWorkspaceOpenHandler(
         // admitted/unknown Native failures must remain fail-closed until the
         // lifecycle snapshot proves an exact Unchanged result.
         // 別窓が閉じず Main が Native の前に断った時は、境界の前の失敗に当たる。
+        if (saveRefused) nativeOpenRequested = !scope().valid;
         endWorkspaceSwitch({
           restoreBinding: !swapDone && !nativeOpenRequested,
         });
@@ -409,6 +421,15 @@ export function createWorkspaceOpenHandler(
       return "opened";
     } catch (e) {
       trace.fail();
+      if (saveRefused) {
+        const { same, valid } = scope();
+        if (!same) return "failed";
+        const error = i18next.t("workspace.switchBlockedBySave");
+        if (valid) setCurrentImeWorkspaceIdentity(previousImeWorkspaceIdentity);
+        set({ error, workspaceHydrated: valid });
+        toast.error(error);
+        return "failed";
+      }
       cancelExplicitWorkspaceHydration();
       // open 失敗時も recorder への命令的な復帰はしない (r5)。束縛の扱いは
       // swap を括る endWorkspaceSwitch({restoreBinding}) が一元的に決めた。
