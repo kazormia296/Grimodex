@@ -1657,15 +1657,36 @@ export function createMastraTurnOwner(
         citations,
         finalThinkingBlocks,
       };
-      if (!repeated.includes(true) || parseMastraAgentTurnLoopResult(result))
-        return result;
+      if (parseMastraAgentTurnLoopResult(result)) return result;
+
+      // Check each record at its wire depth without rechecking the turn text.
+      const validRecords: MastraAgentTurnToolCallRecord[] = [];
+      const validRepeated: boolean[] = [];
+      for (const [i, record] of toolCallRecords.entries()) {
+        if (
+          parseMastraAgentTurnLoopResult({
+            finalText: "",
+            toolCallRecords: [record],
+            stoppedReason,
+            usage: result.usage,
+            citations: [],
+            finalThinkingBlocks: [],
+          })
+        ) {
+          validRecords.push(record);
+          validRepeated.push(repeated[i]!);
+        }
+      }
+      result.toolCallRecords = validRecords;
+      if (parseMastraAgentTurnLoopResult(result)) return result;
+      if (!validRepeated.includes(true)) return result;
 
       // Reserve every first use, including those after a reused ID.
-      const records = toolCallRecords.filter((_, i) => !repeated[i]);
+      const records = validRecords.filter((_, i) => !validRepeated[i]);
       result.toolCallRecords = records;
       let skipped = 0;
-      for (const [i, record] of toolCallRecords.entries()) {
-        if (!repeated[i]) continue;
+      for (const [i, record] of validRecords.entries()) {
+        if (!validRepeated[i]) continue;
         records.splice(i - skipped, 0, record);
         if (!parseMastraAgentTurnLoopResult(result)) {
           records.splice(i - skipped, 1);
