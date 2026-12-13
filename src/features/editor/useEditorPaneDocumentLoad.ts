@@ -5,7 +5,11 @@ import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
-import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import {
+  loadUnplacedBeats,
+  useHoldAddedBeats,
+} from "./beat/unplacedBeatsStore";
+import { isGridBeatMutationRunning } from "./beat/gridBeatMutationQueue";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import {
@@ -127,6 +131,7 @@ interface EditorPaneDocumentLoadOptions {
   loadedTimelapseDescriptorRef: RefObject<LoadedTimelapseDescriptor | null>;
   deferredPeerPersistRef: RefObject<DeferredPeerPersist | null>;
   splitLineage: SplitLineage;
+  schedule: AutoSave["schedule"];
   flush: AutoSave["flush"];
   cancel: AutoSave["cancel"];
   beginApplyingExternalUpdate: () => () => void;
@@ -173,6 +178,7 @@ export function useEditorPaneDocumentLoad({
   loadedTimelapseDescriptorRef,
   deferredPeerPersistRef,
   splitLineage,
+  schedule,
   flush,
   cancel,
   beginApplyingExternalUpdate,
@@ -222,13 +228,27 @@ export function useEditorPaneDocumentLoad({
     };
   }
 
+  const holdAddedBeats = useHoldAddedBeats(
+    editor &&
+      !workspaceSwitchInProgress &&
+      !isEntryMode &&
+      treeNodeType === "scene"
+      ? nodeId
+      : null,
+    effectiveInputScopeKey,
+  );
+
   // Load content when nodeId changes
   useEffect(() => {
     if (!editor || !nodeId) return;
 
     let cancelled = false;
     const abandoned = new AbortController();
-    const retryLoad = () => setSaveFinishedNonce((n) => n + 1);
+    let retrying = false;
+    const retryLoad = () => {
+      retrying = true;
+      setSaveFinishedNonce((n) => n + 1);
+    };
     setIsSceneContentLoading(true);
     setFailure(null);
     const loadWorkspacePath = activeWorkspacePath;
@@ -264,6 +284,8 @@ export function useEditorPaneDocumentLoad({
       sceneId: phaseResolutionSceneId,
     });
 
+    const releaseBeats = holdAddedBeats();
+    let hasAddedBeats: (() => boolean) | undefined;
     async function switchScene() {
       markStart("editor.switchScene");
       const prevId = prevSceneIdRef.current;
@@ -484,12 +506,7 @@ export function useEditorPaneDocumentLoad({
                 fileBacked: isFileBacked,
               }),
             );
-            try {
-              const beats = JSON.parse(loaded.unplacedBeatsDoc ?? "[]");
-              useUnplacedBeatsStore.getState().setBeats(nodeId, beats, "load");
-            } catch {
-              useUnplacedBeatsStore.getState().setBeats(nodeId, [], "load");
-            }
+            hasAddedBeats = loadUnplacedBeats(nodeId, loaded.unplacedBeatsDoc);
             const curPreview = useTreeStore.getState().nodePreviews[nodeId];
             if (!prepared && curPreview?.placed == null) {
               const preview = extractPlacedBeatPreview(editor!.getJSON());
@@ -754,6 +771,17 @@ export function useEditorPaneDocumentLoad({
             );
           useExternalWriteStore.getState().shiftConflict(reloadedDocumentKey);
         }
+        if (
+          !isLoadStale() &&
+          hasAddedBeats?.() &&
+          !isGridBeatMutationRunning(nodeId)
+        ) {
+          setIsDirtyRef.current(true);
+          useEditorSessionStore
+            .getState()
+            .setDocumentDirty(attemptedKey, true, editorInstanceIdRef.current);
+          schedule();
+        }
         if (!isLoadStale()) onStagedProseLoaded?.();
       } catch (err) {
         if (!isLoadStale()) {
@@ -868,6 +896,7 @@ export function useEditorPaneDocumentLoad({
         }
         throw err;
       } finally {
+        if (!retrying) releaseBeats?.();
         centerBody?.abandon();
         markEnd("editor.switchScene");
       }
@@ -886,6 +915,8 @@ export function useEditorPaneDocumentLoad({
     editor,
     activeTreeProjectId,
     activeWorkspacePath,
+    holdAddedBeats,
+    schedule,
     flush,
     cancel,
     isCodexMode,

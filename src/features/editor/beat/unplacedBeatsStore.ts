@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useRef } from "react";
 import { create } from "zustand";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import type { BeatType } from "./beatTypes";
@@ -73,6 +74,61 @@ export function unplacedBeatEditRevision(
   return editRevisions.get(content) ?? 0;
 }
 
+const loading = new Map<string, { count: number; ids: Set<string> }>();
+
+function addedBeats(sceneId: string, loaded: UnplacedBeat[]) {
+  const ids = loading.get(sceneId)?.ids;
+  if (!ids?.size) return [];
+  const seen = new Set(loaded.map((beat) => beat.id));
+  return useUnplacedBeatsStore
+    .getState()
+    .getBeats(sceneId)
+    .filter((beat) => {
+      if (!ids.has(beat.id) || seen.has(beat.id)) return false;
+      seen.add(beat.id);
+      return true;
+    });
+}
+
+/** 同じ場面の再読込みでは次の試行に引き継ぎ、画面を離れたら応答を待たずに解く。 */
+export function useHoldAddedBeats(sceneId: string | null, scopeKey: string) {
+  const current = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => current.current?.(), [sceneId, scopeKey]);
+
+  return useCallback(() => {
+    if (!sceneId) return;
+    const hold = loading.get(sceneId) ?? { count: 0, ids: new Set<string>() };
+    loading.set(sceneId, hold);
+    hold.count++;
+    current.current?.();
+    const release = () => {
+      if (current.current !== release) return;
+      current.current = undefined;
+      if (--hold.count === 0 && loading.get(sceneId) === hold) {
+        loading.delete(sceneId);
+      }
+    };
+    current.current = release;
+    return release;
+  }, [sceneId]);
+}
+
+/** 列の反映後も帰属や下書きを待つので、追加が残ったかは読込み成功時に判定する。 */
+export function loadUnplacedBeats(sceneId: string, raw: string | undefined) {
+  const store = useUnplacedBeatsStore.getState();
+  const hold = loading.get(sceneId);
+  let loaded: UnplacedBeat[];
+  try {
+    loaded = JSON.parse(raw ?? "[]");
+    store.setBeats(sceneId, loaded, "load");
+  } catch {
+    loaded = [];
+    store.setBeats(sceneId, loaded, "load");
+  }
+  return () =>
+    loading.get(sceneId) === hold && addedBeats(sceneId, loaded).length > 0;
+}
+
 // Subscribers stored outside Zustand state to avoid serialisation issues.
 const subscribers = new Map<string, Set<() => void>>();
 
@@ -96,6 +152,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     sceneBeats: {},
 
     resetForProject() {
+      loading.clear();
       subscribers.clear();
       set({ sceneBeats: {} });
     },
@@ -106,7 +163,11 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
 
     setBeats(sceneId, beats, source = "user") {
       // 保存済みの中身は、読み込む所で欄の形に直す。
-      const next = source === "load" ? toInlineBeats(beats) : beats;
+      let next = source === "load" ? toInlineBeats(beats) : beats;
+      if (source === "load") {
+        const added = addedBeats(sceneId, next);
+        if (added.length) next = [...next, ...added];
+      }
       set((state) => ({
         sceneBeats: { ...state.sceneBeats, [sceneId]: next },
       }));
@@ -117,6 +178,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
 
     addBeat(sceneId, beat) {
       if (blockUnplacedBeatEditing(sceneId)) return;
+      loading.get(sceneId)?.ids.add(beat.id);
       set((state) => ({
         sceneBeats: {
           ...state.sceneBeats,

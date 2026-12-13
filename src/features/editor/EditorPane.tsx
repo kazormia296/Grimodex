@@ -1477,6 +1477,7 @@ export function EditorPane({
     loadedTimelapseDescriptorRef,
     deferredPeerPersistRef,
     splitLineage,
+    schedule,
     flush,
     cancel,
     beginApplyingExternalUpdate,

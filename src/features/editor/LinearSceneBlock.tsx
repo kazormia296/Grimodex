@@ -72,7 +72,11 @@ import {
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
-import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import {
+  loadUnplacedBeats,
+  useHoldAddedBeats,
+  useUnplacedBeatsStore,
+} from "@/features/editor/beat/unplacedBeatsStore";
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
@@ -1147,11 +1151,17 @@ function MountedSceneBlock({
     });
   }, [editor, editorViewReady, runForeshadowRefresh]);
 
+  const holdAddedBeats = useHoldAddedBeats(
+    editor && treeNodeType === "scene" ? sceneId : null,
+    inputScopeKey,
+  );
+
   // Load content
   useEffect(() => {
     if (!editor) return;
     let cancelled = false;
     const abandoned = new AbortController();
+    const releaseBeats = holdAddedBeats();
 
     async function load() {
       cancel();
@@ -1172,6 +1182,7 @@ function MountedSceneBlock({
       // external reload; only the shared hook may re-enable after success.
       editor.setEditable(false, false);
       let finishExternalUpdate = () => {};
+      let hasAddedBeats: () => boolean;
       try {
         // 閉じた画面の保存を待つのは、反映中の目印を持つ前（pane と同じ形）。
         const previous = isFileBacked
@@ -1203,12 +1214,7 @@ function MountedSceneBlock({
         const content = full.content;
         // 保存は store の未配置ビートを渡して列を置き換えるため、保存前に必ず
         // store へロードしておく (空のままだと beat 消失)。
-        try {
-          const beats = JSON.parse(full.unplacedBeatsDoc);
-          useUnplacedBeatsStore.getState().setBeats(sceneId, beats, "load");
-        } catch {
-          useUnplacedBeatsStore.getState().setBeats(sceneId, [], "load");
-        }
+        hasAddedBeats = loadUnplacedBeats(sceneId, full.unplacedBeatsDoc);
         const parsed = blankIfEmptyDoc(
           content && content !== "{}" ? JSON.parse(content) : "",
         );
@@ -1323,10 +1329,12 @@ function MountedSceneBlock({
         setLoadedProjectId(loadProjectId);
         setLoadedInputProjectionKey(inputTargetProjectionKey);
         publishLoadReady(true);
+        if (hasAddedBeats() && !isGridBeatMutationRunning(sceneId))
+          markUnsaved();
       }
     }
 
-    load();
+    void load().finally(releaseBeats);
     return () => {
       cancelled = true;
       abandoned.abort();
@@ -1335,6 +1343,8 @@ function MountedSceneBlock({
     sceneId,
     editor,
     cancel,
+    holdAddedBeats,
+    markUnsaved,
     isFileBacked,
     externalReloadNonce,
     saveFinishedNonce,
