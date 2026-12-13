@@ -100,6 +100,7 @@ describe.each([
   "get_event_detail",
   "get_character_timeline",
   "get_chronicle_state",
+  "run_research",
 ])("%s の露出欄で記録の完全性を判定する", (name) => {
   const tools = [{ ...readTool, name }, questionTool];
   it("露出欄があれば続けられる", () => {
@@ -118,17 +119,30 @@ describe.each([
   });
 });
 
-it("run_research は露出欄があっても再開対象外のまま", () => {
-  expect(
-    judgeBatchResumeRecords(checkpoint, [
-      { ...readTool, name: "run_research" },
-      questionTool,
-    ]),
-  ).toEqual({
-    ok: false,
-    reason: "records_incomplete",
-  });
-});
+const incomplete = { ok: false, reason: "records_incomplete" };
+const codexBasis = {
+  sourceKind: "codex_entry",
+  sourceId: "entry",
+  version: "1",
+} as const;
+
+it.each([
+  ["run_research", {}, { ok: true }],
+  ["run_research", { basis: [] }, incomplete],
+  ["run_research", { basis: [codexBasis] }, incomplete],
+  ["get_codex_entry", { basis: [] }, { ok: true }],
+] as const)(
+  "%s の結果の版の根拠 %j で記録の完全性を判定する",
+  (name, fields, expected) => {
+    const results = [{ ...codexResult, exposure: [], ...fields }];
+    expect(
+      judgeBatchResumeRecords(
+        { ...checkpoint, conversation: [{ ...read, results }] },
+        [{ ...readTool, name }],
+      ),
+    ).toEqual(expected);
+  },
+);
 
 const { injection: _injection, ...withoutInjection } = checkpoint;
 

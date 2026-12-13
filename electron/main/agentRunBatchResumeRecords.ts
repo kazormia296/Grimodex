@@ -93,6 +93,9 @@ export function judgeBatchResumeRecords(
       if (result && !Array.isArray(result.exposure))
         return { ok: false, reason: "records_incomplete" };
     }
+    // DR-A3R-32 決定 4：Main が run_research の結果に basis がないことを強制する。
+    if (name === "run_research" && result && Object.hasOwn(result, "basis"))
+      return { ok: false, reason: "records_incomplete" };
     // 読み取り以外（作成など）の結果は、Codex の露出も版の根拠も持たない。
     // 不正な記録から、読んでいない内容の「送信した」印を残さない。
     // 道具の種別は表から直接引く（未知の名前は上で拒否済み）。

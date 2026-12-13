@@ -255,19 +255,18 @@ export async function searchCodex(
       : sparse;
   if (ctx.exposure && candidates.length > 0) {
     const { id, version, name, type, summary } = codexEntries;
-    const current = await db
-      .select({ id, version, name, type, summary })
-      .from(codexEntries)
-      .where(
-        and(
-          eq(codexEntries.projectId, projectId),
-          inArray(
-            id,
-            candidates.map((candidate) => candidate.id),
-          ),
-        ),
-      );
-    const byId = new Map(current.map((row) => [row.id, row]));
+    const ids = candidates.map((candidate) => candidate.id);
+    let current;
+    try {
+      current = await db
+        .select({ id, version, name, type, summary })
+        .from(codexEntries)
+        .where(and(eq(codexEntries.projectId, projectId), inArray(id, ids)));
+    } catch {
+      // 記録専用の照会は hidden の候補 ID を含む。例外を返さず、通常の可視性判定へ進む。
+      ctx.exposure.invalidate();
+    }
+    const byId = new Map(current?.map((row) => [row.id, row]));
     // 版は先勝ち。可視性の読みより先に、候補の内容と照合できた版だけを渡す。
     for (const candidate of candidates) {
       const row = byId.get(candidate.id);

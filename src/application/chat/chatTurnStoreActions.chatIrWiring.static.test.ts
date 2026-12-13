@@ -17,9 +17,7 @@ function count(pattern: RegExp): number {
 describe("chat IR の配線（chatTurnStoreActions）", () => {
   it("束縛した executeTool／executeReadOnlyTool だけを guarded と sub-agent へ渡す", () => {
     expect(count(/executeTool: toolContext\.executeTool,/gu)).toBe(1);
-    expect(
-      count(/executeReadOnlyTool: toolContext\.executeReadOnlyTool,/gu),
-    ).toBe(1);
+    expect(count(/research: toolContext\.research,/gu)).toBe(1);
     // 生の executeTool／executeReadOnlyTool は createChatTurnToolContext にだけ渡す。
     const start = source.indexOf("createChatTurnToolContext({");
     const end = source.indexOf("});", start);
@@ -27,6 +25,7 @@ describe("chat IR の配線（chatTurnStoreActions）", () => {
     const block = source.slice(start, end);
     expect(block).toMatch(/^\s+executeTool,$/mu);
     expect(block).toMatch(/^\s+executeReadOnlyTool,$/mu);
+    expect(block).toContain("sceneOrigin: { activeSceneId, effectiveSceneId }");
     // context の後、turn の runAgentLoop まで（sub-agent と guarded の組み立て）に生の名前が無い。
     const outside = source.slice(
       end,
