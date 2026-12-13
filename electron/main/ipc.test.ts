@@ -10,6 +10,7 @@ import StarterKit from "@tiptap/starter-kit";
 
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import { IPC } from "../shared/ipcContract.js";
+import { readSceneEditWrites } from "./sceneEditWrites.js";
 import { AGENT_APPROVAL_GET_COMMAND } from "../shared/agentApprovalChannel.js";
 import type { AgentApprovalIpcWiring } from "./agentApprovalIpc.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
@@ -63,6 +64,7 @@ const mocks = vi.hoisted(() => ({
   registerShellBridgeHandlers: vi.fn(),
   focusPanelWindow: vi.fn(),
   getWindow: vi.fn(),
+  senderDocument: vi.fn<() => symbol | undefined>(),
   hasPanelWindow: vi.fn(),
   openPanelWindow: vi.fn(),
 }));
@@ -93,6 +95,7 @@ vi.mock("./shellCommands.js", () => ({
 vi.mock("./windows.js", () => ({
   focusPanelWindow: mocks.focusPanelWindow,
   getWindow: mocks.getWindow,
+  senderDocument: mocks.senderDocument,
   hasPanelWindow: mocks.hasPanelWindow,
   openPanelWindow: mocks.openPanelWindow,
 }));
@@ -6076,6 +6079,171 @@ describe("registerIpcRouter fail-soft logging", () => {
     expect(envelope.ok).toBe(true);
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(release).not.toHaveBeenCalled();
+  });
+});
+
+describe("registerIpcRouter 場面の実保存", () => {
+  const scene = { projectId: "p1", sceneId: "s1" };
+  const identity = {
+    projectId: scene.projectId,
+    origin: "human",
+    requestId: "request",
+    sessionId: "session",
+    eventUid: "event",
+    updatedAt: "2026-07-28T00:00:00.000Z",
+    baseVersion: 1,
+  };
+  const body = {
+    ...identity,
+    sceneId: scene.sceneId,
+    includeSidecars: true,
+    contentJson: '{"type":"doc"}',
+    charCount: 0,
+    docContentSize: 0,
+    unplacedBeatsDoc: "[]",
+    placedBeatPreview: null,
+    unplacedBeatPreview: null,
+    authorshipSpans: [],
+    foreshadowSetups: [],
+    foreshadowPayoffs: [],
+    foreshadowBaseVersions: {},
+    annotationAnchors: [],
+    beatMentions: [],
+    beatPovOverrides: [],
+  };
+  const stage = { stagingId: "stage", body };
+  const patch = {
+    ...identity,
+    nodeId: scene.sceneId,
+    bumpVersion: true,
+    patch: { unplacedBeatsDoc: "[]", unplacedBeatPreview: null },
+  };
+  const routes = [
+    ["tree_node_patch", "treeNodePatch", patch],
+    ["save_scene_body_bundle", "saveSceneBodyBundle", body],
+    ["agent_apply_prose_stage", "agentApplyProseStage", stage],
+    ["agent_revert_prose_stage", "agentRevertProseStage", stage],
+  ] as const;
+  const event = { sender: { id: 117 } };
+  const read = () => readSceneEditWrites("old");
+
+  async function setup(method: string) {
+    const gate = await createProfileEgressGate(null);
+    const binding = vi
+      .spyOn(gate, "readTrustedWorkspaceBinding")
+      .mockReturnValue({
+        workspaceId: "workspace",
+        bindingToken: "old",
+      });
+    mocks.senderDocument.mockReturnValue(Symbol());
+    const checking = vi.fn(read);
+    const check = vi.spyOn(gate, "assertInvoke").mockImplementation(checking);
+    const publish = vi
+      .spyOn(gate, "assertPlaintextPublication")
+      .mockImplementation(read);
+    let release!: (wire: string) => void;
+    const blocked = new Promise<string>((resolve) => (release = resolve));
+    const native = vi.fn(() => blocked);
+    const backend = { [method]: native } as unknown as NapiBackendLike;
+    registerIpcRouter(backend, {}, undefined, undefined, undefined, gate);
+    return { native, backend, release, checking, check, binding, publish };
+  }
+
+  it.each(routes)(
+    "%s: 検査中から Native の完了まで 1 件、返答前に 0 件",
+    async (cmd, method, payload) => {
+      const { native, backend, release, checking, publish } =
+        await setup(method);
+      const result = invokeHandler()(event, cmd, { payload });
+      expect(checking.mock.results[0].value).toMatchObject({
+        total: 1,
+        issued: 0,
+        unclassified: 1,
+      });
+      expect(native).toHaveBeenCalledOnce();
+      expect(native.mock.contexts[0]).toBe(backend);
+      expect(read()).toEqual({
+        total: 1,
+        issued: 1,
+        unclassified: 0,
+        unknown: 0,
+      });
+      expect(readSceneEditWrites("old", scene).total).toBe(1);
+      mocks.senderDocument.mockReturnValue(undefined);
+      await Promise.resolve();
+      expect(read().total).toBe(1);
+      release('{"saved":true}');
+      await expect(result).resolves.toEqual({
+        ok: true,
+        value: { saved: true },
+      });
+      expect(publish.mock.results[0].value).toMatchObject({ total: 0 });
+      expect(read().total).toBe(0);
+    },
+  );
+
+  it.each(routes)(
+    "%s: 引数の検査で拒否されると未発行を解放する",
+    async (cmd, method, payload) => {
+      const { native, checking } = await setup(method);
+      const invalid =
+        "body" in payload
+          ? { ...payload, body: { ...body, projectId: "" } }
+          : { ...payload, projectId: "" };
+      const result = await invokeHandler()(event, cmd, { payload: invalid });
+      expect(result).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("projectId"),
+      });
+      expect(checking.mock.results[0].value).toMatchObject({
+        total: 1,
+        issued: 0,
+      });
+      expect(native).not.toHaveBeenCalled();
+      expect(read().total).toBe(0);
+    },
+  );
+
+  it.each(["窓消滅", "再読込", "束縛交替"])(
+    "検査時の%sは再照合するが元の保存を捨てない",
+    async (change) => {
+      const { native, check, binding, release } = await setup(
+        "saveSceneBodyBundle",
+      );
+      check.mockImplementation(() => {
+        if (change === "束縛交替") {
+          binding.mockReturnValue({
+            workspaceId: "workspace",
+            bindingToken: "new",
+          });
+        } else {
+          mocks.senderDocument.mockReturnValue(
+            change === "窓消滅" ? undefined : Symbol(),
+          );
+        }
+      });
+      const result = invokeHandler()(event, "save_scene_body_bundle", {
+        payload: body,
+      });
+      expect(native).toHaveBeenCalledOnce();
+      expect(read()).toMatchObject({ total: 1, issued: 1, unknown: 1 });
+      expect(readSceneEditWrites("new").total).toBe(0);
+      release("{}");
+      await expect(result).resolves.toMatchObject({ ok: true });
+      expect(read().total).toBe(0);
+    },
+  );
+
+  it("置き場の配列を含まない patch は数えない", async () => {
+    const { native, release, checking } = await setup("treeNodePatch");
+    const result = invokeHandler()(event, "tree_node_patch", {
+      payload: { ...patch, patch: { title: "title" } },
+    });
+    expect(native).toHaveBeenCalledOnce();
+    expect(checking.mock.results[0].value).toMatchObject({ total: 0 });
+    expect(read().total).toBe(0);
+    release("{}");
+    await expect(result).resolves.toMatchObject({ ok: true });
   });
 });
 
