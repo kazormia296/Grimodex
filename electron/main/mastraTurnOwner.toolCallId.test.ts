@@ -345,6 +345,48 @@ it.each(["grant", "input"])(
   },
 );
 
+it("rejects an unused grant from another execution for the same second write without retrying", async () => {
+  const other = fixture([writes[1]!]);
+  // 実際に発行された grant を、Main が消費する直前で取り置く。
+  other.bind.mockResolvedValueOnce(null);
+  await other.run();
+  expect(other.bind).toHaveBeenCalledOnce();
+  expect(other.writer).not.toHaveBeenCalled();
+  const [, grant] = other.bind.mock.calls[0]!;
+
+  const h = fixture(writes);
+  h.bind
+    .mockImplementationOnce(consumeAndBindAgentAuthorityCapability)
+    .mockImplementationOnce((cmd, payload, ...rest) =>
+      consumeAndBindAgentAuthorityCapability(
+        cmd,
+        {
+          ...payload,
+          agentAuthorityCapability: grant.agentAuthorityCapability,
+          mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+        },
+        ...rest,
+      ),
+    );
+  const loop = await h.run();
+  expect(h.bind).toHaveBeenCalledTimes(2);
+  expect(h.writer).toHaveBeenCalledOnce();
+  expect(loop.toolCallRecords).toMatchObject([
+    { undoId: "undo-1" },
+    { resultSummary: "MASTRA_AGENT_WRITE_CAPABILITY_INVALID" },
+  ]);
+  expect(h.sends).toHaveLength(3);
+
+  // 不一致でも消費されるので、同じ経路で発行され取り置かれた本来の 2 件目を対照にする。
+  const control = h.bind.mock.calls[1]!;
+  expect(grant.executionId).not.toBe(control[1].executionId);
+  expect(grant.requestId).not.toBe(control[1].requestId);
+  expect(
+    await consumeAndBindAgentAuthorityCapability(...control),
+  ).not.toBeNull();
+  expect(await consumeAndBindAgentAuthorityCapability(...control)).toBeNull();
+});
+
 it("Stop during the second binding keeps only the first completed write", async () => {
   const h = fixture(writes);
   h.bind
