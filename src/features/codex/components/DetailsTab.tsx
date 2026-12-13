@@ -18,6 +18,7 @@ import { blockIfUnlicensed } from "@/features/license/gate";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { writtenVersionOf } from "@/features/codex/writtenVersion";
+import type { CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import { useCodexStore } from "../codexStore";
 import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
@@ -257,7 +258,8 @@ export function DetailsTab({
   const isActivePhaseContentMode = !isPreviewMode && activePhase !== null;
   const [phaseContentReloadToken, setPhaseContentReloadToken] = useState(0);
   const phaseVersionsRef = useRef(new Map<string, number>());
-  const phaseWriteTailsRef = useRef(new Map<string, Promise<void>>());
+  const summaryBasesRef = useRef(new Map<string, string | null>());
+  const phaseWriteTailsRef = useRef(new Map<string, Promise<number | void>>());
   const phaseQueuedWritesRef = useRef(new Map<string, number>());
   const phaseEditorInstanceIdRef = useRef(createEditorInstanceId("phase-mini"));
   const pendingPhaseSummariesRef = useRef(new Map<string, PhaseDraft>());
@@ -365,8 +367,10 @@ export function DetailsTab({
   );
 
   // 版を取り直すと版の検査で止まらなくなるので、残る下書きは書く前に値で比べる。
-  const adoptPhaseVersion = useCallback((phaseId: string, version: number) => {
-    phaseVersionsRef.current.set(phaseId, version);
+  const adoptPhaseVersion = useCallback((phase: CodexEntryPhase) => {
+    const phaseId = phase.id;
+    phaseVersionsRef.current.set(phaseId, phase.version ?? 0);
+    summaryBasesRef.current.set(phaseId, phase.summaryOverride);
     for (const drafts of [pendingPhaseSummariesRef, pendingPhaseContentsRef]) {
       const draft = drafts.current.get(phaseId);
       if (draft) draft.verify = true;
@@ -377,7 +381,7 @@ export function DetailsTab({
     if (!activePhase || !activePhaseId) return;
     // Capture the version when this Phase editor session becomes active.
     // Same-id store refreshes must not advance the base under a stale buffer.
-    adoptPhaseVersion(activePhaseId, activePhase.version ?? 0);
+    adoptPhaseVersion(activePhase);
     // intentional: reset only when the active Phase identity changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePhaseId]);
@@ -405,6 +409,10 @@ export function DetailsTab({
         ) {
           phaseVersionsRef.current.set(activePhaseId, binding.loadedVersion);
         }
+        const pending = pendingPhaseSummariesRef.current.get(activePhaseId);
+        if (pending && pending.initialVersion === comparedVersion) {
+          pending.initialVersion = binding.loadedVersion;
+        }
         clearPhaseDirtyIfSettled(activePhaseId);
       }
     };
@@ -429,13 +437,12 @@ export function DetailsTab({
   const persistPhasePatch = useCallback(
     (
       phaseId: string,
-      initialVersion: number,
+      snapshot: PhaseDraft,
       data: Parameters<typeof updatePhase>[1],
       context?: QuiescenceProviderFlushOptions,
     ) => {
-      if (!phaseVersionsRef.current.has(phaseId)) {
-        phaseVersionsRef.current.set(phaseId, initialVersion);
-      }
+      const loadedVersion =
+        phaseVersionsRef.current.get(phaseId) ?? snapshot.initialVersion;
       phaseQueuedWritesRef.current.set(
         phaseId,
         (phaseQueuedWritesRef.current.get(phaseId) ?? 0) + 1,
@@ -444,10 +451,20 @@ export function DetailsTab({
         phaseWriteTailsRef.current.get(phaseId) ?? Promise.resolve();
       const run = prior
         .catch(() => {})
-        .then(async () => {
+        .then(async (precedingVersion) => {
           let failureCause: unknown;
+          const { summaryOverride } = data;
+          const field = summaryOverride === undefined ? "content" : "summary";
+          // 本文が並んだ後に乗れるのは、先行する自分の保存が作った版だけ。
           const baseVersion =
-            phaseVersionsRef.current.get(phaseId) ?? initialVersion;
+            field === "summary"
+              ? snapshot.initialVersion
+              : (precedingVersion ?? loadedVersion);
+          await assertPhaseStillBased(field, phaseId, snapshot, {
+            documentKey: documentKeyForPhase(phaseId),
+            entryId: entry.id,
+            isRetired: () => phaseRetiredRef.current,
+          });
           const updated = await updatePhase(phaseId, data, {
             baseVersion,
             ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
@@ -482,6 +499,19 @@ export function DetailsTab({
           // 読み直した版は間の外の書込みを含みうる。この書込みが作った版を持つ。
           const written = writtenVersionOf(updated);
           phaseVersionsRef.current.set(phaseId, written);
+          const pending = pendingPhaseSummariesRef.current.get(phaseId);
+          if (summaryOverride !== undefined) {
+            summaryBasesRef.current.set(phaseId, summaryOverride);
+            if (pending === snapshot && pending.value === summaryOverride) {
+              pendingPhaseSummariesRef.current.delete(phaseId);
+            } else if (pending === snapshot) {
+              pending.base = summaryOverride;
+              delete pending.keptBase;
+              pending.initialVersion = written;
+            }
+          } else if (pending && pending.initialVersion === baseVersion) {
+            pending.initialVersion = written;
+          }
           const documentKey: DocumentKey = {
             kind: "codex",
             id: updated.entryId,
@@ -510,14 +540,12 @@ export function DetailsTab({
             phaseQueuedWritesRef.current.set(phaseId, remaining);
           } else {
             phaseQueuedWritesRef.current.delete(phaseId);
+            phaseWriteTailsRef.current.delete(phaseId);
           }
         });
       phaseWriteTailsRef.current.set(
         phaseId,
-        run.then(
-          () => {},
-          () => {},
-        ),
+        run.then(writtenVersionOf, () => {}),
       );
       return run;
     },
@@ -548,7 +576,7 @@ export function DetailsTab({
   useEffect(() => {
     if (!bodyReloadToken || !activePhase || !activePhaseId) return;
     if (pendingPhaseSummariesRef.current.has(activePhaseId)) return;
-    adoptPhaseVersion(activePhaseId, activePhase.version ?? 0);
+    adoptPhaseVersion(activePhase);
     setPhaseSummaryLocal(phaseSummary);
     // intentional: only when the body was re-read
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -568,29 +596,18 @@ export function DetailsTab({
       async (context?: QuiescenceProviderFlushOptions) => {
         const pending = [...pendingPhaseSummariesRef.current.entries()];
         for (const [phaseId, snapshot] of pending) {
-          await assertPhaseStillBased("summary", phaseId, snapshot, {
-            documentKey: documentKeyForPhase(phaseId),
-            entryId: entry.id,
-            isRetired: () => phaseRetiredRef.current,
-          });
           await persistPhasePatch(
             phaseId,
-            snapshot.initialVersion,
+            snapshot,
             {
               summaryOverride: snapshot.value,
             },
             context,
           );
-          settlePhaseDraft(pendingPhaseSummariesRef.current, phaseId, snapshot);
           clearPhaseDirtyIfSettled(phaseId);
         }
       },
-      [
-        clearPhaseDirtyIfSettled,
-        documentKeyForPhase,
-        entry.id,
-        persistPhasePatch,
-      ],
+      [clearPhaseDirtyIfSettled, persistPhasePatch],
     ),
     1000,
     phaseRetireOptions,
@@ -610,14 +627,9 @@ export function DetailsTab({
       async (context?: QuiescenceProviderFlushOptions) => {
         const pending = [...pendingPhaseContentsRef.current.entries()];
         for (const [phaseId, snapshot] of pending) {
-          await assertPhaseStillBased("content", phaseId, snapshot, {
-            documentKey: documentKeyForPhase(phaseId),
-            entryId: entry.id,
-            isRetired: () => phaseRetiredRef.current,
-          });
           await persistPhasePatch(
             phaseId,
-            snapshot.initialVersion,
+            snapshot,
             {
               contentOverride: snapshot.value,
             },
@@ -628,13 +640,7 @@ export function DetailsTab({
           onBodySaved?.();
         }
       },
-      [
-        clearPhaseDirtyIfSettled,
-        documentKeyForPhase,
-        entry.id,
-        onBodySaved,
-        persistPhasePatch,
-      ],
+      [clearPhaseDirtyIfSettled, onBodySaved, persistPhasePatch],
     ),
     2000,
     { ...phaseRetireOptions, detachedOwner: () => `codex:${entry.id}` },
@@ -811,6 +817,7 @@ export function DetailsTab({
 
         if (latest) {
           phaseVersionsRef.current.set(phaseSessionId, latest.version ?? 0);
+          summaryBasesRef.current.set(latest.id, latest.summaryOverride);
         }
         pendingPhaseSummariesRef.current.delete(phaseSessionId);
         pendingPhaseContentsRef.current.delete(phaseSessionId);
@@ -858,13 +865,21 @@ export function DetailsTab({
     const { latest, summaryValue } = await refreshPhaseBinding(phaseSessionId);
     if (latest) {
       phaseVersionsRef.current.set(phaseSessionId, latest.version ?? 0);
+      summaryBasesRef.current.set(latest.id, latest.summaryOverride);
     }
     // 打って土台から変えた欄は、手元の版を残すと選んだので比べずに書く。
     for (const drafts of [pendingPhaseSummariesRef, pendingPhaseContentsRef]) {
       const draft = drafts.current.get(phaseSessionId);
       if (!draft) continue;
       if (draft.value === draft.base) drafts.current.delete(phaseSessionId);
-      else draft.verify = false;
+      else if (drafts === pendingPhaseSummariesRef && latest) {
+        drafts.current.set(phaseSessionId, {
+          value: draft.value,
+          base: draft.base,
+          keptBase: latest.summaryOverride ?? null,
+          initialVersion: latest.version ?? 0,
+        });
+      } else draft.verify = false;
     }
     // ほかの欄は読み直した値を表示する。古い表示に打ち足すと、外の値が消える。
     if (shownPhaseIdRef.current === phaseSessionId) {
@@ -883,11 +898,10 @@ export function DetailsTab({
       // base の帯と同じ順：要約を書き切ってから、中央に版を取り直させる。
       const summaryDraft = pendingPhaseSummariesRef.current.get(phaseSessionId);
       if (summaryDraft) {
-        await persistPhasePatch(phaseSessionId, summaryDraft.initialVersion, {
+        await persistPhasePatch(phaseSessionId, summaryDraft, {
           summaryOverride: summaryDraft.value,
         });
         const pending = pendingPhaseSummariesRef.current;
-        settlePhaseDraft(pending, phaseSessionId, summaryDraft);
         if (pending.size === 0) cancelPhaseSummarySave();
         clearPhaseDirtyIfSettled(phaseSessionId);
       }
@@ -987,21 +1001,15 @@ export function DetailsTab({
       markPhaseDirty(activePhase.id);
       markPhaseEdited("summary", activePhase.id);
       const prior = pendingPhaseSummariesRef.current.get(activePhase.id);
-      pendingPhaseSummariesRef.current.set(activePhase.id, {
-        value,
-        base: prior
-          ? prior.base
-          : phaseDraftBase(
-              "summary",
-              activePhase,
-              phaseVersionsRef.current.get(activePhase.id),
-            ),
-        verify: prior?.verify,
-        initialVersion:
-          phaseVersionsRef.current.get(activePhase.id) ??
-          activePhase.version ??
-          0,
-      });
+      // 打ち足しは同じ土台を共有し、待ち行列で先に書けた本文の版も受け取る。
+      if (prior) prior.value = value;
+      else {
+        pendingPhaseSummariesRef.current.set(activePhase.id, {
+          value,
+          base: summaryBasesRef.current.get(activePhase.id),
+          initialVersion: phaseVersionsRef.current.get(activePhase.id) ?? 0,
+        });
+      }
       schedulePhaseSummarySave();
     } else {
       onSummaryChange(value);

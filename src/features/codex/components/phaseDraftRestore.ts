@@ -26,6 +26,8 @@ export interface PhaseDraft {
   initialVersion: number;
   /** 下書きの土台の override（無ければ null、分からなければ undefined）。 */
   base: string | null | undefined;
+  /** 「保持」で選び直した照合値。未変更の判定に使う base は成功まで替えない。 */
+  keptBase?: string | null;
   /**
    * 版の検査で止まらない下書き（戻した下書き、版を取り直した後の下書き）。書く前に
    * 保存先を読んで値で比べる。
@@ -68,10 +70,19 @@ export async function assertPhaseStillBased(
     isRetired: () => boolean;
   },
 ): Promise<void> {
-  if (!draft.verify) return;
-  const latest = await getPhase(phaseId);
-  const stored = latest?.[COLUMN[field]] ?? null;
-  if (latest && (stored === draft.base || stored === draft.value)) return;
+  if (field === "summary") {
+    const { keptBase: base = draft.base, initialVersion: version } = draft;
+    if (base !== undefined) {
+      if (!draft.verify) return;
+      const row = await getPhase(phaseId).catch(() => undefined);
+      if (row?.version === version && row.summaryOverride === base) return;
+    }
+  } else {
+    if (!draft.verify) return;
+    const latest = await getPhase(phaseId);
+    const stored = latest?.contentOverride ?? null;
+    if (latest && (stored === draft.base || stored === draft.value)) return;
+  }
   const message = `phase changed since the draft: ${phaseId}`;
   if (view.isRetired()) {
     // 帯は出せないので、版の衝突と同じ文で知らせる（内部の文は画面に出さない）。
@@ -148,6 +159,7 @@ export function usePhaseDraftRestore(options: {
               },
               read: () => {
                 const draft = drafts.get(phaseId)!;
+                if (field === "summary") return draft;
                 return { value: draft.value, base: draft.base };
               },
             },
@@ -169,13 +181,15 @@ export function usePhaseDraftRestore(options: {
           isEdited: () =>
             edited.current.has(`${field}:${activePhaseId}`) ||
             latest.current.fields[field].drafts.has(activePhaseId),
-          restore: ({ value, base }) => {
+          restore: ({ value, base, ...held }) => {
             const { fields, initialVersion, markDirty } = latest.current;
             const { drafts, autoSave, show } = fields[field];
             drafts.set(activePhaseId, {
               value: value!,
               initialVersion: initialVersion(activePhaseId),
               base,
+              // 概要だけは預けた版と「保持」の照合値も引き継ぐ。
+              ...held,
               verify: true,
             });
             show(value!);
