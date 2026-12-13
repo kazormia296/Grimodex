@@ -873,10 +873,7 @@ it.each(["type form", "ruby registration"] as const)(
       const store = useCodexStore.getState();
       const saved =
         operation === "type form"
-          ? await store.saveTypeAndSummary(entry.id, {
-              type: "location",
-              summary: "",
-            })
+          ? await store.saveTypeAndSummary(entry.id, { type: "location" })
           : await store.registerRubyReading(
               entry.id,
               "original alias",
