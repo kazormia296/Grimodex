@@ -2875,6 +2875,68 @@ describe("loop results (R2-b2)", () => {
     expect(h.sends).toHaveLength(1);
   });
 
+  it("keeps only completed uses of a reused toolCallId on Stop", async () => {
+    const call = { toolCallId: "reused-read", toolName: "get_scene" };
+    const h = harness({
+      responses: [1, 2, 3].map((id) => ({
+        blocks: [
+          {
+            type: "tool_use",
+            id: call.toolCallId,
+            name: call.toolName,
+            input: { id: `scene-${id}` },
+          },
+        ],
+        stopReason: "tool_use",
+      })),
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        for (const index of [0, 1, 2]) {
+          await sendPreparedRequest(input, request, index);
+          input.onToolStart?.(call);
+          if (index === 2) {
+            h.owner.cancel(context, { turnId: TURN_A });
+            break;
+          }
+          input.onToolResult?.({
+            ...call,
+            tokens: 1,
+            summary: `read-${index}`,
+          });
+        }
+        await sendPreparedRequest(input, request, 3);
+      },
+    });
+    const { context } = h.newContext();
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: ["get_scene"] }),
+      ),
+    );
+    expect(result.loopResult).toMatchObject({
+      stoppedReason: "aborted",
+      usage: { totalTokens: 2 },
+      toolCallRecords: [
+        { params: { id: "scene-1" }, resultSummary: "read-0" },
+        { params: { id: "scene-2" }, resultSummary: "read-1" },
+      ],
+    });
+    const events = progressDeliveries
+      .map(
+        ([, , payload]) =>
+          (payload as { event: Record<string, unknown> }).event,
+      )
+      .filter((event) => event.kind === "tool");
+    expect(events.map(({ phase, toolCallId }) => [phase, toolCallId])).toEqual([
+      ["started", call.toolCallId],
+      ["finished", call.toolCallId],
+      ["started", call.toolCallId],
+      ["finished", call.toolCallId],
+      ["started", call.toolCallId],
+    ]);
+  });
+
   it("rejects invalid tool-result tokens synchronously without changing loop state", async () => {
     const invalidTokens = [Number.NaN, -1, 0.5, Number.POSITIVE_INFINITY];
     const h = harness({
@@ -2915,27 +2977,20 @@ describe("loop results (R2-b2)", () => {
     });
   });
 
-  it("records a duplicate callback for one toolCallId only once", async () => {
+  it("records duplicate blocks and callbacks for one toolCallId only once per response", async () => {
+    const block = {
+      type: "tool_use" as const,
+      id: "duplicate-call",
+      name: "get_scene",
+      input: { id: "scene-1" },
+    };
     const h = harness({
-      responses: [
-        {
-          blocks: [
-            {
-              type: "tool_use",
-              id: "duplicate-call",
-              name: "get_scene",
-              input: { id: "scene-1" },
-            },
-          ],
-          stopReason: "tool_use",
-        },
-      ],
+      responses: [{ blocks: [block, block], stopReason: "tool_use" }],
       runTurn: async (input) => {
         await sendPreparedRequest(input, auditRequestFor(input), 0);
-        input.onToolStart?.({
-          toolCallId: "duplicate-call",
-          toolName: "get_scene",
-        });
+        const start = { toolCallId: block.id, toolName: block.name };
+        input.onToolStart?.(start);
+        input.onToolStart?.(start);
         input.onToolResult?.({
           toolCallId: "duplicate-call",
           toolName: "get_scene",
@@ -6369,6 +6424,76 @@ describe("MP-5 main-owned question holds", () => {
       }
     },
   );
+
+  it("keeps both write results and undo IDs when two responses reuse a toolCallId", async () => {
+    const name = "create_foreshadow";
+    const id = "reused-write";
+    const writes = [1, 2].map((n) => ({
+      params: { title: `dummy-${n}` },
+      content: { entityId: `item-${n}`, undoJournalId: `undo-${n}` },
+    }));
+    const writer = vi
+      .fn<(payload: unknown) => Promise<string>>()
+      .mockResolvedValueOnce(JSON.stringify(writes[0]!.content))
+      .mockResolvedValueOnce(JSON.stringify(writes[1]!.content));
+    const h = harness({
+      responses: writes.map(({ params }) => ({
+        blocks: [{ type: "tool_use", id, name, input: params }],
+        stopReason: "tool_use",
+      })),
+      nativeWriterMethods: { agentForeshadowCreate: writer },
+      issueWriteCapabilities: (senderId, args, response, backend, identity) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          { ...args },
+          response,
+          backend,
+          identity as Parameters<
+            typeof issueAgentAuthorityCapabilitiesForSender
+          >[4],
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      sendWriteCompleted: () => true,
+      runTurn: driveCoreReadOwnerLoop,
+    });
+    const { context } = h.newContext();
+    const result = completed(
+      await h.owner.start(context, startRequest(TURN_A, { tools: [name] })),
+    );
+
+    const executions = h.sends
+      .slice(0, 2)
+      .map(({ args }) => args.auditContext.executionId);
+    expect(new Set(executions).size).toBe(2);
+    expect(writer).toHaveBeenCalledTimes(2);
+    writes.forEach(({ params }, index) => {
+      expect(writer.mock.calls[index]?.[0]).toMatchObject({
+        ...params,
+        executionId: executions[index],
+        toolCallId: id,
+      });
+    });
+    expect(
+      h.sends[2]?.args.messages.filter(({ role }) => role === "tool_result"),
+    ).toEqual(
+      writes.map(({ content }) => ({
+        role: "tool_result",
+        toolUseId: id,
+        content: JSON.stringify(content),
+        isError: false,
+      })),
+    );
+    expect(result.loopResult?.toolCallRecords).toMatchObject(
+      writes.map(({ params, content }) => ({
+        name,
+        params,
+        content,
+        undoId: content.undoJournalId,
+        resultSummary: `${name} completed`,
+      })),
+    );
+  });
 
   it("executes a one-shot foreshadow write before the next read and records its Native result", async () => {
     const order: string[] = [];

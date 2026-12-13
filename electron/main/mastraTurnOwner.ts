@@ -463,6 +463,14 @@ function sessionKeyOf(senderId: number, chatSessionId: string): string {
   return `${senderId}\u0000${chatSessionId}`;
 }
 
+// Providers can reuse a toolCallId in the next response of the same turn.
+function toolCallKey(
+  executionId: string | undefined,
+  toolCallId: string,
+): string {
+  return JSON.stringify([executionId, toolCallId]);
+}
+
 function backgroundSelection(route: AgentRoute): BackgroundMemorySelection {
   const { provider, model, endpointId, apiVariant, expectedOllamaEndpoint } =
     route;
@@ -1030,7 +1038,7 @@ export function createMastraTurnOwner(
             candidate.type === "tool_use" && candidate.id === toolCallId,
         );
         if (block?.type === "tool_use" && writeToolNames.has(block.name)) {
-          capabilities.set(toolCallId, grant);
+          capabilities.set(toolCallKey(grant.executionId, toolCallId), grant);
         }
       }
       return withCapabilities as AgentWireResponse;
@@ -1618,8 +1626,8 @@ export function createMastraTurnOwner(
     let cost: number | null = null;
     const toolCallRecords: MastraAgentTurnToolCallRecord[] = [];
     const toolCallRecordIndexes = new Map<string, number>();
-    const startedToolCallIds = new Set<string>();
-    const completedToolCallIds = new Set<string>();
+    const startedToolCallKeys = new Set<string>();
+    const completedToolCallKeys = new Set<string>();
     let declaredToolNames = new Set<string>();
     const citations: MastraAgentTurnCitation[] = [];
     let finalThinkingBlocks: MastraAgentTurnThinkingBlock[] = [];
@@ -1767,13 +1775,14 @@ export function createMastraTurnOwner(
                 throw new Error(message);
               }
             }
+            const key = toolCallKey(turn.handle?.executionId, toolCallId);
             const result = await requestUiTool(
               turn.turnId,
               toolCallId,
               name,
               args as Readonly<Record<string, unknown>>,
             );
-            uiToolResults.set(toolCallId, result);
+            uiToolResults.set(key, result);
             if (result.error) throw new Error(result.error);
             return {
               text:
@@ -1797,8 +1806,9 @@ export function createMastraTurnOwner(
             { toolCallId }: { toolCallId: string },
           ) => {
             assertActionLive(turn);
-            const grant = writeCapabilities.get(toolCallId);
-            writeCapabilities.delete(toolCallId);
+            const key = toolCallKey(turn.handle?.executionId, toolCallId);
+            const grant = writeCapabilities.get(key);
+            writeCapabilities.delete(key);
             if (!grant || !options.issueWriteCapabilities) {
               throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_MISSING");
             }
@@ -1834,10 +1844,10 @@ export function createMastraTurnOwner(
                 normalized,
                 grant,
               );
-              uiToolResults.set(toolCallId, result);
+              uiToolResults.set(key, result);
               if (result.error) throw new Error(result.error);
               if (result.content !== undefined) {
-                writeToolResults.set(toolCallId, {
+                writeToolResults.set(key, {
                   content: result.content,
                   ...(result.undoId ? { undoId: result.undoId } : {}),
                 });
@@ -1846,7 +1856,7 @@ export function createMastraTurnOwner(
                 if (!result.undoId) {
                   throw new Error("MASTRA_AGENT_WRITE_RESULT_INVALID");
                 }
-                writeToolResults.set(toolCallId, {
+                writeToolResults.set(key, {
                   content: result.content,
                   undoId: result.undoId,
                 });
@@ -1958,7 +1968,7 @@ export function createMastraTurnOwner(
               entityId: string;
               undoJournalId: string;
             };
-            writeToolResults.set(toolCallId, {
+            writeToolResults.set(key, {
               content,
               undoId: result.undoJournalId,
             });
@@ -2137,8 +2147,9 @@ export function createMastraTurnOwner(
           );
           if (!loopState.limitMessageInserted) {
             for (const block of toolUses) {
-              if (toolCallRecordIndexes.has(block.id)) continue;
-              toolCallRecordIndexes.set(block.id, toolCallRecords.length);
+              const key = toolCallKey(turn.handle?.executionId, block.id);
+              if (toolCallRecordIndexes.has(key)) continue;
+              toolCallRecordIndexes.set(key, toolCallRecords.length);
               toolCallRecords.push({
                 name: block.name,
                 params: block.input,
@@ -2166,15 +2177,16 @@ export function createMastraTurnOwner(
           );
         },
         onToolStart: ({ toolCallId, toolName }) => {
+          const key = toolCallKey(turn.handle?.executionId, toolCallId);
           if (
             turn.forcedCause !== null ||
             turn.finished ||
-            startedToolCallIds.has(toolCallId) ||
+            startedToolCallKeys.has(key) ||
             !m4Tools.has(toolName)
           ) {
             return;
           }
-          startedToolCallIds.add(toolCallId);
+          startedToolCallKeys.add(key);
           progress.send({
             kind: "tool",
             phase: "started",
@@ -2191,17 +2203,18 @@ export function createMastraTurnOwner(
           if (!Number.isSafeInteger(tokens) || tokens < 0) {
             throw new Error("MASTRA_AGENT_TOOL_RESULT_TOKENS_INVALID");
           }
-          if (completedToolCallIds.has(toolCallId)) return;
-          completedToolCallIds.add(toolCallId);
-          const uiResult = uiToolResults.get(toolCallId);
-          uiToolResults.delete(toolCallId);
-          const writeResult = writeToolResults.get(toolCallId);
-          writeToolResults.delete(toolCallId);
+          const key = toolCallKey(turn.handle?.executionId, toolCallId);
+          if (completedToolCallKeys.has(key)) return;
+          completedToolCallKeys.add(key);
+          const uiResult = uiToolResults.get(key);
+          uiToolResults.delete(key);
+          const writeResult = writeToolResults.get(key);
+          writeToolResults.delete(key);
           loopState = recordToolResultTokens(
             loopState,
             uiResult?.tokensUsed ?? tokens,
           );
-          const recordIndex = toolCallRecordIndexes.get(toolCallId);
+          const recordIndex = toolCallRecordIndexes.get(key);
           if (recordIndex !== undefined) {
             const record = toolCallRecords[recordIndex];
             if (record && record.name === toolName) {
@@ -2222,7 +2235,7 @@ export function createMastraTurnOwner(
               };
             }
           }
-          if (m4Tools.has(toolName) && startedToolCallIds.has(toolCallId)) {
+          if (m4Tools.has(toolName) && startedToolCallKeys.has(key)) {
             progress.send({
               kind: "tool",
               phase: "finished",
@@ -2322,8 +2335,8 @@ export function createMastraTurnOwner(
         const { handle, response } = turn;
         if (handle === null || response === null) throw endError(turn, error);
         const completedRecordIndexes = new Set(
-          [...completedToolCallIds]
-            .map((toolCallId) => toolCallRecordIndexes.get(toolCallId))
+          [...completedToolCallKeys]
+            .map((key) => toolCallRecordIndexes.get(key))
             .filter((index): index is number => index !== undefined),
         );
         for (let index = toolCallRecords.length - 1; index >= 0; index -= 1) {
