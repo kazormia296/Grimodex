@@ -6,6 +6,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -17,7 +18,10 @@ import { flushAllAutoSaves, hasRetiringSave } from "@/hooks/useAutoSave";
 import i18next from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { makeNodeData } from "@/test-utils/nodeFixture";
-import { addUnplacedBeatFromGrid } from "./beat/addUnplacedBeatFromGrid";
+import {
+  addUnplacedBeatFromGrid,
+  saveUnplacedBeatDraftFromGrid,
+} from "./beat/addUnplacedBeatFromGrid";
 import { placeBeatAtEnd } from "./beat/beatOperations";
 import { isGridBeatMutationRunning } from "./beat/gridBeatMutationQueue";
 import { listPlacedBeatsFromJson } from "./beat/listPlacedBeats";
@@ -25,13 +29,14 @@ import {
   useUnplacedBeatsStore,
   type UnplacedBeat,
 } from "./beat/unplacedBeatsStore";
+import * as editorDocument from "./document/saveEditorDocument";
 import * as sidecars from "./document/sceneSidecars";
 import { encodeDocumentKey } from "./document/documentKey";
 import { runCoordinatedDocumentSave } from "./document/documentSaveCoordinator";
 import { EditorPane } from "./EditorPane";
 import {
-  _resetRetainedEditorRecoveryDraftsForTests,
   draftScope,
+  hasRetainedRecoveryDraftForDocument,
   registeredEditorInstances,
   retainedDraftFor,
 } from "./editorSaveRegistry";
@@ -92,7 +97,6 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
-  _resetRetainedEditorRecoveryDraftsForTests();
 });
 
 function mount(mode: Mode, reactStrictMode = false) {
@@ -442,7 +446,7 @@ it("10・15 再失敗後、別場面の AI 保留だけなら同期し、Grid �
 });
 
 // Grid が置き場を先に変えた後、同じ場面の DB 書込み列に入る直前で止める。
-async function pendingGrid(fail = false) {
+function holdGridWrite(fail = false) {
   const gate = barrier();
   const save = treeApi.saveSceneBeatsOnly;
   const held = vi
@@ -452,10 +456,15 @@ async function pendingGrid(fail = false) {
       if (fail) throw new Error("Grid failed");
       return save(...args);
     });
+  return { held, release: gate.release };
+}
+
+async function pendingGrid(fail = false) {
+  const { held, release } = holdGridWrite(fail);
   const pending = addUnplacedBeatFromGrid(ID, "Grid");
   await waitFor(() => expect(held).toHaveBeenCalledOnce());
   return async () => {
-    gate.release();
+    release();
     await expect(pending).rejects.toThrow(
       fail ? "Grid failed" : "version conflict",
     );
@@ -482,8 +491,82 @@ it("19 Grid の往復中に外れ、巻き戻っても離脱時の 1 件を控�
   checkStore();
 });
 
+it.each(["central", "linear"] as const)(
+  "対照 %s の文字編集を閉じる時に保存し、版違いの Grid は置き場だけ巻き戻す",
+  async (mode) => {
+    const toastError = vi.spyOn(toast, "error");
+    const a = await editA(mode, "text");
+    const rollback = await pendingGrid();
+    const grid = store().getBeats(ID).at(-1)!;
+    try {
+      expect(grid.content).toEqual(text("Grid"));
+      a.view.unmount();
+      await waitFor(() => {
+        expect(db.row.version).toBe(1);
+        expect(hasRetiringSave(key)).toBe(false);
+      });
+    } finally {
+      await rollback();
+    }
+    expect(db.row.version).toBe(1);
+    expect(docText(db.row.content)).toBe(a.edited);
+    checkPair([], ["u", grid.id]);
+    expect(store().getBeats(ID)).toEqual([beat("u")]);
+    expect(toastError).not.toHaveBeenCalled();
+    expect(hasRetainedRecoveryDraftForDocument(key)).toBe(false);
+  },
+);
+
+it("22 受け手のない文字だけの退役保存中に始めた Grid の追加が、次の追加後も残る", async () => {
+  const a = await failedA("central", "text");
+  // DB の書込み後、Grid が新版で置き場を変えるまで A の成功処理を止める。
+  const finish = barrier();
+  const persist = editorDocument.saveEditorDocument;
+  vi.spyOn(editorDocument, "saveEditorDocument").mockImplementationOnce(
+    async (...args) => {
+      const result = await persist(...args);
+      await finish.wait;
+      return result;
+    },
+  );
+  const save = await holdWriteResponse(
+    db,
+    "save_scene_body_bundle",
+    flushAllAutoSaves,
+  );
+  const read = vi.spyOn(treeApi, "loadSceneFull");
+  const grid = holdGridWrite();
+  const first = saveUnplacedBeatDraftFromGrid(ID, "g", "Grid 1");
+  try {
+    await waitFor(() => expect(read).toHaveBeenCalledWith(ID));
+    expect(isGridBeatMutationRunning(ID)).toBe(true);
+    expect(db.row.version).toBe(1);
+    checkPair([], ["u"]);
+    save.release();
+    await waitFor(() => expect(grid.held).toHaveBeenCalledOnce());
+    expect(grid.held.mock.calls[0]![1].baseVersion).toBe(1);
+    finish.release();
+    await save.pending;
+  } finally {
+    save.release();
+    finish.release();
+    grid.release();
+    await Promise.all([save.pending, first]);
+  }
+  await waitFor(() => expect(isGridBeatMutationRunning(ID)).toBe(false));
+  expect(db.row.version).toBe(2);
+  checkPair([], ["u", "g"]);
+  await saveUnplacedBeatDraftFromGrid(ID, "h", "Grid 2");
+  expect(db.row.version).toBe(3);
+  expect(docText(db.row.content)).toBe(a.edited);
+  checkPair([], ["u", "g", "h"]);
+  checkStore();
+  expect(external().reloadNonce).toEqual({});
+  expect(external().conflicts).toEqual([]);
+});
+
 it.each(["same", "workspace", "project"])(
-  "21 Grid の版不一致の巻き戻し後に同じ範囲だけ同期する: %s",
+  "21 残る順: Grid の往復中は合わせず、版違いの巻き戻し後の列が残る: %s",
   async (scope) => {
     const a = await leaveAfterRead();
     const rollback = await pendingGrid();
@@ -497,10 +580,9 @@ it.each(["same", "workspace", "project"])(
     } finally {
       await rollback();
     }
-    if (scope === "same") checkStore();
-    else {
-      expect(store().getBeats(ID)).toEqual([beat("u")]);
-      expect(external().reloadNonce).toEqual({});
-    }
+    expect(db.row.version).toBe(1);
+    checkPair(a.body, a.beats);
+    expect(store().getBeats(ID)).toEqual([beat("u")]);
+    expect(external().reloadNonce).toEqual({});
   },
 );
