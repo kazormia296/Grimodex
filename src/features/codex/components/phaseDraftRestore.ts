@@ -62,14 +62,14 @@ export async function assertPhaseStillBased(
   field: PhaseDraftField,
   phaseId: string,
   draft: PhaseDraft,
-  view: { documentKey: DetailDraftSource; entryId: string; retired: boolean },
+  view: { documentKey: DetailDraftSource; entryId: string; isRetired: () => boolean },
 ): Promise<void> {
   if (!draft.verify) return;
   const latest = await getPhase(phaseId);
   const stored = latest?.[COLUMN[field]] ?? null;
   if (latest && (stored === draft.base || stored === draft.value)) return;
   const message = `phase changed since the draft: ${phaseId}`;
-  if (view.retired) {
+  if (view.isRetired()) {
     // 帯は出せないので、版の衝突と同じ文で知らせる（内部の文は画面に出さない）。
     toast.error(i18next.t("phase.editConflict"));
     throw new AlreadyNotifiedSaveError(message);
