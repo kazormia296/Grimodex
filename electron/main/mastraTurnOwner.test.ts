@@ -70,6 +70,7 @@ import type {
 } from "../shared/mastraAgentTurnWire.js";
 import {
   MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS,
+  MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX,
   MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
   parseMastraAgentTurnLoopResult,
   parseMastraAgentTurnStartResult,
@@ -6542,7 +6543,7 @@ describe("MP-5 main-owned question holds", () => {
 
   it.each([
     { ids: ["A", "A", "A"], checks: 1 },
-    { ids: ["A", "B", "C"], checks: 0 },
+    { ids: ["A", "B", "C"], checks: 1 },
   ])(
     "validates the loop aggregate for three valid writes with IDs $ids (checks: $checks)",
     async ({ ids, checks }) => {
@@ -6558,6 +6559,98 @@ describe("MP-5 main-owned question holds", () => {
       expect(result.loopResult?.toolCallRecords).toMatchObject(records);
     },
   );
+
+  it.each([
+    { test: "R1", ids: ["A"], index: 1 },
+    { test: "R2", ids: ["A"], index: 0 },
+    { test: "R3", ids: ["A"], index: 1, deep: true },
+    { test: "R4", ids: ["A", "C", "A"], index: 1 },
+  ])(
+    "U2d $test: skips only the unrecordable first B read and preserves writes $ids",
+    async ({ ids, index, deep }) => {
+      const { name, records, responses, writer } = foreshadowWriteSequence(ids);
+      const readName = "list_open_foreshadows";
+      let input: Record<string, unknown> = { constructor: 1 };
+      if (deep) {
+        input = {};
+        for (let i = 0; i < 65; i++) input = { child: input };
+      }
+      responses.splice(index, 0, {
+        blocks: [{ type: "tool_use", id: "B", name: readName, input }],
+        stopReason: "tool_use",
+      });
+      const count = responses.length;
+      responses.push({
+        blocks: [{ type: "text", content: "dummy" }],
+        stopReason: "end_turn",
+        inputTokens: 12,
+        outputTokens: 3,
+        cost: 0.5,
+      });
+      const read = vi.fn(async () =>
+        JSON.stringify({ foreshadows: [], setups: [] }),
+      );
+      const h = foreshadowWriteHarness(responses, writer, {
+        nativeReadMethods: { foreshadowListOpenForContext: read },
+      });
+      const { context } = h.newContext();
+      vi.mocked(parseMastraAgentTurnLoopResult).mockClear();
+      const result = await h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: [name, readName] }),
+      );
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(parseMastraAgentTurnStartResult(result)).toMatchObject({
+        status: "completed",
+        loopResult: {
+          finalText: "dummy",
+          usage: {
+            totalTokens: records.reduce(
+              (sum, record) => sum + JSON.stringify(record.content).length,
+              "[]".length,
+            ),
+            tokensIn: 12,
+            tokensOut: 3,
+            cost: 0.5,
+          },
+          toolCallRecords: records,
+        },
+      });
+      expect(parseMastraAgentTurnLoopResult).toHaveBeenCalledTimes(
+        1 + count + 1,
+      );
+    },
+  );
+
+  it("U2d: reserves first writes when only the aggregate exceeds the text limit", async () => {
+    const { name, records, responses, writer } = foreshadowWriteSequence([
+      "A",
+      "A",
+      "C",
+    ]);
+    records[1]!.params.title = "x".repeat(2048);
+    responses.push({
+      blocks: [
+        {
+          type: "text",
+          content: "x".repeat(MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX - 1500),
+        },
+      ],
+      stopReason: "end_turn",
+    });
+    const h = foreshadowWriteHarness(responses, writer);
+    const { context } = h.newContext();
+    vi.mocked(parseMastraAgentTurnLoopResult).mockClear();
+    const result = completed(
+      await h.owner.start(context, startRequest(TURN_A, { tools: [name] })),
+    );
+    expect(parseMastraAgentTurnStartResult(result)).not.toBeNull();
+    expect(parseMastraAgentTurnLoopResult).toHaveBeenCalledTimes(1 + 3 + 1 + 1);
+    expect(result.loopResult?.toolCallRecords).toMatchObject([
+      records[0],
+      records[2],
+    ]);
+  });
 
   it("keeps the later A write before the first B write after skipping an unrecordable A read", async () => {
     const { name, records, responses, writer } = foreshadowWriteSequence([
