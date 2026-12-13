@@ -14,7 +14,8 @@ use grimodex_core::chronicle_time::{
     ChronicleTimestamp,
 };
 use grimodex_core::undo_journal::{
-    codex_tag_links, replay_codex_tag_delta_in_tx, with_codex_tag_delta, CodexTagLinks,
+    advance_codex_journal_state_token, checked_codex_source, codex_journal_snapshot,
+    codex_tag_links, load_undo_journal, replay_codex_tag_delta_in_tx, with_codex_tag_delta, CodexTagLinks,
 };
 
 // 実装本体は src-tauri/src/commands/agent_writes.rs から本クレートへ移動した
@@ -1779,7 +1780,21 @@ fn apply_renderer_codex_create_fields(
         "Codex entry '{}' escaped its project during renderer create",
         entry_id
     );
-    if !is_renderer_replay(Some(context)) {
+    if is_renderer_replay(Some(context)) {
+        let journal = load_undo_journal(conn, project_id, undo_journal_id)?;
+        let redo = context.origin == NarrativeChangeOrigin::Redo;
+        anyhow::ensure!(
+            journal.entity_kind == "codex_entry" && journal.entity_id == entry_id
+                && journal.op_kind == if redo { "create" } else { "delete" },
+            "Codex version conflict: journal does not belong to the replayed entry and operation"
+        );
+        let target = codex_journal_snapshot(&journal, redo)?;
+        conn.execute(
+            "UPDATE codex_entries SET summary = ?3 WHERE id = ?1 AND project_id = ?2",
+            rusqlite::params![entry_id, project_id, target["summary"].as_str()],
+        )?;
+        grimodex_core::snapshots::restore_codex_span_changes(conn, entry_id, None, &target, true)?;
+    } else {
         let after_json = grimodex_core::undo_journal::codex_update_after_snapshot(
             conn,
             entry_id,
@@ -2505,6 +2520,14 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
     conn: &rusqlite::Connection,
     input: CodexEntryPatchTxInput<'_>,
 ) -> anyhow::Result<CodexEntryPatchTxResult> {
+    patch_codex_entry(conn, input, None)
+}
+
+fn patch_codex_entry(
+    conn: &rusqlite::Connection,
+    input: CodexEntryPatchTxInput<'_>,
+    replay: Option<&Value>,
+) -> anyhow::Result<CodexEntryPatchTxResult> {
     if input.aliases_and_empty_summary_only {
         anyhow::ensure!(
             input.name.is_none() && input.content.is_none(),
@@ -2599,7 +2622,8 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
     }
     if let Some(summary) = effective_summary {
         sets.push(format!("summary = ?{param_idx}"));
-        params.push(Box::new(summary.to_string()));
+        let raw = replay.map_or(Some(summary), |snap| snap["summary"].as_str());
+        params.push(Box::new(raw.map(str::to_owned)));
         param_idx += 1;
     }
     if let Some(content) = input.content {
@@ -2889,7 +2913,7 @@ fn restore_deleted_codex_entry_from_snapshot(
         inserted == 1,
         "Codex delete restore did not insert its root"
     );
-    grimodex_core::snapshots::restore_codex_authorship_spans(conn, entry_id, entry)?;
+    grimodex_core::snapshots::restore_codex_span_changes(conn, entry_id, None, entry, true)?;
 
     for child in &cascade.children {
         let child_id = child
@@ -3437,6 +3461,7 @@ pub(crate) fn delete_codex_entry_cascade(
         std::collections::BTreeSet::new()
     };
     if let (Some((row, direction, current)), Some(version)) = (history, expected_version) {
+        checked_codex_source(conn, row, direction == "undo")?;
         ensure_codex_history_content_preserved_in_tx(conn, row, direction, version, Some(current))?;
     }
     let references = crate::reference_cascade_feed::collect_for_codex(conn, project_id, entry_id)?;
@@ -3972,6 +3997,15 @@ fn agent_codex_create_internal(
                     return Ok(existing);
                 }
             }
+            let replay = is_renderer_replay(renderer_context.as_ref());
+            if replay {
+                let exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM codex_entries WHERE id = ?1)",
+                    [&entry_id],
+                    |r| r.get(0),
+                )?;
+                anyhow::ensure!(!exists, "Codex entry '{entry_id}' version conflict during journal restore");
+            }
             let created = apply_codex_entry_create_in_tx(
                 conn,
                 CodexEntryCreateTxInput {
@@ -3983,7 +4017,7 @@ fn agent_codex_create_internal(
                     event_uid: &event_uid,
                     type_slug: &payload.type_slug,
                     name: &payload.name,
-                    summary: &summary,
+                    summary: if replay { "" } else { &summary },
                     content: &content,
                     aliases: aliases.as_deref(),
                     excluded_aliases: excluded_aliases.as_deref(),
@@ -3992,7 +4026,7 @@ fn agent_codex_create_internal(
                     tags,
                     parent_id: parent_id.as_deref(),
                     source_chat_message_id: source_chat_message_id.as_deref(),
-                    authorship_spans: &payload.authorship_spans,
+                    authorship_spans: if replay { &[] } else { &payload.authorship_spans },
                     model: payload.model.as_deref(),
                     chat_message_id: payload.chat_message_id.as_deref(),
                     trace_id: payload.trace_id.as_deref(),
@@ -4222,6 +4256,25 @@ fn agent_codex_update_internal(
                     ],
                 )?;
             }
+            let replay = if is_renderer_replay(renderer_context.as_ref()) {
+                let row = load_undo_journal(conn, &payload.project_id, &undo_id)?;
+                anyhow::ensure!(
+                    row.entity_kind == "codex_entry" && row.entity_id == payload.entry_id
+                        && row.op_kind == "update",
+                    "Codex version conflict: journal does not belong to the replayed entry and operation"
+                );
+                let undo = renderer_context.as_ref()
+                    .is_some_and(|c| c.origin == NarrativeChangeOrigin::Undo);
+                let source = checked_codex_source(conn, &row, undo)?;
+                let target = codex_journal_snapshot(&row, !undo)?;
+                // 欄の有無だけを patch に伝え、NULL を含む値は journal から直接 bind する。
+                payload.summary = (source["summary"] != target["summary"]).then(String::new);
+                payload.authorship_spans = None;
+                let token = if undo { row.base_version } else { row.result_version };
+                Some((source, target, token))
+            } else {
+                None
+            };
             let manual_fields = manual_update_fields(&payload);
             let mut authority_paths = manual_fields
                 .iter()
@@ -4246,7 +4299,7 @@ fn agent_codex_update_internal(
                 payload.surface.as_deref(),
                 renderer_context.as_ref(),
             )?;
-            let patched = apply_codex_entry_patch_in_tx(
+            let patched = patch_codex_entry(
                 conn,
                 CodexEntryPatchTxInput {
                     project_id: &payload.project_id,
@@ -4282,7 +4335,16 @@ fn agent_codex_update_internal(
                     write_change_event: false,
                     aliases_and_empty_summary_only: false,
                 },
+                replay.as_ref().map(|(_, target, _)| target),
             )?;
+            if let Some((source, target, token)) = replay {
+                grimodex_core::snapshots::restore_codex_span_changes(
+                    conn, &payload.entry_id, Some(&source), &target, true,
+                )?;
+                advance_codex_journal_state_token(
+                    conn, &payload.project_id, &payload.entry_id, token, patched.version,
+                )?;
+            }
             // A renderer proof cannot authorize snapshot suppression. Keep the
             // full Codex body snapshot for every content update until a sealed
             // Native coverage path is available.
@@ -4508,9 +4570,11 @@ fn agent_codex_delete_internal(
                 payload.surface.as_deref(),
                 renderer_context.as_ref(),
             )?;
+            let mut journal_entry = before_snapshot.clone();
+            journal_entry["authorshipSpans"] =
+                grimodex_core::snapshots::codex_span_items(conn, &payload.entry_id, true)?;
             let before_json =
-                codex_delete_journal_snapshot(before_snapshot.clone(), cascade_snapshot.clone())
-                    .to_string();
+                codex_delete_journal_snapshot(journal_entry, cascade_snapshot.clone()).to_string();
 
             let history_journal = if is_renderer_replay(renderer_context.as_ref()) {
                 let row = grimodex_core::undo_journal::load_undo_journal(
@@ -11681,6 +11745,8 @@ pub fn agent_event_relation_mutate_with_authority_impl(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod summary_history;
+
     use super::*;
     use crate::Database;
 

@@ -96,6 +96,7 @@ const projectId = "default-project";
 let root: string | undefined;
 let backend: NapiBackendLike | undefined;
 let route: Route;
+let bridge: { invoke: Route };
 let history: () => {
   past: unknown[];
   future: unknown[];
@@ -118,7 +119,7 @@ let codex: () => {
   }) => Promise<{ id: string }>;
   update: (
     id: string,
-    patch: { name: string },
+    patch: { name: string } | { summary: string },
     options: { baseVersion: number },
   ) => Promise<{ persisted: boolean }>;
   remove: (id: string) => Promise<void>;
@@ -173,9 +174,10 @@ beforeAll(async () => {
 
   const workspacePath = path.join(root, "workspace");
   ok(await route("open_workspace", { path: workspacePath }));
+  bridge = { invoke: route };
   vi.stubGlobal(
     "window",
-    Object.assign(new EventTarget(), { grimodex: { invoke: route } }),
+    Object.assign(new EventTarget(), { grimodex: bridge }),
   );
   const { default: i18next } = await import("i18next");
   await i18next.init({ lng: "ja", fallbackLng: false, resources: {} });
@@ -318,6 +320,39 @@ it("undoes a Codex creation after redoing it", async () => {
   await expectLabel("codex_entries", id, "Created again");
   await history().undo();
   await expectLabel("codex_entries", id, null);
+});
+
+it("restores the stored summary even when replay sends display text", async () => {
+  const raw = `{ "type": "doc", "content": [
+    {"type":"paragraph","content":[{"type":"text","text":"概要"}]}
+  ] }`;
+  const id = await createCodex("Summary replay", "");
+  const read = () =>
+    query("SELECT summary FROM codex_entries WHERE id = ?", [id]);
+  expect(
+    await codex().update(id, { summary: raw }, { baseVersion: 1 }),
+  ).toMatchObject({ persisted: true });
+  await history().undo();
+  expect(await read()).toEqual([{ summary: "" }]);
+
+  const invoke = vi
+    .spyOn(bridge, "invoke")
+    .mockImplementation((command, args) => {
+      if (command !== "codex_update") return route(command, args);
+      const payload = args?.payload as Record<string, unknown>;
+      return route(command, {
+        ...args,
+        payload: { ...payload, summary: "概要" },
+      });
+    });
+  try {
+    await history().redo();
+    expect(invoke).toHaveBeenCalledWith("codex_update", expect.anything());
+  } finally {
+    invoke.mockRestore();
+  }
+  expect(await read()).toEqual([{ summary: raw }]);
+  await saveCodex(id, "Saved after summary replay");
 });
 
 it("saves a Codex entry after undoing its type and summary change", async () => {

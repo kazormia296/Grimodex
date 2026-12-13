@@ -541,6 +541,7 @@ mod tests {
                 id TEXT PRIMARY KEY,
                 codex_entry_id TEXT,
                 phase_id TEXT,
+                detail_value_id TEXT,
                 snippet_id TEXT,
                 from_pos INTEGER NOT NULL,
                 to_pos INTEGER NOT NULL,

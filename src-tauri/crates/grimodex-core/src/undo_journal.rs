@@ -235,8 +235,40 @@ pub fn replay_codex_tag_delta_in_tx(
     Ok(true)
 }
 
+pub fn codex_journal_snapshot(
+    row: &UndoJournalRow,
+    after: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let raw = if after { &row.after_json } else { &row.before_json };
+    let mut snap: serde_json::Value = serde_json::from_str(raw.as_deref().unwrap_or("null"))?;
+    if row.op_kind == "delete" && snap.get("entry").is_some() {
+        snap = snap["entry"].take();
+    }
+    anyhow::ensure!(
+        snap["id"] == row.entity_id && snap["projectId"] == row.project_id
+            && (snap["summary"].is_null() || snap["summary"].is_string()),
+        "Codex entry '{}' version conflict during journal restore", row.entity_id
+    );
+    Ok(snap)
+}
+
+pub fn checked_codex_source(
+    conn: &Connection,
+    row: &UndoJournalRow,
+    undo: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let snap = codex_journal_snapshot(row, undo)?;
+    let version = match (row.op_kind.as_str(), undo) {
+        ("update", false) => row.base_version,
+        _ => row.result_version,
+    };
+    crate::snapshots::check_codex_summary(conn, &row.entity_id, &row.project_id, version, &snap)?;
+    Ok(snap)
+}
+
 fn restore_codex_entry_fields(
     conn: &Connection,
+    source: &serde_json::Value,
     snap: &serde_json::Value,
     entity_id: &str,
     project_id: &str,
@@ -312,11 +344,14 @@ fn restore_codex_entry_fields(
                 serde_json::from_str::<serde_json::Value>(&live_content)
                     .is_ok_and(|live| live == doc)
             });
-        if live_summary.as_deref() != summary || !same_content {
-            restore_unknown_codex_authorship_spans(conn, entity_id, summary, Some(content))?;
+        let summary_changed = live_summary.as_deref() != summary;
+        if summary_changed || !same_content {
+            restore_unknown_codex_authorship_spans(
+                conn, entity_id, summary, Some(content), summary_changed, !same_content,
+            )?;
         }
     } else {
-        restore_codex_authorship_spans(conn, entity_id, snap)?;
+        crate::snapshots::restore_codex_span_changes(conn, entity_id, Some(source), snap, false)?;
     }
     Ok(())
 }
@@ -826,6 +861,7 @@ pub fn revert_undo_journal_in_tx(
     match row.entity_kind.as_str() {
         "codex_entry" => match row.op_kind.as_str() {
             "create" => {
+                checked_codex_source(conn, &row, true)?;
                 let deleted = conn.execute(
                     "DELETE FROM codex_entries WHERE id = ?1 AND project_id = ?2 AND version = ?3",
                     params![row.entity_id, project_id, row.result_version],
@@ -847,6 +883,7 @@ pub fn revert_undo_journal_in_tx(
                 let replay_version = next_codex_replay_version(row.result_version, "undo update")?;
                 restore_codex_entry_fields(
                     conn,
+                    &checked_codex_source(conn, &row, true)?,
                     &snap,
                     &row.entity_id,
                     project_id,
@@ -1053,6 +1090,8 @@ pub fn apply_undo_journal_in_tx(
                         &row.entity_id,
                         snap["summary"].as_str(),
                         snap["content"].as_str(),
+                        true,
+                        true,
                     )?;
                 }
                 advance_codex_journal_state_token(
@@ -1072,6 +1111,7 @@ pub fn apply_undo_journal_in_tx(
                 let replay_version = next_codex_replay_version(row.base_version, "redo update")?;
                 restore_codex_entry_fields(
                     conn,
+                    &checked_codex_source(conn, &row, false)?,
                     &snap,
                     &row.entity_id,
                     project_id,
@@ -1090,6 +1130,7 @@ pub fn apply_undo_journal_in_tx(
                 // Redoing a delete removes the row that undo just restored.
                 // The matching undo rewrites both sides of the delete journal
                 // to the fresh live token, so redo guards on result_version.
+                checked_codex_source(conn, &row, false)?;
                 let deleted = conn.execute(
                     "DELETE FROM codex_entries WHERE id = ?1 AND project_id = ?2 AND version = ?3",
                     params![row.entity_id, project_id, row.result_version],
@@ -1320,6 +1361,7 @@ mod tests {
                 id TEXT PRIMARY KEY,
                 codex_entry_id TEXT REFERENCES codex_entries(id) ON DELETE CASCADE,
                 phase_id TEXT,
+                detail_value_id TEXT,
                 snippet_id TEXT REFERENCES snippets(id) ON DELETE CASCADE,
                 from_pos INTEGER NOT NULL,
                 to_pos INTEGER NOT NULL,

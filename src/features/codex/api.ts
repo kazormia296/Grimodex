@@ -468,7 +468,12 @@ async function commitCodexEntryUpdate(
         ...(data.type !== undefined ? { typeSlug: data.type } : {}),
         ...(data.name !== undefined ? { name: nativeNullable(data.name) } : {}),
         ...(data.summary !== undefined
-          ? { summary: nativeNullable(data.summary) }
+          ? {
+              summary:
+                writeContext.authorityRoute === "history-replay"
+                  ? data.summary
+                  : nativeNullable(data.summary),
+            }
           : {}),
         ...(data.content !== undefined
           ? {
