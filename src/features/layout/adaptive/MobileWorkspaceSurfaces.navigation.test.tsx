@@ -18,6 +18,7 @@ import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import i18n from "@/lib/i18n";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { ConnectedMobileWorkspaceSurface } from "./MobileWorkspaceSurfaces";
 import { useCompactNavigationStore } from "./compactNavigationStore";
 
@@ -25,6 +26,7 @@ const selectResult = vi.hoisted(() => vi.fn());
 const toastInfo = vi.hoisted(() => vi.fn());
 const toastError = vi.hoisted(() => vi.fn());
 const getCodexEntry = vi.hoisted(() => vi.fn());
+const updateCodexEntry = vi.hoisted(() => vi.fn());
 const originalCreateNode = useTreeStore.getState().createNode;
 const originalDeleteNode = useTreeStore.getState().deleteNode;
 const originalMoveNode = useTreeStore.getState().moveNode;
@@ -53,7 +55,7 @@ vi.mock("sonner", () => ({
 
 vi.mock("@/features/codex/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/features/codex/api")>();
-  return { ...actual, getCodexEntry };
+  return { ...actual, getCodexEntry, updateCodexEntry };
 });
 
 vi.mock("@/features/commandCenter/CommandCenterResultsPanel", () => ({
@@ -125,6 +127,7 @@ beforeEach(async () => {
   useSemanticNavStore.setState({ pendingJump: null });
   useCodexStore.setState({
     entries: [],
+    completionTargets: [],
     pendingEntryId: null,
     selectedEntry: null,
     filterType: null,
@@ -147,6 +150,8 @@ afterEach(() => {
   toastInfo.mockReset();
   toastError.mockReset();
   getCodexEntry.mockReset();
+  updateCodexEntry.mockReset();
+  useGlobalHistoryStore.getState().clear();
   searchResult.id = "lexical-scene:scene-1";
   searchResult.kind = "lexical-scene";
   useInlineAiStore.getState().reset();
@@ -521,14 +526,17 @@ describe("ConnectedMobileWorkspaceSurface", () => {
     expect(screen.getByRole("textbox", { name: "要約" })).toHaveValue("主人公");
   });
 
-  it("persists phone Codex type and summary edits atomically through the canonical store path", async () => {
-    const saveTypeAndSummary = vi.fn().mockResolvedValue(true);
+  function renderCodexForm(
+    summary: string,
+    saveTypeAndSummary = originalSaveTypeAndSummary,
+  ) {
     const entry = {
       id: "codex-edit",
       projectId: "project-mobile",
       type: "character",
       name: "葵",
-      summary: "主人公",
+      summary,
+      version: 1,
     };
     useCodexStore.setState({
       entries: [entry],
@@ -547,6 +555,62 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       />,
     );
 
+    return entry;
+  }
+
+  const markedSummary = JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          {
+            type: "text",
+            text: "甲",
+            marks: [{ type: "authorship", attrs: { source: "human" } }],
+          },
+        ],
+      },
+    ],
+  });
+
+  it("文書の概要は出典 mark や JSON を表示せず平文で開く", () => {
+    renderCodexForm(markedSummary);
+    expect(screen.getByRole("textbox", { name: "要約" })).toHaveValue("甲");
+  });
+
+  it.each([
+    [" 甲\r\n乙 ", " 甲\n乙 "],
+    [markedSummary, "甲"],
+  ])("種別だけの保存は概要を書かず、欄を保つ (%#)", async (summary, plain) => {
+    const entry = renderCodexForm(summary);
+    updateCodexEntry.mockResolvedValueOnce({
+      ...entry,
+      type: "location",
+      version: 2,
+      __writeReceipt: {
+        changeEventUid: "event",
+        maintenanceTransactionId: "transaction",
+        undoJournalId: "journal",
+      },
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "種別" }), {
+      target: { value: "location" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByRole("button", { name: "保存" });
+
+    expect(updateCodexEntry).toHaveBeenCalledOnce();
+    expect(updateCodexEntry.mock.calls[0][2]).toStrictEqual({
+      type: "location",
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "要約" })).toHaveValue(plain);
+  });
+
+  it("persists phone Codex type and summary edits atomically through the canonical store path", async () => {
+    const saveTypeAndSummary = vi.fn().mockResolvedValue(true);
+    renderCodexForm("主人公", saveTypeAndSummary);
     fireEvent.change(screen.getByRole("combobox", { name: "種別" }), {
       target: { value: "location" },
     });

@@ -5,7 +5,6 @@ import {
   fireEvent,
   render,
   screen,
-  waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
@@ -121,50 +120,70 @@ describe("phone surfaces", () => {
     expect(onClearSelection).toHaveBeenCalledOnce();
   });
 
-  it("edits the minimum safe Codex fields and saves them explicitly", async () => {
+  function openCodexForm() {
     const onSaveEntry = vi.fn().mockResolvedValue(true);
     render(
       <PhoneCodexNavigator
-        {...({
-          entries: [
-            {
-              id: "e1",
-              name: "葵",
-              type: "character",
-              summary: "主人公",
-            },
-          ],
-          entryTypes: [
-            { value: "character", label: "Character" },
-            { value: "location", label: "Location" },
-          ],
-          selectedEntryId: "e1",
-          onSaveEntry,
-        } as React.ComponentProps<typeof PhoneCodexNavigator>)}
+        entries={[
+          { id: "e1", name: "葵", type: "character", summary: "主人公" },
+        ]}
+        entryTypes={[
+          { value: "character", label: "Character" },
+          { value: "location", label: "Location" },
+        ]}
+        selectedEntryId="e1"
+        onSaveEntry={onSaveEntry}
       />,
     );
+    const type = screen.getByRole("combobox", { name: "Type" });
+    const summary = screen.getByRole("textbox", { name: "Summary" });
+    const save = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await screen.findByRole("button", { name: "Save" });
+    };
+    return { type, summary, save, onSaveEntry };
+  }
 
-    fireEvent.change(screen.getByRole("combobox", { name: "Type" }), {
-      target: { value: "location" },
-    });
-    fireEvent.change(screen.getByRole("textbox", { name: "Summary" }), {
-      target: { value: "  New summary  " },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  it("種別と概要を一緒に保存し、入力した前後の空白も残す", async () => {
+    const { type, summary, save, onSaveEntry } = openCodexForm();
+    fireEvent.change(type, { target: { value: "location" } });
+    fireEvent.change(summary, { target: { value: "  New summary  " } });
+    await save();
 
-    await waitFor(() => {
-      expect(onSaveEntry).toHaveBeenCalledWith("e1", {
-        type: "location",
-        summary: "New summary",
-      });
+    expect(onSaveEntry).toHaveBeenCalledWith("e1", {
+      type: "location",
+      summary: "  New summary  ",
     });
-    expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
-    expect(screen.getByRole("combobox", { name: "Type" })).toHaveValue(
-      "location",
-    );
-    expect(screen.getByRole("textbox", { name: "Summary" })).toHaveValue(
-      "New summary",
-    );
+    expect(type).toHaveValue("location");
+    expect(summary).toHaveValue("  New summary  ");
+  });
+
+  it("概要を元に戻したときは省き、空にしたときは空文字を送る", async () => {
+    const { type, summary, save, onSaveEntry } = openCodexForm();
+    fireEvent.change(summary, { target: { value: "甲" } });
+    fireEvent.change(summary, { target: { value: "主人公" } });
+    fireEvent.change(type, { target: { value: "location" } });
+    await save();
+    expect(onSaveEntry.mock.calls[0][1]).toStrictEqual({ type: "location" });
+
+    fireEvent.change(summary, { target: { value: "" } });
+    await save();
+    expect(onSaveEntry).toHaveBeenNthCalledWith(2, "e1", {
+      type: "location",
+      summary: "",
+    });
+  });
+
+  it("保存した直後に種別だけ変えると、保存済みの概要を再送しない", async () => {
+    const { type, summary, save, onSaveEntry } = openCodexForm();
+    fireEvent.change(summary, { target: { value: " 主人公 " } });
+    await save();
+    expect(onSaveEntry.mock.calls[0][1]).toHaveProperty("summary", " 主人公 ");
+
+    fireEvent.change(type, { target: { value: "location" } });
+    await save();
+    expect(onSaveEntry.mock.calls[1][1]).toStrictEqual({ type: "location" });
+    expect(summary).toHaveValue(" 主人公 ");
   });
 
   it("keeps the Codex form and draft when saving returns false", async () => {
@@ -205,6 +224,14 @@ describe("phone surfaces", () => {
     expect(screen.getByRole("textbox", { name: "Summary" })).toHaveValue(
       "保存待ちの要約",
     );
+
+    onSaveEntry.mockResolvedValueOnce(true);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Save" });
+    expect(onSaveEntry).toHaveBeenNthCalledWith(2, "e1", {
+      type: "location",
+      summary: "保存待ちの要約",
+    });
   });
 
   it("keeps the Codex form and draft when saving rejects", async () => {

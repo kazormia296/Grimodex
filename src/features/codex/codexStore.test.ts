@@ -819,6 +819,32 @@ describe("codexStore", () => {
   });
 
   describe("saveTypeAndSummary", () => {
+    it.each([{ type: "location" }, { type: "location", summary: "甲\n乙" }])(
+      "概要が省略または文書の平文と同じなら、保存と履歴には種別だけを含める (%#)",
+      async (edits) => {
+        const before = { ...mockEntry, summary: pmDoc("甲\r\n乙") };
+        const updated = { ...before, type: "location", version: 1 };
+        useCodexStore.setState({ entries: [before] });
+        mockUpdateCodexEntry
+          .mockResolvedValueOnce(updated)
+          .mockResolvedValueOnce({ ...before, version: 2 })
+          .mockResolvedValueOnce({ ...updated, version: 3 });
+
+        await expect(
+          useCodexStore.getState().saveTypeAndSummary(before.id, edits),
+        ).resolves.toBe(true);
+        await useGlobalHistoryStore.getState().undo();
+        await useGlobalHistoryStore.getState().redo();
+
+        const patches = mockUpdateCodexEntry.mock.calls.map((call) => call[2]);
+        expect(patches).toStrictEqual([
+          { type: "location" },
+          { type: "character" },
+          { type: "location" },
+        ]);
+      },
+    );
+
     it("type と summary を単一 OCC 更新し、全キャッシュ・履歴・summary diff を同期する", async () => {
       const before = { ...mockEntry, version: 7, summary: "古い要約" };
       const updated = {

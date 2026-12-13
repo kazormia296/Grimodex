@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 
 export interface PhoneCodexEntry {
   id: string;
@@ -15,7 +16,7 @@ export interface PhoneCodexEntryType {
 
 export interface PhoneCodexEntryEdits {
   type: string;
-  summary: string;
+  summary?: string;
 }
 
 interface Props {
@@ -44,6 +45,7 @@ export function PhoneCodexNavigator({
   const [localSelectedId, setLocalSelectedId] = useState<string | null>(null);
   const [typeDraft, setTypeDraft] = useState("");
   const [summaryDraft, setSummaryDraft] = useState("");
+  const summaryBaseRef = useRef("");
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(false);
   const isControlled = selectedEntryId !== undefined;
@@ -63,7 +65,8 @@ export function PhoneCodexNavigator({
   useEffect(() => {
     const current = selectedRef.current;
     setTypeDraft(current?.type ?? "");
-    setSummaryDraft(current?.summary ?? "");
+    summaryBaseRef.current = summaryDisplay(current?.summary);
+    setSummaryDraft(summaryBaseRef.current);
     setSaving(false);
     setSaveError(false);
   }, [selectedId]);
@@ -71,10 +74,8 @@ export function PhoneCodexNavigator({
   const saveEdits = async (): Promise<void> => {
     if (!selected || !onSaveEntry || readOnly || savingRef.current) return;
     const entryId = selected.id;
-    const edits = {
-      type: typeDraft,
-      summary: summaryDraft.trim(),
-    };
+    const edits: PhoneCodexEntryEdits = { type: typeDraft };
+    if (summaryDraft !== summaryBaseRef.current) edits.summary = summaryDraft;
     const requestGeneration = saveGenerationRef.current + 1;
     saveGenerationRef.current = requestGeneration;
     savingRef.current = true;
@@ -93,7 +94,7 @@ export function PhoneCodexNavigator({
         return;
       }
       setTypeDraft(edits.type);
-      setSummaryDraft(edits.summary);
+      if (edits.summary !== undefined) summaryBaseRef.current = edits.summary;
     } catch {
       if (
         saveGenerationRef.current === requestGeneration &&

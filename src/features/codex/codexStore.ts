@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { toast } from "sonner";
 import i18next from "i18next";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { announce } from "@/lib/a11y/announcer";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
@@ -239,12 +240,11 @@ interface CodexState {
     },
   ) => Promise<VersionedSaveOutcome>;
   /**
-   * Type + summary detail form save. Persists both fields in one OCC-protected
-   * write and reports whether the complete save was committed.
+   * 種別と、変更した場合のみ概要を、1 回の OCC 更新で保存する。
    */
   saveTypeAndSummary: (
     id: string,
-    data: { type: CodexEntryType; summary: string },
+    data: { type: CodexEntryType; summary?: string },
   ) => Promise<boolean>;
   /**
    * 手動ルビを未設定の Codex 読みへ登録する。DB の最新行へ非破壊マージし、
@@ -728,9 +728,16 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       (snapshot.selectedEntry?.id === id ? snapshot.selectedEntry : undefined);
     if (!before) return false;
 
+    const patch: typeof data = { type: data.type };
     const changedFields: Array<"type" | "summary"> = [];
     if (data.type !== before.type) changedFields.push("type");
-    if (data.summary !== (before.summary ?? "")) changedFields.push("summary");
+    if (
+      data.summary !== undefined &&
+      data.summary !== summaryDisplay(before.summary)
+    ) {
+      patch.summary = data.summary;
+      changedFields.push("summary");
+    }
     if (changedFields.length === 0) return true;
 
     const authority = captureMutationAuthority(
@@ -741,12 +748,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     let updated: CodexEntryWriteResult | undefined;
     try {
       const outcome = await runAuthoritativeMutation(authority, () =>
-        updateCodexEntry(
-          projectId,
-          id,
-          { type: data.type, summary: data.summary },
-          { baseVersion: before.version },
-        ),
+        updateCodexEntry(projectId, id, patch, { baseVersion: before.version }),
       );
       if (outcome.status === "stale") {
         // A completed old-scope write remains persisted, but must publish no
@@ -794,11 +796,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const changedPatch: StructuralPatch = {};
     const undoPatch: StructuralPatch = {};
     if (changedFields.includes("type")) {
-      changedPatch.type = data.type;
+      changedPatch.type = patch.type;
       undoPatch.type = before.type;
     }
     if (changedFields.includes("summary")) {
-      changedPatch.summary = data.summary;
+      changedPatch.summary = patch.summary;
       undoPatch.summary = before.summary;
     }
 
