@@ -66,7 +66,10 @@ export function BeatPopover({
   function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
     const imeKey = e.keyCode === 229 || e.key === "Process";
     const shortcut = e.metaKey || (e.ctrlKey && !e.altKey);
-    const edit = shortcut ? /^[vxzy]$/i.test(e.key) : e.key.length === 1;
+    const edit = shortcut
+      ? /^[vxzy]$/i.test(e.key)
+      : [...e.key].length === 1 ||
+        (e.key === "Insert" && e.shiftKey && !e.altKey);
     if (imeKey || edit || e.key === "Backspace" || e.key === "Delete") mark();
     if (imeKey || composing.current || e.nativeEvent.isComposing) return;
     const draft = getBeatDraft(field);

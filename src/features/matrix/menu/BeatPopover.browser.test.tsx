@@ -44,6 +44,9 @@ it.each(["", "@候補 "])(
     const view = open("cell", text);
     expect(getBeatDraft("cell")).toBeUndefined();
     view.key("ArrowLeft");
+    view.key("Insert");
+    view.key("Insert", { ctrlKey: true });
+    view.key("Shift", { shiftKey: true });
     view.key("Control", { ctrlKey: true });
     view.key("AltGraph", { ctrlKey: true, altKey: true });
     view.key("a", { ctrlKey: true });
@@ -61,6 +64,9 @@ it.each([
   { key: "Unidentified", keyCode: 229 },
   { key: "Process" },
   { key: "€", ctrlKey: true, altKey: true },
+  { key: "𝄞" },
+  { key: "𝄞", ctrlKey: true, altKey: true },
+  { key: "Insert", shiftKey: true },
   { key: "a" },
   { key: "Backspace" },
   { key: "Delete" },
