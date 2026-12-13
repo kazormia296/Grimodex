@@ -183,6 +183,7 @@ vi.mock("../search", () => ({ searchCodexEntries: vi.fn() }));
 vi.mock("../tagApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../tagApi")>()),
   listEntryTags: vi.fn(async () => []),
+  listCodexTags: vi.fn(async () => []),
 }));
 
 vi.mock("@/features/tree/treeStore", () => ({
