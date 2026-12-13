@@ -2223,11 +2223,9 @@ export function createMastraTurnOwner(
                 resultSummary: uiResult?.summary ?? summary,
                 tokensUsed: uiResult?.tokensUsed ?? tokens,
                 ...(uiResult?.undoId ? { undoId: uiResult.undoId } : {}),
-                ...(writeResult
-                  ? {
-                      content: writeResult.content,
-                      undoId: writeResult.undoId,
-                    }
+                ...(writeResult ? { content: writeResult.content } : {}),
+                ...(typeof writeResult?.undoId === "string"
+                  ? { undoId: writeResult.undoId }
                   : {}),
                 ...(uiResult?.settingProposal && !uiResult.error
                   ? { settingProposal: uiResult.settingProposal }

@@ -61,6 +61,7 @@ import type {
 import {
   MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS,
   MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
+  parseMastraAgentTurnStartResult,
 } from "../shared/mastraAgentTurnWire.js";
 import {
   ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
@@ -6425,23 +6426,13 @@ describe("MP-5 main-owned question holds", () => {
     },
   );
 
-  it("keeps both write results and undo IDs when two responses reuse a toolCallId", async () => {
-    const name = "create_foreshadow";
-    const id = "reused-write";
-    const writes = [1, 2].map((n) => ({
-      params: { title: `dummy-${n}` },
-      content: { entityId: `item-${n}`, undoJournalId: `undo-${n}` },
-    }));
-    const writer = vi
-      .fn<(payload: unknown) => Promise<string>>()
-      .mockResolvedValueOnce(JSON.stringify(writes[0]!.content))
-      .mockResolvedValueOnce(JSON.stringify(writes[1]!.content));
-    const h = harness({
-      responses: writes.map(({ params }) => ({
-        blocks: [{ type: "tool_use", id, name, input: params }],
-        stopReason: "tool_use",
-      })),
-      nativeWriterMethods: { agentForeshadowCreate: writer },
+  function foreshadowWriteHarness(
+    responses: AgentWireResponse[],
+    agentForeshadowCreate: NapiBackendLike["agentForeshadowCreate"],
+  ) {
+    return harness({
+      responses,
+      nativeWriterMethods: { agentForeshadowCreate },
       issueWriteCapabilities: (senderId, args, response, backend, identity) =>
         issueAgentAuthorityCapabilitiesForSender(
           senderId,
@@ -6457,6 +6448,26 @@ describe("MP-5 main-owned question holds", () => {
       sendWriteCompleted: () => true,
       runTurn: driveCoreReadOwnerLoop,
     });
+  }
+
+  it("keeps both write results and undo IDs when two responses reuse a toolCallId", async () => {
+    const name = "create_foreshadow";
+    const id = "reused-write";
+    const writes = [1, 2].map((n) => ({
+      params: { title: `dummy-${n}` },
+      content: { entityId: `item-${n}`, undoJournalId: `undo-${n}` },
+    }));
+    const writer = vi
+      .fn<(payload: unknown) => Promise<string>>()
+      .mockResolvedValueOnce(JSON.stringify(writes[0]!.content))
+      .mockResolvedValueOnce(JSON.stringify(writes[1]!.content));
+    const h = foreshadowWriteHarness(
+      writes.map(({ params }) => ({
+        blocks: [{ type: "tool_use", id, name, input: params }],
+        stopReason: "tool_use",
+      })),
+      writer,
+    );
     const { context } = h.newContext();
     const result = completed(
       await h.owner.start(context, startRequest(TURN_A, { tools: [name] })),
@@ -6493,6 +6504,65 @@ describe("MP-5 main-owned question holds", () => {
         resultSummary: `${name} completed`,
       })),
     );
+  });
+
+  it("preserves the first undo ID when a staged proposal reuses the toolCallId", async () => {
+    const id = "reused-write";
+    const written = { entityId: "item-1", undoJournalId: "undo-1" };
+    const staged = {
+      stagingId: "stage-1",
+      sceneId: "scene-1",
+      status: "proposed",
+    };
+    const calls = [
+      { name: "create_foreshadow", input: { title: "dummy" } },
+      {
+        name: "propose_scene_body",
+        input: { sceneId: staged.sceneId, text: "dummy", mode: "append" },
+      },
+    ] as const;
+    const h = foreshadowWriteHarness(
+      calls.map((call) => ({
+        blocks: [{ type: "tool_use", id, ...call }],
+        stopReason: "tool_use",
+      })),
+      async () => JSON.stringify(written),
+    );
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: calls.map(({ name }) => name) }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    const [first, second] = h.sends.map(
+      ({ args }) => args.auditContext.executionId,
+    );
+    expect(second).not.toBe(first);
+    expect(question.authorization?.executionId).toBe(second);
+    await h.owner.answer(context, {
+      requestId: question.requestId,
+      result: {
+        toolCallId: id,
+        name: "propose_scene_body",
+        content: staged,
+        summary: "staged",
+        tokensUsed: 1,
+      },
+    });
+    const result = completed(await started);
+    const records = result.loopResult!.toolCallRecords;
+    expect(records).toMatchObject([
+      {
+        name: "create_foreshadow",
+        content: written,
+        undoId: written.undoJournalId,
+      },
+      { name: "propose_scene_body", content: staged },
+    ]);
+    expect.soft(Object.hasOwn(records[1], "undoId")).toBe(false);
+    expect(parseMastraAgentTurnStartResult(result)?.status).toBe("completed");
   });
 
   it("executes a one-shot foreshadow write before the next read and records its Native result", async () => {
@@ -7004,10 +7074,13 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
       expect.anything(),
       "waiting_approval",
     );
-    expect(result.loopResult?.toolCallRecords[0]).toMatchObject({
+    const record = result.loopResult!.toolCallRecords[0];
+    expect(record).toMatchObject({
       name: "propose_scene_body",
       content: { stagingId: "stage-1", status: "proposed" },
     });
+    expect.soft(Object.hasOwn(record, "undoId")).toBe(false);
+    expect(parseMastraAgentTurnStartResult(result)?.status).toBe("completed");
     expect(sendWriteCompleted).not.toHaveBeenCalled();
   });
 
