@@ -30,6 +30,8 @@ import {
 } from "./agentRuntime.js";
 import { createMastraAgentTools } from "./agentToolAdapter.js";
 import { loadMastraForTest } from "./agentModel.testSupport.js";
+import { MemoryRuntimeOwner } from "./memoryRuntimeOwner.js";
+import type { NativeMemoryBackend } from "./napiMemoryBackend.js";
 import type {
   AgentRoute,
   AgentSend,
@@ -1124,6 +1126,235 @@ describe("4c-1 loop characterization", () => {
 });
 
 describe("T-a runtime tool adapter", () => {
+  it("keeps each input paired with its result in real SDK history when responses reuse a toolCallId", async () => {
+    const id = "X";
+    const name = "create_foreshadow";
+    const inputs = [{ title: "A" }, { title: "B" }];
+    const sent: AgentWireArgs["messages"][] = [];
+    const writes: unknown[] = [];
+    const binding: MastraAgentToolBinding = {
+      name,
+      description: "dummy writer",
+      async execute(args, context) {
+        writes.push({ id: context.toolCallId, input: args });
+        const text = `R${writes.length}`;
+        return { text, tokensUsed: 1, summary: text };
+      },
+    };
+    await createMastraAgentRuntime().runTurn(
+      toolTurnInput(
+        async ({ messages }) => {
+          const input = inputs[sent.length];
+          sent.push(structuredClone(messages));
+          return input
+            ? {
+                blocks: [{ type: "tool_use", id, name, input }],
+                stopReason: "tool_use",
+              }
+            : response("end_turn");
+        },
+        {
+          bindings: [binding],
+          toolDefinitions: [
+            {
+              name,
+              description: binding.description,
+              inputSchema: {
+                type: "object",
+                properties: { title: { type: "string" } },
+                required: ["title"],
+              },
+            },
+          ],
+          maxToolCalls: 3,
+          maxUserQuestions: 0,
+          tokenBudget: 2000,
+          countTokens: (text) => text.length,
+        },
+      ),
+    );
+    const legacy = await vi.importActual<{
+      runAgentLoop(options: never): Promise<unknown>;
+    }>("../../../src/features/chat/agent/agentLoop");
+    const legacySent: unknown[][] = [];
+    await legacy.runAgentLoop({
+      messages: [{ role: "user", content: "start" }],
+      tools: [{ name }],
+      tokenBudget: 2000,
+      sendToLLM: async (messages: unknown[]) => {
+        const input = inputs[legacySent.length];
+        legacySent.push(structuredClone(messages));
+        return input
+          ? {
+              blocks: [{ type: "tool_use", id, name, input }],
+              stopReason: "tool_use",
+            }
+          : response("end_turn");
+      },
+      executeTool: async (name: string, toolCallId: string) => ({
+        name,
+        toolCallId,
+        content: null,
+        summary: `R${legacySent.length}`,
+        tokensUsed: 1,
+      }),
+      onProgress: () => undefined,
+      onTextChunk: () => undefined,
+      callLimitMessage: "calls",
+      tokenBudgetMessage: "tokens",
+    } as never);
+    expect(sent.map((messages) => messages.slice(1))).toEqual(legacySent);
+    expect(sent).toHaveLength(3);
+    expect(writes).toEqual(inputs.map((input) => ({ id, input })));
+    expect(
+      sent[2]!.filter(
+        ({ role }) => role === "assistant" || role === "tool_result",
+      ),
+    ).toEqual(
+      inputs.flatMap((input, index) => [
+        { role: "assistant", content: "", toolUses: [{ id, name, input }] },
+        {
+          role: "tool_result",
+          toolUseId: id,
+          content: `R${index + 1}`,
+          isError: false,
+        },
+      ]),
+    );
+  });
+
+  it("U2c: keeps callbacks and truncated results paired through a throw and an undeclared tool without retries", async () => {
+    const names = ["search_events", "search_events", "get_scene"];
+    const starts = vi.fn();
+    const results = vi.fn();
+    const execute = vi
+      .fn<MastraAgentToolBinding["execute"]>()
+      .mockResolvedValueOnce({
+        text: "a".repeat(200),
+        summary: "ok",
+        tokensUsed: 200,
+      })
+      .mockRejectedValueOnce(new Error("failed"));
+    const sent: AgentWireArgs[] = [];
+    await createMastraAgentRuntime().runTurn(
+      toolTurnInput(
+        async (args) => {
+          const name = names[sent.length];
+          sent.push(structuredClone(args));
+          return name
+            ? {
+                stopReason: "tool_use",
+                blocks: [{ type: "tool_use", id: "X", name, input: {} }],
+              }
+            : response("end_turn");
+        },
+        {
+          bindings: [{ name: "search_events", description: "test", execute }],
+          toolDefinitions: [TOOL_SNAPSHOT],
+          tokenBudget: 400,
+          countTokens: (text) => text.length,
+          onToolStart: starts,
+          onToolResult: results,
+        },
+      ),
+    );
+    expect(sent).toHaveLength(4);
+    expect(execute.mock.calls.map(([, ctx]) => ctx.toolCallId)).toEqual([
+      "X",
+      "X",
+    ]);
+    for (const callback of [starts, results]) {
+      expect(callback.mock.calls.map(([event]) => event)).toMatchObject(
+        names.map((toolName) => ({ toolName, toolCallId: "X" })),
+      );
+    }
+    expect(
+      sent[3]!.messages.filter((m) => m.role === "tool_result"),
+    ).toMatchObject([
+      {
+        toolUseId: "X",
+        content: `${"a".repeat(100)}...[truncated: 元 200 tokens]`,
+        isError: false,
+      },
+      { toolUseId: "X", content: "Error: failed", isError: true },
+      {
+        toolUseId: "X",
+        content: "Error: Tool not available this turn: get_scene",
+        isError: true,
+      },
+    ]);
+  });
+
+  it("U2c: memory turns keep provider IDs in storage, sends and audit", async () => {
+    const memoryMessageWrite = vi.fn(
+      async ({ messages }: { messages: unknown[] }) => JSON.stringify(messages),
+    );
+    const memory = new MemoryRuntimeOwner({
+      memoryMessageWrite,
+      memoryResourceRead: async () => '{"id":"resource"}',
+      memoryThreadRead: async () =>
+        '{"id":"thread","resourceId":"resource","title":"test"}',
+      memoryMessageRead: async () =>
+        '{"messages":[],"page":0,"perPage":10,"hasMore":false,"total":0}',
+    } as unknown as NativeMemoryBackend);
+    const { audit, events } = auditHarness(true);
+    const sent: AgentWireArgs[] = [];
+    const ids = ["u2c_original", "X", "X"];
+    const execute = vi.fn<MastraAgentToolBinding["execute"]>(async () => ({
+      text: "ok",
+      tokensUsed: 1,
+      summary: "ok",
+    }));
+    await memory.withTurn(
+      () => {},
+      (backend) =>
+        createMastraAgentRuntime().runTurn(
+          toolTurnInput(
+            async (args) => {
+              const id = ids[sent.length];
+              sent.push(structuredClone(args));
+              return id
+                ? {
+                    stopReason: "tool_use",
+                    blocks: [
+                      {
+                        type: "tool_use",
+                        id,
+                        name: TOOL_SNAPSHOT.name,
+                        input: { query: "a" },
+                      },
+                    ],
+                  }
+                : response("end_turn");
+            },
+            {
+              memory: {
+                backend,
+                projectId: "project",
+                chatSessionId: "thread",
+              },
+              audit,
+              bindings: [
+                { name: TOOL_SNAPSHOT.name, description: "test", execute },
+              ],
+              toolDefinitions: [TOOL_SNAPSHOT],
+              tokenBudget: 1000,
+              countTokens: (text) => text.length,
+            },
+          ),
+        ),
+    );
+    expect(execute.mock.calls.map(([, ctx]) => ctx.toolCallId)).toEqual(ids);
+    expect(sent).toHaveLength(4);
+    expect(memoryMessageWrite).toHaveBeenCalled();
+    for (const boundary of [memoryMessageWrite.mock.calls, sent, events]) {
+      const json = JSON.stringify(boundary);
+      expect(json).toContain("u2c_original");
+      expect(json).toContain('"X"');
+      expect(json).not.toMatch(/u2c_l\d+_\d+/);
+    }
+  });
+
   it("executes a selected tool, derives the step limit, caps its result, and reports the original token count", async () => {
     const sent: AgentWireArgs[] = [];
     const events: unknown[] = [];

@@ -47,6 +47,7 @@ function truncatedToolError(
 export function createMastraAgentTools(input: {
   readonly names: readonly string[];
   readonly bindings: readonly MastraAgentToolBinding[];
+  readonly providerIdsBySdkId?: ReadonlyMap<string, string>;
   readonly tokenBudget: number;
   readonly countTokens: (text: string) => number;
   readonly signal: AbortSignal;
@@ -90,7 +91,8 @@ export function createMastraAgentTools(input: {
             if (typeof context.agent?.toolCallId !== "string") {
               throw new Error("MASTRA_AGENT_TOOL_CALL_ID_MISSING");
             }
-            const toolCallId = context.agent.toolCallId;
+            const sdkId = context.agent.toolCallId;
+            const toolCallId = input.providerIdsBySdkId?.get(sdkId) ?? sdkId;
             const isStopped = () =>
               context.abortSignal?.aborted === true ||
               input.signal.aborted ||
