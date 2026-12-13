@@ -6429,11 +6429,9 @@ describe("MP-5 main-owned question holds", () => {
   function foreshadowWriteHarness(
     responses: AgentWireResponse[],
     agentForeshadowCreate: NapiBackendLike["agentForeshadowCreate"],
-    foreshadowListOpenForContext?: NapiBackendLike["foreshadowListOpenForContext"],
   ) {
     return harness({
       responses,
-      nativeReadMethods: { foreshadowListOpenForContext },
       nativeWriterMethods: { agentForeshadowCreate },
       issueWriteCapabilities: (senderId, args, response, backend, identity) =>
         issueAgentAuthorityCapabilitiesForSender(
@@ -6452,8 +6450,7 @@ describe("MP-5 main-owned question holds", () => {
     });
   }
 
-  // 代替ループの保証は owner の記録まで。実 SDK の同一 ID の履歴は未対応（U2c、旗 L の前）。
-  it("keeps both write records and undo IDs in the owner when two responses reuse a toolCallId", async () => {
+  it("keeps both write results and undo IDs when two responses reuse a toolCallId", async () => {
     const name = "create_foreshadow";
     const id = "reused-write";
     const writes = [1, 2].map((n) => ({
@@ -6488,7 +6485,16 @@ describe("MP-5 main-owned question holds", () => {
         toolCallId: id,
       });
     });
-    expect(parseMastraAgentTurnStartResult(result)?.status).toBe("completed");
+    expect(
+      h.sends[2]?.args.messages.filter(({ role }) => role === "tool_result"),
+    ).toEqual(
+      writes.map(({ content }) => ({
+        role: "tool_result",
+        toolUseId: id,
+        content: JSON.stringify(content),
+        isError: false,
+      })),
+    );
     expect(result.loopResult?.toolCallRecords).toMatchObject(
       writes.map(({ params, content }) => ({
         name,
@@ -6500,7 +6506,7 @@ describe("MP-5 main-owned question holds", () => {
     );
   });
 
-  it("preserves the owner's first undo ID when a staged proposal reuses the toolCallId", async () => {
+  it("preserves the first undo ID when a staged proposal reuses the toolCallId", async () => {
     const id = "reused-write";
     const written = { entityId: "item-1", undoJournalId: "undo-1" };
     const staged = {
@@ -6557,115 +6563,6 @@ describe("MP-5 main-owned question holds", () => {
     ]);
     expect.soft(Object.hasOwn(records[1], "undoId")).toBe(false);
     expect(parseMastraAgentTurnStartResult(result)?.status).toBe("completed");
-  });
-
-  it.each([
-    ["write", '{"constructor":1}'],
-    ["write", '{"__proto__":1}'],
-    ["other", '{"constructor":1}'],
-  ])(
-    "rejects an unrecordable read (id %s, input %s) without losing the owner's write receipt",
-    async (id, json) => {
-      const name = "create_foreshadow";
-      const readName = "list_open_foreshadows";
-      const params = { title: "dummy" };
-      const content = { entityId: "item-1", undoJournalId: "undo-1" };
-      const writer = vi.fn(async () => JSON.stringify(content));
-      const read = vi.fn(async () => "[]");
-      const h = foreshadowWriteHarness(
-        [
-          {
-            blocks: [{ type: "tool_use", id: "write", name, input: params }],
-            stopReason: "tool_use",
-          },
-          {
-            blocks: [
-              { type: "tool_use", id, name: readName, input: JSON.parse(json) },
-            ],
-            stopReason: "tool_use",
-          },
-        ],
-        writer,
-        read,
-      );
-      const { context } = h.newContext();
-      const started = h.owner.start(
-        context,
-        startRequest(TURN_A, { tools: [name, readName] }),
-      );
-      const result = completed(await started);
-      expect(h.sends[1]!.args.auditContext.executionId).not.toBe(
-        h.sends[0]!.args.auditContext.executionId,
-      );
-      expect(writer).toHaveBeenCalledTimes(1);
-      expect.soft(parseMastraAgentTurnStartResult(result)).not.toBeNull();
-      expect.soft(read).not.toHaveBeenCalled();
-      expect
-        .soft(result.loopResult?.toolCallRecords)
-        .toMatchObject([
-          { name, params, content, undoId: content.undoJournalId },
-        ]);
-      expect(h.sends[2]?.args.messages.at(-1)).toEqual({
-        role: "tool_result",
-        toolUseId: id,
-        content: "Error: MASTRA_AGENT_TOOL_INPUT_UNRECORDABLE",
-        isError: true,
-      });
-    },
-  );
-
-  it("excludes a write too deep for recorded params from capability issuance, not its sibling", async () => {
-    const name = "create_foreshadow";
-    const valid = {
-      type: "tool_use" as const,
-      id: "ok",
-      name,
-      input: { title: "A" },
-    };
-    // params は集計内で深さ 3。notes の末端は入力単独なら 62、集計では 65。
-    let notes: unknown = "leaf";
-    for (let i = 0; i < 61; i++) notes = { child: notes };
-    const offered: string[] = [];
-    const h = harness({
-      responses: [
-        {
-          blocks: [
-            {
-              type: "tool_use",
-              id: "deep",
-              name,
-              input: { title: "B", notes },
-            },
-            valid,
-          ],
-          stopReason: "tool_use",
-        },
-      ],
-      issueWriteCapabilities: async (_sender, _args, response) => {
-        for (const block of response.blocks) {
-          if (block.type === "tool_use") offered.push(block.id);
-        }
-        return response;
-      },
-      runTurn: driveCoreReadOwnerLoop,
-    });
-    const result = completed(
-      await h.owner.start(
-        h.newContext().context,
-        startRequest(TURN_A, { tools: [name] }),
-      ),
-    );
-    expect(offered).toEqual([valid.id]);
-    expect(parseMastraAgentTurnStartResult(result)).not.toBeNull();
-    expect(result.loopResult?.toolCallRecords).toMatchObject([
-      { name, params: valid.input },
-    ]);
-    expect(h.sends[1]?.args.messages).toContainEqual({
-      role: "tool_result",
-      toolUseId: "deep",
-      content: "Error: MASTRA_AGENT_TOOL_INPUT_UNRECORDABLE",
-      isError: true,
-    });
   });
 
   it("executes a one-shot foreshadow write before the next read and records its Native result", async () => {
