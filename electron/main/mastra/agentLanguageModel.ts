@@ -307,6 +307,7 @@ export function aliasLiveToolCalls(
   blocks: AgentWireBlock[],
   providerIdsBySdkId: Map<string, string>,
   responseNumber: number,
+  reservedPromptIds?: ReadonlySet<string>,
 ) {
   const sdkIds = new Map<string, string>();
   let position = 0;
@@ -320,6 +321,8 @@ export function aliasLiveToolCalls(
         id !== "" && (id.startsWith("u2c_") || providerIdsBySdkId.has(id))
           ? `u2c_l${responseNumber}_${position}`
           : id;
+      // 過去の元 ID と別名が衝突すると、SDK が過去の結果を今回の呼出しにも使う。
+      while (reservedPromptIds?.has(sdkId)) sdkId += "_";
       sdkIds.set(id, sdkId);
       providerIdsBySdkId.set(sdkId, id);
     }
@@ -332,11 +335,14 @@ export function aliasLiveToolCalls(
 function restoreProviderToolCallIds(
   messages: AgentWireMessage[],
   providerIdsBySdkId: ReadonlyMap<string, string>,
+  reservedPromptIds: Set<string>,
 ) {
   for (const message of messages) {
     if (message.role === "assistant") {
       for (const use of message.toolUses ?? []) {
-        use.id = providerIdsBySdkId.get(use.id) ?? use.id;
+        const providerId = providerIdsBySdkId.get(use.id);
+        if (providerId !== undefined) use.id = providerId;
+        else if (use.id.startsWith("u2c_")) reservedPromptIds.add(use.id);
       }
     } else if (message.role === "tool_result") {
       message.toolUseId =
@@ -909,7 +915,7 @@ export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   readonly priorToolUses?: readonly AgentWireToolUse[];
   /** 再入時は検証済みの完了段の次から採番する。 */
   readonly priorToolResponseCount?: number;
-  /** memory を使わない turn で tool adapter と共有する SDK ID → 元 ID。 */
+  /** turn 内で tool adapter・段照合・記憶の保存と共有する SDK ID → 元 ID。 */
   readonly providerIdsBySdkId?: Map<string, string>;
   /** Summary roles receive their route from Main, independent of the SDK call's options. */
   readonly fixedRequestOptions?: AgentGrimodexOptions;
@@ -943,6 +949,7 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     doStreamCalls: 0,
   };
   const { providerIdsBySdkId } = options;
+  const reservedPromptIds = new Set<string>();
   let toolResponseNumber = options.priorToolResponseCount ?? 0;
   let sendIndex = 0;
   let previous: AgentPreviousSendObservation | null = null;
@@ -967,7 +974,11 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     assertSupportedCallOptions(callOptions);
     const messages = promptToWireMessages(callOptions.prompt, originalToolUses);
     if (providerIdsBySdkId)
-      restoreProviderToolCallIds(messages, providerIdsBySdkId);
+      restoreProviderToolCallIds(
+        messages,
+        providerIdsBySdkId,
+        reservedPromptIds,
+      );
     const tools = restoreTools(callOptions.tools, snapshot);
 
     const auditRequest = buildAuditRequest({
@@ -1054,6 +1065,7 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
           raw.blocks,
           providerIdsBySdkId,
           ++toolResponseNumber,
+          reservedPromptIds,
         );
       const response = live ? { ...forAudit, blocks: live.sdkBlocks } : raw;
       for (const block of response.blocks) {

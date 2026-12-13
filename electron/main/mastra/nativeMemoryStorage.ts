@@ -1,3 +1,4 @@
+import type { MastraDBMessage } from "@mastra/core/agent";
 import {
   assertActiveObservationsApplied,
   MemoryStorage,
@@ -176,6 +177,51 @@ export class NativeMemoryStorage extends MemoryStorage {
   private readonly replySeedDigests = new Map<string, string>();
   private readonly cursorGenerations = new Map<string, string>();
 
+  // null は過去の行。今回の行は SDK の原本と保存後の返り値のどちらも書き戻され得る。
+  private readonly writtenCallIds = new Map<
+    string,
+    { parts: string[]; legacy: string[] } | null
+  >();
+
+  private providerContent(id: string, content?: MastraDBMessage["content"]) {
+    const ids = this.providerIdsBySdkId;
+    const row = this.writtenCallIds.get(id);
+    if (!ids || !content || row === null) return content;
+    const written = row ?? { parts: [], legacy: [] };
+    this.writtenCallIds.set(id, written);
+    const project = <T extends { toolCallId: string }>(
+      call: T,
+      calls: string[],
+      index: number,
+    ) => {
+      // 元 ID 自体が別の呼出しの別名と一致しても、保存済みの位置で二度引かない。
+      if (calls[index] === call.toolCallId) return call;
+      const toolCallId = ids.get(call.toolCallId) ?? call.toolCallId;
+      calls[index] = toolCallId;
+      return { ...call, toolCallId };
+    };
+    let index = 0;
+    const copy = { ...content };
+    if (content.parts)
+      copy.parts = content.parts.map((part) =>
+        part.type === "tool-invocation"
+          ? {
+              ...part,
+              toolInvocation: project(
+                part.toolInvocation,
+                written.parts,
+                index++,
+              ),
+            }
+          : part,
+      );
+    if (content.toolInvocations)
+      copy.toolInvocations = content.toolInvocations.map((call, i) =>
+        project(call, written.legacy, i),
+      );
+    return copy;
+  }
+
   private observationMessageHints(
     messageId: string,
     threadId: string | undefined,
@@ -224,8 +270,12 @@ export class NativeMemoryStorage extends MemoryStorage {
         this.replySeedDigests.set(row.id, row.observationSeedDigest);
         delete row.observationSeedDigest;
       }
-      if (typeof row.id === "string" && typeof row.threadId === "string")
-        this.storedMessageThreads.set(row.id, row.threadId);
+      if (typeof row.id === "string") {
+        if (!this.writtenCallIds.has(row.id))
+          this.writtenCallIds.set(row.id, null);
+        if (typeof row.threadId === "string")
+          this.storedMessageThreads.set(row.id, row.threadId);
+      }
     });
   }
 
@@ -241,6 +291,7 @@ export class NativeMemoryStorage extends MemoryStorage {
       readonly threadId: string;
       readonly onUnavailable: () => void;
     },
+    private readonly providerIdsBySdkId?: ReadonlyMap<string, string>,
   ) {
     super();
   }
@@ -404,16 +455,17 @@ export class NativeMemoryStorage extends MemoryStorage {
           const isInjected = (
             message as typeof message & { isInjected?: boolean }
           ).isInjected;
+          const content = this.providerContent(message.id, message.content);
           return {
             id: message.id,
             threadId: message.threadId,
             role: message.role,
             createdAt: isoDate(message.createdAt),
-            content: message.content,
+            content,
             ...this.observationMessageHints(
               message.id,
               message.threadId,
-              message.content,
+              content,
             ),
             ...(this.storedMessageThreads.has(message.id)
               ? { previouslyStored: true }
@@ -431,15 +483,18 @@ export class NativeMemoryStorage extends MemoryStorage {
     >(
       await this.backend.memoryMessageWrite({
         operation: "update",
-        messages: args.messages.map(({ id, content }) => ({
-          id,
-          content,
-          ...this.observationMessageHints(
+        messages: args.messages.map(({ id, content: sdkContent }) => {
+          const content = this.providerContent(id, sdkContent);
+          return {
             id,
-            this.storedMessageThreads.get(id),
             content,
-          ),
-        })),
+            ...this.observationMessageHints(
+              id,
+              this.storedMessageThreads.get(id),
+              content,
+            ),
+          };
+        }),
       }),
     );
   }

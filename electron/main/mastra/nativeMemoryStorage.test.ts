@@ -153,6 +153,65 @@ describe("NativeMemoryStorage", () => {
     }
   });
 
+  it("restores only invocation IDs once across save, update and byId writeback", async () => {
+    const { backend } = mockedStorage();
+    const alias = "u2c_l2_0";
+    const storage = new NativeMemoryStorage(
+      backend,
+      "p1",
+      undefined,
+      undefined,
+      new Map([
+        ["X", "X"],
+        [alias, "X"],
+        ["u2c_l3_0", alias],
+      ]),
+    );
+    function row(ids: string[]): MastraDBMessage {
+      const toolInvocations = ids.map((toolCallId) => ({
+        state: "result" as const,
+        toolName: "lookup",
+        toolCallId,
+        args: { toolCallId: alias },
+        result: { toolCallId: alias },
+      }));
+      return {
+        id: "live",
+        threadId: "t1",
+        role: "assistant",
+        createdAt: new Date(0),
+        content: {
+          format: 2,
+          parts: toolInvocations.map((toolInvocation) => ({
+            type: "tool-invocation",
+            toolInvocation,
+          })),
+          toolInvocations,
+        },
+      };
+    }
+    const sdk = row(["X", alias, "u2c_l3_0"]);
+    const stored = row(["X", "X", alias]);
+    const page = json({ messages: [stored] });
+    vi.mocked(backend.memoryMessageRead).mockResolvedValue(page);
+    const write = vi
+      .mocked(backend.memoryMessageWrite)
+      .mockResolvedValueOnce(page)
+      .mockResolvedValue(json([stored]));
+    const saved = await storage.saveMessages({ messages: [sdk] });
+    const read = await storage.listMessagesById({ messageIds: [sdk.id] });
+    for (const messages of [[sdk], saved.messages, read.messages]) {
+      await storage.updateMessages({ messages });
+    }
+    expect(sdk).toEqual(row(["X", alias, "u2c_l3_0"]));
+    expect(write.mock.calls).toHaveLength(4);
+    for (const [payload] of write.mock.calls) {
+      expect(payload).toMatchObject({
+        messages: [{ content: stored.content }],
+      });
+    }
+  });
+
   it("preserves thread and resource metadata including the SDK string cursor", async () => {
     const { storage, backend } = mockedStorage();
     const timestamp = "2026-11-27T00:00:00.000Z";
