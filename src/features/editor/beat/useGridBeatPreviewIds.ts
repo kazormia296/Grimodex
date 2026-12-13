@@ -77,11 +77,9 @@ export function useGridBeatPreviewIds(
         unplacedBeatIds,
       });
     }
-    void read()
-      .catch(() => {
-        // 読めない時は番号なしのままにし、位置での編集を許さない。
-      })
-      .finally(cancel);
+    void read().catch(() => {
+      // 読めない時は番号なしのままにし、位置での編集を許さない。
+    });
     return cancel;
   }, [sceneId, projectId, unplaced, revision]);
 }
