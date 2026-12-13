@@ -7005,6 +7005,77 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       updatedAt: "2026-12-08T00:00:00Z",
     };
 
+    const beats = {
+      ...payload,
+      patch: { unplacedBeatsDoc: "[]", unplacedBeatPreview: null },
+      baseVersion: 0,
+      bumpVersion: true,
+      expectedFields: {
+        liveSceneFileBacked: false,
+        sceneIncarnationId: "inc-1",
+      },
+    };
+
+    it.each([false, true])(
+      "passes the live scene condition through to Native (file backed: %s)",
+      async (liveSceneFileBacked) => {
+        const { backend, calls } = fakeBackend();
+        const guarded = {
+          ...beats,
+          expectedFields: { ...beats.expectedFields, liveSceneFileBacked },
+        };
+        expect(
+          await dispatchInvoke(
+            "tree_node_patch",
+            { payload: guarded },
+            { backend, shell: noShell },
+          ),
+        ).toMatchObject({ ok: true });
+        expect(calls).toEqual([{ method: "treeNodePatch", args: [guarded] }]);
+      },
+    );
+
+    it.each([
+      { expectedFields: { liveSceneFileBacked: false } },
+      { expectedFields: { sceneIncarnationId: "inc-1" } },
+      { expectedFields: { ...beats.expectedFields, sceneIncarnationId: "" } },
+      { expectedFields: { ...beats.expectedFields, sceneIncarnationId: null } },
+      { expectedFields: { ...beats.expectedFields, sceneIncarnationId: 42 } },
+      {
+        expectedFields: { ...beats.expectedFields, liveSceneFileBacked: null },
+      },
+      {
+        expectedFields: {
+          ...beats.expectedFields,
+          liveSceneFileBacked: "false",
+        },
+      },
+      { baseVersion: undefined },
+      { baseVersion: -1 },
+      { bumpVersion: false },
+      { patch: { title: "other" } },
+      { patch: { ...beats.patch, content: "other" } },
+      { patch: { unplacedBeatsDoc: "[]" } },
+      { patch: { unplacedBeatPreview: null } },
+      { patch: { ...beats.patch, unplacedBeatsDoc: "{}" } },
+      { patch: { ...beats.patch, unplacedBeatsDoc: "[" } },
+      { patch: { ...beats.patch, unplacedBeatsDoc: [] } },
+      { patch: { ...beats.patch, unplacedBeatPreview: 0 } },
+    ])(
+      "rejects an invalid guarded beat patch (%j) before Native",
+      async (invalid) => {
+        const { backend, calls } = fakeBackend();
+        expect(
+          await dispatchInvoke(
+            "tree_node_patch",
+            { payload: { ...beats, ...invalid } },
+            { backend, shell: noShell },
+          ),
+        ).toMatchObject({ ok: false });
+        expect(calls).toHaveLength(0);
+      },
+    );
+
     it("passes optional text expectations through to Native", async () => {
       const { backend, calls } = fakeBackend();
       const guarded = {

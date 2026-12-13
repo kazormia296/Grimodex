@@ -110,12 +110,33 @@ interface Persisted {
   rebasedBaseVersion?: number;
 }
 
+interface BeatsRow {
+  version: number;
+  unplacedBeatsDoc: string;
+  sourceUri: string | null;
+  sceneIncarnationId: string;
+}
+
 interface Renderer {
+  createNode: (data: Record<string, string>) => Promise<unknown>;
+  deleteNode: (id: string, projectId: string) => Promise<unknown>;
   persistSceneBody: (
     id: string,
     doc: unknown,
     options: Record<string, unknown>,
   ) => Promise<Persisted>;
+  saveSceneBeatsOnly: (
+    id: string,
+    payload: {
+      projectId: string;
+      baseVersion: number;
+      unplacedBeatsDoc: string;
+      expectedTarget: {
+        liveSceneFileBacked: boolean;
+        sceneIncarnationId: string;
+      };
+    },
+  ) => Promise<{ contentVersion: number }>;
   loadSceneFull: (
     id: string,
   ) => Promise<{ content: string; unplacedBeatsDoc: string; version: number }>;
@@ -190,6 +211,11 @@ async function openSampleScene() {
   const body = await load<Renderer>("@/features/editor/persistSceneBody");
   return {
     sceneId: rows[0]!.id,
+    projectId: seeded.projectId,
+    route,
+    createNode: api.createNode,
+    deleteNode: api.deleteNode,
+    saveSceneBeatsOnly: api.saveSceneBeatsOnly,
     updateNode: api.updateNode,
     loadSceneFull: api.loadSceneFull,
     persistSceneBody: body.persistSceneBody,
@@ -208,6 +234,74 @@ const body = (text: string) =>
     type: "doc",
     content: [{ type: "paragraph", content: [{ type: "text", text }] }],
   });
+
+it("saveSceneBeatsOnly rejects a replaced or archived DB scene even at the same version", async () => {
+  const w = await openSampleScene();
+  const id = "beats-target";
+  const projectId = w.projectId;
+  const create = () =>
+    w.createNode({
+      id,
+      projectId,
+      nodeType: "scene",
+      title: "A",
+      sortOrder: "a0",
+    });
+  const read = async () => {
+    const { rows } = ok<{ rows: BeatsRow[] }>(
+      await w.route("db_execute", {
+        sql: `SELECT t.version, t.unplaced_beats_doc AS unplacedBeatsDoc,
+                     t.source_uri AS sourceUri, b.scene_incarnation_id AS sceneIncarnationId
+                FROM tree_nodes t JOIN narrative_scene_scope_bindings b
+                  ON b.project_id = t.project_id AND b.scene_id = t.id
+               WHERE t.project_id = ? AND t.id = ? AND t.node_type = 'scene'`,
+        params: [projectId, id],
+        method: "all",
+      }),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.sourceUri).toBeNull();
+    expect(rows[0]!.sceneIncarnationId).toBeTruthy();
+    return rows[0]!;
+  };
+  const save = (from: BeatsRow, unplacedBeatsDoc: string) =>
+    w.saveSceneBeatsOnly(id, {
+      projectId,
+      baseVersion: from.version,
+      unplacedBeatsDoc,
+      expectedTarget: {
+        liveSceneFileBacked: false,
+        sceneIncarnationId: from.sceneIncarnationId,
+      },
+    });
+
+  await create();
+  const original = await read();
+  await w.deleteNode(id, projectId);
+  await create();
+  const current = await read();
+  expect(current.version).toBe(original.version);
+  expect(current.sceneIncarnationId).not.toBe(original.sceneIncarnationId);
+  const beats = JSON.stringify([
+    ...JSON.parse(current.unplacedBeatsDoc),
+    { id: "x", content: [{ text: "x" }] },
+  ]);
+  await expect(save(original, beats)).rejects.toThrow(
+    /^TREE_NODE_VERSION_MISMATCH:/,
+  );
+  expect(await read()).toEqual(current);
+  await expect(save(current, beats)).resolves.toMatchObject({
+    contentVersion: current.version + 1,
+  });
+  const saved = await read();
+  expect(saved.unplacedBeatsDoc).toBe(beats);
+  await w.updateNode(id, { archivedAt: "2026-12-13T00:00:00Z" });
+  expect((await read()).version).toBe(saved.version);
+  await expect(save(saved, "[]")).rejects.toThrow(
+    /^TREE_NODE_VERSION_MISMATCH:/,
+  );
+  expect(await read()).toEqual(saved);
+});
 
 describe("saving a scene body after a date change (real Main and N-API)", () => {
   it("retries once only while the body and beats are what the screen last saw", async () => {
