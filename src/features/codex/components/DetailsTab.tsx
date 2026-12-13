@@ -5,7 +5,6 @@ import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
 import {
   summaryLF,
-  summaryPlain,
   summaryPlainOrNull,
 } from "@/../electron/shared/summaryDocument";
 import { CodexContentEditor } from "./CodexContentEditor";
@@ -73,8 +72,10 @@ interface DetailsTabProps {
   entry: CodexEntry;
   summaryOwner: SynopsisContentOwner;
   draftContextModeRef: React.RefObject<string>;
-  /** Base の表示用の平文。保存行の生値は entry.summary。 */
+  /** Base の表示用の平文。 */
   summary: string;
+  /** 表示中の概要を読み出した行が空の文書だったか。 */
+  summaryFromBlankDoc?: boolean;
   onSummaryChange: (value: string) => void;
   onContentChange: (
     content: string,
@@ -106,6 +107,7 @@ export function DetailsTab({
   summaryOwner,
   draftContextModeRef,
   summary,
+  summaryFromBlankDoc,
   onSummaryChange,
   onContentChange,
   onExternalSync,
@@ -939,8 +941,7 @@ export function DetailsTab({
 
   // プレビューsummary（プレビューモードのみ）
   const baseSummary = summary;
-  const summaryEmpty =
-    summary === "" && !(entry.summary && summaryPlain(entry.summary) === "");
+  const summaryEmpty = summary === "" && !summaryFromBlankDoc;
   const previewSummary =
     isPreviewMode && previewResolvedState != null
       ? previewResolvedState.summary
@@ -1112,7 +1113,7 @@ export function DetailsTab({
               )}
             </p>
             {baseSummary && (
-              <p className="mt-0.5 text-[11px] text-muted-foreground">
+              <p className="mt-0.5 whitespace-pre-wrap text-[11px] text-muted-foreground">
                 Base: {baseSummary}
               </p>
             )}
@@ -1128,7 +1129,7 @@ export function DetailsTab({
               placeholder={t("codex.detail.phaseSummaryPlaceholder")}
             />
             {baseSummary && (
-              <p className="mt-0.5 text-[11px] text-muted-foreground">
+              <p className="mt-0.5 whitespace-pre-wrap text-[11px] text-muted-foreground">
                 Base: {baseSummary}
               </p>
             )}
