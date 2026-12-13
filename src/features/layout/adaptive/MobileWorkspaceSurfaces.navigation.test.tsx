@@ -25,6 +25,7 @@ const selectResult = vi.hoisted(() => vi.fn());
 const toastInfo = vi.hoisted(() => vi.fn());
 const toastError = vi.hoisted(() => vi.fn());
 const getCodexEntry = vi.hoisted(() => vi.fn());
+const updateCodexEntry = vi.hoisted(() => vi.fn());
 const originalCreateNode = useTreeStore.getState().createNode;
 const originalDeleteNode = useTreeStore.getState().deleteNode;
 const originalMoveNode = useTreeStore.getState().moveNode;
@@ -53,7 +54,7 @@ vi.mock("sonner", () => ({
 
 vi.mock("@/features/codex/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/features/codex/api")>();
-  return { ...actual, getCodexEntry };
+  return { ...actual, getCodexEntry, updateCodexEntry };
 });
 
 vi.mock("@/features/commandCenter/CommandCenterResultsPanel", () => ({
@@ -522,9 +523,14 @@ describe("ConnectedMobileWorkspaceSurface", () => {
   });
 
   it("persists phone Codex type and summary edits atomically through the canonical store path", async () => {
-    const saveTypeAndSummary = vi.fn().mockResolvedValue(true);
+    const edits = { type: "location", summary: "新しい要約" };
+    const saveTypeAndSummary = vi.fn().mockResolvedValue({
+      status: "saved",
+      seen: { ...edits, version: 4 },
+    });
     const entry = {
       id: "codex-edit",
+      version: 3,
       projectId: "project-mobile",
       type: "character",
       name: "葵",
@@ -556,11 +562,46 @@ describe("ConnectedMobileWorkspaceSurface", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
 
     await waitFor(() => {
-      expect(saveTypeAndSummary).toHaveBeenCalledWith("codex-edit", {
-        type: "location",
-        summary: "新しい要約",
+      expect(saveTypeAndSummary).toHaveBeenCalledWith("codex-edit", edits, {
+        version: 3,
+        type: "character",
+        summary: "主人公",
       });
     });
+  });
+
+  it("保存時点の一覧の版で書き、行が返らなければ欄に失敗を伝える", async () => {
+    const seen = { type: "character", summary: null, version: 7 };
+    const entry = { ...seen, id: "codex-edit", name: "葵", version: 3 };
+    const saveTypeAndSummary = vi.fn(originalSaveTypeAndSummary);
+    useCodexStore.setState({
+      entries: [entry],
+      selectedEntry: entry,
+      saveTypeAndSummary,
+    } as never);
+    render(
+      <ConnectedMobileWorkspaceSurface
+        surface="codex"
+        onOpenSettings={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "要約" }), {
+      target: { value: " 新しい要約 " },
+    });
+    act(() => {
+      useCodexStore.setState({ entries: [{ ...entry, ...seen }] } as never);
+    });
+    updateCodexEntry.mockResolvedValueOnce(undefined);
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    const edits = { type: "character", summary: "新しい要約" };
+    expect(updateCodexEntry).toHaveBeenCalledWith(
+      "project-mobile",
+      entry.id,
+      edits,
+      { baseVersion: 7 },
+    );
+    expect(saveTypeAndSummary).toHaveBeenCalledWith(entry.id, edits, seen);
   });
 
   it("clears a Codex request when the search result no longer exists", async () => {
