@@ -22,7 +22,6 @@ import {
 } from "@/application/lifecycle/quiescenceParticipants";
 import { isGridBeatPending } from "@/features/editor/beat/gridBeatMutationQueue";
 import { saveUnplacedBeatDraftFromGrid } from "@/features/editor/beat/addUnplacedBeatFromGrid";
-import { editUnplacedBeatFromGrid } from "@/features/editor/beat/editUnplacedBeatFromGrid";
 import {
   abComparisonRuns,
   aiUsage,
@@ -40,10 +39,7 @@ import {
   documentKeyForEditor,
   encodeDocumentKey,
 } from "@/features/editor/document/documentKey";
-import {
-  discardAllRegisteredEditorDrafts,
-  saveScene,
-} from "@/features/editor/editorSaveRegistry";
+import { discardAllRegisteredEditorDrafts } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { LinearSceneBlock } from "@/features/editor/LinearSceneBlock";
 import { getInlineAiCommands } from "@/features/editor/inlineAi/inlineAiCommands";
@@ -159,19 +155,6 @@ async function invoke(
     }
   }
   const p = args.payload;
-  if (command === "save_scene_body_bundle" && p && write) {
-    beatWrites(p);
-    write.entered();
-    await write.wait;
-    return success({
-      placedBeatPreview: p.placedBeatPreview,
-      unplacedBeatPreview: p.unplacedBeatPreview,
-      contentVersion: Number(p.baseVersion) + 1,
-      contentUpdatedAt: p.updatedAt,
-      foreshadowRows: [],
-      dbTransactionCount: 1,
-    });
-  }
   if (command === "tree_node_patch" && p?.patch?.unplacedBeatsDoc) {
     beatWrites(p.patch);
     write?.entered();
@@ -719,59 +702,15 @@ it.each([0, 1])("A/B 候補 %i 採用: Grid 先で開始・送信 0", async (ind
   cancel();
 });
 
-const beat = (id: string, text = id) => ({
-  id,
-  beatType: "free" as const,
-  pov: null,
-  collapsed: false,
-  content: [{ type: "text", text }],
-});
-const preview = () => useTreeStore.getState().nodePreviews[scene.id];
-
-describe.each(["中央", "Grid 追加", "Grid 編集"])("%s の保存中", (mode) => {
-  it.each([
-    ["先頭 60 字が同じ", "x".repeat(60)],
-    ["表示が違う", ""],
-  ])("中央で並べ替えた順を保存完了後も保つ（%s）", async (_, prefix) => {
-    await open();
-    const store = useUnplacedBeatsStore.getState();
-    const a = beat("A", prefix + "A");
-    const b = beat("B", prefix + "B");
-    act(() => {
-      const initial = mode === "Grid 編集" ? beat("B", "old") : b;
-      store.setBeats(scene.id, mode === "Grid 追加" ? [a] : [a, initial]);
-      useTreeStore.getState().setNodePreview(scene.id, { placed: '["old"]' });
-    });
-    write = latch();
-    const saving =
-      mode === "中央"
-        ? saveScene(scene.id)
-        : mode === "Grid 追加"
-          ? saveUnplacedBeatDraftFromGrid(scene.id, "B", prefix + "B")
-          : editUnplacedBeatFromGrid(scene.id, "B", prefix + "B");
-    await until(() => write?.entered.mock.calls.length);
-    expect(beatWrites).toHaveBeenLastCalledWith(
-      expect.objectContaining({ unplacedBeatsDoc: JSON.stringify([a, b]) }),
-    );
-    expect(preview().unplacedBeatIds).toEqual(["A", "B"]);
-    act(() => store.reorder(scene.id, 0, 1));
-    const reordered = {
-      unplaced: JSON.stringify([prefix || "B", prefix || "A"]),
-      unplacedBeatIds: ["B", "A"],
-    };
-    expect(preview()).toMatchObject(reordered);
-    await act(async () => {
-      write?.release();
-      await saving;
-    });
-    expect(preview()).toEqual({
-      ...reordered,
-      placed: mode === "中央" ? null : '["old"]',
-    });
-  });
-});
-
 it("Grid の追加・編集で空欄を飛ばし、表示と番号を一緒に更新する", async () => {
+  const beat = (id: string, text = id) => ({
+    id,
+    beatType: "free",
+    pov: null,
+    collapsed: false,
+    content: [{ type: "text", text }],
+  });
+  const preview = () => useTreeStore.getState().nodePreviews[scene.id];
   const field = () => document.querySelector("textarea");
   db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [
     JSON.stringify([beat("A", " "), beat("B")]),

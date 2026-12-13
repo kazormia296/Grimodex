@@ -119,7 +119,6 @@ export async function editUnplacedBeatFromGrid(
       unplacedBeatsDoc,
     });
 
-    if (store.getBeats(sceneId) !== beats) return;
     useTreeStore.getState().setNodePreview(sceneId, {
       unplaced: unplacedBeatPreview,
       unplacedBeatIds,

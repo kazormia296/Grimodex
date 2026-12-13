@@ -7,7 +7,6 @@ import {
 } from "@/lib/perfLog";
 import { countSceneBodyChars } from "@/features/editor/charCountForBody";
 import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
-import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import {
   saveSceneContentInner,
   type DerivedPreviews,
@@ -439,8 +438,6 @@ export async function persistSceneBody(
   options: PersistSceneBodyOptions,
 ): Promise<PersistedSceneBody> {
   const { projectId } = useTreeStore.getState();
-  // 未読込なら undefined 同士で比べる。getBeats はその都度別の空配列を返す。
-  const beatsAtStart = useUnplacedBeatsStore.getState().sceneBeats[id];
   const workspaceIdentity = getCurrentWorkspaceIdentity();
 
   const fileBackedUri = useTreeStore
@@ -784,10 +781,8 @@ export async function persistSceneBody(
     markStart("editor.coreSave.treeMirror");
     useTreeStore.getState().setNodePreview(id, {
       placed: placedBeatPreview ?? null,
-      ...(useUnplacedBeatsStore.getState().sceneBeats[id] === beatsAtStart && {
-        unplaced: unplacedBeatPreview ?? null,
-        unplacedBeatIds,
-      }),
+      unplaced: unplacedBeatPreview ?? null,
+      unplacedBeatIds,
     });
     markEnd("editor.coreSave.treeMirror");
     // Deferred body-mention scan — does not block the save response

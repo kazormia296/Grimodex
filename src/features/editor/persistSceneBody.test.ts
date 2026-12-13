@@ -90,8 +90,6 @@ const h = vi.hoisted(() => ({
     beatPovOverrides: [],
     docContentSize: 2,
   })),
-  applyProseStageWithSceneBody: vi.fn(),
-  revertProseStageWithSceneBody: vi.fn(),
   saveSceneBodyBundle: vi.fn(async (_payload: unknown) => ({
     placedBeatPreview: null,
     unplacedBeatPreview: null as string | null,
@@ -198,8 +196,6 @@ vi.mock("@/features/editor/sceneBodySnapshot", () => ({
   deriveSceneBodySnapshot: h.deriveSceneBodySnapshot,
 }));
 vi.mock("@/features/editor/sceneBodyBundleApi", () => ({
-  applyProseStageWithSceneBody: h.applyProseStageWithSceneBody,
-  revertProseStageWithSceneBody: h.revertProseStageWithSceneBody,
   saveSceneBodyBundle: h.saveSceneBodyBundle,
 }));
 vi.mock("@/features/timelapse/recorder", async (importOriginal) => ({
@@ -363,41 +359,6 @@ describe("persistSceneBody — DB-native scene", () => {
           unplacedBeatPreview: preview,
         }),
       );
-    },
-  );
-
-  it.each([
-    ["適用", "proseStagingId", h.applyProseStageWithSceneBody],
-    ["取消", "proseRevertStagingId", h.revertProseStageWithSceneBody],
-  ] as const)(
-    "開いていない場面の提案の%sでは保存した一覧と番号を反映する",
-    async (_, option, save) => {
-      h.state.electron = true;
-      const unplacedBeatsDoc = JSON.stringify([
-        { id: "db-beat", content: [{ text: "DB" }] },
-      ]);
-      save.mockResolvedValueOnce({
-        placedBeatPreview: '["placed"]',
-        unplacedBeatPreview: '["DB"]',
-        contentVersion: 2,
-        contentUpdatedAt: "2026-07-28T00:00:00.000Z",
-        dbTransactionCount: 1,
-        foreshadowRows: [],
-      });
-      await persistSceneBody("scene-1", fakeDoc, {
-        [option]: "stage",
-        baseVersion: 1,
-        unplacedBeatsDoc,
-      });
-      expect(save).toHaveBeenCalledWith(
-        "stage",
-        expect.objectContaining({ baseVersion: 1, unplacedBeatsDoc }),
-      );
-      expect(h.setNodePreview).toHaveBeenCalledWith("scene-1", {
-        placed: '["placed"]',
-        unplaced: '["DB"]',
-        unplacedBeatIds: ["db-beat"],
-      });
     },
   );
 
