@@ -508,7 +508,10 @@ import {
   _resetRetainedEditorRecoveryDraftsForTests,
   announcePersistedBinding,
   collectEditorRecoveryDrafts,
+  draftScope,
+  hasRetainedRecoveryDraftForDocument,
   registerPersistedBindingHandler,
+  retainedDraftFor,
   saveScene,
   unregisterPersistedBindingHandler,
   type PersistedPeerContext,
@@ -3656,7 +3659,9 @@ describe("linear：本文の無い保存の完了通知", () => {
     expect(harness.toasts).toContainEqual(saveFailed);
   }, 30_000);
 
-  it("打った後に届いても版を進めず、打った文は下書きに残る", async () => {
+  const sceneDraft = () => retainedDraftFor(SPLIT_KEY, draftScope(PROJECT_ID));
+
+  async function closeLinearWithRejectedSave() {
     const { linear, linearView, finishSave } =
       await openLinearWhileClosedPaneSaves();
     await typeInSingle(linear, "[new]");
@@ -3666,14 +3671,104 @@ describe("linear：本文の無い保存の完了通知", () => {
     expect(linear.getText()).toBe("start.[new]");
     expect(harness.toasts).toContainEqual(saveFailed);
 
-    // 画面を閉じても打った文は下書きに残り、全部の保存（アプリの終了など）は失敗する。
     await act(async () => linearView.unmount());
+  }
+
+  it("打った後に届いても版を進めず、打った文は下書きに残る", async () => {
+    await closeLinearWithRejectedSave();
+    // 画面を閉じても打った文は下書きに残り、全部の保存（アプリの終了など）は失敗する。
     expect(collectEditorRecoveryDrafts()).toContainEqual(
       expect.objectContaining({ plainText: "start.[new]" }),
     );
+    expect(hasRetainedRecoveryDraftForDocument(SPLIT_KEY)).toBe(true);
+    expect(retainedDraftFor(SPLIT_KEY, draftScope("other"))).toBeUndefined();
+    expect(sceneDraft()).toMatchObject({
+      plainText: "start.[new]",
+      base: { version: 0 },
+    });
     await act(async () => {
       await expect(flushAllAutoSaves()).rejects.toThrow();
     });
+  }, 30_000);
+
+  it.each(["restoreDraft", "openSavedBody"] as const)(
+    "中央で開き直して %s を選ぶと、linear の古い版で再試行しない",
+    async (choice) => {
+      await closeLinearWithRejectedSave();
+      const index = harness.editors.length;
+      // 最初の SplitHarness に中央を戻す。別の pane は作らない。
+      act(() =>
+        useTabStore.setState({
+          isLinearMode: false,
+          tabs: [sceneTab(SCENE_ID)],
+          activeTabId: SCENE_ID,
+        }),
+      );
+      const restore = await screen.findByText("sceneLoad.restoreDraft");
+      const saved = screen.getByText("sceneLoad.openSavedBody");
+      if (choice === "restoreDraft") {
+        fireEvent.click(restore);
+        await loadedEditor(index, "start.[new]");
+        expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+          { documentKey: SPLIT_KEY, domain: "tree", opType: "tree.update" },
+        ]);
+        // 帯が出た後、控えを消して退役保存を取り消す effect まで待つ。
+        await waitFor(() => expect(sceneDraft()).toBeUndefined());
+      } else {
+        fireEvent.click(saved);
+        await loadedEditor(index, "start.[old]");
+        expect(collectEditorRecoveryDrafts()).toContainEqual(
+          expect.objectContaining({ plainText: "start.[new]" }),
+        );
+      }
+      const oldAttempts = () =>
+        harness.saves.filter(
+          (s) => s.baseVersion === 0 && s.text === "start.[new]",
+        );
+      const before = oldAttempts().length;
+      expect(before).toBeGreaterThan(0);
+      await act(async () => {
+        // 帯または一時停止で全体の保存は失敗しうる。退役分の書込みだけを数える。
+        await flushAllAutoSaves().catch((error: unknown) => {
+          expect(error).toBeInstanceOf(AggregateError);
+        });
+      });
+      expect(oldAttempts()).toHaveLength(before);
+      expect(dbText()).toBe("start.[old]");
+      expect(harness.rows[SCENE_ID]!.version).toBe(1);
+    },
+    30_000,
+  );
+
+  it("linear の保存中に中央で開くと、成功を待って下書きの選択なしで読める", async () => {
+    const { linear, view } = await openLinearScene();
+    const release = holdSaves("start.[new]");
+    await typeInSingle(linear, "[new]");
+    await waitFor(() => expect(harness.requests).toBe(1));
+    view.unmount();
+    expect(hasRetainedRecoveryDraftForDocument(SPLIT_KEY)).toBe(true);
+    showScenes();
+    expect(harness.editors[1]?.isEditable).toBe(false);
+    expect(dbText()).toBe("start.");
+    await release();
+    await loadedEditor(1, "start.[new]");
+    expect(screen.queryByText("sceneLoad.restoreDraft")).toBeNull();
+    expect(dbText()).toBe("start.[new]");
+    expect(sceneDraft()).toBeUndefined();
+    expect(collectEditorRecoveryDrafts()).toEqual([]);
+  }, 30_000);
+
+  it("linear の AI 差分が保留中なら、書き出しにだけ下書きを残す", async () => {
+    const { linear, view } = await openLinearScene();
+    await typeInSingle(linear, "[new]");
+    act(() => {
+      useInlineAiStore.setState({ status: "diffShown", activeEditor: linear });
+    });
+    view.unmount();
+    expect(sceneDraft()).toBeUndefined();
+    expect(collectEditorRecoveryDrafts()).toContainEqual(
+      expect.objectContaining({ plainText: "start.[new]" }),
+    );
   }, 30_000);
 
   const announce = (version: number) =>

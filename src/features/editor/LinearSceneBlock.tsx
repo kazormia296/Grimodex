@@ -52,6 +52,7 @@ import {
   registerDiscardHandler,
   registerRecoveryDraftProvider,
   registerSaveHandler,
+  draftScope,
   retainEditorRecoveryDraft,
   clearRetainedEditorRecoveryDraft,
   unregisterDiscardHandler,
@@ -324,6 +325,7 @@ function MountedSceneBlock({
   // headless 適用の resync がその編集を上書き消失させる。
   const editGenerationRef = useRef(0);
   const sceneVersionRef = useRef(0);
+  const retainScopeRef = useRef<string | null>(null);
   const loadGenerationRef = useRef(0);
   const sceneBodyBaselineRef = useRef<SceneBodyBaseline | null>(null);
   // 変換中に届いた peer の保存の通知（変換が終わったら処理し直す）。
@@ -537,6 +539,7 @@ function MountedSceneBlock({
       onActivate: documentSaveSession.activate,
       onRetire: () => documentSaveSession.retire(documentKey),
       documentKey: () => documentKey,
+      detachedOwner: () => editorInstanceIdRef.current,
     },
   );
 
@@ -883,7 +886,18 @@ function MountedSceneBlock({
     return () => {
       const draft = recoveryProvider();
       if (draft) {
-        retainEditorRecoveryDraft(documentKey, instanceId, draft);
+        if (
+          retainScopeRef.current !== null &&
+          !loadFailedRef.current &&
+          useInlineAiStore.getState().activeEditor !== editorRef.current
+        ) {
+          retainEditorRecoveryDraft(documentKey, instanceId, draft, {
+            scope: retainScopeRef.current,
+            version: sceneVersionRef.current,
+          });
+        } else {
+          retainEditorRecoveryDraft(documentKey, instanceId, draft);
+        }
       }
       unregisterSaveHandler(documentKey, instanceId, handler);
       unregisterRecoveryDraftProvider(
@@ -1163,6 +1177,7 @@ function MountedSceneBlock({
       discardPendingForeshadowRefresh(editor!);
       deferredPeerPersistRef.current = null;
       loadedTimelapseDescriptorRef.current = null;
+      retainScopeRef.current = null;
       setLoadedProjectId(null);
       publishLoadReady(false);
       setLoadedInputProjectionKey("");
@@ -1171,6 +1186,7 @@ function MountedSceneBlock({
       // external reload; only the shared hook may re-enable after success.
       editor.setEditable(false, false);
       let finishExternalUpdate = () => {};
+      let sceneProjectId: string;
       try {
         // 閉じた画面の保存を待つのは、反映中の目印を持つ前（pane と同じ形）。
         const previous = isFileBacked
@@ -1190,6 +1206,7 @@ function MountedSceneBlock({
         finishExternalUpdate = beginApplyingExternalUpdate();
         const full = await loadSceneFull(sceneId);
         if (cancelled) return;
+        sceneProjectId = full.projectId;
         sceneVersionRef.current = full.version ?? 0;
         sceneBodyBaselineRef.current =
           !isFileBacked && treeNodeType === "scene" && full.projectId
@@ -1309,6 +1326,10 @@ function MountedSceneBlock({
         // reset. Earlier publication creates a window where user edits are
         // later cleared as if they belonged to document hydration.
         loadFailedRef.current = false;
+        retainScopeRef.current =
+          !isFileBacked && treeNodeType === "scene"
+            ? draftScope(sceneProjectId)
+            : null;
         loadedTimelapseDescriptorRef.current = createLoadedTimelapseDescriptor(
           loadProjectId,
           {
