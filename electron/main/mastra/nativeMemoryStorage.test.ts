@@ -1,12 +1,13 @@
 import { InMemoryMemory } from "@mastra/core/storage";
 import { MessageList, type MastraDBMessage } from "@mastra/core/agent";
 import { describe, expect, it, vi } from "vitest";
+import { aliasLiveToolCalls } from "./agentLanguageModel.js";
 import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 
 const json = (value: unknown) => JSON.stringify(value);
 
-function mockedStorage() {
+function mockedStorage(ids?: ReadonlyMap<string, string>) {
   const calls: Array<[string, unknown]> = [];
   const result = {
     id: "x",
@@ -37,7 +38,14 @@ function mockedStorage() {
     memoryObservationalMemoryRead: method("omRead"),
     memoryObservationalMemoryWrite: method("omWrite"),
   } as unknown as NapiMemoryBackendLike;
-  return { calls, backend, storage: new NativeMemoryStorage(backend, "p1") };
+  const storage = new NativeMemoryStorage(
+    backend,
+    "p1",
+    undefined,
+    undefined,
+    ids,
+  );
+  return { calls, backend, storage };
 }
 
 describe("NativeMemoryStorage", () => {
@@ -153,100 +161,115 @@ describe("NativeMemoryStorage", () => {
     }
   });
 
+  function issueAlias(ids: Map<string, string>, id: string, step: number) {
+    const { sdkIds } = aliasLiveToolCalls(
+      [{ type: "tool_use", id, name: "lookup", input: {} }],
+      ids,
+      step,
+    );
+    return sdkIds.get(id)!;
+  }
+
+  it("issues different aliases at the same position in separate turns", () => {
+    const first = issueAlias(new Map(), "u2c_live", 1);
+    const second = issueAlias(new Map(), "u2c_live", 1);
+    expect(first).not.toBe(second);
+    for (const id of [first, second]) expect(id).toMatch(/^u2c_l1_0_/);
+  });
+
   it.each(["save", "update"] as const)(
     "restores only the alias appended to a loaded row on %s",
     async (operation) => {
-      const { backend } = mockedStorage();
-      const alias = "u2c_l2_0";
-      const storage = new NativeMemoryStorage(
-        backend,
-        "p1",
-        undefined,
-        undefined,
-        new Map([[alias, "X"]]),
-      );
-      function content(ids: string[]): MastraDBMessage["content"] {
-        const toolInvocations = ids.map((toolCallId, index) => ({
-          state: "result" as const,
-          toolName: "lookup",
-          toolCallId,
-          args: { index },
-          result: `R${index}`,
-        }));
-        return {
-          format: 2,
-          parts: toolInvocations.map((toolInvocation) => ({
-            type: "tool-invocation",
-            toolInvocation,
-          })),
-          toolInvocations,
-        };
-      }
-      const past = {
-        id: "past",
-        threadId: "t1",
-        role: "assistant",
-        createdAt: new Date(0),
-        content: content([alias]),
-      };
+      const ids = new Map<string, string>();
+      const { backend, storage } = mockedStorage(ids);
+      issueAlias(ids, "X", 1);
+      const alias = issueAlias(ids, "X", 2);
+      const past = row(["u2c_l2_0"]);
       vi.mocked(backend.memoryMessageRead).mockResolvedValue(
         json({ messages: [past] }),
       );
       const { messages } = await storage.listMessages({ threadId: "t1" });
-      const row = { ...messages[0]!, content: content([alias, alias]) };
-      if (operation === "save") await storage.saveMessages({ messages: [row] });
-      else await storage.updateMessages({ messages: [row] });
+      const appended = {
+        ...messages[0]!,
+        content: row(["u2c_l2_0", alias]).content,
+      };
+      if (operation === "save")
+        await storage.saveMessages({ messages: [appended] });
+      else await storage.updateMessages({ messages: [appended] });
       expect(backend.memoryMessageWrite).toHaveBeenCalledWith({
         operation,
         messages: [
           expect.objectContaining({
             id: past.id,
-            content: content([alias, "X"]),
+            content: row(["u2c_l2_0", "X"]).content,
           }),
         ],
       });
     },
   );
 
+  function row(ids: string[], alias?: string): MastraDBMessage {
+    const toolInvocations = ids.map((toolCallId, index) => ({
+      state: "result" as const,
+      toolName: "lookup",
+      toolCallId,
+      args: alias ? { toolCallId: alias } : { index },
+      result: alias ? { toolCallId: alias } : `R${index}`,
+    }));
+    return {
+      id: "live",
+      threadId: "t1",
+      role: "assistant",
+      createdAt: new Date(0),
+      content: {
+        format: 2,
+        parts: toolInvocations.map((toolInvocation) => ({
+          type: "tool-invocation",
+          toolInvocation,
+        })),
+        toolInvocations,
+      },
+    };
+  }
+
+  it.each([false, true])(
+    "preserves a provider ID added before byId writeback (failed write: %s)",
+    async (failWrite) => {
+      const ids = new Map<string, string>();
+      const { backend, storage } = mockedStorage(ids);
+      const updated = row(["past", "u2c_l2_0"]);
+      vi.mocked(backend.memoryMessageRead)
+        .mockResolvedValueOnce(json({ messages: [row(["past"])] }))
+        .mockResolvedValueOnce(json({ messages: [updated] }));
+      await storage.listMessages({ threadId: "t1" });
+      issueAlias(ids, "X", 1);
+      const alias = issueAlias(ids, "X", 2);
+      if (failWrite) {
+        const failure = new Error("write failed");
+        vi.mocked(backend.memoryMessageWrite).mockRejectedValueOnce(failure);
+        await expect(
+          storage.updateMessages({ messages: [row(["past", alias])] }),
+        ).rejects.toBe(failure);
+      }
+      const { messages } = await storage.listMessagesById({
+        messageIds: [updated.id],
+      });
+      await storage.updateMessages({ messages });
+      expect(backend.memoryMessageWrite).toHaveBeenLastCalledWith({
+        operation: "update",
+        messages: [{ id: updated.id, content: updated.content }],
+      });
+    },
+  );
+
   it("restores only invocation IDs once across save, update and byId writeback", async () => {
-    const { backend } = mockedStorage();
-    const alias = "u2c_l2_0";
-    const storage = new NativeMemoryStorage(
-      backend,
-      "p1",
-      undefined,
-      undefined,
-      new Map([
-        ["X", "X"],
-        [alias, "X"],
-        ["u2c_l3_0", alias],
-      ]),
-    );
-    function row(ids: string[]): MastraDBMessage {
-      const toolInvocations = ids.map((toolCallId) => ({
-        state: "result" as const,
-        toolName: "lookup",
-        toolCallId,
-        args: { toolCallId: alias },
-        result: { toolCallId: alias },
-      }));
-      return {
-        id: "live",
-        threadId: "t1",
-        role: "assistant",
-        createdAt: new Date(0),
-        content: {
-          format: 2,
-          parts: toolInvocations.map((toolInvocation) => ({
-            type: "tool-invocation",
-            toolInvocation,
-          })),
-          toolInvocations,
-        },
-      };
-    }
-    const sdk = row(["X", alias, "u2c_l3_0"]);
-    const stored = row(["X", "X", alias]);
+    const ids = new Map<string, string>();
+    const { backend, storage } = mockedStorage(ids);
+    issueAlias(ids, "X", 1);
+    const alias = issueAlias(ids, "X", 2);
+    const third = issueAlias(ids, "u2c_l2_0", 3);
+    const sdk = row(["X", alias, third], alias);
+    const stored = row(["X", "X", "u2c_l2_0"], alias);
     const page = json({ messages: [stored] });
     vi.mocked(backend.memoryMessageRead).mockResolvedValue(page);
     const write = vi
@@ -258,7 +281,7 @@ describe("NativeMemoryStorage", () => {
     for (const messages of [[sdk], saved.messages, read.messages]) {
       await storage.updateMessages({ messages });
     }
-    expect(sdk).toEqual(row(["X", alias, "u2c_l3_0"]));
+    expect(sdk).toEqual(row(["X", alias, third], alias));
     expect(write.mock.calls).toHaveLength(4);
     for (const [payload] of write.mock.calls) {
       expect(payload).toMatchObject({

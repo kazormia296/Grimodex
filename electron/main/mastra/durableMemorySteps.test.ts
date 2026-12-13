@@ -303,6 +303,58 @@ function previousTurn(scenes: string[], toolCallId = "X") {
   ];
 }
 
+it("keeps an unfinished past call separate from a live result even when omitted from the prompt", async () => {
+  const [question, previous] = previousTurn(["old"]);
+  const pending = {
+    state: "call",
+    toolCallId: "u2c_l1_0",
+    toolName: "get_scene",
+    args: { id: "old" },
+  };
+  const past = {
+    ...previous!,
+    createdAt: new Date(Date.now() + 60_000).toISOString(),
+    content: {
+      format: 2,
+      parts: [
+        { type: "step-start" },
+        { type: "tool-invocation", toolInvocation: pending },
+      ],
+      toolInvocations: [pending],
+    },
+  };
+  const { run, memoryMessageWrite, execute } = durableTurnFixture({
+    durable: false,
+    history: [question, past],
+  });
+  const send = vi
+    .fn<AgentSend>()
+    .mockResolvedValueOnce(response("new", "u2c_live"))
+    .mockResolvedValue(finished);
+  await run(send);
+  expect(pairs(send.mock.calls[0]![0].messages)).toEqual([]);
+  expect(execute).toHaveBeenCalledExactlyOnceWith(
+    { id: "new" },
+    expect.objectContaining({ toolCallId: "u2c_live" }),
+  );
+  expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
+  const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
+  const merged = messages.find(({ id }) => id === past.id)!;
+  const calls = merged.content.parts.flatMap((part) =>
+    part.type === "tool-invocation" ? [part.toolInvocation] : [],
+  );
+  expect(calls).toMatchObject([
+    pending,
+    {
+      state: "result",
+      toolCallId: "u2c_live",
+      args: { id: "new" },
+      result: "scene text",
+    },
+  ]);
+  expect(calls[0]).not.toHaveProperty("result");
+});
+
 it.each(["past-id", "u2c_l2_0"])(
   "restores both X calls appended to a loaded row with ID %s",
   async (pastId) => {

@@ -21,6 +21,7 @@
  * （`isNativeOpenAIProvider`：schema を nullable 化、`isMaybeAnthropic`：tool id の書換え・reasoning の除去）。
  * 実際の provider・model は route（`providerOptions.grimodex.route`）で運ぶ。
  */
+import { randomUUID } from "node:crypto";
 import type { LanguageModel } from "ai";
 import type { MastraModelConfig } from "@mastra/core/llm";
 
@@ -307,7 +308,6 @@ export function aliasLiveToolCalls(
   blocks: AgentWireBlock[],
   providerIdsBySdkId: Map<string, string>,
   responseNumber: number,
-  reservedPromptIds?: ReadonlySet<string>,
 ) {
   const sdkIds = new Map<string, string>();
   let position = 0;
@@ -319,10 +319,8 @@ export function aliasLiveToolCalls(
       // 予約域以外は初出をそのまま登録するので、逆引き表が既出判定も兼ねる。
       sdkId =
         id !== "" && (id.startsWith("u2c_") || providerIdsBySdkId.has(id))
-          ? `u2c_l${responseNumber}_${position}`
+          ? `u2c_l${responseNumber}_${position}_${randomUUID()}`
           : id;
-      // 過去の元 ID と別名が衝突すると、SDK が過去の結果を今回の呼出しにも使う。
-      while (reservedPromptIds?.has(sdkId)) sdkId += "_";
       sdkIds.set(id, sdkId);
       providerIdsBySdkId.set(sdkId, id);
     }
@@ -335,14 +333,11 @@ export function aliasLiveToolCalls(
 function restoreProviderToolCallIds(
   messages: AgentWireMessage[],
   providerIdsBySdkId: ReadonlyMap<string, string>,
-  reservedPromptIds: Set<string>,
 ) {
   for (const message of messages) {
     if (message.role === "assistant") {
       for (const use of message.toolUses ?? []) {
-        const providerId = providerIdsBySdkId.get(use.id);
-        if (providerId !== undefined) use.id = providerId;
-        else if (use.id.startsWith("u2c_")) reservedPromptIds.add(use.id);
+        use.id = providerIdsBySdkId.get(use.id) ?? use.id;
       }
     } else if (message.role === "tool_result") {
       message.toolUseId =
@@ -949,7 +944,6 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     doStreamCalls: 0,
   };
   const { providerIdsBySdkId } = options;
-  const reservedPromptIds = new Set<string>();
   let toolResponseNumber = options.priorToolResponseCount ?? 0;
   let sendIndex = 0;
   let previous: AgentPreviousSendObservation | null = null;
@@ -974,11 +968,7 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     assertSupportedCallOptions(callOptions);
     const messages = promptToWireMessages(callOptions.prompt, originalToolUses);
     if (providerIdsBySdkId)
-      restoreProviderToolCallIds(
-        messages,
-        providerIdsBySdkId,
-        reservedPromptIds,
-      );
+      restoreProviderToolCallIds(messages, providerIdsBySdkId);
     const tools = restoreTools(callOptions.tools, snapshot);
 
     const auditRequest = buildAuditRequest({
@@ -1065,7 +1055,6 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
           raw.blocks,
           providerIdsBySdkId,
           ++toolResponseNumber,
-          reservedPromptIds,
         );
       const response = live ? { ...forAudit, blocks: live.sdkBlocks } : raw;
       for (const block of response.blocks) {

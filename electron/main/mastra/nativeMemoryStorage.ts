@@ -163,28 +163,6 @@ function omRecord(args: unknown[]): Record<string, unknown> {
   return { id: first, value: second };
 }
 
-function storedCallIds(content: Record<string, unknown>) {
-  const ids = (calls: unknown[]) =>
-    calls.flatMap((call) =>
-      isRecord(call) && typeof call.toolCallId === "string"
-        ? [call.toolCallId]
-        : [],
-    );
-  const parts: unknown[] = [];
-  if (Array.isArray(content.parts)) {
-    for (const part of content.parts as unknown[]) {
-      if (isRecord(part) && part.type === "tool-invocation")
-        parts.push(part.toolInvocation);
-    }
-  }
-  return {
-    parts: ids(parts),
-    legacy: Array.isArray(content.toolInvocations)
-      ? ids(content.toolInvocations)
-      : [],
-  };
-}
-
 /** Main-only adapter. Persistence and validation stay in the typed Native commands. */
 export class NativeMemoryStorage extends MemoryStorage {
   readonly supportsObservationalMemory = true;
@@ -199,47 +177,22 @@ export class NativeMemoryStorage extends MemoryStorage {
   private readonly replySeedDigests = new Map<string, string>();
   private readonly cursorGenerations = new Map<string, string>();
 
-  // SDK は既読行にも追記する。重複する ID も区別できるよう呼出し順に記録する。
-  private readonly writtenCallIds = new Map<
-    string,
-    { parts: string[]; legacy: string[] }
-  >();
-
-  private providerContent(id: string, content?: MastraDBMessage["content"]) {
+  private providerContent(content?: MastraDBMessage["content"]) {
     const ids = this.providerIdsBySdkId;
     if (!ids || !content) return content;
-    const written = this.writtenCallIds.get(id) ?? { parts: [], legacy: [] };
-    this.writtenCallIds.set(id, written);
-    const project = <T extends { toolCallId: string }>(
-      call: T,
-      calls: string[],
-      index: number,
-    ) => {
-      // 元 ID 自体が別の呼出しの別名と一致しても、保存済みの位置で二度引かない。
-      if (calls[index] === call.toolCallId) return call;
-      const toolCallId = ids.get(call.toolCallId) ?? call.toolCallId;
-      calls[index] = toolCallId;
-      return { ...call, toolCallId };
-    };
-    let index = 0;
+    const project = <T extends { toolCallId: string }>(call: T) => ({
+      ...call,
+      toolCallId: ids.get(call.toolCallId) ?? call.toolCallId,
+    });
     const copy = { ...content };
     if (content.parts)
       copy.parts = content.parts.map((part) =>
         part.type === "tool-invocation"
-          ? {
-              ...part,
-              toolInvocation: project(
-                part.toolInvocation,
-                written.parts,
-                index++,
-              ),
-            }
+          ? { ...part, toolInvocation: project(part.toolInvocation) }
           : part,
       );
     if (content.toolInvocations)
-      copy.toolInvocations = content.toolInvocations.map((call, i) =>
-        project(call, written.legacy, i),
-      );
+      copy.toolInvocations = content.toolInvocations.map(project);
     return copy;
   }
 
@@ -291,16 +244,8 @@ export class NativeMemoryStorage extends MemoryStorage {
         this.replySeedDigests.set(row.id, row.observationSeedDigest);
         delete row.observationSeedDigest;
       }
-      if (typeof row.id === "string") {
-        if (
-          this.providerIdsBySdkId &&
-          !this.writtenCallIds.has(row.id) &&
-          isRecord(row.content)
-        )
-          this.writtenCallIds.set(row.id, storedCallIds(row.content));
-        if (typeof row.threadId === "string")
-          this.storedMessageThreads.set(row.id, row.threadId);
-      }
+      if (typeof row.id === "string" && typeof row.threadId === "string")
+        this.storedMessageThreads.set(row.id, row.threadId);
     });
   }
 
@@ -480,7 +425,7 @@ export class NativeMemoryStorage extends MemoryStorage {
           const isInjected = (
             message as typeof message & { isInjected?: boolean }
           ).isInjected;
-          const content = this.providerContent(message.id, message.content);
+          const content = this.providerContent(message.content);
           return {
             id: message.id,
             threadId: message.threadId,
@@ -509,7 +454,7 @@ export class NativeMemoryStorage extends MemoryStorage {
       await this.backend.memoryMessageWrite({
         operation: "update",
         messages: args.messages.map(({ id, content: sdkContent }) => {
-          const content = this.providerContent(id, sdkContent);
+          const content = this.providerContent(sdkContent);
           return {
             id,
             content,
