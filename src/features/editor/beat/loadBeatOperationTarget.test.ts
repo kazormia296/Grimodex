@@ -1,0 +1,144 @@
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { trackSceneContentWrite } from "@/features/tree/pendingSceneWrites";
+import { loadBeatOperationTarget } from "./loadBeatOperationTarget";
+
+const execute = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/tauri", () => ({ invoke: execute }));
+
+let sqlite: DatabaseSync;
+
+beforeEach(() => {
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+  sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(`
+    CREATE TABLE tree_nodes (
+      id TEXT PRIMARY KEY, project_id TEXT, version INTEGER, node_type TEXT,
+      archived_at TEXT, source_uri TEXT, content TEXT, unplaced_beats_doc TEXT
+    );
+    CREATE TABLE narrative_scene_scope_bindings (
+      project_id TEXT, scene_id TEXT, version INTEGER, scene_incarnation_id TEXT,
+      PRIMARY KEY (project_id, scene_id)
+    );
+    INSERT INTO tree_nodes VALUES ('s', 'p', 7, 'scene', NULL, NULL, '{}', '[]');
+    INSERT INTO narrative_scene_scope_bindings VALUES
+      ('other', 's', 32, 'wrong-project'), ('p', 'other', 31, 'wrong-scene'), ('p', 's', 30, 'inc');
+  `);
+  execute
+    .mockReset()
+    .mockImplementation(
+      async (
+        command,
+        { sql, params }: { sql: string; params: SQLInputValue[] },
+      ) => {
+        expect(command).toBe("db_execute");
+        return { rows: sqlite.prepare(sql).all(...params) };
+      },
+    );
+});
+
+afterEach(() => sqlite.close());
+
+describe("loadBeatOperationTarget", () => {
+  it("保存待ちの後に1文で場面の版と作品、束縛、保存方式、本文と配列を読む", async () => {
+    const content = JSON.stringify({
+      type: "doc",
+      content: [
+        { type: "paragraph" },
+        { type: "sceneBeat", attrs: { id: "X" } },
+      ],
+    });
+    const beats = [
+      { extra: true },
+      { id: "Y", content: [{ type: "paragraph" }] },
+    ];
+    let finish!: () => void;
+    const writing = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    trackSceneContentWrite("s", writing);
+    const reading = loadBeatOperationTarget("s");
+    await Promise.resolve();
+    expect(execute).not.toHaveBeenCalled();
+    sqlite
+      .prepare(
+        `UPDATE tree_nodes SET version = 8, source_uri = 'external-root://r/s.md',
+      content = ?, unplaced_beats_doc = ?`,
+      )
+      .run(content, JSON.stringify(beats));
+    finish();
+    expect(await reading).toStrictEqual({
+      status: "loaded",
+      content,
+      beats,
+      placedBeatIds: new Set(["X"]),
+      version: 8,
+      projectId: "p",
+      expectedTarget: { liveSceneFileBacked: true, sceneIncarnationId: "inc" },
+    });
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["", "{}", '{"type":"doc","content":[]}'])(
+    "空の本文 %j も読める",
+    async (content) => {
+      sqlite.prepare("UPDATE tree_nodes SET content = ?").run(content);
+      expect(await loadBeatOperationTarget("s")).toStrictEqual({
+        status: "loaded",
+        content,
+        beats: [],
+        placedBeatIds: new Set(),
+        version: 7,
+        projectId: "p",
+        expectedTarget: {
+          liveSceneFileBacked: false,
+          sceneIncarnationId: "inc",
+        },
+      });
+    },
+  );
+
+  it("マウントの目印はファイル連携の本文と扱わない", async () => {
+    sqlite.exec(
+      "UPDATE tree_nodes SET source_uri = 'external-root://r/.mount'",
+    );
+    expect(await loadBeatOperationTarget("s")).toMatchObject({
+      status: "loaded",
+      expectedTarget: { liveSceneFileBacked: false },
+    });
+  });
+
+  it.each([
+    ["missing-scene", "UPDATE tree_nodes SET id = 'other'"],
+    ["not-scene", "UPDATE tree_nodes SET node_type = 'note'"],
+    ["archived", "UPDATE tree_nodes SET archived_at = 'time'"],
+    [
+      "missing-binding",
+      "DELETE FROM narrative_scene_scope_bindings WHERE scene_incarnation_id = 'inc'",
+    ],
+    [
+      "missing-binding",
+      "UPDATE narrative_scene_scope_bindings SET scene_incarnation_id = x'ff'",
+    ],
+    ["invalid-content", "UPDATE tree_nodes SET content = '{'"],
+    ["invalid-content", "UPDATE tree_nodes SET content = '[]'"],
+    [
+      "invalid-content",
+      `UPDATE tree_nodes SET content = '{"type":"doc","content":{}}'`,
+    ],
+    [
+      "invalid-content",
+      `UPDATE tree_nodes SET content = '{"type":"doc","content":[null]}'`,
+    ],
+    ["invalid-beats", "UPDATE tree_nodes SET unplaced_beats_doc = '['"],
+    ["invalid-beats", "UPDATE tree_nodes SET unplaced_beats_doc = '{}'"],
+    ["invalid-beats", "UPDATE tree_nodes SET unplaced_beats_doc = '[null]'"],
+  ])("%s: %s", async (reason, sql) => {
+    sqlite.exec(sql);
+    expect(await loadBeatOperationTarget("s")).toStrictEqual({
+      status: "rejected",
+      reason,
+    });
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+});
