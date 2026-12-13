@@ -11,6 +11,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useCodexStore } from "@/features/codex/codexStore";
+import { CodexVersionConflictError } from "@/features/codex/occ";
+import { attachWrittenVersion } from "@/features/codex/writtenVersion";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { useTabStore } from "@/features/editor/tabStore";
@@ -570,9 +572,9 @@ describe("ConnectedMobileWorkspaceSurface", () => {
     });
   });
 
-  it("保存時点の一覧の版で書き、行が返らなければ欄に失敗を伝える", async () => {
-    const seen = { type: "character", summary: null, version: 7 };
-    const entry = { ...seen, id: "codex-edit", name: "葵", version: 3 };
+  it("開いた時の版で書き、行が返らなければ欄に失敗を伝える", async () => {
+    const seen = { type: "character", summary: null, version: 3 };
+    const entry = { ...seen, id: "codex-edit", name: "葵" };
     const saveTypeAndSummary = vi.fn(originalSaveTypeAndSummary);
     useCodexStore.setState({
       entries: [entry],
@@ -589,7 +591,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       target: { value: " 新しい要約 " },
     });
     act(() => {
-      useCodexStore.setState({ entries: [{ ...entry, ...seen }] } as never);
+      useCodexStore.setState({ entries: [{ ...entry, version: 7 }] } as never);
     });
     updateCodexEntry.mockResolvedValueOnce(undefined);
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
@@ -599,9 +601,215 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       "project-mobile",
       entry.id,
       edits,
-      { baseVersion: 7 },
+      { baseVersion: 3 },
     );
     expect(saveTypeAndSummary).toHaveBeenCalledWith(entry.id, edits, seen);
+  });
+
+  describe("狭い画面の Codex の版競合", () => {
+    const keep = "編集中の内容を保持";
+    const reload = "DB から再読み込み";
+    const initial = {
+      id: "phone-entry",
+      projectId: "project-mobile",
+      name: "葵",
+      version: 1,
+      type: "custom",
+      summary: "元の要約",
+    };
+    const other = { ...initial, id: "other", name: "港", summary: "別の要約" };
+    let row: typeof initial;
+    const button = (name: string) => screen.getByRole("button", { name });
+    const summary = () => screen.getByRole("textbox", { name: "要約" });
+    const edit = (value: string) =>
+      fireEvent.change(summary(), { target: { value } });
+    const click = async (name: string) => {
+      await act(async () => {
+        fireEvent.click(button(name));
+      });
+    };
+    function gate() {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { promise, release };
+    }
+    let read: ReturnType<typeof gate>;
+    let write: ReturnType<typeof gate>;
+
+    beforeEach(() => {
+      row = initial;
+      read = gate();
+      write = gate();
+      getCodexEntry.mockImplementation(async () => {
+        await read.promise;
+        return row;
+      });
+      updateCodexEntry
+        .mockReset()
+        .mockImplementation(async (_, id, patch, opts) => {
+          await write.promise;
+          if (opts.baseVersion !== row.version)
+            throw new CodexVersionConflictError(id);
+          row = { ...row, ...patch, version: row.version + 1 };
+          return attachWrittenVersion({ ...row }, row.version);
+        });
+      useCodexStore.setState({
+        entries: [initial, other],
+        selectedEntry: initial,
+        types: [],
+      } as never);
+      render(
+        <ConnectedMobileWorkspaceSurface
+          surface="codex"
+          onOpenSettings={vi.fn()}
+        />,
+      );
+      edit(" 下書き ");
+    });
+
+    afterEach(() => {
+      updateCodexEntry.mockReset();
+    });
+
+    async function conflict() {
+      row = { ...row, version: 2, summary: "外の変更", type: "outside" };
+      act(() => {
+        useCodexStore.setState({
+          entries: [row, other],
+          selectedEntry: row,
+        } as never);
+      });
+      await click("保存");
+      await act(async () => write.release());
+      expect(row.summary).toBe("外の変更");
+      expect(updateCodexEntry).toHaveBeenCalledExactlyOnceWith(
+        initial.projectId,
+        initial.id,
+        { type: "custom", summary: "下書き" },
+        { baseVersion: 1 },
+      );
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "ほかの操作で変更されました",
+      );
+      expect(summary()).toHaveValue(" 下書き ");
+      expect(screen.getByRole("combobox")).toHaveValue("custom");
+      expect(getCodexEntry).not.toHaveBeenCalled();
+      updateCodexEntry.mockClear();
+      write = gate();
+    }
+
+    it("一覧が更新されても開いた版で保存し、上書きせず帯を出す", conflict);
+
+    it.each([false, true])(
+      "保持は読み直した版で一度だけ書く（再競合: %s）",
+      async (race) => {
+        await conflict();
+        row = { ...row, version: 3 };
+        await click(keep);
+        expect(updateCodexEntry).not.toHaveBeenCalled();
+        for (const name of [keep, reload, "保存中…"])
+          expect(button(name)).toBeDisabled();
+        await act(async () => read.release());
+        expect(getCodexEntry).toHaveBeenCalledExactlyOnceWith(
+          initial.projectId,
+          initial.id,
+        );
+        expect(button(keep)).toBeDisabled();
+        if (race) row = { ...row, version: 4, summary: "再変更" };
+        await act(async () => write.release());
+        expect(updateCodexEntry).toHaveBeenCalledExactlyOnceWith(
+          initial.projectId,
+          initial.id,
+          { type: "custom", summary: "下書き" },
+          { baseVersion: 3 },
+        );
+        expect(getCodexEntry).toHaveBeenCalledOnce();
+        if (race) {
+          expect(row.summary).toBe("再変更");
+          expect(button(keep)).toBeEnabled();
+          expect(summary()).toHaveValue(" 下書き ");
+        } else {
+          expect(row.summary).toBe("下書き");
+          expect(screen.queryByRole("alert")).toBeNull();
+        }
+      },
+    );
+
+    it("保持で最新行と同じなら書かずに帯を閉じる", async () => {
+      await conflict();
+      row = { ...initial, version: 3, summary: "下書き" };
+      await click(keep);
+      await act(async () => read.release());
+      expect(getCodexEntry).toHaveBeenCalledOnce();
+      expect(updateCodexEntry).not.toHaveBeenCalled();
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("再読み込みは書かずに欄と次の保存の版を置き換える", async () => {
+      await conflict();
+      row = { ...row, version: 3, summary: " 最新 ", type: "new" };
+      await click(reload);
+      await act(async () => read.release());
+      expect(getCodexEntry).toHaveBeenCalledOnce();
+      expect(updateCodexEntry).not.toHaveBeenCalled();
+      expect(summary()).toHaveValue(" 最新 ");
+      expect(screen.getByRole("combobox")).toHaveValue("new");
+      expect(screen.queryByRole("alert")).toBeNull();
+      edit("次");
+      await click("保存");
+      await act(async () => write.release());
+      expect(row.summary).toBe("次");
+    });
+
+    it("保存直後に古い一覧が届いても保存結果の版と値で次を保存する", async () => {
+      await click("保存");
+      await act(async () => write.release());
+      expect(row.version).toBe(2);
+      act(() => {
+        useCodexStore.setState({
+          entries: [initial],
+          selectedEntry: initial,
+        } as never);
+      });
+      edit(initial.summary);
+      await click("保存");
+      expect(row).toEqual({ ...initial, version: 3 });
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it.each([keep, reload])(
+      "%s の読み直し中に項目を替えたら結果を捨てる",
+      async (action) => {
+        await conflict();
+        await click(action);
+        expect(getCodexEntry).toHaveBeenCalledOnce();
+        act(() => {
+          useCodexStore.setState({ selectedEntry: other } as never);
+        });
+        edit("港の下書き");
+        await act(async () => read.release());
+        expect(updateCodexEntry).not.toHaveBeenCalled();
+        expect(summary()).toHaveValue("港の下書き");
+        expect(screen.queryByRole("alert")).toBeNull();
+        expect(button("保存")).toBeEnabled();
+      },
+    );
+
+    it.each([keep, reload])(
+      "%s で行が消えた・読めない時は帯と下書きを残す",
+      async (action) => {
+        await conflict();
+        if (action === keep) getCodexEntry.mockResolvedValueOnce(undefined);
+        else getCodexEntry.mockRejectedValueOnce(new Error("load failed"));
+        await click(action);
+        expect(screen.getByText(/保存できませんでした/)).toBeInTheDocument();
+        expect(button(action)).toBeEnabled();
+        expect(summary()).toHaveValue(" 下書き ");
+        expect(updateCodexEntry).not.toHaveBeenCalled();
+      },
+    );
   });
 
   it("clears a Codex request when the search result no longer exists", async () => {

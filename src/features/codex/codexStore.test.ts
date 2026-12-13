@@ -1183,7 +1183,7 @@ describe("codexStore", () => {
         status: "conflict",
       });
 
-      expect(conflictHandler).toHaveBeenCalledWith("codex-1");
+      expect(conflictHandler).not.toHaveBeenCalled();
       expect(useCodexStore.getState().entries).toEqual([before]);
       expect(useCodexStore.getState().selectedEntry).toEqual(before);
       expect(useCodexStore.getState().completionTargets).toEqual([

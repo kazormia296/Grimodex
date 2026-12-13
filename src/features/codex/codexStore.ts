@@ -748,7 +748,6 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       );
     } catch (error) {
       if (error instanceof CodexVersionConflictError) {
-        codexEditConflictHandler(id);
         return { status: "conflict" };
       }
       toast.error(i18next.t("codex.store.updateFailed"));

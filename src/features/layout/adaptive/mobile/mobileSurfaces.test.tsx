@@ -54,7 +54,7 @@ describe("phone surfaces", () => {
 
   it("opens the edit form directly and omits phase navigation", () => {
     const onSelectEntry = vi.fn();
-    const onSaveEntry = vi.fn().mockResolvedValue(true);
+    const onSaveEntry = vi.fn();
     render(
       <PhoneCodexNavigator
         entries={
@@ -64,6 +64,7 @@ describe("phone surfaces", () => {
               name: "葵",
               type: "character",
               summary: "主人公",
+              version: 1,
               phases: [{ id: "p1", label: "手紙", anchorSceneId: "s1" }],
             },
           ] as unknown as React.ComponentProps<
@@ -101,6 +102,7 @@ describe("phone surfaces", () => {
       <PhoneCodexNavigator
         entries={[
           {
+            version: 1,
             id: "e1",
             name: "葵",
             type: "character",
@@ -122,12 +124,16 @@ describe("phone surfaces", () => {
   });
 
   it("edits the minimum safe Codex fields and saves them explicitly", async () => {
-    const onSaveEntry = vi.fn().mockResolvedValue(true);
+    const onSaveEntry = vi.fn().mockResolvedValue({
+      status: "saved",
+      seen: { version: 2, type: "location", summary: "New summary" },
+    });
     render(
       <PhoneCodexNavigator
         {...({
           entries: [
             {
+              version: 1,
               id: "e1",
               name: "葵",
               type: "character",
@@ -153,10 +159,11 @@ describe("phone surfaces", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() => {
-      expect(onSaveEntry).toHaveBeenCalledWith("e1", {
-        type: "location",
-        summary: "New summary",
-      });
+      expect(onSaveEntry).toHaveBeenCalledWith(
+        "e1",
+        { type: "location", summary: "New summary" },
+        { version: 1, type: "character", summary: "主人公" },
+      );
     });
     expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "Type" })).toHaveValue(
@@ -167,12 +174,13 @@ describe("phone surfaces", () => {
     );
   });
 
-  it("keeps the Codex form and draft when saving returns false", async () => {
-    const onSaveEntry = vi.fn().mockResolvedValue(false);
+  it("keeps the Codex form and draft when saving returns failed", async () => {
+    const onSaveEntry = vi.fn().mockResolvedValue({ status: "failed" });
     render(
       <PhoneCodexNavigator
         entries={[
           {
+            version: 1,
             id: "e1",
             name: "葵",
             type: "character",
@@ -213,6 +221,7 @@ describe("phone surfaces", () => {
       <PhoneCodexNavigator
         entries={[
           {
+            version: 1,
             id: "e1",
             name: "葵",
             type: "character",
@@ -239,7 +248,7 @@ describe("phone surfaces", () => {
   });
 
   it("does not discard a dirty Codex draft when the selected entry refreshes", () => {
-    const onSaveEntry = vi.fn().mockResolvedValue(true);
+    const onSaveEntry = vi.fn();
     const entryTypes = [
       { value: "character", label: "Character" },
       { value: "location", label: "Location" },
@@ -248,6 +257,7 @@ describe("phone surfaces", () => {
       <PhoneCodexNavigator
         entries={[
           {
+            version: 1,
             id: "e1",
             name: "葵",
             type: "character",
@@ -274,6 +284,7 @@ describe("phone surfaces", () => {
             id: "e1",
             name: "葵",
             type: "character",
+            version: 2,
             summary: "外部更新された要約",
           },
         ]}
@@ -292,16 +303,21 @@ describe("phone surfaces", () => {
   });
 
   it("ignores an old save completion after switching to and editing another entry", async () => {
-    let resolveFirstSave: ((saved: boolean) => void) | undefined;
+    const saved = {
+      status: "saved",
+      seen: { version: 2, type: "character", summary: "葵の新要約" },
+    } as const;
+    let resolveFirstSave: ((result: typeof saved) => void) | undefined;
     const onSaveEntry = vi.fn((entryId: string) =>
       entryId === "e1"
-        ? new Promise<boolean>((resolve) => {
+        ? new Promise<typeof saved>((resolve) => {
             resolveFirstSave = resolve;
           })
-        : Promise.resolve(true),
+        : Promise.resolve(saved),
     );
     const entries = [
       {
+        version: 1,
         id: "e1",
         name: "葵",
         type: "character",
@@ -309,6 +325,7 @@ describe("phone surfaces", () => {
       },
       {
         id: "e2",
+        version: 1,
         name: "港",
         type: "location",
         summary: "第二幕の舞台",
@@ -345,7 +362,7 @@ describe("phone surfaces", () => {
     });
 
     await act(async () => {
-      resolveFirstSave?.(true);
+      resolveFirstSave?.(saved);
       await Promise.resolve();
     });
 
@@ -356,8 +373,9 @@ describe("phone surfaces", () => {
   });
 
   it("prevents read-only Codex edits and preserves an existing draft", () => {
-    const onSaveEntry = vi.fn().mockResolvedValue(true);
+    const onSaveEntry = vi.fn();
     const entry = {
+      version: 1,
       id: "e1",
       name: "葵",
       type: "character",
@@ -393,6 +411,41 @@ describe("phone surfaces", () => {
     );
     expect(onSaveEntry).not.toHaveBeenCalled();
     expect(summary).toHaveValue("ロック中も残す要約");
+  });
+
+  it("allows only reload on a read-only Codex conflict", async () => {
+    const entry = {
+      id: "e1",
+      name: "葵",
+      type: "custom",
+      version: 1,
+      summary: null,
+    };
+    const props = {
+      entries: [entry],
+      selectedEntryId: entry.id,
+      onSaveEntry: vi.fn().mockResolvedValue({ status: "conflict" }),
+      onLoadEntry: vi.fn().mockResolvedValue({ ...entry, version: 2 }),
+    };
+    const { rerender } = render(<PhoneCodexNavigator {...props} />);
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "draft" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "This content was changed by another operation.",
+    );
+    rerender(<PhoneCodexNavigator {...props} readOnly />);
+    expect(
+      screen.getByRole("button", { name: "Keep my edits" }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reload from database" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(screen.getByRole("textbox")).toHaveValue("");
+    expect(props.onSaveEntry).toHaveBeenCalledOnce();
   });
 
   it("keeps the composer visible and sends a trimmed message", () => {
