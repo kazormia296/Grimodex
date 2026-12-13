@@ -24,6 +24,7 @@ import {
   type AgentSendGuard,
   type AgentObserveResponse,
   type AgentPrepareSend,
+  aliasLiveToolCalls,
   createAgentLanguageModel,
   grimodexProviderOptions,
 } from "./agentLanguageModel.js";
@@ -395,6 +396,42 @@ function createSummaryModel({
 
 type RestoredHistory = Awaited<ReturnType<typeof restoreDurableMastraHistory>>;
 
+/** 復元済みの各段は assistant → tool の順で、prior も同じ呼出し順。 */
+function aliasRestoredHistory(
+  history: RestoredHistory,
+  providerIdsBySdkId: Map<string, string>,
+) {
+  const { messages, priorToolUses } = structuredClone(history);
+  let offset = 0;
+  let responseCount = 0;
+  for (let i = 0; i < messages.length; i += 2) {
+    const assistant = messages[i];
+    const tool = messages[i + 1];
+    if (
+      assistant.role !== "assistant" ||
+      typeof assistant.content === "string" ||
+      tool.role !== "tool"
+    )
+      throw new Error("MASTRA_MEMORY_REENTRY_HISTORY_INVALID");
+    const batch = priorToolUses.slice(
+      offset,
+      offset + assistant.content.length,
+    );
+    offset += batch.length;
+    const { sdkIds } = aliasLiveToolCalls(
+      batch.map((use) => ({ type: "tool_use", ...use })),
+      providerIdsBySdkId,
+      ++responseCount,
+    );
+    for (const use of batch) use.id = sdkIds.get(use.id)!;
+    for (const part of [...assistant.content, ...tool.content]) {
+      if (part.type === "tool-call" || part.type === "tool-result")
+        part.toolCallId = sdkIds.get(part.toolCallId)!;
+    }
+  }
+  return { messages, priorToolUses, responseCount };
+}
+
 function createRuntime(
   options: MastraAgentRuntimeOptions,
   fixtureHistory?: RestoredHistory,
@@ -470,8 +507,11 @@ function createRuntime(
                   })
                 : prepared.request;
             };
-      const providerIdsBySdkId =
-        memory || fixtureHistory ? undefined : new Map<string, string>();
+      const providerIdsBySdkId = memory ? undefined : new Map<string, string>();
+      const history =
+        fixtureHistory && providerIdsBySdkId
+          ? aliasRestoredHistory(fixtureHistory, providerIdsBySdkId)
+          : undefined;
       const tools =
         bindings.length > 0
           ? createMastraAgentTools({
@@ -492,7 +532,8 @@ function createRuntime(
         send: input.send,
         audit: input.audit,
         originalTools: toolDefinitions,
-        priorToolUses: fixtureHistory?.priorToolUses,
+        priorToolUses: history?.priorToolUses,
+        priorToolResponseCount: history?.responseCount,
         providerIdsBySdkId,
         prepareSend,
         assertSendAllowed: steps
@@ -543,7 +584,7 @@ function createRuntime(
             : { role: "assistant", content: message.content },
       );
       await agent.generate(
-        fixtureHistory ? [...prompt, ...fixtureHistory.messages] : prompt,
+        history ? [...prompt, ...history.messages] : prompt,
         {
           ...AGENT_CALL_OPTIONS,
           ...threadOptions,
