@@ -22,15 +22,22 @@ const WRITE_FEATURES: ReadonlySet<AiFeature> = new Set([
 /** 現在の機能が止まる理由。画面・会話の表示と実行ゲートで共有する。 */
 export function getAiFeatureBlockReason(
   feature: AiFeature,
-  { refreshMissingProject = true }: { refreshMissingProject?: boolean } = {},
+  {
+    projectId,
+    refreshMissingProject = true,
+  }: {
+    projectId?: string;
+    refreshMissingProject?: boolean;
+  } = {},
 ): AiPolicyBlockReason | null {
-  const projectId = getCurrentProjectId();
+  const targetId = projectId ?? getCurrentProjectId();
   const project = useProjectStore
     .getState()
-    .projects.find((candidate) => candidate.id === projectId);
+    .projects.find((candidate) => candidate.id === targetId);
   if (!project) {
     // 後ろで 1 回だけ読み直す。止める判定は変えない。
-    if (refreshMissingProject) refreshProjectListOnceIfCurrentMissing();
+    if (projectId === undefined && refreshMissingProject)
+      refreshProjectListOnceIfCurrentMissing();
     return WRITE_FEATURES.has(feature) ? "unavailable" : null;
   }
 
@@ -41,8 +48,11 @@ export function getAiFeatureBlockReason(
 }
 
 /** 同期の実行時チョークポイント。未取得・破損でも書込みを許可しない。 */
-export function isAiFeatureBlockedByPolicy(feature: AiFeature): boolean {
-  return getAiFeatureBlockReason(feature) !== null;
+export function isAiFeatureBlockedByPolicy(
+  feature: AiFeature,
+  projectId?: string,
+): boolean {
+  return getAiFeatureBlockReason(feature, { projectId }) !== null;
 }
 
 const STOP_TEXT_KEYS = {
