@@ -37,6 +37,8 @@ function textOf(source: Texts, field: CodexTextField): string {
 }
 
 export interface CodexDraftBase {
+  /** 保持・復元・再読で土台を替えた回数。保存の完了では進めない。 */
+  rebased: number;
   /** 欄ごとの土台：読んだ値か、最後に保存した値。 */
   saved: Record<CodexTextField, string>;
   same: (field: CodexTextField, value: string) => boolean;
@@ -58,6 +60,7 @@ export function createCodexDraftBase(
   documentKey: DetailDraftSource,
 ): CodexDraftBase {
   const base: CodexDraftBase = {
+    rebased: 0,
     saved: {
       summary: textOf(entry, "summary"),
       content: textOf(entry, "content"),
@@ -135,6 +138,7 @@ export function useCodexFieldDraft(options: {
     isEdited: () => base.edited.has(field),
     restore: (draft) => {
       value.current = draft.value;
+      base.rebased += 1;
       base.saved[field] = draft.base;
       base.restored.add(field);
       // 戻した下書きは手元の文。「保持」で書く側に数える。

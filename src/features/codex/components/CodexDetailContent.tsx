@@ -419,6 +419,7 @@ export function CodexDetailContent({
   const replaceDraftFromEntry = useCallback(
     (latest: CodexEntry, preserveName = false) => {
       loadedVersionRef.current = latest.version;
+      draftBase.rebased += 1;
       draftBase.load(latest);
       showStructural(latest, preserveName ? { name: true } : {});
       summaryRef.current = summaryDisplay(latest.summary);
@@ -733,6 +734,7 @@ export function CodexDetailContent({
           : undefined;
       try {
         const outcome = await enqueueVersionedWrite(async (baseVersion) => {
+          const startedAt = draftBase.rebased;
           try {
             await draftBase.assertStillBased(data);
             const result = await updateText(entry.id, data, {
@@ -744,7 +746,13 @@ export function CodexDetailContent({
               ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
               ...(capture ? { ownSaveCapture: capture } : {}),
             });
-            if (result.persisted) draftBase.wrote(data);
+            // 全省略は版を照合しない。古い読取りで「保持」後の印を消さない。
+            if (
+              result.persisted &&
+              (!result.skipped || draftBase.rebased === startedAt)
+            ) {
+              draftBase.wrote(data);
+            }
             return result;
           } finally {
             // api に届いた場合は内側で release 済み（冪等）。届かない経路
@@ -1054,6 +1062,7 @@ export function CodexDetailContent({
           // 欄を残して本文だけ替える。版は進めない（版は保存の通知で進む）。
           contentRef.current =
             !latest.content || latest.content === "{}" ? "" : latest.content;
+          draftBase.rebased += 1;
           draftBase.load(latest, ["content"]);
         } else {
           // 版だけ進めて、ほかの欄の古い下書きで上書きしない。
@@ -1122,6 +1131,7 @@ export function CodexDetailContent({
       notes: notesRef.current,
     };
     const local = new Set<keyof typeof texts>();
+    draftBase.rebased += 1;
     for (const field of ["summary", "content", "notes"] as const) {
       if (field === "content" && bodyWriteBlockedRef.current) continue;
       // `restored` は照合の印で、打った文の判定には使わない。
