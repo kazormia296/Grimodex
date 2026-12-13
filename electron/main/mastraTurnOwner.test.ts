@@ -6523,7 +6523,7 @@ describe("MP-5 main-owned question holds", () => {
   });
 
   function foreshadowWriteSequence(ids: string[]) {
-    const name = "create_foreshadow";
+    const name = "create_foreshadow" as const;
     const records = ids.map((_, i) => ({
       name,
       params: { title: `dummy-${i}` },
