@@ -297,7 +297,10 @@ export function useEditorPaneDocumentLoad({
         const currentDocumentStateKey = externalReloadRef.current.key;
         const externalReloadRequested =
           currentDocumentStateKey !== null &&
-          externalReloadRef.current.nonce !== externalReloadNonce;
+          externalReloadRef.current.nonce !== externalReloadNonce &&
+          // 切替元の文書の binding が残る間は、切替先の通知で保存を打ち切らない。
+          (loadedDocumentKeyRef.current === null ||
+            loadedDocumentKeyRef.current.id === nodeId);
         externalReloadRef.current = {
           key: currentDocumentStateKey,
           nonce: externalReloadNonce,
