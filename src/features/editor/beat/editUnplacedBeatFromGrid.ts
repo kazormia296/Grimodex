@@ -50,13 +50,17 @@ export async function loadBeatTextById(
 ): Promise<{ id: string; text: string; hasRuby: boolean } | null> {
   if (!beatId) return null;
   const { beats } = await hydrateIfEmpty(sceneId);
-  const target = beats.find((beat) => beat.id === beatId);
-  if (!target) return null;
-  return {
-    id: target.id,
-    text: beatToPlainText(target),
-    hasRuby: containsRuby(target.content),
-  };
+  return resolveGridBeat(beats, beatId);
+}
+
+function resolveGridBeat(beats: UnplacedBeat[], beatId: string) {
+  // 更新・削除は同じ番号の全件に及ぶので、表示外や空欄も含めて数える。
+  const matches = beats.filter((beat) => beat.id === beatId);
+  if (matches.length !== 1) return null;
+  const [target] = matches;
+  const text = beatToPlainText(target);
+  if (!text.trim()) return null;
+  return { id: target.id, text, hasRuby: containsRuby(target.content) };
 }
 
 /**
@@ -80,11 +84,11 @@ export async function editUnplacedBeatFromGrid(
 
     const store = useUnplacedBeatsStore.getState();
     const prevBeats = store.getBeats(sceneId);
-    const target = prevBeats.find((b) => b.id === beatId);
+    const target = resolveGridBeat(prevBeats, beatId);
     if (!target) {
       throw new Error(`Grid Beat edit target is unavailable: ${beatId}`);
     }
-    if (containsRuby(target.content)) {
+    if (target.hasRuby) {
       throw new Error(`Grid cannot edit a Beat with ruby: ${beatId}`);
     }
 

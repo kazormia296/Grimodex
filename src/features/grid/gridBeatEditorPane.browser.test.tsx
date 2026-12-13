@@ -824,6 +824,93 @@ describe("Grid の未配置ビートの番号", () => {
     );
   });
 
+  const rubyB = {
+    ...beat("B"),
+    content: [
+      { type: "text", text: "後方" },
+      { type: "ruby", attrs: { base: "漢字", annotation: "かんじ" } },
+    ],
+  };
+  const mention = { type: "mention", attrs: { id: "e1", label: "名前" } };
+
+  async function cardFromDb() {
+    await useTreeStore.getState().reloadTreeOrThrow(projectId);
+    const grid = card();
+    await until(() => preview()?.unplacedBeatIds?.includes("B"));
+    return grid;
+  }
+
+  it.each(["先頭", "後方", "表示範囲外", "空欄"])(
+    "番号が重複した B は開かない（%s）",
+    async (row) => {
+      const beats = [
+        beat("B"),
+        ...(row === "表示範囲外"
+          ? Array.from({ length: 7 }, (_, i) => beat(String(i)))
+          : []),
+        row === "空欄" ? beat("B", "  ") : rubyB,
+      ];
+      db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [
+        JSON.stringify(beats),
+      ]);
+      const grid = await cardFromDb();
+      await userEvent.dblClick(grid.getByText(row === "後方" ? "後方" : "B"));
+      expect(store().getBeats(scene.id)).toEqual(beats);
+      grid.expectClosed();
+    },
+  );
+
+  it.each([
+    ["番号が重複", "B edited"],
+    ["番号が重複", ""],
+    ["メンションだけ", "B edited"],
+    ["メンションだけ", ""],
+  ])("編集中の B（%s）に「%s」を書かず下書きを残す", async (change, text) => {
+    const grid = await cardFromDb();
+    await userEvent.dblClick(grid.getByText("B"));
+    await until(grid.field);
+    await userEvent.fill(grid.field()!, text);
+    act(() => {
+      if (change === "番号が重複") store().addBeat(scene.id, rubyB);
+      else store().updateBeat(scene.id, "B", { content: [mention] });
+    });
+    const before = structuredClone(store().getBeats(scene.id));
+    beatReads.mockClear();
+    await act(async () => {
+      fireEvent.keyDown(grid.field()!, { key: "Enter" });
+    });
+    expect(beatWrites).not.toHaveBeenCalled();
+    expect(beatReads).toHaveBeenCalled();
+    expect(store().getBeats(scene.id)).toEqual(before);
+    expect(saved()).toEqual([beat("A"), beat("B")]);
+    expect(grid.field()?.value).toBe(text);
+    expect(collectQuiescenceParticipantRecovery()).toMatchObject([
+      { beatId: "B", text },
+    ]);
+    fireEvent.keyDown(grid.field()!, { key: "Escape" });
+  });
+
+  it("B の保存中に中央で末尾をメンションだけにしたら古い表示からは開かない", async () => {
+    await open();
+    act(() => store().setBeats(scene.id, [beat("A"), beat("B")]));
+    const grid = card();
+    await userEvent.dblClick(grid.rows()[1]);
+    await until(grid.field);
+    await userEvent.fill(grid.field()!, "B saved");
+    write = latch();
+    await userEvent.keyboard("{Enter}");
+    await until(() => write?.entered.mock.calls.length);
+    act(() => store().updateBeat(scene.id, "B", { content: [mention] }));
+    expect(preview().unplacedBeatIds).toEqual(["A"]);
+    await act(async () => write?.release());
+    expect(grid.rows()[1].textContent).toBe("B saved");
+    expect(beatWrites).toHaveBeenCalledOnce();
+    beatWrites.mockClear();
+    await userEvent.dblClick(grid.rows()[1]);
+    expect(store().getBeats(scene.id)[1].content).toEqual([mention]);
+    grid.expectClosed();
+  });
+
   it.each(["A", "B"])(
     "B の読込中に %s が消えても C を開かず、残った B だけを保存する",
     async (removed) => {
