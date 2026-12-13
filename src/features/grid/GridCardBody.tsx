@@ -19,6 +19,8 @@ import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiesce
 import { useLatestValueDraftController } from "@/application/lifecycle/latestValueDraftController";
 import type { QuiescenceParticipantFlushOptions } from "@/application/lifecycle/quiescenceParticipants";
 import { toast } from "sonner";
+import { useGridBeatDraft } from "@/features/editor/beat/gridBeatMutationQueue";
+import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 
 type Tab = "beat" | "synopsis";
 
@@ -427,14 +429,18 @@ function BeatListItem({
     if (mountedRef.current) onEditingChangeRef.current?.(false);
   }
 
+  const field = useGridBeatDraft(sceneId, draftController);
   async function startEdit() {
     if (editingRef.current || !editable || unplacedIndex === undefined) return;
+    if (field.blocked()) return;
+    const read = field.watch();
     editingRef.current = true;
     onEditingChangeRef.current?.(true);
     let opened = false;
     try {
       const loaded = await loadBeatTextByIndex(sceneId, unplacedIndex);
       if (!mountedRef.current) return;
+      if (read.stale() || !canScheduleQuiescenceMutation()) return;
       if (!loaded) return;
       if (loaded.hasRuby) {
         toast.info(
@@ -462,6 +468,7 @@ function BeatListItem({
         );
       }
     } finally {
+      read.off();
       if (!opened) {
         beatIdRef.current = null;
         draftController.reset(previewText);
@@ -475,7 +482,9 @@ function BeatListItem({
     options?: QuiescenceParticipantFlushOptions,
   ): Promise<void> {
     if (!editingRef.current) return;
-    await draftController.save(options);
+    const cancelled = field.mark.cancelled;
+    await draftController.save(options).finally(field.settled);
+    if (field.mark.cancelled !== cancelled) return;
     endEditingSession();
     if (mountedRef.current) setEditing(false);
   }
@@ -483,6 +492,7 @@ function BeatListItem({
   function cancel() {
     if (!editingRef.current) return;
     draftController.reset(savedDraft ?? previewText);
+    field.cancel();
     endEditingSession();
     if (mountedRef.current) setEditing(false);
   }
@@ -546,8 +556,11 @@ function BeatListItem({
           rows={1}
           className="flex-1 min-w-0 resize-none overflow-hidden rounded bg-accent px-1 py-0.5 text-[11px] leading-snug outline-none focus:ring-1 focus:ring-ring"
           value={draft}
+          {...field.composition}
           onChange={(e) => {
+            if (field.blocked()) return;
             draftController.markDirty(e.target.value);
+            field.update();
             setDraft(e.target.value);
           }}
           onBlur={() => void commit().catch(() => {})}

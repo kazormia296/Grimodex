@@ -3,6 +3,7 @@ import type { Editor } from "@tiptap/core";
 import i18next from "i18next";
 import { toast } from "sonner";
 import { isBeatStreaming } from "../beat/insertBeatStream";
+import { isGridBeatPending } from "../beat/gridBeatMutationQueue";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
 import { useInlineAiStore } from "./inlineAiStore";
 import {
@@ -62,6 +63,7 @@ export interface ProvidedTextOptions {
   model?: string;
   isCurrent?: () => boolean;
   captureStagedBase?: (sessionId: string) => boolean;
+  deferForGrid?: () => void;
 }
 
 export interface InlineAiProjectionAuthority {
@@ -69,6 +71,16 @@ export interface InlineAiProjectionAuthority {
   readyRef: { current: boolean };
   writableRef?: { current: boolean };
   documentKeyRef?: { current: DocumentKey | null };
+}
+
+function gridBlocks(p?: InlineAiProjectionAuthority, defer?: () => void) {
+  const key = p?.documentKeyRef?.current;
+  if (key?.kind !== "tree" || !isGridBeatPending(key.id)) return false;
+  const node = useTreeStore.getState().nodes.find((n) => n.id === key.id);
+  if (node?.nodeType === "note") return false;
+  toast.info(i18next.t("inlineAi.gridBeatPending"));
+  defer?.();
+  return true;
 }
 
 function isProjectionCurrent(
@@ -253,6 +265,7 @@ export function useInlineAiDiff(
       // 塞ぐ。store 変異 (startGeneration) より前に判定する。
       if (blockIfPolicyOff("bodyWrite")) return;
       if (blockIfUnlicensed()) return;
+      if (gridBlocks(projection)) return;
       // Beat の生成が同じ画面へ書いている間は始めない（書き込み先の位置が動く）。
       if (isBeatStreaming(editor)) {
         toast.info(i18next.t("inlineAi.beatGeneratingBlocked"));
@@ -294,7 +307,9 @@ export function useInlineAiDiff(
       const insertPos = isReplace ? null : from;
 
       const abortController = new AbortController();
+      let gridBusy = false;
       const start = () => {
+        if (splitKey && (gridBusy = gridBlocks(projection))) return false;
         lastCallRef.current = {
           command,
           context,
@@ -336,6 +351,7 @@ export function useInlineAiDiff(
             !isWriteRestrictedByLicense(),
           start,
         );
+        if (gridBusy) return;
         if (failure) {
           notifySplitInlineAiFailure(failure);
           return;
@@ -672,6 +688,8 @@ export function useInlineAiDiff(
   const showProvidedText = useCallback(
     (text: string, opts: ProvidedTextOptions): boolean | Promise<boolean> => {
       if (!editor) return false;
+      const blocked = () => gridBlocks(projection, opts.deferForGrid);
+      if (blocked()) return false;
       const fromStaging = opts.stagingId != null;
       const splitKey = needsSplitInlineAiPreparation(editor, splitSceneKey)
         ? splitSceneKey
@@ -711,7 +729,9 @@ export function useInlineAiDiff(
       const initialInsertPos = originalRange
         ? null
         : (opts.insertPos ?? editor.state.selection.from);
+      let gridBusy = false;
       const start = () => {
+        if (splitKey && (gridBusy = blocked())) return false;
         const insertPos =
           (silent || opts.captureStagedBase) && !originalRange
             ? opts.appendAtEnd
@@ -822,6 +842,7 @@ export function useInlineAiDiff(
           allowsWrite(),
         start,
       ).then((failure) => {
+        if (gridBusy) return false;
         if (failure && !fromStaging) notifySplitInlineAiFailure(failure);
         return failure === null;
       });

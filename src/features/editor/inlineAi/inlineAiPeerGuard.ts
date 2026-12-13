@@ -50,6 +50,21 @@ export function isEditorBusyWithInlineAi(
   );
 }
 
+export function blockGridBeatEditing(id: string, silent = false) {
+  const ai = useInlineAiStore.getState();
+  if (ai.status === "idle") return false;
+  const key = encodeDocumentKey(documentKeyForEditor("scene", id));
+  try {
+    // Linear の投影は [scope, 本文キー, reloadNonce]。分割登録しない。
+    const doc = ai.activeDocumentKey ?? JSON.parse(ai.projectionKey ?? "[]");
+    if ((Array.isArray(doc) ? doc[1] : doc) !== key) return false;
+  } catch {
+    return false;
+  }
+  if (!silent) toast.info(i18next.t("inlineAi.gridBeatLocked"));
+  return true;
+}
+
 export function isUnplacedBeatEditingLocked(
   sceneId: string,
   ai = useInlineAiStore.getState(),
