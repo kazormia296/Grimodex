@@ -1628,7 +1628,8 @@ export function createMastraTurnOwner(
     const toolCallRecords: MastraAgentTurnToolCallRecord[] = [];
     const toolCallRecordIndexes = new Map<string, number>();
     const recordedIds = new Set<string>();
-    const repeated: boolean[] = [];
+    // Reused IDs and Stop recoveries must not crowd out completed first uses.
+    const deferrable: boolean[] = [];
     const startedToolCallKeys = new Set<string>();
     const completedToolCallKeys = new Set<string>();
     const uiToolResults = new Map<string, MastraAgentTurnUiToolResult>();
@@ -1674,7 +1675,7 @@ export function createMastraTurnOwner(
 
       // Check each record at its wire depth without rechecking the turn text.
       const validRecords: MastraAgentTurnToolCallRecord[] = [];
-      const validRepeated: boolean[] = [];
+      const validDeferrable: boolean[] = [];
       for (const [i, record] of toolCallRecords.entries()) {
         if (
           parseMastraAgentTurnLoopResult({
@@ -1687,19 +1688,18 @@ export function createMastraTurnOwner(
           })
         ) {
           validRecords.push(record);
-          validRepeated.push(repeated[i]!);
+          validDeferrable.push(deferrable[i]!);
         }
       }
       result.toolCallRecords = validRecords;
       if (parseMastraAgentTurnLoopResult(result)) return result;
-      if (!validRepeated.includes(true)) return result;
+      if (!validDeferrable.includes(true)) return result;
 
-      // Reserve every first use, including those after a reused ID.
-      const records = validRecords.filter((_, i) => !validRepeated[i]);
+      const records = validRecords.filter((_, i) => !validDeferrable[i]);
       result.toolCallRecords = records;
       let skipped = 0;
       for (const [i, record] of validRecords.entries()) {
-        if (!validRepeated[i]) continue;
+        if (!validDeferrable[i]) continue;
         records.splice(i - skipped, 0, record);
         if (!parseMastraAgentTurnLoopResult(result)) {
           records.splice(i - skipped, 1);
@@ -2195,7 +2195,7 @@ export function createMastraTurnOwner(
               const key = toolCallKey(turn.handle?.executionId, block.id);
               if (toolCallRecordIndexes.has(key)) continue;
               toolCallRecordIndexes.set(key, toolCallRecords.length);
-              repeated.push(recordedIds.has(block.id));
+              deferrable.push(recordedIds.has(block.id));
               recordedIds.add(block.id);
               toolCallRecords.push({
                 name: block.name,
@@ -2390,6 +2390,7 @@ export function createMastraTurnOwner(
             uiToolResults.get(key) ??
             nativeWriteOutput(call.name, write.content);
           toolCallRecords[i] = { ...call, ...write, resultSummary, tokensUsed };
+          deferrable[i] = true;
           loopState = recordToolResultTokens(loopState, tokensUsed);
           completedToolCallKeys.add(key);
         }
@@ -2400,13 +2401,17 @@ export function createMastraTurnOwner(
           if (error !== undefined || (!undoId && !settingProposal)) continue;
           const i = toolCallRecordIndexes.get(key);
           if (i === undefined || completedToolCallKeys.has(key)) continue;
+          const call = toolCallRecords[i]!;
+          if (!MASTRA_UI_TOOL_NAMES.some((name) => name === call.name))
+            continue;
           toolCallRecords[i] = {
-            ...toolCallRecords[i]!,
+            ...call,
             resultSummary: summary,
             tokensUsed,
             ...(undoId ? { undoId } : {}),
             ...(settingProposal ? { settingProposal } : {}),
           };
+          deferrable[i] = true;
           loopState = recordToolResultTokens(loopState, tokensUsed);
           completedToolCallKeys.add(key);
         }
@@ -2418,7 +2423,7 @@ export function createMastraTurnOwner(
         for (let index = toolCallRecords.length - 1; index >= 0; index -= 1) {
           if (completedRecordIndexes.has(index)) continue;
           toolCallRecords.splice(index, 1);
-          repeated.splice(index, 1);
+          deferrable.splice(index, 1);
         }
         loopState = markAgentLoopAborted(loopState);
         if (sendTerminalProgress({ kind: "stopped", reason: "user-stop" })) {

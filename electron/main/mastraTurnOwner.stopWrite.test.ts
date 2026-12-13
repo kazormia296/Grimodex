@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import {
+  MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX,
   parseMastraAgentTurnStartResult,
   type MastraAgentTurnQuestionPayload,
 } from "../shared/mastraAgentTurnWire.js";
@@ -82,6 +83,7 @@ type UiCall = typeof command | typeof setting | typeof help;
 
 function fixture(
   calls: (typeof tree | (typeof writes)[number] | UiCall)[] = writes,
+  secondText = "",
 ) {
   const context = {
     sender: Object.assign(new EventEmitter(), {
@@ -125,7 +127,15 @@ function fixture(
       const call = calls[sends++];
       return JSON.stringify(
         call
-          ? { blocks: [{ type: "tool_use", ...call }], stopReason: "tool_use" }
+          ? {
+              blocks: [
+                ...(sends === 2 && secondText
+                  ? [{ type: "text", content: secondText }]
+                  : []),
+                { type: "tool_use", ...call },
+              ],
+              stopReason: "tool_use",
+            }
           : {
               blocks: [{ type: "text", content: "done" }],
               stopReason: "end_turn",
@@ -238,13 +248,11 @@ function fixture(
   };
 }
 
-it.each([
-  ["S1", 2, "success"],
-  ["S2", 2, "failure"],
-  ["S2", 2, "missing"],
-  ["S3", 1, "success"],
-] as const)("%s: Stop during Native write %i (%s)", async (_, n, outcome) => {
-  const h = fixture();
+async function stopDuringWrite(
+  h: ReturnType<typeof fixture>,
+  n: number,
+  outcome: "success" | "failure" | "missing",
+) {
   const entered = deferred<void>();
   const pending = deferred<string>();
   if (n === 2)
@@ -260,14 +268,97 @@ it.each([
   else if (outcome === "missing") pending.resolve("null");
   else pending.resolve(JSON.stringify(records[n - 1]!.content));
   const loop = await started;
-  const expected = records.slice(0, outcome === "success" ? n : n - 1);
   expect(h.sends()).toBe(n);
   expect(h.writer).toHaveBeenCalledTimes(n);
-  expect(h.sendWriteCompleted).toHaveBeenCalledTimes(expected.length);
+  expect(h.sendWriteCompleted).toHaveBeenCalledTimes(
+    outcome === "success" ? n : n - 1,
+  );
   expect(loop.stoppedReason).toBe("aborted");
+  return loop;
+}
+
+it.each([
+  ["S1", 2, "success"],
+  ["S2", 2, "failure"],
+  ["S2", 2, "missing"],
+  ["S3", 1, "success"],
+] as const)("%s: Stop during Native write %i (%s)", async (_, n, outcome) => {
+  const loop = await stopDuringWrite(fixture(), n, outcome);
+  const expected = records.slice(0, outcome === "success" ? n : n - 1);
   expect(loop.toolCallRecords).toEqual(expected);
   expect(loop.usage.totalTokens).toBe(
     expected.reduce((sum, r) => sum + r.tokensUsed, 0),
+  );
+});
+
+const nearLimit = "x".repeat(MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX - 1500);
+
+it("W1: Stop drops an overflowing write but charges both writes", async () => {
+  const h = fixture(
+    [writes[0]!, { ...writes[1]!, input: { title: "x".repeat(2048) } }],
+    nearLimit,
+  );
+  const loop = await stopDuringWrite(h, 2, "success");
+  expect(loop.finalText.length).toBe(nearLimit.length);
+  expect(loop.toolCallRecords).toEqual([records[0]]);
+  expect(loop.usage.totalTokens).toBe(
+    records[0]!.tokensUsed + records[1]!.tokensUsed,
+  );
+});
+
+it("W2: Stop drops an overflowing UI result but charges both calls", async () => {
+  const h = fixture([writes[0]!, command], nearLimit);
+  const started = h.run();
+  const { requestId, toolCallId } = await h.question;
+  const answer = await h.owner.answer(h.context, {
+    requestId,
+    result: {
+      toolCallId,
+      name: command.name,
+      content: { test: true },
+      summary: "x".repeat(2048),
+      undoId: "undo-layout",
+      tokensUsed: 7,
+    },
+  });
+  expect(answer.status).toBe("accepted");
+  expect(h.stop()).toBe(true);
+  const loop = await started;
+  expect(loop.stoppedReason).toBe("aborted");
+  expect(loop.finalText.length).toBe(nearLimit.length);
+  expect(loop.toolCallRecords).toEqual([records[0]]);
+  expect(loop.usage.totalTokens).toBe(records[0]!.tokensUsed + 7);
+});
+
+it("W3: Stop cannot rescue a tree write without an undo ID as a UI proposal", async () => {
+  const h = fixture([tree]);
+  const started = h.run();
+  const { requestId, toolCallId } = await h.question;
+  const answer = await h.owner.answer(h.context, {
+    requestId,
+    result: {
+      toolCallId,
+      name: tree.name,
+      content: { createdIds: ["s"] },
+      summary: "invalid tree result",
+      settingProposal: { id: "proposal-1", ...setting.input },
+      tokensUsed: 7,
+    },
+  });
+  expect(answer.status).toBe("accepted");
+  expect(h.stop()).toBe(true);
+  const loop = await started;
+  expect(loop.stoppedReason).toBe("aborted");
+  expect(loop.toolCallRecords).toEqual([]);
+  expect(loop.usage.totalTokens).toBe(0);
+});
+
+it("W4: Stop keeps both writes when the next response reuses the ID", async () => {
+  const h = fixture([writes[0]!, { ...writes[1]!, id: writes[0]!.id }]);
+  const loop = await stopDuringWrite(h, 2, "success");
+  expect(loop.toolCallRecords).toEqual(records);
+  expect(loop.usage.totalTokens).toBe(
+    records[0]!.tokensUsed + records[1]!.tokensUsed,
   );
 });
 
