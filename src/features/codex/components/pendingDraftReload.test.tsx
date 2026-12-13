@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import "@/features/editor/editorPaneMocks.testSupport";
+import { paneMockState } from "@/features/editor/editorPaneMocks.testSupport";
 import {
   act,
   cleanup,
@@ -13,7 +13,12 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import type { DetachedSource } from "@/hooks/detachedDrafts";
+import {
+  AlreadyNotifiedSaveError,
+  discardAllAutoSaves,
+} from "@/hooks/useAutoSave";
+import i18next from "@/lib/i18n";
 import { getCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
@@ -28,7 +33,7 @@ import { usePhaseStore } from "../phaseStore";
 import { CodexDetailContent } from "./CodexDetailContent";
 
 // 外れた段階の欄が預けた下書きは module に残るので、試験の終わりに捨てる。
-const heldDrafts = vi.hoisted(() => [] as { cancel: () => void }[]);
+const heldDrafts = vi.hoisted(() => [] as DetachedSource<unknown>[]);
 vi.mock("@/hooks/detachedDrafts", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/hooks/detachedDrafts")>();
@@ -500,6 +505,86 @@ describe("段階の詳細欄の読み直し", () => {
         version: 2,
       };
     };
+
+    it.each([
+      { label: "要約", column: "summaryOverride", delay: 1000 },
+      { label: "本文", column: "contentOverride", delay: 2000 },
+    ] as const)(
+      "段階の$label：閉じた欄の遅い照合で帯が戻らず、開き直して保持した文が保存される",
+      async ({ column, delay }) => {
+        const view = render(detail());
+        const leave = () => act(async () => view.rerender(detail("research")));
+        const reopen = () => act(async () => view.rerender(detail()));
+        const edit = (text: string) => {
+          if (column === "contentOverride") {
+            replaceRichText(text);
+            return JSON.stringify(richText().getJSON());
+          }
+          change(screen.getByDisplayValue(initialPhase.summaryOverride!), text);
+          return text;
+        };
+
+        // 保存待ちのまま帯に回し、戻した下書きの照合だけを保留する。
+        edit("前の下書き");
+        await bump(phaseKey);
+        expect(screen.getByTestId(conflictTestId)).toBeVisible();
+        await leave();
+        let release!: (phase: CodexEntryPhase) => void;
+        const response = new Promise<CodexEntryPhase>((resolve) => {
+          release = resolve;
+        });
+        const started = vi.fn<typeof getPhase>(() => response);
+        readPhase.mockImplementationOnce(started);
+        await reopen();
+        expect(started).toHaveBeenCalledWith(initialPhase.id);
+
+        await leave();
+        const retired = heldDrafts.at(-1)!;
+        expect(retired.status()).toBe("saving");
+        await reopen();
+        const value = edit("新しい文");
+        expect(value).toContain("新しい文");
+        const outside = column === "summaryOverride" ? "外の文" : doc("外の文");
+        persistedPhase = { ...persistedPhase, [column]: outside, version: 2 };
+        await advance(delay);
+        expect(updatePhase).toHaveBeenLastCalledWith(
+          initialPhase.id,
+          { [column]: value },
+          { baseVersion: 1 },
+        );
+        expect(screen.getByTestId(conflictTestId)).toBeVisible();
+        await act(async () => {
+          fireEvent.click(screen.getByTestId("external-edit-keep"));
+        });
+        expect(screen.queryByTestId(conflictTestId)).toBeNull();
+        expect(persistedPhase[column]).toBe(outside);
+
+        // 保持の予約が発火する前に、閉じた欄の保存の決着を待つ。
+        const from = paneMockState.toasts.length;
+        const saving = retired.flush();
+        await act(async () => {
+          release(persistedPhase);
+          await expect(saving).rejects.toBeInstanceOf(AlreadyNotifiedSaveError);
+        });
+        expect(screen.queryByTestId(conflictTestId)).toBeNull();
+        expect(persistedPhase[column]).toBe(outside);
+        expect(paneMockState.toasts.slice(from)).toContain(
+          i18next.t("phase.editConflict"),
+        );
+        expect(retired.status()).toBe("unsaved");
+        expect(retired.read().value).toContain("前の下書き");
+
+        await advance(delay);
+        expect(updatePhase).toHaveBeenLastCalledWith(
+          initialPhase.id,
+          { [column]: value },
+          { baseVersion: 2 },
+        );
+        expect(persistedPhase[column]).toBe(value);
+        expect(persistedPhase.version).toBe(3);
+        expect(screen.queryByTestId(conflictTestId)).toBeNull();
+      },
+    );
 
     it("読み直し中に場面を移った後の打鍵は残して帯を出し、保持で書ける", async () => {
       const index = usePhaseStore.getState().sceneTimeIndex;

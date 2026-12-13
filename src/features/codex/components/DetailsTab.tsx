@@ -571,7 +571,7 @@ export function DetailsTab({
           await assertPhaseStillBased("summary", phaseId, snapshot, {
             documentKey: documentKeyForPhase(phaseId),
             entryId: entry.id,
-            retired: phaseRetiredRef.current,
+            isRetired: () => phaseRetiredRef.current,
           });
           await persistPhasePatch(
             phaseId,
@@ -613,7 +613,7 @@ export function DetailsTab({
           await assertPhaseStillBased("content", phaseId, snapshot, {
             documentKey: documentKeyForPhase(phaseId),
             entryId: entry.id,
-            retired: phaseRetiredRef.current,
+            isRetired: () => phaseRetiredRef.current,
           });
           await persistPhasePatch(
             phaseId,
