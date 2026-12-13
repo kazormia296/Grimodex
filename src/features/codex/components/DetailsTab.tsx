@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
 import {
+  summaryLF,
   summaryPlain,
   summaryPlainOrNull,
 } from "@/../electron/shared/summaryDocument";
@@ -72,6 +73,7 @@ interface DetailsTabProps {
   entry: CodexEntry;
   summaryOwner: SynopsisContentOwner;
   draftContextModeRef: React.RefObject<string>;
+  /** Base の表示用の平文。保存行の生値は entry.summary。 */
   summary: string;
   onSummaryChange: (value: string) => void;
   onContentChange: (
@@ -936,13 +938,16 @@ export function DetailsTab({
   const [showBaseContent, setShowBaseContent] = useState(false);
 
   // プレビューsummary（プレビューモードのみ）
-  const baseSummary = summaryPlain(summary);
+  const baseSummary = summary;
+  const summaryEmpty =
+    summary === "" && !(entry.summary && summaryPlain(entry.summary) === "");
   const previewSummary =
     isPreviewMode && previewResolvedState != null
       ? previewResolvedState.summary
       : null;
   const hasPreviewSummary =
-    previewSummary != null && previewSummary !== baseSummary;
+    previewSummary != null &&
+    summaryLF(previewSummary) !== summaryLF(baseSummary);
 
   // Contentエディタのkeyとinitial content
   // - activePhaseContentMode: フェーズのcontentOverrideで初期化、フェーズ変更時に再マウント
@@ -1131,7 +1136,7 @@ export function DetailsTab({
         ) : (
           <textarea
             data-testid="codex-detail-summary"
-            value={readOnly || isPreviewMode ? baseSummary : summary}
+            value={summary}
             onChange={(e) => handleSummaryChange(e.target.value)}
             readOnly={readOnly || isPreviewMode}
             rows={3}
@@ -1140,7 +1145,7 @@ export function DetailsTab({
           />
         )}
         {/* S5: hint when summary is empty but content exists */}
-        {summary === "" &&
+        {summaryEmpty &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (
@@ -1150,7 +1155,7 @@ export function DetailsTab({
           )}
         {/* M4: AI auto-generate button */}
         {!hideGenerateSummary &&
-          summary === "" &&
+          summaryEmpty &&
           !emptyContent &&
           !isActivePhaseSummaryMode &&
           !isPreviewMode && (

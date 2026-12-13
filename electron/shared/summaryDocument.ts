@@ -32,6 +32,14 @@ export function summaryPlain(value: string): string {
   return doc === null ? value : nodePlain(doc);
 }
 
+export function summaryLF(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
+}
+
+export function summaryDisplay(stored: string | null | undefined): string {
+  return summaryLF(summaryPlain(stored ?? ""));
+}
+
 export function summaryPlainOrNull(value: string | null): string | null {
   return value === null ? null : summaryPlain(value);
 }

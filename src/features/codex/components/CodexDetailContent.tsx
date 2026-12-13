@@ -101,7 +101,7 @@ import {
   registerDetailBodySave,
 } from "@/features/editor/centerBodyClaims";
 import { createCodexDraftBase, useCodexFieldDraft } from "./codexDraftRestore";
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import {
@@ -240,7 +240,7 @@ export function CodexDetailContent({
     entry.type as CodexEntryType,
   );
   const [name, setName] = useState(entry.name);
-  const [summary, setSummary] = useState(entry.summary ?? "");
+  const [summary, setSummary] = useState(() => summaryDisplay(entry.summary));
   const [notes, setNotes] = useState(
     !entry.notes || entry.notes === "{}" ? "" : entry.notes,
   );
@@ -416,7 +416,7 @@ export function CodexDetailContent({
       loadedVersionRef.current = latest.version;
       draftBase.load(latest);
       showStructural(latest, preserveName ? { name: true } : {});
-      summaryRef.current = latest.summary ?? "";
+      summaryRef.current = summaryDisplay(latest.summary);
       setSummary(summaryRef.current);
       contentRef.current =
         !latest.content || latest.content === "{}" ? "" : latest.content;
@@ -1115,10 +1115,7 @@ export function CodexDetailContent({
     for (const field of ["summary", "content", "notes"] as const) {
       if (field === "content" && bodyWriteBlockedRef.current) continue;
       // `restored` は照合の印で、打った文の判定には使わない。
-      if (
-        draftBase.edited.has(field) &&
-        texts[field] !== draftBase.saved[field]
-      ) {
+      if (draftBase.edited.has(field) && !draftBase.same(field, texts[field])) {
         local.add(field);
         draftBase.restored.delete(field);
       } else {
@@ -1248,7 +1245,7 @@ export function CodexDetailContent({
       // 「保存中」は書いた後の版づくりの間も続くので、保存した値と違う時だけ数える。
       return (
         status === "unsaved" ||
-        (status === "saving" && value.current !== draftBase.saved[field])
+        (status === "saving" && !draftBase.same(field, value.current))
       );
     }) ||
     // 一覧の控え（tagsCache）はタグの保存が書いているので、下書きに数えない。
@@ -1826,7 +1823,7 @@ export function CodexDetailContent({
           />
         )}
         {activeTab === "timeline" && (
-          <TimelineTab entry={draftEntry} baseSummary={summaryPlain(summary)} />
+          <TimelineTab entry={draftEntry} baseSummary={summary} />
         )}
         {activeTab === "foreshadow" && (
           <ForeshadowTab codexEntryId={entry.id} />

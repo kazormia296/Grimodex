@@ -669,7 +669,7 @@ describe("DetailsTab Phase preview", () => {
 
   it("継承中の Phase と Base の対照を LF の平文で開き、表示だけでは保存しない", async () => {
     phaseState.phasesByEntry = {
-      [entry.id]: [{ ...phase, summaryOverride: null }],
+      "entry-1": [{ ...phase, summaryOverride: null }],
     };
     render(
       <CodexDetailContent
@@ -690,7 +690,7 @@ describe("DetailsTab Phase preview", () => {
 
   it("Phase プレビューで CRLF と LF だけの差は表示しない", () => {
     phaseState.phasesByEntry = {
-      [entry.id]: [{ ...phase, summaryOverride: "甲\r\n乙" }],
+      "entry-1": [{ ...phase, summaryOverride: "甲\r\n乙" }],
     };
     useCodexStore.setState({ previewPhaseByEntry: { [entry.id]: phase.id } });
     render(

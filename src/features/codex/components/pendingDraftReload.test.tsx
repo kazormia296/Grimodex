@@ -187,25 +187,6 @@ afterEach(async () => {
 });
 
 describe("項目の詳細欄の保存待ち", () => {
-  it("読み直した概要の改行と文書形式だけが変わっても下書きの復元で競合しない", async () => {
-    const view = render(detail());
-    persisted = { ...persisted, summary: doc("甲\r\n乙") };
-    await bump(entryKey);
-    expect.soft(summary()).toHaveValue("甲\n乙");
-    change(summary(), "下書き");
-    writeText.mockResolvedValueOnce({ persisted: false, version: 0 });
-    await act(async () => view.unmount());
-    expect(writeText).toHaveBeenCalledTimes(1);
-
-    persisted = { ...persisted, summary: "甲\n乙" };
-    render(detail());
-    await advance(0);
-    expect(summary()).toHaveValue("下書き");
-    expect(screen.queryByTestId(conflictTestId)).toBeNull();
-    expect(persisted.summary).toBe("下書き");
-    expect(isDirty()).toBe(false);
-  });
-
   it.each([
     { label: "メモ", field: "notes", tab: "research" },
     { label: "本文", field: "content", tab: "details" },

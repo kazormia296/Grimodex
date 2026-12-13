@@ -645,6 +645,38 @@ describe("CodexDetailContent draft integrity", () => {
     expect(screen.getByTestId("draft-aliases")).toHaveTextContent("next-alias");
   });
 
+  it("読み直した概要の改行と文書形式だけが変わっても下書きの復元で競合しない", async () => {
+    const entry = { ...INITIAL_ENTRY, id: "base-summary-reload" };
+    const open = () =>
+      render(<CodexDetailContent entry={entry} onDelete={vi.fn()} />);
+    const view = open();
+    mockGetCodexEntry.mockResolvedValue({ ...entry, summary: "甲\r\n乙" });
+    await act(async () => {
+      useExternalWriteStore.getState().bumpReloadNonce({
+        kind: "codex",
+        id: entry.id,
+        phaseId: null,
+      });
+    });
+    const field = screen.getByTestId("draft-summary");
+    expect(field).toHaveValue("甲\n乙");
+    fireEvent.change(field, { target: { value: "下書き" } });
+    const write = vi.mocked(useCodexStore.getState().updateText);
+    write.mockResolvedValueOnce({ persisted: false });
+    await act(async () => view.unmount());
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+
+    mockGetCodexEntry.mockResolvedValue({
+      ...entry,
+      summary: summaryDocFromPlain("甲\n乙"),
+    });
+    open();
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(2));
+    expect(screen.getByTestId("draft-summary")).toHaveValue("下書き");
+    expect(write.mock.calls[1][1]).toEqual({ summary: "下書き" });
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(0);
+  });
+
   it("土台は読み込み時だけ平文化し、送った文書風の文字列はそのまま比べる", async () => {
     const plain = '{"type":"doc"}';
     const entry = { ...INITIAL_ENTRY, summary: summaryDocFromPlain(plain) };
