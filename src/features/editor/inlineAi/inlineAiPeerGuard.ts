@@ -1,6 +1,9 @@
 import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { createEditorInputScopeKey } from "../editorInputReady";
 import {
   documentKeyForEditor,
   encodeDocumentKey,
@@ -48,6 +51,31 @@ export function isEditorBusyWithInlineAi(
     (ai.status !== "idle" && !!editor && ai.activeEditor === editor) ||
     isEditorLockedByInlineAiPeer(editor, ai)
   );
+}
+
+export function gridBeatScope() {
+  const workspace = getCurrentWorkspaceIdentity();
+  return createEditorInputScopeKey({
+    projectId: getCurrentProjectId(),
+    workspacePath: workspace?.path ?? null,
+    workspaceOpenRevision: workspace?.openRevision ?? 0,
+  });
+}
+
+export function blockGridBeatEditing(sceneId: string) {
+  const ai = useInlineAiStore.getState();
+  if (ai.status === "idle" || !ai.projectionKey) return false;
+  try {
+    // Linear は分割登録しないため、投影 [scope, 本文キー, reloadNonce] を使う。
+    const [scope, linearKey] = JSON.parse(ai.projectionKey) as unknown[];
+    const key = encodeDocumentKey(documentKeyForEditor("scene", sceneId));
+    const owner = ai.activeDocumentKey ?? linearKey;
+    if (scope !== gridBeatScope() || owner !== key) return false;
+  } catch {
+    return false;
+  }
+  toast.info(i18next.t("inlineAi.gridBeatLocked"));
+  return true;
 }
 
 export function isUnplacedBeatEditingLocked(

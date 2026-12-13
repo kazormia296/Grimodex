@@ -66,7 +66,9 @@ import {
   focusPanelWindow,
   hasPanelWindow,
   openPanelWindow,
+  senderDocument,
 } from "./windows.js";
+import { beginSceneEditWrite } from "./sceneEditWrites.js";
 import {
   claimNarrativeMaintenanceForegroundRelease,
   normalizeWorkspaceBinding,
@@ -2194,6 +2196,12 @@ export function registerIpcRouter(
   ipcMain.handle(
     IPC.invoke,
     async (event, cmd: unknown, args: unknown): Promise<Envelope> => {
+      const sceneWrite = beginSceneEditWrite(
+        cmd,
+        args,
+        () => profileEgress?.readTrustedWorkspaceBinding?.()?.bindingToken,
+        () => senderDocument(event),
+      );
       const workspaceOpenStartedAt = workspaceOpenTraceEnabled(cmd)
         ? performance.now()
         : null;
@@ -2513,7 +2521,7 @@ export function registerIpcRouter(
             // 台帳の有無や分岐によらず、Native の直前で確かめる。
             assertStillApproved();
             return await dispatchInvoke(cmd, args, {
-              backend,
+              backend: sceneWrite ? sceneWrite.wrap(backend) : backend,
               shell: {
                 ...buildShellCommandHandlers(win),
                 ...injectedHandlers,
@@ -3081,6 +3089,7 @@ export function registerIpcRouter(
         }
         return envelope;
       } finally {
+        sceneWrite?.finish();
         if (workspaceOpenStartedAt !== null) {
           logWorkspaceOpenMainTrace(
             workspaceOpenStartedAt,
