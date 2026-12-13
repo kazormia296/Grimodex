@@ -93,14 +93,25 @@ pub fn attach_codex_spans(
     conn: &Connection,
     entry_id: &str,
     base_json: &str,
+    record_summary_time: bool,
 ) -> anyhow::Result<String> {
     let mut snap: Value = serde_json::from_str(base_json).context("parse codex snapshot")?;
-    snap["authorshipSpans"] = codex_span_items(conn, entry_id, false)?;
+    snap["authorshipSpans"] = codex_span_items(conn, entry_id, false, record_summary_time)?;
     Ok(serde_json::to_string(&snap)?)
 }
 
-pub fn codex_span_items(conn: &Connection, entry_id: &str, summary_only: bool) -> anyhow::Result<Value> {
-    let spans = load_codex_spans(conn, entry_id, summary_only)?;
+pub fn codex_span_items(
+    conn: &Connection,
+    entry_id: &str,
+    summary_only: bool,
+    record_summary_time: bool,
+) -> anyhow::Result<Value> {
+    let mut spans = load_codex_spans(conn, entry_id, summary_only)?;
+    if !record_summary_time {
+        for span in &mut spans {
+            span.timestamp = None;
+        }
+    }
     let mut items = json!(spans);
     // Mark each row rather than the snapshot: the change feed digest drops
     // `authorshipSpans` as a whole, but not other new top-level keys.
@@ -165,6 +176,10 @@ fn recorded_spans(snap: &Value) -> anyhow::Result<Vec<AuthorshipSpanSnap>> {
     )
 }
 
+pub fn codex_summary(snap: &Value) -> Option<&str> {
+    snap.get("summary").map(Value::as_str).unwrap_or(Some(""))
+}
+
 pub fn check_codex_summary(
     conn: &Connection,
     entry_id: &str,
@@ -172,7 +187,7 @@ pub fn check_codex_summary(
     version: i64,
     expected: &Value,
 ) -> anyhow::Result<()> {
-    let summary = expected.get("summary").map(Value::as_str).unwrap_or(Some(""));
+    let summary = codex_summary(expected);
     let matches: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM codex_entries WHERE id=?1 AND project_id=?2
          AND version=?3 AND summary IS ?4)",
@@ -210,6 +225,10 @@ pub fn restore_codex_span_changes(
     summary_only: bool,
 ) -> anyhow::Result<()> {
     if !codex_snapshot_spans_usable(conn, entry_id, target)? {
+        let summary = codex_summary(target);
+        if source.is_some_and(|from| codex_summary(from) != summary) {
+            restore_unknown_codex_authorship_spans(conn, entry_id, summary, None, true, false)?;
+        }
         return Ok(());
     }
     let mut spans = recorded_spans(target)?;
@@ -224,7 +243,8 @@ pub fn restore_codex_span_changes(
                 let in_lane = |s: &&AuthorshipSpanSnap| s.is_summary() == lane;
                 previous.iter().filter(in_lane).ne(spans.iter().filter(in_lane))
             };
-            summary = from["summary"] != target["summary"] || changed(true);
+            // 生値だけを書いた操作では、時刻を控えていない同じ行を作り直さない。
+            summary = changed(true);
             body &= from["content"] != target["content"] || changed(false);
         }
     }

@@ -13,8 +13,9 @@ use grimodex_core::chronicle_time::{
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
+use grimodex_core::snapshots::codex_summary;
 use grimodex_core::undo_journal::{
-    advance_codex_journal_state_token, checked_codex_source, codex_journal_snapshot,
+    advance_codex_replay_token, checked_codex_source, codex_journal_snapshot,
     codex_tag_links, load_undo_journal, replay_codex_tag_delta_in_tx, with_codex_tag_delta, CodexTagLinks,
 };
 
@@ -1752,13 +1753,24 @@ fn attach_maintenance_transaction_id(
     Ok(value)
 }
 
+fn check_replay_visibility(target: &Value, result: &Value) -> anyhow::Result<()> {
+    let saved = &target["contextMode"];
+    let mode = &result["contextMode"];
+    anyhow::ensure!(
+        saved.is_string() && (mode == "hidden" || mode == saved),
+        "Codex version conflict: journal visibility mismatch"
+    );
+    Ok(())
+}
+
 fn apply_renderer_codex_create_fields(
     conn: &rusqlite::Connection,
     project_id: &str,
-    entry_id: &str,
-    undo_journal_id: &str,
+    created: &mut CodexEntryCreateTxResult,
     context: &RendererCanonicalWriteContext,
 ) -> anyhow::Result<()> {
+    let entry_id = created.entity_id.as_str();
+    let undo_journal_id = created.undo_journal_id.as_str();
     let updated = conn.execute(
         "UPDATE codex_entries
             SET context_mode = COALESCE(?3, context_mode),
@@ -1789,16 +1801,30 @@ fn apply_renderer_codex_create_fields(
             "Codex version conflict: journal does not belong to the replayed entry and operation"
         );
         let target = codex_journal_snapshot(&journal, redo)?;
+        created.version = if redo {
+            // 作成の段は次の Undo でも作成時の版を送る。
+            journal.result_version
+        } else {
+            let version = journal.base_version.checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("Codex delete restore version overflow"))?;
+            advance_codex_replay_token(
+                conn, project_id, entry_id, journal.base_version, version, Some(undo_journal_id),
+            )?;
+            version
+        };
         conn.execute(
-            "UPDATE codex_entries SET summary = ?3 WHERE id = ?1 AND project_id = ?2",
-            rusqlite::params![entry_id, project_id, target["summary"].as_str()],
+            "UPDATE codex_entries SET summary = ?3, version = ?4 WHERE id = ?1 AND project_id = ?2",
+            rusqlite::params![entry_id, project_id, codex_summary(&target), created.version],
         )?;
+        created.after_snapshot = collect_codex_entry_snapshot(conn, entry_id)?;
+        check_replay_visibility(&target, &created.after_snapshot)?;
         grimodex_core::snapshots::restore_codex_span_changes(conn, entry_id, None, &target, true)?;
     } else {
         let after_json = grimodex_core::undo_journal::codex_update_after_snapshot(
             conn,
             entry_id,
             &collect_codex_entry_snapshot(conn, entry_id)?.to_string(),
+            true,
         )?;
         let journal_updated = conn.execute(
             "UPDATE undo_journal
@@ -2389,6 +2415,7 @@ pub(crate) fn apply_codex_entry_create_in_tx(
             conn,
             input.entry_id,
             &after_snapshot.to_string(),
+            true,
         )?;
         let after_json = with_codex_tag_delta(
             conn,
@@ -2548,10 +2575,18 @@ fn patch_codex_entry(
         rusqlite::params![input.entry_id, input.project_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let record_time = input.write_undo_journal && input.authorship_spans.is_some_and(|spans| {
+        input.summary.is_some() || spans.iter().enumerate().any(|(i, span)| {
+            let lane = input.authorship_span_lanes.and_then(|l| l.get(i)).and_then(Option::as_deref);
+            let model = lane_model(lane, span.model.as_deref());
+            model.as_deref().or(input.model) == Some(LANE_SUMMARY_MODEL)
+        })
+    });
     let before_json = grimodex_core::undo_journal::codex_update_before_snapshot(
         conn,
         input.entry_id,
         &before_base,
+        record_time,
     )?;
     let before_snapshot: Value = serde_json::from_str(&before_json)?;
     if db_version != input.base_version {
@@ -2622,7 +2657,7 @@ fn patch_codex_entry(
     }
     if let Some(summary) = effective_summary {
         sets.push(format!("summary = ?{param_idx}"));
-        let raw = replay.map_or(Some(summary), |snap| snap["summary"].as_str());
+        let raw = replay.map_or(Some(summary), codex_summary);
         params.push(Box::new(raw.map(str::to_owned)));
         param_idx += 1;
     }
@@ -2729,6 +2764,7 @@ fn patch_codex_entry(
             conn,
             input.entry_id,
             &after_snapshot.to_string(),
+            record_time,
         )?;
         let after_json = with_codex_tag_delta(
             conn,
@@ -2889,7 +2925,7 @@ fn restore_deleted_codex_entry_from_snapshot(
             entry.get("aliases").and_then(Value::as_str),
             entry.get("excludedAliases").and_then(Value::as_str),
             entry.get("readings").and_then(Value::as_str),
-            entry.get("summary").and_then(Value::as_str),
+            codex_summary(entry),
             entry.get("content").and_then(Value::as_str).unwrap_or("{}"),
             entry.get("parentId").and_then(Value::as_str),
             entry.get("icon").and_then(Value::as_str),
@@ -3757,14 +3793,16 @@ fn restore_renderer_codex_delete_cascade_in_tx(
         &journal_snapshot,
         replay_version,
     )?;
-    grimodex_core::undo_journal::advance_codex_journal_state_token(
+    advance_codex_replay_token(
         conn,
         &payload.project_id,
         entry_id,
         journal.base_version,
         replay_version,
+        Some(journal_id),
     )?;
     let root_after = collect_codex_entry_snapshot(conn, entry_id)?;
+    check_replay_visibility(&journal_snapshot["entry"], &root_after)?;
     let mut narrative_events = codex_delete_cascade_restore_feed_events(
         conn,
         &payload.project_id,
@@ -4006,7 +4044,7 @@ fn agent_codex_create_internal(
                 )?;
                 anyhow::ensure!(!exists, "Codex entry '{entry_id}' version conflict during journal restore");
             }
-            let created = apply_codex_entry_create_in_tx(
+            let mut created = apply_codex_entry_create_in_tx(
                 conn,
                 CodexEntryCreateTxInput {
                     project_id: &payload.project_id,
@@ -4041,8 +4079,7 @@ fn agent_codex_create_internal(
                 apply_renderer_codex_create_fields(
                     conn,
                     &payload.project_id,
-                    &created.entity_id,
-                    &created.undo_journal_id,
+                    &mut created,
                     context,
                 )?;
             }
@@ -4268,7 +4305,7 @@ fn agent_codex_update_internal(
                 let source = checked_codex_source(conn, &row, undo)?;
                 let target = codex_journal_snapshot(&row, !undo)?;
                 // 欄の有無だけを patch に伝え、NULL を含む値は journal から直接 bind する。
-                payload.summary = (source["summary"] != target["summary"]).then(String::new);
+                payload.summary = (codex_summary(&source) != codex_summary(&target)).then(String::new);
                 payload.authorship_spans = None;
                 let token = if undo { row.base_version } else { row.result_version };
                 Some((source, target, token))
@@ -4338,11 +4375,12 @@ fn agent_codex_update_internal(
                 replay.as_ref().map(|(_, target, _)| target),
             )?;
             if let Some((source, target, token)) = replay {
+                check_replay_visibility(&target, &patched.after_snapshot)?;
                 grimodex_core::snapshots::restore_codex_span_changes(
                     conn, &payload.entry_id, Some(&source), &target, true,
                 )?;
-                advance_codex_journal_state_token(
-                    conn, &payload.project_id, &payload.entry_id, token, patched.version,
+                advance_codex_replay_token(
+                    conn, &payload.project_id, &payload.entry_id, token, patched.version, Some(&undo_id),
                 )?;
             }
             // A renderer proof cannot authorize snapshot suppression. Keep the
@@ -4572,7 +4610,7 @@ fn agent_codex_delete_internal(
             )?;
             let mut journal_entry = before_snapshot.clone();
             journal_entry["authorshipSpans"] =
-                grimodex_core::snapshots::codex_span_items(conn, &payload.entry_id, true)?;
+                grimodex_core::snapshots::codex_span_items(conn, &payload.entry_id, true, true)?;
             let before_json =
                 codex_delete_journal_snapshot(journal_entry, cascade_snapshot.clone()).to_string();
 
