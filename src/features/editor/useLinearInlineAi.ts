@@ -20,6 +20,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import { useCodexStore } from "@/features/codex/codexStore";
+import { isGridBeatPending } from "./beat/gridBeatMutationQueue";
 import { useLinearEditorStore } from "./linearEditorStore";
 
 /**
@@ -67,8 +68,13 @@ export function useLinearInlineAi(params: {
     projection,
   );
 
-  const isOwner = useLinearEditorStore(
+  const ownerScene = useLinearEditorStore(
     (s) => s.inlineAiOwnerSceneId === sceneId,
+  );
+  const isOwner = useInlineAiStore((s) =>
+    s.status === "idle"
+      ? ownerScene
+      : !!inlineAiEditor && s.activeEditor === inlineAiEditor,
   );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteCommand, setPaletteCommand] = useState<InlineAiCommand | null>(
@@ -122,6 +128,8 @@ export function useLinearInlineAi(params: {
       // 書込み可否が変わっていたら今の状態で 1 回だけ作り直す（別の文書へ移ったときは送らない）。
       // 別のインライン AI が進行中なら、送らずに注意喚起だけ出す（generate の従来の通知）。
       if (requestAttentionIfInlineAiBusy()) return;
+      // context 準備中の仮指定。開始後は実際のセッションに従う。
+      useLinearEditorStore.getState().setInlineAiOwner(sceneId);
       sendWhenFresh({
         onAbandon: requestInlineAiAttention,
         capture: () => ({
@@ -157,7 +165,17 @@ export function useLinearInlineAi(params: {
             isEditorSendSnapshotCurrent(inlineAiEditor, snapshot)
           );
         },
-        run: (context) => generate(command, context),
+        run: (context) => {
+          const linear = useLinearEditorStore.getState();
+          if (
+            linear.inlineAiOwnerSceneId === sceneId &&
+            useInlineAiStore.getState().status === "idle" &&
+            isGridBeatPending(sceneId)
+          ) {
+            linear.setInlineAiOwner(null);
+          }
+          void generate(command, context);
+        },
       });
     },
     [inlineAiEditor, sceneId, generate],
@@ -167,10 +185,9 @@ export function useLinearInlineAi(params: {
   const submitPalette = useCallback(
     (command: InlineAiCommand, prompt: string) => {
       setPaletteOpen(false);
-      useLinearEditorStore.getState().setInlineAiOwner(sceneId);
       runGenerate(command, prompt || undefined);
     },
-    [runGenerate, sceneId],
+    [runGenerate],
   );
 
   // SlashCommandExtension が各エディタの view.dom へ dispatch する
@@ -219,7 +236,6 @@ export function useLinearInlineAi(params: {
           return;
         }
       }
-      useLinearEditorStore.getState().setInlineAiOwner(sceneId);
       if (cmd.needsArg) {
         setPaletteCommand(cmd);
         setPaletteOpen(true);
@@ -231,7 +247,7 @@ export function useLinearInlineAi(params: {
     return () => {
       dom.removeEventListener("inlineai:slash-command", onSlashCommand);
     };
-  }, [editor, inlineAiEditor, rollback, sceneId, runGenerate]);
+  }, [editor, inlineAiEditor, rollback, runGenerate]);
 
   // owner ブロックが未 accept のセッションを抱えたままアンマウントされたら
   // セッションを畳む (reset = AbortController abort + store idle)。挿入済みの
@@ -241,6 +257,15 @@ export function useLinearInlineAi(params: {
   // に触れない (破棄順に依存しない) ので、unmount で editor が先に destroy され
   // ていても安全。status を idle にすることで in-flight stream の次 chunk も break。
   useEffect(() => {
+    if (!inlineAiEditor) return;
+    const unsubscribe = useInlineAiStore.subscribe((ai, prev) => {
+      if (ai.sessionId === prev.sessionId) return;
+      const linear = useLinearEditorStore.getState();
+      if (ai.activeEditor === inlineAiEditor) linear.setInlineAiOwner(sceneId);
+      else if (prev.activeEditor === inlineAiEditor && ai.status === "idle") {
+        linear.setInlineAiOwner(null);
+      }
+    });
     return () => {
       if (
         useLinearEditorStore.getState().inlineAiOwnerSceneId === sceneId &&
@@ -250,6 +275,7 @@ export function useLinearInlineAi(params: {
         const ai = useInlineAiStore.getState();
         rollback(ai.sessionId);
       }
+      unsubscribe();
     };
   }, [inlineAiEditor, rollback, sceneId]);
 
