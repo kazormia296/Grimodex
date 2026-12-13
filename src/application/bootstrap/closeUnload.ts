@@ -2,7 +2,7 @@ import type { CloseQuiescenceController } from "@/application/lifecycle/closeQui
 import { discardQuiescenceParticipants } from "@/application/lifecycle/quiescenceParticipants";
 import { discardAllRegisteredEditorDrafts } from "@/features/editor/editorSaveRegistry";
 import { isInlineAiBlockingLeave } from "@/features/editor/inlineAi/pendingGuard";
-import { hasUnresolvedEditorChanges } from "@/lib/editorQuiescence";
+import { beatDrafts, hasUnresolvedEditorChanges } from "@/lib/editorQuiescence";
 import { discardQuiescenceProviders } from "@/lib/quiescenceProviders";
 
 export function discardCloseDrafts(): void {
@@ -18,5 +18,6 @@ export function shouldVetoBeforeUnload(
   const inlineAiPending = isInlineAiBlockingLeave();
   const discardAllowed =
     isTrusted && controller?.allowDiscardUnload(!inlineAiPending);
-  return inlineAiPending || (!discardAllowed && hasUnresolvedEditorChanges());
+  const dirty = hasUnresolvedEditorChanges() || beatDrafts.dirty;
+  return inlineAiPending || (!discardAllowed && dirty);
 }

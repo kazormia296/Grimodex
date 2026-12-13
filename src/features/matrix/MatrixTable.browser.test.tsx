@@ -180,6 +180,26 @@ beforeEach(() => {
   });
 });
 
+it.each([
+  ["header", "Add beat to this scene"],
+  ["cell", "Add beat (with @列1)"],
+])("W2d: %s の追加メニューからはまだ欄を開かない", async (target, label) => {
+  const onAddBeat = vi.fn(asyncNoop);
+  renderMatrix({ onAddBeat });
+  await settle();
+  const trigger =
+    target === "cell"
+      ? screen.getByTestId("mx-cell-0-1")
+      : screen.getByText("シーン0");
+  await act(() => userEvent.click(trigger, { button: "right" }));
+  const item = screen.getByRole("button", { name: label });
+  await act(() => userEvent.click(item, { position: { x: 10, y: 10 } }));
+  await settle();
+  expect(item).not.toBeInTheDocument();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(onAddBeat).not.toHaveBeenCalled();
+});
+
 describe("MatrixTable 章メニュー (real Chromium)", () => {
   const chapter = makeNodeData({
     id: "ch1",

@@ -4,6 +4,7 @@
  * while still making unresolved editor buffers part of the quiesce contract.
  */
 let unresolvedEditorChanges = false;
+export const beatDrafts = { dirty: false };
 const pendingEditorWrites = new Set<Promise<unknown>>();
 
 export function setUnresolvedEditorChanges(value: boolean): void {
