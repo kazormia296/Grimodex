@@ -15,7 +15,11 @@ import initSqlJs, { type Database, type SqlValue } from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import { toast } from "sonner";
 import "@/application/composition/runtimeStoreComposition";
-import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  getLoadedProjectId,
+  publishCurrentProjectId,
+} from "@/application/project/currentProjectAuthority";
+import { invalidateWorkspaceProjectLoads } from "@/application/project/workspaceProjectCommands";
 import {
   collectQuiescenceParticipantRecovery,
   hasPendingQuiescenceParticipantsForScopes,
@@ -51,7 +55,12 @@ import { CenterContent } from "@/features/layout/CenterContent";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
-import { _resetRecorderForTests } from "@/features/timelapse/recorder";
+import {
+  _resetRecorderForTests,
+  initRecorderForProject,
+  recordChangeEvent,
+  setRecorderEnabled,
+} from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { WorkspaceViewHost } from "@/features/workspace/WorkspaceViewHost";
@@ -388,9 +397,30 @@ vi.mock("@/features/editor/EditorWorkspaceController", () => ({
   },
 }));
 
-it.each(["照合値なし", "不一致", "中央の書きかけ", "Grid の書きかけ"])(
-  "保存未決・%s: 切替前の入力だけを保存し、拒否後の Grid 追加と中央の打鍵では保存しない",
-  async (scenario) => {
+// IPC の待ち段数に依存せず、拒否を受け取った同期区間だけ作品を替える。
+const onRefusal = vi.fn();
+vi.mock(import("@/lib/tauri"), async (load) => {
+  const actual = await load();
+  return {
+    ...actual,
+    isUnsettledSaveError(error, command) {
+      onRefusal();
+      return actual.isUnsettledSaveError(error, command);
+    },
+  };
+});
+
+it.each([
+  ...["一致", "照合値なし", "不一致"].flatMap((token) =>
+    ["交替なし", "読込世代だけ", "A→B→A", "受信時だけ別作品"].map(
+      (scenario) => ({ token, scenario }),
+    ),
+  ),
+  { token: "照合値なし", scenario: "中央の書きかけ" },
+  { token: "照合値なし", scenario: "Grid の書きかけ" },
+])(
+  "保存未決・$token × $scenario: 完全復帰した時だけ Grid 追加と中央の打鍵を保存する",
+  async ({ token, scenario }) => {
     const { getState, setState } = useWorkspaceStore;
     setState({
       view: "editor",
@@ -400,17 +430,41 @@ it.each(["照合値なし", "不一致", "中央の書きかけ", "Grid の書�
       workspaceLifecycleActivation: "ready",
       workspaceLifecycleBindingToken: "old",
     });
+    setRecorderEnabled(true);
+    expect(await initRecorderForProject(projectId, "/grid.gdx")).toBe(true);
     const code = "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE";
-    openWorkspace.mockReturnValueOnce({
-      ok: false,
-      error: code,
-      errorInfo: {
-        code,
-        message: code,
-        retryable: false,
-        outcome: "failed",
-        details: scenario === "不一致" ? { bindingToken: "other" } : undefined,
-      },
+    const restored = token === "一致" && scenario === "交替なし";
+    const changed = ["読込世代だけ", "A→B→A", "受信時だけ別作品"].includes(
+      scenario,
+    );
+    const notice = vi.spyOn(toast, "error");
+    if (scenario === "受信時だけ別作品") {
+      onRefusal.mockImplementationOnce(() => {
+        publishCurrentProjectId("other");
+        queueMicrotask(() => publishCurrentProjectId(projectId));
+      });
+    }
+    openWorkspace.mockImplementationOnce(() => {
+      if (changed) setState({ error: "new" });
+      if (scenario === "読込世代だけ") invalidateWorkspaceProjectLoads();
+      if (scenario === "A→B→A") {
+        publishCurrentProjectId("other");
+        publishCurrentProjectId(projectId);
+      }
+      return {
+        ok: false,
+        error: code,
+        errorInfo: {
+          code,
+          message: code,
+          retryable: false,
+          outcome: "failed",
+          details:
+            token === "照合値なし"
+              ? undefined
+              : { bindingToken: token === "一致" ? "old" : "other" },
+        },
+      };
     });
     const bridge = vi.spyOn(window.grimodex!, "invoke");
     render(<WorkspaceViewHost />);
@@ -432,8 +486,15 @@ it.each(["照合値なし", "不一致", "中央の書きかけ", "Grid の書�
       await act(async () => {
         expect(await getState().openWorkspace("/next")).toBe("failed");
       });
-      expect(getState().error).toBe(i18next.t("workspace.switchBlockedBySave"));
+      expect
+        .soft(getState().error)
+        .toBe(changed ? "new" : i18next.t("workspace.switchBlockedBySave"));
+      expect.soft(notice).toHaveBeenCalledTimes(changed ? 0 : 1);
       expect(getState().workspaceSwitchInProgress).toBe(false);
+      expect(getLoadedProjectId()).toBe(projectId);
+      const resumed =
+        recordChangeEvent({ domain: "editor", opType: "step", payload: {} }) !==
+        null;
       if (scenario === "中央の書きかけ")
         expect(
           db.exec("SELECT content FROM tree_nodes")[0].values[0][0],
@@ -442,29 +503,41 @@ it.each(["照合値なし", "不一致", "中央の書きかけ", "Grid の書�
         expect(
           db.exec("SELECT unplaced_beats_doc FROM tree_nodes")[0].values[0][0],
         ).toContain("before");
+      expect.soft(button.isConnected).toBe(restored);
+      expect.soft(dom.isConnected).toBe(restored);
       // 退避後も、元の操作対象を使ってクリック・入力・確定と本文入力を送る。
       await act(async () => {
         fireEvent.click(button);
       });
+      if (button.isConnected)
+        await until(() => document.querySelector("textarea"));
       await userEvent.keyboard("beat{Enter}");
+      await until(() => !isGridBeatPending(scene.id));
       dom.focus();
       await userEvent.keyboard("body");
       await act(async () => flushAllAutoSaves());
       const commands = bridge.mock.calls.map(([cmd]) => cmd);
       expect(commands).toContain("open_workspace");
       const after = commands.slice(commands.indexOf("open_workspace") + 1);
-      expect.soft(after).not.toContain("tree_node_patch");
-      expect.soft(after).not.toContain("save_scene_body_bundle");
-      expect.soft(button.isConnected).toBe(false);
-      expect.soft(dom.isConnected).toBe(false);
-      expect(getState()).toMatchObject({
-        view: "launcher",
-        workspaceHydrated: false,
+      const grid = after.filter((cmd) => cmd === "tree_node_patch").length;
+      const center = after.filter(
+        (cmd) => cmd === "save_scene_body_bundle",
+      ).length;
+      expect
+        .soft({ grid, center })
+        .toEqual(restored ? { grid: 1, center: 1 } : { grid: 0, center: 0 });
+      expect.soft(getState()).toMatchObject({
+        view: restored ? "editor" : "launcher",
+        workspaceHydrated: restored,
       });
-      expect(getCurrentWorkspaceIdentity()).toBeNull();
-      expect(published.mock.calls.every(([value]) => value === null)).toBe(
-        true,
+      expect.soft(resumed).toBe(restored);
+      expect(getCurrentWorkspaceIdentity()).toEqual(
+        restored ? { path: "/grid.gdx", openRevision: 1 } : null,
       );
+      if (!restored)
+        expect(published.mock.calls.every(([value]) => value === null)).toBe(
+          true,
+        );
     } finally {
       stop();
       cleanup();

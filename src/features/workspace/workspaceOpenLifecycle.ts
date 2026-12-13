@@ -425,8 +425,8 @@ export function createWorkspaceOpenHandler(
     } catch (e) {
       trace.fail();
       if (saveRefused) {
-        const { same, valid } = scope();
-        if (!same) return "failed";
+        const { sameView, same, valid } = scope();
+        if (!sameView) return "failed";
         const error = i18next.t("workspace.switchBlockedBySave");
         if (valid) {
           setCurrentImeWorkspaceIdentity(previousImeWorkspaceIdentity);
@@ -438,13 +438,13 @@ export function createWorkspaceOpenHandler(
             activeWorkspacePath: null,
             activeWorkspaceId: null,
             activeWorkspaceName: null,
-            error,
+            ...(same && { error }),
             workspaceHydrated: false,
           });
-        } else {
+        } else if (same) {
           set({ error });
         }
-        toast.error(error);
+        if (same) toast.error(error);
         return "failed";
       }
       cancelExplicitWorkspaceHydration();

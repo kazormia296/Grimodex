@@ -195,11 +195,23 @@ describe("open_workspace: 実保存未決", () => {
       });
     }
     if (
-      scenario === "静止中に交替" ||
+      scenario === "作品交替" ||
       scenario === "受信時だけ別作品" ||
       scenario === "照合点の間に作品 A→B→A" ||
       scenario === "同じ作品の読込世代だけ交替"
     ) {
+      expect.soft(get().view).toBe("launcher");
+      expect.soft(get().error).toBe("new");
+      expect(toast.error).not.toHaveBeenCalled();
+    }
+    if (
+      scenario === "復帰直前に交替" ||
+      scenario === "作業場 ID 交替" ||
+      scenario === "文書交替"
+    ) {
+      expect.soft(get().view).toBe("editor");
+    }
+    if (scenario === "静止中に交替") {
       expect.soft(get().error).toBe("new");
       expect(toast.error).not.toHaveBeenCalled();
     }

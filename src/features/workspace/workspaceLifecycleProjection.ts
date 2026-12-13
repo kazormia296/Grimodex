@@ -517,15 +517,16 @@ export function captureSaveRefusalScope(
   return (checkpoint?: "before-unbind" | IpcInvokeError) => {
     const state = get();
     same &&=
+      id === project() && getProjectLoadGeneration() === expectedGeneration;
+    const sameView =
       page === globalThis.document &&
-      id === project() &&
-      getProjectLoadGeneration() === expectedGeneration &&
       state.workspaceSwitchInProgress &&
       !state.workspaceHydrated &&
       old.view === state.view &&
       old.recoveryShell === state.recoveryShell &&
       old.activeWorkspaceId === state.activeWorkspaceId &&
       isSameLifecycleBinding(old, state);
+    same &&= sameView;
     valid &&= same;
     if (checkpoint === "before-unbind") {
       valid &&= !!identity && isCurrentImeWorkspaceIdentity(identity);
@@ -536,7 +537,7 @@ export function captureSaveRefusalScope(
           checkpoint.details?.bindingToken ===
           old.workspaceLifecycleBindingToken;
     }
-    return { same, valid };
+    return { sameView, same, valid };
   };
 }
 
