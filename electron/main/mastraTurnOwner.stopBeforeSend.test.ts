@@ -173,7 +173,13 @@ it("Stop before a memory read between sends remains a cancellation", async () =>
           const { model } = createAgentLanguageModel({
             ...input,
             originalTools: [],
-            fixedRequestOptions: input,
+            fixedRequestOptions: {
+              route: input.route,
+              systemCacheSegments: input.systemCacheSegments
+                ? [...input.systemCacheSegments]
+                : null,
+              systemVolatileTail: input.systemVolatileTail,
+            },
           });
           await model.doGenerate({
             prompt: [
