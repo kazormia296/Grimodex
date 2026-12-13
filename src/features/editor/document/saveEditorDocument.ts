@@ -8,7 +8,7 @@ import {
 import { writtenVersionOf } from "@/features/codex/writtenVersion";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
-import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import { readSceneBeatsDoc } from "../sceneSaveBeats";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { saveOutcomeCause, type VersionedSaveOutcome } from "@/lib/saveOutcome";
@@ -143,8 +143,7 @@ export function serializeSnippet(doc: ProseMirrorNode): string {
 
 export const defaultEditorDocumentServices: EditorDocumentServices = {
   persistSceneBody,
-  readUnplacedBeatsDoc: (sceneId) =>
-    JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId)),
+  readUnplacedBeatsDoc: readSceneBeatsDoc,
   updateCodexPhase: (phaseId, data, options) =>
     usePhaseStore.getState().updatePhase(phaseId, data, {
       ...options,
@@ -176,16 +175,19 @@ export async function saveEditorDocument(
   {
     sceneBodyBaseline,
     stagedProse,
+    retiredBeatsDoc,
     ...timelapseOptions
   }: TimelapseDocumentSaveOptions & {
     sceneBodyBaseline?: SceneBodyBaseline;
     stagedProse?: StagedProseSave;
+    retiredBeatsDoc?: string;
   } = {},
 ): Promise<SaveEditorDocumentResult> {
   switch (binding.kind) {
     case "tree": {
       const unplacedBeatsDoc =
         stagedProse?.unplacedBeatsDoc ??
+        retiredBeatsDoc ??
         services.readUnplacedBeatsDoc(binding.id);
       const watch =
         !stagedProse &&

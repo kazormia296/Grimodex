@@ -66,6 +66,7 @@ import {
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { subscribeLiveContentRafCoalesced } from "@/features/editor/sceneContentStore";
 import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
+import { readSceneBeatsDoc, syncRetiredSceneBeats } from "./sceneSaveBeats";
 import { subscribeSceneBodyHandoff } from "./useEditorPaneSceneVersionHandoff";
 import {
   externalDocumentStateKey,
@@ -258,6 +259,7 @@ function MountedSceneBlock({
   );
   const editorInstanceIdRef = useRef(createEditorInstanceId("linear"));
   const [documentSaveSession] = useState(createDocumentSaveSession);
+  const retiredBeatsRef = useRef<string | undefined>(undefined);
   const isDirtyRef = useRef(false);
   // 外部 write feed (別プロセスの MCP 等) が「dirty でない scene の外部更新」
   // を検知すると nonce を進める。dep に入れて DB から再ロードする
@@ -398,7 +400,7 @@ function MountedSceneBlock({
   const coreSave = useCallback(
     async (
       context: DocumentSaveContext = {},
-    ): Promise<EditorSaveAttemptResult> => {
+    ): Promise<EditorSaveAttemptResult & { retiredBeatsDoc?: string }> => {
       const ed = editorRef.current;
       if (!ed) return { persisted: false, committed: false };
       if (loadFailedRef.current) {
@@ -447,9 +449,8 @@ function MountedSceneBlock({
       const persistedContent = docAtStart.toJSON();
       const timelapseDescriptor = loadedTimelapseDescriptorRef.current;
       const baselineAtStart = sceneBodyBaselineRef.current;
-      const unplacedBeatsDoc = JSON.stringify(
-        useUnplacedBeatsStore.getState().getBeats(sceneId),
-      );
+      const retiredBeatsDoc = retiredBeatsRef.current;
+      const unplacedBeatsDoc = retiredBeatsDoc ?? readSceneBeatsDoc(sceneId);
       const persisted = await persistSceneBody(sceneId, docAtStart, {
         baseVersion: sceneVersionRef.current,
         ...(baselineAtStart && { sceneBodyBaseline: baselineAtStart }),
@@ -508,7 +509,7 @@ function MountedSceneBlock({
           .getState()
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
       }
-      return { persisted: true, committed };
+      return { persisted: true, committed, retiredBeatsDoc };
     },
     [documentKey, isFileBacked, runForeshadowRefresh, sceneId, treeNodeType],
   );
@@ -526,6 +527,9 @@ function MountedSceneBlock({
           documentKey,
           editorInstanceIdRef.current,
         );
+        if (result.retiredBeatsDoc !== undefined) {
+          syncRetiredSceneBeats(documentKey, result.retiredBeatsDoc);
+        }
       }
     },
     [coreSave, documentKey, documentSaveSession],
@@ -535,8 +539,16 @@ function MountedSceneBlock({
     saveFn,
     editorSettings.autoSaveDelay,
     {
-      onActivate: documentSaveSession.activate,
-      onRetire: () => documentSaveSession.retire(documentKey),
+      onActivate: () => {
+        retiredBeatsRef.current = undefined;
+        documentSaveSession.activate();
+      },
+      onRetire: () => {
+        documentSaveSession.retire(documentKey);
+        if (!isFileBacked && treeNodeType === "scene") {
+          retiredBeatsRef.current = readSceneBeatsDoc(sceneId);
+        }
+      },
       documentKey: () => documentKey,
     },
   );
