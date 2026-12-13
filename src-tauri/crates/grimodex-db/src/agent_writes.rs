@@ -13,6 +13,7 @@ use grimodex_core::chronicle_time::{
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
+use grimodex_core::snapshots::codex_summary;
 use grimodex_core::undo_journal::{
     codex_tag_links, replay_codex_tag_delta_in_tx, with_codex_tag_delta, CodexTagLinks,
 };
@@ -1784,6 +1785,7 @@ fn apply_renderer_codex_create_fields(
             conn,
             entry_id,
             &collect_codex_entry_snapshot(conn, entry_id)?.to_string(),
+            true,
         )?;
         let journal_updated = conn.execute(
             "UPDATE undo_journal
@@ -2374,6 +2376,7 @@ pub(crate) fn apply_codex_entry_create_in_tx(
             conn,
             input.entry_id,
             &after_snapshot.to_string(),
+            true,
         )?;
         let after_json = with_codex_tag_delta(
             conn,
@@ -2525,10 +2528,18 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
         rusqlite::params![input.entry_id, input.project_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let record_time = input.write_undo_journal && input.authorship_spans.is_some_and(|spans| {
+        input.summary.is_some() || spans.iter().enumerate().any(|(i, span)| {
+            let lane = input.authorship_span_lanes.and_then(|l| l.get(i)).and_then(Option::as_deref);
+            let model = lane_model(lane, span.model.as_deref());
+            model.as_deref().or(input.model) == Some(LANE_SUMMARY_MODEL)
+        })
+    });
     let before_json = grimodex_core::undo_journal::codex_update_before_snapshot(
         conn,
         input.entry_id,
         &before_base,
+        record_time,
     )?;
     let before_snapshot: Value = serde_json::from_str(&before_json)?;
     if db_version != input.base_version {
@@ -2705,6 +2716,7 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
             conn,
             input.entry_id,
             &after_snapshot.to_string(),
+            record_time,
         )?;
         let after_json = with_codex_tag_delta(
             conn,
@@ -2865,7 +2877,7 @@ fn restore_deleted_codex_entry_from_snapshot(
             entry.get("aliases").and_then(Value::as_str),
             entry.get("excludedAliases").and_then(Value::as_str),
             entry.get("readings").and_then(Value::as_str),
-            entry.get("summary").and_then(Value::as_str),
+            codex_summary(entry),
             entry.get("content").and_then(Value::as_str).unwrap_or("{}"),
             entry.get("parentId").and_then(Value::as_str),
             entry.get("icon").and_then(Value::as_str),
@@ -2873,7 +2885,7 @@ fn restore_deleted_codex_entry_from_snapshot(
             entry
                 .get("contextMode")
                 .and_then(Value::as_str)
-                .unwrap_or("mentioned"),
+                .unwrap_or("hidden"),
             entry
                 .get("childrenBudget")
                 .and_then(Value::as_str)
@@ -2889,7 +2901,7 @@ fn restore_deleted_codex_entry_from_snapshot(
         inserted == 1,
         "Codex delete restore did not insert its root"
     );
-    grimodex_core::snapshots::restore_codex_authorship_spans(conn, entry_id, entry)?;
+    grimodex_core::snapshots::restore_codex_span_changes(conn, entry_id, None, entry, true)?;
 
     for child in &cascade.children {
         let child_id = child
@@ -4508,9 +4520,11 @@ fn agent_codex_delete_internal(
                 payload.surface.as_deref(),
                 renderer_context.as_ref(),
             )?;
+            let mut journal_entry = before_snapshot.clone();
+            journal_entry["authorshipSpans"] =
+                grimodex_core::snapshots::codex_span_items(conn, &payload.entry_id, true, true)?;
             let before_json =
-                codex_delete_journal_snapshot(before_snapshot.clone(), cascade_snapshot.clone())
-                    .to_string();
+                codex_delete_journal_snapshot(journal_entry, cascade_snapshot.clone()).to_string();
 
             let history_journal = if is_renderer_replay(renderer_context.as_ref()) {
                 let row = grimodex_core::undo_journal::load_undo_journal(
@@ -11681,6 +11695,8 @@ pub fn agent_event_relation_mutate_with_authority_impl(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod summary_history;
+
     use super::*;
     use crate::Database;
 
@@ -15137,8 +15153,6 @@ pub(crate) mod tests {
 
         let unchanged = codex_spans(&db, entry);
         let unknown = json!([
-            {"phase":null,"detail":null,"from":0,"to":3,"source":"unknown",
-                "model":"__lane_summary__","chat":null,"trace":null},
             {"phase":null,"detail":null,"from":0,"to":4,"source":"unknown",
                 "model":"__lane_content__","chat":null,"trace":null}
         ]);
@@ -15157,10 +15171,9 @@ pub(crate) mod tests {
             span.source = "ai".to_string();
             agent_codex_update_impl(&db, update).unwrap();
             let replaced = codex_spans(&db, entry);
-            assert_eq!(replaced.as_array().unwrap().len(), 2);
-            assert_eq!(replaced[0], unknown[0]);
-            assert_eq!(replaced[1]["source"], "ai");
-            assert_eq!(replaced[1]["model"], "__lane_content__");
+            assert_eq!(replaced.as_array().unwrap().len(), 1);
+            assert_eq!(replaced[0]["source"], "ai");
+            assert_eq!(replaced[0]["model"], "__lane_content__");
         }
     }
 
