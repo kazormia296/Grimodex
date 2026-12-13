@@ -207,6 +207,7 @@ export function useAgentProseStaging(
         return true;
       };
       const projectId = getCurrentProjectId();
+      const pendingAtStart = useProseStagingStore.getState().pending;
       const proposal = await load();
       if (cancelled() || !proposal || isDeferredHere(proposal.stagingId))
         return;
@@ -252,11 +253,21 @@ export function useAgentProseStaging(
       ) {
         return;
       }
+      const current = useProseStagingStore.getState().pending;
       if (
-        useProseStagingStore.getState().pending?.stagingId ===
-          fresh.stagingId ||
+        current?.stagingId === fresh.stagingId ||
         useInlineAiStore.getState().stagingId === fresh.stagingId
       ) {
+        return;
+      }
+      // Grid 解消後でも、手放した提案の遅い照合で後着の別場面を押し出さない。
+      if (
+        current &&
+        current.sceneId !== targetSceneId &&
+        (isGridBeatPending(targetSceneId) ||
+          (current !== pendingAtStart && isAutoApplyUnapplied(fresh.stagingId)))
+      ) {
+        setAutoApplyUnapplied(fresh.stagingId, true);
         return;
       }
       enqueue(fresh);
