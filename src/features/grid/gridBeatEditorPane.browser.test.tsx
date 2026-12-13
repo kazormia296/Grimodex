@@ -22,6 +22,7 @@ import {
 } from "@/application/lifecycle/quiescenceParticipants";
 import { isGridBeatPending } from "@/features/editor/beat/gridBeatMutationQueue";
 import { saveUnplacedBeatDraftFromGrid } from "@/features/editor/beat/addUnplacedBeatFromGrid";
+import { editUnplacedBeatFromGrid } from "@/features/editor/beat/editUnplacedBeatFromGrid";
 import {
   abComparisonRuns,
   aiUsage,
@@ -39,7 +40,10 @@ import {
   documentKeyForEditor,
   encodeDocumentKey,
 } from "@/features/editor/document/documentKey";
-import { discardAllRegisteredEditorDrafts } from "@/features/editor/editorSaveRegistry";
+import {
+  discardAllRegisteredEditorDrafts,
+  saveScene,
+} from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { LinearSceneBlock } from "@/features/editor/LinearSceneBlock";
 import { getInlineAiCommands } from "@/features/editor/inlineAi/inlineAiCommands";
@@ -127,7 +131,7 @@ async function invoke(
       args.sql?.includes('"unplaced_beats_doc"') &&
       args.params?.includes(scene.id)
     ) {
-      beatReads();
+      beatReads(args.sql);
       if (beatRead && !beatRead.entered.mock.calls.length) {
         beatRead.entered();
         await beatRead.wait;
@@ -155,6 +159,30 @@ async function invoke(
     }
   }
   const p = args.payload;
+  if (command === "save_scene_body_bundle" && p && write) {
+    beatWrites(p);
+    write.entered();
+    await write.wait;
+    db.run(
+      "UPDATE tree_nodes SET content = ?, unplaced_beats_doc = ?, version = version + 1 WHERE id = ? AND project_id = ? AND version = ?",
+      [
+        p.contentJson,
+        p.unplacedBeatsDoc,
+        p.sceneId,
+        p.projectId,
+        p.baseVersion,
+      ],
+    );
+    if (db.getRowsModified() !== 1) throw new Error("conflict");
+    return success({
+      placedBeatPreview: p.placedBeatPreview,
+      unplacedBeatPreview: p.unplacedBeatPreview,
+      contentVersion: Number(p.baseVersion) + 1,
+      contentUpdatedAt: p.updatedAt,
+      foreshadowRows: [],
+      dbTransactionCount: 1,
+    });
+  }
   if (command === "tree_node_patch" && p?.patch?.unplacedBeatsDoc) {
     beatWrites(p.patch);
     write?.entered();
@@ -200,6 +228,8 @@ beforeEach(async () => {
   await i18next.changeLanguage("ja");
   streams.length = 0;
   starts.mockClear();
+  beatReads.mockClear();
+  beatWrites.mockClear();
   context = write = undefined;
   failWrite = false;
   vi.spyOn(toast, "info");
@@ -324,10 +354,10 @@ async function open() {
   await until(() => body()?.isEditable && body()?.getText() === "Seed");
   return center;
 }
-function renderGrid() {
-  return render(
+function gridCard(target = scene) {
+  return (
     <GridSceneCard
-      scene={scene}
+      scene={target}
       display={{
         showSynopsis: false,
         showBeats: true,
@@ -337,8 +367,11 @@ function renderGrid() {
         showForeshadow: false,
         compactCards: false,
       }}
-    />,
+    />
   );
+}
+function renderGrid() {
+  return render(gridCard());
 }
 async function add() {
   const grid = renderGrid();
@@ -702,15 +735,16 @@ it.each([0, 1])("A/B 候補 %i 採用: Grid 先で開始・送信 0", async (ind
   cancel();
 });
 
+const beat = (id: string, text = id) => ({
+  id,
+  beatType: "free" as const,
+  pov: null,
+  collapsed: false,
+  content: [{ type: "text", text }],
+});
+const preview = () => useTreeStore.getState().nodePreviews[scene.id];
+
 it("Grid の追加・編集で空欄を飛ばし、表示と番号を一緒に更新する", async () => {
-  const beat = (id: string, text = id) => ({
-    id,
-    beatType: "free",
-    pov: null,
-    collapsed: false,
-    content: [{ type: "text", text }],
-  });
-  const preview = () => useTreeStore.getState().nodePreviews[scene.id];
   const field = () => document.querySelector("textarea");
   db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [
     JSON.stringify([beat("A", " "), beat("B")]),
@@ -747,6 +781,291 @@ it("Grid の追加・編集で空欄を飛ばし、表示と番号を一緒に�
   expect(
     db.exec("SELECT unplaced_beats_doc FROM tree_nodes")[0].values,
   ).toEqual([[saved]]);
+});
+
+describe("Grid の未配置ビートの番号", () => {
+  const store = useUnplacedBeatsStore.getState;
+  const saved = () =>
+    JSON.parse(
+      db.exec("SELECT unplaced_beats_doc FROM tree_nodes WHERE id = ?", [
+        scene.id,
+      ])[0].values[0][0] as string,
+    );
+  function card() {
+    const view = renderGrid();
+    const field = () => view.container.querySelector("textarea");
+    const rows = () => view.container.querySelectorAll("ol li span:last-child");
+    function expectClosed() {
+      expect(field()).toBeNull();
+      expect(isGridBeatPending(scene.id)).toBe(false);
+      expect(collectQuiescenceParticipantRecovery()).toEqual([]);
+      expect(beatWrites).not.toHaveBeenCalled();
+    }
+    async function editB(text: string) {
+      const index = preview().unplacedBeatIds!.indexOf("B");
+      await userEvent.dblClick(rows()[index]);
+      await until(field);
+      expect(field()?.value).toBe(text);
+      await userEvent.fill(field()!, "B edited");
+      expect(collectQuiescenceParticipantRecovery()).toMatchObject([
+        { beatId: "B", text: "B edited" },
+      ]);
+      await userEvent.keyboard("{Enter}");
+      await until(() => !field());
+      expect(beatWrites).toHaveBeenCalledOnce();
+    }
+    return { ...view, field, rows, expectClosed, editB };
+  }
+
+  beforeEach(() => {
+    db.run(
+      "UPDATE tree_nodes SET unplaced_beats_doc = ?, unplaced_beat_preview = ?",
+      [JSON.stringify([beat("A"), beat("B")]), '["古い一覧"]'],
+    );
+  });
+
+  it.each(["A", "B"])(
+    "B の読込中に %s が消えても C を開かず、残った B だけを保存する",
+    async (removed) => {
+      await saveUnplacedBeatDraftFromGrid(scene.id, "C", "C");
+      store().clearScene(scene.id);
+      beatWrites.mockClear();
+      beatReads.mockClear();
+      const grid = card();
+      beatRead = latch();
+      await userEvent.dblClick(grid.getByText("B"));
+      await until(() => beatRead?.entered.mock.calls.length);
+      expect(beatReads).toHaveBeenCalledOnce();
+      const remaining = [beat(removed === "A" ? "B" : "A"), beat("C")];
+      db.run(
+        "UPDATE tree_nodes SET unplaced_beats_doc = ?, version = version + 1",
+        [JSON.stringify(remaining)],
+      );
+      await act(async () => beatRead?.release());
+      if (removed === "B") {
+        grid.expectClosed();
+        expect(saved()).toEqual(remaining);
+        return;
+      }
+      expect(grid.field()?.value).toBe("B");
+      await userEvent.fill(grid.field()!, "B edited");
+      await userEvent.keyboard("{Enter}");
+      await until(() => !grid.field());
+      expect(beatWrites).toHaveBeenCalledExactlyOnceWith({
+        unplacedBeatsDoc: JSON.stringify([beat("B", "B edited"), beat("C")]),
+        unplacedBeatPreview: '["B edited","C"]',
+      });
+      expect(saved()).toEqual([beat("B", "B edited"), beat("C")]);
+    },
+  );
+
+  it("DB の一覧は置き場だけを一度読み直し、番号が付く前のダブルクリックを持ち越さない", async () => {
+    await useTreeStore.getState().reloadTreeOrThrow(projectId);
+    expect(beatReads).not.toHaveBeenCalled();
+    beatRead = latch();
+    const grid = card();
+    await userEvent.dblClick(grid.getByText("古い一覧"));
+    await until(() => beatRead?.entered.mock.calls.length);
+    grid.expectClosed();
+    await act(async () => beatRead?.release());
+    grid.expectClosed();
+    expect(beatReads).toHaveBeenCalledOnce();
+    expect(beatReads.mock.calls[0][0]).not.toContain('"content"');
+    expect(preview()).toMatchObject({
+      unplaced: '["A","B"]',
+      unplacedBeatIds: ["A", "B"],
+    });
+    await grid.editB("B");
+    expect(saved()).toEqual([beat("A"), beat("B", "B edited")]);
+  });
+
+  it.each([
+    "失敗",
+    "離脱",
+    "場面交替",
+    "作品往復",
+    "project 往復",
+    "新しい一覧",
+  ])("番号の補完が%sなら古い結果を載せない", async (exit) => {
+    await useTreeStore.getState().reloadTreeOrThrow(projectId);
+    beatRead = latch();
+    const grid = card();
+    await act(async () => {});
+    expect(beatRead.entered).toHaveBeenCalledOnce();
+    if (exit === "失敗")
+      db.run("UPDATE tree_nodes SET unplaced_beats_doc = '['");
+    if (exit === "離脱") grid.unmount();
+    if (exit === "場面交替") grid.rerender(gridCard({ ...scene, id: "other" }));
+    if (exit === "作品往復") {
+      setCurrentWorkspaceIdentity({ path: "/other.gdx", openRevision: 2 });
+      setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 1 });
+    }
+    if (exit === "project 往復") {
+      useProjectStore.setState({ currentProjectId: "other" });
+      useProjectStore.setState({ currentProjectId: projectId });
+    }
+    if (exit === "新しい一覧") {
+      await act(async () => saveUnplacedBeatDraftFromGrid(scene.id, "C", "C"));
+      beatWrites.mockClear();
+      db.run("UPDATE tree_nodes SET unplaced_beats_doc = '[]'");
+    }
+    await act(async () => beatRead?.release());
+    if (exit === "新しい一覧") {
+      expect(preview()).toMatchObject({
+        unplaced: '["A","B","C"]',
+        unplacedBeatIds: ["A", "B", "C"],
+      });
+    } else {
+      if (exit !== "離脱" && exit !== "場面交替") {
+        await userEvent.dblClick(grid.getByText("古い一覧"));
+      }
+      expect(beatReads).toHaveBeenCalledOnce();
+      expect(preview()).not.toHaveProperty("unplacedBeatIds");
+    }
+    grid.expectClosed();
+  });
+
+  describe.each(["中央", "Grid 追加", "Grid 編集"])("%s の保存中", (mode) => {
+    it.each([
+      ["先頭 60 字が同じ", "x".repeat(60)],
+      ["表示が違う", ""],
+    ])(
+      "中央で並べ替えても保存完了後はカードの番号の今の本文を開く（%s）",
+      async (_, prefix) => {
+        await open();
+        const a = beat("A", prefix + "A");
+        const b = beat("B", prefix + "B");
+        act(() => {
+          const initial = mode === "Grid 編集" ? beat("B", "old") : b;
+          store().setBeats(scene.id, mode === "Grid 追加" ? [a] : [a, initial]);
+        });
+        const grid = card();
+        write = latch();
+        const saving =
+          mode === "中央"
+            ? saveScene(scene.id)
+            : mode === "Grid 追加"
+              ? saveUnplacedBeatDraftFromGrid(scene.id, "B", prefix + "B")
+              : editUnplacedBeatFromGrid(scene.id, "B", prefix + "B");
+        await until(() => write?.entered.mock.calls.length);
+        expect(beatWrites).toHaveBeenLastCalledWith(
+          expect.objectContaining({ unplacedBeatsDoc: JSON.stringify([a, b]) }),
+        );
+        act(() => {
+          store().reorder(scene.id, 0, 1);
+          store().updateBeat(scene.id, "B", {
+            content: beat("B", prefix + "B now").content,
+          });
+          store().updateBeat(scene.id, "A", { beatType: "summary" });
+        });
+        await act(async () => {
+          write?.release();
+          await saving;
+        });
+        expect(saved()).toEqual([a, b]);
+        beatWrites.mockClear();
+        const index = preview().unplacedBeatIds!.indexOf("B");
+        expect([prefix || "B", prefix || "B now"]).toContain(
+          grid.rows()[index].textContent,
+        );
+        await grid.editB(prefix + "B now");
+        expect(saved()).toEqual([
+          beat("B", "B edited"),
+          { ...a, beatType: "summary" },
+        ]);
+      },
+    );
+  });
+
+  it("取消した B の保存中に同じ行で A を開いても、取消も次の保存も元の番号で行う", async () => {
+    await open();
+    act(() => store().setBeats(scene.id, [beat("A"), beat("B")]));
+    const grid = card();
+    await userEvent.dblClick(grid.rows()[1]);
+    await until(grid.field);
+    expect(grid.field()?.value).toBe("B");
+    await userEvent.fill(grid.field()!, "cancelled");
+    beatRead = latch();
+    fireEvent.keyDown(grid.field()!, { key: "Enter" });
+    await until(() => beatRead?.entered.mock.calls.length);
+    fireEvent.keyDown(grid.field()!, { key: "Escape" });
+    act(() => store().reorder(scene.id, 0, 1));
+    expect(grid.rows()[1].textContent).toBe("A");
+    await userEvent.dblClick(grid.rows()[1]);
+    await until(grid.field);
+    expect(grid.field()?.value).toBe("A");
+    await userEvent.fill(grid.field()!, "A edited");
+    await act(async () => beatRead?.release());
+    await until(() => beatWrites.mock.calls.length === 2);
+    expect(saved()).toEqual([beat("B"), beat("A")]);
+    expect(isGridBeatPending(scene.id)).toBe(true);
+    expect(grid.field()?.value).toBe("A edited");
+    fireEvent.keyDown(grid.field()!, { key: "Enter" });
+    await until(() => !grid.field());
+    expect(saved()).toEqual([beat("B"), beat("A", "A edited")]);
+  });
+
+  it("中央の保存中に削除された B の番号では C を開かない", async () => {
+    await open();
+    act(() => store().setBeats(scene.id, [beat("A"), beat("B"), beat("C")]));
+    const grid = card();
+    write = latch();
+    const saving = saveScene(scene.id);
+    await until(() => write?.entered.mock.calls.length);
+    act(() => store().removeBeat(scene.id, "B"));
+    await act(async () => {
+      write?.release();
+      await saving;
+    });
+    beatWrites.mockClear();
+    expect(grid.rows()[1].textContent).toBe("B");
+    await act(async () => {
+      fireEvent.doubleClick(grid.rows()[1]);
+    });
+    grid.expectClosed();
+  });
+
+  it.each(["Grid", "Linear"])(
+    "%s で A を削除して保存中に Linear で C の種類を変えても A は残らない",
+    async (writer) => {
+      await saveUnplacedBeatDraftFromGrid(scene.id, "C", "C");
+      await linearPair();
+      const grid = card();
+      expect(grid.rows()[0].textContent).toBe("A");
+      write = latch();
+      let saving: Promise<void> | undefined;
+      if (writer === "Grid") {
+        await userEvent.dblClick(grid.rows()[0]);
+        await until(grid.field);
+        expect(grid.field()?.value).toBe("A");
+        await userEvent.fill(grid.field()!, "");
+        await userEvent.keyboard("{Enter}");
+      } else {
+        act(() => store().removeBeat(scene.id, "A"));
+        saving = saveScene(scene.id);
+      }
+      await until(() => write?.entered.mock.calls.length);
+      act(() => store().updateBeat(scene.id, "C", { beatType: "summary" }));
+      await act(async () => {
+        write?.release();
+        await saving;
+      });
+      await until(() => !grid.field());
+      expect(saved()).toEqual([beat("B"), beat("C")]);
+      expect(Array.from(grid.rows(), (row) => row.textContent)).toEqual([
+        "B",
+        "C",
+      ]);
+      if (writer === "Grid") {
+        beatWrites.mockClear();
+        await grid.editB("B");
+        expect(saved()).toEqual([
+          beat("B", "B edited"),
+          { ...beat("C"), beatType: "summary" },
+        ]);
+      }
+    },
+  );
 });
 
 const oldBeats = JSON.stringify([
@@ -787,8 +1106,10 @@ async function rejectAi() {
 describe.each(["追加", "編集"])("AI 先着 → Grid %s", (mode) => {
   beforeEach(() => {
     db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [oldBeats]);
-    useTreeStore.getState().setNodePreview(scene.id, { unplaced: '["old"]' });
-    beatWrites.mockClear();
+    useTreeStore.getState().setNodePreview(scene.id, {
+      unplaced: '["old"]',
+      unplacedBeatIds: ["b"],
+    });
   });
 
   function grid() {

@@ -41,16 +41,16 @@ async function hydrateIfEmpty(
 }
 
 /**
- * Load the full plain-text content of a Beat at the given grid-preview index.
- * Returns null if not found (scene without beats, index out of range).
+ * Load the full text by the ID captured on double-click. A removed Beat
+ * must not be replaced by the next Beat at the same preview position.
  */
-export async function loadBeatTextByIndex(
+export async function loadBeatTextById(
   sceneId: string,
-  index: number,
+  beatId: string,
 ): Promise<{ id: string; text: string; hasRuby: boolean } | null> {
+  if (!beatId) return null;
   const { beats } = await hydrateIfEmpty(sceneId);
-  // 一覧の番号は、文字の無いビートを飛ばして数える（extractUnplacedBeatPreview）。
-  const target = beats.filter((beat) => beatToPlainText(beat).trim())[index];
+  const target = beats.find((beat) => beat.id === beatId);
   if (!target) return null;
   return {
     id: target.id,
