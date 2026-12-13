@@ -179,6 +179,12 @@ vi.mock("../api", () => ({
 }));
 vi.mock("../search", () => ({ searchCodexEntries: vi.fn() }));
 
+// タグ取得で始まる browser-mock の動的 import がテスト環境の破棄と競合するのを防ぐ。
+vi.mock("../tagApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../tagApi")>()),
+  listEntryTags: vi.fn(async () => []),
+}));
+
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: (selector: (state: { activeSceneId: string }) => unknown) =>
     selector({ activeSceneId: "scene-1" }),
