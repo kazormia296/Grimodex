@@ -864,6 +864,36 @@ it("can save after undo, redo, and undo in succession", async () => {
   expectSaved(4, 4, { content: row().content });
 });
 
+it("saves from the open detail after undo and a same-value mobile save", async () => {
+  await open("summary");
+  await changeDetailType("location");
+  await undo();
+  const edits = { type: "character", summary: "" };
+  expect(row()).toMatchObject(edits);
+  await act(async () => {
+    await useCodexStore.getState().saveTypeAndSummary(entry.id, edits);
+  });
+  expectSaved(2, 2, edits);
+  await edit("summary");
+  await flush();
+  expectSaved(3, 3, { summary: draft });
+  expect(row()).toMatchObject({ summary: draft, version: 4 });
+});
+
+it("does not advance the open detail when a mobile save changes the summary", async () => {
+  await open("summary");
+  const edits = { type: "character", summary: "mobile summary" };
+  await act(async () => {
+    await useCodexStore.getState().saveTypeAndSummary(entry.id, edits);
+  });
+  await edit("summary");
+  await act(async () => {
+    await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+  });
+  expect(log.at(-1)).toMatchObject({ base: 0, ok: false });
+  expect(row()).toMatchObject({ ...edits, version: 1 });
+});
+
 it.each([
   ["type form", { type: "location", summary: "" }],
   ["type form without summary", { type: "location" }],

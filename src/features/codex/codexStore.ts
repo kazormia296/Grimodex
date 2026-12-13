@@ -781,17 +781,17 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     // write is still successful but none of its renderer/history/timelapse
     // side effects belong to the newly active scope.
     if (!isCurrentMutationAuthority(authority)) return true;
-    syncUpdatedEntry(updated);
+    const changedPatch: StructuralPatch = {};
+    if (patch.type !== before.type) changedPatch.type = patch.type;
+    if (
+      patch.summary !== undefined &&
+      patch.summary !== (before.summary ?? "")
+    ) {
+      changedPatch.summary = patch.summary;
+    }
+    syncUpdatedEntry(updated, changedPatch);
 
     if (!useGlobalHistoryStore.getState().isReplaying) {
-      const changedPatch: StructuralPatch = {};
-      if (patch.type !== before.type) changedPatch.type = patch.type;
-      if (
-        patch.summary !== undefined &&
-        patch.summary !== (before.summary ?? "")
-      ) {
-        changedPatch.summary = patch.summary;
-      }
       // 同値でも版は進むので、前の段へ版を引き継ぐために書いた項目を履歴に残す。
       const redoPatch: StructuralPatch =
         Object.keys(changedPatch).length === 0 ? patch : changedPatch;
