@@ -1,4 +1,23 @@
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { useChatStore } from "@/features/chat/chatStore";
+import * as chatApi from "@/features/chat/chatApi";
+import * as legacy from "@/features/chat/agent/runAgentLoopLazy";
+import type { AgentLoopResult } from "@/features/chat/agent/agentLoop";
+import { AGENT_TOOLS } from "@/features/chat/agent/toolDefinitions";
+import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { chatContextPreparationComposition } from "@/application/composition/chatContextPreparationComposition";
+import { registerChatContextPreparation } from "./chatContextPreparation";
+import * as capture from "@/features/timelapse/captureChat";
 import type { MastraTurnExecutionContext } from "./chatTurnMastraEngine";
 import { M4_READ_TOOL_NAMES } from "@/../electron/shared/agentReadToolDefinitions";
 import { MASTRA_UI_TOOL_NAMES } from "@/../electron/shared/mastraUiToolDefinitions";
@@ -17,6 +36,13 @@ const mastraMocks = vi.hoisted(() => ({
   ),
 }));
 
+vi.mock("@/features/project/api", async (original) => ({
+  ...(await original<typeof import("@/features/project/api")>()),
+  getProject: async () => ({ id: "project-1", title: "test", language: "ja" }),
+}));
+vi.mock("@/features/ai-usage/recordAiUsage", () => ({
+  recordAiUsage: async () => {},
+}));
 vi.mock("@/lib/mastraAgentTurn", () => ({
   startMastraAgentTurn: mastraMocks.start,
   cancelMastraAgentTurn: mastraMocks.cancel,
@@ -373,6 +399,203 @@ describe("Mastra turn wiring", () => {
       expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
     },
   );
+});
+
+describe("Mastra の道具だけの返答の保存", () => {
+  const session = {
+    id: admission.chatSessionId,
+    projectId: admission.projectId,
+    nodeId: admission.activeSceneId,
+    codexAnchorId: null,
+    snippetAnchorId: null,
+    title: "test",
+    titleManual: 1,
+    model: "gpt-4o",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const tool = {
+    name: "run_app_command",
+    params: { command: "focusCodex" },
+    resultSummary: "ok",
+    tokensUsed: 1,
+    undoId: "undo-1",
+  };
+  const loop = {
+    finalText: "",
+    toolCallRecords: [tool],
+    finalThinkingBlocks: [],
+    citations: [],
+    stoppedReason: "completed" as const,
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setCurrentWorkspaceIdentity({ path: "/workspace", openRevision: 1 });
+    useTreeStore.setState({ projectId: session.projectId });
+    useAiSettingsStore.setState({
+      settings: {
+        ...DEFAULT_AI_SETTINGS,
+        provider: "openai",
+        model: session.model,
+      },
+    });
+    useChatStore.setState({
+      activeSceneId: session.nodeId,
+      activeProjectId: session.projectId,
+      activeSessionId: session.id,
+      sessions: [session],
+      messages: [],
+      agentMode: true,
+      ragEnabled: false,
+      sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
+        ({ name }) => name === tool.name,
+      ),
+      refreshContextLayers: async () => null,
+    });
+    vi.spyOn(chatApi, "getSessionForProject").mockResolvedValue(session);
+    vi.spyOn(chatApi, "listSummaries").mockResolvedValue([]);
+    vi.spyOn(chatApi, "deleteMessage").mockResolvedValue(undefined);
+    vi.spyOn(chatApi, "addMessage").mockImplementation(
+      async (sessionId, role, content, extra) => ({
+        sessionId,
+        role,
+        content,
+        id: extra?.id ?? "",
+        createdAt: extra?.createdAt ?? session.createdAt,
+        metadata: extra?.metadata,
+      }),
+    );
+    vi.spyOn(capture, "reserveChatMessageAdds");
+    vi.spyOn(legacy, "runAgentLoop").mockResolvedValue({
+      ...loop,
+      cost: null,
+      tokensIn: null,
+      tokensOut: null,
+      outputTruncated: false,
+    });
+    mastraMocks.registerQuestion.mockResolvedValue(vi.fn());
+    mastraMocks.listenProgress.mockResolvedValue(vi.fn());
+    mastraMocks.flushSceneWrites.mockResolvedValue(undefined);
+    mastraMocks.cancel.mockResolvedValue({ kind: "ok", found: true });
+    respond();
+    return registerChatContextPreparation(chatContextPreparationComposition);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function respond(overrides: Partial<AgentLoopResult> = {}) {
+    const loopResult = { ...loop, ...overrides };
+    mastraMocks.start.mockImplementation((_, dispatch) => {
+      expect(dispatch()).toBe(true);
+      mastraMocks.listenProgress.mock.lastCall![1]({
+        event: {
+          kind: "send-accepted",
+          usage: { inputTokens: 1, contextWindow: 8192 },
+        },
+      });
+      if (loopResult.stoppedReason === "aborted")
+        useChatStore.getState().stopGeneration();
+      return { kind: "completed", response: { blocks: [] }, loopResult };
+    });
+  }
+
+  function savedAssistants() {
+    return vi
+      .mocked(chatApi.addMessage)
+      .mock.calls.filter(([, role]) => role === "assistant");
+  }
+
+  it.each([
+    "completed",
+    "limit_calls",
+    "limit_tokens",
+    "limit_questions",
+    "aborted",
+  ] as const)(
+    "%s: 本文なしでも undoId を含む記録を保存する",
+    async (stoppedReason) => {
+      respond({ stoppedReason });
+      await useChatStore.getState().sendMessage("test");
+      expect(mastraMocks.start).toHaveBeenCalledOnce();
+      expect(savedAssistants()).toEqual([
+        [
+          session.id,
+          "assistant",
+          "",
+          expect.objectContaining({ recordTimelapse: false }),
+        ],
+      ]);
+      expect(JSON.parse(savedAssistants()[0]![3]!.metadata!)).toEqual({
+        tool_calls: [tool],
+        ...(stoppedReason === "aborted" ? { stopped: true } : {}),
+      });
+      expect(
+        vi
+          .mocked(capture.reserveChatMessageAdds)
+          .mock.lastCall![0].map(({ role }) => role),
+      ).toEqual(["user"]);
+    },
+  );
+
+  it.each(["", "new reply"])(
+    "再生成した本文が「%s」のとき、本文がある場合だけ旧返答を消す",
+    async (finalText) => {
+      const user = { ...admission.userMessage, createdAt: session.createdAt };
+      const original = {
+        ...user,
+        role: "assistant" as const,
+        id: "original",
+        content: "old reply",
+      };
+      useChatStore.setState({ messages: [user, original] });
+      respond({ finalText });
+      await useChatStore.getState().regenerate(original.id);
+      expect(savedAssistants()).toEqual([
+        [
+          session.id,
+          "assistant",
+          finalText,
+          expect.objectContaining({ id: expect.any(String) }),
+        ],
+      ]);
+      expect(savedAssistants()[0]![3]!.id).not.toBe(original.id);
+      if (finalText)
+        expect(chatApi.deleteMessage).toHaveBeenCalledExactlyOnceWith(
+          original.id,
+        );
+      else expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it("保存した空の返答は次の送信に入れず、道具も本文もなければ返答を保存しない", async () => {
+    await useChatStore.getState().sendMessage("first");
+    expect(savedAssistants()).toHaveLength(1);
+    useChatStore.setState({
+      messages: await Promise.all(
+        vi.mocked(chatApi.addMessage).mock.results.map(({ value }) => value),
+      ),
+    });
+    respond({ toolCallRecords: [] });
+    await useChatStore.getState().sendMessage("second");
+    expect(mastraMocks.start.mock.calls[1]![0].messages).toEqual([
+      { role: "user", content: "first" },
+      { role: "user", content: "second" },
+    ]);
+    expect(savedAssistants()).toHaveLength(1);
+  });
+
+  it("legacy に切り替えた回は道具だけでは保存しない", async () => {
+    mastraMocks.start.mockResolvedValueOnce({
+      kind: "refused",
+      reason: "unsupported",
+    });
+    await useChatStore.getState().sendMessage("test");
+    expect(mastraMocks.start).toHaveBeenCalledOnce();
+    expect(legacy.runAgentLoop).toHaveBeenCalledOnce();
+    expect(savedAssistants()).toEqual([]);
+  });
 });
 
 describe("Mastra attempt terminal cleanup", () => {
