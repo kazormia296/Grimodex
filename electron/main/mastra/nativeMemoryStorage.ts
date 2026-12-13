@@ -163,6 +163,28 @@ function omRecord(args: unknown[]): Record<string, unknown> {
   return { id: first, value: second };
 }
 
+function storedCallIds(content: Record<string, unknown>) {
+  const ids = (calls: unknown[]) =>
+    calls.flatMap((call) =>
+      isRecord(call) && typeof call.toolCallId === "string"
+        ? [call.toolCallId]
+        : [],
+    );
+  const parts: unknown[] = [];
+  if (Array.isArray(content.parts)) {
+    for (const part of content.parts as unknown[]) {
+      if (isRecord(part) && part.type === "tool-invocation")
+        parts.push(part.toolInvocation);
+    }
+  }
+  return {
+    parts: ids(parts),
+    legacy: Array.isArray(content.toolInvocations)
+      ? ids(content.toolInvocations)
+      : [],
+  };
+}
+
 /** Main-only adapter. Persistence and validation stay in the typed Native commands. */
 export class NativeMemoryStorage extends MemoryStorage {
   readonly supportsObservationalMemory = true;
@@ -177,17 +199,16 @@ export class NativeMemoryStorage extends MemoryStorage {
   private readonly replySeedDigests = new Map<string, string>();
   private readonly cursorGenerations = new Map<string, string>();
 
-  // null は過去の行。今回の行は SDK の原本と保存後の返り値のどちらも書き戻され得る。
+  // SDK は既読行にも追記する。重複する ID も区別できるよう呼出し順に記録する。
   private readonly writtenCallIds = new Map<
     string,
-    { parts: string[]; legacy: string[] } | null
+    { parts: string[]; legacy: string[] }
   >();
 
   private providerContent(id: string, content?: MastraDBMessage["content"]) {
     const ids = this.providerIdsBySdkId;
-    const row = this.writtenCallIds.get(id);
-    if (!ids || !content || row === null) return content;
-    const written = row ?? { parts: [], legacy: [] };
+    if (!ids || !content) return content;
+    const written = this.writtenCallIds.get(id) ?? { parts: [], legacy: [] };
     this.writtenCallIds.set(id, written);
     const project = <T extends { toolCallId: string }>(
       call: T,
@@ -271,8 +292,12 @@ export class NativeMemoryStorage extends MemoryStorage {
         delete row.observationSeedDigest;
       }
       if (typeof row.id === "string") {
-        if (!this.writtenCallIds.has(row.id))
-          this.writtenCallIds.set(row.id, null);
+        if (
+          this.providerIdsBySdkId &&
+          !this.writtenCallIds.has(row.id) &&
+          isRecord(row.content)
+        )
+          this.writtenCallIds.set(row.id, storedCallIds(row.content));
         if (typeof row.threadId === "string")
           this.storedMessageThreads.set(row.id, row.threadId);
       }

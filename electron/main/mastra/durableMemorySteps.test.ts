@@ -303,6 +303,43 @@ function previousTurn(scenes: string[], toolCallId = "X") {
   ];
 }
 
+it.each(["past-id", "u2c_l2_0"])(
+  "restores both X calls appended to a loaded row with ID %s",
+  async (pastId) => {
+    const history = previousTurn(["old"], pastId);
+    const past = history[1]!;
+    // 時計の巻戻しで未封印の assistant が今回の user より後に並ぶ。
+    past.createdAt = new Date(Date.now() + 60_000).toISOString();
+    const { run, execute, memoryMessageWrite } = durableTurnFixture({
+      durable: false,
+      history,
+    });
+    execute.mockResolvedValueOnce({ text: "RA", tokensUsed: 2, summary: "" });
+    execute.mockResolvedValueOnce({ text: "RB", tokensUsed: 2, summary: "" });
+    await run(twoCalls());
+    expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
+    const [payload] = memoryMessageWrite.mock.calls[0]!;
+    const merged = payload.messages.find(({ id }) => id === past.id);
+    expect(merged).toBeDefined();
+    const { parts } = merged!.content;
+    expect(parts.slice(0, past.content.parts.length)).toMatchObject(
+      past.content.parts,
+    );
+    expect(
+      parts.flatMap((part) =>
+        part.type === "tool-invocation" ? [part.toolInvocation] : [],
+      ),
+    ).toMatchObject([
+      { toolCallId: pastId, args: { id: "old" }, result: "R1" },
+      { toolCallId: "X", args: { id: "A" }, result: "RA" },
+      { toolCallId: "X", args: { id: "B" }, result: "RB" },
+    ]);
+    expect(JSON.stringify(payload)).not.toContain(
+      pastId === "past-id" ? "u2c_" : "u2c_l2_0_",
+    );
+  },
+);
+
 it("writes a past alias-shaped provider ID and a live SDK alias by message ID", async () => {
   const { NativeMemoryStorage } = await import("./nativeMemoryStorage.js");
   const { run, memoryMessageRead, memoryMessageWrite } = durableTurnFixture();
