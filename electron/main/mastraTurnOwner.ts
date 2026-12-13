@@ -1649,16 +1649,20 @@ export function createMastraTurnOwner(
         : (getAgentLimitReason(loopState) ??
           resolveAgentStoppedReason(loopState)),
     ): MastraAgentTurnLoopResult => {
-      // Reserve every first use, including those after a reused ID.
-      const records = toolCallRecords.filter((_, i) => !repeated[i]);
       const result = {
         finalText,
-        toolCallRecords: records,
+        toolCallRecords: [...toolCallRecords],
         stoppedReason,
         usage: { totalTokens: loopState.tokensUsed, tokensIn, tokensOut, cost },
         citations,
         finalThinkingBlocks,
       };
+      if (!repeated.includes(true) || parseMastraAgentTurnLoopResult(result))
+        return result;
+
+      // Reserve every first use, including those after a reused ID.
+      const records = toolCallRecords.filter((_, i) => !repeated[i]);
+      result.toolCallRecords = records;
       let skipped = 0;
       for (const [i, record] of toolCallRecords.entries()) {
         if (!repeated[i]) continue;
