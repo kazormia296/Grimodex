@@ -44,7 +44,11 @@ export function ChapterRowHeaderMenu({
   }, [onClose]);
 
   const items = [
-    { label: `Add scene to ${chapterName}`, action: onAddScene },
+    {
+      label: `Add scene to ${chapterName}`,
+      action: onAddScene,
+      opensPopover: true,
+    },
     { label: "Rename chapter", action: onRename },
     { label: "Show in Scenes panel", action: onShowInScenes },
     { label: isCollapsed ? "Expand" : "Collapse", action: onToggleCollapse },
@@ -62,8 +66,10 @@ export function ChapterRowHeaderMenu({
           type="button"
           className="block w-full px-3 py-1.5 text-left text-xs hover:bg-accent"
           onClick={() => {
+            // onClose は入力欄も閉じるので、開く項目だけ先に閉じる。
+            if (item.opensPopover) onClose();
             item.action();
-            onClose();
+            if (!item.opensPopover) onClose();
           }}
         >
           {item.label}
