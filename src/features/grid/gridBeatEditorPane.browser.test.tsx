@@ -62,6 +62,7 @@ import { WorkspaceViewportProvider } from "@/runtime/workspaceViewportContext";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import { GridSceneCard } from "./GridSceneCard";
+import { registerGridBeatStagingCases } from "./__tests__/gridBeatStagingCases";
 
 const streams: InlineAiStreamCallbacks[] = [];
 vi.mock("@/features/editor/inlineAi/inlineAiStreamLoader", () => ({
@@ -106,7 +107,9 @@ function latch() {
 let context: ReturnType<typeof latch> | undefined;
 let write: ReturnType<typeof latch> | undefined;
 let bodyWrite: ReturnType<typeof latch> | undefined;
-let proposalRead: ReturnType<typeof latch> | undefined;
+let proposalRead:
+  | (ReturnType<typeof latch> & { finalOnly?: boolean })
+  | undefined;
 let failWrite: boolean;
 const success = (value: unknown = null) => ({ ok: true, value });
 async function invoke(
@@ -127,7 +130,11 @@ async function invoke(
       args.params?.includes(scene.id)
     ) {
       proposalRead.entered();
-      await proposalRead.wait;
+      if (
+        !proposalRead.finalOnly ||
+        proposalRead.entered.mock.calls.length === 2
+      )
+        await proposalRead.wait;
     }
     if (context && args.params?.includes("matched-id")) {
       context.entered();
@@ -750,6 +757,14 @@ function freshProposal() {
   });
 }
 
+function switchWorkspace() {
+  useWorkspaceStore.setState({
+    activeWorkspacePath: "/other.gdx",
+    workspaceOpenRevision: 2,
+  });
+  setCurrentWorkspaceIdentity({ path: "/other.gdx", openRevision: 2 });
+}
+
 function prepend() {
   act(() => {
     body()!.commands.insertContentAt(1, "z");
@@ -834,11 +849,7 @@ for (const mode of ["insert", "replace"] as const) {
       await act(async () => {});
       expect(starts).not.toHaveBeenCalled();
       grid.unmount();
-      useWorkspaceStore.setState({
-        activeWorkspacePath: "/other.gdx",
-        workspaceOpenRevision: 2,
-      });
-      setCurrentWorkspaceIdentity({ path: "/other.gdx", openRevision: 2 });
+      switchWorkspace();
       if (kind === "codex") {
         insert(codexEntries, {
           id: scene.id,
@@ -957,7 +968,7 @@ it.each([
   expect(streams).toHaveLength(0);
 });
 
-it("中央の失効再読込: 後から届き別場面の Grid で見送った提案を上書きしない", async () => {
+function addOtherScene() {
   const other = makeNodeData({ id: "scene-2", projectId });
   insert(treeNodes, {
     id: other.id,
@@ -973,6 +984,23 @@ it("中央の失効再読込: 後から届き別場面の Grid で見送った�
     updatedAt: createdAt,
   });
   useTreeStore.setState({ nodes: [scene, other] });
+  return other;
+}
+
+registerGridBeatStagingCases({
+  scene,
+  addOtherScene,
+  switchWorkspace,
+  EditorFrame,
+  add,
+  propose,
+  freshProposal,
+  starts,
+  holdFinalRead: () => (proposalRead = { ...latch(), finalOnly: true }),
+});
+
+it("中央の失効再読込: 後から届き別場面の Grid で見送った提案を上書きしない", async () => {
+  const other = addOtherScene();
   useTabStore.getState().openInSecondaryGroup(other.id);
   const center = await open();
   const second = () =>

@@ -742,7 +742,7 @@ function stage(split: boolean, mode: "insert" | "replace", plain = false) {
   return { editor, pending, hook, ports };
 }
 
-it.each(["insert", "replace", "先頭入力"] as const)(
+it.each(["insert", "replace", "先頭入力", "別場面 AI で再入"] as const)(
   "分割準備中に Grid 先着: %s",
   async (order) => {
     const input = await grid(true).edit();
@@ -758,6 +758,14 @@ it.each(["insert", "replace", "先頭入力"] as const)(
     expect(isGridBeatPending("s")).toBe(true);
     expect(useProseStagingStore.getState().pending).toBe(pending);
     expect(starts).not.toHaveBeenCalled();
+    if (order === "別場面 AI で再入") {
+      const other = pane(documentKeyForEditor("scene", "other"));
+      await act(() => other.diff.generate(command, context));
+      expect(ai.getState().activeEditor).toBe(other.editor);
+      act(() => ai.getState().reset());
+      expect(starts).toHaveBeenCalledOnce();
+      starts.mockClear();
+    }
     await release();
     expect(isGridBeatPending("s")).toBe(true);
     expect(starts).not.toHaveBeenCalled();
@@ -830,13 +838,14 @@ it("別場面 AI 実行中に受け取った置換も Grid の先着時の本文
   expect(useProseStagingStore.getState().pending).toBeNull();
 });
 
-it.each([true, false])(
-  "Beat 単独なら置換基準を取り直し、Grid が先なら維持 (Grid=%s)",
-  async (withGrid) => {
-    const input = withGrid ? await grid(true).edit("new") : null;
+it.each(["Beat 単独", "Grid が先", "Beat 延期後に Grid 入力"])(
+  "置換基準は最初の Grid 見送り時に固定: %s",
+  async (order) => {
+    const withGrid = order === "Grid が先";
+    const input = await grid(true).edit(withGrid ? "new" : undefined);
     const gate = holdPreSave();
     const { editor, pending } = stage(false, "replace");
-    if (input) {
+    if (withGrid) {
       expect(gate.save).not.toHaveBeenCalled();
       press(input, "Escape");
     }
@@ -847,7 +856,16 @@ it.each([true, false])(
     act(() => {
       editor.commands.insertContentAt(1, "z");
     });
+    const afterBeat = order === "Beat 延期後に Grid 入力";
+    if (afterBeat) fireEvent.change(input, { target: { value: "new" } });
     await act(async () => end());
+    if (afterBeat) {
+      expect(starts).not.toHaveBeenCalled();
+      expect(useProseStagingStore.getState().pending).toBe(pending);
+      await act(async () => {
+        press(input, "Escape");
+      });
+    }
     expect(starts).toHaveBeenCalledTimes(withGrid ? 0 : 1);
     expect(editor.getText()).toBe(withGrid ? "zabc" : "zxabc");
     expect(useProseStagingStore.getState().pending).toBeNull();
