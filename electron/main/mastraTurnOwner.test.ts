@@ -2876,7 +2876,7 @@ describe("loop results (R2-b2)", () => {
     expect(h.sends).toHaveLength(1);
   });
 
-  it("keeps only completed uses of a reused toolCallId on Stop", async () => {
+  it("keeps only completed owner records for a reused toolCallId on Stop", async () => {
     const call = { toolCallId: "reused-read", toolName: "get_scene" };
     const h = harness({
       responses: [1, 2, 3].map((id) => ({
@@ -2915,6 +2915,7 @@ describe("loop results (R2-b2)", () => {
         startRequest(TURN_A, { tools: ["get_scene"] }),
       ),
     );
+    expect(parseMastraAgentTurnStartResult(result)).not.toBeNull();
     expect(result.loopResult).toMatchObject({
       stoppedReason: "aborted",
       usage: { totalTokens: 2 },
@@ -6429,6 +6430,7 @@ describe("MP-5 main-owned question holds", () => {
   function foreshadowWriteHarness(
     responses: AgentWireResponse[],
     agentForeshadowCreate: NapiBackendLike["agentForeshadowCreate"],
+    overrides: Parameters<typeof harness>[0] = {},
   ) {
     return harness({
       responses,
@@ -6447,10 +6449,12 @@ describe("MP-5 main-owned question holds", () => {
       bindWriteCapability: consumeAndBindAgentAuthorityCapability,
       sendWriteCompleted: () => true,
       runTurn: driveCoreReadOwnerLoop,
+      ...overrides,
     });
   }
 
-  it("keeps both write results and undo IDs when two responses reuse a toolCallId", async () => {
+  // 代替ループの送信は実行の確認用。保証するのは owner の記録で、実 SDK の履歴ではない（U2c）。
+  it("keeps both write records and undo IDs in the owner when two responses reuse a toolCallId", async () => {
     const name = "create_foreshadow";
     const id = "reused-write";
     const writes = [1, 2].map((n) => ({
@@ -6495,6 +6499,7 @@ describe("MP-5 main-owned question holds", () => {
         isError: false,
       })),
     );
+    expect(parseMastraAgentTurnStartResult(result)).not.toBeNull();
     expect(result.loopResult?.toolCallRecords).toMatchObject(
       writes.map(({ params, content }) => ({
         name,
@@ -6506,7 +6511,7 @@ describe("MP-5 main-owned question holds", () => {
     );
   });
 
-  it("preserves the first undo ID when a staged proposal reuses the toolCallId", async () => {
+  it("preserves the owner's first undo ID when a staged proposal reuses the toolCallId", async () => {
     const id = "reused-write";
     const written = { entityId: "item-1", undoJournalId: "undo-1" };
     const staged = {
@@ -6564,6 +6569,140 @@ describe("MP-5 main-owned question holds", () => {
     expect.soft(Object.hasOwn(records[1], "undoId")).toBe(false);
     expect(parseMastraAgentTurnStartResult(result)?.status).toBe("completed");
   });
+
+  it.each([
+    ["R1", '{"constructor":1}'],
+    ["R2", '{"__proto__":1}'],
+  ])(
+    "%s: the owner keeps the first write and runs the reused-ID read without recording %s",
+    async (_, json) => {
+      const id = "reused";
+      const name = "create_foreshadow";
+      const readName = "list_open_foreshadows";
+      const params = { title: "dummy" };
+      const content = { entityId: "item-1", undoJournalId: "undo-1" };
+      const read = vi.fn(async () =>
+        JSON.stringify({ foreshadows: [], setups: [] }),
+      );
+      const h = foreshadowWriteHarness(
+        [
+          {
+            blocks: [{ type: "tool_use", id, name, input: params }],
+            stopReason: "tool_use",
+          },
+          {
+            blocks: [
+              { type: "tool_use", id, name: readName, input: JSON.parse(json) },
+            ],
+            stopReason: "tool_use",
+          },
+        ],
+        async () => JSON.stringify(content),
+        { nativeReadMethods: { foreshadowListOpenForContext: read } },
+      );
+      const { context } = h.newContext();
+      const started = h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: [name, readName] }),
+      );
+      const result = completed(await started);
+      expect(h.sends[1]!.args.auditContext.executionId).not.toBe(
+        h.sends[0]!.args.auditContext.executionId,
+      );
+      expect(read).toHaveBeenCalledTimes(1);
+      const messages = h.sends.map(({ args }) => args.messages);
+      expect(messages[2]?.at(-1)).toEqual({
+        role: "tool_result",
+        toolUseId: id,
+        content: "[]",
+        isError: false,
+      });
+      expect(JSON.stringify([messages, result, h.logs])).not.toContain(
+        "MASTRA_AGENT_TOOL_INPUT_UNRECORDABLE",
+      );
+      const records = result.loopResult!.toolCallRecords;
+      expect(records[0]).toMatchObject({
+        name,
+        params,
+        content,
+        undoId: content.undoJournalId,
+      });
+      expect.soft(parseMastraAgentTurnStartResult(result)).not.toBeNull();
+      expect(records.length).toBe(1);
+    },
+  );
+
+  it.each([
+    ["R3", "completed"],
+    ["R4", "aborted"],
+  ])(
+    "%s: the owner keeps the first undo ID but omits a reused-ID write whose content exceeds aggregate depth (%s)",
+    async (_, reason) => {
+      const name = "create_foreshadow";
+      const id = "reused";
+      const stop = reason === "aborted";
+      const first = { entityId: "item-1", undoJournalId: "undo-1" };
+      // content 単体では深さ 62、集計内では 65（上限 64）。
+      let nested: unknown = "leaf";
+      for (let i = 0; i < 61; i++) nested = { child: nested };
+      const second = { entityId: "item-2", undoJournalId: "undo-2", nested };
+      const writer = vi
+        .fn<(payload: unknown) => Promise<string>>()
+        .mockResolvedValueOnce(JSON.stringify(first))
+        .mockResolvedValueOnce(JSON.stringify(second));
+      const pending = {
+        type: "tool_use" as const,
+        id: "pending",
+        name: "get_scene",
+        input: { id: "scene-1" },
+      };
+      const h = foreshadowWriteHarness(
+        [1, 2].map((n) => ({
+          blocks: [
+            ...(stop && n === 2 ? [pending] : []),
+            { type: "tool_use", id, name, input: { title: `dummy-${n}` } },
+          ],
+          stopReason: "tool_use",
+        })),
+        writer,
+        {
+          runTurn: (input) =>
+            driveCoreReadOwnerLoop({
+              ...input,
+              onToolResult(event) {
+                // Stop 時に後続の書込みより手前の未完了記録が取り除かれる。
+                if (event.toolCallId === pending.id) return;
+                input.onToolResult?.(event);
+                if (stop && h.sends.length === 2)
+                  h.owner.cancel(context, { turnId: TURN_A });
+              },
+            }),
+        },
+      );
+      const { context } = h.newContext();
+      const started = h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: [name, "get_scene"] }),
+      );
+      const result = completed(await started);
+      expect(writer).toHaveBeenCalledTimes(2);
+      expect(result.loopResult).toMatchObject({
+        stoppedReason: reason,
+        usage: {
+          totalTokens:
+            JSON.stringify(first).length + JSON.stringify(second).length,
+        },
+      });
+      const records = result.loopResult!.toolCallRecords;
+      expect(records[0]).toMatchObject({
+        name,
+        content: first,
+        undoId: first.undoJournalId,
+      });
+      expect.soft(parseMastraAgentTurnStartResult(result)).not.toBeNull();
+      expect(records.length).toBe(1);
+    },
+  );
 
   it("executes a one-shot foreshadow write before the next read and records its Native result", async () => {
     const order: string[] = [];

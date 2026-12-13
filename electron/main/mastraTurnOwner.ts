@@ -50,6 +50,7 @@ import {
   type MastraAgentTurnStartResult,
   MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS,
   MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
+  parseMastraAgentTurnLoopResult,
   parseMastraAgentTurnQuestionPayload,
 } from "../shared/mastraAgentTurnWire.js";
 import {
@@ -1626,6 +1627,8 @@ export function createMastraTurnOwner(
     let cost: number | null = null;
     const toolCallRecords: MastraAgentTurnToolCallRecord[] = [];
     const toolCallRecordIndexes = new Map<string, number>();
+    const recordedIds = new Set<string>();
+    const repeated: boolean[] = [];
     const startedToolCallKeys = new Set<string>();
     const completedToolCallKeys = new Set<string>();
     let declaredToolNames = new Set<string>();
@@ -1645,14 +1648,28 @@ export function createMastraTurnOwner(
         ? "aborted"
         : (getAgentLimitReason(loopState) ??
           resolveAgentStoppedReason(loopState)),
-    ): MastraAgentTurnLoopResult => ({
-      finalText,
-      toolCallRecords,
-      stoppedReason,
-      usage: { totalTokens: loopState.tokensUsed, tokensIn, tokensOut, cost },
-      citations,
-      finalThinkingBlocks,
-    });
+    ): MastraAgentTurnLoopResult => {
+      // Reserve every first use, including those after a reused ID.
+      const records = toolCallRecords.filter((_, i) => !repeated[i]);
+      const result = {
+        finalText,
+        toolCallRecords: records,
+        stoppedReason,
+        usage: { totalTokens: loopState.tokensUsed, tokensIn, tokensOut, cost },
+        citations,
+        finalThinkingBlocks,
+      };
+      let skipped = 0;
+      for (const [i, record] of toolCallRecords.entries()) {
+        if (!repeated[i]) continue;
+        records.splice(i - skipped, 0, record);
+        if (!parseMastraAgentTurnLoopResult(result)) {
+          records.splice(i - skipped, 1);
+          skipped++;
+        }
+      }
+      return result;
+    };
     const sendTerminalProgress = (
       event: MastraAgentTurnProgressEvent,
     ): boolean => {
@@ -2150,6 +2167,8 @@ export function createMastraTurnOwner(
               const key = toolCallKey(turn.handle?.executionId, block.id);
               if (toolCallRecordIndexes.has(key)) continue;
               toolCallRecordIndexes.set(key, toolCallRecords.length);
+              repeated.push(recordedIds.has(block.id));
+              recordedIds.add(block.id);
               toolCallRecords.push({
                 name: block.name,
                 params: block.input,
@@ -2338,8 +2357,9 @@ export function createMastraTurnOwner(
             .filter((index): index is number => index !== undefined),
         );
         for (let index = toolCallRecords.length - 1; index >= 0; index -= 1) {
-          if (!completedRecordIndexes.has(index))
-            toolCallRecords.splice(index, 1);
+          if (completedRecordIndexes.has(index)) continue;
+          toolCallRecords.splice(index, 1);
+          repeated.splice(index, 1);
         }
         loopState = markAgentLoopAborted(loopState);
         if (sendTerminalProgress({ kind: "stopped", reason: "user-stop" })) {
