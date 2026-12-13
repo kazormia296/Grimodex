@@ -1,12 +1,14 @@
-import { useRef, useEffect, useState } from "react";
+import { useRef, useLayoutEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { finishBeatDraft, getBeatDraft, markBeatDraft } from "../beatDraft";
 
 interface Props {
   anchorX: number;
   anchorY: number;
   /** Initial text pre-filled with @entryName (may be empty for header-based add) */
   initialText: string;
-  onConfirm: (text: string) => void;
+  field: string;
+  onConfirm: (text: string) => Promise<void>;
   onClose: () => void;
 }
 
@@ -17,24 +19,30 @@ export function BeatPopover({
   anchorX,
   anchorY,
   initialText,
+  field,
   onConfirm,
   onClose,
 }: Props) {
   const { t } = useTranslation();
-  const [value, setValue] = useState(initialText);
+  const composing = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const ref = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const input = inputRef.current!;
+    const draft = getBeatDraft(field);
+    if (draft) draft.close = onClose;
+    input.onbeforeinput = () => markBeatDraft(field, input.value, onClose);
     inputRef.current?.focus();
     // Place cursor at end
-    const len = initialText.length;
+    const len = input.value.length;
     inputRef.current?.setSelectionRange(len, len);
 
     function onOutside(e: MouseEvent) {
       if (ref.current && !ref.current.contains(e.target as Node)) onClose();
     }
     function onKey(e: KeyboardEvent) {
+      if (e.target === input || composing.current || e.isComposing) return;
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();
@@ -45,19 +53,33 @@ export function BeatPopover({
     return () => {
       document.removeEventListener("mousedown", onOutside);
       document.removeEventListener("keydown", onKey);
+      input.onbeforeinput = null;
+      const current = getBeatDraft(field);
+      if (current?.close === onClose) current.close = undefined;
     };
-  }, [initialText, onClose]);
+  }, [field, onClose]);
+
+  function mark() {
+    return markBeatDraft(field, inputRef.current!.value, onClose);
+  }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    const imeKey = e.keyCode === 229 || e.key === "Process";
+    const shortcut = e.metaKey || (e.ctrlKey && !e.altKey);
+    const edit = shortcut ? /^[vxzy]$/i.test(e.key) : e.key.length === 1;
+    if (imeKey || edit || e.key === "Backspace" || e.key === "Delete") mark();
+    if (imeKey || composing.current || e.nativeEvent.isComposing) return;
+    const draft = getBeatDraft(field);
     if (e.key === "Enter") {
       e.preventDefault();
-      const trimmed = value.trim();
-      if (trimmed) onConfirm(trimmed);
-      else onClose();
+      if (e.currentTarget.value.trim())
+        void finishBeatDraft(field, draft ?? mark(), onConfirm);
+      else if (!draft) onClose();
     }
     if (e.key === "Escape") {
       e.preventDefault();
-      onClose();
+      if (draft) void finishBeatDraft(field, draft);
+      else onClose();
     }
   }
 
@@ -73,8 +95,16 @@ export function BeatPopover({
       <input
         ref={inputRef}
         type="text"
-        value={value}
-        onChange={(e) => setValue(e.target.value)}
+        defaultValue={getBeatDraft(field)?.text ?? initialText}
+        onChange={mark}
+        onPaste={mark}
+        onCut={mark}
+        onDrop={mark}
+        onCompositionStart={() => {
+          composing.current = true;
+          mark();
+        }}
+        onCompositionEnd={() => (composing.current = false)}
         onKeyDown={handleKeyDown}
         className="w-full rounded border border-border bg-background px-2 py-1 text-xs outline-none"
         placeholder={t("matrix.beatPopover.placeholder")}
