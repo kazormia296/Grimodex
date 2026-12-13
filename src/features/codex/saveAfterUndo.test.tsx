@@ -2254,21 +2254,32 @@ describe("Base 概要", () => {
     },
   );
 
-  it("B3-T19 同値を省いた時に外の改名で開いた詳細の名前欄を替えない", async () => {
+  it("B3-T20 全省略後に名前欄を未編集で離れ、外部通知で保持しても改名を戻さない", async () => {
     await open("summary");
     await edit("summary", "仮");
     await edit("summary", "");
     db.exec("UPDATE codex_entries SET name='別名', version=1");
     await flush();
-    expect(useCodexStore.getState().entries[0]).toMatchObject({
-      name: "別名",
-      version: 1,
-    });
-    expect(nameInput()).toHaveValue(entry.name);
+    const input = nameInput();
+    expect(input).toHaveValue(entry.name);
     expect(summaryInput()).toHaveValue("");
     expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
     expect(dirty()).toBe(false);
     expect(log).toEqual([]);
+
+    act(() => input.focus());
+    expect(input).toHaveFocus();
+    await act(async () => input.blur());
+    expect(input).not.toHaveFocus();
+    conflict();
+    expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+    await click(screen.getByTestId("external-edit-keep"));
+    expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+    expect.soft(log.filter(({ sent }) => "name" in sent)).toEqual([]);
+    expect(useRenamePropagationStore.getState().pending).toBeNull();
+    expect.soft(row()).toMatchObject({ name: "別名", version: 1 });
+    expect(nameInput()).toHaveValue("別名");
+    expect(dirty()).toBe(false);
   });
 
   it("B3-T19 行の差し替えで開いている詳細の入力・版・帯・dirty を変えない", async () => {
