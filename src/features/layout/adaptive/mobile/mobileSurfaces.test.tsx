@@ -24,6 +24,12 @@ afterEach(async () => {
 });
 
 describe("phone surfaces", () => {
+  const loadCharacter = async () => ({
+    version: 1,
+    type: "character",
+    summary: "主人公",
+  });
+
   it("searches scenes and exposes non-drag context actions", () => {
     const onOpen = vi.fn();
     const onAction = vi.fn();
@@ -145,6 +151,7 @@ describe("phone surfaces", () => {
             { value: "location", label: "Location" },
           ],
           selectedEntryId: "e1",
+          onLoadEntry: loadCharacter,
           onSaveEntry,
         } as React.ComponentProps<typeof PhoneCodexNavigator>)}
       />,
@@ -192,6 +199,7 @@ describe("phone surfaces", () => {
           { value: "location", label: "Location" },
         ]}
         selectedEntryId="e1"
+        onLoadEntry={loadCharacter}
         onSaveEntry={onSaveEntry}
       />,
     );
@@ -229,6 +237,7 @@ describe("phone surfaces", () => {
           },
         ]}
         selectedEntryId="e1"
+        onLoadEntry={loadCharacter}
         onSaveEntry={onSaveEntry}
       />,
     );
@@ -340,6 +349,7 @@ describe("phone surfaces", () => {
         entries={entries}
         entryTypes={entryTypes}
         selectedEntryId="e1"
+        onLoadEntry={loadCharacter}
         onSaveEntry={onSaveEntry}
       />,
     );
@@ -348,6 +358,7 @@ describe("phone surfaces", () => {
       target: { value: "葵の新要約" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onSaveEntry).toHaveBeenCalledOnce());
 
     rerender(
       <PhoneCodexNavigator

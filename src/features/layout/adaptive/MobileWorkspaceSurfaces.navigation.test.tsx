@@ -20,6 +20,7 @@ import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import i18n from "@/lib/i18n";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { ConnectedMobileWorkspaceSurface } from "./MobileWorkspaceSurfaces";
 import { useCompactNavigationStore } from "./compactNavigationStore";
 
@@ -538,6 +539,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       name: "葵",
       summary: "主人公",
     };
+    getCodexEntry.mockResolvedValue(entry);
     useCodexStore.setState({
       entries: [entry],
       selectedEntry: entry,
@@ -593,6 +595,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
     act(() => {
       useCodexStore.setState({ entries: [{ ...entry, version: 7 }] } as never);
     });
+    getCodexEntry.mockResolvedValue({ ...entry, summary: "", version: 7 });
     updateCodexEntry.mockResolvedValueOnce(undefined);
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     expect(await screen.findByRole("alert")).toBeInTheDocument();
@@ -639,6 +642,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
     let write: ReturnType<typeof gate>;
 
     beforeEach(() => {
+      useGlobalHistoryStore.getState().clear();
       row = initial;
       read = gate();
       write = gate();
@@ -663,7 +667,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       useCodexStore.setState({
         entries: [initial, other],
         selectedEntry: initial,
-        types: [],
+        types: [{ slug: "location", label: "場所" }],
       } as never);
       render(
         <ConnectedMobileWorkspaceSurface
@@ -671,14 +675,63 @@ describe("ConnectedMobileWorkspaceSurface", () => {
           onOpenSettings={vi.fn()}
         />,
       );
-      edit(" 下書き ");
     });
 
     afterEach(() => {
+      useGlobalHistoryStore.getState().clear();
       updateCodexEntry.mockReset();
     });
 
+    const changeType = (value: string) =>
+      fireEvent.change(screen.getByRole("combobox"), { target: { value } });
+
+    it("同じ版で復元された概要は保存で上書きせず、保持後の Undo で戻せる", async () => {
+      const restored = { ...initial, summary: "復元後" };
+      row = restored;
+      act(() => {
+        useCodexStore.setState({
+          entries: [row, other],
+          selectedEntry: row,
+        } as never);
+      });
+      changeType("location");
+      read.release();
+      write.release();
+      await click("保存");
+      expect(updateCodexEntry).not.toHaveBeenCalled();
+      expect(screen.getByRole("alert")).toHaveTextContent("ほかの操作で変更");
+      expect(getCodexEntry).toHaveBeenCalledOnce();
+      await click(keep);
+      expect(updateCodexEntry).toHaveBeenCalledOnce();
+      expect(row).toEqual({ ...initial, type: "location", version: 2 });
+      await act(async () => useGlobalHistoryStore.getState().undo());
+      expect(row).toEqual({ ...restored, version: 3 });
+    });
+
+    it("競合後に開いた値へ戻しても通常保存と submit では帯を閉じない", async () => {
+      await conflict();
+      edit(initial.summary);
+      expect(button("保存")).toBeDisabled();
+      fireEvent.submit(button("保存").closest("form")!);
+      expect(getCodexEntry).not.toHaveBeenCalled();
+      expect(updateCodexEntry).not.toHaveBeenCalled();
+      expect(button(keep)).toBeEnabled();
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+    });
+
+    it("登録済みの種別を選んでも元の未登録の種別に戻せる", () => {
+      changeType("location");
+      expect(screen.getByRole("combobox")).toHaveValue("location");
+      expect(
+        screen.getByRole("option", { name: "custom" }),
+      ).toBeInTheDocument();
+      changeType("custom");
+      expect(screen.getByRole("combobox")).toHaveValue("custom");
+      expect(screen.getAllByRole("option")).toHaveLength(2);
+    });
+
     async function conflict() {
+      edit(" 下書き ");
       row = { ...row, version: 2, summary: "外の変更", type: "outside" };
       act(() => {
         useCodexStore.setState({
@@ -687,25 +740,50 @@ describe("ConnectedMobileWorkspaceSurface", () => {
         } as never);
       });
       await click("保存");
-      await act(async () => write.release());
+      await act(async () => read.release());
       expect(row.summary).toBe("外の変更");
-      expect(updateCodexEntry).toHaveBeenCalledExactlyOnceWith(
+      expect(updateCodexEntry).not.toHaveBeenCalled();
+      expect(getCodexEntry).toHaveBeenCalledExactlyOnceWith(
         initial.projectId,
         initial.id,
-        { type: "custom", summary: "下書き" },
-        { baseVersion: 1 },
       );
       expect(screen.getByRole("alert")).toHaveTextContent(
         "ほかの操作で変更されました",
       );
       expect(summary()).toHaveValue(" 下書き ");
       expect(screen.getByRole("combobox")).toHaveValue("custom");
-      expect(getCodexEntry).not.toHaveBeenCalled();
-      updateCodexEntry.mockClear();
-      write = gate();
+      getCodexEntry.mockClear();
+      read = gate();
     }
 
-    it("一覧が更新されても開いた版で保存し、上書きせず帯を出す", conflict);
+    it("一覧が更新されても開いた値と比較し、上書きせず帯を出す", conflict);
+
+    it("名前だけが変われば開いた版で書き、版の競合で帯を出す", async () => {
+      row = { ...initial, name: "別名", version: 2 };
+      edit(" 下書き ");
+      read.release();
+      write.release();
+      await click("保存");
+      expect(updateCodexEntry).toHaveBeenCalledExactlyOnceWith(
+        initial.projectId,
+        initial.id,
+        { type: "custom", summary: "下書き" },
+        { baseVersion: 1 },
+      );
+      expect(button(keep)).toBeEnabled();
+    });
+
+    it.each([{ type: "outside" }, { summary: ` ${initial.summary} ` }])(
+      "同版でも種別・概要の生値の差を見落とさない: %o",
+      async (change) => {
+        row = { ...initial, ...change };
+        edit("下書き");
+        read.release();
+        await click("保存");
+        expect(updateCodexEntry).not.toHaveBeenCalled();
+        expect(button(keep)).toBeEnabled();
+      },
+    );
 
     it.each([false, true])(
       "保持は読み直した版で一度だけ書く（再競合: %s）",
@@ -769,6 +847,8 @@ describe("ConnectedMobileWorkspaceSurface", () => {
     });
 
     it("保存直後に古い一覧が届いても保存結果の版と値で次を保存する", async () => {
+      read.release();
+      edit(" 下書き ");
       await click("保存");
       await act(async () => write.release());
       expect(row.version).toBe(2);
@@ -784,10 +864,11 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       expect(screen.queryByRole("alert")).toBeNull();
     });
 
-    it.each([keep, reload])(
+    it.each(["保存", keep, reload])(
       "%s の読み直し中に項目を替えたら結果を捨てる",
       async (action) => {
-        await conflict();
+        if (action === "保存") edit(" 下書き ");
+        else await conflict();
         await click(action);
         expect(getCodexEntry).toHaveBeenCalledOnce();
         act(() => {
@@ -802,10 +883,11 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       },
     );
 
-    it.each([keep, reload])(
-      "%s で行が消えた・読めない時は帯と下書きを残す",
+    it.each(["保存", keep, reload])(
+      "%s で行が消えた・読めない時は下書きと表示中の帯を残す",
       async (action) => {
-        await conflict();
+        if (action === "保存") edit(" 下書き ");
+        else await conflict();
         if (action === keep) getCodexEntry.mockResolvedValueOnce(undefined);
         else getCodexEntry.mockRejectedValueOnce(new Error("load failed"));
         await click(action);

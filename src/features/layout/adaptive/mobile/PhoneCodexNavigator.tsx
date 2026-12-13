@@ -93,6 +93,7 @@ export function PhoneCodexNavigator({
   const saveEdits = async (action: "save" | "keep" | "reload" = "save") => {
     if (!selected || !seen || !onSaveEntry || savingRef.current) return;
     if (readOnly && action !== "reload") return;
+    if (conflict && action === "save") return;
     const entryId = selected.id;
     const edits = {
       type: typeDraft,
@@ -107,11 +108,19 @@ export function PhoneCodexNavigator({
       saveGenerationRef.current === requestGeneration &&
       selectedIdRef.current === entryId;
     try {
+      const row = await onLoadEntry?.(entryId);
+      if (!isCurrent()) return;
+      if (!row) return setSaveError(true);
       let base = seen;
-      if (action !== "save") {
-        const row = await onLoadEntry?.(entryId);
-        if (!isCurrent()) return;
-        if (!row) return setSaveError(true);
+      if (action === "save") {
+        // 削除の取り消しで同じ版が再発行されても、通常保存の基準は開いた行のまま。
+        if (
+          row.type !== seen.type ||
+          (row.summary ?? "") !== (seen.summary ?? "")
+        ) {
+          return setConflict(true);
+        }
+      } else {
         base = seenOf(row);
         setSeen(base);
         if (action === "reload") {
@@ -139,10 +148,12 @@ export function PhoneCodexNavigator({
     }
   };
 
-  const typeOptions =
-    typeDraft && !entryTypes.some((entryType) => entryType.value === typeDraft)
-      ? [{ value: typeDraft, label: typeDraft }, ...entryTypes]
-      : entryTypes;
+  const typeOptions = [...entryTypes];
+  for (const value of [seen?.type, typeDraft]) {
+    if (value && !typeOptions.some((option) => option.value === value)) {
+      typeOptions.unshift({ value, label: value });
+    }
+  }
 
   return (
     <section
@@ -254,7 +265,9 @@ export function PhoneCodexNavigator({
               <button
                 type="submit"
                 className="min-h-11 rounded bg-primary px-4 font-medium text-primary-foreground disabled:opacity-50"
-                disabled={saving || readOnly || !onSaveEntry || !typeDraft}
+                disabled={
+                  saving || conflict || readOnly || !onSaveEntry || !typeDraft
+                }
               >
                 {saving
                   ? t("mobileWorkspace.surfaces.codex.saving")
