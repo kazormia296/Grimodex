@@ -79,6 +79,42 @@ describe("invoke のディスパッチ順（isTauri → isElectron → browser-m
 });
 
 describe("envelope 解封 = typed error + legacy wire compatibility", () => {
+  it.each(["open_workspace", "restore_backup", "restore_recovery_candidate"])(
+    "%s: 型付きの当該命令の失敗だけを発行前拒否として渡す",
+    async (command) => {
+      const { invoke, isUnsettledSaveError } = await import("./tauri");
+      const code = "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE";
+      const info = {
+        code,
+        message: code,
+        outcome: "failed",
+        retryable: false,
+        details: { bindingToken: "old" },
+      } as const;
+      const bridge = installBridge();
+      for (const errorInfo of [
+        info,
+        undefined,
+        { ...info, outcome: "unknown" },
+        { ...info, retryable: true },
+        { ...info, code: "WORKSPACE_SWITCHING" },
+      ]) {
+        bridge.invoke.mockResolvedValueOnce({
+          ok: false,
+          error: code,
+          errorInfo,
+        });
+        const error: unknown = await invoke(command).catch((e: unknown) => e);
+        expect(isUnsettledSaveError(error, command)).toBe(errorInfo === info);
+        expect(isUnsettledSaveError(error, "another_command")).toBe(false);
+        if (isUnsettledSaveError(error, command)) {
+          expect(error.details).toEqual(info.details);
+          expect(String(error)).toBe(code);
+        }
+      }
+    },
+  );
+
   it("legacy error 文字列を code 付き IpcInvokeError に正規化する", async () => {
     installBridge({
       invoke: vi
