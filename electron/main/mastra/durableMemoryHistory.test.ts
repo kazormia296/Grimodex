@@ -128,13 +128,36 @@ describe("Mastra completed-batch history", () => {
   });
 
   it.each([
+    ["different key order", { args: { first: 1, second: 2 } }],
+    ["different input", { args: { first: 3 } }],
+    ["identical input", {}],
+    ["different tool", { toolName: "create_snippet" }],
+  ] as const)("keeps a reused ID across steps: %s", async (_, changes) => {
+    const second = { ...read, ...changes, result: "R2" };
+    const history = await restore({
+      lastCompletedStep: 2,
+      steps: [step(1), step(2, [second])],
+    });
+    expect(JSON.stringify(history.priorToolUses)).toBe(
+      JSON.stringify(
+        [read, second].map(({ toolCallId, toolName, args }) => ({
+          id: toolCallId,
+          name: toolName,
+          input: args,
+        })),
+      ),
+    );
+    expect(history.messages[3]).toMatchObject({
+      content: [{ toolCallId: read.toolCallId, output: { value: "R2" } }],
+    });
+  });
+
+  it.each([
     { steps: [step(2)] },
     { steps: [{ ...step(1), chatSessionId: "other" }] },
     { steps: [step(1, [read, read])] },
-    {
-      steps: [step(1), step(2, [{ ...read, args: { first: 1, second: 2 } }])],
-      lastCompletedStep: 2,
-    },
+    { steps: [step(1, [{ ...read, toolCallId: "" }])] },
+    { steps: [step(1, [{ ...read, toolCallId: " call-1 " }])] },
   ])(
     "blocks mismatched scope, missing steps, and ambiguous call IDs %#",
     async (overrides) => {

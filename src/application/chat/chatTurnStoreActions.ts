@@ -1230,8 +1230,6 @@ export function createChatTurnStoreActions(
                   mentioned_scene_ids: options.mentionedSceneIds,
                 })
               : undefined;
-          const promptSnapshot =
-            sentSystemPromptForAgent || systemPromptForAgent;
           const lastMsg = get().messages.find(
             (message) => message.id === assistantMsg.id,
           );
@@ -1259,7 +1257,7 @@ export function createChatTurnStoreActions(
             ),
             sessionId: sessionIdForPersist,
             userMetadata,
-            promptSnapshot,
+            promptSnapshot: sentSystemPromptForAgent || systemPromptForAgent,
             layers: sentAgentContextLayers,
             totalTokens: sentAgentContextTokenCount,
             model: currentModel || null,
@@ -1270,6 +1268,8 @@ export function createChatTurnStoreActions(
             agentTokensIn,
             agentTokensOut,
             metadata: finalAgentMetadata,
+            hasMastraToolCalls:
+              mastraTurnAdmitted && toolCallRecords.length > 0,
             outputTruncated,
             commitAssistantReplacement: commitAgentReplacement,
             finalize: async () =>
