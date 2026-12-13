@@ -62,7 +62,11 @@ export async function assertPhaseStillBased(
   field: PhaseDraftField,
   phaseId: string,
   draft: PhaseDraft,
-  view: { documentKey: DetailDraftSource; entryId: string; isRetired: () => boolean },
+  view: {
+    documentKey: DetailDraftSource;
+    entryId: string;
+    isRetired: () => boolean;
+  },
 ): Promise<void> {
   if (!draft.verify) return;
   const latest = await getPhase(phaseId);
