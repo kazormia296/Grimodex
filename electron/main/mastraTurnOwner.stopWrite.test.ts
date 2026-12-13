@@ -64,6 +64,12 @@ const tree = {
   },
 };
 
+const body = {
+  id: "body-1",
+  name: "propose_scene_body",
+  input: { sceneId: "scene", text: "test", mode: "append" },
+} as const;
+const staged = { stagingId: "stage-1", sceneId: "scene", status: "proposed" };
 const command = {
   id: "command-1",
   name: "run_app_command",
@@ -79,10 +85,15 @@ const help = {
   name: "get_app_help",
   input: { id: "topic:layout.presets" },
 } as const;
-type UiCall = typeof command | typeof setting | typeof help;
+type UiCall =
+  | typeof tree
+  | typeof body
+  | typeof command
+  | typeof setting
+  | typeof help;
 
 function fixture(
-  calls: (typeof tree | (typeof writes)[number] | UiCall)[] = writes,
+  calls: ((typeof writes)[number] | UiCall)[] = writes,
   secondText = "",
 ) {
   const context = {
@@ -361,6 +372,49 @@ it("W4: Stop keeps both writes when the next response reuses the ID", async () =
     records[0]!.tokensUsed + records[1]!.tokensUsed,
   );
 });
+
+it.each([
+  ["X1", null, { error: "" }, false],
+  ["X2", staged, { error: "" }, false],
+  ["X3", null, {}, false],
+  ["X4", staged, {}, true],
+] as const)(
+  "%s: Stop after accepting a scene body proposal result",
+  async (_, content, fields, keep) => {
+    const h = fixture([body]);
+    const started = h.run();
+    const { requestId, toolCallId } = await h.question;
+    const answer = await h.owner.answer(h.context, {
+      requestId,
+      result: {
+        toolCallId,
+        name: body.name,
+        content,
+        summary: "staged",
+        tokensUsed: 7,
+        ...fields,
+      },
+    });
+    expect(answer.status).toBe("accepted");
+    expect(h.stop()).toBe(true);
+    const loop = await started;
+    expect(loop.stoppedReason).toBe("aborted");
+    expect.soft(loop.toolCallRecords).toEqual(
+      keep
+        ? [
+            {
+              name: body.name,
+              params: body.input,
+              content: staged,
+              resultSummary: "staged",
+              tokensUsed: 7,
+            },
+          ]
+        : [],
+    );
+    expect(loop.usage.totalTokens).toBe(keep ? 7 : 0);
+  },
+);
 
 it.each(["before", "after", "none"])(
   "S4/U5: renderer write result (Stop: %s)",

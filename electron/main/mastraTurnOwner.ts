@@ -2385,10 +2385,13 @@ export function createMastraTurnOwner(
           const i = toolCallRecordIndexes.get(key);
           if (i === undefined || completedToolCallKeys.has(key)) continue;
           const call = toolCallRecords[i]!;
+          const uiResult = uiToolResults.get(key);
+          if (uiResult?.error !== undefined) continue;
+          if (call.name === "propose_scene_body" && write.content === null)
+            continue;
           if (call.name === "apply_ai_tree_plan" && !write.undoId) continue;
           const { summary: resultSummary, tokensUsed } =
-            uiToolResults.get(key) ??
-            nativeWriteOutput(call.name, write.content);
+            uiResult ?? nativeWriteOutput(call.name, write.content);
           toolCallRecords[i] = { ...call, ...write, resultSummary, tokensUsed };
           deferrable[i] = true;
           loopState = recordToolResultTokens(loopState, tokensUsed);
