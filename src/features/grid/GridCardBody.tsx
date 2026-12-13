@@ -18,6 +18,13 @@ import { useGridStore } from "./gridStore";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import { useLatestValueDraftController } from "@/application/lifecycle/latestValueDraftController";
 import { useGridBeatDraft } from "@/features/editor/beat/gridBeatMutationQueue";
+import {
+  blockGridBeatEditing,
+  gridBeatScope,
+} from "@/features/editor/inlineAi/inlineAiPeerGuard";
+import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import { useProjectStore } from "@/features/project/projectStore";
+import { subscribeCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import type { QuiescenceParticipantFlushOptions } from "@/application/lifecycle/quiescenceParticipants";
 import { toast } from "sonner";
 
@@ -378,6 +385,39 @@ interface BeatListItemProps {
   onEditingChange?: (editing: boolean) => void;
 }
 
+// 読込中に一度でも所有・対象が替わったら、解除後もその読込では開かない。
+export function useGridBeatRead(sceneId: string) {
+  const pending = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => () => pending.current?.(), [sceneId]);
+  return (onCancel?: () => void) => {
+    if (pending.current || blockGridBeatEditing(sceneId)) return;
+    const scope = gridBeatScope();
+    function finish() {
+      if (pending.current !== cancel) return false;
+      pending.current = null;
+      stopAi();
+      stopWorkspace();
+      stopProject();
+      return true;
+    }
+    function cancel() {
+      if (finish()) onCancel?.();
+    }
+    const current = () =>
+      pending.current === cancel &&
+      scope === gridBeatScope() &&
+      !blockGridBeatEditing(sceneId);
+    const check = () => {
+      if (!current()) cancel();
+    };
+    const stopAi = useInlineAiStore.subscribe(check);
+    const stopWorkspace = subscribeCurrentWorkspaceIdentity(check);
+    const stopProject = useProjectStore.subscribe(check);
+    pending.current = cancel;
+    return { current, finish };
+  };
+}
+
 function BeatListItem({
   sceneId,
   kind,
@@ -428,15 +468,17 @@ function BeatListItem({
     if (mountedRef.current) onEditingChangeRef.current?.(false);
   }
 
+  const beginRead = useGridBeatRead(sceneId);
   async function startEdit() {
     if (editingRef.current || !editable || unplacedIndex === undefined) return;
+    const read = beginRead(endEditingSession);
+    if (!read) return;
     editingRef.current = true;
     onEditingChangeRef.current?.(true);
     let opened = false;
     try {
       const loaded = await loadBeatTextByIndex(sceneId, unplacedIndex);
-      if (!mountedRef.current) return;
-      if (!loaded) return;
+      if (!mountedRef.current || !read.current() || !loaded) return;
       if (loaded.hasRuby) {
         toast.info(
           t(
@@ -457,13 +499,13 @@ function BeatListItem({
         inputRef.current?.select();
       }, 0);
     } catch {
-      if (mountedRef.current) {
+      if (mountedRef.current && read.current()) {
         toast.error(
           t("grid.card.beatLoadFailed", "Beat を読み込めませんでした"),
         );
       }
     } finally {
-      if (!opened) {
+      if (read.finish() && !opened) {
         beatIdRef.current = null;
         draftController.reset(previewText);
         if (mountedRef.current) setSavedDraft(null);
@@ -552,8 +594,13 @@ function BeatListItem({
           rows={1}
           className="flex-1 min-w-0 resize-none overflow-hidden rounded bg-accent px-1 py-0.5 text-[11px] leading-snug outline-none focus:ring-1 focus:ring-ring"
           value={draft}
-          {...field.composition}
+          onCompositionStart={(e) => {
+            if (blockGridBeatEditing(sceneId)) e.preventDefault();
+            else field.composition.onCompositionStart();
+          }}
+          onCompositionEnd={field.composition.onCompositionEnd}
           onChange={(e) => {
+            if (blockGridBeatEditing(sceneId)) return;
             draftController.markDirty(e.target.value);
             field.update();
             setDraft(e.target.value);
