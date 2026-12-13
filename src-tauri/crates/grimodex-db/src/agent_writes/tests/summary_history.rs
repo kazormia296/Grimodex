@@ -1,7 +1,6 @@
 use super::*;
 use crate::domain_writes::replace_authorship_lane;
-use grimodex_core::undo_journal::load_undo_journal;
-use NarrativeChangeOrigin::{Human, Undo};
+use NarrativeChangeOrigin::{Human, Redo, Undo};
 
 const ENTRY: &str = "summary-history";
 const OLD: &str = "2001-02-03T04:05:06.123+09:00";
@@ -487,6 +486,24 @@ fn unscoped_source_with_phase_keeps_unversioned_summary_row() {
     });
 }
 
+#[test]
+fn renderer_unscoped_source_with_phase_keeps_unversioned_summary_row() {
+    assert_unscoped_source_keeps_summary(|db, project, edit| {
+        let mut update = patch(project, 2, "");
+        update.surface = Some("manual".into());
+        update.summary = None;
+        update.content = Some("{}".into());
+        update.authorship_spans = None;
+        update.authorship_span_lanes = None;
+        renderer_codex_update_impl(
+            db,
+            update,
+            codex_history_renderer_context(db, Undo, Some(edit)),
+        )
+        .unwrap();
+    });
+}
+
 fn assert_unscoped_source_keeps_summary(undo: impl FnOnce(&Database, &str, &Value)) {
     let (db, project) = setup(Some("元値"));
     let edit = body_edit(&db, &project);
@@ -521,4 +538,409 @@ fn assert_unscoped_source_keeps_summary(undo: impl FnOnce(&Database, &str, &Valu
         Ok(())
     })
     .unwrap();
+}
+
+fn ui_update(
+    db: &Database,
+    project: &str,
+    version: i64,
+    origin: NarrativeChangeOrigin,
+    receipt: Option<&Value>,
+    mode: Option<&str>,
+) -> anyhow::Result<Value> {
+    let mut payload = patch(project, version, "画面の値");
+    payload.surface = Some("manual".into());
+    payload.context_mode = mode.map(str::to_owned);
+    payload.authorship_spans = None;
+    payload.authorship_span_lanes = None;
+    renderer_codex_update_impl(
+        db,
+        payload,
+        codex_history_renderer_context(db, origin, receipt),
+    )
+}
+
+fn assert_conflict(db: &Database, apply: impl FnOnce() -> anyhow::Result<Value>) {
+    let before = state(db);
+    let error = apply().unwrap_err();
+    assert!(error.to_string().contains("version conflict"), "{error:#}");
+    assert_eq!(state(db), before);
+}
+
+#[test]
+fn renderer_update_checks_resulting_visibility_even_with_an_incomplete_patch() {
+    let (db, project) = setup(Some("元値"));
+    set_mode(&db, "hidden");
+    let edit = ui_update(&db, &project, 1, Human, None, Some("mentioned")).unwrap();
+    let undo = |mode| ui_update(&db, &project, 2, Undo, Some(&edit), mode);
+    assert_conflict(&db, || undo(None));
+    assert_conflict(&db, || undo(Some("always")));
+    undo(Some("hidden")).unwrap();
+    assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "元値");
+    assert_conflict(&db, || {
+        ui_update(&db, &project, 3, Redo, Some(&edit), Some("always"))
+    });
+    // hidden のままなら mentioned の記録を戻してよい。
+    ui_update(&db, &project, 3, Redo, Some(&edit), None).unwrap();
+    assert_eq!(codex_root_and_spans(&db, ENTRY)["contextMode"], "hidden");
+    forget_mode(&db);
+    ui_update(&db, &project, 4, Undo, Some(&edit), Some("always")).unwrap();
+    let restored = codex_root_and_spans(&db, ENTRY);
+    assert_eq!(restored["summary"], "元値");
+    assert_eq!(restored["contextMode"], "hidden");
+}
+
+#[test]
+fn renderer_create_checks_resulting_visibility_and_hides_legacy_redo() {
+    let db = test_db();
+    let project = insert_project(&db);
+    let create = |origin, receipt, mode: Option<&str>| {
+        let mut context = codex_history_renderer_context(&db, origin, receipt);
+        context.context_mode = mode.map(str::to_owned);
+        let mut payload = tracked_codex_create_payload(&project, ENTRY, "A", 0);
+        payload.surface = Some("manual".into());
+        payload.request_id = Some(context.request_id.clone());
+        payload.authorship_spans.clear();
+        renderer_codex_create_impl(&db, payload, context)
+    };
+    let created = create(Human, None, Some("hidden")).unwrap();
+    let undo = || codex_history_renderer_delete(&db, &project, ENTRY, 1, Undo, Some(&created));
+    undo().unwrap();
+    assert_conflict(&db, || create(Redo, Some(&created), None));
+    assert_conflict(&db, || create(Redo, Some(&created), Some("mentioned")));
+    create(Redo, Some(&created), Some("hidden")).unwrap();
+    assert_eq!(codex_root_and_spans(&db, ENTRY)["contextMode"], "hidden");
+    undo().unwrap();
+    forget_mode(&db);
+    create(Redo, Some(&created), Some("mentioned")).unwrap();
+    assert_eq!(codex_root_and_spans(&db, ENTRY)["contextMode"], "hidden");
+}
+
+#[test]
+fn renderer_replay_does_not_move_the_adjacent_agent_token() {
+    let (db, project) = setup(Some("元値"));
+    let a = agent_codex_update_impl(&db, patch(&project, 1, "A")).unwrap();
+    let b = ui_update(&db, &project, 2, Human, None, None).unwrap();
+    ui_update(&db, &project, 3, Undo, Some(&b), None).unwrap();
+    assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "A");
+    // master と同じ境界で A は競合し、B の Redo は画面が覚えた版 4 で通る。
+    assert_conflict(&db, || replay(&db, &project, &a, "undo"));
+    assert_conflict(&db, || replay(&db, &project, &a, "redo"));
+    assert_conflict(&db, || ui_update(&db, &project, 3, Redo, Some(&b), None));
+    ui_update(&db, &project, 4, Redo, Some(&b), None).unwrap();
+    assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "画面の値");
+    assert_eq!(rows(&db), json!([span(Some(NEW))]));
+}
+
+#[test]
+fn two_updates_chain_within_each_route() {
+    for renderer in [true, false] {
+        let (db, project) = setup(Some("元値"));
+        let edit = |version, origin, receipt| {
+            let mut update = patch(&project, version, if version == 1 { "A" } else { "B" });
+            if renderer {
+                update.surface = Some("manual".into());
+                update.authorship_spans = None;
+                update.authorship_span_lanes = None;
+                renderer_codex_update_impl(
+                    &db,
+                    update,
+                    codex_history_renderer_context(&db, origin, receipt),
+                )
+            } else if let Some(receipt) = receipt {
+                replay(
+                    &db,
+                    &project,
+                    receipt,
+                    if origin == Undo { "undo" } else { "redo" },
+                )
+            } else {
+                agent_codex_update_impl(&db, update)
+            }
+        };
+        let a = edit(1, Human, None).unwrap();
+        let b = edit(2, Human, None).unwrap();
+        edit(3, Undo, Some(&b)).unwrap();
+        assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "A");
+        edit(4, Undo, Some(&a)).unwrap();
+        assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "元値");
+        edit(5, Redo, Some(&a)).unwrap();
+        assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "A");
+        edit(6, Redo, Some(&b)).unwrap();
+        assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "B");
+        assert_eq!(codex_root_and_spans(&db, ENTRY)["version"], 7);
+    }
+}
+
+#[test]
+fn renderer_update_round_trips_missing_and_explicit_null_as_distinct_states() {
+    for missing in [true, false] {
+        let (db, project) = setup(None);
+        let edit = ui_update(&db, &project, 1, Human, None, None).unwrap();
+        if missing {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE undo_journal SET before_json = json_remove(before_json, '$.summary')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        ui_update(&db, &project, 2, Undo, Some(&edit), None).unwrap();
+        assert_eq!(
+            codex_root_and_spans(&db, ENTRY)["summary"],
+            json!(missing.then_some(""))
+        );
+        ui_update(&db, &project, 3, Redo, Some(&edit), None).unwrap();
+        assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "画面の値");
+    }
+}
+
+#[test]
+fn renderer_legacy_delete_restores_the_journal_version_and_raw_summary() {
+    for missing in [true, false] {
+        let (db, project) = setup(None);
+        db.with_conn(|conn| {
+            conn.execute("UPDATE codex_entries SET version = 8", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let deleted = codex_history_renderer_delete(&db, &project, ENTRY, 8, Human, None).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE undo_journal SET before_json = json_extract(before_json, '$.entry')",
+                [],
+            )?;
+            if missing {
+                conn.execute(
+                    "UPDATE undo_journal SET before_json = json_remove(before_json, '$.summary')",
+                    [],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        forget_mode(&db);
+        let restored =
+            codex_history_renderer_create(&db, &project, ENTRY, Undo, Some(&deleted)).unwrap();
+        let root = codex_root_and_spans(&db, ENTRY);
+        assert_eq!(root["contextMode"], "hidden");
+        assert_eq!(root["version"], 9);
+        assert_eq!(restored["version"], 9);
+        assert_eq!(root["summary"], json!(missing.then_some("")));
+        assert_eq!(
+            codex_journal_tokens(&db, ENTRY),
+            vec![("delete".into(), 9, 9)]
+        );
+        codex_history_renderer_delete(&db, &project, ENTRY, 9, Redo, Some(&deleted)).unwrap();
+    }
+}
+
+#[test]
+fn renderer_redoes_creation_at_the_relinked_result_version() {
+    let db = test_db();
+    let project = insert_project(&db);
+    let created = codex_history_renderer_create(&db, &project, ENTRY, Human, None).unwrap();
+    let edit = ui_update(&db, &project, 1, Human, None, None).unwrap();
+    ui_update(&db, &project, 2, Undo, Some(&edit), None).unwrap();
+    let undo = || codex_history_renderer_delete(&db, &project, ENTRY, 3, Undo, Some(&created));
+    undo().unwrap();
+    let redone = codex_history_renderer_create(&db, &project, ENTRY, Redo, Some(&created)).unwrap();
+    assert_eq!(redone["version"], 3);
+    assert_eq!(codex_root_and_spans(&db, ENTRY)["version"], 3);
+    assert_eq!(codex_journal_tokens(&db, ENTRY)[0], ("create".into(), 0, 3));
+    undo().unwrap();
+}
+
+#[test]
+fn renderer_legacy_fallback_only_replaces_the_changed_summary_lane() {
+    for raw in ["𠮷概", DOCUMENT] {
+        let (db, project) = setup(Some(raw));
+        let mut body = span(Some(OLD));
+        body["model"] = json!("__lane_content__");
+        replace(&db, vec![body.clone(), span(Some(NEW))]);
+        let edit = ui_update(&db, &project, 1, Human, None, None).unwrap();
+        db.with_conn(|conn| {
+            conn.execute("UPDATE undo_journal SET before_json = json_remove(before_json, '$.authorshipSpans'),
+                          after_json = json_remove(after_json, '$.authorshipSpans')", [])?;
+            Ok(())
+        }).unwrap();
+        for (version, origin, length) in [
+            (2, Undo, (raw != DOCUMENT).then_some(3)),
+            (3, Redo, Some(4)),
+        ] {
+            ui_update(&db, &project, version, origin, Some(&edit), None).unwrap();
+            let restored = rows(&db);
+            let all = restored.as_array().unwrap();
+            assert!(all.contains(&body));
+            assert_eq!(all.len(), 1 + usize::from(length.is_some()));
+            if let Some(length) = length {
+                let summary = all
+                    .iter()
+                    .find(|item| item["model"] == "__lane_summary__")
+                    .unwrap();
+                assert_eq!(summary["source"], "unknown");
+                assert_eq!(summary["toPos"], length);
+            }
+        }
+    }
+}
+
+#[test]
+fn delete_restores_only_summary_and_rejects_later_changes() {
+    for renderer in [false, true] {
+        let (db, project) = setup(Some(DOCUMENT));
+        let mut body = span(Some(NEW));
+        body["model"] = json!("__lane_content__");
+        replace(&db, vec![body, span(Some(OLD))]);
+        let deleted = codex_history_renderer_delete(&db, &project, ENTRY, 1, Human, None).unwrap();
+        if renderer {
+            codex_history_renderer_create(&db, &project, ENTRY, Undo, Some(&deleted)).unwrap();
+        } else {
+            replay(&db, &project, &deleted, "undo").unwrap();
+        }
+        assert_eq!(rows(&db), json!([span(Some(OLD))]));
+        assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], DOCUMENT);
+        replace(&db, vec![span(Some(NEW))]);
+        let live = state(&db);
+        let result = if renderer {
+            codex_history_renderer_delete(&db, &project, ENTRY, 2, Redo, Some(&deleted))
+        } else {
+            replay(&db, &project, &deleted, "redo")
+        };
+        assert!(result.unwrap_err().to_string().contains("version conflict"));
+        assert_eq!(state(&db), live);
+    }
+}
+
+#[test]
+fn renderer_create_replays_native_summary_and_guards_added_rows() {
+    let db = test_db();
+    let project = insert_project(&db);
+    let mut create = tracked_codex_create_payload(&project, ENTRY, "A", 2);
+    create.summary = Some(DOCUMENT.to_string());
+    create.authorship_spans = serde_json::from_value(json!([span(Some(OLD))])).unwrap();
+    let receipt = agent_codex_create_impl(&db, create).unwrap();
+    codex_history_renderer_delete(&db, &project, ENTRY, 1, Undo, Some(&receipt)).unwrap();
+    codex_history_renderer_create(&db, &project, ENTRY, Redo, Some(&receipt)).unwrap();
+    assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], DOCUMENT);
+    assert_eq!(rows(&db), json!([span(Some(OLD))]));
+    replace(&db, vec![]);
+    let live = state(&db);
+    codex_history_renderer_delete(&db, &project, ENTRY, 1, Undo, Some(&receipt)).unwrap_err();
+    replay(&db, &project, &receipt, "undo").unwrap_err();
+    assert_eq!(state(&db), live);
+}
+
+#[test]
+fn renderer_update_replays_journal_not_request_and_rejects_drift() {
+    for raw in [None, Some(""), Some("元値")] {
+        let (db, project) = setup(raw);
+        replace(&db, vec![span(Some(OLD))]);
+        let receipt = agent_codex_update_impl(&db, patch(&project, 1, DOCUMENT)).unwrap();
+        let apply = |origin, version| {
+            let mut payload = patch(&project, version, "画面の平文");
+            payload.surface = Some("manual".to_owned());
+            payload.authorship_spans = None;
+            payload.authorship_span_lanes = None;
+            renderer_codex_update_impl(
+                &db,
+                payload,
+                codex_history_renderer_context(&db, origin, Some(&receipt)),
+            )
+        };
+        apply(Undo, 2).unwrap();
+        assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], json!(raw));
+        assert_eq!(rows(&db), json!([span(Some(OLD))]));
+        apply(Redo, 3).unwrap();
+        assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], DOCUMENT);
+        assert_eq!(rows(&db), json!([span(Some(NEW))]));
+        replace(&db, vec![span(Some(OLD))]);
+        let live = state(&db);
+        assert!(apply(Undo, 4)
+            .unwrap_err()
+            .to_string()
+            .contains("version conflict"));
+        assert_eq!(state(&db), live);
+        agent_codex_update_impl(&db, patch(&project, 4, "編集")).unwrap();
+    }
+}
+
+#[test]
+fn renderer_replay_reports_the_summary_missing_from_the_patch() {
+    assert_replay_event(true, false);
+}
+
+#[test]
+fn renderer_replay_discards_unverified_summary_display_diffs() {
+    assert_replay_event(true, true);
+}
+
+#[test]
+fn renderer_replay_does_not_report_an_unchanged_summary() {
+    assert_replay_event(false, true);
+}
+
+fn assert_replay_event(changed: bool, sent: bool) {
+    let (db, project) = setup(Some(DOCUMENT));
+    let mut edit = patch(&project, 1, "新規");
+    edit.name = Some("B".into());
+    edit.summary = changed.then_some("新規".into());
+    edit.authorship_spans = None;
+    edit.authorship_span_lanes = None;
+    edit.surface = Some("manual".into());
+    let receipt = renderer_codex_update_impl(
+        &db,
+        edit.clone(),
+        codex_history_renderer_context(&db, Human, None),
+    )
+    .unwrap();
+    for (version, origin, name) in [(2, Undo, "A"), (3, Redo, "B")] {
+        let mut context = codex_history_renderer_context(&db, origin, Some(&receipt));
+        let uid = context.event_uid.clone();
+        edit.base_version = version;
+        edit.name = Some(name.into());
+        edit.summary = sent.then_some("別の表示".into());
+        context.canonical_payload = Some(if sent {
+            json!({"fields":["name", "summary"], "diffs":{"summary":{"segments":[[1,"別の表示"]]}}})
+        } else {
+            json!({"fields":["name"]})
+        });
+        renderer_codex_update_impl(&db, edit.clone(), context).unwrap();
+        let raw = if changed && origin == Redo {
+            "新規"
+        } else {
+            DOCUMENT
+        };
+        assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], raw);
+        db.with_conn(|conn| {
+            let payload: String = conn.query_row(
+                "SELECT payload FROM change_events WHERE event_uid = ?1",
+                [&uid],
+                |r| r.get(0),
+            )?;
+            let event: Value = serde_json::from_str(&payload)?;
+            assert_eq!(
+                event["fields"],
+                if changed {
+                    json!(["name", "summary"])
+                } else {
+                    json!(["name"])
+                }
+            );
+            assert_eq!(
+                event["authorityEvidence"]["affectedAuthorityPaths"],
+                if changed {
+                    json!(["/name", "/summary"])
+                } else {
+                    json!(["/name"])
+                }
+            );
+            assert!(event["diffs"].get("summary").is_none());
+            assert!(!payload.contains("別の表示"));
+            Ok(())
+        })
+        .unwrap();
+    }
 }
