@@ -2393,6 +2393,23 @@ export function createMastraTurnOwner(
           loopState = recordToolResultTokens(loopState, tokensUsed);
           completedToolCallKeys.add(key);
         }
+        // Keep actionable UI results, but not reads or already counted writes.
+        for (const [key, result] of uiToolResults) {
+          const { error, undoId, settingProposal, summary, tokensUsed } =
+            result;
+          if (error !== undefined || (!undoId && !settingProposal)) continue;
+          const i = toolCallRecordIndexes.get(key);
+          if (i === undefined || completedToolCallKeys.has(key)) continue;
+          toolCallRecords[i] = {
+            ...toolCallRecords[i]!,
+            resultSummary: summary,
+            tokensUsed,
+            ...(undoId ? { undoId } : {}),
+            ...(settingProposal ? { settingProposal } : {}),
+          };
+          loopState = recordToolResultTokens(loopState, tokensUsed);
+          completedToolCallKeys.add(key);
+        }
         const completedRecordIndexes = new Set(
           [...completedToolCallKeys]
             .map((key) => toolCallRecordIndexes.get(key))

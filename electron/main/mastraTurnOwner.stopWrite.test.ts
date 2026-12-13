@@ -63,7 +63,26 @@ const tree = {
   },
 };
 
-function fixture(calls: (typeof tree | (typeof writes)[number])[] = writes) {
+const command = {
+  id: "command-1",
+  name: "run_app_command",
+  input: { command: "focusScenes" },
+} as const;
+const setting = {
+  id: "setting-1",
+  name: "propose_setting_change",
+  input: { key: "editor.fontSize", value: "16" },
+} as const;
+const help = {
+  id: "help-1",
+  name: "get_app_help",
+  input: { id: "topic:layout.presets" },
+} as const;
+type UiCall = typeof command | typeof setting | typeof help;
+
+function fixture(
+  calls: (typeof tree | (typeof writes)[number] | UiCall)[] = writes,
+) {
   const context = {
     sender: Object.assign(new EventEmitter(), {
       id: 7,
@@ -252,8 +271,8 @@ it.each([
   );
 });
 
-it.each(["before", "after"])(
-  "S4: Stop %s the renderer result",
+it.each(["before", "after", "none"])(
+  "S4/U5: renderer write result (Stop: %s)",
   async (when) => {
     const h = fixture([tree]);
     const started = h.run();
@@ -296,17 +315,18 @@ it.each(["before", "after"])(
       tokensUsed: 4,
     };
     if (when === "before") expect(h.stop()).toBe(true);
-    else h.sendWriteCompleted.mockImplementationOnce(h.stop);
+    else if (when === "after")
+      h.sendWriteCompleted.mockImplementationOnce(h.stop);
     const answer = await h.owner.answer(h.context, {
       requestId: question.requestId,
       result,
     });
-    const completed = when === "after";
+    const completed = when !== "before";
     expect(answer.status).toBe(completed ? "accepted" : "refused");
     const loop = await started;
-    expect(h.sends()).toBe(1);
+    expect(h.sends()).toBe(when === "none" ? 2 : 1);
     expect(h.sendWriteCompleted).toHaveBeenCalledTimes(completed ? 1 : 0);
-    expect(loop.stoppedReason).toBe("aborted");
+    expect(loop.stoppedReason).toBe(when === "none" ? "completed" : "aborted");
     expect(loop.toolCallRecords).toEqual(
       completed
         ? [
@@ -322,6 +342,63 @@ it.each(["before", "after"])(
         : [],
     );
     expect(loop.usage.totalTokens).toBe(completed ? result.tokensUsed : 0);
+  },
+);
+
+it.each([
+  ["U1", command, { undoId: "undo-layout" }, true],
+  [
+    "U2",
+    setting,
+    { settingProposal: { id: "proposal-1", ...setting.input, reason: "test" } },
+    true,
+  ],
+  ["U3", help, {}, false],
+  ["U4", command, { undoId: "undo-failed", error: "failed" }, false],
+] as const)(
+  "%s: Stop after accepting the UI result",
+  async (_, call, fields, keep) => {
+    async function run(stop: boolean) {
+      const h = fixture([call]);
+      const started = h.run();
+      const { requestId, toolCallId } = await h.question;
+      const answer = await h.owner.answer(h.context, {
+        requestId,
+        result: {
+          toolCallId,
+          name: call.name,
+          content: { test: true },
+          summary: "UI result",
+          tokensUsed: 7,
+          ...fields,
+        },
+      });
+      expect(answer.status).toBe("accepted");
+      if (stop) expect(h.stop()).toBe(true);
+      const loop = await started;
+      expect(h.sends()).toBe(stop ? 1 : 2);
+      expect(loop.stoppedReason).toBe(stop ? "aborted" : "completed");
+      return loop;
+    }
+    const stopped = await run(true);
+    if (!keep) {
+      expect(stopped.toolCallRecords).toEqual([]);
+      expect(stopped.usage.totalTokens).toBe(0);
+      return;
+    }
+    const normal = await run(false);
+    expect(normal.toolCallRecords).toEqual([
+      {
+        name: call.name,
+        params: call.input,
+        resultSummary: "UI result",
+        tokensUsed: 7,
+        ...fields,
+      },
+    ]);
+    expect(normal.usage.totalTokens).toBe(7);
+    expect(stopped.toolCallRecords).toEqual(normal.toolCallRecords);
+    expect(stopped.usage.totalTokens).toBe(normal.usage.totalTokens);
   },
 );
 
