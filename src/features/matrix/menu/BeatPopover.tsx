@@ -1,6 +1,15 @@
-import { useRef, useLayoutEffect } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
-import { useQuiescenceLeaseActive } from "@/application/lifecycle/useQuiescenceLeaseActive";
+import {
+  isQuiescenceLeaseActive,
+  isRendererTeardownStarted,
+  subscribeQuiescenceLease,
+} from "@/application/lifecycle/quiescenceLease";
 import { finishBeatDraft, getBeatDraft, markBeatDraft } from "../beatDraft";
 
 interface Props {
@@ -11,6 +20,10 @@ interface Props {
   field: string;
   onConfirm: (text: string) => Promise<void>;
   onClose: () => void;
+}
+
+function isInputLocked() {
+  return isQuiescenceLeaseActive() || isRendererTeardownStarted();
 }
 
 /**
@@ -25,7 +38,8 @@ export function BeatPopover({
   onClose,
 }: Props) {
   const { t } = useTranslation();
-  const locked = useQuiescenceLeaseActive();
+  const locked = useSyncExternalStore(subscribeQuiescenceLease, isInputLocked);
+  const suspendedInput = useRef<HTMLInputElement | null>(null);
   const composing = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const ref = useRef<HTMLDivElement>(null);
@@ -35,14 +49,11 @@ export function BeatPopover({
     const draft = getBeatDraft(field);
     if (draft) draft.close = onClose;
     if (locked) {
+      suspendedInput.current = input;
       input.blur();
       composing.current = false;
     } else {
       input.onbeforeinput = () => markBeatDraft(field, input.value, onClose);
-      input.focus();
-      // Place cursor at end
-      const len = input.value.length;
-      input.setSelectionRange(len, len);
       document.addEventListener("mousedown", onOutside);
       document.addEventListener("keydown", onKey);
     }
@@ -65,6 +76,26 @@ export function BeatPopover({
       if (current?.close === onClose) current.close = undefined;
     };
   }, [field, onClose, locked]);
+
+  // Radix のフォーカス制限は layout effect より後、passive effect の cleanup で解ける。
+  useEffect(() => {
+    const input = inputRef.current;
+    if (locked || isInputLocked() || !input?.isConnected) return;
+    if (suspendedInput.current) {
+      const active = document.activeElement;
+      if (suspendedInput.current !== input) return;
+      suspendedInput.current = null;
+      if (
+        active !== document.body &&
+        !active?.closest('[role="alertdialog"][data-state="closed"]')
+      )
+        return;
+    }
+    input.focus();
+    // Place cursor at end
+    const len = input.value.length;
+    input.setSelectionRange(len, len);
+  }, [locked]);
 
   function mark() {
     return markBeatDraft(field, inputRef.current!.value, onClose);

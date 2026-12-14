@@ -1,0 +1,204 @@
+import { useEffect, useLayoutEffect, useState } from "react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { userEvent } from "vitest/browser";
+import { shouldVetoBeforeUnload } from "@/application/bootstrap/closeUnload";
+import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
+import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
+import {
+  _resetQuiescenceLeasesForTests,
+  acquireQuiescenceLease,
+  isQuiescenceLeaseActive,
+  isRendererTeardownStarted,
+} from "@/application/lifecycle/quiescenceLease";
+import { CloseSaveFailureDialog } from "@/components/CloseSaveFailureDialog";
+import { finishBeatDraft, getBeatDraft } from "./beatDraft";
+import { BeatPopover } from "./menu/BeatPopover";
+
+afterEach(async () => {
+  cleanup();
+  _resetQuiescenceLeasesForTests();
+  const draft = getBeatDraft("header");
+  if (draft) await finishBeatDraft("header", draft);
+});
+
+const type = (keys: string) => act(() => userEvent.keyboard(keys));
+const click = (name: string) =>
+  act(() => userEvent.click(screen.getByRole("button", { name })));
+
+// 両入口は未開通。欄は直接描画し、終了要求とダイアログの順は BootstrapHost に合わせる。
+function setup() {
+  const save = vi.fn(async () => {});
+  const close = vi.fn(async () => {});
+  const failure = vi.fn();
+  const onExport = vi.fn();
+  const onDialogClosed = vi.fn();
+  function Host() {
+    const [failed, setFailed] = useState(false);
+    const [editing, setEditing] = useState(true);
+    const [controller] = useState(() =>
+      createCloseQuiescenceController({
+        hasImmediateVeto: () => false,
+        confirmClose: () => true,
+        flush: flushStrictQuiescence,
+        close,
+        onFailure(error) {
+          failure(error);
+          setFailed(true);
+        },
+      }),
+    );
+    useEffect(() => controller.cancel, [controller]);
+    useLayoutEffect(() => {
+      if (!failed) onDialogClosed();
+    }, [failed]);
+    return (
+      <>
+        <CloseSaveFailureDialog
+          open={failed}
+          onCancel={() => {
+            controller.cancel();
+            setFailed(false);
+          }}
+          onRetry={() => {
+            setFailed(false);
+            controller.retry();
+          }}
+          onExport={onExport}
+          onDiscard={controller.discardAndClose}
+        />
+        <button onClick={controller.handleCloseRequest}>終了要求</button>
+        {editing && (
+          <BeatPopover
+            field="header"
+            anchorX={10}
+            anchorY={10}
+            initialText=""
+            onConfirm={save}
+            onClose={() => setEditing(false)}
+          />
+        )}
+      </>
+    );
+  }
+  render(<Host />);
+  const input = screen.getByRole("textbox");
+  const request = screen.getByRole("button", { name: "終了要求" });
+  // 窓の終了要求は欄の外の mousedown を伴わない。
+  const requestClose = () => fireEvent.click(request);
+  return {
+    input,
+    request,
+    requestClose,
+    save,
+    close,
+    failure,
+    onExport,
+    onDialogClosed,
+  };
+}
+
+async function refuseClose() {
+  const view = setup();
+  await type("abc");
+  view.requestClose();
+  await screen.findByRole("alertdialog");
+  expect(view.failure).toHaveBeenCalledWith(
+    expect.objectContaining({
+      failures: [
+        expect.objectContaining({ stage: "participants" }),
+        expect.objectContaining({ stage: "unresolved-editor" }),
+      ],
+    }),
+  );
+  expect(view.close).not.toHaveBeenCalled();
+  expect(view.input.closest("[inert]")).not.toBeNull();
+  return view;
+}
+
+it.each(["Enter", "Escape"])(
+  "終了失敗のキャンセル後、欄を押し直さずに入力を続けて %s できる",
+  async (key) => {
+    const { input, save } = await refuseClose();
+    await click("キャンセル");
+    await type("d");
+    expect(input).toHaveValue("abcd");
+    await type(`{${key}}`);
+    if (key === "Enter") expect(save).toHaveBeenCalledExactlyOnceWith("abcd");
+    else expect(save).not.toHaveBeenCalled();
+    expect(input).not.toBeInTheDocument();
+    expect(shouldVetoBeforeUnload(true, null)).toBe(false);
+  },
+);
+
+it.each(["解除前", "解除直後"])(
+  "再試行・書き出し後、終了 lease の%sに再取得したら最後の解除まで固定する",
+  async (when) => {
+    const { input, failure, onExport, onDialogClosed } = await refuseClose();
+    const focused = vi.fn();
+    input.addEventListener("focus", focused);
+    await click("保存を再試行");
+    await vi.waitFor(() => expect(failure).toHaveBeenCalledTimes(2));
+    expect(input.closest("[inert]")).not.toBeNull();
+    await click("復旧用ファイルを書き出す");
+    expect(onExport).toHaveBeenCalledOnce();
+    expect(isQuiescenceLeaseActive("window-close")).toBe(true);
+    // 終了自体は lease を保持する。別の取得を取消の前、または同じ描画の中に挟む。
+    let next!: ReturnType<typeof acquireQuiescenceLease>;
+    const relock = () => {
+      next = acquireQuiescenceLease("workspace-open");
+    };
+    if (when === "解除前") relock();
+    else onDialogClosed.mockImplementationOnce(relock);
+    await click("キャンセル");
+    expect(input.closest("[inert]")).not.toBeNull();
+    await type("x");
+    expect(input).toHaveValue("abc");
+    expect(focused).not.toHaveBeenCalled();
+    act(() => next.release());
+    await type("d");
+    expect(input).toHaveValue("abcd");
+  },
+);
+
+it("切替中に別の操作先へ移ったフォーカスは中止後に奪わない", () => {
+  const { request, input } = setup();
+  let lease!: ReturnType<typeof acquireQuiescenceLease>;
+  act(() => {
+    lease = acquireQuiescenceLease("workspace-open");
+  });
+  request.focus();
+  act(() => lease.release());
+  expect(request).toHaveFocus();
+  expect(input.closest("[inert]")).toBeNull();
+});
+
+it("通常終了で lease を解いても、窓の破棄まで初入力を受けず unload を拒まない", async () => {
+  const { input, requestClose, close } = setup();
+  let accepted!: () => void;
+  close.mockReturnValueOnce(
+    new Promise<void>((resolve) => (accepted = resolve)),
+  );
+  await act(async () => {
+    requestClose();
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+  });
+  expect(isQuiescenceLeaseActive("window-close")).toBe(true);
+  expect(input).not.toHaveFocus();
+  await act(async () => accepted());
+  expect(isRendererTeardownStarted()).toBe(true);
+  expect(isQuiescenceLeaseActive()).toBe(false);
+  expect.soft(input).not.toHaveFocus();
+  input.focus();
+  await type("x");
+  expect.soft(input).not.toHaveFocus();
+  expect.soft(input).toHaveValue("");
+  expect.soft(getBeatDraft("header")).toBeUndefined();
+  expect(shouldVetoBeforeUnload(true, null)).toBe(false);
+});
