@@ -1009,6 +1009,17 @@ describe("U2c live toolCallId", () => {
     input,
   });
 
+  function checkIds(actual: string[], expected: string[]) {
+    expect(actual).toEqual(
+      expected.map((id) =>
+        id.startsWith("u2c_") ? expect.stringMatching(`^${id}_`) : id,
+      ),
+    );
+    for (const [i, id] of expected.entries()) {
+      expect(actual[i]).toBe(actual[expected.indexOf(id)]);
+    }
+  }
+
   it.each(["generate", "stream"])(
     "%s: 応答内の位置で採番し、同じ応答の重複・空 ID は分けない",
     async (method) => {
@@ -1046,24 +1057,28 @@ describe("U2c live toolCallId", () => {
       for (const ids of batches) {
         if (method === "generate") {
           const { content } = await h.model.doGenerate(opts);
-          expect(
+          checkIds(
             content.flatMap((p) =>
               p.type === "tool-call" ? [p.toolCallId] : [],
             ),
-          ).toEqual(ids);
+            ids,
+          );
         } else {
           const reader = (await h.model.doStream(opts)).stream.getReader();
           const parts = [];
+          const actual = [];
           for (;;) {
             const { value, done } = await reader.read();
             if (done) break;
-            if (value.type === "tool-call")
+            if (value.type === "tool-call") {
+              actual.push(value.toolCallId);
               parts.push([value.type, value.toolCallId]);
-            else if (value.type.startsWith("tool-input-") && "id" in value)
+            } else if (value.type.startsWith("tool-input-") && "id" in value)
               parts.push([value.type, value.id]);
           }
+          checkIds(actual, ids);
           expect(parts).toEqual(
-            ids.flatMap((id) =>
+            actual.flatMap((id) =>
               [
                 "tool-input-start",
                 "tool-input-delta",
@@ -1083,12 +1098,17 @@ describe("U2c live toolCallId", () => {
     { raw: ["X", "X", "u2c_l2_0"], sdk: ["X", "u2c_l2_0", "u2c_l3_0"] },
   ])(
     "予約名の先着・後着でも登録した ID だけを一段戻す: $raw",
-    async ({ raw, sdk }) => {
+    async ({ raw, sdk: expected }) => {
       const h = harness([...raw.map((id) => toolStep(id)), endStep()]);
       const prompt: CallOptions["prompt"] = [];
-      for (const id of sdk) {
+      const sdk: string[] = [];
+      for (let i = 0; i < raw.length; i++) {
         const { content } = await h.model.doGenerate(opts);
-        expect(content).toMatchObject([{ toolCallId: id }]);
+        expect(content).toHaveLength(1);
+        const part = content[0]!;
+        if (part.type !== "tool-call") throw new Error("missing tool call");
+        const id = part.toolCallId;
+        sdk.push(id);
         const call = { toolName: "search_events", toolCallId: id };
         prompt.push(
           {
@@ -1107,6 +1127,7 @@ describe("U2c live toolCallId", () => {
           },
         );
       }
+      checkIds(sdk, expected);
       await h.model.doGenerate({ ...opts, prompt });
       expect(h.sends.at(-1)!.messages).toMatchObject(
         raw.flatMap((id, i) => [
@@ -1212,8 +1233,12 @@ describe("U2c live toolCallId", () => {
     expect(
       JSON.stringify([h.audit.events, h.sends, h.prepared, h.observed]),
     ).not.toContain("u2c_");
-    expect(h.capabilities.get("u2c_l3_0")).toBeUndefined();
-    for (const [index, id] of ["X", "u2c_l2_0"].entries()) {
+    const ids = results.flatMap(({ content }) =>
+      content.flatMap((p) => (p.type === "tool-call" ? [p.toolCallId] : [])),
+    );
+    checkIds(ids, ["X", "u2c_l2_0", "u2c_l3_0"]);
+    expect(h.capabilities.get(ids[2]!)).toBeUndefined();
+    for (const [index, id] of ids.slice(0, 2).entries()) {
       expect(h.capabilities.get(id)).toEqual(grants[index]);
       expect(h.capabilities.get(id)).toBeUndefined();
     }

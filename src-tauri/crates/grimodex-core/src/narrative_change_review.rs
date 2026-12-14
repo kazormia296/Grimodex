@@ -3,6 +3,7 @@ use std::collections::HashMap;
 
 use crate::narrative_identity_diff::IdentityDiffObject;
 use crate::narrative_nir1::EntityRelationBundle;
+use crate::narrative_object_identity::ObjectIdentityKind;
 use crate::narrative_project_scope_authority::compare_utf16;
 
 pub fn identity_objects_from_bundle(bundle: &EntityRelationBundle) -> Vec<IdentityDiffObject> {
@@ -10,11 +11,11 @@ pub fn identity_objects_from_bundle(bundle: &EntityRelationBundle) -> Vec<Identi
         .entities
         .iter()
         .map(|entity| IdentityDiffObject {
-            identity: format!("codex:{}", entity.entity_id),
+            identity: ObjectIdentityKind::Entity.key(&entity.entity_id),
             content_token: entity.source_token.clone(),
         })
         .chain(bundle.relations.iter().map(|relation| IdentityDiffObject {
-            identity: format!("codex-relation:{}", relation.edge_id),
+            identity: ObjectIdentityKind::Relation.key(&relation.edge_id),
             content_token: relation.source_token.clone(),
         }))
         .collect()

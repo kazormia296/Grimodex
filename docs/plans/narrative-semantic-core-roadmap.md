@@ -580,6 +580,8 @@ Each wave must provide:
 
 The default order may change only when evaluation evidence shows a safer or higher-value bounded slice. Such a change updates this roadmap; it does not silently create a parallel semantic authority.
 
+**波の順の注記（2026-12-14、利用者の指示による並行化）。** 利用者は D2〜D4 を並行で再開するよう指示し、D2・D3・D4 のすべてを次の版の条件にした（2026-12-14、問 271・273）。上の「順の変更は評価の根拠がある時だけ」は、この決定には当てていない。順は、共通の土台（同一性の宣言と比較の key の検査）、公開版の互換の試験（D3、次に D4。同じ fixture の file を触るので直列）、各 wave の単位。持ち主は、D2 と土台が年表の担当、D3 が M3 の担当、D4 が M4 の担当。D4 は、D2・D3 の未確定の仕組みに依存しない単位から進める。各 wave の受入れの項目は変えず、波ごとの別の authority も作らない。
+
 ---
 
 # Milestone M3 — Living Codex Core
