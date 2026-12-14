@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { createResearchExposureUnion } from "../../src/application/chat/researchExposure.js";
 import type { CheckpointExposureItem } from "../shared/agentRunCheckpointWire.js";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
@@ -329,6 +329,13 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
       }),
   };
 }
+
+beforeAll(async () => {
+  // 初回のモジュール読み込みを再開処理の期限に含めない。
+  await import("../shared/agentRunResumeJudge.js");
+  await import("./agentRunResumeAssemble.js");
+  await import("./agentRunResumeNow.js");
+});
 
 afterEach(() => vi.useRealTimers());
 

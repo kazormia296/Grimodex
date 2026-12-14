@@ -43,7 +43,10 @@ pub(super) const ALL_SCOPES: [RestoreScope; 7] = [
 pub(super) fn table_owner(table: &str) -> Option<RestoreScope> {
     match table {
         "tree_nodes" => Some(RestoreScope::Body),
-        "codex_entries" => Some(RestoreScope::Codex),
+        // 状態履歴は汎用 aux ではなく Codex 専用の写しで戻す。
+        "codex_entries" | "codex_state_changes" | "codex_state_captures" => {
+            Some(RestoreScope::Codex)
+        }
         "snippets" => Some(RestoreScope::Snippet),
         other => AUX_SPECS
             .iter()
