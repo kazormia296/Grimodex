@@ -172,19 +172,25 @@ fn sanitized_content(mut content: Value) -> Result<Value> {
     Ok(content)
 }
 
-fn changed_paths(before: &Value, after: &Value, path: &str, paths: &mut Vec<String>) {
+fn changed_paths(
+    before: &Value,
+    after: &Value,
+    path: &str,
+    paths: &mut Vec<String>,
+    context: &impl Fn() -> String,
+) {
     match (before, after) {
         (Value::Object(a), Value::Object(b)) => {
-            assert_eq!(a.len(), b.len(), "{path}");
+            assert_eq!(a.len(), b.len(), "{path} {}", context());
             for (key, value) in a {
-                assert!(b.contains_key(key), "{path}/{key}");
-                changed_paths(value, &b[key], &format!("{path}/{key}"), paths);
+                assert!(b.contains_key(key), "{path}/{key} {}", context());
+                changed_paths(value, &b[key], &format!("{path}/{key}"), paths, context);
             }
         }
         (Value::Array(a), Value::Array(b)) => {
-            assert_eq!(a.len(), b.len(), "{path}");
+            assert_eq!(a.len(), b.len(), "{path} {}", context());
             for (i, value) in a.iter().enumerate() {
-                changed_paths(value, &b[i], &format!("{path}/{i}"), paths);
+                changed_paths(value, &b[i], &format!("{path}/{i}"), paths, context);
             }
         }
         _ if before != after => paths.push(path.to_owned()),
@@ -196,7 +202,8 @@ fn check_redaction_delta(content: Value) -> Result<()> {
     let before = sanitized_content(content.clone())?;
     let after = super::sanitized_content(content.clone(), &Value::Null)?;
     let mut paths = Vec::new();
-    changed_paths(&before, &after, "", &mut paths);
+    let context = || format!("input={content}");
+    changed_paths(&before, &after, "", &mut paths, &context);
     for path in paths {
         let original = content.pointer(&path).unwrap();
         let allowed = match path.as_str() {
@@ -336,22 +343,32 @@ fn generated_redaction_matches_base_outside_direct_fields() {
     const SEED: u64 = 0x8d3f73da4;
     let mut generator = Generator(SEED);
     let (mut legacy, mut parts, mut oracle, mut nested, mut kept) = (0, 0, 0, 0, 0);
+    let mut last = (0, Value::Null);
     for case in 0..3000 {
         let input = generator.content();
-        let before = sanitized_content(input.clone()).unwrap();
-        let after = super::sanitized_content(input.clone(), &Value::Null).unwrap();
         let context = || format!("seed={SEED:#x} case={case} input={input}");
+        let input_at = |path: &str| {
+            input
+                .pointer(path)
+                .unwrap_or_else(|| panic!("{path} {}", context()))
+        };
+        let before = sanitized_content(input.clone())
+            .unwrap_or_else(|err| panic!("base: {err:?} {}", context()));
+        let after = super::sanitized_content(input.clone(), &Value::Null)
+            .unwrap_or_else(|err| panic!("current: {err:?} {}", context()));
         if input["toolInvocations"][2].is_array() {
             nested += 1;
         }
         let mut delta = Vec::new();
-        changed_paths(&before, &after, "", &mut delta);
+        changed_paths(&before, &after, "", &mut delta, &context);
         for path in &delta {
-            let original = input.pointer(path).unwrap();
-            let (parent, key) = path.rsplit_once('/').unwrap();
+            let original = input_at(path);
+            let (parent, key) = path
+                .rsplit_once('/')
+                .unwrap_or_else(|| panic!("{path} {}", context()));
             let error = key == "errorText"
                 && original.is_string()
-                && input.pointer(parent).unwrap()["state"] == "output-error";
+                && input_at(parent)["state"] == "output-error";
             let result = matches!(key, "result" | "output") && !original.is_null();
             match parent.split('/').collect::<Vec<_>>().as_slice() {
                 ["", "toolInvocations", i] if i.parse::<usize>().is_ok() && (error || result) => {
@@ -366,9 +383,9 @@ fn generated_redaction_matches_base_outside_direct_fields() {
             assert_eq!(after.pointer(path), Some(&digest), "{path} {}", context());
         }
         let mut paths = Vec::new();
-        changed_paths(&input, &before, "", &mut paths);
+        changed_paths(&input, &before, "", &mut paths, &context);
         for path in paths.drain(..) {
-            let digest = json!(digest_value(input.pointer(&path).unwrap()));
+            let digest = json!(digest_value(input_at(&path)));
             assert_eq!(before.pointer(&path), Some(&digest), "{path} {}", context());
             // A newly digested result can replace an entire subtree.
             if !delta.iter().any(|p| path.starts_with(&format!("{p}/"))) {
@@ -376,10 +393,12 @@ fn generated_redaction_matches_base_outside_direct_fields() {
                 oracle += 1;
             }
         }
-        let again = super::sanitized_content(after.clone(), &Value::Null).unwrap();
+        let again = super::sanitized_content(after.clone(), &Value::Null)
+            .unwrap_or_else(|err| panic!("again: {err:?} {}", context()));
         for (value, fresh) in [(&input, &after), (&after, &again)] {
-            let saved = super::sanitized_content(value.clone(), &after).unwrap();
-            changed_paths(fresh, &saved, "", &mut paths);
+            let saved = super::sanitized_content(value.clone(), &after)
+                .unwrap_or_else(|err| panic!("previous: {err:?} {}", context()));
+            changed_paths(fresh, &saved, "", &mut paths, &context);
             for path in paths.drain(..) {
                 let fields = path.split('/').collect::<Vec<_>>();
                 let direct = matches!(fields.as_slice(),
@@ -388,7 +407,9 @@ fn generated_redaction_matches_base_outside_direct_fields() {
                     | ["", "parts", i, "toolInvocation", "result" | "output" | "errorText"]
                     if i.parse::<usize>().is_ok());
                 assert!(direct, "{path} {}", context());
-                let original = value.pointer(&path).unwrap();
+                let original = value
+                    .pointer(&path)
+                    .unwrap_or_else(|| panic!("{path} {}", context()));
                 assert_eq!(saved.pointer(&path), Some(original), "{path} {}", context());
                 assert_eq!(after.pointer(&path), Some(original), "{path} {}", context());
                 let digest = json!(digest_value(original));
@@ -396,11 +417,16 @@ fn generated_redaction_matches_base_outside_direct_fields() {
                 kept += 1;
             }
         }
+        last = (case, input);
     }
     eprintln!(
         "seed={SEED:#x} legacy={legacy} parts={parts} oracle={oracle} nested={nested} kept={kept}"
     );
-    assert!(legacy > 0 && parts > 0 && oracle > 0 && nested > 0 && kept > 0);
+    let (case, input) = last;
+    assert!(
+        legacy > 0 && parts > 0 && oracle > 0 && nested > 0 && kept > 0,
+        "coverage: last seed={SEED:#x} case={case} input={input}"
+    );
 }
 
 #[test]
