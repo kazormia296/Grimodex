@@ -2,6 +2,7 @@ import type {
   CodexContextEntry,
   CodexContextMetadataEntry,
 } from "@/features/codex/api";
+import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 
 const EMPTY_CODEX_CONTENT = "{}";
 
@@ -27,6 +28,22 @@ export function toCodexContextIndexEntries(
   entries: readonly CodexContextMetadataEntry[],
 ): CodexContextIndexEntry[] {
   return entries.map(toCodexContextIndexEntry);
+}
+
+export function assertCodexContextModes(
+  indexById: ReadonlyMap<string, CodexContextIndexEntry>,
+  entries: readonly CodexContextEntry[],
+): void {
+  for (const entry of entries) {
+    const indexed = indexById.get(entry.id);
+    if (
+      indexed &&
+      !isCodexContextModeHiddenFromAi(indexed.contextMode) &&
+      isCodexContextModeHiddenFromAi(entry.contextMode)
+    ) {
+      throw new Error("codex context mode mismatch");
+    }
+  }
 }
 
 export function uniqueIds(ids: Iterable<string>): string[] {

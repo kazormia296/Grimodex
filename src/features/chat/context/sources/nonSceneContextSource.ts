@@ -69,6 +69,7 @@ import { CHAT_APPROVED_CODEX_RANK_ENABLED } from "../approvedCodexRankAvailabili
 import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import type { ContextDiagnostic } from "../contextPlannerDeps";
 import {
+  assertCodexContextModes,
   orderEntriesByIds,
   stripCodexContent,
   toCodexContextIndexEntries,
@@ -779,6 +780,7 @@ export async function collectNonSceneContext(
           )
         : entry;
     });
+    assertCodexContextModes(effectiveIndexById, effective);
     const byId = new Map(effective.map((entry) => [entry.id, entry] as const));
     return { effective, byId, resolved };
   };

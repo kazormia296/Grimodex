@@ -96,6 +96,7 @@ import type { SceneTurnContextRequest } from "../turnContextRequest";
 import { CHAT_APPROVED_CODEX_RANK_ENABLED } from "../approvedCodexRankAvailability";
 import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import {
+  assertCodexContextModes,
   orderEntriesByIds,
   stripCodexContent,
   toCodexContextIndexEntries,
@@ -868,6 +869,7 @@ export async function collectSceneContext(
         )
       : entry;
   });
+  assertCodexContextModes(effectiveIndexById, effectiveEntries);
   const contextTemporalBySourceId = indexContextTemporalBySourceId;
   const effectiveEntryById = new Map(
     effectiveEntries.map((entry) => [entry.id, entry]),
