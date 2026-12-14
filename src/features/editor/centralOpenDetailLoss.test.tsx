@@ -151,6 +151,7 @@ import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { codexEntries, codexEntryPhases } from "@/db/schema";
+import * as quiescence from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
@@ -182,6 +183,7 @@ type Save = {
 const h = Object.assign(paneMockState, {
   rows: new Map<string, Row>(),
   phase: null as null | Row,
+  phaseB: null as null | Row,
   /** 次の保存を、版の照合の前（DB に届く前）で待たせる。 */
   holdArrival: null as null | Promise<void>,
   /** 本文を運ぶ保存を失敗させる。 */
@@ -243,10 +245,15 @@ function installBridge() {
           if (gate) {
             await (typeof gate === "function" ? gate(args?.params) : gate);
           }
-          return {
-            ok: true,
-            value: { rows: [columnsOf(codexEntryPhases, h.phase)] },
-          };
+          const phases = h.phaseB ? [h.phase, h.phaseB] : [h.phase];
+          const rows = phases
+            .filter(
+              (p) =>
+                args?.params?.includes(p.entryId) ||
+                args?.params?.includes(p.id),
+            )
+            .map((p) => columnsOf(codexEntryPhases, p));
+          return { ok: true, value: { rows } };
         }
         if (!/from "codex_entries"/.test(sql)) {
           return { ok: true, value: { rows: [] } };
@@ -281,13 +288,17 @@ function installBridge() {
           h.failHeld = false;
           return { ok: false, error: "disk is full" };
         }
-        const { summaryOverride, contentOverride, baseVersion } = args.payload;
-        const version = Number(h.phase.version);
+        const { phaseId, summaryOverride, contentOverride, baseVersion } =
+          args.payload;
+        const target = phaseId === h.phase.id ? "phase" : "phaseB";
+        const phase = h[target];
+        if (!phase || phase.id !== phaseId) throw new Error("unknown phase");
+        const version = Number(phase.version);
         if (Number(baseVersion) !== version) {
           return { ok: false, error: "phase version conflict" };
         }
-        h.phase = {
-          ...h.phase,
+        h[target] = {
+          ...phase,
           ...(summaryOverride !== undefined ? { summaryOverride } : {}),
           ...(contentOverride !== undefined ? { contentOverride } : {}),
           version: version + 1,
@@ -563,6 +574,7 @@ afterEach(async () => {
   useExternalWriteStore.setState({ conflicts: [] });
   useRenamePropagationStore.getState().close();
   h.phase = null;
+  h.phaseB = null;
   useTreeStore.setState({ activeSceneId: undefined });
   usePhaseStore.setState({ phasesByEntry: {} });
   useTabStore.setState({
@@ -647,7 +659,7 @@ function insertIgnoringReadOnly(view: View, text: string) {
 }
 
 /** 指定の項目に、いまの場面で有効な Phase（本文の上書きあり）を置く。 */
-function seedPhase(entryId: string) {
+function seedPhase(entryId: string, withB = false) {
   h.phase = {
     id: "phase-1",
     entryId,
@@ -660,19 +672,30 @@ function seedPhase(entryId: string) {
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
   };
+  const phases = [h.phase];
+  if (withB) {
+    h.phaseB = {
+      ...h.phase,
+      id: "phase-2",
+      anchorNodeId: "scene-2",
+      summaryOverride: "B0",
+      contentOverride: pmDoc("B0"),
+    };
+    phases.push(h.phaseB);
+  }
   useTreeStore.setState({ activeSceneId: "scene-1" });
   usePhaseStore.setState({
-    phasesByEntry: { [entryId]: [h.phase as unknown as CodexEntryPhase] },
-    sceneTimeIndex: buildSceneTimeIndex([
-      {
-        id: "scene-1",
+    phasesByEntry: { [entryId]: phases as unknown as CodexEntryPhase[] },
+    sceneTimeIndex: buildSceneTimeIndex(
+      phases.map((p, index) => ({
+        id: p.anchorNodeId,
         projectId: PROJECT_ID,
         parentId: null,
         nodeType: "scene",
-        sortOrder: "a0",
+        sortOrder: `a${index}`,
         storyTimeOrder: null,
-      } as never,
-    ]),
+      })) as never,
+    ),
     resolutionMode: "reading",
   });
 }
@@ -3102,6 +3125,147 @@ describe(
       });
       afterEach(() => {
         h.Ribbon = null;
+      });
+
+      describe.each(phaseTable)("別の Phase の再予約：B の%s", (_, field) => {
+        const advance = (ms = 50) => act(() => vi.advanceTimersByTimeAsync(ms));
+        afterEach(() => {
+          vi.useRealTimers();
+        });
+
+        it.each([
+          ["別欄の予約拒否", "下書き"],
+          ["同欄の予約拒否", "下書き"],
+          ["同じ巡回", "下書き"],
+          ["同じ巡回・直接閉じる", "下書き"],
+          ["同じ巡回", "中央"],
+          ["同じ巡回", "詳細"],
+          ["同じ巡回・読取り失敗", "中央"],
+          ["同じ巡回・読取り失敗", "詳細"],
+          ["同じ巡回・一覧読取り失敗", "下書き"],
+          ["別欄の予約拒否・読取り失敗", "下書き"],
+        ])("%s → %sで A を再読み込み後に自動保存", async (path, source) => {
+          vi.useFakeTimers();
+          const { a } = seed();
+          seedPhase(a, true);
+          const keyA = phaseKey(a);
+          const keyB = { ...keyA, phaseId: "phase-2" };
+          const dirty = useEditorSessionStore.getState().isDocumentDirty;
+          const detail = reopen(a);
+          await advance();
+          const input = (f: Field, value: string) => {
+            act(() => {
+              if (f === "summary") {
+                fireEvent.change(summaryBox(detail), { target: { value } });
+              } else {
+                bodyEditor(detail).commands.setContent(
+                  JSON.parse(pmDoc(value)),
+                );
+              }
+            });
+            expect(shown(detail, f)).toBe(value);
+          };
+          const other = field === "summary" ? "content" : "summary";
+          const rejected = path.includes("予約拒否");
+          const failed = path.includes("読取り失敗");
+          const first = path.startsWith("別欄") ? other : field;
+          input(first, "捨てるA");
+          const outside = {
+            ...h.phase!,
+            [column(first)]: first === "summary" ? "外A" : pmDoc("外A"),
+            version: 1,
+          };
+          h.phase = outside;
+          if (rejected) await advance(3000);
+          expect(!!button(detail, "reload")).toBe(rejected);
+          act(() => useTreeStore.getState().setActiveScene("scene-2"));
+          await advance();
+          expect(shown(detail, field)).toBe("B0");
+          const lease = rejected
+            ? quiescence.acquireQuiescenceLease("window-close")
+            : null;
+          const admission = vi.spyOn(
+            quiescence,
+            "canScheduleQuiescenceMutation",
+          );
+          try {
+            input(field, "手元B");
+            expect(admission).toHaveReturnedWith(!rejected);
+          } finally {
+            admission.mockRestore();
+            lease?.release();
+          }
+          await advance(3000);
+          expect(conflictKeys()).toEqual([detailDraftKey(keyA)]);
+          expect(h.phaseWrites).toBe(0);
+          expect(dirty(keyB)).toBe(true);
+
+          // 詳細で両方を入力してから、中央を A に固定して共有の帯を出す。
+          let target = detail;
+          if (source !== "下書き") {
+            const center = render(
+              <EditorPane
+                nodeId={a}
+                contentType="codex"
+                groupIndex={0}
+                onFocus={() => {}}
+                phaseIdOverride="phase-1"
+              />,
+            );
+            await advance(200);
+            pushOther(a, "phase-1");
+            expect(button(center, "reload")).not.toBeNull();
+            if (source === "中央") target = center;
+          }
+          if (failed) {
+            const readId = path.includes("一覧") ? a : "phase-1";
+            h.phaseReadGate = (params) => {
+              if (!params?.includes(readId)) return;
+              h.phaseReadGate = null;
+              return Promise.reject(new Error("詳細の読取り失敗"));
+            };
+          }
+          await act(async () => fireEvent.click(button(target, "reload")!));
+          await advance();
+          expect(h.phaseReadGate).toBeNull();
+          if (failed && rejected) {
+            // 再選択待ちの A の空いていた欄を、B と一緒に送らない。
+            act(() => useTreeStore.getState().setActiveScene("scene-1"));
+            await advance();
+            expect(shown(detail, first)).toBe("捨てるA");
+            input(field, "Aの追記");
+          }
+          expect(h.phaseWrites).toBe(0);
+          await advance(3000);
+          expect(conflictKeys()).toEqual(failed ? [detailDraftKey(keyA)] : []);
+          expect(dirty(keyA)).toBe(failed);
+          expect(h.phaseB!.version).toBe(1);
+          expect(h.phaseB![column(field)]).toContain("手元B");
+          expect(h.phaseB![column(other)]).toBe(
+            other === "summary" ? "B0" : pmDoc("B0"),
+          );
+          expect(dirty(keyB)).toBe(false);
+          if (!path.includes("直接閉じる")) {
+            await act(async () => {
+              if (failed) await expect(flushAllAutoSaves()).rejects.toThrow();
+              else await flushAllAutoSaves();
+            });
+          }
+          if (failed) {
+            await act(async () => fireEvent.click(button(detail, "reload")!));
+            await advance();
+            act(() => useTreeStore.getState().setActiveScene("scene-2"));
+          }
+          detail.unmount();
+          await advance(3000);
+          const again = reopen(a);
+          await advance(3000);
+          expect(shown(again, field)).toBe("手元B");
+          await act(async () => flushAllAutoSaves());
+          expect(conflictKeys()).toEqual([]);
+          expect(h.phase).toEqual(outside);
+          expect(h.phaseWrites).toBe(1);
+        });
       });
 
       async function centerReloadsFirst(fromCenter = false, fail = false) {

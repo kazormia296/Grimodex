@@ -73,6 +73,10 @@ function phaseConflicts(conflicts: ExternalEditConflict[], entryId: string) {
   });
 }
 
+function hasSaveableDraft(drafts: Map<string, PhaseDraft>) {
+  return [...drafts.values()].some((draft) => !draft.needsChoice);
+}
+
 interface DetailsTabProps {
   entry: CodexEntry;
   summaryOwner: SynopsisContentOwner;
@@ -298,7 +302,15 @@ export function DetailsTab({
   const rootRef = useRef<HTMLDivElement>(null);
   const readComposition = useCompositionActivity(rootRef);
   useDropPhaseDraftConflicts(entry.id);
-  const hasEntryPhaseConflict = entryPhaseConflict !== undefined;
+  const needsPhaseChoice = (id: string) =>
+    pendingPhaseSummariesRef.current.get(id)?.needsChoice ||
+    pendingPhaseContentsRef.current.get(id)?.needsChoice;
+  // 読取り失敗後も選び直し待ちの Phase は巡回で飛ばせる。他の Phase まで止めない。
+  const pauseForConflict =
+    !!entryPhaseConflict &&
+    (found.some((c) => !needsPhaseChoice(c.documentKey.phaseId)) ||
+      (!hasSaveableDraft(pendingPhaseSummariesRef.current) &&
+        !hasSaveableDraft(pendingPhaseContentsRef.current)));
 
   const documentKeyForPhase = useCallback(
     (phaseId: string): DetailDraftSource => ({
@@ -607,7 +619,7 @@ export function DetailsTab({
   }, [flushPhaseContentSave, flushPhaseSummarySave, phaseBodyFlushes]);
 
   useEffect(() => {
-    if (hasEntryPhaseConflict || reloadPending) {
+    if (pauseForConflict || reloadPending) {
       pausePhaseSummarySave();
       pausePhaseContentSave();
     } else {
@@ -615,7 +627,7 @@ export function DetailsTab({
       resumePhaseContentSave();
     }
   }, [
-    hasEntryPhaseConflict,
+    pauseForConflict,
     reloadPending,
     pausePhaseContentSave,
     pausePhaseSummarySave,
@@ -734,13 +746,16 @@ export function DetailsTab({
           c.documentKey.phaseId === id &&
           (c === selected || isDraftConflict(c)),
       );
+      const summaries = pendingPhaseSummariesRef.current;
+      const contents = pendingPhaseContentsRef.current;
       if (explicit) {
         stopPhaseDrafts(id);
+        // 先頭の競合で消費した予約と、入力時に拒まれた予約を欄ごとに戻す。
+        if (hasSaveableDraft(summaries)) schedulePhaseSummarySave();
+        if (hasSaveableDraft(contents)) schedulePhaseContentSave();
         setReloadPending(true);
       }
       const generation = readComposition().generation;
-      const summaries = pendingPhaseSummariesRef.current;
-      const contents = pendingPhaseContentsRef.current;
       const hasDraft = () => summaries.has(id) || contents.has(id);
       const verify = hasDraft();
       void (async () => {
@@ -823,6 +838,8 @@ export function DetailsTab({
     entry.id,
     readComposition,
     refreshPhaseBinding,
+    schedulePhaseContentSave,
+    schedulePhaseSummarySave,
     stopPhaseDrafts,
     t,
   ]);
@@ -979,7 +996,12 @@ export function DetailsTab({
       draft = { value, base: phaseBasesRef.current[field] };
       drafts.set(phaseId, draft);
     }
-    if (reloadsRef.current.get(phaseId)?.explicit) draft.needsChoice = true;
+    if (
+      reloadsRef.current.get(phaseId)?.explicit ||
+      needsPhaseChoice(phaseId)
+    ) {
+      draft.needsChoice = true;
+    }
     draft.reservation = { scheduled: schedule() };
   };
 
