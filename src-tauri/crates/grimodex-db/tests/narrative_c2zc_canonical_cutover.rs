@@ -1782,6 +1782,7 @@ struct LegacySnapshotIdentity {
     codex_entry_project_by_id: BTreeMap<String, String>,
     codex_phase_project_by_id: BTreeMap<String, String>,
     plot_thread_project_by_id: BTreeMap<String, String>,
+    foreshadow_project_by_id: BTreeMap<String, String>,
     chat_session_project_by_id: BTreeMap<String, String>,
     scene_project_by_id: BTreeMap<String, String>,
     event_project_by_id: BTreeMap<String, String>,
@@ -1999,6 +2000,11 @@ fn load_legacy_snapshot_identity(
         "SELECT id, project_id FROM plot_threads",
         expected_project_ids,
     )?;
+    let foreshadow_project_by_id = read_identity_map(
+        conn,
+        "SELECT id, project_id FROM foreshadows",
+        expected_project_ids,
+    )?;
     let chat_session_project_by_id = read_identity_map(
         conn,
         "SELECT id, project_id FROM chat_sessions",
@@ -2026,6 +2032,7 @@ fn load_legacy_snapshot_identity(
         codex_entry_project_by_id,
         codex_phase_project_by_id,
         plot_thread_project_by_id,
+        foreshadow_project_by_id,
         chat_session_project_by_id,
         scene_project_by_id,
         event_project_by_id,
@@ -2061,6 +2068,20 @@ fn legacy_snapshot_row_is_in_scope(
             let scene_project = snapshot_row_text(row, columns, "node_id")
                 .and_then(|id| identity.scene_project_by_id.get(id));
             thread_project.is_some() && thread_project == scene_project
+        }
+        LegacySnapshotScopeKind::ForeshadowSceneIdentity => {
+            let root_project = snapshot_row_text(row, columns, "foreshadow_id")
+                .and_then(|id| identity.foreshadow_project_by_id.get(id));
+            let scene_project = snapshot_row_text(row, columns, "scene_id")
+                .and_then(|id| identity.scene_project_by_id.get(id));
+            root_project.is_some() && root_project == scene_project
+        }
+        LegacySnapshotScopeKind::ForeshadowCodexIdentity => {
+            let root_project = snapshot_row_text(row, columns, "foreshadow_id")
+                .and_then(|id| identity.foreshadow_project_by_id.get(id));
+            let entry_project = snapshot_row_text(row, columns, "codex_entry_id")
+                .and_then(|id| identity.codex_entry_project_by_id.get(id));
+            root_project.is_some() && root_project == entry_project
         }
         LegacySnapshotScopeKind::ChatSessionIdentity => {
             snapshot_row_text(row, columns, "session_id")
@@ -2680,6 +2701,27 @@ fn legacy_snapshot_rejects_each_seeded_second_project_content_or_identity_corrup
             "scene-events-identity",
             "UPDATE scene_events SET scene_id = 'gate-a2-scene'
               WHERE scene_id = 'default-project-scene' AND event_id = 'default-project-event'",
+        ),
+        (
+            "plot-threads-content",
+            "UPDATE plot_threads SET name = 'corrupted' WHERE id = 'plot-4'",
+        ),
+        (
+            "plot-thread-scene-links-content",
+            "UPDATE plot_thread_scene_links SET note = 'corrupted' WHERE id = 'link-d'",
+        ),
+        (
+            "foreshadows-content",
+            "UPDATE foreshadows SET title = 'corrupted' WHERE id = 'fs-4'",
+        ),
+        (
+            "foreshadow-setups-content",
+            "UPDATE foreshadow_setups SET strength = 'overt' WHERE id = 'setup-d'",
+        ),
+        (
+            "foreshadow-codex-links-identity",
+            "UPDATE foreshadow_codex_links SET codex_entry_id = 'gate-a2-codex'
+              WHERE foreshadow_id = 'fs-4' AND codex_entry_id = 'default-project-codex'",
         ),
         (
             "chat-sessions-content",
