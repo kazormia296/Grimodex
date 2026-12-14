@@ -6,6 +6,7 @@
  * registry / window-state store は windows.ts のモジュール状態のため、
  * このファイル内の it は上から順に 1 本のライフサイクルとして進む。
  */
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +18,7 @@ import { IPC } from "../shared/ipcContract.js";
 
 const userDataDir = mkdtempSync(path.join(os.tmpdir(), "grim-windows-panel-"));
 
+const ipcMain = new EventEmitter();
 let nextWebContentsId = 1;
 
 type Handler = (...args: unknown[]) => void;
@@ -43,11 +45,15 @@ class FakeBrowserWindow {
   });
   loadURL = vi.fn((url: string) => {
     this.loadedUrl = url;
+    for (const [event, handler] of this.webContents.on.mock.calls) {
+      if (event === "did-navigate") handler();
+    }
     return Promise.resolve();
   });
 
   webContents = {
     id: nextWebContentsId++,
+    mainFrame: { detached: false },
     send: vi.fn(),
     on: vi.fn(),
     getURL: () => this.loadedUrl ?? "",
@@ -133,7 +139,7 @@ vi.mock("electron", () => ({
     isPackaged: false,
   },
   BrowserWindow: FakeBrowserWindow,
-  ipcMain: { on: vi.fn() },
+  ipcMain,
   Menu: {
     setApplicationMenu: vi.fn(),
     buildFromTemplate: vi.fn(),
@@ -417,6 +423,32 @@ describe("openPanelWindow / focusPanelWindow（§6.5）", () => {
     // 既にある窓は触らない。
     panelWindowControl.reopen("panel-map");
     expect(reopened.focus).not.toHaveBeenCalled();
+  });
+
+  it("切替中は別窓の許可では閉じず、本人の veto 後の再要求と許可で閉じる", async () => {
+    const main = createMainWindow().webContents;
+    openPanelWindow("panel-notes", {});
+    const panel = FakeBrowserWindow.instances.at(-1)!;
+    const sender = panel.webContents;
+    const event = { sender, senderFrame: sender.mainFrame };
+    ipcMain.emit(IPC.closeHandlerChanged, event, 1);
+
+    const closed = panelWindowControl.close("panel-notes", 1000);
+    expect(sender.send).toHaveBeenCalledExactlyOnceWith(IPC.closeRequested);
+    ipcMain.emit(
+      IPC.closeReply,
+      { sender: main, senderFrame: main.mainFrame },
+      { veto: false },
+    );
+    expect(hasPanelWindow("panel-notes")).toBe(true);
+    ipcMain.emit(IPC.closeReply, event, { veto: true });
+    expect(hasPanelWindow("panel-notes")).toBe(true);
+
+    panel.close();
+    expect(sender.send).toHaveBeenNthCalledWith(2, IPC.closeRequested);
+    ipcMain.emit(IPC.closeReply, event, { veto: false });
+    await expect(closed).resolves.toBe(true);
+    expect(hasPanelWindow("panel-notes")).toBe(false);
   });
 
   it("主窓は別窓として扱わない（DR-JF-14）", () => {
