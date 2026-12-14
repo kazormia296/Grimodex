@@ -207,17 +207,25 @@ describe("runtime performance capability", () => {
 });
 
 describe("close veto プロトコル（§6.4 手順 2）", () => {
+  const request = { requestId: 42, phase: "request" };
+
   it("ハンドラ未登録でも close-requested には veto:false で即応答する", async () => {
     await loadPreload();
-    fire(IPC.closeRequested);
-    expect(mocks.send).toHaveBeenCalledWith(IPC.closeReply, { veto: false });
+    fire(IPC.closeRequested, request);
+    expect(mocks.send).toHaveBeenCalledWith(IPC.closeReply, {
+      ...request,
+      veto: false,
+    });
   });
 
   it("登録ハンドラが true を返したら veto:true を返す", async () => {
     const bridge = await loadPreload();
     bridge.windowControls.onCloseRequested(() => true);
-    fire(IPC.closeRequested);
-    expect(mocks.send).toHaveBeenCalledWith(IPC.closeReply, { veto: true });
+    fire(IPC.closeRequested, request);
+    expect(mocks.send).toHaveBeenCalledWith(IPC.closeReply, {
+      ...request,
+      veto: true,
+    });
   });
 
   it("複数ハンドラは OR 合成（1 つでも veto なら veto）", async () => {
@@ -225,8 +233,11 @@ describe("close veto プロトコル（§6.4 手順 2）", () => {
     bridge.windowControls.onCloseRequested(() => false);
     bridge.windowControls.onCloseRequested(() => true);
     bridge.windowControls.onCloseRequested(() => false);
-    fire(IPC.closeRequested);
-    expect(mocks.send).toHaveBeenCalledWith(IPC.closeReply, { veto: true });
+    fire(IPC.closeRequested, request);
+    expect(mocks.send).toHaveBeenCalledWith(IPC.closeReply, {
+      ...request,
+      veto: true,
+    });
   });
 
   it("ハンドラ例外は veto しない側に倒し、他のハンドラも実行される", async () => {
@@ -237,9 +248,12 @@ describe("close veto プロトコル（§6.4 手順 2）", () => {
     });
     bridge.windowControls.onCloseRequested(after);
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    fire(IPC.closeRequested);
+    fire(IPC.closeRequested, request);
     expect(after).toHaveBeenCalledTimes(1);
-    expect(mocks.send).toHaveBeenCalledWith(IPC.closeReply, { veto: false });
+    expect(mocks.send).toHaveBeenCalledWith(IPC.closeReply, {
+      ...request,
+      veto: false,
+    });
     expect(errorSpy).toHaveBeenCalledWith(
       "[grimodex] close-requested handler failed",
     );
