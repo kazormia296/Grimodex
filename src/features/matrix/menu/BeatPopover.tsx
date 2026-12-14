@@ -73,6 +73,7 @@ export function BeatPopover({
       if (e.target === input || composing.current || e.isComposing) return;
       if (e.key === "Escape") {
         e.preventDefault();
+        if (e.repeat) return;
         onClose();
       }
     }
@@ -118,12 +119,14 @@ export function BeatPopover({
     const draft = getBeatDraft(field);
     if (e.key === "Enter") {
       e.preventDefault();
+      if (e.repeat) return;
       if (e.currentTarget.value.trim())
         void finishBeatDraft(field, draft ?? mark(), onConfirm);
       else if (!draft) onClose();
     }
     if (e.key === "Escape") {
       e.preventDefault();
+      if (e.repeat) return;
       if (draft) void finishBeatDraft(field, draft);
       else onClose();
     }

@@ -156,6 +156,49 @@ it.each(["Enter", "Escape"])(
   },
 );
 
+it.each(["Escape", "Enter"])(
+  "終了失敗を閉じた %s の長押しでは稿を保ち、離して押し直した時だけ処理する",
+  async (key) => {
+    const { input, save } = await refuseClose();
+    if (key === "Enter") {
+      const cancel = screen.getByRole("button", { name: "キャンセル" });
+      cancel.focus();
+      expect(cancel).toHaveFocus();
+    }
+    try {
+      await getConfig().asyncWrapper(() => userEvent.keyboard(`{${key}>}`));
+      expect(isQuiescenceLeaseActive()).toBe(false);
+      expect(input).toHaveFocus();
+      // 実窓の自動リピートの代わりに、キーを離す前に復帰した欄へ送る。
+      fireEvent.keyDown(input, { key, repeat: true });
+      expect(save).not.toHaveBeenCalled();
+      expect(input).toHaveFocus();
+      expect(input).toHaveValue("abc");
+      expect(getBeatDraft("header")?.text).toBe("abc");
+      expect(shouldVetoBeforeUnload(true, null)).toBe(true);
+    } finally {
+      await getConfig().asyncWrapper(() => userEvent.keyboard(`{/${key}}`));
+    }
+    await type(`{${key}}`);
+    if (key === "Enter") expect(save).toHaveBeenCalledExactlyOnceWith("abc");
+    else expect(save).not.toHaveBeenCalled();
+    expect(input).not.toBeInTheDocument();
+    expect(getBeatDraft("header")).toBeUndefined();
+    expect(shouldVetoBeforeUnload(true, null)).toBe(false);
+  },
+);
+
+it("欄の外でも Escape の繰り返しでは閉じず、押し直すと閉じる", async () => {
+  const { input, request } = setup();
+  request.focus();
+  expect(request).toHaveFocus();
+  fireEvent.keyDown(request, { key: "Escape", repeat: true });
+  expect(input).toBeInTheDocument();
+  fireEvent.keyUp(request, { key: "Escape" });
+  await type("{Escape}");
+  expect(input).not.toBeInTheDocument();
+});
+
 it.each(["Enter", "Space"])(
   "Tab で選んだキャンセルを %s で押しても欄を確定・取消しない",
   async (key) => {
