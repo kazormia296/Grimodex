@@ -252,6 +252,11 @@ export function unregisterDiscardHandler(
   if (bucket.handlers.size === 0) discardHandlers.delete(encoded);
 }
 
+let recoveryProviderRevision = 0;
+export function getRecoveryProviderRevision(): number {
+  return recoveryProviderRevision;
+}
+
 export function registerRecoveryDraftProvider(
   reference: DocumentReference,
   instanceId: EditorInstanceId,
@@ -262,6 +267,7 @@ export function registerRecoveryDraftProvider(
     documentId,
     providers: new Map<string, RecoveryDraftProvider>(),
   };
+  recoveryProviderRevision++;
   bucket.providers.set(instanceId, provider);
   recoveryDraftProviders.set(encoded, bucket);
 }
@@ -277,7 +283,7 @@ export function unregisterRecoveryDraftProvider(
   if (provider !== undefined && bucket.providers.get(instanceId) !== provider) {
     return;
   }
-  bucket.providers.delete(instanceId);
+  if (bucket.providers.delete(instanceId)) recoveryProviderRevision++;
   if (bucket.providers.size === 0) recoveryDraftProviders.delete(encoded);
 }
 
@@ -341,7 +347,9 @@ export function clearRetainedEditorRecoveryDraftsForScopeChange(): void {
   retainedRecoveryDrafts.clear();
 }
 
-export function collectEditorRecoveryDrafts(): EditorRecoveryDraft[] {
+export function collectEditorRecoveryDrafts(
+  strict = false,
+): EditorRecoveryDraft[] {
   const drafts: EditorRecoveryDraft[] = [];
   const liveDraftKeys = new Set<string>();
   for (const [documentKey, bucket] of recoveryDraftProviders) {
@@ -356,7 +364,8 @@ export function collectEditorRecoveryDrafts(): EditorRecoveryDraft[] {
           instanceId,
           ...draft,
         });
-      } catch {
+      } catch (error) {
+        if (strict) throw error;
         // One destroyed editor must not prevent recovery of the other drafts.
       }
     }

@@ -9,6 +9,7 @@ import type { MutableRefObject } from "react";
 import type { Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
+import { registerDiscardPreparation } from "@/lib/closePreparation";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import {
@@ -314,7 +315,17 @@ export function useChatInputDraftPersistence(
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", flush);
     window.addEventListener("beforeunload", flush);
+    const unregister = registerDiscardPreparation(() => () => {
+      flush();
+      const binding = bindingRef.current;
+      return (
+        !binding?.pending &&
+        binding?.lastResult !== "unavailable" &&
+        binding?.lastResult !== "too-large"
+      );
+    });
     return () => {
+      unregister();
       flush();
       clearTimer();
       editor.off("update", onUpdate);

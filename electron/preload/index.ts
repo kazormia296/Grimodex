@@ -12,7 +12,7 @@
  * - close veto（§6.4 手順 2）: `grim:close-requested` を受けたら登録済み
  *   ハンドラ（同期）を実行し、同じ番号・段階で `grim:close-reply` を返す。
  *   ハンドラ登録数は `grim:close-handler-changed` で main へ通知し、
- *   未登録の窓は問い合わせなしで即 close される（手順 4。main 側は windows.ts）。
+ *   登録者の交替や例外では終了を拒否する。
  */
 import { contextBridge, ipcRenderer } from "electron";
 
@@ -22,6 +22,7 @@ import {
   isAllowedRendererEventChannel,
 } from "../shared/ipcContract.js";
 import type {
+  CloseControl,
   CloseReply,
   CloseRequest,
   Envelope,
@@ -81,29 +82,91 @@ ipcRenderer.on(IPC.event, (_event, channel: unknown, payload: unknown) => {
 
 // ── close veto プロトコル（§6.4 手順 2） ─────────────────────────────────────
 
-type CloseRequestedHandler = () => boolean;
+type CloseRequestedHandler = (request: CloseRequest) => boolean;
 const closeHandlers = new Set<CloseRequestedHandler>();
+let registration = 0;
+let lastRequest = 0;
+let expected: CloseRequest["phase"] | undefined;
+let owner = -1;
+let discardPending = false;
 
-/**
- * §6.4 手順 4 のための登録数通知。main はハンドラ未登録の窓
- * （起動直後など）を問い合わせなしで即 close する。
- */
+declare const window: {
+  addEventListener(
+    type: "beforeunload",
+    listener: (event: { isTrusted: boolean }) => void,
+    capture: true,
+  ): void;
+};
+
+// renderer 起点の reload は main に遷移開始が来ないまま beforeunload に入れる。
+// 最終返答が配送中でも、離脱の入口で同じ番号の取消を先に通知する。
+if (typeof window !== "undefined")
+  window.addEventListener(
+    "beforeunload",
+    (event) => {
+      if (event.isTrusted && discardPending) {
+        void call(IPC.windowControl, "close", {
+          requestId: lastRequest,
+          phase: "cancel",
+        } satisfies CloseControl).catch(() => {});
+      }
+    },
+    true,
+  );
+
 function notifyCloseHandlerCount(): void {
+  registration++;
   ipcRenderer.send(IPC.closeHandlerChanged, closeHandlers.size);
 }
 
 ipcRenderer.on(IPC.closeRequested, (_event, request: CloseRequest) => {
-  let veto = false;
-  for (const cb of [...closeHandlers]) {
+  const { requestId, phase } = request;
+  if (phase === "request" && requestId > lastRequest) {
+    lastRequest = requestId;
+    owner = registration;
+    discardPending = false;
+    expected = phase;
+  }
+  if (phase === "cancel" && requestId >= lastRequest) {
+    lastRequest = requestId;
+    discardPending = false;
+    expected = undefined;
+  }
+  // 保存中の再照会。最初の続行と同じ登録なら、静止を二重に開始せず応答する。
+  if (
+    phase === "continue" &&
+    lastRequest === requestId &&
+    expected === "final"
+  ) {
+    ipcRenderer.send(IPC.closeReply, {
+      ...request,
+      veto: owner !== registration || !closeHandlers.size,
+    } satisfies CloseReply);
+    return;
+  }
+  const valid =
+    phase === "cancel" ||
+    (lastRequest === requestId && expected === phase && owner === registration);
+  if (valid && request.phase === "final") discardPending = request.discard;
+  let veto = !valid || !closeHandlers.size;
+  if (valid && phase !== "cancel")
+    expected =
+      phase === "request"
+        ? "continue"
+        : phase === "continue"
+          ? "final"
+          : undefined;
+  for (const cb of valid ? [...closeHandlers] : []) {
     try {
-      veto = cb() || veto;
+      if (cb(request) !== false) veto = true;
     } catch {
-      // ハンドラ例外で窓が閉じられなくなる事故を避ける（veto しない側に倒す）
+      veto = true;
       // Error.message / cause can contain document text or local paths. The
       // preload boundary reports only a fixed operation/outcome label.
       console.error("[grimodex] close-requested handler failed");
     }
   }
+  if (owner !== registration) veto = true;
   ipcRenderer.send(IPC.closeReply, { ...request, veto } satisfies CloseReply);
 });
 
@@ -184,7 +247,10 @@ const bridge = {
     minimize: (): Promise<void> => call(IPC.windowControl, "minimize"),
     toggleMaximize: (): Promise<void> =>
       call(IPC.windowControl, "toggleMaximize"),
-    close: (): Promise<void> => call(IPC.windowControl, "close"),
+    close: (control?: CloseControl): Promise<void> =>
+      control === undefined
+        ? call(IPC.windowControl, "close")
+        : call(IPC.windowControl, "close", control),
     isMaximized: (): Promise<boolean> => call(IPC.windowControl, "isMaximized"),
     toggleFullscreen: (): Promise<boolean> =>
       call(IPC.windowControl, "toggleFullscreen"),
@@ -197,7 +263,7 @@ const bridge = {
       };
     },
     /** cb が true を返したら veto（閉じない）。 */
-    onCloseRequested(cb: () => boolean): () => void {
+    onCloseRequested(cb: CloseRequestedHandler): () => void {
       closeHandlers.add(cb);
       notifyCloseHandlerCount();
       return () => {

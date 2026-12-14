@@ -13,6 +13,11 @@
  */
 import type { BrowserWindowConstructorOptions } from "electron";
 
+import type {
+  CloseControl,
+  CloseReply,
+  CloseRequest,
+} from "../shared/ipcContract.js";
 import { clampBoundsToDisplays } from "./windowState.js";
 import type { WindowBounds, WindowStateEntry } from "./windowState.js";
 
@@ -186,7 +191,10 @@ export function buildPanelWindowOptions(input: {
 
 export type ApplicationMenuPolicy =
   | { kind: "null" } // win/linux: Menu.setApplicationMenu(null)
-  | { kind: "roles"; roles: readonly ("appMenu" | "editMenu" | "windowMenu")[] };
+  | {
+      kind: "roles";
+      roles: readonly ("appMenu" | "editMenu" | "windowMenu")[];
+    };
 
 /**
  * zoomHotkeysEnabled:false のパリティ: どの分岐でも zoom ロール
@@ -208,78 +216,194 @@ export function applicationMenuPolicy(
 // §6.4 close veto（onCloseRequested 契約の非同期問い合わせプロトコル）
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** renderer ハング時の閉じ損ね防止タイマ（§6.4 手順 1/3）。 */
+/** 返事を待つ期限。保存の期限でも終了許可でもない。 */
 export const CLOSE_VETO_TIMEOUT_MS = 1500;
+let nextCloseRequestId = 1;
 
 export interface CloseVetoHooks {
-  /** §6.4 手順 1: `grim:close-requested` を renderer へ送る。 */
-  requestClose(): void;
-  /** §6.4 手順 3: veto=false またはタイマ満了で `win.close()` を再発行する。 */
-  forceClose(): void;
-  /** テスト用の上書き（既定 CLOSE_VETO_TIMEOUT_MS）。 */
-  timeoutMs?: number;
+  requestClose(request: CloseRequest): void;
+  issue(action: "close" | "discard" | "force"): void;
+  canIssue(): boolean;
+  confirm(signal: AbortSignal): Promise<boolean>;
 }
 
-export interface CloseVetoController {
-  /**
-   * `win.on("close")` から呼ぶ。false を返したら `e.preventDefault()` する。
-   * - forceClose 済み → true（手順 3 の再発行を素通し）
-   * - renderer 側ハンドラ未登録 → true（手順 4: 起動直後などは即 close）
-   * - 問い合わせ中の二重 close 要求 → false（再発行しない）
-   */
-  onCloseEvent(): boolean;
-  /** `grim:close-reply`（手順 2 の応答）。タイマ満了後の遅延 reply は無視。 */
-  onReply(veto: boolean): void;
-  /** preload からのハンドラ登録数通知（`grim:close-handler-changed`）。 */
-  setHandlerRegistered(registered: boolean): void;
-  /** `closed` 後に呼ぶ（進行中タイマの破棄）。 */
-  dispose(): void;
+interface Attempt {
+  requestId: number;
+  phase: "request" | "continue" | "saving" | "final" | "asking" | "issued";
+  discard?: boolean;
+  probing?: boolean;
+  overdue?: boolean;
+  question?: AbortController;
 }
 
-export function createCloseVetoController(
-  hooks: CloseVetoHooks,
-): CloseVetoController {
-  const timeoutMs = hooks.timeoutMs ?? CLOSE_VETO_TIMEOUT_MS;
-  let forceClose = false;
-  let handlerRegistered = false;
-  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+export type CloseVetoController = ReturnType<typeof createCloseVetoController>;
 
-  const clearPending = (): void => {
-    if (pendingTimer) {
-      clearTimeout(pendingTimer);
-      pendingTimer = null;
+export function createCloseVetoController(hooks: CloseVetoHooks) {
+  let current: Attempt | undefined;
+  let registered = false;
+  let pass = false;
+  let hung = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancelled: number | undefined;
+
+  function notifyCancelled() {
+    if (cancelled === undefined || !hooks.canIssue()) return;
+    try {
+      hooks.requestClose({ requestId: cancelled, phase: "cancel" });
+    } catch {
+      // 同じ文書が復帰したときに再送する。
     }
-  };
+  }
 
-  const settleAndClose = (): void => {
-    clearPending();
-    forceClose = true;
-    hooks.forceClose();
-  };
+  function reset() {
+    const previous = current;
+    current = undefined;
+    pass = false;
+    clearTimeout(timer);
+    previous?.question?.abort();
+    return previous;
+  }
+
+  function cancel() {
+    const previous = reset();
+    if (previous) {
+      cancelled = previous.requestId;
+      notifyCancelled();
+    }
+  }
+
+  function issue(attempt: Attempt, discard: boolean) {
+    if (attempt !== current) return;
+    if (!hooks.canIssue()) return cancel();
+    clearTimeout(timer);
+    const forced = attempt.phase === "asking";
+    attempt.phase = "issued";
+    pass = !discard;
+    try {
+      hooks.issue(forced ? "force" : discard ? "discard" : "close");
+      // 本人の同期 close が来なかった。次の操作には通過印を貸さない。
+      if (pass) cancel();
+    } catch {
+      cancel();
+    } finally {
+      pass = false;
+    }
+    if (current === attempt) {
+      timer = setTimeout(() => {
+        if (current !== attempt) return;
+        attempt.overdue = true;
+        if (!hung && hooks.canIssue()) cancel();
+      }, 2000);
+    }
+  }
+
+  async function ask() {
+    const attempt = current;
+    if (!attempt || attempt.phase === "asking" || attempt.phase === "issued")
+      return;
+    clearTimeout(timer);
+    attempt.phase = "asking";
+    attempt.question = new AbortController();
+    try {
+      if (await hooks.confirm(attempt.question.signal))
+        return issue(attempt, true);
+    } catch {
+      // 確認できなければ「待つ」。
+    }
+    if (current === attempt) cancel();
+  }
+
+  function send(request: CloseRequest) {
+    timer = setTimeout(ask, CLOSE_VETO_TIMEOUT_MS);
+    if (!registered) return;
+    try {
+      hooks.requestClose(request);
+    } catch {
+      cancel();
+    }
+  }
 
   return {
     onCloseEvent() {
-      if (forceClose) return true;
-      if (!handlerRegistered) return true;
-      if (pendingTimer) return false;
-      pendingTimer = setTimeout(() => {
-        pendingTimer = null;
-        settleAndClose();
-      }, timeoutMs);
-      hooks.requestClose();
+      if (pass) {
+        pass = false;
+        return true;
+      }
+      if (!current && hooks.canIssue()) {
+        current = { requestId: nextCloseRequestId++, phase: "request" };
+        if (hung) void ask();
+        else send({ requestId: current.requestId, phase: "request" });
+      }
       return false;
     },
-    onReply(veto) {
-      if (!pendingTimer) return;
-      if (veto) {
-        clearPending(); // 閉じない。次の close 要求で改めて問い合わせる
+    onReply(reply: CloseReply) {
+      const { requestId, phase, veto } = reply;
+      if (phase === "cancel" && cancelled === requestId) cancelled = undefined;
+      if (
+        !current ||
+        !registered ||
+        current.requestId !== requestId ||
+        (current.phase !== phase &&
+          !(
+            current.phase === "saving" &&
+            current.probing &&
+            phase === "continue"
+          ))
+      )
         return;
+      if (reply.phase === "final" && current.discard !== reply.discard) return;
+      if (veto || !hooks.canIssue()) return cancel();
+      clearTimeout(timer);
+      if (phase === "request") {
+        current.phase = "continue";
+        send({ requestId, phase: "continue" });
+      } else if (phase === "continue") {
+        current.phase = "saving";
+        current.probing = false;
+        // unresponsive が届かない環境でも、遅い保存とは区別する。
+        timer = setTimeout(() => {
+          if (current?.requestId !== requestId || current.phase !== "saving")
+            return;
+          current.probing = true;
+          send({ requestId, phase: "continue" });
+        }, CLOSE_VETO_TIMEOUT_MS);
+      } else if (reply.phase === "final") issue(current, reply.discard);
+    },
+    control(control: CloseControl) {
+      if (
+        !current ||
+        current.requestId !== control.requestId ||
+        current.phase === "issued"
+      )
+        return false;
+      if (control.phase === "cancel") cancel();
+      else {
+        if (current.phase !== "saving" || !registered || !hooks.canIssue())
+          return false;
+        clearTimeout(timer);
+        current.discard = control.discard;
+        current.phase = "final";
+        send({ ...control, phase: "final" });
       }
-      settleAndClose();
+      return true;
     },
-    setHandlerRegistered(registered) {
-      handlerRegistered = registered;
+    setHandlerRegistered(value: boolean) {
+      registered = value;
+      cancel();
     },
-    dispose: clearPending,
+    setUnresponsive(value: boolean) {
+      hung = value;
+      if (value) void ask();
+      else if (current?.overdue && hooks.canIssue()) cancel();
+      else notifyCancelled();
+    },
+    pending: () => !!current,
+    cancel,
+    notifyCancelled,
+    dispose() {
+      registered = hung = false;
+      cancelled = undefined;
+      reset();
+    },
   };
 }

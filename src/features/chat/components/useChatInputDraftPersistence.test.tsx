@@ -8,6 +8,7 @@ import type { Editor, JSONContent } from "@tiptap/core";
 import { getChatInputExtensions } from "../extensions/chatInputExtensions";
 import { useEditorViewReady } from "@/features/editor/useEditorViewReady";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
+import { prepareDiscard } from "@/lib/closePreparation";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useChatStore } from "../chatStore";
 import {
@@ -372,6 +373,16 @@ describe("チャット入力の書きかけの保存と復元", () => {
     setChat({ sessionId: "s1" });
     expect(input.editor().getText()).toBe("s1 の下書き");
     expect(storedText(null)).toBe("新しいチャットの文");
+  });
+
+  it("破棄終了の最終確認では離脱イベントなしでも最新のチャットを保存する", async () => {
+    const input = mountInput();
+    typeText(input.editor(), "閉じる直前");
+    const abort = new AbortController();
+    const check = await prepareDiscard(abort.signal);
+    expect(check()).toBe(true);
+    expect(storedText("s1")).toBe("閉じる直前");
+    abort.abort();
   });
 
   it("blur と visibilitychange（hidden）で debounce を待たずに保存する", () => {
@@ -785,6 +796,21 @@ describe("storage の失敗と保存値の検査", () => {
     typeText(input.editor(), "失敗しても打てる");
     settleDebounce();
     expect(input.editor().getText()).toBe("失敗しても打てる");
+  });
+
+  it("チャットの保存失敗なら破棄を拒否し、同じ入力欄の文を残す", async () => {
+    stubStorage({
+      setItem() {
+        throw new DOMException("quota", "QuotaExceededError");
+      },
+    });
+    const input = mountInput();
+    typeText(input.editor(), "保存できない文");
+    const abort = new AbortController();
+    const check = await prepareDiscard(abort.signal);
+    expect(check()).toBe(false);
+    abort.abort();
+    expect(input.editor().getText()).toBe("保存できない文");
   });
 
   it("quota 超過の setItem は unavailable になり、入力欄の内容は持ち越す", () => {

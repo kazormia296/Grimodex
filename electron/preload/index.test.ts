@@ -209,12 +209,12 @@ describe("runtime performance capability", () => {
 describe("close veto プロトコル（§6.4 手順 2）", () => {
   const request = { requestId: 42, phase: "request" };
 
-  it("ハンドラ未登録でも close-requested には veto:false で即応答する", async () => {
+  it("ハンドラ未登録なら拒否する", async () => {
     await loadPreload();
     fire(IPC.closeRequested, request);
     expect(mocks.send).toHaveBeenCalledWith(IPC.closeReply, {
       ...request,
-      veto: false,
+      veto: true,
     });
   });
 
@@ -240,7 +240,66 @@ describe("close veto プロトコル（§6.4 手順 2）", () => {
     });
   });
 
-  it("ハンドラ例外は veto しない側に倒し、他のハンドラも実行される", async () => {
+  it("明示破棄の最終返答の後も実 beforeunload で同じ番号を取り消す", async () => {
+    const addEventListener = vi.fn();
+    vi.stubGlobal("window", { addEventListener });
+    try {
+      const bridge = await loadPreload();
+      bridge.windowControls.onCloseRequested(() => false);
+      for (const phase of ["request", "continue"])
+        fire(IPC.closeRequested, { ...request, phase });
+      fire(IPC.closeRequested, { ...request, phase: "final", discard: true });
+      const [, before, capture] = addEventListener.mock.calls.find(
+        ([name]) => name === "beforeunload",
+      )!;
+      expect(capture).toBe(true);
+      before({ isTrusted: false });
+      expect(mocks.invoke).not.toHaveBeenCalled();
+      before({ isTrusted: true });
+      expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith(
+        IPC.windowControl,
+        "close",
+        { phase: "cancel", requestId: 42 },
+      );
+      fire(IPC.closeRequested, { ...request, phase: "cancel" });
+      before({ isTrusted: true });
+      expect(mocks.invoke).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("保存待ちの同じ続行には再び静止を始めずに応じる", async () => {
+    const bridge = await loadPreload();
+    const handler = vi.fn(() => false);
+    bridge.windowControls.onCloseRequested(handler);
+    fire(IPC.closeRequested, request);
+    const next = { ...request, phase: "continue" };
+    fire(IPC.closeRequested, next);
+    fire(IPC.closeRequested, next);
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(mocks.send).toHaveBeenLastCalledWith(IPC.closeReply, {
+      ...next,
+      veto: false,
+    });
+  });
+
+  it("同数でも担当が入れ替われば最終確認は通らない", async () => {
+    const bridge = await loadPreload();
+    const off = bridge.windowControls.onCloseRequested(() => false);
+    fire(IPC.closeRequested, request);
+    fire(IPC.closeRequested, { ...request, phase: "continue" });
+    off();
+    bridge.windowControls.onCloseRequested(() => false);
+    const final = { ...request, phase: "final", discard: true };
+    fire(IPC.closeRequested, final);
+    expect(mocks.send).toHaveBeenLastCalledWith(IPC.closeReply, {
+      ...final,
+      veto: true,
+    });
+  });
+
+  it("ハンドラ例外なら拒否し、他のハンドラも実行される", async () => {
     const bridge = await loadPreload();
     const after = vi.fn(() => false);
     bridge.windowControls.onCloseRequested(() => {
@@ -252,7 +311,7 @@ describe("close veto プロトコル（§6.4 手順 2）", () => {
     expect(after).toHaveBeenCalledTimes(1);
     expect(mocks.send).toHaveBeenCalledWith(IPC.closeReply, {
       ...request,
-      veto: false,
+      veto: true,
     });
     expect(errorSpy).toHaveBeenCalledWith(
       "[grimodex] close-requested handler failed",

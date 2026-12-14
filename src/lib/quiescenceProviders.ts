@@ -88,6 +88,10 @@ export class QuiescenceProviderStageError extends AggregateError {
 }
 
 const providers = new Map<string, QuiescenceProvider>();
+let revision = 0;
+export function getQuiescenceProviderRevision(): number {
+  return revision;
+}
 
 /**
  * Feature-owned persistence surfaces register themselves with the
@@ -108,8 +112,12 @@ export function registerQuiescenceProvider(
     throw new Error(`Duplicate quiescence provider registration: ${key}`);
   }
   providers.set(key, provider);
+  revision++;
   return () => {
-    if (providers.get(key) === provider) providers.delete(key);
+    if (providers.get(key) === provider) {
+      providers.delete(key);
+      revision++;
+    }
   };
 }
 
@@ -145,7 +153,7 @@ export function discardQuiescenceProviders(): void {
   for (const provider of providers.values()) provider.discard?.();
 }
 
-export function collectQuiescenceProviderRecovery(): unknown[] {
+export function collectQuiescenceProviderRecovery(strict = false): unknown[] {
   const recovery: unknown[] = [];
   for (const provider of providers.values()) {
     try {
@@ -153,7 +161,8 @@ export function collectQuiescenceProviderRecovery(): unknown[] {
       if (item === undefined || item === null) continue;
       if (Array.isArray(item)) recovery.push(...item);
       else recovery.push(item);
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       // Recovery is best-effort per provider; other drafts remain exportable.
     }
   }
