@@ -17,6 +17,7 @@ import { DURATIONS, EASINGS, useReducedMotion } from "@/lib/animation";
 import { markStart, markEnd, recordMark } from "@/lib/perfLog";
 import { GridCardHeader } from "./GridCardHeader";
 import { GridCardBody, useGridBeatRead } from "./GridCardBody";
+import { useGridBeatPreviewIds } from "@/features/editor/beat/useGridBeatPreviewIds";
 import { blockGridBeatEditing } from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import { GridCardChips } from "./GridCardChips";
 import { GridCardLabelBar } from "./GridCardLabelBar";
@@ -102,6 +103,11 @@ function GridSceneCardImpl({
   );
   const deleteNode = useTreeStore((s) => s.deleteNode);
   const preview = useNodeBeatPreview(scene.id);
+  useGridBeatPreviewIds(
+    scene.id,
+    scene.projectId,
+    display.showBeats ? preview : null,
+  );
 
   const isSelected = useGridStore((s) => s.selectedSceneIds.has(scene.id));
   const isRevealed = useGridStore((s) => s.revealedSceneId === scene.id);
@@ -418,6 +424,7 @@ function GridSceneCardImpl({
             nodeId={scene.id}
             synopsis={scene.synopsis}
             unplacedBeatPreview={preview.unplaced}
+            unplacedBeatIds={preview.unplacedBeatIds}
             placedBeatPreview={preview.placed}
             showSynopsis={display.showSynopsis}
             showBeats={display.showBeats}

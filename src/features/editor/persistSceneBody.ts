@@ -6,7 +6,7 @@ import {
   recordSerializedByteCounter,
 } from "@/lib/perfLog";
 import { countSceneBodyChars } from "@/features/editor/charCountForBody";
-import { extractUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
+import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import {
   saveSceneContentInner,
   type DerivedPreviews,
@@ -169,12 +169,11 @@ async function revertSceneBody(
 }
 
 /** 渡された列の値の preview。読めない形は null（列の値はそのまま書き戻す）。 */
-function previewOfUnplacedBeatsDoc(unplacedBeatsDoc: string): string | null {
+function previewOfUnplacedBeatsDoc(unplacedBeatsDoc: string) {
   try {
-    const preview = extractUnplacedBeatPreview(JSON.parse(unplacedBeatsDoc));
-    return preview === "[]" ? null : preview;
+    return buildUnplacedBeatPreview(JSON.parse(unplacedBeatsDoc));
   } catch {
-    return null;
+    return buildUnplacedBeatPreview([]);
   }
 }
 
@@ -456,7 +455,7 @@ export async function persistSceneBody(
     nativeSnapshot = {
       ...deriveSceneBodySnapshot(doc, [], !isFileBacked),
       unplacedBeatsDoc: options.unplacedBeatsDoc,
-      unplacedBeatPreview: previewOfUnplacedBeatsDoc(options.unplacedBeatsDoc),
+      ...previewOfUnplacedBeatsDoc(options.unplacedBeatsDoc),
     };
     markEnd("editor.coreSave.deriveSnapshot");
     charCount = nativeSnapshot.charCount;
@@ -504,8 +503,10 @@ export async function persistSceneBody(
       if (nativeSnapshot) {
         recordCounter("editor.coreSave.domainIpc");
         const requestId = crypto.randomUUID();
+        // 番号は renderer の一覧専用。保存用の payload には含めない。
+        const { unplacedBeatIds, ...snapshot } = nativeSnapshot;
         const payload: SaveSceneBodyBundlePayload = {
-          ...nativeSnapshot,
+          ...snapshot,
           foreshadowBaseVersions: {
             ...getSceneForeshadowBaseVersions(id, doc),
             ...nativeSnapshot.foreshadowBaseVersions,
@@ -550,7 +551,7 @@ export async function persistSceneBody(
           "editor.coreSave.dbTransaction",
           bundledPreviews.dbTransactionCount,
         );
-        previews = bundledPreviews;
+        previews = { ...bundledPreviews, unplacedBeatIds };
         foreshadowRows = bundledPreviews.foreshadowRows;
       } else {
         previews = await saveSceneContentInner(id, {
@@ -730,6 +731,7 @@ export async function persistSceneBody(
   const {
     placedBeatPreview,
     unplacedBeatPreview,
+    unplacedBeatIds,
     contentVersion,
     contentUpdatedAt,
     rebasedBaseVersion,
@@ -780,6 +782,7 @@ export async function persistSceneBody(
     useTreeStore.getState().setNodePreview(id, {
       placed: placedBeatPreview ?? null,
       unplaced: unplacedBeatPreview ?? null,
+      unplacedBeatIds,
     });
     markEnd("editor.coreSave.treeMirror");
     // Deferred body-mention scan — does not block the save response

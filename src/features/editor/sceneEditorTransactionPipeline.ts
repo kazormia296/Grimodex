@@ -3,7 +3,7 @@ import {
   TIMELAPSE_STEPS,
 } from "./inlineAi/stagedProsePreview";
 import type { Transaction } from "@tiptap/pm/state";
-import { extractUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
+import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { transactionTouchesSceneBeat } from "@/features/editor/beat/transactionTouchesSceneBeat";
 import {
   buildSceneBeatIndex,
@@ -20,7 +20,7 @@ import {
   useUnplacedBeatsStore,
   type UnplacedBeat,
 } from "@/features/editor/beat/unplacedBeatsStore";
-import { useTreeStore } from "@/features/tree/treeStore";
+import { useTreeStore, type NodeBeatPreview } from "@/features/tree/treeStore";
 import {
   recordChangeEvent,
   type TimelapseAcceptedEnqueueReceipt,
@@ -134,10 +134,7 @@ export interface SceneEditorTransactionPorts {
   ) => TimelapseAcceptedEnqueueReceipt | null | void;
   reportTimelapseFailure: (error: unknown) => void;
   getUnplacedBeatStore: () => UnplacedBeatStorePort;
-  setNodePreview: (
-    sceneId: string,
-    preview: { placed: string | null; unplaced: string | null },
-  ) => void;
+  setNodePreview: (sceneId: string, preview: NodeBeatPreview) => void;
   markStart: (name: string) => void;
   markEnd: (name: string) => void;
 }
@@ -333,10 +330,12 @@ export function handleSceneEditorTransaction(
 
   ports.markStart("editor.onTransaction.treeMirror");
   const placed = placedBeatPreviewFromIndex(beatUpdate.index);
-  const unplaced = extractUnplacedBeatPreview(store.getBeats(id));
+  const { unplacedBeatPreview: unplaced, unplacedBeatIds } =
+    buildUnplacedBeatPreview(store.getBeats(id));
   ports.setNodePreview(id, {
     placed: placed === "[]" ? null : placed,
-    unplaced: unplaced === "[]" ? null : unplaced,
+    unplaced,
+    unplacedBeatIds,
   });
   ports.markEnd("editor.onTransaction.treeMirror");
   ports.markEnd("editor.onTransaction");
