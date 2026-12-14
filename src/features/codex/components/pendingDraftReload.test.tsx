@@ -2105,6 +2105,59 @@ describe("段階の詳細欄の読み直し", () => {
       }
     });
 
+    describe.each(["概要", "本文"])("%sの保存応答待ち", (field) => {
+      it.each(["追記の直後", "再読み込みを押した直後"])(
+        "%sに送った文に打ち直したら、開き直しても入力と帯を残す",
+        async (when) => {
+          const reply = gate();
+          const write = vi.mocked(updatePhase).getMockImplementation()!;
+          vi.mocked(updatePhase).mockImplementationOnce(async (...args) => {
+            const saved = await write(...args);
+            await reply.wait;
+            return attachWrittenVersion({ ...persistedPhase }, saved!.version);
+          });
+          const view = render(detail());
+          const edit = (value: string) =>
+            field === "概要"
+              ? change(phaseSummary(), value)
+              : replaceRichText(value);
+          edit("X");
+          await advance(2000);
+          expect(persistedPhase.version).toBe(2);
+          const outside = {
+            ...persistedPhase,
+            ...(field === "概要"
+              ? { summaryOverride: "外の文" }
+              : { contentOverride: doc("外の文") }),
+            version: 3,
+          };
+          persistedPhase = outside;
+          edit("XY");
+          if (when === "再読み込みを押した直後") {
+            sharedConflict();
+            await clickReload();
+          }
+          edit("X");
+          await reply.open();
+          await advance(3000);
+
+          const expectDraft = () => {
+            if (field === "概要") expect(phaseSummary()).toHaveValue("X");
+            else expect(richText().getText()).toBe("X");
+            expect(screen.getByTestId(conflictTestId)).toBeVisible();
+            expect(isDirty(phaseKey)).toBe(true);
+            expect(updatePhase).toHaveBeenCalledOnce();
+            expect(persistedPhase).toEqual(outside);
+          };
+          expectDraft();
+          await act(async () => view.unmount());
+          render(detail());
+          await advance(3000);
+          expectDraft();
+        },
+      );
+    });
+
     it("古い保存の完了が、切替後に打ち足した下書きの照合を外さない", async () => {
       const reply = gate();
       const write = vi.mocked(updatePhase).getMockImplementation()!;

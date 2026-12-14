@@ -437,7 +437,7 @@ export function DetailsTab({
           ) {
             phaseBasesRef.current[field] = snapshot.value;
           }
-          settlePhaseDraft(drafts, phaseId, draft, snapshot.value);
+          settlePhaseDraft(drafts, phaseId, draft, snapshot);
           const documentKey: DocumentKey = {
             kind: "codex",
             id: updated.entryId,
@@ -989,6 +989,7 @@ export function DetailsTab({
       drafts.set(phaseId, draft);
     }
     if (reloadsRef.current.get(phaseId)?.explicit) draft.needsChoice = true;
+    draft.edits = (draft.edits ?? 0) + 1;
     draft.reservation = { scheduled: schedule() };
   };
 

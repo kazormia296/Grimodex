@@ -30,6 +30,8 @@ export interface PhaseDraft {
   keptBase?: string | null;
   /** 入力ごとに替える予約。預け戻しでは受け手が新しく予約する。 */
   reservation?: { scheduled: boolean };
+  /** 同じ文への打ち直しも数える。保持や預け戻しの再予約では増やさない。 */
+  edits?: number;
   /** 破棄が未確定。閉じ直しても次の選択まで自動で送らない。 */
   needsChoice?: boolean;
 }
@@ -93,13 +95,13 @@ export function settlePhaseDraft(
   drafts: Map<string, PhaseDraft>,
   phaseId: string,
   draft: PhaseDraft,
-  written: string,
+  snapshot: PhaseDraft,
 ): void {
   if (drafts.get(phaseId) !== draft) return;
-  if (draft.value === written) {
+  if (draft.value === snapshot.value && draft.edits === snapshot.edits) {
     drafts.delete(phaseId);
   } else {
-    draft.base = written;
+    draft.base = snapshot.value;
     delete draft.keptBase;
   }
 }
