@@ -494,6 +494,11 @@ export function captureSaveRefusalScope(
   project: () => string | null,
 ) {
   const old = get();
+  // 一般失敗で画面の path が変わっても、前回の完了証明は後着 Ready で再公開され得る。
+  const completedOpen =
+    pendingExplicitWorkspaceHydration?.phase === "complete"
+      ? pendingExplicitWorkspaceHydration
+      : null;
   const identity = getCurrentImeWorkspaceIdentity();
   const page = globalThis.document;
   const id = project();
@@ -551,7 +556,7 @@ export function captureSaveRefusalScope(
           checkpoint.details?.bindingToken ===
           old.workspaceLifecycleBindingToken;
     }
-    return { attached, same, valid };
+    return { attached, same, valid, completedOpen };
   };
 }
 

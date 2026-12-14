@@ -426,24 +426,25 @@ export function createWorkspaceOpenHandler(
     } catch (e) {
       trace.fail();
       if (saveRefused) {
-        const { attached, same, valid } = scope();
+        const { attached, same, valid, completedOpen } = scope();
         const error = i18next.t("workspace.switchBlockedBySave");
         const state = get();
         const explain = attached && !state.error;
         if (valid) {
           setCurrentImeWorkspaceIdentity(previousImeWorkspaceIdentity);
-          set({ error, workspaceHydrated: true });
-        } else if (
-          state.view !== "recovery" &&
-          state.workspaceLifecycleStatus !== "recovery-required"
-        ) {
+          set({ workspaceHydrated: true });
+        } else if (state.view !== "recovery") {
+          // 再 Open 後も Ready 未着なら status は回復時のまま。実際の回復画面だけを残す。
           // Ready が切替印を下ろしても、当回の lease は finally まで残る。
           cancelExplicitWorkspaceHydration(true);
           invalidateWorkspaceBindingForLifecycle();
           const identity = getCurrentImeWorkspaceIdentity();
           if (
-            identity?.path === previous.activeWorkspacePath &&
-            identity.openRevision === previous.workspaceOpenRevision
+            (identity?.path === previous.activeWorkspacePath &&
+              identity.openRevision === previous.workspaceOpenRevision) ||
+            (completedOpen &&
+              identity?.path === completedOpen.workspacePath &&
+              identity.openRevision === completedOpen.openRevision)
           )
             setCurrentImeWorkspaceIdentity(null);
           // Native 未発行の切替先を回復画面の再試行先にしない。
@@ -458,9 +459,6 @@ export function createWorkspaceOpenHandler(
               state.workspaceLifecycleStatus === "transition",
             recoveryShell: null,
           });
-        } else if (state.view === "launcher" && explain) {
-          // 回復先がない RecoveryRequired は launcher のまま。
-          set({ error });
         }
         if (same && (valid || explain)) toast.error(error);
         return "failed";

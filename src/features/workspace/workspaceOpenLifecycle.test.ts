@@ -114,7 +114,7 @@ describe("open_workspace: 実保存未決", () => {
       activeWorkspacePath: identity.path,
       activeWorkspaceId: "workspace",
       workspaceOpenRevision: 2,
-      error: message,
+      error: null,
     });
     expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
   });

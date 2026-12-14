@@ -218,9 +218,14 @@ async function invoke(
       "foreshadow_load_anchors_for_scene",
       "lint_ignore_list_scene",
       "extract_codex_candidates",
+      "trash_bin_list",
+      "plot_thread_list",
+      "plot_thread_list_links",
     ].includes(command)
   )
     return success([]);
+  if (command === "foreshadow_list_with_labels")
+    return success({ foreshadows: [], setups: [] });
   if (command === "list_annotations_for_scene")
     return success({ annotations: [] });
   if (command === "validate_workspace_path") return success(true);
@@ -469,6 +474,19 @@ const closed = {
   bindingToken: null,
 } as const;
 const late = { ...ready, revision: 4, bindingToken: "late" };
+function mockGridOpen(lifecycle: typeof ready | typeof late) {
+  openWorkspace.mockResolvedValueOnce(
+    success({
+      status: "ready",
+      workspace: { workspaceId: "grid", name: "Grid", isExisting: true },
+      lifecycle,
+    }),
+  );
+  vi.spyOn(
+    useProjectStore.getState(),
+    "loadProjectWithinLifecycle",
+  ).mockResolvedValueOnce(undefined);
+}
 const sameReady = { ...ready, revision: 5 };
 const nextTransition = {
   ...transition,
@@ -490,12 +508,16 @@ function startupView(start: RefusalOrder["start"]) {
   if (start === "loading" || start === "loading Ready先着") return "loading";
 }
 interface RefusalOrder {
-  start: (typeof startsFrom)[number];
+  start:
+    | (typeof startsFrom)[number]
+    | "回復後の再Open成功"
+    | "A成功・B一般失敗";
   scenario: string;
   events: WorkspaceLifecycleProjection[];
   replaced?: boolean;
   remount?: boolean;
   pendingProof?: boolean;
+  switchAfterRestore?: "normal" | "with-error";
 }
 function refusalOrders(start: RefusalOrder["start"]): RefusalOrder[] {
   const cold = startupView(start);
@@ -584,6 +606,35 @@ it.each<RefusalOrder & { token: string }>([
     return tokens.map((token) => ({ token, ...order }));
   }),
   {
+    token: "前回の証明値",
+    start: "回復後の再Open成功",
+    scenario: "Ready未着で次のOpenを拒否",
+    events: [],
+  },
+  {
+    token: "前回の証明値",
+    start: "A成功・B一般失敗",
+    scenario: "Cの拒否待ちにAのReady",
+    pendingProof: true,
+    events: [late],
+    remount: true,
+    replaced: true,
+  },
+  {
+    token: "一致",
+    start: "editor",
+    scenario: "復帰後の作品切替→launcher",
+    switchAfterRestore: "normal",
+    events: [],
+  },
+  {
+    token: "一致",
+    start: "editor",
+    scenario: "復帰後の作品切替→launcher（別エラーあり）",
+    switchAfterRestore: "with-error",
+    events: [],
+  },
+  {
     token: "照合値なし",
     start: "editor",
     scenario: "中央の書きかけ",
@@ -605,6 +656,7 @@ it.each<RefusalOrder & { token: string }>([
     replaced,
     pendingProof,
     remount,
+    switchAfterRestore,
   }) => {
     const { getState, setState } = useWorkspaceStore;
     const project = (event: WorkspaceLifecycleProjection) =>
@@ -612,7 +664,10 @@ it.each<RefusalOrder & { token: string }>([
     const cold = startupView(start);
     const retry = start === "回復再試行";
     const pending = pendingProof || start === "showLauncher 未着";
-    const oldIdentity = { path: "/grid.gdx", openRevision: 1 };
+    const reopened = start === "回復後の再Open成功";
+    const afterFailure = start === "A成功・B一般失敗";
+    let otherError: string | null = null;
+    const oldIdentity = { path: "/grid.gdx", openRevision: reopened ? 2 : 1 };
     const controls = () => ({
       dom: body()!.view.dom,
       button: screen.getByText(i18next.t("grid.card.addBeatPrompt")),
@@ -628,18 +683,8 @@ it.each<RefusalOrder & { token: string }>([
       expect(getCurrentWorkspaceIdentity()).toBeNull();
       render(<WorkspaceViewHost />);
     } else {
-      if (pending) project(ready);
-      openWorkspace.mockResolvedValueOnce(
-        success({
-          status: "ready",
-          workspace: { workspaceId: "grid", name: "Grid", isExisting: true },
-          lifecycle: pending ? late : ready,
-        }),
-      );
-      vi.spyOn(
-        useProjectStore.getState(),
-        "loadProjectWithinLifecycle",
-      ).mockResolvedValueOnce(undefined);
+      if (pending) project(afterFailure ? closed : ready);
+      mockGridOpen(pending ? late : ready);
       expect(await getState().openWorkspace(oldIdentity.path)).toBe("opened");
       if (!pending) project(ready);
       expect(getLoadedProjectId()).toBe(projectId);
@@ -650,21 +695,49 @@ it.each<RefusalOrder & { token: string }>([
       render(<WorkspaceViewHost />);
       await until(() => body()?.isEditable && body()?.getText() === "Seed");
       editor = controls();
-      if (retry) {
+      if (retry || reopened) {
         await act(async () => project(recovery));
         expect(getState().view).toBe("recovery");
-        await screen.findByText(i18next.t("workspace.recovery.actions.retry"));
+        const button = await screen.findByText(
+          i18next.t("workspace.recovery.actions.retry"),
+        );
+        if (reopened) {
+          mockGridOpen(late);
+          fireEvent.click(button);
+          await until(() => body()?.isEditable && body()?.getText() === "Seed");
+          expect(getState()).toMatchObject({
+            view: "editor",
+            workspaceLifecycleStatus: "recovery-required",
+            workspaceLifecycleRevision: recovery.revision,
+          });
+          expect(getCurrentWorkspaceIdentity()).toEqual(oldIdentity);
+          expect(
+            await initRecorderForProject(projectId, oldIdentity.path),
+          ).toBe(true);
+          editor = controls();
+        }
+      } else if (afterFailure) {
+        openWorkspace.mockRejectedValueOnce(new Error("B failed"));
+        await act(async () => {
+          expect(await getState().openWorkspace("/B")).toBe("failed");
+        });
+        expect(getState()).toMatchObject({
+          view: "launcher",
+          error: "B failed",
+        });
+        expect(getCurrentWorkspaceIdentity()).toBeNull();
       } else if (start !== "editor") {
         await act(async () => getState().showLauncher());
         expect(getState().view).toBe("launcher");
       }
-      expect(editor.button.isConnected).toBe(start === "editor");
+      expect(editor.button.isConnected).toBe(start === "editor" || reopened);
     }
     const initial = getState();
     expect(initial).toMatchObject({
-      workspaceHydrated: !cold && !retry,
-      activeWorkspacePath: cold || retry ? null : oldIdentity.path,
-      workspaceOpenRevision: cold ? 0 : 1,
+      workspaceHydrated: !cold && !retry && !afterFailure,
+      activeWorkspacePath:
+        cold || retry ? null : afterFailure ? "/B" : oldIdentity.path,
+      workspaceOpenRevision: cold ? 0 : oldIdentity.openRevision,
       recoveryShell: retry ? { workspacePath: oldIdentity.path } : null,
     });
     const bindingToken =
@@ -744,6 +817,14 @@ it.each<RefusalOrder & { token: string }>([
         expect(getState().view).toBe(initial.view);
         expect(isQuiescenceLeaseActive("workspace-open")).toBe(true);
         expect(isProjectLoading()).toBe(true);
+        if (switchAfterRestore === "with-error") {
+          // 切替中の別のパス検証は既存の読込停止で失敗し、共有 error に残る。
+          await getState().requestOpenWorkspace("/invalid");
+          otherError = getState().error;
+          expect(otherError).toMatch(
+            /^IPC_READ_CANCELLED:.*validate_workspace_path/,
+          );
+        }
         for (const event of events) {
           await act(async () => project(event));
           expect(isQuiescenceLeaseActive("workspace-open")).toBe(true);
@@ -793,15 +874,18 @@ it.each<RefusalOrder & { token: string }>([
       const text = screen.queryAllByText(message).length;
       if (!inRecovery) {
         expect.soft(text).toBe(replaced || restored ? 0 : 1);
+        const launcherError = changed ? "new" : replaced ? null : message;
         expect
           .soft(getState().error)
-          .toBe(changed ? "new" : replaced ? null : message);
+          .toBe(restored ? otherError : launcherError);
       }
       // 再読込エラーも含めて数える。回復画面に残るときは有無を指定しない。
       const mayNotify = !replaced && (inRecovery || restored || text === 1);
+      // B の失敗後に A が再表示されると読込エラーは出るが、C の拒否理由は出さない。
+      if (afterFailure) expect(notice).not.toHaveBeenCalledWith(message);
       expect
         .soft(notice.mock.calls.length)
-        .toBeLessThanOrEqual(mayNotify ? 1 : 0);
+        .toBeLessThanOrEqual(mayNotify || afterFailure ? 1 : 0);
       const resumed =
         recordChangeEvent({ domain: "editor", opType: "step", payload: {} }) !==
         null;
@@ -854,6 +938,31 @@ it.each<RefusalOrder & { token: string }>([
             .slice(beforeReply)
             .every(([value]) => value === null),
         ).toBe(true);
+      if (reopened) {
+        await act(async () => project(late));
+        expect(getState().view).toBe("launcher");
+        expect(getCurrentWorkspaceIdentity()).toBeNull();
+      }
+      if (switchAfterRestore) {
+        expect(notice).toHaveBeenCalledExactlyOnceWith(message);
+        insert(projects, {
+          id: "other",
+          title: "B",
+          createdAt,
+          updatedAt: createdAt,
+        });
+        await act(async () => useProjectStore.getState().loadProject("other"));
+        expect(getLoadedProjectId()).toBe("other");
+        expect(getCurrentWorkspaceIdentity()).toEqual(oldIdentity);
+        await act(async () => getState().showLauncher());
+        expect(
+          screen.getByText(i18next.t("launcher.recentWorkspaces")),
+        ).toBeVisible();
+        expect.soft(screen.queryByText(message)).toBeNull();
+        expect.soft(getState().error).toBe(otherError);
+        if (otherError) expect(screen.getByText(otherError)).toBeVisible();
+        expect(notice).toHaveBeenCalledExactlyOnceWith(message);
+      }
     } finally {
       stop();
     }
