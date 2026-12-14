@@ -12,7 +12,10 @@ pub fn has_v56_codex_state_storage(conn: &Connection) -> anyhow::Result<bool> {
         };
         let expected = ddl.trim().replacen(" IF NOT EXISTS", "", 1);
         let actual: Option<String> = query.query_row([name], |row| row.get(0)).optional()?;
-        if !actual.is_some_and(|sql| sql.split_whitespace().eq(expected.split_whitespace())) {
+        if !actual.is_some_and(|sql| {
+            sql.split_ascii_whitespace()
+                .eq(expected.split_ascii_whitespace())
+        }) {
             return Ok(false);
         }
     }
@@ -58,6 +61,17 @@ mod tests {
             .replace(" IF NOT EXISTS", "")
             .replace('\n', " ");
         assert!(has_v56_codex_state_storage(&database(&ddl)?)?);
+        Ok(())
+    }
+
+    #[test]
+    fn ideographic_space_between_column_name_and_type_is_rejected() -> anyhow::Result<()> {
+        let ddl = CODEX_STATE_V56_DDL
+            .replacen("state_json TEXT", "state_json\u{3000}TEXT", 1)
+            .replacen("body_json TEXT", "body_json\u{3000}TEXT", 1);
+        assert!(ddl.contains("state_json\u{3000}TEXT"));
+        assert!(ddl.contains("body_json\u{3000}TEXT"));
+        assert!(!has_v56_codex_state_storage(&database(&ddl)?)?);
         Ok(())
     }
 
