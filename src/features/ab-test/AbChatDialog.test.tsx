@@ -47,6 +47,9 @@ const mocks = vi.hoisted(() => ({
   dispatch: vi.fn<AbDispatcher>(async () => ({ ok: true, text: "比較の返答" })),
   entries: vi.fn(),
   phases: vi.fn(),
+  pins: vi.fn(),
+  details: vi.fn(),
+  relations: vi.fn(),
   cacheHit: vi.fn(),
 }));
 
@@ -61,7 +64,7 @@ vi.mock("@/features/ai-audit/api", async (original) => ({
 vi.mock("@/features/chat/chatApi", async (original) => ({
   ...(await original()),
   getSessionForProject: async () => ({ id: "chat-a" }),
-  listPinnedCodexEntries: async () => [],
+  listPinnedCodexEntries: mocks.pins,
   listPinnedSnippetEntries: async () => [],
   listPinnedStickyEntries: async () => [],
   listSummaries: async () => [],
@@ -96,11 +99,11 @@ vi.mock("@/features/codex/phaseApi", async (original) => ({
 vi.mock("@/features/codex/detailApi", async (original) => ({
   ...(await original()),
   listRawDetailValuesByEntryIds: async () => [],
-  listContextDetailsByEntryIds: async () => [],
+  listContextDetailsByEntryIds: mocks.details,
 }));
 vi.mock("@/features/codex/codexRelationApi", async (original) => ({
   ...(await original()),
-  listCodexRelations: async () => [],
+  listCodexRelations: mocks.relations,
 }));
 vi.mock("@/features/labels/labelApi", async (original) => ({
   ...(await original()),
@@ -258,7 +261,10 @@ describe("チャット比較の実行直前の照合", () => {
   beforeEach(() => {
     build.mockReset();
     mocks.entries.mockReset().mockResolvedValue([entry]);
-    mocks.phases.mockResolvedValue([]);
+    mocks.phases.mockReset().mockResolvedValue([]);
+    mocks.pins.mockResolvedValue([]);
+    mocks.details.mockResolvedValue([]);
+    mocks.relations.mockResolvedValue([]);
     useAiSettingsStore.setState({ settings: { ...DEFAULT_AI_SETTINGS } });
     useSettingsStore.setState({
       cache: {
@@ -357,6 +363,147 @@ describe("チャット比較の実行直前の照合", () => {
       expect(rebuilt.includes(entry.summary)).toBe(contextMode === "mentioned");
     },
   );
+
+  describe.each(["scene", "project"] as const)("%s の読み直し", (chatScope) => {
+    const draft = "案を出す";
+    const body = "人物の本文";
+    const parent = {
+      ...entry,
+      contextMode: "always",
+      content: JSON.stringify({
+        type: "doc",
+        content: [
+          { type: "paragraph", content: [{ type: "text", text: body }] },
+        ],
+      }),
+    };
+    const child = {
+      ...entry,
+      id: "child",
+      parentId: parent.id,
+      name: "人物乙",
+      summary: "子の情報",
+    };
+    const detail = {
+      entryId: parent.id,
+      definitionId: "color",
+      fieldName: "色",
+      fieldType: "text",
+      value: "藍色",
+    };
+    const pin = { id: parent.id, pinSource: "manual", withChildren: true };
+    const parts = [
+      parent.name,
+      parent.summary,
+      body,
+      detail.value,
+      child.name,
+      child.summary,
+    ];
+
+    beforeEach(() => {
+      useChatStore.setState({ chatScope });
+      saveDraft("chat-a", draft);
+      mocks.entries.mockResolvedValue([parent, child]);
+      mocks.details.mockResolvedValue([detail]);
+    });
+
+    it("子・関係・詳細参照と mention・pin の指定を照合する", async () => {
+      mocks.entries.mockResolvedValue([parent]);
+      const original = await build(draft);
+      expect(original).toContain(parent.summary);
+      mocks.entries.mockResolvedValue([
+        parent,
+        { ...child, contextMode: "hidden" },
+      ]);
+      mocks.pins.mockResolvedValue([{ ...pin, id: child.id }]);
+      mocks.relations.mockResolvedValue([
+        { fromCodexId: parent.id, toCodexId: child.id, label: "仲間" },
+      ]);
+      mocks.details.mockResolvedValue([
+        detail,
+        {
+          ...detail,
+          definitionId: "ref",
+          fieldType: "codex_reference",
+          value: child.id,
+        },
+      ]);
+      expect(await build(draft, { mentionedCodexIds: [child.id] })).toBe(
+        original,
+      );
+    });
+
+    describe.each(["Base", "Phase"])("%s の指定", (kind) => {
+      const base = { ...parent, contextMode: "hidden" };
+      const current = {
+        ...phase,
+        summaryOverride: null,
+        contextModeOverride: "always",
+      };
+      beforeEach(() => {
+        if (kind === "Phase") {
+          mocks.entries.mockResolvedValue([base, child]);
+          mocks.phases.mockResolvedValue([current]);
+        }
+      });
+
+      function setReadPair() {
+        if (kind === "Phase") {
+          mocks.phases
+            .mockResolvedValueOnce([current])
+            .mockResolvedValueOnce([
+              { ...current, contextModeOverride: "hidden" },
+            ]);
+        } else {
+          mocks.entries
+            .mockResolvedValueOnce([parent, child])
+            .mockResolvedValueOnce([base, child]);
+        }
+      }
+
+      it("送信用の組み立てで読み直した指定を照合する", async () => {
+        mocks.pins.mockResolvedValue([pin]);
+        const original = await build(draft);
+        for (const text of parts) expect(original).toContain(text);
+        setReadPair();
+        await expect(
+          useChatStore.getState().refreshContextLayers({
+            purpose: "send",
+            outgoingUserMessage: draft,
+            strict: true,
+          }),
+        ).rejects.toMatchObject({
+          name: "ContextPlanningError",
+          diagnostics: [
+            { severity: "fatal", message: "codex context mode mismatch" },
+          ],
+        });
+      });
+
+      it.each(["自動", "pin"])(
+        "比較の実行時に全枠で照合する（%s）",
+        async (selection) => {
+          if (selection === "pin") mocks.pins.mockResolvedValue([pin]);
+          const { run } = await openComparison();
+          const original = await build.mock.results[0].value;
+          for (const text of selection === "pin"
+            ? parts
+            : [parent.name, parent.summary, detail.value]) {
+            expect(original).toContain(text);
+          }
+          setReadPair();
+          const log = vi.spyOn(console, "error").mockImplementation(() => {});
+          try {
+            await expectBlocked(run);
+            expect(await build.mock.results[1].value).toBe(`[user]\n${draft}`);
+          } finally {
+            log.mockRestore();
+          }
+        },
+      );
+    });
+  });
 
   it("下書き・両メンション・命令を開いた時のまま照合し、同じ文を全枠へ送る", async () => {
     const binding = target("chat-a");
