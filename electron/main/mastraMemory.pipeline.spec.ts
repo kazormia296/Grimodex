@@ -1139,7 +1139,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
     ).toBeNull();
   });
 
-  it("keeps both X calls and their result digests across SQLite and a fresh memory turn", async () => {
+  async function reuseTurnFixture() {
     const { createMastraAgentRuntime } =
       await import("./mastra/agentRuntime.js");
     const { fixtureAudit, route, tool } =
@@ -1164,7 +1164,8 @@ describe("Mastra memory adapters against the real Native addon", () => {
     });
     const inputs = ["A", "B"].map((id) => ({ id, chapter: "fixture" }));
     const requests: AgentWireArgs[] = [];
-    const run = (content: string) =>
+    let execution = 0;
+    const run = (content: string, ...calls: typeof inputs) =>
       owner.withTurn(
         () => {},
         (scoped) =>
@@ -1182,7 +1183,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
               {
                 ...tool,
                 execute: async () => ({
-                  text: `R${requests.length}`,
+                  text: `R${++execution}`,
                   summary: "",
                   tokensUsed: 2,
                 }),
@@ -1191,7 +1192,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
             countTokens: (text) => text.length,
             tokenBudget: 1000,
             send: async (request) => {
-              const input = inputs[requests.length];
+              const input = calls.shift();
               requests.push(request);
               return input
                 ? {
@@ -1207,16 +1208,8 @@ describe("Mastra memory adapters against the real Native addon", () => {
             },
           }),
       );
-    await run("first");
-    expect(requests).toHaveLength(3);
-    const { messages } = await storage.listMessages({
-      threadId,
-      resourceId,
-      perPage: false,
-    });
-    const calls = messages[1]!.content.parts.flatMap((part) =>
-      part.type === "tool-invocation" ? [part.toolInvocation] : [],
-    );
+    const read = () =>
+      storage.listMessages({ threadId, resourceId, perPage: false });
     const expected = inputs.map((args, index) => ({
       toolCallId: "X",
       toolName: tool.name,
@@ -1225,6 +1218,59 @@ describe("Mastra memory adapters against the real Native addon", () => {
         .update(JSON.stringify(`R${index + 1}`))
         .digest("hex")}`,
     }));
+    return { run, inputs, requests, read, expected, tool };
+  }
+
+  it("keeps X from separate turns paired on the second send and in SQLite", async () => {
+    const { run, inputs, requests, read, expected, tool } =
+      await reuseTurnFixture();
+    await run("first", inputs[0]!);
+    expect(requests).toHaveLength(2);
+    await run("next", inputs[1]!);
+    expect(requests).toHaveLength(4);
+    expect(
+      requests[3]!.messages.filter(
+        (m) =>
+          m.role === "tool_result" ||
+          (m.role === "assistant" && m.toolUses?.length),
+      ),
+    ).toEqual(
+      inputs.flatMap((input, i) => [
+        {
+          role: "assistant",
+          content: "",
+          toolUses: [{ id: "X", name: tool.name, input }],
+        },
+        {
+          role: "tool_result",
+          toolUseId: "X",
+          content: i === 0 ? expected[0]!.result : "R2",
+          isError: false,
+        },
+      ]),
+    );
+    const { messages } = await read();
+    expect(
+      messages
+        .filter((m) => m.role === "assistant")
+        .map(({ content }) =>
+          content.parts.flatMap((part) =>
+            part.type === "tool-invocation" ? [part.toolInvocation] : [],
+          ),
+        ),
+    ).toMatchObject(expected.map((call) => [call]));
+    expect(JSON.stringify([messages, requests])).not.toContain("u2c_");
+  });
+
+  it("keeps both X calls and their result digests across SQLite and a fresh memory turn", async () => {
+    const { run, inputs, requests, read, expected, tool } =
+      await reuseTurnFixture();
+    await run("first", ...inputs);
+    expect(requests).toHaveLength(3);
+    const { messages } = await read();
+    const calls = messages[1]!.content.parts.flatMap((part) =>
+      part.type === "tool-invocation" ? [part.toolInvocation] : [],
+    );
     expect(calls).toMatchObject(expected);
     await run("next");
     expect(requests).toHaveLength(4);

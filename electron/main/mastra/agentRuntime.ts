@@ -248,7 +248,7 @@ async function createAgent(
   model: ConstructorParameters<typeof Agent>[0]["model"],
   instructions: string,
   logger: MastraLogger,
-  providerIdsBySdkId: ReadonlyMap<string, string>,
+  providerIdsBySdkId: Map<string, string>,
   tools?: ReturnType<typeof createMastraAgentTools>,
   memoryInput?: MastraAgentTurnInput["memory"],
   assertMessagesCanBeSaved?: () => void,

@@ -185,6 +185,56 @@ describe("narrative object identity declarations", () => {
     assert.ok(errors.some((error) => error.includes("duplicate producerId")));
   });
 
+  it("checks objects even when the producerId is a single space", () => {
+    const { declarations, producerRegistry } = documents();
+    const entry = declarations.entries[0];
+    declarations.entries.push({
+      ...entry,
+      producerId: " ",
+      objects: [...entry.objects, { ...entry.objects[0], keyTemplate: "bad" }],
+    });
+    const errors = [];
+
+    validateObjectIdentityDeclarations(declarations, producerRegistry, errors);
+
+    assert.ok(errors.some((error) => error.includes("duplicate materialKind")));
+    assert.ok(errors.some((error) => error.includes("duplicate key prefix")));
+    assert.ok(errors.some((error) => error.includes("invalid keyTemplate")));
+  });
+
+  it("reports a keyTemplate that cannot be coerced to a string", () => {
+    const { declarations, producerRegistry } = documents();
+    declarations.entries[0].objects[0].keyTemplate = { toString: null };
+    const errors = [];
+
+    validateObjectIdentityDeclarations(declarations, producerRegistry, errors);
+
+    assert.match(errors[0], /invalid keyTemplate \{"toString":null\}/);
+  });
+
+  it("reports an invalid keyTemplate with a non-string producerId", () => {
+    const { declarations, producerRegistry } = documents();
+    declarations.entries[0].producerId = { toString: null };
+    declarations.entries[0].objects[0].keyTemplate = "bad";
+    const errors = [];
+
+    validateObjectIdentityDeclarations(declarations, producerRegistry, errors);
+
+    assert.match(
+      errors[0],
+      /invalid keyTemplate bad for producerId: \{"toString":null\}/,
+    );
+  });
+
+  it("tolerates a null entry", () => {
+    const { declarations, producerRegistry } = documents();
+    declarations.entries.push(null);
+
+    assert.doesNotThrow(() =>
+      validateObjectIdentityDeclarations(declarations, producerRegistry, []),
+    );
+  });
+
   it("rejects a materialKind declared twice for one producer", () => {
     const { declarations, producerRegistry } = documents();
     declarations.entries[0].objects.push({
@@ -196,6 +246,64 @@ describe("narrative object identity declarations", () => {
     validateObjectIdentityDeclarations(declarations, producerRegistry, errors);
 
     assert.ok(errors.some((error) => error.includes("duplicate materialKind")));
+  });
+
+  it("rejects malformed key templates", () => {
+    const { declarations, producerRegistry } = documents();
+    for (const keyTemplate of [
+      "Codex:{entity_id}",
+      "codex_key:{entity_id}",
+      "codex{entity_id}",
+      "codex:{1id}",
+      "codex:{entity-id}",
+      "codex:{entity_id}:{other_id}",
+      "codex:{entity_id}:suffix",
+    ]) {
+      declarations.entries[0].objects[0].keyTemplate = keyTemplate;
+      const errors = [];
+
+      validateObjectIdentityDeclarations(
+        declarations,
+        producerRegistry,
+        errors,
+      );
+
+      assert.ok(
+        errors.some((error) => error.includes("invalid keyTemplate")),
+        keyTemplate,
+      );
+    }
+  });
+
+  it("rejects a materialKind shared by different producers", () => {
+    const { declarations, producerRegistry } = documents();
+    const entry = declarations.entries[0];
+    declarations.entries.push({
+      ...entry,
+      producerId: "nir1-reviewed-chronicle-v1",
+      objects: [{ ...entry.objects[0], keyTemplate: "other:{entity_id}" }],
+    });
+    const errors = [];
+
+    validateObjectIdentityDeclarations(declarations, producerRegistry, errors);
+
+    assert.ok(errors.some((error) => error.includes("duplicate materialKind")));
+  });
+
+  it("rejects a key prefix shared across producers with different placeholders", () => {
+    const { declarations, producerRegistry } = documents();
+    const entry = declarations.entries[0];
+    const relation = entry.objects.pop();
+    declarations.entries.push({
+      ...entry,
+      producerId: "nir1-reviewed-chronicle-v1",
+      objects: [{ ...relation, keyTemplate: "codex:{edge_id}" }],
+    });
+    const errors = [];
+
+    validateObjectIdentityDeclarations(declarations, producerRegistry, errors);
+
+    assert.ok(errors.some((error) => error.includes("duplicate key prefix")));
   });
 });
 

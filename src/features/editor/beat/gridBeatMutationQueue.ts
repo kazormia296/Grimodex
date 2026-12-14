@@ -8,6 +8,7 @@ const marks = new Map<Owner, string>();
 const scope = (id: string) =>
   JSON.stringify([getCurrentWorkspaceIdentity(), getCurrentProjectId(), id]);
 
+export { scope as gridBeatScope };
 export const isGridBeatPending = (id: string) =>
   [...marks.values()].includes(scope(id));
 
