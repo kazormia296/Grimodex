@@ -170,7 +170,7 @@ fn shape_populated_v40_workspace(conn: &rusqlite::Connection) -> anyhow::Result<
 }
 
 #[test]
-fn previous_public_codex_index_survives_v55() -> anyhow::Result<()> {
+fn previous_public_codex_index_survives_v56() -> anyhow::Result<()> {
     let workspace = temp_workspace("release-codex-fts");
     let db_path = seed_previous_release_workspace(&workspace);
     assert_previous_release_fixture_shape(&db_path);
@@ -186,9 +186,14 @@ fn previous_public_codex_index_survives_v55() -> anyhow::Result<()> {
     };
     assert_eq!(
         (from_schema, to_schema),
-        (LAST_PUBLIC_RELEASE_SCHEMA_VERSION, 55)
+        (LAST_PUBLIC_RELEASE_SCHEMA_VERSION, 56)
     );
     opened.database.with_conn(|conn| {
+        for table in ["codex_state_changes", "codex_state_captures"] {
+            assert!(!conn
+                .prepare(&format!("SELECT 1 FROM {table}"))?
+                .exists([])?);
+        }
         let id: String = conn.query_row(
             "SELECT e.id FROM codex_fts JOIN codex_entries e ON e.id = codex_fts.entry_id
              WHERE codex_fts MATCH 'gatea2codexneedle' AND e.project_id = ?1",
@@ -204,10 +209,80 @@ fn previous_public_codex_index_survives_v55() -> anyhow::Result<()> {
 }
 
 #[test]
+fn previous_release_phase_accepts_its_snapshot_version_after_migration() -> anyhow::Result<()> {
+    let workspace = temp_workspace("release-phase");
+    let db_path = seed_previous_release_workspace(&workspace);
+    let started = chrono::Utc::now().format("%F %T").to_string();
+    let WorkspaceOpenDbOutcome::Migrated { opened, .. } =
+        migration_supervisor::open_or_migrate_workspace_db(&workspace)?
+    else {
+        panic!("expected to migrate the public fixture");
+    };
+    let finished = chrono::Utc::now().format("%F %T").to_string();
+    let snapshot_path = latest_migration_snapshot(&workspace);
+    assert_previous_release_snapshot_rows(&snapshot_path);
+    assert_release_fixture_rows(&db_path);
+    let phase_id = "gate-a2-phase-1";
+    let base_version: i64 = rusqlite::Connection::open(snapshot_path)?.query_row(
+        "SELECT version FROM codex_entry_phases WHERE id = ?1",
+        [phase_id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(base_version, 7);
+
+    // Schema 8 adds OCC metadata; only the definition had a creation time in Schema 2.
+    opened.database.with_conn(|conn| {
+        let backfilled: bool = conn.query_row(
+            "SELECT d.version = 0 AND d.updated_at = d.created_at
+                AND v.version = 0 AND v.created_at = v.updated_at
+                AND v.created_at = datetime(v.created_at) AND v.created_at BETWEEN ?1 AND ?2
+             FROM codex_detail_values v JOIN codex_detail_definitions d ON d.id = v.definition_id
+             WHERE v.id = 'gate-a2-detail-value'",
+            (started, finished),
+            |row| row.get(0),
+        )?;
+        assert!(
+            backfilled,
+            "Schema 8 must initialize detail versions and timestamps"
+        );
+        Ok(())
+    })?;
+
+    let result = grimodex_db::codex_writes::agent_codex_mutate_impl(
+        &opened.database,
+        serde_json::from_value(serde_json::json!({
+            "operation": "phase.update",
+            "projectId": release_schema_fixture::PROJECT_ID,
+            "requestId": "gate-a2-phase-update",
+            "sessionId": "gate-a2-session",
+            "eventUid": "gate-a2-phase-update-event",
+            "origin": "human",
+            "surface": "manual",
+            "phaseId": phase_id,
+            "baseVersion": base_version,
+            "label": "移行後の出航",
+        }))?,
+    )?;
+    assert_eq!(result["version"], base_version + 1);
+    opened.database.with_conn(|conn| {
+        let updated: (String, i64) = conn.query_row(
+            "SELECT label, version FROM codex_entry_phases WHERE id = ?1",
+            [phase_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(updated, ("移行後の出航".into(), base_version + 1));
+        Ok(())
+    })?;
+    drop(opened);
+    fs::remove_dir_all(workspace)?;
+    Ok(())
+}
+
+#[test]
 fn previous_release_shaped_database_migrates_and_preserves_rows() {
     assert_eq!(
-        SCHEMA_VERSION, 55,
-        "Gate C1 migration target was SCHEMA 22; later schemas through 55 migrate on top -- this guard exists so the next schema bump revisits this fixture too"
+        SCHEMA_VERSION, 56,
+        "Gate C1 migration target was SCHEMA 22; later schemas through 56 migrate on top -- this guard exists so the next schema bump revisits this fixture too"
     );
     assert_eq!(
         LAST_PUBLIC_RELEASE_SCHEMA_VERSION, 2,
@@ -603,4 +678,227 @@ fn committed_wal_frames_are_materialized_into_migration_snapshot() {
     let snapshot_path = latest_migration_snapshot(&workspace);
     assert_previous_release_snapshot_rows(&snapshot_path);
     assert_release_fixture_rows(&db_path);
+}
+
+#[test]
+fn previous_release_plot_rows_survive_migration_reopen_and_link_update() -> anyhow::Result<()> {
+    use rusqlite::{config::DbConfig, Connection};
+    use serde_json::json;
+
+    fn plot_rows(conn: &Connection) -> anyhow::Result<[Vec<Value>; 3]> {
+        let rows = |sql: &str| -> anyhow::Result<Vec<Value>> {
+            Ok(Database::execute_with_conn(conn, sql, &[], "all")?
+                .into_iter()
+                .map(Value::Object)
+                .collect())
+        };
+        Ok([
+            rows("SELECT * FROM plot_threads ORDER BY id")?,
+            rows("SELECT * FROM plot_thread_scene_links ORDER BY id")?,
+            rows("SELECT * FROM plot_thread_branches ORDER BY id")?,
+        ])
+    }
+
+    let workspace = temp_workspace("release-plot");
+    let db_path = seed_previous_release_workspace(&workspace);
+    let mut expected = {
+        let conn = Connection::open(db_path)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        plot_rows(&conn)?
+    };
+    assert_eq!(expected.each_ref().map(Vec::len), [4, 4, 3]);
+    let opened = match migration_supervisor::open_or_migrate_workspace_db(&workspace)? {
+        WorkspaceOpenDbOutcome::Migrated { opened, .. } => opened,
+        other => panic!("expected Migrated for public plot rows, got {other:?}"),
+    };
+    let snapshot = latest_migration_snapshot(&workspace);
+    assert_previous_release_snapshot_rows(&snapshot);
+    assert_eq!(plot_rows(&Connection::open(snapshot)?)?, expected);
+
+    for row in expected.iter_mut().flatten() {
+        row["version"] = json!(0);
+    }
+    // The first inserted row, not the lexicographically first id, gets the bare key.
+    let [_, links, branches] = &mut expected;
+    for row in links.iter_mut().chain(branches) {
+        let key = match row["id"].as_str().unwrap() {
+            "link-c" => "plot-1|gate-a2-scene|introduce",
+            "link-b" => "plot-1|gate-a2-scene|introduce#dup:link-b",
+            "link-a" => "plot-1|gate-a2-scene|introduce#dup:link-a",
+            "link-d" => "plot-4|default-project-scene|develop",
+            "branch-b" => "plot-1|plot-2|gate-a2-scene|branch",
+            "branch-a" => "plot-1|plot-2|gate-a2-scene|branch#dup:branch-a",
+            "branch-c" => "plot-2|plot-3|gate-a2-scene|merge",
+            id => panic!("unexpected plot child: {id}"),
+        };
+        row["semantic_key"] = json!(key);
+    }
+    assert_eq!(opened.database.with_conn(plot_rows)?, expected);
+    drop(opened);
+
+    let opened = match migration_supervisor::open_or_migrate_workspace_db(&workspace)? {
+        WorkspaceOpenDbOutcome::Ready { opened, .. } => opened,
+        other => panic!("expected Ready on reopen, got {other:?}"),
+    };
+    assert_eq!(opened.database.with_conn(plot_rows)?, expected);
+    let updated = grimodex_db::plot_threads::link_update(
+        &opened.database,
+        "link-b".into(),
+        serde_json::from_value(json!({
+            "projectId": release_schema_fixture::PROJECT_ID,
+            "requestId": "gate-a2-link-update",
+            "sessionId": "gate-a2-session",
+            "eventUid": "gate-a2-link-update-event",
+            "origin": "human",
+            "baseVersion": 0,
+            "note": "移行後の追記",
+        }))?,
+    )?;
+    let [_, links, _] = &mut expected;
+    let link = links.iter_mut().find(|row| row["id"] == "link-b").unwrap();
+    link["note"] = json!("移行後の追記");
+    link["version"] = json!(1);
+    link["updated_at"] = updated["updated_at"].clone();
+    assert_eq!(opened.database.with_conn(plot_rows)?, expected);
+    drop(opened);
+    fs::remove_dir_all(workspace)?;
+    Ok(())
+}
+
+#[test]
+fn previous_release_foreshadows_survive_migration_reopen_and_setup_update() -> anyhow::Result<()> {
+    use rusqlite::{config::DbConfig, Connection};
+    use serde_json::json;
+
+    fn rows(conn: &Connection, sql: &str) -> anyhow::Result<Vec<Value>> {
+        Ok(Database::execute_with_conn(conn, sql, &[], "all")?
+            .into_iter()
+            .map(Value::Object)
+            .collect())
+    }
+
+    fn legacy_rows(conn: &Connection) -> anyhow::Result<[Vec<Value>; 4]> {
+        Ok([
+            rows(conn, "SELECT * FROM foreshadows ORDER BY id")?,
+            rows(conn, "SELECT * FROM foreshadow_setups ORDER BY id")?,
+            rows(
+                conn,
+                "SELECT * FROM foreshadow_codex_links ORDER BY foreshadow_id, codex_entry_id",
+            )?,
+            rows(
+                conn,
+                "SELECT content FROM tree_nodes WHERE id = 'gate-a2-scene'",
+            )?,
+        ])
+    }
+
+    let workspace = temp_workspace("release-foreshadow");
+    let db_path = seed_previous_release_workspace(&workspace);
+    let mut expected = {
+        let conn = Connection::open(db_path)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        legacy_rows(&conn)?
+    };
+    assert_eq!(expected.each_ref().map(Vec::len), [4, 4, 3, 1]);
+    let doc: Value = serde_json::from_str(expected[3][0]["content"].as_str().unwrap())?;
+    let text = &doc["content"][0]["content"];
+    assert_eq!(
+        text[0]["marks"],
+        json!([{"type": "foreshadowSetup", "attrs": {"setupId": "setup-c", "foreshadowId": "fs-1"}}])
+    );
+    assert_eq!(
+        text[2]["marks"],
+        json!([{"type": "foreshadowPayoff", "attrs": {"foreshadowId": "fs-1"}}])
+    );
+    let opened = match migration_supervisor::open_or_migrate_workspace_db(&workspace)? {
+        WorkspaceOpenDbOutcome::Migrated { opened, .. } => opened,
+        other => panic!("expected Migrated for public foreshadows, got {other:?}"),
+    };
+    let snapshot = latest_migration_snapshot(&workspace);
+    assert_previous_release_snapshot_rows(&snapshot);
+    assert_eq!(legacy_rows(&Connection::open(snapshot)?)?, expected);
+
+    let [roots, setups, _, _] = &mut expected;
+    let mut payoffs = Vec::new();
+    for root in roots {
+        root["version"] = json!(0);
+        root["mechanism"] = Value::Null;
+        if root["payoff_scene_id"].is_null() {
+            continue;
+        }
+        let id = root["id"].as_str().unwrap();
+        let key = match id {
+            "fs-1" => "fs-1|gate-a2-scene|20|22",
+            "fs-2" => "fs-2|gate-a2-scene||",
+            "fs-4" => "fs-4|default-project-scene|2|8",
+            _ => panic!("unexpected inline payoff: {id}"),
+        };
+        payoffs.push(json!({
+            "id": format!("legacy-payoff:{id}"), "foreshadow_id": id,
+            "scene_id": root["payoff_scene_id"], "from_pos": root["payoff_from_pos"],
+            "to_pos": root["payoff_to_pos"], "role": "unspecified",
+            "confirmed": root["payoff_confirmed"], "is_primary": 1, "attribution": "human",
+            "ai_rationale": null, "is_orphan": 0, "evidence_anchor_id": null,
+            "semantic_key": key, "created_at": root["created_at"], "updated_at": root["updated_at"],
+        }));
+    }
+    assert_eq!(payoffs.len(), 3);
+    for setup in setups {
+        setup["role"] = json!("unspecified");
+        setup["evidence_anchor_id"] = Value::Null;
+        setup["semantic_key"] = json!(match setup["id"].as_str().unwrap() {
+            "setup-c" => "fs-1|gate-a2-scene|1|19",
+            "setup-b" => "fs-1|gate-a2-scene|1|19#dup:setup-b",
+            "setup-a" => "fs-1|gate-a2-scene|1|19#dup:setup-a",
+            "setup-d" => "fs-4|default-project-scene|1|5",
+            id => panic!("unexpected setup: {id}"),
+        });
+    }
+    let assert_migrated = |db: &Database, expected: &[Vec<Value>; 4]| {
+        db.with_conn(|conn| {
+            assert_eq!(&legacy_rows(conn)?, expected);
+            assert_eq!(
+                rows(conn, "SELECT * FROM foreshadow_payoffs ORDER BY id")?,
+                payoffs
+            );
+            assert!(rows(conn, "SELECT * FROM foreshadow_setup_payoff_links")?.is_empty());
+            Ok(())
+        })
+    };
+    assert_migrated(&opened.database, &expected)?;
+    drop(opened);
+
+    let opened = match migration_supervisor::open_or_migrate_workspace_db(&workspace)? {
+        WorkspaceOpenDbOutcome::Ready { opened, .. } => opened,
+        other => panic!("expected Ready on reopen, got {other:?}"),
+    };
+    assert_migrated(&opened.database, &expected)?;
+    let updated = grimodex_db::foreshadow::update_setup(
+        &opened.database,
+        "setup-b".into(),
+        serde_json::from_value(json!({
+            "projectId": release_schema_fixture::PROJECT_ID,
+            "requestId": "gate-a2-setup-update",
+            "sessionId": "gate-a2-session",
+            "eventUid": "gate-a2-setup-update-event",
+            "origin": "human",
+            "baseVersion": 0,
+            "strength": "overt",
+        }))?,
+    )?;
+    // A child write advances its root's OCC token and shares its timestamp.
+    let [roots, setups, _, _] = &mut expected;
+    let root = roots.iter_mut().find(|row| row["id"] == "fs-1").unwrap();
+    root["version"] = json!(1);
+    root["updated_at"] = updated["updated_at"].clone();
+    let setup = setups
+        .iter_mut()
+        .find(|row| row["id"] == "setup-b")
+        .unwrap();
+    setup["strength"] = json!("overt");
+    setup["updated_at"] = updated["updated_at"].clone();
+    assert_migrated(&opened.database, &expected)?;
+    drop(opened);
+    fs::remove_dir_all(workspace)?;
+    Ok(())
 }

@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { toast } from "sonner";
 import i18next from "i18next";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { announce } from "@/lib/a11y/announcer";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
@@ -35,6 +36,7 @@ import {
 } from "@/features/trash-bin/codexPhaseSnapshot";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { createInFlightTracker } from "@/lib/inFlightTracker";
+import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import { _clearCodexCrossMentionCaches } from "./codexCrossMentions";
 import {
   blockIfUnlicensed,
@@ -52,7 +54,6 @@ import {
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
-  type MutationOutcome,
   runAuthoritativeMutation,
 } from "@/features/concurrency/mutationAuthority";
 import {
@@ -241,11 +242,12 @@ interface CodexState {
       timelapseDocument?: TimelapseDocumentRef;
     },
   ) => Promise<VersionedSaveOutcome>;
-  /** 呼び手が見た行を基準に、種別と指定された概要を一度に保存する。 */
+  /** 開いた行（保持時は読み直した行）を基準に、種別・概要の指定された欄だけを保存する。 */
   saveTypeAndSummary: (
     id: string,
-    edits: { type: string; summary?: string },
+    edits: { type?: string; summary?: string },
     seen: TypeAndSummarySeen,
+    keep?: boolean,
   ) => Promise<
     | { status: "saved"; seen: TypeAndSummarySeen }
     | { status: "conflict" }
@@ -728,32 +730,56 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     return persistedVersion(writtenVersionOf(updated));
   },
 
-  saveTypeAndSummary: async (id, edits, seen) => {
+  saveTypeAndSummary: async (id, edits, opened, keep) => {
     if (blockIfUnlicensed()) return { status: "failed" };
-    const typeChanged = edits.type !== seen.type;
-    const summaryChanged =
-      edits.summary !== undefined && edits.summary !== (seen.summary ?? "");
-    if (!typeChanged && !summaryChanged) return { status: "saved", seen };
 
     const authority = captureMutationAuthority(
       getCurrentProjectId(),
       getCurrentProjectId,
     );
     const { projectId } = authority;
-    const patch =
-      edits.summary === undefined
-        ? { type: edits.type }
-        : { type: edits.type, summary: edits.summary };
-    let outcome: MutationOutcome<CodexEntryWriteResult | undefined>;
+    const patch: typeof edits = {};
+    if (edits.type !== undefined) patch.type = edits.type;
+    if (edits.summary !== undefined) patch.summary = edits.summary;
+    let outcome;
     try {
-      outcome = await runAuthoritativeMutation(authority, () =>
-        updateCodexEntry(projectId, id, patch, { baseVersion: seen.version }),
-      );
+      const save = runAuthoritativeMutation(authority, async () => {
+        let seen = opened;
+        // 通常保存は開いた版で書き、保持のときだけ最新の行を基準にする。
+        if (keep) {
+          const row = await getCodexEntry(projectId, id);
+          if (!row || !isCurrentMutationAuthority(authority)) return;
+          const { version, type, summary } = row;
+          seen = { version, type, summary };
+        }
+        const typeChanged =
+          patch.type !== undefined && patch.type !== seen.type;
+        const summaryChanged =
+          patch.summary !== undefined &&
+          patch.summary !==
+            (keep ? summaryDisplay(seen.summary) : (seen.summary ?? ""));
+        if (keep && !summaryChanged) delete patch.summary;
+        if (!typeChanged && !summaryChanged) {
+          return { status: "saved", seen } as const;
+        }
+
+        try {
+          const updated = await updateCodexEntry(projectId, id, patch, {
+            baseVersion: seen.version,
+            // 読込中に静止が始まっても、受付済みの保存を内側の判定で落とさない。
+            preexistingDraft: true,
+          });
+          return { updated, seen, typeChanged, summaryChanged };
+        } catch (error) {
+          if (error instanceof CodexVersionConflictError) {
+            return { status: "conflict" } as const;
+          }
+          throw error;
+        }
+      });
+      // 切替が読み取りを閉じる前に、更新側の再読込まで待たせる。
+      outcome = await trackPendingEditorWrite(save);
     } catch (error) {
-      if (error instanceof CodexVersionConflictError) {
-        codexEditConflictHandler(id);
-        return { status: "conflict" };
-      }
       toast.error(i18next.t("codex.store.updateFailed"));
       debugLog.error(
         "CodexStore",
@@ -762,13 +788,12 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       );
       return { status: "failed" };
     }
-    const updated = outcome.value;
-    if (!updated) return { status: "failed" };
+    if (outcome.value?.status) return outcome.value;
+    if (!outcome.value?.updated) return { status: "failed" };
+    const { updated, seen, typeChanged, summaryChanged } = outcome.value;
     const version = writtenVersionOf(updated);
     const { type, summary } =
-      updated.version === version
-        ? updated
-        : { type: edits.type, summary: edits.summary ?? seen.summary };
+      updated.version === version ? updated : { ...seen, ...patch };
     const nextSeen = { version, type, summary };
     const saved = { status: "saved", seen: nextSeen } as const;
 
@@ -799,11 +824,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const changedPatch: StructuralPatch = {};
     const undoPatch: StructuralPatch = {};
     if (typeChanged) {
-      changedPatch.type = edits.type;
+      changedPatch.type = patch.type;
       undoPatch.type = seen.type;
     }
     if (summaryChanged) {
-      changedPatch.summary = edits.summary;
+      changedPatch.summary = patch.summary;
       undoPatch.summary = seen.summary;
     }
 

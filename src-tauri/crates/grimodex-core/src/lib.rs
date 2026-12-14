@@ -1,13 +1,13 @@
 //! Lightweight shared primitives for Grimodex AI writes (no ort/lindera).
 
-pub const SCHEMA_VERSION: i32 = 55;
+pub const SCHEMA_VERSION: i32 = 56;
 /// Last *published* workspace schema (v2.0.10). Gate A2 release fixtures must
 /// stamp this marker — not [`PREVIOUS_COMPATIBLE_SCHEMA_VERSION`], which tracks
 /// the in-tree previous marker for open fast-path / Schema bump bookkeeping and
 /// can diverge from the physical seed after intermediate bumps (e.g. 3→4).
 pub const LAST_PUBLIC_RELEASE_SCHEMA_VERSION: i32 = 2;
-pub const PREVIOUS_COMPATIBLE_SCHEMA_VERSION: i32 = 54;
-pub const PREVIOUS_COMPATIBLE_TARGET_SCHEMA_VERSION: i32 = 55;
+pub const PREVIOUS_COMPATIBLE_SCHEMA_VERSION: i32 = 55;
+pub const PREVIOUS_COMPATIBLE_TARGET_SCHEMA_VERSION: i32 = 56;
 
 /// Commit a manually-opened transaction, rolling back if the COMMIT itself
 /// fails. On the shared single connection a failed COMMIT (deferred FK check,
@@ -44,6 +44,7 @@ pub mod codex_matching;
 mod codex_pm_domain;
 #[cfg_attr(not(test), allow(dead_code))]
 mod codex_pm_projection;
+pub mod codex_state_storage;
 pub mod contract_string;
 pub mod license;
 pub mod narrative_change_review;
@@ -52,6 +53,7 @@ pub mod narrative_identity_diff;
 pub mod narrative_ir;
 pub mod narrative_nir1;
 pub mod narrative_nir1_receipt;
+pub mod narrative_object_identity;
 pub mod narrative_project_scope_authority;
 pub mod narrative_scene_body_declaration;
 pub mod narrative_scene_scope;

@@ -76,7 +76,7 @@ fn lowercase_title(title: &str) -> String {
     title.to_lowercase()
 }
 
-fn normalize_title(title: &str) -> String {
+pub(super) fn normalize_title(title: &str) -> String {
     lowercase_title(&nfc_title(trim_title_edges(title)))
 }
 

@@ -53,6 +53,7 @@ vi.mock("@/features/foreshadow/authoritativeRows", () => ({
     publishAuthoritativeForeshadowRowsMock(...args),
 }));
 
+import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { updateCodexEntry } from "./api";
 import { CodexVersionConflictError } from "./occ";
 import { writtenVersionOf } from "./writtenVersion";
@@ -78,6 +79,7 @@ beforeEach(() => {
     undoJournalId: "native-journal",
     relatedForeshadows: [],
   });
+  vi.mocked(scheduleCodexIndex).mockClear();
   scheduleImeExportRefreshMock.mockReset();
   publishAuthoritativeForeshadowRowsMock.mockReset();
   selectQueue = [];
@@ -143,6 +145,15 @@ describe("updateCodexEntry OCC (base_version)", () => {
     });
     expect(Object.keys(result ?? {})).not.toContain("__writeReceipt");
     expect(JSON.stringify(result)).not.toContain("__writeReceipt");
+  });
+
+  it("種別だけの保存でも意味検索の再索引を予約する", async () => {
+    selectQueue.push(
+      [{ ...currentEntry, type: "character" }],
+      [{ ...currentEntry, type: "location", version: 3 }],
+    );
+    await updateCodexEntry("p", "e1", { type: "location" }, { baseVersion: 2 });
+    expect(scheduleCodexIndex).toHaveBeenCalledExactlyOnceWith("e1");
   });
 
   it("publishes linked Foreshadow dirty rows returned by the same native write", async () => {

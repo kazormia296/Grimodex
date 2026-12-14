@@ -65,6 +65,8 @@ export interface PhaseState {
       >
     >,
     opts?: {
+      /** 編集窓が下書きと照合した行。中央の editor の baseVersion とは別。 */
+      comparedRow?: CodexEntryPhase;
       baseVersion?: number;
       preexistingDraft?: boolean;
       /**
@@ -482,13 +484,16 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
 
   async updatePhase(id, data, opts) {
     const epoch = get().projectEpoch;
-    // Capture before-state of patched fields for undo
-    let before: CodexEntryPhase | undefined;
-    for (const phases of Object.values(get().phasesByEntry)) {
-      const found = phases.find((p) => p.id === id);
-      if (found) {
-        before = found;
-        break;
+    // 照合した行があれば、保存の版と Undo の元の値を両方そこから取る。
+    let before = opts?.comparedRow;
+    if (before && (before.id !== id || opts?.baseVersion !== undefined)) {
+      toast.error(i18next.t("phase.editConflict"));
+      return null;
+    }
+    if (!before) {
+      for (const phases of Object.values(get().phasesByEntry)) {
+        before = phases.find((p) => p.id === id);
+        if (before) break;
       }
     }
     if (!before && opts?.baseVersion === undefined) {

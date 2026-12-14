@@ -341,6 +341,7 @@
         "summary": "Summary",
         "save": "Save",
         "saving": "Saving…",
+        "conflict": "This content was changed by another operation. Reloading will discard your unsaved edits to it. Keeping your edits may overwrite this change when you save.",
         "saveFailed": "Could not save. Try again."
       },
       "ai": {
