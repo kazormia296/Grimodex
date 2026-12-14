@@ -105,7 +105,10 @@ export function PhoneCodexNavigator({
       if (summaryDraft !== summaryDisplay(seen.summary)) {
         edits.summary = summaryDraft;
       }
-      if (edits.type === undefined && edits.summary === undefined) return;
+      if (edits.type === undefined && edits.summary === undefined) {
+        if (action === "save") return;
+        action = "reload";
+      }
     }
     const requestGeneration = saveGenerationRef.current + 1;
     saveGenerationRef.current = requestGeneration;

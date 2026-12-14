@@ -730,10 +730,12 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       ],
     });
 
-    it.each([
+    const summaryCases = [
       [" 甲\r\n乙 ", " 甲\n乙 "],
       [markedSummary, "甲"],
-    ])(
+    ];
+
+    it.each(summaryCases)(
       "概要を平文で開き、種別だけの保存では生値を変えない (%#)",
       async (raw, plain) => {
         row = { ...initial, id: "plain", summary: raw };
@@ -781,20 +783,85 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       expect(row).toEqual({ ...outside, version: 4 });
     });
 
-    it("競合後に開いた値へ戻しても通常保存と submit では帯を閉じない", async () => {
+    it.each(summaryCases)(
+      "保持で最新の概要と表示が同じなら書き込まず履歴も作らない (%#)",
+      async (raw, plain) => {
+        await conflict();
+        edit(plain);
+        row = { ...row, version: 3, summary: raw };
+        read.release();
+        write.release();
+        await click(keep);
+        expectRead();
+        expect(updateCodexEntry).not.toHaveBeenCalled();
+        expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+        expect(summary()).toHaveValue(plain);
+        expect(screen.getByRole("combobox")).toHaveValue(row.type);
+        expect(screen.queryByRole("alert")).toBeNull();
+      },
+    );
+
+    it.each(summaryCases)(
+      "保持で最新の概要と表示が同じなら種別だけを書き、履歴にも概要を含めない (%#)",
+      async (raw, plain) => {
+        await conflict();
+        edit(plain);
+        changeType("location");
+        const outside = { ...row, version: 3, summary: raw };
+        row = outside;
+        read.release();
+        write.release();
+        await click(keep);
+        expectRead();
+        expect(updateCodexEntry).toHaveBeenCalledOnce();
+        expect(updateCodexEntry.mock.calls[0][2]).toStrictEqual({
+          type: "location",
+        });
+        expect(row).toEqual({ ...outside, type: "location", version: 4 });
+        expect(screen.queryByRole("alert")).toBeNull();
+        await act(async () => useGlobalHistoryStore.getState().undo());
+        expect(updateCodexEntry.mock.calls[1][2]).toStrictEqual({
+          type: outside.type,
+        });
+        expect(row).toEqual({ ...outside, version: 5 });
+      },
+    );
+
+    it("競合後に両欄を戻すと submit では帯を残し、保持で最新の行に追従する", async () => {
       await conflict();
+      changeType("location");
       edit(initial.summary);
+      changeType(initial.type);
       expect(button("保存")).toBeDisabled();
       fireEvent.submit(button("保存").closest("form")!);
-      await click(keep);
       expect(getCodexEntry).not.toHaveBeenCalled();
       expect(updateCodexEntry).not.toHaveBeenCalled();
       expect(button(keep)).toBeEnabled();
       expect(screen.getByRole("alert")).toBeInTheDocument();
-      read.release();
-      await click(reload);
-      expect(summary()).toHaveValue(row.summary);
+      row = { ...row, version: 3, type: "new", summary: markedSummary };
+      await click(keep);
+      expect(button("保存")).toBeDisabled();
+      await act(async () => read.release());
+      expectRead();
+      expect(updateCodexEntry).not.toHaveBeenCalled();
+      expect(summary()).toHaveValue("甲");
+      expect(screen.getByRole("combobox")).toHaveValue(row.type);
       expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("競合後に両欄を戻して保持し、読めなければ帯を残す", async () => {
+      await conflict();
+      changeType("location");
+      edit(initial.summary);
+      changeType(initial.type);
+      getCodexEntry.mockRejectedValueOnce(new Error("load failed"));
+      await click(keep);
+      expectRead();
+      expect(updateCodexEntry).not.toHaveBeenCalled();
+      expect(button(keep)).toBeEnabled();
+      expect(screen.getByText(/ほかの操作で変更/)).toBeInTheDocument();
+      expect(summary()).toHaveValue(initial.summary);
+      expect(screen.getByRole("combobox")).toHaveValue(initial.type);
     });
 
     it("登録済みの種別を選んでも元の未登録の種別に戻せる", () => {

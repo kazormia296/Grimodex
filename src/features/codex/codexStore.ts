@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { toast } from "sonner";
 import i18next from "i18next";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { announce } from "@/lib/a11y/announcer";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
@@ -751,7 +752,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         const typeChanged =
           patch.type !== undefined && patch.type !== seen.type;
         const summaryChanged =
-          patch.summary !== undefined && patch.summary !== (seen.summary ?? "");
+          patch.summary !== undefined &&
+          patch.summary !==
+            (keep ? summaryDisplay(seen.summary) : (seen.summary ?? ""));
+        if (keep && !summaryChanged) delete patch.summary;
         if (!typeChanged && !summaryChanged) {
           return { status: "saved", seen } as const;
         }
