@@ -100,6 +100,7 @@ import {
   CodexContextReadError,
   orderEntriesByIds,
   recheckCodexContextModes,
+  recordCodexContextModes,
   rereadCodexContext,
   stripCodexContent,
   toCodexContextIndexEntries,
@@ -548,6 +549,7 @@ export async function collectSceneContext(
   const indexEntries = toCodexContextIndexEntries(allMetadata);
   const { resolved: resolvedIndexById, phases: indexPhases } =
     await resolveEntriesForContext(indexEntries, temporalAnchor, request, deps);
+  const reads = recordCodexContextModes(indexEntries, resolvedIndexById);
   if (AGENT_RUN_NOTIFY_ENABLED)
     deps.injectionExposure?.read(indexEntries, resolvedIndexById, indexPhases);
   const effectiveIndexEntries: CodexContextIndexEntry[] = indexEntries.map(
@@ -874,6 +876,7 @@ export async function collectSceneContext(
       : entry;
   });
   assertCodexContextModes(effectiveIndexById, effectiveEntries);
+  recordCodexContextModes(loadedEntries, resolvedById, reads);
   const contextTemporalBySourceId = indexContextTemporalBySourceId;
   const effectiveEntryById = new Map(
     effectiveEntries.map((entry) => [entry.id, entry]),
@@ -1644,7 +1647,7 @@ export async function collectSceneContext(
   );
   await recheckCodexContextModes(
     request.projectId,
-    effectiveIndexById,
+    reads,
     async () =>
       prefetchedEntries
         ? allMetadata

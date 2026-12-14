@@ -14,7 +14,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { AiProvider } from "@/features/chat/types";
 import { AbConfigForm } from "./AbConfigForm";
 import { AbComparePanel, type AbCompareColumnView } from "./AbComparePanel";
-import { useAbComparison } from "./useAbComparison";
+import { currentAbSettingsAuthority, useAbComparison } from "./useAbComparison";
 import { createChatAbDispatcher } from "./abDispatchers";
 import {
   createBaselineSlot,
@@ -161,6 +161,7 @@ export function AbChatDialog({
     pendingRun.current = token;
     setPending(true);
     try {
+      const settingsAuthority = currentAbSettingsAuthority();
       let prompt: string | undefined;
       try {
         if (isConversationCurrent()) prompt = await rebuildPrompt();
@@ -168,17 +169,26 @@ export function AbChatDialog({
         // 再取得できない場合も不一致と同じ扱いにする。
       }
       if (pendingRun.current !== token) return;
-      if (prompt !== basePrompt || !isConversationCurrent()) {
+      if (
+        prompt !== basePrompt ||
+        !isConversationCurrent() ||
+        currentAbSettingsAuthority() !== settingsAuthority
+      ) {
         toast.error(t("abTest.buildPromptFailed"));
         return;
       }
-      await run(
+      const result = await run(
         { messages: [{ role: "user", content: basePrompt }] },
         slots.map((s) => ({
           id: s.id,
           config: normalizeAbConfig(s.config, true),
         })),
+        settingsAuthority,
+        () => pendingRun.current === token && isConversationCurrent(),
       );
+      if (result === "mismatch" && pendingRun.current === token) {
+        toast.error(t("abTest.buildPromptFailed"));
+      }
     } finally {
       if (pendingRun.current === token) clearPendingRun();
     }

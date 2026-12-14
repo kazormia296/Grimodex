@@ -73,6 +73,7 @@ import {
   CodexContextReadError,
   orderEntriesByIds,
   recheckCodexContextModes,
+  recordCodexContextModes,
   rereadCodexContext,
   stripCodexContent,
   toCodexContextIndexEntries,
@@ -652,6 +653,10 @@ export async function collectNonSceneContext(
     request,
     deps,
   );
+  const reads = recordCodexContextModes(
+    indexEntries,
+    resolvedIndexContexts.resolvedById,
+  );
   if (AGENT_RUN_NOTIFY_ENABLED)
     deps.injectionExposure?.read(
       indexEntries,
@@ -778,6 +783,7 @@ export async function collectNonSceneContext(
         : entry;
     });
     assertCodexContextModes(effectiveIndexById, effective);
+    recordCodexContextModes(entries, resolved.resolvedById, reads);
     const byId = new Map(effective.map((entry) => [entry.id, entry] as const));
     return { effective, byId, resolved };
   };
@@ -1358,7 +1364,7 @@ export async function collectNonSceneContext(
 
   await recheckCodexContextModes(
     request.projectId,
-    effectiveIndexById,
+    reads,
     () => deps.listCodexContextMetadata(request.projectId),
     async (entries) =>
       (await resolveEntriesForContext(entries, temporalAnchor, request, deps))

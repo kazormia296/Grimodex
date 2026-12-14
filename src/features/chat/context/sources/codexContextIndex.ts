@@ -3,6 +3,9 @@ import type {
   CodexContextMetadataEntry,
 } from "@/features/codex/api";
 import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
+import { CodexContextReadError } from "../codexContextReadError";
+
+export { CodexContextReadError };
 
 const EMPTY_CODEX_CONTENT = "{}";
 
@@ -30,8 +33,6 @@ export function toCodexContextIndexEntries(
   return entries.map(toCodexContextIndexEntry);
 }
 
-export class CodexContextReadError extends Error {}
-
 export async function rereadCodexContext<T>(
   read: () => Promise<T>,
 ): Promise<T> {
@@ -42,11 +43,29 @@ export async function rereadCodexContext<T>(
   }
 }
 
-type ResolvedModes = ReadonlyMap<string, { contextMode: string }>;
+type ResolvedModes = ReadonlyMap<
+  string,
+  { contextMode: string; appliedPhaseIds: readonly string[] }
+>;
+
+export function recordCodexContextModes(
+  entries: readonly CodexContextEntry[],
+  resolved: ResolvedModes,
+  reads = new Map<string, Set<string>>(),
+) {
+  for (const entry of entries) {
+    const state = resolved.get(entry.id);
+    if (isCodexContextModeHiddenFromAi((state ?? entry).contextMode)) continue;
+    const applied = reads.get(entry.id) ?? new Set<string>();
+    for (const id of state?.appliedPhaseIds ?? []) applied.add(id);
+    reads.set(entry.id, applied);
+  }
+  return reads;
+}
 
 export function recheckCodexContextModes(
   projectId: string,
-  indexById: ReadonlyMap<string, CodexContextIndexEntry>,
+  reads: ReadonlyMap<string, ReadonlySet<string>>,
   read: () => Promise<CodexContextMetadataEntry[]>,
   resolve: (entries: CodexContextIndexEntry[]) => Promise<ResolvedModes>,
 ): Promise<void> {
@@ -55,23 +74,33 @@ export function recheckCodexContextModes(
     if (entries.some((entry) => entry.projectId !== projectId)) {
       throw new CodexContextReadError();
     }
-    assertCodexContextModes(indexById, entries, await resolve(entries));
+    const resolved = await resolve(entries);
+    for (const entry of entries) {
+      const expected = reads.get(entry.id);
+      if (!expected) continue;
+      const state = resolved.get(entry.id);
+      if (isCodexContextModeHiddenFromAi((state ?? entry).contextMode)) {
+        throw new CodexContextReadError();
+      }
+      if (!expected.size) continue;
+      const applied = new Set(state?.appliedPhaseIds);
+      for (const id of expected) {
+        if (!applied.has(id)) throw new CodexContextReadError();
+      }
+    }
   });
 }
 
 export function assertCodexContextModes(
   indexById: ReadonlyMap<string, CodexContextIndexEntry>,
   entries: readonly CodexContextEntry[],
-  resolved?: ResolvedModes,
 ): void {
   for (const entry of entries) {
     const indexed = indexById.get(entry.id);
     if (
       indexed &&
       !isCodexContextModeHiddenFromAi(indexed.contextMode) &&
-      isCodexContextModeHiddenFromAi(
-        (resolved?.get(entry.id) ?? entry).contextMode,
-      )
+      isCodexContextModeHiddenFromAi(entry.contextMode)
     ) {
       throw new CodexContextReadError();
     }
