@@ -980,8 +980,37 @@ describe("終了の問い合わせ（windows.ts ↔ preload）", () => {
     }
   });
 
+  function expectWaiting({
+    win,
+    event,
+    reply,
+  }: ReturnType<typeof pendingPanel>) {
+    expect(win.isDestroyed()).toBe(false);
+    expect(event.sender.send).toHaveBeenCalledExactlyOnceWith(
+      IPC.closeRequested,
+      { requestId: reply.requestId, phase: "request" },
+    );
+  }
+
+  function approveWaiting({
+    win,
+    event,
+    reply,
+  }: ReturnType<typeof pendingPanel>) {
+    ipcMain.emit(IPC.closeReply, event, reply);
+    expect(event.sender.send).toHaveBeenCalledTimes(2);
+    expect(event.sender.send).toHaveBeenLastCalledWith(IPC.closeRequested, {
+      requestId: reply.requestId,
+      phase: "continue",
+    });
+    ipcMain.emit(IPC.closeReply, event, { ...reply, phase: "continue" });
+    finish(win, reply.requestId);
+    expect(win.isDestroyed()).toBe(true);
+  }
+
   it("不正な形・別番号・主文書以外の返事では待機を消費しない", () => {
-    const { win, event, reply } = pendingPanel("panel-invalid");
+    const panel = pendingPanel("panel-invalid");
+    const { event, reply } = panel;
     const { requestId, phase } = reply;
     for (const payload of [
       null,
@@ -997,33 +1026,33 @@ describe("終了の問い合わせ（windows.ts ↔ preload）", () => {
       { ...reply, phase: null, veto: true },
     ]) {
       ipcMain.emit(IPC.closeReply, event, payload);
-      expect(win.isDestroyed()).toBe(false);
+      expectWaiting(panel);
     }
     ipcMain.emit(IPC.closeReply, event, reply, false);
+    expectWaiting(panel);
     ipcMain.emit(IPC.closeReply, { ...event, senderFrame: null }, reply);
+    expectWaiting(panel);
     ipcMain.emit(
       IPC.closeReply,
       { ...event, senderFrame: { detached: false } },
       reply,
     );
+    expectWaiting(panel);
     event.senderFrame.detached = true;
     ipcMain.emit(IPC.closeReply, event, reply);
+    expectWaiting(panel);
     event.senderFrame.detached = false;
-    expect(win.isDestroyed()).toBe(false);
-    approve(win);
-    expect(win.isDestroyed()).toBe(true);
+    approveWaiting(panel);
   });
 
   it("同時に待つ別窓の番号ではどちらも閉じない", () => {
     const a = pendingPanel("panel-a");
     const b = pendingPanel("panel-b");
     ipcMain.emit(IPC.closeReply, b.event, a.reply);
-    expect(a.win.isDestroyed()).toBe(false);
-    expect(b.win.isDestroyed()).toBe(false);
-    for (const { win } of [a, b]) {
-      approve(win);
-      expect(win.isDestroyed()).toBe(true);
-    }
+    expectWaiting(a);
+    expectWaiting(b);
+    approveWaiting(a);
+    approveWaiting(b);
   });
 
   it("同じ主フレームでも文書が交替したら旧要求への返事を捨て、期限が来ても閉じない", async () => {
