@@ -209,7 +209,9 @@ export function currentNir1LocalPurposeGate(
   const gate = nir1LocalPurposeGate(project, purpose);
   if (
     gate.presentation === "enabled" &&
-    NIR1_LOCAL_PURPOSE_ITEMS[purpose].some(isAiFeatureBlockedByPolicy)
+    NIR1_LOCAL_PURPOSE_ITEMS[purpose].some((feature) =>
+      isAiFeatureBlockedByPolicy(feature),
+    )
   ) {
     return { presentation: "hidden", reason: "NIR1_LOCAL_POLICY_DENIED" };
   }

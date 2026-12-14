@@ -24,6 +24,11 @@
       "kind": "producer-declared-object-key",
       "objects": [
         {
+          "materialKind": "event",
+          "keyTemplate": "chronicle-event:{event_id}",
+          "sourceColumn": "events.id"
+        },
+        {
           "materialKind": "phase",
           "keyTemplate": "codex-phase:{phase_id}",
           "sourceColumn": "codex_entry_phases.id"

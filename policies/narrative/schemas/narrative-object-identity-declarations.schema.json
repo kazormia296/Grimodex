@@ -65,6 +65,7 @@
           "enum": [
             "entity",
             "relation",
+            "event",
             "phase",
             "state-change"
           ]
