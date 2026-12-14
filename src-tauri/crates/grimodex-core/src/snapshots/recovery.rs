@@ -7,6 +7,7 @@ fn unique_journal_spans<T: PartialEq>(
     conn: &Connection,
     entry_id: &str,
     version: Option<i64>,
+    restore_sequence: Option<i64>,
     select: impl Fn(&Value, Vec<AuthorshipSpanSnap>) -> Option<T>,
 ) -> anyhow::Result<Option<T>> {
     let (project, summary): (String, Option<String>) = conn.query_row(
@@ -16,16 +17,24 @@ fn unique_journal_spans<T: PartialEq>(
     )?;
     let summary = serde_json::json!(summary);
     // 削除の写し自体は本文行を持たない。時刻だけを探す場合はその概要も使える。
+    // 再生や旧記録の後付け取引ではなく、journal 自身が指す元の書込みだけで比べる。
     let mut stmt = conn.prepare(
-        "SELECT before_json FROM undo_journal
-         WHERE project_id = ?1 AND entity_kind = 'codex_entry' AND entity_id = ?2
-           AND before_json IS NOT NULL AND (?3 IS NULL OR (base_version = ?3 AND op_kind != 'delete'))
+        "WITH eligible AS NOT MATERIALIZED (
+             SELECT * FROM undo_journal j
+              WHERE j.project_id = ?1 AND j.entity_kind = 'codex_entry' AND j.entity_id = ?2
+                AND (?4 IS NULL OR EXISTS (
+                    SELECT 1 FROM narrative_change_transactions t
+                     WHERE t.project_id = j.project_id AND t.undo_journal_id = j.id
+                       AND t.source_change_event_uid = j.change_event_uid
+                       AND t.cause_kind = 'forward' AND t.source_change_event_sequence > ?4))
+         )
+         SELECT before_json FROM eligible
+          WHERE before_json IS NOT NULL AND (?3 IS NULL OR (base_version = ?3 AND op_kind != 'delete'))
          UNION ALL
-         SELECT after_json FROM undo_journal
-         WHERE project_id = ?1 AND entity_kind = 'codex_entry' AND entity_id = ?2
-           AND after_json IS NOT NULL AND (?3 IS NULL OR result_version = ?3)",
+         SELECT after_json FROM eligible
+          WHERE after_json IS NOT NULL AND (?3 IS NULL OR result_version = ?3)",
     )?;
-    let mut rows = stmt.query(params![project, entry_id, version])?;
+    let mut rows = stmt.query(params![project, entry_id, version, restore_sequence])?;
     let mut found = None;
     while let Some(row) = rows.next()? {
         let Ok(raw) = serde_json::from_str::<Value>(&row.get::<_, String>(0)?) else {
@@ -56,13 +65,14 @@ pub(super) fn recover_summary_times(
     conn: &Connection,
     entry_id: &str,
     spans: &mut [AuthorshipSpanSnap],
+    restore_sequence: Option<i64>,
 ) -> anyhow::Result<()> {
     let mut expected: Vec<_> = spans.iter().filter(|s| s.is_summary()).cloned().collect();
     for row in &mut expected {
         row.timestamp = None;
     }
     // 本文だけの更新を挟むと元時刻は別の版にしか残らない。行順も含めて照合する。
-    let times = unique_journal_spans(conn, entry_id, None, |_, mut rows| {
+    let times = unique_journal_spans(conn, entry_id, None, restore_sequence, |_, mut rows| {
         rows.retain(AuthorshipSpanSnap::is_summary);
         let times = rows.iter_mut().map(|row| row.timestamp.take()).collect::<Option<Vec<_>>>()?;
         (rows == expected).then_some(times)
@@ -80,6 +90,7 @@ pub fn restore_deleted_codex_spans(
     entry_id: &str,
     entry: &Value,
     base_version: i64,
+    restore_sequence: Option<i64>,
 ) -> anyhow::Result<()> {
     let recorded = entry.get("authorshipSpans");
     let mut spans: Vec<AuthorshipSpanSnap> = match recorded {
@@ -88,7 +99,7 @@ pub fn restore_deleted_codex_spans(
         None => Vec::new(),
     };
     spans.retain(AuthorshipSpanSnap::is_summary);
-    let extra = unique_journal_spans(conn, entry_id, Some(base_version), |snap, mut rows| {
+    let extra = unique_journal_spans(conn, entry_id, Some(base_version), restore_sequence, |snap, mut rows| {
         if snap.get("content")? != entry.get("content")?
             || snap.get("summary") != entry.get("summary")
         {
@@ -103,7 +114,7 @@ pub fn restore_deleted_codex_spans(
         spans.extend(extra);
     }
     if !spans.is_empty() {
-        replace_codex_authorship_spans(conn, entry_id, spans, true, true)?;
+        replace_codex_authorship_spans(conn, entry_id, spans, true, true, restore_sequence)?;
     }
     Ok(())
 }

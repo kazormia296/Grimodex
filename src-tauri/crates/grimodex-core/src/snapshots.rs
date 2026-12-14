@@ -169,8 +169,9 @@ pub fn restore_codex_authorship_spans(
     conn: &Connection,
     entry_id: &str,
     snap: &Value,
+    restore_sequence: Option<i64>,
 ) -> anyhow::Result<()> {
-    restore_codex_span_changes(conn, entry_id, None, snap, false)
+    restore_codex_span_changes(conn, entry_id, None, snap, false, restore_sequence)
 }
 
 fn recorded_spans(snap: &Value) -> anyhow::Result<Vec<AuthorshipSpanSnap>> {
@@ -226,11 +227,14 @@ pub fn restore_codex_span_changes(
     source: Option<&Value>,
     target: &Value,
     summary_only: bool,
+    restore_sequence: Option<i64>,
 ) -> anyhow::Result<()> {
     if !codex_snapshot_spans_usable(conn, entry_id, target)? {
         let summary = codex_summary(target);
         if source.is_some_and(|from| codex_summary(from) != summary) {
-            restore_unknown_codex_authorship_spans(conn, entry_id, summary, None, true, false)?;
+            restore_unknown_codex_authorship_spans(
+                conn, entry_id, summary, None, true, false, restore_sequence,
+            )?;
         }
         return Ok(());
     }
@@ -255,7 +259,7 @@ pub fn restore_codex_span_changes(
             summary = codex_summary(from) != codex_summary(target);
         }
     }
-    replace_codex_authorship_spans(conn, entry_id, spans, summary, body)
+    replace_codex_authorship_spans(conn, entry_id, spans, summary, body, restore_sequence)
 }
 
 pub(crate) fn restore_unknown_codex_authorship_spans(
@@ -265,6 +269,7 @@ pub(crate) fn restore_unknown_codex_authorship_spans(
     content: Option<&str>,
     summary_changed: bool,
     body_changed: bool,
+    restore_sequence: Option<i64>,
 ) -> anyhow::Result<()> {
     let plain = summary.filter(|s| summary_changed && !crate::summary_document::is_summary_document(s));
     let spans = [
@@ -283,7 +288,7 @@ pub(crate) fn restore_unknown_codex_authorship_spans(
         trace_id: None,
     })
     .collect();
-    replace_codex_authorship_spans(conn, entry_id, spans, summary_changed, body_changed)
+    replace_codex_authorship_spans(conn, entry_id, spans, summary_changed, body_changed, restore_sequence)
 }
 
 fn replace_codex_authorship_spans(
@@ -292,12 +297,13 @@ fn replace_codex_authorship_spans(
     mut spans: Vec<AuthorshipSpanSnap>,
     summary: bool,
     body: bool,
+    restore_sequence: Option<i64>,
 ) -> anyhow::Result<()> {
     if !summary && !body {
         return Ok(());
     }
     if summary && spans.iter().any(|s| s.is_summary() && s.timestamp.is_none()) {
-        recovery::recover_summary_times(conn, entry_id, &mut spans)?;
+        recovery::recover_summary_times(conn, entry_id, &mut spans, restore_sequence)?;
     }
     conn.execute(
         "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL

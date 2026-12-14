@@ -32,7 +32,8 @@ use crate::idempotency::{
 };
 use crate::narrative_extraction::change_feed::{
     append_canonical_and_narrative_change_in_tx, append_narrative_change_transaction_in_tx,
-    event_from_undo_journal_row, narrative_snapshot_digest, require_replay_lineage_in_project,
+    event_from_undo_journal_row, latest_codex_restore_sequence, narrative_snapshot_digest,
+    require_replay_lineage_in_project,
     transaction_id_for_undo_journal, AppendCanonicalNarrativeChangeResult,
     AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind, NarrativeChangeEventInput,
     NarrativeChangeOrigin,
@@ -1823,7 +1824,9 @@ fn apply_renderer_codex_create_fields(
         )?;
         created.after_snapshot = collect_codex_entry_snapshot(conn, entry_id)?;
         check_replay_visibility(&target, &created.after_snapshot, "hidden")?;
-        grimodex_core::snapshots::restore_codex_span_changes(conn, entry_id, None, &target, true)?;
+        grimodex_core::snapshots::restore_codex_span_changes(
+            conn, entry_id, None, &target, true, latest_codex_restore_sequence(conn, project_id)?,
+        )?;
     } else {
         let after_json = grimodex_core::undo_journal::codex_update_after_snapshot(
             conn,
@@ -3035,7 +3038,9 @@ fn restore_deleted_codex_entry_from_snapshot(
         )?;
     }
     // Phase を戻してから、所有範囲の分かる写しだけを使う。
-    grimodex_core::snapshots::restore_deleted_codex_spans(conn, entry_id, entry, base_version)?;
+    grimodex_core::snapshots::restore_deleted_codex_spans(
+        conn, entry_id, entry, base_version, latest_codex_restore_sequence(conn, project_id)?,
+    )?;
     for detail in &cascade.details {
         conn.execute(
             "INSERT INTO codex_detail_values
@@ -4389,6 +4394,7 @@ fn agent_codex_update_internal(
                 check_replay_visibility(&target, &patched.after_snapshot, previous_mode)?;
                 grimodex_core::snapshots::restore_codex_span_changes(
                     conn, &payload.entry_id, Some(&source), &target, true,
+                    latest_codex_restore_sequence(conn, &payload.project_id)?,
                 )?;
                 advance_codex_replay_token(
                     conn, &payload.project_id, &payload.entry_id, token, patched.version, Some(&undo_id),
@@ -6356,13 +6362,18 @@ fn replay_undo_journal_via_core_in_tx(
         // 項目を消す前に、まだ付いている初期タグを控える。
         replay_codex_tag_delta_in_tx(conn, row, false)?;
     }
+    let restore_sequence = if guarded {
+        latest_codex_restore_sequence(conn, project_id)?
+    } else {
+        None
+    };
     match direction {
-        "undo" => {
-            grimodex_core::undo_journal::revert_undo_journal_in_tx(conn, project_id, journal_id)?
-        }
-        "redo" => {
-            grimodex_core::undo_journal::apply_undo_journal_in_tx(conn, project_id, journal_id)?
-        }
+        "undo" => grimodex_core::undo_journal::revert_undo_journal_in_tx(
+            conn, project_id, journal_id, restore_sequence,
+        )?,
+        "redo" => grimodex_core::undo_journal::apply_undo_journal_in_tx(
+            conn, project_id, journal_id, restore_sequence,
+        )?,
         other => anyhow::bail!("invalid undo direction: {other}"),
     }
     let Some((before_type, pov_scene_ids)) = before else {
@@ -11812,6 +11823,7 @@ pub fn agent_event_relation_mutate_with_authority_impl(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod snapshot_reach;
     mod summary_history;
 
     use super::*;

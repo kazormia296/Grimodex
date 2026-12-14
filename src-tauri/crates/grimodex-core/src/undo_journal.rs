@@ -321,11 +321,12 @@ fn restore_codex_entry_fields(
     conn: &Connection,
     source: &serde_json::Value,
     snap: &serde_json::Value,
-    entity_id: &str,
-    project_id: &str,
+    row: &UndoJournalRow,
     replay_version: i64,
     expected_current_version: i64,
+    restore_sequence: Option<i64>,
 ) -> anyhow::Result<()> {
+    let (entity_id, project_id) = (row.entity_id.as_str(), row.project_id.as_str());
     validate_codex_snapshot_identity(conn, snap, entity_id, project_id)?;
     let entry_type = snap["type"].as_str();
     let name = snap["name"].as_str().unwrap_or("");
@@ -395,11 +396,13 @@ fn restore_codex_entry_fields(
         let summary_changed = live_summary.as_deref() != summary;
         if summary_changed || !same_content {
             restore_unknown_codex_authorship_spans(
-                conn, entity_id, summary, Some(content), summary_changed, !same_content,
+                conn, entity_id, summary, Some(content), summary_changed, !same_content, restore_sequence,
             )?;
         }
     } else {
-        crate::snapshots::restore_codex_span_changes(conn, entity_id, Some(source), snap, false)?;
+        crate::snapshots::restore_codex_span_changes(
+            conn, entity_id, Some(source), snap, false, restore_sequence,
+        )?;
     }
     Ok(())
 }
@@ -447,6 +450,7 @@ fn insert_codex_from_snap(
     entity_id: &str,
     project_id: &str,
     replay_version: i64,
+    restore_sequence: Option<i64>,
 ) -> anyhow::Result<()> {
     validate_codex_snapshot_identity(conn, snap, entity_id, project_id)?;
     let existing: i64 = conn.query_row(
@@ -507,7 +511,7 @@ fn insert_codex_from_snap(
         "codex entry '{}' was not restored",
         entity_id
     );
-    restore_codex_authorship_spans(conn, entity_id, snap)?;
+    restore_codex_authorship_spans(conn, entity_id, snap, restore_sequence)?;
     Ok(())
 }
 
@@ -914,6 +918,7 @@ pub fn revert_undo_journal_in_tx(
     conn: &Connection,
     project_id: &str,
     journal_id: &str,
+    restore_sequence: Option<i64>,
 ) -> anyhow::Result<()> {
     let row = load_undo_journal(conn, project_id, journal_id)?;
     match row.entity_kind.as_str() {
@@ -943,10 +948,10 @@ pub fn revert_undo_journal_in_tx(
                     conn,
                     &checked_agent_codex_source(conn, &row, true)?,
                     &snap,
-                    &row.entity_id,
-                    project_id,
+                    &row,
                     replay_version,
                     row.result_version,
+                    restore_sequence,
                 )?;
                 advance_codex_journal_state_token(
                     conn,
@@ -967,7 +972,7 @@ pub fn revert_undo_journal_in_tx(
                     .ok_or_else(|| anyhow::anyhow!("revert delete: missing before_json"))?;
                 let snap: serde_json::Value = serde_json::from_str(before)?;
                 let replay_version = next_codex_replay_version(row.base_version, "undo delete")?;
-                insert_codex_from_snap(conn, &snap, &row.entity_id, project_id, replay_version)?;
+                insert_codex_from_snap(conn, &snap, &row.entity_id, project_id, replay_version, restore_sequence)?;
                 advance_codex_journal_state_token(
                     conn,
                     project_id,
@@ -1130,6 +1135,7 @@ pub fn apply_undo_journal_in_tx(
     conn: &Connection,
     project_id: &str,
     journal_id: &str,
+    restore_sequence: Option<i64>,
 ) -> anyhow::Result<()> {
     let row = load_undo_journal(conn, project_id, journal_id)?;
     match row.entity_kind.as_str() {
@@ -1141,7 +1147,7 @@ pub fn apply_undo_journal_in_tx(
                     .ok_or_else(|| anyhow::anyhow!("apply create: missing after_json"))?;
                 let snap: serde_json::Value = serde_json::from_str(after)?;
                 let replay_version = next_codex_replay_version(row.result_version, "redo create")?;
-                insert_codex_from_snap(conn, &snap, &row.entity_id, project_id, replay_version)?;
+                insert_codex_from_snap(conn, &snap, &row.entity_id, project_id, replay_version, restore_sequence)?;
                 if snap.get("authorshipSpans").is_none() {
                     restore_unknown_codex_authorship_spans(
                         conn,
@@ -1150,6 +1156,7 @@ pub fn apply_undo_journal_in_tx(
                         snap["content"].as_str(),
                         true,
                         true,
+                        restore_sequence,
                     )?;
                 }
                 advance_codex_journal_state_token(
@@ -1171,10 +1178,10 @@ pub fn apply_undo_journal_in_tx(
                     conn,
                     &checked_agent_codex_source(conn, &row, false)?,
                     &snap,
-                    &row.entity_id,
-                    project_id,
+                    &row,
                     replay_version,
                     row.base_version,
+                    restore_sequence,
                 )?;
                 advance_codex_journal_state_token(
                     conn,
@@ -1545,7 +1552,7 @@ mod tests {
         )
         .unwrap();
 
-        revert_undo_journal_in_tx(&conn, "p1", "j1").unwrap();
+        revert_undo_journal_in_tx(&conn, "p1", "j1", None).unwrap();
 
         let (entry_type, name, version): (String, String, i64) = conn
             .query_row(
@@ -1565,7 +1572,7 @@ mod tests {
             .iter()
             .any(|s| s.model.as_deref() == Some(LANE_SUMMARY_MODEL) && s.to_pos == 8));
 
-        apply_undo_journal_in_tx(&conn, "p1", "j1").unwrap();
+        apply_undo_journal_in_tx(&conn, "p1", "j1", None).unwrap();
         let (entry_type, name, version): (String, String, i64) = conn
             .query_row(
                 "SELECT type, name, version FROM codex_entries WHERE id = ?1",
@@ -1632,7 +1639,7 @@ mod tests {
         )
         .unwrap();
 
-        revert_undo_journal_in_tx(&conn, "p1", "j2").unwrap();
+        revert_undo_journal_in_tx(&conn, "p1", "j2", None).unwrap();
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM snippets WHERE id = ?1",
@@ -1642,7 +1649,7 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0);
 
-        apply_undo_journal_in_tx(&conn, "p1", "j2").unwrap();
+        apply_undo_journal_in_tx(&conn, "p1", "j2", None).unwrap();
         let title: String = conn
             .query_row(
                 "SELECT title FROM snippets WHERE id = ?1",
