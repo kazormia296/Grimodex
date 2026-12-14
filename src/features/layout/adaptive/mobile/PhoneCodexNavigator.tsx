@@ -1,11 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-export interface PhoneCodexEntry {
+interface Seen {
+  version: number;
+  type: string;
+  summary: string | null;
+}
+
+function seenOf({ version, type, summary }: Seen): Seen {
+  return { version, type, summary };
+}
+
+export interface PhoneCodexEntry extends Seen {
   id: string;
   name: string;
-  type: string;
-  summary?: string;
 }
 
 export interface PhoneCodexEntryType {
@@ -24,10 +32,17 @@ interface Props {
   selectedEntryId?: string | null;
   onSelectEntry?: (entryId: string) => void;
   onClearSelection?: () => void;
+  onLoadEntry?: (entryId: string) => Promise<Seen | undefined>;
   onSaveEntry?: (
     entryId: string,
     edits: PhoneCodexEntryEdits,
-  ) => Promise<boolean | void> | boolean | void;
+    seen: Seen,
+    keep?: boolean,
+  ) => Promise<
+    | { status: "saved"; seen: Seen }
+    | { status: "conflict" }
+    | { status: "failed" }
+  >;
   readOnly?: boolean;
 }
 
@@ -37,6 +52,7 @@ export function PhoneCodexNavigator({
   selectedEntryId,
   onSelectEntry,
   onClearSelection,
+  onLoadEntry,
   onSaveEntry,
   readOnly = false,
 }: Props) {
@@ -44,7 +60,10 @@ export function PhoneCodexNavigator({
   const [localSelectedId, setLocalSelectedId] = useState<string | null>(null);
   const [typeDraft, setTypeDraft] = useState("");
   const [summaryDraft, setSummaryDraft] = useState("");
+  const [seen, setSeen] = useState<Seen | null>(null);
+  const [conflict, setConflict] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [saveError, setSaveError] = useState(false);
   const isControlled = selectedEntryId !== undefined;
   const selectedId = isControlled ? selectedEntryId : localSelectedId;
@@ -62,14 +81,21 @@ export function PhoneCodexNavigator({
 
   useEffect(() => {
     const current = selectedRef.current;
+    setSeen(current && seenOf(current));
+    setConflict(false);
     setTypeDraft(current?.type ?? "");
     setSummaryDraft(current?.summary ?? "");
     setSaving(false);
     setSaveError(false);
+    return () => {
+      saveGenerationRef.current += 1;
+    };
   }, [selectedId]);
 
-  const saveEdits = async (): Promise<void> => {
-    if (!selected || !onSaveEntry || readOnly || savingRef.current) return;
+  const saveEdits = async (action: "save" | "keep" | "reload" = "save") => {
+    if (!selected || !seen || !onSaveEntry || savingRef.current) return;
+    if (readOnly && action !== "reload") return;
+    if (conflict && action === "save") return;
     const entryId = selected.id;
     const edits = {
       type: typeDraft,
@@ -79,44 +105,46 @@ export function PhoneCodexNavigator({
     saveGenerationRef.current = requestGeneration;
     savingRef.current = true;
     setSaving(true);
+    setReloading(action === "reload");
     setSaveError(false);
+    const isCurrent = () =>
+      saveGenerationRef.current === requestGeneration &&
+      selectedIdRef.current === entryId;
     try {
-      const saved = await onSaveEntry(entryId, edits);
-      if (
-        saveGenerationRef.current !== requestGeneration ||
-        selectedIdRef.current !== entryId
-      ) {
+      if (action === "reload") {
+        const row = await onLoadEntry?.(entryId);
+        if (!isCurrent()) return;
+        if (!row) return setSaveError(true);
+        setSeen(seenOf(row));
+        setTypeDraft(row.type);
+        setSummaryDraft(row.summary ?? "");
+        setConflict(false);
         return;
       }
-      if (saved === false) {
-        setSaveError(true);
-        return;
-      }
+      const result = await onSaveEntry(entryId, edits, seen, action === "keep");
+      if (!isCurrent()) return;
+      if (result.status === "conflict") return setConflict(true);
+      if (result.status === "failed") return setSaveError(true);
+      setSeen(result.seen);
+      setConflict(false);
       setTypeDraft(edits.type);
       setSummaryDraft(edits.summary);
     } catch {
-      if (
-        saveGenerationRef.current === requestGeneration &&
-        selectedIdRef.current === entryId
-      ) {
-        setSaveError(true);
-      }
+      if (isCurrent()) setSaveError(true);
     } finally {
-      if (
-        saveGenerationRef.current === requestGeneration &&
-        selectedIdRef.current === entryId
-      ) {
+      if (isCurrent()) {
         savingRef.current = false;
         setSaving(false);
       }
     }
   };
 
-  const typeOptions =
-    selected &&
-    !entryTypes.some((entryType) => entryType.value === selected.type)
-      ? [{ value: selected.type, label: selected.type }, ...entryTypes]
-      : entryTypes;
+  const typeOptions = [...entryTypes];
+  for (const value of [seen?.type, typeDraft]) {
+    if (value && !typeOptions.some((option) => option.value === value)) {
+      typeOptions.unshift({ value, label: value });
+    }
+  }
 
   return (
     <section
@@ -195,6 +223,30 @@ export function PhoneCodexNavigator({
                 className="min-h-32 resize-y rounded border bg-background p-3 font-normal"
               />
             </label>
+            {conflict && (
+              <div
+                role="alert"
+                className="grid gap-2 rounded border p-2 text-sm"
+              >
+                {t("mobileWorkspace.surfaces.codex.conflict")}
+                <button
+                  type="button"
+                  className="min-h-11 rounded border disabled:opacity-50"
+                  disabled={saving || readOnly}
+                  onClick={() => void saveEdits("keep")}
+                >
+                  {t("externalWrite.keepMine")}
+                </button>
+                <button
+                  type="button"
+                  className="min-h-11 rounded border disabled:opacity-50"
+                  disabled={saving}
+                  onClick={() => void saveEdits("reload")}
+                >
+                  {t("externalWrite.reload")}
+                </button>
+              </div>
+            )}
             {saveError && (
               <p role="alert" className="m-0 text-sm text-destructive">
                 {t("mobileWorkspace.surfaces.codex.saveFailed")}
@@ -204,9 +256,11 @@ export function PhoneCodexNavigator({
               <button
                 type="submit"
                 className="min-h-11 rounded bg-primary px-4 font-medium text-primary-foreground disabled:opacity-50"
-                disabled={saving || readOnly || !onSaveEntry || !typeDraft}
+                disabled={
+                  saving || conflict || readOnly || !onSaveEntry || !typeDraft
+                }
               >
-                {saving
+                {saving && !reloading
                   ? t("mobileWorkspace.surfaces.codex.saving")
                   : t("mobileWorkspace.surfaces.codex.save")}
               </button>
