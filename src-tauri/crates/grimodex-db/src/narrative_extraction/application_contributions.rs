@@ -913,6 +913,7 @@ mod tests {
 
     use super::*;
     use crate::Database;
+    use grimodex_core::narrative_object_identity::ObjectIdentityKind;
 
     fn seed_project(conn: &Connection, project_id: &str) {
         conn.execute(
@@ -1048,6 +1049,15 @@ mod tests {
             from_ledger_coordinate, from_applied_row,
             "if these ever match, the id-level gap has been closed and \
              temporal-constraint can rejoin AUTHORITY_AND_WRITER_KINDS"
+        );
+    }
+
+    #[test]
+    fn event_contribution_matches_declared_object_key() {
+        let id = "event-1";
+        assert_eq!(
+            contribution_target_identity("event", id).expect("event maps"),
+            ObjectIdentityKind::Event.key(id)
         );
     }
 

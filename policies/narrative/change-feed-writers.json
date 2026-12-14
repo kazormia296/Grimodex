@@ -904,6 +904,7 @@
         "narrative.field-authority",
         "narrative.maintenance-feed",
         "narrative.structure-health-storage",
+        "codex.state-history-storage",
         "schema.migration"
       ],
       "scope": "migration",
