@@ -1169,46 +1169,6 @@ describe("codexStore", () => {
       expect(findCodexUpdateEvent()).toBeFalsy();
     });
 
-    it("競合後の概要が null と空文字の違いだけなら、読み直した版と生値を保存・Undo の基準にする", async () => {
-      const seen = { ...mockEntry, summary: null };
-      const latest = { ...seen, version: 1, summary: "" };
-      const onLoadEntry = vi.fn().mockResolvedValue(latest);
-      const edits = { summary: "新しい要約" };
-      mockUpdateCodexEntry
-        .mockRejectedValueOnce(new CodexVersionConflictError(seen.id))
-        .mockResolvedValueOnce({ ...latest, ...edits, version: 2 })
-        .mockResolvedValueOnce({ ...latest, version: 3 });
-      const result = await saveEntry(seen.id, edits, seen, false, onLoadEntry);
-      expect(result.status).toBe("saved");
-      expect(onLoadEntry).toHaveBeenCalledExactlyOnceWith(seen.id);
-      expect(mockUpdateCodexEntry.mock.calls[1][3]?.baseVersion).toBe(1);
-      await useGlobalHistoryStore.getState().undo();
-      expect(mockUpdateCodexEntry.mock.calls[2][2]).toStrictEqual({
-        summary: "",
-      });
-    });
-
-    it("概要しか編集していなくても種別が変わっていたら保存し直さない", async () => {
-      const onLoadEntry = vi.fn().mockResolvedValue({
-        ...mockEntry,
-        version: 1,
-        type: "location",
-      });
-      mockUpdateCodexEntry.mockRejectedValueOnce(
-        new CodexVersionConflictError(mockEntry.id),
-      );
-      const result = await saveEntry(
-        mockEntry.id,
-        { summary: "下書き" },
-        mockEntry,
-        false,
-        onLoadEntry,
-      );
-      expect(onLoadEntry).toHaveBeenCalledOnce();
-      expect(result.status).toBe("conflict");
-      expect(mockUpdateCodexEntry).toHaveBeenCalledOnce();
-    });
-
     it("OCC 競合時は conflict を返し、store・履歴・timelapse を変更しない", async () => {
       const before = { ...mockEntry, version: 5 };
       const conflictHandler = vi.fn();

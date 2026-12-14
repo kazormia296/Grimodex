@@ -281,9 +281,8 @@ describe("phone surfaces", () => {
     expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
   });
 
-  it("未編集なら新しい行に追従し、古い行・同じ版・編集中の更新では基準を替えない", async () => {
+  function renderCodexRow() {
     const first = { version: 1, type: "character", summary: "主人公" };
-    const latest = { version: 3, type: "location", summary: "港\r\n駅" };
     const onSaveEntry = vi.fn().mockResolvedValue({ status: "failed" });
     const form = (row: typeof first) => (
       <PhoneCodexNavigator
@@ -293,17 +292,24 @@ describe("phone surfaces", () => {
       />
     );
     const { rerender } = render(form(first));
+    const refresh = (row: typeof first) => rerender(form(row));
     const summary = screen.getByRole("textbox");
+    return { first, onSaveEntry, refresh, summary };
+  }
+
+  it("未編集なら新しい行に追従し、古い行・同じ版・編集中の値の変更では基準を替えない", async () => {
+    const { first, onSaveEntry, refresh, summary } = renderCodexRow();
+    const latest = { version: 3, type: "location", summary: "港\r\n駅" };
     const type = screen.getByRole("combobox");
-    rerender(form(latest));
+    refresh(latest);
     expect(type).toHaveValue("location");
     expect(summary).toHaveValue("港\n駅");
-    rerender(form(first));
-    rerender(form({ ...first, version: 3 }));
+    refresh(first);
+    refresh({ ...first, version: 3 });
     expect(type).toHaveValue("location");
     expect(summary).toHaveValue("港\n駅");
     fireEvent.change(summary, { target: { value: "下書き" } });
-    rerender(form({ ...first, version: 4 }));
+    refresh({ ...first, version: 4 });
     expect(type).toHaveValue("location");
     expect(summary).toHaveValue("下書き");
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -313,6 +319,27 @@ describe("phone surfaces", () => {
       { summary: "下書き" },
       latest,
       false,
+    );
+  });
+
+  it("保存中と競合帯の表示中は同じ値の新版でも基準を替えない", async () => {
+    const { first, onSaveEntry, refresh, summary } = renderCodexRow();
+    onSaveEntry.mockResolvedValue({ status: "conflict" });
+    fireEvent.change(summary, { target: { value: "下書き" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    refresh({ ...first, version: 2 });
+    expect(summary).toBeDisabled();
+    await screen.findByRole("alert");
+    refresh({ ...first, version: 3 });
+    expect(summary).toHaveValue("下書き");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Keep my edits" }));
+    });
+    expect(onSaveEntry).toHaveBeenLastCalledWith(
+      "e1",
+      { summary: "下書き" },
+      first,
+      true,
     );
   });
 

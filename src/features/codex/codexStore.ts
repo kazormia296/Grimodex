@@ -177,10 +177,6 @@ function codexHistoryWriteLease(
 
 type TypeAndSummarySeen = Pick<CodexEntry, "version" | "type" | "summary">;
 
-function sameRawFields(a: TypeAndSummarySeen, b: TypeAndSummarySeen) {
-  return a.type === b.type && (a.summary ?? "") === (b.summary ?? "");
-}
-
 interface CodexState {
   entries: CodexEntry[];
   /**
@@ -252,7 +248,6 @@ interface CodexState {
     edits: { type?: string; summary?: string },
     seen: TypeAndSummarySeen,
     keep?: boolean,
-    onLoadEntry?: (id: string) => Promise<TypeAndSummarySeen | undefined>,
   ) => Promise<
     | { status: "saved"; seen: TypeAndSummarySeen }
     | { status: "conflict" }
@@ -732,7 +727,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     return persistedVersion(writtenVersionOf(updated));
   },
 
-  saveTypeAndSummary: async (id, edits, opened, keep, onLoadEntry) => {
+  saveTypeAndSummary: async (id, edits, opened, keep) => {
     if (blockIfUnlicensed()) return { status: "failed" };
 
     const authority = captureMutationAuthority(
@@ -747,7 +742,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     try {
       const save = runAuthoritativeMutation(authority, async () => {
         let seen = opened;
-        // 最初の書込みの前に最新の行を読むのは保持のときだけ。
+        // 通常保存は開いた版で書き、保持のときだけ最新の行を基準にする。
         if (keep) {
           const row = await getCodexEntry(projectId, id);
           if (!row || !isCurrentMutationAuthority(authority)) return;
@@ -765,28 +760,19 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           return { status: "saved", seen } as const;
         }
 
-        const write = async (base: TypeAndSummarySeen) => {
-          try {
-            const updated = await updateCodexEntry(projectId, id, patch, {
-              baseVersion: base.version,
-              // 読込中に静止が始まっても、受付済みの保存を内側の判定で落とさない。
-              preexistingDraft: true,
-            });
-            return { updated, seen: base, typeChanged, summaryChanged };
-          } catch (error) {
-            if (error instanceof CodexVersionConflictError) {
-              return { status: "conflict" } as const;
-            }
-            throw error;
+        try {
+          const updated = await updateCodexEntry(projectId, id, patch, {
+            baseVersion: seen.version,
+            // 読込中に静止が始まっても、受付済みの保存を内側の判定で落とさない。
+            preexistingDraft: true,
+          });
+          return { updated, seen, typeChanged, summaryChanged };
+        } catch (error) {
+          if (error instanceof CodexVersionConflictError) {
+            return { status: "conflict" } as const;
           }
-        };
-        const result = await write(seen);
-        if (result.status !== "conflict" || !onLoadEntry) return result;
-        if (!isCurrentMutationAuthority(authority)) return;
-        const latest = await onLoadEntry(id);
-        if (!isCurrentMutationAuthority(authority)) return;
-        if (!latest || !sameRawFields(seen, latest)) return result;
-        return write(latest);
+          throw error;
+        }
       });
       // 切替が読み取りを閉じる前に、更新側の再読込まで待たせる。
       outcome = await trackPendingEditorWrite(save);

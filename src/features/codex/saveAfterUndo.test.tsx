@@ -879,15 +879,14 @@ describe.each(reasons)("狭い画面の Codex 保存と静止: %s", (reason) => 
     if (!closing) expect(writesAtLease).toBe(log.length);
   }
 
-  it("名前だけが変わった版競合では保存し直すまで待つ", async () => {
+  it("名前だけが変わった版競合の応答を待って成功する", async () => {
     db.exec("UPDATE codex_entries SET name='other', version=1");
     holdReply = pause.promise;
     await click(button(save));
     expect(log).toEqual([conflict]);
     await act(quiesce);
-    expectSaved(1, 1, sent);
-    expect(row()).toMatchObject({ name: "other", version: 2, ...sent });
-    expect(screen.queryByRole("button", { name: t(keep) })).toBeNull();
+    expect(log).toEqual([conflict]);
+    expect(button(keep)).toBeEnabled();
   });
 
   const saves = [

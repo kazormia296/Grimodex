@@ -106,12 +106,18 @@ export function PhoneCodexNavigator({
       seen &&
       selected.version > seen.version &&
       !saving &&
-      !conflict &&
-      !draftEdits(seen, typeDraft, summaryDraft)
+      !conflict
     ) {
+      // 表示上は同じでも、改行や出典が変わっていれば編集中の基準を進めない。
+      if (
+        selected.type !== seen.type ||
+        (selected.summary ?? "") !== (seen.summary ?? "")
+      ) {
+        if (draftEdits(seen, typeDraft, summaryDraft)) return;
+        setTypeDraft(selected.type);
+        setSummaryDraft(summaryDisplay(selected.summary));
+      }
       setSeen(seenOf(selected));
-      setTypeDraft(selected.type);
-      setSummaryDraft(summaryDisplay(selected.summary));
     }
   }, [selected, seen, saving, conflict, typeDraft, summaryDraft]);
 

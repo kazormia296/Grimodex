@@ -325,9 +325,6 @@ function ConnectedCodexSurface() {
     [visibleEntries],
   );
 
-  const onLoadEntry = async (entryId: string) =>
-    projectId ? getCodexEntry(projectId, entryId) : undefined;
-
   return (
     <PhoneCodexNavigator
       entries={codex}
@@ -347,10 +344,12 @@ function ConnectedCodexSurface() {
         clearPendingEntry();
         setSelectedEntry(null);
       }}
-      onLoadEntry={onLoadEntry}
+      onLoadEntry={async (entryId) =>
+        projectId ? getCodexEntry(projectId, entryId) : undefined
+      }
       onSaveEntry={async (entryId, edits, seen, keep) => {
         if (!canEditEntry(entryId)) return { status: "failed" };
-        return saveTypeAndSummary(entryId, edits, seen, keep, onLoadEntry);
+        return saveTypeAndSummary(entryId, edits, seen, keep);
       }}
       readOnly={!canEditSelected}
     />
