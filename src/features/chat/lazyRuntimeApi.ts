@@ -1,3 +1,6 @@
+import { isAiFeatureBlockedByPolicy } from "@/features/ai-policy/policyGuard";
+import { isWriteRestrictedByLicense } from "@/features/license/gate";
+
 type CliApiModule = typeof import("./cliApi");
 type CodexAppApiModule = typeof import("./codexAppApi");
 
@@ -10,11 +13,12 @@ export const cliApi: Pick<CliApiModule, "sendCliChatStream"> = {
 
 export const codexAppApi: Pick<
   CodexAppApiModule,
-  | "abortCodexAppTurn"
-  | "advanceCodexHistoryRevision"
-  | "sendCodexAppTurn"
-  | "setCodexSessionThreadName"
-> = {
+  "abortCodexAppTurn" | "advanceCodexHistoryRevision" | "sendCodexAppTurn"
+> & {
+  setCodexSessionThreadName: (
+    payload: Parameters<CodexAppApiModule["setCodexSessionThreadName"]>[0],
+  ) => Promise<void>;
+} = {
   abortCodexAppTurn: async (...args) => {
     const { abortCodexAppTurn } = await import("./codexAppApi");
     return abortCodexAppTurn(...args);
@@ -27,9 +31,14 @@ export const codexAppApi: Pick<
     const { sendCodexAppTurn } = await import("./codexAppApi");
     return sendCodexAppTurn(...args);
   },
-  setCodexSessionThreadName: async (...args) => {
+  setCodexSessionThreadName: async (payload) => {
     const { setCodexSessionThreadName } = await import("./codexAppApi");
-    return setCodexSessionThreadName(...args);
+    return setCodexSessionThreadName(
+      payload,
+      () =>
+        !isAiFeatureBlockedByPolicy("chat", payload.projectId) &&
+        !isWriteRestrictedByLicense(),
+    );
   },
 };
 

@@ -63,14 +63,16 @@ const fn read_open(name: &'static str) -> ProfileEgressTable {
     }
 }
 
-/// The D2a table ledger: 45 `closed` and 58 `read-open` tables, enumerated by
+/// The D2a table ledger: 47 `closed` and 58 `read-open` tables, enumerated by
 /// name (never by prefix).  FTS shadow tables carry the class of their
 /// content table because they hold the same plaintext.
 pub const PROFILE_EGRESS_TABLES: &[ProfileEgressTable] = &[
-    // closed (45)
+    // closed (47)
     closed("agent_run_interactions"),
     closed("agent_runs"),
     closed("chronicle_date_migration_events"),
+    closed(grimodex_core::codex_state_storage::CODEX_STATE_CAPTURES),
+    closed(grimodex_core::codex_state_storage::CODEX_STATE_CHANGES),
     closed("narrative_apply_commits"),
     closed("narrative_apply_operations"),
     closed("narrative_commit_journals"),
@@ -296,14 +298,14 @@ mod tests {
             .map(|table| table.name)
             .collect::<BTreeSet<_>>();
         assert_eq!(all.len(), PROFILE_EGRESS_TABLES.len(), "duplicate table");
-        assert_eq!(PROFILE_EGRESS_TABLES.len(), 103);
+        assert_eq!(PROFILE_EGRESS_TABLES.len(), 105);
         // K3/2 "表の台帳" plus the six closed MP-7 tables (32), plus the five
         // closed ERM tables (SCHEMA 48 / DR-M3-39; typed readers/writers only,
         // author-approved new storage), plus the CED/1 migration ledger and the
         // two closed AgentRun tables (DR-A3-1), and the three SessionTasks
         // tables (schema 52): 43 + 58 = 101.
-        // v54 で構造の健全性の 2 表を closed に追加する。
-        assert_eq!(names_of(ProfileEgressTableClass::Closed).len(), 45);
+        // v54 の構造の健全性、v56 の状態履歴と写しで closed に各 2 表を追加。
+        assert_eq!(names_of(ProfileEgressTableClass::Closed).len(), 47);
         assert_eq!(names_of(ProfileEgressTableClass::ReadOpen).len(), 58);
         for table in PROFILE_EGRESS_TABLES {
             assert_eq!(table.name, table.name.to_ascii_lowercase());
@@ -317,6 +319,8 @@ mod tests {
             "agent_run_interactions",
             "agent_runs",
             "chronicle_date_migration_events",
+            "codex_state_captures",
+            "codex_state_changes",
             "identity_correction_applications",
             "identity_correction_rule_revisions",
             "identity_lineage_mappings",
@@ -476,7 +480,7 @@ mod tests {
     fn status_policy_is_version_three_with_three_separate_sets() {
         let policy = sql_policy_for_status();
         assert_eq!(policy.version, 3);
-        assert_eq!(policy.closed_tables.len(), 45);
+        assert_eq!(policy.closed_tables.len(), 47);
         assert_eq!(policy.read_open_tables.len(), 58);
         assert_eq!(policy.read_open_columns.len(), 2);
         let closed = policy.closed_tables.iter().collect::<BTreeSet<_>>();

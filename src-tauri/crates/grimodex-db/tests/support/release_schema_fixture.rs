@@ -65,6 +65,9 @@ pub enum LegacySeedScope {
     ProjectIdentity,
     ProjectId,
     SceneEventIdentity,
+    PlotThreadSceneIdentity,
+    ForeshadowSceneIdentity,
+    ForeshadowCodexIdentity,
     CodexEntryIdentity,
     CodexPhaseIdentity,
     ChatSessionIdentity,
@@ -79,6 +82,9 @@ impl LegacySeedScope {
             Self::ProjectIdentity => "project-id",
             Self::ProjectId => "project row identity",
             Self::SceneEventIdentity => "scene_id/event_id seeded identity",
+            Self::PlotThreadSceneIdentity => "thread_id/node_id seeded identity",
+            Self::ForeshadowSceneIdentity => "foreshadow_id/scene_id seeded identity",
+            Self::ForeshadowCodexIdentity => "foreshadow_id/codex_entry_id seeded identity",
             Self::CodexEntryIdentity => "codex entry seeded identity",
             Self::CodexPhaseIdentity => "codex phase seeded identity",
             Self::ChatSessionIdentity => "chat session seeded identity",
@@ -190,6 +196,42 @@ pub const LEGACY_SEED_TABLES: &[LegacySeedTable] = &[
         order_by: "scene_id, event_id",
         identity_columns: &["scene_id", "event_id"],
         scope: LegacySeedScope::SceneEventIdentity,
+    },
+    LegacySeedTable {
+        table: "plot_threads",
+        order_by: "project_id, id",
+        identity_columns: &["id"],
+        scope: LegacySeedScope::ProjectId,
+    },
+    LegacySeedTable {
+        table: "plot_thread_scene_links",
+        order_by: "thread_id, id",
+        identity_columns: &["id"],
+        scope: LegacySeedScope::PlotThreadSceneIdentity,
+    },
+    LegacySeedTable {
+        table: "plot_thread_branches",
+        order_by: "project_id, id",
+        identity_columns: &["id"],
+        scope: LegacySeedScope::ProjectId,
+    },
+    LegacySeedTable {
+        table: "foreshadows",
+        order_by: "project_id, id",
+        identity_columns: &["id"],
+        scope: LegacySeedScope::ProjectId,
+    },
+    LegacySeedTable {
+        table: "foreshadow_setups",
+        order_by: "foreshadow_id, id",
+        identity_columns: &["id"],
+        scope: LegacySeedScope::ForeshadowSceneIdentity,
+    },
+    LegacySeedTable {
+        table: "foreshadow_codex_links",
+        order_by: "foreshadow_id, codex_entry_id",
+        identity_columns: &["foreshadow_id", "codex_entry_id"],
+        scope: LegacySeedScope::ForeshadowCodexIdentity,
     },
     LegacySeedTable {
         table: "chat_sessions",
@@ -627,6 +669,40 @@ fn assert_previous_release_schema_on_connection(conn: &Connection) {
         !table_exists(conn, "narrative_runtime_policy"),
         "v2.0.10 physical schema must not already include narrative_runtime_policy"
     );
+    for table in [
+        "plot_threads",
+        "plot_thread_scene_links",
+        "plot_thread_branches",
+    ] {
+        let added_columns: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info(?1) WHERE name IN ('version', 'semantic_key')",
+                [table],
+                |row| row.get(0),
+            )
+            .expect("probe public Plot Thread columns");
+        assert_eq!(added_columns, 0, "{table} must predate Schema 11");
+    }
+    for table in ["foreshadows", "foreshadow_setups"] {
+        let added_columns: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info(?1)
+                  WHERE name IN ('version', 'mechanism', 'role', 'evidence_anchor_id', 'semantic_key')",
+                [table],
+                |row| row.get(0),
+            )
+            .expect("probe public foreshadow columns");
+        assert_eq!(
+            added_columns, 0,
+            "{table} must predate multi-payoff support"
+        );
+    }
+    for table in ["foreshadow_payoffs", "foreshadow_setup_payoff_links"] {
+        assert!(
+            !table_exists(conn, table),
+            "unexpected public table {table}"
+        );
+    }
     assert!(
         !has_current_schema_checkpoint_invariants(conn)
             .expect("probe current schema checkpoint invariants"),
@@ -685,12 +761,17 @@ fn seed_release_rows(conn: &Connection) -> anyhow::Result<()> {
     )?;
     conn.execute(
         "INSERT INTO tree_nodes (id, project_id, parent_id, node_type, title, sort_order, content, char_count, status)
-         VALUES (?1, ?2, ?3, 'scene', '霧の港 gatea2sceneneedle', 'a1', ?4, 18, 'draft')",
+         VALUES (?1, ?2, ?3, 'scene', '霧の港 gatea2sceneneedle', 'a1', ?4, 21, 'draft')",
         params![
             SCENE_ID,
             PROJECT_ID,
             FOLDER_ID,
-            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Gate A2 scene body 初稿"}]}]}"#
+            concat!(
+                r#"{"type":"doc","content":[{"type":"paragraph","content":["#,
+                r#"{"type":"text","text":"Gate A2 scene body","marks":[{"type":"foreshadowSetup","attrs":{"setupId":"setup-c","foreshadowId":"fs-1"}}]},"#,
+                r#"{"type":"text","text":" "},"#,
+                r#"{"type":"text","text":"初稿","marks":[{"type":"foreshadowPayoff","attrs":{"foreshadowId":"fs-1"}}]}]}]}"#,
+            )
         ],
     )?;
     conn.execute(
@@ -889,6 +970,84 @@ fn seed_release_rows(conn: &Connection) -> anyhow::Result<()> {
         "INSERT INTO snippets (id, project_id, title, content, tags_cache, content_source, scene_id, source_chat_message_id)
          VALUES ('default-project-snippet', 'default-project', '初回メモ defaultprojectsnippetneedle', ?1, 'fixture', 'ai', 'default-project-scene', 'default-project-assistant-message')",
         [r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Default release snippet"}]}]}"#],
+    )?;
+    conn.execute(
+        "INSERT INTO plot_threads
+            (id, project_id, name, color, description, sort_order, start_node_id, end_node_id,
+             created_at, updated_at)
+         VALUES
+            ('plot-1', ?1, '出航', '#345678', '港を離れる', 'a1', ?2, NULL,
+             '2026-01-01 01:00:00', '2026-01-02 01:00:00'),
+            ('plot-2', ?1, '寄港', '', NULL, 'a2', NULL, ?2,
+             '2026-01-01 02:00:00', '2026-01-02 02:00:00'),
+            ('plot-3', ?1, '帰港', NULL, '', 'a3', NULL, NULL,
+             '2026-01-01 03:00:00', '2026-01-02 03:00:00'),
+            ('plot-4', ?3, '別の旅', '#987654', '別の港', 'b00', ?4, ?4,
+             '2026-01-01 04:00:00', '2026-01-02 04:00:00')",
+        params![PROJECT_ID, SCENE_ID, SECOND_PROJECT_ID, SECOND_SCENE_ID],
+    )?;
+    // Insert duplicates in reverse id order to distinguish rowid order from id order.
+    conn.execute(
+        "INSERT INTO plot_thread_scene_links
+            (id, thread_id, node_id, phase_type, note, sort_order, created_at, updated_at)
+         VALUES
+            ('link-c', 'plot-1', ?1, 'introduce', '最初の印', 'a3',
+             '2026-01-03 01:00:00', '2026-01-04 01:00:00'),
+            ('link-b', 'plot-1', ?1, 'introduce', '', 'a2',
+             '2026-01-03 02:00:00', '2026-01-04 02:00:00'),
+            ('link-a', 'plot-1', ?1, 'introduce', NULL, NULL,
+             '2026-01-03 03:00:00', '2026-01-04 03:00:00'),
+            ('link-d', 'plot-4', ?2, 'develop', '別の印', 'a1',
+             '2026-01-03 04:00:00', '2026-01-04 04:00:00')",
+        params![SCENE_ID, SECOND_SCENE_ID],
+    )?;
+    conn.execute(
+        "INSERT INTO plot_thread_branches
+            (id, project_id, from_thread_id, to_thread_id, at_node_id, kind, created_at, updated_at)
+         VALUES
+            ('branch-b', ?1, 'plot-1', 'plot-2', ?2, 'branch',
+             '2026-01-05 01:00:00', '2026-01-06 01:00:00'),
+            ('branch-a', ?1, 'plot-1', 'plot-2', ?2, 'branch',
+             '2026-01-05 02:00:00', '2026-01-06 02:00:00'),
+            ('branch-c', ?1, 'plot-2', 'plot-3', ?2, 'merge',
+             '2026-01-05 03:00:00', '2026-01-06 03:00:00')",
+        params![PROJECT_ID, SCENE_ID],
+    )?;
+    conn.execute(
+        "INSERT INTO foreshadows
+            (id, project_id, title, intent, notes, payoff_scene_id, payoff_from_pos, payoff_to_pos,
+             payoff_confirmed, abandoned, secret, load_bearing, codex_link_dirty_at, created_at, updated_at)
+         VALUES
+            ('fs-1', ?1, '港の合図', '出航の予告', '汽笛', ?2, 20, 22,
+             1, 0, 1, 'critical', 1767300000100, 1767300000000, 1767300000200),
+            ('fs-2', ?1, '消えた船', '', NULL, ?2, NULL, NULL,
+             0, 0, 0, NULL, NULL, 1767300001000, 1767300001200),
+            ('fs-3', ?1, '古い航路', NULL, '', NULL, NULL, NULL,
+             0, 1, 1, 'optional', NULL, 1767300002000, 1767300002200),
+            ('fs-4', ?3, '別の灯台', '道しるべ', NULL, ?4, 2, 8,
+             0, 0, 0, 'supporting', NULL, 1767300003000, 1767300003200)",
+        params![PROJECT_ID, SCENE_ID, SECOND_PROJECT_ID, SECOND_SCENE_ID],
+    )?;
+    // The first rowid, not the smallest id, must keep the unsuffixed key.
+    conn.execute(
+        "INSERT INTO foreshadow_setups
+            (id, foreshadow_id, scene_id, from_pos, to_pos, kind, strength, ai_strength,
+             ai_reasoning, attribution, ai_rationale, last_evaluated_at, is_orphan, created_at, updated_at)
+         VALUES
+            ('setup-c', 'fs-1', ?1, 1, 19, 'designated_existing', 'subtle', NULL,
+             NULL, 'human', NULL, NULL, 0, 1767300010000, 1767300010200),
+            ('setup-b', 'fs-1', ?1, 1, 19, 'inserted_new', NULL, 'moderate',
+             '合図が目立つ', 'ai', '汽笛を加える', 1767300011100, 0, 1767300011000, 1767300011200),
+            ('setup-a', 'fs-1', ?1, 1, 19, 'rewritten', NULL, NULL,
+             NULL, 'human', NULL, NULL, 1, 1767300012000, 1767300012200),
+            ('setup-d', 'fs-4', ?2, 1, 5, 'designated_existing', 'moderate', NULL,
+             NULL, 'human', NULL, NULL, 0, 1767300013000, 1767300013200)",
+        params![SCENE_ID, SECOND_SCENE_ID],
+    )?;
+    conn.execute(
+        "INSERT INTO foreshadow_codex_links (foreshadow_id, codex_entry_id)
+         VALUES ('fs-1', ?1), ('fs-1', 'gate-a2-related-codex'), ('fs-4', 'default-project-codex')",
+        [CODEX_ID],
     )?;
     conn.execute(
         "INSERT INTO project_settings (project_id, key, value)

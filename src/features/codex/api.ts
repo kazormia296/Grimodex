@@ -552,9 +552,10 @@ async function projectCodexEntryUpdate(
     void enqueueRescan(id);
   }
 
-  // 段階3: 埋め込み対象 (name/aliases/summary/content) が変わったら再 index。
-  // notes/icon/contextMode 等のみの更新では発火しない (埋め込みに影響しない)。
+  // 埋め込み対象 (name/aliases/summary/content) または索引に保存する種別の更新で再索引する。
+  // notes/icon/contextMode 等のみの更新では発火しない。
   if (
+    data.type !== undefined ||
     data.name !== undefined ||
     data.aliases !== undefined ||
     data.summary !== undefined ||
