@@ -9,7 +9,21 @@ import {
   waitFor,
 } from "@testing-library/react";
 import type { Editor } from "@tiptap/core";
-import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { registerChatContextPreparation } from "@/application/chat/chatContextPreparation";
+import { chatContextPreparationComposition } from "@/application/composition/chatContextPreparationComposition";
+import { useAiSettingsStore } from "@/features/chat/store";
+import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import type { AbDispatcher } from "./abHarness";
 import { loadAgentRunInterruptionGate } from "@/application/chat/agentRunInterruptionEntry";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
@@ -30,6 +44,96 @@ const mocks = vi.hoisted(() => ({
   error: vi.fn(),
   success: vi.fn(),
   choose: vi.fn(),
+  dispatch: vi.fn<AbDispatcher>(async () => ({ ok: true, text: "比較の返答" })),
+  entries: vi.fn(),
+  phases: vi.fn(),
+  cacheHit: vi.fn(),
+}));
+
+vi.mock("@/features/ai-audit/api", async (original) => ({
+  ...(await original()),
+  snapshotAiAuditWorkspacePath: () => "/workspace-ab",
+  beginAiAuditExecutionInWorkspace: mocks.cacheHit,
+  cacheHitAiAuditExecution: async () => {},
+}));
+
+// DB・検索の読み口だけを置き換え、copy の Phase 解決、想起の選別、描画は実物を通す。
+vi.mock("@/features/chat/chatApi", async (original) => ({
+  ...(await original()),
+  getSessionForProject: async () => ({ id: "chat-a" }),
+  listPinnedCodexEntries: async () => [],
+  listPinnedSnippetEntries: async () => [],
+  listPinnedStickyEntries: async () => [],
+  listSummaries: async () => [],
+}));
+vi.mock("@/features/project/contextAtoms", async (original) => ({
+  ...(await original()),
+  fetchProjectContext: async () => ({ title: "試作", language: "ja" }),
+}));
+vi.mock("@/features/tree/api", async (original) => ({
+  ...(await original()),
+  getNode: async () => ({ id: "scene", title: "場面" }),
+  loadSceneContent: async () => "",
+  loadSceneContents: async () => new Map(),
+}));
+vi.mock("@/features/codex/typeApi", async (original) => ({
+  ...(await original()),
+  listCodexTypes: async () => [],
+}));
+vi.mock("@/features/codex/api", async (original) => ({
+  ...(await original()),
+  listCodexContextMetadata: mocks.entries,
+  listCodexEntriesForContextByIds: async (_project: string, ids: string[]) =>
+    (await mocks.entries()).filter((row: { id: string }) =>
+      ids.includes(row.id),
+    ),
+}));
+vi.mock("@/features/codex/phaseApi", async (original) => ({
+  ...(await original()),
+  listPhasesByEntryIds: mocks.phases,
+  listDetailOverridesByPhaseIds: async () => [],
+}));
+vi.mock("@/features/codex/detailApi", async (original) => ({
+  ...(await original()),
+  listRawDetailValuesByEntryIds: async () => [],
+  listContextDetailsByEntryIds: async () => [],
+}));
+vi.mock("@/features/codex/codexRelationApi", async (original) => ({
+  ...(await original()),
+  listCodexRelations: async () => [],
+}));
+vi.mock("@/features/labels/labelApi", async (original) => ({
+  ...(await original()),
+  listNodeLabels: async () => [],
+}));
+vi.mock("@/features/foreshadow/api", async (original) => ({
+  ...(await original()),
+  getSceneForeshadowContext: async () => ({ setups: [], payoffs: [] }),
+  listOpenForeshadowsForContext: async () => [],
+}));
+vi.mock("@/features/semantic-search/api", async (original) => ({
+  ...(await original()),
+  semanticSearch: async () => [
+    {
+      sceneId: "past",
+      sceneTitle: "過去",
+      chunkText: "想起した場面",
+      score: 1,
+    },
+  ],
+  chatMessageSearch: async () => [
+    {
+      messageId: "m",
+      sessionId: "past",
+      role: "user",
+      text: "想起した会話",
+      score: 1,
+    },
+  ],
+}));
+vi.mock("@/features/chat/contextBuilder", async (original) => ({
+  ...(await original()),
+  ensureTokenizer: async () => {},
 }));
 
 vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
@@ -39,7 +143,7 @@ vi.mock("sonner", () => ({
   toast: { error: mocks.error, success: mocks.success },
 }));
 vi.mock("./abDispatchers", () => ({
-  createChatAbDispatcher: () => async () => ({ ok: true, text: "比較の返答" }),
+  createChatAbDispatcher: () => mocks.dispatch,
 }));
 vi.mock("./api", () => ({
   createAbRun: async () => ({ id: "比較履歴" }),
@@ -119,15 +223,261 @@ afterEach(() => {
   publishCurrentProjectId(null);
 });
 
-async function compare() {
-  const key = saveDraft("chat-a", "比較する下書き");
+async function openComparison() {
   render(<ChatInput onSend={async () => false} />);
   const input = screen.getByRole("textbox") as HTMLElement & { editor: Editor };
   const { editor } = input;
   const open = screen.getByRole("button", { name: "A/B" });
   await waitFor(() => expect(open).toBeEnabled());
   fireEvent.click(open);
-  fireEvent.click(await screen.findByRole("button", { name: "比較を実行" }));
+  const run = await screen.findByRole("button", { name: "比較を実行" });
+  return { run, editor, input };
+}
+
+describe("チャット比較の実行直前の照合", () => {
+  const build = vi.fn(useChatStore.getInitialState().buildPromptForCopy);
+  const entry = {
+    id: "person",
+    projectId,
+    type: "character",
+    name: "人物甲",
+    summary: "基本の情報",
+    content: "",
+    contextMode: "mentioned",
+  };
+  const phase = {
+    id: "phase",
+    entryId: entry.id,
+    anchorNodeId: "scene",
+    label: "変化",
+    summaryOverride: "段階の情報",
+    contentOverride: null,
+    contextModeOverride: "mentioned",
+  };
+
+  beforeEach(() => {
+    build.mockReset();
+    mocks.entries.mockReset().mockResolvedValue([entry]);
+    mocks.phases.mockResolvedValue([]);
+    useAiSettingsStore.setState({ settings: { ...DEFAULT_AI_SETTINGS } });
+    useSettingsStore.setState({
+      cache: {
+        "abTest.defaultModelB": "model-b",
+        "ai.hybridRecall": "false",
+        "aiPrompt.chronicle.enabled": "false",
+      },
+    });
+    usePhaseStore.setState({
+      sceneTimeIndex: {
+        ...usePhaseStore.getState().sceneTimeIndex,
+        readingOrder: new Map([["scene", 0]]),
+      },
+    });
+    useChatStore.setState({
+      chatScope: "scene",
+      activeSceneId: "scene",
+      buildPromptForCopy: build,
+    });
+    saveDraft("chat-a", "人物甲の案");
+    const restore = registerChatContextPreparation(
+      chatContextPreparationComposition,
+    );
+    return () => {
+      restore();
+      useAiSettingsStore.setState({ settings: null });
+      usePhaseStore.setState(usePhaseStore.getInitialState());
+      useChatStore.setState({ activeSceneId: "" });
+    };
+  });
+
+  async function expectBlocked(run: HTMLElement) {
+    fireEvent.click(run);
+    await waitFor(() =>
+      expect(
+        mocks.dispatch.mock.calls.length + mocks.error.mock.calls.length,
+      ).toBeGreaterThan(0),
+    );
+    expect(mocks.dispatch).not.toHaveBeenCalled();
+    expect(mocks.cacheHit).not.toHaveBeenCalled();
+    expect(mocks.error).toHaveBeenCalledExactlyOnceWith(
+      i18next.t("abTest.buildPromptFailed"),
+    );
+  }
+
+  it("同じ入力の copy はリクエストごとの ID や時刻を文に含めない", async () => {
+    const first = await build("人物甲の案");
+    expect(first).toContain(entry.summary);
+    expect(first).toContain("想起した場面");
+    expect(first).toContain("想起した会話");
+    expect(await build("人物甲の案")).toBe(first);
+  });
+
+  it.each(["初回", "成功後に構成を変更"])(
+    "開いた後に DB の指定が変わった場合（%s）は実行しない",
+    async (when) => {
+      const { run } = await openComparison();
+      expect(await build.mock.results[0].value).toContain(entry.summary);
+      if (when !== "初回") {
+        fireEvent.click(run);
+        await screen.findAllByRole("button", { name: "この枠を採用" });
+        expect(mocks.dispatch).toHaveBeenCalledTimes(2);
+        mocks.dispatch.mockClear();
+      }
+      mocks.entries.mockResolvedValue([{ ...entry, contextMode: "hidden" }]);
+      if (when !== "初回") {
+        fireEvent.change(
+          screen.getByLabelText(i18next.t("abTest.promptVariantLabel")),
+          {
+            target: { value: "短く" },
+          },
+        );
+      }
+      await expectBlocked(run);
+      expect(await build.mock.results.at(-1)!.value).not.toContain(
+        entry.summary,
+      );
+    },
+  );
+
+  it.each(["hidden", "mentioned"])(
+    "Phase の指定の変更も照合に反映する（base: %s）",
+    async (contextMode) => {
+      mocks.entries.mockResolvedValue([{ ...entry, contextMode }]);
+      mocks.phases.mockResolvedValue([phase]);
+      const { run } = await openComparison();
+      expect(await build.mock.results[0].value).toContain(
+        phase.summaryOverride,
+      );
+      mocks.phases.mockResolvedValue([
+        { ...phase, contextModeOverride: "hidden" },
+      ]);
+      await expectBlocked(run);
+      const rebuilt = await build.mock.results[1].value;
+      expect(rebuilt).not.toContain(phase.summaryOverride);
+      expect(rebuilt.includes(entry.summary)).toBe(contextMode === "mentioned");
+    },
+  );
+
+  it("下書き・両メンション・命令を開いた時のまま照合し、同じ文を全枠へ送る", async () => {
+    const binding = target("chat-a");
+    writeChatInputDraft(chatInputDraftKey(binding), binding, 0, {
+      doc: {
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "案を出す" },
+              {
+                type: "mention",
+                attrs: { id: entry.id, label: "甲", kind: "codex" },
+              },
+              {
+                type: "mention",
+                attrs: { id: "other", label: "乙", kind: "scene" },
+              },
+            ],
+          },
+        ],
+      },
+      commandId: "brainstorm",
+    });
+    const { run, editor } = await openComparison();
+    const original = await build.mock.results[0].value;
+    expect(original).toContain(entry.summary);
+    expect(build.mock.calls[0][1]).toEqual({
+      mentionedSceneIds: ["other"],
+      mentionedCodexIds: [entry.id],
+      commandInstruction: expect.any(String),
+    });
+    act(() => {
+      editor.commands.setContent("後の下書き");
+    });
+    fireEvent.click(run);
+    await screen.findAllByRole("button", { name: "この枠を採用" });
+    expect(build.mock.calls[1]).toEqual(build.mock.calls[0]);
+    expect(await build.mock.results[1].value).toBe(original);
+    expect(mocks.dispatch.mock.calls.map(([messages]) => messages)).toEqual([
+      [{ role: "user", content: original }],
+      [{ role: "user", content: original }],
+    ]);
+    expect(mocks.error).not.toHaveBeenCalled();
+  });
+
+  it("開いた後に文脈の取得に失敗した場合は実行しない", async () => {
+    const { run } = await openComparison();
+    expect(await build.mock.results[0].value).toContain(entry.summary);
+    mocks.entries.mockRejectedValueOnce(new Error("読取失敗"));
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expectBlocked(run);
+      expect(log).toHaveBeenCalledWith(
+        "[buildPromptForCopy] context fetch failed:",
+        expect.any(Error),
+      );
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("呼び直しが失敗した場合は実行せず、再度確認できる", async () => {
+    const { run } = await openComparison();
+    build.mockRejectedValueOnce(new Error("失敗"));
+    await expectBlocked(run);
+    fireEvent.click(run);
+    await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+  });
+
+  it("会話を替えた後は実行しない", async () => {
+    const { run } = await openComparison();
+    act(() => useChatStore.setState({ activeSessionId: "chat-b" }));
+    await expectBlocked(run);
+  });
+
+  it.each(["連打", "閉じる", "アンマウント", "会話を変更"])(
+    "確認待ちの間に%s",
+    async (change) => {
+      const { run } = await openComparison();
+      const original = await build.mock.results[0].value;
+      let finish!: (prompt: string) => void;
+      build.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      act(() => {
+        fireEvent.click(run);
+        if (change === "連打") fireEvent.click(run);
+      });
+      expect(build).toHaveBeenCalledTimes(2);
+      expect(mocks.dispatch).not.toHaveBeenCalled();
+      if (change === "閉じる") {
+        fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      } else if (change === "アンマウント") {
+        cleanup();
+      } else if (change === "会話を変更") {
+        act(() => useChatStore.setState({ activeSessionId: "chat-b" }));
+      }
+      await act(async () => finish(original));
+      if (change === "連打") {
+        await screen.findAllByRole("button", { name: "この枠を採用" });
+        expect(mocks.dispatch).toHaveBeenCalledTimes(2);
+      } else {
+        expect(mocks.dispatch).not.toHaveBeenCalled();
+        if (change === "会話を変更")
+          expect(mocks.error).toHaveBeenCalledWith(
+            i18next.t("abTest.buildPromptFailed"),
+          );
+      }
+    },
+  );
+});
+
+async function compare() {
+  const key = saveDraft("chat-a", "比較する下書き");
+  const { run, editor, input } = await openComparison();
+  fireEvent.click(run);
   const [adopt] = await screen.findAllByRole("button", {
     name: "この枠を採用",
   });
@@ -237,6 +587,8 @@ async function adoptWithPendingDecision(slotIndex: number) {
       onOpenChange={() => {}}
       projectId={projectId}
       basePrompt="比較する本文"
+      rebuildPrompt={async () => "比較する本文"}
+      isConversationCurrent={() => true}
       beforeAdopt={(targetIsCurrent) => ({
         isCurrent: targetIsCurrent,
         decision: new Promise<boolean>((resolve) => {
