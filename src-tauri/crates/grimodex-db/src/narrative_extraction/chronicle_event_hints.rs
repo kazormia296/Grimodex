@@ -189,8 +189,10 @@ impl<'a> EventHintTargets<'a> {
             if event.is_empty() {
                 continue;
             }
-            let proposal = row.get_ref(0)?.as_str()?;
-            let run = row.get_ref(1)?.as_str()?;
+            let (Ok(proposal), Ok(run)) = (row.get_ref(0)?.as_str(), row.get_ref(1)?.as_str())
+            else {
+                continue;
+            };
             let mut record = |target: Target<'a>| {
                 if target.proposal_id != proposal {
                     answers.entry(event.to_owned()).or_default().insert(target);
@@ -223,6 +225,9 @@ impl<'a> EventHintTargets<'a> {
         let mut statement = conn.prepare(EVENTS_SQL)?;
         let mut rows = statement.query(params![project_id, QUOTE_IMPORT_LIMIT])?;
         while let Some(row) = rows.next()? {
+            let Ok(event_id) = row.get_ref(0)?.as_str() else {
+                continue;
+            };
             let current = row.get_ref(1)?.as_str()?;
             // SQLite can emit invalid UTF-8 for lone JSON surrogates. Keep origin IDs
             // for self-exclusion and reject damaged quote pairs individually below.
@@ -230,7 +235,6 @@ impl<'a> EventHintTargets<'a> {
                 serde_json::from_str(&String::from_utf8_lossy(row.get_ref(2)?.as_bytes()?))?;
             let quotes: Vec<(String, String, String)> =
                 serde_json::from_str(&String::from_utf8_lossy(row.get_ref(3)?.as_bytes()?))?;
-            let event_id = row.get_ref(0)?.as_str()?;
             let mut matches = HashMap::<Target, Vec<&'static str>>::new();
             let mut record = |target, reason| {
                 let reasons = matches.entry(target).or_default();

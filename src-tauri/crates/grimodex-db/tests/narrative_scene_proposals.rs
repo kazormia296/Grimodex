@@ -884,6 +884,97 @@ fn same_answer_never_suggests_the_targets_own_import_or_a_hint_for_a_missing_tit
     assert_eq!(hints(), json!([]));
 }
 
+fn insert_unreadable_event_ids(db: &Database, project: &str, title: &str) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO events (id, project_id, title)
+             VALUES (NULL, ?1, ?2), (CAST(X'FF' AS TEXT), ?1, ?2)",
+            [project, title],
+        )?;
+        Ok(())
+    })
+    .expect("seed events with NULL and invalid UTF-8 ids");
+}
+
+#[test]
+fn same_answer_unreadable_event_ids_leave_hints_unchanged_without_previous_answers() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    insert_event(&db, fixture.project(), "valid", SIGNAL);
+    let hints = || signal_hints(&db, &fixture, "mw-scene-1");
+    let before = hints();
+    assert_eq!(
+        before,
+        json!([{"eventId":"valid", "reasons":["same-title"]}])
+    );
+    insert_unreadable_event_ids(&db, fixture.project(), "Unrelated");
+    assert_eq!(hints(), before);
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE events SET title=?1 WHERE title='Unrelated'",
+            [SIGNAL],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(hints(), before);
+}
+
+#[test]
+fn same_answer_unreadable_event_ids_do_not_block_a_hint_based_decision() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let project = fixture.project();
+    insert_event(&db, project, "valid", SIGNAL);
+    let page = list(&db, project, "mw-scene-1", None, None);
+    let item = item_titled(&page, SIGNAL);
+    assert_eq!(
+        item.probable_duplicate,
+        SceneProposalDuplicateSuspicion::None
+    );
+    insert_unreadable_event_ids(&db, project, SIGNAL);
+    narrative_extraction_append_human_decision(&db, same_answer(item, project, "valid")).unwrap();
+}
+
+#[test]
+fn same_answer_unreadable_event_ids_preserve_previous_answers() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    insert_event(&db, fixture.project(), "valid", "Retitled");
+    seed_same(&db, "previous", OTHER_RUN, SIGNAL, None, "valid");
+    insert_unreadable_event_ids(&db, fixture.project(), SIGNAL);
+    assert_eq!(
+        signal_hints(&db, &fixture, "mw-scene-1"),
+        json!([{"eventId":"valid", "reasons":["previously-same"]}])
+    );
+}
+
+#[test]
+fn same_answer_unreadable_proposal_and_run_ids_skip_only_their_answers() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    for (id, peer) in [
+        ("bad-proposal", SAME_RUN),
+        ("bad-run", OTHER_RUN),
+        ("valid", SAME_RUN),
+    ] {
+        insert_event(&db, fixture.project(), id, "Retitled");
+        seed_same(&db, id, peer, &SIGNAL.to_uppercase(), None, id);
+    }
+    execute_sql(
+        &db,
+        "UPDATE narrative_proposals SET id=CAST(X'FF' AS TEXT) WHERE id='bad-proposal';
+         UPDATE narrative_proposal_revisions SET proposal_id=CAST(X'FF' AS TEXT) WHERE proposal_id='bad-proposal';
+         UPDATE narrative_proposal_decisions SET proposal_id=CAST(X'FF' AS TEXT) WHERE proposal_id='bad-proposal';
+         UPDATE narrative_proposal_sets SET run_id=CAST(X'FE' AS TEXT)
+          WHERE id=(SELECT proposal_set_id FROM narrative_proposals WHERE id='bad-run');",
+    );
+    assert_eq!(
+        signal_hints(&db, &fixture, "mw-scene-1"),
+        json!([{"eventId":"valid", "reasons":["previously-same"]}])
+    );
+}
+
 #[test]
 fn same_answer_discards_damaged_ids_titles_and_quote_pairs_individually() {
     let fixture = Fixture::multi_window();
