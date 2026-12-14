@@ -52,6 +52,7 @@ pub mod narrative_identity_diff;
 pub mod narrative_ir;
 pub mod narrative_nir1;
 pub mod narrative_nir1_receipt;
+pub mod narrative_object_identity;
 pub mod narrative_project_scope_authority;
 pub mod narrative_scene_body_declaration;
 pub mod narrative_scene_scope;
