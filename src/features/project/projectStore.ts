@@ -112,9 +112,9 @@ let lastNonLoadingProjectPresentation: {
 } | null = null;
 const deletedProjectIds = new Set<string>();
 
-function isCurrentProjectLoad(generation: number): boolean {
-  return generation === loadProjectGeneration;
-}
+export const getProjectLoadGeneration = () => loadProjectGeneration;
+const isCurrentProjectLoad = (generation: number): boolean =>
+  generation === getProjectLoadGeneration();
 
 /**
  * Overlapping loads may supersede an earlier request after it published the
@@ -853,7 +853,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
 
 const projectTimelapseLifecycle = createProjectTimelapseLifecycle({
   getCurrentProjectId,
-  getLoadGeneration: () => loadProjectGeneration,
+  getLoadGeneration: getProjectLoadGeneration,
   isCurrentProjectLoad,
   retryProjectLoad: (projectId) => {
     void runProjectLoadWithFailureToast(() =>
