@@ -44,6 +44,7 @@ pub mod codex_matching;
 mod codex_pm_domain;
 #[cfg_attr(not(test), allow(dead_code))]
 mod codex_pm_projection;
+pub mod codex_state_storage;
 pub mod contract_string;
 pub mod license;
 pub mod narrative_change_review;
@@ -52,6 +53,7 @@ pub mod narrative_identity_diff;
 pub mod narrative_ir;
 pub mod narrative_nir1;
 pub mod narrative_nir1_receipt;
+pub mod narrative_object_identity;
 pub mod narrative_project_scope_authority;
 pub mod narrative_scene_body_declaration;
 pub mod narrative_scene_scope;

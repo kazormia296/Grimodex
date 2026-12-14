@@ -837,7 +837,7 @@ describe("codexStore", () => {
         "default-project",
         mockEntry.id,
         edits,
-        { baseVersion: 3 },
+        { baseVersion: 3, preexistingDraft: true },
       );
       await useGlobalHistoryStore.getState().undo();
       expect(mockUpdateCodexEntry).toHaveBeenLastCalledWith(
@@ -872,6 +872,7 @@ describe("codexStore", () => {
       await expect(
         saveEntry(mockEntry.id, { type: "location" }, seen),
       ).resolves.toEqual({ status: "failed" });
+      expect(mockGetCodexEntry).not.toHaveBeenCalled();
       expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
     });
 
@@ -901,7 +902,7 @@ describe("codexStore", () => {
         "default-project",
         "codex-1",
         { type: "location", summary: "新しい要約" },
-        { baseVersion: 7 },
+        { baseVersion: 7, preexistingDraft: true },
       );
       expect(useCodexStore.getState().entries[0]).toEqual(updated);
       expect(useCodexStore.getState().selectedEntry).toEqual(updated);
@@ -1183,7 +1184,7 @@ describe("codexStore", () => {
         status: "conflict",
       });
 
-      expect(conflictHandler).toHaveBeenCalledWith("codex-1");
+      expect(conflictHandler).not.toHaveBeenCalled();
       expect(useCodexStore.getState().entries).toEqual([before]);
       expect(useCodexStore.getState().selectedEntry).toEqual(before);
       expect(useCodexStore.getState().completionTargets).toEqual([
