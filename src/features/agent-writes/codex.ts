@@ -369,6 +369,7 @@ export async function agentCreateCodexEntry(
 }
 
 type CodexUpdateOptions = {
+  baseVersion?: number;
   restoreHuman?: boolean;
   writeOpts?: TrackedWriteOpts;
 };
@@ -448,7 +449,9 @@ export async function agentUpdateCodexEntry(
         projectId,
         surface: options?.writeOpts?.surface ?? null,
         entryId: input.entryId,
-        baseVersion: await getCodexEntryVersion(projectId, input.entryId),
+        baseVersion:
+          options?.baseVersion ??
+          (await getCodexEntryVersion(projectId, input.entryId)),
         ...(input.type !== undefined ? { typeSlug: input.type } : {}),
         ...(input.name !== undefined
           ? { name: input.name === null ? "" : input.name }

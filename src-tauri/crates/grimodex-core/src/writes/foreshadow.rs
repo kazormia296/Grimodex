@@ -1376,10 +1376,10 @@ mod tests {
         let res = tracked_foreshadow_create(&conn, create_input("f1", "Plant")).unwrap();
         assert_eq!(row_version(&conn, "f1"), 0);
 
-        revert_undo_journal_in_tx(&conn, "p1", &res.undo_journal_id).unwrap();
+        revert_undo_journal_in_tx(&conn, "p1", &res.undo_journal_id, None).unwrap();
         assert_eq!(count(&conn, "foreshadows"), 0, "undo create = delete");
 
-        apply_undo_journal_in_tx(&conn, "p1", &res.undo_journal_id).unwrap();
+        apply_undo_journal_in_tx(&conn, "p1", &res.undo_journal_id, None).unwrap();
         let (title, secret, lb, version): (String, i64, String, i64) = conn
             .query_row(
                 "SELECT title, secret, load_bearing, version FROM foreshadows WHERE id = 'f1'",
@@ -1400,7 +1400,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(journal_result, 1);
-        revert_undo_journal_in_tx(&conn, "p1", &res.undo_journal_id).unwrap();
+        revert_undo_journal_in_tx(&conn, "p1", &res.undo_journal_id, None).unwrap();
         assert_eq!(count(&conn, "foreshadows"), 0);
     }
 
@@ -1417,7 +1417,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let result = revert_undo_journal_in_tx(&conn, "p1", &res.undo_journal_id);
+        let result = revert_undo_journal_in_tx(&conn, "p1", &res.undo_journal_id, None);
         assert!(result.is_err(), "conflict must bail, not clobber");
         assert_eq!(count(&conn, "foreshadows"), 1, "row must survive");
     }
@@ -1445,7 +1445,7 @@ mod tests {
         .unwrap();
         assert_eq!(row_version(&conn, "f1"), 1);
 
-        revert_undo_journal_in_tx(&conn, "p1", &res.undo_journal_id).unwrap();
+        revert_undo_journal_in_tx(&conn, "p1", &res.undo_journal_id, None).unwrap();
         let (title, abandoned): (String, i64) = conn
             .query_row(
                 "SELECT title, abandoned FROM foreshadows WHERE id = 'f1'",
@@ -1464,7 +1464,7 @@ mod tests {
             .unwrap();
         assert_eq!(stale_changed, 0, "pre-undo editor token must stay stale");
 
-        apply_undo_journal_in_tx(&conn, "p1", &res.undo_journal_id).unwrap();
+        apply_undo_journal_in_tx(&conn, "p1", &res.undo_journal_id, None).unwrap();
         let (title, abandoned): (String, i64) = conn
             .query_row(
                 "SELECT title, abandoned FROM foreshadows WHERE id = 'f1'",
@@ -1513,7 +1513,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let result = revert_undo_journal_in_tx(&conn, "p1", &res.undo_journal_id);
+        let result = revert_undo_journal_in_tx(&conn, "p1", &res.undo_journal_id, None);
         assert!(result.is_err(), "conflict must bail, not clobber");
         assert_eq!(
             conn.query_row("SELECT title FROM foreshadows WHERE id = 'f1'", [], |r| {
@@ -1562,7 +1562,7 @@ mod tests {
         .unwrap();
         assert_eq!(row_version(&conn, "f1"), 2);
 
-        revert_undo_journal_in_tx(&conn, "p1", &second.undo_journal_id).unwrap();
+        revert_undo_journal_in_tx(&conn, "p1", &second.undo_journal_id, None).unwrap();
         assert_eq!(
             conn.query_row("SELECT title FROM foreshadows WHERE id = 'f1'", [], |r| {
                 r.get::<_, String>(0)
@@ -1572,7 +1572,7 @@ mod tests {
         );
         assert_eq!(row_version(&conn, "f1"), 3);
 
-        revert_undo_journal_in_tx(&conn, "p1", &first.undo_journal_id).unwrap();
+        revert_undo_journal_in_tx(&conn, "p1", &first.undo_journal_id, None).unwrap();
         assert_eq!(
             conn.query_row("SELECT title FROM foreshadows WHERE id = 'f1'", [], |r| {
                 r.get::<_, String>(0)
@@ -1582,9 +1582,9 @@ mod tests {
         );
         assert_eq!(row_version(&conn, "f1"), 4);
 
-        apply_undo_journal_in_tx(&conn, "p1", &first.undo_journal_id).unwrap();
+        apply_undo_journal_in_tx(&conn, "p1", &first.undo_journal_id, None).unwrap();
         assert_eq!(row_version(&conn, "f1"), 5);
-        apply_undo_journal_in_tx(&conn, "p1", &second.undo_journal_id).unwrap();
+        apply_undo_journal_in_tx(&conn, "p1", &second.undo_journal_id, None).unwrap();
         assert_eq!(
             conn.query_row("SELECT title FROM foreshadows WHERE id = 'f1'", [], |r| {
                 r.get::<_, String>(0)
@@ -1660,7 +1660,7 @@ mod tests {
         )
         .unwrap();
 
-        revert_undo_journal_in_tx(&conn, "p1", "full-root-journal").unwrap();
+        revert_undo_journal_in_tx(&conn, "p1", "full-root-journal", None).unwrap();
         let undone: (String, String, i64, i64) = conn
             .query_row(
                 "SELECT title, mechanism, codex_link_dirty_at, version
@@ -1671,7 +1671,7 @@ mod tests {
             .unwrap();
         assert_eq!(undone, ("Before".into(), "setup-payoff".into(), 7, 2));
 
-        apply_undo_journal_in_tx(&conn, "p1", "full-root-journal").unwrap();
+        apply_undo_journal_in_tx(&conn, "p1", "full-root-journal", None).unwrap();
         let redone: (String, String, i64, i64) = conn
             .query_row(
                 "SELECT title, mechanism, codex_link_dirty_at, version
@@ -1726,10 +1726,10 @@ mod tests {
         )
         .unwrap();
 
-        revert_undo_journal_in_tx(&conn, "p1", "legacy-journal").unwrap();
+        revert_undo_journal_in_tx(&conn, "p1", "legacy-journal", None).unwrap();
         assert_eq!(row_updated_at(&conn, "f1"), 1000);
         assert_eq!(row_version(&conn, "f1"), 0);
-        apply_undo_journal_in_tx(&conn, "p1", "legacy-journal").unwrap();
+        apply_undo_journal_in_tx(&conn, "p1", "legacy-journal", None).unwrap();
         assert_eq!(row_updated_at(&conn, "f1"), 2000);
         assert_eq!(row_version(&conn, "f1"), 0);
     }
