@@ -760,6 +760,16 @@ fn load_scene_canonical_text(
                 "NEX_SOURCE_KEY_INVALID: scene-body sourceKey must be project:scene:<id>"
             )
         })?;
+    load_scene_canonical_text_by_id(conn, project_id, scene_id)
+}
+
+/// Shared by stale-source re-anchoring and explicit quote verification only.
+/// The canonical body must stay local to the Native check.
+pub(super) fn load_scene_canonical_text_by_id(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> anyhow::Result<String> {
     let content: Option<String> = conn
         .query_row(
             "SELECT content
