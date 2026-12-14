@@ -25,7 +25,7 @@ vi.mock("@/features/ai-audit/api", () => ({
 }));
 
 import { useAbComparison } from "./useAbComparison";
-import type { AbDispatcher } from "./abHarness";
+import { buildAbSettingsAuthority, type AbDispatcher } from "./abHarness";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 
@@ -205,7 +205,7 @@ describe("useAbComparison", () => {
       useAbComparison({ surface: "chat", dispatch: slow }),
     );
 
-    let runPromise!: Promise<void>;
+    let runPromise!: ReturnType<typeof result.current.run>;
     act(() => {
       runPromise = result.current.run(BASE, [
         { id: "baseline", config: {} },
@@ -219,6 +219,39 @@ describe("useAbComparison", () => {
     });
     expect(result.current.state.running).toBe(false);
   });
+
+  it.each([DEFAULT_AI_SETTINGS, null])(
+    "run の開始時に設定を照合する（%#）",
+    async (settings) => {
+      const dispatch = vi.fn(okDispatch);
+      const { result } = renderHook(() =>
+        useAbComparison({ surface: "chat", projectId: "p1", dispatch }),
+      );
+      const slots = [
+        { id: "baseline", config: {} },
+        { id: "s2", config: { model: "b" } },
+      ];
+      useAiSettingsStore.setState({ settings });
+      await act(async () => result.current.run(BASE, slots));
+      const before = result.current.state;
+      const expected =
+        settings === null ? null : buildAbSettingsAuthority(settings);
+      dispatch.mockClear();
+      createAbRun.mockClear();
+      await act(async () => {
+        const started = result.current.run(BASE, slots, expected);
+        useAiSettingsStore.setState({
+          settings: { ...DEFAULT_AI_SETTINGS, model: "m2" },
+        });
+        await expect(started).resolves.toBe("mismatch");
+      });
+      expect(result.current.state).toBe(before);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(createAbRun).not.toHaveBeenCalled();
+      await act(async () => result.current.run(BASE, slots));
+      expect(dispatch).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it("reuses unchanged ok slots and only regenerates edited ones", async () => {
     const calls: string[] = [];

@@ -25,6 +25,7 @@ import {
   createNonSceneTurnContextRequest,
   type CreateNonSceneTurnContextRequestInput,
 } from "../turnContextRequest";
+import { CodexContextReadError, stripCodexContent } from "./codexContextIndex";
 import {
   collectNonSceneContext,
   createNonSceneContextSourceDeps,
@@ -877,6 +878,35 @@ describe("collectNonSceneContext", () => {
         createNonSceneContextSourceDeps(),
       ),
     ).rejects.toThrow("required codex context anchor is unavailable");
+  });
+
+  it("Codex 会話の対象を三つの読みで照合する", async () => {
+    const selected = codexEntry("selected", { content: doc("人物の本文") });
+    const row = { ...stripCodexContent(selected), contextMode: "hidden" };
+    const order: string[] = [];
+    await expect(
+      collectNonSceneContext(
+        request({
+          scope: { kind: "codex", entryId: selected.id },
+          containerScope: "codex",
+          scopeAnchorId: selected.id,
+          activeSceneId: "",
+        }),
+        createNonSceneContextSourceDeps({
+          fetchProjectContext: async () => ({ title: "P", language: "ja" }),
+          listCodexContextMetadata: async () => {
+            order.push(row.contextMode);
+            return [row];
+          },
+          listCodexEntriesByIds: async (_project, ids) => {
+            expect(ids).toEqual([selected.id]);
+            order.push(selected.contextMode);
+            return [selected];
+          },
+        }),
+      ),
+    ).rejects.toBeInstanceOf(CodexContextReadError);
+    expect(order).toEqual(["hidden", "mentioned", "hidden"]);
   });
 
   it("fails when an explicit codex anchor resolves hidden", async () => {

@@ -33,6 +33,7 @@ import {
   writeChatInputDraft,
 } from "@/features/chat/chatInputDraftStorage";
 import { useChatStore } from "@/features/chat/chatStore";
+import { codexPhaseRead } from "@/features/chat/context/sources/codexPhaseRead.testSupport";
 import { ChatInput } from "@/features/chat/components/ChatInput";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -49,6 +50,8 @@ const mocks = vi.hoisted(() => ({
   entries: vi.fn(),
   full: vi.fn(),
   phases: vi.fn(),
+  overrides: vi.fn(),
+  workspace: vi.fn(() => "/workspace-ab"),
   pins: vi.fn(),
   details: vi.fn(),
   relations: vi.fn(),
@@ -57,7 +60,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/features/ai-audit/api", async (original) => ({
   ...(await original()),
-  snapshotAiAuditWorkspacePath: () => "/workspace-ab",
+  snapshotAiAuditWorkspacePath: mocks.workspace,
   beginAiAuditExecutionInWorkspace: mocks.cacheHit,
   cacheHitAiAuditExecution: async () => {},
 }));
@@ -93,7 +96,7 @@ vi.mock("@/features/codex/api", async (original) => ({
 vi.mock("@/features/codex/phaseApi", async (original) => ({
   ...(await original()),
   listPhasesByEntryIds: mocks.phases,
-  listDetailOverridesByPhaseIds: async () => [],
+  listDetailOverridesByPhaseIds: mocks.overrides,
 }));
 vi.mock("@/features/codex/detailApi", async (original) => ({
   ...(await original()),
@@ -268,6 +271,7 @@ describe("チャット比較の実行直前の照合", () => {
         ),
       );
     mocks.phases.mockReset().mockResolvedValue([]);
+    mocks.overrides.mockResolvedValue([]);
     mocks.pins.mockResolvedValue([]);
     mocks.details.mockResolvedValue([]);
     mocks.relations.mockResolvedValue([]);
@@ -327,6 +331,80 @@ describe("チャット比較の実行直前の照合", () => {
     );
     return { resolve, reject };
   }
+
+  it.each(["provider", "endpoint", "同じ設定"])(
+    "組み直しを待って設定を照合する（%s）",
+    async (kind) => {
+      const endpoint = { id: "a", label: "A", baseUrl: "https://a.example/v1" };
+      const settings = {
+        ...DEFAULT_AI_SETTINGS,
+        provider: "openai-compatible" as const,
+        activeOpenaiCompatibleEndpointId: endpoint.id,
+        openaiCompatibleEndpoints: [endpoint],
+      };
+      useAiSettingsStore.setState({ settings });
+      const { run } = await openComparison();
+      const original = await build.mock.results[0].value;
+      const pending = nextPrompt();
+      mocks.workspace.mockClear();
+      fireEvent.click(run);
+      expect(run).toBeDisabled();
+      expect(build).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        useAiSettingsStore.setState({
+          settings: {
+            ...settings,
+            ...(kind === "provider" ? { provider: "openrouter" as const } : {}),
+            ...(kind === "endpoint"
+              ? {
+                  openaiCompatibleEndpoints: [
+                    { ...endpoint, baseUrl: "https://b.example/v1" },
+                  ],
+                }
+              : {}),
+          },
+        });
+        pending.resolve(original);
+      });
+      await waitFor(() => expect(run).toBeEnabled());
+      if (kind === "同じ設定") {
+        expect(mocks.dispatch).toHaveBeenCalledTimes(2);
+        expect(mocks.error).not.toHaveBeenCalled();
+      } else {
+        expect(mocks.dispatch).not.toHaveBeenCalled();
+        expect(mocks.workspace).not.toHaveBeenCalled();
+        expect(mocks.cacheHit).not.toHaveBeenCalled();
+        expect(mocks.error).toHaveBeenCalledExactlyOnceWith(
+          i18next.t("abTest.buildPromptFailed"),
+        );
+      }
+    },
+  );
+
+  it.each(["開いたまま", "閉じる", "会話を変更"])(
+    "run の読みと表示を照合する（%s）",
+    async (step) => {
+      const { run } = await openComparison();
+      mocks.workspace.mockClear().mockImplementationOnce(() => {
+        if (step === "会話を変更")
+          useChatStore.setState({ activeSessionId: "chat-b" });
+        else useAiSettingsStore.setState({ settings: null });
+        if (step === "閉じる") cleanup();
+        return workspacePath;
+      });
+      await act(async () => fireEvent.click(run));
+      await waitFor(() => expect(mocks.workspace).toHaveBeenCalled());
+      await act(async () => {});
+      expect(mocks.dispatch).not.toHaveBeenCalled();
+      if (step === "閉じる") expect(mocks.error).not.toHaveBeenCalled();
+      else {
+        expect(mocks.error).toHaveBeenCalledExactlyOnceWith(
+          i18next.t("abTest.buildPromptFailed"),
+        );
+        expect(run).toBeEnabled();
+      }
+    },
+  );
 
   it.each(["押下順", "逆順", "逆順・例外"])(
     "比較の起動と実行を照合する（%s）",
@@ -475,6 +553,86 @@ describe("チャット比較の実行直前の照合", () => {
       saveDraft("chat-a", draft);
       mocks.entries.mockResolvedValue([parent, child]);
       mocks.details.mockResolvedValue([detail]);
+    });
+
+    it.each(["索引と本文", "本文", "同じ指定"])(
+      "比較で Phase の適用を照合する（%s）",
+      async (step) => {
+        const sample = codexPhaseRead(projectId, "scene");
+        const { entry: row, phase: current, last, override } = sample;
+        mocks.entries.mockResolvedValue([
+          row,
+          { ...child, contextMode: "hidden" },
+        ]);
+        mocks.full.mockResolvedValue([row]);
+        mocks.phases.mockResolvedValue([current]);
+        mocks.details.mockResolvedValue([sample.detail]);
+        mocks.overrides.mockResolvedValue([override]);
+        mocks.pins.mockResolvedValue([{ ...pin, id: row.id }]);
+        const { run } = await openComparison();
+        const prompt = await build.mock.results[0].value;
+        for (const text of [
+          current.summaryOverride,
+          sample.body,
+          override.value,
+        ])
+          expect(prompt).toContain(text);
+        expect(prompt).not.toContain(child.summary);
+        if (step === "同じ指定") {
+          fireEvent.click(run);
+          await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+          for (const [messages] of mocks.dispatch.mock.calls)
+            expect(messages).toEqual([{ role: "user", content: prompt }]);
+          expect(mocks.error).not.toHaveBeenCalled();
+        } else {
+          mocks.phases
+            .mockResolvedValueOnce(step === "本文" ? [] : [current])
+            .mockResolvedValueOnce([current])
+            .mockResolvedValueOnce([last]);
+          const log = vi.spyOn(console, "error").mockImplementation(() => {});
+          try {
+            await expectBlocked(run);
+            expect(await build.mock.results[1].value).toBe(`[user]\n${draft}`);
+          } finally {
+            log.mockRestore();
+          }
+        }
+        expect(mocks.full.mock.calls).toEqual(
+          Array(2).fill([projectId, [row.id]]),
+        );
+        expect(mocks.phases).toHaveBeenCalledTimes(6);
+      },
+    );
+
+    it("名前の組み立てで索引の Phase を照合する", async () => {
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+        },
+      });
+      const sample = codexPhaseRead(projectId, "scene", "mentioned");
+      const target = { ...sample.entry, parentId: parent.id };
+      mocks.entries.mockResolvedValue([parent, target]);
+      mocks.full.mockResolvedValue([parent]);
+      mocks.overrides.mockImplementation(async (ids) =>
+        ids.includes(sample.phase.id) ? [sample.override] : [],
+      );
+      mocks.phases.mockImplementation(async (ids) =>
+        ids.includes(target.id) ? [sample.phase] : [],
+      );
+      const prompt = await build(draft);
+      expect(prompt).toContain(target.name);
+      expect(prompt).not.toContain(sample.phase.summaryOverride);
+      mocks.phases
+        .mockResolvedValueOnce([sample.phase])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([sample.last]);
+      await expectSendFailure();
+      expect(mocks.full.mock.calls).toEqual(
+        Array(2).fill([projectId, [parent.id]]),
+      );
     });
 
     it("子・関係・詳細参照と mention・pin の指定を照合する", async () => {

@@ -21,6 +21,8 @@ import {
   hashChatInputDraftWorkspace,
 } from "./chatInputDraftPurge";
 import { useAiSettingsStore, DEFAULT_AI_SETTINGS } from "./store";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import { codexPhaseRead } from "./context/sources/codexPhaseRead.testSupport";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import {
@@ -4356,6 +4358,66 @@ describe("useChatStore", () => {
     });
 
     describe.each(["Chat", "Agent"])("%s の文脈の照合", (mode) => {
+      it.each(["scene", "project"] as const)(
+        "送信時に Phase の読みを照合する（%s）",
+        async (chatScope) => {
+          const codex = await import("@/features/codex/api");
+          const phases = await import("@/features/codex/phaseApi");
+          const details = await import("@/features/codex/detailApi");
+          const { entry, sceneTimeIndex, phase, last, detail, override } =
+            codexPhaseRead("proj-1", "scene-1");
+          const rows = vi.mocked(codex.listCodexEntriesForContext);
+          const list = vi.mocked(phases.listPhasesByEntryIds);
+          const overrides = vi.mocked(phases.listDetailOverridesByPhaseIds);
+          const values = vi.mocked(details.listContextDetailsByEntryIds);
+          const previous = usePhaseStore.getState().sceneTimeIndex;
+          const settings = useAiSettingsStore.getState().settings;
+          onTestFinished(() => {
+            for (const mock of [rows, list, overrides, values])
+              mock.mockReset();
+            usePhaseStore.setState({ sceneTimeIndex: previous });
+            useAiSettingsStore.setState({ settings });
+            vi.unstubAllGlobals();
+          });
+          configurePlainCaptureTurn();
+          useChatStore.setState({ chatScope, agentMode: mode === "Agent" });
+          usePhaseStore.setState({ sceneTimeIndex });
+          installChatCaptureBridge(async () => ({ ok: true, value: [] }));
+          rows.mockResolvedValue([entry]);
+          list
+            .mockResolvedValueOnce([phase])
+            .mockResolvedValueOnce([phase])
+            .mockResolvedValue([last]);
+          overrides.mockResolvedValue([override]);
+          values.mockResolvedValue([detail]);
+          mockStreamResponse("返答");
+          mockSendAgentMessage.mockResolvedValue({
+            blocks: [{ type: "text", content: "返答" }],
+            stopReason: "end_turn",
+          });
+
+          await useChatStore.getState().sendMessage("案を出す", "指示");
+
+          expect(codex.listCodexContextMetadata).toHaveBeenCalledTimes(2);
+          expect(
+            codex.listCodexEntriesForContextByIds,
+          ).toHaveBeenCalledExactlyOnceWith(entry.projectId, [entry.id]);
+          expect(list.mock.calls).toEqual(Array(3).fill([[entry.id]]));
+          expect(values).toHaveBeenCalledWith([entry.id]);
+          expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+          expect(mockSendAgentMessage).not.toHaveBeenCalled();
+          expect(mockAddMessage).not.toHaveBeenCalled();
+          expect(mockBuildSystemPrompt).not.toHaveBeenCalled();
+          const message = i18next.t("common.error");
+          expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
+          expect(useChatStore.getState()).toMatchObject({
+            error: message,
+            messages: [],
+            isStreaming: false,
+          });
+        },
+      );
+
       it.each(["指定", "fetch timeout", "rate limit 429"])(
         "送信時の表示と記録を確認する（%s）",
         async (step) => {
