@@ -4983,6 +4983,7 @@
   "workspace": {
     "invalidPath": "Workspace \"{{path}}\" does not exist or is invalid. Removed from the list.",
     "openInProgress": "A workspace is already being opened. Please wait for it to finish",
+    "switchBlockedBySave": "The workspace wasn't switched because we couldn't confirm that the previous save had finished. Wait a moment, then try again.",
     "switchBlockedByPanelWindow": "Another window couldn't be closed, so the workspace wasn't switched. Finish your work in that window, close it, and try again.",
     "restoreBlockedByPanelWindow": "Another window couldn't be closed, so nothing was restored. Finish your work in that window, close it, and try again.",
     "leaseTimeoutHint": "Another app is using this workspace, so the operation could not start. Quit any client that uses the Grimodex MCP (such as Claude Desktop), then open the workspace again.",

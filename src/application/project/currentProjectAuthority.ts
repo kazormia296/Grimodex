@@ -1,6 +1,12 @@
 export const FALLBACK_PROJECT_ID = "default-project";
 
 let currentProjectId: string | null = null;
+const projectChangeListeners = new Set<() => void>();
+
+export function subscribeCurrentProjectChange(listener: () => void) {
+  projectChangeListeners.add(listener);
+  return () => projectChangeListeners.delete(listener);
+}
 
 /**
  * Publish the current Project identity independently from the Zustand UI
@@ -8,7 +14,9 @@ let currentProjectId: string | null = null;
  * the concrete Project store.
  */
 export function publishCurrentProjectId(projectId: string | null): void {
+  if (currentProjectId === projectId) return;
   currentProjectId = projectId;
+  for (const listener of projectChangeListeners) listener();
 }
 
 /** Current Project id for imperative application and feature services. */
