@@ -228,7 +228,6 @@ impl<'a> EventHintTargets<'a> {
             let Ok(event_id) = row.get_ref(0)?.as_str() else {
                 continue;
             };
-            let current = row.get_ref(1)?.as_str()?;
             // SQLite can emit invalid UTF-8 for lone JSON surrogates. Keep origin IDs
             // for self-exclusion and reject damaged quote pairs individually below.
             let origins: Vec<(String, Option<String>)> =
@@ -242,8 +241,10 @@ impl<'a> EventHintTargets<'a> {
                     reasons.push(reason);
                 }
             };
-            for &target in self.by_title(current) {
-                record(target, "same-title");
+            if let Ok(current) = row.get_ref(1)?.as_str() {
+                for &target in self.by_title(current) {
+                    record(target, "same-title");
+                }
             }
             for title in origins.iter().filter_map(|(_, title)| title.as_deref()) {
                 for &target in self.by_title(title) {
