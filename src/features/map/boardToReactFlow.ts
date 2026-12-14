@@ -1,6 +1,5 @@
 import type { Edge, Node } from "@xyflow/react";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
-import { NAMED_EDGE_SPACING } from "./edges/labelGeometry";
 import { layoutFor } from "./layouts";
 import type { LayoutUserEdge } from "./layouts/types";
 import { posToNodeKey } from "./layouts/posToNodeKey";
@@ -269,16 +268,15 @@ export function buildMapEdgesFromData(input: {
   for (const group of groups.values()) {
     if (group.length < 2) continue;
     group.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    const base = group.some(
-      (edge) => edge.data?.forwardLabel || edge.data?.backwardLabel,
-    )
-      ? NAMED_EDGE_SPACING
-      : 32;
+    const base = group.some((edge) => edge.data?.backwardLabel) ? 64 : 32;
     const spacing = Math.min(base, 128 / (group.length - 1));
     group.forEach((edge, i) => {
+      if (!edge.data) return;
+      // 曲げない中央の線も、空のラベル欄は表示しない。
+      edge.data.inParallelGroup = true;
       const offset = (i - (group.length - 1) / 2) * spacing;
       // 組の基準方向から、各線の source → target の法線に直す。
-      if (offset !== 0 && edge.data) {
+      if (offset !== 0) {
         edge.data.bend = edge.source < edge.target ? offset : -offset;
       }
     });

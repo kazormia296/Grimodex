@@ -1,8 +1,5 @@
 import { Position } from "@xyflow/react";
 
-export const NAMED_EDGE_SPACING = 64;
-export const LABEL_HIT_AREA = { width: 80, height: 32 };
-
 export type Pt = { x: number; y: number };
 export type ControlPoints = { p0: Pt; p1: Pt; p2: Pt; p3: Pt };
 
@@ -151,28 +148,4 @@ export function getLabelPos(
   const half = halfExtent(nx, ny, labelW, labelH);
   const d = (half + padding) * sign;
   return { x: B.x + d * nx, y: B.y + d * ny };
-}
-
-/** 曲げた単線の裏の空枠。幅が線間隔を超えるので、縦に近い線では接線方向にも逃がす。 */
-export function getBackwardPlaceholderPos(
-  { p0, p1, p2, p3 }: ControlPoints,
-  hint: Pt,
-  padding: number,
-): Pt {
-  const { width, height } = LABEL_HIT_AREA;
-  const mid = bezierAt(p0, p1, p2, p3, 0.5);
-  const pos = getLabelPos(p0, p1, p2, p3, width, height, hint, padding);
-  const dx = pos.x - mid.x;
-  const dy = pos.y - mid.y;
-  const gap = height / 2 + padding;
-  const clearance = dy - hint.y * NAMED_EDGE_SPACING;
-  if (Math.abs(clearance) >= gap || dx === 0) return pos;
-
-  // 隣の中点から上下に半高＋余白を確保。真縦なら左右の枠を上下に振り分ける。
-  const side = Math.sign(clearance) || Math.sign(dx);
-  const shiftY = side * gap - clearance;
-  return {
-    x: pos.x - (shiftY * dy) / dx + Math.sign(dx) * padding,
-    y: pos.y + shiftY,
-  };
 }

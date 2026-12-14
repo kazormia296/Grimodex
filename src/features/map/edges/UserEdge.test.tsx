@@ -92,35 +92,39 @@ describe("UserEdge — 同じ節点を結ぶ曲線", () => {
     ).toEqual(coords.map((v) => expect.closeTo(v, 6)));
   }
 
-  it("端点はそのまま、制御点と空のラベルの中心をずらす", () => {
-    const { container } = render(
-      <UserEdge {...makeProps({ data: { bend: 15 * Math.SQRT2 } })} />,
-    );
+  it("端点はそのまま、制御点と編集中の入力欄の中心をずらす", () => {
+    const data = {
+      inParallelGroup: true,
+      bend: 15 * Math.SQRT2,
+      startEditField: "forwardLabel",
+    };
+    const { container } = render(<UserEdge {...makeProps({ data })} />);
     expectCurve(0, [0, 0, 30, 20, 30, 120, 100, 100]);
     const anchor = container.querySelector<HTMLElement>(".nodrag")!;
     expect(anchor.style.transform).toMatch(/translate\(35px,\s*65px\)/);
   });
 
-  it.each([-1, 1, 0])(
-    "裏の空枠は曲がりの反対側、曲げなければ中央 (符号 %i)",
-    (sign) => {
-      const data = {
-        forwardLabel: "表",
-        ...(sign && { bend: sign * 15 * Math.SQRT2 }),
-      };
-      render(<UserEdge {...makeProps({ data, selected: true })} />);
-      const wrapper = screen
-        .getByRole("button")
-        .closest<HTMLElement>("div.nodrag")!;
-      const [, x, y] = wrapper.style.transform
-        .match(/translate\(([-.\d]+)px,\s*([-.\d]+)px\)/)!
-        .map(Number);
-      if (!sign) {
-        expect([x, y]).toEqual([50, 50]);
-      } else {
-        // 中点は (50 − 15s, 50 + 15s)。80×32 の枠全体が反対側にある。
-        expect(sign * (x - y) + 30).toBeGreaterThan(40 + 16);
-      }
+  it.each([{}, { bend: -32 }, { bend: 32 }])(
+    "分けた線は選択中も空欄の要素を置かない %j",
+    (curve) => {
+      const data = { inParallelGroup: true, ...curve };
+      const { container } = render(
+        <UserEdge {...makeProps({ data, selected: true })} />,
+      );
+      expect(container.querySelector("div, button, input")).toBeNull();
+    },
+  );
+
+  it.each(["forwardLabel", "backwardLabel"] as const)(
+    "分けた線で %s だけに名前があれば、その名前だけを表示して編集できる",
+    async (field) => {
+      const data = { inParallelGroup: true, [field]: "名前" };
+      const { container } = render(
+        <UserEdge {...makeProps({ data, selected: true })} />,
+      );
+      expect(container.querySelectorAll(".nodrag")).toHaveLength(1);
+      await userEvent.dblClick(screen.getByText("名前"));
+      expect(screen.getByRole("textbox")).toHaveValue("名前");
     },
   );
 

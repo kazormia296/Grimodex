@@ -4,7 +4,6 @@ import {
   bendControlPoints,
   bezierAt,
   bezierTangent,
-  getBackwardPlaceholderPos,
   getBezierControlPoints,
   getLabelPos,
   halfExtent,
@@ -80,24 +79,6 @@ describe("labelGeometry — getBezierControlPoints", () => {
     expect(cps.p1).toEqual({ x: 50, y: 0 });
     expect(cps.p2).toEqual({ x: 50, y: 0 });
   });
-});
-
-it("斜めの線でも裏の空枠は接線の裏側にあり、隣の中点を覆わない", () => {
-  const cp = getBezierControlPoints(
-    0,
-    0,
-    Position.Bottom,
-    200,
-    200,
-    Position.Top,
-  );
-  const n = Math.SQRT1_2;
-  const bent = bendControlPoints(cp, -n, n, 32);
-  const box = getBackwardPlaceholderPos(bent, { x: n, y: -n }, 6);
-  const mid = { x: 100 - 32 * n, y: 100 + 32 * n };
-  // 中点の接線は (2, 1)。枠の左下も接線より裏側にある。
-  expect(box.x - 40 - mid.x).toBeGreaterThan(2 * (box.y + 16 - mid.y));
-  expect(box.y - 16).toBeGreaterThan(100 - 32 * n);
 });
 
 describe("labelGeometry — getLabelPos", () => {

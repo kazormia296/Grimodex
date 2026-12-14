@@ -20,10 +20,8 @@ import {
   bendControlPoints,
   bezierAt,
   cubicPath,
-  getBackwardPlaceholderPos,
   getBezierControlPoints,
   getLabelPos,
-  LABEL_HIT_AREA,
   type ControlPoints,
   type Pt,
 } from "./labelGeometry";
@@ -37,6 +35,7 @@ import type { QuiescenceParticipantFlushOptions } from "@/application/lifecycle/
 
 export interface UserEdgeData {
   bend?: number;
+  inParallelGroup?: boolean;
   forwardLabel?: string | null;
   backwardLabel?: string | null;
   style?: "solid" | "dashed" | "dotted";
@@ -65,7 +64,7 @@ function InlineLabel({
   anchorY,
   controlPoints,
   outwardHint,
-  offsetPlaceholder,
+  hidePlaceholder,
   selected,
   field,
   participantId,
@@ -79,7 +78,7 @@ function InlineLabel({
   anchorY: number;
   controlPoints: ControlPoints;
   outwardHint: Pt;
-  offsetPlaceholder?: boolean;
+  hidePlaceholder?: boolean;
   selected: boolean;
   field: "forwardLabel" | "backwardLabel";
   participantId: string;
@@ -207,17 +206,11 @@ function InlineLabel({
     return () => ro.disconnect();
   }, [hasText, value, editing]);
 
+  if (hidePlaceholder && !hasText && !editing) return null;
+
   let cx = anchorX;
   let cy = anchorY;
-  if (offsetPlaceholder && !hasText && !editing) {
-    const pos = getBackwardPlaceholderPos(
-      controlPoints,
-      outwardHint,
-      LABEL_PADDING,
-    );
-    cx = pos.x;
-    cy = pos.y;
-  } else if (hasText && size) {
+  if (hasText && size) {
     const { p0, p1, p2, p3 } = controlPoints;
     const pos = getLabelPos(
       p0,
@@ -306,7 +299,8 @@ function InlineLabel({
         <div
           style={{
             position: "relative",
-            ...LABEL_HIT_AREA,
+            width: 80,
+            height: 32,
             cursor: "text",
           }}
         >
@@ -386,11 +380,10 @@ export const UserEdge = memo(function UserEdge({
     typeof d.forwardLabel === "string" && d.forwardLabel.length > 0;
   const backwardHasText =
     typeof d.backwardLabel === "string" && d.backwardLabel.length > 0;
-  // The backward「＋ラベル」affordance only appears once the forward label
-  // exists, so a labelless edge surfaces a single "＋ラベル" entry point.
-  // Parallel rendering kicks in only after the backward label actually has
-  // text — otherwise the backward affordance shares the single curve.
-  const showBackwardSlot = forwardHasText || backwardHasText;
+  // 分けた線は空でも両方の欄で右クリックからの編集指示を受け取る。
+  // 単独の線は名前が付くまで表の「＋ラベル」だけを出す。
+  const showBackwardSlot =
+    d.inParallelGroup || forwardHasText || backwardHasText;
   const parallel = backwardHasText;
 
   if (!params) return null;
@@ -555,6 +548,7 @@ export const UserEdge = memo(function UserEdge({
           anchorY={front.y}
           controlPoints={front.control}
           outwardHint={forwardHint}
+          hidePlaceholder={d.inParallelGroup}
           selected={!!selected}
           field="forwardLabel"
           participantId={`map-edge-label:${id}:forwardLabel`}
@@ -575,7 +569,7 @@ export const UserEdge = memo(function UserEdge({
             anchorY={back.y}
             controlPoints={back.control}
             outwardHint={backwardHint}
-            offsetPlaceholder={!parallel && bend !== 0}
+            hidePlaceholder={d.inParallelGroup}
             selected={!!selected}
             field="backwardLabel"
             participantId={`map-edge-label:${id}:backwardLabel`}

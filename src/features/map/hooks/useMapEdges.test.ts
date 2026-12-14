@@ -4,7 +4,7 @@ import { expect, it, vi } from "vitest";
 import { DEFAULT_SHOW } from "../types";
 import { useMapEdges } from "./useMapEdges";
 
-it("名前の保存用の欄を追加しても各線の bend を引き継ぐ", () => {
+it("名前の保存用の欄を追加しても各線の組の印と bend を引き継ぐ", () => {
   const { result } = renderHook(() =>
     useMapEdges({
       positions: ["a", "b"].map((id) => ({
@@ -40,7 +40,7 @@ it("名前の保存用の欄を追加しても各線の bend を引き継ぐ", (
     }),
   );
   expect(result.current.map((edge) => edge.data)).toMatchObject([
-    { bend: -16, onLabelSave: expect.any(Function) },
-    { bend: 16, onLabelSave: expect.any(Function) },
+    { inParallelGroup: true, bend: -16, onLabelSave: expect.any(Function) },
+    { inParallelGroup: true, bend: 16, onLabelSave: expect.any(Function) },
   ]);
 });

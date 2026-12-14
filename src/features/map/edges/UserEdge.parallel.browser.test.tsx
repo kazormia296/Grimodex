@@ -1,13 +1,28 @@
 import "@xyflow/react/dist/style.css";
 import { ReactFlow } from "@xyflow/react";
-import { render, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { expect, it } from "vitest";
+import { userEvent } from "vitest/browser";
 import { buildMapEdgesFromData } from "../boardToReactFlow";
+import { pendingEdgeLabelEdits } from "../mapApi";
 import { DEFAULT_SHOW, type MapNodePositionRecord } from "../types";
 import { bezierAt } from "./labelGeometry";
 import { UserEdge } from "./UserEdge";
 
-async function renderEdges(count: number, vertical: boolean, reverseIndex = 0) {
+const layouts = {
+  横: { x: 30, y: 180, dx: 460, dy: 0 },
+  縦: { x: 240, y: 30, dx: 0, dy: 310 },
+  短い横: { x: 30, y: 180, dx: 240, dy: 0 }, // 節点の幅 80px を除くと 160px
+  斜め: { x: 30, y: 30, dx: 300, dy: 300 },
+};
+const edgeTypes = { user: UserEdge };
+
+async function renderEdges(
+  ids: number[],
+  layout: keyof typeof layouts,
+  named = true,
+) {
+  const { x, y, dx, dy } = layouts[layout];
   const positions: MapNodePositionRecord[] = ["a", "b"].map((id, i) => ({
     id,
     boardId: "board",
@@ -17,8 +32,8 @@ async function renderEdges(count: number, vertical: boolean, reverseIndex = 0) {
     snippetId: null,
     stickyId: null,
     aiBranchId: null,
-    x: vertical ? 240 : 30 + i * 460,
-    y: vertical ? 30 + i * 310 : 180,
+    x: x + i * dx,
+    y: y + i * dy,
     pinned: 0,
     zIndex: 0,
     createdAt: "",
@@ -30,11 +45,11 @@ async function renderEdges(count: number, vertical: boolean, reverseIndex = 0) {
     style: { width: 80, height: 40 },
     data: { label: id },
   }));
-  const userEdges = Array.from({ length: count }, (_, i) => ({
-    id: String(i),
-    fromPositionId: i === reverseIndex ? "b" : "a",
-    toPositionId: i === reverseIndex ? "a" : "b",
-    forwardLabel: `L${i}`,
+  const userEdges = ids.map((id) => ({
+    id: String(id),
+    fromPositionId: id === 0 ? "b" : "a",
+    toPositionId: id === 0 ? "a" : "b",
+    forwardLabel: named ? `L${id}` : null,
     style: "solid",
     color: "blue",
     direction: "none",
@@ -48,27 +63,35 @@ async function renderEdges(count: number, vertical: boolean, reverseIndex = 0) {
     phasesByEntry: {},
     show: DEFAULT_SHOW,
   });
-  const { container, getByText } = render(
+  const board = (rows = edges) => (
     <div style={{ width: 600, height: 420 }}>
       <ReactFlow
         nodes={nodes}
-        edges={edges}
-        edgeTypes={{ user: UserEdge }}
+        edges={rows}
+        edgeTypes={edgeTypes}
         defaultViewport={{ x: 0, y: 0, zoom: 1 }}
       />
-    </div>,
+    </div>
   );
+  const view = render(board());
+  const { container, getByText } = view;
   return waitFor(() => {
     const paths = Array.from(
       container.querySelectorAll<SVGPathElement>(".react-flow__edge-path"),
     );
-    expect(paths).toHaveLength(count);
-    for (const path of paths)
-      expect(path.getTotalLength()).toBeGreaterThan(200);
-    const names = userEdges.map(({ forwardLabel }) => getByText(forwardLabel));
+    expect(paths).toHaveLength(ids.length);
+    for (const path of paths) {
+      if (layout === "短い横") {
+        const start = path.getPointAtLength(0);
+        const end = path.getPointAtLength(path.getTotalLength());
+        expect(Math.abs(end.x - start.x)).toBeCloseTo(160);
+      } else expect(path.getTotalLength()).toBeGreaterThan(200);
+    }
+    const names = named ? ids.map((id) => getByText(`L${id}`)) : [];
     const labels = names.map((name) => name.getBoundingClientRect());
     for (const box of labels) expect(box.width).toBeGreaterThan(0);
-    return { paths, labels, names, edges };
+    const layer = container.querySelector(".react-flow__edgelabel-renderer")!;
+    return { paths, labels, names, layer, edges, board, view };
   });
 }
 
@@ -94,79 +117,114 @@ function expectSeparate(u: DOMRect, v: DOMRect) {
   ).toBe(true);
 }
 
-it.each([
-  { count: 2, vertical: false },
-  { count: 3, vertical: false },
-  { count: 2, vertical: true },
-  { count: 3, vertical: true },
-])(
-  "表だけの $count 本で裏の空枠が線の中央を覆わない (縦: $vertical)",
-  async ({ count, vertical }) => {
-    const { paths, labels, names, edges } = await renderEdges(
-      count,
-      vertical,
-      -1,
-    );
-    expect(edges.map((e) => e.data?.bend)).toEqual(
-      count === 2 ? [-32, 32] : [-64, undefined, 64],
-    );
-    const centers = paths.map((path) => screenPoint(path, 0.5));
-    for (const [i, edge] of edges.entries()) {
-      const path = paths.find((p) => p.id === edge.id)!;
-      const { x, y } = screenPoint(path, 0.5);
-      const front = names[i].parentElement!;
-      const back = front.nextElementSibling!;
-      const box = back.getBoundingClientRect();
-      expect([box.width, box.height]).toEqual([80, 32]);
-      if (edge.data?.bend) {
-        const label = labels[i];
-        const [start, end, mid] = vertical
-          ? (["left", "right", x] as const)
-          : (["top", "bottom", y] as const);
-        expect(
-          (label[end] < mid && mid < box[start]) ||
-            (box[end] < mid && mid < label[start]),
-        ).toBe(true);
-        for (const p of centers) {
-          expect(
-            p.x < box.left ||
-              p.x > box.right ||
-              p.y < box.top ||
-              p.y > box.bottom,
-          ).toBe(true);
+for (const layout of ["横", "縦", "短い横"] as const) {
+  it.each([2, 3])(
+    `${layout}: 名前のない %i 本はホバー前後とも各線を直接押せる`,
+    async (count) => {
+      const ids = [0, 1, 2].slice(0, count);
+      const { paths, layer, view } = await renderEdges(ids, layout, false);
+      const board = view.container.firstElementChild!;
+      const { left, top } = board.getBoundingClientRect();
+      for (const path of paths) {
+        for (const t of [0.25, 0.5]) {
+          const { x, y } = screenPoint(path, t);
+          const check = () => {
+            expect(layer.childElementCount).toBe(0);
+            const hit = document.elementFromPoint(x, y);
+            expect(hit?.closest(".react-flow__edge")).toBe(
+              path.closest(".react-flow__edge"),
+            );
+          };
+          check();
+          await userEvent.hover(board, {
+            position: { x: x - left, y: y - top },
+          });
+          check();
         }
       }
-      const hit = document.elementFromPoint(x, y);
-      // 曲げない中央の線だけは、自分の裏の空枠も中点に残る。
-      expect(
-        hit?.closest(".react-flow__edge") ===
-          path.closest(".react-flow__edge") ||
-          front.contains(hit) ||
-          (!edge.data?.bend && back.contains(hit)),
-      ).toBe(true);
-      for (let j = 0; j < i; j++) expectSeparate(labels[i], labels[j]);
+    },
+  );
+}
+
+it("斜めの表だけの 3 本は入力順が id 順と違っても各名前の中心を押せる", async () => {
+  const { names, labels, layer } = await renderEdges([2, 0, 1], "斜め");
+  expect(layer.childElementCount).toBe(3);
+  for (const [i, box] of labels.entries()) {
+    const hit = document.elementFromPoint(
+      box.left + box.width / 2,
+      box.top + box.height / 2,
+    );
+    expect(hit).toBe(names[i]);
+  }
+});
+
+it.each(["backwardLabel", "forwardLabel"] as const)(
+  "空の中央の線で %s の編集指示が消えても入力を保ち、空で閉じると何も残さない",
+  async (field) => {
+    const { view, board, edges, layer } = await renderEdges(
+      [0, 1, 2],
+      "横",
+      false,
+    );
+    pendingEdgeLabelEdits.set("1", field);
+    try {
+      const editing = edges.map((edge) =>
+        edge.id === "user:1"
+          ? { ...edge, data: { ...edge.data, startEditField: field } }
+          : edge,
+      );
+      view.rerender(board(editing));
+      const input = await view.findByRole("textbox");
+      expect(pendingEdgeLabelEdits.has("1")).toBe(false);
+      fireEvent.change(input, { target: { value: "仮" } });
+      view.rerender(board());
+      expect(view.getByRole("textbox")).toBe(input);
+      expect(input).toHaveValue("仮");
+      fireEvent.change(input, { target: { value: "" } });
+      fireEvent.keyDown(input, {
+        key: field === "forwardLabel" ? "Enter" : "Escape",
+      });
+      await waitFor(() => expect(layer.childElementCount).toBe(0));
+    } finally {
+      pendingEdgeLabelEdits.delete("1");
     }
   },
 );
 
+it("単独の線は中央に乗せると＋ラベルが出る", async () => {
+  const { paths, view, layer } = await renderEdges([1], "横", false);
+  const { x, y } = screenPoint(paths[0], 0.5);
+  const hit = document.elementFromPoint(x, y)!;
+  expect(layer.contains(hit)).toBe(true);
+  expect(layer.querySelector("button")).toBeNull();
+  await act(() => userEvent.hover(hit));
+  expect(await view.findByRole("button", { name: "＋ラベル" })).toBeVisible();
+});
+
 it.each([
-  { count: 3, vertical: false },
-  { count: 2, vertical: false },
-  { count: 3, vertical: true },
-])(
-  "逆向きを含む $count 本を分ける (縦: $vertical)",
-  async ({ count, vertical }) => {
-    const { paths, labels } = await renderEdges(count, vertical);
+  { count: 3, layout: "横" },
+  { count: 2, layout: "横" },
+  { count: 3, layout: "縦" },
+  { count: 2, layout: "縦" },
+] as const)(
+  "逆向きを含む $count 本を分ける ($layout)",
+  async ({ count, layout }) => {
+    const ids = [0, 1, 2].slice(0, count);
+    const { paths, labels, edges, layer } = await renderEdges(ids, layout);
+    expect(layer.childElementCount).toBe(count);
+    expect(edges.map((e) => e.data?.bend)).toEqual(
+      count === 2 ? [16, 16] : [32, undefined, 32],
+    );
     const centers = paths.map((path) => screenPoint(path, 0.5));
     for (let i = 0; i < count; i++) {
       for (let j = 0; j < i; j++) {
         const a = centers[i];
         const b = centers[j];
         expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThanOrEqual(20);
-        if (!vertical) expectSeparate(labels[i], labels[j]);
+        expectSeparate(labels[i], labels[j]);
       }
     }
-    if (!vertical && count === 3) {
+    if (layout === "横" && count === 3) {
       for (const path of paths) {
         const { x, y } = screenPoint(path, 0.25);
         const hit = document.elementFromPoint(x, y);

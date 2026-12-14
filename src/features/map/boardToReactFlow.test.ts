@@ -84,7 +84,7 @@ describe("boardToReactFlow", () => {
         show: DEFAULT_SHOW,
       });
 
-    it("同じ組の派生線は数えず、単独の線と輪には bend を足さない", () => {
+    it("派生線は数えず、単独の線と輪には組の印も bend も足さない", () => {
       const derived = build([]);
       expect(derived).toHaveLength(1);
       const edges = build([
@@ -99,7 +99,10 @@ describe("boardToReactFlow", () => {
         "user:c",
         "user:d",
       ]);
-      for (const e of edges.slice(1)) expect(e.data).not.toHaveProperty("bend");
+      for (const e of edges.slice(1)) {
+        expect(e.data).not.toHaveProperty("inParallelGroup");
+        expect(e.data).not.toHaveProperty("bend");
+      }
     });
 
     it.each([
@@ -120,6 +123,7 @@ describe("boardToReactFlow", () => {
           expect(edges.filter((e) => e.type !== "user")).toEqual(build([]));
           const offsets = ids.map((id) => {
             const e = edges.find((e) => e.id === `user:${id}`)!;
+            expect(e.data?.inParallelGroup).toBe(true);
             const bend = e.data?.bend as number | undefined;
             if (!bend) {
               expect(e.data).not.toHaveProperty("bend");
@@ -135,7 +139,7 @@ describe("boardToReactFlow", () => {
 
     it.each([
       { label: {}, spacing: 32 },
-      { label: { forwardLabel: "表" }, spacing: 64 },
+      { label: { forwardLabel: "表" }, spacing: 32 },
       { label: { backwardLabel: "裏" }, spacing: 64 },
     ])(
       "中央の線が $label なら組全体を $spacing px 間隔にする",
