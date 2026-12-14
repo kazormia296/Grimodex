@@ -23,6 +23,7 @@ import {
   loadBeatTextById,
 } from "./editUnplacedBeatFromGrid";
 import { _resetGridBeatMutationQueueForTests } from "./gridBeatMutationQueue";
+import { onSceneVersionHandoff } from "../sceneVersionHandoff";
 
 const mockLoadSceneFull = vi.mocked(loadSceneFull);
 const mockSaveSceneBeatsOnly = vi.mocked(saveSceneBeatsOnly);
@@ -103,6 +104,77 @@ describe("loadBeatTextById", () => {
       );
     expect(await loadBeatTextById("s1", "missing")).toBeNull();
   });
+});
+
+describe.each([
+  ["書換え", "Grid"],
+  ["空文字の削除", ""],
+])("Grid の%s失敗", (_, text) => {
+  const store = useUnplacedBeatsStore.getState();
+  const beat = (id: string, value: string) =>
+    makeBeat(id, [{ type: "text", text: value }]);
+  const original = [beat("b1", "前"), beat("b2", "元"), beat("b3", "後")];
+
+  const received = vi.fn();
+  beforeEach(() => onSceneVersionHandoff("s1", received));
+
+  async function failSave(duringSave?: () => void) {
+    store.setBeats("s1", original, "load");
+    let rejectSave!: (error: Error) => void;
+    const pending = new Promise<never>((_, reject) => {
+      rejectSave = reject;
+    });
+    mockSaveSceneBeatsOnly.mockReturnValueOnce(pending);
+    const saving = editUnplacedBeatFromGrid("s1", "b2", text);
+    await vi.waitFor(() =>
+      expect(mockSaveSceneBeatsOnly).toHaveBeenCalledOnce(),
+    );
+    try {
+      expect(store.getBeats("s1").map(beatToPlainText)).toEqual(
+        text ? ["前", "Grid", "後"] : ["前", "後"],
+      );
+      duringSave?.();
+    } finally {
+      const error = new Error("disk full");
+      rejectSave(error);
+      await expect(saving).rejects.toBe(error);
+    }
+    expect(received).not.toHaveBeenCalled();
+  }
+
+  it("読込み後の内容と順序を残す", async () => {
+    const loaded = [
+      beat("b3", "後"),
+      beat("external", "外部"),
+      beat("b2", "読込後"),
+      beat("b1", "前"),
+    ];
+    await failSave(() => store.setBeats("s1", loaded, "load"));
+    expect(store.getBeats("s1")).toEqual(loaded);
+  });
+
+  it("別の追加を残して Grid の分だけ戻す", async () => {
+    const other = beat("other", "別の追加");
+    await failSave(() => store.addBeat("s1", other));
+    expect(store.getBeats("s1")).toEqual([...original, other]);
+    expect(store.getBeats("s1")[1]).toBe(original[1]);
+  });
+
+  it("競合がなければ元の列の真ん中に戻す", async () => {
+    await failSave();
+    expect(store.getBeats("s1")).toEqual(original);
+    expect(store.getBeats("s1")[1]).toBe(original[1]);
+  });
+
+  if (text) {
+    it("同じ番号への別の編集を残す", async () => {
+      const edited = beat("b2", "別の編集");
+      await failSave(() =>
+        store.updateBeat("s1", "b2", { content: edited.content }),
+      );
+      expect(store.getBeats("s1")).toEqual([original[0], edited, original[2]]);
+    });
+  }
 });
 
 describe("editUnplacedBeatFromGrid", () => {

@@ -4,6 +4,7 @@ import { saveSceneBeatsOnly } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
 import {
   prepareUnplacedBeatsForGrid,
+  revertGridBeat,
   type GridBeatWriteSnapshot,
 } from "./addUnplacedBeatFromGrid";
 import { runGridBeatMutation } from "./gridBeatMutationQueue";
@@ -101,7 +102,9 @@ export async function editUnplacedBeatFromGrid(
     }
 
     const beats = store.getBeats(sceneId);
+    const written = beats.find((beat) => beat.id === beatId);
     const unplacedBeatsDoc = JSON.stringify(beats);
+    const opened = useTreeStore.getState().hydratedWorkspaceOpenRevision;
 
     let unplacedBeatPreview: string | null;
     let unplacedBeatIds: string[] | undefined;
@@ -114,7 +117,7 @@ export async function editUnplacedBeatFromGrid(
           baseVersion: writeSnapshot.baseVersion,
         }));
     } catch (error) {
-      store.setBeats(sceneId, prevBeats);
+      revertGridBeat(sceneId, beatId, prevBeats, written, opened);
       throw error;
     }
     handOffSceneVersion(sceneId, {

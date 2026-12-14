@@ -1,4 +1,5 @@
 import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
+import { buildUnplacedBeatPreview } from "./unplacedBeatPreview";
 import type { UnplacedBeat } from "./unplacedBeatsStore";
 import { saveSceneBeatsOnly, loadSceneFull } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -11,6 +12,60 @@ function hasHydratedScene(sceneId: string): boolean {
     useUnplacedBeatsStore.getState().sceneBeats,
     sceneId,
   );
+}
+
+/** 保存の失敗では、この操作の分だけを今の列で戻す。列を丸ごと戻すと、待ちの間の分が消える。 */
+export function revertGridBeat(
+  sceneId: string,
+  beatId: string,
+  prevBeats: UnplacedBeat[],
+  written: UnplacedBeat | undefined,
+  opened: number | null,
+): void {
+  // 作品の切替で置き場を消した後は、戻す先が無い。
+  if (!hasHydratedScene(sceneId)) return;
+  const store = useUnplacedBeatsStore.getState();
+  const current = store.getBeats(sceneId);
+  if (!Array.isArray(current)) return;
+  const original = prevBeats.find((beat) => beat.id === beatId);
+  // 本文がこの操作のままの行だけを戻し、種別などの後の変更は残す。
+  let changed = false;
+  const next = current.flatMap((beat) => {
+    if (!written || beat?.id !== beatId || beat.content !== written.content)
+      return [beat];
+    changed = true;
+    if (!original) return [];
+    return [
+      beat === written ? original : { ...beat, content: original.content },
+    ];
+  });
+  // 削除の戻し。読込みがこの番号を持ってきていれば、そちらを残す。
+  if (!written && original && !current.some((beat) => beat?.id === beatId)) {
+    next.splice(prevBeats.indexOf(original), 0, original);
+    changed = true;
+  }
+  const sameTree = () =>
+    opened === useTreeStore.getState().hydratedWorkspaceOpenRevision;
+  // 複製も同じ本文を持つ。実際に戻した時だけ書き、開き直した後は中央経由の表示更新も止める。
+  try {
+    if (changed) store.setBeats(sceneId, next, sameTree() ? "user" : "load");
+  } catch {
+    // 書換え後の同期通知先で表示を作れなくても、元の保存例外を返す。
+  }
+  // 同期通知の後でもう一度確かめる。
+  if (!sameTree()) return;
+  // 知らせが届かない時も、カードの表示は今の列に合わせる。
+  let preview;
+  try {
+    preview = buildUnplacedBeatPreview(next);
+  } catch {
+    // 不正な行で保存の例外を覆わない。保存側の deriveUnplacedPreview と揃える。
+    preview = buildUnplacedBeatPreview([]);
+  }
+  const { unplacedBeatPreview: unplaced, unplacedBeatIds } = preview;
+  useTreeStore
+    .getState()
+    .setNodePreview(sceneId, { unplaced, unplacedBeatIds });
 }
 
 /**
@@ -100,7 +155,9 @@ export async function saveUnplacedBeatDraftFromGrid(
       });
     }
 
+    const written = store.getBeats(sceneId).find((beat) => beat.id === beatId);
     const unplacedBeatsDoc = JSON.stringify(store.getBeats(sceneId));
+    const opened = useTreeStore.getState().hydratedWorkspaceOpenRevision;
     let unplacedBeatPreview: string | null;
     let unplacedBeatIds: string[] | undefined;
     let contentVersion: number;
@@ -112,7 +169,7 @@ export async function saveUnplacedBeatDraftFromGrid(
           baseVersion: writeSnapshot.baseVersion,
         }));
     } catch (error) {
-      store.setBeats(sceneId, prevBeats);
+      revertGridBeat(sceneId, beatId, prevBeats, written, opened);
       throw error;
     }
     handOffSceneVersion(sceneId, {
