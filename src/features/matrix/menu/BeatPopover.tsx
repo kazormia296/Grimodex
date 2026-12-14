@@ -1,5 +1,6 @@
 import { useRef, useLayoutEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { useQuiescenceLeaseActive } from "@/application/lifecycle/useQuiescenceLeaseActive";
 import { finishBeatDraft, getBeatDraft, markBeatDraft } from "../beatDraft";
 
 interface Props {
@@ -24,6 +25,7 @@ export function BeatPopover({
   onClose,
 }: Props) {
   const { t } = useTranslation();
+  const locked = useQuiescenceLeaseActive();
   const composing = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const ref = useRef<HTMLDivElement>(null);
@@ -32,11 +34,18 @@ export function BeatPopover({
     const input = inputRef.current!;
     const draft = getBeatDraft(field);
     if (draft) draft.close = onClose;
-    input.onbeforeinput = () => markBeatDraft(field, input.value, onClose);
-    inputRef.current?.focus();
-    // Place cursor at end
-    const len = input.value.length;
-    inputRef.current?.setSelectionRange(len, len);
+    if (locked) {
+      input.blur();
+      composing.current = false;
+    } else {
+      input.onbeforeinput = () => markBeatDraft(field, input.value, onClose);
+      input.focus();
+      // Place cursor at end
+      const len = input.value.length;
+      input.setSelectionRange(len, len);
+      document.addEventListener("mousedown", onOutside);
+      document.addEventListener("keydown", onKey);
+    }
 
     function onOutside(e: MouseEvent) {
       if (ref.current && !ref.current.contains(e.target as Node)) onClose();
@@ -48,8 +57,6 @@ export function BeatPopover({
         onClose();
       }
     }
-    document.addEventListener("mousedown", onOutside);
-    document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("mousedown", onOutside);
       document.removeEventListener("keydown", onKey);
@@ -57,7 +64,7 @@ export function BeatPopover({
       const current = getBeatDraft(field);
       if (current?.close === onClose) current.close = undefined;
     };
-  }, [field, onClose]);
+  }, [field, onClose, locked]);
 
   function mark() {
     return markBeatDraft(field, inputRef.current!.value, onClose);
@@ -89,6 +96,7 @@ export function BeatPopover({
   return (
     <div
       ref={ref}
+      inert={locked}
       className="fixed z-50 w-64 rounded-md border border-border bg-popover p-2 shadow-md"
       style={{ left: anchorX, top: anchorY }}
     >

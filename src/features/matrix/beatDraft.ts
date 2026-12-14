@@ -1,5 +1,8 @@
+import { guardBeatDraft } from "./beatDraftGuard";
+
 interface Draft {
   id: string;
+  release: (remaining: number) => void;
   generation: number;
   text: string;
   saving?: { generation: number; text: string };
@@ -11,7 +14,8 @@ export const getBeatDraft = (field: string) => drafts.get(field);
 export function markBeatDraft(field: string, text: string, close: () => void) {
   let draft = drafts.get(field);
   if (!draft) {
-    draft = { id: crypto.randomUUID(), generation: 0, text, close };
+    const id = crypto.randomUUID();
+    draft = { id, generation: 0, text, close, release: guardBeatDraft(id) };
     drafts.set(field, draft);
   }
   draft.text = text;
@@ -46,5 +50,6 @@ export async function finishBeatDraft(
   }
   if (drafts.get(field)?.id !== draft.id) return;
   drafts.delete(field);
+  draft.release(drafts.size);
   draft.close?.();
 }
