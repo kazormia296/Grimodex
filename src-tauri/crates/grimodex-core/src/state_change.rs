@@ -12,8 +12,12 @@ pub struct InvalidStateChange;
 /// 同じ根拠で別件を明示した場合以外は共通の札を使う。
 pub const DEFAULT_DISCRIMINATOR: &str = "default";
 
+const MAX_STATE_ID_BYTES: usize = 256;
+
 pub fn valid_state_id(id: &str) -> bool {
-    id.len() <= 256 && is_contract_trimmed_non_empty(id) && !id.chars().any(char::is_control)
+    id.len() <= MAX_STATE_ID_BYTES
+        && is_contract_trimmed_non_empty(id)
+        && !id.chars().any(char::is_control)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -110,17 +114,19 @@ pub struct StateChange {
 
 impl StateChange {
     pub fn validate(&self) -> Result<(), InvalidStateChange> {
+        // 本文版は tree_nodes.updated_at の保存表記そのものを識別に使う。
         let revision = self
             .revision_token
             .strip_prefix('v')
             .and_then(|s| s.split_once('@'));
         if self.schema_version != 1
             || self.start_utf16 >= self.end_utf16
+            || self.revision_token.len() > MAX_STATE_ID_BYTES
             || !revision.is_some_and(|(version, stamp)| {
                 version
                     .parse::<i64>()
                     .is_ok_and(|v| v >= 0 && v.to_string() == version)
-                    && chrono::DateTime::parse_from_rfc3339(stamp).is_ok()
+                    && valid_state_id(stamp)
             })
             || !valid_state_id(&self.proposal_id)
             || !valid_state_id(&self.revision_id)
@@ -158,6 +164,41 @@ impl StateChange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_revision_keeps_the_stored_timestamp_opaque() {
+        let mut change = StateChange {
+            schema_version: 1,
+            first: Occurrence::from_verified_quote("role.current", "s", "q", "default").unwrap(),
+            aliases: vec![],
+            before: StateValue::Unknown {},
+            after: StateValue::Ended {},
+            start_utf16: 0,
+            end_utf16: 1,
+            revision_token: "v3@2026-12-15 01:02:03".into(),
+            proposal_id: "proposal".into(),
+            revision_id: "child".into(),
+            phase_id: None,
+            deleted: false,
+            updated_at: "2026-12-15T01:02:03Z".into(),
+        };
+        change.validate().unwrap();
+        change.revision_token = "v3@2026-12-15T01:02:03+00:00".into();
+        change.validate().unwrap();
+        change.revision_token = format!("v0@{}", "x".repeat(253));
+        change.validate().unwrap();
+        change.revision_token.push('x');
+        assert!(change.validate().is_err());
+        for token in [
+            "v3@", "v@t", "v-1@t", "v01@t", "v+1@t", "3@t", "v3", "v3@ t", "v3@t　", "v3@a\nb",
+        ] {
+            change.revision_token = token.into();
+            assert!(change.validate().is_err(), "accepted {token:?}");
+        }
+        change.revision_token = "v3@2026-12-15 01:02:03".into();
+        change.updated_at = "2026-12-15 01:02:03".into();
+        assert!(change.validate().is_err());
+    }
 
     #[test]
     fn key_uses_utf8_byte_lengths_and_the_verified_quote_only() {

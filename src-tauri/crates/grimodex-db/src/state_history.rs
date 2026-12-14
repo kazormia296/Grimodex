@@ -112,6 +112,16 @@ mod tests {
     }
 
     #[test]
+    fn scene_revision_round_trips_without_reformatting_the_timestamp() {
+        for token in ["v3@2026-12-15 01:02:03", "v3@2026-12-15T01:02:03+00:00"] {
+            let mut original = entry();
+            original.state.revision_token = token.into();
+            let row = StateChangeRow::try_from(original.clone()).unwrap();
+            assert_eq!(StateHistoryEntry::try_from(row).unwrap(), original);
+        }
+    }
+
+    #[test]
     fn unknown_and_ended_survive_round_trip_and_order_does_not_define_identity() {
         let initial = entry();
         let row = StateChangeRow::try_from(initial.clone()).unwrap();
