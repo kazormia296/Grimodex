@@ -903,8 +903,11 @@ export async function archiveCodexSessionThread(
 
 export async function setCodexSessionThreadName(
   payload: SetCodexThreadNamePayload,
+  allow: () => boolean,
 ): Promise<void> {
-  await invoke<void>("codex_app_set_thread_name", {
-    ...payload,
-  });
+  await invoke<void>(
+    "codex_app_set_thread_name",
+    { ...payload },
+    { allow, cancelledValue: undefined },
+  );
 }
