@@ -178,6 +178,7 @@ import {
   READ_ONLY_TOOL_NAMES,
 } from "./toolDefinitions";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { invalidateChronicleToolCache } from "./chronicleToolCache";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 
@@ -879,7 +880,15 @@ describe("durable mutation tool request identity", () => {
     mockProjectId.mockReturnValue("project-1");
   });
 
-  it("pins the requestId to the execution in the write grant", async () => {
+  it("pins the requestId to the execution in the write grant", async ({
+    onTestFinished,
+  }) => {
+    publishCurrentProjectId("project-1");
+    onTestFinished(() => publishCurrentProjectId(null));
+    mockTreeProjectId.mockReturnValue("project-1");
+    mockDbRows.mockReturnValue([
+      { id: "entry-1", contextMode: "mentioned", summary: null },
+    ]);
     mockAgentUpdateCodexEntry.mockResolvedValue({
       id: "entry-1",
       name: "Entry",
