@@ -14,6 +14,29 @@ function hasHydratedScene(sceneId: string): boolean {
 }
 
 /**
+ * 保存に失敗した時は、この操作で変えた 1 件だけを今の列で戻す。列を丸ごと戻すと、保存の間に
+ * 読込みや生成が入れた分を消し、次の保存がそれを確定させる。
+ */
+export function revertGridBeat(
+  sceneId: string,
+  beatId: string,
+  prevBeats: UnplacedBeat[],
+  written: UnplacedBeat | undefined,
+): void {
+  const store = useUnplacedBeatsStore.getState();
+  const beats = store.getBeats(sceneId);
+  const now = beats.find((beat) => beat.id === beatId);
+  // 読込みや別の編集がこの番号を変えていれば、そちらを残す。
+  if (now !== written) return;
+  const index = prevBeats.findIndex((beat) => beat.id === beatId);
+  const next = beats.filter((beat) => beat !== now);
+  if (index >= 0) {
+    next.splice(now ? beats.indexOf(now) : index, 0, prevBeats[index]);
+  }
+  store.setBeats(sceneId, next);
+}
+
+/**
  * Resolve the full Beat aggregate before opening Grid's local add editor.
  *
  * Strict lifecycle leases block new reads, so a typed add-Beat draft must not
@@ -100,6 +123,7 @@ export async function saveUnplacedBeatDraftFromGrid(
       });
     }
 
+    const written = store.getBeats(sceneId).find((beat) => beat.id === beatId);
     const unplacedBeatsDoc = JSON.stringify(store.getBeats(sceneId));
     let unplacedBeatPreview: string | null;
     let contentVersion: number;
@@ -113,7 +137,7 @@ export async function saveUnplacedBeatDraftFromGrid(
         },
       ));
     } catch (error) {
-      store.setBeats(sceneId, prevBeats);
+      revertGridBeat(sceneId, beatId, prevBeats, written);
       throw error;
     }
     handOffSceneVersion(sceneId, {
