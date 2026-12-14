@@ -66,6 +66,8 @@ pub enum LegacySeedScope {
     ProjectId,
     SceneEventIdentity,
     PlotThreadSceneIdentity,
+    ForeshadowSceneIdentity,
+    ForeshadowCodexIdentity,
     CodexEntryIdentity,
     CodexPhaseIdentity,
     ChatSessionIdentity,
@@ -81,6 +83,8 @@ impl LegacySeedScope {
             Self::ProjectId => "project row identity",
             Self::SceneEventIdentity => "scene_id/event_id seeded identity",
             Self::PlotThreadSceneIdentity => "thread_id/node_id seeded identity",
+            Self::ForeshadowSceneIdentity => "foreshadow_id/scene_id seeded identity",
+            Self::ForeshadowCodexIdentity => "foreshadow_id/codex_entry_id seeded identity",
             Self::CodexEntryIdentity => "codex entry seeded identity",
             Self::CodexPhaseIdentity => "codex phase seeded identity",
             Self::ChatSessionIdentity => "chat session seeded identity",
@@ -210,6 +214,24 @@ pub const LEGACY_SEED_TABLES: &[LegacySeedTable] = &[
         order_by: "project_id, id",
         identity_columns: &["id"],
         scope: LegacySeedScope::ProjectId,
+    },
+    LegacySeedTable {
+        table: "foreshadows",
+        order_by: "project_id, id",
+        identity_columns: &["id"],
+        scope: LegacySeedScope::ProjectId,
+    },
+    LegacySeedTable {
+        table: "foreshadow_setups",
+        order_by: "foreshadow_id, id",
+        identity_columns: &["id"],
+        scope: LegacySeedScope::ForeshadowSceneIdentity,
+    },
+    LegacySeedTable {
+        table: "foreshadow_codex_links",
+        order_by: "foreshadow_id, codex_entry_id",
+        identity_columns: &["foreshadow_id", "codex_entry_id"],
+        scope: LegacySeedScope::ForeshadowCodexIdentity,
     },
     LegacySeedTable {
         table: "chat_sessions",
@@ -661,6 +683,26 @@ fn assert_previous_release_schema_on_connection(conn: &Connection) {
             .expect("probe public Plot Thread columns");
         assert_eq!(added_columns, 0, "{table} must predate Schema 11");
     }
+    for table in ["foreshadows", "foreshadow_setups"] {
+        let added_columns: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info(?1)
+                  WHERE name IN ('version', 'mechanism', 'role', 'evidence_anchor_id', 'semantic_key')",
+                [table],
+                |row| row.get(0),
+            )
+            .expect("probe public foreshadow columns");
+        assert_eq!(
+            added_columns, 0,
+            "{table} must predate multi-payoff support"
+        );
+    }
+    for table in ["foreshadow_payoffs", "foreshadow_setup_payoff_links"] {
+        assert!(
+            !table_exists(conn, table),
+            "unexpected public table {table}"
+        );
+    }
     assert!(
         !has_current_schema_checkpoint_invariants(conn)
             .expect("probe current schema checkpoint invariants"),
@@ -719,12 +761,17 @@ fn seed_release_rows(conn: &Connection) -> anyhow::Result<()> {
     )?;
     conn.execute(
         "INSERT INTO tree_nodes (id, project_id, parent_id, node_type, title, sort_order, content, char_count, status)
-         VALUES (?1, ?2, ?3, 'scene', '霧の港 gatea2sceneneedle', 'a1', ?4, 18, 'draft')",
+         VALUES (?1, ?2, ?3, 'scene', '霧の港 gatea2sceneneedle', 'a1', ?4, 21, 'draft')",
         params![
             SCENE_ID,
             PROJECT_ID,
             FOLDER_ID,
-            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Gate A2 scene body 初稿"}]}]}"#
+            concat!(
+                r#"{"type":"doc","content":[{"type":"paragraph","content":["#,
+                r#"{"type":"text","text":"Gate A2 scene body","marks":[{"type":"foreshadowSetup","attrs":{"setupId":"setup-c","foreshadowId":"fs-1"}}]},"#,
+                r#"{"type":"text","text":" "},"#,
+                r#"{"type":"text","text":"初稿","marks":[{"type":"foreshadowPayoff","attrs":{"foreshadowId":"fs-1"}}]}]}]}"#,
+            )
         ],
     )?;
     conn.execute(
@@ -965,6 +1012,42 @@ fn seed_release_rows(conn: &Connection) -> anyhow::Result<()> {
             ('branch-c', ?1, 'plot-2', 'plot-3', ?2, 'merge',
              '2026-01-05 03:00:00', '2026-01-06 03:00:00')",
         params![PROJECT_ID, SCENE_ID],
+    )?;
+    conn.execute(
+        "INSERT INTO foreshadows
+            (id, project_id, title, intent, notes, payoff_scene_id, payoff_from_pos, payoff_to_pos,
+             payoff_confirmed, abandoned, secret, load_bearing, codex_link_dirty_at, created_at, updated_at)
+         VALUES
+            ('fs-1', ?1, '港の合図', '出航の予告', '汽笛', ?2, 20, 22,
+             1, 0, 1, 'critical', 1767300000100, 1767300000000, 1767300000200),
+            ('fs-2', ?1, '消えた船', '', NULL, ?2, NULL, NULL,
+             0, 0, 0, NULL, NULL, 1767300001000, 1767300001200),
+            ('fs-3', ?1, '古い航路', NULL, '', NULL, NULL, NULL,
+             0, 1, 1, 'optional', NULL, 1767300002000, 1767300002200),
+            ('fs-4', ?3, '別の灯台', '道しるべ', NULL, ?4, 2, 8,
+             0, 0, 0, 'supporting', NULL, 1767300003000, 1767300003200)",
+        params![PROJECT_ID, SCENE_ID, SECOND_PROJECT_ID, SECOND_SCENE_ID],
+    )?;
+    // The first rowid, not the smallest id, must keep the unsuffixed key.
+    conn.execute(
+        "INSERT INTO foreshadow_setups
+            (id, foreshadow_id, scene_id, from_pos, to_pos, kind, strength, ai_strength,
+             ai_reasoning, attribution, ai_rationale, last_evaluated_at, is_orphan, created_at, updated_at)
+         VALUES
+            ('setup-c', 'fs-1', ?1, 1, 19, 'designated_existing', 'subtle', NULL,
+             NULL, 'human', NULL, NULL, 0, 1767300010000, 1767300010200),
+            ('setup-b', 'fs-1', ?1, 1, 19, 'inserted_new', NULL, 'moderate',
+             '合図が目立つ', 'ai', '汽笛を加える', 1767300011100, 0, 1767300011000, 1767300011200),
+            ('setup-a', 'fs-1', ?1, 1, 19, 'rewritten', NULL, NULL,
+             NULL, 'human', NULL, NULL, 1, 1767300012000, 1767300012200),
+            ('setup-d', 'fs-4', ?2, 1, 5, 'designated_existing', 'moderate', NULL,
+             NULL, 'human', NULL, NULL, 0, 1767300013000, 1767300013200)",
+        params![SCENE_ID, SECOND_SCENE_ID],
+    )?;
+    conn.execute(
+        "INSERT INTO foreshadow_codex_links (foreshadow_id, codex_entry_id)
+         VALUES ('fs-1', ?1), ('fs-1', 'gate-a2-related-codex'), ('fs-4', 'default-project-codex')",
+        [CODEX_ID],
     )?;
     conn.execute(
         "INSERT INTO project_settings (project_id, key, value)

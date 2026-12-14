@@ -2,15 +2,17 @@
 pub enum ObjectIdentityKind {
     Entity,
     Relation,
+    Event,
 }
 
 impl ObjectIdentityKind {
-    pub const ALL: [Self; 2] = [Self::Entity, Self::Relation];
+    pub const ALL: [Self; 3] = [Self::Entity, Self::Relation, Self::Event];
 
     pub fn material_kind(&self) -> &'static str {
         match self {
             Self::Entity => "entity",
             Self::Relation => "relation",
+            Self::Event => "event",
         }
     }
 
@@ -18,6 +20,7 @@ impl ObjectIdentityKind {
         match self {
             Self::Entity => "codex:",
             Self::Relation => "codex-relation:",
+            Self::Event => "chronicle-event:",
         }
     }
 
