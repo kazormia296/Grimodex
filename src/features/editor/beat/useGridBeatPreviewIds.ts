@@ -37,7 +37,10 @@ export function useGridBeatPreviewIds(
       // 切替が中止されたら次の一覧更新で読み直せるよう、購読は残す。
       if (!current()) active = false;
     };
-    const stopWorkspace = workspace.subscribeCurrentWorkspaceIdentity(check);
+    const stopWorkspace = workspace.subscribeCurrentWorkspaceIdentity((now) => {
+      if (owner || projectId !== getCurrentProjectId()) check();
+      else if (now?.openRevision === generation) refresh();
+    });
     const stopProject = useProjectStore.subscribe(check);
     const stopTree = useTreeStore.subscribe((state, prev) => {
       const before = prev.nodePreviews[sceneId];
@@ -84,6 +87,7 @@ export function useGridBeatPreviewIds(
         unplacedBeatIds,
       });
     }
+    if (!owner) return cancel;
     void read().catch(() => {
       // 読めない時は番号なしのままにし、位置での編集を許さない。
     });
