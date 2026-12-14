@@ -11812,6 +11812,7 @@ pub fn agent_event_relation_mutate_with_authority_impl(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod snapshot_reach;
     mod summary_history;
 
     use super::*;
