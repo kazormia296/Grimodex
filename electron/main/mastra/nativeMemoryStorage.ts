@@ -236,7 +236,22 @@ export class NativeMemoryStorage extends MemoryStorage {
   }
 
   private decodeMessages<T>(wire: string): T {
+    const ids = this.providerIdsBySdkId;
+    const reserve = (call: unknown) => {
+      const id = isRecord(call) && call.toolCallId;
+      if (typeof id === "string" && ids && !ids.has(id)) ids.set(id, id);
+    };
     return decode<T>(wire, "messages", (row) => {
+      // SDK が過去の結果を再利用しないよう、別名は今回の呼出し側に付ける。
+      const { content } = row;
+      if (ids && isRecord(content)) {
+        if (Array.isArray(content.parts))
+          for (const part of content.parts)
+            if (isRecord(part) && part.type === "tool-invocation")
+              reserve(part.toolInvocation);
+        if (Array.isArray(content.toolInvocations))
+          content.toolInvocations.forEach(reserve);
+      }
       if (
         typeof row.id === "string" &&
         typeof row.observationSeedDigest === "string"
@@ -261,7 +276,7 @@ export class NativeMemoryStorage extends MemoryStorage {
       readonly threadId: string;
       readonly onUnavailable: () => void;
     },
-    private readonly providerIdsBySdkId?: ReadonlyMap<string, string>,
+    private readonly providerIdsBySdkId?: Map<string, string>,
   ) {
     super();
   }
