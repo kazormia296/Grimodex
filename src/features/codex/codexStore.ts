@@ -741,14 +741,13 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     let outcome;
     try {
       const save = runAuthoritativeMutation(authority, async () => {
-        const row = await getCodexEntry(projectId, id);
-        if (!row || !isCurrentMutationAuthority(authority)) return;
-        const { version, type, summary } = row;
-        const seen = keep ? { version, type, summary } : opened;
-        const conflict = { status: "conflict" } as const;
-        // 削除の取り消しで同じ版が再発行されても、通常保存の基準は開いた行のまま。
-        if (type !== seen.type || (summary ?? "") !== (seen.summary ?? "")) {
-          return conflict;
+        let seen = opened;
+        // 通常保存は開いた版で書き、保持のときだけ最新の行を基準にする。
+        if (keep) {
+          const row = await getCodexEntry(projectId, id);
+          if (!row || !isCurrentMutationAuthority(authority)) return;
+          const { version, type, summary } = row;
+          seen = { version, type, summary };
         }
         const typeChanged = edits.type !== seen.type;
         const summaryChanged =
@@ -765,7 +764,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           });
           return { updated, seen, typeChanged, summaryChanged };
         } catch (error) {
-          if (error instanceof CodexVersionConflictError) return conflict;
+          if (error instanceof CodexVersionConflictError) {
+            return { status: "conflict" } as const;
+          }
           throw error;
         }
       });

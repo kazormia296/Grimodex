@@ -39,7 +39,14 @@ import {
   projects,
   projectSettings,
 } from "@/db/schema";
-import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
+import {
+  acquireQuiescenceLease,
+  isQuiescenceLeaseActive,
+} from "@/application/lifecycle/quiescenceLease";
+import {
+  captureAiAuditExportIdentity,
+  runAiAuditExportBoundary,
+} from "@/features/ai-audit/exportBoundary";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelapse/genesisQuiescence";
 import { AdaptiveWorkspaceShell } from "@/features/layout/adaptive/AdaptiveWorkspaceShell";
@@ -763,14 +770,22 @@ it.each([
   },
 );
 
-const reasons = ["project-load", "workspace-open", "window-close"] as const;
+const reasons = [
+  "project-load",
+  "workspace-open",
+  "window-close",
+  "audit-export",
+] as const;
 describe.each(reasons)("狭い画面の Codex 保存と静止: %s", (reason) => {
   const button = (key: string) => screen.getByRole("button", { name: t(key) });
   const save = "mobileWorkspace.surfaces.codex.save";
   const keep = "externalWrite.keepMine";
   const sent = { type: entry.type, summary: draft };
+  const conflict = { base: entry.version, ok: false, sent };
+  let pause: ReturnType<typeof deferred<void>>;
 
   beforeEach(async () => {
+    pause = deferred<void>();
     vi.stubGlobal("innerWidth", 390);
     useCompactNavigationStore.getState().openSurface("codex");
     const codex = (
@@ -785,13 +800,56 @@ describe.each(reasons)("狭い画面の Codex 保存と静止: %s", (reason) => 
     fireEvent.change(field, { target: { value: ` ${draft} ` } });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     holdRead = undefined;
+    await act(async () => {
+      pause.resolve();
+      useCompactNavigationStore.getState().reset();
+    });
     vi.unstubAllGlobals();
-    useCompactNavigationStore.getState().reset();
   });
 
-  async function quiesce(release: () => void) {
+  async function pauseSelect(key: string) {
+    holdRead = pause.promise;
+    await click(button(key));
+    expect(holdRead).toBeUndefined();
+    expect(log).toEqual(key === keep ? [conflict] : []);
+  }
+
+  function widen() {
+    vi.stubGlobal("innerWidth", 720);
+    fireEvent(window, new Event("resize"));
+    expect(screen.queryByRole("textbox")).toBeNull();
+  }
+
+  if (reason === "audit-export") {
+    it("保存の最初の SELECT 中に欄を外して監査の書き出しを始めても一度書く", async () => {
+      await pauseSelect(save);
+      widen();
+      await act(async () => {
+        const identity = captureAiAuditExportIdentity(projectId);
+        // 更新後の再取得が閉じられ、書き出し自体は断られてもよい。
+        const audit = Promise.allSettled([
+          runAiAuditExportBoundary(identity, async () => {}),
+        ]);
+        try {
+          await waitFor(() =>
+            expect(isQuiescenceLeaseActive(reason)).toBe(true),
+          );
+        } finally {
+          pause.resolve();
+          await audit;
+        }
+      });
+      expect(isQuiescenceLeaseActive(reason)).toBe(false);
+      expect(log).toEqual([{ base: entry.version, ok: true, sent }]);
+      expect(row()).toMatchObject({ ...sent, version: entry.version + 1 });
+    });
+    return;
+  }
+
+  async function quiesce() {
+    const start = log.length;
     let writesAtLease: number | undefined;
     const pending = acquireQuiescenceLeaseAfterTimelapseGenesis(reason, {
       allowDegraded: true,
@@ -809,46 +867,41 @@ describe.each(reasons)("狭い画面の Codex 保存と静止: %s", (reason) => 
     });
     // 切替は枠の前、終了は枠の中の editor-writes まで進ませる。
     await new Promise((resolve) => setTimeout(resolve, 0));
-    const beforeRelease = writesAtLease;
-    release();
-    expect.soft(beforeRelease).toBe(reason === "window-close" ? 1 : undefined);
+    const closing = reason === "window-close";
+    expect.soft(isQuiescenceLeaseActive(reason)).toBe(closing);
+    expect.soft(writesAtLease).toBe(closing ? start : undefined);
+    pause.resolve();
     await pending;
-    expect(writesAtLease).toBe(log.length);
+    if (!closing) expect(writesAtLease).toBe(log.length);
   }
 
   it("名前だけが変わった版競合の応答を待って成功する", async () => {
     db.exec("UPDATE codex_entries SET name='other', version=1");
-    const reply = deferred<void>();
-    holdReply = reply.promise;
+    holdReply = pause.promise;
     await click(button(save));
-    expect(log).toEqual([{ base: entry.version, ok: false, sent }]);
-    await act(() => quiesce(reply.resolve));
+    expect(log).toEqual([conflict]);
+    await act(quiesce);
+    expect(log).toEqual([conflict]);
     expect(button(keep)).toBeEnabled();
   });
 
-  if (reason === "window-close") return;
-  it.each([
+  const saves = [
     ["保存", false],
     ["保持", false],
     ["保存", true],
     ["保持", true],
-    ["外の変更", true],
-    ["書込失敗", false],
-  ] as const)("%s の SELECT を待つ（幅変更: %s）", async (action, wide) => {
+  ] as const;
+  const switches = [...saves, ["外の変更", true], ["書込失敗", false]] as const;
+  const cases = reason === "window-close" ? saves : switches;
+  it.each(cases)("%s の SELECT を待つ（幅変更: %s）", async (action, wide) => {
     if (action === "保持") {
       advanceOutside("summary", "outside");
       await click(button(save));
+      expect(row()).toMatchObject({ summary: "outside", version: 1 });
     }
-    const read = deferred<void>();
-    holdRead = read.promise;
-    await click(button(action === "保持" ? keep : save));
-    expect(holdRead).toBeUndefined();
-    expect(log).toEqual([]);
-    if (wide) {
-      vi.stubGlobal("innerWidth", 720);
-      fireEvent(window, new Event("resize"));
-      expect(screen.queryByRole("textbox")).toBeNull();
-    }
+    await pauseSelect(action === "保持" ? keep : save);
+    const start = log.length;
+    if (wide) widen();
     if (action === "保持" || action === "外の変更") {
       advanceOutside("summary", "newer");
     }
@@ -857,16 +910,21 @@ describe.each(reasons)("狭い画面の Codex 保存と静止: %s", (reason) => 
         "CREATE TRIGGER fail BEFORE UPDATE ON codex_entries BEGIN SELECT RAISE(ABORT, 'write failed'); END",
       );
       await act(async () => {
-        await expect(quiesce(read.resolve)).rejects.toThrow(
+        await expect(quiesce()).rejects.toThrow(
           "One or more editor writes failed",
         );
       });
       return;
     }
-    await act(() => quiesce(read.resolve));
-    if (action === "外の変更") return expect(log).toEqual([]);
+    await act(quiesce);
+    if (action === "外の変更") {
+      expect(log).toEqual([conflict]);
+      expect(row()).toMatchObject({ summary: "newer", version: 1 });
+      return;
+    }
     const base = action === "保持" ? 2 : entry.version;
-    expectSaved(0, base, sent);
+    expectSaved(start, base, sent);
+    expect(row()).toMatchObject({ ...sent, version: base + 1 });
     expect(useCodexStore.getState().entries[0]).toMatchObject({
       ...entry,
       ...sent,
