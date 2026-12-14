@@ -1628,9 +1628,23 @@ export function createMastraTurnOwner(
     const toolCallRecords: MastraAgentTurnToolCallRecord[] = [];
     const toolCallRecordIndexes = new Map<string, number>();
     const recordedIds = new Set<string>();
-    const repeated: boolean[] = [];
+    // Reused IDs and Stop recoveries must not crowd out completed first uses.
+    const deferrable: boolean[] = [];
     const startedToolCallKeys = new Set<string>();
     const completedToolCallKeys = new Set<string>();
+    const uiToolResults = new Map<string, MastraAgentTurnUiToolResult>();
+    const writeToolResults = new Map<
+      string,
+      { readonly content: unknown; readonly undoId?: string }
+    >();
+    const nativeWriteOutput = (name: string, content: unknown) => {
+      const text = JSON.stringify(content);
+      return {
+        text,
+        summary: `${name} completed`,
+        tokensUsed: tokenizer.countTokens(text),
+      };
+    };
     let declaredToolNames = new Set<string>();
     const citations: MastraAgentTurnCitation[] = [];
     let finalThinkingBlocks: MastraAgentTurnThinkingBlock[] = [];
@@ -1661,7 +1675,7 @@ export function createMastraTurnOwner(
 
       // Check each record at its wire depth without rechecking the turn text.
       const validRecords: MastraAgentTurnToolCallRecord[] = [];
-      const validRepeated: boolean[] = [];
+      const validDeferrable: boolean[] = [];
       for (const [i, record] of toolCallRecords.entries()) {
         if (
           parseMastraAgentTurnLoopResult({
@@ -1674,19 +1688,18 @@ export function createMastraTurnOwner(
           })
         ) {
           validRecords.push(record);
-          validRepeated.push(repeated[i]!);
+          validDeferrable.push(deferrable[i]!);
         }
       }
       result.toolCallRecords = validRecords;
       if (parseMastraAgentTurnLoopResult(result)) return result;
-      if (!validRepeated.includes(true)) return result;
+      if (!validDeferrable.includes(true)) return result;
 
-      // Reserve every first use, including those after a reused ID.
-      const records = validRecords.filter((_, i) => !validRepeated[i]);
+      const records = validRecords.filter((_, i) => !validDeferrable[i]);
       result.toolCallRecords = records;
       let skipped = 0;
       for (const [i, record] of validRecords.entries()) {
-        if (!validRepeated[i]) continue;
+        if (!validDeferrable[i]) continue;
         records.splice(i - skipped, 0, record);
         if (!parseMastraAgentTurnLoopResult(result)) {
           records.splice(i - skipped, 1);
@@ -1794,12 +1807,7 @@ export function createMastraTurnOwner(
               ),
             });
       let uiOperationAttempts = 0;
-      const uiToolResults = new Map<string, MastraAgentTurnUiToolResult>();
       const writeCapabilities = new Map<string, AgentWireCapabilityGrant>();
-      const writeToolResults = new Map<
-        string,
-        { readonly content: unknown; readonly undoId?: string }
-      >();
       const uiToolBindings = uiToolNames.map((name) => {
         const definition = uiTools?.get(name);
         if (!definition) throw new Error("MASTRA_AGENT_UI_TOOL_MISSING");
@@ -2020,12 +2028,7 @@ export function createMastraTurnOwner(
             });
             successfulWriteProcessor?.(command, bound, content, turn.senderId);
             assertLive(turn);
-            const text = JSON.stringify(content);
-            return {
-              text,
-              summary: `${name} completed`,
-              tokensUsed: tokenizer.countTokens(text),
-            };
+            return nativeWriteOutput(name, content);
           },
         };
       });
@@ -2192,7 +2195,7 @@ export function createMastraTurnOwner(
               const key = toolCallKey(turn.handle?.executionId, block.id);
               if (toolCallRecordIndexes.has(key)) continue;
               toolCallRecordIndexes.set(key, toolCallRecords.length);
-              repeated.push(recordedIds.has(block.id));
+              deferrable.push(recordedIds.has(block.id));
               recordedIds.add(block.id);
               toolCallRecords.push({
                 name: block.name,
@@ -2376,6 +2379,45 @@ export function createMastraTurnOwner(
       if (loopStopped && turn.forcedCause === null) {
         const { handle, response } = turn;
         if (handle === null || response === null) throw endError(turn, error);
+        // Stop can skip the adapter's onToolResult after a successful write.
+        // Normally that callback has already consumed the result and its tokens.
+        for (const [key, write] of writeToolResults) {
+          const i = toolCallRecordIndexes.get(key);
+          if (i === undefined || completedToolCallKeys.has(key)) continue;
+          const call = toolCallRecords[i]!;
+          const uiResult = uiToolResults.get(key);
+          if (uiResult?.error !== undefined) continue;
+          if (call.name === "propose_scene_body" && write.content === null)
+            continue;
+          if (call.name === "apply_ai_tree_plan" && !write.undoId) continue;
+          const { summary: resultSummary, tokensUsed } =
+            uiResult ?? nativeWriteOutput(call.name, write.content);
+          toolCallRecords[i] = { ...call, ...write, resultSummary, tokensUsed };
+          deferrable[i] = true;
+          loopState = recordToolResultTokens(loopState, tokensUsed);
+          completedToolCallKeys.add(key);
+        }
+        // Keep actionable UI results, but not reads or already counted writes.
+        for (const [key, result] of uiToolResults) {
+          const { error, undoId, settingProposal, summary, tokensUsed } =
+            result;
+          if (error !== undefined || (!undoId && !settingProposal)) continue;
+          const i = toolCallRecordIndexes.get(key);
+          if (i === undefined || completedToolCallKeys.has(key)) continue;
+          const call = toolCallRecords[i]!;
+          if (!MASTRA_UI_TOOL_NAMES.some((name) => name === call.name))
+            continue;
+          toolCallRecords[i] = {
+            ...call,
+            resultSummary: summary,
+            tokensUsed,
+            ...(undoId ? { undoId } : {}),
+            ...(settingProposal ? { settingProposal } : {}),
+          };
+          deferrable[i] = true;
+          loopState = recordToolResultTokens(loopState, tokensUsed);
+          completedToolCallKeys.add(key);
+        }
         const completedRecordIndexes = new Set(
           [...completedToolCallKeys]
             .map((key) => toolCallRecordIndexes.get(key))
@@ -2384,7 +2426,7 @@ export function createMastraTurnOwner(
         for (let index = toolCallRecords.length - 1; index >= 0; index -= 1) {
           if (completedRecordIndexes.has(index)) continue;
           toolCallRecords.splice(index, 1);
-          repeated.splice(index, 1);
+          deferrable.splice(index, 1);
         }
         loopState = markAgentLoopAborted(loopState);
         if (sendTerminalProgress({ kind: "stopped", reason: "user-stop" })) {

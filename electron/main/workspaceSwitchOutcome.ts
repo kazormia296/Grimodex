@@ -1,4 +1,5 @@
 import type { Envelope } from "../shared/ipcContract.js";
+import type { MainWorkspaceSwitch } from "./panelWorkspaceFollow.js";
 import {
   parseWorkspaceRestoreOutcome,
   type WorkspaceRestoreLifecycleSnapshot,
@@ -38,6 +39,43 @@ export async function readWorkspaceSwitchSnapshot(readSnapshot: ReadSnapshot) {
   } catch {
     // An unreadable snapshot leaves the outcome unknown.
   }
+}
+
+/** liveOwner は登録窓・WebContents・主文書世代ごとに固定の実体。消滅・不明時は null。 */
+export async function prepareUnsettledSaveRefusal(
+  read: ReadSnapshot,
+  liveOwner: () => object | null,
+  generation: () => number,
+) {
+  const owner = liveOwner();
+  const attempt = generation();
+  const readyToken = (view: Awaited<ReturnType<ReadSnapshot>>) => {
+    if (!owner || liveOwner() !== owner || generation() !== attempt) return;
+    if (view?.status === "ready" && view.activation === "ready")
+      return view.bindingToken;
+  };
+  const bindingToken = readyToken(await readWorkspaceSwitchSnapshot(read));
+  return async (
+    mainSwitch: MainWorkspaceSwitch,
+    command: Parameters<typeof classifyWorkspaceSwitchOutcome>[0]["command"],
+    path: unknown,
+  ): Promise<Envelope> => {
+    const code = "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE";
+    const errorInfo = {
+      code,
+      message: code,
+      outcome: "failed",
+      retryable: false,
+    } as const;
+    const envelope = { ok: false, error: code, errorInfo } as const;
+    await mainSwitch.settle({ command, path, envelope });
+    const after = readyToken(await readWorkspaceSwitchSnapshot(read));
+    if (!bindingToken || after !== bindingToken) return envelope;
+    return {
+      ...envelope,
+      errorInfo: { ...errorInfo, details: { bindingToken } },
+    };
+  };
 }
 
 export function classifyFromSnapshot(

@@ -64,7 +64,6 @@ export async function restoreDurableMastraHistory(input: {
 
   const messages: ModelMessage[] = [];
   const priorToolUses: AgentWireToolUse[] = [];
-  const originalById = new Map<string, string>();
 
   for (const [index, step] of steps.entries()) {
     if (
@@ -102,13 +101,6 @@ export async function restoreDurableMastraHistory(input: {
       callsInBatch.add(toolCallId);
 
       const toolInput = structuredClone(args) as Record<string, unknown>;
-      const fingerprint = JSON.stringify([toolName, toolInput]);
-      const original = originalById.get(toolCallId);
-      // The adapter restores the original JSON key order by tool call ID.
-      if (original !== undefined && original !== fingerprint)
-        throw invalidHistory();
-      originalById.set(toolCallId, fingerprint);
-
       const disposition = await evaluate(saved);
       signal.throwIfAborted();
       if (disposition === "hidden")

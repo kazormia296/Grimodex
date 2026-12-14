@@ -10,6 +10,7 @@ import {
   setCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
+import { _resetRetainedEditorRecoveryDraftsForTests } from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
 import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
@@ -42,7 +43,7 @@ export function installSceneStorage(
   node: TreeNodeData,
   unplacedBeatsDoc: string,
 ) {
-  const { projectId } = node;
+  const { id, projectId } = node;
   const row = {
     ...node,
     version: 0,
@@ -77,7 +78,7 @@ export function installSceneStorage(
           return { ok: true, value: { rows: [] } };
         if (
           args?.params?.some(
-            (value) => value !== ID && value !== projectId && value !== 1,
+            (value) => value !== id && value !== projectId && value !== 1,
           )
         )
           throw new Error(`Unexpected scene query: ${sql}`);
@@ -99,7 +100,7 @@ export function installSceneStorage(
         const payload = args!.payload!;
         writes.push({ command, payload });
         if (
-          payload.targetId !== ID ||
+          payload.targetId !== id ||
           payload.projectId !== projectId ||
           payload.baseVersion !== row.version
         )
@@ -128,7 +129,7 @@ export function installSceneStorage(
         const payload = args!.payload!;
         writes.push({ command, payload });
         if (
-          payload.nodeId !== ID ||
+          payload.nodeId !== id ||
           payload.projectId !== projectId ||
           payload.baseVersion !== row.version
         )
@@ -141,7 +142,7 @@ export function installSceneStorage(
         const payload = args!.payload!;
         writes.push({ command, payload });
         if (
-          payload.sceneId !== ID ||
+          payload.sceneId !== id ||
           payload.projectId !== projectId ||
           payload.baseVersion !== row.version
         )
@@ -183,6 +184,7 @@ export function installSceneStorage(
   vi.stubGlobal("grimodex", bridge);
 
   return {
+    bridge,
     node,
     row,
     afterSelect,
@@ -245,9 +247,11 @@ export async function holdWriteResponse(
 
 const workspaceBeforeTests = getCurrentWorkspaceIdentity();
 afterEach(() => {
+  // unmount 時の再保存を次の試験に持ち越さないよう、cleanup より先に破棄する。
   discardAllAutoSaves();
   useInlineAiStore.getState().reset();
   cleanup();
+  _resetRetainedEditorRecoveryDraftsForTests();
   _resetDocumentSaveCoordinatorForTests();
   useEditorSessionStore.getState().resetForProject();
   useUnplacedBeatsStore.setState({ sceneBeats: {} });

@@ -180,9 +180,11 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
     fireEvent.click(save);
 
     await waitFor(() => {
-      expect(mockUpdatePhase).toHaveBeenCalledWith("phase-1", {
-        label: "詳細だけ",
-      });
+      expect(mockUpdatePhase).toHaveBeenCalledWith(
+        "phase-1",
+        { label: "詳細だけ" },
+        { comparedRow: expect.objectContaining({ id: "phase-1", version: 2 }) },
+      );
     });
   });
 
@@ -300,6 +302,7 @@ describe("PhaseDialog: 起点の場面を失った Phase の編集（DR-MP4-46�
       expect(mockUpdatePhase).toHaveBeenCalledWith(
         "p-orphan",
         expect.objectContaining({ anchorNodeId: "scene-1" }),
+        { comparedRow: orphan },
       );
     });
   });
