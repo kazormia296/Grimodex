@@ -10,13 +10,19 @@ import {
 import type { Editor } from "@tiptap/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
-import type { DocumentKey } from "@/features/editor/document/documentKey";
+import {
+  createEditorInstanceId,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
+import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
+import { registerStandaloneKeepMine } from "@/features/editor/standaloneKeepMine";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import type { DetachedSource } from "@/hooks/detachedDrafts";
 import {
   AlreadyNotifiedSaveError,
   discardAllAutoSaves,
+  flushAllAutoSaves,
 } from "@/hooks/useAutoSave";
 import i18next from "@/lib/i18n";
 import { getCodexEntry, type CodexEntry } from "../api";
@@ -30,7 +36,9 @@ import {
   type CodexEntryPhase,
 } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
+import { attachWrittenVersion } from "../writtenVersion";
 import { CodexDetailContent } from "./CodexDetailContent";
+import { assertPhaseStillBased } from "./phaseDraftRestore";
 
 // 外れた段階の欄が預けた下書きは module に残るので、試験の終わりに捨てる。
 const heldDrafts = vi.hoisted(() => [] as DetachedSource<unknown>[]);
@@ -505,6 +513,646 @@ describe("段階の詳細欄の読み直し", () => {
         version: 2,
       };
     };
+
+    const phaseSummary = () =>
+      screen.getByPlaceholderText(
+        i18next.t("codex.detail.phaseSummaryPlaceholder"),
+      );
+    const keep = () =>
+      act(async () => {
+        fireEvent.click(screen.getByTestId("external-edit-keep"));
+      });
+    const reloadBySwitching = async () => {
+      await act(async () =>
+        useTreeStore.setState({ activeSceneId: undefined }),
+      );
+      await act(async () => {
+        usePhaseStore.setState({
+          phasesByEntry: { [initial.id]: [persistedPhase] },
+        });
+        useTreeStore.setState({ activeSceneId: sceneId });
+      });
+    };
+    function gate() {
+      let release!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { wait, open: () => act(async () => release()) };
+    }
+
+    it("A の概要の照合中に B を追記して版 2 を採り直しても、巡回前の本文で上書きしない", async () => {
+      const nextScene = "scene-2";
+      let second: CodexEntryPhase = {
+        ...initialPhase,
+        id: "phase-2",
+        anchorNodeId: nextScene,
+      };
+      const select = (activeSceneId: string) =>
+        act(async () => {
+          usePhaseStore.setState({
+            phasesByEntry: { [initial.id]: [persistedPhase, second] },
+          });
+          useTreeStore.setState({ activeSceneId });
+        });
+      usePhaseStore.setState({
+        sceneTimeIndex: buildSceneTimeIndex([
+          sceneNode(sceneId, "a0"),
+          sceneNode(nextScene, "a1"),
+        ]),
+      });
+      readPhases.mockImplementation(async () => [persistedPhase, second]);
+      const read = gate();
+      readPhase.mockImplementation(async (id) =>
+        id === second.id ? second : persistedPhase,
+      );
+      readPhase.mockImplementationOnce(async () => {
+        await read.wait;
+        return persistedPhase;
+      });
+      const write = vi.mocked(updatePhase).getMockImplementation()!;
+      vi.mocked(updatePhase).mockImplementation(async (id, data, opts) => {
+        if (id !== second.id) return write(id, data, opts);
+        if (opts.baseVersion !== second.version) {
+          throw new PhaseVersionConflictError(id);
+        }
+        second = { ...second, ...data, version: second.version + 1 };
+        return second;
+      });
+      await select(sceneId);
+      render(detail());
+      change(phaseSummary(), "A の概要");
+      await select(nextScene);
+      await select(sceneId);
+      replaceRichText("A の本文");
+      await select(nextScene);
+      replaceRichText("B の本文");
+      await advance(1000);
+      expect(readPhase).toHaveBeenCalledExactlyOnceWith(initialPhase.id);
+      second = { ...second, contentOverride: doc("外の本文"), version: 2 };
+      await advance(1000);
+      replaceRichText("B の本文に追記");
+      await select(sceneId);
+      await select(nextScene);
+      await read.open();
+
+      expect(persistedPhase.contentOverride).toContain("A の本文");
+      expect(second.contentOverride).toBe(doc("外の本文"));
+      expect(vi.mocked(updatePhase).mock.calls.map(([id]) => id)).toEqual([
+        initialPhase.id,
+        initialPhase.id,
+      ]);
+      expect(richText().getText()).toBe("B の本文に追記");
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+      expect(isDirty({ ...phaseKey, phaseId: second.id })).toBe(true);
+    });
+
+    it.each([true, false])(
+      "概要の通常失敗を待つ本文は、前版が一致した本文なしの保存だけ引き継ぐ（本文なし: %s）",
+      async (bodyless) => {
+        const writing = gate();
+        vi.mocked(updatePhase).mockImplementationOnce(async () => {
+          await writing.wait;
+          throw new Error("概要の保存失敗");
+        });
+        render(detail());
+        change(phaseSummary(), "手元の概要");
+        replaceRichText("手元の本文");
+        await advance(2000);
+        expect(updatePhase).toHaveBeenCalledOnce();
+        const contentOverride = bodyless
+          ? initialPhase.contentOverride
+          : doc("外の本文");
+        persistedPhase = { ...persistedPhase, contentOverride, version: 2 };
+        act(() => {
+          announcePersistedBinding(
+            phaseKey,
+            createEditorInstanceId("peer"),
+            { ...phaseKey, loadedVersion: 2 },
+            undefined,
+            undefined,
+            bodyless ? 1 : undefined,
+            1,
+          );
+        });
+        await writing.open();
+
+        expect(vi.mocked(updatePhase).mock.calls[1]?.[2].baseVersion).toBe(
+          bodyless ? 2 : 1,
+        );
+        expect(persistedPhase.contentOverride).toContain(
+          bodyless ? "手元の本文" : "外の本文",
+        );
+        expect(phaseSummary()).toHaveValue("手元の概要");
+        expect(isDirty(phaseKey)).toBe(true);
+      },
+    );
+
+    it("概要の照合待ちに並んだ本文は、その後採り直した版 2 で外の本文を書き換えない", async () => {
+      const read = gate();
+      readPhase.mockImplementationOnce(async () => {
+        await read.wait;
+        return persistedPhase;
+      });
+      render(detail());
+      change(phaseSummary(), "手元の要約");
+      await reloadBySwitching();
+      replaceRichText("手元の本文");
+      await advance(1000);
+      expect(readPhase).toHaveBeenCalledOnce();
+      persistedPhase = {
+        ...persistedPhase,
+        contentOverride: doc("外の本文"),
+        version: 2,
+      };
+      await advance(1000);
+      await reloadBySwitching();
+      await read.open();
+
+      expect(persistedPhase.contentOverride).toBe(doc("外の本文"));
+      expect(richText().getText()).toBe("手元の本文");
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+      expect(isDirty(phaseKey)).toBe(true);
+    });
+
+    it("先行する概要が競合したら、並んだ後の版は本文の値が同じでも使わない", async () => {
+      const read = gate();
+      readPhase.mockImplementationOnce(async () => {
+        await read.wait;
+        return persistedPhase;
+      });
+      render(detail());
+      change(phaseSummary(), "手元の要約");
+      await reloadBySwitching();
+      replaceRichText("手元の本文");
+      await advance(1000);
+      externalWrite();
+      await advance(1000);
+      await reloadBySwitching();
+      await read.open();
+
+      expect(persistedPhase.contentOverride).toBe(initialPhase.contentOverride);
+      expect(persistedPhase.version).toBe(2);
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+    });
+
+    it("本文の照合中に版を採り直しても、照合を開始した版でしか書かない", async () => {
+      const read = gate();
+      readPhase.mockImplementationOnce(async () => {
+        const row = persistedPhase;
+        await read.wait;
+        return row;
+      });
+      render(detail());
+      replaceRichText("手元の本文");
+      await reloadBySwitching();
+      await advance(2000);
+      expect(readPhase).toHaveBeenCalledOnce();
+      persistedPhase = {
+        ...persistedPhase,
+        contentOverride: doc("外の本文"),
+        version: 2,
+      };
+      await reloadBySwitching();
+      await read.open();
+
+      expect(vi.mocked(updatePhase).mock.calls[0]?.[2].baseVersion).toBe(1);
+      expect(persistedPhase.contentOverride).toBe(doc("外の本文"));
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+    });
+
+    it("概要が先に書けたら、待機中の本文をその次の版で照合して書く", async () => {
+      const read = gate();
+      readPhase.mockImplementationOnce(async () => {
+        await read.wait;
+        return persistedPhase;
+      });
+      render(detail());
+      change(phaseSummary(), "手元の要約");
+      replaceRichText("手元の本文");
+      await reloadBySwitching();
+      await advance(2000);
+      expect(readPhase).toHaveBeenCalledOnce();
+      expect(updatePhase).not.toHaveBeenCalled();
+      await read.open();
+
+      expect(readPhase).toHaveBeenCalledTimes(2);
+      expect(
+        vi.mocked(updatePhase).mock.calls.map((call) => call[2].baseVersion),
+      ).toEqual([1, 2]);
+      expect(persistedPhase.summaryOverride).toBe("手元の要約");
+      expect(persistedPhase.contentOverride).toContain("手元の本文");
+      expect(isDirty(phaseKey)).toBe(false);
+    });
+
+    it("本文だけの下書きは、切替前と本文が同じ行なら従来どおり保存できる", async () => {
+      render(detail());
+      replaceRichText("手元の本文");
+      externalWrite();
+      await reloadBySwitching();
+      await advance(2000);
+
+      expect(persistedPhase.contentOverride).toContain("手元の本文");
+      expect(persistedPhase.summaryOverride).toBe("外の段階要約");
+      expect(persistedPhase.version).toBe(3);
+      expect(isDirty(phaseKey)).toBe(false);
+    });
+
+    it("概要が本文の後ろで待つ間に版 2 を開き直しても、版 1 の入力で上書きしない", async () => {
+      const body = gate();
+      vi.mocked(updatePhase).mockImplementationOnce(async () => {
+        await body.wait;
+        throw new Error("本文の保存失敗");
+      });
+      render(detail());
+      replaceRichText("先行する本文");
+      await advance(2000);
+      expect(updatePhase).toHaveBeenCalledOnce();
+      change(phaseSummary(), "手元の要約");
+      // 基点ではここで版 1 の値を照合し、本文の後ろに並ぶ。
+      await reloadBySwitching();
+      await advance(1000);
+      expect(updatePhase).toHaveBeenCalledOnce();
+      externalWrite();
+      await reloadBySwitching();
+      await body.open();
+
+      expect(persistedPhase.summaryOverride).toBe("外の段階要約");
+      expect(phaseSummary()).toHaveValue("手元の要約");
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+      expect(isDirty(phaseKey)).toBe(true);
+    });
+
+    it("先行する本文が書けたら、待機中の概要と打ち足しを順に次の版で書く", async () => {
+      const body = gate();
+      const write = vi.mocked(updatePhase).getMockImplementation()!;
+      vi.mocked(updatePhase).mockImplementationOnce(async (...args) => {
+        await body.wait;
+        return write(...args);
+      });
+      render(detail());
+      replaceRichText("先行する本文");
+      await advance(2000);
+      change(phaseSummary(), " 先の入力 ");
+      await reloadBySwitching();
+      await advance(1000);
+      change(phaseSummary(), " 続き ");
+      expect(readPhase).not.toHaveBeenCalled();
+      await body.open();
+      expect(readPhase).toHaveBeenCalledWith(initialPhase.id);
+      expect(persistedPhase.summaryOverride).toBe(" 先の入力 ");
+      await advance(1000);
+      expect(persistedPhase.summaryOverride).toBe(" 続き ");
+      expect(persistedPhase.contentOverride).toContain("先行する本文");
+      expect(
+        vi.mocked(updatePhase).mock.calls.map((call) => call[2].baseVersion),
+      ).toEqual([1, 2, 3]);
+      expect(isDirty(phaseKey)).toBe(false);
+    });
+
+    it("照合の応答が届く間に版を採り直しても、送るのは照合した版 1", async () => {
+      const read = gate();
+      readPhase.mockImplementationOnce(async () => {
+        const row = persistedPhase;
+        await read.wait;
+        return row;
+      });
+      render(detail());
+      change(phaseSummary(), "手元の要約");
+      await reloadBySwitching();
+      await advance(1000);
+      expect(readPhase).toHaveBeenCalledWith(initialPhase.id);
+      externalWrite();
+      await reloadBySwitching();
+      await read.open();
+
+      expect(updatePhase).toHaveBeenCalledExactlyOnceWith(
+        initialPhase.id,
+        { summaryOverride: "手元の要約" },
+        { baseVersion: 1 },
+      );
+      expect(persistedPhase.summaryOverride).toBe("外の段階要約");
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+    });
+
+    it("通常の再読込は、概要の値が同じでも入力済みの版を進めない", async () => {
+      render(detail());
+      change(phaseSummary(), "入力");
+      persistedPhase = { ...persistedPhase, label: "別の名前", version: 2 };
+      await reloadBySwitching();
+      change(phaseSummary(), "入力の続き");
+      await advance(1000);
+
+      expect(persistedPhase.version).toBe(2);
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+      await keep();
+      await advance(1000);
+      expect(persistedPhase).toMatchObject({
+        version: 3,
+        summaryOverride: "入力の続き",
+      });
+    });
+
+    it.each(["none", "mounted"] as const)(
+      "保持で一度同じ値を読んでも、再競合後の保持で手元の概要を書く（中央: %s）",
+      async (center) => {
+        render(detail("details", center));
+        change(phaseSummary(), "B");
+        persistedPhase = {
+          ...persistedPhase,
+          summaryOverride: "B",
+          version: 2,
+        };
+        await advance(1000);
+        expect(screen.getByTestId(conflictTestId)).toBeVisible();
+        const write = vi.mocked(updatePhase).getMockImplementation()!;
+        vi.mocked(updatePhase).mockImplementationOnce(async (...args) => {
+          persistedPhase = {
+            ...persistedPhase,
+            summaryOverride: "C",
+            version: 3,
+          };
+          return write(...args);
+        });
+        const handoff = vi.fn(async () => {});
+        const unregister = registerStandaloneKeepMine(phaseKey, handoff);
+        try {
+          await keep();
+          if (center === "none") await advance(1000);
+          expect(persistedPhase.summaryOverride).toBe("C");
+          expect(screen.getByTestId(conflictTestId)).toBeVisible();
+          expect(phaseSummary()).toHaveValue("B");
+          expect(handoff).not.toHaveBeenCalled();
+
+          await keep();
+          if (center === "none") await advance(1000);
+          expect(persistedPhase).toMatchObject({
+            summaryOverride: "B",
+            version: 4,
+          });
+          expect(
+            vi
+              .mocked(updatePhase)
+              .mock.calls.map((call) => call[2].baseVersion),
+          ).toEqual([1, 2, 3]);
+          expect(handoff).toHaveBeenCalledTimes(center === "none" ? 0 : 1);
+          expect(screen.queryByTestId(conflictTestId)).toBeNull();
+          expect(isDirty(phaseKey)).toBe(false);
+        } finally {
+          unregister();
+        }
+      },
+    );
+
+    it("土台不明の下書きも保持で最新の版を選んだら保存できる", async () => {
+      const view = render(detail());
+      change(phaseSummary(), "手元の要約");
+      await bump(phaseKey);
+      await act(async () => view.rerender(detail("research")));
+      vi.spyOn(heldDrafts.at(-1)!, "read").mockReturnValue({
+        value: "手元の要約",
+        base: undefined,
+      });
+      await act(async () => view.rerender(detail()));
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+      expect(updatePhase).not.toHaveBeenCalled();
+      await keep();
+      await advance(1000);
+      expect(persistedPhase.summaryOverride).toBe("手元の要約");
+      expect(screen.queryByTestId(conflictTestId)).toBeNull();
+      expect(isDirty(phaseKey)).toBe(false);
+    });
+
+    it("開いた欄の通常の書込み失敗は通知だけで下書きを残し、同じ版で再保存できる", async () => {
+      render(detail());
+      change(phaseSummary(), "残す要約");
+      const from = paneMockState.toasts.length;
+      vi.mocked(updatePhase).mockRejectedValueOnce(new Error("保存失敗"));
+      await advance(1000);
+      expect(paneMockState.toasts.slice(from)).toContain(
+        i18next.t("phase.updateFailed"),
+      );
+      expect(screen.queryByTestId(conflictTestId)).toBeNull();
+      expect(phaseSummary()).toHaveValue("残す要約");
+      expect(isDirty(phaseKey)).toBe(true);
+
+      await act(async () => flushAllAutoSaves());
+      expect(
+        vi.mocked(updatePhase).mock.calls.map((call) => call[2].baseVersion),
+      ).toEqual([1, 1]);
+      expect(persistedPhase.summaryOverride).toBe("残す要約");
+      expect(isDirty(phaseKey)).toBe(false);
+    });
+
+    it("中央が本文を持つ時は保持で直送し、返事を待つ間の追記も次の版で保存する", async () => {
+      render(detail("details", "mounted"));
+      change(phaseSummary(), "手元の要約");
+      externalWrite();
+      await advance(1000);
+      const write = vi.mocked(updatePhase).getMockImplementation()!;
+      const reply = gate();
+      vi.mocked(updatePhase).mockImplementationOnce(async (...args) => {
+        const saved = await write(...args);
+        await reply.wait;
+        return saved;
+      });
+      const center = vi.fn(async () => {});
+      const unregister = registerStandaloneKeepMine(phaseKey, center);
+      try {
+        await keep();
+        expect(persistedPhase).toMatchObject({
+          version: 3,
+          summaryOverride: "手元の要約",
+        });
+        expect(center).not.toHaveBeenCalled();
+        change(phaseSummary(), "手元の要約に追記");
+        await reply.open();
+        expect(center).toHaveBeenCalledOnce();
+        expect(isDirty(phaseKey)).toBe(true);
+        await advance(1000);
+        expect(persistedPhase).toMatchObject({
+          version: 4,
+          summaryOverride: "手元の要約に追記",
+          contentOverride: initialPhase.contentOverride,
+        });
+        expect(isDirty(phaseKey)).toBe(false);
+      } finally {
+        unregister();
+      }
+    });
+
+    it("中央への保持の直送が版で拒まれたら、帯と入力を残し、中央へは渡さない", async () => {
+      render(detail("details", "mounted"));
+      change(phaseSummary(), "手元の要約");
+      externalWrite();
+      await advance(1000);
+      const write = vi.mocked(updatePhase).getMockImplementation()!;
+      const arrival = gate();
+      vi.mocked(updatePhase).mockImplementationOnce(async (...args) => {
+        await arrival.wait;
+        return write(...args);
+      });
+      const center = vi.fn(async () => {});
+      const unregister = registerStandaloneKeepMine(phaseKey, center);
+      try {
+        await keep();
+        expect(updatePhase).toHaveBeenLastCalledWith(
+          initialPhase.id,
+          { summaryOverride: "手元の要約" },
+          { baseVersion: 2 },
+        );
+        persistedPhase = {
+          ...persistedPhase,
+          summaryOverride: "次の外の文",
+          version: 3,
+        };
+        await arrival.open();
+        expect(persistedPhase.summaryOverride).toBe("次の外の文");
+        expect(screen.getByTestId(conflictTestId)).toBeVisible();
+        expect(phaseSummary()).toHaveValue("手元の要約");
+        expect(center).not.toHaveBeenCalled();
+        await keep();
+        expect(center).toHaveBeenCalledOnce();
+        expect(persistedPhase.summaryOverride).toBe("手元の要約");
+      } finally {
+        unregister();
+      }
+    });
+
+    it("古い保存の完了が、切替後に打ち足した下書きの照合を外さない", async () => {
+      const reply = gate();
+      const write = vi.mocked(updatePhase).getMockImplementation()!;
+      vi.mocked(updatePhase).mockImplementationOnce(async (...args) => {
+        const saved = await write(...args);
+        await reply.wait;
+        return attachWrittenVersion({ ...persistedPhase }, saved!.version);
+      });
+      render(detail());
+      change(phaseSummary(), "先に保存");
+      await advance(1000);
+      expect(persistedPhase.version).toBe(2);
+      persistedPhase = {
+        ...persistedPhase,
+        summaryOverride: "外の文",
+        version: 3,
+      };
+      await reloadBySwitching();
+      change(phaseSummary(), "先に保存した文に追記");
+      await reply.open();
+      await advance(1000);
+
+      expect(readPhase).toHaveBeenCalledWith(initialPhase.id);
+      expect(updatePhase).toHaveBeenCalledOnce();
+      expect(persistedPhase.summaryOverride).toBe("外の文");
+      expect(phaseSummary()).toHaveValue("先に保存した文に追記");
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+    });
+
+    it.each([true, false])(
+      "中央の本文が照合した前版が一致した時だけ概要の版を進める（一致: %s）",
+      async (matches) => {
+        render(detail());
+        change(phaseSummary(), "手元の要約");
+        const compared = matches ? 1 : 2;
+        persistedPhase = {
+          ...persistedPhase,
+          contentOverride: doc("中央の本文"),
+          version: compared + 1,
+        };
+        act(() => {
+          announcePersistedBinding(
+            phaseKey,
+            createEditorInstanceId("peer"),
+            { ...phaseKey, loadedVersion: persistedPhase.version },
+            undefined,
+            undefined,
+            undefined,
+            compared,
+          );
+        });
+        await advance(1000);
+        expect(persistedPhase.summaryOverride).toBe(
+          matches ? "手元の要約" : initialPhase.summaryOverride,
+        );
+        expect(isDirty(phaseKey)).toBe(!matches);
+      },
+    );
+
+    it("照合の読取り失敗は通知だけで入力を残し、同じ版で再保存できる", async () => {
+      render(detail());
+      change(phaseSummary(), "入力");
+      await reloadBySwitching();
+      const from = paneMockState.toasts.length;
+      readPhase.mockRejectedValueOnce(new Error("読み取り失敗"));
+      await advance(1000);
+      expect(updatePhase).not.toHaveBeenCalled();
+      expect(screen.queryByTestId(conflictTestId)).toBeNull();
+      expect(paneMockState.toasts.slice(from)).toContain(
+        i18next.t("autoSave.failed", { reason: "読み取り失敗" }),
+      );
+      expect(phaseSummary()).toHaveValue("入力");
+      expect(isDirty(phaseKey)).toBe(true);
+      await act(async () => flushAllAutoSaves());
+      expect(persistedPhase.summaryOverride).toBe("入力");
+      expect(isDirty(phaseKey)).toBe(false);
+    });
+
+    it("照合と帯からの再読み込みが続けて失敗しても両方の下書きを残す", async () => {
+      const view = render(detail());
+      change(phaseSummary(), "残す概要");
+      replaceRichText("残す本文");
+      await reloadBySwitching();
+      readPhase.mockRejectedValue(new Error("読み取り失敗"));
+      await advance(1000);
+      await act(async () => {
+        external().pushConflict({
+          documentKey: phaseKey,
+          sceneId: initial.id,
+          domain: "codex",
+          opType: "phase.update",
+          entityId: initialPhase.id,
+        });
+      });
+      readPhases.mockRejectedValue(new Error("一覧失敗"));
+      await clickReload();
+      expect(phaseSummary()).toHaveValue("残す概要");
+      expect(richText().getText()).toBe("残す本文");
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+      expect(isDirty(phaseKey)).toBe(true);
+      expect(updatePhase).not.toHaveBeenCalled();
+      await act(async () => view.rerender(detail("research")));
+      expect(heldDrafts.slice(-2).map((draft) => draft.status())).toEqual([
+        "unsaved",
+        "unsaved",
+      ]);
+    });
+
+    it.each([
+      { reason: "土台が不明", base: undefined, verify: false },
+      {
+        reason: "採り直した版で継承から明示空に変化",
+        base: null,
+        verify: true,
+      },
+    ])(
+      "$reason なら自動保存を止め、帯で選べるようにする",
+      async ({ base, verify }) => {
+        persistedPhase = { ...persistedPhase, summaryOverride: "" };
+        await expect(
+          assertPhaseStillBased(
+            "summary",
+            initialPhase.id,
+            { value: "", initialVersion: 1, base, verify },
+            {
+              documentKey: phaseKey,
+              entryId: initial.id,
+              isRetired: () => false,
+            },
+          ),
+        ).rejects.toBeInstanceOf(AlreadyNotifiedSaveError);
+        expect(external().conflicts).toHaveLength(1);
+      },
+    );
 
     it.each([
       { label: "要約", column: "summaryOverride", delay: 1000 },

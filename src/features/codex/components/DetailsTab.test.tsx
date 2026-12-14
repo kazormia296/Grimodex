@@ -159,6 +159,11 @@ const phaseState = {
   loadPhasesForEntry: vi.fn(async () => {}),
 };
 
+vi.mock("../phaseApi", () => ({
+  getPhase: async (id: string) =>
+    phaseState.phasesByEntry["entry-1"].find((row) => row.id === id),
+}));
+
 vi.mock("../phaseStore", () => {
   const usePhaseStore = (selector: (state: typeof phaseState) => unknown) =>
     selector(phaseState);

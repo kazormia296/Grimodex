@@ -26,6 +26,8 @@ export interface PhaseDraft {
   initialVersion: number;
   /** 下書きの土台の override（無ければ null、分からなければ undefined）。 */
   base: string | null | undefined;
+  /** 保持で選んだ照合値。未変更の判定に使う base は成功まで替えない。 */
+  keptBase?: string | null;
   /**
    * 版の検査で止まらない下書き（戻した下書き、版を取り直した後の下書き）。書く前に
    * 保存先を読んで値で比べる。
@@ -68,10 +70,15 @@ export async function assertPhaseStillBased(
     isRetired: () => boolean;
   },
 ): Promise<void> {
-  if (!draft.verify) return;
-  const latest = await getPhase(phaseId);
+  const { keptBase: base = draft.base, initialVersion } = draft;
+  if (!draft.verify && (field === "content" || base !== undefined)) return;
+  const latest = draft.verify ? await getPhase(phaseId) : undefined;
   const stored = latest?.[COLUMN[field]] ?? null;
-  if (latest && (stored === draft.base || stored === draft.value)) return;
+  if (field === "summary") {
+    if (latest?.version === initialVersion && stored === base) return;
+  } else if (latest && (stored === draft.base || stored === draft.value)) {
+    return;
+  }
   const message = `phase changed since the draft: ${phaseId}`;
   if (view.isRetired()) {
     // 帯は出せないので、版の衝突と同じ文で知らせる（内部の文は画面に出さない）。
