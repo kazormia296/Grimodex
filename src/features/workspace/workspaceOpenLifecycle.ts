@@ -429,6 +429,7 @@ export function createWorkspaceOpenHandler(
         const { attached, same, valid } = scope();
         const error = i18next.t("workspace.switchBlockedBySave");
         const state = get();
+        const explain = attached && !state.error;
         if (valid) {
           setCurrentImeWorkspaceIdentity(previousImeWorkspaceIdentity);
           set({ error, workspaceHydrated: true });
@@ -451,13 +452,17 @@ export function createWorkspaceOpenHandler(
             activeWorkspacePath: null,
             activeWorkspaceId: null,
             activeWorkspaceName: null,
-            ...((same || (attached && !state.error)) && { error }),
+            ...(explain && { error }),
             workspaceHydrated: false,
-            workspaceSwitchInProgress: state.workspaceLifecycleStatus === "transition",
+            workspaceSwitchInProgress:
+              state.workspaceLifecycleStatus === "transition",
             recoveryShell: null,
           });
+        } else if (state.view === "launcher" && explain) {
+          // 回復先がない RecoveryRequired は launcher のまま。
+          set({ error });
         }
-        if (same) toast.error(error);
+        if (same && (valid || explain)) toast.error(error);
         return "failed";
       }
       cancelExplicitWorkspaceHydration();

@@ -518,7 +518,15 @@ export function captureSaveRefusalScope(
   return (checkpoint?: "before-unbind" | IpcInvokeError) => {
     const state = get();
     const sameGeneration = getProjectLoadGeneration() === expectedGeneration;
+    // 作品の読込前も、Ready の束縛が替わった窓に旧案内を出さない。
+    const replacedBeforeLoad =
+      !id &&
+      old.workspaceLifecycleStatus === "ready" &&
+      state.workspaceLifecycleStatus === "ready" &&
+      old.workspaceLifecycleBindingToken !==
+        state.workspaceLifecycleBindingToken;
     attached &&=
+      !replacedBeforeLoad &&
       id === project() &&
       (!id || sameGeneration) &&
       page === globalThis.document &&
