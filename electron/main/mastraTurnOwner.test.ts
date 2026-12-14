@@ -7168,9 +7168,17 @@ describe("MP-5 main-owned question holds", () => {
   function codexFixture(
     mode: string | null,
     override: string | null = null,
+    anchorOrder?: string,
   ): NapiBackendLike["dbExecute"] {
     const scene = mainReadFixture("scene");
     return async (sql, ...args) => {
+      if (anchorOrder && sql.includes("chronicle_start_time")) {
+        const { rows } = JSON.parse(await scene(sql, ...args));
+        return readAnswer([
+          ...rows,
+          { ...rows[0], id: "anchor", sort_order: anchorOrder },
+        ]);
+      }
       if (sql.includes("codex_entry_phases")) {
         return readAnswer(
           override
@@ -7178,7 +7186,7 @@ describe("MP-5 main-owned question holds", () => {
                 {
                   id: "phase",
                   entry_id: "entry-1",
-                  anchor_node_id: "scene-1",
+                  anchor_node_id: anchorOrder ? "anchor" : "scene-1",
                   label: "phase",
                   summary_override: null,
                   content_override: null,
@@ -7194,35 +7202,43 @@ describe("MP-5 main-owned question holds", () => {
       if (sql.includes("codex_entries")) {
         if (!sql.includes("context_mode")) return readAnswer([{ version: 7 }]);
         if (mode === "error") throw new Error("MARK_NAME MARK_SUMMARY");
-        return readAnswer(
-          mode
-            ? [
-                {
-                  id: "entry-1",
-                  summary: "MARK_SUMMARY",
-                  context_mode: mode,
-                },
-              ]
-            : [],
-        );
+        if (!mode) return readAnswer();
+        if (sql.includes("excluded_aliases")) {
+          return readAnswer([
+            {
+              id: "entry-1",
+              project_id: PROJECT_ID,
+              parent_id: null,
+              type: "MARK_TYPE",
+              name: "MARK_NAME",
+            },
+          ]);
+        }
+        return readAnswer([
+          { id: "entry-1", summary: "MARK_SUMMARY", context_mode: mode },
+        ]);
       }
       return scene(sql, ...args);
     };
   }
 
-  it.each([
-    ["基本が非公開", "hidden", null, false],
-    ["現在の段階が非公開", "mentioned", "hidden", true],
-    ["現在の段階で公開", "hidden", "mentioned", true],
-    ["現在の段階が不明な mode", "mentioned", "unknown", false],
-    ["作品にない項目", null, null, false],
-    ["読取失敗", "error", null, false],
-  ] as const)("更新の対象の解決: %s", async (_, mode, override, found) => {
+  async function runCodexUpdate(
+    read: NapiBackendLike["dbExecute"],
+    {
+      id = "entry-1",
+      initial = codexFixture("mentioned"),
+      companion,
+    }: {
+      id?: string;
+      initial?: NapiBackendLike["dbExecute"];
+      companion?: "get_codex_entry" | "get_scene";
+    } = {},
+  ) {
     const name = "update_codex_entry";
-    const input = { id: "entry-1", summary: "new" };
-    const writer = vi.fn(async () =>
+    const input = { id, summary: "new" };
+    const writer = vi.fn(async (_payload: unknown) =>
       JSON.stringify({
-        entityId: input.id,
+        entityId: "entry-1",
         version: 8,
         changeEventUid: "change",
         undoJournalId: "undo",
@@ -7231,7 +7247,7 @@ describe("MP-5 main-owned question holds", () => {
     const bind = vi.fn(consumeAndBindAgentAuthorityCapability);
     let outcome: unknown;
     let executing = false;
-    const read = codexFixture(mode, override);
+    let readSummary: string | undefined;
     const h = harness({
       responses: [
         {
@@ -7241,7 +7257,7 @@ describe("MP-5 main-owned question holds", () => {
       ],
       nativeWriterMethods: { agentCodexUpdate: writer },
       readDbExecute: (...args) =>
-        executing ? read(...args) : codexFixture("mentioned")(...args),
+        executing ? read(...args) : initial(...args),
       issueWriteCapabilities: (senderId, args, result, backend, identity) =>
         issueAgentAuthorityCapabilitiesForSender(
           senderId,
@@ -7262,16 +7278,107 @@ describe("MP-5 main-owned question holds", () => {
         outcome = await binding
           ?.execute(input, { toolCallId: "call", signal: turn.signal })
           .catch((e: unknown) => String(e));
+        const reader = turn.bindings?.find(
+          (item) => item.name === "get_codex_entry",
+        );
+        if (reader) {
+          const result = await reader.execute(
+            { id },
+            { toolCallId: "read", signal: turn.signal },
+          );
+          readSummary = result.summary;
+        }
       },
     });
     const { context } = h.newContext();
-    await h.owner.start(context, startRequest(TURN_A, { tools: [name] }));
+    await h.owner.start(
+      context,
+      startRequest(TURN_A, {
+        tools: companion ? [companion, name] : [name],
+      }),
+    );
+    const queries = h.dbQueries.filter(({ sql }) =>
+      sql.includes("codex_entries"),
+    );
+    return { writer, bind, outcome, queries, readSummary };
+  }
+
+  it.each([
+    ["基本が非公開", "hidden", null, false],
+    ["現在の段階が非公開", "mentioned", "hidden", true],
+    ["現在の段階で公開", "hidden", "mentioned", true],
+    ["現在の段階が不明な mode", "mentioned", "unknown", false],
+    ["作品にない項目", null, null, false],
+    ["読取失敗", "error", null, false],
+  ] as const)("更新の対象の解決: %s", async (_, mode, override, found) => {
+    const { writer, bind, outcome, queries } = await runCodexUpdate(
+      codexFixture(mode, override),
+    );
+    expect(queries[0]?.sql).toContain("SELECT version FROM codex_entries");
+    expect(queries[1]?.sql).toContain("context_mode");
     expect(writer).toHaveBeenCalledTimes(found ? 1 : 0);
     expect(bind).toHaveBeenCalledTimes(found ? 1 : 0);
     if (found) expect(outcome).toHaveProperty("text");
     else expect(outcome).toBe("Error: Entry not found");
     expect(JSON.stringify(outcome)).not.toContain("MARK_");
   });
+
+  it.each([
+    ["a1", "Zz", false],
+    ["Zz", "a1", false],
+    ["Zz", "Zz", true],
+  ] as const)(
+    "回の開始時と更新時の段階の順: %s / %s",
+    async (start, now, found) => {
+      const at = (order: string) => codexFixture("hidden", "mentioned", order);
+      const { writer, outcome, readSummary } = await runCodexUpdate(at(now), {
+        initial: at(start),
+        companion: "get_codex_entry",
+      });
+      expect(readSummary).toBe(
+        start === "Zz" ? "MARK_NAME (MARK_TYPE)" : "Entry not found",
+      );
+      expect(writer).toHaveBeenCalledTimes(found ? 1 : 0);
+      if (found) expect(outcome).toHaveProperty("text");
+      else expect(outcome).toBe("Error: Entry not found");
+    },
+  );
+
+  it("場面の読取と項目の更新を持つ回の対象の解決", async () => {
+    const { writer } = await runCodexUpdate(
+      codexFixture("hidden", "mentioned", "Zz"),
+      {
+        initial: codexFixture("hidden", "mentioned", "a1"),
+        companion: "get_scene",
+      },
+    );
+    expect(writer).toHaveBeenCalledOnce();
+  });
+
+  it.each(["mentioned", "hidden"])(
+    "空白を含む項目 ID の照合: %s",
+    async (mode) => {
+      const { writer, bind, queries, outcome } = await runCodexUpdate(
+        codexFixture(mode),
+        {
+          id: "  entry-1\t",
+        },
+      );
+      expect(queries[0]?.params).toEqual(["entry-1", PROJECT_ID]);
+      expect(queries[1]?.params).toEqual([PROJECT_ID, "entry-1"]);
+      if (mode === "mentioned") {
+        expect(bind).toHaveBeenCalledOnce();
+        expect(writer).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ entryId: "entry-1", baseVersion: 7 }),
+        );
+        expect(outcome).toHaveProperty("text");
+      } else {
+        expect(bind).not.toHaveBeenCalled();
+        expect(writer).not.toHaveBeenCalled();
+        expect(outcome).toBe("Error: Entry not found");
+      }
+    },
+  );
 
   it.each([
     {

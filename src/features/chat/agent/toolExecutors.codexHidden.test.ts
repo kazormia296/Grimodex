@@ -722,7 +722,10 @@ describe("agent tool は hidden の Codex を model に渡さない", () => {
                   requestId: expect.any(String),
                 }),
                 grant.chatMessageId,
-                { writeOpts: { ...ids, agentAuthorityCapability: capability } },
+                {
+                  baseVersion: target.version,
+                  writeOpts: { ...ids, agentAuthorityCapability: capability },
+                },
                 includeSourceBasis,
               );
             } else {

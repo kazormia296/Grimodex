@@ -670,7 +670,12 @@ async function updateCodexEntryTool(
       "update_codex_entry",
       params,
     );
+    if (!isCurrentCodexOwner(owner)) throw new Error("Entry not found");
+    const baseVersion = await getCodexEntryVersion(owner.projectId, id).catch(
+      () => null,
+    );
     const resolved =
+      baseVersion !== null &&
       isCurrentCodexOwner(owner) &&
       (await canResolveCodexEntry(
         owner.projectId,
@@ -699,6 +704,7 @@ async function updateCodexEntryTool(
       },
       authorization?.chatMessageId,
       {
+        baseVersion,
         writeOpts: authorization
           ? {
               agentAuthorityCapability: authorization.capability,
@@ -891,6 +897,7 @@ function codexReadExecutor(name: CodexReadToolName): Executor {
   };
 }
 
+/** `get_codex_entry` は回の場面と store の作品を項目の読取 context に渡す。 */
 function codexEntryExecutor(): Executor {
   return async (params, _requestId, _authorization, context) => {
     const ctx = codexEntryContext(turnSceneId(context));

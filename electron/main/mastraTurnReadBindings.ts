@@ -3,6 +3,7 @@ import type { NapiBackendLike } from "../shared/ipcContract.js";
 import type { MastraAgentTurnStartRequest } from "../shared/mastraAgentTurnWire.js";
 import type { CoreTokenizer } from "../shared/mastraRead/tokenizer.js";
 import type {
+  CoreCodexEntryContext,
   CoreReadContext,
   CoreTreeState,
 } from "../shared/mastraRead/ports.js";
@@ -83,14 +84,20 @@ async function readTurnContext({
 export async function canResolveCodexEntry(
   options: TurnReadContext,
   id: string,
+  turnEntry?: CoreCodexEntryContext,
 ) {
-  const { codexEntry, turnInputs } = await readTurnContext(options);
-  const hidden = await listHiddenCodexIds(codexEntry, {
-    projectId: turnInputs.inputs.projectId,
-    sceneId: turnInputs.inputs.currentSceneId,
-    entryIds: [id],
-  });
-  return !hidden.has(id);
+  const { codexEntry } = await readTurnContext(options);
+  for (const ctx of [codexEntry, turnEntry]) {
+    if (!ctx) continue;
+    const { projectId, activeSceneId } = ctx.getTreeState();
+    const hidden = await listHiddenCodexIds(ctx, {
+      projectId,
+      sceneId: activeSceneId,
+      entryIds: [id],
+    });
+    if (hidden.has(id)) return false;
+  }
+  return true;
 }
 
 export async function createTurnReadBindings(
@@ -102,6 +109,7 @@ export async function createTurnReadBindings(
   },
 ): Promise<{
   readonly bindings: MastraAgentToolBinding[];
+  readonly codexEntry?: CoreCodexEntryContext;
   readonly clear: () => void;
 }> {
   const { backend, identity, hooks, request, toolDefinitions, resultTokenCap } =
@@ -198,5 +206,11 @@ export async function createTurnReadBindings(
       },
     };
   });
-  return { bindings, clear: chronicle.clear };
+  return {
+    bindings,
+    codexEntry: request.tools.includes("get_codex_entry")
+      ? codexEntry
+      : undefined,
+    clear: chronicle.clear,
+  };
 }

@@ -204,6 +204,53 @@ for (const rename of [false, true]) {
 }
 
 it.each([
+  [false, false],
+  [false, true],
+  [true, false],
+  [true, true],
+])("対象の解決時の版で更新する（記録 %s、本文 %s）", async (record, body) => {
+  let current = before.version;
+  version()
+    .mockReset()
+    .mockImplementation(async () => current);
+  vi.mocked(codexReaders.readCodexVisibilityEntries).mockImplementationOnce(
+    async () => {
+      current = row.version;
+      useCodexStore.setState({ entries: [row] });
+      return [{ id, summary: row.summary, contextMode: "mentioned" }];
+    },
+  );
+  native.mockImplementationOnce(async ({ payload }) => {
+    if (payload.baseVersion !== current) {
+      throw new Error(`Codex entry '${id}' version conflict`);
+    }
+    return commit;
+  });
+  const result = await update(record, body ? { id, content: "C" } : params);
+  expect(version()).toHaveBeenCalledExactlyOnceWith("p", id);
+  expect(native).toHaveBeenCalledExactlyOnceWith({
+    payload: expect.objectContaining({
+      entryId: id,
+      baseVersion: before.version,
+    }),
+  });
+  expect(result.content).toBeNull();
+  expect(result.error).toBeTruthy();
+  expect(JSON.stringify(result)).not.toContain("DB-");
+  expect(list()).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("項目の版の読取失敗（記録 %s）", async (record) => {
+  version().mockReset().mockRejectedValue(new Error("DB-read"));
+  const result = await update(record);
+  expect(native).not.toHaveBeenCalled();
+  expect(result.error).toBe(
+    record ? i18next.t("common.error") : "Entry not found",
+  );
+  expect(JSON.stringify(result)).not.toContain("DB-");
+});
+
+it.each([
   "一覧失敗",
   "一覧から消失",
   "個別拒否",
@@ -320,7 +367,7 @@ it.each(["事前行なし", "許可なし", "OCC拒否"])(
     expect(native).toHaveBeenCalledTimes(scenario === "OCC拒否" ? 1 : 0);
     expect(result.error).toBeTruthy();
     expect(result).not.toHaveProperty("exposure");
-    expect(version()).toHaveBeenCalledTimes(scenario === "OCC拒否" ? 1 : 0);
+    expect(version()).toHaveBeenCalledTimes(scenario === "許可なし" ? 0 : 1);
     expect(list()).not.toHaveBeenCalled();
   },
 );

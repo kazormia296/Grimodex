@@ -1948,9 +1948,12 @@ export function createMastraTurnOwner(
               };
             }
             if (name === "update_codex_entry") {
-              const entryId = normalized.entryId;
-              if (typeof entryId !== "string" || !entryId.trim())
-                throw new Error("Entry not found");
+              const entryId =
+                typeof normalized.entryId === "string"
+                  ? normalized.entryId.trim()
+                  : "";
+              if (!entryId) throw new Error("Entry not found");
+              normalized.entryId = entryId;
               let resolved = false;
               try {
                 const raw = await backend.dbExecute(
@@ -1971,6 +1974,7 @@ export function createMastraTurnOwner(
                 resolved = await reads.canResolveCodexEntry(
                   readContext,
                   entryId,
+                  turnReadBindings?.codexEntry,
                 );
               } catch {
                 resolved = false;
