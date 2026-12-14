@@ -106,10 +106,12 @@ impl EventHintTargets {
         let mut rows = statement.query(params![project_id, QUOTE_IMPORT_LIMIT])?;
         while let Some(row) = rows.next()? {
             let current = normalize_title(row.get_ref(1)?.as_str()?);
+            // SQLite can emit invalid UTF-8 for lone JSON surrogates. Keep origin IDs
+            // for self-exclusion and reject damaged quote pairs individually below.
             let origins: Vec<(String, Option<String>)> =
-                serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+                serde_json::from_str(&String::from_utf8_lossy(row.get_ref(2)?.as_bytes()?))?;
             let quotes: Vec<(String, String, String)> =
-                serde_json::from_str(row.get_ref(3)?.as_str()?)?;
+                serde_json::from_str(&String::from_utf8_lossy(row.get_ref(3)?.as_bytes()?))?;
             let mut matches = HashMap::<usize, Vec<&'static str>>::new();
             let mut record = |index, reason| {
                 let reasons = matches.entry(index).or_default();
@@ -130,6 +132,11 @@ impl EventHintTargets {
                 }
             }
             for (run, source, digest) in quotes {
+                if source.contains(char::REPLACEMENT_CHARACTER)
+                    || digest.contains(char::REPLACEMENT_CHARACTER)
+                {
+                    continue;
+                }
                 if let Some(indices) = self.quotes.get(&(source, digest)) {
                     for &index in indices {
                         if items[index].run_id != run {

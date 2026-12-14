@@ -615,12 +615,23 @@ fn seed_import(
     envelope: Option<&str>,
 ) {
     seed_proposal(db, id, source, None);
+    let payload = json!({"title": title}).to_string();
+    seed_import_revision(db, id, event, &payload, envelope);
+}
+
+fn seed_import_revision(
+    db: &Database,
+    id: &str,
+    event: &str,
+    payload: &str,
+    envelope: Option<&str>,
+) {
     db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO narrative_proposal_revisions
                 (id,proposal_id,revision_number,payload_json,reconciliation_envelope_json,created_at,created_by)
-             VALUES (?1,?1,1,json_object('title',?2),?3,'1','test')",
-            rusqlite::params![id, title, envelope],
+             VALUES (?1,?1,1,?2,?3,'1','test')",
+            rusqlite::params![id, payload, envelope],
         )?;
         conn.execute(
             "INSERT INTO narrative_apply_commits
@@ -692,6 +703,20 @@ fn quote_hints_use_all_scenes_rank_before_titles_and_write_nothing() {
     );
 }
 
+fn seed_extra_proposal(db: &Database, fixture: &Fixture, evidence: &str) {
+    seed_proposal(db, "extra", SIGNAL, Some(evidence));
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO narrative_dependency_edges
+                (id,project_id,consumer_kind,consumer_key,source_object_identity,created_at)
+             VALUES ('extra',?1,'proposal-revision','extra-current','project:scene:mw-scene-1','1')",
+            [fixture.project()],
+        )?;
+        Ok(())
+    })
+    .expect("seed current revision with mixed evidence");
+}
+
 #[test]
 fn quote_hints_skip_non_scene_and_non_object_entries_but_not_truncated_quotes() {
     let fixture = Fixture::multi_window();
@@ -704,17 +729,7 @@ fn quote_hints_skip_non_scene_and_non_object_entries_but_not_truncated_quotes() 
             .push(json!({"sourceKey": "project:scene:mw-scene-1", "quoteDigest": n.to_string()}));
     }
     entries.push(last.clone());
-    seed_proposal(&db, "extra", SIGNAL, Some(&envelope(json!(entries))));
-    db.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO narrative_dependency_edges
-                (id,project_id,consumer_kind,consumer_key,source_object_identity,created_at)
-             VALUES ('extra',?1,'proposal-revision','extra-current','project:scene:mw-scene-1','1')",
-            [fixture.project()],
-        )?;
-        Ok(())
-    })
-    .expect("seed current revision with mixed evidence");
+    seed_extra_proposal(&db, &fixture, &envelope(json!(entries)));
     for (id, entry) in [("note", note), ("last", last)] {
         insert_event(&db, fixture.project(), id, "different");
         let evidence = envelope(json!([entry]));
@@ -797,6 +812,120 @@ fn quote_hints_require_a_pair_and_skip_unreadable_or_misshapen_imports() {
             "{id} must not match any quote"
         );
     }
+}
+
+const BAD_DIGEST: &str = r#"{"effectiveMaterialBasis":{"evidenceSet":[
+    {"sourceKey":"project:scene:mw-scene-3","quoteDigest":"\uD800"}
+]}}"#;
+
+#[test]
+fn import_json_keeps_a_matching_pair_next_to_a_lone_surrogate() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    insert_event(&db, fixture.project(), "mixed", "edited");
+    let mixed = format!(
+        r#"{{"effectiveMaterialBasis":{{"evidenceSet":[
+            {{"sourceKey":"project:scene:mw-scene-3","quoteDigest":"\uD800"}}, {}
+        ]}}}}"#,
+        signal_quote(&db)
+    );
+    seed_import(&db, "mixed", OTHER_RUN, "mixed", SIGNAL, Some(&mixed));
+    assert_eq!(
+        signal_hints(&db, &fixture, "mw-scene-1"),
+        json!([{"eventId": "mixed", "reasons": ["same-imported-title", "same-quote"]}])
+    );
+}
+
+#[test]
+fn import_json_bad_digest_keeps_only_title_reasons() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    insert_event(&db, fixture.project(), "bad", SIGNAL);
+    seed_import(&db, "bad", OTHER_RUN, "bad", SIGNAL, Some(BAD_DIGEST));
+    assert_eq!(
+        signal_hints(&db, &fixture, "mw-scene-1"),
+        json!([{"eventId": "bad", "reasons": ["same-title", "same-imported-title"]}])
+    );
+}
+
+#[test]
+fn import_json_bad_source_keeps_only_title_reasons() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    insert_event(&db, fixture.project(), "bad", SIGNAL);
+    let bad = r#"{"effectiveMaterialBasis":{"evidenceSet":[
+        {"sourceKey":"project:scene:\uD800","quoteDigest":"shared"}
+    ]}}"#;
+    seed_import(&db, "bad", OTHER_RUN, "bad", SIGNAL, Some(bad));
+    assert_eq!(
+        signal_hints(&db, &fixture, "mw-scene-1"),
+        json!([{"eventId": "bad", "reasons": ["same-title", "same-imported-title"]}])
+    );
+}
+
+#[test]
+fn import_json_keeps_a_matching_import_from_another_run_of_the_same_event() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    insert_event(&db, fixture.project(), "both", "edited");
+    seed_import(&db, "bad", SAME_RUN, "both", SIGNAL, Some(BAD_DIGEST));
+    let good = envelope(json!([signal_quote(&db)]));
+    seed_import(&db, "good", OTHER_RUN, "both", "other", Some(&good));
+    assert_eq!(
+        signal_hints(&db, &fixture, "mw-scene-1"),
+        json!([{"eventId": "both", "reasons": ["same-imported-title", "same-quote"]}])
+    );
+}
+
+#[test]
+fn import_json_matches_decoded_digests_but_never_replacement_characters() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let current = r#"{"effectiveMaterialBasis":{"evidenceSet":[
+        {"sourceKey":"project:scene:mw-scene-1","quoteDigest":"shared"},
+        {"sourceKey":"project:scene:mw-scene-1","quoteDigest":"\uFFFD"},
+        {"sourceKey":"project:scene:\uFFFD","quoteDigest":"shared"}
+    ]}}"#;
+    seed_extra_proposal(&db, &fixture, current);
+    let escaped = r#"{"effectiveMaterialBasis":{"evidenceSet":[
+        {"sourceKey":"project:scene:mw-scene-1","quoteDigest":"\u0073hared"}
+    ]}}"#;
+    let replacements = r#"{"effectiveMaterialBasis":{"evidenceSet":[
+        {"sourceKey":"project:scene:mw-scene-1","quoteDigest":"\uFFFD"},
+        {"sourceKey":"project:scene:\uFFFD","quoteDigest":"shared"}
+    ]}}"#;
+    for (id, data) in [("escaped", escaped), ("replacements", replacements)] {
+        insert_event(&db, fixture.project(), id, "edited");
+        seed_import(&db, id, OTHER_RUN, id, "other", Some(data));
+    }
+    let page = list(&db, fixture.project(), "mw-scene-1", None, None);
+    assert_eq!(
+        json!(item_titled(&page, "extra"))["existingEvents"],
+        json!([{"eventId": "escaped", "reasons": ["same-quote"]}])
+    );
+}
+
+#[test]
+fn import_json_bad_title_preserves_other_hints_and_excludes_the_origin_proposal() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let current = r#"{"effectiveMaterialBasis":{"evidenceSet":[
+        {"sourceKey":"project:scene:mw-scene-1","quoteDigest":"shared"}
+    ]}}"#;
+    seed_extra_proposal(&db, &fixture, current);
+    insert_event(&db, fixture.project(), "other", "extra");
+    insert_event(&db, fixture.project(), "own", "extra");
+    seed_import_revision(&db, "extra", "own", r#"{"title":"\uD800"}"#, None);
+    let page = list(&db, fixture.project(), "mw-scene-1", None, None);
+    let extra = item_titled(&page, "extra");
+    assert_eq!(
+        extra.chronicle_state,
+        SceneProposalChronicleState::NotApplied
+    );
+    assert_eq!(
+        json!(extra)["existingEvents"],
+        json!([{"eventId": "other", "reasons": ["same-title"]}])
+    );
 }
 
 #[test]
