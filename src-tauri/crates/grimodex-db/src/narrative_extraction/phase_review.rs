@@ -4,7 +4,9 @@ use grimodex_core::contract_string::is_contract_non_empty;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::change_feed::try_scene_canonical_text;
-use super::source_revision::{load_scene_storage_by_id, resolve_scene_body_by_id};
+use super::source_revision::{
+    load_scene_storage_by_id, parse_leading_version, resolve_scene_body_by_id,
+};
 
 pub(super) struct PhaseEvidence<'a> {
     pub scene_id: &'a str,
@@ -54,6 +56,9 @@ pub(super) fn check_phase_evidence(
     .into_iter()
     .all(is_contract_non_empty)
     {
+        return Ok(InvalidInput);
+    }
+    if parse_leading_version(revision_token).is_some_and(|version| version < 0) {
         return Ok(InvalidInput);
     }
     if scene_id != expected_scene_id {
@@ -172,6 +177,31 @@ mod tests {
             assert_eq!(check("s", "s", "\u{feff}　", token)?, InvalidInput);
             assert_eq!(check("s", "s", "一節\nあ", "")?, InvalidInput);
             assert_eq!(check("s", "s", "一節\nあ", "\u{feff}　")?, InvalidInput);
+            assert_eq!(check("s", "s", "一節\nあ", "v-1@old")?, InvalidInput);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rejects_a_negative_version_even_when_the_saved_token_matches() -> anyhow::Result<()> {
+        let db = crate::test_support::current_schema_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                r#"INSERT INTO projects (id, title) VALUES ('p', 'P');
+                   INSERT INTO tree_nodes (id, project_id, node_type, version, content)
+                   VALUES ('s', 'p', 'scene', -1, '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"一節"}]}]}');"#,
+            )?;
+            Ok(())
+        })?;
+        db.with_read_transaction(|conn| {
+            let revision = resolve_scene_body_by_id(conn, "p", "s")?;
+            assert!(revision.revision_token.starts_with("v-1@"));
+            let evidence = PhaseEvidence {
+                scene_id: "s",
+                quote: "一節",
+                revision_token: &revision.revision_token,
+            };
+            assert_eq!(check_phase_evidence(conn, "p", "s", evidence)?, InvalidInput);
             Ok(())
         })
     }

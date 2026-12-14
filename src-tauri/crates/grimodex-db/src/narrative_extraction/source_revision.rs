@@ -799,7 +799,7 @@ fn is_source_stale_error(error: &anyhow::Error) -> bool {
 /// tokens that do not follow this shape -- snapshot-document, codex-catalog,
 /// narrative-artifact, and evidence-anchor all encode digests instead, and
 /// are left for a future kind-specific extension rather than guessed at.
-fn parse_leading_version(token: &str) -> Option<i64> {
+pub(super) fn parse_leading_version(token: &str) -> Option<i64> {
     let rest = token.strip_prefix('v')?;
     let (digits, _) = rest.split_once('@')?;
     digits.parse::<i64>().ok()
