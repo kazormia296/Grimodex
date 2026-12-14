@@ -58,6 +58,27 @@ fn legacy_error_is_redacted() -> Result<()> {
     check_legacy_write("output-error", "errorText")
 }
 
+#[test]
+fn untyped_parts_inherit_tool_redaction_on_write_and_patch() -> Result<()> {
+    db().with_conn(|conn| {
+        for (id, mut content) in [
+            ("result", json!({"type":"tool-result"})),
+            ("invocation", json!({"type":"tool-invocation"})),
+            ("key", json!({"toolInvocation":{}})),
+        ] {
+            for (patch, body) in [(false, "synthetic-write"), (true, "synthetic-patch")] {
+                content["parts"] = json!([{"result":body, "output":body}]);
+                let saved = store(conn, id, content.clone(), patch)?;
+                assert_absent(conn, id, body)?;
+                for key in ["result", "output"] {
+                    assert_eq!(saved["parts"][0][key], digest_value(&json!(body)));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 fn round_trip(content: Value) -> Result<()> {
     db().with_conn(|conn| {
         let first = store(conn, "m", content, false)?;

@@ -1114,16 +1114,20 @@ enum ResultScope {
     Content,
     Part,
     Invocation,
-    ToolChild,
     Other,
 }
 
-fn redact_tool_result(value: &mut Value, scope: ResultScope, stored: &BTreeSet<(&str, &str)>) {
+fn redact_tool_result(
+    value: &mut Value,
+    scope: ResultScope,
+    inherited_tool: bool,
+    stored: &BTreeSet<(&str, &str)>,
+) {
     use ResultScope::*;
     match value {
         Value::Array(items) => {
             for item in items {
-                redact_tool_result(item, scope, stored);
+                redact_tool_result(item, scope, inherited_tool, stored);
             }
         }
         Value::Object(object) => {
@@ -1139,7 +1143,8 @@ fn redact_tool_result(value: &mut Value, scope: ResultScope, stored: &BTreeSet<(
                 object.get("type").and_then(Value::as_str),
                 Some("tool-result" | "tool-invocation")
             );
-            let in_tool = matches!(scope, Invocation | ToolChild)
+            let in_tool = inherited_tool
+                || scope == Invocation
                 || type_is_tool_result
                 || object.contains_key("toolInvocation");
             let output_error = scope == Invocation
@@ -1166,10 +1171,9 @@ fn redact_tool_result(value: &mut Value, scope: ResultScope, stored: &BTreeSet<(
                         (Content, "toolInvocations") if child.is_array() => Invocation,
                         (Content, "parts") if child.is_array() => Part,
                         (Part, "toolInvocation") => Invocation,
-                        _ if in_tool => ToolChild,
                         _ => Other,
                     };
-                    redact_tool_result(child, next, stored);
+                    redact_tool_result(child, next, in_tool, stored);
                 }
             }
         }
@@ -1193,6 +1197,7 @@ fn sanitized_content(mut content: Value, previous: &Value) -> Result<Value> {
     redact_tool_result(
         &mut content,
         ResultScope::Content,
+        false,
         &stored_tool_results(previous),
     );
     Ok(content)
