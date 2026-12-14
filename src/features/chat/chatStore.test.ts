@@ -30,6 +30,7 @@ import {
 import type { ChatMessage, ChatSession } from "./chatTypes";
 import type { AiModel } from "./types";
 import { toast } from "sonner";
+import i18next from "@/lib/i18n";
 import { collectQuiescenceProviderRecovery } from "@/lib/quiescenceProviders";
 import { registerChatContextPreparation } from "@/application/chat/chatContextPreparation";
 import { trackSceneContentWrite } from "@/features/tree/pendingSceneWrites";
@@ -4352,6 +4353,64 @@ describe("useChatStore", () => {
       expect(useChatStore.getState().sessions).toEqual([]);
       expect(useChatStore.getState().messages).toEqual([]);
       expect(useChatStore.getState().isStreaming).toBe(false);
+    });
+
+    describe.each(["Chat", "Agent"])("%s の文脈の照合", (mode) => {
+      it.each(["指定", "fetch timeout", "rate limit 429"])(
+        "送信時の表示と記録を確認する（%s）",
+        async (step) => {
+          const { listCodexContextMetadata } =
+            await import("@/features/codex/api");
+          const metadata = vi.mocked(listCodexContextMetadata);
+          const row = {
+            id: "a",
+            projectId: "proj-1",
+            type: "character",
+            name: "甲",
+            contextMode: "mentioned",
+          };
+          metadata.mockResolvedValueOnce([row] as never);
+          if (step === "指定")
+            metadata.mockResolvedValueOnce([
+              { ...row, contextMode: "hidden" },
+            ] as never);
+          else metadata.mockRejectedValueOnce(new Error(step));
+          const settings = useAiSettingsStore.getState().settings;
+          configurePlainCaptureTurn();
+          useChatStore.setState({ agentMode: mode === "Agent" });
+          installChatCaptureBridge(async () => ({ ok: true, value: [] }));
+          mockStreamResponse("返答");
+          mockSendAgentMessage.mockResolvedValue({
+            blocks: [{ type: "text", content: "返答" }],
+            stopReason: "end_turn",
+          });
+          const timer = vi.spyOn(globalThis, "setTimeout");
+          try {
+            await useChatStore.getState().sendMessage("案を出す", "指示");
+            const message = i18next.t("common.error");
+            expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
+            expect(toast.warning).not.toHaveBeenCalled();
+            expect(useChatStore.getState()).toMatchObject({
+              error: message,
+              messages: [],
+              isStreaming: false,
+            });
+            expect(timer).not.toHaveBeenCalledWith(
+              expect.any(Function),
+              10_000,
+            );
+            expect(mockAddMessage).not.toHaveBeenCalled();
+            expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+            expect(mockSendAgentMessage).not.toHaveBeenCalled();
+            expect(metadata).toHaveBeenCalledTimes(2);
+          } finally {
+            timer.mockRestore();
+            metadata.mockReset();
+            useAiSettingsStore.setState({ settings });
+            vi.unstubAllGlobals();
+          }
+        },
+      );
     });
 
     it("validates persisted session ownership before reading turn sources", async () => {

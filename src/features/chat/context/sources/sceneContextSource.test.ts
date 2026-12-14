@@ -282,6 +282,32 @@ function phaseDeps(phases: CodexEntryPhase[], options: PhaseDepsOptions = {}) {
 }
 
 describe("collectSceneContext", () => {
+  it("snapshot の行に対して Phase を照合する", async () => {
+    const child = entry({ id: "b", name: "乙", parentId: "a" });
+    const parent = entry({ id: "a", name: "甲", contextMode: "always" });
+    const deps = phaseDeps([]);
+    const metadata = vi.fn(deps.listCodexContextMetadata);
+    const full = vi.fn(deps.listCodexEntriesByIds);
+    const phases = vi
+      .fn(deps.listPhases)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        phase({ id: "p", entryId: child.id, contextModeOverride: "hidden" }),
+      ]);
+    await expect(
+      collectSceneContext(request({ entries: [parent, child] }), {
+        ...deps,
+        listPhases: phases,
+        listCodexContextMetadata: metadata,
+        listCodexEntriesByIds: full,
+      }),
+    ).rejects.toThrow();
+    expect(phases.mock.calls).toEqual([[["a", "b"]], [["a"]], [["a", "b"]]]);
+    expect(metadata).not.toHaveBeenCalled();
+    expect(full).not.toHaveBeenCalled();
+  });
+
   it("renders document summaries for base, child and manual Phase contexts as plain text", async () => {
     const parent = entry({
       id: "parent",

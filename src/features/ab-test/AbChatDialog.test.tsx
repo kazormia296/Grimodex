@@ -19,6 +19,7 @@ import {
   vi,
 } from "vitest";
 import { registerChatContextPreparation } from "@/application/chat/chatContextPreparation";
+import { turnErrorText } from "@/application/chat/chatStoreSupport";
 import { chatContextPreparationComposition } from "@/application/composition/chatContextPreparationComposition";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
@@ -46,6 +47,7 @@ const mocks = vi.hoisted(() => ({
   choose: vi.fn(),
   dispatch: vi.fn<AbDispatcher>(async () => ({ ok: true, text: "比較の返答" })),
   entries: vi.fn(),
+  full: vi.fn(),
   phases: vi.fn(),
   pins: vi.fn(),
   details: vi.fn(),
@@ -86,10 +88,7 @@ vi.mock("@/features/codex/typeApi", async (original) => ({
 vi.mock("@/features/codex/api", async (original) => ({
   ...(await original()),
   listCodexContextMetadata: mocks.entries,
-  listCodexEntriesForContextByIds: async (_project: string, ids: string[]) =>
-    (await mocks.entries()).filter((row: { id: string }) =>
-      ids.includes(row.id),
-    ),
+  listCodexEntriesForContextByIds: mocks.full,
 }));
 vi.mock("@/features/codex/phaseApi", async (original) => ({
   ...(await original()),
@@ -261,6 +260,13 @@ describe("チャット比較の実行直前の照合", () => {
   beforeEach(() => {
     build.mockReset();
     mocks.entries.mockReset().mockResolvedValue([entry]);
+    mocks.full
+      .mockReset()
+      .mockImplementation(async (_project, ids) =>
+        (await mocks.entries()).filter((row: { id: string }) =>
+          ids.includes(row.id),
+        ),
+      );
     mocks.phases.mockReset().mockResolvedValue([]);
     mocks.pins.mockResolvedValue([]);
     mocks.details.mockResolvedValue([]);
@@ -309,6 +315,69 @@ describe("チャット比較の実行直前の照合", () => {
       i18next.t("abTest.buildPromptFailed"),
     );
   }
+
+  function nextPrompt() {
+    let resolve!: (text: string) => void;
+    let reject!: (error: Error) => void;
+    build.mockReturnValueOnce(
+      new Promise((done, fail) => {
+        resolve = done;
+        reject = fail;
+      }),
+    );
+    return { resolve, reject };
+  }
+
+  it.each(["押下順", "逆順", "逆順・例外"])(
+    "比較の起動と実行を照合する（%s）",
+    async (order) => {
+      const first = nextPrompt();
+      const second = nextPrompt();
+      const check = nextPrompt();
+      render(<ChatInput onSend={async () => false} />);
+      const open = screen.getByRole("button", { name: "A/B" });
+      await waitFor(() => expect(open).toBeEnabled());
+      fireEvent.click(open);
+      fireEvent.click(open);
+      expect(build).toHaveBeenCalledTimes(2);
+      if (order === "押下順") {
+        await act(async () => first.resolve("一"));
+        expect(screen.queryByRole("dialog")).toBeNull();
+      }
+      await act(async () => second.resolve("二"));
+      const run = await screen.findByRole("button", { name: "比較を実行" });
+      fireEvent.click(run);
+      if (order === "逆順") await act(async () => first.resolve("一"));
+      if (order === "逆順・例外")
+        await act(async () => first.reject(new Error("一")));
+      if (order === "押下順") fireEvent.click(open);
+      expect(build).toHaveBeenCalledTimes(3);
+      await act(async () => check.resolve("二"));
+      await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+      for (const [messages] of mocks.dispatch.mock.calls)
+        expect(messages).toEqual([{ role: "user", content: "二" }]);
+      expect(mocks.error).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["成功", "例外"])(
+    "起動待ちでアンマウントする（%s）",
+    async (result) => {
+      const pending = nextPrompt();
+      const { unmount } = render(<ChatInput onSend={async () => false} />);
+      const open = screen.getByRole("button", { name: "A/B" });
+      await waitFor(() => expect(open).toBeEnabled());
+      fireEvent.click(open);
+      expect(build).toHaveBeenCalledOnce();
+      unmount();
+      await act(async () => {
+        if (result === "成功") pending.resolve("案");
+        else pending.reject(new Error("一"));
+      });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(mocks.error).not.toHaveBeenCalled();
+    },
+  );
 
   it("同じ入力の copy はリクエストごとの ID や時刻を文に含めない", async () => {
     const first = await build("人物甲の案");
@@ -434,6 +503,125 @@ describe("チャット比較の実行直前の照合", () => {
       );
     });
 
+    async function expectSendFailure() {
+      const result = useChatStore.getState().refreshContextLayers({
+        purpose: "send",
+        outgoingUserMessage: draft,
+        strict: true,
+      });
+      await expect(result).rejects.toMatchObject({
+        name: "ContextPlanningError",
+        diagnostics: [{ severity: "fatal", cause: expect.any(Error) }],
+      });
+      await expect(result.catch(turnErrorText)).resolves.toBe(
+        i18next.t("common.error"),
+      );
+      expect(useChatStore.getState().lastSystemPrompt).toBe("");
+    }
+
+    describe.each(["子", "子の Phase", "詳細参照"])("%s の照合", (kind) => {
+      const target = kind === "詳細参照" ? { ...child, parentId: null } : child;
+      beforeEach(() => {
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "anthropic",
+            model: "claude-sonnet-4-6",
+          },
+        });
+        mocks.entries.mockResolvedValue([parent, target]);
+        mocks.full.mockResolvedValue([parent]);
+        if (kind === "詳細参照")
+          mocks.details.mockResolvedValue([
+            { ...detail, fieldType: "codex_reference", value: target.id },
+          ]);
+      });
+
+      function setReadPair() {
+        if (kind === "子の Phase") {
+          mocks.phases
+            .mockResolvedValueOnce([])
+            .mockImplementation(async (ids) =>
+              ids.includes(target.id)
+                ? [
+                    {
+                      ...phase,
+                      entryId: target.id,
+                      contextModeOverride: "hidden",
+                    },
+                  ]
+                : [],
+            );
+        } else {
+          mocks.entries
+            .mockResolvedValueOnce([parent, target])
+            .mockResolvedValue([parent, { ...target, contextMode: "hidden" }]);
+        }
+      }
+
+      it("送信用の組み立てと本文の対象を確認する", async () => {
+        const original = await build(draft);
+        expect(original).toContain(target.name);
+        expect(original).not.toContain(target.summary);
+        expect(await build(draft)).toBe(original);
+        setReadPair();
+        await expectSendFailure();
+        expect(mocks.entries).toHaveBeenCalledTimes(6);
+        expect(mocks.full.mock.calls).toEqual(
+          Array(3).fill([projectId, [parent.id]]),
+        );
+      });
+
+      it("比較の実行時に全枠で照合する", async () => {
+        const { run } = await openComparison();
+        expect(await build.mock.results[0].value).toContain(target.name);
+        setReadPair();
+        const log = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          await expectBlocked(run);
+          expect(await build.mock.results[1].value).toBe(`[user]\n${draft}`);
+          expect(mocks.full.mock.calls).toEqual(
+            Array(2).fill([projectId, [parent.id]]),
+          );
+        } finally {
+          log.mockRestore();
+        }
+      });
+    });
+
+    it("照合後も最初の名前と順序で組み立てる", async () => {
+      const original = await build(draft);
+      mocks.full.mockResolvedValue([parent]);
+      mocks.entries.mockResolvedValueOnce([parent, child]).mockResolvedValue([
+        { ...child, name: "人物丙" },
+        { ...entry, id: "third", contextMode: "hidden" },
+      ]);
+      expect(await build(draft)).toBe(original);
+    });
+
+    it.each(["索引", "Phase", "本文", "作品"])(
+      "読み直しの結果を確認する（%s）",
+      async (step) => {
+        const error = new Error("fetch timeout 429");
+        mocks.full.mockResolvedValue([parent]);
+        if (step === "本文") mocks.full.mockRejectedValueOnce(error);
+        if (step === "索引")
+          mocks.entries
+            .mockResolvedValueOnce([parent, child])
+            .mockRejectedValueOnce(error);
+        if (step === "Phase")
+          mocks.phases
+            .mockResolvedValueOnce([])
+            .mockResolvedValueOnce([])
+            .mockRejectedValueOnce(error);
+        if (step === "作品")
+          mocks.entries
+            .mockResolvedValueOnce([parent, child])
+            .mockResolvedValueOnce([{ ...child, projectId: "other" }]);
+        await expectSendFailure();
+      },
+    );
+
     describe.each(["Base", "Phase"])("%s の指定", (kind) => {
       const base = { ...parent, contextMode: "hidden" };
       const current = {
@@ -467,18 +655,7 @@ describe("チャット比較の実行直前の照合", () => {
         const original = await build(draft);
         for (const text of parts) expect(original).toContain(text);
         setReadPair();
-        await expect(
-          useChatStore.getState().refreshContextLayers({
-            purpose: "send",
-            outgoingUserMessage: draft,
-            strict: true,
-          }),
-        ).rejects.toMatchObject({
-          name: "ContextPlanningError",
-          diagnostics: [
-            { severity: "fatal", message: "codex context mode mismatch" },
-          ],
-        });
+        await expectSendFailure();
       });
 
       it.each(["自動", "pin"])(
