@@ -1779,6 +1779,8 @@ type LegacySnapshotTable = release_schema_fixture::LegacySeedTable;
 #[derive(Debug)]
 struct LegacySnapshotIdentity {
     project_ids: BTreeSet<String>,
+    codex_entry_project_by_id: BTreeMap<String, String>,
+    codex_phase_project_by_id: BTreeMap<String, String>,
     chat_session_project_by_id: BTreeMap<String, String>,
     scene_project_by_id: BTreeMap<String, String>,
     event_project_by_id: BTreeMap<String, String>,
@@ -1981,6 +1983,16 @@ fn load_legacy_snapshot_identity(
         .prepare("SELECT id FROM projects ORDER BY id")?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let codex_entry_project_by_id = read_identity_map(
+        conn,
+        "SELECT id, project_id FROM codex_entries",
+        expected_project_ids,
+    )?;
+    let codex_phase_project_by_id = read_identity_map(
+        conn,
+        "SELECT p.id, e.project_id FROM codex_entry_phases p JOIN codex_entries e ON e.id = p.entry_id",
+        expected_project_ids,
+    )?;
     let chat_session_project_by_id = read_identity_map(
         conn,
         "SELECT id, project_id FROM chat_sessions",
@@ -2005,6 +2017,8 @@ fn load_legacy_snapshot_identity(
     }
     Ok(LegacySnapshotIdentity {
         project_ids,
+        codex_entry_project_by_id,
+        codex_phase_project_by_id,
         chat_session_project_by_id,
         scene_project_by_id,
         event_project_by_id,
@@ -2030,6 +2044,10 @@ fn legacy_snapshot_row_is_in_scope(
                 .and_then(|event_id| identity.event_project_by_id.get(event_id));
             scene_project.is_some() && scene_project == event_project
         }
+        LegacySnapshotScopeKind::CodexEntryIdentity => snapshot_row_text(row, columns, "entry_id")
+            .is_some_and(|id| identity.codex_entry_project_by_id.contains_key(id)),
+        LegacySnapshotScopeKind::CodexPhaseIdentity => snapshot_row_text(row, columns, "phase_id")
+            .is_some_and(|id| identity.codex_phase_project_by_id.contains_key(id)),
         LegacySnapshotScopeKind::ChatSessionIdentity => {
             snapshot_row_text(row, columns, "session_id")
                 .and_then(|session_id| identity.chat_session_project_by_id.get(session_id))

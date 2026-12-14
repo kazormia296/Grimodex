@@ -7,7 +7,7 @@ import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 
 const json = (value: unknown) => JSON.stringify(value);
 
-function mockedStorage(ids?: ReadonlyMap<string, string>) {
+function mockedStorage(ids?: Map<string, string>) {
   const calls: Array<[string, unknown]> = [];
   const result = {
     id: "x",
@@ -231,6 +231,27 @@ describe("NativeMemoryStorage", () => {
       },
     };
   }
+
+  it("reserves IDs from either history representation without replacing live mappings", async () => {
+    const ids = new Map([["sdk", "provider"]]);
+    const { storage, backend } = mockedStorage(ids);
+    const past = row(["parts", "sdk"]);
+    past.content.toolInvocations = row(["legacy"]).content.toolInvocations;
+    vi.mocked(backend.memoryMessageRead).mockResolvedValue(
+      json({ messages: [past] }),
+    );
+    const { messages } = await storage.listMessagesById({
+      messageIds: [past.id],
+    });
+    expect(messages).toStrictEqual([past]);
+    expect(ids).toEqual(
+      new Map([
+        ["sdk", "provider"],
+        ["parts", "parts"],
+        ["legacy", "legacy"],
+      ]),
+    );
+  });
 
   it.each([false, true])(
     "preserves a provider ID added before byId writeback (failed write: %s)",

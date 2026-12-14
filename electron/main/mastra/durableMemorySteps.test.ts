@@ -156,6 +156,12 @@ const response = (scene: string, id = "X") => ({
   stopReason: "tool_use",
   blocks: [toolCall(id, scene)],
 });
+function oneCall(scene: string) {
+  return vi
+    .fn<AgentSend>()
+    .mockResolvedValueOnce(response(scene))
+    .mockResolvedValue(finished);
+}
 function twoCalls(secondId = "X") {
   return vi
     .fn<AgentSend>()
@@ -303,11 +309,144 @@ function previousTurn(scenes: string[], toolCallId = "X") {
   ];
 }
 
-it("keeps an unfinished past call separate from a live result even when omitted from the prompt", async () => {
+it.each([
+  { durable: true, error: false },
+  { durable: true, error: true },
+  { durable: false, error: false },
+  { durable: false, error: true },
+])(
+  "keeps past and live X pairs on the second send and replay (durable=$durable, error=$error)",
+  async ({ durable, error }) => {
+    const history = previousTurn(["A"]);
+    const { run, execute, audit, memoryMessageWrite, memoryStepPersist } =
+      durableTurnFixture({ durable, history });
+    if (error) execute.mockRejectedValueOnce(new Error("R2"));
+    else
+      execute.mockResolvedValueOnce({ text: "R2", tokensUsed: 2, summary: "" });
+    const send = oneCall("B");
+    await run(send);
+    const expected = [
+      ...expectedPair("A", "R1"),
+      ...expectedPair("B", error ? "Error: R2" : "R2", error),
+    ];
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(pairs(send.mock.calls[0]![0].messages)).toEqual(
+      expectedPair("A", "R1"),
+    );
+    expect(pairs(send.mock.calls[1]![0].messages)).toEqual(expected);
+    expect(
+      audit.events
+        .filter((event) => event.type === "begin")
+        .map(({ request }) => request.messages),
+    ).toEqual(send.mock.calls.map(([request]) => request.messages));
+    expect(
+      memoryStepPersist.mock.calls.map(([step]) =>
+        step.calls.map((call) => call.toolCallId),
+      ),
+    ).toEqual(durable ? [["X"]] : []);
+    expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
+    const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
+    expect(
+      JSON.stringify([audit.events, send.mock.calls, messages]),
+    ).not.toContain("u2c_");
+    const next = durableTurnFixture({
+      durable,
+      history: [...history, ...messages],
+    });
+    const replay = vi.fn<AgentSend>().mockResolvedValue(finished);
+    await next.run(replay);
+    expect(replay).toHaveBeenCalledTimes(1);
+    expect(pairs(replay.mock.calls[0]![0].messages)).toEqual(expected);
+  },
+);
+
+it("writes back past and live X unchanged on save, update and byId update", async () => {
+  const { NativeMemoryStorage } = await import("./nativeMemoryStorage.js");
+  const history = previousTurn(["A"]);
+  const past = history[1]!;
+  const { run, memoryMessageRead, memoryMessageWrite } = durableTurnFixture({
+    history,
+  });
+  const original = NativeMemoryStorage.prototype.saveMessages;
+  const save = vi
+    .spyOn(NativeMemoryStorage.prototype, "saveMessages")
+    .mockImplementationOnce(async function (
+      this: InstanceType<typeof NativeMemoryStorage>,
+      args,
+    ) {
+      const saved = await original.call(this, args);
+      const live = args.messages[1]!;
+      expect(JSON.stringify(live.content)).toContain("u2c_l1_0_");
+      await this.updateMessages({ messages: [live] });
+      memoryMessageRead.mockResolvedValueOnce(
+        JSON.stringify({ messages: [past, saved.messages[1]] }),
+      );
+      const { messages } = await this.listMessagesById({
+        messageIds: [past.id, live.id],
+      });
+      await this.updateMessages({ messages });
+      return saved;
+    });
+  try {
+    await run(oneCall("B"));
+    const writes = memoryMessageWrite.mock.calls.map(([payload]) => payload);
+    expect(writes.map(({ operation }) => operation)).toEqual([
+      "save",
+      "update",
+      "update",
+    ]);
+    expect(writes[2]!.messages[0]).toEqual({
+      id: past.id,
+      content: past.content,
+    });
+    for (const { messages } of writes) {
+      expect(
+        messages
+          .at(-1)!
+          .content.parts.flatMap((part) =>
+            part.type === "tool-invocation" ? [part.toolInvocation] : [],
+          ),
+      ).toMatchObject([
+        { toolCallId: "X", args: { id: "B" }, result: "scene text" },
+      ]);
+    }
+    expect(JSON.stringify(writes)).not.toContain("u2c_");
+  } finally {
+    save.mockRestore();
+  }
+});
+
+it("keeps non-overlapping history and live IDs unchanged", async () => {
+  const { run, audit, memoryMessageWrite } = durableTurnFixture({
+    history: previousTurn(["A"], "Y"),
+  });
+  const send = oneCall("B");
+  await run(send);
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(pairs(send.mock.calls[1]![0].messages)).toEqual([
+    {
+      role: "assistant",
+      content: "",
+      toolUses: [{ id: "Y", name: "get_scene", input: { id: "A" } }],
+    },
+    { role: "tool_result", toolUseId: "Y", content: "R1", isError: false },
+    ...expectedPair("B", "scene text"),
+  ]);
+  expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
+  expect(
+    JSON.stringify([
+      send.mock.calls,
+      audit.events,
+      memoryMessageWrite.mock.calls,
+    ]),
+  ).not.toContain("u2c_");
+});
+
+function pendingHistory(toolCallId: string) {
   const [question, previous] = previousTurn(["old"]);
   const pending = {
     state: "call",
-    toolCallId: "u2c_l1_0",
+    toolCallId,
     toolName: "get_scene",
     args: { id: "old" },
   };
@@ -323,6 +462,43 @@ it("keeps an unfinished past call separate from a live result even when omitted 
       toolInvocations: [pending],
     },
   };
+  return { question, past, pending };
+}
+
+it.each([false, true])(
+  "saves pending and live X separately (durable=%s)",
+  async (durable) => {
+    const { question, past, pending } = pendingHistory("X");
+    const { run, memoryMessageWrite } = durableTurnFixture({
+      durable,
+      history: [question, past],
+    });
+    const send = oneCall("new");
+    await run(send);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
+    const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
+    const calls = messages.flatMap(({ content }) =>
+      content.parts.flatMap((part) =>
+        part.type === "tool-invocation" ? [part.toolInvocation] : [],
+      ),
+    );
+    expect(calls).toMatchObject([
+      pending,
+      {
+        state: "result",
+        toolCallId: "X",
+        args: { id: "new" },
+        result: "scene text",
+      },
+    ]);
+    expect(calls[0]).not.toHaveProperty("result");
+    expect(JSON.stringify(messages)).not.toContain("u2c_");
+  },
+);
+
+it("keeps an unfinished past call separate from a live result even when omitted from the prompt", async () => {
+  const { question, past, pending } = pendingHistory("u2c_l1_0");
   const { run, memoryMessageWrite, execute } = durableTurnFixture({
     durable: false,
     history: [question, past],
