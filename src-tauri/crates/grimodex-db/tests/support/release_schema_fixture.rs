@@ -65,6 +65,8 @@ pub enum LegacySeedScope {
     ProjectIdentity,
     ProjectId,
     SceneEventIdentity,
+    CodexEntryIdentity,
+    CodexPhaseIdentity,
     ChatSessionIdentity,
     FtsSource { source_table: &'static str },
     AuditProject,
@@ -77,6 +79,8 @@ impl LegacySeedScope {
             Self::ProjectIdentity => "project-id",
             Self::ProjectId => "project row identity",
             Self::SceneEventIdentity => "scene_id/event_id seeded identity",
+            Self::CodexEntryIdentity => "codex entry seeded identity",
+            Self::CodexPhaseIdentity => "codex phase seeded identity",
             Self::ChatSessionIdentity => "chat session seeded identity",
             Self::FtsSource { source_table } => source_table,
             Self::AuditProject => "project_id plus scope_id=project:<project_id>",
@@ -132,6 +136,30 @@ pub const LEGACY_SEED_TABLES: &[LegacySeedTable] = &[
         order_by: "project_id, id",
         identity_columns: &["id"],
         scope: LegacySeedScope::ProjectId,
+    },
+    LegacySeedTable {
+        table: "codex_entry_phases",
+        order_by: "entry_id, id",
+        identity_columns: &["id"],
+        scope: LegacySeedScope::CodexEntryIdentity,
+    },
+    LegacySeedTable {
+        table: "codex_detail_definitions",
+        order_by: "project_id, id",
+        identity_columns: &["id"],
+        scope: LegacySeedScope::ProjectId,
+    },
+    LegacySeedTable {
+        table: "codex_detail_values",
+        order_by: "entry_id, id",
+        identity_columns: &["id"],
+        scope: LegacySeedScope::CodexEntryIdentity,
+    },
+    LegacySeedTable {
+        table: "codex_phase_detail_overrides",
+        order_by: "phase_id, definition_id",
+        identity_columns: &["phase_id", "definition_id"],
+        scope: LegacySeedScope::CodexPhaseIdentity,
     },
     LegacySeedTable {
         table: "codex_relations",
@@ -364,12 +392,21 @@ pub fn seed_previous_release_workspace(workspace: &Path) -> PathBuf {
     db_path
 }
 
-/// Startup DDL from v2.0.10 migrate.rs: codex_relations 1135-1154 and final
+/// Startup DDL from v2.0.10 migrate.rs: details 171-200, phases 363-389,
+/// idx_cpdo_definition 2013, codex_relations 1135-1154 and final
 /// rebuilt shape 3001-3027; change_events 1495-1516, event_uid 1535, unique
 /// index 1543-1544; undo_journal 2037-2052.
 fn create_previous_release_startup_schema(conn: &Connection) -> anyhow::Result<()> {
+    // The shared seed lacks phase.version but already includes Schema 8 detail metadata.
     conn.execute_batch(
-        "CREATE TABLE codex_relations (
+        "ALTER TABLE codex_entry_phases ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE codex_detail_definitions DROP COLUMN version;
+        ALTER TABLE codex_detail_definitions DROP COLUMN updated_at;
+        ALTER TABLE codex_detail_values DROP COLUMN version;
+        ALTER TABLE codex_detail_values DROP COLUMN created_at;
+        ALTER TABLE codex_detail_values DROP COLUMN updated_at;
+        CREATE INDEX idx_cpdo_definition ON codex_phase_detail_overrides(definition_id);
+        CREATE TABLE codex_relations (
             id                  TEXT PRIMARY KEY,
             project_id          TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
             from_codex_id       TEXT NOT NULL REFERENCES codex_entries(id) ON DELETE CASCADE,
@@ -674,6 +711,39 @@ fn seed_release_rows(conn: &Connection) -> anyhow::Result<()> {
         ],
     )?;
     conn.execute(
+        r#"INSERT INTO codex_entry_phases
+            (id, entry_id, anchor_node_id, label, summary_override, content_override,
+             context_mode_override, created_at, updated_at, version)
+         VALUES
+            ('gate-a2-phase-1', ?1, ?2, '出航', '港を出る',
+             '{"type":"doc","content":[{"type":"paragraph"}]}', 'hidden',
+             '2026-01-02T01:00:00Z', '2026-01-02T01:01:00Z', 7),
+            ('gate-a2-phase-2', ?1, NULL, '航海', '', NULL, 'suppress',
+             '2026-01-02T02:00:00Z', '2026-01-02T02:02:00Z', 3),
+            ('gate-a2-phase-3', ?1, NULL, '帰港', NULL, '', NULL,
+             '2026-01-02T03:00:00Z', '2026-01-02T03:03:00Z', 5)"#,
+        params![CODEX_ID, SCENE_ID],
+    )?;
+    conn.execute(
+        r#"INSERT INTO codex_detail_definitions
+            (id, project_id, type_slug, name, field_type, field_config, sort_order,
+             include_in_context, created_at)
+         VALUES ('gate-a2-detail', ?1, 'character', '役割', 'dropdown',
+                 '{"options":["船員","船長"]}', 2.5, 1, '2026-01-01T12:00:00Z')"#,
+        [PROJECT_ID],
+    )?;
+    conn.execute(
+        "INSERT INTO codex_detail_values (id, entry_id, definition_id, value)
+         VALUES ('gate-a2-detail-value', ?1, 'gate-a2-detail', '船員')",
+        [CODEX_ID],
+    )?;
+    conn.execute(
+        "INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+         VALUES ('gate-a2-phase-1', 'gate-a2-detail', '船長'),
+                ('gate-a2-phase-2', 'gate-a2-detail', NULL)",
+        [],
+    )?;
+    conn.execute(
         "INSERT INTO codex_relations
             (id, project_id, from_codex_id, to_codex_id, relation_type, label,
              depth_hint, source_map_edge_id, created_at, updated_at)
@@ -876,7 +946,73 @@ fn commit_wal_only_setting(db_path: &Path) {
     .expect("commit WAL-only setting");
 }
 
+fn assert_release_phase_rows(conn: &Connection) {
+    // Compare SQLite values directly so NULL, an empty string and a missing row stay distinct.
+    let rows = |sql: &str| {
+        conn.prepare(sql)
+            .expect("prepare phase fixture projection")
+            .query_map([], |row| {
+                (0..row.as_ref().column_count())
+                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .expect("query phase fixture rows")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("read phase fixture rows")
+    };
+    assert_eq!(
+        rows(
+            "SELECT id, entry_id, anchor_node_id, label, summary_override, content_override,
+                     context_mode_override, created_at, updated_at, version
+                FROM codex_entry_phases WHERE entry_id = 'gate-a2-codex' ORDER BY id"
+        ),
+        rows(
+            r#"VALUES
+            ('gate-a2-phase-1', 'gate-a2-codex', 'gate-a2-scene', '出航', '港を出る',
+             '{"type":"doc","content":[{"type":"paragraph"}]}', 'hidden',
+             '2026-01-02T01:00:00Z', '2026-01-02T01:01:00Z', 7),
+            ('gate-a2-phase-2', 'gate-a2-codex', NULL, '航海', '', NULL, 'suppress',
+             '2026-01-02T02:00:00Z', '2026-01-02T02:02:00Z', 3),
+            ('gate-a2-phase-3', 'gate-a2-codex', NULL, '帰港', NULL, '', NULL,
+             '2026-01-02T03:00:00Z', '2026-01-02T03:03:00Z', 5)"#
+        ),
+        "release phases"
+    );
+    assert_eq!(
+        rows(
+            "SELECT id, project_id, type_slug, name, field_type, field_config, sort_order,
+                     include_in_context, created_at
+                FROM codex_detail_definitions WHERE id = 'gate-a2-detail'"
+        ),
+        rows(
+            r#"VALUES ('gate-a2-detail', 'gate-a2-project', 'character', '役割', 'dropdown',
+                       '{"options":["船員","船長"]}', 2.5, 1, '2026-01-01T12:00:00Z')"#
+        ),
+        "release detail definition"
+    );
+    assert_eq!(
+        rows(
+            "SELECT id, entry_id, definition_id, value
+                FROM codex_detail_values WHERE id = 'gate-a2-detail-value'"
+        ),
+        rows("VALUES ('gate-a2-detail-value', 'gate-a2-codex', 'gate-a2-detail', '船員')"),
+        "release detail value"
+    );
+    assert_eq!(
+        rows(
+            "SELECT phase_id, definition_id, value FROM codex_phase_detail_overrides
+               WHERE definition_id = 'gate-a2-detail' ORDER BY phase_id"
+        ),
+        rows(
+            "VALUES ('gate-a2-phase-1', 'gate-a2-detail', '船長'),
+                     ('gate-a2-phase-2', 'gate-a2-detail', NULL)"
+        ),
+        "release phase detail overrides"
+    );
+}
+
 fn assert_release_rows_on_connection(conn: &Connection) {
+    assert_release_phase_rows(conn);
     let project_title: String = conn
         .query_row(
             "SELECT title FROM projects WHERE id = ?1",
