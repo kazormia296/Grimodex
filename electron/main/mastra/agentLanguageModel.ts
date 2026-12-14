@@ -21,6 +21,7 @@
  * （`isNativeOpenAIProvider`：schema を nullable 化、`isMaybeAnthropic`：tool id の書換え・reasoning の除去）。
  * 実際の provider・model は route（`providerOptions.grimodex.route`）で運ぶ。
  */
+import { randomUUID } from "node:crypto";
 import type { LanguageModel } from "ai";
 import type { MastraModelConfig } from "@mastra/core/llm";
 
@@ -318,7 +319,7 @@ export function aliasLiveToolCalls(
       // 予約域以外は初出をそのまま登録するので、逆引き表が既出判定も兼ねる。
       sdkId =
         id !== "" && (id.startsWith("u2c_") || providerIdsBySdkId.has(id))
-          ? `u2c_l${responseNumber}_${position}`
+          ? `u2c_l${responseNumber}_${position}_${randomUUID()}`
           : id;
       sdkIds.set(id, sdkId);
       providerIdsBySdkId.set(sdkId, id);
@@ -909,7 +910,7 @@ export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   readonly priorToolUses?: readonly AgentWireToolUse[];
   /** 再入時は検証済みの完了段の次から採番する。 */
   readonly priorToolResponseCount?: number;
-  /** memory を使わない turn で tool adapter と共有する SDK ID → 元 ID。 */
+  /** turn 内で tool adapter・段照合・記憶の保存と共有する SDK ID → 元 ID。 */
   readonly providerIdsBySdkId?: Map<string, string>;
   /** Summary roles receive their route from Main, independent of the SDK call's options. */
   readonly fixedRequestOptions?: AgentGrimodexOptions;
