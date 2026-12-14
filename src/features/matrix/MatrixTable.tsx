@@ -1,6 +1,7 @@
 import { useRef, useState, useCallback, useEffect } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { createPortal } from "react-dom";
+import { gridBeatScope } from "@/features/editor/beat/gridBeatMutationQueue";
 import { MatrixCell } from "./MatrixCell";
 import { SceneCellMenu } from "./menu/SceneCellMenu";
 import { ChapterCellMenu } from "./menu/ChapterCellMenu";
@@ -35,7 +36,7 @@ interface ContextMenuState {
 }
 
 interface PopoverState {
-  type: "scene" | "beat";
+  beat: { sceneId: string; field: string } | null;
   x: number;
   y: number;
   rowIndex: number;
@@ -181,7 +182,7 @@ export function MatrixTable({
 
   function openAddScene(rowIdx: number, colIdx: number, x: number, y: number) {
     setPopover({
-      type: "scene",
+      beat: null,
       x,
       y,
       rowIndex: rowIdx,
@@ -197,8 +198,11 @@ export function MatrixTable({
     y: number,
     initialText: string,
   ) {
+    const sceneId = rows[rowIdx].node.id;
+    const column = columns[colIdx]?.key;
+    const field = JSON.stringify([gridBeatScope(sceneId), column]);
     setPopover({
-      type: "beat",
+      beat: { sceneId, field },
       x,
       y,
       rowIndex: rowIdx,
@@ -222,10 +226,8 @@ export function MatrixTable({
   }
 
   async function commitAddBeat(text: string) {
-    if (!popover) return;
-    const row = rows[popover.rowIndex];
-    await onAddBeat(row.node.id, text);
-    closeAll();
+    if (!popover?.beat) throw new Error("Missing Matrix beat target");
+    await onAddBeat(popover.beat.sceneId, text);
   }
 
   const virtualRows = rowVirtualizer.getVirtualItems();
@@ -583,7 +585,7 @@ export function MatrixTable({
       {popover &&
         createPortal(
           <>
-            {popover.type === "scene" && (
+            {!popover.beat && (
               <ScenePopover
                 anchorX={popover.x}
                 anchorY={popover.y}
@@ -596,12 +598,14 @@ export function MatrixTable({
                 onClose={closeAll}
               />
             )}
-            {popover.type === "beat" && (
+            {popover.beat && (
               <BeatPopover
+                key={popover.beat.field}
+                field={popover.beat.field}
                 anchorX={popover.x}
                 anchorY={popover.y}
                 initialText={popover.initialText}
-                onConfirm={(text) => void commitAddBeat(text)}
+                onConfirm={commitAddBeat}
                 onClose={closeAll}
               />
             )}

@@ -18,6 +18,17 @@
           "sourceColumn": "codex_relations.id"
         }
       ]
+    },
+    {
+      "producerId": "post-cutover-application-dependency",
+      "kind": "producer-declared-object-key",
+      "objects": [
+        {
+          "materialKind": "event",
+          "keyTemplate": "chronicle-event:{event_id}",
+          "sourceColumn": "events.id"
+        }
+      ]
     }
   ]
 }

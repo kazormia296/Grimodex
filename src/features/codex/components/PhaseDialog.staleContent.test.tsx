@@ -11,6 +11,9 @@ import {
 import { getTableColumns } from "drizzle-orm";
 import { toast } from "sonner";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import i18next from "@/lib/i18n";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { codexEntryPhases } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -18,6 +21,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
 import type { CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
+import { PhaseDialog } from "./PhaseDialog";
 import { TimelineTab } from "./TimelineTab";
 
 const projectId = "phase-dialog-project";
@@ -112,7 +116,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function openDialog(opened: CodexEntryPhase) {
+function preparePhase(opened: CodexEntryPhase) {
   persistedPhase = { ...opened };
   phaseWrites = [];
   installDatabaseBoundary();
@@ -134,7 +138,10 @@ async function openDialog(opened: CodexEntryPhase) {
   useTreeStore.setState({
     nodes: [{ id: "scene-1", nodeType: "scene", title: "Scene" } as never],
   });
+}
 
+async function openDialog(opened: CodexEntryPhase) {
+  preparePhase(opened);
   render(
     <TimelineTab
       entry={
@@ -196,6 +203,157 @@ const hiddenElsewhere = {
   contextModeOverride: "hidden",
   label: "Hidden phase",
 };
+
+describe("PhaseDialog：概要の変更と照合した行", () => {
+  beforeEach(() => useGlobalHistoryStore.getState().clear());
+
+  // 年表は一覧が無いと読み込み表示になるため、窓だけを開いたままにする。
+  function openWithoutList() {
+    const opened = { ...phase, version: 7 };
+    preparePhase(opened);
+    const onClose = vi.fn();
+    render(
+      <PhaseDialog entryId={opened.entryId} phase={opened} onClose={onClose} />,
+    );
+    act(() => usePhaseStore.setState({ phasesByEntry: {} }));
+    return onClose;
+  }
+
+  it("一覧が消えた後に外で概要が変われば、競合を知らせ、窓と入力を残す", async () => {
+    const error = vi.spyOn(toast, "error");
+    const onClose = openWithoutList();
+    changeElsewhere({ summaryOverride: "external" }, { reload: false });
+    editSummary("my draft");
+    await submit();
+
+    expect(phaseWrites).toHaveLength(1);
+    expect.soft(phaseWrites[0]?.baseVersion).toBe(7);
+    expect.soft(persistedPhase).toMatchObject({
+      version: 8,
+      summaryOverride: "external",
+    });
+    expect.soft(error).toHaveBeenCalledWith(i18next.t("phase.editConflict"));
+    expect.soft(onClose).not.toHaveBeenCalled();
+    expect(screen.getByDisplayValue("my draft")).toBeTruthy();
+  });
+
+  it("一覧が無くても開いた時の版なら一度保存でき、Undo と Redo が通る", async () => {
+    const onClose = openWithoutList();
+    editSummary("  changed  ");
+    await submit();
+
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(phaseWrites).toMatchObject([
+      { baseVersion: 7, summaryOverride: "changed" },
+    ]);
+    await useGlobalHistoryStore.getState().undo();
+    expect(persistedPhase).toMatchObject({ version: 9, summaryOverride: null });
+    await useGlobalHistoryStore.getState().redo();
+    expect(persistedPhase).toMatchObject({
+      version: 10,
+      summaryOverride: "changed",
+    });
+  });
+
+  async function restoreSummaryCheck(summaryOverride: string) {
+    await openDialog({ ...phase, summaryOverride });
+    const checkbox = screen.getAllByRole("checkbox")[0]!;
+    fireEvent.click(checkbox);
+    fireEvent.click(checkbox);
+  }
+
+  it.each([null, "external"])(
+    "チェックを戻した概要が外で %s に変われば、ほかの項目も保存せず競合を知らせる",
+    async (summaryOverride) => {
+      const error = vi.spyOn(toast, "error");
+      await restoreSummaryCheck("summary");
+      changeElsewhere({ summaryOverride });
+      if (summaryOverride === null) {
+        fireEvent.click(screen.getAllByRole("checkbox")[1]!);
+      } else {
+        chooseExposure("always");
+      }
+      await submit();
+
+      expect.soft(phaseWrites).toHaveLength(0);
+      expect.soft(error).toHaveBeenCalledWith(i18next.t("phase.editConflict"));
+      expect.soft(dialogOpen()).toBe(true);
+      expect(screen.queryByDisplayValue("summary")).toBeTruthy();
+    },
+  );
+
+  it("戻した概要が外で変わっていなければ、本文の上書きだけを外せる", async () => {
+    await restoreSummaryCheck("summary");
+    fireEvent.click(screen.getAllByRole("checkbox")[1]!);
+    await submit();
+
+    expect(phaseWrites).toMatchObject([{ contentOverride: null }]);
+    expect(phaseWrites[0]).not.toHaveProperty("summaryOverride");
+    expect(dialogOpen()).toBe(false);
+  });
+
+  it.each(["  summary  ", summaryDocFromPlain("summary")])(
+    "概要のチェックを外して戻したら、別の変更に概要を混ぜない：%s",
+    async (summaryOverride) => {
+      await restoreSummaryCheck(summaryOverride);
+      chooseExposure("always");
+      await submit();
+
+      expect(phaseWrites).toMatchObject([{ contextModeOverride: "always" }]);
+      expect(phaseWrites[0]).not.toHaveProperty("summaryOverride");
+      expect(persistedPhase.summaryOverride).toBe(summaryOverride);
+    },
+  );
+
+  it("継承からチェックを入れた空の概要は明示の空文字を一度送る", async () => {
+    await openDialog(phase);
+    fireEvent.click(screen.getAllByRole("checkbox")[0]!);
+    await submit();
+
+    expect(phaseWrites).toMatchObject([{ summaryOverride: "" }]);
+    expect(persistedPhase.summaryOverride).toBe("");
+  });
+
+  it("照合行と明示版は同じ版でも併用できない", async () => {
+    preparePhase(phase);
+    const result = await usePhaseStore
+      .getState()
+      .updatePhase(
+        phase.id,
+        { summaryOverride: "edited" },
+        { comparedRow: phase, baseVersion: phase.version },
+      );
+    expect(result).toBeNull();
+    expect(phaseWrites).toHaveLength(0);
+  });
+
+  it("updatePhase は一覧でなく照合行の版と概要で書込み・履歴を作り、中央に通知する", async () => {
+    preparePhase(phase);
+    changeElsewhere({ summaryOverride: "compared" }, { reload: false });
+    const reload = vi.spyOn(
+      useExternalWriteStore.getState(),
+      "bumpReloadNonce",
+    );
+    await usePhaseStore
+      .getState()
+      .updatePhase(
+        phase.id,
+        { summaryOverride: "edited" },
+        { comparedRow: persistedPhase },
+      );
+
+    expect(phaseWrites).toMatchObject([{ baseVersion: 1 }]);
+    expect(reload).toHaveBeenCalledWith({
+      kind: "codex",
+      id: phase.entryId,
+      phaseId: phase.id,
+    });
+    await useGlobalHistoryStore.getState().undo();
+    expect(persistedPhase.summaryOverride).toBe("compared");
+    await useGlobalHistoryStore.getState().redo();
+    expect(persistedPhase.summaryOverride).toBe("edited");
+  });
+});
 
 describe("PhaseDialog：開いている間に出し方が hidden に変わる", () => {
   it("触れていない項目は送らず、概要だけを直しても hidden と名前は残る", async () => {

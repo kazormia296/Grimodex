@@ -10,7 +10,7 @@
  * - イベントは `"grim:event"` 1 本に集約し、チャネル多重化は preload の
  *   Map で行う（§7.2）。listen / emit とも allowlist 外は拒否する。
  * - close veto（§6.4 手順 2）: `grim:close-requested` を受けたら登録済み
- *   ハンドラ（同期）を実行し `grim:close-reply` に { veto } を返す。
+ *   ハンドラ（同期）を実行し、同じ番号・段階で `grim:close-reply` を返す。
  *   ハンドラ登録数は `grim:close-handler-changed` で main へ通知し、
  *   未登録の窓は問い合わせなしで即 close される（手順 4。main 側は windows.ts）。
  */
@@ -21,7 +21,11 @@ import {
   isAllowedEventChannel,
   isAllowedRendererEventChannel,
 } from "../shared/ipcContract.js";
-import type { Envelope } from "../shared/ipcContract.js";
+import type {
+  CloseReply,
+  CloseRequest,
+  Envelope,
+} from "../shared/ipcContract.js";
 
 function unwrap<T>(envelope: Envelope<T>): T {
   if (envelope.ok) return envelope.value;
@@ -88,7 +92,7 @@ function notifyCloseHandlerCount(): void {
   ipcRenderer.send(IPC.closeHandlerChanged, closeHandlers.size);
 }
 
-ipcRenderer.on(IPC.closeRequested, () => {
+ipcRenderer.on(IPC.closeRequested, (_event, request: CloseRequest) => {
   let veto = false;
   for (const cb of [...closeHandlers]) {
     try {
@@ -100,7 +104,7 @@ ipcRenderer.on(IPC.closeRequested, () => {
       console.error("[grimodex] close-requested handler failed");
     }
   }
-  ipcRenderer.send(IPC.closeReply, { veto });
+  ipcRenderer.send(IPC.closeReply, { ...request, veto } satisfies CloseReply);
 });
 
 // ── resize / maximize 通知（main 側の win.on 配線は S6） ─────────────────────

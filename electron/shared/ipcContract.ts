@@ -92,6 +92,7 @@ export type IpcErrorCode =
   | typeof AI_SETTINGS_CONFLICT
   | typeof AI_KEY_DESTINATION_CHANGED
   | "WORKSPACE_SWITCHING"
+  | "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE"
   | "TIMELAPSE_APPEND_AUTHORITY_CHANGED"
   | "WORKSPACE_QUARANTINED"
   | "WORKSPACE_SAFE_MODE"
@@ -332,9 +333,9 @@ export const IPC = {
   windowControl: "grim:window-control",
   /** main → renderer: resize / maximize 状態変化の通知（main 側配線は S6）。 */
   windowResized: "grim:window-resized",
-  /** main → renderer: close veto プロトコル（§6.4。main 側配線は S6）。 */
+  /** main → preload: 終了の問い合わせ（CloseRequest）。 */
   closeRequested: "grim:close-requested",
-  /** renderer → main: close veto の応答（payload: { veto: boolean }）。 */
+  /** preload → main: 同じ問い合わせへの応答（CloseReply）。 */
   closeReply: "grim:close-reply",
   /**
    * renderer → main: onCloseRequested ハンドラ登録数の通知（payload: number）。
@@ -357,6 +358,32 @@ export const IPC = {
   panelFocus: "grim:panel-focus-by-label",
   panelExists: "grim:panel-exists-by-label",
 } as const;
+
+export interface CloseRequest {
+  requestId: number;
+  phase: "request";
+}
+
+export interface CloseReply extends CloseRequest {
+  veto: boolean;
+}
+
+export function isCloseReply(value: unknown): value is CloseReply {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const reply = value as Record<string, unknown>;
+  const keys = Object.keys(reply);
+  return (
+    keys.length === 3 &&
+    keys.includes("requestId") &&
+    keys.includes("phase") &&
+    keys.includes("veto") &&
+    typeof reply.requestId === "number" &&
+    Number.isSafeInteger(reply.requestId) &&
+    reply.requestId > 0 &&
+    reply.phase === "request" &&
+    typeof reply.veto === "boolean"
+  );
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // イベントチャネル allowlist（列挙制、§5.4）
@@ -5675,6 +5702,28 @@ function requireTreeNodePatchPayload(args: CommandArgs): CommandArgs {
   if (Object.hasOwn(payload, "expectedFields")) {
     const fields = requireRecord(payload, "expectedFields", command);
     for (const [field, value] of Object.entries(fields)) {
+      if (field === "sceneIncarnationId") {
+        requireBoolean(fields, "liveSceneFileBacked", command);
+        continue;
+      }
+      if (field === "liveSceneFileBacked") {
+        requireNonEmptyString(fields, "sceneIncarnationId", command);
+        if (
+          typeof value !== "boolean" ||
+          !Object.hasOwn(payload, "baseVersion") ||
+          payload.bumpVersion !== true ||
+          Object.keys(patch).length !== 2 ||
+          !Array.isArray(
+            parseWire(requireString(patch, "unplacedBeatsDoc", command)),
+          )
+        ) {
+          throw new Error(
+            `invalid args \`expectedFields.${field}\` for command \`${command}\`: expected a boolean on a versioned beats-only patch`,
+          );
+        }
+        requireNullableStringField(patch, "unplacedBeatPreview", command);
+        continue;
+      }
       if (
         !["title", "synopsis", "intent"].includes(field) ||
         (typeof value !== "string" && value !== null)

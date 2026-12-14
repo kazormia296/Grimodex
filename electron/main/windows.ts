@@ -16,7 +16,7 @@ import path from "node:path";
 import { app, BrowserWindow, ipcMain, Menu, screen } from "electron";
 import type { BrowserWindowConstructorOptions } from "electron";
 
-import { IPC } from "../shared/ipcContract.js";
+import { IPC, isCloseReply, type CloseRequest } from "../shared/ipcContract.js";
 import { getDevRendererUrl } from "./devRendererUrl.js";
 import type { PanelWindowControl } from "./panelWorkspaceFollow.js";
 import { PROD_INDEX_URL } from "./protocol.js";
@@ -35,8 +35,13 @@ import type { WindowStateStore } from "./windowState.js";
 
 const registry = new Map<string, BrowserWindow>();
 
-/** webContents.id → 進行中 close veto（grim:close-reply のルーティング先）。 */
-const vetoControllers = new Map<number, CloseVetoController>();
+interface CloseState {
+  controller: CloseVetoController;
+  pending?: { document: symbol; requestId: number };
+}
+
+const closeStates = new WeakMap<Electron.WebContents, CloseState>();
+let nextCloseRequestId = 1;
 
 let stateStore: WindowStateStore | null = null;
 
@@ -95,9 +100,23 @@ export function getWindow(label: string): BrowserWindow | undefined {
   return win && !win.isDestroyed() ? win : undefined;
 }
 
+// 同じ窓名や WebContents でも、主文書が交替したら別の送信元。
+const documents = new WeakMap<Electron.WebContents, symbol>();
+
+export function senderDocument({
+  sender,
+  senderFrame,
+}: Electron.IpcMainInvokeEvent) {
+  if (senderFrame && !senderFrame.detached && senderFrame === sender.mainFrame)
+    return documents.get(sender);
+}
+
 function track(label: string, win: BrowserWindow): void {
   registry.set(label, win);
+  const sender = win.webContents;
+  sender.on("did-navigate", () => documents.set(sender, Symbol()));
   win.on("closed", () => {
+    documents.delete(sender);
     if (registry.get(label) === win) registry.delete(label);
   });
 }
@@ -119,7 +138,7 @@ function applyApplicationMenu(): void {
  * - アプリケーションメニュー方針（§6.1）
  * - window-state store（§6.7）+ quit 時 flush
  * - close veto の renderer 応答チャネル（§6.4 手順 2/4 の受け口。
- *   webContents.id で送信元窓のコントローラへルーティングする）
+ *   送信元窓の主文書と問い合わせ番号を照合してから配送する）
  */
 function ensureChrome(): WindowStateStore {
   if (stateStore) return stateStore;
@@ -129,17 +148,24 @@ function ensureChrome(): WindowStateStore {
   stateStore = createWindowStateStore(app.getPath("userData"));
   app.on("before-quit", () => stateStore?.flush());
 
-  ipcMain.on(IPC.closeReply, (event, payload: unknown) => {
-    const veto =
-      typeof payload === "object" &&
-      payload !== null &&
-      (payload as { veto?: unknown }).veto === true;
-    vetoControllers.get(event.sender.id)?.onReply(veto);
+  ipcMain.on(IPC.closeReply, (event, ...args: unknown[]) => {
+    const state = closeStates.get(event.sender);
+    const [reply] = args;
+    if (
+      !state?.pending ||
+      args.length !== 1 ||
+      !isCloseReply(reply) ||
+      reply.requestId !== state.pending.requestId ||
+      senderDocument(event) !== state.pending.document
+    )
+      return;
+    state.pending = undefined;
+    state.controller.onReply(reply.veto);
   });
   ipcMain.on(IPC.closeHandlerChanged, (event, count: unknown) => {
-    vetoControllers
-      .get(event.sender.id)
-      ?.setHandlerRegistered(typeof count === "number" && count > 0);
+    closeStates
+      .get(event.sender)
+      ?.controller.setHandlerRegistered(typeof count === "number" && count > 0);
   });
 
   return stateStore;
@@ -154,7 +180,7 @@ function attachWindowChrome(
   win: BrowserWindow,
   store: WindowStateStore,
 ): void {
-  const webContentsId = win.webContents.id;
+  const sender = win.webContents;
 
   // restricted または unavailable の間は、renderer の document.title を窓の title に
   // 反映しない（呼出しのたびに gate の状態を読む）。
@@ -211,20 +237,29 @@ function attachWindowChrome(
   // §6.4: close veto 非同期プロトコル
   const controller = createCloseVetoController({
     requestClose: () => {
-      if (!win.isDestroyed()) win.webContents.send(IPC.closeRequested);
+      const document = documents.get(sender);
+      if (win.isDestroyed() || !document) return;
+      const request: CloseRequest = {
+        requestId: nextCloseRequestId++,
+        phase: "request",
+      };
+      state.pending = { document, requestId: request.requestId };
+      sender.send(IPC.closeRequested, request);
     },
     forceClose: () => {
+      state.pending = undefined;
       if (!win.isDestroyed()) win.close();
     },
   });
-  vetoControllers.set(webContentsId, controller);
+  const state: CloseState = { controller };
+  closeStates.set(sender, state);
 
   win.on("close", (e) => {
     if (!controller.onCloseEvent()) e.preventDefault();
   });
   win.on("closed", () => {
     controller.dispose();
-    vetoControllers.delete(webContentsId);
+    closeStates.delete(sender);
     store.flush();
   });
 }

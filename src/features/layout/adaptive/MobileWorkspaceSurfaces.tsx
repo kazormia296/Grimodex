@@ -319,7 +319,8 @@ function ConnectedCodexSurface() {
         id: entry.id,
         name: entry.name,
         type: entry.type,
-        summary: entry.summary ?? undefined,
+        version: entry.version,
+        summary: entry.summary,
       })),
     [visibleEntries],
   );
@@ -343,9 +344,12 @@ function ConnectedCodexSurface() {
         clearPendingEntry();
         setSelectedEntry(null);
       }}
-      onSaveEntry={async (entryId, edits) => {
-        if (!canEditEntry(entryId)) return false;
-        return saveTypeAndSummary(entryId, edits);
+      onLoadEntry={async (entryId) =>
+        projectId ? getCodexEntry(projectId, entryId) : undefined
+      }
+      onSaveEntry={async (entryId, edits, seen, keep) => {
+        if (!canEditEntry(entryId)) return { status: "failed" };
+        return saveTypeAndSummary(entryId, edits, seen, keep);
       }}
       readOnly={!canEditSelected}
     />

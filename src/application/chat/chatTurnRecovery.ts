@@ -140,6 +140,7 @@ export function createTurnRecovery(input: {
     agentTokensOut: number | null;
     metadata: string;
     hasToolCalls?: boolean;
+    hasMastraToolCalls?: boolean;
     outputTruncated: boolean;
     terminalWord?: ClosingWord;
     commitAssistantReplacement: () => Promise<void>;
@@ -632,13 +633,16 @@ export function createTurnRecovery(input: {
       }
     },
     persistAgentTurn(turn) {
+      // Mastra の道具の記録だけで残す行は、再生成前の返答を置き換えない。
+      const replacesAssistant =
+        turn.lastMessage?.content ||
+        turn.assistantRow.reserved ||
+        turn.hasToolCalls ||
+        turn.outputTruncated;
       const savesAssistant =
         turn.sessionId &&
         turn.lastMessage?.role === "assistant" &&
-        (turn.lastMessage.content ||
-          turn.assistantRow.reserved ||
-          turn.hasToolCalls ||
-          turn.outputTruncated);
+        (replacesAssistant || turn.hasMastraToolCalls);
       const retry = createRetryableCompletedTurnPersistence({
         persistUser: async () => {
           if (!turn.sessionId) return;
@@ -682,7 +686,7 @@ export function createTurnRecovery(input: {
                     metadata: turn.metadata,
                   },
                 );
-                await turn.commitAssistantReplacement();
+                if (replacesAssistant) await turn.commitAssistantReplacement();
               },
             }
           : {}),

@@ -3,6 +3,7 @@ mod codex_fts;
 #[path = "../test-support/adapter.rs"]
 mod test_support;
 
+use grimodex_core::summary_document::summary_plain;
 use grimodex_db::narrative_extraction::{
     self, AppendDecisionPayload, AppendRevisionPayload, ApplyCommitPayload, CommitApplicationRef,
     CommitOperation, CreateRunPayload, CreateTaskSeed, EntityBindingSeed, GetCommitStatusPayload,
@@ -1198,6 +1199,225 @@ fn patch_undo_redo_undo_cycle_refreshes_journal_versions() {
     )
     .expect("final undo");
     assert_eq!(undone_final["status"], "undone");
+}
+
+const REPLAY_ENTRY: &str = "entry-summary-replay";
+
+fn summary_replay_cases() -> [(Option<Value>, Option<&'static str>); 6] {
+    const PLAIN: &str = " 旧\n文 ";
+    const MARKED: &str = r#"{ "content": [{"type":"paragraph","content":[{"type":"text","text":"例","marks":[{"type":"authorship","attrs":{"source":"ai"}}]}]}], "type":"doc" }"#;
+    [
+        (Some(Value::Null), None),
+        (Some(json!("")), Some("")),
+        (Some(json!(PLAIN)), Some(PLAIN)),
+        (Some(json!(MARKED)), Some(MARKED)),
+        (None, Some("")),
+        (Some(json!(42)), Some("")),
+    ]
+}
+
+fn apply_summary_replay_patch(db: &Database) -> String {
+    db.execute(
+        "INSERT INTO codex_entries
+            (id, project_id, type, name, aliases, summary, content, version, created_at, updated_at)
+         VALUES (?, 'project-1', 'character', 'Example', '[]', '', '{}', 3, 't', 't')",
+        &[json!(REPLAY_ENTRY)],
+        "run",
+    )
+    .expect("seed empty summary");
+    let items = [(
+        "codex.entry.patch",
+        json!({
+            "entryId": REPLAY_ENTRY,
+            "baseVersion": 3,
+            "summary": { "kind": "fill-if-empty", "value": "補完" },
+            "narrativeEntityId": "ent:summary-replay"
+        }),
+    )];
+    let pairs = seed_approved_proposals(db, "run-summary-replay", "set-summary-replay", &items);
+    let applied = prepare_and_apply(
+        db,
+        build_prepare(
+            "req-summary-replay",
+            "digest-summary-replay",
+            "set-summary-replay",
+            "run-summary-replay",
+            ops_from_pairs(&pairs, &items),
+            vec![existing_binding("ent:summary-replay", REPLAY_ENTRY)],
+        ),
+    );
+    assert_eq!(applied["status"], "applied");
+    applied["commitId"].as_str().unwrap().to_string()
+}
+
+// 通常の適用で作れない形は、合成 DB の NEX journal の写しだけで再現する。
+fn seed_summary_replay_snapshot(
+    db: &Database,
+    commit: &str,
+    snapshot_key: &str,
+    summary: Option<Value>,
+) {
+    db.with_conn(|conn| {
+        let (id, raw): (String, String) = conn.query_row(
+            "SELECT id, after_json FROM narrative_commit_journals WHERE commit_id = ?1",
+            [commit],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut journal: Value = serde_json::from_str(&raw)?;
+        let entry = journal["entities"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["entityKind"] == "codex_entry" && entry["entityId"] == REPLAY_ENTRY)
+            .expect("Codex entry journal row");
+        let snapshot = entry[snapshot_key].as_object_mut().expect("journal snapshot");
+        if let Some(summary) = summary {
+            snapshot.insert("summary".to_string(), summary);
+        } else {
+            snapshot.remove("summary");
+        }
+        assert_eq!(
+            conn.execute(
+                "UPDATE narrative_commit_journals SET after_json = ?1 WHERE id = ?2",
+                [journal.to_string(), id],
+            )?,
+            1
+        );
+        Ok(())
+    })
+    .expect("seed synthetic journal snapshot");
+}
+
+fn read_summary_for_replay(db: &Database) -> Option<String> {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT summary FROM codex_entries WHERE id = ?1",
+            [REPLAY_ENTRY],
+            |row| row.get(0),
+        )?)
+    })
+    .expect("read replayed summary")
+}
+
+#[test]
+fn nex_summary_replay_patch_undo_redo_undo() {
+    for (snapshot_summary, expected) in summary_replay_cases() {
+        let db = migrated_db();
+        let commit = apply_summary_replay_patch(&db);
+        let applied_summary = read_summary_for_replay(&db).expect("apply must fill the summary");
+        assert!(!applied_summary.is_empty());
+        // 空文字以外は旧 journal に保存されていた値として試す。
+        if snapshot_summary.as_ref().and_then(Value::as_str) != Some("") {
+            seed_summary_replay_snapshot(&db, &commit, "beforeSnapshot", snapshot_summary);
+        }
+
+        let undo = |request| {
+            let receipt = narrative_extraction::narrative_extraction_undo_commit(
+                &db,
+                commit_replay_payload(&commit, request),
+            )
+            .expect("undo summary patch");
+            assert_eq!(receipt["status"], "undone");
+            assert_eq!(
+                read_summary_for_replay(&db).as_deref(),
+                expected,
+                "{request} must restore the exact summary"
+            );
+        };
+        undo("summary-undo-1");
+        let redone = narrative_extraction::narrative_extraction_redo_commit(
+            &db,
+            commit_replay_payload(&commit, "summary-redo"),
+        )
+        .expect("redo summary patch");
+        assert_eq!(redone["status"], "redone");
+        assert_eq!(
+            read_summary_for_replay(&db).as_deref().map(str::as_bytes),
+            Some(applied_summary.as_bytes())
+        );
+        undo("summary-undo-2");
+    }
+}
+
+#[test]
+fn nex_summary_replay_new_alias_patch_preserves_restored_null() {
+    let db = migrated_db();
+    let commit = apply_summary_replay_patch(&db);
+    seed_summary_replay_snapshot(&db, &commit, "beforeSnapshot", Some(Value::Null));
+    let undone = narrative_extraction::narrative_extraction_undo_commit(
+        &db,
+        commit_replay_payload(&commit, "undo-before-alias"),
+    )
+    .expect("undo summary patch");
+    assert_eq!(undone["status"], "undone");
+    assert_eq!(read_summary_for_replay(&db), None);
+
+    let version = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT version FROM codex_entries WHERE id = ?1",
+                [REPLAY_ENTRY],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("read version after undo");
+    let entity = "ent:summary-replay";
+    let items = [(
+        "codex.entry.patch",
+        alias_patch_op(REPLAY_ENTRY, entity, version, &["別名"]),
+    )];
+    let pairs = seed_approved_proposals(&db, "run-alias", "set-alias", &items);
+    let applied = prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-alias",
+            "digest-alias",
+            "set-alias",
+            "run-alias",
+            ops_from_pairs(&pairs, &items),
+            vec![existing_binding(entity, REPLAY_ENTRY)],
+        ),
+    );
+    assert_eq!(applied["status"], "applied");
+    let aliases: Value = serde_json::from_str(&entry_aliases(&db, REPLAY_ENTRY)).unwrap();
+    assert_eq!(aliases, json!(["別名"]));
+    assert_eq!(read_summary_for_replay(&db), None);
+}
+
+fn assert_summary_replay_redo(apply: impl Fn(&Database) -> String) {
+    for (snapshot_summary, expected) in summary_replay_cases() {
+        let db = migrated_db();
+        let commit = apply(&db);
+        let undone = narrative_extraction::narrative_extraction_undo_commit(
+            &db,
+            commit_replay_payload(&commit, "summary-undo"),
+        )
+        .expect("undo before testing redo");
+        assert_eq!(undone["status"], "undone");
+        seed_summary_replay_snapshot(&db, &commit, "snapshot", snapshot_summary.clone());
+
+        let redone = narrative_extraction::narrative_extraction_redo_commit(
+            &db,
+            commit_replay_payload(&commit, "summary-redo"),
+        )
+        .expect("redo from synthetic snapshot");
+        assert_eq!(redone["status"], "redone");
+        assert_eq!(
+            read_summary_for_replay(&db).as_deref().map(str::as_bytes),
+            expected.map(str::as_bytes),
+            "redo must restore {snapshot_summary:?}"
+        );
+    }
+}
+
+#[test]
+fn nex_summary_replay_patch_redo() {
+    assert_summary_replay_redo(apply_summary_replay_patch);
+}
+
+#[test]
+fn nex_summary_replay_create_redo() {
+    assert_summary_replay_redo(|db| apply_entry_commit(db, "summary-replay", REPLAY_ENTRY));
 }
 
 #[test]
@@ -2718,6 +2938,123 @@ fn entry_aliases(db: &Database, entry_id: &str) -> String {
         )?)
     })
     .expect("read aliases")
+}
+
+fn apply_summary_patch_case(
+    stored_summary: Option<&str>,
+    summary_patch: Option<Value>,
+) -> (Database, anyhow::Result<Value>) {
+    let db = migrated_db();
+    seed_existing_entry(&db, "entry-summary", 3);
+    db.execute(
+        "UPDATE codex_entries SET summary = ? WHERE id = 'entry-summary'",
+        &[json!(stored_summary)],
+        "run",
+    )
+    .expect("seed stored summary");
+
+    let mut patch = alias_patch_op("entry-summary", "ent:summary", 3, &["旧", "新"]);
+    if let Some(summary_patch) = summary_patch {
+        patch["summary"] = summary_patch;
+    } else {
+        patch.as_object_mut().unwrap().remove("summary");
+    }
+    let items = [("codex.entry.patch", patch)];
+    let pairs = seed_approved_proposals(&db, "run-summary", "set-summary", &items);
+    let result = prepare_then_apply(
+        &db,
+        build_prepare(
+            "req-summary",
+            "dg-summary",
+            "set-summary",
+            "run-summary",
+            ops_from_pairs(&pairs, &items),
+            vec![existing_binding("ent:summary", "entry-summary")],
+        ),
+    );
+    (db, result)
+}
+
+fn stored_patch_summary(db: &Database) -> Option<String> {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT summary FROM codex_entries WHERE id = 'entry-summary'",
+            [],
+            |row| row.get(0),
+        )?)
+    })
+    .expect("read stored summary")
+}
+
+fn assert_alias_patch_preserves_null(summary_patch: Option<Value>) {
+    let (db, applied) = apply_summary_patch_case(None, summary_patch);
+    assert_eq!(applied.expect("apply alias patch")["status"], "applied");
+    assert_eq!(entry_aliases(&db, "entry-summary"), "[\"旧\",\"新\"]");
+    assert_eq!(
+        count_rows(
+            &db,
+            "SELECT version FROM codex_entries WHERE id = 'entry-summary'"
+        ),
+        4
+    );
+    assert_eq!(stored_patch_summary(&db), None);
+}
+
+#[test]
+fn nex_patch_nullable_summary_leave_preserves_null() {
+    assert_alias_patch_preserves_null(Some(json!({ "kind": "leave" })));
+}
+
+#[test]
+fn nex_patch_nullable_summary_omission_preserves_null() {
+    assert_alias_patch_preserves_null(None);
+}
+
+fn assert_patch_writes_summary(stored_summary: Option<&str>, kind: &str) {
+    let (db, applied) = apply_summary_patch_case(
+        stored_summary,
+        Some(json!({ "kind": kind, "value": "短い概要" })),
+    );
+    assert_eq!(applied.expect("apply summary patch")["status"], "applied");
+    assert_eq!(summary_plain(&stored_patch_summary(&db).unwrap()), "短い概要");
+}
+
+#[test]
+fn nex_patch_nullable_summary_fill_if_empty_fills_null() {
+    assert_patch_writes_summary(None, "fill-if-empty");
+}
+
+#[test]
+fn nex_patch_nullable_summary_set_fills_null() {
+    assert_patch_writes_summary(None, "set");
+}
+
+#[test]
+fn nex_patch_nullable_summary_set_accepts_blank_document() {
+    let blank = grimodex_core::summary_document::summary_doc_from_plain(" \t");
+    assert_patch_writes_summary(Some(&blank), "set");
+}
+
+#[test]
+fn nex_patch_nullable_summary_preserves_nonempty_marked_document() {
+    let marked = r#"{ "type":"doc", "content":[{"type":"paragraph","content":[{"type":"text","text":"既存","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}] }"#;
+    let (db, applied) = apply_summary_patch_case(
+        Some(marked),
+        Some(json!({ "kind": "fill-if-empty", "value": "別の概要" })),
+    );
+    assert_eq!(applied.expect("apply alias patch")["status"], "applied");
+    assert_eq!(stored_patch_summary(&db).as_deref(), Some(marked));
+
+    let (db, rejected) = apply_summary_patch_case(
+        Some(marked),
+        Some(json!({ "kind": "set", "value": "別の概要" })),
+    );
+    let err = rejected.expect_err("set must refuse a nonempty summary");
+    assert!(
+        format!("{err:#}").contains("NEX_CODEX_PATCH_SUMMARY_OVERWRITE"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(stored_patch_summary(&db).as_deref(), Some(marked));
 }
 
 /// 同じ Entry に別名を足す patch が 2 件ある commit は、1 件目が版を上げた後に
