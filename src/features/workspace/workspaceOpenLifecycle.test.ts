@@ -190,13 +190,14 @@ describe("open_workspace: 実保存未決", () => {
     expect(getCurrentImeWorkspaceIdentity()).toBeNull();
     expect(get().workspaceHydrated).toBe(false);
     if (scenario === "照合値なし" || scenario === "不一致") {
-      expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
+      // 待機中の別エラーを押し出さず、理由の文がない launcher では通知もしない。
+      expect.soft(toast.error).not.toHaveBeenCalledWith(message);
       expect(get()).toMatchObject({
         view: "launcher",
         activeWorkspacePath: null,
         activeWorkspaceId: null,
         activeWorkspaceName: null,
-        error: message,
+        error: "new",
       });
     }
     if (
@@ -278,7 +279,8 @@ describe("open_workspace: 実保存未決", () => {
         scenario === "別 path"
           ? { ...identity, path: "/another" }
           : { ...identity, openRevision: 3 };
-      const replaced = scenario === "同じ path の再 open" || scenario === "別 path";
+      const replaced =
+        scenario === "同じ path の再 open" || scenario === "別 path";
       vi.mocked(invoke).mockImplementationOnce(async () => {
         if (replaced) {
           // 本番の通知では作れない新 identity を注入し、解除の照合を個別に検査する。
