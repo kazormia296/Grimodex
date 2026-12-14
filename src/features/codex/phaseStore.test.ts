@@ -516,6 +516,36 @@ describe("phaseStore", () => {
       }
     });
 
+    it.each([false, true])(
+      "版の競合は呼び手に通知を任せた場合だけ toast を出さない（委任: %s）",
+      async (delegate) => {
+        const { toast } = await import("sonner");
+        const { default: i18next } = await import("@/lib/i18n");
+        const notify = vi.spyOn(toast, "error").mockImplementation(() => 0);
+        try {
+          const conflict = new PhaseVersionConflictError(mockPhase.id);
+          mockUpdatePhase.mockRejectedValueOnce(conflict);
+          const onConflict = vi.fn();
+          const result = await usePhaseStore.getState().updatePhase(
+            mockPhase.id,
+            { label: "x" },
+            {
+              baseVersion: 1,
+              onConflict,
+              ...(delegate ? { callerNotifiesConflict: true } : {}),
+            },
+          );
+          expect(result).toBeNull();
+          expect(onConflict).toHaveBeenCalledExactlyOnceWith(conflict);
+          expect(notify.mock.calls).toEqual(
+            delegate ? [] : [[i18next.t("phase.editConflict")]],
+          );
+        } finally {
+          notify.mockRestore();
+        }
+      },
+    );
+
     it("衝突（PhaseVersionConflictError）では onFailure を呼ばない", async () => {
       const { toast } = await import("sonner");
       const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);

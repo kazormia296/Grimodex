@@ -2954,6 +2954,88 @@ describe(
         .getState()
         .conflicts.map((conflict) => conflict.documentKey);
 
+    async function sharedPhaseBanner() {
+      const { a } = seed();
+      seedPhase(a);
+      const center = await openTab(a, "phase.");
+      const detail = await openDetail(a, "phase.", false);
+      await type(center.editor, "[C]");
+      await edit(detail, "summary");
+      changeOutside(a, "summary", "outside summary");
+      pushOther(a, "phase-1");
+      expect(conflictKeys()).toEqual([phaseKey(a)]);
+      return { a, detail, center, deliveries: keepMine.delivered.length };
+    }
+
+    it("保持の直送を終えた直後、中央の読み直しに届いた外の本文も再選択まで残す", async () => {
+      const { a, detail, center, deliveries } = await sharedPhaseBanner();
+      const read = gate();
+      h.phaseReadGate = () => {
+        if (keepMine.delivered.length === deliveries) return;
+        h.phaseReadGate = null;
+        return read.promise;
+      };
+      await act(async () => fireEvent.click(button(detail, "keep")!));
+      await waitFor(() => expect(h.phaseReadGate).toBeNull());
+      expect(stored("summary")).toBe("s0[S]");
+      h.phase = {
+        ...h.phase!,
+        version: 3,
+        contentOverride: pmDoc("late body"),
+      };
+      await act(async () => read.open());
+      await waitFor(() => expect(button(detail, "keep")?.disabled).toBe(false));
+      await act(async () => {
+        await expect(flushAllAutoSaves()).rejects.toThrow();
+      });
+      expect(stored("content")).toBe("late body");
+      expect(center.editor.getText()).toBe("phase.[C]");
+      expect(conflictKeys()).toEqual([phaseKey(a)]);
+    });
+
+    it.each([true, false])(
+      "共有の帯だけで保持した概要の直送中に版が進む（本文の変更: %s）",
+      async (bodyChanged) => {
+        const { a, detail, center, deliveries } = await sharedPhaseBanner();
+        const arrival = gate();
+        h.holdArrival = arrival.promise;
+        await act(async () => fireEvent.click(button(detail, "keep")!));
+        await waitFor(() => expect(h.holdArrival).toBeNull());
+        h.phase = {
+          ...h.phase!,
+          ...(bodyChanged ? { contentOverride: pmDoc("outside body") } : {}),
+          label: "outside label",
+          version: 2,
+        };
+        await act(async () => arrival.open());
+        await waitStored("summary", "s0[S]");
+        await waitFor(() =>
+          expect(button(detail, "keep")?.disabled).not.toBe(true),
+        );
+        await act(async () => {
+          if (bodyChanged) await expect(flushAllAutoSaves()).rejects.toThrow();
+          else await flushAllAutoSaves();
+        });
+        expect(stored("content")).toBe(
+          bodyChanged ? "outside body" : "phase.[C]",
+        );
+        expect(h.phase!.label).toBe("outside label");
+        expect(center.editor.getText()).toBe("phase.[C]");
+        expect(keepMine.delivered).toHaveLength(
+          deliveries + (bodyChanged ? 0 : 1),
+        );
+        expect(conflictKeys()).toEqual(bodyChanged ? [phaseKey(a)] : []);
+        if (bodyChanged) {
+          expect(
+            useEditorSessionStore.getState().isDocumentDirty(phaseKey(a)),
+          ).toBe(true);
+          await keepMineFrom(detail);
+          await act(async () => flushAllAutoSaves());
+          expect(stored("content")).toBe("phase.[C]");
+        }
+      },
+    );
+
     it.each([
       ["詳細欄だけの帯から", false],
       ["後から共有の帯も届いた時に", true],

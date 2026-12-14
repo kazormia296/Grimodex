@@ -28,6 +28,10 @@ vi.mock("./DetailsSection", () => ({ DetailsSection: () => null }));
 vi.mock("./PhaseIndicator", () => ({ PhaseIndicator: () => null }));
 vi.mock("../phaseApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../phaseApi")>()),
+  getPhase: async (id: string) =>
+    usePhaseStore
+      .getState()
+      .phasesByEntry[entry.id]?.find((row) => row.id === id),
   updatePhase: vi.fn(),
 }));
 
@@ -300,6 +304,7 @@ it("D6: 平文の編集は入力をそのまま版 3 で 1 回保存し、履歴
   });
   expect(save).toHaveBeenCalledExactlyOnceWith(phase.id, patch, {
     baseVersion: 3,
+    callerNotifiesConflict: true,
     onFailure: expect.any(Function),
     onConflict: expect.any(Function),
   });
