@@ -26,7 +26,8 @@
 //! `APPLIED_PROPOSALS_SQL`). Hints read the project's events and indexed
 //! Application Contributions once per page with unapplied, titled Proposals.
 //! All eligible imports supply titles; a recency sort limits sealed quote
-//! extraction to the newest 2,000 of those imports.
+//! extraction to the newest 2,000 of those imports. Previous answers use the
+//! latest Decision on each rejected project Proposal's current revision.
 //!
 //! What a revision's own record decides about Related Scenes (approval, Secret
 //! flag, Scope, canonical Freshness) comes from the same parts as the query-bound
@@ -47,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::bulk_approval::{sealed_probable_duplicate, BulkApprovalContext, PlanSource};
-use super::chronicle_event_hints::{ChronicleEventHint, EventHintTargets};
+use super::chronicle_event_hints::{revision_fields, ChronicleEventHint, EventHintTargets};
 use super::redecidable_proposals::{page_statuses, RedecideStatus};
 use super::retrieval_admission::{
     read_revision_static_eligibility, read_static_scope_authority, RevisionEligibilityReason,
@@ -442,13 +443,7 @@ fn read_scene_proposals(
     let mut items = Vec::with_capacity(rows.len());
     let mut hint_targets = EventHintTargets::default();
     for row in &rows {
-        let envelope: Value = serde_json::from_str(&row.envelope_json).unwrap_or(Value::Null);
-        let revision_payload: Value =
-            serde_json::from_str(&row.payload_json).unwrap_or(Value::Null);
-        let title = revision_payload
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let (title, envelope) = revision_fields(&row.payload_json, &row.envelope_json);
         let (evidence, evidence_truncated, other_scene_ids) =
             scene_evidence(&envelope, &scene_source_key);
 
@@ -485,7 +480,13 @@ fn read_scene_proposals(
         let chronicle_state = if applied.contains(&row.proposal_id) {
             SceneProposalChronicleState::Applied
         } else {
-            hint_targets.include(items.len(), title.as_deref(), &envelope);
+            hint_targets.include(
+                items.len(),
+                &row.proposal_id,
+                &row.run_id,
+                title.as_deref(),
+                &envelope,
+            );
             SceneProposalChronicleState::NotApplied
         };
         items.push(SceneProposalItem {
@@ -560,6 +561,22 @@ mod tests {
             .expect("read the plan")
             .collect::<Result<Vec<_>, _>>()
             .expect("plan rows")
+    }
+
+    #[test]
+    fn same_answer_looks_up_the_latest_decision_by_proposal_index() {
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
+        db.with_conn(|conn| {
+            let lines = plan(conn, super::super::chronicle_event_hints::PREVIOUS_ANSWERS_SQL);
+            assert!(
+                lines.iter().any(|line| line.contains(
+                    "SEARCH latest USING INDEX idx_narrative_decisions_proposal_created_id (proposal_id=?)"
+                )),
+                "{lines:?}"
+            );
+            Ok(())
+        })
+        .expect("inspect the plan");
     }
 
     #[test]
