@@ -37,6 +37,7 @@ const m = vi.hoisted(() => ({
   listCodexIdsHiddenFromAi: vi.fn(),
   enabled: false,
   treeNode: vi.fn(),
+  listNodes: vi.fn(),
   sceneContent: vi.fn(),
   scenesFull: vi.fn(),
   entries: vi.fn(),
@@ -77,6 +78,7 @@ vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
 vi.mock("@/features/tree/api", async (original) => ({
   ...(await original()),
   getNode: m.treeNode,
+  listNodes: m.listNodes,
   loadSceneContent: m.sceneContent,
   loadScenesFull: m.scenesFull,
 }));
@@ -603,6 +605,7 @@ describe("最初の送信に採択された Codex の露出", () => {
     m.sceneContent.mockResolvedValue(prosemirror("原稿。"));
     m.scenesFull.mockResolvedValue(new Map());
     for (const mock of [
+      m.listNodes,
       m.entries,
       m.phases,
       m.details,
@@ -759,6 +762,7 @@ describe("最初の送信に採択された Codex の露出", () => {
           directionality: "directed",
         },
       ]);
+      m.listNodes.mockResolvedValue([scene]);
       m.positions.mockResolvedValue([
         { id: "start", nodeRefType: "codex", codexEntryId: map.id },
         { id: "end", nodeRefType: "scene", treeNodeId: scene.id },
@@ -1156,14 +1160,14 @@ describe("最初の送信に採択された Codex の露出", () => {
         })),
         { id: "note", nodeRefType: "note", treeNodeId: "note" },
       ]);
-      useTreeStore.setState({
-        nodes: [
-          folder,
-          earlier,
-          scene,
-          { ...scene, id: "note", title: "除外ノート", nodeType: "note" },
-        ],
-      });
+      const note: TreeNodeData = {
+        ...scene,
+        id: "note",
+        title: "除外ノート",
+        nodeType: "note",
+      };
+      useTreeStore.setState({ nodes: [folder, earlier, scene, note] });
+      m.listNodes.mockResolvedValue([note]);
       m.edges.mockResolvedValue(
         [...rows, { id: "note" }].map(({ id }) => ({
           fromPositionId: "p0",
@@ -1189,6 +1193,36 @@ describe("最初の送信に採択された Codex の露出", () => {
         '- [Sticky] "付0" → [Codex] "己名": 線\n\n</map>',
       );
       expect(map).toContain("- **付0** (Sticky)\n  文");
+    },
+  );
+
+  it.each(["scene", "project"] as const)(
+    "%s の地図は場面とノートの線に保存されている題を使う",
+    async (chatScope) => {
+      const note: TreeNodeData = {
+        ...scene,
+        id: "note",
+        nodeType: "note",
+        title: "記録",
+      };
+      useTreeStore.setState({ nodes: [folder, earlier, scene, note] });
+      m.listNodes.mockResolvedValue([
+        { ...earlier, title: "朝", contextMode: "mentioned" },
+        { ...note, title: "日誌", contextMode: "always" },
+      ]);
+      m.positions.mockResolvedValue([
+        { id: "a", nodeRefType: "scene", treeNodeId: earlier.id },
+        { id: "b", nodeRefType: "note", treeNodeId: note.id },
+      ]);
+      m.edges.mockResolvedValue([
+        { fromPositionId: "a", toPositionId: "b", direction: "forward" },
+      ]);
+      const { prompt } = await prepare({
+        ...mapArgs,
+        chatScope,
+        effectiveSceneId: chatScope === "scene" ? scene.id : null,
+      });
+      expect(prompt).toContain('## Edges\n- [Scene] "朝" → [Note] "日誌"');
     },
   );
 

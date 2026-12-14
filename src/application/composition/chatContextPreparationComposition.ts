@@ -65,6 +65,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
 import {
   getNode,
+  listNodes,
   loadSceneContent,
   loadSceneContents,
   loadScenesFull,
@@ -943,9 +944,47 @@ export async function loadMapBoardMarkdown(
       ]);
     if (!board || board.projectId !== selection.projectId) return undefined;
 
-    const treeNodesById = new Map(
-      selection.treeNodes.map((node) => [node.id, node] as const),
+    const endpointIds = new Set(
+      edges.flatMap((edge) => [edge.fromPositionId, edge.toPositionId]),
     );
+    const treeEndpointIds = new Set<string>();
+    for (const pos of positions) {
+      if (
+        (pos.nodeRefType === "scene" || pos.nodeRefType === "note") &&
+        pos.treeNodeId &&
+        endpointIds.has(pos.id)
+      ) {
+        treeEndpointIds.add(pos.treeNodeId);
+      }
+    }
+    const treeTitles = new Map<string, string>();
+    if (treeEndpointIds.size > 0) {
+      const canReference = (node: Pick<TreeNodeData, "contextMode">) =>
+        canExposeResolvedCodexIdentity(
+          node.contextMode ?? "mentioned",
+          "map-reference",
+        );
+      const allowedAtCapture = new Set<string>();
+      for (const node of selection.treeNodes) {
+        if (
+          treeEndpointIds.has(node.id) &&
+          !selection.excludedAutoIds.has(node.id) &&
+          canReference(node)
+        ) {
+          allowedAtCapture.add(node.id);
+        }
+      }
+      const savedNodes = await listNodes(selection.projectId).catch(() => []);
+      for (const node of savedNodes) {
+        if (
+          node.projectId === selection.projectId &&
+          allowedAtCapture.has(node.id) &&
+          canReference(node)
+        ) {
+          treeTitles.set(node.id, node.title);
+        }
+      }
+    }
     const codexById = new Map(
       eligibleEntries.map((entry) => [entry.id, entry] as const),
     );
@@ -968,20 +1007,9 @@ export async function loadMapBoardMarkdown(
     ): ResolvedLabel | null => {
       if (position.nodeRefType === "scene" || position.nodeRefType === "note") {
         if (!position.treeNodeId) return null;
-        const node = treeNodesById.get(position.treeNodeId);
-        if (
-          !node ||
-          selection.excludedAutoIds.has(node.id) ||
-          !canExposeResolvedCodexIdentity(
-            node.contextMode ?? "mentioned",
-            "map-reference",
-          )
-        )
-          return null;
-        return {
-          kind: position.nodeRefType,
-          title: node.title || "(untitled)",
-        };
+        const title = treeTitles.get(position.treeNodeId);
+        if (title === undefined) return null;
+        return { kind: position.nodeRefType, title: title || "(untitled)" };
       }
       if (position.nodeRefType === "codex") {
         if (!position.codexEntryId) return null;

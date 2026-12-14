@@ -6,6 +6,11 @@ const board = vi.hoisted(() => ({
   frames: vi.fn(),
   positions: vi.fn(),
   edges: vi.fn(),
+  listNodes: vi.fn(),
+}));
+vi.mock("@/features/tree/api", async (original) => ({
+  ...(await original()),
+  listNodes: board.listNodes,
 }));
 vi.mock("@/features/map/mapApi", async (original) => ({
   ...(await original()),
@@ -33,6 +38,7 @@ const sticky = { id: "s", nodeRefType: "sticky", stickyId: "a", x: 240, y: 0 };
 
 describe("地図の文脈の組み立て", () => {
   beforeEach(() => {
+    board.listNodes.mockReset();
     board.edges.mockResolvedValue([]);
     board.frames.mockResolvedValue([]);
   });
@@ -121,6 +127,14 @@ describe("地図の文脈の組み立て", () => {
         forwardLabel: "関連",
       })),
     );
+    board.listNodes.mockResolvedValue(
+      treeNodes.map(({ id, title }) => ({
+        id,
+        title,
+        projectId: "p",
+        contextMode: null,
+      })),
+    );
     const map = await loadMapBoardMarkdown([], {
       ...selection,
       treeNodes,
@@ -129,5 +143,84 @@ describe("地図の文脈の組み立て", () => {
     expect(map?.split("## Edges\n")[1]).toBe(
       '- [Scene] "場面" → [Sticky] "外": 関連\n- [Note] "記録" → [Sticky] "外": 関連\n\n</map>',
     );
+    expect(board.listNodes).toHaveBeenCalledExactlyOnceWith("p");
+  });
+
+  const treeNodes = [
+    { id: "s1", title: "場面" },
+    { id: "n1", title: "記録" },
+  ];
+  const saved = treeNodes.map((node) => ({ ...node, projectId: "p" }));
+  const positions = [
+    sticky,
+    { ...sticky, id: "t", stickyId: "b", x: 0 },
+    { id: "left", nodeRefType: "scene", treeNodeId: "s1" },
+    { id: "right", nodeRefType: "note", treeNodeId: "n1" },
+  ];
+  const stickyEdge = {
+    fromPositionId: "s",
+    toPositionId: "t",
+    direction: "forward",
+  };
+
+  it.each([
+    ...["hidden", "suppress", "unknown"].map((contextMode) => ({
+      state: contextMode,
+      rows: saved.map((node) => ({ ...node, contextMode })),
+    })),
+    {
+      state: "別作品",
+      rows: saved.map((node) => ({ ...node, projectId: "q" })),
+    },
+    { state: "節点なし", rows: [] },
+    { state: "読み取り失敗", rows: null },
+  ])(
+    "保存側が $state のとき、場面・ノートの線を省き、枠・付箋とほかの線を残す",
+    async ({ rows }) => {
+      if (rows) board.listNodes.mockResolvedValue(rows);
+      else board.listNodes.mockRejectedValue(new Error("read"));
+      board.frames.mockResolvedValue([
+        {
+          id: "f",
+          title: "枠",
+          x: 0,
+          y: 0,
+          width: 400,
+          height: 100,
+          zIndex: 0,
+        },
+      ]);
+      board.positions.mockResolvedValue(positions);
+      board.edges.mockResolvedValue([
+        { ...stickyEdge, fromPositionId: "left" },
+        { ...stickyEdge, toPositionId: "right" },
+        stickyEdge,
+      ]);
+      const map = await loadMapBoardMarkdown([], { ...selection, treeNodes });
+      expect(map).toContain(
+        "## Frame: 枠\n- **外** (Sticky)\n- **内** (Sticky)",
+      );
+      expect(map?.split("## Edges\n")[1]).toBe(
+        '- [Sticky] "外" → [Sticky] "内"\n\n</map>',
+      );
+      expect(board.listNodes).toHaveBeenCalledExactlyOnceWith("p");
+    },
+  );
+
+  it("線の終点だけがノートのときも保存された題を使う", async () => {
+    board.positions.mockResolvedValue(positions);
+    board.edges.mockResolvedValue([{ ...stickyEdge, toPositionId: "right" }]);
+    board.listNodes.mockResolvedValue([{ ...saved[1], title: "日誌" }]);
+    const map = await loadMapBoardMarkdown([], { ...selection, treeNodes });
+    expect(map).toContain('[Sticky] "外" → [Note] "日誌"');
+    expect(board.listNodes).toHaveBeenCalledExactlyOnceWith("p");
+  });
+
+  it("場面とノートが線の端にないときは木を読まない", async () => {
+    board.positions.mockResolvedValue(positions);
+    board.edges.mockResolvedValue([stickyEdge]);
+    const map = await loadMapBoardMarkdown([], { ...selection, treeNodes });
+    expect(map).toContain('[Sticky] "外" → [Sticky] "内"');
+    expect(board.listNodes).not.toHaveBeenCalled();
   });
 });
