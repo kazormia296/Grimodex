@@ -79,6 +79,31 @@ fn untyped_parts_inherit_tool_redaction_on_write_and_patch() -> Result<()> {
     })
 }
 
+fn check_array_boundary(content: impl Fn(&str) -> Value) -> Result<()> {
+    db().with_conn(|conn| {
+        for (patch, body) in [(false, "synthetic-write"), (true, "synthetic-patch")] {
+            let input = content(body);
+            assert_eq!(
+                store(conn, "m", input.clone(), patch)?,
+                sanitized_content(input)?
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn nested_legacy_array_does_not_mark_output() -> Result<()> {
+    check_array_boundary(|body| json!({"toolInvocations":[[{"output":body}]]}))
+}
+
+#[test]
+fn invocation_array_does_not_mark_error_text() -> Result<()> {
+    check_array_boundary(
+        |body| json!({"parts":[{"toolInvocation":[{"state":"output-error", "errorText":body}]}]}),
+    )
+}
+
 // 以下の両関数は比較用に基点 8d3f73da4 の mastra_memory.rs から転記。
 fn redact_tool_result(value: &mut Value, in_tool_result: bool) {
     match value {
@@ -237,6 +262,147 @@ fn redaction_delta_is_limited_to_invocation_fields() -> Result<()> {
     Ok(())
 }
 
+struct Generator(u64);
+
+impl Generator {
+    fn pick(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (self.0 >> 32) as usize % n
+    }
+
+    fn object(&mut self, depth: usize) -> Value {
+        let keys = [
+            "parts",
+            "toolInvocations",
+            "toolInvocation",
+            "args",
+            "result",
+            "output",
+            "errorText",
+            "state",
+            "type",
+            "toolCallId",
+        ];
+        let mut object = json!({});
+        for _ in 0..=self.pick(5) {
+            let key = keys[self.pick(keys.len())];
+            object[key] = self.value(key, depth + 1);
+        }
+        object
+    }
+
+    fn value(&mut self, key: &str, depth: usize) -> Value {
+        if matches!(key, "state" | "type") && self.pick(2) == 0 {
+            let labels = [
+                "call",
+                "result",
+                "output-error",
+                "tool-result",
+                "tool-invocation",
+            ];
+            return json!(labels[self.pick(labels.len())]);
+        }
+        match self.pick(if depth < 6 { 6 } else { 3 }) {
+            0 => Value::Null,
+            1 => json!("synthetic"),
+            2 => json!(format!("sha256:{}", "a".repeat(64))),
+            3 => json!([self.value("", depth + 1), self.value("", depth + 1)]),
+            _ => self.object(depth),
+        }
+    }
+
+    fn content(&mut self) -> Value {
+        let mut root = self.object(0);
+        // Mix arbitrary trees with calls, including identical fields beyond the array boundary.
+        if self.pick(4) != 0 {
+            let mut call = self.object(4);
+            call["toolCallId"] = json!("a");
+            call["state"] = json!("output-error");
+            call["errorText"] = self.value("errorText", 5);
+            let key = ["result", "output"][self.pick(2)];
+            call[key] = self.value(key, 5);
+            let mut part = self.object(2);
+            part["toolInvocation"] = call.clone();
+            let direct = json!({"type":"tool-result", "toolCallId":"a", (key):call[key]});
+            root["parts"] = json!([direct, part, {"toolInvocation":[call]}, [direct]]);
+            root["toolInvocations"] = json!([self.value("", 2), call, [call]]);
+        }
+        root
+    }
+}
+
+#[test]
+fn generated_redaction_matches_base_outside_direct_fields() {
+    const SEED: u64 = 0x8d3f73da4;
+    let mut generator = Generator(SEED);
+    let (mut legacy, mut parts, mut oracle, mut nested, mut kept) = (0, 0, 0, 0, 0);
+    for case in 0..3000 {
+        let input = generator.content();
+        let before = sanitized_content(input.clone()).unwrap();
+        let after = super::sanitized_content(input.clone(), &Value::Null).unwrap();
+        let context = || format!("seed={SEED:#x} case={case} input={input}");
+        if input["toolInvocations"][2].is_array() {
+            nested += 1;
+        }
+        let mut delta = Vec::new();
+        changed_paths(&before, &after, "", &mut delta);
+        for path in &delta {
+            let original = input.pointer(path).unwrap();
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            let error = key == "errorText"
+                && original.is_string()
+                && input.pointer(parent).unwrap()["state"] == "output-error";
+            let result = matches!(key, "result" | "output") && !original.is_null();
+            match parent.split('/').collect::<Vec<_>>().as_slice() {
+                ["", "toolInvocations", i] if i.parse::<usize>().is_ok() && (error || result) => {
+                    legacy += 1
+                }
+                ["", "parts", i, "toolInvocation"] if i.parse::<usize>().is_ok() && error => {
+                    parts += 1
+                }
+                _ => panic!("{path} {}", context()),
+            }
+            let digest = json!(digest_value(original));
+            assert_eq!(after.pointer(path), Some(&digest), "{path} {}", context());
+        }
+        let mut paths = Vec::new();
+        changed_paths(&input, &before, "", &mut paths);
+        for path in paths.drain(..) {
+            let digest = json!(digest_value(input.pointer(&path).unwrap()));
+            assert_eq!(before.pointer(&path), Some(&digest), "{path} {}", context());
+            // A newly digested result can replace an entire subtree.
+            if !delta.iter().any(|p| path.starts_with(&format!("{p}/"))) {
+                assert_eq!(after.pointer(&path), Some(&digest), "{path} {}", context());
+                oracle += 1;
+            }
+        }
+        let again = super::sanitized_content(after.clone(), &Value::Null).unwrap();
+        for (value, fresh) in [(&input, &after), (&after, &again)] {
+            let saved = super::sanitized_content(value.clone(), &after).unwrap();
+            changed_paths(fresh, &saved, "", &mut paths);
+            for path in paths.drain(..) {
+                let fields = path.split('/').collect::<Vec<_>>();
+                let direct = matches!(fields.as_slice(),
+                    ["", "parts" | "toolInvocations", i, "result" | "output"]
+                    | ["", "toolInvocations", i, "errorText"]
+                    | ["", "parts", i, "toolInvocation", "result" | "output" | "errorText"]
+                    if i.parse::<usize>().is_ok());
+                assert!(direct, "{path} {}", context());
+                let original = value.pointer(&path).unwrap();
+                assert_eq!(saved.pointer(&path), Some(original), "{path} {}", context());
+                assert_eq!(after.pointer(&path), Some(original), "{path} {}", context());
+                let digest = json!(digest_value(original));
+                assert_eq!(fresh.pointer(&path), Some(&digest), "{path} {}", context());
+                kept += 1;
+            }
+        }
+    }
+    eprintln!(
+        "seed={SEED:#x} legacy={legacy} parts={parts} oracle={oracle} nested={nested} kept={kept}"
+    );
+    assert!(legacy > 0 && parts > 0 && oracle > 0 && nested > 0 && kept > 0);
+}
+
 #[test]
 fn legacy_args_survive_write_and_patch() -> Result<()> {
     db().with_conn(|conn| {
@@ -282,6 +448,10 @@ fn saved_digests_survive_patch_and_save() -> Result<()> {
         ]}),
         |first| {
             for (i, key) in [(0, "result"), (0, "output"), (1, "errorText")] {
+                assert_eq!(
+                    first["toolInvocations"][i][key],
+                    digest_value(&calls[i][key])
+                );
                 assert_eq!(
                     first["parts"][i]["toolInvocation"][key],
                     digest_value(&calls[i][key])

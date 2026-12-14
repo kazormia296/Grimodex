@@ -1127,7 +1127,8 @@ fn redact_tool_result(
     match value {
         Value::Array(items) => {
             for item in items {
-                redact_tool_result(item, scope, inherited_tool, stored);
+                let next = if item.is_array() { Other } else { scope };
+                redact_tool_result(item, next, inherited_tool, stored);
             }
         }
         Value::Object(object) => {
@@ -1169,7 +1170,7 @@ fn redact_tool_result(
                     let next = match (scope, key.as_str()) {
                         (Content, "toolInvocations") if child.is_array() => Invocation,
                         (Content, "parts") if child.is_array() => Part,
-                        (Part, "toolInvocation") => Invocation,
+                        (Part, "toolInvocation") if child.is_object() => Invocation,
                         _ => Other,
                     };
                     redact_tool_result(child, next, in_tool, stored);
