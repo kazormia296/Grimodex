@@ -62,6 +62,101 @@ describe("boardToReactFlow", () => {
     },
   ];
 
+  describe("同じ節点を結ぶ利用者の線", () => {
+    const edge = (id: string, reverse = false) => ({
+      id,
+      fromPositionId: reverse ? "pos-scene" : "pos-codex",
+      toPositionId: reverse ? "pos-codex" : "pos-scene",
+      style: "solid",
+      color: "blue",
+      direction: "none",
+      backwardLabel: "",
+    });
+    const build = (userEdges: ReturnType<typeof edge>[]) =>
+      buildMapEdgesFromData({
+        positions,
+        userEdges,
+        treeNodes,
+        codexEntries,
+        snippetEntries: [],
+        phasesByEntry: {},
+        show: DEFAULT_SHOW,
+      });
+
+    it("同じ組の派生線は数えず、単独の線と輪には bend を足さない", () => {
+      const derived = build([]);
+      expect(derived).toHaveLength(1);
+      const edges = build([
+        edge("a"),
+        { ...edge("b"), toPositionId: "missing" },
+        { ...edge("c"), toPositionId: "pos-codex" },
+        { ...edge("d"), toPositionId: "pos-codex" },
+      ]);
+      expect(edges.slice(0, 1)).toEqual(derived);
+      expect(edges.slice(1).map((e) => e.id)).toEqual([
+        "user:a",
+        "user:c",
+        "user:d",
+      ]);
+      for (const e of edges.slice(1)) expect(e.data).not.toHaveProperty("bend");
+    });
+
+    it.each([
+      { n: 2, reverse: -1 },
+      { n: 2, reverse: 0 },
+      { n: 2, reverse: 1 },
+      { n: 3, reverse: -1 },
+      { n: 3, reverse: 0 },
+      { n: 3, reverse: 1 },
+      { n: 3, reverse: 2 },
+    ])(
+      "$n 本、逆向きの番号 $reverse: id 順に基準方向のずれを決める",
+      ({ n, reverse }) => {
+        const ids = ["Z", "a", "b"].slice(0, n);
+        const input = ids.map((id, i) => edge(id, i === reverse));
+        for (const rows of [input, [...input].reverse()]) {
+          const edges = build(rows);
+          expect(edges.filter((e) => e.type !== "user")).toEqual(build([]));
+          const offsets = ids.map((id) => {
+            const e = edges.find((e) => e.id === `user:${id}`)!;
+            const bend = e.data?.bend as number | undefined;
+            if (!bend) {
+              expect(e.data).not.toHaveProperty("bend");
+              return 0;
+            }
+            return e.source < e.target ? bend : -bend;
+          });
+          expect(new Set(offsets).size).toBe(n);
+          expect(offsets).toEqual(n === 2 ? [-16, 16] : [-32, 0, 32]);
+        }
+      },
+    );
+
+    it("裏の名前があれば組全体を 64px 間隔にする", () => {
+      const edges = build([
+        edge("a"),
+        { ...edge("b"), backwardLabel: "裏" },
+        edge("c"),
+      ]);
+      expect(edges.slice(1).map((e) => e.data?.bend)).toEqual([
+        -64,
+        undefined,
+        64,
+      ]);
+    });
+
+    it("10 本でも全幅を 128px に収める", () => {
+      const edges = build(
+        Array.from({ length: 10 }, (_, i) => edge(String(i))),
+      );
+      const bends = edges.slice(1).map((e) => e.data?.bend as number);
+      expect(Math.max(...bends) - Math.min(...bends)).toBeLessThanOrEqual(128);
+      bends.forEach((bend, i) =>
+        expect(bend).toBeCloseTo((i - 4.5) * (128 / 9)),
+      );
+    });
+  });
+
   it("builds scene and codex nodes from DB positions", () => {
     const nodes = buildMapNodesFromData({
       positions,

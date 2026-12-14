@@ -12,10 +12,19 @@ import {
   getBezierPath,
   useInternalNode,
   type EdgeProps,
+  type Position,
 } from "@xyflow/react";
 import { useTranslation } from "react-i18next";
 import { getFloatingEdgeParams } from "./floatingEdge";
-import { getBezierControlPoints, getLabelPos, type Pt } from "./labelGeometry";
+import {
+  bendControlPoints,
+  bezierAt,
+  cubicPath,
+  getBezierControlPoints,
+  getLabelPos,
+  type ControlPoints,
+  type Pt,
+} from "./labelGeometry";
 import { pendingEdgeLabelEdits } from "../mapApi";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import {
@@ -25,6 +34,7 @@ import {
 import type { QuiescenceParticipantFlushOptions } from "@/application/lifecycle/quiescenceParticipants";
 
 export interface UserEdgeData {
+  bend?: number;
   forwardLabel?: string | null;
   backwardLabel?: string | null;
   style?: "solid" | "dashed" | "dotted";
@@ -43,8 +53,6 @@ export interface UserEdgeData {
   startEditField?: "forwardLabel" | "backwardLabel" | null;
   [key: string]: unknown;
 }
-
-type ControlPoints = { p0: Pt; p1: Pt; p2: Pt; p3: Pt };
 
 const LABEL_PADDING = 6;
 
@@ -378,10 +386,9 @@ export const UserEdge = memo(function UserEdge({
   const showBackwardSlot = forwardHasText || backwardHasText;
   const parallel = backwardHasText;
 
-  const sx = params?.sx ?? 0;
-  const sy = params?.sy ?? 0;
-  const tx = params?.tx ?? 0;
-  const ty = params?.ty ?? 0;
+  if (!params) return null;
+  const { sx, sy, tx, ty, sourcePos, targetPos } = params;
+  const bend = d.bend ?? 0;
   const dxv = tx - sx;
   const dyv = ty - sy;
   const len = Math.hypot(dxv, dyv);
@@ -390,68 +397,64 @@ export const UserEdge = memo(function UserEdge({
   const nx = len > 0 ? -dyv / len : 0;
   const ny = len > 0 ? dxv / len : 0;
 
-  // Single-strand layout: bezier midpoint is the natural anchor for the
-  // forward label (and the backward「＋ラベル」affordance) so the visible
-  // label tracks the curve as the nodes move.
-  const [singlePath, singleLabelX, singleLabelY] = getBezierPath({
-    sourceX: sx,
-    sourceY: sy,
-    sourcePosition: params?.sourcePos,
-    targetX: tx,
-    targetY: ty,
-    targetPosition: params?.targetPos,
-  });
+  // 描画とラベルの位置・接線には同じ曲線を使う。裏の筋も元の線の法線で曲げる。
+  function strand(
+    sourceX: number,
+    sourceY: number,
+    sourcePosition: Position,
+    targetX: number,
+    targetY: number,
+    targetPosition: Position,
+  ) {
+    const cp = getBezierControlPoints(
+      sourceX,
+      sourceY,
+      sourcePosition,
+      targetX,
+      targetY,
+      targetPosition,
+    );
+    if (!bend) {
+      const [path, x, y] = getBezierPath({
+        sourceX,
+        sourceY,
+        sourcePosition,
+        targetX,
+        targetY,
+        targetPosition,
+      });
+      return { path, x, y, control: cp };
+    }
+    const control = bendControlPoints(cp, nx, ny, bend);
+    const { p0, p1, p2, p3 } = control;
+    const { x, y } = bezierAt(p0, p1, p2, p3, 0.5);
+    return { path: cubicPath(control), x, y, control };
+  }
+
+  const single = strand(sx, sy, sourcePos, tx, ty, targetPos);
 
   // Parallel-strand layout: shift the endpoints perpendicular to the chord so
   // forward and backward labels each ride their own visible line.
   const offX = nx * PARALLEL_OFFSET;
   const offY = ny * PARALLEL_OFFSET;
-  const [forwardPath, forwardLabelX, forwardLabelY] = getBezierPath({
-    sourceX: sx + offX,
-    sourceY: sy + offY,
-    sourcePosition: params?.sourcePos,
-    targetX: tx + offX,
-    targetY: ty + offY,
-    targetPosition: params?.targetPos,
-  });
-  const [backwardPath, backwardLabelX, backwardLabelY] = getBezierPath({
-    sourceX: tx - offX,
-    sourceY: ty - offY,
-    sourcePosition: params?.targetPos,
-    targetX: sx - offX,
-    targetY: sy - offY,
-    targetPosition: params?.sourcePos,
-  });
-
-  if (!params) return null;
-
-  // Reconstruct the same control points React Flow's getBezierPath uses, so
-  // labelGeometry.getLabelPos can evaluate the tangent at t=0.5 on the exact
-  // curve being rendered.
-  const singleControl: ControlPoints = getBezierControlPoints(
-    sx,
-    sy,
-    params.sourcePos,
-    tx,
-    ty,
-    params.targetPos,
-  );
-  const forwardControl: ControlPoints = getBezierControlPoints(
+  const forward = strand(
     sx + offX,
     sy + offY,
-    params.sourcePos,
+    sourcePos,
     tx + offX,
     ty + offY,
-    params.targetPos,
+    targetPos,
   );
-  const backwardControl: ControlPoints = getBezierControlPoints(
+  const backward = strand(
     tx - offX,
     ty - offY,
-    params.targetPos,
+    targetPos,
     sx - offX,
     sy - offY,
-    params.sourcePos,
+    sourcePos,
   );
+  const front = parallel ? forward : single;
+  const back = parallel ? backward : single;
 
   // Chord-normal hints used to anchor the label's side. Sign is fed into
   // getLabelPos and reconciled against the tangent normal; this preserves
@@ -459,10 +462,10 @@ export const UserEdge = memo(function UserEdge({
   // chord when the curve straightens).
   const chordN: Pt = { x: nx, y: ny };
   const chordNNeg: Pt = { x: -nx, y: -ny };
-  // Forward: matches historical "above" placement in single mode (-N), and
-  // tracks its own offset strand in parallel mode (+N, where the strand sits).
-  const forwardHint: Pt = parallel ? chordN : chordNNeg;
-  const backwardHint: Pt = parallel ? chordNNeg : chordN;
+  // 単線は曲がりの外側、曲げない場合は従来の −N。表裏の筋は各筋の外側。
+  const positiveSide = parallel || bend > 0;
+  const forwardHint = positiveSide ? chordN : chordNNeg;
+  const backwardHint = positiveSide ? chordNNeg : chordN;
 
   const strokeDasharray =
     edgeStyle === "dashed" ? "6 3" : edgeStyle === "dotted" ? "2 3" : undefined;
@@ -508,7 +511,7 @@ export const UserEdge = memo(function UserEdge({
         <>
           <BaseEdge
             id={id}
-            path={forwardPath}
+            path={forward.path}
             style={baseStyle}
             markerEnd={
               direction === "forward" || direction === "bidirectional"
@@ -518,7 +521,7 @@ export const UserEdge = memo(function UserEdge({
           />
           <BaseEdge
             id={`${id}-backward`}
-            path={backwardPath}
+            path={backward.path}
             style={baseStyle}
             markerEnd={direction === "bidirectional" ? arrowEnd : undefined}
           />
@@ -526,7 +529,7 @@ export const UserEdge = memo(function UserEdge({
       ) : (
         <BaseEdge
           id={id}
-          path={singlePath}
+          path={single.path}
           style={baseStyle}
           markerEnd={
             direction === "forward" || direction === "bidirectional"
@@ -541,9 +544,9 @@ export const UserEdge = memo(function UserEdge({
         <InlineLabel
           value={d.forwardLabel}
           color={color}
-          anchorX={parallel ? forwardLabelX : singleLabelX}
-          anchorY={parallel ? forwardLabelY : singleLabelY}
-          controlPoints={parallel ? forwardControl : singleControl}
+          anchorX={front.x}
+          anchorY={front.y}
+          controlPoints={front.control}
           outwardHint={forwardHint}
           selected={!!selected}
           field="forwardLabel"
@@ -561,9 +564,9 @@ export const UserEdge = memo(function UserEdge({
           <InlineLabel
             value={d.backwardLabel}
             color={color}
-            anchorX={parallel ? backwardLabelX : singleLabelX}
-            anchorY={parallel ? backwardLabelY : singleLabelY}
-            controlPoints={parallel ? backwardControl : singleControl}
+            anchorX={back.x}
+            anchorY={back.y}
+            controlPoints={back.control}
             outwardHint={backwardHint}
             selected={!!selected}
             field="backwardLabel"

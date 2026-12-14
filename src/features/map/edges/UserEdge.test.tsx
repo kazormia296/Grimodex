@@ -7,17 +7,17 @@ import {
   hasPendingQuiescenceParticipantsForScopes,
 } from "@/application/lifecycle/quiescenceParticipants";
 import { UserEdge } from "./UserEdge";
-import type { EdgeProps } from "@xyflow/react";
+import { BaseEdge, getBezierPath, type EdgeProps } from "@xyflow/react";
 
 vi.mock("@xyflow/react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@xyflow/react")>();
   return {
     ...actual,
-    BaseEdge: () => null,
+    BaseEdge: vi.fn(() => null),
     EdgeLabelRenderer: ({ children }: { children: React.ReactNode }) => (
       <>{children}</>
     ),
-    getBezierPath: () => ["M0,0", 50, 50],
+    getBezierPath: vi.fn(() => ["M0,0", 50, 50]),
     // Stub useInternalNode so the floating-edge code path returns valid
     // node refs without requiring a real ReactFlowProvider in tests.
     useInternalNode: () => ({
@@ -64,6 +64,55 @@ function deferred() {
   });
   return { promise, resolve };
 }
+
+describe("UserEdge — 同じ節点を結ぶ曲線", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it.each([{}, { bend: 0 }])("曲げない線は従来の path を使う %j", (data) => {
+    render(<UserEdge {...makeProps({ source: "b", target: "a", data })} />);
+    expect(getBezierPath).toHaveBeenCalledWith({
+      sourceX: 0,
+      sourceY: 0,
+      sourcePosition: "right",
+      targetX: 100,
+      targetY: 100,
+      targetPosition: "left",
+    });
+    expect(vi.mocked(BaseEdge).mock.calls[0][0].path).toBe("M0,0");
+  });
+
+  function expectCurve(index: number, coords: number[]) {
+    const { path } = vi.mocked(BaseEdge).mock.calls[index][0];
+    expect(path).toMatch(/^M[^C]+C/);
+    expect(
+      path
+        .slice(1)
+        .split(/[, C]+/)
+        .map(Number),
+    ).toEqual(coords.map((v) => expect.closeTo(v, 6)));
+  }
+
+  it("端点はそのまま、制御点と空のラベルの中心をずらす", () => {
+    const { container } = render(
+      <UserEdge {...makeProps({ data: { bend: 15 * Math.SQRT2 } })} />,
+    );
+    expectCurve(0, [0, 0, 30, 20, 30, 120, 100, 100]);
+    const anchor = container.querySelector<HTMLElement>(".nodrag")!;
+    expect(anchor.style.transform).toMatch(/translate\(35px,\s*65px\)/);
+  });
+
+  it("表裏の筋は各端点を保ち、両方を同じ向きに曲げる", () => {
+    const data = {
+      forwardLabel: "表",
+      backwardLabel: "裏",
+      bend: 15 * Math.SQRT2,
+    };
+    render(<UserEdge {...makeProps({ data })} />);
+    const s = 6 / Math.SQRT2;
+    expectCurve(0, [-s, s, 30 - s, 20 + s, 30 - s, 120 + s, 100 - s, 100 + s]);
+    expectCurve(1, [100 + s, 100 - s, 30 + s, 120 - s, 30 + s, 20 - s, s, -s]);
+  });
+});
 
 describe("UserEdge — ラベル編集", () => {
   beforeEach(() => {
