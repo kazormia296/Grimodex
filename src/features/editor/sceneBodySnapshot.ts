@@ -2,7 +2,7 @@ import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import type { MentionRole } from "@/features/codex/CodexMentionExtension";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
-import { extractUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
+import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 
 const MAX_PREVIEW_BEATS = 8;
 const MAX_PREVIEW_CHARS = 60;
@@ -125,7 +125,7 @@ export function deriveSceneBodySnapshot(
   doc: ProseMirrorNode,
   unplacedBeats: UnplacedBeat[],
   includeSidecars = true,
-): SceneBodyDerivedSnapshot {
+): SceneBodyDerivedSnapshot & { unplacedBeatIds?: string[] } {
   let charCount = 0;
   const placedPreview: string[] = [];
   const authorshipSpans: SceneAuthorshipSpanInput[] = [];
@@ -284,7 +284,6 @@ export function deriveSceneBodySnapshot(
   });
 
   const unplacedBeatsDoc = JSON.stringify(unplacedBeats);
-  const unplacedPreviewJson = extractUnplacedBeatPreview(unplacedBeats);
 
   return {
     contentJson: JSON.stringify(doc.toJSON()),
@@ -292,8 +291,7 @@ export function deriveSceneBodySnapshot(
     placedBeatPreview:
       placedPreview.length > 0 ? JSON.stringify(placedPreview) : null,
     unplacedBeatsDoc,
-    unplacedBeatPreview:
-      unplacedPreviewJson === "[]" ? null : unplacedPreviewJson,
+    ...buildUnplacedBeatPreview(unplacedBeats),
     authorshipSpans,
     foreshadowSetups,
     foreshadowPayoffs,
