@@ -52,7 +52,7 @@ use super::chronicle_event_hints::{revision_fields, ChronicleEventHint, EventHin
 use super::redecidable_proposals::{page_statuses, RedecideStatus};
 use super::retrieval_admission::{
     read_revision_static_eligibility, read_static_scope_authority, RevisionEligibilityReason,
-    RevisionSourceState, StaticEligibilityInput,
+    RevisionSourceState, RevisionStaticEligibility, StaticEligibilityInput,
 };
 use super::revision_eligibility::RevisionFreshnessReason;
 use crate::Database;
@@ -90,7 +90,8 @@ SELECT r.id, p.id, s.id, s.run_id, p.proposal_key, p.status,
             THEN EXISTS (SELECT 1
                            FROM json_each(r.reconciliation_envelope_json,
                                           '$.effectiveMaterialBasis.evidenceSet') ev
-                          WHERE CASE WHEN ev.type = 'object'
+                          WHERE typeof(ev.key) = 'integer'
+                            AND CASE WHEN ev.type = 'object'
                                      THEN json_extract(ev.value, '$.sourceKey') = ?2 END)
             ELSE 0 END
  ORDER BY p.id
@@ -261,8 +262,8 @@ struct PageRow {
     run_id: String,
     proposal_key: String,
     status: String,
-    payload_json: String,
-    envelope_json: String,
+    payload_json: Option<String>,
+    envelope_json: Option<String>,
     envelope_digest: Option<String>,
 }
 
@@ -370,8 +371,8 @@ fn read_page_rows(
                     run_id: row.get(3)?,
                     proposal_key: row.get(4)?,
                     status: row.get(5)?,
-                    payload_json: row.get(6)?,
-                    envelope_json: row.get(7)?,
+                    payload_json: row.get_ref(6)?.as_str().ok().map(str::to_owned),
+                    envelope_json: row.get_ref(7)?.as_str().ok().map(str::to_owned),
                     envelope_digest: row.get(8)?,
                 })
             },
@@ -443,51 +444,71 @@ fn read_scene_proposals(
     let mut items = Vec::with_capacity(rows.len());
     let mut hint_targets = EventHintTargets::default();
     for row in &rows {
-        let (title, envelope) = revision_fields(&row.payload_json, &row.envelope_json);
+        let payload_json = row.payload_json.as_deref();
+        let envelope_json = row.envelope_json.as_deref();
+        let (title, envelope) = revision_fields(
+            payload_json.unwrap_or_default(),
+            envelope_json.unwrap_or_default(),
+        );
         let (evidence, evidence_truncated, other_scene_ids) =
             scene_evidence(&envelope, &scene_source_key);
-
-        let eligibility = read_revision_static_eligibility(
-            conn,
-            project_id,
-            &StaticEligibilityInput {
-                revision_id: &row.revision_id,
-                proposal_id: &row.proposal_id,
-                envelope_json: &row.envelope_json,
-                envelope_digest: row.envelope_digest.as_deref(),
-                payload_json: &row.payload_json,
-            },
-            authority.as_ref(),
-        )?;
-
-        let context = plan_contexts
-            .entry(row.proposal_set_id.clone())
-            .or_insert_with(|| {
-                BulkApprovalContext::new(
-                    project_id,
-                    &row.run_id,
-                    &row.proposal_set_id,
-                    PlanSource::Verify,
-                )
-            });
-        let probable_duplicate =
-            match sealed_probable_duplicate(conn, context, &row.proposal_key, title.as_deref()) {
-                None => SceneProposalDuplicateSuspicion::Unknown,
-                Some(true) => SceneProposalDuplicateSuspicion::Probable,
-                Some(false) => SceneProposalDuplicateSuspicion::None,
-            };
 
         let chronicle_state = if applied.contains(&row.proposal_id) {
             SceneProposalChronicleState::Applied
         } else {
-            hint_targets.include(
-                items.len(),
-                &row.proposal_id,
-                &row.run_id,
-                title.as_deref(),
-                &envelope,
-            );
             SceneProposalChronicleState::NotApplied
+        };
+        // Eligibility rereads both columns. Keep partial display data out of all judgements.
+        let (eligibility, probable_duplicate) = if let (Some(payload_json), Some(envelope_json)) =
+            (payload_json, envelope_json)
+        {
+            let eligibility = read_revision_static_eligibility(
+                conn,
+                project_id,
+                &StaticEligibilityInput {
+                    revision_id: &row.revision_id,
+                    proposal_id: &row.proposal_id,
+                    envelope_json,
+                    envelope_digest: row.envelope_digest.as_deref(),
+                    payload_json,
+                },
+                authority.as_ref(),
+            )?;
+            let context = plan_contexts
+                .entry(row.proposal_set_id.clone())
+                .or_insert_with(|| {
+                    BulkApprovalContext::new(
+                        project_id,
+                        &row.run_id,
+                        &row.proposal_set_id,
+                        PlanSource::Verify,
+                    )
+                });
+            let duplicate =
+                match sealed_probable_duplicate(conn, context, &row.proposal_key, title.as_deref())
+                {
+                    None => SceneProposalDuplicateSuspicion::Unknown,
+                    Some(true) => SceneProposalDuplicateSuspicion::Probable,
+                    Some(false) => SceneProposalDuplicateSuspicion::None,
+                };
+            if chronicle_state == SceneProposalChronicleState::NotApplied {
+                hint_targets.include(
+                    items.len(),
+                    &row.proposal_id,
+                    &row.run_id,
+                    title.as_deref(),
+                    &envelope,
+                );
+            }
+            (eligibility, duplicate)
+        } else {
+            (
+                RevisionStaticEligibility {
+                    source: RevisionSourceState::Unknown,
+                    reasons: vec![RevisionEligibilityReason::MembershipUnavailable],
+                },
+                SceneProposalDuplicateSuspicion::Unknown,
+            )
         };
         items.push(SceneProposalItem {
             redecide: statuses

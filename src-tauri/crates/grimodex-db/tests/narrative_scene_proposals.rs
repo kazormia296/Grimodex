@@ -896,6 +896,51 @@ fn insert_unreadable_event_ids(db: &Database, project: &str, title: &str) {
     .expect("seed events with NULL and invalid UTF-8 ids");
 }
 
+fn seed_unreadable_event_titles(db: &Database, project: &str) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO events (id, project_id, title)
+             VALUES ('text', ?1, CAST(X'FF' AS TEXT)), ('blob', ?1, CAST(?2 AS BLOB))",
+            [project, SIGNAL],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    seed_import(db, "import", OTHER_RUN, "text", SIGNAL, None);
+    let evidence = envelope(json!([signal_quote(db)]));
+    seed_import(db, "quote", OTHER_RUN, "blob", "Other", Some(&evidence));
+    seed_same(db, "previous", OTHER_RUN, SIGNAL, None, "text");
+}
+
+#[test]
+fn broken_row_event_titles_skip_only_the_current_title_match() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    insert_event(&db, fixture.project(), "valid", SIGNAL);
+    seed_unreadable_event_titles(&db, fixture.project());
+    assert_eq!(
+        signal_hints(&db, &fixture, "mw-scene-1"),
+        json!([
+            {"eventId":"text", "reasons":["same-imported-title", "previously-same"]},
+            {"eventId":"blob", "reasons":["same-quote"]},
+            {"eventId":"valid", "reasons":["same-title"]}
+        ])
+    );
+}
+
+#[test]
+fn broken_row_event_titles_allow_hint_based_decisions() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let project = fixture.project();
+    let page = list(&db, project, "mw-scene-1", None, None);
+    let item = item_titled(&page, SIGNAL);
+    seed_unreadable_event_titles(&db, project);
+    for event in ["text", "blob"] {
+        narrative_extraction_append_human_decision(&db, same_answer(item, project, event)).unwrap();
+    }
+}
+
 #[test]
 fn same_answer_unreadable_event_ids_leave_hints_unchanged_without_previous_answers() {
     let fixture = Fixture::multi_window();
@@ -1092,6 +1137,120 @@ fn seed_extra_proposal(db: &Database, fixture: &Fixture, evidence: &str) {
         Ok(())
     })
     .expect("seed current revision with mixed evidence");
+}
+
+#[test]
+fn broken_row_object_evidence_does_not_consume_a_page_slot_or_cursor() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let object = envelope(json!({"a": {"sourceKey": "project:scene:mw-scene-1"}}));
+    seed_extra_proposal(&db, &fixture, &object);
+    seed_proposal(&db, "!first", SIGNAL, Some(&object));
+    execute_sql(
+        &db,
+        "INSERT INTO narrative_dependency_edges
+            (id,project_id,consumer_kind,consumer_key,source_object_identity,created_at)
+         SELECT '!first',project_id,consumer_kind,'!first-current',source_object_identity,created_at
+           FROM narrative_dependency_edges WHERE id='extra'",
+    );
+    let page = list(&db, fixture.project(), "mw-scene-1", None, Some(1));
+    assert_eq!(page.limit, 1);
+    assert_eq!(titles(&page), [SIGNAL]);
+    assert_eq!(page.next_cursor, None);
+}
+
+fn check_unreadable_revision(bad_payload: bool) {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let project = fixture.project();
+    let (proposal, _) = proposal_titled(&db, SAME_RUN);
+    insert_event(&db, project, "valid", SIGNAL);
+    insert_event(&db, project, "other", SAME_RUN);
+    let before = list(&db, project, "mw-scene-1", None, None);
+    let original = item_titled(&before, SIGNAL);
+    let evidence = json!({"schemaVersion": 2, "effectiveMaterialBasis": {"evidenceSet": [
+        {"sourceKey":"project:scene:mw-scene-1", "quote":"here"},
+        {"sourceKey":"project:scene:mw-scene-3"}
+    ]}})
+    .to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO narrative_proposal_revisions
+                (id,proposal_id,revision_number,origin_kind,payload_json,reconciliation_envelope_json,created_at,created_by)
+             VALUES ('broken',?1,99,'enveloped',
+                     CASE WHEN ?2 THEN CAST(X'7B227469746C65223A22FF227D' AS TEXT)
+                          ELSE json_object('title',?3) END,
+                     CASE WHEN ?2 THEN ?4 ELSE replace(?4,'here',CAST(X'FF' AS TEXT)) END,
+                     '2','test')",
+            rusqlite::params![proposal, bad_payload, SAME_RUN, evidence],
+        )?;
+        conn.execute(
+            "UPDATE narrative_proposals SET current_revision_id='broken', status='held' WHERE id=?1",
+            [&proposal],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_dependency_edges
+                (id,project_id,consumer_kind,consumer_key,source_object_identity,created_at)
+             VALUES ('broken',?1,'proposal-revision','broken','project:scene:mw-scene-1','1')",
+            [project],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let page = list(&db, project, "mw-scene-1", None, None);
+    assert_eq!(page.items.len(), 2);
+    let good = item_titled(&page, SIGNAL);
+    assert!(!good.evidence.is_empty());
+    assert_eq!(json!(good.evidence), json!(original.evidence));
+    assert_eq!(
+        json!(good)["existingEvents"],
+        json!([{"eventId":"valid", "reasons":["same-title"]}])
+    );
+    eprintln!(
+        "healthy proposal duplicate: {:?} -> {:?}",
+        original.probable_duplicate, good.probable_duplicate
+    );
+    let broken = page
+        .items
+        .iter()
+        .find(|i| i.proposal_id == proposal)
+        .unwrap();
+    assert_eq!(broken.revision_id, "broken");
+    assert_eq!(broken.title.as_deref(), (!bad_payload).then_some(SAME_RUN));
+    assert!(!broken.evidence_truncated);
+    if bad_payload {
+        assert_eq!(broken.evidence.len(), 1);
+        assert_eq!(broken.evidence[0].quote, "here");
+        assert_eq!(broken.other_scene_ids, ["mw-scene-3"]);
+    } else {
+        assert!(broken.evidence.is_empty());
+        assert!(broken.other_scene_ids.is_empty());
+    }
+    assert_eq!(broken.source_state, SceneProposalSourceState::Unknown);
+    assert!(!broken.related_use.likely);
+    assert_eq!(broken.related_use.reasons, ["material-unavailable"]);
+    assert_eq!(
+        broken.probable_duplicate,
+        SceneProposalDuplicateSuspicion::Unknown
+    );
+    assert!(broken.existing_events.is_empty());
+    assert_eq!(broken.review_state, SceneProposalReviewState::Held);
+    assert_eq!(
+        broken.chronicle_state,
+        SceneProposalChronicleState::NotApplied
+    );
+    assert_eq!(broken.redecide.reapproval.reason, Some("no-application"));
+}
+
+#[test]
+fn broken_row_unreadable_payload_keeps_evidence_and_healthy_peer() {
+    check_unreadable_revision(true);
+}
+
+#[test]
+fn broken_row_unreadable_envelope_keeps_title_and_healthy_peer() {
+    check_unreadable_revision(false);
 }
 
 #[test]
