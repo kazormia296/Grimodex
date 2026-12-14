@@ -907,9 +907,15 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// Version 53 extends the immutable identity rule CHECKs (DR-M3-50).
 /// v54 は構造の健全性の現在状態と変更履歴を追加する。
 /// v55 は Codex の自前 FTS と dirty 表を追加する。
+/// v56 は Codex の状態履歴と専用の写しを追加する。
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
-    Ok(SCHEMA_VERSION == 55
-        && has_v55_codex_fts(conn)?
+    Ok(SCHEMA_VERSION == 56
+        && crate::codex_state_storage::has_v56_codex_state_storage(conn)?
+        && has_v55_schema_checkpoint_invariants(conn)?)
+}
+
+pub fn has_v55_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(has_v55_codex_fts(conn)?
         && has_v54_structure_health_storage(conn)?
         && has_v53_common_invariants(conn)?)
 }

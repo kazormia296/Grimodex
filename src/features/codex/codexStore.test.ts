@@ -837,7 +837,7 @@ describe("codexStore", () => {
         "default-project",
         mockEntry.id,
         edits,
-        { baseVersion: 3 },
+        { baseVersion: 3, preexistingDraft: true },
       );
       await useGlobalHistoryStore.getState().undo();
       expect(mockUpdateCodexEntry).toHaveBeenLastCalledWith(
@@ -848,7 +848,11 @@ describe("codexStore", () => {
       );
     });
 
-    it.each([{ type: "location", summary: "新要約" }, { type: "location" }])(
+    it.each([
+      { type: "location", summary: "新要約" },
+      { type: "location" },
+      { summary: "新要約" },
+    ])(
       "読み直した行が先の版なら書いた版と送った値を返す: %o",
       async (edits) => {
         const seen = { version: 3, type: "character", summary: "旧要約" };
@@ -872,6 +876,7 @@ describe("codexStore", () => {
       await expect(
         saveEntry(mockEntry.id, { type: "location" }, seen),
       ).resolves.toEqual({ status: "failed" });
+      expect(mockGetCodexEntry).not.toHaveBeenCalled();
       expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
     });
 
@@ -901,7 +906,7 @@ describe("codexStore", () => {
         "default-project",
         "codex-1",
         { type: "location", summary: "新しい要約" },
-        { baseVersion: 7 },
+        { baseVersion: 7, preexistingDraft: true },
       );
       expect(useCodexStore.getState().entries[0]).toEqual(updated);
       expect(useCodexStore.getState().selectedEntry).toEqual(updated);
@@ -1183,7 +1188,7 @@ describe("codexStore", () => {
         status: "conflict",
       });
 
-      expect(conflictHandler).toHaveBeenCalledWith("codex-1");
+      expect(conflictHandler).not.toHaveBeenCalled();
       expect(useCodexStore.getState().entries).toEqual([before]);
       expect(useCodexStore.getState().selectedEntry).toEqual(before);
       expect(useCodexStore.getState().completionTargets).toEqual([
@@ -1364,6 +1369,16 @@ describe("codexStore", () => {
       mockCreateCodexEntry.mockReset();
       mockUpdateCodexEntry.mockReset();
       mockDeleteCodexEntry.mockReset();
+    });
+
+    it("概要の null と空文字を更新履歴で区別する", async () => {
+      row = { ...row!, summary: null };
+      useCodexStore.setState({ entries: [row], selectedEntry: row });
+      await useCodexStore.getState().update("codex-1", { summary: "" });
+      await replay("undo");
+      expect(row?.summary).toBeNull();
+      await replay("redo");
+      expect(row?.summary).toBe("");
     });
 
     it("A・B の取り消しとやり直しを続け、往復できる", async () => {

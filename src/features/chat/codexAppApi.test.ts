@@ -188,12 +188,15 @@ describe("codexAppApi", () => {
       sessionId: "s1",
       expectedWorkspacePath: "/workspace/one",
     });
-    await setCodexSessionThreadName({
-      projectId: "p1",
-      sessionId: "s1",
-      expectedWorkspacePath: "/workspace/one",
-      name: "Renamed",
-    });
+    await setCodexSessionThreadName(
+      {
+        projectId: "p1",
+        sessionId: "s1",
+        expectedWorkspacePath: "/workspace/one",
+        name: "Renamed",
+      },
+      () => true,
+    );
 
     expect(invokeMock).toHaveBeenNthCalledWith(
       1,
@@ -204,12 +207,17 @@ describe("codexAppApi", () => {
         expectedWorkspacePath: "/workspace/one",
       },
     );
-    expect(invokeMock).toHaveBeenNthCalledWith(2, "codex_app_set_thread_name", {
-      projectId: "p1",
-      sessionId: "s1",
-      expectedWorkspacePath: "/workspace/one",
-      name: "Renamed",
-    });
+    expect(invokeMock).toHaveBeenNthCalledWith(
+      2,
+      "codex_app_set_thread_name",
+      {
+        projectId: "p1",
+        sessionId: "s1",
+        expectedWorkspacePath: "/workspace/one",
+        name: "Renamed",
+      },
+      { allow: expect.any(Function), cancelledValue: undefined },
+    );
   });
 
   it("fails closed before Codex start when the audit workspace authority changed", async () => {

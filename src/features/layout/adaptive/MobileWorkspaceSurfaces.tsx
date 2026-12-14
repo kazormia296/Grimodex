@@ -319,7 +319,8 @@ function ConnectedCodexSurface() {
         id: entry.id,
         name: entry.name,
         type: entry.type,
-        summary: entry.summary ?? undefined,
+        version: entry.version,
+        summary: entry.summary,
       })),
     [visibleEntries],
   );
@@ -343,17 +344,12 @@ function ConnectedCodexSurface() {
         clearPendingEntry();
         setSelectedEntry(null);
       }}
-      onSaveEntry={async (entryId, edits) => {
-        if (!canEditEntry(entryId)) return false;
-        const state = useCodexStore.getState();
-        const row =
-          state.entries.find((entry) => entry.id === entryId) ??
-          (state.selectedEntry?.id === entryId ? state.selectedEntry : null);
-        if (!row) return false;
-        const { version, type, summary } = row;
-        const seen = { version, type, summary };
-        const result = await saveTypeAndSummary(entryId, edits, seen);
-        return result.status === "saved";
+      onLoadEntry={async (entryId) =>
+        projectId ? getCodexEntry(projectId, entryId) : undefined
+      }
+      onSaveEntry={async (entryId, edits, seen, keep) => {
+        if (!canEditEntry(entryId)) return { status: "failed" };
+        return saveTypeAndSummary(entryId, edits, seen, keep);
       }}
       readOnly={!canEditSelected}
     />

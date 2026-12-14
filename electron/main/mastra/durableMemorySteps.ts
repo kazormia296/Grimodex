@@ -15,7 +15,9 @@ export function createDurableMemorySteps(
   backend: ScopedMemoryBackend,
   identity: MemoryStepIdentity,
   signal: AbortSignal,
+  providerIdsBySdkId: ReadonlyMap<string, string>,
 ) {
+  const providerId = (id: string) => providerIdsBySdkId.get(id) ?? id;
   let expected: AgentWireToolUse[] = [];
   let failure: Error | undefined;
   const sources = new Map<
@@ -72,7 +74,7 @@ export function createDurableMemorySteps(
         )
           throw new Error("MASTRA_MEMORY_STEP_MISMATCH");
         const results = new Map(
-          step.toolResults.map((result) => [result.id, result]),
+          step.toolResults.map((result) => [providerId(result.id), result]),
         );
         const parts = (message.content.parts ?? [])
           .flatMap((part) =>
@@ -85,7 +87,8 @@ export function createDurableMemorySteps(
           .slice(-expected.length);
         const calls: MemoryStepCall[] = expected.map(({ id, name, input }) => {
           const part = parts.find(
-            (item) => item.toolCallId === id && item.toolName === name,
+            (item) =>
+              providerId(item.toolCallId) === id && item.toolName === name,
           );
           const source = sources.get(id);
           const completed = results.get(id);

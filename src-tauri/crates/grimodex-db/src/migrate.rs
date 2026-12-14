@@ -1,8 +1,8 @@
 use anyhow::Context;
 use grimodex_core::workspace_schema::{
     codex_fts_has_entry_id, has_current_schema_checkpoint_invariants, has_v53_common_invariants,
-    has_v54_schema_checkpoint_invariants, has_v55_codex_fts, CODEX_FTS_DIRTY_TRIGGERS,
-    LEGACY_CODEX_FTS_TRIGGERS, STRUCTURE_HEALTH_V54_DDL,
+    has_v54_schema_checkpoint_invariants, has_v55_codex_fts, has_v55_schema_checkpoint_invariants,
+    CODEX_FTS_DIRTY_TRIGGERS, LEGACY_CODEX_FTS_TRIGGERS, STRUCTURE_HEALTH_V54_DDL,
 };
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use std::time::Duration;
@@ -521,7 +521,7 @@ impl Database {
 
     /// Restore preflight operates on a disposable copy and must retain the
     /// historical full idempotent migration as its schema-compatibility probe.
-    /// 健全な v53/v54 の版上げは、退避コピーでも差分の移行だけで行う。
+    /// 健全な v53〜v55 の版上げは、退避コピーでも差分の移行だけで行う。
     /// Normal workspace open uses `migrate()` so current schemas stay on the
     /// read-only fast path.
     pub(crate) fn migrate_for_restore_preflight(&self) -> anyhow::Result<()> {
@@ -579,10 +579,11 @@ impl Database {
             }
         }
 
-        if (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
+        if (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
+            || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
             || (current == 53 && has_v53_common_invariants(&conn)?)
         {
-            // 健全な v53/v54 では既存行に触れる旧 migration を通らない。
+            // 健全な v53〜v55 では既存行に触れる旧 migration を通らない。
             let upgrade = conn.savepoint()?;
             Self::finish_schema_upgrade(&upgrade)?;
             upgrade.commit()?;
@@ -5063,7 +5064,8 @@ impl Database {
             crate::codex_fts::create_codex_fts_schema(conn)?;
             crate::codex_fts::rebuild_codex_fts(conn)?;
         }
-        // Install the per-table clock triggers last, including codex_fts_dirty.
+        conn.execute_batch(grimodex_core::codex_state_storage::CODEX_STATE_V56_DDL)?;
+        // Install the per-table clock triggers after all schema additions.
         crate::write_clock::install_write_clock_in_tx(conn)?;
         anyhow::ensure!(
             has_current_schema_checkpoint_invariants(conn)?,
@@ -11057,6 +11059,178 @@ mod tests {
         Ok(objects)
     }
 
+    fn codex_state_v55() -> anyhow::Result<Database> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "DROP TABLE codex_state_changes;
+                 DROP TABLE codex_state_captures;
+                 PRAGMA user_version = 55;",
+            )?;
+            assert!(has_v55_schema_checkpoint_invariants(conn)?);
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        Ok(db)
+    }
+
+    fn assert_empty_v56(conn: &Connection) -> anyhow::Result<()> {
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+            56
+        );
+        assert!(has_current_schema_checkpoint_invariants(conn)?);
+        for table in ["codex_state_changes", "codex_state_captures"] {
+            assert!(!conn
+                .prepare(&format!("SELECT 1 FROM {table}"))?
+                .exists([])?);
+            let triggers = conn
+                .prepare(
+                    "SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name=?1
+                 AND name GLOB 'grimodex_clock_*' ORDER BY name",
+                )?
+                .query_map([table], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(triggers.len(), 3);
+            for event in ["DELETE", "INSERT", "UPDATE"] {
+                assert!(triggers
+                    .iter()
+                    .any(|sql| sql.contains(&format!("AFTER {event} ON"))));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_state_v56_reopen_is_read_only_and_requires_all_clocks() -> anyhow::Result<()> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        db.with_conn(assert_empty_v56)?;
+        db.with_conn(|conn| Ok(conn.execute_batch("PRAGMA query_only=ON")?))?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "PRAGMA query_only=OFF; DROP TRIGGER grimodex_clock_codex_state_changes_au",
+            )?;
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(assert_empty_v56)
+    }
+
+    #[test]
+    fn codex_state_v55_upgrade_preserves_existing_rows_indexes_and_pending_dirty(
+    ) -> anyhow::Result<()> {
+        for restore in [false, true] {
+            let db = codex_state_v55()?;
+            let before = db.with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO projects(id, language) VALUES ('p', 'en');
+                     INSERT INTO codex_entries(id, project_id, type, name) VALUES ('e','p','character','original');",
+                )?;
+                crate::codex_fts::flush_codex_fts_dirty(conn)?;
+                conn.execute_batch("UPDATE codex_entries SET name='pending' WHERE id='e'")?;
+                Ok(conn.total_changes())
+            })?;
+            if restore {
+                db.migrate_for_restore_preflight()?;
+            } else {
+                db.migrate()?;
+            }
+            db.with_conn(|conn| {
+                assert_empty_v56(conn)?;
+                assert_eq!(conn.total_changes(), before, "旧データ修復を再実行しない");
+                for (table, column, value) in [
+                    ("codex_entries", "name", "pending"),
+                    ("codex_fts", "name", "original"),
+                    ("codex_fts_en", "name", "original"),
+                    ("codex_fts_dirty", "entry_id", "e"),
+                ] {
+                    let rows = conn
+                        .prepare(&format!("SELECT {column} FROM {table}"))?
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    assert_eq!(rows, [value], "{table}");
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_state_v55_upgrade_rolls_back_and_retries() -> anyhow::Result<()> {
+        #[derive(Clone, Copy)]
+        enum Failure {
+            Shape,
+            Clock,
+            Stamp,
+        }
+        for failure in [Failure::Shape, Failure::Clock, Failure::Stamp] {
+            let db = codex_state_v55()?;
+            let before = db.with_conn_mut(|conn| {
+                if matches!(failure, Failure::Shape) {
+                    conn.execute_batch(
+                        "CREATE TABLE codex_state_captures(old TEXT);
+                                        INSERT INTO codex_state_captures VALUES ('keep')",
+                    )?;
+                    crate::write_clock::install_write_clock_in_tx(conn)?;
+                }
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    match (failure, ctx.action) {
+                        (
+                            Failure::Clock,
+                            AuthAction::CreateTrigger {
+                                trigger_name: "grimodex_clock_codex_state_changes_au",
+                                ..
+                            },
+                        )
+                        | (
+                            Failure::Stamp,
+                            AuthAction::Pragma {
+                                pragma_name: "user_version",
+                                pragma_value: Some("56"),
+                            },
+                        ) => Authorization::Deny,
+                        _ => Authorization::Allow,
+                    }
+                }))?;
+                sqlite_schema_objects(conn)
+            })?;
+            let error = db.migrate().expect_err("移行途中の失敗");
+            if matches!(failure, Failure::Shape) {
+                assert!(error.to_string().contains("schema invariants"), "{error:#}");
+            } else {
+                assert_eq!(
+                    error
+                        .downcast_ref::<rusqlite::Error>()
+                        .and_then(|e| e.sqlite_error_code()),
+                    Some(ErrorCode::AuthorizationForStatementDenied),
+                    "{error:#}"
+                );
+            }
+            db.with_conn_mut(|conn| {
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+                assert!(conn.is_autocommit());
+                assert_eq!(
+                    conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+                    55
+                );
+                assert_eq!(sqlite_schema_objects(conn)?, before);
+                if matches!(failure, Failure::Shape) {
+                    assert!(conn
+                        .prepare("SELECT 1 FROM codex_state_captures WHERE old='keep'")?
+                        .exists([])?);
+                    conn.execute_batch("DROP TABLE codex_state_captures")?;
+                }
+                Ok(())
+            })?;
+            db.migrate()?;
+            db.with_conn(assert_empty_v56)?;
+        }
+        Ok(())
+    }
+
     fn codex_fts_populated_v54() -> anyhow::Result<Database> {
         let db = Database::new(std::path::Path::new(":memory:"))?;
         db.migrate()?;
@@ -11082,7 +11256,9 @@ mod tests {
                 crate::write_clock::install_write_clock_in_tx(conn)?;
             }
             conn.execute_batch(
-                "PRAGMA user_version = 54;
+                "DROP TABLE codex_state_changes;
+                 DROP TABLE codex_state_captures;
+                 PRAGMA user_version = 54;
                  INSERT INTO projects(id, language) VALUES ('ja-test', 'ja'), ('en-test', 'en-US');
                  INSERT INTO codex_entries(id, project_id, type, name) VALUES
                      ('ja-entry', 'ja-test', 'character', '検索テスト'),
@@ -11093,33 +11269,42 @@ mod tests {
         Ok(db)
     }
 
-    fn codex_fts_assert_v55(conn: &Connection) -> anyhow::Result<()> {
-        assert_eq!(
-            conn.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?,
-            55
-        );
-        assert!(has_current_schema_checkpoint_invariants(conn)?);
+    fn codex_fts_assert_v56(conn: &Connection) -> anyhow::Result<()> {
+        assert_empty_v56(conn)?;
         assert!(!crate::codex_fts::codex_fts_pending(conn)?);
         Ok(())
     }
 
     #[test]
-    fn codex_fts_seed_migrates_to_v55() -> anyhow::Result<()> {
+    fn codex_fts_seed_migrates_to_v56() -> anyhow::Result<()> {
         let db = Database::new(std::path::Path::new(":memory:"))?;
         db.with_conn(|conn| {
             conn.execute_batch(include_str!("../../../../scripts/schema-seed-ja.sql"))?;
             Ok(())
         })?;
         db.migrate()?;
-        db.with_conn(codex_fts_assert_v55)
+        db.with_conn(codex_fts_assert_v56)
     }
 
     #[test]
-    fn codex_fts_v54_migrates_and_v55_reopen_preserves_schema() -> anyhow::Result<()> {
-        for restore in [false, true] {
+    fn codex_fts_v53_v54_migrate_and_v56_reopen_preserves_schema() -> anyhow::Result<()> {
+        for (version, restore) in [(53, false), (53, true), (54, false), (54, true)] {
             let db = codex_fts_populated_v54()?;
             db.with_conn(|conn| {
-                assert!(has_v54_schema_checkpoint_invariants(conn)?);
+                if version == 53 {
+                    conn.execute_batch(
+                        "DROP TABLE narrative_structure_health_changes;
+                                        DROP TABLE narrative_structure_health_findings;
+                                        PRAGMA user_version = 53;",
+                    )?;
+                    assert!(
+                        grimodex_core::workspace_schema::has_v53_schema_checkpoint_invariants(
+                            conn
+                        )?
+                    );
+                } else {
+                    assert!(has_v54_schema_checkpoint_invariants(conn)?);
+                }
                 conn.execute_batch(
                     "INSERT INTO codex_entries(id, project_id, type, name) VALUES
                        ('ja-alt', 'ja-test', 'character', '検索テスト 別の項目'),
@@ -11151,7 +11336,7 @@ mod tests {
             } else {
                 db.migrate()?;
             }
-            db.with_conn(codex_fts_assert_v55)?;
+            db.with_conn(codex_fts_assert_v56)?;
             assert_eq!(matches("id", "entry_id")?, expected);
             let before = db.with_conn(sqlite_schema_objects)?;
             db.migrate()?;
@@ -11214,7 +11399,7 @@ mod tests {
             Ok(())
         })?;
         db.migrate()?;
-        db.with_conn(codex_fts_assert_v55)
+        db.with_conn(codex_fts_assert_v56)
     }
 
     #[test]

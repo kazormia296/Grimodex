@@ -6,6 +6,7 @@
  * registry / window-state store は windows.ts のモジュール状態のため、
  * このファイル内の it は上から順に 1 本のライフサイクルとして進む。
  */
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +18,9 @@ import { IPC } from "../shared/ipcContract.js";
 
 const userDataDir = mkdtempSync(path.join(os.tmpdir(), "grim-windows-panel-"));
 
+const ipcMain = new EventEmitter();
+const ipcRenderer = Object.assign(new EventEmitter(), { send: vi.fn() });
+const exposeInMainWorld = vi.fn();
 let nextWebContentsId = 1;
 
 type Handler = (...args: unknown[]) => void;
@@ -43,11 +47,15 @@ class FakeBrowserWindow {
   });
   loadURL = vi.fn((url: string) => {
     this.loadedUrl = url;
+    for (const [event, handler] of this.webContents.on.mock.calls) {
+      if (event === "did-navigate") handler();
+    }
     return Promise.resolve();
   });
 
   webContents = {
     id: nextWebContentsId++,
+    mainFrame: { detached: false },
     send: vi.fn(),
     on: vi.fn(),
     getURL: () => this.loadedUrl ?? "",
@@ -133,7 +141,9 @@ vi.mock("electron", () => ({
     isPackaged: false,
   },
   BrowserWindow: FakeBrowserWindow,
-  ipcMain: { on: vi.fn() },
+  ipcMain,
+  ipcRenderer,
+  contextBridge: { exposeInMainWorld },
   Menu: {
     setApplicationMenu: vi.fn(),
     buildFromTemplate: vi.fn(),
@@ -419,6 +429,41 @@ describe("openPanelWindow / focusPanelWindow（§6.5）", () => {
     expect(reopened.focus).not.toHaveBeenCalled();
   });
 
+  it("切替中は別窓の許可では閉じず、本人の veto 後の再要求と許可で閉じる", async () => {
+    const main = createMainWindow().webContents;
+    openPanelWindow("panel-notes", {});
+    const panel = FakeBrowserWindow.instances.at(-1)!;
+    const sender = panel.webContents;
+    const event = { sender, senderFrame: sender.mainFrame };
+    ipcMain.emit(IPC.closeHandlerChanged, event, 1);
+
+    const closed = panelWindowControl.close("panel-notes", 1000);
+    const first = { phase: "request", requestId: expect.any(Number) };
+    expect(sender.send).toHaveBeenCalledExactlyOnceWith(
+      IPC.closeRequested,
+      first,
+    );
+    const request = sender.send.mock.calls[0][1];
+    ipcMain.emit(
+      IPC.closeReply,
+      { sender: main, senderFrame: main.mainFrame },
+      { ...request, veto: false },
+    );
+    expect(hasPanelWindow("panel-notes")).toBe(true);
+    ipcMain.emit(IPC.closeReply, event, { ...request, veto: true });
+    expect(hasPanelWindow("panel-notes")).toBe(true);
+
+    panel.close();
+    expect(sender.send).toHaveBeenNthCalledWith(2, IPC.closeRequested, first);
+    const next = sender.send.mock.calls[1][1];
+    expect(next.requestId).not.toBe(request.requestId);
+    ipcMain.emit(IPC.closeReply, event, { ...request, veto: false });
+    expect(hasPanelWindow("panel-notes")).toBe(true);
+    ipcMain.emit(IPC.closeReply, event, { ...next, veto: false });
+    await expect(closed).resolves.toBe(true);
+    expect(hasPanelWindow("panel-notes")).toBe(false);
+  });
+
   it("主窓は別窓として扱わない（DR-JF-14）", () => {
     const main = createMainWindow() as unknown as FakeBrowserWindow;
     expect(panelWindowControl.panelLabelOf(main)).toBeNull();
@@ -450,5 +495,136 @@ describe("openPanelWindow / focusPanelWindow（§6.5）", () => {
     panelWindowControl.reopen("panel-map");
 
     expect(FakeBrowserWindow.instances).toHaveLength(before);
+  });
+});
+
+// 1 文書ごとに preload を読み直し、登録数と返信を同じ IPC で windows.ts に戻す。
+async function connectPreload(win: FakeBrowserWindow, veto: () => boolean) {
+  vi.resetModules();
+  ipcRenderer.removeAllListeners();
+  const sender = win.webContents;
+  sender.send.mockImplementation((channel: string, ...args: unknown[]) => {
+    ipcRenderer.emit(channel, {}, ...structuredClone(args));
+  });
+  ipcRenderer.send.mockImplementation((channel: string, ...args: unknown[]) => {
+    ipcMain.emit(
+      channel,
+      { sender, senderFrame: sender.mainFrame },
+      ...structuredClone(args),
+    );
+  });
+  await import("../preload/index.js");
+  const bridge = exposeInMainWorld.mock.calls.at(-1)![1];
+  bridge.windowControls.onCloseRequested(veto);
+}
+
+describe("終了の問い合わせ（windows.ts ↔ preload）", () => {
+  it.each([
+    ["主窓", false],
+    ["主窓", true],
+    ["切替中のパネル", false],
+    ["切替中のパネル", true],
+  ] as const)(
+    "%s（再読込 %s）: veto は満了後も残り、再要求の許可は即閉じる",
+    async (kind, reload) => {
+      const panel = kind !== "主窓";
+      if (panel) openPanelWindow("panel-roundtrip", {});
+      else createMainWindow();
+      const win = FakeBrowserWindow.instances.at(-1)!;
+      if (reload) {
+        const previous = vi.fn(() => false);
+        await connectPreload(win, previous);
+        await win.loadURL(win.loadedUrl!);
+      }
+      const veto = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+      await connectPreload(win, veto);
+      vi.useFakeTimers();
+      try {
+        const closed = panel
+          ? panelWindowControl.close("panel-roundtrip", 10000)
+          : win.close();
+        expect(veto).toHaveBeenCalledExactlyOnceWith();
+        vi.advanceTimersByTime(1501);
+        expect(win.isDestroyed()).toBe(false);
+        win.close();
+        expect(veto).toHaveBeenCalledTimes(2);
+        expect(win.isDestroyed()).toBe(true);
+        if (panel) await expect(closed).resolves.toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  function pendingPanel(label: string) {
+    openPanelWindow(label, {});
+    const win = FakeBrowserWindow.instances.at(-1)!;
+    const sender = win.webContents;
+    const event = { sender, senderFrame: sender.mainFrame };
+    ipcMain.emit(IPC.closeHandlerChanged, event, 1);
+    win.close();
+    const reply = { ...sender.send.mock.calls[0][1], veto: false };
+    return { win, event, reply };
+  }
+
+  it("不正な形・別番号・主文書以外の返事では待機を消費しない", () => {
+    const { win, event, reply } = pendingPanel("panel-invalid");
+    const { requestId, phase } = reply;
+    for (const payload of [
+      null,
+      [],
+      {},
+      { veto: false },
+      { requestId, phase },
+      { ...reply, veto: "false" },
+      { ...reply, requestId: String(requestId) },
+      { ...reply, requestId: requestId + 1 },
+      { ...reply, phase: "unknown" },
+      { ...reply, extra: true },
+      { ...reply, phase: null, veto: true },
+    ]) {
+      ipcMain.emit(IPC.closeReply, event, payload);
+      expect(win.isDestroyed()).toBe(false);
+    }
+    ipcMain.emit(IPC.closeReply, event, reply, false);
+    ipcMain.emit(IPC.closeReply, { ...event, senderFrame: null }, reply);
+    ipcMain.emit(
+      IPC.closeReply,
+      { ...event, senderFrame: { detached: false } },
+      reply,
+    );
+    event.senderFrame.detached = true;
+    ipcMain.emit(IPC.closeReply, event, reply);
+    event.senderFrame.detached = false;
+    expect(win.isDestroyed()).toBe(false);
+    ipcMain.emit(IPC.closeReply, event, reply);
+    expect(win.isDestroyed()).toBe(true);
+  });
+
+  it("同時に待つ別窓の番号ではどちらも閉じない", () => {
+    const a = pendingPanel("panel-a");
+    const b = pendingPanel("panel-b");
+    ipcMain.emit(IPC.closeReply, b.event, a.reply);
+    expect(a.win.isDestroyed()).toBe(false);
+    expect(b.win.isDestroyed()).toBe(false);
+    for (const { win, event, reply } of [a, b]) {
+      ipcMain.emit(IPC.closeReply, event, reply);
+      expect(win.isDestroyed()).toBe(true);
+    }
+  });
+
+  it("同じ主フレームでも文書が交替したら旧要求への返事を捨て、無応答の期限で閉じる", async () => {
+    vi.useFakeTimers();
+    try {
+      const { win, event, reply } = pendingPanel("panel-navigate");
+      await win.loadURL(win.loadedUrl!);
+      ipcMain.emit(IPC.closeReply, event, reply);
+      vi.advanceTimersByTime(1499);
+      expect(win.isDestroyed()).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(win.isDestroyed()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

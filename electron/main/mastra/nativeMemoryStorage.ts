@@ -1,3 +1,4 @@
+import type { MastraDBMessage } from "@mastra/core/agent";
 import {
   assertActiveObservationsApplied,
   MemoryStorage,
@@ -176,6 +177,25 @@ export class NativeMemoryStorage extends MemoryStorage {
   private readonly replySeedDigests = new Map<string, string>();
   private readonly cursorGenerations = new Map<string, string>();
 
+  private providerContent(content?: MastraDBMessage["content"]) {
+    const ids = this.providerIdsBySdkId;
+    if (!ids || !content) return content;
+    const project = <T extends { toolCallId: string }>(call: T) => ({
+      ...call,
+      toolCallId: ids.get(call.toolCallId) ?? call.toolCallId,
+    });
+    const copy = { ...content };
+    if (content.parts)
+      copy.parts = content.parts.map((part) =>
+        part.type === "tool-invocation"
+          ? { ...part, toolInvocation: project(part.toolInvocation) }
+          : part,
+      );
+    if (content.toolInvocations)
+      copy.toolInvocations = content.toolInvocations.map(project);
+    return copy;
+  }
+
   private observationMessageHints(
     messageId: string,
     threadId: string | undefined,
@@ -216,7 +236,22 @@ export class NativeMemoryStorage extends MemoryStorage {
   }
 
   private decodeMessages<T>(wire: string): T {
+    const ids = this.providerIdsBySdkId;
+    const reserve = (call: unknown) => {
+      const id = isRecord(call) && call.toolCallId;
+      if (typeof id === "string" && ids && !ids.has(id)) ids.set(id, id);
+    };
     return decode<T>(wire, "messages", (row) => {
+      // SDK が過去の結果を再利用しないよう、別名は今回の呼出し側に付ける。
+      const { content } = row;
+      if (ids && isRecord(content)) {
+        if (Array.isArray(content.parts))
+          for (const part of content.parts)
+            if (isRecord(part) && part.type === "tool-invocation")
+              reserve(part.toolInvocation);
+        if (Array.isArray(content.toolInvocations))
+          content.toolInvocations.forEach(reserve);
+      }
       if (
         typeof row.id === "string" &&
         typeof row.observationSeedDigest === "string"
@@ -241,6 +276,7 @@ export class NativeMemoryStorage extends MemoryStorage {
       readonly threadId: string;
       readonly onUnavailable: () => void;
     },
+    private readonly providerIdsBySdkId?: Map<string, string>,
   ) {
     super();
   }
@@ -404,16 +440,17 @@ export class NativeMemoryStorage extends MemoryStorage {
           const isInjected = (
             message as typeof message & { isInjected?: boolean }
           ).isInjected;
+          const content = this.providerContent(message.content);
           return {
             id: message.id,
             threadId: message.threadId,
             role: message.role,
             createdAt: isoDate(message.createdAt),
-            content: message.content,
+            content,
             ...this.observationMessageHints(
               message.id,
               message.threadId,
-              message.content,
+              content,
             ),
             ...(this.storedMessageThreads.has(message.id)
               ? { previouslyStored: true }
@@ -431,15 +468,18 @@ export class NativeMemoryStorage extends MemoryStorage {
     >(
       await this.backend.memoryMessageWrite({
         operation: "update",
-        messages: args.messages.map(({ id, content }) => ({
-          id,
-          content,
-          ...this.observationMessageHints(
+        messages: args.messages.map(({ id, content: sdkContent }) => {
+          const content = this.providerContent(sdkContent);
+          return {
             id,
-            this.storedMessageThreads.get(id),
             content,
-          ),
-        })),
+            ...this.observationMessageHints(
+              id,
+              this.storedMessageThreads.get(id),
+              content,
+            ),
+          };
+        }),
       }),
     );
   }

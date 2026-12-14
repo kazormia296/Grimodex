@@ -17,9 +17,9 @@ const { mockOpenPreview, mockOpenPinned, mockSetActiveScene } = vi.hoisted(
     mockSetActiveScene: vi.fn(),
   }),
 );
-const { mockEditUnplacedBeat, mockLoadBeatTextByIndex } = vi.hoisted(() => ({
+const { mockEditUnplacedBeat, mockLoadBeatById } = vi.hoisted(() => ({
   mockEditUnplacedBeat: vi.fn(),
-  mockLoadBeatTextByIndex: vi.fn(),
+  mockLoadBeatById: vi.fn(),
 }));
 const { mockAddUnplacedBeat, mockPrepareUnplacedBeats } = vi.hoisted(() => ({
   mockAddUnplacedBeat: vi.fn(),
@@ -70,7 +70,7 @@ vi.mock("@/features/codex/codexStore", () => ({
 }));
 vi.mock("@/features/editor/beat/editUnplacedBeatFromGrid", () => ({
   editUnplacedBeatFromGrid: mockEditUnplacedBeat,
-  loadBeatTextByIndex: mockLoadBeatTextByIndex,
+  loadBeatTextById: mockLoadBeatById,
 }));
 vi.mock("@/features/editor/beat/addUnplacedBeatFromGrid", () => ({
   addUnplacedBeatFromGrid: mockAddUnplacedBeat,
@@ -166,7 +166,7 @@ beforeEach(() => {
   _resetQuiescenceParticipantsForTests();
   resetGridVirtualEditingForTests();
   useGridStore.getState().clearSelection();
-  mockLoadBeatTextByIndex.mockResolvedValue({
+  mockLoadBeatById.mockResolvedValue({
     id: "beat-1",
     text: "Beat one",
   });
@@ -312,6 +312,7 @@ describe("GridSceneCard", () => {
     mockUseNodeBeatPreview.mockReturnValue({
       placed: null,
       unplaced: JSON.stringify(["Beat one"]),
+      unplacedBeatIds: ["beat-1"],
     });
     const { unmount } = render(
       <GridSceneCard scene={makeScene()} display={DEFAULT_DISPLAY} />,
