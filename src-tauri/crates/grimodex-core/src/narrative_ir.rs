@@ -177,7 +177,10 @@ pub enum NarrativeIrValidationError {
     Canonical(String),
 }
 
-fn validation_error(reason: &'static str, path: impl Into<String>) -> NarrativeIrValidationError {
+pub(crate) fn validation_error(
+    reason: &'static str,
+    path: impl Into<String>,
+) -> NarrativeIrValidationError {
     NarrativeIrValidationError::Validation {
         reason,
         path: path.into(),
@@ -188,7 +191,7 @@ fn canonical_error(error: impl std::fmt::Display) -> NarrativeIrValidationError 
     NarrativeIrValidationError::Canonical(error.to_string())
 }
 
-fn object<'a>(
+pub(crate) fn object<'a>(
     value: &'a Value,
     path: &str,
 ) -> Result<&'a Map<String, Value>, NarrativeIrValidationError> {
@@ -208,7 +211,7 @@ fn non_empty_string(value: &Value) -> bool {
 /// contract numeric while still rejecting negative values, fractions, and
 /// values outside the `u64` domain.  `-0` is numeric zero and is therefore
 /// accepted here.
-fn integer_json_u64(value: &Value) -> Option<u64> {
+pub(crate) fn integer_json_u64(value: &Value) -> Option<u64> {
     let number = value.as_number()?;
     if let Some(integer) = number.as_u64() {
         return Some(integer);
@@ -220,7 +223,7 @@ fn integer_json_u64(value: &Value) -> Option<u64> {
     Some(float as u64)
 }
 
-fn require<'a>(
+pub(crate) fn require<'a>(
     value: &'a Map<String, Value>,
     key: &str,
     path: &str,
@@ -230,7 +233,7 @@ fn require<'a>(
         .ok_or_else(|| validation_error("missing-field", format!("{path}.{key}")))
 }
 
-fn reject_unknown(
+pub(crate) fn reject_unknown(
     value: &Map<String, Value>,
     allowed: &[&str],
     path: &str,
