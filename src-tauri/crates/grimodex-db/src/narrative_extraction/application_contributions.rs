@@ -210,7 +210,6 @@ fn writer_kind_for_authority_kind(authority_kind: &str) -> anyhow::Result<&'stat
         "codex-entry" => "codex_entry",
         "codex-relation" => "codex_relation",
         "codex-phase" => "codex_phase",
-        "codex-state-change" => "codex_state_change",
         "codex-detail-semantic-binding" => "codex_semantic_binding",
         "temporal-node" => "temporal_node",
         "temporal-constraint" => "temporal_constraint",
@@ -986,7 +985,6 @@ mod tests {
         ("codex-entry", "codex_entry"),
         ("codex-relation", "codex_relation"),
         ("codex-phase", "codex_phase"),
-        ("codex-state-change", "codex_state_change"),
         ("codex-detail-semantic-binding", "codex_semantic_binding"),
         ("temporal-node", "temporal_node"),
         // `temporal-constraint` is deliberately absent: see
@@ -1939,6 +1937,66 @@ mod tests {
             Ok(())
         })
         .expect("test body");
+    }
+
+    #[test]
+    fn explicit_state_change_lock_is_rejected_without_committing() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let db = test_db();
+        let committed = Arc::new(AtomicBool::new(false));
+        db.with_conn_mut(|conn| {
+            seed_project(conn, "p1");
+            record_contribution_in_tx(
+                conn,
+                "p1",
+                &test_provenance("app-1"),
+                &ContributionField {
+                    target_object_identity: "codex-state-change:c1",
+                    field_path: "/summary",
+                    target_state: ContributionTargetState::Unchanged,
+                    authority: None,
+                },
+                "2026-08-15T00:00:00.000Z",
+            )?;
+            // Observe writes to any table without vetoing a commit.
+            let observed = Arc::clone(&committed);
+            crate::hook_registration::set_commit_hook(
+                conn,
+                Some(move || {
+                    observed.store(true, Ordering::SeqCst);
+                    false
+                }),
+            )?;
+            Ok(())
+        })?;
+
+        let error = super::super::narrative_extraction_set_human_field_lock(
+            &db,
+            super::super::HumanFieldLockPayload {
+                project_id: "p1".into(),
+                entity_kind: "codex-state-change".into(),
+                entity_id: "c1".into(),
+                field_path: "/summary".into(),
+                locked: true,
+                expected_version: 0,
+            },
+        )
+        .expect_err("state-change identity must not grant field authority");
+        assert!(format!("{error:#}").contains("NEX_CONTRIBUTION_TARGET_KIND_INVALID"));
+        db.with_conn(|conn| {
+            assert!(conn.is_autocommit());
+            assert!(!committed.load(Ordering::SeqCst));
+            let count: i64 = conn.query_row(
+                "SELECT count(*) FROM narrative_field_authority",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 0);
+            assert_eq!(ownership_of(conn, "p1", "/summary"), "maintained");
+            Ok(())
+        })
     }
 
     /// The explicit field lock is the strongest claim a person can make about
