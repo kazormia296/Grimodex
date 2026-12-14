@@ -1,9 +1,11 @@
 import "@xyflow/react/dist/style.css";
 import { ReactFlow } from "@xyflow/react";
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
-import { expect, it } from "vitest";
+import { StrictMode, useState } from "react";
+import { afterEach, expect, it } from "vitest";
 import { userEvent } from "vitest/browser";
 import { buildMapEdgesFromData } from "../boardToReactFlow";
+import { requestEdgeLabelEdit, useMapEdges } from "../hooks/useMapEdges";
 import { pendingEdgeLabelEdits } from "../mapApi";
 import { DEFAULT_SHOW, type MapNodePositionRecord } from "../types";
 import { bezierAt } from "./labelGeometry";
@@ -17,10 +19,12 @@ const layouts = {
 };
 const edgeTypes = { user: UserEdge };
 
-async function renderEdges(
+afterEach(() => pendingEdgeLabelEdits.clear());
+
+function edgeFixture(
   ids: number[],
   layout: keyof typeof layouts,
-  named = true,
+  named: boolean,
 ) {
   const { x, y, dx, dy } = layouts[layout];
   const positions: MapNodePositionRecord[] = ["a", "b"].map((id, i) => ({
@@ -54,15 +58,24 @@ async function renderEdges(
     color: "blue",
     direction: "none",
   }));
-  const edges = buildMapEdgesFromData({
+  const input = {
     positions,
-    userEdges,
     treeNodes: [],
     codexEntries: [],
     snippetEntries: [],
     phasesByEntry: {},
     show: DEFAULT_SHOW,
-  });
+  };
+  return { nodes, userEdges, input };
+}
+
+async function renderEdges(
+  ids: number[],
+  layout: keyof typeof layouts,
+  named = true,
+) {
+  const { nodes, userEdges, input } = edgeFixture(ids, layout, named);
+  const edges = buildMapEdgesFromData({ ...input, userEdges });
   const board = (rows = edges) => (
     <div style={{ width: 600, height: 420 }}>
       <ReactFlow
@@ -166,11 +179,12 @@ it.each(["backwardLabel", "forwardLabel"] as const)(
       "横",
       false,
     );
-    pendingEdgeLabelEdits.set("1", field);
+    const editRequest = { field };
+    pendingEdgeLabelEdits.set("1", editRequest);
     try {
       const editing = edges.map((edge) =>
         edge.id === "user:1"
-          ? { ...edge, data: { ...edge.data, startEditField: field } }
+          ? { ...edge, data: { ...edge.data, editRequest } }
           : edge,
       );
       view.rerender(board(editing));
@@ -190,6 +204,68 @@ it.each(["backwardLabel", "forwardLabel"] as const)(
     }
   },
 );
+
+async function renderEditBoard(count: number, named = false) {
+  const { nodes, userEdges: rows, input } = edgeFixture([1, 2], "横", named);
+  function Board() {
+    const [userEdges, setUserEdges] = useState(rows.slice(0, count));
+    const edges = useMapEdges({ ...input, userEdges });
+    const onEditLabel = (field: "forwardLabel" | "backwardLabel") => {
+      if (requestEdgeLabelEdit(edges, nodes, "1", field)) {
+        setUserEdges((prev) => [...prev]);
+      }
+    };
+    return (
+      <div style={{ width: 600, height: 420 }}>
+        <button onClick={() => onEditLabel("forwardLabel")}>表</button>
+        <button onClick={() => onEditLabel("backwardLabel")}>裏</button>
+        <button onClick={() => setUserEdges(rows)}>追加</button>
+        <ReactFlow nodes={nodes} edges={edges} edgeTypes={edgeTypes} />
+      </div>
+    );
+  }
+  const view = render(
+    <StrictMode>
+      <Board />
+    </StrictMode>,
+  );
+  const paths = () => view.container.querySelectorAll(".react-flow__edge-path");
+  await waitFor(() => expect(paths()).toHaveLength(count));
+  return { ...view, paths };
+}
+
+it.each(["表", "裏"])(
+  "分けた線の%sを Esc・空の Enter 後に続けて開ける",
+  async (side) => {
+    const view = await renderEditBoard(2);
+    for (const key of ["Escape", "Enter", "Escape"]) {
+      fireEvent.click(view.getByText(side));
+      const input = await view.findByRole("textbox");
+      expect(input).toHaveFocus();
+      expect(pendingEdgeLabelEdits.size).toBe(0);
+      fireEvent.keyDown(input, { key });
+      await waitFor(() => expect(view.queryByRole("textbox")).toBeNull());
+    }
+  },
+);
+
+it("無名の単独線で裏を選んでも、2 本目の追加時に編集を始めない", async () => {
+  const view = await renderEditBoard(1);
+  fireEvent.click(view.getByText("裏"));
+  expect(view.queryByRole("textbox")).toBeNull();
+  expect.soft(pendingEdgeLabelEdits.size).toBe(0);
+  fireEvent.click(view.getByText("追加"));
+  await waitFor(() => expect(view.paths()).toHaveLength(2));
+  expect(view.queryByRole("textbox")).toBeNull();
+});
+
+it("表に名前のある単独線は裏の入力欄が開く", async () => {
+  const view = await renderEditBoard(1, true);
+  fireEvent.click(view.getByText("裏"));
+  expect(await view.findByRole("textbox")).toHaveValue("");
+  expect(view.getByText("L1")).toBeVisible();
+  expect(pendingEdgeLabelEdits.size).toBe(0);
+});
 
 it("単独の線は中央に乗せると＋ラベルが出る", async () => {
   const { paths, view, layer } = await renderEdges([1], "横", false);

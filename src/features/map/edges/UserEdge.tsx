@@ -25,7 +25,7 @@ import {
   type ControlPoints,
   type Pt,
 } from "./labelGeometry";
-import { pendingEdgeLabelEdits } from "../mapApi";
+import { pendingEdgeLabelEdits, type EdgeLabelEditRequest } from "../mapApi";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import {
   useLatestValueDraftController,
@@ -46,16 +46,19 @@ export interface UserEdgeData {
     label: string | null,
     context?: LatestValueDraftPersistContext,
   ) => void | Promise<void>;
-  /**
-   * Set by useMapEdges from pendingEdgeLabelEdits. When InlineLabel sees its
-   * own field name here, it auto-enters edit mode (used by EdgeContextMenu
-   * 「ラベル編集」).
-   */
-  startEditField?: "forwardLabel" | "backwardLabel" | null;
+  editRequest?: EdgeLabelEditRequest | null;
   [key: string]: unknown;
 }
 
 const LABEL_PADDING = 6;
+
+// React Flow の data に残った古い指示で再度開いたり、新しい指示を消したりしない。
+function consumeEditRequest(id: string, request: EdgeLabelEditRequest) {
+  if (!id.startsWith("user:")) return false;
+  const edgeId = id.slice("user:".length);
+  if (pendingEdgeLabelEdits.get(edgeId) !== request) return false;
+  return pendingEdgeLabelEdits.delete(edgeId);
+}
 
 function InlineLabel({
   value,
@@ -67,10 +70,9 @@ function InlineLabel({
   hidePlaceholder,
   selected,
   field,
-  participantId,
-  startEditField,
+  edgeId,
+  editRequest,
   onSave,
-  onAutoEditConsumed,
 }: {
   value: string | null | undefined;
   color: string;
@@ -81,14 +83,14 @@ function InlineLabel({
   hidePlaceholder?: boolean;
   selected: boolean;
   field: "forwardLabel" | "backwardLabel";
-  participantId: string;
-  startEditField?: "forwardLabel" | "backwardLabel" | null;
+  edgeId: string;
+  editRequest?: EdgeLabelEditRequest | null;
   onSave: (
     label: string | null,
     context?: LatestValueDraftPersistContext,
   ) => void | Promise<void>;
-  onAutoEditConsumed: () => void;
 }) {
+  const participantId = `map-edge-label:${edgeId}:${field}`;
   const { t } = useTranslation();
   const [editing, setEditing] = useState(false);
   const [hovered, setHovered] = useState(false);
@@ -128,14 +130,13 @@ function InlineLabel({
   }, [draftController, value]);
 
   useEffect(() => {
-    if (startEditField === field) {
-      if (!editingRef.current) startEdit();
-      onAutoEditConsumed();
+    if (
+      editRequest?.field === field &&
+      consumeEditRequest(edgeId, editRequest)
+    ) {
+      startEdit();
     }
-    // value/onAutoEditConsumed intentionally omitted: this should fire only
-    // when the signal changes, not when value re-arrives on save.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [startEditField, field]);
+  }, [editRequest, edgeId, field, startEdit]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -356,14 +357,6 @@ export const UserEdge = memo(function UserEdge({
   const edgeStyle = d.style ?? "solid";
   const direction = d.direction ?? "none";
 
-  // Once an InlineLabel consumes the auto-edit signal, clear the module-level
-  // map so a subsequent re-render does not re-enter edit mode involuntarily.
-  const onAutoEditConsumed = useCallback(() => {
-    if (id.startsWith("user:")) {
-      pendingEdgeLabelEdits.delete(id.slice("user:".length));
-    }
-  }, [id]);
-
   // Floating edge: anchor at the node-rectangle border closest to the other
   // node, instead of at a fixed handle position. Both nodes use a single
   // invisible handle that covers their entire bounds, so the visual
@@ -385,6 +378,13 @@ export const UserEdge = memo(function UserEdge({
   const showBackwardSlot =
     d.inParallelGroup || forwardHasText || backwardHasText;
   const parallel = backwardHasText;
+
+  const { editRequest } = d;
+  const hasSlot =
+    !!params && (editRequest?.field !== "backwardLabel" || showBackwardSlot);
+  useEffect(() => {
+    if (editRequest && !hasSlot) consumeEditRequest(id, editRequest);
+  }, [id, editRequest, hasSlot]);
 
   if (!params) return null;
   const { sx, sy, tx, ty, sourcePos, targetPos } = params;
@@ -551,15 +551,14 @@ export const UserEdge = memo(function UserEdge({
           hidePlaceholder={d.inParallelGroup}
           selected={!!selected}
           field="forwardLabel"
-          participantId={`map-edge-label:${id}:forwardLabel`}
-          startEditField={d.startEditField}
+          edgeId={id}
+          editRequest={editRequest}
           onSave={(label, context) => {
             if (context) {
               return d.onLabelSave?.("forwardLabel", label, context);
             }
             return d.onLabelSave?.("forwardLabel", label);
           }}
-          onAutoEditConsumed={onAutoEditConsumed}
         />
         {showBackwardSlot && (
           <InlineLabel
@@ -572,15 +571,14 @@ export const UserEdge = memo(function UserEdge({
             hidePlaceholder={d.inParallelGroup}
             selected={!!selected}
             field="backwardLabel"
-            participantId={`map-edge-label:${id}:backwardLabel`}
-            startEditField={d.startEditField}
+            edgeId={id}
+            editRequest={editRequest}
             onSave={(label, context) => {
               if (context) {
                 return d.onLabelSave?.("backwardLabel", label, context);
               }
               return d.onLabelSave?.("backwardLabel", label);
             }}
-            onAutoEditConsumed={onAutoEditConsumed}
           />
         )}
       </EdgeLabelRenderer>

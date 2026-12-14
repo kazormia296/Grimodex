@@ -62,7 +62,7 @@ import { useFrameDrawing } from "./hooks/useFrameDrawing";
 import { useMapKeyboard } from "./hooks/useMapKeyboard";
 import { useMapBoardData } from "./hooks/useMapBoardData";
 import { useMapBoardPersistence } from "./hooks/useMapBoardPersistence";
-import { useMapEdges } from "./hooks/useMapEdges";
+import { requestEdgeLabelEdit, useMapEdges } from "./hooks/useMapEdges";
 import { useMapNodes } from "./hooks/useMapNodes";
 import { useMapPositionPersistence } from "./hooks/useMapPositionPersistence";
 import { useMapContextMenu } from "./hooks/useMapContextMenu";
@@ -95,7 +95,6 @@ import {
   listNodePositions,
   listStickies,
   pendingAutoFocusIds,
-  pendingEdgeLabelEdits,
 } from "./mapApi";
 import {
   deleteAiBranchForHistory,
@@ -2201,10 +2200,9 @@ export function MapCanvas() {
           onClose={() => setEdgeContextMenu(null)}
           onEditLabel={(field) => {
             const edgeId = edgeContextMenu.edgeId;
-            pendingEdgeLabelEdits.set(edgeId, field);
-            // Force re-render so useMapEdges picks up the pending edit signal
-            // and pipes it into the target InlineLabel.
-            setUserEdges((prev) => [...prev]);
+            if (requestEdgeLabelEdit(edges, nodesWithFocus, edgeId, field)) {
+              setUserEdges((prev) => [...prev]);
+            }
             setEdgeContextMenu(null);
           }}
           onStyleChange={async (style) => {

@@ -6,6 +6,7 @@ import {
   _resetQuiescenceParticipantsForTests,
   hasPendingQuiescenceParticipantsForScopes,
 } from "@/application/lifecycle/quiescenceParticipants";
+import { pendingEdgeLabelEdits } from "../mapApi";
 import { UserEdge } from "./UserEdge";
 import { BaseEdge, getBezierPath, type EdgeProps } from "@xyflow/react";
 
@@ -20,10 +21,13 @@ vi.mock("@xyflow/react", async (importOriginal) => {
     getBezierPath: vi.fn(() => ["M0,0", 50, 50]),
     // Stub useInternalNode so the floating-edge code path returns valid
     // node refs without requiring a real ReactFlowProvider in tests.
-    useInternalNode: () => ({
-      measured: { width: 100, height: 50 },
-      internals: { positionAbsolute: { x: 0, y: 0 } },
-    }),
+    useInternalNode: (id: string) =>
+      id === "missing"
+        ? undefined
+        : {
+            measured: { width: 100, height: 50 },
+            internals: { positionAbsolute: { x: 0, y: 0 } },
+          },
   };
 });
 
@@ -65,6 +69,8 @@ function deferred() {
   return { promise, resolve };
 }
 
+afterEach(() => pendingEdgeLabelEdits.clear());
+
 describe("UserEdge — 同じ節点を結ぶ曲線", () => {
   beforeEach(() => vi.clearAllMocks());
 
@@ -93,11 +99,9 @@ describe("UserEdge — 同じ節点を結ぶ曲線", () => {
   }
 
   it("端点はそのまま、制御点と編集中の入力欄の中心をずらす", () => {
-    const data = {
-      inParallelGroup: true,
-      bend: 15 * Math.SQRT2,
-      startEditField: "forwardLabel",
-    };
+    const editRequest = { field: "forwardLabel" } as const;
+    pendingEdgeLabelEdits.set("e1", editRequest);
+    const data = { inParallelGroup: true, bend: 15 * Math.SQRT2, editRequest };
     const { container } = render(<UserEdge {...makeProps({ data })} />);
     expectCurve(0, [0, 0, 30, 20, 30, 120, 100, 100]);
     const anchor = container.querySelector<HTMLElement>(".nodrag")!;
@@ -150,6 +154,44 @@ describe("UserEdge — ラベル編集", () => {
   afterEach(() => {
     _resetQuiescenceParticipantsForTests();
   });
+
+  it("消費後の同じ data で線を再マウントしても入力を開かない", () => {
+    const editRequest = { field: "forwardLabel" } as const;
+    pendingEdgeLabelEdits.set("e1", editRequest);
+    const data = { inParallelGroup: true, editRequest };
+    const props = makeProps({ data });
+    const view = render(<UserEdge {...props} />);
+    expect(screen.getByRole("textbox")).toBeVisible();
+    expect(pendingEdgeLabelEdits.size).toBe(0);
+    view.unmount();
+    render(<UserEdge {...props} />);
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
+  it("端点がなく欄を描けないときは、端点が戻る前に指示を捨てる", () => {
+    const editRequest = { field: "forwardLabel" } as const;
+    pendingEdgeLabelEdits.set("e1", editRequest);
+    const data = { editRequest };
+    const view = render(
+      <UserEdge {...makeProps({ data, source: "missing" })} />,
+    );
+    expect(pendingEdgeLabelEdits.size).toBe(0);
+    view.rerender(<UserEdge {...makeProps({ data })} />);
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
+  it.each([true, false])(
+    "古い data は同じ向きの次の指示を消費も破棄もしない（分けた線: %s）",
+    (inParallelGroup) => {
+      const editRequest = { field: "backwardLabel" } as const;
+      const next = { ...editRequest };
+      pendingEdgeLabelEdits.set("e1", next);
+      const data = { inParallelGroup, editRequest };
+      render(<UserEdge {...makeProps({ data })} />);
+      expect(screen.queryByRole("textbox")).toBeNull();
+      expect(pendingEdgeLabelEdits.get("e1")).toBe(next);
+    },
+  );
 
   it("ラベルなしのとき hit-area div が表示される", () => {
     const { container } = render(<UserEdge {...makeProps()} />);
