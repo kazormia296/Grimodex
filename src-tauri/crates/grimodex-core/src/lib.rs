@@ -44,6 +44,7 @@ pub mod codex_matching;
 mod codex_pm_domain;
 #[cfg_attr(not(test), allow(dead_code))]
 mod codex_pm_projection;
+pub mod codex_state_storage;
 pub mod contract_string;
 pub mod license;
 pub mod narrative_change_review;
