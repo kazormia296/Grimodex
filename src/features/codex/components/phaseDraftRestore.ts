@@ -30,6 +30,8 @@ export interface PhaseDraft {
   keptBase?: string | null;
   /** 入力ごとに替える予約。預け戻しでは受け手が新しく予約する。 */
   reservation?: { scheduled: boolean };
+  /** 破棄が未確定。閉じ直しても次の選択まで自動で送らない。 */
+  needsChoice?: boolean;
 }
 
 const FIELDS: readonly PhaseDraftField[] = ["summary", "content"];
@@ -72,14 +74,18 @@ export function rejectPhaseDraft(phaseId: string, view: PhaseDraftView): never {
   const message = `phase changed since the draft: ${phaseId}`;
   toast.error(i18next.t("phase.editConflict"));
   if (view.isRetired()) throw new AlreadyNotifiedSaveError(message);
+  requestPhaseChoice(view.entryId, phaseId);
+  throw new AlreadyNotifiedSaveError(message);
+}
+
+export function requestPhaseChoice(entryId: string, phaseId: string) {
   useExternalWriteStore.getState().pushConflict({
-    documentKey: detailDraftKey(view.documentKey),
-    sceneId: view.entryId,
+    documentKey: detailDraftKey({ kind: "codex", id: entryId, phaseId }),
+    sceneId: entryId,
     domain: "codex",
     opType: "phase.update",
     entityId: phaseId,
   });
-  throw new AlreadyNotifiedSaveError(message);
 }
 
 /** 書けた下書きを外す。書く間に打ち足された下書きは、書けた値を土台にする。 */
@@ -99,11 +105,11 @@ export function settlePhaseDraft(
 }
 
 type HeldPhaseDraft = DetachedDraft<PhaseDraft["base"]> &
-  Pick<PhaseDraft, "keptBase">;
+  Pick<PhaseDraft, "keptBase" | "needsChoice">;
 
 interface PhaseFieldHandle {
   drafts: Map<string, PhaseDraft>;
-  autoSave: AutoSaveHandle & { schedule: () => void };
+  autoSave: AutoSaveHandle & { schedule: () => boolean };
   canRestore: () => boolean;
   /** 戻した値を表示に入れる。 */
   show: (value: string) => void;
@@ -135,7 +141,15 @@ export function usePhaseDraftRestore(options: {
           holdDetachedDraft<PhaseDraft["base"]>(
             keyOf(entryId, phaseId, field),
             {
-              status: () => (drafts.has(phaseId) ? autoSave.status() : "clean"),
+              status: () => {
+                const draft = drafts.get(phaseId);
+                if (!draft) return "clean";
+                const status = autoSave.status();
+                // 読取り中に初めて打った欄は、予約を拒まれると AutoSave には載らない。
+                return status === "clean" && draft.needsChoice
+                  ? "unsaved"
+                  : status;
+              },
               flush: () => autoSave.flush(),
               cancel: () => {
                 drafts.delete(phaseId);
@@ -164,18 +178,20 @@ export function usePhaseDraftRestore(options: {
             edited.current.has(`${field}:${activePhaseId}`) ||
             latest.current.fields[field].drafts.has(activePhaseId),
           restore: (held: HeldPhaseDraft) => {
-            const { value, base, keptBase } = held;
+            const { value, base, keptBase, needsChoice } = held;
             const { fields, markDirty } = latest.current;
             const { drafts, autoSave, show } = fields[field];
             drafts.set(activePhaseId, {
               value: value!,
               base,
               keptBase,
+              needsChoice,
+              reservation: { scheduled: autoSave.schedule() },
             });
             show(value!);
             markDirty(activePhaseId);
-            autoSave.schedule();
-            void autoSave.flush().catch(() => {});
+            if (needsChoice) requestPhaseChoice(entryId, activePhaseId);
+            else void autoSave.flush().catch(() => {});
           },
         }),
         () => active,

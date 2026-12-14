@@ -546,14 +546,14 @@ describe("段階の詳細欄の読み直し", () => {
       return { wait, open: () => act(async () => release()) };
     }
 
-    function sharedConflict() {
+    function sharedConflict(phaseId = initialPhase.id) {
       act(() => {
         external().pushConflict({
-          documentKey: phaseKey,
+          documentKey: { ...phaseKey, phaseId },
           sceneId: initial.id,
           domain: "codex",
           opType: "phase.update",
-          entityId: initialPhase.id,
+          entityId: phaseId,
         });
       });
     }
@@ -566,6 +566,181 @@ describe("段階の詳細欄の読み直し", () => {
       });
       return read;
     }
+
+    it.each(["場面", "プレビュー", "言語", "一覧の読取り関数"])(
+      "破棄の判定：%sが変わっても決着し、戻った欄からは新しい入力だけを送る",
+      async (path) => {
+        const lang = i18next.language;
+        const read = holdDraftRead();
+        render(detail());
+        change(phaseSummary(), "捨てる概要");
+        replaceRichText("捨てる本文");
+        persistedPhase = { ...initialPhase, label: "外の変更", version: 2 };
+        sharedConflict();
+        await clickReload();
+        expect(readPhase).toHaveBeenCalledOnce();
+        await act(async () => {
+          if (path === "場面")
+            useTreeStore.setState({ activeSceneId: undefined });
+          if (path === "プレビュー") {
+            useCodexStore.getState().setPreviewPhase(initial.id, "__base__");
+            expect(
+              useCodexStore.getState().previewPhaseByEntry[initial.id],
+            ).toBeFalsy();
+          }
+          if (path === "言語")
+            await i18next.changeLanguage(lang === "en" ? "ja" : "en");
+          if (path === "一覧の読取り関数")
+            usePhaseStore.setState({
+              loadPhasesForEntry: (id) => phaseState.loadPhasesForEntry(id),
+            });
+        });
+        await read.open();
+        await act(async () => {
+          useTreeStore.setState({ activeSceneId: sceneId });
+          useCodexStore.getState().setPreviewPhase(initial.id, null);
+          if (path === "言語") await i18next.changeLanguage(lang);
+        });
+        await advance(3000);
+        expect(external().conflicts).toEqual([]);
+        expect(phaseSummary()).toHaveValue(initialPhase.summaryOverride);
+        expect(richText().getText()).toBe("元の段階本文");
+        expect(isDirty(phaseKey)).toBe(false);
+        expect(updatePhase).not.toHaveBeenCalled();
+        change(phaseSummary(), "新しい入力");
+        await act(async () => flushAllAutoSaves());
+        expect(persistedPhase.summaryOverride).toBe("新しい入力");
+        expect(persistedPhase.label).toBe("外の変更");
+      },
+    );
+
+    it.each(["閉じてから決着", "閉じ直してから決着", "追記", "失敗"])(
+      "破棄の判定：下書きだけの帯を閉じ直す（%s）と両欄とも選び直すまで書かない",
+      async (path) => {
+        const view = render(detail());
+        change(phaseSummary(), "残す概要");
+        replaceRichText("残す本文");
+        await bump(phaseKey);
+        expect(external().conflicts[0].documentKey).toMatchObject({
+          draftOnly: true,
+        });
+        const read = gate();
+        readPhase.mockImplementationOnce(async () => {
+          await read.wait;
+          if (path === "失敗") throw new Error("失敗");
+          return persistedPhase;
+        });
+        await clickReload();
+        if (path === "追記") replaceRichText("追記した本文");
+        if (path === "追記" || path === "失敗") await read.open();
+        await act(async () => view.rerender(detail("research")));
+        if (path === "閉じてから決着") await read.open();
+        await act(async () => view.rerender(detail()));
+        if (path === "閉じ直してから決着") await read.open();
+        await advance(3000);
+        await act(async () => flushAllAutoSaves().catch(() => {}));
+        expect(persistedPhase).toEqual(initialPhase);
+        expect(updatePhase).not.toHaveBeenCalled();
+        await act(async () => {
+          await expect(flushAllAutoSaves()).rejects.toThrow();
+        });
+        expect(phaseSummary()).toHaveValue("残す概要");
+        expect(richText().getText()).toBe(
+          path === "追記" ? "追記した本文" : "残す本文",
+        );
+        expect(screen.getByTestId(conflictTestId)).toBeVisible();
+        expect(isDirty(phaseKey)).toBe(true);
+        await clickReload();
+        expect(isDirty(phaseKey)).toBe(false);
+        await act(async () => flushAllAutoSaves());
+        expect(persistedPhase).toEqual(initialPhase);
+      },
+    );
+
+    it("破棄の判定：二度目の読取りを一度目の終了で再開せず、閉じても再選択できる", async () => {
+      const first = holdDraftRead();
+      const view = render(detail());
+      change(phaseSummary(), "元の入力");
+      await bump(phaseKey);
+      await first.open();
+      const older = holdDraftRead();
+      await clickReload();
+      const newer = holdDraftRead();
+      await clickReload();
+      await older.open();
+      await act(async () => view.rerender(detail("research")));
+      await act(async () => view.rerender(detail()));
+      await newer.open();
+      await advance(3000);
+      expect(updatePhase).not.toHaveBeenCalled();
+      expect(phaseSummary()).toHaveValue("元の入力");
+      expect(isDirty(phaseKey)).toBe(true);
+      await keep();
+      await act(async () => flushAllAutoSaves());
+      expect(persistedPhase.summaryOverride).toBe("元の入力");
+    });
+
+    it("破棄の判定：二度目の読取りが先に失敗しても最初の成功で追記を捨てない", async () => {
+      const first = holdDraftRead();
+      render(detail());
+      change(phaseSummary(), "元の入力");
+      sharedConflict();
+      await clickReload();
+      change(phaseSummary(), "追記");
+      readPhase.mockRejectedValueOnce(new Error("失敗"));
+      await clickReload();
+      await first.open();
+      expect(phaseSummary()).toHaveValue("追記");
+      expect(isDirty(phaseKey)).toBe(true);
+      expect(updatePhase).not.toHaveBeenCalled();
+      await keep();
+      await act(async () => flushAllAutoSaves());
+      expect(persistedPhase.summaryOverride).toBe("追記");
+      expect(isDirty(phaseKey)).toBe(false);
+    });
+
+    it("破棄の判定：読み始めに空だった欄の追記も予約を拒まれて閉じたら選び直す", async () => {
+      const view = render(detail());
+      const read = holdDraftRead();
+      change(phaseSummary(), "概要");
+      sharedConflict();
+      await clickReload();
+      const lease = acquireQuiescenceLease("window-close");
+      try {
+        replaceRichText("予約できなかった追記");
+        await read.open();
+        await act(async () => view.rerender(detail("research")));
+      } finally {
+        lease.release();
+      }
+      await act(async () => view.rerender(detail()));
+      await advance(3000);
+      expect(phaseSummary()).toHaveValue("概要");
+      expect(richText().getText()).toBe("予約できなかった追記");
+      expect(isDirty(phaseKey)).toBe(true);
+      expect(updatePhase).not.toHaveBeenCalled();
+      await keep();
+      await act(async () => flushAllAutoSaves());
+      expect(persistedPhase.contentOverride).toContain("予約できなかった追記");
+      expect(isDirty(phaseKey)).toBe(false);
+    });
+
+    it("破棄の判定：同じ文に打ち直していても、読取り後に選び直せる", async () => {
+      const read = holdDraftRead();
+      render(detail());
+      change(phaseSummary(), "概要");
+      sharedConflict();
+      await clickReload();
+      change(phaseSummary(), "別の文");
+      change(phaseSummary(), "概要");
+      await read.open();
+      expect(phaseSummary()).toHaveValue("概要");
+      expect(isDirty(phaseKey)).toBe(true);
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+      await keep();
+      await advance(1000);
+      expect(persistedPhase.summaryOverride).toBe("概要");
+    });
 
     it.each(["成功", "失敗"])(
       "再読み込みを選んだ後に版拒否が届いても再送・待機中の本文を止める（再読み込み%s）",
@@ -1124,7 +1299,7 @@ describe("段階の詳細欄の読み直し", () => {
       expect(isDirty(phaseKey)).toBe(false);
     });
 
-    it("A の概要の照合中に B を追記して版 2 を採り直しても、巡回前の本文で上書きしない", async () => {
+    async function twoPhases() {
       const nextScene = "scene-2";
       let second: CodexEntryPhase = {
         ...initialPhase,
@@ -1163,6 +1338,141 @@ describe("段階の詳細欄の読み直し", () => {
         return second;
       });
       await select(sceneId);
+      return {
+        select,
+        read,
+        nextScene,
+        get second() {
+          return second;
+        },
+        set second(row: CodexEntryPhase) {
+          second = row;
+        },
+      };
+    }
+
+    describe.each(["概要", "本文"])("%sの巡回予約", (field) => {
+      const edit = (value: string) =>
+        field === "概要"
+          ? change(phaseSummary(), value)
+          : replaceRichText(value);
+      const delay = field === "概要" ? 1000 : 2000;
+      const column = field === "概要" ? "summaryOverride" : "contentOverride";
+      it.each(["再読み込み失敗", "打ち直し", "予約拒否", "破棄後に新規入力"])(
+        "巡回予約：A の照合中に B で%sなら古い巡回では B を送らない",
+        async (path) => {
+          const phases = await twoPhases();
+          const key = { ...phaseKey, phaseId: phases.second.id };
+          render(detail());
+          edit("A の入力");
+          await phases.select(phases.nextScene);
+          edit("B の入力");
+          await advance(delay);
+          expect(readPhase).toHaveBeenCalledExactlyOnceWith(initialPhase.id);
+          const fail = path === "再読み込み失敗";
+          if (fail || path === "破棄後に新規入力") {
+            sharedConflict(key.phaseId);
+            if (fail) readPhase.mockRejectedValueOnce(new Error("読取り失敗"));
+            await clickReload();
+          }
+          const lease =
+            path === "予約拒否" ? acquireQuiescenceLease("window-close") : null;
+          try {
+            if (!fail) edit("B の最後の文");
+            await phases.read.open();
+            expect(persistedPhase[column]).toContain("A の入力");
+            expect(phases.second[column]).toBe(initialPhase[column]);
+            expect(updatePhase).toHaveBeenCalledOnce();
+            expect(isDirty(key)).toBe(true);
+          } finally {
+            lease?.release();
+          }
+          if (fail) {
+            await advance(3000);
+            expect(screen.getByTestId(conflictTestId)).toBeVisible();
+            expect(updatePhase).toHaveBeenCalledOnce();
+            await keep();
+          }
+          if (lease) await act(async () => flushAllAutoSaves());
+          else await advance(delay);
+          expect(phases.second[column]).toContain(
+            fail ? "B の入力" : "B の最後の文",
+          );
+          expect(isDirty(key)).toBe(false);
+        },
+      );
+    });
+
+    it("破棄の判定：開始時は非表示、決着時に表示した Phase の値と土台だけを読み直す", async () => {
+      const phases = await twoPhases();
+      render(detail());
+      change(phaseSummary(), "捨てる A");
+      await phases.select(phases.nextScene);
+      change(phaseSummary(), "残す B");
+      externalWrite();
+      sharedConflict();
+      await clickReload();
+      await phases.select(sceneId);
+      expect(phaseSummary()).toHaveValue("捨てる A");
+      await phases.read.open();
+      expect(phaseSummary()).toHaveValue("外の段階要約");
+      expect(isDirty(phaseKey)).toBe(false);
+      expect(isDirty({ ...phaseKey, phaseId: phases.second.id })).toBe(true);
+      change(phaseSummary(), "読み直した後の A");
+      await act(async () => flushAllAutoSaves());
+      expect(persistedPhase.summaryOverride).toBe("読み直した後の A");
+      expect(phases.second.summaryOverride).toBe("残す B");
+      expect(external().conflicts).toEqual([]);
+    });
+
+    it("破棄の判定：下書きの読取り中に別 Phase の共有の帯が先頭に来ても追記を残す", async () => {
+      const phases = await twoPhases();
+      render(detail());
+      change(phaseSummary(), "A の概要");
+      await bump(phaseKey);
+      await phases.read.open();
+      const read = holdDraftRead();
+      await clickReload();
+      change(phaseSummary(), "A の追記");
+      await phases.select(phases.nextScene);
+      sharedConflict(phases.second.id);
+      await read.open();
+      await clickReload();
+      await advance(3000);
+      expect(isDirty(phaseKey)).toBe(true);
+      expect(persistedPhase).toEqual(initialPhase);
+      await phases.select(sceneId);
+      expect(phaseSummary()).toHaveValue("A の追記");
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+      await keep();
+      await act(async () => flushAllAutoSaves());
+      expect(persistedPhase.summaryOverride).toBe("A の追記");
+    });
+
+    it("破棄の判定：別 Phase の共有の帯と入力が先頭でも元の Phase だけ片付ける", async () => {
+      const phases = await twoPhases();
+      render(detail());
+      change(phaseSummary(), "捨てる A");
+      sharedConflict();
+      await clickReload();
+      await phases.select(phases.nextScene);
+      change(phaseSummary(), "残す B");
+      sharedConflict(phases.second.id);
+      const next = external().conflicts.at(-1);
+      await phases.read.open();
+      expect(external().conflicts).toEqual([next]);
+      expect(isDirty(phaseKey)).toBe(false);
+      expect(phaseSummary()).toHaveValue("残す B");
+      expect(isDirty({ ...phaseKey, phaseId: phases.second.id })).toBe(true);
+      await keep();
+      await act(async () => flushAllAutoSaves());
+      expect(persistedPhase).toEqual(initialPhase);
+      expect(phases.second.summaryOverride).toBe("残す B");
+    });
+
+    it("A の概要の照合中に B を追記して版 2 を採り直しても、巡回前の本文で上書きしない", async () => {
+      const phases = await twoPhases();
+      const { select, read, nextScene } = phases;
       render(detail());
       change(phaseSummary(), "A の概要");
       await select(nextScene);
@@ -1172,7 +1482,11 @@ describe("段階の詳細欄の読み直し", () => {
       replaceRichText("B の本文");
       await advance(1000);
       expect(readPhase).toHaveBeenCalledExactlyOnceWith(initialPhase.id);
-      second = { ...second, contentOverride: doc("外の本文"), version: 2 };
+      phases.second = {
+        ...phases.second,
+        contentOverride: doc("外の本文"),
+        version: 2,
+      };
       await advance(1000);
       replaceRichText("B の本文に追記");
       await select(sceneId);
@@ -1180,14 +1494,23 @@ describe("段階の詳細欄の読み直し", () => {
       await read.open();
 
       expect(persistedPhase.contentOverride).toContain("A の本文");
-      expect(second.contentOverride).toBe(doc("外の本文"));
+      expect(phases.second.contentOverride).toBe(doc("外の本文"));
       expect(vi.mocked(updatePhase).mock.calls.map(([id]) => id)).toEqual([
         initialPhase.id,
         initialPhase.id,
       ]);
       expect(richText().getText()).toBe("B の本文に追記");
+      const key = { ...phaseKey, phaseId: phases.second.id };
+      expect(isDirty(key)).toBe(true);
+      // 古い巡回ではなく、追記の予約が届いた時に B の照合で止まる。
+      expect(readPhase).not.toHaveBeenCalledWith(phases.second.id);
+      await advance(2000);
+      expect(readPhase).toHaveBeenCalledWith(phases.second.id);
+      expect(updatePhase).toHaveBeenCalledTimes(2);
+      expect(phases.second.contentOverride).toBe(doc("外の本文"));
+      expect(richText().getText()).toBe("B の本文に追記");
       expect(screen.getByTestId(conflictTestId)).toBeVisible();
-      expect(isDirty({ ...phaseKey, phaseId: second.id })).toBe(true);
+      expect(isDirty(key)).toBe(true);
     });
 
     it.each([true, false])(

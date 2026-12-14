@@ -194,8 +194,9 @@ const h = Object.assign(paneMockState, {
   /** Phase の読みを待たせる（再読み込みの途中を作る）。 */
   phaseReadGate: null as
     | Promise<void>
-    | (() => Promise<void> | undefined)
+    | ((params?: unknown[]) => Promise<void> | undefined)
     | null,
+  phaseWrites: 0,
   saves: [] as Save[],
 });
 
@@ -239,7 +240,9 @@ function installBridge() {
         }
         if (h.phase && /from "codex_entry_phases"/.test(sql)) {
           const gate = h.phaseReadGate;
-          if (gate) await (typeof gate === "function" ? gate() : gate);
+          if (gate) {
+            await (typeof gate === "function" ? gate(args?.params) : gate);
+          }
           return {
             ok: true,
             value: { rows: [columnsOf(codexEntryPhases, h.phase)] },
@@ -264,6 +267,7 @@ function installBridge() {
         args?.payload?.operation === "phase.update" &&
         h.phase
       ) {
+        h.phaseWrites++;
         if (
           h.failPhase ||
           (h.failField !== null && args.payload[h.failField] !== undefined)
@@ -546,6 +550,7 @@ afterEach(async () => {
   h.failPhase = false;
   h.failHeld = false;
   h.phaseReadGate = null;
+  h.phaseWrites = 0;
   h.holdArrival = null;
   oldEntry.left = 0;
   reads.fail = false;
@@ -3098,6 +3103,155 @@ describe(
       afterEach(() => {
         h.Ribbon = null;
       });
+
+      async function centerReloadsFirst(fromCenter = false, fail = false) {
+        const { a, b } = seed();
+        seedPhase(a);
+        const center = await openTab(a, "phase.");
+        const detail = await openDetail(a, "phase.", false);
+        await type(center.editor, "[C]");
+        await edit(detail, "summary");
+        changeOutside(a, "content", "outside body");
+        pushOther(a, "phase-1");
+        const read = gate();
+        // 中央と詳細の一覧は通し、詳細が破棄前に ID で確かめる行だけを保留する。
+        h.phaseReadGate = (params) => {
+          if (!params?.includes("phase-1")) return;
+          h.phaseReadGate = null;
+          return read.promise.then(() => {
+            if (fail) throw new Error("詳細だけ読取り失敗");
+          });
+        };
+        await act(async () => {
+          fireEvent.click(button(fromCenter ? center.view : detail, "reload")!);
+        });
+        await waitFor(() => {
+          expect(h.phaseReadGate).toBeNull();
+          expect(center.editor.getText()).toBe("outside body");
+          expect(conflictKeys()).not.toContainEqual(phaseKey(a));
+        });
+        expect(
+          useEditorSessionStore.getState().isDocumentDirty(phaseKey(a)),
+        ).toBe(true);
+        const release = () => act(async () => read.open());
+        const checkStored = async (unresolved = false) => {
+          await act(async () => {
+            if (unresolved) await expect(flushAllAutoSaves()).rejects.toThrow();
+            else await flushAllAutoSaves();
+          });
+          expect(stored("content")).toBe("outside body");
+          expect(stored("summary")).toBe("s0");
+          expect(h.phaseWrites).toBe(0);
+        };
+        return { a, b, detail, release, checkStored };
+      }
+
+      it.each(["詳細", "中央"])(
+        "中央先行：%sから選んだ再読み込みの破棄対象を送らない",
+        async (source) => {
+          const { a, detail, release, checkStored } = await centerReloadsFirst(
+            source === "中央",
+          );
+          await release();
+          await sleep(1200);
+          await checkStored();
+          expect(conflictKeys()).toEqual([]);
+          expect(shown(detail, "summary")).toBe("s0");
+          expect(
+            useEditorSessionStore.getState().isDocumentDirty(phaseKey(a)),
+          ).toBe(false);
+          detail.unmount();
+          const again = await openDetail(a, "outside body", false);
+          await checkStored();
+          expect(shown(again, "summary")).toBe("s0");
+          await typeMore(again, "summary");
+          await act(async () => flushAllAutoSaves());
+          expect(stored("summary")).toBe("s0[N]");
+        },
+      );
+
+      it("中央先行：共有の帯が消えてプレビューへ移っても破棄を完了する", async () => {
+        const { a, detail, release, checkStored } = await centerReloadsFirst();
+        act(() => useCodexStore.getState().setPreviewPhase(a, "__base__"));
+        expect(summaryBox(detail)).toBeNull();
+        await release();
+        await checkStored();
+        expect(
+          useEditorSessionStore.getState().isDocumentDirty(phaseKey(a)),
+        ).toBe(false);
+        act(() => useCodexStore.getState().setPreviewPhase(a, null));
+        expect(shown(detail, "summary")).toBe("s0");
+        detail.unmount();
+        const again = await openDetail(a, "outside body", false);
+        expect(shown(again, "summary")).toBe("s0");
+        await checkStored();
+      });
+
+      it.each(["追記", "読取り失敗", "追記後に閉じる", "項目を切替"])(
+        "中央先行：読取り中の%sでは閉じ直しても再選択まで未保存",
+        async (path) => {
+          const failed = path === "読取り失敗";
+          const { a, b, detail, release, checkStored } =
+            await centerReloadsFirst(false, failed);
+          const changed = path.startsWith("追記");
+          if (changed) {
+            await typeMore(detail, "summary");
+            await sleep(1200);
+            await checkStored(true);
+          }
+          const early = path === "追記後に閉じる" || path === "項目を切替";
+          if (!early) {
+            await release();
+            expect(button(detail, "keep")).not.toBeNull();
+            await checkStored(true);
+          }
+          if (path === "項目を切替") {
+            detail.rerender(<CodexHost id={b} />);
+            await waitDetail(detail, "other.", true);
+            detail.rerender(<CodexHost id={a} />);
+          } else {
+            detail.rerender(<></>);
+            detail.rerender(<CodexHost id={a} />);
+          }
+          await waitDetail(detail, "outside body", false);
+          if (early) await release();
+          await checkStored(true);
+          const text = changed ? "s0[S][N]" : "s0[S]";
+          expect(shown(detail, "summary")).toBe(text);
+          expect(
+            useEditorSessionStore.getState().isDocumentDirty(phaseKey(a)),
+          ).toBe(true);
+          expect(button(detail, "keep")).not.toBeNull();
+          await keepMineFrom(detail);
+          await act(async () => flushAllAutoSaves());
+          expect(stored("summary")).toBe(text);
+          expect(stored("content")).toBe("outside body");
+          expect(conflictKeys()).toEqual([]);
+        },
+      );
+
+      it.each([true, false])(
+        "中央先行：遅い詳細の完了で同じ鍵の次の衝突と下書きを消さない（追記 %s）",
+        async (changed) => {
+          const { a, detail, release, checkStored } =
+            await centerReloadsFirst();
+          pushOther(a, "phase-1");
+          const next = useExternalWriteStore.getState().conflicts.at(-1);
+          if (changed) await typeMore(detail, "summary");
+          const text = shown(detail, "summary");
+          await release();
+          await checkStored(true);
+          expect(useExternalWriteStore.getState().conflicts).toContain(next);
+          expect(shown(detail, "summary")).toBe(text);
+          expect(
+            useEditorSessionStore.getState().isDocumentDirty(phaseKey(a)),
+          ).toBe(true);
+          detail.unmount();
+          const again = await openDetail(a, "outside body", false);
+          expect(shown(again, "summary")).toBe(text);
+          await checkStored(true);
+        },
+      );
 
       async function rejectSummary(
         a: string,
