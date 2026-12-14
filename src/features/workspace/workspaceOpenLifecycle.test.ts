@@ -119,7 +119,12 @@ describe("open_workspace: 実保存未決", () => {
     expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
   });
 
-  it.each([
+  const projectChanges = [
+    "受信時だけ別作品",
+    "照合点の間に作品 A→B→A",
+    "同じ作品の読込世代だけ交替",
+  ];
+  const scenarios = [
     "照合値なし",
     "不一致",
     "空の旧束縛",
@@ -128,9 +133,7 @@ describe("open_workspace: 実保存未決", () => {
     "activation 相違",
     "作品不明",
     "静止中に交替",
-    "受信時だけ別作品",
-    "照合点の間に作品 A→B→A",
-    "同じ作品の読込世代だけ交替",
+    ...projectChanges,
     "復帰直前に token だけ交替",
     "作業場 ID 交替",
     "path 交替",
@@ -139,7 +142,15 @@ describe("open_workspace: 実保存未決", () => {
     "文書交替",
     "切替印消失",
     "静止中に identity 消失",
-  ])("%s: 元の束縛を再開しない", async (scenario) => {
+  ];
+  it.each([
+    ...scenarios.map((name) => ({ name, scenario: name, error: "new" })),
+    ...projectChanges.map((scenario) => ({
+      scenario,
+      error: null,
+      name: `${scenario}（別エラーなし）`,
+    })),
+  ])("$name: 元の束縛を再開しない", async ({ scenario, error }) => {
     if (scenario === "空の旧束縛") set({ workspaceLifecycleBindingToken: "" });
     if (scenario === "未読込") set({ workspaceHydrated: false });
     if (scenario === "identity 相違")
@@ -150,7 +161,7 @@ describe("open_workspace: 実保存未決", () => {
     vi.mocked(invoke).mockImplementationOnce(async () => {
       if (scenario === "静止中に交替")
         set({ workspaceLifecycleBindingToken: "old" });
-      set({ error: "new" });
+      if (error) set({ error });
       if (scenario === "受信時だけ別作品") {
         publishCurrentProjectId("different");
         queueMicrotask(() =>
@@ -203,12 +214,10 @@ describe("open_workspace: 実保存未決", () => {
     if (
       scenario === "復帰直前に token だけ交替" ||
       scenario === "作品交替" ||
-      scenario === "受信時だけ別作品" ||
-      scenario === "照合点の間に作品 A→B→A" ||
-      scenario === "同じ作品の読込世代だけ交替"
+      projectChanges.includes(scenario)
     ) {
       expect.soft(get().view).toBe("launcher");
-      expect.soft(get().error).toBe("new");
+      expect.soft(get().error).toBe(error);
       expect(toast.error).not.toHaveBeenCalled();
     }
     if (

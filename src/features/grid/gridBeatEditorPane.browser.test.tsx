@@ -507,6 +507,7 @@ function startupView(start: RefusalOrder["start"]) {
   if (start === "launcher" || start === "launcher Ready先着") return "launcher";
   if (start === "loading" || start === "loading Ready先着") return "loading";
 }
+const projectChanges = ["読込世代だけ", "A→B→A", "受信時だけ別作品"] as const;
 interface RefusalOrder {
   start:
     | (typeof startsFrom)[number]
@@ -515,6 +516,8 @@ interface RefusalOrder {
   scenario: string;
   events: WorkspaceLifecycleProjection[];
   replaced?: boolean;
+  projectChange?: (typeof projectChanges)[number];
+  pendingError?: "new";
   remount?: boolean;
   pendingProof?: boolean;
   switchAfterRestore?: "normal" | "with-error";
@@ -587,8 +590,13 @@ function refusalOrders(start: RefusalOrder["start"]): RefusalOrder[] {
       events: [transition],
       pendingProof: true,
     });
-    for (const scenario of ["読込世代だけ", "A→B→A", "受信時だけ別作品"])
-      orders.push({ start, scenario, events: [], replaced: true });
+    for (const projectChange of projectChanges) {
+      const order = { start, projectChange, events: [], replaced: true };
+      orders.push(
+        { ...order, scenario: projectChange, pendingError: "new" },
+        { ...order, scenario: `${projectChange}（別エラーなし）` },
+      );
+    }
   }
   return orders;
 }
@@ -654,6 +662,8 @@ it.each<RefusalOrder & { token: string }>([
     events,
     start,
     replaced,
+    projectChange,
+    pendingError,
     pendingProof,
     remount,
     switchAfterRestore,
@@ -761,11 +771,8 @@ it.each<RefusalOrder & { token: string }>([
       (last === "recovery-required" ||
         (retry && (!last || last === "transition")));
     const reply = latch();
-    const changed = ["読込世代だけ", "A→B→A", "受信時だけ別作品"].includes(
-      scenario,
-    );
     const notice = vi.spyOn(toast, "error");
-    if (scenario === "受信時だけ別作品") {
+    if (projectChange === "受信時だけ別作品") {
       onRefusal.mockImplementationOnce(() => {
         publishCurrentProjectId("other");
         queueMicrotask(() => publishCurrentProjectId(projectId));
@@ -774,9 +781,9 @@ it.each<RefusalOrder & { token: string }>([
     openWorkspace.mockImplementationOnce(async () => {
       reply.entered();
       await reply.wait;
-      if (changed) setState({ error: "new" });
-      if (scenario === "読込世代だけ") invalidateWorkspaceProjectLoads();
-      if (scenario === "A→B→A") {
+      if (pendingError) setState({ error: pendingError });
+      if (projectChange === "読込世代だけ") invalidateWorkspaceProjectLoads();
+      if (projectChange === "A→B→A") {
         publishCurrentProjectId("other");
         publishCurrentProjectId(projectId);
       }
@@ -874,7 +881,7 @@ it.each<RefusalOrder & { token: string }>([
       const text = screen.queryAllByText(message).length;
       if (!inRecovery) {
         expect.soft(text).toBe(replaced || restored ? 0 : 1);
-        const launcherError = changed ? "new" : replaced ? null : message;
+        const launcherError = pendingError ?? (replaced ? null : message);
         expect
           .soft(getState().error)
           .toBe(restored ? otherError : launcherError);
