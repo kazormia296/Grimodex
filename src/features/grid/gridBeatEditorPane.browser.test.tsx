@@ -1058,6 +1058,81 @@ describe("Grid の未配置ビートの番号", () => {
     },
   );
 
+  async function cancelWorkspaceSwitch() {
+    await act(async () => setCurrentWorkspaceIdentity(null));
+    await act(async () =>
+      setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 1 }),
+    );
+  }
+
+  it.each(["失敗", "保留"])(
+    "作品切替の中止後は同じ一覧の再取得で一度だけ読み直し、2行目に保存できる（SELECT %s）",
+    async (result) => {
+      db.run(
+        "UPDATE tree_nodes SET unplaced_beats_doc = ?, unplaced_beat_preview = ?",
+        [JSON.stringify([beat("A"), beat("old", "B")]), '["A","B"]'],
+      );
+      await useTreeStore.getState().reloadTreeOrThrow(projectId);
+      if (result === "失敗") {
+        beatReads.mockImplementationOnce(() => {
+          throw new Error("read failed");
+        });
+      } else {
+        beatRead = latch();
+      }
+      const grid = card();
+      await act(async () => {});
+      expect(beatReads).toHaveBeenCalledOnce();
+      if (beatRead) expect(beatRead.entered).toHaveBeenCalledOnce();
+
+      await cancelWorkspaceSwitch();
+      await act(async () => beatRead?.release());
+      expect(preview().unplacedBeatIds).toBeUndefined();
+      await userEvent.dblClick(grid.rows()[1]);
+      grid.expectClosed();
+      expect(beatReads).toHaveBeenCalledOnce();
+
+      db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [
+        JSON.stringify([beat("A"), beat("B")]),
+      ]);
+      beatRead = latch();
+      await act(async () =>
+        useTreeStore.getState().reloadTreeOrThrow(projectId),
+      );
+      expect(beatReads).toHaveBeenCalledTimes(2);
+      expect(beatRead.entered).toHaveBeenCalledOnce();
+      expect(preview().unplacedBeatIds).toBeUndefined();
+      await act(async () => beatRead?.release());
+      expect(beatReads).toHaveBeenCalledTimes(2);
+      expect(preview().unplacedBeatIds).toEqual(["A", "B"]);
+      await grid.editB("B");
+      expect(saved()).toEqual([beat("A"), beat("B", "B edited")]);
+    },
+  );
+
+  it.each(["作業場", "作品"])(
+    "別の%sに切り替えたままなら古いカードに番号を載せず同じ一覧でも読み直さない",
+    async (target) => {
+      await useTreeStore.getState().reloadTreeOrThrow(projectId);
+      beatRead = latch();
+      const grid = card();
+      await until(() => beatRead?.entered.mock.calls.length);
+      if (target === "作業場") {
+        setCurrentWorkspaceIdentity({ path: "/other.gdx", openRevision: 2 });
+      } else {
+        useProjectStore.setState({ currentProjectId: "other" });
+      }
+      await act(async () => beatRead?.release());
+      expect(preview().unplacedBeatIds).toBeUndefined();
+      await act(async () =>
+        useTreeStore.getState().reloadTreeOrThrow(projectId),
+      );
+      expect(beatReads).toHaveBeenCalledOnce();
+      expect(preview().unplacedBeatIds).toBeUndefined();
+      grid.expectClosed();
+    },
+  );
+
   it("番号の補完後は再取得で一度だけ読み、配置済みだけの更新では読まない", async () => {
     await cardFromDb();
     expect(beatReads).toHaveBeenCalledOnce();
@@ -1072,27 +1147,33 @@ describe("Grid の未配置ビートの番号", () => {
     expect(preview().unplacedBeatIds).toEqual(["A", "B"]);
   });
 
-  it("番号の補完に失敗したカードを外すと購読が解除され再取得でも読まない", async () => {
-    await useTreeStore.getState().reloadTreeOrThrow(projectId);
-    db.run("UPDATE tree_nodes SET unplaced_beats_doc = '['");
-    // 離脱後は refresh が呼ばれても再描画されないので、通知自体も確認する。
-    const subscribe = useTreeStore.subscribe;
-    const notified = vi.fn();
-    vi.spyOn(useTreeStore, "subscribe").mockImplementation((listener) =>
-      subscribe((...args) => {
-        notified();
-        listener(...args);
-      }),
-    );
-    const grid = card();
-    await act(async () => {});
-    expect(beatReads).toHaveBeenCalledOnce();
-    grid.unmount();
-    notified.mockClear();
-    await act(async () => useTreeStore.getState().reloadTreeOrThrow(projectId));
-    expect(notified).not.toHaveBeenCalled();
-    expect(beatReads).toHaveBeenCalledOnce();
-  });
+  it.each(["", "作品切替の中止後に"])(
+    "番号の補完に失敗したカードを%s外すと購読が解除され再取得でも読まない",
+    async (afterSwitch) => {
+      await useTreeStore.getState().reloadTreeOrThrow(projectId);
+      db.run("UPDATE tree_nodes SET unplaced_beats_doc = '['");
+      // 離脱後は refresh が呼ばれても再描画されないので、通知自体も確認する。
+      const subscribe = useTreeStore.subscribe;
+      const notified = vi.fn();
+      vi.spyOn(useTreeStore, "subscribe").mockImplementation((listener) =>
+        subscribe((...args) => {
+          notified();
+          listener(...args);
+        }),
+      );
+      const grid = card();
+      await act(async () => {});
+      expect(beatReads).toHaveBeenCalledOnce();
+      if (afterSwitch) await cancelWorkspaceSwitch();
+      grid.unmount();
+      notified.mockClear();
+      await act(async () =>
+        useTreeStore.getState().reloadTreeOrThrow(projectId),
+      );
+      expect(notified).not.toHaveBeenCalled();
+      expect(beatReads).toHaveBeenCalledOnce();
+    },
+  );
 
   it("番号の補完中に配置済みだけを更新しても一度の読込で両方を表示する", async () => {
     await useTreeStore.getState().reloadTreeOrThrow(projectId);

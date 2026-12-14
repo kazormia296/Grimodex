@@ -32,14 +32,15 @@ export function useGridBeatPreviewIds(
       scope === gridBeatScope() &&
       pendingText(useTreeStore.getState().nodePreviews[sceneId]) === unplaced;
     const check = () => {
-      if (!current()) cancel();
+      // 切替が中止されたら次の一覧更新で読み直せるよう、購読は残す。
+      if (!current()) active = false;
     };
     const stopWorkspace = subscribeCurrentWorkspaceIdentity(check);
     const stopProject = useProjectStore.subscribe(check);
     const stopTree = useTreeStore.subscribe((state, prev) => {
       const before = prev.nodePreviews[sceneId];
       const next = state.nodePreviews[sceneId];
-      if (next === before) return;
+      if (next === before || scope !== gridBeatScope()) return;
       // 配置済みだけなら継続。ツリー再取得では同じ表示でも nodes も替わる。
       if (
         state.nodes === prev.nodes &&
