@@ -1,0 +1,223 @@
+use super::*;
+
+fn return_to_first(r: &Run, later: Value, empty_body: bool) {
+    r.ai("first", T1, json!({"content":CODE}));
+    let early = r.save("early");
+    r.ai("later", T2, later);
+    if empty_body {
+        r.edit(json!({"content":EMPTY}));
+    }
+    let late = r.save("late");
+    assert_eq!(early.spans[0][5], "first:main");
+    assert_eq!(late.spans[0][5], "later:main");
+    r.restore(&late);
+    r.edit(json!({"name":"B"}));
+    r.restore(&early);
+}
+
+#[test]
+fn future_does_not_take_the_later_conversation_from_before_rename() {
+    let db = test_db();
+    let r = Run::new(&db);
+    return_to_first(&r, json!({"content":CODE}), false);
+    r.delete_undo();
+    assert_eq!(r.spans(), json!([]));
+}
+
+#[test]
+fn summary_filter_and_body_filter_leave_no_candidate() {
+    for (later, empty_body) in [
+        (json!({"content":CODE,"summary":"別"}), false),
+        (json!({"content":CODE}), true),
+    ] {
+        let db = test_db();
+        let r = Run::new(&db);
+        return_to_first(&r, later, empty_body);
+        r.delete_undo();
+        assert_eq!(r.spans(), json!([]));
+    }
+}
+
+#[test]
+fn split_keeps_only_the_rename_after_the_latest_restore() {
+    let db = test_db();
+    let r = Run::new(&db);
+    return_to_first(&r, json!({"content":CODE}), false);
+    r.edit(json!({"name":"B"}));
+    let before = codex_spans(&db, ENTRY);
+    assert_eq!(before[0]["chat"], "first:message");
+    r.delete_undo();
+    assert_eq!(codex_spans(&db, ENTRY), before);
+}
+
+fn return_to_unmarked_empty_body(r: &Run, undo_rename: bool) {
+    r.ai("first", T1, json!({"content":CODE}));
+    r.edit(json!({"content":EMPTY}));
+    let marked = r.save("marked");
+    assert_eq!(marked.spans[0][5], "first:main");
+    r.restore(&marked);
+    r.delete_undo();
+    let clean = r.save("clean");
+    assert_eq!(clean.spans, json!([]));
+    assert_eq!(marked.root["content"], clean.root["content"]);
+    r.restore(&marked);
+    let rename = r.edit(json!({"name":"B"}));
+    if undo_rename {
+        r.ui(json!({"name":"A"}), Undo, Some(&rename));
+        assert_eq!(r.version(), 2);
+    }
+    r.restore(&clean);
+}
+
+#[test]
+fn erased_does_not_reintroduce_ai_characters_into_an_empty_body() {
+    let db = test_db();
+    let r = Run::new(&db);
+    return_to_unmarked_empty_body(&r, false);
+    r.delete_undo();
+    assert_eq!(r.spans(), json!([]));
+}
+
+#[test]
+fn x1_and_two_more_new_deletes_ignore_both_sides_of_the_old_rename() {
+    let db = test_db();
+    let r = Run::new(&db);
+    return_to_unmarked_empty_body(&r, true);
+    for version in 1..=3 {
+        r.delete_undo();
+        assert_eq!(r.version(), version);
+        assert_eq!(r.spans(), json!([]), "version {version}");
+    }
+}
+
+#[test]
+fn new_summary_update_and_delete_round_trip() {
+    let db = test_db();
+    let r = Run::new(&db);
+    r.ai("first", T1, json!({"content":CODE,"summary":"甲"}));
+    let first = r.save("first");
+    r.ai("later", T2, json!({"summary":"乙"}));
+    r.restore(&first);
+    let fresh = r.ai("fresh", T3, json!({"summary":"丙"}));
+    let written = r.spans();
+    assert_eq!(written[1][5], "fresh:main");
+    assert_eq!(written[1][6], T3);
+    r.replay(&fresh, "undo");
+    assert_eq!(r.root()["summary"], "甲");
+    let undone = r.spans();
+    r.replay(&fresh, "redo");
+    assert_eq!(r.root()["summary"], "丙");
+    let redone = r.spans();
+    let before = codex_spans(&db, ENTRY);
+    let deleted = r.delete_undo();
+    let restored = codex_spans(&db, ENTRY);
+    let summary_time = r.spans()[1][6].clone();
+    codex_history_renderer_delete(&db, PROJECT, ENTRY, 4, Redo, Some(&deleted)).unwrap();
+    assert_eq!(table_count(&db, "codex_entries"), 0);
+    assert_eq!(undone, first.spans);
+    assert_eq!(redone, written);
+    assert_eq!(restored, before);
+    assert_eq!(summary_time, T3);
+}
+
+#[test]
+fn manual_summary_and_name_replays_keep_the_recorded_summary() {
+    let db = test_db();
+    let r = Run::new(&db);
+    r.ai("first", T1, json!({"summary":"甲"}));
+    let first = r.save("first");
+    r.ai("later", T2, json!({"summary":"乙"}));
+    r.restore(&first);
+    let patch = r.edit(json!({"typeSlug":"character","summary":"丙"}));
+    r.ui(json!({"summary":"甲"}), Undo, Some(&patch));
+    assert_eq!(r.root()["summary"], "甲");
+    r.ui(json!({"summary":"丙"}), Redo, Some(&patch));
+    let rename = r.edit(json!({"name":"B"}));
+    r.ui(json!({"name":"A"}), Undo, Some(&rename));
+    assert_eq!(r.root()["summary"], "丙");
+    assert_eq!(r.spans(), first.spans);
+    r.delete_undo();
+    assert_eq!(r.version(), 6);
+    assert_eq!(r.spans(), first.spans);
+}
+
+#[test]
+fn even_a_matching_older_body_is_not_recovered() {
+    let db = test_db();
+    let r = Run::new(&db);
+    r.ai("first", T1, json!({"content":CODE}));
+    let first = r.save("first");
+    r.restore(&first);
+    r.edit(json!({"name":"B"}));
+    r.restore(&first);
+    r.delete_undo();
+    assert_eq!(r.spans(), json!([]));
+}
+
+#[test]
+fn missing_original_event_does_not_qualify_even_with_an_undo_transaction() {
+    let db = test_db();
+    let r = Run::new(&db);
+    r.ai("first", T1, json!({"content":CODE}));
+    r.restore(&r.save("first"));
+    let rename = r.edit(json!({"name":"B"}));
+    r.ui(json!({"name":"A"}), Undo, Some(&rename));
+    // 合成: 変更イベントとの対応が残っていない旧記録。
+    db.with_conn(|c| {
+        assert_eq!(c.execute("UPDATE undo_journal SET change_event_uid=NULL WHERE id=?1",
+            [rename["undoJournalId"].as_str().unwrap()])?, 1);
+        Ok(())
+    }).unwrap();
+    r.delete_undo();
+    assert_eq!(r.spans(), json!([]));
+}
+
+fn undo_without_recorded_time(saved_time: &str, post_restore_copy: bool) -> Value {
+    let db = test_db();
+    let r = Run::new(&db);
+    r.ai("first", T1, json!({"summary":"甲"}));
+    // 合成: 保存時の時刻だけを変え、復元後の旧形式の更新には時刻がない。
+    db.with_conn(|c| {
+        assert_eq!(c.execute("UPDATE authorship_spans SET timestamp=?1 WHERE codex_entry_id=?2",
+            [saved_time, ENTRY])?, 1);
+        Ok(())
+    }).unwrap();
+    let target = r.save("target");
+    assert_eq!(target.spans[0][6], saved_time);
+    r.restore(&target);
+    if post_restore_copy {
+        let bridge = r.ai("bridge", T3, json!({"summary":"乙"}));
+        r.replay(&bridge, "undo");
+        assert_eq!(r.spans(), target.spans);
+        r.edit(json!({"name":"B"})); // 元時刻を控えずに版を進める。
+    }
+    let fresh = r.ai("fresh", T3, json!({"summary":"丙"}));
+    db.with_conn(|c| {
+        assert_eq!(c.execute(
+            "UPDATE undo_journal SET before_json=json_remove(before_json,?1),
+             after_json=json_remove(after_json,?1) WHERE id=?2",
+            ["$.authorshipSpans[0].timestamp", fresh["undoJournalId"].as_str().unwrap()],
+        )?, 1);
+        Ok(())
+    }).unwrap();
+    r.replay(&fresh, "undo");
+    assert_eq!(r.root()["summary"], "甲");
+    let rows = r.spans();
+    assert_eq!(rows[0][5], "first:main");
+    assert!(rows[0][6].is_string());
+    rows[0][6].clone()
+}
+
+#[test]
+fn old_drift_does_not_copy_a_pre_restore_summary_time() {
+    for saved_time in [T1, T2] {
+        let time = undo_without_recorded_time(saved_time, false);
+        assert_ne!(time, T1);
+        assert_ne!(time, T2);
+    }
+}
+
+#[test]
+fn a_post_restore_copy_can_supply_the_missing_time_across_versions() {
+    assert_eq!(undo_without_recorded_time(T2, true), T2);
+}

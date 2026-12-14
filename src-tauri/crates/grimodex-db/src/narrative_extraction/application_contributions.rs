@@ -26,6 +26,7 @@
 //! establishes the bookkeeping primitives.
 
 use anyhow::Context as _;
+use grimodex_core::narrative_object_identity::ObjectIdentityKind;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::Value;
 use uuid::Uuid;
@@ -44,12 +45,9 @@ use super::change_feed::narrative_object_key;
 /// this table records must be addressed by the same names the Change Feed
 /// uses -- notably `chronicle-event`, never `event`.
 ///
-/// [`narrative_object_key`] is the single source of that mapping, so this
-/// delegates rather than restating it. That also makes the two writers agree
-/// *by construction*: `commit.rs`'s Apply path reaches this through
-/// [`contribution_target_identity_for_authority_kind`], and
-/// `legacy_backfill.rs` calls it directly, so neither can drift from the
-/// Feed's vocabulary without the other following.
+/// Apply and Legacy Backfill both use this mapping. Phase and state change
+/// target the declared saved ID; only phase also has a Change Feed key.
+/// Other targets continue to use [`narrative_object_key`].
 ///
 /// Kinds with no first-class canonical key (today: the codex semantic
 /// binding) fall through `narrative_object_key`'s `component` catch-all,
@@ -60,6 +58,12 @@ pub(crate) fn contribution_target_identity(
     entity_kind: &str,
     entity_id: &str,
 ) -> anyhow::Result<String> {
+    match entity_kind {
+        "codex_phase" | "codex_entry_phase" => return Ok(ObjectIdentityKind::Phase.key(entity_id)),
+        "codex_state_change" => return Ok(ObjectIdentityKind::StateChange.key(entity_id)),
+        _ => {}
+    }
+
     // `narrative_object_key` funnels *every* unrecognized kind into its
     // `component` catch-all, which is right for the Change Feed -- an
     // unmodelled component still needs an addressable key -- but wrong as a
@@ -1019,6 +1023,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn codex_targets_preserve_the_saved_id_within_each_project() {
+        let db = test_db();
+        db.with_conn(|conn| {
+            seed_project(conn, "p1");
+            seed_project(conn, "p2");
+            for (writer, prefix) in [
+                ("codex_phase", "codex-phase"),
+                ("codex_state_change", "codex-state-change"),
+            ] {
+                let target = contribution_target_identity_for_application(conn, writer, "a:b")?;
+                assert_eq!(target, format!("{prefix}:a:b"));
+                let id = record_contribution_in_tx(
+                    conn,
+                    "p1",
+                    &test_provenance("app-1"),
+                    &ContributionField {
+                        target_object_identity: &target,
+                        field_path: "/summary",
+                        target_state: ContributionTargetState::Unchanged,
+                        authority: None,
+                    },
+                    "2026-08-15T00:00:00.000Z",
+                )?;
+                let rows = list_contributions_for_target(conn, "p1", &target)?;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].id, id);
+                assert!(list_contributions_for_target(conn, "p2", &target)?.is_empty());
+                for other in ["a", "b", "a:c"] {
+                    let key = contribution_target_identity(writer, other)?;
+                    assert!(list_contributions_for_target(conn, "p1", &key)?.is_empty());
+                }
+            }
+            Ok(())
+        })
+        .expect("project-scoped codex targets");
+    }
+
+    #[test]
+    fn existing_codex_writer_keys_are_stable_and_unknown_kinds_are_rejected() {
+        for (writer, expected) in [
+            ("codex_entry", "codex-entry:x1"),
+            ("codex_relation", "codex-relation:x1"),
+            ("codex_entry_phase", "codex-phase:x1"),
+        ] {
+            let key = contribution_target_identity(writer, "x1").expect("known codex writer");
+            assert_eq!(key, expected);
+        }
+        let error = contribution_target_identity("codex_unknown", "x1")
+            .expect_err("an unknown writer must not produce an identity");
+        assert!(error
+            .to_string()
+            .contains("NEX_CONTRIBUTION_TARGET_KIND_INVALID"));
+    }
+
     /// `temporal.constraint.create` is the kind the spelling test above
     /// cannot cover, and this pins why so the gap cannot be quietly closed by
     /// renaming something.
@@ -1888,6 +1947,66 @@ mod tests {
             Ok(())
         })
         .expect("test body");
+    }
+
+    #[test]
+    fn explicit_state_change_lock_is_rejected_without_committing() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let db = test_db();
+        let committed = Arc::new(AtomicBool::new(false));
+        db.with_conn_mut(|conn| {
+            seed_project(conn, "p1");
+            record_contribution_in_tx(
+                conn,
+                "p1",
+                &test_provenance("app-1"),
+                &ContributionField {
+                    target_object_identity: "codex-state-change:c1",
+                    field_path: "/summary",
+                    target_state: ContributionTargetState::Unchanged,
+                    authority: None,
+                },
+                "2026-08-15T00:00:00.000Z",
+            )?;
+            // Observe writes to any table without vetoing a commit.
+            let observed = Arc::clone(&committed);
+            crate::hook_registration::set_commit_hook(
+                conn,
+                Some(move || {
+                    observed.store(true, Ordering::SeqCst);
+                    false
+                }),
+            )?;
+            Ok(())
+        })?;
+
+        let error = super::super::narrative_extraction_set_human_field_lock(
+            &db,
+            super::super::HumanFieldLockPayload {
+                project_id: "p1".into(),
+                entity_kind: "codex-state-change".into(),
+                entity_id: "c1".into(),
+                field_path: "/summary".into(),
+                locked: true,
+                expected_version: 0,
+            },
+        )
+        .expect_err("state-change identity must not grant field authority");
+        assert!(format!("{error:#}").contains("NEX_CONTRIBUTION_TARGET_KIND_INVALID"));
+        db.with_conn(|conn| {
+            assert!(conn.is_autocommit());
+            assert!(!committed.load(Ordering::SeqCst));
+            let count: i64 = conn.query_row(
+                "SELECT count(*) FROM narrative_field_authority",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 0);
+            assert_eq!(ownership_of(conn, "p1", "/summary"), "maintained");
+            Ok(())
+        })
     }
 
     /// The explicit field lock is the strongest claim a person can make about
