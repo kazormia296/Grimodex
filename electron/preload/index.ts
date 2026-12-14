@@ -144,6 +144,8 @@ ipcRenderer.on(IPC.closeRequested, (_event, request: CloseRequest) => {
     } satisfies CloseReply);
     return;
   }
+  // 取消は要求より先にも届く。現文書の担当全員が同じ配送中に応じたかを見る。
+  const deliveryOwner = phase === "cancel" ? registration : owner;
   const valid =
     phase === "cancel" ||
     (lastRequest === requestId && expected === phase && owner === registration);
@@ -166,7 +168,7 @@ ipcRenderer.on(IPC.closeRequested, (_event, request: CloseRequest) => {
       console.error("[grimodex] close-requested handler failed");
     }
   }
-  if (owner !== registration) veto = true;
+  if (deliveryOwner !== registration) veto = true;
   ipcRenderer.send(IPC.closeReply, { ...request, veto } satisfies CloseReply);
 });
 
@@ -247,10 +249,14 @@ const bridge = {
     minimize: (): Promise<void> => call(IPC.windowControl, "minimize"),
     toggleMaximize: (): Promise<void> =>
       call(IPC.windowControl, "toggleMaximize"),
-    close: (control?: CloseControl): Promise<void> =>
-      control === undefined
+    close(control?: CloseControl): Promise<void> {
+      // 取消が main に届かなくても、保存待ちの次の照会には続行を返さない。
+      if (control?.phase === "cancel" && control.requestId === lastRequest)
+        expected = undefined;
+      return control === undefined
         ? call(IPC.windowControl, "close")
-        : call(IPC.windowControl, "close", control),
+        : call(IPC.windowControl, "close", control);
+    },
     isMaximized: (): Promise<boolean> => call(IPC.windowControl, "isMaximized"),
     toggleFullscreen: (): Promise<boolean> =>
       call(IPC.windowControl, "toggleFullscreen"),

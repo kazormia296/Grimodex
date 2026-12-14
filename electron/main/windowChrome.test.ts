@@ -219,6 +219,9 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
     expect(results).toEqual([true, false]);
     expect(controller.onCloseEvent()).toBe(false);
     vi.advanceTimersByTime(2001);
+    expect(controller.pending()).toBe(true);
+    expect(requestClose.mock.calls.at(-1)![0].phase).toBe("final");
+    controller.cancel(); // 明示の will-prevent-unload
     expect(requestClose).toHaveBeenLastCalledWith({
       phase: "cancel",
       requestId,
@@ -231,6 +234,7 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
     controller.setHandlerRegistered(true);
     controller.onCloseEvent();
     reply(true);
+    reply(); // 取消の受領
     expect(forceClose).not.toHaveBeenCalled();
     vi.advanceTimersByTime(CLOSE_VETO_TIMEOUT_MS * 2);
     expect(forceClose).not.toHaveBeenCalled(); // veto でタイマも破棄済み
@@ -295,7 +299,7 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
     expect(controller.pending()).toBe(false);
   });
 
-  it("破棄を発行しても本人が生きている場合、無応答中は保留、復帰時に旧番号を解く", () => {
+  it("破棄発行後は無応答からの復帰や登録変更だけで旧番号を解かない", () => {
     controller.setHandlerRegistered(true);
     controller.onCloseEvent();
     reply();
@@ -308,12 +312,85 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
     expect(controller.pending()).toBe(true);
     controller.onCloseEvent();
     controller.setUnresponsive(false);
+    controller.setHandlerRegistered(false);
+    expect(controller.pending()).toBe(true);
+    controller.dispose();
     expect(controller.pending()).toBe(false);
-    expect(requestClose).toHaveBeenLastCalledWith({
+    expect(requestClose.mock.calls.at(-1)![0].phase).toBe("final");
+    expect(forceClose).toHaveBeenCalledExactlyOnceWith("discard");
+  });
+
+  it.each(["送信例外", "返信なし", "拒否"])(
+    "取消の%s後に同じ番号で再送し受領後だけ止める",
+    (failure) => {
+      controller.setHandlerRegistered(true);
+      controller.onCloseEvent();
+      reply();
+      reply();
+      const { requestId } = requestClose.mock.calls[0][0];
+      controller.control({ requestId, phase: "continue", discard: true });
+      if (failure === "送信例外")
+        requestClose.mockImplementationOnce(() => {
+          throw Error();
+        });
+      reply(true);
+      const cancel = { requestId, phase: "cancel" } as const;
+      expect(requestClose).toHaveBeenLastCalledWith(cancel);
+      if (failure === "拒否") reply(true);
+      controller.onReply({ ...cancel, requestId: requestId + 1, veto: false });
+      requestClose.mockClear();
+      vi.advanceTimersByTime(CLOSE_VETO_TIMEOUT_MS);
+      expect(requestClose).toHaveBeenCalledExactlyOnceWith(cancel);
+      reply();
+      vi.advanceTimersByTime(5000);
+      expect(requestClose).toHaveBeenCalledOnce();
+      expect(forceClose).not.toHaveBeenCalled();
+    },
+  );
+
+  it("取消は担当の不在を受領にせず、登録の復帰で再送し、文書退場で回収する", () => {
+    controller.setHandlerRegistered(true);
+    controller.onCloseEvent();
+    const { requestId } = requestClose.mock.calls[0][0];
+    controller.setHandlerRegistered(false);
+    controller.onReply({ requestId, phase: "cancel", veto: false });
+    requestClose.mockClear();
+    controller.setHandlerRegistered(true);
+    expect(requestClose).toHaveBeenCalledExactlyOnceWith({
       requestId,
       phase: "cancel",
     });
-    expect(forceClose).toHaveBeenCalledExactlyOnceWith("discard");
+    controller.dispose();
+    controller.setHandlerRegistered(true);
+    vi.advanceTimersByTime(5000);
+    expect(requestClose).toHaveBeenCalledOnce();
+  });
+
+  it("通過後に窓が固まったままなら、新しい閉じる操作で確認でき、待つでも編集は解かない", async () => {
+    controller.setHandlerRegistered(true);
+    controller.onCloseEvent();
+    reply();
+    reply();
+    const { requestId } = requestClose.mock.calls[0][0];
+    controller.control({ requestId, phase: "continue", discard: false });
+    forceClose.mockImplementationOnce(() =>
+      expect(controller.onCloseEvent()).toBe(true),
+    );
+    reply();
+    controller.setUnresponsive(true);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(controller.onCloseEvent()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(forceClose).toHaveBeenCalledExactlyOnceWith("close");
+    expect(controller.pending()).toBe(true);
+    expect(requestClose.mock.calls.at(-1)![0].phase).toBe("final");
+    confirm.mockResolvedValueOnce(true);
+    controller.onCloseEvent();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(forceClose.mock.calls).toEqual([["close"], ["force"]]);
+    controller.dispose();
   });
 
   it("問い合わせ中の二重 close 要求は再送しない", () => {
@@ -338,13 +415,17 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
     expect(forceClose).not.toHaveBeenCalled();
   });
 
-  it("登録解除・配達例外・発行例外で番号を失効する", () => {
+  it("登録解除・配達例外・発行例外で番号を失効する", async () => {
     controller.setHandlerRegistered(true);
     requestClose.mockImplementationOnce(() => {
       throw Error();
     });
     controller.onCloseEvent();
+    reply();
+    await vi.advanceTimersByTimeAsync(CLOSE_VETO_TIMEOUT_MS);
+    expect(confirm).toHaveBeenCalledOnce();
     expect(controller.pending()).toBe(false);
+    expect(forceClose).not.toHaveBeenCalled();
     controller.onCloseEvent();
     controller.setHandlerRegistered(false);
     expect(controller.pending()).toBe(false);

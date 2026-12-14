@@ -229,10 +229,18 @@ export interface CloseVetoHooks {
 
 interface Attempt {
   requestId: number;
-  phase: "request" | "continue" | "saving" | "final" | "asking" | "issued";
+  phase:
+    | "request"
+    | "continue"
+    | "saving"
+    | "final"
+    | "unreachable"
+    | "asking"
+    | "issued";
   discard?: boolean;
   probing?: boolean;
-  overdue?: boolean;
+  unavailable?: boolean;
+  sent?: boolean;
   question?: AbortController;
 }
 
@@ -242,16 +250,24 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
   let current: Attempt | undefined;
   let registered = false;
   let pass = false;
+  let issuing = false;
   let hung = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let cancelled: number | undefined;
+  const cancelled = new Set<number>();
+  let retry: ReturnType<typeof setTimeout> | undefined;
 
   function notifyCancelled() {
-    if (cancelled === undefined || !hooks.canIssue()) return;
-    try {
-      hooks.requestClose({ requestId: cancelled, phase: "cancel" });
-    } catch {
-      // 同じ文書が復帰したときに再送する。
+    clearTimeout(retry);
+    if (!registered || !cancelled.size) return;
+    // 送信の成功は受領ではない。文書交替・退場では dispose が監視ごと回収する。
+    retry = setTimeout(notifyCancelled, CLOSE_VETO_TIMEOUT_MS);
+    if (!hooks.canIssue()) return;
+    for (const requestId of cancelled) {
+      try {
+        hooks.requestClose({ requestId, phase: "cancel" });
+      } catch {
+        // 同じ番号のまま次の照合で再送する。
+      }
     }
   }
 
@@ -266,18 +282,22 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
 
   function cancel() {
     const previous = reset();
-    if (previous) {
-      cancelled = previous.requestId;
+    if (previous?.sent) {
+      cancelled.add(previous.requestId);
       notifyCancelled();
     }
   }
 
   function issue(attempt: Attempt, discard: boolean) {
     if (attempt !== current) return;
-    if (!hooks.canIssue()) return cancel();
-    clearTimeout(timer);
     const forced = attempt.phase === "asking";
+    if (attempt.unavailable) {
+      if (!forced || hooks.canIssue()) return cancel();
+    } else if (!hooks.canIssue()) return cancel();
+    clearTimeout(timer);
     attempt.phase = "issued";
+    attempt.question = undefined;
+    issuing = true;
     pass = !discard;
     try {
       hooks.issue(forced ? "force" : discard ? "discard" : "close");
@@ -286,21 +306,34 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
     } catch {
       cancel();
     } finally {
-      pass = false;
+      issuing = pass = false;
     }
-    if (current === attempt) {
-      timer = setTimeout(() => {
-        if (current !== attempt) return;
-        attempt.overdue = true;
-        if (!hung && hooks.canIssue()) cancel();
-      }, 2000);
-    }
+  }
+
+  // 通過後の別の閉じる操作。確認だけを受け付け、待つ・例外・復帰でも封鎖は解かない。
+  function askWhileIssued(attempt: Attempt) {
+    if (issuing || attempt.question) return;
+    const question = new AbortController();
+    attempt.question = question;
+    timer = setTimeout(async () => {
+      try {
+        if (await hooks.confirm(question.signal)) {
+          if (current === attempt && !question.signal.aborted)
+            hooks.issue("force");
+        }
+      } catch {
+        // 発行済みの閉鎖を中断した証拠ではない。
+      } finally {
+        attempt.question = undefined;
+      }
+    }, CLOSE_VETO_TIMEOUT_MS);
   }
 
   async function ask() {
     const attempt = current;
     if (!attempt || attempt.phase === "asking" || attempt.phase === "issued")
       return;
+    if (attempt.unavailable && hooks.canIssue()) return cancel();
     clearTimeout(timer);
     attempt.phase = "asking";
     attempt.question = new AbortController();
@@ -315,11 +348,14 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
 
   function send(request: CloseRequest) {
     timer = setTimeout(ask, CLOSE_VETO_TIMEOUT_MS);
-    if (!registered) return;
+    if (!registered || !current) return;
+    current.sent = true;
     try {
       hooks.requestClose(request);
     } catch {
-      cancel();
+      // 配送できない窓でも、通常の許可は失効させて作者の確認だけを残す。
+      if (current?.requestId === request.requestId)
+        current.phase = "unreachable";
     }
   }
 
@@ -329,16 +365,25 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
         pass = false;
         return true;
       }
-      if (!current && hooks.canIssue()) {
+      if (!current) {
         current = { requestId: nextCloseRequestId++, phase: "request" };
-        if (hung) void ask();
+        if (!hooks.canIssue()) {
+          current.unavailable = true;
+          current.phase = "unreachable";
+          timer = setTimeout(ask, CLOSE_VETO_TIMEOUT_MS);
+        } else if (hung) void ask();
         else send({ requestId: current.requestId, phase: "request" });
-      }
+      } else if (current.phase === "issued") askWhileIssued(current);
       return false;
     },
     onReply(reply: CloseReply) {
       const { requestId, phase, veto } = reply;
-      if (phase === "cancel" && cancelled === requestId) cancelled = undefined;
+      if (phase === "cancel") {
+        if (registered && !veto && hooks.canIssue())
+          cancelled.delete(requestId);
+        if (!cancelled.size) clearTimeout(retry);
+        return;
+      }
       if (
         !current ||
         !registered ||
@@ -389,20 +434,28 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
     },
     setHandlerRegistered(value: boolean) {
       registered = value;
-      cancel();
+      if (current && current.phase !== "issued" && !current.unavailable)
+        cancel();
+      else notifyCancelled();
     },
     setUnresponsive(value: boolean) {
       hung = value;
-      if (value) void ask();
-      else if (current?.overdue && hooks.canIssue()) cancel();
+      if (value && !current?.unavailable) void ask();
       else notifyCancelled();
     },
     pending: () => !!current,
     cancel,
-    notifyCancelled,
+    navigating() {
+      if (current?.phase !== "issued" && !current?.unavailable) cancel();
+    },
+    stoppedLoading() {
+      if (current?.unavailable && hooks.canIssue()) reset();
+      notifyCancelled();
+    },
     dispose() {
       registered = hung = false;
-      cancelled = undefined;
+      clearTimeout(retry);
+      cancelled.clear();
       reset();
     },
   };

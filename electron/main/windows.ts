@@ -240,20 +240,37 @@ function attachWindowChrome(
 
   // §6.4: close veto 非同期プロトコル
   let navigating = false;
+  let loadFailed = false;
   let forced = false;
+  let passedClose: Electron.Event | undefined;
   const controller = createCloseVetoController({
-    canIssue: () =>
-      !navigating &&
-      getWindow(label) === win &&
-      !sender.isDestroyed() &&
-      documents.has(sender) &&
-      !sender.mainFrame.detached &&
-      !sender.isLoadingMainFrame(),
+    canIssue() {
+      try {
+        return (
+          !navigating &&
+          !loadFailed &&
+          getWindow(label) === win &&
+          !sender.isDestroyed() &&
+          documents.has(sender) &&
+          !sender.mainFrame.detached &&
+          !sender.isLoadingMainFrame()
+        );
+      } catch {
+        // 主枠の退場中は getter 自体が失敗する。
+        return false;
+      }
+    },
     requestClose: (request) => sender.send(IPC.closeRequested, request),
     issue(action) {
+      if (win.isDestroyed()) return;
       forced = action === "force";
-      if (action === "close") win.close();
-      else win.destroy();
+      if (action !== "close") return win.destroy();
+      try {
+        win.close();
+        if (passedClose?.defaultPrevented) controller.cancel();
+      } finally {
+        passedClose = undefined;
+      }
     },
     async confirm(signal) {
       const { response } = await dialog.showMessageBox(win, {
@@ -278,24 +295,31 @@ function attachWindowChrome(
     if (!event.isMainFrame || event.isSameDocument || !controller.pending())
       return;
     event.preventDefault();
-    controller.cancel();
+    controller.navigating();
   });
   sender.on("did-start-navigation", (event) => {
     if (!event.isMainFrame || event.isSameDocument) return;
     navigating = true;
-    controller.cancel();
+    controller.navigating();
   });
   sender.on("will-prevent-unload", () => {
     navigating = false;
     controller.cancel();
   });
+  sender.on(
+    "did-fail-load",
+    (_event, code, _description, _url, isMainFrame) => {
+      // エラー文書でも did-stop-loading は来る。ERR_ABORTED は元の文書に戻り得る。
+      if (isMainFrame && code !== -3) loadFailed = true;
+    },
+  );
   sender.on("did-stop-loading", () => {
     navigating = false;
-    controller.notifyCancelled();
+    controller.stoppedLoading();
   });
   // 文書交替時は同じ主枠でも登録・待ち・旧文書宛の取消を引き継がない。
   sender.on("did-navigate", () => {
-    navigating = false;
+    navigating = loadFailed = false;
     controller.dispose();
   });
   const retire = () => {
@@ -306,7 +330,8 @@ function attachWindowChrome(
   sender.on("destroyed", retire);
 
   win.on("close", (e) => {
-    if (!controller.onCloseEvent()) e.preventDefault();
+    if (controller.onCloseEvent()) passedClose = e;
+    else e.preventDefault();
   });
   win.on("closed", () => {
     controller.dispose();
@@ -407,7 +432,7 @@ export function createMainWindow(): BrowserWindow {
   // §6.5: メイン窓 closed で全パネル窓を閉じる（残った窓が無くなれば
   // window-all-closed → app.quit()（index.ts）で終了する）。
   win.on("closed", () => {
-    closeAllPanelWindows();
+    if (!getWindow("main")) closeAllPanelWindows();
   });
 
   const rendererUrl = getDevRendererUrl();

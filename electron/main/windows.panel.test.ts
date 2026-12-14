@@ -32,6 +32,7 @@ type Handler = (...args: unknown[]) => void;
 
 class FakeBrowserWindow {
   static instances: FakeBrowserWindow[] = [];
+  static delayNavigation = false;
 
   options: Record<string, unknown>;
   loadedUrl: string | null = null;
@@ -52,9 +53,7 @@ class FakeBrowserWindow {
   });
   loadURL = vi.fn((url: string) => {
     this.loadedUrl = url;
-    for (const [event, handler] of this.webContents.on.mock.calls) {
-      if (event === "did-navigate") handler();
-    }
+    if (!FakeBrowserWindow.delayNavigation) this.web("did-navigate");
     return Promise.resolve();
   });
 
@@ -121,13 +120,14 @@ class FakeBrowserWindow {
 
   /** 実 BrowserWindow の close 契約の近似: close → (veto なしなら) closed。 */
   close = vi.fn(() => {
-    let prevented = false;
-    this.emit("close", {
-      preventDefault: () => {
-        prevented = true;
+    const event = {
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
       },
-    });
-    if (!prevented) {
+    };
+    this.emit("close", event);
+    if (!event.defaultPrevented) {
       this.destroyed = true;
       this.emit("closed");
     }
@@ -648,6 +648,170 @@ describe("終了の問い合わせ（windows.ts ↔ preload）", () => {
     const reply = { ...sender.send.mock.calls[0][1], veto: false };
     return { win, event, reply };
   }
+
+  it.each([
+    "crashed",
+    "初回遷移前",
+    "読込失敗",
+    "loading",
+    "navigating",
+    "detached",
+    "destroyed",
+    "主枠例外",
+  ])(
+    "%s: 文書に要求できなくても、待つ→新しい操作の明示確認だけで本人を閉じる",
+    async (kind) => {
+      vi.useFakeTimers();
+      FakeBrowserWindow.delayNavigation =
+        kind === "初回遷移前" || kind === "読込失敗";
+      const win = createMainWindow() as unknown as FakeBrowserWindow;
+      FakeBrowserWindow.delayNavigation = false;
+      const sender = win.webContents;
+      try {
+        if (kind === "crashed")
+          win.web("render-process-gone", {}, { reason: "crashed" });
+        if (kind === "読込失敗")
+          win.web("did-fail-load", {}, -6, "failed", "", true);
+        if (kind === "loading") sender.isLoadingMainFrame.mockReturnValue(true);
+        if (kind === "navigating")
+          win.web("did-start-navigation", { isMainFrame: true });
+        if (kind === "detached") sender.mainFrame.detached = true;
+        if (kind === "destroyed") {
+          sender.isDestroyed = () => true;
+          win.web("destroyed");
+        }
+        if (kind === "主枠例外")
+          Object.defineProperty(sender, "mainFrame", {
+            get: () => {
+              throw Error();
+            },
+          });
+        showMessageBox.mockClear();
+        win.close();
+        win.close();
+        await vi.advanceTimersByTimeAsync(1499);
+        expect(showMessageBox).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(8501);
+        expect(showMessageBox).toHaveBeenCalledOnce();
+        expect(win.destroyed).toBe(false);
+        showMessageBox.mockResolvedValueOnce({ response: 1 });
+        win.close();
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(win.destroy).toHaveBeenCalledOnce();
+        expect(win.destroyed).toBe(true);
+        expect(sender.send).not.toHaveBeenCalled();
+      } finally {
+        if (!win.destroyed) win.destroy();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("遷移が失敗した窓では did-stop-loading を復旧と誤認しない", async () => {
+    vi.useFakeTimers();
+    openPanelWindow("panel-failed", {});
+    const win = FakeBrowserWindow.instances.at(-1)!;
+    try {
+      showMessageBox.mockClear();
+      win.web("did-start-navigation", { isMainFrame: true });
+      win.web("did-fail-load", {}, -6, "failed", "", true);
+      win.close();
+      win.web("did-stop-loading");
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(showMessageBox).toHaveBeenCalledOnce();
+      expect(win.destroyed).toBe(false);
+      win.web("did-navigate");
+      await connectPreload(win, () => false);
+      win.close();
+      finish(win, win.webContents.send.mock.calls.at(-1)![1].requestId);
+      expect(win.destroyed).toBe(true);
+    } finally {
+      if (!win.destroyed) win.destroy();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["did-navigate", "did-stop-loading"])(
+    "%s で読込が戻れば確認を撤回し、遅い回答を使わない",
+    async (event) => {
+      vi.useFakeTimers();
+      const win = createMainWindow() as unknown as FakeBrowserWindow;
+      try {
+        showMessageBox.mockClear();
+        win.web("did-start-navigation", { isMainFrame: true });
+        win.close();
+        win.web(event);
+        await vi.advanceTimersByTimeAsync(1600);
+        expect(showMessageBox).not.toHaveBeenCalled();
+        win.web("did-start-navigation", { isMainFrame: true });
+        let answer!: (result: { response: number }) => void;
+        showMessageBox.mockImplementationOnce(
+          () =>
+            new Promise((done) => {
+              answer = done;
+            }),
+        );
+        win.close();
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(showMessageBox).toHaveBeenCalledOnce();
+        const [, options] = showMessageBox.mock.calls[0] as unknown as [
+          unknown,
+          { signal: AbortSignal },
+        ];
+        win.web(event);
+        expect(options.signal.aborted).toBe(true);
+        answer({ response: 1 });
+        await Promise.resolve();
+        expect(win.destroyed).toBe(false);
+      } finally {
+        win.destroy();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("同名再開後に旧本体の確認が届いても新しい本体・別窓へ終了を渡さない", async () => {
+    vi.useFakeTimers();
+    const old = createMainWindow() as unknown as FakeBrowserWindow;
+    old.web("render-process-gone");
+    let answer!: (result: { response: number }) => void;
+    showMessageBox.mockImplementationOnce(
+      () =>
+        new Promise((done) => {
+          answer = done;
+        }),
+    );
+    old.close();
+    await vi.advanceTimersByTimeAsync(1500);
+    old.destroyed = true;
+    const next = createMainWindow() as unknown as FakeBrowserWindow;
+    openPanelWindow("panel-reopened", {});
+    const child = FakeBrowserWindow.instances.at(-1)!;
+    try {
+      answer({ response: 1 });
+      await Promise.resolve();
+      old.emit("closed");
+      expect(old.destroy).not.toHaveBeenCalled();
+      expect(next.destroyed).toBe(false);
+      expect(child.close).not.toHaveBeenCalled();
+    } finally {
+      child.destroy();
+      next.destroy();
+      vi.useRealTimers();
+    }
+  });
+
+  it("通過した close の同期拒否なら本人へ取消を返す", () => {
+    const { win, event, reply } = pendingPanel("panel-veto");
+    win.on("close", (e) => (e as Electron.Event).preventDefault());
+    approve(win);
+    expect(win.destroyed).toBe(false);
+    expect(event.sender.send).toHaveBeenLastCalledWith(IPC.closeRequested, {
+      requestId: reply.requestId,
+      phase: "cancel",
+    });
+    win.destroy();
+  });
 
   it.each(["main", "panel"])(
     "%s: 未登録・1.5 秒・保存保留では再発行しない",

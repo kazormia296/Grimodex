@@ -64,6 +64,7 @@ interface BridgeUnderTest {
     isFullscreen(): Promise<boolean>;
     onResized(cb: () => void): () => void;
     onCloseRequested(cb: () => boolean): () => void;
+    close(control: { phase: "cancel"; requestId: number }): Promise<void>;
   };
 }
 
@@ -269,6 +270,26 @@ describe("close veto プロトコル（§6.4 手順 2）", () => {
     }
   });
 
+  it("画面からの取消送信が失敗しても保存中の次の照会に続行を返さない", async () => {
+    const bridge = await loadPreload();
+    bridge.windowControls.onCloseRequested(() => false);
+    fire(IPC.closeRequested, request);
+    const next = { ...request, phase: "continue" };
+    fire(IPC.closeRequested, next);
+    mocks.invoke.mockRejectedValueOnce(Error("undelivered"));
+    await expect(
+      bridge.windowControls.close({
+        requestId: request.requestId,
+        phase: "cancel",
+      }),
+    ).rejects.toThrow();
+    fire(IPC.closeRequested, next);
+    expect(mocks.send).toHaveBeenLastCalledWith(IPC.closeReply, {
+      ...next,
+      veto: true,
+    });
+  });
+
   it("保存待ちの同じ続行には再び静止を始めずに応じる", async () => {
     const bridge = await loadPreload();
     const handler = vi.fn(() => false);
@@ -282,6 +303,30 @@ describe("close veto プロトコル（§6.4 手順 2）", () => {
       ...next,
       veto: false,
     });
+  });
+
+  it("取消が要求より先着しても、担当不在・拒否の間は受領せず同一文書の再送で解除する", async () => {
+    const bridge = await loadPreload();
+    const cancel = { ...request, phase: "cancel" };
+    fire(IPC.closeRequested, cancel);
+    expect(mocks.send).toHaveBeenLastCalledWith(IPC.closeReply, {
+      ...cancel,
+      veto: true,
+    });
+    const handle = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    bridge.windowControls.onCloseRequested(handle);
+    fire(IPC.closeRequested, cancel);
+    expect(mocks.send).toHaveBeenLastCalledWith(IPC.closeReply, {
+      ...cancel,
+      veto: true,
+    });
+    fire(IPC.closeRequested, cancel);
+    expect(mocks.send).toHaveBeenLastCalledWith(IPC.closeReply, {
+      ...cancel,
+      veto: false,
+    });
+    fire(IPC.closeRequested, request);
+    expect(handle).toHaveBeenCalledTimes(2);
   });
 
   it("同数でも担当が入れ替われば最終確認は通らない", async () => {
