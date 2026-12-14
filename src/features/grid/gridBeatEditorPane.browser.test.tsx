@@ -1058,16 +1058,27 @@ describe("Grid の未配置ビートの番号", () => {
     },
   );
 
-  async function cancelWorkspaceSwitch() {
-    await act(async () => setCurrentWorkspaceIdentity(null));
+  function mountCard(timing: string) {
+    if (timing === "切替中") setCurrentWorkspaceIdentity(null);
+    return card();
+  }
+
+  async function cancelWorkspaceSwitch(timing: string) {
+    if (timing === "切替前")
+      await act(async () => setCurrentWorkspaceIdentity(null));
     await act(async () =>
       setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 1 }),
     );
   }
 
-  it.each(["失敗", "保留"])(
-    "作品切替の中止後は同じ一覧の再取得で一度だけ読み直し、2行目に保存できる（SELECT %s）",
-    async (result) => {
+  it.each([
+    ["切替前", "失敗"],
+    ["切替前", "保留"],
+    ["切替中", "失敗"],
+    ["切替中", "保留"],
+  ])(
+    "%sにマウントし、作品切替の中止後は同じ一覧の再取得で一度だけ読み直し、2行目に保存できる（SELECT %s）",
+    async (timing, result) => {
       db.run(
         "UPDATE tree_nodes SET unplaced_beats_doc = ?, unplaced_beat_preview = ?",
         [JSON.stringify([beat("A"), beat("old", "B")]), '["A","B"]'],
@@ -1080,12 +1091,12 @@ describe("Grid の未配置ビートの番号", () => {
       } else {
         beatRead = latch();
       }
-      const grid = card();
+      const grid = mountCard(timing);
       await act(async () => {});
       expect(beatReads).toHaveBeenCalledOnce();
       if (beatRead) expect(beatRead.entered).toHaveBeenCalledOnce();
 
-      await cancelWorkspaceSwitch();
+      await cancelWorkspaceSwitch(timing);
       await act(async () => beatRead?.release());
       expect(preview().unplacedBeatIds).toBeUndefined();
       await userEvent.dblClick(grid.rows()[1]);
@@ -1110,17 +1121,23 @@ describe("Grid の未配置ビートの番号", () => {
     },
   );
 
-  it.each(["作業場", "作品"])(
-    "別の%sに切り替えたままなら古いカードに番号を載せず同じ一覧でも読み直さない",
-    async (target) => {
+  it.each([
+    ["切替前", "作業場"],
+    ["切替前", "作品"],
+    ["切替中", "作業場"],
+    ["切替中", "作品"],
+  ])(
+    "%sにマウントし、別の%sに切り替えたままなら古いカードに番号を載せず同じ一覧でも読み直さない",
+    async (timing, target) => {
       await useTreeStore.getState().reloadTreeOrThrow(projectId);
       beatRead = latch();
-      const grid = card();
+      const grid = mountCard(timing);
       await until(() => beatRead?.entered.mock.calls.length);
       if (target === "作業場") {
         setCurrentWorkspaceIdentity({ path: "/other.gdx", openRevision: 2 });
       } else {
         useProjectStore.setState({ currentProjectId: "other" });
+        if (timing === "切替中") await cancelWorkspaceSwitch(timing);
       }
       await act(async () => beatRead?.release());
       expect(preview().unplacedBeatIds).toBeUndefined();
@@ -1147,9 +1164,9 @@ describe("Grid の未配置ビートの番号", () => {
     expect(preview().unplacedBeatIds).toEqual(["A", "B"]);
   });
 
-  it.each(["", "作品切替の中止後に"])(
-    "番号の補完に失敗したカードを%s外すと購読が解除され再取得でも読まない",
-    async (afterSwitch) => {
+  it.each(["切替なし", "切替前", "切替中"])(
+    "%sにマウントし、番号の補完に失敗したカードを外すと購読が解除され再取得でも読まない",
+    async (timing) => {
       await useTreeStore.getState().reloadTreeOrThrow(projectId);
       db.run("UPDATE tree_nodes SET unplaced_beats_doc = '['");
       // 離脱後は refresh が呼ばれても再描画されないので、通知自体も確認する。
@@ -1161,10 +1178,10 @@ describe("Grid の未配置ビートの番号", () => {
           listener(...args);
         }),
       );
-      const grid = card();
+      const grid = mountCard(timing);
       await act(async () => {});
       expect(beatReads).toHaveBeenCalledOnce();
-      if (afterSwitch) await cancelWorkspaceSwitch();
+      if (timing !== "切替なし") await cancelWorkspaceSwitch(timing);
       grid.unmount();
       notified.mockClear();
       await act(async () =>

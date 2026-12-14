@@ -6,7 +6,7 @@ import { treeNodes } from "@/db/schema";
 import { useProjectStore } from "@/features/project/projectStore";
 import { awaitPendingSceneContentWrite } from "@/features/tree/pendingSceneWrites";
 import { useTreeStore, type NodeBeatPreview } from "@/features/tree/treeStore";
-import { subscribeCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import * as workspace from "@/runtime/workspaceIdentity";
 import { gridBeatScope } from "../inlineAi/inlineAiPeerGuard";
 import { buildUnplacedBeatPreview } from "./unplacedBeatPreview";
 
@@ -26,6 +26,8 @@ export function useGridBeatPreviewIds(
       return;
 
     const scope = gridBeatScope();
+    const owner = workspace.getCurrentWorkspaceIdentity();
+    const generation = useTreeStore.getState().hydratedWorkspaceOpenRevision;
     let active = true;
     const current = () =>
       active &&
@@ -35,12 +37,16 @@ export function useGridBeatPreviewIds(
       // 切替が中止されたら次の一覧更新で読み直せるよう、購読は残す。
       if (!current()) active = false;
     };
-    const stopWorkspace = subscribeCurrentWorkspaceIdentity(check);
+    const stopWorkspace = workspace.subscribeCurrentWorkspaceIdentity(check);
     const stopProject = useProjectStore.subscribe(check);
     const stopTree = useTreeStore.subscribe((state, prev) => {
       const before = prev.nodePreviews[sceneId];
       const next = state.nodePreviews[sceneId];
-      if (next === before || scope !== gridBeatScope()) return;
+      if (next === before || projectId !== getCurrentProjectId()) return;
+      if (scope !== gridBeatScope()) {
+        const now = workspace.getCurrentWorkspaceIdentity();
+        if (owner || now?.openRevision !== generation) return;
+      }
       // 配置済みだけなら継続。ツリー再取得では同じ表示でも nodes も替わる。
       if (
         state.nodes === prev.nodes &&
