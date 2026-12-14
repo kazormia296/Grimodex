@@ -1139,6 +1139,119 @@ describe("Mastra memory adapters against the real Native addon", () => {
     ).toBeNull();
   });
 
+  it("keeps both X calls and their result digests across SQLite and a fresh memory turn", async () => {
+    const { createMastraAgentRuntime } =
+      await import("./mastra/agentRuntime.js");
+    const { fixtureAudit, route, tool } =
+      await import("../test-fixtures/mastraDurableStepProtocol.js");
+    const { backend, projectId } = await openSampleWorkspace();
+    const storage = new NativeMemoryStorage(backend, projectId);
+    const owner = new MemoryRuntimeOwner(backend);
+    const resourceId = "reuse-resource";
+    const threadId = "reuse-thread";
+    const now = new Date();
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: threadId,
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const inputs = ["A", "B"].map((id) => ({ id, chapter: "fixture" }));
+    const requests: AgentWireArgs[] = [];
+    const run = (content: string) =>
+      owner.withTurn(
+        () => {},
+        (scoped) =>
+          createMastraAgentRuntime().runTurn({
+            memory: { backend: scoped, projectId, chatSessionId: threadId },
+            instructions: "system",
+            messages: [{ role: "user", content }],
+            route,
+            systemCacheSegments: null,
+            systemVolatileTail: null,
+            signal: new AbortController().signal,
+            audit: fixtureAudit(projectId, content),
+            toolDefinitions: [tool],
+            bindings: [
+              {
+                ...tool,
+                execute: async () => ({
+                  text: `R${requests.length}`,
+                  summary: "",
+                  tokensUsed: 2,
+                }),
+              },
+            ],
+            countTokens: (text) => text.length,
+            tokenBudget: 1000,
+            send: async (request) => {
+              const input = inputs[requests.length];
+              requests.push(request);
+              return input
+                ? {
+                    stopReason: "tool_use",
+                    blocks: [
+                      { type: "tool_use", id: "X", name: tool.name, input },
+                    ],
+                  }
+                : {
+                    stopReason: "end_turn",
+                    blocks: [{ type: "text", content: "done" }],
+                  };
+            },
+          }),
+      );
+    await run("first");
+    expect(requests).toHaveLength(3);
+    const { messages } = await storage.listMessages({
+      threadId,
+      resourceId,
+      perPage: false,
+    });
+    const calls = messages[1]!.content.parts.flatMap((part) =>
+      part.type === "tool-invocation" ? [part.toolInvocation] : [],
+    );
+    const expected = inputs.map((args, index) => ({
+      toolCallId: "X",
+      toolName: tool.name,
+      args,
+      result: `sha256:${createHash("sha256")
+        .update(JSON.stringify(`R${index + 1}`))
+        .digest("hex")}`,
+    }));
+    expect(calls).toMatchObject(expected);
+    await run("next");
+    expect(requests).toHaveLength(4);
+    expect(
+      requests[3]!.messages.filter(
+        (m) =>
+          m.role === "tool_result" ||
+          (m.role === "assistant" && m.toolUses?.length),
+      ),
+    ).toEqual(
+      expected.flatMap(({ args, result }) => [
+        {
+          role: "assistant",
+          content: "",
+          toolUses: [{ id: "X", name: tool.name, input: args }],
+        },
+        {
+          role: "tool_result",
+          toolUseId: "X",
+          content: result,
+          isError: false,
+        },
+      ]),
+    );
+    expect(JSON.stringify([messages, requests])).not.toContain("u2c_");
+  });
+
   it("reloads only the bound session across two runTurn calls through the closed-M journey seam", async () => {
     const ws = await openSampleWorkspace();
     const memoryOwner = new MemoryRuntimeOwner(ws.backend);
