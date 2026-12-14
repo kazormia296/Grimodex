@@ -66,6 +66,7 @@ import {
   buildAiBranchSeedChipMeta,
   collectAiBranchSeeds,
   listAiBranchCodexIdsNotSent,
+  listAiBranchTreeIdsNotSent,
   runAiBranchGeneration,
   type AiBranchSeedSource,
 } from "./aiBranchContext";
@@ -522,6 +523,48 @@ describe("AI Branch の場面・ノートの種", () => {
     },
   );
 
+  it.each(["scene", "note"] as const)(
+    "%s の注記と送信はそれぞれの時点の保存値で判定する",
+    async (type) => {
+      const [base] = await treeApi.listNodes(P1);
+      const rows = Array.from({ length: 6 }, (_, i) => ({
+        ...base,
+        id: `tree-${i}`,
+        title: `種の題${i}`,
+        synopsis: `種の要旨${i}`,
+        contextMode: "mentioned",
+        nodeType: type,
+      }));
+      useTreeStore.setState({ nodes: rows } as never);
+      const nodes = nodesOf(...rows.map((r) => `${type}:${r.id}`));
+      const seeds = collectAiBranchSeeds(nodes, [], []);
+      expect(seeds).toHaveLength(rows.length);
+      const saved = [
+        { ...rows[0], contextMode: "hidden" },
+        { ...rows[1], contextMode: "unknown" },
+        { ...rows[3], projectId: P2 },
+        rows[4],
+        rows[5],
+      ];
+      const read = vi.spyOn(treeApi, "listNodes").mockResolvedValue(saved);
+      const nodeIds = rows.map((r) => r.id);
+      expect(
+        await listAiBranchTreeIdsNotSent({ projectId: P1, nodeIds }),
+      ).toEqual(new Set(nodeIds.slice(0, 4)));
+      read.mockResolvedValue([
+        ...saved.slice(0, -1),
+        { ...rows[5], contextMode: "hidden" },
+      ]);
+      await run(seeds);
+      expect(read).toHaveBeenCalledTimes(2);
+      const sent = sentText();
+      for (const [i, row] of rows.entries()) {
+        expect(sent.includes(row.title)).toBe(i === 4);
+        expect(sent.includes(row.synopsis)).toBe(i === 4);
+      }
+    },
+  );
+
   it("送信時に扱いが不明な場面の種を除く", async () => {
     const [scene] = await treeApi.listNodes(P1);
     vi.spyOn(treeApi, "listNodes").mockResolvedValue([
@@ -807,6 +850,9 @@ describe("L7 配線：generateAiBranchCards の呼び元は runAiBranchGeneratio
     expect(src).toMatch(
       /listAiBranchCodexIdsNotSent\(\{\s*projectId: aiBranchDialog\.authority\.projectId,\s*entryIds,?\s*\}\)/,
     );
+    expect(src).toMatch(
+      /listAiBranchTreeIdsNotSent\(\{\s*projectId: aiBranchDialog\.authority\.projectId,\s*nodeIds,?\s*\}\)/,
+    );
     expect(src).toMatch(/meta: buildAiBranchSeedChipMeta\(n\.id, seeds\)/);
     expect(src).toMatch(/seedNodeTitles = chips\.map\(\(c\) => c\.title\)/);
     expect(src).toMatch(/seedChipMeta = chips\.map\(\(c\) => c\.meta\)/);
@@ -880,9 +926,10 @@ describe("L14 確認ダイアログの注記の判定：送信の直前の判定
 
   it("付箋と収集済みの場面には注記がなく、種に載らない場面と Codex は notSentLocally", () => {
     expect(buildAiBranchSeedChipMeta("sticky:s1", [])).toBeUndefined();
-    expect(
-      buildAiBranchSeedChipMeta("scene:scene-1", NON_CODEX),
-    ).toBeUndefined();
+    expect(buildAiBranchSeedChipMeta("scene:scene-1", NON_CODEX)).toEqual({
+      treeNodeId: "scene-1",
+      notSentLocally: false,
+    });
     expect(buildAiBranchSeedChipMeta("scene:x", [])).toEqual({
       notSentLocally: true,
     });

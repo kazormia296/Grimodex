@@ -1,5 +1,8 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi } from "vitest";
+import { StrictMode } from "react";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import * as treeApi from "@/features/tree/api";
+import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import {
   render,
   screen,
@@ -10,6 +13,8 @@ import {
 import { AINodeDialog } from "./AINodeDialog";
 import {
   buildAiBranchSeedChipMeta,
+  collectAiBranchSeeds,
+  listAiBranchTreeIdsNotSent,
   type AiBranchSeedChipMeta,
 } from "./aiBranchContext";
 
@@ -69,6 +74,7 @@ describe("AINodeDialog — 「AI には送られません」の注記", () => {
     over: Partial<{
       titles: string[];
       meta: (AiBranchSeedChipMeta | undefined)[];
+      resolveTree: (ids: string[]) => Promise<ReadonlySet<string>>;
     }> = {},
   ) {
     const props = (titles: string[], meta: typeof META) => (
@@ -78,6 +84,7 @@ describe("AINodeDialog — 「AI には送られません」の注記", () => {
         seedNodeTitles={titles}
         seedChipMeta={meta}
         resolveNotSentCodexIds={resolve}
+        resolveNotSentTreeIds={over.resolveTree}
         onConfirm={vi.fn()}
         onCancel={vi.fn()}
       />
@@ -125,6 +132,106 @@ describe("AINodeDialog — 「AI には送られません」の注記", () => {
     expect(noteIn("赤ノート")).toBe(true);
     expect(noteIn("青ノート")).toBe(false);
     expect(resolve).not.toHaveBeenCalled();
+  });
+
+  describe("場面・ノートの保存値による注記", () => {
+    const projectId = "p1";
+    const resolveTree = (nodeIds: string[]) =>
+      listAiBranchTreeIdsNotSent({ projectId, nodeIds });
+
+    afterEach(() => vi.restoreAllMocks());
+
+    it.each(["scene", "note"])(
+      "%s は保存側で送れない種だけに注記し、一覧を一度だけ読む",
+      async (type) => {
+        const rows = ["赤", "青", "白", "黄", "緑"].map((title, i) => ({
+          id: `node-${i}`,
+          projectId,
+          title,
+          contextMode: "mentioned",
+        }));
+        const state = useTreeStore.getState();
+        vi.spyOn(useTreeStore, "getState").mockReturnValue({
+          ...state,
+          nodes: rows as TreeNodeData[],
+        });
+        const read = vi
+          .spyOn(treeApi, "listNodes")
+          .mockResolvedValue([
+            { ...rows[0], contextMode: "hidden" },
+            { ...rows[1], contextMode: "unknown" },
+            { ...rows[3], projectId: "p2" },
+            rows[4],
+          ] as treeApi.TreeNodeLite[]);
+        const nodes = rows.map(({ id }) => ({
+          id: `${type}:${id}`,
+          data: {},
+          position: { x: 0, y: 0 },
+        }));
+        const seeds = collectAiBranchSeeds(nodes, [], []);
+        expect(seeds).toHaveLength(rows.length);
+        const dialog = () => (
+          <StrictMode>
+            <AINodeDialog
+              boardId="b1"
+              spawnPosition={{ x: 0, y: 0 }}
+              seedNodeTitles={rows.map((r) => r.title)}
+              seedChipMeta={nodes.map((n) =>
+                buildAiBranchSeedChipMeta(n.id, seeds),
+              )}
+              resolveNotSentTreeIds={resolveTree}
+              onConfirm={vi.fn()}
+              onCancel={vi.fn()}
+            />
+          </StrictMode>
+        );
+        const view = render(dialog());
+        await act(async () => {});
+        view.rerender(dialog());
+        expect(rows.map((r) => noteIn(r.title))).toEqual([
+          true,
+          true,
+          true,
+          true,
+          false,
+        ]);
+        expect(read).toHaveBeenCalledExactlyOnceWith(projectId);
+      },
+    );
+
+    it("読みが失敗しても収集済みの種は注記なしで、収集対象外なら読まない", async () => {
+      const read = vi
+        .spyOn(treeApi, "listNodes")
+        .mockRejectedValue(new Error("read"));
+      const view = renderDialog(undefined, {
+        titles: ["赤"],
+        meta: [buildAiBranchSeedChipMeta("note:red", [])],
+        resolveTree,
+      });
+      expect(noteIn("赤")).toBe(true);
+      expect(read).not.toHaveBeenCalled();
+      view.update(["青"], [{ treeNodeId: "blue" }]);
+      await act(async () => {});
+      expect(read).toHaveBeenCalledExactlyOnceWith(projectId);
+      expect(noteIn("青")).toBe(false);
+    });
+
+    it("一覧を替えた後は新しい結果だけを使い、同じ id の Codex と区別する", async () => {
+      const releases: ((ids: Set<string>) => void)[] = [];
+      const view = renderDialog(async () => new Set(), {
+        titles: ["赤"],
+        meta: [{ treeNodeId: "red" }],
+        resolveTree: () => new Promise((resolve) => releases.push(resolve)),
+      });
+      view.update(
+        ["青", "項目"],
+        [{ treeNodeId: "blue" }, { codexEntryId: "blue" }],
+      );
+      await act(async () => releases[1](new Set(["blue"])));
+      await act(async () => releases[0](new Set(["red"])));
+      expect(noteIn("青")).toBe(true);
+      expect(noteIn("項目")).toBe(false);
+    });
   });
 
   it("判定中は注記なし（chip はそのまま）で、判定が返るまでダイアログは使える", async () => {

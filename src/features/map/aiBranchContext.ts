@@ -285,12 +285,38 @@ export async function listAiBranchCodexIdsNotSent(input: {
   return findHiddenCodexIds(projectId, new Set(input.entryIds));
 }
 
+/** 注記と送信の各時点で、保存側で許される場面・ノートを読み直す。 */
+async function listOpenTreeIds(projectId: string): Promise<Set<string>> {
+  const open = new Set<string>();
+  for (const node of await listNodes(projectId)) {
+    if (
+      node.projectId === projectId &&
+      !isCodexContextModeHiddenFromAi(node.contextMode ?? "mentioned")
+    ) {
+      open.add(node.id);
+    }
+  }
+  return open;
+}
+
+export async function listAiBranchTreeIdsNotSent(input: {
+  projectId: string;
+  nodeIds: readonly string[];
+}): Promise<Set<string>> {
+  const projectId = input.projectId?.trim();
+  if (!projectId) throw new AiBranchHiddenCheckFailedError();
+  if (!input.nodeIds.length) return new Set();
+  const open = await listOpenTreeIds(projectId);
+  return new Set(input.nodeIds.filter((id) => !open.has(id)));
+}
+
 /**
  * `notSentLocally` は収集時に種から外した項目・場面・ノートを示す。
- * `codexEntryId` は DB で注記を判定する Codex のノードだけが持つ。
+ * 由来の id は DB での注記の判定に使う。
  */
 export interface AiBranchSeedChipMeta {
   codexEntryId?: string;
+  treeNodeId?: string;
   notSentLocally?: boolean;
 }
 
@@ -300,10 +326,12 @@ export function buildAiBranchSeedChipMeta(
   seeds: readonly AiBranchSeedSource[],
 ): AiBranchSeedChipMeta | undefined {
   if (nodeId.startsWith("scene:") || nodeId.startsWith("note:")) {
-    const collected = seeds.some(
+    const collected = seeds.find(
       (s) => s.treeNodeId && `${s.type}:${s.treeNodeId}` === nodeId,
     );
-    return collected ? undefined : { notSentLocally: true };
+    return collected
+      ? { treeNodeId: collected.treeNodeId, notSentLocally: false }
+      : { notSentLocally: true };
   }
   if (!nodeId.startsWith("codex:")) return undefined;
   const codexEntryId = nodeId.slice("codex:".length);
@@ -347,20 +375,13 @@ export async function prepareAiBranchSendContext(input: {
     if (isCodex(s) && s.codexEntryId) entryIds.add(s.codexEntryId);
   }
 
-  const openTreeIds = new Set<string>();
+  let openTreeIds: Set<string>;
   let hidden: Set<string>;
   try {
     hidden = await findHiddenCodexIds(projectId, entryIds);
-    if (input.seeds.some((s) => s.treeNodeId)) {
-      for (const node of await listNodes(projectId)) {
-        if (
-          node.projectId === projectId &&
-          !isCodexContextModeHiddenFromAi(node.contextMode ?? "mentioned")
-        ) {
-          openTreeIds.add(node.id);
-        }
-      }
-    }
+    openTreeIds = input.seeds.some((s) => s.treeNodeId)
+      ? await listOpenTreeIds(projectId)
+      : new Set();
   } catch (error) {
     debugLog.warn(
       "codex-hidden",

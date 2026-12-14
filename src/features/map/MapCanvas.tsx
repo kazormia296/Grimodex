@@ -116,6 +116,7 @@ import {
   runAiBranchGeneration,
   buildAiBranchSeedChipMeta,
   listAiBranchCodexIdsNotSent,
+  listAiBranchTreeIdsNotSent,
   type AiBranchSeedChipMeta,
   AiBranchHiddenCheckFailedError,
   type AiBranchSeedSource,
@@ -1665,7 +1666,7 @@ export function MapCanvas() {
       // store にある最新 entity から body を抜き出して seed payload を構築。
       // 確認ダイアログ表示時点で確定させ、生成リクエスト時に再 fetch しない。
       const seeds = collectAiBranchSeeds(seedNodes, stickies, aiBranches);
-      // chip の題と Codex 由来の情報は同じ添字で運ぶ（題が空のノードを外しても揃う）。
+      // chip の題と注記用の情報は同じ添字で運ぶ（題が空のノードを外しても揃う）。
       const chips = seedNodes
         .map((n) => {
           const data = n.data as { title?: string; name?: string };
@@ -2154,6 +2155,7 @@ export function MapCanvas() {
 
       {aiBranchDialog && boardId && (
         <AINodeDialog
+          key={aiBranchDialog.authority.operationId}
           boardId={boardId}
           spawnPosition={aiBranchDialog.spawnPosition}
           seedNodeTitles={aiBranchDialog.seedNodeTitles}
@@ -2162,6 +2164,12 @@ export function MapCanvas() {
             listAiBranchCodexIdsNotSent({
               projectId: aiBranchDialog.authority.projectId,
               entryIds,
+            })
+          }
+          resolveNotSentTreeIds={(nodeIds) =>
+            listAiBranchTreeIdsNotSent({
+              projectId: aiBranchDialog.authority.projectId,
+              nodeIds,
             })
           }
           onConfirm={handleAiBranchConfirm}
