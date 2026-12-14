@@ -61,25 +61,31 @@ fn rows(db: &Database) -> Value {
     .unwrap()
 }
 
-fn state(db: &Database) -> Value {
-    let persisted = db
-        .with_conn(|conn| {
-            let raw: String = conn.query_row(
-                "SELECT json_array(
-                (SELECT json_group_array(json_array(id, timestamp)) FROM authorship_spans),
-                (SELECT json_group_array(json_array(id, base_version, result_version,
-                    before_json, after_json)) FROM undo_journal),
-                (SELECT count(*) FROM change_events),
-                (SELECT count(*) FROM narrative_change_transactions),
-                (SELECT count(*) FROM narrative_change_events))",
-                [],
-                |row| row.get(0),
-            )?;
-            Ok(raw)
-        })
-        .unwrap();
-    let root = (table_count(db, "codex_entries") > 0).then(|| codex_root_and_spans(db, ENTRY));
-    json!([root, persisted])
+fn state(db: &Database) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
+    db.with_conn(|conn| {
+        let mut tables = Vec::new();
+        for table in [
+            "codex_entries",
+            "authorship_spans",
+            "undo_journal",
+            "change_events",
+            "narrative_change_transactions",
+            "narrative_change_events",
+            "narrative_change_object_heads",
+            "narrative_change_cursors",
+            "narrative_change_sets",
+        ] {
+            let mut stmt = conn.prepare(&format!("SELECT * FROM {table}"))?;
+            let rows = stmt.query_map([], |row| {
+                (0..row.as_ref().column_count())
+                    .map(|i| row.get(i))
+                    .collect()
+            })?;
+            tables.push(rows.collect::<rusqlite::Result<_>>()?);
+        }
+        Ok(tables)
+    })
+    .unwrap()
 }
 
 fn replay(db: &Database, project: &str, receipt: &Value, direction: &str) -> anyhow::Result<Value> {
@@ -736,42 +742,55 @@ fn renderer_replay_does_not_move_the_adjacent_agent_token() {
 }
 
 #[test]
-fn two_updates_chain_within_each_route() {
-    for renderer in [true, false] {
-        let (db, project) = setup(Some("元値"));
-        let edit = |version, origin, receipt| {
-            let mut update = patch(&project, version, if version == 1 { "A" } else { "B" });
-            if renderer {
-                update.surface = Some("manual".into());
-                update.authorship_spans = None;
-                update.authorship_span_lanes = None;
-                renderer_codex_update_impl(
-                    &db,
-                    update,
-                    codex_history_renderer_context(&db, origin, receipt),
-                )
-            } else if let Some(receipt) = receipt {
-                replay(
-                    &db,
-                    &project,
-                    receipt,
-                    if origin == Undo { "undo" } else { "redo" },
-                )
-            } else {
-                agent_codex_update_impl(&db, update)
-            }
-        };
-        let a = edit(1, Human, None).unwrap();
-        let b = edit(2, Human, None).unwrap();
-        edit(3, Undo, Some(&b)).unwrap();
-        assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "A");
-        edit(4, Undo, Some(&a)).unwrap();
-        assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "元値");
-        edit(5, Redo, Some(&a)).unwrap();
-        assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "A");
-        edit(6, Redo, Some(&b)).unwrap();
-        assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "B");
-        assert_eq!(codex_root_and_spans(&db, ENTRY)["version"], 7);
+fn renderer_updates_chain() {
+    two_updates_chain(true);
+}
+
+#[test]
+fn agent_updates_chain() {
+    two_updates_chain(false);
+}
+
+fn two_updates_chain(renderer: bool) {
+    let (db, project) = setup(Some("元値"));
+    let edit = |version, origin, receipt, summary: &str| {
+        let mut update = patch(&project, version, summary);
+        if renderer {
+            update.surface = Some("manual".into());
+            update.authorship_spans = None;
+            update.authorship_span_lanes = None;
+            renderer_codex_update_impl(
+                &db,
+                update,
+                codex_history_renderer_context(&db, origin, receipt),
+            )
+        } else if let Some(receipt) = receipt {
+            replay(
+                &db,
+                &project,
+                receipt,
+                if origin == Undo { "undo" } else { "redo" },
+            )
+        } else {
+            agent_codex_update_impl(&db, update)
+        }
+    };
+    let a = edit(1, Human, None, "A").unwrap();
+    let b = edit(2, Human, None, "B").unwrap();
+    for (version, origin, receipt, raw) in [
+        (3, Undo, &b, "A"),
+        (4, Undo, &a, "元値"),
+        (5, Redo, &a, "A"),
+        (6, Redo, &b, "B"),
+    ] {
+        let before = state(&db);
+        if let Err(err) = edit(version, origin, Some(receipt), raw) {
+            assert_eq!(state(&db), before);
+            panic!("{origin:?} v{version} → {raw}: {err:#}");
+        }
+        let root = codex_root_and_spans(&db, ENTRY);
+        assert_eq!(root["summary"], raw);
+        assert_eq!(root["version"], version + 1);
     }
 }
 
@@ -841,19 +860,18 @@ fn renderer_legacy_delete_restores_the_journal_version_and_raw_summary() {
 }
 
 #[test]
-fn renderer_redoes_creation_at_the_relinked_result_version() {
+fn renderer_create_undo_uses_the_version_captured_by_the_store() {
     let db = test_db();
     let project = insert_project(&db);
     let created = codex_history_renderer_create(&db, &project, ENTRY, Human, None).unwrap();
     let edit = ui_update(&db, &project, 1, Human, None, None).unwrap();
     ui_update(&db, &project, 2, Undo, Some(&edit), None).unwrap();
-    let undo = || codex_history_renderer_delete(&db, &project, ENTRY, 3, Undo, Some(&created));
-    undo().unwrap();
-    let redone = codex_history_renderer_create(&db, &project, ENTRY, Redo, Some(&created)).unwrap();
-    assert_eq!(redone["version"], 3);
     assert_eq!(codex_root_and_spans(&db, ENTRY)["version"], 3);
-    assert_eq!(codex_journal_tokens(&db, ENTRY)[0], ("create".into(), 0, 3));
-    undo().unwrap();
+    // 作成の段は更新の版を引き継がず、master でも作成時の版で競合する。
+    let captured = created["version"].as_i64().unwrap();
+    assert_conflict(&db, || {
+        codex_history_renderer_delete(&db, &project, ENTRY, captured, Undo, Some(&created))
+    });
 }
 
 #[test]

@@ -15,8 +15,8 @@ use grimodex_core::chronicle_time::{
 };
 use grimodex_core::snapshots::codex_summary;
 use grimodex_core::undo_journal::{
-    advance_codex_replay_token, checked_codex_source, codex_journal_snapshot,
-    codex_tag_links, load_undo_journal, replay_codex_tag_delta_in_tx, with_codex_tag_delta, CodexTagLinks,
+    checked_codex_source, codex_journal_snapshot, codex_tag_links, load_undo_journal,
+    replay_codex_tag_delta_in_tx, with_codex_tag_delta, CodexTagLinks,
 };
 
 // 実装本体は src-tauri/src/commands/agent_writes.rs から本クレートへ移動した
@@ -1804,17 +1804,17 @@ fn apply_renderer_codex_create_fields(
             "Codex version conflict: journal does not belong to the replayed entry and operation"
         );
         let target = codex_journal_snapshot(&journal, redo)?;
-        created.version = if redo {
-            // 作成の段は次の Undo でも作成時の版を送る。
-            journal.result_version
-        } else {
-            let version = journal.base_version.checked_add(1)
+        if !redo {
+            // 旧 root 形式の削除 Undo。次の削除 Redo が照合するこの履歴だけを進める。
+            created.version = journal.base_version.checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("Codex delete restore version overflow"))?;
-            advance_codex_replay_token(
-                conn, project_id, entry_id, journal.base_version, version, Some(undo_journal_id),
+            let updated = conn.execute(
+                "UPDATE undo_journal SET base_version = ?1, result_version = ?1
+                 WHERE project_id = ?2 AND id = ?3 AND base_version = ?4 AND result_version = ?4",
+                rusqlite::params![created.version, project_id, undo_journal_id, journal.base_version],
             )?;
-            version
-        };
+            anyhow::ensure!(updated == 1, "Codex version conflict during delete restore");
+        }
         let legacy_mode = target.get("contextMode").is_none().then_some("hidden");
         conn.execute(
             "UPDATE codex_entries SET summary = ?3, version = ?4, context_mode = COALESCE(?5, context_mode)
@@ -4317,8 +4317,7 @@ fn agent_codex_update_internal(
                 // 欄の有無だけを patch に伝え、NULL を含む値は journal から直接 bind する。
                 payload.summary = (codex_summary(&source) != codex_summary(&target)).then(String::new);
                 payload.authorship_spans = None;
-                let token = if undo { row.base_version } else { row.result_version };
-                Some((source, target, token))
+                Some((source, target))
             } else {
                 None
             };
@@ -4382,16 +4381,13 @@ fn agent_codex_update_internal(
                     write_change_event: false,
                     aliases_and_empty_summary_only: false,
                 },
-                replay.as_ref().map(|(_, target, _)| target),
+                replay.as_ref().map(|(_, target)| target),
             )?;
-            if let Some((source, target, token)) = replay {
+            if let Some((source, target)) = replay {
                 let previous_mode = patched.before_snapshot["contextMode"].as_str().unwrap_or("hidden");
                 check_replay_visibility(&target, &patched.after_snapshot, previous_mode)?;
                 grimodex_core::snapshots::restore_codex_span_changes(
                     conn, &payload.entry_id, Some(&source), &target, true,
-                )?;
-                advance_codex_replay_token(
-                    conn, &payload.project_id, &payload.entry_id, token, patched.version, Some(&undo_id),
                 )?;
             }
             // A renderer proof cannot authorize snapshot suppression. Keep the

@@ -92,6 +92,71 @@ fn renderer_can_replay_an_agent_update_but_not_authorize_an_incomplete_redo() {
 }
 
 #[test]
+fn renderer_create_redo_rejects_a_stale_save_after_agent_undo() {
+    let db = test_db();
+    let project = insert_project(&db);
+    let created = codex_history_renderer_create(&db, &project, ENTRY, Human, None).unwrap();
+    let edit = ui(&db, manual(&project, 1, Some("B")), None);
+    replay(&db, &project, &edit, "undo").unwrap();
+    let old = codex_root_and_spans(&db, ENTRY);
+    assert_eq!(old["version"], 3);
+    replay(&db, &project, &created, "undo").unwrap();
+    let context = codex_history_renderer_context(&db, Redo, Some(&created));
+    let mut create = tracked_codex_create_payload(&project, ENTRY, "A", 0);
+    create.request_id = Some(context.request_id.clone());
+    create.surface = Some("manual".into());
+    create.content = Some(marked_body("再作成"));
+    create.authorship_spans.clear();
+    let redone = renderer_codex_create_impl(&db, create, context).unwrap();
+    let live = codex_root_and_spans(&db, ENTRY);
+    assert_ne!(live["content"], old["content"]);
+    let mut stale = manual(&project, 3, None);
+    stale.content = Some(marked_body("古い保存"));
+    assert_conflict(&db, || {
+        renderer_codex_update_impl(&db, stale, codex_history_renderer_context(&db, Human, None))
+    });
+    assert_eq!(redone["version"], 1);
+    assert_eq!(live["version"], 1);
+    assert_eq!(codex_journal_tokens(&db, ENTRY)[0], ("create".into(), 0, 3));
+}
+
+#[test]
+fn renderer_undo_does_not_authorize_an_old_rename_to_clear_notes() {
+    let (db, project) = setup_with_body();
+    let a = ui(&db, manual(&project, 1, Some("A1")), None);
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE undo_journal SET before_json = json_remove(before_json, '$.notes'),
+                 after_json = json_remove(after_json, '$.notes')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let mut edit = manual(&project, 2, None);
+    edit.notes = Some(marked_body("初メモ"));
+    let b = ui(&db, edit, None);
+    ui(&db, manual(&project, 3, None), Some(&b));
+    assert_eq!(
+        codex_root_and_spans(&db, ENTRY)["notes"],
+        marked_body("初メモ")
+    );
+    assert_conflict(&db, || replay(&db, &project, &a, "undo"));
+}
+
+#[test]
+fn renderer_undo_does_not_authorize_agent_create_undo_to_delete_added_body_spans() {
+    let db = test_db();
+    let project = insert_project(&db);
+    let a = codex_history_renderer_create(&db, &project, ENTRY, Human, None).unwrap();
+    let b = ui(&db, manual(&project, 1, Some("B")), None);
+    replace(&db, vec![body_span()]);
+    ui(&db, manual(&project, 2, Some("A")), Some(&b));
+    assert_eq!(rows(&db), json!([body_span()]));
+    assert_conflict(&db, || replay(&db, &project, &a, "undo"));
+}
+
+#[test]
 fn incomplete_renderer_creation_guards_agent_create_undo() {
     let db = test_db();
     let project = insert_project(&db);
@@ -131,6 +196,10 @@ fn legacy_delete_renderer_create_guards_adjacent_manual_undo() {
     create.content = Some(marked_body("変更"));
     create.authorship_spans.clear();
     renderer_codex_create_impl(&db, create, context).unwrap();
+    assert_eq!(
+        codex_journal_tokens(&db, ENTRY),
+        vec![("update".into(), 1, 2), ("delete".into(), 3, 3)]
+    );
     replace(&db, vec![body_span()]);
     assert_conflict(&db, || replay(&db, &project, &a, "undo"));
 }

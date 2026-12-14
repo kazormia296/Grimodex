@@ -266,7 +266,7 @@ pub fn checked_codex_source(
     Ok(snap)
 }
 
-// 画面が版を引き継いでも、patch が本文やメモまで戻したとは限らない。
+// 画面の patch が本文やメモまで戻したとは限らない。
 // 全体を復元・削除する agent 経路だけで、UPDATE が書く値と再生元を照合する。
 pub fn check_codex_restore_fields(
     conn: &Connection,
@@ -528,26 +528,13 @@ pub fn advance_codex_journal_state_token(
     previous_version: i64,
     replay_version: i64,
 ) -> anyhow::Result<()> {
-    advance_codex_replay_token(conn, project_id, entity_id, previous_version, replay_version, None)
-}
-
-pub fn advance_codex_replay_token(
-    conn: &Connection,
-    project_id: &str,
-    entity_id: &str,
-    previous_version: i64,
-    replay_version: i64,
-    renderer_journal_id: Option<&str>,
-) -> anyhow::Result<()> {
-    // 画面が版を引き継げるのは再生中の履歴と画面の履歴だけ。
     let updated = conn.execute(
         "UPDATE undo_journal
          SET base_version = CASE WHEN base_version = ?1 THEN ?2 ELSE base_version END,
              result_version = CASE WHEN result_version = ?1 THEN ?2 ELSE result_version END
          WHERE project_id = ?3 AND entity_kind = 'codex_entry' AND entity_id = ?4
-           AND (?5 IS NULL OR id = ?5 OR surface = 'manual')
            AND (base_version = ?1 OR result_version = ?1)",
-        params![previous_version, replay_version, project_id, entity_id, renderer_journal_id],
+        params![previous_version, replay_version, project_id, entity_id],
     )?;
     anyhow::ensure!(
         updated > 0,
