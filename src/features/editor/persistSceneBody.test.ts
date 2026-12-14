@@ -80,6 +80,7 @@ const h = vi.hoisted(() => ({
     placedBeatPreview: null,
     unplacedBeatsDoc: "[]",
     unplacedBeatPreview: null,
+    unplacedBeatIds: [],
     authorshipSpans: [],
     foreshadowSetups: [],
     foreshadowPayoffs: [],
@@ -91,7 +92,7 @@ const h = vi.hoisted(() => ({
   })),
   saveSceneBodyBundle: vi.fn(async (_payload: unknown) => ({
     placedBeatPreview: null,
-    unplacedBeatPreview: null,
+    unplacedBeatPreview: null as string | null,
     contentVersion: 2,
     contentUpdatedAt: "2026-07-28T00:00:00.000Z",
     dbTransactionCount: 1,
@@ -333,7 +334,24 @@ describe("persistSceneBody — DB-native scene", () => {
         { id: "beat-1", content: [{ type: "text", text }] },
       ]);
 
+      h.saveSceneBodyBundle.mockResolvedValueOnce({
+        placedBeatPreview: null,
+        unplacedBeatPreview: preview,
+        contentVersion: 2,
+        contentUpdatedAt: "2026-07-28T00:00:00.000Z",
+        dbTransactionCount: 1,
+        foreshadowRows: [],
+      });
       await persistSceneBodyWithBeats("scene-1", fakeDoc, { unplacedBeatsDoc });
+
+      expect(h.saveSceneBodyBundle.mock.calls[0][0]).not.toHaveProperty(
+        "unplacedBeatIds",
+      );
+      expect(h.setNodePreview).toHaveBeenCalledWith("scene-1", {
+        placed: null,
+        unplaced: preview,
+        unplacedBeatIds: text ? ["beat-1"] : [],
+      });
 
       expect(h.saveSceneBodyBundle).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -353,6 +371,7 @@ describe("persistSceneBody — DB-native scene", () => {
       placedBeatPreview: null,
       unplacedBeatsDoc: "[]",
       unplacedBeatPreview: null,
+      unplacedBeatIds: [],
       authorshipSpans: [],
       foreshadowSetups: [],
       foreshadowPayoffs: [],
