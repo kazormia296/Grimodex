@@ -35,6 +35,7 @@ import {
 } from "@/features/trash-bin/codexPhaseSnapshot";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { createInFlightTracker } from "@/lib/inFlightTracker";
+import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import { _clearCodexCrossMentionCaches } from "./codexCrossMentions";
 import {
   blockIfUnlicensed,
@@ -173,6 +174,8 @@ function codexHistoryWriteLease(
   });
 }
 
+type TypeAndSummarySeen = Pick<CodexEntry, "version" | "type" | "summary">;
+
 interface CodexState {
   entries: CodexEntry[];
   /**
@@ -238,14 +241,17 @@ interface CodexState {
       timelapseDocument?: TimelapseDocumentRef;
     },
   ) => Promise<VersionedSaveOutcome>;
-  /**
-   * Type + summary detail form save. Persists both fields in one OCC-protected
-   * write and reports whether the complete save was committed.
-   */
+  /** 開いた行（保持時は読み直した行）を基準に、種別と指定された概要を一度に保存する。 */
   saveTypeAndSummary: (
     id: string,
-    data: { type: CodexEntryType; summary: string },
-  ) => Promise<boolean>;
+    edits: { type: string; summary?: string },
+    seen: TypeAndSummarySeen,
+    keep?: boolean,
+  ) => Promise<
+    | { status: "saved"; seen: TypeAndSummarySeen }
+    | { status: "conflict" }
+    | { status: "failed" }
+  >;
   /**
    * 手動ルビを未設定の Codex 読みへ登録する。DB の最新行へ非破壊マージし、
    * version OCC で別窓/MCPとの競合を弾く。
@@ -720,54 +726,71 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     return persistedVersion(writtenVersionOf(updated));
   },
 
-  saveTypeAndSummary: async (id, data) => {
-    if (blockIfUnlicensed()) return false;
-    const snapshot = get();
-    const before =
-      snapshot.entries.find((entry) => entry.id === id) ??
-      (snapshot.selectedEntry?.id === id ? snapshot.selectedEntry : undefined);
-    if (!before) return false;
-
-    const changedFields: Array<"type" | "summary"> = [];
-    if (data.type !== before.type) changedFields.push("type");
-    if (data.summary !== (before.summary ?? "")) changedFields.push("summary");
-    if (changedFields.length === 0) return true;
+  saveTypeAndSummary: async (id, edits, opened, keep) => {
+    if (blockIfUnlicensed()) return { status: "failed" };
 
     const authority = captureMutationAuthority(
       getCurrentProjectId(),
       getCurrentProjectId,
     );
     const { projectId } = authority;
-    let updated: CodexEntryWriteResult | undefined;
+    const patch =
+      edits.summary === undefined
+        ? { type: edits.type }
+        : { type: edits.type, summary: edits.summary };
+    let outcome;
     try {
-      const outcome = await runAuthoritativeMutation(authority, () =>
-        updateCodexEntry(
-          projectId,
-          id,
-          { type: data.type, summary: data.summary },
-          { baseVersion: before.version },
-        ),
-      );
-      if (outcome.status === "stale") {
-        // A completed old-scope write remains persisted, but must publish no
-        // renderer/history/timelapse side effects into the replacement scope.
-        return outcome.value !== undefined;
-      }
-      updated = outcome.value;
-      if (!updated) return false;
+      const save = runAuthoritativeMutation(authority, async () => {
+        let seen = opened;
+        // 通常保存は開いた版で書き、保持のときだけ最新の行を基準にする。
+        if (keep) {
+          const row = await getCodexEntry(projectId, id);
+          if (!row || !isCurrentMutationAuthority(authority)) return;
+          const { version, type, summary } = row;
+          seen = { version, type, summary };
+        }
+        const typeChanged = edits.type !== seen.type;
+        const summaryChanged =
+          edits.summary !== undefined && edits.summary !== (seen.summary ?? "");
+        if (!typeChanged && !summaryChanged) {
+          return { status: "saved", seen } as const;
+        }
+
+        try {
+          const updated = await updateCodexEntry(projectId, id, patch, {
+            baseVersion: seen.version,
+            // 読込中に静止が始まっても、受付済みの保存を内側の判定で落とさない。
+            preexistingDraft: true,
+          });
+          return { updated, seen, typeChanged, summaryChanged };
+        } catch (error) {
+          if (error instanceof CodexVersionConflictError) {
+            return { status: "conflict" } as const;
+          }
+          throw error;
+        }
+      });
+      // 切替が読み取りを閉じる前に、更新側の再読込まで待たせる。
+      outcome = await trackPendingEditorWrite(save);
     } catch (error) {
-      if (error instanceof CodexVersionConflictError) {
-        codexEditConflictHandler(id);
-        return false;
-      }
       toast.error(i18next.t("codex.store.updateFailed"));
       debugLog.error(
         "CodexStore",
         "saveTypeAndSummary failed",
         errorDetail(error),
       );
-      return false;
+      return { status: "failed" };
     }
+    if (outcome.value?.status) return outcome.value;
+    if (!outcome.value?.updated) return { status: "failed" };
+    const { updated, seen, typeChanged, summaryChanged } = outcome.value;
+    const version = writtenVersionOf(updated);
+    const { type, summary } =
+      updated.version === version
+        ? updated
+        : { type: edits.type, summary: edits.summary ?? seen.summary };
+    const nextSeen = { version, type, summary };
+    const saved = { status: "saved", seen: nextSeen } as const;
 
     const syncUpdatedEntry = (entry: CodexEntry, replayPatch?: TextPatch) => {
       if (!isCurrentMutationAuthority(authority)) return;
@@ -788,18 +811,20 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     // await. If renderer authority changed while that write was in flight, the
     // write is still successful but none of its renderer/history/timelapse
     // side effects belong to the newly active scope.
-    if (!isCurrentMutationAuthority(authority)) return true;
+    if (outcome.status === "stale" || !isCurrentMutationAuthority(authority)) {
+      return saved;
+    }
     syncUpdatedEntry(updated);
 
     const changedPatch: StructuralPatch = {};
     const undoPatch: StructuralPatch = {};
-    if (changedFields.includes("type")) {
-      changedPatch.type = data.type;
-      undoPatch.type = before.type;
+    if (typeChanged) {
+      changedPatch.type = edits.type;
+      undoPatch.type = seen.type;
     }
-    if (changedFields.includes("summary")) {
-      changedPatch.summary = data.summary;
-      undoPatch.summary = before.summary;
+    if (summaryChanged) {
+      changedPatch.summary = edits.summary;
+      undoPatch.summary = seen.summary;
     }
 
     if (!useGlobalHistoryStore.getState().isReplaying) {
@@ -810,7 +835,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       const versions = historyStepVersions(
         projectId,
         id,
-        before,
+        seen,
         updated,
         changedPatch,
       );
@@ -846,7 +871,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       });
     }
 
-    return true;
+    return saved;
   },
 
   registerRubyReading: async (expectedEntryId, surface, rawReading) => {

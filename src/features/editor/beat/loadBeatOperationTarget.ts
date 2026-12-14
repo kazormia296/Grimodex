@@ -1,0 +1,92 @@
+import { and, eq, sql } from "drizzle-orm";
+import { db } from "@/db/client";
+import {
+  narrativeSceneScopeBindings as binding,
+  treeNodes as tree,
+} from "@/db/schema";
+import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
+import { awaitPendingSceneContentWrite } from "@/features/tree/pendingSceneWrites";
+import { isObjectArray, rejectBeat } from "./applyBeatOperation";
+import { listPlacedBeatsFromJson } from "./listPlacedBeats";
+
+function collectBeats(
+  nodes: unknown,
+  beats: Record<string, unknown>[],
+): boolean {
+  return (
+    isObjectArray(nodes) &&
+    nodes.every((node) => {
+      if (typeof node.type !== "string") return false;
+      if (node.type === "sceneBeat") beats.push(node);
+      return node.content === undefined || collectBeats(node.content, beats);
+    })
+  );
+}
+
+function readPlacedIds(content: string) {
+  try {
+    const doc: unknown = JSON.parse(content === "" ? "{}" : content);
+    if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null;
+    if (!Object.keys(doc).length) return new Set<string>();
+    if (!("type" in doc) || doc.type !== "doc") return null;
+    const beats: Record<string, unknown>[] = [];
+    if ("content" in doc && !collectBeats(doc.content, beats)) return null;
+    const placed = listPlacedBeatsFromJson({ content: beats });
+    return new Set(placed.map((beat) => beat.beatId));
+  } catch {
+    return null;
+  }
+}
+
+/** 親を含む経路の生存は、この読取ではなく Native の書込時に照合する。 */
+export async function loadBeatOperationTarget(sceneId: string) {
+  await awaitPendingSceneContentWrite(sceneId);
+  const [row] = await db
+    .select({
+      projectId: tree.projectId,
+      version: tree.version,
+      content: tree.content,
+      unplacedBeatsDoc: tree.unplacedBeatsDoc,
+      nodeType: tree.nodeType,
+      archivedAt: tree.archivedAt,
+      sourceUri: tree.sourceUri,
+      sceneIncarnationId: binding.sceneIncarnationId,
+    })
+    .from(tree)
+    .leftJoin(
+      binding,
+      and(
+        eq(binding.sceneId, tree.id),
+        eq(binding.projectId, tree.projectId),
+        sql`typeof(${binding.sceneIncarnationId}) = 'text'`,
+      ),
+    )
+    .where(eq(tree.id, sceneId));
+  if (!row) return rejectBeat("missing-scene");
+  if (row.nodeType !== "scene") return rejectBeat("not-scene");
+  if (row.archivedAt !== null) return rejectBeat("archived");
+  const { projectId, version, content, sceneIncarnationId } = row;
+  if (typeof sceneIncarnationId !== "string" || !sceneIncarnationId.trim())
+    return rejectBeat("missing-binding");
+  const placedBeatIds = readPlacedIds(content);
+  if (!placedBeatIds) return rejectBeat("invalid-content");
+  let beats: unknown;
+  try {
+    beats = JSON.parse(row.unplacedBeatsDoc);
+  } catch {
+    return rejectBeat("invalid-beats");
+  }
+  if (!isObjectArray(beats)) return rejectBeat("invalid-beats");
+  return {
+    status: "loaded",
+    projectId,
+    version,
+    content,
+    beats,
+    placedBeatIds,
+    expectedTarget: {
+      liveSceneFileBacked: isFileBackedNode(row.sourceUri),
+      sceneIncarnationId,
+    },
+  } as const;
+}

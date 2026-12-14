@@ -818,7 +818,64 @@ describe("codexStore", () => {
     });
   });
 
+  const saveEntry = useCodexStore.getState().saveTypeAndSummary;
+  const locationEdit = { type: "location", summary: "新しい要約" };
+
   describe("saveTypeAndSummary", () => {
+    afterEach(() => mockUpdateCodexEntry.mockReset());
+
+    it("一覧でなく seen との差分をその版で書き、Undo で seen の値に戻す", async () => {
+      const seen = { version: 3, type: "location", summary: null };
+      const edits = { type: mockEntry.type, summary: "主人公" };
+      useCodexStore.setState({ entries: [mockEntry] });
+      mockUpdateCodexEntry
+        .mockResolvedValueOnce({ ...mockEntry, version: 4 })
+        .mockResolvedValueOnce({ ...mockEntry, ...seen, version: 5 });
+
+      await saveEntry(mockEntry.id, edits, seen);
+      expect(mockUpdateCodexEntry).toHaveBeenCalledWith(
+        "default-project",
+        mockEntry.id,
+        edits,
+        { baseVersion: 3, preexistingDraft: true },
+      );
+      await useGlobalHistoryStore.getState().undo();
+      expect(mockUpdateCodexEntry).toHaveBeenLastCalledWith(
+        "default-project",
+        mockEntry.id,
+        { type: "location", summary: null },
+        expect.objectContaining({ baseVersion: 4 }),
+      );
+    });
+
+    it.each([{ type: "location", summary: "新要約" }, { type: "location" }])(
+      "読み直した行が先の版なら書いた版と送った値を返す: %o",
+      async (edits) => {
+        const seen = { version: 3, type: "character", summary: "旧要約" };
+        mockUpdateCodexEntry.mockResolvedValueOnce(
+          attachWrittenVersion({ ...mockEntry, version: 5 }, 4),
+        );
+        await expect(saveEntry(mockEntry.id, edits, seen)).resolves.toEqual({
+          status: "saved",
+          seen: { ...seen, ...edits, version: 4 },
+        });
+        expect(mockUpdateCodexEntry.mock.calls[0][2]).toStrictEqual(edits);
+      },
+    );
+
+    it("変更なしなら書かず、未ライセンスなら failed を返す", async () => {
+      const seen = { version: 3, type: "character", summary: null };
+      await expect(
+        saveEntry(mockEntry.id, { type: seen.type, summary: "" }, seen),
+      ).resolves.toEqual({ status: "saved", seen });
+      mockBlockIfUnlicensed.mockReturnValueOnce(true);
+      await expect(
+        saveEntry(mockEntry.id, { type: "location" }, seen),
+      ).resolves.toEqual({ status: "failed" });
+      expect(mockGetCodexEntry).not.toHaveBeenCalled();
+      expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
+    });
+
     it("type と summary を単一 OCC 更新し、全キャッシュ・履歴・summary diff を同期する", async () => {
       const before = { ...mockEntry, version: 7, summary: "古い要約" };
       const updated = {
@@ -834,19 +891,18 @@ describe("codexStore", () => {
       });
       mockUpdateCodexEntry.mockResolvedValueOnce(updated);
 
-      await expect(
-        useCodexStore.getState().saveTypeAndSummary("codex-1", {
-          type: "location",
-          summary: "新しい要約",
-        }),
-      ).resolves.toBe(true);
+      const save = saveEntry("codex-1", locationEdit, before);
+      await expect(save).resolves.toEqual({
+        status: "saved",
+        seen: { version: 8, type: "location", summary: "新しい要約" },
+      });
 
       expect(mockUpdateCodexEntry).toHaveBeenCalledTimes(1);
       expect(mockUpdateCodexEntry).toHaveBeenCalledWith(
         "default-project",
         "codex-1",
         { type: "location", summary: "新しい要約" },
-        { baseVersion: 7 },
+        { baseVersion: 7, preexistingDraft: true },
       );
       expect(useCodexStore.getState().entries[0]).toEqual(updated);
       expect(useCodexStore.getState().selectedEntry).toEqual(updated);
@@ -878,10 +934,7 @@ describe("codexStore", () => {
         .mockResolvedValueOnce(restored)
         .mockResolvedValueOnce(reapplied);
 
-      await useCodexStore.getState().saveTypeAndSummary("codex-1", {
-        type: "location",
-        summary: "新しい要約",
-      });
+      await saveEntry("codex-1", locationEdit, before);
       await useGlobalHistoryStore.getState().undo();
 
       expect(useCodexStore.getState().entries[0]).toEqual(restored);
@@ -932,10 +985,8 @@ describe("codexStore", () => {
         completionTargets: [completionTarget(before)],
       });
 
-      const save = useCodexStore.getState().saveTypeAndSummary("codex-1", {
-        type: "location",
-        summary: "保存済みの要約",
-      });
+      const edits = { type: "location", summary: "保存済みの要約" };
+      const save = saveEntry("codex-1", edits, before);
       await vi.waitFor(() =>
         expect(mockUpdateCodexEntry).toHaveBeenCalledOnce(),
       );
@@ -948,7 +999,10 @@ describe("codexStore", () => {
       });
       resolveWrite?.(updated);
 
-      await expect(save).resolves.toBe(true);
+      await expect(save).resolves.toEqual({
+        status: "saved",
+        seen: { version: 8, type: "location", summary: "保存済みの要約" },
+      });
       expect(useCodexStore.getState().entries).toEqual([currentProjectEntry]);
       expect(useCodexStore.getState().selectedEntry).toEqual(
         currentProjectEntry,
@@ -991,10 +1045,8 @@ describe("codexStore", () => {
         .mockResolvedValueOnce(restored)
         .mockResolvedValueOnce(reapplied);
 
-      await useCodexStore.getState().saveTypeAndSummary("codex-1", {
-        type: "location",
-        summary: "新要約",
-      });
+      const edits = { type: "location", summary: "新要約" };
+      await saveEntry("codex-1", edits, before);
       const command = useGlobalHistoryStore.getState().past.at(-1);
       expect(command).toBeDefined();
 
@@ -1081,10 +1133,8 @@ describe("codexStore", () => {
         completionTargets: [completionTarget(before)],
       });
 
-      const save = useCodexStore.getState().saveTypeAndSummary("codex-1", {
-        type: "character",
-        summary: "旧 workspace へ保存済み",
-      });
+      const edits = { type: "character", summary: "旧 workspace へ保存済み" };
+      const save = saveEntry("codex-1", edits, before);
       await vi.waitFor(() =>
         expect(mockUpdateCodexEntry).toHaveBeenCalledOnce(),
       );
@@ -1100,7 +1150,10 @@ describe("codexStore", () => {
       });
       resolveWrite?.(updated);
 
-      await expect(save).resolves.toBe(true);
+      await expect(save).resolves.toEqual({
+        status: "saved",
+        seen: { version: 8, ...edits },
+      });
       expect(useCodexStore.getState().entries).toEqual([currentWorkspaceEntry]);
       expect(useCodexStore.getState().selectedEntry).toEqual(
         currentWorkspaceEntry,
@@ -1112,7 +1165,7 @@ describe("codexStore", () => {
       expect(findCodexUpdateEvent()).toBeFalsy();
     });
 
-    it("OCC 競合時は false を返し、store・履歴・timelapse を変更しない", async () => {
+    it("OCC 競合時は conflict を返し、store・履歴・timelapse を変更しない", async () => {
       const before = { ...mockEntry, version: 5 };
       const conflictHandler = vi.fn();
       setCodexEditConflictHandler(conflictHandler);
@@ -1126,14 +1179,12 @@ describe("codexStore", () => {
         new CodexVersionConflictError("codex-1"),
       );
 
-      await expect(
-        useCodexStore.getState().saveTypeAndSummary("codex-1", {
-          type: "location",
-          summary: "競合する要約",
-        }),
-      ).resolves.toBe(false);
+      const edits = { type: "location", summary: "競合する要約" };
+      await expect(saveEntry("codex-1", edits, before)).resolves.toEqual({
+        status: "conflict",
+      });
 
-      expect(conflictHandler).toHaveBeenCalledWith("codex-1");
+      expect(conflictHandler).not.toHaveBeenCalled();
       expect(useCodexStore.getState().entries).toEqual([before]);
       expect(useCodexStore.getState().selectedEntry).toEqual(before);
       expect(useCodexStore.getState().completionTargets).toEqual([
@@ -1143,30 +1194,24 @@ describe("codexStore", () => {
       expect(findCodexUpdateEvent()).toBeFalsy();
     });
 
-    it("通常エラーと行不在は false を返し、副作用を記録しない", async () => {
+    it("通常エラーと行不在は failed を返し、副作用を記録しない", async () => {
       useCodexStore.setState({
         entries: [mockEntry],
         selectedEntry: mockEntry,
       });
       mockUpdateCodexEntry.mockRejectedValueOnce(new Error("write failed"));
-
-      await expect(
-        useCodexStore.getState().saveTypeAndSummary("codex-1", {
-          type: "location",
-          summary: "保存されない要約",
-        }),
-      ).resolves.toBe(false);
+      const edits = { type: "location", summary: "保存されない要約" };
+      await expect(saveEntry("codex-1", edits, mockEntry)).resolves.toEqual({
+        status: "failed",
+      });
       expect(useGlobalHistoryStore.getState().past).toEqual([]);
       expect(findCodexUpdateEvent()).toBeFalsy();
 
       vi.clearAllMocks();
       mockUpdateCodexEntry.mockResolvedValueOnce(undefined);
-      await expect(
-        useCodexStore.getState().saveTypeAndSummary("codex-1", {
-          type: "location",
-          summary: "保存されない要約",
-        }),
-      ).resolves.toBe(false);
+      await expect(saveEntry("codex-1", edits, mockEntry)).resolves.toEqual({
+        status: "failed",
+      });
       expect(useGlobalHistoryStore.getState().past).toEqual([]);
       expect(findCodexUpdateEvent()).toBeFalsy();
     });
@@ -1235,19 +1280,13 @@ describe("codexStore", () => {
 
     it("種類と要約：直後の外の要約を、Undo が戻さない", async () => {
       afterWrite = editOutside;
-      await useCodexStore.getState().saveTypeAndSummary("codex-1", {
-        type: "location",
-        summary: "新しい要約",
-      });
+      await saveEntry("codex-1", locationEdit, row);
       await replay("undo");
       expect(row.summary).toBe("外の要約");
     });
 
     it("種類と要約：Undo の直後の外の要約を、Redo が戻さない", async () => {
-      await useCodexStore.getState().saveTypeAndSummary("codex-1", {
-        type: "location",
-        summary: "新しい要約",
-      });
+      await saveEntry("codex-1", locationEdit, row);
       afterWrite = editOutside;
       await replay("undo");
       await replay("redo");
@@ -1346,10 +1385,7 @@ describe("codexStore", () => {
 
     it("update と saveTypeAndSummary の連続を取り消し・やり直しできる", async () => {
       await useCodexStore.getState().update("codex-1", { name: "A" });
-      await useCodexStore.getState().saveTypeAndSummary("codex-1", {
-        type: "location",
-        summary: "B",
-      });
+      await saveEntry("codex-1", { type: "location", summary: "B" }, row!);
       await replay("undo");
       expect(row).toMatchObject({
         name: "A",

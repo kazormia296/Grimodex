@@ -24,6 +24,7 @@ import {
   type AgentSendGuard,
   type AgentObserveResponse,
   type AgentPrepareSend,
+  aliasLiveToolCalls,
   createAgentLanguageModel,
   grimodexProviderOptions,
 } from "./agentLanguageModel.js";
@@ -247,6 +248,7 @@ async function createAgent(
   model: ConstructorParameters<typeof Agent>[0]["model"],
   instructions: string,
   logger: MastraLogger,
+  providerIdsBySdkId: Map<string, string>,
   tools?: ReturnType<typeof createMastraAgentTools>,
   memoryInput?: MastraAgentTurnInput["memory"],
   assertMessagesCanBeSaved?: () => void,
@@ -275,6 +277,7 @@ async function createAgent(
             onUnavailable: memoryInput.onHistoryUnavailable,
           }
         : undefined,
+      providerIdsBySdkId,
     );
     const resource = await storage.getProjectResource();
     const thread =
@@ -395,6 +398,42 @@ function createSummaryModel({
 
 type RestoredHistory = Awaited<ReturnType<typeof restoreDurableMastraHistory>>;
 
+/** 復元済みの各段は assistant → tool の順で、prior も同じ呼出し順。 */
+function aliasRestoredHistory(
+  history: RestoredHistory,
+  providerIdsBySdkId: Map<string, string>,
+) {
+  const { messages, priorToolUses } = structuredClone(history);
+  let offset = 0;
+  let responseCount = 0;
+  for (let i = 0; i < messages.length; i += 2) {
+    const assistant = messages[i];
+    const tool = messages[i + 1];
+    if (
+      assistant.role !== "assistant" ||
+      typeof assistant.content === "string" ||
+      tool.role !== "tool"
+    )
+      throw new Error("MASTRA_MEMORY_REENTRY_HISTORY_INVALID");
+    const batch = priorToolUses.slice(
+      offset,
+      offset + assistant.content.length,
+    );
+    offset += batch.length;
+    const { sdkIds } = aliasLiveToolCalls(
+      batch.map((use) => ({ type: "tool_use", ...use })),
+      providerIdsBySdkId,
+      ++responseCount,
+    );
+    for (const use of batch) use.id = sdkIds.get(use.id)!;
+    for (const part of [...assistant.content, ...tool.content]) {
+      if (part.type === "tool-call" || part.type === "tool-result")
+        part.toolCallId = sdkIds.get(part.toolCallId)!;
+    }
+  }
+  return { messages, priorToolUses, responseCount };
+}
+
 function createRuntime(
   options: MastraAgentRuntimeOptions,
   fixtureHistory?: RestoredHistory,
@@ -405,6 +444,7 @@ function createRuntime(
       const memory = input.memory;
       if (fixtureHistory && memory)
         throw new Error("MASTRA_AGENT_REENTRY_PROBE_MEMORY_FORBIDDEN");
+      const providerIdsBySdkId = new Map<string, string>();
       const steps =
         memory?.durableRun &&
         createDurableMemorySteps(
@@ -415,6 +455,7 @@ function createRuntime(
             chatSessionId: memory.chatSessionId,
           },
           input.signal,
+          providerIdsBySdkId,
         );
       const bindings = input.bindings ?? [];
       const bindingNames = bindings.map(({ name }) => name);
@@ -470,11 +511,15 @@ function createRuntime(
                   })
                 : prepared.request;
             };
+      const history = fixtureHistory
+        ? aliasRestoredHistory(fixtureHistory, providerIdsBySdkId)
+        : undefined;
       const tools =
         bindings.length > 0
           ? createMastraAgentTools({
               names: MASTRA_AGENT_TOOL_ALLOWLIST,
               bindings,
+              providerIdsBySdkId,
               tokenBudget: input.tokenBudget!,
               countTokens: input.countTokens!,
               signal: input.signal,
@@ -489,7 +534,9 @@ function createRuntime(
         send: input.send,
         audit: input.audit,
         originalTools: toolDefinitions,
-        priorToolUses: fixtureHistory?.priorToolUses,
+        priorToolUses: history?.priorToolUses,
+        priorToolResponseCount: history?.responseCount,
+        providerIdsBySdkId,
         prepareSend,
         assertSendAllowed: steps
           ? async (context) => {
@@ -517,6 +564,7 @@ function createRuntime(
         model,
         input.instructions,
         logger,
+        providerIdsBySdkId,
         tools,
         input.memory,
         steps?.assertReady,
@@ -539,7 +587,7 @@ function createRuntime(
             : { role: "assistant", content: message.content },
       );
       await agent.generate(
-        fixtureHistory ? [...prompt, ...fixtureHistory.messages] : prompt,
+        history ? [...prompt, ...history.messages] : prompt,
         {
           ...AGENT_CALL_OPTIONS,
           ...threadOptions,

@@ -21,6 +21,7 @@
  * （`isNativeOpenAIProvider`：schema を nullable 化、`isMaybeAnthropic`：tool id の書換え・reasoning の除去）。
  * 実際の provider・model は route（`providerOptions.grimodex.route`）で運ぶ。
  */
+import { randomUUID } from "node:crypto";
 import type { LanguageModel } from "ai";
 import type { MastraModelConfig } from "@mastra/core/llm";
 
@@ -300,6 +301,49 @@ function readSignature(providerOptions: unknown): string {
     : undefined;
   const signature = isRecord(namespace) ? namespace.signature : undefined;
   return typeof signature === "string" ? signature : "";
+}
+
+/** Mastra は応答をまたいで同じ ID の part を上書きする。同一応答内の重複は分けない。 */
+export function aliasLiveToolCalls(
+  blocks: AgentWireBlock[],
+  providerIdsBySdkId: Map<string, string>,
+  responseNumber: number,
+) {
+  const sdkIds = new Map<string, string>();
+  let position = 0;
+  const sdkBlocks = blocks.map((block) => {
+    if (block.type !== "tool_use") return block;
+    const { id } = block;
+    let sdkId = sdkIds.get(id);
+    if (sdkId === undefined) {
+      // 予約域以外は初出をそのまま登録するので、逆引き表が既出判定も兼ねる。
+      sdkId =
+        id !== "" && (id.startsWith("u2c_") || providerIdsBySdkId.has(id))
+          ? `u2c_l${responseNumber}_${position}_${randomUUID()}`
+          : id;
+      sdkIds.set(id, sdkId);
+      providerIdsBySdkId.set(sdkId, id);
+    }
+    position++;
+    return { ...block, id: sdkId };
+  });
+  return { sdkBlocks, sdkIds };
+}
+
+function restoreProviderToolCallIds(
+  messages: AgentWireMessage[],
+  providerIdsBySdkId: ReadonlyMap<string, string>,
+) {
+  for (const message of messages) {
+    if (message.role === "assistant") {
+      for (const use of message.toolUses ?? []) {
+        use.id = providerIdsBySdkId.get(use.id) ?? use.id;
+      }
+    } else if (message.role === "tool_result") {
+      message.toolUseId =
+        providerIdsBySdkId.get(message.toolUseId) ?? message.toolUseId;
+    }
+  }
 }
 
 /** 同じ ID が複数あれば、どの呼出しに対応するか断定できない。 */
@@ -864,6 +908,10 @@ export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   readonly originalTools: readonly AgentWireToolDefinition[];
   /** 同一ターンの完了済み応答で main が観測した tool use。SDK の履歴から失われた引数順だけを補う。 */
   readonly priorToolUses?: readonly AgentWireToolUse[];
+  /** 再入時は検証済みの完了段の次から採番する。 */
+  readonly priorToolResponseCount?: number;
+  /** turn 内で tool adapter・段照合・記憶の保存と共有する SDK ID → 元 ID。 */
+  readonly providerIdsBySdkId?: Map<string, string>;
   /** Summary roles receive their route from Main, independent of the SDK call's options. */
   readonly fixedRequestOptions?: AgentGrimodexOptions;
   readonly prepareSend?: AgentPrepareSend;
@@ -895,6 +943,8 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     doGenerateCalls: 0,
     doStreamCalls: 0,
   };
+  const { providerIdsBySdkId } = options;
+  let toolResponseNumber = options.priorToolResponseCount ?? 0;
   let sendIndex = 0;
   let previous: AgentPreviousSendObservation | null = null;
   const capabilities: AgentCapabilityStore = {
@@ -917,6 +967,8 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     const provider = assertSupportedAgentProvider(grimodex.route.provider);
     assertSupportedCallOptions(callOptions);
     const messages = promptToWireMessages(callOptions.prompt, originalToolUses);
+    if (providerIdsBySdkId)
+      restoreProviderToolCallIds(messages, providerIdsBySdkId);
     const tools = restoreTools(callOptions.tools, snapshot);
 
     const auditRequest = buildAuditRequest({
@@ -997,14 +1049,24 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
 
     // tool-call を出すのは stopReason が tool_use のときだけ（responseToContent）。出さない応答の値は保持しない。
     if (raw.stopReason === "tool_use") {
-      for (const block of raw.blocks) {
+      const live =
+        providerIdsBySdkId &&
+        aliasLiveToolCalls(
+          raw.blocks,
+          providerIdsBySdkId,
+          ++toolResponseNumber,
+        );
+      const response = live ? { ...forAudit, blocks: live.sdkBlocks } : raw;
+      for (const block of response.blocks) {
         if (block.type === "tool_use") rememberToolUse(block);
       }
       for (const [toolCallId, grant] of Object.entries(
         agentAuthorityCapabilities ?? {},
       )) {
-        capabilityMap.set(toolCallId, grant);
+        const sdkId = live ? live.sdkIds.get(toolCallId) : toolCallId;
+        if (sdkId !== undefined) capabilityMap.set(sdkId, grant);
       }
+      return { response, provider };
     }
     return { response: raw, provider };
   }

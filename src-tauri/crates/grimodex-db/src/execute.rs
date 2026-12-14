@@ -572,6 +572,13 @@ fn renderer_sql_rejection(ctx: AuthContext<'_>) -> Option<String> {
         return Some("read from protected structure health table".to_owned());
     }
 
+    if matches!(ctx.action, AuthAction::Read { table_name, .. }
+        if table_name.eq_ignore_ascii_case(grimodex_core::codex_state_storage::CODEX_STATE_CHANGES)
+            || table_name.eq_ignore_ascii_case(grimodex_core::codex_state_storage::CODEX_STATE_CAPTURES))
+    {
+        return Some("read from protected codex state history table".to_owned());
+    }
+
     if let Some(reason) = protected_writer_rejection(&ctx) {
         return Some(reason);
     }
@@ -1593,6 +1600,9 @@ mod tests {
     use super::super::foreshadow;
     use super::super::narrative_extraction::maintenance_runtime::SCAN_IMPORT_STATE_KEY;
     use super::*;
+    use grimodex_core::codex_state_storage::{
+        has_v56_codex_state_storage, CODEX_STATE_CAPTURES, CODEX_STATE_CHANGES, CODEX_STATE_V56_DDL,
+    };
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
@@ -4853,6 +4863,131 @@ mod tests {
         } else {
             execute()
         }
+    }
+
+    fn codex_state_history_db() -> anyhow::Result<Database> {
+        let db = test_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE codex_entries(id TEXT PRIMARY KEY);
+                 CREATE TABLE projects(id TEXT PRIMARY KEY);
+                 INSERT INTO codex_entries VALUES ('entry');
+                 INSERT INTO projects VALUES ('project');",
+            )?;
+            conn.execute_batch(CODEX_STATE_V56_DDL)?;
+            Ok(())
+        })?;
+        db.execute(
+            "INSERT INTO codex_state_changes VALUES ('change','entry','key',1,'{}')",
+            &[],
+            "run",
+        )?;
+        db.execute(
+            "INSERT INTO codex_state_captures VALUES ('project','edit','owner','part','{}')",
+            &[],
+            "run",
+        )?;
+        Ok(db)
+    }
+
+    #[test]
+    fn codex_state_history_registry_matches_ddl() -> anyhow::Result<()> {
+        use crate::protected_writers::{WriterEnforcement, WriterProtection};
+
+        let db = codex_state_history_db()?;
+        assert!(db.with_conn(has_v56_codex_state_storage)?);
+        for table in [CODEX_STATE_CHANGES, CODEX_STATE_CAPTURES] {
+            let entry = bundled_protected_writer_registry().get(table).expect(table);
+            assert_eq!(entry.table, table);
+            assert_eq!(entry.aggregate, "codex-state-history");
+            assert_eq!(entry.writer, "codex.state-history-storage");
+            assert_eq!(entry.protection, WriterProtection::Table);
+            assert_eq!(entry.enforcement, WriterEnforcement::Active);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_state_history_generic_reads_are_denied() -> anyhow::Result<()> {
+        let db = codex_state_history_db()?;
+        for (table, column, parent, key) in [
+            (
+                CODEX_STATE_CHANGES,
+                "state_json",
+                "codex_entries",
+                "entry_id",
+            ),
+            (CODEX_STATE_CAPTURES, "body_json", "projects", "project_id"),
+        ] {
+            let control = format!("SELECT id FROM {parent}");
+            let queries = [
+                format!("SELECT {column} FROM {table}"),
+                format!("SELECT * FROM {table}"),
+                format!("SELECT count(*) FROM {table}"),
+                format!("SELECT EXISTS (SELECT 1 FROM {table})"),
+                format!("SELECT p.id FROM {parent} p JOIN {table} h ON h.{key} = p.id"),
+            ];
+            for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+                for batch in [false, true] {
+                    let read = |sql: &str| run_generic_sql(&db, origin, false, batch, sql, "all");
+                    assert_eq!(read(&control)?, db.execute(&control, &[], "all")?);
+                    for sql in &queries {
+                        let error = read(sql).expect_err(sql);
+                        assert_eq!(
+                            error.to_string(),
+                            format!("{PROTECTED_WRITER_SQL_ERROR}: denied read from protected codex state history table"),
+                            "{origin:?} batch={batch} {sql}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_state_history_generic_writes_leave_rows_unchanged() -> anyhow::Result<()> {
+        let db = codex_state_history_db()?;
+        for (table, column, insert, replace) in [
+            (
+                CODEX_STATE_CHANGES,
+                "state_json",
+                "'new','entry','other',1,'{}'",
+                "'change','entry','key',2,'[]'",
+            ),
+            (
+                CODEX_STATE_CAPTURES,
+                "body_json",
+                "'project','edit','new','part','{}'",
+                "'project','edit','owner','part','[]'",
+            ),
+        ] {
+            let select = format!("SELECT * FROM {table}");
+            let before = db.execute(&select, &[], "all")?;
+            assert_eq!(before.len(), 1);
+            assert_eq!(before[0][column], "{}");
+            let attempts = [
+                format!("INSERT INTO {table} VALUES ({insert})"),
+                format!("UPDATE {table} SET {column} = '[]'"),
+                format!("DELETE FROM {table}"),
+                format!("INSERT OR REPLACE INTO {table} VALUES ({replace})"),
+            ];
+            for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+                for batch in [false, true] {
+                    for sql in &attempts {
+                        let error =
+                            run_generic_sql(&db, origin, false, batch, sql, "run").expect_err(sql);
+                        assert_eq!(
+                            error.to_string(),
+                            format!("{PROTECTED_WRITER_SQL_ERROR}: denied mutation of protected narrative table {table} (writer codex.state-history-storage)"),
+                            "{origin:?} batch={batch} {sql}"
+                        );
+                        assert_eq!(db.execute(&select, &[], "all")?, before, "{sql}");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
