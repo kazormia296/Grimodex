@@ -1587,28 +1587,31 @@ export function validateObjectIdentityDeclarations(declarations, producerRegistr
   const materialKinds = new Set();
   const keyPrefixes = new Set();
   const keyPattern = /^([a-z][a-z0-9-]*:)\{[a-z][a-z0-9_]*\}$/;
+  const formatValue = (value) =>
+    typeof value === "string" ? value : JSON.stringify(value);
   for (const entry of declarations.entries) {
     const producerId = entry?.producerId;
-    if (!isNonEmptyString(producerId)) continue;
-    if (declaredProducerIds.has(producerId)) {
-      errors.push(`narrative object identity declarations duplicate producerId: ${producerId}`);
+    if (isNonEmptyString(producerId)) {
+      if (declaredProducerIds.has(producerId)) {
+        errors.push(`narrative object identity declarations duplicate producerId: ${producerId}`);
+      }
+      declaredProducerIds.add(producerId);
+      if (!producerIds.has(producerId)) {
+        errors.push(`narrative object identity declarations reference unknown producerId: ${producerId}`);
+      }
     }
-    declaredProducerIds.add(producerId);
-    if (!producerIds.has(producerId)) {
-      errors.push(`narrative object identity declarations reference unknown producerId: ${producerId}`);
-    }
-    for (const object of Array.isArray(entry.objects) ? entry.objects : []) {
+    for (const object of Array.isArray(entry?.objects) ? entry.objects : []) {
       const keyTemplate = object?.keyTemplate;
       const prefix = isNonEmptyString(keyTemplate)
         ? keyPattern.exec(keyTemplate)?.[1]
         : undefined;
       if (!prefix) {
         errors.push(
-          `narrative object identity declarations invalid keyTemplate ${keyTemplate} for producerId: ${producerId}`,
+          `narrative object identity declarations invalid keyTemplate ${formatValue(keyTemplate)} for producerId: ${formatValue(producerId)}`,
         );
       } else if (keyPrefixes.has(prefix)) {
         errors.push(
-          `narrative object identity declarations duplicate key prefix ${prefix} for producerId: ${producerId}`,
+          `narrative object identity declarations duplicate key prefix ${prefix} for producerId: ${formatValue(producerId)}`,
         );
       } else {
         keyPrefixes.add(prefix);
@@ -1617,7 +1620,7 @@ export function validateObjectIdentityDeclarations(declarations, producerRegistr
       if (!isNonEmptyString(materialKind)) continue;
       if (materialKinds.has(materialKind)) {
         errors.push(
-          `narrative object identity declarations duplicate materialKind ${materialKind} for producerId: ${producerId}`,
+          `narrative object identity declarations duplicate materialKind ${materialKind} for producerId: ${formatValue(producerId)}`,
         );
       }
       materialKinds.add(materialKind);
