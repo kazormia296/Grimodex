@@ -12,6 +12,7 @@ import process from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
 import { _electron } from "playwright";
 import { rootDir } from "./build.mjs";
+import { closeElectronAppWithDiagnostics } from "./close-electron-app.mjs";
 import { invokeOk, waitUntil } from "./product-journey-harness.mjs";
 import { configureWorkspace } from "./product-journeys.mjs";
 import {
@@ -27,7 +28,7 @@ const harness = { invokeOk, waitUntil };
 const observationMs = 3000;
 const proxy = "http://127.0.0.1:1";
 
-async function isolatedRun() {
+async function isolatedRun(order) {
   const { DISPLAY, XAUTHORITY, GRIMODEX_NODE_PATH } = process.env;
   assert.equal(
     process.env.GRIMODEX_LOCAL_CI_XVFB,
@@ -95,6 +96,7 @@ async function isolatedRun() {
         "/node",
         import.meta.filename,
         "--inside",
+        order,
       ],
       {
         stdio: "inherit",
@@ -137,7 +139,8 @@ async function fakeOllama() {
       req.on("end", () => {
         const input = JSON.parse(body);
         assert.equal(input.model, model);
-        assert.ok(input.stream && body.includes("H2-PROMPT"));
+        // 「続きを書く」は省略可の引数でなく場面の本文を送る。
+        assert.ok(input.stream && body.includes("H2-SEED"));
         requests.push(res);
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         res.flushHeaders();
@@ -181,9 +184,21 @@ async function fakeOllama() {
 
 async function close(app) {
   const child = app.process();
-  const exited = once(child, "exit");
-  await app.close();
-  assert.deepEqual(await exited, [0, null]);
+  await closeElectronAppWithDiagnostics(app, app.windows()[0], "H2");
+  assert.deepEqual([child.exitCode, child.signalCode], [0, null]);
+}
+
+// 別窓からの保存と競合した場合も、記録後に一時作品だけを画面から破棄する。
+async function discardOnCloseFailure(page) {
+  const dialog = page.getByTestId("close-save-failure-dialog");
+  try {
+    await dialog.waitFor({ timeout: 20000 });
+  } catch (error) {
+    if (page.isClosed()) return;
+    throw error;
+  }
+  console.log(JSON.stringify({ closeFailure: await dialog.innerText() }));
+  await dialog.getByRole("button", { name: "破棄して終了" }).click();
 }
 
 async function launch() {
@@ -347,7 +362,7 @@ async function matrix(app, main, separate, scene, snapshot) {
   }
 }
 
-async function grid(app, main, separate, scene, snapshot, ai) {
+async function grid(app, main, separate, scene, snapshot, ai, order) {
   const page = await panel(app, main, "grid", separate);
   const card = page.locator(`[data-grid-scene-id="${scene.id}"]`);
   const add = card.getByRole("button", { name: "＋ Beat を追加" });
@@ -360,81 +375,80 @@ async function grid(app, main, separate, scene, snapshot, ai) {
     await card.getByRole("tab", { name: /^Beat/ }).click();
   await add.waitFor();
 
-  for (const order of ["grid-first", "ai-first"]) {
-    const before = ai.requests.length;
-    const count = () => ai.requests.length - before;
-    const trace = await watch(page, selector);
-    const other = separate ? await watch(main, selector) : null;
-    const result = { separate, order, before: await snapshot() };
-    async function enterBeat() {
-      await focus(app, page);
-      await add.click();
-      await delay(observationMs);
-      result.open = await field.isVisible();
-      if (result.open) {
-        await field.fill(`${separate ? "panel" : "main"}-${order}`);
-        result.input = await field.inputValue();
-        result.draft = await snapshot();
-      }
-    }
-    async function startAi() {
-      await focus(app, main);
-      await scene.editor.click();
-      await main.keyboard.press("Control+Shift+Space");
-      await main
-        .getByRole("button", { name: "続きを書く", exact: true })
-        .click();
-      const prompt = main.getByPlaceholder("追加の指示（省略可）");
-      await prompt.fill("H2-PROMPT");
-      result.openAtSubmit = await field.isVisible();
-      result.atSubmit = await snapshot();
-      await prompt.press("Enter");
-      await delay(observationMs);
-      result.openAfterSubmit = await field.isVisible();
-      result.afterSubmit = await snapshot();
-    }
-    if (order === "grid-first") {
-      await enterBeat();
-      assert.ok(result.open, "Grid control before AI");
-      await startAi();
-    } else {
-      await startAi();
-      assert.equal(count(), 1, "AI control before Grid");
-      await enterBeat();
-    }
-    if (await field.isVisible()) {
-      await focus(app, page);
-      await field.press("Enter");
-      await delay(observationMs);
-    }
-    result.requests = count();
-    result.held = await snapshot();
-    if (count()) {
-      assert.ok(await accept.isDisabled());
-      ai.release();
-      await waitUntil(() => accept.isEnabled(), "fixed response", 10000, 100);
-      await focus(app, main);
-      await toolbar.getByRole("button", { name: /破棄/ }).click();
-      await toolbar.waitFor({ state: "detached" });
-    }
+  const before = ai.requests.length;
+  const count = () => ai.requests.length - before;
+  const trace = await watch(page, selector);
+  const other = separate ? await watch(main, selector) : null;
+  const result = { separate, order, before: await snapshot() };
+  async function enterBeat() {
+    await focus(app, page);
+    await add.click();
     await delay(observationMs);
-    assert.equal(count(), result.requests, "late request");
-    result.after = await snapshot();
-    result.grid = await trace.evaluate((finish) => finish());
-    if (other) result.main = await other.evaluate((finish) => finish());
-    console.log(JSON.stringify(result));
-    if (await field.isVisible()) await field.press("Escape");
-    if (order === "ai-first") {
-      await focus(app, page);
-      await add.click();
-      await field.waitFor({ timeout: observationMs });
-      await field.press("Escape");
-      await field.waitFor({ state: "detached" });
+    result.open = await field.isVisible();
+    if (result.open) {
+      await field.fill(`${separate ? "panel" : "main"}-${order}`);
+      result.input = await field.inputValue();
+      result.draft = await snapshot();
     }
+  }
+  async function startAi() {
+    await focus(app, main);
+    // Grid 表示中、エディタ全体の中心には下部バーが重なることがある。
+    await scene.editor.getByText("H2-SEED", { exact: true }).click();
+    await main.keyboard.press("End");
+    await main.keyboard.press("Control+Shift+Space");
+    await main.getByRole("button", { name: "続きを書く", exact: true }).click();
+    const prompt = main.getByPlaceholder("追加の指示（省略可）");
+    result.openAtSubmit = await field.isVisible();
+    result.atSubmit = await snapshot();
+    await prompt.press("Enter");
+    await delay(observationMs);
+    result.openAfterSubmit = await field.isVisible();
+    result.afterSubmit = await snapshot();
+    result.generating = await toolbar.allInnerTexts();
+  }
+  if (order === "grid-first") {
+    await enterBeat();
+    assert.ok(result.open, "Grid control before AI");
+    await startAi();
+  } else {
+    await startAi();
+    assert.equal(count(), 1, "AI control before Grid");
+    await enterBeat();
+  }
+  if (await field.isVisible()) {
+    await focus(app, page);
+    await field.press("Enter");
+    await delay(observationMs);
+  }
+  result.requests = count();
+  result.held = await snapshot();
+  if (count()) {
+    assert.ok(await accept.isDisabled());
+    ai.release();
+    await waitUntil(() => accept.isEnabled(), "fixed response", 10000, 100);
+    await focus(app, main);
+    result.preview = await toolbar.innerText();
+    await toolbar.getByRole("button", { name: /破棄/ }).click();
+    await toolbar.waitFor({ state: "detached" });
+  }
+  await delay(observationMs);
+  assert.equal(count(), result.requests, "late request");
+  result.after = await snapshot();
+  result.grid = await trace.evaluate((finish) => finish());
+  if (other) result.main = await other.evaluate((finish) => finish());
+  console.log(JSON.stringify(result).replaceAll(scene.id, "<scene>"));
+  if (await field.isVisible()) await field.press("Escape");
+  if (order === "ai-first") {
+    await focus(app, page);
+    await add.click();
+    await field.waitFor({ timeout: observationMs });
+    await field.press("Escape");
+    await field.waitFor({ state: "detached" });
   }
 }
 
-async function run() {
+async function run(order) {
   assert.equal(process.execPath, "/node");
   const links = JSON.parse(execFileSync("ip", ["-j", "link", "show"]));
   assert.deepEqual(
@@ -442,6 +456,13 @@ async function run() {
     ["lo"],
   );
   assert.ok(links[0].flags.includes("UP"));
+  console.error(
+    "H2",
+    order,
+    process.env.DISPLAY,
+    links[0].ifname,
+    links[0].flags,
+  );
   const ai = await fakeOllama();
   try {
     await configureWorkspace(
@@ -468,6 +489,8 @@ async function run() {
     }
     const { app, page } = await launch();
     try {
+      const window = await app.browserWindow(page);
+      await window.evaluate((win) => win.setSize(1600, 1000));
       await openPanel(page, "scenes", "scenes-panel");
       assert.equal(
         (await invokeOk(page, "get_ai_settings")).ollamaEndpoint,
@@ -509,18 +532,26 @@ async function run() {
       }
       for (const separate of [false, true]) {
         await focus(app, page);
-        await grid(app, page, separate, scene, snapshot, ai);
-        await focus(app, page);
-        await matrix(app, page, separate, scene, snapshot);
+        await grid(app, page, separate, scene, snapshot, ai, order);
+        if (order === "grid-first") {
+          await focus(app, page);
+          await matrix(app, page, separate, scene, snapshot);
+        }
       }
+    } catch (error) {
+      console.error(error);
+      throw error;
     } finally {
       ai.release();
-      await close(app);
+      await Promise.all([discardOnCloseFailure(page), close(app)]);
     }
   } finally {
     await ai.close();
   }
 }
 
-if (process.argv[2] === "--inside") await run();
-else await isolatedRun();
+if (process.argv[2] === "--inside") await run(process.argv[3]);
+else {
+  // 別窓の自動保存競合を逆順の観測に持ち越さない。
+  for (const order of ["grid-first", "ai-first"]) await isolatedRun(order);
+}
