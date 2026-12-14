@@ -64,7 +64,8 @@
         "materialKind": {
           "enum": [
             "entity",
-            "relation"
+            "relation",
+            "event"
           ]
         },
         "keyTemplate": {

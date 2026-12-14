@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 55,
+  "schemaVersion": 56,
   "tables": {
     "ab_comparison_runs": {
       "kind": "table",
@@ -3053,6 +3053,121 @@
       ],
       "uniqueConstraints": [],
       "createSql": "CREATE TABLE codex_relations ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, from_codex_id TEXT NOT NULL REFERENCES codex_entries(id) ON DELETE CASCADE, to_codex_id TEXT NOT NULL REFERENCES codex_entries(id) ON DELETE CASCADE, relation_type TEXT NOT NULL DEFAULT 'custom', label TEXT, directionality TEXT NOT NULL DEFAULT 'directed' CHECK (directionality IN ('directed', 'symmetric')), inverse_label TEXT, semantic_key TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, depth_hint INTEGER, source_map_edge_id TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')) )"
+    },
+    "codex_state_captures": {
+      "kind": "table",
+      "columns": {
+        "body_json": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "owner_id": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 3
+        },
+        "owner_kind": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 2
+        },
+        "part": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 4
+        },
+        "project_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "projects",
+          "from": "project_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE codex_state_captures ( project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, part TEXT NOT NULL, body_json TEXT NOT NULL, PRIMARY KEY (project_id, owner_kind, owner_id, part) )"
+    },
+    "codex_state_changes": {
+      "kind": "table",
+      "columns": {
+        "change_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "entry_id": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "occurrence_key": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "state_json": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "version": {
+          "ordinal": 3,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "codex_entries",
+          "from": "entry_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [
+        {
+          "columns": [
+            "entry_id",
+            "occurrence_key"
+          ]
+        }
+      ],
+      "createSql": "CREATE TABLE codex_state_changes ( change_id TEXT PRIMARY KEY NOT NULL, entry_id TEXT NOT NULL REFERENCES codex_entries(id) ON DELETE CASCADE, occurrence_key TEXT NOT NULL, version INTEGER NOT NULL CHECK(typeof(version) = 'integer' AND version > 0), state_json TEXT NOT NULL, UNIQUE (entry_id, occurrence_key) )"
     },
     "codex_tags": {
       "kind": "table",
@@ -20180,6 +20295,12 @@
     "grimodex_clock_codex_relations_ad": "CREATE TRIGGER \"grimodex_clock_codex_relations_ad\" AFTER DELETE ON \"codex_relations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_relations_ai": "CREATE TRIGGER \"grimodex_clock_codex_relations_ai\" AFTER INSERT ON \"codex_relations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_relations_au": "CREATE TRIGGER \"grimodex_clock_codex_relations_au\" AFTER UPDATE ON \"codex_relations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_state_captures_ad": "CREATE TRIGGER \"grimodex_clock_codex_state_captures_ad\" AFTER DELETE ON \"codex_state_captures\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_state_captures_ai": "CREATE TRIGGER \"grimodex_clock_codex_state_captures_ai\" AFTER INSERT ON \"codex_state_captures\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_state_captures_au": "CREATE TRIGGER \"grimodex_clock_codex_state_captures_au\" AFTER UPDATE ON \"codex_state_captures\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_state_changes_ad": "CREATE TRIGGER \"grimodex_clock_codex_state_changes_ad\" AFTER DELETE ON \"codex_state_changes\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_state_changes_ai": "CREATE TRIGGER \"grimodex_clock_codex_state_changes_ai\" AFTER INSERT ON \"codex_state_changes\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_state_changes_au": "CREATE TRIGGER \"grimodex_clock_codex_state_changes_au\" AFTER UPDATE ON \"codex_state_changes\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_tags_ad": "CREATE TRIGGER \"grimodex_clock_codex_tags_ad\" AFTER DELETE ON \"codex_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_tags_ai": "CREATE TRIGGER \"grimodex_clock_codex_tags_ai\" AFTER INSERT ON \"codex_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_tags_au": "CREATE TRIGGER \"grimodex_clock_codex_tags_au\" AFTER UPDATE ON \"codex_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",

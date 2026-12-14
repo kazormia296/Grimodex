@@ -1,0 +1,377 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import "@/application/composition/runtimeStoreComposition";
+import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { invalidateWorkspaceProjectLoads } from "@/application/project/workspaceProjectCommands";
+import { createEditorInstanceId } from "@/features/editor/document/documentKey";
+import {
+  clearRetainedEditorRecoveryDraft,
+  collectEditorRecoveryDrafts,
+  retainEditorRecoveryDraft,
+} from "@/features/editor/editorSaveRegistry";
+import {
+  getCurrentImeWorkspaceIdentity,
+  setCurrentImeWorkspaceIdentity,
+} from "@/features/ime/workspaceScope";
+import * as recorder from "@/features/timelapse/recorder";
+import * as scheduler from "@/features/ime/scheduler";
+import { IpcInvokeError, invoke } from "@/lib/tauri";
+import { useWorkspaceStore } from "./store";
+import {
+  applyWorkspaceLifecycleProjectionForTest,
+  noteExplicitWorkspaceHydration,
+  resetWorkspaceLifecycleProjectionForTest,
+} from "./workspaceLifecycleProjection";
+import ja from "@/locales/ja.json";
+import en from "@/locales/en.json";
+
+vi.mock(import("@/lib/tauri"), async (original) => ({
+  ...(await original()),
+  invoke: vi.fn(),
+}));
+
+const code = "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE";
+const identity = { path: "/old", openRevision: 2 };
+const { getState: get, setState: set } = useWorkspaceStore;
+const message =
+  "前の保存の完了を確認できなかったため、切り替えませんでした。少し待ってから、もう一度お試しください。";
+
+it("保存未決の案内は日英で同じキーを使う", () => {
+  expect(ja.workspace.switchBlockedBySave).toBe(message);
+  expect(en.workspace.switchBlockedBySave).toBe(
+    "The workspace wasn't switched because we couldn't confirm that the previous save had finished. Wait a moment, then try again.",
+  );
+});
+
+function refusal(bindingToken = "old") {
+  return new IpcInvokeError("open_workspace", {
+    code,
+    message: code,
+    outcome: "failed",
+    retryable: false,
+    details: bindingToken ? { bindingToken } : undefined,
+  });
+}
+
+async function open(resume = false, outcome = "failed") {
+  await expect(get().openWorkspace("/next")).resolves.toBe(outcome);
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("open_workspace", {
+    path: "/next",
+  });
+  expect(recorder.endWorkspaceSwitch).toHaveBeenCalledExactlyOnceWith({
+    restoreBinding: resume,
+  });
+  expect(isQuiescenceLeaseActive()).toBe(false);
+  expect(get().workspaceSwitchInProgress).toBe(false);
+  expect(scheduler.setImeExportRefreshPaused).toHaveBeenLastCalledWith(false);
+}
+
+describe("open_workspace: 実保存未決", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetWorkspaceLifecycleProjectionForTest();
+    publishCurrentProjectId("project");
+    setCurrentImeWorkspaceIdentity(identity);
+    set({
+      view: "editor",
+      activeWorkspacePath: identity.path,
+      activeWorkspaceId: "workspace",
+      workspaceOpenRevision: identity.openRevision,
+      workspaceHydrated: true,
+      workspaceSwitchInProgress: false,
+      workspaceLifecycleRevision: 7,
+      workspaceLifecycleStatus: "ready",
+      workspaceLifecycleActivation: "ready",
+      workspaceLifecycleBindingToken: "old",
+      error: null,
+      recoveryShell: null,
+    });
+    vi.spyOn(toast, "error").mockReturnValue("notice");
+    vi.spyOn(recorder, "endWorkspaceSwitch");
+    vi.spyOn(scheduler, "setImeExportRefreshPaused");
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    setCurrentImeWorkspaceIdentity(null);
+    publishCurrentProjectId(null);
+  });
+
+  it("一致時だけ編集画面・読込・IME・記録を戻して案内する", async () => {
+    vi.mocked(invoke).mockImplementationOnce(async () => {
+      expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+      expect(isQuiescenceLeaseActive()).toBe(true);
+      set({ workspaceLifecycleRevision: 8 });
+      throw refusal();
+    });
+    await open(true);
+    expect(getCurrentImeWorkspaceIdentity()).toEqual(identity);
+    expect(get()).toMatchObject({
+      view: "editor",
+      workspaceHydrated: true,
+      activeWorkspacePath: identity.path,
+      activeWorkspaceId: "workspace",
+      workspaceOpenRevision: 2,
+      error: null,
+    });
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
+  });
+
+  const projectChanges = [
+    "受信時だけ別作品",
+    "照合点の間に作品 A→B→A",
+    "同じ作品の読込世代だけ交替",
+  ];
+  const scenarios = [
+    "照合値なし",
+    "不一致",
+    "空の旧束縛",
+    "未読込",
+    "identity 相違",
+    "activation 相違",
+    "作品不明",
+    "静止中に交替",
+    ...projectChanges,
+    "復帰直前に token だけ交替",
+    "作業場 ID 交替",
+    "path 交替",
+    "openRevision 交替",
+    "作品交替",
+    "文書交替",
+    "切替印消失",
+    "静止中に identity 消失",
+  ];
+  it.each([
+    ...scenarios.map((name) => ({ name, scenario: name, error: "new" })),
+    ...projectChanges.map((scenario) => ({
+      scenario,
+      error: null,
+      name: `${scenario}（別エラーなし）`,
+    })),
+  ])("$name: 元の束縛を再開しない", async ({ scenario, error }) => {
+    if (scenario === "空の旧束縛") set({ workspaceLifecycleBindingToken: "" });
+    if (scenario === "未読込") set({ workspaceHydrated: false });
+    if (scenario === "identity 相違")
+      setCurrentImeWorkspaceIdentity({ ...identity, openRevision: 1 });
+    if (scenario === "activation 相違")
+      set({ workspaceLifecycleActivation: "none" });
+    if (scenario === "作品不明") publishCurrentProjectId(null);
+    vi.mocked(invoke).mockImplementationOnce(async () => {
+      if (scenario === "静止中に交替")
+        set({ workspaceLifecycleBindingToken: "old" });
+      if (error) set({ error });
+      if (scenario === "受信時だけ別作品") {
+        publishCurrentProjectId("different");
+        queueMicrotask(() =>
+          queueMicrotask(() => publishCurrentProjectId("project")),
+        );
+      }
+      if (scenario === "照合点の間に作品 A→B→A") {
+        publishCurrentProjectId("different");
+        publishCurrentProjectId("project");
+      }
+      if (scenario === "同じ作品の読込世代だけ交替")
+        invalidateWorkspaceProjectLoads();
+      if (scenario === "復帰直前に token だけ交替") {
+        queueMicrotask(() =>
+          queueMicrotask(() =>
+            set({ workspaceLifecycleBindingToken: "other" }),
+          ),
+        );
+      }
+      if (scenario === "作業場 ID 交替") set({ activeWorkspaceId: "another" });
+      if (scenario === "path 交替") set({ activeWorkspacePath: "/another" });
+      if (scenario === "openRevision 交替") set({ workspaceOpenRevision: 3 });
+      if (scenario === "作品交替") publishCurrentProjectId("another");
+      if (scenario === "切替印消失") set({ workspaceSwitchInProgress: false });
+      if (scenario === "文書交替")
+        vi.stubGlobal("document", document.implementation.createHTMLDocument());
+      if (scenario === "照合値なし") throw refusal("");
+      if (scenario === "不一致") throw refusal("other");
+      throw refusal();
+    });
+    const result = open();
+    if (scenario === "静止中に交替")
+      set({ workspaceLifecycleBindingToken: "different" });
+    if (scenario === "静止中に identity 消失")
+      setCurrentImeWorkspaceIdentity(null);
+    await result;
+    expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+    expect(get().workspaceHydrated).toBe(false);
+    if (scenario === "照合値なし" || scenario === "不一致") {
+      // 待機中の別エラーを押し出さず、理由の文がない launcher では通知もしない。
+      expect.soft(toast.error).not.toHaveBeenCalledWith(message);
+      expect(get()).toMatchObject({
+        view: "launcher",
+        activeWorkspacePath: null,
+        activeWorkspaceId: null,
+        activeWorkspaceName: null,
+        error: "new",
+      });
+    }
+    if (
+      scenario === "復帰直前に token だけ交替" ||
+      scenario === "作品交替" ||
+      projectChanges.includes(scenario)
+    ) {
+      expect.soft(get().view).toBe("launcher");
+      expect.soft(get().error).toBe(error);
+      expect(toast.error).not.toHaveBeenCalled();
+    }
+    if (
+      scenario === "path 交替" ||
+      scenario === "openRevision 交替" ||
+      scenario === "作業場 ID 交替" ||
+      scenario === "文書交替"
+    ) {
+      expect.soft(get().view).toBe("launcher");
+      expect(get().error).toBe("new");
+      expect(toast.error).not.toHaveBeenCalled();
+    }
+    if (scenario === "静止中に交替") {
+      expect.soft(get().error).toBe("new");
+      expect(toast.error).not.toHaveBeenCalled();
+    }
+  });
+
+  it("照合できず launcher に退いても保持済みの下書きを消さない", async () => {
+    const instance = createEditorInstanceId("retained");
+    const draft = { plainText: "draft", prosemirror: { type: "doc" } };
+    retainEditorRecoveryDraft("scene", instance, draft);
+    try {
+      vi.mocked(invoke).mockRejectedValueOnce(refusal(""));
+      await open();
+      expect(collectEditorRecoveryDrafts()).toContainEqual(
+        expect.objectContaining(draft),
+      );
+      expect(get().view).toBe("launcher");
+    } finally {
+      clearRetainedEditorRecoveryDraft("scene", instance);
+    }
+  });
+
+  it("launcher に退いた後は前回の Open の Ready で旧 editor を再表示しない", async () => {
+    noteExplicitWorkspaceHydration({
+      workspacePath: identity.path,
+      workspaceId: "workspace",
+      workspaceName: "Old",
+      openRevision: identity.openRevision,
+      lifecycleRevision: 8,
+      lifecycleBindingToken: "late",
+    });
+    get().showLauncher();
+    vi.mocked(invoke).mockRejectedValueOnce(refusal("late"));
+    await open();
+    applyWorkspaceLifecycleProjectionForTest(get, set, {
+      schemaVersion: 1,
+      revision: 8,
+      status: "ready",
+      activation: "ready",
+      bindingToken: "late",
+    });
+    expect(get()).toMatchObject({
+      view: "launcher",
+      workspaceHydrated: false,
+      activeWorkspacePath: null,
+      workspaceLifecycleRevision: 8,
+      error: message,
+    });
+    expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+  });
+
+  it.each(["同じ path の再 open", "別 path", "scope 消失", "回復画面へ交替"])(
+    "%s: 新しい identity・案内・回復画面を上書きしない",
+    async (scenario) => {
+      const replacement =
+        scenario === "別 path"
+          ? { ...identity, path: "/another" }
+          : { ...identity, openRevision: 3 };
+      const replaced =
+        scenario === "同じ path の再 open" || scenario === "別 path";
+      vi.mocked(invoke).mockImplementationOnce(async () => {
+        if (replaced) {
+          // 本番の通知では作れない新 identity を注入し、解除の照合を個別に検査する。
+          set({
+            activeWorkspacePath: replacement.path,
+            workspaceOpenRevision: replacement.openRevision,
+            workspaceHydrated: true,
+            error: "new",
+          });
+          setCurrentImeWorkspaceIdentity(replacement);
+        } else {
+          const ready = scenario === "scope 消失";
+          applyWorkspaceLifecycleProjectionForTest(get, set, {
+            schemaVersion: 1,
+            revision: 8,
+            status: ready ? "ready" : "recovery-required",
+            activation: ready ? "ready" : "requires-open",
+            bindingToken: ready ? "old" : "recovery",
+          });
+        }
+        throw refusal();
+      });
+      await open();
+      expect(toast.error).not.toHaveBeenCalled();
+      if (replaced) {
+        expect(getCurrentImeWorkspaceIdentity()).toEqual(replacement);
+        expect(get()).toMatchObject({
+          view: "launcher",
+          workspaceHydrated: false,
+          workspaceOpenRevision: replacement.openRevision,
+          error: "new",
+        });
+      } else {
+        expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+        expect(get()).toMatchObject({
+          view: scenario === "scope 消失" ? "launcher" : "recovery",
+          error: null,
+          workspaceHydrated: false,
+        });
+      }
+    },
+  );
+
+  it.each([
+    "別の命令",
+    "別の code",
+    "同じ文",
+    "例外",
+    "timeout",
+    "not-admitted",
+    "Native 発行後の拒否",
+  ])("%s: 専用の復帰も案内もしない", async (scenario) => {
+    vi.mocked(invoke).mockImplementationOnce(async () => {
+      if (scenario === "同じ文") throw new Error(code);
+      if (scenario === "例外") throw new Error("disconnected");
+      if (scenario === "Native 発行後の拒否")
+        throw new Error("WORKSPACE_SWITCHING");
+      if (scenario === "not-admitted")
+        return {
+          status: "not-admitted",
+          reasonCode: "busy",
+          snapshot: { revision: 8 },
+        };
+      throw new IpcInvokeError(
+        scenario === "別の命令" ? "restore_backup" : "open_workspace",
+        {
+          code:
+            scenario === "別の code"
+              ? "UNKNOWN"
+              : scenario === "timeout"
+                ? "IPC_TIMEOUT"
+                : code,
+          message: code,
+          outcome: scenario === "timeout" ? "unknown" : "failed",
+          retryable: false,
+          details: { bindingToken: "old" },
+        },
+      );
+    });
+    await open(false, scenario === "not-admitted" ? "blocked" : "failed");
+    expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+    expect(get().workspaceHydrated).toBe(false);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+});

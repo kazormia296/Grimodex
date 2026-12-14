@@ -1150,6 +1150,15 @@ export interface RedecideStatus {
   };
 }
 
+export interface ChronicleEventHint {
+  readonly eventId: string;
+  readonly reasons: readonly (
+    | "same-title"
+    | "same-imported-title"
+    | "same-quote"
+  )[];
+}
+
 export interface SceneProposalItem extends RedecideStatus {
   readonly proposalId: string;
   readonly runId: string;
@@ -1164,6 +1173,7 @@ export interface SceneProposalItem extends RedecideStatus {
   readonly reviewState: SceneProposalReviewState;
   readonly sourceState: SceneProposalSourceState;
   readonly chronicleState: SceneProposalChronicleState;
+  readonly existingEvents: readonly ChronicleEventHint[];
   readonly probableDuplicate: SceneProposalDuplicateSuspicion;
   readonly relatedUse: SceneProposalRelatedUse;
 }
