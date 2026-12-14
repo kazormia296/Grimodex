@@ -178,3 +178,34 @@ async fn tree_reads_keep_sessions_and_count_only_visible_node_references() {
         json!([{"sceneId":"child","title":"Scene"}])
     );
 }
+
+#[tokio::test]
+async fn tree_reads_return_only_scenes_as_timeline_neighbors() {
+    let (root, path) = tree_fixture();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, parent_id, node_type, title, context_mode, sort_order) VALUES
+               ('before', 'p1', NULL, 'scene', 'Before', NULL, 'b0'),
+               ('after', 'p1', NULL, 'scene', 'After', NULL, 'b1');
+             UPDATE tree_nodes SET story_time_order = CASE id
+                 WHEN 'before' THEN 'a1' WHEN 'h' THEN 'a2' WHEN 'child' THEN 'a4'
+                 WHEN 'u' THEN 'a5' WHEN 'a' THEN 'a6' WHEN 'after' THEN 'a7' END
+               WHERE id IN ('before', 'h', 'child', 'u', 'a', 'after');",
+        )
+        .unwrap();
+    let calls = call_tool_requests(
+        fixture_server(&path, true).with_profile_paths(Some(profile_paths(&root, "open"))),
+        [
+            req("get_scene_timeline_neighbors", json!({"sceneId":"child"})),
+            req("get_writing_context", json!({"scene_id":"child"})),
+        ],
+    )
+    .await;
+    std::fs::remove_dir_all(root).unwrap();
+    let rows: Vec<_> = calls.iter().map(|(_, r)| visible_json(r)).collect();
+    for neighbors in [&rows[0], &rows[1]["timelineNeighbors"]] {
+        assert_eq!(ids(&neighbors["previous"]), ["before"]);
+        assert_eq!(ids(&neighbors["next"]), ["after"]);
+    }
+}
