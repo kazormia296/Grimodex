@@ -19,6 +19,8 @@ const RUST_ONLY_BROWSER_TABLES: &[&str] = &[
     "session_work_plans",
     "narrative_structure_health_changes",
     "narrative_structure_health_findings",
+    "codex_state_changes",
+    "codex_state_captures",
     "chat_message_chunks",
     "event_chunks",
     "fts_meta",
@@ -680,9 +682,29 @@ fn rejects_native_mastra_turn_admission_and_private_steps_before_publishing() {
 }
 
 #[test]
+fn accepts_empty_codex_state_tables() {
+    let root = temp_dir("empty-codex-state");
+    let source = mutate_browser_database(&root.join("source"), "project", "Book", |conn| {
+        conn.execute_batch(grimodex_core::codex_state_storage::CODEX_STATE_V56_DDL)
+    });
+    import_web_editor_workspace(
+        &settings_path(&root),
+        &handoff_json(&source, "project", "Book"),
+    )
+    .expect("empty Native tables carry no state");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn rejects_native_only_rows_before_publishing() {
     let root = temp_dir("native-session-work");
     for (supplied, canonical, code) in [
+        ("CODEX_STATE_CHANGES", "codex_state_changes", "CODEX_STATE"),
+        (
+            "codex_state_captures",
+            "codex_state_captures",
+            "CODEX_STATE",
+        ),
         ("session_work_plans", "session_work_plans", "SESSION_WORK"),
         ("session_work_tasks", "session_work_tasks", "SESSION_WORK"),
         (
