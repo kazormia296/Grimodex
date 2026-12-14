@@ -91,7 +91,7 @@ async fn tree_reads_resolve_visible_nodes_and_promote_children_in_reading_order(
     )
     .await;
     std::fs::remove_dir_all(root).unwrap();
-    for group in calls[..6].chunks_exact(3) {
+    for group in calls[..6].as_chunks::<3>().0 {
         assert_same_error(&group[0].1, &group[2].1);
         assert_same_error(&group[1].1, &group[2].1);
     }
