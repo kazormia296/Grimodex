@@ -1,0 +1,239 @@
+import { expect, it } from "vitest";
+import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
+import { parseMastraAgentTurnStartResult } from "../shared/mastraAgentTurnWire.js";
+import { deferred } from "../test-fixtures/deferred.js";
+import { createAgentLanguageModel } from "./mastra/agentLanguageModel.js";
+import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
+import type {
+  MemoryStepInput,
+  NativeMemoryBackend,
+} from "./mastra/napiMemoryBackend.js";
+import {
+  fixture,
+  records,
+  writes,
+} from "./mastraTurnOwner.stopWrite.testSupport.js";
+
+function memoryRun() {
+  return {
+    memoryOwner: new MemoryRuntimeOwner({
+      memoryStepPersist: async ({
+        runId,
+        stepNumber,
+        sdkMessageId,
+      }: MemoryStepInput) =>
+        JSON.stringify({ runId, stepNumber, sdkMessageId }),
+      memoryMessageWrite: async ({ messages }: { messages: unknown[] }) =>
+        JSON.stringify(messages),
+      memoryResourceRead: async () => '{"id":"resource"}',
+      memoryThreadRead: async () =>
+        '{"id":"chat","resourceId":"resource","title":"test"}',
+      memoryMessageRead: async () =>
+        '{"messages":[],"page":0,"perPage":10,"hasMore":false,"total":0}',
+    } as unknown as NativeMemoryBackend),
+    memoryRunRecorder: { resolveMastraMemoryRun: () => "trusted-run" },
+  };
+}
+
+const response = (index: number) => ({
+  blocks: [{ type: "tool_use", ...writes[index] }],
+  stopReason: "tool_use",
+});
+
+type Phase = "first" | "policy" | "begin" | "dispatched" | "native";
+
+function setup(
+  phase: Phase,
+  fail?: "request.dispatched" | "execution.cancelled",
+) {
+  const h = fixture(writes, "", phase === "native" ? memoryRun() : {});
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  const hold = async () => {
+    entered.resolve();
+    await release.promise;
+  };
+  const read = h.backend.dbExecute;
+  h.backend.dbExecute = async (...args) => {
+    if (
+      args[0].includes("ai_policy") &&
+      (phase === "first" ||
+        (phase === "policy" && h.sendWriteCompleted.mock.calls.length === 1))
+    )
+      await hold();
+    return read(...args);
+  };
+  const events: AiAuditEventInput[] = [];
+  h.backend.aiAuditAppendBatch = async (_, __, batch) => {
+    const rows = batch as AiAuditEventInput[];
+    const type = rows[0]!.eventType;
+    if (events.length && rows[0]!.executionId !== events[0]!.executionId) {
+      if (type === fail) throw new Error("append failed");
+      if (
+        (phase === "begin" && type === "execution.started") ||
+        (phase === "dispatched" && type === "request.dispatched")
+      )
+        await hold();
+    }
+    events.push(...rows);
+    return "{}";
+  };
+  const send = h.backend.sendAgentMessage!;
+  const replies: unknown[] = [];
+  h.backend.sendAgentMessage = async (...args) => {
+    const raw = await send(...args);
+    if (phase === "native" && h.sends() === 2) await hold();
+    replies.push(JSON.parse(raw));
+    return raw;
+  };
+  const started = h.start();
+  async function stop(force = false) {
+    await Promise.race([
+      entered.promise,
+      started.then(() => {
+        throw new Error(`missed ${phase}`);
+      }),
+    ]);
+    expect(h.stop()).toBe(true);
+    const quiesced = force ? h.owner.quiesceForProfileEgress() : undefined;
+    release.resolve();
+    await quiesced;
+    return started;
+  }
+  const audit = () =>
+    events.map(({ executionId, eventType }) => [executionId, eventType]);
+  return { ...h, events, audit, started, stop, replies };
+}
+
+const success = [
+  "execution.started",
+  "request.prepared",
+  "request.dispatched",
+  "response.completed",
+  "execution.succeeded",
+];
+
+it.each([
+  ["S1", "policy"],
+  ["S2-a", "begin"],
+  ["S2-b", "dispatched"],
+  ["S2-c", "native"],
+] as const)(
+  "%s: Stop during %s returns only the completed execution",
+  async (_, phase) => {
+    const h = setup(phase);
+    const result = await h.stop();
+    const a = h.events[0]!.executionId;
+    const b = h.events[success.length]?.executionId;
+    if (phase !== "policy") {
+      expect(b).toBeDefined();
+      expect(b).not.toBe(a);
+    }
+    expect(h.audit()).toEqual([
+      ...success.map((type) => [a, type]),
+      ...(phase === "policy"
+        ? []
+        : [
+            "execution.started",
+            "request.prepared",
+            ...(phase === "begin" ? [] : ["request.dispatched"]),
+            "execution.cancelled",
+          ].map((type) => [b, type])),
+    ]);
+    expect(h.owner.slotsInUse()).toBe(0);
+    expect(h.sends()).toBe(phase === "native" ? 2 : 1);
+    expect(h.replies).toEqual(
+      phase === "native" ? [response(0), response(1)] : [response(0)],
+    );
+    // B never reaches the issuer, so it cannot even queue a deferred grant.
+    expect(h.issueWriteCapabilities.mock.calls.map(([, , raw]) => raw)).toEqual(
+      [response(0)],
+    );
+    expect(h.writer).toHaveBeenCalledOnce();
+    expect(h.sendWriteCompleted).toHaveBeenCalledOnce();
+    expect(parseMastraAgentTurnStartResult(result)?.status).toBe("completed");
+    if (result.status !== "completed" || !result.loopResult)
+      throw new Error("missing loop result");
+    expect(result.executionId).toBe(a);
+    expect(result.response).toEqual(response(0));
+    expect(result.loopResult.stoppedReason).toBe("aborted");
+    expect(result.loopResult.usage.totalTokens).toBe(records[0]!.tokensUsed);
+    expect(result.loopResult.toolCallRecords).toEqual([records[0]]);
+  },
+);
+
+it("Stop before a memory read between sends remains a cancellation", async () => {
+  const h = fixture([], "", {
+    ...memoryRun(),
+    loadRuntime: async () => ({
+      createMastraAgentRuntime: () => ({
+        async runTurn(input) {
+          const memory = input.memory!;
+          expect(memory.durableRun?.runId).toBe("trusted-run");
+          const { model } = createAgentLanguageModel({
+            ...input,
+            originalTools: [],
+            fixedRequestOptions: {
+              route: input.route,
+              systemCacheSegments: input.systemCacheSegments
+                ? [...input.systemCacheSegments]
+                : null,
+              systemVolatileTail: input.systemVolatileTail,
+            },
+          });
+          await model.doGenerate({
+            prompt: [
+              { role: "system", content: input.instructions },
+              { role: "user", content: [{ type: "text", text: "start" }] },
+            ],
+          });
+          expect(h.stop()).toBe(true);
+          await memory.backend.memoryResourceRead({
+            operation: "get",
+            projectId: memory.projectId,
+          });
+        },
+      }),
+    }),
+  });
+  await expect(h.start()).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
+  expect(h.sends()).toBe(1);
+});
+
+it("S3: Stop before the first send remains a cancellation", async () => {
+  const h = setup("first");
+  await expect(h.stop()).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
+  expect(h.audit()).toEqual([]);
+  expect(h.sends()).toBe(0);
+});
+
+it("S3: a forced abort wins and closes the pending B execution", async () => {
+  const h = setup("begin");
+  await expect(h.stop(true)).rejects.toThrow(
+    /MASTRA_AGENT_TURN_ABORTED: restricted/,
+  );
+  expect(h.sends()).toBe(1);
+  const b = h.events[success.length]!.executionId;
+  expect(b).not.toBe(h.events[0]!.executionId);
+  expect(h.events.at(-1)).toMatchObject({
+    executionId: b,
+    eventType: "execution.failed",
+    payload: { remoteOutcome: "unknown" },
+  });
+});
+
+it("S4: a failed B dispatch append without Stop is still an error", async () => {
+  const h = setup("dispatched", "request.dispatched");
+  await expect(h.started).rejects.toThrow(/append failed/);
+  expect(h.sends()).toBe(1);
+  expect(h.events.at(-1)).toMatchObject({
+    executionId: h.events[success.length]!.executionId,
+    eventType: "execution.failed",
+  });
+});
+
+it("a failed cancellation append is not a completed Stop", async () => {
+  const h = setup("begin", "execution.cancelled");
+  await expect(h.stop()).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
+  expect(h.sends()).toBe(1);
+});

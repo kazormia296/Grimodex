@@ -6,7 +6,10 @@ import { useSynopsisSuggestionStore } from "@/features/editor/synopsisSuggestion
 import { loadSceneContent } from "@/features/tree/api";
 import { getPromptCatalog } from "@/prompts";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { generateSynopsisFromContent } from "./chatContentGeneration";
+import {
+  generateSessionTitle,
+  generateSynopsisFromContent,
+} from "./chatContentGeneration";
 import * as lazyTransport from "./lazyTransportApi";
 import * as transport from "./singleShotTransport";
 
@@ -37,9 +40,39 @@ vi.mock("sonner", () => ({
     success: vi.fn(),
   }),
 }));
-vi.mock("@/features/ai-policy/policyGuard", () => ({
-  blockIfPolicyOff: () => false,
-  isAiFeatureBlockedByPolicy: () => false,
+const titleState = vi.hoisted(() => ({
+  blockedProject: "",
+  restricted: false,
+  refresh: vi.fn(),
+}));
+vi.mock("@/features/ai-policy/refreshMissingProject", () => ({
+  refreshProjectListOnceIfCurrentMissing: titleState.refresh,
+}));
+vi.mock("@/features/project/projectStore", () => ({
+  getCurrentProjectId: () => "A",
+  useProjectStore: {
+    getState: () => ({
+      projects: ["A", "B"].map((id) => ({
+        id,
+        aiPolicy: JSON.stringify({
+          preset: "custom",
+          toggles: {
+            chat: id !== titleState.blockedProject,
+            bodyWrite: true,
+            analysis: true,
+          },
+        }),
+      })),
+    }),
+  },
+}));
+vi.mock("@/features/license/store", () => ({
+  useLicenseStore: {
+    getState: () => ({
+      licensingEnabled: titleState.restricted,
+      status: "revoked",
+    }),
+  },
 }));
 vi.mock("./chatApi", async () => import("./chatContentGeneration"));
 vi.mock("@/features/ai-usage/recordAiUsage", () => ({
@@ -83,6 +116,71 @@ async function expectRefused(result: Promise<string>) {
   expect(beginAudit).not.toHaveBeenCalled();
   expect(recordUsage).not.toHaveBeenCalled();
 }
+
+describe("generateSessionTitle の送信権限", () => {
+  const title = (projectId = "A") =>
+    generateSessionTitle("質問", "返答", "model", "ja", projectId);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    invoke.mockResolvedValue(response);
+  });
+  afterEach(() => {
+    titleState.blockedProject = "";
+    titleState.restricted = false;
+  });
+
+  it.each(["policy", "license"])(
+    "開始時に %s が禁止なら監査も送信もしない",
+    async (cause) => {
+      if (cause === "policy") titleState.blockedProject = "A";
+      else titleState.restricted = true;
+      const result = await title();
+      expect(invoke).not.toHaveBeenCalled();
+      expect(beginAudit).not.toHaveBeenCalled();
+      expect(cancelAiAuditExecution).not.toHaveBeenCalled();
+      expect(result).toBeNull();
+    },
+  );
+
+  it("未読込の題の作品では一覧を読み直さず chat を許可する", async () => {
+    titleState.blockedProject = "A";
+    await expect(title("missing")).resolves.toBe("概要");
+    expect(invoke).toHaveBeenCalledOnce();
+    expect(titleState.refresh).not.toHaveBeenCalled();
+  });
+
+  it.each(["A", "B"])(
+    "現在は A、禁止は %s のとき題の作品 B で判定する",
+    async (blocked) => {
+      titleState.blockedProject = blocked;
+      const result = await title("B");
+      expect(invoke).toHaveBeenCalledTimes(blocked === "B" ? 0 : 1);
+      expect(result).toBe(blocked === "B" ? null : "概要");
+    },
+  );
+
+  it.each(["policy", "license"])(
+    "監査後に %s が禁止なら IPC 直前で取り消す",
+    async (cause) => {
+      const send = vi.fn(() => response);
+      invoke.mockImplementationOnce(async (_command, _args, guard) => {
+        if (cause === "policy") titleState.blockedProject = "A";
+        else titleState.restricted = true;
+        return !guard || guard.allow() ? send() : guard.cancelledValue;
+      });
+      const result = await title();
+      expect(beginAudit).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      expect(cancelAiAuditExecution).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ pathId: "session_title" }),
+        expect.objectContaining({ reason: "send-authority-lost" }),
+      );
+      expect(recordUsage).not.toHaveBeenCalled();
+      expect(result).toBeNull();
+    },
+  );
+});
 
 describe("generateSynopsisFromContent の作品境界", () => {
   beforeEach(() => {

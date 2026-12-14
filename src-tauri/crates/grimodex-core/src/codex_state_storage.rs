@@ -1,12 +1,14 @@
 use rusqlite::{Connection, OptionalExtension};
 
+pub const CODEX_STATE_CHANGES: &str = "codex_state_changes";
+pub const CODEX_STATE_CAPTURES: &str = "codex_state_captures";
 pub const CODEX_STATE_V56_DDL: &str = include_str!("codex_state_v56.sql");
 
 pub fn has_v56_codex_state_storage(conn: &Connection) -> anyhow::Result<bool> {
     let mut query =
         conn.prepare("SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = ?1")?;
     let mut definitions = CODEX_STATE_V56_DDL.split_terminator(';');
-    for name in ["codex_state_changes", "codex_state_captures"] {
+    for name in [CODEX_STATE_CHANGES, CODEX_STATE_CAPTURES] {
         let Some(ddl) = definitions.next() else {
             return Ok(false);
         };

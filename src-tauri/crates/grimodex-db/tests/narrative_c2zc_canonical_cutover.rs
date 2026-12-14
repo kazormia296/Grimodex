@@ -1781,6 +1781,7 @@ struct LegacySnapshotIdentity {
     project_ids: BTreeSet<String>,
     codex_entry_project_by_id: BTreeMap<String, String>,
     codex_phase_project_by_id: BTreeMap<String, String>,
+    plot_thread_project_by_id: BTreeMap<String, String>,
     chat_session_project_by_id: BTreeMap<String, String>,
     scene_project_by_id: BTreeMap<String, String>,
     event_project_by_id: BTreeMap<String, String>,
@@ -1993,6 +1994,11 @@ fn load_legacy_snapshot_identity(
         "SELECT p.id, e.project_id FROM codex_entry_phases p JOIN codex_entries e ON e.id = p.entry_id",
         expected_project_ids,
     )?;
+    let plot_thread_project_by_id = read_identity_map(
+        conn,
+        "SELECT id, project_id FROM plot_threads",
+        expected_project_ids,
+    )?;
     let chat_session_project_by_id = read_identity_map(
         conn,
         "SELECT id, project_id FROM chat_sessions",
@@ -2019,6 +2025,7 @@ fn load_legacy_snapshot_identity(
         project_ids,
         codex_entry_project_by_id,
         codex_phase_project_by_id,
+        plot_thread_project_by_id,
         chat_session_project_by_id,
         scene_project_by_id,
         event_project_by_id,
@@ -2048,6 +2055,13 @@ fn legacy_snapshot_row_is_in_scope(
             .is_some_and(|id| identity.codex_entry_project_by_id.contains_key(id)),
         LegacySnapshotScopeKind::CodexPhaseIdentity => snapshot_row_text(row, columns, "phase_id")
             .is_some_and(|id| identity.codex_phase_project_by_id.contains_key(id)),
+        LegacySnapshotScopeKind::PlotThreadSceneIdentity => {
+            let thread_project = snapshot_row_text(row, columns, "thread_id")
+                .and_then(|id| identity.plot_thread_project_by_id.get(id));
+            let scene_project = snapshot_row_text(row, columns, "node_id")
+                .and_then(|id| identity.scene_project_by_id.get(id));
+            thread_project.is_some() && thread_project == scene_project
+        }
         LegacySnapshotScopeKind::ChatSessionIdentity => {
             snapshot_row_text(row, columns, "session_id")
                 .and_then(|session_id| identity.chat_session_project_by_id.get(session_id))
