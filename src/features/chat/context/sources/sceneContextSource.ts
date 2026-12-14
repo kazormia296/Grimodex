@@ -97,7 +97,10 @@ import { CHAT_APPROVED_CODEX_RANK_ENABLED } from "../approvedCodexRankAvailabili
 import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import {
   assertCodexContextModes,
+  CodexContextReadError,
   orderEntriesByIds,
+  recheckCodexContextModes,
+  rereadCodexContext,
   stripCodexContent,
   toCodexContextIndexEntries,
   uniqueIds,
@@ -403,8 +406,8 @@ async function enrichWithCustomDetails<T extends CodexContext>(
   deps: SceneContextSourceDeps,
 ): Promise<T[]> {
   if (entries.length === 0) return entries;
-  const details = await deps.listContextDetails(
-    entries.map((entry) => entry.id),
+  const details = await rereadCodexContext(() =>
+    deps.listContextDetails(entries.map((entry) => entry.id)),
   );
   const byEntry = new Map<
     string,
@@ -520,7 +523,9 @@ export async function collectSceneContext(
     ? prefetchedEntries.map(stripCodexContent)
     : await deps.listCodexContextMetadata(request.projectId);
   if (allMetadata.some((entry) => entry.projectId !== request.projectId)) {
-    throw new Error("scene context source returned a foreign-project row");
+    throw new CodexContextReadError(
+      "scene context source returned a foreign-project row",
+    );
   }
 
   const budgets = allocateLayerBudgets(request.budget.contextWindow, {
@@ -846,16 +851,15 @@ export async function collectSceneContext(
   ]);
   const loadedEntries = prefetchedEntries
     ? orderEntriesByIds(contentSeedIds, prefetchedEntries)
-    : await deps.listCodexEntriesByIds(request.projectId, contentSeedIds);
+    : await rereadCodexContext(() =>
+        deps.listCodexEntriesByIds(request.projectId, contentSeedIds),
+      );
   if (loadedEntries.some((entry) => entry.projectId !== request.projectId)) {
-    throw new Error("scene context source returned a foreign-project row");
+    throw new CodexContextReadError();
   }
   const { resolved: resolvedById, phases: phasesByEntry } =
-    await resolveEntriesForContext(
-      loadedEntries,
-      temporalAnchor,
-      request,
-      deps,
+    await rereadCodexContext(() =>
+      resolveEntriesForContext(loadedEntries, temporalAnchor, request, deps),
     );
   if (AGENT_RUN_NOTIFY_ENABLED)
     deps.injectionExposure?.read(loadedEntries, resolvedById, phasesByEntry);
@@ -1637,6 +1641,17 @@ export async function collectSceneContext(
   ];
   const recalledMessages: RecalledMessageForPromotion[] = episodicRecall.map(
     (message) => ({ messageId: message.messageId, text: message.text }),
+  );
+  await recheckCodexContextModes(
+    request.projectId,
+    effectiveIndexById,
+    async () =>
+      prefetchedEntries
+        ? allMetadata
+        : deps.listCodexContextMetadata(request.projectId),
+    async (entries) =>
+      (await resolveEntriesForContext(entries, temporalAnchor, request, deps))
+        .resolved,
   );
   return {
     scene: sceneWithSemanticLinks,

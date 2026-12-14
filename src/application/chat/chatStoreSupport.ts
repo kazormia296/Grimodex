@@ -4,6 +4,8 @@ import i18next from "@/lib/i18n";
 import { rootCause } from "@/lib/debugLog";
 import { isD2aEgressDenied } from "@/lib/tauri";
 import type { ProjectContext } from "@/features/chat/contextBuilder";
+import { ContextPlanningError } from "@/features/chat/context/chatContextPlanner";
+import { CodexContextReadError } from "@/features/chat/context/sources/codexContextIndex";
 import { isTruncatedStopReason } from "@/features/chat/agent/agentTypes";
 import type { CodexAppItem } from "@/features/chat/codexAppApi";
 import { useAiSettingsStore } from "@/features/chat/store";
@@ -16,6 +18,26 @@ import { readDocumentRuntimeTarget } from "@/runtime/runtimeDocumentTarget";
 
 /** 429（レート制限）で streaming 送信を自動リトライする最大回数。 */
 export const MAX_RATE_LIMIT_RETRIES = 3;
+
+function isCodexContextReadError(error: unknown): boolean {
+  return (
+    error instanceof CodexContextReadError ||
+    (error instanceof ContextPlanningError &&
+      error.diagnostics.some(
+        ({ cause }) => cause instanceof CodexContextReadError,
+      ))
+  );
+}
+
+export function turnFailure(error: unknown) {
+  if (isCodexContextReadError(error)) {
+    return { kind: "context" as const, msg: i18next.t("common.error") };
+  }
+  return {
+    kind: classifyError(error),
+    msg: error instanceof Error ? error.message : String(error),
+  };
+}
 
 export function classifyError(
   e: unknown,
@@ -52,6 +74,7 @@ export function aiFailureToastText(key: string, message: string): string {
  * DR-DA2B-R5). Any other error keeps its message.
  */
 export function turnErrorText(error: unknown): string {
+  if (isCodexContextReadError(error)) return i18next.t("common.error");
   if (isD2aEgressDenied(error)) return rootCause(error);
   return error instanceof Error ? error.message : String(error);
 }

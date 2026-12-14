@@ -30,18 +30,50 @@ export function toCodexContextIndexEntries(
   return entries.map(toCodexContextIndexEntry);
 }
 
+export class CodexContextReadError extends Error {}
+
+export async function rereadCodexContext<T>(
+  read: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await read();
+  } catch {
+    throw new CodexContextReadError();
+  }
+}
+
+type ResolvedModes = ReadonlyMap<string, { contextMode: string }>;
+
+export function recheckCodexContextModes(
+  projectId: string,
+  indexById: ReadonlyMap<string, CodexContextIndexEntry>,
+  read: () => Promise<CodexContextMetadataEntry[]>,
+  resolve: (entries: CodexContextIndexEntry[]) => Promise<ResolvedModes>,
+): Promise<void> {
+  return rereadCodexContext(async () => {
+    const entries = toCodexContextIndexEntries(await read());
+    if (entries.some((entry) => entry.projectId !== projectId)) {
+      throw new CodexContextReadError();
+    }
+    assertCodexContextModes(indexById, entries, await resolve(entries));
+  });
+}
+
 export function assertCodexContextModes(
   indexById: ReadonlyMap<string, CodexContextIndexEntry>,
   entries: readonly CodexContextEntry[],
+  resolved?: ResolvedModes,
 ): void {
   for (const entry of entries) {
     const indexed = indexById.get(entry.id);
     if (
       indexed &&
       !isCodexContextModeHiddenFromAi(indexed.contextMode) &&
-      isCodexContextModeHiddenFromAi(entry.contextMode)
+      isCodexContextModeHiddenFromAi(
+        (resolved?.get(entry.id) ?? entry).contextMode,
+      )
     ) {
-      throw new Error("codex context mode mismatch");
+      throw new CodexContextReadError();
     }
   }
 }

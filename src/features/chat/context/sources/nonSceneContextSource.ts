@@ -70,7 +70,10 @@ import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import type { ContextDiagnostic } from "../contextPlannerDeps";
 import {
   assertCodexContextModes,
+  CodexContextReadError,
   orderEntriesByIds,
+  recheckCodexContextModes,
+  rereadCodexContext,
   stripCodexContent,
   toCodexContextIndexEntries,
   uniqueIds,
@@ -310,8 +313,8 @@ async function enrichWithCustomDetails<T extends CodexContext>(
   deps: NonSceneContextSourceDeps,
 ): Promise<T[]> {
   if (entries.length === 0) return entries;
-  const details = await deps.listContextDetails(
-    entries.map((entry) => entry.id),
+  const details = await rereadCodexContext(() =>
+    deps.listContextDetails(entries.map((entry) => entry.id)),
   );
   const byEntryId = new Map<
     string,
@@ -625,7 +628,7 @@ export async function collectNonSceneContext(
     (entry) => entry.projectId !== request.projectId,
   );
   if (foreignEntry) {
-    throw new Error(
+    throw new CodexContextReadError(
       `non-scene context project mismatch: ${foreignEntry.projectId}`,
     );
   }
@@ -749,20 +752,14 @@ export async function collectNonSceneContext(
     entries.filter((entry) => mentionEligibleIds.has(entry.id));
 
   const resolveFullEntries = async (ids: readonly string[]) => {
-    const entries = await deps.listCodexEntriesByIds(
-      request.projectId,
-      uniqueIds(ids),
+    const entries = await rereadCodexContext(() =>
+      deps.listCodexEntriesByIds(request.projectId, uniqueIds(ids)),
     );
     if (entries.some((entry) => entry.projectId !== request.projectId)) {
-      throw new Error(
-        `non-scene context project mismatch: ${entries.find((entry) => entry.projectId !== request.projectId)?.projectId}`,
-      );
+      throw new CodexContextReadError();
     }
-    const resolved = await resolveEntriesForContext(
-      entries,
-      temporalAnchor,
-      request,
-      deps,
+    const resolved = await rereadCodexContext(() =>
+      resolveEntriesForContext(entries, temporalAnchor, request, deps),
     );
     if (AGENT_RUN_NOTIFY_ENABLED)
       deps.injectionExposure?.read(
@@ -1359,6 +1356,14 @@ export async function collectNonSceneContext(
     };
   }
 
+  await recheckCodexContextModes(
+    request.projectId,
+    effectiveIndexById,
+    () => deps.listCodexContextMetadata(request.projectId),
+    async (entries) =>
+      (await resolveEntriesForContext(entries, temporalAnchor, request, deps))
+        .resolvedById,
+  );
   return {
     promptInput: {
       approvedCodexRanker,

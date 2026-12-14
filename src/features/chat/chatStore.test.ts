@@ -4384,9 +4384,13 @@ describe("useChatStore", () => {
             blocks: [{ type: "text", content: "返答" }],
             stopReason: "end_turn",
           });
-          const timer = vi.spyOn(globalThis, "setTimeout");
+          const { sendMessage } = useChatStore.getState();
+          const retry = vi.fn();
+          vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
           try {
-            await useChatStore.getState().sendMessage("案を出す", "指示");
+            await sendMessage("案を出す", "指示");
+            useChatStore.setState({ sendMessage: retry });
+            await vi.advanceTimersByTimeAsync(10_000);
             const message = i18next.t("common.error");
             expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
             expect(toast.warning).not.toHaveBeenCalled();
@@ -4395,16 +4399,14 @@ describe("useChatStore", () => {
               messages: [],
               isStreaming: false,
             });
-            expect(timer).not.toHaveBeenCalledWith(
-              expect.any(Function),
-              10_000,
-            );
+            expect(retry).not.toHaveBeenCalled();
             expect(mockAddMessage).not.toHaveBeenCalled();
             expect(mockSendChatMessageStream).not.toHaveBeenCalled();
             expect(mockSendAgentMessage).not.toHaveBeenCalled();
             expect(metadata).toHaveBeenCalledTimes(2);
           } finally {
-            timer.mockRestore();
+            vi.useRealTimers();
+            useChatStore.setState({ sendMessage });
             metadata.mockReset();
             useAiSettingsStore.setState({ settings });
             vi.unstubAllGlobals();

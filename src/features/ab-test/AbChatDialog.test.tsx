@@ -520,7 +520,12 @@ describe("チャット比較の実行直前の照合", () => {
     }
 
     describe.each(["子", "子の Phase", "詳細参照"])("%s の照合", (kind) => {
-      const target = kind === "詳細参照" ? { ...child, parentId: null } : child;
+      const target = {
+        ...child,
+        parentId: kind === "詳細参照" ? null : parent.id,
+        contextMode: kind === "子の Phase" ? "hidden" : child.contextMode,
+      };
+      const current = { ...phase, entryId: target.id };
       beforeEach(() => {
         useAiSettingsStore.setState({
           settings: {
@@ -531,6 +536,10 @@ describe("チャット比較の実行直前の照合", () => {
         });
         mocks.entries.mockResolvedValue([parent, target]);
         mocks.full.mockResolvedValue([parent]);
+        if (kind === "子の Phase")
+          mocks.phases.mockImplementation(async (ids) =>
+            ids.includes(target.id) ? [current] : [],
+          );
         if (kind === "詳細参照")
           mocks.details.mockResolvedValue([
             { ...detail, fieldType: "codex_reference", value: target.id },
@@ -540,16 +549,10 @@ describe("チャット比較の実行直前の照合", () => {
       function setReadPair() {
         if (kind === "子の Phase") {
           mocks.phases
-            .mockResolvedValueOnce([])
+            .mockResolvedValueOnce([current])
             .mockImplementation(async (ids) =>
               ids.includes(target.id)
-                ? [
-                    {
-                      ...phase,
-                      entryId: target.id,
-                      contextModeOverride: "hidden",
-                    },
-                  ]
+                ? [{ ...current, contextModeOverride: "hidden" }]
                 : [],
             );
         } else {
