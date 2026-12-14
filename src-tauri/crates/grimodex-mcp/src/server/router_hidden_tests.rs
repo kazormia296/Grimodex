@@ -1,3 +1,5 @@
+mod tree_reads;
+
 use super::tool_route_tests::{
     assert_unadmitted_error, call_tool_requests, database_snapshot, fixture_server,
     profile_paths, test_database, write_profile_state, write_tool_arguments, Arguments,
