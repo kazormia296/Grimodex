@@ -59,7 +59,7 @@ function card(id: string) {
 
 beforeEach(() => {
   setCurrentWorkspaceIdentity(workspace);
-  const preview = { placed: null, unplaced: '["old"]' };
+  const preview = { placed: null, unplaced: '["old"]', unplacedBeatIds: ["b"] };
   useTreeStore.setState({ nodePreviews: { a: preview, b: preview } });
   vi.mocked(loadSceneFull).mockReset().mockResolvedValue(row);
 });

@@ -19,6 +19,8 @@ interface FakeEntry {
 
 const h = vi.hoisted(() => ({
   entries: [] as FakeEntry[],
+  update: vi.fn(),
+  onPhaseRead: vi.fn(),
   invoke: vi.fn(),
   activeSceneId: "scene-1" as string | null,
   phases: [] as Array<Record<string, unknown>>,
@@ -37,8 +39,10 @@ vi.mock("@/features/project/projectStore", () => ({
   getCurrentProjectId: () => "proj-A",
 }));
 vi.mock("@/features/codex/phaseApi", () => ({
-  listPhasesByEntryIds: async (ids: string[]) =>
-    h.phases.filter((p) => ids.includes(String(p["entryId"]))),
+  listPhasesByEntryIds: async (ids: string[]) => {
+    h.onPhaseRead();
+    return h.phases.filter((p) => ids.includes(String(p["entryId"])));
+  },
   listDetailOverridesByPhaseIds: async (ids: string[]) =>
     h.overrides.filter((o) => ids.includes(String(o["phaseId"]))),
 }));
@@ -51,7 +55,7 @@ vi.mock("../contextBuilder", () => ({
 vi.mock("@/features/tree/api", () => ({ loadSceneContent: vi.fn() }));
 vi.mock("@/features/agent-writes/codex", () => ({
   agentCreateCodexEntry: vi.fn(),
-  agentUpdateCodexEntry: vi.fn(),
+  agentUpdateCodexEntry: h.update,
 }));
 vi.mock("@/features/agent-writes/snippet", () => ({
   agentCreateSnippet: vi.fn(),
@@ -122,6 +126,8 @@ vi.mock("@/db/client", async () => {
 });
 
 import { executeTool, executeReadOnlyTool } from "./toolExecutors";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import i18next from "@/lib/i18n";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -608,6 +614,158 @@ describe("agent tool は hidden の Codex を model に渡さない", () => {
         },
       ];
     });
+
+    describe.each([false, true])(
+      "項目の対象の解決（記録 %s）",
+      (includeSourceBasis) => {
+        const grant = {
+          capability: "grant",
+          chatMessageId: "message",
+          executionId: "execution",
+          mainOwnedProvenanceId: "provenance",
+          toolCallId: "update",
+        };
+        const target = {
+          ...entry({
+            id: "target",
+            name: "MARK_NAME",
+            type: "MARK_TYPE",
+            summary: "MARK_SUMMARY",
+            content: "MARK_BODY",
+          }),
+          version: 7,
+        };
+        const update = (currentSceneId?: string | null) =>
+          executeTool(
+            "update_codex_entry",
+            "update",
+            { id: target.id, summary: "new" },
+            grant,
+            { currentSceneId, includeSourceBasis },
+          );
+        beforeEach(() => {
+          publishCurrentProjectId("proj-A");
+          h.defs = [];
+          h.entries = [target];
+          h.update
+            .mockReset()
+            .mockResolvedValue(
+              includeSourceBasis
+                ? { entityId: target.id, version: target.version }
+                : target,
+            );
+          return () => {
+            h.onPhaseRead.mockReset();
+            publishCurrentProjectId(null);
+          };
+        });
+
+        it.each([
+          ["基本が非公開", "hidden", null, "scene-2", false],
+          ["現在の段階が非公開", "mentioned", "hidden", "scene-2", true],
+          ["現在の段階で公開", "hidden", "mentioned", "scene-2", true],
+          ["別の場面の段階が非公開", "mentioned", "hidden", "scene-1", true],
+          ["作品にない項目", null, null, "scene-2", false],
+          ["場面が null", "hidden", "mentioned", null, false],
+          ["場面が空", "hidden", "mentioned", "", false],
+          ["場面が未指定", "hidden", "mentioned", undefined, true],
+          ["読取失敗", "mentioned", null, "scene-2", false, "error"],
+          ["不明な mode", "unknown", null, "scene-2", false],
+          ["現在の段階が不明な mode", "mentioned", "unknown", "scene-2", false],
+          ["読取中の作品切替", "mentioned", null, "scene-2", false, "switch"],
+        ] as const)(
+          "%s",
+          async (
+            _,
+            contextMode,
+            override,
+            currentSceneId,
+            found,
+            effect?: "error" | "switch",
+          ) => {
+            h.entries = contextMode ? [{ ...target, contextMode }] : [];
+            if (currentSceneId === "scene-2") h.activeSceneId = "scene-1";
+            if (override)
+              h.phases = [phase(target.id, { contextModeOverride: override })];
+            if (effect === "error")
+              h.onPhaseRead.mockImplementation(() => {
+                throw new Error(`${target.name} ${target.summary}`);
+              });
+            if (effect === "switch")
+              h.onPhaseRead.mockImplementation(() => {
+                usePhaseStore.setState(({ projectEpoch }) => ({
+                  projectEpoch: projectEpoch + 1,
+                }));
+              });
+            const read = await executeTool(
+              "get_codex_entry",
+              "read",
+              { id: target.id },
+              undefined,
+              { currentSceneId, includeSourceBasis },
+            );
+            const result = await update(currentSceneId);
+            expect(read.content !== null).toBe(found);
+            expect(h.update).toHaveBeenCalledTimes(found ? 1 : 0);
+            if (found) {
+              expect(result.error).toBeUndefined();
+              expect(result.content).toEqual(
+                includeSourceBasis
+                  ? { id: target.id }
+                  : { id: target.id, name: target.name, type: target.type },
+              );
+              const { capability, ...ids } = grant;
+              expect(h.update).toHaveBeenCalledWith(
+                expect.objectContaining({
+                  entryId: target.id,
+                  summary: "new",
+                  requestId: expect.any(String),
+                }),
+                grant.chatMessageId,
+                {
+                  baseVersion: target.version,
+                  writeOpts: { ...ids, agentAuthorityCapability: capability },
+                },
+                includeSourceBasis,
+              );
+            } else {
+              if (effect === "error") expect(read.error).toBeTruthy();
+              else expect(read.summary).toBe("Entry not found");
+              const error = includeSourceBasis
+                ? i18next.t("common.error")
+                : "Entry not found";
+              expect(result).toEqual({
+                toolCallId: "update",
+                name: "update_codex_entry",
+                content: null,
+                error,
+                summary: error,
+                tokensUsed: 0,
+              });
+              expect(JSON.stringify(result)).not.toContain("MARK_");
+            }
+          },
+        );
+
+        it("読取完了時の作品を確認する", async () => {
+          h.onPhaseRead.mockImplementation(() =>
+            publishCurrentProjectId("proj-B"),
+          );
+          const result = await update();
+          expect(h.update).not.toHaveBeenCalled();
+          expect(result.error).toBeTruthy();
+          expect(JSON.stringify(result)).not.toContain("MARK_");
+        });
+
+        it.each([null, "proj-B"])("作品の確認: %s", async (projectId) => {
+          publishCurrentProjectId(projectId);
+          const result = await update();
+          expect(h.update).not.toHaveBeenCalled();
+          expect(result.error).toBeTruthy();
+          expect(JSON.stringify(result)).not.toContain("MARK_");
+        });
+      },
+    );
 
     it("get_codex_entry: Phase で解除された hidden の詳細は base でなく解決後（null は消去）", async () => {
       h.entries = [

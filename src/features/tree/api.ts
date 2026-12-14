@@ -1,7 +1,7 @@
 import { db } from "@/db/client";
 import { treeNodes } from "@/db/schema";
 import { eq, and, isNull, isNotNull, inArray, lt } from "drizzle-orm";
-import { extractUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
+import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { extractPlacedBeatPreviewFromString } from "@/features/editor/beat/placedBeatPreview";
 import { handOffSceneVersion } from "@/features/editor/sceneVersionHandoff";
 import {
@@ -79,16 +79,12 @@ function publishPersistedTreeNodeMutation(
  * array string. Centralised here so every writer of `unplaced_beats_doc` keeps
  * the cache in sync without callers having to remember.
  */
-function deriveUnplacedPreview(unplacedBeatsDoc: string): string | null {
+function deriveUnplacedPreview(unplacedBeatsDoc: string) {
   try {
     const parsed: unknown = JSON.parse(unplacedBeatsDoc);
-    if (!Array.isArray(parsed)) return null;
-    const out = extractUnplacedBeatPreview(
-      parsed as { content: { text?: string }[] }[],
-    );
-    return out === "[]" ? null : out;
+    return buildUnplacedBeatPreview(Array.isArray(parsed) ? parsed : []);
   } catch {
-    return null;
+    return buildUnplacedBeatPreview([]);
   }
 }
 
@@ -1055,6 +1051,7 @@ export interface DerivedPreviews {
   placedBeatPreview: string | null;
   /** Recomputed from `unplacedBeatsDoc` when that field is part of the payload. */
   unplacedBeatPreview?: string | null;
+  unplacedBeatIds?: string[];
   /** Exact scene revision written with this content. */
   contentVersion: number;
   contentUpdatedAt: string;
@@ -1149,10 +1146,10 @@ export async function saveSceneContentInner(
       : payloadOrContent;
 
   const placedBeatPreview = derivePlacedPreview(payload.content);
-  const unplacedBeatPreview =
+  const { unplacedBeatPreview, unplacedBeatIds } =
     payload.unplacedBeatsDoc !== undefined
       ? deriveUnplacedPreview(payload.unplacedBeatsDoc)
-      : undefined;
+      : {};
 
   // 本文消失系の調査用 catch-all: content を書く全 writer がここを通る。
   // 「いつ・どの scene に・何バイトの content が書かれたか」を残す。
@@ -1220,6 +1217,7 @@ export async function saveSceneContentInner(
   return {
     placedBeatPreview,
     unplacedBeatPreview,
+    unplacedBeatIds,
     contentVersion: rows[0]?.contentVersion ?? 0,
     contentUpdatedAt: rows[0]?.contentUpdatedAt ?? contentUpdatedAt,
   };
@@ -1276,10 +1274,13 @@ export async function saveSceneBeatsOnly(
   },
 ): Promise<{
   unplacedBeatPreview: string | null;
+  unplacedBeatIds?: string[];
   contentVersion: number;
   contentUpdatedAt: string;
 }> {
-  const unplacedBeatPreview = deriveUnplacedPreview(payload.unplacedBeatsDoc);
+  const { unplacedBeatPreview, unplacedBeatIds } = deriveUnplacedPreview(
+    payload.unplacedBeatsDoc,
+  );
   const workspaceIdentity = getCurrentWorkspaceIdentity();
   // 同一 tree_nodes 行を書くため saveSceneContent と同じ per-scene チェーンに載せる。
   const rows = await serializeSceneWrite(sceneId, async () => {
@@ -1319,6 +1320,7 @@ export async function saveSceneBeatsOnly(
   );
   return {
     unplacedBeatPreview,
+    unplacedBeatIds,
     contentVersion: persisted.contentVersion,
     contentUpdatedAt: persisted.contentUpdatedAt,
   };

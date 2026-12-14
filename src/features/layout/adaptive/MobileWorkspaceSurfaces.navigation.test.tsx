@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { flushSync } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -578,8 +579,9 @@ describe("ConnectedMobileWorkspaceSurface", () => {
     expect(getCodexEntry).not.toHaveBeenCalled();
   });
 
-  it("開いた時の版で書き、行が返らなければ欄に失敗を伝える", async () => {
+  it("編集中に概要の null が空文字になれば新版で書き、行が返らなければ欄に失敗を伝える", async () => {
     const seen = { type: "character", summary: null, version: 3 };
+    const latest = { ...seen, summary: "", version: 7 };
     const entry = { ...seen, id: "codex-edit", name: "葵" };
     const saveTypeAndSummary = vi.fn(originalSaveTypeAndSummary);
     useCodexStore.setState({
@@ -597,7 +599,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       target: { value: " 新しい要約 " },
     });
     act(() => {
-      useCodexStore.setState({ entries: [{ ...entry, version: 7 }] } as never);
+      useCodexStore.setState({ entries: [{ ...entry, ...latest }] } as never);
     });
     updateCodexEntry.mockResolvedValueOnce(undefined);
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
@@ -607,12 +609,12 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       "project-mobile",
       entry.id,
       edits,
-      { baseVersion: 3, preexistingDraft: true },
+      { baseVersion: latest.version, preexistingDraft: true },
     );
     expect(saveTypeAndSummary).toHaveBeenCalledWith(
       entry.id,
       edits,
-      seen,
+      latest,
       false,
     );
   });
@@ -638,6 +640,8 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       act(async () => {
         fireEvent.click(button(name));
       });
+    const writeVersions = () =>
+      updateCodexEntry.mock.calls.map((call) => call[3].baseVersion);
     const expectRead = () =>
       expect(getCodexEntry).toHaveBeenCalledExactlyOnceWith(
         initial.projectId,
@@ -758,11 +762,120 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       },
     );
 
+    async function saveImmediatelyAfterRefresh(input: () => void) {
+      // 一覧だけを同期反映し、act が残りの更新を流す前に入力する。
+      act(() => {
+        flushSync(() =>
+          useCodexStore.setState({ entries: [row, other] } as never),
+        );
+        input();
+      });
+      write.release();
+      await click("保存");
+    }
+
+    it("一覧更新直後の追記は外の概要に加えて保存する", async () => {
+      const field = screen.getByRole<HTMLTextAreaElement>("textbox", {
+        name: "要約",
+      });
+      row = { ...initial, version: 2, summary: "外の要約" };
+      await saveImmediatelyAfterRefresh(() => {
+        fireEvent.input(field, { target: { value: field.value + "＋追記" } });
+      });
+      expect(writeVersions()).toEqual([2]);
+      expect(row.summary).toBe("外の要約＋追記");
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("一覧更新直後の種別変更は外の種別を表示してから保存する", async () => {
+      const field = screen.getByRole<HTMLSelectElement>("combobox");
+      row = { ...initial, version: 2, type: "outside" };
+      let displayed = "";
+      await saveImmediatelyAfterRefresh(() => {
+        displayed = field.value;
+        fireEvent.change(field, { target: { value: "location" } });
+      });
+      expect(writeVersions()).toEqual([2]);
+      expect(row.type).toBe("location");
+      expect(displayed).toBe("outside");
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("編集中に名前だけ変わった行が届けば下書きを新版で一度だけ保存する", async () => {
+      edit("下書き");
+      row = { ...initial, version: 2, name: "改名" };
+      refreshList(row);
+      expect(summary()).toHaveValue("下書き");
+      read.release();
+      write.release();
+      await click("保存");
+      expect(writeVersions()).toEqual([2]);
+      expect(getCodexEntry).not.toHaveBeenCalled();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(summary()).toHaveValue("下書き");
+      expect(row).toMatchObject({
+        name: "改名",
+        version: 3,
+        summary: "下書き",
+      });
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+      await act(async () => useGlobalHistoryStore.getState().undo());
+      expect(summary()).toHaveValue(initial.summary);
+      expect(row.name).toBe("改名");
+    });
+
+    it.each([
+      ["甲", { type: "outside" }],
+      ["甲", { summary: "乙" }],
+      ["甲\r\n乙", { summary: "甲\n乙" }],
+      [markedSummary, { summary: markedSummary.replace("human", "ai") }],
+    ] as const)(
+      "編集中に種別か概要の生値が変われば旧版で競合し、外の値を残す (%#)",
+      async (before, change) => {
+        row = { ...initial, id: "raw", summary: before };
+        refreshList(row);
+        edit("下書き");
+        const outside = { ...row, version: 2, ...change };
+        row = outside;
+        refreshList(row);
+        read.release();
+        write.release();
+        await click("保存");
+        expect(writeVersions()).toEqual([1]);
+        expect(button(keep)).toBeEnabled();
+        expect(summary()).toHaveValue("下書き");
+        expect(row).toEqual(outside);
+        expect(getCodexEntry).not.toHaveBeenCalled();
+      },
+    );
+
+    it("名前だけの変更が一覧に届く前に保存すると帯を一度出し、保持で保存できる", async () => {
+      edit("下書き");
+      row = { ...initial, version: 2, name: "改名" };
+      read.release();
+      write.release();
+      await click("保存");
+      expect(writeVersions()).toEqual([1]);
+      expect(getCodexEntry).not.toHaveBeenCalled();
+      expect(screen.getByRole("alert")).toHaveTextContent("ほかの操作で変更");
+      expect(summary()).toHaveValue("下書き");
+      expect(row.summary).toBe(initial.summary);
+      await click(keep);
+      expectRead();
+      expect(writeVersions()).toEqual([1, 2]);
+      expect(row).toMatchObject({
+        name: "改名",
+        version: 3,
+        summary: "下書き",
+      });
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
     it("種別だけを保持すると外の概要に追従し、Undo でもその生値を保つ", async () => {
       const outside = { ...initial, summary: markedSummary, version: 2 };
+      changeType("location");
       row = outside;
       refreshList(row);
-      changeType("location");
       write.release();
       await click("保存");
       expect(row).toEqual(outside);
@@ -781,6 +894,8 @@ describe("ConnectedMobileWorkspaceSurface", () => {
         type: initial.type,
       });
       expect(row).toEqual({ ...outside, version: 4 });
+      expect(screen.getByRole("combobox")).toHaveValue(initial.type);
+      expect(summary()).toHaveValue("甲");
     });
 
     it.each(summaryCases)(
@@ -832,6 +947,8 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       changeType("location");
       edit(initial.summary);
       changeType(initial.type);
+      expect(summary()).toHaveValue(initial.summary);
+      expect(screen.getByRole("combobox")).toHaveValue(initial.type);
       expect(button("保存")).toBeDisabled();
       fireEvent.submit(button("保存").closest("form")!);
       expect(getCodexEntry).not.toHaveBeenCalled();
@@ -965,8 +1082,8 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       },
     );
 
-    it.each([false, true])(
-      "保持は読み直した版で一度だけ書く（再競合: %s）",
+    it.each([null, { summary: "再変更" }, { name: "改名" }])(
+      "保持は読み直した版で一度だけ書く（再競合: %o）",
       async (race) => {
         await conflict();
         row = { ...row, version: 3 };
@@ -979,7 +1096,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
         await act(async () => read.release());
         expectRead();
         expect(button(keep)).toBeDisabled();
-        if (race) row = { ...row, version: 4, summary: "再変更" };
+        if (race) row = { ...row, version: 4, ...race };
         expect(drained).not.toHaveBeenCalled();
         await act(async () => write.release());
         await drain;
@@ -992,7 +1109,11 @@ describe("ConnectedMobileWorkspaceSurface", () => {
         );
         expectRead();
         if (race) {
-          expect(row.summary).toBe("再変更");
+          expect(row).toMatchObject({
+            version: 4,
+            summary: "外の変更",
+            ...race,
+          });
           expect(button(keep)).toBeEnabled();
           expect(summary()).toHaveValue(" 下書き ");
         } else {

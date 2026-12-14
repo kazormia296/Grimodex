@@ -144,6 +144,7 @@ const persist: typeof saveSceneBeatsOnly = async (_, payload) => {
   return {
     contentVersion: row().version,
     unplacedBeatPreview: JSON.stringify(stored().map((b) => b.content[0].text)),
+    unplacedBeatIds: stored().map((b) => b.id),
     contentUpdatedAt: "test",
   };
 };
@@ -163,7 +164,9 @@ beforeEach(() => {
   useTreeStore.setState({
     nodes: [scene, makeNodeData({ id: "other" })],
     activeSceneId: "other",
-    nodePreviews: { s: { unplaced: '["old"]', placed: null } },
+    nodePreviews: {
+      s: { unplaced: '["old"]', placed: null, unplacedBeatIds: [beat.id] },
+    },
   });
   db.run("DELETE FROM scene").run("INSERT INTO scene VALUES(1,?)", [
     JSON.stringify([beat]),
