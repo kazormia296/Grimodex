@@ -281,6 +281,41 @@ describe("phone surfaces", () => {
     expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
   });
 
+  it("未編集なら新しい行に追従し、古い行・同じ版・編集中の更新では基準を替えない", async () => {
+    const first = { version: 1, type: "character", summary: "主人公" };
+    const latest = { version: 3, type: "location", summary: "港\r\n駅" };
+    const onSaveEntry = vi.fn().mockResolvedValue({ status: "failed" });
+    const form = (row: typeof first) => (
+      <PhoneCodexNavigator
+        selectedEntryId="e1"
+        entries={[{ id: "e1", name: "葵", ...row }]}
+        onSaveEntry={onSaveEntry}
+      />
+    );
+    const { rerender } = render(form(first));
+    const summary = screen.getByRole("textbox");
+    const type = screen.getByRole("combobox");
+    rerender(form(latest));
+    expect(type).toHaveValue("location");
+    expect(summary).toHaveValue("港\n駅");
+    rerender(form(first));
+    rerender(form({ ...first, version: 3 }));
+    expect(type).toHaveValue("location");
+    expect(summary).toHaveValue("港\n駅");
+    fireEvent.change(summary, { target: { value: "下書き" } });
+    rerender(form({ ...first, version: 4 }));
+    expect(type).toHaveValue("location");
+    expect(summary).toHaveValue("下書き");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("alert");
+    expect(onSaveEntry).toHaveBeenCalledExactlyOnceWith(
+      "e1",
+      { summary: "下書き" },
+      latest,
+      false,
+    );
+  });
+
   it("does not discard a dirty Codex draft when the selected entry refreshes", () => {
     const onSaveEntry = vi.fn();
     const entryTypes = [
