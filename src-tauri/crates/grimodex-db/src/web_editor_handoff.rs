@@ -304,12 +304,8 @@ fn reject_native_only_rows(conn: &Connection) -> anyhow::Result<()> {
     let session_work = SESSION_WORK_TABLES
         .iter()
         .map(|&(table, _)| (table, "SESSION_WORK_WEB_EDITOR_HANDOFF_AUTHORITY_REJECTED"));
-    let health = [STRUCTURE_HEALTH_CHANGES, STRUCTURE_HEALTH_FINDINGS].map(|table| {
-        (
-            table,
-            "STRUCTURE_HEALTH_WEB_EDITOR_HANDOFF_AUTHORITY_REJECTED",
-        )
-    });
+    let health = [STRUCTURE_HEALTH_CHANGES, STRUCTURE_HEALTH_FINDINGS]
+        .map(|table| (table, "STRUCTURE_HEALTH_WEB_EDITOR_HANDOFF_AUTHORITY_REJECTED"));
     let codex_state = [CODEX_STATE_CHANGES, CODEX_STATE_CAPTURES]
         .map(|table| (table, "CODEX_STATE_WEB_EDITOR_HANDOFF_AUTHORITY_REJECTED"));
     for (table, error_code) in session_work.chain(health).chain(codex_state) {
@@ -325,7 +321,9 @@ fn reject_native_only_rows(conn: &Connection) -> anyhow::Result<()> {
                 |row| row.get::<_, bool>(0),
             )?
         {
-            anyhow::bail!("{error_code}: '{table}' contains Native-owned rows");
+            anyhow::bail!(
+                "{error_code}: '{table}' contains Native-owned rows"
+            );
         }
     }
     Ok(())
