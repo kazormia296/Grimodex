@@ -842,9 +842,12 @@ describe("DetailsTab Phase preview", () => {
   });
 
   it("serializes Phase summary/content with the loaded and returned versions", async () => {
-    phaseState.updatePhase
-      .mockResolvedValueOnce({ ...phase, version: 4 })
-      .mockResolvedValueOnce({ ...phase, version: 5 });
+    phaseState.updatePhase.mockImplementation(async (_id, patch) => {
+      const row = phaseState.phasesByEntry["entry-1"][0];
+      const saved = { ...row, ...patch, version: row.version + 1 };
+      phaseState.phasesByEntry["entry-1"] = [saved];
+      return saved;
+    });
     render(
       <DetailsTab
         entry={entry}
@@ -960,6 +963,9 @@ describe("DetailsTab Phase preview", () => {
     fireEvent.click(screen.getByTestId("mock-external-content"));
     act(() => {
       // 相手はこの欄が持つ版 3 を照合して本文を保存した。
+      phaseState.phasesByEntry["entry-1"] = [
+        { ...phase, contentOverride: "peer phase content", version: 4 },
+      ];
       announcePersistedBinding(
         { kind: "codex", id: entry.id, phaseId: phase.id },
         createEditorInstanceId("peer"),

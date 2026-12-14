@@ -28,6 +28,10 @@ vi.mock("./DetailsSection", () => ({ DetailsSection: () => null }));
 vi.mock("./PhaseIndicator", () => ({ PhaseIndicator: () => null }));
 vi.mock("../phaseApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../phaseApi")>()),
+  getPhase: async (id: string) =>
+    usePhaseStore
+      .getState()
+      .phasesByEntry[entry.id]?.find((row) => row.id === id),
   updatePhase: vi.fn(),
 }));
 

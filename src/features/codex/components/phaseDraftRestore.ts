@@ -24,16 +24,10 @@ export type PhaseDraftField = "summary" | "content";
 
 export interface PhaseDraft {
   value: string;
-  initialVersion: number;
   /** 下書きの土台の override（無ければ null、分からなければ undefined）。 */
   base: string | null | undefined;
   /** 保持で選んだ照合値。未変更の判定に使う base は成功まで替えない。 */
   keptBase?: string | null;
-  /**
-   * 版の検査で止まらない下書き（戻した下書き、版を取り直した後の下書き）。書く前に
-   * 保存先を読んで値で比べる。
-   */
-  verify?: boolean;
 }
 
 const FIELDS: readonly PhaseDraftField[] = ["summary", "content"];
@@ -43,24 +37,7 @@ const COLUMN = {
   content: "contentOverride",
 } as const;
 
-/**
- * 打ち始めた時の土台。行が欄の持つ版より新しい（欄の裏で変わった）時は行の値を
- * 土台にせず、戻した後に必ず帯にする。
- */
-export function phaseDraftBase(
-  field: PhaseDraftField,
-  phase: {
-    summaryOverride?: string | null;
-    contentOverride?: string | null;
-    version?: number | null;
-  },
-  loadedVersion: number | undefined,
-): string | null | undefined {
-  if (loadedVersion !== (phase.version ?? 0)) return undefined;
-  return phase[COLUMN[field]] ?? null;
-}
-
-/** 版を取り直した下書きは、欄の値で比べる。 */
+/** 保存する欄の生値を照合し、同じ行から書込みに使う版を返す。 */
 export async function assertPhaseStillBased(
   field: PhaseDraftField,
   phaseId: string,
@@ -69,23 +46,25 @@ export async function assertPhaseStillBased(
     documentKey: DetailDraftSource;
     entryId: string;
     isRetired: () => boolean;
+    isCurrent: () => boolean;
   },
-): Promise<void> {
-  const { keptBase: base = draft.base, initialVersion } = draft;
-  if (!draft.verify && (field === "content" || base !== undefined)) return;
-  const latest = draft.verify ? await getPhase(phaseId) : undefined;
-  const stored = latest?.[COLUMN[field]] ?? null;
-  if (field === "summary") {
-    if (latest?.version === initialVersion && stored === base) return;
-  } else if (latest && (stored === draft.base || stored === draft.value)) {
-    return;
+  alreadyNotified = false,
+): Promise<number | undefined> {
+  const latest = await getPhase(phaseId);
+  if (!view.isCurrent()) return;
+  const { keptBase: base = draft.base } = draft;
+  const stored = latest?.[COLUMN[field]];
+  if (
+    latest?.entryId === view.entryId &&
+    base !== undefined &&
+    (stored === base || (field === "content" && stored === draft.value))
+  ) {
+    return latest.version;
   }
   const message = `phase changed since the draft: ${phaseId}`;
-  if (view.isRetired()) {
-    // 帯は出せないので、版の衝突と同じ文で知らせる（内部の文は画面に出さない）。
-    toast.error(i18next.t("phase.editConflict"));
-    throw new AlreadyNotifiedSaveError(message);
-  }
+  // 書込み前に止めた場合も従来の版拒否の通知を残す。再照合時は store が通知済み。
+  if (!alreadyNotified) toast.error(i18next.t("phase.editConflict"));
+  if (view.isRetired()) throw new AlreadyNotifiedSaveError(message);
   useExternalWriteStore.getState().pushConflict({
     documentKey: detailDraftKey(view.documentKey),
     sceneId: view.entryId,
@@ -100,20 +79,20 @@ export async function assertPhaseStillBased(
 export function settlePhaseDraft(
   drafts: Map<string, PhaseDraft>,
   phaseId: string,
-  written: PhaseDraft,
+  draft: PhaseDraft,
+  written: string,
 ): void {
-  const current = drafts.get(phaseId);
-  if (current === written) {
+  if (drafts.get(phaseId) !== draft) return;
+  if (draft.value === written) {
     drafts.delete(phaseId);
-  } else if (current) {
-    current.base = written.value;
-    current.verify = false;
+  } else {
+    draft.base = written;
+    delete draft.keptBase;
   }
 }
 
-/** 概要だけは開き直した欄の版を借りず、預けた時の照合情報を使う。 */
 type HeldPhaseDraft = DetachedDraft<PhaseDraft["base"]> &
-  Partial<Pick<PhaseDraft, "initialVersion" | "keptBase">>;
+  Pick<PhaseDraft, "keptBase">;
 
 interface PhaseFieldHandle {
   drafts: Map<string, PhaseDraft>;
@@ -131,7 +110,6 @@ export function usePhaseDraftRestore(options: {
   entryId: string;
   activePhaseId: string | null;
   fields: Record<PhaseDraftField, PhaseFieldHandle>;
-  initialVersion: (phaseId: string) => number;
   markDirty: (phaseId: string) => void;
   clearDirtyIfSettled: (phaseId: string) => void;
 }): (field: PhaseDraftField, phaseId: string) => void {
@@ -158,13 +136,7 @@ export function usePhaseDraftRestore(options: {
                 if (drafts.size === 0) autoSave.cancel();
                 clearDirtyIfSettled(phaseId);
               },
-              read: (): HeldPhaseDraft => {
-                const { value, base, initialVersion, keptBase } =
-                  drafts.get(phaseId)!;
-                return field === "summary"
-                  ? { value, base, initialVersion, keptBase }
-                  : { value, base };
-              },
+              read: (): HeldPhaseDraft => ({ ...drafts.get(phaseId)! }),
             },
           );
         }
@@ -186,15 +158,12 @@ export function usePhaseDraftRestore(options: {
             latest.current.fields[field].drafts.has(activePhaseId),
           restore: (held: HeldPhaseDraft) => {
             const { value, base, keptBase } = held;
-            const { fields, initialVersion, markDirty } = latest.current;
+            const { fields, markDirty } = latest.current;
             const { drafts, autoSave, show } = fields[field];
             drafts.set(activePhaseId, {
               value: value!,
-              initialVersion:
-                held.initialVersion ?? initialVersion(activePhaseId),
               base,
               keptBase,
-              verify: true,
             });
             show(value!);
             markDirty(activePhaseId);
