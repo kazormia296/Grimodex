@@ -170,7 +170,7 @@ fn shape_populated_v40_workspace(conn: &rusqlite::Connection) -> anyhow::Result<
 }
 
 #[test]
-fn previous_public_codex_index_survives_v55() -> anyhow::Result<()> {
+fn previous_public_codex_index_survives_v56() -> anyhow::Result<()> {
     let workspace = temp_workspace("release-codex-fts");
     let db_path = seed_previous_release_workspace(&workspace);
     assert_previous_release_fixture_shape(&db_path);
@@ -186,9 +186,14 @@ fn previous_public_codex_index_survives_v55() -> anyhow::Result<()> {
     };
     assert_eq!(
         (from_schema, to_schema),
-        (LAST_PUBLIC_RELEASE_SCHEMA_VERSION, 55)
+        (LAST_PUBLIC_RELEASE_SCHEMA_VERSION, 56)
     );
     opened.database.with_conn(|conn| {
+        for table in ["codex_state_changes", "codex_state_captures"] {
+            assert!(!conn
+                .prepare(&format!("SELECT 1 FROM {table}"))?
+                .exists([])?);
+        }
         let id: String = conn.query_row(
             "SELECT e.id FROM codex_fts JOIN codex_entries e ON e.id = codex_fts.entry_id
              WHERE codex_fts MATCH 'gatea2codexneedle' AND e.project_id = ?1",
@@ -276,8 +281,8 @@ fn previous_release_phase_accepts_its_snapshot_version_after_migration() -> anyh
 #[test]
 fn previous_release_shaped_database_migrates_and_preserves_rows() {
     assert_eq!(
-        SCHEMA_VERSION, 55,
-        "Gate C1 migration target was SCHEMA 22; later schemas through 55 migrate on top -- this guard exists so the next schema bump revisits this fixture too"
+        SCHEMA_VERSION, 56,
+        "Gate C1 migration target was SCHEMA 22; later schemas through 56 migrate on top -- this guard exists so the next schema bump revisits this fixture too"
     );
     assert_eq!(
         LAST_PUBLIC_RELEASE_SCHEMA_VERSION, 2,
