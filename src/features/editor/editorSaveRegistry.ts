@@ -71,11 +71,15 @@ const discardHandlers = new Map<
     >;
   }
 >();
+interface RegisteredRecoveryProvider {
+  provider: RecoveryDraftProvider;
+  generation?: () => number | undefined;
+}
 const recoveryDraftProviders = new Map<
   string,
   {
     documentId: string;
-    providers: Map<string, RecoveryDraftProvider>;
+    providers: Map<string, RegisteredRecoveryProvider>;
   }
 >();
 type RetainedBase = { scope: string; version: number };
@@ -253,22 +257,28 @@ export function unregisterDiscardHandler(
 }
 
 let recoveryProviderRevision = 0;
-export function getRecoveryProviderRevision(): number {
-  return recoveryProviderRevision;
+export function captureEditorDraftGenerations() {
+  const generations: (number | undefined)[] = [recoveryProviderRevision];
+  for (const { providers } of recoveryDraftProviders.values()) {
+    for (const entry of providers.values())
+      generations.push(entry.generation?.());
+  }
+  return generations;
 }
 
 export function registerRecoveryDraftProvider(
   reference: DocumentReference,
   instanceId: EditorInstanceId,
   provider: RecoveryDraftProvider,
+  generation?: () => number | undefined,
 ): void {
   const { encoded, documentId } = referenceIdentity(reference);
   const bucket = recoveryDraftProviders.get(encoded) ?? {
     documentId,
-    providers: new Map<string, RecoveryDraftProvider>(),
+    providers: new Map<string, RegisteredRecoveryProvider>(),
   };
   recoveryProviderRevision++;
-  bucket.providers.set(instanceId, provider);
+  bucket.providers.set(instanceId, { provider, generation });
   recoveryDraftProviders.set(encoded, bucket);
 }
 
@@ -280,7 +290,10 @@ export function unregisterRecoveryDraftProvider(
   const { encoded } = referenceIdentity(reference);
   const bucket = recoveryDraftProviders.get(encoded);
   if (!bucket) return;
-  if (provider !== undefined && bucket.providers.get(instanceId) !== provider) {
+  if (
+    provider !== undefined &&
+    bucket.providers.get(instanceId)?.provider !== provider
+  ) {
     return;
   }
   if (bucket.providers.delete(instanceId)) recoveryProviderRevision++;
@@ -307,6 +320,7 @@ export function retainEditorRecoveryDraft(
   base?: RetainedBase,
 ): void {
   const { encoded, documentId } = referenceIdentity(reference);
+  recoveryProviderRevision++;
   retainedRecoveryDrafts.set(recoveryDraftIdentity(reference, instanceId), {
     documentId,
     documentKey: encoded,
@@ -353,7 +367,7 @@ export function collectEditorRecoveryDrafts(
   const drafts: EditorRecoveryDraft[] = [];
   const liveDraftKeys = new Set<string>();
   for (const [documentKey, bucket] of recoveryDraftProviders) {
-    for (const [instanceId, provider] of bucket.providers) {
+    for (const [instanceId, { provider }] of bucket.providers) {
       try {
         const draft = provider();
         if (!draft) continue;

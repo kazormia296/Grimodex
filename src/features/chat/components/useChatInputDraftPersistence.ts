@@ -14,6 +14,7 @@ import { getLoadedProjectId } from "@/application/project/currentProjectAuthorit
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import {
   getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
   subscribeCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 import { useChatStore } from "../chatStore";
@@ -111,6 +112,30 @@ function resetBinding(binding: DraftBinding): void {
   binding.lastResult = "removed";
 }
 
+function draftScopeSlot(...args: Parameters<typeof resolveScopeSessionKey>) {
+  const scope = resolveScopeSessionKey(...args);
+  return [
+    args[0],
+    scope.nodeId ?? "",
+    scope.codexAnchorId ?? "",
+    scope.snippetAnchorId ?? "",
+  ].join(":");
+}
+
+function isCurrentTarget(target: ChatInputDraftTarget) {
+  const chat = useChatStore.getState();
+  return (
+    !chat.isLoadingSessions &&
+    !chat.isLoadingMessages &&
+    getCurrentWorkspaceIdentity()?.path === target.workspacePath &&
+    (chat.activeProjectId ?? getLoadedProjectId()) === target.projectId &&
+    chat.activeSessionId === target.sessionId &&
+    (target.sessionId !== null ||
+      draftScopeSlot(chat.chatScope, chat.activeSceneId, chat.scopeAnchorId) ===
+        target.scopeSlot)
+  );
+}
+
 function isKnownCommand(id: string | null): id is string {
   return id !== null && CHAT_COMMANDS.some((command) => command.id === id);
 }
@@ -149,21 +174,11 @@ export function useChatInputDraftPersistence(
   const projectId = activeProjectId ?? getLoadedProjectId();
   const target = useMemo<ChatInputDraftTarget | null>(() => {
     if (loading || !projectId || workspacePath === null) return null;
-    const scopeKey = resolveScopeSessionKey(
-      chatScope,
-      activeSceneId,
-      scopeAnchorId,
-    );
     return {
       workspacePath,
       projectId,
       sessionId: activeSessionId,
-      scopeSlot: [
-        chatScope,
-        scopeKey.nodeId ?? "",
-        scopeKey.codexAnchorId ?? "",
-        scopeKey.snippetAnchorId ?? "",
-      ].join(":"),
+      scopeSlot: draftScopeSlot(chatScope, activeSceneId, scopeAnchorId),
     };
   }, [
     loading,
@@ -315,14 +330,41 @@ export function useChatInputDraftPersistence(
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", flush);
     window.addEventListener("beforeunload", flush);
-    const unregister = registerDiscardPreparation(() => () => {
-      flush();
+    const unregister = registerDiscardPreparation(() => {
       const binding = bindingRef.current;
-      return (
-        !binding?.pending &&
-        binding?.lastResult !== "unavailable" &&
-        binding?.lastResult !== "too-large"
-      );
+      const workspace = getCurrentWorkspaceIdentity();
+      return () => {
+        if (
+          !isEditorViewReady(editor) ||
+          editor.view.composing ||
+          binding !== bindingRef.current
+        )
+          return false;
+        const doc = editor.state.doc;
+        const empty = editor.isEmpty && !pendingCommandRef.current;
+        const needsSave =
+          binding?.pending || binding?.lastResult === "unavailable";
+        if (empty && !needsSave) return true;
+        if (
+          !binding ||
+          !workspace ||
+          !isCurrentWorkspaceIdentity(workspace) ||
+          !isCurrentTarget(binding.target) ||
+          doc !== latestDocRef.current ||
+          isChatInputDraftPurged(binding.target, binding.purgeIndex)
+        )
+          return false;
+        // 持ち越し中の未保存稿は予約がない。移り先の保存値には触れない。
+        if (needsSave) save();
+        if (empty) return binding.lastResult === "removed";
+        if (binding.lastResult !== "saved" && binding.lastResult !== "restored")
+          return false;
+        const stored = readChatInputDraft(binding.key);
+        return (
+          stored?.commandId === pendingCommandRef.current &&
+          editor.schema.nodeFromJSON(stored.doc).eq(doc)
+        );
+      };
     });
     return () => {
       unregister();
@@ -334,7 +376,7 @@ export function useChatInputDraftPersistence(
       window.removeEventListener("pagehide", flush);
       window.removeEventListener("beforeunload", flush);
     };
-  }, [editor, flush, clearTimer, scheduleSave]);
+  }, [editor, flush, clearTimer, scheduleSave, save, pendingCommandRef]);
 
   // 保存先の bind と、保存先が変わったときの入れ替え・復元。
   useEffect(() => {

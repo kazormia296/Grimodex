@@ -126,12 +126,13 @@ export function readChatInputDraft(key: string): ChatInputDraftContent | null {
   }
 }
 
-/** 鍵に保存があるか（壊れた値も「ある」とみなす。消すかどうかは読む側が決める）。 */
+/** 持ち越し先の保護用。読めない場合も、空きと判断して上書きしない。 */
 export function hasChatInputDraft(key: string): boolean {
   try {
-    return storage()?.getItem(key) != null;
+    const store = storage();
+    return !store || store.getItem(key) !== null;
   } catch {
-    return false;
+    return true;
   }
 }
 

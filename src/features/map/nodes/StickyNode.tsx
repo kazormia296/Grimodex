@@ -193,6 +193,7 @@ export const StickyNode = memo(function StickyNode({
       id: `sticky:${draftController.id}`,
       scope: { kind: "map-sticky", entityId: draftController.id },
       isDirty: () => draftController.dirty,
+      generation: () => draftController.generation,
       flush: async () => {
         await draftController.save();
         if (!mounted && !draftController.dirty) unregister();

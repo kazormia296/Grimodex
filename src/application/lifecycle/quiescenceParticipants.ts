@@ -4,6 +4,8 @@ export interface QuiescenceParticipant {
   id: string;
   scope?: QuiescenceParticipantScope;
   isDirty?: () => boolean;
+  /** 窓内の終了確認専用。回復ファイルには含めない。 */
+  generation?: () => number;
   flush: (options?: QuiescenceParticipantFlushOptions) => Promise<void>;
   discard?: () => void;
   recovery?: () => unknown | null;
@@ -134,6 +136,7 @@ export function captureCloseParticipants(): unknown[] {
     p.id,
     p.scope,
     p.isDirty?.(),
+    p.generation?.(),
     p.recovery?.(),
   ]);
 }

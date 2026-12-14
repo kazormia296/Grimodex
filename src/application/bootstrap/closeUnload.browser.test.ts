@@ -6,7 +6,13 @@ import {
 } from "@/features/editor/editorSaveRegistry";
 import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
-import { registerQuiescenceParticipant } from "@/application/lifecycle/quiescenceParticipants";
+import { renderHook } from "@testing-library/react";
+import { createLatestValueDraftController } from "@/application/lifecycle/latestValueDraftController";
+import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
+import {
+  collectQuiescenceParticipantRecovery,
+  registerQuiescenceParticipant,
+} from "@/application/lifecycle/quiescenceParticipants";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import {
   hasUnresolvedEditorChanges,
@@ -46,6 +52,77 @@ describe("Electron の未保存のままの離脱", () => {
       expect(after()).toBe(false);
     } finally {
       unregister();
+      unregisterRecoveryDraftProvider("scene", editor, provider);
+    }
+  });
+
+  it("同一登録で A→B→A と変わった稿への古い破棄を最終回答で拒否する", async () => {
+    const draft = createLatestValueDraftController("grid", "", async () => {
+      throw Error();
+    });
+    draft.markDirty("A");
+    const { unmount } = renderHook(() =>
+      useQuiescentDraftParticipant({
+        id: draft.identity,
+        enabled: true,
+        isDirty: () => draft.dirty,
+        generation: () => draft.generation,
+        recovery: () => ({ text: draft.latestValue }),
+        flush: draft.save,
+        discard: vi.fn(),
+      }),
+    );
+    const close = vi.fn(async () => {});
+    const onFailure = vi.fn();
+    const controller = createCloseQuiescenceController({
+      hasImmediateVeto: () => false,
+      flush: flushStrictQuiescence,
+      close,
+      capture: captureCloseDrafts,
+      onFailure,
+    });
+    const deliver = (request: CloseRequest) => {
+      const preventDefault = vi.fn();
+      controller.handleCloseRequest({ request, preventDefault });
+      return preventDefault;
+    };
+    try {
+      deliver({ requestId: 1, phase: "request" });
+      deliver({ requestId: 1, phase: "continue" });
+      await vi.waitFor(() => expect(onFailure).toHaveBeenCalledOnce());
+      controller.discardAndClose();
+      await vi.waitFor(() =>
+        expect(close).toHaveBeenCalledWith({
+          requestId: 1,
+          phase: "continue",
+          discard: true,
+        }),
+      );
+      draft.markDirty("B");
+      draft.markDirty("A");
+      expect(collectQuiescenceParticipantRecovery()).toEqual([{ text: "A" }]);
+      expect(
+        deliver({ requestId: 1, phase: "final", discard: true }),
+      ).toHaveBeenCalledOnce();
+      expect(draft.dirty).toBe(true);
+    } finally {
+      deliver({ requestId: 1, phase: "cancel" });
+      draft.reset("");
+      unmount();
+    }
+  });
+
+  it("本文も回復値の形式を変えずに編集世代を比べる", () => {
+    const editor = createEditorInstanceId();
+    const provider = () => ({ plainText: "same", prosemirror: {} });
+    let generation = 1;
+    registerRecoveryDraftProvider("scene", editor, provider, () => generation);
+    try {
+      const same = captureCloseDrafts(true);
+      expect(same()).toBe(true);
+      generation += 2;
+      expect(same()).toBe(false);
+    } finally {
       unregisterRecoveryDraftProvider("scene", editor, provider);
     }
   });

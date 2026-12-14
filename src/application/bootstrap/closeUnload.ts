@@ -11,7 +11,7 @@ import {
 } from "@/application/lifecycle/quiescenceParticipants";
 import {
   collectEditorRecoveryDrafts,
-  getRecoveryProviderRevision,
+  captureEditorDraftGenerations,
   discardAllRegisteredEditorDrafts,
 } from "@/features/editor/editorSaveRegistry";
 import { isInlineAiBlockingLeave } from "@/features/editor/inlineAi/pendingGuard";
@@ -29,7 +29,7 @@ export function captureCloseDrafts(discard: boolean): () => boolean {
       getCurrentWorkspaceIdentity(),
       getLoadedProjectId(),
       getAutoSaveRegistryRevision(),
-      getRecoveryProviderRevision(),
+      captureEditorDraftGenerations(),
       getQuiescenceParticipantRegistryRevision(),
       getQuiescenceProviderRevision(),
       hasUnresolvedEditorChanges(),

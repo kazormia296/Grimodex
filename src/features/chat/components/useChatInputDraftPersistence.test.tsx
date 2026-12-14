@@ -334,11 +334,13 @@ describe("チャット入力の書きかけの保存と復元", () => {
     expect(input.editor().getText()).toBe("");
   });
 
-  it("先に打ち始めた内容は、後から決まった保存先の下書きで上書きしない", () => {
+  it("先に打ち始めた内容は、後から決まった保存先の下書きで上書きしない", async () => {
     seed("s1", "保存済みの古い文");
     setChat({ sessionId: null, projectId: null });
     const input = mountInput();
     typeText(input.editor(), "先に打った文");
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+    expect(storedText("s1")).toBe("保存済みの古い文");
     setChat({ sessionId: "s1" });
     expect(input.editor().getText()).toBe("先に打った文");
     settleDebounce();
@@ -383,6 +385,30 @@ describe("チャット入力の書きかけの保存と復元", () => {
     expect(check()).toBe(true);
     expect(storedText("s1")).toBe("閉じる直前");
     abort.abort();
+  });
+
+  it("復元済みでも現行の保存値・入力・束縛・変換が揃わなければ破棄しない", async () => {
+    seed("s1", "保存済み");
+    const input = mountInput();
+    const check = () => prepareDiscard(new AbortController().signal);
+    expect((await check())()).toBe(true);
+    const composing = vi.spyOn(input.editor().view, "composing", "get");
+    composing.mockReturnValue(true);
+    expect((await check())()).toBe(false);
+    composing.mockRestore();
+    seed("s1", "別窓の稿");
+    expect((await check())()).toBe(false);
+    expect(storedText("s1")).toBe("別窓の稿");
+    seed("s1", "保存済み");
+    act(() => {
+      input.editor().commands.setContent("更新通知なし", { emitUpdate: false });
+    });
+    expect((await check())()).toBe(false);
+    setChat({ sessionId: "s2", loading: true });
+    typeText(input.editor(), "追記");
+    expect((await check())()).toBe(false);
+    expect(storedText("s1")).toBe("保存済み");
+    expect(storedText("s2")).toBeNull();
   });
 
   it("blur と visibilitychange（hidden）で debounce を待たずに保存する", () => {
@@ -529,16 +555,19 @@ describe("レビューで見つかったデータ喪失の再現", () => {
     setCurrentWorkspaceIdentity(null);
   });
 
-  it("上限超過で保存できない内容を持ち越しても、移り先の保存済み下書きを消さない", () => {
+  it("上限超過で保存できない内容を持ち越しても、移り先の保存済み下書きを消さない", async () => {
     seed("s2", "s2 の下書き");
     const input = mountInput();
-    typeText(input.editor(), "あ".repeat(CHAT_INPUT_DRAFT_MAX_BYTES / 3 + 10));
+    const text = "あ".repeat(CHAT_INPUT_DRAFT_MAX_BYTES / 3 + 10);
+    typeText(input.editor(), text);
     settleDebounce();
     expect(storedText("s1")).toBeNull();
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
     setChat({ sessionId: "s2" });
-    // 保存できていない内容は入力欄から消さない。
-    expect(input.editor().getText().length).toBeGreaterThan(1000);
+    expect(input.editor().getText()).toBe(text);
     settleDebounce();
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+    expect(input.editor().getText()).toBe(text);
     expect(storedText("s2")).toBe("s2 の下書き");
   });
 
@@ -813,7 +842,23 @@ describe("storage の失敗と保存値の検査", () => {
     expect(input.editor().getText()).toBe("保存できない文");
   });
 
-  it("quota 超過の setItem は unavailable になり、入力欄の内容は持ち越す", () => {
+  it("一時的な保存不能から戻れば追加入力なしの次の明示破棄で保存する", async () => {
+    const failing: Parameters<typeof stubStorage>[0] = {
+      setItem() {
+        throw Error();
+      },
+    };
+    stubStorage(failing);
+    const input = mountInput();
+    typeText(input.editor(), "同じ文");
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+    expect(storedText("s1")).toBeNull();
+    delete failing.setItem;
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(true);
+    expect(storedText("s1")).toBe("同じ文");
+  });
+
+  it("quota 超過の setItem は unavailable になり、入力欄の内容は持ち越す", async () => {
     const failing: Parameters<typeof stubStorage>[0] = {};
     stubStorage(failing);
     seed("s2", "s2 の下書き");
@@ -826,8 +871,29 @@ describe("storage の失敗と保存値の検査", () => {
     expect(storedText("s1")).toBeNull();
     setChat({ sessionId: "s2" });
     expect(input.editor().getText()).toBe("quota で保存できない文");
+    delete failing.setItem;
     settleDebounce();
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+    expect(input.editor().getText()).toBe("quota で保存できない文");
     expect(storedText("s2")).toBe("s2 の下書き");
+  });
+
+  it("持ち越し時に保存先を読めなくても、復旧時に別の会話の稿を上書きしない", async () => {
+    const failing: Parameters<typeof stubStorage>[0] = {};
+    stubStorage(failing);
+    seed("s2", "移り先の稿");
+    const input = mountInput();
+    failing.setItem = failing.getItem = () => {
+      throw Error();
+    };
+    typeText(input.editor(), "元の未保存稿");
+    setChat({ sessionId: "s2" });
+    delete failing.getItem;
+    delete failing.setItem;
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+    settleDebounce();
+    expect(storedText("s2")).toBe("移り先の稿");
+    expect(input.editor().getText()).toBe("元の未保存稿");
   });
 
   it("schema に合わない保存値は、本文を警告に出さずに捨てる", () => {
