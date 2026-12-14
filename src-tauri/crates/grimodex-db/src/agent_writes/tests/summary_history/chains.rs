@@ -79,12 +79,33 @@ fn cascade_uses_the_connected_before_snapshot_after_an_undo() {
 }
 
 #[test]
-fn cascade_skips_disconnected_different_or_disputed_snapshots() {
+fn cascade_recovers_matching_spans_independently_of_journal_versions() {
+    let (db, project) = setup_with_body();
+    agent_codex_update_impl(&db, patch(&project, 1, DOCUMENT)).unwrap();
+    let expected = codex_spans(&db, ENTRY);
+    let deleted = delete(&db, &project, 2, false);
+    make_legacy(&db);
+    db.with_conn(|conn| {
+        assert_eq!(
+            conn.execute(
+                "UPDATE undo_journal SET result_version = 90 WHERE op_kind = 'update'",
+                [],
+            )?,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+    undo_delete(&db, &project, &deleted, false);
+    assert_eq!(codex_spans(&db, ENTRY), expected);
+}
+
+#[test]
+fn cascade_skips_different_or_disputed_snapshots() {
     for change in [
-        "result_version = 90",
         "after_json = json_set(after_json, '$.content', '{}')",
         "after_json = json_set(after_json, '$.summary', '概要')",
-        "base_version = result_version, before_json = json_set(after_json,
+        "before_json = json_set(after_json,
            '$.authorshipSpans[0].traceId', 'other', '$.authorshipSpans[1].traceId', 'other')",
     ] {
         let (db, project) = setup_with_body();

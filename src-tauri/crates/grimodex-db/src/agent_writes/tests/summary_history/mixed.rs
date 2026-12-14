@@ -141,7 +141,9 @@ fn renderer_undo_does_not_authorize_an_old_rename_to_clear_notes() {
         codex_root_and_spans(&db, ENTRY)["notes"],
         marked_body("初メモ")
     );
-    assert_conflict(&db, || replay(&db, &project, &a, "undo"));
+    assert_rejected(&db, "version 2 conflict during journal restore", || {
+        replay(&db, &project, &a, "undo")
+    });
 }
 
 #[test]
@@ -153,7 +155,7 @@ fn renderer_undo_does_not_authorize_agent_create_undo_to_delete_added_body_spans
     replace(&db, vec![body_span()]);
     ui(&db, manual(&project, 2, Some("A")), Some(&b));
     assert_eq!(rows(&db), json!([body_span()]));
-    assert_conflict(&db, || replay(&db, &project, &a, "undo"));
+    assert_rejected(&db, "version 1 not found", || replay(&db, &project, &a, "undo"));
 }
 
 #[test]
@@ -198,7 +200,7 @@ fn legacy_delete_renderer_create_guards_adjacent_manual_undo() {
     renderer_codex_create_impl(&db, create, context).unwrap();
     assert_eq!(
         codex_journal_tokens(&db, ENTRY),
-        vec![("update".into(), 1, 2), ("delete".into(), 3, 3)]
+        vec![("update".into(), 1, 2), ("delete".into(), 2, 2)]
     );
     replace(&db, vec![body_span()]);
     assert_conflict(&db, || replay(&db, &project, &a, "undo"));

@@ -1769,11 +1769,10 @@ fn check_replay_visibility(target: &Value, result: &Value, fallback: &str) -> an
 fn apply_renderer_codex_create_fields(
     conn: &rusqlite::Connection,
     project_id: &str,
-    created: &mut CodexEntryCreateTxResult,
+    entry_id: &str,
+    undo_journal_id: &str,
     context: &RendererCanonicalWriteContext,
 ) -> anyhow::Result<()> {
-    let entry_id = created.entity_id.as_str();
-    let undo_journal_id = created.undo_journal_id.as_str();
     let updated = conn.execute(
         "UPDATE codex_entries
             SET context_mode = COALESCE(?3, context_mode),
@@ -1804,25 +1803,14 @@ fn apply_renderer_codex_create_fields(
             "Codex version conflict: journal does not belong to the replayed entry and operation"
         );
         let target = codex_journal_snapshot(&journal, redo)?;
-        if !redo {
-            // 旧 root 形式の削除 Undo。次の削除 Redo が照合するこの履歴だけを進める。
-            created.version = journal.base_version.checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("Codex delete restore version overflow"))?;
-            let updated = conn.execute(
-                "UPDATE undo_journal SET base_version = ?1, result_version = ?1
-                 WHERE project_id = ?2 AND id = ?3 AND base_version = ?4 AND result_version = ?4",
-                rusqlite::params![created.version, project_id, undo_journal_id, journal.base_version],
-            )?;
-            anyhow::ensure!(updated == 1, "Codex version conflict during delete restore");
-        }
         let legacy_mode = target.get("contextMode").is_none().then_some("hidden");
         conn.execute(
-            "UPDATE codex_entries SET summary = ?3, version = ?4, context_mode = COALESCE(?5, context_mode)
+            "UPDATE codex_entries SET summary = ?3, context_mode = COALESCE(?4, context_mode)
              WHERE id = ?1 AND project_id = ?2",
-            rusqlite::params![entry_id, project_id, codex_summary(&target), created.version, legacy_mode],
+            rusqlite::params![entry_id, project_id, codex_summary(&target), legacy_mode],
         )?;
-        created.after_snapshot = collect_codex_entry_snapshot(conn, entry_id)?;
-        check_replay_visibility(&target, &created.after_snapshot, "hidden")?;
+        let restored = collect_codex_entry_snapshot(conn, entry_id)?;
+        check_replay_visibility(&target, &restored, "hidden")?;
         grimodex_core::snapshots::restore_codex_span_changes(conn, entry_id, None, &target, true)?;
     } else {
         let after_json = grimodex_core::undo_journal::codex_update_after_snapshot(
@@ -2885,7 +2873,6 @@ fn restore_deleted_codex_entry_from_snapshot(
     project_id: &str,
     entry_id: &str,
     journal_snapshot: &Value,
-    base_version: i64,
     replay_version: i64,
 ) -> anyhow::Result<Vec<NarrativeChangeEventInput>> {
     let entry = journal_snapshot
@@ -3035,7 +3022,7 @@ fn restore_deleted_codex_entry_from_snapshot(
         )?;
     }
     // Phase を戻してから、所有範囲の分かる写しだけを使う。
-    grimodex_core::snapshots::restore_deleted_codex_spans(conn, entry_id, entry, base_version)?;
+    grimodex_core::snapshots::restore_deleted_codex_spans(conn, entry_id, entry)?;
     for detail in &cascade.details {
         conn.execute(
             "INSERT INTO codex_detail_values
@@ -3798,7 +3785,6 @@ fn restore_renderer_codex_delete_cascade_in_tx(
         &payload.project_id,
         entry_id,
         &journal_snapshot,
-        journal.base_version,
         replay_version,
     )?;
     grimodex_core::undo_journal::advance_codex_journal_state_token(
@@ -4050,7 +4036,7 @@ fn agent_codex_create_internal(
                 )?;
                 anyhow::ensure!(!exists, "Codex entry '{entry_id}' version conflict during journal restore");
             }
-            let mut created = apply_codex_entry_create_in_tx(
+            let created = apply_codex_entry_create_in_tx(
                 conn,
                 CodexEntryCreateTxInput {
                     project_id: &payload.project_id,
@@ -4085,7 +4071,8 @@ fn agent_codex_create_internal(
                 apply_renderer_codex_create_fields(
                     conn,
                     &payload.project_id,
-                    &mut created,
+                    &created.entity_id,
+                    &created.undo_journal_id,
                     context,
                 )?;
             }
@@ -6092,7 +6079,6 @@ fn replay_codex_delete_cascade_in_tx(
                 project_id,
                 &row.entity_id,
                 &journal_snapshot,
-                row.base_version,
                 replay_version,
             )?;
             grimodex_core::undo_journal::advance_codex_journal_state_token(

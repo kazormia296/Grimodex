@@ -187,14 +187,12 @@ pub fn check_codex_summary(
     conn: &Connection,
     entry_id: &str,
     project_id: &str,
-    version: i64,
     expected: &Value,
 ) -> anyhow::Result<()> {
     let summary = codex_summary(expected);
     let matches: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM codex_entries WHERE id=?1 AND project_id=?2
-         AND version=?3 AND summary IS ?4)",
-        params![entry_id, project_id, version, summary],
+        "SELECT EXISTS(SELECT 1 FROM codex_entries WHERE id=?1 AND project_id=?2 AND summary IS ?3)",
+        params![entry_id, project_id, summary],
         |row| row.get(0),
     )?;
     let conflict = || anyhow::anyhow!("Codex entry '{entry_id}' version conflict during journal restore");

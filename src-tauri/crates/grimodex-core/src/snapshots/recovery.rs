@@ -6,7 +6,7 @@ use serde_json::Value;
 fn unique_journal_spans<T: PartialEq>(
     conn: &Connection,
     entry_id: &str,
-    version: Option<i64>,
+    include_deletes: bool,
     select: impl Fn(&Value, Vec<AuthorshipSpanSnap>) -> Option<T>,
 ) -> anyhow::Result<Option<T>> {
     let (project, summary): (String, Option<String>) = conn.query_row(
@@ -19,13 +19,13 @@ fn unique_journal_spans<T: PartialEq>(
     let mut stmt = conn.prepare(
         "SELECT before_json FROM undo_journal
          WHERE project_id = ?1 AND entity_kind = 'codex_entry' AND entity_id = ?2
-           AND before_json IS NOT NULL AND (?3 IS NULL OR (base_version = ?3 AND op_kind != 'delete'))
+           AND before_json IS NOT NULL AND (?3 OR op_kind != 'delete')
          UNION ALL
          SELECT after_json FROM undo_journal
          WHERE project_id = ?1 AND entity_kind = 'codex_entry' AND entity_id = ?2
-           AND after_json IS NOT NULL AND (?3 IS NULL OR result_version = ?3)",
+           AND after_json IS NOT NULL",
     )?;
-    let mut rows = stmt.query(params![project, entry_id, version])?;
+    let mut rows = stmt.query(params![project, entry_id, include_deletes])?;
     let mut found = None;
     while let Some(row) = rows.next()? {
         let Ok(raw) = serde_json::from_str::<Value>(&row.get::<_, String>(0)?) else {
@@ -62,7 +62,7 @@ pub(super) fn recover_summary_times(
         row.timestamp = None;
     }
     // 本文だけの更新を挟むと元時刻は別の版にしか残らない。行順も含めて照合する。
-    let times = unique_journal_spans(conn, entry_id, None, |_, mut rows| {
+    let times = unique_journal_spans(conn, entry_id, true, |_, mut rows| {
         rows.retain(AuthorshipSpanSnap::is_summary);
         let times = rows.iter_mut().map(|row| row.timestamp.take()).collect::<Option<Vec<_>>>()?;
         (rows == expected).then_some(times)
@@ -79,7 +79,6 @@ pub fn restore_deleted_codex_spans(
     conn: &Connection,
     entry_id: &str,
     entry: &Value,
-    base_version: i64,
 ) -> anyhow::Result<()> {
     let recorded = entry.get("authorshipSpans");
     let mut spans: Vec<AuthorshipSpanSnap> = match recorded {
@@ -88,7 +87,7 @@ pub fn restore_deleted_codex_spans(
         None => Vec::new(),
     };
     spans.retain(AuthorshipSpanSnap::is_summary);
-    let extra = unique_journal_spans(conn, entry_id, Some(base_version), |snap, mut rows| {
+    let extra = unique_journal_spans(conn, entry_id, false, |snap, mut rows| {
         if snap.get("content")? != entry.get("content")?
             || snap.get("summary") != entry.get("summary")
         {

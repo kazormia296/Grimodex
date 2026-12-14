@@ -258,11 +258,7 @@ pub fn checked_codex_source(
     undo: bool,
 ) -> anyhow::Result<serde_json::Value> {
     let snap = codex_journal_snapshot(row, undo)?;
-    let version = match (row.op_kind.as_str(), undo) {
-        ("update", false) => row.base_version,
-        _ => row.result_version,
-    };
-    crate::snapshots::check_codex_summary(conn, &row.entity_id, &row.project_id, version, &snap)?;
+    crate::snapshots::check_codex_summary(conn, &row.entity_id, &row.project_id, &snap)?;
     Ok(snap)
 }
 

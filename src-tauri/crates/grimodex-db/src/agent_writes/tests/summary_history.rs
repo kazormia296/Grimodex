@@ -662,11 +662,15 @@ fn ui_update(
     )
 }
 
-fn assert_conflict(db: &Database, apply: impl FnOnce() -> anyhow::Result<Value>) {
+fn assert_rejected(db: &Database, expected: &str, apply: impl FnOnce() -> anyhow::Result<Value>) {
     let before = state(db);
     let error = apply().unwrap_err();
-    assert!(error.to_string().contains("version conflict"), "{error:#}");
+    assert!(error.to_string().contains(expected), "{error:#}");
     assert_eq!(state(db), before);
+}
+
+fn assert_conflict(db: &Database, apply: impl FnOnce() -> anyhow::Result<Value>) {
+    assert_rejected(db, "version conflict", apply);
 }
 
 #[test]
@@ -733,7 +737,9 @@ fn renderer_replay_does_not_move_the_adjacent_agent_token() {
     ui_update(&db, &project, 3, Undo, Some(&b), None).unwrap();
     assert_eq!(codex_root_and_spans(&db, ENTRY)["summary"], "A");
     // master と同じ境界で A は競合し、B の Redo は画面が覚えた版 4 で通る。
-    assert_conflict(&db, || replay(&db, &project, &a, "undo"));
+    assert_rejected(&db, "version 2 conflict during journal restore", || {
+        replay(&db, &project, &a, "undo")
+    });
     assert_conflict(&db, || replay(&db, &project, &a, "redo"));
     assert_conflict(&db, || ui_update(&db, &project, 3, Redo, Some(&b), None));
     ui_update(&db, &project, 4, Redo, Some(&b), None).unwrap();
@@ -820,7 +826,7 @@ fn renderer_update_round_trips_missing_and_explicit_null_as_distinct_states() {
 }
 
 #[test]
-fn renderer_legacy_delete_restores_the_journal_version_and_raw_summary() {
+fn renderer_legacy_delete_recreates_at_one_without_changing_the_journal() {
     for missing in [true, false] {
         let (db, project) = setup(None);
         db.with_conn(|conn| {
@@ -848,14 +854,17 @@ fn renderer_legacy_delete_restores_the_journal_version_and_raw_summary() {
             codex_history_renderer_create(&db, &project, ENTRY, Undo, Some(&deleted)).unwrap();
         let root = codex_root_and_spans(&db, ENTRY);
         assert_eq!(root["contextMode"], "hidden");
-        assert_eq!(root["version"], 9);
-        assert_eq!(restored["version"], 9);
+        assert_eq!(root["version"], 1);
+        assert_eq!(restored["version"], 1);
         assert_eq!(root["summary"], json!(missing.then_some("")));
         assert_eq!(
             codex_journal_tokens(&db, ENTRY),
-            vec![("delete".into(), 9, 9)]
+            vec![("delete".into(), 8, 8)]
         );
-        codex_history_renderer_delete(&db, &project, ENTRY, 9, Redo, Some(&deleted)).unwrap();
+        assert_conflict(&db, || {
+            codex_history_renderer_delete(&db, &project, ENTRY, 8, Redo, Some(&deleted))
+        });
+        codex_history_renderer_delete(&db, &project, ENTRY, 1, Redo, Some(&deleted)).unwrap();
     }
 }
 
@@ -952,6 +961,41 @@ fn renderer_create_replays_native_summary_and_guards_added_rows() {
     codex_history_renderer_delete(&db, &project, ENTRY, 1, Undo, Some(&receipt)).unwrap_err();
     replay(&db, &project, &receipt, "undo").unwrap_err();
     assert_eq!(state(&db), live);
+}
+
+#[test]
+fn renderer_redo_checks_live_version_raw_summary_and_time_independently() {
+    let (db, project) = setup_with_body();
+    replace(&db, vec![body_span(), span(Some(OLD))]);
+    let edit = agent_codex_update_impl(&db, patch(&project, 1, DOCUMENT)).unwrap();
+    ui_update(&db, &project, 2, Undo, Some(&edit), None).unwrap();
+    let redo = |version| ui_update(&db, &project, version, Redo, Some(&edit), None);
+    assert_conflict(&db, || redo(1));
+    replace(&db, vec![body_span(), span(Some(NEW))]);
+    assert_conflict(&db, || redo(3));
+    replace(&db, vec![body_span(), span(Some(OLD))]);
+    let set_raw = |raw: &str| {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_entries SET summary = ?1 WHERE id = ?2",
+                [raw, ENTRY],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    };
+    set_raw("別の値");
+    assert_conflict(&db, || redo(3));
+    set_raw("元値");
+    redo(3).unwrap();
+    let root = codex_root_and_spans(&db, ENTRY);
+    assert_eq!(root["version"], 4);
+    assert_eq!(root["summary"], DOCUMENT);
+    assert_eq!(rows(&db), json!([body_span(), span(Some(NEW))]));
+    assert_eq!(
+        codex_journal_tokens(&db, ENTRY),
+        vec![("update".into(), 1, 2)]
+    );
 }
 
 #[test]
