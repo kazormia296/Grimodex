@@ -1143,10 +1143,9 @@ fn redact_tool_result(
                 object.get("type").and_then(Value::as_str),
                 Some("tool-result" | "tool-invocation")
             );
-            let in_tool = inherited_tool
-                || scope == Invocation
-                || type_is_tool_result
-                || object.contains_key("toolInvocation");
+            let in_tool =
+                inherited_tool || type_is_tool_result || object.contains_key("toolInvocation");
+            let redact_results = in_tool || scope == Invocation;
             let output_error = scope == Invocation
                 && object.get("state").and_then(Value::as_str) == Some("output-error");
             let id = object
@@ -1154,7 +1153,7 @@ fn redact_tool_result(
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             for (key, child) in object.iter_mut() {
-                let is_result = in_tool && matches!(key.as_str(), "result" | "output");
+                let is_result = redact_results && matches!(key.as_str(), "result" | "output");
                 if (is_result && !child.is_null())
                     || (output_error && key == "errorText" && child.is_string())
                 {
