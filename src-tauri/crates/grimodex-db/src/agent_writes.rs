@@ -13,8 +13,10 @@ use grimodex_core::chronicle_time::{
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
+use grimodex_core::snapshots::codex_summary;
 use grimodex_core::undo_journal::{
-    codex_tag_links, replay_codex_tag_delta_in_tx, with_codex_tag_delta, CodexTagLinks,
+    advance_codex_replay_token, checked_codex_source, codex_journal_snapshot,
+    codex_tag_links, load_undo_journal, replay_codex_tag_delta_in_tx, with_codex_tag_delta, CodexTagLinks,
 };
 
 // 実装本体は src-tauri/src/commands/agent_writes.rs から本クレートへ移動した
@@ -30,7 +32,8 @@ use crate::idempotency::{
 };
 use crate::narrative_extraction::change_feed::{
     append_canonical_and_narrative_change_in_tx, append_narrative_change_transaction_in_tx,
-    event_from_undo_journal_row, narrative_snapshot_digest, require_replay_lineage_in_project,
+    event_from_undo_journal_row, latest_codex_restore_sequence, narrative_snapshot_digest,
+    require_replay_lineage_in_project,
     transaction_id_for_undo_journal, AppendCanonicalNarrativeChangeResult,
     AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind, NarrativeChangeEventInput,
     NarrativeChangeOrigin,
@@ -1751,13 +1754,27 @@ fn attach_maintenance_transaction_id(
     Ok(value)
 }
 
+fn check_replay_visibility(target: &Value, result: &Value, fallback: &str) -> anyhow::Result<()> {
+    let mode = &result["contextMode"];
+    let allowed = match target.get("contextMode") {
+        Some(saved) => saved.is_string() && (mode == "hidden" || mode == saved),
+        None => mode == fallback,
+    };
+    anyhow::ensure!(
+        allowed,
+        "Codex version conflict: journal visibility mismatch"
+    );
+    Ok(())
+}
+
 fn apply_renderer_codex_create_fields(
     conn: &rusqlite::Connection,
     project_id: &str,
-    entry_id: &str,
-    undo_journal_id: &str,
+    created: &mut CodexEntryCreateTxResult,
     context: &RendererCanonicalWriteContext,
 ) -> anyhow::Result<()> {
+    let entry_id = created.entity_id.as_str();
+    let undo_journal_id = created.undo_journal_id.as_str();
     let updated = conn.execute(
         "UPDATE codex_entries
             SET context_mode = COALESCE(?3, context_mode),
@@ -1779,11 +1796,43 @@ fn apply_renderer_codex_create_fields(
         "Codex entry '{}' escaped its project during renderer create",
         entry_id
     );
-    if !is_renderer_replay(Some(context)) {
+    if is_renderer_replay(Some(context)) {
+        let journal = load_undo_journal(conn, project_id, undo_journal_id)?;
+        let redo = context.origin == NarrativeChangeOrigin::Redo;
+        anyhow::ensure!(
+            journal.entity_kind == "codex_entry" && journal.entity_id == entry_id
+                && journal.op_kind == if redo { "create" } else { "delete" },
+            "Codex version conflict: journal does not belong to the replayed entry and operation"
+        );
+        let target = codex_journal_snapshot(&journal, redo)?;
+        created.version = if redo {
+            // 作成の段は次の Undo でも作成時の版を送る。
+            journal.result_version
+        } else {
+            let version = journal.base_version.checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("Codex delete restore version overflow"))?;
+            advance_codex_replay_token(
+                conn, project_id, entry_id, journal.base_version, version, Some(undo_journal_id),
+            )?;
+            version
+        };
+        let legacy_mode = target.get("contextMode").is_none().then_some("hidden");
+        conn.execute(
+            "UPDATE codex_entries SET summary = ?3, version = ?4, context_mode = COALESCE(?5, context_mode)
+             WHERE id = ?1 AND project_id = ?2",
+            rusqlite::params![entry_id, project_id, codex_summary(&target), created.version, legacy_mode],
+        )?;
+        created.after_snapshot = collect_codex_entry_snapshot(conn, entry_id)?;
+        check_replay_visibility(&target, &created.after_snapshot, "hidden")?;
+        grimodex_core::snapshots::restore_codex_span_changes(
+            conn, entry_id, None, &target, true, latest_codex_restore_sequence(conn, project_id)?,
+        )?;
+    } else {
         let after_json = grimodex_core::undo_journal::codex_update_after_snapshot(
             conn,
             entry_id,
             &collect_codex_entry_snapshot(conn, entry_id)?.to_string(),
+            true,
         )?;
         let journal_updated = conn.execute(
             "UPDATE undo_journal
@@ -2374,6 +2423,7 @@ pub(crate) fn apply_codex_entry_create_in_tx(
             conn,
             input.entry_id,
             &after_snapshot.to_string(),
+            true,
         )?;
         let after_json = with_codex_tag_delta(
             conn,
@@ -2505,6 +2555,14 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
     conn: &rusqlite::Connection,
     input: CodexEntryPatchTxInput<'_>,
 ) -> anyhow::Result<CodexEntryPatchTxResult> {
+    patch_codex_entry(conn, input, None)
+}
+
+fn patch_codex_entry(
+    conn: &rusqlite::Connection,
+    input: CodexEntryPatchTxInput<'_>,
+    replay: Option<&Value>,
+) -> anyhow::Result<CodexEntryPatchTxResult> {
     if input.aliases_and_empty_summary_only {
         anyhow::ensure!(
             input.name.is_none() && input.content.is_none(),
@@ -2525,10 +2583,18 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
         rusqlite::params![input.entry_id, input.project_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let record_time = input.write_undo_journal && input.authorship_spans.is_some_and(|spans| {
+        input.summary.is_some() || spans.iter().enumerate().any(|(i, span)| {
+            let lane = input.authorship_span_lanes.and_then(|l| l.get(i)).and_then(Option::as_deref);
+            let model = lane_model(lane, span.model.as_deref());
+            model.as_deref().or(input.model) == Some(LANE_SUMMARY_MODEL)
+        })
+    });
     let before_json = grimodex_core::undo_journal::codex_update_before_snapshot(
         conn,
         input.entry_id,
         &before_base,
+        record_time,
     )?;
     let before_snapshot: Value = serde_json::from_str(&before_json)?;
     if db_version != input.base_version {
@@ -2599,7 +2665,8 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
     }
     if let Some(summary) = effective_summary {
         sets.push(format!("summary = ?{param_idx}"));
-        params.push(Box::new(summary.to_string()));
+        let raw = replay.map_or(Some(summary), codex_summary);
+        params.push(Box::new(raw.map(str::to_owned)));
         param_idx += 1;
     }
     if let Some(content) = input.content {
@@ -2705,6 +2772,7 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
             conn,
             input.entry_id,
             &after_snapshot.to_string(),
+            record_time,
         )?;
         let after_json = with_codex_tag_delta(
             conn,
@@ -2820,6 +2888,7 @@ fn restore_deleted_codex_entry_from_snapshot(
     project_id: &str,
     entry_id: &str,
     journal_snapshot: &Value,
+    base_version: i64,
     replay_version: i64,
 ) -> anyhow::Result<Vec<NarrativeChangeEventInput>> {
     let entry = journal_snapshot
@@ -2865,7 +2934,7 @@ fn restore_deleted_codex_entry_from_snapshot(
             entry.get("aliases").and_then(Value::as_str),
             entry.get("excludedAliases").and_then(Value::as_str),
             entry.get("readings").and_then(Value::as_str),
-            entry.get("summary").and_then(Value::as_str),
+            codex_summary(entry),
             entry.get("content").and_then(Value::as_str).unwrap_or("{}"),
             entry.get("parentId").and_then(Value::as_str),
             entry.get("icon").and_then(Value::as_str),
@@ -2873,7 +2942,7 @@ fn restore_deleted_codex_entry_from_snapshot(
             entry
                 .get("contextMode")
                 .and_then(Value::as_str)
-                .unwrap_or("mentioned"),
+                .unwrap_or("hidden"),
             entry
                 .get("childrenBudget")
                 .and_then(Value::as_str)
@@ -2889,7 +2958,6 @@ fn restore_deleted_codex_entry_from_snapshot(
         inserted == 1,
         "Codex delete restore did not insert its root"
     );
-    grimodex_core::snapshots::restore_codex_authorship_spans(conn, entry_id, entry)?;
 
     for child in &cascade.children {
         let child_id = child
@@ -2969,6 +3037,10 @@ fn restore_deleted_codex_entry_from_snapshot(
             ],
         )?;
     }
+    // Phase を戻してから、所有範囲の分かる写しだけを使う。
+    grimodex_core::snapshots::restore_deleted_codex_spans(
+        conn, entry_id, entry, base_version, latest_codex_restore_sequence(conn, project_id)?,
+    )?;
     for detail in &cascade.details {
         conn.execute(
             "INSERT INTO codex_detail_values
@@ -3437,6 +3509,7 @@ pub(crate) fn delete_codex_entry_cascade(
         std::collections::BTreeSet::new()
     };
     if let (Some((row, direction, current)), Some(version)) = (history, expected_version) {
+        checked_codex_source(conn, row, direction == "undo")?;
         ensure_codex_history_content_preserved_in_tx(conn, row, direction, version, Some(current))?;
     }
     let references = crate::reference_cascade_feed::collect_for_codex(conn, project_id, entry_id)?;
@@ -3730,6 +3803,7 @@ fn restore_renderer_codex_delete_cascade_in_tx(
         &payload.project_id,
         entry_id,
         &journal_snapshot,
+        journal.base_version,
         replay_version,
     )?;
     grimodex_core::undo_journal::advance_codex_journal_state_token(
@@ -3972,7 +4046,16 @@ fn agent_codex_create_internal(
                     return Ok(existing);
                 }
             }
-            let created = apply_codex_entry_create_in_tx(
+            let replay = is_renderer_replay(renderer_context.as_ref());
+            if replay {
+                let exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM codex_entries WHERE id = ?1)",
+                    [&entry_id],
+                    |r| r.get(0),
+                )?;
+                anyhow::ensure!(!exists, "Codex entry '{entry_id}' version conflict during journal restore");
+            }
+            let mut created = apply_codex_entry_create_in_tx(
                 conn,
                 CodexEntryCreateTxInput {
                     project_id: &payload.project_id,
@@ -3983,7 +4066,7 @@ fn agent_codex_create_internal(
                     event_uid: &event_uid,
                     type_slug: &payload.type_slug,
                     name: &payload.name,
-                    summary: &summary,
+                    summary: if replay { "" } else { &summary },
                     content: &content,
                     aliases: aliases.as_deref(),
                     excluded_aliases: excluded_aliases.as_deref(),
@@ -3992,7 +4075,7 @@ fn agent_codex_create_internal(
                     tags,
                     parent_id: parent_id.as_deref(),
                     source_chat_message_id: source_chat_message_id.as_deref(),
-                    authorship_spans: &payload.authorship_spans,
+                    authorship_spans: if replay { &[] } else { &payload.authorship_spans },
                     model: payload.model.as_deref(),
                     chat_message_id: payload.chat_message_id.as_deref(),
                     trace_id: payload.trace_id.as_deref(),
@@ -4007,8 +4090,7 @@ fn agent_codex_create_internal(
                 apply_renderer_codex_create_fields(
                     conn,
                     &payload.project_id,
-                    &created.entity_id,
-                    &created.undo_journal_id,
+                    &mut created,
                     context,
                 )?;
             }
@@ -4222,6 +4304,29 @@ fn agent_codex_update_internal(
                     ],
                 )?;
             }
+            let replaying = is_renderer_replay(renderer_context.as_ref());
+            let replay = if replaying {
+                let row = load_undo_journal(conn, &payload.project_id, &undo_id)?;
+                anyhow::ensure!(
+                    row.entity_kind == "codex_entry" && row.entity_id == payload.entry_id
+                        && row.op_kind == "update",
+                    "Codex version conflict: journal does not belong to the replayed entry and operation"
+                );
+                let undo = renderer_context.as_ref()
+                    .is_some_and(|c| c.origin == NarrativeChangeOrigin::Undo);
+                let source = checked_codex_source(conn, &row, undo)?;
+                let target = codex_journal_snapshot(&row, !undo)?;
+                if target.get("contextMode").is_none() {
+                    payload.context_mode = None;
+                }
+                // 欄の有無だけを patch に伝え、NULL を含む値は journal から直接 bind する。
+                payload.summary = (codex_summary(&source) != codex_summary(&target)).then(String::new);
+                payload.authorship_spans = None;
+                let token = if undo { row.base_version } else { row.result_version };
+                Some((source, target, token))
+            } else {
+                None
+            };
             let manual_fields = manual_update_fields(&payload);
             let mut authority_paths = manual_fields
                 .iter()
@@ -4246,7 +4351,7 @@ fn agent_codex_update_internal(
                 payload.surface.as_deref(),
                 renderer_context.as_ref(),
             )?;
-            let patched = apply_codex_entry_patch_in_tx(
+            let patched = patch_codex_entry(
                 conn,
                 CodexEntryPatchTxInput {
                     project_id: &payload.project_id,
@@ -4278,17 +4383,45 @@ fn agent_codex_update_internal(
                     trace_id: payload.trace_id.as_deref(),
                     now: &now,
                     timestamp,
-                    write_undo_journal: !is_renderer_replay(renderer_context.as_ref()),
+                    write_undo_journal: !replaying,
                     write_change_event: false,
                     aliases_and_empty_summary_only: false,
                 },
+                replay.as_ref().map(|(_, target, _)| target),
             )?;
+            if let Some((source, target, token)) = replay {
+                let previous_mode = patched.before_snapshot["contextMode"].as_str().unwrap_or("hidden");
+                check_replay_visibility(&target, &patched.after_snapshot, previous_mode)?;
+                grimodex_core::snapshots::restore_codex_span_changes(
+                    conn, &payload.entry_id, Some(&source), &target, true,
+                    latest_codex_restore_sequence(conn, &payload.project_id)?,
+                )?;
+                advance_codex_replay_token(
+                    conn, &payload.project_id, &payload.entry_id, token, patched.version, Some(&undo_id),
+                )?;
+            }
             // A renderer proof cannot authorize snapshot suppression. Keep the
             // full Codex body snapshot for every content update until a sealed
             // Native coverage path is available.
             let append_body_snapshot = payload.content.is_some();
             let mut canonical_event = patched.canonical_event.clone();
-            if renderer_context
+            if replaying {
+                // 画面の patch は概要を省略したり、保存した生値とは違う表示を含んだりする。
+                authority_paths.retain(|path| path != "/summary");
+                if patched.before_snapshot["summary"] != patched.after_snapshot["summary"] {
+                    authority_paths.push("/summary".into());
+                }
+                authority_paths.sort_unstable();
+                let fields: Vec<_> = authority_paths.iter().map(|p| p.trim_start_matches('/')).collect();
+                let mut audit = json!({ "fields": fields });
+                if let Some(content) = renderer_context.as_ref()
+                    .and_then(|context| context.canonical_payload.as_ref())
+                    .and_then(|payload| payload.pointer("/diffs/content"))
+                {
+                    audit["diffs"] = json!({ "content": content });
+                }
+                canonical_event.payload = audit.to_string();
+            } else if renderer_context
                 .as_ref()
                 .is_none_or(|context| context.authority_route != "interactive-agent-command")
             {
@@ -4340,7 +4473,7 @@ fn agent_codex_update_internal(
                 &canonical_event,
                 Some(narrative_events),
                 renderer_context.as_ref(),
-                None,
+                replaying.then_some(authority_paths.as_slice()),
                 None,
             )?;
             if append_body_snapshot {
@@ -4508,9 +4641,11 @@ fn agent_codex_delete_internal(
                 payload.surface.as_deref(),
                 renderer_context.as_ref(),
             )?;
+            let mut journal_entry = before_snapshot.clone();
+            journal_entry["authorshipSpans"] =
+                grimodex_core::snapshots::codex_span_items(conn, &payload.entry_id, true, true)?;
             let before_json =
-                codex_delete_journal_snapshot(before_snapshot.clone(), cascade_snapshot.clone())
-                    .to_string();
+                codex_delete_journal_snapshot(journal_entry, cascade_snapshot.clone()).to_string();
 
             let history_journal = if is_renderer_replay(renderer_context.as_ref()) {
                 let row = grimodex_core::undo_journal::load_undo_journal(
@@ -5967,6 +6102,7 @@ fn replay_codex_delete_cascade_in_tx(
                 project_id,
                 &row.entity_id,
                 &journal_snapshot,
+                row.base_version,
                 replay_version,
             )?;
             grimodex_core::undo_journal::advance_codex_journal_state_token(
@@ -5995,6 +6131,7 @@ fn replay_codex_delete_cascade_in_tx(
                 "codex entry '{}' version conflict during journal restore",
                 row.entity_id
             );
+            grimodex_core::undo_journal::check_codex_restore_fields(conn, row, entry)?;
             let cascade_before =
                 collect_codex_delete_cascade_snapshot(conn, project_id, &row.entity_id)?;
             let pov_scope_events = delete_codex_entry_cascade(
@@ -6225,13 +6362,18 @@ fn replay_undo_journal_via_core_in_tx(
         // 項目を消す前に、まだ付いている初期タグを控える。
         replay_codex_tag_delta_in_tx(conn, row, false)?;
     }
+    let restore_sequence = if guarded {
+        latest_codex_restore_sequence(conn, project_id)?
+    } else {
+        None
+    };
     match direction {
-        "undo" => {
-            grimodex_core::undo_journal::revert_undo_journal_in_tx(conn, project_id, journal_id)?
-        }
-        "redo" => {
-            grimodex_core::undo_journal::apply_undo_journal_in_tx(conn, project_id, journal_id)?
-        }
+        "undo" => grimodex_core::undo_journal::revert_undo_journal_in_tx(
+            conn, project_id, journal_id, restore_sequence,
+        )?,
+        "redo" => grimodex_core::undo_journal::apply_undo_journal_in_tx(
+            conn, project_id, journal_id, restore_sequence,
+        )?,
         other => anyhow::bail!("invalid undo direction: {other}"),
     }
     let Some((before_type, pov_scene_ids)) = before else {
@@ -11681,6 +11823,9 @@ pub fn agent_event_relation_mutate_with_authority_impl(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod snapshot_reach;
+    mod summary_history;
+
     use super::*;
     use crate::Database;
 
@@ -15137,8 +15282,6 @@ pub(crate) mod tests {
 
         let unchanged = codex_spans(&db, entry);
         let unknown = json!([
-            {"phase":null,"detail":null,"from":0,"to":3,"source":"unknown",
-                "model":"__lane_summary__","chat":null,"trace":null},
             {"phase":null,"detail":null,"from":0,"to":4,"source":"unknown",
                 "model":"__lane_content__","chat":null,"trace":null}
         ]);
@@ -15157,10 +15300,9 @@ pub(crate) mod tests {
             span.source = "ai".to_string();
             agent_codex_update_impl(&db, update).unwrap();
             let replaced = codex_spans(&db, entry);
-            assert_eq!(replaced.as_array().unwrap().len(), 2);
-            assert_eq!(replaced[0], unknown[0]);
-            assert_eq!(replaced[1]["source"], "ai");
-            assert_eq!(replaced[1]["model"], "__lane_content__");
+            assert_eq!(replaced.as_array().unwrap().len(), 1);
+            assert_eq!(replaced[0]["source"], "ai");
+            assert_eq!(replaced[0]["model"], "__lane_content__");
         }
     }
 

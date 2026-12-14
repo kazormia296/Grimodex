@@ -197,8 +197,12 @@ pub fn get_project(conn: &Connection, project_id: &str) -> Result<Project> {
     .with_context(|| format!("Project '{project_id}' not found"))
 }
 
-/// archived（`archived_at IS NOT NULL`。外部 Markdown のマウントが消失・重複で自動 archive した行）を
-/// 除いた一覧。行単位の規則で、祖先は見ない（DR-ARC-2）。木の構造が要る呼び手は
+/// 節点の読みではノートだけを AI 向けの許可値で絞る。NULL は mentioned と同じ。
+const NODE_AI_VISIBLE: &str = "(tn.node_type <> 'note'
+    OR COALESCE(tn.context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))";
+
+/// archived と AI から除外したノートを除いた一覧。行単位の規則で、祖先は見ない
+/// （DR-ARC-2）。木の構造が要る呼び手は
 /// `list_tree_nodes_with_archived` と `collapse_archived_nodes` を使う。
 pub fn list_tree_nodes(
     conn: &Connection,
@@ -211,8 +215,8 @@ pub fn list_tree_nodes(
         .collect())
 }
 
-/// archived の行も含めた一覧。bool が archived。木を root から辿る呼び手
-/// （`list_tree`・`get_writing_context`）が、archived の folder の下の live の場面を
+/// 木の構築用。bool は archived または AI から除外したノートなら true。
+/// `list_tree`・`get_writing_context` が、繰り上げ対象の子孫を
 /// 見失わないための入力（`collapse_archived_nodes` に渡す）。
 pub fn list_tree_nodes_with_archived(
     conn: &Connection,
@@ -271,13 +275,15 @@ fn list_tree_rows(
     filter: &TreeFilter,
     include_archived: bool,
 ) -> Result<Vec<(TreeNode, bool)>> {
-    let mut sql = String::from(
+    let mut sql = format!(
         "SELECT id, project_id, parent_id, node_type, title, synopsis,
-                sort_order, status, created_at, updated_at, archived_at IS NOT NULL
-         FROM tree_nodes WHERE project_id = ?1",
+                sort_order, status, created_at, updated_at,
+                archived_at IS NOT NULL OR NOT {NODE_AI_VISIBLE}
+         FROM tree_nodes tn WHERE project_id = ?1"
     );
     if !include_archived {
-        sql.push_str(" AND archived_at IS NULL");
+        sql.push_str(" AND archived_at IS NULL AND ");
+        sql.push_str(NODE_AI_VISIBLE);
     }
     if filter.node_type.is_some() {
         sql.push_str(" AND node_type = ?2");
@@ -322,9 +328,12 @@ pub fn get_scene_meta(conn: &Connection, project_id: &str, scene_id: &str) -> Re
     // `project_id` でスコープしないと、別プロジェクトの scene_id を渡すだけで
     // クロスプロジェクト読み取りができてしまう（単一 DB に全プロジェクトを持つため）。
     conn.query_row(
-        "SELECT id, project_id, parent_id, node_type, title, synopsis,
-                sort_order, status, created_at, updated_at
-         FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND archived_at IS NULL",
+        &format!(
+            "SELECT id, project_id, parent_id, node_type, title, synopsis,
+                    sort_order, status, created_at, updated_at
+             FROM tree_nodes tn WHERE id = ?1 AND project_id = ?2
+               AND archived_at IS NULL AND {NODE_AI_VISIBLE}"
+        ),
         params![scene_id, project_id],
         map_tree_node,
     )
@@ -334,7 +343,10 @@ pub fn get_scene_meta(conn: &Connection, project_id: &str, scene_id: &str) -> Re
 /// Fetch the raw `content` column (ProseMirror JSON) for a scene.
 pub fn get_scene_content(conn: &Connection, project_id: &str, scene_id: &str) -> Result<String> {
     conn.query_row(
-        "SELECT content FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND archived_at IS NULL",
+        &format!(
+            "SELECT content FROM tree_nodes tn WHERE id = ?1 AND project_id = ?2
+               AND archived_at IS NULL AND {NODE_AI_VISIBLE}"
+        ),
         params![scene_id, project_id],
         |row| row.get(0),
     )
@@ -347,13 +359,13 @@ pub fn find_scene_by_title(
     title: &str,
 ) -> Result<Vec<TreeNode>> {
     let pattern = format!("%{title}%");
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, project_id, parent_id, node_type, title, synopsis,
                 sort_order, status, created_at, updated_at
-         FROM tree_nodes
-         WHERE project_id = ?1 AND title LIKE ?2 AND archived_at IS NULL
-         ORDER BY sort_order",
-    )?;
+         FROM tree_nodes tn
+         WHERE project_id = ?1 AND title LIKE ?2 AND archived_at IS NULL AND {NODE_AI_VISIBLE}
+         ORDER BY sort_order"
+    ))?;
     let rows = stmt.query_map(params![project_id, pattern], map_tree_node)?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .context("find_scene_by_title query failed")
@@ -924,23 +936,20 @@ pub fn list_chat_sessions(
 ) -> Result<Vec<ChatSession>> {
     let session_visibility = chat_session_codex_visible();
     let message_visibility = chat_message_not_hidden_source("cm");
-    let sql = if node_id.is_some() {
-        format!("SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
-                COUNT(cm.id) as message_count, cs.created_at, cs.updated_at
-         FROM chat_sessions cs
-         LEFT JOIN tree_nodes tn ON tn.id = cs.node_id
-         LEFT JOIN chat_messages cm ON cm.session_id = cs.id AND {message_visibility}
-         WHERE cs.project_id = ?1 AND cs.node_id = ?2 AND {session_visibility}
-         GROUP BY cs.id ORDER BY cs.updated_at DESC")
+    let node_filter = if node_id.is_some() {
+        "AND cs.node_id = ?2"
     } else {
-        format!("SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
+        ""
+    };
+    let sql = format!(
+        "SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
                 COUNT(cm.id) as message_count, cs.created_at, cs.updated_at
          FROM chat_sessions cs
-         LEFT JOIN tree_nodes tn ON tn.id = cs.node_id
+         LEFT JOIN tree_nodes tn ON tn.id = cs.node_id AND {NODE_AI_VISIBLE}
          LEFT JOIN chat_messages cm ON cm.session_id = cs.id AND {message_visibility}
-         WHERE cs.project_id = ?1 AND {session_visibility}
-         GROUP BY cs.id ORDER BY cs.updated_at DESC")
-    };
+         WHERE cs.project_id = ?1 {node_filter} AND {session_visibility}
+         GROUP BY cs.id ORDER BY cs.updated_at DESC"
+    );
 
     let mut stmt = conn.prepare(&sql)?;
     let map_row = |row: &rusqlite::Row<'_>| {
@@ -1125,14 +1134,15 @@ pub fn get_attribution_report(
         // node_id 単独だと別プロジェクトの scene_id を渡すだけで他プロジェクトの
         // シーン帰属統計を読めてしまう。authorship_spans に project_id 列は無いため
         // tree_nodes へ JOIN して `tn.project_id` でゲートする (XPROJ read 防御)。
-        "SELECT a.source,
-                SUM(a.to_pos - a.from_pos) as char_count,
-                COUNT(*) as span_count
-         FROM authorship_spans a
-         JOIN tree_nodes tn ON tn.id = a.node_id
-         WHERE a.node_id = ?1 AND tn.project_id = ?2
-         GROUP BY a.source ORDER BY char_count DESC"
-            .to_string()
+        format!(
+            "SELECT a.source,
+                    SUM(a.to_pos - a.from_pos) as char_count,
+                    COUNT(*) as span_count
+             FROM authorship_spans a
+             JOIN tree_nodes tn ON tn.id = a.node_id
+             WHERE a.node_id = ?1 AND tn.project_id = ?2 AND {NODE_AI_VISIBLE}
+             GROUP BY a.source ORDER BY char_count DESC"
+        )
     } else {
         // Codex の分は、base が非公開値か不明な override を持つ項目の span と、hidden の
         // Phase に付いた span を数えない（件数・文字数も hidden の派生情報）。
@@ -1143,7 +1153,7 @@ pub fn get_attribution_report(
                SELECT a.source, (a.to_pos - a.from_pos) as char_count
                FROM authorship_spans a
                JOIN tree_nodes tn ON tn.id = a.node_id
-               WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL
+               WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL AND {NODE_AI_VISIBLE}
                UNION ALL
                SELECT a.source, (a.to_pos - a.from_pos) as char_count
                FROM authorship_spans a
@@ -1188,16 +1198,16 @@ pub fn get_attribution_report(
 
     // Per-scene breakdown (only when querying the whole project)
     let by_scene = if scene_id.is_none() {
-        let mut stmt2 = conn.prepare(
+        let mut stmt2 = conn.prepare(&format!(
             "SELECT tn.id, tn.title, a.source,
                     SUM(a.to_pos - a.from_pos) as char_count,
                     COUNT(*) as span_count
              FROM authorship_spans a
              JOIN tree_nodes tn ON tn.id = a.node_id
-             WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL
+             WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL AND {NODE_AI_VISIBLE}
              GROUP BY tn.id, a.source
-             ORDER BY tn.sort_order, tn.id, a.source",
-        )?;
+             ORDER BY tn.sort_order, tn.id, a.source"
+        ))?;
         let mut raw: Vec<(String, String, AttributionSourceSummary)> = stmt2
             .query_map(params![project_id], |row| {
                 Ok((
@@ -1850,7 +1860,8 @@ pub fn list_open_foreshadows(
          WHERE foreshadow_id IN ({placeholders})
            AND NOT EXISTS (
              SELECT 1 FROM tree_nodes tn
-             WHERE tn.id = foreshadow_setups.scene_id AND tn.archived_at IS NOT NULL)"
+             WHERE tn.id = foreshadow_setups.scene_id
+               AND (tn.archived_at IS NOT NULL OR NOT {NODE_AI_VISIBLE}))"
     );
     let setup_params: Vec<rusqlite::types::Value> = ids
         .iter()
@@ -2023,8 +2034,10 @@ pub fn get_foreshadow_detail(
     // / import bug) cannot leak a foreign scene's title via this gated tool.
     let payoff_scene = if let Some(psid) = payoff_scene_id {
         conn.query_row(
-            "SELECT id, title FROM tree_nodes
-             WHERE id = ?1 AND project_id = ?2 AND archived_at IS NULL",
+            &format!(
+                "SELECT id, title FROM tree_nodes tn WHERE id = ?1 AND project_id = ?2
+                   AND archived_at IS NULL AND {NODE_AI_VISIBLE}"
+            ),
             params![psid, project_id],
             |row| {
                 Ok(ForeshadowPayoffScene {
@@ -2038,13 +2051,14 @@ pub fn get_foreshadow_detail(
         None
     };
 
-    let mut setup_stmt = conn.prepare(
+    let mut setup_stmt = conn.prepare(&format!(
         "SELECT fs.scene_id, fs.kind, fs.strength, fs.ai_strength, fs.attribution,
                 fs.ai_rationale, fs.is_orphan, tn.title
          FROM foreshadow_setups fs
          INNER JOIN tree_nodes tn ON fs.scene_id = tn.id
-         WHERE fs.foreshadow_id = ?1 AND tn.project_id = ?2 AND tn.archived_at IS NULL",
-    )?;
+         WHERE fs.foreshadow_id = ?1 AND tn.project_id = ?2
+           AND tn.archived_at IS NULL AND {NODE_AI_VISIBLE}"
+    ))?;
     let setups: Vec<ForeshadowSetupDetail> = setup_stmt
         .query_map(params![foreshadow_id, project_id], |row| {
             let strength: Option<String> = row.get(2)?;
@@ -2293,13 +2307,14 @@ pub fn chronicle_list_scene_events(
     conn: &Connection,
     project_id: &str,
 ) -> Result<Vec<ChronicleSceneEvent>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT se.scene_id, se.event_id
          FROM scene_events se
          JOIN events e ON e.id = se.event_id
-         WHERE e.project_id = ?1
-         ORDER BY se.event_id, se.scene_id",
-    )?;
+         WHERE e.project_id = ?1 AND NOT EXISTS (
+             SELECT 1 FROM tree_nodes tn WHERE tn.id = se.scene_id AND NOT {NODE_AI_VISIBLE})
+         ORDER BY se.event_id, se.scene_id"
+    ))?;
     let rows = stmt
         .query_map(params![project_id], |row| {
             Ok(ChronicleSceneEvent {
@@ -3583,6 +3598,7 @@ pub(crate) mod tests {
                 project_id TEXT NOT NULL,
                 parent_id TEXT,
                 node_type TEXT NOT NULL,
+                context_mode TEXT,
                 title TEXT NOT NULL DEFAULT 'Untitled',
                 synopsis TEXT,
                 sort_order TEXT NOT NULL DEFAULT 'a0',
