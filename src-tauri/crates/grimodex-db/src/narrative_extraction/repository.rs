@@ -6345,6 +6345,19 @@ fn validate_current_chronicle_decision_against_plan(
     decision_value: &Value,
     reuse: Option<&ChronicleDecisionReuse<'_>>,
 ) -> anyhow::Result<()> {
+    const INVALID: &str = "NEX_CHRONICLE_EXISTING_EVENT_INVALID";
+    let existing_event_id = if let Some(value) = decision_value.get("existingEventId") {
+        anyhow::ensure!(
+            proposal_status == "rejected"
+                && decision_value["probableDuplicateChoice"] == "skip-as-same",
+            "{INVALID}: existingEventId requires a skip-as-same rejection"
+        );
+        Some(value.as_str().filter(|id| !id.is_empty()).ok_or_else(|| {
+            anyhow::anyhow!("{INVALID}: existingEventId must be a non-empty string")
+        })?)
+    } else {
+        None
+    };
     let context: Option<(String, String, String, String)> = conn
         .query_row(
             "SELECT proposal_set.project_id, proposal_set.run_id,
@@ -6358,13 +6371,18 @@ fn validate_current_chronicle_decision_against_plan(
         )
         .optional()?;
     let Some((project_id, run_id, proposal_set_id, proposal_key)) = context else {
+        anyhow::ensure!(existing_event_id.is_none(), "{INVALID}: missing Proposal");
         return Ok(());
     };
-    anyhow::ensure!(
-        project_id == payload.project_id && run_id == payload.run_id,
-        "proposal revision mismatch for run/project"
-    );
+    if project_id != payload.project_id || run_id != payload.run_id {
+        anyhow::ensure!(existing_event_id.is_none(), "{INVALID}: wrong run/project");
+        anyhow::bail!("proposal revision mismatch for run/project");
+    }
     if !current_chronicle_run_spec_for_run(conn, &project_id, &run_id)? {
+        anyhow::ensure!(
+            existing_event_id.is_none(),
+            "{INVALID}: not a current Chronicle Run"
+        );
         return Ok(());
     }
     // Reused authority: the sealed plan roster was verified in full once by the
@@ -6426,6 +6444,21 @@ fn validate_current_chronicle_decision_against_plan(
             &payload.revision_id,
             &plan_authority.planned_title,
         )?;
+    if let Some(id) = existing_event_id {
+        let sealed = plan_authority.match_value["candidates"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|candidate| candidate.as_str() == Some(id)));
+        let eligible = if sealed {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE project_id = ?1 AND id = ?2)",
+                params![project_id, id],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            super::chronicle_event_hints::matches_event_hint(conn, payload, id)?
+        };
+        anyhow::ensure!(eligible, "{INVALID}: not a live candidate in this project");
+    }
     let requires_probable_duplicate_choice =
         match_status == "probable-duplicate" || current_revision_requires_probable_duplicate_review;
     if !requires_probable_duplicate_choice {
