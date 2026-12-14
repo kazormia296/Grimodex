@@ -3,12 +3,13 @@
 use grimodex_core::contract_string::is_contract_non_empty;
 use rusqlite::{params, Connection, OptionalExtension};
 
-use super::source_revision::load_scene_canonical_text_by_id;
+use super::change_feed::try_scene_canonical_text;
+use super::source_revision::{load_scene_storage_by_id, resolve_scene_body_by_id};
 
 pub(super) struct PhaseEvidence<'a> {
     pub scene_id: &'a str,
     pub quote: &'a str,
-    pub version: i64,
+    pub revision_token: &'a str,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub(super) enum PhaseEvidenceCheck {
     SceneMismatch,
     SceneMissing,
     VersionMismatch,
+    CanonicalTextUnavailable,
     QuoteNotFound,
     QuoteAmbiguous,
     Matched {
@@ -40,12 +42,17 @@ pub(super) fn check_phase_evidence(
     let PhaseEvidence {
         scene_id,
         quote,
-        version,
+        revision_token,
     } = evidence;
-    if version < 0
-        || ![project_id, expected_scene_id, scene_id, quote]
-            .into_iter()
-            .all(is_contract_non_empty)
+    if ![
+        project_id,
+        expected_scene_id,
+        scene_id,
+        quote,
+        revision_token,
+    ]
+    .into_iter()
+    .all(is_contract_non_empty)
     {
         return Ok(InvalidInput);
     }
@@ -56,22 +63,26 @@ pub(super) fn check_phase_evidence(
         !conn.is_autocommit(),
         "phase evidence verification requires a caller-owned transaction"
     );
-    let scene: Option<(bool, bool)> = conn
+    let same_project: Option<bool> = conn
         .query_row(
-            "SELECT project_id = ?2, version = ?3
-               FROM tree_nodes WHERE id = ?1 AND node_type = 'scene'",
-            params![scene_id, project_id, version],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            "SELECT project_id = ?2 FROM tree_nodes WHERE id = ?1 AND node_type = 'scene'",
+            params![scene_id, project_id],
+            |row| row.get(0),
         )
         .optional()?;
-    match scene {
+    match same_project {
         None => return Ok(SceneMissing),
-        Some((false, _)) => return Ok(ProjectMismatch),
-        Some((true, false)) => return Ok(VersionMismatch),
-        Some((true, true)) => {}
+        Some(false) => return Ok(ProjectMismatch),
+        Some(true) => {}
+    }
+    if resolve_scene_body_by_id(conn, project_id, scene_id)?.revision_token != revision_token {
+        return Ok(VersionMismatch);
     }
 
-    let text = load_scene_canonical_text_by_id(conn, project_id, scene_id)?;
+    let storage = load_scene_storage_by_id(conn, project_id, scene_id)?;
+    let Some(text) = try_scene_canonical_text(&storage) else {
+        return Ok(CanonicalTextUnavailable);
+    };
     let Some(start) = text.find(quote) else {
         return Ok(QuoteNotFound);
     };
@@ -89,6 +100,9 @@ pub(super) fn check_phase_evidence(
 #[cfg(test)]
 mod tests {
     use super::{check_phase_evidence, PhaseEvidence, PhaseEvidenceCheck::*};
+    use crate::narrative_extraction::source_revision::{
+        load_canonical_text_for_revalidation, resolve_scene_body_by_id, resolve_source_revision,
+    };
 
     #[test]
     fn checks_only_the_named_scenes_canonical_text_at_the_saved_version() -> anyhow::Result<()> {
@@ -108,7 +122,9 @@ mod tests {
             Ok(())
         })?;
         db.with_read_transaction(|conn| {
-            let check = |target, scene_id, quote, version| {
+            let revision = resolve_scene_body_by_id(conn, "p", "s")?;
+            let token = revision.revision_token.as_str();
+            let check = |target, scene_id, quote, revision_token: &str| {
                 check_phase_evidence(
                     conn,
                     "p",
@@ -116,31 +132,110 @@ mod tests {
                     PhaseEvidence {
                         scene_id,
                         quote,
-                        version,
+                        revision_token,
                     },
                 )
             };
-            assert_eq!(check("foreign", "foreign", "別の場面", 0)?, ProjectMismatch);
-            assert_eq!(check("missing", "missing", "別の場面", 0)?, SceneMissing);
-            assert_eq!(check("note", "note", "別の場面", 0)?, SceneMissing);
-            assert_eq!(check("s", "second", "別の場面", 0)?, SceneMismatch);
-            assert_eq!(check("s", "s", "別の場面", 0)?, QuoteNotFound);
-            assert_eq!(check("s", "s", "paragraph", 0)?, QuoteNotFound);
-            assert_eq!(check("s", "s", " 🌙", 0)?, QuoteNotFound);
-            assert_eq!(check("s", "s", "一節", 0)?, QuoteAmbiguous);
-            assert_eq!(check("s", "s", "ああ", 0)?, QuoteAmbiguous);
-            assert_eq!(check("s", "s", "一節\nあ", 1)?, VersionMismatch);
             assert_eq!(
-                check("s", "s", "一節\nあ", 0)?,
+                check("foreign", "foreign", "別の場面", token)?,
+                ProjectMismatch
+            );
+            assert_eq!(
+                check("missing", "missing", "別の場面", token)?,
+                SceneMissing
+            );
+            assert_eq!(check("note", "note", "別の場面", token)?, SceneMissing);
+            assert_eq!(check("s", "second", "別の場面", token)?, SceneMismatch);
+            let plain = resolve_scene_body_by_id(conn, "p", "second")?;
+            assert_eq!(
+                check("second", "second", "別の場面", &plain.revision_token)?,
+                CanonicalTextUnavailable
+            );
+            assert_eq!(check("s", "s", "別の場面", token)?, QuoteNotFound);
+            assert_eq!(check("s", "s", "paragraph", token)?, QuoteNotFound);
+            assert_eq!(check("s", "s", " 🌙", token)?, QuoteNotFound);
+            assert_eq!(check("s", "s", "一節", token)?, QuoteAmbiguous);
+            assert_eq!(check("s", "s", "ああ", token)?, QuoteAmbiguous);
+            assert_eq!(
+                check("s", "s", "一節\nあ", &format!("{token} "))?,
+                VersionMismatch
+            );
+            assert_eq!(
+                check("s", "s", "一節\nあ", token)?,
                 Matched {
                     start_utf16: 2,
                     end_utf16: 6
                 }
             );
-            assert_eq!(check("", "", "一節", 0)?, InvalidInput);
-            assert_eq!(check("s", "s", "", 0)?, InvalidInput);
-            assert_eq!(check("s", "s", "\u{feff}　", 0)?, InvalidInput);
-            assert_eq!(check("s", "s", "一節\nあ", -1)?, InvalidInput);
+            assert_eq!(check("", "", "一節", token)?, InvalidInput);
+            assert_eq!(check("s", "s", "", token)?, InvalidInput);
+            assert_eq!(check("s", "s", "\u{feff}　", token)?, InvalidInput);
+            assert_eq!(check("s", "s", "一節\nあ", "")?, InvalidInput);
+            assert_eq!(check("s", "s", "一節\nあ", "\u{feff}　")?, InvalidInput);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rejects_a_retained_quote_after_an_unversioned_rewrite() -> anyhow::Result<()> {
+        let db = crate::test_support::current_schema_memory()?;
+        let saved = db.with_conn(|conn| {
+            conn.execute_batch(
+                r#"INSERT INTO projects (id, title) VALUES ('p', 'P');
+                   INSERT INTO tree_nodes (id, project_id, node_type, version, updated_at, content)
+                   VALUES ('s', 'p', 'scene', 0, '2026-01-01T00:00:00Z',
+                     '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"一節"}]}]}');"#,
+            )?;
+            resolve_source_revision(conn, "p", "", "scene-body", "project:scene:s")
+        })?;
+        let evidence = PhaseEvidence {
+            scene_id: "s",
+            quote: "一節",
+            revision_token: &saved.revision_token,
+        };
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "UPDATE tree_nodes SET content = replace(content, '一節', '残った一節'),
+                   updated_at = '2026-01-01T00:00:01Z' WHERE id = 's'",
+            )?;
+            Ok(())
+        })?;
+        db.with_read_transaction(|conn| {
+            assert_eq!(
+                check_phase_evidence(conn, "p", "s", evidence)?,
+                VersionMismatch
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rejects_a_storage_only_quote_in_truncated_json() -> anyhow::Result<()> {
+        let db = crate::test_support::current_schema_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                r#"INSERT INTO projects (id, title) VALUES ('p', 'P');
+                   INSERT INTO tree_nodes (id, project_id, node_type, version, content)
+                   VALUES ('s', 'p', 'scene', 0, '{"type":"doc","content":[{"type":"paragraph","attrs":{"label":"属性値"}}]');"#,
+            )?;
+            Ok(())
+        })?;
+        db.with_read_transaction(|conn| {
+            let revision = resolve_scene_body_by_id(conn, "p", "s")?;
+            let fallback =
+                load_canonical_text_for_revalidation(conn, "p", "scene-body", "project:scene:s")?;
+            for quote in ["属性値", "label"] {
+                assert!(fallback.contains(quote));
+                let evidence = PhaseEvidence {
+                    scene_id: "s",
+                    quote,
+                    revision_token: &revision.revision_token,
+                };
+                assert_eq!(
+                    check_phase_evidence(conn, "p", "s", evidence)?,
+                    CanonicalTextUnavailable
+                );
+            }
             Ok(())
         })
     }
@@ -152,7 +247,7 @@ mod tests {
             let evidence = PhaseEvidence {
                 scene_id: "s",
                 quote: "一節",
-                version: 0,
+                revision_token: "v0@2026-01-01T00:00:00Z",
             };
             assert!(check_phase_evidence(conn, "p", "s", evidence).is_err());
             Ok(())

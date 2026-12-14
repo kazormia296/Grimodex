@@ -760,12 +760,13 @@ fn load_scene_canonical_text(
                 "NEX_SOURCE_KEY_INVALID: scene-body sourceKey must be project:scene:<id>"
             )
         })?;
-    load_scene_canonical_text_by_id(conn, project_id, scene_id)
+    let content = load_scene_storage_by_id(conn, project_id, scene_id)?;
+    Ok(change_feed::scene_canonical_text(&content))
 }
 
 /// Shared by stale-source re-anchoring and explicit quote verification only.
-/// The canonical body must stay local to the Native check.
-pub(super) fn load_scene_canonical_text_by_id(
+/// The stored body must stay local to the Native check.
+pub(super) fn load_scene_storage_by_id(
     conn: &Connection,
     project_id: &str,
     scene_id: &str,
@@ -782,7 +783,7 @@ pub(super) fn load_scene_canonical_text_by_id(
     let Some(content) = content else {
         anyhow::bail!("NEX_SOURCE_MISSING: scene '{scene_id}' was not found");
     };
-    Ok(change_feed::scene_canonical_text(&content))
+    Ok(content)
 }
 
 fn is_source_missing_error(error: &anyhow::Error) -> bool {
@@ -860,6 +861,14 @@ fn resolve_scene_body(
                 "NEX_SOURCE_KEY_INVALID: scene-body sourceKey must be project:scene:<id>"
             )
         })?;
+    resolve_scene_body_by_id(conn, project_id, scene_id)
+}
+
+pub(super) fn resolve_scene_body_by_id(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> anyhow::Result<CurrentSourceRevision> {
     let row: Option<(i64, String)> = conn
         .prepare_cached(
             "SELECT version, updated_at

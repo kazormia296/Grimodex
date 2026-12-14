@@ -1599,9 +1599,12 @@ pub(crate) fn canonical_scene_storage_with_admission(
 /// lazy-load re-anchoring path stays byte-for-byte consistent with the text
 /// impact digests computed here.
 pub(crate) fn scene_canonical_text(storage: &str) -> String {
-    let Ok(document) = serde_json::from_str::<Value>(storage) else {
-        return storage.to_string();
-    };
+    try_scene_canonical_text(storage).unwrap_or_else(|| storage.to_string())
+}
+
+/// Quote verification must not search the legacy storage fallback.
+pub(super) fn try_scene_canonical_text(storage: &str) -> Option<String> {
+    let document = serde_json::from_str::<Value>(storage).ok()?;
     let mut output = String::new();
     let result: Result<(), std::convert::Infallible> = collect_canonical_blocks(
         &document,
@@ -1613,7 +1616,7 @@ pub(crate) fn scene_canonical_text(storage: &str) -> String {
         &mut || Ok(()),
     );
     match result {
-        Ok(()) => output,
+        Ok(()) => Some(output),
         Err(never) => match never {},
     }
 }
