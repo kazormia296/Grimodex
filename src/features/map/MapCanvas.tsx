@@ -1,14 +1,5 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
-import {
-  lazy,
-  memo,
-  Suspense,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
@@ -113,6 +104,7 @@ import {
   pushMapDeletionHistory,
   restoreAiBranchForHistory,
 } from "./mapUndoGuard";
+import { AINodeDialog } from "./AINodeDialog";
 import {
   AiBranchEmptyResponseError,
   AiBranchStoppedError,
@@ -147,10 +139,6 @@ import {
   createRuntimeMapDragIdentityControl,
   recordRuntimeMapNodeRender,
 } from "./runtimeMapPerformance";
-
-const AINodeDialog = lazy(() =>
-  import("./AINodeDialog").then((m) => ({ default: m.AINodeDialog })),
-);
 
 /** Pure classification used by onDeleteSelected — exported for tests. */
 export function partitionDeletableNodes(nodes: Node[]) {
@@ -2174,29 +2162,27 @@ export function MapCanvas() {
       />
 
       {aiBranchDialog && boardId && (
-        <Suspense fallback={null}>
-          <AINodeDialog
-            key={aiBranchDialog.authority.operationId}
-            boardId={boardId}
-            spawnPosition={aiBranchDialog.spawnPosition}
-            seedNodeTitles={aiBranchDialog.seedNodeTitles}
-            seedChipMeta={aiBranchDialog.seedChipMeta}
-            resolveNotSentCodexIds={(entryIds) =>
-              listAiBranchCodexIdsNotSent({
-                projectId: aiBranchDialog.authority.projectId,
-                entryIds,
-              })
-            }
-            resolveNotSentTreeIds={(nodeIds) =>
-              listAiBranchTreeIdsNotSent({
-                projectId: aiBranchDialog.authority.projectId,
-                nodeIds,
-              })
-            }
-            onConfirm={handleAiBranchConfirm}
-            onCancel={() => setAiBranchDialog(null)}
-          />
-        </Suspense>
+        <AINodeDialog
+          key={aiBranchDialog.authority.operationId}
+          boardId={boardId}
+          spawnPosition={aiBranchDialog.spawnPosition}
+          seedNodeTitles={aiBranchDialog.seedNodeTitles}
+          seedChipMeta={aiBranchDialog.seedChipMeta}
+          resolveNotSentCodexIds={(entryIds) =>
+            listAiBranchCodexIdsNotSent({
+              projectId: aiBranchDialog.authority.projectId,
+              entryIds,
+            })
+          }
+          resolveNotSentTreeIds={(nodeIds) =>
+            listAiBranchTreeIdsNotSent({
+              projectId: aiBranchDialog.authority.projectId,
+              nodeIds,
+            })
+          }
+          onConfirm={handleAiBranchConfirm}
+          onCancel={() => setAiBranchDialog(null)}
+        />
       )}
 
       {pickerType && boardId && (

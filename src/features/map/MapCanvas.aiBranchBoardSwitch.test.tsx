@@ -290,21 +290,6 @@ afterEach(() => {
   setCurrentWorkspaceIdentity(null);
 });
 
-it("AI Branch の確認画面を読み込む間に再起動しても最初の種を保つ", async () => {
-  await renderOnBoardA();
-  fireEvent.contextMenu(document.querySelector('[data-id="sticky:sa"]')!);
-  fireEvent.click(
-    await screen.findByRole("menuitem", {
-      name: i18next.t("map.menu.generateAiBranch"),
-    }),
-  );
-  // 初回の import が解決する前に、パレットからもう一度開く。
-  expect(screen.queryByRole("dialog")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: /AI Branch/ }));
-  const dialog = await screen.findByRole("dialog");
-  expect(within(dialog).getByText("A-STICKY")).toBeInTheDocument();
-});
-
 it("一括削除の Undo は両端が残る線だけを画面に戻して件数を知らせる", async () => {
   const boardId = "board-a";
   const edge = (id: string, toPositionId: string): MapEdge => ({
@@ -820,7 +805,6 @@ describe("MapCanvas AI Branch — 確認画面の再起動", () => {
         name: i18next.t("map.menu.generateAiBranch"),
       }),
     );
-    await screen.findByRole("dialog");
   }
 
   const dialog = () => within(screen.getByRole("dialog"));
