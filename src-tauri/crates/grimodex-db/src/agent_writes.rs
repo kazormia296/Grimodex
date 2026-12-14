@@ -2885,7 +2885,6 @@ fn restore_deleted_codex_entry_from_snapshot(
     project_id: &str,
     entry_id: &str,
     journal_snapshot: &Value,
-    base_version: i64,
     replay_version: i64,
 ) -> anyhow::Result<Vec<NarrativeChangeEventInput>> {
     let entry = journal_snapshot
@@ -3035,7 +3034,7 @@ fn restore_deleted_codex_entry_from_snapshot(
         )?;
     }
     // Phase を戻してから、所有範囲の分かる写しだけを使う。
-    grimodex_core::snapshots::restore_deleted_codex_spans(conn, entry_id, entry, base_version)?;
+    grimodex_core::snapshots::restore_codex_authorship_spans(conn, entry_id, entry)?;
     for detail in &cascade.details {
         conn.execute(
             "INSERT INTO codex_detail_values
@@ -3798,7 +3797,6 @@ fn restore_renderer_codex_delete_cascade_in_tx(
         &payload.project_id,
         entry_id,
         &journal_snapshot,
-        journal.base_version,
         replay_version,
     )?;
     grimodex_core::undo_journal::advance_codex_journal_state_token(
@@ -6096,7 +6094,6 @@ fn replay_codex_delete_cascade_in_tx(
                 project_id,
                 &row.entity_id,
                 &journal_snapshot,
-                row.base_version,
                 replay_version,
             )?;
             grimodex_core::undo_journal::advance_codex_journal_state_token(

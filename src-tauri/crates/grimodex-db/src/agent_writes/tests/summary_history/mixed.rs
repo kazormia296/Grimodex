@@ -14,6 +14,22 @@ fn ui(db: &Database, patch: AgentCodexUpdatePayload, undo: Option<&Value>) -> Va
 }
 
 #[test]
+fn delete_undo_does_not_revive_body_attribution_removed_after_rename_undo() {
+    for renderer in [true, false] {
+        let (db, project) = setup_with_body();
+        let rename = ui(&db, manual(&project, 1, Some("B")), None);
+        ui(&db, manual(&project, 2, Some("A")), Some(&rename));
+        replace(&db, vec![]);
+        let deleted = delete(&db, &project, 3, renderer);
+        undo_delete(&db, &project, &deleted, renderer);
+        let restored = codex_root_and_spans(&db, ENTRY);
+        assert_eq!(restored["version"], 4);
+        assert_eq!(restored["content"], marked_body("本文"));
+        assert_eq!(rows(&db), json!([]));
+    }
+}
+
+#[test]
 fn content_cannot_start_at_sql_null() {
     let (db, _) = setup_with_body();
     db.with_conn(|conn| {

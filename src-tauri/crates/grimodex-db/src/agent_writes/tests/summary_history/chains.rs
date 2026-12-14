@@ -20,60 +20,62 @@ pub(super) fn make_legacy(db: &Database) {
 fn delete_chain(renderer: bool, legacy: bool) {
     let (db, project) = setup_with_body();
     replace(&db, vec![body_span(), span(Some(OLD))]);
-    let before = codex_spans(&db, ENTRY);
     let edit = agent_codex_update_impl(&db, patch(&project, 1, DOCUMENT)).unwrap();
-    let after = codex_spans(&db, ENTRY);
+    // 更新の写しにはあっても、削除前に消した出典は戻さない。
+    let remaining = if legacy { vec![] } else { vec![span(Some(NEW))] };
+    replace(&db, remaining.clone());
     let deleted = delete(&db, &project, 2, renderer);
     if legacy {
         make_legacy(&db);
     }
     undo_delete(&db, &project, &deleted, renderer);
-    let restored = codex_root_and_spans(&db, ENTRY);
-    replay(&db, &project, &edit, "undo").unwrap();
-    let undone = codex_root_and_spans(&db, ENTRY);
-    replay(&db, &project, &edit, "redo").unwrap();
-    let redone = codex_root_and_spans(&db, ENTRY);
-    for (root, version, summary, spans) in [
-        (restored, 3, DOCUMENT, &after),
-        (undone, 4, "元値", &before),
-        (redone, 5, DOCUMENT, &after),
-    ] {
+    let check = |version: i64, summary: &str, expected: Value| {
+        let root = codex_root_and_spans(&db, ENTRY);
         assert_eq!(root["version"], version);
         assert_eq!(root["summary"], summary);
         assert_eq!(root["content"], marked_body("本文"));
-        assert_eq!(root["authorshipSpans"], *spans);
+        assert_eq!(rows(&db), expected);
+    };
+    check(3, DOCUMENT, json!(remaining));
+    if legacy {
+        assert_conflict(&db, || replay(&db, &project, &edit, "undo"));
+        return;
     }
+    replay(&db, &project, &edit, "undo").unwrap();
+    check(4, "元値", json!([span(Some(OLD))]));
+    replay(&db, &project, &edit, "redo").unwrap();
+    check(5, DOCUMENT, json!(remaining));
 }
 
 #[test]
-fn agent_cascade_restores_body() {
+fn agent_cascade_restores_only_recorded_summary() {
     delete_chain(false, false);
 }
 
 #[test]
-fn renderer_cascade_restores_body() {
+fn renderer_cascade_restores_only_recorded_summary() {
     delete_chain(true, false);
 }
 
 #[test]
-fn legacy_agent_cascade_restores_both_lanes() {
+fn legacy_agent_cascade_does_not_borrow_either_lane() {
     delete_chain(false, true);
 }
 
 #[test]
-fn legacy_renderer_cascade_restores_both_lanes() {
+fn legacy_renderer_cascade_does_not_borrow_either_lane() {
     delete_chain(true, true);
 }
 
 #[test]
-fn cascade_uses_the_connected_before_snapshot_after_an_undo() {
+fn cascade_ignores_the_connected_before_snapshot_after_an_undo() {
     let (db, project) = setup_with_body();
-    let original = codex_spans(&db, ENTRY);
     let edit = agent_codex_update_impl(&db, patch(&project, 1, DOCUMENT)).unwrap();
     replay(&db, &project, &edit, "undo").unwrap();
+    replace(&db, vec![]);
     let deleted = delete(&db, &project, 3, true);
     undo_delete(&db, &project, &deleted, true);
-    assert_eq!(codex_spans(&db, ENTRY), original);
+    assert_eq!(rows(&db), json!([]));
     replay(&db, &project, &edit, "redo").unwrap();
     assert_eq!(codex_root_and_spans(&db, ENTRY)["version"], 5);
 }

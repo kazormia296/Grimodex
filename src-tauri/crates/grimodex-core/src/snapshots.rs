@@ -1,8 +1,5 @@
 //! Entity snapshots for undo-journal (entry fields + authorship spans).
 
-mod recovery;
-pub use recovery::restore_deleted_codex_spans;
-
 use anyhow::Context;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -289,15 +286,12 @@ pub(crate) fn restore_unknown_codex_authorship_spans(
 fn replace_codex_authorship_spans(
     conn: &Connection,
     entry_id: &str,
-    mut spans: Vec<AuthorshipSpanSnap>,
+    spans: Vec<AuthorshipSpanSnap>,
     summary: bool,
     body: bool,
 ) -> anyhow::Result<()> {
     if !summary && !body {
         return Ok(());
-    }
-    if summary && spans.iter().any(|s| s.is_summary() && s.timestamp.is_none()) {
-        recovery::recover_summary_times(conn, entry_id, &mut spans)?;
     }
     conn.execute(
         "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL
