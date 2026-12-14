@@ -61,7 +61,10 @@ impl TryFrom<StateChangeRow> for StateHistoryEntry {
         let state = serde_json::from_str(&row.state_json).map_err(|_| InvalidStateChange)?;
         let shape: serde_json::Value =
             serde_json::from_str(&row.state_json).map_err(|_| InvalidStateChange)?;
-        if !shape["first"].is_object()
+        if !shape.is_object()
+            || !shape["first"].is_object()
+            || !shape["before"].is_object()
+            || !shape["after"].is_object()
             || !shape["aliases"]
                 .as_array()
                 .is_some_and(|aliases| aliases.iter().all(|a| a.is_object()))
@@ -97,6 +100,7 @@ mod tests {
                 first: Occurrence::from_verified_quote("role.current", "s:1", "一節", "default")
                     .unwrap(),
                 aliases: vec![],
+                current_index: 0,
                 before: StateValue::Unknown {},
                 after: StateValue::Ended {},
                 start_utf16: 0,
@@ -113,11 +117,100 @@ mod tests {
 
     #[test]
     fn scene_revision_round_trips_without_reformatting_the_timestamp() {
-        for token in ["v3@2026-12-15 01:02:03", "v3@2026-12-15T01:02:03+00:00"] {
+        for token in [
+            "v3@2026-12-15 01:02:03",
+            "v3@2026-12-15 01:02:03.123",
+            "v3@2026-12-15T01:02:03.123",
+            "v3@2026-12-15T01:02:03+00:00",
+        ] {
             let mut original = entry();
             original.state.revision_token = token.into();
             let row = StateChangeRow::try_from(original.clone()).unwrap();
             assert_eq!(StateHistoryEntry::try_from(row).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_revision_timestamps() {
+        let mut row = StateChangeRow::try_from(entry()).unwrap();
+        let mut value: Value = serde_json::from_str(&row.state_json).unwrap();
+        for token in ["v3@abc", "v3@2026-13-40 99:00:00"] {
+            value["revisionToken"] = json!(token);
+            row.state_json = value.to_string();
+            assert!(StateHistoryEntry::try_from(row.clone()).is_err(), "{token}");
+        }
+    }
+
+    #[test]
+    fn rejects_positional_values_on_both_sides() {
+        let mut row = StateChangeRow::try_from(entry()).unwrap();
+        let mut value: Value = serde_json::from_str(&row.state_json).unwrap();
+        for (side, other) in [("before", "after"), ("after", "before")] {
+            value[other] = json!({"kind":"text", "text":"y"});
+            for array in [json!(["unknown"]), json!(["ended"]), json!(["text", "x"])] {
+                value[side] = array;
+                row.state_json = value.to_string();
+                assert!(
+                    StateHistoryEntry::try_from(row.clone()).is_err(),
+                    "accepted {side}: {}",
+                    value[side]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn returning_to_first_keeps_the_alias_and_occurrence_key() {
+        let initial = entry();
+        let mut row = StateChangeRow::try_from(initial.clone()).unwrap();
+        let key = row.occurrence_key.clone();
+        let alias =
+            Occurrence::from_verified_quote("role.current", "s:2", "改稿", "default").unwrap();
+        let mut value: Value = serde_json::from_str(&row.state_json).unwrap();
+        value["aliases"] = json!([alias]);
+        for (index, start, token) in [
+            (1, 4, "v1@2026-02-01T00:00:00Z"),
+            (0, 0, "v2@2026-03-01T00:00:00Z"),
+        ] {
+            value["currentIndex"] = json!(index);
+            value["startUtf16"] = json!(start);
+            value["endUtf16"] = json!(start + 2);
+            value["revisionToken"] = json!(token);
+            row.state_json = value.to_string();
+            row.version += 1;
+            let restored = StateHistoryEntry::try_from(row).unwrap();
+            assert_eq!(restored.state.first, initial.state.first);
+            assert_eq!(restored.state.aliases, std::slice::from_ref(&alias));
+            row = StateChangeRow::try_from(restored).unwrap();
+            assert_eq!(row.occurrence_key, key);
+            value = serde_json::from_str(&row.state_json).unwrap();
+            assert_eq!(value["currentIndex"], index);
+            assert_eq!(value["startUtf16"], start);
+            assert_eq!(value["endUtf16"], start + 2);
+            assert_eq!(value["revisionToken"], token);
+        }
+        value["currentIndex"] = json!(2);
+        row.state_json = value.to_string();
+        assert!(StateHistoryEntry::try_from(row).is_err());
+    }
+
+    #[test]
+    fn omitted_phase_round_trips_at_the_json_limit() {
+        let mut row = StateChangeRow::try_from(entry()).unwrap();
+        let mut value: Value = serde_json::from_str(&row.state_json).unwrap();
+        value.as_object_mut().unwrap().remove("phaseId");
+        let base = value.to_string().len();
+        for size in [MAX_STATE_JSON_BYTES - 1, MAX_STATE_JSON_BYTES] {
+            value["updatedAt"] = json!(format!(
+                "2026-01-02T00:00:00.{}Z",
+                "0".repeat(size - base - 1)
+            ));
+            row.state_json = value.to_string();
+            assert_eq!(row.state_json.len(), size);
+            let restored = StateHistoryEntry::try_from(row.clone()).unwrap();
+            let rewritten = StateChangeRow::try_from(restored.clone()).unwrap();
+            assert_eq!(rewritten.state_json.len(), size);
+            assert_eq!(StateHistoryEntry::try_from(rewritten).unwrap(), restored);
         }
     }
 
@@ -157,6 +250,7 @@ mod tests {
         corrected.state.aliases.push(
             Occurrence::from_verified_quote("role.current", "s:3", "改稿", "default").unwrap(),
         );
+        corrected.state.current_index = 1;
         corrected.state.deleted = true;
         let row = StateChangeRow::try_from(corrected.clone()).unwrap();
         assert_eq!(row.occurrence_key, key);
@@ -223,6 +317,12 @@ mod tests {
                 "accepted {value}"
             );
         };
+        let mut complete = entry().state;
+        complete.phase_id = Some("phase".into());
+        let fields = serde_json::to_value(complete).unwrap();
+        reject(Value::Array(
+            fields.as_object().unwrap().values().cloned().collect(),
+        ));
         let mut positional = original.clone();
         positional["first"] = json!([
             "role.current",
@@ -231,14 +331,25 @@ mod tests {
             "default"
         ]);
         reject(positional);
-        for side in ["before", "after"] {
+        let mut alias = original.clone();
+        alias["aliases"] = json!([[
+            "role.current",
+            "s:2",
+            original["first"]["quoteDigest"],
+            "default"
+        ]]);
+        reject(alias);
+        for field in ["currentIndex", "before", "after"] {
             let mut missing = original.clone();
-            missing.as_object_mut().unwrap().remove(side);
+            missing.as_object_mut().unwrap().remove(field);
             reject(missing);
+        }
+        for side in ["before", "after"] {
             for invalid in [
                 json!(null),
                 json!({}),
                 json!({"kind":"other"}),
+                json!({"kind":0}),
                 json!({"kind":"unknown","value":"x"}),
                 json!({"kind":"ended","text":null}),
                 json!({"kind":"text"}),
@@ -252,6 +363,8 @@ mod tests {
         }
         for (path, invalid) in [
             ("schemaVersion", json!(2)),
+            ("currentIndex", json!([0])),
+            ("currentIndex", json!(1)),
             ("before", original["after"].clone()),
             ("after", json!({"kind":"text", "text":"x".repeat(4097)})),
             ("startUtf16", json!(2)),

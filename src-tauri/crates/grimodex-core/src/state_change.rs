@@ -98,8 +98,10 @@ pub enum StateValue {
 pub struct StateChange {
     pub schema_version: u8,
     pub first: Occurrence,
-    /// 根拠の訂正順。現在の位置・版は末尾（訂正なしなら初出）に対応する。
+    /// 初出以外の照合先。以前の根拠に戻しても残す。
     pub aliases: Vec<Occurrence>,
+    /// 現在の位置・本文版が指す根拠。0 は初出、1 以降は別名の追加順。
+    pub current_index: u8,
     pub before: StateValue,
     pub after: StateValue,
     pub start_utf16: u32,
@@ -107,9 +109,18 @@ pub struct StateChange {
     pub revision_token: String,
     pub proposal_id: String,
     pub revision_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub phase_id: Option<String>,
     pub deleted: bool,
     pub updated_at: String,
+}
+
+// grimodex-db の domain_writes::parse_updated_at_instant と同じ保存形式を判定する。
+fn valid_revision_timestamp(stamp: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(stamp).is_ok()
+        || ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
+            .iter()
+            .any(|format| chrono::NaiveDateTime::parse_from_str(stamp, format).is_ok())
 }
 
 impl StateChange {
@@ -127,6 +138,7 @@ impl StateChange {
                     .parse::<i64>()
                     .is_ok_and(|v| v >= 0 && v.to_string() == version)
                     && valid_state_id(stamp)
+                    && valid_revision_timestamp(stamp)
             })
             || !valid_state_id(&self.proposal_id)
             || !valid_state_id(&self.revision_id)
@@ -137,6 +149,7 @@ impl StateChange {
             || chrono::DateTime::parse_from_rfc3339(&self.updated_at).is_err()
             || self.before == self.after
             || self.aliases.len() > 32
+            || usize::from(self.current_index) > self.aliases.len()
         {
             return Err(InvalidStateChange);
         }
@@ -166,11 +179,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scene_revision_keeps_the_stored_timestamp_opaque() {
+    fn scene_revision_validates_the_stored_timestamp_without_reformatting() {
         let mut change = StateChange {
             schema_version: 1,
             first: Occurrence::from_verified_quote("role.current", "s", "q", "default").unwrap(),
             aliases: vec![],
+            current_index: 0,
             before: StateValue::Unknown {},
             after: StateValue::Ended {},
             start_utf16: 0,
@@ -185,10 +199,16 @@ mod tests {
         change.validate().unwrap();
         change.revision_token = "v3@2026-12-15T01:02:03+00:00".into();
         change.validate().unwrap();
-        change.revision_token = format!("v0@{}", "x".repeat(253));
+        change.revision_token = format!("v0@2026-12-15 01:02:03.{}", "0".repeat(233));
+        assert_eq!(change.revision_token.len(), 256);
         change.validate().unwrap();
-        change.revision_token.push('x');
+        change.revision_token.push('0');
+        assert_eq!(change.revision_token.len(), 257);
         assert!(change.validate().is_err());
+        for prefix in ["v", "v-1", "v01", "v+1", "3"] {
+            change.revision_token = format!("{prefix}@2026-12-15 01:02:03");
+            assert!(change.validate().is_err(), "accepted {prefix}");
+        }
         for token in [
             "v3@", "v@t", "v-1@t", "v01@t", "v+1@t", "3@t", "v3", "v3@ t", "v3@t　", "v3@a\nb",
         ] {
