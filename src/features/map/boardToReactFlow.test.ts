@@ -70,6 +70,7 @@ describe("boardToReactFlow", () => {
       style: "solid",
       color: "blue",
       direction: "none",
+      forwardLabel: "",
       backwardLabel: "",
     });
     const build = (userEdges: ReturnType<typeof edge>[]) =>
@@ -132,18 +133,21 @@ describe("boardToReactFlow", () => {
       },
     );
 
-    it("裏の名前があれば組全体を 64px 間隔にする", () => {
-      const edges = build([
-        edge("a"),
-        { ...edge("b"), backwardLabel: "裏" },
-        edge("c"),
-      ]);
-      expect(edges.slice(1).map((e) => e.data?.bend)).toEqual([
-        -64,
-        undefined,
-        64,
-      ]);
-    });
+    it.each([
+      { label: {}, spacing: 32 },
+      { label: { forwardLabel: "表" }, spacing: 64 },
+      { label: { backwardLabel: "裏" }, spacing: 64 },
+    ])(
+      "中央の線が $label なら組全体を $spacing px 間隔にする",
+      ({ label, spacing }) => {
+        const edges = build([edge("a"), { ...edge("b"), ...label }, edge("c")]);
+        expect(edges.slice(1).map((e) => e.data?.bend)).toEqual([
+          -spacing,
+          undefined,
+          spacing,
+        ]);
+      },
+    );
 
     it("10 本でも全幅を 128px に収める", () => {
       const edges = build(

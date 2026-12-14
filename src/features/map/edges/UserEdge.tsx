@@ -20,8 +20,10 @@ import {
   bendControlPoints,
   bezierAt,
   cubicPath,
+  getBackwardPlaceholderPos,
   getBezierControlPoints,
   getLabelPos,
+  LABEL_HIT_AREA,
   type ControlPoints,
   type Pt,
 } from "./labelGeometry";
@@ -63,6 +65,7 @@ function InlineLabel({
   anchorY,
   controlPoints,
   outwardHint,
+  offsetPlaceholder,
   selected,
   field,
   participantId,
@@ -76,6 +79,7 @@ function InlineLabel({
   anchorY: number;
   controlPoints: ControlPoints;
   outwardHint: Pt;
+  offsetPlaceholder?: boolean;
   selected: boolean;
   field: "forwardLabel" | "backwardLabel";
   participantId: string;
@@ -186,14 +190,11 @@ function InlineLabel({
   }, [editing]);
 
   const hasText = typeof value === "string" && value.length > 0;
-  // Push the label off the curve only when it carries real text — placeholders
-  // and the hover hit-area stay anchored at the bezier midpoint so the user
-  // can find them where the edge is.
-  const useOffset = hasText;
+  // Only text needs measuring. The placeholder hit area has a fixed size.
 
   useLayoutEffect(() => {
     const el = measureRef.current;
-    if (!el || !useOffset) {
+    if (!el || !hasText) {
       setSize(null);
       return;
     }
@@ -204,11 +205,19 @@ function InlineLabel({
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [useOffset, value, editing]);
+  }, [hasText, value, editing]);
 
   let cx = anchorX;
   let cy = anchorY;
-  if (useOffset && size) {
+  if (offsetPlaceholder && !hasText && !editing) {
+    const pos = getBackwardPlaceholderPos(
+      controlPoints,
+      outwardHint,
+      LABEL_PADDING,
+    );
+    cx = pos.x;
+    cy = pos.y;
+  } else if (hasText && size) {
     const { p0, p1, p2, p3 } = controlPoints;
     const pos = getLabelPos(
       p0,
@@ -297,8 +306,7 @@ function InlineLabel({
         <div
           style={{
             position: "relative",
-            width: 80,
-            height: 32,
+            ...LABEL_HIT_AREA,
             cursor: "text",
           }}
         >
@@ -381,8 +389,7 @@ export const UserEdge = memo(function UserEdge({
   // The backward「＋ラベル」affordance only appears once the forward label
   // exists, so a labelless edge surfaces a single "＋ラベル" entry point.
   // Parallel rendering kicks in only after the backward label actually has
-  // text — otherwise the backward affordance rides the single line with the
-  // legacy Y-offset stacking.
+  // text — otherwise the backward affordance shares the single curve.
   const showBackwardSlot = forwardHasText || backwardHasText;
   const parallel = backwardHasText;
 
@@ -568,6 +575,7 @@ export const UserEdge = memo(function UserEdge({
             anchorY={back.y}
             controlPoints={back.control}
             outwardHint={backwardHint}
+            offsetPlaceholder={!parallel && bend !== 0}
             selected={!!selected}
             field="backwardLabel"
             participantId={`map-edge-label:${id}:backwardLabel`}

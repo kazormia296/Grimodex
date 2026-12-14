@@ -101,6 +101,29 @@ describe("UserEdge — 同じ節点を結ぶ曲線", () => {
     expect(anchor.style.transform).toMatch(/translate\(35px,\s*65px\)/);
   });
 
+  it.each([-1, 1, 0])(
+    "裏の空枠は曲がりの反対側、曲げなければ中央 (符号 %i)",
+    (sign) => {
+      const data = {
+        forwardLabel: "表",
+        ...(sign && { bend: sign * 15 * Math.SQRT2 }),
+      };
+      render(<UserEdge {...makeProps({ data, selected: true })} />);
+      const wrapper = screen
+        .getByRole("button")
+        .closest<HTMLElement>("div.nodrag")!;
+      const [, x, y] = wrapper.style.transform
+        .match(/translate\(([-.\d]+)px,\s*([-.\d]+)px\)/)!
+        .map(Number);
+      if (!sign) {
+        expect([x, y]).toEqual([50, 50]);
+      } else {
+        // 中点は (50 − 15s, 50 + 15s)。80×32 の枠全体が反対側にある。
+        expect(sign * (x - y) + 30).toBeGreaterThan(40 + 16);
+      }
+    },
+  );
+
   it("表裏の筋は各端点を保ち、両方を同じ向きに曲げる", () => {
     const data = {
       forwardLabel: "表",
