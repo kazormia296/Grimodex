@@ -241,10 +241,10 @@ interface CodexState {
       timelapseDocument?: TimelapseDocumentRef;
     },
   ) => Promise<VersionedSaveOutcome>;
-  /** 開いた行（保持時は読み直した行）を基準に、種別と指定された概要を一度に保存する。 */
+  /** 開いた行（保持時は読み直した行）を基準に、種別・概要の指定された欄だけを保存する。 */
   saveTypeAndSummary: (
     id: string,
-    edits: { type: string; summary?: string },
+    edits: { type?: string; summary?: string },
     seen: TypeAndSummarySeen,
     keep?: boolean,
   ) => Promise<
@@ -734,10 +734,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       getCurrentProjectId,
     );
     const { projectId } = authority;
-    const patch =
-      edits.summary === undefined
-        ? { type: edits.type }
-        : { type: edits.type, summary: edits.summary };
+    const patch: typeof edits = {};
+    if (edits.type !== undefined) patch.type = edits.type;
+    if (edits.summary !== undefined) patch.summary = edits.summary;
     let outcome;
     try {
       const save = runAuthoritativeMutation(authority, async () => {
@@ -749,9 +748,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           const { version, type, summary } = row;
           seen = { version, type, summary };
         }
-        const typeChanged = edits.type !== seen.type;
+        const typeChanged =
+          patch.type !== undefined && patch.type !== seen.type;
         const summaryChanged =
-          edits.summary !== undefined && edits.summary !== (seen.summary ?? "");
+          patch.summary !== undefined && patch.summary !== (seen.summary ?? "");
         if (!typeChanged && !summaryChanged) {
           return { status: "saved", seen } as const;
         }
@@ -786,9 +786,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const { updated, seen, typeChanged, summaryChanged } = outcome.value;
     const version = writtenVersionOf(updated);
     const { type, summary } =
-      updated.version === version
-        ? updated
-        : { type: edits.type, summary: edits.summary ?? seen.summary };
+      updated.version === version ? updated : { ...seen, ...patch };
     const nextSeen = { version, type, summary };
     const saved = { status: "saved", seen: nextSeen } as const;
 
@@ -819,11 +817,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const changedPatch: StructuralPatch = {};
     const undoPatch: StructuralPatch = {};
     if (typeChanged) {
-      changedPatch.type = edits.type;
+      changedPatch.type = patch.type;
       undoPatch.type = seen.type;
     }
     if (summaryChanged) {
-      changedPatch.summary = edits.summary;
+      changedPatch.summary = patch.summary;
       undoPatch.summary = seen.summary;
     }
 

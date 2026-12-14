@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 
 interface Seen {
   version: number;
@@ -22,8 +23,8 @@ export interface PhoneCodexEntryType {
 }
 
 export interface PhoneCodexEntryEdits {
-  type: string;
-  summary: string;
+  type?: string;
+  summary?: string;
 }
 
 interface Props {
@@ -84,7 +85,7 @@ export function PhoneCodexNavigator({
     setSeen(current && seenOf(current));
     setConflict(false);
     setTypeDraft(current?.type ?? "");
-    setSummaryDraft(current?.summary ?? "");
+    setSummaryDraft(summaryDisplay(current?.summary));
     setSaving(false);
     setSaveError(false);
     return () => {
@@ -97,16 +98,20 @@ export function PhoneCodexNavigator({
     if (readOnly && action !== "reload") return;
     if (conflict && action === "save") return;
     const entryId = selected.id;
-    const edits = {
-      type: typeDraft,
-      summary: summaryDraft.trim(),
-    };
+    setSaveError(false);
+    const edits: PhoneCodexEntryEdits = {};
+    if (action !== "reload") {
+      if (typeDraft !== seen.type) edits.type = typeDraft;
+      if (summaryDraft !== summaryDisplay(seen.summary)) {
+        edits.summary = summaryDraft;
+      }
+      if (edits.type === undefined && edits.summary === undefined) return;
+    }
     const requestGeneration = saveGenerationRef.current + 1;
     saveGenerationRef.current = requestGeneration;
     savingRef.current = true;
     setSaving(true);
     setReloading(action === "reload");
-    setSaveError(false);
     const isCurrent = () =>
       saveGenerationRef.current === requestGeneration &&
       selectedIdRef.current === entryId;
@@ -117,7 +122,7 @@ export function PhoneCodexNavigator({
         if (!row) return setSaveError(true);
         setSeen(seenOf(row));
         setTypeDraft(row.type);
-        setSummaryDraft(row.summary ?? "");
+        setSummaryDraft(summaryDisplay(row.summary));
         setConflict(false);
         return;
       }
@@ -127,8 +132,8 @@ export function PhoneCodexNavigator({
       if (result.status === "failed") return setSaveError(true);
       setSeen(result.seen);
       setConflict(false);
-      setTypeDraft(edits.type);
-      setSummaryDraft(edits.summary);
+      setTypeDraft(edits.type ?? result.seen.type);
+      setSummaryDraft(edits.summary ?? summaryDisplay(result.seen.summary));
     } catch {
       if (isCurrent()) setSaveError(true);
     } finally {

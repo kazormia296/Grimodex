@@ -602,7 +602,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
     updateCodexEntry.mockResolvedValueOnce(undefined);
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     expect(await screen.findByRole("alert")).toBeInTheDocument();
-    const edits = { type: "character", summary: "新しい要約" };
+    const edits = { summary: " 新しい要約 " };
     expect(updateCodexEntry).toHaveBeenCalledWith(
       "project-mobile",
       entry.id,
@@ -714,8 +714,50 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       act(() => useCodexStore.setState({ entries, selectedEntry } as never));
     }
 
-    it("種別だけを編集して版が競合したら、保持後の Undo で外の概要に戻せる", async () => {
-      const outside = { ...initial, summary: "外の変更", version: 2 };
+    const markedSummary = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text: "甲",
+              marks: [{ type: "authorship", attrs: { source: "human" } }],
+            },
+          ],
+        },
+      ],
+    });
+
+    it.each([
+      [" 甲\r\n乙 ", " 甲\n乙 "],
+      [markedSummary, "甲"],
+    ])(
+      "概要を平文で開き、種別だけの保存では生値を変えない (%#)",
+      async (raw, plain) => {
+        row = { ...initial, id: "plain", summary: raw };
+        refreshList(row);
+        expect(summary()).toHaveValue(plain);
+        changeType("location");
+        write.release();
+        await click("保存");
+        expect(getCodexEntry).not.toHaveBeenCalled();
+        expect(updateCodexEntry).toHaveBeenCalledOnce();
+        expect(updateCodexEntry.mock.calls[0][2]).toStrictEqual({
+          type: "location",
+        });
+        expect(row).toMatchObject({
+          type: "location",
+          summary: raw,
+          version: 2,
+        });
+        expect(summary()).toHaveValue(plain);
+      },
+    );
+
+    it("種別だけを保持すると外の概要に追従し、Undo でもその生値を保つ", async () => {
+      const outside = { ...initial, summary: markedSummary, version: 2 };
       row = outside;
       refreshList(row);
       changeType("location");
@@ -728,8 +770,14 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       await click(keep);
       expectRead();
       expect(updateCodexEntry).toHaveBeenCalledTimes(2);
-      expect(row).toEqual({ ...initial, type: "location", version: 3 });
+      expect(row).toEqual({ ...outside, type: "location", version: 3 });
+      expect(summary()).toHaveValue("甲");
+      await click("保存");
+      expect(updateCodexEntry).toHaveBeenCalledTimes(2);
       await act(async () => useGlobalHistoryStore.getState().undo());
+      expect(updateCodexEntry.mock.calls[2][2]).toStrictEqual({
+        type: initial.type,
+      });
       expect(row).toEqual({ ...outside, version: 4 });
     });
 
@@ -738,10 +786,15 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       edit(initial.summary);
       expect(button("保存")).toBeDisabled();
       fireEvent.submit(button("保存").closest("form")!);
+      await click(keep);
       expect(getCodexEntry).not.toHaveBeenCalled();
       expect(updateCodexEntry).not.toHaveBeenCalled();
       expect(button(keep)).toBeEnabled();
       expect(screen.getByRole("alert")).toBeInTheDocument();
+      read.release();
+      await click(reload);
+      expect(summary()).toHaveValue(row.summary);
+      expect(screen.queryByRole("alert")).toBeNull();
     });
 
     it("登録済みの種別を選んでも元の未登録の種別に戻せる", () => {
@@ -768,7 +821,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       expect(updateCodexEntry).toHaveBeenCalledExactlyOnceWith(
         initial.projectId,
         initial.id,
-        { type: initial.type, summary: "下書き" },
+        { summary: " 下書き " },
         { baseVersion: initial.version, preexistingDraft: true },
       );
       expect(screen.getByRole("alert")).toHaveTextContent(
@@ -794,7 +847,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       expect(button("保存中…")).toBeDisabled();
       await act(async () => write.release());
       await drain;
-      expect(row.summary).toBe("下書き");
+      expect(row.summary).toBe(" 下書き ");
       expect(drained).toHaveBeenCalledOnce();
       expect(row.version).toBe(2);
       refreshList(initial);
@@ -831,6 +884,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       "同じ版では生値を照合せず、編集した場合だけ保存する: %o（編集: %s）",
       async (change, dirty) => {
         row = { ...initial, ...change };
+        const expected = { ...initial, type: row.type };
         if (dirty) edit("下書き");
         write.release();
         await click("保存");
@@ -838,9 +892,9 @@ describe("ConnectedMobileWorkspaceSurface", () => {
         expect(updateCodexEntry).toHaveBeenCalledTimes(dirty ? 1 : 0);
         expect(screen.queryByRole("alert")).toBeNull();
         if (!dirty) return expect(row).toEqual({ ...initial, ...change });
-        expect(row).toEqual({ ...initial, summary: "下書き", version: 2 });
+        expect(row).toEqual({ ...expected, summary: "下書き", version: 2 });
         await act(async () => useGlobalHistoryStore.getState().undo());
-        expect(row).toEqual({ ...initial, version: 3 });
+        expect(row).toEqual({ ...expected, version: 3 });
       },
     );
 
@@ -866,7 +920,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
         expect(updateCodexEntry).toHaveBeenCalledExactlyOnceWith(
           initial.projectId,
           initial.id,
-          { type: "custom", summary: "下書き" },
+          { summary: " 下書き " },
           { baseVersion: 3, preexistingDraft: true },
         );
         expectRead();
@@ -875,20 +929,27 @@ describe("ConnectedMobileWorkspaceSurface", () => {
           expect(button(keep)).toBeEnabled();
           expect(summary()).toHaveValue(" 下書き ");
         } else {
-          expect(row.summary).toBe("下書き");
+          expect(row).toMatchObject({ type: "outside", summary: " 下書き " });
+          expect(screen.getByRole("combobox")).toHaveValue("outside");
           expect(screen.queryByRole("alert")).toBeNull();
+          await act(async () => useGlobalHistoryStore.getState().undo());
+          expect(updateCodexEntry.mock.calls[1][2]).toStrictEqual({
+            summary: "外の変更",
+          });
+          expect(row.type).toBe("outside");
         }
       },
     );
 
     it.each([
-      [keep, initial.type, "下書き"],
-      [reload, "new", " 最新 "],
+      [keep, "outside", " 下書き ", " 下書き "],
+      [reload, "new", " 最新 ", " 最新 "],
+      [reload, "new", markedSummary, "甲"],
     ])(
-      "%s で書かずに帯を閉じ、次は読んだ版で保存する",
-      async (action, type, value) => {
+      "%s で書かずに帯を閉じ、次は読んだ版で保存する (%#)",
+      async (action, type, raw, value) => {
         await conflict();
-        row = { ...initial, version: 3, type, summary: value };
+        row = { ...initial, version: 3, type, summary: raw };
         const save = button("保存");
         await click(action);
         expect(save).toBeDisabled();

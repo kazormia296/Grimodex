@@ -848,7 +848,11 @@ describe("codexStore", () => {
       );
     });
 
-    it.each([{ type: "location", summary: "新要約" }, { type: "location" }])(
+    it.each([
+      { type: "location", summary: "新要約" },
+      { type: "location" },
+      { summary: "新要約" },
+    ])(
       "読み直した行が先の版なら書いた版と送った値を返す: %o",
       async (edits) => {
         const seen = { version: 3, type: "character", summary: "旧要約" };
