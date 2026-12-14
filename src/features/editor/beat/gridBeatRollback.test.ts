@@ -43,6 +43,33 @@ afterEach(() => {
   useTreeStore.setState(useTreeStore.getInitialState(), true);
 });
 
+it.each([
+  ["書換え", "Grid"],
+  ["空文字の削除", ""],
+])(
+  "追加欄の再保存で番号が重複していれば変更前に拒否する（%s）",
+  async (_, text) => {
+    const other = beat("b2", "別の文");
+    other.content[0].marks = [
+      { type: "authorship", attrs: { source: "human" } },
+    ];
+    const loaded = [target, other];
+    store.setBeats("s1", loaded, "load");
+    const notified = vi.fn();
+    store.subscribe("s1", notified);
+    const save = vi
+      .spyOn(api, "saveSceneBeatsOnly")
+      .mockRejectedValue(new Error("disk full"));
+
+    await expect(
+      saveUnplacedBeatDraftFromGrid("s1", "b2", text),
+    ).rejects.toThrow("Grid Beat edit target is unavailable: b2");
+    expect(store.getBeats("s1")).toBe(loaded);
+    expect(notified).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  },
+);
+
 it("別の行の表示を作れなくても保存の例外をそのまま返す", async () => {
   const broken = { ...beat("b1", ""), content: [null] };
   vi.mocked(api.loadSceneFull).mockResolvedValueOnce({
@@ -57,9 +84,10 @@ it("別の行の表示を作れなくても保存の例外をそのまま返す"
     error,
   );
   expect(store.getBeats("s1")).toEqual([broken]);
+  expect(useTreeStore.getState().setNodePreview).not.toHaveBeenCalled();
   expect(useTreeStore.getState().nodePreviews.s1).toMatchObject({
-    unplaced: null,
-    unplacedBeatIds: [],
+    unplaced: '["仮"]',
+    unplacedBeatIds: ["b2"],
   });
 });
 
@@ -83,9 +111,10 @@ it("戻しの同期通知で表示を作れなくても保存の例外をその�
     error,
   );
   expect(store.getBeats("s1")).toEqual([...rows.slice(1), broken]);
+  expect(useTreeStore.getState().setNodePreview).not.toHaveBeenCalled();
   expect(useTreeStore.getState().nodePreviews.s1).toMatchObject({
-    unplaced: null,
-    unplacedBeatIds: [],
+    unplaced: '["仮"]',
+    unplacedBeatIds: ["b2"],
   });
 });
 
@@ -135,15 +164,31 @@ describe.each([
   }
 
   if (text) {
-    it("同じ本文を持つ別番号の複製だけが残れば通知しない", async () => {
+    const name =
+      operation === "追加"
+        ? "同じ本文を持つ別番号の複製だけが残れば通知しない"
+        : "同じ本文を持つ別番号の複製を残し元の行を戻して通知する";
+    it(name, async () => {
       const notified = vi.fn();
       await failSave(() => {
         store.addBeat("s1", { ...store.getBeats("s1")[1], id: "copy" });
         store.removeBeat("s1", "b2");
         store.subscribe("s1", notified);
       });
-      expect(store.getBeats("s1")).toEqual([first, beat("copy", "Grid")]);
-      expect(notified).not.toHaveBeenCalled();
+      expect(store.getBeats("s1")).toEqual([...original, beat("copy", "Grid")]);
+      expect(notified).toHaveBeenCalledTimes(operation === "追加" ? 0 : 1);
+    });
+  }
+
+  if (operation !== "追加") {
+    it("読込みで消えた行だけを出典付きで元の位置に戻す", async () => {
+      const loaded = [beat("b1", "読込後"), beat("external", "外部")];
+      await failSave(() => store.setBeats("s1", loaded, "load"));
+      expect(store.getBeats("s1")).toEqual([loaded[0], target, loaded[1]]);
+      expect(useTreeStore.getState().nodePreviews.s1).toMatchObject({
+        unplaced: '["読込後","元","外部"]',
+        unplacedBeatIds: ["b1", "b2", "external"],
+      });
     });
   }
 

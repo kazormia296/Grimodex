@@ -19,6 +19,7 @@ import {
   placeBeatAtEnd,
   unplaceBeat,
 } from "@/features/editor/beat/beatOperations";
+import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
 import {
   useUnplacedBeatsStore,
   type UnplacedBeat,
@@ -174,7 +175,8 @@ export function useBeatDragDrop({
         const beat = active.data.current?.beat as UnplacedBeat | undefined;
         const dragSceneId = active.data.current?.sceneId as string | undefined;
         if (beat && dragSceneId) {
-          placeBeatAtEnd(ed, dragSceneId, beat);
+          if (!isGridBeatMutationRunning(dragSceneId))
+            placeBeatAtEnd(ed, dragSceneId, beat);
           return;
         }
         // Placed beat → move within document via pointer position

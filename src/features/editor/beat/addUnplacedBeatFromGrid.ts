@@ -39,8 +39,8 @@ export function revertGridBeat(
       beat === written ? original : { ...beat, content: original.content },
     ];
   });
-  // 削除の戻し。読込みがこの番号を持ってきていれば、そちらを残す。
-  if (!written && original && !current.some((beat) => beat?.id === beatId)) {
+  // 行が無くなっていれば（削除の失敗、読込み）元の位置へ戻す。番号があれば今の行を残す。
+  if (original && !current.some((beat) => beat?.id === beatId)) {
     next.splice(prevBeats.indexOf(original), 0, original);
     changed = true;
   }
@@ -59,8 +59,8 @@ export function revertGridBeat(
   try {
     preview = buildUnplacedBeatPreview(next);
   } catch {
-    // 不正な行で保存の例外を覆わない。保存側の deriveUnplacedPreview と揃える。
-    preview = buildUnplacedBeatPreview([]);
+    // 不正な行で保存の例外を覆わない。表示は書き換えない。
+    return;
   }
   const { unplacedBeatPreview: unplaced, unplacedBeatIds } = preview;
   useTreeStore
@@ -137,6 +137,9 @@ export async function saveUnplacedBeatDraftFromGrid(
     const prevBeats = store.getBeats(sceneId);
     const trimmed = text.trim();
     const existing = prevBeats.find((beat) => beat.id === beatId);
+    if (prevBeats.filter((beat) => beat.id === beatId).length > 1) {
+      throw new Error(`Grid Beat edit target is unavailable: ${beatId}`);
+    }
 
     if (!trimmed) {
       if (!existing) return;
