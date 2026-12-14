@@ -349,7 +349,7 @@ export function ChatInput({
   const [abChat, setAbChat] = useState<{
     basePrompt: string;
     userDraft: string;
-    mentionedSceneIds: string[];
+    promptOptions: NonNullable<Parameters<typeof buildPromptForCopy>[1]>;
     projectId: string;
     isConversationCurrent: () => boolean;
     draftDoc: Editor["state"]["doc"];
@@ -953,15 +953,16 @@ export function ChatInput({
     const draftDoc = editor.state.doc;
     const commandId = pendingCommandRef.current;
     try {
-      const prompt = await buildPromptForCopy(markdown, {
+      const promptOptions = {
         mentionedSceneIds,
         mentionedCodexIds,
         commandInstruction: buildPendingCommandInstruction(commandId),
-      });
+      };
+      const prompt = await buildPromptForCopy(markdown, promptOptions);
       setAbChat({
         basePrompt: prompt,
         userDraft: markdown,
-        mentionedSceneIds: mentionedSceneIds ?? [],
+        promptOptions,
         projectId,
         isConversationCurrent,
         draftDoc,
@@ -993,7 +994,7 @@ export function ChatInput({
       const ok = await appendAdoptedAbTurn({
         userDraft: current.userDraft,
         basePrompt: current.basePrompt,
-        mentionedSceneIds: current.mentionedSceneIds,
+        mentionedSceneIds: current.promptOptions.mentionedSceneIds ?? [],
         assistantText: text,
         model,
       });
@@ -1298,6 +1299,10 @@ export function ChatInput({
           }}
           projectId={abChat.projectId}
           basePrompt={abChat.basePrompt}
+          rebuildPrompt={() =>
+            buildPromptForCopy(abChat.userDraft, abChat.promptOptions)
+          }
+          isConversationCurrent={abChat.isConversationCurrent}
           beforeAdopt={
             AGENT_RUN_NOTIFY_ENABLED
               ? (targetIsCurrent) => {
