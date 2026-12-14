@@ -63,6 +63,7 @@ export function PhoneCodexNavigator({
   const [seen, setSeen] = useState<Seen | null>(null);
   const [conflict, setConflict] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [saveError, setSaveError] = useState(false);
   const isControlled = selectedEntryId !== undefined;
   const selectedId = isControlled ? selectedEntryId : localSelectedId;
@@ -104,6 +105,7 @@ export function PhoneCodexNavigator({
     saveGenerationRef.current = requestGeneration;
     savingRef.current = true;
     setSaving(true);
+    setReloading(action === "reload");
     setSaveError(false);
     const isCurrent = () =>
       saveGenerationRef.current === requestGeneration &&
@@ -258,7 +260,7 @@ export function PhoneCodexNavigator({
                   saving || conflict || readOnly || !onSaveEntry || !typeDraft
                 }
               >
-                {saving
+                {saving && !reloading
                   ? t("mobileWorkspace.surfaces.codex.saving")
                   : t("mobileWorkspace.surfaces.codex.save")}
               </button>

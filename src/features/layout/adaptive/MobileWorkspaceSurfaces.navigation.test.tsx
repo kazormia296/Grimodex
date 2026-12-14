@@ -791,6 +791,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       expect(getCodexEntry).not.toHaveBeenCalled();
       expect(updateCodexEntry).toHaveBeenCalledOnce();
       expect(drained).not.toHaveBeenCalled();
+      expect(button("保存中…")).toBeDisabled();
       await act(async () => write.release());
       await drain;
       expect(row.summary).toBe("下書き");
@@ -888,7 +889,12 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       async (action, type, value) => {
         await conflict();
         row = { ...initial, version: 3, type, summary: value };
+        const save = button("保存");
         await click(action);
+        expect(save).toBeDisabled();
+        expect(save).toHaveAccessibleName(
+          action === reload ? "保存" : "保存中…",
+        );
         await act(async () => read.release());
         expectRead();
         expect(updateCodexEntry).not.toHaveBeenCalled();
@@ -896,8 +902,9 @@ describe("ConnectedMobileWorkspaceSurface", () => {
         expect(screen.getByRole("combobox")).toHaveValue(type);
         expect(screen.queryByRole("alert")).toBeNull();
         edit("次");
-        write.release();
         await click("保存");
+        expect(button("保存中…")).toBeDisabled();
+        await act(async () => write.release());
         expect(row).toMatchObject({ type, summary: "次", version: 4 });
       },
     );
