@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+
+use grimodex_core::narrative_object_identity::ObjectIdentityKind;
 use grimodex_db::narrative_extraction::maintenance_contracts::bundled_dependency_producer_registry;
 use serde_json::Value;
 
@@ -39,7 +42,8 @@ fn declared_producers_exist_and_use_the_allowed_kind() {
 }
 
 #[test]
-fn key_templates_match_entity_relation_source_identity_formats() {
+fn declared_objects_and_identity_kinds_match_in_both_directions() {
+    let mut declared = HashSet::new();
     let declarations: Value = serde_json::from_str(DECLARATIONS).expect("declarations JSON");
     let entries = declarations
         .get("entries")
@@ -52,19 +56,38 @@ fn key_templates_match_entity_relation_source_identity_formats() {
             .and_then(Value::as_array)
             .expect("objects")
     }) {
-        let (prefix, source_format) = match object.get("materialKind").and_then(Value::as_str) {
-            Some("entity") => ("codex:", "format!(\"codex:{}\""),
-            Some("relation") => ("codex-relation:", "format!(\"codex-relation:{}\""),
-            other => panic!("unexpected materialKind: {other:?}"),
-        };
-        let key_template = object
-            .get("keyTemplate")
-            .and_then(Value::as_str)
-            .expect("keyTemplate");
+        let material = object["materialKind"].as_str().expect("materialKind");
+        let kind = ObjectIdentityKind::ALL
+            .into_iter()
+            .find(|kind| kind.material_kind() == material)
+            .unwrap_or_else(|| panic!("no ObjectIdentityKind for materialKind: {material}"));
+        assert!(declared.insert(kind), "duplicate materialKind: {material}");
+
+        let template = object["keyTemplate"].as_str().expect("keyTemplate");
+        let (prefix, slot) = template.split_once('{').expect("keyTemplate placeholder");
+        assert_eq!(prefix, kind.key_prefix(), "keyTemplate: {template}");
+        let name = slot
+            .strip_suffix('}')
+            .expect("closing brace in keyTemplate");
         assert!(
-            key_template.starts_with(prefix),
-            "unexpected keyTemplate: {key_template}"
+            !name.is_empty() && !name.contains(['{', '}']),
+            "unexpected keyTemplate: {template}"
         );
+        assert_eq!(kind.key("x1"), format!("{prefix}x1"));
+    }
+
+    for kind in ObjectIdentityKind::ALL {
+        assert!(
+            declared.contains(&kind),
+            "missing declaration for materialKind: {}",
+            kind.material_kind()
+        );
+    }
+}
+
+#[test]
+fn entity_relation_index_uses_the_expected_identity_formats() {
+    for source_format in ["format!(\"codex:{}\"", "format!(\"codex-relation:{}\""] {
         assert!(
             ENTITY_RELATION_INDEX_SOURCE.contains(source_format),
             "index source is missing {source_format}"
