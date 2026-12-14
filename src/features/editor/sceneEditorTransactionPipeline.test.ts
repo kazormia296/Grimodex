@@ -197,6 +197,7 @@ describe("handleSceneEditorTransaction", () => {
     expect(tab.setPreview).toHaveBeenCalledWith("scene-1", {
       placed: null,
       unplaced: JSON.stringify(["first beat"]),
+      unplacedBeatIds: ["beat-1"],
     });
   });
 
