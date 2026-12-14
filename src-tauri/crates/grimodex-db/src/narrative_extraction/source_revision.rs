@@ -760,6 +760,17 @@ fn load_scene_canonical_text(
                 "NEX_SOURCE_KEY_INVALID: scene-body sourceKey must be project:scene:<id>"
             )
         })?;
+    let content = load_scene_storage_by_id(conn, project_id, scene_id)?;
+    Ok(change_feed::scene_canonical_text(&content))
+}
+
+/// Shared by stale-source re-anchoring and explicit quote verification only.
+/// The stored body must stay local to the Native check.
+pub(super) fn load_scene_storage_by_id(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> anyhow::Result<String> {
     let content: Option<String> = conn
         .query_row(
             "SELECT content
@@ -772,7 +783,7 @@ fn load_scene_canonical_text(
     let Some(content) = content else {
         anyhow::bail!("NEX_SOURCE_MISSING: scene '{scene_id}' was not found");
     };
-    Ok(change_feed::scene_canonical_text(&content))
+    Ok(content)
 }
 
 fn is_source_missing_error(error: &anyhow::Error) -> bool {
@@ -788,7 +799,7 @@ fn is_source_stale_error(error: &anyhow::Error) -> bool {
 /// tokens that do not follow this shape -- snapshot-document, codex-catalog,
 /// narrative-artifact, and evidence-anchor all encode digests instead, and
 /// are left for a future kind-specific extension rather than guessed at.
-fn parse_leading_version(token: &str) -> Option<i64> {
+pub(super) fn parse_leading_version(token: &str) -> Option<i64> {
     let rest = token.strip_prefix('v')?;
     let (digits, _) = rest.split_once('@')?;
     digits.parse::<i64>().ok()
@@ -850,6 +861,14 @@ fn resolve_scene_body(
                 "NEX_SOURCE_KEY_INVALID: scene-body sourceKey must be project:scene:<id>"
             )
         })?;
+    resolve_scene_body_by_id(conn, project_id, scene_id)
+}
+
+pub(super) fn resolve_scene_body_by_id(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> anyhow::Result<CurrentSourceRevision> {
     let row: Option<(i64, String)> = conn
         .prepare_cached(
             "SELECT version, updated_at

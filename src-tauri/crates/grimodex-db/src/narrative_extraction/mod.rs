@@ -203,6 +203,7 @@ pub use material_membership_root::{
 mod models;
 mod nir_feed_canonical;
 mod phase_operations;
+mod phase_review;
 mod phase_snapshots;
 mod phase_undo;
 mod plot_thread_operations;
