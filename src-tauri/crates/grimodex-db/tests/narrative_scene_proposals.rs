@@ -679,6 +679,170 @@ fn same_answer(item: &SceneProposalItem, project: &str, event: &str) -> AppendDe
     }
 }
 
+fn different_answer(item: &SceneProposalItem, project: &str, ids: Value) -> AppendDecisionPayload {
+    AppendDecisionPayload {
+        project_id: project.into(),
+        run_id: item.run_id.clone(),
+        proposal_id: item.proposal_id.clone(),
+        revision_id: item.revision_id.clone(),
+        decision: "approved".into(),
+        decision_json: Some(
+            json!({"probableDuplicateChoice":"create-as-new", "differentEventIds":ids}),
+        ),
+        created_by: None,
+    }
+}
+
+#[test]
+fn different_answer_after_import_is_forgotten_on_delete_even_after_reapproval() {
+    use grimodex_db::agent_writes::{
+        agent_event_delete_with_authority_impl, agent_undo_journal_impl,
+    };
+    use grimodex_db::narrative_extraction::{
+        narrative_extraction_reapprove_applied_proposals, ChronicleBulkApproveTarget,
+        ReapproveAppliedProposalsPayload,
+    };
+    let fixture = Fixture::reviewed_child();
+    let db = fixture.db();
+    enable_manual_apply(&db);
+    let project = fixture.project();
+    let title = "門が開いた";
+    insert_event(&db, project, "E", title);
+    let page = list(&db, project, fixture.s1(), None, None);
+    let source = item_titled(&page, title);
+    narrative_extraction_append_human_decision(
+        &db,
+        different_answer(source, project, json!(["E"])),
+    )
+    .unwrap();
+    prepare_and_apply_all(&db, &fixture, "different-import");
+
+    // A later run cites the same scene with the same sealed quote.
+    let (event, version): (String, i64) = db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO narrative_proposal_sets (id,run_id,project_id,set_kind,created_at,updated_at)
+             SELECT 'next-set','next-run',project_id,set_kind,'3','3' FROM narrative_proposal_sets
+              WHERE id=(SELECT proposal_set_id FROM narrative_proposals WHERE id=?1)", [&source.proposal_id])?;
+        conn.execute(
+            "INSERT INTO narrative_proposals
+                (id,proposal_set_id,proposal_key,kind,payload_json,current_revision_id,created_at,updated_at)
+             SELECT 'next','next-set','next',kind,'{}','next-current','3','3'
+               FROM narrative_proposals WHERE id=?1", [&source.proposal_id])?;
+        conn.execute(
+            "INSERT INTO narrative_proposal_revisions
+                (id,proposal_id,revision_number,payload_json,reconciliation_envelope_json,created_at,created_by)
+             SELECT 'next-current','next',1,payload_json,reconciliation_envelope_json,'3','test'
+               FROM narrative_proposal_revisions WHERE id=?1", [&source.revision_id])?;
+        conn.execute(
+            "INSERT INTO narrative_dependency_edges
+                (id,project_id,consumer_kind,consumer_key,source_object_identity,created_at)
+             VALUES ('next',?1,'proposal-revision','next-current','project:scene:'||?2,'3')",
+            [project,fixture.s1()])?;
+        Ok(conn.query_row(
+            "SELECT e.id,e.version FROM narrative_proposal_applications a JOIN events e ON e.id=a.applied_entity_id
+              WHERE a.revision_id=?1", [&source.revision_id], |r| Ok((r.get(0)?,r.get(1)?)))?)
+    }).unwrap();
+    let hints = || {
+        let page = list(&db, project, fixture.s1(), None, None);
+        let next = page
+            .items
+            .iter()
+            .find(|item| item.proposal_id == "next")
+            .unwrap();
+        json!(next)["existingEvents"].clone()
+    };
+    let changes = || db.with_conn(|conn| Ok(conn.total_changes())).unwrap();
+    let before = changes();
+    assert_eq!(
+        hints(),
+        json!([
+            {"eventId":event, "reasons":["same-title", "same-imported-title", "same-quote"]},
+            {"eventId":"E", "reasons":["same-title", "previously-different"]}
+        ])
+    );
+    assert_eq!(changes(), before);
+    let journal = agent_event_delete_with_authority_impl(&db,
+        serde_json::from_value(json!({"projectId":project,"sessionId":"session","surface":"manual",
+            "eventId":event,"baseVersion":version})).unwrap(),
+        serde_json::from_value(json!({
+            "requestId":"screen", "eventUid":"screen-event", "origin":"human",
+            "authorityRoute":"human-direct", "caller":"human-ui",
+            "controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]
+        })).unwrap()).unwrap();
+    let plain = json!({"eventId":"E", "reasons":["same-title"]});
+    assert_eq!(hints(), json!([plain]));
+    agent_undo_journal_impl(&db, serde_json::from_value(json!({
+        "projectId":project,"sessionId":"session","journalId":journal["undoJournalId"],
+        "requestId":"restore","direction":"undo","origin":"undo",
+        "authorityRoute":"history-replay","caller":"undo-redo-command",
+        "controls":["original-transaction","journal-lineage","typed-writer","occ","change-event","change-feed"]
+    })).unwrap()).unwrap();
+    let result = narrative_extraction_reapprove_applied_proposals(
+        &db,
+        ReapproveAppliedProposalsPayload {
+            project_id: project.into(),
+            targets: vec![ChronicleBulkApproveTarget {
+                proposal_id: source.proposal_id.clone(),
+                revision_id: source.revision_id.clone(),
+            }],
+        },
+        &mut || false,
+    )
+    .unwrap();
+    assert_eq!(result["approved"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(hints()[1], plain);
+}
+
+#[test]
+fn different_answer_never_creates_or_promotes_a_hint_or_matches_itself() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let project = fixture.project();
+    let (_, parent) = proposal_titled(&db, SAME_RUN);
+    create_native_child(&db, &fixture, &parent, |payload| {
+        payload["title"] = json!(SIGNAL.to_uppercase())
+    });
+    for id in ["a", "b", "c", "d"] {
+        insert_event(&db, project, id, SIGNAL);
+    }
+    let page = list(&db, project, "mw-scene-2", None, None);
+    let source = item_titled(&page, &SIGNAL.to_uppercase());
+    let answer = || different_answer(source, project, json!(["c", "d"]));
+    let hints = || signal_hints(&db, &fixture, "mw-scene-1");
+    let before = hints();
+    narrative_extraction_append_decision(&db, answer()).unwrap();
+    assert_eq!(hints(), before);
+    narrative_extraction_append_human_decision(&db, answer()).unwrap();
+    let own = list(&db, project, "mw-scene-2", None, None);
+    assert_eq!(
+        json!(item_titled(&own, &SIGNAL.to_uppercase()))["existingEvents"],
+        before
+    );
+    let mut annotated = before.clone();
+    annotated[2]["reasons"] = json!(["same-title", "previously-different"]);
+    assert_eq!(hints(), annotated);
+    execute_sql(&db, "UPDATE events SET title='Other' WHERE id='c'");
+    let target_page = list(&db, project, "mw-scene-1", None, None);
+    let target = item_titled(&target_page, SIGNAL);
+    assert_eq!(
+        json!(target)["existingEvents"][2],
+        json!({"eventId":"d","reasons":["same-title","previously-different"]})
+    );
+    for (payload, prefix) in [
+        (
+            different_answer(target, project, json!(["a", "c"])),
+            "NEX_CHRONICLE_DIFFERENT_EVENT_INVALID:",
+        ),
+        (
+            same_answer(target, project, "c"),
+            "NEX_CHRONICLE_EXISTING_EVENT_INVALID:",
+        ),
+    ] {
+        let err = narrative_extraction_append_human_decision(&db, payload).unwrap_err();
+        assert!(err.to_string().starts_with(prefix), "{err:#}");
+    }
+}
+
 #[test]
 fn same_answer_accepts_every_hint_before_the_page_cut_and_not_an_unrelated_event() {
     let fixture = Fixture::multi_window();
@@ -788,6 +952,147 @@ fn seed_same(
         )?;
         Ok(())
     }).unwrap();
+}
+
+fn seed_approved(db: &Database, id: &str, peer: &str, evidence: Option<&str>, raw: &str) {
+    seed_proposal(db, id, peer, evidence);
+    db.with_conn(|conn| {
+        conn.execute("UPDATE narrative_proposals SET status='approved' WHERE id=?1", [id])?;
+        conn.execute(
+            "INSERT INTO narrative_proposal_decisions
+                (id, proposal_id, revision_id, decision, decision_json, created_at, created_by, actor_kind)
+             VALUES (?1, ?1, ?1||'-current', 'approved', ?2, '2', 'test', 'human')",
+            [id, raw],
+        )?;
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn different_answer_keeps_valid_siblings_and_follows_same_after_shared_quote() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let evidence = envelope(json!([signal_quote(&db)]));
+    for id in ["42", "b", "c"] {
+        insert_event(&db, fixture.project(), id, SIGNAL);
+    }
+    seed_import(&db, "import", OTHER_RUN, "b", SIGNAL, Some(&evidence));
+    seed_same(&db, "same", OTHER_RUN, "Other", Some(&evidence), "b");
+    for (id, raw) in [
+        (
+            "broken",
+            r#"{"probableDuplicateChoice":"create-as-new","differentEventIds":["42"]"#,
+        ),
+        (
+            "scalar",
+            r#"{"probableDuplicateChoice":"create-as-new","differentEventIds":"42"}"#,
+        ),
+        (
+            "object",
+            r#"{"probableDuplicateChoice":"create-as-new","differentEventIds":{"x":"42"}}"#,
+        ),
+        (
+            "bad-choice",
+            r#"{"probableDuplicateChoice":"hold","differentEventIds":["42"]}"#,
+        ),
+        (
+            "mixed",
+            r#"{"probableDuplicateChoice":"create-as-new","differentEventIds":["b","\uD800","c"]}"#,
+        ),
+        (
+            "types",
+            r#"{"probableDuplicateChoice":"create-as-new","differentEventIds":[null,42,"b"]}"#,
+        ),
+    ] {
+        seed_approved(&db, id, OTHER_RUN, Some(&evidence), raw);
+    }
+    seed_approved(
+        &db,
+        "same-run",
+        SAME_RUN,
+        Some(&evidence),
+        r#"{"probableDuplicateChoice":"create-as-new","differentEventIds":["42"]}"#,
+    );
+    assert_eq!(
+        signal_hints(&db, &fixture, "mw-scene-1"),
+        json!([
+            {"eventId":"b","reasons":["same-title","same-imported-title","same-quote","previously-same","previously-different"]},
+            {"eventId":"42","reasons":["same-title"]},
+            {"eventId":"c","reasons":["same-title","previously-different"]}
+        ])
+    );
+}
+
+#[test]
+fn different_answer_only_uses_the_current_approved_proposals_latest_human_approval() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    insert_event(&db, fixture.project(), "event", SIGNAL);
+    let before = signal_hints(&db, &fixture, "mw-scene-1");
+    for id in [
+        "foreign",
+        "kind",
+        "status",
+        "revised",
+        "superseded",
+        "older",
+    ] {
+        let peer = if id == "foreign" { OTHER_RUN } else { SAME_RUN };
+        seed_approved(
+            &db,
+            id,
+            peer,
+            None,
+            r#"{"probableDuplicateChoice":"create-as-new","differentEventIds":["event"]}"#,
+        );
+    }
+    execute_sql(&db, "UPDATE narrative_proposal_revisions SET payload_json=json_object('title','SIGNAL FIRE ON THE QUAY')
+           WHERE proposal_id IN ('foreign','kind','status','revised','superseded','older');
+         INSERT INTO projects (id) VALUES ('another');
+         UPDATE narrative_proposal_sets SET project_id='another' WHERE id=(SELECT proposal_set_id FROM narrative_proposals WHERE id='foreign');
+         UPDATE narrative_proposals SET kind='other' WHERE id='kind';
+         UPDATE narrative_proposals SET status='held' WHERE id='status';
+         INSERT INTO narrative_proposal_revisions (id,proposal_id,revision_number,payload_json,created_at,created_by)
+           SELECT 'new','revised',3,payload_json,'3','test' FROM narrative_proposal_revisions WHERE proposal_id='revised';
+         UPDATE narrative_proposals SET current_revision_id='new' WHERE id='revised';
+         INSERT INTO narrative_proposal_decisions (id,proposal_id,revision_id,decision,decision_json,created_at,created_by,actor_kind)
+           VALUES ('z','superseded','superseded-current','rejected','{}','2','test','human'),
+                  ('a','older','older-current','approved','{}','3','test','human');");
+    assert_eq!(signal_hints(&db, &fixture, "mw-scene-1"), before);
+}
+
+#[test]
+fn different_answer_page_with_approvals_and_previous_answers() {
+    let different = r#"{"probableDuplicateChoice":"create-as-new","differentEventIds":["event"]}"#;
+    for (count, raw, expected) in [
+        (2000, "{}", json!(["same-title"])),
+        (
+            200,
+            different,
+            json!(["same-title", "previously-different"]),
+        ),
+    ] {
+        let fixture = Fixture::multi_window();
+        let db = fixture.db();
+        insert_event(&db, fixture.project(), "event", SIGNAL);
+        let evidence = envelope(json!([signal_quote(&db)]));
+        for n in 0..count {
+            seed_approved(
+                &db,
+                &format!("approval-{n}"),
+                OTHER_RUN,
+                Some(&evidence),
+                raw,
+            );
+        }
+        let start = std::time::Instant::now();
+        let page = list(&db, fixture.project(), "mw-scene-1", None, None);
+        eprintln!("Scene page with {count} approvals: {:?}", start.elapsed());
+        assert_eq!(
+            json!(item_titled(&page, SIGNAL))["existingEvents"][0]["reasons"],
+            expected
+        );
+    }
 }
 
 #[test]

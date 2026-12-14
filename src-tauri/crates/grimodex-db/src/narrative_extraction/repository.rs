@@ -6346,17 +6346,44 @@ fn validate_current_chronicle_decision_against_plan(
     reuse: Option<&ChronicleDecisionReuse<'_>>,
 ) -> anyhow::Result<()> {
     const INVALID: &str = "NEX_CHRONICLE_EXISTING_EVENT_INVALID";
-    let existing_event_id = if let Some(value) = decision_value.get("existingEventId") {
+    const DIFFERENT: &str = "NEX_CHRONICLE_DIFFERENT_EVENT_INVALID";
+    let answer = if let Some(value) = decision_value.get("differentEventIds") {
+        anyhow::ensure!(
+            proposal_status == "approved"
+                && decision_value["probableDuplicateChoice"] == "create-as-new"
+                && decision_value.get("existingEventId").is_none(),
+            "{DIFFERENT}: differentEventIds requires a create-as-new approval"
+        );
+        let values = value
+            .as_array()
+            .filter(|ids| ids.len() <= 3)
+            .with_context(|| format!("{DIFFERENT}: expected an array of 0-3 event IDs"))?;
+        let mut ids = HashSet::new();
+        for value in values {
+            let id = value.as_str().filter(|id| !id.is_empty()).ok_or_else(|| {
+                anyhow::anyhow!("{DIFFERENT}: event IDs must be non-empty strings")
+            })?;
+            anyhow::ensure!(ids.insert(id), "{DIFFERENT}: duplicate event ID");
+        }
+        Some((DIFFERENT, ids))
+    } else if let Some(value) = decision_value.get("existingEventId") {
         anyhow::ensure!(
             proposal_status == "rejected"
                 && decision_value["probableDuplicateChoice"] == "skip-as-same",
             "{INVALID}: existingEventId requires a skip-as-same rejection"
         );
-        Some(value.as_str().filter(|id| !id.is_empty()).ok_or_else(|| {
+        let id = value.as_str().filter(|id| !id.is_empty()).ok_or_else(|| {
             anyhow::anyhow!("{INVALID}: existingEventId must be a non-empty string")
-        })?)
+        })?;
+        Some((INVALID, HashSet::from([id])))
     } else {
         None
+    };
+    let reject_answer = |reason: &str| {
+        if let Some((code, _)) = &answer {
+            anyhow::bail!("{code}: {reason}");
+        }
+        Ok(())
     };
     let context: Option<(String, String, String, String)> = conn
         .query_row(
@@ -6371,19 +6398,14 @@ fn validate_current_chronicle_decision_against_plan(
         )
         .optional()?;
     let Some((project_id, run_id, proposal_set_id, proposal_key)) = context else {
-        anyhow::ensure!(existing_event_id.is_none(), "{INVALID}: missing Proposal");
-        return Ok(());
+        return reject_answer("missing Proposal");
     };
     if project_id != payload.project_id || run_id != payload.run_id {
-        anyhow::ensure!(existing_event_id.is_none(), "{INVALID}: wrong run/project");
+        reject_answer("wrong run/project")?;
         anyhow::bail!("proposal revision mismatch for run/project");
     }
     if !current_chronicle_run_spec_for_run(conn, &project_id, &run_id)? {
-        anyhow::ensure!(
-            existing_event_id.is_none(),
-            "{INVALID}: not a current Chronicle Run"
-        );
-        return Ok(());
+        return reject_answer("not a current Chronicle Run");
     }
     // Reused authority: the sealed plan roster was verified in full once by the
     // caller (see `ChronicleDecisionReuse`); the lookup of this Proposal's own
@@ -6444,20 +6466,24 @@ fn validate_current_chronicle_decision_against_plan(
             &payload.revision_id,
             &plan_authority.planned_title,
         )?;
-    if let Some(id) = existing_event_id {
-        let sealed = plan_authority.match_value["candidates"]
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|candidate| candidate.as_str() == Some(id)));
-        let eligible = if sealed {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE project_id = ?1 AND id = ?2)",
-                params![project_id, id],
-                |row| row.get::<_, bool>(0),
-            )?
-        } else {
-            super::chronicle_event_hints::matches_event_hint(conn, payload, id)?
-        };
-        anyhow::ensure!(eligible, "{INVALID}: not a live candidate in this project");
+    if let Some((code, mut pending)) = answer {
+        if let Some(candidates) = plan_authority.match_value["candidates"].as_array() {
+            for id in candidates.iter().filter_map(Value::as_str) {
+                if pending.remove(id) {
+                    let live: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM events WHERE project_id = ?1 AND id = ?2)",
+                        params![project_id, id],
+                        |row| row.get(0),
+                    )?;
+                    anyhow::ensure!(live, "{code}: not a live candidate in this project");
+                }
+            }
+        }
+        anyhow::ensure!(
+            pending.is_empty()
+                || super::chronicle_event_hints::matches_event_hints(conn, payload, pending)?,
+            "{code}: not a live candidate in this project"
+        );
     }
     let requires_probable_duplicate_choice =
         match_status == "probable-duplicate" || current_revision_requires_probable_duplicate_review;
