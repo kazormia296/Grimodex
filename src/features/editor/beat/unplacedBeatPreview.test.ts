@@ -1,10 +1,26 @@
 import { describe, it, expect } from "vitest";
-import { extractUnplacedBeatPreview } from "./unplacedBeatPreview";
+import {
+  buildUnplacedBeatPreview,
+  extractUnplacedBeatPreview,
+} from "./unplacedBeatPreview";
 
 type UnplacedBeatLike = { content: { text?: string }[] };
 
 const beat = (text: string): UnplacedBeatLike => ({
   content: [{ text }],
+});
+
+it("表示外・空欄も含めて番号が重複する全行を番号なしにする", () => {
+  const beats = ["a", "b", "c", "c", "d", "e", "f", "g", "a"].map((id) => ({
+    id,
+    ...beat(id),
+  }));
+  expect(
+    buildUnplacedBeatPreview([...beats, { id: "b", content: [] }]),
+  ).toEqual({
+    unplacedBeatPreview: '["a","b","c","c","d","e","f","g"]',
+    unplacedBeatIds: ["", "", "", "", "d", "e", "f", "g"],
+  });
 });
 
 describe("extractUnplacedBeatPreview", () => {

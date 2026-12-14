@@ -1070,11 +1070,65 @@ fn text_content(content: &Value) -> String {
         })
 }
 
-fn redact_tool_result(value: &mut Value, in_tool_result: bool) {
+fn stored_tool_results(content: &Value) -> BTreeSet<(&str, &str)> {
+    let parts = content["parts"].as_array().into_iter().flatten();
+    let legacy = content["toolInvocations"].as_array().into_iter().flatten();
+    let mut results = BTreeSet::new();
+    let invocations = parts
+        .clone()
+        .filter_map(|part| part.get("toolInvocation"))
+        .chain(legacy);
+    let direct = parts.filter(|part| {
+        matches!(
+            part["type"].as_str(),
+            Some("tool-result" | "tool-invocation")
+        ) || part.get("toolInvocation").is_some()
+    });
+    for (call, invocation) in invocations
+        .map(|v| (v, true))
+        .chain(direct.map(|v| (v, false)))
+    {
+        let Some(id) = call["toolCallId"].as_str() else {
+            continue;
+        };
+        for key in ["result", "output", "errorText"] {
+            if key == "errorText" && (!invocation || call["state"] != "output-error") {
+                continue;
+            }
+            if let Some(value) = call[key].as_str() {
+                results.insert((id, value));
+            }
+        }
+    }
+    results
+}
+
+fn is_tool_digest(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ResultScope {
+    Content,
+    Part,
+    Invocation,
+    Other,
+}
+
+fn redact_tool_result(
+    value: &mut Value,
+    scope: ResultScope,
+    inherited_tool: bool,
+    stored: &BTreeSet<(&str, &str)>,
+) {
+    use ResultScope::*;
     match value {
         Value::Array(items) => {
             for item in items {
-                redact_tool_result(item, in_tool_result);
+                let next = if item.is_array() { Other } else { scope };
+                redact_tool_result(item, next, inherited_tool, stored);
             }
         }
         Value::Object(object) => {
@@ -1090,17 +1144,36 @@ fn redact_tool_result(value: &mut Value, in_tool_result: bool) {
                 object.get("type").and_then(Value::as_str),
                 Some("tool-result" | "tool-invocation")
             );
-            let tool_invocation = object.get("toolInvocation").is_some();
+            let in_tool =
+                inherited_tool || type_is_tool_result || object.contains_key("toolInvocation");
+            let redact_results = in_tool || scope == Invocation;
+            let output_error = scope == Invocation
+                && object.get("state").and_then(Value::as_str) == Some("output-error");
+            let id = object
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             for (key, child) in object.iter_mut() {
-                let is_result = matches!(key.as_str(), "result" | "output")
-                    && (in_tool_result || type_is_tool_result || tool_invocation);
-                if is_result && !child.is_null() {
-                    *child = Value::String(digest_value(child));
+                let is_result = redact_results && matches!(key.as_str(), "result" | "output");
+                if (is_result && !child.is_null())
+                    || (output_error && key == "errorText" && child.is_string())
+                {
+                    // Nested argument keys are redacted, but are not stored call results.
+                    let known = matches!(scope, Part | Invocation)
+                        && id.as_deref().zip(child.as_str()).is_some_and(|(id, text)| {
+                            is_tool_digest(text) && stored.contains(&(id, text))
+                        });
+                    if !known {
+                        *child = Value::String(digest_value(child));
+                    }
                 } else {
-                    redact_tool_result(
-                        child,
-                        in_tool_result || type_is_tool_result || tool_invocation,
-                    );
+                    let next = match (scope, key.as_str()) {
+                        (Content, "toolInvocations") if child.is_array() => Invocation,
+                        (Content, "parts") if child.is_array() => Part,
+                        (Part, "toolInvocation") if child.is_object() => Invocation,
+                        _ => Other,
+                    };
+                    redact_tool_result(child, next, in_tool, stored);
                 }
             }
         }
@@ -1108,7 +1181,7 @@ fn redact_tool_result(value: &mut Value, in_tool_result: bool) {
     }
 }
 
-fn sanitized_content(mut content: Value) -> Result<Value> {
+fn sanitized_content(mut content: Value, previous: &Value) -> Result<Value> {
     let Some(object) = content.as_object_mut() else {
         return refuse(MemoryRefusal::InvalidRequest);
     };
@@ -1120,20 +1193,13 @@ fn sanitized_content(mut content: Value) -> Result<Value> {
                 Some("image" | "file")
             )
         });
-        for part in parts {
-            if part["type"] == "tool-invocation"
-                && part["toolInvocation"]["state"] == "output-error"
-            {
-                if let Some(error) = part["toolInvocation"]
-                    .get_mut("errorText")
-                    .filter(|v| v.is_string())
-                {
-                    *error = Value::String(digest_value(error));
-                }
-            }
-        }
     }
-    redact_tool_result(&mut content, false);
+    redact_tool_result(
+        &mut content,
+        ResultScope::Content,
+        false,
+        &stored_tool_results(previous),
+    );
     Ok(content)
 }
 
@@ -1390,7 +1456,6 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
         return Ok(None);
     }
     let created_at = normalized_time(&message.created_at)?;
-    let mut content = sanitized_content(message.content)?;
     let project_id = session_project(conn, &message.thread_id)?
         .ok_or_else(|| anyhow::Error::new(MemoryRefusal::ScopeMismatch))?;
     let existing = conn
@@ -1400,11 +1465,20 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()?;
-    if let Some((session_id, role)) = &existing {
+    let previous = if let Some((session_id, role)) = &existing {
         if session_id != &message.thread_id || role != &message.role {
             return refuse(MemoryRefusal::ScopeMismatch);
         }
-    }
+        message_value(conn, &message.id)?
+    } else {
+        None
+    };
+    let mut content = sanitized_content(
+        message.content,
+        previous
+            .as_ref()
+            .map_or(&Value::Null, |row| &row["content"]),
+    )?;
     let seed_digest = match prepare_observation_message(
         conn,
         &message.id,
@@ -1488,7 +1562,7 @@ fn patch_message(conn: &Connection, message: MemoryMessagePatch) -> Result<Optio
     let Some(existing) = message_value(conn, &message.id)? else {
         return Ok(None);
     };
-    let mut content = sanitized_content(content)?;
+    let mut content = sanitized_content(content, &existing["content"])?;
     let thread_id = existing["threadId"]
         .as_str()
         .ok_or(MemoryRefusal::ScopeMismatch)?;
@@ -2902,6 +2976,8 @@ mod tests {
             expected_seed_digest: None,
         }
     }
+
+    mod redaction;
 
     fn om_record(id: &str, resource_id: &str, thread_id: Option<&str>) -> Value {
         json!({
