@@ -20,7 +20,7 @@ import { loadSceneFull, saveSceneBeatsOnly } from "@/features/tree/api";
 import {
   beatToPlainText,
   editUnplacedBeatFromGrid,
-  loadBeatTextByIndex,
+  loadBeatTextById,
 } from "./editUnplacedBeatFromGrid";
 import { _resetGridBeatMutationQueueForTests } from "./gridBeatMutationQueue";
 
@@ -76,9 +76,12 @@ describe("beatToPlainText", () => {
   });
 });
 
-describe("loadBeatTextByIndex", () => {
-  it("ストアが空のとき DB から hydrate して index で解決する", async () => {
-    const beats = [makeBeat("b1", [{ type: "text", text: "first" }])];
+describe("loadBeatTextById", () => {
+  it("ストアが空のとき DB から hydrate して番号で解決する", async () => {
+    const beats = [
+      makeBeat("b2", [{ type: "text", text: "other" }]),
+      makeBeat("b1", [{ type: "text", text: "first" }]),
+    ];
     mockLoadSceneFull.mockResolvedValue({
       content: "",
       unplacedBeatsDoc: JSON.stringify(beats),
@@ -86,11 +89,11 @@ describe("loadBeatTextByIndex", () => {
       version: 0,
     });
 
-    const result = await loadBeatTextByIndex("s1", 0);
+    const result = await loadBeatTextById("s1", "b1");
     expect(result).toEqual({ id: "b1", text: "first", hasRuby: false });
   });
 
-  it("index が範囲外なら null", async () => {
+  it("番号の指す先がなければ null", async () => {
     useUnplacedBeatsStore
       .getState()
       .setBeats(
@@ -98,7 +101,7 @@ describe("loadBeatTextByIndex", () => {
         [makeBeat("b1", [{ type: "text", text: "only" }])],
         "load",
       );
-    expect(await loadBeatTextByIndex("s1", 5)).toBeNull();
+    expect(await loadBeatTextById("s1", "missing")).toBeNull();
   });
 });
 
@@ -229,12 +232,12 @@ describe("ルビを含むビートは Grid で編集させない（問 105）", 
   ])("読み込みは%sかどうかを返す", async (_name, content, hasRuby) => {
     stored(content);
 
-    await expect(loadBeatTextByIndex("s1", 0)).resolves.toMatchObject({
+    await expect(loadBeatTextById("s1", "b1")).resolves.toMatchObject({
       hasRuby,
     });
   });
 
-  it("一覧が飛ばす文字の無いビートは、番号に数えない", async () => {
+  it("一覧が飛ばす文字の無いビートの後でも同じ番号を開く", async () => {
     mockLoadSceneFull.mockResolvedValue({
       content: "",
       unplacedBeatsDoc: JSON.stringify([
@@ -246,7 +249,7 @@ describe("ルビを含むビートは Grid で編集させない（問 105）", 
       version: 0,
     });
 
-    await expect(loadBeatTextByIndex("s1", 0)).resolves.toMatchObject({
+    await expect(loadBeatTextById("s1", "b")).resolves.toMatchObject({
       id: "b",
       hasRuby: false,
     });

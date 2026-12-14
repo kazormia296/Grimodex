@@ -200,7 +200,7 @@ const MANIFEST: &[ManifestRow] = &[
     ),
     (
         "src-tauri/crates/grimodex-db/src/agent_writes.rs",
-        "apply_codex_entry_patch_in_tx",
+        "patch_codex_entry",
         "UPDATE codex_entries",
         1,
         CodexTypeChangeGuarded,
@@ -209,7 +209,7 @@ const MANIFEST: &[ManifestRow] = &[
         "src-tauri/crates/grimodex-db/src/agent_writes.rs",
         "apply_renderer_codex_create_fields",
         "UPDATE codex_entries",
-        1,
+        2,
         CodexNoTypeChange,
     ),
     (

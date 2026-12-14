@@ -1371,6 +1371,16 @@ describe("codexStore", () => {
       mockDeleteCodexEntry.mockReset();
     });
 
+    it("概要の null と空文字を更新履歴で区別する", async () => {
+      row = { ...row!, summary: null };
+      useCodexStore.setState({ entries: [row], selectedEntry: row });
+      await useCodexStore.getState().update("codex-1", { summary: "" });
+      await replay("undo");
+      expect(row?.summary).toBeNull();
+      await replay("redo");
+      expect(row?.summary).toBe("");
+    });
+
     it("A・B の取り消しとやり直しを続け、往復できる", async () => {
       await useCodexStore.getState().update("codex-1", { name: "A" });
       await useCodexStore.getState().update("codex-1", { name: "B" });
