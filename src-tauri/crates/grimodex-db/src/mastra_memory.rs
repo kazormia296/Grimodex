@@ -1079,8 +1079,10 @@ fn stored_tool_results(content: &Value) -> BTreeSet<(&str, &str)> {
         .filter_map(|part| part.get("toolInvocation"))
         .chain(legacy);
     let direct = parts.filter(|part| {
-        matches!(part["type"].as_str(), Some("tool-result" | "tool-invocation"))
-            || part.get("toolInvocation").is_some()
+        matches!(
+            part["type"].as_str(),
+            Some("tool-result" | "tool-invocation")
+        ) || part.get("toolInvocation").is_some()
     });
     for (call, invocation) in invocations
         .map(|v| (v, true))
@@ -1468,7 +1470,9 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
     };
     let mut content = sanitized_content(
         message.content,
-        previous.as_ref().map_or(&Value::Null, |row| &row["content"]),
+        previous
+            .as_ref()
+            .map_or(&Value::Null, |row| &row["content"]),
     )?;
     let seed_digest = match prepare_observation_message(
         conn,
