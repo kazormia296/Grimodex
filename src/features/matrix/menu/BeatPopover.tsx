@@ -44,6 +44,13 @@ export function BeatPopover({
   const inputRef = useRef<HTMLInputElement>(null);
   const ref = useRef<HTMLDivElement>(null);
 
+  // 末尾に置くのは初回だけ。固定解除時は同じ input が保持した選択を使う。
+  useLayoutEffect(() => {
+    const input = inputRef.current!;
+    const end = input.value.length;
+    input.setSelectionRange(end, end);
+  }, []);
+
   useLayoutEffect(() => {
     const input = inputRef.current!;
     const draft = getBeatDraft(field);
@@ -62,6 +69,7 @@ export function BeatPopover({
       if (ref.current && !ref.current.contains(e.target as Node)) onClose();
     }
     function onKey(e: KeyboardEvent) {
+      if (e.defaultPrevented) return;
       if (e.target === input || composing.current || e.isComposing) return;
       if (e.key === "Escape") {
         e.preventDefault();
@@ -92,9 +100,6 @@ export function BeatPopover({
         return;
     }
     input.focus();
-    // Place cursor at end
-    const len = input.value.length;
-    input.setSelectionRange(len, len);
   }, [locked]);
 
   function mark() {

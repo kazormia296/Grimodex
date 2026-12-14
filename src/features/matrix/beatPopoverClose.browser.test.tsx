@@ -3,6 +3,7 @@ import {
   act,
   cleanup,
   fireEvent,
+  getConfig,
   render,
   screen,
 } from "@testing-library/react";
@@ -33,7 +34,7 @@ const click = (name: string) =>
   act(() => userEvent.click(screen.getByRole("button", { name })));
 
 // 両入口は未開通。欄は直接描画し、終了要求とダイアログの順は BootstrapHost に合わせる。
-function setup() {
+function setup(initialText = "") {
   const save = vi.fn(async () => {});
   const close = vi.fn(async () => {});
   const failure = vi.fn();
@@ -79,7 +80,7 @@ function setup() {
             field="header"
             anchorX={10}
             anchorY={10}
-            initialText=""
+            initialText={initialText}
             onConfirm={save}
             onClose={() => setEditing(false)}
           />
@@ -136,6 +137,57 @@ it.each(["Enter", "Escape"])(
     expect(shouldVetoBeforeUnload(true, null)).toBe(false);
   },
 );
+
+it.each(["Enter", "Escape"])(
+  "終了失敗を Escape で閉じても欄は残り、続けて入力して %s できる",
+  async (key) => {
+    const { input, save } = await refuseClose();
+    // act で打鍵全体をまとめず、capture と bubble の間の lease 解除を実際に通す。
+    await getConfig().asyncWrapper(() => userEvent.keyboard("{Escape}"));
+    expect(isQuiescenceLeaseActive()).toBe(false);
+    expect(input).toHaveFocus();
+    await type("d");
+    expect(input).toHaveValue("abcd");
+    await type(`{${key}}`);
+    if (key === "Enter") expect(save).toHaveBeenCalledExactlyOnceWith("abcd");
+    else expect(save).not.toHaveBeenCalled();
+    expect(input).not.toBeInTheDocument();
+    expect(shouldVetoBeforeUnload(true, null)).toBe(false);
+  },
+);
+
+it.each(["Enter", "Space"])(
+  "Tab で選んだキャンセルを %s で押しても欄を確定・取消しない",
+  async (key) => {
+    const { input, save } = await refuseClose();
+    const cancel = screen.getByRole("button", { name: "キャンセル" });
+    await type("{Shift>}{Tab}{/Shift}{Tab}");
+    expect(cancel).toHaveFocus();
+    await getConfig().asyncWrapper(() => userEvent.keyboard(`{${key}}`));
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue("abc");
+    expect(save).not.toHaveBeenCalled();
+    expect(getBeatDraft("header")?.text).toBe("abc");
+    await type("d");
+    expect(input).toHaveValue("abcd");
+  },
+);
+
+it.each([
+  ["途中のカーソル", "c{ArrowLeft}", "ac"],
+  ["範囲選択", "xc{ArrowLeft}{Shift>}{ArrowLeft}{/Shift}", "axc"],
+])("初回は末尾に入力し、終了取消後は%sを保つ", async (_, keys, before) => {
+  const { input, requestClose, save } = setup("a");
+  await type(keys);
+  expect(input).toHaveValue(before);
+  requestClose();
+  await screen.findByRole("alertdialog");
+  await click("キャンセル");
+  await type("b");
+  expect(input).toHaveValue("abc");
+  await type("{Enter}");
+  expect(save).toHaveBeenCalledExactlyOnceWith("abc");
+});
 
 it.each(["解除前", "解除直後"])(
   "再試行・書き出し後、終了 lease の%sに再取得したら最後の解除まで固定する",
