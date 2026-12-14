@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { flushSync } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -760,6 +761,45 @@ describe("ConnectedMobileWorkspaceSurface", () => {
         expect(summary()).toHaveValue(plain);
       },
     );
+
+    async function saveImmediatelyAfterRefresh(input: () => void) {
+      // 一覧だけを同期反映し、act が残りの更新を流す前に入力する。
+      act(() => {
+        flushSync(() =>
+          useCodexStore.setState({ entries: [row, other] } as never),
+        );
+        input();
+      });
+      write.release();
+      await click("保存");
+    }
+
+    it("一覧更新直後の追記は外の概要に加えて保存する", async () => {
+      const field = screen.getByRole<HTMLTextAreaElement>("textbox", {
+        name: "要約",
+      });
+      row = { ...initial, version: 2, summary: "外の要約" };
+      await saveImmediatelyAfterRefresh(() => {
+        fireEvent.input(field, { target: { value: field.value + "＋追記" } });
+      });
+      expect(writeVersions()).toEqual([2]);
+      expect(row.summary).toBe("外の要約＋追記");
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("一覧更新直後の種別変更は外の種別を表示してから保存する", async () => {
+      const field = screen.getByRole<HTMLSelectElement>("combobox");
+      row = { ...initial, version: 2, type: "outside" };
+      let displayed = "";
+      await saveImmediatelyAfterRefresh(() => {
+        displayed = field.value;
+        fireEvent.change(field, { target: { value: "location" } });
+      });
+      expect(writeVersions()).toEqual([2]);
+      expect(row.type).toBe("location");
+      expect(displayed).toBe("outside");
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
 
     it("編集中に名前だけ変わった行が届けば下書きを新版で一度だけ保存する", async () => {
       edit("下書き");

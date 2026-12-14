@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 
@@ -100,7 +100,8 @@ export function PhoneCodexNavigator({
     };
   }, [selectedId]);
 
-  useEffect(() => {
+  // 次の入力までに、欄の表示と保存基準の版を一緒に更新する。
+  useLayoutEffect(() => {
     if (
       selected &&
       seen &&
