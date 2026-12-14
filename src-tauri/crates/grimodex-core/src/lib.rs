@@ -74,6 +74,7 @@ pub mod snapshots;
 mod snippet_html_map;
 #[cfg_attr(not(test), allow(dead_code))]
 mod snippet_html_projection;
+pub mod state_change;
 pub mod summary_document;
 pub mod undo_journal;
 pub mod workspace_schema;

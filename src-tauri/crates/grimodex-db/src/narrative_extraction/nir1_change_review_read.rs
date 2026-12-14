@@ -954,6 +954,9 @@ mod tests {
             "codex:nir1-alice",
             "codex:missing",
             "codex-relation:nir1-edge",
+            "codex-phase:nir1-alice",
+            "codex-state-change:nir1-alice",
+            "unknown:nir1-alice",
         ] {
             let (changes, withheld) = db.with_read_transaction(|conn| {
                 evidence_changes_for_object(conn, "default-project", identity, &evidence, &evidence)
