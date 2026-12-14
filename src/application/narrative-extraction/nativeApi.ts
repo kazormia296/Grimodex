@@ -1152,7 +1152,7 @@ export interface RedecideStatus {
 
 export interface ChronicleEventHint {
   readonly eventId: string;
-  readonly reasons: readonly ("same-title" | "same-imported-title")[];
+  readonly reasons: readonly ("same-title" | "same-imported-title" | "same-quote")[];
 }
 
 export interface SceneProposalItem extends RedecideStatus {
