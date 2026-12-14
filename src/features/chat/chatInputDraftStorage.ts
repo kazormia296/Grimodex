@@ -165,13 +165,22 @@ export function isChatInputDraftPurged(
   );
 }
 
-/** `keepKey` に `size` byte を書く前に、数と合計の上限に収まるまで古いものから消す。 */
-function evictOldest(store: Storage, keepKey: string, size: number): void {
+/** 持ち越しでは他の稿を追い出さず、送信で移す分だけを差し引いて空きを調べる。 */
+function makeRoom(
+  store: Storage,
+  keepKey: string,
+  size: number,
+  carry?: { replaceKey?: string },
+): boolean {
   const entries: Array<{ key: string; raw: string; size: number }> = [];
   let total = size;
   for (let i = 0; i < store.length; i++) {
     const key = store.key(i);
-    if (!key?.startsWith(CHAT_INPUT_DRAFT_KEY_PREFIX) || key === keepKey)
+    if (
+      !key?.startsWith(CHAT_INPUT_DRAFT_KEY_PREFIX) ||
+      key === keepKey ||
+      key === carry?.replaceKey
+    )
       continue;
     const raw = store.getItem(key) ?? "";
     const entrySize = (key.length + raw.length) * 2;
@@ -183,8 +192,9 @@ function evictOldest(store: Storage, keepKey: string, size: number): void {
     count <= CHAT_INPUT_DRAFT_MAX_ENTRIES &&
     total <= CHAT_INPUT_DRAFT_MAX_TOTAL_BYTES
   ) {
-    return;
+    return true;
   }
+  if (carry) return false;
   const ordered = entries
     .map((entry) => ({
       ...entry,
@@ -202,6 +212,7 @@ function evictOldest(store: Storage, keepKey: string, size: number): void {
     count -= 1;
     total -= entry.size;
   }
+  return true;
 }
 
 /**
@@ -220,6 +231,7 @@ export function writeChatInputDraft(
   content: ChatInputDraftContent | null,
   now: number = Date.now(),
   keepExistingWhenTooLarge = false,
+  carry?: { replaceKey?: string },
 ): ChatInputDraftWriteResult {
   if (isChatInputDraftPurged(target, purgeIndex)) return "purged";
   const store = storage();
@@ -243,7 +255,8 @@ export function writeChatInputDraft(
       if (!keepExistingWhenTooLarge) store.removeItem(key);
       return "too-large";
     }
-    evictOldest(store, key, (key.length + serialized.length) * 2);
+    if (!makeRoom(store, key, (key.length + serialized.length) * 2, carry))
+      return "unavailable";
     store.setItem(key, serialized);
     return "saved";
   } catch {

@@ -36,12 +36,13 @@ vi.mock("../useChatModelCatalog", () => ({
   useChatModelCatalog: () => ({ sections: [], loading: false }),
 }));
 
-const KEY = chatInputDraftKey({
+const TARGET = {
   workspacePath: "/ws/chat-input-draft",
   projectId: "p1",
   sessionId: "s1",
   scopeSlot: "project:::",
-});
+};
+const KEY = chatInputDraftKey(TARGET);
 
 function renderInput(onSend: () => Promise<boolean>) {
   const editorRef =
@@ -221,6 +222,59 @@ describe("ChatInput の書きかけの保存", () => {
     expect(editor().getText()).toBe("送信する文");
     expect(localStorage.getItem(KEY)).not.toBeNull();
   });
+
+  it.each([false, true])(
+    "保存失敗後の送信受付で送った文だけ消す（引継ぎ先に別窓の稿: %s）",
+    async (occupied) => {
+      useChatStore.setState({ activeSessionId: null, sessions: [] });
+      let accept!: (value: boolean) => void;
+      const { editor } = renderInput(
+        () => new Promise<boolean>((resolve) => (accept = resolve)),
+      );
+      const writes = vi
+        .spyOn(localStorage, "setItem")
+        .mockImplementation(() => {
+          throw new DOMException("quota", "QuotaExceededError");
+        });
+      act(() => {
+        editor().commands.insertContent("送信する文");
+        vi.advanceTimersByTime(CHAT_INPUT_DRAFT_DEBOUNCE_MS);
+      });
+      expect(writes).toHaveBeenCalled();
+      writes.mockRestore();
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("chat-send"));
+      });
+      if (occupied) {
+        const text = { type: "text", text: "別窓の稿" };
+        expect(
+          writeChatInputDraft(KEY, TARGET, 0, {
+            doc: {
+              type: "doc",
+              content: [{ type: "paragraph", content: [text] }],
+            },
+            commandId: null,
+          }),
+        ).toBe("saved");
+      }
+      act(() => {
+        useChatStore.setState({ activeSessionId: "s1" });
+      });
+      if (!occupied)
+        expect(readChatInputDraft(KEY)?.doc).toEqual(editor().getJSON());
+      await act(async () => {
+        accept(true);
+      });
+      expect(editor().getText()).toBe("");
+      if (!occupied) expect(localStorage.getItem(KEY)).toBeNull();
+      cleanup();
+      expect(
+        renderInput(async () => false)
+          .editor()
+          .getText(),
+      ).toBe(occupied ? "別窓の稿" : "");
+    },
+  );
 
   it("送信の準備中に既存の session へ移ったら、受付の後も移り先の下書きを消さない", async () => {
     const target = {

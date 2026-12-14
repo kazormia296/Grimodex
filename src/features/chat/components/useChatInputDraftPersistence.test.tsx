@@ -428,6 +428,28 @@ describe("チャット入力の書きかけの保存と復元", () => {
     abort.abort();
   });
 
+  it("同じ内容の置換で update がなくても、保存値と一致する稿だけ破棄を通す", async () => {
+    const notify = vi.spyOn(toast, "error").mockReturnValue(1);
+    const editor = mountInput().editor();
+    typeText(editor, "保存済み");
+    settleDebounce();
+    const original = editor.state.doc;
+    const update = vi.fn();
+    editor.on("update", update);
+    act(() => {
+      editor.view.dispatch(editor.state.tr.insertText("保存済み", 1, 5));
+    });
+    expect(editor.state.doc).not.toBe(original);
+    expect(editor.state.doc.eq(original)).toBe(true);
+    expect(update).not.toHaveBeenCalled();
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(true);
+    expect(notify).not.toHaveBeenCalled();
+    seed("s1", "別窓の稿");
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+    expect(notify).toHaveBeenCalledOnce();
+    expect(storedText("s1")).toBe("別窓の稿");
+  });
+
   it("復元済みでも現行の保存値・入力・束縛・変換が揃わなければ破棄しない", async () => {
     seed("s1", "保存済み");
     const input = mountInput();
@@ -924,20 +946,135 @@ describe("storage の失敗と保存値の検査", () => {
     expect(input.editor().getText()).toBe("保存できない文");
   });
 
+  function blockWrites() {
+    return vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+      throw new DOMException("quota", "QuotaExceededError");
+    });
+  }
+
   function recoverAfterFailedWrite() {
-    const failing: Parameters<typeof stubStorage>[0] = {
-      setItem() {
-        throw Error();
-      },
-    };
-    stubStorage(failing);
     const input = mountInput();
+    const writes = blockWrites();
     typeText(input.editor(), "未保存");
     settleDebounce();
+    expect(writes).toHaveBeenCalled();
+    writes.mockRestore();
     expect(storedText(useChatStore.getState().activeSessionId)).toBeNull();
-    delete failing.setItem;
     return input;
   }
+
+  it("保存先が戻ったら空の会話への持ち越しを待ち時間後に保存し、再 mount で戻す", () => {
+    const input = recoverAfterFailedWrite();
+    setChat({ sessionId: "s2" });
+    expect(storedText("s2")).toBeNull();
+    settleDebounce();
+    expect(storedText("s2")).toBe("未保存");
+    input.unmount();
+    expect(mountInput().editor().getText()).toBe("未保存");
+  });
+
+  it("別窓の稿があれば持ち越しの破棄を一度知らせて拒否し、次の空の会話に保存する", async () => {
+    const notify = vi.spyOn(toast, "error").mockReturnValue(1);
+    const input = recoverAfterFailedWrite();
+    seed("s2", "別窓の稿");
+    setChat({ sessionId: "s2" });
+    settleDebounce();
+    const check = await prepareDiscard(new AbortController().signal);
+    expect(check()).toBe(false);
+    expect(check()).toBe(false);
+    expect(notify).toHaveBeenCalledOnce();
+    expect(input.editor().getText()).toBe("未保存");
+    setChat({ sessionId: "s3" });
+    settleDebounce();
+    expect(storedText("s2")).toBe("別窓の稿");
+    expect(storedText("s3")).toBe("未保存");
+  });
+
+  describe.each(["上限内", "上限超過"])("%s の持ち越し", (size) => {
+    it.each(["時計", "pagehide", "blur", "最終確認", "張り替え", "unmount"])(
+      "待ち時間中に保存された別窓の稿を残す（%s）",
+      async (trigger) => {
+        const text =
+          size === "上限内"
+            ? "未保存"
+            : "あ".repeat(CHAT_INPUT_DRAFT_MAX_BYTES / 3 + 10);
+        const input = mountInput();
+        const editor = input.editor();
+        typeText(editor, text);
+        settleDebounce();
+        if (size === "上限内") purgeChatInputDrafts(WORKSPACE, "p1");
+        setChat({ sessionId: "s2" });
+        expect(storedText("s2")).toBeNull();
+        expect(
+          writeChatInputDraft(
+            chatInputDraftKey(target("s2")),
+            target("s2"),
+            getChatInputDraftPurges().length,
+            paragraph("後から保存した稿"),
+          ),
+        ).toBe("saved");
+        if (trigger === "時計") settleDebounce();
+        if (trigger === "pagehide") window.dispatchEvent(new Event("pagehide"));
+        if (trigger === "blur") {
+          editor.emit("blur", {
+            editor,
+            event: new FocusEvent("blur"),
+            transaction: editor.state.tr,
+          });
+        }
+        if (trigger === "張り替え") setChat({ sessionId: "s3" });
+        if (trigger === "unmount") input.unmount();
+        else {
+          if (trigger !== "張り替え")
+            expect((await prepareDiscard(new AbortController().signal))()).toBe(
+              false,
+            );
+          expect(editor.getText()).toBe(text);
+        }
+        expect(storedText("s2")).toBe("後から保存した稿");
+      },
+    );
+  });
+
+  it("書く時に保存値を読めなければ保護し、その後の上限超過でも消さない", () => {
+    const input = recoverAfterFailedWrite();
+    setChat({ sessionId: "s2" });
+    seed("s2", "別窓の稿");
+    const read = vi.spyOn(localStorage, "getItem").mockImplementation(() => {
+      throw Error();
+    });
+    settleDebounce();
+    read.mockRestore();
+    typeText(input.editor(), "あ".repeat(CHAT_INPUT_DRAFT_MAX_BYTES / 3 + 10));
+    settleDebounce();
+    expect(storedText("s2")).toBe("別窓の稿");
+  });
+
+  it("別窓の稿を保護したまま持ち越した文を送ったら、受付後も別窓の稿は残す", () => {
+    const input = recoverAfterFailedWrite();
+    seed("s2", "別窓の稿");
+    setChat({ sessionId: "s2" });
+    const controller = input.handle.current!.controller;
+    expect(controller.discardAfterSend(controller.captureForSend())).toBe(true);
+    act(() => {
+      input.editor().commands.clearContent();
+    });
+    settleDebounce();
+    expect(storedText("s2")).toBe("別窓の稿");
+  });
+
+  it("持ち越した後の command 選択は移り先の編集として保存する", () => {
+    const input = recoverAfterFailedWrite();
+    setChat({ sessionId: "s2" });
+    seed("s2", "別窓の稿");
+    input.handle.current!.pendingCommandRef.current = "brainstorm";
+    input.handle.current!.controller.scheduleSave();
+    settleDebounce();
+    expect(storedText("s2")).toBe("未保存");
+    expect(readChatInputDraft(chatInputDraftKey(target("s2")))?.commandId).toBe(
+      "brainstorm",
+    );
+  });
 
   it("保存先が戻っても追加入力までは破棄を拒否し、一文字の追記が保存されたら通す", async () => {
     const notify = vi.spyOn(toast, "error").mockReturnValue(1);
@@ -1019,20 +1156,84 @@ describe("storage の失敗と保存値の検査", () => {
     settleDebounce();
     expect(storedText(null)).toBe("全消去後の別窓の稿");
     expect(input.editor().getText()).toBe("未保存");
-    expect(storedText("s2")).toBeNull();
+    expect(storedText("s2")).toBe("未保存");
   });
 
-  it("失敗後の送信準備でも受付までは別窓の稿を消さず、新しい会話に自動保存しない", () => {
+  it("失敗後の送信準備では受付まで別窓の稿を残し、新しい会話にすぐ保存して再 mount で戻す", () => {
     setChat({ sessionId: null, sessionIds: [] });
     const input = recoverAfterFailedWrite();
     seed(null, "別窓の稿");
     input.handle.current!.submittingRef.current = true;
     input.handle.current!.controller.captureForSend();
     setChat({ sessionId: "created" });
+    expect(storedText("created")).toBe("未保存");
     settleDebounce();
     expect(storedText(null)).toBe("別窓の稿");
-    expect(storedText("created")).toBeNull();
+    expect(storedText("created")).toBe("未保存");
     expect(input.editor().getText()).toBe("未保存");
+    input.unmount();
+    expect(mountInput().editor().getText()).toBe("未保存");
+  });
+
+  it.each(["保存不能", "保存数上限で保存不能", "別窓の稿あり"])(
+    "送信で作った会話に書けなければ、旧い鍵もそのまま残す（%s）",
+    (reason) => {
+      setChat({ sessionId: null, sessionIds: [] });
+      seed(null, "送信する文");
+      const input = mountInput();
+      if (reason === "保存数上限で保存不能") {
+        for (let i = 1; i < CHAT_INPUT_DRAFT_MAX_ENTRIES; i++)
+          seed(`s${i}`, "他の稿");
+      }
+      if (reason === "別窓の稿あり") seed("created", "別窓の稿");
+      const writes = reason === "別窓の稿あり" ? null : blockWrites();
+      input.handle.current!.submittingRef.current = true;
+      input.handle.current!.controller.captureForSend();
+      setChat({ sessionId: "created" });
+      writes?.mockRestore();
+      settleDebounce();
+      expect(storedText(null)).toBe("送信する文");
+      expect(storedText("created")).toBe(
+        reason === "別窓の稿あり" ? "別窓の稿" : null,
+      );
+      expect(input.editor().getText()).toBe("送信する文");
+    },
+  );
+
+  it("送信で作った会話にすぐ書いた後だけ旧い鍵を消し、保存数上限でも他の稿を残す", () => {
+    setChat({ sessionId: null, sessionIds: [] });
+    for (let i = 1; i < CHAT_INPUT_DRAFT_MAX_ENTRIES; i++)
+      seed(`s${i}`, "他の稿");
+    seed(null, "送信する文");
+    const input = mountInput();
+    input.handle.current!.submittingRef.current = true;
+    input.handle.current!.controller.captureForSend();
+    setChat({ sessionId: "created" });
+    expect(storedText("created")).toBe("送信する文");
+    expect(storedText(null)).toBeNull();
+    expect(storedText("s1")).toBe("他の稿");
+  });
+
+  it("別窓の稿を保護している新しいチャットから送信しても、旧い鍵の別窓の稿は消さない", () => {
+    const input = recoverAfterFailedWrite();
+    seed(null, "別窓の稿");
+    setChat({ sessionId: null, sessionIds: [] });
+    input.handle.current!.submittingRef.current = true;
+    input.handle.current!.controller.captureForSend();
+    setChat({ sessionId: "created" });
+    expect(storedText(null)).toBe("別窓の稿");
+    expect(storedText("created")).toBe("未保存");
+  });
+
+  it("保存数上限で失敗した稿を持ち越しても、別の稿を追い出さず破棄を拒否する", async () => {
+    const input = recoverAfterFailedWrite();
+    for (let i = 0; i < CHAT_INPUT_DRAFT_MAX_ENTRIES; i++)
+      seed(`other${i}`, "他の稿");
+    setChat({ sessionId: "s2" });
+    settleDebounce();
+    expect(storedText("other0")).toBe("他の稿");
+    expect(input.editor().getText()).toBe("未保存");
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
   });
 
   it("失敗した稿も session 自体の削除では持ち越さない", () => {
