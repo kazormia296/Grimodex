@@ -12,7 +12,7 @@ import { parseBeatPreview } from "./parseBeatPreview";
 import { InlineSynopsisEditor } from "@/features/editor/InlineSynopsisEditor";
 import {
   editUnplacedBeatFromGrid,
-  loadBeatTextByIndex,
+  loadBeatTextById,
 } from "@/features/editor/beat/editUnplacedBeatFromGrid";
 import { useGridStore } from "./gridStore";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
@@ -41,6 +41,7 @@ interface Props {
   nodeId: string;
   synopsis: string | null;
   unplacedBeatPreview: string | null;
+  unplacedBeatIds?: string[];
   placedBeatPreview?: string | null;
   showSynopsis: boolean;
   showBeats: boolean;
@@ -56,12 +57,14 @@ interface DisplayBeat {
   kind: "placed" | "unplaced";
   text: string;
   unplacedIndex?: number;
+  beatId?: string;
 }
 
 export function GridCardBody({
   nodeId,
   synopsis,
   unplacedBeatPreview,
+  unplacedBeatIds,
   placedBeatPreview = null,
   showSynopsis,
   showBeats,
@@ -85,6 +88,7 @@ export function GridCardBody({
       kind: "unplaced" as const,
       text,
       unplacedIndex: i,
+      beatId: unplacedBeatIds?.[i],
     })),
   ];
   const hasBeats = displayBeats.length > 0;
@@ -207,6 +211,7 @@ export function GridCardBody({
                 sceneId={nodeId}
                 kind={b.kind}
                 unplacedIndex={b.unplacedIndex}
+                beatId={b.beatId}
                 previewText={b.text}
                 compact={compact}
                 clamp={!beatsExpanded}
@@ -375,8 +380,9 @@ interface TabButtonProps {
 interface BeatListItemProps {
   sceneId: string;
   kind: "placed" | "unplaced";
-  /** Position in the unplaced-beats array (used to look up the editable beat). */
+  /** Position in the preview, for the visible row number only. */
   unplacedIndex?: number;
+  beatId?: string;
   previewText: string;
   compact?: boolean;
   /** When true, line-clamp the text to 1 (compact) or 2 lines. */
@@ -422,6 +428,7 @@ function BeatListItem({
   sceneId,
   kind,
   unplacedIndex,
+  beatId,
   previewText,
   compact,
   clamp,
@@ -432,24 +439,22 @@ function BeatListItem({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [savedDraft, setSavedDraft] = useState<string | null>(null);
-  const beatIdRef = useRef<string | null>(null);
+  const [draftBeatId, setDraftBeatId] = useState<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const editingRef = useRef(false);
   const mountedRef = useRef(true);
   const onEditingChangeRef = useRef(onEditingChange);
   onEditingChangeRef.current = onEditingChange;
 
-  const editable =
-    !disabled && kind === "unplaced" && unplacedIndex !== undefined;
+  const editable = !disabled && kind === "unplaced" && !!beatId;
   const draftController = useLatestValueDraftController(
-    `grid-beat:${sceneId}:${beatIdRef.current ?? unplacedIndex ?? "load"}`,
+    `grid-beat:${sceneId}:${draftBeatId ?? ""}`,
     savedDraft ?? previewText,
     async (next) => {
-      const beatId = beatIdRef.current;
-      if (!beatId) {
+      if (!draftBeatId) {
         throw new Error(`Grid Beat edit target is unavailable: ${sceneId}`);
       }
-      await editUnplacedBeatFromGrid(sceneId, beatId, next);
+      await editUnplacedBeatFromGrid(sceneId, draftBeatId, next);
     },
   );
 
@@ -470,14 +475,14 @@ function BeatListItem({
 
   const beginRead = useGridBeatRead(sceneId);
   async function startEdit() {
-    if (editingRef.current || !editable || unplacedIndex === undefined) return;
+    if (editingRef.current || !editable || !beatId) return;
     const read = beginRead(endEditingSession);
     if (!read) return;
     editingRef.current = true;
     onEditingChangeRef.current?.(true);
     let opened = false;
     try {
-      const loaded = await loadBeatTextByIndex(sceneId, unplacedIndex);
+      const loaded = await loadBeatTextById(sceneId, beatId);
       if (!mountedRef.current || !read.current() || !loaded) return;
       if (loaded.hasRuby) {
         toast.info(
@@ -488,8 +493,9 @@ function BeatListItem({
         );
         return;
       }
-      beatIdRef.current = loaded.id;
-      draftController.reset(loaded.text);
+      // 別の番号なら新しい controller ができる。前の番号の取消保存には触れない。
+      if (draftBeatId === loaded.id) draftController.reset(loaded.text);
+      setDraftBeatId(loaded.id);
       setDraft(loaded.text);
       setSavedDraft(loaded.text);
       setEditing(true);
@@ -505,12 +511,7 @@ function BeatListItem({
         );
       }
     } finally {
-      if (read.finish() && !opened) {
-        beatIdRef.current = null;
-        draftController.reset(previewText);
-        if (mountedRef.current) setSavedDraft(null);
-        endEditingSession();
-      }
+      if (read.finish() && !opened) endEditingSession();
     }
   }
 
@@ -547,7 +548,7 @@ function BeatListItem({
         ? {
             kind: "grid-beat",
             sceneId,
-            beatId: beatIdRef.current,
+            beatId: draftBeatId,
             text: draftController.latestValue,
           }
         : null,

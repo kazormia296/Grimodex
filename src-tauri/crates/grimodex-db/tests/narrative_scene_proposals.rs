@@ -19,7 +19,7 @@ use grimodex_db::narrative_extraction::{
     NarrativeSceneScopeUpdatePayload, PrepareCommitPayload, RevisionEligibilityRead,
     SceneProposalChronicleState, SceneProposalDuplicateSuspicion, SceneProposalItem,
     SceneProposalPage, SceneProposalReviewState, SceneProposalSourceState,
-    SCENE_PROPOSALS_PAGE_DEFAULT, SCENE_PROPOSALS_PAGE_MAX,
+    SCENE_PROPOSALS_EVIDENCE_MAX, SCENE_PROPOSALS_PAGE_DEFAULT, SCENE_PROPOSALS_PAGE_MAX,
 };
 use grimodex_db::{
     load_narrative_runtime_policy_from_db, set_narrative_runtime_policy, Database,
@@ -556,6 +556,430 @@ fn imported_title_hints_follow_live_events_and_uncompensated_imports() {
     assert_eq!(
         hints(),
         json!([{"eventId": "zzz", "reasons": ["same-title"]}])
+    );
+}
+
+const SIGNAL: &str = "Signal fire on the quay";
+const SAME_RUN: &str = "Writ delivered to the quay";
+const OTHER_RUN: &str = "Harbour bell at dusk";
+
+fn signal_quote(db: &Database) -> Value {
+    let (_, revision) = proposal_titled(db, SIGNAL);
+    let digest: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT json_extract(ev.value, '$.quoteDigest')
+                   FROM narrative_proposal_revisions r,
+                        json_each(r.reconciliation_envelope_json, '$.effectiveMaterialBasis.evidenceSet') ev
+                  WHERE r.id=?1 AND json_extract(ev.value, '$.sourceKey')='project:scene:mw-scene-3'",
+                [revision],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("sealed quote from the other scene");
+    json!({"sourceKey": "project:scene:mw-scene-3", "quoteDigest": digest})
+}
+
+fn envelope(entries: Value) -> String {
+    json!({"effectiveMaterialBasis": {"evidenceSet": entries}}).to_string()
+}
+
+fn seed_proposal(db: &Database, id: &str, peer: &str, evidence: Option<&str>) {
+    let (source, _) = proposal_titled(db, peer);
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO narrative_proposals
+                (id,proposal_set_id,proposal_key,kind,payload_json,current_revision_id,created_at,updated_at)
+             SELECT ?1,proposal_set_id,?1,kind,'{}',?1||'-current','1','1'
+               FROM narrative_proposals WHERE id=?2",
+            [id, &source],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_proposal_revisions
+                (id,proposal_id,revision_number,payload_json,reconciliation_envelope_json,created_at,created_by)
+             VALUES (?1||'-current',?1,2,json_object('title',?1),?2,'2','test')",
+            rusqlite::params![id, evidence],
+        )?;
+        Ok(())
+    })
+    .expect("seed proposal in the peer's set");
+}
+
+// Import a non-current revision so a lookup via the proposal's current revision cannot match.
+fn seed_import(
+    db: &Database,
+    id: &str,
+    source: &str,
+    event: &str,
+    title: &str,
+    envelope: Option<&str>,
+) {
+    seed_proposal(db, id, source, None);
+    let payload = json!({"title": title}).to_string();
+    seed_import_revision(db, id, event, &payload, envelope);
+}
+
+fn seed_import_revision(
+    db: &Database,
+    id: &str,
+    event: &str,
+    payload: &str,
+    envelope: Option<&str>,
+) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO narrative_proposal_revisions
+                (id,proposal_id,revision_number,payload_json,reconciliation_envelope_json,created_at,created_by)
+             VALUES (?1,?1,1,?2,?3,'1','test')",
+            rusqlite::params![id, payload, envelope],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_apply_commits
+                (id,project_id,run_id,proposal_set_id,request_id,plan_digest,status,created_at)
+             SELECT ?1,s.project_id,s.run_id,s.id,?1,'digest','applied','1'
+               FROM narrative_proposals p JOIN narrative_proposal_sets s ON s.id=p.proposal_set_id
+              WHERE p.id=?1",
+            [id],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_proposal_applications
+                (id,commit_id,proposal_id,revision_id,applied_entity_kind,applied_entity_id,created_at)
+             VALUES (?1,?1,?1,?1,'event',?2,'1')",
+            [id, event],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_application_contributions
+                (id,project_id,application_id,commit_id,proposal_id,revision_id,
+                 target_object_identity,field_path,target_state,created_at)
+             SELECT ?1,project_id,?1,?1,?1,?1,?2,'title','unchanged','1'
+               FROM narrative_apply_commits WHERE id=?1",
+            [id, event],
+        )?;
+        Ok(())
+    })
+    .expect("seed a contributed import");
+}
+
+fn signal_hints(db: &Database, fixture: &Fixture, scene: &str) -> Value {
+    let page = list(db, fixture.project(), scene, None, None);
+    json!(item_titled(&page, SIGNAL))["existingEvents"].clone()
+}
+
+#[test]
+fn quote_hints_use_all_scenes_rank_before_titles_and_write_nothing() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    for id in ["c", "b", "a"] {
+        insert_event(&db, fixture.project(), id, SIGNAL);
+    }
+    insert_event(&db, fixture.project(), "z", "edited");
+    let evidence = envelope(
+        json!([{"sourceKey": "project:scene:other", "quoteDigest": "q"}, signal_quote(&db)]),
+    );
+    seed_import(&db, "import", OTHER_RUN, "z", "original", Some(&evidence));
+    let changes = || db.with_conn(|conn| Ok(conn.total_changes())).unwrap();
+    let before = changes();
+    for scene in ["mw-scene-1", "mw-scene-3"] {
+        assert_eq!(
+            signal_hints(&db, &fixture, scene),
+            json!([
+                {"eventId": "z", "reasons": ["same-quote"]},
+                {"eventId": "a", "reasons": ["same-title"]},
+                {"eventId": "b", "reasons": ["same-title"]}
+            ])
+        );
+    }
+    assert_eq!(changes(), before);
+
+    insert_event(&db, fixture.project(), "zz", SIGNAL);
+    seed_import(&db, "both", OTHER_RUN, "zz", "original", Some(&evidence));
+    assert_eq!(
+        signal_hints(&db, &fixture, "mw-scene-1"),
+        json!([
+            {"eventId": "zz", "reasons": ["same-title", "same-quote"]},
+            {"eventId": "z", "reasons": ["same-quote"]},
+            {"eventId": "a", "reasons": ["same-title"]}
+        ])
+    );
+}
+
+fn seed_extra_proposal(db: &Database, fixture: &Fixture, evidence: &str) {
+    seed_proposal(db, "extra", SIGNAL, Some(evidence));
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO narrative_dependency_edges
+                (id,project_id,consumer_kind,consumer_key,source_object_identity,created_at)
+             VALUES ('extra',?1,'proposal-revision','extra-current','project:scene:mw-scene-1','1')",
+            [fixture.project()],
+        )?;
+        Ok(())
+    })
+    .expect("seed current revision with mixed evidence");
+}
+
+#[test]
+fn quote_hints_skip_non_scene_and_non_object_entries_but_not_truncated_quotes() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let note = json!({"sourceKey": "project:note:1", "quoteDigest": "shared"});
+    let last = json!({"sourceKey": "project:scene:mw-scene-1", "quoteDigest": "last"});
+    let mut entries = vec![json!("invalid entry"), note.clone()];
+    for n in 0..SCENE_PROPOSALS_EVIDENCE_MAX {
+        entries
+            .push(json!({"sourceKey": "project:scene:mw-scene-1", "quoteDigest": n.to_string()}));
+    }
+    entries.push(last.clone());
+    seed_extra_proposal(&db, &fixture, &envelope(json!(entries)));
+    for (id, entry) in [("note", note), ("last", last)] {
+        insert_event(&db, fixture.project(), id, "different");
+        let evidence = envelope(json!([entry]));
+        seed_import(&db, id, OTHER_RUN, id, "original", Some(&evidence));
+    }
+    let page = list(&db, fixture.project(), "mw-scene-1", None, None);
+    let extra = item_titled(&page, "extra");
+    assert!(extra.evidence_truncated);
+    assert_eq!(
+        json!(extra)["existingEvents"],
+        json!([{"eventId": "last", "reasons": ["same-quote"]}])
+    );
+}
+
+#[test]
+fn quote_hints_filter_each_import_by_run_commit_and_compensation() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let evidence = envelope(json!([signal_quote(&db)]));
+    for id in ["a", "b"] {
+        insert_event(&db, fixture.project(), id, SIGNAL);
+        seed_import(&db, id, SAME_RUN, id, SIGNAL, Some(&evidence));
+    }
+    let hints = || signal_hints(&db, &fixture, "mw-scene-1");
+    let titles = json!([
+        {"eventId": "a", "reasons": ["same-title", "same-imported-title"]},
+        {"eventId": "b", "reasons": ["same-title", "same-imported-title"]}
+    ]);
+    assert_eq!(hints(), titles);
+    seed_import(&db, "other", OTHER_RUN, "b", "different", Some(&evidence));
+    let mixed = json!([
+        {"eventId": "b", "reasons": ["same-title", "same-imported-title", "same-quote"]},
+        titles[0]
+    ]);
+    assert_eq!(hints(), mixed);
+    set_commit_proposal_set(&db, "other", Some("mismatch"));
+    assert_eq!(hints(), titles);
+    set_commit_proposal_set(&db, "other", None);
+    assert_eq!(hints(), mixed);
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO narrative_proposal_applications
+                (id,commit_id,proposal_id,revision_id,applied_entity_kind,applied_entity_id,
+                 created_at,application_kind,compensates_application_id)
+             SELECT 'undo',commit_id,proposal_id,revision_id,'event',applied_entity_id,
+                    '2','compensation',id FROM narrative_proposal_applications WHERE id='other'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("compensate only the other run");
+    assert_eq!(hints(), titles);
+}
+
+#[test]
+fn quote_hints_require_a_pair_and_skip_unreadable_or_misshapen_imports() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let quote = signal_quote(&db);
+    let disjoint = envelope(json!([
+        {"sourceKey": quote["sourceKey"], "quoteDigest": "different"},
+        {"sourceKey": "project:scene:elsewhere", "quoteDigest": quote["quoteDigest"]}
+    ]));
+    let bad_shape = envelope(json!({"entry": quote}));
+    let bad_entries =
+        envelope(json!(["not JSON", 3, null, {"sourceKey": quote["sourceKey"], "quoteDigest": 1}]));
+    for (id, data) in [
+        // Each new id sorts first, even after reaching the three-event limit.
+        ("object", Some(bad_shape.as_str())),
+        ("null", None),
+        ("entries", Some(bad_entries.as_str())),
+        ("disjoint", Some(disjoint.as_str())),
+        ("broken", Some("{")),
+    ] {
+        insert_event(&db, fixture.project(), id, "edited");
+        seed_import(&db, id, OTHER_RUN, id, SIGNAL, data);
+        assert_eq!(
+            signal_hints(&db, &fixture, "mw-scene-1")[0],
+            json!({"eventId": id, "reasons": ["same-imported-title"]}),
+            "{id} must not match any quote"
+        );
+    }
+}
+
+const BAD_DIGEST: &str = r#"{"effectiveMaterialBasis":{"evidenceSet":[
+    {"sourceKey":"project:scene:mw-scene-3","quoteDigest":"\uD800"}
+]}}"#;
+
+#[test]
+fn import_json_keeps_a_matching_pair_next_to_a_lone_surrogate() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    insert_event(&db, fixture.project(), "mixed", "edited");
+    let mixed = format!(
+        r#"{{"effectiveMaterialBasis":{{"evidenceSet":[
+            {{"sourceKey":"project:scene:mw-scene-3","quoteDigest":"\uD800"}}, {}
+        ]}}}}"#,
+        signal_quote(&db)
+    );
+    seed_import(&db, "mixed", OTHER_RUN, "mixed", SIGNAL, Some(&mixed));
+    assert_eq!(
+        signal_hints(&db, &fixture, "mw-scene-1"),
+        json!([{"eventId": "mixed", "reasons": ["same-imported-title", "same-quote"]}])
+    );
+}
+
+#[test]
+fn import_json_bad_digest_keeps_only_title_reasons() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    insert_event(&db, fixture.project(), "bad", SIGNAL);
+    seed_import(&db, "bad", OTHER_RUN, "bad", SIGNAL, Some(BAD_DIGEST));
+    assert_eq!(
+        signal_hints(&db, &fixture, "mw-scene-1"),
+        json!([{"eventId": "bad", "reasons": ["same-title", "same-imported-title"]}])
+    );
+}
+
+#[test]
+fn import_json_bad_source_keeps_only_title_reasons() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    insert_event(&db, fixture.project(), "bad", SIGNAL);
+    let bad = r#"{"effectiveMaterialBasis":{"evidenceSet":[
+        {"sourceKey":"project:scene:\uD800","quoteDigest":"shared"}
+    ]}}"#;
+    seed_import(&db, "bad", OTHER_RUN, "bad", SIGNAL, Some(bad));
+    assert_eq!(
+        signal_hints(&db, &fixture, "mw-scene-1"),
+        json!([{"eventId": "bad", "reasons": ["same-title", "same-imported-title"]}])
+    );
+}
+
+#[test]
+fn import_json_keeps_a_matching_import_from_another_run_of_the_same_event() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    insert_event(&db, fixture.project(), "both", "edited");
+    seed_import(&db, "bad", SAME_RUN, "both", SIGNAL, Some(BAD_DIGEST));
+    let good = envelope(json!([signal_quote(&db)]));
+    seed_import(&db, "good", OTHER_RUN, "both", "other", Some(&good));
+    assert_eq!(
+        signal_hints(&db, &fixture, "mw-scene-1"),
+        json!([{"eventId": "both", "reasons": ["same-imported-title", "same-quote"]}])
+    );
+}
+
+#[test]
+fn import_json_matches_decoded_digests_but_never_replacement_characters() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let current = r#"{"effectiveMaterialBasis":{"evidenceSet":[
+        {"sourceKey":"project:scene:mw-scene-1","quoteDigest":"shared"},
+        {"sourceKey":"project:scene:mw-scene-1","quoteDigest":"\uFFFD"},
+        {"sourceKey":"project:scene:\uFFFD","quoteDigest":"shared"}
+    ]}}"#;
+    seed_extra_proposal(&db, &fixture, current);
+    let escaped = r#"{"effectiveMaterialBasis":{"evidenceSet":[
+        {"sourceKey":"project:scene:mw-scene-1","quoteDigest":"\u0073hared"}
+    ]}}"#;
+    let replacements = r#"{"effectiveMaterialBasis":{"evidenceSet":[
+        {"sourceKey":"project:scene:mw-scene-1","quoteDigest":"\uFFFD"},
+        {"sourceKey":"project:scene:\uFFFD","quoteDigest":"shared"}
+    ]}}"#;
+    for (id, data) in [("escaped", escaped), ("replacements", replacements)] {
+        insert_event(&db, fixture.project(), id, "edited");
+        seed_import(&db, id, OTHER_RUN, id, "other", Some(data));
+    }
+    let page = list(&db, fixture.project(), "mw-scene-1", None, None);
+    assert_eq!(
+        json!(item_titled(&page, "extra"))["existingEvents"],
+        json!([{"eventId": "escaped", "reasons": ["same-quote"]}])
+    );
+}
+
+#[test]
+fn import_json_bad_title_preserves_other_hints_and_excludes_the_origin_proposal() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let current = r#"{"effectiveMaterialBasis":{"evidenceSet":[
+        {"sourceKey":"project:scene:mw-scene-1","quoteDigest":"shared"}
+    ]}}"#;
+    seed_extra_proposal(&db, &fixture, current);
+    insert_event(&db, fixture.project(), "other", "extra");
+    insert_event(&db, fixture.project(), "own", "extra");
+    seed_import_revision(&db, "extra", "own", r#"{"title":"\uD800"}"#, None);
+    let page = list(&db, fixture.project(), "mw-scene-1", None, None);
+    let extra = item_titled(&page, "extra");
+    assert_eq!(
+        extra.chronicle_state,
+        SceneProposalChronicleState::NotApplied
+    );
+    assert_eq!(
+        json!(extra)["existingEvents"],
+        json!([{"eventId": "other", "reasons": ["same-title"]}])
+    );
+}
+
+#[test]
+fn quote_hints_limit_only_the_newest_two_thousand_contributed_imports() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    insert_event(&db, fixture.project(), "original", "edited");
+    insert_event(&db, fixture.project(), "filler", "unrelated");
+    let matching = envelope(json!([signal_quote(&db)]));
+    let disjoint = envelope(json!([{"sourceKey": "project:scene:other", "quoteDigest": "other"}]));
+    seed_import(&db, "match", OTHER_RUN, "original", SIGNAL, Some(&matching));
+    // Same timestamp as 'match', but lower id: this template sorts behind it.
+    seed_import(&db, "base", OTHER_RUN, "filler", "other", Some(&disjoint));
+    let copy_newer = |first: u32, last: u32| {
+        db.with_conn(|conn| {
+            let count = conn.execute(
+                "WITH RECURSIVE copies(n) AS (VALUES (?1) UNION ALL SELECT n+1 FROM copies WHERE n<?2)
+                 INSERT INTO narrative_proposal_applications
+                    (id,commit_id,proposal_id,revision_id,applied_entity_kind,applied_entity_id,created_at)
+                 SELECT 'copy-'||n,commit_id,proposal_id,revision_id,'event',applied_entity_id,'2'
+                   FROM copies,narrative_proposal_applications WHERE id='base'",
+                [first, last],
+            )?;
+            // Two fields still count as one Application.
+            let contributions = conn.execute(
+                "INSERT INTO narrative_application_contributions
+                    (id,project_id,application_id,commit_id,proposal_id,revision_id,
+                     target_object_identity,field_path,target_state,created_at)
+                 SELECT a.id||field,c.project_id,a.id,a.commit_id,a.proposal_id,a.revision_id,
+                        c.target_object_identity,field,'unchanged',a.created_at
+                   FROM narrative_proposal_applications a, narrative_application_contributions c,
+                        (SELECT 'title' field UNION ALL SELECT 'description')
+                  WHERE c.id='base' AND a.id LIKE 'copy-%'
+                    AND CAST(substr(a.id,6) AS INTEGER) BETWEEN ?1 AND ?2",
+                [first, last],
+            )?;
+            assert_eq!(count, (last - first + 1) as usize);
+            assert_eq!(contributions, count * 2);
+            Ok(())
+        })
+        .expect("duplicate only the disjoint import");
+    };
+    copy_newer(1, 1999);
+    assert_eq!(
+        signal_hints(&db, &fixture, "mw-scene-1"),
+        json!([{"eventId": "original", "reasons": ["same-imported-title", "same-quote"]}])
+    );
+    copy_newer(2000, 2000);
+    let start = std::time::Instant::now();
+    let page = list(&db, fixture.project(), "mw-scene-1", None, None);
+    eprintln!("scene read with 2,000 newer imports: {:?}", start.elapsed());
+    assert_eq!(
+        json!(item_titled(&page, SIGNAL))["existingEvents"],
+        json!([{"eventId": "original", "reasons": ["same-imported-title"]}])
     );
 }
 

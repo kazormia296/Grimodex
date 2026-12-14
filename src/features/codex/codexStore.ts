@@ -653,7 +653,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const undoPatch: Record<string, unknown> = {};
     for (const key of Object.keys(data)) {
       const v = (before as unknown as Record<string, unknown>)[key];
-      undoPatch[key] = historyTextFields.includes(key) ? (v ?? undefined) : v;
+      undoPatch[key] =
+        key !== "summary" && historyTextFields.includes(key)
+          ? (v ?? undefined)
+          : v;
     }
     // Defensive copy so later mutation of `data` by the caller cannot change
     // the redo behavior captured in this closure.
