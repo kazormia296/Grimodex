@@ -6,6 +6,7 @@ import {
   getConfig,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
@@ -30,12 +31,20 @@ afterEach(async () => {
 });
 
 const type = (keys: string) => act(() => userEvent.keyboard(keys));
+const pressKey = (key: string) =>
+  getConfig().asyncWrapper(() => userEvent.keyboard(`{${key}}`));
+// Radix は退場中も capture で Escape を処理する。欄に渡す打鍵は退場後に送る。
+const waitForDialogExit = () =>
+  waitFor(() =>
+    expect(screen.queryByRole("alertdialog", { hidden: true })).toBeNull(),
+  );
 const click = (name: string) =>
   act(() => userEvent.click(screen.getByRole("button", { name })));
 
 // 両入口は未開通。欄は直接描画し、終了要求とダイアログの順は BootstrapHost に合わせる。
 function setup(initialText = "") {
   const save = vi.fn(async () => {});
+  const onPopoverClose = vi.fn();
   const close = vi.fn(async () => {});
   const failure = vi.fn();
   const onExport = vi.fn();
@@ -82,7 +91,10 @@ function setup(initialText = "") {
             anchorY={10}
             initialText={initialText}
             onConfirm={save}
-            onClose={() => setEditing(false)}
+            onClose={() => {
+              onPopoverClose();
+              setEditing(false);
+            }}
           />
         )}
       </>
@@ -98,6 +110,7 @@ function setup(initialText = "") {
     request,
     requestClose,
     save,
+    onPopoverClose,
     close,
     failure,
     onExport,
@@ -130,7 +143,8 @@ it.each(["Enter", "Escape"])(
     await click("キャンセル");
     await type("d");
     expect(input).toHaveValue("abcd");
-    await type(`{${key}}`);
+    if (key === "Escape") await waitForDialogExit();
+    await pressKey(key);
     if (key === "Enter") expect(save).toHaveBeenCalledExactlyOnceWith("abcd");
     else expect(save).not.toHaveBeenCalled();
     expect(input).not.toBeInTheDocument();
@@ -143,15 +157,46 @@ it.each(["Enter", "Escape"])(
   async (key) => {
     const { input, save } = await refuseClose();
     // act で打鍵全体をまとめず、capture と bubble の間の lease 解除を実際に通す。
-    await getConfig().asyncWrapper(() => userEvent.keyboard("{Escape}"));
+    await pressKey("Escape");
     expect(isQuiescenceLeaseActive()).toBe(false);
     expect(input).toHaveFocus();
     await type("d");
     expect(input).toHaveValue("abcd");
-    await type(`{${key}}`);
+    if (key === "Escape") await waitForDialogExit();
+    await pressKey(key);
     if (key === "Enter") expect(save).toHaveBeenCalledExactlyOnceWith("abcd");
     else expect(save).not.toHaveBeenCalled();
     expect(input).not.toBeInTheDocument();
+    expect(shouldVetoBeforeUnload(true, null)).toBe(false);
+  },
+);
+
+it.each(["Escape", "Enter"])(
+  "window の capture で処理済みの %s では稿を保ち、押し直した時だけ処理する",
+  async (key) => {
+    const { input, save, onPopoverClose } = setup();
+    await type("abc");
+    expect(input).toHaveFocus();
+    const draft = getBeatDraft("header");
+    window.addEventListener("keydown", (event) => event.preventDefault(), {
+      capture: true,
+      once: true,
+    });
+    await pressKey(key);
+    expect(save).not.toHaveBeenCalled();
+    expect(onPopoverClose).not.toHaveBeenCalled();
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue("abc");
+    expect(getBeatDraft("header")).toBe(draft);
+    expect(draft?.text).toBe("abc");
+    expect(shouldVetoBeforeUnload(true, null)).toBe(true);
+
+    await pressKey(key);
+    if (key === "Enter") expect(save).toHaveBeenCalledExactlyOnceWith("abc");
+    else expect(save).not.toHaveBeenCalled();
+    expect(onPopoverClose).toHaveBeenCalledOnce();
+    expect(input).not.toBeInTheDocument();
+    expect(getBeatDraft("header")).toBeUndefined();
     expect(shouldVetoBeforeUnload(true, null)).toBe(false);
   },
 );
@@ -169,6 +214,7 @@ it.each(["Escape", "Enter"])(
       await getConfig().asyncWrapper(() => userEvent.keyboard(`{${key}>}`));
       expect(isQuiescenceLeaseActive()).toBe(false);
       expect(input).toHaveFocus();
+      if (key === "Escape") await waitForDialogExit();
       // 実窓の自動リピートの代わりに、キーを離す前に復帰した欄へ送る。
       fireEvent.keyDown(input, { key, repeat: true });
       expect(save).not.toHaveBeenCalled();
@@ -179,7 +225,7 @@ it.each(["Escape", "Enter"])(
     } finally {
       await getConfig().asyncWrapper(() => userEvent.keyboard(`{/${key}}`));
     }
-    await type(`{${key}}`);
+    await pressKey(key);
     if (key === "Enter") expect(save).toHaveBeenCalledExactlyOnceWith("abc");
     else expect(save).not.toHaveBeenCalled();
     expect(input).not.toBeInTheDocument();
@@ -259,6 +305,42 @@ it.each(["解除前", "解除直後"])(
     act(() => next.release());
     await type("d");
     expect(input).toHaveValue("abcd");
+  },
+);
+
+it.each(["body", "閉じたダイアログ"])(
+  "固定前に Tab で離れた欄には解除時のフォーカスが%sでも戻さない",
+  async (active) => {
+    const { input, requestClose, onDialogClosed } = setup();
+    render(<button>移動先</button>);
+    const next = screen.getByRole("button", { name: "移動先" });
+    await getConfig().asyncWrapper(() => userEvent.keyboard("abc{Tab}"));
+    expect(next).toHaveFocus();
+    const focused = vi.fn();
+    input.addEventListener("focus", focused);
+    if (active === "body") {
+      let lease!: ReturnType<typeof acquireQuiescenceLease>;
+      act(() => {
+        lease = acquireQuiescenceLease("workspace-open");
+      });
+      next.blur();
+      expect(document.body).toHaveFocus();
+      act(() => lease.release());
+    } else {
+      requestClose();
+      const dialog = await screen.findByRole("alertdialog");
+      onDialogClosed.mockImplementationOnce(() =>
+        document.activeElement?.closest(
+          '[role="alertdialog"][data-state="closed"]',
+        ),
+      );
+      await pressKey("Escape");
+      expect(onDialogClosed).toHaveReturnedWith(dialog);
+    }
+    expect(isQuiescenceLeaseActive()).toBe(false);
+    expect(focused).not.toHaveBeenCalled();
+    expect(input).toHaveValue("abc");
+    expect(getBeatDraft("header")?.text).toBe("abc");
   },
 );
 

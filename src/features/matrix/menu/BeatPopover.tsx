@@ -39,7 +39,7 @@ export function BeatPopover({
 }: Props) {
   const { t } = useTranslation();
   const locked = useSyncExternalStore(subscribeQuiescenceLease, isInputLocked);
-  const suspendedInput = useRef<HTMLInputElement | null>(null);
+  const focusTarget = useRef<"initial" | HTMLInputElement | null>("initial");
   const composing = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const ref = useRef<HTMLDivElement>(null);
@@ -56,7 +56,8 @@ export function BeatPopover({
     const draft = getBeatDraft(field);
     if (draft) draft.close = onClose;
     if (locked) {
-      suspendedInput.current = input;
+      // 復帰前に再び固定されても、最初の固定で外した欄を忘れない。
+      if (document.activeElement === input) focusTarget.current = input;
       input.blur();
       composing.current = false;
     } else {
@@ -90,10 +91,11 @@ export function BeatPopover({
   useEffect(() => {
     const input = inputRef.current;
     if (locked || isInputLocked() || !input?.isConnected) return;
-    if (suspendedInput.current) {
+    const target = focusTarget.current;
+    focusTarget.current = null;
+    if (target !== "initial") {
+      if (target !== input) return;
       const active = document.activeElement;
-      if (suspendedInput.current !== input) return;
-      suspendedInput.current = null;
       if (
         active !== document.body &&
         !active?.closest('[role="alertdialog"][data-state="closed"]')
@@ -116,6 +118,7 @@ export function BeatPopover({
         (e.key === "Insert" && e.shiftKey && !e.altKey);
     if (imeKey || edit || e.key === "Backspace" || e.key === "Delete") mark();
     if (imeKey || composing.current || e.nativeEvent.isComposing) return;
+    if (e.defaultPrevented) return;
     const draft = getBeatDraft(field);
     if (e.key === "Enter") {
       e.preventDefault();
