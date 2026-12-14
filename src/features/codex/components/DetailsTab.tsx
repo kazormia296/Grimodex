@@ -302,15 +302,7 @@ export function DetailsTab({
   const rootRef = useRef<HTMLDivElement>(null);
   const readComposition = useCompositionActivity(rootRef);
   useDropPhaseDraftConflicts(entry.id);
-  const needsPhaseChoice = (id: string) =>
-    pendingPhaseSummariesRef.current.get(id)?.needsChoice ||
-    pendingPhaseContentsRef.current.get(id)?.needsChoice;
-  // 読取り失敗後も選び直し待ちの Phase は巡回で飛ばせる。他の Phase まで止めない。
-  const pauseForConflict =
-    !!entryPhaseConflict &&
-    (found.some((c) => !needsPhaseChoice(c.documentKey.phaseId)) ||
-      (!hasSaveableDraft(pendingPhaseSummariesRef.current) &&
-        !hasSaveableDraft(pendingPhaseContentsRef.current)));
+  const hasEntryPhaseConflict = entryPhaseConflict !== undefined;
 
   const documentKeyForPhase = useCallback(
     (phaseId: string): DetailDraftSource => ({
@@ -619,7 +611,7 @@ export function DetailsTab({
   }, [flushPhaseContentSave, flushPhaseSummarySave, phaseBodyFlushes]);
 
   useEffect(() => {
-    if (pauseForConflict || reloadPending) {
+    if (hasEntryPhaseConflict || reloadPending) {
       pausePhaseSummarySave();
       pausePhaseContentSave();
     } else {
@@ -627,7 +619,7 @@ export function DetailsTab({
       resumePhaseContentSave();
     }
   }, [
-    pauseForConflict,
+    hasEntryPhaseConflict,
     reloadPending,
     pausePhaseContentSave,
     pausePhaseSummarySave,
@@ -996,12 +988,7 @@ export function DetailsTab({
       draft = { value, base: phaseBasesRef.current[field] };
       drafts.set(phaseId, draft);
     }
-    if (
-      reloadsRef.current.get(phaseId)?.explicit ||
-      needsPhaseChoice(phaseId)
-    ) {
-      draft.needsChoice = true;
-    }
+    if (reloadsRef.current.get(phaseId)?.explicit) draft.needsChoice = true;
     draft.reservation = { scheduled: schedule() };
   };
 

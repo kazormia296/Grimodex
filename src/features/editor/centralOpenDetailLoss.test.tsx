@@ -3144,6 +3144,8 @@ describe(
           ["同じ巡回・読取り失敗", "詳細"],
           ["同じ巡回・一覧読取り失敗", "下書き"],
           ["別欄の予約拒否・読取り失敗", "下書き"],
+          ["同じ巡回・読取り失敗・保持", "下書き"],
+          ["同じ巡回・読取り失敗・閉じ直し", "下書き"],
         ])("%s → %sで A を再読み込み後に自動保存", async (path, source) => {
           vi.useFakeTimers();
           const { a } = seed();
@@ -3151,7 +3153,7 @@ describe(
           const keyA = phaseKey(a);
           const keyB = { ...keyA, phaseId: "phase-2" };
           const dirty = useEditorSessionStore.getState().isDocumentDirty;
-          const detail = reopen(a);
+          let detail = reopen(a);
           await advance();
           const input = (f: Field, value: string) => {
             act(() => {
@@ -3228,17 +3230,50 @@ describe(
           await act(async () => fireEvent.click(button(target, "reload")!));
           await advance();
           expect(h.phaseReadGate).toBeNull();
-          if (failed && rejected) {
-            // 再選択待ちの A の空いていた欄を、B と一緒に送らない。
-            act(() => useTreeStore.getState().setActiveScene("scene-1"));
-            await advance();
-            expect(shown(detail, first)).toBe("捨てるA");
-            input(field, "Aの追記");
-          }
           expect(h.phaseWrites).toBe(0);
+          const keep = path.includes("保持");
+          if (failed) {
+            if (rejected) {
+              // 再選択待ちの A の空いていた欄を、B と一緒に送らない。
+              act(() => useTreeStore.getState().setActiveScene("scene-1"));
+              await advance();
+              expect(shown(detail, first)).toBe("捨てるA");
+              input(field, "Aの追記");
+              act(() => useTreeStore.getState().setActiveScene("scene-2"));
+            }
+            await advance(3000);
+            expect(conflictKeys()).toEqual([detailDraftKey(keyA)]);
+            expect(dirty(keyA)).toBe(true);
+            expect(h.phaseB!.version).toBe(0);
+            expect(h.phaseWrites).toBe(0);
+            expect(shown(detail, field)).toBe("手元B");
+            expect(dirty(keyB)).toBe(true);
+            if (path.includes("閉じ直し")) {
+              detail.unmount();
+              act(() => useTreeStore.getState().setActiveScene("scene-1"));
+              detail = reopen(a);
+              await advance();
+              expect(shown(detail, first)).toBe("捨てるA");
+              expect(button(detail, "reload")).not.toBeNull();
+              act(() => useTreeStore.getState().setActiveScene("scene-2"));
+              await advance(3000);
+              expect(shown(detail, field)).toBe("手元B");
+              expect(dirty(keyB)).toBe(true);
+            }
+            await act(async () => {
+              await expect(flushAllAutoSaves()).rejects.toThrow();
+            });
+            expect(h.phaseWrites).toBe(0);
+            await act(async () => {
+              fireEvent.click(button(detail, keep ? "keep" : "reload")!);
+            });
+            await advance();
+            expect(conflictKeys()).toEqual([]);
+            expect(h.phaseWrites).toBe(0);
+          }
           await advance(3000);
-          expect(conflictKeys()).toEqual(failed ? [detailDraftKey(keyA)] : []);
-          expect(dirty(keyA)).toBe(failed);
+          expect(conflictKeys()).toEqual([]);
+          expect(dirty(keyA)).toBe(false);
           expect(h.phaseB!.version).toBe(1);
           expect(h.phaseB![column(field)]).toContain("手元B");
           expect(h.phaseB![column(other)]).toBe(
@@ -3246,15 +3281,7 @@ describe(
           );
           expect(dirty(keyB)).toBe(false);
           if (!path.includes("直接閉じる")) {
-            await act(async () => {
-              if (failed) await expect(flushAllAutoSaves()).rejects.toThrow();
-              else await flushAllAutoSaves();
-            });
-          }
-          if (failed) {
-            await act(async () => fireEvent.click(button(detail, "reload")!));
-            await advance();
-            act(() => useTreeStore.getState().setActiveScene("scene-2"));
+            await act(async () => flushAllAutoSaves());
           }
           detail.unmount();
           await advance(3000);
@@ -3263,8 +3290,9 @@ describe(
           expect(shown(again, field)).toBe("手元B");
           await act(async () => flushAllAutoSaves());
           expect(conflictKeys()).toEqual([]);
-          expect(h.phase).toEqual(outside);
-          expect(h.phaseWrites).toBe(1);
+          if (keep) expect(stored(first)).toBe("捨てるA");
+          else expect(h.phase).toEqual(outside);
+          expect(h.phaseWrites).toBe(keep ? 2 : 1);
         });
       });
 
