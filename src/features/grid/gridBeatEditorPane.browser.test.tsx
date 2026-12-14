@@ -1102,6 +1102,59 @@ describe("Grid の未配置ビートの番号", () => {
     grid.expectClosed();
   });
 
+  it.each(["元の世代の再発行", "一覧の再取得"])(
+    "同じ act で一致・不一致の順に発行しても読まず、%sで一度だけ読んで保存できる",
+    async (retry) => {
+      await useTreeStore.getState().reloadTreeOrThrow(projectId);
+      const grid = mountCard("切替中");
+      db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [
+        JSON.stringify([beat("other", "別の作業場の本文")]),
+      ]);
+      await act(async () => {
+        setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 1 });
+        setCurrentWorkspaceIdentity({ path: "/other.gdx", openRevision: 2 });
+      });
+      expect.soft(beatReads).not.toHaveBeenCalled();
+      expect(preview()).toEqual({ placed: null, unplaced: '["古い一覧"]' });
+      expect(grid.rows()[0].textContent).toBe("古い一覧");
+      grid.expectClosed();
+
+      db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [
+        JSON.stringify([beat("A"), beat("B")]),
+      ]);
+      if (retry === "元の世代の再発行") await cancelWorkspaceSwitch("切替中");
+      else
+        await act(async () =>
+          useTreeStore.getState().reloadTreeOrThrow(projectId),
+        );
+      expect(beatReads).toHaveBeenCalledOnce();
+      expect(preview().unplacedBeatIds).toEqual(["A", "B"]);
+      await grid.editB("B");
+      expect(saved()).toEqual([beat("A"), beat("B", "B edited")]);
+    },
+  );
+
+  it.each(["前", "後"])(
+    "SELECT 保留中にツリーの世代が替われば古い結果を採らない（identity の通知は応答の%s）",
+    async (timing) => {
+      await useTreeStore.getState().reloadTreeOrThrow(projectId);
+      beatRead = latch();
+      const grid = card();
+      await until(() => beatRead?.entered.mock.calls.length);
+      // 一覧の差し替えによるキャンセルとは独立に、世代だけを進める。
+      act(() => useTreeStore.setState({ hydratedWorkspaceOpenRevision: 2 }));
+      const publish = () =>
+        setCurrentWorkspaceIdentity({ path: "/other.gdx", openRevision: 2 });
+      if (timing === "前") act(publish);
+      await act(async () => beatRead?.release());
+      if (timing === "後") act(publish);
+      expect(beatReads).toHaveBeenCalledOnce();
+      expect(preview()).toEqual({ placed: null, unplaced: '["古い一覧"]' });
+      expect(grid.rows()[0].textContent).toBe("古い一覧");
+      grid.expectClosed();
+    },
+  );
+
   it.each(["元の作業場", "別の作業場"])(
     "発行前にマウントし、SELECT を保留して%sを発行しても、一覧更新なしで同世代の新しい読込だけを使う",
     async (target) => {

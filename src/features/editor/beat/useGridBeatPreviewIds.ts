@@ -28,17 +28,19 @@ export function useGridBeatPreviewIds(
     const scope = gridBeatScope();
     const owner = workspace.getCurrentWorkspaceIdentity();
     const generation = useTreeStore.getState().hydratedWorkspaceOpenRevision;
+    const hasOwner = owner && owner.openRevision === generation;
     let active = true;
     const current = () =>
       active &&
       scope === gridBeatScope() &&
+      generation === useTreeStore.getState().hydratedWorkspaceOpenRevision &&
       pendingText(useTreeStore.getState().nodePreviews[sceneId]) === unplaced;
     const check = () => {
       // 切替が中止されたら次の一覧更新で読み直せるよう、購読は残す。
       if (!current()) active = false;
     };
     const stopWorkspace = workspace.subscribeCurrentWorkspaceIdentity((now) => {
-      if (owner || projectId !== getCurrentProjectId()) check();
+      if (hasOwner || projectId !== getCurrentProjectId()) check();
       else if (now?.openRevision === generation) refresh();
     });
     const stopProject = useProjectStore.subscribe(check);
@@ -48,7 +50,7 @@ export function useGridBeatPreviewIds(
       if (next === before || projectId !== getCurrentProjectId()) return;
       if (scope !== gridBeatScope()) {
         const now = workspace.getCurrentWorkspaceIdentity();
-        if (owner || now?.openRevision !== generation) return;
+        if (hasOwner || now?.openRevision !== generation) return;
       }
       // 配置済みだけなら継続。ツリー再取得では同じ表示でも nodes も替わる。
       if (
@@ -87,7 +89,7 @@ export function useGridBeatPreviewIds(
         unplacedBeatIds,
       });
     }
-    if (!owner) return cancel;
+    if (!hasOwner) return cancel;
     void read().catch(() => {
       // 読めない時は番号なしのままにし、位置での編集を許さない。
     });
