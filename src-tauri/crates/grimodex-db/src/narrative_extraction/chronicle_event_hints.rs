@@ -1,10 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use rusqlite::{params, Connection};
+use grimodex_core::narrative_ir::CHRONICLE_EVENT_PROPOSAL_KIND;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
 use super::chronicle_duplicate_recheck::normalize_title;
+use super::models::AppendDecisionPayload;
 use super::scene_proposals::{evidence_entries, SceneProposalItem, SCENE_SOURCE_PREFIX};
 
 const QUOTE_IMPORT_LIMIT: i64 = 2_000;
@@ -64,20 +66,78 @@ SELECT e.id, e.title, coalesce(i.origins, '[]'), coalesce(q.pairs, '[]')
                 LEFT JOIN quotes q ON q.event_id = e.id
  WHERE e.project_id = ?1 ORDER BY e.id";
 
-/// Page positions keyed by the full sealed evidence, not the displayed excerpts.
-#[derive(Default)]
-pub(super) struct EventHintTargets {
-    titles: HashMap<String, Vec<usize>>,
-    quotes: HashMap<(String, String), Vec<usize>>,
+// Select the latest Decision before filtering its actor or contents. A bad or
+// absent evidence list must not discard a title match (and vice versa).
+pub(super) const PREVIOUS_ANSWERS_SQL: &str = "
+SELECT p.id, s.run_id, json_extract(d.decision_json, '$.existingEventId'),
+       CASE WHEN json_valid(r.payload_json) THEN
+            CASE WHEN json_type(r.payload_json, '$.title') = 'text'
+                 THEN json_extract(r.payload_json, '$.title') END END,
+       CASE WHEN json_type(ev.value, '$.sourceKey') = 'text' THEN json_extract(ev.value, '$.sourceKey') END,
+       CASE WHEN json_type(ev.value, '$.quoteDigest') = 'text' THEN json_extract(ev.value, '$.quoteDigest') END
+  FROM narrative_proposal_sets s
+  JOIN narrative_proposals p ON p.proposal_set_id = s.id
+  JOIN narrative_proposal_revisions r ON r.id = p.current_revision_id AND r.proposal_id = p.id
+  JOIN narrative_proposal_decisions d ON d.id = (
+       SELECT latest.id FROM narrative_proposal_decisions latest
+              INDEXED BY idx_narrative_decisions_proposal_created_id
+        WHERE latest.proposal_id = p.id AND latest.revision_id = r.id
+        ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)
+  LEFT JOIN json_each(CASE WHEN json_valid(r.reconciliation_envelope_json)
+                           THEN r.reconciliation_envelope_json END,
+                      '$.effectiveMaterialBasis.evidenceSet') ev
+         ON typeof(ev.key) = 'integer' AND ev.type = 'object'
+ WHERE s.project_id = ?1 AND p.kind = ?2 AND p.status = 'rejected'
+   AND d.decision = 'rejected' AND d.actor_kind = 'human'
+   AND CASE WHEN json_valid(d.decision_json) THEN
+            json_extract(d.decision_json, '$.probableDuplicateChoice') = 'skip-as-same'
+            AND json_type(d.decision_json, '$.existingEventId') = 'text' END";
+
+pub(super) fn revision_fields(payload_json: &str, envelope_json: &str) -> (Option<String>, Value) {
+    let payload: Value = serde_json::from_str(payload_json).unwrap_or(Value::Null);
+    let title = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    (
+        title,
+        serde_json::from_str(envelope_json).unwrap_or(Value::Null),
+    )
 }
 
-impl EventHintTargets {
-    pub(super) fn include(&mut self, index: usize, title: Option<&str>, envelope: &Value) {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Target<'a> {
+    index: usize,
+    proposal_id: &'a str,
+    run_id: &'a str,
+}
+
+/// Page positions keyed by the full sealed evidence, not the displayed excerpts.
+#[derive(Default)]
+pub(super) struct EventHintTargets<'a> {
+    titles: HashMap<String, Vec<Target<'a>>>,
+    quotes: HashMap<(String, String), Vec<Target<'a>>>,
+}
+
+impl<'a> EventHintTargets<'a> {
+    pub(super) fn include(
+        &mut self,
+        index: usize,
+        proposal_id: &'a str,
+        run_id: &'a str,
+        title: Option<&str>,
+        envelope: &Value,
+    ) {
         let title = normalize_title(title.unwrap_or_default());
         if title.is_empty() {
             return;
         }
-        self.titles.entry(title).or_default().push(index);
+        let target = Target {
+            index,
+            proposal_id,
+            run_id,
+        };
+        self.titles.entry(title).or_default().push(target);
         for entry in evidence_entries(envelope) {
             let (Some(source), Some(digest)) =
                 (entry["sourceKey"].as_str(), entry["quoteDigest"].as_str())
@@ -88,47 +148,102 @@ impl EventHintTargets {
                 self.quotes
                     .entry((source.to_owned(), digest.to_owned()))
                     .or_default()
-                    .push(index);
+                    .push(target);
             }
         }
     }
 
-    pub(super) fn add_event_hints(
+    fn by_title(&self, title: &str) -> &[Target<'a>] {
+        self.titles
+            .get(&normalize_title(title))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn by_quote<'b>(
+        &'b self,
+        run: &'b str,
+        pair: (String, String),
+    ) -> impl Iterator<Item = Target<'a>> + 'b {
+        self.quotes
+            .get(&pair)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |target| target.run_id != run)
+    }
+
+    fn previous_answers(
+        &self,
+        conn: &Connection,
+        project_id: &str,
+    ) -> anyhow::Result<HashMap<String, HashSet<Target<'a>>>> {
+        let mut answers = HashMap::<String, HashSet<Target<'a>>>::new();
+        let mut statement = conn.prepare(PREVIOUS_ANSWERS_SQL)?;
+        let mut rows = statement.query(params![project_id, CHRONICLE_EVENT_PROPOSAL_KIND])?;
+        while let Some(row) = rows.next()? {
+            // json_extract can return invalid UTF-8 for a lone surrogate. Decode
+            // each field separately so one broken pair cannot hide its siblings.
+            let Ok(event) = row.get_ref(2)?.as_str() else {
+                continue;
+            };
+            if event.is_empty() {
+                continue;
+            }
+            let proposal = row.get_ref(0)?.as_str()?;
+            let run = row.get_ref(1)?.as_str()?;
+            let mut record = |target: Target<'a>| {
+                if target.proposal_id != proposal {
+                    answers.entry(event.to_owned()).or_default().insert(target);
+                }
+            };
+            if let Ok(title) = row.get_ref(3)?.as_str() {
+                for &target in self.by_title(title) {
+                    record(target);
+                }
+            }
+            if let (Ok(source), Ok(digest)) = (row.get_ref(4)?.as_str(), row.get_ref(5)?.as_str()) {
+                for target in self.by_quote(run, (source.to_owned(), digest.to_owned())) {
+                    record(target);
+                }
+            }
+        }
+        Ok(answers)
+    }
+
+    fn visit_matches(
         self,
         conn: &Connection,
         project_id: &str,
-        items: &mut [SceneProposalItem],
+        mut visit: impl FnMut(usize, &str, Vec<&'static str>),
     ) -> anyhow::Result<()> {
         if self.titles.is_empty() {
             return Ok(());
         }
+        let mut previous = self.previous_answers(conn, project_id)?;
         let mut statement = conn.prepare(EVENTS_SQL)?;
         let mut rows = statement.query(params![project_id, QUOTE_IMPORT_LIMIT])?;
         while let Some(row) = rows.next()? {
-            let current = normalize_title(row.get_ref(1)?.as_str()?);
+            let current = row.get_ref(1)?.as_str()?;
             // SQLite can emit invalid UTF-8 for lone JSON surrogates. Keep origin IDs
             // for self-exclusion and reject damaged quote pairs individually below.
             let origins: Vec<(String, Option<String>)> =
                 serde_json::from_str(&String::from_utf8_lossy(row.get_ref(2)?.as_bytes()?))?;
             let quotes: Vec<(String, String, String)> =
                 serde_json::from_str(&String::from_utf8_lossy(row.get_ref(3)?.as_bytes()?))?;
-            let mut matches = HashMap::<usize, Vec<&'static str>>::new();
-            let mut record = |index, reason| {
-                let reasons = matches.entry(index).or_default();
+            let event_id = row.get_ref(0)?.as_str()?;
+            let mut matches = HashMap::<Target, Vec<&'static str>>::new();
+            let mut record = |target, reason| {
+                let reasons = matches.entry(target).or_default();
                 if !reasons.contains(&reason) {
                     reasons.push(reason);
                 }
             };
-            if let Some(indices) = self.titles.get(&current) {
-                for &index in indices {
-                    record(index, "same-title");
-                }
+            for &target in self.by_title(current) {
+                record(target, "same-title");
             }
             for title in origins.iter().filter_map(|(_, title)| title.as_deref()) {
-                if let Some(indices) = self.titles.get(&normalize_title(title)) {
-                    for &index in indices {
-                        record(index, "same-imported-title");
-                    }
+                for &target in self.by_title(title) {
+                    record(target, "same-imported-title");
                 }
             }
             for (run, source, digest) in quotes {
@@ -137,34 +252,78 @@ impl EventHintTargets {
                 {
                     continue;
                 }
-                if let Some(indices) = self.quotes.get(&(source, digest)) {
-                    for &index in indices {
-                        if items[index].run_id != run {
-                            record(index, "same-quote");
-                        }
-                    }
+                for target in self.by_quote(&run, (source, digest)) {
+                    record(target, "same-quote");
                 }
             }
-            for (index, reasons) in matches {
-                let item = &mut items[index];
-                if origins.iter().any(|(id, _)| id == &item.proposal_id) {
-                    continue;
+            // Only events still present in this project reach this point.
+            if let Some(targets) = previous.remove(event_id) {
+                for target in targets {
+                    record(target, "previously-same");
                 }
-                let hints = &mut item.existing_events;
-                hints.push(ChronicleEventHint {
-                    event_id: row.get(0)?,
-                    reasons,
-                });
-                // Stable within each rank: the query visits events in id order.
-                hints.sort_by_key(|hint| {
-                    (
-                        !hint.reasons.contains(&"same-quote"),
-                        !hint.reasons.contains(&"same-title"),
-                    )
-                });
-                hints.truncate(3);
+            }
+            for (target, reasons) in matches {
+                if !origins.iter().any(|(id, _)| id == target.proposal_id) {
+                    visit(target.index, event_id, reasons);
+                }
             }
         }
         Ok(())
     }
+
+    pub(super) fn add_event_hints(
+        self,
+        conn: &Connection,
+        project_id: &str,
+        items: &mut [SceneProposalItem],
+    ) -> anyhow::Result<()> {
+        self.visit_matches(conn, project_id, |index, event_id, reasons| {
+            let hints = &mut items[index].existing_events;
+            hints.push(ChronicleEventHint {
+                event_id: event_id.to_owned(),
+                reasons,
+            });
+            // Stable within each rank: the query visits events in id order.
+            hints.sort_by_key(|hint| {
+                (
+                    !hint.reasons.contains(&"previously-same"),
+                    !hint.reasons.contains(&"same-quote"),
+                    !hint.reasons.contains(&"same-title"),
+                )
+            });
+            hints.truncate(3);
+        })
+    }
+}
+
+pub(super) fn matches_event_hint(
+    conn: &Connection,
+    payload: &AppendDecisionPayload,
+    event_id: &str,
+) -> anyhow::Result<bool> {
+    let revision = conn
+        .query_row(
+            "SELECT payload_json, coalesce(reconciliation_envelope_json, '')
+               FROM narrative_proposal_revisions WHERE id = ?1 AND proposal_id = ?2",
+            params![payload.revision_id, payload.proposal_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((payload_json, envelope_json)) = revision else {
+        return Ok(false);
+    };
+    let (title, envelope) = revision_fields(&payload_json, &envelope_json);
+    let mut targets = EventHintTargets::default();
+    targets.include(
+        0,
+        &payload.proposal_id,
+        &payload.run_id,
+        title.as_deref(),
+        &envelope,
+    );
+    let mut found = false;
+    targets.visit_matches(conn, &payload.project_id, |_, id, _| {
+        found |= id == event_id
+    })?;
+    Ok(found)
 }
