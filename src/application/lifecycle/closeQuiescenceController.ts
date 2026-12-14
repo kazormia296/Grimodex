@@ -34,7 +34,10 @@ export interface CloseQuiescenceController {
 
 interface CloseQuiescenceOptions {
   hasImmediateVeto: () => boolean;
-  flush: () => Promise<void>;
+  flush: (
+    dependencies: undefined,
+    options: { signal: AbortSignal },
+  ) => Promise<void>;
   close: (control?: CloseControl) => Promise<void>;
   discard?: () => void;
   capture?: (discard: boolean) => () => boolean;
@@ -150,7 +153,7 @@ export function createCloseQuiescenceController(
         await waitForAuthorityBlockingLifecycleIdle(abort.signal);
       }
       if (attempt !== generation) return;
-      if (!discard) await options.flush();
+      if (!discard) await options.flush(undefined, { signal: abort.signal });
       if (attempt !== generation) return;
       const prepared =
         ticket && discard ? await prepareDiscard(abort.signal) : undefined;

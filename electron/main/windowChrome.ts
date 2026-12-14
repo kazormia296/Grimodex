@@ -282,10 +282,10 @@ export function createCloseVetoController(hooks: CloseVetoHooks) {
 
   function cancel() {
     const previous = reset();
-    if (previous?.sent) {
-      cancelled.add(previous.requestId);
-      notifyCancelled();
-    }
+    if (!previous) return;
+    if (previous.sent) cancelled.add(previous.requestId);
+    // 担当不在中の未送信要求を取り消した時も、旧番号の再送を再開する。
+    notifyCancelled();
   }
 
   function issue(attempt: Attempt, discard: boolean) {

@@ -13,6 +13,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAiSettingsStore } from "../store";
 import { useChatStore } from "../chatStore";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { prepareDiscard } from "@/lib/closePreparation";
+import { toast } from "sonner";
 import {
   chatInputDraftKey,
   readChatInputDraft,
@@ -44,12 +46,18 @@ const KEY = chatInputDraftKey({
 function renderInput(onSend: () => Promise<boolean>) {
   const editorRef =
     createRef<Editor | null>() as MutableRefObject<Editor | null>;
-  render(<ChatInput onSend={onSend} editorRef={editorRef} />);
+  const input = (disabled: boolean) => (
+    <ChatInput onSend={onSend} editorRef={editorRef} disabled={disabled} />
+  );
+  const { rerender } = render(input(false));
   const editor = () => {
     if (!editorRef.current) throw new Error("editor is not created");
     return editorRef.current;
   };
-  return { editor };
+  return {
+    editor,
+    setDisabled: (disabled: boolean) => rerender(input(disabled)),
+  };
 }
 
 describe("ChatInput の書きかけの保存", () => {
@@ -78,6 +86,8 @@ describe("ChatInput の書きかけの保存", () => {
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     vi.useRealTimers();
     setCurrentWorkspaceIdentity(null);
   });
@@ -97,6 +107,79 @@ describe("ChatInput の書きかけの保存", () => {
     // debounce を待たずに判定する（空の update による削除と区別する）。
     return editor;
   }
+
+  it.each(["待ち時間後に復旧して破棄", "待ち時間内に復旧"])(
+    "持ち越し後の編集可否だけでは移り先を上書きしない（%s）",
+    async (mode) => {
+      const target = {
+        workspacePath: "/ws/chat-input-draft",
+        projectId: "p1",
+        sessionId: "s2",
+        scopeSlot: "project:::",
+      };
+      const key = chatInputDraftKey(target);
+      const { editor, setDisabled } = renderInput(async () => false);
+      expect(
+        writeChatInputDraft(key, target, 0, {
+          doc: {
+            type: "doc",
+            content: [
+              {
+                type: "paragraph",
+                content: [{ type: "text", text: "移り先" }],
+              },
+            ],
+          },
+          commandId: null,
+        }),
+      ).toBe("saved");
+      const stored = localStorage.getItem(key);
+      const notify = vi.spyOn(toast, "error").mockReturnValue(1);
+      vi.stubGlobal("localStorage", {
+        length: localStorage.length,
+        key: localStorage.key.bind(localStorage),
+        getItem: localStorage.getItem.bind(localStorage),
+        setItem() {
+          throw new DOMException("quota", "QuotaExceededError");
+        },
+      });
+      const settle = () =>
+        act(() => {
+          vi.advanceTimersByTime(CHAT_INPUT_DRAFT_DEBOUNCE_MS);
+        });
+      act(() => {
+        editor().commands.insertContent("持ち越し");
+      });
+      settle();
+      expect(localStorage.getItem(KEY)).toBeNull();
+      act(() => {
+        useChatStore.setState({ activeSessionId: "s2" });
+      });
+      setDisabled(true);
+      expect(editor().isEditable).toBe(false);
+      setDisabled(false);
+      expect(editor().isEditable).toBe(true);
+      if (mode === "待ち時間後に復旧して破棄") {
+        settle();
+        vi.unstubAllGlobals();
+        const allowed = (await prepareDiscard(new AbortController().signal))();
+        expect(localStorage.getItem(key)).toBe(stored);
+        expect(allowed).toBe(false);
+        expect(notify).toHaveBeenCalledOnce();
+      } else {
+        vi.unstubAllGlobals();
+        settle();
+        expect(notify).not.toHaveBeenCalled();
+      }
+      expect(editor().getText()).toBe("持ち越し");
+      expect(localStorage.getItem(key)).toBe(stored);
+      act(() => {
+        editor().commands.insertContent("追記");
+      });
+      settle();
+      expect(readChatInputDraft(key)?.doc).toEqual(editor().getJSON());
+    },
+  );
 
   it("送信が受け付けられたら保存を消す", async () => {
     const onSend = vi.fn(async () => true);

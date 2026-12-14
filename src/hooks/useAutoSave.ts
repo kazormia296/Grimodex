@@ -116,6 +116,7 @@ const autoSaveDocumentKeyProviders = new WeakMap<
 const autoSavePendingWorkChecks = new WeakMap<AutoSave, () => boolean>();
 const autoSaveDetachedOwners = new WeakMap<AutoSave, () => string | null>();
 let autoSaveRegistryRevision = 0;
+let draftGeneration = 0;
 const MAX_REGISTRY_DRAIN_ROUNDS = 50;
 /** 保存か flush の実行中、または自動の再試行の予定がある。失敗して止まった分は含めない。 */
 const autoSaveWriteChecks = new WeakMap<AutoSave, () => boolean>();
@@ -445,6 +446,7 @@ registerQuiescenceProvider({
   stage: "autosave",
   flush: flushAllAutoSaves,
   discard: discardAllAutoSaves,
+  generation: () => draftGeneration,
 });
 
 const MAX_DRAIN_RUNS = 20;
@@ -695,6 +697,7 @@ export function createAutoSave(
   }
 
   function cancel() {
+    if (pending || lastFailed || inFlight) draftGeneration++;
     clearTimer();
     cancelEpoch++;
     nextTimerDelayMs = null;
@@ -720,6 +723,7 @@ export function createAutoSave(
 
   function schedule(): boolean {
     if (!canScheduleQuiescenceMutation()) return false;
+    draftGeneration++;
     clearTimer();
     pending = true;
     // 実行中なら drain が pending を観測して直列 rerun する。別 timer を

@@ -348,6 +348,30 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
     },
   );
 
+  it("未受領の取消は担当不在中に別の close があっても復帰だけで再送する", () => {
+    controller.setHandlerRegistered(true);
+    controller.onCloseEvent();
+    const { requestId } = requestClose.mock.calls[0][0];
+    reply(true);
+    const cancel = { requestId, phase: "cancel" } as const;
+    expect(requestClose).toHaveBeenLastCalledWith(cancel);
+    controller.cancel(); // 同じ離脱の拒否を重ねて観測しても、即時の二重送信はしない。
+    expect(requestClose).toHaveBeenCalledTimes(2);
+    controller.setHandlerRegistered(false);
+    requestClose.mockClear();
+    expect(controller.onCloseEvent()).toBe(false);
+    expect(requestClose).not.toHaveBeenCalled();
+    controller.setHandlerRegistered(true);
+    expect(requestClose).toHaveBeenCalledExactlyOnceWith(cancel);
+    vi.advanceTimersByTime(CLOSE_VETO_TIMEOUT_MS);
+    expect(requestClose).toHaveBeenCalledTimes(2);
+    expect(requestClose).toHaveBeenLastCalledWith(cancel);
+    reply();
+    vi.advanceTimersByTime(CLOSE_VETO_TIMEOUT_MS);
+    expect(requestClose).toHaveBeenCalledTimes(2);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
   it("取消は担当の不在を受領にせず、登録の復帰で再送し、文書退場で回収する", () => {
     controller.setHandlerRegistered(true);
     controller.onCloseEvent();

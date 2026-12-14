@@ -17,9 +17,9 @@ import {
 import { isInlineAiBlockingLeave } from "@/features/editor/inlineAi/pendingGuard";
 import { hasUnresolvedEditorChanges } from "@/lib/editorQuiescence";
 import {
+  captureQuiescenceProviderGenerations,
   collectQuiescenceProviderRecovery,
   discardQuiescenceProviders,
-  getQuiescenceProviderRevision,
 } from "@/lib/quiescenceProviders";
 
 // 窓内の比較専用。書き出しと違い、一件でも読めなければ終了を拒否する。
@@ -31,7 +31,7 @@ export function captureCloseDrafts(discard: boolean): () => boolean {
       getAutoSaveRegistryRevision(),
       captureEditorDraftGenerations(),
       getQuiescenceParticipantRegistryRevision(),
-      getQuiescenceProviderRevision(),
+      captureQuiescenceProviderGenerations(),
       hasUnresolvedEditorChanges(),
       collectEditorRecoveryDrafts(true),
       captureCloseParticipants(),

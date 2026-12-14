@@ -6,8 +6,15 @@ import {
   isRendererTeardownStarted,
   _resetQuiescenceLeasesForTests,
 } from "./quiescenceLease";
+import {
+  createQuiescenceProviderId,
+  registerQuiescenceProvider,
+} from "@/lib/quiescenceProviders";
+import { flushStrictQuiescence } from "./quiescenceCoordinator";
+import { registerQuiescenceParticipant } from "./quiescenceParticipants";
+import { getQuiescenceDiagnostics } from "./quiescenceDiagnostics";
 
-function setup(flush = vi.fn(async () => {})) {
+function setup(flush: typeof flushStrictQuiescence = vi.fn(async () => {})) {
   const close = vi.fn(async () => {});
   const discard = vi.fn();
   const onFailure = vi.fn();
@@ -142,6 +149,66 @@ describe("Electron: 同じ文書の終了番号", () => {
       send("cancel");
     }
   });
+
+  it.each(["続行", "取消", "取消後の失敗"])(
+    "autosave 中の%s: 打ち始めた欄を取消済みの次段が確定しない",
+    async (mode) => {
+      let finish!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const save = vi.fn(async () => {
+        await gate;
+        if (mode === "取消後の失敗") throw Error("late failure");
+      });
+      const unregister = registerQuiescenceProvider({
+        id: createQuiescenceProviderId("close-test-autosave"),
+        stage: "autosave",
+        flush: save,
+      });
+      const strict = vi.fn(flushStrictQuiescence);
+      const { send, close, onFailure } = setup(strict);
+      let editing: boolean;
+      const commit = vi.fn(async () => {
+        editing = false;
+      });
+      const mark = vi.spyOn(performance, "mark");
+      let stopEditing: (() => void) | undefined;
+      try {
+        send("request");
+        send("continue");
+        await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
+        if (mode !== "続行") {
+          send("cancel");
+          expect(canScheduleQuiescenceMutation()).toBe(true);
+        }
+        editing = true;
+        stopEditing = registerQuiescenceParticipant({
+          id: "title",
+          flush: commit,
+        });
+        finish();
+        const result = strict.mock.results[0].value;
+        if (mode === "続行") await result;
+        else await expect(result).rejects.toMatchObject({ name: "AbortError" });
+        expect(mark).not.toHaveBeenCalledWith(
+          "grimodex.quiescence.autosave.failed",
+        );
+        expect(mark).not.toHaveBeenCalledWith("grimodex.quiescence.failed");
+        expect(editing).toBe(mode !== "続行");
+        expect(commit).toHaveBeenCalledTimes(mode === "続行" ? 1 : 0);
+        expect(close).toHaveBeenCalledTimes(mode === "続行" ? 1 : 0);
+        expect(onFailure).not.toHaveBeenCalled();
+        expect(getQuiescenceDiagnostics()).toEqual([]);
+      } finally {
+        mark.mockRestore();
+        finish();
+        send("cancel");
+        stopEditing?.();
+        unregister();
+      }
+    },
+  );
 
   it("保存中の待つ→再試行中の旧保存完了と旧取消では新しい静止を解かない", async () => {
     let finish!: () => void;

@@ -8,7 +8,12 @@ import type { Editor, JSONContent } from "@tiptap/core";
 import { getChatInputExtensions } from "../extensions/chatInputExtensions";
 import { useEditorViewReady } from "@/features/editor/useEditorViewReady";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
-import { prepareDiscard } from "@/lib/closePreparation";
+import { toast } from "sonner";
+import { changeUiLanguage } from "@/lib/i18n";
+import {
+  prepareDiscard,
+  registerDiscardPreparation,
+} from "@/lib/closePreparation";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useChatStore } from "../chatStore";
 import {
@@ -261,6 +266,7 @@ describe("チャット入力の書きかけの保存と復元", () => {
   it("保留中の slash command を保存・復元し、未知の id は捨てる", () => {
     const first = mountInput();
     typeText(first.editor(), "案を出して");
+    settleDebounce();
     first.handle.current!.pendingCommandRef.current = "brainstorm";
     act(() => first.handle.current!.controller.scheduleSave());
     settleDebounce();
@@ -826,6 +832,46 @@ describe("storage の失敗と保存値の検査", () => {
     settleDebounce();
     expect(input.editor().getText()).toBe("失敗しても打てる");
   });
+
+  it.each([
+    ["ja", "チャットの下書きを保存できないため、終了を中止しました。"],
+    ["en", "Closing was stopped because the chat draft could not be saved."],
+  ])(
+    "チャットの保存を確認できない破棄だけ一度通知する（%s）",
+    async (language, message) => {
+      await changeUiLanguage(language);
+      const notify = vi.spyOn(toast, "error").mockReturnValue(1);
+      const failing: Parameters<typeof stubStorage>[0] = {
+        setItem() {
+          throw Error();
+        },
+      };
+      stubStorage(failing);
+      const input = mountInput();
+      const check = () => prepareDiscard(new AbortController().signal);
+      try {
+        expect((await check())()).toBe(true);
+        expect(notify).not.toHaveBeenCalled();
+        typeText(input.editor(), "未保存");
+        const refused = await check();
+        expect(refused()).toBe(false);
+        expect(refused()).toBe(false);
+        expect(notify).toHaveBeenCalledExactlyOnceWith(message);
+        notify.mockClear();
+        delete failing.setItem;
+        expect((await check())()).toBe(true);
+        const unregister = registerDiscardPreparation(() => () => false);
+        try {
+          expect((await check())()).toBe(false);
+        } finally {
+          unregister();
+        }
+        expect(notify).not.toHaveBeenCalled();
+      } finally {
+        await changeUiLanguage("ja");
+      }
+    },
+  );
 
   it("チャットの保存失敗なら破棄を拒否し、同じ入力欄の文を残す", async () => {
     stubStorage({

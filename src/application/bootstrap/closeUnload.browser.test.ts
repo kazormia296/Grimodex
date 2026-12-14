@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEditorInstanceId } from "@/features/editor/document/documentKey";
 import {
+  cancelPendingSynopsisSave,
+  schedulePendingSynopsisSave,
+} from "@/features/editor/pendingSynopsisSaves";
+import { collectQuiescenceProviderRecovery } from "@/lib/quiescenceProviders";
+import {
   registerRecoveryDraftProvider,
   unregisterRecoveryDraftProvider,
 } from "@/features/editor/editorSaveRegistry";
@@ -56,6 +61,37 @@ describe("Electron の未保存のままの離脱", () => {
     }
   });
 
+  function failedSaveClose() {
+    const close = vi.fn(async () => {});
+    const onFailure = vi.fn();
+    const controller = createCloseQuiescenceController({
+      hasImmediateVeto: () => false,
+      flush: flushStrictQuiescence,
+      close,
+      capture: captureCloseDrafts,
+      onFailure,
+    });
+    const deliver = (request: CloseRequest) => {
+      const preventDefault = vi.fn();
+      controller.handleCloseRequest({ request, preventDefault });
+      return preventDefault;
+    };
+    const selectDiscard = async () => {
+      deliver({ requestId: 1, phase: "request" });
+      deliver({ requestId: 1, phase: "continue" });
+      await vi.waitFor(() => expect(onFailure).toHaveBeenCalledOnce());
+      controller.discardAndClose();
+      await vi.waitFor(() =>
+        expect(close).toHaveBeenCalledWith({
+          requestId: 1,
+          phase: "continue",
+          discard: true,
+        }),
+      );
+    };
+    return { deliver, selectDiscard };
+  }
+
   it("同一登録で A→B→A と変わった稿への古い破棄を最終回答で拒否する", async () => {
     const draft = createLatestValueDraftController("grid", "", async () => {
       throw Error();
@@ -72,32 +108,9 @@ describe("Electron の未保存のままの離脱", () => {
         discard: vi.fn(),
       }),
     );
-    const close = vi.fn(async () => {});
-    const onFailure = vi.fn();
-    const controller = createCloseQuiescenceController({
-      hasImmediateVeto: () => false,
-      flush: flushStrictQuiescence,
-      close,
-      capture: captureCloseDrafts,
-      onFailure,
-    });
-    const deliver = (request: CloseRequest) => {
-      const preventDefault = vi.fn();
-      controller.handleCloseRequest({ request, preventDefault });
-      return preventDefault;
-    };
+    const { deliver, selectDiscard } = failedSaveClose();
     try {
-      deliver({ requestId: 1, phase: "request" });
-      deliver({ requestId: 1, phase: "continue" });
-      await vi.waitFor(() => expect(onFailure).toHaveBeenCalledOnce());
-      controller.discardAndClose();
-      await vi.waitFor(() =>
-        expect(close).toHaveBeenCalledWith({
-          requestId: 1,
-          phase: "continue",
-          discard: true,
-        }),
-      );
+      await selectDiscard();
       draft.markDirty("B");
       draft.markDirty("A");
       expect(collectQuiescenceParticipantRecovery()).toEqual([{ text: "A" }]);
@@ -111,6 +124,41 @@ describe("Electron の未保存のままの離脱", () => {
       unmount();
     }
   });
+
+  it.each([false, true])(
+    "あらすじ A の失敗後の破棄は同じ鍵・回復値でも新しい要求を拒否する（B→A: %s）",
+    async (replace) => {
+      const key = "grid-synopsis";
+      const owner = Symbol();
+      const persist = vi.fn(async () => {
+        throw Error("save failed");
+      });
+      const schedule = (value: string) =>
+        schedulePendingSynopsisSave({ key, owner, value, persist });
+      const { deliver, selectDiscard } = failedSaveClose();
+      try {
+        schedule("A");
+        await selectDiscard();
+        expect(persist).toHaveBeenCalledExactlyOnceWith("A");
+        if (replace) {
+          schedule("B");
+          schedule("A");
+        }
+        expect(collectQuiescenceProviderRecovery()).toContainEqual({
+          kind: "inline-synopsis",
+          documentKey: key,
+          value: "A",
+        });
+        expect(
+          deliver({ requestId: 1, phase: "final", discard: true }),
+        ).toHaveBeenCalledTimes(replace ? 1 : 0);
+        expect(persist).toHaveBeenCalledOnce();
+      } finally {
+        deliver({ requestId: 1, phase: "cancel" });
+        cancelPendingSynopsisSave(key, owner);
+      }
+    },
+  );
 
   it("本文も回復値の形式を変えずに編集世代を比べる", () => {
     const editor = createEditorInstanceId();

@@ -6,8 +6,10 @@ import {
   useSyncExternalStore,
 } from "react";
 import type { MutableRefObject } from "react";
-import type { Editor } from "@tiptap/core";
+import type { Editor, EditorEvents } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
 import { registerDiscardPreparation } from "@/lib/closePreparation";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
@@ -313,7 +315,12 @@ export function useChatInputDraftPersistence(
   // 入力の変化と flush の契機。
   useEffect(() => {
     if (!editor) return;
-    const onUpdate = ({ editor: updated }: { editor: Editor }) => {
+    const onUpdate = ({
+      editor: updated,
+      transaction,
+    }: EditorEvents["update"]) => {
+      // setEditable だけでも update が来る。持ち越しを移り先の編集にしない。
+      if (!transaction.docChanged) return;
       latestDocRef.current = updated.state.doc;
       const binding = bindingRef.current;
       if (!binding) return;
@@ -333,7 +340,7 @@ export function useChatInputDraftPersistence(
     const unregister = registerDiscardPreparation(() => {
       const binding = bindingRef.current;
       const workspace = getCurrentWorkspaceIdentity();
-      return () => {
+      const confirmed = () => {
         if (
           !isEditorViewReady(editor) ||
           editor.view.composing ||
@@ -360,10 +367,25 @@ export function useChatInputDraftPersistence(
         if (binding.lastResult !== "saved" && binding.lastResult !== "restored")
           return false;
         const stored = readChatInputDraft(binding.key);
-        return (
-          stored?.commandId === pendingCommandRef.current &&
-          editor.schema.nodeFromJSON(stored.doc).eq(doc)
-        );
+        if (stored?.commandId !== pendingCommandRef.current) return false;
+        try {
+          return editor.schema.nodeFromJSON(stored.doc).eq(doc);
+        } catch {
+          return false;
+        }
+      };
+      let notified = false;
+      return () => {
+        if (confirmed()) return true;
+        if (
+          !notified &&
+          isEditorViewReady(editor) &&
+          (!editor.isEmpty || pendingCommandRef.current)
+        ) {
+          notified = true;
+          toast.error(i18next.t("closeSaveFailure.chatDraftNotSaved"));
+        }
+        return false;
       };
     });
     return () => {

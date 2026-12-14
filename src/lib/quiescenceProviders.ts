@@ -54,6 +54,8 @@ export interface QuiescenceProvider {
   stage: QuiescenceProviderStage;
   flush: (options?: QuiescenceProviderFlushOptions) => Promise<void>;
   discard?: () => void;
+  /** 同値の別稿を区別する窓内の世代。回復ファイルには含めない。 */
+  generation?: () => number;
   recovery?: () => unknown | readonly unknown[];
 }
 
@@ -89,8 +91,9 @@ export class QuiescenceProviderStageError extends AggregateError {
 
 const providers = new Map<string, QuiescenceProvider>();
 let revision = 0;
-export function getQuiescenceProviderRevision(): number {
-  return revision;
+
+export function captureQuiescenceProviderGenerations() {
+  return [revision, ...Array.from(providers.values(), (p) => p.generation?.())];
 }
 
 /**
