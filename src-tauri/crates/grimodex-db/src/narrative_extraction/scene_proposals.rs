@@ -20,10 +20,11 @@
 //! Proposal that appears between two pages is seen only by a read from the first
 //! page, so a screen re-reads from the first page when it is told something changed.
 //!
-//! The Chronicle state is the one cost that is not per Scene: it reads
+//! The Chronicle state and title hints are not per Scene. The state reads
 //! `narrative_proposal_applications` (one row per imported event, no
 //! `proposal_id` index) once per page, so that statement scans the table (see
-//! `APPLIED_PROPOSALS_SQL`).
+//! `APPLIED_PROPOSALS_SQL`). Title hints read the project's events and indexed
+//! Application Contributions once per page with unapplied, titled Proposals.
 //!
 //! What a revision's own record decides about Related Scenes (approval, Secret
 //! flag, Scope, canonical Freshness) comes from the same parts as the query-bound
@@ -44,6 +45,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::bulk_approval::{sealed_probable_duplicate, BulkApprovalContext, PlanSource};
+use super::chronicle_event_hints::{add_event_hints, ChronicleEventHint};
 use super::redecidable_proposals::{page_statuses, RedecideStatus};
 use super::retrieval_admission::{
     read_revision_static_eligibility, read_static_scope_authority, RevisionEligibilityReason,
@@ -175,6 +177,7 @@ pub struct SceneProposalItem {
     pub review_state: SceneProposalReviewState,
     pub source_state: SceneProposalSourceState,
     pub chronicle_state: SceneProposalChronicleState,
+    pub existing_events: Vec<ChronicleEventHint>,
     pub probable_duplicate: SceneProposalDuplicateSuspicion,
     pub related_use: SceneProposalRelatedUse,
     #[serde(flatten)]
@@ -498,6 +501,7 @@ fn read_scene_proposals(
             } else {
                 SceneProposalChronicleState::NotApplied
             },
+            existing_events: Vec::new(),
             probable_duplicate,
             related_use: SceneProposalRelatedUse {
                 likely: eligibility.reasons.is_empty(),
@@ -509,6 +513,13 @@ fn read_scene_proposals(
             },
         });
     }
+    add_event_hints(
+        conn,
+        project_id,
+        items
+            .iter_mut()
+            .filter(|item| item.chronicle_state == SceneProposalChronicleState::NotApplied),
+    )?;
     Ok(SceneProposalPage {
         items,
         next_cursor,
