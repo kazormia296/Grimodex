@@ -196,6 +196,7 @@ fn row_counts(db: &Database) -> Vec<i64> {
             "narrative_proposal_revisions",
             "narrative_proposal_decisions",
             "narrative_proposal_applications",
+            "events",
             "narrative_dependency_edges",
             "narrative_consumer_freshness",
         ]
@@ -373,15 +374,189 @@ fn a_scene_returns_the_current_revisions_of_the_proposals_that_cite_it() {
         .is_empty());
 }
 
+fn insert_event(db: &Database, project: &str, id: &str, title: &str) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO events (id, project_id, title) VALUES (?1, ?2, ?3)",
+            [id, project, title],
+        )?;
+        Ok(())
+    })
+    .expect("seed event");
+}
+
 #[test]
 fn the_read_writes_nothing() {
     let fixture = Fixture::reviewed_child();
     let db = fixture.db();
+    insert_event(&db, fixture.project(), "bell", "鐘が鳴った");
     let before = row_counts(&db);
+    let page = list(&db, fixture.project(), fixture.s1(), None, None);
+    assert_eq!(
+        json!(item_titled(&page, "鐘が鳴った"))["existingEvents"],
+        json!([{"eventId": "bell", "reasons": ["same-title"]}])
+    );
     for scene in [fixture.s1(), fixture.s2()] {
         list(&db, fixture.project(), scene, None, Some(1));
     }
     assert_eq!(row_counts(&db), before);
+}
+
+#[test]
+fn title_hints_normalize_titles_and_limit_matches_in_project_by_event_id() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    db.with_conn(|conn| {
+        conn.execute("INSERT INTO projects (id) VALUES ('other')", [])?;
+        Ok(())
+    })
+    .expect("another project");
+    let title = "  HARBOUR bell at Dusk\t";
+    insert_event(&db, "other", "0", title);
+    for id in ["d", "b", "a", "c"] {
+        insert_event(&db, fixture.project(), id, title);
+    }
+    let page = list(&db, fixture.project(), "mw-long-scene", None, None);
+    assert_eq!(
+        json!(item_titled(&page, "Harbour bell at dusk"))["existingEvents"],
+        json!([
+            {"eventId": "a", "reasons": ["same-title"]},
+            {"eventId": "b", "reasons": ["same-title"]},
+            {"eventId": "c", "reasons": ["same-title"]}
+        ])
+    );
+    assert_eq!(
+        json!(item_titled(&page, "Ledger seals at the gate"))["existingEvents"],
+        json!([])
+    );
+}
+
+fn set_commit_proposal_set(db: &Database, request: &str, set: Option<&str>) {
+    db.with_conn(|conn| {
+        let updated = conn.execute(
+            "UPDATE narrative_apply_commits SET proposal_set_id=?1 WHERE request_id=?2",
+            rusqlite::params![set, request],
+        )?;
+        assert_eq!(updated, 1);
+        Ok(())
+    })
+    .expect("change the applied commit's proposal set");
+}
+
+fn import_with_matching_proposal(db: &Database, fixture: &Fixture) -> (String, String, String) {
+    enable_manual_apply(db);
+    let (source, revision) = proposal_titled(db, "門が開いた");
+    let (_, other) = proposal_titled(db, "鐘が鳴った");
+    chronicle_apply_revisions::prepare_and_apply_revisions(
+        db,
+        fixture.project(),
+        fixture.run_id(),
+        &[revision],
+        "title-hints",
+    );
+    let target = create_native_child(db, fixture, &other, |payload| {
+        payload["title"] = json!("門が開いた");
+    });
+    let id: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT applied_entity_id FROM narrative_proposal_applications WHERE proposal_id=?1",
+                [&source],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("imported event");
+    (source, target, id)
+}
+
+fn retitled_event_hints_with_commit_set(set: Option<&str>) -> (String, Value) {
+    let fixture = Fixture::reviewed_child();
+    let db = fixture.db();
+    let (_, target, id) = import_with_matching_proposal(&db, &fixture);
+    set_commit_proposal_set(&db, "title-hints", set);
+    db.with_conn(|conn| {
+        conn.execute("UPDATE events SET title='edited' WHERE id=?1", [&id])?;
+        Ok(())
+    })
+    .expect("retitle event");
+    let page = list(&db, fixture.project(), fixture.s1(), None, None);
+    let item = page.items.iter().find(|i| i.revision_id == target).unwrap();
+    (id, json!(item)["existingEvents"].clone())
+}
+
+#[test]
+fn a_commit_without_a_set_keeps_the_imported_title_hint() {
+    let (id, hints) = retitled_event_hints_with_commit_set(None);
+    assert_eq!(
+        hints,
+        json!([{"eventId": id, "reasons": ["same-imported-title"]}])
+    );
+}
+
+#[test]
+fn a_commit_with_a_mismatched_set_does_not_supply_an_imported_title() {
+    let (_, hints) = retitled_event_hints_with_commit_set(Some("another-set"));
+    assert_eq!(hints, json!([]));
+}
+
+#[test]
+fn imported_title_hints_follow_live_events_and_uncompensated_imports() {
+    let fixture = Fixture::reviewed_child();
+    let db = fixture.db();
+    let (source, target, id) = import_with_matching_proposal(&db, &fixture);
+    let hints = || {
+        let page = list(&db, fixture.project(), fixture.s1(), None, None);
+        let item = page.items.iter().find(|i| i.revision_id == target).unwrap();
+        json!(item)["existingEvents"].clone()
+    };
+    assert_eq!(
+        hints(),
+        json!([{"eventId": id, "reasons": ["same-title", "same-imported-title"]}])
+    );
+    db.with_conn(|conn| {
+        conn.execute("UPDATE events SET title='edited' WHERE id=?1", [&id])?;
+        Ok(())
+    })
+    .expect("retitle event");
+    let imported_only = json!([{"eventId": id, "reasons": ["same-imported-title"]}]);
+    assert_eq!(hints(), imported_only);
+    db.with_conn(|conn| {
+        conn.execute("DELETE FROM events WHERE id=?1", [&id])?;
+        Ok(())
+    })
+    .expect("delete event");
+    assert_eq!(hints(), json!([]));
+    insert_event(&db, fixture.project(), &id, "restored");
+    assert_eq!(hints(), imported_only);
+    insert_event(&db, fixture.project(), "zzz", "門が開いた");
+    assert_eq!(
+        hints(),
+        json!([{"eventId": "zzz", "reasons": ["same-title"]}, imported_only[0]])
+    );
+    let page = list(&db, fixture.project(), fixture.s1(), None, None);
+    let applied = page.items.iter().find(|i| i.proposal_id == source).unwrap();
+    assert_eq!(
+        applied.chronicle_state,
+        SceneProposalChronicleState::Applied
+    );
+    assert_eq!(json!(applied)["existingEvents"], json!([]));
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO narrative_proposal_applications
+                (id,commit_id,proposal_id,revision_id,applied_entity_kind,applied_entity_id,
+                 created_at,application_kind,compensates_application_id)
+             SELECT 'undo',commit_id,proposal_id,revision_id,'event',applied_entity_id,
+                    created_at,'compensation',id FROM narrative_proposal_applications
+              WHERE proposal_id=?1",
+            [&source],
+        )?;
+        Ok(())
+    })
+    .expect("compensate import");
+    assert_eq!(
+        hints(),
+        json!([{"eventId": "zzz", "reasons": ["same-title"]}])
+    );
 }
 
 #[test]
@@ -1131,4 +1306,27 @@ fn the_chronicle_state_is_bound_to_the_current_revision() {
         .find(|item| item.proposal_id != proposal)
         .expect("the untouched proposal");
     assert_eq!(other.chronicle_state, SceneProposalChronicleState::Applied);
+
+    // A different revision of the same proposal created this matching event.
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE events SET title=?1 WHERE id IN
+                (SELECT applied_entity_id FROM narrative_proposal_applications WHERE proposal_id=?2)",
+            [revised.title.as_deref().unwrap(), &proposal],
+        )?;
+        Ok(())
+    })
+    .expect("match the current title");
+    let hints = || {
+        let page = list(&db, fixture.project(), fixture.s1(), None, None);
+        let revised = page.items.iter().find(|i| i.proposal_id == proposal).unwrap();
+        assert_eq!(
+            revised.chronicle_state,
+            SceneProposalChronicleState::NotApplied
+        );
+        json!(revised)["existingEvents"].clone()
+    };
+    assert_eq!(hints(), json!([]));
+    set_commit_proposal_set(&db, "scene-proposals-apply-bound", None);
+    assert_eq!(hints(), json!([]));
 }
