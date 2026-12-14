@@ -10,6 +10,7 @@ import {
   holdDetachedDraft,
   takeDetachedDraft,
   type AutoSaveHandle,
+  type DetachedDraft,
 } from "@/hooks/detachedDrafts";
 import { AlreadyNotifiedSaveError } from "@/hooks/useAutoSave";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -110,6 +111,10 @@ export function settlePhaseDraft(
   }
 }
 
+/** 概要だけは開き直した欄の版を借りず、預けた時の照合情報を使う。 */
+type HeldPhaseDraft = DetachedDraft<PhaseDraft["base"]> &
+  Partial<Pick<PhaseDraft, "initialVersion" | "keptBase">>;
+
 interface PhaseFieldHandle {
   drafts: Map<string, PhaseDraft>;
   autoSave: AutoSaveHandle & { schedule: () => void };
@@ -153,9 +158,12 @@ export function usePhaseDraftRestore(options: {
                 if (drafts.size === 0) autoSave.cancel();
                 clearDirtyIfSettled(phaseId);
               },
-              read: () => {
-                const draft = drafts.get(phaseId)!;
-                return { value: draft.value, base: draft.base };
+              read: (): HeldPhaseDraft => {
+                const { value, base, initialVersion, keptBase } =
+                  drafts.get(phaseId)!;
+                return field === "summary"
+                  ? { value, base, initialVersion, keptBase }
+                  : { value, base };
               },
             },
           );
@@ -176,13 +184,16 @@ export function usePhaseDraftRestore(options: {
           isEdited: () =>
             edited.current.has(`${field}:${activePhaseId}`) ||
             latest.current.fields[field].drafts.has(activePhaseId),
-          restore: ({ value, base }) => {
+          restore: (held: HeldPhaseDraft) => {
+            const { value, base, keptBase } = held;
             const { fields, initialVersion, markDirty } = latest.current;
             const { drafts, autoSave, show } = fields[field];
             drafts.set(activePhaseId, {
               value: value!,
-              initialVersion: initialVersion(activePhaseId),
+              initialVersion:
+                held.initialVersion ?? initialVersion(activePhaseId),
               base,
+              keptBase,
               verify: true,
             });
             show(value!);

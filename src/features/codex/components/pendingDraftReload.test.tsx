@@ -853,6 +853,50 @@ describe("段階の詳細欄の読み直し", () => {
       });
     });
 
+    it("保存失敗で閉じた継承の下書きは、外が同じ明示空に変えても競合する", async () => {
+      persistedPhase = { ...initialPhase, summaryOverride: null };
+      usePhaseStore.setState({
+        phasesByEntry: { [initial.id]: [persistedPhase] },
+      });
+      const view = render(detail());
+      expect(phaseSummary()).toHaveValue(initial.summary);
+      change(phaseSummary(), "");
+      vi.mocked(updatePhase).mockRejectedValueOnce(new Error("保存失敗"));
+      await act(async () => view.rerender(detail("research")));
+      expect(heldDrafts.at(-1)?.read()).toMatchObject({
+        base: null,
+        value: "",
+      });
+      persistedPhase = { ...persistedPhase, summaryOverride: "", version: 2 };
+      usePhaseStore.setState({
+        phasesByEntry: { [initial.id]: [persistedPhase] },
+      });
+      await act(async () => view.rerender(detail()));
+
+      expect(updatePhase).toHaveBeenCalledOnce();
+      expect(persistedPhase.version).toBe(2);
+      expect(phaseSummary()).toHaveValue("");
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+    });
+
+    it("預け戻しだけでは、概要が同じ新しい行へ下書きを載せ替えない", async () => {
+      const view = render(detail());
+      change(phaseSummary(), "預けた入力");
+      vi.mocked(updatePhase).mockRejectedValueOnce(new Error("保存失敗"));
+      await act(async () => view.rerender(detail("research")));
+      persistedPhase = { ...persistedPhase, label: "外の変更", version: 2 };
+      usePhaseStore.setState({
+        phasesByEntry: { [initial.id]: [persistedPhase] },
+      });
+      await act(async () => view.rerender(detail()));
+      expect(persistedPhase.version).toBe(2);
+      expect(phaseSummary()).toHaveValue("預けた入力");
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+      await keep();
+      await advance(1000);
+      expect(persistedPhase.summaryOverride).toBe("預けた入力");
+    });
+
     it.each(["none", "mounted"] as const)(
       "保持で一度同じ値を読んでも、再競合後の保持で手元の概要を書く（中央: %s）",
       async (center) => {
@@ -903,6 +947,25 @@ describe("段階の詳細欄の読み直し", () => {
         }
       },
     );
+
+    it("保持で選んだ行への書込みが閉じる時に失敗しても、その行と照合して再保存できる", async () => {
+      const view = render(detail());
+      change(phaseSummary(), "手元の要約");
+      externalWrite();
+      await advance(1000);
+      await keep();
+      vi.mocked(updatePhase).mockRejectedValueOnce(new Error("保存失敗"));
+      await act(async () => view.rerender(detail("research")));
+      expect(persistedPhase.summaryOverride).toBe("外の段階要約");
+      await act(async () => view.rerender(detail()));
+
+      expect(persistedPhase.summaryOverride).toBe("手元の要約");
+      expect(
+        vi.mocked(updatePhase).mock.calls.map((call) => call[2].baseVersion),
+      ).toEqual([1, 2, 2]);
+      expect(screen.queryByTestId(conflictTestId)).toBeNull();
+      expect(isDirty(phaseKey)).toBe(false);
+    });
 
     it("土台不明の下書きも保持で最新の版を選んだら保存できる", async () => {
       const view = render(detail());
