@@ -86,6 +86,7 @@ import {
   listPhasesByEntryIds,
 } from "@/features/codex/phaseApi";
 import { readAiPhaseModeValue } from "@/features/codex/context/aiPhaseResolution";
+import { canExposeResolvedCodexIdentity } from "@/features/codex/context/codexVisibilityPolicy";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import {
   computeGlobalSceneOrder,
@@ -914,14 +915,16 @@ async function buildAggregatedScene(input: {
   };
 }
 
-async function loadMapBoardMarkdown(
-  allEntries: Array<Pick<CodexContextEntry, "id" | "name">>,
-  selection: {
-    enabled: boolean;
-    boardId: string | null;
-    activeBoardId: string | null;
+export async function loadMapBoardMarkdown(
+  eligibleEntries: readonly Pick<CodexContextEntry, "id" | "name">[],
+  selection: SceneTurnContextRequest["map"] & {
     projectId: string;
-    treeNodes: readonly TreeNodeData[];
+    treeNodes: readonly Pick<TreeNodeData, "id" | "title" | "contextMode">[];
+    effectiveIndexEntries: readonly Pick<
+      CodexContextEntry,
+      "id" | "name" | "aliases" | "parentId"
+    >[];
+    excludedAutoIds: ReadonlySet<string>;
   },
   exposure?: InjectionExposureEvidence,
 ): Promise<string | undefined> {
@@ -944,7 +947,7 @@ async function loadMapBoardMarkdown(
       selection.treeNodes.map((node) => [node.id, node] as const),
     );
     const codexById = new Map(
-      allEntries.map((entry) => [entry.id, entry] as const),
+      eligibleEntries.map((entry) => [entry.id, entry] as const),
     );
     const aiBranchById = new Map(
       aiBranches.map((branch) => [branch.id, branch] as const),
@@ -966,7 +969,15 @@ async function loadMapBoardMarkdown(
       if (position.nodeRefType === "scene" || position.nodeRefType === "note") {
         if (!position.treeNodeId) return null;
         const node = treeNodesById.get(position.treeNodeId);
-        if (!node) return null;
+        if (
+          !node ||
+          selection.excludedAutoIds.has(node.id) ||
+          !canExposeResolvedCodexIdentity(
+            node.contextMode ?? "mentioned",
+            "map-reference",
+          )
+        )
+          return null;
         return {
           kind: position.nodeRefType,
           title: node.title || "(untitled)",
@@ -1005,6 +1016,10 @@ async function loadMapBoardMarkdown(
       frames,
       positions,
       resolveLabel,
+      frameCodex: {
+        entries: selection.effectiveIndexEntries,
+        eligibleById: codexById,
+      },
       ...(AGENT_RUN_NOTIFY_ENABLED && exposure
         ? {
             onCodexEdge: () => {
@@ -1199,13 +1214,12 @@ function createProductionSceneSourceDeps(input: {
         ? loadMentionedScenes([...ids], currentSceneId, input.treeNodes)
         : Promise.resolve([]),
     listCodexRelations,
-    loadMapBoardMarkdown: (request, entries, exposure) =>
+    loadMapBoardMarkdown: (request, entries, visibility, exposure) =>
       loadMapBoardMarkdown(
         entries,
         {
-          enabled: request.map.enabled,
-          boardId: request.map.boardId,
-          activeBoardId: request.map.activeBoardId,
+          ...request.map,
+          ...visibility,
           projectId: request.projectId,
           treeNodes: input.treeNodes,
         },
@@ -1313,13 +1327,12 @@ function createProductionNonSceneSourceDeps(
     listPinnedCodex: chatApi.listPinnedCodexEntries,
     listPinnedSnippets: chatApi.listPinnedSnippetEntries,
     listContextDetails: listContextDetailsByEntryIds,
-    loadMapBoardMarkdown: (sourceRequest, entries) =>
+    loadMapBoardMarkdown: (sourceRequest, entries, visibility) =>
       loadMapBoardMarkdown(
         entries,
         {
-          enabled: sourceRequest.map.enabled,
-          boardId: sourceRequest.map.boardId,
-          activeBoardId: sourceRequest.map.activeBoardId,
+          ...sourceRequest.map,
+          ...visibility,
           projectId: sourceRequest.projectId,
           treeNodes: sourceRequest.sourceSnapshot.treeNodes,
         },

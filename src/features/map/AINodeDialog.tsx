@@ -9,7 +9,7 @@ interface AIBranchDialogProps {
   spawnPosition: { x: number; y: number };
   seedNodeTitles: string[];
   /**
-   * `seedNodeTitles` と同じ添字の、Codex 由来の情報（Codex 以外は undefined）。無ければ注記は出ない。
+   * `seedNodeTitles` と同じ添字の、種の注記用の情報。無ければ注記は出ない。
    * 注記は表示の補助で、AI に送るかどうかは送信の直前の判定だけが決める（DR-MP4-43）。
    */
   seedChipMeta?: readonly (AiBranchSeedChipMeta | undefined)[];
@@ -164,9 +164,8 @@ export function AINodeDialog({
               {seedNodeTitles.map((title, i) => {
                 const meta = seedChipMeta?.[i];
                 const notSent =
-                  !!meta?.codexEntryId &&
-                  (!!meta.notSentLocally ||
-                    !!notSentIds?.has(meta.codexEntryId));
+                  meta?.notSentLocally ||
+                  (meta?.codexEntryId && notSentIds?.has(meta.codexEntryId));
                 return (
                   <span
                     key={i}

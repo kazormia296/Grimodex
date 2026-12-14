@@ -8,7 +8,10 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { AINodeDialog } from "./AINodeDialog";
-import type { AiBranchSeedChipMeta } from "./aiBranchContext";
+import {
+  buildAiBranchSeedChipMeta,
+  type AiBranchSeedChipMeta,
+} from "./aiBranchContext";
 
 function setup() {
   const onConfirm = vi.fn();
@@ -107,6 +110,21 @@ describe("AINodeDialog — 「AI には送られません」の注記", () => {
     // DB の判定の対象は、同期の層で外れていない Codex の id だけ。1 回だけ呼ぶ。
     expect(resolve).toHaveBeenCalledTimes(1);
     expect(resolve).toHaveBeenCalledWith(["open", "phase"]);
+  });
+
+  it("種に含めないノートの chip にだけ「AI には送られません」と表示する", () => {
+    const resolve = vi.fn();
+    renderDialog(resolve, {
+      titles: ["赤ノート", "青ノート"],
+      meta: ["note:red", "note:blue"].map((id) =>
+        buildAiBranchSeedChipMeta(id, [
+          { type: "note", title: "青ノート", treeNodeId: "blue" },
+        ]),
+      ),
+    });
+    expect(noteIn("赤ノート")).toBe(true);
+    expect(noteIn("青ノート")).toBe(false);
+    expect(resolve).not.toHaveBeenCalled();
   });
 
   it("判定中は注記なし（chip はそのまま）で、判定が返るまでダイアログは使える", async () => {

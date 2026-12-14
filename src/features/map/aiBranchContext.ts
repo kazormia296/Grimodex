@@ -6,6 +6,7 @@ import {
   type AiBranchProjectContext,
 } from "./mapAiApi";
 import type { AiBranchCard } from "./mapApi";
+import { listNodes } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
@@ -49,11 +50,12 @@ function snippetBodyForAi(raw: string): string {
 }
 
 /**
- * 種（seed）・Spotlight の Codex が、どの Codex 由来かを送信の直前まで運ぶための局所の型。
- * 公開の `AiBranchSeed`（mapAiApi。audit 経路 map_branch の sourceRef）は変えない。
- * `codexEntryId` は送る直前に剥がす（prompt・送信には出ない）。
+ * 種・Spotlight の由来を送信直前の判定まで運ぶ。公開の `AiBranchSeed` に id は含めない。
  */
-export type AiBranchSeedSource = AiBranchSeed & { codexEntryId?: string };
+export type AiBranchSeedSource = AiBranchSeed & {
+  codexEntryId?: string;
+  treeNodeId?: string;
+};
 
 /**
  * React Flow ノード id 群を受け取り、各ノードを seed として利用するための
@@ -75,9 +77,14 @@ export function collectAiBranchSeeds(
     if (n.id.startsWith("scene:") || n.id.startsWith("note:")) {
       const id = n.id.slice(n.id.indexOf(":") + 1);
       const tree = treeNodes.find((t) => t.id === id);
-      if (!tree) continue;
+      if (
+        !tree ||
+        isCodexContextModeHiddenFromAi(tree.contextMode ?? "mentioned")
+      )
+        continue;
       seeds.push({
         type: n.id.startsWith("scene:") ? "scene" : "note",
+        treeNodeId: tree.id,
         title: tree.title || "(無題)",
         body: tree.synopsis ? clampBody(tree.synopsis) : undefined,
       });
@@ -240,10 +247,9 @@ export class AiBranchHiddenCheckFailedError extends Error {
   }
 }
 
-/** `codexEntryId` を剥がして、公開の `AiBranchSeed` に戻す（prompt・送信に id を出さない）。 */
+/** 由来の id を剥がして、公開の `AiBranchSeed` に戻す。 */
 function stripSource(seed: AiBranchSeedSource): AiBranchSeed {
-  const { codexEntryId, ...rest } = seed;
-  void codexEntryId;
+  const { codexEntryId: _codex, treeNodeId: _tree, ...rest } = seed;
   return rest;
 }
 
@@ -280,20 +286,25 @@ export async function listAiBranchCodexIdsNotSent(input: {
 }
 
 /**
- * ダイアログの chip 1 件ぶんの、Codex 由来の情報。`codexEntryId` は Codex のノードだけが持つ。
- * `notSentLocally` は、同期の層（`collectAiBranchSeeds`）がすでに種から外した Codex（base が hidden、
- * store に無い）で、DB を読まなくても送られないと分かる。
+ * `notSentLocally` は収集時に種から外した項目・場面・ノートを示す。
+ * `codexEntryId` は DB で注記を判定する Codex のノードだけが持つ。
  */
 export interface AiBranchSeedChipMeta {
   codexEntryId?: string;
   notSentLocally?: boolean;
 }
 
-/** React Flow のノード id と収集済みの種から、chip の Codex 由来の情報を作る。Codex 以外は undefined。 */
+/** React Flow のノード id と収集済みの種から chip の注記を決める。 */
 export function buildAiBranchSeedChipMeta(
   nodeId: string,
   seeds: readonly AiBranchSeedSource[],
 ): AiBranchSeedChipMeta | undefined {
+  if (nodeId.startsWith("scene:") || nodeId.startsWith("note:")) {
+    const collected = seeds.some(
+      (s) => s.treeNodeId && `${s.type}:${s.treeNodeId}` === nodeId,
+    );
+    return collected ? undefined : { notSentLocally: true };
+  }
   if (!nodeId.startsWith("codex:")) return undefined;
   const codexEntryId = nodeId.slice("codex:".length);
   const collected = seeds.some(
@@ -303,12 +314,12 @@ export function buildAiBranchSeedChipMeta(
 }
 
 /**
- * 送信の直前に、種・Spotlight の Codex を DB で判定して hidden を除く。
+ * 送信の直前に、種・Spotlight の Codex と場面・ノートを DB で判定して hidden を除く。
  *
  * 地図は場面を持たないので、base が hidden・不明、Phase に不明な override がある、
  * DB に無い・この project でない Codex は送らない（`listCodexIdsClosedForAiWithoutScene`。DR-MP4-43）。
  * 判定に失敗したら `AiBranchHiddenCheckFailedError` で reject し、何も送らない（fail-closed）。
- * Codex が 1 件も無いときは DB を読まず、失敗もしない。Codex 以外の種は無条件に残り、順序は保つ。
+ * 判定対象のある種類だけ DB を読み、種の順序を保つ。
  */
 export async function prepareAiBranchSendContext(input: {
   projectId: string;
@@ -336,9 +347,20 @@ export async function prepareAiBranchSendContext(input: {
     if (isCodex(s) && s.codexEntryId) entryIds.add(s.codexEntryId);
   }
 
+  const openTreeIds = new Set<string>();
   let hidden: Set<string>;
   try {
     hidden = await findHiddenCodexIds(projectId, entryIds);
+    if (input.seeds.some((s) => s.treeNodeId)) {
+      for (const node of await listNodes(projectId)) {
+        if (
+          node.projectId === projectId &&
+          !isCodexContextModeHiddenFromAi(node.contextMode ?? "mentioned")
+        ) {
+          openTreeIds.add(node.id);
+        }
+      }
+    }
   } catch (error) {
     debugLog.warn(
       "codex-hidden",
@@ -348,8 +370,11 @@ export async function prepareAiBranchSendContext(input: {
     throw new AiBranchHiddenCheckFailedError();
   }
 
-  // id を持たない Codex の種は、由来を確かめられないので送らない。
+  // 判定に必要な id がない種は送らない。
   const sendable = (s: AiBranchSeedSource): boolean => {
+    if (s.type === "scene" || s.type === "note") {
+      return !!s.treeNodeId && openTreeIds.has(s.treeNodeId);
+    }
     if (!isCodex(s)) return true;
     return !!s.codexEntryId && !hidden.has(s.codexEntryId);
   };
