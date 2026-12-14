@@ -431,21 +431,30 @@ fn title_hints_normalize_titles_and_limit_matches_in_project_by_event_id() {
     );
 }
 
-#[test]
-fn imported_title_hints_follow_live_events_and_uncompensated_imports() {
-    let fixture = Fixture::reviewed_child();
-    let db = fixture.db();
-    enable_manual_apply(&db);
-    let (source, revision) = proposal_titled(&db, "門が開いた");
-    let (_, other) = proposal_titled(&db, "鐘が鳴った");
+fn set_commit_proposal_set(db: &Database, request: &str, set: Option<&str>) {
+    db.with_conn(|conn| {
+        let updated = conn.execute(
+            "UPDATE narrative_apply_commits SET proposal_set_id=?1 WHERE request_id=?2",
+            rusqlite::params![set, request],
+        )?;
+        assert_eq!(updated, 1);
+        Ok(())
+    })
+    .expect("change the applied commit's proposal set");
+}
+
+fn import_with_matching_proposal(db: &Database, fixture: &Fixture) -> (String, String, String) {
+    enable_manual_apply(db);
+    let (source, revision) = proposal_titled(db, "門が開いた");
+    let (_, other) = proposal_titled(db, "鐘が鳴った");
     chronicle_apply_revisions::prepare_and_apply_revisions(
-        &db,
+        db,
         fixture.project(),
         fixture.run_id(),
         &[revision],
         "title-hints",
     );
-    let target = create_native_child(&db, &fixture, &other, |payload| {
+    let target = create_native_child(db, fixture, &other, |payload| {
         payload["title"] = json!("門が開いた");
     });
     let id: String = db
@@ -457,6 +466,44 @@ fn imported_title_hints_follow_live_events_and_uncompensated_imports() {
             )?)
         })
         .expect("imported event");
+    (source, target, id)
+}
+
+fn retitled_event_hints_with_commit_set(set: Option<&str>) -> (String, Value) {
+    let fixture = Fixture::reviewed_child();
+    let db = fixture.db();
+    let (_, target, id) = import_with_matching_proposal(&db, &fixture);
+    set_commit_proposal_set(&db, "title-hints", set);
+    db.with_conn(|conn| {
+        conn.execute("UPDATE events SET title='edited' WHERE id=?1", [&id])?;
+        Ok(())
+    })
+    .expect("retitle event");
+    let page = list(&db, fixture.project(), fixture.s1(), None, None);
+    let item = page.items.iter().find(|i| i.revision_id == target).unwrap();
+    (id, json!(item)["existingEvents"].clone())
+}
+
+#[test]
+fn a_commit_without_a_set_keeps_the_imported_title_hint() {
+    let (id, hints) = retitled_event_hints_with_commit_set(None);
+    assert_eq!(
+        hints,
+        json!([{"eventId": id, "reasons": ["same-imported-title"]}])
+    );
+}
+
+#[test]
+fn a_commit_with_a_mismatched_set_does_not_supply_an_imported_title() {
+    let (_, hints) = retitled_event_hints_with_commit_set(Some("another-set"));
+    assert_eq!(hints, json!([]));
+}
+
+#[test]
+fn imported_title_hints_follow_live_events_and_uncompensated_imports() {
+    let fixture = Fixture::reviewed_child();
+    let db = fixture.db();
+    let (source, target, id) = import_with_matching_proposal(&db, &fixture);
     let hints = || {
         let page = list(&db, fixture.project(), fixture.s1(), None, None);
         let item = page.items.iter().find(|i| i.revision_id == target).unwrap();
@@ -1270,11 +1317,16 @@ fn the_chronicle_state_is_bound_to_the_current_revision() {
         Ok(())
     })
     .expect("match the current title");
-    let page = list(&db, fixture.project(), fixture.s1(), None, None);
-    let revised = page
-        .items
-        .iter()
-        .find(|i| i.proposal_id == proposal)
-        .unwrap();
-    assert_eq!(json!(revised)["existingEvents"], json!([]));
+    let hints = || {
+        let page = list(&db, fixture.project(), fixture.s1(), None, None);
+        let revised = page.items.iter().find(|i| i.proposal_id == proposal).unwrap();
+        assert_eq!(
+            revised.chronicle_state,
+            SceneProposalChronicleState::NotApplied
+        );
+        json!(revised)["existingEvents"].clone()
+    };
+    assert_eq!(hints(), json!([]));
+    set_commit_proposal_set(&db, "scene-proposals-apply-bound", None);
+    assert_eq!(hints(), json!([]));
 }
