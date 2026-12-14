@@ -142,6 +142,10 @@ function isKnownCommand(id: string | null): id is string {
   return id !== null && CHAT_COMMANDS.some((command) => command.id === id);
 }
 
+function restoredCommandId(id: string | null): string | null {
+  return isKnownCommand(id) ? id : null;
+}
+
 /**
  * チャット入力の書きかけを project／session ごとに保存し、再起動・再 mount 後に戻す。
  *
@@ -348,10 +352,7 @@ export function useChatInputDraftPersistence(
         )
           return false;
         const doc = editor.state.doc;
-        const empty = editor.isEmpty && !pendingCommandRef.current;
-        const needsSave =
-          binding?.pending || binding?.lastResult === "unavailable";
-        if (empty && !needsSave) return true;
+        const empty = isDraftDocEmpty(doc);
         if (
           !binding ||
           !workspace ||
@@ -360,14 +361,18 @@ export function useChatInputDraftPersistence(
           doc !== latestDocRef.current ||
           isChatInputDraftPurged(binding.target, binding.purgeIndex)
         )
-          return false;
-        // 持ち越し中の未保存稿は予約がない。移り先の保存値には触れない。
-        if (needsSave) save();
-        if (empty) return binding.lastResult === "removed";
+          return empty;
+        // 入力の予約だけを処理する。空なら削除の成否にかかわらず失う稿はない。
+        flush();
+        if (empty) return true;
         if (binding.lastResult !== "saved" && binding.lastResult !== "restored")
           return false;
         const stored = readChatInputDraft(binding.key);
-        if (stored?.commandId !== pendingCommandRef.current) return false;
+        if (
+          !stored ||
+          restoredCommandId(stored.commandId) !== pendingCommandRef.current
+        )
+          return false;
         try {
           return editor.schema.nodeFromJSON(stored.doc).eq(doc);
         } catch {
@@ -380,7 +385,7 @@ export function useChatInputDraftPersistence(
         if (
           !notified &&
           isEditorViewReady(editor) &&
-          (!editor.isEmpty || pendingCommandRef.current)
+          !isDraftDocEmpty(editor.state.doc)
         ) {
           notified = true;
           toast.error(i18next.t("closeSaveFailure.chatDraftNotSaved"));
@@ -398,7 +403,7 @@ export function useChatInputDraftPersistence(
       window.removeEventListener("pagehide", flush);
       window.removeEventListener("beforeunload", flush);
     };
-  }, [editor, flush, clearTimer, scheduleSave, save, pendingCommandRef]);
+  }, [editor, flush, clearTimer, scheduleSave, pendingCommandRef]);
 
   // 保存先の bind と、保存先が変わったときの入れ替え・復元。
   useEffect(() => {
@@ -410,7 +415,13 @@ export function useChatInputDraftPersistence(
     if (
       previous &&
       (previous.pending ||
-        isChatInputDraftPurged(previous.target, previous.purgeIndex))
+        isChatInputDraftPurged(
+          previous.target,
+          // 保存不能の稿は恒久削除だけを照合し、履歴全消去後も再予約しない。
+          previous.lastResult === "unavailable"
+            ? Number.MAX_SAFE_INTEGER
+            : previous.purgeIndex,
+        ))
     ) {
       save();
     }
@@ -456,7 +467,8 @@ export function useChatInputDraftPersistence(
         (previous.lastResult === "saved" ||
           previous.lastResult === "restored" ||
           previous.lastResult === "purged");
-      if (carriesToCreatedSession && previous) {
+      const unavailable = previous?.lastResult === "unavailable";
+      if (carriesToCreatedSession && previous && !unavailable) {
         removeChatInputDraft(previous.key);
         bindingRef.current = { ...next, typed: true, carriedFromSend: true };
         scheduleSave();
@@ -473,8 +485,10 @@ export function useChatInputDraftPersistence(
           ...next,
           typed: true,
           protectStored: targetHasDraft,
+          carriedFromSend: carriesToCreatedSession,
+          lastResult: unavailable ? "unavailable" : null,
         };
-        if (!targetHasDraft) scheduleSave();
+        if (!targetHasDraft && !unavailable) scheduleSave();
         return;
       }
       // 別の会話へ移った。今の内容は前の保存先に残っている（削除済みなら消えている）ので、
@@ -495,9 +509,7 @@ export function useChatInputDraftPersistence(
       return;
     }
     editor.commands.setContent(draft.doc, { emitUpdate: false });
-    pendingCommandRef.current = isKnownCommand(draft.commandId)
-      ? draft.commandId
-      : null;
+    pendingCommandRef.current = restoredCommandId(draft.commandId);
     latestDocRef.current = editor.state.doc;
     next.lastResult = "restored";
   }, [

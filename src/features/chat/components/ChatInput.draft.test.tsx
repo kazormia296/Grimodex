@@ -181,6 +181,31 @@ describe("ChatInput の書きかけの保存", () => {
     },
   );
 
+  it("slash command だけなら保存を消して破棄を通し、本文を足せば command も照合する", async () => {
+    const notify = vi.spyOn(toast, "error").mockReturnValue(1);
+    const { editor } = renderInput(async () => false);
+    await act(async () => {
+      editor().commands.insertContent("/");
+    });
+    act(() => {
+      vi.advanceTimersByTime(CHAT_INPUT_DRAFT_DEBOUNCE_MS);
+    });
+    expect(readChatInputDraft(KEY)?.doc).toEqual(editor().getJSON());
+    fireEvent.click(screen.getByText("/brainstorm"));
+    expect(editor().getText()).toBe("");
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(true);
+    expect(readChatInputDraft(KEY)).toBeNull();
+    act(() => {
+      editor().commands.insertContent("案を出して");
+    });
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(true);
+    expect(readChatInputDraft(KEY)).toEqual({
+      doc: editor().getJSON(),
+      commandId: "brainstorm",
+    });
+    expect(notify).not.toHaveBeenCalled();
+  });
+
   it("送信が受け付けられたら保存を消す", async () => {
     const onSend = vi.fn(async () => true);
     const editor = await typeAndSend(onSend);

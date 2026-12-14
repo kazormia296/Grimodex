@@ -17,6 +17,7 @@ import {
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useChatStore } from "../chatStore";
 import {
+  getChatInputDraftPurges,
   purgeChatInputDrafts,
   resetChatInputDraftPurgesForTests,
 } from "../chatInputDraftPurge";
@@ -191,6 +192,7 @@ describe("チャット入力の書きかけの保存と復元", () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
     vi.useRealTimers();
     setCurrentWorkspaceIdentity(null);
   });
@@ -263,7 +265,8 @@ describe("チャット入力の書きかけの保存と復元", () => {
     ]);
   });
 
-  it("保留中の slash command を保存・復元し、未知の id は捨てる", () => {
+  it("保留中の slash command を保存・復元し、未知の id は捨てる", async () => {
+    const notify = vi.spyOn(toast, "error").mockReturnValue(1);
     const first = mountInput();
     typeText(first.editor(), "案を出して");
     settleDebounce();
@@ -273,12 +276,44 @@ describe("チャット入力の書きかけの保存と復元", () => {
     first.unmount();
     const second = mountInput();
     expect(second.handle.current!.pendingCommandRef.current).toBe("brainstorm");
+    seed("s1", "案を出して", "translate");
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+    expect(notify).toHaveBeenCalledOnce();
+    notify.mockClear();
     second.unmount();
 
     seed("s1", "古い版の command", "no-such-command");
     const third = mountInput();
     expect(third.editor().getText()).toBe("古い版の command");
     expect(third.handle.current!.pendingCommandRef.current).toBeNull();
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(true);
+    expect(notify).not.toHaveBeenCalled();
+    seed("s1", "別窓の本文", "no-such-command");
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+    expect(notify).toHaveBeenCalledOnce();
+    expect(storedText("s1")).toBe("別窓の本文");
+  });
+
+  it("空白だけなら変換中と束縛交替は無通知で拒否し、通常は保存を消して通す", async () => {
+    const notify = vi.spyOn(toast, "error").mockReturnValue(1);
+    seed("s1", "元の文");
+    const input = mountInput();
+    act(() => {
+      input.editor().commands.setContent("　");
+    });
+    expect(input.editor().state.doc.textContent).toBe("　");
+    const check = () => prepareDiscard(new AbortController().signal);
+    const composing = vi.spyOn(input.editor().view, "composing", "get");
+    composing.mockReturnValue(true);
+    expect((await check())()).toBe(false);
+    composing.mockRestore();
+    expect(storedText("s1")).toBe("元の文");
+    expect((await check())()).toBe(true);
+    expect(storedText("s1")).toBeNull();
+    const previous = await check();
+    setChat({ sessionId: "s2" });
+    expect(previous()).toBe(false);
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it("送信の受付で消え、空にしても消える", () => {
@@ -859,6 +894,7 @@ describe("storage の失敗と保存値の検査", () => {
         expect(notify).toHaveBeenCalledExactlyOnceWith(message);
         notify.mockClear();
         delete failing.setItem;
+        typeText(input.editor(), "文");
         expect((await check())()).toBe(true);
         const unregister = registerDiscardPreparation(() => () => false);
         try {
@@ -888,7 +924,7 @@ describe("storage の失敗と保存値の検査", () => {
     expect(input.editor().getText()).toBe("保存できない文");
   });
 
-  it("一時的な保存不能から戻れば追加入力なしの次の明示破棄で保存する", async () => {
+  function recoverAfterFailedWrite() {
     const failing: Parameters<typeof stubStorage>[0] = {
       setItem() {
         throw Error();
@@ -896,12 +932,137 @@ describe("storage の失敗と保存値の検査", () => {
     };
     stubStorage(failing);
     const input = mountInput();
-    typeText(input.editor(), "同じ文");
-    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
-    expect(storedText("s1")).toBeNull();
+    typeText(input.editor(), "未保存");
+    settleDebounce();
+    expect(storedText(useChatStore.getState().activeSessionId)).toBeNull();
     delete failing.setItem;
+    return input;
+  }
+
+  it("保存先が戻っても追加入力までは破棄を拒否し、一文字の追記が保存されたら通す", async () => {
+    const notify = vi.spyOn(toast, "error").mockReturnValue(1);
+    const input = recoverAfterFailedWrite();
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+    expect(notify).toHaveBeenCalledOnce();
+    expect(storedText("s1")).toBeNull();
+    typeText(input.editor(), "文");
+    settleDebounce();
+    expect(storedText("s1")).toBe("未保存文");
     expect((await prepareDiscard(new AbortController().signal))()).toBe(true);
-    expect(storedText("s1")).toBe("同じ文");
+    expect(notify).toHaveBeenCalledOnce();
+  });
+
+  it("書込み失敗後は破棄を拒否し、同じ鍵に後から書かれた別窓の稿を残す", async () => {
+    const input = recoverAfterFailedWrite();
+    seed("s1", "別窓の稿");
+    const allowed = (await prepareDiscard(new AbortController().signal))();
+    expect(storedText("s1")).toBe("別窓の稿");
+    expect(allowed).toBe(false);
+    expect(input.editor().getText()).toBe("未保存");
+  });
+
+  it("失敗後の読込待ち・離脱・入力欄の作り直しでは別窓の稿を保つ", () => {
+    const input = recoverAfterFailedWrite();
+    seed("s1", "別窓の稿");
+    setChat({ sessionId: null, loading: true });
+    setChat({ sessionId: "s1" });
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const editor = input.editor();
+    act(() => {
+      editor.emit("blur", {
+        editor,
+        event: new FocusEvent("blur"),
+        transaction: editor.state.tr,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("pagehide"));
+      window.dispatchEvent(new Event("beforeunload"));
+    });
+    settleDebounce();
+    expect(editor.getText()).toBe("未保存");
+    input.unmount();
+    expect(mountInput().editor().getText()).toBe("別窓の稿");
+  });
+
+  it("失敗した稿を空きの会話へ持ち越して戻っても、後から保存した別窓の稿を残す", async () => {
+    const input = recoverAfterFailedWrite();
+    for (const sessionId of ["s2", "s1"]) {
+      setChat({ sessionId });
+      seed(sessionId, "別窓の稿");
+      settleDebounce();
+      expect(storedText(sessionId)).toBe("別窓の稿");
+      expect(input.editor().getText()).toBe("未保存");
+      expect((await prepareDiscard(new AbortController().signal))()).toBe(
+        false,
+      );
+    }
+    typeText(input.editor(), "文");
+    settleDebounce();
+    expect(storedText("s1")).toBe("未保存文");
+    expect(storedText("s2")).toBe("別窓の稿");
+  });
+
+  it("失敗後の履歴全消去を照合するときも新しいチャットの別窓の稿を残す", () => {
+    setChat({ sessionId: null });
+    const input = recoverAfterFailedWrite();
+    purgeChatInputDrafts(WORKSPACE, "p1");
+    const draft = target(null);
+    expect(
+      writeChatInputDraft(
+        chatInputDraftKey(draft),
+        draft,
+        getChatInputDraftPurges().length,
+        paragraph("全消去後の別窓の稿"),
+      ),
+    ).toBe("saved");
+    setChat({ sessionId: "s2" });
+    settleDebounce();
+    expect(storedText(null)).toBe("全消去後の別窓の稿");
+    expect(input.editor().getText()).toBe("未保存");
+    expect(storedText("s2")).toBeNull();
+  });
+
+  it("失敗後の送信準備でも受付までは別窓の稿を消さず、新しい会話に自動保存しない", () => {
+    setChat({ sessionId: null, sessionIds: [] });
+    const input = recoverAfterFailedWrite();
+    seed(null, "別窓の稿");
+    input.handle.current!.submittingRef.current = true;
+    input.handle.current!.controller.captureForSend();
+    setChat({ sessionId: "created" });
+    settleDebounce();
+    expect(storedText(null)).toBe("別窓の稿");
+    expect(storedText("created")).toBeNull();
+    expect(input.editor().getText()).toBe("未保存");
+  });
+
+  it("失敗した稿も session 自体の削除では持ち越さない", () => {
+    const input = recoverAfterFailedWrite();
+    purgeChatInputDrafts(WORKSPACE, "p1", "s1");
+    setChat({ sessionId: null });
+    expect(input.editor().getText()).toBe("");
+    settleDebounce();
+    expect(storedText(null)).toBeNull();
+  });
+
+  it("空にした後の削除に失敗しても通知せず破棄を通し、削除をやり直さない", async () => {
+    const notify = vi.spyOn(toast, "error").mockReturnValue(1);
+    const removeItem = vi.fn(() => {
+      throw Error();
+    });
+    const failing: Parameters<typeof stubStorage>[0] = { removeItem };
+    stubStorage(failing);
+    seed("s1", "前の保存値");
+    const input = mountInput();
+    act(() => {
+      input.editor().commands.clearContent();
+    });
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(true);
+    expect(removeItem).toHaveBeenCalledOnce();
+    delete failing.removeItem;
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(true);
+    settleDebounce();
+    expect(storedText("s1")).toBe("前の保存値");
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it("quota 超過の setItem は unavailable になり、入力欄の内容は持ち越す", async () => {
