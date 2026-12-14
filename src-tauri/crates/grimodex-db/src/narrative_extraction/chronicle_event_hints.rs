@@ -26,8 +26,9 @@ WITH imports AS (
              WHERE project_id = ?1) ids
       CROSS JOIN narrative_proposal_applications a ON a.id = ids.application_id
       CROSS JOIN narrative_apply_commits c ON c.id = a.commit_id AND c.project_id = ?1
-      CROSS JOIN narrative_proposal_sets s ON s.id = c.proposal_set_id AND s.project_id = c.project_id
-      CROSS JOIN narrative_proposals p ON p.id = a.proposal_id AND p.proposal_set_id = s.id
+      CROSS JOIN narrative_proposals p ON p.id = a.proposal_id
+      CROSS JOIN narrative_proposal_sets s ON s.id = p.proposal_set_id AND s.project_id = c.project_id
+           AND (c.proposal_set_id IS NULL OR c.proposal_set_id = s.id)
       LEFT JOIN narrative_proposal_revisions r ON r.id = a.revision_id AND r.proposal_id = a.proposal_id
      WHERE a.application_kind = 'normal' AND a.applied_entity_kind = 'event'
        AND NOT EXISTS (SELECT 1 FROM narrative_proposal_applications undo
