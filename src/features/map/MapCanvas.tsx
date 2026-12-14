@@ -1636,7 +1636,7 @@ export function MapCanvas() {
 
   const handleOpenAiBranch = useCallback(
     (explicitSeedNodeId?: string) => {
-      if (!boardId) return;
+      if (!boardId || aiBranchDialog) return;
       // 入力してもらった後で断らないように、開く前に確かめる。
       if (blockIfAiBranchStopped()) return;
       let authority: AiOperationAuthority;
@@ -1708,7 +1708,15 @@ export function MapCanvas() {
         authority,
       });
     },
-    [aiBranches, boardId, getNodes, getSpawnPosition, stickies, t],
+    [
+      aiBranchDialog,
+      aiBranches,
+      boardId,
+      getNodes,
+      getSpawnPosition,
+      stickies,
+      t,
+    ],
   );
 
   const handleAiBranchConfirm = useCallback(
