@@ -333,9 +333,9 @@ export const IPC = {
   windowControl: "grim:window-control",
   /** main → renderer: resize / maximize 状態変化の通知（main 側配線は S6）。 */
   windowResized: "grim:window-resized",
-  /** main → renderer: close veto プロトコル（§6.4。main 側配線は S6）。 */
+  /** main → preload: 終了の問い合わせ（CloseRequest）。 */
   closeRequested: "grim:close-requested",
-  /** renderer → main: close veto の応答（payload: { veto: boolean }）。 */
+  /** preload → main: 同じ問い合わせへの応答（CloseReply）。 */
   closeReply: "grim:close-reply",
   /**
    * renderer → main: onCloseRequested ハンドラ登録数の通知（payload: number）。
@@ -358,6 +358,32 @@ export const IPC = {
   panelFocus: "grim:panel-focus-by-label",
   panelExists: "grim:panel-exists-by-label",
 } as const;
+
+export interface CloseRequest {
+  requestId: number;
+  phase: "request";
+}
+
+export interface CloseReply extends CloseRequest {
+  veto: boolean;
+}
+
+export function isCloseReply(value: unknown): value is CloseReply {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const reply = value as Record<string, unknown>;
+  const keys = Object.keys(reply);
+  return (
+    keys.length === 3 &&
+    keys.includes("requestId") &&
+    keys.includes("phase") &&
+    keys.includes("veto") &&
+    typeof reply.requestId === "number" &&
+    Number.isSafeInteger(reply.requestId) &&
+    reply.requestId > 0 &&
+    reply.phase === "request" &&
+    typeof reply.veto === "boolean"
+  );
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // イベントチャネル allowlist（列挙制、§5.4）
