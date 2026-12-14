@@ -18,6 +18,22 @@
           "sourceColumn": "codex_relations.id"
         }
       ]
+    },
+    {
+      "producerId": "post-cutover-application-dependency",
+      "kind": "producer-declared-object-key",
+      "objects": [
+        {
+          "materialKind": "phase",
+          "keyTemplate": "codex-phase:{phase_id}",
+          "sourceColumn": "codex_entry_phases.id"
+        },
+        {
+          "materialKind": "state-change",
+          "keyTemplate": "codex-state-change:{change_id}",
+          "sourceColumn": "codex_state_changes.change_id"
+        }
+      ]
     }
   ]
 }

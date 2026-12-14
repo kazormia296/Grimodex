@@ -64,7 +64,9 @@
         "materialKind": {
           "enum": [
             "entity",
-            "relation"
+            "relation",
+            "phase",
+            "state-change"
           ]
         },
         "keyTemplate": {
