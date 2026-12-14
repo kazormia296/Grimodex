@@ -21,6 +21,7 @@ import {
   createChronicleSearchExecutors,
 } from "../shared/readDomain/core/chronicleReadExecutors.js";
 import { createCodexEntryExecutors } from "../shared/readDomain/core/codexEntryExecutors.js";
+import { listHiddenCodexIds } from "../shared/readDomain/core/codexVisibility.js";
 import { createCodexReadExecutors } from "../shared/readDomain/core/codexReadExecutors.js";
 import { readChronicleReadInputs } from "../shared/readDomain/core/readInputsReader.js";
 import { createReadExecutors } from "../shared/readDomain/core/readExecutors.js";
@@ -45,42 +46,70 @@ type M4TurnReadRequest = Omit<MastraAgentTurnStartRequest, "tools"> & {
   readonly tools: readonly M4ReadToolName[];
 };
 
-export async function createTurnReadBindings(options: {
+interface TurnReadContext {
   readonly backend: NapiBackendLike;
   readonly identity: MainIssuedCallerIdentity;
   readonly hooks: MainReadHooks;
-  readonly request: M4TurnReadRequest;
   readonly projectId: string;
   readonly currentSceneId: string | null;
   readonly tokenizer: CoreTokenizer;
-  readonly toolDefinitions: readonly ReadToolDefinition[];
-  /** loop の道具の結果の上限。年表の一覧が超える時の選び方に使う。 */
-  readonly resultTokenCap: number;
-}): Promise<{
-  readonly bindings: MastraAgentToolBinding[];
-  readonly clear: () => void;
-}> {
-  const {
-    backend,
-    identity,
-    hooks,
-    request,
-    projectId,
-    currentSceneId,
-    tokenizer,
-    toolDefinitions,
-    resultTokenCap,
-  } = options;
-  const definitions = new Map(toolDefinitions.map((tool) => [tool.name, tool]));
+}
+
+async function readTurnContext({
+  backend,
+  identity,
+  hooks,
+  projectId,
+  currentSceneId,
+  tokenizer,
+}: TurnReadContext) {
   const db = createCoreReadDb(
     createMainReadDb({ backend, identity, ...hooks }),
   );
-  const native = createMainTypedReads({ backend, identity, ...hooks });
   const turnInputs = await readChronicleReadInputs(db, {
     projectId,
     currentSceneId,
   });
   const countTokens = (text: string): number => tokenizer.countTokens(text);
+  const codexEntry = createMainCodexEntryContext({
+    db,
+    inputs: turnInputs.inputs,
+    countTokens,
+    extractPlainText,
+  });
+  return { db, turnInputs, countTokens, codexEntry };
+}
+
+export async function canResolveCodexEntry(
+  options: TurnReadContext,
+  id: string,
+) {
+  const { codexEntry, turnInputs } = await readTurnContext(options);
+  const hidden = await listHiddenCodexIds(codexEntry, {
+    projectId: turnInputs.inputs.projectId,
+    sceneId: turnInputs.inputs.currentSceneId,
+    entryIds: [id],
+  });
+  return !hidden.has(id);
+}
+
+export async function createTurnReadBindings(
+  options: TurnReadContext & {
+    readonly request: M4TurnReadRequest;
+    readonly toolDefinitions: readonly ReadToolDefinition[];
+    /** loop の道具の結果の上限。年表の一覧が超える時の選び方に使う。 */
+    readonly resultTokenCap: number;
+  },
+): Promise<{
+  readonly bindings: MastraAgentToolBinding[];
+  readonly clear: () => void;
+}> {
+  const { backend, identity, hooks, request, toolDefinitions, resultTokenCap } =
+    options;
+  const definitions = new Map(toolDefinitions.map((tool) => [tool.name, tool]));
+  const { db, turnInputs, countTokens, codexEntry } =
+    await readTurnContext(options);
+  const native = createMainTypedReads({ backend, identity, ...hooks });
   const treeState: CoreTreeState = {
     projectId: turnInputs.inputs.projectId,
     nodes: turnInputs.nodes,
@@ -109,14 +138,7 @@ export async function createTurnReadBindings(options: {
         native,
       }),
     ),
-    ...createCodexEntryExecutors(
-      createMainCodexEntryContext({
-        db,
-        inputs: turnInputs.inputs,
-        countTokens,
-        extractPlainText,
-      }),
-    ),
+    ...createCodexEntryExecutors(codexEntry),
     ...createChronicleReadExecutors({ ...chronicle.ctx, resultTokenCap }),
     ...createChronicleSearchExecutors(
       createMainChronicleSearchContext({

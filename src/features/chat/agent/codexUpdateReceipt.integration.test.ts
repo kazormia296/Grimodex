@@ -25,6 +25,9 @@ import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { countTokens } from "../contextBuilder";
 import { runAgentLoop, type AgentLoopOptions } from "./agentLoop";
 import { executeTool } from "./toolExecutors";
+import { useTreeStore } from "@/features/tree/treeStore";
+import * as codexReaders from "@/../electron/shared/readDomain/core/codexReaders";
+import { LEGACY_CODEX_ENTRY_CONTEXT } from "./codexEntryReadContext";
 
 const { native, nativeCreate, journal, index, ime, notify } = vi.hoisted(
   () => ({
@@ -145,6 +148,13 @@ function deferred<T>() {
 beforeEach(() => {
   vi.clearAllMocks();
   publishCurrentProjectId("p");
+  useTreeStore.setState({ projectId: "p" });
+  vi.spyOn(codexReaders, "readCodexVisibilityEntries").mockResolvedValue([
+    { id, summary: null, contextMode: "mentioned" },
+  ]);
+  vi.spyOn(LEGACY_CODEX_ENTRY_CONTEXT.codex, "listPhases").mockResolvedValue(
+    [],
+  );
   setCurrentWorkspaceIdentity({ path: "/work", openRevision: 1 });
   history().clear();
   useCodexStore.getState().resetForProject();

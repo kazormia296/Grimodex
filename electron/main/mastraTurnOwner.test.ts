@@ -278,6 +278,7 @@ function harness(
       Pick<
         NapiBackendLike,
         | "agentForeshadowCreate"
+        | "agentCodexUpdate"
         | "agentEventCreate"
         | "agentEventUpdate"
         | "agentEventRelationAdd"
@@ -7164,6 +7165,114 @@ describe("MP-5 main-owned question holds", () => {
     });
   });
 
+  function codexFixture(
+    mode: string | null,
+    override: string | null = null,
+  ): NapiBackendLike["dbExecute"] {
+    const scene = mainReadFixture("scene");
+    return async (sql, ...args) => {
+      if (sql.includes("codex_entry_phases")) {
+        return readAnswer(
+          override
+            ? [
+                {
+                  id: "phase",
+                  entry_id: "entry-1",
+                  anchor_node_id: "scene-1",
+                  label: "phase",
+                  summary_override: null,
+                  content_override: null,
+                  context_mode_override: override,
+                  created_at: "2026-01-01",
+                  updated_at: "2026-01-01",
+                  version: 1,
+                },
+              ]
+            : [],
+        );
+      }
+      if (sql.includes("codex_entries")) {
+        if (!sql.includes("context_mode")) return readAnswer([{ version: 7 }]);
+        if (mode === "error") throw new Error("MARK_NAME MARK_SUMMARY");
+        return readAnswer(
+          mode
+            ? [
+                {
+                  id: "entry-1",
+                  summary: "MARK_SUMMARY",
+                  context_mode: mode,
+                },
+              ]
+            : [],
+        );
+      }
+      return scene(sql, ...args);
+    };
+  }
+
+  it.each([
+    ["基本が非公開", "hidden", null, false],
+    ["現在の段階が非公開", "mentioned", "hidden", true],
+    ["現在の段階で公開", "hidden", "mentioned", true],
+    ["現在の段階が不明な mode", "mentioned", "unknown", false],
+    ["作品にない項目", null, null, false],
+    ["読取失敗", "error", null, false],
+  ] as const)("更新の対象の解決: %s", async (_, mode, override, found) => {
+    const name = "update_codex_entry";
+    const input = { id: "entry-1", summary: "new" };
+    const writer = vi.fn(async () =>
+      JSON.stringify({
+        entityId: input.id,
+        version: 8,
+        changeEventUid: "change",
+        undoJournalId: "undo",
+      }),
+    );
+    const bind = vi.fn(consumeAndBindAgentAuthorityCapability);
+    let outcome: unknown;
+    let executing = false;
+    const read = codexFixture(mode, override);
+    const h = harness({
+      responses: [
+        {
+          blocks: [{ type: "tool_use", id: "call", name, input }],
+          stopReason: "tool_use",
+        },
+      ],
+      nativeWriterMethods: { agentCodexUpdate: writer },
+      readDbExecute: (...args) =>
+        executing ? read(...args) : codexFixture("mentioned")(...args),
+      issueWriteCapabilities: (senderId, args, result, backend, identity) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          args as never,
+          result,
+          backend,
+          identity as never,
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability: bind,
+      sendWriteCompleted: vi.fn(() => true),
+      runTurn: async (turn) => {
+        await sendPreparedRequest(turn, auditRequestFor(turn), 0);
+        executing = true;
+        const binding = turn.bindings?.find(
+          (candidate) => candidate.name === name,
+        );
+        outcome = await binding
+          ?.execute(input, { toolCallId: "call", signal: turn.signal })
+          .catch((e: unknown) => String(e));
+      },
+    });
+    const { context } = h.newContext();
+    await h.owner.start(context, startRequest(TURN_A, { tools: [name] }));
+    expect(writer).toHaveBeenCalledTimes(found ? 1 : 0);
+    expect(bind).toHaveBeenCalledTimes(found ? 1 : 0);
+    if (found) expect(outcome).toHaveProperty("text");
+    else expect(outcome).toBe("Error: Entry not found");
+    expect(JSON.stringify(outcome)).not.toContain("MARK_");
+  });
+
   it.each([
     {
       name: "update_foreshadow",
@@ -7239,11 +7348,7 @@ describe("MP-5 main-owned question holds", () => {
           [method]: writer,
           eventGetVersion: async () => "3",
         } as never,
-        readDbExecute: async () =>
-          JSON.stringify({
-            __grimodexDbResultKind: "read",
-            rows: [{ version: 7 }],
-          }),
+        readDbExecute: codexFixture("mentioned"),
         issueWriteCapabilities: (senderId, args, result, backend, identity) =>
           issueAgentAuthorityCapabilitiesForSender(
             senderId,

@@ -1800,17 +1800,20 @@ export function createMastraTurnOwner(
       ]);
       // The identity, the profile or a stop may have changed during the await.
       assertLive(turn);
+      const readContext = {
+        backend: options.backend!,
+        identity: turn.identity,
+        hooks: readHooksOf(turn),
+        projectId: turn.projectId,
+        currentSceneId: turn.currentSceneId,
+        tokenizer,
+      };
       const turnReadBindings =
         readToolNames.length === 0
           ? null
           : await readBindingsModule!.createTurnReadBindings({
-              backend: options.backend!,
-              identity: callerIdentity as MainIssuedCallerIdentity,
-              hooks: readHooksOf(turn),
+              ...readContext,
               request: { ...request, tools: readToolNames },
-              projectId: turn.projectId,
-              currentSceneId: turn.currentSceneId,
-              tokenizer,
               toolDefinitions: readToolDefinitions,
               resultTokenCap: Math.max(
                 1,
@@ -1945,20 +1948,35 @@ export function createMastraTurnOwner(
               };
             }
             if (name === "update_codex_entry") {
-              const raw = await backend.dbExecute(
-                "SELECT version FROM codex_entries WHERE id = ? AND project_id = ? LIMIT 1",
-                [normalized.entryId, turn.projectId],
-                "get",
-                JSON.stringify(turn.identity),
-              );
-              const rows = (JSON.parse(raw) as { rows?: unknown }).rows;
-              const row = Array.isArray(rows) ? rows[0] : undefined;
-              normalized.baseVersion =
-                row &&
-                typeof row === "object" &&
-                typeof (row as Record<string, unknown>).version === "number"
-                  ? (row as Record<string, number>).version
-                  : 0;
+              const entryId = normalized.entryId;
+              if (typeof entryId !== "string" || !entryId.trim())
+                throw new Error("Entry not found");
+              let resolved = false;
+              try {
+                const raw = await backend.dbExecute(
+                  "SELECT version FROM codex_entries WHERE id = ? AND project_id = ? LIMIT 1",
+                  [entryId, turn.projectId],
+                  "get",
+                  JSON.stringify(turn.identity),
+                );
+                const rows = (JSON.parse(raw) as { rows?: unknown }).rows;
+                const row = Array.isArray(rows) ? rows[0] : undefined;
+                normalized.baseVersion =
+                  row &&
+                  typeof row === "object" &&
+                  typeof (row as Record<string, unknown>).version === "number"
+                    ? (row as Record<string, number>).version
+                    : 0;
+                const reads = await loadReadBindings();
+                resolved = await reads.canResolveCodexEntry(
+                  readContext,
+                  entryId,
+                );
+              } catch {
+                resolved = false;
+              }
+              assertActionLive(turn);
+              if (!resolved) throw new Error("Entry not found");
             }
             if (
               name === "update_event" ||
