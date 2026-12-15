@@ -1,4 +1,5 @@
 import { useLayoutEffect, useMemo } from "react";
+import { noteDraftChange } from "@/lib/editorQuiescence";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
@@ -22,6 +23,7 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
       composing: false,
     };
     function refresh(composing = mark.composing) {
+      noteDraftChange();
       mark.composing = composing;
       if (!composing && mark.generation < 0) marks.delete(mark);
       else if (!marks.has(mark)) marks.set(mark, scope(id));
@@ -47,7 +49,9 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
     return { mark, composition, update, cancel, settled };
   }, [id, draft]);
   useLayoutEffect(() => {
-    if (editing) return field.composition.onCompositionEnd;
+    if (!editing) return;
+    noteDraftChange();
+    return field.composition.onCompositionEnd;
   }, [editing, field]);
   return field;
 }

@@ -5,11 +5,15 @@ export interface WorkspaceIdentity {
 }
 
 let currentIdentity: WorkspaceIdentity | null = null;
+let bindingRevision = 0;
+export const getWorkspaceBindingRevision = () => bindingRevision;
 const listeners = new Set<(identity: WorkspaceIdentity | null) => void>();
 
 export function setCurrentWorkspaceIdentity(
   identity: WorkspaceIdentity | null,
 ): void {
+  if (identity ? !isCurrentWorkspaceIdentity(identity) : currentIdentity)
+    bindingRevision++;
   currentIdentity = identity ? { ...identity } : null;
   const published = getCurrentWorkspaceIdentity();
   for (const listener of [...listeners]) listener(published);
