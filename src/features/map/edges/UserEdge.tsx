@@ -12,11 +12,20 @@ import {
   getBezierPath,
   useInternalNode,
   type EdgeProps,
+  type Position,
 } from "@xyflow/react";
 import { useTranslation } from "react-i18next";
 import { getFloatingEdgeParams } from "./floatingEdge";
-import { getBezierControlPoints, getLabelPos, type Pt } from "./labelGeometry";
-import { pendingEdgeLabelEdits } from "../mapApi";
+import {
+  bendControlPoints,
+  bezierAt,
+  cubicPath,
+  getBezierControlPoints,
+  getLabelPos,
+  type ControlPoints,
+  type Pt,
+} from "./labelGeometry";
+import { pendingEdgeLabelEdits, type EdgeLabelEditRequest } from "../mapApi";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import {
   useLatestValueDraftController,
@@ -25,6 +34,8 @@ import {
 import type { QuiescenceParticipantFlushOptions } from "@/application/lifecycle/quiescenceParticipants";
 
 export interface UserEdgeData {
+  bend?: number;
+  inParallelGroup?: boolean;
   forwardLabel?: string | null;
   backwardLabel?: string | null;
   style?: "solid" | "dashed" | "dotted";
@@ -35,18 +46,19 @@ export interface UserEdgeData {
     label: string | null,
     context?: LatestValueDraftPersistContext,
   ) => void | Promise<void>;
-  /**
-   * Set by useMapEdges from pendingEdgeLabelEdits. When InlineLabel sees its
-   * own field name here, it auto-enters edit mode (used by EdgeContextMenu
-   * 「ラベル編集」).
-   */
-  startEditField?: "forwardLabel" | "backwardLabel" | null;
+  editRequest?: EdgeLabelEditRequest | null;
   [key: string]: unknown;
 }
 
-type ControlPoints = { p0: Pt; p1: Pt; p2: Pt; p3: Pt };
-
 const LABEL_PADDING = 6;
+
+// React Flow の data に残った古い指示で再度開いたり、新しい指示を消したりしない。
+function consumeEditRequest(id: string, request: EdgeLabelEditRequest) {
+  if (!id.startsWith("user:")) return false;
+  const edgeId = id.slice("user:".length);
+  if (pendingEdgeLabelEdits.get(edgeId) !== request) return false;
+  return pendingEdgeLabelEdits.delete(edgeId);
+}
 
 function InlineLabel({
   value,
@@ -55,12 +67,12 @@ function InlineLabel({
   anchorY,
   controlPoints,
   outwardHint,
+  hidePlaceholder,
   selected,
   field,
-  participantId,
-  startEditField,
+  edgeId,
+  editRequest,
   onSave,
-  onAutoEditConsumed,
 }: {
   value: string | null | undefined;
   color: string;
@@ -68,16 +80,17 @@ function InlineLabel({
   anchorY: number;
   controlPoints: ControlPoints;
   outwardHint: Pt;
+  hidePlaceholder?: boolean;
   selected: boolean;
   field: "forwardLabel" | "backwardLabel";
-  participantId: string;
-  startEditField?: "forwardLabel" | "backwardLabel" | null;
+  edgeId: string;
+  editRequest?: EdgeLabelEditRequest | null;
   onSave: (
     label: string | null,
     context?: LatestValueDraftPersistContext,
   ) => void | Promise<void>;
-  onAutoEditConsumed: () => void;
 }) {
+  const participantId = `map-edge-label:${edgeId}:${field}`;
   const { t } = useTranslation();
   const [editing, setEditing] = useState(false);
   const [hovered, setHovered] = useState(false);
@@ -117,14 +130,13 @@ function InlineLabel({
   }, [draftController, value]);
 
   useEffect(() => {
-    if (startEditField === field) {
-      if (!editingRef.current) startEdit();
-      onAutoEditConsumed();
+    if (
+      editRequest?.field === field &&
+      consumeEditRequest(edgeId, editRequest)
+    ) {
+      startEdit();
     }
-    // value/onAutoEditConsumed intentionally omitted: this should fire only
-    // when the signal changes, not when value re-arrives on save.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [startEditField, field]);
+  }, [editRequest, edgeId, field, startEdit]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -179,14 +191,11 @@ function InlineLabel({
   }, [editing]);
 
   const hasText = typeof value === "string" && value.length > 0;
-  // Push the label off the curve only when it carries real text — placeholders
-  // and the hover hit-area stay anchored at the bezier midpoint so the user
-  // can find them where the edge is.
-  const useOffset = hasText;
+  // Only text needs measuring. The placeholder hit area has a fixed size.
 
   useLayoutEffect(() => {
     const el = measureRef.current;
-    if (!el || !useOffset) {
+    if (!el || !hasText) {
       setSize(null);
       return;
     }
@@ -197,11 +206,13 @@ function InlineLabel({
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [useOffset, value, editing]);
+  }, [hasText, value, editing]);
+
+  if (hidePlaceholder && !hasText && !editing) return null;
 
   let cx = anchorX;
   let cy = anchorY;
-  if (useOffset && size) {
+  if (hasText && size) {
     const { p0, p1, p2, p3 } = controlPoints;
     const pos = getLabelPos(
       p0,
@@ -347,14 +358,6 @@ export const UserEdge = memo(function UserEdge({
   const edgeStyle = d.style ?? "solid";
   const direction = d.direction ?? "none";
 
-  // Once an InlineLabel consumes the auto-edit signal, clear the module-level
-  // map so a subsequent re-render does not re-enter edit mode involuntarily.
-  const onAutoEditConsumed = useCallback(() => {
-    if (id.startsWith("user:")) {
-      pendingEdgeLabelEdits.delete(id.slice("user:".length));
-    }
-  }, [id]);
-
   // Floating edge: anchor at the node-rectangle border closest to the other
   // node, instead of at a fixed handle position. Both nodes use a single
   // invisible handle that covers their entire bounds, so the visual
@@ -364,25 +367,29 @@ export const UserEdge = memo(function UserEdge({
 
   const params =
     sourceNode && targetNode
-      ? getFloatingEdgeParams(sourceNode, targetNode)
+      ? getFloatingEdgeParams(sourceNode, targetNode, d.inParallelGroup)
       : null;
 
   const forwardHasText =
     typeof d.forwardLabel === "string" && d.forwardLabel.length > 0;
   const backwardHasText =
     typeof d.backwardLabel === "string" && d.backwardLabel.length > 0;
-  // The backward「＋ラベル」affordance only appears once the forward label
-  // exists, so a labelless edge surfaces a single "＋ラベル" entry point.
-  // Parallel rendering kicks in only after the backward label actually has
-  // text — otherwise the backward affordance rides the single line with the
-  // legacy Y-offset stacking.
-  const showBackwardSlot = forwardHasText || backwardHasText;
+  // 分けた線は空でも両方の欄で右クリックからの編集指示を受け取る。
+  // 単独の線は名前が付くまで表の「＋ラベル」だけを出す。
+  const showBackwardSlot =
+    d.inParallelGroup || forwardHasText || backwardHasText;
   const parallel = backwardHasText;
 
-  const sx = params?.sx ?? 0;
-  const sy = params?.sy ?? 0;
-  const tx = params?.tx ?? 0;
-  const ty = params?.ty ?? 0;
+  const { editRequest } = d;
+  const hasSlot =
+    !!params && (editRequest?.field !== "backwardLabel" || showBackwardSlot);
+  useEffect(() => {
+    if (editRequest && !hasSlot) consumeEditRequest(id, editRequest);
+  }, [id, editRequest, hasSlot]);
+
+  if (!params) return null;
+  const { sx, sy, tx, ty, sourcePos, targetPos } = params;
+  const bend = d.bend ?? 0;
   const dxv = tx - sx;
   const dyv = ty - sy;
   const len = Math.hypot(dxv, dyv);
@@ -391,68 +398,64 @@ export const UserEdge = memo(function UserEdge({
   const nx = len > 0 ? -dyv / len : 0;
   const ny = len > 0 ? dxv / len : 0;
 
-  // Single-strand layout: bezier midpoint is the natural anchor for the
-  // forward label (and the backward「＋ラベル」affordance) so the visible
-  // label tracks the curve as the nodes move.
-  const [singlePath, singleLabelX, singleLabelY] = getBezierPath({
-    sourceX: sx,
-    sourceY: sy,
-    sourcePosition: params?.sourcePos,
-    targetX: tx,
-    targetY: ty,
-    targetPosition: params?.targetPos,
-  });
+  // 描画とラベルの位置・接線には同じ曲線を使う。裏の筋も元の線の法線で曲げる。
+  function strand(
+    sourceX: number,
+    sourceY: number,
+    sourcePosition: Position,
+    targetX: number,
+    targetY: number,
+    targetPosition: Position,
+  ) {
+    const cp = getBezierControlPoints(
+      sourceX,
+      sourceY,
+      sourcePosition,
+      targetX,
+      targetY,
+      targetPosition,
+    );
+    if (!bend) {
+      const [path, x, y] = getBezierPath({
+        sourceX,
+        sourceY,
+        sourcePosition,
+        targetX,
+        targetY,
+        targetPosition,
+      });
+      return { path, x, y, control: cp };
+    }
+    const control = bendControlPoints(cp, nx, ny, bend);
+    const { p0, p1, p2, p3 } = control;
+    const { x, y } = bezierAt(p0, p1, p2, p3, 0.5);
+    return { path: cubicPath(control), x, y, control };
+  }
+
+  const single = strand(sx, sy, sourcePos, tx, ty, targetPos);
 
   // Parallel-strand layout: shift the endpoints perpendicular to the chord so
   // forward and backward labels each ride their own visible line.
   const offX = nx * PARALLEL_OFFSET;
   const offY = ny * PARALLEL_OFFSET;
-  const [forwardPath, forwardLabelX, forwardLabelY] = getBezierPath({
-    sourceX: sx + offX,
-    sourceY: sy + offY,
-    sourcePosition: params?.sourcePos,
-    targetX: tx + offX,
-    targetY: ty + offY,
-    targetPosition: params?.targetPos,
-  });
-  const [backwardPath, backwardLabelX, backwardLabelY] = getBezierPath({
-    sourceX: tx - offX,
-    sourceY: ty - offY,
-    sourcePosition: params?.targetPos,
-    targetX: sx - offX,
-    targetY: sy - offY,
-    targetPosition: params?.sourcePos,
-  });
-
-  if (!params) return null;
-
-  // Reconstruct the same control points React Flow's getBezierPath uses, so
-  // labelGeometry.getLabelPos can evaluate the tangent at t=0.5 on the exact
-  // curve being rendered.
-  const singleControl: ControlPoints = getBezierControlPoints(
-    sx,
-    sy,
-    params.sourcePos,
-    tx,
-    ty,
-    params.targetPos,
-  );
-  const forwardControl: ControlPoints = getBezierControlPoints(
+  const forward = strand(
     sx + offX,
     sy + offY,
-    params.sourcePos,
+    sourcePos,
     tx + offX,
     ty + offY,
-    params.targetPos,
+    targetPos,
   );
-  const backwardControl: ControlPoints = getBezierControlPoints(
+  const backward = strand(
     tx - offX,
     ty - offY,
-    params.targetPos,
+    targetPos,
     sx - offX,
     sy - offY,
-    params.sourcePos,
+    sourcePos,
   );
+  const front = parallel ? forward : single;
+  const back = parallel ? backward : single;
 
   // Chord-normal hints used to anchor the label's side. Sign is fed into
   // getLabelPos and reconciled against the tangent normal; this preserves
@@ -460,10 +463,10 @@ export const UserEdge = memo(function UserEdge({
   // chord when the curve straightens).
   const chordN: Pt = { x: nx, y: ny };
   const chordNNeg: Pt = { x: -nx, y: -ny };
-  // Forward: matches historical "above" placement in single mode (-N), and
-  // tracks its own offset strand in parallel mode (+N, where the strand sits).
-  const forwardHint: Pt = parallel ? chordN : chordNNeg;
-  const backwardHint: Pt = parallel ? chordNNeg : chordN;
+  // 単線は曲がりの外側、曲げない場合は従来の −N。表裏の筋は各筋の外側。
+  const positiveSide = parallel || bend > 0;
+  const forwardHint = positiveSide ? chordN : chordNNeg;
+  const backwardHint = positiveSide ? chordNNeg : chordN;
 
   const strokeDasharray =
     edgeStyle === "dashed" ? "6 3" : edgeStyle === "dotted" ? "2 3" : undefined;
@@ -509,7 +512,7 @@ export const UserEdge = memo(function UserEdge({
         <>
           <BaseEdge
             id={id}
-            path={forwardPath}
+            path={forward.path}
             style={baseStyle}
             markerEnd={
               direction === "forward" || direction === "bidirectional"
@@ -519,7 +522,7 @@ export const UserEdge = memo(function UserEdge({
           />
           <BaseEdge
             id={`${id}-backward`}
-            path={backwardPath}
+            path={backward.path}
             style={baseStyle}
             markerEnd={direction === "bidirectional" ? arrowEnd : undefined}
           />
@@ -527,7 +530,7 @@ export const UserEdge = memo(function UserEdge({
       ) : (
         <BaseEdge
           id={id}
-          path={singlePath}
+          path={single.path}
           style={baseStyle}
           markerEnd={
             direction === "forward" || direction === "bidirectional"
@@ -542,41 +545,41 @@ export const UserEdge = memo(function UserEdge({
         <InlineLabel
           value={d.forwardLabel}
           color={color}
-          anchorX={parallel ? forwardLabelX : singleLabelX}
-          anchorY={parallel ? forwardLabelY : singleLabelY}
-          controlPoints={parallel ? forwardControl : singleControl}
+          anchorX={front.x}
+          anchorY={front.y}
+          controlPoints={front.control}
           outwardHint={forwardHint}
+          hidePlaceholder={d.inParallelGroup}
           selected={!!selected}
           field="forwardLabel"
-          participantId={`map-edge-label:${id}:forwardLabel`}
-          startEditField={d.startEditField}
+          edgeId={id}
+          editRequest={editRequest}
           onSave={(label, context) => {
             if (context) {
               return d.onLabelSave?.("forwardLabel", label, context);
             }
             return d.onLabelSave?.("forwardLabel", label);
           }}
-          onAutoEditConsumed={onAutoEditConsumed}
         />
         {showBackwardSlot && (
           <InlineLabel
             value={d.backwardLabel}
             color={color}
-            anchorX={parallel ? backwardLabelX : singleLabelX}
-            anchorY={parallel ? backwardLabelY : singleLabelY}
-            controlPoints={parallel ? backwardControl : singleControl}
+            anchorX={back.x}
+            anchorY={back.y}
+            controlPoints={back.control}
             outwardHint={backwardHint}
+            hidePlaceholder={d.inParallelGroup}
             selected={!!selected}
             field="backwardLabel"
-            participantId={`map-edge-label:${id}:backwardLabel`}
-            startEditField={d.startEditField}
+            edgeId={id}
+            editRequest={editRequest}
             onSave={(label, context) => {
               if (context) {
                 return d.onLabelSave?.("backwardLabel", label, context);
               }
               return d.onLabelSave?.("backwardLabel", label);
             }}
-            onAutoEditConsumed={onAutoEditConsumed}
           />
         )}
       </EdgeLabelRenderer>
