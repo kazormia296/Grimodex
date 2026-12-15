@@ -1,4 +1,14 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { useChatStore } from "@/features/chat/chatStore";
+import { getChatInputDraftPurges } from "@/features/chat/chatInputDraftPurge";
+import {
+  chatInputDraftKey,
+  hasChatInputDraft,
+  isChatInputDraftPurged,
+  stageChatInputDraft,
+} from "@/features/chat/chatInputDraftStorage";
 import { useTranslation } from "react-i18next";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 
@@ -23,7 +33,11 @@ interface Props {
   isCreatingSession?: boolean;
   onSelectSession?: (sessionId: string) => void;
   onCreateSession?: () => void;
-  onSend: (text: string, onAccepted?: () => void) => void;
+  onSend: (
+    text: string,
+    onAccepted: (() => void) | undefined,
+    onCliNoResponse: (sessionId: string) => boolean,
+  ) => void;
   disabled?: boolean;
   sendDisabled?: boolean;
   disabledHint?: string | null;
@@ -48,7 +62,27 @@ export function PhoneChatSurface({
   onOpenSettings,
 }: Props) {
   const { t } = useTranslation();
-  const [draft, setDraft] = useState("");
+  const [draft, updateDraft] = useState("");
+  const current = useRef("");
+  const setDraft = (text: string) => {
+    current.current = text;
+    updateDraft(text);
+  };
+  const pending = useRef(new Map<string, () => void>());
+  const workspacePath = getCurrentWorkspaceIdentity()?.path ?? null;
+  const projectId =
+    useChatStore((s) => s.activeProjectId) ?? getCurrentProjectId();
+  useEffect(() => {
+    if (!activeSessionId || current.current) return;
+    const key = chatInputDraftKey({
+      workspacePath,
+      projectId,
+      sessionId: activeSessionId,
+      scopeSlot: "",
+    });
+    pending.current.get(key)?.();
+    pending.current.delete(key);
+  }, [activeSessionId, projectId, workspacePath]);
   const disabledHintId = useId();
   const showSessionControls =
     sessions.length > 0 ||
@@ -58,6 +92,57 @@ export function PhoneChatSurface({
   const interactionDisabled =
     disabled || isLoadingSessions || isLoadingMessages || isCreatingSession;
   const sessionMutationsDisabled = interactionDisabled;
+  const submit = (form: HTMLFormElement) => {
+    const text = draft.trim();
+    if (!text || interactionDisabled || sendDisabled) return;
+    const purgeIndex = getChatInputDraftPurges().length;
+    let accepted = false;
+    const accept = () => {
+      if (!accepted && current.current === draft) setDraft("");
+      accepted = true;
+    };
+    const restore = (sessionId: string) => {
+      const target = { workspacePath, projectId, sessionId, scopeSlot: "" };
+      const key = chatInputDraftKey(target);
+      if (
+        !workspacePath ||
+        isChatInputDraftPurged(target, purgeIndex) ||
+        hasChatInputDraft(key)
+      )
+        return false;
+      const chat = useChatStore.getState();
+      if (
+        form.isConnected &&
+        chat.activeSessionId === sessionId &&
+        (chat.activeProjectId ?? getCurrentProjectId()) === projectId &&
+        getCurrentWorkspaceIdentity()?.path === workspacePath
+      ) {
+        if (current.current) return false;
+        setDraft(draft);
+        return true;
+      }
+      const paragraph = {
+        type: "paragraph",
+        content: [{ type: "text", text: draft }],
+      };
+      const stored = stageChatInputDraft(
+        { key, target, purgeIndex },
+        {
+          doc: { type: "doc", content: [paragraph] },
+          commandId: null,
+        },
+      );
+      if (typeof stored === "string") return false;
+      pending.current.set(key, () => {
+        if (!stored.isStored()) return;
+        setDraft(draft);
+        stored.rollback();
+      });
+      return true;
+    };
+    if (!AGENT_RUN_NOTIFY_ENABLED) accept();
+    onSend(text, AGENT_RUN_NOTIFY_ENABLED ? accept : undefined, restore);
+  };
   return (
     <section
       aria-label={t("mobileWorkspace.surfaces.ai.label")}
@@ -146,19 +231,7 @@ export function PhoneChatSurface({
           className="sticky bottom-0 flex gap-2 border-t bg-background p-3 pb-[calc(12px+env(safe-area-inset-bottom))]"
           onSubmit={(event) => {
             event.preventDefault();
-            const text = draft.trim();
-            if (!text || interactionDisabled || sendDisabled) return;
-            if (AGENT_RUN_NOTIFY_ENABLED) {
-              let accepted = false;
-              onSend(text, () => {
-                if (accepted) return;
-                accepted = true;
-                setDraft((current) => (current === draft ? "" : current));
-              });
-              return;
-            }
-            onSend(text);
-            setDraft("");
+            submit(event.currentTarget);
           }}
         >
           <textarea

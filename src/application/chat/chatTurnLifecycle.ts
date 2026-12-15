@@ -603,6 +603,38 @@ export function createChatTurnLifecycle(
     });
   };
 
+  const createCliInputRecovery = (
+    control: TurnControl,
+    options?: SendOptions,
+  ) => {
+    let pending = options?._onCliNoResponse;
+    return {
+      get pending() {
+        return pending;
+      },
+      received: () => {
+        pending = undefined;
+      },
+      restore: () => {
+        if (
+          !pending ||
+          !control.transportStarted ||
+          control.aborted ||
+          control.transport !== "cli-exec" ||
+          !control.sessionId
+        )
+          return;
+        const notify = pending;
+        pending = undefined;
+        try {
+          return notify(control.sessionId);
+        } catch {
+          return false;
+        }
+      },
+    };
+  };
+
   const createStreamingDraftFinalizer =
     (assistantMessageId: string): ((metadata?: string) => void) =>
     (metadata) => {
@@ -642,6 +674,7 @@ export function createChatTurnLifecycle(
       version === stopGenerationVersion,
     beforeSend,
     createTurn,
+    createCliInputRecovery,
     createStreamingDraftFinalizer,
     captureRouteIsEligible,
   };

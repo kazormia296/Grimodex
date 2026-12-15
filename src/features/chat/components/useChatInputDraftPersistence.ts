@@ -78,9 +78,11 @@ export interface ChatInputDraftSendCapture {
   key: string;
   commandId: string | null;
   sessionIds: ReadonlySet<string>;
+  onCliNoResponse: (sessionId: string) => boolean;
 }
 
 export interface ChatInputDraftController {
+  editor: Editor | null;
   /** 送信の直前に、いまの保存先と既存の session を捕まえる。 */
   captureForSend: () => ChatInputDraftSendCapture | null;
   /**
@@ -558,18 +560,67 @@ export function useChatInputDraftPersistence(
 
   const captureForSend = useCallback((): ChatInputDraftSendCapture | null => {
     const binding = bindingRef.current;
-    const capture = binding
-      ? {
-          key: binding.key,
-          commandId: pendingCommandRef.current,
-          sessionIds: new Set(
-            useChatStore.getState().sessions.map((session) => session.id),
-          ),
+    if (!binding || !editor) {
+      sendCaptureRef.current = null;
+      return null;
+    }
+    const doc = editor.state.doc;
+    const commandId = pendingCommandRef.current;
+    const { target, purgeIndex } = binding;
+    const content = { doc: doc.toJSON(), commandId };
+    const capture: ChatInputDraftSendCapture = {
+      key: binding.key,
+      commandId,
+      sessionIds: new Set(
+        useChatStore.getState().sessions.map((session) => session.id),
+      ),
+      onCliNoResponse: (sessionId) => {
+        const destination = { ...target, sessionId };
+        const key = chatInputDraftKey(destination);
+        if (isChatInputDraftPurged(destination, purgeIndex)) return false;
+        const current = bindingRef.current;
+        const visible =
+          isCurrentTarget(destination) &&
+          isEditorViewReady(editor) &&
+          editor.view.dom.isConnected;
+        if (
+          visible &&
+          sendCaptureRef.current === capture &&
+          editor.state.doc === doc &&
+          pendingCommandRef.current === commandId
+        ) {
+          return (
+            !hasChatInputDraft(key) || matchesStoredDraft(key, doc, commandId)
+          );
         }
-      : null;
+        if (hasChatInputDraft(key)) return false;
+        if (!visible || current?.key !== key) {
+          return (
+            writeChatInputDraft(
+              key,
+              destination,
+              purgeIndex,
+              content,
+              Date.now(),
+              true,
+              {},
+            ) === "saved"
+          );
+        }
+        if (
+          !editor.isEmpty ||
+          editor.view.composing ||
+          pendingCommandRef.current !== null
+        )
+          return false;
+        if (!editor.commands.setContent(content.doc)) return false;
+        pendingCommandRef.current = commandId;
+        return true;
+      },
+    };
     sendCaptureRef.current = capture;
     return capture;
-  }, [pendingCommandRef]);
+  }, [editor, pendingCommandRef]);
 
   const discardAfterSend = useCallback(
     (capture: ChatInputDraftSendCapture | null): boolean => {
@@ -590,7 +641,7 @@ export function useChatInputDraftPersistence(
         const keepStored =
           carried && (binding.lastResult !== "saved" || !matches(binding.key));
         resetBinding(binding, keepStored);
-        if (carried) binding.carry = "sent";
+        binding.carry = "sent";
       }
       return ownsComposer;
     },
@@ -604,7 +655,13 @@ export function useChatInputDraftPersistence(
   }, [clearTimer]);
 
   return useMemo(
-    () => ({ captureForSend, discardAfterSend, discardCurrent, scheduleSave }),
-    [captureForSend, discardAfterSend, discardCurrent, scheduleSave],
+    () => ({
+      editor,
+      captureForSend,
+      discardAfterSend,
+      discardCurrent,
+      scheduleSave,
+    }),
+    [editor, captureForSend, discardAfterSend, discardCurrent, scheduleSave],
   );
 }

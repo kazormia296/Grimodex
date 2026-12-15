@@ -1,7 +1,7 @@
 import { Extension } from "@tiptap/core";
 
 interface ChatInputKeymapOptions {
-  onSubmit: (markdown: string) => Promise<boolean>;
+  onSubmit: (markdown: string) => Promise<boolean | void>;
   onStop: () => void;
   onEditLast?: () => void;
 }
