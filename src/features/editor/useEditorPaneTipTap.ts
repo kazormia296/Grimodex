@@ -124,6 +124,10 @@ export function useEditorPaneTipTap({
     const extensions = isFileBacked
       ? getFileBackedEditorExtensions()
       : getEditorExtensions({
+          getTreeNodeId: () => {
+            const key = loadedDocumentKeyRef.current;
+            return key?.kind === "tree" ? key.id : undefined;
+          },
           setMentionPopup: (s) => {
             setMentionPopupState(s);
             setMentionIndex(0);
@@ -142,6 +146,7 @@ export function useEditorPaneTipTap({
     inputProjectionReadyRef,
     isApplyingProgrammaticProjectionUpdate,
     isFileBacked,
+    loadedDocumentKeyRef,
     setMentionIndex,
     setMentionPopupState,
   ]);

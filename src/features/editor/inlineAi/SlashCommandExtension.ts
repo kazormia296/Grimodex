@@ -2,7 +2,13 @@ import { Extension } from "@tiptap/core";
 import Suggestion from "@tiptap/suggestion";
 import type { SuggestionOptions } from "@tiptap/suggestion";
 import { useSettingsStore } from "@/features/settings/settingsStore";
-import { filterCommands, getInlineAiCommands } from "./inlineAiCommands";
+import {
+  filterCommands,
+  getInlineAiCommands,
+  isAiGenerationCommand,
+} from "./inlineAiCommands";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
+import { isEditorBusyWithInlineAi } from "./inlineAiPeerGuard";
 import type { InlineAiCommand } from "./inlineAiTypes";
 import {
   useSlashCommandStore,
@@ -31,6 +37,7 @@ function toRect(
 }
 
 export const SlashCommandExtension = Extension.create<{
+  getTreeNodeId?: () => string | undefined;
   suggestion: Partial<SlashCommandSuggestionOptions>;
 }>({
   name: "slashCommand",
@@ -62,22 +69,14 @@ export const SlashCommandExtension = Extension.create<{
         items({ query }: { query: string }) {
           return filterCommands(query);
         },
-        command({ editor, range, props }) {
-          // 入力した "/" およびクエリ文字を削除
-          editor.chain().focus().deleteRange(range).run();
-          // 選択結果を EditorPane 側へ通知（既存の CustomEvent 経路を踏襲）。
-          // needsArg のコマンドは EditorPane 側で引数入力 UI を開く。
-          const event = new CustomEvent("inlineai:slash-command", {
-            detail: { command: props as InlineAiCommand },
-            bubbles: true,
-          });
-          editor.view.dom.dispatchEvent(event);
-        },
         render: () => {
           const store = useSlashCommandStore;
+          let owner: symbol;
           return {
             onStart(props) {
+              owner = Symbol();
               store.getState().open({
+                owner,
                 items: props.items as InlineAiCommand[],
                 query: props.query ?? "",
                 rect: toRect(props.clientRect),
@@ -86,6 +85,8 @@ export const SlashCommandExtension = Extension.create<{
             },
             onUpdate(props) {
               store.getState().update({
+                owner,
+                commandFn: props.command,
                 items: props.items as InlineAiCommand[],
                 query: props.query ?? "",
                 rect: toRect(props.clientRect),
@@ -104,9 +105,43 @@ export const SlashCommandExtension = Extension.create<{
   },
 
   addProseMirrorPlugins() {
+    const { getTreeNodeId } = this.options;
+    let checking = false;
     return [
-      Suggestion({
+      Suggestion<InlineAiCommand>({
         editor: this.editor,
+        async command({ editor, range, props }) {
+          const id = getTreeNodeId?.();
+          if (id && isAiGenerationCommand(props)) {
+            if (checking) return;
+            const { owner } = useSlashCommandStore.getState();
+            const { from, to } = range;
+            const text = editor.state.doc.textBetween(from, to);
+            checking = true;
+            try {
+              if (await blockHiddenNote(id)) return;
+            } finally {
+              checking = false;
+            }
+            if (
+              (owner && useSlashCommandStore.getState().owner !== owner) ||
+              editor.isDestroyed ||
+              !editor.isEditable ||
+              id !== getTreeNodeId?.() ||
+              isEditorBusyWithInlineAi(editor) ||
+              editor.state.selection.from !== to ||
+              editor.state.doc.textBetween(from, to) !== text
+            )
+              return;
+          }
+          editor.chain().focus().deleteRange(range).run();
+          editor.view.dom.dispatchEvent(
+            new CustomEvent("inlineai:slash-command", {
+              detail: { command: props },
+              bubbles: true,
+            }),
+          );
+        },
         ...(this.options.suggestion as Omit<
           SuggestionOptions<InlineAiCommand>,
           "editor"

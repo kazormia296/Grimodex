@@ -6011,6 +6011,7 @@ fn get_run_review_bundle_returns_artifacts_proposals_and_latest_decision() {
     let proposals = bundle["proposals"].as_array().expect("proposals");
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0]["proposalId"], "prop-review-1");
+    assert!(proposals[0].get("existingEvents").is_none());
     assert_eq!(proposals[0]["proposalKey"], "ev-1:0");
     assert_eq!(proposals[0]["status"], "approved");
     assert_eq!(proposals[0]["currentRevisionId"], revision_id);

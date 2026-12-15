@@ -923,13 +923,23 @@ pub(crate) fn attach_bulk_approval(
             BulkApprovalReason::R0MaterialUnavailable,
         ]))
     };
-    let Ok(tx) = conn.unchecked_transaction() else {
-        for proposal in proposals {
-            if let Some(object) = proposal.as_object_mut() {
-                object.insert("bulkApproval".to_owned(), unavailable().to_value());
+    // A nested BEGIN fails, and that would mark every proposal unavailable. Read
+    // inside the caller's transaction when there is one; open our own only when the
+    // connection is idle.
+    let own_transaction;
+    let reader: &Connection = if conn.is_autocommit() {
+        let Ok(tx) = conn.unchecked_transaction() else {
+            for proposal in proposals {
+                if let Some(object) = proposal.as_object_mut() {
+                    object.insert("bulkApproval".to_owned(), unavailable().to_value());
+                }
             }
-        }
-        return;
+            return;
+        };
+        own_transaction = tx;
+        &own_transaction
+    } else {
+        conn
     };
     let plan_source = match verified_plan {
         Some((task_id, attempt_id)) => PlanSource::Verified {
@@ -943,8 +953,8 @@ pub(crate) fn attach_bulk_approval(
         let verdict = proposal
             .get("proposalId")
             .and_then(Value::as_str)
-            .and_then(|proposal_id| load_facts(&tx, proposal_id).ok().flatten())
-            .map(|facts| evaluate(&tx, &ctx, &facts))
+            .and_then(|proposal_id| load_facts(reader, proposal_id).ok().flatten())
+            .map(|facts| evaluate(reader, &ctx, &facts))
             .unwrap_or_else(unavailable);
         if let Some(object) = proposal.as_object_mut() {
             object.insert("bulkApproval".to_owned(), verdict.to_value());

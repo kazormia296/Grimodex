@@ -3,19 +3,27 @@
 // 本文の A/B は、本文書き込みがオフ・方針が壊れた・未読込の作品では送信しない。
 // 方針の門（policyGuard）と作品の store は実物を使い、送信だけを差し替える。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 
 const h = vi.hoisted(() => ({
-  streamInlineAiText: vi.fn(
-    async (): Promise<{ ok: true; text: string }> => ({
-      ok: true,
-      text: "案",
-    }),
-  ),
+  getNode: vi.fn(),
+  invoke: vi.fn(),
+  mark: vi.fn(),
+  streamInlineAiText: vi
+    .fn<
+      typeof import("@/features/editor/beat/streamInlineAiText").streamInlineAiText
+    >()
+    .mockResolvedValue({ ok: true, text: "案" }),
 }));
 
+vi.mock("@/features/tree/api", () => ({ getNode: h.getNode }));
+vi.mock("@/lib/tauri", () => ({
+  invoke: h.invoke,
+  listen: async () => () => {},
+}));
 vi.mock("@/features/editor/beat/streamInlineAiText", () => ({
   streamInlineAiText: h.streamInlineAiText,
 }));
@@ -25,6 +33,13 @@ vi.mock("./api", () => ({
 }));
 vi.mock("@/features/ai-audit/api", () => ({
   snapshotAiAuditWorkspacePath: vi.fn(() => "/workspace"),
+  beginAiAuditExecution: async (input: object) => ({
+    ...input,
+    executionId: "execution",
+    startedAt: 1,
+  }),
+  markAiAuditDispatched: h.mark,
+  cancelAiAuditExecution: vi.fn(),
   beginAiAuditExecutionInWorkspace: vi.fn(
     async (input: Record<string, unknown>) => ({
       ...input,
@@ -48,6 +63,15 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { Project } from "@/features/project/api";
 import type { Editor } from "@tiptap/react";
 import { AbInlineDialog } from "./AbInlineDialog";
+import { bindInlineAiPrompt } from "@/features/editor/inlineAi/inlineAiPhaseBody";
+import { createAbRun } from "./api";
+import {
+  snapshotAiAuditWorkspacePath,
+  cacheHitAiAuditExecution,
+  cancelAiAuditExecution,
+} from "@/features/ai-audit/api";
+
+const hidden = { nodeType: "note", contextMode: "hidden" };
 
 const PROJECT_ID = "project-ab";
 
@@ -81,7 +105,9 @@ const STOPPED: Array<[string, string | undefined, string]> = [
 ];
 
 beforeEach(() => {
-  h.streamInlineAiText.mockClear();
+  vi.clearAllMocks();
+  h.getNode.mockResolvedValue({ nodeType: "note", contextMode: "always" });
+  vi.spyOn(toast, "info").mockImplementation(() => "");
   vi.spyOn(toast, "error").mockImplementation(() => "");
   useAiSettingsStore.setState({
     settings: { ...DEFAULT_AI_SETTINGS, model: "model-a" },
@@ -102,14 +128,17 @@ afterEach(() => {
 });
 
 describe("本文 A/B の比較画面と利用方針", () => {
-  async function pressRun() {
+  async function pressRun(tree = false) {
     const user = userEvent.setup();
     render(
       <AbInlineDialog
         open
         onOpenChange={() => {}}
         projectId={PROJECT_ID}
-        messages={[{ role: "user", content: "続き" }]}
+        messages={bindInlineAiPrompt(
+          [{ role: "user", content: "続き" }],
+          tree ? { kind: "tree", id: "n", storage: "database" } : null,
+        )}
         onAdopt={() => {}}
       />,
     );
@@ -117,6 +146,166 @@ describe("本文 A/B の比較画面と利用方針", () => {
     expect(run).toHaveProperty("disabled", false);
     await user.click(run);
   }
+
+  it.each(["続行", "StrictMode", "閉じる", "unmount", "文書変更"])(
+    "保存設定の確認中の A/B 実行: %s",
+    async (mode) => {
+      setProjectPolicy(policy(true));
+      const messages = bindInlineAiPrompt([{ role: "user", content: "続き" }], {
+        kind: "tree",
+        id: "n",
+        storage: "database",
+      });
+      const dialog = (open: boolean, request = messages) => (
+        <AbInlineDialog
+          open={open}
+          projectId={PROJECT_ID}
+          messages={request}
+          onAdopt={() => {}}
+          onOpenChange={() => {}}
+        />
+      );
+      const view = render(
+        mode === "StrictMode" ? (
+          <StrictMode>{dialog(true)}</StrictMode>
+        ) : (
+          dialog(true)
+        ),
+      );
+      let release!: () => void;
+      h.getNode.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+      );
+      const button = screen.getByRole("button", {
+        name: i18next.t("abTest.run"),
+      });
+      await userEvent.click(button);
+      expect(h.getNode).toHaveBeenCalledOnce();
+      await userEvent.click(button);
+      if (mode === "閉じる") view.rerender(dialog(false));
+      if (mode === "unmount") view.unmount();
+      if (mode === "文書変更") view.rerender(dialog(true, [...messages]));
+      await act(async () => {
+        release();
+      });
+      if (mode === "続行" || mode === "StrictMode") {
+        await waitFor(() => expect(createAbRun).toHaveBeenCalledOnce());
+        expect(h.streamInlineAiText).toHaveBeenCalledTimes(2);
+        expect(button).toBeEnabled();
+      } else {
+        expect(snapshotAiAuditWorkspacePath).not.toHaveBeenCalled();
+        expect(h.streamInlineAiText).not.toHaveBeenCalled();
+        expect(createAbRun).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("再実行の確認中は構成変更と採用と実行を無効にする", async () => {
+    setProjectPolicy(policy(true));
+    await pressRun(true);
+    await waitFor(() => expect(createAbRun).toHaveBeenCalledOnce());
+    const controls = [
+      document.querySelector("textarea"),
+      screen.getByRole("button", { name: i18next.t("abTest.removeSlot") }),
+      ...screen.getAllByRole("button", { name: i18next.t("abTest.adopt") }),
+      screen.getByRole("button", { name: i18next.t("abTest.run") }),
+    ];
+    for (const control of controls) expect(control).toBeEnabled();
+    let release!: () => void;
+    h.getNode.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    await userEvent.click(controls.at(-1)!);
+    for (const control of controls) expect.soft(control).toBeDisabled();
+    await act(async () => {
+      release();
+    });
+    await waitFor(() => expect(createAbRun).toHaveBeenCalledTimes(2));
+  });
+
+  it.each(["全枠", "一部"])(
+    "%sを再利用する実行も監査と履歴の前に設定を確認する",
+    async (mode) => {
+      setProjectPolicy(policy(true));
+      await pressRun(true);
+      await waitFor(() => expect(createAbRun).toHaveBeenCalledOnce());
+      if (mode === "一部")
+        await userEvent.type(document.querySelector("textarea")!, "追記");
+      h.getNode.mockResolvedValue(hidden);
+      vi.clearAllMocks();
+      await userEvent.click(
+        screen.getByRole("button", { name: i18next.t("abTest.run") }),
+      );
+      await waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(
+          i18next.t("inlineAi.noteHidden"),
+          { id: "inlineAi.noteHidden" },
+        ),
+      );
+      expect(snapshotAiAuditWorkspacePath).not.toHaveBeenCalled();
+      expect(cacheHitAiAuditExecution).not.toHaveBeenCalled();
+      expect(createAbRun).not.toHaveBeenCalled();
+      expect(h.streamInlineAiText).not.toHaveBeenCalled();
+    },
+  );
+
+  it("枠の設定確認中に本文書き込みがオフになれば送らない", async () => {
+    setProjectPolicy(policy(true));
+    h.getNode.mockImplementationOnce(async () => {
+      setProjectPolicy(policy(false));
+      return { nodeType: "scene" };
+    });
+    const { createInlineAbDispatcher } = await import("./abDispatchers");
+    const result = await createInlineAbDispatcher(PROJECT_ID)(
+      bindInlineAiPrompt([{ role: "user", content: "本文" }], {
+        kind: "tree",
+        id: "n",
+        storage: "database",
+      }),
+      {},
+      {
+        slotIndex: 0,
+        projectId: PROJECT_ID,
+        operationId: "op",
+        expectedWorkspacePath: "/workspace",
+        configFingerprint: "config",
+      },
+    );
+    expect(result.ok).toBe(false);
+    expect(h.streamInlineAiText).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "IPC 直前の除外は比較欄にもノートの理由を出す（監査取消し失敗: %s）",
+    async (reject) => {
+      setProjectPolicy(policy(true));
+      if (reject)
+        vi.mocked(cancelAiAuditExecution).mockRejectedValueOnce(
+          new Error("audit unavailable"),
+        );
+      const { streamInlineAiText } = await vi.importActual<
+        typeof import("@/features/editor/beat/streamInlineAiText")
+      >("@/features/editor/beat/streamInlineAiText");
+      h.streamInlineAiText.mockImplementationOnce(streamInlineAiText);
+      h.mark.mockImplementationOnce(async () => {
+        h.getNode.mockResolvedValue(hidden);
+      });
+      await pressRun(true);
+      await waitFor(() =>
+        expect(
+          screen.getAllByText(i18next.t("inlineAi.noteHidden"), {
+            exact: false,
+          }),
+        ).toHaveLength(2),
+      );
+      expect(h.invoke).not.toHaveBeenCalled();
+      expect(createAbRun).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(STOPPED)("%s では送信せず理由を出す", async (_name, raw, key) => {
     setProjectPolicy(raw);

@@ -1,4 +1,6 @@
-type InlineAiStreamingModule = typeof import("./inlineAiStreaming");
+type InlineAiStreamingModule = typeof import("./inlineAiTransport");
+
+export const loadInlineAiTransport = () => import("./inlineAiTransport");
 
 /**
  * Keep the audit-heavy streaming transport out of the startup graph. The
@@ -7,6 +9,6 @@ type InlineAiStreamingModule = typeof import("./inlineAiStreaming");
  */
 export const sendInlineAiStream: InlineAiStreamingModule["sendInlineAiStream"] =
   async (...args) => {
-    const { sendInlineAiStream: send } = await import("./inlineAiStreaming");
+    const { sendInlineAiStream: send } = await loadInlineAiTransport();
     return send(...args);
   };
