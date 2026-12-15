@@ -14,6 +14,10 @@ import { UnplacedBeatItem } from "@/features/editor/UnplacedBeatItem";
 import { PlacedBeatList } from "@/features/editor/PlacedBeatList";
 import { generateBeatsFromSynopsis } from "@/features/editor/beat/generateBeatsFromSynopsis";
 import { useAiGate } from "@/features/ai-policy/useAiGate";
+import {
+  isUnplacedBeatLoading,
+  useUnplacedBeatLoading,
+} from "./beat/unplacedBeatLoad";
 import { isSceneDisplayedInBothGroups } from "./inlineAi/editorDocumentRegistry";
 import { isUnplacedBeatEditingLocked } from "./inlineAi/inlineAiPeerGuard";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
@@ -58,6 +62,7 @@ export function BeatsHeader({
     (s) => split && isUnplacedBeatEditingLocked(sceneId, s),
   );
 
+  const loading = useUnplacedBeatLoading(sceneId);
   const placedCount = countPlacedBeats(editor);
 
   const synopsis = useTreeStore(
@@ -68,12 +73,14 @@ export function BeatsHeader({
   const bodyWriteGate = useAiGate("bodyWrite");
 
   const { setNodeRef: setUnplacedDropRef, isOver: isOverUnplaced } =
-    useDroppable({ id: "unplaced-drop-zone", disabled: locked });
+    useDroppable({ id: "unplaced-drop-zone", disabled: locked || loading });
 
   const [collapsed, setCollapsed] = useState(false);
-  const [isGenerating, setIsGenerating] = useState(false);
+  const [generating, setGenerating] = useState<string[]>([]);
+  const isGenerating = generating.includes(sceneId);
 
   const handleAddBeat = useCallback(() => {
+    if (isUnplacedBeatLoading(sceneId)) return;
     addBeat(sceneId, {
       id: crypto.randomUUID(),
       beatType: "free",
@@ -85,15 +92,16 @@ export function BeatsHeader({
   }, [addBeat, sceneId, collapsed]);
 
   const handleGenerateFromSynopsis = useCallback(() => {
-    setIsGenerating(true);
+    if (isUnplacedBeatLoading(sceneId)) return;
+    setGenerating((ids) => [...ids, sceneId]);
+    const done = () => setGenerating((ids) => ids.filter((i) => i !== sceneId));
     if (collapsed) setCollapsed(false);
-    generateBeatsFromSynopsis(sceneId, {
-      onDone: () => setIsGenerating(false),
+    const generation = generateBeatsFromSynopsis(sceneId, {
       onError: (msg) => {
-        setIsGenerating(false);
         toast.error(msg);
       },
     });
+    generation.finally(done).catch(console.error);
   }, [sceneId, collapsed]);
 
   const badge = [
@@ -141,7 +149,7 @@ export function BeatsHeader({
             type="button"
             data-testid="beats-generate-from-synopsis"
             onClick={handleGenerateFromSynopsis}
-            disabled={isGenerating || locked}
+            disabled={isGenerating || locked || loading}
             title={t("editor.beat.generateFromSynopsis")}
             className="rounded p-0.5 hover:bg-muted disabled:opacity-50"
           >
@@ -152,7 +160,7 @@ export function BeatsHeader({
           type="button"
           data-testid="beats-add-button"
           onClick={handleAddBeat}
-          disabled={locked}
+          disabled={locked || loading}
           title={t("editor.beat.panel.addBeat")}
           className="rounded p-0.5 hover:bg-muted"
         >
