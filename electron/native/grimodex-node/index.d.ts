@@ -768,6 +768,7 @@ export declare class Backend {
    * （呼び手が「一致なし」と読んで紐づけを消すため）。
    */
   codexMatchText(text: string, excludeEntryIds: Array<string>, matcherKey: string): Promise<string>
+  codexStateHistoryList(projectId: string, entryId: string, includeDeleted: boolean, limit: number, cursor?: string | undefined | null): Promise<string>
   /**
    * Canonical Source View から決定的な Entity Seed を抽出する。
    * workspace/DB 状態を一切参照せず、strict DTO validation 後に blocking pool で
