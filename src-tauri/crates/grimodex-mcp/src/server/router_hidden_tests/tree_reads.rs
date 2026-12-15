@@ -157,7 +157,13 @@ async fn tree_reads_keep_sessions_and_count_only_visible_node_references() {
     for session in rows[0].as_array().unwrap() {
         let title = (session["node_id"] == "s").then_some("Note S");
         assert_eq!(session.get("node_title"), Some(&json!(title)));
-        assert_eq!(session["title"], "Stored title");
+        // AI に見せない節点（hidden と未知の値）の会話は、題を空にする。
+        let expected_title = if session["node_id"] == "s" {
+            "Stored title"
+        } else {
+            ""
+        };
+        assert_eq!(session["title"], expected_title);
     }
     assert_eq!(ids(&rows[1]), ["h"]);
     assert_eq!(rows[1][0]["node_title"], Value::Null);

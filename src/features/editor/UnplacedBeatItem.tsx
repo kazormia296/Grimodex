@@ -23,6 +23,10 @@ import { useLicenseEditableSync } from "@/features/license/useLicenseEditableSyn
 import { blockUnplacedBeatEditing } from "./inlineAi/inlineAiPeerGuard";
 import { resetEditorHistory } from "./editorDocumentLoad";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
+import {
+  isUnplacedBeatLoading,
+  useUnplacedBeatLoading,
+} from "./beat/unplacedBeatLoad";
 
 /** 置き場に欄を合わせる transaction の印。利用者の編集ではないので、差し止めを通す。 */
 const FOLLOW_STORE_META = "unplacedBeatFollowStore";
@@ -276,7 +280,9 @@ export function UnplacedBeatItem({
     }
   }, [mainEditor, sceneId, beat]);
 
+  const loading = useUnplacedBeatLoading(sceneId);
   const handleDuplicate = useCallback(() => {
+    if (isUnplacedBeatLoading(sceneId)) return;
     addBeat(sceneId, { ...beat, id: crypto.randomUUID() });
     setMenuOpen(false);
   }, [addBeat, beat, sceneId]);
@@ -429,8 +435,9 @@ export function UnplacedBeatItem({
               <button
                 type="button"
                 role="menuitem"
+                disabled={loading}
                 onClick={handleDuplicate}
-                className="block w-full px-3 py-1.5 text-left hover:bg-primary hover:text-primary-foreground"
+                className="block w-full px-3 py-1.5 text-left hover:bg-primary hover:text-primary-foreground disabled:opacity-50"
               >
                 {t("editor.beat.unplacedMenuItems.duplicate")}
               </button>

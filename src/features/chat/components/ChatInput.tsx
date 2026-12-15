@@ -1,5 +1,12 @@
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
-import { useRef, useEffect, useState, useCallback, useMemo } from "react";
+import {
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useState,
+  useCallback,
+  useMemo,
+} from "react";
 import { createPortal } from "react-dom";
 import type { MutableRefObject } from "react";
 import {
@@ -351,12 +358,20 @@ export function ChatInput({
   const [abChat, setAbChat] = useState<{
     basePrompt: string;
     userDraft: string;
-    mentionedSceneIds: string[];
+    promptOptions: NonNullable<Parameters<typeof buildPromptForCopy>[1]>;
     projectId: string;
     isConversationCurrent: () => boolean;
     draftDoc: Editor["state"]["doc"];
     commandId: string | null;
   } | null>(null);
+  const abOpening = useRef({ generation: 0, open: false });
+  useLayoutEffect(() => {
+    const gate = abOpening.current;
+    gate.open = abChat !== null;
+    return () => {
+      gate.generation++;
+    };
+  }, [abChat]);
   const modelTriggerRef = useRef<HTMLButtonElement>(null);
   // モデルメニューは入力欄上部に開く。チャットパネル内の stacking context に
   // 埋もれないよう document.body へ portal する。
@@ -937,7 +952,9 @@ export function ChatInput({
   // A/B 比較を起動: 現在の下書き + 文脈から buildPromptForCopy で基底プロンプトを
   // 組み立て、専用モーダルを開く。ライブ送信 (onSend) は呼ばない。
   const handleOpenAbCompare = useCallback(async () => {
-    if (!editor || isStreaming) return;
+    const gate = abOpening.current;
+    if (!editor || isStreaming || gate.open) return;
+    const generation = ++gate.generation;
     const markdownStorage = editor.storage as unknown as Record<
       string,
       { getMarkdown?: () => string } | undefined
@@ -957,22 +974,26 @@ export function ChatInput({
     const draftDoc = editor.state.doc;
     const commandId = pendingCommandRef.current;
     try {
-      const prompt = await buildPromptForCopy(markdown, {
+      const promptOptions = {
         mentionedSceneIds,
         mentionedCodexIds,
         commandInstruction: buildPendingCommandInstruction(commandId),
-      });
+      };
+      const prompt = await buildPromptForCopy(markdown, promptOptions);
+      if (generation !== gate.generation) return;
+      gate.open = true;
       setAbChat({
         basePrompt: prompt,
         userDraft: markdown,
-        mentionedSceneIds: mentionedSceneIds ?? [],
+        promptOptions,
         projectId,
         isConversationCurrent,
         draftDoc,
         commandId,
       });
     } catch {
-      toast.error(t("abTest.buildPromptFailed"));
+      if (generation === gate.generation)
+        toast.error(t("abTest.buildPromptFailed"));
     }
   }, [
     editor,
@@ -997,7 +1018,7 @@ export function ChatInput({
       const ok = await appendAdoptedAbTurn({
         userDraft: current.userDraft,
         basePrompt: current.basePrompt,
-        mentionedSceneIds: current.mentionedSceneIds,
+        mentionedSceneIds: current.promptOptions.mentionedSceneIds ?? [],
         assistantText: text,
         model,
       });
@@ -1305,6 +1326,10 @@ export function ChatInput({
           }}
           projectId={abChat.projectId}
           basePrompt={abChat.basePrompt}
+          rebuildPrompt={() =>
+            buildPromptForCopy(abChat.userDraft, abChat.promptOptions)
+          }
+          isConversationCurrent={abChat.isConversationCurrent}
           beforeAdopt={
             AGENT_RUN_NOTIFY_ENABLED
               ? (targetIsCurrent) => {

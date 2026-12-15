@@ -1,10 +1,12 @@
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, vi } from "vitest";
 import { db } from "@/db/client";
-import { projects, codexEntries } from "@/db/schema";
+import { projects, codexEntries, codexEntryPhases } from "@/db/schema";
+import * as tauri from "@/lib/tauri";
 import {
   listCodexMatchTargets,
   listCodexEntriesForContext,
   listCodexContextMetadata,
+  listCodexContextSnapshot,
   listCodexEntriesForContextByIds,
   listCodexEntriesForReadings,
   listCodexEntriesForRename,
@@ -185,6 +187,40 @@ describe("listCodexContextMetadata", () => {
     const b = await listCodexContextMetadata(PROJECT_B);
     expect(b.map((r) => r.id)).toEqual(["m10-bob"]);
   });
+});
+
+it("作品の索引と作成順の Phase を一文で読む", async () => {
+  const phases = ["a", "b", "c"].map((id, i) => ({
+    id,
+    entryId: i === 2 ? "m10-bob" : "m10-alice",
+    label: id,
+    anchorNodeId: null,
+    contextModeOverride: i === 0 ? "mentioned" : null,
+    summaryOverride: null,
+    contentOverride: null,
+    version: i + 1,
+    createdAt: `2026-01-0${3 - i}T00:00:00.000Z`,
+    updatedAt: "2026-01-04T00:00:00.000Z",
+  }));
+  await db.insert(codexEntryPhases).values(phases);
+  const entries = await listCodexContextMetadata(PROJECT_A);
+  const invoke = vi.spyOn(tauri, "invoke");
+  try {
+    const snapshot = await listCodexContextSnapshot(PROJECT_A);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("db_execute", {
+      sql: expect.stringMatching(/^select .*left join "codex_entry_phases"/i),
+      params: [PROJECT_A],
+      method: "all",
+    });
+    expect(invoke.mock.calls[0][1]).toMatchObject({
+      sql: expect.not.stringMatching(/"content(?:_override)?"|;/i),
+    });
+    expect(snapshot.entries).toHaveLength(2);
+    expect(snapshot.entries).toEqual(expect.arrayContaining(entries));
+    expect(snapshot.phases).toEqual([phases[1], phases[0]]);
+  } finally {
+    invoke.mockRestore();
+  }
 });
 
 describe("listCodexEntriesForContextByIds", () => {

@@ -64,9 +64,16 @@ export async function prepareUnplacedBeatsForGrid(
     throw new Error(`Invalid unplaced Beats document for scene: ${sceneId}`);
   }
   if (!hasHydratedScene(sceneId)) {
+    // 壊れた行（null などの要素）は飛ばして開く。setLoadedBeats と同じ判定。
     useUnplacedBeatsStore
       .getState()
-      .setBeats(sceneId, parsed as UnplacedBeat[], "load");
+      .setBeats(
+        sceneId,
+        parsed.filter(
+          (beat) => beat != null && typeof beat === "object",
+        ) as UnplacedBeat[],
+        "load",
+      );
   }
   if (!projectId) {
     throw new Error(`Scene project identity is unavailable: ${sceneId}`);
