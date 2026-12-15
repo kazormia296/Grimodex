@@ -307,6 +307,10 @@ export function DetailsTab({
   const readComposition = useCompositionActivity(rootRef);
   useDropPhaseDraftConflicts(entry.id);
   const hasEntryPhaseConflict = entryPhaseConflict !== undefined;
+  // A′：下書きの衝突（送らない帯）が出ていた Phase。外れる時の預けの判定に使う。
+  const draftConflictPhaseIds = new Set(
+    found.filter((c) => isDraftConflict(c)).map((c) => c.documentKey.phaseId),
+  );
 
   const documentKeyForPhase = useCallback(
     (phaseId: string): DetailDraftSource => ({
@@ -371,6 +375,9 @@ export function DetailsTab({
           drafts.get(phaseId) === draft &&
           draft.reservation === snapshot.reservation &&
           !draft.needsChoice,
+        markConflict: () => {
+          draft.conflicted = true;
+        },
       };
       phaseQueuedWritesRef.current.set(
         phaseId,
@@ -635,6 +642,7 @@ export function DetailsTab({
   const markPhaseEdited = usePhaseDraftRestore({
     entryId: entry.id,
     activePhaseId,
+    draftConflictPhaseIds,
     fields: {
       summary: {
         drafts: pendingPhaseSummariesRef.current,
