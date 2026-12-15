@@ -57,6 +57,7 @@ interface MapPersistenceWriteSlot {
 }
 
 const slotsByKey = new Map<string, MapPersistenceWriteSlot>();
+let draftGeneration = 0;
 
 function authorityKey(authority: MutationAuthority): string {
   return [
@@ -154,6 +155,7 @@ function scheduleWrite(
   // value safely supersedes an earlier failed or not-yet-started value.
   slot.failed = null;
   slot.failure = undefined;
+  draftGeneration++;
   slot.pending = write;
   slot.timer = setTimeout(() => {
     slot.timer = null;
@@ -268,6 +270,7 @@ export function flushMapPersistenceWritesInBackground(): void {
 }
 
 function discardMapPersistenceWrites(): void {
+  if (slotsByKey.size) draftGeneration++;
   for (const slot of slotsByKey.values()) {
     if (slot.timer) clearTimeout(slot.timer);
   }
@@ -279,6 +282,7 @@ registerQuiescenceProvider({
   stage: "scoped-mutations",
   flush: flushMapPersistenceWritesStrict,
   discard: discardMapPersistenceWrites,
+  generation: () => draftGeneration,
   recovery: () =>
     [...slotsByKey.values()].flatMap((slot) => {
       const write = slot.pending ?? slot.failed;

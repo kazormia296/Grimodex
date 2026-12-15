@@ -41,6 +41,7 @@ import type { ProfileDataGuard } from "./profileDataGuard.js";
 import { getDefaultProfileDataGuard } from "./profileDataGuardDefault.js";
 import type { ProfileEgressGate } from "./profileEgress.js";
 import { sanitizeSuggestedName } from "./suggestedName.js";
+import { resumeWindowClose, senderDocument } from "./windows.js";
 import { isWebGl2GpuBlocked } from "./webgl2GpuStatus.js";
 
 // 64 MiB SQLite payloadはbase64で約85.34 MiBになる。最大メタデータを含む
@@ -793,7 +794,7 @@ export function registerShellBridgeHandlers(
   fsScope: FsScope = new FsScope(),
   assertExternalEgressAllowed?: ProfileEgressGate["assertExternalUrl"],
 ): void {
-  handleWithEnvelope(IPC.windowControl, (event, op) => {
+  handleWithEnvelope(IPC.windowControl, (event, op, ...args) => {
     const win = senderWindow(event);
     switch (op) {
       case "minimize":
@@ -807,8 +808,9 @@ export function registerShellBridgeHandlers(
         }
         return null;
       case "close":
-        // win.close() は windows.ts の close veto プロトコル（§6.4）を通る
-        win.close();
+        if (!args.length && senderDocument(event)) win.close();
+        else if (args.length !== 1 || !resumeWindowClose(event, args[0]))
+          throw new Error("Invalid window close request");
         return null;
       case "isMaximized":
         return win.isMaximized();
