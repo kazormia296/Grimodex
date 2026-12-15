@@ -17,36 +17,6 @@ export const isGridBeatPending = (id: string) =>
   beatInputState(beatInputScope(), id).active;
 
 type Draft = { identity: string; generation: number; dirty: boolean };
-interface OpenField {
-  scope: string;
-  draft: Draft;
-  stopPreview?: () => void;
-}
-const openFields = new Set<OpenField>();
-
-/** 消えた行の表示だけを、保存を始めた欄が開いている間に限って補う。 */
-export function gridBeatPreviewOwner(sceneId: string, beatId: string) {
-  const key = scope(sceneId);
-  for (const owner of openFields) {
-    if (
-      owner.scope !== key ||
-      owner.draft.identity !== `grid-beat:${sceneId}:${beatId}`
-    )
-      continue;
-    return (subscribe: () => () => void) => {
-      if (
-        !openFields.has(owner) ||
-        !owner.draft.dirty ||
-        scope(sceneId) !== key
-      )
-        return false;
-      owner.stopPreview?.();
-      owner.stopPreview = subscribe();
-      return true;
-    };
-  }
-}
-
 export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
   const field = useMemo(() => {
     const mark = {
@@ -84,14 +54,8 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
   useLayoutEffect(() => {
     if (!editing) return;
     noteDraftChange();
-    const owner: OpenField = { scope: scope(id), draft };
-    openFields.add(owner);
-    return () => {
-      openFields.delete(owner);
-      owner.stopPreview?.();
-      field.composition.onCompositionEnd();
-    };
-  }, [editing, field, id, draft]);
+    return field.composition.onCompositionEnd;
+  }, [editing, field]);
   return field;
 }
 
@@ -127,8 +91,6 @@ export function isGridBeatMutationRunning(sceneId: string): boolean {
 }
 
 export function _resetGridBeatMutationQueueForTests(): void {
-  for (const owner of openFields) owner.stopPreview?.();
-  openFields.clear();
   sceneTails.clear();
   _resetBeatInputStateForTests();
 }

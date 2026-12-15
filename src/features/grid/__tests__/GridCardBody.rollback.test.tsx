@@ -62,7 +62,7 @@ afterEach(() => {
 });
 
 it.each(["直後", "中央で別の行を直した後"])(
-  "読込みで末尾が消えて保存に失敗しても、%sに Esc で下書きを取り消せる",
+  "読込みで末尾が消えて保存に失敗したら、%s、欄は閉じ、読込みの列のまま残る",
   async (when) => {
     const rows = [beat("b1", "前"), beat("b2", "元")];
     vi.spyOn(api, "loadSceneFull").mockResolvedValue({
@@ -90,10 +90,9 @@ it.each(["直後", "中央で別の行を直した後"])(
     await act(async () => {
       fireEvent.doubleClick(view.getByText("元"));
     });
-    const field = view.getByRole("textbox");
-    fireEvent.change(field, { target: { value: "Grid" } });
+    fireEvent.change(view.getByRole("textbox"), { target: { value: "Grid" } });
     await act(async () => {
-      fireEvent.keyDown(field, { key: "Enter" });
+      fireEvent.keyDown(view.getByRole("textbox"), { key: "Enter" });
     });
     expect(save).toHaveBeenCalledOnce();
     expect(isGridBeatPending("s1")).toBe(true);
@@ -101,11 +100,15 @@ it.each(["直後", "中央で別の行を直した後"])(
       act(() => store.updateBeat("s1", "b1", beat("b1", "前2")));
       expect(view.getByText("前2")).toBeInTheDocument();
     }
-    expect(view.queryByRole("textbox")).toBe(field);
-    expect(field).toHaveValue("Grid");
-    fireEvent.keyDown(field, { key: "Escape" });
     expect(view.queryByRole("textbox")).toBeNull();
-    expect(view.getByText("元")).toBeInTheDocument();
+    expect(view.queryByText("元")).toBeNull();
+    fireEvent.keyDown(view.container, { key: "Escape" });
+    if (when === "中央で別の行を直した後") {
+      expect(store.getBeats("s1")).toEqual([beat("b1", "前2")]);
+      expect(view.getByText("前2")).toBeInTheDocument();
+    } else {
+      expect(store.getBeats("s1")).toEqual([rows[0]]);
+    }
     await expect(flushQuiescenceParticipants()).resolves.toBeUndefined();
     expect(isGridBeatPending("s1")).toBe(false);
     expect(collectQuiescenceParticipantRecovery()).toEqual([]);

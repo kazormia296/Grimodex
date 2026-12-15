@@ -2,11 +2,7 @@ import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import type { UnplacedBeat } from "./unplacedBeatsStore";
 import { saveSceneBeatsOnly, loadSceneFull } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
-import {
-  gridBeatPreviewOwner,
-  gridBeatScope,
-  runGridBeatMutation,
-} from "./gridBeatMutationQueue";
+import { runGridBeatMutation } from "./gridBeatMutationQueue";
 import { handOffSceneVersion } from "../sceneVersionHandoff";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import { applyBeatOperation, type BeatOperation } from "./applyBeatOperation";
@@ -201,7 +197,6 @@ export async function commitGridBeatChange(
   beatId: string,
   op: BeatOperation,
 ): Promise<void> {
-  const previewOwner = gridBeatPreviewOwner(sceneId, beatId);
   const target = await loadBeatOperationTarget(sceneId);
   if (target.status !== "loaded") {
     throw new Error(`Grid Beat write is rejected: ${target.reason}`);
@@ -242,14 +237,7 @@ export async function commitGridBeatChange(
         expectedTarget: target.expectedTarget,
       });
     } catch (error) {
-      revertGridBeatChange(
-        sceneId,
-        beatId,
-        prevRow,
-        prevIndex,
-        shownRow,
-        previewOwner,
-      );
+      revertGridBeatChange(sceneId, beatId, prevRow, prevIndex, shownRow);
       throw error;
     }
   }
@@ -311,41 +299,6 @@ function refreshPreview(sceneId: string, rows: UnplacedBeat[]) {
     .setNodePreview(sceneId, { unplaced, unplacedBeatIds });
 }
 
-// カードは表示の行が減ると末尾の編集欄も閉じる。Esc で取り消せるよう、
-// その欄を支える表示だけを補う。保存・再試行が読む置き場には戻さない。
-function watchRemovedBeatPreview(
-  sceneId: string,
-  prevRow: UnplacedBeat,
-  prevIndex: number,
-) {
-  const scope = gridBeatScope(sceneId);
-  const refresh = () => {
-    const rows = useUnplacedBeatsStore.getState().getBeats(sceneId).slice();
-    rows.splice(prevIndex, 0, prevRow);
-    refreshPreview(sceneId, rows);
-  };
-  refresh();
-  const unsubscribe = useUnplacedBeatsStore
-    .getState()
-    .subscribe(sceneId, refresh);
-  // load は上の購読には通知されない。同じ番号が戻った後は補わない。
-  const stopWatching = useUnplacedBeatsStore.subscribe((state, prev) => {
-    const rows = state.sceneBeats[sceneId];
-    if (rows === prev.sceneBeats[sceneId]) return;
-    if (
-      !rows ||
-      gridBeatScope(sceneId) !== scope ||
-      rows.some((row) => row.id === prevRow.id)
-    )
-      stop();
-  });
-  function stop() {
-    unsubscribe();
-    stopWatching();
-  }
-  return stop;
-}
-
 /** 書けなかった時に、仮に入れた行だけを戻す。置き場の他の変更は残す。 */
 function revertGridBeatChange(
   sceneId: string,
@@ -353,7 +306,6 @@ function revertGridBeatChange(
   prevRow: UnplacedBeat | undefined,
   prevIndex: number,
   shownRow: UnplacedBeat | undefined,
-  previewOwner: ReturnType<typeof gridBeatPreviewOwner>,
 ): void {
   const store = useUnplacedBeatsStore.getState();
   const current: UnplacedBeat[] | undefined = store.sceneBeats[sceneId];
@@ -364,12 +316,6 @@ function revertGridBeatChange(
     ? at >= 0 && JSON.stringify(current[at]) === JSON.stringify(shownRow)
     : at < 0;
   if (!unchanged) {
-    if (
-      prevRow &&
-      at < 0 &&
-      previewOwner?.(() => watchRemovedBeatPreview(sceneId, prevRow, prevIndex))
-    )
-      return;
     // load は購読先に通知しない。置き場に書き戻さず、仮表示だけを読み直した列に合わせる。
     refreshPreview(sceneId, current);
     return;
