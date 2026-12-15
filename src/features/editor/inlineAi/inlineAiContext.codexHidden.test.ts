@@ -410,6 +410,33 @@ describe("編集中の本文のインライン AI 送信", () => {
     return { readBody, send, messages };
   }
 
+  it.each(["hidden", "unknown", "always", "mentioned", "suppress", null])(
+    "ノートのコマンドと A/B の共通準備は保存された設定に従う: %s",
+    async (contextMode) => {
+      const api = await import("@/features/tree/api");
+      vi.spyOn(api, "getNode").mockResolvedValue({
+        nodeType: "note",
+        contextMode,
+      } as Awaited<ReturnType<typeof api.getNode>>);
+      const notify = vi.spyOn(toast, "info").mockReturnValue(1);
+      const { send, messages } = await submit({
+        kind: "tree",
+        id: "note",
+        storage: "database",
+      });
+      if (contextMode === "hidden" || contextMode === "unknown") {
+        expect(send).not.toHaveBeenCalled();
+        expect(messages).toEqual([]);
+        expect(notify).toHaveBeenCalledWith(expect.any(String), {
+          id: "inlineAi.noteHidden",
+        });
+      } else {
+        expect(send).toHaveBeenCalledOnce();
+        expect(notify).not.toHaveBeenCalled();
+      }
+    },
+  );
+
   it.each([
     ["hidden Phase", "hidden"],
     ["不明な Phase override", "unknown"],

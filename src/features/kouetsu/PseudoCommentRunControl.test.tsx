@@ -12,6 +12,7 @@ import { useAnnotationStore } from "@/features/post-effect/annotationStore";
 import type { PostEffectAnnotation } from "@/features/post-effect/types";
 
 const h = vi.hoisted(() => ({
+  getNode: vi.fn(),
   runPostEffect: vi.fn(),
   buildPseudoCommentPayload: vi.fn(),
   invoke: vi.fn(),
@@ -23,6 +24,7 @@ const SAMPLE_ANNOTATIONS = [
   { id: "a1", sceneId: "s1", status: "open" },
 ] as unknown as PostEffectAnnotation[];
 
+vi.mock("@/features/tree/api", () => ({ getNode: h.getNode }));
 vi.mock("@/lib/tauri", () => ({ invoke: h.invoke, listen: vi.fn() }));
 vi.mock("sonner", () => ({
   toast: { error: vi.fn(), info: vi.fn(), success: vi.fn() },
@@ -120,6 +122,31 @@ describe("PseudoCommentRunControl", () => {
     expect(req.effect_type).toBe("pseudo_comment");
     expect(req.scope_type).toBe("scene");
     expect(req.scope_target_id).toBe("s1");
+  });
+
+  it("保存された除外ノートの読者コメントは起動しない", async () => {
+    const { toast } = await import("sonner");
+    const { makeNodeData } = await import("@/test-utils/nodeFixture");
+    useTreeStore.setState({
+      activeSceneId: "s1",
+      projectId: "p1",
+      nodes: [
+        makeNodeData({ id: "s1", nodeType: "note", contextMode: "always" }),
+      ],
+    });
+    h.getNode.mockResolvedValueOnce({
+      nodeType: "note",
+      contextMode: "hidden",
+    });
+    render(<PseudoCommentRunControl onCompleted={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: /AIコメント/ }));
+    await waitFor(() =>
+      expect(toast.info).toHaveBeenCalledWith(expect.any(String), {
+        id: "inlineAi.noteHidden",
+      }),
+    );
+    expect(h.runPostEffect).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /AIコメント/ })).toBeEnabled();
   });
 
   it("完了時に onCompleted を呼ぶ", async () => {

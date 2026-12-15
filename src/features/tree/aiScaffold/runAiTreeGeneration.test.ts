@@ -20,6 +20,12 @@ vi.mock("@/features/project/contextAtoms", () => ({
 vi.mock("@/features/chat/store", () => ({
   useAiSettingsStore: { getState: () => ({ settings: { model: "m" } }) },
 }));
+vi.mock("../api", () => ({
+  listNodes: async () =>
+    h.nodes.map((n) =>
+      n.id === "saved-hidden" ? { ...n, contextMode: "hidden" } : n,
+    ),
+}));
 vi.mock("../treeStore", () => ({
   useTreeStore: {
     getState: () => ({ nodes: h.nodes, reloadTreeOrThrow: vi.fn() }),
@@ -109,7 +115,13 @@ it("excludes hidden notes from generation and editing and rejects their rename",
     contextMode: "suppress",
     sortOrder: "a1",
   };
-  h.nodes = [folder, note, manual];
+  h.nodes = [
+    folder,
+    note,
+    manual,
+    { ...note, id: "unknown", contextMode: "unknown" },
+    { ...manual, id: "saved-hidden" },
+  ];
   const generatePlan = vi
     .spyOn(generate, "generateAiTreePlan")
     .mockResolvedValue({

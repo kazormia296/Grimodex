@@ -2,8 +2,15 @@ import type { Editor } from "@tiptap/core";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import {
   blockUnplacedBeatEditing,
+  isEditorBusyWithInlineAi,
   isEditorLockedByInlineAiPeer,
 } from "../inlineAi/inlineAiPeerGuard";
+import { guardInlineAiPending } from "../inlineAi/pendingGuard";
+import { getEditorDocumentKey } from "../inlineAi/editorDocumentRegistry";
+import {
+  documentKeyForEditor,
+  encodeDocumentKey,
+} from "../document/documentKey";
 // ライセンスゲートは本モジュールの各関数先頭で一括 enforcement する。
 // TipTap の editable:false はユーザー DOM 入力しか止めず、commands/dispatch に
 // よるプログラム的書き込み（配置ボタン・D&D・SceneBeatNodeView）は素通りする
@@ -11,7 +18,8 @@ import {
 import { BEAT_STREAM_META } from "@/features/editor/GeneratedProseBlockNode";
 import { findBeatById, findGeneratedBlockForBeat } from "./insertBeatStream";
 import { extractBeatTextFromNode } from "./listPlacedBeats";
-import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
+import { useUnplacedBeatsStore, type UnplacedBeat } from "./unplacedBeatsStore";
+import { isUnplacedBeatLoading } from "./unplacedBeatLoad";
 import { useRoleSuggestionsStore } from "./roleSuggestionsStore";
 import type { BeatType } from "./beatTypes";
 
@@ -117,6 +125,7 @@ export function replaceBeatBlock(
   tr.setMeta(BEAT_STREAM_META, true);
   tr.replaceWith(block.blockPos, block.blockPos + block.blockSize, emptyBlock);
   editor.view.dispatch(tr);
+  if (!editor.state.doc.nodeAt(block.blockPos)?.eq(emptyBlock)) return false;
   useRoleSuggestionsStore.getState().clearBeat(beatId, sceneId);
   return true;
 }
@@ -157,27 +166,22 @@ export function clearBeatContent(editor: Editor, beatId: string): boolean {
   return true;
 }
 
-/**
- * Insert an Unplaced beat as a sceneBeat node at the end of the document,
- * then remove it from the unplacedBeatsStore.
- *
- * Returns false if placement is blocked.
- */
-export function placeBeatAtEnd(
-  editor: Editor,
-  sceneId: string,
-  beat: {
-    id: string;
-    beatType: BeatType;
-    pov: string | null;
-    collapsed: boolean;
-    content: { type?: string; text?: string; [key: string]: unknown }[];
-  },
-): boolean {
-  if (blockUnplacedBeatEditing(sceneId)) return false;
-  if (isEditorLockedByInlineAiPeer(editor)) return false;
-  if (blockIfUnlicensed()) return false;
-  const beatJSON = {
+/** Linear は場面ごとの editor を使い、ペイン用の文書キーを登録しない。 */
+export function beatEditorOwner(editor: Editor, sceneId: string) {
+  const key = getEditorDocumentKey(editor);
+  if (
+    key !== null &&
+    key !== encodeDocumentKey(documentKeyForEditor("scene", sceneId))
+  )
+    return null;
+  return () =>
+    !editor.isDestroyed &&
+    editor.isEditable &&
+    getEditorDocumentKey(editor) === key;
+}
+
+export function placedBeatContent(beat: UnplacedBeat) {
+  return {
     type: "sceneBeat",
     attrs: {
       id: beat.id,
@@ -187,7 +191,25 @@ export function placeBeatAtEnd(
     },
     content: beat.content?.length ? beat.content : undefined,
   };
-  editor.commands.insertContentAt(editor.state.doc.content.size, beatJSON);
+}
+
+/** 未配置から消すのは、本文への挿入を確認できたときだけ。 */
+export function placeBeatAtEnd(
+  editor: Editor,
+  sceneId: string,
+  beat: UnplacedBeat,
+): boolean {
+  if (isEditorBusyWithInlineAi(editor)) {
+    guardInlineAiPending();
+    return false;
+  }
+  if (blockUnplacedBeatEditing(sceneId) || blockIfUnlicensed()) return false;
+  if (findBeatById(editor, beat.id)) return false;
+  editor.commands.insertContentAt(
+    editor.state.doc.content.size,
+    placedBeatContent(beat),
+  );
+  if (!findBeatById(editor, beat.id)) return false;
   useUnplacedBeatsStore.getState().removeBeat(sceneId, beat.id);
   return true;
 }
@@ -203,6 +225,7 @@ export function unplaceBeat(
   beatId: string,
   sceneId: string,
 ): boolean {
+  if (isUnplacedBeatLoading(sceneId)) return false;
   if (blockUnplacedBeatEditing(sceneId)) return false;
   if (isEditorLockedByInlineAiPeer(editor)) return false;
   if (blockIfUnlicensed()) return false;

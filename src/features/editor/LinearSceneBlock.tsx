@@ -74,6 +74,10 @@ import {
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
+import {
+  setLoadedBeats,
+  useBeginUnplacedBeatLoad,
+} from "./beat/unplacedBeatLoad";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
 import { useCursorOverlay } from "@/features/editor/useCursorOverlay";
@@ -111,7 +115,10 @@ import { useTranslation } from "react-i18next";
 import type { SceneStatus, TreeNodeData } from "@/features/tree/treeStore";
 import { useLinearEditorStore } from "./linearEditorStore";
 import { useLinearInlineAi } from "./useLinearInlineAi";
-import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import {
+  hasNoInlineAiPreview,
+  useInlineAiStore,
+} from "@/features/editor/inlineAi/inlineAiStore";
 import { InlineAIToolbar } from "@/features/editor/inlineAi/InlineAIToolbar";
 import { useLicenseEditableSync } from "@/features/license/useLicenseEditableSync";
 import {
@@ -378,7 +385,7 @@ function MountedSceneBlock({
   const editorExtensions = useMemo(() => {
     const extensions = isFileBacked
       ? getFileBackedEditorExtensions()
-      : getEditorExtensions();
+      : getEditorExtensions({ getTreeNodeId: () => sceneId });
     extensions.push(
       createEditorProjectionGuardExtension(
         inputProjectionReadyRef,
@@ -387,7 +394,7 @@ function MountedSceneBlock({
       ),
     );
     return extensions;
-  }, [isFileBacked]);
+  }, [isFileBacked, sceneId]);
 
   // 伏線 mark の baseVersion の更新（pending）を適用する囲み。
   const runForeshadowRefresh = useCallback(
@@ -813,23 +820,23 @@ function MountedSceneBlock({
     }
   }, [editorWritable, sceneId]);
 
-  // inline-AI がこのブロックで生成/プレビュー中 (非 idle = 未 accept の
-  // テキストが doc に入っている) は、arm 済みの autosave タイマーも解除する
-  // (EditorPane と同じ Fix)。onUpdate の gate は「新規 schedule の抑止」しか
-  // せず、直前の編集で arm 済みのタイマーは発火して未 accept のプレビュー
-  // 本文ごと persist してしまう (無帰属 AI テキストの焼き込み)。owner 判定は
-  // onUpdate と同じ activeEditor 一致 (リニアは複数エディタがグローバル単一
-  // store を共有するため status だけでは不可)。accept/reject で idle に戻る
-  // と reset+dispatch の onUpdate が改めて schedule するので、消した打鍵分の
-  // 保存は取りこぼされない。save 関数側でも owner 判定を行うため、unmount
-  // flush / workspace quiesce を含む全てのこのブロック経由の入口で拒否する。
+  // 差分を持つブロックだけ保存を止め、生成文の挿入前に止まった場合だけ再予約する。
   const inlineAiStatus = useInlineAiStore((s) => s.status);
   const inlineAiOwnerEditor = useInlineAiStore((s) => s.activeEditor);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (inlineAiStatus !== "idle" && inlineAiOwnerEditor === editor) {
       cancel();
+      return useInlineAiStore.subscribe((ai, previous) => {
+        if (
+          ai.status === "idle" &&
+          previous.activeEditor === editor &&
+          isDirtyRef.current &&
+          hasNoInlineAiPreview(previous)
+        )
+          schedule();
+      });
     }
-  }, [inlineAiStatus, inlineAiOwnerEditor, editor, cancel]);
+  }, [inlineAiStatus, inlineAiOwnerEditor, editor, cancel, schedule]);
 
   // contenteditable の accessible name。editorProps.attributes は生成時に固定
   // されるため、リネームに追従できるよう view.dom へ動的に付与する
@@ -1152,9 +1159,11 @@ function MountedSceneBlock({
     });
   }, [editor, editorViewReady, runForeshadowRefresh]);
 
+  const beginBeatLoad = useBeginUnplacedBeatLoad();
   // Load content
   useEffect(() => {
     if (!editor) return;
+    const beatLoad = treeNodeType === "scene" ? beginBeatLoad(sceneId) : null;
     let cancelled = false;
     const abandoned = new AbortController();
 
@@ -1181,9 +1190,10 @@ function MountedSceneBlock({
         // 閉じた画面の保存を待つのは、反映中の目印を持つ前（pane と同じ形）。
         const previous = isFileBacked
           ? null
-          : previousSceneSave(documentKey, abandoned.signal, () =>
-              setSaveFinishedNonce((n) => n + 1),
-            );
+          : previousSceneSave(documentKey, abandoned.signal, () => {
+              beatLoad?.retry();
+              setSaveFinishedNonce((n) => n + 1);
+            });
         if (previous) {
           await previous;
           if (cancelled) return;
@@ -1210,7 +1220,7 @@ function MountedSceneBlock({
         // store へロードしておく (空のままだと beat 消失)。
         try {
           const beats = JSON.parse(full.unplacedBeatsDoc);
-          useUnplacedBeatsStore.getState().setBeats(sceneId, beats, "load");
+          setLoadedBeats(sceneId, beats);
         } catch {
           useUnplacedBeatsStore.getState().setBeats(sceneId, [], "load");
         }
@@ -1331,12 +1341,16 @@ function MountedSceneBlock({
       }
     }
 
-    load();
+    void load().finally(() => {
+      if (!cancelled) beatLoad?.finish();
+    });
     return () => {
       cancelled = true;
       abandoned.abort();
+      beatLoad?.cancel();
     };
   }, [
+    beginBeatLoad,
     sceneId,
     editor,
     cancel,

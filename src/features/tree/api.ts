@@ -404,8 +404,25 @@ export async function loadProjectNarrativeSourceRows(
   return orderedRows;
 }
 
-export async function getNode(id: string): Promise<TreeNode | undefined> {
-  const rows = await db.select().from(treeNodes).where(eq(treeNodes.id, id));
+type NodeAiSettings = Pick<TreeNode, "id" | "nodeType" | "contextMode">;
+export function getNode(
+  id: string,
+  projection: "ai",
+): Promise<NodeAiSettings | undefined>;
+export function getNode(id: string): Promise<TreeNode | undefined>;
+export async function getNode(
+  id: string,
+  projection?: "ai",
+): Promise<NodeAiSettings | undefined> {
+  const query =
+    projection === "ai"
+      ? db.select({
+          id: treeNodes.id,
+          nodeType: treeNodes.nodeType,
+          contextMode: treeNodes.contextMode,
+        })
+      : db.select();
+  const rows = await query.from(treeNodes).where(eq(treeNodes.id, id));
   return rows[0];
 }
 

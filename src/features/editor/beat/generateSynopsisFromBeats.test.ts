@@ -88,6 +88,11 @@ import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { SceneBeatNode } from "@/features/editor/SceneBeatNode";
 import { GeneratedProseBlockNode } from "@/features/editor/GeneratedProseBlockNode";
 import { generateSynopsisFromBeats } from "./generateSynopsisFromBeats";
+import { registerEditorDocument } from "../inlineAi/editorDocumentRegistry";
+import {
+  documentKeyForEditor,
+  encodeDocumentKey,
+} from "../document/documentKey";
 
 function emit(event: string, payload: unknown) {
   listeners.get(event)?.({
@@ -146,6 +151,27 @@ describe("generateSynopsisFromBeats", () => {
     invokeMock.mockResolvedValue(undefined);
     updateSynopsisMock.mockReset();
     updateSynopsisMock.mockResolvedValue(undefined);
+  });
+
+  it("別の文書のビートは送信せず、場面のあらすじも保存しない", async () => {
+    const editor = createEditorWithBeats([
+      { id: "b1", instructions: "前の文書" },
+    ]);
+    const unregister = registerEditorDocument(editor, () =>
+      encodeDocumentKey(documentKeyForEditor("scene", "note")),
+    );
+    const onStart = vi.fn(() => {
+      throw new Error("別の文書で生成を開始");
+    });
+    try {
+      await generateSynopsisFromBeats(editor, "scene-1", { onStart });
+      expect(onStart).not.toHaveBeenCalled();
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(updateSynopsisMock).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+      editor.destroy();
+    }
   });
 
   it("ストリーム完了後に updateSynopsis が呼ばれる", async () => {

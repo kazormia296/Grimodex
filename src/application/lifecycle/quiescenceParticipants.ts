@@ -131,14 +131,11 @@ export function discardQuiescenceParticipants(): void {
   for (const participant of participants.values()) participant.discard?.();
 }
 
-export function captureCloseParticipants(): unknown[] {
-  return Array.from(participants.values(), (p) => [
-    p.id,
-    p.scope,
-    p.isDirty?.(),
-    p.generation?.(),
-    p.recovery?.(),
-  ]);
+export function captureCloseParticipants() {
+  return Array.from(participants.values(), (p) => ({
+    state: [p.id, p.scope, p.isDirty?.(), p.generation?.()],
+    recovery: p.recovery?.() ?? null,
+  }));
 }
 
 export function collectQuiescenceParticipantRecovery(): unknown[] {

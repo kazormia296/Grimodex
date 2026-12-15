@@ -1,5 +1,8 @@
 import type { Editor } from "@tiptap/core";
-import { assertInlineAiPhaseBodyCanSend } from "./inlineAiPhaseBody";
+import {
+  assertInlineAiNoteCanSend,
+  assertInlineAiPhaseBodyCanSend,
+} from "./inlineAiPhaseBody";
 import type { DocumentKey } from "../document/documentKey";
 import type { InlineAiContext } from "./inlineAiTypes";
 import { useSettingsStore } from "@/features/settings/settingsStore";
@@ -113,6 +116,9 @@ export async function buildInlineAiContextForSend(
     projectId,
     sceneId,
   });
+  const treeId =
+    documentKey?.kind === "tree" ? documentKey.id : !documentKey && sceneId;
+  if (treeId) await assertInlineAiNoteCanSend(treeId);
   assertInlineAiPhaseBodyCanSend(documentKey);
   return {
     ...base,

@@ -112,8 +112,7 @@ async function seedTieProject(): Promise<void> {
 const PROJECTS = ["p-main", "p-other", "p-empty", "p-big", "p-tie"] as const;
 
 // PR-7a: the tree select carries the six columns of the two builders and, in the
-// same statement, the scene title and the four chronicle date columns (the nodes
-// of the chronicle tools). The store's nodes have all eleven.
+// same statement, the scene title, four chronicle date columns and note visibility.
 const readColumns = (n: {
   id: string;
   parentId: string | null;
@@ -126,6 +125,7 @@ const readColumns = (n: {
   chronicleStartMinute?: number | null;
   chronicleStartGranularity?: string;
   chroniclePrecision?: string;
+  contextMode?: string | null;
 }) => ({
   id: n.id,
   parentId: n.parentId ?? null,
@@ -138,6 +138,7 @@ const readColumns = (n: {
   chronicleStartMinute: n.chronicleStartMinute ?? null,
   chronicleStartGranularity: n.chronicleStartGranularity ?? "none",
   chroniclePrecision: n.chroniclePrecision ?? "exact",
+  contextMode: n.contextMode ?? null,
 });
 
 const entries = <K, V>(m: ReadonlyMap<K, V>) => [...m.entries()];
@@ -153,7 +154,7 @@ describe("main's rebuilt inputs equal the renderer store's, project by project",
     const storeNodes = useTreeStore.getState().nodes;
     const storeIndex = usePhaseStore.getState().sceneTimeIndex;
 
-    // 行の段：reader が選ぶ行は listNodes（renderer の nodes）と同じ集合・同じ列（6 列＋title・年表の 4 列）。
+    // 行の段：reader が選ぶ行は listNodes（renderer の nodes）と同じ集合・同じ列（6 列＋title・年表の 4 列・ノートの公開設定）。
     const rows = await readTreeRows(createCoreReadDb(mainClient), projectId);
     expect(rows.map((r) => r.id).sort()).toEqual(
       storeNodes.map((n) => n.id).sort(),
