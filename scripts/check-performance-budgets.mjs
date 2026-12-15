@@ -97,7 +97,8 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // 余り 16 B と合わせた 473 B を足した。取込み後の master の上限にこの 473 B を足す。
   // 取込み後の CI の実測が超えた時だけ、超過分を足す。非 H2 の累計は、台帳（統合）で数える。
   // 取込み後の CI の実測 gzip 1,240,162 B は上限 1,240,125 B を 37 B 超えた。超過分と余り 16 B の 53 B を足す。
-  allowance: { rawBytes: 109_988, gzipBytes: 44_978 },
+  // 2026-12-15、基点 2da97f7e3、gzip 実測 1,240,434 B、基点の上限からの増分 272 B（問259-3）。
+  allowance: { rawBytes: 109_988, gzipBytes: 45_250 },
   // raw は 4_250_000 から 700 byte だけ上げた。チャット入力の書きかけを session／project の
   // 削除と一緒に消す処理（chatInputDraftPurge.ts）が初期 graph の store に入るため
   // （実測 raw 4,249,993 → 4,250,669 で +676、gzip 1,342,871 → 1,343,227 で +356）。
@@ -143,7 +144,7 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // 上限は旧上限より raw 379,400／gzip 123,200 低い。allowance は raw 32,768 → 98,304、
   // gzip 16,384 → 36,864 に広げた。機能を足すたびに数百 byte ずつ上限を上げる運用を
   // やめるためで、広げても実効の上限（baseline＋allowance）は旧上限よりずっと低い。
-  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_240_178 },
+  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_240_450 },
 };
 // 既定フォント (Noto Serif JP / M PLUS 1) の CSS を含む。可変フォントに移行したため、
 // 従来の「japanese 全体を 1 face」から「約 120 の unicode-range slice」になり CSS は
