@@ -2071,6 +2071,10 @@ pub(crate) fn validate_event(event: &NarrativeChangeEventInput) -> anyhow::Resul
             .ok_or_else(|| anyhow::anyhow!("objectKey.{required_identity} is required"))?,
         &format!("objectKey.{required_identity}"),
     )?;
+    // The feed stores the key verbatim. Never carry state or evidence alongside the id.
+    if kind == "codex-state-change" {
+        anyhow::ensure!(key.len() == 2, "unexpected codex-state-change key field");
+    }
     if let Some(import_object_key) = key.get("objectKey") {
         anyhow::ensure!(
             kind == "import-source",
@@ -2243,6 +2247,13 @@ fn ensure_feed_object_project_scope(
                JOIN codex_entries entry ON entry.id = phase.entry_id
               WHERE phase.id = ?1",
             identity("phaseId")?,
+        )),
+        "codex-state-change" => Some((
+            "SELECT entry.project_id
+               FROM codex_state_changes change
+               JOIN codex_entries entry ON entry.id = change.entry_id
+              WHERE change.change_id = ?1",
+            identity("changeId")?,
         )),
         "codex-detail-definition" => Some((
             "SELECT project_id FROM codex_detail_definitions WHERE id = ?1",
@@ -3766,6 +3777,9 @@ pub fn narrative_object_key(entity_kind: &str, entity_id: &str) -> Value {
         "codex_phase" | "codex_entry_phase" => {
             json!({ "kind": "codex-phase", "phaseId": entity_id })
         }
+        "codex_state_change" => {
+            json!({ "kind": "codex-state-change", "changeId": entity_id })
+        }
         "codex_detail_definition" => {
             json!({ "kind": "codex-detail-definition", "definitionId": entity_id })
         }
@@ -3847,6 +3861,7 @@ pub(crate) fn object_key_identity_field(kind: &str) -> anyhow::Result<&'static s
         "identity-correction-application" => "applicationId",
         "codex-relation" => "relationId",
         "codex-phase" => "phaseId",
+        "codex-state-change" => "changeId",
         "codex-detail-definition" => "definitionId",
         "codex-detail-value" => "valueId",
         "plot-thread" => "threadId",
@@ -4190,6 +4205,74 @@ mod tests {
         ];
         let undo = events_from_journal_entities(&mixed, NarrativeChangeCauseKind::Undo).unwrap();
         assert_eq!(undo.len(), 1);
+    }
+
+    #[test]
+    fn codex_state_change_key_round_trips_and_checks_the_parent_project() -> anyhow::Result<()> {
+        crate::test_support::current_schema_memory()?.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects(id) VALUES ('p1'), ('p2');
+                 INSERT INTO codex_entries(id, project_id, type, name)
+                 VALUES ('entry', 'p1', 'character', 'entry');
+                 INSERT INTO codex_state_changes(change_id, entry_id, occurrence_key, version, state_json)
+                 VALUES ('change:1', 'entry', 'key', 1, 'not-json');",
+            )?;
+            let key = narrative_object_key("codex_state_change", "change:1");
+            assert_eq!(
+                key,
+                json!({"kind": "codex-state-change", "changeId": "change:1"})
+            );
+            let head = crate::canonical_feed_snapshots::object_key_identity(&key)?;
+            assert_eq!(serde_json::from_str::<Value>(&head)?, key);
+            assert_eq!(
+                contribution_target_identity_from_object_key(conn, &key)?,
+                "codex-state-change:change:1"
+            );
+            let mut event: NarrativeChangeEventInput = serde_json::from_value(json!({
+                "objectKey": key, "changeKind": "metadata", "mutationKind": "update",
+                "beforeVersion": 1, "afterVersion": 2
+            }))?;
+            validate_event(&event)?;
+            ensure_feed_object_project_scope(conn, "p1", &event)?;
+            assert!(ensure_feed_object_project_scope(conn, "p2", &event).is_err());
+
+            event.mutation_kind = "delete".into();
+            event.after_version = None;
+            validate_event(&event)?;
+            assert!(ensure_feed_object_project_scope(conn, "p2", &event).is_err());
+            conn.execute(
+                "DELETE FROM codex_state_changes WHERE change_id = 'change:1'",
+                [],
+            )?;
+            ensure_feed_object_project_scope(conn, "p1", &event)?;
+            for mutation in ["create", "update", "restore"] {
+                event.mutation_kind = mutation.into();
+                event.before_version = (mutation == "update").then_some(1);
+                event.after_version = Some(2);
+                validate_event(&event)?;
+                assert!(ensure_feed_object_project_scope(conn, "p1", &event).is_err());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn codex_state_change_key_rejects_invalid_or_unknown_keys() -> anyhow::Result<()> {
+        for key in [
+            json!({"kind": "codex-state-change"}),
+            json!({"kind": "codex-state-change", "changeId": ""}),
+            json!({"kind": "codex-state-change", "changeId": " "}),
+            json!({"kind": "codex-state-change", "changeId": 1}),
+            json!({"kind": "codex-state-change", "changeId": "c", "extra": true}),
+            json!({"kind": "unknown", "changeId": "c"}),
+        ] {
+            let event = serde_json::from_value(json!({
+                "objectKey": key, "changeKind": "metadata", "mutationKind": "delete",
+                "beforeVersion": 1
+            }))?;
+            assert!(validate_event(&event).is_err());
+        }
+        Ok(())
     }
 
     #[test]

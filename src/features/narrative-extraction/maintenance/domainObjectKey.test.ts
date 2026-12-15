@@ -31,6 +31,32 @@ describe("domainObjectKeyToString", () => {
     );
   });
 
+  it("preserves the full state change id in the tagged key", () => {
+    const key: DomainObjectKey = {
+      kind: "codex-state-change",
+      changeId: "change:1",
+    };
+    assertValidDomainObjectKey(key);
+    expect(domainObjectKeyToString(key)).toBe(
+      '["codex-state-change","change:1"]',
+    );
+  });
+
+  it("rejects malformed state change keys and unknown kinds", () => {
+    for (const key of [
+      { kind: "codex-state-change" },
+      { kind: "codex-state-change", changeId: "" },
+      { kind: "codex-state-change", changeId: " " },
+      { kind: "codex-state-change", changeId: 1 },
+      { kind: "codex-state-change", changeId: "c", extra: true },
+      { kind: "unknown", changeId: "c" },
+    ]) {
+      expect(() => assertValidDomainObjectKey(key as DomainObjectKey)).toThrow(
+        TypeError,
+      );
+    }
+  });
+
   it("keeps child identities independent from aggregate roots", () => {
     expect(
       domainObjectKeyToString({ kind: "plot-marker", markerId: "marker-1" }),

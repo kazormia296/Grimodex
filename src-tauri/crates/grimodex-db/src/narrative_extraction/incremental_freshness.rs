@@ -3961,6 +3961,15 @@ fn source_identity_for_event(
             required("applicationId")?;
             None
         }
+        // State changes are contribution targets, not catalog Sources.
+        "codex-state-change" => {
+            anyhow::ensure!(
+                !required("changeId")?.trim().is_empty()
+                    && event.object_key.as_object().is_some_and(|key| key.len() == 2),
+                "NEX_CHANGE_FEED_OBJECT_KEY_INVALID: invalid codex-state-change key"
+            );
+            None
+        }
         "temporal-projection" => Some(format!("projection:{}", required("projectionId")?)),
         "codex-entry"
         | "codex-relation"
@@ -6670,6 +6679,29 @@ mod tests {
             application_ids: Vec::new(),
             occurred_at: OCCURRED_AT.into(),
         }
+    }
+
+    #[test]
+    fn codex_state_change_key_is_known_but_not_a_source() -> anyhow::Result<()> {
+        let event = routing_event(
+            serde_json::json!({"kind": "codex-state-change", "changeId": "change:1"}),
+            "update",
+            None,
+        );
+        let events = &[event];
+        assert!(affected_source_identities(PROJECT_ID, events)?.is_empty());
+        assert!(event_signals_by_source(PROJECT_ID, events)?.is_empty());
+        for key in [
+            serde_json::json!({"kind": "codex-state-change"}),
+            serde_json::json!({"kind": "codex-state-change", "changeId": ""}),
+            serde_json::json!({"kind": "codex-state-change", "changeId": " "}),
+            serde_json::json!({"kind": "codex-state-change", "changeId": 1}),
+            serde_json::json!({"kind": "codex-state-change", "changeId": "c", "extra": true}),
+        ] {
+            let event = routing_event(key, "update", None);
+            assert!(affected_source_identities(PROJECT_ID, &[event]).is_err());
+        }
+        Ok(())
     }
 
     /// X1-3 routing: which Feed events select a Scene's Scope projection.

@@ -10,6 +10,7 @@ export type DomainObjectKey =
   | { readonly kind: "codex-entry"; readonly entryId: string }
   | { readonly kind: "codex-relation"; readonly relationId: string }
   | { readonly kind: "codex-phase"; readonly phaseId: string }
+  | { readonly kind: "codex-state-change"; readonly changeId: string }
   | {
       readonly kind: "codex-detail-definition";
       readonly definitionId: string;
@@ -54,6 +55,14 @@ export function assertValidDomainObjectKey(key: DomainObjectKey): void {
       return requireIdentity(key.relationId, "relationId");
     case "codex-phase":
       return requireIdentity(key.phaseId, "phaseId");
+    case "codex-state-change":
+      if (typeof key.changeId !== "string") {
+        throw new TypeError("changeId is required");
+      }
+      if (Object.keys(key).length !== 2) {
+        throw new TypeError("unexpected codex-state-change key field");
+      }
+      return requireIdentity(key.changeId, "changeId");
     case "codex-detail-definition":
       return requireIdentity(key.definitionId, "definitionId");
     case "codex-detail-value":
@@ -113,6 +122,8 @@ export function domainObjectKeyToString(key: DomainObjectKey): string {
       return JSON.stringify([key.kind, key.relationId]);
     case "codex-phase":
       return JSON.stringify([key.kind, key.phaseId]);
+    case "codex-state-change":
+      return JSON.stringify([key.kind, key.changeId]);
     case "codex-detail-definition":
       return JSON.stringify([key.kind, key.definitionId]);
     case "codex-detail-value":
