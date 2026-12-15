@@ -23,10 +23,17 @@ afterEach(() => pendingEdgeLabelEdits.clear());
 
 function edgeFixture(
   ids: number[],
-  layout: keyof typeof layouts,
+  layout: keyof typeof layouts | { dx: number; dy: number },
   named: boolean,
 ) {
-  const { x, y, dx, dy } = layouts[layout];
+  const { x, y, dx, dy } =
+    typeof layout === "string"
+      ? layouts[layout]
+      : { x: 140, y: 130, ...layout };
+  const style =
+    typeof layout === "string"
+      ? { width: 80, height: 40 }
+      : { width: 160, height: 80 };
   const positions: MapNodePositionRecord[] = ["a", "b"].map((id, i) => ({
     id,
     boardId: "board",
@@ -46,7 +53,7 @@ function edgeFixture(
   const nodes = positions.map(({ id, x, y }) => ({
     id: `scene:${id}`,
     position: { x, y },
-    style: { width: 80, height: 40 },
+    style,
     data: { label: id },
   }));
   const userEdges = ids.map((id) => ({
@@ -205,13 +212,18 @@ it.each(["backwardLabel", "forwardLabel"] as const)(
   },
 );
 
-async function renderEditBoard(count: number, named = false) {
-  const { nodes, userEdges: rows, input } = edgeFixture([1, 2], "横", named);
+async function renderEditBoard(
+  count: number,
+  fixture = edgeFixture([1, 2], "横", false),
+) {
+  const { nodes, userEdges: rows, input } = fixture;
+  const contextIds: string[] = [];
   function Board() {
     const [userEdges, setUserEdges] = useState(rows.slice(0, count));
     const edges = useMapEdges({ ...input, userEdges });
     const onEditLabel = (field: "forwardLabel" | "backwardLabel") => {
-      if (requestEdgeLabelEdit(edges, nodes, "1", field)) {
+      const id = contextIds.at(-1)?.slice("user:".length) ?? "1";
+      if (requestEdgeLabelEdit(edges, nodes, id, field)) {
         setUserEdges((prev) => [...prev]);
       }
     };
@@ -220,7 +232,15 @@ async function renderEditBoard(count: number, named = false) {
         <button onClick={() => onEditLabel("forwardLabel")}>表</button>
         <button onClick={() => onEditLabel("backwardLabel")}>裏</button>
         <button onClick={() => setUserEdges(rows)}>追加</button>
-        <ReactFlow nodes={nodes} edges={edges} edgeTypes={edgeTypes} />
+        <ReactFlow
+          nodes={nodes}
+          edges={edges}
+          edgeTypes={edgeTypes}
+          onEdgeContextMenu={(event, edge) => {
+            event.preventDefault();
+            contextIds.push(edge.id);
+          }}
+        />
       </div>
     );
   }
@@ -229,9 +249,23 @@ async function renderEditBoard(count: number, named = false) {
       <Board />
     </StrictMode>,
   );
-  const paths = () => view.container.querySelectorAll(".react-flow__edge-path");
+  const paths = () =>
+    view.container.querySelectorAll<SVGPathElement>(".react-flow__edge-path");
   await waitFor(() => expect(paths()).toHaveLength(count));
-  return { ...view, paths };
+  const board = view.container.firstElementChild!;
+  async function rightClick(path: SVGPathElement) {
+    const { left, top } = board.getBoundingClientRect();
+    const { x, y } = clickablePoint(path);
+    const before = contextIds.length;
+    await userEvent.click(board, {
+      button: "right",
+      position: { x: x - left, y: y - top },
+    });
+    expect(contextIds.slice(before)).toEqual([path.id]);
+    const layer = board.querySelector(".react-flow__edgelabel-renderer")!;
+    expect(layer.childElementCount).toBe(0);
+  }
+  return { ...view, paths, rightClick };
 }
 
 it.each(["表", "裏"])(
@@ -260,11 +294,104 @@ it("無名の単独線で裏を選んでも、2 本目の追加時に編集を�
 });
 
 it("表に名前のある単独線は裏の入力欄が開く", async () => {
-  const view = await renderEditBoard(1, true);
+  const view = await renderEditBoard(1, edgeFixture([1, 2], "横", true));
   fireEvent.click(view.getByText("裏"));
   expect(await view.findByRole("textbox")).toHaveValue("");
   expect(view.getByText("L1")).toBeVisible();
   expect(pendingEdgeLabelEdits.size).toBe(0);
+});
+
+// 弧長を 1px ずつ調べ、連続して 8px 押せる区間の中央を使う。
+function clickablePoint(path: SVGPathElement) {
+  const edge = path.closest(".react-flow__edge")!;
+  const matrix = path.getScreenCTM()!;
+  const point = (s: number) => path.getPointAtLength(s).matrixTransform(matrix);
+  const length = path.getTotalLength();
+  let hits = 0;
+  for (let s = 0; s <= length; s++) {
+    const { x, y } = point(s);
+    const hit = document.elementFromPoint(x, y)?.closest(".react-flow__edge");
+    hits = hit === edge ? hits + 1 : 0;
+    if (hits === 9) return point(s - 4);
+  }
+  throw new Error(`${path.id}: 連続して押せる区間なし (長さ ${length})`);
+}
+
+for (const [direction, ids] of [
+  ["同方向", [1, 2, 3]],
+  ["逆方向を含む", [0, 1, 2]],
+] as const) {
+  it.each([
+    { dx: 160, dy: 0, count: 2 },
+    { dx: 160, dy: 0, count: 3 },
+    { dx: 0, dy: 80, count: 2 },
+    { dx: 0, dy: 80, count: 3 },
+    { dx: 160, dy: 32, count: 2 },
+    { dx: 160, dy: 32, count: 3 },
+    { dx: 164, dy: 0, count: 3 },
+  ])(
+    `${direction}: $count 本をそれぞれ右クリックできる ($dx, $dy)`,
+    async ({ dx, dy, count }) => {
+      const fixture = edgeFixture(ids.slice(0, count), { dx, dy }, false);
+      const view = await renderEditBoard(count, fixture);
+      for (const path of view.paths()) await view.rightClick(path);
+    },
+  );
+}
+
+it.each(["表", "裏"])(
+  "接した節点の間で右クリックした線の%sを画面内で編集できる",
+  async (side) => {
+    const fixture = edgeFixture([0, 1, 2], { dx: 160, dy: 0 }, false);
+    const view = await renderEditBoard(3, fixture);
+    await view.rightClick(view.paths()[2]);
+    fireEvent.click(view.getByText(side));
+    const input = await view.findByRole("textbox");
+    expect(input).toHaveFocus();
+    const box = input.getBoundingClientRect();
+    expect(box.left).toBeGreaterThanOrEqual(0);
+    expect(box.top).toBeGreaterThanOrEqual(0);
+    expect(box.right).toBeLessThanOrEqual(window.innerWidth);
+    expect(box.bottom).toBeLessThanOrEqual(window.innerHeight);
+  },
+);
+
+it.each([
+  {
+    gap: 48,
+    ids: [0, 1, 2],
+    paths: [
+      "M348,170 C324,127.33333333333334 324,127.33333333333334 300,170",
+      "M300,170 C324,170 324,170 348,170",
+      "M300,170 C324,212.66666666666666 324,212.66666666666666 348,170",
+    ],
+  },
+  {
+    gap: 24,
+    ids: [0, 1, 2],
+    paths: [
+      "M324,170 C312,127.33333333333334 312,127.33333333333334 300,170",
+      "M300,170 C312,170 312,170 324,170",
+      "M300,170 C312,212.66666666666666 312,212.66666666666666 324,170",
+    ],
+  },
+  { gap: 48, ids: [1], paths: ["M300,170 C324,170 324,170 348,170"] },
+  { gap: 0, ids: [1], paths: ["M300,170 C300,170 300,170 300,170"] },
+])(
+  "隙間 $gap px の線 $ids は節点の辺を端点に保つ",
+  async ({ gap, ids, paths }) => {
+    const fixture = edgeFixture(ids, { dx: 160 + gap, dy: 0 }, false);
+    const view = await renderEditBoard(ids.length, fixture);
+    expect(Array.from(view.paths(), (p) => p.getAttribute("d"))).toEqual(paths);
+  },
+);
+
+it("節点の中心が一致しても各線の座標に NaN が出ない", async () => {
+  const fixture = edgeFixture([0, 1, 2], { dx: 0, dy: 0 }, false);
+  const view = await renderEditBoard(3, fixture);
+  for (const path of view.paths()) {
+    expect(path.getAttribute("d")).not.toContain("NaN");
+  }
 });
 
 it("単独の線は中央に乗せると＋ラベルが出る", async () => {

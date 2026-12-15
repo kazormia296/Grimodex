@@ -366,7 +366,7 @@ export const UserEdge = memo(function UserEdge({
 
   const params =
     sourceNode && targetNode
-      ? getFloatingEdgeParams(sourceNode, targetNode)
+      ? getFloatingEdgeParams(sourceNode, targetNode, d.inParallelGroup)
       : null;
 
   const forwardHasText =
