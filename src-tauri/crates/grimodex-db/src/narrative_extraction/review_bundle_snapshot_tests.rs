@@ -163,7 +163,8 @@ fn review_bundle_reads_one_snapshot_when_another_connection_commits_mid_read() {
         })
         .collect();
     // bulkApproval is judged from the same snapshot; these verdicts are the HEAD
-    // values. A nested transaction would replace every reason with the
+    // reasons, plus candidate-events (h) for the proposal with the same-title
+    // candidate. A nested transaction would replace every reason with the
     // unavailable verdict, so this also guards the bulk judgement.
     assert_eq!(
         Value::Object(verdicts),
@@ -174,7 +175,7 @@ fn review_bundle_reads_one_snapshot_when_another_connection_commits_mid_read() {
             },
             "cde5d226-8626-4829-a3af-bbd38ff52f62": {
                 "eligible": false,
-                "reasons": ["approved", "edited", "r3-significance"]
+                "reasons": ["approved", "edited", "r3-significance", "candidate-events"]
             }
         })
     );

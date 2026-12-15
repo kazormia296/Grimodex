@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { CONTRACT_WHITESPACE_CODE_POINTS } from "../../narrative-semantic-core/contracts/contractString";
 
 import {
   assertValidDomainObjectKey,
@@ -75,6 +76,25 @@ describe("domainObjectKeyToString", () => {
       assertValidDomainObjectKey({ kind: "codex-state-change", changeId }),
     ).toThrow(TypeError);
   });
+
+  it.each(
+    CONTRACT_WHITESPACE_CODE_POINTS.flatMap((codePoint) => {
+      const whitespace = String.fromCodePoint(codePoint);
+      const label = `U+${codePoint.toString(16).toUpperCase().padStart(4, "0")}`;
+      return [
+        [`${label} alone`, whitespace],
+        [`${label} leading`, `${whitespace}c`],
+        [`${label} trailing`, `c${whitespace}`],
+      ];
+    }),
+  )(
+    "rejects a state change id with contract whitespace %s",
+    (_label, changeId) => {
+      expect(() =>
+        assertValidDomainObjectKey({ kind: "codex-state-change", changeId }),
+      ).toThrow(TypeError);
+    },
+  );
 
   it.each([
     ["256 ASCII bytes", "a".repeat(256)],
