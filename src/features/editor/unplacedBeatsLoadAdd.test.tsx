@@ -391,6 +391,34 @@ describe.each(["central", "linear"] as const)("%s", (mode) => {
     });
   });
 
+  it("読めない列を読み直しても、置き場の前の中身を変えない", async () => {
+    header();
+    const view = render(pane(mode));
+    await ready(view.container);
+    await waitFor(() => expect(add()).toBeEnabled());
+    expect(current()).toEqual([saved]);
+    db.outsideWrite({ unplacedBeatsDoc: "[" });
+    const read = holdSelect();
+    reload();
+    await read.held();
+    expect(add()).toBeDisabled();
+    await read.release();
+    await waitFor(() => expect(add()).toBeEnabled());
+    expect(current()).toEqual([saved]);
+  });
+
+  it("読めない列を初めて開いても、置き場に空の列を入れない", async () => {
+    db.outsideWrite({ unplacedBeatsDoc: "[" });
+    header();
+    const read = holdSelect();
+    render(pane(mode));
+    await read.held();
+    expect(add()).toBeDisabled();
+    await read.release();
+    await waitFor(() => expect(add()).toBeEnabled());
+    expect(Object.hasOwn(store().sceneBeats, ID)).toBe(false);
+  });
+
   it.each(["A", "C"])(
     "%s: 読み直し中の生成に続く Grid 追加で両方が DB に一度ずつ残る",
     async (order) => {
