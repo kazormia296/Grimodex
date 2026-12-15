@@ -937,6 +937,28 @@ export function DetailsTab({
     t,
   ]);
 
+  // 古い欄の保持が後から終わると、選び直し待ちの帯まで外れる。帯がなければ出し直す。
+  useEffect(() => {
+    if (reloadPending || phaseRetiredRef.current) return;
+    for (const drafts of [
+      pendingPhaseSummariesRef.current,
+      pendingPhaseContentsRef.current,
+    ]) {
+      for (const [id, draft] of drafts) {
+        // 一覧から消えた時期は出し直さない。既定の読取りは投げるので、無い時期を許す。
+        if (
+          draft.needsChoice &&
+          bindingRef.current(id, true).latest &&
+          !phaseConflicts(conflicts, entry.id).some(
+            (conflict) => conflict.documentKey.phaseId === id,
+          )
+        ) {
+          requestPhaseChoice(entry.id, id);
+        }
+      }
+    }
+  }, [conflicts, entry.id, reloadPending]);
+
   // Base contentを表示の折りたたみ状態
   const [showBaseContent, setShowBaseContent] = useState(false);
 
@@ -992,8 +1014,11 @@ export function DetailsTab({
         ? [pendingPhaseSummariesRef.current, schedulePhaseSummarySave]
         : [pendingPhaseContentsRef.current, schedulePhaseContentSave];
     let draft = drafts.get(phaseId);
-    if (draft) draft.value = value;
-    else {
+    if (draft) {
+      draft.value = value;
+      // 打って土台へ戻した欄も、打ち直しとして数える。
+      if (value === draft.base) draft.retyped = true;
+    } else {
       draft = { value, base: phaseBasesRef.current[field] };
       drafts.set(phaseId, draft);
     }

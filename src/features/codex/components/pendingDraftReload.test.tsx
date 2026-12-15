@@ -2552,6 +2552,234 @@ describe("段階の詳細欄の読み直し", () => {
       expect(screen.queryByTestId(conflictTestId)).toBeNull();
       expect(persistedPhase.summaryOverride).toBe("外の段階要約");
     });
+    // 外の変更の保持（A）と、保持の後に出し直す帯（B）。画面の文と、打った文の保存を見る。
+    describe("外の変更の保持（A）と帯の出し直し（B）", () => {
+      // 本文は、エディタが書く形（段落の属性つき）を土台にする。実際の保存値と同じ形。
+      const editorBody = (text: string) =>
+        JSON.stringify({
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              attrs: { lintDisabled: null },
+              content: [{ type: "text", text }],
+            },
+          ],
+        });
+      beforeEach(() => {
+        persistedPhase = {
+          ...initialPhase,
+          contentOverride: editorBody("元の段階本文"),
+        };
+        usePhaseStore.setState({
+          phasesByEntry: { [initial.id]: [persistedPhase] },
+        });
+      });
+
+      type PhaseTextField = "summary" | "content";
+      const typePhase = (field: PhaseTextField, text: string) => {
+        if (field === "summary") {
+          change(phaseSummary(), text);
+          return;
+        }
+        act(() => {
+          richText().commands.setContent(JSON.parse(doc(text)), {
+            emitUpdate: true,
+          });
+        });
+      };
+      const shownPhase = (field: PhaseTextField, text: string) => {
+        if (field === "summary") expect(phaseSummary()).toHaveValue(text);
+        else expect(richText().getText()).toBe(text);
+      };
+      const storedPhase = (field: PhaseTextField) =>
+        field === "summary"
+          ? persistedPhase.summaryOverride
+          : persistedPhase.contentOverride;
+      const phaseValue = (field: PhaseTextField, text: string) =>
+        field === "summary" ? text : editorBody(text);
+      const writeOutside = (
+        field: PhaseTextField,
+        text: string,
+        version: number,
+      ) => {
+        persistedPhase =
+          field === "summary"
+            ? { ...persistedPhase, summaryOverride: text, version }
+            : { ...persistedPhase, contentOverride: editorBody(text), version };
+      };
+      const expectSavedPhase = (
+        field: PhaseTextField,
+        text: string,
+        baseVersion: number,
+      ) =>
+        expect(updatePhase).toHaveBeenLastCalledWith(
+          initialPhase.id,
+          field === "summary"
+            ? { summaryOverride: text }
+            : { contentOverride: editorBody(text) },
+          expect.objectContaining({ baseVersion }),
+        );
+
+      it.each([
+        { field: "summary", center: "none", where: "詳細のみ" },
+        { field: "content", center: "none", where: "詳細のみ" },
+        { field: "summary", center: "mounted", where: "中央あり" },
+      ] as const)(
+        "A1：送る途中に打った文を、返事の後に打ち直した欄は、外の変更の保持で画面の文を残して保存する（$field・$where）",
+        async ({ field, center }) => {
+          render(detail("details", center));
+          const sent = gate();
+          vi.mocked(updatePhase).mockImplementationOnce(
+            async (_id, data, opts) => {
+              await sent.wait;
+              if (opts.baseVersion !== persistedPhase.version)
+                throw new PhaseVersionConflictError(persistedPhase.id);
+              persistedPhase = {
+                ...persistedPhase,
+                ...data,
+                version: persistedPhase.version + 1,
+              };
+              return persistedPhase;
+            },
+          );
+          typePhase(field, "X");
+          await advance(3000);
+          expect(updatePhase).toHaveBeenCalledOnce();
+          typePhase(field, "XY");
+          await sent.open();
+          typePhase(field, "X");
+          writeOutside(field, "外の文", 3);
+          sharedConflict();
+          await keep();
+          await advance(3000);
+
+          shownPhase(field, "X");
+          expect(storedPhase(field)).toEqual(phaseValue(field, "X"));
+          expectSavedPhase(field, "X", 3);
+          expect(screen.queryByTestId(conflictTestId)).toBeNull();
+        },
+      );
+
+      it.each([
+        { field: "summary", center: "none", where: "詳細のみ" },
+        { field: "content", center: "none", where: "詳細のみ" },
+        { field: "summary", center: "mounted", where: "中央あり" },
+      ] as const)(
+        "A2：保存の後に打った文を、自動保存の前に打ち直した欄は、外の変更の保持で画面の文を残して保存する（$field・$where）",
+        async ({ field, center }) => {
+          render(detail("details", center));
+          typePhase(field, "X");
+          await advance(3000);
+          expect(storedPhase(field)).toEqual(phaseValue(field, "X"));
+          typePhase(field, "XY");
+          typePhase(field, "X");
+          writeOutside(field, "外の文", 3);
+          sharedConflict();
+          await keep();
+          await advance(3000);
+
+          shownPhase(field, "X");
+          expect(storedPhase(field)).toEqual(phaseValue(field, "X"));
+          expectSavedPhase(field, "X", 3);
+          expect(screen.queryByTestId(conflictTestId)).toBeNull();
+        },
+      );
+
+      it.each([
+        { field: "summary", center: "none", where: "詳細のみ" },
+        { field: "content", center: "none", where: "詳細のみ" },
+        { field: "summary", center: "mounted", where: "中央あり" },
+      ] as const)(
+        "A3：一度も保存せず打って土台へ戻した欄は、外の変更の保持で画面の文を残して保存する（$field・$where）",
+        async ({ field, center }) => {
+          render(detail("details", center));
+          const base = field === "summary" ? "元の段階要約" : "元の段階本文";
+          typePhase(field, "X");
+          typePhase(field, base);
+          writeOutside(field, "外の文", 2);
+          sharedConflict();
+          await keep();
+          await advance(3000);
+
+          shownPhase(field, base);
+          expect(storedPhase(field)).toEqual(phaseValue(field, base));
+          expectSavedPhase(field, base, 2);
+          expect(updatePhase).toHaveBeenCalledOnce();
+          expect(screen.queryByTestId(conflictTestId)).toBeNull();
+        },
+      );
+
+      it.each([
+        { field: "summary", center: "none", where: "詳細のみ" },
+        { field: "content", center: "none", where: "詳細のみ" },
+        { field: "summary", center: "mounted", where: "中央あり" },
+      ] as const)(
+        "B：保持の読取り中に閉じ直し、外れた読取りの後も、拒まれた下書きの帯を出し直して保持で保存する（$field・$where）",
+        async ({ field, center }) => {
+          const view = render(detail("details", center));
+          writeOutside(field, "外の文", 2);
+          typePhase(field, "手元の文");
+          await advance(3000);
+          expect(screen.getByTestId(conflictTestId)).toBeVisible();
+
+          const kept = holdNextPhaseRead();
+          await keep();
+          expect(kept.started).toHaveBeenCalledOnce();
+          await act(async () => view.unmount());
+
+          render(detail("details", center));
+          await advance(0);
+          expect(screen.getByTestId(conflictTestId)).toBeVisible();
+
+          const reloaded = holdNextPhaseRead();
+          await clickReload();
+          expect(reloaded.started).toHaveBeenCalledOnce();
+          typePhase(field, "読む間の文");
+          await reloaded.release();
+          await kept.release();
+
+          expect(screen.getByTestId(conflictTestId)).toBeVisible();
+          await keep();
+          await advance(3000);
+          shownPhase(field, "読む間の文");
+          expect(storedPhase(field)).toEqual(phaseValue(field, "読む間の文"));
+          expect(screen.queryByTestId(conflictTestId)).toBeNull();
+          expect(isDirty(phaseKey)).toBe(false);
+        },
+      );
+
+      it("外で削除された時期の選び直し待ちの下書きは、読取りの後も欄を落とさず、もう一度の再読み込みで抜けられる", async () => {
+        render(detail());
+        typePhase("summary", "消える前の文");
+        readPhase.mockImplementation(async () => undefined);
+        const removed = gate();
+        readPhases.mockImplementationOnce(async () => {
+          await removed.wait;
+          return [];
+        });
+        readPhases.mockImplementation(async () => []);
+        act(() => {
+          external().pushConflict({
+            documentKey: phaseKey,
+            sceneId: initial.id,
+            domain: "codex",
+            opType: "phase.delete",
+            entityId: initialPhase.id,
+          });
+        });
+        await clickReload();
+        typePhase("summary", "読む間の文");
+        await removed.open();
+        expect(screen.getByTestId(conflictTestId)).toBeVisible();
+
+        await clickReload();
+        await advance(3000);
+        expect(screen.queryByTestId(conflictTestId)).toBeNull();
+        expect(isDirty(phaseKey)).toBe(false);
+        expect(updatePhase).not.toHaveBeenCalled();
+      });
+    });
   });
 
   it("帯の再読み込みを選んでも、読む間に打った文は捨てない", async () => {
