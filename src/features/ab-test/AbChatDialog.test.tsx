@@ -390,6 +390,40 @@ describe("チャット比較の実行直前の照合", () => {
     },
   );
 
+  it("既定の提供元が互換なら、枠で選んだ接続先を比較の送信に運ぶ", async () => {
+    useAiSettingsStore.setState({
+      settings: {
+        ...DEFAULT_AI_SETTINGS,
+        provider: "openai-compatible" as const,
+        activeOpenaiCompatibleEndpointId: "a",
+        openaiCompatibleEndpoints: [
+          { id: "a", label: "A", baseUrl: "https://a.example/v1" },
+          { id: "b", label: "B", baseUrl: "https://b.example/v1" },
+        ],
+      },
+    });
+    const { run } = await openComparison();
+    // 変種枠の接続先を B に替える。接続先を替えるとモデルは空に戻るので入れ直す。
+    fireEvent.change(
+      screen.getByRole("combobox", {
+        name: new RegExp(i18next.t("abTest.endpoint")),
+      }),
+      { target: { value: "b" } },
+    );
+    fireEvent.change(
+      await screen.findByPlaceholderText(
+        i18next.t("abTest.modelManualPlaceholder"),
+      ),
+      { target: { value: "local-b" } },
+    );
+    fireEvent.click(run);
+
+    await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+    const configs = mocks.dispatch.mock.calls.map(([, config]) => config);
+    expect(configs).toContainEqual({});
+    expect(configs).toContainEqual({ model: "local-b", endpointId: "b" });
+  });
+
   it.each(["開いたまま", "閉じる", "会話を変更", "例外", "閉じて例外"])(
     "run の読みと表示を照合する（%s）",
     async (step) => {
