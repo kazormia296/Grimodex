@@ -838,8 +838,14 @@ export function DetailsTab({
 
   const handlePhaseKeepMine = useCallback(async () => {
     if (!phaseSessionId) return;
+    // 保持より前に選んだ再読み込みだけ失効させ、読取り中の新しい選択は優先する。
+    const reloads = reloadsRef.current;
+    if (reloads.get(phaseSessionId)?.explicit) {
+      reloads.delete(phaseSessionId);
+      setReloadPending([...reloads.values()].some((r) => r.explicit));
+    }
     await refreshPhaseBinding(phaseSessionId);
-    if (reloadsRef.current.get(phaseSessionId)?.explicit) {
+    if (reloads.get(phaseSessionId)?.explicit) {
       throw new AlreadyNotifiedSaveError("Phase reload pending");
     }
     const { latest, summaryValue } = bindingRef.current(phaseSessionId);
@@ -852,8 +858,11 @@ export function DetailsTab({
       const draft = drafts.get(phaseSessionId);
       if (!draft) continue;
       delete draft.needsChoice;
-      if (draft.value === draft.base) drafts.delete(phaseSessionId);
-      else draft.keptBase = keptBase;
+      if (draft.value === draft.base && !draft.retyped) {
+        drafts.delete(phaseSessionId);
+      } else {
+        draft.keptBase = keptBase;
+      }
     }
     const summaryDraft = pendingPhaseSummariesRef.current.get(phaseSessionId);
     // ほかの欄は読み直した値を表示する。古い表示に打ち足すと、外の値が消える。

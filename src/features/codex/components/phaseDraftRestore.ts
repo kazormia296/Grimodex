@@ -32,6 +32,8 @@ export interface PhaseDraft {
   reservation?: { scheduled: boolean };
   /** 同じ文への打ち直しも数える。保持や預け戻しの再予約では増やさない。 */
   edits?: number;
+  /** 送出後に書けた文と同じ文へ打ち直した。保持では未変更扱いにしない。 */
+  retyped?: boolean;
   /** 破棄が未確定。閉じ直しても次の選択まで自動で送らない。 */
   needsChoice?: boolean;
 }
@@ -101,13 +103,14 @@ export function settlePhaseDraft(
   if (draft.value === snapshot.value && draft.edits === snapshot.edits) {
     drafts.delete(phaseId);
   } else {
+    draft.retyped = draft.value === snapshot.value;
     draft.base = snapshot.value;
     delete draft.keptBase;
   }
 }
 
 type HeldPhaseDraft = DetachedDraft<PhaseDraft["base"]> &
-  Pick<PhaseDraft, "keptBase" | "needsChoice">;
+  Pick<PhaseDraft, "keptBase" | "needsChoice" | "retyped">;
 
 interface PhaseFieldHandle {
   drafts: Map<string, PhaseDraft>;
@@ -180,7 +183,7 @@ export function usePhaseDraftRestore(options: {
             edited.current.has(`${field}:${activePhaseId}`) ||
             latest.current.fields[field].drafts.has(activePhaseId),
           restore: (held: HeldPhaseDraft) => {
-            const { value, base, keptBase, needsChoice } = held;
+            const { value, base, keptBase, needsChoice, retyped } = held;
             const { fields, markDirty } = latest.current;
             const { drafts, autoSave, show } = fields[field];
             drafts.set(activePhaseId, {
@@ -188,6 +191,7 @@ export function usePhaseDraftRestore(options: {
               base,
               keptBase,
               needsChoice,
+              retyped,
               reservation: { scheduled: autoSave.schedule() },
             });
             show(value!);

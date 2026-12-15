@@ -680,6 +680,61 @@ describe("段階の詳細欄の読み直し", () => {
       expect(persistedPhase.summaryOverride).toBe("元の入力");
     });
 
+    it.each([
+      { field: "概要", center: "none" },
+      { field: "本文", center: "none" },
+      { field: "概要", center: "mounted" },
+    ] as const)(
+      "再読み込みの一覧待ちに保持を選ぶと、$field が保存され開き直しても残る（中央: $center）",
+      async ({ field, center }) => {
+        const view = render(detail("details", center));
+        const body = field === "本文";
+        if (body) replaceRichText("手元の文");
+        else change(phaseSummary(), "手元の文");
+        const column = body ? "contentOverride" : "summaryOverride";
+        const mine = body ? JSON.stringify(richText().getJSON()) : "手元の文";
+        persistedPhase = {
+          ...initialPhase,
+          [column]: body ? doc("外の文") : "外の文",
+          version: 2,
+        };
+        sharedConflict();
+        const handoff = vi.fn(async () => {});
+        const unregister = registerStandaloneKeepMine(phaseKey, handoff);
+        try {
+          readPhases.mockClear();
+          const reload = holdNextPhaseRead();
+          await clickReload();
+          expect(reload.started).toHaveBeenCalledOnce();
+          expect(screen.getByTestId("external-edit-keep")).toBeEnabled();
+          await keep();
+          expect(readPhases).toHaveBeenCalledTimes(2);
+          await reload.release();
+          await advance(3000);
+
+          const expectKept = () => {
+            if (body) expect(richText().getText()).toBe("手元の文");
+            else expect(phaseSummary()).toHaveValue("手元の文");
+            expect(persistedPhase).toEqual({
+              ...initialPhase,
+              [column]: mine,
+              version: 3,
+            });
+            expect(screen.queryByTestId(conflictTestId)).toBeNull();
+            expect(isDirty(phaseKey)).toBe(false);
+          };
+          expectKept();
+          expect(handoff).toHaveBeenCalledTimes(center === "mounted" ? 1 : 0);
+          await act(async () => view.unmount());
+          render(detail("details", center));
+          await advance(3000);
+          expectKept();
+        } finally {
+          unregister();
+        }
+      },
+    );
+
     it("破棄の判定：二度目の読取りが先に失敗しても最初の成功で追記を捨てない", async () => {
       const first = holdDraftRead();
       render(detail());
@@ -2106,9 +2161,13 @@ describe("段階の詳細欄の読み直し", () => {
     });
 
     describe.each(["概要", "本文"])("%sの保存応答待ち", (field) => {
-      it.each(["追記の直後", "再読み込みを押した直後"])(
-        "%sに送った文に打ち直したら、開き直しても入力と帯を残す",
-        async (when) => {
+      it.each([
+        { when: "追記の直後", reopen: true },
+        { when: "再読み込みを押した直後", reopen: true },
+        { when: "追記の直後", reopen: false },
+      ])(
+        "$when に送った文に打ち直したら、入力と帯を残し保持で保存する（開き直し: $reopen）",
+        async ({ when, reopen }) => {
           const reply = gate();
           const write = vi.mocked(updatePhase).getMockImplementation()!;
           vi.mocked(updatePhase).mockImplementationOnce(async (...args) => {
@@ -2124,6 +2183,7 @@ describe("段階の詳細欄の読み直し", () => {
           edit("X");
           await advance(2000);
           expect(persistedPhase.version).toBe(2);
+          const mine = persistedPhase;
           const outside = {
             ...persistedPhase,
             ...(field === "概要"
@@ -2141,19 +2201,31 @@ describe("段階の詳細欄の読み直し", () => {
           await reply.open();
           await advance(3000);
 
-          const expectDraft = () => {
+          const expectX = () => {
             if (field === "概要") expect(phaseSummary()).toHaveValue("X");
             else expect(richText().getText()).toBe("X");
+          };
+          const expectDraft = () => {
+            expectX();
             expect(screen.getByTestId(conflictTestId)).toBeVisible();
             expect(isDirty(phaseKey)).toBe(true);
             expect(updatePhase).toHaveBeenCalledOnce();
             expect(persistedPhase).toEqual(outside);
           };
           expectDraft();
-          await act(async () => view.unmount());
-          render(detail());
+          if (reopen) {
+            await act(async () => view.unmount());
+            render(detail());
+            await advance(3000);
+            expectDraft();
+          }
+          await keep();
           await advance(3000);
-          expectDraft();
+          expectX();
+          expect(updatePhase).toHaveBeenCalledTimes(2);
+          expect(persistedPhase).toEqual({ ...mine, version: 4 });
+          expect(screen.queryByTestId(conflictTestId)).toBeNull();
+          expect(isDirty(phaseKey)).toBe(false);
         },
       );
     });
