@@ -38,7 +38,9 @@ import {
   prepareExternalWriteFeedStop,
 } from "@/application/project/projectRuntime";
 import {
+  advanceProjectLoadGeneration,
   getCurrentProjectId,
+  getProjectLoadGeneration,
   publishCurrentProjectId,
 } from "@/application/project/currentProjectAuthority";
 import type { LifecycleTransitionTrace } from "@/application/lifecycle/lifecycleTrace";
@@ -104,7 +106,6 @@ interface ProjectState {
   deleteProjectById: (projectId: string) => Promise<void>;
 }
 
-let loadProjectGeneration = 0;
 let projectStrictQuiescenceTail: Promise<void> = Promise.resolve();
 let projectLoadCommitTail: Promise<void> = Promise.resolve();
 let refreshProjectsGeneration = 0;
@@ -113,8 +114,7 @@ let lastNonLoadingProjectPresentation: {
   degradedParticipants: string[];
 } | null = null;
 const deletedProjectIds = new Set<string>();
-
-export const getProjectLoadGeneration = () => loadProjectGeneration;
+export { getProjectLoadGeneration };
 const isCurrentProjectLoad = (generation: number): boolean =>
   generation === getProjectLoadGeneration();
 
@@ -144,7 +144,7 @@ function capturePreviousProjectState(state: ProjectState) {
 
 /** Invalidates every async Project load/list refresh before a Workspace swap. */
 export function invalidateProjectLoadsForWorkspaceSwitch(): void {
-  loadProjectGeneration++;
+  advanceProjectLoadGeneration();
   refreshProjectsGeneration++;
   deletedProjectIds.clear();
   projectTimelapseLifecycle.invalidateForWorkspaceSwitch();
@@ -385,7 +385,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
           await flushProjectStrictQuiescence(quiescenceLease.transition);
           clearRetainedEditorRecoveryDraftsForScopeChange();
         }
-        const generation = ++loadProjectGeneration;
+        const generation = advanceProjectLoadGeneration();
         quiescenceLease.openTargetReadPhase();
         if (!isCurrentProjectLoad(generation)) return;
         const previousState = capturePreviousProjectState(get());
@@ -680,7 +680,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
         getCurrentProjectId(),
         getCurrentProjectId,
       );
-      const generation = ++loadProjectGeneration;
+      const generation = advanceProjectLoadGeneration();
       try {
         await flushProjectStrictQuiescence();
         quiescenceLease.openTargetReadPhase();
@@ -775,7 +775,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
         getCurrentProjectId(),
         getCurrentProjectId,
       );
-      const generation = ++loadProjectGeneration;
+      const generation = advanceProjectLoadGeneration();
       try {
         await flushProjectStrictQuiescence();
         quiescenceLease.openTargetReadPhase();

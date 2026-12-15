@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
 import type { useEditor } from "@tiptap/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
@@ -196,9 +197,10 @@ export function useEditorPaneDocumentLoad({
   const workspaceOpenRevision = useWorkspaceStore(
     (state) => state.workspaceOpenRevision,
   );
-  const workspaceSwitchInProgress = useWorkspaceStore(
-    (state) => state.workspaceSwitchInProgress,
-  );
+  const workspaceSwitch = useWorkspaceStore((state) => {
+    if (!state.workspaceSwitchInProgress) return null;
+    return state.workspaceLifecycleStatus === "transition" ? "native" : "local";
+  });
 
   const preserveCurrentLoadedDocumentRef = useRef<string | null>(null);
   // 失敗した文書の画面。editor に残る本文は、最後に読込みを確定した文書のもの。
@@ -222,8 +224,10 @@ export function useEditorPaneDocumentLoad({
     };
   }
 
-  // Load content when nodeId changes
-  useEffect(() => {
+  // 読み込み済みの文書は、切替の静止が拒まれただけでは読み直さない。
+  // 再登録で切替通知の写しを失効させないよう、切替中の印以外の依存をまとめる。
+  const committed = useRef(false);
+  const load = useCallback(() => {
     if (!editor || !nodeId) return;
 
     let cancelled = false;
@@ -245,15 +249,6 @@ export function useEditorPaneDocumentLoad({
         tree.projectId !== loadProjectId
       );
     };
-
-    // Let the post-switch render start the load against the new database. The
-    // dependency on workspaceSwitchInProgress guarantees this effect is
-    // retried once hydration has settled.
-    if (workspaceSwitchInProgress) {
-      return () => {
-        cancelled = true;
-      };
-    }
 
     const target = targetFromTab(contentType, nodeId, {
       tree: {
@@ -757,7 +752,10 @@ export function useEditorPaneDocumentLoad({
             );
           useExternalWriteStore.getState().shiftConflict(reloadedDocumentKey);
         }
-        if (!isLoadStale()) onStagedProseLoaded?.();
+        if (!isLoadStale()) {
+          onStagedProseLoaded?.();
+          committed.current = true;
+        }
       } catch (err) {
         if (!isLoadStale()) {
           if (!loadStarted) {
@@ -903,11 +901,8 @@ export function useEditorPaneDocumentLoad({
     effectiveInputScopeKey,
     externalReloadNonce,
     stagedProseReloadRef,
-    saveFinishedNonce,
     inputTargetProjectionKey,
     workspaceOpenRevision,
-    workspaceSwitchInProgress,
-    codexPhaseStructureKey,
     phaseResolutionSceneId,
     phaseSceneTimeIndex,
     phaseResolutionMode,
@@ -933,6 +928,36 @@ export function useEditorPaneDocumentLoad({
     setIsSceneContentLoading,
     setLoadedProjection,
     wasEmptyRef,
+  ]);
+
+  useEffect(() => {
+    committed.current = false;
+  }, [load, codexPhaseStructureKey, saveFinishedNonce]);
+
+  useEffect(() => {
+    // Let the post-switch render start the load against the new database. The
+    // dependency on workspaceSwitchInProgress guarantees an interrupted load is
+    // retried once hydration has settled. Only a local lease locks input itself.
+    if (
+      committed.current &&
+      (!workspaceSwitch ||
+        (workspaceSwitch === "local" &&
+          isQuiescenceLeaseActive("workspace-open")))
+    )
+      return;
+    committed.current = false;
+    if (workspaceSwitch) {
+      setIsSceneContentLoading(true);
+      setFailure(null);
+      return;
+    }
+    return load();
+  }, [
+    load,
+    codexPhaseStructureKey,
+    saveFinishedNonce,
+    workspaceSwitch,
+    setIsSceneContentLoading,
   ]);
 
   return failure?.nodeId === nodeId ? failure : null;

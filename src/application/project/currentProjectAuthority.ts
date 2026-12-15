@@ -1,6 +1,15 @@
 export const FALLBACK_PROJECT_ID = "default-project";
 
 let currentProjectId: string | null = null;
+let loadGeneration = 0;
+let projectRevision = 0;
+export const getProjectRevision = () => projectRevision;
+export const getProjectLoadGeneration = () => loadGeneration;
+export function advanceProjectLoadGeneration(): number {
+  projectRevision++;
+  return ++loadGeneration;
+}
+
 const projectChangeListeners = new Set<() => void>();
 
 export function subscribeCurrentProjectChange(listener: () => void) {
@@ -15,6 +24,7 @@ export function subscribeCurrentProjectChange(listener: () => void) {
  */
 export function publishCurrentProjectId(projectId: string | null): void {
   if (currentProjectId === projectId) return;
+  projectRevision++;
   currentProjectId = projectId;
   for (const listener of projectChangeListeners) listener();
 }
