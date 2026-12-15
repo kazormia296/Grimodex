@@ -106,6 +106,7 @@ export function GridFolderCard({
     id: `grid-folder-title:${folder.id}`,
     enabled: editingTitle,
     isDirty: () => editingTitleRef.current && titleController.dirty,
+    generation: () => titleController.generation,
     flush: commitTitleEdit,
     discard: cancelTitleEdit,
     recovery: () =>

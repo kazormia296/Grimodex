@@ -25,6 +25,7 @@ const failedWrites = new Map<
   string,
   { draft: WriteBackDraft; error: unknown }
 >();
+let draftGeneration = 0;
 const DEBOUNCE_MS = 500;
 const MAX_STRICT_DRAIN_ROUNDS = 50;
 
@@ -33,6 +34,7 @@ export function scheduleWriteBack(
   sourceUri: string,
   pmJson: string,
 ): void {
+  draftGeneration++;
   const existing = scheduledWrites.get(sceneId);
   if (existing) clearTimeout(existing.timer);
   failedWrites.delete(sceneId);
@@ -63,6 +65,7 @@ function hasPendingWriteBackForScenes(sceneIds: ReadonlySet<string>): boolean {
  * version without an older local write completing afterwards.
  */
 export async function cancelWriteBack(sceneId: string): Promise<void> {
+  if (hasPendingWriteBack(sceneId)) draftGeneration++;
   for (let round = 0; round < MAX_STRICT_DRAIN_ROUNDS; round++) {
     const scheduled = scheduledWrites.get(sceneId);
     if (scheduled) {
@@ -246,6 +249,7 @@ registerQuiescenceProvider({
   id: createQuiescenceProviderId("external-file-write-back"),
   stage: "external-write-back",
   flush: flushAllWriteBacksStrict,
+  generation: () => draftGeneration,
   recovery: () =>
     [...failedWrites.entries()].map(([sceneId, { draft }]) => ({
       kind: "external-write-back",

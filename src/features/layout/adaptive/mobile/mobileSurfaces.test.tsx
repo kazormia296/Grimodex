@@ -123,56 +123,89 @@ describe("phone surfaces", () => {
     expect(onClearSelection).toHaveBeenCalledOnce();
   });
 
-  it("edits the minimum safe Codex fields and saves them explicitly", async () => {
-    const onSaveEntry = vi.fn().mockResolvedValue({
-      status: "saved",
-      seen: { version: 2, type: "location", summary: "New summary" },
-    });
+  function openCodexForm() {
+    const seen = { version: 1, type: "character", summary: "主人公" };
+    type SaveEntry = NonNullable<
+      React.ComponentProps<typeof PhoneCodexNavigator>["onSaveEntry"]
+    >;
+    const onSaveEntry = vi.fn<SaveEntry>(async (_, edits, base) => ({
+      status: "saved" as const,
+      seen: { ...base, ...edits, version: base.version + 1 },
+    }));
     render(
       <PhoneCodexNavigator
-        {...({
-          entries: [
-            {
-              version: 1,
-              id: "e1",
-              name: "葵",
-              type: "character",
-              summary: "主人公",
-            },
-          ],
-          entryTypes: [
-            { value: "character", label: "Character" },
-            { value: "location", label: "Location" },
-          ],
-          selectedEntryId: "e1",
-          onSaveEntry,
-        } as React.ComponentProps<typeof PhoneCodexNavigator>)}
+        entries={[{ ...seen, id: "e1", name: "葵" }]}
+        entryTypes={[
+          { value: "character", label: "Character" },
+          { value: "location", label: "Location" },
+        ]}
+        selectedEntryId="e1"
+        onSaveEntry={onSaveEntry}
       />,
     );
+    const type = screen.getByRole("combobox", { name: "Type" });
+    const summary = screen.getByRole("textbox", { name: "Summary" });
+    const save = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await screen.findByRole("button", { name: "Save" });
+    };
+    return { type, summary, save, onSaveEntry, seen };
+  }
 
-    fireEvent.change(screen.getByRole("combobox", { name: "Type" }), {
-      target: { value: "location" },
-    });
-    fireEvent.change(screen.getByRole("textbox", { name: "Summary" }), {
-      target: { value: "  New summary  " },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  it("未編集のときも、種別だけ変えて元に戻したときも保存しない", async () => {
+    const { type, save, onSaveEntry } = openCodexForm();
+    await save();
+    expect(onSaveEntry).not.toHaveBeenCalled();
+    fireEvent.change(type, { target: { value: "location" } });
+    fireEvent.change(type, { target: { value: "character" } });
+    await save();
+    expect(onSaveEntry).not.toHaveBeenCalled();
+  });
 
-    await waitFor(() => {
-      expect(onSaveEntry).toHaveBeenCalledWith(
-        "e1",
-        { type: "location", summary: "New summary" },
-        { version: 1, type: "character", summary: "主人公" },
-        false,
-      );
-    });
-    expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
-    expect(screen.getByRole("combobox", { name: "Type" })).toHaveValue(
-      "location",
+  it("失敗後に直近の保存値へ戻すと再送せず失敗表示を消す", async () => {
+    const { type, save, onSaveEntry } = openCodexForm();
+    fireEvent.change(type, { target: { value: "location" } });
+    await save();
+    onSaveEntry.mockResolvedValueOnce({ status: "failed" });
+    fireEvent.change(type, { target: { value: "character" } });
+    await save();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    fireEvent.change(type, { target: { value: "location" } });
+    await save();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(onSaveEntry).toHaveBeenCalledTimes(2);
+  });
+
+  it("種別と概要を一緒に保存し、前後の空白と改行を残す", async () => {
+    const { type, summary, save, onSaveEntry, seen } = openCodexForm();
+    const value = "\n  New summary  \n";
+    fireEvent.change(type, { target: { value: "location" } });
+    fireEvent.change(summary, { target: { value } });
+    await save();
+    expect(onSaveEntry).toHaveBeenCalledExactlyOnceWith(
+      "e1",
+      { type: "location", summary: value },
+      seen,
+      false,
     );
-    expect(screen.getByRole("textbox", { name: "Summary" })).toHaveValue(
-      "New summary",
-    );
+    expect(type).toHaveValue("location");
+    expect(summary).toHaveValue(value);
+  });
+
+  it("概要を元に戻せば省き、空にすれば空文字を送り、保存済みなら再送しない", async () => {
+    const { type, summary, save, onSaveEntry } = openCodexForm();
+    fireEvent.change(summary, { target: { value: "甲" } });
+    fireEvent.change(summary, { target: { value: "主人公" } });
+    fireEvent.change(type, { target: { value: "location" } });
+    await save();
+    expect(onSaveEntry.mock.calls[0][1]).toStrictEqual({ type: "location" });
+    fireEvent.change(summary, { target: { value: "" } });
+    await save();
+    expect(onSaveEntry.mock.calls[1][1]).toStrictEqual({ summary: "" });
+    fireEvent.change(type, { target: { value: "character" } });
+    await save();
+    expect(onSaveEntry.mock.calls[2][1]).toStrictEqual({ type: "character" });
+    expect(summary).toHaveValue("");
   });
 
   it("keeps the Codex form and draft when saving returns failed", async () => {
@@ -246,6 +279,68 @@ describe("phone surfaces", () => {
       "再試行する要約",
     );
     expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
+  });
+
+  function renderCodexRow() {
+    const first = { version: 1, type: "character", summary: "主人公" };
+    const onSaveEntry = vi.fn().mockResolvedValue({ status: "failed" });
+    const form = (row: typeof first) => (
+      <PhoneCodexNavigator
+        selectedEntryId="e1"
+        entries={[{ id: "e1", name: "葵", ...row }]}
+        onSaveEntry={onSaveEntry}
+      />
+    );
+    const { rerender } = render(form(first));
+    const refresh = (row: typeof first) => rerender(form(row));
+    const summary = screen.getByRole("textbox");
+    return { first, onSaveEntry, refresh, summary };
+  }
+
+  it("未編集なら新しい行に追従し、古い行・同じ版・編集中の値の変更では基準を替えない", async () => {
+    const { first, onSaveEntry, refresh, summary } = renderCodexRow();
+    const latest = { version: 3, type: "location", summary: "港\r\n駅" };
+    const type = screen.getByRole("combobox");
+    refresh(latest);
+    expect(type).toHaveValue("location");
+    expect(summary).toHaveValue("港\n駅");
+    refresh(first);
+    refresh({ ...first, version: 3 });
+    expect(type).toHaveValue("location");
+    expect(summary).toHaveValue("港\n駅");
+    fireEvent.change(summary, { target: { value: "下書き" } });
+    refresh({ ...first, version: 4 });
+    expect(type).toHaveValue("location");
+    expect(summary).toHaveValue("下書き");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("alert");
+    expect(onSaveEntry).toHaveBeenCalledExactlyOnceWith(
+      "e1",
+      { summary: "下書き" },
+      latest,
+      false,
+    );
+  });
+
+  it("保存中と競合帯の表示中は同じ値の新版でも基準を替えない", async () => {
+    const { first, onSaveEntry, refresh, summary } = renderCodexRow();
+    onSaveEntry.mockResolvedValue({ status: "conflict" });
+    fireEvent.change(summary, { target: { value: "下書き" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    refresh({ ...first, version: 2 });
+    expect(summary).toBeDisabled();
+    await screen.findByRole("alert");
+    refresh({ ...first, version: 3 });
+    expect(summary).toHaveValue("下書き");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Keep my edits" }));
+    });
+    expect(onSaveEntry).toHaveBeenLastCalledWith(
+      "e1",
+      { summary: "下書き" },
+      first,
+      true,
+    );
   });
 
   it("does not discard a dirty Codex draft when the selected entry refreshes", () => {

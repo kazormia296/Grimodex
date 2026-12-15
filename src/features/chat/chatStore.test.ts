@@ -1,4 +1,14 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  onTestFinished,
+  vi,
+} from "vitest";
+import { useWorkspaceStore } from "@/features/workspace/store";
+import { generateSessionTitle } from "./chatContentGeneration";
 import {
   __discardPendingCompletedChatTurnsForTests,
   awaitChatComposerAuthority,
@@ -631,6 +641,61 @@ function installChatCaptureBridge(
     },
   });
   return invoke;
+}
+
+function disableProjectChat() {
+  useProjectStore.setState({
+    projects: [
+      {
+        id: "proj-1",
+        aiPolicy: JSON.stringify({
+          preset: "review-only",
+          toggles: { chat: false, bodyWrite: false, analysis: true },
+        }),
+      },
+    ] as never,
+  });
+}
+
+function observeSessionTitleIpc() {
+  const { activeWorkspacePath } = useWorkspaceStore.getState();
+  useWorkspaceStore.setState({
+    activeWorkspacePath: "/workspace/chat-store-test",
+  });
+  mockGenerateSessionTitle.mockImplementationOnce(generateSessionTitle);
+  const bridge = installChatCaptureBridge(async (command) => ({
+    ok: true,
+    value:
+      command === "send_chat_message"
+        ? {
+            blocks: [{ type: "text", content: "generated title" }],
+            stopReason: "end_turn",
+            inputTokens: 2,
+            outputTokens: 1,
+          }
+        : {},
+  }));
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+    useWorkspaceStore.setState({ activeWorkspacePath });
+  });
+  return async (allowed: boolean, fallback: string) => {
+    await vi.waitFor(() =>
+      expect(mockUpdateSessionTitleIfAutomatic).toHaveBeenCalledOnce(),
+    );
+    expect(
+      bridge.mock.calls.filter(
+        ([cmd, args]) =>
+          cmd === "send_chat_message" &&
+          (args?.auditContext as { pathId: string }).pathId === "session_title",
+      ),
+    ).toHaveLength(allowed ? 1 : 0);
+    expect(mockUpdateSessionTitleIfAutomatic).toHaveBeenCalledWith(
+      session1.id,
+      allowed ? "generated title" : fallback,
+    );
+    return bridge;
+  };
 }
 
 function captureAcceptedEnvelope(args?: Record<string, unknown>) {
@@ -4139,18 +4204,7 @@ describe("useChatStore", () => {
               path: "/workspace/other",
               openRevision: 2,
             });
-          if (cause === "policy")
-            useProjectStore.setState({
-              projects: [
-                {
-                  id: "proj-1",
-                  aiPolicy: JSON.stringify({
-                    preset: "review-only",
-                    toggles: { chat: false, bodyWrite: false, analysis: true },
-                  }),
-                },
-              ] as never,
-            });
+          if (cause === "policy") disableProjectChat();
           if (cause === "license")
             useLicenseStore.setState({
               licensingEnabled: true,
@@ -4159,8 +4213,13 @@ describe("useChatStore", () => {
           expect(cancel).toHaveBeenCalledExactlyOnceWith({
             turnId: start.mock.calls[0]![0].turnId,
           });
+          const checkTitle =
+            cause === "Stop" || cause === "policy" || cause === "license"
+              ? observeSessionTitleIpc()
+              : null;
           finish();
           await running;
+          await checkTitle?.(cause === "Stop", "observe the active turn");
           if (cause === "project" || cause === "workspace") {
             expect(mockAddMessage).not.toHaveBeenCalled();
             expect(
@@ -4311,6 +4370,29 @@ describe("useChatStore", () => {
       expect(useChatStore.getState().error).toBe(
         "chat session project mismatch",
       );
+    });
+
+    it("legacy stream の返答中に chat 禁止になったら自動題を送らない", async () => {
+      useProjectStore.setState({ currentProjectId: "proj-1" });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+      });
+      const started = deferred<StreamCallbacks>();
+      mockSendChatMessageStream.mockImplementationOnce(
+        async (_messages, _params, callbacks) => {
+          started.resolve(callbacks);
+          return () => {};
+        },
+      );
+      const running = useChatStore.getState().sendMessage("legacy question");
+      const stream = await started.promise;
+      stream.onTextDelta("legacy answer");
+      disableProjectChat();
+      const checkTitle = observeSessionTitleIpc();
+      stream.onDone({ stopReason: "end_turn" });
+      await running;
+      await checkTitle(false, "legacy question");
     });
 
     it("continues the turn after adopting its auto-created session", async () => {
@@ -6070,6 +6152,110 @@ describe("useChatStore", () => {
         mockAdvanceCodexHistoryRevision.mock.calls[0]?.[0].nextHistoryRevision,
       ).not.toBe(startPayload?.historyRevision);
       useAiSettingsStore.setState({ settings: null });
+    });
+
+    it.each([
+      ["policy", "during reply"],
+      ["license", "during reply"],
+      ["policy", "after title generation"],
+      ["license", "after title generation"],
+      ["allowed", "completed"],
+      ["allowed", "user stop"],
+    ])("Codex title IPC: %s / %s", async (cause, timing) => {
+      const { useLicenseStore } = await import("@/features/license/store");
+      const { useSettingsStore } =
+        await import("@/features/settings/settingsStore");
+      onTestFinished(registerChatTurnContextFixture());
+      const actual = await vi.importActual<typeof codexAppApi>("./codexAppApi");
+      const sync = vi.mocked(codexAppApi.setCodexSessionThreadName);
+      sync.mockImplementationOnce(actual.setCodexSessionThreadName);
+      const previousLicense = useLicenseStore.getState();
+      const { cache } = useSettingsStore.getState();
+      const { settings } = useAiSettingsStore.getState();
+      onTestFinished(() => {
+        useLicenseStore.setState(previousLicense);
+        useSettingsStore.setState({ cache });
+        useAiSettingsStore.setState({ settings });
+      });
+      useSettingsStore.setState({
+        cache: {
+          ...cache,
+          "aiModel.role.cheap": "gpt-4o-mini",
+          "aiModel.roleProviders": JSON.stringify({
+            cheap: { provider: "openai" },
+          }),
+        },
+      });
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "cli",
+          model: "gpt-5",
+          cli: {
+            kind: "codex",
+            binaryPath: "/usr/bin/codex",
+            model: "gpt-5",
+            codexTransport: "app-server",
+          },
+        },
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        ragEnabled: false,
+      });
+      const revoke = () => {
+        if (cause === "policy") disableProjectChat();
+        if (cause === "license")
+          useLicenseStore.setState({
+            licensingEnabled: true,
+            status: "revoked",
+          });
+      };
+      const checkTitle = observeSessionTitleIpc();
+      mockUpdateSessionTitleIfAutomatic.mockImplementationOnce(async () => {
+        if (timing === "after title generation") revoke();
+        return true;
+      });
+      mockSendCodexAppTurn.mockImplementationOnce(
+        async (_payload, callbacks) => {
+          callbacks.onTextDelta("Codex response");
+          if (timing === "during reply") revoke();
+          if (timing === "user stop") useChatStore.getState().stopGeneration();
+          else callbacks.onDone({ stopReason: "completed" });
+          return () => {};
+        },
+      );
+
+      const question = "Codex question longer than thirty characters";
+      await useChatStore.getState().sendMessage(question);
+      const generated = timing !== "during reply";
+      const bridge = await checkTitle(generated, question.slice(0, 30));
+      if (generated) {
+        expect(bridge).toHaveBeenCalledWith(
+          "send_chat_message",
+          expect.objectContaining({ provider: "openai", model: "gpt-4o-mini" }),
+        );
+      }
+      // The store starts sync without awaiting it. Wait for the real IPC decision.
+      await vi.waitFor(() =>
+        expect(sync.mock.settledResults[0]?.type).toBe("fulfilled"),
+      );
+      expect(useChatStore.getState().sessions[0]?.title).toBe(
+        generated ? "generated title" : question.slice(0, 30),
+      );
+      const names = bridge.mock.calls.filter(
+        ([cmd]) => cmd === "codex_app_set_thread_name",
+      );
+      expect(names).toHaveLength(cause === "allowed" ? 1 : 0);
+      if (cause === "allowed") {
+        expect(names[0]?.[1]).toEqual({
+          projectId: "proj-1",
+          sessionId: session1.id,
+          expectedWorkspacePath: "/workspace/chat-store-test",
+          name: "generated title",
+        });
+      }
     });
 
     it("does not publish a generated title after a manual rename wins during Codex generation", async () => {

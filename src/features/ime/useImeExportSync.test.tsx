@@ -61,6 +61,7 @@ vi.mock("./api", () => ({
   clearImeExports: (...args: unknown[]) => clearImeExportsMock(...args),
 }));
 
+import { prepareDiscard } from "@/lib/closePreparation";
 import { useImeExportSync } from "./useImeExportSync";
 import {
   getCurrentImeWorkspaceIdentity,
@@ -99,6 +100,55 @@ describe("useImeExportSync", () => {
     refreshImeExportMock.mockReset().mockResolvedValue({});
     setActiveImeProjectMock.mockReset().mockResolvedValue({});
     clearImeExportsMock.mockReset().mockResolvedValue(undefined);
+  });
+
+  it("破棄の準備は本体の IME 解除を待ち、focus で再開せず、取消で同じ束縛に戻す", async () => {
+    const { unmount } = renderHook(() => useImeExportSync());
+    await waitFor(() =>
+      expect(setActiveImeProjectMock).toHaveBeenCalledTimes(2),
+    );
+    const abort = new AbortController();
+    let resolve!: () => void;
+    setActiveImeProjectMock.mockClear().mockReturnValueOnce(
+      new Promise<void>((done) => {
+        resolve = done;
+      }).then(() => ({ activeProjectId: null })),
+    );
+    const ready = vi.fn();
+    const preparing = prepareDiscard(abort.signal).then(ready);
+    expect(setActiveImeProjectMock).toHaveBeenCalledExactlyOnceWith(null);
+    window.dispatchEvent(new Event("focus"));
+    await Promise.resolve();
+    expect(ready).not.toHaveBeenCalled();
+    expect(setActiveImeProjectMock).toHaveBeenCalledExactlyOnceWith(null);
+    resolve();
+    await preparing;
+    expect(ready.mock.calls[0][0]()).toBe(true);
+    abort.abort();
+    await waitFor(() =>
+      expect(setActiveImeProjectMock).toHaveBeenLastCalledWith("p1", {
+        path: "/workspaces/a",
+        openRevision: 1,
+      }),
+    );
+    unmount();
+  });
+
+  it("IME がまだ有効なら破棄を拒否し、束縛が違えば取消でも旧作品に戻さない", async () => {
+    const { unmount } = renderHook(() => useImeExportSync());
+    await waitFor(() =>
+      expect(setActiveImeProjectMock).toHaveBeenCalledTimes(2),
+    );
+    setActiveImeProjectMock
+      .mockClear()
+      .mockResolvedValueOnce({ activeProjectId: "p1" });
+    const abort = new AbortController();
+    const check = await prepareDiscard(abort.signal);
+    expect(check()).toBe(false);
+    setCurrentImeWorkspaceIdentity({ path: "/workspaces/a", openRevision: 2 });
+    abort.abort();
+    expect(setActiveImeProjectMock).toHaveBeenCalledExactlyOnceWith(null);
+    unmount();
   });
 
   it("refreshes before activating a Japanese project", async () => {

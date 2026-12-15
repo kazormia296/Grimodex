@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 
 interface Seen {
   version: number;
@@ -22,8 +23,15 @@ export interface PhoneCodexEntryType {
 }
 
 export interface PhoneCodexEntryEdits {
-  type: string;
-  summary: string;
+  type?: string;
+  summary?: string;
+}
+
+function draftEdits(seen: Seen, type: string, summary: string) {
+  const edits: PhoneCodexEntryEdits = {};
+  if (type !== seen.type) edits.type = type;
+  if (summary !== summaryDisplay(seen.summary)) edits.summary = summary;
+  return edits.type === undefined && edits.summary === undefined ? null : edits;
 }
 
 interface Props {
@@ -84,7 +92,7 @@ export function PhoneCodexNavigator({
     setSeen(current && seenOf(current));
     setConflict(false);
     setTypeDraft(current?.type ?? "");
-    setSummaryDraft(current?.summary ?? "");
+    setSummaryDraft(summaryDisplay(current?.summary));
     setSaving(false);
     setSaveError(false);
     return () => {
@@ -92,32 +100,53 @@ export function PhoneCodexNavigator({
     };
   }, [selectedId]);
 
+  // 次の入力までに、欄の表示と保存基準の版を一緒に更新する。
+  useLayoutEffect(() => {
+    if (
+      selected &&
+      seen &&
+      selected.version > seen.version &&
+      !saving &&
+      !conflict
+    ) {
+      // 表示上は同じでも、改行や出典が変わっていれば編集中の基準を進めない。
+      if (
+        selected.type !== seen.type ||
+        (selected.summary ?? "") !== (seen.summary ?? "")
+      ) {
+        if (draftEdits(seen, typeDraft, summaryDraft)) return;
+        setTypeDraft(selected.type);
+        setSummaryDraft(summaryDisplay(selected.summary));
+      }
+      setSeen(seenOf(selected));
+    }
+  }, [selected, seen, saving, conflict, typeDraft, summaryDraft]);
+
   const saveEdits = async (action: "save" | "keep" | "reload" = "save") => {
     if (!selected || !seen || !onSaveEntry || savingRef.current) return;
     if (readOnly && action !== "reload") return;
     if (conflict && action === "save") return;
     const entryId = selected.id;
-    const edits = {
-      type: typeDraft,
-      summary: summaryDraft.trim(),
-    };
+    setSaveError(false);
+    const edits =
+      action === "reload" ? null : draftEdits(seen, typeDraft, summaryDraft);
+    if (!edits && action === "save") return;
     const requestGeneration = saveGenerationRef.current + 1;
     saveGenerationRef.current = requestGeneration;
     savingRef.current = true;
     setSaving(true);
-    setReloading(action === "reload");
-    setSaveError(false);
+    setReloading(!edits);
     const isCurrent = () =>
       saveGenerationRef.current === requestGeneration &&
       selectedIdRef.current === entryId;
     try {
-      if (action === "reload") {
+      if (!edits) {
         const row = await onLoadEntry?.(entryId);
         if (!isCurrent()) return;
         if (!row) return setSaveError(true);
         setSeen(seenOf(row));
         setTypeDraft(row.type);
-        setSummaryDraft(row.summary ?? "");
+        setSummaryDraft(summaryDisplay(row.summary));
         setConflict(false);
         return;
       }
@@ -127,8 +156,8 @@ export function PhoneCodexNavigator({
       if (result.status === "failed") return setSaveError(true);
       setSeen(result.seen);
       setConflict(false);
-      setTypeDraft(edits.type);
-      setSummaryDraft(edits.summary);
+      setTypeDraft(edits.type ?? result.seen.type);
+      setSummaryDraft(edits.summary ?? summaryDisplay(result.seen.summary));
     } catch {
       if (isCurrent()) setSaveError(true);
     } finally {

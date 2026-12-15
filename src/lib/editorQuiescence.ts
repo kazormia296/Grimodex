@@ -4,14 +4,19 @@
  * while still making unresolved editor buffers part of the quiesce contract.
  */
 let unresolvedEditorChanges = false;
+let unresolvedMatrixBeatDrafts = false;
 const pendingEditorWrites = new Set<Promise<unknown>>();
 
 export function setUnresolvedEditorChanges(value: boolean): void {
   unresolvedEditorChanges = value;
 }
 
+export function setUnresolvedMatrixBeatDrafts(value: boolean): void {
+  unresolvedMatrixBeatDrafts = value;
+}
+
 export function hasUnresolvedEditorChanges(): boolean {
-  return unresolvedEditorChanges;
+  return unresolvedEditorChanges || unresolvedMatrixBeatDrafts;
 }
 
 /** Track a non-debounced editor write so workspace quiesce can await it. */

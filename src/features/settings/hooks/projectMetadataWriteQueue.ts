@@ -80,6 +80,7 @@ interface ProjectMetadataWriteLane {
 const lanesByKey = new Map<string, ProjectMetadataWriteLane>();
 /** 再試行に残さなかった失敗。実行中の flush に 1 回だけ伝える。 */
 let unretriedFailures: unknown[] = [];
+let draftGeneration = 0;
 function patchFields(patch: ProjectMetadataPatch): QueueField[] {
   return Object.keys(patch) as QueueField[];
 }
@@ -445,6 +446,7 @@ function schedule(
   ].join("\u0000");
   const lane = getLane(key, options.projectId);
   lane.offRetriesLeft = AI_POLICY_OFF_RETRIES;
+  draftGeneration++;
   const generation = (lane.latestGenerationByField.get(field) ?? 0) + 1;
   lane.latestGenerationByField.set(field, generation);
   // 失敗して残っているオフの操作は、別のトグルの変更で捨てない。
@@ -536,6 +538,7 @@ export async function flushProjectMetadataWrites(): Promise<void> {
 }
 
 function discardProjectMetadataWrites(): void {
+  if (lanesByKey.size) draftGeneration++;
   for (const lane of lanesByKey.values()) {
     if (lane.timer) clearTimeout(lane.timer);
   }
@@ -548,6 +551,7 @@ registerQuiescenceProvider({
   stage: "scoped-mutations",
   flush: flushProjectMetadataWrites,
   discard: discardProjectMetadataWrites,
+  generation: () => draftGeneration,
   recovery: () =>
     [...lanesByKey.values()].flatMap((lane) => {
       const failed = lane.failed

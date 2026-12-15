@@ -339,7 +339,7 @@ export const IPC = {
   closeReply: "grim:close-reply",
   /**
    * renderer → main: onCloseRequested ハンドラ登録数の通知（payload: number）。
-   * §6.4 手順 4（ハンドラ未登録の窓 — 起動直後など — は即 close）の判定に使う。
+   * 未登録や担当の交替では終了を通さない。
    */
   closeHandlerChanged: "grim:close-handler-changed",
   dialogOpenFolder: "grim:dialog-open-folder",
@@ -359,30 +359,42 @@ export const IPC = {
   panelExists: "grim:panel-exists-by-label",
 } as const;
 
-export interface CloseRequest {
-  requestId: number;
-  phase: "request";
-}
+export type CloseRequest =
+  | { requestId: number; phase: "request" | "continue" | "cancel" }
+  | { requestId: number; phase: "final"; discard: boolean };
+export type CloseReply = CloseRequest & { veto: boolean };
+export type CloseControl =
+  | { requestId: number; phase: "continue"; discard: boolean }
+  | { requestId: number; phase: "cancel" };
 
-export interface CloseReply extends CloseRequest {
-  veto: boolean;
+function isCloseMessage(value: unknown, control: boolean): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const message = value as Record<string, unknown>;
+  const { requestId, phase } = message;
+  const keys = Object.keys(message);
+  const needsChoice = phase === (control ? "continue" : "final");
+  return (
+    keys.includes("requestId") &&
+    typeof requestId === "number" &&
+    Number.isSafeInteger(requestId) &&
+    requestId > 0 &&
+    keys.includes("phase") &&
+    (phase === "cancel" ||
+      phase === "continue" ||
+      (!control && (phase === "request" || phase === "final"))) &&
+    (control || (keys.includes("veto") && typeof message.veto === "boolean")) &&
+    (!needsChoice ||
+      (keys.includes("discard") && typeof message.discard === "boolean")) &&
+    keys.length === (control ? 2 : 3) + Number(needsChoice)
+  );
 }
 
 export function isCloseReply(value: unknown): value is CloseReply {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const reply = value as Record<string, unknown>;
-  const keys = Object.keys(reply);
-  return (
-    keys.length === 3 &&
-    keys.includes("requestId") &&
-    keys.includes("phase") &&
-    keys.includes("veto") &&
-    typeof reply.requestId === "number" &&
-    Number.isSafeInteger(reply.requestId) &&
-    reply.requestId > 0 &&
-    reply.phase === "request" &&
-    typeof reply.veto === "boolean"
-  );
+  return isCloseMessage(value, false);
+}
+
+export function isCloseControl(value: unknown): value is CloseControl {
+  return isCloseMessage(value, true);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

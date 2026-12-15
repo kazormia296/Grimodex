@@ -1,6 +1,8 @@
 import { buildThinkingParams, getEffortForTask } from "./agent/modelLimits";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { requireAuditProjectId } from "@/features/ai-audit/projectScope";
+import { isAiFeatureBlockedByPolicy } from "@/features/ai-policy/policyGuard";
+import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import {
   isCurrentSynopsisOwner,
   type SynopsisContentOwner,
@@ -95,6 +97,13 @@ export async function generateSessionTitle(
   projectId?: string | null,
 ): Promise<string | null> {
   try {
+    const titleProjectId = requireAuditProjectId(
+      projectId ?? useTreeStore.getState().projectId,
+    );
+    const allow = () =>
+      !isAiFeatureBlockedByPolicy("chat", titleProjectId) &&
+      !isWriteRestrictedByLicense();
+    if (!allow()) return null;
     const { invokeSingleShotChat } = await loadSingleShotTransport();
     // 機能別モデル: session_title ロールが設定されていればそれを使い、未設定なら
     // 呼び出し側が渡した既定モデル(model)へフォールバック（thinking/usage 表示用）。
@@ -129,10 +138,9 @@ export async function generateSessionTitle(
         endpointId: ov.endpointId,
       },
       {
-        projectId: requireAuditProjectId(
-          projectId ?? useTreeStore.getState().projectId,
-        ),
+        projectId: titleProjectId,
         pathId: "session_title",
+        ipcDispatchGuard: { allow, cancellationReason: "send-authority-lost" },
       },
     );
     void recordAiUsage({

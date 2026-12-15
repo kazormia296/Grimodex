@@ -1601,7 +1601,7 @@ mod tests {
     use super::super::narrative_extraction::maintenance_runtime::SCAN_IMPORT_STATE_KEY;
     use super::*;
     use grimodex_core::codex_state_storage::{
-        has_v56_codex_state_storage, CODEX_STATE_CAPTURES, CODEX_STATE_CHANGES, CODEX_STATE_V56_DDL,
+        has_v56_codex_state_storage, CODEX_STATE_CAPTURES, CODEX_STATE_CHANGES,
     };
     use std::collections::BTreeSet;
     use std::path::PathBuf;
@@ -4866,15 +4866,13 @@ mod tests {
     }
 
     fn codex_state_history_db() -> anyhow::Result<Database> {
-        let db = test_db();
+        let db = crate::test_support::fresh_migrated_memory()?;
         db.with_conn(|conn| {
             conn.execute_batch(
-                "CREATE TABLE codex_entries(id TEXT PRIMARY KEY);
-                 CREATE TABLE projects(id TEXT PRIMARY KEY);
-                 INSERT INTO codex_entries VALUES ('entry');
-                 INSERT INTO projects VALUES ('project');",
+                "INSERT INTO projects(id) VALUES ('project');
+                 INSERT INTO codex_entries(id, project_id, type, name)
+                 VALUES ('entry', 'project', 'character', 'entry');",
             )?;
-            conn.execute_batch(CODEX_STATE_V56_DDL)?;
             Ok(())
         })?;
         db.execute(
@@ -4888,6 +4886,30 @@ mod tests {
             "run",
         )?;
         Ok(db)
+    }
+
+    #[test]
+    fn codex_state_history_cascades_by_entry_and_project() -> anyhow::Result<()> {
+        use crate::domain_writes::{project_delete, ProjectDeletePayload};
+        for delete_entry in [false, true] {
+            let db = codex_state_history_db()?;
+            if delete_entry {
+                db.execute("DELETE FROM codex_entries WHERE id='entry'", &[], "run")?;
+            } else {
+                project_delete(
+                    &db,
+                    ProjectDeletePayload {
+                        project_id: "project".into(),
+                    },
+                )?;
+            }
+            assert!(db
+                .execute("SELECT * FROM codex_state_changes", &[], "all")?
+                .is_empty());
+            let captures = db.execute("SELECT * FROM codex_state_captures", &[], "all")?;
+            assert_eq!(captures.len(), usize::from(delete_entry));
+        }
+        Ok(())
     }
 
     #[test]
@@ -5972,8 +5994,10 @@ mod tests {
             .iter()
             .filter(|table| is_read_open_table(table.name))
             .count();
-        assert_eq!((closed, read_open), (45, 58));
+        assert_eq!((closed, read_open), (47, 58));
         for name in [
+            CODEX_STATE_CHANGES,
+            CODEX_STATE_CAPTURES,
             "agent_run_interactions",
             "agent_runs",
             "chronicle_date_migration_events",

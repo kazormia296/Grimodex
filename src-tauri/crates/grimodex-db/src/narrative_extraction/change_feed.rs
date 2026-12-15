@@ -371,9 +371,35 @@ fn latest_restore_marker_sequence(
     conn: &Connection,
     project_id: &str,
 ) -> anyhow::Result<Option<i64>> {
-    Ok(conn
-        .query_row(
-            "SELECT t.source_change_event_sequence
+    latest_restore_sequence(conn, project_id, false)
+}
+
+pub(crate) fn latest_codex_restore_sequence(
+    conn: &Connection,
+    project_id: &str,
+) -> anyhow::Result<Option<i64>> {
+    latest_restore_sequence(conn, project_id, true)
+}
+
+fn latest_restore_sequence(
+    conn: &Connection,
+    project_id: &str,
+    codex_only: bool,
+) -> anyhow::Result<Option<i64>> {
+    use crate::project_snapshots::RestoreScope;
+
+    #[derive(Deserialize)]
+    struct RestorePayload {
+        scopes: Vec<RestoreScope>,
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT t.source_change_event_sequence,
+                CASE WHEN ?4 THEN (
+                    SELECT payload FROM change_events e
+                     WHERE e.project_id = t.project_id AND e.event_uid = t.source_change_event_uid
+                       AND e.sequence = t.source_change_event_sequence
+                ) END
                FROM narrative_change_transactions t
               WHERE t.project_id = ?1
                 AND t.origin = ?2
@@ -386,16 +412,26 @@ fn latest_restore_marker_sequence(
                        AND json_extract(m.object_key_json, '$.kind') = 'project'
                        AND json_extract(m.structural_impact_json, '$.event')
                            = 'project-restored')
-              ORDER BY t.source_change_event_sequence DESC
-              LIMIT 1",
-            params![
-                project_id,
-                NarrativeChangeOrigin::Restore.as_str(),
-                SNAPSHOT_RESTORE_SOURCE_DOMAIN
-            ],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?)
+              ORDER BY t.source_change_event_sequence DESC",
+    )?;
+    let mut markers = stmt.query(params![
+        project_id,
+        NarrativeChangeOrigin::Restore.as_str(),
+        SNAPSHOT_RESTORE_SOURCE_DOMAIN,
+        codex_only,
+    ])?;
+    while let Some(marker) = markers.next()? {
+        // 出典の補完だけは、元のイベントから Codex が対象外と分かる復元を飛ばす。
+        let payload: Option<String> = marker.get(1)?;
+        if payload.as_deref()
+            .and_then(|raw| serde_json::from_str::<RestorePayload>(raw).ok())
+            .is_some_and(|p| !p.scopes.is_empty() && !p.scopes.contains(&RestoreScope::Codex))
+        {
+            continue;
+        }
+        return Ok(Some(marker.get(0)?));
+    }
+    Ok(None)
 }
 
 /// True when the project has a snapshot restore whose canonical sequence is
@@ -1599,9 +1635,12 @@ pub(crate) fn canonical_scene_storage_with_admission(
 /// lazy-load re-anchoring path stays byte-for-byte consistent with the text
 /// impact digests computed here.
 pub(crate) fn scene_canonical_text(storage: &str) -> String {
-    let Ok(document) = serde_json::from_str::<Value>(storage) else {
-        return storage.to_string();
-    };
+    try_scene_canonical_text(storage).unwrap_or_else(|| storage.to_string())
+}
+
+/// Quote verification must not search the legacy storage fallback.
+pub(super) fn try_scene_canonical_text(storage: &str) -> Option<String> {
+    let document = serde_json::from_str::<Value>(storage).ok()?;
     let mut output = String::new();
     let result: Result<(), std::convert::Infallible> = collect_canonical_blocks(
         &document,
@@ -1613,7 +1652,7 @@ pub(crate) fn scene_canonical_text(storage: &str) -> String {
         &mut || Ok(()),
     );
     match result {
-        Ok(()) => output,
+        Ok(()) => Some(output),
         Err(never) => match never {},
     }
 }
