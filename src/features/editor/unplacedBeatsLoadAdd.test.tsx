@@ -1159,7 +1159,8 @@ describe.each(["central", "linear"] as const)(
       db.row.unplacedBeatsDoc = "{";
       reload();
       await waitFor(() => expect(getUnplacedBeatBasis(ID)).toBeUndefined());
-      expect(current()).toEqual([]);
+      // 読めない列は読込みを見送るので（#1843）、置き場は前の中身のまま。基点だけを消す。
+      expect(current()).toEqual([saved]);
     });
   },
 );
