@@ -5,7 +5,8 @@ use grimodex_core::state_change::{
     valid_state_id, InvalidStateChange, Occurrence, StateChange, StateValue,
 };
 use rusqlite::types::ValueRef;
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 const MAX_STATE_JSON_BYTES: usize = 64 * 1024;
@@ -402,6 +403,8 @@ struct HistoryCursor {
     project_id: String,
     entry_id: String,
     position: Position,
+    /// 読んだ時の並びの指紋。続きを読む時に今の指紋と比べる。
+    fingerprint: String,
 }
 
 /// 続きの位置。場面は ID で持ち、順位は呼び出しごとに読む順から引き直す。
@@ -423,6 +426,8 @@ enum HistoryReadError {
     MissingEntry,
     WrongProject,
     InvalidCursor,
+    /// 続きを読む時、読んだ時から並びが変わっている（続きの位置が当てにならない）。
+    StaleCursor,
     Unknown,
 }
 
@@ -502,6 +507,33 @@ impl Position {
     }
 }
 
+impl SortKey {
+    /// 指紋に入れる並びの鍵（属性・場面・位置）。読めた行の鍵にだけ使う。
+    fn push_order(&self, out: &mut Vec<u8>) {
+        if let SortKey::Placed {
+            facet_key, slot, ..
+        } = self
+        {
+            push_field(out, facet_key.as_bytes());
+            match slot {
+                Slot::InReadingOrder { rank, start_utf16 } => {
+                    push_field(out, b"r");
+                    push_field(out, rank.to_string().as_bytes());
+                    push_field(out, start_utf16.to_string().as_bytes());
+                }
+                Slot::OutsideReadingOrder {
+                    scene_id,
+                    start_utf16,
+                } => {
+                    push_field(out, b"s");
+                    push_field(out, scene_id.as_bytes());
+                    push_field(out, start_utf16.to_string().as_bytes());
+                }
+            }
+        }
+    }
+}
+
 /// 現在の根拠（current_index が指す初出か別名）。
 fn current_evidence(state: &StateChange) -> Result<&Occurrence, InvalidStateChange> {
     match usize::from(state.current_index) {
@@ -521,6 +553,43 @@ fn scene_ranks(tx: &Transaction<'_>, project_id: &str) -> Result<SceneRanks, His
     Ok(ranks)
 }
 
+/// 並びの指紋の入力の版。入力の形を変えたら上げる。
+const ORDER_FINGERPRINT_VERSION: &str = "state-history-order-v1";
+
+/// 指紋の字を、長さ（8 バイトの big endian）つきで足す。字の境目を曖昧にしない。
+fn push_field(out: &mut Vec<u8>, field: &[u8]) {
+    out.extend_from_slice(&(field.len() as u64).to_be_bytes());
+    out.extend_from_slice(field);
+}
+
+/// 並びの指紋。版・削除の表示の切替・生きている場面の読む順（順位の昇順）・項目の全行（番号の昇順）を、
+/// 長さつきの正準のバイト列にして SHA-256 の 16 進にする。同じ DB の状態なら同じ値になる。
+fn order_fingerprint(
+    include_deleted: bool,
+    ranks: &SceneRanks,
+    mut rows: Vec<(String, Vec<u8>)>,
+) -> String {
+    let mut scenes: Vec<(usize, &str)> = ranks
+        .iter()
+        .map(|(scene, &rank)| (rank, scene.as_str()))
+        .collect();
+    scenes.sort_unstable();
+    rows.sort();
+    let mut out = Vec::new();
+    push_field(&mut out, ORDER_FINGERPRINT_VERSION.as_bytes());
+    push_field(&mut out, if include_deleted { b"1" } else { b"0" });
+    push_field(&mut out, scenes.len().to_string().as_bytes());
+    for (rank, scene) in scenes {
+        push_field(&mut out, rank.to_string().as_bytes());
+        push_field(&mut out, scene.as_bytes());
+    }
+    push_field(&mut out, rows.len().to_string().as_bytes());
+    for (_, bytes) in rows {
+        out.extend_from_slice(&bytes);
+    }
+    hex::encode(Sha256::digest(out))
+}
+
 /// 項目の変化を、属性 → 読む順 → 場面内の位置 → 番号の順に 1 頁読む（読み取りだけ）。
 /// 件数は 1〜100 に丸める。続きは前の頁の末尾の位置より後から読む。
 fn read_history_page(
@@ -538,9 +607,12 @@ fn read_history_page(
     let limit = limit.clamp(MIN_PAGE_LIMIT, MAX_PAGE_LIMIT);
     let ranks = scene_ranks(tx, project_id)?;
     let mut rows: Vec<(SortKey, Position, HistoryItem)> = Vec::new();
+    // 指紋の入力。削除の行も読めない行も含め、全行を除外より前に 1 つずつ記録する。
+    let mut order_rows: Vec<(String, Vec<u8>)> = Vec::new();
     scan_entry_rows::<HistoryReadError, _>(tx, entry_id, |raw| {
         // 番号が取れない行は、全体を読めないものとして拒む。
         let number = raw.change_id_text().ok_or(HistoryReadError::Unknown)?;
+        let stored_key = raw.occurrence_key.clone();
         let readable = raw.into_entry(entry_id).ok().and_then(|entry| {
             let scene_id = current_evidence(&entry.state).ok()?.scene_id.clone();
             let placement = match ranks.get(scene_id.as_str()) {
@@ -557,10 +629,17 @@ fn read_history_page(
         });
         match readable {
             Some((entry, position, placement)) => {
+                let key = position.sort_key(&ranks);
+                let mut bytes = Vec::new();
+                push_field(&mut bytes, number.as_bytes());
+                push_field(&mut bytes, entry.version.to_string().as_bytes());
+                push_field(&mut bytes, &stored_key);
+                push_field(&mut bytes, if entry.state.deleted { b"1" } else { b"0" });
+                key.push_order(&mut bytes);
+                order_rows.push((number, bytes));
                 if entry.state.deleted && !include_deleted {
                     return Ok(());
                 }
-                let key = position.sort_key(&ranks);
                 rows.push((
                     key,
                     position,
@@ -572,6 +651,10 @@ fn read_history_page(
             }
             None => {
                 // 属性も削除の印も分からないので、削除の除外には掛けず必ず返す。
+                let mut bytes = Vec::new();
+                push_field(&mut bytes, number.as_bytes());
+                push_field(&mut bytes, b"u");
+                order_rows.push((number.clone(), bytes));
                 let position = Position::Unreadable {
                     change_id: number.clone(),
                 };
@@ -581,6 +664,11 @@ fn read_history_page(
         }
         Ok(())
     })?;
+    let fingerprint = order_fingerprint(include_deleted, &ranks, order_rows);
+    // 続きは、読んだ時と並びが同じ時だけ読める。最初の頁は比べない（InvalidCursor の検査の後）。
+    if cursor.is_some_and(|after| after.fingerprint != fingerprint) {
+        return Err(HistoryReadError::StaleCursor);
+    }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     let start = cursor.map_or(0, |after| {
         let after = after.position.sort_key(&ranks);
@@ -591,6 +679,7 @@ fn read_history_page(
         project_id: project_id.into(),
         entry_id: entry_id.into(),
         position: rows[start + limit - 1].1.clone(),
+        fingerprint: fingerprint.clone(),
     });
     let items = rows
         .into_iter()
@@ -599,6 +688,20 @@ fn read_history_page(
         .map(|(_, _, item)| item)
         .collect();
     Ok(HistoryPage { items, next })
+}
+
+/// 取引を 1 つ開き、場面の順位と行の読みを同じ取引で行う（読み取りだけ）。
+#[allow(dead_code)] // I2（IPC）で呼ぶ。この単位は試験だけが呼ぶ。
+fn read_history_page_in_transaction(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+    include_deleted: bool,
+    cursor: Option<&HistoryCursor>,
+    limit: usize,
+) -> Result<HistoryPage, HistoryReadError> {
+    let tx = conn.unchecked_transaction()?;
+    read_history_page(&tx, project_id, entry_id, include_deleted, cursor, limit)
 }
 
 #[cfg(test)]
@@ -1651,5 +1754,152 @@ mod tests {
                 "{extra}"
             );
         }
+    }
+
+    /// 行ごとに場面が別の項目（頁の境界の試験に使う）。
+    fn paged_db(count: usize) -> rusqlite::Connection {
+        let rows: Vec<StateChangeRow> = (0..count)
+            .map(|n| {
+                let mut item = entry();
+                item.change_id = format!("change:{n:03}");
+                item.state.first = occ("role.current", &format!("s:{n:03}"), "q", "default");
+                stored(&item)
+            })
+            .collect();
+        history_with(&rows, "")
+    }
+
+    /// 1 頁目を読み、続きの位置を返す（続きがあることが前提）。
+    fn first_cursor(
+        db: &mut rusqlite::Connection,
+        include_deleted: bool,
+        limit: usize,
+    ) -> HistoryCursor {
+        read_page(db, "entry:1", include_deleted, None, limit)
+            .unwrap()
+            .next
+            .expect("more changes than one page")
+    }
+
+    /// 件数の境界（1・63・64・65・100・101 行）で、件数を変えて全頁を読んでも各行はちょうど 1 回ずつ返る。
+    #[test]
+    fn pages_at_the_edges_cover_every_change_once() {
+        for count in [1, 63, 64, 65, 100, 101] {
+            let mut db = paged_db(count);
+            let expected: Vec<String> = (0..count).map(|n| format!("change:{n:03}")).collect();
+            for limit in [1, 64, 100] {
+                let mut seen = walk(&mut db, true, limit);
+                seen.sort();
+                assert_eq!(seen, expected, "{count} changes, limit {limit}");
+            }
+        }
+    }
+
+    /// 版の変化は、表示する行でも表示しない（削除済みの）行でも、続きを止める。
+    #[test]
+    fn a_version_change_makes_a_continuation_stale_for_a_shown_or_hidden_row() {
+        for change_id in ["change:02", "change:07"] {
+            let mut db = reading_db();
+            let cursor = first_cursor(&mut db, false, 2);
+            assert!(read_page(&mut db, "entry:1", false, Some(&cursor), 2).is_ok());
+            db.execute_batch(&format!(
+                "PRAGMA query_only = OFF;
+                 UPDATE codex_state_changes SET version = version + 1 WHERE change_id = '{change_id}';
+                 PRAGMA query_only = ON;"
+            ))
+            .unwrap();
+            assert_eq!(
+                read_page(&mut db, "entry:1", false, Some(&cursor), 2),
+                Err(HistoryReadError::StaleCursor),
+                "{change_id}"
+            );
+        }
+    }
+
+    /// 読む順が変わると続きは止まる。最初の頁は比べないので、同じ変化の後でも読める。
+    #[test]
+    fn a_reading_order_change_makes_a_continuation_stale_but_not_the_first_page() {
+        let mut db = reading_db();
+        let cursor = first_cursor(&mut db, true, 2);
+        db.execute_batch(
+            "PRAGMA query_only = OFF;
+             UPDATE tree_nodes SET sort_order = 'a9' WHERE id = 's:1';
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        assert!(read_page(&mut db, "entry:1", true, None, 2).is_ok());
+        assert_eq!(
+            read_page(&mut db, "entry:1", true, Some(&cursor), 2),
+            Err(HistoryReadError::StaleCursor)
+        );
+    }
+
+    /// 削除の表示の切替は、どちら向きでも続きを止める（指紋に表示の切替を含むため）。
+    #[test]
+    fn the_deleted_switch_makes_a_continuation_stale_in_both_directions() {
+        let mut db = reading_db();
+        let shown = first_cursor(&mut db, true, 2);
+        let hidden = first_cursor(&mut db, false, 2);
+        assert_eq!(
+            read_page(&mut db, "entry:1", false, Some(&shown), 2),
+            Err(HistoryReadError::StaleCursor)
+        );
+        assert_eq!(
+            read_page(&mut db, "entry:1", true, Some(&hidden), 2),
+            Err(HistoryReadError::StaleCursor)
+        );
+    }
+
+    /// 別の作品の続きは、既存の検査で InvalidCursor になる（並びの比べ方より前）。
+    #[test]
+    fn a_cursor_from_another_project_is_invalid_not_stale() {
+        let mut db = reading_db();
+        let mut other = first_cursor(&mut db, true, 2);
+        other.project_id = "q".into();
+        assert_eq!(
+            read_page(&mut db, "entry:1", true, Some(&other), 2),
+            Err(HistoryReadError::InvalidCursor)
+        );
+    }
+
+    /// reading_db を include_deleted = true で 1 頁読んだ続きの指紋。入力の形（版・字の枠・順序）を止める。
+    const PINNED_ORDER_FINGERPRINT: &str =
+        "09a833f5de6896600f4167c216266a69da11cf9f3c0cc7a1ac74eb39126e30c4";
+
+    /// 同じ状態では同じ指紋になり、続きの位置にも入る。固定の状態の値は定数で止める。
+    #[test]
+    fn the_order_fingerprint_is_stable_and_pinned_for_the_fixed_state() {
+        let mut db = reading_db();
+        let first = first_cursor(&mut db, true, 2);
+        assert_eq!(first.fingerprint.len(), 64);
+        assert!(first.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(
+            first_cursor(&mut db, true, 2).fingerprint,
+            first.fingerprint
+        );
+        let second = read_page(&mut db, "entry:1", true, Some(&first), 2).unwrap();
+        assert_eq!(
+            second.next.expect("more than four changes").fingerprint,
+            first.fingerprint
+        );
+        assert_eq!(first.fingerprint, PINNED_ORDER_FINGERPRINT);
+    }
+
+    /// 取引の入口は、取引の中で読み手を直接呼んだ結果と同じ（最初の頁と続きの頁）。
+    #[test]
+    fn the_transaction_entry_point_reads_the_same_pages_as_the_reader() {
+        let mut db = reading_db();
+        let first = read_page(&mut db, "entry:1", true, None, 4).unwrap();
+        let entry_first =
+            read_history_page_in_transaction(&db, "p", "entry:1", true, None, 4).unwrap();
+        assert_eq!(entry_first, first);
+        let cursor = first
+            .next
+            .clone()
+            .expect("more than four changes are read first");
+        let direct = read_page(&mut db, "entry:1", true, Some(&cursor), 4).unwrap();
+        let entry_next =
+            read_history_page_in_transaction(&db, "p", "entry:1", true, Some(&cursor), 4);
+        assert_eq!(entry_next.unwrap(), direct);
     }
 }
