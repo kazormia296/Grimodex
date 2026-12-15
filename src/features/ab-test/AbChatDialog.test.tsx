@@ -156,6 +156,11 @@ vi.mock("./api", () => ({
   createAbRun: async () => ({ id: "比較履歴" }),
   setAbRunChosen: mocks.choose,
 }));
+// モデル一覧の読み口だけを置き換え、通信を行わせず、手入力の欄へ進む経路を通す。
+vi.mock("@/features/chat/api", async (original) => ({
+  ...(await original()),
+  listAiModels: async () => [],
+}));
 vi.mock("@/lib/agentRunResumeApi", () => ({
   invokeAgentRunInterruptedStatus: async () => "none",
 }));
