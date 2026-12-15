@@ -135,6 +135,7 @@ export function EditorPaneOverlays({
         </Suspense>
       )}
       <InlineAIToolbar
+        editor={editor}
         onAccept={onAccept}
         onReject={onReject}
         onDefer={onDefer}

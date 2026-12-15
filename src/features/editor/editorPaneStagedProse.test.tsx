@@ -518,6 +518,12 @@ function Workspace() {
 const applyButton = () =>
   screen.queryByRole<HTMLButtonElement>("button", { name: /^反映/ });
 const editorBody = () => document.querySelector(".tiptap.ProseMirror");
+function pressBodyKey(key: "Tab" | "Escape") {
+  const dom = useEditorStore.getState().editor!.view.dom;
+  dom.focus();
+  expect(document.activeElement).toBe(dom);
+  fireEvent.keyDown(dom, { key });
+}
 const diff = () =>
   editorBody()?.querySelector(".diff-add")?.textContent ?? null;
 const bodyHasProposal = () => body.content.includes(PROPOSAL);
@@ -948,8 +954,8 @@ describe("作者の本文提案の反映", () => {
     await act(async () => {
       fireEvent.click(button);
       fireEvent.click(discard);
-      fireEvent.keyDown(window, { key: "Tab" });
-      fireEvent.keyDown(window, { key: "Escape" });
+      pressBodyKey("Tab");
+      pressBodyKey("Escape");
     });
     expect(acceptRequests).toHaveLength(1);
     await act(toggleLinearModeAfterSave);
@@ -1412,7 +1418,7 @@ describe("作者の本文提案の反映", () => {
       expect(discard.disabled).toBe(true);
       act(() => {
         fireEvent.click(discard);
-        fireEvent.keyDown(window, { key: "Escape" });
+        pressBodyKey("Escape");
         useEditorStore.getState().editor!.commands.insertContent("入力不可");
       });
       expect(editorBody()?.textContent).not.toContain("入力不可");
@@ -1425,7 +1431,7 @@ describe("作者の本文提案の反映", () => {
       if (fault === "lost") await apply();
       else
         await act(async () => {
-          fireEvent.keyDown(window, { key: "Tab" });
+          pressBodyKey("Tab");
         });
       await waitFor(() => expect(diff()).toBeNull());
       expect(staging).toBe("accepted");
