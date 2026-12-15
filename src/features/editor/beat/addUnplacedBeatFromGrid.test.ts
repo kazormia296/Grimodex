@@ -17,9 +17,13 @@ vi.mock("@/features/tree/treeStore", () => ({
 }));
 
 import { loadSceneFull, saveSceneBeatsOnly } from "@/features/tree/api";
-import { addUnplacedBeatFromGrid } from "./addUnplacedBeatFromGrid";
+import {
+  addUnplacedBeatFromGrid,
+  prepareUnplacedBeatsForGrid,
+} from "./addUnplacedBeatFromGrid";
 import { onSceneVersionHandoff } from "../sceneVersionHandoff";
 import { _resetGridBeatMutationQueueForTests } from "./gridBeatMutationQueue";
+import { keepBeatsThroughLoad, setLoadedBeats } from "./unplacedBeatLoad";
 
 const mockLoadSceneFull = vi.mocked(loadSceneFull);
 const mockSaveSceneBeatsOnly = vi.mocked(saveSceneBeatsOnly);
@@ -176,5 +180,72 @@ describe("addUnplacedBeatFromGrid", () => {
     );
     unsubscribe();
     expect(received).not.toHaveBeenCalled();
+  });
+});
+
+describe("Grid の初期読込みで壊れた行（null の要素）を飛ばして開く", () => {
+  function mockBrokenDoc() {
+    mockLoadSceneFull.mockResolvedValue({
+      content: "",
+      unplacedBeatsDoc: JSON.stringify([
+        makeExistingBeat("b-1", "一つ目"),
+        null,
+        makeExistingBeat("b-2", "二つ目"),
+      ]),
+      projectId: "project-1",
+      version: 0,
+    });
+  }
+
+  it("未読込みの場面を開くと、null の要素を置き場に入れない", async () => {
+    mockBrokenDoc();
+
+    await prepareUnplacedBeatsForGrid("s1");
+
+    expect(useUnplacedBeatsStore.getState().getBeats("s1")).toEqual([
+      makeExistingBeat("b-1", "一つ目"),
+      makeExistingBeat("b-2", "二つ目"),
+    ]);
+  });
+
+  it("開いた場面に Grid から追加しても例外にならず、追加分は後ろに付く", async () => {
+    mockBrokenDoc();
+    await prepareUnplacedBeatsForGrid("s1");
+
+    await addUnplacedBeatFromGrid("s1", "追加Beat");
+
+    const savedDoc = JSON.parse(
+      mockSaveSceneBeatsOnly.mock.calls[0][1].unplacedBeatsDoc,
+    ) as UnplacedBeat[];
+    expect(savedDoc).toHaveLength(3);
+    expect(savedDoc[0].id).toBe("b-1");
+    expect(savedDoc[1].id).toBe("b-2");
+    expect(savedDoc[2].content[0]).toMatchObject({
+      type: "text",
+      text: "追加Beat",
+    });
+  });
+
+  it("開いた場面の後の読込みは、読込み中に増えた分を後ろに残して例外にしない", async () => {
+    mockBrokenDoc();
+    await prepareUnplacedBeatsForGrid("s1");
+    const added = makeExistingBeat("b-new", "読込み中の生成");
+    useUnplacedBeatsStore.getState().addBeat("s1", added);
+    const release = keepBeatsThroughLoad([added]);
+    try {
+      expect(() =>
+        setLoadedBeats("s1", [
+          makeExistingBeat("b-1", "読込んだ一つ目"),
+          makeExistingBeat("b-2", "二つ目"),
+        ]),
+      ).not.toThrow();
+      expect(useUnplacedBeatsStore.getState().getBeats("s1")).toEqual([
+        makeExistingBeat("b-1", "読込んだ一つ目"),
+        makeExistingBeat("b-2", "二つ目"),
+        added,
+      ]);
+    } finally {
+      release();
+    }
   });
 });
