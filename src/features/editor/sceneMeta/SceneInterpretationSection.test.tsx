@@ -31,9 +31,6 @@ import {
   getCurrentWorkspaceIdentity,
   setCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
-// The panel is a lazy chunk. Load it before the tests, so that the first open
-// does not spend the 1 s waits on its first transform (the load is not under test).
-import "./SceneInterpretationPanel";
 import { SceneInterpretationMount } from "./SceneInterpretationMount";
 import { SceneInterpretationSection } from "./SceneInterpretationSection";
 import {
@@ -79,8 +76,9 @@ vi.mock("@/features/chronicle/extraction/chronicleProposalActions", () => ({
   resolveChronicleProposalDuplicate: (...args: unknown[]) =>
     resolveDuplicate(...args),
 }));
-vi.mock("@/features/chronicle/api", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/features/chronicle/api")>()),
+// Only what the panel calls: the real module would pull the db client into the
+// first load of the lazy panel.
+vi.mock("@/features/chronicle/api", () => ({
   listEvents: (...args: unknown[]) => listEvents(...args),
 }));
 
