@@ -188,7 +188,10 @@ export function placeBeatAtEnd(
     },
     content: beat.content?.length ? beat.content : undefined,
   };
-  editor.commands.insertContentAt(editor.state.doc.content.size, beatJSON);
+  const before = editor.state.doc;
+  editor.commands.insertContentAt(before.content.size, beatJSON);
+  // 読込み中の本文は変更を受けない。入らなければ置き場に残す。
+  if (editor.state.doc === before) return false;
   useUnplacedBeatsStore.getState().removeBeat(sceneId, beat.id);
   return true;
 }

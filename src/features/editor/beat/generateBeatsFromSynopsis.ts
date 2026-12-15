@@ -6,6 +6,7 @@ import { streamInlineAiText } from "./streamInlineAiText";
 import {
   isUnplacedBeatLoading,
   pendingUnplacedBeatLoad,
+  keepBeatsThroughLoad,
 } from "./unplacedBeatLoad";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { isBeatType, type BeatType } from "./beatTypes";
@@ -137,7 +138,7 @@ export async function generateBeatsFromSynopsis(
   const added: Parameters<typeof store.addBeat>[1][] = [];
   for (const rb of rawBeats) {
     const instructions =
-      typeof rb.instructions === "string" ? rb.instructions.trim() : "";
+      typeof rb?.instructions === "string" ? rb.instructions.trim() : "";
     if (!instructions) continue;
     added.push({
       id: crypto.randomUUID(),
@@ -148,33 +149,32 @@ export async function generateBeatsFromSynopsis(
     });
   }
 
-  // 読込み中でもすぐ足す（Grid の書込みが一緒に運べる）。読込みで置き換わった分は足し直す。
-  const put = () => {
-    for (const beat of added) {
-      if (store.getBeats(sceneId).some((b) => b.id === beat.id))
-        store.updateBeat(sceneId, beat.id, {});
-      else store.addBeat(sceneId, beat);
-    }
-  };
+  // 読込み中でもすぐ足し、読込みが列を置き換えても残す（Grid の書込みが一緒に運べる）。
   const loading = isUnplacedBeatLoading(sceneId);
-  put();
-  if (loading) {
-    // 一方を待つ間にもう一方が始まっても、差分と読込みの両方が終わってから足し直す。
-    for (;;) {
-      await waitForUnplacedBeatUnlock(sceneId);
-      const pending = pendingUnplacedBeatLoad(sceneId);
-      if (!pending) break;
-      await pending;
+  const release = keepBeatsThroughLoad(added);
+  try {
+    for (const beat of added) store.addBeat(sceneId, beat);
+    if (loading) {
+      // 一方を待つ間にもう一方が始まっても、差分と読込みの両方が終わるまで待つ。
+      for (;;) {
+        await waitForUnplacedBeatUnlock(sceneId);
+        const pending = pendingUnplacedBeatLoad(sceneId);
+        if (!pending) break;
+        await pending;
+      }
+      // 読込み中に足した分は未保存の印が無いので付ける。
+      try {
+        assertAiOperationAuthorityCurrent(
+          auditAuthority,
+          useTreeStore.getState().projectId,
+        );
+        for (const beat of added) store.updateBeat(sceneId, beat.id, {});
+      } catch {
+        // 読込み待ちの間に作品を離れた。切替先には何もしない。
+      }
     }
-    try {
-      assertAiOperationAuthorityCurrent(
-        auditAuthority,
-        useTreeStore.getState().projectId,
-      );
-    } catch {
-      added.length = 0; // 読込み待ちの間に作品を離れた。切替先には足さない。
-    }
-    put();
+  } finally {
+    release();
   }
 
   callbacks?.onDone?.();

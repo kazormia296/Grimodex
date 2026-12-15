@@ -6,7 +6,10 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
-import { useBeginUnplacedBeatLoad } from "./beat/unplacedBeatLoad";
+import {
+  setLoadedBeats,
+  useBeginUnplacedBeatLoad,
+} from "./beat/unplacedBeatLoad";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import {
@@ -496,7 +499,7 @@ export function useEditorPaneDocumentLoad({
             );
             try {
               const beats = JSON.parse(loaded.unplacedBeatsDoc ?? "[]");
-              useUnplacedBeatsStore.getState().setBeats(nodeId, beats, "load");
+              setLoadedBeats(nodeId, beats);
             } catch {
               useUnplacedBeatsStore.getState().setBeats(nodeId, [], "load");
             }

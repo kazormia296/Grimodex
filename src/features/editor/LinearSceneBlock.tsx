@@ -74,7 +74,10 @@ import {
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
-import { useBeginUnplacedBeatLoad } from "./beat/unplacedBeatLoad";
+import {
+  setLoadedBeats,
+  useBeginUnplacedBeatLoad,
+} from "./beat/unplacedBeatLoad";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
 import { useCursorOverlay } from "@/features/editor/useCursorOverlay";
@@ -1214,7 +1217,7 @@ function MountedSceneBlock({
         // store へロードしておく (空のままだと beat 消失)。
         try {
           const beats = JSON.parse(full.unplacedBeatsDoc);
-          useUnplacedBeatsStore.getState().setBeats(sceneId, beats, "load");
+          setLoadedBeats(sceneId, beats);
         } catch {
           useUnplacedBeatsStore.getState().setBeats(sceneId, [], "load");
         }

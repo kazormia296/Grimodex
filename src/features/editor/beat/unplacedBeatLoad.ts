@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { create } from "zustand";
+import { useUnplacedBeatsStore, type UnplacedBeat } from "./unplacedBeatsStore";
 
 const useLoads = create(() => new Map<string, number>());
 
@@ -53,4 +54,25 @@ export function useBeginUnplacedBeatLoad() {
       cancel: () => queueMicrotask(() => hold(false)),
     };
   }, []);
+}
+
+// 読込みが列を置き換えても残すビートの番号。
+const keptIds = new Set<string>();
+
+export function keepBeatsThroughLoad(beats: readonly { id: string }[]) {
+  for (const { id } of beats) keptIds.add(id);
+  return () => {
+    for (const { id } of beats) keptIds.delete(id);
+  };
+}
+
+/** 読込んだ列を置き場に入れる。残すと決めたビートは後ろに付けて残す。 */
+export function setLoadedBeats(sceneId: string, beats: UnplacedBeat[]) {
+  const store = useUnplacedBeatsStore.getState();
+  const kept = store
+    .getBeats(sceneId)
+    .filter(
+      (beat) => keptIds.has(beat.id) && !beats.some((b) => b.id === beat.id),
+    );
+  store.setBeats(sceneId, [...beats, ...kept], "load");
 }
