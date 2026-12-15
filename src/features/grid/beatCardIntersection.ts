@@ -1,7 +1,12 @@
 // IntersectionObserver の通知より先に読取が終わることがある。縦の仮想リストと
 // 横にスクロールする列の両方で、今の表示領域に残る部分だけを求める。
 export function intersectsBeatCard(card: Element): boolean {
-  if (!card.isConnected || document.hidden) return false;
+  if (
+    !card.isConnected ||
+    document.hidden ||
+    !card.checkVisibility({ visibilityProperty: true })
+  )
+    return false;
   const rect = card.getBoundingClientRect();
   let left = Math.max(0, rect.left);
   let right = Math.min(window.innerWidth, rect.right);

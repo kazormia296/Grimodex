@@ -231,6 +231,47 @@ it("小幅スクロール直後、交差通知前に解決しても DOM に残�
   expect(read).toHaveBeenCalledOnce();
 });
 
+it("小幅スクロール直後に入った一件を、交差通知より先に指定しても待機組より先に読む", async () => {
+  const later = Array.from({ length: 12 }, (_, i) => ({
+    ...scene,
+    id: `b${i}`,
+    sortOrder: `b${i}`,
+  }));
+  useTreeStore.setState({ nodes: [chapter, scene, ...later] });
+  const list = render(panel()).getByTestId("grid-column-list-ch");
+  await waitFor(() => expect(read.mock.calls.flat(2)).toContain(scene.id));
+  await frames();
+  const bottom = list.getBoundingClientRect().bottom;
+  const next = [
+    ...list.querySelectorAll<HTMLElement>("[data-grid-scene-id]"),
+  ].find((card) => card.getBoundingClientRect().top >= bottom)!;
+  const id = next.dataset.gridSceneId!;
+  expect(read.mock.calls.flat(2)).not.toContain(id);
+  expect(await refreshBeatRowFirst(id)).toBeUndefined();
+  read.mockClear();
+  let release!: () => void;
+  const row = { ...result.get(empty.id)!, id };
+  read
+    .mockImplementationOnce(
+      () => new Promise((resolve) => (release = () => resolve(new Map()))),
+    )
+    .mockResolvedValue(new Map([[id, row]]));
+  window.dispatchEvent(new Event("focus"));
+  await Promise.resolve();
+  expect(read).toHaveBeenCalledOnce();
+  const waiting = read.mock.calls[0][0].at(-1)!;
+  window.dispatchEvent(new Event("focus"));
+  list.scrollTop = Math.ceil(next.getBoundingClientRect().top - bottom) + 4;
+  expect(next.getBoundingClientRect().top).toBeLessThan(bottom);
+  const priority = refreshBeatRowFirst(id);
+  release();
+  await frames();
+  expect.soft(await priority).toEqual(row);
+  expect(read.mock.calls[1][0]).toEqual([id]);
+  expect(read.mock.calls[2][0]).toContain(waiting);
+  expect(read.mock.calls.slice(2).flat(2)).not.toContain(id);
+});
+
 it("描画済みの画面外行を除き、仮想行が取り外されて戻ったら再読する", async () => {
   const nodes = Array.from({ length: 60 }, (_, i) =>
     makeNodeData({

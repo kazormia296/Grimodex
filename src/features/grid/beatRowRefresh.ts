@@ -67,7 +67,14 @@ async function drain() {
 }
 
 export function refreshBeatRowFirst(id: string): Promise<BeatRow | undefined> {
-  if (!receive || !visible.has(id)) return Promise.resolve(undefined);
+  if (!receive || !observer) return Promise.resolve(undefined);
+  // 仮想リストの先読み行は、交差通知が届く前に画面内に入ることがある。
+  if (!stillVisible(id)) {
+    for (const [element, card] of cards) {
+      if (card.id === id) updateVisibility(card, element);
+    }
+    if (!visible.has(id)) return Promise.resolve(undefined);
+  }
   return new Promise((resolve) => {
     const waiters = priority.get(id) ?? [];
     waiters.push(resolve);
@@ -112,12 +119,31 @@ function stillVisible(id: string) {
   return group.size > 0;
 }
 
-function observe(card: Card, element: Element) {
-  if (
+function isCurrent(card: Card) {
+  return (
     card.projectId === getLoadedProjectId() &&
     card.revision === getCurrentWorkspaceIdentity()?.openRevision
-  )
-    observer?.observe(element);
+  );
+}
+
+function observe(card: Card, element: Element) {
+  if (isCurrent(card)) observer?.observe(element);
+}
+
+function updateVisibility(card: Card, element: Element) {
+  if (!isCurrent(card) || !intersectsBeatCard(element)) {
+    hide(card.id, element);
+    return;
+  }
+  const group = visible.get(card.id) ?? new Set<Element>();
+  // 復帰や優先指定で先に登録済みなら、後着の交差通知では読み直さない。
+  if (group.has(element)) return;
+  if (!visible.size) {
+    window.addEventListener("focus", refresh);
+    stopChanges = subscribeBeatRowChanges(enqueue, refresh);
+  }
+  visible.set(card.id, group.add(element));
+  enqueue(card.id);
 }
 
 function intersect(
@@ -128,23 +154,23 @@ function intersect(
   for (const { target, intersectionRatio } of entries) {
     const card = cards.get(target);
     if (!card) continue;
-    if (!intersectionRatio) {
-      hide(card.id, target);
-      continue;
-    }
-    if (!visible.size) {
-      window.addEventListener("focus", refresh);
-      stopChanges = subscribeBeatRowChanges(enqueue, refresh);
-    }
-    const group = visible.get(card.id) ?? new Set<Element>();
-    visible.set(card.id, group.add(target));
-    enqueue(card.id);
+    if (intersectionRatio) updateVisibility(card, target);
+    else hide(card.id, target);
   }
 }
 
 function connect() {
   if (!receive || !cards.size || stop) return;
+  // 最大化・Zen・面切替では祖先の visibility と inert が一緒に変わる。
+  // 交差が変わらない場合も、inert の変更を合図に実際の表示を調べ直す。
+  const layout = new MutationObserver((changes) => {
+    for (const [element, card] of cards) {
+      if (changes.some(({ target }) => target.contains(element)))
+        updateVisibility(card, element);
+    }
+  });
   function reset() {
+    layout.disconnect();
     observer?.disconnect();
     observer = undefined;
     for (const id of visible.keys()) forget(id);
@@ -152,6 +178,7 @@ function connect() {
   function start() {
     reset();
     if (document.hidden) return;
+    layout.observe(document, { subtree: true, attributeFilter: ["inert"] });
     observer = new IntersectionObserver(intersect, {
       threshold: Number.EPSILON,
     });

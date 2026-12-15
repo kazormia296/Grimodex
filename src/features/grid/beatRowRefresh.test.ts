@@ -422,6 +422,43 @@ it.each([
   expect(receive).not.toHaveBeenCalled();
 });
 
+it("休眠の監視も受け手がいる間に限る", () => {
+  const observe = vi.spyOn(MutationObserver.prototype, "observe");
+  const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+  card("a");
+  expect(observe).not.toHaveBeenCalled();
+  const stop = listen();
+  expect(observe).toHaveBeenCalledOnce();
+  disconnect.mockClear();
+  stop();
+  expect(disconnect.mock.contexts).toContain(observe.mock.contexts[0]);
+});
+
+it("優先の同期確認でも別の作品・世代の登録を拾わない", async () => {
+  listen();
+  card("a", 2);
+  expect(await refreshBeatRowFirst("a")).toBeUndefined();
+  publishCurrentProjectId("other");
+  card("b");
+  expect(await refreshBeatRowFirst("b")).toBeUndefined();
+  expect(read).not.toHaveBeenCalled();
+});
+
+it("同時の優先指定をまとめ、失敗したら全員に undefined を返し次の指定で読み直す", async () => {
+  listen();
+  card("a");
+  await flush();
+  read.mockClear().mockRejectedValueOnce(new Error("read failed"));
+  receive.mockClear();
+  const requests = [refreshBeatRowFirst("a"), refreshBeatRowFirst("a")];
+  expect(await Promise.all(requests)).toEqual([undefined, undefined]);
+  expect(read).toHaveBeenCalledOnce();
+  expect(receive).not.toHaveBeenCalled();
+  expect(await refreshBeatRowFirst("a")).toEqual(rows(["a"]).get("a"));
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(receive).toHaveBeenCalledOnce();
+});
+
 it("交替前のカードの監視を外し、次の世代は前の読取が終わってから始める", async () => {
   listen();
   const release = hold();
