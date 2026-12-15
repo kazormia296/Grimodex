@@ -276,6 +276,10 @@ export function DetailsTab({
   const phaseRetiredRef = useRef(false);
   const reloadsRef = useRef(new Map<string, { explicit: boolean }>());
   const [reloadPending, setReloadPending] = useState(false);
+  /** 保持の実行中の時期（時期 id → 重なる保持の数）。出し直しの effect はこの時期を飛ばす。 */
+  const keepingPhaseIdsRef = useRef(new Map<string, number>());
+  /** 保持が終わるたびに進める。出し直しの effect を、保持の終わりにもう一度走らせる。 */
+  const [keepSettled, setKeepSettled] = useState(0);
   const activePhaseId = isActivePhaseContentMode
     ? (activePhase?.id ?? null)
     : null;
@@ -836,7 +840,7 @@ export function DetailsTab({
     t,
   ]);
 
-  const handlePhaseKeepMine = useCallback(async () => {
+  const keepPhaseMine = useCallback(async () => {
     if (!phaseSessionId) return;
     // 保持より前に選んだ再読み込みだけ失効させ、読取り中の新しい選択は優先する。
     const reloads = reloadsRef.current;
@@ -937,6 +941,22 @@ export function DetailsTab({
     t,
   ]);
 
+  // 保持の実行中は、下の出し直しの effect が時期の帯を足さない。保持が終わった後に、
+  // 残った下書きの帯を戻すため、effect を走らせ直す（keepSettled）。
+  const handlePhaseKeepMine = useCallback(async () => {
+    if (!phaseSessionId) return;
+    const keeping = keepingPhaseIdsRef.current;
+    keeping.set(phaseSessionId, (keeping.get(phaseSessionId) ?? 0) + 1);
+    try {
+      return await keepPhaseMine();
+    } finally {
+      const left = (keeping.get(phaseSessionId) ?? 1) - 1;
+      if (left > 0) keeping.set(phaseSessionId, left);
+      else keeping.delete(phaseSessionId);
+      setKeepSettled((count) => count + 1);
+    }
+  }, [keepPhaseMine, phaseSessionId]);
+
   // 古い欄の保持が後から終わると、選び直し待ちの帯まで外れる。帯がなければ出し直す。
   useEffect(() => {
     if (reloadPending || phaseRetiredRef.current) return;
@@ -945,6 +965,8 @@ export function DetailsTab({
       pendingPhaseContentsRef.current,
     ]) {
       for (const [id, draft] of drafts) {
+        // 保持の実行中の時期は飛ばす。保持が終わった時に、keepSettled で走り直す。
+        if (keepingPhaseIdsRef.current.has(id)) continue;
         // 一覧から消えた時期は出し直さない。既定の読取りは投げるので、無い時期を許す。
         if (
           draft.needsChoice &&
@@ -957,7 +979,7 @@ export function DetailsTab({
         }
       }
     }
-  }, [conflicts, entry.id, reloadPending]);
+  }, [conflicts, entry.id, keepSettled, reloadPending]);
 
   // Base contentを表示の折りたたみ状態
   const [showBaseContent, setShowBaseContent] = useState(false);

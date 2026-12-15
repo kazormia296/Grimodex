@@ -3365,6 +3365,36 @@ describe(
           };
         };
 
+        /** 項目の読取り（一覧）を、開くまで全部止める。止めた順に数え、開く順を選べるようにする。 */
+        const holdAllPhaseReads = (a: string) => {
+          const held: Array<() => void> = [];
+          h.phaseReadGate = (params) => {
+            if (!params?.includes(a)) return;
+            let open!: () => void;
+            const response = new Promise<void>((resolve) => {
+              open = resolve;
+            });
+            held.push(open);
+            return response;
+          };
+          return {
+            count: () => held.length,
+            openAllExcept: (keep: number) =>
+              act(async () => {
+                held.forEach((open, i) => {
+                  if (i !== keep) open();
+                });
+              }),
+            openAll: () =>
+              act(async () => {
+                held.forEach((open) => open());
+              }),
+            stop: () => {
+              h.phaseReadGate = null;
+            },
+          };
+        };
+
         it("A1：送った X の返事の前に XY、返事の後に X へ戻し、外の変更を保持すると、画面の X を保存する", async () => {
           vi.useFakeTimers();
           const { a } = seed();
@@ -3464,6 +3494,45 @@ describe(
           expect(dirty(a)).toBe(false);
           expect(centerText(center)).toBe("phase.");
           expect(storedBody()).toBe("phase.");
+        });
+
+        it("T1：保持の読取りの途中で中央の読み直しが共有の鍵を外しても、保持が終わった後に下書きの帯を出し直さず、以後も自動保存する", async () => {
+          vi.useFakeTimers();
+          const { a } = seed();
+          seedPhase(a);
+          const center = mountCenter(a);
+          await advance(200);
+          expect(centerText(center)).toBe("phase.");
+          const detail = reopen(a);
+          await advance();
+          typeSummary(detail, "手元の文");
+          outsideSummary("外の文");
+          pushOther(a, "phase-1");
+          await advance(3000);
+          expect(conflictKeys()).toContainEqual(phaseKey(a));
+
+          const reads = holdAllPhaseReads(a);
+          await press(detail, "reload");
+          await advance(50);
+          const reloadReads = reads.count();
+          expect(reloadReads).toBeGreaterThan(0);
+          await press(detail, "keep");
+          await advance(50);
+          // 保持の読取りは、再読み込みの読取りの後に始まる。それ以外（中央の読取り）を先に返す。
+          await reads.openAllExcept(reloadReads);
+          await advance(200);
+          await reads.openAll();
+          reads.stop();
+          await advance(3000);
+
+          expect(shown(detail, "summary")).toBe("手元の文");
+          expect(storedSummary()).toBe("手元の文");
+          expect(conflictKeys()).toEqual([]);
+          expect(dirty(a)).toBe(false);
+          expect(centerText(center)).toBe("phase.");
+          typeSummary(detail, "手元の文・続き");
+          await advance(3000);
+          expect(storedSummary()).toBe("手元の文・続き");
         });
       });
 

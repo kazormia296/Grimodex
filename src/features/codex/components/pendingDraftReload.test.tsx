@@ -2749,6 +2749,64 @@ describe("段階の詳細欄の読み直し", () => {
         },
       );
 
+      it("保持の読取りの途中で共有の鍵が外れても、保持の後に下書きの帯を出し直さず、保存して以後も自動保存する（詳細のみ）", async () => {
+        render(detail("details", "none"));
+        typePhase("summary", "手元の文");
+        writeOutside("summary", "外の文", 2);
+        sharedConflict();
+        const reloading = holdNextPhaseRead();
+        await clickReload();
+        expect(reloading.started).toHaveBeenCalledOnce();
+        const keeping = holdNextPhaseRead();
+        await keep();
+        expect(keeping.started).toHaveBeenCalledOnce();
+        // 中央が共有の鍵を外す動きの代わり。保持の読取りが戻る前に外れる。
+        act(() => external().shiftConflict(phaseKey));
+        await advance(0);
+        await keeping.release();
+        await reloading.release();
+        await advance(3000);
+        expect(screen.queryByTestId(conflictTestId)).toBeNull();
+        expect(persistedPhase.summaryOverride).toBe("手元の文");
+        expect(isDirty(phaseKey)).toBe(false);
+        typePhase("summary", "手元の文・続き");
+        await advance(3000);
+        expect(persistedPhase.summaryOverride).toBe("手元の文・続き");
+        expect(screen.queryByTestId(conflictTestId)).toBeNull();
+      });
+
+      it("保持の読取りが一度失敗し、その間に共有の鍵が外れても、拒まれた下書きは帯で選び直せて、選んだ文を保存する（詳細のみ）", async () => {
+        render(detail("details", "none"));
+        typePhase("summary", "手元の文");
+        writeOutside("summary", "外の文", 2);
+        sharedConflict();
+        const reloading = holdNextPhaseRead();
+        await clickReload();
+        expect(reloading.started).toHaveBeenCalledOnce();
+        let rejectRead!: (error: Error) => void;
+        readPhases.mockImplementationOnce(
+          () =>
+            new Promise<CodexEntryPhase[]>((_, reject) => {
+              rejectRead = reject;
+            }),
+        );
+        await keep();
+        act(() => external().shiftConflict(phaseKey));
+        await advance(0);
+        await act(async () => rejectRead(new Error("保持の読取り失敗")));
+        await reloading.release();
+        await advance(3000);
+        expect(screen.getByTestId(conflictTestId)).toBeVisible();
+        await keep();
+        await advance(3000);
+        expect(persistedPhase.summaryOverride).toBe("手元の文");
+        expect(screen.queryByTestId(conflictTestId)).toBeNull();
+        expect(isDirty(phaseKey)).toBe(false);
+        typePhase("summary", "手元の文・続き");
+        await advance(3000);
+        expect(persistedPhase.summaryOverride).toBe("手元の文・続き");
+      });
+
       it("外で削除された時期の選び直し待ちの下書きは、読取りの後も欄を落とさず、もう一度の再読み込みで抜けられる", async () => {
         render(detail());
         typePhase("summary", "消える前の文");
