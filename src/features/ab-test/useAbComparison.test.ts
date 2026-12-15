@@ -24,6 +24,7 @@ vi.mock("@/features/ai-audit/api", () => ({
   cacheHitAiAuditExecution: vi.fn(async () => undefined),
 }));
 
+import { snapshotAiAuditWorkspacePath } from "@/features/ai-audit/api";
 import { useAbComparison } from "./useAbComparison";
 import { buildAbSettingsAuthority, type AbDispatcher } from "./abHarness";
 import { useAiSettingsStore } from "@/features/chat/store";
@@ -236,6 +237,7 @@ describe("useAbComparison", () => {
       const before = result.current.state;
       const expected =
         settings === null ? null : buildAbSettingsAuthority(settings);
+      vi.mocked(snapshotAiAuditWorkspacePath).mockClear();
       dispatch.mockClear();
       createAbRun.mockClear();
       await act(async () => {
@@ -245,6 +247,7 @@ describe("useAbComparison", () => {
         });
         await expect(started).resolves.toBe("mismatch");
       });
+      expect(snapshotAiAuditWorkspacePath).not.toHaveBeenCalled();
       expect(result.current.state).toBe(before);
       expect(dispatch).not.toHaveBeenCalled();
       expect(createAbRun).not.toHaveBeenCalled();
@@ -252,6 +255,64 @@ describe("useAbComparison", () => {
       expect(dispatch).toHaveBeenCalledTimes(2);
     },
   );
+
+  it.each(["設定", "会話", "会話の切替"])(
+    "workspace の取得と run の結果を照合する（%s）",
+    async (step) => {
+      const dispatch = vi.fn(okDispatch);
+      const { result } = renderHook(() =>
+        useAbComparison({ surface: "chat", projectId: "p1", dispatch }),
+      );
+      const slots = [
+        { id: "baseline", config: {} },
+        { id: "s2", config: { model: "b" } },
+      ];
+      await act(async () => result.current.run(BASE, slots));
+      const before = result.current.state;
+      const workspace = vi.mocked(snapshotAiAuditWorkspacePath).mockClear();
+      dispatch.mockClear();
+      createAbRun.mockClear();
+      if (step !== "会話の切替")
+        workspace.mockImplementationOnce(() => {
+          throw new Error("workspace");
+        });
+      await act(async () => {
+        const started = result.current.run(
+          BASE,
+          slots,
+          step === "設定"
+            ? buildAbSettingsAuthority(DEFAULT_AI_SETTINGS)
+            : undefined,
+          step === "設定" ? undefined : () => step === "会話",
+        );
+        await expect(started).resolves.toBe("mismatch");
+      });
+      expect(workspace).toHaveBeenCalledTimes(step === "会話の切替" ? 0 : 1);
+      expect(result.current.state).toBe(before);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(createAbRun).not.toHaveBeenCalled();
+      await act(async () => {
+        expect(await result.current.adopt("s2")).toBe("out:b");
+      });
+      expect(setAbRunChosen).toHaveBeenCalledExactlyOnceWith(
+        "p1",
+        "rec-1",
+        "s2",
+      );
+    },
+  );
+
+  it("本文の run は引数二つで workspace を取得する", async () => {
+    const dispatch = vi.fn(okDispatch);
+    const { result } = renderHook(() =>
+      useAbComparison({ surface: "inline", dispatch }),
+    );
+    vi.mocked(snapshotAiAuditWorkspacePath).mockImplementationOnce(() => {
+      throw new Error("workspace");
+    });
+    await expect(result.current.run(BASE, [])).rejects.toThrow("workspace");
+    expect(dispatch).not.toHaveBeenCalled();
+  });
 
   it("reuses unchanged ok slots and only regenerates edited ones", async () => {
     const calls: string[] = [];

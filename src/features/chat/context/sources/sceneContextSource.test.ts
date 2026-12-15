@@ -21,6 +21,8 @@ import type { ChatMessage } from "../../chatTypes";
 import { buildSystemPrompt } from "../../contextBuilder";
 import { createApprovedCodexRanker } from "../../context/approvedCodexRank";
 import { createSceneTurnContextRequest } from "../turnContextRequest";
+import { CodexContextReadError, stripCodexContent } from "./codexContextIndex";
+import { contextReadSequence } from "./codexPhaseRead.testSupport";
 import { resolveChatTurnRoute } from "../../turn/resolveTurnRoute";
 import { DEFAULT_AI_SETTINGS, type AiSettings } from "../../types";
 import {
@@ -282,6 +284,19 @@ function phaseDeps(phases: CodexEntryPhase[], options: PhaseDepsOptions = {}) {
 }
 
 describe("collectSceneContext", () => {
+  it.each(["同じ指定", "項目", "Phase", "取得", "解決"])(
+    "読み順と照合の結果を確認する（%s）",
+    async (step) => {
+      const { deps, check } = contextReadSequence(step);
+      await check(
+        collectSceneContext(
+          request({ prefetch: false }),
+          createSceneContextSourceDeps(deps),
+        ),
+      );
+    },
+  );
+
   it("snapshot の行に対して Phase を照合する", async () => {
     const child = entry({
       id: "b",
@@ -298,19 +313,24 @@ describe("collectSceneContext", () => {
       .mockResolvedValueOnce([
         phase({ id: "p", entryId: child.id, contextModeOverride: "mentioned" }),
       ])
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([
+      .mockResolvedValueOnce([]);
+    const snapshot = vi.fn(async () => ({
+      entries: [parent, child].map(stripCodexContent),
+      phases: [
         phase({ id: "p", entryId: child.id, contextModeOverride: "hidden" }),
-      ]);
+      ],
+    }));
     await expect(
       collectSceneContext(request({ entries: [parent, child] }), {
         ...deps,
+        listCodexContextSnapshot: snapshot,
         listPhases: phases,
         listCodexContextMetadata: metadata,
         listCodexEntriesByIds: full,
       }),
-    ).rejects.toThrow();
-    expect(phases.mock.calls).toEqual([[["a", "b"]], [["a"]], [["a", "b"]]]);
+    ).rejects.toBeInstanceOf(CodexContextReadError);
+    expect(phases.mock.calls).toEqual([[["a", "b"]], [["a"]]]);
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(parent.projectId);
     expect(metadata).not.toHaveBeenCalled();
     expect(full).not.toHaveBeenCalled();
   });

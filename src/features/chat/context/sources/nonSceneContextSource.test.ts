@@ -26,6 +26,7 @@ import {
   type CreateNonSceneTurnContextRequestInput,
 } from "../turnContextRequest";
 import { CodexContextReadError, stripCodexContent } from "./codexContextIndex";
+import { contextReadSequence } from "./codexPhaseRead.testSupport";
 import {
   collectNonSceneContext,
   createNonSceneContextSourceDeps,
@@ -190,6 +191,22 @@ function request(
 }
 
 describe("collectNonSceneContext", () => {
+  it.each(["同じ指定", "項目", "Phase", "取得", "解決"])(
+    "読み順と照合の結果を確認する（%s）",
+    async (step) => {
+      const { deps, check } = contextReadSequence(step);
+      await check(
+        collectNonSceneContext(
+          request(),
+          createNonSceneContextSourceDeps({
+            ...deps,
+            fetchProjectContext: async () => ({ title: "P", language: "ja" }),
+          }),
+        ),
+      );
+    },
+  );
+
   it("renders document summaries for base, child, manual and selected Phase contexts as plain text", async () => {
     const selected = codexEntry("selected");
     const child = codexEntry("child", {

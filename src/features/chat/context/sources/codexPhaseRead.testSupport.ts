@@ -1,4 +1,5 @@
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
+import { CodexContextReadError, stripCodexContent } from "./codexContextIndex";
 import type { CodexEntryPhase } from "@/db/schema";
 import type { CodexContextEntry } from "@/features/codex/api";
 import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
@@ -74,4 +75,51 @@ export function codexPhaseRead(
   });
   expect(resolve(last)).toMatchObject({ contextMode, appliedPhaseIds: [] });
   return { entry, phase, last, detail, override, body, sceneTimeIndex };
+}
+
+export function contextReadSequence(step: string) {
+  const { entry, phase, last, override, detail, sceneTimeIndex } =
+    codexPhaseRead("project-1", "scene-1");
+  const row = stripCodexContent(entry);
+  const deps = {
+    listCodexContextMetadata: vi.fn(async () => [row]),
+    listCodexEntriesByIds: vi.fn(async () => [entry]),
+    listPhases: vi.fn(async () => [phase]),
+    listPhaseDetailOverrides: vi.fn(async () => [override]),
+    listRawDetailValues: vi.fn(async () => [detail]),
+    listCodexContextSnapshot: vi.fn(async () => {
+      if (step === "取得") throw new Error("snapshot");
+      if (step === "項目")
+        return {
+          entries: [{ ...row, contextMode: "hidden" }],
+          phases: [{ ...phase, contextModeOverride: null }],
+        };
+      return { entries: [row], phases: [step === "Phase" ? last : phase] };
+    }),
+    getTemporalResolution: () => {
+      if (step === "解決" && deps.listCodexContextSnapshot.mock.calls.length)
+        throw new Error("resolution");
+      return { sceneTimeIndex, resolutionMode: "reading" };
+    },
+  };
+  async function check(result: Promise<unknown>) {
+    if (step === "同じ指定") await expect(result).resolves.toBeDefined();
+    else await expect(result).rejects.toBeInstanceOf(CodexContextReadError);
+    expect(deps.listCodexContextSnapshot).toHaveBeenCalledExactlyOnceWith(
+      entry.projectId,
+    );
+    expect(deps.listCodexContextMetadata).toHaveBeenCalledOnce();
+    expect(deps.listCodexEntriesByIds).toHaveBeenCalledOnce();
+    for (const read of [
+      deps.listPhases,
+      deps.listPhaseDetailOverrides,
+      deps.listRawDetailValues,
+    ]) {
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(read.mock.invocationCallOrder[1]).toBeLessThan(
+        deps.listCodexContextSnapshot.mock.invocationCallOrder[0],
+      );
+    }
+  }
+  return { deps, check };
 }

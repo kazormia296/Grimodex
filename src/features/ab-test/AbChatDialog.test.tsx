@@ -48,6 +48,7 @@ const mocks = vi.hoisted(() => ({
   choose: vi.fn(),
   dispatch: vi.fn<AbDispatcher>(async () => ({ ok: true, text: "比較の返答" })),
   entries: vi.fn(),
+  snapshot: vi.fn(),
   full: vi.fn(),
   phases: vi.fn(),
   overrides: vi.fn(),
@@ -91,6 +92,7 @@ vi.mock("@/features/codex/typeApi", async (original) => ({
 vi.mock("@/features/codex/api", async (original) => ({
   ...(await original()),
   listCodexContextMetadata: mocks.entries,
+  listCodexContextSnapshot: mocks.snapshot,
   listCodexEntriesForContextByIds: mocks.full,
 }));
 vi.mock("@/features/codex/phaseApi", async (original) => ({
@@ -263,6 +265,13 @@ describe("チャット比較の実行直前の照合", () => {
   beforeEach(() => {
     build.mockReset();
     mocks.entries.mockReset().mockResolvedValue([entry]);
+    mocks.snapshot.mockReset().mockImplementation(async () => {
+      const entries = await mocks.entries();
+      const phases = await mocks.phases(
+        entries.map((row: { id: string }) => row.id),
+      );
+      return { entries, phases };
+    });
     mocks.full
       .mockReset()
       .mockImplementation(async (_project, ids) =>
@@ -381,11 +390,13 @@ describe("チャット比較の実行直前の照合", () => {
     },
   );
 
-  it.each(["開いたまま", "閉じる", "会話を変更"])(
+  it.each(["開いたまま", "閉じる", "会話を変更", "例外", "閉じて例外"])(
     "run の読みと表示を照合する（%s）",
     async (step) => {
       const { run } = await openComparison();
       mocks.workspace.mockClear().mockImplementationOnce(() => {
+        if (step === "閉じて例外") cleanup();
+        if (step.endsWith("例外")) throw new Error("workspace");
         if (step === "会話を変更")
           useChatStore.setState({ activeSessionId: "chat-b" });
         else useAiSettingsStore.setState({ settings: null });
@@ -396,7 +407,8 @@ describe("チャット比較の実行直前の照合", () => {
       await waitFor(() => expect(mocks.workspace).toHaveBeenCalled());
       await act(async () => {});
       expect(mocks.dispatch).not.toHaveBeenCalled();
-      if (step === "閉じる") expect(mocks.error).not.toHaveBeenCalled();
+      if (step === "閉じる" || step === "閉じて例外")
+        expect(mocks.error).not.toHaveBeenCalled();
       else {
         expect(mocks.error).toHaveBeenCalledExactlyOnceWith(
           i18next.t("abTest.buildPromptFailed"),
@@ -555,15 +567,14 @@ describe("チャット比較の実行直前の照合", () => {
       mocks.details.mockResolvedValue([detail]);
     });
 
-    it.each(["索引と本文", "本文", "同じ指定"])(
+    it.each(["索引と本文", "本文", "同じ指定", "項目", "取得"])(
       "比較で Phase の適用を照合する（%s）",
       async (step) => {
         const sample = codexPhaseRead(projectId, "scene");
         const { entry: row, phase: current, last, override } = sample;
-        mocks.entries.mockResolvedValue([
-          row,
-          { ...child, contextMode: "hidden" },
-        ]);
+        const rows = [row, { ...child, contextMode: "hidden" }];
+        mocks.entries.mockResolvedValue(rows);
+        mocks.snapshot.mockResolvedValue({ entries: rows, phases: [current] });
         mocks.full.mockResolvedValue([row]);
         mocks.phases.mockResolvedValue([current]);
         mocks.details.mockResolvedValue([sample.detail]);
@@ -585,10 +596,19 @@ describe("チャット比較の実行直前の照合", () => {
             expect(messages).toEqual([{ role: "user", content: prompt }]);
           expect(mocks.error).not.toHaveBeenCalled();
         } else {
-          mocks.phases
-            .mockResolvedValueOnce(step === "本文" ? [] : [current])
-            .mockResolvedValueOnce([current])
-            .mockResolvedValueOnce([last]);
+          if (step === "本文") mocks.phases.mockResolvedValueOnce([]);
+          if (step === "取得")
+            mocks.snapshot.mockRejectedValueOnce(new Error("snapshot"));
+          else if (step === "項目")
+            mocks.snapshot.mockResolvedValueOnce({
+              entries: [{ ...row, contextMode: "hidden" }, rows[1]],
+              phases: [{ ...current, contextModeOverride: null }],
+            });
+          else
+            mocks.snapshot.mockResolvedValueOnce({
+              entries: rows,
+              phases: [last],
+            });
           const log = vi.spyOn(console, "error").mockImplementation(() => {});
           try {
             await expectBlocked(run);
@@ -600,7 +620,9 @@ describe("チャット比較の実行直前の照合", () => {
         expect(mocks.full.mock.calls).toEqual(
           Array(2).fill([projectId, [row.id]]),
         );
-        expect(mocks.phases).toHaveBeenCalledTimes(6);
+        expect(mocks.entries).toHaveBeenCalledTimes(2);
+        expect(mocks.phases).toHaveBeenCalledTimes(4);
+        expect(mocks.snapshot.mock.calls).toEqual([[projectId], [projectId]]);
       },
     );
 
