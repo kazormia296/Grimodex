@@ -8,18 +8,21 @@ import {
   isCurrentWorkspaceIdentity,
   subscribeCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
-import { intersectsBeatCard } from "./beatCardIntersection";
+import { intersectsBeatCard, type ClipBox } from "./beatCardIntersection";
 import { subscribeBeatRowChanges } from "./beatRowChanges";
 import { readBeatRows, type BeatRow } from "./readBeatRows";
 
 // 非表示のパネルは keepalive でもカードを登録しない。
 export const BeatRowRevision = createContext<number | null>(null);
 type Card = { id: string; projectId: string; revision: number };
-// 監視の境は 0.1% ごと（1,000 本）。交差の小さな食い違いが静止した後で内へ入った時も、境を越えて通知が届く。
-// 全幅が見えているカードは、高さ 2,000 px 以下なら 2 px の移動で少なくとも 1 本の境を越える。
+// 境は見えている面積の比で置く。0.0001% ごとに 0.0999% まで、その先は 0.1% ごと（約 2,000 本）。
+// 理由：比の刻みが 0.1% だけだと、高さ 4,000 px のカードは 2 px の移動で比が 0.05% しか変わらず、境を越えない。
+// 保証の範囲：見えている端が 1 px 以上で、カードの面積が 2×10^6 px² 程度まで（例：幅 280・高さ 4,000 px）、
+// 移動の後も見えている面積の比が 0.1% に届かない間は、2 px の移動を境が検出する。
 const THRESHOLDS = [
   Number.EPSILON,
-  ...Array.from({ length: 1000 }, (_, i) => (i + 1) / 1000),
+  ...Array.from({ length: 999 }, (_, i) => (i + 1) / 1_000_000),
+  ...Array.from({ length: 1000 }, (_, i) => (i + 1) / 1_000),
 ];
 const cards = new Map<Element, Card>();
 const visible = new Map<string, Set<Element>>();
@@ -31,8 +34,12 @@ let receive: Receiver | undefined;
 // 登録ごとの識別子。古い解除は、後の登録を止めない。
 let registration: object | undefined;
 let busy = false;
-// 監視が最後に報告した交差の有無と矩形。登録が変わった時か、報告の後に動いた時に、判定との食い違いを見て付け直す。
-type Report = { intersecting: boolean; rect: DOMRectReadOnly };
+// 監視が最後に報告した交差の有無と矩形。retried は、この食い違いで付け直し済みかどうか（食い違いが解けるまで持ち越す）。
+type Report = {
+  intersecting: boolean;
+  rect: DOMRectReadOnly;
+  retried: boolean;
+};
 let reports = new WeakMap<Element, Report>();
 
 function enqueue(id: string) {
@@ -107,48 +114,60 @@ function forget(id: string) {
   priority.delete(id);
 }
 
-// 登録から外した時だけ true を返す。
-function hide(id: string, element: Element): boolean {
+function hide(id: string, element: Element) {
   const group = visible.get(id);
-  if (!group?.delete(element)) return false;
+  if (!group?.delete(element)) return;
   if (!group.size) forget(id);
-  return true;
 }
 
 let observer: IntersectionObserver | undefined;
 let stop: (() => void) | undefined;
 
-// 登録に加えた時だけ true を返す。
-function show(card: Card, element: Element): boolean {
+function show(card: Card, element: Element) {
   const group = visible.get(card.id) ?? new Set<Element>();
   // 復帰や優先指定で先に登録済みなら、後着の通知では読み直さない。
-  if (group.has(element)) return false;
+  if (group.has(element)) return;
   if (!visible.size) {
     window.addEventListener("focus", refresh);
     stopChanges = subscribeBeatRowChanges(enqueue, refresh);
   }
   visible.set(card.id, group.add(element));
   enqueue(card.id);
-  return true;
 }
 
 // 見えているかは、通知・指定・inert・読取の前・受け渡しの前のどこでも、この同期の判定で決める。
-function judge(card: Card, element: Element, report?: Report) {
-  if (report) reports.set(element, report);
-  const inside = isCurrent(card) && intersectsBeatCard(element);
-  const changed = inside ? show(card, element) : hide(card.id, element);
-  resync(element, inside, changed);
+// clips は 1 回の IO の配送の中だけ渡す。配送の外（読取・指定・inert・MutationObserver）からは渡さない。
+function judge(
+  card: Card,
+  element: Element,
+  report?: Pick<Report, "intersecting" | "rect">,
+  clips?: Map<Element, ClipBox | null>,
+) {
+  // 新しい報告は、直前の報告の retried を引き継ぐ。付け直しの回数を、報告が届くたびに数え直さないため。
+  if (report)
+    reports.set(element, {
+      ...report,
+      retried: reports.get(element)?.retried ?? false,
+    });
+  const inside = isCurrent(card) && intersectsBeatCard(element, clips);
+  if (inside) show(card, element);
+  else hide(card.id, element);
+  resync(element, inside);
 }
 
-// 監視の記憶と判定が食い違い、かつ登録が変わったか報告の後に要素が動いていた時に付け直す。
-// 付け直しの初回通知で今の状態を取り直す。静止した食い違い（CSS の非表示や小数の丸め）は
-// 登録も矩形も変わらないので、付け直しを繰り返さない。
-function resync(element: Element, inside: boolean, changed: boolean) {
+// 監視の記憶と判定が食い違う時に、監視を付け直す。食い違いの 1 回につき付け直しは 1 回。
+// 付け直した後にカードが動いていれば、もう 1 回まで。静止した食い違い（CSS の非表示や小数の丸め）は
+// 矩形も変わらないので、付け直しを繰り返さない。
+function resync(element: Element, inside: boolean) {
   const report = reports.get(element);
-  if (!report || report.intersecting === inside) return;
-  if (!changed && sameRect(report.rect, element.getBoundingClientRect()))
+  if (!report) return;
+  if (report.intersecting === inside) {
+    report.retried = false;
     return;
-  reports.delete(element);
+  }
+  if (report.retried && sameRect(report.rect, element.getBoundingClientRect()))
+    return;
+  report.retried = true;
   observer?.unobserve(element);
   observer?.observe(element);
 }
@@ -184,13 +203,19 @@ function intersect(
   source: IntersectionObserver,
 ) {
   if (source !== observer) return;
+  // この配送の中では、show・hide・resync（unobserve・observe）は DOM の style と矩形を書かず、
+  // enqueue・forget・購読は読取を後の微小タスクに回すか登録するだけなので、祖先の切り取りの範囲は変わらない。
+  // 覚えた範囲はこの配送の中だけ使い、配送が終われば捨てる（モジュールの変数にしない）。
+  const clips = new Map<Element, ClipBox | null>();
   for (const { target, isIntersecting, boundingClientRect } of entries) {
     const card = cards.get(target);
     if (card)
-      judge(card, target, {
-        intersecting: isIntersecting,
-        rect: boundingClientRect,
-      });
+      judge(
+        card,
+        target,
+        { intersecting: isIntersecting, rect: boundingClientRect },
+        clips,
+      );
   }
 }
 
