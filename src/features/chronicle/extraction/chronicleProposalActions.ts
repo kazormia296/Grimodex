@@ -396,7 +396,8 @@ function validCandidates(action: Resolution): boolean {
   const { candidateEventIds: ids, existingEventId, origin, choice } = action;
   if (origin === "candidates") {
     if (ids.length === 0) return false;
-    if (choice === "skip-as-same" && existingEventId === undefined) return false;
+    if (choice === "skip-as-same" && existingEventId === undefined)
+      return false;
   }
   return (
     ids.length <= 3 &&
