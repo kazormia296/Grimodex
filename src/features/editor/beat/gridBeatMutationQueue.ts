@@ -1,4 +1,5 @@
 import { useLayoutEffect, useMemo } from "react";
+import { noteDraftChange } from "@/lib/editorQuiescence";
 import {
   _resetBeatInputStateForTests,
   addBeatInputMark,
@@ -25,6 +26,7 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
       composing: false,
     };
     function refresh(composing = mark.composing) {
+      noteDraftChange();
       mark.composing = composing;
       if (!composing && mark.generation < 0) removeBeatInputMark(mark);
       else addBeatInputMark(mark, scope(id));
@@ -50,7 +52,9 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
     return { mark, composition, update, cancel, settled };
   }, [id, draft]);
   useLayoutEffect(() => {
-    if (editing) return field.composition.onCompositionEnd;
+    if (!editing) return;
+    noteDraftChange();
+    return field.composition.onCompositionEnd;
   }, [editing, field]);
   return field;
 }
