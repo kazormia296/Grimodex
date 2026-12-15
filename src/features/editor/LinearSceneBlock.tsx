@@ -1216,13 +1216,12 @@ function MountedSceneBlock({
               }
             : null;
         const content = full.content;
-        // 保存は store の未配置ビートを渡して列を置き換えるため、保存前に必ず
-        // store へロードしておく (空のままだと beat 消失)。
+        // 読めた列は store へ入れる。読めない列は見送り、置き場には入れない。
         try {
           const beats = JSON.parse(full.unplacedBeatsDoc);
           setLoadedBeats(sceneId, beats);
         } catch {
-          useUnplacedBeatsStore.getState().setBeats(sceneId, [], "load");
+          // 読めない列は読込みを見送る（置き場には入れない）。
         }
         const parsed = blankIfEmptyDoc(
           content && content !== "{}" ? JSON.parse(content) : "",
