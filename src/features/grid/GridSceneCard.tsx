@@ -244,6 +244,7 @@ function GridSceneCardImpl({
     scope: { kind: "tree-node", entityId: scene.id },
     enabled: addingBeat,
     isDirty: () => addingBeatRef.current && beatController.dirty,
+    generation: () => beatController.generation,
     flush: commitBeat,
     discard: cancelBeat,
     recovery: () =>
