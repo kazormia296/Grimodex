@@ -272,6 +272,40 @@ describe("run_app_command の拒否は副作用なし", () => {
 });
 
 describe("run_app_command の実行と元に戻す", () => {
+  it("画面状態を返す道具は保存された除外ノートを無音で省く", async () => {
+    const { getUiStateTool } = await import("./appHelpTools");
+    const { useTreeStore } = await import("@/features/tree/treeStore");
+    const { makeNodeData } = await import("@/test-utils/nodeFixture");
+    const api = await import("@/features/tree/api");
+    const node = makeNodeData({
+      id: "n",
+      nodeType: "note",
+      contextMode: "always",
+      title: "ノートの題",
+    });
+    const get = vi
+      .spyOn(api, "getNode")
+      .mockResolvedValue({ ...node, contextMode: "hidden" } as Awaited<
+        ReturnType<typeof api.getNode>
+      >);
+    const { activeSceneId, nodes } = useTreeStore.getState();
+    useTreeStore.setState({ activeSceneId: "n", nodes: [node] });
+    try {
+      expect((await getUiStateTool()).content).toMatchObject({
+        activeScene: null,
+      });
+      for (const result of [
+        await runAppCommandTool({ command: "toggleLeftOverlay" }),
+        await applyLayoutPresetTool({ preset: "builtin:review" }),
+      ]) {
+        expect(result.content).toMatchObject({ ui: { activeScene: null } });
+        expect(JSON.stringify(result)).not.toContain(node.title);
+      }
+    } finally {
+      get.mockRestore();
+      useTreeStore.setState({ activeSceneId, nodes });
+    }
+  });
   it("overlay を開くと undoId と実行後の UI 状態を返し、元に戻すで閉じる", async () => {
     const result = await runAppCommandTool({ command: "toggleLeftOverlay" });
     expect(result.error).toBeUndefined();

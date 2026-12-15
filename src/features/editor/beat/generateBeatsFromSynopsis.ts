@@ -1,4 +1,5 @@
 import { useTreeStore } from "@/features/tree/treeStore";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import { getProject } from "@/features/project/api";
@@ -8,6 +9,8 @@ import {
   pendingUnplacedBeatLoad,
   keepBeatsThroughLoad,
 } from "./unplacedBeatLoad";
+import { bindInlineAiPrompt } from "../inlineAi/inlineAiPhaseBody";
+import { documentKeyForEditor } from "../document/documentKey";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { isBeatType, type BeatType } from "./beatTypes";
 import { getPromptCatalog } from "@/prompts/index";
@@ -101,10 +104,19 @@ export async function generateBeatsFromSynopsis(
   }
   const lang = project?.language ?? "ja";
 
-  const messages = getPromptCatalog(
-    lang,
-  ).beatGenerate.buildGenerateBeatsMessages(projectTitle, sceneTitle, synopsis);
+  const messages = bindInlineAiPrompt(
+    getPromptCatalog(lang).beatGenerate.buildGenerateBeatsMessages(
+      projectTitle,
+      sceneTitle,
+      synopsis,
+    ),
+    documentKeyForEditor("scene", sceneId),
+  );
 
+  if (await blockHiddenNote(sceneId)) {
+    callbacks?.onDone?.();
+    return;
+  }
   if (stopped()) return;
   callbacks?.onStart?.();
 
@@ -117,7 +129,8 @@ export async function generateBeatsFromSynopsis(
     auditPathId: "beats_from_synopsis",
   });
   if (!result.ok) {
-    callbacks?.onError?.(result.error);
+    if (result.phaseBodyBlocked) callbacks?.onDone?.();
+    else callbacks?.onError?.(result.error);
     return;
   }
 

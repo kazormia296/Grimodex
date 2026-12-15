@@ -1,6 +1,13 @@
 import { invoke, listen } from "@/lib/tauri";
+import i18next from "@/lib/i18n";
 import {
+  aiPolicyStopText,
+  isAiFeatureBlockedByPolicy,
+} from "@/features/ai-policy/policyGuard";
+import {
+  assertInlineAiNoteCanSend,
   assertInlineAiPromptCanSend,
+  blockHiddenNoteNow,
   inlineAiPromptDocument,
   InlineAiPhaseBodyBlockedError,
   isInlineAiPhaseBodyBlocked,
@@ -24,10 +31,7 @@ import {
   type AiAuditTransportContext,
   profileActivationStopAuditMetadata,
 } from "@/features/ai-audit/transportContext";
-import {
-  chatAuditRouteCoverage,
-  resolveChatAuditRoute,
-} from "@/features/chat/singleShotTransport";
+import { loadSingleShotTransport } from "@/features/chat/lazyTransportApi";
 
 interface StreamChunkPayload {
   streamId: string;
@@ -55,6 +59,7 @@ interface StreamAbortReceipt {
 }
 
 export interface InlineAiStreamCallbacks {
+  onDispatch?: () => void | boolean;
   onTextDelta: (delta: string) => void;
   onDone: (info: {
     stopReason: string;
@@ -75,6 +80,7 @@ export async function sendInlineAiStream(
   auditContext: AiAuditTransportContext,
   callbacks: InlineAiStreamCallbacks,
   options?: {
+    signal?: AbortSignal;
     model?: string | null;
     apiVariant?: string | null;
     // 機能別モデルのプロバイダ横断 override。
@@ -82,6 +88,8 @@ export async function sendInlineAiStream(
     endpointId?: string | null;
   },
 ): Promise<() => void> {
+  const signal = options?.signal;
+  signal?.throwIfAborted();
   const requireBinding = auditContext.pathId === "ab_inline";
   assertInlineAiPromptCanSend(messages, requireBinding);
   const args: Record<string, unknown> = {
@@ -95,6 +103,10 @@ export async function sendInlineAiStream(
     provider: options?.provider ?? null,
     endpointId: options?.endpointId ?? null,
   };
+  const { resolveChatAuditRoute, chatAuditRouteCoverage } =
+    await loadSingleShotTransport();
+  signal?.throwIfAborted();
+  assertInlineAiPromptCanSend(messages, requireBinding);
   const route = resolveChatAuditRoute(args);
   const routeCoverage = chatAuditRouteCoverage(route);
   const audit = await beginAiAuditExecution({
@@ -322,10 +334,11 @@ export async function sendInlineAiStream(
     throw error;
   }
 
+  let dispatched = false;
   const cleanup = () => {
     if (!uiActive && cleanupRequested) return;
     uiActive = false;
-    if (transportTerminal) return;
+    if (transportTerminal || (signal?.aborted && !dispatched)) return;
     cleanupRequested = true;
     void requestAbort();
   };
@@ -333,23 +346,57 @@ export async function sendInlineAiStream(
   const cancelBodyDispatch = () => {
     releaseListeners();
     return cancelAiAuditExecution(audit, {
-      reason: "inline-ai-phase-body-blocked",
+      reason: signal?.aborted
+        ? "inline-ai-aborted"
+        : "inline-ai-phase-body-blocked",
       metadata: { phase: "before-ipc-dispatch", providerDispatched: false },
     });
   };
+  const documentKey = inlineAiPromptDocument(messages);
   try {
+    signal?.throwIfAborted();
+    if (
+      documentKey?.kind === "tree" &&
+      (requireBinding || auditContext.pathId === "inline_ai_stream")
+    ) {
+      await assertInlineAiNoteCanSend(documentKey.id);
+      signal?.throwIfAborted();
+    }
     assertInlineAiPromptCanSend(messages, requireBinding);
   } catch (error) {
-    await cancelBodyDispatch();
+    try {
+      await cancelBodyDispatch();
+    } catch (cancelError) {
+      console.warn("Inline AI audit cancellation failed", cancelError);
+    }
     throw error;
   }
 
-  const documentKey = inlineAiPromptDocument(messages);
   const bodyBlocked = Symbol("項目の本文の送出を拒否");
+  let blockedReason: string | undefined;
   const dispatch =
-    documentKey?.kind === "codex"
+    signal || documentKey || requireBinding
       ? invoke<void | typeof bodyBlocked>("send_inline_ai_stream", args, {
-          allow: () => !isInlineAiPhaseBodyBlocked(documentKey),
+          allow: () => {
+            if (signal?.aborted || isInlineAiPhaseBodyBlocked(documentKey))
+              return false;
+            if (
+              documentKey?.kind === "tree" &&
+              blockHiddenNoteNow(documentKey.id)
+            ) {
+              blockedReason = i18next.t("inlineAi.noteHidden");
+              return false;
+            }
+            if (requireBinding && isAiFeatureBlockedByPolicy("bodyWrite")) {
+              blockedReason =
+                aiPolicyStopText("bodyWrite") ??
+                i18next.t("aiPolicy.disabledReason.policy");
+              return false;
+            }
+            if (callbacks.onDispatch?.() === false) return false;
+            dispatched = true;
+            return true;
+          },
           cancelledValue: bodyBlocked,
         })
       : invoke<void>("send_inline_ai_stream", args);
@@ -360,10 +407,9 @@ export async function sendInlineAiStream(
       try {
         await cancelBodyDispatch();
       } catch (error) {
-        if (uiActive) callbacks.onError(auditErrorSnapshot(error).message);
-        return;
+        console.warn("Inline AI audit cancellation failed", error);
       }
-      const error = new InlineAiPhaseBodyBlockedError();
+      const error = new InlineAiPhaseBodyBlockedError(blockedReason);
       if (uiActive) callbacks.onError(error.message, error);
     },
     (e: unknown) => {

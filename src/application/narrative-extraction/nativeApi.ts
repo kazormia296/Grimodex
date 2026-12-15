@@ -317,6 +317,7 @@ export interface ReviewBundleProposal
   readonly reconciliationEnvelopeDigest?: string | null;
   readonly reconciliationEnvelopeSchemaVersion?: 1 | 2 | null;
   readonly latestDecision: ReviewBundleLatestDecision | null;
+  readonly existingEvents?: readonly ChronicleEventHint[];
   /** Present when Native already applied this proposal (partial Apply / cold-start). */
   readonly application?: ReviewBundleProposalApplication | null;
   /** Native's bulk-approval judgement; current Chronicle reviews only. */
