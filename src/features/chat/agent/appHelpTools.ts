@@ -107,6 +107,6 @@ export async function getAppHelpTool(
 }
 
 export async function getUiStateTool(): Promise<ToolReturn> {
-  const { readUiState } = await import("@/help/uiState");
-  return ok("get_ui_state", readUiState(), "Current UI state");
+  const { readUiStateForAi } = await import("@/help/uiState");
+  return ok("get_ui_state", await readUiStateForAi(), "Current UI state");
 }

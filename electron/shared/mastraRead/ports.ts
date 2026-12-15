@@ -61,6 +61,7 @@ export interface CoreTreeNode {
   readonly parentId: string | null;
   readonly nodeType: CoreNodeType;
   readonly title: string;
+  readonly contextMode?: string | null;
   /** The fractional-index key; siblings are ordered by comparing it. */
   readonly sortOrder: string;
   readonly storyTimeOrder: string | null;
@@ -334,6 +335,8 @@ export interface ChronicleCodexVisibility {
 export interface CoreChronicleData {
   getEvents(projectId: string): Promise<EventRow[]>;
   getSceneEvents(projectId: string): Promise<SceneEventRow[]>;
+  /** 題を画面のツリーから取る場合は、保存された設定でも絞る。 */
+  listHiddenNoteIds?(projectId: string): Promise<ReadonlySet<string>>;
   /** The codex id to name. Hidden entries are in it (DR-MP4-37: moved as it is). */
   getCodexNames(projectId: string): Promise<Map<string, string>>;
   getCodexNameRows(

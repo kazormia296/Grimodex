@@ -54,6 +54,7 @@ export async function readTreeRows(
       chronicleStartMinute: treeNodes.chronicleStartMinute,
       chronicleStartGranularity: treeNodes.chronicleStartGranularity,
       chroniclePrecision: treeNodes.chroniclePrecision,
+      contextMode: treeNodes.contextMode,
     })
     .from(treeNodes)
     .where(

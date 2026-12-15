@@ -4,6 +4,8 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 type ListenHandler = (payload: unknown) => void;
 const listeners = new Map<string, ListenHandler>();
 const invokeMock = vi.fn();
+const getNode = vi.hoisted(() => vi.fn());
+vi.mock("@/features/tree/api", () => ({ getNode }));
 const auditMocks = vi.hoisted(() => ({
   begin: vi.fn(async (input: Record<string, unknown>) => ({
     ...input,
@@ -128,6 +130,24 @@ describe("generateBeatsFromSynopsis", () => {
     invokeMock.mockResolvedValue(undefined);
     addBeatMock.mockReset();
     seedWritableProject();
+  });
+
+  it("除外ノートの要旨からはビートを提案しない", async () => {
+    const { toast } = await import("sonner");
+    const info = vi.spyOn(toast, "info");
+    getNode.mockResolvedValueOnce({ nodeType: "note", contextMode: "hidden" });
+    const onStart = vi.fn();
+    const onDone = vi.fn();
+    await generateBeatsFromSynopsis("scene-1", { onStart, onDone });
+    expect(onDone).toHaveBeenCalledOnce();
+    expect(onStart).not.toHaveBeenCalled();
+    expect(
+      invokeMock.mock.calls.some(([cmd]) => cmd === "send_inline_ai_stream"),
+    ).toBe(false);
+    expect(info).toHaveBeenCalledWith(expect.any(String), {
+      id: "inlineAi.noteHidden",
+    });
+    info.mockRestore();
   });
 
   it("本文の提案がオフの作品では AI を呼ばず、ビートを足さない", async () => {

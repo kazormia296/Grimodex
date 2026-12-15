@@ -1,11 +1,14 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@/lib/tauri";
+import { seedWritableProject } from "@/test-utils/writableProject";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { generateInlineAi } from "./inlineAiApi";
+import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import {
   bindInlineAiPrompt,
   InlineAiPhaseBodyBlockedError,
@@ -52,7 +55,8 @@ function setBaseMode(contextMode: "always" | "hidden") {
 describe.each([
   {
     path: "インライン AI API の文書キー連携",
-    start: () =>
+    abortable: true,
+    start: (signal?: AbortSignal) =>
       generateInlineAi(
         {
           id: "continue",
@@ -68,13 +72,14 @@ describe.each([
           codexSummaries: "",
         },
         vi.fn(),
-        undefined,
+        signal,
         "ja",
         BASE,
       ),
   },
   {
     path: "ストリーミングの送出判定",
+    abortable: false,
     start: () =>
       new Promise<void>((resolve, reject) => {
         void sendInlineAiStream(
@@ -88,10 +93,12 @@ describe.each([
         ).catch(reject);
       }),
   },
-])("$path", ({ start }) => {
+])("$path", ({ start, abortable }) => {
   beforeEach(() => {
     vi.clearAllMocks();
     useTreeStore.setState({ projectId: "project" });
+    publishCurrentProjectId("project");
+    seedWritableProject();
     useAiSettingsStore.setState({
       settings: {
         ...DEFAULT_AI_SETTINGS,
@@ -102,7 +109,46 @@ describe.each([
     setBaseMode("always");
   });
 
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    publishCurrentProjectId(null);
+    vi.unstubAllGlobals();
+  });
+
+  if (abortable)
+    it("IPC の待機中に中止した生成は送信も記録もしない", async () => {
+      let release!: () => void;
+      const busy = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const bridge = vi.fn(async (command: string) => {
+        if (command === "busy_mutation") await busy;
+        return RESPONSE;
+      });
+      vi.stubGlobal("grimodex", {
+        shell: "electron",
+        invoke: bridge,
+        listen: () => () => {},
+      });
+      const queue = Array.from({ length: 4 }, () => invoke("busy_mutation"));
+      const controller = new AbortController();
+      const result = start(controller.signal);
+      try {
+        await vi.waitFor(() =>
+          expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toContain(
+            STREAM_COMMAND,
+          ),
+        );
+        controller.abort();
+        await result;
+      } finally {
+        release();
+        await Promise.all(queue);
+      }
+      expect(bridge.mock.calls.map(([cmd]) => cmd)).not.toContain(
+        STREAM_COMMAND,
+      );
+      expect(recordAiUsage).not.toHaveBeenCalled();
+    });
 
   it.each([
     { name: "待機中に基本設定が非公開になると本文が送られない", hidden: true },

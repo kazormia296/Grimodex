@@ -6,6 +6,7 @@ import {
   foreshadowsForListFromWire,
   openForeshadowsFromWire,
 } from "../features/foreshadow/readRows.js";
+import { isNoteHiddenFromAi } from "../features/codex/context/codexVisibilityPolicy.js";
 import { requireCoreProjectId } from "./readContext.js";
 import type { CoreToolResult } from "./toolResult.js";
 
@@ -129,7 +130,7 @@ export async function getForeshadowDetail(
   // disappears or is duplicated) is left out, like the links of get_thread_scenes:
   // its scene id is not handed to the model, which would only get "Scene not
   // found" from get_scene. The count in the summary is the count after that.
-  const setupRows = await db
+  const setups = await db
     .select({
       sceneId: foreshadowSetups.sceneId,
       kind: foreshadowSetups.kind,
@@ -139,12 +140,16 @@ export async function getForeshadowDetail(
       aiRationale: foreshadowSetups.aiRationale,
       isOrphan: foreshadowSetups.isOrphan,
       sceneTitle: treeNodes.title,
+      nodeType: treeNodes.nodeType,
+      contextMode: treeNodes.contextMode,
     })
     .from(foreshadowSetups)
     .innerJoin(treeNodes, eq(foreshadowSetups.sceneId, treeNodes.id))
     .where(
       and(eq(foreshadowSetups.foreshadowId, id), isNull(treeNodes.archivedAt)),
     );
+
+  const setupRows = setups.filter((row) => !isNoteHiddenFromAi(row));
 
   // The title of the payoff scene (null when there is no `payoffSceneId`). A payoff
   // scene that is archived is null, the same as when there is no row: its id is not
@@ -153,12 +158,18 @@ export async function getForeshadowDetail(
   let payoffScene: { id: string; title: string } | null = null;
   if (fs.payoffSceneId) {
     const [row] = await db
-      .select({ id: treeNodes.id, title: treeNodes.title })
+      .select({
+        id: treeNodes.id,
+        title: treeNodes.title,
+        nodeType: treeNodes.nodeType,
+        contextMode: treeNodes.contextMode,
+      })
       .from(treeNodes)
       .where(
         and(eq(treeNodes.id, fs.payoffSceneId), isNull(treeNodes.archivedAt)),
       );
-    if (row) payoffScene = { id: row.id, title: row.title };
+    if (row && !isNoteHiddenFromAi(row))
+      payoffScene = { id: row.id, title: row.title };
   }
 
   const content = {

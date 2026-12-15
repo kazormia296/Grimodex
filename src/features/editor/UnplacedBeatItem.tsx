@@ -262,11 +262,18 @@ export function UnplacedBeatItem({
     setMenuOpen(false);
   }, [mainEditor, sceneId, beat]);
 
-  const handlePlaceAtEndAndGenerate = useCallback(() => {
+  const placing = useRef(false);
+  const handlePlaceAtEndAndGenerate = useCallback(async () => {
     setMenuOpen(false);
-    if (!mainEditor || isGridBeatMutationRunning(sceneId)) return;
-    if (!placeBeatAtEnd(mainEditor, sceneId, beat)) return;
-    void generateBeatOnce(mainEditor, beat.id, sceneId);
+    // Grid の保存中は仮の文を本文へ持ち出さない（置く操作と同じ）。
+    if (!mainEditor || placing.current || isGridBeatMutationRunning(sceneId))
+      return;
+    placing.current = true;
+    try {
+      await generateBeatOnce(mainEditor, beat, sceneId);
+    } finally {
+      placing.current = false;
+    }
   }, [mainEditor, sceneId, beat]);
 
   const handleDuplicate = useCallback(() => {

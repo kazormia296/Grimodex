@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { inlineAiPromptDocument } from "@/features/editor/inlineAi/inlineAiPhaseBody";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import { useTranslation } from "react-i18next";
 import {
   Dialog,
@@ -95,16 +104,46 @@ export function AbInlineDialog({
     [slots, state.results, t, defaultModel],
   );
 
-  const handleRun = useCallback(() => {
-    // 開いた後に方針が変わっても、本文の生成と同じ条件で送らない。
-    if (blockIfPolicyOff("bodyWrite")) return;
-    void run(
-      { messages },
-      slots.map((s) => ({
-        id: s.id,
-        config: normalizeAbConfig(s.config, false),
-      })),
-    );
+  const busy = useRef(false);
+  const [pending, setPending] = useState(false);
+  const latest = useRef({ mounted: false, open, slots, messages });
+  useLayoutEffect(() => {
+    latest.current = { mounted: true, open, slots, messages };
+    return () => {
+      latest.current.mounted = false;
+    };
+  }, [open, slots, messages]);
+
+  const handleRun = useCallback(async () => {
+    if (busy.current) return;
+    busy.current = true;
+    setPending(true);
+    try {
+      const key = inlineAiPromptDocument(messages);
+      if (key?.kind === "tree") {
+        const request = latest.current;
+        if (await blockHiddenNote(key.id)) return;
+        if (
+          latest.current !== request ||
+          !request.mounted ||
+          !request.open ||
+          request.slots !== slots ||
+          request.messages !== messages
+        )
+          return;
+      }
+      if (blockIfPolicyOff("bodyWrite")) return;
+      await run(
+        { messages },
+        slots.map((s) => ({
+          id: s.id,
+          config: normalizeAbConfig(s.config, false),
+        })),
+      );
+    } finally {
+      busy.current = false;
+      setPending(false);
+    }
   }, [run, messages, slots]);
 
   const handleAdopt = useCallback(
@@ -131,7 +170,7 @@ export function AbInlineDialog({
             onChange={setSlots}
             defaultModel={defaultModel}
             allowProviderOverride={false}
-            disabled={state.running}
+            disabled={pending}
             onInvalidateSlot={invalidate}
           />
 
@@ -141,6 +180,7 @@ export function AbInlineDialog({
                 columns={columns}
                 running={state.running}
                 chosenId={state.chosenId}
+                adoptable={!pending || state.running}
                 onAdopt={handleAdopt}
               />
             </div>
@@ -151,7 +191,7 @@ export function AbInlineDialog({
           <button
             type="button"
             onClick={handleRun}
-            disabled={state.running || !runnable}
+            disabled={pending || !runnable}
             className="rounded-md bg-primary px-4 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
           >
             {state.running ? t("abTest.running") : t("abTest.run")}

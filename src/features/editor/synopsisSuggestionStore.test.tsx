@@ -31,12 +31,16 @@ vi.mock("@/features/tree/treeStore", () => ({
     }),
   },
 }));
-vi.mock("@/features/tree/api", () => ({ loadSceneContent: mockLoadScene }));
+const getNode = vi.hoisted(() => vi.fn());
+vi.mock("@/features/tree/api", () => ({
+  loadSceneContent: mockLoadScene,
+  getNode,
+}));
 vi.mock("@/features/chat/chatApi", () => ({
   generateSynopsisFromContent: mockGenerate,
 }));
 vi.mock("@/lib/prosemirror", () => ({
-  prosemirrorToText: () => "本文テキスト",
+  prosemirrorToText: (raw: unknown) => (raw === "" ? "" : "本文テキスト"),
 }));
 vi.mock("i18next", () => ({ default: { t: (k: string) => k } }));
 
@@ -44,6 +48,7 @@ import { useSynopsisSuggestionStore } from "./synopsisSuggestionStore";
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockLoadScene.mockReset().mockResolvedValue({ type: "doc" });
   mockBlockIfPolicyOff.mockReturnValue(false);
   mockIsBlocked.mockReturnValue(false);
   useSynopsisSuggestionStore.setState({ pending: null });
@@ -98,11 +103,13 @@ describe("生成提案の通知", () => {
       await act(async () => {
         fireEvent.click(generate);
         fireEvent.click(generate);
+        await vi.dynamicImportSettled();
       });
       expect(mockGenerate).toHaveBeenCalledExactlyOnceWith(
         "T",
         "本文テキスト",
         { projectId: "owner", workspace },
+        expect.any(Function),
       );
       expect(mockUpdateSynopsis).toHaveBeenCalledExactlyOnceWith(
         "s1",
@@ -125,6 +132,25 @@ describe("synopsisSuggestionStore — bodyWrite gate", () => {
     expect(useSynopsisSuggestionStore.getState().pending?.sceneId).toBe("s1");
   });
 
+  it.each(["", "本文"])(
+    "除外ノートの提案は生成せず終了する: %s",
+    async (raw) => {
+      mockLoadScene.mockResolvedValueOnce(raw);
+      const info = vi.spyOn(toast, "info");
+      getNode.mockResolvedValueOnce({
+        nodeType: "note",
+        contextMode: "hidden",
+      });
+      await acceptProposal();
+      expect(mockGenerate).not.toHaveBeenCalled();
+      expect(mockUpdateSynopsis).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledWith("inlineAi.noteHidden", {
+        id: "inlineAi.noteHidden",
+      });
+      info.mockRestore();
+    },
+  );
+
   it("generate: bodyWrite=off なら生成を呼ばず即 return", async () => {
     mockBlockIfPolicyOff.mockReturnValue(true);
     await acceptProposal();
@@ -141,10 +167,12 @@ describe("synopsisSuggestionStore — bodyWrite gate", () => {
       return { type: "doc" };
     });
     await acceptProposal();
-    expect(mockGenerate).toHaveBeenCalledWith("T", "本文テキスト", {
-      projectId: "owner",
-      workspace,
-    });
+    expect(mockGenerate).toHaveBeenCalledWith(
+      "T",
+      "本文テキスト",
+      { projectId: "owner", workspace },
+      expect.any(Function),
+    );
     expect(mockUpdateSynopsis).toHaveBeenCalledWith("s1", "生成あらすじ");
   });
 });
