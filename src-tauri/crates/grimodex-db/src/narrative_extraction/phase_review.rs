@@ -1,4 +1,4 @@
-//! Native-only verification of a saved quote, independent of Phase binding.
+//! Independent Native checks for a saved quote and an existing Phase binding.
 
 use grimodex_core::contract_string::is_contract_non_empty;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -100,6 +100,242 @@ pub(super) fn check_phase_evidence(
         start_utf16,
         end_utf16: start_utf16 + quote.encode_utf16().count(),
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ExistingPhaseCheck {
+    InvalidInput,
+    EntryNotInProject,
+    PhaseMissing,
+    EntryMismatch,
+    VersionMismatch,
+    AnchorMissing {
+        version: u64,
+    },
+    AnchorUnavailable {
+        version: u64,
+    },
+    Matched {
+        version: u64,
+        anchor_node_id: String,
+    },
+}
+
+/// Check a BindExisting proposal in the caller's snapshot, not a manual Phase edit.
+#[allow(dead_code)] // D3-04: not wired into proposal review yet.
+pub(super) fn check_existing_phase(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+    phase_id: &str,
+    expected_version: u64,
+) -> anyhow::Result<ExistingPhaseCheck> {
+    use ExistingPhaseCheck::*;
+    const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+    if ![project_id, entry_id, phase_id]
+        .into_iter()
+        .all(is_contract_non_empty)
+        || expected_version > MAX_SAFE_INTEGER
+    {
+        return Ok(InvalidInput);
+    }
+    anyhow::ensure!(
+        !conn.is_autocommit(),
+        "existing phase verification requires a caller-owned transaction"
+    );
+    let project: Option<String> = conn
+        .query_row(
+            "SELECT project_id FROM codex_entries WHERE id = ?1",
+            [entry_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(project) = project else {
+        return Ok(EntryNotInProject);
+    };
+    anyhow::ensure!(is_contract_non_empty(&project), "invalid entry project ID");
+    if project != project_id {
+        return Ok(EntryNotInProject);
+    }
+
+    // Decode in review order: a stale binding must not inspect the anchor.
+    let mut stmt = conn.prepare(
+        "SELECT entry_id, version, anchor_node_id FROM codex_entry_phases WHERE id = ?1",
+    )?;
+    let mut rows = stmt.query([phase_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(PhaseMissing);
+    };
+    let parent: String = row.get(0)?;
+    anyhow::ensure!(is_contract_non_empty(&parent), "invalid phase entry ID");
+    if parent != entry_id {
+        return Ok(EntryMismatch);
+    }
+    let version = u64::try_from(row.get::<_, i64>(1)?)?;
+    anyhow::ensure!(version <= MAX_SAFE_INTEGER, "invalid phase version");
+    if version != expected_version {
+        return Ok(VersionMismatch);
+    }
+    let Some(anchor_node_id) = row.get::<_, Option<String>>(2)? else {
+        return Ok(AnchorMissing { version });
+    };
+    anyhow::ensure!(
+        is_contract_non_empty(&anchor_node_id),
+        "invalid phase anchor ID"
+    );
+    if !crate::domain_writes::is_live_scene(conn, project_id, &anchor_node_id)? {
+        return Ok(AnchorUnavailable { version });
+    }
+    Ok(Matched {
+        version,
+        anchor_node_id,
+    })
+}
+
+#[cfg(test)]
+mod existing_phase_tests {
+    use super::{check_existing_phase, ExistingPhaseCheck::*};
+
+    fn fixture() -> anyhow::Result<crate::Database> {
+        let db = crate::test_support::current_schema_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id) VALUES ('p'), ('other');
+                 INSERT INTO codex_entries (id, project_id) VALUES
+                   ('e', 'p'), ('second', 'p'), ('foreign', 'other');
+                 INSERT INTO tree_nodes (id, project_id, node_type, parent_id) VALUES
+                   ('root', 'p', 'folder', NULL), ('s', 'p', 'scene', 'root');
+                 INSERT INTO codex_entry_phases (id, entry_id, version, anchor_node_id) VALUES
+                   ('initial', 'e', 0, 's'), ('later', 'e', 7, 's'), ('orphan', 'e', 3, NULL),
+                   ('max', 'e', 9007199254740991, 's');",
+            )?;
+            Ok(())
+        })?;
+        Ok(db)
+    }
+
+    #[test]
+    fn requires_a_transaction_and_valid_binding_values() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            assert!(check_existing_phase(conn, "p", "e", "initial", 0).is_err());
+            Ok(())
+        })?;
+        db.with_read_transaction(|conn| {
+            for (project, entry, phase, version) in [
+                ("", "e", "initial", 0),
+                ("p", "\u{feff}　", "initial", 0),
+                ("p", "e", "", 0),
+                ("p", "missing", "initial", 9_007_199_254_740_992),
+            ] {
+                assert_eq!(
+                    check_existing_phase(conn, project, entry, phase, version)?,
+                    InvalidInput
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn checks_entry_then_phase_then_exact_version_before_anchor() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_read_transaction(|conn| {
+            let check =
+                |entry, phase, version| check_existing_phase(conn, "p", entry, phase, version);
+            assert_eq!(check("missing", "gone", 0)?, EntryNotInProject);
+            assert_eq!(check("foreign", "initial", 0)?, EntryNotInProject);
+            assert_eq!(check("e", "gone", 0)?, PhaseMissing);
+            assert_eq!(check("second", "later", 0)?, EntryMismatch);
+            assert_eq!(check("e", "later", 0)?, VersionMismatch);
+            assert_eq!(check("e", "initial", 1)?, VersionMismatch);
+            assert_eq!(check("e", "orphan", 0)?, VersionMismatch);
+            assert_eq!(check("e", "orphan", 3)?, AnchorMissing { version: 3 });
+            for (phase, version) in [("initial", 0), ("later", 7), ("max", 9_007_199_254_740_991)] {
+                assert_eq!(
+                    check("e", phase, version)?,
+                    Matched {
+                        version,
+                        anchor_node_id: "s".into()
+                    }
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn requires_a_live_scene_path_in_the_same_project() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO tree_nodes (id, project_id, node_type, parent_id, archived_at) VALUES
+                   ('foreign', 'other', 'scene', NULL, NULL), ('note', 'p', 'note', NULL, NULL),
+                   ('archived', 'p', 'scene', NULL, '2026-01-01'),
+                   ('hidden', 'p', 'folder', NULL, '2026-01-01'),
+                   ('nested', 'p', 'folder', 'hidden', NULL), ('child', 'p', 'scene', 'nested', NULL),
+                   ('misplaced', 'p', 'scene', 'note', NULL);
+                 INSERT INTO codex_entry_phases (id, entry_id, version, anchor_node_id)
+                   SELECT id, 'e', 4, id FROM tree_nodes;
+                 PRAGMA foreign_keys = OFF;
+                 INSERT INTO codex_entry_phases (id, entry_id, version, anchor_node_id)
+                   VALUES ('dangling', 'e', 4, 'gone');
+                 PRAGMA foreign_keys = ON;",
+            )?;
+            Ok(())
+        })?;
+        db.with_read_transaction(|conn| {
+            for phase in [
+                "dangling",
+                "foreign",
+                "note",
+                "archived",
+                "child",
+                "misplaced",
+            ] {
+                assert_eq!(
+                    check_existing_phase(conn, "p", "e", phase, 0)?,
+                    VersionMismatch
+                );
+                assert_eq!(
+                    check_existing_phase(conn, "p", "e", phase, 4)?,
+                    AnchorUnavailable { version: 4 },
+                    "{phase}"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn corrupt_storage_is_not_absence_or_a_conflict() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO codex_entry_phases (id, entry_id, version, anchor_node_id) VALUES
+                   ('text', 'e', 'broken', 's'), ('negative', 'e', -1, 's'),
+                   ('unsafe', 'e', 9007199254740992, 's'), ('blob', 'e', 2, X'FF'),
+                   ('blank', 'e', 2, ' ');
+                 PRAGMA foreign_keys = ON;",
+            )?;
+            Ok(())
+        })?;
+        db.with_read_transaction(|conn| {
+            for phase in ["text", "negative", "unsafe", "blob", "blank"] {
+                assert!(
+                    check_existing_phase(conn, "p", "e", phase, 2).is_err(),
+                    "{phase}"
+                );
+            }
+            assert_eq!(
+                check_existing_phase(conn, "p", "e", "blob", 0)?,
+                VersionMismatch
+            );
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
