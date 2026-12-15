@@ -147,6 +147,7 @@ let failWrite: boolean;
 let beatRead: ReturnType<typeof latch> | undefined;
 const beatReads = vi.fn();
 const beatWrites = vi.fn();
+const proseDecisions = vi.fn();
 const openWorkspace = vi.fn();
 let startup: "launcher" | "loading" | undefined;
 const success = (value: unknown = null) => ({ ok: true, value });
@@ -158,6 +159,7 @@ async function invoke(
     params?: SqlValue[];
     payload?: Record<string, SqlValue> & {
       patch?: { unplacedBeatsDoc: string };
+      body?: Record<string, SqlValue>;
     };
   } = {},
 ) {
@@ -194,7 +196,26 @@ async function invoke(
       return success({ rows: [] });
     }
   }
-  const p = args.payload;
+  let p = args.payload;
+  if (
+    command === "agent_apply_prose_stage" ||
+    command === "agent_accept_prose_stage" ||
+    command === "agent_discard_prose_stage"
+  ) {
+    const stagingId = p!.stagingId;
+    proseDecisions(command, stagingId);
+    const status =
+      command === "agent_discard_prose_stage" ? "discarded" : "accepted";
+    db.run("UPDATE prose_staging SET status = ? WHERE id = ?", [
+      status,
+      stagingId,
+    ]);
+    if (command !== "agent_apply_prose_stage") {
+      return success({ status, stagingId, sceneId: scene.id });
+    }
+    command = "save_scene_body_bundle";
+    p = p!.body;
+  }
   if (command === "save_scene_body_bundle" && p && write) {
     beatWrites(p);
     write.entered();
@@ -296,6 +317,7 @@ beforeEach(async () => {
   starts.mockClear();
   beatReads.mockClear();
   beatWrites.mockClear();
+  proseDecisions.mockClear();
   context = write = undefined;
   failWrite = false;
   vi.spyOn(toast, "info");
@@ -1131,10 +1153,7 @@ it.each(["離脱直後", "破棄後"])(
   },
 );
 
-async function linearPair() {
-  seedGridWorkspace();
-  const { useLinearEditorStore } =
-    await import("@/features/editor/linearEditorStore");
+function seedOtherScene(unplacedBeatsDoc = "[]") {
   const other = makeNodeData({ id: "scene-2", projectId });
   insert(treeNodes, {
     id: other.id,
@@ -1143,13 +1162,21 @@ async function linearPair() {
     title: other.title,
     version: 0,
     content: doc("Other"),
-    unplacedBeatsDoc: "[]",
+    unplacedBeatsDoc,
     sortOrder: 1,
     charCount: 5,
     createdAt,
     updatedAt: createdAt,
   });
   useTreeStore.setState({ nodes: [scene, other] });
+  return other;
+}
+
+async function linearPair() {
+  seedGridWorkspace();
+  const { useLinearEditorStore } =
+    await import("@/features/editor/linearEditorStore");
+  const other = seedOtherScene();
   const linear = useLinearEditorStore.getState;
   linear().setInlineAiOwner(null);
   async function block(id: string) {
@@ -1302,35 +1329,52 @@ it("Linear 二場面: A 実行中の B のコマンド・パレット送信と A
   expect(ai().sessionId).toBeNull();
 });
 
+async function showProposal(mode = "insert") {
+  act(() => {
+    body()!.commands.setTextSelection(1);
+  });
+  insert(proseStaging, {
+    id: "p",
+    projectId,
+    sceneId: scene.id,
+    status: "proposed",
+    createdAt,
+    proposedContent: JSON.stringify({
+      mode,
+      text: "_",
+      replaceFrom: 2,
+      replaceTo: 3,
+    }),
+  });
+  await act(async () => staging().requestResurface(scene.id));
+  expect(ai().status).toBe("diffShown");
+  expect(ai().activeEditor).toBe(body());
+  expect(ai().stagingId).toBe("p");
+  expect(ai().mode).toBe(mode);
+  expect(body()?.getText()).toBe(mode === "insert" ? "_Seed" : "Se_ed");
+  return body()!.view.dom;
+}
+
+it.each(["insert", "replace"])(
+  "中央の専用提案 %s: 差分の表示中もクリックで本文にフォーカスできる",
+  async (mode) => {
+    await open();
+    const dom = await showProposal(mode);
+    expect(dom.isContentEditable).toBe(true);
+    await userEvent.click(dom);
+    expect(document.activeElement).toBe(dom);
+    expect(ai().status).toBe("diffShown");
+  },
+);
+
 it.each(["insert", "replace"])(
   "中央の専用提案 %s: Grid 入力中でも tryShow で一度だけ表示",
   async (mode) => {
     await open();
     const { input, change, cancel } = await add();
     change();
-    act(() => {
-      body()!.commands.setTextSelection(1);
-    });
-    insert(proseStaging, {
-      id: "p",
-      projectId,
-      sceneId: scene.id,
-      status: "proposed",
-      createdAt,
-      proposedContent: JSON.stringify({
-        mode,
-        text: "_",
-        replaceFrom: 2,
-        replaceTo: 3,
-      }),
-    });
-    await act(async () => staging().requestResurface(scene.id));
+    await showProposal(mode);
     expect(input.value).toBe("new");
-    expect(ai().status).toBe("diffShown");
-    expect(ai().activeEditor).toBe(body());
-    expect(ai().stagingId).toBe("p");
-    expect(ai().mode).toBe(mode);
-    expect(body()?.getText()).toBe(mode === "insert" ? "_Seed" : "Se_ed");
     expect(staging().pending).toBeNull();
     expect(toast.info).not.toHaveBeenCalledWith(
       i18next.t("inlineAi.gridBeatPending"),
@@ -1338,6 +1382,219 @@ it.each(["insert", "replace"])(
     cancel();
     expect(starts).toHaveBeenCalledExactlyOnceWith(encodeDocumentKey(key));
     expect(streams).toHaveLength(0);
+  },
+);
+
+describe("中央の専用提案のキー", () => {
+  function expectUndecided() {
+    expect(proseDecisions).not.toHaveBeenCalled();
+    expect(ai().status).toBe("diffShown");
+    expect(ai().stagingId).toBe("p");
+    expect(ai().activeEditor).toBe(body());
+    expect(body()?.getText()).toBe("_Seed");
+    expect(body()?.view.dom.querySelector(".diff-add")?.textContent).toBe("_");
+    expect(
+      db.exec(
+        "SELECT t.content, t.version, p.status FROM tree_nodes t JOIN prose_staging p ON t.id = p.scene_id WHERE p.id = 'p'",
+      )[0].values,
+    ).toEqual([[doc("Seed"), 0, "proposed"]]);
+  }
+
+  const press = (key: string) =>
+    key === "Tab" ? userEvent.tab() : userEvent.keyboard("{Escape}");
+
+  describe.each(["追加", "編集"])("別場面の Grid %s", (mode) => {
+    it.each(["Tab", "Escape"])(
+      "%s はその欄の移動・保存または取消だけ",
+      async (key) => {
+        const other = seedOtherScene(oldBeats);
+        useTreeStore.getState().setNodePreview(other.id, {
+          unplaced: '["old"]',
+          unplacedBeatIds: ["b"],
+        });
+        await open();
+        await showProposal();
+        const grid = render(
+          <>
+            {gridCard(other)}
+            <button type="button">次</button>
+          </>,
+        );
+        if (mode === "追加") {
+          await userEvent.click(
+            grid.getByRole("button", {
+              name: i18next.t("grid.card.addBeatPrompt"),
+            }),
+          );
+        } else {
+          await userEvent.dblClick(grid.getByText("old"));
+        }
+        const field = () => grid.container.querySelector("textarea");
+        await until(field);
+        const input = field()!;
+        await userEvent.fill(input, "new");
+        expect(document.activeElement).toBe(input);
+        expect(isGridBeatPending(other.id)).toBe(true);
+        await press(key);
+        expectUndecided();
+        await until(() => !field() && !isGridBeatPending(other.id));
+        expect(beatWrites).toHaveBeenCalledTimes(key === "Tab" ? 1 : 0);
+        const [version, beats] = db.exec(
+          "SELECT version, unplaced_beats_doc FROM tree_nodes WHERE id = ?",
+          [other.id],
+        )[0].values[0];
+        if (key === "Tab") {
+          expect(grid.container.contains(document.activeElement)).toBe(true);
+          expect(version).toBe(1);
+          expect(beats).toContain("new");
+          expect(String(beats).includes("old")).toBe(mode === "追加");
+        } else {
+          expect([version, beats]).toEqual([0, oldBeats]);
+        }
+        expectUndecided();
+      },
+    );
+  });
+
+  it("別 pane の本文では操作しない", async () => {
+    useTabStore.getState().openInSecondaryGroup(seedOtherScene().id);
+    useTabStore.getState().setActiveGroup(0);
+    await open();
+    const peer = () =>
+      document.querySelector<HTMLElement>(
+        '[data-editor-input-group="1"] .ProseMirror',
+      );
+    await until(() => peer()?.textContent === "Other");
+    const dom = await showProposal();
+    expect(peer()).not.toBe(dom);
+    for (const key of ["Escape", "Tab"]) {
+      await userEvent.click(peer()!);
+      expect(document.activeElement).toBe(peer());
+      await press(key);
+      expectUndecided();
+    }
+  });
+
+  function sendUnclaimedKeys(
+    target: HTMLElement,
+    flags: KeyboardEventInit = {},
+  ) {
+    for (const key of ["Tab", "Escape"]) {
+      expect(document.activeElement).toBe(target);
+      const event = new KeyboardEvent("keydown", {
+        key,
+        bubbles: true,
+        cancelable: true,
+        ...flags,
+      });
+      expect(event.isComposing).toBe(flags.isComposing ?? false);
+      expect(event.keyCode).toBe(flags.keyCode ?? 0);
+      // ProseMirror 等が自身で処理する前に、window からキーが届いたことを確認する。
+      const delivered = vi.fn((e: KeyboardEvent) => e.defaultPrevented);
+      document.addEventListener("keydown", delivered, {
+        capture: true,
+        once: true,
+      });
+      fireEvent(target, event);
+      expect(delivered).toHaveReturnedWith(false);
+    }
+  }
+
+  it("本文の内側の別の入力欄には両キーを届ける", async () => {
+    await open();
+    const dom = await showProposal();
+    const input = document.createElement("input");
+    dom.append(input);
+    input.focus();
+    sendUnclaimedKeys(input);
+    input.remove();
+    await act(async () => {});
+    expectUndecided();
+  });
+
+  it("フォーカスなしでは操作せず、本文をクリックした後の Tab で一度だけ反映する", async () => {
+    await open();
+    const dom = await showProposal();
+    for (const key of ["Escape", "Tab"]) {
+      (document.activeElement as HTMLElement).blur();
+      expect(document.activeElement).toBe(document.body);
+      await press(key);
+      expectUndecided();
+    }
+    await userEvent.click(dom);
+    await userEvent.tab();
+    await until(() => ai().status === "idle");
+    expect(proseDecisions).toHaveBeenCalledExactlyOnceWith(
+      "agent_apply_prose_stage",
+      "p",
+    );
+  });
+
+  it("toolbar の Tab は移動、Escape は一度だけ破棄", async () => {
+    await open();
+    await showProposal();
+    screen.getByRole("button", { name: /^反映/ }).focus();
+    await userEvent.tab();
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: /^破棄/ }),
+    );
+    expectUndecided();
+    await userEvent.keyboard("{Escape}");
+    await until(() => ai().status === "idle");
+    expect(proseDecisions).toHaveBeenCalledExactlyOnceWith(
+      "agent_discard_prose_stage",
+      "p",
+    );
+  });
+
+  it.each(["Tab", "Escape", "反映", "破棄"])(
+    "変換終了後の %s だけを一度使う",
+    async (action) => {
+      await open();
+      const dom = await showProposal();
+      await userEvent.click(dom);
+      const editor = body()!;
+      expect(editor.view.composing).toBe(false);
+      sendUnclaimedKeys(dom, { isComposing: true });
+      expect(editor.view.composing).toBe(false);
+      sendUnclaimedKeys(dom, { keyCode: 229 });
+      fireEvent.compositionStart(dom);
+      expect(editor.view.composing).toBe(true);
+      sendUnclaimedKeys(dom);
+      fireEvent.compositionEnd(dom);
+      await until(() => !editor.view.composing);
+      expect(document.activeElement).toBe(dom);
+      expectUndecided();
+      if (action === "Tab" || action === "Escape") await press(action);
+      else
+        await userEvent.click(
+          screen.getByRole("button", { name: new RegExp(`^${action}`) }),
+        );
+      await until(() => ai().status === "idle");
+      expect(proseDecisions).toHaveBeenCalledExactlyOnceWith(
+        action === "Tab" || action === "反映"
+          ? "agent_apply_prose_stage"
+          : "agent_discard_prose_stage",
+        "p",
+      );
+    },
+  );
+});
+
+it.each(["Tab", "Escape"])(
+  "Linear 通常生成の差分は別場面からの %s も使える",
+  async (key) => {
+    const { a, b } = await linearPair();
+    a.slash();
+    await until(() => streams.length === 1);
+    await finishLinear();
+    expect(ai().stagingId).toBeNull();
+    b.editor.view.dom.focus();
+    expect(document.activeElement).toBe(b.editor.view.dom);
+    await userEvent.keyboard(`{${key}}`);
+    expect(ai().status).toBe("idle");
+    expect(a.editor.getText().includes("+")).toBe(key === "Tab");
+    expect(b.editor.getText()).toBe("Seed");
   },
 );
 
