@@ -284,7 +284,9 @@ vi.mock("@/features/codex/api", () => {
       (await listCodexEntriesForContext(projectId)).map(withoutContent),
     ),
     listCodexContextSnapshot: vi.fn(async (projectId: string) => ({
-      entries: (await listCodexEntriesForContext(projectId)).map(withoutContent),
+      entries: (await listCodexEntriesForContext(projectId)).map(
+        withoutContent,
+      ),
       phases: [],
     })),
     listCodexEntriesForContextByIds: vi.fn(

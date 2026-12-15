@@ -493,11 +493,21 @@ describe("collectSceneContext", () => {
 
   it("uses the request project id and source snapshot without global project lookup", async () => {
     const listCodexEntries = vi.fn(async () => []);
+    const listCodexContextSnapshot = vi.fn(async () => ({
+      entries: [],
+      phases: [],
+    }));
     const result = await collectSceneContext(
       request(),
-      createSceneContextSourceDeps({ listCodexEntries }),
+      createSceneContextSourceDeps({
+        listCodexEntries,
+        listCodexContextSnapshot,
+      }),
     );
 
+    expect(listCodexContextSnapshot).toHaveBeenCalledExactlyOnceWith(
+      "project-1",
+    );
     expect(listCodexEntries).not.toHaveBeenCalled();
     expect(result.scene.id).toBe("scene-1");
     expect(result.project?.title).toBe("Project");

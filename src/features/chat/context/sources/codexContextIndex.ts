@@ -1,7 +1,21 @@
 import type {
   CodexContextEntry,
   CodexContextMetadataEntry,
+  listCodexContextSnapshot,
 } from "@/features/codex/api";
+import type {
+  CodexEntryPhase,
+  CodexPhaseDetailOverride,
+} from "@/features/codex/phaseApi";
+import type {
+  SceneTimeIndex,
+  TemporalAnchor,
+} from "@/features/codex/phaseResolver";
+import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
+import {
+  closeResolvedCodexForUnresolvableScene,
+  listEntryIdsClosedForAi,
+} from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import { CodexContextReadError } from "../codexContextReadError";
 
@@ -43,6 +57,80 @@ export async function rereadCodexContext<T>(
   }
 }
 
+interface TemporalResolution {
+  sceneTimeIndex: SceneTimeIndex;
+  resolutionMode: unknown;
+}
+
+type RawDetail = {
+  entryId: string;
+  definitionId: string;
+  value: string | null;
+};
+
+export interface CodexContextReadDeps {
+  listCodexContextMetadata: (
+    projectId: string,
+  ) => Promise<CodexContextMetadataEntry[]>;
+  listCodexContextSnapshot: typeof listCodexContextSnapshot;
+  getTemporalResolution: (projectId: string) => TemporalResolution;
+  listPhases: (entryIds: string[]) => Promise<CodexEntryPhase[]>;
+  listPhaseDetailOverrides: (
+    phaseIds: string[],
+  ) => Promise<CodexPhaseDetailOverride[]>;
+  listRawDetailValues: (entryIds: string[]) => Promise<RawDetail[]>;
+}
+
+export async function defaultCodexContextSnapshot(
+  projectId: string,
+  deps: CodexContextReadDeps,
+) {
+  const entries = await deps.listCodexContextMetadata(projectId);
+  const phases = entries.length
+    ? await deps.listPhases(entries.map((entry) => entry.id))
+    : [];
+  return { entries, phases };
+}
+
+export function resolveCodexContextRows(
+  entries: CodexContextEntry[],
+  phases: CodexEntryPhase[],
+  anchor: TemporalAnchor,
+  { sceneTimeIndex, resolutionMode }: TemporalResolution,
+  phaseDetailOverrides: CodexPhaseDetailOverride[] = [],
+  rawDetails: RawDetail[] = [],
+) {
+  const baseDetailsByEntry = new Map<string, Map<string, string | null>>();
+  for (const detail of rawDetails) {
+    const values =
+      baseDetailsByEntry.get(detail.entryId) ??
+      new Map<string, string | null>();
+    values.set(detail.definitionId, detail.value);
+    baseDetailsByEntry.set(detail.entryId, values);
+  }
+  const { resolvedById, phasesByEntry } = resolveCodexContextsForAi({
+    entries,
+    phases,
+    phaseDetailOverrides,
+    baseDetailsByEntry,
+    anchor,
+    sceneTimeIndex,
+    resolutionMode,
+  });
+  const closedIds = listEntryIdsClosedForAi({
+    anchor,
+    sceneTimeIndex,
+    phasesByEntry,
+  });
+  return {
+    resolvedById: closeResolvedCodexForUnresolvableScene(
+      resolvedById,
+      closedIds,
+    ),
+    phasesByEntry,
+  };
+}
+
 type ResolvedModes = ReadonlyMap<
   string,
   { contextMode: string; appliedPhaseIds: readonly string[] }
@@ -66,15 +154,20 @@ export function recordCodexContextModes(
 export function recheckCodexContextModes(
   projectId: string,
   reads: ReadonlyMap<string, ReadonlySet<string>>,
-  read: () => Promise<CodexContextMetadataEntry[]>,
-  resolve: (entries: CodexContextIndexEntry[]) => Promise<ResolvedModes>,
+  anchor: TemporalAnchor,
+  deps: CodexContextReadDeps,
 ): Promise<void> {
   return rereadCodexContext(async () => {
-    const entries = toCodexContextIndexEntries(await read());
+    const { entries, phases } = await deps.listCodexContextSnapshot(projectId);
     if (entries.some((entry) => entry.projectId !== projectId)) {
       throw new CodexContextReadError();
     }
-    const resolved = await resolve(entries);
+    const { resolvedById: resolved } = resolveCodexContextRows(
+      toCodexContextIndexEntries(entries),
+      phases,
+      anchor,
+      deps.getTemporalResolution(projectId),
+    );
     for (const entry of entries) {
       const expected = reads.get(entry.id);
       if (!expected) continue;

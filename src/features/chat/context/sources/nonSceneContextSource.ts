@@ -1,18 +1,10 @@
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type { InjectionExposureEvidence } from "../agentRunInjectionExposure";
-import type {
-  CodexContextEntry,
-  CodexContextMetadataEntry,
-  CodexEntry,
-} from "@/features/codex/api";
+import type { CodexContextEntry, CodexEntry } from "@/features/codex/api";
 import type { ContextDecision } from "@/features/ai-context/types";
-import type {
-  CodexEntryPhase,
-  CodexPhaseDetailOverride,
-} from "@/features/codex/phaseApi";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import type {
   ResolvedCodexState,
-  SceneTimeIndex,
   TemporalAnchor,
 } from "@/features/codex/phaseResolver";
 import { formatTimelineContext } from "@/features/codex/phaseResolver";
@@ -22,12 +14,7 @@ import {
   materializeResolvedCodexContext,
   contextSummary,
 } from "@/features/codex/context/resolvedCodexContext";
-import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
-import {
-  closeResolvedCodexForUnresolvableScene,
-  listEntryIdsClosedForAi,
-} from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import {
   collectBudgetedDescendantIds,
   computeChildrenTokenBudget,
@@ -71,14 +58,17 @@ import type { ContextDiagnostic } from "../contextPlannerDeps";
 import {
   assertCodexContextModes,
   CodexContextReadError,
+  defaultCodexContextSnapshot,
   orderEntriesByIds,
   recheckCodexContextModes,
   recordCodexContextModes,
   rereadCodexContext,
+  resolveCodexContextRows,
   stripCodexContent,
   toCodexContextIndexEntries,
   uniqueIds,
   type CodexContextIndexEntry,
+  type CodexContextReadDeps,
   type CodexNameLookupEntry,
 } from "./codexContextIndex";
 
@@ -122,30 +112,14 @@ export interface CodexScopeBlocks {
   relationExpanded: CodexContext[];
 }
 
-export interface NonSceneContextSourceDeps {
+export interface NonSceneContextSourceDeps extends CodexContextReadDeps {
   injectionExposure?: InjectionExposureEvidence;
   fetchProjectContext: (projectId: string) => Promise<ProjectContext | null>;
   listCodexEntries: (projectId: string) => Promise<CodexContextEntry[]>;
-  listCodexContextMetadata: (
-    projectId: string,
-  ) => Promise<CodexContextMetadataEntry[]>;
   listCodexEntriesByIds: (
     projectId: string,
     ids: readonly string[],
   ) => Promise<CodexContextEntry[]>;
-  getTemporalResolution: (projectId: string) => {
-    sceneTimeIndex: SceneTimeIndex;
-    resolutionMode: unknown;
-  };
-  listPhases: (entryIds: string[]) => Promise<CodexEntryPhase[]>;
-  listPhaseDetailOverrides: (
-    phaseIds: string[],
-  ) => Promise<CodexPhaseDetailOverride[]>;
-  listRawDetailValues: (
-    entryIds: string[],
-  ) => Promise<
-    Array<{ entryId: string; definitionId: string; value: string | null }>
-  >;
   findMentionedEntries: (
     text: string,
     entries: CodexMatchTarget[],
@@ -188,6 +162,8 @@ export function createNonSceneContextSourceDeps(
     fetchProjectContext: async () => null,
     listCodexEntries: async () => [],
     listCodexContextMetadata: async () => [],
+    listCodexContextSnapshot: (projectId) =>
+      defaultCodexContextSnapshot(projectId, deps),
     listCodexEntriesByIds: async () => [],
     getTemporalResolution: () => ({
       sceneTimeIndex: buildSceneTimeIndex([]),
@@ -361,24 +337,6 @@ async function resolveEntriesForContext(
       : [];
   const rawDetails =
     entryIds.length > 0 ? await deps.listRawDetailValues(entryIds) : [];
-  const baseDetailsByEntry = new Map<string, Map<string, string | null>>();
-  for (const detail of rawDetails) {
-    const values = baseDetailsByEntry.get(detail.entryId) ?? new Map();
-    values.set(detail.definitionId, detail.value);
-    baseDetailsByEntry.set(detail.entryId, values);
-  }
-  const { sceneTimeIndex, resolutionMode } = deps.getTemporalResolution(
-    request.projectId,
-  );
-  const resolved = resolveCodexContextsForAi({
-    entries,
-    phases,
-    phaseDetailOverrides: overrides,
-    baseDetailsByEntry,
-    anchor,
-    sceneTimeIndex,
-    resolutionMode,
-  });
   // DR-MP4-41: when the current scene cannot be resolved (no scene, or an id the
   // reading order does not have; the codex scope's latest is not one) the Phases
   // were not applied, so an entry one of them hides is hidden. DR-MP4-46: an entry
@@ -386,19 +344,14 @@ async function resolveEntriesForContext(
   // deleted, archived) is hidden for every anchor, the codex scope's latest
   // included, because the resolver skips such a Phase. Every consumer of this
   // function (the index and the full bodies) reads the mode set here.
-  const closedIds = listEntryIdsClosedForAi({
+  return resolveCodexContextRows(
+    entries,
+    phases,
     anchor,
-    sceneTimeIndex,
-    phasesByEntry: resolved.phasesByEntry,
-  });
-  return {
-    ...resolved,
-    resolvedById: closeResolvedCodexForUnresolvableScene(
-      resolved.resolvedById,
-      closedIds,
-    ),
-    resolutionMode,
-  };
+    deps.getTemporalResolution(request.projectId),
+    overrides,
+    rawDetails,
+  );
 }
 
 async function buildResolvedCodexScopeBlocks(input: {
@@ -1365,10 +1318,8 @@ export async function collectNonSceneContext(
   await recheckCodexContextModes(
     request.projectId,
     reads,
-    () => deps.listCodexContextMetadata(request.projectId),
-    async (entries) =>
-      (await resolveEntriesForContext(entries, temporalAnchor, request, deps))
-        .resolvedById,
+    temporalAnchor,
+    deps,
   );
   return {
     promptInput: {

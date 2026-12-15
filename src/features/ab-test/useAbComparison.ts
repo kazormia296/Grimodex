@@ -116,18 +116,26 @@ export function useAbComparison({
       if (runningRef.current) return;
       runningRef.current = true;
       try {
-        const { snapshotAiAuditWorkspacePath } =
-          await import("@/features/ai-audit/api");
-        const expectedWorkspacePath = snapshotAiAuditWorkspacePath();
-        const auditProjectId = projectId?.trim() || null;
-        const settingsAuthority = currentAbSettingsAuthority();
-        if (
-          (expectedSettingsAuthority !== undefined &&
-            expectedSettingsAuthority !== settingsAuthority) ||
-          (isCurrent && !isCurrent())
-        ) {
-          return "mismatch" as const;
+        const guarded = expectedSettingsAuthority !== undefined || !!isCurrent;
+        const matches = (authority: string | null) =>
+          (expectedSettingsAuthority === undefined ||
+            expectedSettingsAuthority === authority) &&
+          (!isCurrent || isCurrent());
+        let expectedWorkspacePath: string;
+        let settingsAuthority: string | null;
+        try {
+          const { snapshotAiAuditWorkspacePath } =
+            await import("@/features/ai-audit/api");
+          if (guarded && !matches(currentAbSettingsAuthority()))
+            return "mismatch" as const;
+          expectedWorkspacePath = snapshotAiAuditWorkspacePath();
+          settingsAuthority = currentAbSettingsAuthority();
+          if (!matches(settingsAuthority)) return "mismatch" as const;
+        } catch (error) {
+          if (guarded) return "mismatch" as const;
+          throw error;
         }
+        const auditProjectId = projectId?.trim() || null;
         // Reuse is authorized only by the exact project/workspace/final
         // messages/config tuple. Slot id or config equality alone is unsafe
         // when the base prompt or active workspace changed.
