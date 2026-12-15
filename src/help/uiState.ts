@@ -8,11 +8,13 @@
  * 画面の状態のうち store に無いもの（Settings の開閉、phone 幅か、フォーカス中のパネル）は、
  * 既存の DOM の印を読む。印が無いときは推測せず null（不明）で返す。
  */
+import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import type { PanelId } from "@/features/layout/panelIds";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import { isPanelWindow } from "@/features/layout/multiwindow/panelWindow";
 import { useCompactNavigationStore } from "@/features/layout/adaptive/compactNavigationStore";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { canReadNodeForAi } from "@/features/tree/noteAiVisibility";
 import {
   allPanelIds,
   builtinPresetName,
@@ -144,8 +146,18 @@ export function readUiState(
       open: shell === null || panelWindow ? null : settingsContent !== null,
       category: settingsCategory,
     },
-    activeScene: sceneNode
-      ? { id: sceneNode.id, title: sceneNode.title }
-      : null,
+    activeScene:
+      sceneNode && !isNoteHiddenFromAi(sceneNode)
+        ? { id: sceneNode.id, title: sceneNode.title }
+        : null,
   };
+}
+
+export async function readUiStateForAi(): Promise<UiStateSnapshot> {
+  const state = readUiState();
+  if (state.activeScene) {
+    if (!(await canReadNodeForAi(state.activeScene.id)))
+      state.activeScene = null;
+  }
+  return state;
 }

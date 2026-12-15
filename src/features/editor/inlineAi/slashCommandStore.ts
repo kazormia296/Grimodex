@@ -8,20 +8,21 @@ export interface SlashCommandRect {
 }
 
 interface SlashOpenParams {
+  owner?: symbol;
   items: InlineAiCommand[];
   query: string;
   rect: SlashCommandRect | null;
   commandFn: (item: InlineAiCommand) => void;
 }
 
-interface SlashUpdateParams {
-  items: InlineAiCommand[];
-  query: string;
-  rect: SlashCommandRect | null;
-}
+type SlashUpdateParams = Omit<SlashOpenParams, "commandFn"> & {
+  commandFn?: SlashOpenParams["commandFn"];
+};
 
 interface SlashCommandState {
+  owner?: symbol;
   isOpen: boolean;
+  selectedIndex: number;
   items: InlineAiCommand[];
   query: string;
   rect: SlashCommandRect | null;
@@ -46,18 +47,37 @@ interface SlashCommandState {
 
 export const useSlashCommandStore = create<SlashCommandState>()((set) => ({
   isOpen: false,
+  selectedIndex: 0,
   items: [],
   query: "",
   rect: null,
   commandFn: null,
   keyHandler: null,
 
-  open({ items, query, rect, commandFn }) {
-    set({ isOpen: true, items, query, rect, commandFn });
+  open({ owner, items, query, rect, commandFn }) {
+    set({
+      isOpen: true,
+      selectedIndex: 0,
+      owner,
+      items,
+      query,
+      rect,
+      commandFn,
+    });
   },
 
-  update({ items, query, rect }) {
-    set({ items, query, rect });
+  update({ owner, items, query, rect, commandFn }) {
+    set((state) =>
+      owner !== state.owner
+        ? state
+        : {
+            items,
+            query,
+            rect,
+            selectedIndex: state.items === items ? state.selectedIndex : 0,
+            commandFn: commandFn ?? state.commandFn,
+          },
+    );
   },
 
   setKeyHandler(handler) {
@@ -67,6 +87,8 @@ export const useSlashCommandStore = create<SlashCommandState>()((set) => ({
   close() {
     set({
       isOpen: false,
+      selectedIndex: 0,
+      owner: undefined,
       items: [],
       query: "",
       rect: null,

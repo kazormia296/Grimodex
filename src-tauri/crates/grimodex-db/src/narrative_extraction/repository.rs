@@ -4643,7 +4643,10 @@ pub fn get_run_review_bundle(
     run_id: String,
     project_id: String,
 ) -> anyhow::Result<Value> {
-    db.with_conn(|conn| {
+    // One read transaction, as the scene read is: the candidates, `application`
+    // and the latest decisions all come from the same committed version.
+    db.with_read_transaction(|conn| {
+        let conn: &Connection = conn;
         ensure_run_project(conn, &run_id, &project_id)?;
         let current_chronicle_spec =
             current_chronicle_run_spec_for_run(conn, &project_id, &run_id)?;
@@ -4839,9 +4842,17 @@ pub fn get_run_review_bundle(
                   ORDER BY p.created_at ASC, p.id ASC"
             };
             let mut proposal_stmt = conn.prepare(proposal_query)?;
-            let mut rows: Vec<Value> = proposal_stmt
-                .query_map(params![proposal_set_id], row_to_proposal_value)?
-                .collect::<Result<_, _>>()?;
+            // Only the current Chronicle hints read the envelope. Other rows drop it
+            // here and keep just the schema version that the proposal value carries.
+            let mut rows: Vec<Value> = Vec::new();
+            let mut envelopes: Vec<Value> = Vec::new();
+            for row in proposal_stmt.query_map(params![proposal_set_id], row_to_proposal_value)? {
+                let (proposal, envelope) = row?;
+                rows.push(proposal);
+                if current_chronicle_spec {
+                    envelopes.push(envelope);
+                }
+            }
 
             if current_chronicle_spec {
                 let persisted_count: i64 = conn.query_row(
@@ -4870,6 +4881,19 @@ pub fn get_run_review_bundle(
                         )
                     })?;
                 }
+                // Hints are advisory. A failed lookup must not block resume or review.
+                let hints = super::chronicle_event_hints::bundle_event_hints(
+                    conn, &project_id, &run_id, &rows, &envelopes,
+                )
+                .unwrap_or_else(|_| vec![Vec::new(); rows.len()]);
+                for (proposal, events) in rows.iter_mut().zip(hints) {
+                    proposal["existingEvents"] = json!(events);
+                }
+                // The candidates are computed: release the envelopes before the
+                // per-proposal reads.
+                drop(envelopes);
+                #[cfg(test)]
+                super::review_bundle_snapshot_tests::after_candidates_before_application_reads();
             }
 
             for proposal in &mut rows {
@@ -6759,13 +6783,12 @@ fn row_to_proposal_set_value(row: &Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
-fn row_to_proposal_value(row: &Row<'_>) -> rusqlite::Result<Value> {
-    let envelope_json = row.get::<_, Option<String>>(11)?;
-    let envelope_schema_version = envelope_json
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<Value>(json).ok())
-        .and_then(|envelope| envelope_schema_version(&envelope));
-    Ok(json!({
+fn row_to_proposal_value(row: &Row<'_>) -> rusqlite::Result<(Value, Value)> {
+    let envelope = row
+        .get::<_, Option<String>>(11)?
+        .and_then(|json| serde_json::from_str::<Value>(&json).ok())
+        .unwrap_or(Value::Null);
+    let proposal = json!({
         "proposalId": row.get::<_, String>("id")?,
         "proposalSetId": row.get::<_, String>("proposal_set_id")?,
         "proposalKey": row.get::<_, String>("proposal_key")?,
@@ -6775,10 +6798,11 @@ fn row_to_proposal_value(row: &Row<'_>) -> rusqlite::Result<Value> {
         "currentRevisionId": row.get::<_, Option<String>>("current_revision_id")?,
         "originKind": row.get::<_, Option<String>>("origin_kind")?,
         "reconciliationEnvelopeDigest": row.get::<_, Option<String>>("reconciliation_envelope_digest")?,
-        "reconciliationEnvelopeSchemaVersion": envelope_schema_version,
+        "reconciliationEnvelopeSchemaVersion": envelope_schema_version(&envelope),
         "createdAt": row.get::<_, String>("created_at")?,
         "updatedAt": row.get::<_, String>("updated_at")?,
-    }))
+    });
+    Ok((proposal, envelope))
 }
 
 fn row_to_decision_value(row: &Row<'_>) -> rusqlite::Result<Value> {

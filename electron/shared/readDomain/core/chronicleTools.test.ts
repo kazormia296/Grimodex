@@ -1576,6 +1576,29 @@ describe("get_event_detail", () => {
     ...over,
   });
 
+  it("出来事に結び付けた節点は AI に見せるものだけを返す", async () => {
+    const c = makeCtx(
+      detailWorld({
+        nodes: [
+          ...NODES,
+          scene("n1", "a3", { nodeType: "note", contextMode: "hidden" }),
+          scene("n2", "a4", { nodeType: "note", contextMode: "suppress" }),
+        ],
+        sceneEvents: ["s1", "n1", "n2"].map((sceneId) => ({
+          sceneId,
+          eventId: "e1",
+        })),
+      }),
+    );
+    const r = await c.executors.get_event_detail({ eventId: "e1" });
+    expect(r.content).toMatchObject({
+      scenes: [
+        { sceneId: "s1", title: "scene-s1" },
+        { sceneId: "n2", title: "scene-n2" },
+      ],
+    });
+  });
+
   it("drops a participant whose Codex id is the empty string when the port says it is hidden", async () => {
     const emptyIdWorld = detailWorld({
       events: [event("e1", { primaryCodexId: "", locationCodexId: "" })],

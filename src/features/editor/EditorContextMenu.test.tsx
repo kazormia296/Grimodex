@@ -1,6 +1,12 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
 import { useRef } from "react";
 import type { Editor } from "@tiptap/react";
 import { useCursorSettingsStore } from "@/features/editor/cursorSettingsStore";
@@ -83,6 +89,8 @@ vi.mock("@/features/snippets/snippetStore", () => ({
     }),
 }));
 
+const getNode = vi.hoisted(() => vi.fn());
+vi.mock("@/features/tree/api", () => ({ getNode }));
 vi.mock("@/features/tree/store", () => ({
   useSceneStore: (sel: (s: { activeSceneId: string }) => unknown) =>
     sel({ activeSceneId: "scene-1" }),
@@ -130,10 +138,12 @@ function isSemanticLinkPickerOpen(): boolean {
 
 function Wrapper({
   editor,
+  treeNodeId,
   canEditCodexSemanticLink,
   onAddSticky,
 }: {
   editor: Editor | null;
+  treeNodeId?: string | null | false;
   canEditCodexSemanticLink?: boolean;
   onAddSticky?: (
     clientX: number,
@@ -148,6 +158,7 @@ function Wrapper({
     <div ref={ref} data-testid="container">
       <EditorContextMenu
         editor={editor}
+        treeNodeId={treeNodeId}
         containerRef={ref}
         onAddSticky={onAddSticky}
         {...semanticLinkProps}
@@ -166,6 +177,78 @@ describe("EditorContextMenu - Codexに追加", () => {
     mockToastInfo.mockClear();
     codexEntriesHolder.entries = [];
     setSemanticLinkPickerOpen(false);
+  });
+
+  it.each(["許可", "失敗"])(
+    "最新のメニューの設定を待ってクリック時に同期で処理する: %s",
+    async (mode) => {
+      const { useChatStore } = await import("@/features/chat/chatStore");
+      useChatStore.setState({ pendingLookupText: "下書き" });
+      let earlier!: () => void;
+      let current!: () => void;
+      getNode
+        .mockReturnValueOnce(
+          new Promise<void>((resolve) => {
+            earlier = resolve;
+          }),
+        )
+        .mockReturnValueOnce(
+          new Promise<void>((resolve, reject) => {
+            current = mode === "許可" ? resolve : () => reject(new Error());
+          }),
+        );
+      render(<Wrapper editor={makeEditor("選択")} />);
+      const open = () => fireEvent.contextMenu(screen.getByTestId("container"));
+      const button = () => screen.getByText("チャットで調べる");
+      open();
+      expect(button()).toBeDisabled();
+      expect(screen.getByText("コデックスに追加")).toBeEnabled();
+      open();
+      await act(async () => earlier());
+      expect(button()).toBeDisabled();
+      await act(async () => current());
+      expect(button()).toBeEnabled();
+      expect(mockToastInfo).not.toHaveBeenCalled();
+      fireEvent.click(button());
+      expect(useChatStore.getState().pendingLookupText).toBe(
+        mode === "許可" ? "選択" : "下書き",
+      );
+      if (mode === "失敗")
+        expect(mockToastInfo).toHaveBeenCalledWith(expect.any(String), {
+          id: "inlineAi.noteHidden",
+        });
+    },
+  );
+
+  it("読込中に開いたメニューでは読込完了後も前の選択を渡せない", () => {
+    const editor = makeEditor("選択");
+    const view = render(<Wrapper editor={editor} treeNodeId={false} />);
+    fireEvent.contextMenu(screen.getByTestId("container"));
+    expect(screen.queryByText("チャットで調べる")).toBeNull();
+    view.rerender(<Wrapper editor={editor} treeNodeId="new" />);
+    expect(screen.queryByText("チャットで調べる")).toBeNull();
+  });
+
+  it("除外ノートの選択はチャットの入力に入れない", async () => {
+    const { useChatStore } = await import("@/features/chat/chatStore");
+    getNode.mockResolvedValueOnce({ nodeType: "note", contextMode: "hidden" });
+    const before = useChatStore.getState().pendingLookupText;
+    render(<Wrapper editor={makeEditor("選択")} />);
+    fireEvent.contextMenu(screen.getByTestId("container"), {
+      clientX: 50,
+      clientY: 50,
+    });
+    const lookup = await screen.findByText("チャットで調べる");
+    await waitFor(() => expect(lookup).toBeEnabled());
+    fireEvent.click(lookup);
+    await waitFor(() =>
+      expect(mockToastInfo).toHaveBeenCalledWith(
+        "「AI から除外」のノートは AI に送れません。AI を使う時は、ノートの「AI コンテキスト設定」を変えてください。",
+        { id: "inlineAi.noteHidden" },
+      ),
+    );
+    expect(mockShowPanel).not.toHaveBeenCalled();
+    expect(useChatStore.getState().pendingLookupText).toBe(before);
   });
 
   it("Codex追加後にshowPanel('codex')とrequestSelectEntryを呼ぶ", async () => {

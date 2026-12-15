@@ -12,6 +12,7 @@ import {
   captureAiOperationAuthority,
 } from "@/features/ai-audit/projectScope";
 import { useTreeStore } from "../treeStore";
+import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import {
   generateAiTreePlan,
   buildOutlineContext,
@@ -46,12 +47,16 @@ export async function runAiTreeGeneration(
     getCurrentProjectId(),
     input.rootRef ?? "project",
   );
-  const nodes = useTreeStore.getState().nodes;
-  const outline = buildOutlineContext(nodes, input.rootRef);
   const projectCtx = await fetchProjectContext(auditAuthority.projectId).catch(
     () => null,
   );
 
+  const { listNodes } = await import("../api");
+  const saved = await listNodes(auditAuthority.projectId);
+  const hidden = new Set(saved.filter(isNoteHiddenFromAi).map((n) => n.id));
+  assertAiOperationAuthorityCurrent(auditAuthority, getCurrentProjectId());
+  const nodes = useTreeStore.getState().nodes.filter((n) => !hidden.has(n.id));
+  const outline = buildOutlineContext(nodes, input.rootRef);
   const plan = await generateAiTreePlan({
     kind: input.mode,
     instruction: input.instruction,

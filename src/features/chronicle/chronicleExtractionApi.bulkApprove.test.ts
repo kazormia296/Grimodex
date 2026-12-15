@@ -1001,6 +1001,26 @@ describe("Chronicle bulk approve (BAO/1)", () => {
       expect(rowsInStore()[0]?.bulkApproval).toBeNull();
     });
 
+    it("copies event hints on refresh and clears them when absent", async () => {
+      useChronicleExtractionStore
+        .getState()
+        .setProjection(projection([proposal("a")]));
+      const existingEvents = [
+        { eventId: "e", reasons: ["same-quote"] },
+      ] as const;
+      getRunReviewBundleMock.mockResolvedValueOnce(
+        bundle([nativeRow("a", { existingEvents })]),
+      );
+      await refreshChronicleBulkApprovalJudgements();
+      const hints = rowsInStore()[0]?.existingEvents;
+      expect(hints).toEqual(existingEvents);
+      expect(hints).not.toBe(existingEvents);
+      expect(hints?.[0]?.reasons).not.toBe(existingEvents[0].reasons);
+      getRunReviewBundleMock.mockResolvedValueOnce(bundle([nativeRow("a")]));
+      await refreshChronicleBulkApprovalJudgements();
+      expect(rowsInStore()[0]?.existingEvents).toBeUndefined();
+    });
+
     it("reflects Native’s latest decision on the same revision", async () => {
       useChronicleExtractionStore
         .getState()

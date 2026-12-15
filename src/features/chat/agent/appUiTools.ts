@@ -33,7 +33,7 @@ import {
 } from "@/features/layout/layoutPresets";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import { isPanelWindow } from "@/features/layout/multiwindow/panelWindow";
-import { readUiState } from "@/help/uiState";
+import { readUiStateForAi } from "@/help/uiState";
 import type { ToolResult } from "./agentTypes";
 import { countTokens } from "../contextBuilder";
 import {
@@ -177,7 +177,7 @@ export async function runAppCommandTool(
             note: "The layout did not change, or this command's effect (e.g. opening Settings) is not covered by Undo; the user can close or revert it themselves.",
           }
         : {}),
-      ui: readUiState(),
+      ui: await readUiStateForAi(),
     },
     `Ran command ${command.id}${undoId ? " (undo available)" : ""}`,
     undoId,
@@ -280,7 +280,7 @@ export async function applyLayoutPresetTool(
       preset: preset ?? { id, name: null, builtin: isBuiltinPresetId(id) },
       layoutChanged: changed,
       undoable: undoId !== undefined,
-      ui: readUiState(),
+      ui: await readUiStateForAi(),
     },
     `Applied layout preset ${id}${undoId ? " (undo available)" : ""}`,
     undoId,

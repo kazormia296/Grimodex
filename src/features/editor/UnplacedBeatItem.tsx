@@ -13,6 +13,7 @@ import {
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { createUnplacedBeatExtensions } from "@/features/editor/beat/createUnplacedBeatExtensions";
 import { placeBeatAtEnd } from "@/features/editor/beat/beatOperations";
+import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
 import { generateBeatOnce } from "@/features/editor/beat/generateBeatOnce";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { BEAT_TYPES } from "@/features/editor/beat/beatTypes";
@@ -255,14 +256,24 @@ export function UnplacedBeatItem({
   );
 
   const handlePlaceAtEnd = useCallback(() => {
-    if (mainEditor) placeBeatAtEnd(mainEditor, sceneId, beat);
+    // Grid の保存中の仮の文を本文へ持ち出さない（失敗した時に戻せなくなる）。
+    if (mainEditor && !isGridBeatMutationRunning(sceneId))
+      placeBeatAtEnd(mainEditor, sceneId, beat);
     setMenuOpen(false);
   }, [mainEditor, sceneId, beat]);
 
-  const handlePlaceAtEndAndGenerate = useCallback(() => {
+  const placing = useRef(false);
+  const handlePlaceAtEndAndGenerate = useCallback(async () => {
     setMenuOpen(false);
-    if (!mainEditor || !placeBeatAtEnd(mainEditor, sceneId, beat)) return;
-    void generateBeatOnce(mainEditor, beat.id, sceneId);
+    // Grid の保存中は仮の文を本文へ持ち出さない（置く操作と同じ）。
+    if (!mainEditor || placing.current || isGridBeatMutationRunning(sceneId))
+      return;
+    placing.current = true;
+    try {
+      await generateBeatOnce(mainEditor, beat, sceneId);
+    } finally {
+      placing.current = false;
+    }
   }, [mainEditor, sceneId, beat]);
 
   const handleDuplicate = useCallback(() => {

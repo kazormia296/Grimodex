@@ -9,6 +9,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
  */
 
 const h = vi.hoisted(() => ({
+  getNode: vi.fn(),
+  info: vi.fn(),
   blockIfPolicyOff: vi.fn(() => false),
   blockIfUnlicensed: vi.fn(() => false),
   getSceneIdsForScope: vi.fn(() => ["s1"]),
@@ -44,6 +46,8 @@ const h = vi.hoisted(() => ({
   }[],
 }));
 
+vi.mock("@/features/tree/api", () => ({ getNode: h.getNode }));
+vi.mock("sonner", () => ({ toast: { info: h.info } }));
 vi.mock("@/features/ai-policy/policyGuard", () => ({
   blockIfPolicyOff: h.blockIfPolicyOff,
 }));
@@ -171,6 +175,7 @@ function singleDone(e: { annotation_count?: number; from_cache?: boolean }) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  h.getNode.mockResolvedValue(undefined);
   h.blockIfPolicyOff.mockReturnValue(false);
   h.blockIfUnlicensed.mockReturnValue(false);
   h.getSceneIdsForScope.mockReturnValue(["s1"]);
@@ -199,6 +204,23 @@ beforeEach(() => {
   h.buildIntentDriftPayload.mockResolvedValue({
     sceneText: "t",
     inputHash: "h",
+  });
+});
+
+it.each([
+  ["誤字", runTypoCheck],
+  ["レビュー", runReviewCheck],
+  ["構造", runMetaStructureCheck],
+  ["設定・場面内矛盾", runConsistencyCheck],
+] as const)("%s は保存された除外ノートの検査を開始しない", async (_, run) => {
+  h.getNode.mockResolvedValue({ nodeType: "note", contextMode: "hidden" });
+  h.runPostEffect.mockImplementation(singleDone({}));
+  h.buildConsistencyPayload.mockResolvedValue({});
+  h.buildIntraPayload.mockResolvedValue({});
+  await run({ type: "scene", sceneId: "s1" });
+  expect(h.runPostEffect).not.toHaveBeenCalled();
+  expect(h.info).toHaveBeenCalledWith(expect.any(String), {
+    id: "inlineAi.noteHidden",
   });
 });
 
@@ -530,6 +552,28 @@ describe("runIntentDriftCheck", () => {
       (h.runPostEffect.mock.calls[0][0] as { scope_target_id: string })
         .scope_target_id,
     ).toBe("s1");
+  });
+
+  it("保存設定を読めない場面を失敗に数えて次の場面を診断する", async () => {
+    setNodes("静けさ");
+    h.getNode.mockRejectedValueOnce(new Error());
+    const progress = vi.fn();
+    const out = await runIntentDriftCheck(
+      { type: "project" },
+      { onSceneProgress: progress },
+    );
+    expect(
+      h.runPostEffect.mock.calls.map(([req]) => req.scope_target_id),
+    ).toEqual(["s2"]);
+    expect(out).toMatchObject({
+      ok: true,
+      count: 1,
+      summary: expect.any(String),
+    });
+    expect(progress.mock.calls).toEqual([
+      [1, 2],
+      [2, 2],
+    ]);
   });
 
   it("intent ありの複数シーンを直列に起動し count を合算する", async () => {
