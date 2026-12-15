@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import {
+  startTransition,
+  useCallback,
+  useEffect,
+  useOptimistic,
+  useState,
+} from "react";
+import { beginNoteExclusion } from "./inlineAi/inlineAiPhaseBody";
 import { useTranslation } from "react-i18next";
 import type { CodexContextMode } from "@/db/schema";
 import { ContextModeSelector } from "@/features/codex/components/ContextModeSelector";
@@ -23,16 +30,21 @@ function parseJsonArray(raw: string | null | undefined): string[] {
 }
 
 export function NoteContextControls({ nodeId }: NoteContextControlsProps) {
+  return <NoteContextFields key={nodeId} nodeId={nodeId} />;
+}
+
+function NoteContextFields({ nodeId }: NoteContextControlsProps) {
   const { t } = useTranslation();
   const node = useTreeStore((s) => s.nodes.find((n) => n.id === nodeId));
   const patchNode = useTreeStore((s) => s.patchNode);
-  const [contextMode, setContextMode] = useState<CodexContextMode>("mentioned");
+  const [contextMode, setContextMode] = useOptimistic<CodexContextMode>(
+    (node?.contextMode as CodexContextMode) ?? "mentioned",
+  );
   const [aliases, setAliases] = useState<string[]>([]);
   const [excludedAliases, setExcludedAliases] = useState<string[]>([]);
 
   useEffect(() => {
     if (!node) return;
-    setContextMode((node.contextMode as CodexContextMode) ?? "mentioned");
     setAliases(parseJsonArray(node.aliases));
     setExcludedAliases(parseJsonArray(node.excludedAliases));
   }, [node]);
@@ -69,8 +81,18 @@ export function NoteContextControls({ nodeId }: NoteContextControlsProps) {
         <ContextModeSelector
           value={contextMode}
           onChange={(mode) => {
-            setContextMode(mode);
-            void persist({ contextMode: mode });
+            const finish =
+              mode === "hidden" ? beginNoteExclusion(nodeId) : null;
+            startTransition(async () => {
+              setContextMode(mode);
+              try {
+                await persist({ contextMode: mode });
+              } catch {
+                // 表示は保存済みの設定に戻す。
+              } finally {
+                finish?.();
+              }
+            });
           }}
         />
         <AliasesField

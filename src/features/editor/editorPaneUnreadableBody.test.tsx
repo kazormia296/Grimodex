@@ -5,7 +5,13 @@
 // 見せる）。中身の無い doc は、場面と Codex を含むどの種類でも開ける。
 // 実物のまま通す：EditorPane、中央の拡張、loader、saveEditorDocument、useAutoSave、
 // useLicenseEditableSync、editorSaveRegistry。偽物は api と、画面の部品。
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import type { Editor as TiptapEditor, JSONContent } from "@tiptap/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { useAgentProseStaging } from "./inlineAi/useAgentProseStaging";
@@ -18,6 +24,8 @@ type Row = { content: string; version: number };
 
 const harness = vi.hoisted(() => ({
   editors: [] as TiptapEditor[],
+  panels: { desktop: null, phone: null } as Record<string, TiptapEditor | null>,
+  getNode: vi.fn(),
   toasts: [] as string[],
   manualSaves: new Map<number, () => Promise<void>>(),
   autoSaveDelay: 50,
@@ -342,7 +350,11 @@ vi.mock("@/features/editor/EditorPaneRibbon", () => ({
   EditorPaneRibbon: () => null,
 }));
 vi.mock("@/features/editor/EditorPaneViewport", () => ({
-  EditorPaneViewport: (props: { contentAreaProps: typeof harness.area }) => {
+  EditorPaneViewport: (props: {
+    contentAreaProps: typeof harness.area;
+    editor: TiptapEditor | null;
+  }) => {
+    harness.panels.desktop = props.editor;
     harness.area = props.contentAreaProps;
     harness.areas.push({
       failed: Boolean(props.contentAreaProps?.loadFailure),
@@ -373,6 +385,7 @@ vi.mock("@/features/codex/api", async (importOriginal) => ({
 }));
 vi.mock("@/features/tree/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/tree/api")>()),
+  getNode: harness.getNode,
   loadSceneFull: vi.fn(async (id: string) => {
     await harness.gate;
     harness.reads += 1;
@@ -426,10 +439,14 @@ vi.mock("@/features/editor/EditorPaneOverlays", () => ({
   EditorPaneOverlays: () => null,
 }));
 vi.mock("@/features/editor/PhoneSceneMetaSheet", () => ({
-  PhoneSceneMetaSheet: () => null,
+  PhoneSceneMetaSheet: ({ children }: { children: React.ReactNode }) =>
+    children,
 }));
 vi.mock("@/features/editor/SceneMetaPanel", () => ({
-  SceneMetaPanel: () => null,
+  SceneMetaPanel: ({ editor }: { editor: TiptapEditor | null }) => {
+    harness.panels.phone = editor;
+    return null;
+  },
 }));
 vi.mock("@/features/editor/EditorContentSkeleton", () => ({
   EditorContentSkeleton: () => null,
@@ -463,7 +480,9 @@ import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCo
 import { useSceneContentStore } from "./sceneContentStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import type { DocumentKey } from "./document/documentKey";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import { SlashCommandPopup } from "./inlineAi/SlashCommandPopup";
+import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
@@ -477,6 +496,11 @@ import {
 } from "@/test-utils/detailNotationFixture";
 import { useProjectStore } from "../project/projectStore";
 import { useTreeStore } from "../tree/treeStore";
+import { useInlineAiStore } from "./inlineAi/inlineAiStore";
+import { useSlashCommandStore } from "./inlineAi/slashCommandStore";
+import { generateInlineAi } from "./inlineAi/inlineAiApi";
+import { InlineAiPhaseBodyBlockedError } from "./inlineAi/inlineAiPhaseBody";
+import { undoDepth } from "@tiptap/pm/history";
 import { useCodexStore } from "../codex/codexStore";
 import { usePhaseStore } from "../codex/phaseStore";
 import { useSnippetStore } from "../snippets/snippetStore";
@@ -570,7 +594,7 @@ const loadFailures = () =>
     ),
   );
 
-function pane(kind: Kind, id: string) {
+function pane(kind: Kind, id: string, workspaceOpenRevision = 1) {
   return (
     <div data-testid="pane-0">
       <EditorPane
@@ -581,7 +605,7 @@ function pane(kind: Kind, id: string) {
         inputProjectionScopeKey={createEditorInputScopeKey({
           projectId: PROJECT_ID,
           workspacePath: "/unreadable.gdx",
-          workspaceOpenRevision: 1,
+          workspaceOpenRevision,
         })}
         isForegroundInputProjection
         onFocus={() => {}}
@@ -590,7 +614,11 @@ function pane(kind: Kind, id: string) {
   );
 }
 
-async function open(kind: Kind, rows: Record<string, string>) {
+async function open(
+  kind: Kind,
+  rows: Record<string, string>,
+  hiddenEntry = false,
+) {
   harness.rows = Object.fromEntries(
     Object.entries(rows).map(([id, content]): [string, Row] => [
       id,
@@ -598,6 +626,12 @@ async function open(kind: Kind, rows: Record<string, string>) {
     ]),
   );
   seedStores(kind, Object.keys(rows));
+  if (hiddenEntry)
+    useTreeStore.setState(({ nodes }) => ({
+      nodes: nodes.map((n) =>
+        n.id === ENTRY ? { ...n, nodeType: "note", contextMode: "hidden" } : n,
+      ),
+    }));
   useTabStore.setState({
     tabs: Object.keys(rows).map((nodeId) => ({
       nodeId,
@@ -659,6 +693,9 @@ const loadedKey = (container: HTMLElement) =>
 
 beforeEach(() => {
   harness.gate = null;
+  harness.getNode.mockReset().mockResolvedValue({ nodeType: "scene" });
+  vi.mocked(generateInlineAi).mockClear();
+  useInlineAiStore.getState().reset();
   harness.sidecarFailFor = null;
   harness.areas.length = 0;
   harness.editors.length = 0;
@@ -1063,6 +1100,247 @@ describe.each(ALL_KINDS)(
     );
   },
 );
+
+describe("中央の場面：AI 操作の文書", { timeout: 15000 }, () => {
+  const other = JSON.stringify(doc(paragraph("別の場面")));
+  const hidden = { nodeType: "note", contextMode: "hidden" };
+  it.each([true, false])(
+    "詳細欄には読込済みの場面だけを渡す（成功: %s）",
+    async (ok) => {
+      const { view, editor, loaded } = await open(
+        "scene",
+        { [ENTRY]: GOOD, [OTHER]: ok ? other : UNREADABLE[0][1] },
+        true,
+      );
+      const check = (expected: TiptapEditor | null) => {
+        expect(harness.panels.desktop === expected).toBe(true);
+        expect(harness.panels.phone === expected).toBe(true);
+      };
+      check(editor);
+      let release!: () => void;
+      harness.gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      act(() => useTabStore.setState({ activeTabId: OTHER }));
+      view.rerender(pane("scene", OTHER));
+      try {
+        check(null);
+      } finally {
+        release();
+      }
+      await loaded();
+      if (!ok) await waitLong(() => expect(loadFailures()).toHaveLength(1));
+      check(ok ? editor : null);
+    },
+  );
+
+  it.each(["設定", "IPC 直前", "中止"])(
+    "生成開始後の停止（%s）でも打鍵を保存し、戻ったタブで読める",
+    async (mode) => {
+      const { view, editor } = await open("scene", {
+        [ENTRY]: GOOD,
+        [OTHER]: other,
+      });
+      let release!: (node: typeof hidden | undefined) => void;
+      harness.getNode
+        .mockResolvedValueOnce({ nodeType: "scene" })
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+        );
+      type(editor);
+      act(() => {
+        editor.view.dom.dispatchEvent(
+          new CustomEvent("inlineai:slash-command", {
+            detail: { command: { id: "continue", mode: "insert" } },
+          }),
+        );
+      });
+      await waitLong(() =>
+        expect(useInlineAiStore.getState().status).toBe("generating"),
+      );
+      expect(harness.writes).toHaveLength(0);
+      if (mode === "IPC 直前")
+        vi.mocked(generateInlineAi).mockRejectedValueOnce(
+          new InlineAiPhaseBodyBlockedError(),
+        );
+      if (mode === "中止") {
+        act(() => useInlineAiStore.getState().abortGeneration("test-model"));
+        act(() => useInlineAiStore.getState().reset());
+      }
+      release(mode === "設定" ? hidden : undefined);
+      await waitLong(() =>
+        expect(useInlineAiStore.getState().status).toBe("idle"),
+      );
+      expect(generateInlineAi).toHaveBeenCalledTimes(
+        mode === "IPC 直前" ? 1 : 0,
+      );
+      await settle();
+      expect(harness.rows[ENTRY].content).toContain(TYPED);
+      act(() => useTabStore.setState({ activeTabId: OTHER }));
+      view.rerender(pane("scene", OTHER));
+      await waitLong(() => expect(editor.getText()).toBe("別の場面"));
+      act(() => useTabStore.setState({ activeTabId: ENTRY }));
+      view.rerender(pane("scene", ENTRY));
+      await waitLong(() => expect(editor.getText()).toContain("読める本文"));
+      expect(editor.getText()).toContain(TYPED);
+      expect(harness.rows[ENTRY].content).toContain(TYPED);
+    },
+  );
+
+  it("投影が変わった後の自動保存に未採用の生成文を含めない", async () => {
+    const { view, editor } = await open("scene", { [ENTRY]: GOOD });
+    type(editor);
+    act(() => {
+      editor.view.dom.dispatchEvent(
+        new CustomEvent("inlineai:slash-command", {
+          detail: { command: { id: "continue", mode: "insert" } },
+        }),
+      );
+    });
+    await waitLong(() => expect(editor.getText()).toContain("[AI]"));
+    expect(harness.writes).toHaveLength(0);
+    view.rerender(pane("scene", ENTRY, 2));
+    await waitLong(() =>
+      expect(useInlineAiStore.getState().status).toBe("idle"),
+    );
+    await settle();
+    await act(flushAllAutoSaves);
+    expect(harness.writes.some(({ body }) => body?.includes("[AI]"))).toBe(
+      false,
+    );
+  });
+
+  it.each([
+    "Enter",
+    "クリック",
+    "除外",
+    "追加入力",
+    "Esc",
+    "外側",
+    "構造",
+    "一括Esc",
+    "一括外側",
+  ])("スラッシュ候補の確定: %s", async (mode) => {
+    const { editor } = await open("scene", {
+      [ENTRY]: JSON.stringify(doc({ type: "paragraph" })),
+    });
+    render(<SlashCommandPopup />);
+    const command = vi.fn();
+    editor.view.dom.addEventListener("inlineai:slash-command", command);
+    const input = mode === "構造" ? "/sce" : "/con";
+    for (const char of mode.startsWith("一括") ? [input] : input) {
+      await act(async () => {
+        editor.commands.insertContent(char);
+      });
+    }
+    const id = mode === "構造" ? "sceneBeat" : "continue";
+    await waitLong(() =>
+      expect(document.getElementById(`slash-opt-${id}`)).toBeTruthy(),
+    );
+    const depth = undoDepth(editor.state);
+    const key = (key: string) => fireEvent.keyDown(editor.view.dom, { key });
+    if (mode === "構造") {
+      act(() => useUnplacedBeatsStore.getState().setBeats(ENTRY, [], "load"));
+      key("Enter");
+      expect(command).toHaveBeenCalledOnce();
+      await settle();
+      expect(editor.getText()).not.toContain("sce");
+      expect(
+        editor.getJSON().content?.filter((n) => n.type === "sceneBeat"),
+      ).toHaveLength(1);
+      return;
+    }
+    let release!: (node: { nodeType: string }) => void;
+    harness.getNode.mockClear().mockReturnValueOnce(
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    if (mode === "クリック") {
+      const option = document.getElementById(`slash-opt-${id}`)!;
+      fireEvent.mouseDown(option);
+      fireEvent.click(option);
+    } else key("Enter");
+    await waitLong(() => expect(harness.getNode).toHaveBeenCalledOnce());
+    if (mode === "追加入力")
+      act(() => {
+        editor.commands.insertContent("t");
+      });
+    if (mode.endsWith("Esc")) key("Escape");
+    if (mode.endsWith("外側")) fireEvent.mouseDown(document.body);
+    if (mode.endsWith("Esc") || mode.endsWith("外側"))
+      expect(useSlashCommandStore.getState().isOpen).toBe(false);
+    release(mode === "除外" ? hidden : { nodeType: "scene" });
+    await settle();
+    if (mode === "Enter" || mode === "クリック") {
+      expect(command).toHaveBeenCalledOnce();
+      expect(generateInlineAi).toHaveBeenCalledOnce();
+      expect(editor.getText()).toBe("[AI]");
+    } else {
+      expect(command).not.toHaveBeenCalled();
+      expect(generateInlineAi).not.toHaveBeenCalled();
+      expect(editor.getText()).toBe(mode === "追加入力" ? "/cont" : input);
+      if (mode !== "追加入力") expect(undoDepth(editor.state)).toBe(depth);
+      if (mode === "除外")
+        expect(
+          harness.toasts.some((t) => /AI から除外|noteHidden/.test(t)),
+        ).toBe(true);
+    }
+  });
+
+  it.each(["除外", "許可", "編集"])(
+    "/con の確定は同じ入力と保存設定を確認する: %s",
+    async (mode) => {
+      const { editor } = await open("scene", {
+        [ENTRY]: JSON.stringify(doc({ type: "paragraph" })),
+      });
+      act(() => {
+        editor.commands.insertContent("/con");
+      });
+      await waitLong(() =>
+        expect(useSlashCommandStore.getState().query).toBe("con"),
+      );
+      const { items, commandFn } = useSlashCommandStore.getState();
+      const depth = undoDepth(editor.state);
+      const update = vi.fn();
+      editor.on("update", update);
+      let release!: (node: { nodeType: string }) => void;
+      harness.getNode.mockReturnValueOnce(
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+      );
+      act(() => {
+        commandFn!(items.find((item) => item.id === "continue")!);
+      });
+      if (mode === "編集")
+        act(() => {
+          editor.commands.insertContentAt({ from: 1, to: 5 }, "変更");
+        });
+      release(mode === "除外" ? hidden : { nodeType: "scene" });
+      await settle();
+      if (mode === "許可") {
+        expect(generateInlineAi).toHaveBeenCalledOnce();
+        expect(editor.getText()).not.toContain("/con");
+      } else {
+        expect(generateInlineAi).not.toHaveBeenCalled();
+        expect(editor.getText()).toBe(mode === "除外" ? "/con" : "変更");
+        if (mode === "除外") {
+          expect(update).not.toHaveBeenCalled();
+          expect(undoDepth(editor.state)).toBe(depth);
+          expect(harness.rows[ENTRY].content).toContain("/con");
+          expect(
+            harness.toasts.some(
+              (t) => t.includes("AI から除外") || t.includes("noteHidden"),
+            ),
+          ).toBe(true);
+        }
+      }
+    },
+  );
+});
 
 describe("中央の場面：本文を入れた後の失敗", { timeout: 30_000 }, () => {
   it("付随データの失敗で残った本文は、その文書のもの。別の文書へ戻って失敗しても、隠す", async () => {

@@ -1,6 +1,7 @@
 import { Position } from "@xyflow/react";
 
 export type Pt = { x: number; y: number };
+export type ControlPoints = { p0: Pt; p1: Pt; p2: Pt; p3: Pt };
 
 /**
  * Mirrors React Flow's internal `calculateControlOffset` so we can reconstruct
@@ -42,13 +43,29 @@ export function getBezierControlPoints(
   ty: number,
   targetPos: Position,
   curvature = 0.25,
-): { p0: Pt; p1: Pt; p2: Pt; p3: Pt } {
+): ControlPoints {
   return {
     p0: { x: sx, y: sy },
     p1: getControlPoint(sourcePos, sx, sy, tx, ty, curvature),
     p2: getControlPoint(targetPos, tx, ty, sx, sy, curvature),
     p3: { x: tx, y: ty },
   };
+}
+
+export function bendControlPoints(
+  cp: ControlPoints,
+  nx: number,
+  ny: number,
+  bend: number,
+): ControlPoints {
+  // t=0.5 では p1 と p2 の重みの和が 3/4 なので、その逆数を掛ける。
+  const delta = (bend * 4) / 3;
+  const shift = ({ x, y }: Pt) => ({ x: x + nx * delta, y: y + ny * delta });
+  return { ...cp, p1: shift(cp.p1), p2: shift(cp.p2) };
+}
+
+export function cubicPath({ p0, p1, p2, p3 }: ControlPoints): string {
+  return `M${p0.x},${p0.y} C${p1.x},${p1.y} ${p2.x},${p2.y} ${p3.x},${p3.y}`;
 }
 
 export function bezierAt(p0: Pt, p1: Pt, p2: Pt, p3: Pt, t: number): Pt {

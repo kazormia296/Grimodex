@@ -32,7 +32,6 @@ import {
   convertBeatToText,
   deleteBeatAndProse,
   deleteBeatOnly,
-  replaceBeatBlock,
   unplaceBeat,
 } from "./beat/beatOperations";
 import { generateBeatAlternative } from "./beat/generateBeatAlternative";
@@ -204,16 +203,7 @@ export function SceneBeatNodeView({
     runMenuAction(() => {
       if (!editor || !beatId) return;
       if (isInlineAiPhaseBodyBlocked(documentKey)) return;
-      const block = findGeneratedBlockForBeat(editor, beatId);
-      if (block) {
-        const blockNode = editor.state.doc.nodeAt(block.blockPos);
-        const isModified = blockNode?.attrs.modified === true;
-        if (isModified && !window.confirm(t("editor.beat.regenerateConfirm"))) {
-          return;
-        }
-        replaceBeatBlock(editor, beatId, sceneId);
-      }
-      void generate();
+      void generate(true);
     });
   };
 
@@ -229,8 +219,7 @@ export function SceneBeatNodeView({
     if (!editor || !beatId) return;
     if (isInlineAiPhaseBodyBlocked(documentKey)) return;
     setShowActionBar(false);
-    replaceBeatBlock(editor, beatId, sceneId);
-    void generate();
+    void generate(true);
   };
 
   const handleActionBarDiscard = () => {
@@ -670,7 +659,7 @@ export function SceneBeatNodeView({
               data-testid="beat-generate-btn"
               data-tour-target="beat-generate-btn"
               disabled={generateDisabled}
-              onClick={generate}
+              onClick={() => void generate()}
               aria-label={t("editor.beat.generate")}
               title={generateTooltip}
               className={`ms-auto inline-flex items-center gap-1 rounded border border-border bg-background px-1.5 py-0.5 text-[10px] ${

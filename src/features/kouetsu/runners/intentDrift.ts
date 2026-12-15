@@ -153,9 +153,13 @@ export async function runIntentDriftCheck(
       },
       { onRunStarted: opts?.onRunStarted },
     );
+    if ("blocked" in outcome && scope.type === "scene") return outcome;
     ran++;
     opts?.onSceneProgress?.(ran, total);
-    if (!outcome.ok) {
+    if ("blocked" in outcome) {
+      failed++;
+      firstError ??= i18next.t("inlineAi.noteHidden");
+    } else if (!outcome.ok) {
       failed++;
       firstError ??= outcome.error;
     } else if ("count" in outcome) {

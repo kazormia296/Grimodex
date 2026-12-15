@@ -7,6 +7,7 @@
 
 import { d2aFailureText } from "@/lib/d2aFailureText";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
@@ -111,10 +112,12 @@ function normalizeDone(e: PostEffectDoneEvent): KouetsuRunOutcome {
 }
 
 /** runPostEffect を起動し、terminal イベントを待って outcome へ正規化する。 */
-export function launchSingle(
+export async function launchSingle(
   req: StartPostEffectRunRequest,
   hooks?: KouetsuRunHooks,
 ): Promise<KouetsuRunOutcome> {
+  if (req.scope_target_id && (await blockHiddenNote(req.scope_target_id)))
+    return BLOCKED;
   return new Promise((resolve) => {
     runPostEffect(req, {
       onDone: (e) => resolve(normalizeDone(e)),

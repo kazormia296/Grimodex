@@ -11,6 +11,7 @@ import {
 } from "../db/schema.js";
 import { cmpKeys } from "../features/tree/fractionalIndex.js";
 import { prosemirrorToText } from "../lib/prosemirror.js";
+import { isNoteHiddenFromAi } from "../features/codex/context/codexVisibilityPolicy.js";
 import { requireCoreProjectId } from "./readContext.js";
 import type { CoreToolResult } from "./toolResult.js";
 
@@ -62,6 +63,8 @@ export async function listPlotThreads(
             threadId: plotThreadSceneLinks.threadId,
             nodeId: plotThreadSceneLinks.nodeId,
             phaseType: plotThreadSceneLinks.phaseType,
+            nodeType: treeNodes.nodeType,
+            contextMode: treeNodes.contextMode,
           })
           .from(plotThreadSceneLinks)
           // archived の場面（外部 Markdown の消失・重複で自動 archived）の link は数えず、
@@ -79,6 +82,7 @@ export async function listPlotThreads(
   const sceneSets = new Map<string, Set<string>>();
   const phaseSets = new Map<string, Set<string>>();
   for (const l of links) {
+    if (isNoteHiddenFromAi(l)) continue;
     let sc = sceneSets.get(l.threadId);
     if (!sc) {
       sc = new Set();
@@ -183,7 +187,12 @@ export async function getThreadScenes(
   const titleRows =
     nodeIds.length > 0
       ? await db
-          .select({ id: treeNodes.id, title: treeNodes.title })
+          .select({
+            id: treeNodes.id,
+            title: treeNodes.title,
+            nodeType: treeNodes.nodeType,
+            contextMode: treeNodes.contextMode,
+          })
           .from(treeNodes)
           .where(
             and(
@@ -193,6 +202,9 @@ export async function getThreadScenes(
             ),
           )
       : [];
+  const hiddenIds = new Set(
+    titleRows.filter(isNoteHiddenFromAi).map((r) => r.id),
+  );
   const titleById = new Map(titleRows.map((r) => [r.id, r.title]));
 
   // 1 シーンが複数 phase マーカーを持ち得るので nodeId で dedup（最初＝最も早い
@@ -200,7 +212,7 @@ export async function getThreadScenes(
   // 重複出力されるのを防ぐ。
   const seenNodes = new Set<string>();
   const dedupedLinks = orderedLinks.filter((l) => {
-    if (seenNodes.has(l.nodeId)) return false;
+    if (hiddenIds.has(l.nodeId) || seenNodes.has(l.nodeId)) return false;
     seenNodes.add(l.nodeId);
     return true;
   });
@@ -237,6 +249,8 @@ export async function getThreadScenes(
       toThreadId: plotThreadBranches.toThreadId,
       atNodeId: plotThreadBranches.atNodeId,
       kind: plotThreadBranches.kind,
+      nodeType: treeNodes.nodeType,
+      contextMode: treeNodes.contextMode,
     })
     .from(plotThreadBranches)
     // archived の場面で分岐・合流する edge は出さない（links の除外と同じく、archived の場面の
@@ -249,9 +263,18 @@ export async function getThreadScenes(
         isNull(treeNodes.archivedAt),
       ),
     );
-  const branches = branchRows.filter(
-    (b) => b.fromThreadId === threadId || b.toThreadId === threadId,
-  );
+  const branches = branchRows
+    .filter(
+      (b) =>
+        !isNoteHiddenFromAi(b) &&
+        (b.fromThreadId === threadId || b.toThreadId === threadId),
+    )
+    .map(({ fromThreadId, toThreadId, atNodeId, kind }) => ({
+      fromThreadId,
+      toThreadId,
+      atNodeId,
+      kind,
+    }));
 
   const content = {
     id: thread.id,

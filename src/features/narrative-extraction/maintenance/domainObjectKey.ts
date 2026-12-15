@@ -1,3 +1,5 @@
+import { isContractTrimmedNonEmptyString } from "@/features/narrative-semantic-core/contracts/contractString";
+
 /**
  * Identifies one persisted domain object that participates in the Narrative
  * Maintenance change feed (change events, dependency edges, and proposals
@@ -10,6 +12,7 @@ export type DomainObjectKey =
   | { readonly kind: "codex-entry"; readonly entryId: string }
   | { readonly kind: "codex-relation"; readonly relationId: string }
   | { readonly kind: "codex-phase"; readonly phaseId: string }
+  | { readonly kind: "codex-state-change"; readonly changeId: string }
   | {
       readonly kind: "codex-detail-definition";
       readonly definitionId: string;
@@ -54,6 +57,24 @@ export function assertValidDomainObjectKey(key: DomainObjectKey): void {
       return requireIdentity(key.relationId, "relationId");
     case "codex-phase":
       return requireIdentity(key.phaseId, "phaseId");
+    case "codex-state-change":
+      if (typeof key.changeId !== "string") {
+        throw new TypeError("changeId is required");
+      }
+      if (Object.keys(key).length !== 2) {
+        throw new TypeError("unexpected codex-state-change key field");
+      }
+      // The state history's id contract (grimodex-core valid_state_id): no
+      // contract whitespace at either end, at most 256 UTF-8 bytes, no Cc
+      // control, and no lone surrogate (a Rust string cannot hold one).
+      if (
+        !isContractTrimmedNonEmptyString(key.changeId) ||
+        new TextEncoder().encode(key.changeId).length > 256 ||
+        /[\p{Cc}\p{Cs}]/u.test(key.changeId)
+      ) {
+        throw new TypeError("changeId is not a valid state change id");
+      }
+      return;
     case "codex-detail-definition":
       return requireIdentity(key.definitionId, "definitionId");
     case "codex-detail-value":
@@ -113,6 +134,8 @@ export function domainObjectKeyToString(key: DomainObjectKey): string {
       return JSON.stringify([key.kind, key.relationId]);
     case "codex-phase":
       return JSON.stringify([key.kind, key.phaseId]);
+    case "codex-state-change":
+      return JSON.stringify([key.kind, key.changeId]);
     case "codex-detail-definition":
       return JSON.stringify([key.kind, key.definitionId]);
     case "codex-detail-value":

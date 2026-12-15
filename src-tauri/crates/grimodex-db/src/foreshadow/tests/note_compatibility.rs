@@ -49,6 +49,32 @@ fn fixture(setup_node: &str, payoff_node: &str) -> anyhow::Result<Database> {
     Ok(db)
 }
 
+#[test]
+fn scene_context_includes_only_ai_visible_setup_titles() -> anyhow::Result<()> {
+    for (node, mode, visible) in [
+        ("note", None, true),
+        ("note", Some("always"), true),
+        ("note", Some("mentioned"), true),
+        ("note", Some("suppress"), true),
+        ("note", Some("hidden"), false),
+        ("note", Some("unknown"), false),
+        ("scene", Some("hidden"), true),
+    ] {
+        let db = fixture(node, "second-note")?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET context_mode = ?1 WHERE id = ?2",
+                rusqlite::params![mode, node],
+            )?;
+            Ok(())
+        })?;
+        let context = get_scene_context(&db, "second-note".into())?;
+        assert_eq!(context.setup_scene_rows.len(), usize::from(visible));
+        assert_eq!(context.payoffs.len(), 1);
+    }
+    Ok(())
+}
+
 fn renderer_write(
     version: i64,
     fields: Value,

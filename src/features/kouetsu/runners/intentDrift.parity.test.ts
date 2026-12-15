@@ -26,6 +26,9 @@ vi.mock("@/features/ai-policy/policyGuard", () => ({
 vi.mock("@/features/license/gate", () => ({
   blockIfUnlicensed: () => false,
 }));
+vi.mock("@/features/tree/api", () => ({
+  getNode: async () => ({ nodeType: "scene" }),
+}));
 vi.mock("@/features/tree/treeStore", () => {
   const state = {
     projectId: "p1",

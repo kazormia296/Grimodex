@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { Position } from "@xyflow/react";
 import {
+  bendControlPoints,
   bezierAt,
   bezierTangent,
   getBezierControlPoints,
@@ -16,6 +17,24 @@ describe("labelGeometry — bezier primitives", () => {
     const p3 = { x: 30, y: 0 };
     expect(bezierAt(p0, p1, p2, p3, 0)).toEqual({ x: 0, y: 0 });
     expect(bezierAt(p0, p1, p2, p3, 1)).toEqual({ x: 30, y: 0 });
+  });
+
+  it.each([-16, 32])("端点を保ち、中点を法線方向に %i px 動かす", (bend) => {
+    const cp = getBezierControlPoints(
+      0,
+      0,
+      Position.Right,
+      80,
+      60,
+      Position.Left,
+    );
+    const mid = bezierAt(cp.p0, cp.p1, cp.p2, cp.p3, 0.5);
+    const { p0, p1, p2, p3 } = bendControlPoints(cp, -0.6, 0.8, bend);
+    expect(p0).toEqual({ x: 0, y: 0 });
+    expect(p3).toEqual({ x: 80, y: 60 });
+    const moved = bezierAt(p0, p1, p2, p3, 0.5);
+    expect(moved.x - mid.x).toBeCloseTo(-0.6 * bend);
+    expect(moved.y - mid.y).toBeCloseTo(0.8 * bend);
   });
 
   it("水平な直線では bezierTangent が x 方向を向く", () => {

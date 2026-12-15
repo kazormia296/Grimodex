@@ -23,9 +23,9 @@ import {
 } from "@/lib/quiescenceProviders";
 
 // 窓内の比較専用。書き出しと違い、一件でも読めなければ終了を拒否する。
-export function captureCloseDrafts(discard: boolean): () => boolean {
-  const snapshot = () =>
-    JSON.stringify([
+function readDrafts() {
+  return {
+    state: [
       getCurrentWorkspaceIdentity(),
       getLoadedProjectId(),
       getAutoSaveRegistryRevision(),
@@ -33,16 +33,47 @@ export function captureCloseDrafts(discard: boolean): () => boolean {
       getQuiescenceParticipantRegistryRevision(),
       captureQuiescenceProviderGenerations(),
       hasUnresolvedEditorChanges(),
-      collectEditorRecoveryDrafts(true),
-      captureCloseParticipants(),
-      collectQuiescenceProviderRecovery(true),
-    ]);
-  const selected = snapshot();
+    ],
+    documents: collectEditorRecoveryDrafts(true),
+    participants: captureCloseParticipants(),
+    providers: collectQuiescenceProviderRecovery(true),
+  };
+}
+
+export function captureCloseDrafts(
+  discard: boolean,
+  selected = JSON.stringify(readDrafts()),
+): () => boolean {
   return () =>
     (discard || !hasUnresolvedEditorChanges()) &&
     !getActiveTurnStopper()?.isActive() &&
     !isInlineAiBlockingLeave() &&
-    selected === snapshot();
+    selected === JSON.stringify(readDrafts());
+}
+
+// 比較に使う写しそのものから書き出し分を切り出す。可変の回復値は持ち越さない。
+export function captureSwitchDrafts() {
+  const revision = getQuiescenceParticipantRegistryRevision();
+  const selected = JSON.stringify(readDrafts());
+  const { documents, participants, providers } = JSON.parse(
+    selected,
+  ) as ReturnType<typeof readDrafts>;
+  const drafts = {
+    documents,
+    participants: participants
+      .map((p) => p.recovery)
+      .filter((draft) => draft != null),
+    providers,
+  };
+  if (!documents.length && !drafts.participants.length && !providers.length)
+    return;
+  const same = captureCloseDrafts(true, selected);
+  // 回復値の読み出し中に登録・解除が起きても通さない。
+  return {
+    drafts,
+    same: () =>
+      same() && revision === getQuiescenceParticipantRegistryRevision(),
+  };
 }
 
 export function discardCloseDrafts(): void {
