@@ -12,6 +12,11 @@ import {
 } from "@/features/editor/beat/gridBeatMutationQueue";
 import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import { discardCloseDrafts } from "@/application/bootstrap/closeUnload";
+import {
+  flushStrictQuiescence,
+  StrictQuiescenceError,
+} from "@/application/lifecycle/quiescenceCoordinator";
 import * as api from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { GridCardBody } from "../GridCardBody";
@@ -30,6 +35,19 @@ vi.mock("@/features/editor/beat/loadBeatOperationTarget", () => ({
 }));
 
 const store = useUnplacedBeatsStore.getState();
+const quiet = async () => {};
+const quietDeps = {
+  awaitAiExecutions: quiet,
+  flushAutoSaves: quiet,
+  flushParticipants: flushQuiescenceParticipants,
+  flushExternalWriteBacks: quiet,
+  awaitEditorWrites: quiet,
+  awaitScopedMutations: quiet,
+  awaitSceneWrites: quiet,
+  hasUnresolvedEditorChanges: () => false,
+  flushTimelapse: quiet,
+  awaitIpcActualTasks: quiet,
+};
 const beat = (id: string, text: string) => ({
   id,
   beatType: "free" as const,
@@ -109,9 +127,28 @@ it.each(["直後", "中央で別の行を直した後"])(
     } else {
       expect(store.getBeats("s1")).toEqual([rows[0]]);
     }
-    await expect(flushQuiescenceParticipants()).resolves.toBeUndefined();
+    const expectedList =
+      when === "中央で別の行を直した後" ? [beat("b1", "前2")] : [rows[0]];
+    // 終了処理は、消えた行の下書きを回復の写しに残し、失敗として知らせる。
+    await expect(flushQuiescenceParticipants()).rejects.toThrow(
+      "One or more lifecycle participants failed to flush",
+    );
+    const failed = await flushStrictQuiescence(quietDeps).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(failed).toBeInstanceOf(StrictQuiescenceError);
+    expect(collectQuiescenceParticipantRecovery()).toEqual([
+      { kind: "grid-beat", sceneId: "s1", beatId: "b2", text: "Grid" },
+    ]);
+    expect(store.getBeats("s1")).toEqual(expectedList);
+    expect(save).toHaveBeenCalledOnce();
+    // 利用者が破棄を選ぶと、登録と写しが外れ、次の終了処理は通る。外の変更の列は残る。
+    discardCloseDrafts();
+    await expect(flushStrictQuiescence(quietDeps)).resolves.toBeUndefined();
     expect(isGridBeatPending("s1")).toBe(false);
     expect(collectQuiescenceParticipantRecovery()).toEqual([]);
+    expect(store.getBeats("s1")).toEqual(expectedList);
     expect(save).toHaveBeenCalledOnce();
   },
 );
