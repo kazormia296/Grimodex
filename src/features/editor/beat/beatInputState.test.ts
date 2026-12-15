@@ -3,7 +3,6 @@ import { cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   _beatInputStateCountsForTests,
-  _resetBeatInputStateForTests,
   beatInputKey,
   beatInputScope,
   beatInputState,
@@ -330,6 +329,23 @@ describe("番号（revision）", () => {
     expect(beatInputState(scope, "s").revision).toBeGreaterThan(added);
   });
 
+  it("別の場面・別の作業場の変化では、取り置いた scope の番号も進まない", () => {
+    const scopeA = beatInputScope();
+    const beforeS = beatInputState(scopeA, "s").revision;
+    const dt = draftAt("t");
+    const ft = mount("t", dt).field;
+    dirty(dt, ft, 1);
+    expect(beatInputState(scopeA, "s").revision).toBe(beforeS);
+    expect(beatInputState(scopeA, "t").revision).toBeGreaterThan(0);
+    setCurrentWorkspaceIdentity(WS_B);
+    const scopeB = beatInputScope();
+    const db = draftAt("b");
+    const fb = mount("s", db).field;
+    dirty(db, fb, 1);
+    expect(beatInputState(scopeA, "s").revision).toBe(beforeS);
+    expect(beatInputState(scopeB, "s").revision).toBeGreaterThan(0);
+  });
+
   it("解消の直後の再入力で active に戻り、番号は前より大きい。全部消えた後も巻き戻らない", () => {
     const scope = beatInputScope();
     const draft = draftAt("d1");
@@ -359,6 +375,7 @@ describe("isGridBeatPending との一致", () => {
     dirty(d1, f1, 1);
     same(true);
     f1.composition.onCompositionStart();
+    same(true);
     f1.composition.onCompositionEnd();
     same(true);
     const g = gate();
@@ -384,6 +401,20 @@ describe("isGridBeatPending との一致", () => {
     same(true);
     cancelDraft(d2, f2);
     same(false);
+  });
+});
+
+describe("稿の無い欄の変換", () => {
+  it("開始で一致して true になり、終了で false に戻る", () => {
+    const draft = draftAt("d1");
+    const { field } = mount("s", draft);
+    expect(isGridBeatPending("s")).toBe(false);
+    field.composition.onCompositionStart();
+    expect(activeOf("s")).toBe(true);
+    expect(isGridBeatPending("s")).toBe(true);
+    field.composition.onCompositionEnd();
+    expect(activeOf("s")).toBe(false);
+    expect(isGridBeatPending("s")).toBe(false);
   });
 });
 
@@ -418,6 +449,24 @@ describe("空振りは番号も通知も変えない", () => {
     await drain();
     expect(beatInputState(scope, "s")).toEqual({
       active: true,
+      revision: before,
+    });
+    expect(wake).not.toHaveBeenCalled();
+    unsubscribe();
+  });
+
+  it("印の無い欄の変換の終了と、編集の終わりは番号も通知も変えない", async () => {
+    const scope = beatInputScope();
+    const wake = vi.fn();
+    const draft = draftAt("d1");
+    const { field, setEditing } = mount("s", draft, true);
+    const unsubscribe = subscribeBeatInput(scope, "s", wake);
+    const before = beatInputState(scope, "s").revision;
+    field.composition.onCompositionEnd();
+    setEditing(false);
+    await drain();
+    expect(beatInputState(scope, "s")).toEqual({
+      active: false,
       revision: before,
     });
     expect(wake).not.toHaveBeenCalled();
@@ -460,6 +509,42 @@ describe("wake（購読）", () => {
     await drain();
     expect(wake).toHaveBeenCalledTimes(2);
     unsubscribe();
+  });
+
+  it("既存の購読者が残っていても、登録より前の変化は後から登録した購読者を呼ばない", async () => {
+    const scope = beatInputScope();
+    const first = vi.fn();
+    const second = vi.fn();
+    const u1 = subscribeBeatInput(scope, "s", first);
+    const draft = draftAt("d1");
+    const { field } = mount("s", draft);
+    dirty(draft, field, 1);
+    const u2 = subscribeBeatInput(scope, "s", second);
+    await drain();
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).not.toHaveBeenCalled();
+    settle(draft, field);
+    await drain();
+    expect(first).toHaveBeenCalledTimes(2);
+    expect(second).toHaveBeenCalledTimes(1);
+    u1();
+    u2();
+  });
+
+  it("通知の途中で後の購読を解除すると、その回は呼ばれない", async () => {
+    const scope = beatInputScope();
+    let unsubscribeSecond = (): void => {};
+    const first = vi.fn(() => unsubscribeSecond());
+    const second = vi.fn();
+    const u1 = subscribeBeatInput(scope, "s", first);
+    unsubscribeSecond = subscribeBeatInput(scope, "s", second);
+    const draft = draftAt("d1");
+    const { field } = mount("s", draft);
+    dirty(draft, field, 1);
+    await drain();
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).not.toHaveBeenCalled();
+    u1();
   });
 
   it("解除の後は呼ばず、解除の二重呼びは無害", async () => {
@@ -577,7 +662,7 @@ describe("wake（購読）", () => {
     const scope = beatInputScope();
     const oldWake = vi.fn();
     const oldUnsubscribe = subscribeBeatInput(scope, "s", oldWake);
-    _resetBeatInputStateForTests();
+    _resetGridBeatMutationQueueForTests();
     const newWake = vi.fn();
     const newUnsubscribe = subscribeBeatInput(scope, "s", newWake);
     oldUnsubscribe();
@@ -618,7 +703,7 @@ describe("wake（購読）", () => {
     const draft = draftAt("d1");
     const { field } = mount("s", draft);
     dirty(draft, field, 1);
-    _resetBeatInputStateForTests();
+    _resetGridBeatMutationQueueForTests();
     await drain();
     expect(wake).not.toHaveBeenCalled();
     expect(_beatInputStateCountsForTests()).toEqual({
