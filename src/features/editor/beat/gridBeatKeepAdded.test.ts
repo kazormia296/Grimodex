@@ -8,6 +8,7 @@ import { _resetGridBeatMutationQueueForTests } from "./gridBeatMutationQueue";
 import { buildUnplacedBeatPreview } from "./unplacedBeatPreview";
 import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import type { UnplacedBeat } from "./unplacedBeatsStore";
+import { loadBeatOperationTarget } from "./loadBeatOperationTarget";
 import { onSceneVersionHandoff } from "../sceneVersionHandoff";
 import { loadSceneFull, saveSceneBeatsOnly } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -26,8 +27,14 @@ vi.mock("@/features/tree/treeStore", () => ({
   },
 }));
 
+// 書く直前の DB の読み（loadBeatOperationTarget）は、開いた時と同じ列（版 3）を返す模型にする。
+vi.mock("./loadBeatOperationTarget", () => ({
+  loadBeatOperationTarget: vi.fn(),
+}));
+
 const mockLoad = vi.mocked(loadSceneFull);
 const mockSave = vi.mocked(saveSceneBeatsOnly);
+const mockTarget = vi.mocked(loadBeatOperationTarget);
 // 置き場は呼ぶたびに読み直す（取得時の snapshot を使わない）。
 const store = () => useUnplacedBeatsStore.getState();
 
@@ -95,6 +102,21 @@ beforeEach(() => {
     contentUpdatedAt: "2026-01-01T00:00:00.000Z",
   });
   store().setBeats("s1", seed(), "load");
+  mockTarget.mockImplementation(
+    async () =>
+      ({
+        status: "loaded",
+        projectId: "p",
+        version: 3,
+        content: "",
+        beats: seed(),
+        placedBeatIds: new Set<string>(),
+        expectedTarget: {
+          liveSceneFileBacked: false,
+          sceneIncarnationId: "inc",
+        },
+      }) as unknown as Awaited<ReturnType<typeof loadBeatOperationTarget>>,
+  );
 });
 
 afterEach(() => {
@@ -104,10 +126,13 @@ afterEach(() => {
 
 const paths = [
   { name: "追加", save: () => addUnplacedBeatFromGrid("s1", "Grid の追加") },
-  { name: "書換え", save: () => editUnplacedBeatFromGrid("s1", "b2", "Grid") },
+  {
+    name: "書換え",
+    save: () => editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]),
+  },
   {
     name: "空文字の削除",
-    save: () => editUnplacedBeatFromGrid("s1", "b2", ""),
+    save: () => editUnplacedBeatFromGrid("s1", "b2", "", seed()[1]),
   },
   {
     name: "追加欄の書換え",
@@ -156,9 +181,9 @@ describe("保存の間の変化", () => {
       store().setBeats("s1", [beat("b1", "読込みで変わった")], "load");
       throw error;
     });
-    await expect(editUnplacedBeatFromGrid("s1", "b2", "Grid")).rejects.toBe(
-      error,
-    );
+    await expect(
+      editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]),
+    ).rejects.toBe(error);
     expect(store().getBeats("s1")).toEqual(seed());
   });
 
@@ -168,9 +193,9 @@ describe("保存の間の変化", () => {
       store().resetForProject();
       throw error;
     });
-    await expect(editUnplacedBeatFromGrid("s1", "b2", "Grid")).rejects.toBe(
-      error,
-    );
+    await expect(
+      editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]),
+    ).rejects.toBe(error);
     expect(store().sceneBeats).not.toHaveProperty("s1");
   });
 });
@@ -194,9 +219,9 @@ describe("表示を作れない行", () => {
         landed = store().getBeats("s1");
         throw error;
       });
-      await expect(editUnplacedBeatFromGrid("s1", "b2", "Grid")).rejects.toBe(
-        error,
-      );
+      await expect(
+        editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]),
+      ).rejects.toBe(error);
       // 読込みでは直されず、そのまま置き場に入っていた。
       expect(landed).toEqual([...seed(), bad]);
       expect(store().getBeats("s1")).toEqual(seed());
@@ -218,9 +243,9 @@ describe("表示を作れない行", () => {
       store().setBeats("s1", [...seed(), good, bad], "load");
       throw error;
     });
-    await expect(editUnplacedBeatFromGrid("s1", "b2", "Grid")).rejects.toBe(
-      error,
-    );
+    await expect(
+      editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]),
+    ).rejects.toBe(error);
     expect(store().getBeats("s1")).toEqual([...seed(), good]);
     const want = buildUnplacedBeatPreview([...seed(), good]);
     expect(tree.setNodePreview).toHaveBeenLastCalledWith("s1", {
@@ -247,9 +272,9 @@ describe("content が無い行（本文から外した空のビート）", () =>
         store().setBeats("s1", [...seed(), empty], "load");
         throw error;
       });
-      await expect(editUnplacedBeatFromGrid("s1", "b2", "Grid")).rejects.toBe(
-        error,
-      );
+      await expect(
+        editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]),
+      ).rejects.toBe(error);
       expect(store().getBeats("s1")).toEqual([...seed(), empty]);
       const want = buildUnplacedBeatPreview(seed());
       expect(tree.setNodePreview).toHaveBeenLastCalledWith("s1", {
@@ -285,7 +310,7 @@ describe("保存が成功する時", () => {
     const received = vi.fn();
     const unsubscribe = onSceneVersionHandoff("s1", received);
     try {
-      await editUnplacedBeatFromGrid("s1", "b2", "Grid");
+      await editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]);
     } finally {
       unsubscribe();
     }

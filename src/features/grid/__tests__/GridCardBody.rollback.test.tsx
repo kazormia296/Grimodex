@@ -16,6 +16,19 @@ import * as api from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { GridCardBody } from "../GridCardBody";
 
+// 書く直前の DB の読み（loadBeatOperationTarget）は、この試験の置き場と同じ列を返す模型にする（外部の書換えは無い）。
+vi.mock("@/features/editor/beat/loadBeatOperationTarget", () => ({
+  loadBeatOperationTarget: async (sceneId: string) => ({
+    status: "loaded",
+    projectId: "p",
+    version: 1,
+    content: "",
+    beats: useUnplacedBeatsStore.getState().getBeats(sceneId),
+    placedBeatIds: new Set<string>(),
+    expectedTarget: { liveSceneFileBacked: false, sceneIncarnationId: "inc" },
+  }),
+}));
+
 const store = useUnplacedBeatsStore.getState();
 const beat = (id: string, text: string) => ({
   id,

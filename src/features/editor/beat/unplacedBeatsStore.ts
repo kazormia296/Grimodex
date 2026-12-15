@@ -2,6 +2,10 @@ import { create } from "zustand";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import type { BeatType } from "./beatTypes";
 import { toInlineBeats } from "./inlineBeatContent";
+import {
+  clearAllUnplacedBeatBases,
+  clearUnplacedBeatBasis,
+} from "./unplacedBeatBasis";
 
 export interface UnplacedBeat {
   id: string;
@@ -97,6 +101,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
 
     resetForProject() {
       subscribers.clear();
+      clearAllUnplacedBeatBases();
       set({ sceneBeats: {} });
     },
 
@@ -167,6 +172,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     },
 
     clearScene(sceneId) {
+      clearUnplacedBeatBasis(sceneId);
       set((state) => {
         const next = { ...state.sceneBeats };
         delete next[sceneId];

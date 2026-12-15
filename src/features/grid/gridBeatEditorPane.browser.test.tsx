@@ -2417,7 +2417,12 @@ describe("Grid の未配置ビートの番号", () => {
             ? saveScene(scene.id)
             : mode === "Grid 追加"
               ? saveUnplacedBeatDraftFromGrid(scene.id, "B", prefix + "B")
-              : editUnplacedBeatFromGrid(scene.id, "B", prefix + "B");
+              : editUnplacedBeatFromGrid(
+                  scene.id,
+                  "B",
+                  prefix + "B",
+                  beat("B", "old"),
+                );
         await until(() => write?.entered.mock.calls.length);
         expect(beatWrites).toHaveBeenLastCalledWith(
           expect.objectContaining({ unplacedBeatsDoc: JSON.stringify([a, b]) }),

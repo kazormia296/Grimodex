@@ -11,6 +11,11 @@ import {
   setLoadedBeats,
   useBeginUnplacedBeatLoad,
 } from "./beat/unplacedBeatLoad";
+import {
+  beatDocOf,
+  clearUnplacedBeatBasis,
+  recordUnplacedBeatBasis,
+} from "./beat/unplacedBeatBasis";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import {
@@ -495,8 +500,17 @@ export function useEditorPaneDocumentLoad({
             try {
               const beats = JSON.parse(loaded.unplacedBeatsDoc ?? "[]");
               setLoadedBeats(nodeId, beats);
+              // 読んだ列を基点にする（W10a-1 の R2）。配列でなければ置き場も基点も触らない。
+              if (Array.isArray(beats)) {
+                recordUnplacedBeatBasis(
+                  nodeId,
+                  loaded.binding.loadedVersion,
+                  beatDocOf(beats),
+                );
+              }
             } catch {
               useUnplacedBeatsStore.getState().setBeats(nodeId, [], "load");
+              clearUnplacedBeatBasis(nodeId);
             }
             const curPreview = useTreeStore.getState().nodePreviews[nodeId];
             if (!prepared && curPreview?.placed == null) {

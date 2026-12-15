@@ -41,6 +41,7 @@ import {
 import { useEditorStore } from "./editorStore";
 import { toggleLinearModeAfterSave } from "./toggleLinearModeAfterSave";
 import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
+import { beatDocOf, getUnplacedBeatBasis } from "./beat/unplacedBeatBasis";
 import i18next from "@/lib/i18n";
 import { hasUnresolvedEditorChanges } from "@/lib/editorQuiescence";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -864,6 +865,18 @@ describe("本文提案を『あとで』にする", () => {
 });
 
 describe("作者の本文提案の反映", () => {
+  // 反映の保存が書いた列と保存の結果の版を、Grid の書込みの基点にする（W10a-1 の R6）。
+  it("反映の保存が成功したら、書いた列と保存の結果の版を基点にする", async () => {
+    await start();
+    await apply();
+    await waitFor(() => expect(diff()).toBeNull());
+    expect(staging).toBe("accepted");
+    expect(getUnplacedBeatBasis(SCENE)).toEqual({
+      version: body.version,
+      doc: beatDocOf(JSON.parse(savedBeats)),
+    });
+  });
+
   it("差分中は履歴に残さない挿入も拒み、破棄で元の本文に戻る", async () => {
     mode = "replace";
     await start();
