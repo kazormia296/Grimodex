@@ -86,14 +86,14 @@ function GridSceneCardImpl({
   const revision = useContext(BeatRowRevision);
   const cardRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (cardRef.current && revision !== null)
+    if (scene.nodeType === "scene" && cardRef.current && revision !== null)
       return watchBeatCard(
         cardRef.current,
         scene.id,
         scene.projectId,
         revision,
       );
-  }, [scene.id, scene.projectId, revision]);
+  }, [scene.id, scene.nodeType, scene.projectId, revision]);
   const beginBeatRead = useGridBeatRead(scene.id);
   const beatController = useLatestValueDraftController(
     `grid-add-beat:${scene.id}`,

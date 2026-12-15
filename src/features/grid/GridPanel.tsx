@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from "react";
+import { useIsPresent } from "motion/react";
 import {
   DndContext,
   DragOverlay,
@@ -72,6 +73,7 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
   const { t } = useTranslation();
   const projectId = useTreeStore((s) => s.projectId);
   const revision = useTreeStore((s) => s.hydratedWorkspaceOpenRevision);
+  const isPresent = useIsPresent();
   const moveNode = useTreeStore((s) => s.moveNode);
   const nodes = useTreeStore((s) => s.nodes);
   const deleteNode = useTreeStore((s) => s.deleteNode);
@@ -404,7 +406,7 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
   );
   recordMark("gridPanel.render", performance.now() - __perfStart, __perfStart);
   return (
-    <BeatRowRevision value={isActive ? revision : null}>
+    <BeatRowRevision value={isActive && isPresent ? revision : null}>
       {__renderResult}
     </BeatRowRevision>
   );

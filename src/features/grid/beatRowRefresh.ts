@@ -8,6 +8,8 @@ import {
   isCurrentWorkspaceIdentity,
   subscribeCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
+import { intersectsBeatCard } from "./beatCardIntersection";
+import { subscribeBeatRowChanges } from "./beatRowChanges";
 import { readBeatRows, type BeatRow } from "./readBeatRows";
 
 // 非表示のパネルは keepalive でもカードを登録しない。
@@ -33,7 +35,8 @@ function enqueue(id: string) {
 async function drain() {
   while (pending.size) {
     const first = priority.entries().next().value;
-    const ids = first ? [first[0]] : [...pending];
+    const ids = (first ? [first[0]] : [...pending]).filter(stillVisible);
+    if (!ids.length) continue;
     // 同じ ID が再表示されても、前の表示に対する結果は渡さない。
     const batch = new Map(ids.map((id) => [id, visible.get(id)]));
     for (const id of ids) {
@@ -48,6 +51,7 @@ async function drain() {
         const row = rows.get(id);
         if (
           visible.get(id) === group &&
+          stillVisible(id) &&
           row?.projectId === getLoadedProjectId()
         )
           current.set(id, row);
@@ -72,15 +76,16 @@ export function refreshBeatRowFirst(id: string): Promise<BeatRow | undefined> {
   });
 }
 
-export function notifyBeatRowChange(projectId: string, id: string) {
-  if (projectId === getLoadedProjectId()) enqueue(id);
-}
-
 const refresh = () => visible.forEach((_, id) => enqueue(id));
+let stopChanges: (() => void) | undefined;
 
 function forget(id: string) {
   visible.delete(id);
-  if (!visible.size) window.removeEventListener("focus", refresh);
+  if (!visible.size) {
+    window.removeEventListener("focus", refresh);
+    stopChanges?.();
+    stopChanges = undefined;
+  }
   pending.delete(id);
   for (const resolve of priority.get(id) ?? []) resolve(undefined);
   priority.delete(id);
@@ -93,6 +98,19 @@ function hide(id: string, element: Element) {
 
 let observer: IntersectionObserver | undefined;
 let stop: (() => void) | undefined;
+
+function stillVisible(id: string) {
+  const group = visible.get(id);
+  if (!group) return false;
+  for (const element of group) {
+    if (intersectsBeatCard(element)) continue;
+    hide(id, element);
+    // 通知前に元の位置まで戻ると交差の変化が届かないので、初回通知を取り直す。
+    observer?.unobserve(element);
+    observer?.observe(element);
+  }
+  return group.size > 0;
+}
 
 function observe(card: Card, element: Element) {
   if (
@@ -114,7 +132,10 @@ function intersect(
       hide(card.id, target);
       continue;
     }
-    if (!visible.size) window.addEventListener("focus", refresh);
+    if (!visible.size) {
+      window.addEventListener("focus", refresh);
+      stopChanges = subscribeBeatRowChanges(enqueue, refresh);
+    }
     const group = visible.get(card.id) ?? new Set<Element>();
     visible.set(card.id, group.add(target));
     enqueue(card.id);

@@ -6,6 +6,8 @@ import {
   processExternalEventsForTest,
   stopExternalWriteFeed,
 } from "@/features/concurrency/externalWriteFeed";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { useTreeStore } from "@/features/tree/treeStore";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { readBeatRows, type BeatRow } from "./readBeatRows";
 import {
@@ -15,6 +17,9 @@ import {
 } from "./beatRowRefresh";
 
 vi.mock("./readBeatRows", () => ({ readBeatRows: vi.fn() }));
+vi.mock("@/features/ime/scheduler", () => ({
+  scheduleImeExportRefresh: vi.fn(),
+}));
 
 const workspace = { path: "/grid.gdx", openRevision: 1 };
 const rows = (ids: readonly string[]) =>
@@ -41,7 +46,9 @@ const disposers: Array<() => void> = [];
 const observed = new Map<Element, (visible: boolean) => void>();
 
 function card(id: string, revision = 1) {
-  const node = document.createElement("div");
+  const node = document.body.appendChild(document.createElement("div"));
+  node.getBoundingClientRect = () => new DOMRect(5, 5, 40, 40);
+  disposers.push(() => node.remove());
   const remove = watchBeatCard(node, id, "p", revision);
   disposers.push(remove);
   const show = (visible = true) => observed.get(node)?.(visible);
@@ -60,25 +67,49 @@ function hold() {
   );
   return () => release();
 }
+function change(
+  domain: string,
+  opType: string,
+  entityType: string,
+  entityId: string,
+  sceneId: string | null,
+  payload: object,
+  projectId = "p",
+) {
+  return {
+    id: 1,
+    projectId,
+    sequence: 1,
+    eventUid: "uid",
+    sessionId: "other",
+    domain,
+    opType,
+    entityType,
+    entityId,
+    sceneId,
+    payload: JSON.stringify(payload),
+    timestamp: 1,
+    prevHash: "0",
+    hash: "1",
+  };
+}
 function tree(sceneId: string, projectId = "p") {
+  const patch = {
+    fields: ["archivedAt"],
+    before: { archivedAt: null },
+    after: { archivedAt: "2026-12-15T00:00:00Z" },
+  };
   return processExternalEventsForTest(
     [
-      {
-        id: 1,
-        projectId,
-        sequence: 1,
-        eventUid: "uid",
-        sessionId: "other",
-        domain: "tree",
-        opType: "tree.node.patch",
-        entityType: "tree_node",
-        entityId: sceneId,
+      change(
+        "tree",
+        "tree.node.patch",
+        "tree_node",
         sceneId,
-        payload: "{}",
-        timestamp: 1,
-        prevHash: "0",
-        hash: "1",
-      },
+        sceneId,
+        patch,
+        projectId,
+      ),
     ],
     projectId,
   );
@@ -136,6 +167,7 @@ afterEach(() => {
 
 it("受け手なしなら表示・通知・復帰・優先のどれでも読まない", async () => {
   card("a");
+  expect(observed.size).toBe(0);
   await tree("a");
   focus();
   document.dispatchEvent(new Event("visibilitychange"));
@@ -161,6 +193,176 @@ it("重複表示をまとめ、取り込んだ tree は同じ作品の見えて�
   focus();
   await flush();
   expect(read.mock.calls.slice(2)).toEqual([[["a", "b"]]]);
+});
+
+it.each([
+  change("tree", "tree.aiPlanUndo", "tree_plan", "plan", null, {
+    requestId: "uid",
+    affectedIds: ["offscreen", "a"],
+  }),
+  change("tree", "tree.node.delete", "tree_node", "folder", null, {
+    id: "folder",
+    deletedIds: ["folder", "a"],
+  }),
+  change("mount", "file.import", "scene", "a", "a", {
+    sceneId: "a",
+    charCount: 3,
+  }),
+  change("editor", "scene-body.save", "scene", "a", "a", {
+    sceneId: "a",
+    foreshadowRootIds: [],
+  }),
+  change("editor", "doc.step", "scene", "a", "a", {
+    steps: [{ stepType: "replace", from: 1, to: 2 }],
+  }),
+  change("editor", "scene.content_update", "tree_batch", "a", "a", {
+    fields: ["content"],
+    before: { content: "" },
+    after: { content: "{}" },
+  }),
+  change("grid", "tree.aiReorganize", "tree_batch", "trace", null, {
+    requestId: "uid",
+    model: "model",
+    traceId: "trace",
+    createdIds: ["offscreen"],
+    updatedIds: ["a"],
+    redo: false,
+  }),
+  change("grid", "tree.aiScaffold", "tree_batch", "trace", null, {
+    requestId: "uid",
+    model: "model",
+    traceId: "trace",
+    createdIds: ["a"],
+    updatedIds: [],
+    redo: true,
+  }),
+  change("revision", "content.restore", "scene", "a", "a", {
+    sceneId: "a",
+    revisionId: "rev",
+    safetyRevisionId: "safe",
+    version: 7,
+  }),
+  change("event", "chronicle.bulk", "chronicle_bulk", "journal", null, {
+    sceneIds: ["a", "offscreen"],
+    eventIds: [],
+    relatedEventIds: [],
+    operations: ["a", "offscreen"].map((sceneId) => ({
+      kind: "sceneClearDate",
+      sceneId,
+      baseUpdatedAt: "2026-12-15T00:00:00Z",
+    })),
+  }),
+  change(
+    "narrative",
+    "narrative.commit.apply",
+    "narrative_apply_commit",
+    "commit",
+    null,
+    {
+      commitId: "commit",
+      requestId: "apply",
+      planDigest: "digest",
+      entityIds: ["a"],
+      entityBindings: { plotThreadBindings: {}, foreshadowBindings: {} },
+    },
+  ),
+  change(
+    "narrative",
+    "narrative.commit.redo",
+    "narrative_apply_commit",
+    "commit",
+    null,
+    {
+      commitId: "commit",
+      requestId: "redo",
+      applyRequestId: "apply",
+      restored: [
+        { entityKind: "temporal_scene_chronicle", entityId: "a", version: 7 },
+      ],
+    },
+  ),
+])("$domain / $opType の対象と表示中の場面の積だけを読む", async (event) => {
+  vi.spyOn(useTreeStore.getState(), "reloadTreeOrThrow").mockResolvedValue();
+  listen();
+  card("a");
+  card("b");
+  await flush();
+  await processExternalEventsForTest([event], "p");
+  await flush();
+  expect(read.mock.calls.slice(1)).toEqual([[["a"]]]);
+  expect(receive.mock.calls.slice(1)).toEqual([[rows(["a"])]]);
+});
+
+it.each([
+  change(
+    "revision",
+    "project.snapshot.restore",
+    "project_snapshot",
+    "snapshot",
+    null,
+    {
+      snapshotId: "snapshot",
+      requestId: "restore",
+      scopes: ["body"],
+    },
+  ),
+  change("codex", "codex.renamePropagate", "codex_entry", "entry", null, {
+    entryId: "entry",
+    oldName: "old",
+    newName: "new",
+    applied: 2,
+  }),
+  change("codex", "codex.renameUndo", "codex_rename", "entry", null, {
+    requestId: "undo",
+    updateCount: 2,
+  }),
+  change(
+    "narrative",
+    "narrative.commit.undo",
+    "narrative_apply_commit",
+    "commit",
+    null,
+    {
+      commitId: "commit",
+      requestId: "undo",
+      applyRequestId: "apply",
+    },
+  ),
+  change("tree", "tree.node.delete", "tree_node", "folder", null, {
+    id: "folder",
+  }),
+])("場面を特定できない $opType は見えている全件を一組で読む", async (event) => {
+  vi.spyOn(useCodexStore.getState(), "loadEntries").mockResolvedValue();
+  listen();
+  card("a");
+  card("b");
+  card("hidden").show(false);
+  await flush();
+  await processExternalEventsForTest([event], "p");
+  await flush();
+  expect(read.mock.calls.slice(1)).toEqual([[["a", "b"]]]);
+});
+
+it("同じ組の本文保存と Undo の重複を除き、表示していない ID は読まない", async () => {
+  listen();
+  card("a");
+  card("b");
+  card("c");
+  await flush();
+  const save = change("editor", "scene-body.save", "scene", "a", "a", {
+    sceneId: "a",
+    foreshadowRootIds: [],
+  });
+  const undo = change("tree", "tree.aiPlanUndo", "tree_plan", "plan", null, {
+    requestId: "undo",
+    affectedIds: ["a", "b", "offscreen"],
+  });
+  await processExternalEventsForTest(
+    [save, { ...undo, id: 2, sequence: 2, eventUid: "undo" }],
+    "p",
+  );
+  await flush();
+  expect(read.mock.calls.slice(1)).toEqual([[["a", "b"]]]);
 });
 
 it("実行中は重ねず、何度来ても次は一組。優先の一件はその前に読む", async () => {

@@ -1,11 +1,19 @@
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { AnimatedRegionChrome } from "@/features/layout/AnimatedRegionChrome";
+import { RegionContent } from "@/features/layout/RegionContent";
+import {
+  buildDefaultLayoutState,
+  isRegionOpen,
+} from "@/features/layout/layoutStateUtils";
+import { useLayoutStore } from "@/features/layout/layoutStore";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { GridPanel } from "./GridPanel";
-import { registerBeatRowReceiver } from "./beatRowRefresh";
+import { refreshBeatRowFirst, registerBeatRowReceiver } from "./beatRowRefresh";
 import { readBeatRows } from "./readBeatRows";
 
 vi.mock("@tanstack/react-virtual", (original) => original());
@@ -90,6 +98,137 @@ it("章列と空の未分類カードを一組にし、パネル休眠で保留�
   window.dispatchEvent(new Event("focus"));
   await frames();
   expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("章内のノートを表示・復帰の対象から外し、同じカードの種別変更にも追従する", async () => {
+  const note = makeNodeData({
+    id: "n",
+    parentId: chapter.id,
+    nodeType: "note",
+    sortOrder: "a1",
+  });
+  const nodes = [chapter, scene, note];
+  useTreeStore.setState({ nodes });
+  read.mockImplementation(
+    async (ids) =>
+      new Map(
+        ids.map((id) => [
+          id,
+          {
+            ...result.get(empty.id)!,
+            id,
+            nodeType: useTreeStore.getState().nodes.find((n) => n.id === id)!
+              .nodeType,
+          },
+        ]),
+      ),
+  );
+  const view = render(panel());
+  await waitFor(() => expect(read).toHaveBeenCalledOnce());
+  const card = () => view.container.querySelector('[data-grid-scene-id="n"]');
+  const mounted = card();
+  expect(mounted).not.toBeNull();
+  window.dispatchEvent(new Event("focus"));
+  await frames();
+  expect(read.mock.calls).toEqual([[["a"]], [["a"]]]);
+  expect(receive.mock.calls.map(([rows]) => [...rows.keys()])).toEqual([
+    ["a"],
+    ["a"],
+  ]);
+  act(() =>
+    useTreeStore.setState({
+      nodes: [chapter, scene, { ...note, nodeType: "scene" }],
+    }),
+  );
+  await waitFor(() => expect(read).toHaveBeenLastCalledWith(["n"]));
+  expect([...receive.mock.lastCall![0].keys()]).toEqual(["n"]);
+  act(() => useTreeStore.setState({ nodes }));
+  expect(card()).toBe(mounted);
+  window.dispatchEvent(new Event("focus"));
+  await frames();
+  expect(read).toHaveBeenLastCalledWith(["a"]);
+  expect([...receive.mock.lastCall![0].keys()]).toEqual(["a"]);
+});
+
+function BottomRegion() {
+  const open = useLayoutStore((s) => isRegionOpen(s.layout.regions.bottom));
+  return (
+    <div className="fixed left-0 top-0 h-[480px] w-[760px]">
+      <AnimatedRegionChrome region="bottom" open={open}>
+        <RegionContent region="bottom" orientation="horizontal" />
+      </AnimatedRegionChrome>
+    </div>
+  );
+}
+
+it("最後の Grid を閉じると、区画の退出中に解決しても受け渡さず次の組も読まない", async () => {
+  useLayoutStore.setState({
+    initialized: true,
+    layout: buildDefaultLayoutState({ activePanels: { grid: true } }),
+  });
+  useSettingsStore.setState((s) => ({
+    cache: { ...s.cache, "display.reduceMotion": "false" },
+  }));
+  let release!: () => void;
+  read.mockImplementationOnce(
+    () => new Promise((resolve) => (release = () => resolve(result))),
+  );
+  const view = render(<BottomRegion />);
+  await waitFor(() => expect(read).toHaveBeenCalledOnce());
+  expect(read.mock.calls[0][0]).toContain("empty");
+  window.dispatchEvent(new Event("focus"));
+  act(() => useLayoutStore.getState().togglePanel("grid"));
+  const exiting = () =>
+    view.container.querySelector(
+      '[data-exiting="true"] [data-slot-panel="grid"] [data-grid-scene-id="empty"]',
+    );
+  expect(exiting()).not.toBeNull();
+  window.dispatchEvent(new Event("focus"));
+  release();
+  await Promise.resolve();
+  expect(exiting()).not.toBeNull();
+  expect.soft(receive).not.toHaveBeenCalled();
+  expect(read).toHaveBeenCalledOnce();
+  await waitFor(() => expect(exiting()).toBeNull());
+  expect(read).toHaveBeenCalledOnce();
+  expect(receive).not.toHaveBeenCalled();
+});
+
+it("小幅スクロール直後、交差通知前に解決しても DOM に残る画面外の行を返さない", async () => {
+  const later = Array.from({ length: 12 }, (_, i) => ({
+    ...scene,
+    id: `b${i}`,
+    sortOrder: `b${i}`,
+  }));
+  useTreeStore.setState({ nodes: [chapter, scene, ...later] });
+  const view = render(panel());
+  const list = view.getByTestId("grid-column-list-ch");
+  await waitFor(() => expect(read.mock.calls.flat(2)).toContain("a"));
+  await frames();
+  read.mockClear();
+  receive.mockClear();
+  let release!: () => void;
+  const row = { ...result.get(empty.id)!, id: scene.id };
+  read.mockImplementationOnce(
+    () =>
+      new Promise(
+        (resolve) => (release = () => resolve(new Map([[scene.id, row]]))),
+      ),
+  );
+  const active = refreshBeatRowFirst(scene.id);
+  await Promise.resolve();
+  expect(read).toHaveBeenCalledWith([scene.id]);
+  const queued = refreshBeatRowFirst(scene.id);
+  const first = list.querySelector('[data-grid-scene-id="a"]')!;
+  const top = list.getBoundingClientRect().top;
+  list.scrollTop = Math.ceil(first.getBoundingClientRect().bottom - top) + 1;
+  expect(first.getBoundingClientRect().bottom).toBeLessThan(top);
+  release();
+  expect.soft(await active).toBeUndefined();
+  expect(first.isConnected).toBe(true);
+  expect.soft(receive).not.toHaveBeenCalled();
+  expect(await queued).toBeUndefined();
+  expect(read).toHaveBeenCalledOnce();
 });
 
 it("描画済みの画面外行を除き、仮想行が取り外されて戻ったら再読する", async () => {
