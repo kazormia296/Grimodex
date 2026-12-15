@@ -887,6 +887,21 @@ describe.each(["central", "linear"] as const)(
         want: [saved, { content: [{ text: "edited" }] }],
       },
       {
+        name: "列の置き換えの後に生成分を消す",
+        before: false,
+        run: (id) => store().removeBeat(ID, id),
+        want: [saved],
+      },
+      {
+        name: "列の置き換えの後に生成分を書き換える",
+        before: false,
+        run: (id) =>
+          store().updateBeat(ID, id, {
+            content: [{ type: "text", text: "edited" }],
+          }),
+        want: [saved, { content: [{ text: "edited" }] }],
+      },
+      {
         name: "列の置き換えの後に並べ替える",
         before: false,
         run: () => store().reorder(ID, 0, 1),
@@ -1024,6 +1039,9 @@ describe("central: 下書きを戻すか選ぶ画面の間の末尾への配置"
       fireEvent.click(screen.getByTestId("beat-menu-place-at-end-saved"));
       expect(placedIds(editorIn(view.container).getJSON())).toEqual([saved.id]);
       expect(current().map((beat) => beat.id)).not.toContain(saved.id);
+      await flush();
+      expect(savedCount(saved.id)).toBe(1);
+      append(editorIn(view.container), "x");
       await flush();
       expect(savedCount(saved.id)).toBe(1);
       expect(generatedOf(current())).toHaveLength(withGeneration ? 1 : 0);
