@@ -197,9 +197,23 @@ pub fn get_project(conn: &Connection, project_id: &str) -> Result<Project> {
     .with_context(|| format!("Project '{project_id}' not found"))
 }
 
+// 別名だけ変えて同じ式を作る（tn・hn）。`NODE_AI_VISIBLE` の文字列は試験で固定する。
+macro_rules! node_ai_visible_clause {
+    ($alias:literal) => {
+        concat!(
+            "(",
+            $alias,
+            ".node_type <> 'note'\n    OR COALESCE(",
+            $alias,
+            ".context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))"
+        )
+    };
+}
+
 /// 節点の読みではノートだけを AI 向けの許可値で絞る。NULL は mentioned と同じ。
-const NODE_AI_VISIBLE: &str = "(tn.node_type <> 'note'
-    OR COALESCE(tn.context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))";
+const NODE_AI_VISIBLE: &str = node_ai_visible_clause!("tn");
+/// `NODE_AI_VISIBLE` と同じ式を `hn` の別名で使う（会話の題の判定の EXISTS 用）。
+const NODE_AI_VISIBLE_HN: &str = node_ai_visible_clause!("hn");
 
 /// archived と AI から除外したノートを除いた一覧。行単位の規則で、祖先は見ない
 /// （DR-ARC-2）。木の構造が要る呼び手は
@@ -880,9 +894,10 @@ pub fn search_fts(
     if scope == "all" || scope == "chat" {
         let session_visibility = chat_session_codex_visible();
         let message_visibility = chat_message_not_hidden_source("m");
+        let session_title = chat_session_title_sql();
         if use_like {
             let sql = format!(
-                "SELECT m.id, cs.title, substr(m.content, 1, 300)
+                "SELECT m.id, {session_title}, substr(m.content, 1, 300)
                  FROM chat_messages m
                  JOIN chat_sessions cs ON cs.id = m.session_id
                  WHERE cs.project_id = ?1 AND m.content LIKE ?2 AND {session_visibility}
@@ -903,7 +918,7 @@ pub fn search_fts(
             }
         } else {
             let sql = format!(
-                "SELECT m.id, cs.title, substr(m.content, 1, 300)
+                "SELECT m.id, {session_title}, substr(m.content, 1, 300)
                  FROM chat_messages_fts
                  JOIN chat_messages m ON m.rowid = chat_messages_fts.rowid
                  JOIN chat_sessions cs ON cs.id = m.session_id
@@ -941,8 +956,9 @@ pub fn list_chat_sessions(
     } else {
         ""
     };
+    let session_title = chat_session_title_sql();
     let sql = format!(
-        "SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
+        "SELECT cs.id, cs.project_id, cs.node_id, tn.title, {session_title}, cs.model,
                 COUNT(cm.id) as message_count, cs.created_at, cs.updated_at
          FROM chat_sessions cs
          LEFT JOIN tree_nodes tn ON tn.id = cs.node_id AND {NODE_AI_VISIBLE}
@@ -1279,6 +1295,17 @@ fn chat_session_codex_visible() -> String {
               AND {}
         ))",
         codex_visible_without_scene_for("ae")
+    )
+}
+
+/// 会話の題。節点が AI に見せない時は空にする。会話の行と件数は変えない。
+/// project_id では絞らない（ID で当たった節点が見せないものなら空にする側へ倒す）。
+fn chat_session_title_sql() -> String {
+    format!(
+        "CASE WHEN EXISTS (
+            SELECT 1 FROM tree_nodes hn
+            WHERE hn.id = cs.node_id AND NOT {NODE_AI_VISIBLE_HN}
+        ) THEN '' ELSE cs.title END"
     )
 }
 
@@ -4402,6 +4429,138 @@ pub(crate) mod tests {
         let sessions = list_chat_sessions(&conn, "p1", Some("s1")).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title, "S1 chat");
+    }
+
+    /// AI に見せる節点と見せない節点の会話を並べる。題の空欄を試験する共通の fixture。
+    fn seed_chat_title_visibility(conn: &Connection) {
+        insert_project(conn, "p1", "Novel");
+        insert_scene(conn, "s-scene", "p1", "Prologue", "draft");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, context_mode, title) VALUES
+               ('n-mentioned', 'p1', 'note', 'mentioned', '見せるノート'),
+               ('n-hidden', 'p1', 'note', 'hidden', '見せないノート');
+             INSERT INTO chat_sessions (id, project_id, node_id, title) VALUES
+               ('c-scene', 'p1', 's-scene', '場面の会話'),
+               ('c-mentioned', 'p1', 'n-mentioned', '見せる会話'),
+               ('c-hidden', 'p1', 'n-hidden', '節点の会話'),
+               ('c-unbound', 'p1', NULL, '全体の会話'),
+               ('c-missing', 'p1', 'gone', '消えた節点の会話');
+             INSERT INTO chat_messages (id, session_id, role, content) VALUES
+               ('m-scene', 'c-scene', 'user', '夜明けの場面'),
+               ('m-mentioned', 'c-mentioned', 'user', '夜明けの対話'),
+               ('m-hidden', 'c-hidden', 'user', '夜明けの独白'),
+               ('m-unbound', 'c-unbound', 'user', '夜明けの全体'),
+               ('m-missing', 'c-missing', 'user', '夜明けの残り');",
+        )
+        .unwrap();
+    }
+
+    /// 会話の題の期待値。m-hidden だけ空になり、件数は変わらない。
+    fn assert_chat_hit_titles(hits: &[SearchResult]) {
+        let expected = [
+            ("m-scene", "場面の会話"),
+            ("m-mentioned", "見せる会話"),
+            ("m-hidden", ""),
+            ("m-unbound", "全体の会話"),
+            ("m-missing", "消えた節点の会話"),
+        ];
+        assert_eq!(hits.len(), expected.len());
+        for (message_id, title) in expected {
+            let hit = hits
+                .iter()
+                .find(|hit| hit.id == message_id)
+                .expect("chat hit");
+            assert_eq!(hit.source_type, "chat");
+            assert_eq!(hit.title, title, "{message_id}");
+        }
+    }
+
+    #[test]
+    fn list_chat_sessions_blanks_title_only_for_sessions_on_nodes_not_shown_to_ai() {
+        let conn = make_simple_db();
+        seed_chat_title_visibility(&conn);
+        let sessions = list_chat_sessions(&conn, "p1", None).unwrap();
+        assert_eq!(sessions.len(), 5);
+        let session = |id: &str| sessions.iter().find(|s| s.id == id).expect("session row");
+        assert_eq!(session("c-scene").title, "場面の会話");
+        assert_eq!(session("c-mentioned").title, "見せる会話");
+        assert_eq!(session("c-hidden").title, "");
+        assert_eq!(session("c-unbound").title, "全体の会話");
+        assert_eq!(session("c-missing").title, "消えた節点の会話");
+        assert_eq!(session("c-hidden").node_title, None);
+        assert_eq!(
+            session("c-mentioned").node_title.as_deref(),
+            Some("見せるノート")
+        );
+        assert!(sessions.iter().all(|s| s.message_count == 1));
+    }
+
+    #[test]
+    fn search_chat_blanks_session_title_only_for_sessions_on_nodes_not_shown_to_ai() {
+        let conn = make_simple_db();
+        seed_chat_title_visibility(&conn);
+        // 2 文字は trigram に載らないので LIKE の腕を通る。
+        let like_hits = search_fts(&conn, "p1", "夜明", "chat", 20).unwrap();
+        assert_chat_hit_titles(&like_hits);
+        // 3 文字以上は trigram の腕を通る。この腕だけ chat_messages_fts を要する。
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE chat_messages_fts USING fts5(
+               content, content=chat_messages, content_rowid=rowid, tokenize='trigram');
+             INSERT INTO chat_messages_fts(chat_messages_fts) VALUES ('rebuild');",
+        )
+        .unwrap();
+        let fts_hits = search_fts(&conn, "p1", "夜明け", "chat", 20).unwrap();
+        assert_chat_hit_titles(&fts_hits);
+    }
+
+    #[test]
+    fn node_ai_visible_clause_keeps_previous_sql_text() {
+        assert_eq!(
+            NODE_AI_VISIBLE,
+            "(tn.node_type <> 'note'\n    OR COALESCE(tn.context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))"
+        );
+        assert_eq!(
+            NODE_AI_VISIBLE_HN,
+            "(hn.node_type <> 'note'\n    OR COALESCE(hn.context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))"
+        );
+    }
+
+    #[test]
+    fn list_chat_sessions_keeps_title_for_note_with_unset_context_mode() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, context_mode, title) VALUES
+               ('n-unset', 'p1', 'note', NULL, '未設定のノート');
+             INSERT INTO chat_sessions (id, project_id, node_id, title) VALUES
+               ('c-unset', 'p1', 'n-unset', '未設定の会話');",
+        )
+        .unwrap();
+        let sessions = list_chat_sessions(&conn, "p1", None).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "c-unset");
+        assert_eq!(sessions[0].title, "未設定の会話");
+        assert_eq!(sessions[0].node_title.as_deref(), Some("未設定のノート"));
+    }
+
+    #[test]
+    fn list_chat_sessions_blanks_title_when_bound_node_is_hidden_in_another_project() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        insert_project(&conn, "p2", "Other");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, context_mode, title) VALUES
+               ('n-other', 'p2', 'note', 'hidden', '別作品のノート');
+             INSERT INTO chat_sessions (id, project_id, node_id, title) VALUES
+               ('c-cross', 'p1', 'n-other', '別作品の会話');",
+        )
+        .unwrap();
+        let sessions = list_chat_sessions(&conn, "p1", None).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "c-cross");
+        // 節点は ID だけで引くので、別の作品にあっても AI に見せない節点なら題を空にする。
+        assert_eq!(sessions[0].title, "");
+        assert_eq!(sessions[0].node_title, None);
     }
 
     #[test]
