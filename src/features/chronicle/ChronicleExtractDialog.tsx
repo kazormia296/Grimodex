@@ -373,6 +373,7 @@ export function ChronicleExtractDialog({
     if (!open) {
       setEnableConfirmOpen(false);
       setEnableOutcome(null);
+      setRuntimePolicy(null);
       return;
     }
     let cancelled = false;
@@ -727,7 +728,7 @@ export function ChronicleExtractDialog({
       authority: captureMutationAuthority(scope.projectId, getCurrentProjectId),
     };
     const isCurrent = () => isSessionCurrent(session);
-    void enableChronicleApply(isCurrent)
+    void enableChronicleApply(isCurrent, runtimePolicy)
       .then((result) => {
         if (result.kind === "cancelled" || !isCurrent()) return;
         setRuntimePolicy(result.policy);

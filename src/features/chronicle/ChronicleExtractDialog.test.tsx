@@ -2003,6 +2003,8 @@ describe("ChronicleExtractDialog 取り込みを有効にする（P0d）", () =>
       "alert",
     );
     expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+    // 読み直せなかったので、表示中の policy を残す（ボタンは残り、もう一度できる）。
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
   });
 
   it("最新を読んだら review-only でなくなっていた時は送らず、説明とボタンを消す", async () => {
@@ -2019,13 +2021,42 @@ describe("ChronicleExtractDialog 取り込みを有効にする（P0d）", () =>
     expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
   });
 
-  it("最新の読み取りが失敗したら送らない", async () => {
+  it("最新の読み取りが失敗したら送らず、失敗の文を出し、ボタンは残す", async () => {
     policyReplies.get.push(reviewOnly(3), new Error("get failed"));
     renderDialog();
     await confirmEnable();
+    expect(await screen.findByText(FAILED_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
     await waitFor(() => expect(confirmDialog()).not.toBeInTheDocument());
-    await flush();
     expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+  });
+
+  it("閉じた時は表示中の policy を捨て、開き直すと読み直す", async () => {
+    policyReplies.get.push(reviewOnly(3), manualApply(4));
+    const first = renderDialog();
+    expect(await screen.findByText(STOPPED_TEXT)).toBeInTheDocument();
+    first.rerender(
+      <ChronicleExtractDialog
+        open={false}
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+    first.rerender(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+    await flush();
+    expect(callsTo("narrative_runtime_policy_get")).toHaveLength(2);
+    expect(screen.queryByText(STOPPED_TEXT)).not.toBeInTheDocument();
   });
 
   it("送信中は「有効にする」と「キャンセル」を押せず、二重に送らない", async () => {
