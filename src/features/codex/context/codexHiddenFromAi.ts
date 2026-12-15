@@ -23,7 +23,7 @@ export interface CodexAiResolution {
   /** hidden・不明な mode・DB に無い id。 */
   hidden: Set<string>;
   /** hidden でない id の、Phase 解決後の summary と本文。 */
-  texts: Map<string, CodexTextForAi>;
+  texts: Map<string, CodexTextForAi & { name?: string }>;
 }
 
 type CodexAiRequest = {
@@ -32,6 +32,8 @@ type CodexAiRequest = {
   /** 現在の場面。空・未指定なら base で解決する。 */
   sceneId?: string | null;
   withContent?: boolean;
+  /** インライン AI の再試行で行全体を照合するときだけ、同じ SELECT で項目名も読む。 */
+  withNames?: boolean;
   /** true なら、released の項目に Phase 解決後の詳細値（detailValues）を付ける。 */
   withDetails?: boolean;
 };
@@ -74,7 +76,7 @@ async function resolveVisibility(
 ): Promise<CodexAiResolution & Pick<ChronicleCodexVisibility, "evidence">> {
   const ids = [...new Set(input.entryIds)];
   const hidden = new Set<string>();
-  const texts = new Map<string, CodexTextForAi>();
+  const texts: CodexAiResolution["texts"] = new Map();
   const emptyEvidence = includeEvidence
     ? { evidence: { rows: [], texts, phases: [] } }
     : {};
@@ -88,6 +90,7 @@ async function resolveVisibility(
     id: codexEntries.id,
     summary: codexEntries.summary,
     contextMode: codexEntries.contextMode,
+    ...(input.withNames && { name: codexEntries.name }),
     ...(includeEvidence && { version: codexEntries.version }),
   };
   const rows = await db
@@ -136,6 +139,12 @@ async function resolveVisibility(
   });
   for (const id of decision.hidden) hidden.add(id);
   for (const [id, text] of decision.texts) texts.set(id, text);
+  if (input.withNames) {
+    for (const row of rows) {
+      const text = texts.get(row.id);
+      if (text) text.name = row.name;
+    }
+  }
   const { released, anchor } = decision;
   if (input.withDetails && released.length > 0) {
     // 詳細は Phase の override と base の値から解決する（chat の sceneContextSource と同じ形）。

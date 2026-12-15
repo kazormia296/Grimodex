@@ -1,3 +1,5 @@
+import console from "node:console";
+import process from "node:process";
 import { gzipSync } from "node:zlib";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
@@ -57,7 +59,10 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // 揺れより小さい）。この 3 つを master 9249d17c5 に載せた CI の実測（ci.yml run 47475168411、raw 3,909,332・gzip 1,235,679。
   // その間に入った #1446・#1451 の分を含む）に 1,024 byte を足して新上限とする。
   // ユーザーに伺い、この載せ方の回答を得た（2026-12-05、問 94）。次に使い切ったら、また緩める前に伺う。
-  allowance: { rawBytes: 109_988, gzipBytes: 41_503 },
+  // 2026-12-14（問290 の直し）：gzip allowance を 41,503 → 41,778（+275 byte）、absoluteMax を 1,236,703 → 1,236,978 に
+  // 上げた。インライン AI の再試行直前に Phase の解除元と判定中の変更を照合する。実測 raw 3,880,817・gzip 1,236,978。
+  // 問259-3 の非 H2 共有枠（+4,096 byte）から、統合が 12-14 に認めた今回の超過分だけを使う。raw は変更しない。
+  allowance: { rawBytes: 109_988, gzipBytes: 41_778 },
   // raw は 4_250_000 から 700 byte だけ上げた。チャット入力の書きかけを session／project の
   // 削除と一緒に消す処理（chatInputDraftPurge.ts）が初期 graph の store に入るため
   // （実測 raw 4,249,993 → 4,250,669 で +676、gzip 1,342,871 → 1,343,227 で +356）。
@@ -103,7 +108,7 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // 上限は旧上限より raw 379,400／gzip 123,200 低い。allowance は raw 32,768 → 98,304、
   // gzip 16,384 → 36,864 に広げた。機能を足すたびに数百 byte ずつ上限を上げる運用を
   // やめるためで、広げても実効の上限（baseline＋allowance）は旧上限よりずっと低い。
-  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_236_703 },
+  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_236_978 },
 };
 // 既定フォント (Noto Serif JP / M PLUS 1) の CSS を含む。可変フォントに移行したため、
 // 従来の「japanese 全体を 1 face」から「約 120 の unicode-range slice」になり CSS は

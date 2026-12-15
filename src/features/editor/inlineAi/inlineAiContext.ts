@@ -3,7 +3,10 @@ import { assertInlineAiPhaseBodyCanSend } from "./inlineAiPhaseBody";
 import type { DocumentKey } from "../document/documentKey";
 import type { InlineAiContext } from "./inlineAiTypes";
 import { useSettingsStore } from "@/features/settings/settingsStore";
-import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
+import {
+  resolveCodexForAi,
+  visibleCodexForAi,
+} from "@/features/codex/context/codexHiddenFromAi";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 
 /** カーソル前後の抽出文字数（バイト換算ではなく PM 位置単位） */
@@ -73,7 +76,9 @@ export function buildInlineAiContext(
     cursorContext = `${before}【カーソル】${after}`;
   }
 
-  const codexSummaries = buildCodexSummaries(matchedCodexIds, codexEntries);
+  const codexSummaries = joinSummaryLines(
+    buildSummaryLines(matchedCodexIds, codexEntries),
+  );
 
   return {
     projectTitle,
@@ -114,37 +119,75 @@ export async function buildInlineAiContextForSend(
     sceneId,
   });
   assertInlineAiPhaseBodyCanSend(documentKey);
+  const lines = buildSummaryLines(
+    visible.ids,
+    rest.codexEntries,
+    visible.summaries,
+  );
   return {
     ...base,
-    codexSummaries: buildCodexSummaries(
-      visible.ids,
-      rest.codexEntries,
-      visible.summaries,
-    ),
+    codexSummaries: joinSummaryLines(lines),
+    codexSummarySource: { projectId, sceneId, lines },
   };
 }
 
-function buildCodexSummaries(
+type SummaryLines = NonNullable<InlineAiContext["codexSummarySource"]>["lines"];
+
+function joinSummaryLines(lines: SummaryLines): string {
+  return lines.map(({ line }) => line).join("\n");
+}
+
+function summaryLine(name: string, summary: string | null): string {
+  const text = summary?.trim();
+  return text ? `- ${name}: ${text}` : "";
+}
+
+function buildSummaryLines(
   matchedIds: string[],
   entries: CodexEntryLike[],
   resolvedSummaries?: ReadonlyMap<string, string | null>,
-): string {
-  if (matchedIds.length === 0) return "";
+): SummaryLines {
+  if (matchedIds.length === 0) return [];
   const idSet = new Set(matchedIds);
-  const lines: string[] = [];
+  const lines: SummaryLines = [];
   let total = 0;
-  for (const entry of entries) {
-    if (!idSet.has(entry.id)) continue;
-    const summary = (
-      resolvedSummaries?.has(entry.id)
-        ? (resolvedSummaries.get(entry.id) ?? "")
-        : summaryPlain(entry.summary ?? "")
-    ).trim();
-    if (!summary) continue;
-    const line = `- ${entry.name}: ${summary}`;
+  for (const { id, name, summary } of entries) {
+    if (!idSet.has(id)) continue;
+    const released = resolvedSummaries?.has(id) ?? false;
+    const line = summaryLine(
+      name,
+      released
+        ? (resolvedSummaries?.get(id) ?? null)
+        : summaryPlain(summary ?? ""),
+    );
+    if (!line) continue;
     if (total + line.length + 1 > CODEX_SUMMARIES_LIMIT) break;
-    lines.push(line);
+    lines.push({ id, name, line, released });
     total += line.length + 1;
   }
-  return lines.join("\n");
+  return lines;
+}
+
+/** 再試行は元の行を落とすだけ。Phase が解除した項目の古い文は秘匿対象になりうる。 */
+export async function filterRetryCodexSummaries(
+  source: InlineAiContext["codexSummarySource"],
+  storeHidden: ReadonlySet<string>,
+): Promise<string | null> {
+  if (!source) return null;
+  const { projectId, sceneId, lines } = source;
+  const { hidden, texts } = await resolveCodexForAi({
+    entryIds: lines.map(({ id }) => id),
+    projectId,
+    sceneId,
+    withNames: true,
+  });
+  return joinSummaryLines(
+    lines.filter(({ id, released, line }) => {
+      const text = texts.get(id);
+      if (!text || hidden.has(id)) return false;
+      if (!released && storeHidden.has(id)) return false;
+      if (!released && !text.released) return true;
+      return text.name != null && summaryLine(text.name, text.summary) === line;
+    }),
+  );
 }

@@ -11,6 +11,9 @@ import {
   createInlineAIDiffPlugin,
 } from "./InlineAIDiffPlugin";
 import { generateInlineAi } from "./inlineAiApi";
+import { filterRetryCodexSummaries } from "./inlineAiContext";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { usePhaseStore } from "@/features/codex/phaseStore";
 import {
   assertInlineAiPhaseBodyCanSend,
   InlineAiPhaseBodyBlockedError,
@@ -70,6 +73,30 @@ export interface InlineAiProjectionAuthority {
   readyRef: { current: boolean };
   writableRef?: { current: boolean };
   documentKeyRef?: { current: DocumentKey | null };
+}
+
+// base と Phase は別々に読む。検索で一覧から外れた項目は詳細と補完用の行も見る。
+function retryCodexSnapshot(source: InlineAiContext["codexSummarySource"]) {
+  const { entries, selectedEntry, completionTargets } =
+    useCodexStore.getState();
+  const phase = usePhaseStore.getState();
+  const signals: unknown[] = [
+    phase.sceneTimeIndex,
+    phase.resolutionMode,
+    phase.projectResolutionModeMissing,
+  ];
+  const hidden = new Set<string>();
+  for (const { id } of source?.lines ?? []) {
+    const rows = [
+      entries.find((entry) => entry.id === id),
+      selectedEntry?.id === id ? selectedEntry : null,
+      completionTargets.find((entry) => entry.id === id),
+    ];
+    const excluded = rows.some((row) => row?.contextMode === "hidden");
+    signals.push(...rows, excluded, phase.phasesByEntry[id]);
+    if (excluded) hidden.add(id);
+  }
+  return { signals, hidden, projectEpoch: phase.projectEpoch };
 }
 
 function gridBlocks(projection?: InlineAiProjectionAuthority) {
@@ -264,7 +291,7 @@ export function useInlineAiDiff(
     async (
       command: InlineAiCommand,
       context: InlineAiContext,
-      retrySnapshot?: EditorSendSnapshot,
+      retry?: { splitSnapshot?: EditorSendSnapshot },
     ) => {
       if (!editor || editor.isDestroyed || currentEditor.current !== editor)
         return;
@@ -303,6 +330,7 @@ export function useInlineAiDiff(
       const inputSnapshot = splitKey
         ? captureEditorSendSnapshot(editor)
         : undefined;
+      const retrySnapshot = retry?.splitSnapshot;
       const splitSnapshot = splitKey
         ? (retrySnapshot ?? inputSnapshot)
         : undefined;
@@ -386,10 +414,56 @@ export function useInlineAiDiff(
           // ignore
         }
         const lang = project?.language ?? "ja";
+        // lastCallRef には解除後の再試行用に元の行を残し、由来は初回も送らない。
+        const { codexSummarySource, ...sendContext } = context;
+        for (let checksLeft = 3; retry; checksLeft--) {
+          const before = retryCodexSnapshot(codexSummarySource);
+          const summaries = sendContext.codexSummaries
+            ? await filterRetryCodexSummaries(
+                codexSummarySource,
+                before.hidden,
+              ).catch(() => null)
+            : "";
+          const state = useInlineAiStore.getState();
+          if (state.sessionId !== sessionId || state.status !== "generating") {
+            return;
+          }
+          if (
+            abortController.signal.aborted ||
+            currentEditor.current !== editor ||
+            state.activeEditor !== editor ||
+            !isEditorViewReady(editor) ||
+            !editor.isEditable ||
+            state.projectionKey !== projectionKey ||
+            !isProjectionCurrent(projection, projectionKey) ||
+            !isProjectionWritable(projection) ||
+            isAiFeatureBlockedByPolicy("bodyWrite") ||
+            isWriteRestrictedByLicense()
+          ) {
+            rollback(sessionId);
+            return;
+          }
+          const after = retryCodexSnapshot(codexSummarySource);
+          const changed = before.signals.some(
+            (value, i) => value !== after.signals[i],
+          );
+          // 作品の切替をまたいだ依頼は、別の作品で判定し直さない。
+          if (
+            summaries === null ||
+            before.projectEpoch !== after.projectEpoch ||
+            (changed && checksLeft === 1)
+          ) {
+            state.setError(i18next.t("inlineAi.generateFailed"));
+            return;
+          }
+          if (changed) continue;
+          sendContext.codexSummaries = summaries;
+          break;
+        }
         assertInlineAiPhaseBodyCanSend(documentKey);
         const result = await generateInlineAi(
           command,
-          context,
+          sendContext,
           (chunk) => {
             // Abort 後に遅れて届いた chunk を受け取って挿入してしまう race を
             // 防ぐ。store の status が generating 以外になっていれば破棄する。
@@ -688,7 +762,9 @@ export function useInlineAiDiff(
         if (splitRetry) notifySplitInlineAiFailure("busy");
         return;
       }
-      void generate(lastCall.command, lastCall.context, lastCall.splitSnapshot);
+      void generate(lastCall.command, lastCall.context, {
+        splitSnapshot: lastCall.splitSnapshot,
+      });
     }, 50);
   }, [editor, generate, projection, reject, splitSceneKey]);
 

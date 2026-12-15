@@ -22,6 +22,12 @@ export interface InlineAiContext {
   sceneTitle: string;
   sceneText: string;
   codexSummaries: string;
+  /** 再試行の判定専用。生成 API へ渡す前に取り除く。 */
+  codexSummarySource?: {
+    projectId?: string | null;
+    sceneId?: string | null;
+    lines: { id: string; name: string; line: string; released: boolean }[];
+  };
   selectedText?: string;
   cursorContext?: string;
   arg?: string;
