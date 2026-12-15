@@ -5,6 +5,8 @@ import type {
   MapFrame,
   MapNodePosition,
 } from "@/db/schema";
+import { parseAliases } from "@/features/codex/codexMatcher";
+import type { CodexContextEntry } from "@/features/codex/api";
 import type { NodeRefType } from "./types";
 import { prosemirrorToText } from "@/lib/prosemirror";
 
@@ -26,6 +28,13 @@ export interface BuildMapContextInput {
    * lookup map を caller 側で組み立てて渡す。null を返すと endpoint 解決失敗。
    */
   resolveLabel: (position: MapNodePosition) => ResolvedLabel | null;
+  frameCodex?: {
+    entries: readonly Pick<
+      CodexContextEntry,
+      "id" | "name" | "aliases" | "parentId"
+    >[];
+    eligibleById: ReadonlyMap<string, Pick<CodexContextEntry, "id" | "name">>;
+  };
   onCodexEdge?: () => void;
 }
 
@@ -72,6 +81,46 @@ function frameContains(frame: MapFrame, cx: number, cy: number): boolean {
     cy >= frame.y &&
     cy <= frame.y + frame.height
   );
+}
+
+function frameTitleResolver({
+  frameCodex,
+  positions,
+  onCodexEdge,
+}: BuildMapContextInput) {
+  const closedIds = new Set<string>();
+  const closedNames = new Set<string>();
+  const eligibleNames = new Set<string>();
+  const parentById = new Map<string, string>();
+  for (const entry of frameCodex?.entries ?? []) {
+    const eligible = frameCodex?.eligibleById.has(entry.id);
+    if (!eligible) closedIds.add(entry.id);
+    if (entry.parentId) parentById.set(entry.id, entry.parentId);
+    const names = eligible ? eligibleNames : closedNames;
+    for (const name of [entry.name, ...parseAliases(entry.aliases)]) {
+      if (typeof name === "string") names.add(name.trim().normalize("NFC"));
+    }
+  }
+  // 付箋の配属とは異なり、子の中心を含むすべての枠で直親を判定する。
+  const centers = positions.flatMap((pos) => {
+    if (pos.nodeRefType !== "codex" || !pos.codexEntryId) return [];
+    const parent = parentById.get(pos.codexEntryId);
+    return parent && closedIds.has(parent)
+      ? [positionCenter(pos, undefined)]
+      : [];
+  });
+  return (frame: MapFrame) => {
+    const title = frame.title?.trim();
+    if (!title) return "Frame";
+    const key = title.normalize("NFC");
+    if (
+      closedNames.has(key) ||
+      centers.some(({ cx, cy }) => frameContains(frame, cx, cy))
+    )
+      return "Frame";
+    if (AGENT_RUN_NOTIFY_ENABLED && eligibleNames.has(key)) onCodexEdge?.();
+    return title;
+  };
 }
 
 function renderStickyLine(sticky: MapSticky): string {
@@ -177,10 +226,13 @@ export function buildMapContextMarkdown(input: BuildMapContextInput): string {
   const sections: string[] = [];
 
   // Frame セクション (members を持つもののみ)
+  const resolveTitle = frameMembers.size
+    ? frameTitleResolver(input)
+    : undefined;
   for (const frame of input.frames) {
     const members = frameMembers.get(frame.id);
     if (!members || members.length === 0) continue;
-    const title = frame.title?.trim() || "Frame";
+    const title = resolveTitle?.(frame) ?? "Frame";
     const lines = [`## Frame: ${title}`, ...members.map(renderStickyLine)];
     sections.push(lines.join("\n"));
   }
