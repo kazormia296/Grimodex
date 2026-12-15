@@ -2,6 +2,7 @@ import type { Database } from "sql.js";
 import { countSceneBodyCharsFromJson } from "@/features/editor/charCountForBody";
 import sampleProjectJa from "../../../src-tauri/resources/sample_project/v1.json";
 import sampleProjectEn from "../../../src-tauri/resources/sample_project/v1_en.json";
+import { seedSampleSceneScope } from "./sceneScopeSeed";
 
 export const TUTORIAL_PROJECT_ID = "grimodex-tutorial-project";
 
@@ -157,6 +158,17 @@ export function seedBrowserTutorialProject(
         ],
       );
     }
+    // 製品の sample_seed と同じく、場面に scope の行（registry と binding）を入れる。
+    // 書込みの読み（loadBeatOperationTarget）は binding が無いと拒むため、ここを省くと
+    // sample の場面の Grid 書込みが master と違って失敗する。
+    seedSampleSceneScope(
+      db,
+      TUTORIAL_PROJECT_ID,
+      seed.tree_nodes
+        .filter((node) => node.node_type === "scene")
+        .map((node) => entityId(node.id)),
+      now,
+    );
 
     for (const entry of seed.codex_entries) {
       db.run(
