@@ -9,6 +9,8 @@ import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 // useInlineAiDiff は chunk を受けたら editor に挿入するが、テスト側では
 // accept()/reject() の純粋な doc 変形だけを検証したいため、
 // 挿入はストアの startGeneration → setGeneratedRange を直接叩く。
+const getNode = vi.hoisted(() => vi.fn());
+vi.mock("@/features/tree/api", () => ({ getNode }));
 vi.mock("./inlineAiApi", () => ({
   generateInlineAi: vi.fn(),
 }));
@@ -255,6 +257,141 @@ describe("useInlineAiDiff", () => {
       }),
     );
   });
+
+  it.each(["Esc", "書込不可", "文書変更"])(
+    "送信準備中の%sでは送らない",
+    async (action) => {
+      const editor = makeEditor("<p>本文</p>");
+      const projection = {
+        keyRef: { current: "n" },
+        readyRef: { current: true },
+        writableRef: { current: true },
+        documentKeyRef: {
+          current: {
+            kind: "tree",
+            storage: "database",
+            id: "n",
+          } as DocumentKey,
+        },
+      };
+      const { result, unmount } = renderHook(() =>
+        useInlineAiDiff(editor, null, projection),
+      );
+      hookUnmounts.push(unmount);
+      getNode.mockImplementationOnce(async () => {
+        if (action === "Esc") result.current.rejectOrAbort();
+        else if (action === "書込不可") projection.writableRef.current = false;
+        else projection.keyRef.current = "next";
+      });
+      await act(() =>
+        result.current.generate(
+          {
+            id: "continue",
+            label: "Continue",
+            description: "",
+            mode: "insert",
+            needsSelection: false,
+          },
+          {
+            projectTitle: "",
+            sceneTitle: "",
+            sceneText: "本文",
+            codexSummaries: "",
+          },
+        ),
+      );
+      expect(generateInlineAi).not.toHaveBeenCalled();
+      expect(useInlineAiStore.getState().status).toBe(
+        action === "Esc" ? "diffShown" : "idle",
+      );
+      expect(insertGenerationLogMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["hidden", "error", "retry", "mentioned", "always", "suppress"])(
+    "ノートのインライン生成は保存された設定に従う: %s",
+    async (mode) => {
+      const { toast } = await import("sonner");
+      const { useTreeStore } = await import("@/features/tree/treeStore");
+      const { makeNodeData } = await import("@/test-utils/nodeFixture");
+      const node = makeNodeData({
+        id: "n",
+        nodeType: "note",
+        contextMode: "always",
+      });
+      useTreeStore.setState({ nodes: [node] });
+      const info = vi.spyOn(toast, "info");
+      const editor = makeEditor("<p>本文</p>");
+      const projection = {
+        keyRef: { current: "tree:database:n" },
+        readyRef: { current: true },
+        documentKeyRef: {
+          current: {
+            kind: "tree",
+            storage: "database",
+            id: "n",
+          } as DocumentKey,
+        },
+      };
+      const { result, unmount } = renderHook(() =>
+        useInlineAiDiff(editor, null, projection),
+      );
+      hookUnmounts.push(unmount);
+      if (mode === "error") getNode.mockRejectedValueOnce(new Error());
+      else
+        getNode.mockResolvedValue({
+          ...node,
+          contextMode: mode === "retry" ? "always" : mode,
+        });
+      vi.mocked(generateInlineAi).mockResolvedValue({
+        text: "",
+        model: "test",
+        stopReason: "end_turn",
+        promptText: "本文",
+      });
+      try {
+        await act(() =>
+          result.current.generate(
+            {
+              id: "continue",
+              label: "Continue",
+              description: "",
+              mode: "insert",
+              needsSelection: false,
+            },
+            {
+              projectTitle: "",
+              sceneTitle: "",
+              sceneText: "本文",
+              codexSummaries: "",
+            },
+          ),
+        );
+        const blocked = mode === "error" || mode === "hidden";
+        expect(generateInlineAi).toHaveBeenCalledTimes(blocked ? 0 : 1);
+        if (mode === "retry") {
+          getNode.mockResolvedValue({ ...node, contextMode: "hidden" });
+          vi.useFakeTimers();
+          await act(async () => {
+            await result.current.retry();
+            await vi.runAllTimersAsync();
+          });
+          expect(generateInlineAi).toHaveBeenCalledTimes(1);
+        }
+        if (blocked || mode === "retry") {
+          expect(info).toHaveBeenCalledWith(expect.any(String), {
+            id: "inlineAi.noteHidden",
+          });
+          expect(useInlineAiStore.getState().status).toBe("idle");
+          expect(editor.getText()).toBe("本文");
+        }
+      } finally {
+        vi.useRealTimers();
+        info.mockRestore();
+        getNode.mockReset();
+      }
+    },
+  );
 
   it("公開 Phase を hidden に変えた後は再試行で保持済み本文を送らない", async () => {
     const editor = makeEditor("<p>Phase body</p>");

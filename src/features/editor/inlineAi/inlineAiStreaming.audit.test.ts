@@ -1,18 +1,37 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, renderHook } from "@testing-library/react";
+import { Editor } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import { seedWritableProject } from "@/test-utils/writableProject";
+import { useInlineAiDiff } from "./useInlineAiDiff";
+import { useInlineAiStore } from "./inlineAiStore";
 
 type Listener = (payload: unknown) => void;
 const listeners = new Map<string, Listener>();
+const getNode = vi.hoisted(() => vi.fn());
+vi.mock("@/features/tree/api", () => ({ getNode }));
+vi.mock("@/features/project/api", () => ({
+  getProject: async () => ({ language: "ja" }),
+}));
 const order: string[] = [];
 const invokeMock = vi.hoisted(() =>
-  vi.fn(async (command: string) => {
-    order.push(`invoke:${command}`);
-    if (command === "abort_inline_ai_stream") {
-      return {
-        abortCommandAcknowledged: true,
-        transportTerminationObserved: true,
-      };
-    }
-  }),
+  vi.fn(
+    async (
+      command: string,
+      _args?: unknown,
+      guard?: { allow: () => boolean; cancelledValue: unknown },
+    ) => {
+      if (guard && !guard.allow()) return guard.cancelledValue;
+      order.push(`invoke:${command}`);
+      if (command === "abort_inline_ai_stream") {
+        return {
+          abortCommandAcknowledged: true,
+          transportTerminationObserved: true,
+        };
+      }
+    },
+  ),
 );
 const beginMock = vi.hoisted(() =>
   vi.fn(async (input: Record<string, unknown>) => {
@@ -86,8 +105,37 @@ import { applyPromptVariant } from "@/features/ab-test/abHarness";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
-import { bindInlineAiPrompt } from "./inlineAiPhaseBody";
+import {
+  bindInlineAiPrompt,
+  InlineAiPhaseBodyBlockedError,
+} from "./inlineAiPhaseBody";
 import { sendInlineAiStream } from "./inlineAiStreaming";
+import { generateInlineAi } from "./inlineAiApi";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+import * as transport from "@/features/chat/lazyTransportApi";
+vi.mock("@/features/ai-usage/recordAiUsage", () => ({
+  recordAiUsage: vi.fn(),
+}));
+
+const note = { kind: "tree", id: "note", storage: "database" } as const;
+function generateNote(signal?: AbortSignal) {
+  useTreeStore.setState({ projectId: "project-1" });
+  return generateInlineAi(
+    {
+      id: "continue",
+      label: "Continue",
+      description: "",
+      mode: "insert",
+      needsSelection: false,
+    },
+    { projectTitle: "", sceneTitle: "", sceneText: "本文", codexSummaries: "" },
+    vi.fn(),
+    signal,
+    "ja",
+    note,
+  );
+}
 
 const INLINE_PATHS = [
   "AI audit path: inline_ai_stream",
@@ -114,6 +162,7 @@ describe("inline stream audit contracts", () => {
     listeners.clear();
     order.length = 0;
     vi.clearAllMocks();
+    seedWritableProject();
     useAiSettingsStore.setState({
       settings: {
         ...DEFAULT_AI_SETTINGS,
@@ -193,6 +242,168 @@ describe("inline stream audit contracts", () => {
     expect(beginMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["開始前", "遅延読込中", "監査準備中"])(
+    "%sの中止では IPC と使用量記録を行わない",
+    async (when) => {
+      const controller = new AbortController();
+      const load = transport.loadSingleShotTransport;
+      const spy = vi.spyOn(transport, "loadSingleShotTransport");
+      if (when === "開始前") controller.abort();
+      if (when === "遅延読込中")
+        spy.mockImplementationOnce(async () => {
+          controller.abort();
+          return load();
+        });
+      if (when === "監査準備中")
+        dispatchMock.mockImplementationOnce(async () => controller.abort());
+      try {
+        expect((await generateNote(controller.signal)).stopReason).toBe(
+          "stopped",
+        );
+        await vi.dynamicImportSettled();
+        expect(invokeMock).not.toHaveBeenCalled();
+        expect(recordAiUsage).not.toHaveBeenCalled();
+        expect(listeners.size).toBe(0);
+        if (when === "監査準備中") expect(cancelMock).toHaveBeenCalledOnce();
+        else expect(beginMock).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
+  it.each(["ab_inline", "inline_ai_stream"])(
+    "%s は送信直前に除外したノートを取り消す",
+    async (pathId) => {
+      dispatchMock.mockImplementationOnce(async () => {
+        getNode.mockResolvedValueOnce({
+          nodeType: "note",
+          contextMode: "hidden",
+        });
+      });
+      await expect(
+        pathId === "inline_ai_stream"
+          ? generateNote()
+          : sendInlineAiStream(
+              bindInlineAiPrompt([{ role: "user", content: "本文" }], note),
+              abContext,
+              callbacks,
+            ),
+      ).rejects.toThrow();
+      expect(recordAiUsage).not.toHaveBeenCalled();
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(cancelMock).toHaveBeenCalledTimes(1);
+      expect(listeners.size).toBe(0);
+    },
+  );
+
+  it.each(["除外", "中止"])(
+    "監査取消しの失敗時も%sの例外を返す",
+    async (mode) => {
+      const controller = new AbortController();
+      const reason = new Error("stop");
+      dispatchMock.mockImplementationOnce(async () => {
+        if (mode === "中止") controller.abort(reason);
+        else
+          getNode.mockResolvedValueOnce({
+            nodeType: "note",
+            contextMode: "hidden",
+          });
+      });
+      const failure = new Error("audit unavailable");
+      cancelMock.mockRejectedValueOnce(failure);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const pending = sendInlineAiStream(
+          bindInlineAiPrompt([{ role: "user", content: "本文" }], note),
+          abContext,
+          callbacks,
+          { signal: controller.signal },
+        );
+        if (mode === "中止") await expect(pending).rejects.toBe(reason);
+        else
+          await expect(pending).rejects.toBeInstanceOf(
+            InlineAiPhaseBodyBlockedError,
+          );
+        expect(warn).toHaveBeenCalledWith(expect.any(String), failure);
+        expect(callbacks.onError).not.toHaveBeenCalled();
+        expect(invokeMock).not.toHaveBeenCalled();
+        expect(listeners.size).toBe(0);
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
+  it("通常生成で監査取消しが失敗しても除外時は待機に戻り再試行しない", async () => {
+    seedWritableProject();
+    useTreeStore.setState({ projectId: "project-1" });
+    const editor = new Editor({
+      extensions: [StarterKit],
+      content: "<p>本文</p>",
+    });
+    const projection = {
+      keyRef: { current: "note" },
+      readyRef: { current: true },
+      documentKeyRef: { current: note },
+    };
+    const { result, unmount } = renderHook(() =>
+      useInlineAiDiff(editor, null, projection),
+    );
+    dispatchMock.mockImplementationOnce(async () => {
+      getNode.mockResolvedValueOnce({
+        nodeType: "note",
+        contextMode: "hidden",
+      });
+    });
+    cancelMock.mockRejectedValueOnce(new Error("audit unavailable"));
+    try {
+      await act(() =>
+        result.current.generate(
+          {
+            id: "continue",
+            label: "Continue",
+            description: "",
+            mode: "insert",
+            needsSelection: false,
+          },
+          {
+            projectTitle: "",
+            sceneTitle: "",
+            sceneText: "本文",
+            codexSummaries: "",
+          },
+        ),
+      );
+      expect(cancelMock).toHaveBeenCalledOnce();
+      expect(useInlineAiStore.getState().status).toBe("idle");
+      vi.useFakeTimers();
+      await act(async () => {
+        await result.current.retry();
+        await vi.runAllTimersAsync();
+      });
+      expect(beginMock).toHaveBeenCalledOnce();
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(recordAiUsage).not.toHaveBeenCalled();
+      expect(editor.getText()).toBe("本文");
+    } finally {
+      vi.useRealTimers();
+      unmount();
+      editor.destroy();
+      useInlineAiStore.getState().reset();
+    }
+  });
+
+  it("送信経路の読込中に非公開になった Phase は監査開始前に止める", async () => {
+    setPhaseMode("mentioned");
+    const pending = sendInlineAiStream(phaseMessages(), abContext, callbacks);
+    setPhaseMode("hidden");
+    await expect(pending).rejects.toThrow();
+    expect(beginMock).not.toHaveBeenCalled();
+    expect(listeners.size).toBe(0);
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
   it("監査の開始後に hidden にした Phase の本文を IPC に送らない", async () => {
     setPhaseMode("mentioned");
     const messages = phaseMessages();
@@ -248,6 +459,9 @@ describe("inline stream audit contracts", () => {
           pathId,
         }),
       }),
+      ...(pathId === "ab_inline"
+        ? [expect.objectContaining({ allow: expect.any(Function) })]
+        : []),
     );
     emitInline("inline-ai:stream-chunk", {
       delta: "answer",

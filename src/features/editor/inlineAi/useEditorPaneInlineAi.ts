@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { useLayoutEffect, useMemo, useRef } from "react";
 import type { Editor } from "@tiptap/core";
 import { isElectron } from "@/lib/shell";
 import type { DocumentKey } from "../document/documentKey";
@@ -9,7 +9,7 @@ import {
   useInlineAiDiff,
   type InlineAiProjectionAuthority,
 } from "./useInlineAiDiff";
-import { useInlineAiStore } from "./inlineAiStore";
+import { hasNoInlineAiPreview, useInlineAiStore } from "./inlineAiStore";
 import { proseRevertWatch } from "./proseRevertWatch";
 
 interface EditorPaneInlineAiOptions {
@@ -25,6 +25,8 @@ interface EditorPaneInlineAiOptions {
   persistStagedProse: StagedProsePorts["persist"];
   reloadStagedProse: StagedProsePorts["reload"];
   cancel: () => void;
+  isDirtyRef: React.RefObject<boolean>;
+  schedule: () => boolean;
 }
 
 export function useEditorPaneInlineAi({
@@ -40,6 +42,8 @@ export function useEditorPaneInlineAi({
   persistStagedProse,
   reloadStagedProse,
   cancel,
+  isDirtyRef,
+  schedule,
 }: EditorPaneInlineAiOptions) {
   const inlineAiDiff = useInlineAiDiff(
     dbNativeEditor,
@@ -106,21 +110,29 @@ export function useEditorPaneInlineAi({
     stagingGroup,
     stagedProse,
   );
-  // inline-AI がこのペインで生成/プレビュー中 (非 idle = 未 accept のテキスト
-  // が doc に入っている) は、arm 済みの autosave タイマーも解除する。
-  // onUpdate の gate は「新規 schedule の抑止」しかせず、直前の編集で arm
-  // 済みのタイマーは発火して未 accept のプレビュー本文ごと persist して
-  // しまう (無帰属 AI テキストの焼き込み + version bump)。accept/reject で
-  // idle に戻ると reset+dispatch の onUpdate が改めて schedule するので、
-  // ここで消した「打鍵分の保存」は取りこぼされない。
-  // saveLatestFn 側でも同じ owner 判定を行うため、unmount flush / workspace
-  // quiesce を含む全てのこのペイン経由の保存入口でプレビューを拒否する。
+  // 差分の間は保存せず、生成文の挿入前に止まった場合だけ打鍵の予約を戻す。
   const inlineAiStatus = useInlineAiStore((s) => s.status);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (inlineAiStatus !== "idle" && inlineAiOwnerEditor === editor) {
       cancel();
+      return useInlineAiStore.subscribe((ai, previous) => {
+        if (
+          ai.status === "idle" &&
+          previous.activeEditor === editor &&
+          isDirtyRef.current &&
+          hasNoInlineAiPreview(previous)
+        )
+          schedule();
+      });
     }
-  }, [inlineAiStatus, inlineAiOwnerEditor, editor, cancel]);
+  }, [
+    inlineAiStatus,
+    inlineAiOwnerEditor,
+    editor,
+    cancel,
+    isDirtyRef,
+    schedule,
+  ]);
   return {
     generate,
     retry,

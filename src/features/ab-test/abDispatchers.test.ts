@@ -3,11 +3,13 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 // 依存 3 種 (chat one-shot / usage 台帳 / inline ストリーム) をモックして、
 // dispatcher のエラー正規化と recordAiUsage への引数 (surface / projectId) を検証する。
 const h = vi.hoisted(() => ({
+  getNode: vi.fn(),
   sendChatMessageOnceAb: vi.fn(),
   recordAiUsage: vi.fn(),
   streamInlineAiText: vi.fn(),
 }));
 
+vi.mock("@/features/tree/api", () => ({ getNode: h.getNode }));
 vi.mock("@/features/chat/chatApi", () => ({
   sendChatMessageOnceAb: h.sendChatMessageOnceAb,
 }));
@@ -231,6 +233,29 @@ describe("createChatAbDispatcher", () => {
 });
 
 describe("createInlineAbDispatcher", () => {
+  it("A/B は枠ごとに保存されたノートの設定を使う", async () => {
+    const { bindInlineAiPrompt } =
+      await import("@/features/editor/inlineAi/inlineAiPhaseBody");
+    const { toast } = await import("sonner");
+    const info = vi.spyOn(toast, "info");
+    const messages = bindInlineAiPrompt(
+      MESSAGES.map((m) => ({ ...m })),
+      { kind: "tree", id: "note", storage: "database" },
+    );
+    const dispatch = createInlineAbDispatcher("p1");
+    h.getNode
+      .mockResolvedValueOnce({ nodeType: "note", contextMode: "suppress" })
+      .mockResolvedValueOnce({ nodeType: "note", contextMode: "hidden" });
+    h.streamInlineAiText.mockResolvedValue({ ok: true, text: "draft" });
+    expect((await dispatch(messages, CONFIG, DISPATCH_CONTEXT)).ok).toBe(true);
+    expect((await dispatch(messages, CONFIG, DISPATCH_CONTEXT)).ok).toBe(false);
+    expect(h.streamInlineAiText).toHaveBeenCalledTimes(1);
+    expect(h.recordAiUsage).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledWith(expect.any(String), {
+      id: "inlineAi.noteHidden",
+    });
+    info.mockRestore();
+  });
   it("forwards projectId to streamInlineAiText and maps ok:true", async () => {
     h.streamInlineAiText.mockResolvedValue({ ok: true, text: "drafted" });
     const dispatch = createInlineAbDispatcher("p1");

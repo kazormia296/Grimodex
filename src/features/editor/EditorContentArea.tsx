@@ -302,6 +302,15 @@ export function EditorContentArea({
                     {!bodyHidden && (
                       <EditorContextMenu
                         editor={editor}
+                        treeNodeId={
+                          documentKey
+                            ? documentKey.kind === "tree"
+                              ? documentKey.id
+                              : null
+                            : loadFailure
+                              ? sceneId
+                              : false
+                        }
                         containerRef={editorContainerRef}
                         toolbarActionsRef={toolbarActionsRef}
                         canEditCodexSemanticLink={canEditCodexSemanticLink}

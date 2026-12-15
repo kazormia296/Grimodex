@@ -6,6 +6,8 @@ import {
   updateTreeSynopsis,
 } from "@/features/tree/treeProjection";
 import { loadSceneContent } from "@/features/tree/api";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
+import { blockHiddenNoteNow } from "./inlineAi/inlineAiPhaseBody";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
 import {
   captureSynopsisOwner,
@@ -77,11 +79,12 @@ export const useSynopsisSuggestionStore = create<SynopsisSuggestionState>(
       if (get().pending !== proposal) return;
       get().dismiss(proposal);
       const { sceneId: id, owner } = proposal;
-      if (!isCurrentSynopsisOwner(owner)) return;
+      if ((await blockHiddenNote(id)) || !isCurrentSynopsisOwner(owner)) return;
       if (blockIfPolicyOff("bodyWrite")) return;
       if (blockIfUnlicensed()) return;
       const node = findTreeNodeSummary(id);
       if (!node || node.projectId !== owner.projectId) return;
+      let hidden = false;
       try {
         const rawContent = await loadSceneContent(id);
         const content = prosemirrorToText(rawContent);
@@ -93,11 +96,16 @@ export const useSynopsisSuggestionStore = create<SynopsisSuggestionState>(
           node.title,
           content,
           owner,
+          () => {
+            hidden = blockHiddenNoteNow(id);
+            return !hidden;
+          },
         );
         await updateTreeSynopsis(id, generated.trim());
         toast.success(i18next.t("editor.status.synopsisGenerated"));
       } catch {
-        toast.error(i18next.t("editor.status.synopsisGenerateFailed"));
+        if (!hidden)
+          toast.error(i18next.t("editor.status.synopsisGenerateFailed"));
       }
     },
   }),

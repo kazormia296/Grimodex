@@ -56,6 +56,23 @@ describe("getSceneForeshadowContext setup dedup", () => {
     vi.clearAllMocks();
   });
 
+  it("仕込みの題には AI に見せる最初の節点を使う", async () => {
+    const setup = { foreshadowId: "f1", nodeType: "note" };
+    mockSelect
+      .mockReturnValueOnce(chain([]))
+      .mockReturnValueOnce(chain([{ id: "f1" }]))
+      .mockReturnValueOnce(chain([]))
+      .mockReturnValueOnce(chain([]))
+      .mockReturnValueOnce(
+        chain([
+          { ...setup, contextMode: "hidden", sceneTitle: "非公開" },
+          { ...setup, contextMode: "suppress", sceneTitle: "手動" },
+        ]),
+      );
+    const ctx = await getSceneForeshadowContext("scene-1");
+    expect(ctx.payoffs[0]?.setupSceneTitle).toBe("手動");
+  });
+
   it("returns one setup row per foreshadow when multiple setups exist in scene", async () => {
     mockSelect
       .mockReturnValueOnce(

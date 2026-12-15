@@ -108,7 +108,9 @@ vi.mock("@/features/tree/store", () => ({
   useSceneStore: { getState: vi.fn() },
 }));
 
+const getNode = vi.hoisted(() => vi.fn());
 vi.mock("@/features/tree/api", () => ({
+  getNode,
   loadSceneContents: vi.fn(),
   saveSceneContent: vi.fn(),
 }));
@@ -121,9 +123,9 @@ vi.mock("@/lib/prosemirror", () => ({
   prosemirrorToText: vi.fn((s: string) => s),
 }));
 
-vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), info: vi.fn() } }));
 vi.mock("i18next", () => ({
-  default: { t: (_k: string, fallback: string) => fallback },
+  default: { t: (key: string, fallback?: string) => fallback ?? key },
 }));
 vi.mock("@/lib/debugLog", () => ({
   debugLog: { error: vi.fn() },
@@ -1147,6 +1149,24 @@ describe("foreshadowStore", () => {
       mockDetectRelatedCodex.mockResolvedValue([]);
       mockProposePastSetups.mockResolvedValue([]);
       mockSaveScene.mockResolvedValue(undefined);
+    });
+
+    it("回収が除外ノートなら本文を取得せず提案を終了する", async () => {
+      getNode.mockResolvedValueOnce({
+        nodeType: "note",
+        contextMode: "hidden",
+      });
+      mockUseSceneStore.getState.mockReturnValue({
+        nodes: [],
+        activeSceneId: null,
+      } as never);
+      await useForeshadowStore.getState().proposeSetups("f-1");
+      expect(getNode).toHaveBeenCalledWith("scene-payoff", "ai");
+      expect(mockLoadSceneContents).not.toHaveBeenCalled();
+      expect(mockProposePastSetups).not.toHaveBeenCalled();
+      expect(toast.info).toHaveBeenCalledWith("inlineAi.noteHidden", {
+        id: "inlineAi.noteHidden",
+      });
     });
 
     it("pastScenes を sortOrder 順に整列し、orderIndex に実際の物語順を渡す", async () => {

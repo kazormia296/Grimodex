@@ -196,10 +196,13 @@ describe("the real-addon spec's TreeApiShape matches api.ts", () => {
     "updateTemporalScene",
   ]) {
     it(`${name}: same parameter names, in order`, () => {
-      const declared = new RegExp(
+      // オーバーロードがある場合も、末尾の実装で必須引数を照合する。
+      const declarations = new RegExp(
         `export (?:async )?function ${name}\\(([\\s\\S]*?)\\)(?::|\\s*\\{)`,
-      ).exec(api);
-      expect(declared, `${name} in api.ts`).not.toBeNull();
+        "g",
+      );
+      const declared = [...api.matchAll(declarations)].at(-1);
+      expect(declared, `${name} in api.ts`).toBeDefined();
       const real = paramNames(declared![1]!);
       const hand = methods.find((m) => m[1] === name);
       expect(hand, `${name} in TreeApiShape`).toBeDefined();

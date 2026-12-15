@@ -18,6 +18,8 @@ import { sendChatMessageOnceAb } from "@/features/chat/chatApi";
 import i18next from "@/lib/i18n";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { streamInlineAiText } from "@/features/editor/beat/streamInlineAiText";
+import { inlineAiPromptDocument } from "@/features/editor/inlineAi/inlineAiPhaseBody";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import type { AbDispatcher, AbRunResult } from "./abHarness";
 import { resolveSlotApiVariant } from "./abConfig";
 
@@ -110,6 +112,9 @@ export function createInlineAbDispatcher(
       projectId,
       slotContext.projectId,
     );
+    const key = inlineAiPromptDocument(messages);
+    if (key?.kind === "tree" && (await blockHiddenNote(key.id)))
+      return { ok: false, error: i18next.t("inlineAi.noteHidden") };
     // 枠は順番に送るので、前の枠を待つ間に方針が変わったら残りは送らない。
     if (isAiFeatureBlockedByPolicy("bodyWrite")) {
       return {
