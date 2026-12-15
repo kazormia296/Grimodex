@@ -18,32 +18,35 @@ function safeFailure(failure: QuiescenceFailure): {
 
 export async function exportRecoveryDrafts(
   failures: readonly QuiescenceFailure[],
+  selection?: {
+    drafts: {
+      documents: unknown[];
+      participants: unknown[];
+      providers: unknown[];
+    };
+    current: () => boolean;
+  },
 ): Promise<string | null> {
   const timestamp = new Date().toISOString().replaceAll(":", "-");
-  return saveTextFile(
-    `grimodex-recovery-${timestamp}.json`,
-    { name: "Grimodex recovery", extensions: ["json"] },
-    JSON.stringify(
-      {
-        format: "grimodex-recovery-v1",
-        createdAt: new Date().toISOString(),
-        failures: failures.map(safeFailure),
+  const contents = JSON.stringify(
+    {
+      format: "grimodex-recovery-v1",
+      createdAt: new Date().toISOString(),
+      failures: failures.map(safeFailure),
+      ...(selection?.drafts ?? {
         documents: collectEditorRecoveryDrafts(),
         participants: collectQuiescenceParticipantRecovery(),
         providers: collectQuiescenceProviderRecovery(),
-      },
-      null,
-      2,
-    ),
-    "application/json",
+      }),
+    },
+    null,
+    2,
   );
-}
-
-/** 書き出せる未保存の分が、編集・参加者・提供元のどれかにあるか。 */
-export function hasRecoverableDrafts(): boolean {
-  return (
-    collectEditorRecoveryDrafts().length > 0 ||
-    collectQuiescenceParticipantRecovery().length > 0 ||
-    collectQuiescenceProviderRecovery().length > 0
+  if (selection && !selection.current()) return null;
+  return saveTextFile(
+    `grimodex-recovery-${timestamp}.json`,
+    { name: "Grimodex recovery", extensions: ["json"] },
+    contents,
+    "application/json",
   );
 }

@@ -4,7 +4,7 @@ import { debugLog } from "@/lib/debugLog";
 import { globalSettingsRepository } from "@/lib/globalSettings/repository";
 import { toast } from "sonner";
 import {
-  dismissSwitchBlockedNotice,
+  beginSwitchAttempt,
   notifySwitchFailure,
 } from "@/application/lifecycle/switchBlockedNotice";
 import { isPanelWindowsStillOpenError } from "@/../electron/shared/panelWorkspaceSwitchError";
@@ -97,6 +97,7 @@ export function createWorkspaceOpenHandler(
       toast.info(i18next.t("workspace.openInProgress"));
       return "in-progress";
     }
+    const attempt = beginSwitchAttempt();
     const trace =
       getActiveWorkspaceOpenTrace() ?? beginWorkspaceOpenTrace(source);
     if (guardInlineAiBeforeLeave()) {
@@ -104,7 +105,6 @@ export function createWorkspaceOpenHandler(
       return "blocked";
     }
     openWorkspaceInFlight = true;
-    dismissSwitchBlockedNotice();
     const previous = get();
     const previousWorkspaceHydrated = previous.workspaceHydrated;
     const previousImeWorkspaceIdentity = getCurrentImeWorkspaceIdentity();
@@ -118,6 +118,7 @@ export function createWorkspaceOpenHandler(
     let quiescenceLease: QuiescenceLease | null = null;
     let nativeOpenRequested = false;
     let panelCloseBlocked = false;
+    let blocked: Error | undefined;
     const scope = captureSaveRefusalScope(get, getLoadedProjectId);
     // 照合点の間に元の作品へ戻っても、交替した時点で当回の対象を失う。
     const stopWatchingProject = subscribeCurrentProjectChange(scope);
@@ -529,11 +530,7 @@ export function createWorkspaceOpenHandler(
         // 別窓を閉じられなかった中止は、上で専用の文を出し済み。
         if (!panelCloseBlocked && get().view === "editor") {
           if (e instanceof Error && e.name === "StrictQuiescenceError") {
-            notifySwitchFailure(
-              e,
-              i18next.t("autoSave.unresolvedChanges"),
-              () => get().openWorkspace(path, source),
-            );
+            blocked = e;
           } else {
             toast.error(workspaceOpenErrorText(error, (key) => i18next.t(key)));
           }
@@ -557,6 +554,16 @@ export function createWorkspaceOpenHandler(
         setImeExportRefreshPaused(false);
       }
       openWorkspaceInFlight = false;
+      if (blocked) {
+        // lease の解除で入力欄の参加者が戻ってから、知らせの写しを取る。
+        await Promise.resolve();
+        notifySwitchFailure(
+          blocked,
+          i18next.t("autoSave.unresolvedChanges"),
+          () => get().openWorkspace(path, source),
+          attempt,
+        );
+      }
     }
   };
 }
