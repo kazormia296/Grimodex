@@ -154,7 +154,7 @@ export async function loadLatestProposedProse(
   excludeIds?: readonly string[],
 ): Promise<PendingProseProposal | null> {
   const projectId = getCurrentProjectId();
-  const rows = await db
+  const [row] = await db
     .select()
     .from(proseStaging)
     .where(
@@ -170,9 +170,32 @@ export async function loadLatestProposedProse(
     .orderBy(desc(proseStaging.createdAt))
     .limit(1);
 
-  const row = rows[0];
-  if (!row) return null;
+  return row ? toPendingProseProposal(row) : null;
+}
 
+export async function loadProposedProseById(
+  stagingId: string,
+  { projectId, sceneId }: { projectId: string; sceneId: string },
+): Promise<PendingProseProposal | null> {
+  const [row] = await db
+    .select()
+    .from(proseStaging)
+    .where(
+      and(
+        eq(proseStaging.id, stagingId),
+        eq(proseStaging.projectId, projectId),
+        eq(proseStaging.sceneId, sceneId),
+        eq(proseStaging.status, "proposed"),
+      ),
+    )
+    .limit(1);
+
+  return row ? toPendingProseProposal(row) : null;
+}
+
+function toPendingProseProposal(
+  row: typeof proseStaging.$inferSelect,
+): PendingProseProposal {
   const parsed = parseProposedContent(row.proposedContent);
   return {
     stagingId: row.id,
@@ -185,6 +208,8 @@ export async function loadLatestProposedProse(
     anchorPosition: parsed.anchorPosition,
     // propose 時点の tree_nodes.version。headless 自動適用の stale 検知に使う。
     baseVersion: row.baseVersion,
+    sourceSurface: row.sourceSurface,
+    sourceSessionId: row.sourceSessionId,
   };
 }
 
@@ -208,19 +233,5 @@ export async function loadAllProposedProse(
     )
     .orderBy(asc(proseStaging.createdAt));
 
-  return rows.map((row) => {
-    const parsed = parseProposedContent(row.proposedContent);
-    return {
-      stagingId: row.id,
-      sceneId: row.sceneId,
-      text: parsed.text,
-      mode: parsed.mode,
-      replaceFrom: parsed.replaceFrom,
-      replaceTo: parsed.replaceTo,
-      anchorText: parsed.anchorText,
-      anchorPosition: parsed.anchorPosition,
-      // propose 時点の tree_nodes.version。headless 自動適用の stale 検知に使う。
-      baseVersion: row.baseVersion,
-    };
-  });
+  return rows.map(toPendingProseProposal);
 }
