@@ -124,7 +124,8 @@ impl From<rusqlite::Error> for IdentityError {
 }
 
 /// 検証済みの観測を取込済みの履歴と照合する。途中の一致だけでは確定しない。
-/// 別名への一意な一致でも、同じ属性・場面・引用で区別札の違う変化があれば両方を候補に返す。
+/// 一意な完全一致でも、その変化のどの出現（初出・別名）も属性・場面・引用の 3 つがそろって一致する
+/// 出現を区別札の違う別の変化と持つなら、候補をすべて返して選択を求める。
 fn identify_change(
     tx: &Transaction<'_>,
     project_id: &str,
@@ -147,10 +148,7 @@ fn identify_change(
         }
         let same_values = state.before == *before && state.after == *after;
         let mut related = same_values;
-        for (position, known) in std::iter::once(&state.first)
-            .chain(&state.aliases)
-            .enumerate()
-        {
+        for known in std::iter::once(&state.first).chain(&state.aliases) {
             let scene = known.scene_id == observed.scene_id;
             let quote = known.quote_digest == observed.quote_digest;
             related |= scene || quote;
@@ -159,7 +157,6 @@ fn identify_change(
                 exact = Some(Exact {
                     index: candidates.len(),
                     same_values,
-                    via_alias: position > 0,
                     occurrences: occurrences_of(&state),
                 });
             } else if scene && quote {
@@ -177,16 +174,15 @@ fn identify_change(
         Ok(())
     })?;
     if let Some(found) = exact.filter(|_| !ambiguous) {
-        if found.via_alias {
-            let partners = partners_of(tx, entry_id, &found.occurrences)?;
-            if !partners.is_empty() {
-                for partner in partners {
-                    if !candidates.iter().any(|c| c.change_id == partner.change_id) {
-                        candidates.push(partner);
-                    }
+        // 組の別件がいれば、初出か別名かにかかわらず、削除の扱いより先に選択を求める。
+        let partners = partners_of(tx, entry_id, &found.occurrences)?;
+        if !partners.is_empty() {
+            for partner in partners {
+                if !candidates.iter().any(|c| c.change_id == partner.change_id) {
+                    candidates.push(partner);
                 }
-                return Ok(Identity::Choice(candidates));
             }
+            return Ok(Identity::Choice(candidates));
         }
         let change = candidates.swap_remove(found.index);
         return Ok(if change.deleted {
@@ -205,11 +201,10 @@ fn identify_change(
     })
 }
 
-/// 完全一致した変化。別名での一致か、組にいる別件を探すための全出現を持つ。
+/// 完全一致した変化。組にいる別件を探すための全出現を持つ。
 struct Exact {
     index: usize,
     same_values: bool,
-    via_alias: bool,
     occurrences: Vec<Occurrence>,
 }
 
@@ -669,19 +664,23 @@ mod tests {
              CREATE TEMP VIEW codex_entries AS SELECT 'entry:1' AS id, 'p' AS project_id
                 UNION ALL SELECT 'entry:2', 'p' UNION ALL SELECT 'entry:3', 'q';
              CREATE TEMP TABLE tree_nodes (
-                id TEXT, parent_id TEXT, node_type TEXT, project_id TEXT, archived_at TEXT,
-                sort_order INTEGER, chronicle_start_time INTEGER, chronicle_end_time INTEGER,
+                id TEXT PRIMARY KEY, parent_id TEXT, project_id TEXT NOT NULL,
+                node_type TEXT NOT NULL CHECK(node_type IN ('folder','scene','note')),
+                title TEXT NOT NULL DEFAULT 'Untitled', archived_at TEXT,
+                sort_order TEXT NOT NULL DEFAULT 'a0',
+                chronicle_start_time INTEGER, chronicle_end_time INTEGER,
                 chronicle_start_minute INTEGER, chronicle_end_minute INTEGER,
-                chronicle_start_granularity TEXT, chronicle_end_granularity TEXT,
-                chronicle_precision TEXT, title TEXT);
+                chronicle_start_granularity TEXT NOT NULL DEFAULT 'none',
+                chronicle_end_granularity TEXT NOT NULL DEFAULT 'none',
+                chronicle_precision TEXT NOT NULL DEFAULT 'exact');
              INSERT INTO tree_nodes (id, parent_id, node_type, project_id, archived_at, sort_order)
-             VALUES ('f:1', NULL, 'folder', 'p', NULL, 1),
-                    ('s:3', 'f:1', 'scene', 'p', NULL, 1),
-                    ('s:1', NULL, 'scene', 'p', NULL, 2),
-                    ('s:2', NULL, 'scene', 'p', NULL, 3),
-                    ('f:2', NULL, 'folder', 'p', '2026-01-01', 4),
-                    ('s:6', 'f:2', 'scene', 'p', NULL, 1),
-                    ('s:5', NULL, 'scene', 'p', '2026-01-01', 5);",
+             VALUES ('f:1', NULL, 'folder', 'p', NULL, 'a0'),
+                    ('s:3', 'f:1', 'scene', 'p', NULL, 'a0'),
+                    ('s:1', NULL, 'scene', 'p', NULL, 'a1'),
+                    ('s:2', NULL, 'scene', 'p', NULL, 'a2'),
+                    ('f:2', NULL, 'folder', 'p', '2026-01-01', 'a3'),
+                    ('s:6', 'f:2', 'scene', 'p', NULL, 'a0'),
+                    ('s:5', NULL, 'scene', 'p', '2026-01-01', 'a4');",
         )
         .unwrap();
         db.execute_batch(extra).unwrap();
@@ -1228,7 +1227,7 @@ mod tests {
     }
 
     #[test]
-    fn first_occurrence_match_is_not_changed_by_a_discriminator_group() {
+    fn first_occurrence_match_with_a_discriminator_partner_at_an_alias_is_a_choice() {
         let mut matched = entry();
         matched
             .state
@@ -1239,13 +1238,83 @@ mod tests {
         partner.state.after = StateValue::Text {
             text: "別の値".into(),
         };
+        // 候補は、走査の順に集めた A の後ろに組の相手が加わる。相手の値は観測と違うので走査では集まらない。
         assert_eq!(
             lookup(&[stored(&matched), stored(&partner)], &entry().state),
-            Ok(Identity::Same {
-                change: reference(&matched),
-                same_values: true,
-            })
+            Ok(Identity::Choice(vec![
+                reference(&matched),
+                reference(&partner)
+            ]))
         );
+    }
+
+    #[test]
+    fn deleted_first_occurrence_match_with_a_discriminator_partner_is_a_choice_with_its_mark() {
+        let mut matched = entry();
+        matched.state.deleted = true;
+        matched
+            .state
+            .aliases
+            .push(occ("role.current", "s:2", "改稿", "default"));
+        let mut partner = change("change:2", occ("role.current", "s:2", "改稿", "another"), 0);
+        partner.state.before = StateValue::Text { text: "別".into() };
+        partner.state.after = StateValue::Text {
+            text: "別の値".into(),
+        };
+        // 削除済みでも組にいれば Deleted にはならない。削除の印は残したまま選択を求める。
+        assert_eq!(
+            lookup(&[stored(&matched), stored(&partner)], &entry().state),
+            Ok(Identity::Choice(vec![
+                reference(&matched),
+                reference(&partner)
+            ]))
+        );
+    }
+
+    #[test]
+    fn first_occurrence_match_stays_same_unless_an_alias_shares_all_three_with_another() {
+        let mut matched = entry();
+        matched
+            .state
+            .aliases
+            .push(occ("role.current", "s:2", "改稿", "default"));
+        let same: Result<Identity, IdentityError> = Ok(Identity::Same {
+            change: reference(&matched),
+            same_values: true,
+        });
+        // 別名（role.current・s:2・改稿）と 1 つだけ、または 2 つだけ共有する別件は組にしない。
+        for (facet, scene, quote) in [
+            ("role.current", "s:3", "別"),
+            ("status.x", "s:2", "別"),
+            ("status.x", "s:3", "改稿"),
+            ("role.current", "s:2", "別"),
+            ("role.current", "s:3", "改稿"),
+            ("status.x", "s:2", "改稿"),
+        ] {
+            let other = change("change:2", occ(facet, scene, quote, "another"), 0);
+            assert_eq!(
+                lookup(&[stored(&matched), stored(&other)], &entry().state),
+                same,
+                "{facet} {scene} {quote}"
+            );
+        }
+    }
+
+    #[test]
+    fn sibling_scenes_are_read_in_the_string_order_of_sort_order() {
+        // 兄弟の並びは sort_order の文字列の比較で決まる（'a10' は 'a2' より前。数の比較ではない）。
+        // 場面の ID は並びと違う順にして、ID 順や数の順では通らないようにする。
+        let db = history_with(
+            &[],
+            "INSERT INTO tree_nodes (id, parent_id, node_type, project_id, archived_at, sort_order)
+             VALUES ('f:9', NULL, 'folder', 'p', NULL, 'a5'),
+                    ('s:9', 'f:9', 'scene', 'p', NULL, 'a1'),
+                    ('s:7', 'f:9', 'scene', 'p', NULL, 'a10'),
+                    ('s:8', 'f:9', 'scene', 'p', NULL, 'a2');",
+        );
+        // 根の並びは f:1・s:1・s:2・f:9。f:9 の下の 3 場面は a1 → a10 → a2 の順に読まれる。
+        let order = map_live_scenes(&db, "p", |row| row.get::<_, String>(0)).unwrap();
+        assert_eq!(order, ["s:3", "s:1", "s:2", "s:9", "s:7", "s:8"]);
     }
 
     /// 読み取りの試験の変化。読む順は s:3 → s:1 → s:2（f:1 の中の s:3 が先頭）。
