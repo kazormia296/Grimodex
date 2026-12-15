@@ -79,6 +79,13 @@ const translations = {
       "skip-as-same": "同じものとして入れない",
       hold: "保留",
     },
+    eventReasons: {
+      "same-title": "同じ題",
+      "same-imported-title": "取り込んだ時の題と同じ",
+      "same-quote": "同じ引用",
+      "previously-same": "前に『同じ』と答えた",
+      "previously-different": "前に違うと答えた",
+    },
   },
   en: {
     busy: "Another operation is in progress. Try again when it finishes.",
@@ -156,6 +163,13 @@ const translations = {
       "create-as-new": "Add as a separate event",
       "skip-as-same": "Skip as the same event",
       hold: "Put on hold",
+    },
+    eventReasons: {
+      "same-title": "Same title",
+      "same-imported-title": "Same as the title at import",
+      "same-quote": "Same quote",
+      "previously-same": "You answered “same” before",
+      "previously-different": "You answered “different” before",
     },
   },
 };

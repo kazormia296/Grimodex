@@ -17,6 +17,7 @@ import {
   useChronicleExtractionStore,
   type ChronicleExtractionReviewProjection,
   type ChronicleReviewProposal,
+  type ProbableDuplicateChoice,
 } from "./chronicleExtractionStore";
 import type { CreateChronicleEventProposalPayloadV1 } from "@/features/narrative-extraction/proposals/chronicleEventProposal";
 
@@ -25,11 +26,14 @@ const decideMock = vi.hoisted(() => vi.fn());
 const retryApplyMock = vi.hoisted(() => vi.fn());
 const readApplyOrder = vi.hoisted(() => vi.fn());
 const refreshReviewMock = vi.hoisted(() => vi.fn());
+const listEventsMock = vi.hoisted(() => vi.fn().mockResolvedValue([]));
+const candidatesMock = vi.hoisted(() => vi.fn());
 
 vi.mock("./extraction/chronicleProposalActions", () => ({
   approveAndApplyChronicleProposal: approveMock,
   recordChronicleProposalRejectionOrHold: decideMock,
   resolveChronicleProposalDuplicate: decideDuplicateMock,
+  resolveChronicleProposalCandidates: candidatesMock,
   retryChronicleProposalApply: retryApplyMock,
   getChronicleProposalApplyOrder: readApplyOrder,
 }));
@@ -57,7 +61,7 @@ vi.mock(
 vi.mock("./extraction/compiler", () => ({
   compileCreateChronicleEventOperation: vi.fn(),
 }));
-vi.mock("./api", () => ({ listEvents: vi.fn().mockResolvedValue([]) }));
+vi.mock("./api", () => ({ listEvents: listEventsMock }));
 vi.mock(
   "@/application/narrative-extraction/commitCoordinator",
   async (importOriginal) => ({
@@ -1962,4 +1966,419 @@ describe("shared author-facing action results", () => {
       expect(chronicleActionResultText(t, result)).toContain(fallback);
     },
   );
+});
+
+describe("ChronicleProposalReview: candidate rows (U5b)", () => {
+  function candidateProposal(overrides: Partial<ChronicleReviewProposal> = {}) {
+    return proposal({
+      existingEvents: [
+        { eventId: "event-10", reasons: ["same-title"] },
+        {
+          eventId: "event-11",
+          reasons: ["same-quote", "previously-different"],
+        },
+      ],
+      ...overrides,
+    });
+  }
+
+  function titleMatched(overrides: Partial<ChronicleReviewProposal> = {}) {
+    const match = {
+      status: "probable-duplicate",
+      candidates: ["撤退命令"],
+      reasons: ["title"],
+    } as const;
+    return candidateProposal({
+      match,
+      safety: buildProposalSafetyFlags({
+        match,
+        actuality: "actual",
+        evidenceMethods: ["exact"],
+      }),
+      ...overrides,
+    });
+  }
+
+  function openReview(proposals: ChronicleReviewProposal[]) {
+    useChronicleExtractionStore.getState().setProjection(projection(proposals));
+    return render(<ChronicleProposalReview />);
+  }
+
+  async function settle() {
+    await waitFor(() =>
+      expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(
+        0,
+      ),
+    );
+  }
+
+  beforeEach(() => {
+    resetChronicleExtractionStoreForTests();
+    publishCurrentProjectId("project-a");
+    setCurrentWorkspaceIdentity({ path: "/workspace-a", openRevision: 1 });
+    vi.clearAllMocks();
+    refreshReviewMock.mockReset().mockResolvedValue("applied");
+    listEventsMock.mockReset().mockResolvedValue([
+      { id: "event-10", title: "教会砲撃" },
+      { id: "event-11", title: "撤退命令" },
+    ]);
+    candidatesMock
+      .mockReset()
+      .mockImplementation(
+        async (actionRef: typeof ref, choice: ProbableDuplicateChoice) =>
+          choice === "create-as-new"
+            ? {
+                kind: "approved-not-applied",
+                ref: actionRef,
+                reason: "review-only",
+                applied: false,
+                approvalRecorded: true,
+              }
+            : {
+                kind: "decision-recorded",
+                ref: actionRef,
+                decision: choice === "hold" ? "held" : "rejected",
+                applied: false,
+              },
+      );
+    decideDuplicateMock
+      .mockReset()
+      .mockImplementation(
+        async (
+          review: { ref: typeof ref },
+          choice: ProbableDuplicateChoice,
+        ) => ({
+          kind: "decision-recorded",
+          ref: review.ref,
+          decision: choice === "hold" ? "held" : "rejected",
+          applied: false,
+        }),
+      );
+  });
+
+  it("shows the rows in Native's order with their reasons, and the heading once", async () => {
+    openReview([candidateProposal()]);
+    const rows = await screen.findByTestId(
+      "chronicle-candidate-rows-proposal-1",
+    );
+    const items = within(rows).getAllByRole("listitem");
+    expect(items).toHaveLength(2);
+    expect(items[0]).toHaveTextContent("教会砲撃");
+    expect(items[0]).toHaveTextContent("同じ題");
+    expect(items[1]).toHaveTextContent("撤退命令");
+    expect(items[1]).toHaveTextContent("同じ引用、前に違うと答えた");
+    expect(
+      screen.getAllByText("同じ出来事が年表にあるかもしれません"),
+    ).toHaveLength(1);
+    expect(screen.queryByText(/重複候補：/)).not.toBeInTheDocument();
+  });
+
+  it("reads nothing when no open proposal has candidates", async () => {
+    openReview([candidateProposal({ applicability: "already-satisfied" })]);
+    expect(
+      screen.queryByTestId("chronicle-candidate-rows-proposal-1"),
+    ).not.toBeInTheDocument();
+    expect(listEventsMock).not.toHaveBeenCalled();
+  });
+
+  it("hides the duplicate-candidate line while the rows show", async () => {
+    const candidateName = "撤退命令";
+    const catalogEntry = {
+      ref: candidateName,
+      sourceKey: "source-1",
+      title: candidateName,
+      note: null,
+      version: 1,
+      linkedDocumentSourceKeys: [],
+      participantEntityRefs: [],
+      startTime: null,
+      endTime: null,
+      digest: "sha256:candidate",
+    };
+    useChronicleExtractionStore.getState().setProjection({
+      ...projection([titleMatched()]),
+      existingEventsCatalog: [catalogEntry],
+    });
+    render(<ChronicleProposalReview />);
+    await screen.findByTestId("chronicle-candidate-rows-proposal-1");
+    expect(screen.queryByText(/重複候補：/)).not.toBeInTheDocument();
+    expect(
+      screen.getAllByText("同じ出来事が年表にあるかもしれません"),
+    ).toHaveLength(1);
+  });
+
+  it("answers a candidates-only card with one row, sending the shown number", async () => {
+    openReview([
+      candidateProposal({
+        existingEvents: [{ eventId: "event-10", reasons: ["same-title"] }],
+      }),
+    ]);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "別の出来事として入れる" }),
+    );
+    await settle();
+    expect(candidatesMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        projectId: "project-a",
+        runId: "run-1",
+        proposalId: "proposal-1",
+        revisionId: "rev-1",
+      }),
+      "create-as-new",
+      ["event-10"],
+    );
+    expect(decideDuplicateMock).not.toHaveBeenCalled();
+  });
+
+  it("answers 'same' on a candidates-only card with one row with its number as both lists", async () => {
+    openReview([
+      candidateProposal({
+        existingEvents: [{ eventId: "event-10", reasons: ["same-title"] }],
+      }),
+    ]);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "同じものとして入れない" }),
+    );
+    await settle();
+    expect(candidatesMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        proposalId: "proposal-1",
+        revisionId: "rev-1",
+      }),
+      "skip-as-same",
+      ["event-10"],
+      "event-10",
+    );
+  });
+
+  it("sends the shown number with 'hold' on a candidates-only card, since an empty list is refused", async () => {
+    openReview([
+      candidateProposal({
+        existingEvents: [{ eventId: "event-10", reasons: ["same-title"] }],
+      }),
+    ]);
+    // Wait for the rows: before the titles are read, "保留" is the plain hold.
+    await screen.findByTestId("chronicle-candidate-rows-proposal-1");
+    fireEvent.click(screen.getByRole("button", { name: "保留" }));
+    await settle();
+    expect(candidatesMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ proposalId: "proposal-1" }),
+      "hold",
+      ["event-10"],
+    );
+  });
+
+  it("with two rows: no card-level 'same'; each row answers its own number with all numbers", async () => {
+    openReview([candidateProposal()]);
+    await screen.findByTestId("chronicle-candidate-rows-proposal-1");
+    const sameButtons = screen.getAllByRole("button", {
+      name: "同じものとして入れない",
+    });
+    expect(sameButtons).toHaveLength(2);
+    fireEvent.click(sameButtons[1]);
+    await settle();
+    expect(candidatesMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ proposalId: "proposal-1" }),
+      "skip-as-same",
+      ["event-10", "event-11"],
+      "event-11",
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "別の出来事として入れる" }),
+    );
+    await settle();
+    expect(candidatesMock).toHaveBeenCalledTimes(2);
+    expect(candidatesMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ proposalId: "proposal-1" }),
+      "create-as-new",
+      ["event-10", "event-11"],
+    );
+  });
+
+  it("ties each row's button to its row title", async () => {
+    openReview([candidateProposal()]);
+    const [first] = await screen.findAllByRole("button", {
+      name: "同じものとして入れない",
+    });
+    const describedBy = first.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy ?? "")).toHaveTextContent(
+      "教会砲撃",
+    );
+  });
+
+  it("does not ask a candidates-only card again once this revision is answered 'different'", async () => {
+    openReview([
+      candidateProposal({
+        status: "approved",
+        probableDuplicateChoice: "create-as-new",
+      }),
+    ]);
+    await screen.findByTestId("chronicle-candidate-rows-proposal-1");
+    expect(
+      screen.queryByRole("button", { name: "別の出来事として入れる" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "同じものとして入れない" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "年表に入れる" })).toBeEnabled();
+  });
+
+  it("keeps a title-matched card's choices after 'different', without the row questions", async () => {
+    openReview([
+      titleMatched({
+        status: "approved",
+        probableDuplicateChoice: "create-as-new",
+      }),
+    ]);
+    await screen.findByTestId("chronicle-candidate-rows-proposal-1");
+    expect(
+      screen.getByRole("button", { name: "別の出来事として入れる" }),
+    ).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: "同じものとして入れない" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("with a title match and one row, the card's 'same' sends its number", async () => {
+    listEventsMock.mockResolvedValue([{ id: "event-10", title: "教会砲撃" }]);
+    openReview([
+      titleMatched({
+        existingEvents: [{ eventId: "event-10", reasons: ["same-title"] }],
+      }),
+    ]);
+    await screen.findByTestId("chronicle-candidate-rows-proposal-1");
+    fireEvent.click(
+      screen.getByRole("button", { name: "同じものとして入れない" }),
+    );
+    await settle();
+    expect(decideDuplicateMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ ref, origin: "review" }),
+      "skip-as-same",
+      ["event-10"],
+      "event-10",
+    );
+  });
+
+  it("keeps a title-matched 'hold' free of numbers", async () => {
+    listEventsMock.mockResolvedValue([{ id: "event-10", title: "教会砲撃" }]);
+    openReview([
+      titleMatched({
+        existingEvents: [{ eventId: "event-10", reasons: ["same-title"] }],
+      }),
+    ]);
+    await screen.findByTestId("chronicle-candidate-rows-proposal-1");
+    fireEvent.click(screen.getByRole("button", { name: "保留" }));
+    await settle();
+    expect(decideDuplicateMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ ref, origin: "review" }),
+      "hold",
+    );
+  });
+
+  it("leaves out a number the timeline no longer has", async () => {
+    listEventsMock.mockResolvedValue([{ id: "event-11", title: "撤退命令" }]);
+    openReview([candidateProposal()]);
+    const rows = await screen.findByTestId(
+      "chronicle-candidate-rows-proposal-1",
+    );
+    expect(within(rows).getAllByRole("listitem")).toHaveLength(1);
+    expect(within(rows).getByText("撤退命令")).toBeInTheDocument();
+    expect(screen.queryByText("教会砲撃")).not.toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "同じものとして入れない" }),
+    );
+    await settle();
+    expect(candidatesMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ proposalId: "proposal-1" }),
+      "skip-as-same",
+      ["event-11"],
+      "event-11",
+    );
+  });
+
+  it("reads an empty title as untitled, and leaves out a reason sign the table does not have", async () => {
+    listEventsMock.mockResolvedValue([
+      { id: "event-10", title: "" },
+      { id: "event-11", title: "撤退命令" },
+    ]);
+    openReview([
+      candidateProposal({
+        existingEvents: [
+          {
+            eventId: "event-10",
+            reasons: ["unknown-sign" as never, "same-title"],
+          },
+          { eventId: "event-11", reasons: ["same-quote"] },
+        ],
+      }),
+    ]);
+    const rows = await screen.findByTestId(
+      "chronicle-candidate-rows-proposal-1",
+    );
+    const [first] = within(rows).getAllByRole("listitem");
+    expect(first).toHaveTextContent("（題なし）");
+    expect(first).toHaveTextContent("同じ題");
+    expect(first).not.toHaveTextContent("unknown-sign");
+  });
+
+  it("shows no rows when the read fails, and the other choices stay as they are", async () => {
+    listEventsMock.mockRejectedValue(new Error("read failed"));
+    openReview([candidateProposal()]);
+    await waitFor(() => expect(listEventsMock).toHaveBeenCalled());
+    await act(async () => {});
+    expect(
+      screen.queryByTestId("chronicle-candidate-rows-proposal-1"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "承認" })).toBeEnabled();
+  });
+
+  it("starts a failed candidates-only answer again through the candidates path", async () => {
+    candidatesMock
+      .mockReset()
+      .mockResolvedValueOnce({
+        kind: "failed",
+        ref,
+        stage: "decision",
+        code: "UNKNOWN",
+        applied: false,
+        approvalRecorded: false,
+        retry: "duplicate-choice",
+        evidenceChanged: false,
+        changedSceneIds: [],
+      })
+      .mockResolvedValueOnce({
+        kind: "approved-not-applied",
+        ref,
+        reason: "review-only",
+        applied: false,
+        approvalRecorded: true,
+      });
+    openReview([
+      candidateProposal({
+        existingEvents: [{ eventId: "event-10", reasons: ["same-title"] }],
+      }),
+    ]);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "別の出来事として入れる" }),
+    );
+    expect(
+      await screen.findByText(/判断を記録できませんでした/),
+    ).toBeInTheDocument();
+    await settle();
+    fireEvent.click(
+      screen.getByRole("button", { name: "重複の判断を選び直す" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "別の出来事として入れる" }),
+    );
+    await settle();
+    expect(candidatesMock).toHaveBeenCalledTimes(2);
+    expect(candidatesMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ proposalId: "proposal-1" }),
+      "create-as-new",
+      ["event-10"],
+    );
+    expect(decideDuplicateMock).not.toHaveBeenCalled();
+  });
 });

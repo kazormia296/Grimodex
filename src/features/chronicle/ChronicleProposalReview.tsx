@@ -7,7 +7,12 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { ChronicleEvidencePane } from "./ChronicleEvidencePane";
-import { appliedState, ChronicleProposalCard } from "./ChronicleProposalCard";
+import {
+  appliedState,
+  ChronicleProposalCard,
+  type ChronicleCandidateRow,
+} from "./ChronicleProposalCard";
+import { useChronicleEventTitles } from "./useChronicleEventTitles";
 import { ChronicleBulkApproveOutcomeNote } from "./ChronicleBulkApproveOutcomeNote";
 import { ChronicleReapproveOutcomeNote } from "./ChronicleReapproveOutcomeNote";
 import { describeRemoval } from "./chronicleReapprovalText";
@@ -48,6 +53,7 @@ import { ensureChronicleActionResultTranslations } from "./chronicleActionResult
 import {
   approveAndApplyChronicleProposal,
   recordChronicleProposalRejectionOrHold,
+  resolveChronicleProposalCandidates,
   resolveChronicleProposalDuplicate,
   retryChronicleProposalApply,
   type ChronicleProposalActionRef,
@@ -75,11 +81,80 @@ type CardAction =
       kind: "resolve";
       review: DuplicateReview;
       choice: ProbableDuplicateChoice;
+      candidateEventIds?: readonly string[];
+      existingEventId?: string;
+    }
+  | {
+      /** A candidates-only card (no title match): its own origin. */
+      kind: "resolve-candidates";
+      ref: ChronicleProposalActionRef;
+      choice: ProbableDuplicateChoice;
+      candidateEventIds: readonly string[];
+      existingEventId?: string;
     };
 type CardFeedback = {
   result: ChronicleProposalActionResult;
   action: CardAction;
 };
+
+/** A proposal whose candidate rows can show: not applied and not already satisfied. */
+function isOpenProposal(proposal: ChronicleReviewProposal): boolean {
+  return (
+    proposal.applicability !== "already-satisfied" &&
+    proposal.application === null
+  );
+}
+
+/** The rows on screen: Native's order, only numbers that the timeline still has. */
+function candidateRowsFor(
+  proposal: ChronicleReviewProposal,
+  titles: ReadonlyMap<string, string> | null,
+): ChronicleCandidateRow[] {
+  if (!titles || !isOpenProposal(proposal)) return [];
+  return (proposal.existingEvents ?? []).flatMap((hint) => {
+    const title = titles.get(hint.eventId);
+    return title === undefined
+      ? []
+      : [{ eventId: hint.eventId, title, reasons: hint.reasons }];
+  });
+}
+
+/** Passes the numbers only when a row was on screen; otherwise the call is as before. */
+function duplicateAnswer(
+  action: Extract<CardAction, { kind: "resolve" }>,
+): Promise<ChronicleProposalActionResult> {
+  if (action.candidateEventIds === undefined)
+    return resolveChronicleProposalDuplicate(action.review, action.choice);
+  if (action.existingEventId === undefined)
+    return resolveChronicleProposalDuplicate(
+      action.review,
+      action.choice,
+      action.candidateEventIds,
+    );
+  return resolveChronicleProposalDuplicate(
+    action.review,
+    action.choice,
+    action.candidateEventIds,
+    action.existingEventId,
+  );
+}
+
+function candidatesAnswer(
+  action: Extract<CardAction, { kind: "resolve-candidates" }>,
+): Promise<ChronicleProposalActionResult> {
+  if (action.existingEventId === undefined)
+    return resolveChronicleProposalCandidates(
+      action.ref,
+      action.choice,
+      action.candidateEventIds,
+    );
+  return resolveChronicleProposalCandidates(
+    action.ref,
+    action.choice,
+    action.candidateEventIds,
+    action.existingEventId,
+  );
+}
 
 export interface ChronicleProposalReviewProps {
   readonly proposals?: readonly ChronicleReviewProposal[];
@@ -148,6 +223,24 @@ export function ChronicleProposalReview({
   const displayProposals = useMemo(
     () => orderProposalsForReview(proposals),
     [proposals],
+  );
+  // The candidate numbers of the open cards, in display order. Titles are read only
+  // while some open card has candidates (the hook reads nothing for an empty list).
+  const openCandidateEventIds = useMemo(
+    () => [
+      ...new Set(
+        displayProposals.flatMap((proposal) =>
+          isOpenProposal(proposal)
+            ? (proposal.existingEvents ?? []).map((hint) => hint.eventId)
+            : [],
+        ),
+      ),
+    ],
+    [displayProposals],
+  );
+  const eventTitles = useChronicleEventTitles(
+    storeProjection?.projectId,
+    openCandidateEventIds,
   );
   const selectedProposalId =
     selectedProp !== undefined
@@ -292,12 +385,14 @@ export function ChronicleProposalReview({
       let result: ChronicleProposalActionResult;
       try {
         result = await (action.kind === "resolve"
-          ? resolveChronicleProposalDuplicate(action.review, action.choice)
-          : action.kind === "decide"
-            ? recordChronicleProposalRejectionOrHold(ref, action.decision)
-            : action.kind === "retry-apply"
-              ? retryChronicleProposalApply(ref)
-              : approveAndApplyChronicleProposal(ref));
+          ? duplicateAnswer(action)
+          : action.kind === "resolve-candidates"
+            ? candidatesAnswer(action)
+            : action.kind === "decide"
+              ? recordChronicleProposalRejectionOrHold(ref, action.decision)
+              : action.kind === "retry-apply"
+                ? retryChronicleProposalApply(ref)
+                : approveAndApplyChronicleProposal(ref));
       } catch {
         result = {
           kind: "failed",
@@ -709,14 +804,41 @@ export function ChronicleProposalReview({
               const blocked = reload || reviewControlsDisabled || !boundToStore;
               const action = (next: CardAction) =>
                 handleCardAction(proposal, next);
-              const choice = (choice: ProbableDuplicateChoice) => {
+              // A title-matched card (probable, or a duplicate result) answers with
+              // the duplicate origin; a candidates-only card with its own origin.
+              const titleMatched =
+                proposal.match.status === "probable-duplicate" ||
+                duplicate !== null;
+              const choice = (
+                choice: ProbableDuplicateChoice,
+                candidateEventIds?: readonly string[],
+                existingEventId?: string,
+              ) => {
                 const { proposalId, revisionId } = proposal;
                 if (!revisionId || !storeProjection) return;
                 const { projectId, runId, proposalSetId } = storeProjection;
                 if (!proposalSetId) return;
+                if (!titleMatched) {
+                  action({
+                    kind: "resolve-candidates",
+                    ref: {
+                      projectId,
+                      runId,
+                      proposalSetId,
+                      proposalId,
+                      revisionId,
+                    },
+                    choice,
+                    candidateEventIds: candidateEventIds ?? [],
+                    existingEventId,
+                  });
+                  return;
+                }
                 action({
                   kind: "resolve",
                   choice,
+                  candidateEventIds,
+                  existingEventId,
                   review: duplicate ?? {
                     kind: "duplicate-review-required",
                     origin: "review",
@@ -753,6 +875,9 @@ export function ChronicleProposalReview({
                       return () => action(failedAction);
                     return;
                   case "duplicate-choice":
+                    // A candidates-only card starts again from its choices, with its own origin.
+                    if (failedAction.kind === "resolve-candidates")
+                      return () => rememberResult(proposal.proposalId, null);
                     if (failedAction.kind === "resolve")
                       return () =>
                         rememberResult(proposal.proposalId, {
@@ -795,6 +920,7 @@ export function ChronicleProposalReview({
                   onReapprove={() => handleReapprove([proposal.proposalId])}
                   onRecover={recovery()}
                   duplicateCandidateName={candidateName}
+                  candidates={candidateRowsFor(proposal, eventTitles)}
                   result={result}
                   duplicate={duplicate}
                   disabled={blocked}
