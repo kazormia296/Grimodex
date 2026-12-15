@@ -74,9 +74,14 @@ export interface CodexStateHistoryListRequest {
 /**
  * 項目の変化の一覧を 1 頁読む（読み取り専用）。
  *
- * - limit は 1〜100 の整数だけ受ける。範囲外は IPC と同じく拒み、丸めない。
+ * - ここで検査するのは limit だけ（1〜100 の整数。範囲外は IPC と同じく拒み、丸めない）。
+ * - projectId・entryId・cursor・includeDeleted の検査の正本は main
+ *   （`electron/shared/ipcContract.ts` の `codex_state_history_list`）。ここでは通す。
+ *   main が拒んだ引数は `invalid args …` の例外になり、理由の綴りには当たらないので、
+ *   store では Unavailable に落ちる（呼び手の誤りと一時の失敗は区別しない）。
  * - 戻りの形が契約と違えば例外にする（壊れた値を画面へ入れない）。
  * - 失敗は IPC の理由の文字列で reject する。分類は `codexStateHistoryFailureReason`。
+ *   静止による取り消し（IPC_READ_CANCELLED）は、呼び手が `isIpcLifecycleCancellation` で見分ける。
  */
 export async function listCodexStateHistory(
   request: CodexStateHistoryListRequest,

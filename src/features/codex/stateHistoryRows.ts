@@ -5,32 +5,38 @@ import type {
 } from "@/lib/codexStateHistory";
 
 /**
- * 画面に出す行（表示用の形）。生の内部 ID（変化・場面）は、文字として出す欄に入れない。
- * `key` と `sceneRef` は内部の照合だけに使う（React の key、場面名の引き当て）。
+ * 画面に出す行。生の内部 ID（変化の ID・場面の ID）を持たない。
+ *
+ * - `key` と `ordinal` は同じ値（並びの番号、1 始まり）。`key` は React の key に使う。
+ *   頁をまたいで続き、先頭からの読み直しや削除の印の切替で番号は変わる（永続の番号ではない）。
+ * - `attributeKey` は属性の内部キー。文言への対応（I3-2）が入るまで、画面の文字には使わない。
+ * - 場面の名前は `toCodexStateHistorySceneRefs` の結果を使って I3-2 が引く。行には場面の ID を持たせない。
+ * - I3-2 の画面の試験で、描画した文字列に生の ID（`change:`・`scene:` など）が出ないことを固定する。
  */
 export type CodexStateHistoryRow =
   | {
       readonly kind: "change";
-      /** React の key。画面の文字には出さない。 */
-      readonly key: string;
-      /** 番号：一覧の並びの順（1 始まり）。永続の番号ではない（統合へ確認する点）。 */
+      readonly key: number;
       readonly ordinal: number;
       readonly version: number;
       readonly deleted: boolean;
-      /** 属性の内部キー。文言への対応は I3-2。 */
       readonly attributeKey: string;
       readonly before: CodexStateValue;
       readonly after: CodexStateValue;
       readonly placement: CodexStateHistoryPlacement;
-      /** 場面の引き当てだけに使う。画面の文字には出さない（場面名は I3-2 で引く）。 */
-      readonly sceneRef: string;
     }
   | {
       readonly kind: "unreadable";
-      readonly key: string;
+      readonly key: number;
       /** 読めない変化は番号だけを出す（値も引用も返らない）。 */
       readonly ordinal: number;
     };
+
+/** 場面名の引き当ての入力。行の番号と、その変化が指す場面の内部 ID。画面の文字には出さない。 */
+export interface CodexStateHistorySceneRef {
+  readonly ordinal: number;
+  readonly sceneId: string;
+}
 
 /** 読めた一覧の項目を、画面に出す行へ直す。番号は頁をまたいで続く。 */
 export function toCodexStateHistoryRows(
@@ -39,11 +45,11 @@ export function toCodexStateHistoryRows(
   return items.map((item, index): CodexStateHistoryRow => {
     const ordinal = index + 1;
     if (item.kind === "unreadable") {
-      return { kind: "unreadable", key: item.changeId, ordinal };
+      return { kind: "unreadable", key: ordinal, ordinal };
     }
     return {
       kind: "change",
-      key: item.changeId,
+      key: ordinal,
       ordinal,
       version: item.version,
       deleted: item.deleted,
@@ -51,7 +57,17 @@ export function toCodexStateHistoryRows(
       before: item.before,
       after: item.after,
       placement: item.placement,
-      sceneRef: item.sceneId,
     };
   });
+}
+
+/** 場面名の引き当ての入力を作る。読めた変化だけが場面を持つ（読めない変化は対象外）。 */
+export function toCodexStateHistorySceneRefs(
+  items: readonly CodexStateHistoryItem[],
+): CodexStateHistorySceneRef[] {
+  return items.flatMap((item, index): CodexStateHistorySceneRef[] =>
+    item.kind === "change"
+      ? [{ ordinal: index + 1, sceneId: item.sceneId }]
+      : [],
+  );
 }

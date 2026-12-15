@@ -65,6 +65,22 @@ describe("listCodexStateHistory", () => {
     },
   );
 
+  it("passes the other arguments through unchecked, since the IPC contract validates them", async () => {
+    invokeMock.mockResolvedValue({ items: [], nextCursor: null });
+    const longCursor = "x".repeat(5000);
+
+    await listCodexStateHistory({
+      ...request,
+      entryId: "",
+      cursor: longCursor,
+    });
+
+    expect(invokeMock).toHaveBeenCalledWith(
+      CODEX_STATE_HISTORY_LIST_COMMAND,
+      expect.objectContaining({ entryId: "", cursor: longCursor }),
+    );
+  });
+
   it.each([1, 100])("accepts the range edge limit %s", async (limit) => {
     invokeMock.mockResolvedValue({ items: [], nextCursor: null });
 

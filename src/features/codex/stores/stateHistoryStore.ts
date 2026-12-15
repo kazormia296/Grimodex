@@ -1,5 +1,9 @@
 import { create } from "zustand";
-import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  getCurrentProjectId,
+  subscribeCurrentProjectChange,
+} from "@/application/project/currentProjectAuthority";
+import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import {
   getCurrentWorkspaceIdentity,
   subscribeCurrentWorkspaceIdentity,
@@ -14,16 +18,30 @@ import {
   type CodexStateHistoryPage,
 } from "@/lib/codexStateHistory";
 
+/**
+ * 項目の状態の履歴の読み取り store（I3-1。画面はまだ無い）。
+ *
+ * 契約（I3-2 の呼び手が守る前提）:
+ * - 作品の切替と作業場の切替では、頁・カーソル・項目を捨てる（購読で自動に行う）。
+ *   同じ作品・同じ作業場の再読込みでは通知されない。項目を変えた時と画面を外す時は、
+ *   呼び手が `discard` か `open` を呼ぶ。
+ * - 進行中の応答は、投げた時の作品・作業場と要求の番号が今と一致する時だけ反映する。
+ * - 静止による取り消し（IPC_READ_CANCELLED）は失敗として確定しない。
+ * - 空の頁（ready）と EntryNotFound（failed）は別の状態として扱う。
+ */
 export type CodexStateHistoryStatus = "idle" | "loading" | "ready" | "failed";
 
 interface CodexStateHistoryData {
-  /** 開いている項目。作品の切替で null に戻る。 */
+  /**
+   * 開いている項目。作品・作業場が変わると null に戻る。
+   * 読みが取り消されたときは残すので、`reload` で同じ項目を読み直せる。
+   */
   readonly entryId: string | null;
   /** 既定は隠す（問404 案A）。true は「削除した変化を表示」。 */
   readonly includeDeleted: boolean;
   /**
-   * 先頭の頁の結果。`ready` は成功（空の頁を含む）、`failed` は失敗（理由は `failure`）。
-   * 空の頁と EntryNotFound は別の状態として扱う。
+   * 先頭の頁の結果。`idle` は未読、または静止で読めなかった（項目は空）。
+   * `ready` は成功（空の頁を含む）、`failed` は失敗（理由は `failure`）。
    */
   readonly status: CodexStateHistoryStatus;
   /** 読めた頁の項目を並びの順に連結したもの。 */
@@ -33,7 +51,7 @@ interface CodexStateHistoryData {
   readonly loadingMore: boolean;
   /**
    * 失敗の理由。先頭の頁は EntryNotFound か Unavailable。続きは InvalidCursor と
-   * Unavailable も入りうる。成功では null。
+   * Unavailable も入りうる。成功と取り消しでは null。
    */
   readonly failure: CodexStateHistoryFailureReason | null;
 }
@@ -43,9 +61,11 @@ export interface CodexStateHistoryState extends CodexStateHistoryData {
   open: (entryId: string) => Promise<void>;
   /** 削除の印を出すかを変え、先頭から読み直す。 */
   setIncludeDeleted: (includeDeleted: boolean) => Promise<void>;
-  /** 続きを 1 頁読んで後ろへ足す。 */
+  /** 削除の印の設定を保ったまま、先頭から読み直す（再試行・再読込み）。項目を開いていなければ何もしない。 */
+  reload: () => Promise<void>;
+  /** 続きを 1 頁読んで後ろへ足す。読み込み中か続きが無い時は何もしない。 */
   loadMore: () => Promise<void>;
-  /** 捨てる（作品の切替でも呼ばれる）。進行中の応答は届いても捨てる。 */
+  /** 捨てる。進行中の応答は届いても反映しない。 */
   discard: () => void;
 }
 
@@ -66,11 +86,13 @@ interface Scope {
   readonly workspace: string;
 }
 
+/** 1 回の読みの結果。取り消しは失敗ではないので、失敗とは別の形にする。 */
 type Outcome =
-  | { readonly ok: true; readonly page: CodexStateHistoryPage }
-  | { readonly ok: false; readonly reason: CodexStateHistoryFailureReason };
+  | { readonly kind: "page"; readonly page: CodexStateHistoryPage }
+  | { readonly kind: "failed"; readonly reason: CodexStateHistoryFailureReason }
+  | { readonly kind: "cancelled" };
 
-/** 要求の番号。新しい要求や作品の切替で進み、古い応答はこの番号が合わないので捨てる。 */
+/** 要求の番号。新しい要求・作品の切替・捨てる で進み、古い応答はこの番号が合わないので捨てる。 */
 let latestTicket = 0;
 
 /** 束縛中の DB の印。path と開いた回数で決まるので、同じ path の開き直しでも変わる。 */
@@ -97,21 +119,31 @@ function firstPageFailure(
 }
 
 function firstPageData(outcome: Outcome): Partial<CodexStateHistoryData> {
-  return outcome.ok
-    ? {
-        status: "ready",
-        items: outcome.page.items,
-        nextCursor: outcome.page.nextCursor,
-        loadingMore: false,
-        failure: null,
-      }
-    : {
-        status: "failed",
-        items: [],
-        nextCursor: null,
-        loadingMore: false,
-        failure: firstPageFailure(outcome.reason),
-      };
+  if (outcome.kind === "page") {
+    return {
+      status: "ready",
+      items: outcome.page.items,
+      nextCursor: outcome.page.nextCursor,
+      loadingMore: false,
+      failure: null,
+    };
+  }
+  if (outcome.kind === "cancelled") {
+    return {
+      status: "idle",
+      items: [],
+      nextCursor: null,
+      loadingMore: false,
+      failure: null,
+    };
+  }
+  return {
+    status: "failed",
+    items: [],
+    nextCursor: null,
+    loadingMore: false,
+    failure: firstPageFailure(outcome.reason),
+  };
 }
 
 async function fetchPage(
@@ -128,9 +160,11 @@ async function fetchPage(
       limit: CODEX_STATE_HISTORY_PAGE_SIZE,
       cursor,
     });
-    return { ok: true, page };
+    return { kind: "page", page };
   } catch (error) {
-    return { ok: false, reason: codexStateHistoryFailureReason(error) };
+    // 静止（作品・作業場の切替、終了）で読みが取り消されたのは失敗ではない。
+    if (isIpcLifecycleCancellation(error)) return { kind: "cancelled" };
+    return { kind: "failed", reason: codexStateHistoryFailureReason(error) };
   }
 }
 
@@ -141,7 +175,7 @@ export const useCodexStateHistoryStore = create<CodexStateHistoryState>()((
   const accepts = (ticket: number, scope: Scope): boolean =>
     ticket === latestTicket && sameScope(scope, currentScope());
 
-  // 先頭から読む（項目を開く・削除の印を変える）。
+  // 先頭から読む（項目を開く・削除の印を変える・再読込みする）。
   const readFirstPage = async (
     entryId: string,
     includeDeleted: boolean,
@@ -186,6 +220,12 @@ export const useCodexStateHistoryStore = create<CodexStateHistoryState>()((
       await readFirstPage(entryId, includeDeleted);
     },
 
+    reload: async () => {
+      const { entryId, includeDeleted } = get();
+      if (entryId === null) return;
+      await readFirstPage(entryId, includeDeleted);
+    },
+
     loadMore: async () => {
       const { entryId, includeDeleted, status, nextCursor, loadingMore } =
         get();
@@ -208,13 +248,18 @@ export const useCodexStateHistoryStore = create<CodexStateHistoryState>()((
       );
       if (!accepts(ticket, scope)) return;
 
-      if (outcome.ok) {
+      if (outcome.kind === "page") {
         set({
           items: [...get().items, ...outcome.page.items],
           nextCursor: outcome.page.nextCursor,
           loadingMore: false,
           failure: null,
         });
+        return;
+      }
+      if (outcome.kind === "cancelled") {
+        // 続きは読めなかっただけ。読んだ頁と続きの指定は残し、読み込み中の印だけ戻す。
+        set({ loadingMore: false });
         return;
       }
       if (outcome.reason === "StaleCursor") {
@@ -247,8 +292,14 @@ export const useCodexStateHistoryStore = create<CodexStateHistoryState>()((
   };
 });
 
-// 作品の切替（DB の開き直しを含む）で、前の作品の頁・カーソル・項目を捨てる。
-// 束縛の印は作品を開く経路が書く（切替の途中は空になる）。同じ印の再通知では捨てない。
+// 作品の切替で、前の作品の頁・カーソル・項目を捨てる。通知は作品が変わった時だけ来る
+// （同じ作品の再読込みでは来ない。I3-2 は項目の変更と画面を外す時に discard か open を呼ぶ）。
+subscribeCurrentProjectChange(() => {
+  useCodexStateHistoryStore.getState().discard();
+});
+
+// 作業場の切替（DB の開き直しを含む）でも捨てる。束縛の印は作品を開く経路が書く
+// （切替の途中は空になる）。同じ印の再通知では捨てない。
 let observedWorkspace = identityKey(getCurrentWorkspaceIdentity());
 subscribeCurrentWorkspaceIdentity((identity) => {
   const next = identityKey(identity);
