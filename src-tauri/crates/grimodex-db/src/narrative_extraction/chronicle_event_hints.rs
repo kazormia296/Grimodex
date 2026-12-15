@@ -44,6 +44,7 @@ WITH eligible AS MATERIALIZED (
                          THEN json_extract(r.payload_json, '$.title') END END)) AS origins
       FROM eligible a
       LEFT JOIN narrative_proposal_revisions r ON r.id = a.revision_id AND r.proposal_id = a.proposal_id
+     WHERE typeof(a.proposal_id) = 'text'
      GROUP BY a.event_id
 ), recent AS (
     SELECT * FROM eligible ORDER BY created_at DESC, id DESC LIMIT ?2
@@ -56,6 +57,7 @@ WITH eligible AS MATERIALIZED (
                                 THEN r.reconciliation_envelope_json END,
                            '$.effectiveMaterialBasis.evidenceSet') ev
      WHERE typeof(ev.key) = 'integer' -- array elements only
+       AND typeof(a.run_id) = 'text' -- a run id that is not text cannot name its quotes
        AND CASE WHEN ev.type = 'object' THEN
                 json_extract(ev.value, '$.sourceKey') GLOB 'project:scene:*'
                 AND json_type(ev.value, '$.quoteDigest') = 'text' END

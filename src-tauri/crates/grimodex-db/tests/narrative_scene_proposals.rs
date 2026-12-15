@@ -1044,6 +1044,129 @@ fn review_bundle_matches_scene_ranking_and_skips_broken_hint_rows() {
     );
 }
 
+// An import whose proposal set has a non-text run id: a copy of the peer's set
+// with the run id replaced by a BLOB. Its quote cannot be attributed to a run.
+fn seed_import_in_blob_run(
+    db: &Database,
+    id: &str,
+    peer: &str,
+    event: &str,
+    title: &str,
+    envelope: &str,
+) {
+    let (source, _) = proposal_titled(db, peer);
+    let set = format!("{id}-set");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO narrative_proposal_sets
+                (id,run_id,project_id,set_kind,status,summary_json,created_at,updated_at,version)
+             SELECT ?2,CAST(X'FF' AS BLOB),s.project_id,s.set_kind,s.status,s.summary_json,
+                    s.created_at,s.updated_at,s.version
+               FROM narrative_proposals p JOIN narrative_proposal_sets s ON s.id=p.proposal_set_id
+              WHERE p.id=?1",
+            [source.as_str(), set.as_str()],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_proposals
+                (id,proposal_set_id,proposal_key,kind,payload_json,current_revision_id,created_at,updated_at)
+             SELECT ?1,?2,?1,kind,'{}',?1,'1','1' FROM narrative_proposals WHERE id=?3",
+            [id, set.as_str(), source.as_str()],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_proposal_revisions
+                (id,proposal_id,revision_number,payload_json,reconciliation_envelope_json,created_at,created_by)
+             VALUES (?1,?1,1,?2,?3,'1','test')",
+            rusqlite::params![id, json!({ "title": title }).to_string(), envelope],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_apply_commits
+                (id,project_id,run_id,proposal_set_id,request_id,plan_digest,status,created_at)
+             SELECT ?1,s.project_id,s.run_id,s.id,?1,'digest','applied','1'
+               FROM narrative_proposals p JOIN narrative_proposal_sets s ON s.id=p.proposal_set_id
+              WHERE p.id=?1",
+            [id],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_proposal_applications
+                (id,commit_id,proposal_id,revision_id,applied_entity_kind,applied_entity_id,created_at)
+             VALUES (?1,?1,?1,?1,'event',?2,'1')",
+            [id, event],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_application_contributions
+                (id,project_id,application_id,commit_id,proposal_id,revision_id,
+                 target_object_identity,field_path,target_state,created_at)
+             SELECT ?1,project_id,?1,?1,?1,?1,?2,'title','unchanged','1'
+               FROM narrative_apply_commits WHERE id=?1",
+            [id, event],
+        )?;
+        Ok(())
+    })
+    .expect("seed an import in a run with a non-text id");
+}
+
+#[test]
+fn review_bundle_and_scene_keep_healthy_hints_beside_a_non_text_run_import() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let evidence = envelope(json!([signal_quote(&db)]));
+    insert_event(&db, fixture.project(), "d", SIGNAL);
+    seed_import_in_blob_run(
+        &db,
+        "blob-import",
+        OTHER_RUN,
+        "c",
+        "Bell rung in a damaged run",
+        &evidence,
+    );
+    let page = list(&db, fixture.project(), "mw-scene-1", None, None);
+    let item = item_titled(&page, SIGNAL);
+    let expected = json!([{"eventId": "d", "reasons": ["same-title"]}]);
+    assert_eq!(bundle_hints(&db, &fixture, item), expected);
+    assert_eq!(json!(item)["existingEvents"], expected);
+}
+
+#[test]
+fn review_bundle_and_scene_keep_healthy_hints_beside_a_non_text_decision() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let evidence = envelope(json!([signal_quote(&db)]));
+    insert_event(&db, fixture.project(), "c", SIGNAL);
+    insert_event(&db, fixture.project(), "d", SIGNAL);
+    seed_approved(
+        &db,
+        "blob-decision",
+        OTHER_RUN,
+        Some(&evidence),
+        r#"{"probableDuplicateChoice":"create-as-new","differentEventIds":["c"]}"#,
+    );
+    // While the answer is a valid, approved human Decision, it annotates `c`.
+    let page = list(&db, fixture.project(), "mw-scene-1", None, None);
+    let item = item_titled(&page, SIGNAL);
+    assert_eq!(
+        bundle_hints(&db, &fixture, item),
+        json!([
+            {"eventId": "c", "reasons": ["same-title", "previously-different"]},
+            {"eventId": "d", "reasons": ["same-title"]}
+        ])
+    );
+    // Once its JSON is a BLOB, the read skips that Decision and keeps both candidates.
+    execute_sql(
+        &db,
+        "UPDATE narrative_proposal_decisions
+            SET decision_json = CAST(X'FF' AS BLOB)
+          WHERE id = 'blob-decision'",
+    );
+    let page = list(&db, fixture.project(), "mw-scene-1", None, None);
+    let item = item_titled(&page, SIGNAL);
+    let expected = json!([
+        {"eventId": "c", "reasons": ["same-title"]},
+        {"eventId": "d", "reasons": ["same-title"]}
+    ]);
+    assert_eq!(bundle_hints(&db, &fixture, item), expected);
+    assert_eq!(json!(item)["existingEvents"], expected);
+}
+
 #[test]
 fn different_answer_keeps_valid_siblings_and_follows_same_after_shared_quote() {
     let fixture = Fixture::multi_window();
