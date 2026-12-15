@@ -2553,30 +2553,43 @@ describe("SceneInterpretationSection — 年表の候補の行（U4a）", () => 
     expect(listEvents).not.toHaveBeenCalled();
   });
 
-  it("never returns the titles of the previous Scene, not even in the render where the Scene changes", async () => {
-    listEvents.mockResolvedValueOnce([{ id: "e1", title: "古い題" }]);
-    const items = [item({ existingEvents: [hint("e1", ["same-title"])] })];
-    const seen: (ReadonlyMap<string, string> | null)[] = [];
-    const view = renderHook(
-      ({ sceneId }: { sceneId: string }) => {
-        const titles = useSceneEventTitles({
-          workspacePath: null,
-          projectId: "proj",
-          sceneId,
-          enabled: true,
-          items,
-        });
-        seen.push(titles);
-        return titles;
-      },
-      { initialProps: { sceneId: "s1" } },
-    );
-    await waitFor(() => expect(view.result.current?.get("e1")).toBe("古い題"));
-    // The new Scene's read never finishes: only the old titles could show.
-    listEvents.mockReturnValueOnce(deferred<unknown>().promise);
-    seen.length = 0;
-    view.rerender({ sceneId: "s2" });
-    expect(seen.length).toBeGreaterThan(0);
-    expect(seen.every((titles) => titles === null)).toBe(true);
-  });
+  const first = {
+    workspacePath: "/workspace-a",
+    projectId: "proj",
+    sceneId: "s1",
+  };
+  const changes: [string, Partial<typeof first>][] = [
+    ["Scene", { sceneId: "s2" }],
+    ["project", { projectId: "proj2" }],
+    ["workspace", { workspacePath: "/workspace-b" }],
+  ];
+  it.each(changes)(
+    "never returns the titles of the previous %s, not even in the render where it changes",
+    async (_name, change) => {
+      listEvents.mockResolvedValueOnce([{ id: "e1", title: "古い題" }]);
+      const items = [item({ existingEvents: [hint("e1", ["same-title"])] })];
+      const seen: (ReadonlyMap<string, string> | null)[] = [];
+      const view = renderHook(
+        (props: typeof first) => {
+          const titles = useSceneEventTitles({
+            ...props,
+            enabled: true,
+            items,
+          });
+          seen.push(titles);
+          return titles;
+        },
+        { initialProps: first },
+      );
+      await waitFor(() =>
+        expect(view.result.current?.get("e1")).toBe("古い題"),
+      );
+      // The read after the change never finishes: only the old titles could show.
+      listEvents.mockReturnValueOnce(deferred<unknown>().promise);
+      seen.length = 0;
+      view.rerender({ ...first, ...change });
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen.every((titles) => titles === null)).toBe(true);
+    },
+  );
 });
