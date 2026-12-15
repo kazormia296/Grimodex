@@ -177,6 +177,7 @@ impl StateChange {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract_string::CONTRACT_WHITESPACE_CODE_POINTS;
 
     #[test]
     fn scene_revision_validates_the_stored_timestamp_without_reformatting() {
@@ -267,5 +268,26 @@ mod tests {
         ] {
             assert!(Occurrence::from_verified_quote(facet, scene, quote, tag).is_err());
         }
+    }
+
+    #[test]
+    fn state_id_refuses_contract_whitespace_at_either_edge_or_alone() {
+        for code_point in CONTRACT_WHITESPACE_CODE_POINTS.iter().copied() {
+            let whitespace =
+                char::from_u32(code_point).expect("contract whitespace is a scalar value");
+            assert!(
+                !valid_state_id(&whitespace.to_string()),
+                "U+{code_point:04X} alone"
+            );
+            assert!(
+                !valid_state_id(&format!("{whitespace}c")),
+                "U+{code_point:04X} leading"
+            );
+            assert!(
+                !valid_state_id(&format!("c{whitespace}")),
+                "U+{code_point:04X} trailing"
+            );
+        }
+        assert!(valid_state_id("c"));
     }
 }
