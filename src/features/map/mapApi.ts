@@ -157,15 +157,12 @@ export type PromoteTargetType = "scene" | "note" | "snippet" | "codex";
 /** Sticky IDs that should enter edit mode immediately on first mount. */
 export const pendingAutoFocusIds = new Set<string>();
 
-/**
- * UserEdge IDs (without "user:" prefix) that should auto-open the inline
- * label editor for the given field. Consumed by InlineLabel on the next
- * render and immediately cleared. Used by EdgeContextMenu「ラベル編集」.
- */
-export const pendingEdgeLabelEdits = new Map<
-  string,
-  "forwardLabel" | "backwardLabel"
->();
+export interface EdgeLabelEditRequest {
+  field: "forwardLabel" | "backwardLabel";
+}
+
+/** 「user:」を除いた線の ID。選択ごとに別のオブジェクトを置き、同一性で消費する。 */
+export const pendingEdgeLabelEdits = new Map<string, EdgeLabelEditRequest>();
 
 // ── Board ──────────────────────────────────────────────────────────────────
 

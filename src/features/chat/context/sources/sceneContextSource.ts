@@ -174,6 +174,10 @@ export interface SceneContextSourceDeps extends CodexContextReadDeps {
   loadMapBoardMarkdown: (
     request: SceneTurnContextRequest,
     entries: CodexNameLookupEntry[],
+    visibility: {
+      effectiveIndexEntries: readonly CodexContextIndexEntry[];
+      excludedAutoIds: ReadonlySet<string>;
+    },
     exposure?: InjectionExposureEvidence,
   ) => Promise<string | undefined>;
   buildChronicleSnapshot: (input: {
@@ -1133,6 +1137,7 @@ export async function collectSceneContext(
         deps.loadMapBoardMarkdown(
           request,
           mapIdentityEligibleIndexEntries,
+          { effectiveIndexEntries, excludedAutoIds },
           AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
         ),
       undefined,
