@@ -44,7 +44,7 @@ const TARGET = {
 };
 const KEY = chatInputDraftKey(TARGET);
 
-function renderInput(onSend: () => Promise<boolean>) {
+function renderInput(onSend: React.ComponentProps<typeof ChatInput>["onSend"]) {
   const editorRef =
     createRef<Editor | null>() as MutableRefObject<Editor | null>;
   const input = (disabled: boolean) => (
@@ -205,6 +205,28 @@ describe("ChatInput の書きかけの保存", () => {
       commandId: "brainstorm",
     });
     expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("CLI の通知が送信受付の処理より先のときの状態", async () => {
+    const { editor } = renderInput(async (_, options) => {
+      if (
+        options &&
+        "_onCliNoResponse" in options &&
+        typeof options._onCliNoResponse === "function"
+      )
+        options._onCliNoResponse("s1");
+      return true;
+    });
+    act(() => {
+      editor().commands.insertContent("質問A");
+      vi.advanceTimersByTime(CHAT_INPUT_DRAFT_DEBOUNCE_MS);
+    });
+    const draft = readChatInputDraft(KEY);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("chat-send"));
+    });
+    expect(editor().getText()).toBe("質問A");
+    expect(readChatInputDraft(KEY)).toEqual(draft);
   });
 
   it("送信が受け付けられたら保存を消す", async () => {
