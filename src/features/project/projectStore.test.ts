@@ -13,6 +13,11 @@ import {
   useProjectStore,
 } from "./projectStore";
 import { projectCreateOptions } from "./projectCreateRow";
+import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import {
+  captureProseOwner,
+  createProseAdmission,
+} from "@/features/agent-writes/proseAdmission";
 import { PROJECT_ID } from "./constants";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
@@ -64,6 +69,7 @@ const backgroundH = vi.hoisted(() => ({
 }));
 
 const projectToastH = vi.hoisted(() => ({
+  info: vi.fn(),
   error: vi.fn(),
   warning: vi.fn(),
   dismiss: vi.fn(),
@@ -505,6 +511,169 @@ describe("useProjectStore", () => {
       } finally {
         listProjectsSpy.mockRestore();
       }
+    });
+  });
+
+  describe("Project publication", () => {
+    const state = useProjectStore.getState;
+
+    beforeEach(async () => {
+      setCurrentWorkspaceIdentity({ path: "/workspace", openRevision: 1 });
+      const now = new Date().toISOString();
+      await db.insert(projects).values({
+        id: "proj-b",
+        title: "B",
+        createdAt: now,
+        updatedAt: now,
+      });
+    });
+
+    it("publishes the id and revision together, including same-id reloads and A → B → A", async () => {
+      const { revision } = state().projectPublication;
+      const snapshots: unknown[] = [];
+      const unsubscribe = useProjectStore.subscribe((next, prev) => {
+        if (
+          next.currentProjectId !== prev.currentProjectId ||
+          next.projectPublication !== prev.projectPublication
+        ) {
+          snapshots.push([next.currentProjectId, next.projectPublication]);
+        }
+      });
+      try {
+        for (const id of [PROJECT_ID, PROJECT_ID, "proj-b", PROJECT_ID]) {
+          await state().loadProject(id);
+        }
+      } finally {
+        unsubscribe();
+      }
+      expect(snapshots).toEqual([
+        [PROJECT_ID, { projectId: PROJECT_ID, revision: revision + 1 }],
+        [PROJECT_ID, { projectId: PROJECT_ID, revision: revision + 2 }],
+        ["proj-b", { projectId: "proj-b", revision: revision + 3 }],
+        [PROJECT_ID, { projectId: PROJECT_ID, revision: revision + 4 }],
+      ]);
+    });
+
+    it("never admits the provisional id, even when reopening the same Project", async () => {
+      mockedGetSetting.mockResolvedValue(PROJECT_ID);
+      await state().initCurrentProject();
+      expect(captureProseOwner()).toBeNull();
+      await state().loadProject(PROJECT_ID);
+      const owner = captureProseOwner()!;
+      expect(owner.projectId).toBe(PROJECT_ID);
+      const admission = createProseAdmission();
+      const wait = admission.admit(owner, "scene", "id")!;
+      const read = admission.beginRead(owner, { kind: "project" })!;
+      setCurrentWorkspaceIdentity(null);
+      expect(captureProseOwner()).toBeNull();
+      setCurrentWorkspaceIdentity({
+        path: owner.path,
+        openRevision: owner.openRevision,
+      });
+      await state().initCurrentProject();
+      expect(state().currentProjectId).toBe(PROJECT_ID);
+      expect(state().projectPublication.revision).toBe(owner.publication);
+      expect(captureProseOwner()).toBeNull();
+      expect(admission.admit(owner, "scene", "id")).toBeUndefined();
+      await state().loadProject(PROJECT_ID);
+      expect(captureProseOwner()?.publication).toBe(owner.publication + 1);
+      expect(admission.admit(owner, "scene", "id")).toBeUndefined();
+      expect(admission.beginRead(owner, { kind: "project" })).toBeUndefined();
+      expect(admission.reads()).toEqual([]);
+      expect(admission.select(() => true)).toBeUndefined();
+      const fresh = admission.admit(captureProseOwner()!, "scene", "id");
+      admission.discardStale();
+      expect(admission.endRead(read)).toBe(false);
+      expect(admission.release(wait)).toBe(false);
+      expect(admission.select(() => true)).toBe(fresh);
+    });
+
+    it("keeps the publication while loading, on preparation failure and on a superseded commit", async () => {
+      await state().loadProject(PROJECT_ID);
+      const published = state().projectPublication;
+      mockedReload.mockRejectedValueOnce(new Error("preparation failed"));
+      await expect(state().loadProject("proj-b")).rejects.toThrow(
+        "preparation failed",
+      );
+      expect(state().projectPublication).toBe(published);
+
+      const started = deferred<void>();
+      const finish = deferred<void>();
+      let result: boolean | void = undefined;
+      mockedReload.mockImplementationOnce(async (_, commit) => {
+        started.resolve();
+        await finish.promise;
+        result = commit?.();
+        return { cancelled: true, degraded: [] };
+      });
+      const stale = state().loadProject("proj-b");
+      try {
+        await started.promise;
+        expect(state().projectLoadStatus).toBe("loading");
+        expect(state().projectPublication).toBe(published);
+        await expect(state().loadProject("missing")).rejects.toThrow(
+          "Project not found",
+        );
+      } finally {
+        finish.resolve();
+        await stale;
+      }
+      expect(result).toBe(false);
+      expect(state().projectPublication).toBe(published);
+    });
+
+    it("retains admission across Inline AI and strict quiescence vetoes", async () => {
+      await state().loadProject(PROJECT_ID);
+      const published = state().projectPublication;
+      const admission = createProseAdmission();
+      const owner = captureProseOwner()!;
+      const wait = admission.admit(owner, "scene", "id");
+      const read = admission.beginRead(owner, { kind: "project" });
+      useInlineAiStore.setState({ status: "generating" });
+      try {
+        await state().loadProject("proj-b");
+      } finally {
+        useInlineAiStore.setState({ status: "idle" });
+      }
+      expect(state().projectPublication).toBe(published);
+      const unregister = registerQuiescenceProvider({
+        id: createQuiescenceProviderId("publication-veto"),
+        stage: "autosave",
+        flush: async () => {
+          throw new Error("save failed");
+        },
+      });
+      try {
+        await expect(state().loadProject("proj-b")).rejects.toThrow(
+          "save failed",
+        );
+      } finally {
+        unregister();
+      }
+      expect(state().projectPublication).toBe(published);
+      admission.discardStale();
+      expect(admission.select(() => true)).toBe(wait);
+      expect(admission.reads()).toEqual([read]);
+    });
+
+    it("counts both the failed switch's commit and the rollback publication", async () => {
+      await state().loadProject(PROJECT_ID);
+      const { revision } = state().projectPublication;
+      mockedReload.mockImplementationOnce(async (_, commit) => {
+        expect(commit?.()).toBe(true);
+        expect(state().projectPublication).toEqual({
+          projectId: "proj-b",
+          revision: revision + 1,
+        });
+        throw new Error("after commit");
+      });
+      await expect(state().loadProject("proj-b")).rejects.toThrow(
+        "after commit",
+      );
+      expect(state().projectPublication).toEqual({
+        projectId: PROJECT_ID,
+        revision: revision + 2,
+      });
     });
   });
 
