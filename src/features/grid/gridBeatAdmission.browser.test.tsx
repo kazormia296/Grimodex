@@ -635,6 +635,21 @@ for (const confirm of ["Enter", "blur", "静止"]) {
   );
 }
 
+it("保存の途中で取消して開き直した再編集は、先の保存が成功した後の保存も拒まない", async () => {
+  const view = grid(false);
+  const first = await view.edit("new1");
+  const end = holdWrite(false);
+  press(first, "Enter");
+  await waitFor(() => expect(writes).toHaveBeenCalledOnce());
+  press(first, "Escape");
+  const again = await view.edit("new2");
+  press(again, "Enter");
+  await end();
+  await waitFor(() =>
+    expect(JSON.parse(row().unplacedBeatsDoc)[0].content[0].text).toBe("new2"),
+  );
+});
+
 it("旧取消の失敗で再編集分と別欄の印を外さない", async () => {
   const a = grid(false);
   const old = await a.edit("first");
