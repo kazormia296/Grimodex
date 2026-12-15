@@ -492,7 +492,8 @@ describe.each(["central", "linear"] as const)("%s", (mode) => {
       expect(add()).toBeDisabled();
       if (action === "閉じる") view.unmount();
       else if (action === "場面変更") {
-        vi.spyOn(treeApi, "loadSceneFull").mockResolvedValueOnce({
+        // 切替先の場面は、editor を作り直す分も含めて何度読まれても同じ内容を返す。
+        vi.spyOn(treeApi, "loadSceneFull").mockResolvedValue({
           ...db.row,
           content: doc("other body"),
         });
@@ -647,6 +648,8 @@ it("通しの読込み中に作品切替が先に始まったら、生成応答�
 it("同じ欄で場面を往復しても生成中の表示とボタンは場面ごとに切り替わる", async () => {
   const a = generationResponse();
   const b = generationResponse();
+  // 生成の前の「AI から除外か」の確認は、模擬の DB に無い別の場面では読めないので、読める場面として返す。
+  vi.spyOn(treeApi, "getNode").mockResolvedValue(undefined);
   const send = vi
     .spyOn(stream, "streamInlineAiText")
     .mockReturnValueOnce(a.response)
