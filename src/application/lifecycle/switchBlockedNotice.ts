@@ -36,16 +36,19 @@ export function beginSwitchAttempt(): number {
   return attempt;
 }
 
+// 操作を付ける知らせ（関数）、Matrix の稿が残るため操作を外して常駐させる知らせ（"matrix-held"）、
+// 文だけの知らせ（undefined）のどれにするかを決める。
+type Prepared = (() => Promise<void>) | "matrix-held";
+
 function prepareAction(
   error: unknown,
   retry: () => Promise<unknown> | void,
   attempt: number,
-) {
+): Prepared | undefined {
   try {
     if (
       attempt !== sequence ||
-      !(error instanceof Error && error.name === "StrictQuiescenceError") ||
-      hasUnresolvedMatrixBeatDrafts()
+      !(error instanceof Error && error.name === "StrictQuiescenceError")
     )
       return;
     const binding = getWorkspaceBindingRevision();
@@ -53,6 +56,8 @@ function prepareAction(
     const revision = getDraftRevision();
     const snapshot = captureSwitchDrafts();
     if (!snapshot) return;
+    // ほかに書き出せる稿があるときだけ、Matrix の稿を理由に操作を外して常駐させる。
+    if (hasUnresolvedMatrixBeatDrafts()) return "matrix-held";
     const current = () => {
       try {
         return (
@@ -77,15 +82,16 @@ function prepareAction(
         });
         if (!path || !current()) return;
       } catch {
-        if (attempt === sequence)
-          toast.error(i18next.t("closeSaveFailure.exportFailed"));
+        // 新しい試みが始まっていても、書き出しの失敗は知らせる（破棄と再試行はしない）。
+        toast.error(i18next.t("closeSaveFailure.exportFailed"));
         return;
       }
       discardCloseDrafts();
       await retry();
     };
   } catch {
-    // 写しが読めないときも切替を拒んだ知らせは出す。
+    // 写しが読めないときも切替を拒んだ知らせは出す（操作は付けない）。Matrix の稿があるときも、
+    // ほかに書き出せる稿の有無が分からないので、文だけを出す。
     return;
   }
 }
@@ -93,6 +99,8 @@ function prepareAction(
 /**
  * 作品・作業場の切替が、未保存の分の静止で拒まれた時の知らせ。書き出せる分があれば、終了の画面と
  * 同じ順（書き出し → 破棄）で、切替をやり直す操作を付ける。操作がある間は自動で消えない。
+ * Matrix の未確定の稿が残るときは、書き出して破棄の操作を外し、操作なしで常駐させる。
+ * どちらの知らせも、次の切替の試みで消える。
  */
 export function notifySwitchFailure(
   error: unknown,
@@ -100,13 +108,18 @@ export function notifySwitchFailure(
   retry: () => Promise<unknown> | void,
   attempt = beginSwitchAttempt(),
 ): void {
-  const action = prepareAction(error, retry, attempt);
-  if (!action) {
+  const prepared = prepareAction(error, retry, attempt);
+  if (!prepared) {
     toast.error(message);
     return;
   }
-  pendingAction = action;
   shownNoticeId = `switch-blocked-by-unsaved:${attempt}`;
+  if (prepared === "matrix-held") {
+    pendingAction = undefined;
+    toast.error(message, { id: shownNoticeId, duration: Infinity });
+    return;
+  }
+  pendingAction = prepared;
   toast.error(message, {
     id: shownNoticeId,
     duration: Infinity,

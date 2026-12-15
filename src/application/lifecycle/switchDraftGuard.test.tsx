@@ -46,6 +46,8 @@ vi.mock(import("@/lib/tauri"), async (original) => ({
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const notices = vi.mocked(toast.error);
+const dismissNotice = vi.mocked(toast.dismiss);
+const noticeIdPattern = /^switch-blocked-by-unsaved:\d+$/;
 const save = vi.mocked(saveTextFile);
 const field = "matrix";
 const instance = createEditorInstanceId();
@@ -199,7 +201,16 @@ describe.each(["作品", "作業場"])("%s切替の稿の保護", (route) => {
         finish?.();
         await saving;
       }
-      expect(notices).toHaveBeenCalledExactlyOnceWith(message());
+      if (when === "単独") {
+        expect(notices).toHaveBeenCalledExactlyOnceWith(message());
+      } else {
+        // ほかに書き出せる稿が残るので、操作を外して常駐させる（次の試みで消える）。
+        expect(notices).toHaveBeenCalledExactlyOnceWith(message(), {
+          id: expect.stringMatching(noticeIdPattern),
+          duration: Infinity,
+        });
+        expect(notices.mock.lastCall?.[1]).not.toHaveProperty("action");
+      }
       expect(getBeatDraft(field)).toBe(draft);
       expect(draft.text).toBe(when === "変換中" ? "" : "ビート");
       expect(hasUnresolvedEditorChanges()).toBe(true);
@@ -410,6 +421,50 @@ describe.each(["作品", "作業場"])("%s切替の稿の保護", (route) => {
       "C",
       "C",
     ]);
+  });
+
+  it("Matrix と書き出せる稿が混在する知らせは、次の試みで消す", async () => {
+    editMatrix();
+    await start();
+    const id = notices.mock.lastCall?.[1]?.id;
+    expect(id).toEqual(expect.stringMatching(noticeIdPattern));
+    expect(dismissNotice).not.toHaveBeenCalledWith(id);
+    await start("C");
+    expect(dismissNotice).toHaveBeenCalledWith(id);
+  });
+
+  it("Matrix があって写しが読めなくても、例外を出さず操作なしの文だけを知らせる", async () => {
+    editMatrix();
+    recovery.mockImplementation(() => {
+      throw Error();
+    });
+    await start();
+    expect(notices).toHaveBeenCalledExactlyOnceWith(message());
+    await preserved();
+  });
+
+  it("保存の dialog を待つ間に新しい試みが始まり書き出しが失敗しても、失敗の知らせを出す", async () => {
+    await start();
+    const click = action();
+    let fail!: (error: Error) => void;
+    save.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((_, reject) => {
+          fail = reject;
+        }),
+    );
+    click();
+    await start("C");
+    fail(Error("書き出し失敗"));
+    await vi.waitFor(() =>
+      expect(notices).toHaveBeenLastCalledWith(
+        i18next.t("closeSaveFailure.exportFailed"),
+      ),
+    );
+    expect(notices).toHaveBeenCalledTimes(3);
+    expect(close.discardCloseDrafts).not.toHaveBeenCalled();
+    expect(discard).not.toHaveBeenCalled();
+    expect(attempt).toHaveBeenCalledTimes(2);
   });
 });
 
