@@ -1092,6 +1092,8 @@ pub mod snippet_writes;
 // 履歴の行変換、取引内の照合、項目内の読取り。呼び出し（IPC）は未接続。
 #[cfg_attr(not(test), allow(dead_code))]
 mod state_history;
+pub use state_history::{codex_state_history_list, StateHistoryListError};
+pub use state_history::STATE_HISTORY_MAX_CURSOR_BYTES;
 pub mod structure_health;
 pub mod timelapse;
 pub mod trash_bin;
