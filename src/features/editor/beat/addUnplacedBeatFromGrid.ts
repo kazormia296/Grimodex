@@ -13,6 +13,33 @@ function hasHydratedScene(sceneId: string): boolean {
   );
 }
 
+/** 保存の失敗では保存前の列へ戻し、待ちの間に増えた行は末尾に残す。 */
+export function revertGridBeat(
+  sceneId: string,
+  beatId: string,
+  prevBeats: UnplacedBeat[],
+): void {
+  const current: unknown = useUnplacedBeatsStore.getState().sceneBeats[sceneId];
+  // 作品の切替で置き場を消した後は、戻す先が無い。
+  if (current === undefined) return;
+  const known = new Set(prevBeats.map((beat) => beat.id)).add(beatId);
+  const added = Array.isArray(current)
+    ? (current as UnplacedBeat[]).filter(
+        (beat) =>
+          beat?.id &&
+          !known.has(beat.id) &&
+          // content が無い行（本文から外した空のビート）は、表示を作るときに読み飛ばされ投げないので残す。
+          // 配列に null の要素がある行や配列でない content の行は、表示を作るときに投げる。受け手が
+          // 戻しの中で投げると保存の例外を覆うので残さない。
+          (beat.content == null ||
+            (Array.isArray(beat.content) && beat.content.every(Boolean))),
+      )
+    : [];
+  useUnplacedBeatsStore
+    .getState()
+    .setBeats(sceneId, added.length ? [...prevBeats, ...added] : prevBeats);
+}
+
 /**
  * Resolve the full Beat aggregate before opening Grid's local add editor.
  *
@@ -82,6 +109,9 @@ export async function saveUnplacedBeatDraftFromGrid(
     const prevBeats = store.getBeats(sceneId);
     const trimmed = text.trim();
     const existing = prevBeats.find((beat) => beat.id === beatId);
+    if (prevBeats.filter((beat) => beat.id === beatId).length > 1) {
+      throw new Error(`Grid Beat edit target is unavailable: ${beatId}`);
+    }
 
     if (!trimmed) {
       if (!existing) return;
@@ -102,18 +132,17 @@ export async function saveUnplacedBeatDraftFromGrid(
 
     const unplacedBeatsDoc = JSON.stringify(store.getBeats(sceneId));
     let unplacedBeatPreview: string | null;
+    let unplacedBeatIds: string[] | undefined;
     let contentVersion: number;
     try {
-      ({ unplacedBeatPreview, contentVersion } = await saveSceneBeatsOnly(
-        sceneId,
-        {
+      ({ unplacedBeatPreview, unplacedBeatIds, contentVersion } =
+        await saveSceneBeatsOnly(sceneId, {
           unplacedBeatsDoc,
           projectId: writeSnapshot.projectId,
           baseVersion: writeSnapshot.baseVersion,
-        },
-      ));
+        }));
     } catch (error) {
-      store.setBeats(sceneId, prevBeats);
+      revertGridBeat(sceneId, beatId, prevBeats);
       throw error;
     }
     handOffSceneVersion(sceneId, {
@@ -121,8 +150,9 @@ export async function saveUnplacedBeatDraftFromGrid(
       to: contentVersion,
       unplacedBeatsDoc,
     });
-    useTreeStore
-      .getState()
-      .setNodePreview(sceneId, { unplaced: unplacedBeatPreview });
+    useTreeStore.getState().setNodePreview(sceneId, {
+      unplaced: unplacedBeatPreview,
+      unplacedBeatIds,
+    });
   });
 }

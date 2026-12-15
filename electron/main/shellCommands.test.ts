@@ -570,6 +570,25 @@ describe("fs ブリッジ（ダイアログ許可制スコープ — fsScope.ts�
 });
 
 describe("windowControl", () => {
+  it("番号なしの偽の続行・余分な引数・未登録文書を新規 close に読み替えない", async () => {
+    const close = vi.fn();
+    fromWebContentsMock.mockReturnValue({ close });
+    for (const args of [
+      [],
+      [null],
+      [{ phase: "continue", discard: true }],
+      [{ phase: "continue", requestId: 1, discard: true }, false],
+    ]) {
+      const env = await invokeBridge(
+        IPC.windowControl,
+        { sender: {} },
+        "close",
+        ...args,
+      );
+      expect(env.ok).toBe(false);
+    }
+    expect(close).not.toHaveBeenCalled();
+  });
   it("isMaximized は送信元窓の状態を返す", async () => {
     fromWebContentsMock.mockReturnValue({ isMaximized: () => true });
     const env = await invokeBridge(

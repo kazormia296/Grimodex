@@ -188,7 +188,15 @@ describe("AdaptiveWorkspaceShell", () => {
           ),
           codex: (
             <PhoneCodexNavigator
-              entries={[{ id: "aoi", name: "葵", type: "character" }]}
+              entries={[
+                {
+                  id: "aoi",
+                  name: "葵",
+                  type: "character",
+                  version: 1,
+                  summary: null,
+                },
+              ]}
             />
           ),
           ai: <PhoneChatSurface messages={[]} onSend={vi.fn()} />,

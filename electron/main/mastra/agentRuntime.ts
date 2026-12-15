@@ -248,6 +248,7 @@ async function createAgent(
   model: ConstructorParameters<typeof Agent>[0]["model"],
   instructions: string,
   logger: MastraLogger,
+  providerIdsBySdkId: Map<string, string>,
   tools?: ReturnType<typeof createMastraAgentTools>,
   memoryInput?: MastraAgentTurnInput["memory"],
   assertMessagesCanBeSaved?: () => void,
@@ -276,6 +277,7 @@ async function createAgent(
             onUnavailable: memoryInput.onHistoryUnavailable,
           }
         : undefined,
+      providerIdsBySdkId,
     );
     const resource = await storage.getProjectResource();
     const thread =
@@ -442,6 +444,7 @@ function createRuntime(
       const memory = input.memory;
       if (fixtureHistory && memory)
         throw new Error("MASTRA_AGENT_REENTRY_PROBE_MEMORY_FORBIDDEN");
+      const providerIdsBySdkId = new Map<string, string>();
       const steps =
         memory?.durableRun &&
         createDurableMemorySteps(
@@ -452,6 +455,7 @@ function createRuntime(
             chatSessionId: memory.chatSessionId,
           },
           input.signal,
+          providerIdsBySdkId,
         );
       const bindings = input.bindings ?? [];
       const bindingNames = bindings.map(({ name }) => name);
@@ -507,11 +511,9 @@ function createRuntime(
                   })
                 : prepared.request;
             };
-      const providerIdsBySdkId = memory ? undefined : new Map<string, string>();
-      const history =
-        fixtureHistory && providerIdsBySdkId
-          ? aliasRestoredHistory(fixtureHistory, providerIdsBySdkId)
-          : undefined;
+      const history = fixtureHistory
+        ? aliasRestoredHistory(fixtureHistory, providerIdsBySdkId)
+        : undefined;
       const tools =
         bindings.length > 0
           ? createMastraAgentTools({
@@ -562,6 +564,7 @@ function createRuntime(
         model,
         input.instructions,
         logger,
+        providerIdsBySdkId,
         tools,
         input.memory,
         steps?.assertReady,

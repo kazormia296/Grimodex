@@ -13,6 +13,7 @@ import {
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { createUnplacedBeatExtensions } from "@/features/editor/beat/createUnplacedBeatExtensions";
 import { placeBeatAtEnd } from "@/features/editor/beat/beatOperations";
+import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
 import { generateBeatOnce } from "@/features/editor/beat/generateBeatOnce";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { BEAT_TYPES } from "@/features/editor/beat/beatTypes";
@@ -259,13 +260,16 @@ export function UnplacedBeatItem({
   );
 
   const handlePlaceAtEnd = useCallback(() => {
-    if (mainEditor) placeBeatAtEnd(mainEditor, sceneId, beat);
+    // Grid の保存中の仮の文を本文へ持ち出さない（失敗した時に戻せなくなる）。
+    if (mainEditor && !isGridBeatMutationRunning(sceneId))
+      placeBeatAtEnd(mainEditor, sceneId, beat);
     setMenuOpen(false);
   }, [mainEditor, sceneId, beat]);
 
   const handlePlaceAtEndAndGenerate = useCallback(() => {
     setMenuOpen(false);
-    if (!mainEditor || !placeBeatAtEnd(mainEditor, sceneId, beat)) return;
+    if (!mainEditor || isGridBeatMutationRunning(sceneId)) return;
+    if (!placeBeatAtEnd(mainEditor, sceneId, beat)) return;
     void generateBeatOnce(mainEditor, beat.id, sceneId);
   }, [mainEditor, sceneId, beat]);
 

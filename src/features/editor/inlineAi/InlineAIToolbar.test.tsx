@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { useRef } from "react";
+import { Editor } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
 import {
   act,
   render,
@@ -21,6 +23,7 @@ import {
 // ここでは可視性/owner ゲート/error 出口/キーバインドのロジックだけを検証する。
 
 function Harness({
+  editor,
   isOwner = true,
   onAccept = () => {},
   onReject = () => {},
@@ -28,6 +31,7 @@ function Harness({
   onDefer,
   applying,
 }: {
+  editor?: Editor;
   isOwner?: boolean;
   onAccept?: () => void;
   onReject?: () => void;
@@ -40,6 +44,7 @@ function Harness({
     <>
       <div ref={ref} data-testid="anchor" />
       <InlineAIToolbar
+        editor={editor}
         onAccept={onAccept}
         onReject={onReject}
         onRetry={onRetry}
@@ -204,6 +209,102 @@ describe("InlineAIToolbar profile activation terminal (DA-2 D-10 (a))", () => {
     expect(screen.getByRole("status").textContent).toContain(
       i18next.t("inlineAi.generateFailed"),
     );
+  });
+});
+
+describe("専用の本文提案のキー", () => {
+  let editor: Editor;
+  const onAccept = vi.fn();
+  const onReject = vi.fn();
+  beforeEach(() => {
+    onAccept.mockClear();
+    onReject.mockClear();
+    editor = new Editor({ extensions: [StarterKit] });
+    document.body.append(editor.view.dom);
+    useInlineAiStore.setState({
+      status: "diffShown",
+      activeEditor: editor,
+      sessionId: "session",
+      projectionKey: "projection",
+      stagingId: "p",
+    });
+  });
+  afterEach(() => editor.destroy());
+
+  function show() {
+    render(<Harness {...{ editor, onAccept, onReject }} />);
+    editor.view.dom.focus();
+    expect(document.activeElement).toBe(editor.view.dom);
+    return screen.getByRole("button", { name: /^反映/ });
+  }
+
+  it.each([
+    ["p", { stagingId: "q" }],
+    ["p", { sessionId: "next" }],
+    ["p", { projectionKey: "other" }],
+    ["p", { activeEditor: null }],
+    ["p", { status: "generating" }],
+    ["p", { stagingId: null }],
+    [null, { stagingId: "q" }],
+  ] as const)(
+    "差分の切替中は旧 listener が操作しない: %s → %j",
+    (stagingId, next) => {
+      useInlineAiStore.setState({ stagingId });
+      show();
+      act(() => {
+        useInlineAiStore.setState(next);
+        fireEvent.keyDown(editor.view.dom, { key: "Tab" });
+        fireEvent.keyDown(editor.view.dom, { key: "Escape" });
+      });
+      expect(onAccept).not.toHaveBeenCalled();
+      expect(onReject).not.toHaveBeenCalled();
+    },
+  );
+
+  it("本文と toolbar に入力先が分かれたキーは奪わない", () => {
+    const button = show();
+    expect(fireEvent.keyDown(button, { key: "Escape" })).toBe(true);
+    button.focus();
+    expect(fireEvent.keyDown(editor.view.dom, { key: "Tab" })).toBe(true);
+    expect(onAccept).not.toHaveBeenCalled();
+    expect(onReject).not.toHaveBeenCalled();
+  });
+
+  it("view を確認できない間は toolbar の Escape も使わない", () => {
+    const button = show();
+    button.focus();
+    const view = vi.spyOn(editor, "view", "get").mockImplementation(() => {
+      throw new Error("view not mounted");
+    });
+    try {
+      expect(fireEvent.keyDown(button, { key: "Escape" })).toBe(true);
+      expect(onReject).not.toHaveBeenCalled();
+    } finally {
+      view.mockRestore();
+    }
+  });
+
+  it("修飾・リピート・処理済み・確認画面・破棄済みのキーを使わない", () => {
+    const button = show();
+    button.focus();
+    for (const flag of ["altKey", "ctrlKey", "metaKey", "shiftKey", "repeat"]) {
+      expect(fireEvent.keyDown(button, { key: "Escape", [flag]: true })).toBe(
+        true,
+      );
+    }
+    const event = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    });
+    event.preventDefault();
+    fireEvent(button, event);
+    button.setAttribute("data-blocking-confirm", "app-close");
+    expect(fireEvent.keyDown(button, { key: "Escape" })).toBe(true);
+    button.removeAttribute("data-blocking-confirm");
+    editor.destroy();
+    expect(fireEvent.keyDown(button, { key: "Escape" })).toBe(true);
+    expect(onReject).not.toHaveBeenCalled();
   });
 });
 

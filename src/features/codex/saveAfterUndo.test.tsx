@@ -11,7 +11,7 @@ import {
   within,
 } from "@testing-library/react";
 import { getTableColumns, getTableName } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Editor } from "@tiptap/core";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -39,6 +39,20 @@ import {
   projects,
   projectSettings,
 } from "@/db/schema";
+import {
+  acquireQuiescenceLease,
+  isQuiescenceLeaseActive,
+} from "@/application/lifecycle/quiescenceLease";
+import {
+  captureAiAuditExportIdentity,
+  runAiAuditExportBoundary,
+} from "@/features/ai-audit/exportBoundary";
+import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
+import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelapse/genesisQuiescence";
+import { AdaptiveWorkspaceShell } from "@/features/layout/adaptive/AdaptiveWorkspaceShell";
+import { ConnectedMobileWorkspaceSurface } from "@/features/layout/adaptive/MobileWorkspaceSurfaces";
+import { useCompactNavigationStore } from "@/features/layout/adaptive/compactNavigationStore";
+import { getCodexEntry } from "./api";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -87,6 +101,7 @@ type Append = { opType: string; entityId: string; payload: string };
 let log: Write[];
 let previousToasts: Set<ReturnType<typeof toast.getHistory>[number]>;
 let afterWrite: (() => void) | undefined;
+let holdRead: Promise<void> | undefined;
 let holdReply: Promise<void> | undefined;
 let summaryReply: Promise<string> | undefined;
 let summaryRequests: number;
@@ -267,6 +282,12 @@ beforeEach(async () => {
           try {
             const statement = db.prepare(args?.sql ?? "");
             const params = args?.params ?? [];
+            if (holdRead && args?.sql?.includes('from "codex_entries"')) {
+              expect(params).toEqual([entry.id, projectId]);
+              const wait = holdRead;
+              holdRead = undefined;
+              await wait;
+            }
             if (statement.columns().length)
               return ok({ rows: statement.all(...params) });
             statement.run(...params);
@@ -749,6 +770,193 @@ it.each([
   },
 );
 
+const reasons = [
+  "project-load",
+  "workspace-open",
+  "window-close",
+  "audit-export",
+] as const;
+describe.each(reasons)("狭い画面の Codex 保存と静止: %s", (reason) => {
+  const button = (key: string) => screen.getByRole("button", { name: t(key) });
+  const save = "mobileWorkspace.surfaces.codex.save";
+  const keep = "externalWrite.keepMine";
+  const sent = { summary: ` ${draft} ` };
+  const conflict = { base: entry.version, ok: false, sent };
+  let pause: ReturnType<typeof deferred<void>>;
+
+  beforeEach(async () => {
+    pause = deferred<void>();
+    vi.stubGlobal("innerWidth", 390);
+    useCompactNavigationStore.getState().openSurface("codex");
+    const codex = (
+      <ConnectedMobileWorkspaceSurface
+        surface="codex"
+        onOpenSettings={vi.fn()}
+      />
+    );
+    render(<AdaptiveWorkspaceShell editor={null} mobileSurfaces={{ codex }} />);
+    await click(await screen.findByRole("button", { name: /Entry One/ }));
+    const field = screen.getByRole("textbox");
+    fireEvent.change(field, { target: { value: ` ${draft} ` } });
+  });
+
+  afterEach(async () => {
+    holdRead = undefined;
+    await act(async () => {
+      pause.resolve();
+      useCompactNavigationStore.getState().reset();
+    });
+    vi.unstubAllGlobals();
+  });
+
+  async function pauseSelect(key: string) {
+    holdRead = pause.promise;
+    await click(button(key));
+    expect(holdRead).toBeUndefined();
+    expect(log).toEqual(key === keep ? [conflict] : []);
+  }
+
+  function widen() {
+    vi.stubGlobal("innerWidth", 720);
+    fireEvent(window, new Event("resize"));
+    expect(screen.queryByRole("textbox")).toBeNull();
+  }
+
+  if (reason === "audit-export") {
+    it("保存の最初の SELECT 中に欄を外して監査の書き出しを始めても一度書く", async () => {
+      await pauseSelect(save);
+      widen();
+      await act(async () => {
+        const identity = captureAiAuditExportIdentity(projectId);
+        // 更新後の再取得が閉じられ、書き出し自体は断られてもよい。
+        const audit = Promise.allSettled([
+          runAiAuditExportBoundary(identity, async () => {}),
+        ]);
+        try {
+          await waitFor(() =>
+            expect(isQuiescenceLeaseActive(reason)).toBe(true),
+          );
+        } finally {
+          pause.resolve();
+          await audit;
+        }
+      });
+      expect(isQuiescenceLeaseActive(reason)).toBe(false);
+      expect(log).toEqual([{ base: entry.version, ok: true, sent }]);
+      expect(row()).toMatchObject({
+        type: entry.type,
+        ...sent,
+        version: entry.version + 1,
+      });
+    });
+    return;
+  }
+
+  async function quiesce() {
+    const start = log.length;
+    let writesAtLease: number | undefined;
+    const pending = acquireQuiescenceLeaseAfterTimelapseGenesis(reason, {
+      allowDegraded: true,
+    }).then(async (lease) => {
+      try {
+        writesAtLease = log.length;
+        await flushStrictQuiescence();
+        if (reason !== "window-close") {
+          const read = getCodexEntry(projectId, entry.id);
+          await expect(read).rejects.toThrow("Failed query");
+        }
+      } finally {
+        lease.release();
+      }
+    });
+    // 切替は枠の前、終了は枠の中の editor-writes まで進ませる。
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const closing = reason === "window-close";
+    expect.soft(isQuiescenceLeaseActive(reason)).toBe(closing);
+    expect.soft(writesAtLease).toBe(closing ? start : undefined);
+    pause.resolve();
+    await pending;
+    if (!closing) expect(writesAtLease).toBe(log.length);
+  }
+
+  it("名前だけが変わった版競合の応答を待って成功する", async () => {
+    db.exec("UPDATE codex_entries SET name='other', version=1");
+    holdReply = pause.promise;
+    await click(button(save));
+    expect(log).toEqual([conflict]);
+    await act(quiesce);
+    expect(log).toEqual([conflict]);
+    expect(button(keep)).toBeEnabled();
+  });
+
+  const saves = [
+    ["保存", false],
+    ["保持", false],
+    ["保存", true],
+    ["保持", true],
+  ] as const;
+  const switches = [...saves, ["外の変更", true], ["書込失敗", false]] as const;
+  const cases = reason === "window-close" ? saves : switches;
+  it.each(cases)("%s の SELECT を待つ（幅変更: %s）", async (action, wide) => {
+    if (action === "保持") {
+      advanceOutside("summary", "outside");
+      await click(button(save));
+      expect(row()).toMatchObject({ summary: "outside", version: 1 });
+    }
+    await pauseSelect(action === "保持" ? keep : save);
+    const start = log.length;
+    if (wide) widen();
+    if (action === "保持" || action === "外の変更") {
+      advanceOutside("summary", "newer");
+    }
+    if (action === "書込失敗") {
+      db.exec(
+        "CREATE TRIGGER fail BEFORE UPDATE ON codex_entries BEGIN SELECT RAISE(ABORT, 'write failed'); END",
+      );
+      await act(async () => {
+        await expect(quiesce()).rejects.toThrow(
+          "One or more editor writes failed",
+        );
+      });
+      return;
+    }
+    await act(quiesce);
+    if (action === "外の変更") {
+      expect(log).toEqual([conflict]);
+      expect(row()).toMatchObject({ summary: "newer", version: 1 });
+      return;
+    }
+    const base = action === "保持" ? 2 : entry.version;
+    expectSaved(start, base, sent);
+    expect(row()).toMatchObject({
+      type: entry.type,
+      ...sent,
+      version: base + 1,
+    });
+    expect(useCodexStore.getState().entries[0]).toMatchObject({
+      ...entry,
+      ...sent,
+      version: base + 1,
+    });
+  });
+});
+
+it("終了の静止中は押し済みの種別・概要保存だけを書き切る", async () => {
+  const save = useCodexStore.getState().saveTypeAndSummary;
+  const edits = { type: entry.type, summary: "before close" };
+  const pending = save(entry.id, edits, entry);
+  const lease = acquireQuiescenceLease("window-close");
+  try {
+    const late = save(entry.id, { ...edits, summary: "too late" }, entry);
+    await expect(pending).resolves.toMatchObject({ status: "saved" });
+    await expect(late).resolves.toEqual({ status: "failed" });
+    expect(log).toEqual([{ base: entry.version, ok: true, sent: edits }]);
+    expect(row().summary).toBe(edits.summary);
+  } finally {
+    lease.release();
+  }
+});
+
 it("cannot overwrite restored summary with a delayed generated summary", async () => {
   await useProjectStore.getState().refreshProjects();
   db.prepare(
@@ -867,39 +1075,43 @@ it("can save after undo, redo, and undo in succession", async () => {
   expectSaved(4, 4, { content: row().content });
 });
 
-it.each(["type form", "ruby registration"] as const)(
+it.each([
+  ["type form", { type: "location", summary: "" }],
+  ["type form without summary", { type: "location" }],
+  ["ruby registration", null],
+] as const)(
   "announces undo and redo from %s to the open renderers",
-  async (operation) => {
+  async (_, edits) => {
     mount();
     await openDetail(1);
     await act(async () => {
       const store = useCodexStore.getState();
-      const saved =
-        operation === "type form"
-          ? (
-              await store.saveTypeAndSummary(
-                entry.id,
-                { type: "location", summary: "" },
-                store.entries.find((item) => item.id === entry.id)!,
-              )
-            ).status === "saved"
-          : await store.registerRubyReading(
-              entry.id,
-              "original alias",
-              "ruby reading",
-            );
-      expect(saved).toBe(true);
+      if (edits) {
+        const seen = store.entries.find((item) => item.id === entry.id)!;
+        const saved = await store.saveTypeAndSummary(entry.id, edits, seen);
+        expect(saved.status).toBe("saved");
+      } else {
+        const saved = await store.registerRubyReading(
+          entry.id,
+          "original alias",
+          "ruby reading",
+        );
+        expect(saved).toBe(true);
+      }
       store.setSelectedEntry(null);
     });
     await openDetail(1);
     await openCenter(1);
     await undo();
-    if (operation === "type form")
+    if (edits) {
       expect(screen.getByTestId("codex-detail-type")).toHaveTextContent(
         t("codex.character"),
       );
-    else expect(row().readings).toBe(entry.readings);
+      expect(log[0].sent).toStrictEqual(edits);
+      expect(log[1].sent).toStrictEqual({ type: "character" });
+    } else expect(row().readings).toBe(entry.readings);
     await replay("redo");
+    if (edits) expect(log[2].sent).toStrictEqual({ type: "location" });
     await edit("summary");
     await flush();
     expectSaved(3, 3, { summary: draft });

@@ -17,6 +17,7 @@ pub mod c2zc_restore_fixture;
 pub mod change_feed;
 mod chronicle_approval_date;
 mod chronicle_duplicate_recheck;
+mod chronicle_event_hints;
 mod chronicle_operations;
 pub(crate) use chronicle_operations::next_project_event_ordinal;
 mod codex_carryover;
@@ -202,6 +203,7 @@ pub use material_membership_root::{
 mod models;
 mod nir_feed_canonical;
 mod phase_operations;
+mod phase_review;
 mod phase_snapshots;
 mod phase_undo;
 mod plot_thread_operations;

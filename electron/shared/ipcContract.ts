@@ -92,6 +92,7 @@ export type IpcErrorCode =
   | typeof AI_SETTINGS_CONFLICT
   | typeof AI_KEY_DESTINATION_CHANGED
   | "WORKSPACE_SWITCHING"
+  | "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE"
   | "TIMELAPSE_APPEND_AUTHORITY_CHANGED"
   | "WORKSPACE_QUARANTINED"
   | "WORKSPACE_SAFE_MODE"
@@ -332,13 +333,13 @@ export const IPC = {
   windowControl: "grim:window-control",
   /** main → renderer: resize / maximize 状態変化の通知（main 側配線は S6）。 */
   windowResized: "grim:window-resized",
-  /** main → renderer: close veto プロトコル（§6.4。main 側配線は S6）。 */
+  /** main → preload: 終了の問い合わせ（CloseRequest）。 */
   closeRequested: "grim:close-requested",
-  /** renderer → main: close veto の応答（payload: { veto: boolean }）。 */
+  /** preload → main: 同じ問い合わせへの応答（CloseReply）。 */
   closeReply: "grim:close-reply",
   /**
    * renderer → main: onCloseRequested ハンドラ登録数の通知（payload: number）。
-   * §6.4 手順 4（ハンドラ未登録の窓 — 起動直後など — は即 close）の判定に使う。
+   * 未登録や担当の交替では終了を通さない。
    */
   closeHandlerChanged: "grim:close-handler-changed",
   dialogOpenFolder: "grim:dialog-open-folder",
@@ -357,6 +358,44 @@ export const IPC = {
   panelFocus: "grim:panel-focus-by-label",
   panelExists: "grim:panel-exists-by-label",
 } as const;
+
+export type CloseRequest =
+  | { requestId: number; phase: "request" | "continue" | "cancel" }
+  | { requestId: number; phase: "final"; discard: boolean };
+export type CloseReply = CloseRequest & { veto: boolean };
+export type CloseControl =
+  | { requestId: number; phase: "continue"; discard: boolean }
+  | { requestId: number; phase: "cancel" };
+
+function isCloseMessage(value: unknown, control: boolean): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const message = value as Record<string, unknown>;
+  const { requestId, phase } = message;
+  const keys = Object.keys(message);
+  const needsChoice = phase === (control ? "continue" : "final");
+  return (
+    keys.includes("requestId") &&
+    typeof requestId === "number" &&
+    Number.isSafeInteger(requestId) &&
+    requestId > 0 &&
+    keys.includes("phase") &&
+    (phase === "cancel" ||
+      phase === "continue" ||
+      (!control && (phase === "request" || phase === "final"))) &&
+    (control || (keys.includes("veto") && typeof message.veto === "boolean")) &&
+    (!needsChoice ||
+      (keys.includes("discard") && typeof message.discard === "boolean")) &&
+    keys.length === (control ? 2 : 3) + Number(needsChoice)
+  );
+}
+
+export function isCloseReply(value: unknown): value is CloseReply {
+  return isCloseMessage(value, false);
+}
+
+export function isCloseControl(value: unknown): value is CloseControl {
+  return isCloseMessage(value, true);
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // イベントチャネル allowlist（列挙制、§5.4）

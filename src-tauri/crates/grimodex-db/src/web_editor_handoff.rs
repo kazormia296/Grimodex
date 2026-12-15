@@ -7,6 +7,7 @@
 //! the database, and publishes only after integrity and manifest checks pass.
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use grimodex_core::codex_state_storage::{CODEX_STATE_CAPTURES, CODEX_STATE_CHANGES};
 use grimodex_core::workspace_schema::{
     SESSION_WORK_TABLES, STRUCTURE_HEALTH_CHANGES, STRUCTURE_HEALTH_FINDINGS,
 };
@@ -305,7 +306,9 @@ fn reject_native_only_rows(conn: &Connection) -> anyhow::Result<()> {
         .map(|&(table, _)| (table, "SESSION_WORK_WEB_EDITOR_HANDOFF_AUTHORITY_REJECTED"));
     let health = [STRUCTURE_HEALTH_CHANGES, STRUCTURE_HEALTH_FINDINGS]
         .map(|table| (table, "STRUCTURE_HEALTH_WEB_EDITOR_HANDOFF_AUTHORITY_REJECTED"));
-    for (table, error_code) in session_work.chain(health) {
+    let codex_state = [CODEX_STATE_CHANGES, CODEX_STATE_CAPTURES]
+        .map(|table| (table, "CODEX_STATE_WEB_EDITOR_HANDOFF_AUTHORITY_REJECTED"));
+    for (table, error_code) in session_work.chain(health).chain(codex_state) {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 COLLATE NOCASE)",
             [table],

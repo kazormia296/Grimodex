@@ -4,6 +4,7 @@ import { saveSceneBeatsOnly } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
 import {
   prepareUnplacedBeatsForGrid,
+  revertGridBeat,
   type GridBeatWriteSnapshot,
 } from "./addUnplacedBeatFromGrid";
 import { runGridBeatMutation } from "./gridBeatMutationQueue";
@@ -41,22 +42,26 @@ async function hydrateIfEmpty(
 }
 
 /**
- * Load the full plain-text content of a Beat at the given grid-preview index.
- * Returns null if not found (scene without beats, index out of range).
+ * Load the full text by the ID captured on double-click. A removed Beat
+ * must not be replaced by the next Beat at the same preview position.
  */
-export async function loadBeatTextByIndex(
+export async function loadBeatTextById(
   sceneId: string,
-  index: number,
+  beatId: string,
 ): Promise<{ id: string; text: string; hasRuby: boolean } | null> {
+  if (!beatId) return null;
   const { beats } = await hydrateIfEmpty(sceneId);
-  // 一覧の番号は、文字の無いビートを飛ばして数える（extractUnplacedBeatPreview）。
-  const target = beats.filter((beat) => beatToPlainText(beat).trim())[index];
-  if (!target) return null;
-  return {
-    id: target.id,
-    text: beatToPlainText(target),
-    hasRuby: containsRuby(target.content),
-  };
+  return resolveGridBeat(beats, beatId);
+}
+
+function resolveGridBeat(beats: UnplacedBeat[], beatId: string) {
+  // 更新・削除は同じ番号の全件に及ぶので、表示外や空欄も含めて数える。
+  const matches = beats.filter((beat) => beat.id === beatId);
+  if (matches.length !== 1) return null;
+  const [target] = matches;
+  const text = beatToPlainText(target);
+  if (!text.trim()) return null;
+  return { id: target.id, text, hasRuby: containsRuby(target.content) };
 }
 
 /**
@@ -80,11 +85,11 @@ export async function editUnplacedBeatFromGrid(
 
     const store = useUnplacedBeatsStore.getState();
     const prevBeats = store.getBeats(sceneId);
-    const target = prevBeats.find((b) => b.id === beatId);
+    const target = resolveGridBeat(prevBeats, beatId);
     if (!target) {
       throw new Error(`Grid Beat edit target is unavailable: ${beatId}`);
     }
-    if (containsRuby(target.content)) {
+    if (target.hasRuby) {
       throw new Error(`Grid cannot edit a Beat with ruby: ${beatId}`);
     }
 
@@ -100,18 +105,17 @@ export async function editUnplacedBeatFromGrid(
     const unplacedBeatsDoc = JSON.stringify(beats);
 
     let unplacedBeatPreview: string | null;
+    let unplacedBeatIds: string[] | undefined;
     let contentVersion: number;
     try {
-      ({ unplacedBeatPreview, contentVersion } = await saveSceneBeatsOnly(
-        sceneId,
-        {
+      ({ unplacedBeatPreview, unplacedBeatIds, contentVersion } =
+        await saveSceneBeatsOnly(sceneId, {
           unplacedBeatsDoc,
           projectId: writeSnapshot.projectId,
           baseVersion: writeSnapshot.baseVersion,
-        },
-      ));
+        }));
     } catch (error) {
-      store.setBeats(sceneId, prevBeats);
+      revertGridBeat(sceneId, beatId, prevBeats);
       throw error;
     }
     handOffSceneVersion(sceneId, {
@@ -120,8 +124,9 @@ export async function editUnplacedBeatFromGrid(
       unplacedBeatsDoc,
     });
 
-    useTreeStore
-      .getState()
-      .setNodePreview(sceneId, { unplaced: unplacedBeatPreview });
+    useTreeStore.getState().setNodePreview(sceneId, {
+      unplaced: unplacedBeatPreview,
+      unplacedBeatIds,
+    });
   });
 }

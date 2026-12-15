@@ -39,6 +39,7 @@ function proposal(
     reapproval: { available: false, reason: "already-approved" },
     sourceState: "fresh",
     chronicleState: "not-applied",
+    existingEvents: [],
     probableDuplicate: "none",
     relatedUse: { likely: true, reasons: [] },
   };

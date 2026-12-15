@@ -881,7 +881,12 @@ function MountedSceneBlock({
       };
     };
     registerSaveHandler(documentKey, instanceId, handler);
-    registerRecoveryDraftProvider(documentKey, instanceId, recoveryProvider);
+    registerRecoveryDraftProvider(
+      documentKey,
+      instanceId,
+      recoveryProvider,
+      () => editGenerationRef.current,
+    );
     return () => {
       const draft = recoveryProvider();
       if (draft) {

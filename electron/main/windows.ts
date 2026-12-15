@@ -13,10 +13,11 @@
  */
 import path from "node:path";
 
-import { app, BrowserWindow, ipcMain, Menu, screen } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, screen } from "electron";
 import type { BrowserWindowConstructorOptions } from "electron";
 
-import { IPC } from "../shared/ipcContract.js";
+import { IPC, isCloseControl, isCloseReply } from "../shared/ipcContract.js";
+import { getBackend } from "./backend.js";
 import { getDevRendererUrl } from "./devRendererUrl.js";
 import type { PanelWindowControl } from "./panelWorkspaceFollow.js";
 import { PROD_INDEX_URL } from "./protocol.js";
@@ -35,8 +36,18 @@ import type { WindowStateStore } from "./windowState.js";
 
 const registry = new Map<string, BrowserWindow>();
 
-/** webContents.id → 進行中 close veto（grim:close-reply のルーティング先）。 */
-const vetoControllers = new Map<number, CloseVetoController>();
+const closeStates = new WeakMap<Electron.WebContents, CloseVetoController>();
+
+export function resumeWindowClose(
+  event: Electron.IpcMainInvokeEvent,
+  control: unknown,
+): boolean {
+  return (
+    isCloseControl(control) &&
+    !!senderDocument(event) &&
+    closeStates.get(event.sender)?.control(control) === true
+  );
+}
 
 let stateStore: WindowStateStore | null = null;
 
@@ -133,7 +144,7 @@ function applyApplicationMenu(): void {
  * - アプリケーションメニュー方針（§6.1）
  * - window-state store（§6.7）+ quit 時 flush
  * - close veto の renderer 応答チャネル（§6.4 手順 2/4 の受け口。
- *   webContents.id で送信元窓のコントローラへルーティングする）
+ *   送信元窓の主文書と問い合わせ番号を照合してから配送する）
  */
 function ensureChrome(): WindowStateStore {
   if (stateStore) return stateStore;
@@ -143,17 +154,22 @@ function ensureChrome(): WindowStateStore {
   stateStore = createWindowStateStore(app.getPath("userData"));
   app.on("before-quit", () => stateStore?.flush());
 
-  ipcMain.on(IPC.closeReply, (event, payload: unknown) => {
-    const veto =
-      typeof payload === "object" &&
-      payload !== null &&
-      (payload as { veto?: unknown }).veto === true;
-    vetoControllers.get(event.sender.id)?.onReply(veto);
+  ipcMain.on(IPC.closeReply, (event, ...args: unknown[]) => {
+    const [reply] = args;
+    if (args.length === 1 && isCloseReply(reply) && senderDocument(event))
+      closeStates.get(event.sender)?.onReply(reply);
   });
-  ipcMain.on(IPC.closeHandlerChanged, (event, count: unknown) => {
-    vetoControllers
-      .get(event.sender.id)
-      ?.setHandlerRegistered(typeof count === "number" && count > 0);
+  ipcMain.on(IPC.closeHandlerChanged, (event, ...args: unknown[]) => {
+    if (!senderDocument(event)) return;
+    const [count] = args;
+    closeStates
+      .get(event.sender)
+      ?.setHandlerRegistered(
+        args.length === 1 &&
+          typeof count === "number" &&
+          Number.isSafeInteger(count) &&
+          count > 0,
+      );
   });
 
   return stateStore;
@@ -168,7 +184,7 @@ function attachWindowChrome(
   win: BrowserWindow,
   store: WindowStateStore,
 ): void {
-  const webContentsId = win.webContents.id;
+  const sender = win.webContents;
 
   // restricted または unavailable の間は、renderer の document.title を窓の title に
   // 反映しない（呼出しのたびに gate の状態を読む）。
@@ -223,23 +239,109 @@ function attachWindowChrome(
   win.on("leave-full-screen", notifyResized);
 
   // §6.4: close veto 非同期プロトコル
+  let navigating = false;
+  let loadFailed = false;
+  let forced = false;
+  let passedClose: Electron.Event | undefined;
   const controller = createCloseVetoController({
-    requestClose: () => {
-      if (!win.isDestroyed()) win.webContents.send(IPC.closeRequested);
+    canIssue() {
+      try {
+        return (
+          !navigating &&
+          !loadFailed &&
+          getWindow(label) === win &&
+          !sender.isDestroyed() &&
+          documents.has(sender) &&
+          !sender.mainFrame.detached &&
+          !sender.isLoadingMainFrame()
+        );
+      } catch {
+        // 主枠の退場中は getter 自体が失敗する。
+        return false;
+      }
     },
-    forceClose: () => {
-      if (!win.isDestroyed()) win.close();
+    requestClose: (request) => sender.send(IPC.closeRequested, request),
+    issue(action) {
+      if (win.isDestroyed()) return;
+      forced = action === "force";
+      if (action !== "close") return win.destroy();
+      try {
+        win.close();
+        if (passedClose?.defaultPrevented) controller.cancel();
+      } finally {
+        passedClose = undefined;
+      }
+    },
+    async confirm(signal) {
+      const { response } = await dialog.showMessageBox(win, {
+        type: "warning",
+        title: PRODUCT_WINDOW_TITLE,
+        message:
+          "このウィンドウを閉じると、保存していない変更が失われることがあります。",
+        detail: "Closing this window may lose unsaved changes.",
+        buttons: ["待つ / Wait", "それでも閉じる / Close anyway"],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+        signal,
+      });
+      return response === 1;
     },
   });
-  vetoControllers.set(webContentsId, controller);
+  closeStates.set(sender, controller);
+  win.on("unresponsive", () => controller.setUnresponsive(true));
+  win.on("responsive", () => controller.setUnresponsive(false));
+  sender.on("will-navigate", (event) => {
+    if (!event.isMainFrame || event.isSameDocument || !controller.pending())
+      return;
+    event.preventDefault();
+    controller.navigating();
+  });
+  sender.on("did-start-navigation", (event) => {
+    if (!event.isMainFrame || event.isSameDocument) return;
+    navigating = true;
+    controller.navigating();
+  });
+  sender.on("will-prevent-unload", () => {
+    navigating = false;
+    controller.cancel();
+  });
+  sender.on(
+    "did-fail-load",
+    (_event, code, _description, _url, isMainFrame) => {
+      // エラー文書でも did-stop-loading は来る。ERR_ABORTED は元の文書に戻り得る。
+      if (isMainFrame && code !== -3) loadFailed = true;
+    },
+  );
+  sender.on("did-stop-loading", () => {
+    navigating = false;
+    controller.stoppedLoading();
+  });
+  // 文書交替時は同じ主枠でも登録・待ち・旧文書宛の取消を引き継がない。
+  sender.on("did-navigate", () => {
+    navigating = loadFailed = false;
+    controller.dispose();
+  });
+  const retire = () => {
+    documents.delete(sender);
+    controller.dispose();
+  };
+  sender.on("render-process-gone", retire);
+  sender.on("destroyed", retire);
 
   win.on("close", (e) => {
-    if (!controller.onCloseEvent()) e.preventDefault();
+    if (controller.onCloseEvent()) passedClose = e;
+    else e.preventDefault();
   });
   win.on("closed", () => {
     controller.dispose();
-    vetoControllers.delete(webContentsId);
+    closeStates.delete(sender);
     store.flush();
+    // 固まった本体は pagehide も終了準備もできず、別窓が残れば quit も来ない。
+    if (forced && label === "main" && !getWindow("main"))
+      void getBackend()
+        ?.imeExportSetActiveProject(null, null, "auto")
+        .catch(() => {});
   });
 }
 
@@ -330,7 +432,7 @@ export function createMainWindow(): BrowserWindow {
   // §6.5: メイン窓 closed で全パネル窓を閉じる（残った窓が無くなれば
   // window-all-closed → app.quit()（index.ts）で終了する）。
   win.on("closed", () => {
-    closeAllPanelWindows();
+    if (!getWindow("main")) closeAllPanelWindows();
   });
 
   const rendererUrl = getDevRendererUrl();

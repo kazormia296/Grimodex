@@ -93,7 +93,8 @@ vi.mock("@/features/semantic-search/scheduler", () => ({
   cancelAllScheduledSemanticIndexes: cancelAllScheduledSemanticIndexesMock,
 }));
 
-vi.mock("@/lib/tauri", () => ({
+vi.mock("@/lib/tauri", async (original) => ({
+  ...(await original<typeof import("@/lib/tauri")>()),
   invoke: vi.fn(),
   listen: vi.fn(
     async (_channel: string, listener: (payload: unknown) => void) => {

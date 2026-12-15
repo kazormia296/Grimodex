@@ -110,6 +110,7 @@ const inFlightFlushes = new Map<string, Promise<void>>();
 const pendingAuthorities = new Map<string, MutationAuthority>();
 const MAX_PENDING_DRAIN_ROUNDS = 50;
 let trashLoadGeneration = 0;
+let draftGeneration = 0;
 
 function getActiveTrashProjectId(): string {
   return useTrashBinStore.getState().activeProjectId ?? "";
@@ -144,6 +145,7 @@ function removePendingCapture(tempId: string): void {
 }
 
 function discardPendingTrashCaptures(): void {
+  if (useTrashBinStore.getState().pendingQueue.length) draftGeneration++;
   for (const tempId of flushTimers.keys()) clearFlushTimer(tempId);
   pendingAuthorities.clear();
   useTrashBinStore.setState({ pendingQueue: [] });
@@ -161,6 +163,7 @@ export const useTrashBinStore = create<TrashBinStore>()((set, get) => ({
   setCapturing: (value) => set({ isCapturing: value }),
 
   resetForProject: (projectId) => {
+    if (get().pendingQueue.length) draftGeneration++;
     trashLoadGeneration++;
     for (const tempId of flushTimers.keys()) clearFlushTimer(tempId);
     pendingAuthorities.clear();
@@ -227,6 +230,7 @@ export const useTrashBinStore = create<TrashBinStore>()((set, get) => ({
       originSceneId: data.originSceneId,
       originCodexId: data.originCodexId,
     };
+    draftGeneration++;
     pendingAuthorities.set(tempId, authority);
     set((state) => ({
       pendingQueue: [
@@ -267,6 +271,7 @@ export const useTrashBinStore = create<TrashBinStore>()((set, get) => ({
           remaining.push(p);
         }
       }
+      if (cancelled) draftGeneration++;
       return { pendingQueue: remaining };
     });
     return cancelled;
@@ -523,6 +528,7 @@ registerQuiescenceProvider({
   stage: "scoped-mutations",
   flush: flushPendingTrashItemsStrict,
   discard: discardPendingTrashCaptures,
+  generation: () => draftGeneration,
   recovery: () =>
     useTrashBinStore.getState().pendingQueue.map((pending) => ({
       kind: "trash-bin-pending",
