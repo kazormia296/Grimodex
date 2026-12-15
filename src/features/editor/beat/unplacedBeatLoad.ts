@@ -68,11 +68,13 @@ export function keepBeatsThroughLoad(beats: readonly { id: string }[]) {
 
 /** 読込んだ列を置き場に入れる。残すと決めたビートは後ろに付けて残す。 */
 export function setLoadedBeats(sceneId: string, beats: UnplacedBeat[]) {
+  // 壊れた行（null などの要素）は飛ばして開く。
+  const rows = beats.filter((beat) => beat != null && typeof beat === "object");
   const store = useUnplacedBeatsStore.getState();
   const kept = store
     .getBeats(sceneId)
     .filter(
-      (beat) => keptIds.has(beat.id) && !beats.some((b) => b.id === beat.id),
+      (beat) => keptIds.has(beat.id) && !rows.some((b) => b.id === beat.id),
     );
-  store.setBeats(sceneId, [...beats, ...kept], "load");
+  store.setBeats(sceneId, [...rows, ...kept], "load");
 }

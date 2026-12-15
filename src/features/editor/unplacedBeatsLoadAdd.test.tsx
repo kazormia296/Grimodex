@@ -868,6 +868,47 @@ describe.each(["central", "linear"] as const)(
       expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(current());
     });
 
+    it("壊れた行（null）の列を開いても飛ばし、保存の後の DB の列に null を残さない", async () => {
+      db.outsideWrite({ unplacedBeatsDoc: JSON.stringify([saved, null]) });
+      const view = render(pane(mode));
+      await ready(view.container);
+      expect(current()).toEqual([saved]);
+      append(editorIn(view.container), "x");
+      await flush();
+      expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([saved]);
+    });
+
+    it("読み直しの返す列に null があっても飛ばし、順のまま外部の一件を残す", async () => {
+      const view = render(pane(mode));
+      await ready(view.container);
+      db.outsideWrite({
+        unplacedBeatsDoc: JSON.stringify([saved, null, external]),
+      });
+      const read = holdSelect();
+      reload();
+      await read.held();
+      await read.release();
+      await ready(view.container);
+      await waitFor(() => expect(current()).toEqual([saved, external]));
+    });
+
+    it("読込み中に生成が完了し、読込みの列に null があっても、置き場は [保存分, 生成分] になる", async () => {
+      db.outsideWrite({ unplacedBeatsDoc: JSON.stringify([saved, null]) });
+      vi.spyOn(treeApi, "getNode").mockResolvedValue(undefined);
+      const generation = await startGeneration();
+      const finish = await pause(mode, "初回");
+      await generation.finish();
+      await finish();
+      await generation.pending;
+      expect(generation.onDone).toHaveBeenCalledOnce();
+      expect(current()).toMatchObject([saved, generated]);
+      const generatedId = generatedOf(current())[0]?.id ?? "";
+      await expectSaved();
+      expect(savedCount(saved.id)).toBe(1);
+      expect(savedCount(generatedId)).toBe(1);
+      expect(JSON.parse(db.row.unplacedBeatsDoc)).not.toContain(null);
+    });
+
     const operations: {
       name: string;
       before: boolean;

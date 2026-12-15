@@ -62,4 +62,34 @@ describe("setLoadedBeats", () => {
 
     expect(beats()).toEqual([makeBeat("a", "a")]);
   });
+
+  describe.each([
+    ["null", null],
+    ["undefined", undefined],
+    ["文字列", "broken"],
+  ])("壊れた要素（%s）", (_label, broken) => {
+    // DB の列が外から壊されていた場合の形。型の上では UnplacedBeat に含まれない。
+    const loaded = [
+      makeBeat("a", "a"),
+      broken,
+      makeBeat("b", "b"),
+    ] as unknown as UnplacedBeat[];
+
+    it("は飛ばして開き、残す分が無ければ、壊れていない行だけが入る", () => {
+      setLoadedBeats(ID, loaded);
+
+      expect(beats()).toEqual([makeBeat("a", "a"), makeBeat("b", "b")]);
+    });
+
+    it("は飛ばして開き、残す分が有れば、読込みの行の後ろに付く", () => {
+      const kept = makeBeat("kept", "generated");
+      useUnplacedBeatsStore.getState().addBeat(ID, kept);
+      const release = keepBeatsThroughLoad([kept]);
+
+      setLoadedBeats(ID, loaded);
+
+      expect(beats()).toEqual([makeBeat("a", "a"), makeBeat("b", "b"), kept]);
+      release();
+    });
+  });
 });
