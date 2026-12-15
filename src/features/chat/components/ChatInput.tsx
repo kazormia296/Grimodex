@@ -60,6 +60,7 @@ import {
   CHAT_COMMAND_LISTBOX_ID,
   chatCommandOptionId,
 } from "./ChatCommandPopup";
+import { ExcludedSceneNoteNotice } from "./ExcludedSceneNoteNotice";
 import { ReasoningEffortChip } from "./ReasoningEffortChip";
 import type { ReasoningEffortValue } from "./ReasoningEffortChip";
 import { useAnchoredPopover } from "@/components/ui/useAnchoredPopover";
@@ -1089,6 +1090,9 @@ export function ChatInput({
             </button>
           </div>
         )}
+
+      {/* 場面の範囲で開いているノートが AI から除外なら、送られない旨を 1 行出す */}
+      <ExcludedSceneNoteNotice />
 
       {/* 1px border + 8px inset + 16px action radius = 25px. The shell and
           Send/Stop arcs therefore share the same bottom-right centre. */}
