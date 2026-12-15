@@ -37,6 +37,7 @@ const m = vi.hoisted(() => ({
   listCodexIdsHiddenFromAi: vi.fn(),
   enabled: false,
   treeNode: vi.fn(),
+  listNodes: vi.fn(),
   sceneContent: vi.fn(),
   scenesFull: vi.fn(),
   entries: vi.fn(),
@@ -44,6 +45,8 @@ const m = vi.hoisted(() => ({
   details: vi.fn(),
   relations: vi.fn(),
   positions: vi.fn(),
+  frames: vi.fn(),
+  stickies: vi.fn(),
   pinned: vi.fn(),
   edges: vi.fn(),
 }));
@@ -75,6 +78,7 @@ vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
 vi.mock("@/features/tree/api", async (original) => ({
   ...(await original()),
   getNode: m.treeNode,
+  listNodes: m.listNodes,
   loadSceneContent: m.sceneContent,
   loadScenesFull: m.scenesFull,
 }));
@@ -117,8 +121,8 @@ vi.mock("@/features/map/mapApi", async (original) => ({
   getMapBoard: async () => ({ title: "航海図", projectId: "project-1" }),
   listNodePositions: m.positions,
   listUserEdges: m.edges,
-  listFrames: async () => [],
-  listStickies: async () => [],
+  listFrames: m.frames,
+  listStickies: m.stickies,
   listAiBranches: async () => [],
 }));
 vi.mock("@/features/labels/labelApi", async (original) => ({
@@ -601,11 +605,14 @@ describe("最初の送信に採択された Codex の露出", () => {
     m.sceneContent.mockResolvedValue(prosemirror("原稿。"));
     m.scenesFull.mockResolvedValue(new Map());
     for (const mock of [
+      m.listNodes,
       m.entries,
       m.phases,
       m.details,
       m.relations,
       m.positions,
+      m.frames,
+      m.stickies,
       m.pinned,
       m.edges,
     ])
@@ -755,6 +762,7 @@ describe("最初の送信に採択された Codex の露出", () => {
           directionality: "directed",
         },
       ]);
+      m.listNodes.mockResolvedValue([scene]);
       m.positions.mockResolvedValue([
         { id: "start", nodeRefType: "codex", codexEntryId: map.id },
         { id: "end", nodeRefType: "scene", treeNodeId: scene.id },
@@ -1072,6 +1080,169 @@ describe("最初の送信に採択された Codex の露出", () => {
       );
     },
   );
+
+  const mapArgs = { includeMapBoard: true, mapBoardId: "board" };
+  function setFrames(titles: string[]) {
+    m.frames.mockResolvedValue(
+      titles.map((title, i) => ({
+        id: `f${i}`,
+        title,
+        x: i * 300,
+        y: 0,
+        width: 200,
+        height: 100,
+        zIndex: 0,
+      })),
+    );
+    m.stickies.mockResolvedValue(
+      titles.map((_, i) => ({
+        id: `s${i}`,
+        title: `付${i}`,
+        body: prosemirror("文"),
+      })),
+    );
+    return titles.map((_, i) => ({
+      id: `p${i}`,
+      nodeRefType: "sticky",
+      stickyId: `s${i}`,
+      x: i * 300,
+      y: 0,
+    }));
+  }
+
+  it.each(["scene", "project"] as const)(
+    "%s の地図は枠の名前・別名と線の端を同じ一覧で判定する",
+    async (chatScope) => {
+      const rows = [
+        codex("h", "甲名", { aliases: '["  ガ名 "]', contextMode: "hidden" }),
+        codex("s", "乙名", { aliases: '["乙別"]', contextMode: "suppress" }),
+        codex("x", "丙名", { aliases: '["丙別"]' }),
+        codex("p", "丁名", { aliases: '["丁別"]' }),
+        codex("u", "戊名", { aliases: '["戊別"]', contextMode: "unknown" }),
+        codex("o", "己名", { aliases: '["己別"]' }),
+      ];
+      m.entries.mockResolvedValue(rows);
+      m.phases.mockResolvedValue([
+        {
+          id: "ph",
+          entryId: "p",
+          anchorNodeId: scene.id,
+          label: "段",
+          contextModeOverride: "suppress",
+          version: 1,
+          summaryOverride: null,
+          contentOverride: null,
+        },
+      ]);
+      const titles = [
+        " 甲名 ",
+        "カ\u3099名",
+        "乙名",
+        "乙別",
+        "丙名",
+        "丙別",
+        "丁名",
+        "丁別",
+        "戊名",
+        "戊別",
+        "己名",
+        "己別",
+        "作者の枠",
+      ];
+      m.positions.mockResolvedValue([
+        ...setFrames(titles),
+        ...rows.map(({ id }) => ({
+          id,
+          nodeRefType: "codex",
+          codexEntryId: id,
+          x: 0,
+          y: 0,
+        })),
+        { id: "note", nodeRefType: "note", treeNodeId: "note" },
+      ]);
+      const note: TreeNodeData = {
+        ...scene,
+        id: "note",
+        title: "除外ノート",
+        nodeType: "note",
+      };
+      useTreeStore.setState({ nodes: [folder, earlier, scene, note] });
+      m.listNodes.mockResolvedValue([note]);
+      m.edges.mockResolvedValue(
+        [...rows, { id: "note" }].map(({ id }) => ({
+          fromPositionId: "p0",
+          toPositionId: id,
+          direction: "forward",
+          forwardLabel: "線",
+        })),
+      );
+      const { prompt } = await prepare({
+        ...mapArgs,
+        chatScope,
+        effectiveSceneId: chatScope === "scene" ? scene.id : null,
+        excludedAutoEntryIds: ["x", "note"],
+      });
+      const map = prompt.match(/<map board=[\s\S]*?<\/map>/)?.[0];
+      expect(map?.match(/^## Frame: .+$/gm)).toEqual([
+        ...Array(10).fill("## Frame: Frame"),
+        "## Frame: 己名",
+        "## Frame: 己別",
+        "## Frame: 作者の枠",
+      ]);
+      expect(map?.split("## Edges\n")[1]).toBe(
+        '- [Sticky] "付0" → [Codex] "己名": 線\n\n</map>',
+      );
+      expect(map).toContain("- **付0** (Sticky)\n  文");
+    },
+  );
+
+  it.each(["scene", "project"] as const)(
+    "%s の地図は場面とノートの線に保存されている題を使う",
+    async (chatScope) => {
+      const note: TreeNodeData = {
+        ...scene,
+        id: "note",
+        nodeType: "note",
+        title: "記録",
+      };
+      useTreeStore.setState({ nodes: [folder, earlier, scene, note] });
+      m.listNodes.mockResolvedValue([
+        { ...earlier, title: "朝", contextMode: "mentioned" },
+        { ...note, title: "日誌", contextMode: "always" },
+      ]);
+      m.positions.mockResolvedValue([
+        { id: "a", nodeRefType: "scene", treeNodeId: earlier.id },
+        { id: "b", nodeRefType: "note", treeNodeId: note.id },
+      ]);
+      m.edges.mockResolvedValue([
+        { fromPositionId: "a", toPositionId: "b", direction: "forward" },
+      ]);
+      const { prompt } = await prepare({
+        ...mapArgs,
+        chatScope,
+        effectiveSceneId: chatScope === "scene" ? scene.id : null,
+      });
+      expect(prompt).toContain('## Edges\n- [Scene] "朝" → [Note] "日誌"');
+    },
+  );
+
+  it("枠に出す名前・別名だけを Codex の露出に数え、同名の閉じた項目を優先する", async () => {
+    const open = codex("open", "青組", { aliases: '["青班"]' });
+    m.entries.mockResolvedValue([open]);
+    for (const title of ["青組", "青班"]) {
+      m.positions.mockResolvedValue(setFrames([title]));
+      const result = await prepare(mapArgs);
+      expect(result.prompt).toContain(`## Frame: ${title}`);
+      expect(result.injectionExposure?.unrecorded).toBe(true);
+    }
+    m.entries.mockResolvedValue([
+      codex("closed", "青班", { contextMode: "hidden" }),
+      open,
+    ]);
+    const result = await prepare(mapArgs);
+    expect(result.prompt).toContain("## Frame: Frame");
+    expect(result.injectionExposure?.unrecorded).toBe(false);
+  });
 
   it("Map で辺が成立したときだけ端点名の記録の欠けを示す", async () => {
     const from = codex("from", "地図の出発地点");
