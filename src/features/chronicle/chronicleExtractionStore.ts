@@ -12,6 +12,7 @@ import type {
 } from "@/features/narrative-extraction/runtime/types";
 import type {
   ChronicleBulkApproval,
+  ChronicleEventHint,
   ChronicleTaskResumeCandidate,
   RedecideStatus,
   ReviewBundleProposalApplication,
@@ -101,6 +102,7 @@ export interface ChronicleReviewProposal {
   /** Native application proof. Non-null proposals are immutable/read-only. */
   readonly application: ReviewBundleProposalApplication | null;
   readonly redecide: RedecideStatus | "unverified" | null;
+  readonly existingEvents?: readonly ChronicleEventHint[];
   readonly blockedReason?: string;
   /**
    * Native's bulk-approval judgement (BAO/1, B3). `null`/absent means "not
@@ -164,6 +166,7 @@ export interface ChronicleNativeRevisionSync {
   readonly reconciliationEnvelopeSchemaVersion: 1 | 2 | null;
   readonly application: ReviewBundleProposalApplication | null;
   readonly redecide: RedecideStatus | null;
+  readonly existingEvents?: readonly ChronicleEventHint[];
   readonly probableDuplicateChoice: ProbableDuplicateChoice | null;
   readonly match: ChronicleExistingMatch;
 }
