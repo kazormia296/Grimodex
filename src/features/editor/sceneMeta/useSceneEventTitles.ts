@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useState } from "react";
 import type { SceneProposalItem } from "@/application/narrative-extraction/nativeApi";
 import { listEvents } from "@/features/chronicle/api";
+import { useChronicleStore } from "@/features/chronicle/chronicleStore";
 
 interface TitleSnapshot {
   readonly workspacePath: string | null;
@@ -13,7 +14,7 @@ interface TitleSnapshot {
 /**
  * The numbers of the chronicle events the cards may show as candidates: those of
  * the cards not yet in the chronicle. A change of this key is a change of the
- * candidates, and only then is the chronicle read again.
+ * candidates, and then the chronicle is read again.
  */
 function candidateEventKey(items: readonly SceneProposalItem[]): string {
   return items
@@ -60,6 +61,10 @@ export function useSceneEventTitles({
     setSnapshot(null);
   }, [workspacePath, projectId, sceneId]);
   const key = enabled ? candidateEventKey(items) : "";
+  // A title changed in the chronicle keeps its number, so while there are
+  // candidates a change of the chronicle reads the titles again.
+  const chronicleRevision = useChronicleStore((state) => state.revisionCounter);
+  const revision = key ? chronicleRevision : 0;
   useEffect(() => {
     if (!key || !projectId || !sceneId) return;
     const scene = { workspacePath, projectId, sceneId };
@@ -70,7 +75,7 @@ export function useSceneEventTitles({
     return () => {
       current = false;
     };
-  }, [workspacePath, projectId, sceneId, key]);
+  }, [workspacePath, projectId, sceneId, key, revision]);
   return snapshot &&
     snapshot.workspacePath === workspacePath &&
     snapshot.projectId === projectId &&

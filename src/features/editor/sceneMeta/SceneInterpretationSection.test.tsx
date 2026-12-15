@@ -2344,7 +2344,7 @@ describe("SceneInterpretationSection — 年表の候補の行（U4a）", () => 
               item({
                 proposalId: "p2",
                 revisionId: "r2",
-                existingEvents: [hint("e2", ["same-title"])],
+                existingEvents: [hint("e1", ["same-title"])],
               }),
             ]
           : [item({ existingEvents: [hint("e1", ["same-title"])] })],
@@ -2364,14 +2364,17 @@ describe("SceneInterpretationSection — 年表の候補の行（U4a）", () => 
       />,
     );
     await waitFor(() => expect(listEvents).toHaveBeenCalledTimes(2));
+    // Both Scenes have the same candidate, so the old title would show if its
+    // read got through. The read of the new Scene finishes first.
+    await act(async () => {
+      fresh.finish([{ id: "e1", title: "新しい題" }]);
+    });
+    expect(await screen.findByText("新しい題")).toBeInTheDocument();
     await act(async () => {
       stale.finish([{ id: "e1", title: "古い題" }]);
     });
     expect(screen.queryByText("古い題")).not.toBeInTheDocument();
-    await act(async () => {
-      fresh.finish([{ id: "e2", title: "新しい題" }]);
-    });
-    expect(await screen.findByText("新しい題")).toBeInTheDocument();
+    expect(screen.getByText("新しい題")).toBeInTheDocument();
   });
 
   it("reads the chronicle again when a reload brings a new candidate", async () => {
@@ -2406,5 +2409,145 @@ describe("SceneInterpretationSection — 年表の候補の行（U4a）", () => 
     );
     expect(await screen.findByText("教室の朝")).toBeInTheDocument();
     expect(listEvents).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops a chronicle read that finishes after a reload changed the candidates", async () => {
+    const stale = deferred<unknown>();
+    const fresh = deferred<unknown>();
+    list
+      .mockResolvedValueOnce(
+        page([item({ existingEvents: [hint("e1", ["same-title"])] })]),
+      )
+      .mockResolvedValue(
+        page([
+          item({ existingEvents: [hint("e1", ["same-title"])] }),
+          item({
+            proposalId: "p2",
+            revisionId: "r2",
+            existingEvents: [hint("e2", ["same-quote"])],
+          }),
+        ]),
+      );
+    listEvents
+      .mockReturnValueOnce(stale.promise)
+      .mockReturnValueOnce(fresh.promise);
+    const view = renderSection();
+    await openSection();
+    await waitFor(() => expect(listEvents).toHaveBeenCalledTimes(1));
+    view.rerender(
+      <SceneInterpretationSection
+        projectId="proj"
+        sceneId="s1"
+        sceneTitleOf={sceneTitleOf}
+        refreshKey={1}
+      />,
+    );
+    await waitFor(() => expect(listEvents).toHaveBeenCalledTimes(2));
+    // The same Scene, a new set of candidates: the first read finishes last.
+    await act(async () => {
+      fresh.finish([
+        { id: "e1", title: "新しい題" },
+        { id: "e2", title: "教室の朝" },
+      ]);
+    });
+    expect(await screen.findByText("新しい題")).toBeInTheDocument();
+    await act(async () => {
+      stale.finish([{ id: "e1", title: "古い題" }]);
+    });
+    expect(screen.queryByText("古い題")).not.toBeInTheDocument();
+    expect(screen.getByText("新しい題")).toBeInTheDocument();
+  });
+
+  it("drops a chronicle read of the previous project, and reads the new project's events", async () => {
+    const stale = deferred<unknown>();
+    const fresh = deferred<unknown>();
+    list.mockResolvedValue(
+      page([item({ existingEvents: [hint("e1", ["same-title"])] })]),
+    );
+    listEvents
+      .mockReturnValueOnce(stale.promise)
+      .mockReturnValueOnce(fresh.promise);
+    const view = renderSection();
+    await openSection();
+    await waitFor(() => expect(listEvents).toHaveBeenCalledTimes(1));
+    publishCurrentProjectId("proj2");
+    view.rerender(
+      <SceneInterpretationSection
+        projectId="proj2"
+        sceneId="s1"
+        sceneTitleOf={sceneTitleOf}
+      />,
+    );
+    await waitFor(() => expect(listEvents).toHaveBeenCalledTimes(2));
+    expect(listEvents).toHaveBeenLastCalledWith("proj2");
+    await act(async () => {
+      fresh.finish([{ id: "e1", title: "新しい題" }]);
+    });
+    expect(await screen.findByText("新しい題")).toBeInTheDocument();
+    await act(async () => {
+      stale.finish([{ id: "e1", title: "古い題" }]);
+    });
+    expect(screen.queryByText("古い題")).not.toBeInTheDocument();
+    expect(screen.getByText("新しい題")).toBeInTheDocument();
+  });
+
+  it("drops a chronicle read of the previous workspace", async () => {
+    const stale = deferred<unknown>();
+    const fresh = deferred<unknown>();
+    setCurrentWorkspaceIdentity({ path: "/workspace-a", openRevision: 1 });
+    list.mockResolvedValue(
+      page([item({ existingEvents: [hint("e1", ["same-title"])] })]),
+    );
+    listEvents
+      .mockReturnValueOnce(stale.promise)
+      .mockReturnValueOnce(fresh.promise);
+    renderSection();
+    await openSection();
+    await waitFor(() => expect(listEvents).toHaveBeenCalledTimes(1));
+    act(() =>
+      setCurrentWorkspaceIdentity({ path: "/workspace-b", openRevision: 2 }),
+    );
+    await waitFor(() => expect(listEvents).toHaveBeenCalledTimes(2));
+    expect(listEvents).toHaveBeenLastCalledWith("proj");
+    await act(async () => {
+      fresh.finish([{ id: "e1", title: "新しい題" }]);
+    });
+    expect(await screen.findByText("新しい題")).toBeInTheDocument();
+    await act(async () => {
+      stale.finish([{ id: "e1", title: "古い題" }]);
+    });
+    expect(screen.queryByText("古い題")).not.toBeInTheDocument();
+    expect(screen.getByText("新しい題")).toBeInTheDocument();
+  });
+
+  it("reads the titles again when the chronicle changes while the section stays open", async () => {
+    list.mockResolvedValue(
+      page([item({ existingEvents: [hint("e1", ["same-title"])] })]),
+    );
+    listEvents
+      .mockResolvedValueOnce([{ id: "e1", title: "転校生の到着" }])
+      .mockResolvedValue([{ id: "e1", title: "転入生の到着" }]);
+    renderSection();
+    await openSection();
+    expect(await screen.findByText("転校生の到着")).toBeInTheDocument();
+    // The number stays the same; only the title in the chronicle changes.
+    act(() => {
+      useChronicleStore.getState().bumpRevision();
+    });
+    expect(await screen.findByText("転入生の到着")).toBeInTheDocument();
+    expect(screen.queryByText("転校生の到着")).not.toBeInTheDocument();
+    expect(listEvents).toHaveBeenCalledTimes(2);
+    expect(listEvents).toHaveBeenLastCalledWith("proj");
+  });
+
+  it("does not read the chronicle on its change while no card has a candidate", async () => {
+    list.mockResolvedValue(page([item({ existingEvents: [] })]));
+    renderSection();
+    await openSection();
+    await screen.findAllByTestId("scene-interpretation-card");
+    act(() => {
+      useChronicleStore.getState().bumpRevision();
+    });
+    expect(listEvents).not.toHaveBeenCalled();
   });
 });
