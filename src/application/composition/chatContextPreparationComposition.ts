@@ -73,6 +73,7 @@ import {
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import {
   listCodexContextMetadata,
+  listCodexContextSnapshot,
   listCodexEntriesForContext,
   listCodexEntriesForContextByIds,
   type CodexContextEntry,
@@ -1437,6 +1438,7 @@ function createProductionSceneSourceDeps(input: {
   return createSceneContextSourceDeps({
     listCodexEntries: listCodexEntriesForContext,
     listCodexContextMetadata,
+    listCodexContextSnapshot,
     listCodexEntriesByIds: listCodexEntriesForContextByIds,
     listTreeNodes: (projectId) =>
       projectId === input.projectId ? input.treeNodes : [],
@@ -1561,6 +1563,7 @@ function createProductionNonSceneSourceDeps(
     fetchProjectContext: fetchRequiredProjectContext,
     listCodexEntries: listCodexEntriesForContext,
     listCodexContextMetadata,
+    listCodexContextSnapshot,
     listCodexEntriesByIds: listCodexEntriesForContextByIds,
     getTemporalResolution: (projectId) => {
       if (projectId !== request.projectId) {

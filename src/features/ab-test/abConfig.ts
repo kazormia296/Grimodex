@@ -55,11 +55,13 @@ export function createVariantSlot(config: AbConfig = {}): AbSlot {
 
 /**
  * 枠の構成を送信用に正規化する。空白のみのフィールドは undefined に畳む。
- * `allowProvider=false` (inline) では provider を常に落とす。
+ * `allowProvider=false` (inline) では provider と endpointId を常に落とす。
+ * `defaultProvider` は押下の時の既定の提供元。枠が提供元を指定しない時の送信先になる。
  */
 export function normalizeAbConfig(
   config: AbConfig,
   allowProvider: boolean,
+  defaultProvider?: string | null,
 ): AbConfig {
   const out: AbConfig = {};
   const provider = config.provider?.trim();
@@ -68,10 +70,15 @@ export function normalizeAbConfig(
   // provider は model とセットでのみ送る (provider 単独だと別プロバイダへ既定モデル名が
   // 漏れて誤動作する = isSlotComplete の不変条件)。model 無しの provider は落とす。
   if (allowProvider && provider && model) out.provider = provider;
-  // endpointId は OpenAI 互換 provider を実際に上書きする枠でのみ運ぶ。provider が
-  // 落ちた / 互換以外 / inline (allowProvider=false) の枠では stale な endpoint を残さない。
+  // endpointId は、実効の提供元 (枠の指定、無ければ既定) が OpenAI 互換の枠だけ運ぶ。
+  // 実効の提供元が互換以外の枠では運ばない。
   const endpointId = config.endpointId?.trim();
-  if (out.provider === "openai-compatible" && endpointId) {
+  const effectiveProvider = out.provider ?? defaultProvider?.trim();
+  if (
+    allowProvider &&
+    endpointId &&
+    effectiveProvider === "openai-compatible"
+  ) {
     out.endpointId = endpointId;
   }
   const promptVariant = config.promptVariant?.trim();
@@ -80,12 +87,13 @@ export function normalizeAbConfig(
 }
 
 /**
- * この枠が基準 (既定) と実際に差分を持つか。provider / model / promptVariant の
+ * この枠が基準 (既定) と実際に差分を持つか。provider / endpointId / model / promptVariant の
  * いずれかが指定されていれば差分あり。
  */
 export function slotDiffersFromBaseline(config: AbConfig): boolean {
   return !!(
     config.provider?.trim() ||
+    config.endpointId?.trim() ||
     config.model?.trim() ||
     config.promptVariant?.trim()
   );
@@ -100,11 +108,14 @@ export function isComparisonMeaningful(slots: AbSlot[]): boolean {
 }
 
 /**
- * 枠の構成が実行可能な形で揃っているか。provider を上書きする枠はモデルも必須
- * (モデル空のまま別プロバイダへ投げると既定プロバイダのモデル名が漏れて誤動作する)。
+ * 枠の構成が実行可能な形で揃っているか。provider を上書きする枠と、接続先 (endpointId) を
+ * 選んだ枠はモデルも必須。provider の上書きは、モデル空のまま別プロバイダへ投げると
+ * 既定プロバイダのモデル名が漏れて誤動作するため。
  */
 export function isSlotComplete(config: AbConfig): boolean {
-  if (config.provider?.trim()) return !!config.model?.trim();
+  if (config.provider?.trim() || config.endpointId?.trim()) {
+    return !!config.model?.trim();
+  }
   return true;
 }
 

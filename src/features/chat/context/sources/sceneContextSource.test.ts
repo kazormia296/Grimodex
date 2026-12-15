@@ -21,6 +21,8 @@ import type { ChatMessage } from "../../chatTypes";
 import { buildSystemPrompt } from "../../contextBuilder";
 import { createApprovedCodexRanker } from "../../context/approvedCodexRank";
 import { createSceneTurnContextRequest } from "../turnContextRequest";
+import { CodexContextReadError, stripCodexContent } from "./codexContextIndex";
+import { contextReadSequence } from "./codexPhaseRead.testSupport";
 import { resolveChatTurnRoute } from "../../turn/resolveTurnRoute";
 import { DEFAULT_AI_SETTINGS, type AiSettings } from "../../types";
 import {
@@ -282,6 +284,57 @@ function phaseDeps(phases: CodexEntryPhase[], options: PhaseDepsOptions = {}) {
 }
 
 describe("collectSceneContext", () => {
+  it.each(["同じ指定", "項目", "Phase", "取得", "解決"])(
+    "読み順と照合の結果を確認する（%s）",
+    async (step) => {
+      const { deps, check } = contextReadSequence(step);
+      await check(
+        collectSceneContext(
+          request({ prefetch: false }),
+          createSceneContextSourceDeps(deps),
+        ),
+      );
+    },
+  );
+
+  it("snapshot の行に対して Phase を照合する", async () => {
+    const child = entry({
+      id: "b",
+      name: "乙",
+      parentId: "a",
+      contextMode: "hidden",
+    });
+    const parent = entry({ id: "a", name: "甲", contextMode: "always" });
+    const deps = phaseDeps([]);
+    const metadata = vi.fn(deps.listCodexContextMetadata);
+    const full = vi.fn(deps.listCodexEntriesByIds);
+    const phases = vi
+      .fn(deps.listPhases)
+      .mockResolvedValueOnce([
+        phase({ id: "p", entryId: child.id, contextModeOverride: "mentioned" }),
+      ])
+      .mockResolvedValueOnce([]);
+    const snapshot = vi.fn(async () => ({
+      entries: [parent, child].map(stripCodexContent),
+      phases: [
+        phase({ id: "p", entryId: child.id, contextModeOverride: "hidden" }),
+      ],
+    }));
+    await expect(
+      collectSceneContext(request({ entries: [parent, child] }), {
+        ...deps,
+        listCodexContextSnapshot: snapshot,
+        listPhases: phases,
+        listCodexContextMetadata: metadata,
+        listCodexEntriesByIds: full,
+      }),
+    ).rejects.toBeInstanceOf(CodexContextReadError);
+    expect(phases.mock.calls).toEqual([[["a", "b"]], [["a"]]]);
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(parent.projectId);
+    expect(metadata).not.toHaveBeenCalled();
+    expect(full).not.toHaveBeenCalled();
+  });
+
   it("場面の地図に Phase 解決後の全項目と参照できる項目、会話の除外を渡す", async () => {
     const entries = [
       entry({ id: "p", name: "親", aliases: '["別名"]' }),
@@ -470,11 +523,21 @@ describe("collectSceneContext", () => {
 
   it("uses the request project id and source snapshot without global project lookup", async () => {
     const listCodexEntries = vi.fn(async () => []);
+    const listCodexContextSnapshot = vi.fn(async () => ({
+      entries: [],
+      phases: [],
+    }));
     const result = await collectSceneContext(
       request(),
-      createSceneContextSourceDeps({ listCodexEntries }),
+      createSceneContextSourceDeps({
+        listCodexEntries,
+        listCodexContextSnapshot,
+      }),
     );
 
+    expect(listCodexContextSnapshot).toHaveBeenCalledExactlyOnceWith(
+      "project-1",
+    );
     expect(listCodexEntries).not.toHaveBeenCalled();
     expect(result.scene.id).toBe("scene-1");
     expect(result.project?.title).toBe("Project");
