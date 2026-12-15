@@ -590,6 +590,95 @@ fn order_fingerprint(
     hex::encode(Sha256::digest(out))
 }
 
+/// 走査で行ごとに残す鍵だけ。状態の全体は残さず、頁に入る行を後で番号で読み直す。
+struct KeyRow {
+    key: SortKey,
+    change_id: String,
+    /// 版。整数でない行（読めない行に限る）は None。
+    version: Option<i64>,
+    /// 発生の鍵の保存された生のバイト列。指紋にだけ使う。
+    occurrence_key: Vec<u8>,
+    /// 削除の印。読めない行は属性も印も分からないので None。
+    deleted: Option<bool>,
+}
+
+impl KeyRow {
+    /// 指紋の 1 行。読めた行は版・発生の鍵・削除の印・並びの鍵を入れ、読めない行は番号と「u」だけ。
+    fn fingerprint_row(&self) -> (String, Vec<u8>) {
+        let mut bytes = Vec::new();
+        push_field(&mut bytes, self.change_id.as_bytes());
+        match (self.version, self.deleted) {
+            (Some(version), Some(deleted)) => {
+                push_field(&mut bytes, version.to_string().as_bytes());
+                push_field(&mut bytes, &self.occurrence_key);
+                push_field(&mut bytes, if deleted { b"1" } else { b"0" });
+                self.key.push_order(&mut bytes);
+            }
+            _ => push_field(&mut bytes, b"u"),
+        }
+        (self.change_id.clone(), bytes)
+    }
+}
+
+/// 読めた行の位置と配置。走査と読み直しで同じ決め方を使い、並びの鍵を一致させる。
+fn place(
+    entry: &StateHistoryEntry,
+    ranks: &SceneRanks,
+) -> Result<(Position, Placement), InvalidStateChange> {
+    let scene_id = current_evidence(&entry.state)?.scene_id.clone();
+    let placement = match ranks.get(scene_id.as_str()) {
+        Some(&rank) => Placement::InReadingOrder(rank),
+        None => Placement::OutsideReadingOrder,
+    };
+    let position = Position::Placed {
+        facet_key: entry.state.first.facet_key.clone(),
+        scene_id,
+        start_utf16: entry.state.start_utf16,
+        change_id: entry.change_id.clone(),
+    };
+    Ok((position, placement))
+}
+
+/// 頁に入る行を、同じ取引の中で番号で読み直す。読めない行は読み直さず、番号だけの項目にする。
+/// 走査で数えた行と読み直した行が食い違えば、同じ取引では起きないので拒む。
+fn reread_row(
+    reread: &mut rusqlite::Statement<'_>,
+    entry_id: &str,
+    row: &KeyRow,
+    ranks: &SceneRanks,
+) -> Result<(HistoryItem, Position), HistoryReadError> {
+    if row.deleted.is_none() {
+        let change_id = row.change_id.clone();
+        return Ok((
+            HistoryItem::Unreadable {
+                change_id: change_id.clone(),
+            },
+            Position::Unreadable { change_id },
+        ));
+    }
+    let raw = reread
+        .query_row(params![entry_id, row.change_id], RawRow::read)
+        .optional()?
+        .ok_or(HistoryReadError::Unknown)?;
+    let entry = raw
+        .into_entry(entry_id)
+        .map_err(|_| HistoryReadError::Unknown)?;
+    let (position, placement) = place(&entry, ranks).map_err(|_| HistoryReadError::Unknown)?;
+    if position.sort_key(ranks) != row.key
+        || Some(entry.version) != row.version
+        || Some(entry.state.deleted) != row.deleted
+    {
+        return Err(HistoryReadError::Unknown);
+    }
+    Ok((
+        HistoryItem::Change {
+            entry: Box::new(entry),
+            placement,
+        },
+        position,
+    ))
+}
+
 /// 項目の変化を、属性 → 読む順 → 場面内の位置 → 番号の順に 1 頁読む（読み取りだけ）。
 /// 件数は 1〜100 に丸める。続きは前の頁の末尾の位置より後から読む。
 fn read_history_page(
@@ -606,87 +695,75 @@ fn read_history_page(
     }
     let limit = limit.clamp(MIN_PAGE_LIMIT, MAX_PAGE_LIMIT);
     let ranks = scene_ranks(tx, project_id)?;
-    let mut rows: Vec<(SortKey, Position, HistoryItem)> = Vec::new();
-    // 指紋の入力。削除の行も読めない行も含め、全行を除外より前に 1 つずつ記録する。
-    let mut order_rows: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut rows: Vec<KeyRow> = Vec::new();
+    // 番号が取れない行は、全体を読めないものとして拒む。残りの行は鍵だけを残す。
     scan_entry_rows::<HistoryReadError, _>(tx, entry_id, |raw| {
-        // 番号が取れない行は、全体を読めないものとして拒む。
-        let number = raw.change_id_text().ok_or(HistoryReadError::Unknown)?;
-        let stored_key = raw.occurrence_key.clone();
-        let readable = raw.into_entry(entry_id).ok().and_then(|entry| {
-            let scene_id = current_evidence(&entry.state).ok()?.scene_id.clone();
-            let placement = match ranks.get(scene_id.as_str()) {
-                Some(&rank) => Placement::InReadingOrder(rank),
-                None => Placement::OutsideReadingOrder,
-            };
-            let position = Position::Placed {
-                facet_key: entry.state.first.facet_key.clone(),
-                scene_id,
-                start_utf16: entry.state.start_utf16,
-                change_id: entry.change_id.clone(),
-            };
-            Some((entry, position, placement))
+        let change_id = raw.change_id_text().ok_or(HistoryReadError::Unknown)?;
+        let version = raw.version;
+        let occurrence_key = raw.occurrence_key.clone();
+        // 並びの鍵と削除の印を求めるために状態を一時的に読む。読んだ全体は残さない。
+        let read = raw.into_entry(entry_id).ok().and_then(|entry| {
+            let (position, _) = place(&entry, &ranks).ok()?;
+            Some((position.sort_key(&ranks), entry.state.deleted))
         });
-        match readable {
-            Some((entry, position, placement)) => {
-                let key = position.sort_key(&ranks);
-                let mut bytes = Vec::new();
-                push_field(&mut bytes, number.as_bytes());
-                push_field(&mut bytes, entry.version.to_string().as_bytes());
-                push_field(&mut bytes, &stored_key);
-                push_field(&mut bytes, if entry.state.deleted { b"1" } else { b"0" });
-                key.push_order(&mut bytes);
-                order_rows.push((number, bytes));
-                if entry.state.deleted && !include_deleted {
-                    return Ok(());
-                }
-                rows.push((
-                    key,
-                    position,
-                    HistoryItem::Change {
-                        entry: Box::new(entry),
-                        placement,
-                    },
-                ));
-            }
-            None => {
-                // 属性も削除の印も分からないので、削除の除外には掛けず必ず返す。
-                let mut bytes = Vec::new();
-                push_field(&mut bytes, number.as_bytes());
-                push_field(&mut bytes, b"u");
-                order_rows.push((number.clone(), bytes));
-                let position = Position::Unreadable {
-                    change_id: number.clone(),
-                };
-                let key = position.sort_key(&ranks);
-                rows.push((key, position, HistoryItem::Unreadable { change_id: number }));
-            }
-        }
+        rows.push(match read {
+            Some((key, deleted)) => KeyRow {
+                key,
+                change_id,
+                version,
+                occurrence_key,
+                deleted: Some(deleted),
+            },
+            None => KeyRow {
+                key: SortKey::Unreadable {
+                    change_id: change_id.clone(),
+                },
+                change_id,
+                version,
+                occurrence_key,
+                deleted: None,
+            },
+        });
         Ok(())
     })?;
-    let fingerprint = order_fingerprint(include_deleted, &ranks, order_rows);
+    // 指紋は、削除の行も読めない行も含め、除外より前の全行から作る。
+    let fingerprint = order_fingerprint(
+        include_deleted,
+        &ranks,
+        rows.iter().map(KeyRow::fingerprint_row).collect(),
+    );
     // 続きは、読んだ時と並びが同じ時だけ読める。最初の頁は比べない（InvalidCursor の検査の後）。
     if cursor.is_some_and(|after| after.fingerprint != fingerprint) {
         return Err(HistoryReadError::StaleCursor);
     }
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    // 削除の印のある行は、表示しない限り除く。読めない行は印が分からないので除かない。
+    rows.retain(|row| include_deleted || row.deleted != Some(true));
+    rows.sort_by(|a, b| a.key.cmp(&b.key));
     let start = cursor.map_or(0, |after| {
         let after = after.position.sort_key(&ranks);
-        rows.partition_point(|(key, _, _)| *key <= after)
+        rows.partition_point(|row| row.key <= after)
     });
     let has_more = rows.len() > start + limit;
-    let next = has_more.then(|| HistoryCursor {
-        project_id: project_id.into(),
-        entry_id: entry_id.into(),
-        position: rows[start + limit - 1].1.clone(),
-        fingerprint: fingerprint.clone(),
-    });
-    let items = rows
-        .into_iter()
-        .skip(start)
-        .take(limit)
-        .map(|(_, _, item)| item)
-        .collect();
+    let end = rows.len().min(start + limit);
+    // 頁に入る行だけを、同じ取引の中で番号で読み直す。
+    let mut reread = tx.prepare(
+        "SELECT change_id, occurrence_key, version, state_json
+         FROM codex_state_changes WHERE entry_id = ?1 AND change_id = ?2",
+    )?;
+    let mut page = Vec::with_capacity(end - start);
+    for row in &rows[start..end] {
+        page.push(reread_row(&mut reread, entry_id, row, &ranks)?);
+    }
+    let next = match (has_more, page.last()) {
+        (true, Some((_, position))) => Some(HistoryCursor {
+            project_id: project_id.into(),
+            entry_id: entry_id.into(),
+            position: position.clone(),
+            fingerprint,
+        }),
+        _ => None,
+    };
+    let items = page.into_iter().map(|(item, _)| item).collect();
     Ok(HistoryPage { items, next })
 }
 
@@ -1901,5 +1978,107 @@ mod tests {
         let entry_next =
             read_history_page_in_transaction(&db, "p", "entry:1", true, Some(&cursor), 4);
         assert_eq!(entry_next.unwrap(), direct);
+    }
+
+    /// 読めない行の版だけを変えても、頁の中身と続きの検査は変わらない。読めない行は番号だけで項目になり、
+    /// 指紋にも版を入れないため（読めない行の頁の中身は番号だけで決まる）。
+    #[test]
+    fn an_unreadable_row_version_alone_leaves_the_page_and_the_continuation() {
+        let mut db = reading_db();
+        let first = read_page(&mut db, "entry:1", true, None, 8).unwrap();
+        let cursor = first
+            .next
+            .clone()
+            .expect("more than eight changes are read first");
+        let before = read_page(&mut db, "entry:1", true, Some(&cursor), 2).unwrap();
+        assert_eq!(numbers(&before), ["change:08", "change:09"]);
+        assert!(matches!(
+            before.items.last(),
+            Some(HistoryItem::Unreadable { change_id }) if change_id.as_str() == "change:09"
+        ));
+        let next = before.next.clone().expect("change:10 is still to be read");
+        let last = read_page(&mut db, "entry:1", true, Some(&next), 2).unwrap();
+        db.execute_batch(
+            "PRAGMA query_only = OFF;
+             UPDATE codex_state_changes SET version = version + 1 WHERE change_id = 'change:09';
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        let version: i64 = db
+            .query_row(
+                "SELECT version FROM codex_state_changes WHERE change_id = 'change:09'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 2, "the version really changed");
+        assert_eq!(read_page(&mut db, "entry:1", true, None, 8), Ok(first));
+        assert_eq!(
+            read_page(&mut db, "entry:1", true, Some(&cursor), 2),
+            Ok(before)
+        );
+        assert_eq!(
+            read_page(&mut db, "entry:1", true, Some(&next), 2),
+            Ok(last)
+        );
+    }
+
+    /// 計測（手動）。項目の行数を 1・100・1000・2000 にして、1 頁目と中間の頁を 3 回ずつ計る。
+    /// 中間の頁は、頁数の半分の番号（0 始まり）の頁。2 頁未満の項目には中間の頁がない。
+    /// 本番は change_id に一意の索引がある（codex_state_v56.sql の主キー）。試験の表には無いので、
+    /// 索引ありを主に、索引なしを参考に計る。時間では assert しない。走らせ方は `-- --ignored --nocapture`。
+    #[test]
+    #[ignore]
+    fn measure_history_page_time_by_row_count() {
+        fn min_and_median(mut millis: Vec<f64>) -> (f64, f64) {
+            millis.sort_by(f64::total_cmp);
+            (millis[0], millis[millis.len() / 2])
+        }
+        for indexed in [true, false] {
+            for count in [1, 100, 1000, 2000] {
+                let db = paged_db(count);
+                if indexed {
+                    db.execute_batch(
+                        "PRAGMA query_only = OFF;
+                         CREATE UNIQUE INDEX by_change ON codex_state_changes(change_id);
+                         PRAGMA query_only = ON;",
+                    )
+                    .unwrap();
+                }
+                let page_of = |cursor: Option<&HistoryCursor>| {
+                    read_history_page_in_transaction(&db, "p", "entry:1", false, cursor, 100)
+                        .unwrap()
+                };
+                let timed = |cursor: Option<&HistoryCursor>| {
+                    let started = std::time::Instant::now();
+                    let items = page_of(cursor).items.len();
+                    (started.elapsed().as_secs_f64() * 1000.0, items)
+                };
+                let pages = count.div_ceil(100);
+                let mut to_middle: Option<HistoryCursor> = None;
+                if pages >= 2 {
+                    for _ in 0..pages / 2 {
+                        to_middle = page_of(to_middle.as_ref()).next;
+                    }
+                }
+                let first: Vec<(f64, usize)> = (0..3).map(|_| timed(None)).collect();
+                assert!(first.iter().all(|(_, items)| *items == count.min(100)));
+                let first_ms: Vec<f64> = first.iter().map(|(ms, _)| *ms).collect();
+                let (first_min, first_median) = min_and_median(first_ms.clone());
+                let middle = if pages >= 2 {
+                    let runs: Vec<(f64, usize)> =
+                        (0..3).map(|_| timed(to_middle.as_ref())).collect();
+                    assert!(runs.iter().all(|(_, items)| *items == 100));
+                    let ms: Vec<f64> = runs.iter().map(|(ms, _)| *ms).collect();
+                    let (min, median) = min_and_median(ms.clone());
+                    format!("middle_min_ms={min:.1} middle_median_ms={median:.1} middle_runs_ms={ms:.1?}")
+                } else {
+                    "middle=該当なし".to_owned()
+                };
+                println!(
+                    "MEASURE indexed={indexed} rows={count} first_min_ms={first_min:.1} first_median_ms={first_median:.1} first_runs_ms={first_ms:.1?} {middle}"
+                );
+            }
+        }
     }
 }
