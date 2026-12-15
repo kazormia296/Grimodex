@@ -64,9 +64,15 @@ function board(height = "200px") {
   return element;
 }
 
-function card(parent: HTMLElement, id: string, top: number, revision = 1) {
+function card(
+  parent: HTMLElement,
+  id: string,
+  top: number,
+  revision = 1,
+  height = 40,
+) {
   const element = document.createElement("div");
-  element.style.cssText = `position:absolute;left:0;top:${top}px;width:100px;height:40px`;
+  element.style.cssText = `position:absolute;left:0;top:${top}px;width:100px;height:${height}px`;
   parent.append(element);
   disposers.push(watchBeatCard(element, id, "p", revision));
   return {
@@ -291,4 +297,34 @@ it("規則 3: 小数の切り取り枠に 1 px 未満で重なって静止して
   window.dispatchEvent(new Event("focus"));
   await frames();
   expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("規則 2: 指定の 1 件の判定で切り取り枠の外と見なした後、同じ処理の中で枠が戻っても、カードは動かないまま次の計測で読み直す", async () => {
+  listen();
+  const area = board();
+  const a = card(area, "a", 60);
+  await frames();
+  expect(read).toHaveBeenCalledOnce();
+  read.mockClear();
+  const before = a.element.getBoundingClientRect().top;
+  area.style.height = "40px";
+  expect(await refreshBeatRowFirst("a")).toBeUndefined();
+  area.style.height = "200px";
+  expect(a.element.getBoundingClientRect().top).toBe(before);
+  await frames();
+  expect(read.mock.calls).toEqual([[["a"]]]);
+});
+
+it("規則 3: 高さ 1,600 px のカードでも、小数の食い違いで静止した後に 2 px ほど内へ動けば読む", async () => {
+  listen();
+  const area = board("200.4px");
+  const a = card(area, "a", 200.1, 1, 1600);
+  await frames();
+  expect(computed.get(a.element)?.isIntersecting).toBe(true);
+  expect(intersectsBeatCard(a.element)).toBe(false);
+  expect(read).not.toHaveBeenCalled();
+  a.move(198);
+  await frames();
+  expect(read).toHaveBeenCalledOnce();
+  expect(read.mock.calls[0][0]).toEqual(["a"]);
 });
