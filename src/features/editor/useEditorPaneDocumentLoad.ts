@@ -6,7 +6,6 @@ import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
-import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import {
   setLoadedBeats,
   useBeginUnplacedBeatLoad,
@@ -496,7 +495,7 @@ export function useEditorPaneDocumentLoad({
               const beats = JSON.parse(loaded.unplacedBeatsDoc ?? "[]");
               setLoadedBeats(nodeId, beats);
             } catch {
-              useUnplacedBeatsStore.getState().setBeats(nodeId, [], "load");
+              // 読めない列は読込みを見送る（置き場には入れない）。
             }
             const curPreview = useTreeStore.getState().nodePreviews[nodeId];
             if (!prepared && curPreview?.placed == null) {
