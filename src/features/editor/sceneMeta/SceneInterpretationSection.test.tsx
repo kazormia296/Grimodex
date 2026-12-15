@@ -31,6 +31,9 @@ import {
   getCurrentWorkspaceIdentity,
   setCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
+// The panel is a lazy chunk. Load it before the tests, so that the first open
+// does not spend the 1 s waits on its first transform (the load is not under test).
+import "./SceneInterpretationPanel";
 import { SceneInterpretationMount } from "./SceneInterpretationMount";
 import { SceneInterpretationSection } from "./SceneInterpretationSection";
 import {
