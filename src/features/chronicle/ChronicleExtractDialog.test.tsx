@@ -2107,4 +2107,108 @@ describe("ChronicleExtractDialog 取り込みを有効にする（P0d）", () =>
     await flush();
     expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
   });
+
+  it("set の応答が壊れていても、読み直しが manual-apply なら完了の文（status）。版違いの文は出ない", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3), manualApply(4));
+    policyReplies.set.push(policyPayload({ version: null }));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(DONE_TEXT)).toHaveAttribute(
+      "role",
+      "status",
+    );
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+    expect(screen.queryByText(FAILED_TEXT)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: ENABLE_BUTTON }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("set の応答が壊れて読み直しも有効でなければ、版違いではなく失敗の文（alert）", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3), reviewOnly(4));
+    policyReplies.set.push(policyPayload({ version: null }));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(FAILED_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+  });
+
+  it("送る前の最新の応答が壊れていたら、送らず、失敗の文を出し、ボタンは残す", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3, { version: null }));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(FAILED_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    await waitFor(() => expect(confirmDialog()).not.toBeInTheDocument());
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+  });
+
+  it("送る前の読み取りの間に作業場を切り替えたら、送らず、文も出さない", async () => {
+    let resolveLatest!: (value: Record<string, unknown>) => void;
+    policyReplies.get.push(
+      reviewOnly(3),
+      new Promise<Record<string, unknown>>((resolve) => {
+        resolveLatest = resolve;
+      }),
+    );
+    const { rerender } = renderDialog();
+    await confirmEnable();
+    await waitFor(() =>
+      expect(callsTo("narrative_runtime_policy_get")).toHaveLength(2),
+    );
+    publishScope(SCOPE_B);
+    rerender(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_B}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+    // 作業場 A の読みは後から返るが、送らない（set が呼ばれない）。
+    resolveLatest(reviewOnly(5));
+    await flush();
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+    expect(screen.queryByText(DONE_TEXT)).not.toBeInTheDocument();
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+    expect(screen.queryByText(FAILED_TEXT)).not.toBeInTheDocument();
+  });
+
+  it("送る前の読み取りの間に作業場を切り替えたら、確認ダイアログを文なしで閉じ、古い読みで表示を変えない", async () => {
+    let resolveLatest!: (value: Record<string, unknown>) => void;
+    policyReplies.get.push(
+      reviewOnly(3),
+      new Promise<Record<string, unknown>>((resolve) => {
+        resolveLatest = resolve;
+      }),
+    );
+    const { rerender } = renderDialog();
+    await confirmEnable();
+    await waitFor(() =>
+      expect(callsTo("narrative_runtime_policy_get")).toHaveLength(2),
+    );
+    publishScope(SCOPE_B);
+    // 親は閉じず、画面は開いたまま作業場だけが変わる（確認だけを閉じる形）。
+    rerender(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_B}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+    resolveLatest(manualApply(5));
+    await waitFor(() => expect(confirmDialog()).not.toBeInTheDocument());
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+    expect(screen.queryByText(DONE_TEXT)).not.toBeInTheDocument();
+    // 古い読み（manual-apply）で表示を変えない。ボタンは残る。
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+  });
 });

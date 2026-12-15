@@ -730,16 +730,18 @@ export function ChronicleExtractDialog({
     const isCurrent = () => isSessionCurrent(session);
     void enableChronicleApply(isCurrent, runtimePolicy)
       .then((result) => {
+        // 確認は、送らなかった時（cancelled）も組・作業場が変わった時も閉じる。
+        // 文と policy の更新は、今の組のままの時だけ。
+        setEnableConfirmOpen(false);
         if (result.kind === "cancelled" || !isCurrent()) return;
         setRuntimePolicy(result.policy);
-        setEnableConfirmOpen(false);
         if (result.kind === "done") setEnableOutcome("done");
         else if (result.kind === "stale") setEnableOutcome("stale");
         else if (result.kind === "failed") setEnableOutcome("failed");
       })
       .catch(() => {
-        if (!isCurrent()) return;
         setEnableConfirmOpen(false);
+        if (!isCurrent()) return;
         setEnableOutcome("failed");
       })
       .finally(() => {
