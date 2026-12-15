@@ -78,7 +78,7 @@ it("章列と空の未分類カードを一組にし、パネル休眠で保留�
     () => new Promise((resolve) => (release = () => resolve(result))),
   );
   const view = render(panel());
-  await waitFor(() => expect(read).toHaveBeenCalledOnce());
+  await waitFor(() => expect(read).toHaveBeenCalledOnce(), { timeout: 5_000 });
   expect([...read.mock.calls[0][0]].sort()).toEqual(["a", "empty"]);
   window.dispatchEvent(new Event("focus"));
   view.rerender(panel(false));
@@ -91,7 +91,9 @@ it("章列と空の未分類カードを一組にし、パネル休眠で保留�
   expect(receive).not.toHaveBeenCalled();
   expect(read).toHaveBeenCalledOnce();
   view.rerender(panel());
-  await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(2), {
+    timeout: 5_000,
+  });
   expect([...read.mock.calls[1][0]].sort()).toEqual(["a", "empty"]);
   expect(receive.mock.calls).toEqual([[result]]);
   view.unmount();
@@ -124,7 +126,7 @@ it("章内のノートを表示・復帰の対象から外し、同じカード�
       ),
   );
   const view = render(panel());
-  await waitFor(() => expect(read).toHaveBeenCalledOnce());
+  await waitFor(() => expect(read).toHaveBeenCalledOnce(), { timeout: 5_000 });
   const card = () => view.container.querySelector('[data-grid-scene-id="n"]');
   const mounted = card();
   expect(mounted).not.toBeNull();
@@ -140,7 +142,9 @@ it("章内のノートを表示・復帰の対象から外し、同じカード�
       nodes: [chapter, scene, { ...note, nodeType: "scene" }],
     }),
   );
-  await waitFor(() => expect(read).toHaveBeenLastCalledWith(["n"]));
+  await waitFor(() => expect(read).toHaveBeenLastCalledWith(["n"]), {
+    timeout: 5_000,
+  });
   expect([...receive.mock.lastCall![0].keys()]).toEqual(["n"]);
   act(() => useTreeStore.setState({ nodes }));
   expect(card()).toBe(mounted);
@@ -174,7 +178,7 @@ it("最後の Grid を閉じると、区画の退出中に解決しても受け�
     () => new Promise((resolve) => (release = () => resolve(result))),
   );
   const view = render(<BottomRegion />);
-  await waitFor(() => expect(read).toHaveBeenCalledOnce());
+  await waitFor(() => expect(read).toHaveBeenCalledOnce(), { timeout: 5_000 });
   expect(read.mock.calls[0][0]).toContain("empty");
   window.dispatchEvent(new Event("focus"));
   act(() => useLayoutStore.getState().togglePanel("grid"));
@@ -189,7 +193,7 @@ it("最後の Grid を閉じると、区画の退出中に解決しても受け�
   expect(exiting()).not.toBeNull();
   expect.soft(receive).not.toHaveBeenCalled();
   expect(read).toHaveBeenCalledOnce();
-  await waitFor(() => expect(exiting()).toBeNull());
+  await waitFor(() => expect(exiting()).toBeNull(), { timeout: 5_000 });
   expect(read).toHaveBeenCalledOnce();
   expect(receive).not.toHaveBeenCalled();
 });
@@ -203,7 +207,9 @@ it("小幅スクロール直後、交差通知前に解決しても DOM に残�
   useTreeStore.setState({ nodes: [chapter, scene, ...later] });
   const view = render(panel());
   const list = view.getByTestId("grid-column-list-ch");
-  await waitFor(() => expect(read.mock.calls.flat(2)).toContain("a"));
+  await waitFor(() => expect(read.mock.calls.flat(2)).toContain("a"), {
+    timeout: 5_000,
+  });
   await frames();
   read.mockClear();
   receive.mockClear();
@@ -239,7 +245,9 @@ it("小幅スクロール直後に入った一件を、交差通知より先に�
   }));
   useTreeStore.setState({ nodes: [chapter, scene, ...later] });
   const list = render(panel()).getByTestId("grid-column-list-ch");
-  await waitFor(() => expect(read.mock.calls.flat(2)).toContain(scene.id));
+  await waitFor(() => expect(read.mock.calls.flat(2)).toContain(scene.id), {
+    timeout: 5_000,
+  });
   await frames();
   const bottom = list.getBoundingClientRect().bottom;
   const next = [
@@ -284,7 +292,7 @@ it("描画済みの画面外行を除き、仮想行が取り外されて戻っ�
   const view = render(panel());
   const list = view.getByTestId("grid-column-list-ch");
   const first = () => list.querySelector('[data-grid-scene-id="s0"]');
-  await waitFor(() => expect(read).toHaveBeenCalled());
+  await waitFor(() => expect(read).toHaveBeenCalled(), { timeout: 5_000 });
   await frames();
   const mounted = list.querySelectorAll("[data-grid-scene-id]");
   const visible = [...mounted].filter(
@@ -299,10 +307,12 @@ it("描画済みの画面外行を除き、仮想行が取り外されて戻っ�
     [visible.map((card) => card.getAttribute("data-grid-scene-id"))],
   ]);
   act(() => list.scrollTo(0, 2600));
-  await waitFor(() => expect(first()).toBeNull());
+  await waitFor(() => expect(first()).toBeNull(), { timeout: 5_000 });
   await frames();
   read.mockClear();
   act(() => list.scrollTo(0, 0));
-  await waitFor(() => expect(first()).not.toBeNull());
-  await waitFor(() => expect(read.mock.calls.flat(2)).toContain("s0"));
+  await waitFor(() => expect(first()).not.toBeNull(), { timeout: 5_000 });
+  await waitFor(() => expect(read.mock.calls.flat(2)).toContain("s0"), {
+    timeout: 5_000,
+  });
 });

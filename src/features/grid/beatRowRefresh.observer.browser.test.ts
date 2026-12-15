@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { intersectsBeatCard } from "./beatCardIntersection";
+import { intersectsBeatCard, type ClipBox } from "./beatCardIntersection";
 import {
   refreshBeatRowFirst,
   registerBeatRowReceiver,
@@ -56,9 +56,9 @@ const frames = async (count = 3) => {
 };
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-function board(height = "200px") {
+function board(height = "200px", width = "300px") {
   const element = document.createElement("div");
-  element.style.cssText = `position:fixed;left:0;top:0;width:300px;height:${height};overflow:hidden`;
+  element.style.cssText = `position:fixed;left:0;top:0;width:${width};height:${height};overflow:hidden`;
   document.body.append(element);
   boards.push(element);
   return element;
@@ -70,9 +70,10 @@ function card(
   top: number,
   revision = 1,
   height = 40,
+  width = 100,
 ) {
   const element = document.createElement("div");
-  element.style.cssText = `position:absolute;left:0;top:${top}px;width:100px;height:${height}px`;
+  element.style.cssText = `position:absolute;left:0;top:${top}px;width:${width}px;height:${height}px`;
   parent.append(element);
   disposers.push(watchBeatCard(element, id, "p", revision));
   return {
@@ -327,4 +328,115 @@ it("規則 3: 高さ 1,600 px のカードでも、小数の食い違いで静�
   await frames();
   expect(read).toHaveBeenCalledOnce();
   expect(read.mock.calls[0][0]).toEqual(["a"]);
+});
+
+it("P2-1: 幅 280・高さ 4,000 px のカードは、判定が偽の交差（重なり 0.3 px）で静止しても観察と読取が増えず、2 px ほど内へ動くと読む", async () => {
+  listen();
+  const area = board("200.4px");
+  const a = card(area, "a", 200.1, 1, 4000, 280);
+  await frames();
+  expect(computed.get(a.element)?.isIntersecting).toBe(true);
+  expect(intersectsBeatCard(a.element)).toBe(false);
+  expect(read).not.toHaveBeenCalled();
+  const observes = observed.length;
+  await frames(5);
+  expect(observed.length).toBe(observes);
+  expect(read).not.toHaveBeenCalled();
+  a.move(198);
+  await frames();
+  expect(read).toHaveBeenCalledOnce();
+  expect(read.mock.calls[0][0]).toEqual(["a"]);
+});
+
+it("P2-1: 横に 1 割ほどしか見えない切り取り枠でも、判定が偽の交差で静止した後、2 px ほど内へ動くと読む", async () => {
+  listen();
+  const area = board("200.4px", "28.4px");
+  const a = card(area, "a", 200.1, 1, 4000, 280);
+  await frames();
+  expect(computed.get(a.element)?.isIntersecting).toBe(true);
+  expect(intersectsBeatCard(a.element)).toBe(false);
+  expect(read).not.toHaveBeenCalled();
+  const observes = observed.length;
+  await frames(5);
+  expect(observed.length).toBe(observes);
+  expect(read).not.toHaveBeenCalled();
+  a.move(198.1);
+  await frames();
+  expect(read).toHaveBeenCalledOnce();
+  expect(read.mock.calls[0][0]).toEqual(["a"]);
+});
+
+it("P2-2: 枠だけが一時的に変わって判定が偽になり、枠が戻った後も、戻った後の初回通知で 1 回だけ読む", async () => {
+  listen();
+  const area = board("40px");
+  card(area, "a", 60);
+  await frames();
+  expect(read).not.toHaveBeenCalled();
+  hold();
+  area.style.height = "200px";
+  await frames();
+  area.style.height = "40px";
+  release();
+  area.style.height = "200px";
+  await frames();
+  expect(read.mock.calls).toEqual([[["a"]]]);
+  expect(receive.mock.calls.map(([rows]) => [...rows.keys()])).toEqual([["a"]]);
+});
+
+it("P2-3: 切り取りの覚えを使っても使わなくても、判定の結果は同じ", async () => {
+  // 外の枠は縦に動く。その中の 12 段の入れ子は、段ごとに X だけ・Y だけ・両方・切り取り無しを循環させ、border を付ける。
+  const outer = board("300px", "400px");
+  outer.style.overflow = "auto";
+  const spacer = document.createElement("div");
+  spacer.style.height = "600px";
+  outer.append(spacer);
+  const clips = [
+    "overflow-x:clip",
+    "overflow-y:clip",
+    "overflow:hidden",
+    "overflow:visible",
+  ];
+  let parent: HTMLElement = outer;
+  for (let depth = 0; depth < 12; depth++) {
+    const child = document.createElement("div");
+    child.style.cssText = `position:relative;margin:${depth % 3}px 0 0 ${depth % 4}px;border:2px solid transparent;width:${360 - depth * 9}px;height:${320 - depth * 12}px;${clips[depth % clips.length]}`;
+    parent.append(child);
+    parent = child;
+  }
+  const cards: HTMLElement[] = [];
+  for (const [left, top] of [
+    [-20, 10],
+    [40, 60],
+    [90, 150],
+    [150, 230],
+    [10, 300],
+    [200, 120],
+    [260, 40],
+    [120, 280],
+  ]) {
+    const element = document.createElement("div");
+    element.style.cssText = `position:absolute;left:${left}px;top:${top}px;width:60px;height:50px`;
+    parent.append(element);
+    cards.push(element);
+  }
+  const results: boolean[] = [];
+  for (const scroll of [0, 90, 170, 260, 340, 450, 540]) {
+    outer.scrollTop = scroll;
+    expect(outer.scrollTop).toBe(scroll);
+    // 1 回の配送に当たる範囲は、1 つの Map を全カードで共有する（製品の使い方）。
+    const shared = new Map<Element, ClipBox | null>();
+    for (const card of cards) {
+      const plain = intersectsBeatCard(card);
+      expect(intersectsBeatCard(card, new Map()), `scroll ${scroll}`).toBe(
+        plain,
+      );
+      expect(intersectsBeatCard(card, shared), `scroll ${scroll} 共有`).toBe(
+        plain,
+      );
+      results.push(plain);
+    }
+  }
+  // 全部が同じ結果だと一致の確かめが空になるので、真と偽の両方が出ていることを見る。
+  expect(results).toContain(true);
+  expect(results).toContain(false);
 });
