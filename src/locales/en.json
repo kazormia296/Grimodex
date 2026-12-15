@@ -6385,7 +6385,15 @@
       "imported": "Imported {{count}} events",
       "imported_one": "Imported {{count}} event",
       "imported_other": "Imported {{count}} events",
-      "failed": "Extraction failed"
+      "failed": "Extraction failed",
+      "applyStopped": "Adding approved proposals is turned off for this workspace.",
+      "enableApply": "Turn on adding to the timeline…",
+      "enableApplyTitle": "Turn on adding to the timeline?",
+      "enableApplyBody": "Once it is on, approved proposals can be added to the timeline and to Codex. What is sent to the AI does not change. Maintenance and generic import can add approved proposals only where their own settings are on. This screen changes no other setting.",
+      "enableApplyConfirm": "Turn on",
+      "enableApplyDone": "Adding to the timeline is now on.",
+      "enableApplyStale": "This workspace's settings changed elsewhere. Reload the list and try again.",
+      "enableApplyFailed": "Could not turn on adding to the timeline."
     },
     "setupCalendar": "Set up calendar",
     "calendar": "Calendar",
