@@ -1,6 +1,9 @@
-//! `codex_state_changes` v56 の列と型の変換のみ。DB には接続しない。
+//! `codex_state_changes` v56 の行変換と、呼び手の取引内での同一性の照合。
 
-use grimodex_core::state_change::{valid_state_id, InvalidStateChange, StateChange};
+use grimodex_core::state_change::{
+    valid_state_id, InvalidStateChange, Occurrence, StateChange, StateValue,
+};
+use rusqlite::{params, OptionalExtension, Transaction};
 
 const MAX_STATE_JSON_BYTES: usize = 64 * 1024;
 
@@ -84,10 +87,142 @@ impl TryFrom<StateChangeRow> for StateHistoryEntry {
     }
 }
 
+const PAGE_SIZE: i64 = 64;
+
+#[derive(Debug, PartialEq, Eq)]
+struct ChangeRef {
+    change_id: String,
+    version: i64,
+    deleted: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Identity {
+    Same {
+        change: ChangeRef,
+        same_values: bool,
+    },
+    Deleted(ChangeRef),
+    Choice(Vec<ChangeRef>),
+    New,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IdentityError {
+    MissingEntry,
+    WrongProject,
+    Unknown,
+}
+
+impl From<rusqlite::Error> for IdentityError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Unknown
+    }
+}
+
+/// 検証済みの観測を取込済みの履歴と照合する。途中の一致だけでは確定しない。
+fn identify_change(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    entry_id: &str,
+    observed: &Occurrence,
+    before: &StateValue,
+    after: &StateValue,
+) -> Result<Identity, IdentityError> {
+    let belongs: bool = tx
+        .query_row(
+            "SELECT project_id = ?2 FROM codex_entries WHERE id = ?1",
+            [entry_id, project_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(IdentityError::MissingEntry)?;
+    if !belongs {
+        return Err(IdentityError::WrongProject);
+    }
+
+    let mut query = tx.prepare(
+        "SELECT change_id, entry_id, occurrence_key, version, state_json
+         FROM codex_state_changes WHERE entry_id = ?1 AND occurrence_key >= ?2
+         ORDER BY occurrence_key LIMIT ?3 OFFSET ?4",
+    )?;
+    let mut cursor = None::<String>;
+    let mut candidates = Vec::new();
+    let mut exact = None;
+    let mut ambiguous = false;
+    loop {
+        // 初回は壊れた空キーも読む。次からは一意な前ページ末尾の1行だけを飛ばす。
+        let mut rows = query.query(params![
+            entry_id,
+            cursor.as_deref().unwrap_or_default(),
+            PAGE_SIZE,
+            cursor.is_some()
+        ])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            let raw = StateChangeRow {
+                change_id: row.get(0)?,
+                entry_id: row.get(1)?,
+                occurrence_key: row.get(2)?,
+                version: row.get(3)?,
+                state_json: row.get(4)?,
+            };
+            if count == PAGE_SIZE {
+                cursor = Some(raw.occurrence_key.clone());
+            }
+            let entry = StateHistoryEntry::try_from(raw).map_err(|_| IdentityError::Unknown)?;
+            let state = entry.state;
+            if state.first.facet_key != observed.facet_key {
+                continue;
+            }
+            let same_values = state.before == *before && state.after == *after;
+            let mut related = same_values;
+            for known in std::iter::once(&state.first).chain(&state.aliases) {
+                let scene = known.scene_id == observed.scene_id;
+                let quote = known.quote_digest == observed.quote_digest;
+                related |= scene || quote;
+                if known == observed {
+                    ambiguous |= exact.is_some();
+                    exact = Some((candidates.len(), same_values));
+                } else if scene && quote {
+                    // 同所の別件は、他に完全一致があっても選択を要する。
+                    ambiguous = true;
+                }
+            }
+            if related {
+                candidates.push(ChangeRef {
+                    change_id: entry.change_id,
+                    version: entry.version,
+                    deleted: state.deleted,
+                });
+            }
+        }
+        if count < PAGE_SIZE {
+            break;
+        }
+    }
+    if let Some((index, same_values)) = exact.filter(|_| !ambiguous) {
+        let change = candidates.swap_remove(index);
+        return Ok(if change.deleted {
+            Identity::Deleted(change)
+        } else {
+            Identity::Same {
+                change,
+                same_values,
+            }
+        });
+    }
+    Ok(if candidates.is_empty() {
+        Identity::New
+    } else {
+        Identity::Choice(candidates)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grimodex_core::state_change::{Occurrence, StateValue};
     use serde_json::{json, Value};
 
     fn entry() -> StateHistoryEntry {
@@ -113,6 +248,209 @@ mod tests {
                 updated_at: "2026-01-02T00:00:00Z".into(),
             },
         }
+    }
+
+    fn history(rows: &[StateChangeRow]) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let data: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                json!([
+                    r.change_id,
+                    r.entry_id,
+                    r.occurrence_key,
+                    r.version,
+                    r.state_json
+                ])
+            })
+            .collect();
+        db.execute(
+            "CREATE TEMP TABLE codex_state_changes AS
+             SELECT value ->> 0 AS change_id, value ->> 1 AS entry_id,
+                    value ->> 2 AS occurrence_key, value ->> 3 AS version,
+                    value ->> 4 AS state_json FROM json_each(?1)",
+            [json!(data).to_string()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "CREATE UNIQUE INDEX by_occurrence ON codex_state_changes(entry_id, occurrence_key);
+             CREATE TEMP VIEW codex_entries AS SELECT 'entry:1' AS id, 'p' AS project_id
+                UNION ALL SELECT 'entry:2', 'p';
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        db
+    }
+
+    fn lookup(rows: &[StateChangeRow], observed: &StateChange) -> Result<Identity, IdentityError> {
+        identify_change(
+            &history(rows).transaction().unwrap(),
+            "p",
+            "entry:1",
+            &observed.first,
+            &observed.before,
+            &observed.after,
+        )
+    }
+
+    fn reference(item: &StateHistoryEntry) -> ChangeRef {
+        ChangeRef {
+            change_id: item.change_id.clone(),
+            version: item.version,
+            deleted: item.state.deleted,
+        }
+    }
+
+    #[test]
+    fn reextraction_checks_both_values_and_retains_inactive_aliases() {
+        let mut item = entry();
+        item.version = 7;
+        let alias =
+            Occurrence::from_verified_quote("role.current", "s:2", "改稿", "default").unwrap();
+        item.state.aliases.push(alias.clone());
+        let rows = [StateChangeRow::try_from(item.clone()).unwrap()];
+        let same = |same_values| {
+            Ok(Identity::Same {
+                change: reference(&item),
+                same_values,
+            })
+        };
+        let mut observed = entry().state;
+        assert_eq!(lookup(&rows, &observed), same(true));
+        observed.first = alias;
+        assert_eq!(lookup(&rows, &observed), same(true));
+        observed.before = StateValue::Text {
+            text: "訂正".into(),
+        };
+        assert_eq!(lookup(&rows, &observed), same(false));
+        observed.before = StateValue::Unknown {};
+        observed.after = StateValue::Text {
+            text: "訂正".into(),
+        };
+        assert_eq!(lookup(&rows, &observed), same(false));
+    }
+
+    #[test]
+    fn deleted_match_is_not_restored_and_near_matches_require_choice() {
+        let mut item = entry();
+        item.state.deleted = true;
+        item.state.aliases.push(
+            Occurrence::from_verified_quote("role.current", "s:2", "改稿", "default").unwrap(),
+        );
+        let rows = [StateChangeRow::try_from(item.clone()).unwrap()];
+        let mut observed = entry().state;
+        assert_eq!(
+            lookup(&rows, &observed),
+            Ok(Identity::Deleted(reference(&item)))
+        );
+        for (scene, quote, same_values, related) in [
+            ("s:1", "改訂", false, true),
+            ("s:2", "改訂", false, true),
+            ("s:3", "改稿", false, true),
+            ("s:3", "別", true, true),
+            ("s:3", "別", false, false),
+        ] {
+            observed.first =
+                Occurrence::from_verified_quote("role.current", scene, quote, "default").unwrap();
+            observed.after = if same_values {
+                StateValue::Ended {}
+            } else {
+                StateValue::Text { text: "別".into() }
+            };
+            let expected = if related {
+                Identity::Choice(vec![reference(&item)])
+            } else {
+                Identity::New
+            };
+            assert_eq!(lookup(&rows, &observed), Ok(expected));
+        }
+        observed = entry().state;
+        observed.first.facet_key = "other".into();
+        assert_eq!(lookup(&rows, &observed), Ok(Identity::New));
+    }
+
+    #[test]
+    fn grouped_discriminators_or_multiple_exact_changes_override_a_single_match() {
+        let first = entry();
+        let mut other = entry();
+        other.change_id = "change:2".into();
+        other.version = 3;
+        other.state.deleted = true;
+        other.state.first.discriminator = "another".into();
+        let row = StateChangeRow::try_from(first.clone()).unwrap();
+        let tagged = StateChangeRow::try_from(other.clone()).unwrap();
+        assert_eq!(
+            lookup(&[tagged.clone(), row.clone()], &first.state),
+            Ok(Identity::Choice(vec![reference(&other), reference(&first)]))
+        );
+        assert_eq!(
+            lookup(&[tagged], &first.state),
+            Ok(Identity::Choice(vec![reference(&other)]))
+        );
+        other.state.first =
+            Occurrence::from_verified_quote("role.current", "s:2", "別", "default").unwrap();
+        other.state.aliases.push(first.state.first.clone());
+        let aliased = StateChangeRow::try_from(other.clone()).unwrap();
+        assert_eq!(
+            lookup(&[row, aliased], &first.state),
+            Ok(Identity::Choice(vec![reference(&first), reference(&other)]))
+        );
+    }
+
+    #[test]
+    fn only_a_complete_entry_scan_can_establish_identity() {
+        let mut rows = Vec::new();
+        for n in 1..=2 * PAGE_SIZE + 1 {
+            let mut item = entry();
+            item.change_id = format!("change:{n}");
+            item.state.first.scene_id = format!("s:{n:04}");
+            rows.push(StateChangeRow::try_from(item.clone()).unwrap());
+            if [PAGE_SIZE - 1, PAGE_SIZE, PAGE_SIZE + 1, 2 * PAGE_SIZE + 1].contains(&n) {
+                assert_eq!(
+                    lookup(&rows, &item.state),
+                    Ok(Identity::Same {
+                        change: reference(&item),
+                        same_values: true,
+                    })
+                );
+            }
+        }
+        let mut observed = entry().state;
+        observed.first.scene_id = "s:0001".into();
+        rows.last_mut().unwrap().version = 0;
+        assert_eq!(lookup(&rows, &observed), Err(IdentityError::Unknown));
+        rows.last_mut().unwrap().entry_id = "entry:2".into();
+        assert!(matches!(
+            lookup(&rows, &observed),
+            Ok(Identity::Same { .. })
+        ));
+        rows[0].occurrence_key.clear();
+        assert_eq!(lookup(&rows, &observed), Err(IdentityError::Unknown));
+    }
+
+    #[test]
+    fn empty_history_is_new_only_for_the_requested_project_and_entry() {
+        let mut db = history(&[]);
+        let tx = db.transaction().unwrap();
+        let state = entry().state;
+        let check = |project, id| {
+            identify_change(&tx, project, id, &state.first, &state.before, &state.after)
+        };
+        assert_eq!(check("p", "entry:1"), Ok(Identity::New));
+        assert_eq!(check("other", "entry:1"), Err(IdentityError::WrongProject));
+        assert_eq!(check("p", "missing"), Err(IdentityError::MissingEntry));
+        let mut unavailable = rusqlite::Connection::open_in_memory().unwrap();
+        assert_eq!(
+            identify_change(
+                &unavailable.transaction().unwrap(),
+                "p",
+                "entry:1",
+                &state.first,
+                &state.before,
+                &state.after
+            ),
+            Err(IdentityError::Unknown)
+        );
     }
 
     #[test]
