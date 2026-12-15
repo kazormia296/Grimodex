@@ -237,7 +237,7 @@ it("作品切替えの知らせは、書き出してから破棄し、切替え�
   const shown = vi.spyOn(toast, "error").mockImplementation(() => "");
   const retry = vi.fn(() => flushStrictQuiescence(quietDeps));
   notifySwitchFailure(failed, "切替えられません", retry);
-  const options = shown.mock.calls.at(-1)?.[1] as {
+  const options = shown.mock.calls.at(-1)?.[1] as unknown as {
     action: { onClick: () => void };
   };
   options.action.onClick();
@@ -262,7 +262,7 @@ it("作品切替えの知らせは、書き出しを取り消すと破棄も再�
   const retry = vi.fn(() => flushStrictQuiescence(quietDeps));
   vi.mocked(saveTextFile).mockResolvedValueOnce(null as unknown as string);
   notifySwitchFailure(failed, "切替えられません", retry);
-  const options = shown.mock.calls.at(-1)?.[1] as {
+  const options = shown.mock.calls.at(-1)?.[1] as unknown as {
     action: { onClick: () => void };
   };
   options.action.onClick();
