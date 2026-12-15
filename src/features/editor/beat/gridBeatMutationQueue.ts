@@ -1,16 +1,19 @@
 import { useLayoutEffect, useMemo } from "react";
-import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
-import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import {
+  _resetBeatInputStateForTests,
+  addBeatInputMark,
+  beatInputKey,
+  beatInputScope,
+  beatInputState,
+  removeBeatInputMark,
+} from "./beatInputState";
 
 const sceneTails = new Map<string, Promise<void>>();
-type Owner = { identity: string } | Promise<void>;
-const marks = new Map<Owner, string>();
-const scope = (id: string) =>
-  JSON.stringify([getCurrentWorkspaceIdentity(), getCurrentProjectId(), id]);
+const scope = (id: string) => beatInputKey(beatInputScope(), id);
 
 export { scope as gridBeatScope };
 export const isGridBeatPending = (id: string) =>
-  [...marks.values()].includes(scope(id));
+  beatInputState(beatInputScope(), id).active;
 
 type Draft = { identity: string; generation: number; dirty: boolean };
 export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
@@ -23,8 +26,8 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
     };
     function refresh(composing = mark.composing) {
       mark.composing = composing;
-      if (!composing && mark.generation < 0) marks.delete(mark);
-      else if (!marks.has(mark)) marks.set(mark, scope(id));
+      if (!composing && mark.generation < 0) removeBeatInputMark(mark);
+      else addBeatInputMark(mark, scope(id));
     }
     function update() {
       mark.generation = draft.dirty ? draft.generation : -1;
@@ -70,10 +73,10 @@ export function runGridBeatMutation<T>(
     () => undefined,
   );
   sceneTails.set(sceneId, tail);
-  marks.set(tail, scope(sceneId));
+  addBeatInputMark(tail, scope(sceneId));
   void tail.finally(() => {
     if (sceneTails.get(sceneId) === tail) sceneTails.delete(sceneId);
-    marks.delete(tail);
+    removeBeatInputMark(tail);
   });
   return run;
 }
@@ -85,5 +88,5 @@ export function isGridBeatMutationRunning(sceneId: string): boolean {
 
 export function _resetGridBeatMutationQueueForTests(): void {
   sceneTails.clear();
-  marks.clear();
+  _resetBeatInputStateForTests();
 }
