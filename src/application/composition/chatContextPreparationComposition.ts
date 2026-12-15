@@ -282,37 +282,48 @@ function isHiddenNoteNode(node: {
   );
 }
 
+/** AI に渡さないノートの ID と、その題。題は伏線の仕掛け先の照合に使う。 */
+interface HiddenNotes {
+  ids: Set<string>;
+  titles: Set<string>;
+}
+
 /**
- * 送る前に保存の扱いを 1 回読み、AI に渡さないノートの ID を返す。画面の木の
+ * 送る前に保存の扱いを 1 回読み、AI に渡さないノートの ID と題を返す。画面の木の
  * 値も見て、どちらかが除外なら除外とする。保存の一覧が読めない時、または保存に
- * 無いノートは、除外として扱う。
+ * 無いノートは、除外として扱う。題は保存の行の題を使い、保存の行が無い時だけ
+ * 画面の題で代える。
  */
 async function resolveHiddenNoteIds(
   projectId: string,
   screenNodes: readonly TreeNodeData[],
-): Promise<Set<string>> {
+): Promise<HiddenNotes> {
   const notes = screenNodes.filter((node) => node.nodeType === "note");
-  if (notes.length === 0) return new Set();
-  let savedById: Map<string, { nodeType: string; contextMode?: string | null }>;
+  const result: HiddenNotes = { ids: new Set(), titles: new Set() };
+  if (notes.length === 0) return result;
+  let savedById: Map<
+    string,
+    { nodeType: string; title: string; contextMode?: string | null }
+  > | null;
   try {
     const rows = await listNodes(projectId);
     savedById = new Map(rows.map((row) => [row.id, row] as const));
   } catch {
-    return new Set(notes.map((node) => node.id));
+    savedById = null;
   }
-  return new Set(
-    notes
-      .filter((node) => {
-        const saved = savedById.get(node.id);
-        return (
-          !saved ||
-          saved.nodeType !== "note" ||
-          isHiddenNoteNode(saved) ||
-          isHiddenNoteNode(node)
-        );
-      })
-      .map((node) => node.id),
-  );
+  for (const node of notes) {
+    const saved = savedById?.get(node.id);
+    const excluded =
+      !saved ||
+      saved.nodeType !== "note" ||
+      isHiddenNoteNode(saved) ||
+      isHiddenNoteNode(node);
+    if (!excluded) continue;
+    result.ids.add(node.id);
+    const title = saved ? saved.title : node.title;
+    if (title) result.titles.add(title);
+  }
+  return result;
 }
 
 /**
@@ -555,7 +566,7 @@ async function prepareCapturedScene(
   if (!sceneId) throw new Error("scene context authority mismatch");
   await assertSessionProject(input);
   const screenNodes = captured.source.treeNodes;
-  const [hiddenNoteIds, sceneLoad, project] = await Promise.all([
+  const [hiddenNotes, sceneLoad, project] = await Promise.all([
     resolveHiddenNoteIds(input.projectId, screenNodes),
     fetchSceneContext(
       sceneId,
@@ -564,6 +575,7 @@ async function prepareCapturedScene(
     ),
     fetchRequiredProjectContext(input.projectId),
   ]);
+  const { ids: hiddenNoteIds, titles: hiddenNoteTitles } = hiddenNotes;
   if (!sceneLoad) throw new Error("required scene context is unavailable");
   const sceneExcluded = sceneLoad.excluded || hiddenNoteIds.has(sceneId);
   const scene = sceneExcluded ? excludedSceneContext(sceneId) : sceneLoad.scene;
@@ -575,11 +587,7 @@ async function prepareCapturedScene(
     temporalResolution: captured.source.temporalResolution,
     plotThreads: captured.source.plotThreads,
     hiddenNoteIds,
-    hiddenNoteTitles: new Set(
-      screenNodes
-        .filter((node) => hiddenNoteIds.has(node.id) && node.title)
-        .map((node) => node.title),
-    ),
+    hiddenNoteTitles,
     unplacedBeats: sceneExcluded ? [] : captured.source.unplacedBeats,
   });
 
@@ -657,7 +665,7 @@ async function prepareCapturedNonScene(
   exposure?: TrackedInjection,
 ): Promise<PreparedChatContext> {
   await assertSessionProject(input);
-  const hiddenNoteIds = await resolveHiddenNoteIds(
+  const { ids: hiddenNoteIds } = await resolveHiddenNoteIds(
     input.projectId,
     captured.sourceSnapshot.treeNodes,
   );
@@ -1414,6 +1422,7 @@ function createProductionSceneSourceDeps(input: {
   temporalResolution: CapturedNonSceneContext["temporalResolution"];
   plotThreads: PlotThreadCapture | undefined;
   hiddenNoteIds: ReadonlySet<string>;
+  /** 除外のノートの保存の題。伏線の仕掛け先と照合して、出さないために使う。 */
   hiddenNoteTitles: ReadonlySet<string>;
   unplacedBeats: UnplacedBeat[];
 }): SceneContextSourceDeps {

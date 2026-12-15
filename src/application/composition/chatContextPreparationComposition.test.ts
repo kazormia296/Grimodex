@@ -1693,6 +1693,40 @@ describe("ノートの AI コンテキスト設定", () => {
     expect(visible).toContain(TEXT.title);
   });
 
+  it("保存の題と画面の題が食い違うとき、仕掛け先の照合は保存の題で行う（対照：画面の題と同じ題の仕掛け先は残す）", async () => {
+    const savedTitle = "保存の題ノート";
+    const screenTitle = "画面の題ノート";
+    m.sceneForeshadow.mockImplementation(async (sceneId: string) =>
+      sceneId === "scene-1"
+        ? {
+            setups: [],
+            payoffs: [
+              {
+                title: "一つ目の回収",
+                intent: null,
+                setupSceneTitle: savedTitle,
+              },
+              {
+                title: "二つ目の回収",
+                intent: null,
+                setupSceneTitle: screenTitle,
+              },
+            ],
+          }
+        : { setups: [], payoffs: [] },
+    );
+
+    seedTree(
+      [note("note", "hidden", { title: screenTitle })],
+      [note("note", "hidden", { title: savedTitle })],
+    );
+    const text = systemText(await prepare());
+    expect(text).toContain("一つ目の回収");
+    expect(text).not.toContain(savedTitle);
+    expect(text).toContain("二つ目の回収");
+    expect(text).toContain(screenTitle);
+  });
+
   it("保存の行が無いノートを今の場面にすると、中身を空で送り、場面の失敗にはしない", async () => {
     seedTree([note("note", "mentioned")], []);
     const text = systemText(
@@ -1750,5 +1784,48 @@ describe("ノートの AI コンテキスト設定", () => {
     );
     expect(hidden).not.toContain(TEXT.title);
     expect(hidden).not.toContain(TEXT.body);
+  });
+
+  it("場面以外の地図の線の端では、除外のノートの題は出さない（対照：除外でなければ出る。保存の一覧が一度だけ読めない時も出さない）", async () => {
+    m.stickies.mockResolvedValue([
+      { id: "sticky-1", title: "付箋", body: prosemirror("文") },
+    ]);
+    m.positions.mockResolvedValue([
+      {
+        id: "sticky-pos",
+        nodeRefType: "sticky",
+        stickyId: "sticky-1",
+        x: 0,
+        y: 0,
+      },
+      { id: "note", nodeRefType: "note", treeNodeId: "note" },
+    ]);
+    m.edges.mockResolvedValue([
+      {
+        fromPositionId: "sticky-pos",
+        toPositionId: "note",
+        direction: "forward",
+        forwardLabel: "線",
+      },
+    ]);
+    const mapPrepare = () =>
+      prepare({
+        includeMapBoard: true,
+        mapBoardId: "board",
+        effectiveSceneId: null,
+        chatScope: "project",
+        scopeAnchorId: null,
+      });
+
+    seedTree([note("note", "mentioned")], [note("note", "mentioned")]);
+    expect(systemText(await mapPrepare())).toContain(TEXT.title);
+
+    seedTree([note("note", "hidden")], [note("note", "hidden")]);
+    expect(systemText(await mapPrepare())).not.toContain(TEXT.title);
+
+    // 保存の一覧の読みが一度だけ失敗した時は、除外として扱う。地図の読みは別の呼び出しで、その時は成功する。
+    seedTree([note("note", "mentioned")], [note("note", "mentioned")]);
+    m.listNodes.mockRejectedValueOnce(new Error("read failed"));
+    expect(systemText(await mapPrepare())).not.toContain(TEXT.title);
   });
 });
