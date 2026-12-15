@@ -102,12 +102,14 @@ describe("IR を含まない tool 定義 module の静的試験", () => {
       }
     }
     // M4 は read 専用：write・ask_user・run_research・ui の tool を含まない。
+    // 履歴の一覧（DR-M3-68）は作者専用で、AI・MCP の道具に出さない。
     for (const forbidden of [
       "run_research",
       "ask_user",
       "get_ui_state",
       "run_app_command",
       "propose_setting_change",
+      "codex_state_history_list",
     ]) {
       expect(M4_READ_TOOL_NAMES as readonly string[]).not.toContain(forbidden);
     }

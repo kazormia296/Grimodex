@@ -13,6 +13,11 @@ import {
 import { createAbRun, setAbRunChosen, type AbRunSlotRecord } from "./api";
 import { useAiSettingsStore } from "@/features/chat/store";
 
+export function currentAbSettingsAuthority(): string | null {
+  const { settings } = useAiSettingsStore.getState();
+  return settings === null ? null : buildAbSettingsAuthority(settings);
+}
+
 export interface UseAbComparisonOptions {
   surface: AbSurface;
   /** 永続化先プロジェクト。空なら履歴記録をスキップ (生成・比較は可能)。 */
@@ -100,21 +105,37 @@ export function useAbComparison({
   }, []);
 
   const run = useCallback(
-    async (request: AbRequest, slots: AbRunSlot[]) => {
+    async (
+      request: AbRequest,
+      slots: AbRunSlot[],
+      expectedSettingsAuthority?: string | null,
+      isCurrent?: () => boolean,
+    ) => {
       // 二重発火ガード: state.running は非同期更新なので、連打で run() が並走しないよう
       // 同期 ref で弾く (並走すると N×2 回 LLM を叩いて課金が倍になる)。
       if (runningRef.current) return;
       runningRef.current = true;
       try {
-        const { snapshotAiAuditWorkspacePath } =
-          await import("@/features/ai-audit/api");
-        const expectedWorkspacePath = snapshotAiAuditWorkspacePath();
+        const guarded = expectedSettingsAuthority !== undefined || !!isCurrent;
+        const matches = (authority: string | null) =>
+          (expectedSettingsAuthority === undefined ||
+            expectedSettingsAuthority === authority) &&
+          (!isCurrent || isCurrent());
+        let expectedWorkspacePath: string;
+        let settingsAuthority: string | null;
+        try {
+          const { snapshotAiAuditWorkspacePath } =
+            await import("@/features/ai-audit/api");
+          if (guarded && !matches(currentAbSettingsAuthority()))
+            return "mismatch" as const;
+          expectedWorkspacePath = snapshotAiAuditWorkspacePath();
+          settingsAuthority = currentAbSettingsAuthority();
+          if (!matches(settingsAuthority)) return "mismatch" as const;
+        } catch (error) {
+          if (guarded) return "mismatch" as const;
+          throw error;
+        }
         const auditProjectId = projectId?.trim() || null;
-        const currentAiSettings = useAiSettingsStore.getState().settings;
-        const settingsAuthority =
-          currentAiSettings === null
-            ? null
-            : buildAbSettingsAuthority(currentAiSettings);
         // Reuse is authorized only by the exact project/workspace/final
         // messages/config tuple. Slot id or config equality alone is unsafe
         // when the base prompt or active workspace changed.

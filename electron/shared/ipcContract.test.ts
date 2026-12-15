@@ -4,6 +4,7 @@
  */
 import { readFileSync } from "node:fs";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import { CONTRACT_WHITESPACE_CODE_POINTS } from "../../src/features/narrative-semantic-core/contracts/contractString.js";
 import type {
   AGENT_RUN_RESUME_COMMANDS,
   AgentRunResumeResponses,
@@ -413,6 +414,10 @@ function fakeBackend(overrides: Partial<NapiBackendLike> = {}): {
       Promise.resolve(
         '[{"entryId":"c1","entryName":"太郎","entryType":"character","from":0,"to":2}]',
       ),
+    ) as never,
+    codexStateHistoryList: record(
+      "codexStateHistoryList",
+      Promise.resolve('{"items":[],"nextCursor":null}'),
     ) as never,
     extractCodexCandidates: record(
       "extractCodexCandidates",
@@ -8067,6 +8072,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "codex_rename_apply",
       "codex_rename_undo",
       "codex_semantic_search",
+      "codex_state_history_list",
       "codex_update",
       "db_execute",
       "db_execute_batch",
@@ -9219,6 +9225,135 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(calls).toEqual([
       { method: "codexMatchText", args: ["太郎は走った", ["c2"], "m1"] },
     ]);
+  });
+
+  const stateHistoryArgs = (overrides: Record<string, unknown> = {}) => ({
+    projectId: "p1",
+    entryId: "c1",
+    includeDeleted: false,
+    limit: 10,
+    cursor: null,
+    ...overrides,
+  });
+
+  it("codex_state_history_list は正しい引数を写像し、戻りを parse して返す（DR-M3-68）", async () => {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      "codex_state_history_list",
+      stateHistoryArgs({ limit: 100, cursor: "a".repeat(4096) }),
+      { backend, shell: noShell },
+    );
+    expect(env).toEqual({ ok: true, value: { items: [], nextCursor: null } });
+    expect(calls).toEqual([
+      {
+        method: "codexStateHistoryList",
+        args: ["p1", "c1", false, 100, "a".repeat(4096)],
+      },
+    ]);
+  });
+
+  it("codex_state_history_list は limit・cursor・includeDeleted の不正を native へ渡さず拒否する（丸めない）", async () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["limit 0", { limit: 0 }],
+      ["limit 101", { limit: 101 }],
+      ["limit 1.5", { limit: 1.5 }],
+      ['limit "5"', { limit: "5" }],
+      ["limit null", { limit: null }],
+      ["limit missing", { limit: undefined }],
+      ["cursor 4097 bytes", { cursor: "a".repeat(4097) }],
+      ["cursor 4098 bytes (multibyte)", { cursor: "あ".repeat(1366) }],
+      ["cursor number", { cursor: 5 }],
+      ["cursor missing", { cursor: undefined }],
+      ['includeDeleted "false"', { includeDeleted: "false" }],
+      ["includeDeleted missing", { includeDeleted: undefined }],
+    ];
+    for (const [label, overrides] of cases) {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "codex_state_history_list",
+        stateHistoryArgs(overrides),
+        { backend, shell: noShell },
+      );
+      expect(env, label).toMatchObject({ ok: false });
+      expect(calls, label).toEqual([]);
+    }
+  });
+
+  it("codex_state_history_list の id は valid_state_id と同じ入力で同じ結果になる（DR-M3-68）", async () => {
+    const accepted = ["a", "a b", "​", "a".repeat(256), "あ".repeat(85)];
+    const rejected = [
+      "",
+      " a",
+      "a ",
+      "a\u0001",
+      "あ".repeat(86),
+      "a".repeat(257),
+      "　a",
+      "a　",
+      "\ud800",
+    ];
+    for (const id of [...accepted, ...rejected]) {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "codex_state_history_list",
+        stateHistoryArgs({ projectId: id, entryId: id }),
+        { backend, shell: noShell },
+      );
+      const label = JSON.stringify(id);
+      if (accepted.includes(id)) {
+        expect(env, label).toMatchObject({ ok: true });
+        expect(calls, label).toHaveLength(1);
+      } else {
+        expect(env, label).toMatchObject({ ok: false });
+        expect(calls, label).toEqual([]);
+      }
+    }
+  });
+
+  it("codex_state_history_list は契約の空白の全 26 符号位置を、単独・先頭・末尾で拒否する（src の一覧と突き合わせる）", async () => {
+    for (const codePoint of CONTRACT_WHITESPACE_CODE_POINTS) {
+      const whitespace = String.fromCodePoint(codePoint);
+      const label = `U+${codePoint.toString(16).toUpperCase().padStart(4, "0")}`;
+      for (const id of [whitespace, `${whitespace}c`, `c${whitespace}`]) {
+        const { backend, calls } = fakeBackend();
+        const env = await dispatchInvoke(
+          "codex_state_history_list",
+          stateHistoryArgs({ entryId: id }),
+          { backend, shell: noShell },
+        );
+        expect(env, `${label} ${JSON.stringify(id)}`).toMatchObject({
+          ok: false,
+        });
+        expect(calls, label).toEqual([]);
+      }
+      // 内側の空白は有効なデータ。ただし Cc（U+0009〜U+000D・U+0085）は制御文字として拒否する。
+      const { backend, calls } = fakeBackend();
+      const inner = await dispatchInvoke(
+        "codex_state_history_list",
+        stateHistoryArgs({ entryId: `c${whitespace}c` }),
+        { backend, shell: noShell },
+      );
+      const isControl = /\p{Cc}/u.test(whitespace);
+      expect(inner.ok, `${label} inner`).toBe(!isControl);
+      expect(calls, `${label} inner`).toHaveLength(isControl ? 0 : 1);
+    }
+  });
+
+  it("codex_state_history_list reports native backend version skew explicitly", async () => {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      "codex_state_history_list",
+      stateHistoryArgs(),
+      {
+        backend: { ...backend, codexStateHistoryList: undefined },
+        shell: noShell,
+      },
+    );
+    expect(env).toMatchObject({
+      ok: false,
+      error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method codexStateHistoryList`,
+    });
+    expect(calls).toEqual([]);
   });
 
   it("extract_codex_candidates は projectId + minCount を写像し候補を parse する", async () => {

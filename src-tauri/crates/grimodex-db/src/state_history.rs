@@ -5,7 +5,9 @@ use grimodex_core::state_change::{
     valid_state_id, InvalidStateChange, Occurrence, StateChange, StateValue,
 };
 use rusqlite::types::ValueRef;
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 const MAX_STATE_JSON_BYTES: usize = 64 * 1024;
@@ -121,6 +123,21 @@ impl From<rusqlite::Error> for IdentityError {
     fn from(_: rusqlite::Error) -> Self {
         Self::Unknown
     }
+}
+
+/// 照合の前に観測を検査する。H6 の呼び手は、照合の前に必ずこれを通す。
+/// 鍵が作れない観測と、前後の値が同じ変化は照合しない。
+#[allow(dead_code)] // D3-06（H6）で呼ぶ。この単位では試験だけが呼ぶ。
+fn validate_observation(
+    observed: &Occurrence,
+    before: &StateValue,
+    after: &StateValue,
+) -> Result<(), InvalidStateChange> {
+    observed.key()?;
+    if before == after {
+        return Err(InvalidStateChange);
+    }
+    Ok(())
 }
 
 /// 検証済みの観測を取込済みの履歴と照合する。途中の一致だけでは確定しない。
@@ -402,6 +419,8 @@ struct HistoryCursor {
     project_id: String,
     entry_id: String,
     position: Position,
+    /// 読んだ時の並びの指紋。続きを読む時に今の指紋と比べる。
+    fingerprint: String,
 }
 
 /// 続きの位置。場面は ID で持ち、順位は呼び出しごとに読む順から引き直す。
@@ -423,6 +442,8 @@ enum HistoryReadError {
     MissingEntry,
     WrongProject,
     InvalidCursor,
+    /// 続きを読む時、読んだ時から並びが変わっている（続きの位置が当てにならない）。
+    StaleCursor,
     Unknown,
 }
 
@@ -502,6 +523,33 @@ impl Position {
     }
 }
 
+impl SortKey {
+    /// 指紋に入れる並びの鍵（属性・場面・位置）。読めた行の鍵にだけ使う。
+    fn push_order(&self, out: &mut Vec<u8>) {
+        if let SortKey::Placed {
+            facet_key, slot, ..
+        } = self
+        {
+            push_field(out, facet_key.as_bytes());
+            match slot {
+                Slot::InReadingOrder { rank, start_utf16 } => {
+                    push_field(out, b"r");
+                    push_field(out, rank.to_string().as_bytes());
+                    push_field(out, start_utf16.to_string().as_bytes());
+                }
+                Slot::OutsideReadingOrder {
+                    scene_id,
+                    start_utf16,
+                } => {
+                    push_field(out, b"s");
+                    push_field(out, scene_id.as_bytes());
+                    push_field(out, start_utf16.to_string().as_bytes());
+                }
+            }
+        }
+    }
+}
+
 /// 現在の根拠（current_index が指す初出か別名）。
 fn current_evidence(state: &StateChange) -> Result<&Occurrence, InvalidStateChange> {
     match usize::from(state.current_index) {
@@ -521,6 +569,132 @@ fn scene_ranks(tx: &Transaction<'_>, project_id: &str) -> Result<SceneRanks, His
     Ok(ranks)
 }
 
+/// 並びの指紋の入力の版。入力の形を変えたら上げる。
+const ORDER_FINGERPRINT_VERSION: &str = "state-history-order-v1";
+
+/// 指紋の字を、長さ（8 バイトの big endian）つきで足す。字の境目を曖昧にしない。
+fn push_field(out: &mut Vec<u8>, field: &[u8]) {
+    out.extend_from_slice(&(field.len() as u64).to_be_bytes());
+    out.extend_from_slice(field);
+}
+
+/// 並びの指紋。版・削除の表示の切替・生きている場面の読む順（順位の昇順）・項目の全行（番号の昇順）を、
+/// 長さつきの正準のバイト列にして SHA-256 の 16 進にする。同じ DB の状態なら同じ値になる。
+fn order_fingerprint(
+    include_deleted: bool,
+    ranks: &SceneRanks,
+    mut rows: Vec<(String, Vec<u8>)>,
+) -> String {
+    let mut scenes: Vec<(usize, &str)> = ranks
+        .iter()
+        .map(|(scene, &rank)| (rank, scene.as_str()))
+        .collect();
+    scenes.sort_unstable();
+    rows.sort();
+    let mut out = Vec::new();
+    push_field(&mut out, ORDER_FINGERPRINT_VERSION.as_bytes());
+    push_field(&mut out, if include_deleted { b"1" } else { b"0" });
+    push_field(&mut out, scenes.len().to_string().as_bytes());
+    for (rank, scene) in scenes {
+        push_field(&mut out, rank.to_string().as_bytes());
+        push_field(&mut out, scene.as_bytes());
+    }
+    push_field(&mut out, rows.len().to_string().as_bytes());
+    for (_, bytes) in rows {
+        out.extend_from_slice(&bytes);
+    }
+    hex::encode(Sha256::digest(out))
+}
+
+/// 走査で行ごとに残す鍵だけ。状態の全体は残さず、頁に入る行を後で番号で読み直す。
+struct KeyRow {
+    key: SortKey,
+    change_id: String,
+    /// 版。整数でない行（読めない行に限る）は None。
+    version: Option<i64>,
+    /// 発生の鍵の保存された生のバイト列。指紋にだけ使う。
+    occurrence_key: Vec<u8>,
+    /// 削除の印。読めない行は属性も印も分からないので None。
+    deleted: Option<bool>,
+}
+
+impl KeyRow {
+    /// 指紋の 1 行。読めた行は版・発生の鍵・削除の印・並びの鍵を入れ、読めない行は番号と「u」だけ。
+    fn fingerprint_row(&self) -> (String, Vec<u8>) {
+        let mut bytes = Vec::new();
+        push_field(&mut bytes, self.change_id.as_bytes());
+        match (self.version, self.deleted) {
+            (Some(version), Some(deleted)) => {
+                push_field(&mut bytes, version.to_string().as_bytes());
+                push_field(&mut bytes, &self.occurrence_key);
+                push_field(&mut bytes, if deleted { b"1" } else { b"0" });
+                self.key.push_order(&mut bytes);
+            }
+            _ => push_field(&mut bytes, b"u"),
+        }
+        (self.change_id.clone(), bytes)
+    }
+}
+
+/// 読めた行の位置と配置。走査と読み直しで同じ決め方を使い、並びの鍵を一致させる。
+fn place(
+    entry: &StateHistoryEntry,
+    ranks: &SceneRanks,
+) -> Result<(Position, Placement), InvalidStateChange> {
+    let scene_id = current_evidence(&entry.state)?.scene_id.clone();
+    let placement = match ranks.get(scene_id.as_str()) {
+        Some(&rank) => Placement::InReadingOrder(rank),
+        None => Placement::OutsideReadingOrder,
+    };
+    let position = Position::Placed {
+        facet_key: entry.state.first.facet_key.clone(),
+        scene_id,
+        start_utf16: entry.state.start_utf16,
+        change_id: entry.change_id.clone(),
+    };
+    Ok((position, placement))
+}
+
+/// 頁に入る行を、同じ取引の中で番号で読み直す。読めない行は読み直さず、番号だけの項目にする。
+/// 走査で数えた行と読み直した行が食い違えば、同じ取引では起きないので拒む。
+fn reread_row(
+    reread: &mut rusqlite::Statement<'_>,
+    entry_id: &str,
+    row: &KeyRow,
+    ranks: &SceneRanks,
+) -> Result<(HistoryItem, Position), HistoryReadError> {
+    if row.deleted.is_none() {
+        let change_id = row.change_id.clone();
+        return Ok((
+            HistoryItem::Unreadable {
+                change_id: change_id.clone(),
+            },
+            Position::Unreadable { change_id },
+        ));
+    }
+    let raw = reread
+        .query_row(params![entry_id, row.change_id], RawRow::read)
+        .optional()?
+        .ok_or(HistoryReadError::Unknown)?;
+    let entry = raw
+        .into_entry(entry_id)
+        .map_err(|_| HistoryReadError::Unknown)?;
+    let (position, placement) = place(&entry, ranks).map_err(|_| HistoryReadError::Unknown)?;
+    if position.sort_key(ranks) != row.key
+        || Some(entry.version) != row.version
+        || Some(entry.state.deleted) != row.deleted
+    {
+        return Err(HistoryReadError::Unknown);
+    }
+    Ok((
+        HistoryItem::Change {
+            entry: Box::new(entry),
+            placement,
+        },
+        position,
+    ))
+}
+
 /// 項目の変化を、属性 → 読む順 → 場面内の位置 → 番号の順に 1 頁読む（読み取りだけ）。
 /// 件数は 1〜100 に丸める。続きは前の頁の末尾の位置より後から読む。
 fn read_history_page(
@@ -537,68 +711,308 @@ fn read_history_page(
     }
     let limit = limit.clamp(MIN_PAGE_LIMIT, MAX_PAGE_LIMIT);
     let ranks = scene_ranks(tx, project_id)?;
-    let mut rows: Vec<(SortKey, Position, HistoryItem)> = Vec::new();
+    let mut rows: Vec<KeyRow> = Vec::new();
+    // 番号が取れない行は、全体を読めないものとして拒む。残りの行は鍵だけを残す。
     scan_entry_rows::<HistoryReadError, _>(tx, entry_id, |raw| {
-        // 番号が取れない行は、全体を読めないものとして拒む。
-        let number = raw.change_id_text().ok_or(HistoryReadError::Unknown)?;
-        let readable = raw.into_entry(entry_id).ok().and_then(|entry| {
-            let scene_id = current_evidence(&entry.state).ok()?.scene_id.clone();
-            let placement = match ranks.get(scene_id.as_str()) {
-                Some(&rank) => Placement::InReadingOrder(rank),
-                None => Placement::OutsideReadingOrder,
-            };
-            let position = Position::Placed {
-                facet_key: entry.state.first.facet_key.clone(),
-                scene_id,
-                start_utf16: entry.state.start_utf16,
-                change_id: entry.change_id.clone(),
-            };
-            Some((entry, position, placement))
+        let change_id = raw.change_id_text().ok_or(HistoryReadError::Unknown)?;
+        let version = raw.version;
+        let occurrence_key = raw.occurrence_key.clone();
+        // 並びの鍵と削除の印を求めるために状態を一時的に読む。読んだ全体は残さない。
+        let read = raw.into_entry(entry_id).ok().and_then(|entry| {
+            let (position, _) = place(&entry, &ranks).ok()?;
+            Some((position.sort_key(&ranks), entry.state.deleted))
         });
-        match readable {
-            Some((entry, position, placement)) => {
-                if entry.state.deleted && !include_deleted {
-                    return Ok(());
-                }
-                let key = position.sort_key(&ranks);
-                rows.push((
-                    key,
-                    position,
-                    HistoryItem::Change {
-                        entry: Box::new(entry),
-                        placement,
-                    },
-                ));
-            }
-            None => {
-                // 属性も削除の印も分からないので、削除の除外には掛けず必ず返す。
-                let position = Position::Unreadable {
-                    change_id: number.clone(),
-                };
-                let key = position.sort_key(&ranks);
-                rows.push((key, position, HistoryItem::Unreadable { change_id: number }));
-            }
-        }
+        rows.push(match read {
+            Some((key, deleted)) => KeyRow {
+                key,
+                change_id,
+                version,
+                occurrence_key,
+                deleted: Some(deleted),
+            },
+            None => KeyRow {
+                key: SortKey::Unreadable {
+                    change_id: change_id.clone(),
+                },
+                change_id,
+                version,
+                occurrence_key,
+                deleted: None,
+            },
+        });
         Ok(())
     })?;
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    // 指紋は、削除の行も読めない行も含め、除外より前の全行から作る。
+    let fingerprint = order_fingerprint(
+        include_deleted,
+        &ranks,
+        rows.iter().map(KeyRow::fingerprint_row).collect(),
+    );
+    // 続きは、読んだ時と並びが同じ時だけ読める。最初の頁は比べない（InvalidCursor の検査の後）。
+    if cursor.is_some_and(|after| after.fingerprint != fingerprint) {
+        return Err(HistoryReadError::StaleCursor);
+    }
+    // 削除の印のある行は、表示しない限り除く。読めない行は印が分からないので除かない。
+    rows.retain(|row| include_deleted || row.deleted != Some(true));
+    rows.sort_by(|a, b| a.key.cmp(&b.key));
     let start = cursor.map_or(0, |after| {
         let after = after.position.sort_key(&ranks);
-        rows.partition_point(|(key, _, _)| *key <= after)
+        rows.partition_point(|row| row.key <= after)
     });
     let has_more = rows.len() > start + limit;
-    let next = has_more.then(|| HistoryCursor {
-        project_id: project_id.into(),
-        entry_id: entry_id.into(),
-        position: rows[start + limit - 1].1.clone(),
-    });
-    let items = rows
-        .into_iter()
-        .skip(start)
-        .take(limit)
-        .map(|(_, _, item)| item)
-        .collect();
+    let end = rows.len().min(start + limit);
+    // 頁に入る行だけを、同じ取引の中で番号で読み直す。
+    let mut reread = tx.prepare(
+        "SELECT change_id, occurrence_key, version, state_json
+         FROM codex_state_changes WHERE entry_id = ?1 AND change_id = ?2",
+    )?;
+    let mut page = Vec::with_capacity(end - start);
+    for row in &rows[start..end] {
+        page.push(reread_row(&mut reread, entry_id, row, &ranks)?);
+    }
+    let next = match (has_more, page.last()) {
+        (true, Some((_, position))) => Some(HistoryCursor {
+            project_id: project_id.into(),
+            entry_id: entry_id.into(),
+            position: position.clone(),
+            fingerprint,
+        }),
+        _ => None,
+    };
+    let items = page.into_iter().map(|(item, _)| item).collect();
     Ok(HistoryPage { items, next })
+}
+
+/// 取引を 1 つ開き、場面の順位と行の読みを同じ取引で行う（読み取りだけ）。
+fn read_history_page_in_transaction(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+    include_deleted: bool,
+    cursor: Option<&HistoryCursor>,
+    limit: usize,
+) -> Result<HistoryPage, HistoryReadError> {
+    let tx = conn.unchecked_transaction()?;
+    read_history_page(&tx, project_id, entry_id, include_deleted, cursor, limit)
+}
+
+/// 続きの指定（カーソル）の、外向きの文字列の上限（バイト）。これより長い指定は読まずに拒む。
+pub const STATE_HISTORY_MAX_CURSOR_BYTES: usize = 4096;
+
+/// 読み取りの公開の入口の失敗。外向きは 5 つだけで、存在しない項目と別作品の項目は区別しない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateHistoryListError {
+    EntryNotFound,
+    InvalidArgument,
+    InvalidCursor,
+    StaleCursor,
+    Unavailable,
+}
+
+impl From<HistoryReadError> for StateHistoryListError {
+    fn from(error: HistoryReadError) -> Self {
+        match error {
+            HistoryReadError::MissingEntry | HistoryReadError::WrongProject => Self::EntryNotFound,
+            HistoryReadError::InvalidCursor => Self::InvalidCursor,
+            HistoryReadError::StaleCursor => Self::StaleCursor,
+            HistoryReadError::Unknown => Self::Unavailable,
+        }
+    }
+}
+
+/// 続きの指定の、外との往復の形（camelCase）。版は 1 だけを受け、未知の項目は拒む。
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WireCursor {
+    version: u32,
+    project_id: String,
+    entry_id: String,
+    fingerprint: String,
+    position: WirePosition,
+}
+
+/// 続きの位置の、外との形。`kind` で分ける（内部タグ）。未知の項目は拒む。
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum WirePosition {
+    #[serde(rename_all = "camelCase")]
+    Placed {
+        facet_key: String,
+        scene_id: String,
+        start_utf16: u32,
+        change_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Unreadable { change_id: String },
+}
+
+impl HistoryCursor {
+    /// 内部の続きの位置を、外向きの形にする。版は 1。
+    fn to_wire(&self) -> WireCursor {
+        let position = match &self.position {
+            Position::Placed {
+                facet_key,
+                scene_id,
+                start_utf16,
+                change_id,
+            } => WirePosition::Placed {
+                facet_key: facet_key.clone(),
+                scene_id: scene_id.clone(),
+                start_utf16: *start_utf16,
+                change_id: change_id.clone(),
+            },
+            Position::Unreadable { change_id } => WirePosition::Unreadable {
+                change_id: change_id.clone(),
+            },
+        };
+        WireCursor {
+            version: 1,
+            project_id: self.project_id.clone(),
+            entry_id: self.entry_id.clone(),
+            fingerprint: self.fingerprint.clone(),
+            position,
+        }
+    }
+
+    /// 外から受けた続きの指定を検査して内部の形にする。長さ・形・版・ID・指紋のどれかが外れたら InvalidCursor。
+    /// 未知の項目は serde が拒む（外側と位置の両方）。
+    fn from_wire(text: &str) -> Result<Self, StateHistoryListError> {
+        if text.len() > STATE_HISTORY_MAX_CURSOR_BYTES {
+            return Err(StateHistoryListError::InvalidCursor);
+        }
+        let wire: WireCursor =
+            serde_json::from_str(text).map_err(|_| StateHistoryListError::InvalidCursor)?;
+        let fingerprint_is_hex = wire.fingerprint.len() == 64
+            && wire
+                .fingerprint
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if wire.version != 1
+            || !valid_state_id(&wire.project_id)
+            || !valid_state_id(&wire.entry_id)
+            || !fingerprint_is_hex
+        {
+            return Err(StateHistoryListError::InvalidCursor);
+        }
+        let position = match wire.position {
+            WirePosition::Placed {
+                facet_key,
+                scene_id,
+                start_utf16,
+                change_id,
+            } if valid_state_id(&facet_key)
+                && valid_state_id(&scene_id)
+                && valid_state_id(&change_id) =>
+            {
+                Position::Placed {
+                    facet_key,
+                    scene_id,
+                    start_utf16,
+                    change_id,
+                }
+            }
+            WirePosition::Unreadable { change_id } if valid_state_id(&change_id) => {
+                Position::Unreadable { change_id }
+            }
+            _ => return Err(StateHistoryListError::InvalidCursor),
+        };
+        Ok(Self {
+            project_id: wire.project_id,
+            entry_id: wire.entry_id,
+            position,
+            fingerprint: wire.fingerprint,
+        })
+    }
+}
+
+/// 項目の 1 つを外向きの値にする（3.4 の形）。読めた変化の値だけを返し、引用・digest・別名は返さない。
+fn item_json(item: &HistoryItem) -> Result<serde_json::Value, StateHistoryListError> {
+    match item {
+        HistoryItem::Change { entry, placement } => {
+            let state = &entry.state;
+            let scene_id = &current_evidence(state)
+                .map_err(|_| StateHistoryListError::Unavailable)?
+                .scene_id;
+            let before = serde_json::to_value(&state.before)
+                .map_err(|_| StateHistoryListError::Unavailable)?;
+            let after = serde_json::to_value(&state.after)
+                .map_err(|_| StateHistoryListError::Unavailable)?;
+            Ok(serde_json::json!({
+                "kind": "change",
+                "changeId": entry.change_id,
+                "version": entry.version,
+                "deleted": state.deleted,
+                "facetKey": state.first.facet_key,
+                "sceneId": scene_id,
+                "startUtf16": state.start_utf16,
+                "placement": placement_json(placement),
+                "before": before,
+                "after": after,
+            }))
+        }
+        HistoryItem::Unreadable { change_id } => {
+            Ok(serde_json::json!({ "kind": "unreadable", "changeId": change_id }))
+        }
+    }
+}
+
+fn placement_json(placement: &Placement) -> serde_json::Value {
+    match placement {
+        Placement::InReadingOrder(rank) => {
+            serde_json::json!({ "kind": "inReadingOrder", "rank": rank })
+        }
+        Placement::OutsideReadingOrder => serde_json::json!({ "kind": "outsideReadingOrder" }),
+    }
+}
+
+/// 1 頁を外向きの JSON の文字列にする。続きは、続きの指定の JSON を文字列にしたもの（オブジェクトではない）。
+fn page_json(page: &HistoryPage) -> Result<String, StateHistoryListError> {
+    let items = page
+        .items
+        .iter()
+        .map(item_json)
+        .collect::<Result<Vec<_>, _>>()?;
+    let next_cursor = match &page.next {
+        Some(next) => serde_json::Value::String(
+            serde_json::to_string(&next.to_wire())
+                .map_err(|_| StateHistoryListError::Unavailable)?,
+        ),
+        None => serde_json::Value::Null,
+    };
+    serde_json::to_string(&serde_json::json!({ "items": items, "nextCursor": next_cursor }))
+        .map_err(|_| StateHistoryListError::Unavailable)
+}
+
+/// 項目の変化を 1 頁読み、外向きの JSON の文字列を返す。読み取りだけで、書込みはしない。
+///
+/// `conn` は取引の外の接続であること。読みの取引（BEGIN）をこの中で開くため、取引の中の接続を渡すと
+/// BEGIN が入れ子で失敗し、`Unavailable` になる（部分的に読まない安全側の失敗）。
+/// 件数は 1〜100 の外なら丸めずに `InvalidArgument` にする。続きの指定は、読む前に長さ・形・版・ID・指紋を検査する。
+pub fn codex_state_history_list(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+    include_deleted: bool,
+    limit: u32,
+    cursor: Option<&str>,
+) -> Result<String, StateHistoryListError> {
+    if !valid_state_id(project_id) || !valid_state_id(entry_id) {
+        return Err(StateHistoryListError::InvalidArgument);
+    }
+    let limit = usize::try_from(limit)
+        .ok()
+        .filter(|limit| (MIN_PAGE_LIMIT..=MAX_PAGE_LIMIT).contains(limit))
+        .ok_or(StateHistoryListError::InvalidArgument)?;
+    let cursor = cursor.map(HistoryCursor::from_wire).transpose()?;
+    let page = read_history_page_in_transaction(
+        conn,
+        project_id,
+        entry_id,
+        include_deleted,
+        cursor.as_ref(),
+        limit,
+    )?;
+    page_json(&page)
 }
 
 #[cfg(test)]
@@ -1651,6 +2065,654 @@ mod tests {
                 "{extra}"
             );
         }
+    }
+
+    /// 行ごとに場面が別の項目（頁の境界の試験に使う）。
+    fn paged_db(count: usize) -> rusqlite::Connection {
+        let rows: Vec<StateChangeRow> = (0..count)
+            .map(|n| {
+                let mut item = entry();
+                item.change_id = format!("change:{n:03}");
+                item.state.first = occ("role.current", &format!("s:{n:03}"), "q", "default");
+                stored(&item)
+            })
+            .collect();
+        history_with(&rows, "")
+    }
+
+    /// 1 頁目を読み、続きの位置を返す（続きがあることが前提）。
+    fn first_cursor(
+        db: &mut rusqlite::Connection,
+        include_deleted: bool,
+        limit: usize,
+    ) -> HistoryCursor {
+        read_page(db, "entry:1", include_deleted, None, limit)
+            .unwrap()
+            .next
+            .expect("more changes than one page")
+    }
+
+    /// 件数の境界（1・63・64・65・100・101 行）で、件数を変えて全頁を読んでも各行はちょうど 1 回ずつ返る。
+    #[test]
+    fn pages_at_the_edges_cover_every_change_once() {
+        for count in [1, 63, 64, 65, 100, 101] {
+            let mut db = paged_db(count);
+            let expected: Vec<String> = (0..count).map(|n| format!("change:{n:03}")).collect();
+            for limit in [1, 64, 100] {
+                let mut seen = walk(&mut db, true, limit);
+                seen.sort();
+                assert_eq!(seen, expected, "{count} changes, limit {limit}");
+            }
+        }
+    }
+
+    /// 版の変化は、表示する行でも表示しない（削除済みの）行でも、続きを止める。
+    #[test]
+    fn a_version_change_makes_a_continuation_stale_for_a_shown_or_hidden_row() {
+        for change_id in ["change:02", "change:07"] {
+            let mut db = reading_db();
+            let cursor = first_cursor(&mut db, false, 2);
+            assert!(read_page(&mut db, "entry:1", false, Some(&cursor), 2).is_ok());
+            db.execute_batch(&format!(
+                "PRAGMA query_only = OFF;
+                 UPDATE codex_state_changes SET version = version + 1 WHERE change_id = '{change_id}';
+                 PRAGMA query_only = ON;"
+            ))
+            .unwrap();
+            assert_eq!(
+                read_page(&mut db, "entry:1", false, Some(&cursor), 2),
+                Err(HistoryReadError::StaleCursor),
+                "{change_id}"
+            );
+        }
+    }
+
+    /// 読む順が変わると続きは止まる。最初の頁は比べないので、同じ変化の後でも読める。
+    #[test]
+    fn a_reading_order_change_makes_a_continuation_stale_but_not_the_first_page() {
+        let mut db = reading_db();
+        let cursor = first_cursor(&mut db, true, 2);
+        db.execute_batch(
+            "PRAGMA query_only = OFF;
+             UPDATE tree_nodes SET sort_order = 'a9' WHERE id = 's:1';
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        assert!(read_page(&mut db, "entry:1", true, None, 2).is_ok());
+        assert_eq!(
+            read_page(&mut db, "entry:1", true, Some(&cursor), 2),
+            Err(HistoryReadError::StaleCursor)
+        );
+    }
+
+    /// 削除の表示の切替は、どちら向きでも続きを止める（指紋に表示の切替を含むため）。
+    #[test]
+    fn the_deleted_switch_makes_a_continuation_stale_in_both_directions() {
+        let mut db = reading_db();
+        let shown = first_cursor(&mut db, true, 2);
+        let hidden = first_cursor(&mut db, false, 2);
+        assert_eq!(
+            read_page(&mut db, "entry:1", false, Some(&shown), 2),
+            Err(HistoryReadError::StaleCursor)
+        );
+        assert_eq!(
+            read_page(&mut db, "entry:1", true, Some(&hidden), 2),
+            Err(HistoryReadError::StaleCursor)
+        );
+    }
+
+    /// 別の作品の続きは、既存の検査で InvalidCursor になる（並びの比べ方より前）。
+    #[test]
+    fn a_cursor_from_another_project_is_invalid_not_stale() {
+        let mut db = reading_db();
+        let mut other = first_cursor(&mut db, true, 2);
+        other.project_id = "q".into();
+        assert_eq!(
+            read_page(&mut db, "entry:1", true, Some(&other), 2),
+            Err(HistoryReadError::InvalidCursor)
+        );
+    }
+
+    /// reading_db を include_deleted = true で 1 頁読んだ続きの指紋。入力の形（版・字の枠・順序）を止める。
+    const PINNED_ORDER_FINGERPRINT: &str =
+        "09a833f5de6896600f4167c216266a69da11cf9f3c0cc7a1ac74eb39126e30c4";
+
+    /// 同じ状態では同じ指紋になり、続きの位置にも入る。固定の状態の値は定数で止める。
+    #[test]
+    fn the_order_fingerprint_is_stable_and_pinned_for_the_fixed_state() {
+        let mut db = reading_db();
+        let first = first_cursor(&mut db, true, 2);
+        assert_eq!(first.fingerprint.len(), 64);
+        assert!(first.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(
+            first_cursor(&mut db, true, 2).fingerprint,
+            first.fingerprint
+        );
+        let second = read_page(&mut db, "entry:1", true, Some(&first), 2).unwrap();
+        assert_eq!(
+            second.next.expect("more than four changes").fingerprint,
+            first.fingerprint
+        );
+        assert_eq!(first.fingerprint, PINNED_ORDER_FINGERPRINT);
+    }
+
+    /// 取引の入口は、取引の中で読み手を直接呼んだ結果と同じ（最初の頁と続きの頁）。
+    #[test]
+    fn the_transaction_entry_point_reads_the_same_pages_as_the_reader() {
+        let mut db = reading_db();
+        let first = read_page(&mut db, "entry:1", true, None, 4).unwrap();
+        let entry_first =
+            read_history_page_in_transaction(&db, "p", "entry:1", true, None, 4).unwrap();
+        assert_eq!(entry_first, first);
+        let cursor = first
+            .next
+            .clone()
+            .expect("more than four changes are read first");
+        let direct = read_page(&mut db, "entry:1", true, Some(&cursor), 4).unwrap();
+        let entry_next =
+            read_history_page_in_transaction(&db, "p", "entry:1", true, Some(&cursor), 4);
+        assert_eq!(entry_next.unwrap(), direct);
+    }
+
+    /// 読めない行の版だけを変えても、頁の中身と続きの検査は変わらない。読めない行は番号だけで項目になり、
+    /// 指紋にも版を入れないため（読めない行の頁の中身は番号だけで決まる）。
+    #[test]
+    fn an_unreadable_row_version_alone_leaves_the_page_and_the_continuation() {
+        let mut db = reading_db();
+        let first = read_page(&mut db, "entry:1", true, None, 8).unwrap();
+        let cursor = first
+            .next
+            .clone()
+            .expect("more than eight changes are read first");
+        let before = read_page(&mut db, "entry:1", true, Some(&cursor), 2).unwrap();
+        assert_eq!(numbers(&before), ["change:08", "change:09"]);
+        assert!(matches!(
+            before.items.last(),
+            Some(HistoryItem::Unreadable { change_id }) if change_id.as_str() == "change:09"
+        ));
+        let next = before.next.clone().expect("change:10 is still to be read");
+        let last = read_page(&mut db, "entry:1", true, Some(&next), 2).unwrap();
+        db.execute_batch(
+            "PRAGMA query_only = OFF;
+             UPDATE codex_state_changes SET version = version + 1 WHERE change_id = 'change:09';
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        let version: i64 = db
+            .query_row(
+                "SELECT version FROM codex_state_changes WHERE change_id = 'change:09'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 2, "the version really changed");
+        assert_eq!(read_page(&mut db, "entry:1", true, None, 8), Ok(first));
+        assert_eq!(
+            read_page(&mut db, "entry:1", true, Some(&cursor), 2),
+            Ok(before)
+        );
+        assert_eq!(
+            read_page(&mut db, "entry:1", true, Some(&next), 2),
+            Ok(last)
+        );
+    }
+
+    /// 外向きの JSON の値の鍵を並べて返す（鍵の集合を比べる）。
+    fn sorted_keys(value: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// 値の中のどこかに、指定の鍵があるか（オブジェクトと配列を再帰で見る）。
+    fn has_key(value: &Value, names: &[&str]) -> bool {
+        match value {
+            Value::Object(map) => map
+                .iter()
+                .any(|(key, child)| names.contains(&key.as_str()) || has_key(child, names)),
+            Value::Array(items) => items.iter().any(|child| has_key(child, names)),
+            _ => false,
+        }
+    }
+
+    /// 入口を呼び、成功した JSON を値にする（失敗は試験の失敗）。
+    fn list_json(
+        db: &rusqlite::Connection,
+        entry_id: &str,
+        include_deleted: bool,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Value {
+        let text =
+            codex_state_history_list(db, "p", entry_id, include_deleted, limit, cursor).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// 読み取りだけの入口の正常系：全部が 1 頁に入る時は、頁の鍵が items と nextCursor だけで、続きは null。
+    /// 項目の鍵は 3.4 の形（変化と読めない行）。
+    #[test]
+    fn read_only_list_returns_the_documented_shape_with_a_null_next_cursor_for_a_short_page() {
+        let db = reading_db();
+        let page = list_json(&db, "entry:1", true, 100, None);
+        assert_eq!(sorted_keys(&page), ["items", "nextCursor"]);
+        assert!(page["nextCursor"].is_null());
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 11);
+        let change = &items[0];
+        assert_eq!(change["changeId"], "change:02");
+        assert_eq!(
+            sorted_keys(change),
+            [
+                "after",
+                "before",
+                "changeId",
+                "deleted",
+                "facetKey",
+                "kind",
+                "placement",
+                "sceneId",
+                "startUtf16",
+                "version",
+            ]
+        );
+        assert_eq!(change["kind"], "change");
+        assert_eq!(change["version"], 1);
+        assert_eq!(change["deleted"], serde_json::json!(false));
+        assert_eq!(change["facetKey"], "role.current");
+        assert_eq!(change["sceneId"], "s:3");
+        assert_eq!(change["startUtf16"], 9);
+        assert_eq!(change["placement"]["kind"], "inReadingOrder");
+        assert_eq!(sorted_keys(&change["placement"]), ["kind", "rank"]);
+        assert_eq!(change["before"], serde_json::json!({"kind": "unknown"}));
+        assert_eq!(change["after"], serde_json::json!({"kind": "ended"}));
+        let unreadable: Vec<&Value> = items
+            .iter()
+            .filter(|item| item["kind"] == "unreadable")
+            .collect();
+        assert_eq!(unreadable.len(), 2);
+        assert_eq!(sorted_keys(unreadable[0]), ["changeId", "kind"]);
+    }
+
+    /// 読み取りだけの入口の続き：101 件では、1 頁目（100 件）の nextCursor から 2 頁目（1 件）が読め、
+    /// どの変化も 1 回ずつ返る。
+    #[test]
+    fn read_only_list_continues_past_one_hundred_items_and_returns_each_change_once() {
+        let db = paged_db(101);
+        let first = list_json(&db, "entry:1", true, 100, None);
+        let cursor = first["nextCursor"]
+            .as_str()
+            .expect("the continuation is a JSON string");
+        let second = list_json(&db, "entry:1", true, 100, Some(cursor));
+        assert!(second["nextCursor"].is_null());
+        let mut ids: Vec<String> = Vec::new();
+        for page in [&first, &second] {
+            for item in page["items"].as_array().unwrap() {
+                ids.push(item["changeId"].as_str().unwrap().to_owned());
+            }
+        }
+        ids.sort();
+        let expected: Vec<String> = (0..101).map(|n| format!("change:{n:03}")).collect();
+        assert_eq!(ids, expected);
+    }
+
+    /// 件数：0・101・u32::MAX は丸めずに InvalidArgument。1 と 100 は通る。
+    #[test]
+    fn read_only_list_refuses_a_limit_outside_one_to_one_hundred_instead_of_clamping_it() {
+        let db = reading_db();
+        for limit in [0, 101, u32::MAX] {
+            assert_eq!(
+                codex_state_history_list(&db, "p", "entry:1", true, limit, None),
+                Err(StateHistoryListError::InvalidArgument),
+                "limit {limit}"
+            );
+        }
+        for limit in [1, 100] {
+            assert!(
+                codex_state_history_list(&db, "p", "entry:1", true, limit, None).is_ok(),
+                "limit {limit}"
+            );
+        }
+    }
+
+    /// ID：空・空白だけ・制御文字・257 バイトの projectId／entryId は InvalidArgument。
+    /// 256 バイトは有効な ID なので、項目が無いだけの EntryNotFound になる。
+    #[test]
+    fn read_only_list_refuses_ids_that_are_not_valid_state_ids() {
+        let db = reading_db();
+        let too_long = "x".repeat(257);
+        let invalid = [
+            ("", "entry:1"),
+            ("   ", "entry:1"),
+            ("p\u{7}", "entry:1"),
+            ("p", ""),
+            ("p", "entry:1\n"),
+            (too_long.as_str(), "entry:1"),
+            ("p", too_long.as_str()),
+        ];
+        for (project, entry) in invalid {
+            assert_eq!(
+                codex_state_history_list(&db, project, entry, true, 10, None),
+                Err(StateHistoryListError::InvalidArgument),
+                "{project:?} / {entry:?}"
+            );
+        }
+        let longest = "y".repeat(256);
+        assert_eq!(
+            codex_state_history_list(&db, &longest, "entry:1", true, 10, None),
+            Err(StateHistoryListError::EntryNotFound)
+        );
+    }
+
+    /// カーソル：4097 バイトは読まずに拒む。JSON でない・版が 2・未知の項目（外側と位置の中）・
+    /// 指紋が 63 桁か大文字・別作品のカーソル・未読の位置に未知の項目は、どれも InvalidCursor。
+    /// 入口が書いた正しいカーソルは通る。
+    #[test]
+    fn read_only_list_refuses_bad_cursors_as_invalid_cursor() {
+        let db = paged_db(101);
+        let first = list_json(&db, "entry:1", true, 100, None);
+        let good: Value = serde_json::from_str(first["nextCursor"].as_str().unwrap()).unwrap();
+        let read =
+            |text: &str| codex_state_history_list(&db, "p", "entry:1", true, 100, Some(text));
+        assert!(
+            read(good.to_string().as_str()).is_ok(),
+            "a cursor the list wrote is accepted"
+        );
+        let edited = |edit: &dyn Fn(&mut Value)| {
+            let mut value = good.clone();
+            edit(&mut value);
+            value.to_string()
+        };
+        let cases = [
+            ("4097 bytes", "a".repeat(STATE_HISTORY_MAX_CURSOR_BYTES + 1)),
+            ("not json", "not json".to_owned()),
+            (
+                "version 2",
+                edited(&|v| v["version"] = serde_json::json!(2)),
+            ),
+            (
+                "unknown top-level field",
+                edited(&|v| v["extra"] = serde_json::json!(1)),
+            ),
+            (
+                "unknown field in a placed position",
+                edited(&|v| v["position"]["extra"] = serde_json::json!(1)),
+            ),
+            (
+                "fingerprint of 63 digits",
+                edited(&|v| v["fingerprint"] = serde_json::json!("0".repeat(63))),
+            ),
+            (
+                "fingerprint in upper case",
+                edited(&|v| v["fingerprint"] = serde_json::json!("A".repeat(64))),
+            ),
+            (
+                "another project's cursor",
+                edited(&|v| {
+                    v["projectId"] = serde_json::json!("q");
+                    v["entryId"] = serde_json::json!("entry:3");
+                }),
+            ),
+            (
+                "unknown field in an unreadable position",
+                serde_json::json!({
+                    "version": 1,
+                    "projectId": "p",
+                    "entryId": "entry:1",
+                    "fingerprint": "0".repeat(64),
+                    "position": {"kind": "unreadable", "changeId": "change:01", "extra": 1}
+                })
+                .to_string(),
+            ),
+        ];
+        for (name, text) in cases {
+            assert_eq!(
+                read(text.as_str()),
+                Err(StateHistoryListError::InvalidCursor),
+                "{name}"
+            );
+        }
+    }
+
+    /// 未知の項目は、続きの指定の外側と位置（内部タグの enum）の両方で serde が拒む（3.3 の確認）。
+    #[test]
+    fn the_cursor_wire_types_refuse_unknown_fields_at_both_levels() {
+        let placed = serde_json::json!({
+            "kind": "placed",
+            "facetKey": "role.current",
+            "sceneId": "s:1",
+            "startUtf16": 0,
+            "changeId": "change:01"
+        });
+        assert!(serde_json::from_value::<WirePosition>(placed.clone()).is_ok());
+        let mut extra = placed.clone();
+        extra["extra"] = serde_json::json!(1);
+        assert!(
+            serde_json::from_value::<WirePosition>(extra).is_err(),
+            "placed"
+        );
+        let unreadable = serde_json::json!({"kind": "unreadable", "changeId": "change:01"});
+        assert!(serde_json::from_value::<WirePosition>(unreadable.clone()).is_ok());
+        let mut extra = unreadable;
+        extra["extra"] = serde_json::json!(1);
+        assert!(
+            serde_json::from_value::<WirePosition>(extra).is_err(),
+            "unreadable"
+        );
+        let wire = serde_json::json!({
+            "version": 1,
+            "projectId": "p",
+            "entryId": "entry:1",
+            "fingerprint": "0".repeat(64),
+            "position": placed,
+            "extra": 1
+        });
+        assert!(
+            serde_json::from_value::<WireCursor>(wire).is_err(),
+            "top level"
+        );
+    }
+
+    /// 版の変化・読む順の変化の後に、古い続きで読むと StaleCursor（I1a の試験と同じ操作）。最初の頁は読める。
+    #[test]
+    fn read_only_list_reports_a_stale_continuation_after_a_version_or_reading_order_change() {
+        for change_id in ["change:02", "change:07"] {
+            let db = reading_db();
+            let first = list_json(&db, "entry:1", false, 2, None);
+            let cursor = first["nextCursor"].as_str().unwrap().to_owned();
+            assert!(
+                codex_state_history_list(&db, "p", "entry:1", false, 2, Some(cursor.as_str()))
+                    .is_ok()
+            );
+            db.execute_batch(&format!(
+                "PRAGMA query_only = OFF;
+                 UPDATE codex_state_changes SET version = version + 1 WHERE change_id = '{change_id}';
+                 PRAGMA query_only = ON;"
+            ))
+            .unwrap();
+            assert_eq!(
+                codex_state_history_list(&db, "p", "entry:1", false, 2, Some(cursor.as_str())),
+                Err(StateHistoryListError::StaleCursor),
+                "{change_id}"
+            );
+            assert!(codex_state_history_list(&db, "p", "entry:1", false, 2, None).is_ok());
+        }
+        let db = reading_db();
+        let first = list_json(&db, "entry:1", true, 2, None);
+        let cursor = first["nextCursor"].as_str().unwrap().to_owned();
+        assert!(
+            codex_state_history_list(&db, "p", "entry:1", true, 2, Some(cursor.as_str())).is_ok()
+        );
+        db.execute_batch(
+            "PRAGMA query_only = OFF;
+             UPDATE tree_nodes SET sort_order = 'a9' WHERE id = 's:1';
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        assert_eq!(
+            codex_state_history_list(&db, "p", "entry:1", true, 2, Some(cursor.as_str())),
+            Err(StateHistoryListError::StaleCursor)
+        );
+        assert!(codex_state_history_list(&db, "p", "entry:1", true, 2, None).is_ok());
+    }
+
+    /// 存在しない項目と別作品の項目は、同じ EntryNotFound（区別しない）。
+    #[test]
+    fn read_only_list_answers_a_missing_entry_and_another_projects_entry_the_same_way() {
+        let db = reading_db();
+        let missing = codex_state_history_list(&db, "p", "entry:9", true, 10, None);
+        let other_project = codex_state_history_list(&db, "p", "entry:3", true, 10, None);
+        assert_eq!(missing, Err(StateHistoryListError::EntryNotFound));
+        assert_eq!(other_project, missing);
+    }
+
+    /// 出力に quoteDigest・quote・aliases のキーは無い（3.4 の訂正）。別名のある変化（change:06）を含む頁で確かめる。
+    #[test]
+    fn read_only_list_output_has_no_quote_digest_quote_or_aliases_keys() {
+        let db = reading_db();
+        let text = codex_state_history_list(&db, "p", "entry:1", true, 100, None).unwrap();
+        assert!(
+            text.contains("change:06"),
+            "the page holds the change with an alias"
+        );
+        let page: Value = serde_json::from_str(&text).unwrap();
+        assert!(!has_key(&page, &["quoteDigest", "quote", "aliases"]));
+        assert!(
+            !text.contains("quoteDigest") && !text.contains("aliases") && !text.contains("sha256:")
+        );
+    }
+
+    /// 読み取りだけ：query_only = ON の同じ接続で入口を呼んでも total_changes は変わらず、query_only を外さずに
+    /// 書込みを 1 つ試すと SQLITE_READONLY で失敗する（ガードの確認）。試験の後に query_only を OFF に戻す。
+    #[test]
+    fn k3_2_読み取りだけ_query_only_の接続で入口を呼んでも_total_changes_は変わらない() {
+        let db = reading_db();
+        db.execute_batch("PRAGMA query_only = ON;").unwrap();
+        let before = db.total_changes();
+        let text = codex_state_history_list(&db, "p", "entry:1", true, 100, None).unwrap();
+        assert!(text.contains("change:02"), "the read returned the rows");
+        assert_eq!(
+            db.total_changes(),
+            before,
+            "the read must not change any row"
+        );
+        let write = db.execute(
+            "UPDATE codex_state_changes SET version = version + 1 WHERE change_id = 'change:02'",
+            [],
+        );
+        assert!(
+            matches!(&write, Err(rusqlite::Error::SqliteFailure(error, _)) if error.code == rusqlite::ErrorCode::ReadOnly),
+            "a write under query_only must fail with SQLITE_READONLY: {write:?}"
+        );
+        assert_eq!(
+            db.total_changes(),
+            before,
+            "the refused write changed nothing"
+        );
+        db.execute_batch("PRAGMA query_only = OFF;").unwrap();
+    }
+
+    /// 取引の中の接続では、入口は読まずに Unavailable になる（doc comment の前提の確認）。
+    #[test]
+    fn list_on_a_connection_inside_a_transaction_is_unavailable_not_a_partial_read() {
+        let mut db = reading_db();
+        let tx = db.transaction().unwrap();
+        assert_eq!(
+            codex_state_history_list(&tx, "p", "entry:1", true, 10, None),
+            Err(StateHistoryListError::Unavailable)
+        );
+    }
+
+    /// 計測（手動）。項目の行数を 1・100・1000・2000 にして、1 頁目と中間の頁を 3 回ずつ計る。
+    /// 中間の頁は、頁数の半分の番号（0 始まり）の頁。2 頁未満の項目には中間の頁がない。
+    /// 本番は change_id に一意の索引がある（codex_state_v56.sql の主キー）。試験の表には無いので、
+    /// 索引ありを主に、索引なしを参考に計る。時間では assert しない。走らせ方は `-- --ignored --nocapture`。
+    #[test]
+    #[ignore]
+    fn measure_history_page_time_by_row_count() {
+        fn min_and_median(mut millis: Vec<f64>) -> (f64, f64) {
+            millis.sort_by(f64::total_cmp);
+            (millis[0], millis[millis.len() / 2])
+        }
+        for indexed in [true, false] {
+            for count in [1, 100, 1000, 2000] {
+                let db = paged_db(count);
+                if indexed {
+                    db.execute_batch(
+                        "PRAGMA query_only = OFF;
+                         CREATE UNIQUE INDEX by_change ON codex_state_changes(change_id);
+                         PRAGMA query_only = ON;",
+                    )
+                    .unwrap();
+                }
+                let page_of = |cursor: Option<&HistoryCursor>| {
+                    read_history_page_in_transaction(&db, "p", "entry:1", false, cursor, 100)
+                        .unwrap()
+                };
+                let timed = |cursor: Option<&HistoryCursor>| {
+                    let started = std::time::Instant::now();
+                    let items = page_of(cursor).items.len();
+                    (started.elapsed().as_secs_f64() * 1000.0, items)
+                };
+                let pages = count.div_ceil(100);
+                let mut to_middle: Option<HistoryCursor> = None;
+                if pages >= 2 {
+                    for _ in 0..pages / 2 {
+                        to_middle = page_of(to_middle.as_ref()).next;
+                    }
+                }
+                let first: Vec<(f64, usize)> = (0..3).map(|_| timed(None)).collect();
+                assert!(first.iter().all(|(_, items)| *items == count.min(100)));
+                let first_ms: Vec<f64> = first.iter().map(|(ms, _)| *ms).collect();
+                let (first_min, first_median) = min_and_median(first_ms.clone());
+                let middle = if pages >= 2 {
+                    let runs: Vec<(f64, usize)> =
+                        (0..3).map(|_| timed(to_middle.as_ref())).collect();
+                    assert!(runs.iter().all(|(_, items)| *items == 100));
+                    let ms: Vec<f64> = runs.iter().map(|(ms, _)| *ms).collect();
+                    let (min, median) = min_and_median(ms.clone());
+                    format!("middle_min_ms={min:.1} middle_median_ms={median:.1} middle_runs_ms={ms:.1?}")
+                } else {
+                    "middle=該当なし".to_owned()
+                };
+                println!(
+                    "MEASURE indexed={indexed} rows={count} first_min_ms={first_min:.1} first_median_ms={first_median:.1} first_runs_ms={first_ms:.1?} {middle}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unkeyable_observation_is_refused_before_matching() {
+        let bad = Occurrence {
+            discriminator: String::new(),
+            ..entry().state.first
+        };
+        let (unknown, ended) = (StateValue::Unknown {}, StateValue::Ended {});
+        assert!(bad.key().is_err());
+        assert!(validate_observation(&bad, &unknown, &ended).is_err());
+    }
+
+    #[test]
+    fn unchanged_values_are_refused_before_matching() {
+        let keyed = entry().state.first;
+        let (unknown, text) = (
+            StateValue::Unknown {},
+            StateValue::Text { text: "x".into() },
+        );
+        assert!(validate_observation(&keyed, &unknown, &unknown).is_err());
+        assert!(validate_observation(&keyed, &text, &text).is_err());
+    }
+
+    #[test]
+    fn keyed_observation_with_a_changed_value_is_accepted() {
+        let keyed = entry().state.first;
+        let (unknown, ended) = (StateValue::Unknown {}, StateValue::Ended {});
+        assert!(validate_observation(&keyed, &unknown, &ended).is_ok());
     }
 
     #[test]

@@ -751,7 +751,7 @@ export async function resumeAgentRun(
           savedPartialReply =
             (await assistantRow.finalizeAfterFailure(
               error,
-              error instanceof Error ? error.message : String(error),
+              dependencies.support.turnFailure(error).msg,
               route.model,
             )) ?? savedPartialReply;
         }

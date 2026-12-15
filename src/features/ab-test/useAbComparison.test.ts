@@ -24,8 +24,10 @@ vi.mock("@/features/ai-audit/api", () => ({
   cacheHitAiAuditExecution: vi.fn(async () => undefined),
 }));
 
+import { snapshotAiAuditWorkspacePath } from "@/features/ai-audit/api";
 import { useAbComparison } from "./useAbComparison";
-import type { AbDispatcher } from "./abHarness";
+import { buildAbSettingsAuthority, type AbDispatcher } from "./abHarness";
+import { normalizeAbConfig } from "./abConfig";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 
@@ -205,7 +207,7 @@ describe("useAbComparison", () => {
       useAbComparison({ surface: "chat", dispatch: slow }),
     );
 
-    let runPromise!: Promise<void>;
+    let runPromise!: ReturnType<typeof result.current.run>;
     act(() => {
       runPromise = result.current.run(BASE, [
         { id: "baseline", config: {} },
@@ -218,6 +220,99 @@ describe("useAbComparison", () => {
       await runPromise;
     });
     expect(result.current.state.running).toBe(false);
+  });
+
+  it.each([DEFAULT_AI_SETTINGS, null])(
+    "run の開始時に設定を照合する（%#）",
+    async (settings) => {
+      const dispatch = vi.fn(okDispatch);
+      const { result } = renderHook(() =>
+        useAbComparison({ surface: "chat", projectId: "p1", dispatch }),
+      );
+      const slots = [
+        { id: "baseline", config: {} },
+        { id: "s2", config: { model: "b" } },
+      ];
+      useAiSettingsStore.setState({ settings });
+      await act(async () => result.current.run(BASE, slots));
+      const before = result.current.state;
+      const expected =
+        settings === null ? null : buildAbSettingsAuthority(settings);
+      vi.mocked(snapshotAiAuditWorkspacePath).mockClear();
+      dispatch.mockClear();
+      createAbRun.mockClear();
+      await act(async () => {
+        const started = result.current.run(BASE, slots, expected);
+        useAiSettingsStore.setState({
+          settings: { ...DEFAULT_AI_SETTINGS, model: "m2" },
+        });
+        await expect(started).resolves.toBe("mismatch");
+      });
+      expect(snapshotAiAuditWorkspacePath).not.toHaveBeenCalled();
+      expect(result.current.state).toBe(before);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(createAbRun).not.toHaveBeenCalled();
+      await act(async () => result.current.run(BASE, slots));
+      expect(dispatch).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(["設定", "会話", "会話の切替"])(
+    "workspace の取得と run の結果を照合する（%s）",
+    async (step) => {
+      const dispatch = vi.fn(okDispatch);
+      const { result } = renderHook(() =>
+        useAbComparison({ surface: "chat", projectId: "p1", dispatch }),
+      );
+      const slots = [
+        { id: "baseline", config: {} },
+        { id: "s2", config: { model: "b" } },
+      ];
+      await act(async () => result.current.run(BASE, slots));
+      const before = result.current.state;
+      const workspace = vi.mocked(snapshotAiAuditWorkspacePath).mockClear();
+      dispatch.mockClear();
+      createAbRun.mockClear();
+      if (step !== "会話の切替")
+        workspace.mockImplementationOnce(() => {
+          throw new Error("workspace");
+        });
+      await act(async () => {
+        const started = result.current.run(
+          BASE,
+          slots,
+          step === "設定"
+            ? buildAbSettingsAuthority(DEFAULT_AI_SETTINGS)
+            : undefined,
+          step === "設定" ? undefined : () => step === "会話",
+        );
+        await expect(started).resolves.toBe("mismatch");
+      });
+      expect(workspace).toHaveBeenCalledTimes(step === "会話の切替" ? 0 : 1);
+      expect(result.current.state).toBe(before);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(createAbRun).not.toHaveBeenCalled();
+      await act(async () => {
+        expect(await result.current.adopt("s2")).toBe("out:b");
+      });
+      expect(setAbRunChosen).toHaveBeenCalledExactlyOnceWith(
+        "p1",
+        "rec-1",
+        "s2",
+      );
+    },
+  );
+
+  it("本文の run は引数二つで workspace を取得する", async () => {
+    const dispatch = vi.fn(okDispatch);
+    const { result } = renderHook(() =>
+      useAbComparison({ surface: "inline", dispatch }),
+    );
+    vi.mocked(snapshotAiAuditWorkspacePath).mockImplementationOnce(() => {
+      throw new Error("workspace");
+    });
+    await expect(result.current.run(BASE, [])).rejects.toThrow("workspace");
+    expect(dispatch).not.toHaveBeenCalled();
   });
 
   it("reuses unchanged ok slots and only regenerates edited ones", async () => {
@@ -259,6 +354,38 @@ describe("useAbComparison", () => {
     expect(calls.filter((c) => c === "default")).toHaveLength(1);
     expect(calls).toEqual(["default", "b1", "b2"]);
     expect(createAbRun).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not reuse a slot whose model is unchanged but whose endpoint changed", async () => {
+    const calls: string[] = [];
+    const dispatch: AbDispatcher = async (_messages, config) => {
+      calls.push(config.endpointId ?? "none");
+      return { ok: true, text: `out:${config.endpointId ?? "none"}` };
+    };
+    const { result } = renderHook(() =>
+      useAbComparison({ surface: "chat", projectId: "p1", dispatch }),
+    );
+    const slot = (endpointId: string) => ({
+      id: "s2",
+      config: normalizeAbConfig(
+        { model: "m", endpointId },
+        true,
+        "openai-compatible",
+      ),
+    });
+
+    await act(async () => {
+      await result.current.run(BASE, [slot("endpoint-a")]);
+    });
+    await act(async () => {
+      await result.current.run(BASE, [slot("endpoint-b")]);
+    });
+
+    expect(calls).toEqual(["endpoint-a", "endpoint-b"]);
+    expect(result.current.state.results.s2).toEqual({
+      ok: true,
+      text: "out:endpoint-b",
+    });
   });
 
   it("regenerates unchanged slots when effective AI settings change", async () => {

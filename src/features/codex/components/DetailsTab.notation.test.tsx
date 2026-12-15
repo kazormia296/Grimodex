@@ -59,6 +59,11 @@ const state = vi.hoisted(() => ({
   },
 }));
 
+vi.mock("../phaseApi", () => ({
+  getPhase: async (id: string) =>
+    id === state.phase.id ? state.phase : undefined,
+}));
+
 vi.mock("../phaseStore", () => ({
   usePhaseStore: Object.assign(
     (selector: (value: unknown) => unknown) => selector(state.phaseState),
@@ -127,6 +132,7 @@ function setPhaseContent(contentOverride: string) {
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
   };
+  state.phase = phase;
   state.phaseState = {
     phasesByEntry: { "entry-1": [phase] },
     detailOverrides: {},
