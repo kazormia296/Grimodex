@@ -4,7 +4,10 @@ import { sendInlineAiStream } from "@/features/editor/inlineAi/inlineAiStreamLoa
 import { isEditorBusyWithInlineAi } from "../inlineAi/inlineAiPeerGuard";
 import { guardInlineAiPending } from "../inlineAi/pendingGuard";
 import { hasStagedProsePreview } from "../inlineAi/stagedProsePreview";
-import type { DocumentKey } from "../document/documentKey";
+import {
+  documentKeyForEditor,
+  type DocumentKey,
+} from "../document/documentKey";
 import {
   bindInlineAiPrompt,
   InlineAiPhaseBodyBlockedError,
@@ -28,6 +31,7 @@ import {
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { buildBeatMessages, type BeatPromptInput } from "./beatPromptBuilder";
+import { replaceBeatBlock } from "./beatOperations";
 import { buildBeatContextForGeneration } from "./buildBeatContext";
 import {
   appendBeatChunk,
@@ -43,6 +47,7 @@ import { extractBeatTextFromNode } from "./listPlacedBeats";
 import { useRoleSuggestionsStore } from "./roleSuggestionsStore";
 import type { RoleSuggestionEntry } from "./roleSuggestionsStore";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import {
   aiAuditContextForOperation,
   assertAiOperationAuthorityCurrent,
@@ -189,6 +194,7 @@ async function runRoleInference(
       visibilityCurrent()
     );
   };
+  if ((await blockHiddenNote(sceneId)) || !requestCurrent()) return;
   const suggestions = await inferMentionRoles(
     {
       beatInstructions: extractBeatTextFromNode(source.beat),
@@ -252,7 +258,7 @@ const INITIAL_STATE: BeatGenerationState = {
  * the linked generatedProseBlock with AuthorshipMark='ai'.
  *
  * Each call to `generate()` creates (or reuses) the generatedProseBlock and
- * appends streaming text. Regenerate is NOT handled here — that's Slice 3c.
+ * appends streaming text. Regeneration replaces the block after the send checks.
  */
 export function useBeatGeneration(
   editor: Editor | null,
@@ -277,20 +283,10 @@ export function useBeatGeneration(
   // deleted mid-stream leaves event listeners alive forever).
   useEffect(() => releaseCleanup, [editor, beatId, sceneId, releaseCleanup]);
 
-  const generate = useCallback(async () => {
+  async function generate(regenerate = false) {
     if (!editor || !sceneId) return;
     if (cleanupRef.current) return;
-    if (isEditorBusyWithInlineAi(editor)) {
-      guardInlineAiPending();
-      return;
-    }
-    // Defense: bodyWrite がポリシーで OFF なら Beat 生成を弾く。生成ボタンは
-    // hide されるが、その判定とは独立に実アクションを最上部でゲートする。
-    if (blockIfPolicyOff("bodyWrite")) return;
-    if (blockIfUnlicensed()) return;
-    if (isInlineAiPhaseBodyBlocked(documentKey)) return;
 
-    const generation = ++roleGeneration.current;
     let endStream: (() => void) | undefined;
     let streamCleanup: (() => void) | undefined;
     const release = () => {
@@ -312,7 +308,34 @@ export function useBeatGeneration(
     cleanupRef.current = release;
     editor.on("destroy", release);
 
+    const current = () =>
+      isActive() &&
+      !editor.isDestroyed &&
+      editor.isEditable &&
+      (isDocumentCurrent?.(documentKey) ?? true);
     try {
+      if (
+        (await blockHiddenNote(sceneId)) ||
+        !current() ||
+        isInlineAiPhaseBodyBlocked(documentKey)
+      )
+        return;
+      if (isEditorBusyWithInlineAi(editor)) {
+        guardInlineAiPending();
+        return;
+      }
+      if (blockIfPolicyOff("bodyWrite") || blockIfUnlicensed()) return;
+      const linkedBlock = () => {
+        const block = findGeneratedBlockForBeat(editor, beatId);
+        return block && editor.state.doc.nodeAt(block.blockPos);
+      };
+      const original = regenerate ? linkedBlock() : null;
+      if (
+        original?.attrs.modified === true &&
+        !window.confirm(i18next.t("editor.beat.regenerateConfirm"))
+      )
+        return;
+      const generation = ++roleGeneration.current;
       const doc = editor.state.doc;
       const auditAuthority = captureAiOperationAuthority(
         useTreeStore.getState().projectId,
@@ -392,16 +415,17 @@ export function useBeatGeneration(
           .getState()
           .get("aiPrompt.custom.beat", ""),
       };
+      const sourceKey = documentKey ?? documentKeyForEditor("scene", sceneId);
       const messages = bindInlineAiPrompt(
         buildBeatMessages(promptInput),
-        documentKey,
+        sourceKey,
       );
 
+      if (!current() || isInlineAiPhaseBodyBlocked(documentKey)) return;
       assertAiOperationAuthorityCurrent(
         auditAuthority,
         useTreeStore.getState().projectId,
       );
-      if (!ensureGeneratedBlock(editor, beatId) || !isActive()) return;
       endStream = beginBeatStream(editor);
 
       const beatModel = ctx.beatModel;
@@ -430,6 +454,14 @@ export function useBeatGeneration(
           pathId: "beat_generation",
         },
         {
+          onDispatch: () => {
+            // 送信が決まるまで本文を変えず、確認後の手直しも上書きしない。
+            if (!current() || (regenerate && linkedBlock() !== original))
+              return false;
+            if (original && !replaceBeatBlock(editor, beatId, sceneId))
+              return false;
+            return !!ensureGeneratedBlock(editor, beatId) && current();
+          },
           onTextDelta: (delta) => {
             if (!isActive()) return;
             // appendBeatChunk re-locates the block by beatId on every call,
@@ -490,7 +522,7 @@ export function useBeatGeneration(
               sceneId,
               ctx.lang,
               auditAuthority,
-              documentKey,
+              sourceKey,
               () =>
                 generation === roleGeneration.current &&
                 (isDocumentCurrent?.(documentKey) ?? true),
@@ -512,7 +544,7 @@ export function useBeatGeneration(
     } finally {
       if (!streamCleanup) release();
     }
-  }, [editor, beatId, sceneId, documentKey, isDocumentCurrent]);
+  }
 
   const reset = useCallback(() => {
     releaseCleanup();

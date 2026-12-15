@@ -2,6 +2,7 @@ import i18next from "@/lib/i18n";
 import { invoke } from "@/lib/tauri";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { toast } from "sonner";
+import { beginSwitchAttempt } from "@/application/lifecycle/switchBlockedNotice";
 import type {
   WorkspaceOpenRequestOutcome,
   WorkspaceState,
@@ -33,6 +34,7 @@ export function beginWorkspaceOpenRequest(
   }
 
   workspaceOpenRequestInFlight = true;
+  beginSwitchAttempt();
   setInProgress(true);
   let finished = false;
   return () => {

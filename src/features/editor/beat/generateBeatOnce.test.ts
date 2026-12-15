@@ -14,6 +14,9 @@ vi.mock("./insertBeatStream", () => ({
   appendBeatChunk: vi.fn(),
   ensureGeneratedBlock: vi.fn(),
 }));
+vi.mock("@/features/tree/api", () => ({
+  getNode: async () => ({ nodeType: "scene" }),
+}));
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: { getState: () => ({ nodes: [], projectId: "p1" }) },
 }));
@@ -46,6 +49,7 @@ vi.mock("./beatPromptBuilder", () => ({ buildBeatMessages: vi.fn() }));
 import { generateBeatOnce } from "./generateBeatOnce";
 
 const fakeEditor = {
+  isEditable: true,
   state: { doc: { nodeAt: () => null } },
 } as unknown as Parameters<typeof generateBeatOnce>[0];
 

@@ -173,6 +173,65 @@ describe("createReadExecutors", () => {
     ]);
   });
 
+  it("スレッドの件数と段階、リンクとは独立した分岐も同じ設定で絞る", async () => {
+    const { ctx } = makeCtx({
+      answers: {
+        plot_threads: [["t1", "Thread", null, "a0"]],
+        plot_thread_scene_links: [
+          ["t1", "n1", "introduce", "note", "hidden"],
+          ["t1", "n2", "develop", "scene", "hidden"],
+        ],
+      },
+    });
+    expect(
+      (await createReadExecutors(ctx).list_plot_threads({})).content,
+    ).toMatchObject([{ sceneCount: 1, phases: ["develop"] }]);
+    const branch = makeCtx({
+      answers: {
+        plot_threads: [["t1", "Thread", null]],
+        plot_thread_branches: [
+          ["t1", "t2", "note1", "branch", "note", "hidden"],
+          ["t1", "t2", "note2", "branch", "note", "suppress"],
+        ],
+      },
+    });
+    const result = await createReadExecutors(branch.ctx).get_thread_scenes({
+      threadId: "t1",
+    });
+    expect((result.content as { branches: unknown[] }).branches).toEqual([
+      {
+        fromThreadId: "t1",
+        toThreadId: "t2",
+        atNodeId: "note2",
+        kind: "branch",
+      },
+    ]);
+  });
+
+  it("get_thread_scenes は AI に見せる節点だけ本文と題を読む", async () => {
+    const { ctx, readSceneBodies } = makeCtx({
+      answers: {
+        plot_threads: [["t1", "Thread", null]],
+        plot_thread_scene_links: [
+          ["n1", "develop", null, "a0"],
+          ["n2", "develop", null, "a1"],
+        ],
+        tree_nodes: [
+          ["n1", "非公開", "note", "hidden"],
+          ["n2", "手動", "note", "suppress"],
+        ],
+      },
+    });
+    const result = await createReadExecutors(ctx).get_thread_scenes({
+      threadId: "t1",
+    });
+    expect(readSceneBodies).toHaveBeenCalledWith(["n2"]);
+    expect(result.content).toMatchObject({
+      sceneCount: 1,
+      scenes: [{ title: "手動" }],
+    });
+  });
+
   it("takes the project once per call and uses it for every statement of get_thread_scenes", async () => {
     let calls = 0;
     const { ctx, captured, getTreeState } = makeCtx({

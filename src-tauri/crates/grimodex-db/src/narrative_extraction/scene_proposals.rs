@@ -333,7 +333,10 @@ SELECT DISTINCT a.proposal_id
                     WHERE c.application_kind = 'compensation'
                       AND c.compensates_application_id = a.id)";
 
-fn applied_proposals(conn: &Connection, current: &[(&str, &str)]) -> Result<BTreeSet<String>> {
+pub(super) fn applied_proposals(
+    conn: &Connection,
+    current: &[(&str, &str)],
+) -> Result<BTreeSet<String>> {
     if current.is_empty() {
         return Ok(BTreeSet::new());
     }
@@ -541,7 +544,10 @@ fn read_scene_proposals(
             },
         });
     }
-    hint_targets.add_event_hints(conn, project_id, &mut items)?;
+    let hints = hint_targets.event_hints(conn, project_id, items.len())?;
+    for (item, events) in items.iter_mut().zip(hints) {
+        item.existing_events = events;
+    }
     Ok(SceneProposalPage {
         items,
         next_cursor,

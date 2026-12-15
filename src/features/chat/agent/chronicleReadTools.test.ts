@@ -36,6 +36,8 @@ vi.mock("@/features/tree/treeStore", () => ({
   readScenePhase: () => phase,
   useTreeStore: { getState: () => treeState },
 }));
+const listNodes = vi.hoisted(() => vi.fn());
+vi.mock("@/features/tree/api", () => ({ listNodes }));
 const sceneOrder = vi.hoisted(() =>
   vi.fn(
     () =>
@@ -666,6 +668,43 @@ async function getContentEvents(
 }
 
 describe("getEventDetailTool", () => {
+  it("ノートの題は画面と保存設定の両方で許されたものだけを返す", async () => {
+    const previous = treeState.nodes;
+    const notes = ["n1", "n2", "n3"].map((id) => ({
+      id,
+      title: id,
+      nodeType: "note",
+      contextMode: id === "n3" ? "hidden" : "always",
+    }));
+    treeState.nodes = [...previous, ...notes];
+    events.push(ev({ id: "e1" }));
+    sceneEvents.push(
+      ...["s1", "n1", "n2", "n3"].map((sceneId) => ({
+        sceneId,
+        eventId: "e1",
+      })),
+    );
+    listNodes.mockResolvedValueOnce(
+      notes.map((n) => ({
+        ...n,
+        contextMode: n.id === "n1" ? "hidden" : "suppress",
+      })),
+    );
+    try {
+      const r = await getEventDetailTool({ eventId: "e1" });
+      expect(r.content).toMatchObject({
+        scenes: [{ sceneId: "s1" }, { sceneId: "n2", title: "n2" }],
+      });
+      expect(listNodes).toHaveBeenCalledExactlyOnceWith("p1");
+      listNodes.mockRejectedValueOnce(new Error("読取失敗"));
+      await expect(getEventDetailTool({ eventId: "e1" })).rejects.toThrow(
+        "読取失敗",
+      );
+    } finally {
+      treeState.nodes = previous;
+    }
+  });
+
   it("プロジェクト外/不明 eventId は not found（XPROJ）", async () => {
     events.push(ev({ id: "e1" }));
     const r = await getEventDetailTool({ eventId: "foreign" });

@@ -30,6 +30,7 @@ import {
   readChronicleSceneView,
 } from "./chronicleToolScene.js";
 import { requireCoreProjectId } from "./readContext.js";
+import { isNoteHiddenFromAi } from "../features/codex/context/codexVisibilityPolicy.js";
 import type { createCodexToolExposure } from "./codexToolExposure.js";
 import type { CoreToolResult } from "./toolResult.js";
 
@@ -279,10 +280,20 @@ export async function getEventDetail(
   );
   const calendar = calendarRow ? calendarFromRow(calendarRow) : null;
   const lang: DateLang = ctx.getUiLanguage();
-  const sceneLinks = allSceneEvents.filter((s) => s.eventId === eventId);
   const titleByEvent = new Map(events.map((e) => [e.id, e.title] as const));
   const view = readChronicleSceneView(ctx);
-  const titleByScene = new Map(view.nodes.map((n) => [n.id, n.title] as const));
+  const nodes = new Map(view.nodes.map((n) => [n.id, n]));
+  let sceneLinks = allSceneEvents.filter((s) => {
+    const node = nodes.get(s.sceneId);
+    return s.eventId === eventId && (!node || !isNoteHiddenFromAi(node));
+  });
+  if (
+    ctx.chronicle.listHiddenNoteIds &&
+    sceneLinks.some((s) => nodes.get(s.sceneId)?.nodeType === "note")
+  ) {
+    const excluded = await ctx.chronicle.listHiddenNoteIds(projectId);
+    sceneLinks = sceneLinks.filter((s) => !excluded.has(s.sceneId));
+  }
   const { currentScene, positionOf } = chronicleToolScene(
     view,
     { events, sceneEvents: allSceneEvents, calendar },
@@ -336,7 +347,7 @@ export async function getEventDetail(
       })),
     scenes: sceneLinks.map((s) => ({
       sceneId: s.sceneId,
-      title: titleByScene.get(s.sceneId) ?? null,
+      title: nodes.get(s.sceneId)?.title ?? null,
     })),
     relations: allRelations
       .filter((r) => r.causeId === eventId || r.effectId === eventId)

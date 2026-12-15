@@ -10,7 +10,15 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import initSqlJs from "sql.js";
 import wasm from "sql.js/dist/sql-wasm.wasm?url";
 import { toast } from "sonner";
@@ -49,6 +57,7 @@ import { useAgentProseStaging } from "@/features/editor/inlineAi/useAgentProseSt
 import { useInlineAiStore as ai } from "@/features/editor/inlineAi/inlineAiStore";
 import { registerEditorDocument } from "@/features/editor/inlineAi/editorDocumentRegistry";
 import { generateInlineAi } from "@/features/editor/inlineAi/inlineAiApi";
+import { canReadNodeForAi } from "@/features/tree/noteAiVisibility";
 import { GridSceneCard } from "./GridSceneCard";
 
 vi.mock("@/features/tree/api", async (original) => ({
@@ -158,6 +167,11 @@ function holdWrite(fail: boolean) {
   return () => act(async () => gate.release());
 }
 
+beforeAll(async () => {
+  // ブラウザ試験の保存先（browser mock）は、最初の読みで初期化される。
+  // その 1 回を、計時の対象になる試験の前に済ませる。
+  await canReadNodeForAi(scene.id);
+});
 beforeEach(() => {
   vi.clearAllMocks();
   seedWritableProject();
@@ -254,6 +268,14 @@ async function checkAi(
     await act(async () => {
       await action();
     });
+    // 送らない経路の知らせは、保存値の読みの後に出ることがある。
+    // 0 回を数える前に知らせを待つ。
+    if (blocked)
+      await waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(
+          i18next.t("inlineAi.gridBeatPending"),
+        ),
+      );
     expect.soft(starts).toHaveBeenCalledTimes(blocked ? 0 : 1);
     expect.soft(generateInlineAi).toHaveBeenCalledTimes(blocked ? 0 : sends);
     if (blocked)

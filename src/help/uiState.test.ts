@@ -89,6 +89,21 @@ describe("readUiState — allowlist", () => {
     expect(JSON.stringify(state)).not.toContain(SECRET);
   });
 
+  it.each(["hidden", "unknown", "suppress", "mentioned", "always", null])(
+    "ノートの activeScene は %s の可視性に従う",
+    (contextMode) => {
+      useTreeStore.setState({
+        nodes: [{ ...sceneNode("n", "題"), nodeType: "note", contextMode }],
+        activeSceneId: "n",
+      });
+      expect(readUiState().activeScene).toEqual(
+        contextMode === "hidden" || contextMode === "unknown"
+          ? null
+          : { id: "n", title: "題" },
+      );
+    },
+  );
+
   it("シーンが無いとき activeScene は null", () => {
     expect(readUiState(document).activeScene).toBeNull();
   });
