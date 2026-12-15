@@ -3968,6 +3968,223 @@ fn bulk_approve_writes_the_unsealed_child_and_its_human_approval() {
 
 const TWO_WINDOW_FIRST_EVENT: &str = "fbe1f4a3-bd22-4dd4-a6d1-87456eb7fc08";
 
+/// The title the first proposal's current Revision carries.
+fn first_proposal_title(conn: &Connection) -> String {
+    conn.query_row(
+        "SELECT json_extract(payload_json, '$.title') FROM narrative_proposal_revisions WHERE id = ?1",
+        [TWO_WINDOW_UNREVIEWED_REVISION],
+        |row| row.get(0),
+    )
+    .expect("the first proposal's title")
+}
+
+/// proposalId -> the candidate events the review card lists for it (`existingEvents`).
+fn card_candidate_events(
+    db: &Database,
+    fixture: &Fixture,
+    run: &str,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let bundle = narrative_extraction_get_run_review_bundle(
+        db,
+        RunRefPayload {
+            run_id: run.to_owned(),
+            project_id: fixture.project().to_owned(),
+            chronicle_blocked_discard: None,
+        },
+    )
+    .expect("review bundle");
+    bundle["proposals"]
+        .as_array()
+        .expect("proposals")
+        .iter()
+        .map(|proposal| {
+            let events = proposal["existingEvents"]
+                .as_array()
+                .expect("existingEvents")
+                .iter()
+                .map(|event| event["eventId"].as_str().expect("event id").to_owned())
+                .collect();
+            (
+                proposal["proposalId"]
+                    .as_str()
+                    .expect("proposal id")
+                    .to_owned(),
+                events,
+            )
+        })
+        .collect()
+}
+
+/// An event row of the Run's project that carries `title`: the fixture has none.
+fn insert_project_event(conn: &Connection, event: &str, title: &str) {
+    let inserted = conn
+        .execute(
+            "INSERT INTO events (id, project_id, title)
+             SELECT ?1, s.project_id, ?2
+               FROM narrative_proposals p
+               JOIN narrative_proposal_sets s ON s.id = p.proposal_set_id
+              WHERE p.id = ?3",
+            params![event, title, TWO_WINDOW_FIRST_PROPOSAL],
+        )
+        .expect("an event row of the project");
+    assert_eq!(inserted, 1, "the event belongs to the Run's project");
+}
+
+/// The second proposal moved back to its AI root (as `bulk_two_window_two_targets` does)
+/// and given the first proposal's title, with its Envelope resealed. Its earlier answer
+/// is then recorded by `native_answer`.
+fn second_proposal_at_root_with_first_title(conn: &Connection) {
+    let title = first_proposal_title(conn);
+    conn.execute(
+        "UPDATE narrative_proposals
+            SET status = 'unreviewed', current_revision_id = ?2,
+                payload_json = (SELECT payload_json FROM narrative_proposal_revisions WHERE id = ?2)
+          WHERE id = ?1",
+        params![TWO_WINDOW_SECOND_PROPOSAL, TWO_WINDOW_SECOND_ROOT],
+    )
+    .expect("move the second proposal back to its AI root");
+    conn.execute(
+        "DELETE FROM narrative_proposal_decisions WHERE proposal_id = ?1",
+        params![TWO_WINDOW_SECOND_PROPOSAL],
+    )
+    .expect("remove the second proposal's approval");
+    reseal_event(
+        conn,
+        TWO_WINDOW_SECOND_ROOT,
+        &|payload| payload["title"] = json!(title),
+        &[("significance", "scene-level")],
+    );
+}
+
+/// A Human answer recorded by the production Native path, with the answer's fields as
+/// given. `decision` is the Proposal's status after the answer.
+fn native_answer(
+    db: &Database,
+    fixture: &Fixture,
+    revision: &str,
+    decision: &str,
+    decision_json: Value,
+) {
+    let proposal = db
+        .with_conn(|conn| Ok(proposal_id(conn, revision)))
+        .expect("proposal owner");
+    narrative_extraction_append_human_decision(
+        db,
+        AppendDecisionPayload {
+            run_id: fixture.manifest["runId"]
+                .as_str()
+                .expect("owning Run")
+                .to_owned(),
+            project_id: fixture.project().to_owned(),
+            proposal_id: proposal,
+            revision_id: revision.to_owned(),
+            decision: decision.to_owned(),
+            decision_json: Some(decision_json),
+            created_by: Some("nir1-retrieval-test".to_owned()),
+        },
+    )
+    .expect("production Native Human answer");
+}
+
+/// An event of the project carries the first proposal's title, so the card lists it as a
+/// candidate and the proposal is not a bulk-approval target. The write path refuses it
+/// the same way and writes nothing. One by one, the proposal is still approved.
+#[test]
+fn a_current_candidate_event_keeps_the_proposal_out_of_the_bulk_approval() {
+    let (fixture, db) = bulk_two_window(|conn| {
+        let title = first_proposal_title(conn);
+        insert_project_event(conn, TWO_WINDOW_FIRST_EVENT, &title);
+    });
+    let cards = card_candidate_events(&db, &fixture, TWO_WINDOW_RUN);
+    assert!(
+        cards[TWO_WINDOW_FIRST_PROPOSAL]
+            .iter()
+            .any(|event| event == TWO_WINDOW_FIRST_EVENT),
+        "the card lists the candidate: {cards:?}"
+    );
+    assert_bulk_refused(
+        &db,
+        &fixture,
+        TWO_WINDOW_FIRST_PROPOSAL,
+        &["candidate-events"],
+    );
+    native_human_decision(&db, &fixture, TWO_WINDOW_UNREVIEWED_REVISION, "approved");
+}
+
+/// An earlier answer "the same as this event" (rejected as the same, the event as
+/// `existingEventId`) names the event for the first proposal, which has the same title as
+/// the answered one. The Native path takes the answer only while the event is a candidate
+/// of the answered proposal, so the event is renamed after the answer: then only the earlier
+/// answer still makes it a candidate for the first proposal. The proposal stays out of the
+/// bulk approval.
+#[test]
+fn an_earlier_same_answer_keeps_the_proposal_out_of_the_bulk_approval() {
+    let (fixture, db) = bulk_two_window(|conn| {
+        second_proposal_at_root_with_first_title(conn);
+        let title = first_proposal_title(conn);
+        insert_project_event(conn, TWO_WINDOW_FIRST_EVENT, &title);
+    });
+    native_answer(
+        &db,
+        &fixture,
+        TWO_WINDOW_SECOND_ROOT,
+        "rejected",
+        json!({
+            "probableDuplicateChoice": "skip-as-same",
+            "existingEventId": TWO_WINDOW_FIRST_EVENT
+        }),
+    );
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE events SET title = 'The old quay' WHERE id = ?1",
+            [TWO_WINDOW_FIRST_EVENT],
+        )?;
+        Ok(())
+    })
+    .expect("the event is renamed after the answer");
+    let cards = card_candidate_events(&db, &fixture, TWO_WINDOW_RUN);
+    assert!(
+        cards[TWO_WINDOW_FIRST_PROPOSAL]
+            .iter()
+            .any(|event| event == TWO_WINDOW_FIRST_EVENT),
+        "the earlier answer still lists the event: {cards:?}"
+    );
+    assert_bulk_refused(
+        &db,
+        &fixture,
+        TWO_WINDOW_FIRST_PROPOSAL,
+        &["candidate-events"],
+    );
+}
+
+/// An earlier answer "a different event" (approved as a new event, the event in
+/// `differentEventIds`) does not remove the candidate: the event of the same title stays a
+/// candidate, and the proposal stays out of the bulk approval.
+#[test]
+fn an_earlier_different_answer_keeps_the_proposal_out_of_the_bulk_approval() {
+    let (fixture, db) = bulk_two_window(|conn| {
+        second_proposal_at_root_with_first_title(conn);
+        let title = first_proposal_title(conn);
+        insert_project_event(conn, TWO_WINDOW_FIRST_EVENT, &title);
+    });
+    native_answer(
+        &db,
+        &fixture,
+        TWO_WINDOW_SECOND_ROOT,
+        "approved",
+        json!({
+            "probableDuplicateChoice": "create-as-new",
+            "differentEventIds": [TWO_WINDOW_FIRST_EVENT]
+        }),
+    );
+    assert_bulk_refused(
+        &db,
+        &fixture,
+        TWO_WINDOW_FIRST_PROPOSAL,
+        &["candidate-events"],
+    );
+}
+
 /// 見せる理由（R1〜R4、未知の値は R0）が付く提案は、一覧に入れても書かれず、理由が返る。
 /// 読み出しの判定と、書く直前の判定は同じ。
 #[test]
