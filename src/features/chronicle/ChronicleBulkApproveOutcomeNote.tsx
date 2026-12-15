@@ -1,5 +1,8 @@
 import { useTranslation } from "react-i18next";
-import { describeBulkApprovalOutcomeReason } from "./chronicleBulkApprovalReasons";
+import {
+  describeBulkApprovalOutcomeReason,
+  describeCandidateEventsCount,
+} from "./chronicleBulkApprovalReasons";
 import type { ChronicleBulkApproveOutcome } from "./chronicleExtractionApi";
 
 /** Reasons to name in the result line (the most frequent ones). */
@@ -21,6 +24,8 @@ export function ChronicleBulkApproveOutcomeNote({
   const reasonCounts = new Map<string, number>();
   for (const item of outcome.skipped) {
     for (const code of new Set(item.reasons)) {
+      // The count line below names these proposals: no second sentence here.
+      if (code === "candidate-events") continue;
       const text = describeBulkApprovalOutcomeReason(code, (key, fallback) =>
         t(key, fallback),
       );
@@ -31,6 +36,10 @@ export function ChronicleBulkApproveOutcomeNote({
     .sort((left, right) => right[1] - left[1])
     .slice(0, OUTCOME_REASON_LIMIT)
     .map(([text]) => text);
+  const candidateLine = describeCandidateEventsCount(
+    outcome.candidateEvents,
+    (key, fallback, options) => t(key, fallback, options),
+  );
   return (
     <div
       className="flex flex-col gap-0.5 text-[10px] leading-snug text-foreground"
@@ -52,6 +61,7 @@ export function ChronicleBulkApproveOutcomeNote({
           {mainReasons.length > 0 && ` (${mainReasons.join(", ")})`}
         </p>
       )}
+      {candidateLine !== null && <p>{candidateLine}</p>}
       {outcome.failed.length > 0 && (
         <p>
           {t("chronicle.actionResult.batch.approvalFailed", {

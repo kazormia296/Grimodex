@@ -2307,6 +2307,11 @@ export interface ChronicleBulkApproveOutcome {
   readonly refreshed: boolean;
   /** Proposals still to decide one by one (unreviewed, held, deferred). */
   readonly remaining: number;
+  /**
+   * Unreviewed proposals left out only because a current candidate exists (Native's
+   * `candidate-events`), counted on the list read after the command.
+   */
+  readonly candidateEvents: number;
 }
 
 /**
@@ -2373,6 +2378,22 @@ export async function reapproveChronicleProposals(
   return { approved, skipped, failed, stopped, refreshed };
 }
 
+/**
+ * Unreviewed proposals of this result that are left out only because a current
+ * candidate exists (Native's `candidate-events`); they are decided one by one.
+ */
+function countCandidateEventsProposals(runId: string): number {
+  const projection = useChronicleExtractionStore.getState().projection;
+  if (projection?.runId !== runId) return 0;
+  return projection.proposals.filter(
+    (proposal) =>
+      proposal.applicability === "applicable" &&
+      proposal.application === null &&
+      proposal.status === "unreviewed" &&
+      proposal.bulkApproval?.reasons.includes("candidate-events") === true,
+  ).length;
+}
+
 function countUndecidedProposals(runId: string): number {
   const projection = useChronicleExtractionStore.getState().projection;
   // Another Run became active meanwhile: its proposals are not this result's.
@@ -2413,6 +2434,7 @@ export async function bulkApproveChronicleProposals(): Promise<ChronicleBulkAppr
       notSent,
       refreshed: true,
       remaining: countUndecidedProposals(identity.runId),
+      candidateEvents: countCandidateEventsProposals(identity.runId),
     };
   }
   useChronicleExtractionStore.getState().advanceBulkJudgementEpoch();
@@ -2459,6 +2481,7 @@ export async function bulkApproveChronicleProposals(): Promise<ChronicleBulkAppr
     notSent,
     refreshed,
     remaining: countUndecidedProposals(identity.runId),
+    candidateEvents: countCandidateEventsProposals(identity.runId),
   };
 }
 

@@ -294,6 +294,7 @@ export type ChronicleBulkApprovalReasonCode =
   | "scope-authority-unavailable"
   | "semantic-epoch-missing"
   | "parent-seal-missing"
+  | "candidate-events"
   | "proposal-not-found"
   | "revision-changed";
 
