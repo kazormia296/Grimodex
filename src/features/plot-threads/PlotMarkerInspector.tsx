@@ -67,6 +67,7 @@ function useQuiescentInlineTextDraft({
     id: participantId,
     enabled: controller.dirty && draft !== value,
     isDirty: () => controller.dirty,
+    generation: () => controller.generation,
     flush: commit,
     discard,
     recovery: () =>
