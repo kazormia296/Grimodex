@@ -43,15 +43,23 @@ const receive = vi.fn<(rows: ReadonlyMap<string, BeatRow>) => void>();
 const focus = () => window.dispatchEvent(new Event("focus"));
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const disposers: Array<() => void> = [];
-const observed = new Map<Element, (visible: boolean) => void>();
+const observed = new Map<
+  Element,
+  (isIntersecting: boolean, boundingClientRect: DOMRectReadOnly) => void
+>();
 
 function card(id: string, revision = 1) {
   const node = document.body.appendChild(document.createElement("div"));
-  node.getBoundingClientRect = () => new DOMRect(5, 5, 40, 40);
+  // 見えているかは同期の判定が決める。通知は、その時点の矩形を載せて届く。
+  let rect = new DOMRect(5, 5, 40, 40);
+  node.getBoundingClientRect = () => rect;
   disposers.push(() => node.remove());
   const remove = watchBeatCard(node, id, "p", revision);
   disposers.push(remove);
-  const show = (visible = true) => observed.get(node)?.(visible);
+  const show = (visible = true) => {
+    rect = new DOMRect(5, visible ? 5 : 2000, 40, 40);
+    observed.get(node)?.(visible, rect);
+  };
   show();
   return { show, remove };
 }
@@ -132,13 +140,14 @@ beforeEach(() => {
     class {
       constructor(private notify: IntersectionObserverCallback) {}
       observe(target: Element) {
-        observed.set(target, (isIntersecting) =>
+        observed.set(target, (isIntersecting, boundingClientRect) =>
           this.notify(
             [
               {
                 target,
                 isIntersecting,
                 intersectionRatio: +isIntersecting,
+                boundingClientRect,
               } as IntersectionObserverEntry,
             ],
             this as unknown as IntersectionObserver,
@@ -508,4 +517,14 @@ it("失敗は空のビートに置き換えず、次の表示復帰で読み直�
   await flush();
   expect(read).toHaveBeenCalledTimes(2);
   expect(receive.mock.calls).toEqual([[rows(["a"])]]);
+});
+
+it("同じ受け手を 2 回登録して古い解除を呼んでも、新しい登録は有効なまま", async () => {
+  const first = registerBeatRowReceiver(receive);
+  listen();
+  first();
+  card("a");
+  await flush();
+  expect(read).toHaveBeenCalledOnce();
+  expect(receive).toHaveBeenCalledWith(rows(["a"]));
 });
