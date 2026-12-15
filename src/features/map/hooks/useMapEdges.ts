@@ -1,7 +1,7 @@
 import { useMemo } from "react";
-import type { Edge } from "@xyflow/react";
+import type { Edge, Node } from "@xyflow/react";
 import { buildMapEdgesFromData } from "../boardToReactFlow";
-import { pendingEdgeLabelEdits } from "../mapApi";
+import { pendingEdgeLabelEdits, type EdgeLabelEditRequest } from "../mapApi";
 import type { ShowFlags, MapNodePositionRecord } from "../types";
 import type { LatestValueDraftPersistContext } from "@/application/lifecycle/latestValueDraftController";
 
@@ -51,6 +51,23 @@ interface UseMapEdgesInput {
   ) => void | Promise<void>;
 }
 
+export function requestEdgeLabelEdit(
+  edges: Edge[],
+  nodes: Pick<Node, "id" | "hidden">[],
+  edgeId: string,
+  field: EdgeLabelEditRequest["field"],
+) {
+  pendingEdgeLabelEdits.clear();
+  const edge = edges.find((e) => e.id === `user:${edgeId}`);
+  // メニューを開いた後に線や端点が消えると、UserEdge 自体がマウントされない。
+  const visible = (id: string) => nodes.some((n) => n.id === id && !n.hidden);
+  if (!edge || edge.hidden || !visible(edge.source) || !visible(edge.target)) {
+    return false;
+  }
+  pendingEdgeLabelEdits.set(edgeId, { field });
+  return true;
+}
+
 export function useMapEdges({
   codexEntries,
   treeNodes,
@@ -77,10 +94,9 @@ export function useMapEdges({
     return edges.map((edge) => {
       if (edge.type !== "user" || !edge.id.startsWith("user:")) return edge;
       const edgeId = edge.id.slice("user:".length);
-      const pendingEdit = pendingEdgeLabelEdits.get(edgeId) ?? null;
       const nextData = {
         ...edge.data,
-        startEditField: pendingEdit,
+        editRequest: pendingEdgeLabelEdits.get(edgeId) ?? null,
         ...(onUserEdgeLabelSave
           ? {
               onLabelSave: (

@@ -102,17 +102,32 @@ vi.mock(import("@/runtime/workspaceIdentity"), async (importOriginal) => {
 });
 
 const streams: InlineAiStreamCallbacks[] = [];
+const streamInlineAi = async (
+  messages: object[],
+  context: { pathId: string },
+  callbacks: InlineAiStreamCallbacks,
+) => {
+  assertInlineAiPromptCanSend(messages, context.pathId === "ab_inline");
+  streams.push(callbacks);
+  return () => {};
+};
 vi.mock("@/features/editor/inlineAi/inlineAiStreamLoader", () => ({
-  sendInlineAiStream: async (
-    messages: object[],
-    context: { pathId: string },
-    callbacks: InlineAiStreamCallbacks,
-  ) => {
-    assertInlineAiPromptCanSend(messages, context.pathId === "ab_inline");
-    streams.push(callbacks);
-    return () => {};
-  },
+  sendInlineAiStream: (...args: Parameters<typeof streamInlineAi>) =>
+    streamInlineAi(...args),
+  loadInlineAiTransport: () =>
+    import("@/features/editor/inlineAi/inlineAiTransport"),
 }));
+// transport 経由（beat の streamInlineAiText）も、同じ差し替えで止める。
+vi.mock(
+  "@/features/editor/inlineAi/inlineAiStreaming",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/features/editor/inlineAi/inlineAiStreaming")
+    >()),
+    sendInlineAiStream: (...args: Parameters<typeof streamInlineAi>) =>
+      streamInlineAi(...args),
+  }),
+);
 
 const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
 const projectId = "grid-test";

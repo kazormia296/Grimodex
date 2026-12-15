@@ -232,6 +232,8 @@ pub mod scene_body_declaration;
 mod scene_scope_projection;
 mod scope_dependency_projection;
 #[cfg(test)]
+mod review_bundle_snapshot_tests;
+#[cfg(test)]
 mod scene_scope_projection_tests;
 #[cfg(test)]
 mod scope_storage_authority_tests;

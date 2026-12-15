@@ -57,6 +57,17 @@ interface InlineAiStoreState extends InlineAiState {
   reset: () => void;
 }
 
+export function hasNoInlineAiPreview({
+  generatedText,
+  generatedRange,
+}: InlineAiState) {
+  // 提供文と下書きのプレビューは範囲だけを記録する。
+  return (
+    generatedText === "" &&
+    (!generatedRange || generatedRange.from >= generatedRange.to)
+  );
+}
+
 const INITIAL_STATE: InlineAiState = {
   sessionId: null,
   status: "idle",

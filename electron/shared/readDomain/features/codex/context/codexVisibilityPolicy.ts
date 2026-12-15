@@ -91,3 +91,13 @@ export function canExposeResolvedCodexIdentity(
 export function isCodexContextModeHiddenFromAi(contextMode: string): boolean {
   return !canIncludeResolvedCodexContext(contextMode, "explicit-pin");
 }
+
+export function isNoteHiddenFromAi(node: {
+  nodeType: string | null;
+  contextMode?: string | null;
+}): boolean {
+  return (
+    node.nodeType === "note" &&
+    isCodexContextModeHiddenFromAi(node.contextMode ?? "mentioned")
+  );
+}

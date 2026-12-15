@@ -5,6 +5,17 @@ import {
   type XYPosition,
 } from "@xyflow/react";
 
+// 接した節点でも線ごとに右クリックできるよう、短い分けた線は両端を 24px ずつ広げる。
+const SHORT_PARALLEL_EDGE_PX = 24;
+
+function nodeCenter(node: InternalNode<Node>): XYPosition {
+  const { x, y } = node.internals.positionAbsolute;
+  return {
+    x: x + (node.measured?.width ?? 0) / 2,
+    y: y + (node.measured?.height ?? 0) / 2,
+  };
+}
+
 /**
  * Returns the point where the line from `target`'s center to `intersectionNode`'s
  * center crosses the rectangle of `intersectionNode`. Used to anchor floating
@@ -14,17 +25,11 @@ import {
  */
 function getNodeIntersection(
   intersectionNode: InternalNode<Node>,
-  targetNode: InternalNode<Node>,
+  { x: x2, y: y2 }: XYPosition,
+  { x: x1, y: y1 }: XYPosition,
 ): XYPosition {
   const w = (intersectionNode.measured?.width ?? 0) / 2;
   const h = (intersectionNode.measured?.height ?? 0) / 2;
-  const intersectionPos = intersectionNode.internals.positionAbsolute;
-  const targetPos = targetNode.internals.positionAbsolute;
-
-  const x2 = intersectionPos.x + w;
-  const y2 = intersectionPos.y + h;
-  const x1 = targetPos.x + (targetNode.measured?.width ?? 0) / 2;
-  const y1 = targetPos.y + (targetNode.measured?.height ?? 0) / 2;
 
   if (w === 0 || h === 0) return { x: x2, y: y2 };
 
@@ -63,16 +68,34 @@ function getEdgePosition(
 export function getFloatingEdgeParams(
   source: InternalNode<Node>,
   target: InternalNode<Node>,
+  inParallelGroup = false,
 ) {
-  const sourceIntersection = getNodeIntersection(source, target);
-  const targetIntersection = getNodeIntersection(target, source);
-  const sourcePos = getEdgePosition(source, sourceIntersection);
-  const targetPos = getEdgePosition(target, targetIntersection);
+  const from = nodeCenter(source);
+  const to = nodeCenter(target);
+  const start = getNodeIntersection(source, from, to);
+  const end = getNodeIntersection(target, to, from);
+  const sourcePos = getEdgePosition(source, start);
+  const targetPos = getEdgePosition(target, end);
+  if (
+    inParallelGroup &&
+    Math.hypot(end.x - start.x, end.y - start.y) < SHORT_PARALLEL_EDGE_PX
+  ) {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const distance = Math.hypot(dx, dy);
+    if (distance > 0) {
+      const scale = SHORT_PARALLEL_EDGE_PX / distance;
+      start.x -= dx * scale;
+      start.y -= dy * scale;
+      end.x += dx * scale;
+      end.y += dy * scale;
+    }
+  }
   return {
-    sx: sourceIntersection.x,
-    sy: sourceIntersection.y,
-    tx: targetIntersection.x,
-    ty: targetIntersection.y,
+    sx: start.x,
+    sy: start.y,
+    tx: end.x,
+    ty: end.y,
     sourcePos,
     targetPos,
   };

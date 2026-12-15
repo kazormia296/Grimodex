@@ -641,11 +641,11 @@ export function EditorPane({
   );
   const togglePanel = useLayoutStore((s) => s.togglePanel);
 
-  const canEditCodexSemanticLink =
+  const isDatabaseScene =
     contentType === "scene" &&
     activeNode?.nodeType === "scene" &&
-    !isFileBacked &&
-    !readOnly;
+    !isFileBacked;
+  const canEditCodexSemanticLink = isDatabaseScene && !readOnly;
   const treeNodeType = activeNode?.nodeType === "note" ? "note" : "scene";
 
   const editor = useEditorPaneTipTap({
@@ -721,6 +721,7 @@ export function EditorPane({
   const mountedEditor =
     editorViewReady && isEditorViewReady(editor) ? editor : null;
   /** Mutating UI/global insertion may target only a successfully loaded body. */
+  // 詳細欄の生成にも、切替先の読み込みが済むまで再利用中の editor を渡さない。
   const loadedMountedEditor = inputProjectionReady ? mountedEditor : null;
   const writableMountedEditor = editorWritable ? loadedMountedEditor : null;
   useLayoutEffect(() => {
@@ -1298,14 +1299,13 @@ export function EditorPane({
     splitSceneKey: usesSplitSceneInlineAi ? sceneDocumentKey : null,
     stagingGroup:
       usesSplitSceneInlineAi && !isEntryMode ? groupIndex : undefined,
-    isDatabaseScene:
-      contentType === "scene" &&
-      activeNode?.nodeType === "scene" &&
-      !isFileBacked,
+    isDatabaseScene,
     captureSave: mutationGate.captureSave,
     persistStagedProse,
     reloadStagedProse,
     cancel,
+    isDirtyRef,
+    schedule,
   });
   const {
     generate,
@@ -1807,7 +1807,7 @@ export function EditorPane({
           onPanelLayoutChanged={handlePanelLayoutChanged}
           contentAreaProps={editorContentAreaProps}
           sceneId={nodeId}
-          editor={editor}
+          editor={loadedMountedEditor}
           setMentionPopup={setMentionPopupState}
           beatDragDrop={beatDragDrop}
         />
@@ -1875,7 +1875,7 @@ export function EditorPane({
       >
         <SceneMetaPanel
           sceneId={nodeId}
-          editor={editor}
+          editor={loadedMountedEditor}
           setMentionPopup={setMentionPopupState}
           embeddedInPhoneSheet
         />
