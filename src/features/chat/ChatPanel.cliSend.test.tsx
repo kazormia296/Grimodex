@@ -339,6 +339,59 @@ it.each(["上限", "会話の変更"])(
   },
 );
 
+it("CLI の 429 の上限で終わり、入力欄への戻しが断られた時の行と次の送信", async () => {
+  vi.useFakeTimers();
+  const notify = vi.fn(() => false);
+  vi.mocked(cliApi.sendCliChatStream).mockRejectedValue(new Error("429"));
+  await state().sendMessage("質問A", undefined, {
+    _onCliNoResponse: notify,
+    _onAccepted: vi.fn(),
+  });
+  for (let attempt = 0; attempt < 3; ++attempt) {
+    await vi.advanceTimersByTimeAsync(10_000);
+  }
+  expect(notify).toHaveBeenCalledExactlyOnceWith("s1");
+  expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(4);
+  expect(state().messages).toEqual(history);
+  vi.useRealTimers();
+  vi.mocked(cliApi.sendCliChatStream).mockResolvedValue(() => {});
+  void state().sendMessage("質問B", undefined, { _onAccepted: vi.fn() });
+  await vi.waitFor(() =>
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(5),
+  );
+  const prompt = vi.mocked(cliApi.sendCliChatStream).mock.calls[4][0].prompt;
+  expect(prompt).toContain("質問B");
+  expect(prompt).not.toContain("質問A");
+  await act(async () => {
+    vi.mocked(cliApi.sendCliChatStream).mock.calls[4][2].onError("ENOENT");
+  });
+});
+
+it("CLI の失敗の後に会話が替わって中断し、入力欄への戻しが断られた時の行", async () => {
+  const notify = vi.fn(() => false);
+  vi.mocked(cliApi.sendCliChatStream).mockImplementationOnce(async () => {
+    useChatStore.setState({ activeSessionId: "s2" });
+    throw new Error("ENOENT");
+  });
+  await state().sendMessage("質問A", undefined, {
+    _onCliNoResponse: notify,
+    _onAccepted: vi.fn(),
+  });
+  expect(notify).toHaveBeenCalledExactlyOnceWith("s1");
+  expect(state().messages).toEqual(history);
+  act(() => useChatStore.setState({ activeSessionId: "s1" }));
+  void state().sendMessage("質問B", undefined, { _onAccepted: vi.fn() });
+  await vi.waitFor(() =>
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(2),
+  );
+  const prompt = vi.mocked(cliApi.sendCliChatStream).mock.calls[1][0].prompt;
+  expect(prompt).toContain("質問B");
+  expect(prompt).not.toContain("質問A");
+  await act(async () => {
+    vi.mocked(cliApi.sendCliChatStream).mock.calls[1][2].onError("ENOENT");
+  });
+});
+
 it.each(["再生成", "続行"])("CLI で %s した回の後の状態", async (operation) => {
   vi.mocked(cliApi.sendCliChatStream).mockRejectedValue(new Error("ENOENT"));
   if (operation === "再生成") await state().regenerate(history[1].id);
@@ -385,5 +438,45 @@ it.each(["同じ会話", "会話の変更", "追記"])(
     }
     expect(input).toHaveValue(event === "追記" ? "質問B" : " 質問A ");
     expect(state().messages).toHaveLength(event === "追記" ? 4 : 2);
+  },
+);
+
+it.each(["変更", "送信"])(
+  "狭い画面で別の会話から戻った後の入力欄と保存先（%s）",
+  async (event) => {
+    render(
+      <ConnectedMobileWorkspaceSurface
+        surface="ai"
+        onOpenSettings={() => {}}
+      />,
+    );
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: " 質問A " } });
+    await act(async () => {
+      fireEvent.submit(input.closest("form")!);
+    });
+    act(() => useChatStore.setState({ activeSessionId: "s2" }));
+    await act(async () => {
+      vi.mocked(cliApi.sendCliChatStream).mock.calls[0][2].onError("ENOENT");
+    });
+    act(() => useChatStore.setState({ activeSessionId: "s1" }));
+    expect(input).toHaveValue(" 質問A ");
+    expect(readChatInputDraft(key)?.doc.content?.[0].content?.[0].text).toBe(
+      " 質問A ",
+    );
+    if (event === "変更") {
+      fireEvent.change(input, { target: { value: "質問B" } });
+    } else {
+      await act(async () => {
+        fireEvent.submit(input.closest("form")!);
+      });
+      const prompt = vi.mocked(cliApi.sendCliChatStream).mock.calls[1][0]
+        .prompt;
+      expect(prompt.split("質問A")).toHaveLength(2);
+      await act(async () => {
+        vi.mocked(cliApi.sendCliChatStream).mock.calls[1][2].onError("ENOENT");
+      });
+    }
+    expect(readChatInputDraft(key)).toBeNull();
   },
 );
