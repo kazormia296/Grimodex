@@ -5,7 +5,10 @@ import {
   prepareUnplacedBeatsForGrid,
 } from "./addUnplacedBeatFromGrid";
 import { runGridBeatMutation } from "./gridBeatMutationQueue";
-import { getConfirmedGridBeat } from "./unplacedBeatBasis";
+import {
+  getConfirmedGridBeat,
+  getUnplacedBeatBasis,
+} from "./unplacedBeatBasis";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import type { BeatOperation } from "./applyBeatOperation";
 
@@ -46,10 +49,52 @@ export async function loadBeatTextById(
 } | null> {
   if (!beatId) return null;
   await prepareUnplacedBeatsForGrid(sceneId);
-  return resolveGridBeat(
+  const shown = resolveGridBeat(
     useUnplacedBeatsStore.getState().getBeats(sceneId),
     beatId,
   );
+  if (!shown || !writingBeats.has(writingKey(sceneId, beatId))) return shown;
+  // この番号の書込みが進んでいる間の表示の行には、まだ確定していない手元の変更が入ることがある。
+  // その時は、基点（DB が持つと読んだ行）を基点にする。表示の文はそのまま使う。
+  const known = basisRowOf(sceneId, beatId);
+  return known ? { ...shown, before: known } : shown;
+}
+
+/** 書込みが進んでいる番号（場面と番号の組）の数。表示に未確定の変更が入る間だけ数える。 */
+const writingBeats = new Map<string, number>();
+
+function writingKey(sceneId: string, beatId: string): string {
+  return `${sceneId}\u0000${beatId}`;
+}
+
+async function withBeatWriting<T>(
+  sceneId: string,
+  beatId: string,
+  write: () => Promise<T>,
+): Promise<T> {
+  const key = writingKey(sceneId, beatId);
+  writingBeats.set(key, (writingBeats.get(key) ?? 0) + 1);
+  try {
+    return await write();
+  } finally {
+    const count = (writingBeats.get(key) ?? 1) - 1;
+    if (count > 0) writingBeats.set(key, count);
+    else writingBeats.delete(key);
+  }
+}
+
+/** 基点（DB が持つと読んだ列）の中の、この番号の行。 */
+function basisRowOf(sceneId: string, beatId: string): UnplacedBeat | undefined {
+  const doc = getUnplacedBeatBasis(sceneId)?.doc;
+  if (!doc) return undefined;
+  const parsed: unknown = JSON.parse(doc);
+  if (!Array.isArray(parsed)) return undefined;
+  const matches = (parsed as UnplacedBeat[]).filter(
+    (beat) => beat != null && typeof beat === "object" && beat.id === beatId,
+  );
+  return matches.length === 1
+    ? (JSON.parse(JSON.stringify(matches[0])) as UnplacedBeat)
+    : undefined;
 }
 
 function resolveGridBeat(beats: UnplacedBeat[], beatId: string) {
@@ -112,6 +157,8 @@ export async function editUnplacedBeatFromGrid(
           content: [{ type: "text", text: trimmed }],
         }
       : { kind: "delete", before: expected };
-    await commitGridBeatChange(sceneId, beatId, op);
+    await withBeatWriting(sceneId, beatId, () =>
+      commitGridBeatChange(sceneId, beatId, op),
+    );
   });
 }

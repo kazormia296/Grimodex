@@ -622,9 +622,11 @@ for (const confirm of ["Enter", "blur", "静止"]) {
       await act(async () => {
         press(next, resolve === "再試行" ? "Enter" : "Escape");
       });
-      expect(recovery()).toEqual([]);
+      await waitFor(() => expect(recovery()).toEqual([]));
       expect(view.field()).toBeNull();
-      expect(writes).toHaveBeenCalledTimes(resolve === "再試行" ? 2 : 1);
+      await waitFor(() =>
+        expect(writes).toHaveBeenCalledTimes(resolve === "再試行" ? 2 : 1),
+      );
       expect(JSON.parse(row().unplacedBeatsDoc)[0].content[0].text).toBe(
         resolve === "再試行" ? "new" : "old",
       );
