@@ -154,8 +154,10 @@ export async function flushStrictQuiescence(
   dependencies: QuiescenceDependencies = defaultDependencies,
   options?: {
     transition?: LifecycleTransitionTrace | null;
+    signal?: AbortSignal;
   },
 ): Promise<void> {
+  const signal = options?.signal;
   const transition = options?.transition ?? null;
   const deactivateTransition = transition
     ? activateLifecycleTransition(transition)
@@ -167,11 +169,14 @@ export async function flushStrictQuiescence(
     stage: QuiescenceStage,
     operation: () => Promise<void>,
   ): Promise<void> => {
+    // 開始済みの段だけは決着を待つ。取消後に登録された欄は次段に渡さない。
+    signal?.throwIfAborted();
     markQuiescence(`${stage}.start`);
     try {
       await operation();
       markQuiescence(`${stage}.complete`);
     } catch (error) {
+      signal?.throwIfAborted();
       markQuiescence(`${stage}.failed`);
       let providerFailures: readonly QuiescenceProviderFailure[] | undefined;
       try {
@@ -212,6 +217,7 @@ export async function flushStrictQuiescence(
     await run("editor-writes", dependencies.awaitEditorWrites);
     await run("scoped-mutations", dependencies.awaitScopedMutations);
     await run("scene-writes", dependencies.awaitSceneWrites);
+    signal?.throwIfAborted();
     if (dependencies.hasUnresolvedEditorChanges()) {
       markQuiescence("unresolved-editor.failed");
       const unresolvedEditorError = new Error(
@@ -236,6 +242,7 @@ export async function flushStrictQuiescence(
     await run("ipc-actual-tasks", dependencies.awaitIpcActualTasks);
     await run("timelapse", dependencies.flushTimelapse);
     await run("ipc-actual-tasks", dependencies.awaitIpcActualTasks);
+    signal?.throwIfAborted();
 
     if (failures.length > 0) {
       markQuiescence("failed");

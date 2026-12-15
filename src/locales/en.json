@@ -4935,6 +4935,7 @@
     "retry": "Retry saving",
     "export": "Export recovery file",
     "discard": "Discard and close",
+    "chatDraftNotSaved": "Closing was stopped because the chat draft could not be saved.",
     "exportFailed": "Could not export the recovery file",
     "switchExportDiscard": "Export, discard, and switch"
   },

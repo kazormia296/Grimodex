@@ -309,6 +309,7 @@ export function createChatTurnRuntime(options?: {
       discard: () => {
         runtime.discardPendingCompletedTurns();
       },
+      generation: pendingCompletedTurnPersistence.generation,
       recovery: () => pendingCompletedTurnPersistence.recovery(),
     });
   }

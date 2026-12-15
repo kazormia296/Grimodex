@@ -1073,7 +1073,7 @@ fn different_answer_keeps_valid_siblings_and_follows_same_after_shared_quote() {
         ),
         (
             "mixed",
-            r#"{"probableDuplicateChoice":"create-as-new","differentEventIds":["b","\uD800","c"]}"#,
+            r#"{"probableDuplicateChoice":"create-as-new","differentEventIds":["\uD800","c"]}"#,
         ),
         (
             "types",
