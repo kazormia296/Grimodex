@@ -10,6 +10,7 @@ import {
   holdDetachedDraft,
   takeDetachedDraft,
   type AutoSaveHandle,
+  type DetachedDraft,
 } from "@/hooks/detachedDrafts";
 import { AlreadyNotifiedSaveError } from "@/hooks/useAutoSave";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -23,14 +24,18 @@ export type PhaseDraftField = "summary" | "content";
 
 export interface PhaseDraft {
   value: string;
-  initialVersion: number;
   /** 下書きの土台の override（無ければ null、分からなければ undefined）。 */
   base: string | null | undefined;
-  /**
-   * 版の検査で止まらない下書き（戻した下書き、版を取り直した後の下書き）。書く前に
-   * 保存先を読んで値で比べる。
-   */
-  verify?: boolean;
+  /** 保持で選んだ照合値。未変更の判定に使う base は成功まで替えない。 */
+  keptBase?: string | null;
+  /** 入力ごとに替える予約。預け戻しでは受け手が新しく予約する。 */
+  reservation?: { scheduled: boolean };
+  /** 同じ文への打ち直しも数える。保持や預け戻しの再予約では増やさない。 */
+  edits?: number;
+  /** 送出後に書けた文と同じ文へ打ち直した。保持では未変更扱いにしない。 */
+  retyped?: boolean;
+  /** 破棄が未確定。閉じ直しても次の選択まで自動で送らない。 */
+  needsChoice?: boolean;
 }
 
 const FIELDS: readonly PhaseDraftField[] = ["summary", "content"];
@@ -40,72 +45,76 @@ const COLUMN = {
   content: "contentOverride",
 } as const;
 
-/**
- * 打ち始めた時の土台。行が欄の持つ版より新しい（欄の裏で変わった）時は行の値を
- * 土台にせず、戻した後に必ず帯にする。
- */
-export function phaseDraftBase(
-  field: PhaseDraftField,
-  phase: {
-    summaryOverride?: string | null;
-    contentOverride?: string | null;
-    version?: number | null;
-  },
-  loadedVersion: number | undefined,
-): string | null | undefined {
-  if (loadedVersion !== (phase.version ?? 0)) return undefined;
-  return phase[COLUMN[field]] ?? null;
+interface PhaseDraftView {
+  documentKey: DetailDraftSource;
+  entryId: string;
+  isRetired: () => boolean;
+  isCurrent: () => boolean;
 }
 
-/** 版を取り直した下書きは、欄の値で比べる。 */
+/** 保存する欄の生値を照合し、同じ行から書込みに使う版を返す。 */
 export async function assertPhaseStillBased(
   field: PhaseDraftField,
   phaseId: string,
   draft: PhaseDraft,
-  view: {
-    documentKey: DetailDraftSource;
-    entryId: string;
-    isRetired: () => boolean;
-  },
-): Promise<void> {
-  if (!draft.verify) return;
+  view: PhaseDraftView,
+): Promise<number | undefined> {
   const latest = await getPhase(phaseId);
-  const stored = latest?.[COLUMN[field]] ?? null;
-  if (latest && (stored === draft.base || stored === draft.value)) return;
-  const message = `phase changed since the draft: ${phaseId}`;
-  if (view.isRetired()) {
-    // 帯は出せないので、版の衝突と同じ文で知らせる（内部の文は画面に出さない）。
-    toast.error(i18next.t("phase.editConflict"));
-    throw new AlreadyNotifiedSaveError(message);
+  if (!view.isCurrent()) return;
+  const { keptBase: base = draft.base } = draft;
+  const stored = latest?.[COLUMN[field]];
+  if (
+    latest?.entryId === view.entryId &&
+    base !== undefined &&
+    (stored === base || (field === "content" && stored === draft.value))
+  ) {
+    return latest.version;
   }
+  rejectPhaseDraft(phaseId, view);
+}
+
+/** 値の不一致と最後の版拒否だけを通知する。閉じた欄に帯は戻さない。 */
+export function rejectPhaseDraft(phaseId: string, view: PhaseDraftView): never {
+  const message = `phase changed since the draft: ${phaseId}`;
+  toast.error(i18next.t("phase.editConflict"));
+  if (view.isRetired()) throw new AlreadyNotifiedSaveError(message);
+  requestPhaseChoice(view.entryId, phaseId);
+  throw new AlreadyNotifiedSaveError(message);
+}
+
+export function requestPhaseChoice(entryId: string, phaseId: string) {
   useExternalWriteStore.getState().pushConflict({
-    documentKey: detailDraftKey(view.documentKey),
-    sceneId: view.entryId,
+    documentKey: detailDraftKey({ kind: "codex", id: entryId, phaseId }),
+    sceneId: entryId,
     domain: "codex",
     opType: "phase.update",
     entityId: phaseId,
   });
-  throw new AlreadyNotifiedSaveError(message);
 }
 
 /** 書けた下書きを外す。書く間に打ち足された下書きは、書けた値を土台にする。 */
 export function settlePhaseDraft(
   drafts: Map<string, PhaseDraft>,
   phaseId: string,
-  written: PhaseDraft,
+  draft: PhaseDraft,
+  snapshot: PhaseDraft,
 ): void {
-  const current = drafts.get(phaseId);
-  if (current === written) {
+  if (drafts.get(phaseId) !== draft) return;
+  if (draft.value === snapshot.value && draft.edits === snapshot.edits) {
     drafts.delete(phaseId);
-  } else if (current) {
-    current.base = written.value;
-    current.verify = false;
+  } else {
+    draft.retyped = draft.value === snapshot.value;
+    draft.base = snapshot.value;
+    delete draft.keptBase;
   }
 }
 
+type HeldPhaseDraft = DetachedDraft<PhaseDraft["base"]> &
+  Pick<PhaseDraft, "keptBase" | "needsChoice" | "retyped">;
+
 interface PhaseFieldHandle {
   drafts: Map<string, PhaseDraft>;
-  autoSave: AutoSaveHandle & { schedule: () => void };
+  autoSave: AutoSaveHandle & { schedule: () => boolean };
   canRestore: () => boolean;
   /** 戻した値を表示に入れる。 */
   show: (value: string) => void;
@@ -119,7 +128,6 @@ export function usePhaseDraftRestore(options: {
   entryId: string;
   activePhaseId: string | null;
   fields: Record<PhaseDraftField, PhaseFieldHandle>;
-  initialVersion: (phaseId: string) => number;
   markDirty: (phaseId: string) => void;
   clearDirtyIfSettled: (phaseId: string) => void;
 }): (field: PhaseDraftField, phaseId: string) => void {
@@ -138,7 +146,15 @@ export function usePhaseDraftRestore(options: {
           holdDetachedDraft<PhaseDraft["base"]>(
             keyOf(entryId, phaseId, field),
             {
-              status: () => (drafts.has(phaseId) ? autoSave.status() : "clean"),
+              status: () => {
+                const draft = drafts.get(phaseId);
+                if (!draft) return "clean";
+                const status = autoSave.status();
+                // 読取り中に初めて打った欄は、予約を拒まれると AutoSave には載らない。
+                return status === "clean" && draft.needsChoice
+                  ? "unsaved"
+                  : status;
+              },
               flush: () => autoSave.flush(),
               cancel: () => {
                 drafts.delete(phaseId);
@@ -146,10 +162,7 @@ export function usePhaseDraftRestore(options: {
                 if (drafts.size === 0) autoSave.cancel();
                 clearDirtyIfSettled(phaseId);
               },
-              read: () => {
-                const draft = drafts.get(phaseId)!;
-                return { value: draft.value, base: draft.base };
-              },
+              read: (): HeldPhaseDraft => ({ ...drafts.get(phaseId)! }),
             },
           );
         }
@@ -169,19 +182,22 @@ export function usePhaseDraftRestore(options: {
           isEdited: () =>
             edited.current.has(`${field}:${activePhaseId}`) ||
             latest.current.fields[field].drafts.has(activePhaseId),
-          restore: ({ value, base }) => {
-            const { fields, initialVersion, markDirty } = latest.current;
+          restore: (held: HeldPhaseDraft) => {
+            const { value, base, keptBase, needsChoice, retyped } = held;
+            const { fields, markDirty } = latest.current;
             const { drafts, autoSave, show } = fields[field];
             drafts.set(activePhaseId, {
               value: value!,
-              initialVersion: initialVersion(activePhaseId),
               base,
-              verify: true,
+              keptBase,
+              needsChoice,
+              retyped,
+              reservation: { scheduled: autoSave.schedule() },
             });
             show(value!);
             markDirty(activePhaseId);
-            autoSave.schedule();
-            void autoSave.flush().catch(() => {});
+            if (needsChoice) requestPhaseChoice(entryId, activePhaseId);
+            else void autoSave.flush().catch(() => {});
           },
         }),
         () => active,

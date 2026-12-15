@@ -41,6 +41,7 @@ const m = vi.hoisted(() => ({
   sceneContent: vi.fn(),
   scenesFull: vi.fn(),
   entries: vi.fn(),
+  snapshot: vi.fn(),
   phases: vi.fn(),
   details: vi.fn(),
   relations: vi.fn(),
@@ -94,6 +95,7 @@ vi.mock("@/features/project/contextAtoms", async (original) => ({
 vi.mock("@/features/codex/api", async (original) => ({
   ...(await original()),
   listCodexContextMetadata: m.entries,
+  listCodexContextSnapshot: m.snapshot,
   listCodexEntriesForContextByIds: async (_project: string, ids: string[]) =>
     (await m.entries()).filter((row: CodexContextEntry) =>
       ids.includes(row.id),
@@ -609,6 +611,10 @@ describe("最初の送信に採択された Codex の露出", () => {
     m.treeNode.mockResolvedValue(scene);
     m.sceneContent.mockResolvedValue(prosemirror("原稿。"));
     m.scenesFull.mockResolvedValue(new Map());
+    m.snapshot.mockReset().mockImplementation(async () => ({
+      entries: await m.entries(),
+      phases: await m.phases(),
+    }));
     for (const mock of [
       m.listNodes,
       m.entries,
@@ -632,6 +638,27 @@ describe("最初の送信に採択された Codex の露出", () => {
     useUnplacedBeatsStore.setState({ sceneBeats: {} });
     usePlotThreadStore.setState({ threads: [], links: [] });
   });
+
+  it.each(["scene", "project"] as const)(
+    "%s の照合に listCodexContextSnapshot を使う",
+    async (chatScope) => {
+      const row = codex("a", "甲", { contextMode: "always" });
+      m.entries.mockResolvedValue([row]);
+      m.snapshot.mockResolvedValueOnce({
+        entries: [{ ...row, version: 8, name: "乙" }],
+        phases: [],
+      });
+      const result = await prepare({
+        chatScope,
+        effectiveSceneId: chatScope === "scene" ? scene.id : null,
+      });
+      expect(m.snapshot).toHaveBeenCalledExactlyOnceWith(row.projectId);
+      expectExposure(result, [row], false);
+      expect(result.injectionExposure?.items).toMatchObject([
+        { entryId: row.id, entryVersion: row.version },
+      ]);
+    },
+  );
 
   it("言及・pin・常時・直下子を版つきで記録し、旗を閉じると送信結果だけ返す", async () => {
     const mention = codex("mention", "海を渡る人");

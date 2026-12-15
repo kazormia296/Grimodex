@@ -159,6 +159,11 @@ const phaseState = {
   loadPhasesForEntry: vi.fn(async () => {}),
 };
 
+vi.mock("../phaseApi", () => ({
+  getPhase: async (id: string) =>
+    phaseState.phasesByEntry["entry-1"].find((row) => row.id === id),
+}));
+
 vi.mock("../phaseStore", () => {
   const usePhaseStore = (selector: (state: typeof phaseState) => unknown) =>
     selector(phaseState);
@@ -686,6 +691,7 @@ describe("DetailsTab Phase preview", () => {
       { summaryOverride: plain },
       {
         baseVersion: phase.version,
+        callerNotifiesConflict: true,
         onFailure: expect.any(Function),
         onConflict: expect.any(Function),
       },
@@ -837,9 +843,12 @@ describe("DetailsTab Phase preview", () => {
   });
 
   it("serializes Phase summary/content with the loaded and returned versions", async () => {
-    phaseState.updatePhase
-      .mockResolvedValueOnce({ ...phase, version: 4 })
-      .mockResolvedValueOnce({ ...phase, version: 5 });
+    phaseState.updatePhase.mockImplementation(async (_id, patch) => {
+      const row = phaseState.phasesByEntry["entry-1"][0];
+      const saved = { ...row, ...patch, version: row.version + 1 };
+      phaseState.phasesByEntry["entry-1"] = [saved];
+      return saved;
+    });
     render(
       <DetailsTab
         entry={entry}
@@ -878,6 +887,7 @@ describe("DetailsTab Phase preview", () => {
       { summaryOverride: "phase summary changed" },
       {
         baseVersion: 3,
+        callerNotifiesConflict: true,
         onFailure: expect.any(Function),
         onConflict: expect.any(Function),
       },
@@ -888,6 +898,7 @@ describe("DetailsTab Phase preview", () => {
       { contentOverride: "phase content changed" },
       {
         baseVersion: 4,
+        callerNotifiesConflict: true,
         onFailure: expect.any(Function),
         onConflict: expect.any(Function),
       },
@@ -955,6 +966,9 @@ describe("DetailsTab Phase preview", () => {
     fireEvent.click(screen.getByTestId("mock-external-content"));
     act(() => {
       // 相手はこの欄が持つ版 3 を照合して本文を保存した。
+      phaseState.phasesByEntry["entry-1"] = [
+        { ...phase, contentOverride: "peer phase content", version: 4 },
+      ];
       announcePersistedBinding(
         { kind: "codex", id: entry.id, phaseId: phase.id },
         createEditorInstanceId("peer"),
@@ -984,6 +998,7 @@ describe("DetailsTab Phase preview", () => {
       { summaryOverride: "summary after peer body" },
       {
         baseVersion: 4,
+        callerNotifiesConflict: true,
         onFailure: expect.any(Function),
         onConflict: expect.any(Function),
       },
@@ -1146,6 +1161,7 @@ describe("DetailsTab Phase preview", () => {
       { summaryOverride: "local winner" },
       {
         baseVersion: 8,
+        callerNotifiesConflict: true,
         onFailure: expect.any(Function),
         onConflict: expect.any(Function),
       },

@@ -14,7 +14,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { AiProvider } from "@/features/chat/types";
 import { AbConfigForm } from "./AbConfigForm";
 import { AbComparePanel, type AbCompareColumnView } from "./AbComparePanel";
-import { useAbComparison } from "./useAbComparison";
+import { currentAbSettingsAuthority, useAbComparison } from "./useAbComparison";
 import { createChatAbDispatcher } from "./abDispatchers";
 import {
   createBaselineSlot,
@@ -35,6 +35,8 @@ interface AbChatDialogProps {
    * メッセージとして全枠へ並列送信する。
    */
   basePrompt: string;
+  rebuildPrompt: () => Promise<string>;
+  isConversationCurrent: () => boolean;
   beforeAdopt?: (targetIsCurrent: () => boolean) => {
     decision: true | Promise<boolean>;
     isCurrent: () => boolean;
@@ -62,6 +64,8 @@ export function AbChatDialog({
   onOpenChange,
   projectId,
   basePrompt,
+  rebuildPrompt,
+  isConversationCurrent,
   beforeAdopt,
   onAdopt,
 }: AbChatDialogProps) {
@@ -100,6 +104,19 @@ export function AbChatDialog({
     };
   }, [beforeAdopt, open, state.results]);
 
+  // run 内の二重実行ガードより前に、文脈の再取得を待つ間も受付を閉じる。
+  const pendingRun = useRef<symbol | null>(null);
+  const [pending, setPending] = useState(false);
+  const clearPendingRun = useCallback(() => {
+    pendingRun.current = null;
+    setPending(false);
+  }, []);
+  useLayoutEffect(
+    () => clearPendingRun,
+    [clearPendingRun, open, isConversationCurrent],
+  );
+
+  const running = pending || state.running;
   const runnable = canRunComparison(slots);
   const hasResult = Object.values(state.results).some((r) => r !== null);
 
@@ -134,19 +151,51 @@ export function AbChatDialog({
     [slots, state.results, t, defaultProviderLabel, defaultModel],
   );
 
-  const handleRun = useCallback(() => {
+  async function handleRun() {
+    if (!open || pendingRun.current) return;
     if (!basePrompt.trim()) {
       toast.error(t("abTest.emptyPrompt"));
       return;
     }
-    void run(
-      { messages: [{ role: "user", content: basePrompt }] },
-      slots.map((s) => ({
-        id: s.id,
-        config: normalizeAbConfig(s.config, true),
-      })),
-    );
-  }, [basePrompt, run, slots, t]);
+    const token = Symbol();
+    pendingRun.current = token;
+    setPending(true);
+    try {
+      const settingsAuthority = currentAbSettingsAuthority();
+      // 既定の提供元は、照合に使う押下の時の設定と同じ読みから取る (描画時の値は使わない)。
+      const defaultProviderAtPress =
+        useAiSettingsStore.getState().settings?.provider ?? null;
+      let prompt: string | undefined;
+      try {
+        if (isConversationCurrent()) prompt = await rebuildPrompt();
+      } catch {
+        // 再取得できない場合も不一致と同じ扱いにする。
+      }
+      if (pendingRun.current !== token) return;
+      if (
+        prompt !== basePrompt ||
+        !isConversationCurrent() ||
+        currentAbSettingsAuthority() !== settingsAuthority
+      ) {
+        toast.error(t("abTest.buildPromptFailed"));
+        return;
+      }
+      const result = await run(
+        { messages: [{ role: "user", content: basePrompt }] },
+        slots.map((s) => ({
+          id: s.id,
+          config: normalizeAbConfig(s.config, true, defaultProviderAtPress),
+        })),
+        settingsAuthority,
+        () => pendingRun.current === token && isConversationCurrent(),
+      );
+      if (result === "mismatch" && pendingRun.current === token) {
+        toast.error(t("abTest.buildPromptFailed"));
+      }
+    } finally {
+      if (pendingRun.current === token) clearPendingRun();
+    }
+  }
 
   const handleAdopt = useCallback(
     async (slotId: string) => {
@@ -177,10 +226,13 @@ export function AbChatDialog({
 
   const handleOpenChange = useCallback(
     (next: boolean) => {
-      if (!next) reset();
+      if (!next) {
+        clearPendingRun();
+        reset();
+      }
       onOpenChange(next);
     },
-    [onOpenChange, reset],
+    [clearPendingRun, onOpenChange, reset],
   );
 
   return (
@@ -198,7 +250,7 @@ export function AbChatDialog({
             defaultModel={defaultModel}
             defaultProviderLabel={defaultProviderLabel}
             allowProviderOverride
-            disabled={state.running}
+            disabled={running}
             onInvalidateSlot={invalidate}
           />
 
@@ -206,7 +258,8 @@ export function AbChatDialog({
             <div className="mt-3 flex min-h-[10rem]">
               <AbComparePanel
                 columns={columns}
-                running={state.running}
+                running={running}
+                adoptable={!running}
                 chosenId={state.chosenId}
                 onAdopt={handleAdopt}
               />
@@ -218,10 +271,10 @@ export function AbChatDialog({
           <button
             type="button"
             onClick={handleRun}
-            disabled={state.running || !runnable}
+            disabled={running || !runnable}
             className="rounded-md bg-primary px-4 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
           >
-            {state.running ? t("abTest.running") : t("abTest.run")}
+            {running ? t("abTest.running") : t("abTest.run")}
           </button>
         </DialogFooter>
       </DialogContent>

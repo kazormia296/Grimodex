@@ -6,7 +6,10 @@ import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
-import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import {
+  setLoadedBeats,
+  useBeginUnplacedBeatLoad,
+} from "./beat/unplacedBeatLoad";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import {
@@ -224,6 +227,7 @@ export function useEditorPaneDocumentLoad({
     };
   }
 
+  const beginBeatLoad = useBeginUnplacedBeatLoad();
   // 読み込み済みの文書は、切替の静止が拒まれただけでは読み直さない。
   // 再登録で切替通知の写しを失効させないよう、切替中の印以外の依存をまとめる。
   const committed = useRef(false);
@@ -232,7 +236,6 @@ export function useEditorPaneDocumentLoad({
 
     let cancelled = false;
     const abandoned = new AbortController();
-    const retryLoad = () => setSaveFinishedNonce((n) => n + 1);
     setIsSceneContentLoading(true);
     setFailure(null);
     const loadWorkspacePath = activeWorkspacePath;
@@ -250,6 +253,12 @@ export function useEditorPaneDocumentLoad({
       );
     };
 
+    const beatLoad =
+      !isEntryMode && treeNodeType === "scene" ? beginBeatLoad(nodeId) : null;
+    const retryLoad = () => {
+      beatLoad?.retry();
+      setSaveFinishedNonce((n) => n + 1);
+    };
     const target = targetFromTab(contentType, nodeId, {
       tree: {
         nodeType: treeNodeType,
@@ -484,9 +493,9 @@ export function useEditorPaneDocumentLoad({
             );
             try {
               const beats = JSON.parse(loaded.unplacedBeatsDoc ?? "[]");
-              useUnplacedBeatsStore.getState().setBeats(nodeId, beats, "load");
+              setLoadedBeats(nodeId, beats);
             } catch {
-              useUnplacedBeatsStore.getState().setBeats(nodeId, [], "load");
+              // 読めない列は読込みを見送る（置き場には入れない）。
             }
             const curPreview = useTreeStore.getState().nodePreviews[nodeId];
             if (!prepared && curPreview?.placed == null) {
@@ -869,6 +878,7 @@ export function useEditorPaneDocumentLoad({
         }
         throw err;
       } finally {
+        if (!cancelled) beatLoad?.finish();
         centerBody?.abandon();
         markEnd("editor.switchScene");
       }
@@ -881,8 +891,10 @@ export function useEditorPaneDocumentLoad({
     return () => {
       cancelled = true;
       abandoned.abort();
+      beatLoad?.cancel();
     };
   }, [
+    beginBeatLoad,
     nodeId,
     editor,
     activeTreeProjectId,

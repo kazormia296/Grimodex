@@ -967,6 +967,9 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
       await s.detailReady("phase.(T1)");
       expect(toastError).not.toHaveBeenCalled();
       h.failPhaseRead = false;
+      // 送った保存の数と版を、入力の前に控える。
+      const sentBefore = h.saves.length;
+      const versionBefore = h.phase!.version;
       await s.typeAtEnd(s.detail()!, "(D1)");
       if (external === "外部の変更なし") {
         await waitFor(
@@ -975,10 +978,34 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
         );
         expect(h.saves.every((save) => save.ok)).toBe(true);
       } else {
-        // 手元の版は古いので、保存は版の拒否になり、外部の本文は残る。
+        // 手元の版は古い。送る前の読み直しで版の差が見つかり、保存は送らず、
+        // 外部の本文は残る。toast と、詳細欄の下書きの衝突（帯）が出る。
         await waitFor(() => expect(toastError).toHaveBeenCalled(), SAVED);
+        await waitFor(
+          () =>
+            expect(
+              s.view.container.querySelector(
+                '[data-testid="external-edit-conflict"]',
+              ),
+            ).not.toBeNull(),
+          SAVED,
+        );
+        expect(
+          useExternalWriteStore
+            .getState()
+            .conflicts.map((conflict) => conflict.documentKey),
+        ).toContainEqual(
+          expect.objectContaining({
+            kind: "codex",
+            phaseId: h.phase!.id,
+            draftOnly: true,
+          }),
+        );
+        await sleep(3000);
+        // 衝突の中では、打った本文を送らない。送信数と版は入力の前と同じ。
+        expect(h.saves.length).toBe(sentBefore);
+        expect(h.phase!.version).toBe(versionBefore);
         expect(textOf(h.phase!.contentOverride)).toBe("external");
-        expect(h.saves.at(-1)!.ok).toBe(false);
       }
       toastError.mockRestore();
     },
@@ -1740,16 +1767,24 @@ describe("読み直しと版の組", () => {
     T,
   );
 
-  /** 広い表示で打った Phase の要約が版の衝突で失敗した後、狭くする。 */
+  /** 広い表示で打った Phase の要約が版の衝突で止まった後、狭くする。 */
   const narrowWithRejectedPhaseSummary = async () => {
     const s = await setup(WIDE, { phase: true });
     await s.centralReady("phase.");
     peerWritesPhaseSummary("peer");
     await userEvent.type(phaseSummary(s), "S1");
+    // 版の衝突は送る前の読み直しで見つかり、帯が出る。要約は送られず、相手の要約は残る。
     await waitFor(
-      () => expect(h.saves.some((save) => !save.ok)).toBe(true),
+      () =>
+        expect(
+          s.view.container.querySelector(
+            '[data-testid="external-edit-conflict"]',
+          ),
+        ).not.toBeNull(),
       SAVED,
     );
+    expect(h.saves).toEqual([]);
+    expect(h.phase!.summaryOverride).toBe("peer");
     s.resize(NARROW);
     await s.detailReady("phase.");
     expect(phaseSummary(s).value).toBe("S1");

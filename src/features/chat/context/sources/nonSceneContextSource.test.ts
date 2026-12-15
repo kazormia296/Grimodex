@@ -25,6 +25,8 @@ import {
   createNonSceneTurnContextRequest,
   type CreateNonSceneTurnContextRequestInput,
 } from "../turnContextRequest";
+import { CodexContextReadError, stripCodexContent } from "./codexContextIndex";
+import { contextReadSequence } from "./codexPhaseRead.testSupport";
 import {
   collectNonSceneContext,
   createNonSceneContextSourceDeps,
@@ -189,6 +191,22 @@ function request(
 }
 
 describe("collectNonSceneContext", () => {
+  it.each(["同じ指定", "項目", "Phase", "取得", "解決"])(
+    "読み順と照合の結果を確認する（%s）",
+    async (step) => {
+      const { deps, check } = contextReadSequence(step);
+      await check(
+        collectNonSceneContext(
+          request(),
+          createNonSceneContextSourceDeps({
+            ...deps,
+            fetchProjectContext: async () => ({ title: "P", language: "ja" }),
+          }),
+        ),
+      );
+    },
+  );
+
   it("renders document summaries for base, child, manual and selected Phase contexts as plain text", async () => {
     const selected = codexEntry("selected");
     const child = codexEntry("child", {
@@ -877,6 +895,35 @@ describe("collectNonSceneContext", () => {
         createNonSceneContextSourceDeps(),
       ),
     ).rejects.toThrow("required codex context anchor is unavailable");
+  });
+
+  it("Codex 会話の対象を三つの読みで照合する", async () => {
+    const selected = codexEntry("selected", { content: doc("人物の本文") });
+    const row = { ...stripCodexContent(selected), contextMode: "hidden" };
+    const order: string[] = [];
+    await expect(
+      collectNonSceneContext(
+        request({
+          scope: { kind: "codex", entryId: selected.id },
+          containerScope: "codex",
+          scopeAnchorId: selected.id,
+          activeSceneId: "",
+        }),
+        createNonSceneContextSourceDeps({
+          fetchProjectContext: async () => ({ title: "P", language: "ja" }),
+          listCodexContextMetadata: async () => {
+            order.push(row.contextMode);
+            return [row];
+          },
+          listCodexEntriesByIds: async (_project, ids) => {
+            expect(ids).toEqual([selected.id]);
+            order.push(selected.contextMode);
+            return [selected];
+          },
+        }),
+      ),
+    ).rejects.toBeInstanceOf(CodexContextReadError);
+    expect(order).toEqual(["hidden", "mentioned", "hidden"]);
   });
 
   it("fails when an explicit codex anchor resolves hidden", async () => {

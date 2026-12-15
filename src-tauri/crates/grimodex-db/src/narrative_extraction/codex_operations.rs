@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use grimodex_core::snapshots::codex_span_items;
 use grimodex_core::summary_document::summary_plain;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -395,7 +396,7 @@ pub(crate) fn apply_codex_entry_create(
     let undo_id = uuid::Uuid::new_v4().to_string();
     let event_uid = uuid::Uuid::new_v4().to_string();
 
-    apply_codex_entry_create_in_tx(
+    let mut result = apply_codex_entry_create_in_tx(
         conn,
         CodexEntryCreateTxInput {
             project_id,
@@ -425,7 +426,11 @@ pub(crate) fn apply_codex_entry_create(
             write_undo_journal: false,
             write_change_event: false,
         },
-    )
+    )?;
+    // 作成の写しは概要行を時刻つきで持つ。作成の後に足された行を、取り消しで照合するため。
+    result.after_snapshot["authorshipSpans"] =
+        codex_span_items(conn, &result.entity_id, true, true)?;
+    Ok(result)
 }
 
 pub(crate) fn apply_codex_entry_patch(
@@ -515,7 +520,8 @@ pub(crate) fn apply_codex_entry_patch(
     let event_uid = uuid::Uuid::new_v4().to_string();
     let summary_ref = summary_value.as_deref();
 
-    apply_codex_entry_patch_in_tx(
+    let before_spans = codex_span_items(conn, &payload.entry_id, true, true)?;
+    let mut result = apply_codex_entry_patch_in_tx(
         conn,
         CodexEntryPatchTxInput {
             project_id,
@@ -551,7 +557,14 @@ pub(crate) fn apply_codex_entry_patch(
             write_change_event: false,
             aliases_and_empty_summary_only: true,
         },
-    )
+    )?;
+    // 概要の生値が変わった patch だけ、概要行を時刻つきで写す。別名だけの patch は今の形のまま。
+    if result.before_snapshot["summary"] != result.after_snapshot["summary"] {
+        result.before_snapshot["authorshipSpans"] = before_spans;
+        result.after_snapshot["authorshipSpans"] =
+            codex_span_items(conn, &payload.entry_id, true, true)?;
+    }
+    Ok(result)
 }
 
 fn resolve_endpoint(

@@ -6,7 +6,8 @@
 #![allow(unused_imports)]
 
 pub(crate) use super::codex_snapshots::{
-    delete_codex_relation_checked, ensure_no_external_codex_dependencies,
-    ensure_patch_pre_redo_matches_before, reapply_codex_entry_create_snapshot,
-    reapply_codex_relation_snapshot, restore_codex_entry_patch, undo_created_codex_entry,
+    delete_codex_relation_checked, ensure_codex_summary_record,
+    ensure_no_external_codex_dependencies, ensure_patch_pre_redo_matches_before, journal_recorded,
+    live_codex_entry_record, reapply_codex_entry_create_snapshot, reapply_codex_relation_snapshot,
+    restore_codex_entry_patch, restore_codex_summary_record, undo_created_codex_entry,
 };
