@@ -6,7 +6,6 @@ import { runGridBeatMutation } from "./gridBeatMutationQueue";
 import { handOffSceneVersion } from "../sceneVersionHandoff";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import { applyBeatOperation, type BeatOperation } from "./applyBeatOperation";
-import { loadBeatOperationTarget } from "./loadBeatOperationTarget";
 import { toInlineBeats } from "./inlineBeatContent";
 import { buildUnplacedBeatPreview } from "./unplacedBeatPreview";
 import {
@@ -197,6 +196,8 @@ export async function commitGridBeatChange(
   beatId: string,
   op: BeatOperation,
 ): Promise<void> {
+  // 書込みの時だけ読む。起動時の graph に入れない（W10a-1）。
+  const { loadBeatOperationTarget } = await import("./loadBeatOperationTarget");
   const target = await loadBeatOperationTarget(sceneId);
   if (target.status !== "loaded") {
     throw new Error(`Grid Beat write is rejected: ${target.reason}`);
