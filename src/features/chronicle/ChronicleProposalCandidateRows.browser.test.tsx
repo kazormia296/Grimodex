@@ -10,6 +10,7 @@ import {
   ChronicleProposalCard,
   type ChronicleCandidateRow,
 } from "./ChronicleProposalCard";
+import { ensureChronicleActionResultTranslations } from "./chronicleActionResultText";
 import {
   buildProposalSafetyFlags,
   type ChronicleReviewProposal,
@@ -58,6 +59,7 @@ function proposal(): ChronicleReviewProposal {
 }
 
 beforeAll(async () => {
+  ensureChronicleActionResultTranslations();
   await i18next.changeLanguage("ja");
 });
 
