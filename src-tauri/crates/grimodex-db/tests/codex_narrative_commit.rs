@@ -2090,8 +2090,7 @@ fn nex_summary_record_chain_through_null_empty_formatted_and_plain_round_trips()
     let third = record_chain_set(&db, "chain-plain", 5, "補完");
     assert_eq!(record_raw_summary(&db), Some("補完".to_string()));
     assert_eq!(record_live_times(&db), [RECORD_TIME]);
-    // 後の commit を戻すと項目の版が進むので、前の commit はこの版の検査で戻せない（既存の仕様）。
-    // そのため連なりの最後の commit だけを往復させる。
+    // 連なりの最後の commit だけを往復させる。
     for round in 1..=2 {
         let undo = format!("chain-undo3-{round}");
         assert_eq!(record_undo(&db, &third, &undo).unwrap()["status"], "undone");
@@ -2102,6 +2101,32 @@ fn nex_summary_record_chain_through_null_empty_formatted_and_plain_round_trips()
         assert_eq!(record_raw_summary(&db), Some("補完".to_string()));
         assert_eq!(record_live_times(&db), [RECORD_TIME]);
     }
+}
+
+// 補完の記録つき commit は、復元の後の編集で版が commit の版（4）に並んでも取り消しが拒まれ、概要・版・概要行は変わらず、項目は残る。
+#[test]
+fn nex_summary_record_refuses_undo_after_restore_and_later_edit_of_a_fill_and_keeps_the_entry() {
+    let db = migrated_db();
+    record_seed_entry(&db);
+    snapshot_restore::seed_restore_prerequisites(&db, "project-1", "sess-restore");
+    snapshot_restore::snapshot(&db, "project-1", "snap-record-fill");
+    let commit = record_apply_fill(&db);
+    restore_codex(&db, "restore-record-fill", "snap-record-fill");
+    for base in 0..4 {
+        product_codex_update(&db, RECORD_ENTRY, base, &format!("復元の後の編集{base}"));
+    }
+    assert_eq!(entry_state(&db, RECORD_ENTRY), "復元の後の編集3|[]|v4");
+    let summary = record_raw_summary(&db);
+    let rows = record_live_times(&db);
+    assert_eq!(rows, [RECORD_TIME]);
+    assert_refused(
+        record_undo(&db, &commit, "record-undo-after-restore-and-edits"),
+        &["NARRATIVE_CHANGE_FEED_DISCONTINUITY"],
+        "undo after the restore and later edits to the commit's version",
+    );
+    assert_eq!(record_raw_summary(&db), summary);
+    assert_eq!(record_live_times(&db), rows);
+    assert_eq!(entry_state(&db, RECORD_ENTRY), "復元の後の編集3|[]|v4");
 }
 
 #[test]
