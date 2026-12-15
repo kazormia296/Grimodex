@@ -2595,6 +2595,38 @@ describe("Grid の未配置ビートの番号", () => {
       }
     },
   );
+
+  it("保存中に中央が行を編集しても、表示していない別窓の行を後の Grid の書込みで消さない", async () => {
+    await saveUnplacedBeatDraftFromGrid(scene.id, "C", "C");
+    beatWrites.mockClear();
+    // 置き場は [A, B, C] のまま、別窓が DB に行 X を足す（置き場は読まれていない）。
+    db.run(
+      "UPDATE tree_nodes SET unplaced_beats_doc = ?, version = version + 1 WHERE id = ?",
+      [JSON.stringify([beat("A"), beat("B"), beat("C"), beat("X")]), scene.id],
+    );
+    const grid = card();
+    write = latch();
+    await userEvent.dblClick(grid.rows()[0]);
+    await until(grid.field);
+    await userEvent.fill(grid.field()!, "A2");
+    await userEvent.keyboard("{Enter}");
+    await until(() => write?.entered.mock.calls.length);
+    // 保存の途中で中央が A の種類を変える。表示していない X は、置き場にも表示にも無い。
+    act(() => store().updateBeat(scene.id, "A", { beatType: "summary" }));
+    await act(async () => write?.release());
+    await until(() => !grid.field());
+    expect(beatWrites).toHaveBeenCalledOnce();
+    expect(saved()).toEqual([beat("A", "A2"), beat("B"), beat("C"), beat("X")]);
+    beatWrites.mockClear();
+    // 基点は進めていない。次の Grid の書込みは、DB と手元が両方変わったと見て拒み、X を消さない。
+    await act(async () => {
+      await expect(
+        saveUnplacedBeatDraftFromGrid(scene.id, "D", "D"),
+      ).rejects.toThrow("Grid Beat write is rejected: stale-base");
+    });
+    expect(beatWrites).not.toHaveBeenCalled();
+    expect(saved()).toEqual([beat("A", "A2"), beat("B"), beat("C"), beat("X")]);
+  });
 });
 
 const oldBeats = JSON.stringify([
