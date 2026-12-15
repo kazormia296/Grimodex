@@ -36,6 +36,7 @@ import {
   abComparisonRuns,
   aiUsage,
   codexEntries,
+  narrativeSceneScopeBindings,
   projects,
   projectSettings,
   proseStaging,
@@ -355,6 +356,7 @@ beforeEach(async () => {
     abComparisonRuns,
     aiUsage,
     codexEntries,
+    narrativeSceneScopeBindings,
     projects,
     projectSettings,
     proseStaging,
@@ -386,6 +388,12 @@ beforeEach(async () => {
     charCount: 4,
     createdAt,
     updatedAt: createdAt,
+  });
+  // 未配置の書込みは、場面の binding（incarnation）が要る（loadBeatOperationTarget）。製品の作成時と同じく行を入れる。
+  insert(narrativeSceneScopeBindings, {
+    projectId,
+    sceneId: scene.id,
+    sceneIncarnationId: "incarnation-grid",
   });
   Object.defineProperty(window, "grimodex", {
     configurable: true,
