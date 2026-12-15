@@ -28,8 +28,8 @@ export interface AbConfig {
   model?: string | null;
   /**
    * OpenAI 互換: この枠だけ別エンドポイントへ向ける override (endpoint id)。
-   * provider が "openai-compatible" のときだけ意味を持ち、送信先 base_url / API キーを
-   * 切り替える。それ以外の provider では無視される (backend 側で drop)。
+   * 実効の提供元 (枠の provider、無ければ既定) が "openai-compatible" のときだけ意味を持ち、
+   * 送信先 base_url / API キーを切り替える。それ以外の提供元では正規化で落とす。
    * 空 / undefined なら設定の active エンドポイント。
    */
   endpointId?: string | null;

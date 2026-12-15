@@ -87,6 +87,75 @@ describe("normalizeAbConfig", () => {
   });
 });
 
+describe("normalizeAbConfig の接続先 (endpointId)", () => {
+  it("提供元を指定しない枠も、既定の提供元が互換なら選んだ接続先を運ぶ", () => {
+    expect(
+      normalizeAbConfig(
+        { model: "model-b", endpointId: " endpoint-b " },
+        true,
+        "openai-compatible",
+      ),
+    ).toEqual({ model: "model-b", endpointId: "endpoint-b" });
+  });
+
+  it("既定の提供元が互換でない時は、提供元を指定しない枠の接続先を運ばない", () => {
+    expect(
+      normalizeAbConfig(
+        { model: "model-b", endpointId: "endpoint-b" },
+        true,
+        "openai",
+      ),
+    ).toEqual({ model: "model-b" });
+    expect(
+      normalizeAbConfig({ model: "model-b", endpointId: "endpoint-b" }, true),
+    ).toEqual({ model: "model-b" });
+  });
+
+  it("提供元を互換と明示した枠は、既定の提供元が別でも選んだ接続先を運ぶ", () => {
+    expect(
+      normalizeAbConfig(
+        { provider: "openai-compatible", model: "m", endpointId: "endpoint-b" },
+        true,
+        "openai",
+      ),
+    ).toEqual({
+      provider: "openai-compatible",
+      model: "m",
+      endpointId: "endpoint-b",
+    });
+  });
+
+  it("互換以外を明示した枠は、既定の提供元が互換でも接続先を運ばない", () => {
+    expect(
+      normalizeAbConfig(
+        { provider: "openrouter", model: "x/y", endpointId: "endpoint-b" },
+        true,
+        "openai-compatible",
+      ),
+    ).toEqual({ provider: "openrouter", model: "x/y" });
+  });
+
+  it("inline は既定の提供元が互換でも接続先を運ばない", () => {
+    expect(
+      normalizeAbConfig(
+        { model: "m", endpointId: "endpoint-b" },
+        false,
+        "openai-compatible",
+      ),
+    ).toEqual({ model: "m" });
+  });
+
+  it("空白だけの接続先は運ばない", () => {
+    expect(
+      normalizeAbConfig(
+        { model: "m", endpointId: "  " },
+        true,
+        "openai-compatible",
+      ),
+    ).toEqual({ model: "m" });
+  });
+});
+
 describe("slotDiffersFromBaseline", () => {
   it("true when any field is set", () => {
     expect(slotDiffersFromBaseline({ model: "m" })).toBe(true);
@@ -98,6 +167,12 @@ describe("slotDiffersFromBaseline", () => {
     expect(slotDiffersFromBaseline({ model: "  ", promptVariant: "" })).toBe(
       false,
     );
+  });
+  it("true when only an endpoint is chosen", () => {
+    expect(slotDiffersFromBaseline({ endpointId: "endpoint-b" })).toBe(true);
+  });
+  it("false when the endpoint is blank-only", () => {
+    expect(slotDiffersFromBaseline({ endpointId: "  " })).toBe(false);
   });
 });
 
@@ -133,6 +208,15 @@ describe("isSlotComplete", () => {
     expect(isSlotComplete({ model: "m" })).toBe(true);
     expect(isSlotComplete({ promptVariant: "x" })).toBe(true);
   });
+  it("requires a model when only an endpoint is chosen", () => {
+    expect(isSlotComplete({ endpointId: "endpoint-b" })).toBe(false);
+    expect(isSlotComplete({ endpointId: "endpoint-b", model: "model-b" })).toBe(
+      true,
+    );
+  });
+  it("treats a blank-only endpoint as not chosen", () => {
+    expect(isSlotComplete({ endpointId: "  " })).toBe(true);
+  });
 });
 
 describe("canRunComparison", () => {
@@ -144,6 +228,38 @@ describe("canRunComparison", () => {
     expect(
       canRunComparison([baseline, createVariantSlot({ provider: "sakana" })]),
     ).toBe(false);
+  });
+  it("false when the only variant changes just the endpoint and has no model", () => {
+    expect(
+      canRunComparison([
+        baseline,
+        createVariantSlot({ endpointId: "endpoint-b" }),
+      ]),
+    ).toBe(false);
+  });
+  it("false when a variant changes only the endpoint and has no model", () => {
+    expect(
+      canRunComparison([
+        baseline,
+        createVariantSlot({ promptVariant: "x" }),
+        createVariantSlot({ endpointId: "endpoint-b" }),
+      ]),
+    ).toBe(false);
+  });
+  it("true when the endpoint-only variant has a model", () => {
+    expect(
+      canRunComparison([
+        baseline,
+        createVariantSlot({ endpointId: "endpoint-b", model: "model-b" }),
+      ]),
+    ).toBe(true);
+    expect(
+      canRunComparison([
+        baseline,
+        createVariantSlot({ promptVariant: "x" }),
+        createVariantSlot({ endpointId: "endpoint-b", model: "model-b" }),
+      ]),
+    ).toBe(true);
   });
   it("true when at least one complete, meaningful variant exists", () => {
     expect(
