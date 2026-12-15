@@ -20,6 +20,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 
+use super::chronicle_event_hints::EventHintTargets;
 use super::declaration_storage::{
     read_active_dependency_declaration_set_in_tx, ActiveDependencyDeclarationSetRead,
 };
@@ -85,6 +86,8 @@ pub enum BulkApprovalReason {
     ScopeAuthorityUnavailable,
     SemanticEpochMissing,
     ParentSealMissing,
+    // (h) a current Chronicle candidate (現在の年表の候補)
+    CandidateEvents,
     // command-only
     ProposalNotFound,
     RevisionChanged,
@@ -113,6 +116,7 @@ impl BulkApprovalReason {
             Self::ScopeAuthorityUnavailable => "scope-authority-unavailable",
             Self::SemanticEpochMissing => "semantic-epoch-missing",
             Self::ParentSealMissing => "parent-seal-missing",
+            Self::CandidateEvents => "candidate-events",
             Self::ProposalNotFound => "proposal-not-found",
             Self::RevisionChanged => "revision-changed",
         }
@@ -711,6 +715,28 @@ pub(crate) fn sealed_probable_duplicate(
     Some(status != Some("none") || title != Some(plan.planned_title.as_str()))
 }
 
+/// (h): does the Proposal have a current Chronicle candidate? It is read the way the
+/// card reads its candidates (`bundle_event_hints`): the same title, Run and Envelope,
+/// through the same parts. Without a payload or an Envelope the reading cannot be
+/// made, and a failed reading is not a pass either: both answer `true`, so the
+/// Proposal is kept out of the bulk approval.
+fn has_current_candidate(
+    conn: &Connection,
+    ctx: &BulkApprovalContext,
+    facts: &ProposalFacts,
+) -> bool {
+    let (Some(payload), Some(envelope)) = (facts.payload.as_ref(), facts.envelope.as_ref()) else {
+        return true;
+    };
+    let title = payload.get("title").and_then(Value::as_str);
+    let mut targets = EventHintTargets::default();
+    targets.include(0, &facts.proposal_id, &facts.run_id, title, envelope);
+    match targets.event_hints(conn, &ctx.project_id, 1) {
+        Ok(hints) => hints.iter().any(|events| !events.is_empty()),
+        Err(_) => true,
+    }
+}
+
 /// The one judgement. `conn` must be inside a transaction.
 pub(crate) fn evaluate(
     conn: &Connection,
@@ -807,6 +833,12 @@ pub(crate) fn evaluate(
             reasons.insert(BulkApprovalReason::ProbableDuplicate);
         }
         Some(false) => {}
+    }
+
+    // (h) a current Chronicle candidate. An applied Proposal is not read, as the card
+    // does not read it either, so its reasons stay as they are.
+    if facts.application_count == 0 && has_current_candidate(conn, ctx, facts) {
+        reasons.insert(BulkApprovalReason::CandidateEvents);
     }
 
     // (g) can the unsealed child be created now? Only read-only prerequisites;
@@ -1324,5 +1356,60 @@ mod run_targets_tests {
         });
         assert!(result.is_err());
         assert_eq!(ran, 1);
+    }
+}
+
+#[cfg(test)]
+mod candidate_reading_tests {
+    use super::*;
+
+    fn ctx() -> BulkApprovalContext {
+        BulkApprovalContext::new("project", "run", "set", PlanSource::Verify)
+    }
+
+    fn facts(payload: Option<Value>, envelope: Option<Value>) -> ProposalFacts {
+        ProposalFacts {
+            proposal_id: "proposal".to_owned(),
+            proposal_set_id: "set".to_owned(),
+            project_id: "project".to_owned(),
+            run_id: "run".to_owned(),
+            proposal_key: "key".to_owned(),
+            kind: CHRONICLE_EVENT_PROPOSAL_KIND.to_owned(),
+            status: "unreviewed".to_owned(),
+            current_revision_id: Some("revision".to_owned()),
+            origin_kind: Some("enveloped".to_owned()),
+            envelope_digest: Some("digest".to_owned()),
+            payload,
+            envelope,
+            revision_number: Some(1),
+            application_count: 0,
+        }
+    }
+
+    /// Without its payload or its Envelope the candidates cannot be read: kept out.
+    #[test]
+    fn a_proposal_without_its_payload_or_envelope_is_kept_out() {
+        let conn = Connection::open_in_memory().expect("memory database");
+        assert!(has_current_candidate(
+            &conn,
+            &ctx(),
+            &facts(None, Some(json!({"schemaVersion": 2})))
+        ));
+        assert!(has_current_candidate(
+            &conn,
+            &ctx(),
+            &facts(Some(json!({"title": "A title"})), None)
+        ));
+    }
+
+    /// A lookup that cannot be made (this database has no Chronicle tables) is kept out too.
+    #[test]
+    fn a_candidate_lookup_that_fails_keeps_the_proposal_out() {
+        let conn = Connection::open_in_memory().expect("memory database");
+        let facts = facts(
+            Some(json!({"title": "A title"})),
+            Some(json!({"schemaVersion": 2})),
+        );
+        assert!(has_current_candidate(&conn, &ctx(), &facts));
     }
 }
