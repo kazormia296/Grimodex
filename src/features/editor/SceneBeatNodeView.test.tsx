@@ -17,12 +17,25 @@ import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { createCodexMentionNodeExtension } from "@/features/codex/CodexMentionExtension";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { seedWritableProject } from "@/test-utils/writableProject";
-import { findBeatById } from "./beat/insertBeatStream";
+import {
+  findBeatById,
+  findGeneratedBlockForBeat,
+} from "./beat/insertBeatStream";
+import { toast } from "sonner";
 import { sendInlineAiStream } from "./inlineAi/inlineAiStreamLoader";
 
 vi.mock("./inlineAi/inlineAiStreamLoader", () => ({
-  sendInlineAiStream: vi.fn(),
+  sendInlineAiStream: vi.fn<typeof sendInlineAiStream>(
+    async (_, __, callbacks) => {
+      callbacks.onDispatch?.();
+      return () => {};
+    },
+  ),
 }));
+const getNode = vi.hoisted(() =>
+  vi.fn().mockResolvedValue({ nodeType: "scene" }),
+);
+vi.mock("@/features/tree/api", () => ({ getNode }));
 vi.mock("@/features/project/api");
 vi.mock("@/features/ai-usage/recordAiUsage");
 vi.mock("@/features/attribution/generationLogApi");
@@ -200,6 +213,97 @@ describe("SceneBeatNodeView", () => {
     expect(btn.disabled).toBe(false);
   });
 
+  it.each(["取消し", "承認", "編集済み", "除外", "再試行"])(
+    "生成文の置換直前に手直しを確認する: %s",
+    async (mode) => {
+      seedWritableProject();
+      useTreeStore.setState({ projectId: "p1" });
+      useWorkspaceStore.setState({
+        activeWorkspacePath: "/workspace/test.gdx",
+      });
+      const send = vi.mocked(sendInlineAiStream).mockClear();
+      const confirm = vi.fn(() => mode !== "取消し");
+      vi.stubGlobal("confirm", confirm);
+      const info = vi.spyOn(toast, "info");
+      try {
+        let editor!: Editor;
+        render(
+          <HostEditor
+            attrs={{}}
+            sceneId="scene-1"
+            expose={(e) => (editor = e)}
+          />,
+        );
+        await userEvent.click(await screen.findByTestId("beat-generate-btn"));
+        await screen.findByTestId("beat-generating-spinner");
+        const stream = send.mock.calls[0][2];
+        act(() => {
+          stream.onTextDelta("雨。");
+          stream.onDone({
+            stopReason: "end_turn",
+            inputTokens: 1,
+            outputTokens: 1,
+          });
+        });
+        await screen.findByTestId("beat-action-retry");
+        send.mockClear();
+        const edit = () =>
+          act(() => {
+            const pos = findGeneratedBlockForBeat(editor, "b1")!.blockPos;
+            editor.commands.insertContentAt(pos + 2, "手直し");
+            expect(editor.state.doc.nodeAt(pos)?.attrs.modified).toBe(true);
+          });
+        const regenerate = async () => {
+          await userEvent.click(screen.getByTestId("beat-menu-btn"));
+          await userEvent.click(
+            await screen.findByTestId("beat-menu-regenerate"),
+          );
+        };
+        const edited = mode === "編集済み" || mode === "除外";
+        if (edited) edit();
+        let release!: (node: object) => void;
+        getNode.mockClear().mockReturnValueOnce(
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+        );
+        if (mode === "再試行")
+          await userEvent.click(screen.getByTestId("beat-action-retry"));
+        else await regenerate();
+        await waitFor(() => expect(getNode).toHaveBeenCalledOnce());
+        expect(confirm).not.toHaveBeenCalled();
+        if (!edited) edit();
+        await act(async () => {
+          release(
+            mode === "除外"
+              ? { nodeType: "note", contextMode: "hidden" }
+              : { nodeType: "scene" },
+          );
+        });
+        if (mode === "除外" || mode === "取消し") {
+          expect(editor.getText()).toContain("手直し");
+          expect(send).not.toHaveBeenCalled();
+          if (mode === "除外") {
+            expect(confirm).not.toHaveBeenCalled();
+            expect(info).toHaveBeenCalledWith(expect.any(String), {
+              id: "inlineAi.noteHidden",
+            });
+            return;
+          }
+          expect(confirm).toHaveBeenCalledOnce();
+          confirm.mockClear().mockReturnValue(true);
+          await regenerate();
+        }
+        await waitFor(() => expect(send).toHaveBeenCalledOnce());
+        expect(confirm).toHaveBeenCalledOnce();
+        expect(editor.getText()).not.toContain("手直し");
+      } finally {
+        vi.unstubAllGlobals();
+        info.mockRestore();
+      }
+    },
+  );
+
   it.each([
     ["再生成", "表示名なしの mention"],
     ["再試行", "表示名なしの mention"],
@@ -212,8 +316,7 @@ describe("SceneBeatNodeView", () => {
       useWorkspaceStore.setState({
         activeWorkspacePath: "/workspace/test.gdx",
       });
-      const send = vi.mocked(sendInlineAiStream).mockReset();
-      send.mockResolvedValue(vi.fn());
+      const send = vi.mocked(sendInlineAiStream).mockClear();
       let editor!: Editor;
       render(
         <HostEditor

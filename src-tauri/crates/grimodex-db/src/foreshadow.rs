@@ -1754,7 +1754,9 @@ pub fn get_scene_context(
                 "SELECT fs.foreshadow_id AS foreshadow_id, tn.title AS scene_title \
                  FROM foreshadow_setups fs \
                  INNER JOIN tree_nodes tn ON fs.scene_id = tn.id \
-                 WHERE fs.foreshadow_id IN ({placeholders})"
+                 WHERE fs.foreshadow_id IN ({placeholders}) \
+                   AND (tn.node_type <> 'note' OR COALESCE(tn.context_mode, 'mentioned') \
+                        IN ('always', 'mentioned', 'suppress'))"
             ),
             &params,
             "all",

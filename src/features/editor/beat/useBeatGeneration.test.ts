@@ -6,6 +6,8 @@ import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 type ListenHandler = (payload: unknown) => void;
 const listeners = new Map<string, ListenHandler>();
 const invokeMock = vi.fn();
+const getNode = vi.hoisted(() => vi.fn());
+vi.mock("@/features/tree/api", () => ({ getNode }));
 const auditMocks = vi.hoisted(() => ({
   begin: vi.fn(async (input: Record<string, unknown>) => ({
     ...input,
@@ -34,7 +36,15 @@ vi.mock("@/features/ai-audit/api", () => ({
 }));
 
 vi.mock("@/lib/tauri", () => ({
-  invoke: (...args: unknown[]) => invokeMock(...args),
+  invoke: async (
+    cmd: string,
+    args: unknown,
+    guard?: { allow: () => boolean; cancelledValue: unknown },
+  ) => {
+    if (cmd !== "send_inline_ai_stream") return invokeMock(cmd, args, guard);
+    if (guard && !guard.allow()) return guard.cancelledValue;
+    return invokeMock(cmd, args);
+  },
   listen: vi.fn(async (eventName: string, handler: ListenHandler) => {
     listeners.set(eventName, handler);
     return () => {
@@ -77,7 +87,19 @@ vi.mock("./extractBeatMentions", () => ({
 
 import { createElement } from "react";
 import { render, renderHook, act, waitFor } from "@testing-library/react";
-import { clearBeatContent, deleteBeatOnly } from "./beatOperations";
+import {
+  clearBeatContent,
+  deleteBeatOnly,
+  placeBeatAtEnd,
+} from "./beatOperations";
+import { createEditorProjectionGuardExtension } from "../editorProjectionGuard";
+import { createInlineAIDiffPlugin } from "../inlineAi/InlineAIDiffPlugin";
+import { registerEditorDocument } from "../inlineAi/editorDocumentRegistry";
+import { useInlineAiStore } from "../inlineAi/inlineAiStore";
+import {
+  documentKeyForEditor,
+  encodeDocumentKey,
+} from "../document/documentKey";
 import { RoleSuggestionBadges } from "./RoleSuggestionBadges";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
@@ -99,6 +121,9 @@ import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import {
+  appendBeatChunk,
+  beginBeatStream,
+  ensureGeneratedBlock,
   findGeneratedBlockForBeat,
   findBeatById,
   isBeatStreaming,
@@ -117,9 +142,12 @@ function emit(event: string, payload: unknown) {
   });
 }
 
-function createEditorWithBeat(beatId: string) {
+function createEditorWithBeat(beatId: string, writable?: { current: boolean }) {
   const editor = new Editor({
     extensions: [
+      ...(writable
+        ? [createEditorProjectionGuardExtension(writable, { current: false })]
+        : []),
       StarterKit,
       AuthorshipMark,
       SceneBeatNode,
@@ -146,6 +174,7 @@ function createEditorWithBeat(beatId: string) {
 describe("useBeatGeneration", () => {
   beforeEach(() => {
     listeners.clear();
+    getNode.mockReset().mockResolvedValue({ nodeType: "scene" });
     insertGenerationLogMock.mockClear();
     invokeMock.mockReset();
     invokeMock.mockResolvedValue(undefined);
@@ -198,6 +227,324 @@ describe("useBeatGeneration", () => {
     // 素通りさせ、既存テストの generate を従来どおり走らせる。
     useProjectStore.setState({ currentProjectId: null, projects: [] });
     seedWritableProject();
+  });
+
+  it.each(["生成", "再生成", "未配置", "空指示"])(
+    "%s: 保存された除外ノートでは本文も推論も開始しない",
+    async (operation) => {
+      const { toast } = await import("sonner");
+      const info = vi.spyOn(toast, "info");
+      useTreeStore.setState({
+        nodes: useTreeStore.getState().nodes.map((n) => ({
+          ...n,
+          nodeType: "note",
+          contextMode: "always",
+        })),
+      });
+      getNode.mockResolvedValueOnce({
+        nodeType: "note",
+        contextMode: "hidden",
+      });
+      const editor = createEditorWithBeat("b1");
+      if (operation === "空指示") {
+        const { beatPos, beatSize } = findBeatById(editor, "b1")!;
+        editor.commands.deleteRange({
+          from: beatPos + 1,
+          to: beatPos + beatSize - 1,
+        });
+      }
+      if (operation === "再生成") {
+        const { beatPos, beatSize } = findBeatById(editor, "b1")!;
+        editor.commands.insertContentAt(beatPos + beatSize, {
+          type: "generatedProseBlock",
+          attrs: { beatId: "b1" },
+          content: [
+            {
+              type: "paragraph",
+              content: [{ type: "text", text: "元の本文" }],
+            },
+          ],
+        });
+        expect(findGeneratedBlockForBeat(editor, "b1")).not.toBeNull();
+      }
+      const before = editor.getJSON();
+      const { result } = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      try {
+        await act(async () => {
+          if (operation === "未配置")
+            await generateBeatOnce(editor, "b1", "scene-1");
+          else await result.current.generate(operation === "再生成");
+        });
+        expect(
+          invokeMock.mock.calls.some(
+            ([cmd]) => cmd === "send_inline_ai_stream",
+          ),
+        ).toBe(false);
+        expect(info).toHaveBeenCalledWith(expect.any(String), {
+          id: "inlineAi.noteHidden",
+        });
+        expect(editor.getJSON()).toEqual(before);
+        expect(result.current.state.status).toBe("idle");
+        expect(inferMentionRolesMock).not.toHaveBeenCalled();
+      } finally {
+        info.mockRestore();
+        editor.destroy();
+      }
+    },
+  );
+
+  it.each(["hidden", "読取失敗", "mentioned", "always", "suppress"])(
+    "操作開始時の設定に従って未配置ビートを配置し生成する: %s",
+    async (contextMode) => {
+      const { toast } = await import("sonner");
+      const info = vi.spyOn(toast, "info");
+      const editor = createEditorWithBeat("b1");
+      const before = editor.getJSON();
+      const store = useUnplacedBeatsStore.getState();
+      store.setBeats(
+        "scene-1",
+        [
+          {
+            id: "u1",
+            beatType: "free",
+            collapsed: false,
+            pov: null,
+            content: [{ type: "text", text: "指示" }],
+          },
+        ],
+        "load",
+      );
+      const beat = store.getBeats("scene-1")[0];
+      if (contextMode === "読取失敗")
+        getNode.mockRejectedValueOnce(new Error());
+      else getNode.mockResolvedValue({ nodeType: "note", contextMode });
+      try {
+        await generateBeatOnce(editor, beat, "scene-1");
+        const sent = invokeMock.mock.calls.filter(
+          ([cmd]) => cmd === "send_inline_ai_stream",
+        );
+        if (contextMode === "hidden" || contextMode === "読取失敗") {
+          expect(info).toHaveBeenCalledExactlyOnceWith(expect.any(String), {
+            id: "inlineAi.noteHidden",
+          });
+          expect(sent).toHaveLength(0);
+          expect(editor.getJSON()).toEqual(before);
+          expect(store.getBeats("scene-1")).toEqual([beat]);
+        } else {
+          expect(sent).toHaveLength(1);
+          expect(JSON.stringify(sent[0][1].messages)).toContain("指示");
+          expect(findBeatById(editor, beat.id)).not.toBeNull();
+          expect(
+            editor.getJSON().content?.filter((n) => n.attrs?.id === beat.id),
+          ).toHaveLength(1);
+          expect(store.getBeats("scene-1")).toEqual([]);
+          emit("inline-ai:stream-done", { stop_reason: "end_turn" });
+        }
+      } finally {
+        info.mockRestore();
+        store.clearScene("scene-1");
+        editor.destroy();
+      }
+    },
+  );
+
+  describe("ビート生成の準備中の編集", () => {
+    const scene = "scene-1";
+    const beat = {
+      id: "b2",
+      beatType: "free" as const,
+      collapsed: false,
+      pov: null,
+      content: [{ type: "text", text: "指示" }],
+    };
+    const store = useUnplacedBeatsStore.getState();
+    const writable = { current: true };
+    const sent = () =>
+      invokeMock.mock.calls.filter(([cmd]) => cmd === "send_inline_ai_stream");
+    let editor: Editor;
+    let current: string;
+    let resume: () => void;
+    let unregister: () => void;
+    beforeEach(() => {
+      current = scene;
+      writable.current = true;
+      editor = createEditorWithBeat("b1", writable);
+      editor.registerPlugin(createInlineAIDiffPlugin(editor));
+      unregister = registerEditorDocument(editor, () =>
+        encodeDocumentKey(documentKeyForEditor("scene", current)),
+      );
+      store.setBeats(scene, [beat], "load");
+      getNode.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          resume = resolve;
+        }),
+      );
+    });
+    afterEach(() => {
+      useInlineAiStore.getState().reset();
+      unregister();
+      store.clearScene(scene);
+      editor.destroy();
+    });
+
+    it.each([
+      ["scene", "空の指示"],
+      ["note", "空の指示"],
+      ["note", "本文生成オフ"],
+    ])(
+      "%s: %sでも末尾に配置し、生成ブロックを作らず送信しない",
+      async (nodeType, reason) => {
+        getNode
+          .mockReset()
+          .mockResolvedValue({ nodeType, contextMode: "mentioned" });
+        if (reason === "空の指示") {
+          store.setBeats(scene, [{ ...beat, content: [] }], "load");
+        } else {
+          useProjectStore.setState(({ projects }) => ({
+            projects: projects.map((p) => ({
+              ...p,
+              aiPolicy:
+                '{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}',
+            })),
+          }));
+        }
+        const end = editor.state.doc.content.size;
+        await generateBeatOnce(editor, store.getBeats(scene)[0], scene);
+        expect(findBeatById(editor, beat.id)?.beatPos).toBe(end);
+        expect(store.getBeats(scene)).toEqual([]);
+        expect(findGeneratedBlockForBeat(editor, beat.id)).toBeNull();
+        expect(sent()).toHaveLength(0);
+      },
+    );
+
+    it("同じ未配置ビートを二度押しても配置と送信は一度だけ", async () => {
+      const first = generateBeatOnce(editor, beat, scene);
+      const second = generateBeatOnce(editor, beat, scene);
+      resume();
+      await Promise.all([first, second]);
+      expect(
+        editor.getJSON().content?.filter((n) => n.attrs?.id === beat.id),
+      ).toHaveLength(1);
+      expect(store.getBeats(scene)).toEqual([]);
+      expect(sent()).toHaveLength(1);
+    });
+
+    it.each(["インライン AI", "文書の切替", "書込不可"])(
+      "%s の間は未配置のままにする",
+      async (action) => {
+        const run = generateBeatOnce(editor, store.getBeats(scene)[0], scene);
+        await waitFor(() => expect(getNode).toHaveBeenCalled());
+        if (action === "インライン AI") {
+          expect(
+            useInlineAiStore.getState().startGeneration({
+              activeEditor: editor,
+              commandId: "continue",
+              mode: "insert",
+              insertPos: 1,
+              originalRange: null,
+              originalText: "",
+              abortController: new AbortController(),
+            }),
+          ).toBe(true);
+        } else if (action === "文書の切替") current = "other";
+        else writable.current = false;
+        resume();
+        await run;
+        expect(store.getBeats(scene)).toEqual([beat]);
+        expect(findBeatById(editor, beat.id)).toBeNull();
+        expect(sent()).toHaveLength(0);
+      },
+    );
+
+    it.each([true, false])(
+      "文脈構築中に切り替えた文書にはブロックを作らず送信しない（配置済み: %s）",
+      async (placed) => {
+        if (placed) expect(placeBeatAtEnd(editor, scene, beat)).toBe(true);
+        vi.mocked(getProject).mockImplementationOnce(async () => {
+          current = "other";
+          return undefined;
+        });
+        const run = generateBeatOnce(editor, placed ? beat.id : beat, scene);
+        resume();
+        await run;
+        expect(findBeatById(editor, beat.id)).not.toBeNull();
+        expect(store.getBeats(scene)).toEqual([]);
+        expect(findGeneratedBlockForBeat(editor, beat.id)).toBeNull();
+        expect(sent()).toHaveLength(0);
+      },
+    );
+
+    it("別ビートの手直しは再生成の確認対象にしない", async () => {
+      const confirm = vi.fn();
+      vi.stubGlobal("confirm", confirm);
+      try {
+        ensureGeneratedBlock(editor, "b1");
+        expect(placeBeatAtEnd(editor, scene, beat)).toBe(true);
+        ensureGeneratedBlock(editor, beat.id);
+        const { result } = renderHook(() =>
+          useBeatGeneration(editor, beat.id, scene),
+        );
+        await act(async () => {
+          const run = result.current.generate(true);
+          await waitFor(() => expect(getNode).toHaveBeenCalled());
+          const pos = findGeneratedBlockForBeat(editor, "b1")!.blockPos;
+          editor.commands.insertContentAt(pos + 2, "手直し");
+          resume();
+          await run;
+        });
+        expect(editor.getText()).toContain("手直し");
+        expect(confirm).not.toHaveBeenCalled();
+        expect(sent()).toHaveLength(1);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it.each(["再生成", "配置して生成", "ブロック削除後のやり直し"])(
+      "別ビートの生成中も%sを一度だけ送る",
+      async (action) => {
+        const place = action === "配置して生成";
+        const mark = { model: "test", traceId: "trace" };
+        ensureGeneratedBlock(editor, "b1");
+        const finish = beginBeatStream(editor);
+        if (!place) {
+          expect(placeBeatAtEnd(editor, scene, beat)).toBe(true);
+          ensureGeneratedBlock(editor, beat.id);
+          appendBeatChunk(editor, beat.id, "置換対象", mark);
+          if (action !== "再生成") clearBeatContent(editor, beat.id);
+        }
+        const { result } = renderHook(() =>
+          useBeatGeneration(editor, beat.id, scene),
+        );
+        await act(async () => {
+          const run = place
+            ? generateBeatOnce(editor, store.getBeats(scene)[0], scene)
+            : result.current.generate(true);
+          if (!place) await result.current.generate(true);
+          await waitFor(() => expect(getNode).toHaveBeenCalled());
+          expect(appendBeatChunk(editor, "b1", "生成中", mark)).toBe(true);
+          if (place)
+            store.setBeats(
+              scene,
+              [{ ...beat, content: [{ type: "text", text: "最新の指示" }] }],
+              "load",
+            );
+          resume();
+          await run;
+        });
+        finish();
+        expect(getNode).toHaveBeenCalledTimes(1);
+        expect(sent()).toHaveLength(1);
+        if (place)
+          expect(JSON.stringify(sent()[0][1].messages)).toContain("最新の指示");
+        expect(editor.getText()).toContain("生成中");
+        expect(editor.getText()).not.toContain("置換対象");
+        expect(findGeneratedBlockForBeat(editor, beat.id)).not.toBeNull();
+        expect(store.getBeats(scene)).toEqual([]);
+      },
+    );
   });
 
   describe("予定ビートの POV", () => {
@@ -891,6 +1238,68 @@ describe("runRoleInference (C-7)", () => {
     expect(suggestions[0].suggestedRole).toBe("actor");
     expect(suggestions[0].codexId).toBe("c1");
     editor.destroy();
+  });
+
+  it("本文の送信後に保存された除外を役割推定の前に一度知らせる", async () => {
+    const { toast } = await import("sonner");
+    const info = vi.spyOn(toast, "info");
+    extractBeatMentionsMock.mockReturnValue([
+      { beatId: "b1", codexId: "c1", role: "mentioned" },
+    ]);
+    getNode
+      .mockClear()
+      .mockResolvedValueOnce({ nodeType: "note", contextMode: "mentioned" })
+      .mockResolvedValueOnce({ nodeType: "note", contextMode: "hidden" });
+    const editor = createEditorWithBeat("b1");
+    const { result } = renderHook(() =>
+      useBeatGeneration(editor, "b1", "scene-1"),
+    );
+    try {
+      await runGeneration(result);
+      await waitFor(() => expect(getNode).toHaveBeenCalledTimes(2));
+      expect(info).toHaveBeenCalledExactlyOnceWith(expect.any(String), {
+        id: "inlineAi.noteHidden",
+      });
+      expect(inferMentionRolesMock).not.toHaveBeenCalled();
+    } finally {
+      info.mockRestore();
+      editor.destroy();
+    }
+  });
+
+  it("再生成を取り消しても進行中の役割推定の提案を受け取る", async () => {
+    extractBeatMentionsMock.mockReturnValue([
+      { beatId: "b1", codexId: "c1", role: "mentioned" },
+    ]);
+    let resume!: () => void;
+    inferMentionRolesMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resume = () =>
+          resolve([{ codexId: "c1", role: "actor", confidence: 0.9 }]);
+      }),
+    );
+    const editor = createEditorWithBeat("b1");
+    const { result } = renderHook(() =>
+      useBeatGeneration(editor, "b1", "scene-1"),
+    );
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirm);
+    try {
+      // 推定の対象を変えず、再生成の取消しだけを挟む。
+      const pos = ensureGeneratedBlock(editor, "b1")!.blockPos;
+      editor.commands.insertContentAt(pos + 2, "手直し");
+      await runGeneration(result);
+      await waitFor(() => expect(inferMentionRolesMock).toHaveBeenCalledOnce());
+      await act(() => result.current.generate(true));
+      expect(confirm).toHaveBeenCalledOnce();
+      resume();
+      await waitFor(() =>
+        expect(useRoleSuggestionsStore.getState().byBeatId.b1).toHaveLength(1),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+      editor.destroy();
+    }
   });
 
   describe("役割推定の可視性", () => {

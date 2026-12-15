@@ -34,6 +34,7 @@ vi.mock("@/features/project/contextAtoms", () => ({
 vi.mock("@/features/chat/store", () => ({
   useAiSettingsStore: { getState: () => ({ settings: { model: "m" } }) },
 }));
+vi.mock("../api", () => ({ listNodes: async () => h.nodes }));
 vi.mock("../treeStore", () => ({
   useTreeStore: {
     getState: () => ({ nodes: h.nodes, reloadTreeOrThrow: h.reload }),

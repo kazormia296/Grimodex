@@ -259,10 +259,16 @@ export function UnplacedBeatItem({
     setMenuOpen(false);
   }, [mainEditor, sceneId, beat]);
 
-  const handlePlaceAtEndAndGenerate = useCallback(() => {
+  const placing = useRef(false);
+  const handlePlaceAtEndAndGenerate = useCallback(async () => {
     setMenuOpen(false);
-    if (!mainEditor || !placeBeatAtEnd(mainEditor, sceneId, beat)) return;
-    void generateBeatOnce(mainEditor, beat.id, sceneId);
+    if (!mainEditor || placing.current) return;
+    placing.current = true;
+    try {
+      await generateBeatOnce(mainEditor, beat, sceneId);
+    } finally {
+      placing.current = false;
+    }
   }, [mainEditor, sceneId, beat]);
 
   const handleDuplicate = useCallback(() => {

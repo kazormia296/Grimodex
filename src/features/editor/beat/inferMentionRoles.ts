@@ -7,6 +7,7 @@ import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { useTreeStore } from "@/features/tree/treeStore";
 import type { DocumentKey } from "../document/documentKey";
 import {
+  blockHiddenNoteNow,
   InlineAiPhaseBodyBlockedError,
   isInlineAiPhaseBodyBlocked,
 } from "../inlineAi/inlineAiPhaseBody";
@@ -66,7 +67,9 @@ export async function inferMentionRoles(
   const prompt = buildPrompt(input, lang);
   const { documentKey, isDocumentCurrent } = input;
   const allow = () =>
-    (isDocumentCurrent?.() ?? true) && !isInlineAiPhaseBodyBlocked(documentKey);
+    (isDocumentCurrent?.() ?? true) &&
+    !isInlineAiPhaseBodyBlocked(documentKey) &&
+    !(documentKey?.kind === "tree" && blockHiddenNoteNow(documentKey.id));
 
   let responseText: string;
   try {

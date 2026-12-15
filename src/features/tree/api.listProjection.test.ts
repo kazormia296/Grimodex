@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { canReadNodeForAi } from "./noteAiVisibility";
 import { db } from "@/db/client";
 import {
   changeEvents,
@@ -75,6 +76,26 @@ beforeEach(async () => {
   await db.delete(changeEvents);
   await db.delete(idempotencyRequests);
   await db.delete(treeNodes);
+});
+
+it("保存された AI 設定の判定は id・種別・設定の 3 列だけを読む", async () => {
+  await insertNode({
+    id: "n",
+    nodeType: "note",
+    contextMode: "hidden",
+    content: NOTE_DOC,
+  });
+  const select = vi.spyOn(db, "select");
+  try {
+    expect(await canReadNodeForAi("n")).toBe(false);
+    expect(select).toHaveBeenCalledExactlyOnceWith({
+      id: treeNodes.id,
+      nodeType: treeNodes.nodeType,
+      contextMode: treeNodes.contextMode,
+    });
+  } finally {
+    select.mockRestore();
+  }
 });
 
 describe("listNodes projection", () => {

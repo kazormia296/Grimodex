@@ -11,6 +11,13 @@ import {
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
+import { beatEditorOwner, placeBeatAtEnd } from "./beatOperations";
+import { documentKeyForEditor } from "../document/documentKey";
+import {
+  bindInlineAiPrompt,
+  InlineAiPhaseBodyBlockedError,
+} from "../inlineAi/inlineAiPhaseBody";
+import { type UnplacedBeat, useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import { buildBeatMessages } from "./beatPromptBuilder";
 import { buildBeatContextForGeneration } from "./buildBeatContext";
 import {
@@ -19,6 +26,7 @@ import {
   ensureGeneratedBlock,
 } from "./insertBeatStream";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import {
   aiAuditContextForOperation,
   assertAiOperationAuthorityCurrent,
@@ -34,9 +42,19 @@ const DEFAULT_MODEL = "claude-sonnet-4-6";
  */
 export async function generateBeatOnce(
   editor: Editor,
-  beatId: string,
+  target: string | UnplacedBeat,
   sceneId: string,
 ): Promise<void> {
+  const current = beatEditorOwner(editor, sceneId);
+  if (!current || (await blockHiddenNote(sceneId)) || !current()) return;
+  const beatId = typeof target === "string" ? target : target.id;
+  if (typeof target !== "string") {
+    const beat = useUnplacedBeatsStore
+      .getState()
+      .getBeats(sceneId)
+      .find(({ id }) => id === beatId);
+    if (!beat || !placeBeatAtEnd(editor, sceneId, beat)) return;
+  }
   if (isEditorBusyWithInlineAi(editor)) {
     guardInlineAiPending();
     return;
@@ -79,7 +97,8 @@ export async function generateBeatOnce(
     auditAuthority,
     useTreeStore.getState().projectId,
   );
-  if (!ensureGeneratedBlock(editor, beatId) || editor.isDestroyed) return;
+  if (!current()) return;
+  bindInlineAiPrompt(messages, documentKeyForEditor("scene", sceneId));
 
   const traceId = auditAuthority.operationId;
   // One timestamp for the whole generation so streamed chunks share an identical
@@ -100,10 +119,10 @@ export async function generateBeatOnce(
     cleanup?.();
     cleanup = null;
   };
-  const reportError = (message: string) => {
+  const reportError = (message: string, cause?: unknown) => {
     if (released) return;
     release();
-    toast.error(message);
+    if (!(cause instanceof InlineAiPhaseBodyBlockedError)) toast.error(message);
   };
   editor.on("destroy", release);
 
@@ -115,6 +134,10 @@ export async function generateBeatOnce(
         pathId: "beat_generation",
       },
       {
+        onDispatch: () => {
+          if (released || !current()) return false;
+          return !!ensureGeneratedBlock(editor, beatId) && current();
+        },
         onTextDelta: (delta) => {
           if (released) return;
           try {
@@ -162,6 +185,6 @@ export async function generateBeatOnce(
     if (released) c();
     else cleanup = c;
   } catch (err) {
-    reportError(err instanceof Error ? err.message : String(err));
+    reportError(err instanceof Error ? err.message : String(err), err);
   }
 }
