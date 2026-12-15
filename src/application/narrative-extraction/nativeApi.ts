@@ -1157,6 +1157,7 @@ export interface ChronicleEventHint {
     | "same-imported-title"
     | "same-quote"
     | "previously-same"
+    | "previously-different"
   )[];
 }
 

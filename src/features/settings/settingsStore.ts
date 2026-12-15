@@ -169,10 +169,13 @@ async function drainPendingSetting(key: string): Promise<void> {
   }
 }
 
+let draftGeneration = 0;
+
 function schedulePersist(key: string, pending: PendingSetting): void {
   const state = useSettingsStore.getState();
   const existing = state._timers.get(key);
   if (existing) clearTimeout(existing);
+  draftGeneration++;
   state._pending.set(key, pending);
 
   const timer = setTimeout(() => {
@@ -327,6 +330,7 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
   discardPending: () => {
     for (const timer of get()._timers.values()) clearTimeout(timer);
     get()._timers.clear();
+    if (get()._pending.size) draftGeneration++;
     get()._pending.clear();
   },
 }));
@@ -336,6 +340,7 @@ registerQuiescenceProvider({
   stage: "scoped-mutations",
   flush: () => useSettingsStore.getState().flushPending(),
   discard: () => useSettingsStore.getState().discardPending(),
+  generation: () => draftGeneration,
   recovery: () =>
     [...useSettingsStore.getState()._pending.entries()].map(
       ([key, pending]) => ({

@@ -1,3 +1,4 @@
+import type { CloseControl, CloseRequest } from "@/types/grimodex-bridge.d.ts";
 import { electronBridge, isElectron } from "./shell";
 import { isTauri } from "./tauri";
 
@@ -15,6 +16,7 @@ import { isTauri } from "./tauri";
 
 /** onCloseRequested ハンドラが受け取るイベント。preventDefault で close を veto する。 */
 export interface WindowCloseRequestedEvent {
+  request?: CloseRequest;
   preventDefault(): void;
 }
 
@@ -48,9 +50,10 @@ export async function toggleMaximizeWindow(): Promise<void> {
   await (await currentWindow()).toggleMaximize();
 }
 
-export async function closeWindow(): Promise<void> {
+export async function closeWindow(control?: CloseControl): Promise<void> {
   const electron = electronWindowControls();
-  if (electron) return electron.close();
+  if (electron) return electron.close(control);
+  if (control) throw new Error("Missing Electron close owner");
   await (await currentWindow()).close();
 }
 
@@ -122,9 +125,10 @@ export async function onWindowCloseRequested(
 ): Promise<() => void> {
   const electron = electronWindowControls();
   if (electron) {
-    return electron.onCloseRequested(() => {
+    return electron.onCloseRequested((request) => {
       let veto = false;
       handler({
+        request,
         preventDefault: () => {
           veto = true;
         },
