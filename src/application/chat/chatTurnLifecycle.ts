@@ -603,6 +603,24 @@ export function createChatTurnLifecycle(
     });
   };
 
+  // この回の利用者の行と返答の行を一覧から外す。入力欄への戻しの可否は見ない。
+  const dropTurnRows = (
+    userMessageId: string,
+    assistantMessageId: string,
+  ): void => {
+    set((state) => ({
+      messages: state.messages.filter(
+        (message) =>
+          message.id !== userMessageId && message.id !== assistantMessageId,
+      ),
+      streamingDraft:
+        state.streamingDraft?.messageId === assistantMessageId
+          ? null
+          : state.streamingDraft,
+      isStreaming: false,
+    }));
+  };
+
   const createCliInputRecovery = (
     control: TurnControl,
     options?: SendOptions,
@@ -675,6 +693,7 @@ export function createChatTurnLifecycle(
     beforeSend,
     createTurn,
     createCliInputRecovery,
+    dropTurnRows,
     createStreamingDraftFinalizer,
     captureRouteIsEligible,
   };

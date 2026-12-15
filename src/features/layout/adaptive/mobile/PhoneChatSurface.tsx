@@ -69,6 +69,8 @@ export function PhoneChatSurface({
     updateDraft(text);
   };
   const pending = useRef(new Map<string, () => void>());
+  // 別の会話へ移った時に書いた保存先。textarea の文が変わるか、送信が受け付けられた時に消す。
+  const keptDraft = useRef<{ rollback: () => void } | null>(null);
   const workspacePath = getCurrentWorkspaceIdentity()?.path ?? null;
   const projectId =
     useChatStore((s) => s.activeProjectId) ?? getCurrentProjectId();
@@ -100,6 +102,8 @@ export function PhoneChatSurface({
     const accept = () => {
       if (!accepted && current.current === draft) setDraft("");
       accepted = true;
+      keptDraft.current?.rollback();
+      keptDraft.current = null;
     };
     const restore = (sessionId: string) => {
       const target = { workspacePath, projectId, sessionId, scopeSlot: "" };
@@ -136,7 +140,7 @@ export function PhoneChatSurface({
       pending.current.set(key, () => {
         if (!stored.isStored()) return;
         setDraft(draft);
-        stored.rollback();
+        keptDraft.current = stored;
       });
       return true;
     };
@@ -238,7 +242,11 @@ export function PhoneChatSurface({
             aria-label={t("mobileWorkspace.surfaces.ai.message")}
             aria-describedby={disabledHint ? disabledHintId : undefined}
             value={draft}
-            onChange={(event) => setDraft(event.target.value)}
+            onChange={(event) => {
+              keptDraft.current?.rollback();
+              keptDraft.current = null;
+              setDraft(event.target.value);
+            }}
             disabled={interactionDisabled}
             rows={2}
             className="min-h-11 min-w-0 flex-1 resize-none rounded border p-2"

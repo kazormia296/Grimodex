@@ -589,9 +589,8 @@ export function useChatInputDraftPersistence(
           editor.state.doc === doc &&
           pendingCommandRef.current === commandId
         ) {
-          return (
-            !hasChatInputDraft(key) || matchesStoredDraft(key, doc, commandId)
-          );
+          // 欄そのものが送った内容を持つので、保存値とは照合しない（保存は debounce で書かれる）。
+          return true;
         }
         if (hasChatInputDraft(key)) return false;
         if (!visible || current?.key !== key) {

@@ -366,7 +366,7 @@ export function createChatTurnStoreActions(
           throw new Error("chat turn authority changed");
         }
       };
-      const removeOwnedTurnMessages = (endStreaming = false): void => {
+      const removeOwnedTurnMessages = (): void => {
         const currentState = get();
         const keepCapturedHuman =
           captureTurn.committed &&
@@ -390,7 +390,6 @@ export function createChatTurnStoreActions(
           }
           return {
             messages,
-            ...(endStreaming ? { isStreaming: false } : {}),
             streamingDraft:
               state.streamingDraft?.messageId === assistantMsg.id
                 ? null
@@ -398,7 +397,7 @@ export function createChatTurnStoreActions(
           };
         });
       };
-      const cancelBeforeTransport = (removeMessages = true): boolean => {
+      const cancelBeforeTransport = (): boolean => {
         if (!shouldAbortTurn()) return false;
         const ownedInvalidTurn = isCurrentTurn();
         if (ownedInvalidTurn) {
@@ -407,7 +406,7 @@ export function createChatTurnStoreActions(
             turnCoordinator.release(sendControl);
           }
         }
-        if (removeMessages) removeOwnedTurnMessages();
+        removeOwnedTurnMessages();
         if (ownedInvalidTurn) set({ isStreaming: false });
         turnRuntime.clearActiveRouteIf(turnRoute);
         return true;
@@ -2225,7 +2224,10 @@ export function createChatTurnStoreActions(
           !(e instanceof ChatTurnPersistenceError) &&
           !captureCleanupFailed
         ) {
-          cancelBeforeTransport(cliInput.restore() !== false);
+          // 中断の経路では、戻しの結果にかかわらず、この回の行を一覧から外す。
+          // 戻しが断られた時は、入力欄と保存先を書き換えない。
+          cliInput.restore();
+          cancelBeforeTransport();
           return;
         }
         const kind = classifyError(e);
@@ -2254,13 +2256,11 @@ export function createChatTurnStoreActions(
           const attempt = (options?._rateLimitRetry ?? 0) + 1;
           const terminal =
             attempt > MAX_RATE_LIMIT_RETRIES || captureCleanupFailed;
-          if (terminal && cliInput.restore() === false) {
-            set({ error: msg, isStreaming: false });
-            return;
-          }
+          // 上限で終わる時だけ、入力欄への戻しを 1 回試す（再送の予約は次の回へ渡す）。
+          if (terminal) cliInput.restore();
           // 失敗した placeholder（user + 空 assistant）を除去し、再送時の重複
           // バブル（同じ user メッセージが 2 通 + 宙に浮いた空 assistant）を防ぐ。
-          removeOwnedTurnMessages(true);
+          turnLifecycle.dropTurnRows(userMsg.id, assistantMsg.id);
           // 永続 429 での無限リトライ（10 秒ごとに API を叩き続け、messages が
           // 2 通/回で無限増殖）を防ぐため上限を設ける。新規送信は
           // _rateLimitRetry=undefined から始まるのでカウンタは自然にリセットされる。
