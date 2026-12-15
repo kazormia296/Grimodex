@@ -76,6 +76,8 @@ export interface PhaseState {
       onFailure?: (cause: unknown) => void;
       /** 版の競合で拒まれた時。下書きを持つ欄が帯を出すのに使う。 */
       onConflict?: (cause: PhaseVersionConflictError) => void;
+      /** 再照合する呼び手が最終的な版の競合だけを通知する。 */
+      callerNotifiesConflict?: boolean;
     },
   ): Promise<CodexEntryPhase | null>;
   deletePhase(id: string): Promise<void>;
@@ -519,7 +521,9 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       });
     } catch (error) {
       if (error instanceof PhaseVersionConflictError) {
-        toast.error(i18next.t("phase.editConflict"));
+        if (!opts?.callerNotifiesConflict) {
+          toast.error(i18next.t("phase.editConflict"));
+        }
         opts?.onConflict?.(error);
       } else {
         if (!notifyIfWorkspaceQuarantined(error)) {

@@ -151,6 +151,7 @@ import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { codexEntries, codexEntryPhases } from "@/db/schema";
+import * as quiescence from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
@@ -182,8 +183,11 @@ type Save = {
 const h = Object.assign(paneMockState, {
   rows: new Map<string, Row>(),
   phase: null as null | Row,
+  phaseB: null as null | Row,
   /** 次の保存を、版の照合の前（DB に届く前）で待たせる。 */
   holdArrival: null as null | Promise<void>,
+  /** 次の Phase の保存を、DB に書いた後で返事だけ待たせる（送信の返事の前に打つ試験）。 */
+  holdReply: null as null | Promise<void>,
   /** 本文を運ぶ保存を失敗させる。 */
   failBody: false,
   failField: null as null | string,
@@ -194,8 +198,9 @@ const h = Object.assign(paneMockState, {
   /** Phase の読みを待たせる（再読み込みの途中を作る）。 */
   phaseReadGate: null as
     | Promise<void>
-    | (() => Promise<void> | undefined)
+    | ((params?: unknown[]) => Promise<void> | undefined)
     | null,
+  phaseWrites: 0,
   saves: [] as Save[],
 });
 
@@ -239,11 +244,18 @@ function installBridge() {
         }
         if (h.phase && /from "codex_entry_phases"/.test(sql)) {
           const gate = h.phaseReadGate;
-          if (gate) await (typeof gate === "function" ? gate() : gate);
-          return {
-            ok: true,
-            value: { rows: [columnsOf(codexEntryPhases, h.phase)] },
-          };
+          if (gate) {
+            await (typeof gate === "function" ? gate(args?.params) : gate);
+          }
+          const phases = h.phaseB ? [h.phase, h.phaseB] : [h.phase];
+          const rows = phases
+            .filter(
+              (p) =>
+                args?.params?.includes(p.entryId) ||
+                args?.params?.includes(p.id),
+            )
+            .map((p) => columnsOf(codexEntryPhases, p));
+          return { ok: true, value: { rows } };
         }
         if (!/from "codex_entries"/.test(sql)) {
           return { ok: true, value: { rows: [] } };
@@ -264,6 +276,7 @@ function installBridge() {
         args?.payload?.operation === "phase.update" &&
         h.phase
       ) {
+        h.phaseWrites++;
         if (
           h.failPhase ||
           (h.failField !== null && args.payload[h.failField] !== undefined)
@@ -277,17 +290,25 @@ function installBridge() {
           h.failHeld = false;
           return { ok: false, error: "disk is full" };
         }
-        const { summaryOverride, contentOverride, baseVersion } = args.payload;
-        const version = Number(h.phase.version);
+        const { phaseId, summaryOverride, contentOverride, baseVersion } =
+          args.payload;
+        const target = phaseId === h.phase.id ? "phase" : "phaseB";
+        const phase = h[target];
+        if (!phase || phase.id !== phaseId) throw new Error("unknown phase");
+        const version = Number(phase.version);
         if (Number(baseVersion) !== version) {
           return { ok: false, error: "phase version conflict" };
         }
-        h.phase = {
-          ...h.phase,
+        h[target] = {
+          ...phase,
           ...(summaryOverride !== undefined ? { summaryOverride } : {}),
           ...(contentOverride !== undefined ? { contentOverride } : {}),
           version: version + 1,
         };
+        // 書込みは届いたまま、返事だけを待たせる。
+        const reply = h.holdReply;
+        h.holdReply = null;
+        if (reply) await reply;
         return { ok: true, value: null };
       }
       if (cmd === "timelapse_append_batch") {
@@ -546,7 +567,9 @@ afterEach(async () => {
   h.failPhase = false;
   h.failHeld = false;
   h.phaseReadGate = null;
+  h.phaseWrites = 0;
   h.holdArrival = null;
+  h.holdReply = null;
   oldEntry.left = 0;
   reads.fail = false;
   await new Promise((resolve) => setTimeout(resolve, 80));
@@ -558,6 +581,7 @@ afterEach(async () => {
   useExternalWriteStore.setState({ conflicts: [] });
   useRenamePropagationStore.getState().close();
   h.phase = null;
+  h.phaseB = null;
   useTreeStore.setState({ activeSceneId: undefined });
   usePhaseStore.setState({ phasesByEntry: {} });
   useTabStore.setState({
@@ -642,7 +666,7 @@ function insertIgnoringReadOnly(view: View, text: string) {
 }
 
 /** 指定の項目に、いまの場面で有効な Phase（本文の上書きあり）を置く。 */
-function seedPhase(entryId: string) {
+function seedPhase(entryId: string, withB = false) {
   h.phase = {
     id: "phase-1",
     entryId,
@@ -655,19 +679,30 @@ function seedPhase(entryId: string) {
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
   };
+  const phases = [h.phase];
+  if (withB) {
+    h.phaseB = {
+      ...h.phase,
+      id: "phase-2",
+      anchorNodeId: "scene-2",
+      summaryOverride: "B0",
+      contentOverride: pmDoc("B0"),
+    };
+    phases.push(h.phaseB);
+  }
   useTreeStore.setState({ activeSceneId: "scene-1" });
   usePhaseStore.setState({
-    phasesByEntry: { [entryId]: [h.phase as unknown as CodexEntryPhase] },
-    sceneTimeIndex: buildSceneTimeIndex([
-      {
-        id: "scene-1",
+    phasesByEntry: { [entryId]: phases as unknown as CodexEntryPhase[] },
+    sceneTimeIndex: buildSceneTimeIndex(
+      phases.map((p, index) => ({
+        id: p.anchorNodeId,
         projectId: PROJECT_ID,
         parentId: null,
         nodeType: "scene",
-        sortOrder: "a0",
+        sortOrder: `a${index}`,
         storyTimeOrder: null,
-      } as never,
-    ]),
+      })) as never,
+    ),
     resolutionMode: "reading",
   });
 }
@@ -2954,6 +2989,88 @@ describe(
         .getState()
         .conflicts.map((conflict) => conflict.documentKey);
 
+    async function sharedPhaseBanner() {
+      const { a } = seed();
+      seedPhase(a);
+      const center = await openTab(a, "phase.");
+      const detail = await openDetail(a, "phase.", false);
+      await type(center.editor, "[C]");
+      await edit(detail, "summary");
+      changeOutside(a, "summary", "outside summary");
+      pushOther(a, "phase-1");
+      expect(conflictKeys()).toEqual([phaseKey(a)]);
+      return { a, detail, center, deliveries: keepMine.delivered.length };
+    }
+
+    it("保持の直送を終えた直後、中央の読み直しに届いた外の本文も再選択まで残す", async () => {
+      const { a, detail, center, deliveries } = await sharedPhaseBanner();
+      const read = gate();
+      h.phaseReadGate = () => {
+        if (keepMine.delivered.length === deliveries) return;
+        h.phaseReadGate = null;
+        return read.promise;
+      };
+      await act(async () => fireEvent.click(button(detail, "keep")!));
+      await waitFor(() => expect(h.phaseReadGate).toBeNull());
+      expect(stored("summary")).toBe("s0[S]");
+      h.phase = {
+        ...h.phase!,
+        version: 3,
+        contentOverride: pmDoc("late body"),
+      };
+      await act(async () => read.open());
+      await waitFor(() => expect(button(detail, "keep")?.disabled).toBe(false));
+      await act(async () => {
+        await expect(flushAllAutoSaves()).rejects.toThrow();
+      });
+      expect(stored("content")).toBe("late body");
+      expect(center.editor.getText()).toBe("phase.[C]");
+      expect(conflictKeys()).toEqual([phaseKey(a)]);
+    });
+
+    it.each([true, false])(
+      "共有の帯だけで保持した概要の直送中に版が進む（本文の変更: %s）",
+      async (bodyChanged) => {
+        const { a, detail, center, deliveries } = await sharedPhaseBanner();
+        const arrival = gate();
+        h.holdArrival = arrival.promise;
+        await act(async () => fireEvent.click(button(detail, "keep")!));
+        await waitFor(() => expect(h.holdArrival).toBeNull());
+        h.phase = {
+          ...h.phase!,
+          ...(bodyChanged ? { contentOverride: pmDoc("outside body") } : {}),
+          label: "outside label",
+          version: 2,
+        };
+        await act(async () => arrival.open());
+        await waitStored("summary", "s0[S]");
+        await waitFor(() =>
+          expect(button(detail, "keep")?.disabled).not.toBe(true),
+        );
+        await act(async () => {
+          if (bodyChanged) await expect(flushAllAutoSaves()).rejects.toThrow();
+          else await flushAllAutoSaves();
+        });
+        expect(stored("content")).toBe(
+          bodyChanged ? "outside body" : "phase.[C]",
+        );
+        expect(h.phase!.label).toBe("outside label");
+        expect(center.editor.getText()).toBe("phase.[C]");
+        expect(keepMine.delivered).toHaveLength(
+          deliveries + (bodyChanged ? 0 : 1),
+        );
+        expect(conflictKeys()).toEqual(bodyChanged ? [phaseKey(a)] : []);
+        if (bodyChanged) {
+          expect(
+            useEditorSessionStore.getState().isDocumentDirty(phaseKey(a)),
+          ).toBe(true);
+          await keepMineFrom(detail);
+          await act(async () => flushAllAutoSaves());
+          expect(stored("content")).toBe("phase.[C]");
+        }
+      },
+    );
+
     it.each([
       ["詳細欄だけの帯から", false],
       ["後から共有の帯も届いた時に", true],
@@ -3016,6 +3133,557 @@ describe(
       afterEach(() => {
         h.Ribbon = null;
       });
+
+      describe.each(phaseTable)("別の Phase の再予約：B の%s", (_, field) => {
+        const advance = (ms = 50) => act(() => vi.advanceTimersByTimeAsync(ms));
+        afterEach(() => {
+          vi.useRealTimers();
+        });
+
+        it.each([
+          ["別欄の予約拒否", "下書き"],
+          ["同欄の予約拒否", "下書き"],
+          ["同じ巡回", "下書き"],
+          ["同じ巡回・直接閉じる", "下書き"],
+          ["同じ巡回", "中央"],
+          ["同じ巡回", "詳細"],
+          ["同じ巡回・読取り失敗", "中央"],
+          ["同じ巡回・読取り失敗", "詳細"],
+          ["同じ巡回・一覧読取り失敗", "下書き"],
+          ["別欄の予約拒否・読取り失敗", "下書き"],
+          ["同じ巡回・読取り失敗・保持", "下書き"],
+          ["同じ巡回・読取り失敗・閉じ直し", "下書き"],
+        ])("%s → %sで A を再読み込み後に自動保存", async (path, source) => {
+          vi.useFakeTimers();
+          const { a } = seed();
+          seedPhase(a, true);
+          const keyA = phaseKey(a);
+          const keyB = { ...keyA, phaseId: "phase-2" };
+          const dirty = useEditorSessionStore.getState().isDocumentDirty;
+          let detail = reopen(a);
+          await advance();
+          const input = (f: Field, value: string) => {
+            act(() => {
+              if (f === "summary") {
+                fireEvent.change(summaryBox(detail), { target: { value } });
+              } else {
+                bodyEditor(detail).commands.setContent(
+                  JSON.parse(pmDoc(value)),
+                );
+              }
+            });
+            expect(shown(detail, f)).toBe(value);
+          };
+          const other = field === "summary" ? "content" : "summary";
+          const rejected = path.includes("予約拒否");
+          const failed = path.includes("読取り失敗");
+          const first = path.startsWith("別欄") ? other : field;
+          input(first, "捨てるA");
+          const outside = {
+            ...h.phase!,
+            [column(first)]: first === "summary" ? "外A" : pmDoc("外A"),
+            version: 1,
+          };
+          h.phase = outside;
+          if (rejected) await advance(3000);
+          expect(!!button(detail, "reload")).toBe(rejected);
+          act(() => useTreeStore.getState().setActiveScene("scene-2"));
+          await advance();
+          expect(shown(detail, field)).toBe("B0");
+          const lease = rejected
+            ? quiescence.acquireQuiescenceLease("window-close")
+            : null;
+          const admission = vi.spyOn(
+            quiescence,
+            "canScheduleQuiescenceMutation",
+          );
+          try {
+            input(field, "手元B");
+            expect(admission).toHaveReturnedWith(!rejected);
+          } finally {
+            admission.mockRestore();
+            lease?.release();
+          }
+          await advance(3000);
+          expect(conflictKeys()).toEqual([detailDraftKey(keyA)]);
+          expect(h.phaseWrites).toBe(0);
+          expect(dirty(keyB)).toBe(true);
+
+          // 詳細で両方を入力してから、中央を A に固定して共有の帯を出す。
+          let target = detail;
+          if (source !== "下書き") {
+            const center = render(
+              <EditorPane
+                nodeId={a}
+                contentType="codex"
+                groupIndex={0}
+                onFocus={() => {}}
+                phaseIdOverride="phase-1"
+              />,
+            );
+            await advance(200);
+            pushOther(a, "phase-1");
+            expect(button(center, "reload")).not.toBeNull();
+            if (source === "中央") target = center;
+          }
+          if (failed) {
+            const readId = path.includes("一覧") ? a : "phase-1";
+            h.phaseReadGate = (params) => {
+              if (!params?.includes(readId)) return;
+              h.phaseReadGate = null;
+              return Promise.reject(new Error("詳細の読取り失敗"));
+            };
+          }
+          await act(async () => fireEvent.click(button(target, "reload")!));
+          await advance();
+          expect(h.phaseReadGate).toBeNull();
+          expect(h.phaseWrites).toBe(0);
+          const keep = path.includes("保持");
+          if (failed) {
+            if (rejected) {
+              // 再選択待ちの A の空いていた欄を、B と一緒に送らない。
+              act(() => useTreeStore.getState().setActiveScene("scene-1"));
+              await advance();
+              expect(shown(detail, first)).toBe("捨てるA");
+              input(field, "Aの追記");
+              act(() => useTreeStore.getState().setActiveScene("scene-2"));
+            }
+            await advance(3000);
+            expect(conflictKeys()).toEqual([detailDraftKey(keyA)]);
+            expect(dirty(keyA)).toBe(true);
+            expect(h.phaseB!.version).toBe(0);
+            expect(h.phaseWrites).toBe(0);
+            expect(shown(detail, field)).toBe("手元B");
+            expect(dirty(keyB)).toBe(true);
+            if (path.includes("閉じ直し")) {
+              detail.unmount();
+              act(() => useTreeStore.getState().setActiveScene("scene-1"));
+              detail = reopen(a);
+              await advance();
+              expect(shown(detail, first)).toBe("捨てるA");
+              expect(button(detail, "reload")).not.toBeNull();
+              act(() => useTreeStore.getState().setActiveScene("scene-2"));
+              await advance(3000);
+              expect(shown(detail, field)).toBe("手元B");
+              expect(dirty(keyB)).toBe(true);
+            }
+            await act(async () => {
+              await expect(flushAllAutoSaves()).rejects.toThrow();
+            });
+            expect(h.phaseWrites).toBe(0);
+            await act(async () => {
+              fireEvent.click(button(detail, keep ? "keep" : "reload")!);
+            });
+            await advance();
+            expect(conflictKeys()).toEqual([]);
+            expect(h.phaseWrites).toBe(0);
+          }
+          await advance(3000);
+          expect(conflictKeys()).toEqual([]);
+          expect(dirty(keyA)).toBe(false);
+          expect(h.phaseB!.version).toBe(1);
+          expect(h.phaseB![column(field)]).toContain("手元B");
+          expect(h.phaseB![column(other)]).toBe(
+            other === "summary" ? "B0" : pmDoc("B0"),
+          );
+          expect(dirty(keyB)).toBe(false);
+          if (!path.includes("直接閉じる")) {
+            await act(async () => flushAllAutoSaves());
+          }
+          detail.unmount();
+          await advance(3000);
+          const again = reopen(a);
+          await advance(3000);
+          expect(shown(again, field)).toBe("手元B");
+          await act(async () => flushAllAutoSaves());
+          expect(conflictKeys()).toEqual([]);
+          if (keep) expect(stored(first)).toBe("捨てるA");
+          else expect(h.phase).toEqual(outside);
+          expect(h.phaseWrites).toBe(keep ? 2 : 1);
+        });
+      });
+
+      describe("時期の概要：中央を開いた時の保存と帯（実物の中央）", () => {
+        const advance = (ms = 50) => act(() => vi.advanceTimersByTimeAsync(ms));
+        afterEach(() => {
+          vi.useRealTimers();
+        });
+
+        /** 時期の概要の本文を持つ実物の中央（EditorPane）を立て、その editor を返す。 */
+        const mountCenter = (a: string) => {
+          const before = h.editors.length;
+          render(
+            <EditorPane
+              nodeId={a}
+              contentType="codex"
+              groupIndex={0}
+              onFocus={() => {}}
+              phaseIdOverride="phase-1"
+            />,
+          );
+          return () => h.editors[before] as TiptapEditor;
+        };
+        const centerText = (center: () => TiptapEditor) =>
+          center().state.doc.textContent;
+        const typeSummary = (view: View, value: string) => {
+          act(() => {
+            fireEvent.change(summaryBox(view), { target: { value } });
+          });
+        };
+        /** 外の変更：DB の時期の概要を書き換えて版を進める（知らせは別に出す）。 */
+        const outsideSummary = (text: string) => {
+          h.phase = {
+            ...h.phase!,
+            summaryOverride: text,
+            version: Number(h.phase!.version) + 1,
+          };
+        };
+        const press = async (view: View, which: "keep" | "reload") => {
+          const target = button(view, which);
+          expect(target).not.toBeNull();
+          await act(async () => {
+            fireEvent.click(target!);
+          });
+        };
+        const dirty = (a: string) =>
+          useEditorSessionStore.getState().isDocumentDirty(phaseKey(a));
+        const storedSummary = () => h.phase!.summaryOverride as string;
+        const storedBody = () => plainText(h.phase!.contentOverride as string);
+        /** 次の時期の読取り（項目の id の行）を 1 回だけ止める。止まった回数と解放を返す。 */
+        const holdNextPhaseRead = (a: string) => {
+          const held = gate();
+          let started = 0;
+          h.phaseReadGate = (params) => {
+            if (!params?.includes(a)) return;
+            started += 1;
+            h.phaseReadGate = null;
+            return held.promise;
+          };
+          return {
+            started: () => started,
+            release: () => act(async () => held.open()),
+          };
+        };
+
+        /** 項目の読取り（一覧）を、開くまで全部止める。止めた順に数え、開く順を選べるようにする。 */
+        const holdAllPhaseReads = (a: string) => {
+          const held: Array<() => void> = [];
+          h.phaseReadGate = (params) => {
+            if (!params?.includes(a)) return;
+            let open!: () => void;
+            const response = new Promise<void>((resolve) => {
+              open = resolve;
+            });
+            held.push(open);
+            return response;
+          };
+          return {
+            count: () => held.length,
+            openAllExcept: (keep: number) =>
+              act(async () => {
+                held.forEach((open, i) => {
+                  if (i !== keep) open();
+                });
+              }),
+            openAll: () =>
+              act(async () => {
+                held.forEach((open) => open());
+              }),
+            stop: () => {
+              h.phaseReadGate = null;
+            },
+          };
+        };
+
+        it("A1：送った X の返事の前に XY、返事の後に X へ戻し、外の変更を保持すると、画面の X を保存する", async () => {
+          vi.useFakeTimers();
+          const { a } = seed();
+          seedPhase(a);
+          const center = mountCenter(a);
+          await advance(200);
+          expect(centerText(center)).toBe("phase.");
+          const detail = reopen(a);
+          await advance();
+          const reply = gate();
+          typeSummary(detail, "X");
+          h.holdReply = reply.promise;
+          await advance(3000);
+          expect(storedSummary()).toBe("X");
+          typeSummary(detail, "XY");
+          await act(async () => reply.open());
+          await advance(50);
+          typeSummary(detail, "X");
+          outsideSummary("外の文");
+          pushOther(a, "phase-1");
+          await advance(5000);
+          await press(detail, "keep");
+          await advance(5000);
+          expect(shown(detail, "summary")).toBe("X");
+          expect(storedSummary()).toBe("X");
+          expect(conflictKeys()).toEqual([]);
+          expect(dirty(a)).toBe(false);
+          expect(centerText(center)).toBe("phase.");
+        });
+
+        it("A2：保存の後に XY を打ち、自動保存の前に X へ戻し、外の変更を保持すると、画面の X を保存する", async () => {
+          vi.useFakeTimers();
+          const { a } = seed();
+          seedPhase(a);
+          const center = mountCenter(a);
+          await advance(200);
+          expect(centerText(center)).toBe("phase.");
+          const detail = reopen(a);
+          await advance();
+          typeSummary(detail, "X");
+          await advance(3000);
+          expect(storedSummary()).toBe("X");
+          typeSummary(detail, "XY");
+          typeSummary(detail, "X");
+          outsideSummary("外の文");
+          pushOther(a, "phase-1");
+          await advance(5000);
+          await press(detail, "keep");
+          await advance(5000);
+          expect(shown(detail, "summary")).toBe("X");
+          expect(storedSummary()).toBe("X");
+          expect(conflictKeys()).toEqual([]);
+          expect(dirty(a)).toBe(false);
+          expect(centerText(center)).toBe("phase.");
+        });
+
+        it("B：保持の読取り中に閉じ直し、外れた読取りの後も、拒まれた下書きの帯を出し直して保持で保存する", async () => {
+          vi.useFakeTimers();
+          const { a } = seed();
+          seedPhase(a);
+          const center = mountCenter(a);
+          await advance(200);
+          expect(centerText(center)).toBe("phase.");
+          let detail = reopen(a);
+          await advance();
+          const draft = detailDraftKey(phaseKey(a));
+          outsideSummary("外の文");
+          typeSummary(detail, "手元の文");
+          await advance(3000);
+          expect(conflictKeys()).toEqual([draft]);
+
+          const kept = holdNextPhaseRead(a);
+          await press(detail, "keep");
+          await advance(50);
+          expect(kept.started()).toBe(1);
+          detail.unmount();
+
+          detail = reopen(a);
+          await advance(200);
+          expect(conflictKeys()).toEqual([draft]);
+
+          const reloaded = holdNextPhaseRead(a);
+          await press(detail, "reload");
+          await advance(50);
+          expect(reloaded.started()).toBe(1);
+          typeSummary(detail, "読む間の文");
+          await reloaded.release();
+          await kept.release();
+          await advance(200);
+
+          expect(conflictKeys()).toEqual([draft]);
+          await press(detail, "keep");
+          await advance(3000);
+          expect(storedSummary()).toBe("読む間の文");
+          expect(shown(detail, "summary")).toBe("読む間の文");
+          expect(conflictKeys()).toEqual([]);
+          expect(dirty(a)).toBe(false);
+          expect(centerText(center)).toBe("phase.");
+          expect(storedBody()).toBe("phase.");
+        });
+
+        it("T1：保持の読取りの途中で中央の読み直しが共有の鍵を外しても、保持が終わった後に下書きの帯を出し直さず、以後も自動保存する", async () => {
+          vi.useFakeTimers();
+          const { a } = seed();
+          seedPhase(a);
+          const center = mountCenter(a);
+          await advance(200);
+          expect(centerText(center)).toBe("phase.");
+          const detail = reopen(a);
+          await advance();
+          typeSummary(detail, "手元の文");
+          outsideSummary("外の文");
+          pushOther(a, "phase-1");
+          await advance(3000);
+          expect(conflictKeys()).toContainEqual(phaseKey(a));
+
+          const reads = holdAllPhaseReads(a);
+          await press(detail, "reload");
+          await advance(50);
+          const reloadReads = reads.count();
+          expect(reloadReads).toBeGreaterThan(0);
+          await press(detail, "keep");
+          await advance(50);
+          // 保持の読取りは、再読み込みの読取りの後に始まる。それ以外（中央の読取り）を先に返す。
+          await reads.openAllExcept(reloadReads);
+          await advance(200);
+          await reads.openAll();
+          reads.stop();
+          await advance(3000);
+
+          expect(shown(detail, "summary")).toBe("手元の文");
+          expect(storedSummary()).toBe("手元の文");
+          expect(conflictKeys()).toEqual([]);
+          expect(dirty(a)).toBe(false);
+          expect(centerText(center)).toBe("phase.");
+          typeSummary(detail, "手元の文・続き");
+          await advance(3000);
+          expect(storedSummary()).toBe("手元の文・続き");
+        });
+      });
+
+      async function centerReloadsFirst(fromCenter = false, fail = false) {
+        const { a, b } = seed();
+        seedPhase(a);
+        const center = await openTab(a, "phase.");
+        const detail = await openDetail(a, "phase.", false);
+        await type(center.editor, "[C]");
+        await edit(detail, "summary");
+        changeOutside(a, "content", "outside body");
+        pushOther(a, "phase-1");
+        const read = gate();
+        // 中央と詳細の一覧は通し、詳細が破棄前に ID で確かめる行だけを保留する。
+        h.phaseReadGate = (params) => {
+          if (!params?.includes("phase-1")) return;
+          h.phaseReadGate = null;
+          return read.promise.then(() => {
+            if (fail) throw new Error("詳細だけ読取り失敗");
+          });
+        };
+        await act(async () => {
+          fireEvent.click(button(fromCenter ? center.view : detail, "reload")!);
+        });
+        await waitFor(() => {
+          expect(h.phaseReadGate).toBeNull();
+          expect(center.editor.getText()).toBe("outside body");
+          expect(conflictKeys()).not.toContainEqual(phaseKey(a));
+        });
+        expect(
+          useEditorSessionStore.getState().isDocumentDirty(phaseKey(a)),
+        ).toBe(true);
+        const release = () => act(async () => read.open());
+        const checkStored = async (unresolved = false) => {
+          await act(async () => {
+            if (unresolved) await expect(flushAllAutoSaves()).rejects.toThrow();
+            else await flushAllAutoSaves();
+          });
+          expect(stored("content")).toBe("outside body");
+          expect(stored("summary")).toBe("s0");
+          expect(h.phaseWrites).toBe(0);
+        };
+        return { a, b, detail, release, checkStored };
+      }
+
+      it.each(["詳細", "中央"])(
+        "中央先行：%sから選んだ再読み込みの破棄対象を送らない",
+        async (source) => {
+          const { a, detail, release, checkStored } = await centerReloadsFirst(
+            source === "中央",
+          );
+          await release();
+          await sleep(1200);
+          await checkStored();
+          expect(conflictKeys()).toEqual([]);
+          expect(shown(detail, "summary")).toBe("s0");
+          expect(
+            useEditorSessionStore.getState().isDocumentDirty(phaseKey(a)),
+          ).toBe(false);
+          detail.unmount();
+          const again = await openDetail(a, "outside body", false);
+          await checkStored();
+          expect(shown(again, "summary")).toBe("s0");
+          await typeMore(again, "summary");
+          await act(async () => flushAllAutoSaves());
+          expect(stored("summary")).toBe("s0[N]");
+        },
+      );
+
+      it("中央先行：共有の帯が消えてプレビューへ移っても破棄を完了する", async () => {
+        const { a, detail, release, checkStored } = await centerReloadsFirst();
+        act(() => useCodexStore.getState().setPreviewPhase(a, "__base__"));
+        expect(summaryBox(detail)).toBeNull();
+        await release();
+        await checkStored();
+        expect(
+          useEditorSessionStore.getState().isDocumentDirty(phaseKey(a)),
+        ).toBe(false);
+        act(() => useCodexStore.getState().setPreviewPhase(a, null));
+        expect(shown(detail, "summary")).toBe("s0");
+        detail.unmount();
+        const again = await openDetail(a, "outside body", false);
+        expect(shown(again, "summary")).toBe("s0");
+        await checkStored();
+      });
+
+      it.each(["追記", "読取り失敗", "追記後に閉じる", "項目を切替"])(
+        "中央先行：読取り中の%sでは閉じ直しても再選択まで未保存",
+        async (path) => {
+          const failed = path === "読取り失敗";
+          const { a, b, detail, release, checkStored } =
+            await centerReloadsFirst(false, failed);
+          const changed = path.startsWith("追記");
+          if (changed) {
+            await typeMore(detail, "summary");
+            await sleep(1200);
+            await checkStored(true);
+          }
+          const early = path === "追記後に閉じる" || path === "項目を切替";
+          if (!early) {
+            await release();
+            expect(button(detail, "keep")).not.toBeNull();
+            await checkStored(true);
+          }
+          if (path === "項目を切替") {
+            detail.rerender(<CodexHost id={b} />);
+            await waitDetail(detail, "other.", true);
+            detail.rerender(<CodexHost id={a} />);
+          } else {
+            detail.rerender(<></>);
+            detail.rerender(<CodexHost id={a} />);
+          }
+          await waitDetail(detail, "outside body", false);
+          if (early) await release();
+          await checkStored(true);
+          const text = changed ? "s0[S][N]" : "s0[S]";
+          expect(shown(detail, "summary")).toBe(text);
+          expect(
+            useEditorSessionStore.getState().isDocumentDirty(phaseKey(a)),
+          ).toBe(true);
+          expect(button(detail, "keep")).not.toBeNull();
+          await keepMineFrom(detail);
+          await act(async () => flushAllAutoSaves());
+          expect(stored("summary")).toBe(text);
+          expect(stored("content")).toBe("outside body");
+          expect(conflictKeys()).toEqual([]);
+        },
+      );
+
+      it.each([true, false])(
+        "中央先行：遅い詳細の完了で同じ鍵の次の衝突と下書きを消さない（追記 %s）",
+        async (changed) => {
+          const { a, detail, release, checkStored } =
+            await centerReloadsFirst();
+          pushOther(a, "phase-1");
+          const next = useExternalWriteStore.getState().conflicts.at(-1);
+          if (changed) await typeMore(detail, "summary");
+          const text = shown(detail, "summary");
+          await release();
+          await checkStored(true);
+          expect(useExternalWriteStore.getState().conflicts).toContain(next);
+          expect(shown(detail, "summary")).toBe(text);
+          expect(
+            useEditorSessionStore.getState().isDocumentDirty(phaseKey(a)),
+          ).toBe(true);
+          detail.unmount();
+          const again = await openDetail(a, "outside body", false);
+          expect(shown(again, "summary")).toBe(text);
+          await checkStored(true);
+        },
+      );
 
       async function rejectSummary(
         a: string,
