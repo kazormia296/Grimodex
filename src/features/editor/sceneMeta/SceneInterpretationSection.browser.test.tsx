@@ -30,6 +30,7 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { SceneInterpretationSection } from "./SceneInterpretationSection";
 
 const list = vi.fn();
+const listEvents = vi.fn();
 const approve = vi.fn();
 const apply = vi.fn();
 
@@ -55,9 +56,15 @@ vi.mock("@/features/chronicle/extraction/chronicleProposalActions", () => ({
   })),
   resolveChronicleProposalDuplicate: vi.fn(),
 }));
+// Only what the panel calls: the real module would pull the db client into the
+// first load of the lazy panel.
+vi.mock("@/features/chronicle/api", () => ({
+  listEvents: (...args: unknown[]) => listEvents(...args),
+}));
 
 beforeEach(() => {
   list.mockReset();
+  listEvents.mockReset();
   approve.mockReset();
   apply.mockReset();
   publishCurrentProjectId("proj");
@@ -90,6 +97,7 @@ function longItem(proposalId: string): SceneProposalItem {
     sourceState: "stale",
     chronicleState: "not-applied",
     probableDuplicate: "probable",
+    existingEvents: [],
     relatedUse: {
       likely: false,
       reasons: ["scope-unresolved", "scope-unsupported", "source-stale"],
@@ -311,6 +319,114 @@ describe("SceneInterpretationSection — 狭い幅での収まり (幾何 invari
       );
       expect(focused).toHaveFocus();
       expectFits();
+    },
+  );
+});
+
+describe("SceneInterpretationSection — 年表の候補の行の収まり（U4a）", () => {
+  function candidateItem(
+    proposalId: string,
+    over: Record<string, unknown>,
+  ): SceneProposalItem {
+    return {
+      ...longItem(proposalId),
+      rejectedBy: null,
+      removedVia: null,
+      rejectedAt: null,
+      reapproval: { available: false, reason: null },
+      ...over,
+    } as unknown as SceneProposalItem;
+  }
+  // The second card has no duplicate note, so its sentence is the heading.
+  const CANDIDATE_PAGE: SceneProposalPage = {
+    items: [
+      candidateItem("c1", {
+        existingEvents: [
+          { eventId: "e1", reasons: ["same-title", "previously-different"] },
+          { eventId: "e2", reasons: ["same-quote"] },
+        ],
+      }),
+      candidateItem("c2", {
+        probableDuplicate: "none",
+        existingEvents: [
+          { eventId: "e3", reasons: ["previously-same"] },
+          { eventId: "missing", reasons: ["same-title"] },
+        ],
+      }),
+    ],
+    nextCursor: null,
+    limit: 20,
+  };
+  const CANDIDATE_EVENTS = [
+    {
+      id: "e1",
+      title: `${LONG_WORD} 転校生が来て、教室の空気が一変する場面の長い題`,
+    },
+    { id: "e2", title: "" },
+    { id: "e3", title: LONG_WORD },
+  ];
+
+  it.each(
+    [82, 320].flatMap((width) =>
+      (["ja", "en"] as const).map((language) => [width, language] as const),
+    ),
+  )(
+    "幅 %ipx (%s) で、年表の候補の行が幅の外へはみ出さない",
+    async (width, language) => {
+      await act(async () => {
+        await i18next.changeLanguage(language);
+      });
+      list.mockResolvedValue(CANDIDATE_PAGE);
+      listEvents.mockResolvedValue(CANDIDATE_EVENTS);
+      render(
+        <div data-testid="box" style={{ width, overflow: "visible" }}>
+          <SceneInterpretationSection
+            projectId="proj"
+            sceneId="s1"
+            sceneTitleOf={sceneTitleOf}
+          />
+        </div>,
+      );
+      fireEvent.click(
+        screen.getByRole("button", {
+          name:
+            language === "ja"
+              ? /この場面の解釈/
+              : /Interpretations of this scene/i,
+        }),
+      );
+      await screen.findAllByTestId("scene-interpretation-card");
+      const rows = await screen.findAllByTestId(
+        "scene-interpretation-candidate",
+      );
+      expect(rows).toHaveLength(3);
+      const box = screen.getByTestId("box");
+      // 開く動き（高さと不透明度）が終わってから測る。
+      await waitFor(() => {
+        const cards = screen.getAllByTestId("scene-interpretation-card");
+        expect(cards[0].getBoundingClientRect().height).toBeGreaterThan(0);
+        expect(
+          getComputedStyle(screen.getByTestId("scene-interpretation-section"))
+            .opacity,
+        ).toBe("1");
+      });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+
+      const bound = box.getBoundingClientRect();
+      expect(bound.width).toBeGreaterThan(0);
+      expect(rows[0].getBoundingClientRect().width).toBeGreaterThan(0);
+      const overflowing: string[] = [];
+      for (const element of box.querySelectorAll<HTMLElement>("*")) {
+        const rect = element.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+        if (rect.right > bound.right + 1 || rect.left < bound.left - 1) {
+          overflowing.push(
+            `${element.tagName.toLowerCase()} "${(element.textContent ?? "").slice(0, 24)}" ${Math.round(rect.left - bound.left)}..${Math.round(rect.right - bound.left)} / ${Math.round(bound.width)}`,
+          );
+        }
+      }
+      expect(overflowing, overflowing.join("\n")).toEqual([]);
+      expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth + 1);
     },
   );
 });

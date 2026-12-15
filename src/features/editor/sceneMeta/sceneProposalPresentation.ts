@@ -1,4 +1,5 @@
 import type {
+  ChronicleEventHint,
   SceneProposalChronicleState,
   SceneProposalDuplicateSuspicion,
   SceneProposalItem,
@@ -179,6 +180,36 @@ export function relatedUseNote(
       lookup(RELATED_REASON, reason, t, UNKNOWN_STATE),
     ),
   };
+}
+
+/**
+ * U4a（利用者が決めた文、問375）: why a chronicle event may be the same as the
+ * proposal. The wording is fixed; an unknown code reads as "不明".
+ */
+const EVENT_REASON: Readonly<
+  Record<ChronicleEventHint["reasons"][number], readonly [string, string]>
+> = {
+  "same-title": [`${PREFIX}.eventReason.sameTitle`, "同じ題"],
+  "same-imported-title": [
+    `${PREFIX}.eventReason.sameImportedTitle`,
+    "取り込んだ時の題と同じ",
+  ],
+  "same-quote": [`${PREFIX}.eventReason.sameQuote`, "同じ引用"],
+  "previously-same": [
+    `${PREFIX}.eventReason.previouslySame`,
+    "前に『同じ』と答えた",
+  ],
+  "previously-different": [
+    `${PREFIX}.eventReason.previouslyDifferent`,
+    "前に違うと答えた",
+  ],
+};
+
+export function eventReasonText(
+  reason: ChronicleEventHint["reasons"][number],
+  t: InterpretationTranslate,
+): string {
+  return lookup(EVENT_REASON, reason, t, UNKNOWN_STATE);
 }
 
 /**
