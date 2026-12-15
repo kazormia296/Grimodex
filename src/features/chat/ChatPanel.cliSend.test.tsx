@@ -480,3 +480,105 @@ it.each(["変更", "送信"])(
     expect(readChatInputDraft(key)).toBeNull();
   },
 );
+
+it("CLI の失敗の通知が受付より先に届き、保存値が欄の文と違う回", async () => {
+  vi.mocked(cliApi.sendCliChatStream).mockImplementationOnce(
+    async (_, __, callbacks) => {
+      callbacks.onError("ENOENT");
+      throw new Error("ENOENT");
+    },
+  );
+  render(<ChatPanel />);
+  const input = screen.getByRole("textbox") as HTMLElement & { editor: Editor };
+  const editor = input.editor;
+  act(() => {
+    editor.commands.insertContent("質問");
+  });
+  fireEvent.blur(input);
+  act(() => {
+    editor.commands.insertContent("A");
+  });
+  expect(readChatInputDraft(key)?.doc).not.toEqual(editor.getJSON());
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("chat-send"));
+  });
+  expect(state().messages).toEqual(history);
+  expect(editor.getText()).toBe("質問A");
+  await act(async () => {
+    editor.commands.keyboardShortcut("Enter");
+  });
+  const prompt = vi.mocked(cliApi.sendCliChatStream).mock.calls[1][0].prompt;
+  expect(prompt.split("質問A")).toHaveLength(2);
+  await act(async () => {
+    vi.mocked(cliApi.sendCliChatStream).mock.calls[1][2].onError("ENOENT");
+  });
+});
+
+it("CLI の 429 の上限で終わる回で、待つ間に入力欄へ新しい文を打った時", async () => {
+  let rejectFirst!: (error: Error) => void;
+  vi.mocked(cliApi.sendCliChatStream)
+    .mockImplementationOnce(
+      () =>
+        new Promise<() => void>((_, reject) => {
+          rejectFirst = reject;
+        }),
+    )
+    .mockRejectedValue(new Error("429"));
+  const { editor } = await submit();
+  expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
+  vi.useFakeTimers();
+  await act(async () => {
+    rejectFirst(new Error("429"));
+  });
+  expect(editor.isEmpty).toBe(true);
+  expect(state().messages).toEqual(history);
+  act(() => {
+    editor.commands.insertContent("質問B");
+  });
+  for (let attempt = 0; attempt < 3; ++attempt) {
+    await vi.advanceTimersByTimeAsync(10_000);
+  }
+  expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(4);
+  expect(state().messages).toEqual(history);
+  expect(editor.getText()).toBe("質問B");
+  vi.useRealTimers();
+  vi.mocked(cliApi.sendCliChatStream).mockResolvedValue(() => {});
+  await act(async () => {
+    editor.commands.keyboardShortcut("Enter");
+  });
+  const prompt = vi.mocked(cliApi.sendCliChatStream).mock.calls[4][0].prompt;
+  expect(prompt).toContain("質問B");
+  expect(prompt).not.toContain("質問A");
+  await act(async () => {
+    vi.mocked(cliApi.sendCliChatStream).mock.calls[4][2].onError("ENOENT");
+  });
+});
+
+it("CLI の失敗の後に会話が替わり、元の会話に下書きがあって中断する回", async () => {
+  let rejectTransport!: (error: Error) => void;
+  vi.mocked(cliApi.sendCliChatStream).mockImplementationOnce(
+    () =>
+      new Promise<() => void>((_, reject) => {
+        rejectTransport = reject;
+      }),
+  );
+  const { input, editor } = await submit();
+  const storedText = () =>
+    readChatInputDraft(key)?.doc.content?.[0].content?.[0].text;
+  act(() => {
+    editor.commands.setContent("質問B");
+  });
+  fireEvent.blur(input);
+  expect(storedText()).toBe("質問B");
+  act(() => useChatStore.setState({ activeSessionId: "s2" }));
+  act(() => {
+    editor.commands.setContent("質問C");
+  });
+  expect(state().messages).toHaveLength(4);
+  await act(async () => {
+    rejectTransport(new Error("ENOENT"));
+  });
+  expect(state().messages).toEqual(history);
+  expect(editor.getText()).toBe("質問C");
+  expect(storedText()).toBe("質問B");
+});
