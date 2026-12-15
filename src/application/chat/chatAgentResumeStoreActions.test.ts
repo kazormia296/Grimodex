@@ -1535,6 +1535,44 @@ it.each(["completed", "provider_error"])(
   },
 );
 
+it("再開時の文脈の照合結果を返答行と記録で確認する", async () => {
+  claimBatch(
+    agentResumeBatch({ phase: "awaiting_response", turns: [] }),
+    resumingMark,
+  );
+  const { chat, resume } = await setup();
+  const { ContextPlanningError } =
+    await import("@/features/chat/context/chatContextPlanner");
+  const { assertCodexContextModes, toCodexContextIndexEntry } =
+    await import("@/features/chat/context/sources/codexContextIndex");
+  const { default: i18next } = await import("@/lib/i18n");
+  const entry = toCodexContextIndexEntry({
+    id: "a",
+    contextMode: "always",
+  } as never);
+  mocks.prepare.mockImplementationOnce(async () => {
+    try {
+      assertCodexContextModes(new Map([[entry.id, entry]]), [
+        { ...entry, contextMode: "hidden" },
+      ]);
+    } catch (cause) {
+      throw new ContextPlanningError([
+        { severity: "fatal", source: "scene", message: "fetch timeout", cause },
+      ]);
+    }
+  });
+  await resume!();
+  expect(mocks.send).not.toHaveBeenCalled();
+  expect(JSON.parse(storedReply().metadata!)).toMatchObject({
+    runtime_error: i18next.t("common.error"),
+  });
+  expect(chat.getState().messages).toContainEqual(storedReply());
+  expect(notificationRequests().at(-1)).toMatchObject({
+    event: "closed",
+    word: "provider_error",
+  });
+});
+
 it.each(["", "保存済みの本文"])(
   "provider_error で本文 %j を保持し再開印を残さない",
   async (content) => {
