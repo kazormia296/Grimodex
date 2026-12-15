@@ -13,6 +13,31 @@ function hasHydratedScene(sceneId: string): boolean {
   );
 }
 
+/** 保存の失敗では保存前の列へ戻し、待ちの間に増えた行は末尾に残す。 */
+export function revertGridBeat(
+  sceneId: string,
+  beatId: string,
+  prevBeats: UnplacedBeat[],
+): void {
+  const current: unknown = useUnplacedBeatsStore.getState().sceneBeats[sceneId];
+  // 作品の切替で置き場を消した後は、戻す先が無い。
+  if (current === undefined) return;
+  const known = new Set(prevBeats.map((beat) => beat.id)).add(beatId);
+  const added = Array.isArray(current)
+    ? (current as UnplacedBeat[]).filter(
+        (beat) =>
+          beat?.id &&
+          !known.has(beat.id) &&
+          // 表示を作れない行は残さない（受け手が戻しの中で投げ、保存の例外を覆う）。
+          Array.isArray(beat.content) &&
+          beat.content.every(Boolean),
+      )
+    : [];
+  useUnplacedBeatsStore
+    .getState()
+    .setBeats(sceneId, added.length ? [...prevBeats, ...added] : prevBeats);
+}
+
 /**
  * Resolve the full Beat aggregate before opening Grid's local add editor.
  *
@@ -82,6 +107,9 @@ export async function saveUnplacedBeatDraftFromGrid(
     const prevBeats = store.getBeats(sceneId);
     const trimmed = text.trim();
     const existing = prevBeats.find((beat) => beat.id === beatId);
+    if (prevBeats.filter((beat) => beat.id === beatId).length > 1) {
+      throw new Error(`Grid Beat edit target is unavailable: ${beatId}`);
+    }
 
     if (!trimmed) {
       if (!existing) return;
@@ -112,7 +140,7 @@ export async function saveUnplacedBeatDraftFromGrid(
           baseVersion: writeSnapshot.baseVersion,
         }));
     } catch (error) {
-      store.setBeats(sceneId, prevBeats);
+      revertGridBeat(sceneId, beatId, prevBeats);
       throw error;
     }
     handOffSceneVersion(sceneId, {
