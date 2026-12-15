@@ -1,9 +1,12 @@
-//! `codex_state_changes` v56 の行変換と、呼び手の取引内での同一性の照合。
+//! `codex_state_changes` v56 の行変換、呼び手の取引内での同一性の照合、項目内の履歴の読取り（未接続）。
 
+use crate::chronicle_read::map_live_scenes;
 use grimodex_core::state_change::{
     valid_state_id, InvalidStateChange, Occurrence, StateChange, StateValue,
 };
+use rusqlite::types::ValueRef;
 use rusqlite::{params, OptionalExtension, Transaction};
+use std::collections::HashMap;
 
 const MAX_STATE_JSON_BYTES: usize = 64 * 1024;
 
@@ -121,6 +124,8 @@ impl From<rusqlite::Error> for IdentityError {
 }
 
 /// 検証済みの観測を取込済みの履歴と照合する。途中の一致だけでは確定しない。
+/// 一意な完全一致でも、その変化のどの出現（初出・別名）も属性・場面・引用の 3 つがそろって一致する
+/// 出現を区別札の違う別の変化と持つなら、候補をすべて返して選択を求める。
 fn identify_change(
     tx: &Transaction<'_>,
     project_id: &str,
@@ -129,87 +134,63 @@ fn identify_change(
     before: &StateValue,
     after: &StateValue,
 ) -> Result<Identity, IdentityError> {
-    let belongs: bool = tx
-        .query_row(
-            "SELECT project_id = ?2 FROM codex_entries WHERE id = ?1",
-            [entry_id, project_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or(IdentityError::MissingEntry)?;
-    if !belongs {
-        return Err(IdentityError::WrongProject);
-    }
-
-    let mut query = tx.prepare(
-        "SELECT change_id, entry_id, occurrence_key, version, state_json
-         FROM codex_state_changes WHERE entry_id = ?1 AND occurrence_key >= ?2
-         ORDER BY occurrence_key LIMIT ?3 OFFSET ?4",
-    )?;
-    let mut cursor = None::<String>;
+    entry_in_project(tx, project_id, entry_id)?;
     let mut candidates = Vec::new();
-    let mut exact = None;
+    let mut exact: Option<Exact> = None;
     let mut ambiguous = false;
-    loop {
-        // 初回は壊れた空キーも読む。次からは一意な前ページ末尾の1行だけを飛ばす。
-        let mut rows = query.query(params![
-            entry_id,
-            cursor.as_deref().unwrap_or_default(),
-            PAGE_SIZE,
-            cursor.is_some()
-        ])?;
-        let mut count = 0;
-        while let Some(row) = rows.next()? {
-            count += 1;
-            let raw = StateChangeRow {
-                change_id: row.get(0)?,
-                entry_id: row.get(1)?,
-                occurrence_key: row.get(2)?,
-                version: row.get(3)?,
-                state_json: row.get(4)?,
-            };
-            if count == PAGE_SIZE {
-                cursor = Some(raw.occurrence_key.clone());
+    scan_entry_rows::<IdentityError, _>(tx, entry_id, |raw| {
+        let entry = raw
+            .into_entry(entry_id)
+            .map_err(|_| IdentityError::Unknown)?;
+        let state = entry.state;
+        if state.first.facet_key != observed.facet_key {
+            return Ok(());
+        }
+        let same_values = state.before == *before && state.after == *after;
+        let mut related = same_values;
+        for known in std::iter::once(&state.first).chain(&state.aliases) {
+            let scene = known.scene_id == observed.scene_id;
+            let quote = known.quote_digest == observed.quote_digest;
+            related |= scene || quote;
+            if known == observed {
+                ambiguous |= exact.is_some();
+                exact = Some(Exact {
+                    index: candidates.len(),
+                    same_values,
+                    occurrences: occurrences_of(&state),
+                });
+            } else if scene && quote {
+                // 同所の別件は、他に完全一致があっても選択を要する。
+                ambiguous = true;
             }
-            let entry = StateHistoryEntry::try_from(raw).map_err(|_| IdentityError::Unknown)?;
-            let state = entry.state;
-            if state.first.facet_key != observed.facet_key {
-                continue;
-            }
-            let same_values = state.before == *before && state.after == *after;
-            let mut related = same_values;
-            for known in std::iter::once(&state.first).chain(&state.aliases) {
-                let scene = known.scene_id == observed.scene_id;
-                let quote = known.quote_digest == observed.quote_digest;
-                related |= scene || quote;
-                if known == observed {
-                    ambiguous |= exact.is_some();
-                    exact = Some((candidates.len(), same_values));
-                } else if scene && quote {
-                    // 同所の別件は、他に完全一致があっても選択を要する。
-                    ambiguous = true;
+        }
+        if related {
+            candidates.push(ChangeRef {
+                change_id: entry.change_id,
+                version: entry.version,
+                deleted: state.deleted,
+            });
+        }
+        Ok(())
+    })?;
+    if let Some(found) = exact.filter(|_| !ambiguous) {
+        // 組の別件がいれば、初出か別名かにかかわらず、削除の扱いより先に選択を求める。
+        let partners = partners_of(tx, entry_id, &found.occurrences)?;
+        if !partners.is_empty() {
+            for partner in partners {
+                if !candidates.iter().any(|c| c.change_id == partner.change_id) {
+                    candidates.push(partner);
                 }
             }
-            if related {
-                candidates.push(ChangeRef {
-                    change_id: entry.change_id,
-                    version: entry.version,
-                    deleted: state.deleted,
-                });
-            }
+            return Ok(Identity::Choice(candidates));
         }
-        if count < PAGE_SIZE {
-            break;
-        }
-    }
-    if let Some((index, same_values)) = exact.filter(|_| !ambiguous) {
-        let change = candidates.swap_remove(index);
+        let change = candidates.swap_remove(found.index);
         return Ok(if change.deleted {
             Identity::Deleted(change)
         } else {
             Identity::Same {
                 change,
-                same_values,
+                same_values: found.same_values,
             }
         });
     }
@@ -218,6 +199,406 @@ fn identify_change(
     } else {
         Identity::Choice(candidates)
     })
+}
+
+/// 完全一致した変化。組にいる別件を探すための全出現を持つ。
+struct Exact {
+    index: usize,
+    same_values: bool,
+    occurrences: Vec<Occurrence>,
+}
+
+fn occurrences_of(state: &StateChange) -> Vec<Occurrence> {
+    std::iter::once(&state.first)
+        .chain(&state.aliases)
+        .cloned()
+        .collect()
+}
+
+/// 区別札が違い、属性・場面・引用の 3 つがそろって一致する出現を持つ別の変化（組の別件）。
+fn partners_of(
+    tx: &Transaction<'_>,
+    entry_id: &str,
+    occurrences: &[Occurrence],
+) -> Result<Vec<ChangeRef>, IdentityError> {
+    let Some(matched) = occurrences.first() else {
+        return Ok(Vec::new());
+    };
+    let mut partners = Vec::new();
+    scan_entry_rows::<IdentityError, _>(tx, entry_id, |raw| {
+        let entry = raw
+            .into_entry(entry_id)
+            .map_err(|_| IdentityError::Unknown)?;
+        if entry.state.first.discriminator == matched.discriminator {
+            return Ok(());
+        }
+        let shares_location = std::iter::once(&entry.state.first)
+            .chain(&entry.state.aliases)
+            .any(|known| {
+                occurrences.iter().any(|own| {
+                    known.facet_key == own.facet_key
+                        && known.scene_id == own.scene_id
+                        && known.quote_digest == own.quote_digest
+                })
+            });
+        if shares_location {
+            partners.push(ChangeRef {
+                change_id: entry.change_id,
+                version: entry.version,
+                deleted: entry.state.deleted,
+            });
+        }
+        Ok(())
+    })?;
+    Ok(partners)
+}
+
+fn entry_in_project(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    entry_id: &str,
+) -> Result<(), IdentityError> {
+    let belongs: bool = tx
+        .query_row(
+            "SELECT project_id = ?2 FROM codex_entries WHERE id = ?1",
+            [entry_id, project_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(IdentityError::MissingEntry)?;
+    if belongs {
+        Ok(())
+    } else {
+        Err(IdentityError::WrongProject)
+    }
+}
+
+/// 項目の 1 行を保存型のまま読んだもの。番号と状態は TEXT のときだけ値を持つ。
+/// 鍵は並びの比較に使うので、TEXT でなければ読み取り自体を失敗させる。
+struct RawRow {
+    change_id: Option<Vec<u8>>,
+    occurrence_key: Vec<u8>,
+    version: Option<i64>,
+    state_json: Option<Vec<u8>>,
+}
+
+impl RawRow {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            change_id: text_of(row.get_ref(0)?),
+            occurrence_key: occurrence_key_of(row)?,
+            version: row.get_ref(2)?.as_i64().ok(),
+            state_json: text_of(row.get_ref(3)?),
+        })
+    }
+
+    /// 番号が UTF-8 の文字列でなければ None（TEXT でない場合も None）。
+    fn change_id_text(&self) -> Option<String> {
+        String::from_utf8(self.change_id.clone()?).ok()
+    }
+
+    fn into_entry(self, entry_id: &str) -> Result<StateHistoryEntry, InvalidStateChange> {
+        let row = StateChangeRow {
+            change_id: String::from_utf8(self.change_id.ok_or(InvalidStateChange)?)
+                .map_err(|_| InvalidStateChange)?,
+            entry_id: entry_id.into(),
+            occurrence_key: String::from_utf8(self.occurrence_key)
+                .map_err(|_| InvalidStateChange)?,
+            version: self.version.ok_or(InvalidStateChange)?,
+            state_json: String::from_utf8(self.state_json.ok_or(InvalidStateChange)?)
+                .map_err(|_| InvalidStateChange)?,
+        };
+        StateHistoryEntry::try_from(row)
+    }
+}
+
+/// TEXT の値だけを取る。BLOB・NULL・数値は None（拒むか、読めない行にするかは呼び出し元が決める）。
+fn text_of(value: ValueRef<'_>) -> Option<Vec<u8>> {
+    match value {
+        ValueRef::Text(bytes) => Some(bytes.to_vec()),
+        _ => None,
+    }
+}
+
+/// 並びの鍵は TEXT でなければ読まない。BLOB は TEXT より後ろに並び、頁の境目で行を重ねて拾うため。
+fn occurrence_key_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<u8>> {
+    match row.get_ref(1)? {
+        ValueRef::Text(bytes) => Ok(bytes.to_vec()),
+        other => Err(rusqlite::Error::InvalidColumnType(
+            1,
+            "occurrence_key".into(),
+            other.data_type(),
+        )),
+    }
+}
+
+/// 項目の全行を occurrence_key の順に頁ごとに読み、1 行ずつ `visit` に渡す。
+/// 頁の境目では前の頁の末尾の鍵から続けるので、行を取りこぼさず、重複もしない。
+fn scan_entry_rows<E, F>(tx: &Transaction<'_>, entry_id: &str, mut visit: F) -> Result<(), E>
+where
+    E: From<rusqlite::Error>,
+    F: FnMut(RawRow) -> Result<(), E>,
+{
+    // 鍵は文字列の比較で読む。バイト列のままでも、UTF-8 でない鍵の行を飛ばさない。
+    let mut query = tx.prepare(
+        "SELECT change_id, occurrence_key, version, state_json
+         FROM codex_state_changes WHERE entry_id = ?1
+            AND occurrence_key >= CAST(?2 AS TEXT)
+         ORDER BY occurrence_key LIMIT ?3 OFFSET ?4",
+    )?;
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        // 初回は空の鍵から読む（壊れた空キーも読む）。次からは前頁の末尾の 1 行を飛ばす。
+        let mut rows = query.query(params![
+            entry_id,
+            after.as_deref().unwrap_or_default(),
+            PAGE_SIZE,
+            after.is_some()
+        ])?;
+        let mut count = 0;
+        let mut last = None;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            let raw = RawRow::read(row)?;
+            if count == PAGE_SIZE {
+                last = Some(raw.occurrence_key.clone());
+            }
+            visit(raw)?;
+        }
+        if count < PAGE_SIZE {
+            return Ok(());
+        }
+        after = last;
+    }
+}
+
+/// 項目の変化を 1 頁読んだ結果。読み取りだけで、呼び出し元は未接続。
+#[derive(Debug, PartialEq, Eq)]
+struct HistoryPage {
+    items: Vec<HistoryItem>,
+    next: Option<HistoryCursor>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HistoryItem {
+    Change {
+        entry: Box<StateHistoryEntry>,
+        placement: Placement,
+    },
+    /// 読めない行。番号だけ返し、値や引用は返さない。
+    Unreadable { change_id: String },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Placement {
+    /// 現在の根拠の場面が読む順にあり、その順位（0 始まり）。
+    InReadingOrder(usize),
+    /// 場面が読む順にない（消えた・しまった）。同じ属性の中で読む順の後ろに置く。
+    OutsideReadingOrder,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistoryCursor {
+    project_id: String,
+    entry_id: String,
+    position: Position,
+}
+
+/// 続きの位置。場面は ID で持ち、順位は呼び出しごとに読む順から引き直す。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Position {
+    Placed {
+        facet_key: String,
+        scene_id: String,
+        start_utf16: u32,
+        change_id: String,
+    },
+    Unreadable {
+        change_id: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HistoryReadError {
+    MissingEntry,
+    WrongProject,
+    InvalidCursor,
+    Unknown,
+}
+
+/// 件数の下限と上限。範囲外の指定は両端に丸める。
+const MIN_PAGE_LIMIT: usize = 1;
+const MAX_PAGE_LIMIT: usize = 100;
+
+/// 生きている場面の読む順（場面 ID → 順位）。
+type SceneRanks = HashMap<String, usize>;
+
+impl From<IdentityError> for HistoryReadError {
+    fn from(error: IdentityError) -> Self {
+        match error {
+            IdentityError::MissingEntry => Self::MissingEntry,
+            IdentityError::WrongProject => Self::WrongProject,
+            IdentityError::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for HistoryReadError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Unknown
+    }
+}
+
+/// 並びの鍵の場面の部分。読む順にあれば順位、なければ場面 ID で後ろに並べる。
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Slot {
+    InReadingOrder { rank: usize, start_utf16: u32 },
+    OutsideReadingOrder { scene_id: String, start_utf16: u32 },
+}
+
+/// 並びの鍵。属性 → 場面（読む順）→ 場面内の位置 → 番号。読めない行は全体の最後。
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey {
+    Placed {
+        facet_key: String,
+        slot: Slot,
+        change_id: String,
+    },
+    Unreadable {
+        change_id: String,
+    },
+}
+
+impl Position {
+    /// 鍵は呼び出しごとに読む順から作る。続きの位置も同じ方法で比べる。
+    fn sort_key(&self, ranks: &SceneRanks) -> SortKey {
+        match self {
+            Self::Placed {
+                facet_key,
+                scene_id,
+                start_utf16,
+                change_id,
+            } => {
+                let slot = match ranks.get(scene_id.as_str()) {
+                    Some(&rank) => Slot::InReadingOrder {
+                        rank,
+                        start_utf16: *start_utf16,
+                    },
+                    None => Slot::OutsideReadingOrder {
+                        scene_id: scene_id.clone(),
+                        start_utf16: *start_utf16,
+                    },
+                };
+                SortKey::Placed {
+                    facet_key: facet_key.clone(),
+                    slot,
+                    change_id: change_id.clone(),
+                }
+            }
+            Self::Unreadable { change_id } => SortKey::Unreadable {
+                change_id: change_id.clone(),
+            },
+        }
+    }
+}
+
+/// 現在の根拠（current_index が指す初出か別名）。
+fn current_evidence(state: &StateChange) -> Result<&Occurrence, InvalidStateChange> {
+    match usize::from(state.current_index) {
+        0 => Ok(&state.first),
+        index => state.aliases.get(index - 1).ok_or(InvalidStateChange),
+    }
+}
+
+/// 生きている場面の読む順。`map_live_scenes` の順をそのまま使う。
+fn scene_ranks(tx: &Transaction<'_>, project_id: &str) -> Result<SceneRanks, HistoryReadError> {
+    let order = map_live_scenes(tx, project_id, |row| row.get::<_, String>(0))
+        .map_err(|_| HistoryReadError::Unknown)?;
+    let mut ranks = HashMap::with_capacity(order.len());
+    for (rank, scene_id) in order.into_iter().enumerate() {
+        ranks.entry(scene_id).or_insert(rank);
+    }
+    Ok(ranks)
+}
+
+/// 項目の変化を、属性 → 読む順 → 場面内の位置 → 番号の順に 1 頁読む（読み取りだけ）。
+/// 件数は 1〜100 に丸める。続きは前の頁の末尾の位置より後から読む。
+fn read_history_page(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    entry_id: &str,
+    include_deleted: bool,
+    cursor: Option<&HistoryCursor>,
+    limit: usize,
+) -> Result<HistoryPage, HistoryReadError> {
+    entry_in_project(tx, project_id, entry_id)?;
+    if cursor.is_some_and(|c| c.project_id != project_id || c.entry_id != entry_id) {
+        return Err(HistoryReadError::InvalidCursor);
+    }
+    let limit = limit.clamp(MIN_PAGE_LIMIT, MAX_PAGE_LIMIT);
+    let ranks = scene_ranks(tx, project_id)?;
+    let mut rows: Vec<(SortKey, Position, HistoryItem)> = Vec::new();
+    scan_entry_rows::<HistoryReadError, _>(tx, entry_id, |raw| {
+        // 番号が取れない行は、全体を読めないものとして拒む。
+        let number = raw.change_id_text().ok_or(HistoryReadError::Unknown)?;
+        let readable = raw.into_entry(entry_id).ok().and_then(|entry| {
+            let scene_id = current_evidence(&entry.state).ok()?.scene_id.clone();
+            let placement = match ranks.get(scene_id.as_str()) {
+                Some(&rank) => Placement::InReadingOrder(rank),
+                None => Placement::OutsideReadingOrder,
+            };
+            let position = Position::Placed {
+                facet_key: entry.state.first.facet_key.clone(),
+                scene_id,
+                start_utf16: entry.state.start_utf16,
+                change_id: entry.change_id.clone(),
+            };
+            Some((entry, position, placement))
+        });
+        match readable {
+            Some((entry, position, placement)) => {
+                if entry.state.deleted && !include_deleted {
+                    return Ok(());
+                }
+                let key = position.sort_key(&ranks);
+                rows.push((
+                    key,
+                    position,
+                    HistoryItem::Change {
+                        entry: Box::new(entry),
+                        placement,
+                    },
+                ));
+            }
+            None => {
+                // 属性も削除の印も分からないので、削除の除外には掛けず必ず返す。
+                let position = Position::Unreadable {
+                    change_id: number.clone(),
+                };
+                let key = position.sort_key(&ranks);
+                rows.push((key, position, HistoryItem::Unreadable { change_id: number }));
+            }
+        }
+        Ok(())
+    })?;
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let start = cursor.map_or(0, |after| {
+        let after = after.position.sort_key(&ranks);
+        rows.partition_point(|(key, _, _)| *key <= after)
+    });
+    let has_more = rows.len() > start + limit;
+    let next = has_more.then(|| HistoryCursor {
+        project_id: project_id.into(),
+        entry_id: entry_id.into(),
+        position: rows[start + limit - 1].1.clone(),
+    });
+    let items = rows
+        .into_iter()
+        .skip(start)
+        .take(limit)
+        .map(|(_, _, item)| item)
+        .collect();
+    Ok(HistoryPage { items, next })
 }
 
 #[cfg(test)]
@@ -251,6 +632,12 @@ mod tests {
     }
 
     fn history(rows: &[StateChangeRow]) -> rusqlite::Connection {
+        history_with(rows, "")
+    }
+
+    /// 項目・履歴・場面（入れ子のフォルダ、しまった場面、消えた場面）を持つ DB。
+    /// `extra` は JSON からは作れない行（UTF-8 でない値など）を書く SQL。
+    fn history_with(rows: &[StateChangeRow], extra: &str) -> rusqlite::Connection {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         let data: Vec<_> = rows
             .iter()
@@ -275,10 +662,29 @@ mod tests {
         db.execute_batch(
             "CREATE UNIQUE INDEX by_occurrence ON codex_state_changes(entry_id, occurrence_key);
              CREATE TEMP VIEW codex_entries AS SELECT 'entry:1' AS id, 'p' AS project_id
-                UNION ALL SELECT 'entry:2', 'p';
-             PRAGMA query_only = ON;",
+                UNION ALL SELECT 'entry:2', 'p' UNION ALL SELECT 'entry:3', 'q';
+             CREATE TEMP TABLE tree_nodes (
+                id TEXT PRIMARY KEY, parent_id TEXT, project_id TEXT NOT NULL,
+                node_type TEXT NOT NULL CHECK(node_type IN ('folder','scene','note')),
+                title TEXT NOT NULL DEFAULT 'Untitled', archived_at TEXT,
+                sort_order TEXT NOT NULL DEFAULT 'a0',
+                chronicle_start_time INTEGER, chronicle_end_time INTEGER,
+                chronicle_start_minute INTEGER, chronicle_end_minute INTEGER,
+                chronicle_start_granularity TEXT NOT NULL DEFAULT 'none',
+                chronicle_end_granularity TEXT NOT NULL DEFAULT 'none',
+                chronicle_precision TEXT NOT NULL DEFAULT 'exact');
+             INSERT INTO tree_nodes (id, parent_id, node_type, project_id, archived_at, sort_order)
+             VALUES ('f:1', NULL, 'folder', 'p', NULL, 'a0'),
+                    ('s:3', 'f:1', 'scene', 'p', NULL, 'a0'),
+                    ('s:1', NULL, 'scene', 'p', NULL, 'a1'),
+                    ('s:2', NULL, 'scene', 'p', NULL, 'a2'),
+                    ('f:2', NULL, 'folder', 'p', '2026-01-01', 'a3'),
+                    ('s:6', 'f:2', 'scene', 'p', NULL, 'a0'),
+                    ('s:5', NULL, 'scene', 'p', '2026-01-01', 'a4');",
         )
         .unwrap();
+        db.execute_batch(extra).unwrap();
+        db.execute_batch("PRAGMA query_only = ON;").unwrap();
         db
     }
 
@@ -736,6 +1142,568 @@ mod tests {
             let mut value = original.clone();
             value["first"][field] = json!(invalid);
             reject(value);
+        }
+    }
+
+    fn occ(facet: &str, scene: &str, quote: &str, discriminator: &str) -> Occurrence {
+        Occurrence::from_verified_quote(facet, scene, quote, discriminator).unwrap()
+    }
+
+    fn stored(item: &StateHistoryEntry) -> StateChangeRow {
+        StateChangeRow::try_from(item.clone()).unwrap()
+    }
+
+    /// 同じ項目の別の変化。初出の属性・場面・引用と開始位置だけを変える。
+    fn change(change_id: &str, first: Occurrence, start: u32) -> StateHistoryEntry {
+        let mut item = entry();
+        item.change_id = change_id.into();
+        item.state.first = first;
+        item.state.start_utf16 = start;
+        item.state.end_utf16 = start + 2;
+        item
+    }
+
+    #[test]
+    fn alias_match_inside_a_discriminator_group_returns_both_changes() {
+        let mut matched = change("change:1", occ("role.current", "s:1", "一節", "default"), 0);
+        matched.version = 7;
+        matched
+            .state
+            .aliases
+            .push(occ("role.current", "s:2", "改稿", "default"));
+        // 区別札だけが違う別件。観測とは一致せず、値も違うので、組の確認がなければ候補にならない。
+        let mut partner = change("change:2", occ("role.current", "s:1", "一節", "another"), 0);
+        partner.state.before = StateValue::Text { text: "別".into() };
+        partner.state.after = StateValue::Text {
+            text: "別の値".into(),
+        };
+        let mut observed = entry().state;
+        observed.first = occ("role.current", "s:2", "改稿", "default");
+        let choice: Result<Identity, IdentityError> = Ok(Identity::Choice(vec![
+            reference(&matched),
+            reference(&partner),
+        ]));
+        assert_eq!(
+            lookup(&[stored(&matched), stored(&partner)], &observed),
+            choice
+        );
+        // 削除済みの変化も、組にいれば削除の扱いより先に選択を求める。
+        matched.state.deleted = true;
+        let choice: Result<Identity, IdentityError> = Ok(Identity::Choice(vec![
+            reference(&matched),
+            reference(&partner),
+        ]));
+        assert_eq!(
+            lookup(&[stored(&matched), stored(&partner)], &observed),
+            choice
+        );
+    }
+
+    #[test]
+    fn alias_match_stays_same_unless_attribute_scene_and_quote_are_all_shared() {
+        let mut matched = change("change:1", occ("role.current", "s:1", "一節", "default"), 0);
+        matched
+            .state
+            .aliases
+            .push(occ("role.current", "s:2", "改稿", "default"));
+        let mut observed = entry().state;
+        observed.first = occ("role.current", "s:2", "改稿", "default");
+        let same: Result<Identity, IdentityError> = Ok(Identity::Same {
+            change: reference(&matched),
+            same_values: true,
+        });
+        for (facet, scene, quote) in [
+            ("role.current", "s:1", "別"),   // 場面だけ同じ
+            ("role.current", "s:3", "一節"), // 引用だけ同じ
+            ("status.x", "s:1", "一節"),     // 属性だけ同じ
+        ] {
+            let other = change("change:2", occ(facet, scene, quote, "another"), 0);
+            assert_eq!(
+                lookup(&[stored(&matched), stored(&other)], &observed),
+                same,
+                "{facet} {scene} {quote}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_occurrence_match_with_a_discriminator_partner_at_an_alias_is_a_choice() {
+        let mut matched = entry();
+        matched
+            .state
+            .aliases
+            .push(occ("role.current", "s:2", "改稿", "default"));
+        let mut partner = change("change:2", occ("role.current", "s:2", "改稿", "another"), 0);
+        partner.state.before = StateValue::Text { text: "別".into() };
+        partner.state.after = StateValue::Text {
+            text: "別の値".into(),
+        };
+        // 候補は、走査の順に集めた A の後ろに組の相手が加わる。相手の値は観測と違うので走査では集まらない。
+        assert_eq!(
+            lookup(&[stored(&matched), stored(&partner)], &entry().state),
+            Ok(Identity::Choice(vec![
+                reference(&matched),
+                reference(&partner)
+            ]))
+        );
+    }
+
+    #[test]
+    fn deleted_first_occurrence_match_with_a_discriminator_partner_is_a_choice_with_its_mark() {
+        let mut matched = entry();
+        matched.state.deleted = true;
+        matched
+            .state
+            .aliases
+            .push(occ("role.current", "s:2", "改稿", "default"));
+        let mut partner = change("change:2", occ("role.current", "s:2", "改稿", "another"), 0);
+        partner.state.before = StateValue::Text { text: "別".into() };
+        partner.state.after = StateValue::Text {
+            text: "別の値".into(),
+        };
+        // 削除済みでも組にいれば Deleted にはならない。削除の印は残したまま選択を求める。
+        assert_eq!(
+            lookup(&[stored(&matched), stored(&partner)], &entry().state),
+            Ok(Identity::Choice(vec![
+                reference(&matched),
+                reference(&partner)
+            ]))
+        );
+    }
+
+    #[test]
+    fn first_occurrence_match_stays_same_unless_an_alias_shares_all_three_with_another() {
+        let mut matched = entry();
+        matched
+            .state
+            .aliases
+            .push(occ("role.current", "s:2", "改稿", "default"));
+        let same: Result<Identity, IdentityError> = Ok(Identity::Same {
+            change: reference(&matched),
+            same_values: true,
+        });
+        // 別名（role.current・s:2・改稿）と 1 つだけ、または 2 つだけ共有する別件は組にしない。
+        for (facet, scene, quote) in [
+            ("role.current", "s:3", "別"),
+            ("status.x", "s:2", "別"),
+            ("status.x", "s:3", "改稿"),
+            ("role.current", "s:2", "別"),
+            ("role.current", "s:3", "改稿"),
+            ("status.x", "s:2", "改稿"),
+        ] {
+            let other = change("change:2", occ(facet, scene, quote, "another"), 0);
+            assert_eq!(
+                lookup(&[stored(&matched), stored(&other)], &entry().state),
+                same,
+                "{facet} {scene} {quote}"
+            );
+        }
+    }
+
+    #[test]
+    fn sibling_scenes_are_read_in_the_string_order_of_sort_order() {
+        // 兄弟の並びは sort_order の文字列の比較で決まる（'a10' は 'a2' より前。数の比較ではない）。
+        // 場面の ID は並びと違う順にして、ID 順や数の順では通らないようにする。
+        let db = history_with(
+            &[],
+            "INSERT INTO tree_nodes (id, parent_id, node_type, project_id, archived_at, sort_order)
+             VALUES ('f:9', NULL, 'folder', 'p', NULL, 'a5'),
+                    ('s:9', 'f:9', 'scene', 'p', NULL, 'a1'),
+                    ('s:7', 'f:9', 'scene', 'p', NULL, 'a10'),
+                    ('s:8', 'f:9', 'scene', 'p', NULL, 'a2');",
+        );
+        // 根の並びは f:1・s:1・s:2・f:9。f:9 の下の 3 場面は a1 → a10 → a2 の順に読まれる。
+        let order = map_live_scenes(&db, "p", |row| row.get::<_, String>(0)).unwrap();
+        assert_eq!(order, ["s:3", "s:1", "s:2", "s:9", "s:7", "s:8"]);
+    }
+
+    /// 読み取りの試験の変化。読む順は s:3 → s:1 → s:2（f:1 の中の s:3 が先頭）。
+    /// s:4 は消えた場面、s:5 としまったフォルダの下の s:6 は読む順にない場面。
+    fn reading_items() -> Vec<StateHistoryEntry> {
+        let mut moved = change("change:06", occ("role.current", "s:1", "己", "default"), 4);
+        moved
+            .state
+            .aliases
+            .push(occ("role.current", "s:2", "庚", "default"));
+        moved.state.current_index = 1;
+        let mut deleted = change("change:07", occ("role.current", "s:2", "辛", "default"), 0);
+        deleted.state.deleted = true;
+        vec![
+            change("change:01", occ("role.current", "s:1", "甲", "default"), 5),
+            change("change:02", occ("role.current", "s:3", "乙", "default"), 9),
+            change("change:03", occ("role.current", "s:3", "丙", "default"), 9),
+            change("change:04", occ("role.current", "s:4", "丁", "default"), 0),
+            change("change:05", occ("role.current", "s:5", "戊", "default"), 2),
+            moved,
+            deleted,
+            change("change:08", occ("status.x", "s:1", "壬", "default"), 0),
+            change("change:11", occ("role.current", "s:6", "癸", "default"), 1),
+        ]
+    }
+
+    /// 読み取りの試験の DB。読めない行を 2 つ足す（JSON の誤り、UTF-8 でない本文）。
+    fn reading_db() -> rusqlite::Connection {
+        let mut rows: Vec<StateChangeRow> = reading_items().iter().map(stored).collect();
+        rows.push(StateChangeRow {
+            change_id: "change:09".into(),
+            entry_id: "entry:1".into(),
+            occurrence_key: "zz09".into(),
+            version: 1,
+            state_json: "{broken".into(),
+        });
+        history_with(
+            &rows,
+            "INSERT INTO codex_state_changes VALUES
+                ('change:10', 'entry:1', 'zz10', 1, CAST(X'7B2262223A22EDA080227D' AS TEXT));",
+        )
+    }
+
+    fn read_page(
+        db: &mut rusqlite::Connection,
+        entry_id: &str,
+        include_deleted: bool,
+        cursor: Option<&HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, HistoryReadError> {
+        let tx = db.transaction().unwrap();
+        read_history_page(&tx, "p", entry_id, include_deleted, cursor, limit)
+    }
+
+    fn numbers(page: &HistoryPage) -> Vec<&str> {
+        page.items
+            .iter()
+            .map(|item| match item {
+                HistoryItem::Change { entry, .. } => entry.change_id.as_str(),
+                HistoryItem::Unreadable { change_id } => change_id.as_str(),
+            })
+            .collect()
+    }
+
+    fn placement_of(item: &HistoryItem) -> Option<&Placement> {
+        match item {
+            HistoryItem::Change { placement, .. } => Some(placement),
+            HistoryItem::Unreadable { .. } => None,
+        }
+    }
+
+    /// 次の頁がなくなるまで読み、返った番号を順に集める。
+    fn walk(db: &mut rusqlite::Connection, include_deleted: bool, limit: usize) -> Vec<String> {
+        let mut seen = Vec::new();
+        let mut cursor: Option<HistoryCursor> = None;
+        for _ in 0..1000 {
+            let page = read_page(db, "entry:1", include_deleted, cursor.as_ref(), limit).unwrap();
+            seen.extend(numbers(&page).into_iter().map(str::to_owned));
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => return seen,
+            }
+        }
+        panic!("the reader must reach the end within the bound");
+    }
+
+    #[test]
+    fn reader_orders_by_attribute_reading_order_position_and_number() {
+        let mut db = reading_db();
+        let page = read_page(&mut db, "entry:1", false, None, 100).unwrap();
+        assert_eq!(
+            numbers(&page),
+            [
+                "change:02",
+                "change:03",
+                "change:01",
+                "change:06",
+                "change:04",
+                "change:05",
+                "change:11",
+                "change:08",
+                "change:09",
+                "change:10",
+            ]
+        );
+        assert!(page.next.is_none());
+        let placed: Vec<Option<&Placement>> = page.items.iter().map(placement_of).collect();
+        assert_eq!(placed[0], Some(&Placement::InReadingOrder(0)), "s:3 は先頭");
+        assert_eq!(placed[2], Some(&Placement::InReadingOrder(1)), "s:1");
+        // 初出は s:1、現在の根拠は別名の s:2。現在の根拠の場面の位置で並ぶ（初出なら 01 より前）。
+        assert_eq!(
+            placed[3],
+            Some(&Placement::InReadingOrder(2)),
+            "current s:2"
+        );
+        assert_eq!(placed[4], Some(&Placement::OutsideReadingOrder), "消えた");
+        assert_eq!(placed[6], Some(&Placement::OutsideReadingOrder), "しまった");
+        assert_eq!(placed[7], Some(&Placement::InReadingOrder(1)), "status.x");
+        assert_eq!(placed[8], None, "読めない行");
+        assert_eq!(placed[9], None, "読めない行");
+    }
+
+    #[test]
+    fn deleted_changes_come_back_only_when_asked_and_carry_the_mark() {
+        let mut db = reading_db();
+        let page = read_page(&mut db, "entry:1", true, None, 100).unwrap();
+        assert_eq!(
+            numbers(&page),
+            [
+                "change:02",
+                "change:03",
+                "change:01",
+                "change:07",
+                "change:06",
+                "change:04",
+                "change:05",
+                "change:11",
+                "change:08",
+                "change:09",
+                "change:10",
+            ]
+        );
+        let deleted = page.items.iter().find_map(|item| match item {
+            HistoryItem::Change { entry, .. } if entry.change_id == "change:07" => Some(entry),
+            _ => None,
+        });
+        assert!(deleted.is_some_and(|entry| entry.state.deleted));
+    }
+
+    #[test]
+    fn pages_cover_every_change_once_and_end_exactly_at_the_last_item() {
+        let mut db = reading_db();
+        let all = walk(&mut db, true, 100);
+        assert_eq!(all.len(), 11);
+        for limit in 1..=12 {
+            assert_eq!(walk(&mut db, true, limit), all, "limit {limit}");
+        }
+        // N 件ちょうどなら次はない。N-1 件なら次がある。
+        let exact = read_page(&mut db, "entry:1", true, None, 11).unwrap();
+        assert_eq!(exact.items.len(), 11);
+        assert!(exact.next.is_none());
+        let short = read_page(&mut db, "entry:1", true, None, 10).unwrap();
+        assert_eq!(short.items.len(), 10);
+        let rest = read_page(&mut db, "entry:1", true, short.next.as_ref(), 10).unwrap();
+        assert_eq!(numbers(&rest), ["change:10"]);
+        assert!(rest.next.is_none());
+    }
+
+    #[test]
+    fn page_limit_is_clamped_to_one_to_one_hundred() {
+        let rows: Vec<StateChangeRow> = (0..101)
+            .map(|n| {
+                let mut item = entry();
+                item.change_id = format!("change:{n:03}");
+                item.state.first = occ("role.current", &format!("s:{n:03}"), "q", "default");
+                stored(&item)
+            })
+            .collect();
+        let mut db = history_with(&rows, "");
+        let low = read_page(&mut db, "entry:1", false, None, 0).unwrap();
+        assert_eq!(low.items.len(), 1);
+        assert!(low.next.is_some());
+        let high = read_page(&mut db, "entry:1", false, None, 1000).unwrap();
+        assert_eq!(high.items.len(), 100);
+        assert!(high.next.is_some());
+    }
+
+    #[test]
+    fn reader_refuses_other_projects_missing_entries_and_a_cursor_from_another_entry() {
+        let mut db = reading_db();
+        {
+            let tx = db.transaction().unwrap();
+            assert_eq!(
+                read_history_page(&tx, "p", "entry:3", true, None, 10),
+                Err(HistoryReadError::WrongProject)
+            );
+            assert_eq!(
+                read_history_page(&tx, "p", "missing", true, None, 10),
+                Err(HistoryReadError::MissingEntry)
+            );
+        }
+        let first = read_page(&mut db, "entry:1", true, None, 2).unwrap();
+        let cursor = first.next.expect("more than two changes are read first");
+        assert_eq!(
+            read_page(&mut db, "entry:2", true, Some(&cursor), 2),
+            Err(HistoryReadError::InvalidCursor)
+        );
+    }
+
+    #[test]
+    fn a_change_id_that_is_not_text_fails_the_read_instead_of_being_guessed() {
+        // 対照：同じ行だけの DB は読める。番号が文字列でない行を 1 つ足すと全体が失敗する。
+        let only = change("change:1", occ("role.current", "s:1", "甲", "default"), 0);
+        let mut readable = history_with(&[stored(&only)], "");
+        assert_eq!(
+            read_page(&mut readable, "entry:1", true, None, 10)
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        let mut db = history_with(
+            &[stored(&only)],
+            "INSERT INTO codex_state_changes
+                VALUES (CAST(X'FFFE' AS TEXT), 'entry:1', 'zz', 1, '{}');",
+        );
+        assert_eq!(
+            read_page(&mut db, "entry:1", true, None, 10),
+            Err(HistoryReadError::Unknown)
+        );
+    }
+
+    #[test]
+    fn a_deleted_alias_match_inside_a_discriminator_group_is_a_choice_with_its_mark() {
+        // 削除済みの変化の別名一致も、組の相手がいれば Choice。削除の印は残す。
+        let mut deleted = entry();
+        deleted.state.deleted = true;
+        deleted.state.aliases.push(
+            Occurrence::from_verified_quote("role.current", "s:2", "改稿", "default").unwrap(),
+        );
+        let mut partner = entry();
+        partner.change_id = "change:2".into();
+        partner.version = 3;
+        partner.state.first =
+            Occurrence::from_verified_quote("role.current", "s:1", "一節", "another").unwrap();
+        // 組の相手は値も違えておき、候補に入るのは組の判定による場合だけにする。
+        partner.state.after = StateValue::Text { text: "別".into() };
+        let rows = [
+            StateChangeRow::try_from(deleted.clone()).unwrap(),
+            StateChangeRow::try_from(partner.clone()).unwrap(),
+        ];
+        let mut observed = entry().state;
+        observed.first =
+            Occurrence::from_verified_quote("role.current", "s:2", "改稿", "default").unwrap();
+        assert_eq!(
+            lookup(&rows, &observed),
+            Ok(Identity::Choice(vec![
+                reference(&deleted),
+                reference(&partner)
+            ]))
+        );
+    }
+
+    fn identify_in(
+        db: &mut rusqlite::Connection,
+        observed: &StateChange,
+    ) -> Result<Identity, IdentityError> {
+        identify_change(
+            &db.transaction().unwrap(),
+            "p",
+            "entry:1",
+            &observed.first,
+            &observed.before,
+            &observed.after,
+        )
+    }
+
+    #[test]
+    fn identity_refuses_a_stored_non_text_column_as_before() {
+        // 対照：列を変えない同じ DB は一致する。
+        let row = StateChangeRow::try_from(entry()).unwrap();
+        let mut control = history_with(std::slice::from_ref(&row), "");
+        assert!(identify_in(&mut control, &entry().state).is_ok());
+        for column in ["change_id", "occurrence_key", "state_json"] {
+            let extra =
+                format!("UPDATE codex_state_changes SET {column} = CAST({column} AS BLOB);");
+            let mut db = history_with(std::slice::from_ref(&row), &extra);
+            assert_eq!(
+                identify_in(&mut db, &entry().state),
+                Err(IdentityError::Unknown),
+                "{column} が BLOB のとき"
+            );
+        }
+        let mut null_id = history_with(&[row], "UPDATE codex_state_changes SET change_id = NULL;");
+        assert_eq!(
+            identify_in(&mut null_id, &entry().state),
+            Err(IdentityError::Unknown)
+        );
+    }
+
+    #[test]
+    fn reader_shows_a_non_text_state_as_unreadable_and_refuses_a_non_text_number_or_key() {
+        let only = change("change:1", occ("role.current", "s:1", "甲", "default"), 0);
+        let second = change("change:2", occ("role.current", "s:1", "乙", "default"), 0);
+        let rows = [stored(&only), stored(&second)];
+        // 対照：型を変えない DB は 2 件とも返る。
+        let mut control = history_with(&rows, "");
+        let page = read_page(&mut control, "entry:1", true, None, 10).unwrap();
+        assert_eq!(numbers(&page), vec!["change:1", "change:2"]);
+        // 状態だけが BLOB の行は、その行だけ番号つきの読めない行として末尾に返る。
+        let mut blob_state = history_with(
+            &rows,
+            "UPDATE codex_state_changes SET state_json = CAST(state_json AS BLOB)
+             WHERE change_id = 'change:2';",
+        );
+        let page = read_page(&mut blob_state, "entry:1", true, None, 10).unwrap();
+        assert_eq!(numbers(&page), vec!["change:1", "change:2"]);
+        assert!(matches!(
+            page.items.last(),
+            Some(HistoryItem::Unreadable { change_id }) if change_id.as_str() == "change:2"
+        ));
+        // 番号や鍵が TEXT でない（NULL を含む）行があれば、読み取り全体が失敗する。
+        for extra in [
+            "UPDATE codex_state_changes SET change_id = CAST(change_id AS BLOB)
+             WHERE change_id = 'change:2';",
+            "UPDATE codex_state_changes SET occurrence_key = CAST(occurrence_key AS BLOB)
+             WHERE change_id = 'change:2';",
+            "UPDATE codex_state_changes SET change_id = NULL WHERE change_id = 'change:2';",
+        ] {
+            let mut db = history_with(&rows, extra);
+            assert_eq!(
+                read_page(&mut db, "entry:1", true, None, 10),
+                Err(HistoryReadError::Unknown),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cursor_from_another_project_is_refused_even_for_the_same_entry() {
+        let mut db = reading_db();
+        let first = read_page(&mut db, "entry:1", true, None, 2).unwrap();
+        let cursor = first.next.expect("more than two changes are read first");
+        // 対照：同じ案件の続きは読める。
+        assert!(read_page(&mut db, "entry:1", true, Some(&cursor), 2).is_ok());
+        // 項目は同じでも、案件の違う続きは拒む。
+        let mut other_project = cursor.clone();
+        other_project.project_id = "q".into();
+        assert_eq!(
+            read_page(&mut db, "entry:1", true, Some(&other_project), 2),
+            Err(HistoryReadError::InvalidCursor)
+        );
+    }
+
+    #[test]
+    fn a_non_utf8_key_on_the_64th_row_keeps_the_page_boundary_whole() {
+        // 鍵はバイト順に並ぶ。UTF-8 の鍵は 0xFF で始まらないので、0xFF で始まる TEXT の鍵は末尾に並ぶ。
+        // 読める 63 件の次の 64 件目（0xFF01）が頁の境目になり、その後ろに 10 件続く。
+        let rows: Vec<StateChangeRow> = (0..63)
+            .map(|n| {
+                stored(&change(
+                    &format!("change:{n:02}"),
+                    occ("role.current", &format!("s:{n:02}"), "q", "default"),
+                    0,
+                ))
+            })
+            .collect();
+        let extra: String = (1..=11)
+            .map(|n| {
+                format!(
+                    "INSERT INTO codex_state_changes VALUES
+                        ('bad:{:02}', 'entry:1', CAST(X'FF{n:02X}' AS TEXT), 1, '{{}}');",
+                    n - 1
+                )
+            })
+            .collect();
+        let mut db = history_with(&rows, &extra);
+        let all = walk(&mut db, true, 100);
+        assert_eq!(all.len(), 74);
+        let mut unique = all.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 74, "every change is read exactly once");
+        // 読めない行は番号つきで末尾に、番号の順に返る。
+        let tail: Vec<String> = (0..11).map(|n| format!("bad:{n:02}")).collect();
+        assert_eq!(all[63..], tail[..]);
+        // 頁の大きさを変えても同じ並び。
+        for limit in [1, 7, 64, 65] {
+            assert_eq!(walk(&mut db, true, limit), all, "limit {limit}");
         }
     }
 }

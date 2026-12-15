@@ -19,6 +19,7 @@ const nativeBase: NativeNarrativeRuntimePolicy = {
   ...base,
   effectiveMode: "review-only",
   maintenancePreviewAllowed: false,
+  version: 1,
 };
 
 describe("maintenanceFlags", () => {

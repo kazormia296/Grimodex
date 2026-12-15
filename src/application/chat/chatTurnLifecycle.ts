@@ -603,6 +603,56 @@ export function createChatTurnLifecycle(
     });
   };
 
+  // この回の利用者の行と返答の行を一覧から外す。入力欄への戻しの可否は見ない。
+  const dropTurnRows = (
+    userMessageId: string,
+    assistantMessageId: string,
+  ): void => {
+    set((state) => ({
+      messages: state.messages.filter(
+        (message) =>
+          message.id !== userMessageId && message.id !== assistantMessageId,
+      ),
+      streamingDraft:
+        state.streamingDraft?.messageId === assistantMessageId
+          ? null
+          : state.streamingDraft,
+      isStreaming: false,
+    }));
+  };
+
+  const createCliInputRecovery = (
+    control: TurnControl,
+    options?: SendOptions,
+  ) => {
+    let pending = options?._onCliNoResponse;
+    return {
+      get pending() {
+        return pending;
+      },
+      received: () => {
+        pending = undefined;
+      },
+      restore: () => {
+        if (
+          !pending ||
+          !control.transportStarted ||
+          control.aborted ||
+          control.transport !== "cli-exec" ||
+          !control.sessionId
+        )
+          return;
+        const notify = pending;
+        pending = undefined;
+        try {
+          return notify(control.sessionId);
+        } catch {
+          return false;
+        }
+      },
+    };
+  };
+
   const createStreamingDraftFinalizer =
     (assistantMessageId: string): ((metadata?: string) => void) =>
     (metadata) => {
@@ -642,6 +692,8 @@ export function createChatTurnLifecycle(
       version === stopGenerationVersion,
     beforeSend,
     createTurn,
+    createCliInputRecovery,
+    dropTurnRows,
     createStreamingDraftFinalizer,
     captureRouteIsEligible,
   };
