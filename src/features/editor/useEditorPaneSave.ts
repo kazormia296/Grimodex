@@ -630,6 +630,7 @@ export function useEditorPaneSave({
       activeLoadedDocumentKey,
       editorInstanceId,
       recoveryProvider,
+      () => mutationGate.captureSave()?.editGeneration,
     );
     const restoredFrom = mutationGate.captureSave()?.binding.restoredFrom;
     if (
