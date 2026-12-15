@@ -1193,6 +1193,11 @@ pub(crate) fn backfill_project_semantic_build_graph_in_tx_for_run_with_control(
     let mut applications_without_run_id = 0usize;
     for application in load_legacy_applications(conn, project_id)? {
         control.check(GraphWorkStage::Restore)?;
+        // A declared identity does not make a state change a valid legacy write target.
+        anyhow::ensure!(
+            application.applied_entity_kind != "codex_state_change",
+            "NEX_CONTRIBUTION_TARGET_KIND_INVALID: unsupported legacy Application entity kind 'codex_state_change'"
+        );
         // `applied_entity_kind` is the writer-row vocabulary
         // (`codex_entry`, `temporal_scene_chronicle`, ...), which is neither
         // what the Change Feed addresses objects by nor what `commit.rs`'s
@@ -2287,6 +2292,77 @@ mod tests {
         assert_eq!(run_kind, "backfill");
         assert_eq!(status, "completed");
         assert_eq!(work_key.as_deref(), Some(LEGACY_BACKFILL_WORK_KEY));
+    }
+
+    fn assert_state_change_backfill_rollback(existing: bool) -> anyhow::Result<()> {
+        let db = test_db();
+        db.with_conn(|conn| {
+            seed_project(conn, "project-1");
+            seed_legacy_application(
+                conn,
+                "project-1",
+                "commit-1",
+                "app-1",
+                "codex_entry",
+                "entry-1",
+                "2026-08-15T00:00:00.000Z",
+            );
+            seed_legacy_projection_dependency(
+                conn,
+                "app-1",
+                "scene-body",
+                "project:scene:scene-1",
+                "v1@2026-08-14T00:00:00.000Z",
+            );
+            seed_legacy_application(
+                conn,
+                "project-1",
+                "commit-2",
+                "app-2",
+                "codex_state_change",
+                "missing",
+                "2026-08-15T01:00:00.000Z",
+            );
+            if existing {
+                conn.execute(
+                    "INSERT INTO narrative_application_contributions
+                        (id, project_id, application_id, commit_id, proposal_id, revision_id,
+                         target_object_identity, field_path, target_state, baseline_sequence,
+                         target_state_sequence, target_state_updated_at, created_at)
+                     VALUES ('existing', 'project-1', 'app-2', 'commit-2', 'proposal-app-2',
+                             'revision-app-2', 'codex-state-change:missing', '/legacy-application',
+                             'modified', 7, 11, '2026-08-15T03:00:00.000Z', '2026-08-15T02:00:00.000Z')",
+                    [],
+                )?;
+            }
+            Ok(())
+        })?;
+        let graph = || {
+            [
+                "SELECT * FROM narrative_application_contributions ORDER BY id",
+                "SELECT * FROM narrative_dependency_edges ORDER BY id",
+            ]
+            .map(|sql| db.execute(sql, &[], "all").expect("read backfill graph"))
+        };
+        let before = graph();
+        let result = bootstrap_legacy_dependency_backfill_for_project(&db, "project-1");
+        assert!(db.with_conn(|conn| Ok(conn.is_autocommit()))?);
+        assert_eq!(graph(), before);
+        let error = result.expect_err("state changes are not legacy Application targets");
+        assert!(error
+            .to_string()
+            .starts_with("NEX_CONTRIBUTION_TARGET_KIND_INVALID:"));
+        Ok(())
+    }
+
+    #[test]
+    fn state_change_backfill_rolls_back_earlier_contributions_and_edges() -> anyhow::Result<()> {
+        assert_state_change_backfill_rollback(false)
+    }
+
+    #[test]
+    fn state_change_backfill_preserves_existing_state_and_watermark() -> anyhow::Result<()> {
+        assert_state_change_backfill_rollback(true)
     }
 
     #[test]

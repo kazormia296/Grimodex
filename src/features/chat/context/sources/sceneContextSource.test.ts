@@ -282,6 +282,36 @@ function phaseDeps(phases: CodexEntryPhase[], options: PhaseDepsOptions = {}) {
 }
 
 describe("collectSceneContext", () => {
+  it("場面の地図に Phase 解決後の全項目と参照できる項目、会話の除外を渡す", async () => {
+    const entries = [
+      entry({ id: "p", name: "親", aliases: '["別名"]' }),
+      entry({ id: "c", name: "子", parentId: "p" }),
+      entry({ id: "s", name: "手動", contextMode: "suppress" }),
+      entry({ id: "x", name: "除外" }),
+    ];
+    const loadMapBoardMarkdown =
+      vi.fn<SceneContextSourceDeps["loadMapBoardMarkdown"]>();
+    await collectSceneContext(
+      request({ entries, excludedAutoEntryIds: ["x", "note"] }),
+      {
+        ...phaseDeps([
+          phase({ id: "ph", entryId: "p", contextModeOverride: "suppress" }),
+        ]),
+        loadMapBoardMarkdown,
+      },
+    );
+    const [, eligible, { effectiveIndexEntries, excludedAutoIds }] =
+      loadMapBoardMarkdown.mock.calls[0]!;
+    expect(eligible.map((row) => row.id)).toEqual(["c"]);
+    expect(effectiveIndexEntries).toMatchObject([
+      { id: "p", aliases: '["別名"]', contextMode: "suppress" },
+      { id: "c", parentId: "p" },
+      { id: "s", contextMode: "suppress" },
+      { id: "x", contextMode: "mentioned" },
+    ]);
+    expect(excludedAutoIds).toEqual(new Set(["x", "note"]));
+  });
+
   it("renders document summaries for base, child and manual Phase contexts as plain text", async () => {
     const parent = entry({
       id: "parent",

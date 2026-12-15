@@ -1361,6 +1361,13 @@ fn nex_summary_replay_new_alias_patch_preserves_restored_null() {
             )?)
         })
         .expect("read version after undo");
+    db.execute(
+        "INSERT INTO authorship_spans (id, codex_entry_id, from_pos, to_pos, source, model, timestamp)
+         VALUES ('old-summary', ?, 0, 1, 'ai', '__lane_summary__', '2001-02-03T04:05:06Z')",
+        &[json!(REPLAY_ENTRY)],
+        "run",
+    )
+    .unwrap();
     let entity = "ent:summary-replay";
     let items = [(
         "codex.entry.patch",
@@ -1382,6 +1389,26 @@ fn nex_summary_replay_new_alias_patch_preserves_restored_null() {
     let aliases: Value = serde_json::from_str(&entry_aliases(&db, REPLAY_ENTRY)).unwrap();
     assert_eq!(aliases, json!(["別名"]));
     assert_eq!(read_summary_for_replay(&db), None);
+    let raw: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT after_json FROM narrative_commit_journals WHERE commit_id = ?1",
+                [applied["commitId"].as_str().unwrap()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    let journal: Value = serde_json::from_str(&raw).unwrap();
+    let row = journal["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entityId"] == REPLAY_ENTRY)
+        .unwrap();
+    let span = &row["beforeSnapshot"]["authorshipSpans"][0];
+    assert_eq!(span["model"], "__lane_summary__");
+    assert!(span.get("timestamp").is_none());
+    assert!(!raw.contains("2001-02-03T04:05:06Z"));
 }
 
 fn assert_summary_replay_redo(apply: impl Fn(&Database) -> String) {

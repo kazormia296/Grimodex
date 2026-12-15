@@ -103,6 +103,7 @@ export function GridCardHeader({
     scope: { kind: "tree-node", entityId: nodeId },
     enabled: editing,
     isDirty: () => editingRef.current && draftController.dirty,
+    generation: () => draftController.generation,
     flush: commitEdit,
     discard: cancelEdit,
     recovery: () =>

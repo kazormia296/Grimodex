@@ -2,7 +2,7 @@ import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { debugLog } from "@/lib/debugLog";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
-import { extractUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
+import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { useEffect } from "react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { isEditorComposing } from "@/features/editor/pendingForeshadowRefresh";
@@ -289,10 +289,11 @@ export function useEditorPaneLiveSync({
             );
         }
         const beats = useUnplacedBeatsStore.getState().getBeats(nodeId);
-        const unplaced = extractUnplacedBeatPreview(beats);
-        useTreeStore.getState().setNodePreview(nodeId, {
-          unplaced: unplaced === "[]" ? null : unplaced,
-        });
+        const { unplacedBeatPreview: unplaced, unplacedBeatIds } =
+          buildUnplacedBeatPreview(beats);
+        useTreeStore
+          .getState()
+          .setNodePreview(nodeId, { unplaced, unplacedBeatIds });
       });
     return unsubscribe;
   }, [

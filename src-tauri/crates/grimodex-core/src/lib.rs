@@ -54,6 +54,7 @@ pub mod narrative_ir;
 pub mod narrative_nir1;
 pub mod narrative_nir1_receipt;
 pub mod narrative_object_identity;
+pub mod narrative_phase;
 pub mod narrative_project_scope_authority;
 pub mod narrative_scene_body_declaration;
 pub mod narrative_scene_scope;
@@ -73,6 +74,7 @@ pub mod snapshots;
 mod snippet_html_map;
 #[cfg_attr(not(test), allow(dead_code))]
 mod snippet_html_projection;
+pub mod state_change;
 pub mod summary_document;
 pub mod undo_journal;
 pub mod workspace_schema;

@@ -122,7 +122,11 @@ pub(super) fn prepare_and_apply_revisions(
                 surface: Some("narrative-extraction".to_owned()),
                 operations,
                 applications,
-                expected_tail_ordinal: None,
+                expected_tail_ordinal: conn.query_row(
+                    "SELECT max(ordinal) FROM events WHERE project_id = ?1",
+                    [project],
+                    |row| row.get(0),
+                )?,
                 entity_bindings: vec![],
                 expected_calendar_version: None,
             })

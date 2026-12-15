@@ -10,6 +10,7 @@ import {
   vi,
 } from "vitest";
 import type { Node } from "@xyflow/react";
+import { eq } from "drizzle-orm";
 import { db } from "@/db/client";
 import {
   chatSessionPinnedCodex,
@@ -17,7 +18,9 @@ import {
   codexEntries,
   codexEntryPhases,
   projects,
+  treeNodes,
 } from "@/db/schema";
+import * as treeApi from "@/features/tree/api";
 import { createBrowserMock } from "@/lib/browser-mock";
 import { installBrowserMock } from "@/lib/tauri";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -63,6 +66,7 @@ import {
   buildAiBranchSeedChipMeta,
   collectAiBranchSeeds,
   listAiBranchCodexIdsNotSent,
+  listAiBranchTreeIdsNotSent,
   runAiBranchGeneration,
   type AiBranchSeedSource,
 } from "./aiBranchContext";
@@ -146,8 +150,13 @@ const HIDDEN_PHASE = {
   body: "伏せたフェーズの本文ルヴィ",
 };
 
+const SCENE = {
+  type: "scene",
+  title: "第一場の題",
+  body: "第一場のあらすじ",
+} as const;
 const NON_CODEX: AiBranchSeedSource[] = [
-  { type: "scene", title: "第一場の題", body: "第一場のあらすじ" },
+  { ...SCENE, treeNodeId: "scene-1" },
   { type: "sticky", title: "付箋の題" },
   { type: "ai_branch", title: "前の依頼の題" },
 ];
@@ -272,6 +281,7 @@ beforeEach(async () => {
   await db.delete(chatSessions);
   await db.delete(codexEntryPhases);
   await db.delete(codexEntries);
+  await db.delete(treeNodes);
   await db.delete(projects);
   await db.insert(projects).values(
     [P1, P2].map((id) => ({
@@ -282,6 +292,12 @@ beforeEach(async () => {
       updatedAt: now,
     })),
   );
+  await db.insert(treeNodes).values({
+    id: "scene-1",
+    projectId: P1,
+    nodeType: "scene",
+    title: SCENE.title,
+  });
   await db
     .insert(chatSessions)
     .values({ id: SESSION, projectId: P1, title: "s" });
@@ -449,6 +465,127 @@ describe("L1 入口と判定：seed・Spotlight の hidden（実物の判定・�
   });
 });
 
+describe("AI Branch の場面・ノートの種", () => {
+  it("ノートは収集時と送信時の両方で許された題と要旨だけを送り、自動対象外は残す", async () => {
+    const notes = ["hidden", "suppress", "mentioned", "unknown"].map(
+      (contextMode, i) => ({
+        id: `note-${i}`,
+        projectId: P1,
+        nodeType: "note",
+        contextMode,
+        title: `テスト題${i}`,
+        synopsis: `テスト要旨${i}`,
+      }),
+    );
+    await db.insert(treeNodes).values(notes.slice(0, 3));
+    useTreeStore.setState({ nodes: notes } as never);
+    const nodes = nodesOf(...notes.map((n) => `note:${n.id}`));
+    const seeds = collectAiBranchSeeds(nodes, [], []);
+    expect(seeds.map((s) => s.treeNodeId)).toEqual(["note-1", "note-2"]);
+    expect(
+      nodes.map(
+        (n) => !!buildAiBranchSeedChipMeta(n.id, seeds)?.notSentLocally,
+      ),
+    ).toEqual([true, false, false, true]);
+    await db
+      .update(treeNodes)
+      .set({ contextMode: "hidden" })
+      .where(eq(treeNodes.id, "note-2"));
+    const gen = generateSpy();
+    await run(seeds);
+    expect(h.send).toHaveBeenCalledTimes(1);
+    expect(firstCall(gen)[2]).toEqual([
+      { type: "note", title: notes[1].title, body: notes[1].synopsis },
+    ]);
+    const request = JSON.stringify(h.send.mock.calls[0][0]);
+    for (const [i, note] of notes.entries()) {
+      expect(request.includes(note.title)).toBe(i === 1);
+      expect(request.includes(note.synopsis)).toBe(i === 1);
+      expect(request).not.toContain(note.id);
+    }
+  });
+
+  it.each(["scene", "note"] as const)(
+    "%s の種は現在の作品の DB で参照できる id に限る",
+    async (type) => {
+      await db
+        .insert(treeNodes)
+        .values({ id: "other", projectId: P2, nodeType: type });
+      const gen = generateSpy();
+      await run([
+        { type, title: "無印" },
+        { type, title: "別作品", treeNodeId: "other" },
+        { type, title: "未登録", treeNodeId: "missing" },
+        ...NON_CODEX,
+      ]);
+      expect(firstCall(gen)[2]).toEqual([SCENE, ...NON_CODEX.slice(1)]);
+      expect(sentText()).not.toMatch(/無印|別作品|未登録/);
+    },
+  );
+
+  it.each(["scene", "note"] as const)(
+    "%s の注記と送信はそれぞれの時点の保存値で判定する",
+    async (type) => {
+      const [base] = await treeApi.listNodes(P1);
+      const rows = Array.from({ length: 6 }, (_, i) => ({
+        ...base,
+        id: `tree-${i}`,
+        title: `種の題${i}`,
+        synopsis: `種の要旨${i}`,
+        contextMode: "mentioned",
+        nodeType: type,
+      }));
+      useTreeStore.setState({ nodes: rows } as never);
+      const nodes = nodesOf(...rows.map((r) => `${type}:${r.id}`));
+      const seeds = collectAiBranchSeeds(nodes, [], []);
+      expect(seeds).toHaveLength(rows.length);
+      const saved = [
+        { ...rows[0], contextMode: "hidden" },
+        { ...rows[1], contextMode: "unknown" },
+        { ...rows[3], projectId: P2 },
+        rows[4],
+        rows[5],
+      ];
+      const read = vi.spyOn(treeApi, "listNodes").mockResolvedValue(saved);
+      const nodeIds = rows.map((r) => r.id);
+      expect(
+        await listAiBranchTreeIdsNotSent({ projectId: P1, nodeIds }),
+      ).toEqual(new Set(nodeIds.slice(0, 4)));
+      read.mockResolvedValue([
+        ...saved.slice(0, -1),
+        { ...rows[5], contextMode: "hidden" },
+      ]);
+      await run(seeds);
+      expect(read).toHaveBeenCalledTimes(2);
+      const sent = sentText();
+      for (const [i, row] of rows.entries()) {
+        expect(sent.includes(row.title)).toBe(i === 4);
+        expect(sent.includes(row.synopsis)).toBe(i === 4);
+      }
+    },
+  );
+
+  it("送信時に扱いが不明な場面の種を除く", async () => {
+    const [scene] = await treeApi.listNodes(P1);
+    vi.spyOn(treeApi, "listNodes").mockResolvedValue([
+      { ...scene, contextMode: "unknown" },
+    ]);
+    const gen = generateSpy();
+    await run(NON_CODEX);
+    expect(firstCall(gen)[2]).toEqual(NON_CODEX.slice(1));
+    expect(sentText()).not.toContain(SCENE.title);
+    expect(sentText()).not.toContain(SCENE.body);
+  });
+
+  it("場面・ノートの判定を読めないときは送信せず終了する", async () => {
+    vi.spyOn(treeApi, "listNodes").mockRejectedValue(new Error("read"));
+    await expect(run(NON_CODEX)).rejects.toBeInstanceOf(
+      AiBranchHiddenCheckFailedError,
+    );
+    expect(h.send).not.toHaveBeenCalled();
+  });
+});
+
 describe("L2 全部の種が除かれる・Codex が無い", () => {
   it("選んだ種が全部除かれたら、種なしで送信 1 回（中止しない）", async () => {
     await put(E.baseHidden);
@@ -460,13 +597,13 @@ describe("L2 全部の種が除かれる・Codex が無い", () => {
     expect(sentText()).not.toContain(E.baseHidden.name);
   });
 
-  it("Codex が 0 件（seed も pin も）なら、判定を呼ばず、失敗もせず、非 Codex の seed は順序どおり全部残る", async () => {
+  it("Codex が 0 件なら Codex の判定を呼ばず、参照できる種は順序どおり残る", async () => {
     const spy = vi.spyOn(anyPhase, "listCodexIdsClosedForAiWithoutScene");
     const gen = generateSpy();
     await run(NON_CODEX);
     expect(spy).not.toHaveBeenCalled();
     expect(h.send).toHaveBeenCalledTimes(1);
-    expect(firstCall(gen)[2]).toEqual(NON_CODEX);
+    expect(firstCall(gen)[2]).toEqual([SCENE, ...NON_CODEX.slice(1)]);
   });
 
   it("除去しても順序は保たれる（Set の順にならない）", async () => {
@@ -496,7 +633,7 @@ describe("L2 全部の種が除かれる・Codex が無い", () => {
   it("id を持たない Codex の種は、由来を確かめられないので送らない", async () => {
     const gen = generateSpy();
     await run([...NON_CODEX, { type: "codex", title: "由来不明", body: "x" }]);
-    expect(firstCall(gen)[2]).toEqual(NON_CODEX);
+    expect(firstCall(gen)[2]).toEqual([SCENE, ...NON_CODEX.slice(1)]);
   });
 });
 
@@ -713,6 +850,9 @@ describe("L7 配線：generateAiBranchCards の呼び元は runAiBranchGeneratio
     expect(src).toMatch(
       /listAiBranchCodexIdsNotSent\(\{\s*projectId: aiBranchDialog\.authority\.projectId,\s*entryIds,?\s*\}\)/,
     );
+    expect(src).toMatch(
+      /listAiBranchTreeIdsNotSent\(\{\s*projectId: aiBranchDialog\.authority\.projectId,\s*nodeIds,?\s*\}\)/,
+    );
     expect(src).toMatch(/meta: buildAiBranchSeedChipMeta\(n\.id, seeds\)/);
     expect(src).toMatch(/seedNodeTitles = chips\.map\(\(c\) => c\.title\)/);
     expect(src).toMatch(/seedChipMeta = chips\.map\(\(c\) => c\.meta\)/);
@@ -784,9 +924,15 @@ describe("L14 確認ダイアログの注記の判定：送信の直前の判定
     expect(locally).toEqual([E.baseHidden.id, E.phaseReleased.id]);
   });
 
-  it("Codex 以外のノードは chip の情報が無く、種に載らない Codex（store に無い）は notSentLocally", () => {
+  it("付箋と収集済みの場面には注記がなく、種に載らない場面と Codex は notSentLocally", () => {
     expect(buildAiBranchSeedChipMeta("sticky:s1", [])).toBeUndefined();
-    expect(buildAiBranchSeedChipMeta("scene:x", [])).toBeUndefined();
+    expect(buildAiBranchSeedChipMeta("scene:scene-1", NON_CODEX)).toEqual({
+      treeNodeId: "scene-1",
+      notSentLocally: false,
+    });
+    expect(buildAiBranchSeedChipMeta("scene:x", [])).toEqual({
+      notSentLocally: true,
+    });
     expect(buildAiBranchSeedChipMeta("codex:c1", [])).toEqual({
       codexEntryId: "c1",
       notSentLocally: true,

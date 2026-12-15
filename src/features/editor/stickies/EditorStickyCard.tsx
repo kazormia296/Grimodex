@@ -226,6 +226,7 @@ export function EditorStickyCard({
     id: `editor-sticky:${sticky.id}`,
     enabled: dirty,
     isDirty: () => draftController.dirty,
+    generation: () => draftController.generation,
     flush: commitBody,
     discard: () => {
       draftController.discard();

@@ -20,11 +20,14 @@
 //! Proposal that appears between two pages is seen only by a read from the first
 //! page, so a screen re-reads from the first page when it is told something changed.
 //!
-//! The Chronicle state and title hints are not per Scene. The state reads
+//! The Chronicle state and event hints are not per Scene. The state reads
 //! `narrative_proposal_applications` (one row per imported event, no
 //! `proposal_id` index) once per page, so that statement scans the table (see
-//! `APPLIED_PROPOSALS_SQL`). Title hints read the project's events and indexed
+//! `APPLIED_PROPOSALS_SQL`). Hints read the project's events and indexed
 //! Application Contributions once per page with unapplied, titled Proposals.
+//! All eligible imports supply titles; a recency sort limits sealed quote
+//! extraction to the newest 2,000 of those imports. Previous answers use the
+//! latest Decision on each rejected project Proposal's current revision.
 //!
 //! What a revision's own record decides about Related Scenes (approval, Secret
 //! flag, Scope, canonical Freshness) comes from the same parts as the query-bound
@@ -45,11 +48,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::bulk_approval::{sealed_probable_duplicate, BulkApprovalContext, PlanSource};
-use super::chronicle_event_hints::{add_event_hints, ChronicleEventHint};
+use super::chronicle_event_hints::{revision_fields, ChronicleEventHint, EventHintTargets};
 use super::redecidable_proposals::{page_statuses, RedecideStatus};
 use super::retrieval_admission::{
     read_revision_static_eligibility, read_static_scope_authority, RevisionEligibilityReason,
-    RevisionSourceState, StaticEligibilityInput,
+    RevisionSourceState, RevisionStaticEligibility, StaticEligibilityInput,
 };
 use super::revision_eligibility::RevisionFreshnessReason;
 use crate::Database;
@@ -87,7 +90,9 @@ SELECT r.id, p.id, s.id, s.run_id, p.proposal_key, p.status,
             THEN EXISTS (SELECT 1
                            FROM json_each(r.reconciliation_envelope_json,
                                           '$.effectiveMaterialBasis.evidenceSet') ev
-                          WHERE json_extract(ev.value, '$.sourceKey') = ?2)
+                          WHERE typeof(ev.key) = 'integer'
+                            AND CASE WHEN ev.type = 'object'
+                                     THEN json_extract(ev.value, '$.sourceKey') = ?2 END)
             ELSE 0 END
  ORDER BY p.id
  LIMIT ?6";
@@ -257,8 +262,8 @@ struct PageRow {
     run_id: String,
     proposal_key: String,
     status: String,
-    payload_json: String,
-    envelope_json: String,
+    payload_json: Option<String>,
+    envelope_json: Option<String>,
     envelope_digest: Option<String>,
 }
 
@@ -366,8 +371,8 @@ fn read_page_rows(
                     run_id: row.get(3)?,
                     proposal_key: row.get(4)?,
                     status: row.get(5)?,
-                    payload_json: row.get(6)?,
-                    envelope_json: row.get(7)?,
+                    payload_json: row.get_ref(6)?.as_str().ok().map(str::to_owned),
+                    envelope_json: row.get_ref(7)?.as_str().ok().map(str::to_owned),
                     envelope_digest: row.get(8)?,
                 })
             },
@@ -437,47 +442,74 @@ fn read_scene_proposals(
     let authority = read_static_scope_authority(conn, project_id)?;
     let mut plan_contexts: HashMap<String, BulkApprovalContext> = HashMap::new();
     let mut items = Vec::with_capacity(rows.len());
+    let mut hint_targets = EventHintTargets::default();
     for row in &rows {
-        let envelope: Value = serde_json::from_str(&row.envelope_json).unwrap_or(Value::Null);
-        let revision_payload: Value =
-            serde_json::from_str(&row.payload_json).unwrap_or(Value::Null);
-        let title = revision_payload
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let payload_json = row.payload_json.as_deref();
+        let envelope_json = row.envelope_json.as_deref();
+        let (title, envelope) = revision_fields(
+            payload_json.unwrap_or_default(),
+            envelope_json.unwrap_or_default(),
+        );
         let (evidence, evidence_truncated, other_scene_ids) =
             scene_evidence(&envelope, &scene_source_key);
 
-        let eligibility = read_revision_static_eligibility(
-            conn,
-            project_id,
-            &StaticEligibilityInput {
-                revision_id: &row.revision_id,
-                proposal_id: &row.proposal_id,
-                envelope_json: &row.envelope_json,
-                envelope_digest: row.envelope_digest.as_deref(),
-                payload_json: &row.payload_json,
-            },
-            authority.as_ref(),
-        )?;
-
-        let context = plan_contexts
-            .entry(row.proposal_set_id.clone())
-            .or_insert_with(|| {
-                BulkApprovalContext::new(
-                    project_id,
+        let chronicle_state = if applied.contains(&row.proposal_id) {
+            SceneProposalChronicleState::Applied
+        } else {
+            SceneProposalChronicleState::NotApplied
+        };
+        // Eligibility rereads both columns. Keep partial display data out of all judgements.
+        let (eligibility, probable_duplicate) = if let (Some(payload_json), Some(envelope_json)) =
+            (payload_json, envelope_json)
+        {
+            let eligibility = read_revision_static_eligibility(
+                conn,
+                project_id,
+                &StaticEligibilityInput {
+                    revision_id: &row.revision_id,
+                    proposal_id: &row.proposal_id,
+                    envelope_json,
+                    envelope_digest: row.envelope_digest.as_deref(),
+                    payload_json,
+                },
+                authority.as_ref(),
+            )?;
+            let context = plan_contexts
+                .entry(row.proposal_set_id.clone())
+                .or_insert_with(|| {
+                    BulkApprovalContext::new(
+                        project_id,
+                        &row.run_id,
+                        &row.proposal_set_id,
+                        PlanSource::Verify,
+                    )
+                });
+            let duplicate =
+                match sealed_probable_duplicate(conn, context, &row.proposal_key, title.as_deref())
+                {
+                    None => SceneProposalDuplicateSuspicion::Unknown,
+                    Some(true) => SceneProposalDuplicateSuspicion::Probable,
+                    Some(false) => SceneProposalDuplicateSuspicion::None,
+                };
+            if chronicle_state == SceneProposalChronicleState::NotApplied {
+                hint_targets.include(
+                    items.len(),
+                    &row.proposal_id,
                     &row.run_id,
-                    &row.proposal_set_id,
-                    PlanSource::Verify,
-                )
-            });
-        let probable_duplicate =
-            match sealed_probable_duplicate(conn, context, &row.proposal_key, title.as_deref()) {
-                None => SceneProposalDuplicateSuspicion::Unknown,
-                Some(true) => SceneProposalDuplicateSuspicion::Probable,
-                Some(false) => SceneProposalDuplicateSuspicion::None,
-            };
-
+                    title.as_deref(),
+                    &envelope,
+                );
+            }
+            (eligibility, duplicate)
+        } else {
+            (
+                RevisionStaticEligibility {
+                    source: RevisionSourceState::Unknown,
+                    reasons: vec![RevisionEligibilityReason::MembershipUnavailable],
+                },
+                SceneProposalDuplicateSuspicion::Unknown,
+            )
+        };
         items.push(SceneProposalItem {
             redecide: statuses
                 .get(&row.proposal_id)
@@ -496,11 +528,7 @@ fn read_scene_proposals(
                 RevisionSourceState::Stale => SceneProposalSourceState::Stale,
                 RevisionSourceState::Unknown => SceneProposalSourceState::Unknown,
             },
-            chronicle_state: if applied.contains(&row.proposal_id) {
-                SceneProposalChronicleState::Applied
-            } else {
-                SceneProposalChronicleState::NotApplied
-            },
+            chronicle_state,
             existing_events: Vec::new(),
             probable_duplicate,
             related_use: SceneProposalRelatedUse {
@@ -513,13 +541,7 @@ fn read_scene_proposals(
             },
         });
     }
-    add_event_hints(
-        conn,
-        project_id,
-        items
-            .iter_mut()
-            .filter(|item| item.chronicle_state == SceneProposalChronicleState::NotApplied),
-    )?;
+    hint_targets.add_event_hints(conn, project_id, &mut items)?;
     Ok(SceneProposalPage {
         items,
         next_cursor,
@@ -560,6 +582,22 @@ mod tests {
             .expect("read the plan")
             .collect::<Result<Vec<_>, _>>()
             .expect("plan rows")
+    }
+
+    #[test]
+    fn same_answer_looks_up_the_latest_decision_by_proposal_index() {
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
+        db.with_conn(|conn| {
+            let lines = plan(conn, super::super::chronicle_event_hints::PREVIOUS_ANSWERS_SQL);
+            assert!(
+                lines.iter().any(|line| line.contains(
+                    "SEARCH latest USING INDEX idx_narrative_decisions_proposal_created_id (proposal_id=?)"
+                )),
+                "{lines:?}"
+            );
+            Ok(())
+        })
+        .expect("inspect the plan");
     }
 
     #[test]

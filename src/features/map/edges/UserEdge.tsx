@@ -169,6 +169,7 @@ function InlineLabel({
     scope: { kind: "map-edge-label", entityId: participantId },
     enabled: editing,
     isDirty: () => editingRef.current && draftController.dirty,
+    generation: () => draftController.generation,
     flush: commitEdit,
     discard: cancelEdit,
     recovery: () =>
