@@ -57,6 +57,37 @@ describe("domainObjectKeyToString", () => {
     }
   });
 
+  it.each([
+    ["a byte-order mark alone", "﻿"],
+    ["a next-line control alone", "\u0085"],
+    ["leading contract whitespace", " c"],
+    ["trailing contract whitespace", "c﻿"],
+    ["a C0 control", "a\u0001b"],
+    ["a tab", "a\tb"],
+    ["DEL", "a\u007Fb"],
+    ["an internal next-line control", "a\u0085b"],
+    ["257 UTF-8 bytes", "a".repeat(257)],
+    ["258 UTF-8 bytes in 86 characters", "あ".repeat(86)],
+    ["a lone high surrogate", "\uD800"],
+    ["a lone low surrogate", "a\uDC00"],
+  ])("rejects a state change id with %s", (_label, changeId) => {
+    expect(() =>
+      assertValidDomainObjectKey({ kind: "codex-state-change", changeId }),
+    ).toThrow(TypeError);
+  });
+
+  it.each([
+    ["256 ASCII bytes", "a".repeat(256)],
+    ["256 UTF-8 bytes", "あ".repeat(85) + "a"],
+    ["an internal space", "a b"],
+    ["an internal byte-order mark", "a﻿b"],
+    ["a surrogate pair", "a\u{1F600}"],
+  ])("accepts a state change id with %s", (_label, changeId) => {
+    expect(() =>
+      assertValidDomainObjectKey({ kind: "codex-state-change", changeId }),
+    ).not.toThrow();
+  });
+
   it("keeps child identities independent from aggregate roots", () => {
     expect(
       domainObjectKeyToString({ kind: "plot-marker", markerId: "marker-1" }),

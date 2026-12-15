@@ -17,6 +17,7 @@ use grimodex_core::narrative_dependency::{
     DependencyEffectInput, DependencyEffectRegistry, DependencyRole,
     EvidenceFreshness as V2EvidenceFreshness, SourceChangeClass,
 };
+use grimodex_core::state_change::valid_state_id;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -3964,7 +3965,7 @@ fn source_identity_for_event(
         // State changes are contribution targets, not catalog Sources.
         "codex-state-change" => {
             anyhow::ensure!(
-                !required("changeId")?.trim().is_empty()
+                valid_state_id(required("changeId")?)
                     && event.object_key.as_object().is_some_and(|key| key.len() == 2),
                 "NEX_CHANGE_FEED_OBJECT_KEY_INVALID: invalid codex-state-change key"
             );
@@ -6701,6 +6702,62 @@ mod tests {
             let event = routing_event(key, "update", None);
             assert!(affected_source_identities(PROJECT_ID, &[event]).is_err());
         }
+        Ok(())
+    }
+
+    /// The judgment must refuse and accept the same state change ids as the
+    /// Feed's key check (`valid_state_id`), not a per-language trim.
+    #[test]
+    fn codex_state_change_key_judgment_follows_the_state_id_contract() -> anyhow::Result<()> {
+        let refused = [
+            "\u{feff}".to_string(),
+            "\u{85}".to_string(),
+            " c".to_string(),
+            "c\u{feff}".to_string(),
+            "a\u{1}b".to_string(),
+            "a\tb".to_string(),
+            "\u{7f}".to_string(),
+            "a\u{85}b".to_string(),
+            "a".repeat(257),
+            "あ".repeat(86),
+        ];
+        let accepted = [
+            "change:1".to_string(),
+            "a".repeat(256),
+            "あ".repeat(85) + "a",
+            "a b".to_string(),
+            "a\u{feff}b".to_string(),
+        ];
+        let mut wrongly_accepted = Vec::new();
+        for change_id in &refused {
+            let event = routing_event(
+                serde_json::json!({"kind": "codex-state-change", "changeId": change_id}),
+                "update",
+                None,
+            );
+            if affected_source_identities(PROJECT_ID, &[event]).is_ok() {
+                wrongly_accepted.push(change_id.as_str());
+            }
+        }
+        anyhow::ensure!(
+            wrongly_accepted.is_empty(),
+            "refused state change ids were accepted: {wrongly_accepted:?}"
+        );
+        let mut wrongly_refused = Vec::new();
+        for change_id in &accepted {
+            let event = routing_event(
+                serde_json::json!({"kind": "codex-state-change", "changeId": change_id}),
+                "update",
+                None,
+            );
+            if affected_source_identities(PROJECT_ID, &[event]).is_err() {
+                wrongly_refused.push(change_id.as_str());
+            }
+        }
+        anyhow::ensure!(
+            wrongly_refused.is_empty(),
+            "valid state change ids were refused: {wrongly_refused:?}"
+        );
         Ok(())
     }
 

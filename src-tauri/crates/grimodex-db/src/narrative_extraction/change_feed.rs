@@ -6,6 +6,7 @@
 //! transaction so domain mutation, Undo journal, canonical Change Event, and
 //! the maintenance feed commit or roll back together.
 
+use grimodex_core::state_change::valid_state_id;
 use grimodex_core::summary_document::summary_plain;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -2074,6 +2075,14 @@ pub(crate) fn validate_event(event: &NarrativeChangeEventInput) -> anyhow::Resul
     // The feed stores the key verbatim. Never carry state or evidence alongside the id.
     if kind == "codex-state-change" {
         anyhow::ensure!(key.len() == 2, "unexpected codex-state-change key field");
+        // The changeId is a state history id: the contract the state history
+        // writer enforces (grimodex-core `valid_state_id`), not a per-language trim.
+        anyhow::ensure!(
+            key.get("changeId")
+                .and_then(Value::as_str)
+                .is_some_and(valid_state_id),
+            "objectKey.changeId is not a valid state change id"
+        );
     }
     if let Some(import_object_key) = key.get("objectKey") {
         anyhow::ensure!(
@@ -4272,6 +4281,60 @@ mod tests {
             }))?;
             assert!(validate_event(&event).is_err());
         }
+        Ok(())
+    }
+
+    /// The state history's id contract (`valid_state_id`). The Feed accepts and
+    /// refuses the same values as the TypeScript key check: U+FEFF and U+0085
+    /// alone, contract whitespace at either end, Cc controls, and the 256-byte
+    /// UTF-8 limit.
+    #[test]
+    fn codex_state_change_key_rejects_state_ids_the_contract_refuses() -> anyhow::Result<()> {
+        let event_for = |change_id: &str| -> anyhow::Result<NarrativeChangeEventInput> {
+            Ok(serde_json::from_value(json!({
+                "objectKey": {"kind": "codex-state-change", "changeId": change_id},
+                "changeKind": "metadata", "mutationKind": "delete", "beforeVersion": 1
+            }))?)
+        };
+        let refused = [
+            "\u{feff}".to_string(),
+            "\u{85}".to_string(),
+            " c".to_string(),
+            "c\u{feff}".to_string(),
+            "a\u{1}b".to_string(),
+            "a\tb".to_string(),
+            "\u{7f}".to_string(),
+            "a\u{85}b".to_string(),
+            "a".repeat(257),
+            "あ".repeat(86),
+        ];
+        let accepted = [
+            "change:1".to_string(),
+            "a".repeat(256),
+            "あ".repeat(85) + "a",
+            "a b".to_string(),
+            "a\u{feff}b".to_string(),
+        ];
+        let mut wrongly_accepted = Vec::new();
+        for change_id in &refused {
+            if validate_event(&event_for(change_id.as_str())?).is_ok() {
+                wrongly_accepted.push(change_id.as_str());
+            }
+        }
+        anyhow::ensure!(
+            wrongly_accepted.is_empty(),
+            "refused state change ids were accepted: {wrongly_accepted:?}"
+        );
+        let mut wrongly_refused = Vec::new();
+        for change_id in &accepted {
+            if validate_event(&event_for(change_id.as_str())?).is_err() {
+                wrongly_refused.push(change_id.as_str());
+            }
+        }
+        anyhow::ensure!(
+            wrongly_refused.is_empty(),
+            "valid state change ids were refused: {wrongly_refused:?}"
+        );
         Ok(())
     }
 
