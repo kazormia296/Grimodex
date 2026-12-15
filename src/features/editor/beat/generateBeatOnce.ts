@@ -13,6 +13,7 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { beatEditorOwner, placeBeatAtEnd } from "./beatOperations";
 import { documentKeyForEditor } from "../document/documentKey";
+import { isGridBeatMutationRunning } from "./gridBeatMutationQueue";
 import {
   bindInlineAiPrompt,
   InlineAiPhaseBodyBlockedError,
@@ -53,7 +54,13 @@ export async function generateBeatOnce(
       .getState()
       .getBeats(sceneId)
       .find(({ id }) => id === beatId);
-    if (!beat || !placeBeatAtEnd(editor, sceneId, beat)) return;
+    // 保存値の読みの間に Grid の保存が始まったら、仮の文を本文へ持ち出さない。
+    if (
+      !beat ||
+      isGridBeatMutationRunning(sceneId) ||
+      !placeBeatAtEnd(editor, sceneId, beat)
+    )
+      return;
   }
   if (isEditorBusyWithInlineAi(editor)) {
     guardInlineAiPending();

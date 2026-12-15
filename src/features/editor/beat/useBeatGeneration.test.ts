@@ -131,6 +131,7 @@ import {
 import { generateBeatOnce } from "./generateBeatOnce";
 import { useRoleSuggestionsStore } from "./roleSuggestionsStore";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
+import { runGridBeatMutation } from "./gridBeatMutationQueue";
 import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import { useBeatGeneration } from "./useBeatGeneration";
 import { seedWritableProject } from "@/test-utils/writableProject";
@@ -431,9 +432,11 @@ describe("useBeatGeneration", () => {
       expect(sent()).toHaveLength(1);
     });
 
-    it.each(["インライン AI", "文書の切替", "書込不可"])(
+    it.each(["インライン AI", "文書の切替", "書込不可", "Grid の保存"])(
       "%s の間は未配置のままにする",
       async (action) => {
+        let release = () => {};
+        let saving: Promise<void> | undefined;
         const run = generateBeatOnce(editor, store.getBeats(scene)[0], scene);
         await waitFor(() => expect(getNode).toHaveBeenCalled());
         if (action === "インライン AI") {
@@ -449,12 +452,22 @@ describe("useBeatGeneration", () => {
             }),
           ).toBe(true);
         } else if (action === "文書の切替") current = "other";
+        else if (action === "Grid の保存")
+          saving = runGridBeatMutation(
+            scene,
+            () =>
+              new Promise<void>((resolve) => {
+                release = resolve;
+              }),
+          );
         else writable.current = false;
         resume();
         await run;
         expect(store.getBeats(scene)).toEqual([beat]);
         expect(findBeatById(editor, beat.id)).toBeNull();
         expect(sent()).toHaveLength(0);
+        release();
+        await saving;
       },
     );
 
