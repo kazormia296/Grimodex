@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -74,6 +75,76 @@ const toastMocks = vi.hoisted(() => ({
   info: vi.fn(),
 }));
 vi.mock("sonner", () => ({ toast: toastMocks }));
+
+// 取り込みの有効化の試験。policy の 2 command（get と set）だけを横取りし、他の command は
+// 元の invoke へ流す。既定の get は manual-apply（フッターに出ない）にし、既存の試験は変えない。
+type PolicyReply =
+  | Record<string, unknown>
+  | Promise<Record<string, unknown>>
+  | Error;
+const tauriMocks = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  actual: undefined as
+    | undefined
+    | ((command: string, args?: Record<string, unknown>) => Promise<unknown>),
+}));
+const policyReplies = vi.hoisted(() => ({
+  get: [] as PolicyReply[],
+  set: [] as PolicyReply[],
+}));
+vi.mock("@/lib/tauri", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/tauri")>();
+  tauriMocks.actual = actual.invoke as unknown as (
+    command: string,
+    args?: Record<string, unknown>,
+  ) => Promise<unknown>;
+  return { ...actual, invoke: tauriMocks.invoke };
+});
+
+function policyPayload(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    runtimeMode: "manual-apply",
+    effectiveMode: "manual-apply",
+    maintenanceEnabled: false,
+    maintenancePreviewAllowed: false,
+    genericImportEnabled: false,
+    backgroundAiEnabled: false,
+    version: 1,
+    ...overrides,
+  };
+}
+
+function answerPolicy(
+  queue: PolicyReply[],
+  fallback: PolicyReply,
+): Promise<unknown> {
+  const reply = queue.shift() ?? fallback;
+  if (reply instanceof Error) return Promise.reject(reply);
+  return Promise.resolve(reply);
+}
+
+beforeEach(() => {
+  policyReplies.get.length = 0;
+  policyReplies.set.length = 0;
+  tauriMocks.invoke.mockImplementation(
+    (command: string, args?: Record<string, unknown>) => {
+      if (command === "narrative_runtime_policy_get") {
+        return answerPolicy(policyReplies.get, policyPayload());
+      }
+      if (command === "narrative_runtime_policy_set") {
+        return answerPolicy(
+          policyReplies.set,
+          new Error("unexpected narrative_runtime_policy_set"),
+        );
+      }
+      return tauriMocks.actual
+        ? tauriMocks.actual(command, args)
+        : Promise.reject(new Error(`unmocked invoke: ${command}`));
+    },
+  );
+});
 
 import { ChronicleExtractDialog } from "./ChronicleExtractDialog";
 import type { ChronicleProposalActionRef } from "./extraction/chronicleProposalActions";
@@ -1716,5 +1787,428 @@ describe("ChronicleExtractDialog 場面 1 つの抽出（SSE/1）", () => {
       );
       expect(screen.getByRole("combobox")).toHaveValue("folder-a");
     });
+  });
+});
+
+describe("ChronicleExtractDialog 取り込みを有効にする（P0d）", () => {
+  const ENABLE_BUTTON = "取り込みを有効にする…";
+  const STOPPED_TEXT = "この作業場では取り込みが止まっています。";
+  const CONFIRM_TITLE = "年表への取り込みを有効にしますか";
+  const DONE_TEXT = "年表への取り込みを有効にしました。";
+  const STALE_TEXT =
+    "この作業場の設定が別の場所で変わりました。一覧を読み直してから、もう一度お試しください。";
+  const FAILED_TEXT = "取り込みを有効にできませんでした。";
+
+  function reviewOnly(
+    version: number,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return policyPayload({
+      runtimeMode: "review-only",
+      effectiveMode: "review-only",
+      version,
+      ...overrides,
+    });
+  }
+
+  function manualApply(
+    version: number,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return policyPayload({
+      runtimeMode: "manual-apply",
+      effectiveMode: "manual-apply",
+      version,
+      ...overrides,
+    });
+  }
+
+  function renderDialog() {
+    return render(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+  }
+
+  function callsTo(command: string): unknown[][] {
+    return tauriMocks.invoke.mock.calls.filter(([name]) => name === command);
+  }
+
+  function setArgs(): unknown[] {
+    return callsTo("narrative_runtime_policy_set").map(([, args]) => args);
+  }
+
+  async function flush(): Promise<void> {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  function confirmDialog(): HTMLElement | null {
+    return screen.queryByRole("dialog", { name: CONFIRM_TITLE });
+  }
+
+  async function openConfirm(): Promise<HTMLElement> {
+    fireEvent.click(await screen.findByRole("button", { name: ENABLE_BUTTON }));
+    return screen.findByRole("dialog", { name: CONFIRM_TITLE });
+  }
+
+  async function confirmEnable(): Promise<void> {
+    const dialog = await openConfirm();
+    fireEvent.click(within(dialog).getByRole("button", { name: "有効にする" }));
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    _resetMutationAuthorityForTests();
+    resetChronicleExtractionStoreForTests();
+    publishScope(SCOPE_A);
+    useTreeStore.setState({
+      activeSceneId: undefined,
+      nodes: [node("folder-a", "folder", null)],
+    });
+    apiMocks.listEvents.mockResolvedValue([]);
+    extractionMocks.discoverChronicleTaskResumeCandidates.mockReset();
+    extractionMocks.discoverChronicleTaskResumeCandidates.mockResolvedValue([]);
+    extractionMocks.restoreChronicleExtractionReview.mockResolvedValue(null);
+  });
+
+  it("取り込みが止まっている（review-only）では説明とボタンを出し、manual-apply では出さない", async () => {
+    policyReplies.get.push(reviewOnly(3));
+    const first = renderDialog();
+    expect(await screen.findByText(STOPPED_TEXT)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+    first.unmount();
+
+    policyReplies.get.push(manualApply(3));
+    renderDialog();
+    await flush();
+    expect(callsTo("narrative_runtime_policy_get")).toHaveLength(2);
+    expect(screen.queryByText(STOPPED_TEXT)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: ENABLE_BUTTON }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("実効が disabled（hard-disable）の review-only では出さない", async () => {
+    policyReplies.get.push(reviewOnly(3, { effectiveMode: "disabled" }));
+    renderDialog();
+    await flush();
+    expect(callsTo("narrative_runtime_policy_get")).toHaveLength(1);
+    expect(
+      screen.queryByRole("button", { name: ENABLE_BUTTON }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("提案のレビューがある時のフッターにも出す", async () => {
+    seedProjection();
+    policyReplies.get.push(reviewOnly(3));
+    renderDialog();
+    expect(
+      await screen.findByRole("button", { name: ENABLE_BUTTON }),
+    ).toBeInTheDocument();
+  });
+
+  it("キャンセルでは何も送らない", async () => {
+    policyReplies.get.push(reviewOnly(3));
+    renderDialog();
+    const dialog = await openConfirm();
+    fireEvent.click(within(dialog).getByRole("button", { name: "キャンセル" }));
+    await waitFor(() => expect(confirmDialog()).not.toBeInTheDocument());
+    await flush();
+    expect(callsTo("narrative_runtime_policy_get")).toHaveLength(1);
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+  });
+
+  it("有効にすると、最新の版を expectedVersion にし、ほかの 3 つは最新で読んだ値のまま送る", async () => {
+    policyReplies.get.push(
+      reviewOnly(3),
+      reviewOnly(5, { maintenanceEnabled: true, backgroundAiEnabled: true }),
+      manualApply(6, { maintenanceEnabled: true, backgroundAiEnabled: true }),
+    );
+    policyReplies.set.push(
+      manualApply(6, { maintenanceEnabled: true, backgroundAiEnabled: true }),
+    );
+    renderDialog();
+    await confirmEnable();
+    await waitFor(() => expect(setArgs()).toHaveLength(1));
+    expect(setArgs()[0]).toEqual({
+      payload: {
+        expectedVersion: 5,
+        runtimeMode: "manual-apply",
+        maintenanceEnabled: true,
+        genericImportEnabled: false,
+        backgroundAiEnabled: true,
+      },
+    });
+  });
+
+  it("成功で完了の文（status）が出て、説明とボタンは消える", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3), manualApply(4));
+    policyReplies.set.push(manualApply(4));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(DONE_TEXT)).toHaveAttribute(
+      "role",
+      "status",
+    );
+    expect(screen.queryByText(STOPPED_TEXT)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: ENABLE_BUTTON }),
+    ).not.toBeInTheDocument();
+    expect(confirmDialog()).not.toBeInTheDocument();
+    expect(setArgs()).toHaveLength(1);
+  });
+
+  it("送信が失敗し、読み直した版が変わっていたら版違いの文（alert）。文字列は見ない", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3), reviewOnly(4));
+    policyReplies.set.push(new Error("ipc unavailable"));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(STALE_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(screen.queryByText(FAILED_TEXT)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+  });
+
+  it("送信が版違いの文字列で失敗しても、読み直した版が同じなら失敗の文（alert）", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3), reviewOnly(3));
+    policyReplies.set.push(new Error("runtime policy version conflict"));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(FAILED_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+  });
+
+  it("送信も読み直しも失敗したら失敗の文", async () => {
+    policyReplies.get.push(
+      reviewOnly(3),
+      reviewOnly(3),
+      new Error("get failed"),
+    );
+    policyReplies.set.push(new Error("ipc unavailable"));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(FAILED_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+    // 読み直せなかったので、表示中の policy を残す（ボタンは残り、もう一度できる）。
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+  });
+
+  it("最新を読んだら review-only でなくなっていた時は送らず、説明とボタンを消す", async () => {
+    policyReplies.get.push(reviewOnly(3), manualApply(4));
+    renderDialog();
+    await confirmEnable();
+    await waitFor(() => expect(confirmDialog()).not.toBeInTheDocument());
+    await flush();
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+    expect(
+      screen.queryByRole("button", { name: ENABLE_BUTTON }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(FAILED_TEXT)).not.toBeInTheDocument();
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+  });
+
+  it("最新の読み取りが失敗したら送らず、失敗の文を出し、ボタンは残す", async () => {
+    policyReplies.get.push(reviewOnly(3), new Error("get failed"));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(FAILED_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    await waitFor(() => expect(confirmDialog()).not.toBeInTheDocument());
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+  });
+
+  it("閉じた時は表示中の policy を捨て、開き直すと読み直す", async () => {
+    policyReplies.get.push(reviewOnly(3), manualApply(4));
+    const first = renderDialog();
+    expect(await screen.findByText(STOPPED_TEXT)).toBeInTheDocument();
+    first.rerender(
+      <ChronicleExtractDialog
+        open={false}
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+    first.rerender(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+    await flush();
+    expect(callsTo("narrative_runtime_policy_get")).toHaveLength(2);
+    expect(screen.queryByText(STOPPED_TEXT)).not.toBeInTheDocument();
+  });
+
+  it("送信中は「有効にする」と「キャンセル」を押せず、二重に送らない", async () => {
+    let resolveSet!: (value: Record<string, unknown>) => void;
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3), manualApply(4));
+    policyReplies.set.push(
+      new Promise<Record<string, unknown>>((resolve) => {
+        resolveSet = resolve;
+      }),
+    );
+    renderDialog();
+    const dialog = await openConfirm();
+    fireEvent.click(within(dialog).getByRole("button", { name: "有効にする" }));
+    await waitFor(() => expect(setArgs()).toHaveLength(1));
+    expect(
+      within(dialog).getByRole("button", { name: "有効にする" }),
+    ).toBeDisabled();
+    expect(
+      within(dialog).getByRole("button", { name: "キャンセル" }),
+    ).toBeDisabled();
+    resolveSet(manualApply(4));
+    expect(await screen.findByText(DONE_TEXT)).toBeInTheDocument();
+    expect(setArgs()).toHaveLength(1);
+  });
+
+  it("送る前に閉じた後で最新の読み取りが返っても、送らない", async () => {
+    let resolveLatest!: (value: Record<string, unknown>) => void;
+    policyReplies.get.push(
+      reviewOnly(3),
+      new Promise<Record<string, unknown>>((resolve) => {
+        resolveLatest = resolve;
+      }),
+    );
+    const { rerender } = renderDialog();
+    await confirmEnable();
+    await waitFor(() =>
+      expect(callsTo("narrative_runtime_policy_get")).toHaveLength(2),
+    );
+    rerender(
+      <ChronicleExtractDialog
+        open={false}
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+    resolveLatest(reviewOnly(5));
+    await flush();
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+  });
+
+  it("set の応答が壊れていても、読み直しが manual-apply なら完了の文（status）。版違いの文は出ない", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3), manualApply(4));
+    policyReplies.set.push(policyPayload({ version: null }));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(DONE_TEXT)).toHaveAttribute(
+      "role",
+      "status",
+    );
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+    expect(screen.queryByText(FAILED_TEXT)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: ENABLE_BUTTON }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("set の応答が壊れて読み直しも有効でなければ、版違いではなく失敗の文（alert）", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3), reviewOnly(4));
+    policyReplies.set.push(policyPayload({ version: null }));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(FAILED_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+  });
+
+  it("送る前の最新の応答が壊れていたら、送らず、失敗の文を出し、ボタンは残す", async () => {
+    policyReplies.get.push(reviewOnly(3), reviewOnly(3, { version: null }));
+    renderDialog();
+    await confirmEnable();
+    expect(await screen.findByText(FAILED_TEXT)).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    await waitFor(() => expect(confirmDialog()).not.toBeInTheDocument());
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
+  });
+
+  it("送る前の読み取りの間に作業場を切り替えたら、送らず、文も出さない", async () => {
+    let resolveLatest!: (value: Record<string, unknown>) => void;
+    policyReplies.get.push(
+      reviewOnly(3),
+      new Promise<Record<string, unknown>>((resolve) => {
+        resolveLatest = resolve;
+      }),
+    );
+    const { rerender } = renderDialog();
+    await confirmEnable();
+    await waitFor(() =>
+      expect(callsTo("narrative_runtime_policy_get")).toHaveLength(2),
+    );
+    publishScope(SCOPE_B);
+    rerender(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_B}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+    // 作業場 A の読みは後から返るが、送らない（set が呼ばれない）。
+    resolveLatest(reviewOnly(5));
+    await flush();
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+    expect(screen.queryByText(DONE_TEXT)).not.toBeInTheDocument();
+    expect(screen.queryByText(STALE_TEXT)).not.toBeInTheDocument();
+    expect(screen.queryByText(FAILED_TEXT)).not.toBeInTheDocument();
+  });
+
+  it("送る前の読み取りの間に作業場を切り替えたら、確認ダイアログを文なしで閉じ、古い読みで表示を変えない", async () => {
+    let resolveLatest!: (value: Record<string, unknown>) => void;
+    policyReplies.get.push(
+      reviewOnly(3),
+      new Promise<Record<string, unknown>>((resolve) => {
+        resolveLatest = resolve;
+      }),
+    );
+    const { rerender } = renderDialog();
+    await confirmEnable();
+    await waitFor(() =>
+      expect(callsTo("narrative_runtime_policy_get")).toHaveLength(2),
+    );
+    publishScope(SCOPE_B);
+    // 親は閉じず、画面は開いたまま作業場だけが変わる（確認だけを閉じる形）。
+    rerender(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_B}
+        isActive
+        onOpenChange={vi.fn()}
+      />,
+    );
+    resolveLatest(manualApply(5));
+    await waitFor(() => expect(confirmDialog()).not.toBeInTheDocument());
+    expect(callsTo("narrative_runtime_policy_set")).toHaveLength(0);
+    expect(screen.queryByText(DONE_TEXT)).not.toBeInTheDocument();
+    // 古い読み（manual-apply）で表示を変えない。ボタンは残る。
+    expect(screen.getByRole("button", { name: ENABLE_BUTTON })).toBeEnabled();
   });
 });
