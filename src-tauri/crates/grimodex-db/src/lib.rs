@@ -1089,7 +1089,7 @@ pub mod scene_body;
 pub mod schema_contract;
 pub mod session_work;
 pub mod snippet_writes;
-// 履歴の読取りを接続するまでは v56 の行変換のみ。
+// 履歴の行変換、取引内の照合、項目内の読取り。呼び出し（IPC）は未接続。
 #[cfg_attr(not(test), allow(dead_code))]
 mod state_history;
 pub mod structure_health;

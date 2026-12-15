@@ -333,6 +333,7 @@ export interface ChatState {
       _rateLimitRetry?: number;
       /** Internal UI handshake fired exactly when this draft is accepted. */
       _onAccepted?: () => void;
+      _onCliNoResponse?: (sessionId: string) => boolean;
     },
   ) => Promise<void>;
   buildPromptForCopy: (

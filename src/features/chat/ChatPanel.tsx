@@ -964,6 +964,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         overrideAgentMode?: boolean;
         mentionedSceneIds?: string[];
         commandInstruction?: string;
+        _onCliNoResponse?: (sessionId: string) => boolean;
       },
     ): Promise<boolean> => {
       // PUB-G 前の必須 4（DR-DA2B-R24、R26）：Enter（keymap の onSubmit）は送信ボタンの

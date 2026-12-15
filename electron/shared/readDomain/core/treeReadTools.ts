@@ -2,6 +2,7 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 
 import type { CoreReadContext } from "../../mastraRead/ports.js";
 import { treeNodes } from "../db/schema.js";
+import { isNoteHiddenFromAi } from "../features/codex/context/codexVisibilityPolicy.js";
 import { cmpKeys } from "../features/tree/fractionalIndex.js";
 import { orderNodesInReadingOrder } from "../features/tree/treeReadingOrder.js";
 import { prosemirrorToText } from "../lib/prosemirror.js";
@@ -163,12 +164,14 @@ export async function getSceneTimelineNeighbors(
   const projectId = requireCoreProjectId(ctx);
   const db = ctx.getDb();
 
-  const [target] = await db
+  const [row] = await db
     .select({
       id: treeNodes.id,
       projectId: treeNodes.projectId,
       storyTimeOrder: treeNodes.storyTimeOrder,
       storyTimeLabel: treeNodes.storyTimeLabel,
+      nodeType: treeNodes.nodeType,
+      contextMode: treeNodes.contextMode,
     })
     .from(treeNodes)
     .where(
@@ -178,6 +181,8 @@ export async function getSceneTimelineNeighbors(
         isNull(treeNodes.archivedAt),
       ),
     );
+  // AI に見せる節点だけを対象にする。見せない節点は、無い場合と同じ応答になる。
+  const target = row && !isNoteHiddenFromAi(row) ? row : undefined;
 
   if (!target || !target.storyTimeOrder) {
     return {
