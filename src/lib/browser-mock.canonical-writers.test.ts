@@ -1192,4 +1192,55 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
       },
     ]);
   });
+
+  it("tree_node_create で作った場面に、製品の既定と同じ scope の registry と binding を入れる", async () => {
+    const create = (id: string) =>
+      mock.invoke("tree_node_create", {
+        payload: {
+          ...context(`scope-create-${id}`),
+          id,
+          projectId: "default-project",
+          parentId: null,
+          nodeType: "scene",
+          title: id,
+          sortOrder: "a0",
+        },
+      });
+    await create("scope-scene-1");
+    await create("scope-scene-2");
+
+    const registries = await rows(
+      mock,
+      "SELECT registry_version, version FROM narrative_scope_registries WHERE project_id = 'default-project'",
+    );
+    expect(registries).toEqual([
+      { registry_version: "narrative-scene-scope-registry/1", version: 1 },
+    ]);
+
+    for (const sceneId of ["scope-scene-1", "scope-scene-2"]) {
+      // 書込みの読み（loadBeatOperationTarget）と同じ結合と条件で読む。
+      const [bound] = await rows(
+        mock,
+        `SELECT b.compatibility_marker, b.query_identity_json,
+                b.material_constraint_json, b.knowledge_holder_json,
+                b.audience_json, b.version, typeof(b.scene_incarnation_id) AS kind
+           FROM tree_nodes tn
+           JOIN narrative_scene_scope_bindings b
+             ON b.scene_id = tn.id AND b.project_id = tn.project_id
+          WHERE tn.id = ?`,
+        [sceneId],
+      );
+      expect(bound).toEqual({
+        compatibility_marker: "unknown",
+        query_identity_json:
+          '{"timeline":{"kind":"unresolved","reason":"legacy-axis-unknown"},"worldline":{"kind":"unresolved","reason":"legacy-axis-unknown"},"narrativeLayer":{"kind":"unresolved","reason":"legacy-axis-unknown"}}',
+        material_constraint_json:
+          '{"timeline":{"kind":"any"},"worldline":{"kind":"any"},"narrativeLayer":{"kind":"any"}}',
+        knowledge_holder_json: '{"kind":"reader"}',
+        audience_json: '{"kind":"reader"}',
+        version: 1,
+        kind: "text",
+      });
+    }
+  });
 });

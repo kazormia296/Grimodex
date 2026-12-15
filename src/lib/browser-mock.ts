@@ -74,6 +74,7 @@ import {
   seedBrowserTutorialProject,
   TUTORIAL_PROJECT_ID,
 } from "./browser-mock/tutorialSeed";
+import { seedSceneScopeBindings } from "./browser-mock/sceneScopeSeed";
 import {
   AI_AUDIT_JOURNAL_FORMAT_VERSION,
   type AiAuditJournalBatch,
@@ -26924,6 +26925,10 @@ export async function createBrowserMock(
         );
         if (db.getRowsModified() !== 1) {
           throw new Error(`tree node '${id}' was not created`);
+        }
+        // 製品の作成と同じく、場面に scope の行（registry と binding）を入れる。Grid の書込みの読みが binding を要る。
+        if (nodeType === "scene") {
+          seedSceneScopeBindings(db, identity.projectId, [id], now);
         }
         if (restoreState) {
           restoreBrowserTreeNodeState(id, identity.projectId, restoreState);
