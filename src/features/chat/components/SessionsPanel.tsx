@@ -194,6 +194,7 @@ function SessionItem({
     id: `chat-session-title:${session.id}`,
     enabled: isEditing,
     isDirty: () => editingRef.current && renameController.dirty,
+    generation: () => renameController.generation,
     flush: handleRenameSubmit,
     discard: cancelRename,
     recovery: () =>

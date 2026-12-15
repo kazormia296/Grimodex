@@ -347,6 +347,7 @@ function TreeNodeItemImpl({
     scope: { kind: "tree-node", entityId: node.id },
     enabled: isEditing,
     isDirty: () => editingRef.current && titleController.dirty,
+    generation: () => titleController.generation,
     flush: finishEdit,
     discard: cancelEdit,
     recovery: () =>

@@ -14,6 +14,7 @@ export interface QuiescentDraftParticipantOptions {
   scope?: QuiescenceParticipantScope;
   /** Must read refs so it remains valid after the component unmounts. */
   isDirty: () => boolean;
+  generation?: () => number;
   /** Persist the latest ref-backed draft. Rejections veto strict lifecycle. */
   flush: (options?: QuiescenceParticipantFlushOptions) => Promise<void>;
   /** Explicit destructive lifecycle path. */
@@ -67,6 +68,9 @@ export function useQuiescentDraftParticipant(
         return session.current.scope;
       },
       isDirty: () => session.current.isDirty(),
+      get generation() {
+        return session.current.generation;
+      },
       flush: (options?: QuiescenceParticipantFlushOptions): Promise<void> => {
         if (inFlight) return inFlight;
         let flushResult: Promise<void>;
