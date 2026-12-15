@@ -15,6 +15,7 @@ import {
   loadBeatTextById,
 } from "@/features/editor/beat/editUnplacedBeatFromGrid";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
+import { getConfirmedGridBeat } from "@/features/editor/beat/unplacedBeatBasis";
 import { useGridStore } from "./gridStore";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import { useLatestValueDraftController } from "@/application/lifecycle/latestValueDraftController";
@@ -459,6 +460,9 @@ function BeatListItem({
         throw new Error(`Grid Beat edit target is unavailable: ${sceneId}`);
       }
       await editUnplacedBeatFromGrid(sceneId, draftBeatId, next, before);
+      // この編集が保存した行を、次の保存の基点にする。開いた時の行は、保存の後には古い（取消の保存が拒まれる）。
+      const confirmed = getConfirmedGridBeat(sceneId, draftBeatId);
+      if (confirmed) draftBeforeRef.current = confirmed;
     },
   );
 
