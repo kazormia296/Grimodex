@@ -1,6 +1,6 @@
 import i18next from "@/lib/i18n";
 import {
-  dismissSwitchBlockedNotice,
+  beginSwitchAttempt,
   notifySwitchFailure,
 } from "@/application/lifecycle/switchBlockedNotice";
 
@@ -12,12 +12,15 @@ import {
 export async function runProjectLoadWithFailureToast(
   load: () => Promise<void>,
 ): Promise<void> {
-  dismissSwitchBlockedNotice();
+  const attempt = beginSwitchAttempt();
   try {
     await load();
   } catch (error) {
-    notifySwitchFailure(error, i18next.t("project.switchFailed"), () =>
-      runProjectLoadWithFailureToast(load),
+    notifySwitchFailure(
+      error,
+      i18next.t("project.switchFailed"),
+      () => runProjectLoadWithFailureToast(load),
+      attempt,
     );
   }
 }
