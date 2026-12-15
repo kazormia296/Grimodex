@@ -36,8 +36,6 @@ export interface PhaseDraft {
   retyped?: boolean;
   /** 破棄が未確定。閉じ直しても次の選択まで自動で送らない。 */
   needsChoice?: boolean;
-  /** この欄の保存が版の衝突で拒まれた（送信前の照合か書込みの拒否）。A′の判定に使う。 */
-  conflicted?: boolean;
 }
 
 const FIELDS: readonly PhaseDraftField[] = ["summary", "content"];
@@ -52,8 +50,6 @@ interface PhaseDraftView {
   entryId: string;
   isRetired: () => boolean;
   isCurrent: () => boolean;
-  /** 拒否の時に、生きた下書きへ conflicted を付ける（DetailsTab の persistPhasePatch が渡す）。 */
-  markConflict?: () => void;
 }
 
 /** 保存する欄の生値を照合し、同じ行から書込みに使う版を返す。 */
@@ -81,7 +77,6 @@ export async function assertPhaseStillBased(
 export function rejectPhaseDraft(phaseId: string, view: PhaseDraftView): never {
   const message = `phase changed since the draft: ${phaseId}`;
   toast.error(i18next.t("phase.editConflict"));
-  view.markConflict?.();
   if (view.isRetired()) throw new AlreadyNotifiedSaveError(message);
   requestPhaseChoice(view.entryId, phaseId);
   throw new AlreadyNotifiedSaveError(message);
@@ -132,8 +127,6 @@ interface PhaseFieldHandle {
 export function usePhaseDraftRestore(options: {
   entryId: string;
   activePhaseId: string | null;
-  /** 描画の時に draftOnly の衝突が出ていた Phase（A′の預けの判定に使う）。 */
-  draftConflictPhaseIds: ReadonlySet<string>;
   fields: Record<PhaseDraftField, PhaseFieldHandle>;
   markDirty: (phaseId: string) => void;
   clearDirtyIfSettled: (phaseId: string) => void;
@@ -146,20 +139,10 @@ export function usePhaseDraftRestore(options: {
   // 外れる時だけ預ける。phase の切替では、下書きはこの部品の Map に残る。
   useEffect(
     () => () => {
-      const { entryId, fields, clearDirtyIfSettled, draftConflictPhaseIds } =
-        latest.current;
+      const { entryId, fields, clearDirtyIfSettled } = latest.current;
       for (const field of FIELDS) {
         const { drafts, autoSave } = fields[field];
         for (const phaseId of drafts.keys()) {
-          // A′：他方の欄が版の衝突で拒まれている Phase の下書きは、開き直しても次の選択まで送らない。
-          const otherField = field === "summary" ? "content" : "summary";
-          const held = drafts.get(phaseId);
-          if (
-            held &&
-            draftConflictPhaseIds.has(phaseId) &&
-            fields[otherField].drafts.get(phaseId)?.conflicted
-          )
-            held.needsChoice = true;
           holdDetachedDraft<PhaseDraft["base"]>(
             keyOf(entryId, phaseId, field),
             {

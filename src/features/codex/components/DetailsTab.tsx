@@ -307,10 +307,6 @@ export function DetailsTab({
   const readComposition = useCompositionActivity(rootRef);
   useDropPhaseDraftConflicts(entry.id);
   const hasEntryPhaseConflict = entryPhaseConflict !== undefined;
-  // A′：下書きの衝突（送らない帯）が出ていた Phase。外れる時の預けの判定に使う。
-  const draftConflictPhaseIds = new Set(
-    found.filter((c) => isDraftConflict(c)).map((c) => c.documentKey.phaseId),
-  );
 
   const documentKeyForPhase = useCallback(
     (phaseId: string): DetailDraftSource => ({
@@ -375,9 +371,6 @@ export function DetailsTab({
           drafts.get(phaseId) === draft &&
           draft.reservation === snapshot.reservation &&
           !draft.needsChoice,
-        markConflict: () => {
-          draft.conflicted = true;
-        },
       };
       phaseQueuedWritesRef.current.set(
         phaseId,
@@ -642,7 +635,6 @@ export function DetailsTab({
   const markPhaseEdited = usePhaseDraftRestore({
     entryId: entry.id,
     activePhaseId,
-    draftConflictPhaseIds,
     fields: {
       summary: {
         drafts: pendingPhaseSummariesRef.current,
@@ -1053,6 +1045,13 @@ export function DetailsTab({
       drafts.set(phaseId, draft);
     }
     if (reloadsRef.current.get(phaseId)?.explicit) draft.needsChoice = true;
+    // 帯の出ている間に打った下書きは、閉じ直しても次の選択まで送らない（保持の実行中は保持が勝つ）。
+    const draftBanded = phaseConflicts(
+      useExternalWriteStore.getState().conflicts,
+      entry.id,
+    ).some((c) => c.documentKey.phaseId === phaseId && isDraftConflict(c));
+    if (draftBanded && !keepingPhaseIdsRef.current.has(phaseId))
+      draft.needsChoice = true;
     draft.edits = (draft.edits ?? 0) + 1;
     draft.reservation = { scheduled: schedule() };
   };
