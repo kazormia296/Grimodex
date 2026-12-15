@@ -172,7 +172,7 @@ export type D2aRoute =
 
 /**
  * `own-data-read` (K3/2): typed reads of the author's own data that publish
- * nothing outside the profile.  46 commands, each checked by K3/2 to have no
+ * nothing outside the profile.  48 commands, each checked by K3/2 to have no
  * write in its function body.  A command belongs here, in `DENIED_COMMANDS`,
  * in `INTERNAL_COMMANDS`, in the license ledger or in the typed-result
  * ledger, never two; adding or removing a command here needs a new draftRef.
@@ -188,10 +188,11 @@ const OWN_DATA_READ_COMMANDS = [
   "codex_semantic_search",
   "events_semantic_search",
   "chat_message_search",
-  // Codex analysis (3)
+  // Codex analysis (4; codex_state_history_list is DR-M3-68, read only)
   "codex_match_text",
   "extract_codex_candidates",
   "extract_codex_entity_seeds",
+  "codex_state_history_list",
   // Foreshadows (9)
   "foreshadow_list_with_labels",
   "foreshadow_list_open_for_context",
