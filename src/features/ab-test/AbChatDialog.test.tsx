@@ -7,6 +7,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import type { Editor } from "@tiptap/core";
 import {
@@ -427,6 +428,47 @@ describe("チャット比較の実行直前の照合", () => {
     const configs = mocks.dispatch.mock.calls.map(([, config]) => config);
     expect(configs).toContainEqual({});
     expect(configs).toContainEqual({ model: "local-b", endpointId: "b" });
+  });
+
+  it("既定の提供元が互換で、接続先だけを替えてモデルが空の変種枠が有るとき、実行ボタンは押せない", async () => {
+    useAiSettingsStore.setState({
+      settings: {
+        ...DEFAULT_AI_SETTINGS,
+        provider: "openai-compatible" as const,
+        activeOpenaiCompatibleEndpointId: "a",
+        openaiCompatibleEndpoints: [
+          { id: "a", label: "A", baseUrl: "https://a.example/v1" },
+          { id: "b", label: "B", baseUrl: "https://b.example/v1" },
+        ],
+      },
+    });
+    const { run } = await openComparison();
+    // 既定のモデルを持つ変種枠（差分あり）を残したまま、枠を 1 つ足す。
+    fireEvent.click(
+      screen.getByRole("button", { name: i18next.t("abTest.addSlot") }),
+    );
+    const card = screen
+      .getByText(i18next.t("abTest.slotLabel", { n: 3 }))
+      .closest<HTMLElement>(".rounded-lg");
+    if (!card) throw new Error("足した枠のカードが見つからない");
+    const added = within(card);
+    expect(run).toBeEnabled();
+    // 足した枠の接続先だけを B に替える。接続先を替えるとモデルは空に戻る。
+    fireEvent.change(
+      added.getByRole("combobox", {
+        name: new RegExp(i18next.t("abTest.endpoint")),
+      }),
+      { target: { value: "b" } },
+    );
+    expect(run).toBeDisabled();
+    // モデルを入れると、同じ枠で実行できる。
+    fireEvent.change(
+      await added.findByPlaceholderText(
+        i18next.t("abTest.modelManualPlaceholder"),
+      ),
+      { target: { value: "local-b" } },
+    );
+    expect(run).toBeEnabled();
   });
 
   it.each(["開いたまま", "閉じる", "会話を変更", "例外", "閉じて例外"])(
