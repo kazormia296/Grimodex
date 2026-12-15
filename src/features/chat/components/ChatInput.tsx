@@ -98,6 +98,7 @@ import {
 } from "./useChatInputDraftPersistence";
 
 interface ChatSendOptions {
+  _onCliNoResponse?: (sessionId: string) => boolean;
   overrideAgentMode?: boolean;
   /** @ で指定された scene ID 一覧（送信時に context へ一時 pin される） */
   mentionedSceneIds?: string[];
@@ -414,41 +415,44 @@ export function ChatInput({
     async (
       markdown: string,
       options?: Omit<ChatSendOptions, "commandInstruction">,
-    ): Promise<boolean> => {
-      if (isStreaming || submissionPendingRef.current) return false;
+    ): Promise<void> => {
+      if (isStreaming || submissionPendingRef.current) return;
       submissionPendingRef.current = true;
       setIsSubmitting(true);
       const commandId = pendingCommandRef.current;
       const commandInstruction = buildPendingCommandInstruction(commandId);
       const draftCapture = draftDiscardRef.current?.captureForSend() ?? null;
+      let failed = false;
       try {
         const accepted = await onSend(markdown, {
           ...options,
           commandInstruction,
+          _onCliNoResponse: (sessionId) => {
+            failed = true;
+            return draftCapture?.onCliNoResponse(sessionId) ?? false;
+          },
         });
-        if (accepted && pendingCommandRef.current === commandId) {
-          pendingCommandRef.current = null;
-        }
+        if (!accepted || failed) return;
         // 送信を受け付けたら書きかけの保存を消す（失敗時は残して再送できるようにする）。
         // 返り値は「入力欄を空にしてよいか」。準備中に別の会話へ移り、入力欄がその会話の
         // 下書きに入れ替わっていたら空にしない。
-        if (!accepted) return false;
-        return draftDiscardRef.current?.discardAfterSend(draftCapture) ?? true;
+        const controller = draftDiscardRef.current;
+        if (
+          controller?.discardAfterSend(draftCapture) &&
+          isEditorViewReady(controller.editor)
+        ) {
+          if (pendingCommandRef.current === commandId)
+            pendingCommandRef.current = null;
+          controller.editor.commands.clearContent();
+        }
       } catch {
-        return false;
+        return;
       } finally {
         submissionPendingRef.current = false;
         setIsSubmitting(false);
       }
     },
     [buildPendingCommandInstruction, isStreaming, onSend],
-  );
-
-  const handleSubmit = useCallback(
-    (markdown: string): Promise<boolean> => {
-      return submitDraft(markdown);
-    },
-    [submitDraft],
   );
 
   const handleStop = () => {
@@ -458,7 +462,7 @@ export function ChatInput({
   const editor = useEditor({
     extensions: getChatInputExtensions({
       placeholder,
-      onSubmit: handleSubmit,
+      onSubmit: submitDraft,
       onStop: handleStop,
       onEditLast: () => editLastFnRef.current(),
       setMentionPopup: (state) => {
@@ -884,12 +888,11 @@ export function ChatInput({
     const markdown: string = markdownStorage.markdown?.getMarkdown?.() ?? text;
     const mentionedSceneIds = collectMentionedSceneIds();
     const mentionedCodexIds = collectMentionedCodexIds();
-    const accepted = await submitDraft(markdown, {
+    await submitDraft(markdown, {
       ...options,
       mentionedSceneIds,
       mentionedCodexIds,
     });
-    if (accepted) editor.commands.clearContent();
   };
 
   const handleSendWithAgent = () => {
