@@ -49,6 +49,11 @@ const m = vi.hoisted(() => ({
   stickies: vi.fn(),
   pinned: vi.fn(),
   edges: vi.fn(),
+  nodeLabels: vi.fn(async (_nodeId: string) => [] as unknown[]),
+  sceneForeshadow: vi.fn(async (_sceneId: string) => ({
+    setups: [] as unknown[],
+    payoffs: [] as unknown[],
+  })),
 }));
 
 vi.mock("@/features/chronicle/api", async (importOriginal) => ({
@@ -127,11 +132,11 @@ vi.mock("@/features/map/mapApi", async (original) => ({
 }));
 vi.mock("@/features/labels/labelApi", async (original) => ({
   ...(await original()),
-  listNodeLabels: async () => [],
+  listNodeLabels: (nodeId: string) => m.nodeLabels(nodeId),
 }));
 vi.mock("@/features/foreshadow/api", async (original) => ({
   ...(await original()),
-  getSceneForeshadowContext: async () => ({ setups: [], payoffs: [] }),
+  getSceneForeshadowContext: (sceneId: string) => m.sceneForeshadow(sceneId),
   listOpenForeshadowsForContext: async () => [],
 }));
 vi.mock("@/features/chat/chatApi", async (original) => ({
@@ -1328,5 +1333,422 @@ describe("最初の送信に採択された Codex の露出", () => {
 
     await expect(prepare()).rejects.toThrow("scene context project mismatch");
     expect(m.listEvents).not.toHaveBeenCalled();
+  });
+});
+
+describe("ノートの AI コンテキスト設定", () => {
+  const TEXT = {
+    title: "秘密のノート題",
+    synopsis: "秘密の要旨",
+    intent: "秘密の意図",
+    time: "秘密の時期",
+    alias: "秘密の別名",
+    body: "秘密の本文の一文",
+    beat: "秘密の未配置ビート",
+    label: "秘密のラベル",
+    excerpt: "秘密の抜粋の一文",
+  };
+  const NOTE_TEXTS = Object.values(TEXT);
+
+  function note(
+    id: string,
+    contextMode: string | null,
+    overrides: Partial<TreeNodeData> = {},
+  ): TreeNodeData {
+    return {
+      ...scene,
+      id,
+      nodeType: "note",
+      title: TEXT.title,
+      synopsis: TEXT.synopsis,
+      intent: TEXT.intent,
+      storyTimeLabel: TEXT.time,
+      aliases: JSON.stringify([TEXT.alias]),
+      content: prosemirror(TEXT.body),
+      contextMode,
+      ...overrides,
+    };
+  }
+
+  function beatOf(text: string) {
+    return {
+      id: `beat-${text}`,
+      beatType: "free" as const,
+      pov: null,
+      collapsed: false,
+      content: [{ type: "text", text }],
+    };
+  }
+
+  /** 画面の木（操作直後の値）と保存の読み（DB の値）を別々に与える。 */
+  function seedTree(
+    screen: TreeNodeData[],
+    saved: TreeNodeData[],
+    openBody = "原稿。",
+  ) {
+    useTreeStore.setState({ nodes: [folder, earlier, scene, ...screen] });
+    const savedNodes = [folder, earlier, scene, ...saved];
+    m.listNodes.mockResolvedValue(savedNodes);
+    m.treeNode.mockImplementation(
+      async (id: string) => savedNodes.find((node) => node.id === id) as never,
+    );
+    m.sceneContent.mockResolvedValue(prosemirror(openBody));
+  }
+
+  /** ノートの本文が、場面の読み（scenesFull）からも入らないことを確かめるため、本文を置く。 */
+  function seedNoteBodyForSceneLoads() {
+    m.scenesFull.mockResolvedValue(
+      new Map([
+        ["note", { content: prosemirror(TEXT.body), unplacedBeatsDoc: "[]" }],
+      ]),
+    );
+  }
+
+  function systemText(result: Awaited<ReturnType<typeof prepare>>): string {
+    return [
+      result.prompt,
+      ...(result.cacheSegments ?? []),
+      result.volatileTail ?? "",
+    ].join("\n");
+  }
+
+  beforeAll(async () => {
+    const wasm = readFileSync(
+      new URL(
+        "../../../node_modules/tiktoken/lite/tiktoken_bg.wasm",
+        import.meta.url,
+      ),
+    );
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(new Uint8Array(wasm), {
+          headers: { "Content-Type": "application/wasm" },
+        }),
+    );
+    await ensureTokenizer();
+  });
+  afterAll(() => vi.unstubAllGlobals());
+
+  beforeEach(() => {
+    m.enabled = false;
+    setChronicleRows([]);
+    m.sceneContent.mockResolvedValue(prosemirror("原稿。"));
+    m.nodeLabels.mockImplementation(async () => []);
+    m.sceneForeshadow.mockImplementation(async () => ({
+      setups: [],
+      payoffs: [],
+    }));
+    m.scenesFull.mockResolvedValue(new Map());
+    for (const mock of [
+      m.entries,
+      m.phases,
+      m.details,
+      m.relations,
+      m.positions,
+      m.frames,
+      m.stickies,
+      m.pinned,
+      m.edges,
+    ])
+      mock.mockResolvedValue([]);
+    usePhaseStore.setState({
+      resolutionMode: "reading",
+      projectResolutionModeMissing: false,
+      sceneTimeIndex: buildSceneTimeIndex([folder, earlier, scene]),
+    });
+    useTabStore.setState({ tabs: [], activeTabId: null, activeGroupIndex: 0 });
+    useUnplacedBeatsStore.setState({ sceneBeats: {} });
+    usePlotThreadStore.setState({ threads: [], links: [] });
+  });
+
+  it.each([
+    ["画面は言及、保存は除外", "mentioned", "hidden"],
+    ["画面は除外、保存は言及", "hidden", "mentioned"],
+  ] as const)(
+    "開いているノートは、%s なら題・要旨・意図・時期・本文・未配置ビートを送らない",
+    async (_label, screenMode, savedMode) => {
+      seedTree(
+        [note("note", screenMode)],
+        [note("note", savedMode)],
+        TEXT.body,
+      );
+      useUnplacedBeatsStore.setState({
+        sceneBeats: { note: [beatOf(TEXT.beat)] },
+      });
+      const result = await prepare({
+        effectiveSceneId: "note",
+        activeSceneId: "note",
+      });
+      const text = systemText(result);
+      for (const value of NOTE_TEXTS) expect(text).not.toContain(value);
+    },
+  );
+
+  it("開いているノートが除外でなければ、中身と未配置ビートを送る（対照）", async () => {
+    seedTree(
+      [note("note", "mentioned")],
+      [note("note", "mentioned")],
+      TEXT.body,
+    );
+    useUnplacedBeatsStore.setState({
+      sceneBeats: { note: [beatOf(TEXT.beat)] },
+    });
+    const text = systemText(
+      await prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
+    );
+    expect(text).toContain(TEXT.title);
+    expect(text).toContain(TEXT.body);
+    expect(text).toContain(TEXT.beat);
+  });
+
+  it("開いているノートの保存が読めなければ、中身を空で送り、場面の失敗にはしない", async () => {
+    seedTree(
+      [note("note", "mentioned")],
+      [note("note", "mentioned")],
+      TEXT.body,
+    );
+    m.treeNode.mockRejectedValue(new Error("read failed"));
+    const text = systemText(
+      await prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
+    );
+    for (const value of NOTE_TEXTS) expect(text).not.toContain(value);
+  });
+
+  it("場面の保存が読めなければ、従来どおり場面の失敗にする", async () => {
+    seedTree([], []);
+    m.treeNode.mockRejectedValue(new Error("read failed"));
+    await expect(prepare()).rejects.toThrow(
+      "required scene context is unavailable",
+    );
+  });
+
+  it.each([
+    { label: "言及", screen: "mentioned", saved: "hidden", mention: true },
+    { label: "常時", screen: "always", saved: "hidden", mention: false },
+    { label: "画面で除外", screen: "hidden", saved: "always", mention: false },
+  ] as const)(
+    "$label のノートは、保存で除外なら中身を入れない",
+    async ({ screen, saved, mention }) => {
+      seedTree([note("note", screen)], [note("note", saved)]);
+      seedNoteBodyForSceneLoads();
+      const text = systemText(
+        await prepare({
+          outgoingUserMessage: mention ? `${TEXT.title}の話` : "",
+          mentionedSceneIds: ["note"],
+          mentionedCodexIds: ["note"],
+          inputPinnedEntryIds: ["note"],
+        }),
+      );
+      for (const value of NOTE_TEXTS) expect(text).not.toContain(value);
+    },
+  );
+
+  it.each([
+    { label: "言及", mode: "mentioned", mention: true },
+    { label: "常時", mode: "always", mention: false },
+  ] as const)(
+    "$label のノートは、除外でなければ入る（対照）",
+    async ({ mode, mention }) => {
+      seedTree([note("note", mode)], [note("note", mode)]);
+      const text = systemText(
+        await prepare({
+          outgoingUserMessage: mention ? `${TEXT.title}の話` : "",
+        }),
+      );
+      expect(text).toContain(TEXT.title);
+      expect(text).toContain(TEXT.body);
+    },
+  );
+
+  it.each(["mentioned", "always"] as const)(
+    "会話の除外に入れたノート（%s）は、言及でも常時でも自動では入らない",
+    async (mode) => {
+      seedTree([note("note", mode)], [note("note", mode)]);
+      seedNoteBodyForSceneLoads();
+      const text = systemText(
+        await prepare({
+          excludedAutoEntryIds: ["note"],
+          outgoingUserMessage: `${TEXT.title}の話`,
+        }),
+      );
+      for (const value of NOTE_TEXTS) expect(text).not.toContain(value);
+    },
+  );
+
+  it("保存の一覧が読めなければ、自動で入るノートは入れない", async () => {
+    seedTree([note("note", "always")], [note("note", "always")]);
+    seedNoteBodyForSceneLoads();
+    m.listNodes.mockRejectedValue(new Error("read failed"));
+    const text = systemText(
+      await prepare({ outgoingUserMessage: `${TEXT.title}の話` }),
+    );
+    for (const value of NOTE_TEXTS) expect(text).not.toContain(value);
+  });
+
+  it("除外したノートの本文は、言及の検出に使わない（対照：除外でなければ使う）", async () => {
+    const other: TreeNodeData = {
+      ...note("other", "mentioned"),
+      title: "別のノート題",
+      synopsis: null,
+      intent: null,
+      storyTimeLabel: null,
+      aliases: null,
+      content: prosemirror("別の本文の一文"),
+    };
+    const openBody = "別のノート題に触れる";
+    seedTree(
+      [note("note", "hidden"), other],
+      [note("note", "hidden"), other],
+      openBody,
+    );
+    const hidden = systemText(
+      await prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
+    );
+    expect(hidden).not.toContain("別の本文の一文");
+
+    seedTree(
+      [note("note", "mentioned"), other],
+      [note("note", "mentioned"), other],
+      openBody,
+    );
+    const visible = systemText(
+      await prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
+    );
+    expect(visible).toContain("別の本文の一文");
+  });
+
+  it("除外のノートを今の場面にすると、そのノートの伏線の抜粋とラベルは送らない（対照：除外でなければ送る）", async () => {
+    m.sceneForeshadow.mockImplementation(async (sceneId: string) =>
+      sceneId === "note"
+        ? {
+            setups: [
+              { title: "伏線の題", intent: null, excerpt: TEXT.excerpt },
+            ],
+            payoffs: [],
+          }
+        : { setups: [], payoffs: [] },
+    );
+    m.nodeLabels.mockImplementation(async (nodeId: string) =>
+      nodeId === "note" ? [{ name: TEXT.label }] : [],
+    );
+
+    seedTree([note("note", "hidden")], [note("note", "hidden")], TEXT.body);
+    const hidden = systemText(
+      await prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
+    );
+    expect(hidden).not.toContain(TEXT.excerpt);
+    expect(hidden).not.toContain(TEXT.label);
+
+    seedTree(
+      [note("note", "mentioned")],
+      [note("note", "mentioned")],
+      TEXT.body,
+    );
+    const visible = systemText(
+      await prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
+    );
+    expect(visible).toContain(TEXT.excerpt);
+    expect(visible).toContain(TEXT.label);
+  });
+
+  it("除外のノートは、同じ糸の他の場面の並びのマーカーにも出さない（対照：除外でなければ出る）", async () => {
+    usePlotThreadStore.setState({
+      threads: [{ id: "thread", name: "航海の筋", sortOrder: "a0" }] as never,
+      links: [
+        { threadId: "thread", nodeId: scene.id, phaseType: "develop" },
+        { threadId: "thread", nodeId: "note", phaseType: "turn" },
+      ] as never,
+    });
+
+    seedTree([note("note", "hidden")], [note("note", "hidden")]);
+    const hidden = systemText(await prepare());
+    expect(hidden).toContain("航海の筋");
+    expect(hidden).not.toContain(TEXT.title);
+
+    seedTree([note("note", "mentioned")], [note("note", "mentioned")]);
+    const visible = systemText(await prepare());
+    expect(visible).toContain(TEXT.title);
+  });
+
+  it("除外のノートの題は、今の場面の伏線の仕掛け先（回収の行）としても出さない（対照：除外でなければ出る）", async () => {
+    m.sceneForeshadow.mockImplementation(async (sceneId: string) =>
+      sceneId === "scene-1"
+        ? {
+            setups: [],
+            payoffs: [
+              { title: "回収の題", intent: null, setupSceneTitle: TEXT.title },
+            ],
+          }
+        : { setups: [], payoffs: [] },
+    );
+
+    seedTree([note("note", "hidden")], [note("note", "hidden")]);
+    const hidden = systemText(await prepare());
+    expect(hidden).toContain("回収の題");
+    expect(hidden).not.toContain(TEXT.title);
+
+    seedTree([note("note", "mentioned")], [note("note", "mentioned")]);
+    const visible = systemText(await prepare());
+    expect(visible).toContain(TEXT.title);
+  });
+
+  it("保存の行が無いノートを今の場面にすると、中身を空で送り、場面の失敗にはしない", async () => {
+    seedTree([note("note", "mentioned")], []);
+    const text = systemText(
+      await prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
+    );
+    for (const value of NOTE_TEXTS) expect(text).not.toContain(value);
+  });
+
+  it("除外のノートの本文にある意味リンクも、今の場面として送らない（対照：除外でなければ送る）", async () => {
+    const linkedBody = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text: TEXT.excerpt,
+              marks: [
+                {
+                  type: "codexSemanticLink",
+                  attrs: { entryId: "codex-link", label: "リンク" },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    seedTree([note("note", "hidden")], [note("note", "hidden")]);
+    m.sceneContent.mockResolvedValue(linkedBody);
+    const hidden = systemText(
+      await prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
+    );
+    expect(hidden).not.toContain(TEXT.excerpt);
+
+    seedTree([note("note", "mentioned")], [note("note", "mentioned")]);
+    m.sceneContent.mockResolvedValue(linkedBody);
+    const visible = systemText(
+      await prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
+    );
+    expect(visible).toContain(TEXT.excerpt);
+  });
+
+  it("場面以外の範囲で、開いているノートの ID が渡っても、題と本文は出さない", async () => {
+    seedTree([note("note", "hidden")], [note("note", "hidden")]);
+    const hidden = systemText(
+      await prepare({
+        effectiveSceneId: null,
+        chatScope: "project",
+        scopeAnchorId: null,
+        activeSceneId: "note",
+      }),
+    );
+    expect(hidden).not.toContain(TEXT.title);
+    expect(hidden).not.toContain(TEXT.body);
   });
 });
