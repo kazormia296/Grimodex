@@ -123,6 +123,21 @@ impl From<rusqlite::Error> for IdentityError {
     }
 }
 
+/// 照合の前に観測を検査する。H6 の呼び手は、照合の前に必ずこれを通す。
+/// 鍵が作れない観測と、前後の値が同じ変化は照合しない。
+#[allow(dead_code)] // D3-06（H6）で呼ぶ。この単位では試験だけが呼ぶ。
+fn validate_observation(
+    observed: &Occurrence,
+    before: &StateValue,
+    after: &StateValue,
+) -> Result<(), InvalidStateChange> {
+    observed.key()?;
+    if before == after {
+        return Err(InvalidStateChange);
+    }
+    Ok(())
+}
+
 /// 検証済みの観測を取込済みの履歴と照合する。途中の一致だけでは確定しない。
 /// 一意な完全一致でも、その変化のどの出現（初出・別名）も属性・場面・引用の 3 つがそろって一致する
 /// 出現を区別札の違う別の変化と持つなら、候補をすべて返して選択を求める。
@@ -1651,5 +1666,34 @@ mod tests {
                 "{extra}"
             );
         }
+    }
+
+    #[test]
+    fn unkeyable_observation_is_refused_before_matching() {
+        let bad = Occurrence {
+            discriminator: String::new(),
+            ..entry().state.first
+        };
+        let (unknown, ended) = (StateValue::Unknown {}, StateValue::Ended {});
+        assert!(bad.key().is_err());
+        assert!(validate_observation(&bad, &unknown, &ended).is_err());
+    }
+
+    #[test]
+    fn unchanged_values_are_refused_before_matching() {
+        let keyed = entry().state.first;
+        let (unknown, text) = (
+            StateValue::Unknown {},
+            StateValue::Text { text: "x".into() },
+        );
+        assert!(validate_observation(&keyed, &unknown, &unknown).is_err());
+        assert!(validate_observation(&keyed, &text, &text).is_err());
+    }
+
+    #[test]
+    fn keyed_observation_with_a_changed_value_is_accepted() {
+        let keyed = entry().state.first;
+        let (unknown, ended) = (StateValue::Unknown {}, StateValue::Ended {});
+        assert!(validate_observation(&keyed, &unknown, &ended).is_ok());
     }
 }
