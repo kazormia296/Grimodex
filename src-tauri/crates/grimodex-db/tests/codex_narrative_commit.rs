@@ -1447,6 +1447,663 @@ fn nex_summary_replay_create_redo() {
     assert_summary_replay_redo(|db| apply_entry_commit(db, "summary-replay", REPLAY_ENTRY));
 }
 
+// 行 7b: NEX の journal が概要行を時刻つきで持ち、取り消し・やり直しで照合・復元する。
+const RECORD_ENTRY: &str = "entry-summary-record";
+const RECORD_TIME: &str = "2001-02-03T04:05:06Z";
+const RECORD_LATER: &str = "2002-03-04T05:06:07Z";
+
+fn record_seed_entry(db: &Database) {
+    db.execute(
+        "INSERT INTO codex_entries
+            (id, project_id, type, name, aliases, summary, content, version, created_at, updated_at)
+         VALUES (?, 'project-1', 'character', 'Record', '[]', '', '{}', 3, 't', 't')",
+        &[json!(RECORD_ENTRY)],
+        "run",
+    )
+    .expect("seed record entry");
+    record_insert_row(db, "row-record", RECORD_TIME);
+}
+
+fn record_insert_row(db: &Database, row_id: &str, time: &str) {
+    db.execute(
+        "INSERT INTO authorship_spans (id, codex_entry_id, from_pos, to_pos, source, model, timestamp)
+         VALUES (?, ?, 0, 2, 'ai', '__lane_summary__', ?)",
+        &[json!(row_id), json!(RECORD_ENTRY), json!(time)],
+        "run",
+    )
+    .expect("insert summary row");
+}
+
+// 版を進めずに概要行の時刻だけを変える（行の外からの変更）。
+fn record_set_row_time(db: &Database, time: &str) {
+    db.execute(
+        "UPDATE authorship_spans SET timestamp = ? WHERE codex_entry_id = ? AND model = '__lane_summary__'",
+        &[json!(time), json!(RECORD_ENTRY)],
+        "run",
+    )
+    .expect("change summary row time without a version bump");
+}
+
+fn record_apply_fill(db: &Database) -> String {
+    record_apply_summary(db, "fill-if-empty")
+}
+
+// 概要の補完（kind は fill-if-empty か set）。
+fn record_apply_summary(db: &Database, kind: &str) -> String {
+    let items = [(
+        "codex.entry.patch",
+        json!({
+            "entryId": RECORD_ENTRY,
+            "baseVersion": 3,
+            "summary": { "kind": kind, "value": "補完" },
+            "narrativeEntityId": "ent:summary-record"
+        }),
+    )];
+    let pairs = seed_approved_proposals(db, "run-record", "set-record", &items);
+    let applied = prepare_and_apply(
+        db,
+        build_prepare(
+            "req-record",
+            "digest-record",
+            "set-record",
+            "run-record",
+            ops_from_pairs(&pairs, &items),
+            vec![existing_binding("ent:summary-record", RECORD_ENTRY)],
+        ),
+    );
+    assert_eq!(applied["status"], "applied");
+    applied["commitId"].as_str().unwrap().to_string()
+}
+
+fn record_live_times(db: &Database) -> Vec<String> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT timestamp FROM authorship_spans
+              WHERE codex_entry_id = ?1 AND model = '__lane_summary__'
+                AND phase_id IS NULL AND detail_value_id IS NULL
+              ORDER BY timestamp",
+        )?;
+        let times = stmt
+            .query_map([RECORD_ENTRY], |row| row.get::<_, Option<String>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(times
+            .into_iter()
+            .map(|time| time.unwrap_or_default())
+            .collect())
+    })
+    .expect("read live summary rows")
+}
+
+fn record_journal_raw(db: &Database, commit: &str) -> String {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT after_json FROM narrative_commit_journals WHERE commit_id = ?1",
+            [commit],
+            |row| row.get(0),
+        )?)
+    })
+    .expect("read commit journal")
+}
+
+fn record_journal_entity(db: &Database, commit: &str) -> Value {
+    let journal: Value = serde_json::from_str(&record_journal_raw(db, commit)).unwrap();
+    journal["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entity| entity["entityId"] == RECORD_ENTRY)
+        .expect("record entity")
+        .clone()
+}
+
+// 写しの時刻つきの概要行。旧い写しや記録なしは None の列になる。
+fn record_summary_times(entity: &Value, key: &str) -> Vec<Option<String>> {
+    entity[key]["authorshipSpans"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["model"] == "__lane_summary__")
+        .map(|row| {
+            row.get("timestamp")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+fn record_edit_journal(db: &Database, commit: &str, edit: impl FnOnce(&mut Value)) {
+    db.with_conn(|conn| {
+        let (id, raw): (String, String) = conn.query_row(
+            "SELECT id, after_json FROM narrative_commit_journals WHERE commit_id = ?1",
+            [commit],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut journal: Value = serde_json::from_str(&raw)?;
+        let entity = journal["entities"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entity| {
+                entity["entityKind"] == "codex_entry" && entity["entityId"] == RECORD_ENTRY
+            })
+            .expect("record entity");
+        edit(entity);
+        assert_eq!(
+            conn.execute(
+                "UPDATE narrative_commit_journals SET after_json = ?1 WHERE id = ?2",
+                [journal.to_string(), id],
+            )?,
+            1
+        );
+        Ok(())
+    })
+    .expect("edit commit journal");
+}
+
+// 失敗した取り消し・やり直しは、項目・行・journal・台帳を一切変えない。
+fn record_state(db: &Database, commit: &str) -> String {
+    format!(
+        "{:?}|{:?}|{}|{}",
+        entry_row_fingerprint(db, RECORD_ENTRY),
+        record_live_times(db),
+        record_journal_raw(db, commit),
+        ledger_state(db),
+    )
+}
+
+fn record_undo(db: &Database, commit: &str, request: &str) -> anyhow::Result<Value> {
+    narrative_extraction::narrative_extraction_undo_commit(
+        db,
+        commit_replay_payload(commit, request),
+    )
+}
+
+fn record_redo(db: &Database, commit: &str, request: &str) -> anyhow::Result<Value> {
+    narrative_extraction::narrative_extraction_redo_commit(
+        db,
+        commit_replay_payload(commit, request),
+    )
+}
+
+#[test]
+fn nex_summary_record_keeps_row_time_in_journal_through_two_round_trips() {
+    let db = migrated_db();
+    record_seed_entry(&db);
+    let commit = record_apply_fill(&db);
+    let applied = record_journal_entity(&db, &commit);
+    assert_eq!(
+        record_summary_times(&applied, "beforeSnapshot"),
+        [Some(RECORD_TIME.to_string())]
+    );
+    assert_eq!(
+        record_summary_times(&applied, "snapshot"),
+        [Some(RECORD_TIME.to_string())]
+    );
+    for round in 1..=2 {
+        assert_eq!(
+            record_undo(&db, &commit, &format!("record-undo-{round}")).unwrap()["status"],
+            "undone"
+        );
+        assert_eq!(record_live_times(&db), [RECORD_TIME]);
+        let undone = record_journal_entity(&db, &commit);
+        assert_eq!(
+            record_summary_times(&undone, "beforeSnapshot"),
+            [Some(RECORD_TIME.to_string())]
+        );
+        assert_eq!(
+            record_redo(&db, &commit, &format!("record-redo-{round}")).unwrap()["status"],
+            "redone"
+        );
+        assert_eq!(record_live_times(&db), [RECORD_TIME]);
+        let redone = record_journal_entity(&db, &commit);
+        assert_eq!(
+            record_summary_times(&redone, "snapshot"),
+            [Some(RECORD_TIME.to_string())]
+        );
+    }
+}
+
+#[test]
+fn nex_summary_record_consumed_row_comes_back_with_its_time_on_undo() {
+    let db = migrated_db();
+    record_seed_entry(&db);
+    let commit = record_apply_fill(&db);
+    // 後の消費（行 8）を合成する。適用の後は行が無く、journal の後の写しにも無い。
+    record_edit_journal(&db, &commit, |entity| {
+        entity["snapshot"]["authorshipSpans"] = json!([])
+    });
+    db.execute(
+        "DELETE FROM authorship_spans WHERE id = ?",
+        &[json!("row-record")],
+        "run",
+    )
+    .expect("consume summary row");
+    for round in 1..=2 {
+        assert_eq!(
+            record_undo(&db, &commit, &format!("consumed-undo-{round}")).unwrap()["status"],
+            "undone"
+        );
+        assert_eq!(
+            record_live_times(&db),
+            [RECORD_TIME],
+            "undo must restore the consumed row with its time"
+        );
+        assert_eq!(
+            record_redo(&db, &commit, &format!("consumed-redo-{round}")).unwrap()["status"],
+            "redone"
+        );
+        assert_eq!(
+            record_live_times(&db),
+            Vec::<String>::new(),
+            "redo must consume the row again"
+        );
+    }
+}
+
+#[test]
+fn nex_summary_record_refuses_undo_after_row_changed_without_version_bump() {
+    let db = migrated_db();
+    record_seed_entry(&db);
+    let commit = record_apply_fill(&db);
+    assert_eq!(
+        record_undo(&db, &commit, "record-undo-first").unwrap()["status"],
+        "undone"
+    );
+    assert_eq!(
+        record_redo(&db, &commit, "record-redo-first").unwrap()["status"],
+        "redone"
+    );
+    record_set_row_time(&db, RECORD_LATER);
+    let state = record_state(&db, &commit);
+    let err = record_undo(&db, &commit, "record-undo-refused")
+        .expect_err("a row changed without a version bump must refuse undo");
+    assert!(
+        format!("{err:#}").contains("NEX_COMMIT_ENTRY_EDITED"),
+        "{err:#}"
+    );
+    assert_eq!(
+        record_state(&db, &commit),
+        state,
+        "refused undo must change nothing"
+    );
+}
+
+#[test]
+fn nex_summary_record_refuses_redo_after_row_changed_without_version_bump() {
+    let db = migrated_db();
+    record_seed_entry(&db);
+    let commit = record_apply_fill(&db);
+    assert_eq!(
+        record_undo(&db, &commit, "record-undo-before-change").unwrap()["status"],
+        "undone"
+    );
+    record_set_row_time(&db, RECORD_LATER);
+    let state = record_state(&db, &commit);
+    let err = record_redo(&db, &commit, "record-redo-refused")
+        .expect_err("a row changed without a version bump must refuse redo");
+    assert!(
+        format!("{err:#}").contains("NEX_COMMIT_ENTRY_EDITED"),
+        "{err:#}"
+    );
+    assert_eq!(
+        record_state(&db, &commit),
+        state,
+        "refused redo must change nothing"
+    );
+}
+
+#[test]
+fn nex_summary_record_create_undo_refuses_row_added_after_create() {
+    let db = migrated_db();
+    let commit = apply_entry_commit(&db, "summary-record-create", RECORD_ENTRY);
+    record_insert_row(&db, "row-after-create", RECORD_TIME);
+    let state = record_state(&db, &commit);
+    let err = record_undo(&db, &commit, "record-create-refused")
+        .expect_err("a row added after create must refuse undo");
+    assert!(
+        format!("{err:#}").contains("NEX_COMMIT_ENTRY_EDITED"),
+        "{err:#}"
+    );
+    assert_eq!(
+        record_state(&db, &commit),
+        state,
+        "refused create undo must keep the row"
+    );
+}
+
+#[test]
+fn nex_summary_record_create_redo_brings_back_recorded_row_with_its_time() {
+    let db = migrated_db();
+    let commit = apply_entry_commit(&db, "summary-record-redo", RECORD_ENTRY);
+    record_insert_row(&db, "row-created", RECORD_TIME);
+    record_edit_journal(&db, &commit, |entity| {
+        entity["snapshot"]["authorshipSpans"] = json!([{
+            "fromPos": 0,
+            "toPos": 2,
+            "source": "ai",
+            "model": "__lane_summary__",
+            "chatMsgId": null,
+            "traceId": null,
+            "timestamp": RECORD_TIME,
+            "scope": "base"
+        }]);
+    });
+    assert_eq!(
+        record_undo(&db, &commit, "record-create-undo").unwrap()["status"],
+        "undone"
+    );
+    assert_eq!(record_live_times(&db), Vec::<String>::new());
+    assert_eq!(
+        record_redo(&db, &commit, "record-create-redo").unwrap()["status"],
+        "redone"
+    );
+    assert_eq!(record_live_times(&db), [RECORD_TIME]);
+}
+
+// 記録の無い旧い journal は、行に触れず今の扱いで読める。
+#[test]
+fn nex_summary_record_journal_without_record_leaves_rows_alone() {
+    let db = migrated_db();
+    record_seed_entry(&db);
+    let commit = record_apply_fill(&db);
+    record_edit_journal(&db, &commit, |entity| {
+        entity["snapshot"]
+            .as_object_mut()
+            .unwrap()
+            .remove("authorshipSpans");
+    });
+    record_set_row_time(&db, RECORD_LATER);
+    assert_eq!(
+        record_undo(&db, &commit, "record-unrecorded-undo").unwrap()["status"],
+        "undone"
+    );
+    assert_eq!(record_live_times(&db), [RECORD_LATER]);
+    assert_eq!(
+        record_redo(&db, &commit, "record-unrecorded-redo").unwrap()["status"],
+        "redone"
+    );
+    assert_eq!(record_live_times(&db), [RECORD_LATER]);
+}
+
+// 別名だけの patch は、往復の後も journal に行の時刻を残さない。
+#[test]
+fn nex_summary_record_alias_only_patch_never_writes_row_time() {
+    let db = migrated_db();
+    record_seed_entry(&db);
+    let items = [(
+        "codex.entry.patch",
+        alias_patch_op(RECORD_ENTRY, "ent:summary-record", 3, &["別名"]),
+    )];
+    let pairs = seed_approved_proposals(&db, "run-record-alias", "set-record-alias", &items);
+    let applied = prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-record-alias",
+            "digest-record-alias",
+            "set-record-alias",
+            "run-record-alias",
+            ops_from_pairs(&pairs, &items),
+            vec![existing_binding("ent:summary-record", RECORD_ENTRY)],
+        ),
+    );
+    assert_eq!(applied["status"], "applied");
+    let commit = applied["commitId"].as_str().unwrap().to_string();
+    assert_eq!(
+        record_undo(&db, &commit, "record-alias-undo").unwrap()["status"],
+        "undone"
+    );
+    assert_eq!(
+        record_redo(&db, &commit, "record-alias-redo").unwrap()["status"],
+        "redone"
+    );
+    assert!(!record_journal_raw(&db, &commit).contains(RECORD_TIME));
+    assert_eq!(record_live_times(&db), [RECORD_TIME]);
+}
+
+// 版を上げず、概要の生値だけを整形の違い（平文は「補完」のまま）に変える。行も変える。
+const RECORD_FORMATTED_FILL: &str =
+    r#"{"content":[{"type":"paragraph","content":[{"type":"text","text":"補完"}]}],"type":"doc"}"#;
+
+fn record_raw_summary_set(db: &Database, raw: &str) {
+    db.execute(
+        "UPDATE codex_entries SET summary = ? WHERE id = ?",
+        &[json!(raw), json!(RECORD_ENTRY)],
+        "run",
+    )
+    .expect("change the raw summary without a version bump");
+}
+
+#[test]
+fn nex_summary_record_refuses_undo_after_raw_summary_and_row_changed_without_version_bump() {
+    assert_eq!(summary_plain(RECORD_FORMATTED_FILL), "補完");
+    let db = migrated_db();
+    record_seed_entry(&db);
+    let commit = record_apply_fill(&db);
+    record_raw_summary_set(&db, RECORD_FORMATTED_FILL);
+    record_set_row_time(&db, RECORD_LATER);
+    let state = record_state(&db, &commit);
+    let err = record_undo(&db, &commit, "record-undo-raw-refused")
+        .expect_err("a raw summary and a row changed without a version bump must refuse undo");
+    assert!(
+        format!("{err:#}").contains("NEX_COMMIT_ENTRY_EDITED"),
+        "{err:#}"
+    );
+    assert_eq!(
+        record_state(&db, &commit),
+        state,
+        "refused undo must change nothing"
+    );
+}
+
+#[test]
+fn nex_summary_record_refuses_redo_after_raw_summary_and_row_changed_without_version_bump() {
+    let db = migrated_db();
+    record_seed_entry(&db);
+    let commit = record_apply_fill(&db);
+    assert_eq!(
+        record_undo(&db, &commit, "record-undo-before-raw-change").unwrap()["status"],
+        "undone"
+    );
+    record_raw_summary_set(&db, RECORD_FORMATTED_FILL);
+    record_set_row_time(&db, RECORD_LATER);
+    let state = record_state(&db, &commit);
+    let err = record_redo(&db, &commit, "record-redo-raw-refused")
+        .expect_err("a raw summary and a row changed without a version bump must refuse redo");
+    assert!(
+        format!("{err:#}").contains("NEX_COMMIT_ENTRY_EDITED"),
+        "{err:#}"
+    );
+    // 生値の違いは redo の既存の比べ（ensure_patch_pre_redo_matches_before）で止まる。
+    assert!(
+        format!("{err:#}").contains("diverged after undo"),
+        "{err:#}"
+    );
+    assert_eq!(
+        record_state(&db, &commit),
+        state,
+        "refused redo must change nothing"
+    );
+}
+
+// 整形した空の文書（平文は空）。補完の前の生値として使う。
+const RECORD_EMPTY_DOC: &str = r#"{"content":[{"type":"paragraph"}],"type":"doc"}"#;
+
+fn record_set_raw_summary(db: &Database, raw: Value) {
+    db.execute(
+        "UPDATE codex_entries SET summary = ? WHERE id = ?",
+        &[raw, json!(RECORD_ENTRY)],
+        "run",
+    )
+    .expect("set the raw summary before the fill");
+}
+
+fn record_raw_summary(db: &Database) -> Option<String> {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT summary FROM codex_entries WHERE id = ?1",
+            [RECORD_ENTRY],
+            |row| row.get::<_, Option<String>>(0),
+        )?)
+    })
+    .expect("read the raw summary")
+}
+
+// 補完の前の生値が NULL・''・整形した空の文書のどれでも、記録のある補完の往復は行を変えず、誤って拒まない。
+#[test]
+fn nex_summary_record_round_trips_from_null_empty_and_formatted_empty_summary() {
+    assert!(summary_plain(RECORD_EMPTY_DOC).trim().is_empty());
+    for before in [Value::Null, json!(""), json!(RECORD_EMPTY_DOC)] {
+        let db = migrated_db();
+        record_seed_entry(&db);
+        record_set_raw_summary(&db, before.clone());
+        // fill-if-empty は生値が空白だけの時にしか書かないので、整形した空の文書には set を使う。
+        let commit = record_apply_summary(&db, "set");
+        let before_raw = before.as_str().map(str::to_owned);
+        for round in 1..=2 {
+            assert_eq!(
+                record_undo(&db, &commit, &format!("record-round-undo-{round}")).unwrap()["status"],
+                "undone",
+                "before {before}"
+            );
+            assert_eq!(
+                record_raw_summary(&db),
+                before_raw,
+                "undo restores the raw summary"
+            );
+            assert_eq!(
+                record_live_times(&db),
+                [RECORD_TIME],
+                "undo keeps the row time"
+            );
+            assert_eq!(
+                record_redo(&db, &commit, &format!("record-round-redo-{round}")).unwrap()["status"],
+                "redone",
+                "before {before}"
+            );
+            assert_eq!(record_raw_summary(&db), Some("補完".to_string()));
+            assert_eq!(
+                record_live_times(&db),
+                [RECORD_TIME],
+                "redo keeps the row time"
+            );
+        }
+    }
+}
+
+fn record_create_with_summary(db: &Database, tag: &str, entry_id: &str, summary: &str) -> String {
+    let mut payload = entry_create(entry_id, tag, &format!("ent:{tag}"));
+    payload["summary"] = json!(summary);
+    let items = [("codex.entry.create", payload)];
+    let pairs = seed_approved_proposals(db, &format!("run-{tag}"), &format!("set-{tag}"), &items);
+    let applied = prepare_and_apply(
+        db,
+        build_prepare(
+            &format!("req-{tag}"),
+            &format!("digest-{tag}"),
+            &format!("set-{tag}"),
+            &format!("run-{tag}"),
+            ops_from_pairs(&pairs, &items),
+            vec![],
+        ),
+    );
+    assert_eq!(applied["status"], "applied");
+    applied["commitId"].as_str().unwrap().to_string()
+}
+
+// 整形した文書の概要で作った項目は、取り消しと再実行で概要行が時刻つきで戻る。
+#[test]
+fn nex_summary_record_create_round_trips_a_formatted_summary() {
+    let db = migrated_db();
+    let commit = record_create_with_summary(
+        &db,
+        "summary-record-doc",
+        RECORD_ENTRY,
+        RECORD_FORMATTED_FILL,
+    );
+    record_insert_row(&db, "row-created-doc", RECORD_TIME);
+    record_edit_journal(&db, &commit, |entity| {
+        entity["snapshot"]["authorshipSpans"] = json!([{
+            "fromPos": 0,
+            "toPos": 2,
+            "source": "ai",
+            "model": "__lane_summary__",
+            "chatMsgId": null,
+            "traceId": null,
+            "timestamp": RECORD_TIME,
+            "scope": "base"
+        }]);
+    });
+    for round in 1..=2 {
+        assert_eq!(
+            record_undo(&db, &commit, &format!("record-doc-undo-{round}")).unwrap()["status"],
+            "undone"
+        );
+        assert_eq!(record_live_times(&db), Vec::<String>::new());
+        assert_eq!(
+            record_redo(&db, &commit, &format!("record-doc-redo-{round}")).unwrap()["status"],
+            "redone"
+        );
+        assert_eq!(
+            record_raw_summary(&db),
+            Some(RECORD_FORMATTED_FILL.to_string())
+        );
+        assert_eq!(record_live_times(&db), [RECORD_TIME]);
+    }
+}
+
+// 概要を set で書き換える、記録つきの commit（版は baseVersion から 1 つ進む）。
+fn record_chain_set(db: &Database, tag: &str, base_version: i64, value: &str) -> String {
+    let items = [(
+        "codex.entry.patch",
+        json!({
+            "entryId": RECORD_ENTRY,
+            "baseVersion": base_version,
+            "summary": { "kind": "set", "value": value },
+            "narrativeEntityId": "ent:summary-record"
+        }),
+    )];
+    let pairs = seed_approved_proposals(db, &format!("run-{tag}"), &format!("set-{tag}"), &items);
+    let applied = prepare_and_apply(
+        db,
+        build_prepare(
+            &format!("req-{tag}"),
+            &format!("digest-{tag}"),
+            &format!("set-{tag}"),
+            &format!("run-{tag}"),
+            ops_from_pairs(&pairs, &items),
+            vec![existing_binding("ent:summary-record", RECORD_ENTRY)],
+        ),
+    );
+    assert_eq!(applied["status"], "applied", "{tag}");
+    applied["commitId"].as_str().unwrap().to_string()
+}
+
+// 概要が NULL → '' → 整形した文書 → 平文と変わる、記録つきの commit の連なり。
+// 往復で誤った拒否が無く、行は時刻まで同じまま戻る。
+#[test]
+fn nex_summary_record_chain_through_null_empty_formatted_and_plain_round_trips() {
+    let db = migrated_db();
+    record_seed_entry(&db);
+    record_set_raw_summary(&db, Value::Null);
+    record_chain_set(&db, "chain-empty", 3, "");
+    record_chain_set(&db, "chain-doc", 4, RECORD_EMPTY_DOC);
+    let third = record_chain_set(&db, "chain-plain", 5, "補完");
+    assert_eq!(record_raw_summary(&db), Some("補完".to_string()));
+    assert_eq!(record_live_times(&db), [RECORD_TIME]);
+    // 後の commit を戻すと項目の版が進むので、前の commit はこの版の検査で戻せない（既存の仕様）。
+    // そのため連なりの最後の commit だけを往復させる。
+    for round in 1..=2 {
+        let undo = format!("chain-undo3-{round}");
+        assert_eq!(record_undo(&db, &third, &undo).unwrap()["status"], "undone");
+        assert_eq!(record_raw_summary(&db), Some(RECORD_EMPTY_DOC.to_string()));
+        assert_eq!(record_live_times(&db), [RECORD_TIME]);
+        let redo = format!("chain-redo3-{round}");
+        assert_eq!(record_redo(&db, &third, &redo).unwrap()["status"], "redone");
+        assert_eq!(record_raw_summary(&db), Some("補完".to_string()));
+        assert_eq!(record_live_times(&db), [RECORD_TIME]);
+    }
+}
+
 #[test]
 fn envelope_revise_and_decide_prepare_apply_succeeds() {
     let db = migrated_db();

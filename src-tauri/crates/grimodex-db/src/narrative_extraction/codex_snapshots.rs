@@ -1,8 +1,10 @@
 //! Codex snapshot helpers for narrative commit undo / redo.
 
+use grimodex_core::snapshots::{check_codex_summary, codex_span_items, restore_codex_span_changes};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
+use super::change_feed::latest_codex_restore_sequence;
 use super::codex_operations::collect_codex_relation_snapshot;
 use crate::agent_writes::{collect_codex_entry_snapshot, delete_codex_entry_cascade};
 
@@ -140,6 +142,57 @@ pub(super) fn summary_for_replay(snapshot: &Value) -> Option<&str> {
         // 欠落や文字列以外の旧 snapshot は従来どおり空文字に戻す。
         summary => Some(summary.and_then(Value::as_str).unwrap_or("")),
     }
+}
+
+/// journal の項目が概要行の記録（時刻つきの出典）を持つか。旧い journal には無い。
+/// 記録の無い項目は、再生の前後で出典に触れず、今の扱いのままにする。
+pub(crate) fn journal_recorded(entity: &Value) -> bool {
+    entity
+        .get("snapshot")
+        .is_some_and(|snapshot| snapshot.get("authorshipSpans").is_some())
+}
+
+/// 項目の live の写し。記録のある journal の写しの更新では、概要行を時刻つきで足す。
+pub(crate) fn live_codex_entry_record(
+    conn: &Connection,
+    entry_id: &str,
+    recorded: bool,
+) -> anyhow::Result<Value> {
+    let mut live = collect_codex_entry_snapshot(conn, entry_id)?;
+    if recorded {
+        live["authorshipSpans"] = codex_span_items(conn, entry_id, true, true)?;
+    }
+    Ok(live)
+}
+
+/// 記録の概要行を `source`（照合済みの今の状態）から `target` へ置き換える。本文の行には触れない。
+pub(crate) fn restore_codex_summary_record(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+    source: Option<&Value>,
+    target: &Value,
+) -> anyhow::Result<()> {
+    let restore_sequence = latest_codex_restore_sequence(conn, project_id)?;
+    restore_codex_span_changes(conn, entry_id, source, target, true, restore_sequence)
+}
+
+/// 記録の版と概要行を今の項目と照合する。違えば取引全体を戻す。
+/// 生値は比べない（今の生値に合わせて照合する）。生値の違いは既存のフィード検査に任せる。
+pub(crate) fn ensure_codex_summary_record(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+    version: i64,
+    record: &Value,
+) -> anyhow::Result<()> {
+    let mut rows = record.clone();
+    rows["summary"] = collect_codex_entry_snapshot(conn, entry_id)?["summary"].clone();
+    check_codex_summary(conn, entry_id, project_id, version, &rows).map_err(|err| {
+        anyhow::anyhow!(
+            "NEX_COMMIT_ENTRY_EDITED: entry '{entry_id}' summary or summary authorship changed after commit: {err:#}"
+        )
+    })
 }
 
 pub(crate) fn restore_codex_entry_patch(
@@ -336,7 +389,11 @@ pub(crate) fn reapply_codex_entry_create_snapshot(
         ],
     )?;
     let _ = json!({ "restored": true });
-    let live = collect_codex_entry_snapshot(conn, entry_id)?;
+    let recorded = snapshot.get("authorshipSpans").is_some();
+    if recorded {
+        restore_codex_summary_record(conn, project_id, entry_id, None, snapshot)?;
+    }
+    let live = live_codex_entry_record(conn, entry_id, recorded)?;
     Ok((replay_version, live))
 }
 

@@ -15,9 +15,10 @@ use super::change_feed::{
 use super::chronicle_duplicate_recheck::LiveChronicleTitles;
 use super::codex_snapshots::summary_for_replay;
 use super::codex_undo::{
-    delete_codex_relation_checked, ensure_patch_pre_redo_matches_before,
+    delete_codex_relation_checked, ensure_codex_summary_record,
+    ensure_patch_pre_redo_matches_before, journal_recorded, live_codex_entry_record,
     reapply_codex_entry_create_snapshot, reapply_codex_relation_snapshot,
-    restore_codex_entry_patch, undo_created_codex_entry,
+    restore_codex_entry_patch, restore_codex_summary_record, undo_created_codex_entry,
 };
 use super::commit::{load_commit_by_id, CommitRow};
 use super::detail_operations::collect_detail_value_snapshot;
@@ -246,7 +247,8 @@ fn mutate_commit(
                             .and_then(Value::as_str)
                             .unwrap_or("create");
                         if kind == "codex_entry" && op_kind == "patch" {
-                            let live = collect_codex_entry_snapshot(conn, id)?;
+                            let live =
+                                live_codex_entry_record(conn, id, journal_recorded(entity))?;
                             let live_version = live
                                 .get("version")
                                 .and_then(Value::as_i64)
@@ -526,8 +528,18 @@ fn mutate_commit(
                                         updated == 1,
                                         "NEX_COMMIT_ENTRY_EDITED: entry '{entity_id}' redo patch conflict"
                                     );
+                                    let recorded = journal_recorded(entity);
+                                    if recorded {
+                                        restore_codex_summary_record(
+                                            conn,
+                                            &payload.project_id,
+                                            entity_id,
+                                            entity.get("beforeSnapshot"),
+                                            &snapshot,
+                                        )?;
+                                    }
                                     let live_snapshot =
-                                        collect_codex_entry_snapshot(conn, entity_id)?;
+                                        live_codex_entry_record(conn, entity_id, recorded)?;
                                     (next, live_snapshot)
                                 } else if journal_op_kind_is_bind(op_kind) {
                                     // bind は Entry を書かない。journal の行は元の
@@ -1152,6 +1164,18 @@ fn preflight_undo_entity(
                         "NEX_COMMIT_ENTRY_EDITED: entry '{entity_id}' was modified after commit"
                     );
                 }
+                if journal_recorded(entity) {
+                    let record = entity
+                        .get("snapshot")
+                        .ok_or_else(|| anyhow::anyhow!("journal entity missing snapshot"))?;
+                    ensure_codex_summary_record(
+                        conn,
+                        project_id,
+                        entity_id,
+                        expected_version,
+                        record,
+                    )?;
+                }
             } else {
                 let expected = entity
                     .get("snapshot")
@@ -1164,6 +1188,9 @@ fn preflight_undo_entity(
                     anyhow::bail!(
                         "NEX_COMMIT_ENTRY_EDITED: entry '{entity_id}' was modified after commit"
                     );
+                }
+                if let Some(version) = expected_version.filter(|_| journal_recorded(entity)) {
+                    ensure_codex_summary_record(conn, project_id, entity_id, version, &expected)?;
                 }
             }
         }
@@ -1483,6 +1510,13 @@ fn preflight_redo_entity(
                     .ok_or_else(|| anyhow::anyhow!("patch journal missing beforeSnapshot"))?;
                 let live = collect_codex_entry_snapshot(conn, entity_id)?;
                 ensure_patch_pre_redo_matches_before(&live, &before, entity_id)?;
+                if journal_recorded(entity) {
+                    let version = entity
+                        .get("version")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| anyhow::anyhow!("journal patch missing version"))?;
+                    ensure_codex_summary_record(conn, project_id, entity_id, version, &before)?;
+                }
             } else {
                 let exists: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM codex_entries WHERE id = ?1 AND project_id = ?2",
@@ -1596,6 +1630,15 @@ fn undo_one_entity(
                     expected_after_version,
                     now,
                 )?;
+                if journal_recorded(entity) {
+                    restore_codex_summary_record(
+                        conn,
+                        project_id,
+                        entity_id,
+                        entity.get("snapshot"),
+                        &before,
+                    )?;
+                }
             } else {
                 let expected_version = entity
                     .get("version")
