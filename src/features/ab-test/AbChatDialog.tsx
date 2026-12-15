@@ -162,6 +162,9 @@ export function AbChatDialog({
     setPending(true);
     try {
       const settingsAuthority = currentAbSettingsAuthority();
+      // 既定の提供元は、照合に使う押下の時の設定と同じ読みから取る (描画時の値は使わない)。
+      const defaultProviderAtPress =
+        useAiSettingsStore.getState().settings?.provider ?? null;
       let prompt: string | undefined;
       try {
         if (isConversationCurrent()) prompt = await rebuildPrompt();
@@ -181,7 +184,7 @@ export function AbChatDialog({
         { messages: [{ role: "user", content: basePrompt }] },
         slots.map((s) => ({
           id: s.id,
-          config: normalizeAbConfig(s.config, true),
+          config: normalizeAbConfig(s.config, true, defaultProviderAtPress),
         })),
         settingsAuthority,
         () => pendingRun.current === token && isConversationCurrent(),
