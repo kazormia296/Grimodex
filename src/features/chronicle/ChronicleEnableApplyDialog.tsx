@@ -33,7 +33,7 @@ export function ChronicleEnableApplyDialog({
     >
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>
+          <DialogTitle className="pe-8">
             {t(
               "chronicle.extract.enableApplyTitle",
               "年表への取り込みを有効にしますか",
