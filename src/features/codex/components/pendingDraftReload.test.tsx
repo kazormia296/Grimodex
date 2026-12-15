@@ -464,6 +464,127 @@ describe("段階の詳細欄の読み直し", () => {
     expect(updatePhase).not.toHaveBeenCalled();
   });
 
+  it("要約の変換中で帯に回った後、帯の出ている間に本文を打って閉じても、開き直して送らず、帯で保持すると書ける", async () => {
+    const view = render(detail());
+    const field = screen.getByDisplayValue(initialPhase.summaryOverride!);
+    const { release } = holdNextPhaseRead();
+    persistedPhase = {
+      ...persistedPhase,
+      summaryOverride: "外の段階要約",
+      version: 2,
+    };
+    await bump(phaseKey);
+    fireEvent.compositionStart(field);
+    await release();
+    expect(screen.getByTestId(conflictTestId)).toBeVisible();
+    fireEvent.compositionEnd(field);
+    replaceRichText("元の段階本文の追記");
+    await advance(3000);
+    expect(updatePhase).not.toHaveBeenCalled();
+
+    await act(async () => view.unmount());
+    await advance(3000);
+    expect(updatePhase).not.toHaveBeenCalled();
+
+    render(detail());
+    await advance(3000);
+    expect(updatePhase).not.toHaveBeenCalled();
+    expect(screen.getByTestId(conflictTestId)).toBeVisible();
+    expect(richText().getText()).toBe("元の段階本文の追記");
+
+    vi.mocked(updatePhase).mockImplementation(async (_id, data) => {
+      persistedPhase = {
+        ...persistedPhase,
+        ...data,
+        version: persistedPhase.version + 1,
+      };
+      return persistedPhase;
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("external-edit-keep"));
+    });
+    await advance(3000);
+    expect(updatePhase).toHaveBeenCalledWith(
+      initialPhase.id,
+      expect.objectContaining({
+        contentOverride: expect.stringContaining("元の段階本文の追記"),
+      }),
+      expect.objectContaining({ baseVersion: 2 }),
+    );
+  });
+
+  it("本文の変換中で帯に回った後、帯の出ている間に要約を打って閉じても、開き直して送らず、帯で保持すると書ける", async () => {
+    const view = render(detail());
+    const field = screen.getByDisplayValue(initialPhase.summaryOverride!);
+    const { release } = holdNextPhaseRead();
+    persistedPhase = {
+      ...persistedPhase,
+      contentOverride: doc("外の段階本文"),
+      version: 2,
+    };
+    await bump(phaseKey);
+    fireEvent.compositionStart(richText().view.dom);
+    await release();
+    expect(screen.getByTestId(conflictTestId)).toBeVisible();
+    fireEvent.compositionEnd(richText().view.dom);
+    change(field, "元の段階要約の追記");
+    await advance(3000);
+    expect(updatePhase).not.toHaveBeenCalled();
+
+    await act(async () => view.unmount());
+    await advance(3000);
+    expect(updatePhase).not.toHaveBeenCalled();
+
+    render(detail());
+    await advance(3000);
+    expect(updatePhase).not.toHaveBeenCalled();
+    expect(screen.getByTestId(conflictTestId)).toBeVisible();
+    expect(screen.getByDisplayValue("元の段階要約の追記")).toBeVisible();
+
+    vi.mocked(updatePhase).mockImplementation(async (_id, data) => {
+      persistedPhase = {
+        ...persistedPhase,
+        ...data,
+        version: persistedPhase.version + 1,
+      };
+      return persistedPhase;
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("external-edit-keep"));
+    });
+    await advance(3000);
+    expect(updatePhase).toHaveBeenCalledWith(
+      initialPhase.id,
+      expect.objectContaining({ summaryOverride: "元の段階要約の追記" }),
+      expect.objectContaining({ baseVersion: 2 }),
+    );
+  });
+
+  it("ラベルだけ変わった同じ画面の書込みの後に帯に回った下書きは、閉じて開き直しても黙って送らず、帯を出す", async () => {
+    const view = render(detail());
+    const field = screen.getByDisplayValue(initialPhase.summaryOverride!);
+    const { release } = holdNextPhaseRead();
+    persistedPhase = { ...persistedPhase, label: "外の変更", version: 2 };
+    await bump(phaseKey);
+    fireEvent.compositionStart(field);
+    await release();
+    expect(screen.getByTestId(conflictTestId)).toBeVisible();
+    fireEvent.compositionEnd(field);
+    change(field, "元の段階要約の追記");
+    await advance(3000);
+    expect(updatePhase).not.toHaveBeenCalled();
+
+    await act(async () => view.unmount());
+    await advance(3000);
+    expect(updatePhase).not.toHaveBeenCalled();
+
+    render(detail());
+    await advance(3000);
+    expect(updatePhase).not.toHaveBeenCalled();
+    expect(screen.getByTestId(conflictTestId)).toBeVisible();
+    expect(screen.getByDisplayValue("元の段階要約の追記")).toBeVisible();
+  });
+
   it("読み直しが場面の移動で打ち切られたら、版を進めず、後の保存で上書きしない", async () => {
     const index = usePhaseStore.getState().sceneTimeIndex!;
     usePhaseStore.setState({
@@ -2454,6 +2575,36 @@ describe("段階の詳細欄の読み直し", () => {
         expect(screen.queryByTestId(conflictTestId)).toBeNull();
       },
     );
+
+    it("帯より前に打った下書きは、外の変更がこの欄の値に及ばなければ、開き直しの照合を経て保存される", async () => {
+      const view = render(detail());
+      // 帯が出る前に打つ。この下書きは、閉じる時に帯の印を付けられない。
+      change(phaseSummary(), "元の段階要約の追記");
+      // 外の書込みはラベルだけ。この欄の値は変えないが、下書きがあるので帯に回る。
+      persistedPhase = { ...persistedPhase, label: "外の変更", version: 2 };
+      await bump(phaseKey);
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+      expect(phaseSummary()).toHaveValue("元の段階要約の追記");
+      await advance(3000);
+      expect(updatePhase).not.toHaveBeenCalled();
+
+      await act(async () => view.unmount());
+      readPhase.mockClear();
+      render(detail());
+      await advance(3000);
+      expect(readPhase).toHaveBeenCalledWith(initialPhase.id);
+      expect(updatePhase).toHaveBeenCalledWith(
+        initialPhase.id,
+        { summaryOverride: "元の段階要約の追記" },
+        { baseVersion: 2 },
+      );
+      expect(persistedPhase).toMatchObject({
+        version: 3,
+        summaryOverride: "元の段階要約の追記",
+      });
+      expect(screen.queryByTestId(conflictTestId)).toBeNull();
+      expect(isDirty(phaseKey)).toBe(false);
+    });
 
     it("読み直し中に場面を移った後の打鍵は残して帯を出し、保持で書ける", async () => {
       const index = usePhaseStore.getState().sceneTimeIndex;
