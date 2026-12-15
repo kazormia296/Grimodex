@@ -25,11 +25,16 @@ import {
   isQuiescenceLeaseActive,
 } from "@/application/lifecycle/quiescenceLease";
 import {
+  _resetQuiescenceParticipantsForTests,
   collectQuiescenceParticipantRecovery,
   discardQuiescenceParticipants,
   hasPendingQuiescenceParticipantsForScopes,
 } from "@/application/lifecycle/quiescenceParticipants";
-import { isGridBeatPending } from "@/features/editor/beat/gridBeatMutationQueue";
+import {
+  _resetGridBeatMutationQueueForTests,
+  isGridBeatMutationRunning,
+  isGridBeatPending,
+} from "@/features/editor/beat/gridBeatMutationQueue";
 import { saveUnplacedBeatDraftFromGrid } from "@/features/editor/beat/addUnplacedBeatFromGrid";
 import { editUnplacedBeatFromGrid } from "@/features/editor/beat/editUnplacedBeatFromGrid";
 import {
@@ -44,6 +49,7 @@ import {
 } from "@/db/schema";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { clearAllUnplacedBeatBases } from "@/features/editor/beat/unplacedBeatBasis";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import {
@@ -439,8 +445,13 @@ afterEach(async () => {
   });
   cleanup();
   await act(async () => {});
+  // 前の試験の保留（場面ごとの入力状態）と回復の登録を残さない。残すと後の試験が保留のまま始まる。
+  _resetGridBeatMutationQueueForTests();
+  _resetQuiescenceParticipantsForTests();
   useCodexHighlightStore.getState().setMatchedEntryIds([]);
   useUnplacedBeatsStore.getState().resetForProject();
+  // 基点は場面の読込みで作る。試験を跨いで残さない（resetForProject は基点を消さない）。
+  clearAllUnplacedBeatBases();
   useSettingsStore.getState().discardPending();
   useSettingsStore.setState(useSettingsStore.getInitialState());
   // 保存後の文脈更新による全列の SELECT を次の試験の番号補完に混ぜない。
@@ -1242,6 +1253,12 @@ function seedOtherScene(unplacedBeatsDoc = "[]") {
     createdAt,
     updatedAt: createdAt,
   });
+  // 別場面の未配置の書込みも binding（incarnation）が要る。製品の作成時と同じく行を入れる。
+  insert(narrativeSceneScopeBindings, {
+    projectId,
+    sceneId: other.id,
+    sceneIncarnationId: "incarnation-other",
+  });
   useTreeStore.setState({ nodes: [scene, other] });
   return other;
 }
@@ -1719,6 +1736,34 @@ const beat = (id: string, text = id) => ({
   content: [{ type: "text", text }],
 });
 const preview = () => useTreeStore.getState().nodePreviews[scene.id];
+
+it("binding の無い場面には Grid の追加を書かず、入力は欄に残して行を増やさない", async () => {
+  // 製品では場面の作成が binding を作る。ここでは binding だけを消し、書込みの読みが拒むことを確かめる。
+  db.run("DELETE FROM narrative_scene_scope_bindings WHERE scene_id = ?", [
+    scene.id,
+  ]);
+  db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [
+    JSON.stringify([beat("A")]),
+  ]);
+  const savedRow = () =>
+    db.exec("SELECT unplaced_beats_doc, version FROM tree_nodes WHERE id = ?", [
+      scene.id,
+    ])[0].values[0];
+  const before = savedRow();
+  const { input, change } = await add();
+  change();
+  fireEvent.keyDown(input, { key: "Enter" });
+  // 入力が欄に残る間は保留の印が残るので、待つのは書込みの試みが終わったことだけにする。
+  await until(() => !isGridBeatMutationRunning(scene.id));
+  expect(beatWrites).not.toHaveBeenCalled();
+  expect(savedRow()).toEqual(before);
+  // 失敗は見える形で残す：入力は欄に残り、捨てられず、一覧に新しい行も出ない。
+  expect(input.value).toBe("new");
+  const rowTexts = [...document.querySelectorAll("ol li span:last-child")].map(
+    (element) => element.textContent,
+  );
+  expect(rowTexts).not.toContain("new");
+});
 
 it("Grid の追加・編集で空欄を飛ばし、表示と番号を一緒に更新する", async () => {
   const field = () => document.querySelector("textarea");
