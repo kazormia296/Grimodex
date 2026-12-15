@@ -178,7 +178,7 @@ pub(crate) fn restore_codex_summary_record(
 }
 
 /// 記録の版と概要行を今の項目と照合する。違えば取引全体を戻す。
-/// 生値は比べない（今の生値に合わせて照合する）。生値の違いは既存のフィード検査に任せる。
+/// 生値は比べず、版と行を照合する。
 pub(crate) fn ensure_codex_summary_record(
     conn: &Connection,
     project_id: &str,
