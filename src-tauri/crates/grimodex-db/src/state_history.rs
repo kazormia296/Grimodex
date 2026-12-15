@@ -278,44 +278,63 @@ fn entry_in_project(
     }
 }
 
-/// 項目の 1 行を型のまま読んだもの。文字列にできるかは、呼び出し元が行ごとに決める。
+/// 項目の 1 行を保存型のまま読んだもの。番号と状態は TEXT のときだけ値を持つ。
+/// 鍵は並びの比較に使うので、TEXT でなければ読み取り自体を失敗させる。
 struct RawRow {
-    change_id: Vec<u8>,
+    change_id: Option<Vec<u8>>,
     occurrence_key: Vec<u8>,
     version: Option<i64>,
-    state_json: Vec<u8>,
+    state_json: Option<Vec<u8>>,
 }
 
 impl RawRow {
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
-            change_id: bytes_of(row.get_ref(0)?),
-            occurrence_key: bytes_of(row.get_ref(1)?),
+            change_id: text_of(row.get_ref(0)?),
+            occurrence_key: occurrence_key_of(row)?,
             version: row.get_ref(2)?.as_i64().ok(),
-            state_json: bytes_of(row.get_ref(3)?),
+            state_json: text_of(row.get_ref(3)?),
         })
     }
 
-    /// 番号が UTF-8 の文字列でなければ None。
+    /// 番号が UTF-8 の文字列でなければ None（TEXT でない場合も None）。
     fn change_id_text(&self) -> Option<String> {
-        String::from_utf8(self.change_id.clone()).ok()
+        String::from_utf8(self.change_id.clone()?).ok()
     }
 
     fn into_entry(self, entry_id: &str) -> Result<StateHistoryEntry, InvalidStateChange> {
         let row = StateChangeRow {
-            change_id: String::from_utf8(self.change_id).map_err(|_| InvalidStateChange)?,
+            change_id: String::from_utf8(self.change_id.ok_or(InvalidStateChange)?)
+                .map_err(|_| InvalidStateChange)?,
             entry_id: entry_id.into(),
             occurrence_key: String::from_utf8(self.occurrence_key)
                 .map_err(|_| InvalidStateChange)?,
             version: self.version.ok_or(InvalidStateChange)?,
-            state_json: String::from_utf8(self.state_json).map_err(|_| InvalidStateChange)?,
+            state_json: String::from_utf8(self.state_json.ok_or(InvalidStateChange)?)
+                .map_err(|_| InvalidStateChange)?,
         };
         StateHistoryEntry::try_from(row)
     }
 }
 
-fn bytes_of(value: ValueRef<'_>) -> Vec<u8> {
-    value.as_bytes().map(<[u8]>::to_vec).unwrap_or_default()
+/// TEXT の値だけを取る。BLOB・NULL・数値は None（拒むか、読めない行にするかは呼び出し元が決める）。
+fn text_of(value: ValueRef<'_>) -> Option<Vec<u8>> {
+    match value {
+        ValueRef::Text(bytes) => Some(bytes.to_vec()),
+        _ => None,
+    }
+}
+
+/// 並びの鍵は TEXT でなければ読まない。BLOB は TEXT より後ろに並び、頁の境目で行を重ねて拾うため。
+fn occurrence_key_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<u8>> {
+    match row.get_ref(1)? {
+        ValueRef::Text(bytes) => Ok(bytes.to_vec()),
+        other => Err(rusqlite::Error::InvalidColumnType(
+            1,
+            "occurrence_key".into(),
+            other.data_type(),
+        )),
+    }
 }
 
 /// 項目の全行を occurrence_key の順に頁ごとに読み、1 行ずつ `visit` に渡す。
@@ -1457,5 +1476,111 @@ mod tests {
             read_page(&mut db, "entry:1", true, None, 10),
             Err(HistoryReadError::Unknown)
         );
+    }
+
+    #[test]
+    fn a_deleted_alias_match_inside_a_discriminator_group_is_a_choice_with_its_mark() {
+        // 削除済みの変化の別名一致も、組の相手がいれば Choice。削除の印は残す。
+        let mut deleted = entry();
+        deleted.state.deleted = true;
+        deleted.state.aliases.push(
+            Occurrence::from_verified_quote("role.current", "s:2", "改稿", "default").unwrap(),
+        );
+        let mut partner = entry();
+        partner.change_id = "change:2".into();
+        partner.version = 3;
+        partner.state.first =
+            Occurrence::from_verified_quote("role.current", "s:1", "一節", "another").unwrap();
+        // 組の相手は値も違えておき、候補に入るのは組の判定による場合だけにする。
+        partner.state.after = StateValue::Text { text: "別".into() };
+        let rows = [
+            StateChangeRow::try_from(deleted.clone()).unwrap(),
+            StateChangeRow::try_from(partner.clone()).unwrap(),
+        ];
+        let mut observed = entry().state;
+        observed.first =
+            Occurrence::from_verified_quote("role.current", "s:2", "改稿", "default").unwrap();
+        assert_eq!(
+            lookup(&rows, &observed),
+            Ok(Identity::Choice(vec![
+                reference(&deleted),
+                reference(&partner)
+            ]))
+        );
+    }
+
+    fn identify_in(
+        db: &mut rusqlite::Connection,
+        observed: &StateChange,
+    ) -> Result<Identity, IdentityError> {
+        identify_change(
+            &db.transaction().unwrap(),
+            "p",
+            "entry:1",
+            &observed.first,
+            &observed.before,
+            &observed.after,
+        )
+    }
+
+    #[test]
+    fn identity_refuses_a_stored_non_text_column_as_before() {
+        // 対照：列を変えない同じ DB は一致する。
+        let row = StateChangeRow::try_from(entry()).unwrap();
+        let mut control = history_with(std::slice::from_ref(&row), "");
+        assert!(identify_in(&mut control, &entry().state).is_ok());
+        for column in ["change_id", "occurrence_key", "state_json"] {
+            let extra =
+                format!("UPDATE codex_state_changes SET {column} = CAST({column} AS BLOB);");
+            let mut db = history_with(std::slice::from_ref(&row), &extra);
+            assert_eq!(
+                identify_in(&mut db, &entry().state),
+                Err(IdentityError::Unknown),
+                "{column} が BLOB のとき"
+            );
+        }
+        let mut null_id = history_with(&[row], "UPDATE codex_state_changes SET change_id = NULL;");
+        assert_eq!(
+            identify_in(&mut null_id, &entry().state),
+            Err(IdentityError::Unknown)
+        );
+    }
+
+    #[test]
+    fn reader_shows_a_non_text_state_as_unreadable_and_refuses_a_non_text_number_or_key() {
+        let only = change("change:1", occ("role.current", "s:1", "甲", "default"), 0);
+        let second = change("change:2", occ("role.current", "s:1", "乙", "default"), 0);
+        let rows = [stored(&only), stored(&second)];
+        // 対照：型を変えない DB は 2 件とも返る。
+        let mut control = history_with(&rows, "");
+        let page = read_page(&mut control, "entry:1", true, None, 10).unwrap();
+        assert_eq!(numbers(&page), vec!["change:1", "change:2"]);
+        // 状態だけが BLOB の行は、その行だけ番号つきの読めない行として末尾に返る。
+        let mut blob_state = history_with(
+            &rows,
+            "UPDATE codex_state_changes SET state_json = CAST(state_json AS BLOB)
+             WHERE change_id = 'change:2';",
+        );
+        let page = read_page(&mut blob_state, "entry:1", true, None, 10).unwrap();
+        assert_eq!(numbers(&page), vec!["change:1", "change:2"]);
+        assert!(matches!(
+            page.items.last(),
+            Some(HistoryItem::Unreadable { change_id }) if change_id.as_str() == "change:2"
+        ));
+        // 番号や鍵が TEXT でない（NULL を含む）行があれば、読み取り全体が失敗する。
+        for extra in [
+            "UPDATE codex_state_changes SET change_id = CAST(change_id AS BLOB)
+             WHERE change_id = 'change:2';",
+            "UPDATE codex_state_changes SET occurrence_key = CAST(occurrence_key AS BLOB)
+             WHERE change_id = 'change:2';",
+            "UPDATE codex_state_changes SET change_id = NULL WHERE change_id = 'change:2';",
+        ] {
+            let mut db = history_with(&rows, extra);
+            assert_eq!(
+                read_page(&mut db, "entry:1", true, None, 10),
+                Err(HistoryReadError::Unknown),
+                "{extra}"
+            );
+        }
     }
 }
