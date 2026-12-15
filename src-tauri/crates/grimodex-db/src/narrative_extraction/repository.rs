@@ -4643,7 +4643,10 @@ pub fn get_run_review_bundle(
     run_id: String,
     project_id: String,
 ) -> anyhow::Result<Value> {
-    db.with_conn(|conn| {
+    // One read transaction, as the scene read is: the candidates, `application`
+    // and the latest decisions all come from the same committed version.
+    db.with_read_transaction(|conn| {
+        let conn: &Connection = conn;
         ensure_run_project(conn, &run_id, &project_id)?;
         let current_chronicle_spec =
             current_chronicle_run_spec_for_run(conn, &project_id, &run_id)?;
@@ -4839,9 +4842,17 @@ pub fn get_run_review_bundle(
                   ORDER BY p.created_at ASC, p.id ASC"
             };
             let mut proposal_stmt = conn.prepare(proposal_query)?;
-            let (mut rows, envelopes): (Vec<Value>, Vec<Value>) = proposal_stmt
-                .query_map(params![proposal_set_id], row_to_proposal_value)?
-                .collect::<Result<_, _>>()?;
+            // Only the current Chronicle hints read the envelope. Other rows drop it
+            // here and keep just the schema version that the proposal value carries.
+            let mut rows: Vec<Value> = Vec::new();
+            let mut envelopes: Vec<Value> = Vec::new();
+            for row in proposal_stmt.query_map(params![proposal_set_id], row_to_proposal_value)? {
+                let (proposal, envelope) = row?;
+                rows.push(proposal);
+                if current_chronicle_spec {
+                    envelopes.push(envelope);
+                }
+            }
 
             if current_chronicle_spec {
                 let persisted_count: i64 = conn.query_row(
@@ -4878,6 +4889,11 @@ pub fn get_run_review_bundle(
                 for (proposal, events) in rows.iter_mut().zip(hints) {
                     proposal["existingEvents"] = json!(events);
                 }
+                // The candidates are computed: release the envelopes before the
+                // per-proposal reads.
+                drop(envelopes);
+                #[cfg(test)]
+                super::review_bundle_snapshot_tests::after_candidates_before_application_reads();
             }
 
             for proposal in &mut rows {
