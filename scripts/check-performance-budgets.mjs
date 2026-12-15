@@ -1,5 +1,3 @@
-import console from "node:console";
-import process from "node:process";
 import { gzipSync } from "node:zlib";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
@@ -82,6 +80,7 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // 余り 16 B を加えた 127 B だけを allowance・absoluteMax に足す。非 H2 の累計 127 B／4,096 B。
   // 2026-12-15、基点 ba421d782、gzip 実測 1,238,851 B、基点の上限からの増分 215 B（問259-3）。
   // 2026-12-15、master ba421d782 の上の A/B（上限 1,238,851 B）に対し、gzip 実測 1,238,896 B、増分 45 B（問259-3）。
+  // 非 H2 の累計は 127 B + 215 B + 45 B = 387 B／4,096 B（問259-3）。
   allowance: { rawBytes: 109_988, gzipBytes: 43_696 },
   // raw は 4_250_000 から 700 byte だけ上げた。チャット入力の書きかけを session／project の
   // 削除と一緒に消す処理（chatInputDraftPurge.ts）が初期 graph の store に入るため
