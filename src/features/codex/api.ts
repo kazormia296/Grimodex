@@ -1,7 +1,11 @@
 import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { db } from "@/db/client";
-import { codexEntries } from "@/db/schema";
-import { eq, and, inArray } from "drizzle-orm";
+import {
+  codexEntries,
+  codexEntryPhases,
+  type CodexEntryPhase,
+} from "@/db/schema";
+import { eq, and, inArray, sql } from "drizzle-orm";
 import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { enqueueRescan } from "./mentionRescanQueue";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
@@ -184,6 +188,39 @@ export async function listCodexContextMetadata(
     .select(codexContextMetadataSelection())
     .from(codexEntries)
     .where(type ? and(scope, eq(codexEntries.type, type)) : scope);
+}
+
+export async function listCodexContextSnapshot(projectId: string): Promise<{
+  entries: CodexContextMetadataEntry[];
+  phases: CodexEntryPhase[];
+}> {
+  const p = codexEntryPhases;
+  const rows = await db
+    .select({
+      entry: codexContextMetadataSelection(),
+      phase: {
+        entryId: p.entryId,
+        id: sql<string>`${p.id}`.as("phase_id"),
+        anchorNodeId: p.anchorNodeId,
+        label: p.label,
+        summaryOverride: p.summaryOverride,
+        contextModeOverride: p.contextModeOverride,
+        createdAt: sql<string>`${p.createdAt}`.as("phase_created_at"),
+        updatedAt: sql<string>`${p.updatedAt}`.as("phase_updated_at"),
+        version: sql<number>`${p.version}`.as("phase_version"),
+      },
+    })
+    .from(codexEntries)
+    .leftJoin(p, eq(p.entryId, codexEntries.id))
+    .where(eq(codexEntries.projectId, projectId))
+    .orderBy(p.createdAt);
+  const entries = new Map<string, CodexContextMetadataEntry>();
+  const phases: CodexEntryPhase[] = [];
+  for (const { entry, phase } of rows) {
+    entries.set(entry.id, entry);
+    if (phase) phases.push({ ...phase, contentOverride: null });
+  }
+  return { entries: [...entries.values()], phases };
 }
 
 /**

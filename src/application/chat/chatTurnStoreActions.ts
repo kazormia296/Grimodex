@@ -60,6 +60,7 @@ import {
   streamAssistantMetadata,
   sendableHistory,
   turnErrorText,
+  turnFailure,
 } from "./chatStoreSupport";
 import { createTurnAgentRun } from "./agentRunTurnWiring";
 import {
@@ -1313,8 +1314,7 @@ export function createChatTurnStoreActions(
               return;
             }
           }
-          const kind = classifyError(e);
-          const msg = e instanceof Error ? e.message : String(e);
+          const { kind, msg } = turnFailure(e);
           if (!transportStarted) removeOwnedTurnMessages();
           await assistantRow.finalizeAfterFailure(
             e,
@@ -1322,7 +1322,8 @@ export function createChatTurnStoreActions(
             currentAgentModel,
             agentRun,
           );
-          if (kind === "auth") {
+          if (kind === "context") toast.error(msg);
+          else if (kind === "auth") {
             toast.error(i18next.t("chat.invalidApiKey"));
           } else if (kind === "network") {
             toast.error(i18next.t("chat.networkError"));
@@ -2230,13 +2231,12 @@ export function createChatTurnStoreActions(
           cancelBeforeTransport();
           return;
         }
-        const kind = classifyError(e);
-        const msg = e instanceof Error ? e.message : String(e);
+        const { kind, msg } = turnFailure(e);
         if (transportStarted) finalizeStreamingDraft();
         if (!transportStarted || (kind !== "rate_limit" && cliInput.restore()))
           removeOwnedTurnMessages();
-
-        if (kind === "auth") {
+        if (kind === "context") toast.error(msg);
+        else if (kind === "auth") {
           toast.error(i18next.t("chat.invalidApiKey"), {
             action: {
               label: i18next.t("chat.openSettings"),

@@ -57,9 +57,10 @@ export function createChatAbDispatcher(
       );
       const provider = config.provider?.trim() || undefined;
       const apiVariant = resolveSlotApiVariant(config);
-      // OpenAI 互換の枠だけ endpoint override を糸通しする (他 provider では backend が無視)。
+      // 提供元を指定しない枠 (既定の提供元で送る) と OpenAI 互換の枠だけ endpoint override を
+      // 糸通しする。互換以外を明示した枠では接続先を運ばない。
       const endpointId =
-        provider === "openai-compatible"
+        provider === undefined || provider === "openai-compatible"
           ? config.endpointId?.trim() || undefined
           : undefined;
       const res = await sendChatMessageOnceAb(
