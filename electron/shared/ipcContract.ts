@@ -1183,6 +1183,17 @@ export interface NapiBackendLike {
     excludeEntryIds: string[],
     matcherKey: string,
   ): Promise<string>;
+  /**
+   * 履歴の一覧（DR-M3-68）。読み取りだけ。戻りは JSON（`{items, nextCursor}`）。
+   * Optional so an older native binding fails with an explicit version-skew marker.
+   */
+  codexStateHistoryList?(
+    projectId: string,
+    entryId: string,
+    includeDeleted: boolean,
+    limit: number,
+    cursor: string | null,
+  ): Promise<string>;
   extractCodexCandidates(
     projectId: string,
     minCount?: number | null,
@@ -3447,6 +3458,87 @@ function requireSafeInteger(
   if (!Number.isSafeInteger(value)) {
     throw new Error(
       `invalid args \`${key}\` for command \`${command}\`: expected a safe integer`,
+    );
+  }
+  return value;
+}
+
+/**
+ * 契約の空白の符号位置（src/features/narrative-semantic-core/contracts/
+ * contractString.ts と grimodex-core の contract_string と同じ 26 個）。
+ * electron/shared は src を実行時に import しないので写しを置き、試験で突き合わせる。
+ */
+const CONTRACT_WHITESPACE_CODE_POINTS: ReadonlySet<number> = new Set([
+  0x0009, 0x000a, 0x000b, 0x000c, 0x000d, 0x0020, 0x0085, 0x00a0, 0x1680,
+  0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008,
+  0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+]);
+
+/**
+ * 履歴の id の規則（grimodex-core の `valid_state_id` と同じ）。空でなく、両端に
+ * 契約の空白が無く、UTF-8 で 256 バイト以下で、Cc の制御文字と lone surrogate
+ * （Rust の文字列にできない）を含まない。
+ */
+function isValidStateId(value: string): boolean {
+  const characters = Array.from(value);
+  const isWhitespace = (character: string) =>
+    CONTRACT_WHITESPACE_CODE_POINTS.has(character.codePointAt(0) ?? -1);
+  return (
+    characters.some((character) => !isWhitespace(character)) &&
+    !isWhitespace(characters[0]) &&
+    !isWhitespace(characters[characters.length - 1]) &&
+    new TextEncoder().encode(value).length <= 256 &&
+    !/[\p{Cc}\p{Cs}]/u.test(value)
+  );
+}
+
+function requireStateId(args: CommandArgs, key: string, cmd: string): string {
+  const value = requireString(args, key, cmd);
+  if (!isValidStateId(value)) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${cmd}\`: expected a valid state id`,
+    );
+  }
+  return value;
+}
+
+/** 範囲内の安全な整数だけを受け、丸めない（0・範囲外・小数・文字列は拒否）。 */
+function requireIntegerInRange(
+  args: CommandArgs,
+  key: string,
+  min: number,
+  max: number,
+  cmd: string,
+): number {
+  const value = args[key];
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${cmd}\`: expected an integer from ${min} to ${max}`,
+    );
+  }
+  return value;
+}
+
+/** null、または UTF-8 で maxBytes 以下の文字列。キーの欠落は拒否する。 */
+function requireNullableUtf8String(
+  args: CommandArgs,
+  key: string,
+  maxBytes: number,
+  cmd: string,
+): string | null {
+  const value = requirePresent(args, key, cmd);
+  if (value === null) return null;
+  if (
+    typeof value !== "string" ||
+    new TextEncoder().encode(value).length > maxBytes
+  ) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${cmd}\`: expected null or a string of at most ${maxBytes} UTF-8 bytes`,
     );
   }
   return value;
@@ -11543,6 +11635,43 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           excludeIds,
           requireString(a, "matcherKey", "codex_match_text"),
         ),
+      );
+    },
+  },
+  // 履歴の一覧（DR-M3-68、I2）。読み取りだけ。画面からは呼ばない（製品未接続）。
+  // 引数を先に検査してから、version skew を requireNapiMethod で明示エラーにする。
+  codex_state_history_list: {
+    run: async (b, a) => {
+      const projectId = requireStateId(
+        a,
+        "projectId",
+        "codex_state_history_list",
+      );
+      const entryId = requireStateId(a, "entryId", "codex_state_history_list");
+      const includeDeleted = requireBoolean(
+        a,
+        "includeDeleted",
+        "codex_state_history_list",
+      );
+      const limit = requireIntegerInRange(
+        a,
+        "limit",
+        1,
+        100,
+        "codex_state_history_list",
+      );
+      const cursor = requireNullableUtf8String(
+        a,
+        "cursor",
+        4096,
+        "codex_state_history_list",
+      );
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.codexStateHistoryList,
+          "codexStateHistoryList",
+        )(projectId, entryId, includeDeleted, limit, cursor),
       );
     },
   },

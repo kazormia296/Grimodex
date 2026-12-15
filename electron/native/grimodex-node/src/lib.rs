@@ -13662,6 +13662,52 @@ impl Backend {
         .map_err(join_err_to_napi)?
     }
 
+    #[napi]
+    pub async fn codex_state_history_list(
+        &self,
+        project_id: String,
+        entry_id: String,
+        include_deleted: bool,
+        limit: u32,
+        cursor: Option<String>,
+    ) -> Result<String> {
+        use grimodex_db::StateHistoryListError;
+
+        let state = Arc::clone(&self.state);
+        let workspace_operation = state
+            .begin_workspace_operation()
+            .map_err(|error| app_err_to_napi(AppError::Anyhow(error)))?;
+        let workspace = active_workspace_snapshot(&state.ws).map_err(app_err_to_napi)?;
+        napi::tokio::task::spawn_blocking(move || -> Result<String> {
+            let _workspace_operation = workspace_operation;
+            // 履歴の入口が読み取り取引を開くため、取引の外の接続を渡す。
+            let page = workspace
+                .db()
+                .with_conn(|conn| {
+                    Ok(grimodex_db::codex_state_history_list(
+                        conn,
+                        &project_id,
+                        &entry_id,
+                        include_deleted,
+                        limit,
+                        cursor.as_deref(),
+                    ))
+                })
+                .map_err(|error| app_err_to_napi(AppError::Anyhow(error)))?;
+            page.map_err(|error| {
+                Error::from_reason(match error {
+                    StateHistoryListError::EntryNotFound => "EntryNotFound",
+                    StateHistoryListError::InvalidArgument => "InvalidArgument",
+                    StateHistoryListError::InvalidCursor => "InvalidCursor",
+                    StateHistoryListError::StaleCursor => "StaleCursor",
+                    StateHistoryListError::Unavailable => "Unavailable",
+                })
+            })
+        })
+        .await
+        .map_err(join_err_to_napi)?
+    }
+
     /// Canonical Source View から決定的な Entity Seed を抽出する。
     /// workspace/DB 状態を一切参照せず、strict DTO validation 後に blocking pool で
     /// UniDic 解析を行う。返り値は camelCase Entity Seed response の JSON 文字列。

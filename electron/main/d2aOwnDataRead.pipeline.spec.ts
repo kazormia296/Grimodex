@@ -256,6 +256,8 @@ interface Workspace {
   runId: string;
   /** A project snapshot created while unrestricted (restore-context read). */
   snapshotId: string;
+  /** A codex entry of the sample workspace (the state history list reads it). */
+  codexEntryId: string;
 }
 
 /** Sample workspace + a chat session with messages, written while unrestricted. */
@@ -268,6 +270,20 @@ async function seedWorkspace(rig: Rig): Promise<Workspace> {
     }),
   );
   ok(await rig.route("open_workspace", { path: seeded.path }));
+  // 作品の codex の項目（状態の履歴の一覧が読む項目）。サンプル作品は履歴を持たない。
+  const entries = ok<{ rows: Array<{ id: unknown }> }>(
+    await rig.route("db_execute", {
+      sql: "SELECT id FROM codex_entries WHERE project_id = ? ORDER BY id LIMIT 1",
+      params: [seeded.projectId],
+      method: "all",
+    }),
+  );
+  const codexEntryId = entries.rows[0]?.id;
+  if (typeof codexEntryId !== "string") {
+    throw new Error(
+      `the sample workspace has no codex entry id: ${JSON.stringify(codexEntryId)}`,
+    );
+  }
   const run = (sql: string, params: unknown[]) =>
     rig.route("db_execute", { sql, params, method: "run" });
   ok(
@@ -368,6 +384,7 @@ async function seedWorkspace(rig: Rig): Promise<Workspace> {
     projectId: seeded.projectId,
     runId: OWN_RUN_ID,
     snapshotId: OWN_SNAPSHOT_ID,
+    codexEntryId,
   };
 }
 
@@ -382,11 +399,46 @@ interface ReadCall {
    * D2A_EGRESS_DENIED, and the stored data must still be unchanged.
    */
   unavailableIsBaseline?: boolean;
+  /**
+   * The typed error this read must return, in every profile: exactly this
+   * string, never a value. Any other outcome fails the row, so a native binding
+   * without the command (its version-skew error) cannot pass as the same error.
+   * Not combined with the flag above.
+   */
+  expectError?: string;
+  /**
+   * The exact value this read must return, in every profile. It pins a success
+   * (here: the empty page of a codex entry without history), so a missing
+   * method or another page fails the row.
+   */
+  expectValue?: unknown;
 }
 
-/** What a read returned: its value, or (when tolerated) its typed error. */
+/** What a read returned: its value, or (when expected) its typed error. */
 function readOutcome(call: ReadCall, envelope: Envelope): unknown {
-  if (envelope.ok) return envelope.value;
+  if (call.expectError !== undefined) {
+    // A value where the typed error belongs fails the row, however right it looks.
+    if (envelope.ok) {
+      throw new Error(
+        `${call.name}: expected ${call.expectError}, got a value`,
+      );
+    }
+    if (
+      envelope.error.includes(MARKER) ||
+      envelope.error !== call.expectError
+    ) {
+      throw new Error(
+        `${call.name}: expected ${call.expectError}, got: ${envelope.error}`,
+      );
+    }
+    return { typedError: call.expectError };
+  }
+  if (envelope.ok) {
+    if (call.expectValue !== undefined) {
+      expect(envelope.value, call.name).toEqual(call.expectValue);
+    }
+    return envelope.value;
+  }
   if (call.unavailableIsBaseline && !envelope.error.includes(MARKER)) {
     return { unavailable: envelope.error };
   }
@@ -485,6 +537,36 @@ function readCalls(ws: Workspace): ReadCall[] {
       name: "codex highlight",
       cmd: "codex_match_text",
       args: { text: "灯台の場面", excludeEntryIds: [], matcherKey: "m1" },
+    },
+    {
+      // 履歴の一覧（DR-M3-68）。作品の実在の項目は、サンプル作品が履歴を持たないので
+      // 空の頁が成功として返る（値を完全一致で固定）。旧 .node（method が無い）では
+      // ok() が落ちて、この行が落ちる（旗で通さない）。
+      name: "state history list (existing entry, no history)",
+      cmd: "codex_state_history_list",
+      args: {
+        projectId: ws.projectId,
+        entryId: ws.codexEntryId,
+        includeDeleted: false,
+        limit: 10,
+        cursor: null,
+      },
+      expectValue: { items: [], nextCursor: null },
+    },
+    {
+      // 存在しない entryId なので、項目の所属の検査で EntryNotFound。
+      // 既存の項目で履歴が無ければ空の頁（上の行）。旧 .node では別の error になり、
+      // この行が落ちる（旗で通さない）。
+      name: "state history list (missing entry)",
+      cmd: "codex_state_history_list",
+      args: {
+        projectId: ws.projectId,
+        entryId: "no-such-entry",
+        includeDeleted: false,
+        limit: 10,
+        cursor: null,
+      },
+      expectError: "EntryNotFound",
     },
     {
       name: "audit verify",
@@ -951,6 +1033,7 @@ describe("own-data-read through the real router, gate and Native", () => {
       projectId: "p",
       runId: "r",
       snapshotId: "s",
+      codexEntryId: "e",
     })) {
       expect(
         failureOf(await rig.route(call.cmd, call.args)),
