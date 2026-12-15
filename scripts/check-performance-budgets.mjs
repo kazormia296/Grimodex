@@ -82,9 +82,21 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // master 8f07f819e の手元の gzip 実測 1,238,620 B に対し、取込み後は 1,239,003 B
   // （非圧縮は 3,885,742 → 3,887,073 B）。増分 383 B だけを allowance・absoluteMax に足す。
   // H2 の累計 2,189 B／28,000 B（問295。master 比で、W10f の分は含まない）。
-  // 取込み後の実測 gzip 1,239,476 B は上限 1,239,019 B を 457 B 超えた。超過分と余り 16 B の
-  // 473 B だけを allowance・absoluteMax に足す（非 H2 の枠。増分は実測の独立 commit）。raw は上限の内。
-  allowance: { rawBytes: 109_988, gzipBytes: 44_292 },
+  // H2 B03：Grid の欄の入力・保存の印を窓内で同期に読む表（beatInputState.ts）を、Grid の
+  // 印の表（gridBeatMutationQueue.ts）から起動時に読む。master 2bc6b54db の手元の gzip 実測
+  // 1,239,057 B に対し、取込み後は 1,239,328 B（非圧縮は 3,887,012 → 3,887,609 B）。
+  // 増分 271 B だけを allowance・absoluteMax に足す。
+  // H2 の累計 2,460 B／28,000 B（問295。master 比で、W10f の分は含まない）。
+  // 非 H2（872、問259-3）：W2s の上に載せた CI の実測 1,239,222 B は、W2s の実測 1,239,003 B より 219 B 多い。
+  // B03 取込み後の master の上限に、この 219 B（上限の超過分 203 B に余り 16 B）を足す。
+  // 非 H2 の累計は、台帳（統合）で数える。取込み後の CI の実測が上限を超えた時だけ、超過分を足す。
+  // 非 H2（SessionTasks・年表の近傍の対象の判定）：遅延 chunk の中身が変わり、起動時の入口が持つ chunk 名の参照の
+  // gzip が +143 B 動いた（基点の手元の実測 1,238,933 B → 1,239,076 B、raw は同じ 3,887,126 B）。
+  // 取込み後の master の上限にこの 143 B を足す。取込み後の CI の実測が超えた時だけ、超過分を足す。
+  // 非 H2（M4：読込み中に足した生成分と末尾への配置の直し）：基点 e9e7c8a01 の上の手元の実測は上限を 457 B 超え、
+  // 余り 16 B と合わせた 473 B を足した。取込み後の master の上限にこの 473 B を足す。
+  // 取込み後の CI の実測が超えた時だけ、超過分を足す。非 H2 の累計は、台帳（統合）で数える。
+  allowance: { rawBytes: 109_988, gzipBytes: 44_925 },
   // raw は 4_250_000 から 700 byte だけ上げた。チャット入力の書きかけを session／project の
   // 削除と一緒に消す処理（chatInputDraftPurge.ts）が初期 graph の store に入るため
   // （実測 raw 4,249,993 → 4,250,669 で +676、gzip 1,342,871 → 1,343,227 で +356）。
@@ -130,7 +142,7 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // 上限は旧上限より raw 379,400／gzip 123,200 低い。allowance は raw 32,768 → 98,304、
   // gzip 16,384 → 36,864 に広げた。機能を足すたびに数百 byte ずつ上限を上げる運用を
   // やめるためで、広げても実効の上限（baseline＋allowance）は旧上限よりずっと低い。
-  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_239_492 },
+  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_240_125 },
 };
 // 既定フォント (Noto Serif JP / M PLUS 1) の CSS を含む。可変フォントに移行したため、
 // 従来の「japanese 全体を 1 face」から「約 120 の unicode-range slice」になり CSS は

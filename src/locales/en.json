@@ -2065,6 +2065,7 @@
     "agentSuggestLabel": "Send with Agent mode? (looks like an exploratory question)",
     "agentSuggestTitle": "Click to send this one message with Agent mode tools enabled",
     "agentSuggestDismiss": "Dismiss suggestion",
+    "excludedSceneNoteNotice": "This note is excluded from AI, so its content isn't sent.",
     "agentRetryLabel": "Retry with Agent mode",
     "agentRetryTitle": "Re-run the question with tool use enabled",
     "thinkingMode": "Thinking",

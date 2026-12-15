@@ -376,7 +376,7 @@ async function fanOut(
     await projectors.reloadPlotThreads(projectId);
     if (!isAuthoritative()) return;
   }
-  await reloadExternalLists(domains, projectId, isAuthoritative);
+  await reloadExternalLists(domains, projectId, isAuthoritative, events);
 
   if (!isAuthoritative()) return;
   const editorEvents = events.filter(

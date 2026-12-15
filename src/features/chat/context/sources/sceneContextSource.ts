@@ -534,7 +534,23 @@ export async function collectSceneContext(
   const allNodes = deps
     .listTreeNodes(request.projectId)
     .filter((node) => node.projectId === request.projectId);
-  const noteNodes = allNodes.filter((node) => node.nodeType === "note");
+  const excludedAutoIds = new Set(request.excludedAutoEntryIds);
+  // AI から除外されたノートは、言及・常時・固定・ID 指定のどれでも選ばない。
+  // 会話ごとの除外に入れたノートも、自動で入る候補から外す。
+  // 意味検索の除外にも同じ集合を渡し、検索結果から外れるようにする。
+  const excludedNoteIds = new Set(
+    allNodes
+      .filter(
+        (node) =>
+          node.nodeType === "note" &&
+          (isCodexContextModeHiddenFromAi(node.contextMode ?? "mentioned") ||
+            excludedAutoIds.has(node.id)),
+      )
+      .map((node) => node.id),
+  );
+  const noteNodes = allNodes.filter(
+    (node) => node.nodeType === "note" && !excludedNoteIds.has(node.id),
+  );
   const temporalAnchor: TemporalAnchor = {
     kind: "scene",
     sceneId: request.sceneId,
@@ -619,7 +635,6 @@ export async function collectSceneContext(
         : false;
     }),
   );
-  const excludedAutoIds = new Set(request.excludedAutoEntryIds);
   const manualDirectChildIds = new Set(
     manualPinnedFromDb.flatMap((pin) => {
       const parent = effectiveIndexById.get(pin.id);
@@ -1365,7 +1380,11 @@ export async function collectSceneContext(
             deps.fetchSemanticRecall({
               projectId: request.projectId,
               query: semanticQuery,
-              excludeSceneIds: [scene.id, ...request.mentionedSceneIds],
+              excludeSceneIds: [
+                scene.id,
+                ...request.mentionedSceneIds,
+                ...excludedNoteIds,
+              ],
               hybrid: request.settings.hybridRecallEnabled,
               ...(request.purpose === "send" &&
               semanticQueryParts &&
