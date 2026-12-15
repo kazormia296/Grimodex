@@ -178,7 +178,7 @@ export function ChronicleProposalCard({
   const answeredDifferent =
     proposal.probableDuplicateChoice === "create-as-new";
   // A title-matched card (probable, or a duplicate result) keeps its card-level choices.
-  const titleMatched = probable !== null || duplicate !== null;
+  const titleMatched = probable !== null || duplicate != null;
   const showDuplicateChoices =
     actionable &&
     (duplicate ||
@@ -189,8 +189,9 @@ export function ChronicleProposalCard({
     candidateRows.length >= 2
       ? ["create-as-new", "hold"]
       : ["create-as-new", "skip-as-same", "hold"];
-  const rowSkipShown =
-    showDuplicateChoices && candidateRows.length >= 2 && !answeredDifferent;
+  // The rows' "same" follows the card's choices: a candidates-only card answered
+  // "different" shows no choices, so it has no row "same" either.
+  const rowSkipShown = showDuplicateChoices && candidateRows.length >= 2;
   // The heading the card already shows: the probable note, or the duplicate result's text.
   const headingShown =
     (probable !== null && actionable && !duplicate) ||
@@ -392,7 +393,11 @@ export function ChronicleProposalCard({
                 {rowSkipShown && (
                   <button
                     type="button"
-                    className="rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
+                    className={`rounded border px-1.5 py-0.5 text-[10px] disabled:opacity-40 ${
+                      proposal.probableDuplicateChoice === "skip-as-same"
+                        ? "border-primary bg-primary/10 text-primary"
+                        : "border-border text-muted-foreground hover:bg-accent"
+                    }`}
                     aria-describedby={titleId}
                     disabled={disabled}
                     onClick={() => answer("skip-as-same", row.eventId)}
@@ -491,6 +496,16 @@ export function ChronicleProposalCard({
                 {t(`chronicle.actionResult.choices.${choice}`)}
               </button>
             ))}
+            {rowsShown && !titleMatched && (
+              <button
+                type="button"
+                className="rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
+                disabled={disabled || proposal.status === "rejected"}
+                onClick={() => onDecide?.("rejected")}
+              >
+                {t("chronicle.actionResult.reject")}
+              </button>
+            )}
           </div>
         </div>
       )}

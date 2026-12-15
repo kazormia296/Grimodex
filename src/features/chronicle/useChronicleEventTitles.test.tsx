@@ -4,7 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useChronicleStore } from "./chronicleStore";
-import { useChronicleEventTitles } from "./useChronicleEventTitles";
+import {
+  useChronicleEventTitles,
+  type ChronicleEventTitles,
+} from "./useChronicleEventTitles";
 
 const listEventsMock = vi.hoisted(() => vi.fn().mockResolvedValue([]));
 
@@ -125,7 +128,7 @@ describe("useChronicleEventTitles", () => {
     expect(listEventsMock).toHaveBeenCalledTimes(2);
   });
 
-  it("shows nothing from the old revision while the read for the new one is pending", async () => {
+  it("keeps the title read before the revision changed while the read for the new one is pending", async () => {
     const second = deferred<Row[]>();
     listEventsMock
       .mockResolvedValueOnce([{ id: "e1", title: "題" }])
@@ -137,7 +140,7 @@ describe("useChronicleEventTitles", () => {
     act(() => {
       useChronicleStore.getState().bumpRevision();
     });
-    expect(result.current).toBeNull();
+    expect(result.current?.get("e1")).toBe("題");
     await act(async () => {
       second.resolve([{ id: "e1", title: "題（改）" }]);
     });
@@ -170,5 +173,73 @@ describe("useChronicleEventTitles", () => {
       pending.reject(new Error("IPC"));
     });
     expect(result.current).toBeNull();
+  });
+
+  it("does not read again when only the order of the numbers changes", async () => {
+    listEventsMock.mockResolvedValue([
+      { id: "e1", title: "a" },
+      { id: "e2", title: "b" },
+    ] satisfies Row[]);
+    const { result, rerender } = renderHook(
+      ({ ids }) => useChronicleEventTitles("project-a", ids),
+      { initialProps: { ids: ["e1", "e2"] } },
+    );
+    await waitFor(() => expect(result.current).not.toBeNull());
+    rerender({ ids: ["e2", "e1", "e1"] });
+    expect(listEventsMock).toHaveBeenCalledExactlyOnceWith("project-a");
+    expect(result.current?.get("e1")).toBe("a");
+  });
+
+  it("drops the titles at once when the workspace is opened again, then reads again", async () => {
+    const second = deferred<Row[]>();
+    listEventsMock
+      .mockResolvedValueOnce([{ id: "e1", title: "題" }])
+      .mockReturnValueOnce(second.promise);
+    const seen: (ChronicleEventTitles | null)[] = [];
+    const { result, rerender } = renderHook(() => {
+      const titles = useChronicleEventTitles("project-a", ["e1"]);
+      seen.push(titles);
+      return titles;
+    });
+    await waitFor(() => expect(result.current?.get("e1")).toBe("題"));
+    const before = seen.length;
+    setCurrentWorkspaceIdentity({ path: "/workspace-a", openRevision: 2 });
+    rerender();
+    expect(seen.length).toBeGreaterThan(before);
+    expect(seen.slice(before).every((titles) => titles === null)).toBe(true);
+    await act(async () => {
+      second.resolve([{ id: "e1", title: "題（開き直し）" }]);
+    });
+    expect(result.current?.get("e1")).toBe("題（開き直し）");
+    expect(listEventsMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops the titles of the old project at once when the project changes, then reads the new one", async () => {
+    const second = deferred<Row[]>();
+    listEventsMock
+      .mockResolvedValueOnce([{ id: "e1", title: "前の作品の題" }])
+      .mockReturnValueOnce(second.promise);
+    const seen: (ChronicleEventTitles | null)[] = [];
+    const { result, rerender } = renderHook(
+      ({ projectId }) => {
+        const titles = useChronicleEventTitles(projectId, ["e1"]);
+        seen.push(titles);
+        return titles;
+      },
+      { initialProps: { projectId: "project-a" as string | null } },
+    );
+    await waitFor(() => expect(result.current?.get("e1")).toBe("前の作品の題"));
+    const before = seen.length;
+    act(() => {
+      publishCurrentProjectId("project-b");
+    });
+    rerender({ projectId: "project-b" });
+    expect(seen.length).toBeGreaterThan(before);
+    expect(seen.slice(before).every((titles) => titles === null)).toBe(true);
+    await act(async () => {
+      second.resolve([{ id: "e1", title: "次の作品の題" }]);
+    });
+    expect(result.current?.get("e1")).toBe("次の作品の題");
+    expect(listEventsMock).toHaveBeenLastCalledWith("project-b");
   });
 });
