@@ -2235,7 +2235,6 @@ export function createChatTurnStoreActions(
         if (transportStarted) finalizeStreamingDraft();
         if (!transportStarted || (kind !== "rate_limit" && cliInput.restore()))
           removeOwnedTurnMessages();
-
         if (kind === "context") toast.error(msg);
         else if (kind === "auth") {
           toast.error(i18next.t("chat.invalidApiKey"), {
