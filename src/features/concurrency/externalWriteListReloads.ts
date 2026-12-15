@@ -1,10 +1,20 @@
 import { getExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
+import type { changeEvents } from "@/db/schema";
 
-/** 一覧を読み直すだけの domain。 */
+type Changes = readonly (typeof changeEvents.$inferSelect)[];
+const listeners = new Set<(events: Changes) => void>();
+
+export function subscribeExternalWrites(listener: (events: Changes) => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+/** 一覧の再読後、表示中の行を購読する側に同じ変更を渡す。 */
 export async function reloadExternalLists(
   domains: ReadonlySet<string>,
   projectId: string,
   isAuthoritative: () => boolean,
+  events: Changes,
 ): Promise<void> {
   const projectors = getExternalWriteProjectors();
   if (domains.has("labels")) {
@@ -15,5 +25,9 @@ export async function reloadExternalLists(
   if (domains.has("project")) {
     if (!isAuthoritative()) return;
     await projectors.reloadProjects();
+  }
+  for (const listener of listeners) {
+    if (!isAuthoritative()) return;
+    listener(events);
   }
 }
