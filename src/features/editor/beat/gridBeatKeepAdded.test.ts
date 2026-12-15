@@ -230,6 +230,36 @@ describe("表示を作れない行", () => {
   });
 });
 
+describe("content が無い行（本文から外した空のビート）", () => {
+  it.each([
+    ["null", null],
+    ["undefined", undefined],
+  ])(
+    "content が %s の行が増えて保存が失敗しても、保存の例外はそのまま届き、置き場は保存前の列＋その行、表示は保存前の列の表示",
+    async (_label, content) => {
+      const empty = { ...beat("e1", ""), content } as unknown as UnplacedBeat;
+      // 前提：この行は表示を作るときに投げない（空の行として読み飛ばされる）。
+      expect(() => buildUnplacedBeatPreview([empty])).not.toThrow();
+      subscribeCenter();
+      store().setBeats("s1", seed());
+      const error = new Error("disk full");
+      mockSave.mockImplementationOnce(async () => {
+        store().setBeats("s1", [...seed(), empty], "load");
+        throw error;
+      });
+      await expect(editUnplacedBeatFromGrid("s1", "b2", "Grid")).rejects.toBe(
+        error,
+      );
+      expect(store().getBeats("s1")).toEqual([...seed(), empty]);
+      const want = buildUnplacedBeatPreview(seed());
+      expect(tree.setNodePreview).toHaveBeenLastCalledWith("s1", {
+        unplaced: want.unplacedBeatPreview,
+        unplacedBeatIds: want.unplacedBeatIds,
+      });
+    },
+  );
+});
+
 describe("追加欄の再保存で同じ番号が 2 件", () => {
   const dupRows = (): UnplacedBeat[] => [
     beat("dup", "一つ目"),

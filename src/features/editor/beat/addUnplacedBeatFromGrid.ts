@@ -28,9 +28,11 @@ export function revertGridBeat(
         (beat) =>
           beat?.id &&
           !known.has(beat.id) &&
-          // 表示を作れない行は残さない（受け手が戻しの中で投げ、保存の例外を覆う）。
-          Array.isArray(beat.content) &&
-          beat.content.every(Boolean),
+          // content が無い行（本文から外した空のビート）は、表示を作るときに読み飛ばされ投げないので残す。
+          // 配列に null の要素がある行や配列でない content の行は、表示を作るときに投げる。受け手が
+          // 戻しの中で投げると保存の例外を覆うので残さない。
+          (beat.content == null ||
+            (Array.isArray(beat.content) && beat.content.every(Boolean))),
       )
     : [];
   useUnplacedBeatsStore
