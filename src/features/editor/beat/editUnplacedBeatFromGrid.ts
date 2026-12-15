@@ -5,6 +5,7 @@ import {
   prepareUnplacedBeatsForGrid,
 } from "./addUnplacedBeatFromGrid";
 import { runGridBeatMutation } from "./gridBeatMutationQueue";
+import { getConfirmedGridBeat } from "./unplacedBeatBasis";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import type { BeatOperation } from "./applyBeatOperation";
 
@@ -69,7 +70,9 @@ function resolveGridBeat(beats: UnplacedBeat[], beatId: string) {
 /**
  * Replace a Beat's content with plain text (or remove it if empty).
  * Saves immediately and updates the Grid preview. `before` is the row as it
- * was when the editor opened; the write is refused if the DB row differs.
+ * was when the editor opened; when that row is a different beat's (a cancel
+ * that runs after another number was opened), this window's last confirmed row
+ * for `beatId` is the base instead. The write is refused if the DB row differs.
  *
  * NOTE: any inline marks on the original beat are lost — the full editor is
  * the authoritative place for rich editing.
@@ -87,11 +90,15 @@ export async function editUnplacedBeatFromGrid(
       throw new Error("Unplaced beats are locked by an inline AI diff");
     }
 
+    // 開いた行が同じ番号ならそれを基点にする。別の番号の行が残っていた時（同じ欄で別の番号を開いた後の
+    // 取消の保存）は、この番号をこの窓が最後に確定した行を基点にする（取消は元の番号で行う）。
+    const expected =
+      before.id === beatId ? before : getConfirmedGridBeat(sceneId, beatId);
     const target = resolveGridBeat(
       useUnplacedBeatsStore.getState().getBeats(sceneId),
       beatId,
     );
-    if (!target || before.id !== beatId) {
+    if (!target || !expected || expected.id !== beatId) {
       throw new Error(`Grid Beat edit target is unavailable: ${beatId}`);
     }
     if (target.hasRuby) {
@@ -99,8 +106,12 @@ export async function editUnplacedBeatFromGrid(
     }
 
     const op: BeatOperation = trimmed
-      ? { kind: "edit", before, content: [{ type: "text", text: trimmed }] }
-      : { kind: "delete", before };
+      ? {
+          kind: "edit",
+          before: expected,
+          content: [{ type: "text", text: trimmed }],
+        }
+      : { kind: "delete", before: expected };
     await commitGridBeatChange(sceneId, beatId, op);
   });
 }

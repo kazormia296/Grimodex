@@ -1,4 +1,7 @@
-import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
+import {
+  unplacedBeatWholeListReplacements,
+  useUnplacedBeatsStore,
+} from "./unplacedBeatsStore";
 import type { UnplacedBeat } from "./unplacedBeatsStore";
 import { saveSceneBeatsOnly, loadSceneFull } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -224,6 +227,7 @@ export async function commitGridBeatChange(
   const prevIndex = shown.findIndex((beat) => beat.id === beatId);
   const prevRow = prevIndex < 0 ? undefined : shown[prevIndex];
   showGridBeatChange(sceneId, beatId, op);
+  const replacementsWhenShown = unplacedBeatWholeListReplacements();
   const shownRows = useUnplacedBeatsStore.getState().getBeats(sceneId);
   const shownRow = shownRows.find((beat) => beat.id === beatId);
   const shownDoc = beatDocOf(shownRows);
@@ -244,7 +248,7 @@ export async function commitGridBeatChange(
   }
 
   const nextDoc = JSON.stringify(toInlineBeats(next));
-  // 書いている間に置き場が変わっていたら（読込みや別の操作）、置き場・基点・版の引継ぎに触らない。
+  // 書いている間に置き場が変わっていたら（読込みや別の操作）、置き場には触らない。行単位の編集だけなら、下の分岐で基点と版を進める。
   const store = useUnplacedBeatsStore.getState();
   if (beatDocOf(store.getBeats(sceneId)) === shownDoc) {
     if (beatDocOf(store.getBeats(sceneId)) !== nextDoc) {
@@ -260,6 +264,21 @@ export async function commitGridBeatChange(
     } else {
       recordUnplacedBeatBasis(sceneId, target.version, dbDoc);
     }
+  } else if (
+    saved &&
+    shownDoc === nextDoc &&
+    unplacedBeatWholeListReplacements() === replacementsWhenShown
+  ) {
+    // 書いている間に中央が行単位の編集（追加・編集・削除・並べ替え）をしただけなら、置き場には触らず、
+    // 基点と版を保存した内容へ進める。置き場の編集は未保存の変更として残り、次の書込みで運ばれる。
+    // 表示した列が保存した列と違う時（別窓の変更を運んだ時）と、置き場を丸ごと入れ替えた時は進めない。
+    recordUnplacedBeatBasis(sceneId, saved.contentVersion, nextDoc);
+    handOffSceneVersion(sceneId, {
+      from: target.version,
+      to: saved.contentVersion,
+      unplacedBeatsDoc: JSON.stringify(next),
+      storeEdited: true,
+    });
   }
   if (saved) {
     useTreeStore.getState().setNodePreview(sceneId, {

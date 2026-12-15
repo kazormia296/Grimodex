@@ -71,6 +71,15 @@ interface UnplacedBeatsState {
 const editRevisions = new WeakMap<UnplacedBeat["content"], number>();
 let latestEditRevision = 0;
 
+// 置き場を丸ごと入れ替えた回数（読込み・戻し・AI の適用・全消去・作品の切替を含む）。
+// 行単位の編集（追加・編集・削除・並べ替え）では増えない。書込みの途中で増えたら、置き場の中身は
+// 書いた内容に行単位の編集を重ねたものとは限らない。
+let wholeListReplacements = 0;
+
+export function unplacedBeatWholeListReplacements(): number {
+  return wholeListReplacements;
+}
+
 export function unplacedBeatEditRevision(
   content: UnplacedBeat["content"],
 ): number {
@@ -100,6 +109,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     sceneBeats: {},
 
     resetForProject() {
+      wholeListReplacements += 1;
       subscribers.clear();
       clearAllUnplacedBeatBases();
       set({ sceneBeats: {} });
@@ -110,6 +120,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     },
 
     setBeats(sceneId, beats, source = "user") {
+      wholeListReplacements += 1;
       // 保存済みの中身は、読み込む所で欄の形に直す。
       const next = source === "load" ? toInlineBeats(beats) : beats;
       set((state) => ({
@@ -172,6 +183,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     },
 
     clearScene(sceneId) {
+      wholeListReplacements += 1;
       clearUnplacedBeatBasis(sceneId);
       set((state) => {
         const next = { ...state.sceneBeats };
