@@ -838,6 +838,17 @@ describe("getChronicleExtractionReview cold-start restore", () => {
     const none = await restore([nativeRow("prop-none", "ev-cold-1:0")]);
     expect(none.proposals[0]?.bulkApproval ?? null).toBeNull();
     expect(none.proposals.filter(isBulkApprovalTarget)).toHaveLength(0);
+    expect(none.proposals[0]).not.toHaveProperty("existingEvents");
+
+    const existingEvents = [{ eventId: "e", reasons: ["same-title"] }];
+    const row = { ...nativeRow("prop-none", "ev-cold-1:0"), existingEvents };
+    const restored = (await restore([row])).proposals[0];
+    expect(restored).toStrictEqual({ ...none.proposals[0], existingEvents });
+    const hints = restored!.existingEvents!;
+    expect(hints).not.toBe(existingEvents);
+    expect(hints[0]).not.toBe(existingEvents[0]);
+    Reflect.set(hints[0]!.reasons, 0, "same-quote");
+    expect(existingEvents[0]?.reasons).toEqual(["same-title"]);
   });
 
   it("fails closed when Native proposal set is missing", async () => {
