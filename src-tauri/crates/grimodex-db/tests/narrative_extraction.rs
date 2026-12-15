@@ -2144,6 +2144,168 @@ fn current_chronicle_prepare_rejects_unapproved_target() {
     }
 }
 
+fn different_answer(ids: Value) -> Value {
+    json!({"probableDuplicateChoice":"create-as-new", "differentEventIds":ids})
+}
+
+fn assert_invalid_different(result: anyhow::Result<Value>) {
+    let err = result.unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("NEX_CHRONICLE_DIFFERENT_EVENT_INVALID:"),
+        "{err:#}"
+    );
+}
+
+fn assert_unreviewed_original(db: &Database, pair: &(String, String)) {
+    db.with_conn(|conn| {
+        let state: (String, String, i64, i64) = conn.query_row(
+            "SELECT status, current_revision_id,
+                    (SELECT count(*) FROM narrative_proposal_decisions WHERE proposal_id=p.id),
+                    (SELECT count(*) FROM narrative_proposal_revisions WHERE proposal_id=p.id)
+               FROM narrative_proposals p WHERE id=?1",
+            [&pair.0],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        assert_eq!(state, ("unreviewed".into(), pair.1.clone(), 0, 1));
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn assert_saved_different(db: &Database, receipt: &Value, revision: &str, ids: Value) {
+    let saved: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT decision_json FROM narrative_proposal_decisions
+          WHERE id=?1 AND revision_id=?2 AND actor_kind='human' AND decision='approved'",
+                [receipt["decisionId"].as_str().unwrap(), revision],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&saved).unwrap(),
+        different_answer(ids)
+    );
+}
+
+#[test]
+fn different_answer_accepts_only_distinct_live_candidates_on_create_as_new() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run = "run-different";
+    let set = current_chronicle_proposal_set_id(run);
+    let operation = event_create_payload("proposed", "New", "scene-1", 0);
+    let pairs = seed_current_chronicle_proposals(&db, run, &set, &[operation]);
+    seal_run_as_current_chronicle_with_matches(
+        &db,
+        run,
+        &[
+            json!({"status":"probable-duplicate", "candidates":["sealed","foreign","gone"], "reasons":["title-only"]}),
+        ],
+    );
+    for id in ["a", "b", "c", "d", "foreign", "gone"] {
+        insert_current_chronicle_catalog_event(&db, id, "New");
+    }
+    insert_current_chronicle_catalog_event(&db, "sealed", "Retitled");
+    insert_current_chronicle_catalog_event(&db, "other", "Other");
+    db.with_conn(|conn| Ok(conn.execute_batch(
+        "INSERT INTO projects (id) VALUES ('another');
+         UPDATE events SET project_id='another' WHERE id='foreign'; DELETE FROM events WHERE id='gone'",
+    )?)).unwrap();
+    assert_invalid_different(append_decision(
+        &db,
+        run,
+        &("missing".into(), pairs[0].1.clone()),
+        "approved",
+        Some(different_answer(json!([]))),
+    ));
+    let answer = |decision, value| append_decision(&db, run, &pairs[0], decision, Some(value));
+    for ids in [
+        json!(null),
+        json!("a"),
+        json!(["a", 1]),
+        json!([""]),
+        json!(["a", "a"]),
+        json!(["a", "b", "c", "d"]),
+        json!(["a", "foreign"]),
+        json!(["sealed", "gone"]),
+        json!(["a", "other", "b"]),
+    ] {
+        assert_invalid_different(answer("approved", different_answer(ids)));
+    }
+    for decision in ["held", "rejected", "deferred"] {
+        assert_invalid_different(answer(decision, different_answer(json!([]))));
+    }
+    assert_invalid_different(answer("approved", json!({"differentEventIds":[]})));
+    assert_invalid_different(answer(
+        "approved",
+        json!({"differentEventIds":[],"probableDuplicateChoice":"hold"}),
+    ));
+    assert_unreviewed_original(&db, &pairs[0]);
+    for ids in [json!([]), json!(["d", "sealed", "a"])] {
+        let receipt = answer("approved", different_answer(ids.clone())).unwrap();
+        assert_saved_different(&db, &receipt, &pairs[0].1, ids);
+    }
+}
+
+#[test]
+fn different_answer_requires_a_current_run_even_for_an_empty_array() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let operation = event_create_payload("proposed", "Title", "scene-1", 0);
+    let pairs = seed_current_chronicle_proposals(&db, "legacy", "legacy-set", &[operation]);
+    let approve = |value| append_decision(&db, "legacy", &pairs[0], "approved", Some(value));
+    assert_invalid_different(approve(different_answer(json!([]))));
+    assert_unreviewed_original(&db, &pairs[0]);
+    approve(json!({"probableDuplicateChoice":"create-as-new"})).unwrap();
+}
+
+#[test]
+fn different_answer_checks_the_new_revision_and_rolls_back_on_failure() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run = "run-different-edited";
+    let set = current_chronicle_proposal_set_id(run);
+    let original = event_create_payload("proposed", "Old", "scene-1", 0);
+    let pairs = seed_current_chronicle_proposals(&db, run, &set, &[original]);
+    seal_run_as_current_chronicle_with_matches(&db, run, &[json!({"status":"none"})]);
+    insert_current_chronicle_catalog_event(&db, "old", "Old");
+    insert_current_chronicle_catalog_event(&db, "new", "New");
+    let revised = event_create_payload("proposed", "New", "scene-1", 0);
+    let revise = |ids| {
+        narrative_extraction::narrative_extraction_revise_and_decide_as_human(
+            &db,
+            ReviseAndDecidePayload {
+                run_id: run.into(),
+                project_id: "project-1".into(),
+                proposal_id: pairs[0].0.clone(),
+                payload_json: current_chronicle_plan_proposal(&revised),
+                expected_current_revision_id: pairs[0].1.clone(),
+                decision: "approved".into(),
+                decision_json: Some(different_answer(ids)),
+                created_by: None,
+                reconciliation_envelope: Some(current_chronicle_envelope(
+                    run,
+                    &format!("{run}-task"),
+                    &revised,
+                )),
+                inherit_reconciliation_envelope: None,
+            },
+        )
+    };
+    assert_invalid_different(revise(json!(["new", "old"])));
+    assert_unreviewed_original(&db, &pairs[0]);
+    let receipt = revise(json!(["new"])).unwrap();
+    assert_saved_different(
+        &db,
+        &receipt,
+        receipt["revisionId"].as_str().unwrap(),
+        json!(["new"]),
+    );
+}
+
 fn same_event_answer(id: Value) -> Value {
     json!({"probableDuplicateChoice":"skip-as-same", "existingEventId":id})
 }

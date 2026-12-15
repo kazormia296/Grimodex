@@ -69,12 +69,13 @@ SELECT e.id, e.title, coalesce(i.origins, '[]'), coalesce(q.pairs, '[]')
 // Select the latest Decision before filtering its actor or contents. A bad or
 // absent evidence list must not discard a title match (and vice versa).
 pub(super) const PREVIOUS_ANSWERS_SQL: &str = "
-SELECT p.id, s.run_id, json_extract(d.decision_json, '$.existingEventId'),
+SELECT p.id, s.run_id, answer.value,
        CASE WHEN json_valid(r.payload_json) THEN
             CASE WHEN json_type(r.payload_json, '$.title') = 'text'
                  THEN json_extract(r.payload_json, '$.title') END END,
        CASE WHEN json_type(ev.value, '$.sourceKey') = 'text' THEN json_extract(ev.value, '$.sourceKey') END,
-       CASE WHEN json_type(ev.value, '$.quoteDigest') = 'text' THEN json_extract(ev.value, '$.quoteDigest') END
+       CASE WHEN json_type(ev.value, '$.quoteDigest') = 'text' THEN json_extract(ev.value, '$.quoteDigest') END,
+       p.status = 'approved'
   FROM narrative_proposal_sets s
   JOIN narrative_proposals p ON p.proposal_set_id = s.id
   JOIN narrative_proposal_revisions r ON r.id = p.current_revision_id AND r.proposal_id = p.id
@@ -83,15 +84,21 @@ SELECT p.id, s.run_id, json_extract(d.decision_json, '$.existingEventId'),
               INDEXED BY idx_narrative_decisions_proposal_created_id
         WHERE latest.proposal_id = p.id AND latest.revision_id = r.id
         ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)
+  CROSS JOIN json_each(CASE WHEN json_valid(d.decision_json) THEN d.decision_json END,
+                       CASE p.status WHEN 'approved' THEN '$.differentEventIds'
+                                     ELSE '$.existingEventId' END) answer
   LEFT JOIN json_each(CASE WHEN json_valid(r.reconciliation_envelope_json)
                            THEN r.reconciliation_envelope_json END,
                       '$.effectiveMaterialBasis.evidenceSet') ev
          ON typeof(ev.key) = 'integer' AND ev.type = 'object'
- WHERE s.project_id = ?1 AND p.kind = ?2 AND p.status = 'rejected'
-   AND d.decision = 'rejected' AND d.actor_kind = 'human'
+ WHERE s.project_id = ?1 AND p.kind = ?2 AND p.status IN ('rejected', 'approved')
+   AND d.decision = p.status AND d.actor_kind = 'human' AND answer.type = 'text'
    AND CASE WHEN json_valid(d.decision_json) THEN
-            json_extract(d.decision_json, '$.probableDuplicateChoice') = 'skip-as-same'
-            AND json_type(d.decision_json, '$.existingEventId') = 'text' END";
+            CASE p.status WHEN 'approved' THEN
+                 json_extract(d.decision_json, '$.probableDuplicateChoice') = 'create-as-new'
+                 AND json_type(d.decision_json, '$.differentEventIds') = 'array'
+            ELSE json_extract(d.decision_json, '$.probableDuplicateChoice') = 'skip-as-same'
+                 AND json_type(d.decision_json, '$.existingEventId') = 'text' END END";
 
 pub(super) fn revision_fields(payload_json: &str, envelope_json: &str) -> (Option<String>, Value) {
     let payload: Value = serde_json::from_str(payload_json).unwrap_or(Value::Null);
@@ -110,6 +117,12 @@ struct Target<'a> {
     index: usize,
     proposal_id: &'a str,
     run_id: &'a str,
+}
+
+#[derive(Default)]
+struct PreviousAnswers<'a> {
+    same: HashMap<String, HashSet<Target<'a>>>,
+    different: HashMap<String, HashSet<Target<'a>>>,
 }
 
 /// Page positions keyed by the full sealed evidence, not the displayed excerpts.
@@ -176,8 +189,8 @@ impl<'a> EventHintTargets<'a> {
         &self,
         conn: &Connection,
         project_id: &str,
-    ) -> anyhow::Result<HashMap<String, HashSet<Target<'a>>>> {
-        let mut answers = HashMap::<String, HashSet<Target<'a>>>::new();
+    ) -> anyhow::Result<PreviousAnswers<'a>> {
+        let mut answers = PreviousAnswers::default();
         let mut statement = conn.prepare(PREVIOUS_ANSWERS_SQL)?;
         let mut rows = statement.query(params![project_id, CHRONICLE_EVENT_PROPOSAL_KIND])?;
         while let Some(row) = rows.next()? {
@@ -193,9 +206,14 @@ impl<'a> EventHintTargets<'a> {
             else {
                 continue;
             };
+            let by_event = if row.get::<_, bool>(6)? {
+                &mut answers.different
+            } else {
+                &mut answers.same
+            };
             let mut record = |target: Target<'a>| {
                 if target.proposal_id != proposal {
-                    answers.entry(event.to_owned()).or_default().insert(target);
+                    by_event.entry(event.to_owned()).or_default().insert(target);
                 }
             };
             if let Ok(title) = row.get_ref(3)?.as_str() {
@@ -228,7 +246,6 @@ impl<'a> EventHintTargets<'a> {
             let Ok(event_id) = row.get_ref(0)?.as_str() else {
                 continue;
             };
-            let current = row.get_ref(1)?.as_str()?;
             // SQLite can emit invalid UTF-8 for lone JSON surrogates. Keep origin IDs
             // for self-exclusion and reject damaged quote pairs individually below.
             let origins: Vec<(String, Option<String>)> =
@@ -242,8 +259,10 @@ impl<'a> EventHintTargets<'a> {
                     reasons.push(reason);
                 }
             };
-            for &target in self.by_title(current) {
-                record(target, "same-title");
+            if let Ok(current) = row.get_ref(1)?.as_str() {
+                for &target in self.by_title(current) {
+                    record(target, "same-title");
+                }
             }
             for title in origins.iter().filter_map(|(_, title)| title.as_deref()) {
                 for &target in self.by_title(title) {
@@ -261,12 +280,17 @@ impl<'a> EventHintTargets<'a> {
                 }
             }
             // Only events still present in this project reach this point.
-            if let Some(targets) = previous.remove(event_id) {
+            if let Some(targets) = previous.same.remove(event_id) {
                 for target in targets {
                     record(target, "previously-same");
                 }
             }
-            for (target, reasons) in matches {
+            // A different answer only annotates a match; it never creates one.
+            let different = previous.different.remove(event_id);
+            for (target, mut reasons) in matches {
+                if different.as_ref().is_some_and(|set| set.contains(&target)) {
+                    reasons.push("previously-different");
+                }
                 if !origins.iter().any(|(id, _)| id == target.proposal_id) {
                     visit(target.index, event_id, reasons);
                 }
@@ -300,10 +324,10 @@ impl<'a> EventHintTargets<'a> {
     }
 }
 
-pub(super) fn matches_event_hint(
+pub(super) fn matches_event_hints(
     conn: &Connection,
     payload: &AppendDecisionPayload,
-    event_id: &str,
+    mut pending: HashSet<&str>,
 ) -> anyhow::Result<bool> {
     let revision = conn
         .query_row(
@@ -325,9 +349,8 @@ pub(super) fn matches_event_hint(
         title.as_deref(),
         &envelope,
     );
-    let mut found = false;
     targets.visit_matches(conn, &payload.project_id, |_, id, _| {
-        found |= id == event_id
+        pending.remove(id);
     })?;
-    Ok(found)
+    Ok(pending.is_empty())
 }
