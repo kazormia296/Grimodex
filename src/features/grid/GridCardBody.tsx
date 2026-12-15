@@ -461,8 +461,11 @@ function BeatListItem({
       }
       await editUnplacedBeatFromGrid(sceneId, draftBeatId, next, before);
       // この編集が保存した行を、次の保存の基点にする。開いた時の行は、保存の後には古い（取消の保存が拒まれる）。
+      // 基点は欄の間で共有されるので、保存の間に別の番号を開いていたら、その番号の基点を上書きしない。
       const confirmed = getConfirmedGridBeat(sceneId, draftBeatId);
-      if (confirmed) draftBeforeRef.current = confirmed;
+      if (confirmed && draftBeforeRef.current?.id === draftBeatId) {
+        draftBeforeRef.current = confirmed;
+      }
     },
   );
 
