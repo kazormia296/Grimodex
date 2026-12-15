@@ -92,4 +92,14 @@ describe("setLoadedBeats", () => {
       release();
     });
   });
+
+  it("配列でない読込み（文字列）は見送り、置き場を変えない", () => {
+    useUnplacedBeatsStore.getState().addBeat(ID, makeBeat("a", "a"));
+
+    expect(() =>
+      setLoadedBeats(ID, "broken" as unknown as UnplacedBeat[]),
+    ).not.toThrow();
+
+    expect(beats()).toEqual([makeBeat("a", "a")]);
+  });
 });
