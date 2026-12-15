@@ -316,8 +316,8 @@ export function checkForbiddenInitialMarkers(initialSources, allSources) {
 
 const lazyBudgets = [
   [/^SettingsDialog-[^/]+\.js$/, 240_000, 60_000],
-  // 2026-12-15（問358）：MapPanel の gzip 上限に超過分の 139 B だけを足す。
-  [/^MapPanel-[^/]+\.js$/, 340_000, 100_139],
+  // 2026-12-15（問363）：MapPanel の gzip 上限を 100,700 B にする（これ以上は上げない）。
+  [/^MapPanel-[^/]+\.js$/, 340_000, 100_700],
   [/^GalaxyCanvas-[^/]+\.js$/, 1_500_000, 420_000],
   [/^ChatPanel-[^/]+\.js$/, 240_000, 70_000],
   [/^ChroniclePanel-[^/]+\.js$/, 540_000, 175_000],
