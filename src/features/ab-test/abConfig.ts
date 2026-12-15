@@ -87,12 +87,13 @@ export function normalizeAbConfig(
 }
 
 /**
- * この枠が基準 (既定) と実際に差分を持つか。provider / model / promptVariant の
+ * この枠が基準 (既定) と実際に差分を持つか。provider / endpointId / model / promptVariant の
  * いずれかが指定されていれば差分あり。
  */
 export function slotDiffersFromBaseline(config: AbConfig): boolean {
   return !!(
     config.provider?.trim() ||
+    config.endpointId?.trim() ||
     config.model?.trim() ||
     config.promptVariant?.trim()
   );
@@ -107,11 +108,14 @@ export function isComparisonMeaningful(slots: AbSlot[]): boolean {
 }
 
 /**
- * 枠の構成が実行可能な形で揃っているか。provider を上書きする枠はモデルも必須
- * (モデル空のまま別プロバイダへ投げると既定プロバイダのモデル名が漏れて誤動作する)。
+ * 枠の構成が実行可能な形で揃っているか。provider を上書きする枠と、接続先 (endpointId) を
+ * 選んだ枠はモデルも必須。provider の上書きは、モデル空のまま別プロバイダへ投げると
+ * 既定プロバイダのモデル名が漏れて誤動作するため。
  */
 export function isSlotComplete(config: AbConfig): boolean {
-  if (config.provider?.trim()) return !!config.model?.trim();
+  if (config.provider?.trim() || config.endpointId?.trim()) {
+    return !!config.model?.trim();
+  }
   return true;
 }
 
