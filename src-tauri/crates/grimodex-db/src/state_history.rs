@@ -1652,4 +1652,58 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_cursor_from_another_project_is_refused_even_for_the_same_entry() {
+        let mut db = reading_db();
+        let first = read_page(&mut db, "entry:1", true, None, 2).unwrap();
+        let cursor = first.next.expect("more than two changes are read first");
+        // 対照：同じ案件の続きは読める。
+        assert!(read_page(&mut db, "entry:1", true, Some(&cursor), 2).is_ok());
+        // 項目は同じでも、案件の違う続きは拒む。
+        let mut other_project = cursor.clone();
+        other_project.project_id = "q".into();
+        assert_eq!(
+            read_page(&mut db, "entry:1", true, Some(&other_project), 2),
+            Err(HistoryReadError::InvalidCursor)
+        );
+    }
+
+    #[test]
+    fn a_non_utf8_key_on_the_64th_row_keeps_the_page_boundary_whole() {
+        // 鍵はバイト順に並ぶ。UTF-8 の鍵は 0xFF で始まらないので、0xFF で始まる TEXT の鍵は末尾に並ぶ。
+        // 読める 63 件の次の 64 件目（0xFF01）が頁の境目になり、その後ろに 10 件続く。
+        let rows: Vec<StateChangeRow> = (0..63)
+            .map(|n| {
+                stored(&change(
+                    &format!("change:{n:02}"),
+                    occ("role.current", &format!("s:{n:02}"), "q", "default"),
+                    0,
+                ))
+            })
+            .collect();
+        let extra: String = (1..=11)
+            .map(|n| {
+                format!(
+                    "INSERT INTO codex_state_changes VALUES
+                        ('bad:{:02}', 'entry:1', CAST(X'FF{n:02X}' AS TEXT), 1, '{{}}');",
+                    n - 1
+                )
+            })
+            .collect();
+        let mut db = history_with(&rows, &extra);
+        let all = walk(&mut db, true, 100);
+        assert_eq!(all.len(), 74);
+        let mut unique = all.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 74, "every change is read exactly once");
+        // 読めない行は番号つきで末尾に、番号の順に返る。
+        let tail: Vec<String> = (0..11).map(|n| format!("bad:{n:02}")).collect();
+        assert_eq!(all[63..], tail[..]);
+        // 頁の大きさを変えても同じ並び。
+        for limit in [1, 7, 64, 65] {
+            assert_eq!(walk(&mut db, true, limit), all, "limit {limit}");
+        }
+    }
 }
