@@ -557,7 +557,11 @@ describe("phone surfaces", () => {
       target: { value: "  hello  " },
     });
     fireEvent.submit(screen.getByRole("button", { name: "Send" }));
-    expect(onSend).toHaveBeenCalledWith("hello");
+    expect(onSend).toHaveBeenCalledWith(
+      "hello",
+      undefined,
+      expect.any(Function),
+    );
   });
 
   it("keeps an unconfigured AI draft while blocking button and form submission", () => {
@@ -585,7 +589,11 @@ describe("phone surfaces", () => {
     );
     expect(input).toHaveValue("  keep this draft  ");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(onSend).toHaveBeenCalledWith("keep this draft");
+    expect(onSend).toHaveBeenCalledWith(
+      "keep this draft",
+      undefined,
+      expect.any(Function),
+    );
   });
 
   it("lists past chats, switches sessions, and starts a new chat", () => {

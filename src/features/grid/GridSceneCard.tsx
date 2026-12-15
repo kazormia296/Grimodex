@@ -1,4 +1,11 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  memo,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useDraggable, useDroppable } from "@dnd-kit/core";
 import { GripVertical } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -15,6 +22,7 @@ import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
 import { cn } from "@/lib/utils";
 import { DURATIONS, EASINGS, useReducedMotion } from "@/lib/animation";
 import { markStart, markEnd, recordMark } from "@/lib/perfLog";
+import { BeatRowRevision, watchBeatCard } from "./beatRowRefresh";
 import { GridCardHeader } from "./GridCardHeader";
 import { GridCardBody, useGridBeatRead } from "./GridCardBody";
 import { useGridBeatPreviewIds } from "@/features/editor/beat/useGridBeatPreviewIds";
@@ -75,6 +83,17 @@ function GridSceneCardImpl({
   const beatInputRef = useRef<HTMLTextAreaElement>(null);
   const addingBeatRef = useRef(false);
   const mountedRef = useRef(true);
+  const revision = useContext(BeatRowRevision);
+  const cardRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (scene.nodeType === "scene" && cardRef.current && revision !== null)
+      return watchBeatCard(
+        cardRef.current,
+        scene.id,
+        scene.projectId,
+        revision,
+      );
+  }, [scene.id, scene.nodeType, scene.projectId, revision]);
   const beginBeatRead = useGridBeatRead(scene.id);
   const beatController = useLatestValueDraftController(
     `grid-add-beat:${scene.id}`,
@@ -349,6 +368,7 @@ function GridSceneCardImpl({
   const __renderResult = (
     <div
       ref={(node) => {
+        cardRef.current = node;
         setDragRef(node);
         setDropRef(node);
       }}

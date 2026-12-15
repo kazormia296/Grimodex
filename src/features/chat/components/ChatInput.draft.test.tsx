@@ -44,7 +44,7 @@ const TARGET = {
 };
 const KEY = chatInputDraftKey(TARGET);
 
-function renderInput(onSend: () => Promise<boolean>) {
+function renderInput(onSend: React.ComponentProps<typeof ChatInput>["onSend"]) {
   const editorRef =
     createRef<Editor | null>() as MutableRefObject<Editor | null>;
   const input = (disabled: boolean) => (
@@ -205,6 +205,64 @@ describe("ChatInput の書きかけの保存", () => {
       commandId: "brainstorm",
     });
     expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("CLI の通知が送信受付の処理より先のときの状態", async () => {
+    const { editor } = renderInput(async (_, options) => {
+      if (
+        options &&
+        "_onCliNoResponse" in options &&
+        typeof options._onCliNoResponse === "function"
+      )
+        options._onCliNoResponse("s1");
+      return true;
+    });
+    act(() => {
+      editor().commands.insertContent("質問A");
+      vi.advanceTimersByTime(CHAT_INPUT_DRAFT_DEBOUNCE_MS);
+    });
+    const draft = readChatInputDraft(KEY);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("chat-send"));
+    });
+    expect(editor().getText()).toBe("質問A");
+    expect(readChatInputDraft(KEY)).toEqual(draft);
+  });
+
+  it("CLI の通知が送信受付の処理より先で、保存値が欄の文と違うときの戻し", async () => {
+    const results: boolean[] = [];
+    const { editor } = renderInput(async (_, options) => {
+      if (
+        options &&
+        "_onCliNoResponse" in options &&
+        typeof options._onCliNoResponse === "function"
+      )
+        results.push(options._onCliNoResponse("s1"));
+      return true;
+    });
+    act(() => {
+      editor().commands.insertContent("質問A");
+      vi.advanceTimersByTime(CHAT_INPUT_DRAFT_DEBOUNCE_MS);
+    });
+    act(() => {
+      writeChatInputDraft(KEY, TARGET, 0, {
+        doc: {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [{ type: "text", text: "質問A より前の稿" }],
+            },
+          ],
+        },
+        commandId: null,
+      });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("chat-send"));
+    });
+    expect(results).toEqual([true]);
+    expect(editor().getText()).toBe("質問A");
   });
 
   it("送信が受け付けられたら保存を消す", async () => {

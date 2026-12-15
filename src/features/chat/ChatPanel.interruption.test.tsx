@@ -351,6 +351,7 @@ it("モバイルの確認を断ると送信が受理されず、入力欄に下�
   const cancel = await screen.findByTestId("agent-run-discard-cancel");
   expect(send).toHaveBeenCalledExactlyOnceWith("送信前の下書き", undefined, {
     _onAccepted: expect.any(Function),
+    _onCliNoResponse: expect.any(Function),
   });
   expect(input).toHaveValue("送信前の下書き");
   await act(async () => fireEvent.click(cancel));
