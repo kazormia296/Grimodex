@@ -17,16 +17,20 @@ export function extractUnplacedBeatPreview(beats: UnplacedBeatLike[]): string {
 
 // 番号のない旧データも位置は詰めず、該当する行だけ空の番号にする。
 export function buildUnplacedBeatPreview(beats: UnplacedBeatLike[]) {
+  const rows = (beats ?? []).filter(
+    (beat) => beat != null && typeof beat === "object",
+  );
   const counts = new Map<string, number>();
-  for (const beat of beats ?? []) {
-    if (beat?.id) counts.set(beat.id, (counts.get(beat.id) ?? 0) + 1);
+  for (const beat of rows) {
+    if (beat.id) counts.set(beat.id, (counts.get(beat.id) ?? 0) + 1);
   }
   const items: string[] = [];
   const unplacedBeatIds: string[] = [];
-  for (const beat of beats ?? []) {
+  for (const beat of rows) {
     if (items.length >= MAX_BEATS) break;
-    const raw = (beat.content ?? [])
-      .map((n) => n.text ?? "")
+    if (!Array.isArray(beat.content)) continue;
+    const raw = beat.content
+      .map((n) => n?.text ?? "")
       .join("")
       .trim();
     if (!raw) continue;

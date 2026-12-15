@@ -2,12 +2,17 @@ import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import type { UnplacedBeat } from "./unplacedBeatsStore";
 import { saveSceneBeatsOnly, loadSceneFull } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { runGridBeatMutation } from "./gridBeatMutationQueue";
+import {
+  gridBeatPreviewOwner,
+  gridBeatScope,
+  runGridBeatMutation,
+} from "./gridBeatMutationQueue";
 import { handOffSceneVersion } from "../sceneVersionHandoff";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import { applyBeatOperation, type BeatOperation } from "./applyBeatOperation";
 import { loadBeatOperationTarget } from "./loadBeatOperationTarget";
 import { toInlineBeats } from "./inlineBeatContent";
+import { buildUnplacedBeatPreview } from "./unplacedBeatPreview";
 import {
   beatDocOf,
   getConfirmedGridBeat,
@@ -159,7 +164,32 @@ export function chooseGridBeatBase(
   if (localDoc === basis.doc) return db;
   // DB は基点のまま。手元にだけある未保存の変更を運ぶため、手元に操作を当てる。
   if (dbDoc === basis.doc) return toInlineBeats(local);
-  return null;
+
+  // 両方が変わった時は、基点の全行が手元にそのまま残る場合だけ追加分を運ぶ。
+  // 基点の doc は inline 形。旧データで同じ行が複数あっても一件ずつ照合する。
+  const remaining = new Map<string, number>();
+  const usedIds = new Set(db.map((row) => row.id));
+  for (const row of JSON.parse(basis.doc) as UnplacedBeat[]) {
+    const json = JSON.stringify(row);
+    remaining.set(json, (remaining.get(json) ?? 0) + 1);
+    usedIds.add(row.id);
+  }
+  const added: UnplacedBeat[] = [];
+  for (const row of toInlineBeats(local)) {
+    const json = JSON.stringify(row);
+    const count = remaining.get(json);
+    if (count) {
+      if (count === 1) remaining.delete(json);
+      else remaining.set(json, count - 1);
+      continue;
+    }
+    // 基点と同じ番号なら編集または重複。DB・追加分と重なる番号も運ばない。
+    if (typeof row.id !== "string" || !row.id.trim() || usedIds.has(row.id))
+      return null;
+    usedIds.add(row.id);
+    added.push(row);
+  }
+  return remaining.size ? null : [...db, ...added];
 }
 
 /**
@@ -171,6 +201,7 @@ export async function commitGridBeatChange(
   beatId: string,
   op: BeatOperation,
 ): Promise<void> {
+  const previewOwner = gridBeatPreviewOwner(sceneId, beatId);
   const target = await loadBeatOperationTarget(sceneId);
   if (target.status !== "loaded") {
     throw new Error(`Grid Beat write is rejected: ${target.reason}`);
@@ -197,9 +228,9 @@ export async function commitGridBeatChange(
   const prevIndex = shown.findIndex((beat) => beat.id === beatId);
   const prevRow = prevIndex < 0 ? undefined : shown[prevIndex];
   showGridBeatChange(sceneId, beatId, op);
-  const shownDoc = beatDocOf(
-    useUnplacedBeatsStore.getState().getBeats(sceneId),
-  );
+  const shownRows = useUnplacedBeatsStore.getState().getBeats(sceneId);
+  const shownRow = shownRows.find((beat) => beat.id === beatId);
+  const shownDoc = beatDocOf(shownRows);
 
   let saved: Awaited<ReturnType<typeof saveSceneBeatsOnly>> | null = null;
   if (decided.status === "write") {
@@ -211,7 +242,14 @@ export async function commitGridBeatChange(
         expectedTarget: target.expectedTarget,
       });
     } catch (error) {
-      revertGridBeatChange(sceneId, beatId, prevRow, prevIndex);
+      revertGridBeatChange(
+        sceneId,
+        beatId,
+        prevRow,
+        prevIndex,
+        shownRow,
+        previewOwner,
+      );
       throw error;
     }
   }
@@ -265,27 +303,84 @@ function showGridBeatChange(
   }
 }
 
+function refreshPreview(sceneId: string, rows: UnplacedBeat[]) {
+  const { unplacedBeatPreview: unplaced, unplacedBeatIds } =
+    buildUnplacedBeatPreview(rows);
+  useTreeStore
+    .getState()
+    .setNodePreview(sceneId, { unplaced, unplacedBeatIds });
+}
+
+// カードは表示の行が減ると末尾の編集欄も閉じる。Esc で取り消せるよう、
+// その欄を支える表示だけを補う。保存・再試行が読む置き場には戻さない。
+function watchRemovedBeatPreview(
+  sceneId: string,
+  prevRow: UnplacedBeat,
+  prevIndex: number,
+) {
+  const scope = gridBeatScope(sceneId);
+  const refresh = () => {
+    const rows = useUnplacedBeatsStore.getState().getBeats(sceneId).slice();
+    rows.splice(prevIndex, 0, prevRow);
+    refreshPreview(sceneId, rows);
+  };
+  refresh();
+  const unsubscribe = useUnplacedBeatsStore
+    .getState()
+    .subscribe(sceneId, refresh);
+  // load は上の購読には通知されない。同じ番号が戻った後は補わない。
+  const stopWatching = useUnplacedBeatsStore.subscribe((state, prev) => {
+    const rows = state.sceneBeats[sceneId];
+    if (rows === prev.sceneBeats[sceneId]) return;
+    if (
+      !rows ||
+      gridBeatScope(sceneId) !== scope ||
+      rows.some((row) => row.id === prevRow.id)
+    )
+      stop();
+  });
+  function stop() {
+    unsubscribe();
+    stopWatching();
+  }
+  return stop;
+}
+
 /** 書けなかった時に、仮に入れた行だけを戻す。置き場の他の変更は残す。 */
 function revertGridBeatChange(
   sceneId: string,
   beatId: string,
   prevRow: UnplacedBeat | undefined,
   prevIndex: number,
+  shownRow: UnplacedBeat | undefined,
+  previewOwner: ReturnType<typeof gridBeatPreviewOwner>,
 ): void {
   const store = useUnplacedBeatsStore.getState();
   const current: UnplacedBeat[] | undefined = store.sceneBeats[sceneId];
   // 作品の切替で置き場を消した後は、戻す先が無い。
-  if (current === undefined) return;
+  if (!current || (!prevRow && !shownRow)) return;
   const at = current.findIndex((beat) => beat.id === beatId);
-  let reverted: UnplacedBeat[];
-  if (!prevRow) {
-    if (at < 0) return;
-    reverted = current.filter((beat) => beat.id !== beatId);
-  } else if (at >= 0) {
-    reverted = current.map((beat) => (beat.id === beatId ? prevRow : beat));
+  const unchanged = shownRow
+    ? at >= 0 && JSON.stringify(current[at]) === JSON.stringify(shownRow)
+    : at < 0;
+  if (!unchanged) {
+    if (
+      prevRow &&
+      at < 0 &&
+      previewOwner?.(() => watchRemovedBeatPreview(sceneId, prevRow, prevIndex))
+    )
+      return;
+    // load は購読先に通知しない。置き場に書き戻さず、仮表示だけを読み直した列に合わせる。
+    refreshPreview(sceneId, current);
+    return;
+  }
+  const reverted = current.slice();
+  if (at < 0 && prevRow) {
+    reverted.splice(Math.min(prevIndex, current.length), 0, prevRow);
+  } else if (prevRow) {
+    reverted[at] = prevRow;
   } else {
-    const pos = Math.min(prevIndex, current.length);
-    reverted = [...current.slice(0, pos), prevRow, ...current.slice(pos)];
+    reverted.splice(at, 1);
   }
   store.setBeats(sceneId, reverted);
 }

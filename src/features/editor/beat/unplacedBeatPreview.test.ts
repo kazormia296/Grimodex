@@ -23,6 +23,35 @@ it("表示外・空欄も含めて番号が重複する全行を番号なしに�
   });
 });
 
+it.each([
+  ["null の行", null],
+  ["オブジェクトでない行", "不正"],
+  ["content が null", { id: "bad", content: null }],
+  ["content の要素が null", { id: "bad", content: [null] }],
+  ["content が文字列", { id: "bad", content: "文字列" }],
+  ["content が数", { id: "bad", content: 42 }],
+])("%s でも投げず、有効な行の表示と番号を残す", (_, row) => {
+  const rows = [
+    { id: "a", ...beat("前") },
+    row,
+    { id: "b", ...beat("後") },
+  ] as unknown as UnplacedBeatLike[];
+  expect(buildUnplacedBeatPreview(rows)).toEqual({
+    unplacedBeatPreview: '["前","後"]',
+    unplacedBeatIds: ["a", "b"],
+  });
+});
+
+it("同じ行の content の null・undefined だけを飛ばす", () => {
+  const rows = [
+    { id: "a", content: [null, { text: "前" }, undefined, { text: "後" }] },
+  ] as unknown as UnplacedBeatLike[];
+  expect(buildUnplacedBeatPreview(rows)).toEqual({
+    unplacedBeatPreview: '["前後"]',
+    unplacedBeatIds: ["a"],
+  });
+});
+
 describe("extractUnplacedBeatPreview", () => {
   it("0件のとき空配列JSONを返す", () => {
     expect(extractUnplacedBeatPreview([])).toBe("[]");

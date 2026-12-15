@@ -200,19 +200,17 @@ describe("Grid の追加・編集の書込みの基点（W10a-1）", () => {
     expect(storeTexts()).toEqual(["SAVED", "GEN", "GRID"]);
   });
 
-  it("R-6：未保存の生成分があり、別窓も DB を変えていれば、書かずに拒否して置き場を変えない", async () => {
+  it("R-6：未保存の生成分と別窓の追加があれば、両方を DB と置き場に残す", async () => {
     setDb([beat("saved", "SAVED")]);
     await prepareUnplacedBeatsForGrid(SCENE);
     useUnplacedBeatsStore.getState().addBeat(SCENE, beat("gen", "GEN"));
     otherWindow([beat("saved", "SAVED"), beat("other", "OTHER")]);
 
-    await expect(
-      saveUnplacedBeatDraftFromGrid(SCENE, "grid", "GRID"),
-    ).rejects.toThrow("stale-base");
+    await saveUnplacedBeatDraftFromGrid(SCENE, "grid", "GRID");
 
-    expect(dbTexts()).toEqual(["SAVED", "OTHER"]);
-    expect(storeTexts()).toEqual(["SAVED", "GEN"]);
-    expect(vi.mocked(saveSceneBeatsOnly)).toHaveBeenCalledTimes(0);
+    expect(dbTexts()).toEqual(["SAVED", "OTHER", "GEN", "GRID"]);
+    expect(storeTexts()).toEqual(["SAVED", "OTHER", "GEN", "GRID"]);
+    expect(saveSceneBeatsOnly).toHaveBeenCalledOnce();
   });
 
   it("R-7：古い読込みで置き場から行が消えても、その置き場からの追加は DB の行を消さない", async () => {
@@ -335,6 +333,76 @@ describe("Grid の追加・編集の書込みの基点（W10a-1）", () => {
     expect(received).not.toHaveBeenCalled();
   });
 
+  it("R-14：別窓の最新の列に手元の追加分を順に足し、Grid の追加を DB の版と束縛で書く", async () => {
+    const a = beat("a", "A");
+    const first = beat("first", "手元1");
+    const second = beat("second", "手元2");
+    setDb([a]);
+    await prepareUnplacedBeatsForGrid(SCENE);
+    useUnplacedBeatsStore.getState().setBeats(SCENE, [first, a, second]);
+    const latest = [beat("other", "別窓"), beat("a", "別窓の編集")];
+    otherWindow(latest);
+
+    await saveUnplacedBeatDraftFromGrid(SCENE, "grid", "GRID");
+
+    const written = [...latest, first, second, beat("grid", "GRID")];
+    expect(saveSceneBeatsOnly).toHaveBeenCalledExactlyOnceWith(SCENE, {
+      unplacedBeatsDoc: JSON.stringify(written),
+      projectId: "p",
+      baseVersion: 2,
+      expectedTarget: { liveSceneFileBacked: false, sceneIncarnationId: "inc" },
+    });
+    expect(dbBeats()).toEqual(written);
+  });
+
+  const a = beat("a", "A");
+  it.each([
+    { name: "R-15：追加分の番号が DB と重なる", local: [a, beat("b", "手元")] },
+    { name: "R-16：手元に未保存の編集がある", local: [{ ...a, pov: "変更" }] },
+    { name: "R-17：手元に未保存の削除がある", local: [] },
+    { name: "R-18：追加分に番号が無い", local: [a, beat("", "手元")] },
+    {
+      name: "R-19：手元の追加分の番号が重なる",
+      local: [a, beat("g", "手元1"), beat("g", "手元2")],
+    },
+  ])("$name時は、別窓の変更と合わせず保存を拒む", async ({ local }) => {
+    setDb([a]);
+    await prepareUnplacedBeatsForGrid(SCENE);
+    useUnplacedBeatsStore.getState().setBeats(SCENE, local);
+    const latest = [a, beat("b", "別窓")];
+    otherWindow(latest);
+
+    await expect(
+      saveUnplacedBeatDraftFromGrid(SCENE, "grid", "GRID"),
+    ).rejects.toThrow("stale-base");
+
+    expect(saveSceneBeatsOnly).not.toHaveBeenCalled();
+    expect(dbBeats()).toEqual(latest);
+    expect(useUnplacedBeatsStore.getState().getBeats(SCENE)).toEqual(local);
+  });
+
+  it("表示できない content の行も、別の行の追加で DB と置き場に残る", async () => {
+    const rows = [[null], "文字列", 42, null].map((content, i) => ({
+      ...beat(`bad-${i}`, ""),
+      content,
+    }));
+    setDb(rows);
+
+    await saveUnplacedBeatDraftFromGrid(SCENE, "grid", "GRID");
+
+    const written = [...rows, beat("grid", "GRID")];
+    expect(dbBeats()).toEqual(written);
+    expect(useUnplacedBeatsStore.getState().getBeats(SCENE)).toEqual(written);
+  });
+
+  it("行自体が配列なら invalid-beats で拒み、保存しない", async () => {
+    setDb([[]]);
+    await expect(
+      saveUnplacedBeatDraftFromGrid(SCENE, "grid", "GRID"),
+    ).rejects.toThrow("invalid-beats");
+    expect(saveSceneBeatsOnly).not.toHaveBeenCalled();
+  });
+
   it("同じ内容の再送は書かない（成功扱い）", async () => {
     setDb([]);
     await saveUnplacedBeatDraftFromGrid(SCENE, "c", "C");
@@ -405,9 +473,16 @@ describe("基点の分岐の表（置き場 F・基点 basis・DB R）", () => {
     expect(chooseGridBeatBase([a, b], basisOf([a]), [a])).toEqual([a, b]);
   });
 
-  it("置き場≠基点、DB≠基点なら書かない", () => {
-    expect(
-      chooseGridBeatBase([a, b], basisOf([a]), [a, beat("c", "C")]),
-    ).toBeNull();
+  it("基点と同じ文を旧形式の段落で持つ手元の行は編集扱いせず、別窓の削除も保つ", () => {
+    const block = {
+      ...a,
+      content: [{ type: "paragraph", content: a.content }],
+    };
+    expect(chooseGridBeatBase([block, b], basisOf([a]), [])).toEqual([b]);
+  });
+
+  it("置き場≠基点、DB≠基点でも手元が追加だけなら DB の後ろに足す", () => {
+    const c = beat("c", "C");
+    expect(chooseGridBeatBase([a, b], basisOf([a]), [a, c])).toEqual([a, c, b]);
   });
 });
