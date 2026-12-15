@@ -173,6 +173,10 @@ export interface NonSceneContextSourceDeps {
   loadMapBoardMarkdown: (
     request: NonSceneTurnContextRequest,
     entries: CodexNameLookupEntry[],
+    visibility: {
+      effectiveIndexEntries: readonly CodexContextIndexEntry[];
+      excludedAutoIds: ReadonlySet<string>;
+    },
   ) => Promise<string | undefined>;
 }
 
@@ -1271,6 +1275,7 @@ export async function collectNonSceneContext(
   const mapBoardMarkdown = await deps.loadMapBoardMarkdown(
     request,
     mapIdentityEligibleIndexEntries,
+    { effectiveIndexEntries, excludedAutoIds },
   );
   let activeTabContent: BuildSystemPromptInput["activeTabContent"];
   try {

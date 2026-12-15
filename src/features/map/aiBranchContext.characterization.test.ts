@@ -148,9 +148,9 @@ describe("collectAiBranchSeeds（同期の snapshot。今の形）", () => {
       branches as never,
     );
     expect(seeds).toEqual([
-      { type: "scene", title: "第一場", body: "あらすじ" },
-      { type: "scene", title: "(無題)", body: undefined },
-      { type: "note", title: "メモ", body: undefined },
+      { type: "scene", title: "第一場", body: "あらすじ", treeNodeId: "s1" },
+      { type: "scene", title: "(無題)", body: undefined, treeNodeId: "s2" },
+      { type: "note", title: "メモ", body: undefined, treeNodeId: "n1" },
       { type: "sticky", title: "付箋", body: "付箋の本文" },
       { type: "snippet", title: "断片", body: "断片の本文" },
       { type: "ai_branch", title: "短い依頼", body: undefined },
