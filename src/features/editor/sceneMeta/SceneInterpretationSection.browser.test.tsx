@@ -27,6 +27,9 @@ import type {
   ChronicleProposalActionResult,
 } from "@/features/chronicle/extraction/chronicleProposalActions";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+// The panel is a lazy chunk. Load it before the tests, so that the first open
+// does not spend the 1 s waits on its first load (the load is not under test).
+import "./SceneInterpretationPanel";
 import { SceneInterpretationSection } from "./SceneInterpretationSection";
 
 const list = vi.fn();
