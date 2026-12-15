@@ -90,6 +90,32 @@ function makeCtx(
   };
 }
 
+/**
+ * The timeline neighbors read `tree_nodes` twice: the target first, then the
+ * candidates. `scriptedClient` answers by table, so this one answers by the
+ * order of the statements. Rows are positional, in the order of each select:
+ * the target is id, projectId, storyTimeOrder, storyTimeLabel, nodeType,
+ * contextMode; a candidate is id, title, synopsis, storyTimeOrder, storyTimeLabel.
+ */
+function timelineCtx(target: unknown[][], candidates: unknown[][]) {
+  const captured: Captured[] = [];
+  const client: CoreReadDbClient = async (sql, params, method) => {
+    captured.push({ sql, params, method });
+    return { rows: captured.length === 1 ? target : candidates };
+  };
+  const { ctx } = makeCtx();
+  return {
+    captured,
+    ctx: { ...ctx, getDb: () => createCoreReadDb(client) },
+  };
+}
+
+const timelineCandidates = [
+  ["n-prev", "前の場面", "", "a0", "第二年の冬"],
+  ["n-scene", "対象の場面", "", "a1", "第三年の春"],
+  ["n-next", "次の場面", "", "a2", "第四年の夏"],
+];
+
 describe("createReadExecutors", () => {
   it("builds the ten tools of groups B1, B2, B3 and B4, in a frozen table, and reads no port", () => {
     const { ctx, getDb, getTreeState, countTokens, fts, foreshadowOpen } =
@@ -229,6 +255,66 @@ describe("createReadExecutors", () => {
     expect(result.content).toMatchObject({
       sceneCount: 1,
       scenes: [{ title: "手動" }],
+    });
+  });
+
+  it("get_scene_timeline_neighbors は AI に見せない節点を対象にすると見つからない応答を返す", async () => {
+    const { ctx, captured } = timelineCtx(
+      [["n-note", "p1", "a1", "第三年の春", "note", "hidden"]],
+      timelineCandidates,
+    );
+    const result = await createReadExecutors(ctx).get_scene_timeline_neighbors({
+      sceneId: "n-note",
+    });
+    expect(result).toEqual({
+      name: "get_scene_timeline_neighbors",
+      content: { previous: [], next: [], currentSceneStoryTimeLabel: null },
+      summary: "Scene not found",
+      tokensUsed: 0,
+    });
+    expect(captured).toHaveLength(1);
+  });
+
+  it("get_scene_timeline_neighbors は場面を対象にすると AI に見せる近傍を返す", async () => {
+    const { ctx } = timelineCtx(
+      [["n-scene", "p1", "a1", "第三年の春", "scene", "mentioned"]],
+      timelineCandidates,
+    );
+    const result = await createReadExecutors(ctx).get_scene_timeline_neighbors({
+      sceneId: "n-scene",
+    });
+    expect(result.content).toEqual({
+      currentSceneStoryTimeLabel: "第三年の春",
+      previous: [
+        {
+          id: "n-prev",
+          title: "前の場面",
+          storyTimeLabel: "第二年の冬",
+          synopsis: "",
+        },
+      ],
+      next: [
+        {
+          id: "n-next",
+          title: "次の場面",
+          storyTimeLabel: "第四年の夏",
+          synopsis: "",
+        },
+      ],
+    });
+    expect(result.summary).toBe("previous: 1, next: 1");
+  });
+
+  it("get_scene_timeline_neighbors は AI に見せるノートを対象にすると時期の表示を返す", async () => {
+    const { ctx } = timelineCtx(
+      [["n-note", "p1", "a1", "第三年の春", "note", "mentioned"]],
+      timelineCandidates,
+    );
+    const result = await createReadExecutors(ctx).get_scene_timeline_neighbors({
+      sceneId: "n-note",
+    });
+    expect(result.content).toMatchObject({
+      currentSceneStoryTimeLabel: "第三年の春",
     });
   });
 

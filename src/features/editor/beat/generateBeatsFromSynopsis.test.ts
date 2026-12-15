@@ -46,7 +46,7 @@ vi.mock("@/lib/tauri", () => ({
 const addBeatMock = vi.fn();
 vi.mock("@/features/editor/beat/unplacedBeatsStore", () => ({
   useUnplacedBeatsStore: {
-    getState: () => ({ addBeat: addBeatMock }),
+    getState: () => ({ addBeat: addBeatMock, getBeats: () => [] }),
   },
 }));
 

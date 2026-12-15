@@ -74,6 +74,10 @@ import {
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
+import {
+  setLoadedBeats,
+  useBeginUnplacedBeatLoad,
+} from "./beat/unplacedBeatLoad";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
 import { useCursorOverlay } from "@/features/editor/useCursorOverlay";
@@ -1155,9 +1159,11 @@ function MountedSceneBlock({
     });
   }, [editor, editorViewReady, runForeshadowRefresh]);
 
+  const beginBeatLoad = useBeginUnplacedBeatLoad();
   // Load content
   useEffect(() => {
     if (!editor) return;
+    const beatLoad = treeNodeType === "scene" ? beginBeatLoad(sceneId) : null;
     let cancelled = false;
     const abandoned = new AbortController();
 
@@ -1184,9 +1190,10 @@ function MountedSceneBlock({
         // 閉じた画面の保存を待つのは、反映中の目印を持つ前（pane と同じ形）。
         const previous = isFileBacked
           ? null
-          : previousSceneSave(documentKey, abandoned.signal, () =>
-              setSaveFinishedNonce((n) => n + 1),
-            );
+          : previousSceneSave(documentKey, abandoned.signal, () => {
+              beatLoad?.retry();
+              setSaveFinishedNonce((n) => n + 1);
+            });
         if (previous) {
           await previous;
           if (cancelled) return;
@@ -1213,7 +1220,7 @@ function MountedSceneBlock({
         // store へロードしておく (空のままだと beat 消失)。
         try {
           const beats = JSON.parse(full.unplacedBeatsDoc);
-          useUnplacedBeatsStore.getState().setBeats(sceneId, beats, "load");
+          setLoadedBeats(sceneId, beats);
         } catch {
           useUnplacedBeatsStore.getState().setBeats(sceneId, [], "load");
         }
@@ -1334,12 +1341,16 @@ function MountedSceneBlock({
       }
     }
 
-    load();
+    void load().finally(() => {
+      if (!cancelled) beatLoad?.finish();
+    });
     return () => {
       cancelled = true;
       abandoned.abort();
+      beatLoad?.cancel();
     };
   }, [
+    beginBeatLoad,
     sceneId,
     editor,
     cancel,

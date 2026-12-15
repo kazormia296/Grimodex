@@ -261,15 +261,16 @@ describe("切替を拒んだ未保存分の通知", () => {
     },
   );
 
-  it("操作する前に未保存分が解決された場合は切替だけをやり直す", async () => {
+  it("操作する前に未保存分が解決された場合は切替もやり直さない", async () => {
     const { discardEditor } = registerDrafts(["documents"]);
     const retry = vi.fn();
 
     notifySwitchFailure(switchRefusedError(), message, retry);
     clearRetainedEditorRecoveryDraft(documentKey, instanceId);
     clickAction();
-    await vi.waitFor(() => expect(retry).toHaveBeenCalledOnce());
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
+    expect(retry).not.toHaveBeenCalled();
     expect(exportFile).not.toHaveBeenCalled();
     expect(discardEditor).not.toHaveBeenCalled();
   });

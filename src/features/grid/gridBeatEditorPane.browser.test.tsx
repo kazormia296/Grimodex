@@ -20,9 +20,13 @@ import {
   publishCurrentProjectId,
 } from "@/application/project/currentProjectAuthority";
 import { invalidateWorkspaceProjectLoads } from "@/application/project/workspaceProjectCommands";
-import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
+import {
+  acquireQuiescenceLease,
+  isQuiescenceLeaseActive,
+} from "@/application/lifecycle/quiescenceLease";
 import {
   collectQuiescenceParticipantRecovery,
+  discardQuiescenceParticipants,
   hasPendingQuiescenceParticipantsForScopes,
 } from "@/application/lifecycle/quiescenceParticipants";
 import { isGridBeatPending } from "@/features/editor/beat/gridBeatMutationQueue";
@@ -61,6 +65,9 @@ import { CenterContent } from "@/features/layout/CenterContent";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import { isProjectLoading } from "@/features/project/projectLoadGate";
 import { useProjectStore } from "@/features/project/projectStore";
+import { runProjectLoadWithFailureToast } from "@/features/project/projectLoadFailure";
+import { saveTextFile } from "@/lib/exportFile";
+import { discardCloseDrafts } from "@/application/bootstrap/closeUnload";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import {
   _resetRecorderForTests,
@@ -90,6 +97,9 @@ import { WorkspaceViewportProvider } from "@/runtime/workspaceViewportContext";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import { GridSceneCard } from "./GridSceneCard";
+
+vi.mock("@/lib/exportFile", () => ({ saveTextFile: vi.fn() }));
+vi.mock(import("@/application/bootstrap/closeUnload"), { spy: true });
 
 vi.mock(import("@/runtime/workspaceIdentity"), async (importOriginal) => {
   const actual = await importOriginal();
@@ -265,7 +275,7 @@ async function invoke(
       contentVersion: Number(p.baseVersion) + 1,
       contentUpdatedAt: p.updatedAt,
       placedBeatPreview: null,
-      unplacedBeatPreview: null,
+      unplacedBeatPreview: p.unplacedBeatPreview ?? null,
       foreshadowRows: [],
       dbTransactionCount: 1,
     });
@@ -471,6 +481,47 @@ async function open() {
   await until(() => body()?.isEditable && body()?.getText() === "Seed");
   return center;
 }
+it.each(["読込途中", "同じパスの別世代", "Native の遷移"])(
+  "切替拒否の対照: %s なら本文の読み直しを省かない",
+  async (when) => {
+    seedGridWorkspace();
+    if (when === "読込途中") beatRead = latch();
+    render(<EditorFrame />);
+    if (beatRead) await until(() => beatRead?.entered.mock.calls.length);
+    else await until(() => body()?.isEditable && body()?.getText() === "Seed");
+    let lease!: ReturnType<typeof acquireQuiescenceLease>;
+    act(() => {
+      lease = acquireQuiescenceLease("workspace-open");
+    });
+    try {
+      act(() =>
+        useWorkspaceStore.setState({ workspaceSwitchInProgress: true }),
+      );
+      if (when === "Native の遷移") {
+        act(() =>
+          useWorkspaceStore.setState({
+            workspaceLifecycleStatus: "transition",
+          }),
+        );
+        expect(pane()?.dataset.editorDocumentLoading).toBe("true");
+      }
+      if (when === "同じパスの別世代")
+        act(() => useWorkspaceStore.setState({ workspaceOpenRevision: 2 }));
+      db.run("UPDATE tree_nodes SET content = ?", [doc("Reopened")]);
+    } finally {
+      await act(async () => {
+        beatRead?.release();
+        lease.release();
+        useWorkspaceStore.setState({
+          workspaceSwitchInProgress: false,
+          workspaceLifecycleStatus: "ready",
+        });
+      });
+    }
+    await until(() => body()?.isEditable && body()?.getText() === "Reopened");
+  },
+);
+
 function gridCard(target = scene) {
   return (
     <GridSceneCard
@@ -2523,7 +2574,7 @@ async function rejectAi() {
   await until(() => ai().status === "idle");
 }
 
-describe.each(["追加", "編集"])("AI 先着 → Grid %s", (mode) => {
+describe.each(["追加", "編集"])("Grid %s", (mode) => {
   beforeEach(() => {
     db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [oldBeats]);
     useTreeStore.getState().setNodePreview(scene.id, {
@@ -2574,6 +2625,142 @@ describe.each(["追加", "編集"])("AI 先着 → Grid %s", (mode) => {
     }
     return { start, edit, field, refused };
   }
+
+  describe.each(["作品", "作業場"])("%sの切替拒否", (route) => {
+    afterEach(() => {
+      // 途中で検証が失敗しても、保存を拒む離脱稿を次の試験へ渡さない。
+      act(() => discardQuiescenceParticipants());
+    });
+    it.each([
+      "変更なし",
+      "通知後",
+      "書出中",
+      "同値に戻す",
+      "変換して戻す",
+      "本文の変換",
+      "本文を開いたまま",
+    ])(
+      "保存失敗後、数 tick 後の操作で元の稿だけを破棄する（%s）",
+      async (when) => {
+        seedGridWorkspace();
+        insert(projects, {
+          id: "other",
+          title: "B",
+          createdAt,
+          updatedAt: createdAt,
+        });
+        const load = vi.fn(useProjectStore.getState().loadProject);
+        const open = vi.fn(useWorkspaceStore.getState().openWorkspace);
+        useWorkspaceStore.setState({
+          view: "editor",
+          workspaceHydrated: true,
+          openWorkspace: open,
+        });
+        openWorkspace.mockResolvedValue(
+          success({ name: "B", isExisting: true }),
+        );
+        if (when.startsWith("本文")) {
+          db.run("UPDATE tree_nodes SET unplaced_beat_preview = ?", [
+            '["old"]',
+          ]);
+          render(<EditorFrame />);
+          await until(() => body()?.isEditable && body()?.getText() === "Seed");
+        }
+        vi.mocked(discardCloseDrafts).mockClear();
+        const notices = vi.spyOn(toast, "error");
+        const dialog = latch();
+        const save = vi
+          .mocked(saveTextFile)
+          .mockReset()
+          .mockImplementation(async () => {
+            await dialog.wait;
+            return "recovery.json";
+          });
+        const view = grid();
+        const input = await view.edit();
+        const type = (value: string) =>
+          fireEvent.change(input, { target: { value } });
+        type("未保存");
+        failWrite = true;
+        await act(async () => {
+          if (route === "作品")
+            await runProjectLoadWithFailureToast(() => load("other"));
+          else expect(await open("/B")).toBe("failed");
+        });
+        expect(beatWrites).toHaveBeenCalledOnce();
+        const before = collectQuiescenceParticipantRecovery();
+        expect(before).toMatchObject([
+          {
+            text: "未保存",
+            beatId: mode === "編集" ? "b" : expect.any(String),
+          },
+        ]);
+        const action = notices.mock.lastCall?.[1]?.action;
+        if (
+          !action ||
+          typeof action !== "object" ||
+          !("onClick" in action) ||
+          typeof action.onClick !== "function"
+        )
+          throw Error("操作なし");
+        const click = action.onClick;
+        const attempt = route === "作品" ? load : open;
+        try {
+          for (let i = 0; i < 3; i++)
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          if (when === "通知後") type("新しい稿");
+          Reflect.apply(click, action, []);
+          if (when === "書出中") type("新しい稿");
+          if (when === "同値に戻す") {
+            type("途中");
+            type("未保存");
+          }
+          if (when === "変換して戻す" || when === "本文の変換") {
+            const target = when === "本文の変換" ? body()!.view.dom : input;
+            fireEvent.compositionStart(target);
+            fireEvent.compositionEnd(target);
+          }
+          expect(attempt).toHaveBeenCalledOnce();
+          expect(isGridBeatPending(scene.id)).toBe(true);
+        } finally {
+          await act(async () => {
+            dialog.release();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            await attempt.mock.results[1]?.value;
+          });
+        }
+        expect(save).toHaveBeenCalledTimes(when === "通知後" ? 0 : 1);
+        if (when !== "通知後")
+          expect(JSON.parse(save.mock.calls[0][2]).participants).toEqual(
+            before,
+          );
+        if (when === "変更なし" || when === "本文を開いたまま") {
+          expect(discardCloseDrafts).toHaveBeenCalledOnce();
+          expect(attempt).toHaveBeenCalledTimes(2);
+          expect(view.field()).toBeNull();
+          expect(collectQuiescenceParticipantRecovery()).toEqual([]);
+          expect(isGridBeatPending(scene.id)).toBe(false);
+          if (route === "作品") expect(getLoadedProjectId()).toBe("other");
+          else {
+            expect(await open.mock.results[1].value).toBe("opened");
+            expect(useWorkspaceStore.getState().activeWorkspacePath).toBe("/B");
+          }
+        } else {
+          const text = ["通知後", "書出中"].includes(when)
+            ? "新しい稿"
+            : "未保存";
+          expect(attempt).toHaveBeenCalledOnce();
+          expect(discardCloseDrafts).not.toHaveBeenCalled();
+          expect(view.field()).toHaveValue(text);
+          expect(collectQuiescenceParticipantRecovery()).toMatchObject([
+            { text },
+          ]);
+          expect(isGridBeatPending(scene.id)).toBe(true);
+          fireEvent.keyDown(input, { key: "Escape" });
+        }
+      },
+    );
+  });
 
   async function generate() {
     run();

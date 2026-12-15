@@ -42,10 +42,17 @@ import {
   restoreChronicleExtractionReview,
 } from "./extractEventsApi";
 import type { ChronicleTaskResumeCandidate } from "@/application/narrative-extraction/nativeApi";
+import {
+  canEnableNarrativeApply,
+  getNarrativeRuntimePolicy,
+  type NativeNarrativeRuntimePolicy,
+} from "@/features/narrative-extraction/runtime/narrativeRuntimePolicyApi";
 import { measureSceneCanonicalBodyLength } from "@/application/narrative-extraction/sceneBodyLength";
 import { ChronicleExtractionProgress } from "./ChronicleExtractionProgress";
 import { ChronicleProposalReview } from "./ChronicleProposalReview";
 import { refreshChronicleReview } from "./chronicleExtractionApi";
+import { enableChronicleApply } from "./chronicleApplyEnable";
+import { ChronicleEnableApplyDialog } from "./ChronicleEnableApplyDialog";
 import { ensureChronicleActionResultTranslations } from "./chronicleActionResultText";
 import { ChronicleExtractStartNotices } from "./ChronicleExtractStartNotices";
 import {
@@ -176,6 +183,15 @@ export function ChronicleExtractDialog({
   const [restoreFailed, setRestoreFailed] = useState(false);
   const restoringRef = useRef(false);
   const [discardingRunId, setDiscardingRunId] = useState<string | null>(null);
+  // 取り込みが止まっている作業場の「取り込みを有効にする」（開くたびに policy を読む）。
+  const [runtimePolicy, setRuntimePolicy] =
+    useState<NativeNarrativeRuntimePolicy | null>(null);
+  const [enableConfirmOpen, setEnableConfirmOpen] = useState(false);
+  const [enableBusy, setEnableBusy] = useState(false);
+  const enableBusyRef = useRef(false);
+  const [enableOutcome, setEnableOutcome] = useState<
+    "done" | "stale" | "failed" | null
+  >(null);
   const currentScopeKey = scope ? chronicleScopeKey(scope) : null;
   const generationRef = useRef(0);
   const dialogScopeKeyRef = useRef<ChronicleScopeKey | null>(null);
@@ -351,6 +367,28 @@ export function ChronicleExtractDialog({
     restoreSavedReview,
     scope,
   ]);
+
+  // 開いた時に policy を読む。取り込みが止まっている作業場だけ、フッターに出す。
+  useEffect(() => {
+    if (!open) {
+      setEnableConfirmOpen(false);
+      setEnableOutcome(null);
+      setRuntimePolicy(null);
+      return;
+    }
+    let cancelled = false;
+    setRuntimePolicy(null);
+    void getNarrativeRuntimePolicy()
+      .then((policy) => {
+        if (!cancelled) setRuntimePolicy(policy);
+      })
+      .catch(() => {
+        if (!cancelled) setRuntimePolicy(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
 
   const handleSelectTarget = (value: string) => {
     if (
@@ -672,6 +710,46 @@ export function ChronicleExtractDialog({
     onOpenChange(nextOpen);
   };
 
+  // 確認の「有効にする」。送る前に、画面の組と作業場が今も同じかを確かめる（enableChronicleApply）。
+  const handleEnableApplyConfirm = () => {
+    if (enableBusyRef.current) return;
+    if (!scope || !currentScopeKey) {
+      setEnableConfirmOpen(false);
+      return;
+    }
+    enableBusyRef.current = true;
+    setEnableBusy(true);
+    setEnableOutcome(null);
+    const session: ChronicleExtractionSession = {
+      scope,
+      scopeKey: currentScopeKey,
+      projectId: scope.projectId,
+      generation: generationRef.current,
+      authority: captureMutationAuthority(scope.projectId, getCurrentProjectId),
+    };
+    const isCurrent = () => isSessionCurrent(session);
+    void enableChronicleApply(isCurrent, runtimePolicy)
+      .then((result) => {
+        // 確認は、送らなかった時（cancelled）も組・作業場が変わった時も閉じる。
+        // 文と policy の更新は、今の組のままの時だけ。
+        setEnableConfirmOpen(false);
+        if (result.kind === "cancelled" || !isCurrent()) return;
+        setRuntimePolicy(result.policy);
+        if (result.kind === "done") setEnableOutcome("done");
+        else if (result.kind === "stale") setEnableOutcome("stale");
+        else if (result.kind === "failed") setEnableOutcome("failed");
+      })
+      .catch(() => {
+        setEnableConfirmOpen(false);
+        if (!isCurrent()) return;
+        setEnableOutcome("failed");
+      })
+      .finally(() => {
+        enableBusyRef.current = false;
+        setEnableBusy(false);
+      });
+  };
+
   const recoveryUnresolved =
     recovery.status === "discovering" ||
     recovery.status === "resuming" ||
@@ -719,6 +797,24 @@ export function ChronicleExtractDialog({
             "エディタで場面を開くと、その場面だけを抽出できます。",
           );
 
+  const enableOutcomeText =
+    enableOutcome === "done"
+      ? t(
+          "chronicle.extract.enableApplyDone",
+          "年表への取り込みを有効にしました。",
+        )
+      : enableOutcome === "stale"
+        ? t(
+            "chronicle.extract.enableApplyStale",
+            "この作業場の設定が別の場所で変わりました。一覧を読み直してから、もう一度お試しください。",
+          )
+        : enableOutcome === "failed"
+          ? t(
+              "chronicle.extract.enableApplyFailed",
+              "取り込みを有効にできませんでした。",
+            )
+          : null;
+
   const renderFooter = (applyButton: ReactNode) => (
     <DialogFooter className="flex-wrap">
       {onShowRemovedApprovals && (
@@ -742,6 +838,38 @@ export function ChronicleExtractDialog({
       >
         {t("common.cancel", "キャンセル")}
       </button>
+      {enableOutcomeText && (
+        <p
+          role={enableOutcome === "done" ? "status" : "alert"}
+          className={
+            enableOutcome === "done"
+              ? "text-xs text-muted-foreground"
+              : "text-xs text-destructive"
+          }
+        >
+          {enableOutcomeText}
+        </p>
+      )}
+      {canEnableNarrativeApply(runtimePolicy) && (
+        <>
+          <p className="text-xs text-muted-foreground">
+            {t(
+              "chronicle.extract.applyStopped",
+              "この作業場では取り込みが止まっています。",
+            )}
+          </p>
+          <button
+            type="button"
+            onClick={() => setEnableConfirmOpen(true)}
+            disabled={
+              applyMutationInFlight || discardingRunId !== null || enableBusy
+            }
+            className="rounded border border-border px-2.5 py-1 text-xs hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {t("chronicle.extract.enableApply", "取り込みを有効にする…")}
+          </button>
+        </>
+      )}
       {applyButton}
     </DialogFooter>
   );
@@ -1001,6 +1129,12 @@ export function ChronicleExtractDialog({
         ) : (
           renderFooter(null)
         )}
+        <ChronicleEnableApplyDialog
+          open={enableConfirmOpen}
+          busy={enableBusy}
+          onOpenChange={setEnableConfirmOpen}
+          onConfirm={handleEnableApplyConfirm}
+        />
       </DialogContent>
     </Dialog>
   );
