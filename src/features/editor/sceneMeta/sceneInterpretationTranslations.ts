@@ -46,6 +46,13 @@ export const SCENE_INTERPRETATION_TRANSLATIONS = {
       applied: "取り込み済み",
     },
     duplicate: "同じ出来事が年表にあるかもしれません",
+    eventReason: {
+      sameTitle: "同じ題",
+      sameImportedTitle: "取り込んだ時の題と同じ",
+      sameQuote: "同じ引用",
+      previouslySame: "前に『同じ』と答えた",
+      previouslyDifferent: "前に違うと答えた",
+    },
     relatedNone: "関連する過去シーンには使われません",
     relatedReason: {
       notApproved: "まだ承認されていません",
@@ -111,6 +118,13 @@ export const SCENE_INTERPRETATION_TRANSLATIONS = {
       applied: "Added",
     },
     duplicate: "The Chronicle may already have the same event",
+    eventReason: {
+      sameTitle: "Same title",
+      sameImportedTitle: "Same as the title at import",
+      sameQuote: "Same quote",
+      previouslySame: "You answered “same” before",
+      previouslyDifferent: "You answered “different” before",
+    },
     relatedNone: "Not used for Related Scenes",
     relatedReason: {
       notApproved: "Not approved yet",

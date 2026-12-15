@@ -62,6 +62,8 @@ import {
 } from "./sceneProposalPresentation";
 import { useSceneProposals } from "./useSceneProposals";
 import { useSceneBatch } from "./useSceneBatch";
+import { useSceneEventTitles } from "./useSceneEventTitles";
+import { SceneEventCandidates } from "./SceneEventCandidates";
 import {
   clearSceneBatch,
   runSceneBatch,
@@ -176,6 +178,14 @@ export function SceneInterpretationPanel({
     if (next !== results)
       setResults((current) => (current === results ? next : current));
   }, [items, results]);
+
+  const eventTitles = useSceneEventTitles({
+    workspacePath,
+    projectId,
+    sceneId,
+    enabled: open,
+    items,
+  });
 
   if (!projectId || !sceneId) return null;
 
@@ -423,6 +433,7 @@ export function SceneInterpretationPanel({
                   item={item}
                   sceneTitleOf={sceneTitleOf}
                   text={text}
+                  eventTitles={eventTitles}
                   showDuplicateNote={
                     result?.kind !== "duplicate-review-required"
                   }
@@ -610,12 +621,14 @@ function SceneProposalCard({
   item,
   sceneTitleOf,
   text,
+  eventTitles,
   showDuplicateNote,
   children,
 }: {
   readonly item: SceneProposalItem;
   readonly sceneTitleOf: (sceneId: string) => string | null;
   readonly text: InterpretationTranslate;
+  readonly eventTitles: ReadonlyMap<string, string> | null;
   readonly showDuplicateNote: boolean;
   readonly children: React.ReactNode;
 }) {
@@ -687,6 +700,12 @@ function SceneProposalCard({
         />
       </div>
       {duplicate && <p className="break-words">{duplicate}</p>}
+      <SceneEventCandidates
+        item={item}
+        titles={eventTitles}
+        text={text}
+        showHeading={showDuplicateNote && !duplicate}
+      />
       {removed && (
         <p className="break-words text-muted-foreground">
           {describeRemoval(item, reapprovalText)}
