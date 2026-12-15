@@ -731,6 +731,7 @@ describe("manual-apply（幅 320px）", () => {
     expect(policyMocks.get).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(STOPPED_TEXT)).toBeNull();
     expect(screen.queryByRole("button", { name: ENABLE_BUTTON })).toBeNull();
+    await settle(screen.getByRole("dialog"));
     const g = footerGeometry(footerOf(APPLY_BUTTON));
     report("幅320 manual-apply フッター", g);
     expectFooterFits(g, "幅320 manual-apply");
