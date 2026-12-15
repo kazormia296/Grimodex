@@ -116,10 +116,11 @@ export function initialSceneScopeRegistry() {
 }
 
 /**
- * sample の場面に registry と binding を入れる（ensure_scene_scope_binding_in_tx と同じ列・値）。
- * registry は最初の呼び出しで一度だけ作る（ON CONFLICT DO NOTHING）。
+ * 場面に registry と binding を入れる（ensure_scene_scope_binding_in_tx の UnknownRepairOrRestore と同じ列・値）。
+ * 製品の新規作成（NewSceneInheritProjectDefault）も、作品に既定が無ければ同じ値になる。モックには既定の機能が
+ * 無いので、既定を持つ作品の値はここでは再現しない。registry は最初の呼び出しで一度だけ作る（ON CONFLICT DO NOTHING）。
  */
-export function seedSampleSceneScope(
+export function seedSceneScopeBindings(
   db: Database,
   projectId: string,
   sceneIds: readonly string[],
@@ -149,7 +150,8 @@ export function seedSampleSceneScope(
           project_id, scene_id, scene_incarnation_id, compatibility_marker,
           query_identity_json, material_constraint_json, knowledge_holder_json,
           audience_json, version, source_token, updated_at
-       ) VALUES (?, ?, ?, 'unknown', ?, ?, ?, ?, 1, ?, ?)`,
+       ) VALUES (?, ?, ?, 'unknown', ?, ?, ?, ?, 1, ?, ?)
+       ON CONFLICT(project_id, scene_id) DO NOTHING`,
       [
         projectId,
         sceneId,
