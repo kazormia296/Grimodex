@@ -78,11 +78,11 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // 非 H2 の起動時の枠（問259-3）：master 5d3ebd888 を取り込んだ手元の実測は gzip
   // 1,238,620 B（raw は master 単独と同じ 3,885,742 B）。上限 1,238,509 B の超過分 111 B に
   // 余り 16 B を加えた 127 B だけを allowance・absoluteMax に足す。非 H2 の累計 127 B／4,096 B。
-  // 非 H2 の起動時の枠（問259-3）：読込み中に足した生成分と末尾への配置の直し（M4）。master 62cc9834a を
-  // 取り込んだ手元の実測は gzip 1,239,217 B（raw 3,887,095 B は上限の内側）。上限 1,238,636 B の
-  // 超過分 581 B に余り 16 B を加えた 597 B だけを allowance・absoluteMax に足す。
-  // 非 H2 の累計 724 B／4,096 B（他の単位の分は各 PR の取込み時に数え直す）。
-  allowance: { rawBytes: 109_988, gzipBytes: 44_033 },
+  // 非 H2 の起動時の枠（問259-3）：読込み中に足した生成分と末尾への配置の直し（M4）。master 5d8f141b6 を
+  // 取り込んだ手元の実測は gzip 1,239,117 B（raw 3,886,978 B は上限の内側）。上限 1,238,636 B の
+  // 超過分 481 B に余り 16 B を加えた 497 B だけを allowance・absoluteMax に足す。
+  // 非 H2 の累計 624 B／4,096 B（他の単位の分は各 PR の取込み時に数え直す）。
+  allowance: { rawBytes: 109_988, gzipBytes: 43_933 },
   // raw は 4_250_000 から 700 byte だけ上げた。チャット入力の書きかけを session／project の
   // 削除と一緒に消す処理（chatInputDraftPurge.ts）が初期 graph の store に入るため
   // （実測 raw 4,249,993 → 4,250,669 で +676、gzip 1,342,871 → 1,343,227 で +356）。
@@ -128,7 +128,7 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // 上限は旧上限より raw 379,400／gzip 123,200 低い。allowance は raw 32,768 → 98,304、
   // gzip 16,384 → 36,864 に広げた。機能を足すたびに数百 byte ずつ上限を上げる運用を
   // やめるためで、広げても実効の上限（baseline＋allowance）は旧上限よりずっと低い。
-  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_239_233 },
+  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_239_133 },
 };
 // 既定フォント (Noto Serif JP / M PLUS 1) の CSS を含む。可変フォントに移行したため、
 // 従来の「japanese 全体を 1 face」から「約 120 の unicode-range slice」になり CSS は
