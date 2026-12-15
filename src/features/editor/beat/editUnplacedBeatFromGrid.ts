@@ -4,6 +4,7 @@ import { saveSceneBeatsOnly } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
 import {
   prepareUnplacedBeatsForGrid,
+  revertGridBeat,
   type GridBeatWriteSnapshot,
 } from "./addUnplacedBeatFromGrid";
 import { runGridBeatMutation } from "./gridBeatMutationQueue";
@@ -114,7 +115,7 @@ export async function editUnplacedBeatFromGrid(
           baseVersion: writeSnapshot.baseVersion,
         }));
     } catch (error) {
-      store.setBeats(sceneId, prevBeats);
+      revertGridBeat(sceneId, beatId, prevBeats);
       throw error;
     }
     handOffSceneVersion(sceneId, {
