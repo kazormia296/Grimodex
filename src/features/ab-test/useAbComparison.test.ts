@@ -27,6 +27,7 @@ vi.mock("@/features/ai-audit/api", () => ({
 import { snapshotAiAuditWorkspacePath } from "@/features/ai-audit/api";
 import { useAbComparison } from "./useAbComparison";
 import { buildAbSettingsAuthority, type AbDispatcher } from "./abHarness";
+import { normalizeAbConfig } from "./abConfig";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 
@@ -353,6 +354,38 @@ describe("useAbComparison", () => {
     expect(calls.filter((c) => c === "default")).toHaveLength(1);
     expect(calls).toEqual(["default", "b1", "b2"]);
     expect(createAbRun).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not reuse a slot whose model is unchanged but whose endpoint changed", async () => {
+    const calls: string[] = [];
+    const dispatch: AbDispatcher = async (_messages, config) => {
+      calls.push(config.endpointId ?? "none");
+      return { ok: true, text: `out:${config.endpointId ?? "none"}` };
+    };
+    const { result } = renderHook(() =>
+      useAbComparison({ surface: "chat", projectId: "p1", dispatch }),
+    );
+    const slot = (endpointId: string) => ({
+      id: "s2",
+      config: normalizeAbConfig(
+        { model: "m", endpointId },
+        true,
+        "openai-compatible",
+      ),
+    });
+
+    await act(async () => {
+      await result.current.run(BASE, [slot("endpoint-a")]);
+    });
+    await act(async () => {
+      await result.current.run(BASE, [slot("endpoint-b")]);
+    });
+
+    expect(calls).toEqual(["endpoint-a", "endpoint-b"]);
+    expect(result.current.state.results.s2).toEqual({
+      ok: true,
+      text: "out:endpoint-b",
+    });
   });
 
   it("regenerates unchanged slots when effective AI settings change", async () => {

@@ -87,6 +87,75 @@ describe("normalizeAbConfig", () => {
   });
 });
 
+describe("normalizeAbConfig の接続先 (endpointId)", () => {
+  it("提供元を指定しない枠も、既定の提供元が互換なら選んだ接続先を運ぶ", () => {
+    expect(
+      normalizeAbConfig(
+        { model: "model-b", endpointId: " endpoint-b " },
+        true,
+        "openai-compatible",
+      ),
+    ).toEqual({ model: "model-b", endpointId: "endpoint-b" });
+  });
+
+  it("既定の提供元が互換でない時は、提供元を指定しない枠の接続先を運ばない", () => {
+    expect(
+      normalizeAbConfig(
+        { model: "model-b", endpointId: "endpoint-b" },
+        true,
+        "openai",
+      ),
+    ).toEqual({ model: "model-b" });
+    expect(
+      normalizeAbConfig({ model: "model-b", endpointId: "endpoint-b" }, true),
+    ).toEqual({ model: "model-b" });
+  });
+
+  it("提供元を互換と明示した枠は、既定の提供元が別でも選んだ接続先を運ぶ", () => {
+    expect(
+      normalizeAbConfig(
+        { provider: "openai-compatible", model: "m", endpointId: "endpoint-b" },
+        true,
+        "openai",
+      ),
+    ).toEqual({
+      provider: "openai-compatible",
+      model: "m",
+      endpointId: "endpoint-b",
+    });
+  });
+
+  it("互換以外を明示した枠は、既定の提供元が互換でも接続先を運ばない", () => {
+    expect(
+      normalizeAbConfig(
+        { provider: "openrouter", model: "x/y", endpointId: "endpoint-b" },
+        true,
+        "openai-compatible",
+      ),
+    ).toEqual({ provider: "openrouter", model: "x/y" });
+  });
+
+  it("inline は既定の提供元が互換でも接続先を運ばない", () => {
+    expect(
+      normalizeAbConfig(
+        { model: "m", endpointId: "endpoint-b" },
+        false,
+        "openai-compatible",
+      ),
+    ).toEqual({ model: "m" });
+  });
+
+  it("空白だけの接続先は運ばない", () => {
+    expect(
+      normalizeAbConfig(
+        { model: "m", endpointId: "  " },
+        true,
+        "openai-compatible",
+      ),
+    ).toEqual({ model: "m" });
+  });
+});
+
 describe("slotDiffersFromBaseline", () => {
   it("true when any field is set", () => {
     expect(slotDiffersFromBaseline({ model: "m" })).toBe(true);

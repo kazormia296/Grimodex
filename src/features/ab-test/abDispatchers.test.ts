@@ -186,6 +186,25 @@ describe("createChatAbDispatcher", () => {
     );
   });
 
+  it("forwards the endpointId of a slot that leaves the provider to the default", async () => {
+    h.sendChatMessageOnceAb.mockResolvedValue({ text: "hi" });
+    const dispatch = createChatAbDispatcher("p1");
+    await dispatch(
+      MESSAGES,
+      { model: "local-model", endpointId: "ep-2" },
+      DISPATCH_CONTEXT,
+    );
+
+    expect(h.sendChatMessageOnceAb).toHaveBeenCalledWith(
+      MESSAGES,
+      expect.objectContaining({ projectId: "p1", pathId: "ab_chat" }),
+      "local-model",
+      undefined,
+      undefined,
+      "ep-2",
+    );
+  });
+
   it("normalizes a thrown error to ok:false", async () => {
     h.sendChatMessageOnceAb.mockRejectedValue(new Error("boom"));
     const dispatch = createChatAbDispatcher("p1");
