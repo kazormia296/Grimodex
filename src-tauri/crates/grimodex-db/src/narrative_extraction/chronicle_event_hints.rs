@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::chronicle_duplicate_recheck::normalize_title;
 use super::models::AppendDecisionPayload;
-use super::scene_proposals::{evidence_entries, SceneProposalItem, SCENE_SOURCE_PREFIX};
+use super::scene_proposals::{applied_proposals, evidence_entries, SCENE_SOURCE_PREFIX};
 
 const QUOTE_IMPORT_LIMIT: i64 = 2_000;
 
@@ -299,14 +299,15 @@ impl<'a> EventHintTargets<'a> {
         Ok(())
     }
 
-    pub(super) fn add_event_hints(
+    pub(super) fn event_hints(
         self,
         conn: &Connection,
         project_id: &str,
-        items: &mut [SceneProposalItem],
-    ) -> anyhow::Result<()> {
+        count: usize,
+    ) -> anyhow::Result<Vec<Vec<ChronicleEventHint>>> {
+        let mut results = vec![Vec::new(); count];
         self.visit_matches(conn, project_id, |index, event_id, reasons| {
-            let hints = &mut items[index].existing_events;
+            let hints = &mut results[index];
             hints.push(ChronicleEventHint {
                 event_id: event_id.to_owned(),
                 reasons,
@@ -320,8 +321,42 @@ impl<'a> EventHintTargets<'a> {
                 )
             });
             hints.truncate(3);
-        })
+        })?;
+        Ok(results)
     }
+}
+
+pub(super) fn bundle_event_hints(
+    conn: &Connection,
+    project_id: &str,
+    run_id: &str,
+    proposals: &[Value],
+    envelopes: &[Value],
+) -> anyhow::Result<Vec<Vec<ChronicleEventHint>>> {
+    let current = proposals
+        .iter()
+        .map(|row| {
+            Some((
+                row["proposalId"].as_str()?,
+                row["currentRevisionId"].as_str()?,
+            ))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| anyhow::anyhow!("missing review proposal or revision id"))?;
+    let applied = applied_proposals(conn, &current)?;
+    let mut targets = EventHintTargets::default();
+    for (index, (proposal_id, _)) in current.into_iter().enumerate() {
+        if !applied.contains(proposal_id) {
+            targets.include(
+                index,
+                proposal_id,
+                run_id,
+                proposals[index]["payloadJson"]["title"].as_str(),
+                &envelopes[index],
+            );
+        }
+    }
+    targets.event_hints(conn, project_id, proposals.len())
 }
 
 pub(super) fn matches_event_hints(

@@ -21,6 +21,9 @@ use grimodex_db::narrative_extraction::{
     SceneProposalPage, SceneProposalReviewState, SceneProposalSourceState,
     SCENE_PROPOSALS_EVIDENCE_MAX, SCENE_PROPOSALS_PAGE_DEFAULT, SCENE_PROPOSALS_PAGE_MAX,
 };
+use grimodex_db::narrative_extraction::{
+    narrative_extraction_get_run_review_bundle, RunRefPayload,
+};
 use grimodex_db::{
     load_narrative_runtime_policy_from_db, set_narrative_runtime_policy, Database,
     SetNarrativeRuntimePolicyInput,
@@ -540,6 +543,9 @@ fn imported_title_hints_follow_live_events_and_uncompensated_imports() {
         SceneProposalChronicleState::Applied
     );
     assert_eq!(json!(applied)["existingEvents"], json!([]));
+    assert_eq!(bundle_hints(&db, &fixture, applied), json!([]));
+    let edited = page.items.iter().find(|i| i.revision_id == target).unwrap();
+    assert_eq!(bundle_hints(&db, &fixture, edited), hints());
     db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO narrative_proposal_applications
@@ -553,6 +559,10 @@ fn imported_title_hints_follow_live_events_and_uncompensated_imports() {
         Ok(())
     })
     .expect("compensate import");
+    assert_eq!(
+        bundle_hints(&db, &fixture, applied),
+        json!([{"eventId": "zzz", "reasons": ["same-title"]}])
+    );
     assert_eq!(
         hints(),
         json!([{"eventId": "zzz", "reasons": ["same-title"]}])
@@ -966,6 +976,72 @@ fn seed_approved(db: &Database, id: &str, peer: &str, evidence: Option<&str>, ra
         )?;
         Ok(())
     }).unwrap();
+}
+
+fn bundle_hints(db: &Database, fixture: &Fixture, item: &SceneProposalItem) -> Value {
+    let changes = || db.with_conn(|conn| Ok(conn.total_changes())).unwrap();
+    let before = changes();
+    let bundle = narrative_extraction_get_run_review_bundle(
+        db,
+        RunRefPayload {
+            run_id: item.run_id.clone(),
+            project_id: fixture.project().to_owned(),
+            chronicle_blocked_discard: None,
+        },
+    )
+    .expect("read review bundle");
+    assert_eq!(changes(), before);
+    let proposal = bundle["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["proposalId"] == item.proposal_id)
+        .unwrap();
+    assert_eq!(proposal["currentRevisionId"], item.revision_id);
+    proposal["existingEvents"].clone()
+}
+
+#[test]
+fn review_bundle_matches_scene_ranking_and_skips_broken_hint_rows() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let evidence = envelope(json!([signal_quote(&db)]));
+    for id in ["a", "b", "c", "d"] {
+        insert_event(&db, fixture.project(), id, SIGNAL);
+    }
+    seed_import(&db, "import", OTHER_RUN, "c", SIGNAL, Some(&evidence));
+    seed_same(&db, "same", OTHER_RUN, SIGNAL, None, "d");
+    seed_approved(
+        &db,
+        "different",
+        OTHER_RUN,
+        Some(&evidence),
+        r#"{"probableDuplicateChoice":"create-as-new","differentEventIds":["c"]}"#,
+    );
+    insert_unreadable_event_ids(&db, fixture.project(), SIGNAL);
+    execute_sql(
+        &db,
+        "INSERT INTO events (id, project_id, title) SELECT '0', project_id, CAST(X'FF' AS TEXT) FROM events WHERE id='a'",
+    );
+    seed_approved(
+        &db,
+        "broken",
+        OTHER_RUN,
+        Some(&evidence),
+        r#"{"probableDuplicateChoice":"create-as-new","differentEventIds":["a"]"#,
+    );
+    let page = list(&db, fixture.project(), "mw-scene-1", None, None);
+    let item = item_titled(&page, SIGNAL);
+    let hints = bundle_hints(&db, &fixture, item);
+    assert_eq!(hints, json!(item)["existingEvents"]);
+    assert_eq!(
+        hints,
+        json!([
+            {"eventId":"d", "reasons":["same-title", "previously-same"]},
+            {"eventId":"c", "reasons":["same-title", "same-imported-title", "same-quote", "previously-different"]},
+            {"eventId":"a", "reasons":["same-title"]}
+        ])
+    );
 }
 
 #[test]
@@ -2594,4 +2670,14 @@ fn the_chronicle_state_is_bound_to_the_current_revision() {
     assert_eq!(hints(), json!([]));
     set_commit_proposal_set(&db, "scene-proposals-apply-bound", None);
     assert_eq!(hints(), json!([]));
+    insert_event(
+        &db,
+        fixture.project(),
+        "peer",
+        revised.title.as_deref().unwrap(),
+    );
+    assert_eq!(
+        bundle_hints(&db, &fixture, revised),
+        json!([{"eventId":"peer", "reasons":["same-title"]}])
+    );
 }
