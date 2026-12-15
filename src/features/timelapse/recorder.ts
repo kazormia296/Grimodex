@@ -408,6 +408,8 @@ const state: RecorderState = {
   initEpoch: 0,
 };
 
+// 発行中の append を失効させる queueGeneration とは独立に、稿の交替だけを追う。
+let draftGeneration = 0;
 /** Reversible renderer pause used only for an admitted lifecycle transition
  * that later proves the exact old LiveBinding Unchanged. A normal workspace
  * replacement uses invalidateWorkspaceBindingForLifecycle instead. */
@@ -727,6 +729,7 @@ function settleCoverageClaim(claim: ActiveCoverageClaim): void {
 }
 
 function removeCoverageSentinel(claim: ActiveCoverageClaim): void {
+  draftGeneration++;
   state.queue = state.queue.filter((event) => event !== claim.queueEvent);
 }
 
@@ -736,6 +739,7 @@ function removeCoverageSentinel(claim: ActiveCoverageClaim): void {
  * is deliberately not allowed to authorize a new workspace/session.
  */
 function invalidateCoverageAuthorities(): void {
+  if (state.queue.length || activeOwnSaveCaptures.size) draftGeneration++;
   state.queueGeneration += 1;
   for (const claim of [...activeCoverageClaims]) {
     claim.coverageState.broken = true;
@@ -951,6 +955,7 @@ export function claimTimelapseDocStepCoverage(
   };
   coverageState.activeClaim = claim;
   activeCoverageClaims.push(claim);
+  draftGeneration++;
   state.queue.push(queueEvent);
 
   const materialize = (content: string): Promise<TimelapseCoverageProof> => {
@@ -1208,6 +1213,7 @@ function supersedeOwnSaveCapturesByReplacement(
     capture.rebaseline = false;
   }
   if (dropped > 0) {
+    draftGeneration++;
     debugLog.warn(
       "timelapse",
       `own-save capture: dropping ${dropped} held step(s) superseded by a replacement commit`,
@@ -1231,6 +1237,7 @@ function releaseOwnSaveCapture(capture: ActiveOwnSaveCapture): void {
   // (2) 墓標：held は世代が進んだ時点で捨て済み。broken にも触れない。
   if (capture.tombstoned) return;
   const held = capture.held;
+  if (held.length) draftGeneration++;
   capture.held = [];
   // (3) 無効・project 不一致・世代不一致：捨てる。broken には触れない
   // （OFF 後に古い editor の 1 打で epoch を作り直さない。不一致 project を
@@ -1834,6 +1841,7 @@ function createPendingEvent(
   }
   const scope = documentScopeFromInput(input, projectId);
   const documentStateKey = scope ? stateForDocumentScope(scope).key : null;
+  draftGeneration++;
   return {
     eventUid: crypto.randomUUID(),
     domain: input.domain,
@@ -1907,6 +1915,7 @@ export function reserveChangeEvents(
         (event) => event.reservationId !== reservationId,
       );
       if (retained.length === state.queue.length) return;
+      draftGeneration++;
       state.queue = retained;
       if (state.queue.some((event) => event.status === "committed")) {
         scheduleFlush();
@@ -2206,6 +2215,7 @@ registerQuiescenceProvider({
   stage: "timelapse",
   flush: flushStrict,
   discard: discardPendingTimelapseEvents,
+  generation: () => draftGeneration,
   recovery: () =>
     state.queue
       .filter((event) => event.status === "committed")

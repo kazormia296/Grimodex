@@ -422,6 +422,7 @@ function TitleEditor({
     scope: { kind: "tree-node", entityId: nodeId },
     enabled: true,
     isDirty: () => editingRef.current && titleController.dirty,
+    generation: () => titleController.generation,
     flush: (options) => commit(onFinish, options),
     discard: cancel,
     recovery: () =>

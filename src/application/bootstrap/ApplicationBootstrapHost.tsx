@@ -38,7 +38,11 @@ import { useRootDisplaySettings } from "./rootDisplaySettings";
 import { useUnsavedEditsBootstrap } from "./unsavedEditsBootstrap";
 import { useMentionBackfillBootstrap } from "./mentionBackfillBootstrap";
 import { useSemanticIndexBootstrap } from "./semanticIndexBootstrap";
-import { discardCloseDrafts, shouldVetoBeforeUnload } from "./closeUnload";
+import {
+  captureCloseDrafts,
+  discardCloseDrafts,
+  installCloseUnload,
+} from "./closeUnload";
 
 export { applyCloseFailureToDialogState, classifyCloseFailure };
 
@@ -138,41 +142,34 @@ export function ApplicationBootstrapHost({
           hasImmediateVeto: guardInlineAiBeforeLeave,
           flush: flushStrictQuiescence,
           close: closeWindow,
+          capture: captureCloseDrafts,
+          onSelectionEnd: () => {
+            if (!disposed) setCloseFailures(null);
+          },
           discard: discardCloseDrafts,
           onFailure: (error) => {
+            if (disposed) return;
             applyCloseFailureToDialogState(setCloseFailures, error);
           },
         });
         closeControllerRef.current = controller;
-        const un = await onWindowCloseRequested(controller.handleCloseRequest);
+        const un = await onWindowCloseRequested((event) => {
+          if (disposed) return event.preventDefault();
+          controller.handleCloseRequest(event);
+        });
         if (disposed) un();
         else unlisten = un;
       } catch {
         // Non-native runtimes use beforeunload below.
       }
     })();
-    const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (shouldVetoBeforeUnload(event.isTrusted, closeControllerRef.current)) {
-        event.preventDefault();
-        event.returnValue = "";
-      }
-    };
-
-    const onPageHide = (event: PageTransitionEvent) => {
-      // Another unload veto can still win after our beforeunload handler.
-      if (event.isTrusted && !event.persisted) {
-        closeControllerRef.current?.commitDiscardOnPageHide();
-      }
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    window.addEventListener("pagehide", onPageHide);
+    const stopUnload = installCloseUnload(closeControllerRef.current);
     return () => {
       disposed = true;
       closeControllerRef.current?.cancel();
       closeControllerRef.current = null;
       unlisten?.();
-      window.removeEventListener("beforeunload", onBeforeUnload);
-      window.removeEventListener("pagehide", onPageHide);
+      stopUnload();
     };
   }, []);
 
@@ -208,16 +205,19 @@ export function ApplicationBootstrapHost({
       setCloseFailures(null);
     },
     onRetry: () => {
+      // 破棄の準備中は取消だけを受け付ける。最終返答時に選択を閉じる。
+      if (closeControllerRef.current?.isDiscarding()) return;
       setCloseFailures(null);
       closeControllerRef.current?.retry();
     },
     onExport: () => {
-      if (!closeFailures) return;
+      if (!closeFailures || closeControllerRef.current?.isDiscarding()) return;
       void exportRecoveryDrafts(closeFailures).catch(() => {
         toast.error(t("closeSaveFailure.exportFailed"));
       });
     },
     onDiscard: () => {
+      if (!closeFailures) return;
       closeControllerRef.current?.discardAndClose();
     },
   });

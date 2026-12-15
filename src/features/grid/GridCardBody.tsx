@@ -541,6 +541,7 @@ function BeatListItem({
     scope: { kind: "tree-node", entityId: sceneId },
     enabled: editing,
     isDirty: () => editingRef.current && draftController.dirty,
+    generation: () => draftController.generation,
     flush: commit,
     discard: cancel,
     recovery: () =>

@@ -159,6 +159,7 @@ function matchesTarget(
 }
 
 export interface PendingCompletedTurnPersistenceRegistry {
+  generation: () => number;
   persist: (input: CompletedTurnPersistenceInput) => Promise<void>;
   has: (target?: PendingCompletedTurnPersistenceTarget) => boolean;
   retry: (target?: PendingCompletedTurnPersistenceTarget) => Promise<void>;
@@ -171,6 +172,7 @@ export interface PendingCompletedTurnPersistenceRegistry {
 
 export function createPendingCompletedTurnPersistenceRegistry(): PendingCompletedTurnPersistenceRegistry {
   const pendingByTurnId = new Map<string, PendingCompletedTurnPersistence>();
+  let generation = 0;
   const allTarget: PendingCompletedTurnPersistenceTarget = { kind: "all" };
   const hasPending = (
     target: PendingCompletedTurnPersistenceTarget = allTarget,
@@ -209,6 +211,7 @@ export function createPendingCompletedTurnPersistenceRegistry(): PendingComplete
   };
 
   return {
+    generation: () => generation,
     persist(input) {
       let pending = pendingByTurnId.get(input.turnId);
       if (!pending) {
@@ -228,6 +231,7 @@ export function createPendingCompletedTurnPersistenceRegistry(): PendingComplete
           inFlight: null,
           discarded: false,
         };
+        generation++;
         pendingByTurnId.set(input.turnId, pending);
       }
       return retryPending(pending);
@@ -254,6 +258,7 @@ export function createPendingCompletedTurnPersistenceRegistry(): PendingComplete
       let discarded = 0;
       for (const [turnId, pending] of pendingByTurnId) {
         if (!matchesTarget(pending, target)) continue;
+        generation++;
         pending.discarded = true;
         try {
           pending.registration?.onDiscarded?.();

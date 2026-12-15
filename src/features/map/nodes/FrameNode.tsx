@@ -90,6 +90,7 @@ export const FrameNode = memo(function FrameNode({
     id: `map-frame-title:${id}`,
     enabled: editingTitle,
     isDirty: () => editingTitleRef.current && titleController.dirty,
+    generation: () => titleController.generation,
     flush: commitTitle,
     discard: cancelTitle,
     recovery: () =>
