@@ -1099,13 +1099,31 @@ describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () =>
       act(() => {
         fireEvent.change(summary, { target: { value: "手元の要約" } });
       });
-    return { tab, detail, changePhaseSummary };
+    const shareConflict = () =>
+      conflict(d.a, { kind: "codex", id: d.a, phaseId: "phase-1" });
+    return { tab, detail, changePhaseSummary, shareConflict };
   }
 
-  it("段階は、中央の本文に触れていなければ、要約の帯の保持で外の本文を上書きしない", async () => {
-    const { tab, detail, changePhaseSummary } = await openCentralAndDetail(150);
+  it("段階は、外の本文の変更だけなら要約は保存し、古い本文の中央は版を引き継がない", async () => {
+    const { tab, changePhaseSummary } = await openCentralAndDetail(150);
     outsidePhaseBody();
     changePhaseSummary();
+    await waitFor(() => expect(h.phase!.summaryOverride).toBe("手元の要約"), {
+      timeout: 8_000,
+    });
+    expect(phaseBody()).toBe("外の段階。");
+    expect(banners()).toBe(0);
+    await type(tab.editor, "追記");
+    await waitFor(() => expect(banners()).toBe(1), { timeout: 8_000 });
+    expect(phaseBody()).toBe("外の段階。");
+  }, 30_000);
+
+  it("段階は、中央の本文に触れていなければ、要約の帯の保持で外の本文を上書きしない", async () => {
+    const { tab, detail, changePhaseSummary, shareConflict } =
+      await openCentralAndDetail(150);
+    outsidePhaseBody();
+    changePhaseSummary();
+    await shareConflict();
     await waitFor(() => expect(banners()).toBe(1), { timeout: 8_000 });
     await keep(detail);
     await waitFor(() => expect(h.phase!.summaryOverride).toBe("手元の要約"), {
@@ -1120,11 +1138,12 @@ describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () =>
   }, 30_000);
 
   it("段階は、要約の帯の保持で中央の未保存の本文を書いた後、取り消しで外の本文へ戻せる", async () => {
-    const { tab, detail, changePhaseSummary } =
+    const { tab, detail, changePhaseSummary, shareConflict } =
       await openCentralAndDetail(4_000);
     await type(tab.editor, "中央の追記");
     outsidePhaseBody();
     changePhaseSummary();
+    await shareConflict();
     await waitFor(() => expect(banners()).toBe(1), { timeout: 3_000 });
     await keep(detail);
     await waitFor(() => expect(phaseBody()).toContain("中央の追記"), {
