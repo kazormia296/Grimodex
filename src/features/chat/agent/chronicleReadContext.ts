@@ -1,6 +1,8 @@
 import i18next from "@/lib/i18n";
 import { readScenePhase, useTreeStore } from "@/features/tree/treeStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
+import { listNodes } from "@/features/tree/api";
+import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import {
   listEventParticipantsForProject,
   listEventRelations,
@@ -61,6 +63,10 @@ export function createLegacyChronicleReadContext(
     chronicle: {
       getEvents: (projectId) => getSharedEvents(projectId),
       getSceneEvents: (projectId) => getSharedSceneEvents(projectId),
+      async listHiddenNoteIds(projectId) {
+        const saved = await listNodes(projectId);
+        return new Set(saved.filter(isNoteHiddenFromAi).map((node) => node.id));
+      },
       getCodexNames: (projectId) => getSharedCodexNames(projectId),
       getCodexNameRows: (projectId) => getSharedCodexNameRows(projectId),
       listHiddenCodexIds: async (projectId, ids) => {

@@ -116,6 +116,7 @@ vi.stubGlobal("ResizeObserver", StubResizeObserver);
 
 import { flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { LinearSceneBlock } from "./LinearSceneBlock";
+import { rollbackInlineAiSession } from "./inlineAi/useInlineAiDiff";
 import { useLinearEditorStore } from "./linearEditorStore";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { encodeDocumentKey } from "@/features/editor/document/documentKey";
@@ -176,6 +177,63 @@ describe("LinearSceneBlock: 未 accept 生成テキストの unmount 焼き込�
   function persistedAnyDocContaining(text: string): boolean {
     return mockPersist.mock.calls.some((c) => getDocText(c[1]).includes(text));
   }
+
+  it.each(["中止", "chunk", "範囲のみ", "生成文のみ"])(
+    "投影が違うセッションの巻き戻し後の自動保存: %s",
+    async (mode) => {
+      const { unmount } = await renderLoaded();
+      const ed = lastEditor();
+      vi.useFakeTimers();
+      try {
+        act(() => {
+          ed.commands.insertContentAt(1, "打鍵");
+          useInlineAiStore.getState().startGeneration({
+            commandId: "continue",
+            mode: "insert",
+            originalRange: null,
+            originalText: "",
+            insertPos: 1,
+            abortController: new AbortController(),
+            activeEditor: ed,
+            projectionKey: "previous",
+          });
+        });
+        expect(ed.getText()).toContain("打鍵");
+        act(() => {
+          const ai = useInlineAiStore.getState();
+          if (mode === "中止") ai.abortGeneration("test");
+          else {
+            if (mode !== "範囲のみ") ai.appendChunk(AI_TEXT);
+            ed.view.dispatch(
+              ed.state.tr
+                .insertText(AI_TEXT, 1)
+                .setMeta("inlineAiInsert", true)
+                .setMeta("addToHistory", false),
+            );
+            if (mode !== "生成文のみ")
+              ai.setGeneratedRange({ from: 1, to: 1 + AI_TEXT.length });
+            ai.finishGeneration("test");
+          }
+          rollbackInlineAiSession(ed, {
+            keyRef: { current: "current" },
+            readyRef: { current: true },
+          });
+        });
+        expect(useInlineAiStore.getState().status).toBe("idle");
+        if (mode !== "中止") expect(ed.getText()).toContain(AI_TEXT);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1000);
+        });
+        await act(flushAllAutoSaves);
+        expect(persistedAnyDocContaining(AI_TEXT)).toBe(false);
+        if (mode === "中止")
+          expect(persistedAnyDocContaining("打鍵")).toBe(true);
+      } finally {
+        vi.useRealTimers();
+        unmount();
+      }
+    },
+  );
 
   it("生成中に挿入した未 accept テキストは autosave を arm せず unmount でも焼き込まれない", async () => {
     const { unmount } = await renderLoaded();

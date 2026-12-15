@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { Editor } from "@tiptap/react";
 import type { EditorSettings } from "@/features/settings/hooks/useEditorSettings";
 import { WorkspaceViewportProvider } from "@/runtime/workspaceViewportContext";
@@ -30,9 +30,8 @@ vi.mock("@/features/editor/CodexPopover", () => ({
 vi.mock("@/features/editor/EditorBubbleMenu", () => ({
   EditorBubbleMenu: () => null,
 }));
-vi.mock("@/features/editor/EditorContextMenu", () => ({
-  EditorContextMenu: () => null,
-}));
+const getNode = vi.hoisted(() => vi.fn());
+vi.mock("@/features/tree/api", () => ({ getNode }));
 vi.mock("@/features/editor/CommentAddPopover", () => ({
   CommentAddPopover: () => null,
 }));
@@ -90,7 +89,11 @@ vi.mock("@/features/editor/EditorDropDiv", () => ({
   }: React.HTMLAttributes<HTMLDivElement> & {
     children: React.ReactNode;
     outerRef?: React.MutableRefObject<HTMLDivElement | null>;
-  }) => <div {...props}>{children}</div>,
+  }) => (
+    <div ref={_outerRef} {...props}>
+      {children}
+    </div>
+  ),
 }));
 vi.mock("@/features/editor/useVerticalWheelScroll", () => ({
   useVerticalWheelScroll: () => {},
@@ -306,6 +309,50 @@ describe("EditorContentArea find scrollbar markers", () => {
 });
 
 describe("EditorContentArea load failure", () => {
+  it.each(["除外", "場面", "読込中"])(
+    "表示本文の持ち主でチャットへの転送を決める: %s",
+    async (mode) => {
+      const { useChatStore } = await import("@/features/chat/chatStore");
+      useChatStore.setState({ pendingLookupText: null });
+      getNode
+        .mockReset()
+        .mockResolvedValue(
+          mode === "除外"
+            ? { nodeType: "note", contextMode: "hidden" }
+            : { nodeType: "scene" },
+        );
+      const { Editor } = await import("@tiptap/core");
+      const { default: StarterKit } = await import("@tiptap/starter-kit");
+      const editor = new Editor({
+        extensions: [StarterKit],
+        content: "<p>選択</p>",
+      });
+      editor.commands.selectAll();
+      try {
+        const { container } = renderArea(false, null, false, {
+          editor,
+          isSceneContentLoading: mode === "読込中",
+          loadFailure:
+            mode === "読込中" ? null : { nodeId: "scene-1", hideBody: false },
+        });
+        fireEvent.contextMenu(container.querySelector(".glass-editor-body")!);
+        expect(await screen.findByText("コデックスに追加")).toBeEnabled();
+        if (mode === "読込中") {
+          expect(screen.queryByText("チャットで調べる")).toBeNull();
+          return;
+        }
+        const button = screen.getByText("チャットで調べる");
+        await waitFor(() => expect(button).toBeEnabled());
+        fireEvent.click(button);
+        expect(getNode).toHaveBeenCalledWith("scene-1", "ai");
+        expect(useChatStore.getState().pendingLookupText).toBe(
+          mode === "場面" ? "選択" : null,
+        );
+      } finally {
+        editor.destroy();
+      }
+    },
+  );
   it("別の文書の本文が残る失敗では、本文を隠して案内を出し、題名の入力を始めさせない", () => {
     const handleTitleEditStart = vi.fn();
     const view = renderArea(false, null, false, {

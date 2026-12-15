@@ -2,6 +2,7 @@ import type { Editor } from "@tiptap/core";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { streamInlineAiText } from "./streamInlineAiText";
+import { beatEditorOwner } from "./beatOperations";
 import { getPromptCatalog } from "@/prompts/index";
 import { getProject } from "@/features/project/api";
 import i18next from "@/lib/i18n";
@@ -25,6 +26,7 @@ export async function generateSynopsisFromBeats(
   sceneId: string,
   callbacks?: GenerateSynopsisCallbacks,
 ): Promise<void> {
+  if (editor.isDestroyed || !beatEditorOwner(editor, sceneId)) return;
   const beatInstructions: string[] = [];
   editor.state.doc.descendants((node) => {
     if (node.type.name === "sceneBeat") {

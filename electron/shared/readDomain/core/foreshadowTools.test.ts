@@ -467,6 +467,20 @@ describe("get_foreshadow_detail", () => {
     tree_nodes: [["n-pay", "裏切り"]],
   });
 
+  it("仕込みと回収は AI に見せる節点だけを返す", async () => {
+    const answers = detailAnswers();
+    answers.foreshadow_setups[0]!.push("note", "hidden");
+    answers.foreshadow_setups[1]!.push("note", "suppress");
+    answers.tree_nodes[0]!.push("note", "unknown");
+    const { executors } = makeCtx({ answers });
+    const result = await executors.get_foreshadow_detail({ id: "f1" });
+    expect(result.content).toMatchObject({
+      payoffScene: null,
+      setups: [{ sceneId: "n2", sceneTitle: "旅立ち" }],
+    });
+    expect(result.summary).toContain("1 setup(s), payoff unset");
+  });
+
   it("answers an empty id before it looks at the project or reads anything", async () => {
     const { executors, captured, getTreeState } = makeCtx();
     const result = await executors.get_foreshadow_detail({ id: "  " });

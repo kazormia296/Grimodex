@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import {
@@ -15,7 +15,6 @@ import {
   Wand2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { InlineAiCommand } from "./inlineAiTypes";
 import { isAiGenerationCommand } from "./inlineAiCommands";
 import { useSlashCommandStore } from "./slashCommandStore";
 
@@ -47,39 +46,21 @@ export function SlashCommandPopup() {
   const items = useSlashCommandStore((s) => s.items);
   const query = useSlashCommandStore((s) => s.query);
   const rect = useSlashCommandStore((s) => s.rect);
-  const commandFn = useSlashCommandStore((s) => s.commandFn);
   const setKeyHandler = useSlashCommandStore((s) => s.setKeyHandler);
   const close = useSlashCommandStore((s) => s.close);
 
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const selectedIndex = useSlashCommandStore((s) => s.selectedIndex);
   const ref = useRef<HTMLDivElement>(null);
-  // selectedRef はキーハンドラの真実の値。setState は非同期なので、ArrowDown→Enter
-  // を連続で受けても確実に進むよう ref を同期更新する (旧実装の index ずれを修正)。
-  const selectedRef = useRef(0);
-  const itemsRef = useRef(items);
-  const commandFnRef = useRef(commandFn);
-  itemsRef.current = items;
-  commandFnRef.current = commandFn;
-
-  function selectIndex(i: number) {
-    selectedRef.current = i;
-    setSelectedIndex(i);
-  }
-
-  // items が変わるたび選択インデックスを先頭に戻す
-  useEffect(() => {
-    selectIndex(0);
-  }, [items]);
-
-  const handleSelect = (cmd: InlineAiCommand) => {
-    commandFnRef.current?.(cmd);
-  };
 
   // Suggestion 経由のキーボード操作を処理する
   useEffect(() => {
     if (!isOpen) return;
     const handler = (e: KeyboardEvent): boolean => {
-      const current = itemsRef.current;
+      const {
+        items: current,
+        selectedIndex: index,
+        commandFn,
+      } = useSlashCommandStore.getState();
       if (current.length === 0) {
         // 候補ゼロ (no-match) のときは Escape のみ受ける。
         if (e.key === "Escape") {
@@ -88,19 +69,16 @@ export function SlashCommandPopup() {
         }
         return false;
       }
-      if (e.key === "ArrowDown") {
-        selectIndex((selectedRef.current + 1) % current.length);
-        return true;
-      }
-      if (e.key === "ArrowUp") {
-        selectIndex(
-          (selectedRef.current - 1 + current.length) % current.length,
-        );
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const step = e.key === "ArrowDown" ? 1 : -1;
+        useSlashCommandStore.setState({
+          selectedIndex: (index + step + current.length) % current.length,
+        });
         return true;
       }
       if (e.key === "Enter") {
-        const item = current[selectedRef.current];
-        if (item) handleSelect(item);
+        const item = current[index];
+        if (item) commandFn?.(item);
         return true;
       }
       if (e.key === "Escape") {
@@ -178,8 +156,14 @@ export function SlashCommandPopup() {
                     ? "bg-primary text-primary-foreground"
                     : "text-foreground hover:bg-accent",
                 )}
-                onMouseEnter={() => selectIndex(i)}
-                onClick={() => handleSelect(cmd)}
+                onMouseEnter={() => {
+                  if (useSlashCommandStore.getState().items === items)
+                    useSlashCommandStore.setState({ selectedIndex: i });
+                }}
+                onClick={() => {
+                  const current = useSlashCommandStore.getState();
+                  if (current.items === items) current.commandFn?.(cmd);
+                }}
               >
                 <Icon
                   className={cn(

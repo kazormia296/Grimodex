@@ -32,10 +32,14 @@ vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: { getState: () => tree },
 }));
 vi.mock("@/features/project/api", () => ({ getProject }));
-vi.mock("@/features/tree/api", () => ({ loadSceneContent: vi.fn() }));
+vi.mock("@/features/tree/api", () => ({
+  loadSceneContent: vi.fn(),
+  getNode: vi.fn(async () => ({ nodeType: "scene" })),
+}));
 vi.mock("sonner", () => ({
   toast: Object.assign(vi.fn(), {
     dismiss: vi.fn(),
+    info: vi.fn(),
     error: vi.fn(),
     success: vi.fn(),
   }),
@@ -257,7 +261,9 @@ describe("generateSynopsisFromContent の作品境界", () => {
       return "本文";
     });
     const result = propose().accept();
-    expect(loadSceneContent).toHaveBeenCalledWith("scene");
+    await vi.waitFor(() =>
+      expect(loadSceneContent).toHaveBeenCalledExactlyOnceWith("scene"),
+    );
     setCurrentWorkspaceIdentity(otherWorkspace);
     reading.release();
     await result;

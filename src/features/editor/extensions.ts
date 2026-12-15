@@ -53,6 +53,7 @@ import type { Extensions } from "@tiptap/core";
 import { ConsumeUndoKeysExtension } from "./ConsumeUndoKeysExtension";
 
 export interface EditorExtensionOptions {
+  getTreeNodeId?: () => string | undefined;
   /** When set, registers the Codex @mention extension and routes suggestion state here. */
   setMentionPopup?: (state: CodexMentionPopupState | null) => void;
 }
@@ -243,7 +244,7 @@ export function getEditorExtensions(
     GeneratedProseBlockNode,
     FindReplaceExtension,
     InlineAtomNavigationExtension,
-    SlashCommandExtension,
+    SlashCommandExtension.configure({ getTreeNodeId: options.getTreeNodeId }),
     LintDecorationExtension,
     LintDisableMark,
     LintDisableBlockAttrs,
