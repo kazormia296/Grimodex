@@ -14,6 +14,8 @@ import { useTranslation } from "react-i18next";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSceneCodexPinsStore } from "@/features/codex/sceneCodexPinsStore";
 import { useEnsureCodexTypeColors } from "@/features/codex/useEnsureCodexTypeColors";
+import type { SlotPanelProps } from "@/features/layout/layoutTypes";
+import { BeatRowRevision } from "./beatRowRefresh";
 import { useGridStore } from "./gridStore";
 import { useGridDerivedData } from "./gridSelectors";
 import { useGridCardVisibility } from "./useGridCardVisibility";
@@ -65,10 +67,11 @@ const snapOverlayCenterToCursor: Modifier = ({
   };
 };
 
-export function GridPanel() {
+export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
   const __perfStart = performance.now();
   const { t } = useTranslation();
   const projectId = useTreeStore((s) => s.projectId);
+  const revision = useTreeStore((s) => s.hydratedWorkspaceOpenRevision);
   const moveNode = useTreeStore((s) => s.moveNode);
   const nodes = useTreeStore((s) => s.nodes);
   const deleteNode = useTreeStore((s) => s.deleteNode);
@@ -400,5 +403,9 @@ export function GridPanel() {
     </DndContext>
   );
   recordMark("gridPanel.render", performance.now() - __perfStart, __perfStart);
-  return __renderResult;
+  return (
+    <BeatRowRevision value={isActive ? revision : null}>
+      {__renderResult}
+    </BeatRowRevision>
+  );
 }

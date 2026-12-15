@@ -3,6 +3,7 @@ import { changeEvents } from "@/db/schema";
 import { eq, desc } from "drizzle-orm";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { notifyBeatRowChange } from "@/features/grid/beatRowRefresh";
 import { treeDocumentKey } from "@/features/editor/document/treeDocumentStorage";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
@@ -358,12 +359,8 @@ async function fanOut(
     await projectors.reloadForeshadows(projectId);
     if (!isAuthoritative()) return;
   }
-  // 以下 3 ドメインは metadata 系（Rust agent_writes / MCP が記録する）。
-  // 従来 fanOut は grid/codex/snippet/foreshadow の 4 ドメインしか反映せず、
-  // 別プロセス（MCP 等）が年表(event)・プロット・ラベルを書いても UI が stale
-  // なままだった。各ドメインの再ロード権威に合わせて反映する。再ロードは
-  // application-owned projector boundary に委譲し、この transport が各 feature
-  // store を直接 import しないようにする。
+  // MCP 等が書いた年表・プロット・ラベルの再読は、各 store を直接参照せず application の projector に委ねる。
+  // tree は一覧を再読せず、下のループで Grid の見えている場面にだけ通知する。
   if (domains.has("event") || events.some(isNarrativeApply)) {
     // Chronicle は revisionCounter を購読して listEvents を再クエリするため
     // bumpRevision が年表と場面の提案一覧の再ロードを起動する。
@@ -425,6 +422,9 @@ async function fanOut(
 
   for (const ev of events) {
     if (!isAuthoritative()) return;
+    if (ev.domain === "tree" && ev.sceneId) {
+      notifyBeatRowChange(projectId, ev.sceneId);
+    }
     const chronicleBulk = bulkTargets.get(ev);
     if (chronicleBulk) {
       for (const [eventId, kind] of chronicleBulk.events) {
