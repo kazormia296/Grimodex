@@ -75,6 +75,28 @@ vi.mock("@/features/project/api", async (original) => ({
   ...(await original<typeof import("@/features/project/api")>()),
   getProject: async () => ({ language: "ja" }),
 }));
+// 書く直前の DB の読み（loadBeatOperationTarget）は、この試験の DB の一行（版・置き場）を返す模型にする。
+// 書込みは下の saveSceneBeatsOnly の mock が行い、その行を更新する。
+vi.mock("@/features/editor/beat/loadBeatOperationTarget", () => ({
+  loadBeatOperationTarget: async () => {
+    const current = row();
+    const parsed: unknown = JSON.parse(current.unplacedBeatsDoc);
+    return {
+      status: "loaded",
+      projectId: current.projectId,
+      version: current.version,
+      content: current.content,
+      beats: (Array.isArray(parsed) ? parsed : []).filter(
+        (beat) => beat != null && typeof beat === "object",
+      ),
+      placedBeatIds: new Set<string>(),
+      expectedTarget: {
+        liveSceneFileBacked: false,
+        sceneIncarnationId: "incarnation-admission",
+      },
+    };
+  },
+}));
 vi.mock("@/features/agent-writes/prose", async (original) => ({
   ...(await original<typeof import("@/features/agent-writes/prose")>()),
   loadLatestProposedProse: async () => null,
@@ -359,7 +381,7 @@ describe.each([true, false])("Grid 先着 (追加=%s)", (add) => {
     await act(async () => {
       press(input, "Enter");
     });
-    expect(row().version).toBe(2);
+    await waitFor(() => expect(row().version).toBe(2));
     expect(view.field()).toBeNull();
     await checkAi(false, key, run);
   });
@@ -387,8 +409,8 @@ describe.each([true, false])("Grid 先着 (追加=%s)", (add) => {
         await checkAi(true);
         await first();
         if (outcome !== "先行失敗") {
-          expect(writes).toHaveBeenCalledTimes(2);
-          expect(row().version).toBe(2);
+          await waitFor(() => expect(writes).toHaveBeenCalledTimes(2));
+          await waitFor(() => expect(row().version).toBe(2));
           await checkAi(true);
           await second();
         }
@@ -434,9 +456,9 @@ describe.each([true, false])("Grid 先着 (追加=%s)", (add) => {
     } finally {
       lease.release();
     }
-    expect(input.isConnected).toBe(false);
+    await waitFor(() => expect(input.isConnected).toBe(false));
     expect(recovery()).toEqual([]);
-    expect(row().version).toBe(2);
+    await waitFor(() => expect(row().version).toBe(2));
     expect(writes).toHaveBeenCalledTimes(fail ? 2 : 1);
     await checkAi(false);
   });
@@ -551,7 +573,7 @@ it("再編集の読込中に前の取消が成功しても新しい欄の参加�
   });
   view.open();
   await end();
-  expect(writes).toHaveBeenCalledTimes(2);
+  await waitFor(() => expect(writes).toHaveBeenCalledTimes(2));
   await act(async () => read.release());
   const next = view.field()!;
   fireEvent.change(next, { target: { value: "again" } });
@@ -583,7 +605,7 @@ for (const confirm of ["Enter", "blur", "静止"]) {
       view.open();
       expect(reads).toHaveBeenCalledTimes(2);
       await act(async () => saving.release());
-      expect(writes).toHaveBeenCalledOnce();
+      await waitFor(() => expect(writes).toHaveBeenCalledOnce());
       await act(async () => reopening.release());
       const next = view.field()!;
       expect(next.value).toBe("new");
