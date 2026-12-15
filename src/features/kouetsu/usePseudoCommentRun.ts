@@ -3,6 +3,7 @@ import { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
@@ -100,6 +101,7 @@ export function usePseudoCommentRun({
         { provider: ov.provider, endpointId: ov.endpointId },
       );
       const prompts = await loadPostEffectPrompts(lang);
+      if (await blockHiddenNote(sceneId)) return;
       const outcome = await new Promise<{
         ok: boolean;
         e?: PostEffectDoneEvent;
@@ -149,7 +151,6 @@ export function usePseudoCommentRun({
       if (editor) applyAnnotationsToEditor(editor, resp.annotations);
 
       await onCompleted();
-      setLaunching(false);
 
       if (!outcome.ok) {
         postEffectErrorToast(
@@ -167,11 +168,12 @@ export function usePseudoCommentRun({
       }
     } catch (e) {
       console.error("pseudo_comment launch error", e);
-      setLaunching(false);
       postEffectErrorToast(
         t("kouetsu.pseudoComment.launchFailed"),
         d2aFailureText(e, e instanceof Error ? e.message : String(e)),
       );
+    } finally {
+      setLaunching(false);
     }
   }, [
     running,

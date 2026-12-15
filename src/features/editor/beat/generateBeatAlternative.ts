@@ -7,8 +7,15 @@ import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { streamInlineAiText } from "./streamInlineAiText";
 import { buildBeatMessages } from "./beatPromptBuilder";
 import { buildBeatContextForGeneration } from "./buildBeatContext";
+import { beatEditorOwner } from "./beatOperations";
+import { isEditorBusyWithInlineAi } from "../inlineAi/inlineAiPeerGuard";
+import { guardInlineAiPending } from "../inlineAi/pendingGuard";
 import { useTreeStore } from "@/features/tree/treeStore";
-import type { DocumentKey } from "../document/documentKey";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
+import {
+  documentKeyForEditor,
+  type DocumentKey,
+} from "../document/documentKey";
 import {
   bindInlineAiPrompt,
   isInlineAiPhaseBodyBlocked,
@@ -35,6 +42,15 @@ export async function generateBeatAlternative(
   callbacks?: GenerateBeatAlternativeCallbacks,
   documentKey: DocumentKey | null = null,
 ): Promise<void> {
+  const current = beatEditorOwner(editor, sceneId);
+  if (!current) return;
+  // 項目では段階が切り替わる前に同期で本文を取得する。
+  if (documentKey?.kind !== "codex" && (await blockHiddenNote(sceneId))) return;
+  if (!current()) return;
+  if (isEditorBusyWithInlineAi(editor)) {
+    guardInlineAiPending();
+    return;
+  }
   // 兄弟経路 (generateBeatOnce / useBeatGeneration) と同じ L0 ゲート。
   // ここに無いと制限中でも AI 課金だけ走り、保存 (snippetStore.create) で
   // throw して結果が捨てられる。
@@ -52,7 +68,7 @@ export async function generateBeatAlternative(
     sceneId,
     auditAuthority.projectId,
   );
-  if (!ctxResult.ok) return;
+  if (!ctxResult.ok || !current()) return;
   const ctx = ctxResult.ctx;
   const {
     instructions,
@@ -77,7 +93,7 @@ export async function generateBeatAlternative(
         .getState()
         .get("aiPrompt.custom.beat", ""),
     }),
-    documentKey,
+    documentKey ?? documentKeyForEditor("scene", sceneId),
   );
 
   callbacks?.onStart?.();

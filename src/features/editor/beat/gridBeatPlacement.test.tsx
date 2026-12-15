@@ -20,6 +20,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { SceneBeatNode } from "../SceneBeatNode";
 import { UnplacedBeatItem } from "../UnplacedBeatItem";
 import { useBeatDragDrop } from "../useBeatDragDrop";
+import { placeBeatAtEnd } from "./beatOperations";
 import { editUnplacedBeatFromGrid } from "./editUnplacedBeatFromGrid";
 import * as generation from "./generateBeatOnce";
 import { useUnplacedBeatsStore, type UnplacedBeat } from "./unplacedBeatsStore";
@@ -104,9 +105,12 @@ describe.each(["末尾に配置", "配置して生成", "ドラッグ"])(
         });
         const before = editor.getJSON();
         const place = placement(editor, action);
+        // 置く処理は generateBeatOnce が担当する（呼ばれた時だけ置く）。
         const generate = vi
           .spyOn(generation, "generateBeatOnce")
-          .mockResolvedValue();
+          .mockImplementation(async (target, beat, sceneId) => {
+            if (typeof beat !== "string") placeBeatAtEnd(target, sceneId, beat);
+          });
         store.setBeats("s1", [original], "load");
         vi.spyOn(api, "loadSceneFull").mockResolvedValue({
           content: "",
@@ -159,3 +163,44 @@ describe.each(["末尾に配置", "配置して生成", "ドラッグ"])(
     );
   },
 );
+
+describe("Grid 保存中の配置して生成（生成の入口）", () => {
+  it("保存値の読みにも進まず、何も変えない", async () => {
+    const editor = new Editor({
+      extensions: [StarterKit, AuthorshipMark, SceneBeatNode],
+      content: "<p>本文</p>",
+    });
+    const before = editor.getJSON();
+    const place = placement(editor, "配置して生成");
+    const read = vi.spyOn(api, "getNode");
+    store.setBeats("s1", [original], "load");
+    vi.spyOn(api, "loadSceneFull").mockResolvedValue({
+      content: "",
+      unplacedBeatsDoc: "[]",
+      projectId: "p",
+      version: 1,
+    });
+    const draft = { ...original, content: [{ type: "text", text: "Grid" }] };
+    vi.spyOn(api, "saveSceneBeatsOnly").mockImplementationOnce(async () => {
+      expect(store.getBeats("s1")).toEqual([draft]);
+      place();
+      // 入口に入っていれば、保存値の読みはこの間に始まる。
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect.soft(read).not.toHaveBeenCalled();
+      expect.soft(editor.getJSON()).toEqual(before);
+      expect.soft(store.getBeats("s1")).toEqual([draft]);
+      return {
+        unplacedBeatPreview: '["Grid"]',
+        unplacedBeatIds: ["b2"],
+        contentVersion: 2,
+        contentUpdatedAt: "2026-01-01T00:00:00.000Z",
+      };
+    });
+    try {
+      await editUnplacedBeatFromGrid("s1", "b2", "Grid");
+      expect(store.getBeats("s1")).toEqual([draft]);
+    } finally {
+      editor.destroy();
+    }
+  });
+});

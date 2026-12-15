@@ -297,6 +297,7 @@ function makeDb(): DatabaseSync {
         'Gone', 5, null, 'day', 'exact'),
       ('b-s1', 'p-b', null, 'scene', 'a0', 'a1', null,
         'Other', 7, null, 'day', 'exact');
+    alter table tree_nodes add column context_mode text;
   `);
   return sqlite;
 }
@@ -318,6 +319,22 @@ function clientOver(sqlite: DatabaseSync) {
 }
 
 describe("the reader", () => {
+  it("年表の節点は題と同じ読みでノートの設定を取る", async () => {
+    const sqlite = makeDb();
+    sqlite.exec(
+      "update tree_nodes set node_type='note', context_mode='hidden' where id='a-s1'",
+    );
+    const { client } = clientOver(sqlite);
+    const { nodes } = await readChronicleReadInputs(createCoreReadDb(client), {
+      projectId: "p-a",
+      currentSceneId: null,
+    });
+    expect(nodes.find((n) => n.id === "a-s1")).toMatchObject({
+      nodeType: "note",
+      contextMode: "hidden",
+    });
+  });
+
   it("selects only this project's live rows, and its statements pass the pre-send check", async () => {
     const { client, sent } = clientOver(makeDb());
     const rows = await readTreeRows(createCoreReadDb(client), "p-a");
@@ -330,6 +347,7 @@ describe("the reader", () => {
       storyTimeOrder: "a2",
       archivedAt: null,
       title: "First",
+      contextMode: null,
       chronicleStartTime: 12,
       chronicleStartMinute: 30,
       chronicleStartGranularity: "minute",
@@ -386,6 +404,7 @@ describe("the reader", () => {
         '"chronicle_start_minute"',
         '"chronicle_start_granularity"',
         '"chronicle_precision"',
+        '"context_mode"',
       ].sort(),
     );
     // The mode select asks for that one column and nothing else.

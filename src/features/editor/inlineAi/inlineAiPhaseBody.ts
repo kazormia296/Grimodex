@@ -1,8 +1,16 @@
 import i18next from "i18next";
 import { toast } from "sonner";
+import {
+  canReadNodeForAi,
+  notifyHiddenNote,
+} from "@/features/tree/noteAiVisibility";
 import { isUnknownPhaseOverride } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import { useCodexStore } from "@/features/codex/codexStore";
-import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
+import { useTreeStore } from "@/features/tree/treeStore";
+import {
+  isCodexContextModeHiddenFromAi,
+  isNoteHiddenFromAi,
+} from "@/features/codex/context/codexVisibilityPolicy";
 import {
   findEffectiveOverridePhase,
   resolveApplicablePhases,
@@ -101,9 +109,32 @@ function isHiddenOrUnknownPhaseOverride(mode: string | null): boolean {
 }
 
 export class InlineAiPhaseBodyBlockedError extends Error {
-  constructor() {
-    super("Inline AI Phase body cannot be sent");
+  constructor(reason = "Inline AI Phase body cannot be sent") {
+    super(reason);
   }
+}
+
+export async function assertInlineAiNoteCanSend(id: string): Promise<void> {
+  if (!(await canReadNodeForAi(id)))
+    throw new InlineAiPhaseBodyBlockedError(notifyHiddenNote());
+}
+
+// 同じノートを複数の画面で変更しても、各保存が終わるまで除外する。
+const pendingExclusions = new Set<{ id: string }>();
+
+export function beginNoteExclusion(id: string) {
+  const change = { id };
+  pendingExclusions.add(change);
+  return () => pendingExclusions.delete(change);
+}
+
+/** 保存値の確認とは別に、IPC の送出時点の画面の設定を同期的に確かめる。 */
+export function blockHiddenNoteNow(id: string): boolean {
+  const node = useTreeStore.getState().nodes.find((n) => n.id === id);
+  const saving = [...pendingExclusions].some((change) => change.id === id);
+  if (!saving && (!node || !isNoteHiddenFromAi(node))) return false;
+  notifyHiddenNote();
+  return true;
 }
 
 export function isInlineAiPhaseBodyBlocked(
