@@ -4526,6 +4526,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn list_chat_sessions_keeps_title_for_note_with_unset_context_mode() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, context_mode, title) VALUES
+               ('n-unset', 'p1', 'note', NULL, '未設定のノート');
+             INSERT INTO chat_sessions (id, project_id, node_id, title) VALUES
+               ('c-unset', 'p1', 'n-unset', '未設定の会話');",
+        )
+        .unwrap();
+        let sessions = list_chat_sessions(&conn, "p1", None).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "c-unset");
+        assert_eq!(sessions[0].title, "未設定の会話");
+        assert_eq!(sessions[0].node_title.as_deref(), Some("未設定のノート"));
+    }
+
+    #[test]
+    fn list_chat_sessions_blanks_title_when_bound_node_is_hidden_in_another_project() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        insert_project(&conn, "p2", "Other");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, context_mode, title) VALUES
+               ('n-other', 'p2', 'note', 'hidden', '別作品のノート');
+             INSERT INTO chat_sessions (id, project_id, node_id, title) VALUES
+               ('c-cross', 'p1', 'n-other', '別作品の会話');",
+        )
+        .unwrap();
+        let sessions = list_chat_sessions(&conn, "p1", None).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "c-cross");
+        // 節点は ID だけで引くので、別の作品にあっても AI に見せない節点なら題を空にする。
+        assert_eq!(sessions[0].title, "");
+        assert_eq!(sessions[0].node_title, None);
+    }
+
+    #[test]
     fn test_get_chat_messages() {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "Novel");
