@@ -134,7 +134,7 @@ export function useAgentProseStaging(
   const [applyingSession, setApplyingSession] = useState<string | null>(null);
   const applying = useRef<string | null>(null);
   const stagedBase = useRef<ReturnType<typeof captureStagedProse>>(null);
-  // 同じ場面を開いている間は、Grid 解消後の再照合や transaction でも表示しない。
+  // 見送った提案は、同じ場面を開いている間は表示の経路に入れない。
   const dedicated = stagedProse !== undefined;
   const skipForGrid = useMemo(() => {
     const skipped = new Set<string>();
@@ -269,7 +269,7 @@ export function useAgentProseStaging(
       ) {
         return;
       }
-      // 見送る行の遅い照合で、別場面の追記を枠から押し出さない。
+      // 見送る行の遅い照合は、別場面の追記の枠を変えない。
       if (
         current &&
         current.sceneId !== targetSceneId &&

@@ -399,7 +399,7 @@ async function fanOut(
     if (!sceneId || !stagingId) continue;
     if (!isAuthoritative()) return;
     try {
-      // 場面の最新行は、通知後に直接届いた別の提案かもしれない。
+      // 通知の行だけを対象にする（場面の最新行は使わない）。
       const scope = { projectId, sceneId };
       const proposal = await loadProposedProseById(stagingId, scope);
       if (!isAuthoritative()) return;

@@ -1625,7 +1625,7 @@ async function enableAutoAccept() {
   expect(await isAutoAcceptEnabled(projectId)).toBe(true);
 }
 
-it("Grid なし: 自動反映に失敗した P の最終照合中に別場面の Q が入っても P を表示する", async () => {
+it("Grid なし: 自動反映の最終照合中に別場面の提案が入る場合の表示を照合する", async () => {
   const other = seedOtherScene();
   await open();
   await enableAutoAccept();
@@ -1643,7 +1643,7 @@ it("Grid なし: 自動反映に失敗した P の最終照合中に別場面の
   }
 });
 
-it("Grid 入力中: 外部提案 R の通知で、後から直接届いた同じ場面の追記 P を自動確定しない", async () => {
+it("Grid 入力中: 外部提案の通知と、同じ場面の後から届いた追記の扱いを照合する", async () => {
   await open();
   await enableAutoAccept();
   const grid = await add();

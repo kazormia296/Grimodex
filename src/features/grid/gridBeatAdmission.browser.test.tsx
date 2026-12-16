@@ -732,7 +732,7 @@ for (const split of [false, true]) {
   );
 }
 
-it("Grid 入力中でも、受取先の準備後に直送した insert と replace は見送らない", async () => {
+it("Grid 入力中の直送の insert と replace を、受取先の準備後に照合する", async () => {
   const { editor, diff } = pane();
   renderHook(() => useAgentProseStaging(editor, "s", diff, 0));
   const input = await grid(true).edit("new");
