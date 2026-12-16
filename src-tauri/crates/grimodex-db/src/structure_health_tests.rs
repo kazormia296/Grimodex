@@ -147,6 +147,97 @@ fn counters(conn: &Connection) -> Result<(u64, i64)> {
 }
 
 #[test]
+fn same_surface_counts_distinct_entries_and_keeps_only_digests() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            r#"UPDATE codex_entries SET name = ' ZÉVUMI ',
+                aliases = '["Zévumi","Tavo","TAVO","Kivi"," ","Zuvemi"]',
+                excluded_aliases = '[" kivi "]' WHERE id = ?1"#,
+            [ENTRY],
+        )?;
+        tx.execute(
+            r#"UPDATE codex_entries SET type = 'location', context_mode = 'hidden',
+                name = 'zévumi', aliases = '["Kivi"," "]' WHERE id = 'entry-jiku'"#,
+            [],
+        )?;
+        detect_same_surfaces_in_tx(&tx, PROJECT, 100)?;
+        let active = list_active_health_findings(&tx, PROJECT, 10, None, 100)?;
+        assert_eq!(active.findings.len(), 1);
+        let key = SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity("zévumi"))?;
+        let id = key.finding_id(PROJECT);
+        assert_eq!(active.findings[0].finding_id, id);
+        assert_eq!(active.findings[0].subject_id, None);
+        let digests = tx.query_row(
+            "SELECT surface_digest, basis_digest FROM narrative_structure_health_findings
+              WHERE project_id = ?1 AND finding_id = ?2 AND other_rule_id IS NULL",
+            params![PROJECT, id],
+            |row| Ok((row.get::<_, FindingId>(0)?, row.get::<_, FindingId>(1)?)),
+        )?;
+        assert_eq!(Some(digests.0), key.surface_digest);
+        let basis = HealthBasis {
+            detector_version: "1",
+            reason_code: "surface-matches-multiple-entries",
+            facts: &[ENTRY, "entry-jiku"],
+        };
+        assert_eq!(digests.1, basis.digest());
+        let before = counters(&tx)?;
+        detect_same_surfaces_in_tx(&tx, PROJECT, 101)?;
+        assert_eq!(counters(&tx)?, before);
+
+        tx.execute(
+            r#"INSERT INTO codex_entries (id, project_id, name, aliases)
+               VALUES ('third', ?1, 'Other', '["Zévumi"]')"#,
+            [PROJECT],
+        )?;
+        detect_same_surfaces_in_tx(&tx, PROJECT, 102)?;
+        assert_eq!(detail(&tx, &id, 102)?.history[0].change_kind, "changed");
+        tx.execute(
+            "UPDATE codex_entries SET name = 'Solo' WHERE id = 'entry-jiku'",
+            [],
+        )?;
+        detect_same_surfaces_in_tx(&tx, PROJECT, 103)?;
+        assert_eq!(detail(&tx, &id, 103)?.history[0].changed_at_ms, 103);
+        tx.execute(
+            "UPDATE codex_entries SET aliases = NULL WHERE id = 'third'",
+            [],
+        )?;
+        detect_same_surfaces_in_tx(&tx, PROJECT, 104)?;
+        assert_eq!(detail(&tx, &id, 104)?.finding.state, "resolved");
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "manual timing of the same-surface scan"]
+fn same_surface_scan_cost() -> Result<()> {
+    for n in [100, 1_000, 5_000] {
+        current_schema_memory()?.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("INSERT INTO projects (id) VALUES (?1)", [PROJECT])?;
+            tx.execute(
+                "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < ?1)
+                 INSERT INTO codex_entries (project_id, id, name, aliases, excluded_aliases)
+                 SELECT ?2, 'id-' || i, '名前' || i, json_array('別名' || i, '除外' || i),
+                        json_array('除外' || i) FROM seq",
+                params![n as i64, PROJECT],
+            )?;
+            let mut samples = Vec::new();
+            for _ in 0..7 {
+                let start = std::time::Instant::now();
+                let surfaces = collect_entry_surfaces(&tx, PROJECT)?;
+                samples.push(start.elapsed());
+                assert_eq!(surfaces.len(), 2 * n);
+            }
+            samples.sort_unstable();
+            eprintln!("entries={n}, median={:?}, samples={samples:?}", samples[3]);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn finding_identity_uses_kind_project_and_canonical_subject() -> Result<()> {
     let db = fixture()?;
     let kivi = create_surface_rule(&db, PROJECT, ENTRY, "Kivuna")?;
