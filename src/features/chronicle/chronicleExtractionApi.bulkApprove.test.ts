@@ -672,6 +672,95 @@ describe("Chronicle bulk approve (BAO/1)", () => {
       );
       expect(outcome.notSent).toBe(3);
     });
+
+    it("counts the unreviewed applicable proposals that wait for a candidate, also with other reasons", async () => {
+      const applied = {
+        commitId: "commit-x",
+        revisionId: "rev-x",
+        appliedEntityKind: "event",
+        appliedEntityId: "event-x",
+        createdAt: "2026-11-12T00:00:00.000Z",
+        applicationKind: "normal",
+        compensatesApplicationId: null,
+      } as const;
+      const waiting = {
+        eligible: false,
+        reasons: ["candidate-events"],
+      } as const;
+      useChronicleExtractionStore.getState().setProjection(
+        projection([
+          proposal("a", { bulkApproval: waiting }),
+          proposal("b", {
+            bulkApproval: {
+              eligible: false,
+              reasons: ["r3-significance", "candidate-events"],
+            },
+          }),
+          // Not counted: another status, not applicable, already applied, or no candidate.
+          proposal("c", { status: "held", bulkApproval: waiting }),
+          proposal("d", { status: "deferred", bulkApproval: waiting }),
+          proposal("e", { status: "rejected", bulkApproval: waiting }),
+          proposal("f", { status: "approved", bulkApproval: waiting }),
+          proposal("g", {
+            applicability: "already-satisfied",
+            bulkApproval: waiting,
+          }),
+          proposal("h", { application: applied, bulkApproval: waiting }),
+          proposal("i", {
+            bulkApproval: { eligible: false, reasons: ["r3-significance"] },
+          }),
+          proposal("j", { bulkApproval: null }),
+        ]),
+      );
+      // Nothing is sent, so the count reads the list as it is now.
+      const outcome = await bulkApproveChronicleProposals();
+      expect(bulkApproveMock).not.toHaveBeenCalled();
+      expect(outcome.candidateEvents).toBe(2);
+    });
+
+    it("counts the list read after the command, not the list before it", async () => {
+      useChronicleExtractionStore
+        .getState()
+        .setProjection(
+          projection([
+            proposal("a", { bulkApproval: ELIGIBLE }),
+            proposal("b", { bulkApproval: null }),
+            proposal("c", { bulkApproval: null }),
+          ]),
+        );
+      bulkApproveMock.mockResolvedValue({
+        approved: [
+          { proposalId: "a", revisionId: "rev-a-child", decisionId: "d-a" },
+        ],
+        skipped: [],
+        failed: [],
+        stopped: false,
+      });
+      getRunReviewBundleMock.mockResolvedValue(
+        bundle([
+          nativeRow("a", {
+            status: "approved",
+            currentRevisionId: "rev-a-child",
+            bulkApproval: { eligible: false, reasons: ["approved", "edited"] },
+          }),
+          nativeRow("b", {
+            bulkApproval: { eligible: false, reasons: ["candidate-events"] },
+          }),
+          nativeRow("c", {
+            bulkApproval: {
+              eligible: false,
+              reasons: ["r3-significance", "candidate-events"],
+            },
+          }),
+        ]),
+      );
+      const outcome = await bulkApproveChronicleProposals();
+      expect(outcome).toMatchObject({
+        approved: 1,
+        refreshed: true,
+        candidateEvents: 2,
+      });
+    });
   });
 
   describe("judgement re-read after one-at-a-time operations", () => {

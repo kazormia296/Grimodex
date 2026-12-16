@@ -2308,8 +2308,8 @@ export interface ChronicleBulkApproveOutcome {
   /** Proposals still to decide one by one (unreviewed, held, deferred). */
   readonly remaining: number;
   /**
-   * Unreviewed proposals left out only because a current candidate exists (Native's
-   * `candidate-events`), counted on the list read after the command.
+   * Unreviewed, applicable proposals whose reasons include Native's `candidate-events`
+   * (other reasons may be attached too), counted on the list read after the command.
    */
   readonly candidateEvents: number;
 }
@@ -2379,8 +2379,8 @@ export async function reapproveChronicleProposals(
 }
 
 /**
- * Unreviewed proposals of this result that are left out only because a current
- * candidate exists (Native's `candidate-events`); they are decided one by one.
+ * Unreviewed, applicable proposals of this result whose reasons include Native's
+ * `candidate-events` (other reasons may be attached too); they are decided one by one.
  */
 function countCandidateEventsProposals(runId: string): number {
   const projection = useChronicleExtractionStore.getState().projection;

@@ -151,7 +151,7 @@ export function describeCandidateEventsCount(
   count: number,
   t: BulkApprovalCountTranslate,
 ): string | null {
-  if (count <= 0) return null;
+  if (!(count > 0)) return null;
   return t(CANDIDATE_EVENTS_COUNT.key, CANDIDATE_EVENTS_COUNT.text, { count });
 }
 
