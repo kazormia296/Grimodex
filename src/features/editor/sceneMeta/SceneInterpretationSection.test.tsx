@@ -2643,6 +2643,139 @@ describe("SceneInterpretationSection — 年表の候補の行（U4a）", () => 
   );
 });
 
+describe("SceneInterpretationSection — 重複の選択肢の番号（年表の行が一つの時だけ）", () => {
+  const sameAs = "同じものとして入れない";
+  const hint = (eventId: string) => ({ eventId, reasons: ["same-title"] });
+  const decided = {
+    kind: "decision-recorded",
+    ref: bound,
+    decision: "rejected",
+    applied: false,
+  } as const;
+  const titled = (...ids: string[]) =>
+    listEvents.mockResolvedValue(
+      ids.map((id) => ({ id, title: `出来事 ${id}` })),
+    );
+
+  // The card's own choice. The candidate rows name 「同じ」 and the other choices too,
+  // so this takes the button outside the rows.
+  async function cardChoice(name: string): Promise<HTMLElement> {
+    const scope = within(await card());
+    let found: HTMLElement[] = [];
+    await waitFor(() => {
+      found = scope
+        .queryAllByRole("button", { name })
+        .filter(
+          (button) =>
+            button.closest(
+              '[data-testid="scene-interpretation-candidates"]',
+            ) === null,
+        );
+      expect(found).toHaveLength(1);
+    });
+    return found[0];
+  }
+
+  // Opens the card, asks for approval, and waits for the card's own choices.
+  async function reachDuplicate(existingEvents: ReturnType<typeof hint>[]) {
+    list.mockResolvedValue(
+      page([item({ probableDuplicate: "probable", existingEvents })]),
+    );
+    approve.mockResolvedValue(duplicate);
+    renderSection();
+    await openSection();
+    fireEvent.click(
+      within(await card()).getByRole("button", {
+        name: "承認して年表に入れる",
+      }),
+    );
+    await cardChoice("別の出来事として入れる");
+  }
+
+  it("sends the one row's number with the card's 同じ", async () => {
+    titled("e1");
+    resolveDuplicate.mockResolvedValue(decided);
+    await reachDuplicate([hint("e1")]);
+    const clicked = await cardChoice(sameAs);
+    await act(async () => {
+      fireEvent.click(clicked);
+    });
+    expect(resolveDuplicate).toHaveBeenCalledExactlyOnceWith(
+      duplicate,
+      "skip-as-same",
+      ["e1"],
+      "e1",
+    );
+  });
+
+  it("sends no number with two rows, as before", async () => {
+    titled("e1", "e2");
+    resolveDuplicate.mockResolvedValue(decided);
+    await reachDuplicate([hint("e1"), hint("e2")]);
+    const clicked = await cardChoice(sameAs);
+    await act(async () => {
+      fireEvent.click(clicked);
+    });
+    expect(resolveDuplicate).toHaveBeenCalledExactlyOnceWith(
+      duplicate,
+      "skip-as-same",
+    );
+  });
+
+  it("sends no number when the chronicle shows no row for it", async () => {
+    titled();
+    resolveDuplicate.mockResolvedValue(decided);
+    await reachDuplicate([hint("e1")]);
+    const clicked = await cardChoice(sameAs);
+    await act(async () => {
+      fireEvent.click(clicked);
+    });
+    expect(resolveDuplicate).toHaveBeenCalledExactlyOnceWith(
+      duplicate,
+      "skip-as-same",
+    );
+  });
+
+  it.each([
+    ["別の出来事として入れる", "create-as-new"],
+    ["保留", "hold"],
+  ])("sends no number with %s, even with one row", async (label, choice) => {
+    titled("e1");
+    resolveDuplicate.mockResolvedValue(decided);
+    await reachDuplicate([hint("e1")]);
+    const clicked = await cardChoice(label);
+    await act(async () => {
+      fireEvent.click(clicked);
+    });
+    expect(resolveDuplicate).toHaveBeenCalledExactlyOnceWith(duplicate, choice);
+  });
+
+  it("keeps the number when the same choice is sent again after a failure", async () => {
+    titled("e1");
+    resolveDuplicate
+      .mockResolvedValueOnce({ ...failed, retry: "duplicate-choice" })
+      .mockResolvedValueOnce(decided);
+    await reachDuplicate([hint("e1")]);
+    const clicked = await cardChoice(sameAs);
+    await act(async () => {
+      fireEvent.click(clicked);
+    });
+    await within(await card()).findByText(/重複の判断を選び直す/);
+    const again = await cardChoice(sameAs);
+    await act(async () => {
+      fireEvent.click(again);
+    });
+    expect(resolveDuplicate).toHaveBeenCalledTimes(2);
+    expect(resolveDuplicate).toHaveBeenNthCalledWith(
+      2,
+      duplicate,
+      "skip-as-same",
+      ["e1"],
+      "e1",
+    );
+  });
+});
+
 describe("SceneInterpretationSection — 年表の候補への答え（U4c）", () => {
   const sameAs = "同じものとして入れない";
   const differentAs = "別の出来事として入れる";
