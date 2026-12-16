@@ -7,7 +7,10 @@ import {
   prepareUnplacedBeatsForGrid,
   saveUnplacedBeatDraftFromGrid,
 } from "./addUnplacedBeatFromGrid";
-import { editUnplacedBeatFromGrid } from "./editUnplacedBeatFromGrid";
+import {
+  editUnplacedBeatFromGrid,
+  loadBeatTextById,
+} from "./editUnplacedBeatFromGrid";
 import {
   beatDocOf,
   clearAllUnplacedBeatBases,
@@ -331,6 +334,122 @@ describe("Grid の追加・編集の書込みの基点（W10a-1）", () => {
     expect(storeTexts()).toEqual(["RELOADED"]);
     expect(getUnplacedBeatBasis(SCENE)).toEqual(basisBefore);
     expect(received).not.toHaveBeenCalled();
+  });
+
+  it("R-15：書込みの間に別の場面の置き場を入れ替えても、この場面の行単位の編集だけなら版の引継ぎは止めない", async () => {
+    setDb([beat("a", "A")]);
+    await prepareUnplacedBeatsForGrid(SCENE);
+    const write = vi.mocked(saveSceneBeatsOnly).getMockImplementation()!;
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(saveSceneBeatsOnly).mockImplementationOnce(async (...args) => {
+      await gate;
+      return write(...args);
+    });
+    const received = vi.fn();
+    const unsubscribe = onSceneVersionHandoff(SCENE, received);
+
+    const pending = saveUnplacedBeatDraftFromGrid(SCENE, "c", "C");
+    await vi.waitFor(() => {
+      expect(vi.mocked(saveSceneBeatsOnly)).toHaveBeenCalledOnce();
+    });
+    // 書込みの間に、この場面の行を一つ手元で編集し（行単位の変更）、別の場面の置き場を丸ごと入れ替える。
+    useUnplacedBeatsStore
+      .getState()
+      .updateBeat(SCENE, "a", { content: [{ type: "text", text: "A手元" }] });
+    useUnplacedBeatsStore
+      .getState()
+      .setBeats("別の場面", [beat("x", "X")], "load");
+    finish();
+    await pending;
+    unsubscribe();
+
+    // 別の場面の入れ替えは、この場面の版の引継ぎを止めない。手元の編集は置き場に残す。
+    expect(received).toHaveBeenCalledOnce();
+    expect(received).toHaveBeenCalledWith(
+      expect.objectContaining({ storeEdited: true }),
+    );
+    expect(storeTexts()).toEqual(["A手元", "C"]);
+  });
+
+  it("R-16：削除の書込みが拒まれても、書込みの間に置き場が別の窓の列で丸ごと入れ替わっていたら、消した行を戻さず表示だけ読み直す", async () => {
+    setDb([beat("a", "A"), beat("b", "B"), beat("c", "C")]);
+    await prepareUnplacedBeatsForGrid(SCENE);
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(saveSceneBeatsOnly).mockImplementationOnce(async () => {
+      await gate;
+      throw new Error("disk full");
+    });
+
+    const pending = saveUnplacedBeatDraftFromGrid(SCENE, "b", "");
+    await vi.waitFor(() => {
+      expect(vi.mocked(saveSceneBeatsOnly)).toHaveBeenCalledOnce();
+    });
+    // 書込みの間に、置き場を別の窓の列（B は無い）で丸ごと入れ替える。
+    setLoadedBeats(SCENE, [beat("a", "A"), beat("c", "C")]);
+    finish();
+    await expect(pending).rejects.toThrow("disk full");
+
+    // 別の窓の列に、消した B を戻さない。DB も変えない。
+    expect(storeTexts()).toEqual(["A", "C"]);
+    expect(dbTexts()).toEqual(["A", "B", "C"]);
+  });
+
+  it("R-16（並べ替え）：削除の書込みが拒まれ、書込みの間に並べ替えだけが入っていたら、並べ替えを残して消した行を戻す", async () => {
+    setDb([beat("a", "A"), beat("b", "B"), beat("c", "C")]);
+    await prepareUnplacedBeatsForGrid(SCENE);
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(saveSceneBeatsOnly).mockImplementationOnce(async () => {
+      await gate;
+      throw new Error("disk full");
+    });
+
+    const pending = saveUnplacedBeatDraftFromGrid(SCENE, "b", "");
+    await vi.waitFor(() => {
+      expect(vi.mocked(saveSceneBeatsOnly)).toHaveBeenCalledOnce();
+    });
+    // 書込みの間に、利用者が置き場の行を並べ替える（列の入れ替えではない）。
+    useUnplacedBeatsStore.getState().reorder(SCENE, 0, 1);
+    finish();
+    await expect(pending).rejects.toThrow("disk full");
+
+    expect(storeTexts()).toEqual(["C", "B", "A"]);
+    expect(dbTexts()).toEqual(["A", "B", "C"]);
+  });
+
+  it("R-17：追加欄の保存の途中で同じ番号を開き直すと、表示の文は手元の文、基点は DB が持っていた行を返す", async () => {
+    setDb([beat("a", "A")]);
+    await prepareUnplacedBeatsForGrid(SCENE);
+    const write = vi.mocked(saveSceneBeatsOnly).getMockImplementation()!;
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(saveSceneBeatsOnly).mockImplementationOnce(async (...args) => {
+      await gate;
+      return write(...args);
+    });
+
+    // 追加欄から同じ番号の行を書き換える（保存の途中）。
+    const pending = saveUnplacedBeatDraftFromGrid(SCENE, "a", "A2");
+    await vi.waitFor(() => {
+      expect(vi.mocked(saveSceneBeatsOnly)).toHaveBeenCalledOnce();
+    });
+    // 保存の途中で開き直す。
+    const loaded = await loadBeatTextById(SCENE, "a");
+    finish();
+    await pending;
+
+    expect(loaded?.text).toBe("A2");
+    expect(loaded?.before.content[0]?.text).toBe("A");
   });
 
   it("R-14：別窓の最新の列に手元の追加分を順に足し、Grid の追加を DB の版と束縛で書く", async () => {

@@ -1,11 +1,12 @@
 import {
-  unplacedBeatWholeListReplacements,
+  isUnplacedBeatListReplacedSince,
+  unplacedBeatListMark,
   useUnplacedBeatsStore,
 } from "./unplacedBeatsStore";
-import type { UnplacedBeat } from "./unplacedBeatsStore";
+import type { UnplacedBeat, UnplacedBeatListMark } from "./unplacedBeatsStore";
 import { saveSceneBeatsOnly, loadSceneFull } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { runGridBeatMutation } from "./gridBeatMutationQueue";
+import { runGridBeatMutation, withBeatWriting } from "./gridBeatMutationQueue";
 import { handOffSceneVersion } from "../sceneVersionHandoff";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import { applyBeatOperation, type BeatOperation } from "./applyBeatOperation";
@@ -120,28 +121,32 @@ export async function saveUnplacedBeatDraftFromGrid(
     const before = shownRow ?? getConfirmedGridBeat(sceneId, beatId);
     if (!trimmed) {
       if (!before) return;
-      await commitGridBeatChange(sceneId, beatId, {
-        kind: "delete",
-        before,
-      });
+      await withBeatWriting(sceneId, beatId, () =>
+        commitGridBeatChange(sceneId, beatId, {
+          kind: "delete",
+          before,
+        }),
+      );
       return;
     }
     const content: UnplacedBeat["content"] = [{ type: "text", text: trimmed }];
-    await commitGridBeatChange(
-      sceneId,
-      beatId,
-      before
-        ? { kind: "edit", before, content }
-        : {
-            kind: "add",
-            beat: {
-              id: beatId,
-              beatType: "free",
-              pov: null,
-              collapsed: false,
-              content,
+    await withBeatWriting(sceneId, beatId, () =>
+      commitGridBeatChange(
+        sceneId,
+        beatId,
+        before
+          ? { kind: "edit", before, content }
+          : {
+              kind: "add",
+              beat: {
+                id: beatId,
+                beatType: "free",
+                pov: null,
+                collapsed: false,
+                content,
+              },
             },
-          },
+      ),
     );
   });
 }
@@ -228,7 +233,7 @@ export async function commitGridBeatChange(
   const prevIndex = shown.findIndex((beat) => beat.id === beatId);
   const prevRow = prevIndex < 0 ? undefined : shown[prevIndex];
   showGridBeatChange(sceneId, beatId, op);
-  const replacementsWhenShown = unplacedBeatWholeListReplacements();
+  const listMarkWhenShown = unplacedBeatListMark(sceneId);
   const shownRows = useUnplacedBeatsStore.getState().getBeats(sceneId);
   const shownRow = shownRows.find((beat) => beat.id === beatId);
   const shownDoc = beatDocOf(shownRows);
@@ -243,7 +248,14 @@ export async function commitGridBeatChange(
         expectedTarget: target.expectedTarget,
       });
     } catch (error) {
-      revertGridBeatChange(sceneId, beatId, prevRow, prevIndex, shownRow);
+      revertGridBeatChange(
+        sceneId,
+        beatId,
+        prevRow,
+        prevIndex,
+        shownRow,
+        listMarkWhenShown,
+      );
       throw error;
     }
   }
@@ -268,11 +280,11 @@ export async function commitGridBeatChange(
   } else if (
     saved &&
     shownDoc === nextDoc &&
-    unplacedBeatWholeListReplacements() === replacementsWhenShown
+    !isUnplacedBeatListReplacedSince(sceneId, listMarkWhenShown)
   ) {
     // 書いている間に中央が行単位の編集（追加・編集・削除・並べ替え）をしただけなら、置き場には触らず、
     // 基点と版を保存した内容へ進める。置き場の編集は未保存の変更として残り、次の書込みで運ばれる。
-    // 表示した列が保存した列と違う時（別窓の変更を運んだ時）と、置き場を丸ごと入れ替えた時は進めない。
+    // 表示した列が保存した列と違う時（別窓の変更を運んだ時）と、この場面の置き場を丸ごと入れ替えた時は進めない。
     recordUnplacedBeatBasis(sceneId, saved.contentVersion, nextDoc);
     handOffSceneVersion(sceneId, {
       from: target.version,
@@ -327,15 +339,19 @@ function revertGridBeatChange(
   prevRow: UnplacedBeat | undefined,
   prevIndex: number,
   shownRow: UnplacedBeat | undefined,
+  listMark: UnplacedBeatListMark,
 ): void {
   const store = useUnplacedBeatsStore.getState();
   const current: UnplacedBeat[] | undefined = store.sceneBeats[sceneId];
   // 作品の切替で置き場を消した後は、戻す先が無い。
   if (!current || (!prevRow && !shownRow)) return;
   const at = current.findIndex((beat) => beat.id === beatId);
+  // 表示した行（追加・編集）は、表示した時の内容のままかで決める。消した行（削除）は、行が無いままで、
+  // 表示の後にこの場面の置き場が丸ごと入れ替わっていない時だけ戻す。入れ替わっていれば、別の窓の列を
+  // そのまま残し、表示だけを読み直す（消した行を戻すと、別の窓が消した行が復活する）。
   const unchanged = shownRow
     ? at >= 0 && JSON.stringify(current[at]) === JSON.stringify(shownRow)
-    : at < 0;
+    : at < 0 && !isUnplacedBeatListReplacedSince(sceneId, listMark);
   if (!unchanged) {
     // load は購読先に通知しない。置き場に書き戻さず、仮表示だけを読み直した列に合わせる。
     refreshPreview(sceneId, current);

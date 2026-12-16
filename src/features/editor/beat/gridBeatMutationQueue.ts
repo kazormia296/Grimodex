@@ -85,6 +85,35 @@ export function runGridBeatMutation<T>(
   return run;
 }
 
+/** 書込みが進んでいる番号（場面と番号の組）の数。表示に未確定の変更が入る間だけ数える。 */
+const writingBeats = new Map<string, number>();
+
+function writingKey(sceneId: string, beatId: string): string {
+  return `${sceneId}\u0000${beatId}`;
+}
+
+/** Grid がこの番号の行を書いている間は true（読込みは表示の行ではなく基点の行を返す）。 */
+export function isBeatWriting(sceneId: string, beatId: string): boolean {
+  return writingBeats.has(writingKey(sceneId, beatId));
+}
+
+/** この番号の書込みを、書込みの間の印で包む。印は書き終わるまで外れない。 */
+export async function withBeatWriting<T>(
+  sceneId: string,
+  beatId: string,
+  write: () => Promise<T>,
+): Promise<T> {
+  const key = writingKey(sceneId, beatId);
+  writingBeats.set(key, (writingBeats.get(key) ?? 0) + 1);
+  try {
+    return await write();
+  } finally {
+    const count = (writingBeats.get(key) ?? 1) - 1;
+    if (count > 0) writingBeats.set(key, count);
+    else writingBeats.delete(key);
+  }
+}
+
 /** Grid がこの場面の置き場と DB を書いている間は true。 */
 export function isGridBeatMutationRunning(sceneId: string): boolean {
   return sceneTails.has(sceneId);
