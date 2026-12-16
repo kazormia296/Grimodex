@@ -371,6 +371,57 @@ describe("Grid の追加・編集の書込みの基点（W10a-1）", () => {
     expect(storeTexts()).toEqual(["A手元", "C"]);
   });
 
+  it("R-16：削除の書込みが拒まれても、書込みの間に置き場が別の窓の列で丸ごと入れ替わっていたら、消した行を戻さず表示だけ読み直す", async () => {
+    setDb([beat("a", "A"), beat("b", "B"), beat("c", "C")]);
+    await prepareUnplacedBeatsForGrid(SCENE);
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(saveSceneBeatsOnly).mockImplementationOnce(async () => {
+      await gate;
+      throw new Error("disk full");
+    });
+
+    const pending = saveUnplacedBeatDraftFromGrid(SCENE, "b", "");
+    await vi.waitFor(() => {
+      expect(vi.mocked(saveSceneBeatsOnly)).toHaveBeenCalledOnce();
+    });
+    // 書込みの間に、置き場を別の窓の列（B は無い）で丸ごと入れ替える。
+    setLoadedBeats(SCENE, [beat("a", "A"), beat("c", "C")]);
+    finish();
+    await expect(pending).rejects.toThrow("disk full");
+
+    // 別の窓の列に、消した B を戻さない。DB も変えない。
+    expect(storeTexts()).toEqual(["A", "C"]);
+    expect(dbTexts()).toEqual(["A", "B", "C"]);
+  });
+
+  it("R-16（並べ替え）：削除の書込みが拒まれ、書込みの間に並べ替えだけが入っていたら、並べ替えを残して消した行を戻す", async () => {
+    setDb([beat("a", "A"), beat("b", "B"), beat("c", "C")]);
+    await prepareUnplacedBeatsForGrid(SCENE);
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(saveSceneBeatsOnly).mockImplementationOnce(async () => {
+      await gate;
+      throw new Error("disk full");
+    });
+
+    const pending = saveUnplacedBeatDraftFromGrid(SCENE, "b", "");
+    await vi.waitFor(() => {
+      expect(vi.mocked(saveSceneBeatsOnly)).toHaveBeenCalledOnce();
+    });
+    // 書込みの間に、利用者が置き場の行を並べ替える（列の入れ替えではない）。
+    useUnplacedBeatsStore.getState().reorder(SCENE, 0, 1);
+    finish();
+    await expect(pending).rejects.toThrow("disk full");
+
+    expect(storeTexts()).toEqual(["C", "B", "A"]);
+    expect(dbTexts()).toEqual(["A", "B", "C"]);
+  });
+
   it("R-14：別窓の最新の列に手元の追加分を順に足し、Grid の追加を DB の版と束縛で書く", async () => {
     const a = beat("a", "A");
     const first = beat("first", "手元1");

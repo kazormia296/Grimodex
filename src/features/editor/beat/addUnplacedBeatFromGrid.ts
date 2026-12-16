@@ -3,7 +3,7 @@ import {
   unplacedBeatListMark,
   useUnplacedBeatsStore,
 } from "./unplacedBeatsStore";
-import type { UnplacedBeat } from "./unplacedBeatsStore";
+import type { UnplacedBeat, UnplacedBeatListMark } from "./unplacedBeatsStore";
 import { saveSceneBeatsOnly, loadSceneFull } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { runGridBeatMutation } from "./gridBeatMutationQueue";
@@ -244,7 +244,14 @@ export async function commitGridBeatChange(
         expectedTarget: target.expectedTarget,
       });
     } catch (error) {
-      revertGridBeatChange(sceneId, beatId, prevRow, prevIndex, shownRow);
+      revertGridBeatChange(
+        sceneId,
+        beatId,
+        prevRow,
+        prevIndex,
+        shownRow,
+        listMarkWhenShown,
+      );
       throw error;
     }
   }
@@ -328,15 +335,19 @@ function revertGridBeatChange(
   prevRow: UnplacedBeat | undefined,
   prevIndex: number,
   shownRow: UnplacedBeat | undefined,
+  listMark: UnplacedBeatListMark,
 ): void {
   const store = useUnplacedBeatsStore.getState();
   const current: UnplacedBeat[] | undefined = store.sceneBeats[sceneId];
   // 作品の切替で置き場を消した後は、戻す先が無い。
   if (!current || (!prevRow && !shownRow)) return;
   const at = current.findIndex((beat) => beat.id === beatId);
+  // 表示した行（追加・編集）は、表示した時の内容のままかで決める。消した行（削除）は、行が無いままで、
+  // 表示の後にこの場面の置き場が丸ごと入れ替わっていない時だけ戻す。入れ替わっていれば、別の窓の列を
+  // そのまま残し、表示だけを読み直す（消した行を戻すと、別の窓が消した行が復活する）。
   const unchanged = shownRow
     ? at >= 0 && JSON.stringify(current[at]) === JSON.stringify(shownRow)
-    : at < 0;
+    : at < 0 && !isUnplacedBeatListReplacedSince(sceneId, listMark);
   if (!unchanged) {
     // load は購読先に通知しない。置き場に書き戻さず、仮表示だけを読み直した列に合わせる。
     refreshPreview(sceneId, current);
