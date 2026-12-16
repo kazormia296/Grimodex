@@ -33,6 +33,7 @@ use super::nir1_entity_relation::{
     NIR1_ENTITY_RELATION_REVISION_ORIGIN, NIR1_ENTITY_RELATION_SET_KIND,
 };
 use super::nir1_entity_relation_index::GraphWorkControl;
+use super::phase_operations::ensure_patch_phase_in_project;
 use super::publish_runtime::publish_complete_runless_freshness_in_tx;
 use super::restore_rebuild::evaluate_edge_from_db;
 use super::semantic_epoch::get_current_epoch;
@@ -5732,6 +5733,11 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
         payload.expected_current_revision_id,
         current_revision_id
     );
+    ensure_patch_phase_in_project(
+        conn,
+        &payload.project_id,
+        payload.payload_json.get("compiledOperation"),
+    )?;
     if set_kind == CHRONICLE_PROPOSAL_SET_KIND {
         // The Event lookups read the stored JSON through SQLite, so compare what they
         // read: the JSON type and the `json_extract` value, which keeps object key

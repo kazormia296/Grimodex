@@ -79,6 +79,26 @@ pub(crate) fn parse_phase_patch_payload(payload: &Value) -> anyhow::Result<Codex
         .map_err(|err| anyhow::anyhow!("invalid codex.phase.patch payload: {err}"))
 }
 
+pub(crate) fn ensure_patch_phase_in_project(
+    conn: &Connection,
+    project_id: &str,
+    compiled: Option<&Value>,
+) -> anyhow::Result<()> {
+    let Some(compiled) = compiled.filter(|op| op["kind"] == OP_KIND_PHASE_PATCH) else {
+        return Ok(());
+    };
+    let phase_id = parse_phase_patch_payload(&compiled["payload"])?.phase_id;
+    let outside_project: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM codex_entry_phases AS p
+          JOIN codex_entries AS e ON e.id = p.entry_id
+         WHERE p.id = ?1 AND e.project_id <> ?2",
+        params![phase_id, project_id],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(outside_project == 0, "codex phase '{phase_id}' not found");
+    Ok(())
+}
+
 fn resolve_entry_id(
     entry_id: Option<&str>,
     narrative_entity_id: Option<&str>,
