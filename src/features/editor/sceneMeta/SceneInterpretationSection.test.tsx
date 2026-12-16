@@ -2410,7 +2410,9 @@ describe("SceneInterpretationSection — 年表の候補の行（U4a）", () => 
       />,
     );
     expect(await screen.findByText("教室の朝")).toBeInTheDocument();
-    expect(listEvents).toHaveBeenCalledTimes(2);
+    // The second listEvents call is started by an effect. Read the count with
+    // waitFor, so the assertion does not depend on when that effect runs.
+    await waitFor(() => expect(listEvents).toHaveBeenCalledTimes(2));
   });
 
   it("drops a chronicle read that finishes after a reload changed the candidates", async () => {
@@ -2538,7 +2540,7 @@ describe("SceneInterpretationSection — 年表の候補の行（U4a）", () => 
     });
     expect(await screen.findByText("転入生の到着")).toBeInTheDocument();
     expect(screen.queryByText("転校生の到着")).not.toBeInTheDocument();
-    expect(listEvents).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(listEvents).toHaveBeenCalledTimes(2));
     expect(listEvents).toHaveBeenLastCalledWith("proj");
   });
 
