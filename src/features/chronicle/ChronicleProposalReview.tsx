@@ -334,7 +334,8 @@ export function ChronicleProposalReview({
   const [sameOutcome, setSameOutcome] = useState<SameBatchOutcome | null>(null);
   // U4d: the "前と同じ扱いにする" targets. The count, the press and the re-read use
   // this one list, so the number shown is the number that can be written (問383).
-  // A card that needs a reload is not a target until it is reloaded (the card's rule).
+  // A card whose last result for this proposal is stale or failed is not a target until it
+  // is reloaded or answered again.
   const sameBatchItems = useMemo((): readonly SameBatchItem[] => {
     if (!boundToStore || !storeProjection) return [];
     const { projectId, runId, proposalSetId } = storeProjection;
@@ -350,10 +351,7 @@ export function ChronicleProposalReview({
           : previous;
       const duplicate =
         result?.kind === "duplicate-review-required" && matches ? result : null;
-      const reload =
-        result?.kind === "stale" ||
-        (result?.kind === "failed" && result.retry === "reload");
-      if (reload) return [];
+      if (result?.kind === "stale" || result?.kind === "failed") return [];
       const rows = candidateRowsFor(proposal, eventTitles);
       const eventId = sameAsBeforeEventId({
         unapplied: proposal.application === null,
@@ -809,9 +807,11 @@ export function ChronicleProposalReview({
       ) {
         return { kind: "stale", ref: item.ref };
       }
-      return item.action.kind === "resolve"
+      // Awaited inside the try, so a rejected write reaches the catch as a failed result
+      // (the same as handleCardAction) instead of stopping the batch.
+      return await (item.action.kind === "resolve"
         ? duplicateAnswer(item.action)
-        : candidatesAnswer(item.action);
+        : candidatesAnswer(item.action));
     } catch {
       return {
         kind: "failed",
@@ -841,6 +841,9 @@ export function ChronicleProposalReview({
       const counts = { written: 0, stale: 0, failed: 0 };
       for (const item of items) {
         if (!isCurrent()) return;
+        // The screen is gone: write no more (the approved batch stops the same way).
+        // The last re-read below still runs while the project is the same.
+        if (!canReport()) break;
         const result = await answerSameItem(item);
         if (result.kind === "decision-recorded") counts.written += 1;
         else if (result.kind === "failed") counts.failed += 1;

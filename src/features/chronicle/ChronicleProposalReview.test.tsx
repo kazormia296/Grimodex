@@ -2598,7 +2598,7 @@ describe("ChronicleProposalReview: same as before (U4d)", () => {
   }
 
   // Targets: proposal-1 (one "same" answer), proposal-5 (approved, the same answer
-  // is the second candidate in the list), proposal-6 (title-matched, the duplicate entry).
+  // is the first of its two candidates), proposal-6 (title-matched, the duplicate entry).
   const target1 = asSame("proposal-1", [
     { eventId: "event-10", reasons: ["same-title", "previously-same"] },
   ]);
@@ -2744,9 +2744,12 @@ describe("ChronicleProposalReview: same as before (U4d)", () => {
       ["event-10"],
       "event-10",
     );
-    expect(screen.getByTestId("chronicle-same-batch-result")).toHaveTextContent(
+    const result = screen.getByTestId("chronicle-same-batch-result");
+    expect(result).toHaveTextContent(
       "3 件を、前と同じ扱いにして年表に入れずに片づけました。",
     );
+    expect(result).not.toHaveTextContent("状態が変化");
+    expect(result).not.toHaveTextContent("失敗しました");
   });
 
   it("writes nothing for a target whose 'same' answer is gone at the re-read", async () => {
@@ -2863,6 +2866,9 @@ describe("ChronicleProposalReview: same as before (U4d)", () => {
     expect(
       screen.getByRole("button", { name: "前と同じ扱いにする（1件）" }),
     ).toBeDisabled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "前と同じ扱いにする（1件）" }),
+    );
     finish({
       kind: "decision-recorded",
       ref,
@@ -2871,5 +2877,296 @@ describe("ChronicleProposalReview: same as before (U4d)", () => {
     });
     await settle();
     expect(candidatesMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("counts a write that rejects as failed, and goes on to the next target", async () => {
+    liveHints({
+      "proposal-1": target1.existingEvents ?? [],
+      "proposal-5": target5.existingEvents ?? [],
+      "proposal-6": [],
+    });
+    candidatesMock.mockImplementation(async (actionRef: typeof ref) => {
+      if (actionRef.proposalId === "proposal-1") throw new Error("NEX_DOWN");
+      return {
+        kind: "decision-recorded",
+        ref: actionRef,
+        decision: "rejected",
+        applied: false,
+      };
+    });
+    openReview([target1, target5, target6]);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "前と同じ扱いにする（3件）" }),
+    );
+    await settle();
+    expect(candidatesMock).toHaveBeenCalledTimes(2);
+    expect(decideDuplicateMock).not.toHaveBeenCalled();
+    const result = screen.getByTestId("chronicle-same-batch-result");
+    expect(result).toHaveTextContent(
+      "1 件を、前と同じ扱いにして年表に入れずに片づけました。",
+    );
+    expect(result).toHaveTextContent("1 件は提案の状態が変化");
+    expect(result).toHaveTextContent(
+      "1 件は、前と同じ扱いの記録に失敗しました。",
+    );
+  });
+
+  it("writes no more once the screen is gone, and still re-reads the list", async () => {
+    const pending: Array<{
+      actionRef: typeof ref;
+      resolve: (result: ChronicleProposalActionResult) => void;
+    }> = [];
+    // Only the first write waits; a later write (which the code must not make) answers at
+    // once, so a broken build fails this test and does not leave a write pending for the rest.
+    candidatesMock.mockImplementation((actionRef: typeof ref) => {
+      if (pending.length > 0) {
+        return Promise.resolve({
+          kind: "decision-recorded",
+          ref: actionRef,
+          decision: "rejected",
+          applied: false,
+        });
+      }
+      return new Promise<ChronicleProposalActionResult>((resolve) => {
+        pending.push({ actionRef, resolve });
+      });
+    });
+    liveFrom(target1, target5);
+    const view = openReview([target1, target5]);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "前と同じ扱いにする（2件）" }),
+    );
+    await waitFor(() => expect(pending).toHaveLength(1));
+    view.unmount();
+    pending[0].resolve({
+      kind: "decision-recorded",
+      ref: pending[0].actionRef,
+      decision: "rejected",
+      applied: false,
+    });
+    await settle();
+    expect(candidatesMock).toHaveBeenCalledTimes(1);
+    expect(refreshReviewMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["skip-as-same", "create-as-new"] as const)(
+    "does not write a target whose answer on this revision is already %s",
+    async (choice) => {
+      targetMock.mockImplementation(
+        async (actionRef: { proposalId: string }) => ({
+          kind: "target",
+          target: {
+            proposal: {
+              application: null,
+              latestDecision: {
+                proposalId: actionRef.proposalId,
+                revisionId: `rev-${actionRef.proposalId}`,
+                decisionJson: { probableDuplicateChoice: choice },
+              },
+              existingEvents: target1.existingEvents ?? [],
+            },
+          },
+        }),
+      );
+      openReview([target1]);
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "前と同じ扱いにする（1件）",
+        }),
+      );
+      await settle();
+      expect(candidatesMock).not.toHaveBeenCalled();
+      expect(
+        screen.getByTestId("chronicle-same-batch-result"),
+      ).toHaveTextContent("1 件は提案の状態が変化");
+    },
+  );
+
+  it("ignores an answer that belongs to another revision of the proposal", async () => {
+    targetMock.mockImplementation(
+      async (actionRef: { proposalId: string }) => ({
+        kind: "target",
+        target: {
+          proposal: {
+            application: null,
+            latestDecision: {
+              proposalId: actionRef.proposalId,
+              revisionId: "rev-older",
+              decisionJson: { probableDuplicateChoice: "create-as-new" },
+            },
+            existingEvents: target1.existingEvents ?? [],
+          },
+        },
+      }),
+    );
+    openReview([target1]);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "前と同じ扱いにする（1件）" }),
+    );
+    await settle();
+    expect(candidatesMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ proposalId: "proposal-1" }),
+      "skip-as-same",
+      ["event-10"],
+      "event-10",
+    );
+  });
+
+  it("does not write a target that Native reports as applied at the re-read", async () => {
+    targetMock.mockImplementation(async () => ({
+      kind: "target",
+      target: {
+        proposal: {
+          application: { commitId: "commit-1" },
+          latestDecision: null,
+          existingEvents: target1.existingEvents ?? [],
+        },
+      },
+    }));
+    openReview([target1]);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "前と同じ扱いにする（1件）" }),
+    );
+    await settle();
+    expect(candidatesMock).not.toHaveBeenCalled();
+    expect(screen.getByTestId("chronicle-same-batch-result")).toHaveTextContent(
+      "1 件は提案の状態が変化",
+    );
+  });
+
+  it.each(["approve", "record-decision", "reload"] as const)(
+    "does not count a card whose failed answer still stands (retry: %s)",
+    async (retry) => {
+      candidatesMock.mockResolvedValueOnce({
+        kind: "failed",
+        ref: { ...ref, proposalId: "proposal-1", revisionId: "rev-proposal-1" },
+        stage: "decision",
+        code: "UNKNOWN",
+        applied: false,
+        approvalRecorded: false,
+        retry,
+        evidenceChanged: false,
+        changedSceneIds: [],
+      });
+      liveFrom(target1);
+      openReview([target1]);
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "前と同じ扱いにする（1件）",
+        }),
+      );
+      await settle();
+      expect(
+        screen.getByRole("button", { name: "前と同じ扱いにする（0件）" }),
+      ).toBeDisabled();
+    },
+  );
+
+  it("does not count a card that needs a reload after its answer was stale", async () => {
+    candidatesMock.mockResolvedValueOnce({
+      kind: "stale",
+      ref: { ...ref, proposalId: "proposal-1", revisionId: "rev-proposal-1" },
+    });
+    liveFrom(target1);
+    openReview([target1]);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "前と同じ扱いにする（1件）" }),
+    );
+    await settle();
+    expect(
+      screen.getByRole("button", { name: "前と同じ扱いにする（0件）" }),
+    ).toBeDisabled();
+  });
+
+  it("answers an approved title-matched card through the duplicate entry, with approval recorded", async () => {
+    const approved = {
+      ...titleMatchedBy("proposal-8", [
+        { eventId: "event-10", reasons: ["same-title", "previously-same"] },
+      ]),
+      status: "approved" as const,
+    };
+    liveFrom(approved);
+    openReview([approved]);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "前と同じ扱いにする（1件）" }),
+    );
+    await settle();
+    expect(decideDuplicateMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        origin: "review",
+        approvalRecorded: true,
+        ref: expect.objectContaining({ proposalId: "proposal-8" }),
+      }),
+      "skip-as-same",
+      ["event-10"],
+      "event-10",
+    );
+  });
+
+  it("answers a card that holds an apply duplicate result through that result", async () => {
+    const approved = {
+      ...titleMatchedBy("proposal-8", [
+        { eventId: "event-10", reasons: ["same-title", "previously-same"] },
+      ]),
+      status: "approved" as const,
+    };
+    liveFrom(approved);
+    openReview([approved]);
+    const duplicate = {
+      kind: "duplicate-review-required",
+      ref: { ...ref, proposalId: "proposal-8", revisionId: "rev-proposal-8" },
+      origin: "apply",
+      approvalRecorded: true,
+      applied: false,
+    } as const;
+    retryApplyMock.mockResolvedValueOnce(duplicate);
+    fireEvent.click(screen.getByRole("button", { name: "年表に入れる" }));
+    await settle();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "前と同じ扱いにする（1件）" }),
+    );
+    await settle();
+    expect(decideDuplicateMock).toHaveBeenCalledExactlyOnceWith(
+      duplicate,
+      "skip-as-same",
+      ["event-10"],
+      "event-10",
+    );
+  });
+
+  it("says the list could not be re-read when the last re-read fails", async () => {
+    liveFrom(target1);
+    openReview([target1]);
+    refreshReviewMock.mockResolvedValueOnce("failed");
+    fireEvent.click(
+      await screen.findByRole("button", { name: "前と同じ扱いにする（1件）" }),
+    );
+    await settle();
+    expect(screen.getByTestId("chronicle-same-batch-result")).toHaveTextContent(
+      "一覧を読み直せませんでした。表示が古い可能性があります。年表を開き直してください。",
+    );
+  });
+
+  it("shows no target for a proposal that already has an application", async () => {
+    openReview([
+      asSame(
+        "proposal-9",
+        [{ eventId: "event-10", reasons: ["previously-same"] }],
+        {
+          application: {
+            commitId: "commit-1",
+            revisionId: "rev-1",
+            appliedEntityKind: "event",
+            appliedEntityId: "event-12",
+            createdAt: "2026-12-15T00:00:00Z",
+            applicationKind: "normal",
+            compensatesApplicationId: null,
+          },
+        },
+      ),
+    ]);
+    expect(
+      await screen.findByRole("button", { name: "前と同じ扱いにする（0件）" }),
+    ).toBeDisabled();
   });
 });
