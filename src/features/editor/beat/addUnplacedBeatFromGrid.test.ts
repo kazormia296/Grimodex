@@ -24,6 +24,7 @@ vi.mock("./loadBeatOperationTarget", () => ({
 import { loadSceneFull, saveSceneBeatsOnly } from "@/features/tree/api";
 import {
   addUnplacedBeatFromGrid,
+  GridBeatWriteRejected,
   prepareUnplacedBeatsForGrid,
 } from "./addUnplacedBeatFromGrid";
 import { loadBeatOperationTarget } from "./loadBeatOperationTarget";
@@ -192,6 +193,24 @@ describe("addUnplacedBeatFromGrid", () => {
     const beats = useUnplacedBeatsStore.getState().getBeats("s1");
     expect(beats).toHaveLength(1);
     expect(beats[0].id).toBe("b-existing");
+  });
+
+  it("拒まれた書込みは GridBeatWriteRejected になり、理由を reason で取れる（文言は従来どおり）", async () => {
+    mockLoadBeatOperationTarget.mockResolvedValueOnce({
+      status: "rejected",
+      reason: "missing-binding",
+    } as unknown as Awaited<ReturnType<typeof loadBeatOperationTarget>>);
+
+    const error = await addUnplacedBeatFromGrid("s1", "拒まれる").then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(error).toBeInstanceOf(GridBeatWriteRejected);
+    expect((error as GridBeatWriteRejected).reason).toBe("missing-binding");
+    expect((error as Error).message).toBe(
+      "Grid Beat write is rejected: missing-binding",
+    );
   });
 
   it("DB 書き込み失敗時は版引継ぎを通知しない", async () => {
