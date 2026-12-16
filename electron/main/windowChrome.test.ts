@@ -10,7 +10,9 @@ import {
   applicationMenuPolicy,
   buildMainWindowOptions,
   CLOSE_VETO_TIMEOUT_MS,
+  type CloseVetoMark,
   createCloseVetoController,
+  formatCloseVetoMark,
   MAIN_WINDOW_DEFAULTS,
   TRAFFIC_LIGHT_POSITION,
 } from "./windowChrome.js";
@@ -162,6 +164,9 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
   let forceClose: ReturnType<typeof vi.fn>;
   let controller: CloseVetoController;
   const confirm = vi.fn(async () => false);
+  const canIssue = vi.fn(() => true);
+  const mark = vi.fn<(m: CloseVetoMark) => void>();
+  const marks = () => mark.mock.calls.map(([m]) => m);
   function reply(veto = false) {
     controller.onReply({ ...requestClose.mock.calls.at(-1)![0], veto });
   }
@@ -173,8 +178,9 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
     controller = createCloseVetoController({
       requestClose: requestClose as () => void,
       issue: forceClose as () => void,
-      canIssue: () => true,
+      canIssue: canIssue.mockReset(),
       confirm: confirm.mockClear(),
+      mark: mark.mockReset(),
     });
   });
 
@@ -477,4 +483,191 @@ describe("createCloseVetoController (§6.4 close veto プロトコル)", () => {
     await vi.advanceTimersByTimeAsync(1500);
     expect(forceClose).toHaveBeenCalledExactlyOnceWith("force");
   });
+
+  describe("close veto の診断の印", () => {
+    afterEach(() => {
+      for (const m of marks()) {
+        expect(formatCloseVetoMark(m)).not.toMatch(
+          /\b(?:errors?|exceptions?|failed|failure|fatal|panic(?:ked)?|crash(?:ed)?|uncaught|unhandled|EACCES|EADDRINUSE|ECONNREFUSED|ENOENT|ENOMEM|EPERM|ETIMEDOUT)\b/i,
+        );
+      }
+    });
+
+    it.each([false, true])("保存から発行までの経過（破棄 %s）", (discard) => {
+      controller.setHandlerRegistered(true);
+      controller.onCloseEvent();
+      const { requestId } = requestClose.mock.calls[0][0];
+      vi.advanceTimersByTime(20);
+      reply();
+      reply();
+      vi.advanceTimersByTime(30);
+      controller.control({ requestId, phase: "continue", discard });
+      forceClose.mockImplementationOnce(() => controller.onCloseEvent());
+      reply();
+      const action = discard ? "discard" : "close";
+      expect(forceClose).toHaveBeenCalledExactlyOnceWith(action);
+      expect(marks()).toEqual([
+        { event: "saving", requestId, elapsedMs: 20 },
+        { event: "final-sent", requestId, phase: "final", elapsedMs: 50 },
+        { event: "issued", requestId, action, elapsedMs: 50 },
+      ]);
+    });
+
+    it("無応答で待つときは確認前の段を残し、発行せず取り消す", async () => {
+      controller.setHandlerRegistered(true);
+      controller.onCloseEvent();
+      const { requestId } = requestClose.mock.calls[0][0];
+      const timing = { requestId, elapsedMs: CLOSE_VETO_TIMEOUT_MS };
+      await vi.advanceTimersByTimeAsync(CLOSE_VETO_TIMEOUT_MS);
+      expect(marks()).toEqual([
+        { event: "ask", ...timing, phase: "request", cause: "timer" },
+        { event: "dialog-open", ...timing },
+        { event: "dialog-answer", ...timing, choice: "wait" },
+        { event: "cancel", ...timing, phase: "request" },
+      ]);
+      expect(forceClose).not.toHaveBeenCalled();
+    });
+
+    it("未登録でも確認で閉じる選択と強制発行を区別する", async () => {
+      confirm.mockResolvedValueOnce(true);
+      controller.onCloseEvent();
+      await vi.advanceTimersByTimeAsync(CLOSE_VETO_TIMEOUT_MS);
+      expect(marks()).toMatchObject([
+        { event: "request-skipped", reason: "unregistered" },
+        { event: "ask", phase: "request", cause: "timer" },
+        { event: "dialog-open" },
+        { event: "dialog-answer", choice: "close-anyway" },
+        { event: "issued", action: "force" },
+      ]);
+      expect(forceClose).toHaveBeenCalledExactlyOnceWith("force");
+    });
+
+    it("確認中は同じ番号の返事だけを遅着として記し、採用しない", async () => {
+      controller.setHandlerRegistered(true);
+      controller.onCloseEvent();
+      reply();
+      const { requestId } = requestClose.mock.calls[0][0];
+      controller.setUnresponsive(true);
+      controller.onReply({
+        requestId: requestId + 1,
+        phase: "request",
+        veto: false,
+      });
+      reply();
+      await Promise.resolve();
+      expect(marks()).toMatchObject([
+        { event: "ask", phase: "continue", cause: "unresponsive" },
+        { event: "dialog-open" },
+        { event: "reply-late", requestId, phase: "continue" },
+        { event: "dialog-answer", choice: "wait" },
+        { event: "cancel", phase: "continue" },
+      ]);
+      expect(forceClose).not.toHaveBeenCalled();
+    });
+
+    it("要求時に発行不可で確認もできなければ、例外の内容は記さない", async () => {
+      canIssue.mockReturnValue(false);
+      confirm.mockRejectedValueOnce(new Error("private"));
+      controller.onCloseEvent();
+      await vi.advanceTimersByTimeAsync(CLOSE_VETO_TIMEOUT_MS);
+      expect(marks()).toMatchObject([
+        { event: "ask", phase: "request", cause: "unavailable" },
+        { event: "dialog-open" },
+        { event: "dialog-answer", choice: "unavailable" },
+        { event: "cancel", phase: "request" },
+      ]);
+      expect(JSON.stringify(marks())).not.toContain("private");
+      expect(forceClose).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])("取消前に理由を記す（veto %s）", (veto) => {
+      controller.setHandlerRegistered(true);
+      controller.onCloseEvent();
+      canIssue.mockReturnValue(false);
+      reply(veto);
+      const reason = veto ? "veto" : "cannot-issue";
+      expect(marks()).toMatchObject([
+        { event: "reply-vetoed", phase: "request", reason },
+        { event: "cancel", phase: "request" },
+      ]);
+      expect(forceClose).not.toHaveBeenCalled();
+    });
+
+    it("保存中の再照会は返事で数え直さず、10 回のうち 1・10 回目だけ記す", () => {
+      controller.setHandlerRegistered(true);
+      controller.onCloseEvent();
+      reply();
+      reply();
+      for (let n = 0; n < 10; n++) {
+        vi.advanceTimersByTime(CLOSE_VETO_TIMEOUT_MS);
+        reply();
+      }
+      expect(requestClose).toHaveBeenCalledTimes(12);
+      expect(marks()).toMatchObject([
+        { event: "saving" },
+        { event: "probe", probe: 1, elapsedMs: 1500 },
+        { event: "probe", probe: 10, elapsedMs: 15000 },
+      ]);
+    });
+
+    it("採らない control は cancel 以外で理由を区別する", () => {
+      controller.setHandlerRegistered(true);
+      const control = (requestId: number) =>
+        controller.control({ requestId, phase: "continue", discard: true });
+      controller.control({ requestId: 1, phase: "cancel" });
+      control(1);
+      controller.onCloseEvent();
+      const { requestId } = requestClose.mock.calls[0][0];
+      control(requestId + 1);
+      control(requestId);
+      reply();
+      reply();
+      canIssue.mockReturnValueOnce(false);
+      control(requestId);
+      control(requestId);
+      reply();
+      control(requestId);
+      const ignored = marks().filter((m) => m.event === "control-ignored");
+      expect(ignored).toMatchObject([
+        { requestId: 1, reason: "no-request" },
+        { requestId: requestId + 1, reason: "stale" },
+        { requestId, reason: "not-saving" },
+        { requestId, reason: "cannot-issue" },
+        { requestId, reason: "issued" },
+      ]);
+    });
+
+    it("印が例外を投げても確認と発行を妨げない", async () => {
+      mark.mockImplementation(() => {
+        throw Error();
+      });
+      confirm.mockResolvedValueOnce(true);
+      controller.setUnresponsive(true);
+      controller.onCloseEvent();
+      await Promise.resolve();
+      expect(marks()[0]).toMatchObject({ event: "ask", cause: "unresponsive" });
+      expect(forceClose).toHaveBeenCalledExactlyOnceWith("force");
+    });
+  });
+});
+
+it("formatCloseVetoMark は値のある指定キーだけを決まった順で 1 行にする", () => {
+  const input = {
+    elapsedMs: 0,
+    probe: 10,
+    action: "force",
+    choice: "close-anyway",
+    reason: "cannot-issue",
+    cause: "timer",
+    phase: "request",
+    requestId: 3,
+    event: "ask",
+    extra: "failed",
+  } as const;
+  expect(formatCloseVetoMark(input)).toBe(
+    "[close-veto] event=ask requestId=3 phase=request cause=timer reason=cannot-issue choice=close-anyway action=force probe=10 elapsedMs=0",
+  );
+  expect(formatCloseVetoMark({ event: "dialog-open" })).toBe(
+    "[close-veto] event=dialog-open",
+  );
 });

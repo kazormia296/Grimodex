@@ -27,6 +27,7 @@ import {
   buildPanelUrl,
   buildPanelWindowOptions,
   createCloseVetoController,
+  formatCloseVetoMark,
   isValidPanelLabel,
   PANEL_WINDOW_LABEL_PREFIX,
 } from "./windowChrome.js";
@@ -244,6 +245,13 @@ function attachWindowChrome(
   let forced = false;
   let passedClose: Electron.Event | undefined;
   const controller = createCloseVetoController({
+    mark: (m) => {
+      try {
+        console.warn(formatCloseVetoMark(m));
+      } catch {
+        // 印は診断だけ。
+      }
+    },
     canIssue() {
       try {
         return (
