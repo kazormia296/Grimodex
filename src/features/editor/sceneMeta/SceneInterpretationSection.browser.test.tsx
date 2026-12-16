@@ -44,6 +44,16 @@ vi.mock(
       list(...args),
   }),
 );
+// 年表の一括は開始時に旗を一度読む。ブラウザーの試験には Native が無いため、旗の読みを固定の値で返し、返らない読みで一括が止まらないようにする。
+vi.mock(
+  "@/features/narrative-extraction/runtime/narrativeRuntimePolicyApi",
+  () => ({
+    getNarrativeRuntimePolicy: async () => ({
+      effectiveMode: "manual-apply",
+      version: 1,
+    }),
+  }),
+);
 vi.mock("@/features/chronicle/extraction/chronicleProposalActions", () => ({
   approveAndApplyChronicleProposal: (ref: ChronicleProposalActionRef) =>
     approve(ref),
