@@ -1,5 +1,8 @@
+import { narrativeDomainApplyAllowed } from "@/features/narrative-extraction/runtime/narrativeRuntimePolicy";
+import { getNarrativeRuntimePolicy } from "@/features/narrative-extraction/runtime/narrativeRuntimePolicyApi";
 import { IpcInvokeError } from "@/lib/tauri";
 import {
+  getChronicleProposalActionTarget,
   getChronicleProposalApplyOrder,
   retryChronicleProposalApply,
   type ChronicleProposalActionRef,
@@ -14,6 +17,10 @@ export interface ChronicleBatchApplyTarget {
 type Failure = Extract<ChronicleProposalActionResult, { kind: "failed" }>;
 type ItemResult =
   | Exclude<ChronicleProposalActionResult, { kind: "decision-recorded" }>
+  | {
+      readonly kind: "candidate-events";
+      readonly ref: ChronicleProposalActionRef;
+    }
   | { readonly kind: "confirmation-pending"; readonly failure: Failure }
   | { readonly kind: "stopped" };
 
@@ -63,6 +70,38 @@ function applyResult(result: ChronicleProposalActionResult): ItemResult {
   return result;
 }
 
+async function applyItem(
+  ref: ChronicleProposalActionRef,
+  checkCandidates: boolean,
+  shouldStop: () => boolean,
+): Promise<ItemResult> {
+  if (checkCandidates) {
+    // 前の件の取り込みで、別の run の候補が増えることがある。
+    const loaded = await getChronicleProposalActionTarget(ref).catch((error) =>
+      failed(ref, "target", error),
+    );
+    if (loaded.kind !== "target") return loaded;
+    if (shouldStop()) return { kind: "stopped" };
+    const { proposal } = loaded.target;
+    const latest = proposal.latestDecision;
+    if (
+      !proposal.application &&
+      proposal.status === "approved" &&
+      latest?.decision === "approved" &&
+      latest.revisionId === ref.revisionId &&
+      latest.proposalId === ref.proposalId &&
+      proposal.existingEvents?.length &&
+      !(
+        latest.actorKind === "human" &&
+        latest.decisionJson.probableDuplicateChoice === "create-as-new"
+      )
+    ) {
+      return { kind: "candidate-events", ref };
+    }
+  }
+  return applyResult(await retryChronicleProposalApply(ref));
+}
+
 export async function applyChronicleBatch(options: {
   readonly projectId: string;
   /** Approved candidates collected from the complete selection. */
@@ -78,6 +117,13 @@ export async function applyChronicleBatch(options: {
   ) => void;
 }): Promise<ChronicleBatchApplyResult> {
   const { projectId, sceneIdsInReadingOrder, shouldStop, onProgress } = options;
+  const policy = await getNarrativeRuntimePolicy().catch(() => null);
+  const checkCandidates =
+    typeof policy?.version !== "number" ||
+    narrativeDomainApplyAllowed({
+      ...policy,
+      runtimeMode: policy.effectiveMode,
+    });
   const seen = new Set<string>();
   const targets = options.targets.filter((target) => {
     const { projectId, proposalId } = target.ref;
@@ -136,6 +182,7 @@ export async function applyChronicleBatch(options: {
     "already-applied": 0,
     "approved-not-applied": 0,
     "duplicate-review-required": 0,
+    "candidate-events": 0,
     stale: 0,
     failed: 0,
     "confirmation-pending": 0,
@@ -157,7 +204,8 @@ export async function applyChronicleBatch(options: {
       result = { kind: "stale", ref };
     } else {
       try {
-        result = applyResult(await retryChronicleProposalApply(ref));
+        result = await applyItem(ref, checkCandidates, shouldStop);
+        stopped = result.kind === "stopped";
       } catch (error) {
         result = applyResult(failed(ref, "apply", error));
       }
