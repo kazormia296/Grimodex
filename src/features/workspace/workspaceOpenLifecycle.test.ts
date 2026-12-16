@@ -6,6 +6,7 @@ import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { invalidateWorkspaceProjectLoads } from "@/application/project/workspaceProjectCommands";
 import { createEditorInstanceId } from "@/features/editor/document/documentKey";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
   clearRetainedEditorRecoveryDraft,
   collectEditorRecoveryDrafts,
@@ -18,6 +19,7 @@ import {
 import * as recorder from "@/features/timelapse/recorder";
 import * as scheduler from "@/features/ime/scheduler";
 import { IpcInvokeError, invoke } from "@/lib/tauri";
+import { changeUiLanguage } from "@/lib/i18n";
 import { useWorkspaceStore } from "./store";
 import {
   applyWorkspaceLifecycleProjectionForTest,
@@ -118,6 +120,87 @@ describe("open_workspace: 実保存未決", () => {
     });
     expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
   });
+
+  it.each([
+    ["ja", "tutorial"],
+    ["en", "tutorial"],
+    ["ja", "direct"],
+    ["en", "direct"],
+    ["ja", "startup"],
+    ["en", "startup"],
+  ])(
+    "案内の保持（チュートリアルからの切替の拒否）",
+    async (language, route) => {
+      const path = "/next";
+      const settings = {
+        recentWorkspaces: [{ path, lastOpened: "2026-03-30T12:00:00Z" }],
+        lastActiveWorkspace: path,
+        theme: "system",
+        uiLanguage: language,
+        uiScale: 100,
+        showLauncherOnStartup: false,
+        trustedWorkspaces: [path],
+      };
+      const expected = (language === "ja" ? ja : en).workspace
+        .switchBlockedBySave;
+      const previous = get();
+      await changeUiLanguage(language);
+      try {
+        if (route === "startup") {
+          set(useWorkspaceStore.getInitialState());
+          publishCurrentProjectId(null);
+          setCurrentImeWorkspaceIdentity(null);
+          vi.mocked(invoke)
+            .mockResolvedValueOnce(settings)
+            .mockResolvedValueOnce(true);
+        } else if (route === "tutorial") {
+          set({ globalSettings: settings, showSampleTour: true });
+          vi.mocked(invoke).mockResolvedValueOnce({
+            path,
+            projectId: "sample",
+          });
+        }
+        vi.mocked(invoke).mockRejectedValueOnce(refusal(""));
+        if (route === "tutorial") await get().seedAndOpenSample(language, "{}");
+        else if (route === "startup") await get().initialize();
+        else await get().openWorkspace(path);
+        expect(invoke).toHaveBeenCalledWith("open_workspace", { path });
+        expect(get().view).toBe("launcher");
+        expect(get().error).toBe(expected);
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith(expected);
+      } finally {
+        set(previous);
+        await changeUiLanguage("ja");
+      }
+    },
+  );
+
+  it.each(["ja", "en"])(
+    "案内の保持（チュートリアルからの切替の拒否）",
+    async (language) => {
+      const previous = get();
+      await changeUiLanguage(language);
+      try {
+        set({ showSampleTour: true });
+        vi.mocked(invoke)
+          .mockResolvedValueOnce({ path: "/sample", projectId: "sample" })
+          .mockRejectedValueOnce(refusal());
+        await get().seedAndOpenSample(language, "{}");
+        expect(get()).toMatchObject({
+          view: "editor",
+          showSampleTour: true,
+          workspaceHydrated: true,
+          error: null,
+        });
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+          (language === "ja" ? ja : en).workspace.switchBlockedBySave,
+        );
+      } finally {
+        set(previous);
+        await changeUiLanguage("ja");
+      }
+    },
+  );
 
   const projectChanges = [
     "受信時だけ別作品",
@@ -251,6 +334,54 @@ describe("open_workspace: 実保存未決", () => {
       clearRetainedEditorRecoveryDraft("scene", instance);
     }
   });
+
+  it.each([
+    ["before", "not-admitted"],
+    ["after", "not-admitted"],
+    ["before", "save"],
+  ])(
+    "遅着した Ready の扱いを照合する（照合不能の拒否）",
+    async (order, route) => {
+      const ready = {
+        schemaVersion: 1,
+        revision: 7,
+        status: "ready",
+        activation: "ready",
+        bindingToken: "old",
+      };
+      applyWorkspaceLifecycleProjectionForTest(get, set, ready);
+      const write = captureWorkspaceWriteScope("project");
+      const deliver = () => {
+        applyWorkspaceLifecycleProjectionForTest(get, set, {
+          ...ready,
+          revision: 8,
+          status: "transition",
+          activation: "none",
+        });
+        applyWorkspaceLifecycleProjectionForTest(get, set, {
+          ...ready,
+          revision: 9,
+        });
+      };
+      vi.mocked(invoke).mockImplementationOnce(async () => {
+        if (order === "before") deliver();
+        if (route === "save") throw refusal();
+        return {
+          status: "not-admitted",
+          reasonCode: "busy",
+          snapshot: { state: "transition", revision: 8 },
+        };
+      });
+      await open(false, route === "save" ? "failed" : "blocked");
+      if (order === "after") deliver();
+      expect.soft(getCurrentImeWorkspaceIdentity()).toBeNull();
+      expect.soft(write.isCurrent()).toBe(false);
+      expect(get()).toMatchObject({
+        view: "launcher",
+        workspaceHydrated: false,
+      });
+    },
+  );
 
   it("launcher に退いた後は前回の Open の Ready で旧 editor を再表示しない", async () => {
     noteExplicitWorkspaceHydration({

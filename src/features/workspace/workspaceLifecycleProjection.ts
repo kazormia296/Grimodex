@@ -1,4 +1,5 @@
 import { listen, type IpcInvokeError } from "@/lib/tauri";
+import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
 import {
   getCurrentImeWorkspaceIdentity,
   isCurrentImeWorkspaceIdentity,
@@ -158,7 +159,9 @@ function applyProjection(
   // Native's terminal Open proof can overtake its queued notifications.
   // None of those older observations can invalidate the pending new owner.
   if (
-    pendingExplicitWorkspaceHydration?.phase === "pending" &&
+    pendingExplicitWorkspaceHydration &&
+    (pendingExplicitWorkspaceHydration.phase === "pending" ||
+      view.status === "ready") &&
     view.revision < pendingExplicitWorkspaceHydration.lifecycleRevision
   )
     return;
@@ -212,8 +215,12 @@ function applyProjection(
       revision: view.revision,
       bindingToken,
     };
+    const canResume =
+      !isQuiescenceLeaseActive("workspace-open") ||
+      getCurrentImeWorkspaceIdentity() !== null;
     const explicitOpenReady =
       pendingExplicitWorkspaceHydration !== null &&
+      (pendingExplicitWorkspaceHydration.phase === "pending" || canResume) &&
       readyProofForExplicitHydration(pendingExplicitWorkspaceHydration) !==
         null;
     if (explicitOpenReady && pendingExplicitWorkspaceHydration) {
@@ -274,6 +281,7 @@ function applyProjection(
       return;
     }
     const unchangedResume =
+      canResume &&
       (forceUnchangedProof ||
         current.workspaceLifecycleStatus === "transition") &&
       view.bindingToken !== null &&
@@ -699,6 +707,7 @@ export function isExplicitWorkspaceHydrationCurrent(
 
 /** Drop an Open proof when the owned hydration fails or is superseded. */
 export function cancelExplicitWorkspaceHydration(retire = false): void {
+  if (retire) lastReadyScope = null;
   if (retire || pendingExplicitWorkspaceHydration?.phase === "pending") {
     pendingExplicitWorkspaceHydration = null;
   }
