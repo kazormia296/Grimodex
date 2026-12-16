@@ -7,7 +7,10 @@ import {
   prepareUnplacedBeatsForGrid,
   saveUnplacedBeatDraftFromGrid,
 } from "./addUnplacedBeatFromGrid";
-import { editUnplacedBeatFromGrid } from "./editUnplacedBeatFromGrid";
+import {
+  editUnplacedBeatFromGrid,
+  loadBeatTextById,
+} from "./editUnplacedBeatFromGrid";
 import {
   beatDocOf,
   clearAllUnplacedBeatBases,
@@ -420,6 +423,33 @@ describe("Grid の追加・編集の書込みの基点（W10a-1）", () => {
 
     expect(storeTexts()).toEqual(["C", "B", "A"]);
     expect(dbTexts()).toEqual(["A", "B", "C"]);
+  });
+
+  it("R-17：追加欄の保存の途中で同じ番号を開き直すと、表示の文は手元の文、基点は DB が持っていた行を返す", async () => {
+    setDb([beat("a", "A")]);
+    await prepareUnplacedBeatsForGrid(SCENE);
+    const write = vi.mocked(saveSceneBeatsOnly).getMockImplementation()!;
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(saveSceneBeatsOnly).mockImplementationOnce(async (...args) => {
+      await gate;
+      return write(...args);
+    });
+
+    // 追加欄から同じ番号の行を書き換える（保存の途中）。
+    const pending = saveUnplacedBeatDraftFromGrid(SCENE, "a", "A2");
+    await vi.waitFor(() => {
+      expect(vi.mocked(saveSceneBeatsOnly)).toHaveBeenCalledOnce();
+    });
+    // 保存の途中で開き直す。
+    const loaded = await loadBeatTextById(SCENE, "a");
+    finish();
+    await pending;
+
+    expect(loaded?.text).toBe("A2");
+    expect(loaded?.before.content[0]?.text).toBe("A");
   });
 
   it("R-14：別窓の最新の列に手元の追加分を順に足し、Grid の追加を DB の版と束縛で書く", async () => {

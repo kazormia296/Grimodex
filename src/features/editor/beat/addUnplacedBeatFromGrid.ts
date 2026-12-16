@@ -6,7 +6,7 @@ import {
 import type { UnplacedBeat, UnplacedBeatListMark } from "./unplacedBeatsStore";
 import { saveSceneBeatsOnly, loadSceneFull } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { runGridBeatMutation } from "./gridBeatMutationQueue";
+import { runGridBeatMutation, withBeatWriting } from "./gridBeatMutationQueue";
 import { handOffSceneVersion } from "../sceneVersionHandoff";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import { applyBeatOperation, type BeatOperation } from "./applyBeatOperation";
@@ -121,28 +121,32 @@ export async function saveUnplacedBeatDraftFromGrid(
     const before = shownRow ?? getConfirmedGridBeat(sceneId, beatId);
     if (!trimmed) {
       if (!before) return;
-      await commitGridBeatChange(sceneId, beatId, {
-        kind: "delete",
-        before,
-      });
+      await withBeatWriting(sceneId, beatId, () =>
+        commitGridBeatChange(sceneId, beatId, {
+          kind: "delete",
+          before,
+        }),
+      );
       return;
     }
     const content: UnplacedBeat["content"] = [{ type: "text", text: trimmed }];
-    await commitGridBeatChange(
-      sceneId,
-      beatId,
-      before
-        ? { kind: "edit", before, content }
-        : {
-            kind: "add",
-            beat: {
-              id: beatId,
-              beatType: "free",
-              pov: null,
-              collapsed: false,
-              content,
+    await withBeatWriting(sceneId, beatId, () =>
+      commitGridBeatChange(
+        sceneId,
+        beatId,
+        before
+          ? { kind: "edit", before, content }
+          : {
+              kind: "add",
+              beat: {
+                id: beatId,
+                beatType: "free",
+                pov: null,
+                collapsed: false,
+                content,
+              },
             },
-          },
+      ),
     );
   });
 }

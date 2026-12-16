@@ -4,7 +4,11 @@ import {
   commitGridBeatChange,
   prepareUnplacedBeatsForGrid,
 } from "./addUnplacedBeatFromGrid";
-import { runGridBeatMutation } from "./gridBeatMutationQueue";
+import {
+  isBeatWriting,
+  runGridBeatMutation,
+  withBeatWriting,
+} from "./gridBeatMutationQueue";
 import {
   getConfirmedGridBeat,
   getUnplacedBeatBasis,
@@ -53,34 +57,11 @@ export async function loadBeatTextById(
     useUnplacedBeatsStore.getState().getBeats(sceneId),
     beatId,
   );
-  if (!shown || !writingBeats.has(writingKey(sceneId, beatId))) return shown;
+  if (!shown || !isBeatWriting(sceneId, beatId)) return shown;
   // この番号の書込みが進んでいる間の表示の行には、まだ確定していない手元の変更が入ることがある。
   // その時は、基点（DB が持つと読んだ行）を基点にする。表示の文はそのまま使う。
   const known = basisRowOf(sceneId, beatId);
   return known ? { ...shown, before: known } : shown;
-}
-
-/** 書込みが進んでいる番号（場面と番号の組）の数。表示に未確定の変更が入る間だけ数える。 */
-const writingBeats = new Map<string, number>();
-
-function writingKey(sceneId: string, beatId: string): string {
-  return `${sceneId}\u0000${beatId}`;
-}
-
-async function withBeatWriting<T>(
-  sceneId: string,
-  beatId: string,
-  write: () => Promise<T>,
-): Promise<T> {
-  const key = writingKey(sceneId, beatId);
-  writingBeats.set(key, (writingBeats.get(key) ?? 0) + 1);
-  try {
-    return await write();
-  } finally {
-    const count = (writingBeats.get(key) ?? 1) - 1;
-    if (count > 0) writingBeats.set(key, count);
-    else writingBeats.delete(key);
-  }
 }
 
 /** 基点（DB が持つと読んだ列）の中の、この番号の行。 */
