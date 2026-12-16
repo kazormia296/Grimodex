@@ -53,6 +53,9 @@ const resolveDuplicate = vi.fn();
 const resolveCandidates = vi.fn();
 const refreshReview = vi.fn();
 const listEvents = vi.fn();
+// The scene's "same as before" count. Its own tests use the real reader; the batch tests
+// below hold it unavailable, so their scripted list reads keep their order.
+const sameCount = vi.fn();
 
 vi.mock(
   "@/application/narrative-extraction/nativeApi",
@@ -91,6 +94,10 @@ vi.mock("@/features/chronicle/extraction/chronicleProposalActions", () => ({
     resolveDuplicate(...args),
   resolveChronicleProposalCandidates: (...args: unknown[]) =>
     resolveCandidates(...args),
+}));
+vi.mock("./sceneSameBatch", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./sceneSameBatch")>()),
+  readSceneSameTargets: (...args: unknown[]) => sameCount(...args),
 }));
 // Only what the panel calls: the real module would pull the db client into the
 // first load of the lazy panel.
@@ -154,8 +161,13 @@ async function openSection() {
   await waitFor(() => expect(list).toHaveBeenCalled());
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.resetAllMocks();
+  const actual =
+    await vi.importActual<typeof import("./sceneSameBatch")>(
+      "./sceneSameBatch",
+    );
+  sameCount.mockImplementation(actual.readSceneSameTargets);
   publishCurrentProjectId("proj");
 });
 
@@ -249,6 +261,9 @@ describe("Scene interpretation batch import", () => {
 
   beforeEach(() => {
     setCurrentWorkspaceIdentity({ path: workspacePath, openRevision: 1 });
+    // The "same as before" count has its own tests below; here it stays unavailable so
+    // that the batch's scripted list reads keep their order.
+    sameCount.mockResolvedValue({ kind: "unavailable" });
     useSceneBatchStore.setState({ batches: new Map() });
     readTarget.mockResolvedValue({
       kind: "target",
@@ -3062,5 +3077,167 @@ describe("SceneInterpretationSection — 年表の候補への答え（U4c）", 
       screen.getByRole("button", { name: /この場面の解釈/ }),
     ).toHaveFocus();
     await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+  });
+});
+
+describe("SceneInterpretationSection — 前と同じ扱いにする（U4d、場面の節）", () => {
+  // The count needs the workspace key, as the batch does.
+  beforeEach(() => {
+    setCurrentWorkspaceIdentity({ path: "/workspace-a", openRevision: 1 });
+  });
+  const sameOf = (eventId: string) => ({
+    eventId,
+    reasons: ["previously-same"],
+  });
+  const sameBatchButton = () => screen.findByTestId("scene-same-batch");
+  const readTitles = () =>
+    listEvents.mockResolvedValue([
+      { id: "e1", title: "転校生の到着" },
+      { id: "e2", title: "教室の朝" },
+    ]);
+  const targetOf = (proposalId: string, existingEvents: unknown[]) => ({
+    kind: "target",
+    target: {
+      proposal: {
+        proposalId,
+        revisionId: "r1",
+        application: null,
+        latestDecision: null,
+        existingEvents,
+      },
+    },
+  });
+  const written = {
+    kind: "decision-recorded",
+    ref: bound,
+    decision: "rejected",
+    applied: false,
+  } as const;
+
+  it("shows the count only after the whole list and the targets are read, and writes nothing by itself", async () => {
+    list.mockResolvedValue(
+      page([
+        item({ proposalId: "p1", existingEvents: [sameOf("e1")] }),
+        item({ proposalId: "p2", existingEvents: [sameOf("e2")] }),
+        item({ proposalId: "p3", existingEvents: [] }),
+      ]),
+    );
+    readTitles();
+    readTarget.mockImplementation(async (r: { proposalId: string }) =>
+      targetOf(r.proposalId, [sameOf(r.proposalId === "p1" ? "e1" : "e2")]),
+    );
+    renderSection();
+    await openSection();
+    expect(await sameBatchButton()).toHaveTextContent(
+      "前と同じ扱いにする（2件）",
+    );
+    expect(readTarget).toHaveBeenCalledTimes(2);
+    expect(resolveCandidates).not.toHaveBeenCalled();
+  });
+
+  it("writes each counted proposal with its row numbers and its same event, then reads the list once more", async () => {
+    list.mockResolvedValue(
+      page([item({ proposalId: "p1", existingEvents: [sameOf("e1")] })]),
+    );
+    readTitles();
+    readTarget.mockResolvedValue(targetOf("p1", [sameOf("e1")]));
+    resolveCandidates.mockResolvedValue(written);
+    renderSection();
+    await openSection();
+    fireEvent.click(await sameBatchButton());
+    await waitFor(() =>
+      expect(resolveCandidates).toHaveBeenCalledExactlyOnceWith(
+        ref,
+        "skip-as-same",
+        ["e1"],
+        "e1",
+      ),
+    );
+    expect(
+      await screen.findByTestId("chronicle-same-batch-result"),
+    ).toHaveTextContent(
+      "1 件を、前と同じ扱いにして年表に入れずに片づけました。",
+    );
+  });
+
+  it("shows no button, not even a count, while a later page of the list cannot be read", async () => {
+    list.mockImplementation(async (query: { cursor?: string }) => {
+      if (query.cursor === "next") throw new Error("offline");
+      return page(
+        [item({ proposalId: "p1", existingEvents: [sameOf("e1")] })],
+        "next",
+      );
+    });
+    readTitles();
+    renderSection();
+    await openSection();
+    await waitFor(() =>
+      expect(list).toHaveBeenCalledWith(
+        expect.objectContaining({ cursor: "next" }),
+      ),
+    );
+    await act(async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    expect(screen.queryByTestId("scene-same-batch")).toBeNull();
+    expect(readTarget).not.toHaveBeenCalled();
+  });
+
+  it("counts again from the chronicle when the list cannot be read after a write", async () => {
+    // The chronicle keeps what was written; the list read right after the press fails once.
+    const decided = new Set<string>();
+    let failNextList = false;
+    list.mockImplementation(async () => {
+      if (failNextList) {
+        failNextList = false;
+        throw new Error("offline");
+      }
+      return page([
+        item({ proposalId: "p1", existingEvents: [sameOf("e1")] }),
+        item({ proposalId: "p2", existingEvents: [sameOf("e2")] }),
+      ]);
+    });
+    readTitles();
+    readTarget.mockImplementation(async (r: { proposalId: string }) => {
+      const eventId = r.proposalId === "p1" ? "e1" : "e2";
+      return {
+        kind: "target",
+        target: {
+          proposal: {
+            proposalId: r.proposalId,
+            revisionId: "r1",
+            application: null,
+            latestDecision: decided.has(r.proposalId)
+              ? {
+                  proposalId: r.proposalId,
+                  revisionId: "r1",
+                  decisionJson: { probableDuplicateChoice: "skip-as-same" },
+                }
+              : null,
+            existingEvents: [sameOf(eventId)],
+          },
+        },
+      };
+    });
+    resolveCandidates.mockImplementation(async (r: { proposalId: string }) => {
+      decided.add(r.proposalId);
+      failNextList = true;
+      return written;
+    });
+    renderSection();
+    await openSection();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "前と同じ扱いにする（2件）" }),
+    );
+
+    expect(
+      await screen.findByTestId("chronicle-same-batch-result"),
+    ).toHaveTextContent("一覧を読み直せませんでした");
+    expect(
+      await screen.findByRole("button", { name: "前と同じ扱いにする（0件）" }),
+    ).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "前と同じ扱いにする（2件）" }),
+    ).toBeNull();
   });
 });

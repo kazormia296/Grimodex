@@ -300,11 +300,47 @@ export function sceneCandidateRows(
   item: SceneProposalItem,
   titles: ReadonlyMap<string, string> | null,
 ): readonly SceneCandidateRow[] {
-  if (!titles || item.chronicleState !== "not-applied") return [];
-  return item.existingEvents.flatMap((hint) => {
+  if (item.chronicleState !== "not-applied") return [];
+  return sceneCandidateRowsOf(item.existingEvents, titles);
+}
+
+/** The rows of some chronicle events: the ones whose titles are known. */
+export function sceneCandidateRowsOf(
+  hints: readonly ChronicleEventHint[],
+  titles: ReadonlyMap<string, string> | null,
+): readonly SceneCandidateRow[] {
+  if (!titles) return [];
+  return hints.flatMap((hint) => {
     const title = titles.get(hint.eventId);
     return title === undefined ? [] : [{ hint, title }];
   });
+}
+
+/**
+ * U4c: the answers to the candidate rows show only where the card asks no
+ * question of its own (its duplicate choices, a reload) and still acts on the
+ * item. The states where the card offers no action get no answer either.
+ */
+export function candidateAnswersOpen(
+  item: SceneProposalItem,
+  entry: SceneCardResult | undefined,
+) {
+  if (
+    item.rejectedBy === "event-removed" ||
+    item.reapproval.available ||
+    item.reviewState === "other"
+  )
+    return false;
+  const result = entry && currentSceneCardResult(item, entry.result);
+  if (result?.kind === "stale" || result?.kind === "duplicate-review-required")
+    return false;
+  if (result?.kind === "failed") {
+    if (result.retry === "reload") return false;
+    // A failed duplicate choice of the card shows its own three choices.
+    if (result.retry === "duplicate-choice" && entry?.action.kind === "resolve")
+      return false;
+  }
+  return true;
 }
 
 function duplicateButtons(
