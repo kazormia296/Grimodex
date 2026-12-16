@@ -161,9 +161,12 @@ pub(super) fn check_existing_phase(
 
     // Decode in review order: a stale binding must not inspect the anchor.
     let mut stmt = conn.prepare(
-        "SELECT entry_id, version, anchor_node_id FROM codex_entry_phases WHERE id = ?1",
+        "SELECT p.entry_id, p.version, p.anchor_node_id
+         FROM codex_entry_phases AS p
+         JOIN codex_entries AS e ON e.id = p.entry_id
+         WHERE p.id = ?1 AND e.project_id = ?2",
     )?;
-    let mut rows = stmt.query([phase_id])?;
+    let mut rows = stmt.query([phase_id, project_id])?;
     let Some(row) = rows.next()? else {
         return Ok(PhaseMissing);
     };
@@ -208,7 +211,8 @@ mod existing_phase_tests {
                    ('root', 'p', 'folder', NULL), ('s', 'p', 'scene', 'root');
                  INSERT INTO codex_entry_phases (id, entry_id, version, anchor_node_id) VALUES
                    ('initial', 'e', 0, 's'), ('later', 'e', 7, 's'), ('orphan', 'e', 3, NULL),
-                   ('max', 'e', 9007199254740991, 's');",
+                   ('max', 'e', 9007199254740991, 's'),
+                   ('foreign-phase', 'foreign', 1, NULL);",
             )?;
             Ok(())
         })?;
@@ -304,6 +308,26 @@ mod existing_phase_tests {
                     "{phase}"
                 );
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn other_work_phases_are_absent_even_when_corrupt() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO codex_entry_phases (id, entry_id, version, anchor_node_id) VALUES
+                   ('foreign-broken', 'foreign', 'broken', 's');",
+            )?;
+            Ok(())
+        })?;
+        db.with_read_transaction(|conn| {
+            let check =
+                |entry, phase, version| check_existing_phase(conn, "p", entry, phase, version);
+            assert_eq!(check("e", "foreign-phase", 0)?, PhaseMissing);
+            assert_eq!(check("e", "foreign-phase", 1)?, PhaseMissing);
+            assert_eq!(check("e", "foreign-broken", 2)?, PhaseMissing);
             Ok(())
         })
     }
