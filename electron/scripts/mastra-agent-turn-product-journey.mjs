@@ -143,16 +143,47 @@ export function workspaceOpenHydrated(events, workspace) {
 }
 
 /**
+ * The newest phase the trace has recorded for this path's workspace transition,
+ * or null when it has recorded none.
+ */
+export function lastWorkspaceOpenPhase(events, workspace) {
+  if (!Array.isArray(events)) return null;
+  let phase = null;
+  for (const event of events) {
+    if (event?.kind === "workspace" && event.to?.workspacePath === workspace) {
+      phase = event.phase;
+    }
+  }
+  return phase;
+}
+
+/**
+ * Names, in a timeout of the first audit read, the last phase the switch reached,
+ * so a failure says how far the switch got. Other errors keep their message.
+ */
+export function annotateOpenTimeout(error, phase) {
+  if (
+    error instanceof Error &&
+    error.message.startsWith("timeout waiting for ")
+  ) {
+    error.message = `${error.message} (last workspace lifecycle phase: ${phase ?? "none seen"})`;
+  }
+  return error;
+}
+
+/**
  * The first read after `open_workspace`: the open settles asynchronously. Within
  * one 30 s budget, wait until the switch has hydrated, then read; while the DB
  * still answers "switching" or "no workspace", keep waiting. Every other error,
  * including a D2A revocation of the read itself, fails the journey.
  */
 async function waitForAuditRows(harness, page, workspace) {
-  const outcome = await harness.waitUntil(
+  let lastPhase = null;
+  const waiting = harness.waitUntil(
     async () => {
       try {
         const events = await harness.readLifecycleTrace(page);
+        lastPhase = lastWorkspaceOpenPhase(events, workspace) ?? lastPhase;
         if (!workspaceOpenHydrated(events, workspace)) return false;
       } catch (error) {
         return { ready: false, error };
@@ -175,6 +206,9 @@ async function waitForAuditRows(harness, page, workspace) {
     "the opened workspace answers the audit read",
     30_000,
   );
+  const outcome = await waiting.catch((error) => {
+    throw annotateOpenTimeout(error, lastPhase);
+  });
   if (!outcome.ready) throw outcome.error;
   return outcome.rows;
 }
