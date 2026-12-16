@@ -144,8 +144,9 @@ const CANDIDATE_EVENTS_COUNT = {
 } as const;
 
 /**
- * The count line of a bulk approval result: how many proposals were left out only
- * because of a current candidate. No line when there are none.
+ * The count line of a bulk approval result: how many proposals have Native's
+ * `candidate-events` among their reasons (other reasons may be attached too).
+ * No line when there are none.
  */
 export function describeCandidateEventsCount(
   count: number,
