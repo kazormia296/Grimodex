@@ -615,80 +615,22 @@ fn mutate_commit(
                                     .and_then(Value::as_str)
                                     .unwrap_or("create");
                                 if op_kind == "patch" {
-                                    let live_version: i64 = conn.query_row(
-                                        "SELECT version FROM codex_entry_phases WHERE id = ?1",
-                                        params![entity_id],
-                                        |row| row.get(0),
+                                    let next = reapply_phase_patch(
+                                        conn,
+                                        &payload.project_id,
+                                        entity_id,
+                                        &snapshot,
+                                        &now,
                                     )?;
-                                    let label = snapshot
-                                        .get("label")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
-                                    let summary =
-                                        snapshot.get("summaryOverride").and_then(Value::as_str);
-                                    let content =
-                                        snapshot.get("contentOverride").and_then(Value::as_str);
-                                    let context_mode = snapshot
-                                        .get("contextModeOverride")
-                                        .and_then(Value::as_str);
-                                    let next = live_version
-                                        .checked_add(1)
-                                        .ok_or_else(|| {
-                                            anyhow::anyhow!("phase version overflow during redo")
-                                        })?;
-                                    let updated = conn.execute(
-                                        "UPDATE codex_entry_phases
-                                            SET label = ?1,
-                                                summary_override = ?2,
-                                                content_override = ?3,
-                                                context_mode_override = ?4,
-                                                version = ?5,
-                                                updated_at = ?6
-                                          WHERE id = ?7 AND version = ?8",
-                                        params![
-                                            label,
-                                            summary,
-                                            content,
-                                            context_mode,
-                                            next,
-                                            now,
-                                            entity_id,
-                                            live_version
-                                        ],
-                                    )?;
-                                    anyhow::ensure!(
-                                        updated == 1,
-                                        "NEX_COMMIT_PHASE_EDITED: phase '{entity_id}' redo conflict"
-                                    );
-                                    conn.execute(
-                                        "DELETE FROM codex_phase_detail_overrides WHERE phase_id = ?1",
-                                        params![entity_id],
-                                    )?;
-                                    if let Some(overrides) = snapshot
-                                        .get("detailOverrides")
-                                        .and_then(Value::as_array)
-                                    {
-                                        for item in overrides {
-                                            let definition_id = item
-                                                .get("definitionId")
-                                                .and_then(Value::as_str)
-                                                .ok_or_else(|| {
-                                                    anyhow::anyhow!("override missing definitionId")
-                                                })?;
-                                            let value = item.get("value").and_then(Value::as_str);
-                                            conn.execute(
-                                                "INSERT INTO codex_phase_detail_overrides
-                                                    (phase_id, definition_id, value)
-                                                 VALUES (?1, ?2, ?3)",
-                                                params![entity_id, definition_id, value],
-                                            )?;
-                                        }
-                                    }
                                     let live_snapshot = collect_phase_snapshot(conn, entity_id)?;
                                     (next, live_snapshot)
                                 } else {
-                                    let replay_version =
-                                        reapply_phase_create_snapshot(conn, &snapshot, &now)?;
+                                    let replay_version = reapply_phase_create_snapshot(
+                                        conn,
+                                        &payload.project_id,
+                                        &snapshot,
+                                        &now,
+                                    )?;
                                     let live_snapshot = collect_phase_snapshot(conn, entity_id)?;
                                     (replay_version, live_snapshot)
                                 }
@@ -1116,6 +1058,70 @@ fn record_canonical_states_after(
         }
     }
     Ok(())
+}
+
+pub(super) fn reapply_phase_patch(
+    conn: &rusqlite::Connection,
+    _project_id: &str,
+    entity_id: &str,
+    snapshot: &Value,
+    now: &str,
+) -> anyhow::Result<i64> {
+    let live_version: i64 = conn.query_row(
+        "SELECT version FROM codex_entry_phases WHERE id = ?1",
+        params![entity_id],
+        |row| row.get(0),
+    )?;
+    let label = snapshot.get("label").and_then(Value::as_str).unwrap_or("");
+    let summary = snapshot.get("summaryOverride").and_then(Value::as_str);
+    let content = snapshot.get("contentOverride").and_then(Value::as_str);
+    let context_mode = snapshot.get("contextModeOverride").and_then(Value::as_str);
+    let next = live_version
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("phase version overflow during redo"))?;
+    let updated = conn.execute(
+        "UPDATE codex_entry_phases
+            SET label = ?1,
+                summary_override = ?2,
+                content_override = ?3,
+                context_mode_override = ?4,
+                version = ?5,
+                updated_at = ?6
+          WHERE id = ?7 AND version = ?8",
+        params![
+            label,
+            summary,
+            content,
+            context_mode,
+            next,
+            now,
+            entity_id,
+            live_version
+        ],
+    )?;
+    anyhow::ensure!(
+        updated == 1,
+        "NEX_COMMIT_PHASE_EDITED: phase '{entity_id}' redo conflict"
+    );
+    conn.execute(
+        "DELETE FROM codex_phase_detail_overrides WHERE phase_id = ?1",
+        params![entity_id],
+    )?;
+    if let Some(overrides) = snapshot.get("detailOverrides").and_then(Value::as_array) {
+        for item in overrides {
+            let definition_id = item
+                .get("definitionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("override missing definitionId"))?;
+            let value = item.get("value").and_then(Value::as_str);
+            conn.execute(
+                "INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+                 VALUES (?1, ?2, ?3)",
+                params![entity_id, definition_id, value],
+            )?;
+        }
+    }
+    Ok(next)
 }
 
 fn preflight_undo_entity(
@@ -1681,10 +1687,17 @@ fn undo_one_entity(
                     .ok_or_else(|| anyhow::anyhow!("phase patch journal missing beforeSnapshot"))?;
                 let expected_after_version =
                     entity.get("version").and_then(Value::as_i64).unwrap_or(0);
-                restore_phase_patch(conn, entity_id, &before, expected_after_version, now)?;
+                restore_phase_patch(
+                    conn,
+                    project_id,
+                    entity_id,
+                    &before,
+                    expected_after_version,
+                    now,
+                )?;
             } else {
                 let expected_version = entity.get("version").and_then(Value::as_i64).unwrap_or(0);
-                undo_created_phase(conn, entity_id, expected_version)?;
+                undo_created_phase(conn, project_id, entity_id, expected_version)?;
             }
         }
         "codex_semantic_binding" => {

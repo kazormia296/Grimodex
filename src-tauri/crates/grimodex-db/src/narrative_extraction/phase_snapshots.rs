@@ -41,6 +41,7 @@ pub(crate) fn ensure_no_external_phase_dependencies(
 
 pub(crate) fn undo_created_phase(
     conn: &Connection,
+    _project_id: &str,
     phase_id: &str,
     expected_version: i64,
 ) -> anyhow::Result<()> {
@@ -63,6 +64,7 @@ pub(crate) fn undo_created_phase(
 
 pub(crate) fn restore_phase_patch(
     conn: &Connection,
+    _project_id: &str,
     phase_id: &str,
     before_snapshot: &Value,
     expected_after_version: i64,
@@ -306,6 +308,7 @@ pub(crate) fn restore_semantic_binding_patch(
 
 pub(crate) fn reapply_phase_create_snapshot(
     conn: &Connection,
+    _project_id: &str,
     snapshot: &Value,
     now: &str,
 ) -> anyhow::Result<i64> {
@@ -449,4 +452,155 @@ pub(crate) fn reapply_semantic_binding_create_snapshot(
         ],
     )?;
     Ok(replay_version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::narrative_extraction::undo::reapply_phase_patch;
+    use serde_json::json;
+
+    fn with_phases(test: impl FnOnce(&Connection) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        crate::test_support::current_schema_memory()?.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, title) VALUES ('proj-1', 'P1'), ('proj-2', 'P2');
+                 INSERT INTO codex_entries (id, project_id)
+                 VALUES ('entry-1', 'proj-1'), ('entry-2', 'proj-2');
+                 INSERT INTO codex_entry_phases (id, entry_id, version, label, summary_override)
+                 VALUES ('phase-1', 'entry-1', 3, 'A', NULL),
+                        ('phase-2', 'entry-2', 5, 'B', 'S2'),
+                        ('phase-2-broken', 'entry-2', 'broken', 'C', NULL);
+                 INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+                 VALUES ('def-2', 'proj-2', 'character', 'D2');
+                 INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+                 VALUES ('phase-2', 'def-2', 'V2');",
+            )?;
+            test(conn)
+        })
+    }
+
+    fn assert_like_missing<T: std::fmt::Debug>(
+        conn: &Connection,
+        phase_id: &str,
+        apply: impl Fn(&str) -> anyhow::Result<T>,
+    ) -> anyhow::Result<()> {
+        let before = collect_phase_snapshot(conn, phase_id)?;
+        let missing = apply("missing").unwrap_err().to_string();
+        let result = apply(phase_id);
+        assert_eq!(collect_phase_snapshot(conn, phase_id)?, before);
+        assert_eq!(missing, "Query returned no rows");
+        assert_eq!(result.unwrap_err().to_string(), missing);
+        Ok(())
+    }
+
+    fn check_patch_undo(conn: &Connection, phase_id: &str) -> anyhow::Result<()> {
+        assert_like_missing(conn, phase_id, |id| {
+            restore_phase_patch(conn, "proj-1", id, &json!({"label": "D"}), 5, "t")
+        })
+    }
+
+    #[test]
+    fn undo_patch_outside_project_matches_missing_phase() -> anyhow::Result<()> {
+        with_phases(|conn| check_patch_undo(conn, "phase-2"))
+    }
+
+    #[test]
+    fn undo_patch_outside_project_with_dependents_matches_missing_phase() -> anyhow::Result<()> {
+        with_phases(|conn| {
+            conn.execute_batch(
+                "INSERT INTO editor_stickies (id, project_id, document_key, codex_entry_id, phase_id)
+                 VALUES ('sticky', 'proj-2', 'codex:entry-2', 'entry-2', 'phase-2');
+                 INSERT INTO authorship_spans (id, codex_entry_id, phase_id, from_pos, to_pos, source)
+                 VALUES ('span', 'entry-2', 'phase-2', 0, 3, 'human');",
+            )?;
+            check_patch_undo(conn, "phase-2")?;
+            check_create_undo(conn)
+        })
+    }
+
+    fn check_create_undo(conn: &Connection) -> anyhow::Result<()> {
+        assert_like_missing(conn, "phase-2", |id| {
+            undo_created_phase(conn, "proj-1", id, 5)
+        })
+    }
+
+    #[test]
+    fn undo_create_outside_project_matches_missing_phase() -> anyhow::Result<()> {
+        with_phases(check_create_undo)
+    }
+
+    #[test]
+    fn undo_patch_outside_project_broken_version_matches_missing_phase() -> anyhow::Result<()> {
+        with_phases(|conn| check_patch_undo(conn, "phase-2-broken"))
+    }
+
+    #[test]
+    fn redo_patch_outside_project_matches_missing_phase() -> anyhow::Result<()> {
+        with_phases(|conn| {
+            assert_like_missing(conn, "phase-2", |id| {
+                reapply_phase_patch(conn, "proj-1", id, &json!({"label": "D"}), "t")
+            })
+        })
+    }
+
+    #[test]
+    fn redo_create_entry_outside_project_matches_missing_entry() -> anyhow::Result<()> {
+        with_phases(|conn| {
+            let snapshot = json!({"id": "phase-3", "entryId": "entry-3"});
+            let create = || reapply_phase_create_snapshot(conn, "proj-1", &snapshot, "t");
+            let missing = create().unwrap_err().to_string();
+            conn.execute(
+                "INSERT INTO codex_entries (id, project_id) VALUES ('entry-3', 'proj-2')",
+                [],
+            )?;
+            let result = create();
+            assert!(!conn
+                .prepare("SELECT 1 FROM codex_entry_phases WHERE id = 'phase-3'")?
+                .exists([])?);
+            assert_eq!(result.unwrap_err().to_string(), missing);
+            assert_eq!(
+                missing,
+                "codex entry 'entry-3' not found in project 'proj-1'"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn redo_create_existing_phase_reports_existing_text() -> anyhow::Result<()> {
+        with_phases(|conn| {
+            let snapshot = json!({"id": "phase-2", "entryId": "entry-1"});
+            let result = reapply_phase_create_snapshot(conn, "proj-1", &snapshot, "t");
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "codex phase 'phase-2' already exists"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn undo_redo_inside_project_still_apply() -> anyhow::Result<()> {
+        with_phases(|conn| {
+            let current = || collect_phase_snapshot(conn, "phase-1");
+            let original = current()?;
+            restore_phase_patch(conn, "proj-1", "phase-1", &json!({"label": "D"}), 3, "t")?;
+            let restored = current()?;
+            assert_eq!(restored["label"], "D");
+            assert_eq!(restored["version"], 4);
+            reapply_phase_patch(conn, "proj-1", "phase-1", &original, "t")?;
+            let patched = current()?;
+            assert_eq!(patched["label"], "A");
+            assert_eq!(patched["version"], 5);
+            undo_created_phase(conn, "proj-1", "phase-1", 5)?;
+            assert!(!conn
+                .prepare("SELECT 1 FROM codex_entry_phases WHERE id = 'phase-1'")?
+                .exists([])?);
+            reapply_phase_create_snapshot(conn, "proj-1", &patched, "t")?;
+            let created = current()?;
+            assert_eq!(created["label"], "A");
+            assert_eq!(created["version"], 6);
+            Ok(())
+        })
+    }
 }
