@@ -4,8 +4,24 @@ use rusqlite::{params, Connection};
 use serde_json::Value;
 
 use super::detail_operations::collect_detail_value_snapshot;
-use super::phase_operations::{collect_phase_overrides, collect_phase_snapshot};
+use super::phase_operations::{
+    collect_phase_overrides, ensure_entry_in_project, ensure_phase_id_available,
+};
 use super::semantic_bindings::collect_semantic_binding_snapshot;
+
+pub(super) fn phase_version_in_project(
+    conn: &Connection,
+    phase_id: &str,
+    project_id: &str,
+) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT p.version FROM codex_entry_phases AS p
+           JOIN codex_entries AS e ON e.id = p.entry_id
+          WHERE p.id = ?1 AND e.project_id = ?2",
+        params![phase_id, project_id],
+        |row| row.get(0),
+    )
+}
 
 /// Refuse undo when Phase has sticky / authorship external dependencies.
 pub(crate) fn ensure_no_external_phase_dependencies(
@@ -41,19 +57,23 @@ pub(crate) fn ensure_no_external_phase_dependencies(
 
 pub(crate) fn undo_created_phase(
     conn: &Connection,
-    _project_id: &str,
+    project_id: &str,
     phase_id: &str,
     expected_version: i64,
 ) -> anyhow::Result<()> {
+    let live_version = phase_version_in_project(conn, phase_id, project_id)?;
     ensure_no_external_phase_dependencies(conn, phase_id)?;
-    let current = collect_phase_snapshot(conn, phase_id)?;
-    let live_version = current.get("version").and_then(Value::as_i64).unwrap_or(0);
     if live_version != expected_version {
         anyhow::bail!("NEX_COMMIT_PHASE_EDITED: phase '{phase_id}' was modified after commit");
     }
     let deleted = conn.execute(
-        "DELETE FROM codex_entry_phases WHERE id = ?1 AND version = ?2",
-        params![phase_id, expected_version],
+        "DELETE FROM codex_entry_phases
+          WHERE id = ?1 AND version = ?2
+            AND EXISTS (
+                SELECT 1 FROM codex_entries AS e
+                 WHERE e.id = codex_entry_phases.entry_id AND e.project_id = ?3
+            )",
+        params![phase_id, expected_version, project_id],
     )?;
     anyhow::ensure!(
         deleted == 1,
@@ -64,18 +84,14 @@ pub(crate) fn undo_created_phase(
 
 pub(crate) fn restore_phase_patch(
     conn: &Connection,
-    _project_id: &str,
+    project_id: &str,
     phase_id: &str,
     before_snapshot: &Value,
     expected_after_version: i64,
     now: &str,
 ) -> anyhow::Result<i64> {
+    let live_version = phase_version_in_project(conn, phase_id, project_id)?;
     ensure_no_external_phase_dependencies(conn, phase_id)?;
-    let live_version: i64 = conn.query_row(
-        "SELECT version FROM codex_entry_phases WHERE id = ?1",
-        params![phase_id],
-        |row| row.get(0),
-    )?;
     if live_version != expected_after_version {
         anyhow::bail!(
             "NEX_COMMIT_PHASE_EDITED: phase '{phase_id}' version mismatch (expected {expected_after_version}, found {live_version})"
@@ -107,7 +123,11 @@ pub(crate) fn restore_phase_patch(
                 context_mode_override = ?4,
                 version = ?5,
                 updated_at = ?6
-          WHERE id = ?7 AND version = ?8",
+          WHERE id = ?7 AND version = ?8
+            AND EXISTS (
+                SELECT 1 FROM codex_entries AS e
+                 WHERE e.id = codex_entry_phases.entry_id AND e.project_id = ?9
+            )",
         params![
             label,
             summary,
@@ -116,7 +136,8 @@ pub(crate) fn restore_phase_patch(
             next_version,
             now,
             phase_id,
-            live_version
+            live_version,
+            project_id
         ],
     )?;
     anyhow::ensure!(
@@ -308,7 +329,7 @@ pub(crate) fn restore_semantic_binding_patch(
 
 pub(crate) fn reapply_phase_create_snapshot(
     conn: &Connection,
-    _project_id: &str,
+    project_id: &str,
     snapshot: &Value,
     now: &str,
 ) -> anyhow::Result<i64> {
@@ -320,6 +341,8 @@ pub(crate) fn reapply_phase_create_snapshot(
         .get("entryId")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("phase snapshot missing entryId"))?;
+    ensure_entry_in_project(conn, project_id, entry_id)?;
+    ensure_phase_id_available(conn, phase_id)?;
     let anchor_node_id = snapshot.get("anchorNodeId").and_then(Value::as_str);
     let label = snapshot.get("label").and_then(Value::as_str).unwrap_or("");
     let summary = snapshot.get("summaryOverride").and_then(Value::as_str);
@@ -457,6 +480,7 @@ pub(crate) fn reapply_semantic_binding_create_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::narrative_extraction::phase_operations::collect_phase_snapshot;
     use crate::narrative_extraction::undo::reapply_phase_patch;
     use serde_json::json;
 
