@@ -544,6 +544,38 @@ describe("Chronicle batch apply", () => {
     expect(`${ja} ${en}`).not.toMatch(/\b(?:NIR|IR|Revision|NEX_RAW_ERROR)\b/u);
   });
 
+  it("shows the candidate-events count with the existing Japanese sentence", () => {
+    ensureChronicleActionResultTranslations();
+    const counts = {
+      applied: 0,
+      "already-applied": 0,
+      "approved-not-applied": 0,
+      "duplicate-review-required": 0,
+      "candidate-events": 2,
+      stale: 0,
+      failed: 0,
+      "confirmation-pending": 0,
+      stopped: 0,
+    };
+    const ja = chronicleBatchApplyResultText(i18next.getFixedT("ja"), {
+      counts,
+      items: [],
+    });
+    const en = chronicleBatchApplyResultText(i18next.getFixedT("en"), {
+      counts,
+      items: [],
+    });
+    expect(ja).toBe("2 件は、似た出来事があるため 1 件ずつ確かめてください。");
+    // 英語の訳は無く、英語の画面でも同じ日本語の文が出る（画面に見える制限）。
+    expect(en).toBe("2 件は、似た出来事があるため 1 件ずつ確かめてください.");
+    expect(
+      chronicleBatchApplyResultText(i18next.getFixedT("ja"), {
+        counts: { ...counts, "candidate-events": 0 },
+        items: [],
+      }),
+    ).toBe("");
+  });
+
   it("tries every approved proposal in review-only mode", async () => {
     policy.mockResolvedValue({
       ...enabled,
