@@ -1273,7 +1273,12 @@ describe("場面を開いている間の Grid・AI の書込み", () => {
     );
     await act(async () => release());
     await waitFor(() => expect(harness.editors[0]?.isEditable).toBe(true));
-    expect(useUnplacedBeatsStore.getState().getBeats(SCENE_ID)).toEqual([]);
+    // 遅れた読込みは列を [] に戻さない。読み直した DB の列（Grid の分）を採る（W10r-1）。
+    await waitFor(() =>
+      expect(useUnplacedBeatsStore.getState().getBeats(SCENE_ID)).toEqual(
+        beats,
+      ),
+    );
     expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toBe(
       JSON.stringify(beats),
     );

@@ -37,6 +37,7 @@ import { unplaceBeat } from "./beat/beatOperations";
 import { beatDocOf, getUnplacedBeatBasis } from "./beat/unplacedBeatBasis";
 import { generateBeatsFromSynopsis } from "./beat/generateBeatsFromSynopsis";
 import * as stream from "./beat/streamInlineAiText";
+import { isUnplacedBeatLoading } from "./beat/unplacedBeatLoad";
 import {
   type UnplacedBeat,
   useUnplacedBeatsStore,
@@ -458,7 +459,9 @@ describe.each(["central", "linear"] as const)("%s", (mode) => {
         { content: [{ text: "grid" }] },
       ]);
       expect(persisted[1]).toEqual(added);
-      expect(current()).toEqual([saved, added]);
+      // 読み直しで置き場は DB と揃う（Grid の分も入る）。遅れた読込みが列を戻すことはない。
+      expect(current()).toEqual(persisted);
+      expect(current()[1]).toEqual(added);
     },
   );
 
@@ -1161,6 +1164,96 @@ describe.each(["central", "linear"] as const)(
       await waitFor(() => expect(getUnplacedBeatBasis(ID)).toBeUndefined());
       // 読めない列は読込みを見送るので（#1843）、置き場は前の中身のまま。基点だけを消す。
       expect(current()).toEqual([saved]);
+    });
+  },
+);
+
+// W10r-1：読込みの結果を採る前に、読み始めてから置き場が変わったかを比べる。変わっていれば、その読込みは
+// 本文も版も列も基点も採らず、Grid の書込みが終わってから一度だけ読み直す（読込みの途中の表示は動かさない）。
+describe.each(["central", "linear"] as const)(
+  "%s: 読込みの間に変わった置き場は、遅れて届いた読込みで採らない",
+  (mode) => {
+    const texts = () => current().map((beat) => beat.content[0]?.text);
+    // 本文を含む読込み（tree_nodes の SELECT）の数。読み直しの回数を数える。
+    const contentReads = () =>
+      db.afterSelect.mock.calls.filter(
+        ([row]) => typeof row === "object" && row !== null && "content" in row,
+      ).length;
+
+    it("読込みの間に Grid が足した行は、遅れた古い読込みで消えず、読み直した DB と揃う", async () => {
+      const read = holdSelect();
+      const view = render(pane(mode));
+      await read.held();
+      await act(async () => addUnplacedBeatFromGrid(ID, "grid"));
+      await read.release();
+      await ready(view.container);
+      // 列と基点の読み直しが採り終わる（読込みの保留が解ける）まで待つ。
+      await waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(false));
+      expect(texts()).toEqual(["saved", "grid"]);
+      expect(getUnplacedBeatBasis(ID)).toEqual({
+        version: db.row.version,
+        doc: beatDocOf(current()),
+      });
+    });
+
+    it("Grid の保存が終わるまでは読み直さず、終わったら一度だけ読み直して、列と基点を揃える", async () => {
+      const read = holdSelect();
+      render(pane(mode));
+      await read.held();
+      // Grid の保存を実物の経路で止める（読込みの試験と同じ形）。
+      const { wait, release } = gate();
+      // 保存そのもの（保存の前の本文の確認を含む）が読む分は、保存が返った時点で数え終える。
+      let readsAfterSave = -1;
+      const save = treeApi.saveSceneBeatsOnly;
+      const write = vi
+        .spyOn(treeApi, "saveSceneBeatsOnly")
+        .mockImplementationOnce(async (...args) => {
+          await wait;
+          const saved = await save(...args);
+          readsAfterSave = contentReads();
+          return saved;
+        });
+      const grid = addUnplacedBeatFromGrid(ID, "grid");
+      try {
+        await waitFor(() => expect(write).toHaveBeenCalledOnce());
+        const readsBefore = contentReads();
+        await read.release();
+        // 保存の途中では、古い読込みの列を採らず、読み直しもしない。読込みの保留は読み直すまで持つ。
+        expect(texts()).toEqual(["saved", "grid"]);
+        expect(isUnplacedBeatLoading(ID)).toBe(true);
+        expect(contentReads()).toBe(readsBefore);
+        release();
+        await act(async () => {
+          await grid;
+        });
+        await waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(false));
+        // 読み直しは保存の後に、一度だけ読む（保存の中の読込みは数えない）。
+        expect(contentReads() - readsAfterSave).toBe(1);
+        expect(texts()).toEqual(["saved", "grid"]);
+        expect(getUnplacedBeatBasis(ID)).toEqual({
+          version: db.row.version,
+          doc: beatDocOf(current()),
+        });
+      } finally {
+        // 失敗しても、保留の読込みと保存を閉じてから終える（次の試験へ持ち越さない）。
+        release();
+        await read.release();
+        await grid.catch(() => undefined);
+      }
+    });
+
+    it("読込みの間に変化が無ければ、従来どおり一度の読込みで列と基点を採る（置き場が無い場面も）", async () => {
+      const read = holdSelect();
+      const view = render(pane(mode));
+      await read.held();
+      await read.release();
+      await ready(view.container);
+      expect(texts()).toEqual(["saved"]);
+      expect(contentReads()).toBe(1);
+      expect(getUnplacedBeatBasis(ID)).toEqual({
+        version: db.row.version,
+        doc: beatDocOf([saved]),
+      });
     });
   },
 );
