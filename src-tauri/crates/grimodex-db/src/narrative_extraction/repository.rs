@@ -7267,6 +7267,101 @@ mod unit_tests {
         db
     }
 
+    fn phase_revision_fixture(
+        compiled: Value,
+    ) -> anyhow::Result<(Database, AppendRevisionPayload)> {
+        let db = crate::test_support::current_schema_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, title) VALUES ('proj-1', 'P1'), ('proj-2', 'P2');
+                 INSERT INTO codex_entries (id, project_id)
+                 VALUES ('entry-1', 'proj-1'), ('entry-2', 'proj-2');
+                 INSERT INTO codex_entry_phases (id, entry_id, version, label)
+                 VALUES ('phase-1', 'entry-1', 3, 'A'), ('phase-2', 'entry-2', 5, 'B');
+                 INSERT INTO narrative_extraction_runs
+                    (id, project_id, surface_path_id, scope_json, spec_json, spec_digest, status, created_at)
+                 VALUES ('run-1', 'proj-1', 'codex.extract', '{}', '{}', 'test', 'running', datetime('now'));
+                 INSERT INTO narrative_proposal_sets
+                    (id, run_id, project_id, set_kind, created_at, updated_at)
+                 VALUES ('set-1', 'run-1', 'proj-1', 'codex', datetime('now'), datetime('now'));
+                 INSERT INTO narrative_proposals
+                    (id, proposal_set_id, proposal_key, kind, payload_json, current_revision_id, created_at, updated_at)
+                 VALUES ('prop-1', 'set-1', 'key-1', 'codex', '{}', 'rev-1', datetime('now'), datetime('now'));
+                 INSERT INTO narrative_proposal_revisions
+                    (id, proposal_id, revision_number, payload_json, created_at, created_by)
+                 VALUES ('rev-1', 'prop-1', 1, '{}', datetime('now'), 'system');",
+            )?;
+            Ok(())
+        })?;
+        let payload = AppendRevisionPayload {
+            project_id: "proj-1".into(),
+            run_id: "run-1".into(),
+            proposal_id: "prop-1".into(),
+            expected_current_revision_id: "rev-1".into(),
+            payload_json: json!({ "compiledOperation": compiled }),
+            created_by: None,
+            reconciliation_envelope: None,
+            inherit_reconciliation_envelope: None,
+        };
+        Ok((db, payload))
+    }
+
+    fn phase_revision_count(db: &Database) -> anyhow::Result<i64> {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM narrative_proposal_revisions WHERE proposal_id = 'prop-1'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    #[test]
+    fn revision_append_patch_phase_missing_from_project_reports_not_found() -> anyhow::Result<()> {
+        let (db, payload) = phase_revision_fixture(json!({
+            "kind": "codex.phase.patch",
+            "payload": { "phaseId": "phase-2", "baseVersion": 5, "detailOverrides": [] }
+        }))?;
+        let err = append_revision(&db, payload).expect_err("作品に属さない時期は拒む");
+        assert_eq!(err.to_string(), "codex phase 'phase-2' not found");
+        assert_eq!(phase_revision_count(&db)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn revision_append_patch_phase_in_project_is_accepted() -> anyhow::Result<()> {
+        let (db, payload) = phase_revision_fixture(json!({
+            "kind": "codex.phase.patch",
+            "payload": { "phaseId": "phase-1", "baseVersion": 3, "detailOverrides": [] }
+        }))?;
+        append_revision(&db, payload)?;
+        assert_eq!(phase_revision_count(&db)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn revision_append_without_phase_operation_is_unchanged() -> anyhow::Result<()> {
+        for compiled in [Value::Null, json!({ "kind": "codex.entry.create" })] {
+            let (db, payload) = phase_revision_fixture(compiled)?;
+            append_revision(&db, payload)?;
+            assert_eq!(phase_revision_count(&db)?, 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn revision_append_patch_payload_unreadable_is_refused() -> anyhow::Result<()> {
+        let (db, payload) = phase_revision_fixture(json!({
+            "kind": "codex.phase.patch", "payload": {}
+        }))?;
+        let err = append_revision(&db, payload).expect_err("読めない時期の変更は拒む");
+        assert!(err
+            .to_string()
+            .starts_with("invalid codex.phase.patch payload:"));
+        assert_eq!(phase_revision_count(&db)?, 1);
+        Ok(())
+    }
+
     fn insert_automatic_run_for_api_test(db: &Database, run_id: &str, run_kind: &str) {
         db.with_conn(|conn| {
             conn.execute(
