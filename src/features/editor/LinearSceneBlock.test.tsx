@@ -1768,8 +1768,11 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
     });
   const save = () => act(() => saveScene(SCENE_ID));
 
-  /** 書込みより前に出た読込みが、書込みの前の値を置き場に戻してから使える状態になる順。 */
-  it("読込みが置き場を書込みの前に戻した時は引き継がず、足した分は消えない", async () => {
+  /**
+   * 書込みより前に出て、書込みの後に届いた読込み。読んだ列は書込みの前の値なので置き場へ入れず、
+   * 書込みの後に読み直す（W10r-1）。読込みの版は書込みの版と同じ時に引き継がれ、本文は保存できる。
+   */
+  it("読込みが置き場を書込みの前に戻さなければ、Grid の版を引き継いで本文を保存でき、足した分も残る", async () => {
     let releaseLoad!: () => void;
     mockLoadSceneFull.mockImplementationOnce(() => {
       const read = { ...db, projectId: TEST_PROJECT_ID };
@@ -1807,7 +1810,12 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
     });
     await typeBody();
 
-    await expect(save()).rejects.toThrow("conflict");
+    // 読込みは置き場を戻さないので、版は引き継がれ、本文は衝突せず保存できる。足した分は DB に残る。
+    // Grid の保存は本文を変えない（置き場の列だけを書く）。本文の保存は、その版を引き継いで一つ進める。
+    const versionBeforeSave = db.version;
+    await save();
+    expect(db.version).toBe(versionBeforeSave + 1);
+    expect(db.content).toContain("追記");
     expect(dbBeats()).toEqual(["grid"]);
     unmount();
   });
