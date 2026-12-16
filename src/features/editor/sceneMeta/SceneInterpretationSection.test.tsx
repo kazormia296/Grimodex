@@ -3240,4 +3240,190 @@ describe("SceneInterpretationSection — 前と同じ扱いにする（U4d、場
       screen.queryByRole("button", { name: "前と同じ扱いにする（2件）" }),
     ).toBeNull();
   });
+
+  it("disables the press while its writes run", async () => {
+    list.mockResolvedValue(
+      page([item({ proposalId: "p1", existingEvents: [sameOf("e1")] })]),
+    );
+    readTitles();
+    readTarget.mockResolvedValue(targetOf("p1", [sameOf("e1")]));
+    let finish: (value: unknown) => void = () => {};
+    resolveCandidates.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    renderSection();
+    await openSection();
+    fireEvent.click(await sameBatchButton());
+    await waitFor(() => expect(resolveCandidates).toHaveBeenCalledTimes(1));
+    expect(await sameBatchButton()).toBeDisabled();
+    finish(written);
+    expect(
+      await screen.findByTestId("chronicle-same-batch-result"),
+    ).toBeVisible();
+  });
+
+  it("shows no count and no button while a target is still being read", async () => {
+    list.mockResolvedValue(
+      page([item({ proposalId: "p1", existingEvents: [sameOf("e1")] })]),
+    );
+    readTitles();
+    let release: (value: unknown) => void = () => {};
+    readTarget.mockReturnValue(
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    renderSection();
+    await openSection();
+    await waitFor(() => expect(readTarget).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("scene-same-batch")).toBeNull();
+    release(targetOf("p1", [sameOf("e1")]));
+    expect(await sameBatchButton()).toHaveTextContent(
+      "前と同じ扱いにする（1件）",
+    );
+  });
+
+  it("shows no count and no button while a later page of the list is still being read", async () => {
+    let releasePage: (value: unknown) => void = () => {};
+    list.mockImplementation(async (query: { cursor?: string }) => {
+      if (query.cursor === "next")
+        return new Promise((resolve) => {
+          releasePage = resolve;
+        });
+      return page(
+        [item({ proposalId: "p1", existingEvents: [sameOf("e1")] })],
+        "next",
+      );
+    });
+    readTitles();
+    readTarget.mockImplementation(async (r: { proposalId: string }) =>
+      targetOf(r.proposalId, [sameOf(r.proposalId === "p1" ? "e1" : "e2")]),
+    );
+    renderSection();
+    await openSection();
+    await waitFor(() =>
+      expect(list).toHaveBeenCalledWith(
+        expect.objectContaining({ cursor: "next" }),
+      ),
+    );
+    expect(screen.queryByTestId("scene-same-batch")).toBeNull();
+    expect(readTarget).not.toHaveBeenCalled();
+    releasePage(
+      page([item({ proposalId: "p2", existingEvents: [sameOf("e2")] })]),
+    );
+    expect(await sameBatchButton()).toHaveTextContent(
+      "前と同じ扱いにする（2件）",
+    );
+  });
+
+  it("shows no stale count while the list is read again after a press whose list read failed", async () => {
+    const decided = new Set<string>();
+    let failNextList = false;
+    let holding = false;
+    let held = 0;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    list.mockImplementation(async () => {
+      if (failNextList) {
+        failNextList = false;
+        // From here on the count's target reads wait until the test releases them.
+        holding = true;
+        throw new Error("offline");
+      }
+      return page([
+        item({ proposalId: "p1", existingEvents: [sameOf("e1")] }),
+        item({ proposalId: "p2", existingEvents: [sameOf("e2")] }),
+      ]);
+    });
+    readTitles();
+    readTarget.mockImplementation(async (r: { proposalId: string }) => {
+      if (holding) {
+        held += 1;
+        await gate;
+      }
+      return {
+        kind: "target",
+        target: {
+          proposal: {
+            proposalId: r.proposalId,
+            revisionId: "r1",
+            application: null,
+            latestDecision: decided.has(r.proposalId)
+              ? {
+                  proposalId: r.proposalId,
+                  revisionId: "r1",
+                  decisionJson: { probableDuplicateChoice: "skip-as-same" },
+                }
+              : null,
+            existingEvents: [sameOf(r.proposalId === "p1" ? "e1" : "e2")],
+          },
+        },
+      };
+    });
+    resolveCandidates.mockImplementation(async (r: { proposalId: string }) => {
+      decided.add(r.proposalId);
+      failNextList = true;
+      return written;
+    });
+    renderSection();
+    await openSection();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "前と同じ扱いにする（2件）" }),
+    );
+    await waitFor(() => expect(held).toBeGreaterThan(0));
+    expect(screen.queryByTestId("scene-same-batch")).toBeNull();
+    release();
+    expect(
+      await screen.findByRole("button", { name: "前と同じ扱いにする（0件）" }),
+    ).toBeDisabled();
+  });
+
+  it("reads each page once and each candidate once to count, at most candidates plus pages", async () => {
+    // A scene of three pages: four proposals have one "same" candidate, one has none. The real
+    // scene's distribution is not read here; this pins the read count for this shape.
+    const candidates = 4;
+    const pages = 3;
+    list.mockImplementation(async (query: { cursor?: string }) => {
+      if (query.cursor === "c2")
+        return page(
+          [
+            item({ proposalId: "p3", existingEvents: [sameOf("e2")] }),
+            item({ proposalId: "p4", existingEvents: [] }),
+          ],
+          "c3",
+        );
+      if (query.cursor === "c3")
+        return page([
+          item({ proposalId: "p5", existingEvents: [sameOf("e1")] }),
+        ]);
+      return page(
+        [
+          item({ proposalId: "p1", existingEvents: [sameOf("e1")] }),
+          item({ proposalId: "p2", existingEvents: [sameOf("e2")] }),
+        ],
+        "c2",
+      );
+    });
+    readTitles();
+    readTarget.mockImplementation(async (r: { proposalId: string }) =>
+      targetOf(r.proposalId, [
+        sameOf(r.proposalId === "p1" || r.proposalId === "p5" ? "e1" : "e2"),
+      ]),
+    );
+    renderSection();
+    await openSection();
+    expect(await sameBatchButton()).toHaveTextContent(
+      "前と同じ扱いにする（4件）",
+    );
+    // The section's own first page is one list read; the count reads the other pages and one
+    // target per candidate. Together that is at most candidates + pages.
+    const countReads =
+      list.mock.calls.length - 1 + readTarget.mock.calls.length;
+    expect(countReads).toBeLessThanOrEqual(candidates + pages);
+    expect(countReads).toBe(candidates + pages);
+  });
 });
