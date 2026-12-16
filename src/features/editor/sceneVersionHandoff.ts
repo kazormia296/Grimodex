@@ -19,6 +19,11 @@ export interface SceneVersionHandoff {
   foreshadowRows?: readonly ForeshadowRow[];
   /** 書き手が DB に書いた未配置ビートの列。 */
   unplacedBeatsDoc: string;
+  /**
+   * 置き場が書いた列に、書いている間の行単位の編集（追加・編集・削除・並べ替え）だけを
+   * 重ねている時に true。書いた列と違っても引き継ぐ。丸ごとの入れ替えは呼び手が除く。
+   */
+  storeEdited?: boolean;
 }
 
 type Receiver = (handoff: SceneVersionHandoff) => void;
@@ -61,6 +66,7 @@ export function handOffSceneVersion(
   // 画面の版を進めると、次の保存が書いた分を通知なく消す。
   if (
     handoff.contentJson === undefined &&
+    !handoff.storeEdited &&
     !hasWrittenBeats(sceneId, handoff.unplacedBeatsDoc)
   ) {
     return;

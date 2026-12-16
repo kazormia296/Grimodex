@@ -34,6 +34,7 @@ import { setAiProviderReady } from "@/test-utils/aiProviderReady";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import { addUnplacedBeatFromGrid } from "./beat/addUnplacedBeatFromGrid";
 import { unplaceBeat } from "./beat/beatOperations";
+import { beatDocOf, getUnplacedBeatBasis } from "./beat/unplacedBeatBasis";
 import { generateBeatsFromSynopsis } from "./beat/generateBeatsFromSynopsis";
 import * as stream from "./beat/streamInlineAiText";
 import {
@@ -1121,3 +1122,45 @@ describe("central: 下書きを戻すか選ぶ画面の間の末尾への配置"
     },
   );
 });
+
+// W10a-1：読込み（R2・R3）、保存（R5）、読込みの失敗（R7）で、Grid の書込みの基点が記録される。
+describe.each(["central", "linear"] as const)(
+  "Grid の書込みの基点（%s）",
+  (mode) => {
+    it("読込みの後、読んだ版と列を基点にする", async () => {
+      const view = render(pane(mode));
+      await ready(view.container);
+      await waitFor(() => expect(current()).toEqual([saved]));
+      expect(getUnplacedBeatBasis(ID)).toEqual({
+        version: db.row.version,
+        doc: beatDocOf([saved]),
+      });
+    });
+
+    it("本文の保存が成功したら、書いた列と保存の結果の版を基点にする", async () => {
+      const view = render(pane(mode));
+      await ready(view.container);
+      await waitFor(() => expect(current()).toEqual([saved]));
+      append(editorIn(view.container), " 追記");
+      await flush();
+      expect(db.bodyWrites()).toHaveLength(1);
+      expect(db.row.version).toBeGreaterThan(0);
+      expect(getUnplacedBeatBasis(ID)).toEqual({
+        version: db.row.version,
+        doc: beatDocOf(current()),
+      });
+    });
+
+    it("読込みに失敗したら、基点を消す", async () => {
+      const view = render(pane(mode));
+      await ready(view.container);
+      await waitFor(() => expect(getUnplacedBeatBasis(ID)).toBeDefined());
+      // 未配置の列だけを壊す（本文の読込みは別に進むので、本文の列は変えない）。
+      db.row.unplacedBeatsDoc = "{";
+      reload();
+      await waitFor(() => expect(getUnplacedBeatBasis(ID)).toBeUndefined());
+      // 読めない列は読込みを見送るので（#1843）、置き場は前の中身のまま。基点だけを消す。
+      expect(current()).toEqual([saved]);
+    });
+  },
+);

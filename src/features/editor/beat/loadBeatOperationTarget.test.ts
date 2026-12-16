@@ -178,7 +178,6 @@ describe("loadBeatOperationTarget", () => {
     ],
     ["invalid-beats", "UPDATE tree_nodes SET unplaced_beats_doc = '['"],
     ["invalid-beats", "UPDATE tree_nodes SET unplaced_beats_doc = '{}'"],
-    ["invalid-beats", "UPDATE tree_nodes SET unplaced_beats_doc = '[null]'"],
   ])("%s: %s", async (reason, sql) => {
     sqlite.exec(sql);
     expect(await loadBeatOperationTarget("s")).toStrictEqual({
@@ -186,5 +185,44 @@ describe("loadBeatOperationTarget", () => {
       reason,
     });
     expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  // 壊れた要素（null や非オブジェクト）は飛ばして読む。置き場の読込みと同じ規則（W10a-1 D3）。
+  it("null と非オブジェクトの要素は飛ばして読む", async () => {
+    sqlite.exec(
+      `UPDATE tree_nodes SET unplaced_beats_doc = '[null, 1, "x", {"id":"Y"}]'`,
+    );
+    expect(await loadBeatOperationTarget("s")).toMatchObject({
+      status: "loaded",
+      beats: [{ id: "Y" }],
+    });
+  });
+
+  // 配列の要素の行は読み、書く時に applyBeatOperation が invalid-beats で拒む（W10a-1 D3）。
+  it("配列の要素の行は読み、書く時に invalid-beats で拒む", async () => {
+    sqlite.exec("UPDATE tree_nodes SET unplaced_beats_doc = '[[1]]'");
+    const target = await loadBeatOperationTarget("s");
+    expect(target).toMatchObject({ status: "loaded" });
+    if (target.status !== "loaded") return;
+    expect(
+      applyBeatOperation(target.beats, target.placedBeatIds, {
+        kind: "add",
+        beat: {
+          id: "n",
+          beatType: "free",
+          pov: null,
+          collapsed: false,
+          content: [{ type: "text", text: "N" }],
+        },
+      }),
+    ).toMatchObject({ status: "rejected", reason: "invalid-beats" });
+  });
+
+  it("null だけの列は空の配列として読む", async () => {
+    sqlite.exec("UPDATE tree_nodes SET unplaced_beats_doc = '[null]'");
+    expect(await loadBeatOperationTarget("s")).toMatchObject({
+      status: "loaded",
+      beats: [],
+    });
   });
 });

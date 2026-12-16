@@ -42,6 +42,14 @@ beforeEach(() => {
   mockLoadBeatById.mockResolvedValue({
     id: "beat-1",
     text: "Beat A",
+    // 開いた時の行（編集の before）。
+    before: {
+      id: "beat-1",
+      beatType: "free",
+      pov: null,
+      collapsed: false,
+      content: [{ type: "text", text: "Beat A" }],
+    },
   });
   // Reset global card tab mode between tests.
   useGridStore.getState().setCardTabMode("auto");

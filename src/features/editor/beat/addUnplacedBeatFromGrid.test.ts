@@ -16,17 +16,39 @@ vi.mock("@/features/tree/treeStore", () => ({
   },
 }));
 
+// 書く直前の DB の読み（loadBeatOperationTarget）も、下の DB の一行を読む模型にする。
+vi.mock("./loadBeatOperationTarget", () => ({
+  loadBeatOperationTarget: vi.fn(),
+}));
+
 import { loadSceneFull, saveSceneBeatsOnly } from "@/features/tree/api";
 import {
   addUnplacedBeatFromGrid,
   prepareUnplacedBeatsForGrid,
 } from "./addUnplacedBeatFromGrid";
+import { loadBeatOperationTarget } from "./loadBeatOperationTarget";
 import { onSceneVersionHandoff } from "../sceneVersionHandoff";
 import { _resetGridBeatMutationQueueForTests } from "./gridBeatMutationQueue";
 import { keepBeatsThroughLoad, setLoadedBeats } from "./unplacedBeatLoad";
+import { clearAllUnplacedBeatBases } from "./unplacedBeatBasis";
 
 const mockLoadSceneFull = vi.mocked(loadSceneFull);
 const mockSaveSceneBeatsOnly = vi.mocked(saveSceneBeatsOnly);
+const mockLoadBeatOperationTarget = vi.mocked(loadBeatOperationTarget);
+
+// この試験の DB の一行。loadSceneFull と loadBeatOperationTarget が同じ値を読む。
+let sceneDoc = { unplacedBeatsDoc: "[]", version: 0 };
+
+function setSceneDoc(doc: string | unknown[], version = 0): void {
+  const unplacedBeatsDoc = typeof doc === "string" ? doc : JSON.stringify(doc);
+  sceneDoc = { unplacedBeatsDoc, version };
+  mockLoadSceneFull.mockResolvedValue({
+    content: "",
+    unplacedBeatsDoc,
+    projectId: "project-1",
+    version,
+  });
+}
 
 function makeExistingBeat(id: string, text: string): UnplacedBeat {
   return {
@@ -42,11 +64,25 @@ beforeEach(() => {
   _resetGridBeatMutationQueueForTests();
   useUnplacedBeatsStore.setState({ sceneBeats: {} });
   vi.clearAllMocks();
-  mockLoadSceneFull.mockResolvedValue({
-    content: "",
-    unplacedBeatsDoc: "[]",
-    projectId: "project-1",
-    version: 0,
+  // 前の試験の基点と、未消費の応答の指定を残さない。
+  mockSaveSceneBeatsOnly.mockReset();
+  clearAllUnplacedBeatBases();
+  setSceneDoc("[]");
+  mockLoadBeatOperationTarget.mockImplementation(async () => {
+    // 壊れた要素（null や非オブジェクト）は、読込みと同じく飛ばす。
+    const parsed = JSON.parse(sceneDoc.unplacedBeatsDoc) as unknown[];
+    return {
+      status: "loaded",
+      projectId: "project-1",
+      version: sceneDoc.version,
+      content: "",
+      beats: parsed.filter((beat) => beat != null && typeof beat === "object"),
+      placedBeatIds: new Set<string>(),
+      expectedTarget: {
+        liveSceneFileBacked: false,
+        sceneIncarnationId: "incarnation",
+      },
+    } as unknown as Awaited<ReturnType<typeof loadBeatOperationTarget>>;
   });
   mockSaveSceneBeatsOnly.mockResolvedValue({
     unplacedBeatPreview: "preview",
@@ -63,12 +99,7 @@ describe("addUnplacedBeatFromGrid", () => {
 
   it("ストアが空のとき DB から既存 beat を hydrate してから追加する（データ消失防止）", async () => {
     const existingBeats = [makeExistingBeat("b-old", "古いBeat")];
-    mockLoadSceneFull.mockResolvedValue({
-      content: "",
-      unplacedBeatsDoc: JSON.stringify(existingBeats),
-      projectId: "project-1",
-      version: 0,
-    });
+    setSceneDoc(existingBeats);
 
     await addUnplacedBeatFromGrid("s1", "新しいBeat");
 
@@ -84,26 +115,32 @@ describe("addUnplacedBeatFromGrid", () => {
   });
 
   it("ストアに既存 beat があるときも最新の OCC revision を読む", async () => {
-    const existing = [makeExistingBeat("b-existing", "既存")];
-    useUnplacedBeatsStore.getState().setBeats("s1", existing, "load");
+    const existing = makeExistingBeat("b-existing", "既存");
+    setSceneDoc([existing], 3);
+    await prepareUnplacedBeatsForGrid("s1");
+    // 開いた後に別の窓が行を足し、版が進む。この窓の置き場は古いまま。
+    setSceneDoc([existing, makeExistingBeat("b-other", "別窓")], 4);
 
     await addUnplacedBeatFromGrid("s1", "追加Beat");
 
-    expect(mockLoadSceneFull).toHaveBeenCalledOnce();
-
+    expect(mockSaveSceneBeatsOnly).toHaveBeenCalledOnce();
+    expect(mockSaveSceneBeatsOnly.mock.calls[0][1].baseVersion).toBe(4);
     const savedDoc = JSON.parse(
       mockSaveSceneBeatsOnly.mock.calls[0][1].unplacedBeatsDoc,
     ) as UnplacedBeat[];
-    expect(savedDoc).toHaveLength(2);
+    expect(savedDoc.map((beat) => beat.id)).toEqual([
+      "b-existing",
+      "b-other",
+      expect.any(String),
+    ]);
+    expect(savedDoc[2].content[0]).toMatchObject({
+      type: "text",
+      text: "追加Beat",
+    });
   });
 
   it("DB の unplacedBeatsDoc が空配列の場合に新規追加だけ保存する", async () => {
-    mockLoadSceneFull.mockResolvedValue({
-      content: "",
-      unplacedBeatsDoc: "[]",
-      projectId: "project-1",
-      version: 0,
-    });
+    setSceneDoc("[]");
 
     await addUnplacedBeatFromGrid("s1", "初beat");
 
@@ -118,24 +155,14 @@ describe("addUnplacedBeatFromGrid", () => {
   });
 
   it("DB が壊れた JSON を返したら保存せず、既存Beat上書きを拒否する", async () => {
-    mockLoadSceneFull.mockResolvedValue({
-      content: "",
-      unplacedBeatsDoc: "invalid-json",
-      projectId: "project-1",
-      version: 0,
-    });
+    setSceneDoc("invalid-json");
 
     await expect(addUnplacedBeatFromGrid("s1", "beat")).rejects.toThrow();
     expect(mockSaveSceneBeatsOnly).not.toHaveBeenCalled();
   });
 
   it("DB の空配列も hydrated として保持し、strict commit時の再読込を不要にする", async () => {
-    mockLoadSceneFull.mockResolvedValue({
-      content: "",
-      unplacedBeatsDoc: "[]",
-      projectId: "project-1",
-      version: 0,
-    });
+    setSceneDoc("[]");
 
     await addUnplacedBeatFromGrid("s1", "first");
     await addUnplacedBeatFromGrid("s1", "second");
@@ -144,12 +171,7 @@ describe("addUnplacedBeatFromGrid", () => {
   });
 
   it("追加後に saveSceneBeatsOnly を呼ぶ", async () => {
-    mockLoadSceneFull.mockResolvedValue({
-      content: "",
-      unplacedBeatsDoc: "[]",
-      projectId: "project-1",
-      version: 0,
-    });
+    setSceneDoc("[]");
 
     await addUnplacedBeatFromGrid("s1", "テスト");
 
@@ -159,6 +181,7 @@ describe("addUnplacedBeatFromGrid", () => {
 
   it("DB 書き込み失敗時はストアを元に戻して例外を伝播する", async () => {
     const existing = [makeExistingBeat("b-existing", "既存")];
+    setSceneDoc(existing);
     useUnplacedBeatsStore.getState().setBeats("s1", existing, "load");
     mockSaveSceneBeatsOnly.mockRejectedValueOnce(new Error("disk full"));
 
@@ -185,16 +208,11 @@ describe("addUnplacedBeatFromGrid", () => {
 
 describe("Grid の初期読込みで壊れた行（null の要素）を飛ばして開く", () => {
   function mockBrokenDoc() {
-    mockLoadSceneFull.mockResolvedValue({
-      content: "",
-      unplacedBeatsDoc: JSON.stringify([
-        makeExistingBeat("b-1", "一つ目"),
-        null,
-        makeExistingBeat("b-2", "二つ目"),
-      ]),
-      projectId: "project-1",
-      version: 0,
-    });
+    setSceneDoc([
+      makeExistingBeat("b-1", "一つ目"),
+      null,
+      makeExistingBeat("b-2", "二つ目"),
+    ]);
   }
 
   it("未読込みの場面を開くと、null の要素を置き場に入れない", async () => {

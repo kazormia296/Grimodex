@@ -14,6 +14,8 @@ import {
   editUnplacedBeatFromGrid,
   loadBeatTextById,
 } from "@/features/editor/beat/editUnplacedBeatFromGrid";
+import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
+import { getConfirmedGridBeat } from "@/features/editor/beat/unplacedBeatBasis";
 import { useGridStore } from "./gridStore";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import { useLatestValueDraftController } from "@/application/lifecycle/latestValueDraftController";
@@ -440,6 +442,8 @@ function BeatListItem({
   const [draft, setDraft] = useState("");
   const [savedDraft, setSavedDraft] = useState<string | null>(null);
   const [draftBeatId, setDraftBeatId] = useState<string | null>(null);
+  // 開いた時の行。保存は、DB の行がこれと同じ時だけ書く（別の窓の変更を消さない）。
+  const draftBeforeRef = useRef<UnplacedBeat | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const editingRef = useRef(false);
   const mountedRef = useRef(true);
@@ -451,10 +455,17 @@ function BeatListItem({
     `grid-beat:${sceneId}:${draftBeatId ?? ""}`,
     savedDraft ?? previewText,
     async (next) => {
-      if (!draftBeatId) {
+      const before = draftBeforeRef.current;
+      if (!draftBeatId || !before) {
         throw new Error(`Grid Beat edit target is unavailable: ${sceneId}`);
       }
-      await editUnplacedBeatFromGrid(sceneId, draftBeatId, next);
+      await editUnplacedBeatFromGrid(sceneId, draftBeatId, next, before);
+      // この編集が保存した行を、次の保存の基点にする。開いた時の行は、保存の後には古い（取消の保存が拒まれる）。
+      // 基点は欄の間で共有されるので、保存の間に別の番号を開いていたら、その番号の基点を上書きしない。
+      const confirmed = getConfirmedGridBeat(sceneId, draftBeatId);
+      if (confirmed && draftBeforeRef.current?.id === draftBeatId) {
+        draftBeforeRef.current = confirmed;
+      }
     },
   );
 
@@ -495,6 +506,7 @@ function BeatListItem({
       }
       // 別の番号なら新しい controller ができる。前の番号の取消保存には触れない。
       if (draftBeatId === loaded.id) draftController.reset(loaded.text);
+      draftBeforeRef.current = loaded.before;
       setDraftBeatId(loaded.id);
       setDraft(loaded.text);
       setSavedDraft(loaded.text);

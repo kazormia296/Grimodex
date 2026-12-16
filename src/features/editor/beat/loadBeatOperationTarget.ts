@@ -70,13 +70,18 @@ export async function loadBeatOperationTarget(sceneId: string) {
     return rejectBeat("missing-binding");
   const placedBeatIds = readPlacedIds(content);
   if (!placedBeatIds) return rejectBeat("invalid-content");
-  let beats: unknown;
+  let parsed: unknown;
   try {
-    beats = JSON.parse(row.unplacedBeatsDoc);
+    parsed = JSON.parse(row.unplacedBeatsDoc);
   } catch {
     return rejectBeat("invalid-beats");
   }
-  if (!isObjectArray(beats)) return rejectBeat("invalid-beats");
+  if (!Array.isArray(parsed)) return rejectBeat("invalid-beats");
+  // 壊れた要素（null や非オブジェクト）は飛ばす。置き場の読込み（setLoadedBeats）と同じ規則。
+  const beats = parsed.filter(
+    (beat) => beat != null && typeof beat === "object",
+  );
+  // 配列の要素の行はここでは拒まない。書く時に applyBeatOperation が invalid-beats で拒む（W10a-1 D3）。
   return {
     status: "loaded",
     projectId,

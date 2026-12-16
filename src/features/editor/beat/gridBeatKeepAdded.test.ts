@@ -8,6 +8,7 @@ import { _resetGridBeatMutationQueueForTests } from "./gridBeatMutationQueue";
 import { buildUnplacedBeatPreview } from "./unplacedBeatPreview";
 import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import type { UnplacedBeat } from "./unplacedBeatsStore";
+import { loadBeatOperationTarget } from "./loadBeatOperationTarget";
 import { onSceneVersionHandoff } from "../sceneVersionHandoff";
 import { loadSceneFull, saveSceneBeatsOnly } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -26,8 +27,14 @@ vi.mock("@/features/tree/treeStore", () => ({
   },
 }));
 
+// 書く直前の DB の読み（loadBeatOperationTarget）は、開いた時と同じ列（版 3）を返す模型にする。
+vi.mock("./loadBeatOperationTarget", () => ({
+  loadBeatOperationTarget: vi.fn(),
+}));
+
 const mockLoad = vi.mocked(loadSceneFull);
 const mockSave = vi.mocked(saveSceneBeatsOnly);
+const mockTarget = vi.mocked(loadBeatOperationTarget);
 // 置き場は呼ぶたびに読み直す（取得時の snapshot を使わない）。
 const store = () => useUnplacedBeatsStore.getState();
 
@@ -95,6 +102,21 @@ beforeEach(() => {
     contentUpdatedAt: "2026-01-01T00:00:00.000Z",
   });
   store().setBeats("s1", seed(), "load");
+  mockTarget.mockImplementation(
+    async () =>
+      ({
+        status: "loaded",
+        projectId: "p",
+        version: 3,
+        content: "",
+        beats: seed(),
+        placedBeatIds: new Set<string>(),
+        expectedTarget: {
+          liveSceneFileBacked: false,
+          sceneIncarnationId: "inc",
+        },
+      }) as unknown as Awaited<ReturnType<typeof loadBeatOperationTarget>>,
+  );
 });
 
 afterEach(() => {
@@ -104,10 +126,13 @@ afterEach(() => {
 
 const paths = [
   { name: "追加", save: () => addUnplacedBeatFromGrid("s1", "Grid の追加") },
-  { name: "書換え", save: () => editUnplacedBeatFromGrid("s1", "b2", "Grid") },
+  {
+    name: "書換え",
+    save: () => editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]),
+  },
   {
     name: "空文字の削除",
-    save: () => editUnplacedBeatFromGrid("s1", "b2", ""),
+    save: () => editUnplacedBeatFromGrid("s1", "b2", "", seed()[1]),
   },
   {
     name: "追加欄の書換え",
@@ -150,16 +175,61 @@ describe.each(paths)("保存の経路「$name」", ({ save }) => {
 });
 
 describe("保存の間の変化", () => {
-  it("保存の間の読込みで行が消え、内容が変わっても、失敗後は保存前の列へ戻る", async () => {
+  it("読込みが別の行だけを変えた時は、失敗後に仮表示した行だけを戻す", async () => {
+    const changed = beat("b1", "読込みで変わった");
+    const shown = { ...beat("b2", "Grid"), collapsed: true };
     const error = new Error("disk full");
     mockSave.mockImplementationOnce(async () => {
-      store().setBeats("s1", [beat("b1", "読込みで変わった")], "load");
+      expect(store().getBeats("s1")[1]).toEqual(shown);
+      store().setBeats("s1", [changed, shown], "load");
       throw error;
     });
-    await expect(editUnplacedBeatFromGrid("s1", "b2", "Grid")).rejects.toBe(
-      error,
-    );
-    expect(store().getBeats("s1")).toEqual(seed());
+    await expect(
+      editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]),
+    ).rejects.toBe(error);
+    expect(store().getBeats("s1")).toEqual([changed, seed()[1]]);
+  });
+
+  it("読込みが仮表示した行を消し、別の行を変えた時は、失敗後も読込みの列を残す", async () => {
+    const loaded = [beat("b1", "読込みで変わった")];
+    const error = new Error("disk full");
+    mockSave.mockImplementationOnce(async () => {
+      store().setBeats("s1", loaded, "load");
+      throw error;
+    });
+    await expect(
+      editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]),
+    ).rejects.toBe(error);
+    expect(store().getBeats("s1")).toEqual(loaded);
+  });
+
+  it("追加した行が別の値に変わった時は、失敗後もその行を消さない", async () => {
+    const loaded = [...seed(), beat("new", "別の値")];
+    const error = new Error("disk full");
+    mockSave.mockImplementationOnce(async () => {
+      store().setBeats("s1", loaded, "load");
+      throw error;
+    });
+    await expect(
+      saveUnplacedBeatDraftFromGrid("s1", "new", "Grid"),
+    ).rejects.toBe(error);
+    expect(store().getBeats("s1")).toEqual(loaded);
+  });
+
+  it.each([
+    ["編集した行を変えた", "Grid"],
+    ["削除した番号の行を戻した", ""],
+  ])("読込みが%s時は、失敗後も同じ番号の行を戻さない", async (_, text) => {
+    const loaded = [beat("b2", "読込みの値"), seed()[0]];
+    const error = new Error("disk full");
+    mockSave.mockImplementationOnce(async () => {
+      store().setBeats("s1", loaded, "load");
+      throw error;
+    });
+    await expect(
+      editUnplacedBeatFromGrid("s1", "b2", text, seed()[1]),
+    ).rejects.toBe(error);
+    expect(store().getBeats("s1")).toEqual(loaded);
   });
 
   it("保存の間に置き場を消すと（作品の切替）、失敗後も場面のキーは戻らない", async () => {
@@ -168,9 +238,9 @@ describe("保存の間の変化", () => {
       store().resetForProject();
       throw error;
     });
-    await expect(editUnplacedBeatFromGrid("s1", "b2", "Grid")).rejects.toBe(
-      error,
-    );
+    await expect(
+      editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]),
+    ).rejects.toBe(error);
     expect(store().sceneBeats).not.toHaveProperty("s1");
   });
 });
@@ -180,11 +250,10 @@ describe("表示を作れない行", () => {
     ["null の要素", [null]],
     ["文字列", "壊れた"],
   ])(
-    "content が %s の行が増えても、保存の例外はそのまま届き、置き場と表示は保存前の値",
+    "content が %s の行も置き場に残り、表示は作れる行の分で、保存の例外はそのまま届く",
     async (_label, content) => {
       const bad = broken(content);
-      // 前提：この行は表示の作成で投げる。
-      expect(() => buildUnplacedBeatPreview([bad])).toThrow();
+      expect(() => buildUnplacedBeatPreview([bad])).not.toThrow();
       subscribeCenter();
       store().setBeats("s1", seed());
       const error = new Error("disk full");
@@ -194,13 +263,14 @@ describe("表示を作れない行", () => {
         landed = store().getBeats("s1");
         throw error;
       });
-      await expect(editUnplacedBeatFromGrid("s1", "b2", "Grid")).rejects.toBe(
-        error,
-      );
+      await expect(
+        editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]),
+      ).rejects.toBe(error);
       // 読込みでは直されず、そのまま置き場に入っていた。
       expect(landed).toEqual([...seed(), bad]);
-      expect(store().getBeats("s1")).toEqual(seed());
-      const want = buildUnplacedBeatPreview(seed());
+      expect(store().getBeats("s1")).toEqual(landed);
+      const want = buildUnplacedBeatPreview(landed);
+      expect(want).toEqual(buildUnplacedBeatPreview(seed()));
       expect(tree.setNodePreview).toHaveBeenLastCalledWith("s1", {
         unplaced: want.unplacedBeatPreview,
         unplacedBeatIds: want.unplacedBeatIds,
@@ -208,21 +278,24 @@ describe("表示を作れない行", () => {
     },
   );
 
-  it("正常な行と表示を作れない行が両方増えた時は、正常な行だけが残る", async () => {
+  it("正常な行と表示を作れない行が両方増えた時は、両方残り、表示は正常な行の分", async () => {
     const good = beat("x1", "正常な文");
     const bad = broken([null]);
+    const loaded = [...seed(), good, bad];
+    expect(() => buildUnplacedBeatPreview(loaded)).not.toThrow();
     subscribeCenter();
     store().setBeats("s1", seed());
     const error = new Error("disk full");
     mockSave.mockImplementationOnce(async () => {
-      store().setBeats("s1", [...seed(), good, bad], "load");
+      store().setBeats("s1", loaded, "load");
       throw error;
     });
-    await expect(editUnplacedBeatFromGrid("s1", "b2", "Grid")).rejects.toBe(
-      error,
-    );
-    expect(store().getBeats("s1")).toEqual([...seed(), good]);
-    const want = buildUnplacedBeatPreview([...seed(), good]);
+    await expect(
+      editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]),
+    ).rejects.toBe(error);
+    expect(store().getBeats("s1")).toEqual(loaded);
+    const want = buildUnplacedBeatPreview(loaded);
+    expect(want).toEqual(buildUnplacedBeatPreview([...seed(), good]));
     expect(tree.setNodePreview).toHaveBeenLastCalledWith("s1", {
       unplaced: want.unplacedBeatPreview,
       unplacedBeatIds: want.unplacedBeatIds,
@@ -247,9 +320,9 @@ describe("content が無い行（本文から外した空のビート）", () =>
         store().setBeats("s1", [...seed(), empty], "load");
         throw error;
       });
-      await expect(editUnplacedBeatFromGrid("s1", "b2", "Grid")).rejects.toBe(
-        error,
-      );
+      await expect(
+        editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]),
+      ).rejects.toBe(error);
       expect(store().getBeats("s1")).toEqual([...seed(), empty]);
       const want = buildUnplacedBeatPreview(seed());
       expect(tree.setNodePreview).toHaveBeenLastCalledWith("s1", {
@@ -285,7 +358,7 @@ describe("保存が成功する時", () => {
     const received = vi.fn();
     const unsubscribe = onSceneVersionHandoff("s1", received);
     try {
-      await editUnplacedBeatFromGrid("s1", "b2", "Grid");
+      await editUnplacedBeatFromGrid("s1", "b2", "Grid", seed()[1]);
     } finally {
       unsubscribe();
     }

@@ -70,6 +70,11 @@ vi.mock("@/features/tree/api", () => ({
   loadSceneFull: mockLoadSceneFull,
   saveSceneBeatsOnly: mockSaveBeatsOnly,
 }));
+// Grid の書込みの直前の読み（loadBeatOperationTarget）は、各試験の偽の DB の列を返す模型にする。
+const mockLoadBeatTarget = vi.hoisted(() => vi.fn());
+vi.mock("@/features/editor/beat/loadBeatOperationTarget", () => ({
+  loadBeatOperationTarget: mockLoadBeatTarget,
+}));
 vi.mock("@/features/agent-writes/prose", () => ({
   agentAcceptProseStage: vi.fn(async () => ({})),
 }));
@@ -352,9 +357,20 @@ import {
   type UnplacedBeat,
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { DndContext } from "@dnd-kit/core";
+import { listPlacedBeatsFromJson } from "@/features/editor/beat/listPlacedBeats";
 import { UnplacedBeatItem } from "./UnplacedBeatItem";
 
 const TEST_PROJECT_ID = "project-1";
+
+/** Grid の編集に渡す、開いている未配置の行（before）。試験ではこの時点で置き場と DB が一致している。 */
+function openedBeat(sceneId: string, id: string): UnplacedBeat {
+  const row = useUnplacedBeatsStore
+    .getState()
+    .getBeats(sceneId)
+    .find((beat) => beat.id === id);
+  if (!row) throw new Error(`test: no beat ${id}`);
+  return row;
+}
 
 /** 画面の上の未配置ビートの欄（先頭の 1 件）。 */
 function FirstBeatField({ sceneId }: { sceneId: string }) {
@@ -1710,6 +1726,25 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
         };
       },
     );
+    mockLoadBeatTarget.mockImplementation(async () => {
+      const beats = (JSON.parse(db.unplacedBeatsDoc) as unknown[]).filter(
+        (beat) => beat != null && typeof beat === "object",
+      );
+      return {
+        status: "loaded",
+        projectId: TEST_PROJECT_ID,
+        version: db.version,
+        content: db.content,
+        beats,
+        placedBeatIds: new Set(
+          listPlacedBeatsFromJson(JSON.parse(db.content)).map((p) => p.beatId),
+        ),
+        expectedTarget: {
+          liveSceneFileBacked: false,
+          sceneIncarnationId: "incarnation-1",
+        },
+      };
+    });
   });
 
   async function renderLoaded() {
@@ -1793,7 +1828,14 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
       await import("@/features/editor/beat/editUnplacedBeatFromGrid");
     const { unmount } = await renderLoaded();
     await gridAdd();
-    await act(() => editUnplacedBeatFromGrid(SCENE_ID, "grid", "edited"));
+    await act(() =>
+      editUnplacedBeatFromGrid(
+        SCENE_ID,
+        "grid",
+        "edited",
+        openedBeat(SCENE_ID, "grid"),
+      ),
+    );
     addBeat();
     await save();
 
@@ -1811,7 +1853,14 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
     const fieldIndex = createdEditors.length;
     const field = render(<FirstBeatField sceneId={SCENE_ID} />);
     await act(async () => {});
-    await act(() => editUnplacedBeatFromGrid(SCENE_ID, "grid", "edited"));
+    await act(() =>
+      editUnplacedBeatFromGrid(
+        SCENE_ID,
+        "grid",
+        "edited",
+        openedBeat(SCENE_ID, "grid"),
+      ),
+    );
 
     await act(async () => {
       const beatEditor = createdEditors[fieldIndex] as Editor;

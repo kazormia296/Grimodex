@@ -75,6 +75,28 @@ vi.mock("@/features/project/api", async (original) => ({
   ...(await original<typeof import("@/features/project/api")>()),
   getProject: async () => ({ language: "ja" }),
 }));
+// 書く直前の DB の読み（loadBeatOperationTarget）は、この試験の DB の一行（版・置き場）を返す模型にする。
+// 書込みは下の saveSceneBeatsOnly の mock が行い、その行を更新する。
+vi.mock("@/features/editor/beat/loadBeatOperationTarget", () => ({
+  loadBeatOperationTarget: async () => {
+    const current = row();
+    const parsed: unknown = JSON.parse(current.unplacedBeatsDoc);
+    return {
+      status: "loaded",
+      projectId: current.projectId,
+      version: current.version,
+      content: current.content,
+      beats: (Array.isArray(parsed) ? parsed : []).filter(
+        (beat) => beat != null && typeof beat === "object",
+      ),
+      placedBeatIds: new Set<string>(),
+      expectedTarget: {
+        liveSceneFileBacked: false,
+        sceneIncarnationId: "incarnation-admission",
+      },
+    };
+  },
+}));
 vi.mock("@/features/agent-writes/prose", async (original) => ({
   ...(await original<typeof import("@/features/agent-writes/prose")>()),
   loadLatestProposedProse: async () => null,
@@ -610,6 +632,20 @@ for (const confirm of ["Enter", "blur", "静止"]) {
     },
   );
 }
+
+it("保存の途中で取消して開き直した再編集は、先の保存が成功した後の保存も拒まない", async () => {
+  const view = grid(false);
+  const first = await view.edit("new1");
+  const end = holdWrite(false);
+  press(first, "Enter");
+  // 製品が書込みの前に DB の列を 1 回読む await を足したため、操作の直後には書込みが始まっていない。
+  await waitFor(() => expect(writes).toHaveBeenCalledOnce());
+  press(first, "Escape");
+  const again = await view.edit("new2");
+  press(again, "Enter");
+  await end();
+  expect(JSON.parse(row().unplacedBeatsDoc)[0].content[0].text).toBe("new2");
+});
 
 it("旧取消の失敗で再編集分と別欄の印を外さない", async () => {
   const a = grid(false);
