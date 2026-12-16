@@ -30,6 +30,10 @@ const listEventsMock = vi.hoisted(() => vi.fn().mockResolvedValue([]));
 const candidatesMock = vi.hoisted(() => vi.fn());
 
 vi.mock("./extraction/chronicleProposalActions", () => ({
+  getChronicleProposalActionTarget: async () => ({
+    kind: "target",
+    target: { proposal: { existingEvents: [] } },
+  }),
   approveAndApplyChronicleProposal: approveMock,
   recordChronicleProposalRejectionOrHold: decideMock,
   resolveChronicleProposalDuplicate: decideDuplicateMock,
