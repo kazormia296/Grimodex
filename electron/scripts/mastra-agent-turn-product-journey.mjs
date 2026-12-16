@@ -124,13 +124,39 @@ async function queryAuditRows(harness, page) {
 }
 
 /**
- * The first read after `open_workspace`: the open settles asynchronously, so
- * wait (as the Chronicle journey does) while the DB answers "switching" or
- * "no workspace", and fail on anything else.
+ * Whether the switch that `open_workspace` started for this path has hydrated
+ * its replacement scope. In the observed failure the first read landed while
+ * the switch was still at quiescence-started, and it was rejected with
+ * D2A_EGRESS_DENIED instead of answering "switching"; so the first read waits
+ * for this milestone.
  */
-async function waitForAuditRows(harness, page) {
+export function workspaceOpenHydrated(events, workspace) {
+  return (
+    Array.isArray(events) &&
+    events.some(
+      (event) =>
+        event?.kind === "workspace" &&
+        event.phase === "new-scope-hydrated" &&
+        event.to?.workspacePath === workspace,
+    )
+  );
+}
+
+/**
+ * The first read after `open_workspace`: the open settles asynchronously. Within
+ * one 30 s budget, wait until the switch has hydrated, then read; while the DB
+ * still answers "switching" or "no workspace", keep waiting. Every other error,
+ * including a D2A revocation of the read itself, fails the journey.
+ */
+async function waitForAuditRows(harness, page, workspace) {
   const outcome = await harness.waitUntil(
     async () => {
+      try {
+        const events = await harness.readLifecycleTrace(page);
+        if (!workspaceOpenHydrated(events, workspace)) return false;
+      } catch (error) {
+        return { ready: false, error };
+      }
       try {
         return { ready: true, rows: await queryAuditRows(harness, page) };
       } catch (error) {
@@ -167,7 +193,10 @@ export function createMastraAgentTurnJourney({ configureWorkspace }) {
           harness.invokeOk(gate.page, command, args);
         // Bind the main-trusted workspace (the identity carries it after Native's event).
         await invoke("open_workspace", { path: workspace });
-        assert.deepEqual(await waitForAuditRows(harness, gate.page), []);
+        assert.deepEqual(
+          await waitForAuditRows(harness, gate.page, workspace),
+          [],
+        );
 
         // Refusals: typed, and nothing is written.
         assertRefusal(

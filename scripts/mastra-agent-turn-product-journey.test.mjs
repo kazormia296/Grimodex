@@ -22,6 +22,7 @@ import {
   createMastraAgentTurnJourney,
   startRequest,
   withMastraGateEnvironment,
+  workspaceOpenHydrated,
 } from "../electron/scripts/mastra-agent-turn-product-journey.mjs";
 
 const CONTRACT = "mastra:agent-turn-gate-load-audit";
@@ -163,4 +164,47 @@ test("the journey drives Main's IPC directly and reaches key resolution without 
   });
   assert.equal(journey.id, ID);
   assert.equal(typeof journey.run, "function");
+});
+
+test("the first audit read waits for this path's open to hydrate, and for nothing earlier", () => {
+  const workspace = "/tmp/grimodex-product-x/mastra-agent-turn-gate-load-audit";
+  const event = (fields) => ({
+    schemaVersion: 1,
+    transitionId: "workspace:t1",
+    sequence: 0,
+    timestampMs: 0,
+    kind: "workspace",
+    phase: "new-scope-hydrated",
+    from: { workspacePath: null },
+    to: { workspacePath: workspace },
+    ...fields,
+  });
+  assert.equal(workspaceOpenHydrated([], workspace), false);
+  assert.equal(workspaceOpenHydrated(null, workspace), false);
+  assert.equal(
+    workspaceOpenHydrated(
+      [
+        event({ phase: "switch-requested", sequence: 0 }),
+        event({ phase: "quiescence-started", sequence: 1 }),
+        event({ phase: "authority-commit", sequence: 2 }),
+      ],
+      workspace,
+    ),
+    false,
+  );
+  assert.equal(
+    workspaceOpenHydrated([event({ kind: "project" })], workspace),
+    false,
+  );
+  assert.equal(
+    workspaceOpenHydrated(
+      [event({ to: { workspacePath: `${workspace}-other` } })],
+      workspace,
+    ),
+    false,
+  );
+  assert.equal(workspaceOpenHydrated([event({})], workspace), true);
+  const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
+  assert.match(source, /harness\.readLifecycleTrace\(page\)/);
+  assert.match(source, /waitForAuditRows\(harness, gate\.page, workspace\)/);
 });
