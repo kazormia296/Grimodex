@@ -1,5 +1,13 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   act,
   fireEvent,
@@ -396,11 +404,16 @@ describe("GridSceneCard", () => {
     );
   });
 
-  it("拒まれた追加は、その場面の拒否の文を出す", async () => {
+  let Rejected: typeof import("@/features/editor/beat/addUnplacedBeatFromGrid").GridBeatWriteRejected;
+  beforeAll(async () => {
     // 書込みの層（addUnplacedBeatFromGrid）は、この試験ではモックなので、実物の例外の型を取り込む。
-    const { GridBeatWriteRejected: Rejected } = await vi.importActual<
+    // 冷たい import は試験の時間（既定 5 秒）を使うので、準備（beforeAll）で行う。
+    ({ GridBeatWriteRejected: Rejected } = await vi.importActual<
       typeof import("@/features/editor/beat/addUnplacedBeatFromGrid")
-    >("@/features/editor/beat/addUnplacedBeatFromGrid");
+    >("@/features/editor/beat/addUnplacedBeatFromGrid"));
+  });
+
+  it("拒まれた追加は、その場面の拒否の文を出す", async () => {
     mockAddUnplacedBeat.mockRejectedValueOnce(new Rejected("changed"));
     render(
       <GridSceneCard
@@ -420,7 +433,7 @@ describe("GridSceneCard", () => {
     await waitFor(() =>
       expect(mockToastError).toHaveBeenCalledWith(
         "他の窓や別の操作で Beat が変わったか見つからないため、保存しませんでした。シーンを開き直してから、もう一度お試しください。",
-        { id: "grid-write-rejected:scene-1" },
+        { id: "grid-write-rejected:scene-1", duration: 8000 },
       ),
     );
     // 一回の拒否は一件の文。別の文（info）は出さない。

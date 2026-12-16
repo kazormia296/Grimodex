@@ -92,26 +92,26 @@ describe("withGridBeatWriteNotice", () => {
     expect(toastInfo).not.toHaveBeenCalled();
   });
 
+  // 四つの文は、どれも保存されなかったことを伝えるので error。表示は 8000 ms（読み切れる時間）。
   it.each([
-    ["changed", "error", JA.changedElsewhere],
-    ["target-changed", "error", JA.changedElsewhere],
-    ["placed", "info", JA.placed],
-    ["archived", "error", JA.sceneUnavailable],
-    ["invalid-content", "error", JA.dataUnreadable],
-    ["missing-binding", "error", JA.generic],
+    ["changed", JA.changedElsewhere],
+    ["target-changed", JA.changedElsewhere],
+    ["placed", JA.placed],
+    ["archived", JA.sceneUnavailable],
+    ["invalid-content", JA.dataUnreadable],
+    ["missing-binding", JA.generic],
   ] as const)(
-    "理由 %s は %s の文「%s」を出す",
-    async (reason, method, text) => {
+    "理由 %s は error の文「%s」を 8000 ms で出す",
+    async (reason, text) => {
       const error = new GridBeatWriteRejected(reason);
       await expect(
         withGridBeatWriteNotice("s1", () => Promise.reject(error)),
       ).rejects.toBe(error);
-      const shown = method === "info" ? toastInfo : toastError;
-      const other = method === "info" ? toastError : toastInfo;
-      expect(shown).toHaveBeenCalledWith(text, {
+      expect(toastError).toHaveBeenCalledWith(text, {
         id: "grid-write-rejected:s1",
+        duration: 8000,
       });
-      expect(other).not.toHaveBeenCalled();
+      expect(toastInfo).not.toHaveBeenCalled();
     },
   );
 
@@ -123,8 +123,8 @@ describe("withGridBeatWriteNotice", () => {
       Promise.reject(new GridBeatWriteRejected("changed")),
     ).catch(() => undefined);
     expect(toastError.mock.calls.map((call) => call[1])).toEqual([
-      { id: "grid-write-rejected:s1" },
-      { id: "grid-write-rejected:s2" },
+      { id: "grid-write-rejected:s1", duration: 8000 },
+      { id: "grid-write-rejected:s2", duration: 8000 },
     ]);
   });
 
@@ -145,11 +145,25 @@ describe("withGridBeatWriteNotice", () => {
     await withGridBeatWriteNotice("s1", () =>
       Promise.reject(new GridBeatWriteRejected("changed")),
     ).catch(() => undefined);
-    expect(toastInfo).toHaveBeenCalledWith(EN.placed, {
+    expect(toastError).toHaveBeenCalledWith(EN.placed, {
       id: "grid-write-rejected:s1",
+      duration: 8000,
     });
     expect(toastError).toHaveBeenCalledWith(EN.changedElsewhere, {
       id: "grid-write-rejected:s1",
+      duration: 8000,
     });
+    expect(toastInfo).not.toHaveBeenCalled();
+  });
+
+  // 文の表示で例外が出ても、書込みの本来の例外を投げ直す（置き換えない）。
+  it("文を出す時の例外は、書込みの本来の例外を置き換えない", async () => {
+    toastError.mockImplementationOnce(() => {
+      throw new Error("表示の失敗");
+    });
+    const error = new GridBeatWriteRejected("changed");
+    await expect(
+      withGridBeatWriteNotice("s1", () => Promise.reject(error)),
+    ).rejects.toBe(error);
   });
 });

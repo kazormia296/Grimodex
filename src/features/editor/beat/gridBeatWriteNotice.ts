@@ -7,7 +7,7 @@ import { ensureGridBeatWriteNoticeTranslations } from "./gridBeatWriteNoticeI18n
  * 拒まれた Grid の書込み（追加欄・編集・一覧の追加）の文の種類。文言は問412 で承認された下書きどおり。
  *
  * - changedElsewhere：他の窓や別の操作で変わった、または見つからない（A）
- * - placed：本文に配置されている（B。直せない制限の案内なので info）
+ * - placed：本文に配置されている（B。保存されていないので error。直せない制限でも、保存されなかったことを伝える）
  * - sceneUnavailable：場面が見つからない・アーカイブされている（C）
  * - dataUnreadable：保存データを読めない（D）
  * - generic：上のどれでもない（missing-binding を含む）。既存の common.error
@@ -66,18 +66,20 @@ export function gridBeatWriteNoticeKind(
     : "generic";
 }
 
+// 文は、読み切れる時間だけ出す。A は 64 字で操作の指示を含み、sonner の既定（約 4 秒）では足りない。
+const NOTICE_DURATION_MS = 8000;
+
 function notifyRejectedWrite(sceneId: string, error: unknown): void {
   const kind = gridBeatWriteNoticeKind(error);
   if (kind === null) return;
   ensureGridBeatWriteNoticeTranslations();
   const message = i18next.t(TEXT_KEY[kind]);
   // 同じ場面の文は、表示中のものを差し替える（id が同じなら重ねない）。
-  const options = { id: `grid-write-rejected:${sceneId}` };
-  if (kind === "placed") {
-    toast.info(message, options);
-  } else {
-    toast.error(message, options);
-  }
+  // どの文も「保存されなかった」ことを伝えるので、種類は error に揃える。
+  toast.error(message, {
+    id: `grid-write-rejected:${sceneId}`,
+    duration: NOTICE_DURATION_MS,
+  });
 }
 
 /**
@@ -92,7 +94,11 @@ export async function withGridBeatWriteNotice<T>(
   try {
     return await write();
   } catch (error) {
-    notifyRejectedWrite(sceneId, error);
+    try {
+      notifyRejectedWrite(sceneId, error);
+    } catch {
+      // 通知の失敗（翻訳の登録や表示の例外）で、書込みの本来の例外を置き換えない。
+    }
     throw error;
   }
 }

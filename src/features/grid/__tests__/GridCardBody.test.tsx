@@ -517,7 +517,7 @@ describe("GridCardBody", () => {
     );
   });
 
-  it("拒まれた既存 Beat の編集は、その場面の拒否の文を出す（直せない制限は info）", async () => {
+  it("拒まれた既存 Beat の編集は、その場面の拒否の文を出す（保存されなかったので error、8 秒）", async () => {
     mockEditUnplacedBeat.mockRejectedValueOnce(
       new GridBeatWriteRejected("placed"),
     );
@@ -538,13 +538,13 @@ describe("GridCardBody", () => {
     fireEvent.blur(input);
 
     await waitFor(() =>
-      expect(mockToastInfo).toHaveBeenCalledWith(
+      expect(mockToastError).toHaveBeenCalledWith(
         "この Beat は本文に配置されているため、ここでは変更できません。",
-        { id: "grid-write-rejected:n1" },
+        { id: "grid-write-rejected:n1", duration: 8000 },
       ),
     );
-    // 一回の拒否は一件の文。別の文（エラー）は出さない。
-    expect(mockToastInfo).toHaveBeenCalledTimes(1);
-    expect(mockToastError).not.toHaveBeenCalled();
+    // 一回の拒否は一件の文。別の種類（info）は出さない。
+    expect(mockToastError).toHaveBeenCalledTimes(1);
+    expect(mockToastInfo).not.toHaveBeenCalled();
   });
 });
