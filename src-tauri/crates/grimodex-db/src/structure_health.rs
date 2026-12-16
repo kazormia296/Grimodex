@@ -325,6 +325,26 @@ fn detect_same_surfaces_in_tx(
     Ok(())
 }
 
+impl crate::Database {
+    /// The caller still owns the writer connection, but the entry save is already durable.
+    pub(crate) fn check_same_surfaces_after_commit(&self, conn: &mut Connection, project_id: &str) {
+        let result = crate::narrative_extraction::with_immediate_transaction(conn, |conn| {
+            detect_same_surfaces_in_tx(conn, project_id, chrono::Utc::now().timestamp_millis())?;
+            #[cfg(all(test, feature = "test-failpoints"))]
+            if tests::FAIL_SURFACE_CHECK.replace(false) {
+                anyhow::bail!("same-surface check failpoint");
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            if !conn.is_autocommit() {
+                self.quarantine_connection("structure health transaction cleanup failed");
+            }
+            tracing::warn!("same-surface check failed after Codex save");
+        }
+    }
+}
+
 pub(crate) fn require_transaction(conn: &Connection) -> Result<()> {
     if conn.is_autocommit() {
         return Err(HealthStorageError::TransactionRequired);

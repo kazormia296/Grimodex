@@ -2881,7 +2881,7 @@ pub fn apply_project_snapshot_restore(
         validate_insert_project(&payload.project_id, insert.table, &insert.row)?;
     }
 
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         let transaction = conn.unchecked_transaction()?;
         ensure_snapshot_owned(&transaction, &payload.project_id, &payload.snapshot_id)?;
         let structural = transaction.query_row(
@@ -3314,6 +3314,9 @@ pub fn apply_project_snapshot_restore(
                 crate::codex_fts::flush_codex_fts_before_commit(&transaction);
             }
             transaction.commit()?;
+            if scopes.contains(&RestoreScope::Codex) {
+                db.check_same_surfaces_after_commit(conn, &payload.project_id);
+            }
             return Ok(result);
         }
         let change_event_uid = uuid::Uuid::new_v4().to_string();
@@ -3429,6 +3432,9 @@ pub fn apply_project_snapshot_restore(
             crate::codex_fts::flush_codex_fts_before_commit(&transaction);
         }
         transaction.commit()?;
+        if scopes.contains(&RestoreScope::Codex) {
+            db.check_same_surfaces_after_commit(conn, &payload.project_id);
+        }
         Ok(result)
     })
 }

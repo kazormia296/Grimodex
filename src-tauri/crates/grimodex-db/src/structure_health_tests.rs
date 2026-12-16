@@ -1024,6 +1024,72 @@ fn assert_recurred(
     Ok(())
 }
 
+fn save_surface(db: &Database, version: i64, mut patch: Value) -> Result<Value> {
+    patch["projectId"] = json!(PROJECT);
+    patch["sessionId"] = json!("health-test-session");
+    patch["surface"] = json!("manual");
+    patch["entryId"] = json!(ENTRY);
+    patch["baseVersion"] = json!(version);
+    crate::agent_writes::agent_codex_update_impl(db, serde_json::from_value(patch)?)
+}
+
+#[test]
+fn same_surface_follows_name_alias_and_exclusion_saves() -> Result<()> {
+    let db = fixture()?;
+    let id =
+        SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?.finding_id(PROJECT);
+    let latest = || db.with_conn(|conn| Ok(detail(conn, &id, 0)?.history[0].change_kind.clone()));
+    save_surface(&db, 1, json!({"name": "ZUVEMI"}))?;
+    assert_eq!(latest()?, "opened");
+    save_surface(&db, 2, json!({"name": "Solo"}))?;
+    assert_eq!(latest()?, "resolved");
+    save_surface(&db, 3, json!({"aliases": "[\"Zuvemi\"]"}))?;
+    assert_eq!(latest()?, "recurred");
+    save_surface(&db, 4, json!({"excludedAliases": "[\"ZUVEMI\"]"}))?;
+    assert_eq!(latest()?, "resolved");
+    Ok(())
+}
+
+#[cfg(feature = "test-failpoints")]
+thread_local! {
+    pub(super) static FAIL_SURFACE_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn same_surface_check_rolls_back_independently_of_entry_save() -> Result<()> {
+    let db = fixture()?;
+    FAIL_SURFACE_CHECK.set(true);
+    assert!(save_surface(&db, 0, json!({"name": "Not saved"})).is_err());
+    assert!(FAIL_SURFACE_CHECK.get());
+    let saved = save_surface(&db, 1, json!({"name": "ZUVEMI"}))?;
+    assert_eq!(saved["version"], 2);
+    assert!(!FAIL_SURFACE_CHECK.get());
+    db.with_conn(|conn| {
+        assert!(conn.is_autocommit());
+        let name: String = conn.query_row(
+            "SELECT name FROM codex_entries WHERE id = ?1 AND version = 2",
+            [ENTRY],
+            |row| row.get(0),
+        )?;
+        assert_eq!(name, "ZUVEMI");
+        assert!(list_active_health_findings(conn, PROJECT, 10, None, 0)?
+            .findings
+            .is_empty());
+        Ok(())
+    })?;
+    save_surface(&db, 2, json!({"name": "zuvemi"}))?;
+    db.with_conn(|conn| {
+        let page = list_active_health_findings(conn, PROJECT, 10, None, 0)?;
+        assert_eq!(page.findings.len(), 1);
+        assert_eq!(
+            detail(conn, &page.findings[0].finding_id, 0)?.history.len(),
+            1
+        );
+        Ok(())
+    })
+}
+
 fn entry_delete_payload() -> AgentCodexDeletePayload {
     AgentCodexDeletePayload {
         project_id: PROJECT.into(),
@@ -1105,17 +1171,20 @@ fn entry_delete_and_c1_redo_resolve_entry_and_cascaded_relation() -> Result<()> 
             assert_resolved(conn, &entry)?;
             assert_resolved(conn, &relation)?;
             assert_eq!(detail(conn, &untouched.finding.finding_id, 102)?, untouched);
-            assert_eq!(detail(conn, &surface.finding.finding_id, 102)?, surface);
+            assert_resolved(conn, &surface)?;
             assert_eq!(
                 read_health_finding(conn, OTHER_PROJECT, &other_project.finding.finding_id, 102)?,
                 Some(other_project),
             );
             let active = list_active_health_findings(conn, PROJECT, 10, None, 102)?;
-            assert_eq!(active.findings.len(), 2);
+            assert_eq!(active.findings.len(), 1);
             Ok(())
         })?;
 
         replay(&db, &deleted, "undo", "health-undo-delete")?;
+        let restored = db.with_conn(|conn| detail(conn, &surface.finding.finding_id, 103))?;
+        assert_eq!(restored.history[0].change_kind, "recurred");
+        assert_eq!(restored.finding.disposition, None);
         let relation_subject = || HealthSubject::UnsupportedRelation(RELATION);
         let (entry, relation) = db.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -1128,6 +1197,7 @@ fn entry_delete_and_c1_redo_resolve_entry_and_cascaded_relation() -> Result<()> 
         })?;
         replay(&db, &deleted, "redo", "health-redo-delete")?;
         db.with_conn(|conn| {
+            assert_resolved(conn, &restored)?;
             assert_resolved(conn, &entry)?;
             assert_resolved(conn, &relation)?;
             Ok(())
