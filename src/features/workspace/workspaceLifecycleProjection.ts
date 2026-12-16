@@ -1,5 +1,4 @@
 import { listen, type IpcInvokeError } from "@/lib/tauri";
-import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
 import {
   getCurrentImeWorkspaceIdentity,
   isCurrentImeWorkspaceIdentity,
@@ -215,12 +214,8 @@ function applyProjection(
       revision: view.revision,
       bindingToken,
     };
-    const canResume =
-      !isQuiescenceLeaseActive("workspace-open") ||
-      getCurrentImeWorkspaceIdentity() !== null;
     const explicitOpenReady =
       pendingExplicitWorkspaceHydration !== null &&
-      (pendingExplicitWorkspaceHydration.phase === "pending" || canResume) &&
       readyProofForExplicitHydration(pendingExplicitWorkspaceHydration) !==
         null;
     if (explicitOpenReady && pendingExplicitWorkspaceHydration) {
@@ -281,7 +276,6 @@ function applyProjection(
       return;
     }
     const unchangedResume =
-      canResume &&
       (forceUnchangedProof ||
         current.workspaceLifecycleStatus === "transition") &&
       view.bindingToken !== null &&

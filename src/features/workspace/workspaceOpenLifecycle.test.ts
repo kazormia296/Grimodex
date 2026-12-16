@@ -383,6 +383,23 @@ describe("open_workspace: 実保存未決", () => {
     },
   );
 
+  it("照合不能の拒否（not-admitted）は、別の作品の identity を外さない", async () => {
+    vi.mocked(invoke).mockImplementationOnce(async () => {
+      // 本番の通知では作れない別作品の identity を注入してから、照合不能の拒否を返す。
+      setCurrentImeWorkspaceIdentity({ ...identity, path: "/another" });
+      return {
+        status: "not-admitted",
+        reasonCode: "busy",
+        snapshot: { state: "transition", revision: 8 },
+      };
+    });
+    await open(false, "blocked");
+    expect(getCurrentImeWorkspaceIdentity()).toEqual({
+      ...identity,
+      path: "/another",
+    });
+  });
+
   it("launcher に退いた後は前回の Open の Ready で旧 editor を再表示しない", async () => {
     noteExplicitWorkspaceHydration({
       workspacePath: identity.path,

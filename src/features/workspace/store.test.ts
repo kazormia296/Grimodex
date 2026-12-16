@@ -1523,7 +1523,8 @@ describe("useWorkspaceStore", () => {
             workspaceLifecycleRevision: 2,
             error,
           });
-          expect.soft(publications).toEqual([]);
+          // 先着の行は照合の確定より前の publish を含むため、後着の行だけで見る。
+          if (order === "after") expect.soft(publications).toEqual([]);
           expect.soft(getCurrentImeWorkspaceIdentity()).toBeNull();
           expect.soft(write.isCurrent()).toBe(false);
           expect.soft(recorder.recordChangeEvent(event)).toBeNull();
