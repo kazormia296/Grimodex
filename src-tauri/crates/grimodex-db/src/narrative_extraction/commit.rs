@@ -2741,10 +2741,7 @@ fn ensure_proposal_approved_and_bound(
         "NEX_PROPOSAL_REVISION_MISMATCH: proposal '{proposal_id}'"
     );
 
-    let proposal_kind_base = proposal_kind
-        .split('@')
-        .next()
-        .unwrap_or(proposal_kind.as_str());
+    let proposal_kind_base = proposal_kind_base_of(proposal_kind.as_str());
     anyhow::ensure!(
         proposal_kind_allows_operation(proposal_kind_base, operation_kind)
             || (current_chronicle
@@ -3153,7 +3150,14 @@ fn revision_payload_for_commit_compare<'a>(
     })
 }
 
-fn proposal_kind_allows_operation(proposal_kind: &str, operation_kind: &str) -> bool {
+/// The base of a proposal kind: the part before the first `@`. The operation
+/// check at commit and the bare phase-patch check at revision append both judge
+/// by this base, so an `@`-suffixed kind is judged exactly like its base.
+pub(crate) fn proposal_kind_base_of(proposal_kind: &str) -> &str {
+    proposal_kind.split('@').next().unwrap_or(proposal_kind)
+}
+
+pub(crate) fn proposal_kind_allows_operation(proposal_kind: &str, operation_kind: &str) -> bool {
     if proposal_kind == operation_kind {
         return true;
     }
