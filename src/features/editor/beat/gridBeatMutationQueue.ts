@@ -121,5 +121,6 @@ export function isGridBeatMutationRunning(sceneId: string): boolean {
 
 export function _resetGridBeatMutationQueueForTests(): void {
   sceneTails.clear();
+  writingBeats.clear();
   _resetBeatInputStateForTests();
 }
