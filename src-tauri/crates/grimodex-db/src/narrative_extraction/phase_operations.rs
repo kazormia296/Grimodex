@@ -327,3 +327,57 @@ fn ensure_definition_in_project(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_phases(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "INSERT INTO projects (id, title) VALUES ('proj-1', 'P1'), ('proj-2', 'P2');
+             INSERT INTO codex_entries (id, project_id)
+             VALUES ('entry-1', 'proj-1'), ('entry-2', 'proj-2');
+             INSERT INTO codex_entry_phases (id, entry_id, version, label, summary_override)
+             VALUES ('phase-1', 'entry-1', 3, 'A', NULL),
+                    ('phase-2', 'entry-2', 5, 'B', 'S2'),
+                    ('phase-2-broken', 'entry-2', 'broken', 'C', NULL);
+             INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+             VALUES ('def-2', 'proj-2', 'character', 'D2');
+             INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+             VALUES ('phase-2', 'def-2', 'V2');",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn phase_patch_outside_entry_project_leaves_phase_unchanged() -> anyhow::Result<()> {
+        crate::test_support::current_schema_memory()?.with_conn(|conn| {
+            seed_phases(conn)?;
+            let before = collect_phase_snapshot(conn, "phase-2")?;
+            let patch = parse_phase_patch_payload(&json!({
+                "phaseId": "phase-2", "baseVersion": 5, "label": "D",
+                "summary": { "kind": "set", "value": "S3" }, "detailOverrides": []
+            }))?;
+            let result = apply_phase_patch_in_tx(conn, "proj-1", &patch, "t");
+            assert_eq!(collect_phase_snapshot(conn, "phase-2")?, before);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "codex phase 'phase-2' not found"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn phase_patch_outside_entry_project_is_not_decoded() -> anyhow::Result<()> {
+        crate::test_support::current_schema_memory()?.with_conn(|conn| {
+            seed_phases(conn)?;
+            let patch = parse_phase_patch_payload(&json!({
+                "phaseId": "phase-2-broken", "baseVersion": 5, "detailOverrides": []
+            }))?;
+            let err = apply_phase_patch_in_tx(conn, "proj-1", &patch, "t").unwrap_err();
+            assert_eq!(err.to_string(), "codex phase 'phase-2-broken' not found");
+            Ok(())
+        })
+    }
+}
