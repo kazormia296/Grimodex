@@ -71,3 +71,22 @@ export function toCodexStateHistorySceneRefs(
       : [],
   );
 }
+
+/**
+ * 属性の内部キーを、表示する名前の種類へ直す。名前の文字は i18n で持つ（`codex.stateHistory.facet.*`）。
+ * 知らないキーは `other` にする。内部キーの文字は、どの場合も画面に出さない。
+ */
+export type StateHistoryFacetName = "role" | "age" | "goal" | "other";
+
+export function stateHistoryFacetName(facetKey: string): StateHistoryFacetName {
+  switch (facetKey) {
+    case "role.current":
+      return "role";
+    case "identity.age":
+      return "age";
+    case "goal.active":
+      return "goal";
+    default:
+      return "other";
+  }
+}
