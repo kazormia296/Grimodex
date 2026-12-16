@@ -223,6 +223,34 @@ describe("addUnplacedBeatFromGrid", () => {
     unsubscribe();
     expect(received).not.toHaveBeenCalled();
   });
+
+  it("保存の照合で拒まれたら、理由 target-changed の拒否になり、原因を cause で残す（行は戻る）", async () => {
+    const existing = [makeExistingBeat("b-existing", "既存")];
+    setSceneDoc(existing);
+    useUnplacedBeatsStore.getState().setBeats("s1", existing, "load");
+    const versionMismatch = new Error(
+      "TREE_NODE_VERSION_MISMATCH: node 's1' version conflict; invalid scene beats target",
+    );
+    mockSaveSceneBeatsOnly.mockRejectedValueOnce(versionMismatch);
+
+    const error: unknown = await addUnplacedBeatFromGrid(
+      "s1",
+      "拒まれるbeat",
+    ).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(error).toBeInstanceOf(GridBeatWriteRejected);
+    expect((error as GridBeatWriteRejected).reason).toBe("target-changed");
+    expect((error as { cause?: unknown }).cause).toBe(versionMismatch);
+    expect(
+      useUnplacedBeatsStore
+        .getState()
+        .getBeats("s1")
+        .map((beat) => beat.id),
+    ).toEqual(["b-existing"]);
+  });
 });
 
 describe("Grid の初期読込みで壊れた行（null の要素）を飛ばして開く", () => {

@@ -21,6 +21,10 @@ const { mockEditUnplacedBeat, mockLoadBeatById } = vi.hoisted(() => ({
   mockEditUnplacedBeat: vi.fn(),
   mockLoadBeatById: vi.fn(),
 }));
+const { mockToastError, mockToastInfo } = vi.hoisted(() => ({
+  mockToastError: vi.fn(),
+  mockToastInfo: vi.fn(),
+}));
 const { mockAddUnplacedBeat, mockPrepareUnplacedBeats } = vi.hoisted(() => ({
   mockAddUnplacedBeat: vi.fn(),
   mockPrepareUnplacedBeats: vi.fn(),
@@ -67,6 +71,9 @@ vi.mock("@/features/codex/codexStore", () => ({
   useCodexStore: vi.fn((sel: (s: { entries: unknown[] }) => unknown) =>
     sel({ entries: [] }),
   ),
+}));
+vi.mock("sonner", () => ({
+  toast: { error: mockToastError, info: mockToastInfo },
 }));
 vi.mock("@/features/editor/beat/editUnplacedBeatFromGrid", () => ({
   editUnplacedBeatFromGrid: mockEditUnplacedBeat,
@@ -386,6 +393,35 @@ describe("GridSceneCard", () => {
       expect(
         useGridVirtualEditingStore.getState().editingRowIds.has("scene-1"),
       ).toBe(false),
+    );
+  });
+
+  it("拒まれた追加は、その場面の拒否の文を出す", async () => {
+    // 書込みの層（addUnplacedBeatFromGrid）は、この試験ではモックなので、実物の例外の型を取り込む。
+    const { GridBeatWriteRejected: Rejected } = await vi.importActual<
+      typeof import("@/features/editor/beat/addUnplacedBeatFromGrid")
+    >("@/features/editor/beat/addUnplacedBeatFromGrid");
+    mockAddUnplacedBeat.mockRejectedValueOnce(new Rejected("changed"));
+    render(
+      <GridSceneCard
+        scene={makeScene()}
+        display={{ ...DEFAULT_DISPLAY, showSynopsis: false }}
+      />,
+    );
+
+    fireEvent.click(screen.getByText("＋ Beat を追加"));
+    const input = await screen.findByRole("textbox");
+    fireEvent.change(input, {
+      target: { value: "拒まれる beat" },
+    });
+    // 拒まれた保存は、ライフサイクルの flush には失敗として伝わる（既存の契約）。文は同時に出る。
+    await expect(flushQuiescenceParticipants()).rejects.toThrow(AggregateError);
+
+    await waitFor(() =>
+      expect(mockToastError).toHaveBeenCalledWith(
+        "他の窓や別の操作で Beat が変わったか見つからないため、保存しませんでした。シーンを開き直してから、もう一度お試しください。",
+        { id: "grid-write-rejected:scene-1" },
+      ),
     );
   });
 

@@ -1,0 +1,90 @@
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
+import { ensureGridBeatWriteNoticeTranslations } from "./gridBeatWriteNoticeI18n";
+
+/**
+ * 拒まれた Grid の書込み（追加欄・編集・一覧の追加）の文の種類。文言は問412 で承認された下書きどおり。
+ *
+ * - changedElsewhere：他の窓や別の操作で変わった、または見つからない（A）
+ * - placed：本文に配置されている（B。直せない制限の案内なので info）
+ * - sceneUnavailable：場面が見つからない・アーカイブされている（C）
+ * - dataUnreadable：保存データを読めない（D）
+ * - generic：上のどれでもない（missing-binding を含む）。既存の common.error
+ */
+export type GridBeatWriteNoticeKind =
+  | "changedElsewhere"
+  | "placed"
+  | "sceneUnavailable"
+  | "dataUnreadable"
+  | "generic";
+
+const KIND_BY_REASON = new Map<string, GridBeatWriteNoticeKind>([
+  ["stale-base", "changedElsewhere"],
+  ["changed", "changedElsewhere"],
+  ["missing", "changedElsewhere"],
+  ["duplicate", "changedElsewhere"],
+  ["id-conflict", "changedElsewhere"],
+  ["target-changed", "changedElsewhere"],
+  ["placed", "placed"],
+  ["missing-scene", "sceneUnavailable"],
+  ["not-scene", "sceneUnavailable"],
+  ["archived", "sceneUnavailable"],
+  ["invalid-beats", "dataUnreadable"],
+  ["invalid-content", "dataUnreadable"],
+  ["invalid-operation", "dataUnreadable"],
+]);
+
+const TEXT_KEY: Record<GridBeatWriteNoticeKind, string> = {
+  changedElsewhere: "gridBeatWriteNotice.changedElsewhere",
+  placed: "gridBeatWriteNotice.placed",
+  sceneUnavailable: "gridBeatWriteNotice.sceneUnavailable",
+  dataUnreadable: "gridBeatWriteNotice.dataUnreadable",
+  generic: "common.error",
+};
+
+/**
+ * 拒まれた Grid の書込みの例外の種類を返す。拒まれた書込み（GridBeatWriteRejected）でなければ null。
+ *
+ * 型は実行時に読まない（書込みの層を取り込まない）。名前と reason で見分ける。
+ */
+export function gridBeatWriteNoticeKind(
+  error: unknown,
+): GridBeatWriteNoticeKind | null {
+  if (!(error instanceof Error) || error.name !== "GridBeatWriteRejected") {
+    return null;
+  }
+  const reason = (error as { reason?: unknown }).reason;
+  if (typeof reason !== "string") return null;
+  return KIND_BY_REASON.get(reason) ?? "generic";
+}
+
+function notifyRejectedWrite(sceneId: string, error: unknown): void {
+  const kind = gridBeatWriteNoticeKind(error);
+  if (kind === null) return;
+  ensureGridBeatWriteNoticeTranslations();
+  const message = i18next.t(TEXT_KEY[kind]);
+  // 同じ場面の文は、表示中のものを差し替える（id が同じなら重ねない）。
+  const options = { id: `grid-write-rejected:${sceneId}` };
+  if (kind === "placed") {
+    toast.info(message, options);
+  } else {
+    toast.error(message, options);
+  }
+}
+
+/**
+ * Grid の書込み（追加欄・編集・一覧の追加）を行い、拒まれたらその場面の文を出す。
+ *
+ * 例外は、そのまま投げ直す（呼び手の挙動は変えない）。拒まれた書込みでない失敗には文を出さない。
+ */
+export async function withGridBeatWriteNotice<T>(
+  sceneId: string,
+  write: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await write();
+  } catch (error) {
+    notifyRejectedWrite(sceneId, error);
+    throw error;
+  }
+}

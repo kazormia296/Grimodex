@@ -196,15 +196,38 @@ export function chooseGridBeatBase(
   return remaining.size ? null : [...db, ...added];
 }
 
-/** 書込みが拒まれた時の例外。文言は従来どおり、理由（reason）を呼び手が取れる。 */
+/** 書込みが拒まれた時の例外。文言は従来どおり、理由（reason）を呼び手が取れる。原因（cause）があれば残す。 */
 export class GridBeatWriteRejected extends Error {
   readonly reason: string;
 
-  constructor(reason: string) {
+  constructor(reason: string, options?: { cause?: unknown }) {
     super(`Grid Beat write is rejected: ${reason}`);
     this.name = "GridBeatWriteRejected";
     this.reason = reason;
+    if (options && "cause" in options) {
+      Object.defineProperty(this, "cause", {
+        configurable: true,
+        value: options.cause,
+      });
+    }
   }
+}
+
+/**
+ * 保存の照合（場面の版・保存先）で拒まれた書込みの文言の印。tree の書込みが返す文言
+ * （domain_writes.rs の check_scene_beats_target）と同じ。
+ */
+const VERSION_MISMATCH_CODE = "TREE_NODE_VERSION_MISMATCH";
+
+/**
+ * 保存で版の照合が外れた時は、理由 target-changed の拒否にする（原因は cause に残す）。
+ * ほかの失敗は、そのまま返す。IPC の失敗は文言を変えない（IpcInvokeError も Error）。
+ */
+function asSaveRejection(error: unknown): unknown {
+  if (error instanceof Error && error.message.includes(VERSION_MISMATCH_CODE)) {
+    return new GridBeatWriteRejected("target-changed", { cause: error });
+  }
+  return error;
 }
 
 /**
@@ -267,7 +290,7 @@ export async function commitGridBeatChange(
         shownRow,
         listMarkWhenShown,
       );
-      throw error;
+      throw asSaveRejection(error);
     }
   }
 
