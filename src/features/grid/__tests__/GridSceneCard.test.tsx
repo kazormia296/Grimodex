@@ -196,6 +196,8 @@ beforeEach(() => {
     text: "Beat one",
   });
   mockPrepareUnplacedBeats.mockResolvedValue(undefined);
+  // vi.clearAllMocks は once の値を消さないので、前の試験の使われなかった once を先に外す。
+  mockRefreshBeatRowFirst.mockReset();
   mockRefreshBeatRowFirst.mockResolvedValue(undefined);
   mockUseNodeBeatPreview.mockReturnValue({ placed: null, unplaced: null });
   mockUseDraggable.mockReturnValue({
@@ -402,6 +404,123 @@ describe("GridSceneCard", () => {
     finishRefresh();
     await screen.findByRole("textbox");
     expect(mockPrepareUnplacedBeats).toHaveBeenCalledWith("scene-1");
+  });
+
+  it("読み直しが時間切れまで解けなければ、1,000 ms で読み直さずに欄を開く（W10r-2）", async () => {
+    vi.useFakeTimers();
+    mockRefreshBeatRowFirst.mockReturnValueOnce(
+      new Promise<undefined>(() => {}),
+    );
+    try {
+      render(
+        <GridSceneCard
+          scene={makeScene()}
+          display={{ ...DEFAULT_DISPLAY, showSynopsis: false }}
+        />,
+      );
+
+      fireEvent.click(screen.getByText("＋ Beat を追加"));
+      // 既定の待ちは 1,000 ms。999 ms では、まだ開かない（境界を固定する）。
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(999);
+      });
+      expect(mockPrepareUnplacedBeats).not.toHaveBeenCalled();
+      expect(screen.queryByRole("textbox")).toBeNull();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(mockPrepareUnplacedBeats).toHaveBeenCalledWith("scene-1");
+      expect(screen.getByRole("textbox")).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("読み直しの間に作業場が替わったら、準備も欄も行わず、次の押下は普通に開く（W10r-2）", async () => {
+    let finishRefresh: () => void = () => {};
+    mockRefreshBeatRowFirst.mockReturnValueOnce(
+      new Promise<undefined>((resolve) => {
+        finishRefresh = () => resolve(undefined);
+      }),
+    );
+    setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 1 });
+    try {
+      render(
+        <GridSceneCard
+          scene={makeScene()}
+          display={{ ...DEFAULT_DISPLAY, showSynopsis: false }}
+        />,
+      );
+
+      fireEvent.click(screen.getByText("＋ Beat を追加"));
+      await waitFor(() =>
+        expect(mockRefreshBeatRowFirst).toHaveBeenCalledWith("scene-1"),
+      );
+
+      act(() => {
+        setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 2 });
+      });
+      finishRefresh();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(mockPrepareUnplacedBeats).not.toHaveBeenCalled();
+      expect(screen.queryByRole("textbox")).toBeNull();
+
+      fireEvent.click(screen.getByText("＋ Beat を追加"));
+      await screen.findByRole("textbox");
+      expect(mockPrepareUnplacedBeats).toHaveBeenCalledTimes(1);
+    } finally {
+      setCurrentWorkspaceIdentity(null);
+    }
+  });
+
+  it("待ちの間の二度押しは二本目の待ちを作らず、一本目の欄を閉じた後に空の欄を開き直さない（W10r-2）", async () => {
+    let finishFirst: () => void = () => {};
+    let finishSecond: () => void = () => {};
+    mockRefreshBeatRowFirst
+      .mockReturnValueOnce(
+        new Promise<undefined>((resolve) => {
+          finishFirst = () => resolve(undefined);
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise<undefined>((resolve) => {
+          finishSecond = () => resolve(undefined);
+        }),
+      );
+    render(
+      <GridSceneCard
+        scene={makeScene()}
+        display={{ ...DEFAULT_DISPLAY, showSynopsis: false }}
+      />,
+    );
+
+    fireEvent.click(screen.getByText("＋ Beat を追加"));
+    await waitFor(() =>
+      expect(mockRefreshBeatRowFirst).toHaveBeenCalledTimes(1),
+    );
+    // 待ちの間の二度押し（見た目は変わらないので、押されうる）。
+    fireEvent.click(screen.getByText("＋ Beat を追加"));
+    // 押しの後に流し切ってから数える。二本目の待ちが作られていれば、ここで 2 回になる。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(mockRefreshBeatRowFirst).toHaveBeenCalledTimes(1);
+
+    finishFirst();
+    const textbox = await screen.findByRole("textbox");
+    fireEvent.keyDown(textbox, { key: "Escape" });
+    expect(screen.queryByRole("textbox")).toBeNull();
+
+    // 二本目の待ちは作られていないので、解けても欄は開かない。
+    finishSecond();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(mockPrepareUnplacedBeats).toHaveBeenCalledTimes(1);
   });
 
   it("取り消された準備中の読込みは、準備の終わりを待たずに編集中の印を外し、次の追加を塞がない（W10r-2）", async () => {

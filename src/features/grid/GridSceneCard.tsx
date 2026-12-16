@@ -95,6 +95,8 @@ function GridSceneCardImpl({
   const [beatDraft, setBeatDraft] = useState("");
   const beatInputRef = useRef<HTMLTextAreaElement>(null);
   const addingBeatRef = useRef(false);
+  // 押してから欄を開く（または止める・取り消す）まで、追加を一本に保つ同期の印（見た目は変えない）。
+  const addRequestRef = useRef(false);
   const mountedRef = useRef(true);
   const revision = useContext(BeatRowRevision);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -211,73 +213,88 @@ function GridSceneCardImpl({
   function startAddingBeat() {
     if (
       addingBeatRef.current ||
+      addRequestRef.current ||
       bodyEditing ||
       titleEditing ||
       beatController.dirty
     ) {
       return;
     }
+    // 押した時に同期の印を立てる。待ちの間の二度押しで、二本目の待ちを作らないため（見た目は変えない）。
+    // 欄を開いた後・条件で止めた後・取り消した後・読込みを始められなかった後に外す。
+    addRequestRef.current = true;
     const sceneId = scene.id;
     const scope = gridBeatScope();
     // 開く前に、見えている一覧を一度読み直す（W10r-2）。受け手が無い・見えていない時は、そのまま進む。
     // 読み直しが時間切れまでに終わらなければ、読み直しなしで進む（待ちで追加が遅れないように）。
     // 自分の準備中の印より前に置く（準備中の印で、この読み直しが除かれないように）。
-    const refreshed = refreshBeatRowFirst(sceneId).catch(() => undefined);
+    // 読み直しの同期の例外は、読み直しなしとして次へ進める（この押下の同期の印が外れたまま残らないように）。
+    const refreshed = Promise.resolve()
+      .then(() => refreshBeatRowFirst(sceneId))
+      .catch(() => undefined);
     const timedOut = new Promise<void>((resolve) => {
       setTimeout(resolve, BEAT_ROW_REFRESH_WAIT_MS);
     });
-    void Promise.race([refreshed, timedOut]).then(() => {
-      // 読み直しの間に、場面・作業場・この窓の仕事が変わりうるので、開く条件を取り直す。
-      // 追加欄の印と、この窓のカードの本文・題名の編集中の写しを読む（他のカードの編集は追加を止めない）。
-      if (
-        !mountedRef.current ||
-        sceneIdRef.current !== sceneId ||
-        gridBeatScope() !== scope ||
-        addingBeatRef.current ||
-        ownEditingRef.current
-      ) {
-        return;
-      }
-      // 準備中は、この場面の行を編集中として止める（準備が終わるまで、この場面の一覧の反映は受けない）。読込みが終わるか取り消されたら、
-      // どちらか早い方で一度だけ外す。取り消された遅い読込みが、新しい追加を塞がないように。
-      let preparingReleased = false;
-      const releasePreparing = beginGridVirtualRowEditing(sceneId);
-      const releaseOnce = () => {
-        if (preparingReleased) return;
-        preparingReleased = true;
-        releasePreparing();
-      };
-      const read = beginBeatRead(releaseOnce);
-      if (!read) {
-        releaseOnce();
-        return;
-      }
-      void prepareUnplacedBeatsForGrid(sceneId)
-        .then(() => {
-          if (
-            !mountedRef.current ||
-            !read.current() ||
-            !canScheduleQuiescenceMutation()
-          ) {
-            return;
-          }
-          addingBeatRef.current = true;
-          beatController.reset({ beatId: crypto.randomUUID(), text: "" });
-          // 追加欄を先に描いてから準備中の保持を外す。間に一覧を替える読込みが入らないように。
-          flushSync(() => {
-            setAddingBeat(true);
-            setBeatDraft("");
-          });
-        })
-        .catch(() => {
-          // Do not open an editor whose aggregate could not be hydrated. Treating
-          // an unavailable/malformed row as empty could overwrite existing Beats.
-        })
-        .finally(() => {
+    void Promise.race([refreshed, timedOut])
+      .then(() => {
+        // 読み直しの間に、場面・作業場・この窓の仕事が変わりうるので、開く条件を取り直す。
+        // 追加欄の印と、この窓のカードの本文・題名の編集中の写しを読む（他のカードの編集は追加を止めない）。
+        if (
+          !mountedRef.current ||
+          sceneIdRef.current !== sceneId ||
+          gridBeatScope() !== scope ||
+          addingBeatRef.current ||
+          ownEditingRef.current
+        ) {
+          addRequestRef.current = false;
+          return;
+        }
+        // 準備中は、この場面の行を編集中として止める（準備が終わるまで、この場面の一覧の反映は受けない）。読込みが終わるか取り消されたら、
+        // どちらか早い方で一度だけ外す。取り消された遅い読込みが、新しい追加を塞がないように。
+        let preparingReleased = false;
+        const releasePreparing = beginGridVirtualRowEditing(sceneId);
+        const releaseOnce = () => {
+          if (preparingReleased) return;
+          preparingReleased = true;
+          releasePreparing();
+          // 取り消された後や、欄を開いた後に、同期の印を外す（開いた欄は addingBeatRef が止める）。
+          addRequestRef.current = false;
+        };
+        const read = beginBeatRead(releaseOnce);
+        if (!read) {
           releaseOnce();
-          read.finish();
-        });
-    });
+          return;
+        }
+        void prepareUnplacedBeatsForGrid(sceneId)
+          .then(() => {
+            if (
+              !mountedRef.current ||
+              !read.current() ||
+              !canScheduleQuiescenceMutation()
+            ) {
+              return;
+            }
+            addingBeatRef.current = true;
+            beatController.reset({ beatId: crypto.randomUUID(), text: "" });
+            // 追加欄を先に描いてから準備中の保持を外す。間に一覧を替える読込みが入らないように。
+            flushSync(() => {
+              setAddingBeat(true);
+              setBeatDraft("");
+            });
+          })
+          .catch(() => {
+            // Do not open an editor whose aggregate could not be hydrated. Treating
+            // an unavailable/malformed row as empty could overwrite existing Beats.
+          })
+          .finally(() => {
+            releaseOnce();
+            read.finish();
+          });
+      })
+      .catch(() => {
+        // 例外で止まっても同期の印を外す。外れないと、このカードの追加が開かなくなる。
+        addRequestRef.current = false;
+      });
   }
 
   async function commitBeat(

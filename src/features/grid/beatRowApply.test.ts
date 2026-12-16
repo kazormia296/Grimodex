@@ -1,9 +1,22 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { renderHook } from "@testing-library/react";
+import {
+  addBeatInputMark,
+  beatInputKey,
+  beatInputScope,
+  removeBeatInputMark,
+} from "@/features/editor/beat/beatInputState";
 import {
   _resetGridBeatMutationQueueForTests,
+  isGridBeatMutationRunning,
+  isGridBeatPending,
   runGridBeatMutation,
 } from "@/features/editor/beat/gridBeatMutationQueue";
+import {
+  isUnplacedBeatLoading,
+  useBeginUnplacedBeatLoad,
+} from "@/features/editor/beat/unplacedBeatLoad";
 import {
   beatDocOf,
   clearAllUnplacedBeatBases,
@@ -29,6 +42,20 @@ import {
   resetGridVirtualEditingForTests,
 } from "./gridVirtualEditingStore";
 import type { BeatRow } from "./readBeatRows";
+
+// AI の停止は、実物の AI の状態を組み立てず、この試験の集合で決める（停止の判定の分岐だけを確かめる）。
+const { lockedScenes } = vi.hoisted(() => ({
+  lockedScenes: new Set<string>(),
+}));
+vi.mock(
+  "@/features/editor/inlineAi/inlineAiPeerGuard",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/features/editor/inlineAi/inlineAiPeerGuard")
+    >()),
+    isUnplacedBeatEditingLocked: (sceneId: string) => lockedScenes.has(sceneId),
+  }),
+);
 
 const SCENE = "scene-a";
 
@@ -254,6 +281,68 @@ describe("受けた行の反映（置き場・基点・一覧）", () => {
 
     finish();
     await running;
+  });
+
+  it("読込みの保留の中の場面には、受けた行を反映しない（読込みが終わるまで）", async () => {
+    hydrateWithA();
+    const { result, unmount } = renderHook(() => useBeginUnplacedBeatLoad());
+    const load = result.current(SCENE);
+    expect(isUnplacedBeatLoading(SCENE)).toBe(true);
+    try {
+      applyReceivedBeatRows(
+        new Map([[SCENE, row([beat("a", "A"), beat("b", "B")], 5)]]),
+      );
+      expect(storeIds()).toEqual(["a"]);
+      expect(getUnplacedBeatBasis(SCENE)?.version).toBe(4);
+    } finally {
+      load.cancel();
+      unmount();
+    }
+    await Promise.resolve();
+    expect(isUnplacedBeatLoading(SCENE)).toBe(false);
+  });
+
+  it("途中入力の印だけ（列を伴わない入力中の欄）でも、受けた行を反映しない", () => {
+    hydrateWithA();
+    const owner = {};
+    addBeatInputMark(owner, beatInputKey(beatInputScope(), SCENE));
+    try {
+      expect(isGridBeatPending(SCENE)).toBe(true);
+      expect(isGridBeatMutationRunning(SCENE)).toBe(false);
+      applyReceivedBeatRows(
+        new Map([[SCENE, row([beat("a", "A"), beat("b", "B")], 5)]]),
+      );
+      expect(storeIds()).toEqual(["a"]);
+      expect(getUnplacedBeatBasis(SCENE)?.version).toBe(4);
+    } finally {
+      removeBeatInputMark(owner);
+    }
+  });
+
+  it("AI の編集が止めている場面には、受けた行を反映しない", () => {
+    hydrateWithA();
+    lockedScenes.add(SCENE);
+    try {
+      applyReceivedBeatRows(
+        new Map([[SCENE, row([beat("a", "A"), beat("b", "B")], 5)]]),
+      );
+      expect(storeIds()).toEqual(["a"]);
+      expect(getUnplacedBeatBasis(SCENE)?.version).toBe(4);
+    } finally {
+      lockedScenes.delete(SCENE);
+    }
+  });
+
+  it("置き場が基点と違う（この窓に未保存の変更がある）場面には、受けた行を反映しない", () => {
+    hydrateWithA();
+    useUnplacedBeatsStore
+      .getState()
+      .setBeats(SCENE, [beat("a", "A"), beat("x", "未保存")]);
+    applyReceivedBeatRows(
+      new Map([[SCENE, row([beat("a", "A"), beat("b", "B")], 5)]]),
+    );
+    expect(storeIds()).toEqual(["a", "x"]);
+    expect(getUnplacedBeatBasis(SCENE)?.version).toBe(4);
   });
 
   it("読込み前の場面の一覧の版は、プロジェクトごとに比べる（別のプロジェクトの古い版で止めない）", () => {
