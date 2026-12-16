@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -32,6 +33,7 @@ import {
   isBeatStreaming,
   subscribeBeatStreamEnd,
 } from "../beat/insertBeatStream";
+import { isGridBeatPending } from "../beat/gridBeatMutationQueue";
 import { isEditorComposing } from "../pendingForeshadowRefresh";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
@@ -132,6 +134,16 @@ export function useAgentProseStaging(
   const [applyingSession, setApplyingSession] = useState<string | null>(null);
   const applying = useRef<string | null>(null);
   const stagedBase = useRef<ReturnType<typeof captureStagedProse>>(null);
+  // 同じ場面を開いている間は、Grid 解消後の再照合や transaction でも表示しない。
+  const dedicated = stagedProse !== undefined;
+  const skipForGrid = useMemo(() => {
+    const skipped = new Set<string>();
+    return (stagingId: string) => {
+      if (!dedicated || !sceneId) return false;
+      if (isGridBeatPending(sceneId)) skipped.add(stagingId);
+      return skipped.has(stagingId);
+    };
+  }, [dedicated, sceneId]);
   const deferredInScene = useRef(new Set<string>());
   useLayoutEffect(() => {
     return () => {
@@ -250,16 +262,24 @@ export function useAgentProseStaging(
       ) {
         return;
       }
+      const current = useProseStagingStore.getState().pending;
       if (
-        useProseStagingStore.getState().pending?.stagingId ===
-          fresh.stagingId ||
+        current?.stagingId === fresh.stagingId ||
         useInlineAiStore.getState().stagingId === fresh.stagingId
+      ) {
+        return;
+      }
+      // 見送る行の遅い照合で、別場面の追記を枠から押し出さない。
+      if (
+        current &&
+        current.sceneId !== targetSceneId &&
+        skipForGrid(fresh.stagingId)
       ) {
         return;
       }
       enqueue(fresh);
     },
-    [clearPending, enqueue],
+    [clearPending, enqueue, skipForGrid],
   );
 
   useEffect(() => {
@@ -296,9 +316,11 @@ export function useAgentProseStaging(
   }, [sceneId, surfaceLatestProposal]);
 
   useEffect(() => {
-    if (!editor || !sceneId || pending?.sceneId !== sceneId || !isRecipient) {
-      return;
-    }
+    if (!sceneId || pending?.sceneId !== sceneId || !isRecipient) return;
+    const canConsumePending = () =>
+      useProseStagingStore.getState().pending === pending &&
+      !skipForGrid(pending.stagingId);
+    if (!canConsumePending() || !editor) return;
     if (deferredInScene.current.has(pending.stagingId)) {
       clearPending();
       return;
@@ -348,7 +370,7 @@ export function useAgentProseStaging(
     const isCurrent = () =>
       !cancelled &&
       !editor.isDestroyed &&
-      useProseStagingStore.getState().pending === pending &&
+      canConsumePending() &&
       acceptsStaging(sceneId, groupIndex, useTabStore.getState()) &&
       (stagedProse?.isCurrentEditor(editor) ??
         isSceneDisplayedInBothGroups(sceneId, useTabStore.getState()));
@@ -486,6 +508,7 @@ export function useAgentProseStaging(
     idle,
     isRecipient,
     isSplit,
+    skipForGrid,
     stagedProse,
   ]);
 
