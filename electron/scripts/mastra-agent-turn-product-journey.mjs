@@ -124,13 +124,70 @@ async function queryAuditRows(harness, page) {
 }
 
 /**
- * The first read after `open_workspace`: the open settles asynchronously, so
- * wait (as the Chronicle journey does) while the DB answers "switching" or
- * "no workspace", and fail on anything else.
+ * Whether the switch that `open_workspace` started for this path has hydrated
+ * its replacement scope. In the observed failure the first read landed while
+ * the switch was still at quiescence-started, and it was rejected with
+ * D2A_EGRESS_DENIED instead of answering "switching"; so the first read waits
+ * for this milestone.
  */
-async function waitForAuditRows(harness, page) {
-  const outcome = await harness.waitUntil(
+export function workspaceOpenHydrated(events, workspace) {
+  return (
+    Array.isArray(events) &&
+    events.some(
+      (event) =>
+        event?.kind === "workspace" &&
+        event.phase === "new-scope-hydrated" &&
+        event.to?.workspacePath === workspace,
+    )
+  );
+}
+
+/**
+ * The newest phase the trace has recorded for this path's workspace transition,
+ * or null when it has recorded none.
+ */
+export function lastWorkspaceOpenPhase(events, workspace) {
+  if (!Array.isArray(events)) return null;
+  let phase = null;
+  for (const event of events) {
+    if (event?.kind === "workspace" && event.to?.workspacePath === workspace) {
+      phase = event.phase;
+    }
+  }
+  return phase;
+}
+
+/**
+ * Names, in a timeout of the first audit read, the last phase the switch reached,
+ * so a failure says how far the switch got. Other errors keep their message.
+ */
+export function annotateOpenTimeout(error, phase) {
+  if (
+    error instanceof Error &&
+    error.message.startsWith("timeout waiting for ")
+  ) {
+    error.message = `${error.message} (last workspace lifecycle phase: ${phase ?? "none seen"})`;
+  }
+  return error;
+}
+
+/**
+ * The first read after `open_workspace`: the open settles asynchronously. Within
+ * one 30 s budget, wait until the switch has hydrated, then read; while the DB
+ * still answers "switching" or "no workspace", keep waiting. Every other error,
+ * including a D2A revocation of the read itself, fails the journey.
+ */
+async function waitForAuditRows(harness, page, workspace) {
+  let lastPhase = null;
+  const waiting = harness.waitUntil(
     async () => {
+      try {
+        const events = await harness.readLifecycleTrace(page);
+        lastPhase = lastWorkspaceOpenPhase(events, workspace) ?? lastPhase;
+        if (!workspaceOpenHydrated(events, workspace)) return false;
+      } catch (error) {
+        return { ready: false, error };
+      }
       try {
         return { ready: true, rows: await queryAuditRows(harness, page) };
       } catch (error) {
@@ -149,6 +206,9 @@ async function waitForAuditRows(harness, page) {
     "the opened workspace answers the audit read",
     30_000,
   );
+  const outcome = await waiting.catch((error) => {
+    throw annotateOpenTimeout(error, lastPhase);
+  });
   if (!outcome.ready) throw outcome.error;
   return outcome.rows;
 }
@@ -167,7 +227,10 @@ export function createMastraAgentTurnJourney({ configureWorkspace }) {
           harness.invokeOk(gate.page, command, args);
         // Bind the main-trusted workspace (the identity carries it after Native's event).
         await invoke("open_workspace", { path: workspace });
-        assert.deepEqual(await waitForAuditRows(harness, gate.page), []);
+        assert.deepEqual(
+          await waitForAuditRows(harness, gate.page, workspace),
+          [],
+        );
 
         // Refusals: typed, and nothing is written.
         assertRefusal(

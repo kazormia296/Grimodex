@@ -2638,6 +2638,18 @@ export function timeoutAbortReason(error, { label = null } = {}) {
   return detail === null ? "timeout" : `timeout (${detail})`;
 }
 
+/**
+ * A short, fixed code for a failed operation (such as D2A_EGRESS_DENIED), never
+ * the free-form message. Falls back to the error's name.
+ */
+function operationErrorCode(error) {
+  const code = /(?:^|: )([A-Z][A-Z0-9_]{2,63})(?::|$)/u.exec(
+    operationErrorMessage(error),
+  )?.[1];
+  if (code) return code;
+  return typeof error?.name === "string" ? error.name.slice(0, 64) : undefined;
+}
+
 function journalEntry({
   phase,
   operation,
@@ -2645,6 +2657,7 @@ function journalEntry({
   argsDigest,
   status,
   startedAt,
+  errorCode,
   finishedAt = new Date().toISOString(),
 }) {
   return {
@@ -2656,6 +2669,7 @@ function journalEntry({
     startedAt,
     finishedAt,
     status,
+    ...(errorCode === undefined ? {} : { errorCode }),
   };
 }
 
@@ -2719,7 +2733,7 @@ export function createProductJourneyJournal(filePath) {
 
 function operationJournalRecord(
   journal,
-  { phase, operation, requestId, args, status, startedAt },
+  { phase, operation, requestId, args, status, startedAt, errorCode },
 ) {
   if (!journal) return Promise.resolve();
   return journal.append(
@@ -2730,6 +2744,7 @@ function operationJournalRecord(
       argsDigest: operationDigest(args),
       status,
       startedAt,
+      errorCode,
     }),
   );
 }
@@ -2877,6 +2892,7 @@ export async function withOperationTimeout(
       args,
       status,
       startedAt,
+      errorCode: status === "failed" ? operationErrorCode(error) : undefined,
     });
     if (timedOut && typeof onTimeout === "function") {
       await onTimeout(error);
