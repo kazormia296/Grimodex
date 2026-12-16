@@ -2619,6 +2619,12 @@ describe("SceneInterpretationSection — 年表の候補への答え（U4c）", 
     decision: "held",
     applied: false,
   } as const;
+  const rejected = {
+    kind: "decision-recorded",
+    ref: bound,
+    decision: "rejected",
+    applied: false,
+  } as const;
 
   it.each([
     ["e1", 0],
@@ -2671,6 +2677,68 @@ describe("SceneInterpretationSection — 年表の候補への答え（U4c）", 
       await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
     },
   );
+
+  it.each([
+    [differentAs, imported, [ref, "create-as-new", ["e1"]]],
+    [sameAs, rejected, [ref, "skip-as-same", ["e1"], "e1"]],
+    [holdAs, held, [ref, "hold", ["e1"]]],
+  ] as const)(
+    "%s sends only the number on screen when another hint has no title",
+    async (label, result, args) => {
+      list.mockResolvedValue(
+        page([item({ existingEvents: [hint("e1"), hint("gone")] })]),
+      );
+      listEvents.mockResolvedValue([{ id: "e1", title: "転校生の到着" }]);
+      resolveCandidates.mockResolvedValue(result);
+      renderSection();
+      await openSection();
+      const block = await candidateBlock();
+      fireEvent.click(within(block).getByRole("button", { name: label }));
+      expect(resolveCandidates).toHaveBeenCalledExactlyOnceWith(...args);
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    },
+  );
+
+  it("puts the 「同じ」 of a single row in the group, between 違う and 保留", async () => {
+    list.mockResolvedValue(page([item({ existingEvents: [hint("e1")] })]));
+    listEvents.mockResolvedValue([{ id: "e1", title: "転校生の到着" }]);
+    resolveCandidates.mockResolvedValue(held);
+    renderSection();
+    await openSection();
+    const [row] = await candidateRows();
+    expect(within(row).queryByRole("button")).toBeNull();
+    const block = await candidateBlock();
+    expect(
+      within(block)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual([differentAs, sameAs, holdAs]);
+    expect(within(block).getByRole("button", { name: holdAs })).toHaveAttribute(
+      "aria-describedby",
+      block.id,
+    );
+    fireEvent.click(within(block).getByRole("button", { name: sameAs }));
+    expect(resolveCandidates).toHaveBeenCalledExactlyOnceWith(
+      ref,
+      "skip-as-same",
+      ["e1"],
+      "e1",
+    );
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+  });
+
+  it("names the candidate list in the group's 保留 as its description", async () => {
+    list.mockResolvedValue(twoRows());
+    readTitles();
+    renderSection();
+    await openSection();
+    const block = await candidateBlock();
+    expect(block.id).not.toBe("");
+    expect(within(block).getByRole("button", { name: holdAs })).toHaveAttribute(
+      "aria-describedby",
+      block.id,
+    );
+  });
 
   it("offers no answer when no row has a title in the chronicle", async () => {
     list.mockResolvedValue(page([item({ existingEvents: [hint("gone")] })]));
@@ -2775,7 +2843,7 @@ describe("SceneInterpretationSection — 年表の候補への答え（U4c）", 
     expect(within(again).getByRole("button", { name: sameAs })).toBeEnabled();
   });
 
-  it("shows no row answer while the card asks its own duplicate choices", async () => {
+  it("shows no candidate answer while the card asks its own duplicate choices", async () => {
     list.mockResolvedValue(
       page([
         item({ probableDuplicate: "probable", existingEvents: [hint("e1")] }),
@@ -2790,10 +2858,10 @@ describe("SceneInterpretationSection — 年表の候補への答え（U4c）", 
       within(view).getByRole("button", { name: "承認して年表に入れる" }),
     );
     await within(view).findByRole("status");
-    const [row] = await within(view).findAllByTestId(
-      "scene-interpretation-candidate",
-    );
-    expect(within(row).queryByRole("button")).toBeNull();
+    await within(view).findAllByTestId("scene-interpretation-candidate");
+    // Neither the rows nor the group answers while the card asks its own choices.
+    const block = within(view).getByTestId("scene-interpretation-candidates");
+    expect(within(block).queryByRole("button")).toBeNull();
     // The card's own three choices are the only ones on screen.
     expect(
       within(view).getAllByRole("button", { name: differentAs }),

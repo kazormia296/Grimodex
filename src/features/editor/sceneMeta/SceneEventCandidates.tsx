@@ -10,12 +10,11 @@ const PREFIX = "editor.sceneDetail.interpretation";
 // The look of the card's buttons (BUTTON_CLASS in SceneInterpretationPanel).
 const ANSWER_CLASS =
   "max-w-full whitespace-normal rounded border border-border px-1.5 py-0.5 text-left [overflow-wrap:anywhere] hover:bg-muted disabled:opacity-50";
-// The wording the chronicle already uses for the three choices.
-const CHOICE_FALLBACK: Readonly<Record<ProbableDuplicateChoice, string>> = {
-  "skip-as-same": "同じものとして入れない",
-  "create-as-new": "別の出来事として入れる",
-  hold: "保留",
-};
+// The three choices are the chronicle's own words (chronicle.actionResult.choices.*,
+// registered by ensureChronicleActionResultTranslations). The key is also the
+// default, so this file keeps no copy of the words.
+const choiceKey = (choice: ProbableDuplicateChoice) =>
+  `chronicle.actionResult.choices.${choice}`;
 
 /** U4c: what an answer sends, and the button pressed (for the focus). */
 export type CandidateAnswerHandler = (
@@ -37,10 +36,11 @@ export type CandidateAnswerHandler = (
  * `showHeading` is false while the card does not show the duplicate sentence
  * (that sentence is the heading), so the card never says it twice.
  *
- * U4c: with `onAnswer`, each row has the 「同じ」 answer beside its title, and
- * the rows end with 「違う」 and 「保留」. Every answer sends the numbers on screen
- * (as U5b's card does); 「同じ」 also sends the row's own number. Without
- * `onAnswer` the rows only show.
+ * U4c, as U5b's card does: with `onAnswer` and one row, 「同じ」 sits in the group
+ * between 「違う」 and 「保留」; with two or more rows, each row has its own 「同じ」
+ * and the group ends with 「違う」 and 「保留」. Every answer sends the numbers on
+ * screen; 「同じ」 also sends the row's own number. 「保留」 names the whole list
+ * (`aria-describedby`). Without `onAnswer` the rows only show.
  */
 export function SceneEventCandidates({
   item,
@@ -65,10 +65,14 @@ export function SceneEventCandidates({
   });
   if (rows.length === 0) return null;
   const shown = rows.map(({ hint }) => hint.eventId);
+  // With one row, its 「同じ」 is in the group, as on U5b's card.
+  const sameInGroup = rows.length === 1;
+  const listId = `${uid}-candidates`;
   const choiceText = (choice: ProbableDuplicateChoice) =>
-    text(`chronicle.actionResult.choices.${choice}`, CHOICE_FALLBACK[choice]);
+    text(choiceKey(choice), choiceKey(choice));
   return (
     <div
+      id={listId}
       data-testid="scene-interpretation-candidates"
       data-scene-candidates=""
       className="min-w-0 space-y-1"
@@ -93,7 +97,7 @@ export function SceneEventCandidates({
                     ? text(`${PREFIX}.untitled`, "（題なし）")
                     : title}
                 </p>
-                {onAnswer && (
+                {onAnswer && !sameInGroup && (
                   <button
                     type="button"
                     className={ANSWER_CLASS}
@@ -138,9 +142,29 @@ export function SceneEventCandidates({
           >
             {choiceText("create-as-new")}
           </button>
+          {sameInGroup && (
+            <button
+              type="button"
+              className={ANSWER_CLASS}
+              disabled={answerDisabled}
+              onClick={(event) =>
+                onAnswer(
+                  {
+                    choice: "skip-as-same",
+                    candidateEventIds: shown,
+                    existingEventId: rows[0].hint.eventId,
+                  },
+                  event.currentTarget,
+                )
+              }
+            >
+              {choiceText("skip-as-same")}
+            </button>
+          )}
           <button
             type="button"
             className={ANSWER_CLASS}
+            aria-describedby={listId}
             disabled={answerDisabled}
             onClick={(event) =>
               onAnswer(
