@@ -333,6 +333,44 @@ describe("Grid の追加・編集の書込みの基点（W10a-1）", () => {
     expect(received).not.toHaveBeenCalled();
   });
 
+  it("R-15：書込みの間に別の場面の置き場を入れ替えても、この場面の行単位の編集だけなら版の引継ぎは止めない", async () => {
+    setDb([beat("a", "A")]);
+    await prepareUnplacedBeatsForGrid(SCENE);
+    const write = vi.mocked(saveSceneBeatsOnly).getMockImplementation()!;
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(saveSceneBeatsOnly).mockImplementationOnce(async (...args) => {
+      await gate;
+      return write(...args);
+    });
+    const received = vi.fn();
+    const unsubscribe = onSceneVersionHandoff(SCENE, received);
+
+    const pending = saveUnplacedBeatDraftFromGrid(SCENE, "c", "C");
+    await vi.waitFor(() => {
+      expect(vi.mocked(saveSceneBeatsOnly)).toHaveBeenCalledOnce();
+    });
+    // 書込みの間に、この場面の行を一つ手元で編集し（行単位の変更）、別の場面の置き場を丸ごと入れ替える。
+    useUnplacedBeatsStore
+      .getState()
+      .updateBeat(SCENE, "a", { content: [{ type: "text", text: "A手元" }] });
+    useUnplacedBeatsStore
+      .getState()
+      .setBeats("別の場面", [beat("x", "X")], "load");
+    finish();
+    await pending;
+    unsubscribe();
+
+    // 別の場面の入れ替えは、この場面の版の引継ぎを止めない。手元の編集は置き場に残す。
+    expect(received).toHaveBeenCalledOnce();
+    expect(received).toHaveBeenCalledWith(
+      expect.objectContaining({ storeEdited: true }),
+    );
+    expect(storeTexts()).toEqual(["A手元", "C"]);
+  });
+
   it("R-14：別窓の最新の列に手元の追加分を順に足し、Grid の追加を DB の版と束縛で書く", async () => {
     const a = beat("a", "A");
     const first = beat("first", "手元1");

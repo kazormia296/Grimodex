@@ -1,5 +1,6 @@
 import {
-  unplacedBeatWholeListReplacements,
+  isUnplacedBeatListReplacedSince,
+  unplacedBeatListMark,
   useUnplacedBeatsStore,
 } from "./unplacedBeatsStore";
 import type { UnplacedBeat } from "./unplacedBeatsStore";
@@ -228,7 +229,7 @@ export async function commitGridBeatChange(
   const prevIndex = shown.findIndex((beat) => beat.id === beatId);
   const prevRow = prevIndex < 0 ? undefined : shown[prevIndex];
   showGridBeatChange(sceneId, beatId, op);
-  const replacementsWhenShown = unplacedBeatWholeListReplacements();
+  const listMarkWhenShown = unplacedBeatListMark(sceneId);
   const shownRows = useUnplacedBeatsStore.getState().getBeats(sceneId);
   const shownRow = shownRows.find((beat) => beat.id === beatId);
   const shownDoc = beatDocOf(shownRows);
@@ -268,11 +269,11 @@ export async function commitGridBeatChange(
   } else if (
     saved &&
     shownDoc === nextDoc &&
-    unplacedBeatWholeListReplacements() === replacementsWhenShown
+    !isUnplacedBeatListReplacedSince(sceneId, listMarkWhenShown)
   ) {
     // 書いている間に中央が行単位の編集（追加・編集・削除・並べ替え）をしただけなら、置き場には触らず、
     // 基点と版を保存した内容へ進める。置き場の編集は未保存の変更として残り、次の書込みで運ばれる。
-    // 表示した列が保存した列と違う時（別窓の変更を運んだ時）と、置き場を丸ごと入れ替えた時は進めない。
+    // 表示した列が保存した列と違う時（別窓の変更を運んだ時）と、この場面の置き場を丸ごと入れ替えた時は進めない。
     recordUnplacedBeatBasis(sceneId, saved.contentVersion, nextDoc);
     handOffSceneVersion(sceneId, {
       from: target.version,
