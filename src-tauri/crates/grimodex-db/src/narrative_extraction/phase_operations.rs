@@ -82,20 +82,33 @@ pub(crate) fn parse_phase_patch_payload(payload: &Value) -> anyhow::Result<Codex
 pub(crate) fn ensure_patch_phase_in_project(
     conn: &Connection,
     project_id: &str,
-    compiled: Option<&Value>,
+    proposal_kind: &str,
+    payload_json: &Value,
 ) -> anyhow::Result<()> {
-    let Some(compiled) = compiled.filter(|op| op["kind"] == OP_KIND_PHASE_PATCH) else {
+    let is_envelope = payload_json.get("version").and_then(Value::as_u64) == Some(1)
+        && payload_json.get("reviewPayload").is_some();
+    let patch = if is_envelope {
+        let compiled = &payload_json["compiledOperation"];
+        if compiled["kind"] != OP_KIND_PHASE_PATCH {
+            return Ok(());
+        }
+        &compiled["payload"]
+    } else if proposal_kind == OP_KIND_PHASE_PATCH {
+        payload_json
+    } else {
         return Ok(());
     };
-    let phase_id = parse_phase_patch_payload(&compiled["payload"])?.phase_id;
-    let outside_project: i64 = conn.query_row(
+    let phase_id = parse_phase_patch_payload(patch)?.phase_id;
+    let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM codex_entry_phases AS p
           JOIN codex_entries AS e ON e.id = p.entry_id
-         WHERE p.id = ?1 AND e.project_id <> ?2",
+         WHERE p.id = ?1 AND e.project_id = ?2",
         params![phase_id, project_id],
         |row| row.get(0),
     )?;
-    anyhow::ensure!(outside_project == 0, "codex phase '{phase_id}' not found");
+    if count == 0 {
+        anyhow::bail!("codex phase '{phase_id}' not found");
+    }
     Ok(())
 }
 

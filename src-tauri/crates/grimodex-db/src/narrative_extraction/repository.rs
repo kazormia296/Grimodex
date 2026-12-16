@@ -5294,6 +5294,7 @@ fn insert_proposal_seed(
             envelope,
         )?;
     }
+    ensure_patch_phase_in_project(conn, project_id, &seed.kind, &seed.payload_json)?;
     let origin_kind = if validated_envelope.is_some() {
         ORIGIN_ENVELOPED
     } else {
@@ -5702,12 +5703,13 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
     ensure_run_project(conn, &payload.run_id, &payload.project_id)?;
     let (
         set_kind,
+        proposal_kind,
         current_revision_id,
         current_origin_kind,
         current_envelope_json,
         current_envelope_digest,
-    ): (String, String, String, Option<String>, Option<String>) = conn.query_row(
-        "SELECT s.set_kind, p.current_revision_id,
+    ) = conn.query_row(
+        "SELECT s.set_kind, p.kind, p.current_revision_id,
                 r.origin_kind, r.reconciliation_envelope_json,
                 r.reconciliation_envelope_digest
            FROM narrative_proposals p
@@ -5719,11 +5721,12 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
         params![payload.proposal_id, payload.run_id, payload.project_id],
         |row| {
             Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         },
     )?;
@@ -5736,7 +5739,8 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
     ensure_patch_phase_in_project(
         conn,
         &payload.project_id,
-        payload.payload_json.get("compiledOperation"),
+        &proposal_kind,
+        &payload.payload_json,
     )?;
     if set_kind == CHRONICLE_PROPOSAL_SET_KIND {
         // The Event lookups read the stored JSON through SQLite, so compare what they
