@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { create } from "zustand";
-import { useUnplacedBeatsStore, type UnplacedBeat } from "./unplacedBeatsStore";
+import {
+  gridBeatMutationTail,
+  isGridBeatMutationRunning,
+} from "./gridBeatMutationQueue";
+import { type UnplacedBeat, useUnplacedBeatsStore } from "./unplacedBeatsStore";
+import {
+  beatDocOf,
+  clearUnplacedBeatBasis,
+  recordUnplacedBeatBasis,
+} from "./unplacedBeatBasis";
 
 const useLoads = create(() => new Map<string, number>());
 
@@ -30,7 +39,12 @@ export function useBeginUnplacedBeatLoad() {
 
   return useCallback((sceneId: string) => {
     let held = false;
+    // 前の保存の後に取り直した時（master と同じ。cleanup まで解かない）。
     let retrying = false;
+    // 列を読み直している間は解かない（W10r-1）。
+    let rereading = false;
+    // 読込みの本体が終わったか（finish の後）。読み直しが先に終わっても、本体が終わるまでは解かない。
+    let loadDone = false;
     function hold(next: boolean) {
       if (held === next) return;
       held = next;
@@ -42,14 +56,31 @@ export function useBeginUnplacedBeatLoad() {
     }
     hold(true);
     const release = () => {
-      if (!retrying) hold(false);
+      if (!retrying && !rereading) hold(false);
     };
     return {
       retry() {
         retrying = true;
         hold(true); // 前の保存が時間切れの後に終わった場合は、予約時に取り直す。
       },
-      finish: () => setFinished(() => release),
+      // 列を読み直し始める。読み直しが済むまで、読込みの保留を解かない（W10r-1）。
+      reread() {
+        rereading = true;
+        hold(true);
+      },
+      finish: () => {
+        loadDone = true;
+        setFinished(() => release);
+      },
+      // 読み直しが済んだ。読込みの本体がまだなら、解くのは finish に任せる。
+      settle: () => {
+        rereading = false;
+        if (!loadDone) return;
+        // 解くのは効果の中（commit の後）。同じ release のままだと React は state が変わらないと見て
+        // 効果を再実行しないので、毎回新しい関数にする。finish と同じ経路で、読込みの後の書込みは
+        // 編集可能になった画面を見て未保存の印を付ける（W10r-1）。
+        setFinished(() => () => release());
+      },
       // 同じ場面の次の effect が先に持てるよう、cleanup の同期区間では解かない。
       cancel: () => queueMicrotask(() => hold(false)),
     };
@@ -79,4 +110,95 @@ export function setLoadedBeats(sceneId: string, beats: UnplacedBeat[]) {
       (beat) => keptIds.has(beat.id) && !rows.some((b) => b.id === beat.id),
     );
   store.setBeats(sceneId, [...rows, ...kept], "load");
+}
+
+/** 読込みを出す直前の置き場の内容（基点と同じ正規化の形）。列が無ければ null。 */
+export interface UnplacedBeatReadStart {
+  doc: string | null;
+}
+
+/** 読込みを出す直前に取る。読み終わった時の置き場と比べる。 */
+export function startUnplacedBeatRead(sceneId: string): UnplacedBeatReadStart {
+  return {
+    doc: beatDocOf(useUnplacedBeatsStore.getState().sceneBeats[sceneId]),
+  };
+}
+
+/** 読んだ列を、基点と同じ正規化の形にする。読めなければ undefined。 */
+function readBeatDoc(
+  unplacedBeatsDoc: string | null | undefined,
+): string | null | undefined {
+  try {
+    return beatDocOf(JSON.parse(unplacedBeatsDoc ?? "[]"));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 読み始めてから、読んだ列で置き換えてはいけない変化があったか（W10r-1）。
+ * Grid の書込みの途中は、DB に無い行を置き場に持つので採らない。
+ * 内容が変わっていても、読んだ列と同じ内容なら採っても置き場は変わらないので採る（同じ場面の別の画面の読込みなど）。
+ */
+export function isUnplacedBeatReadStale(
+  sceneId: string,
+  start: UnplacedBeatReadStart,
+  unplacedBeatsDoc: string | null | undefined,
+): boolean {
+  if (isGridBeatMutationRunning(sceneId)) return true;
+  const now = beatDocOf(useUnplacedBeatsStore.getState().sceneBeats[sceneId]);
+  if (now === start.doc) return false;
+  const read = readBeatDoc(unplacedBeatsDoc);
+  return read === undefined || now !== read;
+}
+
+/** この場面の Grid の書込みが全部終わるまで待つ。中断されたら、その時点で戻る。 */
+export async function waitUntilGridBeatSettled(
+  sceneId: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const aborted = new Promise<void>((resolve) => {
+    signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+  let tail = gridBeatMutationTail(sceneId);
+  while (tail && !signal.aborted) {
+    await Promise.race([tail, aborted]);
+    tail = gridBeatMutationTail(sceneId);
+  }
+}
+
+/**
+ * 読込みの間に置き場が変わった時の、列と基点だけの読み直し（W10r-1）。書込みが終わるまで待ち、
+ * 読んだ後にまた変わっていなければ、その列と基点を採る。本文と版は読込みのものをそのまま使うので触らない。
+ * 読み直すまでの読込みの保留は、呼び出し側の読込みの token が持つ。
+ */
+export async function rereadUnplacedBeatList(
+  sceneId: string,
+  signal: AbortSignal,
+  readDoc: () => Promise<{
+    version: number;
+    unplacedBeatsDoc?: string | null;
+  }>,
+): Promise<void> {
+  for (;;) {
+    await waitUntilGridBeatSettled(sceneId, signal);
+    if (signal.aborted) return;
+    const start = startUnplacedBeatRead(sceneId);
+    const doc = await readDoc();
+    if (signal.aborted) return;
+    // 読んでいる間にまた変わったら、書込みが終わるまで待ってから読み直す。
+    if (isUnplacedBeatReadStale(sceneId, start, doc.unplacedBeatsDoc)) {
+      continue;
+    }
+    try {
+      const beats = JSON.parse(doc.unplacedBeatsDoc ?? "[]");
+      setLoadedBeats(sceneId, beats);
+      if (Array.isArray(beats)) {
+        recordUnplacedBeatBasis(sceneId, doc.version, beatDocOf(beats));
+      }
+    } catch {
+      clearUnplacedBeatBasis(sceneId);
+    }
+    return;
+  }
 }

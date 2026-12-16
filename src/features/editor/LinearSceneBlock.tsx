@@ -75,7 +75,10 @@ import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConfli
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
 import {
+  isUnplacedBeatReadStale,
+  rereadUnplacedBeatList,
   setLoadedBeats,
+  startUnplacedBeatRead,
   useBeginUnplacedBeatLoad,
 } from "./beat/unplacedBeatLoad";
 import {
@@ -1171,6 +1174,11 @@ function MountedSceneBlock({
     const beatLoad = treeNodeType === "scene" ? beginBeatLoad(sceneId) : null;
     let cancelled = false;
     const abandoned = new AbortController();
+    // 保存を待った後や、読んだ後に置き場が変わった時に、読込みをもう一度走らせる入口。
+    const retryLoad = () => {
+      beatLoad?.retry();
+      setSaveFinishedNonce((n) => n + 1);
+    };
 
     async function load() {
       cancel();
@@ -1195,10 +1203,7 @@ function MountedSceneBlock({
         // 閉じた画面の保存を待つのは、反映中の目印を持つ前（pane と同じ形）。
         const previous = isFileBacked
           ? null
-          : previousSceneSave(documentKey, abandoned.signal, () => {
-              beatLoad?.retry();
-              setSaveFinishedNonce((n) => n + 1);
-            });
+          : previousSceneSave(documentKey, abandoned.signal, retryLoad);
         if (previous) {
           await previous;
           if (cancelled) return;
@@ -1209,6 +1214,8 @@ function MountedSceneBlock({
           if (cancelled) return;
         }
         finishExternalUpdate = beginApplyingExternalUpdate();
+        // 読む前の置き場の印。読んでいる間に置き場が変わったら、読んだ列と基点は採らない（W10r-1）。
+        const beatReadStart = startUnplacedBeatRead(sceneId);
         const full = await loadSceneFull(sceneId);
         if (cancelled) return;
         sceneVersionRef.current = full.version ?? 0;
@@ -1221,17 +1228,36 @@ function MountedSceneBlock({
               }
             : null;
         const content = full.content;
-        // 読めた列は store へ入れる。読めない列は見送り、置き場には入れない。
-        try {
-          const beats = JSON.parse(full.unplacedBeatsDoc);
-          setLoadedBeats(sceneId, beats);
-          // 読んだ列を基点にする（W10a-1 の R3）。配列でなければ置き場も基点も触らない。
-          if (Array.isArray(beats)) {
-            recordUnplacedBeatBasis(sceneId, full.version, beatDocOf(beats));
+        if (
+          isUnplacedBeatReadStale(sceneId, beatReadStart, full.unplacedBeatsDoc)
+        ) {
+          // 読んでいる間に置き場が変わった（書込みなど）。読んだ列と基点は採らず、書込みが終わってから
+          // 列と基点だけを読み直す（W10r-1）。読み直すまで読込みの保留を持つ。本文と版はこの読込みのまま。
+          beatLoad?.reread();
+          void rereadUnplacedBeatList(sceneId, abandoned.signal, () =>
+            loadSceneFull(sceneId),
+          )
+            .catch((error: unknown) => {
+              debugLog.error(
+                "LinearSceneBlock",
+                `reread beats failed ${sceneId.slice(0, 8)}`,
+                errorDetail(error),
+              );
+            })
+            .finally(() => beatLoad?.settle());
+        } else {
+          // 読めた列は store へ入れる。読めない列は見送り、置き場には入れない。
+          try {
+            const beats = JSON.parse(full.unplacedBeatsDoc);
+            setLoadedBeats(sceneId, beats);
+            // 読んだ列を基点にする（W10a-1 の R3）。配列でなければ置き場も基点も触らない。
+            if (Array.isArray(beats)) {
+              recordUnplacedBeatBasis(sceneId, full.version, beatDocOf(beats));
+            }
+          } catch {
+            // 読めない列は読込みを見送る（置き場には入れない）。読んだ列の基点も消す（W10a-1）。
+            clearUnplacedBeatBasis(sceneId);
           }
-        } catch {
-          // 読めない列は読込みを見送る（置き場には入れない）。読んだ列の基点も消す（W10a-1）。
-          clearUnplacedBeatBasis(sceneId);
         }
         const parsed = blankIfEmptyDoc(
           content && content !== "{}" ? JSON.parse(content) : "",

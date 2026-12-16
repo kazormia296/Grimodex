@@ -7,7 +7,10 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
 import {
+  isUnplacedBeatReadStale,
+  rereadUnplacedBeatList,
   setLoadedBeats,
+  startUnplacedBeatRead,
   useBeginUnplacedBeatLoad,
 } from "./beat/unplacedBeatLoad";
 import {
@@ -430,6 +433,8 @@ export function useEditorPaneDocumentLoad({
               ? stagedReload
               : null;
           if (externalReloadRequested) stagedProseReloadRef.current = null;
+          // 読む前の置き場の印。読んでいる間に置き場が変わったら、読んだ列も基点も採らない（W10r-1）。
+          const beatReadStart = startUnplacedBeatRead(nodeId);
           const loaded =
             prepared?.loaded ??
             (await loadEditorDocument(target, {
@@ -496,20 +501,64 @@ export function useEditorPaneDocumentLoad({
                 fileBacked: isFileBacked,
               }),
             );
-            try {
-              const beats = JSON.parse(loaded.unplacedBeatsDoc ?? "[]");
-              setLoadedBeats(nodeId, beats);
-              // 読んだ列を基点にする（W10a-1 の R2）。配列でなければ置き場も基点も触らない。
-              if (Array.isArray(beats)) {
-                recordUnplacedBeatBasis(
-                  nodeId,
-                  loaded.binding.loadedVersion,
-                  beatDocOf(beats),
-                );
+            if (
+              isUnplacedBeatReadStale(
+                nodeId,
+                beatReadStart,
+                loaded.unplacedBeatsDoc,
+              )
+            ) {
+              // 読んでいる間に置き場が変わった（書込みなど）。読んだ列と基点は採らず、書込みが終わってから
+              // 列と基点だけを読み直す（W10r-1）。読み直すまで読込みの保留を持ち、追加は止めたままにする。
+              // 本文と版は、この読込みのものをそのまま使う。
+              beatLoad?.reread();
+              // 読み直すまで、この読込みの版は引き継がせない。読み直しの前の版で書かれた置き場を、
+              // 版だけ進めて覆い隠さないため（master が列の差し戻しで衝突させていたのと同じ結果）。
+              const releaseStaleVersionHold = holdSceneVersionHandoff(nodeId);
+              void rereadUnplacedBeatList(
+                nodeId,
+                abandoned.signal,
+                async () => {
+                  const again = await loadEditorDocument(target, {
+                    codex: {
+                      phase: phaseContext,
+                      sceneTimeIndex: phaseSceneTimeIndex,
+                      resolutionMode: phaseResolutionMode,
+                    },
+                  });
+                  return {
+                    version: again.binding.loadedVersion,
+                    unplacedBeatsDoc: again.unplacedBeatsDoc,
+                  };
+                },
+              )
+                .catch((error: unknown) => {
+                  debugLog.error(
+                    "EditorPane",
+                    `reread beats failed ${nodeId.slice(0, 8)}`,
+                    errorDetail(error),
+                  );
+                })
+                .finally(() => {
+                  releaseStaleVersionHold();
+                  beatLoad?.settle();
+                });
+            } else {
+              try {
+                const beats = JSON.parse(loaded.unplacedBeatsDoc ?? "[]");
+                setLoadedBeats(nodeId, beats);
+                // 読んだ列を基点にする（W10a-1 の R2）。配列でなければ置き場も基点も触らない。
+                if (Array.isArray(beats)) {
+                  recordUnplacedBeatBasis(
+                    nodeId,
+                    loaded.binding.loadedVersion,
+                    beatDocOf(beats),
+                  );
+                }
+              } catch {
+                // 読めない列は読込みを見送る（置き場には入れない）。読んだ列の基点も消す（W10a-1）。
+                clearUnplacedBeatBasis(nodeId);
               }
-            } catch {
-              // 読めない列は読込みを見送る（置き場には入れない）。読んだ列の基点も消す（W10a-1）。
-              clearUnplacedBeatBasis(nodeId);
             }
             const curPreview = useTreeStore.getState().nodePreviews[nodeId];
             if (!prepared && curPreview?.placed == null) {
