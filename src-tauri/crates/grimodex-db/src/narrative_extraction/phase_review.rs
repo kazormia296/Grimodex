@@ -161,9 +161,12 @@ pub(super) fn check_existing_phase(
 
     // Decode in review order: a stale binding must not inspect the anchor.
     let mut stmt = conn.prepare(
-        "SELECT entry_id, version, anchor_node_id FROM codex_entry_phases WHERE id = ?1",
+        "SELECT p.entry_id, p.version, p.anchor_node_id
+         FROM codex_entry_phases AS p
+         JOIN codex_entries AS e ON e.id = p.entry_id
+         WHERE p.id = ?1 AND e.project_id = ?2",
     )?;
-    let mut rows = stmt.query([phase_id])?;
+    let mut rows = stmt.query([phase_id, project_id])?;
     let Some(row) = rows.next()? else {
         return Ok(PhaseMissing);
     };
