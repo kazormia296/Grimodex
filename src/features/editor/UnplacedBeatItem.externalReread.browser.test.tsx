@@ -301,7 +301,7 @@ function noStart() {
 }
 
 describe.each([false, true])("未配置欄の読み直し (Linear=%s)", (linear) => {
-  it("打っていない旧表示は版を読み直し、続きの保存と離脱後の再読に外の文と印を残す", async () => {
+  it("打っていない欄の表示と版の読み直し、続きの保存と離脱後の再読を照合する", async () => {
     const { field, unmount } = await mount(linear);
     await act(external);
     expect(stored()).toEqual(beat("external"));
@@ -321,7 +321,7 @@ describe.each([false, true])("未配置欄の読み直し (Linear=%s)", (linear)
     expect(shown(reopened.field)).toEqual(expected[0].content);
   });
 
-  it("受理後に置き場から消えた打鍵は、外部版を読み直しても欄に残る", async () => {
+  it("受理後の置き場の変化と打鍵を、外部版の読み直しと照合する", async () => {
     const { field, unmount } = await mount(linear);
     await typeX();
     expect(field.getText()).toBe("seedX");
@@ -340,7 +340,7 @@ describe.each([false, true])("未配置欄の読み直し (Linear=%s)", (linear)
     expect(pending(id)).toBe(false);
   });
 
-  it("変換開始→打鍵→Grid 編集→読み直し→確定。30 ms 後に作者の文と印を戻す", async () => {
+  it("変換の開始から確定まで、Grid 編集と読み直しを照合する（離脱時の保存先は従来と同じ）", async () => {
     const { field, unmount } = await mount(linear);
     compose(field, "start");
     await typeX();
@@ -373,7 +373,7 @@ describe.each([false, true])("未配置欄の読み直し (Linear=%s)", (linear)
     expect(writes).toHaveLength(1);
     const [grid] = await saved();
     expect(grid.content[0].text).toBe("grid");
-    // 本文なしの版は Linear では進む。中央は未反映の欄があると引き継がず、DB の Grid 分が残る。
+    // 本文なしの版の引継ぎは、Linear と中央で条件が違う（中央は未反映の欄があると引き継がない）。離脱時の保存先は従来と同じ。
     unmount();
     await waitFor(() => expect(writes).toHaveLength(2));
     await reread();
@@ -381,7 +381,7 @@ describe.each([false, true])("未配置欄の読み直し (Linear=%s)", (linear)
     expect(await saved()).toEqual([stored()]);
   });
 
-  it("打たない変換では、時間・blur・読み直しだけで解除せず、終了後に外部版へ追いつく", async () => {
+  it("打たない変換の解除条件と、終了後の版の読み直しを照合する", async () => {
     const { field } = await mount(linear);
     compose(field, "start");
     await act(external);
@@ -397,7 +397,7 @@ describe.each([false, true])("未配置欄の読み直し (Linear=%s)", (linear)
     noStart();
   });
 
-  it("確定直後の Grid 編集で未反映の変換結果を失わない", async () => {
+  it("確定直後の Grid 編集と、未反映の変換結果を照合する", async () => {
     const { field } = await mount(linear);
     compose(field, "start");
     await typeX();
@@ -443,7 +443,7 @@ describe.each([false, true])("未配置欄の読み直し (Linear=%s)", (linear)
     expect(pending(id)).toBe(true);
   });
 
-  it("静止中の終了後に古い表示だけが残っても、外部版を消さずに追いつく", async () => {
+  it("静止中の終了後の表示と、外部版の読み直しを照合する", async () => {
     const { field } = await mount(linear);
     compose(field, "start");
     await act(external);
@@ -485,7 +485,7 @@ describe.each([false, true])("未配置欄の読み直し (Linear=%s)", (linear)
     expect(await saved()).toEqual([expected]);
   });
 
-  it("準備前と所有直前の二度の照会の間に変換が始まる。別場面と離脱後は止めない", async () => {
+  it("準備前と所有直前の二度の照会の間の変換の開始を、場面と離脱の別に照合する", async () => {
     const { field, unmount } = await mount(linear);
     expect(pending(id)).toBe(false);
     compose(field, "start");
@@ -501,7 +501,7 @@ describe.each([false, true])("未配置欄の読み直し (Linear=%s)", (linear)
   });
 });
 
-it("中央で外部版に追いついた欄は同じ場面の提案を表示しても書き戻さない", async () => {
+it("中央の版の読み直し後に、同じ場面の提案の表示を照合する", async () => {
   const { field } = await mount(false);
   await act(external);
   expect(pending(id)).toBe(false);

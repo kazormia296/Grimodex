@@ -39,14 +39,13 @@ import {
 const FOLLOW_STORE_META = "unplacedBeatFollowStore";
 
 /**
- * 欄の外の編集（Grid の編集、分割表示の相手の欄の打鍵）に欄を合わせる。合わせないと、次の打鍵が
- * 古い文で置き場を上書きして、その編集が消える。読込みでは DB の基点と一致した旧表示だけを直す。
- * 打った文が置き場から消えた欄は、欄の文を消す編集には合わせない
- * （呼び手が除く）。合わせると打った文が消える。
+ * 欄の外の編集（Grid の編集、分割表示の相手の欄の打鍵）に欄の表示を合わせる。
+ * 読込みでは、DB の基点と一致する表示だけを直す。
+ * 打った文がある欄は、置き場の中身に合わせる編集の対象にしない（呼び手が除く）。
  *
  * - 置き場へは書き戻さない（emitUpdate: false）。
- * - undo の記録は切る。残すと、Ctrl+Z が前の文（消した文字も）を戻して置き場に書く。
- *   resetEditorHistory は plugin の状態を作り直すが、この欄には失って困る状態が無い。
+ * - undo の記録は切る（この欄の差し替えは、置き場の undo の履歴に載せない）。
+ *   resetEditorHistory は plugin の状態を作り直す。この欄に保つべき状態は無い。
  * - 欄は段落 1 つ（createUnplacedBeatExtensions）。差し替えるのはその中身だけ。
  * - 変換中は呼ばない。欄の schema で照合した中身をそのまま使う。
  */
@@ -202,7 +201,7 @@ export function UnplacedBeatItem({
         },
         compositionupdate: resumeComposition,
         compositionend: () => {
-          // 連続変換では、前の確定の timer で次の変換中の文を書き戻さない。
+          // 連続変換では、前の確定の timer を新しい確定で置き換える。
           clearTimeout(settleTimer.current);
           settleTimer.current = setTimeout(() => {
             settleTimer.current = undefined;
@@ -220,7 +219,7 @@ export function UnplacedBeatItem({
       const comparison = compareShown(editor, beat.content);
       if (phase === "end" && typedInCompositionRef.current && !comparison?.same)
         return handleUpdate({ editor });
-      // 静止中に PM が終了を取りこぼしても、欄の DOM で終了を確認した idle なら追いつける。
+      // 静止中は、欄の DOM で変換の終了を確認する。
       if (!comparison || (editor.view.composing && phase !== "idle")) return;
       const { next, same, insertsOnly } = comparison;
       const revision = unplacedBeatEditRevision(beat.content);
