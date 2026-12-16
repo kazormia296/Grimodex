@@ -537,7 +537,7 @@ pub(crate) use foreshadow_undo::{
     delete_snapshot_at_version, ensure_matches_snapshot as ensure_foreshadow_snapshot_matches,
     reapply_created_snapshot,
 };
-pub(crate) use phase_operations::collect_phase_snapshot;
+pub(crate) use phase_operations::{collect_phase_snapshot, ensure_phase_id_available};
 pub(crate) use semantic_bindings::collect_semantic_binding_snapshot;
 pub(crate) use temporal_snapshots::{
     collect_constraint_snapshot, collect_node_snapshot, collect_projection_snapshot,
