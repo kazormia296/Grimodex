@@ -1984,6 +1984,115 @@ fn apply_commit_creates_three_events_atomically() {
     assert_eq!(status["status"], "applied");
 }
 
+/// Synthetic, public-path timing. V1 envelopes exercise the candidate lookup
+/// even though (b) skips these proposals before any child is written.
+#[test]
+#[ignore = "release timing for 300 Chronicle targets"]
+fn measure_bulk_read_and_approve_300() -> anyhow::Result<()> {
+    use narrative_extraction::{ChronicleBulkApprovePayload, ChronicleBulkApproveTarget};
+    use std::time::Instant;
+
+    for imports in [false, true] {
+        let db = migrated_db();
+        insert_scene(&db, "scene-1", 0);
+        let run = "measure";
+        let set = current_chronicle_proposal_set_id(run);
+        let operations = (1..=300)
+            .map(|i| {
+                let id = format!("target-{i:04}");
+                event_create_payload(&id, &id, "scene-1", 0)
+            })
+            .collect::<Vec<_>>();
+        let pairs = seed_current_chronicle_proposals(&db, run, &set, &operations);
+        db.with_conn(|conn| {
+            // The test Plan builder orders the unpadded proposal ids lexically.
+            conn.execute(
+                "WITH roster AS (SELECT id, row_number() OVER (ORDER BY id) - 1 AS pos
+                                   FROM narrative_proposals WHERE proposal_set_id = ?1)
+                 UPDATE narrative_proposals AS p
+                    SET proposal_key = json_extract(p.payload_json, '$.eventId') || ':' || roster.pos
+                   FROM roster WHERE roster.id = p.id",
+                [&set],
+            )?;
+            conn.execute_batch(
+                r#"WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<500)
+                   INSERT INTO events (id,project_id,title)
+                   SELECT printf('event-%04d',n), 'project-1', printf('event-%04d',n) FROM seq;
+                   INSERT INTO narrative_proposal_sets (id,run_id,project_id,set_kind,created_at,updated_at)
+                   VALUES ('prior','prior','project-1','chronicle.extract.review@1','1','1');
+                   INSERT INTO narrative_proposals
+                       (id,proposal_set_id,proposal_key,kind,status,payload_json,current_revision_id,created_at,updated_at)
+                   SELECT id,'prior',id,'chronicle.create-event@1','approved',json_object('title',title),id,'1','1'
+                     FROM events;
+                   INSERT INTO narrative_proposal_revisions
+                       (id,proposal_id,revision_number,payload_json,reconciliation_envelope_json,created_at,created_by)
+                   SELECT id,id,1,payload_json,json_object('effectiveMaterialBasis',json_object('evidenceSet',
+                          json_array(json_object('sourceKey','project:scene:scene-1','quoteDigest',id)))),'1','test'
+                     FROM narrative_proposals WHERE proposal_set_id='prior';
+                   INSERT INTO narrative_proposal_decisions
+                       (id,proposal_id,revision_id,decision,decision_json,actor_kind,created_at,created_by)
+                   SELECT id,id,id,'approved',json_object('probableDuplicateChoice','create-as-new',
+                          'differentEventIds',json_array(id)),'human','1','test'
+                     FROM events ORDER BY id LIMIT 300;"#,
+            )?;
+            if imports {
+                conn.execute_batch(
+                    "INSERT INTO narrative_apply_commits
+                         (id,project_id,run_id,proposal_set_id,request_id,plan_digest,status,created_at)
+                     VALUES ('prior','project-1','prior','prior','prior','digest','applied','1');
+                     INSERT INTO narrative_proposal_applications
+                         (id,commit_id,proposal_id,revision_id,applied_entity_kind,applied_entity_id,created_at)
+                     SELECT id,'prior',id,id,'event',id,'1' FROM events;
+                     INSERT INTO narrative_application_contributions
+                         (id,project_id,application_id,commit_id,proposal_id,revision_id,
+                          target_object_identity,field_path,target_state,created_at)
+                     SELECT id,'project-1',id,'prior',id,id,id,'title','unchanged','1' FROM events;",
+                )?;
+            }
+            Ok(())
+        })?;
+        seal_run_as_current_chronicle(&db, run);
+        let payload = ChronicleBulkApprovePayload {
+            project_id: "project-1".into(),
+            run_id: run.into(),
+            targets: pairs
+                .into_iter()
+                .map(|(proposal_id, revision_id)| ChronicleBulkApproveTarget {
+                    proposal_id,
+                    revision_id,
+                })
+                .collect(),
+        };
+        let request = RunRefPayload {
+            project_id: payload.project_id.clone(),
+            run_id: payload.run_id.clone(),
+            chronicle_blocked_discard: None,
+        };
+        let start = Instant::now();
+        let bundle =
+            narrative_extraction::narrative_extraction_get_run_review_bundle(&db, request)?;
+        let read = start.elapsed();
+        let start = Instant::now();
+        let result = narrative_extraction::narrative_extraction_chronicle_bulk_approve(
+            &db,
+            payload,
+            &mut || false,
+        )?;
+        let approve = start.elapsed();
+        let rows = bundle["proposals"].as_array().unwrap();
+        assert_eq!(rows.len(), 300);
+        assert!(rows.iter().all(|row| row["application"].is_null()
+            && row["payloadJson"]["title"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty())
+            && !row["reconciliationEnvelopeSchemaVersion"].is_null()
+            && row["bulkApproval"]["reasons"] == json!(["r0-material-unavailable"])));
+        assert_eq!(result["skipped"].as_array().unwrap().len(), 300);
+        eprintln!("S{}: read={read:?}, approve={approve:?}", u8::from(imports));
+    }
+    Ok(())
+}
+
 #[test]
 fn current_chronicle_applies_one_with_unreviewed_and_held_siblings() {
     let db = migrated_db();
