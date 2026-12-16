@@ -55,6 +55,7 @@ vi.mock("@/features/chronicle/extraction/chronicleProposalActions", () => ({
     indexByProposalId: new Map([["p3", 0]]),
   })),
   resolveChronicleProposalDuplicate: vi.fn(),
+  resolveChronicleProposalCandidates: vi.fn(),
 }));
 // Only what the panel calls: the real module would pull the db client into the
 // first load of the lazy panel.

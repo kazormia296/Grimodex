@@ -49,6 +49,7 @@ const decide = vi.fn();
 const apply = vi.fn();
 const readApplyOrder = vi.fn();
 const resolveDuplicate = vi.fn();
+const resolveCandidates = vi.fn();
 const refreshReview = vi.fn();
 const listEvents = vi.fn();
 
@@ -77,6 +78,8 @@ vi.mock("@/features/chronicle/extraction/chronicleProposalActions", () => ({
     readApplyOrder(...args),
   resolveChronicleProposalDuplicate: (...args: unknown[]) =>
     resolveDuplicate(...args),
+  resolveChronicleProposalCandidates: (...args: unknown[]) =>
+    resolveCandidates(...args),
 }));
 // Only what the panel calls: the real module would pull the db client into the
 // first load of the lazy panel.
@@ -2592,4 +2595,293 @@ describe("SceneInterpretationSection — 年表の候補の行（U4a）", () => 
       expect(seen.every((titles) => titles === null)).toBe(true);
     },
   );
+});
+
+describe("SceneInterpretationSection — 年表の候補への答え（U4c）", () => {
+  const sameAs = "同じものとして入れない";
+  const differentAs = "別の出来事として入れる";
+  const holdAs = "保留";
+  const hint = (eventId: string) => ({ eventId, reasons: ["same-title"] });
+  const twoRows = () =>
+    page([item({ existingEvents: [hint("e1"), hint("e2")] })]);
+  const readTitles = () =>
+    listEvents.mockResolvedValue([
+      { id: "e1", title: "転校生の到着" },
+      { id: "e2", title: "教室の朝" },
+    ]);
+  const candidateRows = async () =>
+    within(await card()).findAllByTestId("scene-interpretation-candidate");
+  const candidateBlock = async () =>
+    within(await card()).findByTestId("scene-interpretation-candidates");
+  const held = {
+    kind: "decision-recorded",
+    ref: bound,
+    decision: "held",
+    applied: false,
+  } as const;
+  const rejected = {
+    kind: "decision-recorded",
+    ref: bound,
+    decision: "rejected",
+    applied: false,
+  } as const;
+
+  it.each([
+    ["e1", 0],
+    ["e2", 1],
+  ])(
+    "同じ on the row of %s sends that row's own number with every number on screen",
+    async (eventId, index) => {
+      list.mockResolvedValue(twoRows());
+      readTitles();
+      resolveCandidates.mockResolvedValue({
+        kind: "decision-recorded",
+        ref: bound,
+        decision: "rejected",
+        applied: false,
+      });
+      renderSection();
+      await openSection();
+      const rows = await candidateRows();
+      fireEvent.click(
+        within(rows[index]).getByRole("button", { name: sameAs }),
+      );
+      expect(resolveCandidates).toHaveBeenCalledExactlyOnceWith(
+        ref,
+        "skip-as-same",
+        ["e1", "e2"],
+        eventId,
+      );
+      expect(approve).not.toHaveBeenCalled();
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    },
+  );
+
+  it.each([
+    [differentAs, "create-as-new", imported],
+    [holdAs, "hold", held],
+  ] as const)(
+    "%s sends every number on screen and no number of its own",
+    async (label, choice, result) => {
+      list.mockResolvedValue(twoRows());
+      readTitles();
+      resolveCandidates.mockResolvedValue(result);
+      renderSection();
+      await openSection();
+      const block = await candidateBlock();
+      fireEvent.click(within(block).getByRole("button", { name: label }));
+      expect(resolveCandidates).toHaveBeenCalledExactlyOnceWith(ref, choice, [
+        "e1",
+        "e2",
+      ]);
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    },
+  );
+
+  it.each([
+    [differentAs, imported, [ref, "create-as-new", ["e1"]]],
+    [sameAs, rejected, [ref, "skip-as-same", ["e1"], "e1"]],
+    [holdAs, held, [ref, "hold", ["e1"]]],
+  ] as const)(
+    "%s sends only the number on screen when another hint has no title",
+    async (label, result, args) => {
+      list.mockResolvedValue(
+        page([item({ existingEvents: [hint("e1"), hint("gone")] })]),
+      );
+      listEvents.mockResolvedValue([{ id: "e1", title: "転校生の到着" }]);
+      resolveCandidates.mockResolvedValue(result);
+      renderSection();
+      await openSection();
+      const block = await candidateBlock();
+      fireEvent.click(within(block).getByRole("button", { name: label }));
+      expect(resolveCandidates).toHaveBeenCalledExactlyOnceWith(...args);
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    },
+  );
+
+  it("puts the 「同じ」 of a single row in the group, between 違う and 保留", async () => {
+    list.mockResolvedValue(page([item({ existingEvents: [hint("e1")] })]));
+    listEvents.mockResolvedValue([{ id: "e1", title: "転校生の到着" }]);
+    resolveCandidates.mockResolvedValue(held);
+    renderSection();
+    await openSection();
+    const [row] = await candidateRows();
+    expect(within(row).queryByRole("button")).toBeNull();
+    const block = await candidateBlock();
+    expect(
+      within(block)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual([differentAs, sameAs, holdAs]);
+    expect(within(block).getByRole("button", { name: holdAs })).toHaveAttribute(
+      "aria-describedby",
+      block.id,
+    );
+    fireEvent.click(within(block).getByRole("button", { name: sameAs }));
+    expect(resolveCandidates).toHaveBeenCalledExactlyOnceWith(
+      ref,
+      "skip-as-same",
+      ["e1"],
+      "e1",
+    );
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+  });
+
+  it("names the candidate list in the group's 保留 as its description", async () => {
+    list.mockResolvedValue(twoRows());
+    readTitles();
+    renderSection();
+    await openSection();
+    const block = await candidateBlock();
+    expect(block.id).not.toBe("");
+    expect(within(block).getByRole("button", { name: holdAs })).toHaveAttribute(
+      "aria-describedby",
+      block.id,
+    );
+  });
+
+  it("offers no answer when no row has a title in the chronicle", async () => {
+    list.mockResolvedValue(page([item({ existingEvents: [hint("gone")] })]));
+    listEvents.mockResolvedValue([]);
+    renderSection();
+    await openSection();
+    await screen.findAllByTestId("scene-interpretation-card");
+    expect(screen.queryByTestId("scene-interpretation-candidates")).toBeNull();
+    expect(screen.queryByRole("button", { name: differentAs })).toBeNull();
+    expect(screen.queryByRole("button", { name: sameAs })).toBeNull();
+  });
+
+  it.each([
+    [
+      "the event was removed",
+      {
+        rejectedBy: "event-removed",
+        removedVia: "screen-delete",
+        rejectedAt: "2026-12-06T10:00:00Z",
+      },
+    ],
+    [
+      "reapproval is available",
+      { reapproval: { available: true, reason: null } },
+    ],
+    ["the review is in another state", { reviewState: "other" }],
+  ])("offers no answer when %s", async (_name, over) => {
+    list.mockResolvedValue(
+      page([item({ ...over, existingEvents: [hint("e1")] })]),
+    );
+    listEvents.mockResolvedValue([{ id: "e1", title: "転校生の到着" }]);
+    renderSection();
+    await openSection();
+    const view = await card();
+    expect(await within(view).findByText("転校生の到着")).toBeVisible();
+    expect(
+      within(view).queryByRole("button", { name: differentAs }),
+    ).toBeNull();
+    expect(within(view).queryByRole("button", { name: sameAs })).toBeNull();
+  });
+
+  it("takes one answer at a time: a second press while the first is open sends nothing", async () => {
+    list.mockResolvedValue(twoRows());
+    readTitles();
+    const pending = deferred<unknown>();
+    resolveCandidates.mockReturnValue(pending.promise);
+    renderSection();
+    await openSection();
+    const [row] = await candidateRows();
+    const button = within(row).getByRole("button", { name: sameAs });
+    act(() => {
+      fireEvent.click(button);
+      fireEvent.click(button);
+    });
+    expect(resolveCandidates).toHaveBeenCalledExactlyOnceWith(
+      ref,
+      "skip-as-same",
+      ["e1", "e2"],
+      "e1",
+    );
+    await act(async () => pending.finish(held));
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+  });
+
+  it("re-reads the list after a stale answer, and offers no answer until the card is reloaded", async () => {
+    list.mockResolvedValue(twoRows());
+    readTitles();
+    resolveCandidates.mockResolvedValue({ kind: "stale", ref });
+    renderSection();
+    await openSection();
+    const [row] = await candidateRows();
+    fireEvent.click(within(row).getByRole("button", { name: sameAs }));
+    expect(
+      await within(await card()).findByText(
+        "この提案の状態が変わりました。一覧を読み直してください",
+      ),
+    ).toBeVisible();
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(
+      within(await card()).queryByRole("button", { name: differentAs }),
+    ).toBeNull();
+    expect(
+      within(await card()).getByRole("button", { name: "再読み込み" }),
+    ).toBeVisible();
+  });
+
+  it("keeps the rows answerable after a failed answer, and says to choose again", async () => {
+    list.mockResolvedValue(twoRows());
+    readTitles();
+    resolveCandidates.mockResolvedValue({
+      ...failed,
+      retry: "duplicate-choice",
+    });
+    renderSection();
+    await openSection();
+    const [row] = await candidateRows();
+    fireEvent.click(within(row).getByRole("button", { name: sameAs }));
+    expect(
+      await within(await card()).findByText(/重複の判断を選び直す/),
+    ).toBeVisible();
+    const [again] = await candidateRows();
+    expect(within(again).getByRole("button", { name: sameAs })).toBeEnabled();
+  });
+
+  it("shows no candidate answer while the card asks its own duplicate choices", async () => {
+    list.mockResolvedValue(
+      page([
+        item({ probableDuplicate: "probable", existingEvents: [hint("e1")] }),
+      ]),
+    );
+    readTitles();
+    approve.mockResolvedValue(duplicate);
+    renderSection();
+    await openSection();
+    const view = await card();
+    fireEvent.click(
+      within(view).getByRole("button", { name: "承認して年表に入れる" }),
+    );
+    await within(view).findByRole("status");
+    await within(view).findAllByTestId("scene-interpretation-candidate");
+    // Neither the rows nor the group answers while the card asks its own choices.
+    const block = within(view).getByTestId("scene-interpretation-candidates");
+    expect(within(block).queryByRole("button")).toBeNull();
+    // The card's own three choices are the only ones on screen.
+    expect(
+      within(view).getAllByRole("button", { name: differentAs }),
+    ).toHaveLength(1);
+    expect(resolveCandidates).not.toHaveBeenCalled();
+  });
+
+  it("moves focus from a row's answer to the section's heading", async () => {
+    list.mockResolvedValue(twoRows());
+    readTitles();
+    resolveCandidates.mockResolvedValue(held);
+    renderSection();
+    await openSection();
+    const [row] = await candidateRows();
+    const button = within(row).getByRole("button", { name: sameAs });
+    button.focus();
+    fireEvent.click(button);
+    expect(
+      screen.getByRole("button", { name: /この場面の解釈/ }),
+    ).toHaveFocus();
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+  });
 });

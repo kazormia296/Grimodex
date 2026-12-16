@@ -29,6 +29,7 @@ import {
 import {
   approveAndApplyChronicleProposal,
   recordChronicleProposalRejectionOrHold,
+  resolveChronicleProposalCandidates,
   resolveChronicleProposalDuplicate,
   retryChronicleProposalApply,
   type ChronicleProposalActionResult,
@@ -63,7 +64,10 @@ import {
 import { useSceneProposals } from "./useSceneProposals";
 import { useSceneBatch } from "./useSceneBatch";
 import { useSceneEventTitles } from "./useSceneEventTitles";
-import { SceneEventCandidates } from "./SceneEventCandidates";
+import {
+  SceneEventCandidates,
+  type CandidateAnswerHandler,
+} from "./SceneEventCandidates";
 import {
   clearSceneBatch,
   runSceneBatch,
@@ -104,6 +108,52 @@ function isApprovedUnapplied(item: SceneProposalItem) {
   return (
     item.reviewState === "approved" && item.chronicleState === "not-applied"
   );
+}
+
+/**
+ * U4c: the answers to the candidate rows show only where the card asks no
+ * question of its own (its duplicate choices, a reload) and still acts on the
+ * item. The states where the card offers no action get no answer either.
+ */
+function candidateAnswersOpen(
+  item: SceneProposalItem,
+  entry: SceneCardResult | undefined,
+) {
+  if (
+    item.rejectedBy === "event-removed" ||
+    item.reapproval.available ||
+    item.reviewState === "other"
+  )
+    return false;
+  const result = entry && currentSceneCardResult(item, entry.result);
+  if (result?.kind === "stale" || result?.kind === "duplicate-review-required")
+    return false;
+  if (result?.kind === "failed") {
+    if (result.retry === "reload") return false;
+    // A failed duplicate choice of the card shows its own three choices.
+    if (result.retry === "duplicate-choice" && entry?.action.kind === "resolve")
+      return false;
+  }
+  return true;
+}
+
+/** U4c: the same call as the review's; `existingEventId` only for 「同じ」. */
+function candidatesAnswer(
+  ref: Parameters<typeof resolveChronicleProposalCandidates>[0],
+  {
+    choice,
+    candidateEventIds,
+    existingEventId,
+  }: Extract<SceneCardAction, { kind: "resolve-candidates" }>,
+) {
+  return existingEventId === undefined
+    ? resolveChronicleProposalCandidates(ref, choice, candidateEventIds)
+    : resolveChronicleProposalCandidates(
+        ref,
+        choice,
+        candidateEventIds,
+        existingEventId,
+      );
 }
 
 /**
@@ -239,7 +289,16 @@ export function SceneInterpretationPanel({
     if (!release) return;
     try {
       if (trigger && document.activeElement === trigger) {
-        trigger.closest("li")?.focus({ preventScroll: true });
+        // A candidate answer sits in a row that cannot take focus, so the
+        // section's own heading takes it (U4c).
+        const target = trigger.closest("[data-scene-candidates]")
+          ? trigger
+              .closest("[data-collapsible-body]")
+              ?.parentElement?.querySelector<HTMLButtonElement>(
+                "button[aria-expanded]",
+              )
+          : trigger.closest("li");
+        target?.focus({ preventScroll: true });
       }
       if (!isCurrent()) return;
       setBusy(true);
@@ -338,11 +397,13 @@ export function SceneInterpretationPanel({
       try {
         result = await (action.kind === "resolve"
           ? resolveChronicleProposalDuplicate(action.review, action.choice)
-          : action.kind === "decide"
-            ? recordChronicleProposalRejectionOrHold(ref, action.decision)
-            : action.kind === "apply"
-              ? retryChronicleProposalApply(ref)
-              : approveAndApplyChronicleProposal(ref));
+          : action.kind === "resolve-candidates"
+            ? candidatesAnswer(ref, action)
+            : action.kind === "decide"
+              ? recordChronicleProposalRejectionOrHold(ref, action.decision)
+              : action.kind === "apply"
+                ? retryChronicleProposalApply(ref)
+                : approveAndApplyChronicleProposal(ref));
       } catch {
         result = {
           kind: "failed",
@@ -365,6 +426,16 @@ export function SceneInterpretationPanel({
         new Map(previous).set(proposalId, { result, action }),
       );
     }, trigger);
+
+  // U4c: a candidate row's answer goes through handleCardAction, like the card's.
+  const answerCandidates =
+    (item: SceneProposalItem): CandidateAnswerHandler =>
+    (answer, trigger) =>
+      handleCardAction(
+        item,
+        { kind: "resolve-candidates", ...answer },
+        trigger,
+      );
 
   return (
     <CollapsibleSection
@@ -437,6 +508,12 @@ export function SceneInterpretationPanel({
                   showDuplicateNote={
                     result?.kind !== "duplicate-review-required"
                   }
+                  onAnswer={
+                    candidateAnswersOpen(item, entry)
+                      ? answerCandidates(item)
+                      : undefined
+                  }
+                  answerDisabled={writesDisabled}
                 >
                   {result && (
                     <p role="status" className="text-muted-foreground">
@@ -623,6 +700,8 @@ function SceneProposalCard({
   text,
   eventTitles,
   showDuplicateNote,
+  onAnswer,
+  answerDisabled = false,
   children,
 }: {
   readonly item: SceneProposalItem;
@@ -630,6 +709,8 @@ function SceneProposalCard({
   readonly text: InterpretationTranslate;
   readonly eventTitles: ReadonlyMap<string, string> | null;
   readonly showDuplicateNote: boolean;
+  readonly onAnswer?: CandidateAnswerHandler;
+  readonly answerDisabled?: boolean;
   readonly children: React.ReactNode;
 }) {
   const reapprovalText: ReapprovalTranslate = (key, fallback, values) =>
@@ -705,6 +786,8 @@ function SceneProposalCard({
         titles={eventTitles}
         text={text}
         showHeading={showDuplicateNote && !duplicate}
+        onAnswer={onAnswer}
+        answerDisabled={answerDisabled}
       />
       {removed && (
         <p className="break-words text-muted-foreground">
