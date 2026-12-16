@@ -22,7 +22,13 @@ import {
 import { applyPeerDocument } from "./document/applyPeerDocument";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 
-const holds = new Set<{ sceneId: string; active?: () => boolean }>();
+type FieldActive = (forAi?: boolean) => boolean;
+const holds = new Set<{ sceneId: string; active?: FieldActive }>();
+
+/** AI の準備前と所有直前に生きている欄を照会する。読込み用の保留は含めない。 */
+export function isUnplacedBeatInputPending(sceneId: string): boolean {
+  return [...holds].some((h) => h.sceneId === sceneId && h.active?.(true));
+}
 
 /**
  * この場面の版を引き継がない条件を足す（戻り値で外す）。引き継ぐと、保存の拒否で DB に残って
@@ -31,7 +37,7 @@ const holds = new Set<{ sceneId: string; active?: () => boolean }>();
  */
 export function holdSceneVersionHandoff(
   sceneId: string,
-  active?: () => boolean,
+  active?: FieldActive,
 ): () => void {
   const hold = { sceneId, active };
   holds.add(hold);
