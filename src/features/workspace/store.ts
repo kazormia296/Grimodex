@@ -228,9 +228,9 @@ export const useWorkspaceStore = create<WorkspaceState>()((set, get) => ({
         });
       }
       const openOutcome = await get().openWorkspace(result.path);
-      if (openOutcome !== "opened") {
+      if (openOutcome === "failed") return;
+      if (openOutcome !== "opened")
         throw new Error(`Tutorial workspace open ${openOutcome}`);
-      }
       if (!(await ensureProjectActive(result.projectId))) {
         throw new Error("Tutorial project did not become active");
       }

@@ -236,6 +236,8 @@ export function createWorkspaceOpenHandler(
           // concurrent owner may still be draining/replacing the workspace,
           // so never restore hydration, IME, recorder, or the old binding.
           swapDone = true;
+          cancelExplicitWorkspaceHydration(true);
+          invalidateWorkspaceBindingForLifecycle();
           set({
             view: "launcher",
             workspaceSwitchInProgress: false,
