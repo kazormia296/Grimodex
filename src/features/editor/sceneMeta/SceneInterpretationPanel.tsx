@@ -157,6 +157,26 @@ function candidatesAnswer(
 }
 
 /**
+ * The duplicate choice. The numbers go only when the card carries them, which is the one
+ * row on screen for 「同じ」; otherwise the call is as before.
+ */
+function duplicateAnswer({
+  review,
+  choice,
+  candidateEventIds,
+  existingEventId,
+}: Extract<SceneCardAction, { kind: "resolve" }>) {
+  return candidateEventIds === undefined
+    ? resolveChronicleProposalDuplicate(review, choice)
+    : resolveChronicleProposalDuplicate(
+        review,
+        choice,
+        candidateEventIds,
+        existingEventId,
+      );
+}
+
+/**
  * SRA/1 段 6 PR 2: the section 「この場面の解釈」 of the Scene detail pane.
  *
  * Closed by default; nothing is read until it is opened (S1). It lists the
@@ -396,7 +416,7 @@ export function SceneInterpretationPanel({
       let result: ChronicleProposalActionResult;
       try {
         result = await (action.kind === "resolve"
-          ? resolveChronicleProposalDuplicate(action.review, action.choice)
+          ? duplicateAnswer(action)
           : action.kind === "resolve-candidates"
             ? candidatesAnswer(ref, action)
             : action.kind === "decide"
@@ -497,7 +517,7 @@ export function SceneInterpretationPanel({
               const entry = results.get(item.proposalId);
               const result =
                 entry && currentSceneCardResult(item, entry.result);
-              const buttons = sceneCardButtons(item, entry);
+              const buttons = sceneCardButtons(item, entry, eventTitles);
               return (
                 <SceneProposalCard
                   key={item.proposalId}
