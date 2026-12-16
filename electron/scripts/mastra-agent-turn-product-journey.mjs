@@ -18,6 +18,7 @@
 import assert from "node:assert/strict";
 import process from "node:process";
 import { randomUUID } from "node:crypto";
+import { clearTimeout, setTimeout } from "node:timers";
 
 export const MASTRA_AGENT_TURN_JOURNEY_ID = "mastra-agent-turn-gate-load-audit";
 const ID = MASTRA_AGENT_TURN_JOURNEY_ID;
@@ -157,60 +158,206 @@ export function lastWorkspaceOpenPhase(events, workspace) {
   return phase;
 }
 
+/** The lifecycle phases a workspace switch records, as lifecycleTrace names them. */
+const LIFECYCLE_PHASES = new Set([
+  "switch-requested",
+  "quiescence-started",
+  "old-stream-completed",
+  "old-scope-persisted",
+  "authority-commit",
+  "new-scope-hydrated",
+]);
+
+/** The quiescence stages, in the order flushStrictQuiescence runs them. */
+const QUIESCENCE_STAGES = new Set([
+  "ai-executions",
+  "autosave",
+  "participants",
+  "external-write-back",
+  "editor-writes",
+  "scoped-mutations",
+  "scene-writes",
+  "unresolved-editor",
+  "ipc-actual-tasks",
+  "timelapse",
+]);
+
+const QUIESCENCE_PREFIX = "grimodex.quiescence.";
+const QUIESCENCE_STAGE_MARK =
+  /^grimodex\.quiescence\.([a-z-]+)\.(start|complete|failed)$/u;
+const AUDIT_WAIT_LABEL = "the opened workspace answers the audit read";
+/** The decision budget for the first audit read. The diagnostics never extend it. */
+export const AUDIT_DECISION_BUDGET_MS = 30_000;
+/** The harness's own timer. It fires only if the journey's check cannot return. */
+export const AUDIT_WAIT_BACKSTOP_MS = 35_000;
+/** Bounds each diagnostic probe, so the check still returns inside the backstop. */
+const PROBE_BUDGET_MS = 2_000;
+
+/** Settles to `fallback` when `work` fails or outlasts the probe budget. */
+function withinProbeBudget(work, fallback) {
+  let timer;
+  const budget = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(fallback), PROBE_BUDGET_MS);
+  });
+  const settled = Promise.resolve()
+    .then(work)
+    .catch(() => fallback);
+  return Promise.race([settled, budget]).finally(() => clearTimeout(timer));
+}
+
+/** The quiescence marks the renderer has recorded, oldest first. */
+async function readQuiescenceMarkNames(page) {
+  return page.evaluate(
+    (prefix) =>
+      globalThis.performance
+        .getEntriesByType("mark")
+        .map((entry) => entry.name)
+        .filter((name) => name.startsWith(prefix)),
+    QUIESCENCE_PREFIX,
+  );
+}
+
 /**
- * Names, in a timeout of the first audit read, the last phase the switch reached,
- * so a failure says how far the switch got. Other errors keep their message.
+ * The quiescence state of the switch that `open_workspace` started: the marks
+ * recorded after `baseline` (the count taken just before the open), so an earlier
+ * run's marks never count. It reports the last run's open stage, or how the run
+ * ended. The words are fixed: none, between-stages, open:<stage>, complete,
+ * failed[:<stage>], or unreadable.
  */
-export function annotateOpenTimeout(error, phase) {
-  if (
-    error instanceof Error &&
-    error.message.startsWith("timeout waiting for ")
-  ) {
-    error.message = `${error.message} (last workspace lifecycle phase: ${phase ?? "none seen"})`;
+export function quiescenceStateSince(names, baseline) {
+  if (!Array.isArray(names) || !Number.isSafeInteger(baseline)) {
+    return "unreadable";
   }
-  return error;
+  const marks = names.slice(baseline <= names.length ? baseline : 0);
+  const start = marks.lastIndexOf(`${QUIESCENCE_PREFIX}start`);
+  if (start < 0) return "none";
+  const open = [];
+  let failedStage = null;
+  for (const name of marks.slice(start + 1)) {
+    if (name === `${QUIESCENCE_PREFIX}complete`) return "complete";
+    if (name === `${QUIESCENCE_PREFIX}failed`) {
+      return failedStage === null ? "failed" : `failed:${failedStage}`;
+    }
+    const match = QUIESCENCE_STAGE_MARK.exec(name);
+    if (match === null || !QUIESCENCE_STAGES.has(match[1])) continue;
+    const [, stage, kind] = match;
+    if (kind === "start") {
+      open.push(stage);
+      continue;
+    }
+    if (kind === "failed") failedStage = stage;
+    const at = open.lastIndexOf(stage);
+    if (at >= 0) open.splice(at, 1);
+  }
+  const current = open.at(-1);
+  return current === undefined ? "between-stages" : `open:${current}`;
+}
+
+/** The read answers that mean the switch is still settling; null for any other. */
+function switchingAnswerKind(error) {
+  if (!(error instanceof Error)) return null;
+  if (error.message === "db_execute rejected: No workspace is open") {
+    return "no-workspace";
+  }
+  if (/^db_execute rejected: WORKSPACE_SWITCHING(?::|$)/u.test(error.message)) {
+    return "switching";
+  }
+  return null;
+}
+
+/** The phase as a fixed word: a lifecycle phase name, `none`, or `other`. */
+function phaseWord(phase) {
+  if (phase === null) return "none";
+  return LIFECYCLE_PHASES.has(phase) ? phase : "other";
+}
+
+/**
+ * The journey's own failure for the first audit read: a thrown Error whose message
+ * starts with a fixed code, so the journey's result carries it. The marks are read
+ * only inside the probe budget, and only when the baseline is known.
+ */
+async function auditWaitFailure(page, state) {
+  const names =
+    state.marksBaseline === null
+      ? null
+      : await withinProbeBudget(() => readQuiescenceMarkNames(page), null);
+  const code = state.hydrated ? "AUDIT_READ_UNANSWERED" : "SWITCH_NOT_HYDRATED";
+  const quiescence = quiescenceStateSince(names, state.marksBaseline);
+  return new Error(
+    `${code}: phase=${phaseWord(state.phase)} quiescence=${quiescence} read=${state.read}`,
+  );
 }
 
 /**
  * The first read after `open_workspace`: the open settles asynchronously. Within
- * one 30 s budget, wait until the switch has hydrated, then read; while the DB
- * still answers "switching" or "no workspace", keep waiting. Every other error,
- * including a D2A revocation of the read itself, fails the journey.
+ * the decision budget, wait until the switch has hydrated, then read; while the DB
+ * still answers "switching" or "no workspace", keep waiting. Every other error fails
+ * at once, as before. At the budget the wait fails with a fixed code, and a result
+ * that arrives after the budget is not used.
  */
-async function waitForAuditRows(harness, page, workspace) {
-  let lastPhase = null;
+export async function waitForAuditRows(harness, page, workspace, options = {}) {
+  const now = options.now ?? Date.now;
+  const deadline = now() + (options.budgetMs ?? AUDIT_DECISION_BUDGET_MS);
+  const late = () => now() >= deadline;
+  const state = {
+    phase: null,
+    hydrated: false,
+    read: "none",
+    marksBaseline: options.marksBaseline ?? null,
+  };
   const waiting = harness.waitUntil(
     async () => {
+      if (late()) {
+        return { ready: false, error: await auditWaitFailure(page, state) };
+      }
+      let events;
       try {
-        const events = await harness.readLifecycleTrace(page);
-        lastPhase = lastWorkspaceOpenPhase(events, workspace) ?? lastPhase;
-        if (!workspaceOpenHydrated(events, workspace)) return false;
+        events = await harness.readLifecycleTrace(page);
       } catch (error) {
         return { ready: false, error };
       }
-      try {
-        return { ready: true, rows: await queryAuditRows(harness, page) };
-      } catch (error) {
-        if (
-          error instanceof Error &&
-          (error.message === "db_execute rejected: No workspace is open" ||
-            /^db_execute rejected: WORKSPACE_SWITCHING(?::|$)/u.test(
-              error.message,
-            ))
-        ) {
-          return false;
-        }
-        return { ready: false, error };
+      if (late()) {
+        return { ready: false, error: await auditWaitFailure(page, state) };
       }
+      state.phase = lastWorkspaceOpenPhase(events, workspace) ?? state.phase;
+      if (!workspaceOpenHydrated(events, workspace)) return false;
+      state.hydrated = true;
+      let rows;
+      try {
+        rows = await queryAuditRows(harness, page);
+      } catch (error) {
+        const kind = switchingAnswerKind(error);
+        if (kind === null) return { ready: false, error };
+        state.read = kind;
+        return late()
+          ? { ready: false, error: await auditWaitFailure(page, state) }
+          : false;
+      }
+      if (late()) {
+        state.read = "answered-late";
+        return { ready: false, error: await auditWaitFailure(page, state) };
+      }
+      return { ready: true, rows };
     },
-    "the opened workspace answers the audit read",
-    30_000,
+    AUDIT_WAIT_LABEL,
+    options.backstopMs ?? AUDIT_WAIT_BACKSTOP_MS,
   );
-  const outcome = await waiting.catch((error) => {
-    throw annotateOpenTimeout(error, lastPhase);
-  });
+  const outcome = await waiting;
   if (!outcome.ready) throw outcome.error;
   return outcome.rows;
+}
+
+/**
+ * Closes the gate's app. A close failure replaces the journey's own failure only
+ * when the journey has none. With a failure in flight, the harness has already
+ * recorded the close failure as a fatal diagnostic, so the journey keeps its error.
+ */
+export async function closeGateApp(harness, gate, journeyFailed) {
+  try {
+    await harness.close(gate.app, gate.page, `${ID}/gate-open`);
+  } catch (closeError) {
+    if (!journeyFailed) throw closeError;
+  }
 }
 
 export function createMastraAgentTurnJourney({ configureWorkspace }) {
@@ -222,13 +369,21 @@ export function createMastraAgentTurnJourney({ configureWorkspace }) {
       const gate = await withMastraGateEnvironment(() =>
         harness.launch(`${ID}/gate-open`),
       );
+      let journeyFailed = false;
       try {
         const invoke = (command, args) =>
           harness.invokeOk(gate.page, command, args);
+        // The mark count before the open: the switch's quiescence is read from the marks after it.
+        const marksBaseline = await withinProbeBudget(
+          () => readQuiescenceMarkNames(gate.page),
+          null,
+        ).then((names) => (names === null ? null : names.length));
         // Bind the main-trusted workspace (the identity carries it after Native's event).
         await invoke("open_workspace", { path: workspace });
         assert.deepEqual(
-          await waitForAuditRows(harness, gate.page, workspace),
+          await waitForAuditRows(harness, gate.page, workspace, {
+            marksBaseline,
+          }),
           [],
         );
 
@@ -315,8 +470,11 @@ export function createMastraAgentTurnJourney({ configureWorkspace }) {
           auditRows: 0,
           sent: false,
         });
+      } catch (error) {
+        journeyFailed = true;
+        throw error;
       } finally {
-        await harness.close(gate.app, gate.page, `${ID}/gate-open`);
+        await closeGateApp(harness, gate, journeyFailed);
       }
     },
   };
