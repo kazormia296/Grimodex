@@ -5,7 +5,15 @@
  * （SRA/1 設計 §3）。happy-dom は flex／折り返しの実寸を計算しないので、カードの本文・
  * 状態の印・ボタンが幅の中に収まることは、ここでだけ確かめられる。
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   act,
   cleanup,
@@ -28,6 +36,11 @@ import type {
 } from "@/features/chronicle/extraction/chronicleProposalActions";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { SceneInterpretationSection } from "./SceneInterpretationSection";
+// The panel is a lazy chunk. Loading it before the tests keeps the first cold
+// import out of the first findBy's wait (1 s by default). A guard, not a confirmed cause.
+beforeAll(async () => {
+  await import("./SceneInterpretationPanel");
+}, 30_000);
 
 const list = vi.fn();
 const listEvents = vi.fn();
@@ -69,6 +82,7 @@ vi.mock("@/features/chronicle/extraction/chronicleProposalActions", () => ({
     indexByProposalId: new Map([["p3", 0]]),
   })),
   resolveChronicleProposalDuplicate: vi.fn(),
+  resolveChronicleProposalCandidates: vi.fn(),
 }));
 // Only what the panel calls: the real module would pull the db client into the
 // first load of the lazy panel.

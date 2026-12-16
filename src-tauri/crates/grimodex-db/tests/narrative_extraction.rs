@@ -2490,6 +2490,101 @@ fn existing_event_id_requires_a_live_sealed_candidate_and_a_same_rejection() {
 }
 
 #[test]
+fn same_revision_second_answer_replaces_the_first_in_both_orders() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run = "run-two-answers";
+    let set = current_chronicle_proposal_set_id(run);
+    let pairs = seed_current_chronicle_proposals(
+        &db,
+        run,
+        &set,
+        &[
+            event_create_payload("event-different-then-same", "First", "scene-1", 0),
+            event_create_payload("event-same-then-different", "Second", "scene-1", 0),
+        ],
+    );
+    let probable = json!({"status":"probable-duplicate", "candidates":["a","existing"], "reasons":["title-only"]});
+    seal_run_as_current_chronicle_with_matches(&db, run, &[probable.clone(), probable]);
+    for id in ["a", "existing"] {
+        insert_current_chronicle_catalog_event(&db, id, "Candidate");
+    }
+    let different = || ("approved", different_answer(json!(["a"])));
+    let same = || ("rejected", same_event_answer(json!("existing")));
+    // Latest Decision (created_at DESC, id DESC) as redecidable_proposals reads it,
+    // plus the Proposal status and the number of Decision rows.
+    let state = |pair: &(String, String)| -> (String, String, Value, i64, String) {
+        db.with_conn(|conn| {
+            let (status, count, revision): (String, i64, String) = conn.query_row(
+                "SELECT status,
+                        (SELECT count(*) FROM narrative_proposal_decisions WHERE proposal_id=p.id),
+                        current_revision_id
+                   FROM narrative_proposals p WHERE id=?1",
+                [&pair.0],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            let (decision, json): (String, String) = conn.query_row(
+                "SELECT decision, decision_json FROM narrative_proposal_decisions
+                  WHERE proposal_id=?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [&pair.0],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok((
+                status,
+                decision,
+                serde_json::from_str(&json).unwrap(),
+                count,
+                revision,
+            ))
+        })
+        .unwrap()
+    };
+    for (pair, first, second) in [
+        (&pairs[0], different(), same()),
+        (&pairs[1], same(), different()),
+    ] {
+        let first_receipt =
+            append_decision(&db, run, pair, first.0, Some(first.1.clone())).unwrap();
+        let (status, decision, json, count, revision) = state(pair);
+        assert_eq!((status.as_str(), decision.as_str()), (first.0, first.0));
+        assert_eq!(
+            (json, count, revision),
+            (first.1.clone(), 1, pair.1.clone())
+        );
+
+        // Same revision, the opposite answer: must succeed, not fail or be ignored.
+        let second_receipt =
+            append_decision(&db, run, pair, second.0, Some(second.1.clone())).unwrap();
+        assert_eq!(second_receipt["status"], second.0);
+        assert_ne!(second_receipt["decisionId"], first_receipt["decisionId"]);
+        let (status, decision, json, count, revision) = state(pair);
+        assert_eq!((status.as_str(), decision.as_str()), (second.0, second.0));
+        assert_eq!(json, second.1, "latest Decision carries the second answer");
+        assert_eq!(
+            json["probableDuplicateChoice"],
+            second.1["probableDuplicateChoice"]
+        );
+        assert_eq!(count, 2, "the first Decision row is kept, not overwritten");
+        assert_eq!(revision, pair.1, "the revision is unchanged");
+        let first_still_there: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM narrative_proposal_decisions
+                      WHERE id=?1 AND decision=?2 AND decision_json=?3",
+                    rusqlite::params![
+                        first_receipt["decisionId"].as_str().unwrap(),
+                        first.0,
+                        serde_json::to_string(&first.1).unwrap()
+                    ],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(first_still_there, 1);
+    }
+}
+
+#[test]
 fn existing_event_id_is_not_available_to_legacy_runs() {
     let db = migrated_db();
     insert_scene(&db, "scene-1", 0);
