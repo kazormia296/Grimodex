@@ -17,6 +17,7 @@ import {
 } from "@testing-library/react";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { GridDisplaySettings } from "../gridStore";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 const { mockOpenPreview, mockOpenPinned, mockSetActiveScene } = vi.hoisted(
   () => ({
@@ -33,9 +34,14 @@ const { mockToastError, mockToastInfo } = vi.hoisted(() => ({
   mockToastError: vi.fn(),
   mockToastInfo: vi.fn(),
 }));
-const { mockAddUnplacedBeat, mockPrepareUnplacedBeats } = vi.hoisted(() => ({
+const {
+  mockAddUnplacedBeat,
+  mockPrepareUnplacedBeats,
+  mockRefreshBeatRowFirst,
+} = vi.hoisted(() => ({
   mockAddUnplacedBeat: vi.fn(),
   mockPrepareUnplacedBeats: vi.fn(),
+  mockRefreshBeatRowFirst: vi.fn(),
 }));
 
 // --- dnd-kit stubs ---
@@ -91,6 +97,10 @@ vi.mock("@/features/editor/beat/addUnplacedBeatFromGrid", () => ({
   addUnplacedBeatFromGrid: mockAddUnplacedBeat,
   saveUnplacedBeatDraftFromGrid: mockAddUnplacedBeat,
   prepareUnplacedBeatsForGrid: mockPrepareUnplacedBeats,
+}));
+vi.mock("../beatRowRefresh", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../beatRowRefresh")>()),
+  refreshBeatRowFirst: mockRefreshBeatRowFirst,
 }));
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: Object.assign(
@@ -186,6 +196,7 @@ beforeEach(() => {
     text: "Beat one",
   });
   mockPrepareUnplacedBeats.mockResolvedValue(undefined);
+  mockRefreshBeatRowFirst.mockResolvedValue(undefined);
   mockUseNodeBeatPreview.mockReturnValue({ placed: null, unplaced: null });
   mockUseDraggable.mockReturnValue({
     attributes: {},
@@ -365,6 +376,67 @@ describe("GridSceneCard", () => {
     expect(
       useGridVirtualEditingStore.getState().editingRowIds.has("scene-1"),
     ).toBe(false);
+  });
+
+  it("追加欄は、開く前の一覧の読み直しが済むまで開かない（W10r-2）", async () => {
+    let finishRefresh: () => void = () => {};
+    mockRefreshBeatRowFirst.mockReturnValueOnce(
+      new Promise<undefined>((resolve) => {
+        finishRefresh = () => resolve(undefined);
+      }),
+    );
+    render(
+      <GridSceneCard
+        scene={makeScene()}
+        display={{ ...DEFAULT_DISPLAY, showSynopsis: false }}
+      />,
+    );
+
+    fireEvent.click(screen.getByText("＋ Beat を追加"));
+    await waitFor(() =>
+      expect(mockRefreshBeatRowFirst).toHaveBeenCalledWith("scene-1"),
+    );
+    expect(mockPrepareUnplacedBeats).not.toHaveBeenCalled();
+    expect(screen.queryByRole("textbox")).toBeNull();
+
+    finishRefresh();
+    await screen.findByRole("textbox");
+    expect(mockPrepareUnplacedBeats).toHaveBeenCalledWith("scene-1");
+  });
+
+  it("取り消された準備中の読込みは、準備の終わりを待たずに編集中の印を外し、次の追加を塞がない（W10r-2）", async () => {
+    mockPrepareUnplacedBeats.mockReturnValueOnce(
+      new Promise<undefined>(() => {}),
+    );
+    setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 1 });
+    try {
+      render(
+        <GridSceneCard
+          scene={makeScene()}
+          display={{ ...DEFAULT_DISPLAY, showSynopsis: false }}
+        />,
+      );
+
+      fireEvent.click(screen.getByText("＋ Beat を追加"));
+      await waitFor(() =>
+        expect(mockPrepareUnplacedBeats).toHaveBeenCalledTimes(1),
+      );
+      expect(
+        useGridVirtualEditingStore.getState().editingRowIds.has("scene-1"),
+      ).toBe(true);
+
+      act(() => {
+        setCurrentWorkspaceIdentity({ path: "/grid.gdx", openRevision: 2 });
+      });
+      expect(
+        useGridVirtualEditingStore.getState().editingRowIds.has("scene-1"),
+      ).toBe(false);
+
+      fireEvent.click(screen.getByText("＋ Beat を追加"));
+      await screen.findByRole("textbox");
+    } finally {
+      setCurrentWorkspaceIdentity(null);
+    }
   });
 
   it("strict quiescence persists an active add-Beat draft", async () => {

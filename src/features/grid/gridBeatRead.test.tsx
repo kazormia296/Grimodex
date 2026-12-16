@@ -1,5 +1,11 @@
 // @vitest-environment happy-dom
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadSceneFull } from "@/features/tree/api";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -108,6 +114,8 @@ describe.each(["追加", "編集"])("Grid %s の読込", (mode) => {
       });
       open();
       open();
+      // 追加は開く前の一覧の読み直しを待ってから読込みを始める。二重に開いても読込みは 1 回だけ。
+      await waitFor(() => expect(loadSceneFull).toHaveBeenCalled());
       expect(loadSceneFull).toHaveBeenCalledOnce();
       expect(isGridBeatPending("a")).toBe(false);
       if (exit === "離脱") view.unmount();

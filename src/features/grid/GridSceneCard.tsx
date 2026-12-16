@@ -23,10 +23,16 @@ import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
 import { cn } from "@/lib/utils";
 import { DURATIONS, EASINGS, useReducedMotion } from "@/lib/animation";
 import { markStart, markEnd, recordMark } from "@/lib/perfLog";
-import { BeatRowRevision, watchBeatCard } from "./beatRowRefresh";
+import {
+  BeatRowRevision,
+  refreshBeatRowFirst,
+  watchBeatCard,
+} from "./beatRowRefresh";
+import { flushSync } from "react-dom";
 import { GridCardHeader } from "./GridCardHeader";
 import { GridCardBody, useGridBeatRead } from "./GridCardBody";
 import { useGridBeatPreviewIds } from "@/features/editor/beat/useGridBeatPreviewIds";
+import { gridBeatScope } from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import { blockGridBeatEditing } from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import { GridCardChips } from "./GridCardChips";
 import { GridCardLabelBar } from "./GridCardLabelBar";
@@ -37,7 +43,10 @@ import { GridSceneCardContextMenu } from "./GridSceneCardContextMenu";
 import { sceneDraggableId, sceneDroppableId } from "./gridDndUtils";
 import type { GridDisplaySettings } from "./gridStore";
 import { useGridStore } from "./gridStore";
-import { useGridVirtualRowEditing } from "./gridVirtualEditingStore";
+import {
+  beginGridVirtualRowEditing,
+  useGridVirtualRowEditing,
+} from "./gridVirtualEditingStore";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { useLatestValueDraftController } from "@/application/lifecycle/latestValueDraftController";
@@ -63,6 +72,9 @@ interface Props {
   /** Flat scene order for range selection (Shift+Click). */
   flatOrder?: string[];
 }
+
+// 追加欄を開く前の一覧の読み直しを待つ上限（ms）。過ぎたら読み直しなしで開く（待ちで追加が遅れないように）。
+const BEAT_ROW_REFRESH_WAIT_MS = 1000;
 
 function GridSceneCardImpl({
   scene,
@@ -112,6 +124,16 @@ function GridSceneCardImpl({
   const field = useGridBeatDraft(scene.id, beatController, addingBeat);
   const isEditing = bodyEditing || titleEditing;
   useGridVirtualRowEditing(scene.id, isEditing || addingBeat);
+  // 追加の読込みの後の確認で、この窓のカードの本文・題名の編集中を読むための写し（コミット後に更新する）。
+  const ownEditingRef = useRef(false);
+  useLayoutEffect(() => {
+    ownEditingRef.current = isEditing;
+  }, [isEditing]);
+  // 追加の読み直しの後の確認で、今の場面を読むための写し（コミット後に更新する）。
+  const sceneIdRef = useRef(scene.id);
+  useLayoutEffect(() => {
+    sceneIdRef.current = scene.id;
+  }, [scene.id]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -195,27 +217,67 @@ function GridSceneCardImpl({
     ) {
       return;
     }
-    const read = beginBeatRead();
-    if (!read) return;
-    void prepareUnplacedBeatsForGrid(scene.id)
-      .then(() => {
-        if (
-          !mountedRef.current ||
-          !read.current() ||
-          !canScheduleQuiescenceMutation()
-        ) {
-          return;
-        }
-        addingBeatRef.current = true;
-        beatController.reset({ beatId: crypto.randomUUID(), text: "" });
-        setAddingBeat(true);
-        setBeatDraft("");
-      })
-      .catch(() => {
-        // Do not open an editor whose aggregate could not be hydrated. Treating
-        // an unavailable/malformed row as empty could overwrite existing Beats.
-      })
-      .finally(read.finish);
+    const sceneId = scene.id;
+    const scope = gridBeatScope();
+    // 開く前に、見えている一覧を一度読み直す（W10r-2）。受け手が無い・見えていない時は、そのまま進む。
+    // 読み直しが時間切れまでに終わらなければ、読み直しなしで進む（待ちで追加が遅れないように）。
+    // 自分の準備中の印より前に置く（準備中の印で、この読み直しが除かれないように）。
+    const refreshed = refreshBeatRowFirst(sceneId).catch(() => undefined);
+    const timedOut = new Promise<void>((resolve) => {
+      setTimeout(resolve, BEAT_ROW_REFRESH_WAIT_MS);
+    });
+    void Promise.race([refreshed, timedOut]).then(() => {
+      // 読み直しの間に、場面・作業場・この窓の仕事が変わりうるので、開く条件を取り直す。
+      // 追加欄の印と、この窓のカードの本文・題名の編集中の写しを読む（他のカードの編集は追加を止めない）。
+      if (
+        !mountedRef.current ||
+        sceneIdRef.current !== sceneId ||
+        gridBeatScope() !== scope ||
+        addingBeatRef.current ||
+        ownEditingRef.current
+      ) {
+        return;
+      }
+      // 準備中は、この場面の行を編集中として止める（準備が終わるまで、この場面の一覧の反映は受けない）。読込みが終わるか取り消されたら、
+      // どちらか早い方で一度だけ外す。取り消された遅い読込みが、新しい追加を塞がないように。
+      let preparingReleased = false;
+      const releasePreparing = beginGridVirtualRowEditing(sceneId);
+      const releaseOnce = () => {
+        if (preparingReleased) return;
+        preparingReleased = true;
+        releasePreparing();
+      };
+      const read = beginBeatRead(releaseOnce);
+      if (!read) {
+        releaseOnce();
+        return;
+      }
+      void prepareUnplacedBeatsForGrid(sceneId)
+        .then(() => {
+          if (
+            !mountedRef.current ||
+            !read.current() ||
+            !canScheduleQuiescenceMutation()
+          ) {
+            return;
+          }
+          addingBeatRef.current = true;
+          beatController.reset({ beatId: crypto.randomUUID(), text: "" });
+          // 追加欄を先に描いてから準備中の保持を外す。間に一覧を替える読込みが入らないように。
+          flushSync(() => {
+            setAddingBeat(true);
+            setBeatDraft("");
+          });
+        })
+        .catch(() => {
+          // Do not open an editor whose aggregate could not be hydrated. Treating
+          // an unavailable/malformed row as empty could overwrite existing Beats.
+        })
+        .finally(() => {
+          releaseOnce();
+          read.finish();
+        });
+    });
   }
 
   async function commitBeat(
