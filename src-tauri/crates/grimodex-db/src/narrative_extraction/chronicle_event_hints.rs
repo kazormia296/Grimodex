@@ -142,10 +142,10 @@ impl<'a> EventHintTargets<'a> {
         run_id: &'a str,
         title: Option<&str>,
         envelope: &Value,
-    ) {
+    ) -> bool {
         let title = normalize_title(title.unwrap_or_default());
         if title.is_empty() {
-            return;
+            return false;
         }
         let target = Target {
             index,
@@ -166,6 +166,7 @@ impl<'a> EventHintTargets<'a> {
                     .push(target);
             }
         }
+        true
     }
 
     fn by_title(&self, title: &str) -> &[Target<'a>] {

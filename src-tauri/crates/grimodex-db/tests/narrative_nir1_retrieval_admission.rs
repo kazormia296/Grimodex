@@ -4030,6 +4030,104 @@ fn insert_project_event(conn: &Connection, event: &str, title: &str) {
     assert_eq!(inserted, 1, "the event belongs to the Run's project");
 }
 
+fn record_application(conn: &Connection, proposal: &str, id: &str) -> rusqlite::Result<()> {
+    let inserted = conn.execute(
+        "INSERT INTO narrative_proposal_applications
+             (id,commit_id,proposal_id,revision_id,applied_entity_kind,applied_entity_id,created_at)
+         SELECT ?2,?2,id,current_revision_id,'event',?2,'1' FROM narrative_proposals WHERE id=?1",
+        params![proposal, id],
+    )?;
+    assert_eq!(inserted, 1);
+    Ok(())
+}
+
+#[test]
+fn a_candidate_lookup_that_fails_keeps_the_proposal_out() {
+    let (fixture, db) = bulk_two_window_two_targets();
+    let before = read_bulk_approvals(&db, &fixture, TWO_WINDOW_RUN);
+    assert_eq!(before[TWO_WINDOW_FIRST_PROPOSAL]["eligible"], true);
+    assert_eq!(before[TWO_WINDOW_SECOND_PROPOSAL]["eligible"], true);
+    db.with_conn(|conn| {
+        // Only the candidate query requires this index (INDEXED BY). An applied
+        // sibling skips that query and proves the same Plan is still readable.
+        conn.execute_batch("DROP INDEX idx_narrative_decisions_proposal_created_id")?;
+        record_application(conn, TWO_WINDOW_SECOND_PROPOSAL, "control")?;
+        Ok(())
+    })
+    .expect("break only the candidate query");
+    assert_bulk_refused(&db, &fixture, TWO_WINDOW_SECOND_PROPOSAL, &["applied"]);
+    assert_bulk_refused(
+        &db,
+        &fixture,
+        TWO_WINDOW_FIRST_PROPOSAL,
+        &["plan-unavailable"],
+    );
+}
+
+#[test]
+fn an_applied_proposal_ignores_a_same_title_import_from_another_run() {
+    let (fixture, db) = bulk_two_window(|_| {});
+    db.with_conn(|conn| {
+        insert_project_event(conn, "other", &first_proposal_title(conn));
+        let inserted = conn.execute(
+            "INSERT INTO narrative_apply_commits
+                 (id,project_id,run_id,proposal_set_id,request_id,plan_digest,status,created_at)
+             SELECT 'other',s.project_id,s.run_id,s.id,'other','digest','applied','1'
+               FROM narrative_proposals p JOIN narrative_proposal_sets s ON s.id=p.proposal_set_id
+              WHERE p.id=?1 AND s.run_id<>?2",
+            params![TWO_WINDOW_OTHER_RUN_PROPOSAL, TWO_WINDOW_RUN],
+        )?;
+        assert_eq!(inserted, 1);
+        record_application(conn, TWO_WINDOW_OTHER_RUN_PROPOSAL, "other")?;
+        conn.execute_batch(
+            "INSERT INTO narrative_application_contributions
+                 (id,project_id,application_id,commit_id,proposal_id,revision_id,
+                  target_object_identity,field_path,target_state,created_at)
+             SELECT a.id,c.project_id,a.id,c.id,a.proposal_id,a.revision_id,
+                    a.applied_entity_id,'title','unchanged','1'
+               FROM narrative_proposal_applications a JOIN narrative_apply_commits c ON c.id=a.commit_id
+              WHERE a.id='other';",
+        )?;
+        Ok(())
+    })
+    .expect("another run's import");
+    assert_bulk_refused(
+        &db,
+        &fixture,
+        TWO_WINDOW_FIRST_PROPOSAL,
+        &["candidate-events"],
+    );
+    db.with_conn(|conn| {
+        record_application(conn, TWO_WINDOW_FIRST_PROPOSAL, "own")?;
+        Ok(())
+    })
+    .expect("apply the first proposal");
+    assert_bulk_refused(&db, &fixture, TWO_WINDOW_FIRST_PROPOSAL, &["applied"]);
+}
+
+#[test]
+fn a_new_candidate_between_approvals_prevents_the_second_write() {
+    let (fixture, db) = bulk_two_window_two_targets();
+    let before = read_bulk_approvals(&db, &fixture, TWO_WINDOW_RUN);
+    assert_eq!(before[TWO_WINDOW_SECOND_PROPOSAL]["eligible"], true);
+    let mut after_first = None;
+    let result = bulk_approve_both_with_a_write_between(&fixture, &db, |conn| {
+        let title = revision_title(&db, TWO_WINDOW_SECOND_ROOT);
+        insert_project_event(conn, "new-candidate", &title);
+        after_first = Some(bulk_state(&db));
+    });
+    assert_eq!(
+        result["approved"][0]["proposalId"],
+        TWO_WINDOW_FIRST_PROPOSAL
+    );
+    assert_eq!(result["failed"], json!([]));
+    assert_eq!(
+        result["skipped"],
+        json!([{"proposalId": TWO_WINDOW_SECOND_PROPOSAL, "reasons": ["candidate-events"]}])
+    );
+    assert_eq!(bulk_state(&db), after_first.expect("first target finished"));
+}
+
 /// The second proposal moved back to its AI root (as `bulk_two_window_two_targets` does)
 /// and given the first proposal's title, with its Envelope resealed. Its earlier answer
 /// is then recorded by `native_answer`.
