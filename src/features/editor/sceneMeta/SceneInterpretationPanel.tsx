@@ -576,7 +576,7 @@ export function SceneInterpretationPanel({
             )}
           </div>
         )}
-        {sameOutcome !== null && (
+        {sameOutcome !== null && sameOutcome.runId === sceneId && (
           <div className="px-3 py-1">
             <ChronicleSameBatchOutcomeNote outcome={sameOutcome} />
           </div>

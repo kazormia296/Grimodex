@@ -94,7 +94,24 @@ vi.mock("@/features/chronicle/api", () => ({
   listEvents: (...args: unknown[]) => listEvents(...args),
 }));
 
+// The "same as before" count reads the list too. The focus test counts the list's own reads, so
+// it switches the count off (the count then reads nothing) and the two cannot race.
+let countReadsOn = true;
+vi.mock("./sceneSameBatch", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./sceneSameBatch")>();
+  return {
+    ...actual,
+    readSceneSameTargets: (
+      ...args: Parameters<typeof actual.readSceneSameTargets>
+    ) =>
+      countReadsOn
+        ? actual.readSceneSameTargets(...args)
+        : Promise.resolve({ kind: "unavailable" as const }),
+  };
+});
+
 beforeEach(() => {
+  countReadsOn = true;
   list.mockReset();
   listEvents.mockReset();
   approve.mockReset();
@@ -182,6 +199,7 @@ it("keeps focus on the expanded heading when opened with Enter", async () => {
 });
 
 it("keeps the same card focused after a keyboard action removes its button", async () => {
+  countReadsOn = false;
   const user = userEvent.setup();
   list.mockResolvedValueOnce(PAGE).mockResolvedValue({
     ...PAGE,
@@ -212,13 +230,8 @@ it("keeps the same card focused after a keyboard action removes its button", asy
   expect(await within(card).findByText("年表に取り込みました")).toBeVisible();
   expect(button).not.toBeInTheDocument();
   expect(card).toHaveFocus();
-  // The list is read more than once now (the "same as before" count reads it too), so wait for
-  // the refresh by its read rather than by the number of reads.
-  const readsBeforeRefresh = list.mock.calls.length;
   view.rerender(<SceneInterpretationSection {...props} refreshKey={1} />);
-  await waitFor(() =>
-    expect(list.mock.calls.length).toBeGreaterThan(readsBeforeRefresh),
-  );
+  await waitFor(() => expect(list).toHaveBeenCalledTimes(3));
   expect(card).toHaveFocus();
 });
 
