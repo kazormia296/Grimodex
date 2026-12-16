@@ -42,6 +42,7 @@ import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore
 import {
   _resetGridBeatMutationQueueForTests,
   isGridBeatMutationRunning,
+  isGridBeatPending,
   runGridBeatMutation,
 } from "@/features/editor/beat/gridBeatMutationQueue";
 import { UnplacedBeatItem } from "@/features/editor/UnplacedBeatItem";
@@ -730,6 +731,33 @@ for (const split of [false, true]) {
     },
   );
 }
+
+it("Grid 入力中の直送の insert と replace を、受取先の準備後に照合する", async () => {
+  const { editor, diff } = pane();
+  renderHook(() => useAgentProseStaging(editor, "s", diff, 0));
+  const input = await grid(true).edit("new");
+  const staging = useProseStagingStore.getState;
+  for (const mode of ["insert", "replace"] as const) {
+    expect(isGridBeatPending("s")).toBe(true);
+    await act(async () =>
+      staging().enqueue({
+        sceneId: "s",
+        stagingId: mode,
+        mode,
+        text: "x",
+        replaceFrom: 1,
+        replaceTo: 2,
+      }),
+    );
+    expect(ai.getState().status).toBe("diffShown");
+    expect(ai.getState().stagingId).toBe(mode);
+    expect(editor.getText()).toBe(mode === "insert" ? "xabc" : "axbc");
+    expect(staging().pending).toBeNull();
+    await act(async () => diff.rejectOrAbort());
+    expect(editor.getText()).toBe("abc");
+  }
+  press(input, "Escape");
+});
 
 const firstWorkspace = { path: "dummy", openRevision: 1 };
 const nextWorkspace = { ...firstWorkspace, openRevision: 2 };
