@@ -2379,8 +2379,11 @@ fn validate_commit_plan(
                 let payload = parse_phase_patch_payload(&op.payload)?;
                 let version: Option<i64> = conn
                     .query_row(
-                        "SELECT version FROM codex_entry_phases WHERE id = ?1",
-                        params![payload.phase_id],
+                        "SELECT p.version
+                           FROM codex_entry_phases AS p
+                           JOIN codex_entries AS e ON e.id = p.entry_id
+                          WHERE p.id = ?1 AND e.project_id = ?2",
+                        params![payload.phase_id, ctx.project_id],
                         |row| row.get(0),
                     )
                     .optional()?;
