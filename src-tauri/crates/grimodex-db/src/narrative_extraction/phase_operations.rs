@@ -224,18 +224,19 @@ pub(crate) fn apply_phase_patch_in_tx(
     payload: &CodexPhasePatchPayload,
     now: &str,
 ) -> anyhow::Result<PhaseTxResult> {
-    let live: Option<(String, i64, String, Option<String>)> = conn
+    let live: Option<(i64, String, Option<String>)> = conn
         .query_row(
-            "SELECT entry_id, version, label, summary_override
-               FROM codex_entry_phases WHERE id = ?1",
-            params![payload.phase_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            "SELECT p.version, p.label, p.summary_override
+               FROM codex_entry_phases AS p
+               JOIN codex_entries AS e ON e.id = p.entry_id
+              WHERE p.id = ?1 AND e.project_id = ?2",
+            params![payload.phase_id, project_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let Some((entry_id, live_version, live_label, live_summary)) = live else {
+    let Some((live_version, live_label, live_summary)) = live else {
         anyhow::bail!("codex phase '{}' not found", payload.phase_id);
     };
-    let _ = entry_id;
     if live_version != payload.base_version {
         anyhow::bail!(
             "NEX_PHASE_VERSION_MISMATCH: phase '{}' expected version {}, found {}",
@@ -266,14 +267,19 @@ pub(crate) fn apply_phase_patch_in_tx(
                 summary_override = ?2,
                 version = ?3,
                 updated_at = ?4
-          WHERE id = ?5 AND version = ?6",
+          WHERE id = ?5 AND version = ?6
+            AND EXISTS (
+                SELECT 1 FROM codex_entries AS e
+                 WHERE e.id = codex_entry_phases.entry_id AND e.project_id = ?7
+            )",
         params![
             next_label,
             next_summary,
             next_version,
             now,
             payload.phase_id,
-            live_version
+            live_version,
+            project_id
         ],
     )?;
     anyhow::ensure!(
