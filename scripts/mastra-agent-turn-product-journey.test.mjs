@@ -22,6 +22,9 @@ import {
   createMastraAgentTurnJourney,
   startRequest,
   withMastraGateEnvironment,
+  annotateOpenTimeout,
+  lastWorkspaceOpenPhase,
+  workspaceOpenHydrated,
 } from "../electron/scripts/mastra-agent-turn-product-journey.mjs";
 
 const CONTRACT = "mastra:agent-turn-gate-load-audit";
@@ -163,4 +166,105 @@ test("the journey drives Main's IPC directly and reaches key resolution without 
   });
   assert.equal(journey.id, ID);
   assert.equal(typeof journey.run, "function");
+});
+
+test("the first audit read waits for this path's open to hydrate, and for nothing earlier", () => {
+  const workspace = "/tmp/grimodex-product-x/mastra-agent-turn-gate-load-audit";
+  const event = (fields) => ({
+    schemaVersion: 1,
+    transitionId: "workspace:t1",
+    sequence: 0,
+    timestampMs: 0,
+    kind: "workspace",
+    phase: "new-scope-hydrated",
+    from: { workspacePath: null },
+    to: { workspacePath: workspace },
+    ...fields,
+  });
+  assert.equal(workspaceOpenHydrated([], workspace), false);
+  assert.equal(workspaceOpenHydrated(null, workspace), false);
+  assert.equal(
+    workspaceOpenHydrated(
+      [
+        event({ phase: "switch-requested", sequence: 0 }),
+        event({ phase: "quiescence-started", sequence: 1 }),
+        event({ phase: "authority-commit", sequence: 2 }),
+      ],
+      workspace,
+    ),
+    false,
+  );
+  assert.equal(
+    workspaceOpenHydrated([event({ kind: "project" })], workspace),
+    false,
+  );
+  assert.equal(
+    workspaceOpenHydrated(
+      [event({ to: { workspacePath: `${workspace}-other` } })],
+      workspace,
+    ),
+    false,
+  );
+  assert.equal(workspaceOpenHydrated([event({})], workspace), true);
+  const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
+  assert.match(source, /harness\.readLifecycleTrace\(page\)/);
+  assert.match(source, /waitForAuditRows\(harness, gate\.page, workspace\)/);
+});
+
+test("a timeout of the first audit read names the last phase the switch reached", () => {
+  const workspace = "/tmp/grimodex-product-x/mastra-agent-turn-gate-load-audit";
+  const event = (fields) => ({
+    schemaVersion: 1,
+    transitionId: "workspace:t1",
+    sequence: 0,
+    timestampMs: 0,
+    kind: "workspace",
+    phase: "switch-requested",
+    from: { workspacePath: null },
+    to: { workspacePath: workspace },
+    ...fields,
+  });
+  assert.equal(lastWorkspaceOpenPhase([], workspace), null);
+  assert.equal(lastWorkspaceOpenPhase(null, workspace), null);
+  assert.equal(
+    lastWorkspaceOpenPhase(
+      [
+        event({ phase: "switch-requested", sequence: 0 }),
+        event({ phase: "quiescence-started", sequence: 1 }),
+        event({ kind: "project", phase: "authority-commit", sequence: 2 }),
+        event({
+          phase: "new-scope-hydrated",
+          sequence: 3,
+          to: { workspacePath: `${workspace}-other` },
+        }),
+      ],
+      workspace,
+    ),
+    "quiescence-started",
+  );
+  const timeout = new Error(
+    "timeout waiting for the opened workspace answers the audit read: phase=product-journey requestId=r1",
+  );
+  assert.equal(
+    annotateOpenTimeout(timeout, "quiescence-started").message,
+    "timeout waiting for the opened workspace answers the audit read: phase=product-journey requestId=r1 (last workspace lifecycle phase: quiescence-started)",
+  );
+  assert.equal(
+    annotateOpenTimeout(
+      new Error("timeout waiting for x: phase=p requestId=r"),
+      null,
+    ).message,
+    "timeout waiting for x: phase=p requestId=r (last workspace lifecycle phase: none seen)",
+  );
+  assert.equal(
+    annotateOpenTimeout(new Error("operation aborted"), "quiescence-started")
+      .message,
+    "operation aborted",
+  );
+  assert.equal(
+    annotateOpenTimeout("timeout waiting for x", "p"),
+    "timeout waiting for x",
+  );
+  const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
+  assert.match(source, /annotateOpenTimeout\(error, lastPhase\)/);
 });
