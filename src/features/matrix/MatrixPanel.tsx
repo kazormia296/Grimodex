@@ -15,6 +15,7 @@ import {
 import { listCodexTags } from "@/features/codex/tagApi";
 import { listAllBeatPovForProject } from "@/features/editor/beat/beatPovCacheApi";
 import { addUnplacedBeatFromGrid } from "@/features/editor/beat/addUnplacedBeatFromGrid";
+import { withGridBeatWriteNotice } from "@/features/editor/beat/gridBeatWriteNotice";
 import {
   needsBodyBackfill,
   enqueueRescan,
@@ -276,7 +277,9 @@ export function MatrixPanel() {
   }
 
   async function handleAddBeat(sceneId: string, text: string) {
-    await addUnplacedBeatFromGrid(sceneId, text);
+    await withGridBeatWriteNotice(sceneId, () =>
+      addUnplacedBeatFromGrid(sceneId, text),
+    );
   }
 
   async function handleAddScene(

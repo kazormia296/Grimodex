@@ -29,6 +29,7 @@ vi.mock("sonner", () => ({
 }));
 
 import { GridCardBody } from "../GridCardBody";
+import { GridBeatWriteRejected } from "@/features/editor/beat/addUnplacedBeatFromGrid";
 import { useGridStore } from "../gridStore";
 import {
   _resetQuiescenceParticipantsForTests,
@@ -514,5 +515,36 @@ describe("GridCardBody", () => {
     await waitFor(() =>
       expect(screen.queryByRole("textbox")).not.toBeInTheDocument(),
     );
+  });
+
+  it("拒まれた既存 Beat の編集は、その場面の拒否の文を出す（保存されなかったので error、8 秒）", async () => {
+    mockEditUnplacedBeat.mockRejectedValueOnce(
+      new GridBeatWriteRejected("placed"),
+    );
+    render(
+      <GridCardBody
+        nodeId="n1"
+        unplacedBeatIds={["beat-1"]}
+        synopsis={null}
+        unplacedBeatPreview={JSON.stringify(["Beat A"])}
+        showSynopsis={false}
+        showBeats={true}
+      />,
+    );
+
+    fireEvent.doubleClick(screen.getByText("Beat A"));
+    const input = await screen.findByRole("textbox");
+    fireEvent.change(input, { target: { value: "拒まれる Beat" } });
+    fireEvent.blur(input);
+
+    await waitFor(() =>
+      expect(mockToastError).toHaveBeenCalledWith(
+        "この Beat は本文に配置されているため、ここでは変更できません。",
+        { id: "grid-write-rejected:n1", duration: 8000 },
+      ),
+    );
+    // 一回の拒否は一件の文。別の種類（info）は出さない。
+    expect(mockToastError).toHaveBeenCalledTimes(1);
+    expect(mockToastInfo).not.toHaveBeenCalled();
   });
 });

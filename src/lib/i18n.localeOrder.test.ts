@@ -19,6 +19,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
       ).ensureStateHistoryTranslations(),
   },
   {
+    file: "features/editor/beat/gridBeatWriteNoticeI18n.ts",
+    install: async () =>
+      (
+        await import("@/features/editor/beat/gridBeatWriteNoticeI18n")
+      ).ensureGridBeatWriteNoticeTranslations(),
+  },
+  {
     file: "application/chat/agentRunInterruptTranslations.ts",
     install: async () =>
       (
