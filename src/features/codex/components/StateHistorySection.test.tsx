@@ -9,6 +9,7 @@ import {
   vi,
 } from "vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -360,5 +361,251 @@ describe("StateHistorySection", () => {
       "codex_state_history_list",
       expect.objectContaining({ entryId: "entry-2" }),
     );
+  });
+});
+
+describe("StateHistorySection の再開・遅れた応答・再試行", () => {
+  // 作業場の識別を外してから元へ戻す（切替が断られた往復）。外から捨てられても、「読み込み中…」で止まらず
+  // 読み直される。作業場が無い間は読まない。
+  it("reads nothing while no workspace is bound, and reads again once it is back", async () => {
+    invokeMock
+      .mockResolvedValueOnce(
+        page([change("c1", { before: { kind: "text", text: "最初の項目" } })]),
+      )
+      .mockResolvedValueOnce(
+        page([
+          change("c2", { before: { kind: "text", text: "元に戻した後" } }),
+        ]),
+      );
+    render(<StateHistorySection entryId="entry-1" />);
+    await screen.findByText("最初の項目 → 隊長");
+
+    act(() => {
+      setCurrentWorkspaceIdentity(null);
+    });
+    expect(screen.getByText(i18next.t("common.loading"))).toBeTruthy();
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      setCurrentWorkspaceIdentity(WORKSPACE);
+    });
+    expect(await screen.findByText("元に戻した後 → 隊長")).toBeTruthy();
+    expect(screen.queryByText(i18next.t("common.loading"))).toBeNull();
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads again in the other workspace when the workspace is switched while mounted", async () => {
+    invokeMock
+      .mockResolvedValueOnce(
+        page([
+          change("c1", { before: { kind: "text", text: "作業場 A の項目" } }),
+        ]),
+      )
+      .mockResolvedValueOnce(
+        page([
+          change("c2", { before: { kind: "text", text: "作業場 B の項目" } }),
+        ]),
+      );
+    render(<StateHistorySection entryId="entry-1" />);
+    await screen.findByText("作業場 A の項目 → 隊長");
+
+    act(() => {
+      setCurrentWorkspaceIdentity({ path: "/works/b", openRevision: 1 });
+    });
+
+    expect(await screen.findByText("作業場 B の項目 → 隊長")).toBeTruthy();
+    expect(screen.queryByText("作業場 A の項目 → 隊長")).toBeNull();
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+  });
+
+  // 項目を変えた後に前の項目の応答が遅れて届いても、節には出さない（store の要求の番号で捨てる）。
+  it("drops a late answer for the previous entry after the section moves to another entry", async () => {
+    let answerOld: (value: unknown) => void = () => undefined;
+    invokeMock
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            answerOld = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(
+        page([change("c9", { before: { kind: "text", text: "新の項目" } })]),
+      );
+    const { rerender } = render(<StateHistorySection entryId="entry-1" />);
+    rerender(<StateHistorySection entryId="entry-2" />);
+    expect(await screen.findByText("新の項目 → 隊長")).toBeTruthy();
+
+    await act(async () => {
+      answerOld(
+        page([change("c1", { before: { kind: "text", text: "旧の項目" } })]),
+      );
+    });
+    expect(screen.queryByText("旧の項目 → 隊長")).toBeNull();
+    expect(screen.getByText("新の項目 → 隊長")).toBeTruthy();
+  });
+
+  // 読みが静止で取り消されると、項目は空で「再試行」を出す。押すと読み直す。
+  it("offers a retry after a read was cancelled, and reads again on retry", async () => {
+    invokeMock
+      .mockImplementationOnce(() =>
+        Promise.reject(
+          Object.assign(new Error("cancelled"), {
+            code: "IPC_READ_CANCELLED",
+          }),
+        ),
+      )
+      .mockResolvedValueOnce(
+        page([
+          change("c1", { before: { kind: "text", text: "取り直した項目" } }),
+        ]),
+      );
+    render(<StateHistorySection entryId="entry-1" />);
+
+    // 取り消しは失敗ではない。idle の枝は「再試行」だけを出し、履歴を開けませんでした、は出さない。
+    const retry = await screen.findByRole("button", { name: "再試行" });
+    expect(
+      screen.queryByText(i18next.t("codex.stateHistory.unavailable")),
+    ).toBeNull();
+    fireEvent.click(retry);
+
+    expect(await screen.findByText("取り直した項目 → 隊長")).toBeTruthy();
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+  });
+
+  // 続きが使えない（Unavailable）時は、読んだ頁と続きの指定を残し、同じ続きをもう一度読める。
+  it("keeps the rows and offers loading more again when a continuation is unavailable", async () => {
+    invokeMock
+      .mockResolvedValueOnce(
+        page(
+          [change("c1", { before: { kind: "text", text: "先頭の項目" } })],
+          "n1",
+        ),
+      )
+      .mockImplementationOnce(() => fail("Unavailable"))
+      .mockResolvedValueOnce(
+        page(
+          [change("c2", { before: { kind: "text", text: "続きの項目" } })],
+          null,
+        ),
+      );
+    render(<StateHistorySection entryId="entry-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "続きを読む" }));
+
+    expect(
+      await screen.findByText(
+        "履歴を開けませんでした。もう一度お試しください。",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText("先頭の項目 → 隊長")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "続きを読む" }));
+
+    expect(await screen.findByText("続きの項目 → 隊長")).toBeTruthy();
+    expect(screen.getByText("先頭の項目 → 隊長")).toBeTruthy();
+    // 二度目も同じ続き（n1）を読んでいる。Unavailable の時に続きの指定を捨てていないこと。
+    expect(invokeMock).toHaveBeenNthCalledWith(
+      2,
+      "codex_state_history_list",
+      expect.objectContaining({ cursor: "n1" }),
+    );
+    expect(invokeMock).toHaveBeenNthCalledWith(
+      3,
+      "codex_state_history_list",
+      expect.objectContaining({ cursor: "n1" }),
+    );
+  });
+
+  // 統合の指定の形：別の識別を公開してから元へ戻す。間に描画を挟む形。
+  it("reads the entry again after another workspace is published and the first one is restored", async () => {
+    invokeMock
+      .mockResolvedValueOnce(
+        page([
+          change("c1", { before: { kind: "text", text: "作業場 A の項目" } }),
+        ]),
+      )
+      .mockResolvedValueOnce(
+        page([
+          change("c2", { before: { kind: "text", text: "作業場 B の項目" } }),
+        ]),
+      )
+      .mockResolvedValueOnce(
+        page([
+          change("c3", {
+            before: { kind: "text", text: "A に戻った後の項目" },
+          }),
+        ]),
+      );
+    render(<StateHistorySection entryId="entry-1" />);
+    await screen.findByText("作業場 A の項目 → 隊長");
+
+    act(() => {
+      setCurrentWorkspaceIdentity({ path: "/works/b", openRevision: 1 });
+    });
+    await screen.findByText("作業場 B の項目 → 隊長");
+
+    act(() => {
+      setCurrentWorkspaceIdentity(WORKSPACE);
+    });
+
+    expect(await screen.findByText("A に戻った後の項目 → 隊長")).toBeTruthy();
+    expect(screen.queryByText(i18next.t("common.loading"))).toBeNull();
+    expect(invokeMock).toHaveBeenCalledTimes(3);
+  });
+
+  // 同じ往復を一度の描画で行う形。読みは一度だけ（最後の作業場で開く）。
+  it("reads once when the workspace is published and restored in one step", async () => {
+    invokeMock
+      .mockResolvedValueOnce(
+        page([
+          change("c1", { before: { kind: "text", text: "作業場 A の項目" } }),
+        ]),
+      )
+      .mockResolvedValueOnce(
+        page([
+          change("c2", {
+            before: { kind: "text", text: "一度で戻した後の項目" },
+          }),
+        ]),
+      );
+    render(<StateHistorySection entryId="entry-1" />);
+    await screen.findByText("作業場 A の項目 → 隊長");
+
+    act(() => {
+      setCurrentWorkspaceIdentity({ path: "/works/b", openRevision: 1 });
+      setCurrentWorkspaceIdentity(WORKSPACE);
+    });
+
+    expect(await screen.findByText("一度で戻した後の項目 → 隊長")).toBeTruthy();
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+  });
+
+  // 項目の違う節が二つ並んでも、store の読みを奪い合って開き続けない（開くのは一方だけ）。
+  // 開き続ける版では止まらずに読みが増えるので、開く回数を数えて、多すぎたら止めて失敗させる。
+  it("does not keep reading when two sections for different entries are shown together", async () => {
+    invokeMock.mockResolvedValue(page([]));
+    const realOpen = useCodexStateHistoryStore.getState().open;
+    let opens = 0;
+    useCodexStateHistoryStore.setState({
+      open: (entryId) => {
+        opens += 1;
+        if (opens > 3) throw new Error("the sections keep reopening the entry");
+        return realOpen(entryId);
+      },
+    });
+    try {
+      render(
+        <>
+          <StateHistorySection entryId="entry-1" />
+          <StateHistorySection entryId="entry-2" />
+        </>,
+      );
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+
+      expect(opens).toBe(1);
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+    } finally {
+      useCodexStateHistoryStore.setState({ open: realOpen });
+    }
   });
 });

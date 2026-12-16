@@ -3,6 +3,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import i18next from "@/lib/i18n";
 import { invoke } from "@/lib/tauri";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import type { CodexEntry } from "../api";
 import type { CodexEntryPhase } from "../phaseApi";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
@@ -83,6 +84,8 @@ beforeEach(async () => {
   flag.enabled = false;
   // 時期の一覧が読めていれば、年表タブは骨組み（読み込み中）を出さずに本体を描く。
   mockPhaseState.phasesByEntry = { "entry-1": [] };
+  // 作業場が無い間は読まないので、作業場を開いた状態にしておく。
+  setCurrentWorkspaceIdentity({ path: "/works/a", openRevision: 1 });
   invokeMock.mockReset();
   invokeMock.mockResolvedValue({ items: [], nextCursor: null });
   mockPhaseState.loadPhasesForEntry = vi.fn().mockResolvedValue(undefined);
@@ -164,4 +167,38 @@ describe("年表タブの変化の履歴の節（旗）", () => {
     expect(screen.queryByText(i18next.t("codex.timeline.noPhases"))).toBeNull();
     cleanup();
   }, 30_000);
+
+  // 時期が 1 件ある本体の枝でも、旗が閉じている間は節を描かず、読みにも行かない。
+  it("draws no history section with a phase while the flag is closed", async () => {
+    flag.enabled = false;
+    mockPhaseState.phasesByEntry = {
+      "entry-1": [
+        {
+          id: "phase-1",
+          entryId: "entry-1",
+          label: "出会い",
+          anchorNodeId: "scene-1",
+          summaryOverride: null,
+          contentOverride: null,
+          contextModeOverride: null,
+          version: 0,
+          createdAt: "2024-01-01T00:00:00Z",
+          updatedAt: "2024-01-01T00:00:00Z",
+        },
+      ],
+    };
+
+    render(<TimelineTab entry={mockEntry} />);
+    // 遅延の読込みが解けてから確かめる（同期の確認では見逃す）。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    expect(screen.queryByRole("heading", { name: "変化の履歴" })).toBeNull();
+    expect(invokeMock).not.toHaveBeenCalledWith(
+      "codex_state_history_list",
+      expect.anything(),
+    );
+    cleanup();
+  });
 });
