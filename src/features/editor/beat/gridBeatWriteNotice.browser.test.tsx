@@ -7,7 +7,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { toast } from "sonner";
 import { AppToaster } from "@/components/AppToaster";
-import { GridBeatWriteRejected } from "./addUnplacedBeatFromGrid";
+import {
+  GridBeatWriteRejected,
+  type GridBeatWriteReason,
+} from "./addUnplacedBeatFromGrid";
 import { withGridBeatWriteNotice } from "./gridBeatWriteNotice";
 
 const CHANGED =
@@ -19,7 +22,10 @@ afterEach(() => {
   cleanup();
 });
 
-async function rejectWith(sceneId: string, reason: string): Promise<void> {
+async function rejectWith(
+  sceneId: string,
+  reason: GridBeatWriteReason,
+): Promise<void> {
   await withGridBeatWriteNotice(sceneId, () =>
     Promise.reject(new GridBeatWriteRejected(reason)),
   ).catch(() => undefined);

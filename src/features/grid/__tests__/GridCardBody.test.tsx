@@ -543,5 +543,8 @@ describe("GridCardBody", () => {
         { id: "grid-write-rejected:n1" },
       ),
     );
+    // 一回の拒否は一件の文。別の文（エラー）は出さない。
+    expect(mockToastInfo).toHaveBeenCalledTimes(1);
+    expect(mockToastError).not.toHaveBeenCalled();
   });
 });

@@ -1,5 +1,6 @@
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
+import type { GridBeatWriteReason } from "./addUnplacedBeatFromGrid";
 import { ensureGridBeatWriteNoticeTranslations } from "./gridBeatWriteNoticeI18n";
 
 /**
@@ -18,21 +19,25 @@ export type GridBeatWriteNoticeKind =
   | "dataUnreadable"
   | "generic";
 
-const KIND_BY_REASON = new Map<string, GridBeatWriteNoticeKind>([
-  ["stale-base", "changedElsewhere"],
-  ["changed", "changedElsewhere"],
-  ["missing", "changedElsewhere"],
-  ["duplicate", "changedElsewhere"],
-  ["id-conflict", "changedElsewhere"],
-  ["target-changed", "changedElsewhere"],
-  ["placed", "placed"],
-  ["missing-scene", "sceneUnavailable"],
-  ["not-scene", "sceneUnavailable"],
-  ["archived", "sceneUnavailable"],
-  ["invalid-beats", "dataUnreadable"],
-  ["invalid-content", "dataUnreadable"],
-  ["invalid-operation", "dataUnreadable"],
-]);
+// 理由の型で縛る。理由を足して、ここに行が無いと型の検査が落ちる（黙って generic にならない）。
+const KIND_BY_REASON: Readonly<
+  Record<GridBeatWriteReason, GridBeatWriteNoticeKind>
+> = {
+  "stale-base": "changedElsewhere",
+  changed: "changedElsewhere",
+  missing: "changedElsewhere",
+  duplicate: "changedElsewhere",
+  "id-conflict": "changedElsewhere",
+  "target-changed": "changedElsewhere",
+  placed: "placed",
+  "missing-scene": "sceneUnavailable",
+  "not-scene": "sceneUnavailable",
+  archived: "sceneUnavailable",
+  "invalid-beats": "dataUnreadable",
+  "invalid-content": "dataUnreadable",
+  "invalid-operation": "dataUnreadable",
+  "missing-binding": "generic",
+};
 
 const TEXT_KEY: Record<GridBeatWriteNoticeKind, string> = {
   changedElsewhere: "gridBeatWriteNotice.changedElsewhere",
@@ -55,7 +60,10 @@ export function gridBeatWriteNoticeKind(
   }
   const reason = (error as { reason?: unknown }).reason;
   if (typeof reason !== "string") return null;
-  return KIND_BY_REASON.get(reason) ?? "generic";
+  // 型の外の理由（実行時にだけ来うるもの）は generic。
+  return Object.prototype.hasOwnProperty.call(KIND_BY_REASON, reason)
+    ? KIND_BY_REASON[reason as GridBeatWriteReason]
+    : "generic";
 }
 
 function notifyRejectedWrite(sceneId: string, error: unknown): void {

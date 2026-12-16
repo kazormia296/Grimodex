@@ -196,11 +196,32 @@ export function chooseGridBeatBase(
   return remaining.size ? null : [...db, ...added];
 }
 
+/**
+ * 拒まれた書込みの理由。書込みの経路の拒否（loadBeatOperationTarget・applyBeatOperation の rejectBeat）と、
+ * 版の基点が無い（stale-base）と、保存時の照合の失敗（target-changed）。
+ * 型で縛るので、経路に理由を足したら、ここと通知の対応表（gridBeatWriteNotice.ts）も直す。
+ */
+export type GridBeatWriteReason =
+  | "stale-base"
+  | "target-changed"
+  | "missing-scene"
+  | "not-scene"
+  | "archived"
+  | "missing-binding"
+  | "invalid-content"
+  | "invalid-beats"
+  | "invalid-operation"
+  | "placed"
+  | "duplicate"
+  | "missing"
+  | "id-conflict"
+  | "changed";
+
 /** 書込みが拒まれた時の例外。文言は従来どおり、理由（reason）を呼び手が取れる。原因（cause）があれば残す。 */
 export class GridBeatWriteRejected extends Error {
-  readonly reason: string;
+  readonly reason: GridBeatWriteReason;
 
-  constructor(reason: string, options?: { cause?: unknown }) {
+  constructor(reason: GridBeatWriteReason, options?: { cause?: unknown }) {
     super(`Grid Beat write is rejected: ${reason}`);
     this.name = "GridBeatWriteRejected";
     this.reason = reason;

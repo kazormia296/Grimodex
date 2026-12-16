@@ -423,6 +423,9 @@ describe("GridSceneCard", () => {
         { id: "grid-write-rejected:scene-1" },
       ),
     );
+    // 一回の拒否は一件の文。別の文（info）は出さない。
+    expect(mockToastError).toHaveBeenCalledTimes(1);
+    expect(mockToastInfo).not.toHaveBeenCalled();
   });
 
   it("IME composition Enter/Escape does not commit or cancel add-Beat", async () => {

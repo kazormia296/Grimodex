@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18next from "@/lib/i18n";
-import { GridBeatWriteRejected } from "./addUnplacedBeatFromGrid";
+import {
+  GridBeatWriteRejected,
+  type GridBeatWriteReason,
+} from "./addUnplacedBeatFromGrid";
 import {
   gridBeatWriteNoticeKind,
   withGridBeatWriteNotice,
@@ -62,9 +65,12 @@ describe("gridBeatWriteNoticeKind（理由と文の種類の対応）", () => {
     ["missing-binding", "generic"],
     ["some-future-reason", "generic"],
   ])("理由 %s は %s の文になる", (reason, kind) => {
-    expect(gridBeatWriteNoticeKind(new GridBeatWriteRejected(reason))).toBe(
-      kind,
-    );
+    // 型の外の理由は、実行時にだけ来うる。その時も generic になることを見る。
+    expect(
+      gridBeatWriteNoticeKind(
+        new GridBeatWriteRejected(reason as GridBeatWriteReason),
+      ),
+    ).toBe(kind);
   });
 
   it("拒まれた書込みでない失敗（IPC の時間切れなど）は文を出さない（null）", () => {
