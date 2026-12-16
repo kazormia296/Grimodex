@@ -119,6 +119,13 @@ export function isGridBeatMutationRunning(sceneId: string): boolean {
   return sceneTails.has(sceneId);
 }
 
+/** この場面で、まだ終わっていない Grid の書込みの末尾（無ければ undefined）。末尾は失敗しても解ける。 */
+export function gridBeatMutationTail(
+  sceneId: string,
+): Promise<void> | undefined {
+  return sceneTails.get(sceneId);
+}
+
 export function _resetGridBeatMutationQueueForTests(): void {
   sceneTails.clear();
   writingBeats.clear();

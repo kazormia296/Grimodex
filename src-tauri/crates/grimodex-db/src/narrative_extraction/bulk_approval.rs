@@ -71,6 +71,8 @@ pub enum BulkApprovalReason {
     Edited,
     // (c) sealed duplicate judgement
     ProbableDuplicate,
+    // PlanUnavailable は (h) の候補の読みが失敗した時（CandidateReading::Unreadable）も入る。
+    // 読めなかった候補は candidate-events に数えず、承認の対象からも外す。
     PlanUnavailable,
     // (d) evidence correspondence
     EvidenceUnverified,
@@ -1640,12 +1642,17 @@ mod candidate_reading_tests {
                 titled("unmatched"),
                 facts(Some(json!({"title":"other title"})), Some(quote.clone())),
                 titled("same"),
-                facts(Some(json!({"title":"  "})), Some(quote)),
+                facts(Some(json!({"title":"  "})), Some(quote.clone())),
                 titled("different"),
                 titled("many"),
                 titled("imported"),
                 facts(None, Some(json!({}))),
                 facts(Some(json!({"title":"title"})), None),
+                // 同じ題（大文字小文字だけ違う）の登録対象 2 件と、同じ引用の組（題は違う）。
+                titled("title"),
+                titled("Title"),
+                facts(Some(json!({"title":"quoted one"})), Some(quote.clone())),
+                facts(Some(json!({"title":"quoted two"})), Some(quote)),
             ];
             rows[7].application_count = 1;
             for (i, row) in rows.iter_mut().enumerate() {
@@ -1666,6 +1673,10 @@ mod candidate_reading_tests {
                     NotRead,
                     NotRead,
                     NotRead,
+                    Candidate,
+                    Candidate,
+                    Candidate,
+                    Candidate,
                 ]
             );
             let batch = hints(conn, &rows.iter().collect::<Vec<_>>())?;
@@ -1678,7 +1689,10 @@ mod candidate_reading_tests {
                     [{"eventId":"d","reasons":["same-title","previously-different"]}],
                     [{"eventId":"a1","reasons":["same-title"]},
                      {"eventId":"a2","reasons":["same-title"]},
-                     {"eventId":"a3","reasons":["same-title"]}], [], [], []
+                     {"eventId":"a3","reasons":["same-title"]}], [], [], [], [{"eventId":"t","reasons":["same-title"]}],
+                     [{"eventId":"t","reasons":["same-title"]}],
+                     [{"eventId":"q","reasons":["same-quote"]}],
+                     [{"eventId":"q","reasons":["same-quote"]}]
                 ])
             );
             for (i, row) in rows.iter().enumerate() {
@@ -1694,7 +1708,7 @@ mod candidate_reading_tests {
                 assert_eq!(failed[i], candidate_readings(conn, &ctx(), &[Some(row)])[0]);
                 match i {
                     4 => assert_eq!(failed[i], NoCandidate),
-                    7.. => assert_eq!(failed[i], NotRead),
+                    7..=9 => assert_eq!(failed[i], NotRead),
                     _ => assert_eq!(failed[i], Unreadable),
                 }
             }

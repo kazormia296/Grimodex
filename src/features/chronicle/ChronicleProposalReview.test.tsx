@@ -760,6 +760,7 @@ function bulkOutcome(
     notSent: number;
     refreshed: boolean;
     remaining: number;
+    candidateEvents: number;
   }> = {},
 ) {
   return {
@@ -772,6 +773,7 @@ function bulkOutcome(
     notSent: 0,
     refreshed: true,
     remaining: 0,
+    candidateEvents: 0,
     ...overrides,
   };
 }
