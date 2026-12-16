@@ -9,6 +9,8 @@ import {
   type TreeNodeData,
 } from "@/features/tree/treeStore";
 import { CHRONICLE_EVENT_PROPOSAL_KIND } from "@/features/narrative-extraction/proposals/chronicleEventProposal";
+import { DEFAULT_NARRATIVE_RUNTIME_POLICY } from "@/features/narrative-extraction/runtime/narrativeRuntimePolicy";
+import { getNarrativeRuntimePolicy } from "@/features/narrative-extraction/runtime/narrativeRuntimePolicyApi";
 import i18next from "@/lib/i18n";
 import { tryAcquireChronicleAction } from "./chronicleActionLock";
 import {
@@ -20,6 +22,7 @@ import {
   type ChronicleBatchApplyTarget,
 } from "./chronicleBatchApply";
 import {
+  getChronicleProposalActionTarget,
   retryChronicleProposalApply,
   type ChronicleProposalActionRef,
   type ChronicleProposalActionResult,
@@ -38,9 +41,28 @@ vi.mock("./extraction/chronicleProposalActions", async (importOriginal) => ({
   ...(await importOriginal<
     typeof import("./extraction/chronicleProposalActions")
   >()),
+  getChronicleProposalActionTarget: vi.fn(),
   retryChronicleProposalApply: vi.fn(),
 }));
+vi.mock(
+  "@/features/narrative-extraction/runtime/narrativeRuntimePolicyApi",
+  () => ({
+    getNarrativeRuntimePolicy: vi.fn(),
+  }),
+);
 
+const policy = vi.mocked(getNarrativeRuntimePolicy);
+const enabled = {
+  ...DEFAULT_NARRATIVE_RUNTIME_POLICY,
+  runtimeMode: "manual-apply",
+  effectiveMode: "manual-apply",
+  maintenancePreviewAllowed: false,
+  version: 0,
+} as const;
+const reread = vi.mocked(getChronicleProposalActionTarget, {
+  partial: true,
+  deep: true,
+});
 const readBundle = vi.mocked(narrativeExtractionGetRunReviewBundle);
 const retry = vi.mocked(retryChronicleProposalApply);
 const projectId = "project";
@@ -161,8 +183,192 @@ function run(
 }
 
 beforeEach(() => {
+  policy.mockReset().mockResolvedValue(enabled);
+  reread.mockReset().mockImplementation(async (ref) => current(ref));
   readBundle.mockReset();
   retry.mockReset().mockImplementation(async (ref) => applied(ref));
+});
+
+function current(ref: ChronicleProposalActionRef, candidate = false) {
+  return {
+    kind: "target",
+    target: {
+      proposal: {
+        status: "approved",
+        latestDecision: {
+          proposalId: ref.proposalId,
+          revisionId: ref.revisionId,
+          decision: "approved",
+          actorKind: "human",
+          decisionJson: {},
+        },
+        existingEvents: candidate
+          ? [{ eventId: "e", reasons: ["same-quote"] as const }]
+          : [],
+      },
+    },
+  } as const;
+}
+
+describe("Chronicle batch candidates", () => {
+  const first = target("a");
+  const { ref } = first;
+  const candidate = current(ref, true);
+  const { proposal } = candidate.target;
+  const { latestDecision } = proposal;
+
+  beforeEach(() => {
+    readBundle.mockResolvedValue(bundle([first]));
+    reread.mockResolvedValue(candidate);
+  });
+
+  it("counts a candidate without applying it", async () => {
+    const onProgress = vi.fn();
+    const { items, counts } = await run([first], { onProgress });
+    expect(items[0].result).toEqual({ kind: "candidate-events", ref });
+    expect(counts["candidate-events"]).toBe(1);
+    expect(retry).not.toHaveBeenCalled();
+    expect(onProgress).toHaveBeenCalledExactlyOnceWith({
+      ...items[0],
+      index: 1,
+      total: 1,
+    });
+  });
+
+  it("applies as before when the reread has no candidates", async () => {
+    reread.mockResolvedValue(current(ref));
+    const { items } = await run([first]);
+    expect(retry).toHaveBeenCalledExactlyOnceWith(ref);
+    expect(items[0].result).toEqual(applied(ref));
+  });
+
+  it.each(["human", "ai"] as const)(
+    "honors create-as-new only from a human (%s)",
+    async (actorKind) => {
+      reread.mockResolvedValue({
+        kind: "target",
+        target: {
+          proposal: {
+            ...proposal,
+            latestDecision: {
+              ...latestDecision,
+              actorKind,
+              decisionJson: { probableDuplicateChoice: "create-as-new" },
+            },
+          },
+        },
+      });
+      const { items } = await run([first]);
+      expect(items[0].result.kind).toBe(
+        actorKind === "human" ? "applied" : "candidate-events",
+      );
+      expect(retry).toHaveBeenCalledTimes(actorKind === "human" ? 1 : 0);
+    },
+  );
+
+  it.each(["review-only", "disabled"] as const)(
+    "bypasses candidate checks when effectively %s",
+    async (effectiveMode) => {
+      policy.mockResolvedValue({ ...enabled, effectiveMode });
+      await run([first]);
+      expect(reread).not.toHaveBeenCalled();
+      expect(retry).toHaveBeenCalledExactlyOnceWith(ref);
+    },
+  );
+
+  it.each(["error", "malformed"])(
+    "checks candidates on policy %s",
+    async (reason) => {
+      if (reason === "error")
+        policy.mockRejectedValue(new Error("unavailable"));
+      else
+        policy.mockResolvedValue({
+          ...enabled,
+          effectiveMode: "review-only",
+          version: null,
+        });
+      expect((await run([first])).counts["candidate-events"]).toBe(1);
+      expect(retry).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { kind: "stale", ref },
+    { ...failure(ref), stage: "target", retry: "reload", code: "IPC_TIMEOUT" },
+  ] as const)(
+    "passes through a $kind reread without applying",
+    async (result) => {
+      reread.mockResolvedValue(result);
+      expect((await run([first])).items[0].result).toEqual(result);
+      expect(retry).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rereads each proposal only after the previous run has applied", async () => {
+    const second = target("b", "run-2");
+    readBundle.mockImplementation(async ({ runId }) =>
+      bundle([runId === ref.runId ? first : second]),
+    );
+    let imported = false;
+    reread.mockImplementation(async (item) => current(item, imported));
+    retry.mockImplementation(async (item) => {
+      await Promise.resolve();
+      imported = true;
+      return applied(item);
+    });
+    const { items } = await run([first, second]);
+    expect(policy).toHaveBeenCalledTimes(1);
+    expect(reread.mock.calls).toEqual([[ref], [second.ref]]);
+    expect(retry).toHaveBeenCalledExactlyOnceWith(ref);
+    expect(items.map(({ result }) => result)).toEqual([
+      applied(ref),
+      { kind: "candidate-events", ref: second.ref },
+    ]);
+  });
+
+  it("does not send a write or read the next proposal if stopped during a reread", async () => {
+    const targets = [first, target("b")];
+    readBundle.mockResolvedValue(bundle(targets));
+    let stop = false;
+    reread.mockImplementationOnce(async () => {
+      stop = true;
+      return current(ref);
+    });
+    expect(
+      (await run(targets, { shouldStop: () => stop })).counts.stopped,
+    ).toBe(2);
+    expect(reread).toHaveBeenCalledExactlyOnceWith(ref);
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { application: { commitId: "old" } },
+    { status: "held" },
+    { latestDecision: null },
+    { latestDecision: { ...latestDecision, decision: "held" } },
+    { latestDecision: { ...latestDecision, revisionId: "old" } },
+    { latestDecision: { ...latestDecision, proposalId: "other" } },
+  ] as const)(
+    "defers applied or no longer approved proposals to retry: %j",
+    async (change) => {
+      reread.mockResolvedValue({
+        kind: "target",
+        target: { proposal: { ...proposal, ...change } },
+      });
+      const result: ChronicleProposalActionResult =
+        "application" in change
+          ? {
+              kind: "already-applied",
+              applied: true,
+              ref: { ...ref, proposalSetId: "set" },
+              commitId: "old",
+            }
+          : { kind: "stale", ref };
+      retry.mockResolvedValue(result);
+      expect((await run([first])).items[0].result).toEqual(result);
+      expect(retry).toHaveBeenCalledExactlyOnceWith(ref);
+    },
+  );
 });
 
 describe("Chronicle batch apply", () => {
@@ -299,6 +505,7 @@ describe("Chronicle batch apply", () => {
       "already-applied": 1,
       "approved-not-applied": 2,
       "duplicate-review-required": 1,
+      "candidate-events": 0,
       stale: 1,
       failed: 1,
       "confirmation-pending": 1,
@@ -337,7 +544,44 @@ describe("Chronicle batch apply", () => {
     expect(`${ja} ${en}`).not.toMatch(/\b(?:NIR|IR|Revision|NEX_RAW_ERROR)\b/u);
   });
 
+  it("shows the candidate-events count with the existing Japanese sentence", () => {
+    ensureChronicleActionResultTranslations();
+    const counts = {
+      applied: 0,
+      "already-applied": 0,
+      "approved-not-applied": 0,
+      "duplicate-review-required": 0,
+      "candidate-events": 2,
+      stale: 0,
+      failed: 0,
+      "confirmation-pending": 0,
+      stopped: 0,
+    };
+    const ja = chronicleBatchApplyResultText(i18next.getFixedT("ja"), {
+      counts,
+      items: [],
+    });
+    const en = chronicleBatchApplyResultText(i18next.getFixedT("en"), {
+      counts,
+      items: [],
+    });
+    expect(ja).toBe("2 件は、似た出来事があるため 1 件ずつ確かめてください。");
+    // 英語の訳は無く、英語の画面でも同じ日本語の文が出る（画面に見える制限）。
+    expect(en).toBe("2 件は、似た出来事があるため 1 件ずつ確かめてください.");
+    expect(
+      chronicleBatchApplyResultText(i18next.getFixedT("ja"), {
+        counts: { ...counts, "candidate-events": 0 },
+        items: [],
+      }),
+    ).toBe("");
+  });
+
   it("tries every approved proposal in review-only mode", async () => {
+    policy.mockResolvedValue({
+      ...enabled,
+      runtimeMode: "review-only",
+      effectiveMode: "review-only",
+    });
     const targets = [target("p1"), target("p2"), target("p3")];
     readBundle.mockResolvedValue(bundle(targets));
     retry.mockImplementation(async (ref) => ({
@@ -441,6 +685,7 @@ describe("Chronicle batch apply", () => {
       first.resolve(applied(targets[0].ref));
       const result = await batch;
       expect(retry).toHaveBeenCalledExactlyOnceWith(targets[0].ref);
+      expect(reread).toHaveBeenCalledExactlyOnceWith(targets[0].ref);
       expect(result.counts.stopped).toBe(2);
       expect(result.items.map(({ result }) => result.kind)).toEqual([
         "applied",
@@ -457,12 +702,30 @@ describe("Chronicle batch apply", () => {
     },
   );
 
+  it("does not load a run if stopped during the policy read", async () => {
+    let stop = false;
+    policy.mockImplementationOnce(async () => {
+      stop = true;
+      return enabled;
+    });
+    const result = await run([target("a")], { shouldStop: () => stop });
+    expect(result.counts.stopped).toBe(1);
+    expect(readBundle).not.toHaveBeenCalled();
+    expect(reread).not.toHaveBeenCalled();
+    expect(retry).not.toHaveBeenCalled();
+  });
+
   it("sends no applies if stopped during bundle loading", async () => {
     const targets = [target("first"), target("second", "other")];
     const loading = deferred<GetRunReviewBundleResult>();
-    readBundle.mockReturnValueOnce(loading.promise);
+    const entered = deferred<void>();
+    readBundle.mockImplementationOnce(() => {
+      entered.resolve();
+      return loading.promise;
+    });
     let stop = false;
     const batch = run(targets, { shouldStop: () => stop });
+    await entered.promise;
     stop = true;
     loading.resolve(bundle([targets[0]]));
     expect((await batch).counts.stopped).toBe(2);

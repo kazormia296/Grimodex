@@ -26,7 +26,8 @@ export function rememberChronicleBatchResults<Action>(
     ref: { proposalId },
     result,
   } of batch.items) {
-    if (result.kind === "stopped") continue;
+    if (result.kind === "stopped" || result.kind === "candidate-events")
+      continue;
     if (result.kind === "confirmation-pending") {
       next.set(proposalId, {
         action,
