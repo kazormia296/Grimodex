@@ -987,6 +987,7 @@ fn phase_create(
     let label = optional_string(&payload.fields, "label")?.unwrap_or_default();
     let now = optional_string(&payload.fields, "createdAt")?
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+    crate::narrative_extraction::ensure_phase_id_available(conn, &phase_id)?;
     conn.execute(
         "INSERT INTO codex_entry_phases
             (id, entry_id, anchor_node_id, label, summary_override,
@@ -1833,6 +1834,46 @@ mod tests {
             .expect("count relations"),
             0
         );
+    }
+
+    fn assert_phase_id_taken(phase_id: &str) -> anyhow::Result<()> {
+        let db = crate::test_support::current_schema_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, title) VALUES ('proj-1', 'P1'), ('proj-2', 'P2');
+                 INSERT INTO codex_entries (id, project_id)
+                 VALUES ('entry-1', 'proj-1'), ('entry-2', 'proj-2');
+                 INSERT INTO codex_entry_phases (id, entry_id, version, label, summary_override)
+                 VALUES ('phase-1', 'entry-1', 3, 'A', NULL),
+                        ('phase-2', 'entry-2', 5, 'B', 'S2');
+                 INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+                 VALUES ('def-2', 'proj-2', 'character', 'D2');
+                 INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+                 VALUES ('phase-2', 'def-2', 'V2');",
+            )?;
+            Ok(())
+        })?;
+        let payload = mutation(
+            "proj-1",
+            "phase.create",
+            json!({ "phaseId": phase_id, "entryId": "entry-1", "label": "D" }),
+        );
+        let err = agent_codex_mutate_impl(&db, payload).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("codex phase '{phase_id}' already exists")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn phase_create_existing_id_reports_existing_text() -> anyhow::Result<()> {
+        assert_phase_id_taken("phase-1")
+    }
+
+    #[test]
+    fn phase_create_existing_id_in_other_project_reports_existing_text() -> anyhow::Result<()> {
+        assert_phase_id_taken("phase-2")
     }
 
     #[test]

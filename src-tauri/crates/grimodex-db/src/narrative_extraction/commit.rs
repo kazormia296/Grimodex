@@ -2364,16 +2364,7 @@ fn validate_commit_plan(
             }
             OP_KIND_PHASE_CREATE => {
                 let payload = parse_phase_create_payload(&op.payload)?;
-                let exists: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM codex_entry_phases WHERE id = ?1",
-                    params![payload.phase_id],
-                    |row| row.get(0),
-                )?;
-                anyhow::ensure!(
-                    exists == 0,
-                    "codex phase '{}' already exists",
-                    payload.phase_id
-                );
+                super::ensure_phase_id_available(conn, &payload.phase_id)?;
             }
             OP_KIND_PHASE_PATCH => {
                 let payload = parse_phase_patch_payload(&op.payload)?;

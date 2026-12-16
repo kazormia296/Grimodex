@@ -159,6 +159,16 @@ fn replace_phase_overrides(
     Ok(())
 }
 
+pub(crate) fn ensure_phase_id_available(conn: &Connection, phase_id: &str) -> anyhow::Result<()> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM codex_entry_phases WHERE id = ?1",
+        params![phase_id],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(count == 0, "codex phase '{phase_id}' already exists");
+    Ok(())
+}
+
 /// Create a Phase with label + optional summary + detail overrides.
 /// Extraction path forces contentOverride / contextModeOverride to NULL.
 pub(crate) fn apply_phase_create_in_tx(
@@ -174,17 +184,7 @@ pub(crate) fn apply_phase_create_in_tx(
         commit_map,
     )?;
     ensure_entry_in_project(conn, project_id, &entry_id)?;
-
-    let exists: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM codex_entry_phases WHERE id = ?1",
-        params![payload.phase_id],
-        |row| row.get(0),
-    )?;
-    anyhow::ensure!(
-        exists == 0,
-        "codex phase '{}' already exists",
-        payload.phase_id
-    );
+    ensure_phase_id_available(conn, &payload.phase_id)?;
 
     for item in &payload.detail_overrides {
         ensure_definition_in_project(conn, project_id, &item.definition_id)?;
@@ -255,32 +255,14 @@ pub(crate) fn apply_phase_patch_in_tx(
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("phase version overflow"))?;
 
-    let next_label = payload.label.clone().unwrap_or(live_label);
-    let next_summary = match &payload.summary {
-        PhaseSummaryPatch::Leave => live_summary,
-        PhaseSummaryPatch::Set { value } => value.clone(),
-    };
-
-    let updated = conn.execute(
-        "UPDATE codex_entry_phases
-            SET label = ?1,
-                summary_override = ?2,
-                version = ?3,
-                updated_at = ?4
-          WHERE id = ?5 AND version = ?6
-            AND EXISTS (
-                SELECT 1 FROM codex_entries AS e
-                 WHERE e.id = codex_entry_phases.entry_id AND e.project_id = ?7
-            )",
-        params![
-            next_label,
-            next_summary,
-            next_version,
-            now,
-            payload.phase_id,
-            live_version,
-            project_id
-        ],
+    let updated = update_phase_row(
+        conn,
+        project_id,
+        payload,
+        &live_label,
+        live_summary.as_deref(),
+        next_version,
+        now,
     )?;
     anyhow::ensure!(
         updated == 1,
@@ -297,6 +279,44 @@ pub(crate) fn apply_phase_patch_in_tx(
         before_snapshot: Some(before_snapshot),
         op_kind: "patch",
     })
+}
+
+fn update_phase_row(
+    conn: &Connection,
+    project_id: &str,
+    payload: &CodexPhasePatchPayload,
+    live_label: &str,
+    live_summary: Option<&str>,
+    next_version: i64,
+    now: &str,
+) -> rusqlite::Result<usize> {
+    let next_label = payload.label.as_deref().unwrap_or(live_label);
+    let next_summary = match &payload.summary {
+        PhaseSummaryPatch::Leave => live_summary,
+        PhaseSummaryPatch::Set { value } => value.as_deref(),
+    };
+
+    conn.execute(
+        "UPDATE codex_entry_phases
+            SET label = ?1,
+                summary_override = ?2,
+                version = ?3,
+                updated_at = ?4
+          WHERE id = ?5 AND version = ?6
+            AND EXISTS (
+                SELECT 1 FROM codex_entries AS e
+                 WHERE e.id = codex_entry_phases.entry_id AND e.project_id = ?7
+            )",
+        params![
+            next_label,
+            next_summary,
+            next_version,
+            now,
+            payload.phase_id,
+            payload.base_version,
+            project_id
+        ],
+    )
 }
 
 fn ensure_entry_in_project(
@@ -353,6 +373,40 @@ mod tests {
              VALUES ('phase-2', 'def-2', 'V2');",
         )?;
         Ok(())
+    }
+
+    #[test]
+    fn phase_update_is_limited_to_entry_project() -> anyhow::Result<()> {
+        crate::test_support::current_schema_memory()?.with_conn(|conn| {
+            seed_phases(conn)?;
+            let before = collect_phase_snapshot(conn, "phase-2")?;
+            let patch = parse_phase_patch_payload(&json!({
+                "phaseId": "phase-2", "baseVersion": 5, "label": "D",
+                "summary": { "kind": "set", "value": "S3" }, "detailOverrides": []
+            }))?;
+            let updated = update_phase_row(conn, "proj-1", &patch, "B", Some("S2"), 6, "t")?;
+            assert_eq!(updated, 0);
+            assert_eq!(collect_phase_snapshot(conn, "phase-2")?, before);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn phase_update_inside_project_updates_one_row() -> anyhow::Result<()> {
+        crate::test_support::current_schema_memory()?.with_conn(|conn| {
+            seed_phases(conn)?;
+            let patch = parse_phase_patch_payload(&json!({
+                "phaseId": "phase-1", "baseVersion": 3, "label": "D",
+                "summary": { "kind": "set", "value": "S3" }, "detailOverrides": []
+            }))?;
+            let updated = update_phase_row(conn, "proj-1", &patch, "A", None, 4, "t")?;
+            assert_eq!(updated, 1);
+            let after = collect_phase_snapshot(conn, "phase-1")?;
+            assert_eq!(after["label"], "D");
+            assert_eq!(after["summaryOverride"], "S3");
+            assert_eq!(after["version"], 4);
+            Ok(())
+        })
     }
 
     #[test]
