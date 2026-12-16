@@ -381,7 +381,7 @@ describe.each([true, false])("Grid 先着 (追加=%s)", (add) => {
     await act(async () => {
       press(input, "Enter");
     });
-    await waitFor(() => expect(row().version).toBe(2));
+    expect(row().version).toBe(2);
     expect(view.field()).toBeNull();
     await checkAi(false, key, run);
   });
@@ -409,8 +409,8 @@ describe.each([true, false])("Grid 先着 (追加=%s)", (add) => {
         await checkAi(true);
         await first();
         if (outcome !== "先行失敗") {
-          await waitFor(() => expect(writes).toHaveBeenCalledTimes(2));
-          await waitFor(() => expect(row().version).toBe(2));
+          expect(writes).toHaveBeenCalledTimes(2);
+          expect(row().version).toBe(2);
           await checkAi(true);
           await second();
         }
@@ -456,9 +456,9 @@ describe.each([true, false])("Grid 先着 (追加=%s)", (add) => {
     } finally {
       lease.release();
     }
-    await waitFor(() => expect(input.isConnected).toBe(false));
+    expect(input.isConnected).toBe(false);
     expect(recovery()).toEqual([]);
-    await waitFor(() => expect(row().version).toBe(2));
+    expect(row().version).toBe(2);
     expect(writes).toHaveBeenCalledTimes(fail ? 2 : 1);
     await checkAi(false);
   });
@@ -573,7 +573,7 @@ it("再編集の読込中に前の取消が成功しても新しい欄の参加�
   });
   view.open();
   await end();
-  await waitFor(() => expect(writes).toHaveBeenCalledTimes(2));
+  expect(writes).toHaveBeenCalledTimes(2);
   await act(async () => read.release());
   const next = view.field()!;
   fireEvent.change(next, { target: { value: "again" } });
@@ -605,7 +605,7 @@ for (const confirm of ["Enter", "blur", "静止"]) {
       view.open();
       expect(reads).toHaveBeenCalledTimes(2);
       await act(async () => saving.release());
-      await waitFor(() => expect(writes).toHaveBeenCalledOnce());
+      expect(writes).toHaveBeenCalledOnce();
       await act(async () => reopening.release());
       const next = view.field()!;
       expect(next.value).toBe("new");
@@ -622,11 +622,9 @@ for (const confirm of ["Enter", "blur", "静止"]) {
       await act(async () => {
         press(next, resolve === "再試行" ? "Enter" : "Escape");
       });
-      await waitFor(() => expect(recovery()).toEqual([]));
+      expect(recovery()).toEqual([]);
       expect(view.field()).toBeNull();
-      await waitFor(() =>
-        expect(writes).toHaveBeenCalledTimes(resolve === "再試行" ? 2 : 1),
-      );
+      expect(writes).toHaveBeenCalledTimes(resolve === "再試行" ? 2 : 1);
       expect(JSON.parse(row().unplacedBeatsDoc)[0].content[0].text).toBe(
         resolve === "再試行" ? "new" : "old",
       );
@@ -640,14 +638,13 @@ it("保存の途中で取消して開き直した再編集は、先の保存が�
   const first = await view.edit("new1");
   const end = holdWrite(false);
   press(first, "Enter");
+  // 製品が書込みの前に DB の列を 1 回読む await を足したため、操作の直後には書込みが始まっていない。
   await waitFor(() => expect(writes).toHaveBeenCalledOnce());
   press(first, "Escape");
   const again = await view.edit("new2");
   press(again, "Enter");
   await end();
-  await waitFor(() =>
-    expect(JSON.parse(row().unplacedBeatsDoc)[0].content[0].text).toBe("new2"),
-  );
+  expect(JSON.parse(row().unplacedBeatsDoc)[0].content[0].text).toBe("new2");
 });
 
 it("旧取消の失敗で再編集分と別欄の印を外さない", async () => {
