@@ -319,7 +319,7 @@ fn update_phase_row(
     )
 }
 
-fn ensure_entry_in_project(
+pub(crate) fn ensure_entry_in_project(
     conn: &Connection,
     project_id: &str,
     entry_id: &str,
