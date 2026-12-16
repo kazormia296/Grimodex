@@ -249,15 +249,17 @@ describe("describeCandidateEventsCount", () => {
     );
   });
 
-  it("gives no line, and does not translate, when none was left out", () => {
-    const seen: string[] = [];
-    expect(
-      describeCandidateEventsCount(0, (key, fallback, options) => {
-        seen.push(key);
-        return counted(key, fallback, options);
-      }),
-    ).toBeNull();
-    expect(seen).toEqual([]);
+  it("gives no line, and does not translate, when the count is 0, missing or NaN", () => {
+    for (const count of [0, undefined as unknown as number, Number.NaN]) {
+      const seen: string[] = [];
+      expect(
+        describeCandidateEventsCount(count, (key, fallback, options) => {
+          seen.push(key);
+          return counted(key, fallback, options);
+        }),
+      ).toBeNull();
+      expect(seen).toEqual([]);
+    }
   });
 });
 

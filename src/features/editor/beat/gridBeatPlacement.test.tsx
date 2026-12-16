@@ -13,7 +13,7 @@ import {
 } from "@testing-library/react";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import * as api from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -24,6 +24,12 @@ import { placeBeatAtEnd } from "./beatOperations";
 import { editUnplacedBeatFromGrid } from "./editUnplacedBeatFromGrid";
 import * as generation from "./generateBeatOnce";
 import { useUnplacedBeatsStore, type UnplacedBeat } from "./unplacedBeatsStore";
+import { loadBeatOperationTarget } from "./loadBeatOperationTarget";
+
+// 書く直前の DB の読み（loadBeatOperationTarget）は、開いた時と同じ列（版 1）を返す模型にする。
+vi.mock("./loadBeatOperationTarget", () => ({
+  loadBeatOperationTarget: vi.fn(),
+}));
 
 vi.mock("@/components/ui/animated-dropdown", () => ({
   AnimatedDropdown: ({
@@ -86,6 +92,26 @@ function placement(editor: Editor, action: string) {
   };
 }
 
+const mockTarget = vi.mocked(loadBeatOperationTarget);
+
+beforeEach(() => {
+  mockTarget.mockImplementation(
+    async () =>
+      ({
+        status: "loaded",
+        projectId: "p",
+        version: 1,
+        content: "",
+        beats: [original],
+        placedBeatIds: new Set<string>(),
+        expectedTarget: {
+          liveSceneFileBacked: false,
+          sceneIncarnationId: "inc",
+        },
+      }) as unknown as Awaited<ReturnType<typeof loadBeatOperationTarget>>,
+  );
+});
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
@@ -114,7 +140,7 @@ describe.each(["末尾に配置", "配置して生成", "ドラッグ"])(
         store.setBeats("s1", [original], "load");
         vi.spyOn(api, "loadSceneFull").mockResolvedValue({
           content: "",
-          unplacedBeatsDoc: "[]",
+          unplacedBeatsDoc: JSON.stringify([original]),
           projectId: "p",
           version: 1,
         });
@@ -139,7 +165,7 @@ describe.each(["末尾に配置", "配置して生成", "ドラッグ"])(
           };
         });
         try {
-          const saving = editUnplacedBeatFromGrid("s1", "b2", "Grid");
+          const saving = editUnplacedBeatFromGrid("s1", "b2", "Grid", original);
           if (outcome === "失敗") await expect(saving).rejects.toBe(error);
           else await saving;
           const saved = outcome === "失敗" ? original : draft;
@@ -176,7 +202,7 @@ describe("Grid 保存中の配置して生成（生成の入口）", () => {
     store.setBeats("s1", [original], "load");
     vi.spyOn(api, "loadSceneFull").mockResolvedValue({
       content: "",
-      unplacedBeatsDoc: "[]",
+      unplacedBeatsDoc: JSON.stringify([original]),
       projectId: "p",
       version: 1,
     });
@@ -197,7 +223,7 @@ describe("Grid 保存中の配置して生成（生成の入口）", () => {
       };
     });
     try {
-      await editUnplacedBeatFromGrid("s1", "b2", "Grid");
+      await editUnplacedBeatFromGrid("s1", "b2", "Grid", original);
       expect(store.getBeats("s1")).toEqual([draft]);
     } finally {
       editor.destroy();

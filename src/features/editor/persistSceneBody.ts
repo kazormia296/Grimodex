@@ -8,6 +8,12 @@ import {
 import { countSceneBodyChars } from "@/features/editor/charCountForBody";
 import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import {
+  beatDocFromJson,
+  beatDocOf,
+  recordUnplacedBeatBasis,
+} from "@/features/editor/beat/unplacedBeatBasis";
+import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import {
   saveSceneContentInner,
   type DerivedPreviews,
 } from "@/features/tree/api";
@@ -445,6 +451,14 @@ export async function persistSceneBody(
     .nodes.find((n) => n.id === id)?.sourceUri;
   const isFileBacked = !!fileBackedUri && isFileBackedNode(fileBackedUri);
   const useNativeBundle = isElectron();
+  // 書く列が、書く時点の置き場と同じ時だけ、書いた列を基点にする（W10a-1 の R5）。
+  // DB の値をそのまま運ぶ書込み（自動反映）は、置き場と違えば基点にしない。
+  const writtenBasis = beatDocFromJson(options.unplacedBeatsDoc);
+  const basisOnSuccess =
+    writtenBasis !== null &&
+    writtenBasis === beatDocOf(useUnplacedBeatsStore.getState().getBeats(id))
+      ? writtenBasis
+      : null;
 
   let nativeSnapshot: ReturnType<typeof deriveSceneBodySnapshot> | null = null;
   let charCount: number;
@@ -577,6 +591,10 @@ export async function persistSceneBody(
             payload: { steps: timelapseSteps },
           });
         }
+      }
+      // 書いた列を基点にする（W10a-1 の R5）。書いた列が、書く時点の置き場と同じ時だけ。
+      if (basisOnSuccess !== null) {
+        recordUnplacedBeatBasis(id, previews.contentVersion, basisOnSuccess);
       }
       markEnd("editor.coreSave.invokeSave");
       // Publish immediately after the authoritative content commit, before

@@ -78,6 +78,11 @@ import {
   setLoadedBeats,
   useBeginUnplacedBeatLoad,
 } from "./beat/unplacedBeatLoad";
+import {
+  beatDocOf,
+  clearUnplacedBeatBasis,
+  recordUnplacedBeatBasis,
+} from "./beat/unplacedBeatBasis";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
 import { useCursorOverlay } from "@/features/editor/useCursorOverlay";
@@ -1220,8 +1225,13 @@ function MountedSceneBlock({
         try {
           const beats = JSON.parse(full.unplacedBeatsDoc);
           setLoadedBeats(sceneId, beats);
+          // 読んだ列を基点にする（W10a-1 の R3）。配列でなければ置き場も基点も触らない。
+          if (Array.isArray(beats)) {
+            recordUnplacedBeatBasis(sceneId, full.version, beatDocOf(beats));
+          }
         } catch {
-          // 読めない列は読込みを見送る（置き場には入れない）。
+          // 読めない列は読込みを見送る（置き場には入れない）。読んだ列の基点も消す（W10a-1）。
+          clearUnplacedBeatBasis(sceneId);
         }
         const parsed = blankIfEmptyDoc(
           content && content !== "{}" ? JSON.parse(content) : "",
