@@ -12,6 +12,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
   install: () => Promise<void>;
 }> = [
   {
+    file: "features/codex/stateHistoryI18n.ts",
+    install: async () =>
+      (
+        await import("@/features/codex/stateHistoryI18n")
+      ).ensureStateHistoryTranslations(),
+  },
+  {
     file: "application/chat/agentRunInterruptTranslations.ts",
     install: async () =>
       (
