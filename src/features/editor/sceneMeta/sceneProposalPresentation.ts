@@ -239,6 +239,13 @@ export type SceneCardAction =
       readonly kind: "resolve";
       readonly review: DuplicateReview;
       readonly choice: ProbableDuplicateChoice;
+    }
+  | {
+      /** U4c: an answer to the candidate rows; the numbers are the rows on screen. */
+      readonly kind: "resolve-candidates";
+      readonly choice: ProbableDuplicateChoice;
+      readonly candidateEventIds: readonly string[];
+      readonly existingEventId?: string;
     };
 
 export interface SceneCardResult {
