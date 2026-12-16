@@ -987,6 +987,7 @@ fn phase_create(
     let label = optional_string(&payload.fields, "label")?.unwrap_or_default();
     let now = optional_string(&payload.fields, "createdAt")?
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+    crate::narrative_extraction::ensure_phase_id_available(conn, &phase_id)?;
     conn.execute(
         "INSERT INTO codex_entry_phases
             (id, entry_id, anchor_node_id, label, summary_override,

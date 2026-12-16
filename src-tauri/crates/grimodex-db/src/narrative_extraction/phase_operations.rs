@@ -159,6 +159,16 @@ fn replace_phase_overrides(
     Ok(())
 }
 
+pub(crate) fn ensure_phase_id_available(conn: &Connection, phase_id: &str) -> anyhow::Result<()> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM codex_entry_phases WHERE id = ?1",
+        params![phase_id],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(count == 0, "codex phase '{phase_id}' already exists");
+    Ok(())
+}
+
 /// Create a Phase with label + optional summary + detail overrides.
 /// Extraction path forces contentOverride / contextModeOverride to NULL.
 pub(crate) fn apply_phase_create_in_tx(
@@ -174,17 +184,7 @@ pub(crate) fn apply_phase_create_in_tx(
         commit_map,
     )?;
     ensure_entry_in_project(conn, project_id, &entry_id)?;
-
-    let exists: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM codex_entry_phases WHERE id = ?1",
-        params![payload.phase_id],
-        |row| row.get(0),
-    )?;
-    anyhow::ensure!(
-        exists == 0,
-        "codex phase '{}' already exists",
-        payload.phase_id
-    );
+    ensure_phase_id_available(conn, &payload.phase_id)?;
 
     for item in &payload.detail_overrides {
         ensure_definition_in_project(conn, project_id, &item.definition_id)?;
