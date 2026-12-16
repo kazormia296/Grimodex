@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::codex_operations::CommitMap;
+use super::commit::{proposal_kind_allows_operation, proposal_kind_base_of};
 
 pub(crate) const OP_KIND_PHASE_CREATE: &str = "codex.phase.create";
 pub(crate) const OP_KIND_PHASE_PATCH: &str = "codex.phase.patch";
@@ -87,13 +88,17 @@ pub(crate) fn ensure_patch_phase_in_project(
 ) -> anyhow::Result<()> {
     let is_envelope = payload_json.get("version").and_then(Value::as_u64) == Some(1)
         && payload_json.get("reviewPayload").is_some();
+    // A bare patch is judged by the kind base (before `@`), as commit judges it.
     let patch = if is_envelope {
         let compiled = &payload_json["compiledOperation"];
         if compiled["kind"] != OP_KIND_PHASE_PATCH {
             return Ok(());
         }
         &compiled["payload"]
-    } else if proposal_kind == OP_KIND_PHASE_PATCH {
+    } else if proposal_kind_allows_operation(
+        proposal_kind_base_of(proposal_kind),
+        OP_KIND_PHASE_PATCH,
+    ) {
         payload_json
     } else {
         return Ok(());

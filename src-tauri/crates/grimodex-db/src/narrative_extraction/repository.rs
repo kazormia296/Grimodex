@@ -7515,6 +7515,110 @@ mod unit_tests {
         })
     }
 
+    /// A bare patch payload whose proposal kind has an `@` suffix. Commit reads
+    /// the base kind (the part before `@`), so the append and save checks must
+    /// judge these payloads as well.
+    const PATCH_AT_SUFFIX_KIND: &str = "codex.phase.patch@1";
+
+    fn assert_append_at_suffix_not_found(phase_id: &str) -> anyhow::Result<()> {
+        let db = phase_revision_fixture(PATCH_AT_SUFFIX_KIND, &phase_patch("phase-1"))?;
+        let payload = phase_append_payload(phase_patch(phase_id));
+        let err = append_revision(&db, payload).expect_err(PATCH_AT_SUFFIX_KIND);
+        assert_eq!(
+            err.to_string(),
+            format!("codex phase '{phase_id}' not found")
+        );
+        assert_eq!(phase_revision_state(&db)?, (1, "rev-1".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn append_at_suffix_phase_outside_project_reports_not_found() -> anyhow::Result<()> {
+        assert_append_at_suffix_not_found("phase-2")
+    }
+
+    #[test]
+    fn append_at_suffix_phase_missing_reports_not_found() -> anyhow::Result<()> {
+        assert_append_at_suffix_not_found("phase-missing")
+    }
+
+    #[test]
+    fn append_at_suffix_phase_in_project_is_accepted() -> anyhow::Result<()> {
+        let db = phase_revision_fixture(PATCH_AT_SUFFIX_KIND, &phase_patch("phase-1"))?;
+        let payload = phase_append_payload(phase_patch("phase-1"));
+        let saved = append_revision(&db, payload)?;
+        let (count, current) = phase_revision_state(&db)?;
+        assert_eq!(count, 2);
+        assert_eq!(saved["revisionId"], current);
+        Ok(())
+    }
+
+    #[test]
+    fn append_at_suffix_payload_unreadable_is_refused() -> anyhow::Result<()> {
+        for payload in [json!({}), json!({ "version": 1 })] {
+            let db = phase_revision_fixture(PATCH_AT_SUFFIX_KIND, &phase_patch("phase-1"))?;
+            let err = append_revision(&db, phase_append_payload(payload))
+                .expect_err(PATCH_AT_SUFFIX_KIND);
+            assert!(err
+                .to_string()
+                .starts_with("invalid codex.phase.patch payload:"));
+            assert_eq!(phase_revision_state(&db)?, (1, "rev-1".into()));
+        }
+        Ok(())
+    }
+
+    fn assert_save_at_suffix_not_found(phase_id: &str) -> anyhow::Result<()> {
+        let db = phase_revision_db()?;
+        let items = vec![(PATCH_AT_SUFFIX_KIND, phase_patch(phase_id))];
+        let err = save_proposal_set(&db, phase_proposal_set(items)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("codex phase '{phase_id}' not found")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn save_at_suffix_phase_outside_project_reports_not_found() -> anyhow::Result<()> {
+        assert_save_at_suffix_not_found("phase-2")
+    }
+
+    #[test]
+    fn save_at_suffix_phase_missing_reports_not_found() -> anyhow::Result<()> {
+        assert_save_at_suffix_not_found("phase-missing")
+    }
+
+    #[test]
+    fn save_at_suffix_phase_in_project_is_saved() -> anyhow::Result<()> {
+        let db = phase_revision_db()?;
+        let items = vec![(PATCH_AT_SUFFIX_KIND, phase_patch("phase-1"))];
+        let saved = save_proposal_set(&db, phase_proposal_set(items))?;
+        assert_eq!(saved["proposals"].as_array().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn save_at_suffix_refusal_writes_nothing_else() -> anyhow::Result<()> {
+        let db = phase_revision_db()?;
+        let set = phase_proposal_set(vec![
+            (PATCH_AT_SUFFIX_KIND, phase_patch("phase-1")),
+            (PATCH_AT_SUFFIX_KIND, phase_patch("phase-2")),
+        ]);
+        let err = save_proposal_set(&db, set).unwrap_err();
+        assert_eq!(err.to_string(), "codex phase 'phase-2' not found");
+        db.with_conn(|conn| {
+            let counts: (i64, i64, i64) = conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM narrative_proposal_sets),
+                        (SELECT COUNT(*) FROM narrative_proposals),
+                        (SELECT COUNT(*) FROM narrative_proposal_revisions)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(counts, (0, 0, 0));
+            Ok(())
+        })
+    }
+
     #[test]
     fn revision_stored_outside_project_patch_still_readable() -> anyhow::Result<()> {
         for (kind, payload) in phase_patch_forms(phase_patch("phase-2")) {
