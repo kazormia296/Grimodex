@@ -45,6 +45,8 @@ export function useBeginUnplacedBeatLoad() {
     let rereading = false;
     // 読込みの本体が終わったか（finish の後）。読み直しが先に終わっても、本体が終わるまでは解かない。
     let loadDone = false;
+    // 場面を離れた（cancel）後は、遅れて届く settle で、次の読込みの解く先を上書きしない（W10r-1）。
+    let cancelled = false;
     function hold(next: boolean) {
       if (held === next) return;
       held = next;
@@ -75,14 +77,17 @@ export function useBeginUnplacedBeatLoad() {
       // 読み直しが済んだ。読込みの本体がまだなら、解くのは finish に任せる。
       settle: () => {
         rereading = false;
-        if (!loadDone) return;
+        if (cancelled || !loadDone) return;
         // 解くのは効果の中（commit の後）。同じ release のままだと React は state が変わらないと見て
         // 効果を再実行しないので、毎回新しい関数にする。finish と同じ経路で、読込みの後の書込みは
         // 編集可能になった画面を見て未保存の印を付ける（W10r-1）。
         setFinished(() => () => release());
       },
       // 同じ場面の次の effect が先に持てるよう、cleanup の同期区間では解かない。
-      cancel: () => queueMicrotask(() => hold(false)),
+      cancel: () => {
+        cancelled = true;
+        queueMicrotask(() => hold(false));
+      },
     };
   }, []);
 }
@@ -171,6 +176,7 @@ export async function waitUntilGridBeatSettled(
  * 読込みの間に置き場が変わった時の、列と基点だけの読み直し（W10r-1）。書込みが終わるまで待ち、
  * 読んだ後にまた変わっていなければ、その列と基点を採る。本文と版は読込みのものをそのまま使うので触らない。
  * 読み直すまでの読込みの保留は、呼び出し側の読込みの token が持つ。
+ * 読んだ後に作業場が入れ替わった（isLoadStale）なら、読んだ列も基点も採らない。
  */
 export async function rereadUnplacedBeatList(
   sceneId: string,
@@ -179,13 +185,15 @@ export async function rereadUnplacedBeatList(
     version: number;
     unplacedBeatsDoc?: string | null;
   }>,
+  // 読込みの本体と同じ条件（作業場の入替え・離脱）で、読んだ列を採らないための判定。
+  isLoadStale?: () => boolean,
 ): Promise<void> {
   for (;;) {
     await waitUntilGridBeatSettled(sceneId, signal);
     if (signal.aborted) return;
     const start = startUnplacedBeatRead(sceneId);
     const doc = await readDoc();
-    if (signal.aborted) return;
+    if (signal.aborted || isLoadStale?.()) return;
     // 読んでいる間にまた変わったら、書込みが終わるまで待ってから読み直す。
     if (isUnplacedBeatReadStale(sceneId, start, doc.unplacedBeatsDoc)) {
       continue;

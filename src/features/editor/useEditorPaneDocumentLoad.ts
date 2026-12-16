@@ -512,8 +512,7 @@ export function useEditorPaneDocumentLoad({
               // 列と基点だけを読み直す（W10r-1）。読み直すまで読込みの保留を持ち、追加は止めたままにする。
               // 本文と版は、この読込みのものをそのまま使う。
               beatLoad?.reread();
-              // 読み直すまで、この読込みの版は引き継がせない。読み直しの前の版で書かれた置き場を、
-              // 版だけ進めて覆い隠さないため（master が列の差し戻しで衝突させていたのと同じ結果）。
+              // 読み直すまで、この読込みの版は引き継がせない（既存の期待を保つため。覆い隠しの防止ではない）。
               const releaseStaleVersionHold = holdSceneVersionHandoff(nodeId);
               void rereadUnplacedBeatList(
                 nodeId,
@@ -531,6 +530,7 @@ export function useEditorPaneDocumentLoad({
                     unplacedBeatsDoc: again.unplacedBeatsDoc,
                   };
                 },
+                isLoadStale,
               )
                 .catch((error: unknown) => {
                   debugLog.error(
