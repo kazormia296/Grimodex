@@ -459,6 +459,96 @@ fn phase_failure_rolls_back_entry_and_detail() {
     .unwrap();
 }
 
+fn phase_patch_plan(phase_id: &str, base_version: i64) -> (Database, PrepareCommitPayload) {
+    let db = migrated_db();
+    enable_manual_apply(&db);
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO projects (id, title) VALUES ('project-2', 'P2');
+             INSERT INTO codex_entries (id, project_id)
+             VALUES ('entry-1', 'project-1'), ('entry-2', 'project-2');
+             INSERT INTO codex_entry_phases (id, entry_id, version, label, summary_override)
+             VALUES ('phase-1', 'entry-1', 3, 'A', NULL), ('phase-2', 'entry-2', 5, 'B', 'S2');
+             INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+             VALUES ('def-2', 'project-2', 'character', 'D2');
+             INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+             VALUES ('phase-2', 'def-2', 'V2');",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let kind = "codex.phase.patch";
+    let patch = json!({
+        "phaseId": phase_id, "baseVersion": base_version, "label": "D", "detailOverrides": []
+    });
+    let pairs = seed_approved_proposals(&db, "run-1", "set-1", &[(kind, patch.clone())]);
+    let (proposal, revision) = pairs.into_iter().next().unwrap();
+    let ops = vec![(proposal, revision, kind.into(), patch)];
+    let plan = build_prepare("req-1", "digest-1", "set-1", "run-1", ops, vec![]);
+    (db, plan)
+}
+
+#[test]
+fn phase_patch_outside_entry_project_reports_missing_phase() {
+    let errors = [5, 4].map(|version| {
+        let (db, plan) = phase_patch_plan("phase-2", version);
+        narrative_extraction::narrative_extraction_prepare_commit(&db, plan)
+            .err()
+            .map(|err| err.to_string())
+    });
+    let missing = Some("codex phase 'phase-2' not found".to_string());
+    assert_eq!(errors, [missing.clone(), missing]);
+}
+
+#[test]
+fn phase_patch_outside_entry_project_writes_no_journal() {
+    let (db, plan) = phase_patch_plan("phase-1", 3);
+    let prepared = narrative_extraction::narrative_extraction_prepare_commit(&db, plan.clone())
+        .expect("prepare");
+    db.execute(
+        "UPDATE codex_entries SET project_id = 'project-2' WHERE id = 'entry-1'",
+        &[],
+        "run",
+    )
+    .unwrap();
+    let journal_count = || -> i64 {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM narrative_commit_journals",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap()
+    };
+    assert_eq!(journal_count(), 0);
+    let result = narrative_extraction::narrative_extraction_apply_commit(
+        &db,
+        ApplyCommitPayload {
+            project_id: plan.project_id,
+            prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().into(),
+            request_id: plan.request_id,
+            session_id: plan.session_id,
+            expected_version: prepared["version"].as_i64(),
+        },
+    );
+    assert_eq!(journal_count(), 0);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "codex phase 'phase-1' not found"
+    );
+}
+
+#[test]
+fn phase_patch_inside_entry_project_keeps_version_conflict_text() {
+    let (db, plan) = phase_patch_plan("phase-1", 2);
+    let err = narrative_extraction::narrative_extraction_prepare_commit(&db, plan).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "NEX_PHASE_VERSION_MISMATCH: phase 'phase-1' expected version 2, found 3"
+    );
+}
+
 #[test]
 fn patch_and_create_phase_same_commit() {
     let db = migrated_db();

@@ -224,18 +224,19 @@ pub(crate) fn apply_phase_patch_in_tx(
     payload: &CodexPhasePatchPayload,
     now: &str,
 ) -> anyhow::Result<PhaseTxResult> {
-    let live: Option<(String, i64, String, Option<String>)> = conn
+    let live: Option<(i64, String, Option<String>)> = conn
         .query_row(
-            "SELECT entry_id, version, label, summary_override
-               FROM codex_entry_phases WHERE id = ?1",
-            params![payload.phase_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            "SELECT p.version, p.label, p.summary_override
+               FROM codex_entry_phases AS p
+               JOIN codex_entries AS e ON e.id = p.entry_id
+              WHERE p.id = ?1 AND e.project_id = ?2",
+            params![payload.phase_id, project_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let Some((entry_id, live_version, live_label, live_summary)) = live else {
+    let Some((live_version, live_label, live_summary)) = live else {
         anyhow::bail!("codex phase '{}' not found", payload.phase_id);
     };
-    let _ = entry_id;
     if live_version != payload.base_version {
         anyhow::bail!(
             "NEX_PHASE_VERSION_MISMATCH: phase '{}' expected version {}, found {}",
@@ -266,14 +267,19 @@ pub(crate) fn apply_phase_patch_in_tx(
                 summary_override = ?2,
                 version = ?3,
                 updated_at = ?4
-          WHERE id = ?5 AND version = ?6",
+          WHERE id = ?5 AND version = ?6
+            AND EXISTS (
+                SELECT 1 FROM codex_entries AS e
+                 WHERE e.id = codex_entry_phases.entry_id AND e.project_id = ?7
+            )",
         params![
             next_label,
             next_summary,
             next_version,
             now,
             payload.phase_id,
-            live_version
+            live_version,
+            project_id
         ],
     )?;
     anyhow::ensure!(
@@ -326,4 +332,58 @@ fn ensure_definition_in_project(
         "codex detail definition '{definition_id}' not found in project '{project_id}'"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_phases(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "INSERT INTO projects (id, title) VALUES ('proj-1', 'P1'), ('proj-2', 'P2');
+             INSERT INTO codex_entries (id, project_id)
+             VALUES ('entry-1', 'proj-1'), ('entry-2', 'proj-2');
+             INSERT INTO codex_entry_phases (id, entry_id, version, label, summary_override)
+             VALUES ('phase-1', 'entry-1', 3, 'A', NULL),
+                    ('phase-2', 'entry-2', 5, 'B', 'S2'),
+                    ('phase-2-broken', 'entry-2', 'broken', 'C', NULL);
+             INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+             VALUES ('def-2', 'proj-2', 'character', 'D2');
+             INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+             VALUES ('phase-2', 'def-2', 'V2');",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn phase_patch_outside_entry_project_leaves_phase_unchanged() -> anyhow::Result<()> {
+        crate::test_support::current_schema_memory()?.with_conn(|conn| {
+            seed_phases(conn)?;
+            let before = collect_phase_snapshot(conn, "phase-2")?;
+            let patch = parse_phase_patch_payload(&json!({
+                "phaseId": "phase-2", "baseVersion": 5, "label": "D",
+                "summary": { "kind": "set", "value": "S3" }, "detailOverrides": []
+            }))?;
+            let result = apply_phase_patch_in_tx(conn, "proj-1", &patch, "t");
+            assert_eq!(collect_phase_snapshot(conn, "phase-2")?, before);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "codex phase 'phase-2' not found"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn phase_patch_outside_entry_project_is_not_decoded() -> anyhow::Result<()> {
+        crate::test_support::current_schema_memory()?.with_conn(|conn| {
+            seed_phases(conn)?;
+            let patch = parse_phase_patch_payload(&json!({
+                "phaseId": "phase-2-broken", "baseVersion": 5, "detailOverrides": []
+            }))?;
+            let err = apply_phase_patch_in_tx(conn, "proj-1", &patch, "t").unwrap_err();
+            assert_eq!(err.to_string(), "codex phase 'phase-2-broken' not found");
+            Ok(())
+        })
+    }
 }
