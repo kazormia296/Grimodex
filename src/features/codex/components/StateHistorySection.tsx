@@ -1,6 +1,16 @@
-import { useEffect, useMemo, type ReactNode } from "react";
+import {
+  useEffect,
+  useMemo,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { useTreeStore } from "@/features/tree/treeStore";
+import {
+  getCurrentWorkspaceIdentity,
+  getWorkspaceBindingRevision,
+  subscribeCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 // 文言は節の chunk と一緒に読まれ、起動時の辞書には入らない。
 import { ensureStateHistoryTranslations } from "../stateHistoryI18n";
 import { useCodexStateHistoryStore } from "../stores/stateHistoryStore";
@@ -45,11 +55,28 @@ export function StateHistorySection({ entryId }: StateHistorySectionProps) {
   );
   const nodes = useTreeStore((s) => s.nodes);
 
+  // 項目（entryId）が変わった時と、画面を外した時に、store の読みを捨てる。
+  useEffect(
+    () => () => useCodexStateHistoryStore.getState().discard(),
+    [entryId],
+  );
+
+  // 項目を開く。作業場の切替などで store が読みを捨てると、項目は null に戻る。その時に限り、作業場が
+  // 今あれば開き直す（開き直さないと「読み込み中…」で止まる）。別の項目が開いている時は開かない
+  // （節が二つ並んでも互いに開き直し合わない）。作業場が無い間は読まない。作業場の改定（数）を購読して、
+  // 切替や元への復帰で効果を走らせ直す。識別の object は呼ぶたびに新しく作られ、購読の値には使えない。
+  const bindingRevision = useSyncExternalStore(
+    subscribeCurrentWorkspaceIdentity,
+    getWorkspaceBindingRevision,
+  );
   useEffect(() => {
-    const store = useCodexStateHistoryStore.getState();
-    void open(entryId);
-    return () => store.discard();
-  }, [entryId, open]);
+    if (
+      useCodexStateHistoryStore.getState().entryId === null &&
+      getCurrentWorkspaceIdentity() !== null
+    ) {
+      void open(entryId);
+    }
+  }, [entryId, storeEntryId, bindingRevision, open]);
 
   const rows = useMemo(() => toCodexStateHistoryRows(items), [items]);
   const sceneNameByOrdinal = useMemo(() => {
