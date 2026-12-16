@@ -48,6 +48,10 @@ vi.mock("@/features/chronicle/extraction/chronicleProposalActions", () => ({
   approveAndApplyChronicleProposal: (ref: ChronicleProposalActionRef) =>
     approve(ref),
   recordChronicleProposalRejectionOrHold: vi.fn(),
+  getChronicleProposalActionTarget: async () => ({
+    kind: "target",
+    target: { proposal: { existingEvents: [] } },
+  }),
   retryChronicleProposalApply: (ref: ChronicleProposalActionRef) => apply(ref),
   getChronicleProposalApplyOrder: vi.fn(async () => ({
     createdAt: "2026-12-06",

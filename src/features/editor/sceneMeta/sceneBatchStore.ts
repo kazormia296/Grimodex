@@ -126,6 +126,7 @@ export async function runSceneBatch({
           // `stale` may come from a write that was called, so it counts.
           if (
             result.kind !== "stopped" &&
+            result.kind !== "candidate-events" &&
             !(result.kind === "failed" && result.stage === "target")
           )
             affectedRunIds.add(ref.runId);

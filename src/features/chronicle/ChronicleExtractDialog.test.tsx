@@ -60,6 +60,10 @@ vi.mock("./extraction/chronicleProposalActions", async (importOriginal) => ({
     typeof import("./extraction/chronicleProposalActions")
   >()),
   approveAndApplyChronicleProposal: approveMock,
+  getChronicleProposalActionTarget: async () => ({
+    kind: "target",
+    target: { proposal: { existingEvents: [] } },
+  }),
   retryChronicleProposalApply: retryApply,
   getChronicleProposalApplyOrder: readOrder,
 }));

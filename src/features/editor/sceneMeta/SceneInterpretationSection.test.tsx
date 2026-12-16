@@ -48,6 +48,7 @@ const approve = vi.fn();
 const decide = vi.fn();
 const apply = vi.fn();
 const readApplyOrder = vi.fn();
+const readTarget = vi.fn();
 const resolveDuplicate = vi.fn();
 const refreshReview = vi.fn();
 const listEvents = vi.fn();
@@ -68,7 +69,17 @@ vi.mock("@/features/chronicle/chronicleReapproveAll", () => ({
 vi.mock("@/features/chronicle/chronicleExtractionApi", () => ({
   refreshChronicleReview: (...args: unknown[]) => refreshReview(...args),
 }));
+vi.mock(
+  "@/features/narrative-extraction/runtime/narrativeRuntimePolicyApi",
+  () => ({
+    getNarrativeRuntimePolicy: async () => ({
+      effectiveMode: "manual-apply",
+      version: 1,
+    }),
+  }),
+);
 vi.mock("@/features/chronicle/extraction/chronicleProposalActions", () => ({
+  getChronicleProposalActionTarget: (...args: unknown[]) => readTarget(...args),
   approveAndApplyChronicleProposal: (...args: unknown[]) => approve(...args),
   recordChronicleProposalRejectionOrHold: (...args: unknown[]) =>
     decide(...args),
@@ -236,6 +247,10 @@ describe("Scene interpretation batch import", () => {
   beforeEach(() => {
     setCurrentWorkspaceIdentity({ path: workspacePath, openRevision: 1 });
     useSceneBatchStore.setState({ batches: new Map() });
+    readTarget.mockResolvedValue({
+      kind: "target",
+      target: { proposal: { existingEvents: [] } },
+    });
     readApplyOrder.mockResolvedValue({
       createdAt: "2026-08-26",
       proposalSetId: "set1",
@@ -674,6 +689,35 @@ describe("Scene interpretation batch import", () => {
       }
     },
   );
+
+  it("does not mark a run affected when a candidate prevents the write", async () => {
+    list.mockResolvedValue(page([p1]));
+    readTarget.mockResolvedValue({
+      kind: "target",
+      target: {
+        proposal: {
+          status: "approved",
+          latestDecision: {
+            ...ref,
+            decision: "approved",
+            actorKind: "human",
+            decisionJson: {},
+          },
+          existingEvents: [{ eventId: "e", reasons: ["same-quote"] }],
+        },
+      },
+    });
+    const epoch = getChronicleSceneWriteEpoch();
+    await start(props.sceneId);
+    expect(
+      useSceneBatchStore.getState().batches.get(key(props.sceneId))?.status,
+    ).toMatchObject({
+      kind: "done",
+      result: { counts: { "candidate-events": 1 } },
+    });
+    expect(apply).not.toHaveBeenCalled();
+    expect(getChronicleSceneWriteEpoch()).toBe(epoch);
+  });
 
   it.each([
     // A `stale` result may follow a write that was called (an already-applied
