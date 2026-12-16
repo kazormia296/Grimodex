@@ -1,6 +1,6 @@
 # 構造の健全性・段 1：同じ表記の点検（実装前の決定）
 
-GDX-PRECHECK-001 / 改版 2。指定基点・開始 HEAD は `a623e58ddbcb99603be06159e74dd5c8fb8a51f4`（tree `ee1e3f9e39a577f70ba515551fa2a54ec6a62321`、作業枝 clean）。pi は実装・commit まで。候補の hash、検査結果は作業場の `PI_REPORT.md`、実行ログは `.artifacts/surface/`。freeze・独立受入れ・統合はここでは行わない。
+GDX-PRECHECK-001 / 改版 2。指定基点・開始 HEAD は `a623e58ddbcb99603be06159e74dd5c8fb8a51f4`（tree `ee1e3f9e39a577f70ba515551fa2a54ec6a62321`、作業枝 clean）。pi は実装・commit まで。候補の hash は PR 本文に書く。検査結果は末尾の「検査結果」節に書く。freeze・独立受入れ・統合はここでは行わない。
 
 - 確認 1・2：v54 の既存の表と `structure_health.rs` だけが注意・履歴を書く。表記は作品ごと、根拠は理由・検出器版・異なる項目 ID の集合。平文・新しい状態は保存せず、契約、台帳、脅威モデル、送信先、認可は変えない。対象は現在の名前と除外されていない別名（hidden を含む）。
 - 確認 3(a)：`narrative_maintenance_inbox_list` は `OWN_DATA_READ_COMMANDS`。N-API の `with_db_state` → `with_conn` → `with_conn_mut` → `lock_conn` の接続上で `build_maintenance_inbox` は読むだけ。attention set/clear と異なり書込みの門を通らない。画面の点検は行わない。
@@ -13,3 +13,33 @@ GDX-PRECHECK-001 / 改版 2。指定基点・開始 HEAD は `a623e58ddbcb99603b
 | 画面を開く | 既存の読取りのみ | 既存の読取りに従う | なし |
 
 新しい worker、接続、ATTACH、外部送信、非同期の開始待ち、タイマー、onClosed はない。検証は Node 22・指定 cargo-fast（直列）で実行し、プロセスの終了値を記録する。
+
+## 費用（記録のみ・閾値なし）
+
+- 点検は作品の全項目（現在の名前と除外されていない別名）を一度走査する。時間の試験は環境で揺れるため、閾値は設けない。
+- 手動計測（`same_surface_scan_cost`、`#[ignore]`。試験ビルド・非最適化・走査のみ）の中央値は、100 項目 1.475 ms、1,000 項目 15.576 ms、5,000 項目 81.496 ms。
+- 保存ごとに全件を走査し、そのあいだ接続のロックを握る。N 回に分かれる操作は N 回走査し、一括の保存は 1 回走査する。
+- 正規化名の索引など、走査を減らす最適化は後続の候補とし、今は入れない。
+
+## 発火の試験
+
+- 点検が保存の経路から実際に呼ばれることを、test-failpoints の機能で確かめる。点検の中で一度だけ消費される失敗の印を立て、経路が成功した後で印が消費されていることを見る。対象は、項目の作成、commit の適用（項目の別名の変更）、地図からの抽出、ゴミ箱からの復元、snapshot の復元、sample の作成の六経路。
+- 作品の分離は、同じ表記の項目が別の作品にある場合に、片方の走査がもう片方の注意を作らないことを一本で確かめる。
+
+## 未確認の候補
+
+- `narrative_runtime_policy::tests::typed_setter_cas_updates_mode` は、初回の既定の全件試験で一度だけ失敗した（NARRATIVE_ENGINE_DISABLED の環境フラグと、別の試験との干渉が疑わしい）。単独では通る。その後の既定・failpoints の全件では通った。今は追わず、CI で再び出たら確かめる。
+
+## 検査結果
+
+検査は、この文書の commit より前の枝の状態で行った。試験ファイル以外の Rust は 36f2c550d と同じで、この文書の commit は Rust に触れない。
+
+- 既定の全件試験（`cargo-fast` の `test -p grimodex-db`）：テストの結果行 108 本（doc-tests を含む）、成功 5,309、失敗 0、ignored 81。最後の doc-tests の結果行まで ok。終了値は記録していない（実行の途中で監視の連鎖を止め、EXIT 行が出なかった）。
+- failpoints の全件（`test -p grimodex-db --features test-failpoints`）：テストの結果行 110 本（doc-tests を含む）、成功 5,349、失敗 0、ignored 81。終了値 0。
+- clippy（`+1.100.0 clippy -p grimodex-db --all-targets`）：終了値 0、警告 0。
+- clippy（同、`--features test-failpoints`）：終了値 0、警告 0。
+- 発火の試験：failpoints の全件で、六つの経路（項目の作成、commit の適用、地図からの抽出、ゴミ箱からの復元、snapshot の復元、sample の作成）と作品の分離の試験がすべて ok。既定の全件では作品の分離の試験が ok。
+- 所有権：`pnpm test:narrative:native-ownership` 終了値 0（active=85、scanned=597）。
+- scope：`node --test scripts/ci-change-scope.test.mjs` 52 本中 52 本成功、終了値 0。
+- arch：`node --test scripts/validate-architecture.test.mjs` 23 本中 23 本成功、`node scripts/validate-architecture.mjs` 終了値 0。
+- 基点との差：`policies/narrative` と `src/db/generated/schema-contract.json` は基点 a623e58dd と差がない（終了値 0）。ledger（`policies/narrative/protected-writers.json`）も差がないため、sha の食い違いは 0。
