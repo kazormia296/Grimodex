@@ -10,6 +10,7 @@ import { handOffSceneVersion } from "../sceneVersionHandoff";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import { applyBeatOperation, type BeatOperation } from "./applyBeatOperation";
 import { toInlineBeats } from "./inlineBeatContent";
+import { loadBeatOperationTarget } from "./loadBeatOperationTarget";
 import { buildUnplacedBeatPreview } from "./unplacedBeatPreview";
 import {
   beatDocOf,
@@ -199,8 +200,8 @@ export async function commitGridBeatChange(
   beatId: string,
   op: BeatOperation,
 ): Promise<void> {
-  // 書込みの時だけ読む。起動時の graph に入れない（W10a-1）。
-  const { loadBeatOperationTarget } = await import("./loadBeatOperationTarget");
+  // 読みは静的に import する。動的 import にすると、書込みの開始が余分な非同期の境目の後になり、
+  // 保存の途中の入力の扱いが master と変わる（試験の時間の前提が崩れる）。起動 JS の増分は予算で扱う。
   const target = await loadBeatOperationTarget(sceneId);
   if (target.status !== "loaded") {
     throw new Error(`Grid Beat write is rejected: ${target.reason}`);
