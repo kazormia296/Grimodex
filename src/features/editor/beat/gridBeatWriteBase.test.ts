@@ -400,7 +400,7 @@ describe("Grid の追加・編集の書込みの基点（W10a-1）", () => {
     expect(dbTexts()).toEqual(["A", "B", "C"]);
   });
 
-  it("R-16（並べ替え）：削除の書込みが拒まれ、書込みの間に並べ替えだけが入っていたら、並べ替えを残して消した行を戻す", async () => {
+  it("R-16b（並べ替え）：削除の書込みが拒まれ、書込みの間に並べ替えだけが入っていたら、並べ替えを残して消した行を戻す", async () => {
     setDb([beat("a", "A"), beat("b", "B"), beat("c", "C")]);
     await prepareUnplacedBeatsForGrid(SCENE);
     let finish!: () => void;
@@ -476,12 +476,12 @@ describe("Grid の追加・編集の書込みの基点（W10a-1）", () => {
 
   const a = beat("a", "A");
   it.each([
-    { name: "R-15：追加分の番号が DB と重なる", local: [a, beat("b", "手元")] },
-    { name: "R-16：手元に未保存の編集がある", local: [{ ...a, pov: "変更" }] },
-    { name: "R-17：手元に未保存の削除がある", local: [] },
-    { name: "R-18：追加分に番号が無い", local: [a, beat("", "手元")] },
+    { name: "表1：追加分の番号が DB と重なる", local: [a, beat("b", "手元")] },
+    { name: "表2：手元に未保存の編集がある", local: [{ ...a, pov: "変更" }] },
+    { name: "表3：手元に未保存の削除がある", local: [] },
+    { name: "表4：追加分に番号が無い", local: [a, beat("", "手元")] },
     {
-      name: "R-19：手元の追加分の番号が重なる",
+      name: "表5：手元の追加分の番号が重なる",
       local: [a, beat("g", "手元1"), beat("g", "手元2")],
     },
   ])("$name時は、別窓の変更と合わせず保存を拒む", async ({ local }) => {
