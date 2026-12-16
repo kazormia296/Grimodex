@@ -124,7 +124,12 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // （統合の指示どおり、測った分だけ。余りは足さない）。raw は上限の内側（3,892,909 B）で、変えない。
   // 増分は保存の経路の製品コードが初期 graph に入る分（assets は 192 のまま）。書込みの読みは静的のままにする。
   // CI は push 後に確かめ、超えたら超過分をまた足す。H2 の累計 3,486 B／28,000 B（問295）。
-  allowance: { rawBytes: 109_988, gzipBytes: 46_342 },
+  // H2 W10a-2b（拒まれた Grid の書込みの文：文の種類の対応表と理由の型）：手元の実測 gzip 1,241,545 B。
+  // 上限 1,241,542 B の超過分 3 B だけを allowance・absoluteMax の gzip に足す（統合の指示どおり、測った分だけ。余りは足さない）。
+  // raw は上限の内側（3,892,905 B）で、変えない。超過は、遅延 chunk の名前のハッシュ（gridBeatWriteNotice-*.js）が変わり、
+  // 起動時の入口が持つ参照の文字列の gzip が動いたため。初期 graph に新しい code は入らない（辞書は遅延 chunk にだけ入る）。
+  // H2 の累計 3,489 B／28,000 B（W10a-1b の 3,486 B に 3 B を足した）。CI は push 後に確かめ、超えたら超過分をまた足す。
+  allowance: { rawBytes: 109_988, gzipBytes: 46_345 },
   // raw は 4_250_000 から 700 byte だけ上げた。チャット入力の書きかけを session／project の
   // 削除と一緒に消す処理（chatInputDraftPurge.ts）が初期 graph の store に入るため
   // （実測 raw 4,249,993 → 4,250,669 で +676、gzip 1,342,871 → 1,343,227 で +356）。
@@ -170,7 +175,7 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // 上限は旧上限より raw 379,400／gzip 123,200 低い。allowance は raw 32,768 → 98,304、
   // gzip 16,384 → 36,864 に広げた。機能を足すたびに数百 byte ずつ上限を上げる運用を
   // やめるためで、広げても実効の上限（baseline＋allowance）は旧上限よりずっと低い。
-  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_241_542 },
+  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_241_545 },
 };
 // 既定フォント (Noto Serif JP / M PLUS 1) の CSS を含む。可変フォントに移行したため、
 // 従来の「japanese 全体を 1 face」から「約 120 の unicode-range slice」になり CSS は

@@ -17,6 +17,7 @@ import {
   prepareUnplacedBeatsForGrid,
   saveUnplacedBeatDraftFromGrid,
 } from "@/features/editor/beat/addUnplacedBeatFromGrid";
+import { withGridBeatWriteNotice } from "@/features/editor/beat/gridBeatWriteNotice";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
 import { cn } from "@/lib/utils";
@@ -102,7 +103,9 @@ function GridSceneCardImpl({
       if (!draft.beatId) {
         throw new Error(`Grid add Beat target is unavailable: ${scene.id}`);
       }
-      await saveUnplacedBeatDraftFromGrid(scene.id, draft.beatId, draft.text);
+      await withGridBeatWriteNotice(scene.id, () =>
+        saveUnplacedBeatDraftFromGrid(scene.id, draft.beatId, draft.text),
+      );
     },
     (left, right) => left.beatId === right.beatId && left.text === right.text,
   );

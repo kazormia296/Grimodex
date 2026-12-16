@@ -14,6 +14,7 @@ import {
   editUnplacedBeatFromGrid,
   loadBeatTextById,
 } from "@/features/editor/beat/editUnplacedBeatFromGrid";
+import { withGridBeatWriteNotice } from "@/features/editor/beat/gridBeatWriteNotice";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { getConfirmedGridBeat } from "@/features/editor/beat/unplacedBeatBasis";
 import { useGridStore } from "./gridStore";
@@ -459,7 +460,9 @@ function BeatListItem({
       if (!draftBeatId || !before) {
         throw new Error(`Grid Beat edit target is unavailable: ${sceneId}`);
       }
-      await editUnplacedBeatFromGrid(sceneId, draftBeatId, next, before);
+      await withGridBeatWriteNotice(sceneId, () =>
+        editUnplacedBeatFromGrid(sceneId, draftBeatId, next, before),
+      );
       // この編集が保存した行を、次の保存の基点にする。開いた時の行は、保存の後には古い（取消の保存が拒まれる）。
       // 基点は欄の間で共有されるので、保存の間に別の番号を開いていたら、その番号の基点を上書きしない。
       const confirmed = getConfirmedGridBeat(sceneId, draftBeatId);

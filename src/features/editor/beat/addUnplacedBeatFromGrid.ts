@@ -197,6 +197,61 @@ export function chooseGridBeatBase(
 }
 
 /**
+ * 拒まれた書込みの理由。書込みの経路の拒否（loadBeatOperationTarget・applyBeatOperation の rejectBeat）と、
+ * 版の基点が無い（stale-base）と、保存時の照合の失敗（target-changed）。
+ * 型で縛るので、経路に理由を足したら、ここと通知の対応表（gridBeatWriteNotice.ts）も直す。
+ */
+export type GridBeatWriteReason =
+  | "stale-base"
+  | "target-changed"
+  | "missing-scene"
+  | "not-scene"
+  | "archived"
+  | "missing-binding"
+  | "invalid-content"
+  | "invalid-beats"
+  | "invalid-operation"
+  | "placed"
+  | "duplicate"
+  | "missing"
+  | "id-conflict"
+  | "changed";
+
+/** 書込みが拒まれた時の例外。文言は従来どおり、理由（reason）を呼び手が取れる。原因（cause）があれば残す。 */
+export class GridBeatWriteRejected extends Error {
+  readonly reason: GridBeatWriteReason;
+
+  constructor(reason: GridBeatWriteReason, options?: { cause?: unknown }) {
+    super(`Grid Beat write is rejected: ${reason}`);
+    this.name = "GridBeatWriteRejected";
+    this.reason = reason;
+    if (options && "cause" in options) {
+      Object.defineProperty(this, "cause", {
+        configurable: true,
+        value: options.cause,
+      });
+    }
+  }
+}
+
+/**
+ * 保存の照合（場面の版・保存先）で拒まれた書込みの文言の印。tree の書込みが返す文言
+ * （domain_writes.rs の check_scene_beats_target）と同じ。
+ */
+const VERSION_MISMATCH_CODE = "TREE_NODE_VERSION_MISMATCH";
+
+/**
+ * 保存で版の照合が外れた時は、理由 target-changed の拒否にする（原因は cause に残す）。
+ * ほかの失敗は、そのまま返す。IPC の失敗は文言を変えない（IpcInvokeError も Error）。
+ */
+function asSaveRejection(error: unknown): unknown {
+  if (error instanceof Error && error.message.includes(VERSION_MISMATCH_CODE)) {
+    return new GridBeatWriteRejected("target-changed", { cause: error });
+  }
+  return error;
+}
+
+/**
  * Grid の追加・編集・削除を、DB の今の列に当てて書く（W10a-1）。
  * 手元の置き場は表示のために先に変え、書けなかった時はその行だけを戻す。
  */
@@ -209,7 +264,7 @@ export async function commitGridBeatChange(
   // 保存の途中の入力の扱いが master と変わる（試験の時間の前提が崩れる）。起動 JS の増分は予算で扱う。
   const target = await loadBeatOperationTarget(sceneId);
   if (target.status !== "loaded") {
-    throw new Error(`Grid Beat write is rejected: ${target.reason}`);
+    throw new GridBeatWriteRejected(target.reason);
   }
   const dbBeats = toInlineBeats(target.beats as unknown as UnplacedBeat[]);
   const dbDoc = JSON.stringify(dbBeats);
@@ -219,10 +274,10 @@ export async function commitGridBeatChange(
     getUnplacedBeatBasis(sceneId),
     dbBeats,
   );
-  if (!base) throw new Error("Grid Beat write is rejected: stale-base");
+  if (!base) throw new GridBeatWriteRejected("stale-base");
   const decided = applyBeatOperation(base, target.placedBeatIds, op);
   if (decided.status === "rejected") {
-    throw new Error(`Grid Beat write is rejected: ${decided.reason}`);
+    throw new GridBeatWriteRejected(decided.reason);
   }
   // applyBeatOperation は入力の行（読込みで形を確かめた行）と op の行をそのまま返すので、置き場の型として読む。
   const next =
@@ -256,7 +311,7 @@ export async function commitGridBeatChange(
         shownRow,
         listMarkWhenShown,
       );
-      throw error;
+      throw asSaveRejection(error);
     }
   }
 
