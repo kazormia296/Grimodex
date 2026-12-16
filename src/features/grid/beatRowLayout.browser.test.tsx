@@ -31,6 +31,8 @@ vi.mock("@/features/codex/useEnsureCodexTypeColors", () => ({
   useEnsureCodexTypeColors: vi.fn(),
 }));
 vi.mock("./readBeatRows", () => ({ readBeatRows: vi.fn() }));
+// 受け手は一つだけなので、この試験の受け手（registerBeatRowReceiver）を本番の受け手で置き換えない。
+vi.mock("./beatRowReceiver", () => ({ useBeatRowReceiver: vi.fn() }));
 
 const scene = makeNodeData({ id: "a" });
 const { id, projectId } = scene;
