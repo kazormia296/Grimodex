@@ -308,18 +308,19 @@ it("同じ番号の行が内容も同じで戻ると、厳格な終了処理で�
   expect(collectQuiescenceParticipantRecovery()).toEqual([]);
 });
 
-// 戻った行（内容が土台と違う、手元も DB も別窓）：拒まれ、外の変更を上書きしない。破棄で通る。
-it("同じ番号の行が内容を変えて戻ったら、土台と違うので拒まれ、外の変更を上書きしない（破棄で通る）", async () => {
+// 戻った行（内容が変わって戻った）：読込みが基点を新しい列にするので、開いた時の内容と DB の行が違い、changed で拒まれる。外の変更を上書きしない。破棄で通る。
+it("同じ番号の行が内容を変えて戻ったら、開いた時の内容と違うので changed で拒まれ、外の変更を上書きしない（破棄で通る）", async () => {
   const rows = rows0();
   const { save } = await openDirtyField(rows);
   const changed = [rows[0], beat("b2", "別窓")];
   dbBeats = changed;
   store.setBeats("s1", [rows[0]], "load");
   store.setBeats("s1", changed, "load");
+  recordUnplacedBeatBasis("s1", 1, beatDocOf(changed));
   const failed = await strictFailure();
   expect(failed).toBeInstanceOf(StrictQuiescenceError);
   expect(innerReasons(failed)).toEqual([
-    "Grid Beat write is rejected: stale-base",
+    "Grid Beat write is rejected: changed",
   ]);
   expect(save).not.toHaveBeenCalled();
   expect(store.getBeats("s1")).toEqual(changed);
@@ -332,20 +333,21 @@ it("同じ番号の行が内容を変えて戻ったら、土台と違うので�
   expect(store.getBeats("s1")).toEqual(changed);
 });
 
-// 背景の書込み（カードが外れる時）も、同じ照合で拒まれ、外の変更を上書きしない。
+// 背景の書込み（カードが外れる時）も、読込みの基点で同じ照合を受け、changed で拒まれて外の変更を上書きしない。
 it("内容を変えて戻った行のカードが外れる時の背景の書込みも、拒まれて上書きしない", async () => {
   const rows = rows0();
   const { view, save } = await openDirtyField(rows);
   const changed = [rows[0], beat("b2", "別窓")];
   dbBeats = changed;
   store.setBeats("s1", changed, "load");
+  recordUnplacedBeatBasis("s1", 1, beatDocOf(changed));
   await act(async () => {
     view.unmount();
   });
   const failed = await strictFailure();
   expect(failed).toBeInstanceOf(StrictQuiescenceError);
   expect(innerReasons(failed)).toEqual([
-    "Grid Beat write is rejected: stale-base",
+    "Grid Beat write is rejected: changed",
   ]);
   expect(save).not.toHaveBeenCalled();
   expect(store.getBeats("s1")).toEqual(changed);
