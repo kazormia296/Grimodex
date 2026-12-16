@@ -15,6 +15,15 @@ import {
 import { useChronicleEventTitles } from "./useChronicleEventTitles";
 import { ChronicleBulkApproveOutcomeNote } from "./ChronicleBulkApproveOutcomeNote";
 import { ChronicleReapproveOutcomeNote } from "./ChronicleReapproveOutcomeNote";
+import {
+  ChronicleSameBatchOutcomeNote,
+  type SameBatchOutcome,
+} from "./ChronicleSameBatchOutcomeNote";
+import {
+  sameAsBeforeEventId,
+  sameCandidateIds,
+  SAME_BATCH_TEXT,
+} from "./chronicleSameBatch";
 import { describeRemoval } from "./chronicleReapprovalText";
 import { orderProposalsForReview } from "./chronicleBulkApprovalReasons";
 import {
@@ -52,6 +61,7 @@ import {
 import { ensureChronicleActionResultTranslations } from "./chronicleActionResultText";
 import {
   approveAndApplyChronicleProposal,
+  getChronicleProposalActionTarget,
   recordChronicleProposalRejectionOrHold,
   resolveChronicleProposalCandidates,
   resolveChronicleProposalDuplicate,
@@ -96,6 +106,21 @@ type CardFeedback = {
   result: ChronicleProposalActionResult;
   action: CardAction;
 };
+
+/**
+ * One target of "前と同じ扱いにする" (U4d): what the count saw, and the action the
+ * card itself would send for it. The re-read before each write compares against these.
+ */
+interface SameBatchItem {
+  readonly proposalId: string;
+  readonly ref: ChronicleProposalActionRef;
+  readonly eventId: string;
+  readonly hintIds: readonly string[];
+  readonly action: Extract<
+    CardAction,
+    { kind: "resolve" | "resolve-candidates" }
+  >;
+}
 
 /** A proposal whose candidate rows can show: not applied and not already satisfied. */
 function isOpenProposal(proposal: ChronicleReviewProposal): boolean {
@@ -306,6 +331,80 @@ export function ChronicleProposalReview({
     });
   const [bulkOutcome, setBulkOutcome] =
     useState<ChronicleBulkApproveOutcome | null>(null);
+  const [sameOutcome, setSameOutcome] = useState<SameBatchOutcome | null>(null);
+  // U4d: the "前と同じ扱いにする" targets. The count, the press and the re-read use
+  // this one list, so the number shown is the number that can be written (問383).
+  // A card whose last result for this proposal is stale or failed is not a target until it
+  // is reloaded or answered again.
+  const sameBatchItems = useMemo((): readonly SameBatchItem[] => {
+    if (!boundToStore || !storeProjection) return [];
+    const { projectId, runId, proposalSetId } = storeProjection;
+    if (!proposalSetId) return [];
+    return displayProposals.flatMap((proposal): SameBatchItem[] => {
+      const revisionId = proposal.revisionId;
+      if (!revisionId || !isOpenProposal(proposal)) return [];
+      const previous = cards?.get(proposal.proposalId)?.result;
+      const matches = previous?.ref.revisionId === revisionId;
+      const result: ChronicleProposalActionResult | undefined =
+        previous?.kind === "failed" && previous.retry !== "reload" && !matches
+          ? { kind: "stale", ref: previous.ref }
+          : previous;
+      const duplicate =
+        result?.kind === "duplicate-review-required" && matches ? result : null;
+      if (result?.kind === "stale" || result?.kind === "failed") return [];
+      const rows = candidateRowsFor(proposal, eventTitles);
+      const eventId = sameAsBeforeEventId({
+        unapplied: proposal.application === null,
+        currentChoice: proposal.probableDuplicateChoice,
+        candidates: proposal.existingEvents ?? [],
+      });
+      if (eventId === null || !rows.some((row) => row.eventId === eventId)) {
+        return [];
+      }
+      const ref = {
+        projectId,
+        runId,
+        proposalSetId,
+        proposalId: proposal.proposalId,
+        revisionId,
+      };
+      const candidateEventIds = rows.map((row) => row.eventId);
+      // The entry the card uses: a title-matched card answers with its duplicate
+      // origin, a candidates-only card with its own origin (see the card's choice()).
+      const titleMatched =
+        proposal.match.status === "probable-duplicate" || duplicate !== null;
+      const action: SameBatchItem["action"] = titleMatched
+        ? {
+            kind: "resolve",
+            choice: "skip-as-same",
+            candidateEventIds,
+            existingEventId: eventId,
+            review: duplicate ?? {
+              kind: "duplicate-review-required",
+              origin: "review",
+              ref,
+              applied: false,
+              approvalRecorded: proposal.status === "approved",
+            },
+          }
+        : {
+            kind: "resolve-candidates",
+            ref,
+            choice: "skip-as-same",
+            candidateEventIds,
+            existingEventId: eventId,
+          };
+      return [
+        {
+          proposalId: proposal.proposalId,
+          ref,
+          eventId,
+          hintIds: (proposal.existingEvents ?? []).map((hint) => hint.eventId),
+          action,
+        },
+      ];
+    });
+  }, [boundToStore, storeProjection, displayProposals, cards, eventTitles]);
   const [batch, setBatch] = useState<ChronicleBatchStatus | null>(null);
   const stopRequested = useRef(false);
   const [stopping, setStopping] = useState(false);
@@ -674,6 +773,91 @@ export function ChronicleProposalReview({
     });
   };
 
+  /**
+   * One target, read again and written only when it is still the one that was counted:
+   * the same candidate numbers and the same "same as before" event. Otherwise nothing is
+   * written and the target counts as changed since loading.
+   */
+  const answerSameItem = async (
+    item: SameBatchItem,
+  ): Promise<ChronicleProposalActionResult> => {
+    try {
+      const loaded = await getChronicleProposalActionTarget(item.ref);
+      if (loaded.kind !== "target") return loaded;
+      const { proposal } = loaded.target;
+      const latest = proposal.latestDecision;
+      const currentChoice =
+        latest &&
+        latest.proposalId === item.ref.proposalId &&
+        latest.revisionId === item.ref.revisionId
+          ? latest.decisionJson?.probableDuplicateChoice
+          : null;
+      const hints = proposal.existingEvents ?? [];
+      const eventId = sameAsBeforeEventId({
+        unapplied: proposal.application === null,
+        currentChoice: typeof currentChoice === "string" ? currentChoice : null,
+        candidates: hints,
+      });
+      if (
+        eventId !== item.eventId ||
+        !sameCandidateIds(
+          hints.map((hint) => hint.eventId),
+          item.hintIds,
+        )
+      ) {
+        return { kind: "stale", ref: item.ref };
+      }
+      // Awaited inside the try, so a rejected write reaches the catch as a failed result
+      // (the same as handleCardAction) instead of stopping the batch.
+      return await (item.action.kind === "resolve"
+        ? duplicateAnswer(item.action)
+        : candidatesAnswer(item.action));
+    } catch {
+      return {
+        kind: "failed",
+        ref: item.ref,
+        stage: "target",
+        code: "UNKNOWN",
+        applied: "unknown",
+        approvalRecorded: "unknown",
+        retry: "reload",
+        evidenceChanged: false,
+        changedSceneIds: [],
+      };
+    }
+  };
+
+  /**
+   * "前と同じ扱いにする" (U4d): one press writes the counted targets one by one under
+   * one review lock, through the same per-proposal entries the cards use, then reads
+   * the list once. Each result goes to its card as a card result would.
+   */
+  const handleSameBatch = (items: readonly SameBatchItem[]) => {
+    if (!storeProjection || items.length === 0) return;
+    const { runId } = storeProjection;
+    void runPersist(async (canReport, isCurrent) => {
+      setBulkOutcome(null);
+      setSameOutcome(null);
+      const counts = { written: 0, stale: 0, failed: 0 };
+      for (const item of items) {
+        if (!isCurrent()) return;
+        // The screen is gone: write no more (the approved batch stops the same way).
+        // The last re-read below still runs while the project is the same.
+        if (!canReport()) break;
+        const result = await answerSameItem(item);
+        if (result.kind === "decision-recorded") counts.written += 1;
+        else if (result.kind === "failed") counts.failed += 1;
+        else counts.stale += 1;
+        if (canReport())
+          rememberResult(item.proposalId, { result, action: item.action });
+      }
+      if (!isCurrent()) return;
+      const refreshed = await refreshChronicleReview(isCurrent);
+      if (!canReport()) return;
+      setSameOutcome({ runId, ...counts, refreshed: refreshed !== "failed" });
+    });
+  };
+
   const review = (
     <div
       className="grid min-h-[220px] grid-cols-1 gap-2 overflow-hidden rounded border border-border md:grid-cols-[minmax(180px,38%)_1fr]"
@@ -764,6 +948,41 @@ export function ChronicleProposalReview({
               {t("chronicle.actionResult.batch.approveDescription")}
             </p>
           )}
+          {boundToStore && (
+            <div className="flex flex-col gap-1">
+              <button
+                type="button"
+                className="self-start rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={sameBatchItems.length === 0 || reviewControlsDisabled}
+                onClick={() => handleSameBatch(sameBatchItems)}
+                data-testid="chronicle-same-batch"
+              >
+                {t(
+                  "chronicle.extract.sameBatch.button",
+                  SAME_BATCH_TEXT.button,
+                  {
+                    count: sameBatchItems.length,
+                  },
+                )}
+              </button>
+              {sameBatchItems.length > 0 && (
+                <p
+                  className="text-[10px] leading-snug text-muted-foreground"
+                  data-testid="chronicle-same-batch-description"
+                >
+                  {t(
+                    "chronicle.extract.sameBatch.description",
+                    SAME_BATCH_TEXT.description,
+                  )}
+                </p>
+              )}
+            </div>
+          )}
+          {boundToStore &&
+            sameOutcome !== null &&
+            sameOutcome.runId === storeProjection?.runId && (
+              <ChronicleSameBatchOutcomeNote outcome={sameOutcome} />
+            )}
           {boundToStore &&
             bulkOutcome &&
             bulkOutcome.runId === storeProjection?.runId && (
