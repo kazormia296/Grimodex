@@ -488,10 +488,40 @@ fn phase_patch_plan(phase_id: &str, base_version: i64) -> (Database, PrepareComm
     (db, plan)
 }
 
+fn phase_patch_plan_moved_after_seed(base_version: i64) -> (Database, PrepareCommitPayload) {
+    let db = migrated_db();
+    enable_manual_apply(&db);
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO projects (id, title) VALUES ('project-2', 'P2');
+             INSERT INTO codex_entries (id, project_id) VALUES ('entry-2', 'project-1');
+             INSERT INTO codex_entry_phases (id, entry_id, version, label)
+             VALUES ('phase-2', 'entry-2', 5, 'B');",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let kind = "codex.phase.patch";
+    let patch = json!({
+        "phaseId": "phase-2", "baseVersion": base_version, "label": "D", "detailOverrides": []
+    });
+    let pairs = seed_approved_proposals(&db, "run-1", "set-1", &[(kind, patch.clone())]);
+    db.execute(
+        "UPDATE codex_entries SET project_id = 'project-2' WHERE id = 'entry-2'",
+        &[],
+        "run",
+    )
+    .unwrap();
+    let (proposal, revision) = pairs.into_iter().next().unwrap();
+    let ops = vec![(proposal, revision, kind.into(), patch)];
+    let plan = build_prepare("req-1", "digest-1", "set-1", "run-1", ops, vec![]);
+    (db, plan)
+}
+
 #[test]
 fn phase_patch_outside_entry_project_reports_missing_phase() {
     let errors = [5, 4].map(|version| {
-        let (db, plan) = phase_patch_plan("phase-2", version);
+        let (db, plan) = phase_patch_plan_moved_after_seed(version);
         narrative_extraction::narrative_extraction_prepare_commit(&db, plan)
             .err()
             .map(|err| err.to_string())
