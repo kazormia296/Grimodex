@@ -30,6 +30,7 @@ import type {
   SceneProposalPage,
 } from "@/application/narrative-extraction/nativeApi";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { SAME_BATCH_TEXT } from "@/features/chronicle/chronicleSameBatch";
 import type {
   ChronicleProposalActionRef,
   ChronicleProposalActionResult,
@@ -67,14 +68,17 @@ vi.mock(
     }),
   }),
 );
+// The target read of the "same as before" count. Its default has no candidate; a test may replace it.
+const defaultTargetRead = async () => ({
+  kind: "target",
+  target: { proposal: { existingEvents: [] } },
+});
+let targetRead: (...args: unknown[]) => Promise<unknown> = defaultTargetRead;
 vi.mock("@/features/chronicle/extraction/chronicleProposalActions", () => ({
   approveAndApplyChronicleProposal: (ref: ChronicleProposalActionRef) =>
     approve(ref),
   recordChronicleProposalRejectionOrHold: vi.fn(),
-  getChronicleProposalActionTarget: async () => ({
-    kind: "target",
-    target: { proposal: { existingEvents: [] } },
-  }),
+  getChronicleProposalActionTarget: (...args: unknown[]) => targetRead(...args),
   retryChronicleProposalApply: (ref: ChronicleProposalActionRef) => apply(ref),
   getChronicleProposalApplyOrder: vi.fn(async () => ({
     createdAt: "2026-12-06",
@@ -90,11 +94,29 @@ vi.mock("@/features/chronicle/api", () => ({
   listEvents: (...args: unknown[]) => listEvents(...args),
 }));
 
+// The "same as before" count reads the list too. The focus test counts the list's own reads, so
+// it switches the count off (the count then reads nothing) and the two cannot race.
+let countReadsOn = true;
+vi.mock("./sceneSameBatch", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./sceneSameBatch")>();
+  return {
+    ...actual,
+    readSceneSameTargets: (
+      ...args: Parameters<typeof actual.readSceneSameTargets>
+    ) =>
+      countReadsOn
+        ? actual.readSceneSameTargets(...args)
+        : Promise.resolve({ kind: "unavailable" as const }),
+  };
+});
+
 beforeEach(() => {
+  countReadsOn = true;
   list.mockReset();
   listEvents.mockReset();
   approve.mockReset();
   apply.mockReset();
+  targetRead = defaultTargetRead;
   publishCurrentProjectId("proj");
   setCurrentWorkspaceIdentity({ path: "/workspace", openRevision: 1 });
 });
@@ -177,6 +199,7 @@ it("keeps focus on the expanded heading when opened with Enter", async () => {
 });
 
 it("keeps the same card focused after a keyboard action removes its button", async () => {
+  countReadsOn = false;
   const user = userEvent.setup();
   list.mockResolvedValueOnce(PAGE).mockResolvedValue({
     ...PAGE,
@@ -457,4 +480,60 @@ describe("SceneInterpretationSection — 年表の候補の行の収まり（U4a
       expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth + 1);
     },
   );
+});
+
+describe("SceneInterpretationSection — 前と同じ扱いにする（U4d、場面の節）", () => {
+  const same = (eventId: string) => ({ eventId, reasons: ["previously-same"] });
+  const sameItem = (proposalId: string, eventId: string) =>
+    ({
+      ...longItem(proposalId),
+      rejectedBy: null,
+      removedVia: null,
+      rejectedAt: null,
+      reapproval: { available: false, reason: null },
+      existingEvents: [same(eventId)],
+    }) as unknown as SceneProposalItem;
+
+  it("shows the button with its count once the whole list is read", async () => {
+    const twoSame: SceneProposalPage = {
+      items: [sameItem("q1", "e1"), sameItem("q2", "e2")],
+      nextCursor: null,
+      limit: 20,
+    };
+    list.mockResolvedValue(twoSame);
+    listEvents.mockResolvedValue([
+      { id: "e1", title: "転校の日" },
+      { id: "e2", title: "教室の朝" },
+    ]);
+    targetRead = async (ref: unknown) => {
+      const { proposalId } = ref as { proposalId: string };
+      return {
+        kind: "target",
+        target: {
+          proposal: {
+            proposalId,
+            revisionId: `${proposalId}-r`,
+            application: null,
+            latestDecision: null,
+            existingEvents: [same(proposalId === "q1" ? "e1" : "e2")],
+          },
+        },
+      };
+    };
+    const user = userEvent.setup();
+    render(
+      <SceneInterpretationSection
+        projectId="proj"
+        sceneId="s1"
+        sceneTitleOf={sceneTitleOf}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /この場面の解釈/ }));
+
+    const button = await screen.findByRole("button", {
+      name: "前と同じ扱いにする（2件）",
+    });
+    expect(button).toBeEnabled();
+    expect(screen.getByText(SAME_BATCH_TEXT.description)).toBeVisible();
+  });
 });

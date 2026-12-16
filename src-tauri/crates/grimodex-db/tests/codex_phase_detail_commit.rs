@@ -488,10 +488,40 @@ fn phase_patch_plan(phase_id: &str, base_version: i64) -> (Database, PrepareComm
     (db, plan)
 }
 
+fn phase_patch_plan_moved_after_seed(base_version: i64) -> (Database, PrepareCommitPayload) {
+    let db = migrated_db();
+    enable_manual_apply(&db);
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO projects (id, title) VALUES ('project-2', 'P2');
+             INSERT INTO codex_entries (id, project_id) VALUES ('entry-2', 'project-1');
+             INSERT INTO codex_entry_phases (id, entry_id, version, label)
+             VALUES ('phase-2', 'entry-2', 5, 'B');",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let kind = "codex.phase.patch";
+    let patch = json!({
+        "phaseId": "phase-2", "baseVersion": base_version, "label": "D", "detailOverrides": []
+    });
+    let pairs = seed_approved_proposals(&db, "run-1", "set-1", &[(kind, patch.clone())]);
+    db.execute(
+        "UPDATE codex_entries SET project_id = 'project-2' WHERE id = 'entry-2'",
+        &[],
+        "run",
+    )
+    .unwrap();
+    let (proposal, revision) = pairs.into_iter().next().unwrap();
+    let ops = vec![(proposal, revision, kind.into(), patch)];
+    let plan = build_prepare("req-1", "digest-1", "set-1", "run-1", ops, vec![]);
+    (db, plan)
+}
+
 #[test]
 fn phase_patch_outside_entry_project_reports_missing_phase() {
     let errors = [5, 4].map(|version| {
-        let (db, plan) = phase_patch_plan("phase-2", version);
+        let (db, plan) = phase_patch_plan_moved_after_seed(version);
         narrative_extraction::narrative_extraction_prepare_commit(&db, plan)
             .err()
             .map(|err| err.to_string())
@@ -547,6 +577,146 @@ fn phase_patch_inside_entry_project_keeps_version_conflict_text() {
         err.to_string(),
         "NEX_PHASE_VERSION_MISMATCH: phase 'phase-1' expected version 2, found 3"
     );
+}
+
+fn undo_phase_error(db: &Database, applied: &Value) -> String {
+    let state = || {
+        [
+            "SELECT * FROM codex_entry_phases ORDER BY id",
+            "SELECT * FROM narrative_commit_journals ORDER BY id",
+            "SELECT * FROM narrative_apply_commits ORDER BY id",
+            "SELECT * FROM editor_stickies ORDER BY id",
+        ]
+        .map(|sql| db.execute(sql, &[], "all").unwrap())
+    };
+    let before = state();
+    let commit_id = applied["commitId"].as_str().unwrap();
+    let err = narrative_extraction::narrative_extraction_undo_commit(
+        db,
+        replay_payload(commit_id, "undo-phase-check"),
+    )
+    .unwrap_err();
+    assert_eq!(state(), before);
+    err.to_string()
+}
+
+fn move_phase_entry(db: &Database) {
+    db.execute(
+        "UPDATE codex_entries SET project_id = 'project-2' WHERE id = 'entry-1'",
+        &[],
+        "run",
+    )
+    .unwrap();
+}
+
+fn undo_missing_phase_error() -> String {
+    let (db, plan) = phase_patch_plan("phase-1", 3);
+    let applied = prepare_and_apply(&db, plan);
+    db.execute(
+        "DELETE FROM codex_entry_phases WHERE id = 'phase-1'",
+        &[],
+        "run",
+    )
+    .unwrap();
+    undo_phase_error(&db, &applied)
+}
+
+#[test]
+fn undo_phase_check_scoped_to_entry_project_matches_missing_phase() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let (db, plan) = phase_patch_plan("phase-1", 3);
+    let applied = prepare_and_apply(&db, plan);
+    move_phase_entry(&db);
+    // 復元時にも同じエラーになるため、前検査の後の詳細の読み取りを拒んで区別する。
+    db.with_conn_mut(|conn| {
+        conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name: "codex_phase_detail_overrides",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(undo_phase_error(&db, &applied), undo_missing_phase_error());
+}
+
+#[test]
+fn undo_phase_check_missing_phase_reports_not_found() {
+    assert_eq!(undo_missing_phase_error(), "Query returned no rows");
+}
+
+#[test]
+fn undo_phase_check_scoped_to_entry_project_matches_moved_version() {
+    let (db, plan) = phase_patch_plan("phase-1", 3);
+    let applied = prepare_and_apply(&db, plan);
+    db.execute(
+        "UPDATE codex_entry_phases SET version = version + 1 WHERE id = 'phase-1'",
+        &[],
+        "run",
+    )
+    .unwrap();
+    move_phase_entry(&db);
+    assert_eq!(undo_phase_error(&db, &applied), undo_missing_phase_error());
+}
+
+#[test]
+fn undo_phase_check_scoped_to_entry_project_matches_created_with_dependents() {
+    let [moved, missing] = [false, true].map(|delete_phase| {
+        let db = migrated_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, title) VALUES ('project-2', 'P2');
+                 INSERT INTO codex_entries (id, project_id) VALUES ('entry-1', 'project-1');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let kind = "codex.phase.create";
+        let create = json!({
+            "phaseId": "phase-1", "entryId": "entry-1", "label": "A", "detailOverrides": []
+        });
+        let pairs = seed_approved_proposals(&db, "run-1", "set-1", &[(kind, create.clone())]);
+        let (proposal, revision) = pairs.into_iter().next().unwrap();
+        let ops = vec![(proposal, revision, kind.into(), create)];
+        let plan = build_prepare("req-1", "digest-1", "set-1", "run-1", ops, vec![]);
+        let applied = prepare_and_apply(&db, plan);
+        db.execute(
+            "INSERT INTO editor_stickies (id, project_id, document_key, codex_entry_id, phase_id)
+             VALUES ('sticky-1', 'project-1', 'codex:entry-1', 'entry-1', 'phase-1')",
+            &[],
+            "run",
+        )
+        .unwrap();
+        if delete_phase {
+            // 比較用の付箋を連動削除せず、時期だけを消す。
+            db.with_conn(|conn| {
+                conn.execute_batch(
+                    "PRAGMA FOREIGN_KEYS = OFF;
+                     DELETE FROM codex_entry_phases WHERE id = 'phase-1';
+                     PRAGMA FOREIGN_KEYS = ON;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(phase_rows(&db, "phase-1"), 0);
+        } else {
+            move_phase_entry(&db);
+        }
+        let stickies = db
+            .execute(
+                "SELECT id FROM editor_stickies WHERE phase_id = 'phase-1'",
+                &[],
+                "all",
+            )
+            .unwrap();
+        assert_eq!(stickies.len(), 1);
+        undo_phase_error(&db, &applied)
+    });
+    assert_eq!(moved, missing);
+    assert!(!moved.contains("NEX_UNDO_EXTERNAL_DEPENDENCY"));
 }
 
 #[test]

@@ -47,7 +47,21 @@ import {
   proseStaging,
   treeNodes,
 } from "@/db/schema";
+import {
+  resetAutoAcceptProseConsumerForTest,
+  setupAutoAcceptProseConsumer,
+} from "@/features/agent-writes/autoAcceptFeed";
+import {
+  isAutoAcceptEnabled,
+  isAutoApplyUnapplied,
+  setAutoApplyUnapplied,
+} from "@/features/agent-writes/autoAcceptGate";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
+import {
+  processExternalEventsForTest,
+  setProseProposalHandler,
+  stopExternalWriteFeed,
+} from "@/features/concurrency/externalWriteFeed";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { clearAllUnplacedBeatBases } from "@/features/editor/beat/unplacedBeatBasis";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
@@ -62,6 +76,7 @@ import {
 } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { LinearSceneBlock } from "@/features/editor/LinearSceneBlock";
+import { getSplitSceneEditors } from "@/features/editor/inlineAi/editorDocumentRegistry";
 import { getInlineAiCommands } from "@/features/editor/inlineAi/inlineAiCommands";
 import { assertInlineAiPromptCanSend } from "@/features/editor/inlineAi/inlineAiPhaseBody";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
@@ -177,6 +192,7 @@ let context: ReturnType<typeof latch> | undefined;
 let write: ReturnType<typeof latch> | undefined;
 let failWrite: boolean;
 let beatRead: ReturnType<typeof latch> | undefined;
+let proposalRead: ReturnType<typeof latch> | undefined;
 const beatReads = vi.fn();
 const beatWrites = vi.fn();
 const proseDecisions = vi.fn();
@@ -197,6 +213,14 @@ async function invoke(
 ) {
   if (command === "open_workspace") return openWorkspace();
   if (command === "db_execute") {
+    if (
+      proposalRead &&
+      args.sql?.includes('from "prose_staging"') &&
+      args.params?.includes(scene.id)
+    ) {
+      proposalRead.entered();
+      if (proposalRead.entered.mock.calls.length === 2) await proposalRead.wait;
+    }
     if (
       args.sql?.includes('"unplaced_beats_doc"') &&
       args.params?.includes(scene.id)
@@ -437,6 +461,8 @@ afterEach(async () => {
     context?.release();
     beatRead?.release();
     beatRead = undefined;
+    proposalRead?.release();
+    proposalRead = undefined;
     write?.release();
     staging().clear();
     ai().reset();
@@ -1420,24 +1446,39 @@ it("Linear 二場面: A 実行中の B のコマンド・パレット送信と A
   expect(ai().sessionId).toBeNull();
 });
 
-async function showProposal(mode = "insert") {
+function storeProposal(
+  mode: "insert" | "append" | "replace",
+  stagingId = "p",
+  time = createdAt,
+) {
+  const proposal = {
+    mode,
+    text: "_",
+    replaceFrom: 2,
+    replaceTo: 3,
+  };
+  insert(proseStaging, {
+    id: stagingId,
+    projectId,
+    sceneId: scene.id,
+    baseVersion: 0,
+    status: "proposed",
+    createdAt: time,
+    proposedContent: JSON.stringify(proposal),
+  });
+  return { ...proposal, stagingId, sceneId: scene.id };
+}
+
+async function requestProposal(mode: "insert" | "replace") {
   act(() => {
     body()!.commands.setTextSelection(1);
   });
-  insert(proseStaging, {
-    id: "p",
-    projectId,
-    sceneId: scene.id,
-    status: "proposed",
-    createdAt,
-    proposedContent: JSON.stringify({
-      mode,
-      text: "_",
-      replaceFrom: 2,
-      replaceTo: 3,
-    }),
-  });
+  storeProposal(mode);
   await act(async () => staging().requestResurface(scene.id));
+}
+
+async function showProposal(mode: "insert" | "replace" = "insert") {
+  await requestProposal(mode);
   expect(ai().status).toBe("diffShown");
   expect(ai().activeEditor).toBe(body());
   expect(ai().stagingId).toBe("p");
@@ -1446,7 +1487,7 @@ async function showProposal(mode = "insert") {
   return body()!.view.dom;
 }
 
-it.each(["insert", "replace"])(
+it.each(["insert", "replace"] as const)(
   "中央の専用提案 %s: 差分の表示中もクリックで本文にフォーカスできる",
   async (mode) => {
     await open();
@@ -1458,23 +1499,194 @@ it.each(["insert", "replace"])(
   },
 );
 
-it.each(["insert", "replace"])(
-  "中央の専用提案 %s: Grid 入力中でも tryShow で一度だけ表示",
+function expectUnshown(text = "Seed", saved = doc(text)) {
+  expect(starts).not.toHaveBeenCalled();
+  expect(ai().status).toBe("idle");
+  expect(body()?.getText()).toBe(text);
+  expect(proseDecisions).not.toHaveBeenCalled();
+  expect(
+    db.exec(
+      "SELECT t.content, p.status FROM tree_nodes t JOIN prose_staging p ON t.id = p.scene_id WHERE p.id = 'p'",
+    )[0].values,
+  ).toEqual([[saved, "proposed"]]);
+}
+
+it.each(["insert", "replace"] as const)(
+  "中央の専用提案 %s: Grid 入力中は pending に残し、開き直すまで表示しない",
   async (mode) => {
-    await open();
+    const center = await open();
     const { input, change, cancel } = await add();
     change();
-    await showProposal(mode);
+    await requestProposal(mode);
     expect(input.value).toBe("new");
-    expect(staging().pending).toBeNull();
+    expect(isGridBeatPending(scene.id)).toBe(true);
+    expect(staging().pending?.stagingId).toBe("p");
+    expectUnshown();
     expect(toast.info).not.toHaveBeenCalledWith(
       i18next.t("inlineAi.gridBeatPending"),
     );
     cancel();
-    expect(starts).toHaveBeenCalledExactlyOnceWith(encodeDocumentKey(key));
+    expect(isGridBeatPending(scene.id)).toBe(false);
+    await act(async () => {
+      body()!.commands.setTextSelection(2);
+      staging().enqueue({ ...staging().pending! });
+      staging().requestResurface(scene.id);
+    });
+    expectUnshown();
+    expect(staging().pending?.stagingId).toBe("p");
+    expect(isAutoApplyUnapplied("p")).toBe(false);
     expect(streams).toHaveLength(0);
+    center.unmount();
+    render(<EditorFrame />);
+    await until(() => ai().status === "diffShown");
+    expect(ai().stagingId).toBe("p");
+    expect(ai().mode).toBe(mode);
+    expect(staging().pending).toBeNull();
   },
 );
+
+it.each(["事前保存", "分割準備"])(
+  "中央の専用提案: %s中に Grid 入力が始まっても見送る",
+  async (when) => {
+    await open();
+    const grid = await add();
+    if (when === "事前保存") {
+      act(() => {
+        body()!.commands.insertContentAt(1, "z");
+      });
+      write = latch();
+    } else {
+      render(<EditorFrame />);
+      await until(
+        () => getSplitSceneEditors(encodeDocumentKey(key)).length === 2,
+      );
+    }
+    const text = write ? "zSeed" : "Seed";
+    const saved = write ? JSON.stringify(body()!.getJSON()) : doc(text);
+    const p = storeProposal("replace");
+    act(() => staging().enqueue(p));
+    if (write) await until(() => write?.entered.mock.calls.length);
+    expect(staging().pending).toBe(p);
+    grid.change();
+    await act(async () => write?.release());
+    expect(isGridBeatPending(scene.id)).toBe(true);
+    expectUnshown(text, saved);
+    grid.cancel();
+    await act(async () => {
+      body()!.commands.setTextSelection(2);
+    });
+    expectUnshown(text, saved);
+    expect(staging().pending).toBe(p);
+  },
+);
+
+async function holdFinalRead() {
+  const read = latch();
+  proposalRead = read;
+  act(() => staging().requestResurface(scene.id));
+  await until(() => read.entered.mock.calls.length === 2);
+  return read;
+}
+
+function enqueueOtherAppend(sceneId: string) {
+  const q = { sceneId, stagingId: "q", mode: "append", text: "Q" } as const;
+  act(() => staging().enqueue(q));
+  expect(staging().pending).toBe(q);
+  return q;
+}
+
+it.each(["入力中", "見送り後に取消"])(
+  "中央の専用提案: Grid %s、遅い DB 照合で別場面の追記を上書きしない",
+  async (order) => {
+    const other = seedOtherScene();
+    await open();
+    const grid = await add();
+    grid.change();
+    const p = storeProposal("insert");
+    const read = await holdFinalRead();
+    if (order === "見送り後に取消") {
+      act(() => staging().enqueue(p));
+      expect(staging().pending).toBe(p);
+      grid.cancel();
+    }
+    const q = enqueueOtherAppend(other.id);
+    await act(async () => read.release());
+    expect(staging().pending).toBe(q);
+    expectUnshown();
+    expect(isAutoApplyUnapplied("p")).toBe(false);
+    if (order === "入力中") grid.cancel();
+  },
+);
+
+async function enableAutoAccept() {
+  act(() =>
+    useSettingsStore.getState().set("ai.autoAcceptBodyProposals", "true"),
+  );
+  expect(await isAutoAcceptEnabled(projectId)).toBe(true);
+}
+
+it("Grid なし: 自動反映の最終照合中に別場面の提案が入る場合の表示を照合する", async () => {
+  const other = seedOtherScene();
+  await open();
+  await enableAutoAccept();
+  storeProposal("append");
+  setAutoApplyUnapplied("p", true);
+  try {
+    const read = await holdFinalRead();
+    enqueueOtherAppend(other.id);
+    await act(async () => read.release());
+    await until(() => ai().stagingId === "p");
+    expect(body()?.getText()).toBe("Seed\n\n_");
+    expect(staging().pending).toBeNull();
+  } finally {
+    setAutoApplyUnapplied("p", false);
+  }
+});
+
+it("Grid 入力中: 外部提案の通知と、同じ場面の後から届いた追記の扱いを照合する", async () => {
+  await open();
+  await enableAutoAccept();
+  const grid = await add();
+  grid.change();
+  const r = storeProposal("insert", "r", "2025-12-31T00:00:00.000Z");
+  const p = storeProposal("append");
+  act(() => staging().enqueue(p));
+  expect(staging().pending).toBe(p);
+  setupAutoAcceptProseConsumer();
+  try {
+    await act(() =>
+      processExternalEventsForTest(
+        [
+          {
+            id: 1,
+            eventUid: "proposal",
+            projectId,
+            sceneId: scene.id,
+            domain: "prose",
+            opType: "prose.propose",
+            entityType: "prose_staging",
+            entityId: r.stagingId,
+            payload: "{}",
+            sessionId: "external",
+            sequence: 1,
+            timestamp: Date.now(),
+            prevHash: "0",
+            hash: "1",
+          },
+        ],
+        projectId,
+      ),
+    );
+    expectUnshown();
+    expect(staging().pending?.stagingId).toBe("r");
+    expect(isAutoApplyUnapplied("p")).toBe(false);
+  } finally {
+    stopExternalWriteFeed();
+    setProseProposalHandler(null);
+    resetAutoAcceptProseConsumerForTest();
+    grid.cancel();
+  }
+});
 
 describe("中央の専用提案のキー", () => {
   function expectUndecided() {

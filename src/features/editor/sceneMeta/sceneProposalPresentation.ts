@@ -239,6 +239,9 @@ export type SceneCardAction =
       readonly kind: "resolve";
       readonly review: DuplicateReview;
       readonly choice: ProbableDuplicateChoice;
+      /** With one row on screen, 「同じ」 sends that row's number (both fields); otherwise neither. */
+      readonly candidateEventIds?: readonly string[];
+      readonly existingEventId?: string;
     }
   | {
       /** U4c: an answer to the candidate rows; the numbers are the rows on screen. */
@@ -282,16 +285,90 @@ export function currentSceneCardResult(
   return result;
 }
 
-function duplicateButtons(review: DuplicateReview): SceneCardButton[] {
+/** One chronicle event the card shows as a row, with its title. */
+export interface SceneCandidateRow {
+  readonly hint: ChronicleEventHint;
+  readonly title: string;
+}
+
+/**
+ * The rows the card shows: the existing events whose titles are known, in Native's order.
+ * SceneEventCandidates draws these, and the duplicate choices take their numbers from
+ * them, so every number sent is a row on screen.
+ */
+export function sceneCandidateRows(
+  item: SceneProposalItem,
+  titles: ReadonlyMap<string, string> | null,
+): readonly SceneCandidateRow[] {
+  if (item.chronicleState !== "not-applied") return [];
+  return sceneCandidateRowsOf(item.existingEvents, titles);
+}
+
+/** The rows of some chronicle events: the ones whose titles are known. */
+export function sceneCandidateRowsOf(
+  hints: readonly ChronicleEventHint[],
+  titles: ReadonlyMap<string, string> | null,
+): readonly SceneCandidateRow[] {
+  if (!titles) return [];
+  return hints.flatMap((hint) => {
+    const title = titles.get(hint.eventId);
+    return title === undefined ? [] : [{ hint, title }];
+  });
+}
+
+/**
+ * U4c: the answers to the candidate rows show only where the card asks no
+ * question of its own (its duplicate choices, a reload) and still acts on the
+ * item. The states where the card offers no action get no answer either.
+ */
+export function candidateAnswersOpen(
+  item: SceneProposalItem,
+  entry: SceneCardResult | undefined,
+) {
+  if (
+    item.rejectedBy === "event-removed" ||
+    item.reapproval.available ||
+    item.reviewState === "other"
+  )
+    return false;
+  const result = entry && currentSceneCardResult(item, entry.result);
+  if (result?.kind === "stale" || result?.kind === "duplicate-review-required")
+    return false;
+  if (result?.kind === "failed") {
+    if (result.retry === "reload") return false;
+    // A failed duplicate choice of the card shows its own three choices.
+    if (result.retry === "duplicate-choice" && entry?.action.kind === "resolve")
+      return false;
+  }
+  return true;
+}
+
+function duplicateButtons(
+  review: DuplicateReview,
+  rows: readonly SceneCandidateRow[],
+): SceneCardButton[] {
+  // 「同じ」 carries the number of the one row on screen, as the chronicle's card does.
+  // With no row, or two or more, it carries none, as before.
+  const onlyRow = rows.length === 1 ? rows[0] : undefined;
   return (["create-as-new", "skip-as-same", "hold"] as const).map((choice) => ({
     label: `choices.${choice}`,
-    action: { kind: "resolve", review, choice },
+    action:
+      choice === "skip-as-same" && onlyRow !== undefined
+        ? {
+            kind: "resolve",
+            review,
+            choice,
+            candidateEventIds: [onlyRow.hint.eventId],
+            existingEventId: onlyRow.hint.eventId,
+          }
+        : { kind: "resolve", review, choice },
   }));
 }
 
 export function sceneCardButtons(
   item: SceneProposalItem,
   entry: SceneCardResult | undefined,
+  titles: ReadonlyMap<string, string> | null,
 ): SceneCardButton[] {
   if (
     item.chronicleState !== "not-applied" ||
@@ -302,8 +379,9 @@ export function sceneCardButtons(
     return [];
 
   const result = entry && currentSceneCardResult(item, entry.result);
+  const rows = sceneCandidateRows(item, titles);
   if (result?.kind === "duplicate-review-required")
-    return duplicateButtons(result);
+    return duplicateButtons(result, rows);
   if (result?.kind === "stale")
     return [{ label: "reload", action: { kind: "reload" } }];
   if (entry && result?.kind === "failed") {
@@ -322,14 +400,17 @@ export function sceneCardButtons(
           : [];
       case "duplicate-choice":
         if (entry.action.kind !== "resolve") return [];
-        return duplicateButtons({
-          ...entry.action.review,
-          ref: {
-            ...entry.action.review.ref,
-            revisionId: result.ref.revisionId,
+        return duplicateButtons(
+          {
+            ...entry.action.review,
+            ref: {
+              ...entry.action.review.ref,
+              revisionId: result.ref.revisionId,
+            },
+            approvalRecorded: result.approvalRecorded === true,
           },
-          approvalRecorded: result.approvalRecorded === true,
-        });
+          rows,
+        );
       case "reextract-or-reject":
         return item.reviewState === "rejected"
           ? []
