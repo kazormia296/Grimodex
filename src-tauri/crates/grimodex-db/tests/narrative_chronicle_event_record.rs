@@ -1,0 +1,532 @@
+#[path = "../test-support/adapter.rs"]
+mod test_support;
+
+use grimodex_db::narrative_extraction::chronicle_event_origin::{
+    chronicle_event_origin, chronicle_event_record_comparison, ChronicleEventRecordComparison,
+    EventDateFields,
+    ItemComparison::*,
+    NotComparableReason::{self, *},
+};
+use grimodex_db::narrative_extraction::{
+    digest_plan, narrative_extraction_append_human_decision, narrative_extraction_apply_commit,
+    narrative_extraction_create_run, narrative_extraction_prepare_commit,
+    narrative_extraction_save_proposal_set,
+};
+use grimodex_db::{
+    load_narrative_runtime_policy_from_db, set_narrative_runtime_policy, Database,
+    SetNarrativeRuntimePolicyInput,
+};
+use rusqlite::Connection;
+use serde_json::{from_value, json, Value};
+
+const CREATE: &str = "chronicle.event.create";
+const PATCH: &str = "temporal.event.metadata.patch";
+
+fn apply(db: &Database, run: &str, items: &[(&str, Value)]) -> anyhow::Result<()> {
+    let task = format!("task-{run}");
+    narrative_extraction_create_run(
+        db,
+        from_value(json!({
+            "runId": run, "projectId": "p1", "surfacePathId": "chronicle.extract",
+            "scopeJson": {}, "specJson": {"domain": "chronicle"}, "specDigest": "spec",
+            "snapshotDigest": "v1", "tasks": [{"taskId": task, "taskKind": "extract_window"}]
+        }))?,
+    )?;
+    let key = format!("snapshot:{run}");
+    let reads = json!([{"inputRef": key, "kind": "snapshot-document", "revisionToken": "v1"}]);
+    let mut proposals = Vec::new();
+    for (i, (kind, payload)) in items.iter().enumerate() {
+        let id = format!("{run}-{i}");
+        let mut envelope = json!({
+            "schemaVersion": 1, "runId": run, "taskId": task,
+            "reconcilerId": "test.record", "reconcilerVersion": "1.0.0",
+            "proposalSchemaId": "narrative.test", "proposalSchemaVersion": "1",
+            "sourceBasis": [{"sourceKind": "snapshot-document", "sourceKey": key, "revisionToken": "v1"}],
+            "evidenceSet": [], "readSet": reads, "readSetDigest": format!("sha256:{}", digest_plan(&reads)),
+            "changeKind": "add"
+        });
+        if payload.get("compensation").is_some() {
+            let target: String = db.lock()?.query_row(
+                "SELECT id FROM narrative_proposal_applications WHERE applied_entity_id = 'e'",
+                [],
+                |r| r.get(0),
+            )?;
+            envelope["changeKind"] = json!("retract");
+            envelope["targetProjectionRef"] = json!(target);
+        }
+        proposals.push(json!({"proposalId": id, "proposalKey": id, "kind": kind,
+                              "payloadJson": payload, "reconciliationEnvelope": envelope}));
+    }
+    let saved = narrative_extraction_save_proposal_set(
+        db,
+        from_value(json!({
+            "runId": run, "projectId": "p1", "proposalSetId": run, "setKind": "chronicle.extract.review@1",
+            "proposals": proposals
+        }))?,
+    )?;
+    let mut operations = Vec::new();
+    let mut applications = Vec::new();
+    for (i, (kind, payload)) in items.iter().enumerate() {
+        let proposal = &saved["proposals"][i];
+        let id = &proposal["proposalId"];
+        let revision = &proposal["revisionId"];
+        narrative_extraction_append_human_decision(
+            db,
+            from_value(json!({
+                "runId": run, "projectId": "p1", "proposalId": id, "revisionId": revision, "decision": "approved"
+            }))?,
+        )?;
+        operations.push(
+            json!({"kind": kind, "payload": payload, "proposalId": id, "revisionId": revision}),
+        );
+        applications.push(json!({"proposalId": id, "revisionId": revision}));
+    }
+    let tail: Option<String> =
+        db.lock()?
+            .query_row("SELECT max(ordinal) FROM events", [], |r| r.get(0))?;
+    let prepared = narrative_extraction_prepare_commit(
+        db,
+        from_value(json!({
+            "runId": run, "projectId": "p1", "proposalSetId": run, "requestId": run,
+            "sessionId": "session", "surface": "narrative-extraction", "planDigest": "ignored",
+            "expectedTailOrdinal": tail, "operations": operations, "applications": applications
+        }))?,
+    )?;
+    let applied = narrative_extraction_apply_commit(
+        db,
+        from_value(json!({
+            "projectId": "p1", "requestId": run, "sessionId": "session",
+            "preparedCommitId": prepared["preparedCommitId"], "expectedVersion": prepared["version"]
+        }))?,
+    )?;
+    assert_eq!(applied["status"], "applied");
+    Ok(())
+}
+
+fn imported_with(extra: &[(&str, Value)]) -> anyhow::Result<Database> {
+    let db = test_support::current_schema_memory()?;
+    db.lock()?.execute_batch(
+        "INSERT INTO projects (id, title) VALUES ('p1', 'One'), ('p2', 'Two');
+         INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order, version)
+         VALUES ('s', 'p1', 'scene', 'S', 'a0', 0);
+         INSERT INTO codex_entries (id, project_id, type, name, version, created_at, updated_at)
+         VALUES ('a','p1','character','A',0,'t','t'), ('b','p1','character','B',0,'t','t'),
+                ('c','p1','character','C',0,'t','t');",
+    )?;
+    set_narrative_runtime_policy(
+        &db,
+        SetNarrativeRuntimePolicyInput {
+            expected_version: load_narrative_runtime_policy_from_db(&db)?.version,
+            runtime_mode: "manual-apply".into(),
+            maintenance_enabled: false,
+            generic_import_enabled: false,
+            background_ai_enabled: false,
+        },
+    )?;
+    let mut items = vec![(
+        CREATE,
+        json!({
+            "eventId": "e", "title": "Event", "placement": {"mode": "append-tail"},
+            "startTime": 3, "startGranularity": "day", "precision": "exact",
+            "participants": ["c", "a"], "evidenceSceneLinks": [{"sceneId": "s", "expectedSceneVersion": 0}]
+        }),
+    )];
+    items.extend_from_slice(extra);
+    apply(&db, "import", &items)?;
+    Ok(db)
+}
+
+fn imported() -> anyhow::Result<Database> {
+    imported_with(&[])
+}
+
+fn compare(conn: &Connection) -> ChronicleEventRecordComparison {
+    chronicle_event_record_comparison(conn, "p1", "e")
+        .unwrap()
+        .unwrap()
+}
+
+fn date(day: i64) -> EventDateFields {
+    EventDateFields {
+        start_time: Some(day),
+        start_minute: None,
+        start_granularity: "day".into(),
+        end_time: None,
+        end_minute: None,
+        end_granularity: "none".into(),
+        precision: "exact".into(),
+    }
+}
+
+fn unchanged() -> ChronicleEventRecordComparison {
+    ChronicleEventRecordComparison {
+        title: Same {
+            value: "Event".into(),
+        },
+        date: Same { value: date(3) },
+        participant_ids: Same {
+            value: vec!["a".into(), "c".into()],
+        },
+        scene_ids: Same {
+            value: vec!["s".into()],
+        },
+    }
+}
+
+fn unavailable(conn: &Connection, reason: NotComparableReason) {
+    assert_eq!(
+        compare(conn),
+        ChronicleEventRecordComparison {
+            date: NotComparable { reason },
+            participant_ids: NotComparable { reason },
+            scene_ids: NotComparable { reason },
+            ..unchanged()
+        }
+    );
+}
+
+#[test]
+fn r1_same_as_imported() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    let commit: String =
+        conn.query_row("SELECT commit_id FROM narrative_commit_journals", [], |r| {
+            r.get(0)
+        })?;
+    assert_eq!(
+        chronicle_event_origin(&conn, "p1", "e")?.unwrap().commit_id,
+        commit
+    );
+    conn.execute_batch("PRAGMA query_only = ON")?;
+    assert_eq!(compare(&conn), unchanged());
+    Ok(())
+}
+
+#[test]
+fn latest_journal_is_scoped_to_project_and_commit() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute_batch(
+        "UPDATE narrative_commit_journals SET created_at = '2';
+        INSERT INTO narrative_commit_journals (id, commit_id, project_id, created_at)
+        SELECT 'older', commit_id, project_id, '1' FROM narrative_commit_journals
+        UNION ALL SELECT 'other-project', commit_id, 'p2', '4' FROM narrative_commit_journals
+        UNION ALL SELECT 'other-commit', 'other', project_id, '5' FROM narrative_commit_journals;",
+    )?;
+    assert_eq!(compare(&conn), unchanged());
+    conn.execute(
+        "UPDATE narrative_commit_journals SET created_at = '3' WHERE id = 'older'",
+        [],
+    )?;
+    unavailable(&conn, RecordUnreadable);
+    Ok(())
+}
+
+#[test]
+fn r2_date_changed() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute("UPDATE events SET start_time = 4", [])?;
+    assert_eq!(
+        compare(&conn),
+        ChronicleEventRecordComparison {
+            date: Changed {
+                then: date(3),
+                now: date(4)
+            },
+            ..unchanged()
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn all_date_components_include_nulls_and_precision() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute(
+        "UPDATE events SET start_minute = 0, start_granularity = 'time', end_time = 4,
+                  end_minute = 15, end_granularity = 'time', precision = 'approx'",
+        [],
+    )?;
+    assert_eq!(
+        compare(&conn).date,
+        Changed {
+            then: date(3),
+            now: EventDateFields {
+                start_minute: Some(0),
+                start_granularity: "time".into(),
+                end_time: Some(4),
+                end_minute: Some(15),
+                end_granularity: "time".into(),
+                precision: "approx".into(),
+                ..date(3)
+            }
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn r3_added_participant() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute(
+        "INSERT INTO event_participants (event_id, codex_entry_id) VALUES ('e', 'b')",
+        [],
+    )?;
+    assert_eq!(
+        compare(&conn).participant_ids,
+        Changed {
+            then: vec!["a".into(), "c".into()],
+            now: vec!["a".into(), "b".into(), "c".into()]
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn r3b_participant_order_is_irrelevant() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    // The production snapshot already sorts the IDs. Exercise an unsorted record too.
+    conn.execute_batch("DELETE FROM event_participants;
+        INSERT INTO event_participants (event_id, codex_entry_id) VALUES ('e','a'), ('e','c');
+        UPDATE narrative_commit_journals SET after_json = json_set(after_json,
+          '$.entities[0].snapshot.participants', json_array(json_object('codexEntryId','c'), json_object('codexEntryId','a')));")?;
+    assert_eq!(compare(&conn), unchanged());
+    Ok(())
+}
+
+#[test]
+fn r4_removed_scene() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute("DELETE FROM scene_events", [])?;
+    assert_eq!(
+        compare(&conn).scene_ids,
+        Changed {
+            then: vec!["s".into()],
+            now: vec![]
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn r5_title_comes_from_revision() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute_batch("UPDATE events SET title = 'Now';
+        UPDATE narrative_commit_journals SET after_json = json_set(after_json, '$.entities[0].snapshot.eventData.title', 'Other');")?;
+    assert_eq!(
+        compare(&conn).title,
+        Changed {
+            then: "Event".into(),
+            now: "Now".into()
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn r6_last_patch_in_same_commit_supplies_only_dates() -> anyhow::Result<()> {
+    let db = imported_with(&[(
+        PATCH,
+        json!({"eventId":"e", "baseVersion":1,
+        "startTime":5, "startGranularity":"day", "precision":"exact"}),
+    )])?;
+    let conn = db.lock()?;
+    let expected = ChronicleEventRecordComparison {
+        date: Same { value: date(5) },
+        ..unchanged()
+    };
+    assert_eq!(compare(&conn), expected);
+    // A patch is not a create. Also guard against a different kind's create with the same ID.
+    conn.execute_batch(
+        "UPDATE narrative_commit_journals SET after_json = json_set(after_json,
+        '$.entities[2]', json_extract(after_json, '$.entities[1]'),
+        '$.entities[1].snapshot.startTime', 4,
+        '$.entities[3]', json_object('entityKind','other','entityId','e','opKind','create'));",
+    )?;
+    assert_eq!(compare(&conn), expected);
+    Ok(())
+}
+
+#[test]
+fn r7_missing_journal_keeps_revision_title() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute("DELETE FROM narrative_commit_journals", [])?;
+    unavailable(&conn, NoRecord);
+    Ok(())
+}
+
+#[test]
+fn r8_other_event_is_not_a_record() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute("UPDATE narrative_commit_journals SET after_json = json_set(after_json, '$.entities[0].entityId','other')", [])?;
+    unavailable(&conn, NoRecord);
+    Ok(())
+}
+
+#[test]
+fn r9_unreadable_journal() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    for bad in [Some("not json"), None] {
+        conn.execute(
+            "UPDATE narrative_commit_journals SET after_json = ?1",
+            [bad],
+        )?;
+        unavailable(&conn, RecordUnreadable);
+    }
+    Ok(())
+}
+
+#[test]
+fn r10_lone_surrogate_anywhere_invalidates_journal() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute(r#"UPDATE narrative_commit_journals SET after_json = json_set(after_json, '$.extra', json('"\ud800"'))"#, [])?;
+    unavailable(&conn, RecordUnreadable);
+    conn.execute(r#"UPDATE narrative_commit_journals SET after_json = json_set(after_json, '$.extra', json('"\ud800\udc00\ufffd"'))"#, [])?;
+    assert_eq!(compare(&conn), unchanged());
+    Ok(())
+}
+
+#[test]
+fn r11_duplicate_create_is_ambiguous() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute("UPDATE narrative_commit_journals SET after_json = json_insert(after_json, '$.entities[#]', json_extract(after_json, '$.entities[0]'))", [])?;
+    unavailable(&conn, AmbiguousRecord);
+    Ok(())
+}
+
+#[test]
+fn r12_missing_field_is_not_null() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute("UPDATE narrative_commit_journals SET after_json = json_remove(after_json, '$.entities[0].snapshot.eventData.endMinute')", [])?;
+    assert_eq!(
+        compare(&conn),
+        ChronicleEventRecordComparison {
+            date: NotComparable {
+                reason: MissingField
+            },
+            ..unchanged()
+        }
+    );
+    conn.execute_batch("UPDATE narrative_commit_journals SET after_json = json_set(json_remove(after_json,
+        '$.entities[0].snapshot.sceneLinks'), '$.entities[0].snapshot.participants', 'bad');
+        INSERT INTO narrative_proposal_applications
+            (id, commit_id, proposal_id, revision_id, applied_entity_kind, applied_entity_id, created_at)
+        SELECT 'older', commit_id, proposal_id, 'missing', 'event', 'e', '1' FROM narrative_proposal_applications;")?;
+    let result = compare(&conn);
+    assert_eq!(
+        result.title,
+        NotComparable {
+            reason: NoTitleInRecord
+        }
+    );
+    assert_eq!(
+        result.participant_ids,
+        NotComparable {
+            reason: MissingField
+        }
+    );
+    assert_eq!(
+        result.scene_ids,
+        NotComparable {
+            reason: MissingField
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn r13_private_fields_are_irrelevant() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute(
+        "UPDATE events SET secret = 1, note = 'n', detail = '{}', reveal_scene_id = 's'",
+        [],
+    )?;
+    assert_eq!(compare(&conn), unchanged());
+    Ok(())
+}
+
+#[test]
+fn r14_scene_link_incarnation_is_irrelevant() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    assert_eq!(conn.execute("UPDATE scene_events SET incarnation_token = 'different' WHERE incarnation_token <> 'different'", [])?, 1);
+    assert_eq!(compare(&conn), unchanged());
+    Ok(())
+}
+
+#[test]
+fn r15_participant_role_is_irrelevant() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute("UPDATE event_participants SET role = 'different'", [])?;
+    assert_eq!(compare(&conn), unchanged());
+    Ok(())
+}
+
+#[test]
+fn r16_primary_lane_is_not_a_participant() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute("UPDATE events SET primary_codex_id = 'b'", [])?;
+    assert_eq!(compare(&conn), unchanged());
+    Ok(())
+}
+
+#[test]
+fn r17_other_project_has_no_comparison() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    assert!(chronicle_event_record_comparison(&conn, "p2", "e")?.is_none());
+    conn.execute("UPDATE events SET project_id = 'p2'", [])?;
+    assert!(chronicle_event_record_comparison(&conn, "p1", "e")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn r18_missing_event_has_no_comparison() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    conn.execute("DELETE FROM events", [])?;
+    assert!(chronicle_event_origin(&conn, "p1", "e")?.is_some());
+    assert!(chronicle_event_record_comparison(&conn, "p1", "e")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn r19_manual_and_compensated_events_have_no_comparison() -> anyhow::Result<()> {
+    let db = imported()?;
+    apply(
+        &db,
+        "retract",
+        &[(
+            CREATE,
+            json!({
+                "eventId": "retraction", "title": "Retract", "placement": {"mode": "append-tail"},
+                "startTime": 3, "startGranularity": "day", "precision": "exact",
+                "compensation": {"strategy":"chronicle.event.retract", "targetEntityId":"e"}
+            }),
+        )],
+    )?;
+    let conn = db.lock()?;
+    conn.execute(
+        "INSERT INTO events (id, project_id) VALUES ('manual', 'p1')",
+        [],
+    )?;
+    for event in ["manual", "e", "retraction"] {
+        assert!(chronicle_event_record_comparison(&conn, "p1", event)?.is_none());
+    }
+    Ok(())
+}

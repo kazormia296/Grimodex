@@ -362,6 +362,19 @@ fn i2_matching_commit_set_is_allowed() -> anyhow::Result<()> {
 }
 
 #[test]
+fn u7a_r21_null_commit_set_does_not_allow_another_project() -> anyhow::Result<()> {
+    let db = fixture(None)?;
+    let conn = db.lock()?;
+    conn.execute(
+        "UPDATE narrative_proposal_sets SET project_id = 'p2' WHERE id = 's'",
+        [],
+    )?;
+    insert(&conn, "app", "r1", "1")?;
+    assert!(chronicle_event_origin(&conn, "p1", "e")?.is_none());
+    Ok(())
+}
+
+#[test]
 fn i3_different_commit_set_in_same_project_is_rejected() -> anyhow::Result<()> {
     let db = fixture(Some("other"))?;
     let conn = db.lock()?;

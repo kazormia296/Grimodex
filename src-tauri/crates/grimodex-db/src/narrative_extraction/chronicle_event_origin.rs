@@ -1,16 +1,18 @@
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Row};
+use serde_json::Value;
 
 pub struct ChronicleEventOrigin {
     pub proposal_id: String,
     pub revision_id: String,
     pub title: Option<String>,
+    pub commit_id: String,
 }
 
 const ORIGIN_SQL: &str = "
 SELECT a.proposal_id, a.revision_id,
        CASE WHEN json_valid(r.payload_json) THEN
             CASE WHEN json_type(r.payload_json, '$.title') = 'text'
-                 THEN json_extract(r.payload_json, '$.title') END END
+                 THEN json_extract(r.payload_json, '$.title') END END, a.commit_id
   FROM narrative_proposal_applications a
   CROSS JOIN narrative_apply_commits c ON c.id = a.commit_id AND c.project_id = ?1
   CROSS JOIN narrative_proposals p ON p.id = a.proposal_id
@@ -36,7 +38,196 @@ pub fn chronicle_event_origin(
             revision_id: row.get(1)?,
             // json_extract can return invalid UTF-8 for a lone surrogate.
             title: row.get_ref(2)?.as_str().ok().map(str::to_owned),
+            commit_id: row.get(3)?,
         })
     })
     .optional()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ChronicleEventRecordComparison {
+    pub title: ItemComparison<String>,
+    pub date: ItemComparison<EventDateFields>,
+    pub participant_ids: ItemComparison<Vec<String>>,
+    pub scene_ids: ItemComparison<Vec<String>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct EventDateFields {
+    pub start_time: Option<i64>,
+    pub start_minute: Option<i64>,
+    pub start_granularity: String,
+    pub end_time: Option<i64>,
+    pub end_minute: Option<i64>,
+    pub end_granularity: String,
+    pub precision: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ItemComparison<T> {
+    Same { value: T },
+    Changed { then: T, now: T },
+    NotComparable { reason: NotComparableReason },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotComparableReason {
+    NoRecord,
+    AmbiguousRecord,
+    RecordUnreadable,
+    MissingField,
+    NoTitleInRecord,
+}
+
+fn compare<T: Eq>(then: Result<T, NotComparableReason>, now: T) -> ItemComparison<T> {
+    match then {
+        Ok(value) if value == now => ItemComparison::Same { value },
+        Ok(then) => ItemComparison::Changed { then, now },
+        Err(reason) => ItemComparison::NotComparable { reason },
+    }
+}
+
+// Only project the comparison fields. SQLite's -> preserves JSON null as "null"
+// and returns SQL NULL for a missing key. json_valid accepts lone surrogates;
+// json_tree decodes those to invalid UTF-8 (ED A0..BF xx), even in unused fields.
+const RECORD_SQL: &str = r"
+WITH RECURSIVE latest AS (
+    SELECT after_json FROM narrative_commit_journals
+     WHERE commit_id = ?1 AND project_id = ?2 ORDER BY created_at DESC LIMIT 1
+), surrogate_prefix(byte) AS (
+    VALUES(160) UNION ALL SELECT byte + 1 FROM surrogate_prefix WHERE byte < 191
+), journal AS MATERIALIZED (
+    SELECT CASE WHEN typeof(after_json) = 'text' AND json_valid(after_json) THEN
+        CASE WHEN after_json NOT GLOB '*\u[dD][89a-fA-F]*' THEN after_json
+             WHEN NOT EXISTS (
+            SELECT 1 FROM json_tree(after_json) t CROSS JOIN surrogate_prefix p
+             WHERE instr(CAST(t.atom AS BLOB), unhex(printf('ED%02X', p.byte)))
+                OR instr(CAST(t.key AS BLOB), unhex(printf('ED%02X', p.byte)))
+        ) THEN after_json END END AS doc FROM latest
+), entities AS (
+    SELECT e.key AS position, e.value AS entity
+      FROM journal CROSS JOIN json_each(doc, '$.entities') e
+     WHERE typeof(e.key) = 'integer' AND CASE WHEN e.type = 'object' THEN
+           e.value ->> '$.entityId' = ?3 END
+), snapshots AS (
+    SELECT position, entity -> '$.snapshot' AS snapshot,
+           CASE WHEN entity ->> '$.entityKind' = 'event' AND entity ->> '$.opKind' = 'create' THEN 'create'
+                WHEN entity ->> '$.entityKind' = 'temporal_event_chronicle' AND entity ->> '$.opKind' = 'patch' THEN 'patch'
+           END AS operation FROM entities
+), records AS (
+    SELECT position, operation, snapshot,
+           CASE operation WHEN 'create' THEN snapshot -> '$.eventData' ELSE snapshot END AS dates
+      FROM snapshots WHERE operation IS NOT NULL
+)
+SELECT doc IS NOT NULL, operation,
+       dates -> '$.startTime', dates -> '$.startMinute', dates -> '$.startGranularity',
+       dates -> '$.endTime', dates -> '$.endMinute', dates -> '$.endGranularity', dates -> '$.precision',
+       snapshot -> '$.participants', snapshot -> '$.sceneLinks'
+  FROM journal LEFT JOIN records ON true ORDER BY position";
+
+fn recorded_date(row: &Row<'_>) -> Option<EventDateFields> {
+    fn field<T: serde::de::DeserializeOwned>(row: &Row<'_>, i: usize) -> Option<T> {
+        serde_json::from_str(row.get_ref(i).ok()?.as_str().ok()?).ok()
+    }
+    Some(EventDateFields {
+        start_time: field(row, 2)?,
+        start_minute: field(row, 3)?,
+        start_granularity: field(row, 4)?,
+        end_time: field(row, 5)?,
+        end_minute: field(row, 6)?,
+        end_granularity: field(row, 7)?,
+        precision: field(row, 8)?,
+    })
+}
+
+fn recorded_ids(raw: Option<&str>, key: &str) -> Option<Vec<String>> {
+    let entries: Vec<Value> = serde_json::from_str(raw?).ok()?;
+    let mut ids = entries
+        .iter()
+        .map(|entry| entry.get(key)?.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    ids.sort_unstable();
+    ids.dedup();
+    Some(ids)
+}
+
+fn current_ids(conn: &Connection, sql: &str, event_id: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([event_id], |row| row.get(0))?;
+    rows.collect()
+}
+
+/// Compare against the applied revision and its commit journal in the caller's read transaction.
+pub fn chronicle_event_record_comparison(
+    conn: &Connection,
+    project_id: &str,
+    event_id: &str,
+) -> rusqlite::Result<Option<ChronicleEventRecordComparison>> {
+    use NotComparableReason::*;
+    let Some(origin) = chronicle_event_origin(conn, project_id, event_id)? else {
+        return Ok(None);
+    };
+    let current = conn.query_row(
+        "SELECT title, start_time, start_minute, start_granularity, end_time, end_minute, end_granularity, precision
+           FROM events WHERE id = ?1 AND project_id = ?2",
+        [event_id, project_id], |row| Ok((row.get(0)?, EventDateFields {
+            start_time: row.get(1)?, start_minute: row.get(2)?, start_granularity: row.get(3)?,
+            end_time: row.get(4)?, end_minute: row.get(5)?, end_granularity: row.get(6)?, precision: row.get(7)?,
+        })),
+    ).optional()?;
+    let Some((title, date)) = current else {
+        return Ok(None);
+    };
+    let participants = current_ids(
+        conn,
+        "SELECT codex_entry_id FROM event_participants WHERE event_id = ?1 ORDER BY codex_entry_id",
+        event_id,
+    )?;
+    let scenes = current_ids(
+        conn,
+        "SELECT scene_id FROM scene_events WHERE event_id = ?1 ORDER BY scene_id",
+        event_id,
+    )?;
+
+    let mut stmt = conn.prepare(RECORD_SQL)?;
+    let mut rows = stmt.query([&origin.commit_id, project_id, event_id])?;
+    let mut creation = None;
+    let mut patch = None;
+    let mut reason = NoRecord;
+    while let Some(row) = rows.next()? {
+        if !row.get::<_, bool>(0)? {
+            reason = RecordUnreadable;
+            break;
+        }
+        match row.get_ref(1)?.as_str().ok() {
+            Some("create") if creation.is_some() => {
+                reason = AmbiguousRecord;
+                creation = None;
+                break;
+            }
+            Some("create") => {
+                creation = Some((
+                    recorded_date(row),
+                    recorded_ids(row.get_ref(9)?.as_str().ok(), "codexEntryId"),
+                    recorded_ids(row.get_ref(10)?.as_str().ok(), "sceneId"),
+                ))
+            }
+            Some("patch") => patch = Some(recorded_date(row)),
+            _ => (),
+        }
+    }
+    let (then_date, then_participants, then_scenes) = match creation {
+        Some((created, participants, scenes)) => (
+            patch.unwrap_or(created).ok_or(MissingField),
+            participants.ok_or(MissingField),
+            scenes.ok_or(MissingField),
+        ),
+        None => (Err(reason), Err(reason), Err(reason)),
+    };
+    Ok(Some(ChronicleEventRecordComparison {
+        title: compare(origin.title.ok_or(NoTitleInRecord), title),
+        date: compare(then_date, date),
+        participant_ids: compare(then_participants, participants),
+        scene_ids: compare(then_scenes, scenes),
+    }))
 }
