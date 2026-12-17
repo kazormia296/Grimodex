@@ -23,23 +23,25 @@ GDX-PRECHECK-001 / 改版 2。指定基点・開始 HEAD は `a623e58ddbcb99603b
 
 ## 発火の試験
 
-- 点検が保存の経路から実際に呼ばれることを、test-failpoints の機能で確かめる。点検の中で一度だけ消費される失敗の印を立て、経路が成功した後で印が消費されていることを見る。対象は、項目の作成、commit の適用（項目の別名の変更）、地図からの抽出、ゴミ箱からの復元、snapshot の復元、sample の作成の六経路。
+- 点検が保存の経路から実際に呼ばれることを、test-failpoints の機能で確かめる。点検の中で一度だけ消費される失敗の印を立て、経路が成功した後で印が消費されていることを見る。対象は、項目の作成、commit の適用（項目の別名の変更）、地図からの抽出、ゴミ箱からの復元、snapshot の復元、sample の作成の六経路。snapshot の復元は、変化のない枝（no-op）と、項目を消して feed が変わる枝の二本で確かめる（呼び出しが二か所あるため）。印は、各試験で対象の呼び出しの直前に立てる。
 - 作品の分離は、同じ表記の項目が別の作品にある場合に、片方の走査がもう片方の注意を作らないことを一本で確かめる。
 
 ## 未確認の候補
 
-- `narrative_runtime_policy::tests::typed_setter_cas_updates_mode` は、初回の既定の全件試験で一度だけ失敗した（NARRATIVE_ENGINE_DISABLED の環境フラグと、別の試験との干渉が疑わしい）。単独では通る。その後の既定・failpoints の全件では通った。今は追わず、CI で再び出たら確かめる。
+- `narrative_runtime_policy::tests::typed_setter_cas_updates_mode` は、初回の既定の全件試験で一度だけ失敗した。失敗は、apply が NARRATIVE_ENGINE_DISABLED（engine の強制無効）で拒まれたもの。この試験は env_lock を取らずに apply し、環境変数 GRIMODEX_DISABLE_NARRATIVE_ENGINE を立てる別の試験（env_lock の下で動く）と並行に走ると、この拒否が出得る。ソースからの推定で、再現は確かめていない。単独では通る。その後の既定・failpoints の全件では通った。今は追わず、CI で再び出たら確かめる。
 
 ## 検査結果
 
-検査は、この文書の commit より前の枝の状態で行った。試験ファイル以外の Rust は 36f2c550d と同じで、この文書の commit は Rust に触れない。
+検査の対象は、試験の commit（c445c43a0）の Rust の状態である。この文書の commit は Rust に触れない。
 
-- 既定の全件試験（`cargo-fast` の `test -p grimodex-db`）：テストの結果行 108 本（doc-tests を含む）、成功 5,309、失敗 0、ignored 81。最後の doc-tests の結果行まで ok。終了値は記録していない（実行の途中で監視の連鎖を止め、EXIT 行が出なかった）。
-- failpoints の全件（`test -p grimodex-db --features test-failpoints`）：テストの結果行 110 本（doc-tests を含む）、成功 5,349、失敗 0、ignored 81。終了値 0。
+- 既定の全件試験（`cargo-fast` の `test -p grimodex-db`）：テストの結果行 108 本（doc-tests を含む）、成功 5,309、失敗 0、ignored 81。最後の doc-tests の結果行まで ok。終了値 0。
+- failpoints の全件（`test -p grimodex-db --features test-failpoints`）：テストの結果行 110 本（doc-tests を含む）、成功 5,350、失敗 0、ignored 81。終了値 0。
 - clippy（`+1.100.0 clippy -p grimodex-db --all-targets`）：終了値 0、警告 0。
 - clippy（同、`--features test-failpoints`）：終了値 0、警告 0。
-- 発火の試験：failpoints の全件で、六つの経路（項目の作成、commit の適用、地図からの抽出、ゴミ箱からの復元、snapshot の復元、sample の作成）と作品の分離の試験がすべて ok。既定の全件では作品の分離の試験が ok。
+- 発火の試験：failpoints の全件で、六つの経路（項目の作成、commit の適用、地図からの抽出、ゴミ箱からの復元、snapshot の復元、sample の作成）と作品の分離の試験がすべて ok（snapshot の復元は no-op と本線の二本）。既定の全件では作品の分離の試験が ok。
 - 所有権：`pnpm test:narrative:native-ownership` 終了値 0（active=85、scanned=597）。
 - scope：`node --test scripts/ci-change-scope.test.mjs` 52 本中 52 本成功、終了値 0。
 - arch：`node --test scripts/validate-architecture.test.mjs` 23 本中 23 本成功、`node scripts/validate-architecture.mjs` 終了値 0。
 - 基点との差：`policies/narrative` と `src/db/generated/schema-contract.json` は基点 a623e58dd と差がない（終了値 0）。ledger（`policies/narrative/protected-writers.json`）も差がないため、sha の食い違いは 0。
+- 整形：`rustfmt --check`（試験ファイル、edition 2021）終了値 0。
+- 空白：`git diff --check a623e58dd` 終了値 0。
