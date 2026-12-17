@@ -31,8 +31,13 @@ import {
   lastWorkspaceOpenPhase,
   quiescenceStateSince,
   waitForAuditRows,
+  waitForExternalWriteFeedSettled,
   waitForStartupOpenHydrated,
   workspaceOpenHydrated,
+  EXTERNAL_WRITE_FEED_SETTLED_MARK,
+  EXTERNAL_WRITE_FEED_STARTED_MARK,
+  FEED_SETTLE_BACKSTOP_MS,
+  FEED_SETTLE_DECISION_BUDGET_MS,
 } from "../electron/scripts/mastra-agent-turn-product-journey.mjs";
 import { waitUntil } from "../electron/scripts/product-journey-harness.mjs";
 
@@ -503,7 +508,13 @@ test("the gate run rethrows its own failure when the close fails too", async () 
   const journeyFailure = "db_execute rejected: D2A_EGRESS_DENIED: denied";
   const timeouts = [];
   let closes = 0;
-  const page = { evaluate: async () => [] };
+  // The feed start has begun and settled (its read passes an array); the quiescence read passes a string and sees no marks.
+  const page = {
+    evaluate: async (_work, arg) =>
+      Array.isArray(arg)
+        ? { started: 1, settled: 1, nowMs: 0, lastSettledMs: 0 }
+        : [],
+  };
   const harness = {
     workspacePath: () => AUDIT_WORKSPACE,
     launch: async () => ({ app: {}, page }),
@@ -558,6 +569,30 @@ test("the journey's own open waits for the app's open of this workspace to hydra
     source,
     /waitForAuditRows\(harness, gate\.page, workspace,\s*\{\s*marksBaseline,?\s*\}\)/u,
   );
+});
+
+test("the journey waits for the app's feed start to settle after its open hydrates, and before its open", () => {
+  const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
+  const hydrated = source.indexOf(
+    "await waitForStartupOpenHydrated(harness, gate.page, workspace);",
+  );
+  const settled = source.search(
+    /await waitForExternalWriteFeedSettled\(\s*harness,\s*gate\.page,?\s*\)/u,
+  );
+  const baseline = source.indexOf(
+    "const marksBaseline = await withinProbeBudget(",
+  );
+  const open = source.indexOf(
+    'await invoke("open_workspace", { path: workspace });',
+  );
+  assert.ok(hydrated > 0 && hydrated < settled);
+  assert.ok(settled < baseline && baseline < open);
+});
+
+test("the feed-start marks the journey waits for are the names the app records", () => {
+  const product = read("src/features/project/projectTimelapseLifecycle.ts");
+  assert.ok(product.includes(`"${EXTERNAL_WRITE_FEED_STARTED_MARK}"`));
+  assert.ok(product.includes(`"${EXTERNAL_WRITE_FEED_SETTLED_MARK}"`));
 });
 
 test("the startup wait keeps the audit's 30 s decision budget, and its harness backstop stays above it", () => {
@@ -642,4 +677,90 @@ test("a trace read that throws fails the startup wait at once, with its own erro
   };
   await assert.rejects(startupWait(fixture), { message: "trace read failed" });
   assert.deepEqual(fixture.timeouts, []);
+});
+
+/**
+ * A harness for the app's feed start. The page's marks show `started` from `startedAt`
+ * and `settled` from `settledAt` (fake ms on). Every read costs 10 s of fake time, so the
+ * budget runs on the fake clock. The wait is the real waitUntil with its onTimeout spied.
+ */
+function feedFixture({
+  startedAt = Infinity,
+  settledAt = Infinity,
+  readThrows = false,
+}) {
+  let clock = 0;
+  const timeouts = [];
+  const harness = {
+    waitUntil: (fn, label, timeoutMs, _intervalMs, options = {}) =>
+      waitUntil(fn, label, timeoutMs, 0, {
+        ...options,
+        onTimeout: (error) => {
+          timeouts.push(error);
+        },
+      }),
+  };
+  const page = {
+    evaluate: async () => {
+      clock += 10_000;
+      if (readThrows) throw new Error("mark read threw");
+      return {
+        started: clock >= startedAt ? 1 : 0,
+        settled: clock >= settledAt ? 1 : 0,
+      };
+    },
+  };
+  return { harness, page, timeouts, now: () => clock };
+}
+
+const feedWait = (fixture) =>
+  waitForExternalWriteFeedSettled(fixture.harness, fixture.page, {
+    now: fixture.now,
+  });
+
+test("the feed-start wait returns once a begun start has settled, inside its budget", async () => {
+  const fixture = feedFixture({ startedAt: 10_000, settledAt: 20_000 });
+  assert.deepEqual(await feedWait(fixture), { started: 1, settled: 1 });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a start that begins during the wait is seen on a later read", async () => {
+  const fixture = feedFixture({ startedAt: 20_000, settledAt: 20_000 });
+  assert.deepEqual(await feedWait(fixture), { started: 1, settled: 1 });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a start that never begins reports FEED_START_NOT_OBSERVED at the budget, and the harness timeout stays unused", async () => {
+  const fixture = feedFixture({});
+  await assert.rejects(feedWait(fixture), {
+    message: "FEED_START_NOT_OBSERVED: started=0 settled=0",
+  });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a start that begins and never settles reports FEED_START_NOT_SETTLED at the budget", async () => {
+  const fixture = feedFixture({ startedAt: 10_000 });
+  await assert.rejects(feedWait(fixture), {
+    message: "FEED_START_NOT_SETTLED: started=1 settled=0",
+  });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a settle that lands after the budget is not used", async () => {
+  const fixture = feedFixture({ startedAt: 30_000, settledAt: 30_000 });
+  await assert.rejects(feedWait(fixture), {
+    message: "FEED_START_NOT_OBSERVED: started=0 settled=0",
+  });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a mark read that throws ends the feed-start wait at once, with its own error", async () => {
+  const fixture = feedFixture({ readThrows: true });
+  await assert.rejects(feedWait(fixture), { message: "mark read threw" });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("the feed-start wait keeps the 30 s decision budget, and its harness backstop stays above it", () => {
+  assert.equal(FEED_SETTLE_DECISION_BUDGET_MS, AUDIT_DECISION_BUDGET_MS);
+  assert.ok(FEED_SETTLE_BACKSTOP_MS > FEED_SETTLE_DECISION_BUDGET_MS);
 });
