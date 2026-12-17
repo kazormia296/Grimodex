@@ -12,7 +12,10 @@ import { Plugin } from "@tiptap/pm/state";
 import { Step } from "@tiptap/pm/transform";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { _resetQuiescenceLeasesForTests } from "@/application/lifecycle/quiescenceLease";
+import {
+  _resetQuiescenceLeasesForTests,
+  acquireQuiescenceLease,
+} from "@/application/lifecycle/quiescenceLease";
 import { flushQuiescenceParticipants } from "@/application/lifecycle/quiescenceParticipants";
 import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -717,6 +720,41 @@ describe("作者の本文提案の取り消し", () => {
       expect(redo(editor.state, editor.view.dispatch)).toBe(true);
       expect(editor.state.doc.eq(edited)).toBe(true);
     });
+  });
+
+  async function flushDuringQuiescence() {
+    act(() => {
+      acquireQuiescenceLease("workspace-open");
+    });
+    expect(editorBody()?.getAttribute("contenteditable")).toBe("false");
+    expect(revertRequests).toHaveLength(0);
+    expect(ordinaryPayloads).toHaveLength(0);
+    await act(() => flushAllAutoSaves({ preexistingDraft: true }));
+  }
+
+  it("静止の lease 中の flush で本文が反映前と一致すれば取消を 1 回送り、通常の保存は行わない", async () => {
+    const editor = await accepted();
+    act(() => expect(editor.commands.undo()).toBe(true));
+    expect(editor.state.doc.textContent).toBe(ORIGINAL);
+    await flushDuringQuiescence();
+
+    expect({ revertRequests, ordinaryPayloads }).toMatchObject({
+      revertRequests: [{ stagingId: STAGING, body: { origin: "human" } }],
+      ordinaryPayloads: [],
+    });
+  });
+
+  it("静止の lease 中の flush で本文が反映前と違えば取消は送らず、通常の保存を 1 回行う", async () => {
+    const editor = await accepted();
+    act(() => {
+      expect(editor.commands.undo()).toBe(true);
+      expect(editor.commands.insertContent("字")).toBe(true);
+    });
+    expect(editor.state.doc.textContent).not.toBe(ORIGINAL);
+    await flushDuringQuiescence();
+
+    expect(revertRequests).toHaveLength(0);
+    expect(ordinaryPayloads).toHaveLength(1);
   });
 
   it("先に打鍵を保存したら、後で反映前に戻っても通常保存だけを使う", async () => {
