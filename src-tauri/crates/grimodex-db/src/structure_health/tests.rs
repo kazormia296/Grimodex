@@ -353,6 +353,56 @@ fn same_surface_scan_cost() -> Result<()> {
 }
 
 #[test]
+fn entry_surface_normalization_and_finding_ids_match_captured_values() -> Result<()> {
+    // These are outputs of the current implementation, not an independent specification.
+    // Stop on drift. Changing normalization requires integrator approval and must document
+    // the intentional ID change and return to pending review for the affected surface.
+    for (surface, normalized, expected_id) in [
+        (
+            "ZUVEMI",
+            "zuvemi",
+            "aee72d85c17be679a59f532dde1b4ed6bb1216b3a9e6782922a46c3851356c3f",
+        ),
+        (
+            " \tTavo\n",
+            "tavo",
+            "5f731ba0e146a9786e713356542529c2d35972e0de289785489581b0509b9356",
+        ),
+        (
+            "ＡＢＣ１２３",
+            "ａｂｃ１２３",
+            "2ee33e0986ba13660c484f4d7dc688f2447e001a5fe391e20b92bc0d4f22e35e",
+        ),
+        (
+            "ZÉVUMI",
+            "zévumi",
+            "19b7fd5781aaf4b9d47fc8bb7c3a3fb87e8db6141bd2991a5596a9308e2e1d6a",
+        ),
+        (
+            "ZE\u{301}VUMI",
+            "zévumi",
+            "19b7fd5781aaf4b9d47fc8bb7c3a3fb87e8db6141bd2991a5596a9308e2e1d6a",
+        ),
+        (
+            "İ",
+            "i\u{307}",
+            "fd692474a11fea94f901504c9ceb516ac9dbb1b35fc3edf375a8c52b300957cf",
+        ),
+        (
+            "ΟΔΟΣ",
+            "οδος",
+            "cab0370315308d56a574274b72a84279eb6311616f18f8aab45b12cb65de4c65",
+        ),
+    ] {
+        assert_eq!(normalize_surface(surface), normalized, "{surface:?}");
+        let id = SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity(surface))?
+            .finding_id(PROJECT);
+        assert_eq!(hex::encode(id), expected_id, "{surface:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn finding_identity_uses_kind_project_and_canonical_subject() -> Result<()> {
     let db = fixture()?;
     let kivi = create_surface_rule(&db, PROJECT, ENTRY, "Kivuna")?;
