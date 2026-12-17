@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import process from "node:process";
 import test from "node:test";
 import { URL } from "node:url";
 
@@ -22,10 +23,15 @@ import {
   createMastraAgentTurnJourney,
   startRequest,
   withMastraGateEnvironment,
-  annotateOpenTimeout,
+  AUDIT_DECISION_BUDGET_MS,
+  AUDIT_WAIT_BACKSTOP_MS,
+  closeGateApp,
   lastWorkspaceOpenPhase,
+  quiescenceStateSince,
+  waitForAuditRows,
   workspaceOpenHydrated,
 } from "../electron/scripts/mastra-agent-turn-product-journey.mjs";
+import { waitUntil } from "../electron/scripts/product-journey-harness.mjs";
 
 const CONTRACT = "mastra:agent-turn-gate-load-audit";
 
@@ -208,10 +214,13 @@ test("the first audit read waits for this path's open to hydrate, and for nothin
   assert.equal(workspaceOpenHydrated([event({})], workspace), true);
   const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
   assert.match(source, /harness\.readLifecycleTrace\(page\)/);
-  assert.match(source, /waitForAuditRows\(harness, gate\.page, workspace\)/);
+  assert.match(
+    source,
+    /waitForAuditRows\(harness, gate\.page, workspace,\s*\{\s*marksBaseline,?\s*\}\)/u,
+  );
 });
 
-test("a timeout of the first audit read names the last phase the switch reached", () => {
+test("lastWorkspaceOpenPhase reads the newest phase of this path's transition", () => {
   const workspace = "/tmp/grimodex-product-x/mastra-agent-turn-gate-load-audit";
   const event = (fields) => ({
     schemaVersion: 1,
@@ -242,29 +251,289 @@ test("a timeout of the first audit read names the last phase the switch reached"
     ),
     "quiescence-started",
   );
-  const timeout = new Error(
-    "timeout waiting for the opened workspace answers the audit read: phase=product-journey requestId=r1",
-  );
-  assert.equal(
-    annotateOpenTimeout(timeout, "quiescence-started").message,
-    "timeout waiting for the opened workspace answers the audit read: phase=product-journey requestId=r1 (last workspace lifecycle phase: quiescence-started)",
-  );
-  assert.equal(
-    annotateOpenTimeout(
-      new Error("timeout waiting for x: phase=p requestId=r"),
-      null,
-    ).message,
-    "timeout waiting for x: phase=p requestId=r (last workspace lifecycle phase: none seen)",
-  );
-  assert.equal(
-    annotateOpenTimeout(new Error("operation aborted"), "quiescence-started")
-      .message,
-    "operation aborted",
-  );
-  assert.equal(
-    annotateOpenTimeout("timeout waiting for x", "p"),
-    "timeout waiting for x",
-  );
+});
+
+test("the audit wait keeps its 30 s decision budget, and its harness backstop stays above it", () => {
+  assert.equal(AUDIT_DECISION_BUDGET_MS, 30_000);
+  assert.ok(AUDIT_WAIT_BACKSTOP_MS > AUDIT_DECISION_BUDGET_MS);
   const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
-  assert.match(source, /annotateOpenTimeout\(error, lastPhase\)/);
+  assert.doesNotMatch(source, /annotateOpenTimeout/u);
+  assert.match(source, /await closeGateApp\(harness, gate, journeyFailed\)/u);
+});
+
+test("quiescenceStateSince reads only the switch's own run: its open stage, or how it ended", () => {
+  const start = "grimodex.quiescence.start";
+  const complete = "grimodex.quiescence.complete";
+  const failed = "grimodex.quiescence.failed";
+  const stage = (name, kind) => `grimodex.quiescence.${name}.${kind}`;
+  assert.equal(quiescenceStateSince([], 0), "none");
+  // An earlier run's marks, before the baseline, never count.
+  assert.equal(quiescenceStateSince([start, complete], 2), "none");
+  assert.equal(
+    quiescenceStateSince(
+      [start, complete, start, stage("autosave", "start")],
+      2,
+    ),
+    "open:autosave",
+  );
+  assert.equal(
+    quiescenceStateSince(
+      [
+        start,
+        stage("ai-executions", "start"),
+        stage("ai-executions", "complete"),
+        stage("autosave", "start"),
+      ],
+      0,
+    ),
+    "open:autosave",
+  );
+  assert.equal(quiescenceStateSince([start], 0), "between-stages");
+  assert.equal(
+    quiescenceStateSince(
+      [start, stage("autosave", "start"), stage("autosave", "complete")],
+      0,
+    ),
+    "between-stages",
+  );
+  assert.equal(
+    quiescenceStateSince(
+      [start, stage("autosave", "start"), stage("autosave", "failed"), failed],
+      0,
+    ),
+    "failed:autosave",
+  );
+  assert.equal(
+    quiescenceStateSince([start, stage("timelapse", "start"), complete], 0),
+    "complete",
+  );
+  // A name outside the fixed stages is not read as a stage.
+  assert.equal(
+    quiescenceStateSince([start, "grimodex.quiescence.not-a-stage.start"], 0),
+    "between-stages",
+  );
+  assert.equal(
+    quiescenceStateSince([start, stage("autosave", "start")], null),
+    "unreadable",
+  );
+  assert.equal(quiescenceStateSince(null, 0), "unreadable");
+});
+
+const AUDIT_WORKSPACE =
+  "/tmp/grimodex-product-x/mastra-agent-turn-gate-load-audit";
+// The harness's operationErrorCode pattern: the code must be recoverable from the message.
+const HARNESS_ERROR_CODE = /(?:^|: )([A-Z][A-Z0-9_]{2,63})(?::|$)/u;
+const workspaceEvent = (fields) => ({
+  schemaVersion: 1,
+  transitionId: "workspace:t1",
+  sequence: 0,
+  timestampMs: 0,
+  kind: "workspace",
+  phase: "quiescence-started",
+  from: { workspacePath: null },
+  to: { workspacePath: AUDIT_WORKSPACE },
+  ...fields,
+});
+
+/**
+ * A harness for the first audit read. The switch hydrates from `hydratedAt` (fake
+ * ms on), and every trace read and every db read costs fake time, so the decision
+ * budget runs on the fake clock. The wait is the real waitUntil with its onTimeout
+ * spied: a harness timeout would show up in `timeouts`.
+ */
+function auditFixture({
+  hydratedAt = Infinity,
+  readCostMs = 0,
+  answer,
+  marks = [],
+}) {
+  let clock = 0;
+  const reads = { db: 0 };
+  const timeouts = [];
+  const harness = {
+    readLifecycleTrace: async () => {
+      clock += 10_000;
+      return [
+        workspaceEvent({
+          phase:
+            clock >= hydratedAt ? "new-scope-hydrated" : "quiescence-started",
+        }),
+      ];
+    },
+    invokeOk: async () => {
+      reads.db += 1;
+      clock += readCostMs;
+      return answer();
+    },
+    waitUntil: (fn, label, timeoutMs, _intervalMs, options = {}) =>
+      waitUntil(fn, label, timeoutMs, 0, {
+        ...options,
+        onTimeout: (error) => {
+          timeouts.push(error);
+        },
+      }),
+  };
+  return {
+    harness,
+    page: { evaluate: async () => marks },
+    reads,
+    timeouts,
+    now: () => clock,
+  };
+}
+
+const auditWait = (fixture, marksBaseline = 0) =>
+  waitForAuditRows(fixture.harness, fixture.page, AUDIT_WORKSPACE, {
+    marksBaseline,
+    now: fixture.now,
+  });
+
+test("a switch that never hydrates fails the first audit read at the budget, with its code, last phase and open stage", async () => {
+  const fixture = auditFixture({
+    marks: ["grimodex.quiescence.start", "grimodex.quiescence.autosave.start"],
+  });
+  await assert.rejects(auditWait(fixture), (error) => {
+    assert.equal(
+      error.message,
+      "SWITCH_NOT_HYDRATED: phase=quiescence-started quiescence=open:autosave read=none",
+    );
+    assert.equal(
+      error.message.match(HARNESS_ERROR_CODE)[1],
+      "SWITCH_NOT_HYDRATED",
+    );
+    return true;
+  });
+  assert.equal(fixture.reads.db, 0);
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a hydration that arrives after the decision budget is not used", async () => {
+  const fixture = auditFixture({
+    hydratedAt: 30_000,
+    answer: () => ({ rows: [{ sequence: 1 }] }),
+  });
+  await assert.rejects(auditWait(fixture), {
+    message:
+      "SWITCH_NOT_HYDRATED: phase=quiescence-started quiescence=none read=none",
+  });
+  assert.equal(fixture.reads.db, 0);
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("switch-time answers that keep coming fail as AUDIT_READ_UNANSWERED at the budget, with the answer kind", async () => {
+  const switching = auditFixture({
+    hydratedAt: 0,
+    answer: () => {
+      throw new Error("db_execute rejected: WORKSPACE_SWITCHING: switching");
+    },
+  });
+  await assert.rejects(auditWait(switching), {
+    message:
+      "AUDIT_READ_UNANSWERED: phase=new-scope-hydrated quiescence=none read=switching",
+  });
+  assert.equal(switching.reads.db, 2);
+  assert.deepEqual(switching.timeouts, []);
+
+  const noWorkspace = auditFixture({
+    hydratedAt: 0,
+    answer: () => {
+      throw new Error("db_execute rejected: No workspace is open");
+    },
+  });
+  await assert.rejects(auditWait(noWorkspace), {
+    message:
+      "AUDIT_READ_UNANSWERED: phase=new-scope-hydrated quiescence=none read=no-workspace",
+  });
+});
+
+test("an answer that arrives after the decision budget is not used", async () => {
+  const fixture = auditFixture({
+    hydratedAt: 0,
+    readCostMs: 25_000,
+    answer: () => ({ rows: [{ sequence: 1 }] }),
+  });
+  await assert.rejects(auditWait(fixture), {
+    message:
+      "AUDIT_READ_UNANSWERED: phase=new-scope-hydrated quiescence=none read=answered-late",
+  });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a read inside the decision budget returns its rows", async () => {
+  const fixture = auditFixture({
+    hydratedAt: 0,
+    answer: () => ({ rows: [{ sequence: 1 }] }),
+  });
+  assert.deepEqual(await auditWait(fixture), [{ sequence: 1 }]);
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("any other read error fails at once, with its own message", async () => {
+  const fixture = auditFixture({
+    hydratedAt: 0,
+    answer: () => {
+      throw new Error("db_execute rejected: D2A_EGRESS_DENIED: denied");
+    },
+  });
+  await assert.rejects(auditWait(fixture), {
+    message: "db_execute rejected: D2A_EGRESS_DENIED: denied",
+  });
+  assert.equal(fixture.reads.db, 1);
+  assert.equal(fixture.now(), 10_000);
+});
+
+test("a close failure keeps the journey's own failure, and fails a journey that has none", async () => {
+  const gate = { app: {}, page: {} };
+  const closeError = new Error("close failed");
+  const closing = {
+    close: async () => {
+      throw closeError;
+    },
+  };
+  // With a failure in flight, the harness has recorded the close failure; the journey keeps its error.
+  await assert.doesNotReject(closeGateApp(closing, gate, true));
+  // A journey that passed: its close failure fails it, as before.
+  await assert.rejects(closeGateApp(closing, gate, false), closeError);
+});
+
+test("the gate run rethrows its own failure when the close fails too", async () => {
+  const journeyFailure = "db_execute rejected: D2A_EGRESS_DENIED: denied";
+  const timeouts = [];
+  let closes = 0;
+  const page = { evaluate: async () => [] };
+  const harness = {
+    workspacePath: () => AUDIT_WORKSPACE,
+    launch: async () => ({ app: {}, page }),
+    invokeOk: async (_page, command) => {
+      if (command === "db_execute") throw new Error(journeyFailure);
+      return {};
+    },
+    readLifecycleTrace: async () => [
+      workspaceEvent({ phase: "new-scope-hydrated" }),
+    ],
+    waitUntil: (fn, label, timeoutMs, _intervalMs, options = {}) =>
+      waitUntil(fn, label, timeoutMs, 0, {
+        ...options,
+        onTimeout: (error) => {
+          timeouts.push(error);
+        },
+      }),
+    close: async () => {
+      closes += 1;
+      throw new Error("close failed");
+    },
+  };
+  const journey = createMastraAgentTurnJourney({
+    configureWorkspace: async () => {},
+  });
+  const previousCi = process.env.CI;
+  process.env.CI = "true";
+  try {
+    await assert.rejects(journey.run(harness), { message: journeyFailure });
+  } finally {
+    if (previousCi === undefined) delete process.env.CI;
+    else process.env.CI = previousCi;
+  }
+  assert.equal(closes, 1);
+  assert.deepEqual(timeouts, []);
 });
