@@ -16,12 +16,16 @@ import {
   isQuiescenceLeaseActive,
 } from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import * as windowControls from "@/components/WindowControls";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { SceneEditor } from "@/features/tree/SceneEditor";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
-import { resetWorkspaceLifecycleProjectionForTest } from "@/features/workspace/workspaceLifecycleProjection";
+import {
+  applyWorkspaceLifecycleProjectionForTest,
+  resetWorkspaceLifecycleProjectionForTest,
+} from "@/features/workspace/workspaceLifecycleProjection";
 import { WorkspaceViewHost } from "@/features/workspace/WorkspaceViewHost";
 import { hasAnyPendingOrFailedAutoSave } from "@/hooks/useAutoSave";
 import i18next from "@/lib/i18n";
@@ -37,6 +41,7 @@ import {
   flush,
   installSceneStorage,
 } from "./sceneBodyDateSave.testSupport";
+import * as sceneBody from "./sceneBodyBundleApi";
 import { useTabStore } from "./tabStore";
 
 const scene = makeNodeData({ id: "scene", status: "draft" });
@@ -219,6 +224,7 @@ it("静止の拒否の後も同じ文書の取消と編集履歴を保持する"
       useWorkspaceStore.getState().openWorkspace(next),
     ).resolves.toBe("failed");
   });
+  expect(switchRender).toHaveBeenCalledWith(true);
   expect(strict).toHaveBeenCalledOnce();
   expect(open).not.toHaveBeenCalled();
   await checkRefusal();
@@ -285,4 +291,115 @@ it("切替成功時は新しい作業場の同じ ID の文書を一度読み込
   expect(load).toHaveBeenCalledOnce();
   expect(proseRevertWatch.get(scene.id)).toBeUndefined();
   expect(target.can().undo()).toBe(false);
+});
+
+async function renderLifecycle(
+  revision: number,
+  status: "transition" | "ready",
+  bindingToken: string,
+) {
+  await act(async () => {
+    applyWorkspaceLifecycleProjectionForTest(
+      useWorkspaceStore.getState,
+      useWorkspaceStore.setState,
+      {
+        schemaVersion: 1,
+        revision,
+        status,
+        bindingToken,
+        activation: status === "transition" ? "none" : "ready",
+      },
+    );
+  });
+}
+
+it("切替の描画を同じ編集器の Ready で終えると、読み直さず表示だけを終え、取消と履歴を保つ", async () => {
+  const { editor, load, checkRefusal } = await accepted();
+  const pane = editor.view.dom.closest("[data-editor-document-loading]");
+  await renderLifecycle(2, "transition", "current");
+  expect(pane).toHaveAttribute("data-editor-document-loading", "true");
+  await renderLifecycle(3, "ready", "current");
+  expect(pane).toHaveAttribute("data-editor-document-loading", "false");
+  expect(load.mock.calls.length).toBe(0);
+  await checkRefusal();
+});
+
+it("切替の描画を別の作業場の Ready で終えると、起動画面へ移り、編集器は作り直される", async () => {
+  const { open, storage, container, editor } = await accepted();
+  const previous = editor.view.dom;
+  // 起動画面のネイティブ窓操作はこの描画に含めない。
+  vi.spyOn(windowControls, "WindowControls").mockReturnValue(null);
+  await renderLifecycle(2, "transition", "current");
+  await renderLifecycle(3, "ready", "next");
+  expect(useWorkspaceStore.getState().view).toBe("launcher");
+  expect(previous).not.toBeInTheDocument();
+
+  const project = useProjectStore.getState();
+  vi.spyOn(project, "initCurrentProject").mockResolvedValueOnce(undefined);
+  vi.spyOn(project, "loadProjectWithinLifecycle").mockResolvedValueOnce(
+    undefined,
+  );
+  open.mockImplementationOnce(async () => {
+    storage.row.content = doc("切替先の本文");
+    return {
+      ok: true,
+      value: {
+        status: "ready",
+        workspace: { workspaceId: "next", name: "next", isExisting: true },
+        lifecycle: {
+          schemaVersion: 1,
+          revision: 4,
+          status: "ready",
+          activation: "ready",
+          bindingToken: "next",
+        },
+      },
+    };
+  });
+  await act(async () => {
+    await expect(
+      useWorkspaceStore.getState().openWorkspace(next),
+    ).resolves.toBe("opened");
+  });
+  await waitFor(() => expect(editorIn(container).isEditable).toBe(true));
+  const target = editorIn(container);
+  expect(target).not.toBe(editor);
+  expect(target.view.dom).not.toBe(previous);
+  expect(target.getText()).toBe("切替先の本文");
+});
+
+it("作業場の revision だけが進むと、同じ文書を読み直し、取消を引き継がない", async () => {
+  const { load } = await accepted();
+  const revert = vi.spyOn(sceneBody, "revertProseStageWithSceneBody");
+  cleanup();
+  const { container } = render(<SceneEditor />);
+  await waitFor(() => expect(editorIn(container).isEditable).toBe(true));
+  const editor = editorIn(container);
+  expect(editor.getText()).toContain(proposal);
+  // アンマウントを経た編集器にも、読み直しの前に履歴と取消の監視を用意する。
+  act(() =>
+    useProseStagingStore.getState().enqueue({
+      sceneId: scene.id,
+      stagingId: "second",
+      mode: "insert",
+      text: "次の提案",
+    }),
+  );
+  fireEvent.click(await screen.findByRole("button", { name: /^反映/ }));
+  await waitFor(() =>
+    expect(proseRevertWatch.get(scene.id)?.stagingId).toBe("second"),
+  );
+  expect(editor.can().undo()).toBe(true);
+  expect(load).toHaveBeenCalledOnce();
+  load.mockClear();
+
+  await act(async () => {
+    useWorkspaceStore.setState({ workspaceOpenRevision: 2 });
+  });
+  await waitFor(() => expect(editorIn(container).isEditable).toBe(true));
+  expect(editorIn(container)).toBe(editor);
+  expect(load).toHaveBeenCalledOnce();
+  expect(editor.can().undo()).toBe(false);
+  await flush();
+  expect(revert).not.toHaveBeenCalled();
 });
