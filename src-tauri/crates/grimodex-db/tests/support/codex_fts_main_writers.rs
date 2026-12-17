@@ -304,9 +304,15 @@ fn deleted_plaintext_is_removed_before_first_commit() -> anyhow::Result<()> {
         Ok(())
     })?;
     agent_codex_delete_impl(&db, delete_payload(&db)?)?;
+    // 両索引の削除は保存の確定前。表記の点検だけが後続の取引で確定する。
     assert_eq!(
         *events.lock().unwrap(),
-        ["codex_fts_content", "codex_fts_en_content", "commit"]
+        [
+            "codex_fts_content",
+            "codex_fts_en_content",
+            "commit",
+            "commit",
+        ]
     );
     assert_writer_fts(&db, "delete before commit", Some(NAME))
 }

@@ -941,7 +941,8 @@ pub fn narrative_extraction_apply_commit_with_control(
             control.check(GraphWorkStage::Source)?;
         }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        with_immediate_transaction(conn, |conn| {
+        let mut check_surfaces = false;
+        let receipt = with_immediate_transaction(conn, |conn| {
             let existing =
                 load_commit_by_id(conn, &payload.project_id, &payload.prepared_commit_id)?
                     .ok_or_else(|| anyhow::anyhow!("prepared commit not found"))?;
@@ -1163,6 +1164,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                     }
 
                     OP_KIND_ENTRY_CREATE => {
+                        check_surfaces = true;
                         let entry_payload = parse_entry_create_payload(&op.payload)?;
                         let result = apply_codex_entry_create(
                             conn,
@@ -1193,6 +1195,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                     }
                     OP_KIND_ENTRY_PATCH => {
                         let patch_payload = parse_entry_patch_payload(&op.payload)?;
+                        check_surfaces |= patch_payload.aliases.as_ref().is_some_and(|a| a.kind == "set");
                         let result = apply_codex_entry_patch(
                             conn,
                             &payload.project_id,
@@ -1990,7 +1993,11 @@ pub fn narrative_extraction_apply_commit_with_control(
 
             crate::codex_fts::flush_codex_fts_before_commit(conn);
             Ok(receipt)
-        })
+        })?;
+        if check_surfaces {
+            db.check_same_surfaces_after_commit(conn, &payload.project_id);
+        }
+        Ok(receipt)
     });
 
     match apply_result {

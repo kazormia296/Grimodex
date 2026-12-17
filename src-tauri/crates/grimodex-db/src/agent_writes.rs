@@ -3911,6 +3911,20 @@ pub fn renderer_codex_create_wire_impl(
     agent_codex_create_internal(db, payload, None, Some(context), wire.require_scan_staging)
 }
 
+fn commit_codex_write(
+    db: &Database,
+    conn: &mut rusqlite::Connection,
+    project_id: &str,
+    check_surfaces: bool,
+) -> anyhow::Result<()> {
+    flush_codex_fts_before_commit(conn);
+    grimodex_core::commit_or_rollback(conn)?;
+    if check_surfaces {
+        db.check_same_surfaces_after_commit(conn, project_id);
+    }
+    Ok(())
+}
+
 fn agent_codex_create_internal(
     db: &Database,
     mut payload: AgentCodexCreatePayload,
@@ -3980,9 +3994,10 @@ fn agent_codex_create_internal(
     let surface = payload.surface.clone();
     let timestamp = chrono::Utc::now().timestamp_millis();
 
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
+        let mut check_surfaces = false;
         let result = (|| -> anyhow::Result<AgentWriteResult> {
             if let Some(request) = renderer_request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
@@ -4019,6 +4034,7 @@ fn agent_codex_create_internal(
                             &serde_json::to_value(&restored)?,
                         )?;
                     }
+                    check_surfaces = true;
                     return Ok(restored);
                 }
             }
@@ -4055,6 +4071,7 @@ fn agent_codex_create_internal(
                 )?;
                 anyhow::ensure!(!exists, "Codex entry '{entry_id}' version conflict during journal restore");
             }
+            check_surfaces = true;
             let mut created = apply_codex_entry_create_in_tx(
                 conn,
                 CodexEntryCreateTxInput {
@@ -4154,8 +4171,7 @@ fn agent_codex_create_internal(
 
         match result {
             Ok(res) => {
-                flush_codex_fts_before_commit(conn);
-                grimodex_core::commit_or_rollback(conn)?;
+                commit_codex_write(db, conn, &payload.project_id, check_surfaces)?;
                 if renderer_context.is_some() {
                     attach_maintenance_transaction_id(conn, &payload.project_id, &res)
                 } else {
@@ -4273,9 +4289,10 @@ fn agent_codex_update_internal(
     }
     let timestamp = chrono::Utc::now().timestamp_millis();
 
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
+        let mut check_surfaces = false;
 
         let result = (|| -> anyhow::Result<AgentWriteResult> {
             if let Some(request) = request.as_ref() {
@@ -4351,6 +4368,9 @@ fn agent_codex_update_internal(
                 payload.surface.as_deref(),
                 renderer_context.as_ref(),
             )?;
+            check_surfaces = payload.name.is_some()
+                || payload.aliases.is_some()
+                || payload.excluded_aliases.is_some();
             let patched = patch_codex_entry(
                 conn,
                 CodexEntryPatchTxInput {
@@ -4519,8 +4539,7 @@ fn agent_codex_update_internal(
 
         match result {
             Ok(res) => {
-                flush_codex_fts_before_commit(conn);
-                grimodex_core::commit_or_rollback(conn)?;
+                commit_codex_write(db, conn, &payload.project_id, check_surfaces)?;
                 if renderer_context.is_some() {
                     let mut value =
                         attach_maintenance_transaction_id(conn, &payload.project_id, &res)?;
@@ -4594,9 +4613,10 @@ fn agent_codex_delete_internal(
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let timestamp = chrono::Utc::now().timestamp_millis();
 
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
+        let mut check_surfaces = false;
         let result = (|| -> anyhow::Result<AgentWriteResult> {
             if let Some(request) = idempotency_request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
@@ -4674,6 +4694,7 @@ fn agent_codex_delete_internal(
             } else {
                 None
             };
+            check_surfaces = true;
             let pov_scope_events = delete_codex_entry_cascade(
                 conn,
                 &payload.project_id,
@@ -4781,8 +4802,7 @@ fn agent_codex_delete_internal(
 
         match result {
             Ok(res) => {
-                flush_codex_fts_before_commit(conn);
-                grimodex_core::commit_or_rollback(conn)?;
+                commit_codex_write(db, conn, &payload.project_id, check_surfaces)?;
                 if renderer_context.is_some() {
                     attach_maintenance_transaction_id(conn, &payload.project_id, &res)
                 } else {
@@ -6448,9 +6468,10 @@ pub fn agent_undo_journal_impl(
             "direction": payload.direction,
         }),
     )?;
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
+        let mut check_surfaces = false;
         let result = (|| -> anyhow::Result<Value> {
             let request = IdempotencyRequest {
                 domain: "agent_apply_undo_journal",
@@ -6466,6 +6487,7 @@ pub fn agent_undo_journal_impl(
                 &payload.project_id,
                 &payload.journal_id,
             )?;
+            check_surfaces = row.entity_kind == "codex_entry";
             // Resolve or modernize the root before changing domain state. A
             // missing/foreign canonical event therefore fails closed without
             // applying an untracked Undo/Redo.
@@ -6717,8 +6739,7 @@ pub fn agent_undo_journal_impl(
         })();
         match result {
             Ok(response) => {
-                flush_codex_fts_before_commit(conn);
-                grimodex_core::commit_or_rollback(conn)?;
+                commit_codex_write(db, conn, &payload.project_id, check_surfaces)?;
                 Ok(response)
             }
             Err(e) => {
