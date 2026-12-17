@@ -347,3 +347,17 @@ const EXPECTED_CHRONICLE: &[&str] = &[
     "c2z readiness: Ok(ProjectCutoverReadiness { project_id: \"default-project\", current_epoch_id: Some(\"d22426bb-abe1-4a0b-98d8-df05324826a8\"), state: Blocked, ready: false, legacy_backfill: ReadinessGate { state: Passed, completed: true, passed: true, reasons: [] }, verify: VerifyReadiness { state: Blocked, completed: true, passed: false, reasons: [\"verify-graph-state-invalid: NEX_VALIDATION_TERMINATED:context-unavailable: Chronicle eligibility requires a caller-owned validation context\"], run_id: Some(\"85c0fbc2-40e2-429b-b264-e0b4a8fd6b3a\"), contract_supported: true, report_clean: false, check_coverage_complete: true }, derived_state_rebuild: ReadinessGate { state: Passed, completed: true, passed: true, reasons: [] }, parity: ReadinessGate { state: Passed, completed: true, passed: true, reasons: [] }, no_active_backfill_or_repair: ReadinessGate { state: Passed, completed: true, passed: true, reasons: [] }, phase_lifecycle: ReadinessGate { state: Passed, completed: true, passed: true, reasons: [] }, incremental_runtime: ReadinessGate { state: Incomplete, completed: false, passed: false, reasons: [\"incremental-freshness-scheduler-liveness-evidence-unavailable\"] } })",
     "cycle with the Verify item: Ok(Accepted) runs 14->15 findings 0->0",
 ];
+
+#[test]
+fn a_pre_gdv1_sealed_outcome_settles_to_idle_after_one_verify_cycle() -> Result<()> {
+    let _serial = serial();
+    let snapshot = &SNAPSHOTS[0];
+    let (_directory, db) = open_snapshot(snapshot)?;
+    read_cycle_with_the_verify_item(&db, snapshot.project)?;
+    assert_eq!(
+        read_main_discovery(&db, snapshot.project)?,
+        "Ok(Idle)",
+        "main discovery"
+    );
+    Ok(())
+}
