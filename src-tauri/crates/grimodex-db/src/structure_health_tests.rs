@@ -1780,6 +1780,15 @@ fn same_surface_scan_is_scoped_to_one_project() -> Result<()> {
              VALUES (?1, 'entry-fexo-second', 'Zuvemi', 1)",
             [OTHER_PROJECT],
         )?;
+        // Each project has exactly one entry with this surface. Without the project
+        // filter, the scan of PROJECT would see two and record a finding that the
+        // count assertions below do not expect.
+        conn.execute(
+            "INSERT INTO codex_entries (project_id, id, name, version)
+             VALUES (?1, 'entry-lumeq-project', 'Lumeq', 1),
+                    (?2, 'entry-lumeq-other', 'Lumeq', 1)",
+            params![PROJECT, OTHER_PROJECT],
+        )?;
         let tx = conn.unchecked_transaction()?;
         detect_same_surfaces_in_tx(&tx, PROJECT, 100)?;
         assert_eq!(active_ambiguous_count(&tx, PROJECT)?, 1);
@@ -2143,6 +2152,439 @@ fn same_surface_check_runs_from_commit_apply_path() -> Result<()> {
         !FAIL_SURFACE_CHECK.get(),
         "the commit apply path did not run the same-surface check"
     );
+    Ok(())
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn same_surface_check_runs_from_commit_undo_and_redo_paths() -> Result<()> {
+    use crate::narrative_extraction::{
+        self as nx, AppendDecisionPayload, ApplyCommitPayload, CommitApplicationRef,
+        CommitOperation, CreateRunPayload, CreateTaskSeed, PrepareCommitPayload, ProposalSeed,
+        SaveProposalSetPayload,
+    };
+    const UNDO_PROJECT: &str = "project-commit-undo";
+    const UNDO_REQUEST: &str = "path-commit-undo";
+    let db = fixture()?;
+    create_project_through_writer(&db, UNDO_PROJECT)?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO codex_entries (project_id, id, name, version)
+             VALUES (?1, 'entry-path-undo', 'Path', 1)",
+            [UNDO_PROJECT],
+        )?;
+        Ok(())
+    })?;
+    let before = crate::load_narrative_runtime_policy_from_db(&db).expect("policy");
+    crate::set_narrative_runtime_policy(
+        &db,
+        crate::SetNarrativeRuntimePolicyInput {
+            expected_version: before.version,
+            runtime_mode: "manual-apply".into(),
+            maintenance_enabled: false,
+            generic_import_enabled: false,
+            background_ai_enabled: false,
+        },
+    )
+    .expect("set manual-apply");
+    // The same alias-change commit as the commit apply path test, applied without the flag.
+    let run_id = "run-path-undo";
+    let set_id = "set-path-undo";
+    let patch = json!({
+        "entryId": "entry-path-undo",
+        "baseVersion": 1,
+        "aliases": {"kind": "set", "values": ["Zuvemi"]}
+    });
+    nx::narrative_extraction_create_run(
+        &db,
+        CreateRunPayload {
+            run_id: Some(run_id.to_string()),
+            project_id: UNDO_PROJECT.to_string(),
+            surface_path_id: "codex.extract".to_string(),
+            scope_json: json!({}),
+            spec_json: json!({ "domain": "codex" }),
+            spec_digest: "spec-path-undo".to_string(),
+            snapshot_digest: Some("revision-1".to_string()),
+            catalog_digest: None,
+            registry_digest: None,
+            coverage_json: None,
+            tasks: vec![CreateTaskSeed {
+                task_id: Some("task-prepared".to_string()),
+                task_kind: "codex.plan-proposals".to_string(),
+                input_json: None,
+                priority: None,
+            }],
+        },
+    )?;
+    let saved = nx::narrative_extraction_save_proposal_set(
+        &db,
+        SaveProposalSetPayload {
+            run_id: run_id.to_string(),
+            project_id: UNDO_PROJECT.to_string(),
+            proposal_set_id: Some(set_id.to_string()),
+            set_kind: "codex.extract.review@1".to_string(),
+            summary_json: None,
+            proposals: vec![ProposalSeed {
+                proposal_id: Some("prop-path-undo".to_string()),
+                proposal_key: "key-path-undo".to_string(),
+                kind: "codex.entry.patch".to_string(),
+                payload_json: patch.clone(),
+                reconciliation_envelope: Some(commit_envelope(run_id)),
+            }],
+        },
+    )?;
+    let proposal_id = saved["proposals"][0]["proposalId"]
+        .as_str()
+        .expect("proposal id")
+        .to_string();
+    let revision_id = saved["proposals"][0]["revisionId"]
+        .as_str()
+        .expect("revision id")
+        .to_string();
+    nx::narrative_extraction_append_decision(
+        &db,
+        AppendDecisionPayload {
+            run_id: run_id.to_string(),
+            project_id: UNDO_PROJECT.to_string(),
+            proposal_id: proposal_id.clone(),
+            revision_id: revision_id.clone(),
+            decision: "approved".to_string(),
+            decision_json: Some(json!({"actorKind": "ai"})),
+            created_by: Some("agent:planner".to_string()),
+        },
+    )?;
+    let prepared = nx::narrative_extraction_prepare_commit(
+        &db,
+        PrepareCommitPayload {
+            project_id: UNDO_PROJECT.to_string(),
+            run_id: run_id.to_string(),
+            proposal_set_id: set_id.to_string(),
+            request_id: UNDO_REQUEST.to_string(),
+            plan_digest: "client-ignored".to_string(),
+            session_id: "sess-path-undo".to_string(),
+            surface: Some("narrative-extraction".to_string()),
+            operations: vec![CommitOperation {
+                kind: "codex.entry.patch".to_string(),
+                payload: patch,
+                proposal_id: proposal_id.clone(),
+                revision_id: revision_id.clone(),
+            }],
+            applications: vec![CommitApplicationRef {
+                proposal_id,
+                revision_id,
+            }],
+            expected_tail_ordinal: None,
+            entity_bindings: vec![],
+            expected_calendar_version: None,
+        },
+    )?;
+    nx::narrative_extraction_apply_commit(
+        &db,
+        ApplyCommitPayload {
+            project_id: UNDO_PROJECT.to_string(),
+            prepared_commit_id: prepared["preparedCommitId"]
+                .as_str()
+                .expect("prepared commit id")
+                .to_string(),
+            request_id: UNDO_REQUEST.to_string(),
+            session_id: "sess-path-undo".to_string(),
+            expected_version: prepared["version"].as_i64(),
+        },
+    )?;
+    let commit_id: String = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT id FROM narrative_apply_commits WHERE project_id = ?1",
+            [UNDO_PROJECT],
+            |row| row.get(0),
+        )?)
+    })?;
+    // Undo and redo use different request ids. Repeating a request id returns the
+    // stored response without changing anything, so the check must not run then.
+    let undo = |request_id: &str| {
+        nx::narrative_extraction_undo_commit(
+            &db,
+            serde_json::from_value(json!({
+                "projectId": UNDO_PROJECT,
+                "sessionId": "sess-path-undo",
+                "commitId": commit_id,
+                "requestId": request_id,
+            }))?,
+        )
+    };
+    let redo = |request_id: &str| {
+        nx::narrative_extraction_redo_commit(
+            &db,
+            serde_json::from_value(json!({
+                "projectId": UNDO_PROJECT,
+                "sessionId": "sess-path-undo",
+                "commitId": commit_id,
+                "requestId": request_id,
+            }))?,
+        )
+    };
+    FAIL_SURFACE_CHECK.set(true);
+    undo("undo-path-undo")?;
+    assert!(
+        !FAIL_SURFACE_CHECK.get(),
+        "the commit undo path did not run the same-surface check"
+    );
+    FAIL_SURFACE_CHECK.set(true);
+    undo("undo-path-undo")?;
+    assert!(
+        FAIL_SURFACE_CHECK.get(),
+        "a replayed commit undo ran the same-surface check"
+    );
+    FAIL_SURFACE_CHECK.set(true);
+    redo("redo-path-undo")?;
+    assert!(
+        !FAIL_SURFACE_CHECK.get(),
+        "the commit redo path did not run the same-surface check"
+    );
+    FAIL_SURFACE_CHECK.set(true);
+    redo("redo-path-undo")?;
+    assert!(
+        FAIL_SURFACE_CHECK.get(),
+        "a replayed commit redo ran the same-surface check"
+    );
+    FAIL_SURFACE_CHECK.set(false);
+    Ok(())
+}
+
+#[cfg(feature = "test-failpoints")]
+fn apply_single_operation_commit_for_surface_test(
+    db: &Database,
+    project_id: &str,
+    tag: &str,
+    op_kind: &str,
+    payload: Value,
+) -> Result<String> {
+    use crate::narrative_extraction::{
+        self as nx, AppendDecisionPayload, ApplyCommitPayload, CommitApplicationRef,
+        CommitOperation, CreateRunPayload, CreateTaskSeed, PrepareCommitPayload, ProposalSeed,
+        SaveProposalSetPayload,
+    };
+    let before = crate::load_narrative_runtime_policy_from_db(db).expect("policy");
+    crate::set_narrative_runtime_policy(
+        db,
+        crate::SetNarrativeRuntimePolicyInput {
+            expected_version: before.version,
+            runtime_mode: "manual-apply".into(),
+            maintenance_enabled: false,
+            generic_import_enabled: false,
+            background_ai_enabled: false,
+        },
+    )
+    .expect("set manual-apply");
+    let run_id = format!("run-{tag}");
+    let set_id = format!("set-{tag}");
+    let session_id = format!("sess-{tag}");
+    let request_id = format!("apply-{tag}");
+    nx::narrative_extraction_create_run(
+        db,
+        CreateRunPayload {
+            run_id: Some(run_id.clone()),
+            project_id: project_id.to_string(),
+            surface_path_id: "codex.extract".to_string(),
+            scope_json: json!({}),
+            spec_json: json!({ "domain": "codex" }),
+            spec_digest: format!("spec-{tag}"),
+            snapshot_digest: Some("revision-1".to_string()),
+            catalog_digest: None,
+            registry_digest: None,
+            coverage_json: None,
+            tasks: vec![CreateTaskSeed {
+                // commit_envelope names this task, so the id must match it.
+                task_id: Some("task-prepared".to_string()),
+                task_kind: "codex.plan-proposals".to_string(),
+                input_json: None,
+                priority: None,
+            }],
+        },
+    )?;
+    let saved = nx::narrative_extraction_save_proposal_set(
+        db,
+        SaveProposalSetPayload {
+            run_id: run_id.clone(),
+            project_id: project_id.to_string(),
+            proposal_set_id: Some(set_id.clone()),
+            set_kind: "codex.extract.review@1".to_string(),
+            summary_json: None,
+            proposals: vec![ProposalSeed {
+                proposal_id: Some(format!("prop-{tag}")),
+                proposal_key: format!("key-{tag}"),
+                kind: op_kind.to_string(),
+                payload_json: payload.clone(),
+                reconciliation_envelope: Some(commit_envelope(&run_id)),
+            }],
+        },
+    )?;
+    let proposal_id = saved["proposals"][0]["proposalId"]
+        .as_str()
+        .expect("proposal id")
+        .to_string();
+    let revision_id = saved["proposals"][0]["revisionId"]
+        .as_str()
+        .expect("revision id")
+        .to_string();
+    nx::narrative_extraction_append_decision(
+        db,
+        AppendDecisionPayload {
+            run_id: run_id.clone(),
+            project_id: project_id.to_string(),
+            proposal_id: proposal_id.clone(),
+            revision_id: revision_id.clone(),
+            decision: "approved".to_string(),
+            decision_json: Some(json!({"actorKind": "ai"})),
+            created_by: Some("agent:planner".to_string()),
+        },
+    )?;
+    let prepared = nx::narrative_extraction_prepare_commit(
+        db,
+        PrepareCommitPayload {
+            project_id: project_id.to_string(),
+            run_id: run_id.clone(),
+            proposal_set_id: set_id,
+            request_id: request_id.clone(),
+            plan_digest: "client-ignored".to_string(),
+            session_id: session_id.clone(),
+            surface: Some("narrative-extraction".to_string()),
+            operations: vec![CommitOperation {
+                kind: op_kind.to_string(),
+                payload,
+                proposal_id: proposal_id.clone(),
+                revision_id: revision_id.clone(),
+            }],
+            applications: vec![CommitApplicationRef {
+                proposal_id,
+                revision_id,
+            }],
+            expected_tail_ordinal: None,
+            entity_bindings: vec![],
+            expected_calendar_version: None,
+        },
+    )?;
+    nx::narrative_extraction_apply_commit(
+        db,
+        ApplyCommitPayload {
+            project_id: project_id.to_string(),
+            prepared_commit_id: prepared["preparedCommitId"]
+                .as_str()
+                .expect("prepared commit id")
+                .to_string(),
+            request_id,
+            session_id,
+            expected_version: prepared["version"].as_i64(),
+        },
+    )?;
+    let commit_id: String = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT id FROM narrative_apply_commits WHERE project_id = ?1",
+            [project_id],
+            |row| row.get(0),
+        )?)
+    })?;
+    Ok(commit_id)
+}
+
+#[cfg(feature = "test-failpoints")]
+fn undo_commit_for_surface_test(
+    db: &Database,
+    project_id: &str,
+    commit_id: &str,
+    session_id: &str,
+    request_id: &str,
+) -> Result<()> {
+    crate::narrative_extraction::narrative_extraction_undo_commit(
+        db,
+        serde_json::from_value(json!({
+            "projectId": project_id,
+            "sessionId": session_id,
+            "commitId": commit_id,
+            "requestId": request_id,
+        }))?,
+    )?;
+    Ok(())
+}
+
+// The check condition at undo.rs (entityKind == codex_entry and opKind not bind) must hold
+// for the check to run. These two commits each fail one part of it, so the check must not run.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn same_surface_check_skips_undo_of_bind_only_commit() -> Result<()> {
+    const BIND_PROJECT: &str = "project-bind-only";
+    let db = fixture()?;
+    create_project_through_writer(&db, BIND_PROJECT)?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO codex_entries (project_id, id, name, version)
+             VALUES (?1, 'entry-bind-target', 'Hasul', 1)",
+            [BIND_PROJECT],
+        )?;
+        Ok(())
+    })?;
+    let commit_id = apply_single_operation_commit_for_surface_test(
+        &db,
+        BIND_PROJECT,
+        "bind",
+        "codex.entity.bind-existing",
+        json!({
+            "entryId": "entry-bind-target",
+            "narrativeEntityId": "narrative-bind-target"
+        }),
+    )?;
+    // The bind is journaled as a codex_entry with the bind op kind, which changes no surface.
+    FAIL_SURFACE_CHECK.set(true);
+    undo_commit_for_surface_test(&db, BIND_PROJECT, &commit_id, "sess-bind", "undo-bind")?;
+    assert!(
+        FAIL_SURFACE_CHECK.get(),
+        "an undo of a bind-only commit ran the same-surface check"
+    );
+    FAIL_SURFACE_CHECK.set(false);
+    Ok(())
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn same_surface_check_skips_undo_of_relation_only_commit() -> Result<()> {
+    const RELATION_PROJECT: &str = "project-relation-only";
+    let db = fixture()?;
+    create_project_through_writer(&db, RELATION_PROJECT)?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO codex_entries (project_id, id, name, version)
+             VALUES (?1, 'entry-skip-a', 'Ondil', 1), (?1, 'entry-skip-b', 'Pezur', 1)",
+            [RELATION_PROJECT],
+        )?;
+        Ok(())
+    })?;
+    let commit_id = apply_single_operation_commit_for_surface_test(
+        &db,
+        RELATION_PROJECT,
+        "relation",
+        "codex.relation.create",
+        json!({
+            "relationId": "relation-skip-target",
+            "fromCodexId": "entry-skip-a",
+            "toCodexId": "entry-skip-b",
+            "relationType": "knows",
+            "directionality": "directed",
+            "forwardLabel": "knows"
+        }),
+    )?;
+    // The relation is journaled under a kind other than codex_entry, so the check must not run.
+    FAIL_SURFACE_CHECK.set(true);
+    undo_commit_for_surface_test(
+        &db,
+        RELATION_PROJECT,
+        &commit_id,
+        "sess-relation",
+        "undo-relation",
+    )?;
+    assert!(
+        FAIL_SURFACE_CHECK.get(),
+        "an undo of a relation-only commit ran the same-surface check"
+    );
+    FAIL_SURFACE_CHECK.set(false);
     Ok(())
 }
 
