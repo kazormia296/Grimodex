@@ -2751,18 +2751,60 @@ describe("SceneInterpretationSection — 重複の選択肢の番号（年表の
     );
   });
 
-  it.each([
-    ["別の出来事として入れる", "create-as-new"],
-    ["保留", "hold"],
-  ])("sends no number with %s, even with one row", async (label, choice) => {
+  it("sends no number with 保留, even with one row", async () => {
     titled("e1");
     resolveDuplicate.mockResolvedValue(decided);
     await reachDuplicate([hint("e1")]);
-    const clicked = await cardChoice(label);
+    const clicked = await cardChoice("保留");
     await act(async () => {
       fireEvent.click(clicked);
     });
-    expect(resolveDuplicate).toHaveBeenCalledExactlyOnceWith(duplicate, choice);
+    expect(resolveDuplicate).toHaveBeenCalledExactlyOnceWith(duplicate, "hold");
+  });
+
+  // 「作る」 records the one row on screen as a different event, as the chronicle's card does.
+  it("sends the one row's number with 別の出来事として入れる, as a different event", async () => {
+    titled("e1");
+    resolveDuplicate.mockResolvedValue(decided);
+    await reachDuplicate([hint("e1")]);
+    const clicked = await cardChoice("別の出来事として入れる");
+    await act(async () => {
+      fireEvent.click(clicked);
+    });
+    expect(resolveDuplicate).toHaveBeenCalledExactlyOnceWith(
+      duplicate,
+      "create-as-new",
+      ["e1"],
+      undefined,
+    );
+  });
+
+  it("sends no number with 別の出来事として入れる when no row is on screen", async () => {
+    titled();
+    resolveDuplicate.mockResolvedValue(decided);
+    await reachDuplicate([hint("e1")]);
+    const clicked = await cardChoice("別の出来事として入れる");
+    await act(async () => {
+      fireEvent.click(clicked);
+    });
+    expect(resolveDuplicate).toHaveBeenCalledExactlyOnceWith(
+      duplicate,
+      "create-as-new",
+    );
+  });
+
+  it("sends no number with 別の出来事として入れる when two rows are on screen", async () => {
+    titled("e1", "e2");
+    resolveDuplicate.mockResolvedValue(decided);
+    await reachDuplicate([hint("e1"), hint("e2")]);
+    const clicked = await cardChoice("別の出来事として入れる");
+    await act(async () => {
+      fireEvent.click(clicked);
+    });
+    expect(resolveDuplicate).toHaveBeenCalledExactlyOnceWith(
+      duplicate,
+      "create-as-new",
+    );
   });
 
   it("keeps the number when the same choice is sent again after a failure", async () => {
