@@ -729,7 +729,7 @@ describe("作者の本文提案の取り消し", () => {
     expect(editorBody()?.getAttribute("contenteditable")).toBe("false");
     expect(revertRequests).toHaveLength(0);
     expect(ordinaryPayloads).toHaveLength(0);
-    await act(flushAllAutoSaves);
+    await act(() => flushAllAutoSaves({ preexistingDraft: true }));
   }
 
   it("静止の lease 中の flush で本文が反映前と一致すれば取消を 1 回送り、通常の保存は行わない", async () => {

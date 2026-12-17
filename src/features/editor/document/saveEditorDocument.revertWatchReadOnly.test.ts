@@ -59,7 +59,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("編集不可でも本文が反映前と一致すれば取消を添えて保存する", async () => {
+it("保存は本文が反映前と一致すれば取消を添えて保存する", async () => {
   const { preDoc, services } = prepare();
   await saveEditorDocument(binding, preDoc, services);
 
@@ -71,7 +71,7 @@ it("編集不可でも本文が反映前と一致すれば取消を添えて保�
   expect(proseRevertWatch.get(binding.id)).toBeUndefined();
 });
 
-it("編集不可で本文が反映前と一致しなければ取消を添えず保存する", async () => {
+it("保存は本文が反映前と一致しなければ取消を添えずに保存する", async () => {
   const { currentDoc, services } = prepare();
   await saveEditorDocument(binding, currentDoc, services);
 
@@ -80,4 +80,39 @@ it("編集不可で本文が反映前と一致しなければ取消を添えず�
     "proseRevertStagingId",
   );
   expect(proseRevertWatch.get(binding.id)).toBeUndefined();
+});
+
+it("取消を消費した後は同じ本文の 2 回目の保存に取消を添えない", async () => {
+  const { preDoc, services } = prepare();
+  const first = await saveEditorDocument(binding, preDoc, services);
+  await saveEditorDocument(first.binding, preDoc, services);
+
+  expect(services.persistSceneBody).toHaveBeenCalledTimes(2);
+  expect(services.persistSceneBody.mock.calls[0][2]).toHaveProperty(
+    "proseRevertStagingId",
+    "stg-1",
+  );
+  expect(services.persistSceneBody.mock.calls[1][2]).not.toHaveProperty(
+    "proseRevertStagingId",
+  );
+});
+
+it("stagedProse 付きの保存では取消を添えず監視を保持する", async () => {
+  const { preDoc, services } = prepare();
+  const watch = proseRevertWatch.get(binding.id);
+  expect(watch).toBeDefined();
+  await saveEditorDocument(binding, preDoc, services, {
+    stagedProse: {
+      stagingId: "stg-2",
+      steps: [],
+      unplacedBeatsDoc: "[]",
+      beforeSend: vi.fn(),
+    },
+  });
+
+  expect(services.persistSceneBody).toHaveBeenCalledOnce();
+  const options = services.persistSceneBody.mock.calls[0][2];
+  expect(options.proseStagingId).toBe("stg-2");
+  expect(options).not.toHaveProperty("proseRevertStagingId");
+  expect(proseRevertWatch.get(binding.id)).toBe(watch);
 });
