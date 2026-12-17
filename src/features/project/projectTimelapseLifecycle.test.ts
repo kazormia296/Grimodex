@@ -135,7 +135,7 @@ describe("Project Timelapse lifecycle", () => {
     expect(runtime.startExternalWriteFeed).not.toHaveBeenCalled();
   });
 
-  it("marks a feed start that its own gate declines begun and settled, once each", async () => {
+  it("marks a feed start whose callee calls canStart and returns begun and settled, once each", async () => {
     let declined = false;
     runtime.startExternalWriteFeed.mockImplementationOnce(
       async (activation) => {
@@ -150,6 +150,63 @@ describe("Project Timelapse lifecycle", () => {
     );
     expect(declined).toBe(true);
     expect(performance.getEntriesByName(FEED_STARTED_MARK)).toHaveLength(1);
+  });
+
+  it("keeps a successful feed start's result when a mark cannot be recorded", async () => {
+    const markSpy = vi.spyOn(performance, "mark").mockImplementation(() => {
+      throw new Error("mark unavailable");
+    });
+    try {
+      lifecycle.scheduleExternalWriteFeedStart("project-1", generation);
+      await flushQuiescenceProviderStage("scoped-mutations");
+      expect(runtime.startExternalWriteFeed).toHaveBeenCalledOnce();
+      expect(markSpy).toHaveBeenCalledWith(FEED_STARTED_MARK);
+      expect(markSpy).toHaveBeenCalledWith(FEED_SETTLED_MARK);
+    } finally {
+      markSpy.mockRestore();
+    }
+  });
+
+  it("keeps a rejected feed start's result when a mark cannot be recorded", async () => {
+    const failure = new Error("feed persistence rejected");
+    runtime.startExternalWriteFeed.mockRejectedValueOnce(failure);
+    const markSpy = vi.spyOn(performance, "mark").mockImplementation(() => {
+      throw new Error("mark unavailable");
+    });
+    try {
+      lifecycle.scheduleExternalWriteFeedStart("project-1", generation);
+      const rejection = await flushQuiescenceProviderStage(
+        "scoped-mutations",
+      ).catch((error: unknown) => error);
+      expect(rejection).toMatchObject({
+        name: "QuiescenceProviderStageError",
+      });
+      const providerError = (rejection as AggregateError)
+        .errors[0] as AggregateError;
+      expect(providerError.errors[0]).toBe(failure);
+      expect(markSpy).toHaveBeenCalledWith(FEED_SETTLED_MARK);
+    } finally {
+      markSpy.mockRestore();
+    }
+  });
+
+  it("records the settled mark before the scoped drain resolves on success", async () => {
+    lifecycle.scheduleExternalWriteFeedStart("project-1", generation);
+    await flushQuiescenceProviderStage("scoped-mutations");
+    expect(performance.getEntriesByName(FEED_STARTED_MARK)).toHaveLength(1);
+    expect(performance.getEntriesByName(FEED_SETTLED_MARK)).toHaveLength(1);
+  });
+
+  it("records the settled mark before the scoped drain rejects on a rejected start", async () => {
+    runtime.startExternalWriteFeed.mockRejectedValueOnce(
+      new Error("feed persistence rejected"),
+    );
+    lifecycle.scheduleExternalWriteFeedStart("project-1", generation);
+    await flushQuiescenceProviderStage("scoped-mutations").catch(
+      () => undefined,
+    );
+    expect(performance.getEntriesByName(FEED_STARTED_MARK)).toHaveLength(1);
+    expect(performance.getEntriesByName(FEED_SETTLED_MARK)).toHaveLength(1);
   });
 
   it("retries a failed genesis through the registered Project callback", async () => {
