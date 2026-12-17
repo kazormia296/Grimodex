@@ -105,7 +105,6 @@ describe("ApplicationBootstrapHost close failure state", () => {
 describe("作品を開いたときの本文紐づけの補完", () => {
   const host = () => (
     <ApplicationBootstrapHost
-      onWebEditorImportRequested={() => {}}
       renderCloseFailureDialog={() => null}
       runtimeCapabilities={resolveRuntimeCapabilities("web")}
     />
@@ -154,7 +153,6 @@ describe("作品を開いたときの本文紐づけの補完", () => {
     await act(async () => {
       render(
         <ApplicationBootstrapHost
-          onWebEditorImportRequested={() => {}}
           renderCloseFailureDialog={() => null}
           runtimeCapabilities={resolveRuntimeCapabilities("electron")}
         />,
