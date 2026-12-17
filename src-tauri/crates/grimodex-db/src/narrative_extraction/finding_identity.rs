@@ -577,10 +577,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn entry_surface_changes_rule_registry_digest() -> anyhow::Result<()> {
+    fn entry_surface_registry_digests() -> anyhow::Result<(String, String)> {
         let mut registry = bundled_finding_rule_registry()?;
-        let current = crate::narrative_extraction::current_maintenance_coordinates()?;
         // Hold the other two inputs to the Verify coordinate constant.
         let roles: Value = serde_json::from_str(include_str!(
             "../../../../../policies/narrative/narrative-dependency-role-registry.json"
@@ -597,9 +595,30 @@ mod tests {
             ))?;
             Ok(format!("sha256:{}", hex::encode(Sha256::digest(bytes))))
         };
-        assert_eq!(current.rule_registry_digest, digest(&registry)?);
+        let with_rule = digest(&registry)?;
         registry.rules.retain(|rule| rule.rule_id != HEALTH_RULE);
-        assert_ne!(current.rule_registry_digest, digest(&registry)?);
+        Ok((with_rule, digest(&registry)?))
+    }
+
+    #[test]
+    fn entry_surface_changes_rule_registry_digest() -> anyhow::Result<()> {
+        let current = crate::narrative_extraction::current_maintenance_coordinates()?;
+        let (with_rule, without_rule) = entry_surface_registry_digests()?;
+        assert_eq!(current.rule_registry_digest, with_rule);
+        assert_ne!(current.rule_registry_digest, without_rule);
+        Ok(())
+    }
+
+    #[test]
+    fn entry_surface_rule_absence_restores_the_previous_rule_registry_digest(
+    ) -> anyhow::Result<()> {
+        let (_, without_rule) = entry_surface_registry_digests()?;
+        // The digest covers every byte of the canonical JSON, so matching the baseline
+        // also checks the canonical form of both pre-existing rules.
+        assert_eq!(
+            without_rule,
+            "sha256:5d096d7627174d7637107143c90fa05809dbbc0a8bc55172f7333aa7cc854f2a"
+        );
         Ok(())
     }
 

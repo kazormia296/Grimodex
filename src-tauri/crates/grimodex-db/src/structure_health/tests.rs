@@ -183,6 +183,85 @@ fn entry_surface_rejects_unregistered_reasons_without_writing() -> Result<()> {
 }
 
 #[test]
+fn entry_surface_reason_must_match_byte_for_byte() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let record = |reason_code| {
+            record_health_change_in_tx(
+                &tx,
+                PROJECT,
+                HealthSubject::AmbiguousIdentity("Zuvemi"),
+                HealthChange::Present(HealthBasis {
+                    detector_version: "1",
+                    reason_code,
+                    facts: &[ENTRY, "entry-jiku"],
+                }),
+                100,
+            )
+        };
+        let before = counters(&tx)?;
+        for reason in [
+            "",
+            "SURFACE-MATCHES-MULTIPLE-ENTRIES",
+            " surface-matches-multiple-entries ",
+            "surface－matches-multiple-entries",
+        ] {
+            assert!(
+                matches!(record(reason), Err(HealthStorageError::UnregisteredReason)),
+                "{reason:?}"
+            );
+            assert_eq!(counters(&tx)?, before, "{reason:?}");
+        }
+        let id = record("surface-matches-multiple-entries")?;
+        assert_eq!(active_ambiguous_count(&tx, PROJECT)?, 1);
+        assert_eq!(detail(&tx, &id, 100)?.history[0].change_kind, "opened");
+        Ok(())
+    })
+}
+
+fn entry_surface_basis_digest(facts: &[&str]) -> [u8; 32] {
+    HealthBasis {
+        detector_version: "1",
+        reason_code: "surface-matches-multiple-entries",
+        facts,
+    }
+    .digest()
+}
+
+#[test]
+fn basis_digest_ignores_fact_order_and_duplicates() {
+    let digest = entry_surface_basis_digest(&[ENTRY, "entry-jiku"]);
+    assert_eq!(digest, entry_surface_basis_digest(&["entry-jiku", ENTRY]));
+    assert_eq!(digest, entry_surface_basis_digest(&[ENTRY, ENTRY, "entry-jiku"]));
+}
+
+#[test]
+fn two_shared_notations_make_two_findings() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            r#"UPDATE codex_entries SET name = 'Zuvemi', aliases = '["Tavo"]'
+                WHERE project_id = ?1"#,
+            [PROJECT],
+        )?;
+        detect_same_surfaces_in_tx(&tx, PROJECT, 100)?;
+        assert_eq!(active_ambiguous_count(&tx, PROJECT)?, 2);
+        let expected = entry_surface_basis_digest(&[ENTRY, "entry-jiku"]);
+        for surface in ["Zuvemi", "Tavo"] {
+            let key = SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity(surface))?;
+            let basis: [u8; 32] = tx.query_row(
+                "SELECT basis_digest FROM narrative_structure_health_findings
+                  WHERE project_id = ?1 AND finding_id = ?2 AND state = 'active'",
+                params![PROJECT, key.finding_id(PROJECT)],
+                |row| row.get(0),
+            )?;
+            assert_eq!(basis, expected, "{surface}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn same_surface_counts_distinct_entries_and_keeps_only_digests() -> Result<()> {
     fixture()?.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
