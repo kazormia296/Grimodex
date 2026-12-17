@@ -779,7 +779,7 @@ test("the feed-start wait asks the harness for the sample interval, not the 500 
   };
   assert.deepEqual(await feedWait(fixture), { started: 1, settled: 1 });
   assert.deepEqual(asked, [FEED_SETTLE_SAMPLE_MS]);
-  assert.ok(FEED_SETTLE_SAMPLE_MS >= 10 && FEED_SETTLE_SAMPLE_MS <= 50);
+  assert.ok(FEED_SETTLE_SAMPLE_MS >= 10 && FEED_SETTLE_SAMPLE_MS <= 25);
 });
 
 test("the feed-start wait keeps the 30 s decision budget, and its harness backstop stays above it", () => {
