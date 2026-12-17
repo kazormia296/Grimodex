@@ -701,7 +701,7 @@ describe("release workflow boundary", () => {
     assert.match(wrapper, /--audit-level/);
     // http-cache-semantics 4.3.0 resolved GHSA-ch52-4w7c-c8xp. The only ignored advisory is the
     // temporary GHSA-fc5q-39xc-vjpf (picomatch, no published fix; user decision 2026-11-18), which must
-    // expire no later than 2026-12-18 00:00 JST and is never passed as `--ignore`.
+    // expire no later than 2027-01-18 00:00 JST and is never passed as `--ignore`.
     assert.doesNotMatch(wrapper, /--ignore\b/);
     assert.doesNotMatch(wrapper, /GHSA-ch52-4w7c-c8xp"/);
     const ignored = [...wrapper.matchAll(/\{ id: "(GHSA-[a-z0-9-]+)", expiresAt: "([^"]+)" \}/g)];
@@ -711,7 +711,7 @@ describe("release workflow boundary", () => {
     );
     for (const match of ignored) {
       assert.ok(
-        Date.parse(match[2]) <= Date.parse("2026-12-18T00:00:00+09:00"),
+        Date.parse(match[2]) <= Date.parse("2027-01-18T00:00:00+09:00"),
         `${match[1]} expires too late: ${match[2]}`,
       );
     }

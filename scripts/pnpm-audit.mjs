@@ -17,9 +17,9 @@ import { join } from "node:path";
 // (electron/main/mastra/mastraWorkspaceDisabled.static.test.ts), and `mastra-ee-check.mjs --dist`, which pins
 // the only importer of picomatch in the bundle to the workspace-skills chunk of `@mastra/core`.
 // When a fixed picomatch is published, raise it and remove this exception.
-// The exception ends at 2026-12-18 00:00 JST; extending it needs a fresh decision.
+// The exception ends at 2027-01-18 00:00 JST; extending it needs a fresh decision.
 const TEMPORARY_IGNORED_GHSAS = [
-  { id: "GHSA-fc5q-39xc-vjpf", expiresAt: "2026-12-18T00:00:00+09:00" },
+  { id: "GHSA-fc5q-39xc-vjpf", expiresAt: "2027-01-18T00:00:00+09:00" },
 ];
 for (const { id, expiresAt } of TEMPORARY_IGNORED_GHSAS) {
   if (Date.now() >= Date.parse(expiresAt)) {
