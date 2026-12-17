@@ -166,6 +166,7 @@ const LIFECYCLE_PHASES = new Set([
   "old-scope-persisted",
   "authority-commit",
   "new-scope-hydrated",
+  "switch-failed",
 ]);
 
 /** The quiescence stages, in the order flushStrictQuiescence runs them. */
@@ -205,15 +206,20 @@ function withinProbeBudget(work, fallback) {
   return Promise.race([settled, budget]).finally(() => clearTimeout(timer));
 }
 
-/** The quiescence marks the renderer has recorded, oldest first. */
-async function readQuiescenceMarkNames(page) {
+/** The renderer's own `grimodex.` marks, oldest first: quiescence and the open's start. */
+const JOURNEY_MARK_PREFIX = "grimodex.";
+const WORKSPACE_OPEN_START_MARK = "grimodex.workspaceOpen.start";
+const WORKSPACE_OPEN_GATE_ENTER_MARK = "grimodex.workspaceOpen.gate.enter";
+const WORKSPACE_OPEN_GATE_EXIT_MARK = "grimodex.workspaceOpen.gate.exit";
+
+async function readJourneyMarkNames(page) {
   return page.evaluate(
     (prefix) =>
       globalThis.performance
         .getEntriesByType("mark")
         .map((entry) => entry.name)
         .filter((name) => name.startsWith(prefix)),
-    QUIESCENCE_PREFIX,
+    JOURNEY_MARK_PREFIX,
   );
 }
 
@@ -222,13 +228,15 @@ async function readQuiescenceMarkNames(page) {
  * recorded after `baseline` (the count taken just before the open), so an earlier
  * run's marks never count. It reports the last run's open stage, or how the run
  * ended. The words are fixed: none, between-stages, open:<stage>, complete,
- * failed[:<stage>], or unreadable.
+ * failed[:<stage>], reset (fewer marks than the baseline: the baseline is void),
+ * or unreadable.
  */
 export function quiescenceStateSince(names, baseline) {
   if (!Array.isArray(names) || !Number.isSafeInteger(baseline)) {
     return "unreadable";
   }
-  const marks = names.slice(baseline <= names.length ? baseline : 0);
+  if (baseline > names.length) return "reset";
+  const marks = names.slice(baseline);
   const start = marks.lastIndexOf(`${QUIESCENCE_PREFIX}start`);
   if (start < 0) return "none";
   const open = [];
@@ -280,11 +288,128 @@ async function auditWaitFailure(page, state) {
   const names =
     state.marksBaseline === null
       ? null
-      : await withinProbeBudget(() => readQuiescenceMarkNames(page), null);
+      : await withinProbeBudget(() => readJourneyMarkNames(page), null);
   const code = state.hydrated ? "AUDIT_READ_UNANSWERED" : "SWITCH_NOT_HYDRATED";
   const quiescence = quiescenceStateSince(names, state.marksBaseline);
   return new Error(
-    `${code}: phase=${phaseWord(state.phase)} quiescence=${quiescence} read=${state.read}`,
+    `${code}: phase=${phaseWord(state.phase)} quiescence=${quiescence} read=${state.read} ${markWords(names, state.marksBaseline)}`,
+  );
+}
+
+/**
+ * The project-load gate of the open that `open_workspace` started, from the marks
+ * after the baseline: `none` (never entered), `entered` (entered but not yet passed:
+ * it waits, or it threw inside the gate), `exited` (passed), `reset` (the baseline is
+ * void), or `?` when unknown. Only the two fixed gate marks are read.
+ */
+export function gateStateSince(names, baseline) {
+  if (!Array.isArray(names) || !Number.isSafeInteger(baseline)) return "?";
+  if (baseline > names.length) return "reset";
+  const marks = names.slice(baseline);
+  const enter = marks.lastIndexOf(WORKSPACE_OPEN_GATE_ENTER_MARK);
+  if (enter < 0) return "none";
+  return marks.indexOf(WORKSPACE_OPEN_GATE_EXIT_MARK, enter + 1) < 0
+    ? "entered"
+    : "exited";
+}
+
+/**
+ * The marks after the baseline, as fixed words: whether this open reached its start
+ * mark (after the flush, before the native swap), the gate's state (`gateStateSince`),
+ * and how many marks came after the baseline. `?` when unknown, `reset` when the marks
+ * shrank below the baseline.
+ */
+export function markWords(names, baseline) {
+  if (!Array.isArray(names) || !Number.isSafeInteger(baseline)) {
+    return "openStart=? projectGate=? marks=?";
+  }
+  if (baseline > names.length) return "openStart=? projectGate=? marks=reset";
+  const after = names.slice(baseline);
+  const openStart = after.includes(WORKSPACE_OPEN_START_MARK) ? "y" : "n";
+  const gate = gateStateSince(names, baseline);
+  return `openStart=${openStart} projectGate=${gate} marks=${after.length}`;
+}
+
+/**
+ * The workspace transition IDs this path's events carry now. A switch that the open
+ * starts gets a new ID, so this list is the baseline that separates an earlier failure.
+ */
+export async function readWorkspaceTransitionIds(harness, page, workspace) {
+  const events = await harness.readLifecycleTrace(page);
+  return [
+    ...new Set(
+      events
+        .filter(
+          (event) =>
+            event?.kind === "workspace" &&
+            event.to?.workspacePath === workspace,
+        )
+        .map((event) => event.transitionId),
+    ),
+  ];
+}
+
+/**
+ * The failure the product reported for this run's own switch, or null. The newest
+ * event of this path must be a `switch-failed`, and its transition must be new: absent
+ * from the baseline taken before the open. A null baseline proves nothing: no failure.
+ */
+export function switchFailureSince(events, workspace, baselineIds) {
+  if (!Array.isArray(events) || !Array.isArray(baselineIds)) return null;
+  let newest = null;
+  for (const event of events) {
+    if (event?.kind === "workspace" && event.to?.workspacePath === workspace) {
+      newest = event;
+    }
+  }
+  if (newest === null || newest.phase !== "switch-failed") return null;
+  if (baselineIds.includes(newest.transitionId)) return null;
+  return newest.failure ?? {};
+}
+
+const SAFE_FAILURE_WORD = /^[A-Za-z0-9_]{1,64}$/u;
+
+/** A failure word as printed: the product's fixed name or code, or `-` when absent. */
+function failureWord(value) {
+  return typeof value === "string" && SAFE_FAILURE_WORD.test(value)
+    ? value
+    : "-";
+}
+
+function failureFlag(value) {
+  if (value === true) return "y";
+  if (value === false) return "n";
+  return "?";
+}
+
+/** The fixed words of the product's failure report, one line. */
+export function failureWords(failure) {
+  return [
+    `outcome=${failureWord(failure.outcome)}`,
+    `error=${failureWord(failure.errorName)}/${failureWord(failure.errorCode)}`,
+    `view=${failureWord(failure.view)}`,
+    `switching=${failureFlag(failure.switchInProgress)}`,
+    `lease=${failureFlag(failure.leaseAcquired)}`,
+    `gate=${failureFlag(failure.projectLoadGateAcquired)}`,
+    `native=${failureFlag(failure.nativeOpenRequested)}`,
+    `swap=${failureFlag(failure.swapDone)}`,
+    `saveRefused=${failureFlag(failure.saveRefused)}`,
+    `panelCloseBlocked=${failureFlag(failure.panelCloseBlocked)}`,
+  ].join(" ");
+}
+
+/**
+ * The early failure: the open ended without hydrating, and the product said so. It
+ * fails at once with its own fixed code, not at the 30 s budget, so the journey's
+ * gate is not weakened: the same switch would have failed at the budget.
+ */
+async function openEndedFailure(page, state, failure) {
+  const names =
+    state.marksBaseline === null
+      ? null
+      : await withinProbeBudget(() => readJourneyMarkNames(page), null);
+  return new Error(
+    `SWITCH_OPEN_ENDED_NOT_HYDRATED: phase=${phaseWord(state.phase)} quiescence=${quiescenceStateSince(names, state.marksBaseline)} read=${state.read} ${failureWords(failure)} ${markWords(names, state.marksBaseline)}`,
   );
 }
 
@@ -320,7 +445,19 @@ export async function waitForAuditRows(harness, page, workspace, options = {}) {
         return { ready: false, error: await auditWaitFailure(page, state) };
       }
       state.phase = lastWorkspaceOpenPhase(events, workspace) ?? state.phase;
-      if (!workspaceOpenHydrated(events, workspace)) return false;
+      if (!workspaceOpenHydrated(events, workspace)) {
+        // The open ended without hydrating and the product said so: fail now.
+        const failure = switchFailureSince(
+          events,
+          workspace,
+          options.traceBaseline ?? null,
+        );
+        if (failure === null) return false;
+        return {
+          ready: false,
+          error: await openEndedFailure(page, state, failure),
+        };
+      }
       state.hydrated = true;
       let rows;
       try {
@@ -375,14 +512,20 @@ export function createMastraAgentTurnJourney({ configureWorkspace }) {
           harness.invokeOk(gate.page, command, args);
         // The mark count before the open: the switch's quiescence is read from the marks after it.
         const marksBaseline = await withinProbeBudget(
-          () => readQuiescenceMarkNames(gate.page),
+          () => readJourneyMarkNames(gate.page),
           null,
         ).then((names) => (names === null ? null : names.length));
+        // The transitions this path already has: the open's own switch is not among them.
+        const traceBaseline = await withinProbeBudget(
+          () => readWorkspaceTransitionIds(harness, gate.page, workspace),
+          null,
+        );
         // Bind the main-trusted workspace (the identity carries it after Native's event).
         await invoke("open_workspace", { path: workspace });
         assert.deepEqual(
           await waitForAuditRows(harness, gate.page, workspace, {
             marksBaseline,
+            traceBaseline,
           }),
           [],
         );

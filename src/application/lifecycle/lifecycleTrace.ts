@@ -10,6 +10,7 @@ export const LIFECYCLE_TRANSITION_PHASES = [
   "old-scope-persisted",
   "authority-commit",
   "new-scope-hydrated",
+  "switch-failed",
 ] as const;
 
 export type LifecycleTransitionPhase =
@@ -29,6 +30,25 @@ export interface LifecycleTransitionInput {
   readonly to: LifecycleScopeIdentity;
 }
 
+/**
+ * What a workspace open that ended without hydrating reports. Every field is fixed:
+ * a name and a code in a strict character class, booleans, and the store's view word.
+ * The error message, paths and the store's error text never leave the open.
+ */
+export interface LifecycleSwitchFailure {
+  readonly outcome: "threw" | "returned";
+  readonly errorName: string | null;
+  readonly errorCode: string | null;
+  readonly view: string | null;
+  readonly switchInProgress: boolean;
+  readonly leaseAcquired: boolean;
+  readonly projectLoadGateAcquired: boolean;
+  readonly nativeOpenRequested: boolean;
+  readonly swapDone: boolean;
+  readonly saveRefused: boolean;
+  readonly panelCloseBlocked: boolean;
+}
+
 export interface LifecycleTraceEvent {
   readonly schemaVersion: 1;
   readonly transitionId: string;
@@ -38,6 +58,8 @@ export interface LifecycleTraceEvent {
   readonly phase: LifecycleTransitionPhase;
   readonly from: LifecycleScopeIdentity;
   readonly to: LifecycleScopeIdentity;
+  /** Present only on a `switch-failed` event. */
+  readonly failure?: LifecycleSwitchFailure;
 }
 
 export interface LifecycleTransitionTrace {
@@ -48,7 +70,10 @@ export interface LifecycleTransitionTrace {
    * suppressed.
    */
   advance: (
-    phase: Exclude<LifecycleTransitionPhase, "switch-requested">,
+    phase: Exclude<
+      LifecycleTransitionPhase,
+      "switch-requested" | "switch-failed"
+    >,
   ) => boolean;
   /** Fill target identity fields that are only known after native open/read. */
   updateTarget: (target: Partial<LifecycleScopeIdentity>) => void;
@@ -178,4 +203,51 @@ export function advanceActiveLifecycleTransition(
 ): boolean {
   const active = activeTransitions.at(-1);
   return active?.advance(phase) ?? false;
+}
+
+const SAFE_FAILURE_WORD = /^[A-Za-z][A-Za-z0-9_]{0,63}$/u;
+const FAILURE_CODE_PREFIX = /^([A-Z][A-Z0-9_]{2,63})(?::|$)/u;
+
+/**
+ * The name and the leading code of an error, each only in its fixed shape. A message
+ * that does not start with a code yields no code; the message itself is never read out.
+ */
+export function describeSwitchError(error: unknown): {
+  readonly errorName: string | null;
+  readonly errorCode: string | null;
+} {
+  if (!(error instanceof Error)) return { errorName: null, errorCode: null };
+  return {
+    errorName: SAFE_FAILURE_WORD.test(error.name) ? error.name : "unsafe",
+    errorCode: FAILURE_CODE_PREFIX.exec(error.message)?.[1] ?? null,
+  };
+}
+
+/**
+ * Reports a workspace open that ended without hydrating its scope. It goes through
+ * the opt-in gate: nothing is published without the key. The caller reports only
+ * when the scope did not hydrate, so a successful open emits nothing here.
+ */
+export function reportWorkspaceSwitchFailure(
+  input: LifecycleTransitionInput,
+  failure: LifecycleSwitchFailure,
+): void {
+  if (!isLifecycleTraceEnabled()) return;
+  try {
+    publish(
+      Object.freeze({
+        schemaVersion: 1 as const,
+        transitionId: nextTransitionId(input.kind),
+        sequence: 0,
+        timestampMs: Date.now(),
+        kind: input.kind,
+        phase: "switch-failed" as const,
+        from: immutableScope(input.from),
+        to: immutableScope(input.to),
+        failure: Object.freeze({ ...failure }),
+      }),
+    );
+  } catch {
+    // Observability must never change lifecycle behavior.
+  }
 }

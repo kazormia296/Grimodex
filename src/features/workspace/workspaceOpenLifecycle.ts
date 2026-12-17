@@ -43,6 +43,11 @@ import {
 import { cancelWorkspaceScopedSchedules } from "@/application/workspace/workspaceScheduleQuiescence";
 import type { GlobalSettings } from "@/lib/globalSettings/GlobalSettings";
 import {
+  describeSwitchError,
+  isLifecycleTraceEnabled,
+  reportWorkspaceSwitchFailure,
+} from "@/application/lifecycle/lifecycleTrace";
+import {
   beginWorkspaceOpenTrace,
   getActiveWorkspaceOpenTrace,
 } from "./workspaceOpenTrace";
@@ -123,6 +128,9 @@ export function createWorkspaceOpenHandler(
     // 照合点の間に元の作品へ戻っても、交替した時点で当回の対象を失う。
     const stopWatchingProject = subscribeCurrentProjectChange(scope);
     let saveRefused = false;
+    // Whether the replacement scope hydrated, and the error an open threw (if any).
+    let switchHydrated = false;
+    let openThrew: { readonly error: unknown } | null = null;
     try {
       // 生成中の応答があれば、静止の lease の前に中断を確認する（断れば開かない）。
       const stopDecision = confirmStopActiveTurn("switch", "workspace_switch");
@@ -160,11 +168,13 @@ export function createWorkspaceOpenHandler(
       // Exclude new Project loads, invalidate every load bound to the old DB,
       // and await the complete load operation before quiescing/switching. The
       // lease remains held through initCurrentProject + identity publication.
+      performance.mark("grimodex.workspaceOpen.gate.enter");
       projectLoadLease = await runWorkspaceOpenTraceStep(
         trace,
         "project-load-gate",
         () => acquireWorkspaceProjectLoadLease(invalidateWorkspaceProjectLoads),
       );
+      performance.mark("grimodex.workspaceOpen.gate.exit");
       // DB コマンドの async 化 (M3) で save と open_workspace が並行しうる。
       // swap を跨いだ in-flight write が旧 workspace の内容を新 workspace の
       // DB に落とさないよう、切替前に書き込みを静止させる:
@@ -437,10 +447,12 @@ export function createWorkspaceOpenHandler(
       // post-swap hydration failures keep them available to the RecoveryShell.
       clearRetainedEditorRecoveryDraftsForScopeChange();
       quiescenceLease.transition?.advance("new-scope-hydrated");
+      switchHydrated = true;
       authorityPublishSpan.finish();
       return "opened";
     } catch (e) {
       trace.fail();
+      openThrew = { error: e };
       if (saveRefused) {
         const { attached, same, valid, completedOpen } = scope();
         const error = i18next.t("workspace.switchBlockedBySave");
@@ -556,6 +568,37 @@ export function createWorkspaceOpenHandler(
       }
       return "failed";
     } finally {
+      // Every exit that did not hydrate is reported once, for the journey only. With
+      // the gate closed nothing here is evaluated, and a failing report never changes
+      // the open's result.
+      if (!switchHydrated && isLifecycleTraceEnabled()) {
+        try {
+          reportWorkspaceSwitchFailure(
+            createWorkspaceOpenTransition(
+              {
+                workspacePath: previous.activeWorkspacePath,
+                workspaceOpenRevision: previous.workspaceOpenRevision,
+                projectId: previousProjectId,
+              },
+              path,
+            ),
+            {
+              outcome: openThrew === null ? "returned" : "threw",
+              ...describeSwitchError(openThrew?.error),
+              view: get().view,
+              switchInProgress: get().workspaceSwitchInProgress,
+              leaseAcquired: quiescenceLease !== null,
+              projectLoadGateAcquired: projectLoadLease !== null,
+              nativeOpenRequested,
+              swapDone,
+              saveRefused,
+              panelCloseBlocked,
+            },
+          );
+        } catch {
+          // Observability must never change the open's result.
+        }
+      }
       stopWatchingProject();
       projectLoadLease?.release();
       quiescenceLease?.release();

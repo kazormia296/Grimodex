@@ -27,7 +27,11 @@ import {
   AUDIT_WAIT_BACKSTOP_MS,
   closeGateApp,
   lastWorkspaceOpenPhase,
+  failureWords,
+  gateStateSince,
+  markWords,
   quiescenceStateSince,
+  switchFailureSince,
   waitForAuditRows,
   workspaceOpenHydrated,
 } from "../electron/scripts/mastra-agent-turn-product-journey.mjs";
@@ -216,7 +220,257 @@ test("the first audit read waits for this path's open to hydrate, and for nothin
   assert.match(source, /harness\.readLifecycleTrace\(page\)/);
   assert.match(
     source,
-    /waitForAuditRows\(harness, gate\.page, workspace,\s*\{\s*marksBaseline,?\s*\}\)/u,
+    /waitForAuditRows\(harness, gate\.page, workspace,\s*\{\s*marksBaseline,\s*traceBaseline,?\s*\}\)/u,
+  );
+});
+
+const SWITCH_FAILURE = Object.freeze({
+  outcome: "threw",
+  errorName: "StrictQuiescenceError",
+  errorCode: "WORKSPACE_SWITCHING",
+  view: "launcher",
+  switchInProgress: false,
+  leaseAcquired: true,
+  projectLoadGateAcquired: true,
+  nativeOpenRequested: false,
+  swapDone: false,
+  saveRefused: false,
+  panelCloseBlocked: false,
+});
+
+test("switchFailureSince reads a failure only as this run's own switch", () => {
+  const reported = workspaceEvent({
+    transitionId: "workspace:new",
+    phase: "switch-failed",
+    failure: SWITCH_FAILURE,
+  });
+  assert.deepEqual(
+    switchFailureSince([reported], AUDIT_WORKSPACE, []),
+    SWITCH_FAILURE,
+  );
+  // A transition the baseline already had is an earlier switch, not this run's.
+  assert.equal(
+    switchFailureSince([reported], AUDIT_WORKSPACE, ["workspace:new"]),
+    null,
+  );
+  // Without a baseline nothing is proven, so no failure is reported.
+  assert.equal(switchFailureSince([reported], AUDIT_WORKSPACE, null), null);
+  // A newer event on the path makes the failure stale: the newest event decides.
+  const later = workspaceEvent({
+    transitionId: "workspace:later",
+    phase: "switch-requested",
+  });
+  assert.equal(
+    switchFailureSince([reported, later], AUDIT_WORKSPACE, []),
+    null,
+  );
+  // Another path's failure is not this path's.
+  assert.equal(
+    switchFailureSince(
+      [
+        workspaceEvent({
+          transitionId: "workspace:other",
+          phase: "switch-failed",
+          to: { workspacePath: `${AUDIT_WORKSPACE}-other` },
+          failure: SWITCH_FAILURE,
+        }),
+      ],
+      AUDIT_WORKSPACE,
+      [],
+    ),
+    null,
+  );
+  // A failure event without detail still counts, as an empty report.
+  assert.deepEqual(
+    switchFailureSince(
+      [
+        workspaceEvent({
+          transitionId: "workspace:bare",
+          phase: "switch-failed",
+        }),
+      ],
+      AUDIT_WORKSPACE,
+      [],
+    ),
+    {},
+  );
+});
+
+test("gateStateSince reads only the fixed gate marks after the baseline", () => {
+  const enter = "grimodex.workspaceOpen.gate.enter";
+  const exit = "grimodex.workspaceOpen.gate.exit";
+  const start = "grimodex.workspaceOpen.start";
+  assert.equal(gateStateSince([], 0), "none");
+  assert.equal(gateStateSince([enter], 0), "entered");
+  assert.equal(gateStateSince([enter, exit], 0), "exited");
+  // A gate before the baseline never counts, and the latest entry decides.
+  assert.equal(gateStateSince([enter, exit, start], 2), "none");
+  assert.equal(gateStateSince([enter, exit, enter], 0), "entered");
+  assert.equal(gateStateSince([enter], 2), "reset");
+  assert.equal(gateStateSince(null, 0), "?");
+  assert.equal(
+    markWords([enter], 0),
+    "openStart=n projectGate=entered marks=1",
+  );
+  assert.equal(
+    markWords([enter, exit, start], 0),
+    "openStart=y projectGate=exited marks=3",
+  );
+});
+
+test("markWords and failureWords print fixed words only, never a message or a path", () => {
+  const start = "grimodex.workspaceOpen.start";
+  assert.equal(markWords([start], 0), "openStart=y projectGate=none marks=1");
+  assert.equal(
+    markWords(["grimodex.quiescence.start", start], 1),
+    "openStart=y projectGate=none marks=1",
+  );
+  assert.equal(
+    markWords(["grimodex.quiescence.start"], 0),
+    "openStart=n projectGate=none marks=1",
+  );
+  assert.equal(markWords(null, 0), "openStart=? projectGate=? marks=?");
+  assert.equal(markWords([start], 2), "openStart=? projectGate=? marks=reset");
+  assert.equal(
+    failureWords(SWITCH_FAILURE),
+    "outcome=threw error=StrictQuiescenceError/WORKSPACE_SWITCHING view=launcher switching=n lease=y gate=y native=n swap=n saveRefused=n panelCloseBlocked=n",
+  );
+  // A name or code outside the fixed charset is printed as `-`, not read out.
+  assert.equal(
+    failureWords({ errorName: "x /tmp/secret", errorCode: "A B" }),
+    "outcome=- error=-/- view=- switching=? lease=? gate=? native=? swap=? saveRefused=? panelCloseBlocked=?",
+  );
+});
+
+test("quiescenceStateSince says reset when the marks shrank below the baseline", () => {
+  assert.equal(quiescenceStateSince(["grimodex.quiescence.start"], 2), "reset");
+});
+
+test("waitForAuditRows fails at once, with its own code, when this run's switch ended without hydrating", async () => {
+  const events = [
+    workspaceEvent({
+      transitionId: "workspace:new",
+      phase: "switch-requested",
+    }),
+    workspaceEvent({
+      transitionId: "workspace:new",
+      sequence: 1,
+      phase: "quiescence-started",
+    }),
+    workspaceEvent({
+      transitionId: "workspace:fail",
+      phase: "switch-failed",
+      failure: SWITCH_FAILURE,
+    }),
+  ];
+  let decisions = 0;
+  const harness = {
+    readLifecycleTrace: async () => events,
+    // The real waitUntil resolves with the predicate's first truthy value.
+    waitUntil: async (predicate) => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        decisions += 1;
+        const outcome = await predicate();
+        if (outcome) return outcome;
+      }
+      throw new Error("predicate never decided");
+    },
+    invokeOk: async () => ({ rows: [] }),
+  };
+  const page = { evaluate: async () => [] };
+  await assert.rejects(
+    waitForAuditRows(harness, page, AUDIT_WORKSPACE, {
+      marksBaseline: 0,
+      traceBaseline: [],
+    }),
+    /^Error: SWITCH_OPEN_ENDED_NOT_HYDRATED: phase=switch-failed quiescence=none read=none outcome=threw error=StrictQuiescenceError\/WORKSPACE_SWITCHING /u,
+  );
+  // It decided at the first read, not after the budget.
+  assert.equal(decisions, 1);
+});
+
+test("waitForAuditRows keeps waiting when the failure was in the baseline", async () => {
+  const events = [
+    workspaceEvent({
+      transitionId: "workspace:old",
+      phase: "switch-failed",
+      failure: SWITCH_FAILURE,
+    }),
+  ];
+  const harness = {
+    readLifecycleTrace: async () => events,
+    waitUntil: async (predicate) => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const outcome = await predicate();
+        if (outcome) return outcome;
+      }
+      throw new Error("predicate never decided");
+    },
+    invokeOk: async () => ({ rows: [] }),
+  };
+  await assert.rejects(
+    waitForAuditRows(harness, { evaluate: async () => [] }, AUDIT_WORKSPACE, {
+      marksBaseline: 0,
+      traceBaseline: ["workspace:old"],
+    }),
+    /predicate never decided/u,
+  );
+});
+
+test("waitForAuditRows reads a hydrated switch as a success even with a failure event on the path", async () => {
+  const events = [
+    workspaceEvent({
+      transitionId: "workspace:old",
+      phase: "switch-failed",
+      failure: SWITCH_FAILURE,
+    }),
+    workspaceEvent({
+      transitionId: "workspace:new",
+      phase: "new-scope-hydrated",
+    }),
+  ];
+  const harness = {
+    readLifecycleTrace: async () => events,
+    waitUntil: async (predicate) => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const outcome = await predicate();
+        if (outcome) return outcome;
+      }
+      throw new Error("predicate never decided");
+    },
+    invokeOk: async () => ({ rows: [] }),
+  };
+  assert.deepEqual(
+    await waitForAuditRows(
+      harness,
+      { evaluate: async () => [] },
+      AUDIT_WORKSPACE,
+      {
+        marksBaseline: 0,
+        traceBaseline: [],
+      },
+    ),
+    [],
+  );
+});
+
+test("waitForAuditRows keeps the budget's own code when no failure was reported", async () => {
+  const harness = {
+    readLifecycleTrace: async () => [],
+    waitUntil: async (predicate) => {
+      const outcome = await predicate();
+      if (outcome) return outcome;
+      throw new Error("predicate never decided");
+    },
+    invokeOk: async () => ({ rows: [] }),
+  };
+  await assert.rejects(
+    waitForAuditRows(harness, { evaluate: async () => [] }, AUDIT_WORKSPACE, {
+      budgetMs: 0,
+      marksBaseline: 0,
+      traceBaseline: [],
+    }),
+    /^Error: SWITCH_NOT_HYDRATED: phase=none quiescence=none read=none openStart=n projectGate=none marks=0$/u,
   );
 });
 
@@ -395,7 +649,7 @@ test("a switch that never hydrates fails the first audit read at the budget, wit
   await assert.rejects(auditWait(fixture), (error) => {
     assert.equal(
       error.message,
-      "SWITCH_NOT_HYDRATED: phase=quiescence-started quiescence=open:autosave read=none",
+      "SWITCH_NOT_HYDRATED: phase=quiescence-started quiescence=open:autosave read=none openStart=n projectGate=none marks=2",
     );
     assert.equal(
       error.message.match(HARNESS_ERROR_CODE)[1],
@@ -414,7 +668,7 @@ test("a hydration that arrives after the decision budget is not used", async () 
   });
   await assert.rejects(auditWait(fixture), {
     message:
-      "SWITCH_NOT_HYDRATED: phase=quiescence-started quiescence=none read=none",
+      "SWITCH_NOT_HYDRATED: phase=quiescence-started quiescence=none read=none openStart=n projectGate=none marks=0",
   });
   assert.equal(fixture.reads.db, 0);
   assert.deepEqual(fixture.timeouts, []);
@@ -429,7 +683,7 @@ test("switch-time answers that keep coming fail as AUDIT_READ_UNANSWERED at the 
   });
   await assert.rejects(auditWait(switching), {
     message:
-      "AUDIT_READ_UNANSWERED: phase=new-scope-hydrated quiescence=none read=switching",
+      "AUDIT_READ_UNANSWERED: phase=new-scope-hydrated quiescence=none read=switching openStart=n projectGate=none marks=0",
   });
   assert.equal(switching.reads.db, 2);
   assert.deepEqual(switching.timeouts, []);
@@ -442,7 +696,7 @@ test("switch-time answers that keep coming fail as AUDIT_READ_UNANSWERED at the 
   });
   await assert.rejects(auditWait(noWorkspace), {
     message:
-      "AUDIT_READ_UNANSWERED: phase=new-scope-hydrated quiescence=none read=no-workspace",
+      "AUDIT_READ_UNANSWERED: phase=new-scope-hydrated quiescence=none read=no-workspace openStart=n projectGate=none marks=0",
   });
 });
 
@@ -454,7 +708,7 @@ test("an answer that arrives after the decision budget is not used", async () =>
   });
   await assert.rejects(auditWait(fixture), {
     message:
-      "AUDIT_READ_UNANSWERED: phase=new-scope-hydrated quiescence=none read=answered-late",
+      "AUDIT_READ_UNANSWERED: phase=new-scope-hydrated quiescence=none read=answered-late openStart=n projectGate=none marks=0",
   });
   assert.deepEqual(fixture.timeouts, []);
 });
