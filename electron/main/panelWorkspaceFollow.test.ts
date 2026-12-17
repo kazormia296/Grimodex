@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "../test-fixtures/deferred.js";
 import {
   createPanelWorkspaceFollow,
   type PanelWindowControl,
@@ -34,7 +35,6 @@ function setup(panels: Record<string, boolean> = {}) {
   let view: WorkspaceLifecycleView | null = null;
   const open = new Set(Object.keys(panels));
   const trusted: string[] = [];
-  let trustRead: () => void = () => {};
   const windows: PanelWindowControl = {
     panelLabelOf: (win) => (win === PANEL ? "panel-codex" : null),
     openLabels: () => [...open],
@@ -47,13 +47,14 @@ function setup(panels: Record<string, boolean> = {}) {
       open.add(label);
     }),
   };
+  const readLifecycle = vi.fn(
+    async (): Promise<WorkspaceLifecycleView | null> => view,
+  );
+  const readTrustedWorkspaces = vi.fn(async () => trusted);
   const follow = createPanelWorkspaceFollow({
     windows,
-    readLifecycle: async () => view,
-    readTrustedWorkspaces: async () => {
-      trustRead();
-      return trusted;
-    },
+    readLifecycle,
+    readTrustedWorkspaces,
   });
   const switchTo = async (
     path: string,
@@ -71,11 +72,10 @@ function setup(panels: Record<string, boolean> = {}) {
   return {
     follow,
     windows,
+    readLifecycle,
+    readTrustedWorkspaces,
     open,
     trusted,
-    onTrustRead: (hook: () => void) => {
-      trustRead = hook;
-    },
     switchTo,
     setView: (next: WorkspaceLifecycleView | null) => {
       view = next;
@@ -84,6 +84,158 @@ function setup(panels: Record<string, boolean> = {}) {
       follow.answerPanel("open_workspace", { path }, PANEL),
   };
 }
+
+describe("別窓の切替と再開の順序", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("閉鎖の期限後に閉じた窓は再開せず、切替の拒否を保持する", async () => {
+    vi.useFakeTimers();
+    const t = setup();
+    await t.switchTo("/a", "token-a");
+    t.open.add("panel-codex");
+    t.open.add("panel-chat");
+    vi.mocked(t.windows.close).mockImplementation(
+      (label, ms) =>
+        new Promise((resolve) => {
+          setTimeout(() => resolve(false), ms);
+          setTimeout(() => t.open.delete(label), ms + 1);
+        }),
+    );
+    const pending = t.follow.beginMainSwitch();
+    expect(t.windows.close).toHaveBeenCalledTimes(2);
+    expect(t.windows.close).toHaveBeenCalledWith("panel-codex", 10_000);
+    await vi.advanceTimersByTimeAsync(10_000);
+    const run = await pending;
+    expect(run.blocked).toBe(true);
+    await run.settle({
+      command: "open_workspace",
+      path: "/b",
+      envelope: { ok: false },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(t.open.size).toBe(0);
+    await t.follow.afterSettingsSaved();
+    expect(run.blocked).toBe(true);
+    expect(t.windows.reopen).not.toHaveBeenCalled();
+  });
+
+  it.each(["設定", "束縛"])("期限後の%sの読みを反映しない", async (stage) => {
+    vi.useFakeTimers();
+    const t = setup({ "panel-codex": true });
+    const trust = deferred<string[]>();
+    const view = deferred<WorkspaceLifecycleView>();
+    t.readTrustedWorkspaces.mockReturnValueOnce(trust.promise);
+    t.readLifecycle.mockReturnValueOnce(view.promise);
+    const run = await t.follow.beginMainSwitch();
+    const settled = vi.fn();
+    void run
+      .settle({
+        command: "open_workspace",
+        path: "/new",
+        envelope: opened("token-new", { workspace: { isExisting: false } }),
+      })
+      .then(settled);
+    await vi.advanceTimersByTimeAsync(4_000);
+    if (stage === "束縛") trust.resolve(["/new"]);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(settled).not.toHaveBeenCalled();
+    expect(t.readLifecycle).toHaveBeenCalledTimes(stage === "束縛" ? 1 : 0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect.soft(settled).toHaveBeenCalledOnce();
+    if (stage === "設定") trust.resolve(["/new"]);
+    view.resolve(ready("token-new"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.readLifecycle).toHaveBeenCalledTimes(stage === "束縛" ? 1 : 0);
+    expect(t.windows.reopen).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ["token-a", 4_999, 1],
+    ["token-other", 4_999, 0],
+    ["token-a", 5_000, 0],
+  ] as const)(
+    "別窓の受付を同期で開始し、再開前に束縛と期限を照合する: %s、%i ms",
+    async (binding, ms, count) => {
+      vi.useFakeTimers();
+      const t = setup({ "panel-codex": true });
+      t.setView(ready("token-a"));
+      // 同時刻なら期限のタイマーより先に読みを完了させる。
+      t.readLifecycle.mockImplementationOnce(
+        () =>
+          new Promise((resolve) =>
+            setTimeout(() => resolve(ready(binding)), ms),
+          ),
+      );
+      const run = await t.follow.beginMainSwitch();
+      const pending = run.settle({
+        command: "open_workspace",
+        path: "/a",
+        envelope: opened("token-a"),
+      });
+      const answer = t.ask("/a");
+      expect(t.readLifecycle).toHaveBeenCalledTimes(2);
+      await expect(answer).resolves.toMatchObject({ ok: true });
+      await vi.advanceTimersByTimeAsync(ms - 1);
+      expect(t.windows.reopen).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await pending;
+      expect(t.windows.reopen).toHaveBeenCalledTimes(count);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it.each([0, 4_000])(
+    "同じ束縛で次の切替を拒否した時、前の読みと期限を反映しない: %i ms",
+    async (elapsed) => {
+      vi.useFakeTimers();
+      const t = setup({ "panel-codex": true });
+      const first = deferred<WorkspaceLifecycleView>();
+      const second = deferred<WorkspaceLifecycleView>();
+      t.readLifecycle
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(second.promise);
+      const open = await t.follow.beginMainSwitch();
+      const earlier = open.settle({
+        command: "open_workspace",
+        path: "/a",
+        envelope: opened("token-a"),
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      const retry = await t.follow.beginMainSwitch();
+      const later = retry.settle({
+        command: "open_workspace",
+        path: "/b",
+        envelope: { ok: false },
+      });
+      await vi.advanceTimersByTimeAsync(elapsed);
+      first.resolve(ready("token-a"));
+      await earlier;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(t.windows.reopen).not.toHaveBeenCalled();
+      second.resolve(ready("token-a"));
+      await later;
+      expect(t.windows.reopen).toHaveBeenCalledExactlyOnceWith("panel-codex");
+    },
+  );
+
+  it("設定保存後は切替の期限によらず束縛を照合する", async () => {
+    vi.useFakeTimers();
+    const t = setup({ "panel-codex": true });
+    await t.switchTo("/new", "token-new", { workspace: { isExisting: false } });
+    const trust = deferred<string[]>();
+    t.readTrustedWorkspaces.mockReturnValueOnce(trust.promise);
+    const settled = vi.fn();
+    const pending = t.follow.afterSettingsSaved().then(settled);
+    await vi.advanceTimersByTimeAsync(5_001);
+    expect(settled).not.toHaveBeenCalled();
+    trust.resolve(["/new"]);
+    await pending;
+    expect(t.windows.reopen).toHaveBeenCalledExactlyOnceWith("panel-codex");
+  });
+});
 
 describe("panel windows ride the main window's workspace (DR-JF-14)", () => {
   it("leaves the main window's calls to Native", async () => {
@@ -352,7 +504,10 @@ describe("panel windows ride the main window's workspace (DR-JF-14)", () => {
       workspace: { name: "n", workspaceId: "id-2", isExisting: false },
     });
     t.trusted.push("/new");
-    t.onTrustRead(() => t.setView(ready("token-restored")));
+    t.readTrustedWorkspaces.mockImplementationOnce(async () => {
+      t.setView(ready("token-restored"));
+      return t.trusted;
+    });
 
     await t.follow.afterSettingsSaved();
     expect(t.windows.reopen).not.toHaveBeenCalled();
