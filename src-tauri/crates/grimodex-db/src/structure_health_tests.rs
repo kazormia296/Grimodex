@@ -2152,42 +2152,15 @@ fn same_surface_check_runs_from_snapshot_restore_path() -> Result<()> {
     use crate::project_snapshots::{
         apply_project_snapshot_restore, build_canonical_restore_plan, create_project_snapshot,
         project_snapshot_restore_context, ApplyProjectSnapshotRestorePayload,
-        CreateProjectSnapshotPayload, RawRow, RestoreScope,
+        CreateProjectSnapshotPayload, RestoreScope,
     };
     use std::collections::HashSet;
     const SNAP_PROJECT: &str = "project-snapshot";
-    const SNAP_ENTRY: &str = "entry-snapshot";
     const SNAPSHOT: &str = "snapshot-path";
     let db = fixture()?;
     create_project_through_writer(&db, SNAP_PROJECT)?;
-    agent_codex_create_impl(
-        &db,
-        serde_json::from_value(json!({
-            "requestId": "path-snapshot-entry",
-            "entryId": SNAP_ENTRY,
-            "projectId": SNAP_PROJECT,
-            "sessionId": "health-test-session",
-            "surface": "manual",
-            "typeSlug": "character",
-            "name": "Lovar",
-            "authorshipSpans": []
-        }))?,
-    )?;
-    let codex_row = db.with_conn(|conn| {
-        let raw: String = conn.query_row(
-            "SELECT json_object(
-                'snapshot_id', ?1, 'entry_id', id, 'type', type, 'name', name,
-                'parent_id', parent_id, 'aliases', aliases,
-                'excluded_aliases', excluded_aliases, 'summary', summary, 'icon', icon,
-                'context_mode', context_mode, 'children_budget', children_budget,
-                'notes', notes, 'body_version_id', NULL,
-                'created_at', created_at, 'updated_at', updated_at)
-             FROM codex_entries WHERE project_id = ?2 AND id = ?3",
-            params![SNAPSHOT, SNAP_PROJECT, SNAP_ENTRY],
-            |row| row.get(0),
-        )?;
-        Ok(serde_json::from_str::<RawRow>(&raw)?)
-    })?;
+    // No entries: the Feed state of this project is empty before and after the
+    // restore, so the restore is a net no-op and takes the no-op branch.
     create_project_snapshot(
         &db,
         CreateProjectSnapshotPayload {
@@ -2197,7 +2170,7 @@ fn same_surface_check_runs_from_snapshot_restore_path() -> Result<()> {
             description: None,
             created_at: "2026-12-17T00:00:00.000Z".to_string(),
             tree_rows: vec![],
-            codex_rows: vec![codex_row],
+            codex_rows: vec![],
             snippet_rows: vec![],
             version_ids: vec![],
         },
@@ -2217,7 +2190,7 @@ fn same_surface_check_runs_from_snapshot_restore_path() -> Result<()> {
         .with_conn(|conn| build_canonical_restore_plan(conn, SNAP_PROJECT, SNAPSHOT, &selected))
         .expect("restore plan");
     FAIL_SURFACE_CHECK.set(true);
-    apply_project_snapshot_restore(
+    let result = apply_project_snapshot_restore(
         &db,
         ApplyProjectSnapshotRestorePayload {
             request_id: "path-snapshot-restore".to_string(),
@@ -2229,6 +2202,10 @@ fn same_surface_check_runs_from_snapshot_restore_path() -> Result<()> {
         },
     )
     .expect("apply the snapshot restore");
+    assert!(
+        result.no_op,
+        "a restore into an empty project should be a net no-op"
+    );
     assert!(
         !FAIL_SURFACE_CHECK.get(),
         "the snapshot restore path did not run the same-surface check"
@@ -2325,7 +2302,7 @@ fn same_surface_check_runs_from_snapshot_restore_changed_path() -> Result<()> {
         .with_conn(|conn| build_canonical_restore_plan(conn, CHANGED_PROJECT, SNAPSHOT, &selected))
         .expect("restore plan");
     FAIL_SURFACE_CHECK.set(true);
-    apply_project_snapshot_restore(
+    let result = apply_project_snapshot_restore(
         &db,
         ApplyProjectSnapshotRestorePayload {
             request_id: "changed-snapshot-restore".to_string(),
@@ -2337,6 +2314,10 @@ fn same_surface_check_runs_from_snapshot_restore_changed_path() -> Result<()> {
         },
     )
     .expect("apply the changed snapshot restore");
+    assert!(
+        !result.no_op,
+        "a restore that removes an entry should change the Feed"
+    );
     assert!(
         !FAIL_SURFACE_CHECK.get(),
         "the changed snapshot restore path did not run the same-surface check"
