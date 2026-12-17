@@ -239,7 +239,10 @@ export type SceneCardAction =
       readonly kind: "resolve";
       readonly review: DuplicateReview;
       readonly choice: ProbableDuplicateChoice;
-      /** With one row on screen, 「同じ」 sends that row's number (both fields); otherwise neither. */
+      /**
+       * With one row on screen, 「同じ」 sends that row's number (both fields), and 「作る」
+       * sends it as a different event; otherwise neither.
+       */
       readonly candidateEventIds?: readonly string[];
       readonly existingEventId?: string;
     }
@@ -347,9 +350,14 @@ function duplicateButtons(
   review: DuplicateReview,
   rows: readonly SceneCandidateRow[],
 ): SceneCardButton[] {
-  // 「同じ」 carries the number of the one row on screen, as the chronicle's card does.
-  // With no row, or two or more, it carries none, as before.
+  // With one row on screen, 「同じ」 carries that row's number as the existing event, and 「作る」
+  // carries it as a different event, as the chronicle's card does. With no row, or two or more,
+  // no choice carries a number as before; 「作る」 carries none for a row whose id is empty.
   const onlyRow = rows.length === 1 ? rows[0] : undefined;
+  const differentId =
+    onlyRow !== undefined && onlyRow.hint.eventId !== ""
+      ? onlyRow.hint.eventId
+      : undefined;
   return (["create-as-new", "skip-as-same", "hold"] as const).map((choice) => ({
     label: `choices.${choice}`,
     action:
@@ -361,7 +369,14 @@ function duplicateButtons(
             candidateEventIds: [onlyRow.hint.eventId],
             existingEventId: onlyRow.hint.eventId,
           }
-        : { kind: "resolve", review, choice },
+        : choice === "create-as-new" && differentId !== undefined
+          ? {
+              kind: "resolve",
+              review,
+              choice,
+              candidateEventIds: [differentId],
+            }
+          : { kind: "resolve", review, choice },
   }));
 }
 
