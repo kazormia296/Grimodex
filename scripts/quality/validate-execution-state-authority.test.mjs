@@ -294,6 +294,22 @@ function terminalFindingRule(overrides = {}) {
   };
 }
 
+function entrySurfaceFindingContract(overrides = {}) {
+  const contract = baseFindingContract();
+  contract.rules.push(terminalFindingRule(), {
+    ruleId: "narrative.health.ambiguous-identity",
+    version: 1,
+    identityScope: "entry-surface",
+    observationStorageClass: "durable-derived-history",
+    writerAuthority: "structure-health-detector-transaction",
+    reasonCodes: ["surface-matches-multiple-entries"],
+    observationFields: ["stableSubject", "reasonCode", "evidenceDetailDigest"],
+    materialBasisFields: ["stableSubject", "reasonCode", "evidenceDetailDigest"],
+    ...overrides,
+  });
+  return contract;
+}
+
 function baseAttentionContract(overrides = {}) {
   return {
     schemaVersion: 1,
@@ -423,6 +439,41 @@ describe("validate-execution-state-authority", () => {
     const result = validateExecutionStateAuthority({ repoRoot: root });
     assert.deepEqual(result.errors, []);
   });
+
+  it("accepts the bundled entry-surface rule in a minimal fixture", () => {
+    const root = writeFixtureRoot({
+      findingContract: entrySurfaceFindingContract(),
+    });
+    const result = validateExecutionStateAuthority({ repoRoot: root });
+    assert.deepEqual(result.errors, []);
+  });
+
+  for (const [problem, overrides] of [
+    ["a global reason", { reasonCodes: ["source-missing"] }],
+    ["no reasonCodes field", { reasonCodes: undefined }],
+    [
+      "only two observation fields",
+      { observationFields: ["stableSubject", "reasonCode"] },
+    ],
+    [
+      "freshness in the material basis",
+      {
+        materialBasisFields: ["stableSubject", "reasonCode", "evidenceFreshness"],
+      },
+    ],
+  ]) {
+    it(`rejects an entry-surface rule with ${problem}`, () => {
+      const root = writeFixtureRoot({
+        findingContract: entrySurfaceFindingContract(overrides),
+      });
+      const result = validateExecutionStateAuthority({ repoRoot: root });
+      assert.ok(
+        result.errors.some((error) =>
+          error.includes("narrative-finding-contract.schema.json rejects"),
+        ),
+      );
+    });
+  }
 
   it("rejects a finding rule with an unsupported identity scope", () => {
     const findingContract = baseFindingContract();
