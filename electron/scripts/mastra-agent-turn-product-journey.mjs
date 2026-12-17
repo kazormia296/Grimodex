@@ -210,9 +210,10 @@ export const FEED_SETTLE_DECISION_BUDGET_MS = 30_000;
 export const FEED_SETTLE_BACKSTOP_MS = 35_000;
 const FEED_SETTLE_WAIT_LABEL = "the app's external-write feed start settles";
 /**
- * How often the feed-start wait reads the marks. The harness's 500 ms default could leave up
- * to 500 ms between the settle and the journey's open; a shorter interval opens the journey
- * soon after the settle. The wait's read statistics are logged, for the interval's basis.
+ * How often the journey's open-gating waits sample: the startup hydrate wait and the
+ * feed-start wait. The harness's 500 ms default could leave up to 500 ms between the
+ * app's state and the journey's open; a shorter interval opens the journey soon after
+ * both. The waits' read statistics are logged, for the interval's basis.
  */
 export const FEED_SETTLE_SAMPLE_MS = 10;
 /** Bounds each diagnostic probe, so the check still returns inside the backstop. */
@@ -385,7 +386,8 @@ function startupOpenNotHydrated(state) {
  * the predicate, which returns the fixed code at the budget, so the harness's own
  * timeout (which aborts the lane) never fires. A trace read that lands after the budget
  * is not used. A failed open records no terminal phase in the trace this wait reads, so
- * a failed open also ends at the budget.
+ * a failed open also ends at the budget. It samples at FEED_SETTLE_SAMPLE_MS, like the
+ * feed-start wait, and reports its sample count and read times to the timing log.
  */
 export async function waitForStartupOpenHydrated(
   harness,
@@ -398,16 +400,27 @@ export async function waitForStartupOpenHydrated(
     now() + (options.budgetMs ?? STARTUP_OPEN_DECISION_BUDGET_MS);
   const late = () => now() >= deadline;
   const state = { phase: null };
+  // The report, when given, takes the sample count and the read times for the timing log.
+  const report = options.report ?? {};
+  report.samples = 0;
+  report.readMsTotal = 0;
+  report.readMsMax = 0;
   const waiting = harness.waitUntil(
     async () => {
+      report.samples += 1;
       if (late()) {
         return { ready: false, error: startupOpenNotHydrated(state) };
       }
       let events;
+      const readBegan = globalThis.performance.now();
       try {
         events = await harness.readLifecycleTrace(page);
       } catch (error) {
         return { ready: false, error };
+      } finally {
+        const readMs = globalThis.performance.now() - readBegan;
+        report.readMsTotal += readMs;
+        report.readMsMax = Math.max(report.readMsMax, readMs);
       }
       if (late()) {
         return { ready: false, error: startupOpenNotHydrated(state) };
@@ -417,6 +430,7 @@ export async function waitForStartupOpenHydrated(
     },
     STARTUP_OPEN_WAIT_LABEL,
     options.backstopMs ?? STARTUP_OPEN_BACKSTOP_MS,
+    FEED_SETTLE_SAMPLE_MS,
   );
   const outcome = await waiting;
   if (!outcome.ready) throw outcome.error;
@@ -568,8 +582,18 @@ export function createMastraAgentTurnJourney({ configureWorkspace }) {
         // The app's own open of this workspace starts at launch. The journey's open below is
         // a same-path reopen, and an overlapping one can fail the app's open (WORKSPACE_SWITCHING),
         // so the journey waits for the app's open first.
-        await waitForStartupOpenHydrated(harness, gate.page, workspace);
-        await logFeedStartTiming(gate.page, "startup-hydrated");
+        const hydrateBegan = Date.now();
+        const hydrateSampling = {};
+        await waitForStartupOpenHydrated(harness, gate.page, workspace, {
+          report: hydrateSampling,
+        });
+        const hydrateWaitedMs = Date.now() - hydrateBegan;
+        await logFeedStartTiming(
+          gate.page,
+          "startup-hydrated",
+          hydrateWaitedMs,
+          hydrateSampling,
+        );
         // The app's feed start for this open reads its cursor after the open has hydrated.
         // The journey's own open waits until that start has settled, so it does not begin
         // while the start is in flight.

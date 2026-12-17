@@ -555,8 +555,8 @@ test("the gate run rethrows its own failure when the close fails too", async () 
 
 test("the journey's own open waits for the app's open of this workspace to hydrate, before its baseline", () => {
   const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
-  const wait = source.indexOf(
-    "await waitForStartupOpenHydrated(harness, gate.page, workspace);",
+  const wait = source.search(
+    /await waitForStartupOpenHydrated\(\s*harness,\s*gate\.page,\s*workspace,\s*\{\s*report:\s*hydrateSampling,?\s*\}\s*,?\s*\)/u,
   );
   const baseline = source.indexOf(
     "const marksBaseline = await withinProbeBudget(",
@@ -574,8 +574,8 @@ test("the journey's own open waits for the app's open of this workspace to hydra
 
 test("the journey waits for the app's feed start to settle after its open hydrates, and before its open", () => {
   const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
-  const hydrated = source.indexOf(
-    "await waitForStartupOpenHydrated(harness, gate.page, workspace);",
+  const hydrated = source.search(
+    /await waitForStartupOpenHydrated\(\s*harness,\s*gate\.page,\s*workspace,\s*\{\s*report:\s*hydrateSampling,?\s*\}\s*,?\s*\)/u,
   );
   const settled = source.search(
     /await waitForExternalWriteFeedSettled\(\s*harness,\s*gate\.page,\s*\{\s*report:\s*feedSampling,?\s*\}\s*,?\s*\)/u,
@@ -653,6 +653,32 @@ test("the startup wait returns once the app's open has hydrated, inside its budg
   const fixture = startupFixture({ hydratedAt: 20_000 });
   await startupWait(fixture);
   assert.deepEqual(fixture.timeouts, []);
+});
+
+test("the startup wait asks the harness for the sample interval, not the 500 ms default", async () => {
+  const fixture = startupFixture({ hydratedAt: 20_000 });
+  const asked = [];
+  const fakeWaitUntil = fixture.harness.waitUntil;
+  fixture.harness.waitUntil = (fn, label, timeoutMs, intervalMs, options) => {
+    asked.push(intervalMs);
+    return fakeWaitUntil(fn, label, timeoutMs, intervalMs, options);
+  };
+  await startupWait(fixture);
+  assert.deepEqual(asked, [FEED_SETTLE_SAMPLE_MS]);
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("the startup wait reports its sample count for the timing log", async () => {
+  const fixture = startupFixture({ hydratedAt: 20_000 });
+  const report = {};
+  await waitForStartupOpenHydrated(
+    fixture.harness,
+    fixture.page,
+    AUDIT_WORKSPACE,
+    { now: fixture.now, report },
+  );
+  assert.equal(report.samples, 2);
+  assert.ok(report.readMsMax >= 0);
 });
 
 test("an app's open that never hydrates fails at the budget with its fixed code and last phase, and the harness timeout stays unused", async () => {
