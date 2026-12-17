@@ -167,7 +167,7 @@ fn origin(conn: &Connection, event: &str) -> ChronicleEventOrigin {
 }
 
 #[test]
-fn a_applied_revision_survives_later_revision() -> anyhow::Result<()> {
+fn a_origin_has_applied_revision_after_later_revision() -> anyhow::Result<()> {
     let db = database()?;
     let r1 = apply(&db, "create", CREATE, event("e", "A"), None)?;
     let conn = db.lock()?;
@@ -310,7 +310,7 @@ fn e3_equal_time_uses_smallest_id() -> anyhow::Result<()> {
 }
 
 #[test]
-fn f_invalid_titles_preserve_origin() -> anyhow::Result<()> {
+fn f_invalid_titles_leave_origin_with_no_title() -> anyhow::Result<()> {
     for payload in ["not json", "{}", r#"{"title":42}"#, r#"{"title":"\ud800"}"#] {
         let db = fixture(Some("s"))?;
         let conn = db.lock()?;
@@ -328,7 +328,7 @@ fn f_invalid_titles_preserve_origin() -> anyhow::Result<()> {
 }
 
 #[test]
-fn g_missing_or_unrelated_revision_preserves_application_ids() -> anyhow::Result<()> {
+fn g_missing_or_unrelated_revision_has_application_ids_but_no_title() -> anyhow::Result<()> {
     let db = fixture(Some("s"))?;
     let conn = db.lock()?;
     insert(&conn, "app", "missing", "1")?;
