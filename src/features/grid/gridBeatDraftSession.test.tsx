@@ -237,6 +237,7 @@ afterEach(() => {
   useTreeStore.setState(useTreeStore.getInitialState(), true);
 });
 
+// この試験は、欄が閉じる条件として、末尾の行のインスタンスが外れることに頼る（位置のキーのため）。
 it("閉じた後に失敗した下書きは、静止点で書かれず、回収の対象になる", async () => {
   const opened = await closeFailedText();
   const failed = await strictFailure();
@@ -350,4 +351,73 @@ it("文の下書きは、書き出しに削除の印が付かない", async () =
   expect(item).toEqual(draftCopy("Grid"));
   expect(item).not.toHaveProperty("deletion");
   expect(opened.save).toHaveBeenCalledOnce();
+});
+
+it("欄を開き直して入力すると、前の欄の保存の失敗の印は引き継がれず、入力は背景の書込みで保存される", async () => {
+  const opened = await openDirtyField(rows0());
+  opened.save.mockRejectedValueOnce(new Error("save rejected"));
+  await act(async () => {
+    fireEvent.blur(opened.field);
+  });
+  await settle();
+  expect(opened.view.queryByRole("textbox")).toBe(opened.field);
+  act(() => {
+    fireEvent.keyDown(opened.field, { key: "Escape" });
+  });
+  expect(opened.view.queryByRole("textbox")).toBeNull();
+  const again = await reopenBeat(opened);
+  fireEvent.change(again, { target: { value: "Again" } });
+  act(() => {
+    opened.view.unmount();
+  });
+  await settle();
+  expect(opened.save).toHaveBeenCalledTimes(2);
+  const [, payload] = opened.save.mock.calls.at(-1)!;
+  expect(payload.unplacedBeatsDoc).toContain("Again");
+  expect(collectQuiescenceParticipantRecovery()).toEqual([]);
+});
+
+it("保留中の保存が成功すると、欄が外れても静止点は通り、回収は空になる", async () => {
+  const opened = await openDirtyField(rows0());
+  opened.save.mockRejectedValueOnce(new Error("save rejected"));
+  await act(async () => {
+    fireEvent.blur(opened.field);
+  });
+  await settle();
+  expect(opened.view.queryByRole("textbox")).toBe(opened.field);
+  fireEvent.change(opened.field, { target: { value: "Grid2" } });
+  let succeedHeld = () => {};
+  const held = new Promise<never>((resolve) => {
+    succeedHeld = () => resolve({ version: 2 } as never);
+  });
+  opened.save.mockImplementationOnce(() => held);
+  await act(async () => {
+    fireEvent.keyDown(opened.field, { key: "Enter" });
+  });
+  await vi.waitFor(() => expect(opened.save).toHaveBeenCalledTimes(2));
+  act(() => {
+    opened.view.unmount();
+  });
+  await settle();
+  expect(opened.save).toHaveBeenCalledTimes(2);
+  await act(async () => {
+    succeedHeld();
+  });
+  await settle();
+  await expect(flushStrictQuiescence(quietDeps)).resolves.toBeUndefined();
+  expect(collectQuiescenceParticipantRecovery()).toEqual([]);
+});
+
+it("空白だけの文は削除と同じに扱われ、失敗した下書きの書き出しに削除の印が付く", async () => {
+  const opened = await openField(rows0());
+  fireEvent.change(opened.field, { target: { value: "  " } });
+  opened.save.mockRejectedValueOnce(new Error("save rejected"));
+  await act(async () => {
+    fireEvent.keyDown(opened.field, { key: "Enter" });
+  });
+  await settle();
+  const blank = { ...draftCopy("  "), deletion: true };
+  expect(collectQuiescenceParticipantRecovery()).toEqual([blank]);
+  expect(await exportRecoveryDrafts([])).toBe("/tmp/recovery.json");
+  expect(exportedParticipants()).toEqual([blank]);
 });
