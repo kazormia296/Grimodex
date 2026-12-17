@@ -279,7 +279,7 @@ pub(super) fn observe_snapshot(snapshot: &Snapshot) -> Result<Vec<String>> {
 /// on a Verify outcome that the pre-GDV/1 build sealed, for a project with no
 /// Graph binding, a current Graph binding, and a Chronicle binding only.
 #[test]
-fn a_pre_gdv1_sealed_outcome_reads_the_same_before_and_after() -> Result<()> {
+fn a_pre_gdv1_sealed_outcome_selects_verify_on_rule_registry_mismatch() -> Result<()> {
     let _serial = serial();
     let dump = std::env::var_os("GDV1_K2_DUMP").is_some();
     for (snapshot, expected) in
