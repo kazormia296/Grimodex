@@ -24,7 +24,7 @@ GDX-PRECHECK-001 / 改版 2。指定基点・開始 HEAD は `a623e58ddbcb99603b
 ## 発火の試験
 
 - 点検が保存の経路から実際に呼ばれることを、test-failpoints の機能で確かめる。点検の中で一度だけ消費される失敗の印を立て、経路が成功した後で印が消費されていることを見る。対象は、項目の作成、commit の適用（項目の別名の変更）、地図からの抽出、ゴミ箱からの復元、snapshot の復元、sample の作成の六経路。snapshot の復元は、呼び出しが二か所あるため二本で確かめる。no-op の枝は、項目のない作品への復元（戻り値の no_op が真）。本線の枝は、項目を消して feed が変わる復元（no_op が偽）。印は、各試験で対象の呼び出しの直前に立てる。
-- 復元は epoch の切り替えで、項目を持つ作品では変更なしでも no-op にならない（仕様）。根拠は narrative_extraction/change_feed.rs の is_epoch_reset_marker_event と、narrative_extraction/restore_rebuild.rs の rotate_epoch_for_restore_in_tx の二関数。
+- 復元は epoch の切り替え。項目を持つ作品では、変更なしでも no-op にならない場合がある（観測は一件。製品の行での挙動は未確認）。根拠は narrative_extraction/change_feed.rs の is_epoch_reset_marker_event と、narrative_extraction/restore_rebuild.rs の rotate_epoch_for_restore_in_tx（epoch の切り替えまで。no-op にならない理由は未確認）。
 - 作品の分離は、同じ表記の項目が別の作品にある場合に、片方の走査がもう片方の注意を作らないことを一本で確かめる。
 
 ## 未確認の候補
