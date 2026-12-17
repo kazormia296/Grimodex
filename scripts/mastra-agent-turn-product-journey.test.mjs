@@ -228,6 +228,7 @@ const SWITCH_FAILURE = Object.freeze({
   outcome: "threw",
   errorName: "StrictQuiescenceError",
   errorCode: "WORKSPACE_SWITCHING",
+  errorKind: "other",
   view: "launcher",
   switchInProgress: false,
   leaseAcquired: true,
@@ -333,12 +334,12 @@ test("markWords and failureWords print fixed words only, never a message or a pa
   assert.equal(markWords([start], 2), "openStart=? projectGate=? marks=reset");
   assert.equal(
     failureWords(SWITCH_FAILURE),
-    "outcome=threw error=StrictQuiescenceError/WORKSPACE_SWITCHING view=launcher switching=n lease=y gate=y native=n swap=n saveRefused=n panelCloseBlocked=n",
+    "outcome=threw error=StrictQuiescenceError/WORKSPACE_SWITCHING errorKind=other view=launcher switching=n lease=y gate=y native=n swap=n saveRefused=n panelCloseBlocked=n",
   );
   // A name or code outside the fixed charset is printed as `-`, not read out.
   assert.equal(
     failureWords({ errorName: "x /tmp/secret", errorCode: "A B" }),
-    "outcome=- error=-/- view=- switching=? lease=? gate=? native=? swap=? saveRefused=? panelCloseBlocked=?",
+    "outcome=- error=-/- errorKind=- view=- switching=? lease=? gate=? native=? swap=? saveRefused=? panelCloseBlocked=?",
   );
 });
 

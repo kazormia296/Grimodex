@@ -44,8 +44,10 @@ import { cancelWorkspaceScopedSchedules } from "@/application/workspace/workspac
 import type { GlobalSettings } from "@/lib/globalSettings/GlobalSettings";
 import {
   describeSwitchError,
+  describeSwitchErrorKind,
   isLifecycleTraceEnabled,
   reportWorkspaceSwitchFailure,
+  type LifecycleInterruptionKind,
 } from "@/application/lifecycle/lifecycleTrace";
 import {
   beginWorkspaceOpenTrace,
@@ -133,6 +135,8 @@ export function createWorkspaceOpenHandler(
     let openThrew: { readonly error: unknown } | null = null;
     // 生成中の応答の中断を断られた時は、lease も native の open も始まっていないので報告しない。
     let openDeclined = false;
+    // The interruption that ends the hydration, named just before its throw (for errorKind).
+    let interruption: LifecycleInterruptionKind | null = null;
     try {
       // 生成中の応答があれば、静止の lease の前に中断を確認する（断れば開かない）。
       const stopDecision = confirmStopActiveTurn("switch", "workspace_switch");
@@ -384,6 +388,7 @@ export function createWorkspaceOpenHandler(
         hydrationEvidence &&
         !isExplicitWorkspaceHydrationCurrent(hydrationEvidence)
       ) {
+        interruption = "superseded";
         throw new Error(
           "Workspace hydration was superseded before authority publication",
         );
@@ -416,6 +421,7 @@ export function createWorkspaceOpenHandler(
               lifecycle.workspaceLifecycleActivation !== "ready" ||
               lifecycle.workspaceLifecycleBindingToken !== ready.bindingToken))
         ) {
+          interruption = "lifecycle_changed";
           throw new Error(
             "Native lifecycle changed before explicit workspace hydration completed",
           );
@@ -588,6 +594,10 @@ export function createWorkspaceOpenHandler(
             {
               outcome: openThrew === null ? "returned" : "threw",
               ...describeSwitchError(openThrew?.error),
+              errorKind:
+                openThrew === null
+                  ? null
+                  : describeSwitchErrorKind(openThrew.error, interruption),
               view: get().view,
               switchInProgress: get().workspaceSwitchInProgress,
               leaseAcquired: quiescenceLease !== null,

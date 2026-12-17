@@ -1,3 +1,5 @@
+import type { IpcInvokeErrorCode } from "@/lib/tauri";
+
 export const LIFECYCLE_TRACE_OPT_IN_KEY =
   "__GRIMODEX_PRODUCT_JOURNEY_LIFECYCLE_TRACE__" as const;
 
@@ -31,14 +33,16 @@ export interface LifecycleTransitionInput {
 }
 
 /**
- * What a workspace open that ended without hydrating reports. Every field is fixed:
- * a name and a code in a strict character class, booleans, and the store's view word.
- * The error message, paths and the store's error text never leave the open.
+ * What a workspace open that ended without hydrating reports. Every field is fixed: a
+ * name and a code in a strict character class, a kind word from a fixed list, booleans,
+ * and the store's view word. The error message, paths and the store's error text never
+ * leave the open.
  */
 export interface LifecycleSwitchFailure {
   readonly outcome: "threw" | "returned";
   readonly errorName: string | null;
   readonly errorCode: string | null;
+  readonly errorKind: LifecycleSwitchErrorKind | null;
   readonly view: string | null;
   readonly switchInProgress: boolean;
   readonly leaseAcquired: boolean;
@@ -221,6 +225,78 @@ export function describeSwitchError(error: unknown): {
     errorName: SAFE_FAILURE_WORD.test(error.name) ? error.name : "unsafe",
     errorCode: FAILURE_CODE_PREFIX.exec(error.message)?.[1] ?? null,
   };
+}
+
+/** The IPC codes a failed call can carry: the fixed list of `IpcInvokeErrorCode`. */
+const IPC_INVOKE_ERROR_CODES = [
+  "AI_SETTINGS_CONFLICT",
+  "AI_KEY_DESTINATION_CHANGED",
+  "WORKSPACE_SWITCHING",
+  "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE",
+  "TIMELAPSE_APPEND_AUTHORITY_CHANGED",
+  "WORKSPACE_QUARANTINED",
+  "NO_WORKSPACE_OPEN",
+  "RERANKER_BUSY",
+  "IPC_UNIMPLEMENTED",
+  "IPC_BACKEND_UNAVAILABLE",
+  "IPC_SECRETS_UNAVAILABLE",
+  "IPC_READ_CANCELLED",
+  "IPC_DERIVED_CANCELLED",
+  "IPC_MUTATION_CANCELLED",
+  "IPC_TIMEOUT",
+  "NEX_EXISTENCE_SYNC_FAILED",
+  "CODEX_HISTORY_CONTENT_ADDED",
+  "UNKNOWN",
+] as const satisfies readonly IpcInvokeErrorCode[];
+
+type ListedIpcInvokeErrorCode = (typeof IPC_INVOKE_ERROR_CODES)[number];
+
+/** Why an open's hydration was cut short: superseded, or the native lifecycle changed. */
+export type LifecycleInterruptionKind = "superseded" | "lifecycle_changed";
+
+/** The kind of the error that ended an open: a listed IPC code, or one of these fixed words. */
+export type LifecycleSwitchErrorKind =
+  | ListedIpcInvokeErrorCode
+  | "ipc_error"
+  | LifecycleInterruptionKind
+  | "other"
+  | "unknown";
+
+function isListedIpcInvokeErrorCode(
+  value: unknown,
+): value is ListedIpcInvokeErrorCode {
+  return (
+    typeof value === "string" &&
+    (IPC_INVOKE_ERROR_CODES as readonly string[]).includes(value)
+  );
+}
+
+function isIpcInvokeFailure(
+  value: unknown,
+): value is { readonly code?: unknown } {
+  return value instanceof Error && value.name === "IpcInvokeError";
+}
+
+/**
+ * The fixed kind of the error that ended an open. An interruption the open named wins.
+ * An IPC failure is its code when the code is listed and `ipc_error` otherwise; a failure
+ * that the database client wrapped is read through its `cause`. Any other Error is
+ * `other`, and a thrown value that is not an Error is `unknown`. The message is never read.
+ */
+export function describeSwitchErrorKind(
+  error: unknown,
+  interruption: LifecycleInterruptionKind | null,
+): LifecycleSwitchErrorKind {
+  if (interruption !== null) return interruption;
+  if (!(error instanceof Error)) return "unknown";
+  const cause: unknown = error.cause;
+  const failure = isIpcInvokeFailure(error)
+    ? error
+    : isIpcInvokeFailure(cause)
+      ? cause
+      : null;
+  if (failure === null) return "other";
+  return isListedIpcInvokeErrorCode(failure.code) ? failure.code : "ipc_error";
 }
 
 /**

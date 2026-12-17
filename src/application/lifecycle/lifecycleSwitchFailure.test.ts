@@ -1,10 +1,13 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DrizzleQueryError } from "drizzle-orm";
+import { IpcInvokeError, type IpcInvokeErrorCode } from "@/lib/tauri";
 import {
   LIFECYCLE_TRACE_EVENT_NAME,
   LIFECYCLE_TRACE_OPT_IN_KEY,
   beginLifecycleTransition,
   describeSwitchError,
+  describeSwitchErrorKind,
   reportWorkspaceSwitchFailure,
   subscribeLifecycleTrace,
   type LifecycleSwitchFailure,
@@ -15,6 +18,7 @@ const FAILURE: LifecycleSwitchFailure = {
   outcome: "threw",
   errorName: "StrictQuiescenceError",
   errorCode: null,
+  errorKind: "other",
   view: "launcher",
   switchInProgress: false,
   leaseAcquired: true,
@@ -119,5 +123,36 @@ describe("describeSwitchError", () => {
       errorName: null,
       errorCode: null,
     });
+  });
+});
+
+describe("describeSwitchErrorKind", () => {
+  it("names a listed IPC code through the database client's wrapper, and nothing else", () => {
+    const ipc = new IpcInvokeError("db_execute", {
+      code: "WORKSPACE_SWITCHING",
+      message: "/home/x/secret",
+      retryable: true,
+      outcome: "failed",
+    });
+    const wrapped = new DrizzleQueryError("select 1", [], ipc);
+    expect(describeSwitchError(wrapped)).toEqual({
+      errorName: "Error",
+      errorCode: null,
+    });
+    expect(describeSwitchErrorKind(wrapped, null)).toBe("WORKSPACE_SWITCHING");
+    expect(describeSwitchErrorKind(ipc, null)).toBe("WORKSPACE_SWITCHING");
+    const unlisted = new IpcInvokeError("db_execute", {
+      code: "NOT_LISTED" as unknown as IpcInvokeErrorCode,
+      message: "/tmp/secret",
+      retryable: false,
+      outcome: "failed",
+    });
+    expect(describeSwitchErrorKind(unlisted, null)).toBe("ipc_error");
+    expect(describeSwitchErrorKind(new TypeError("/tmp/secret"), null)).toBe(
+      "other",
+    );
+    expect(describeSwitchErrorKind("/tmp/secret", null)).toBe("unknown");
+    // A named interruption wins over the error it was thrown with.
+    expect(describeSwitchErrorKind(wrapped, "superseded")).toBe("superseded");
   });
 });

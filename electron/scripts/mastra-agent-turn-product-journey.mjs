@@ -387,6 +387,7 @@ export function failureWords(failure) {
   return [
     `outcome=${failureWord(failure.outcome)}`,
     `error=${failureWord(failure.errorName)}/${failureWord(failure.errorCode)}`,
+    `errorKind=${failureWord(failure.errorKind)}`,
     `view=${failureWord(failure.view)}`,
     `switching=${failureFlag(failure.switchInProgress)}`,
     `lease=${failureFlag(failure.leaseAcquired)}`,
