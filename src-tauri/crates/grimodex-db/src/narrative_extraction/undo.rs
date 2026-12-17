@@ -128,7 +128,8 @@ fn mutate_commit(
 
     db.with_conn_mut(|conn| {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        with_immediate_transaction(conn, |conn| {
+        let mut check_surfaces = false;
+        let receipt = with_immediate_transaction(conn, |conn| {
             let commit = resolve_commit(conn, payload)?;
             let request_hash = payload_fingerprint(
                 direction.idempotency_domain(),
@@ -153,6 +154,10 @@ fn mutate_commit(
             }
             let (journal_id, journal_after) = load_journal_after(conn, &commit.commit_id)?;
             let entities = journal_entities(&journal_after)?;
+            check_surfaces = entities.iter().any(|entity| {
+                entity["entityKind"] == "codex_entry"
+                    && !entity["opKind"].as_str().is_some_and(journal_op_kind_is_bind)
+            });
             let application_ids =
                 application_ids_for_commit(conn, &payload.project_id, &commit.commit_id)?;
             let parsed_receipt = commit
@@ -1041,7 +1046,11 @@ fn mutate_commit(
             };
             crate::codex_fts::flush_codex_fts_before_commit(conn);
             Ok(receipt)
-        })
+        })?;
+        if check_surfaces {
+            db.check_same_surfaces_after_commit(conn, &payload.project_id);
+        }
+        Ok(receipt)
     })
 }
 
