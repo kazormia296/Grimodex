@@ -10,9 +10,12 @@
  * 確認を出すため。主窓の保存は open の応答の後なので、保存の成功のたびに確かめ直す。
  */
 import type { WorkspaceLifecycleView } from "./workspaceLifecycleView.js";
+import { raceDeadline, TIMED_OUT } from "./workspaceSwitchOutcome.js";
 
 /** 別窓の「閉じる」（保存してから閉じる）を待つ上限。切れた窓が残れば、切替を中止する。 */
 export const PANEL_CLOSE_TIMEOUT_MS = 10_000;
+/** 切替の決着後に設定と束縛の照合を待つ合計の上限。 */
+export const PANEL_SETTLE_DEADLINE_MS = 5_000;
 
 const PANEL_COMMAND_REFUSED =
   "PANEL_WINDOW_WORKSPACE_REFUSED: only the main window can switch or restore the workspace";
@@ -91,6 +94,7 @@ export function createPanelWorkspaceFollow(options: {
   const { windows, readLifecycle, readTrustedWorkspaces } = options;
   const closeTimeoutMs = options.closeTimeoutMs ?? PANEL_CLOSE_TIMEOUT_MS;
   let retained: RetainedOpen | null = null;
+  let reopenEpoch = 0;
   const closedLabels = new Set<string>();
   const switches = new Set<Promise<void>>();
   // 閉じる要求を出した別窓。起動中の open を待たせると、保存してから閉じる手順がその open の終わりを
@@ -149,18 +153,18 @@ export function createPanelWorkspaceFollow(options: {
     }
   };
 
-  const reopenIfReady = async (): Promise<void> => {
+  const reopenIfReady = async (isCurrent = () => true): Promise<void> => {
     const target = retained;
     if (!target || switches.size > 0 || closedLabels.size === 0) return;
     if (
       target.workspace.isExisting === false &&
-      !(await isTrusted(target.path))
+      (!(await isTrusted(target.path)) || !isCurrent())
     )
       return;
     // The binding is checked last: a restore may finish during the settings read.
     if ((await readReadyView())?.bindingToken !== target.bindingToken) return;
     // A switch may have started while reading.
-    if (retained !== target || switches.size > 0) return;
+    if (!isCurrent() || retained !== target || switches.size > 0) return;
     reopenClosed();
   };
 
@@ -251,7 +255,16 @@ export function createPanelWorkspaceFollow(options: {
           }
           // Failed, not admitted or restored switches reopen only when the
           // retained open's binding is still the current one.
-          await reopenIfReady();
+          const epoch = ++reopenEpoch;
+          const deadlineAt = performance.now() + PANEL_SETTLE_DEADLINE_MS;
+          // 期限のタイマーより先に読みが完了する場合も、再開前に時刻を照合する。
+          const isCurrent = () =>
+            epoch === reopenEpoch && performance.now() < deadlineAt;
+          const result = await raceDeadline(
+            reopenIfReady(isCurrent),
+            PANEL_SETTLE_DEADLINE_MS,
+          );
+          if (result === TIMED_OUT && epoch === reopenEpoch) reopenEpoch++;
         },
       };
     },
