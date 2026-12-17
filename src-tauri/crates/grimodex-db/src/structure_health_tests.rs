@@ -2235,3 +2235,122 @@ fn same_surface_check_runs_from_snapshot_restore_path() -> Result<()> {
     );
     Ok(())
 }
+
+// The restore takes its other branch here: the Feed changes because the entry
+// the snapshot lacks is removed, so the check at the end of the restore runs
+// (not the net no-op branch). The flag is set after the change and right before
+// the apply, so the change's own save cannot consume it.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn same_surface_check_runs_from_snapshot_restore_changed_path() -> Result<()> {
+    use crate::project_snapshots::{
+        apply_project_snapshot_restore, build_canonical_restore_plan, create_project_snapshot,
+        project_snapshot_restore_context, ApplyProjectSnapshotRestorePayload,
+        CreateProjectSnapshotPayload, RawRow, RestoreScope,
+    };
+    use std::collections::HashSet;
+    const CHANGED_PROJECT: &str = "project-snapshot-changed";
+    const KEPT_ENTRY: &str = "entry-snapshot-kept";
+    const ADDED_ENTRY: &str = "entry-snapshot-added";
+    const SNAPSHOT: &str = "snapshot-changed-path";
+    let db = fixture()?;
+    create_project_through_writer(&db, CHANGED_PROJECT)?;
+    agent_codex_create_impl(
+        &db,
+        serde_json::from_value(json!({
+            "requestId": "changed-snapshot-kept",
+            "entryId": KEPT_ENTRY,
+            "projectId": CHANGED_PROJECT,
+            "sessionId": "health-test-session",
+            "surface": "manual",
+            "typeSlug": "character",
+            "name": "Lovar",
+            "authorshipSpans": []
+        }))?,
+    )?;
+    let codex_row = db.with_conn(|conn| {
+        let raw: String = conn.query_row(
+            "SELECT json_object(
+                'snapshot_id', ?1, 'entry_id', id, 'type', type, 'name', name,
+                'parent_id', parent_id, 'aliases', aliases,
+                'excluded_aliases', excluded_aliases, 'summary', summary, 'icon', icon,
+                'context_mode', context_mode, 'children_budget', children_budget,
+                'notes', notes, 'body_version_id', NULL,
+                'created_at', created_at, 'updated_at', updated_at)
+             FROM codex_entries WHERE project_id = ?2 AND id = ?3",
+            params![SNAPSHOT, CHANGED_PROJECT, KEPT_ENTRY],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_str::<RawRow>(&raw)?)
+    })?;
+    create_project_snapshot(
+        &db,
+        CreateProjectSnapshotPayload {
+            project_id: CHANGED_PROJECT.to_string(),
+            snapshot_id: SNAPSHOT.to_string(),
+            name: "Snapshot changed path".to_string(),
+            description: None,
+            created_at: "2026-12-17T00:00:00.000Z".to_string(),
+            tree_rows: vec![],
+            codex_rows: vec![codex_row],
+            snippet_rows: vec![],
+            version_ids: vec![],
+        },
+    )
+    .expect("create the snapshot");
+    agent_codex_create_impl(
+        &db,
+        serde_json::from_value(json!({
+            "requestId": "changed-snapshot-added",
+            "entryId": ADDED_ENTRY,
+            "projectId": CHANGED_PROJECT,
+            "sessionId": "health-test-session",
+            "surface": "manual",
+            "typeSlug": "character",
+            "name": "Zuvemi",
+            "authorshipSpans": []
+        }))?,
+    )?;
+    let scopes = vec![RestoreScope::Codex];
+    let context = project_snapshot_restore_context(
+        &db,
+        CHANGED_PROJECT.to_string(),
+        SNAPSHOT.to_string(),
+        scopes.clone(),
+    )
+    .expect("restore context");
+    assert!(context.structural);
+    let selected: HashSet<RestoreScope> = scopes.iter().copied().collect();
+    let plan = db
+        .with_conn(|conn| build_canonical_restore_plan(conn, CHANGED_PROJECT, SNAPSHOT, &selected))
+        .expect("restore plan");
+    FAIL_SURFACE_CHECK.set(true);
+    apply_project_snapshot_restore(
+        &db,
+        ApplyProjectSnapshotRestorePayload {
+            request_id: "changed-snapshot-restore".to_string(),
+            session_id: "health-test-session".to_string(),
+            project_id: CHANGED_PROJECT.to_string(),
+            snapshot_id: SNAPSHOT.to_string(),
+            scopes,
+            inserts: plan.inserts,
+        },
+    )
+    .expect("apply the changed snapshot restore");
+    assert!(
+        !FAIL_SURFACE_CHECK.get(),
+        "the changed snapshot restore path did not run the same-surface check"
+    );
+    let remaining: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM codex_entries WHERE project_id = ?1 AND id = ?2",
+            params![CHANGED_PROJECT, ADDED_ENTRY],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(
+        remaining, 0,
+        "the restore did not remove the entry added after the snapshot"
+    );
+    Ok(())
+}
