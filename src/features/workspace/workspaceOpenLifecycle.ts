@@ -131,10 +131,13 @@ export function createWorkspaceOpenHandler(
     // Whether the replacement scope hydrated, and the error an open threw (if any).
     let switchHydrated = false;
     let openThrew: { readonly error: unknown } | null = null;
+    // 拒否（生成中の応答の中断を断った時）は報告しない（切り分けの実験）。
+    let openDeclined = false;
     try {
       // 生成中の応答があれば、静止の lease の前に中断を確認する（断れば開かない）。
       const stopDecision = confirmStopActiveTurn("switch", "workspace_switch");
       if (stopDecision !== true && !(await stopDecision)) {
+        openDeclined = true;
         trace.fail();
         return "blocked";
       }
@@ -571,7 +574,7 @@ export function createWorkspaceOpenHandler(
       // Every exit that did not hydrate is reported once, for the journey only. With
       // the gate closed nothing here is evaluated, and a failing report never changes
       // the open's result.
-      if (!switchHydrated && isLifecycleTraceEnabled()) {
+      if (!switchHydrated && !openDeclined && isLifecycleTraceEnabled()) {
         try {
           reportWorkspaceSwitchFailure(
             createWorkspaceOpenTransition(
