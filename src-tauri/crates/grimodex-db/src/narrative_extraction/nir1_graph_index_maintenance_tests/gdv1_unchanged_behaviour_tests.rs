@@ -285,7 +285,7 @@ pub(super) fn observe_unchanged_forms() -> Result<Vec<String>> {
 }
 
 const EXPECTED: &[&str] = &[
-    "coordinates: graph=sha256:ca80ae1b48b2d02568f0e8f5b3c7c6ccef87d358b57d2d1892fa4210d072202e rule=sha256:5d096d7627174d7637107143c90fa05809dbbc0a8bc55172f7333aa7cc854f2a producer=sha256:c6e94c7cfdb62870e6dd874f66d3eaae57d9181bb6e5540c8065dea9a8f88a44 rebuild=1 verify=9",
+    "coordinates: graph=sha256:ca80ae1b48b2d02568f0e8f5b3c7c6ccef87d358b57d2d1892fa4210d072202e rule=sha256:4b416963634437878482c08361159a6148ec280f7dd8bf2e7ba7801ca68d0b68 producer=sha256:c6e94c7cfdb62870e6dd874f66d3eaae57d9181bb6e5540c8065dea9a8f88a44 rebuild=1 verify=9",
     "incoherent 06 no Freshness row: discovery=ERR NEX_VALIDATION_TERMINATED:context-unavailable: Entity/Relation eligibi cycle=ERR NEX_VALIDATION_TERMINATED:context-unavailable: Entity/Relation eligibi findings=0 report[unresolvable=4 missingSource=0 staleDeps=0 rebuildRequired=false semanticIndexDigestComplete=false]",
     "incoherent 07 dirty, Freshness digest mismatch: discovery=ERR NEX_VALIDATION_TERMINATED:context-unavailable: Entity/Relation eligibi cycle=ERR NEX_VALIDATION_TERMINATED:context-unavailable: Entity/Relation eligibi findings=0 report[unresolvable=4 missingSource=0 staleDeps=0 rebuildRequired=false semanticIndexDigestComplete=false]",
     "incoherent 08 Freshness digest mismatch: discovery=ERR NEX_VALIDATION_TERMINATED:context-unavailable: Entity/Relation eligibi cycle=ERR NEX_VALIDATION_TERMINATED:context-unavailable: Entity/Relation eligibi findings=0 report[unresolvable=4 missingSource=0 staleDeps=0 rebuildRequired=false semanticIndexDigestComplete=false]",
