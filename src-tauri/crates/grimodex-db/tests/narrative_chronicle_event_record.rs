@@ -185,6 +185,23 @@ fn unavailable(conn: &Connection, reason: NotComparableReason) {
     );
 }
 
+/// Store `raw` JSON in the journal's `$.extra`. It must reach the stored text verbatim and leave
+/// valid JSON, so an unreadable record comes from the surrogate scan and not from a broken journal.
+fn set_extra(conn: &Connection, raw: &str) -> anyhow::Result<()> {
+    conn.execute(
+        "UPDATE narrative_commit_journals SET after_json = json_set(after_json, '$.extra', json(?1))",
+        [raw],
+    )?;
+    let stored: bool = conn.query_row(
+        "SELECT json_valid(after_json) AND instr(after_json, ?1) > 0
+           FROM narrative_commit_journals",
+        [raw],
+        |row| row.get(0),
+    )?;
+    assert!(stored, "{raw} must be stored verbatim in valid JSON");
+    Ok(())
+}
+
 #[test]
 fn r1_same_as_imported() -> anyhow::Result<()> {
     let db = imported()?;
@@ -233,6 +250,40 @@ fn r2_date_changed() -> anyhow::Result<()> {
             date: Changed {
                 then: date(3),
                 now: date(4)
+            },
+            ..unchanged()
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn r2b_record_date_fields_are_read_from_their_own_keys() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    // Minutes that differ (30 and 45) and an end time, so a swapped or ignored key shows up.
+    conn.execute_batch(
+        "UPDATE events SET start_minute = 30, start_granularity = 'time', end_time = 4,
+                end_minute = 45, end_granularity = 'time';
+        UPDATE narrative_commit_journals SET after_json = json_set(after_json,
+          '$.entities[0].snapshot.eventData.startMinute', 30,
+          '$.entities[0].snapshot.eventData.startGranularity', 'time',
+          '$.entities[0].snapshot.eventData.endTime', 4,
+          '$.entities[0].snapshot.eventData.endMinute', 45,
+          '$.entities[0].snapshot.eventData.endGranularity', 'time');",
+    )?;
+    assert_eq!(
+        compare(&conn),
+        ChronicleEventRecordComparison {
+            date: Same {
+                value: EventDateFields {
+                    start_minute: Some(30),
+                    start_granularity: "time".into(),
+                    end_time: Some(4),
+                    end_minute: Some(45),
+                    end_granularity: "time".into(),
+                    ..date(3)
+                }
             },
             ..unchanged()
         }
@@ -299,6 +350,22 @@ fn r3b_participant_order_is_irrelevant() -> anyhow::Result<()> {
 }
 
 #[test]
+fn r3c_duplicate_participants_and_scenes_count_once() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    // Adjacent duplicates in the record: participants a, a, c and scenes s, s.
+    conn.execute_batch(
+        "UPDATE narrative_commit_journals SET after_json = json_set(after_json,
+          '$.entities[0].snapshot.participants', json_array(json_object('codexEntryId','a'),
+            json_object('codexEntryId','a'), json_object('codexEntryId','c')),
+          '$.entities[0].snapshot.sceneLinks', json_array(json_object('sceneId','s'),
+            json_object('sceneId','s')));",
+    )?;
+    assert_eq!(compare(&conn), unchanged());
+    Ok(())
+}
+
+#[test]
 fn r4_removed_scene() -> anyhow::Result<()> {
     let db = imported()?;
     let conn = db.lock()?;
@@ -308,6 +375,31 @@ fn r4_removed_scene() -> anyhow::Result<()> {
         Changed {
             then: vec!["s".into()],
             now: vec![]
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn r4b_scene_order_is_irrelevant() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    // Scene "r" sorts before "s" in the current rows, while the record lists "s" first.
+    conn.execute_batch(
+        "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order, version)
+         VALUES ('r', 'p1', 'scene', 'R', 'a1', 0);
+        INSERT INTO scene_events (scene_id, event_id, incarnation_token) VALUES ('r', 'e', 'x');
+        UPDATE narrative_commit_journals SET after_json = json_set(after_json,
+          '$.entities[0].snapshot.sceneLinks',
+          json_array(json_object('sceneId','s'), json_object('sceneId','r')));",
+    )?;
+    assert_eq!(
+        compare(&conn),
+        ChronicleEventRecordComparison {
+            scene_ids: Same {
+                value: vec!["r".into(), "s".into()]
+            },
+            ..unchanged()
         }
     );
     Ok(())
@@ -392,6 +484,33 @@ fn r10_lone_surrogate_anywhere_invalidates_journal() -> anyhow::Result<()> {
     conn.execute(r#"UPDATE narrative_commit_journals SET after_json = json_set(after_json, '$.extra', json('"\ud800"'))"#, [])?;
     unavailable(&conn, RecordUnreadable);
     conn.execute(r#"UPDATE narrative_commit_journals SET after_json = json_set(after_json, '$.extra', json('"\ud800\udc00\ufffd"'))"#, [])?;
+    assert_eq!(compare(&conn), unchanged());
+    Ok(())
+}
+
+#[test]
+fn r10b_nested_or_low_surrogates_invalidate_journal() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    for bad in [
+        r#"{"deep":[{"x":"\udc00"}]}"#, // nested lone low surrogate
+        r#"{"deep":{"\ud800":1}}"#,     // nested key with a lone high surrogate
+        r#""\uD800""#,                  // upper-case hex digits
+        r#""\udc00\ud800""#,            // a pair in reverse order
+        r#""\ud800x""#,                 // high surrogate followed by a non-low character
+    ] {
+        set_extra(&conn, bad)?;
+        unavailable(&conn, RecordUnreadable);
+    }
+    Ok(())
+}
+
+#[test]
+fn r10c_nested_valid_pair_and_escaped_backslash_are_readable() -> anyhow::Result<()> {
+    let db = imported()?;
+    let conn = db.lock()?;
+    // Both escapes match the surrogate scan, but neither one is a lone surrogate.
+    set_extra(&conn, r#"{"deep":[{"x":"\ud83d\ude00","y":"\\ud800"}]}"#)?;
     assert_eq!(compare(&conn), unchanged());
     Ok(())
 }
