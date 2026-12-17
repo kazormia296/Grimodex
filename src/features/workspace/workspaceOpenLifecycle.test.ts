@@ -483,6 +483,29 @@ describe("open_workspace: 実保存未決", () => {
     }
   });
 
+  it("拒否（生成中の応答の中断を断った時）は、open が始まる前に終わり、switch-failed を報告しない", async () => {
+    const chatStopConfirm =
+      await import("@/application/lifecycle/chatStopConfirm");
+    const reportSpy = vi.spyOn(lifecycleTrace, "reportWorkspaceSwitchFailure");
+    vi.spyOn(chatStopConfirm, "confirmStopActiveTurn").mockReturnValueOnce(
+      Promise.resolve(false),
+    );
+    Object.assign(globalThis, {
+      [lifecycleTrace.LIFECYCLE_TRACE_OPT_IN_KEY]: true,
+    });
+    try {
+      await expect(get().openWorkspace("/next")).resolves.toBe("blocked");
+      // The refusal happens before anything starts: no native call, no report.
+      expect(vi.mocked(invoke)).not.toHaveBeenCalled();
+      expect(reportSpy).not.toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(
+        globalThis,
+        lifecycleTrace.LIFECYCLE_TRACE_OPT_IN_KEY,
+      );
+    }
+  });
+
   it.each(["同じ path の再 open", "別 path", "scope 消失", "回復画面へ交替"])(
     "%s: 新しい identity・案内・回復画面を上書きしない",
     async (scenario) => {
