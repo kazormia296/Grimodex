@@ -1,6 +1,10 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { IpcInvokeError } from "@/lib/tauri";
+import { useDebugLogStore } from "@/lib/debugLog";
+import ja from "@/locales/ja.json";
+import en from "@/locales/en.json";
 
 /**
  * backup restore Phase 1: バックアップ一覧＋復元 UI のガード。復元は破壊的
@@ -52,7 +56,80 @@ beforeEach(() => {
   apiMock.restoreBackupWithWorkspaceAuthority.mockResolvedValue(undefined);
 });
 
+const saveMessage =
+  "前の保存の完了を確認できなかったため、復元しませんでした。少し待ってから、もう一度お試しください。";
+const code = "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE";
+
 describe("BackupRestoreSection", () => {
+  it("復元の保存未決の案内を切替の案内の直後に日英で置く", () => {
+    for (const { workspace } of [ja, en]) {
+      const keys = Object.keys(workspace);
+      expect(keys[keys.indexOf("switchBlockedBySave") + 1]).toBe(
+        "restoreBlockedBySave",
+      );
+    }
+    expect(ja.workspace.restoreBlockedBySave).toBe(saveMessage);
+    expect(en.workspace.restoreBlockedBySave).toBe(
+      "Nothing was restored because we couldn't confirm that the previous save had finished. Wait a moment, then try again.",
+    );
+  });
+
+  it.each([
+    "照合値あり",
+    "照合値なし",
+    "別の命令",
+    "別の code",
+    "同じ文",
+    "timeout",
+    "Native 発行後",
+  ])("復元の拒否の案内と後始末：%s", async (scenario) => {
+    const reload = vi
+      .spyOn(window.location, "reload")
+      .mockImplementation(() => {});
+    const refused = scenario === "照合値あり" || scenario === "照合値なし";
+    const bindingToken = "private-proof";
+    const error = new IpcInvokeError(
+      scenario === "別の命令" ? "restore_recovery_candidate" : "restore_backup",
+      {
+        code:
+          scenario === "別の code"
+            ? "UNKNOWN"
+            : scenario === "timeout"
+              ? "IPC_TIMEOUT"
+              : scenario === "Native 発行後"
+                ? "WORKSPACE_SWITCHING"
+                : code,
+        message: code,
+        retryable: false,
+        outcome: scenario === "timeout" ? "unknown" : "failed",
+        details: scenario === "照合値なし" ? undefined : { bindingToken },
+      },
+    );
+    useDebugLogStore.getState().clear();
+    apiMock.restoreBackupWithWorkspaceAuthority.mockRejectedValueOnce(
+      scenario === "同じ文" ? new Error(code) : error,
+    );
+    apiMock.listBackups.mockResolvedValue([
+      { fileName: "backup.db", sizeBytes: 100, modifiedMs: 1, format: "db" },
+    ]);
+    render(<BackupRestoreSection />);
+    fireEvent.click(await screen.findByRole("button", { name: "復元" }));
+    fireEvent.click(screen.getByRole("button", { name: "全体を置換して復元" }));
+    expect(await screen.findByRole("button", { name: "復元" })).toBeEnabled();
+    expect(toastMock.error).toHaveBeenCalledExactlyOnceWith(
+      refused ? saveMessage : "復元に失敗しました",
+    );
+    expect(apiMock.restoreBackupWithWorkspaceAuthority).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(apiMock.listBackups).toHaveBeenCalledTimes(1);
+    expect(toastMock.success).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+    expect(takeNoticeLeftForReload()).toBeNull();
+    expect(document.body.innerHTML).not.toContain(bindingToken);
+    if (refused) expect(useDebugLogStore.getState().entries).toHaveLength(0);
+  });
+
   it("バックアップ一覧を表示し、各行に復元ボタンを出す", async () => {
     const fileName = "grimodex-20260707-120000.db";
     apiMock.listBackups.mockResolvedValue([

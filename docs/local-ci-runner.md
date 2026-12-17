@@ -890,17 +890,18 @@ For the failpoint-enabled library step, `canonical_profile=migration-library`
 selects the same existing `migration-recovery-gate` owner and only its
 `Migration recovery failpoint library tests` step. Since 2026-11-19 that step is
 filtered: `cargo test -p grimodex-db --features test-failpoints --lib --
-backup_restore:: recovery:: migration_supervisor::` in `src-tauri`, no longer the
+backup_restore:: recovery:: migration_supervisor:: structure_health::` in `src-tauri`, no longer the
 whole library (about 2,940 tests, 17-21 minutes). Basis: the Shared Rust job
-already runs the same library without the feature, and a name diff of the
-feature-on and feature-off `--list` shows the feature adds exactly eight tests, all in
-`backup_restore::tests` and `recovery::tests`. `test-failpoints` is referenced only
-by `backup_restore.rs`, `recovery.rs` and `migration_supervisor.rs` (the latter has
-no library tests; its failpoint suite is a separate integration-test step), so these
-three module filters cover every test that compiles only under the feature plus every
-production module whose behaviour the feature can change. The step is fail-closed: it
-requires each of those eight tests to be reported `ok` and at least 58 passed (the
-current count), so a renamed module or filter cannot pass with zero or few tests, and
+already runs the same library without the feature. The feature-only library tests are
+the set that `scripts/ci-pause.test.mjs` derives by scanning `grimodex-db/src`: 21 at
+this change, ten in `backup_restore::tests`, `recovery::tests` and
+`migration_supervisor::agent_runs_snapshot_tests`, and eleven in `structure_health::tests`.
+`test-failpoints` is referenced only by `backup_restore.rs`, `recovery.rs`,
+`migration_supervisor.rs` and `structure_health.rs`, so these four module filters cover
+every test that compiles only under the feature plus every production module whose
+behaviour the feature can change. The step is fail-closed: it requires each of those 21
+tests to be reported `ok` and at least 58 passed (the current count), so a renamed module
+or filter cannot pass with zero or few tests, and
 `scripts/ci-pause.test.mjs` pins the whole run block and scans `grimodex-db/src` so a
 new feature-gated file or test must be added to the filter and the required list.
 This is not a complete Gate A2 pass. The successful crash/Safe Mode steps and five other commands are

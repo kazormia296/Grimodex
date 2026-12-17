@@ -1727,7 +1727,7 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
         payload_hash: &request_hash,
         conflict_marker: "MAP_WRITE_REQUEST_CONFLICT",
     };
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         let tx = conn.unchecked_transaction()?;
         if let Some(response) = load_idempotent_response(&tx, &idempotency_request)? {
             tx.commit()?;
@@ -1838,12 +1838,16 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
             "undoJournalId": undo_journal_id,
         });
         insert_idempotent_response(&tx, &idempotency_request, &project_id, &response)?;
-        if payload.kind == "extract-frame-to-codex"
-            || (payload.kind == "promote-sticky" && payload.target_type.as_deref() == Some("codex"))
-        {
+        let creates_entry = payload.kind == "extract-frame-to-codex"
+            || (payload.kind == "promote-sticky"
+                && payload.target_type.as_deref() == Some("codex"));
+        if creates_entry {
             crate::codex_fts::flush_codex_fts_before_commit(&tx);
         }
         tx.commit()?;
+        if creates_entry {
+            db.check_same_surfaces_after_commit(conn, &project_id);
+        }
         Ok(response)
     })
 }

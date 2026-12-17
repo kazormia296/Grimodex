@@ -2,6 +2,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use unicode_normalization::UnicodeNormalization;
 
 const HISTORY_LIMIT: i64 = 8;
@@ -144,6 +145,10 @@ struct SubjectKey<'a> {
     surface_digest: Option<[u8; 32]>,
 }
 
+fn normalize_surface(text: &str) -> String {
+    text.trim().to_lowercase().nfc().collect()
+}
+
 impl<'a> SubjectKey<'a> {
     fn new(project_id: &str, subject: HealthSubject<'a>) -> Result<Self> {
         let (kind, subject_kind, subject_id, other_rule_id, surface_digest) = match subject {
@@ -156,7 +161,7 @@ impl<'a> SubjectKey<'a> {
             ),
             HealthSubject::GenericSurface(id) => ("generic-surface", "entry", Some(id), None, None),
             HealthSubject::AmbiguousIdentity(text) => {
-                let normalized: String = text.trim().to_lowercase().nfc().collect();
+                let normalized = normalize_surface(text);
                 if normalized.is_empty() {
                     return Err(HealthStorageError::EmptySurface);
                 }
@@ -246,6 +251,97 @@ impl<'a> SubjectKey<'a> {
             return Err(HealthStorageError::MissingSubject);
         }
         Ok(())
+    }
+}
+
+fn collect_entry_surfaces(
+    conn: &Connection,
+    project_id: &str,
+) -> anyhow::Result<HashMap<String, Vec<String>>> {
+    fn aliases(raw: Option<String>) -> serde_json::Result<Vec<String>> {
+        match raw {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT id, name, aliases, excluded_aliases FROM codex_entries WHERE project_id = ?1",
+    )?;
+    let mut rows = stmt.query([project_id])?;
+    let mut surfaces = HashMap::<String, Vec<String>>::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let mut names: HashSet<_> = aliases(row.get(2)?)?
+            .iter()
+            .map(|alias| normalize_surface(alias))
+            .collect();
+        for excluded in aliases(row.get(3)?)? {
+            names.remove(&normalize_surface(&excluded));
+        }
+        names.insert(normalize_surface(&row.get::<_, String>(1)?));
+        for name in names.into_iter().filter(|name| !name.is_empty()) {
+            surfaces.entry(name).or_default().push(id.clone());
+        }
+    }
+    Ok(surfaces)
+}
+
+fn detect_same_surfaces_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    now_ms: i64,
+) -> anyhow::Result<()> {
+    require_transaction(conn)?;
+    let surfaces = collect_entry_surfaces(conn, project_id)?;
+    let mut previous = conn
+        .prepare(
+            "SELECT finding_id FROM narrative_structure_health_findings
+              WHERE project_id = ?1 AND kind = 'ambiguous-identity' AND state = 'active'",
+        )?
+        .query_map([project_id], |row| row.get::<_, FindingId>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    for (surface, entries) in surfaces {
+        if entries.len() < 2 {
+            continue;
+        }
+        let id = record_health_change_in_tx(
+            conn,
+            project_id,
+            HealthSubject::AmbiguousIdentity(&surface),
+            HealthChange::Present(HealthBasis {
+                detector_version: "1",
+                reason_code: "surface-matches-multiple-entries",
+                facts: &entries.iter().map(String::as_str).collect::<Vec<_>>(),
+            }),
+            now_ms,
+        )?;
+        previous.remove(&id);
+    }
+    // The surface may no longer exist. Use the stored-ID path of HealthChange::Resolved.
+    for id in previous {
+        resolve_health_finding_in_tx(conn, project_id, &id, now_ms)?;
+    }
+    Ok(())
+}
+
+impl crate::Database {
+    /// The caller still owns the writer connection, but the entry save is already durable.
+    pub(crate) fn check_same_surfaces_after_commit(&self, conn: &mut Connection, project_id: &str) {
+        let result = crate::narrative_extraction::with_immediate_transaction(conn, |conn| {
+            detect_same_surfaces_in_tx(conn, project_id, chrono::Utc::now().timestamp_millis())?;
+            #[cfg(all(test, feature = "test-failpoints"))]
+            if tests::FAIL_SURFACE_CHECK.replace(false) {
+                anyhow::bail!("same-surface check failpoint");
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            if !conn.is_autocommit() {
+                self.quarantine_connection("structure health transaction cleanup failed");
+            }
+            tracing::warn!("same-surface check failed after Codex save");
+        }
     }
 }
 
@@ -628,5 +724,4 @@ pub fn list_active_health_findings(
 }
 
 #[cfg(test)]
-#[path = "structure_health_tests.rs"]
 mod tests;

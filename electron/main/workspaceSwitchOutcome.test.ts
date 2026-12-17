@@ -1,7 +1,36 @@
-import { describe, expect, it, vi } from "vitest";
-import type { Envelope } from "../shared/ipcContract.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  IPC,
+  type Envelope,
+  type NapiBackendLike,
+} from "../shared/ipcContract.js";
+import { PANEL_WINDOWS_STILL_OPEN_MESSAGE } from "../shared/panelWorkspaceSwitchError.js";
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
-import { classifyWorkspaceSwitchOutcome } from "./workspaceSwitchOutcome.js";
+import * as agentRun from "./agentRunSwitchCoordinator.js";
+import { registerIpcRouter } from "./ipc.js";
+import { createPanelWorkspaceFollow } from "./panelWorkspaceFollow.js";
+import {
+  classifyWorkspaceSwitchOutcome,
+  prepareUnsettledSaveRefusal,
+} from "./workspaceSwitchOutcome.js";
+
+const handlers = vi.hoisted(
+  () => new Map<string, (...args: unknown[]) => Promise<Envelope>>(),
+);
+vi.mock("electron", () => ({
+  app: { isPackaged: true },
+  BrowserWindow: { fromWebContents: () => null },
+  ipcMain: { handle: handlers.set.bind(handlers) },
+}));
+vi.mock("./shellCommands.js", () => ({
+  buildShellCommandHandlers: () => ({}),
+  registerShellBridgeHandlers: vi.fn(),
+}));
+vi.mock("./windows.js", () => ({
+  focusPanelWindow: vi.fn(),
+  hasPanelWindow: vi.fn(),
+  openPanelWindow: vi.fn(),
+}));
 
 // Same Ready fixture as the successful Open result in profileEgress.test.ts.
 const opened = {
@@ -31,6 +60,148 @@ const closed = {
 } as const;
 const openResult = { status: "ready", lifecycle: opened };
 const error = `recovery-required at /test/workspace (${before.bindingToken})`;
+
+describe("切替の決着と別窓の受付", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    handlers.clear();
+  });
+
+  async function pendingSwitch(blocked: boolean) {
+    const labels = new Set<string>();
+    const readLifecycle = vi.fn(() => new Promise<never>(() => {}));
+    const follow = createPanelWorkspaceFollow({
+      windows: {
+        panelLabelOf: () => null,
+        openLabels: () => [...labels],
+        close: async (label) => label === "panel-codex" && labels.delete(label),
+        reopen: vi.fn(),
+      },
+      readLifecycle,
+      readTrustedWorkspaces: async () => [],
+    });
+    const initial = await follow.beginMainSwitch();
+    await initial.settle({
+      command: "open_workspace",
+      path: "/old",
+      envelope: {
+        ok: true,
+        value: { status: "ready", workspace: {}, lifecycle: oldReady },
+      },
+    });
+    labels.add("panel-codex");
+    if (blocked) labels.add("panel-chat");
+    const mainSwitch = await follow.beginMainSwitch();
+    const settle = vi.spyOn(mainSwitch, "settle");
+    return { follow, mainSwitch, settle, readLifecycle };
+  }
+
+  it.each([false, true])(
+    "IPC の settle は一回で、再開の期限でも切替結果を保持する: blocked=%s",
+    async (blocked) => {
+      vi.useFakeTimers();
+      const { follow, mainSwitch, settle, readLifecycle } =
+        await pendingSwitch(blocked);
+      vi.spyOn(follow, "beginMainSwitch").mockResolvedValue(mainSwitch);
+      const command = "open_workspace";
+      const path = "/target";
+      const value = { ...openResult, workspace: {} };
+      const openWorkspace = vi.fn(async () => JSON.stringify(value));
+      const agentSettle = vi.fn(async () => {});
+      const abort = vi.fn(async () => {});
+      vi.spyOn(agentRun, "createAgentRunSwitchCoordinator").mockReturnValue({
+        begin: async () => ({
+          command,
+          before,
+          readSnapshot: async () => oldReady,
+          settle: agentSettle,
+          abort,
+        }),
+      });
+      registerIpcRouter(
+        { openWorkspace } as unknown as NapiBackendLike,
+        {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          enabled: true,
+          recorder: {
+            recordResponse: vi.fn(),
+            recordSubagentExecution: vi.fn(),
+            resolveRun: vi.fn(),
+            updateToolCall: vi.fn(),
+          },
+        },
+        undefined,
+        follow,
+      );
+      const reply = vi.fn();
+      void handlers.get(IPC.invoke)!({ sender: {} }, command, { path }).then(
+        reply,
+      );
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(readLifecycle).toHaveBeenCalledOnce();
+      expect(reply).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      const envelope = blocked
+        ? { ok: false, error: PANEL_WINDOWS_STILL_OPEN_MESSAGE }
+        : { ok: true, value };
+      expect(settle).toHaveBeenCalledExactlyOnceWith({
+        command,
+        path,
+        envelope,
+      });
+      expect(openWorkspace).toHaveBeenCalledTimes(blocked ? 0 : 1);
+      expect(agentSettle).toHaveBeenCalledTimes(blocked ? 0 : 1);
+      expect(abort).not.toHaveBeenCalled();
+      expect(reply).toHaveBeenCalledExactlyOnceWith(envelope);
+    },
+  );
+
+  it("保存拒否でも settle は一回で、期限後に束縛を照合する", async () => {
+    vi.useFakeTimers();
+    const { mainSwitch, settle, readLifecycle } = await pendingSwitch(false);
+    const owner = {};
+    const read = vi.fn(async () => oldReady);
+    const refuse = await prepareUnsettledSaveRefusal(
+      read,
+      () => owner,
+      () => 1,
+    );
+    const reply = vi.fn();
+    void refuse(mainSwitch, "open_workspace", "/target").then(reply);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(readLifecycle).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledOnce();
+    expect(reply).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settle).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledTimes(2);
+    const code = "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE";
+    expect(reply).toHaveBeenCalledExactlyOnceWith({
+      ok: false,
+      error: code,
+      errorInfo: {
+        code,
+        message: code,
+        outcome: "failed",
+        retryable: false,
+        details: before,
+      },
+    });
+  });
+});
 
 describe("classifyWorkspaceSwitchOutcome", () => {
   it.each([
