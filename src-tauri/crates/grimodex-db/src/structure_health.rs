@@ -380,6 +380,9 @@ pub fn record_health_change_in_tx(
         return Ok(finding_id);
     };
     key.validate_subject(conn, project_id)?;
+    // Stage 2 checks reason codes against the registry only for ambiguous-identity.
+    // entry-unmentioned-without-evidence, generic-surface, unsupported-relation and
+    // correction-conflict are outside the scope of this check.
     if key.kind == "ambiguous-identity" {
         crate::narrative_extraction::bundled_finding_rule_registry()
             .and_then(|registry| {
