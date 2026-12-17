@@ -239,7 +239,10 @@ export type SceneCardAction =
       readonly kind: "resolve";
       readonly review: DuplicateReview;
       readonly choice: ProbableDuplicateChoice;
-      /** With one row on screen, 「同じ」 sends that row's number (both fields); otherwise neither. */
+      /**
+       * With one row on screen, 「同じ」 sends that row's number (both fields), and 「作る」
+       * sends it as a different event; otherwise neither.
+       */
       readonly candidateEventIds?: readonly string[];
       readonly existingEventId?: string;
     }
@@ -300,20 +303,61 @@ export function sceneCandidateRows(
   item: SceneProposalItem,
   titles: ReadonlyMap<string, string> | null,
 ): readonly SceneCandidateRow[] {
-  if (!titles || item.chronicleState !== "not-applied") return [];
-  return item.existingEvents.flatMap((hint) => {
+  if (item.chronicleState !== "not-applied") return [];
+  return sceneCandidateRowsOf(item.existingEvents, titles);
+}
+
+/** The rows of some chronicle events: the ones whose titles are known. */
+export function sceneCandidateRowsOf(
+  hints: readonly ChronicleEventHint[],
+  titles: ReadonlyMap<string, string> | null,
+): readonly SceneCandidateRow[] {
+  if (!titles) return [];
+  return hints.flatMap((hint) => {
     const title = titles.get(hint.eventId);
     return title === undefined ? [] : [{ hint, title }];
   });
+}
+
+/**
+ * U4c: the answers to the candidate rows show only where the card asks no
+ * question of its own (its duplicate choices, a reload) and still acts on the
+ * item. The states where the card offers no action get no answer either.
+ */
+export function candidateAnswersOpen(
+  item: SceneProposalItem,
+  entry: SceneCardResult | undefined,
+) {
+  if (
+    item.rejectedBy === "event-removed" ||
+    item.reapproval.available ||
+    item.reviewState === "other"
+  )
+    return false;
+  const result = entry && currentSceneCardResult(item, entry.result);
+  if (result?.kind === "stale" || result?.kind === "duplicate-review-required")
+    return false;
+  if (result?.kind === "failed") {
+    if (result.retry === "reload") return false;
+    // A failed duplicate choice of the card shows its own three choices.
+    if (result.retry === "duplicate-choice" && entry?.action.kind === "resolve")
+      return false;
+  }
+  return true;
 }
 
 function duplicateButtons(
   review: DuplicateReview,
   rows: readonly SceneCandidateRow[],
 ): SceneCardButton[] {
-  // 「同じ」 carries the number of the one row on screen, as the chronicle's card does.
-  // With no row, or two or more, it carries none, as before.
+  // With one row on screen, 「同じ」 carries that row's number as the existing event, and 「作る」
+  // carries it as a different event, as the chronicle's card does. With no row, or two or more,
+  // no choice carries a number as before; 「作る」 carries none for a row whose id is empty.
   const onlyRow = rows.length === 1 ? rows[0] : undefined;
+  const differentId =
+    onlyRow !== undefined && onlyRow.hint.eventId !== ""
+      ? onlyRow.hint.eventId
+      : undefined;
   return (["create-as-new", "skip-as-same", "hold"] as const).map((choice) => ({
     label: `choices.${choice}`,
     action:
@@ -325,7 +369,14 @@ function duplicateButtons(
             candidateEventIds: [onlyRow.hint.eventId],
             existingEventId: onlyRow.hint.eventId,
           }
-        : { kind: "resolve", review, choice },
+        : choice === "create-as-new" && differentId !== undefined
+          ? {
+              kind: "resolve",
+              review,
+              choice,
+              candidateEventIds: [differentId],
+            }
+          : { kind: "resolve", review, choice },
   }));
 }
 

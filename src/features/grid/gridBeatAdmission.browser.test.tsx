@@ -505,7 +505,7 @@ it("計画217: 未配置欄が追従した後の Escape・先行失敗で AI を
     store: stored(),
     field: text(),
     db: row().unplacedBeatsDoc,
-  }).toEqual({ store: [beat], field: "new", db: JSON.stringify([beat]) });
+  }).toEqual({ store: [beat], field: "old", db: JSON.stringify([beat]) });
   await checkAi(false);
   field.unmount();
   const reopened = render(<Field />);
