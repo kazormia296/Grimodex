@@ -121,7 +121,7 @@ describe("RecoveryShell", () => {
     expect(toast.success).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["別の回復対象", "同じ対象へ戻る", "画面離脱"])(
+  it.each(["別の回復対象", "同じ対象を選び直す場面", "画面離脱"])(
     "%s の後に届いた保存未決の拒否を表示しない",
     async (scenario) => {
       const user = userEvent.setup();
@@ -140,7 +140,7 @@ describe("RecoveryShell", () => {
         rerender(
           <RecoveryShell recovery={{ ...recovery, workspacePath: "/other" }} />,
         );
-        if (scenario === "同じ対象へ戻る")
+        if (scenario === "同じ対象を選び直す場面")
           rerender(<RecoveryShell recovery={recovery} />);
       }
       await act(async () => reject(refusal));
