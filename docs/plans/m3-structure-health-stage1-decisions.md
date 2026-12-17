@@ -23,7 +23,8 @@ GDX-PRECHECK-001 / 改版 2。指定基点・開始 HEAD は `a623e58ddbcb99603b
 
 ## 発火の試験
 
-- 点検が保存の経路から実際に呼ばれることを、test-failpoints の機能で確かめる。点検の中で一度だけ消費される失敗の印を立て、経路が成功した後で印が消費されていることを見る。対象は、項目の作成、commit の適用（項目の別名の変更）、地図からの抽出、ゴミ箱からの復元、snapshot の復元、sample の作成の六経路。snapshot の復元は、変化のない枝（no-op）と、項目を消して feed が変わる枝の二本で確かめる（呼び出しが二か所あるため）。印は、各試験で対象の呼び出しの直前に立てる。
+- 点検が保存の経路から実際に呼ばれることを、test-failpoints の機能で確かめる。点検の中で一度だけ消費される失敗の印を立て、経路が成功した後で印が消費されていることを見る。対象は、項目の作成、commit の適用（項目の別名の変更）、地図からの抽出、ゴミ箱からの復元、snapshot の復元、sample の作成の六経路。snapshot の復元は、呼び出しが二か所あるため二本で確かめる。no-op の枝は、項目のない作品への復元（戻り値の no_op が真）。本線の枝は、項目を消して feed が変わる復元（no_op が偽）。印は、各試験で対象の呼び出しの直前に立てる。
+- 復元は epoch の切り替えで、項目を持つ作品では変更なしでも no-op にならない（仕様）。根拠は narrative_extraction/change_feed.rs の is_epoch_reset_marker_event と、narrative_extraction/restore_rebuild.rs の rotate_epoch_for_restore_in_tx の二関数。
 - 作品の分離は、同じ表記の項目が別の作品にある場合に、片方の走査がもう片方の注意を作らないことを一本で確かめる。
 
 ## 未確認の候補
@@ -32,10 +33,11 @@ GDX-PRECHECK-001 / 改版 2。指定基点・開始 HEAD は `a623e58ddbcb99603b
 
 ## 検査結果
 
-検査の対象は、試験の commit（c445c43a0）の Rust の状態である。この文書の commit は Rust に触れない。
+検査の対象は、この文書の変更を除いた枝の状態である。この文書の commit は Rust に触れない。
 
 - 既定の全件試験（`cargo-fast` の `test -p grimodex-db`）：テストの結果行 108 本（doc-tests を含む）、成功 5,309、失敗 0、ignored 81。最後の doc-tests の結果行まで ok。終了値 0。
 - failpoints の全件（`test -p grimodex-db --features test-failpoints`）：テストの結果行 110 本（doc-tests を含む）、成功 5,350、失敗 0、ignored 81。終了値 0。
+- 焦点（`test -p grimodex-db --features test-failpoints same_surface`）：成功 11、ignored 1（`same_surface_scan_cost`、手動計時の試験）、失敗 0。終了値 0。
 - clippy（`+1.100.0 clippy -p grimodex-db --all-targets`）：終了値 0、警告 0。
 - clippy（同、`--features test-failpoints`）：終了値 0、警告 0。
 - 発火の試験：failpoints の全件で、六つの経路（項目の作成、commit の適用、地図からの抽出、ゴミ箱からの復元、snapshot の復元、sample の作成）と作品の分離の試験がすべて ok（snapshot の復元は no-op と本線の二本）。既定の全件では作品の分離の試験が ok。
