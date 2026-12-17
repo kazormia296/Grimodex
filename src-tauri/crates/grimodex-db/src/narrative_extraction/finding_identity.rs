@@ -445,6 +445,205 @@ pub fn material_basis_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
+
+    const HEALTH_RULE: &str = "narrative.health.ambiguous-identity";
+    const SURFACE_REASON: &str = "surface-matches-multiple-entries";
+
+    #[test]
+    fn entry_surface_rule_is_bundled_with_its_own_reason() -> anyhow::Result<()> {
+        let registry = bundled_finding_rule_registry()?;
+        let rule = registry.resolve(HEALTH_RULE, 1)?;
+        assert_eq!(rule.identity_scope, "entry-surface");
+        assert_eq!(
+            rule.observation_storage_class.as_deref(),
+            Some("durable-derived-history")
+        );
+        assert_eq!(
+            rule.writer_authority.as_deref(),
+            Some("structure-health-detector-transaction")
+        );
+        assert_eq!(
+            serde_json::to_value(rule)?["reasonCodes"],
+            json!([SURFACE_REASON])
+        );
+        assert_eq!(
+            rule.observation_fields,
+            ["stableSubject", "reasonCode", "evidenceDetailDigest"]
+        );
+        assert_eq!(rule.material_basis_fields, rule.observation_fields);
+        let contract: Value = serde_json::from_str(BUNDLED_FINDING_CONTRACT)?;
+        let reasons = contract["reasonCodes"].as_array().expect("global codes");
+        assert_eq!(reasons.len(), 11);
+        assert!(!reasons.contains(&json!(SURFACE_REASON)));
+        Ok(())
+    }
+
+    #[test]
+    fn entry_surface_rejects_invalid_rules_and_mixed_scopes() -> anyhow::Result<()> {
+        let registry = bundled_finding_rule_registry()?;
+        let original = serde_json::to_value(registry.resolve(HEALTH_RULE, 1)?)?;
+        let invalid = |rule: Value| {
+            let document = json!({
+                "schemaVersion": 1, "contract": "narrative-finding-contract", "rules": [rule]
+            });
+            assert!(
+                parse_finding_rule_registry(&document.to_string()).is_err(),
+                "{rule}"
+            );
+        };
+        let mut duplicate: Value = serde_json::from_str(BUNDLED_FINDING_CONTRACT)?;
+        duplicate["rules"]
+            .as_array_mut()
+            .expect("rules")
+            .push(original.clone());
+        assert!(parse_finding_rule_registry(&duplicate.to_string()).is_err());
+        for (key, value) in [
+            ("ruleId", json!("narrative.health.other")),
+            ("version", json!(2)),
+            ("identityScope", json!("unknown")),
+            ("reasonCodes", json!(["source-missing"])),
+            ("reasonCodes", json!([])),
+            ("reasonCodes", json!([SURFACE_REASON, SURFACE_REASON])),
+            ("writerAuthority", json!("other-transaction")),
+            (
+                "observationStorageClass",
+                json!("rebuildable-derived-state"),
+            ),
+        ] {
+            let mut rule = original.clone();
+            rule[key] = value;
+            invalid(rule);
+        }
+        for key in original.as_object().expect("rule").keys() {
+            let mut rule = original.clone();
+            rule.as_object_mut().expect("rule").remove(key);
+            invalid(rule);
+        }
+        for key in ["observationFields", "materialBasisFields"] {
+            for field in ["edgeId", "failureCode", "stableSubject"] {
+                let mut rule = original.clone();
+                rule[key][1] = json!(field);
+                invalid(rule);
+            }
+        }
+        for rule in registry
+            .rules
+            .iter()
+            .filter(|rule| rule.rule_id != HEALTH_RULE)
+        {
+            let mut legacy = serde_json::to_value(rule)?;
+            assert!(legacy.get("reasonCodes").is_none());
+            for reasons in [json!([SURFACE_REASON]), json!([]), Value::Null] {
+                legacy["reasonCodes"] = reasons;
+                invalid(legacy.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn basis_for<'a>(input: &ObservationDigestInput<'a>) -> MaterialBasisInput<'a> {
+        MaterialBasisInput {
+            stable_subject: input.stable_subject,
+            edge_id: input.edge_id,
+            failure_code: input.failure_code,
+            reason_code: input.reason_code,
+            evidence_freshness: input.evidence_freshness,
+            evidence_detail_digest: input.evidence_detail_digest,
+        }
+    }
+
+    #[test]
+    fn entry_surface_digests_reject_a_global_reason() {
+        for reason_code in [SURFACE_REASON, "source-missing"] {
+            let observation = ObservationDigestInput {
+                stable_subject: "surface:1",
+                edge_id: None,
+                failure_code: None,
+                reason_code,
+                evidence_freshness: "",
+                evidence_detail_digest: Some("sha256:detail"),
+            };
+            let basis = basis_for(&observation);
+            let allowed = reason_code == SURFACE_REASON;
+            assert_eq!(
+                observation_digest(HEALTH_RULE, 1, &observation).is_ok(),
+                allowed
+            );
+            assert_eq!(
+                material_basis_digest(HEALTH_RULE, 1, &basis).is_ok(),
+                allowed
+            );
+        }
+    }
+
+    #[test]
+    fn entry_surface_changes_rule_registry_digest() -> anyhow::Result<()> {
+        let mut registry = bundled_finding_rule_registry()?;
+        let current = crate::narrative_extraction::current_maintenance_coordinates()?;
+        // Hold the other two inputs to the Verify coordinate constant.
+        let roles: Value = serde_json::from_str(include_str!(
+            "../../../../../policies/narrative/narrative-dependency-role-registry.json"
+        ))?;
+        let digest = |registry: &FindingRuleRegistry| -> anyhow::Result<String> {
+            let bytes = serde_json::to_vec(&(
+                "grimodex:narrative:maintenance-rule-contracts:v2",
+                json!({
+                    "findingRuleRegistry": registry.canonical_value()?,
+                    "dependencyRoleRegistry": roles,
+                    "textNormalizerWhitespaceCodePoints":
+                        grimodex_core::contract_string::CONTRACT_WHITESPACE_CODE_POINTS,
+                }),
+            ))?;
+            Ok(format!("sha256:{}", hex::encode(Sha256::digest(bytes))))
+        };
+        assert_eq!(current.rule_registry_digest, digest(&registry)?);
+        registry.rules.retain(|rule| rule.rule_id != HEALTH_RULE);
+        assert_ne!(current.rule_registry_digest, digest(&registry)?);
+        Ok(())
+    }
+
+    #[test]
+    fn entry_surface_preserves_existing_observation_and_material_digests() -> anyhow::Result<()> {
+        // Verified against the two-rule bundle before registering entry-surface.
+        for (id, version, input, observation, material) in [
+            (
+                BUNDLED_FINDING_RULE_ID,
+                1,
+                ObservationDigestInput {
+                    stable_subject: "edge:edge-1",
+                    edge_id: Some("edge-1"),
+                    failure_code: None,
+                    reason_code: "source-missing",
+                    evidence_freshness: "source-missing",
+                    evidence_detail_digest: None,
+                },
+                "sha256:81ec12e12a84c5bd4277f614fe15d900f68bd11ab63d863f1d094e49052df2cf",
+                "sha256:b60defb79fd8d2e5459fc9016f5381b6f749b4a21552f83858c176853b67eac5",
+            ),
+            (
+                MAINTENANCE_FAILURE_FINDING_RULE_ID,
+                2,
+                ObservationDigestInput {
+                    stable_subject: "work:verify",
+                    edge_id: None,
+                    failure_code: Some("verify-failed"),
+                    reason_code: "component-incompatible",
+                    evidence_freshness: "stale",
+                    evidence_detail_digest: Some("sha256:detail"),
+                },
+                "sha256:3408fe79ed2f1bff57f78955707517487eaca516fd75cd8e7b01526e8ae627b9",
+                "sha256:7b5ab4dcfd6b690831e0d03027410f825209f026482011c9c087c844b07a24c4",
+            ),
+        ] {
+            assert_eq!(observation_digest(id, version, &input)?, observation);
+            assert_eq!(
+                material_basis_digest(id, version, &basis_for(&input))?,
+                material
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn bundled_registry_has_a_versioned_rule_and_rejects_unknown_versions() {

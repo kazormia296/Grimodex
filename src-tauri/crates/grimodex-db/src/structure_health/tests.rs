@@ -133,7 +133,7 @@ fn generic() -> HealthSubject<'static> {
 fn present<'a>(facts: &'a [&'a str]) -> HealthChange<'a> {
     HealthChange::Present(HealthBasis {
         detector_version: "detector-1",
-        reason_code: "reason-tavo",
+        reason_code: "surface-matches-multiple-entries",
         facts,
     })
 }
@@ -144,6 +144,42 @@ fn detail(conn: &Connection, id: &FindingId, now_ms: i64) -> Result<HealthDetail
 
 fn counters(conn: &Connection) -> Result<(u64, i64)> {
     Ok((conn.total_changes(), read_db_clock(conn)?.seq))
+}
+
+#[test]
+fn entry_surface_rejects_unregistered_reasons_without_writing() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let record = |reason_code| {
+            record_health_change_in_tx(
+                &tx,
+                PROJECT,
+                HealthSubject::AmbiguousIdentity("Zuvemi"),
+                HealthChange::Present(HealthBasis {
+                    detector_version: "1",
+                    reason_code,
+                    facts: A,
+                }),
+                100,
+            )
+        };
+        let before = counters(&tx)?;
+        assert!(matches!(
+            record("unknown"),
+            Err(HealthStorageError::UnregisteredReason)
+        ));
+        assert_eq!(counters(&tx)?, before);
+        let id = record("surface-matches-multiple-entries")?;
+        let opened = detail(&tx, &id, 100)?;
+        let before = counters(&tx)?;
+        assert!(matches!(
+            record("source-missing"),
+            Err(HealthStorageError::UnregisteredReason)
+        ));
+        assert_eq!(counters(&tx)?, before);
+        assert_eq!(detail(&tx, &id, 100)?, opened);
+        Ok(())
+    })
 }
 
 #[test]
