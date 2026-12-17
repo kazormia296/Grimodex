@@ -190,6 +190,11 @@ const AUDIT_WAIT_LABEL = "the opened workspace answers the audit read";
 export const AUDIT_DECISION_BUDGET_MS = 30_000;
 /** The harness's own timer. It fires only if the journey's check cannot return. */
 export const AUDIT_WAIT_BACKSTOP_MS = 35_000;
+/** The decision budget for the app's own open of the workspace, which starts at launch. */
+export const STARTUP_OPEN_DECISION_BUDGET_MS = 30_000;
+/** The harness's own timer for that wait. It fires only if the check cannot return. */
+export const STARTUP_OPEN_BACKSTOP_MS = 35_000;
+const STARTUP_OPEN_WAIT_LABEL = "the app's open of this workspace hydrates";
 /** Bounds each diagnostic probe, so the check still returns inside the backstop. */
 const PROBE_BUDGET_MS = 2_000;
 
@@ -347,6 +352,56 @@ export async function waitForAuditRows(harness, page, workspace, options = {}) {
   return outcome.rows;
 }
 
+/** The fixed code for an app's open that has not hydrated by its budget. */
+function startupOpenNotHydrated(state) {
+  return new Error(
+    `STARTUP_OPEN_NOT_HYDRATED: phase=${phaseWord(state.phase)}`,
+  );
+}
+
+/**
+ * Waits until the app's own open of this workspace has hydrated. That open starts at
+ * launch, and the journey's own open must not overlap it. The budget is judged inside
+ * the predicate, which returns the fixed code at the budget, so the harness's own
+ * timeout (which aborts the lane) never fires. A trace read that lands after the budget
+ * is not used. A failed open records no terminal phase in the trace this wait reads, so
+ * a failed open also ends at the budget.
+ */
+export async function waitForStartupOpenHydrated(
+  harness,
+  page,
+  workspace,
+  options = {},
+) {
+  const now = options.now ?? Date.now;
+  const deadline =
+    now() + (options.budgetMs ?? STARTUP_OPEN_DECISION_BUDGET_MS);
+  const late = () => now() >= deadline;
+  const state = { phase: null };
+  const waiting = harness.waitUntil(
+    async () => {
+      if (late()) {
+        return { ready: false, error: startupOpenNotHydrated(state) };
+      }
+      let events;
+      try {
+        events = await harness.readLifecycleTrace(page);
+      } catch (error) {
+        return { ready: false, error };
+      }
+      if (late()) {
+        return { ready: false, error: startupOpenNotHydrated(state) };
+      }
+      state.phase = lastWorkspaceOpenPhase(events, workspace);
+      return workspaceOpenHydrated(events, workspace) ? { ready: true } : false;
+    },
+    STARTUP_OPEN_WAIT_LABEL,
+    options.backstopMs ?? STARTUP_OPEN_BACKSTOP_MS,
+  );
+  const outcome = await waiting;
+  if (!outcome.ready) throw outcome.error;
+}
+
 /**
  * Closes the gate's app. A close failure replaces the journey's own failure only
  * when the journey has none. With a failure in flight, the harness has already
@@ -373,6 +428,10 @@ export function createMastraAgentTurnJourney({ configureWorkspace }) {
       try {
         const invoke = (command, args) =>
           harness.invokeOk(gate.page, command, args);
+        // The app's own open of this workspace starts at launch. The journey's open below is
+        // a same-path reopen, and an overlapping one can fail the app's open (WORKSPACE_SWITCHING),
+        // so the journey waits for the app's open first.
+        await waitForStartupOpenHydrated(harness, gate.page, workspace);
         // The mark count before the open: the switch's quiescence is read from the marks after it.
         const marksBaseline = await withinProbeBudget(
           () => readQuiescenceMarkNames(gate.page),
