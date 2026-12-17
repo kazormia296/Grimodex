@@ -31,6 +31,23 @@ import {
 } from "@/features/timelapse/genesisBarrier";
 import { projectQuiescenceDiagnostic } from "@/application/lifecycle/quiescenceDiagnostics";
 
+/**
+ * Diagnostic marks for one tracked external-write feed start: one mark when its run
+ * begins and one when it settles, whichever way the run ends. The names are fixed and
+ * carry no detail, so no Project or Workspace data is recorded. A mark that cannot be
+ * recorded never changes the run's own outcome.
+ */
+const EXTERNAL_WRITE_FEED_STARTED_MARK = "grimodex.externalWriteFeed.started";
+const EXTERNAL_WRITE_FEED_SETTLED_MARK = "grimodex.externalWriteFeed.settled";
+
+function markExternalWriteFeedRun(name: string): void {
+  try {
+    performance.mark(name);
+  } catch {
+    // Diagnostics only: the run's own completion must not change.
+  }
+}
+
 export type ProjectLoadStatus =
   | "idle"
   | "loading"
@@ -324,17 +341,23 @@ export function createProjectTimelapseLifecycle(
   ): void {
     const authority = captureProjectBackgroundAuthority(projectId, generation);
     const run = externalWriteFeedStartTail.then(async () => {
+      markExternalWriteFeedRun(EXTERNAL_WRITE_FEED_STARTED_MARK);
       try {
-        await timelapseReady;
-      } catch {
-        // Wait for the recovery path to allow the backlog's body writes.
-        return;
+        try {
+          await timelapseReady;
+        } catch {
+          // Wait for the recovery path to allow the backlog's body writes.
+          return;
+        }
+        await startProjectExternalWriteFeed({
+          projectId,
+          canStart: () => canStartProjectBackgroundMutation(authority),
+          isMutationCurrent: () =>
+            isCurrentMutationAuthority(authority.mutation),
+        });
+      } finally {
+        markExternalWriteFeedRun(EXTERNAL_WRITE_FEED_SETTLED_MARK);
       }
-      await startProjectExternalWriteFeed({
-        projectId,
-        canStart: () => canStartProjectBackgroundMutation(authority),
-        isMutationCurrent: () => isCurrentMutationAuthority(authority.mutation),
-      });
     });
     trackProjectBackgroundMutation(run);
 

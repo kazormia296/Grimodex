@@ -190,6 +190,25 @@ const AUDIT_WAIT_LABEL = "the opened workspace answers the audit read";
 export const AUDIT_DECISION_BUDGET_MS = 30_000;
 /** The harness's own timer. It fires only if the journey's check cannot return. */
 export const AUDIT_WAIT_BACKSTOP_MS = 35_000;
+/** The decision budget for the app's own open of the workspace, which starts at launch. */
+export const STARTUP_OPEN_DECISION_BUDGET_MS = 30_000;
+/** The harness's own timer for that wait. It fires only if the check cannot return. */
+export const STARTUP_OPEN_BACKSTOP_MS = 35_000;
+const STARTUP_OPEN_WAIT_LABEL = "the app's open of this workspace hydrates";
+/**
+ * The app's diagnostic marks for one tracked external-write feed start
+ * (projectTimelapseLifecycle.ts): one when the run begins, one when it settles. The
+ * names are fixed, and the marks carry no detail.
+ */
+export const EXTERNAL_WRITE_FEED_STARTED_MARK =
+  "grimodex.externalWriteFeed.started";
+export const EXTERNAL_WRITE_FEED_SETTLED_MARK =
+  "grimodex.externalWriteFeed.settled";
+/** The decision budget for the app's feed start to settle after its open has hydrated. */
+export const FEED_SETTLE_DECISION_BUDGET_MS = 30_000;
+/** The harness's own timer for that wait. It fires only if the check cannot return. */
+export const FEED_SETTLE_BACKSTOP_MS = 35_000;
+const FEED_SETTLE_WAIT_LABEL = "the app's external-write feed start settles";
 /** Bounds each diagnostic probe, so the check still returns inside the backstop. */
 const PROBE_BUDGET_MS = 2_000;
 
@@ -347,6 +366,149 @@ export async function waitForAuditRows(harness, page, workspace, options = {}) {
   return outcome.rows;
 }
 
+/** The fixed code for an app's open that has not hydrated by its budget. */
+function startupOpenNotHydrated(state) {
+  return new Error(
+    `STARTUP_OPEN_NOT_HYDRATED: phase=${phaseWord(state.phase)}`,
+  );
+}
+
+/**
+ * Waits until the app's own open of this workspace has hydrated. That open starts at
+ * launch, and the journey's own open must not overlap it. The budget is judged inside
+ * the predicate, which returns the fixed code at the budget, so the harness's own
+ * timeout (which aborts the lane) never fires. A trace read that lands after the budget
+ * is not used. A failed open records no terminal phase in the trace this wait reads, so
+ * a failed open also ends at the budget.
+ */
+export async function waitForStartupOpenHydrated(
+  harness,
+  page,
+  workspace,
+  options = {},
+) {
+  const now = options.now ?? Date.now;
+  const deadline =
+    now() + (options.budgetMs ?? STARTUP_OPEN_DECISION_BUDGET_MS);
+  const late = () => now() >= deadline;
+  const state = { phase: null };
+  const waiting = harness.waitUntil(
+    async () => {
+      if (late()) {
+        return { ready: false, error: startupOpenNotHydrated(state) };
+      }
+      let events;
+      try {
+        events = await harness.readLifecycleTrace(page);
+      } catch (error) {
+        return { ready: false, error };
+      }
+      if (late()) {
+        return { ready: false, error: startupOpenNotHydrated(state) };
+      }
+      state.phase = lastWorkspaceOpenPhase(events, workspace);
+      return workspaceOpenHydrated(events, workspace) ? { ready: true } : false;
+    },
+    STARTUP_OPEN_WAIT_LABEL,
+    options.backstopMs ?? STARTUP_OPEN_BACKSTOP_MS,
+  );
+  const outcome = await waiting;
+  if (!outcome.ready) throw outcome.error;
+}
+
+/**
+ * Reads the feed-start marks on the page, since its load: how many runs began, how many
+ * settled, and the page clock with the last settle's time (diagnostics only).
+ */
+async function readFeedStartMarks(page) {
+  return page.evaluate(
+    ([started, settled]) => {
+      const perf = globalThis.performance;
+      const marks = perf.getEntriesByType("mark");
+      const settledMarks = marks.filter((entry) => entry.name === settled);
+      return {
+        started: marks.filter((entry) => entry.name === started).length,
+        settled: settledMarks.length,
+        nowMs: perf.now(),
+        lastSettledMs:
+          settledMarks.length === 0
+            ? null
+            : settledMarks[settledMarks.length - 1].startTime,
+      };
+    },
+    [EXTERNAL_WRITE_FEED_STARTED_MARK, EXTERNAL_WRITE_FEED_SETTLED_MARK],
+  );
+}
+
+/** The fixed code for a feed start that has not settled by its budget. */
+function feedSettleNotReached(counts) {
+  const code =
+    counts.started === 0 ? "FEED_START_NOT_OBSERVED" : "FEED_START_NOT_SETTLED";
+  return new Error(
+    `${code}: started=${counts.started} settled=${counts.settled}`,
+  );
+}
+
+/**
+ * Waits until the app's feed start for this open has settled: at least one start has
+ * begun, and every begun start has settled. The counts run from the page's load, so a
+ * start that began before this wait is counted, and one that begins during it is seen
+ * on a later read. The app schedules one start per open. The budget is judged inside the
+ * predicate, which returns the fixed code at the budget, so the harness's own timeout
+ * never fires. A read that lands after the budget is not used. A read that throws ends the wait at once.
+ */
+export async function waitForExternalWriteFeedSettled(
+  harness,
+  page,
+  options = {},
+) {
+  const now = options.now ?? Date.now;
+  const deadline = now() + (options.budgetMs ?? FEED_SETTLE_DECISION_BUDGET_MS);
+  const late = () => now() >= deadline;
+  const state = { counts: { started: 0, settled: 0 } };
+  const waiting = harness.waitUntil(
+    async () => {
+      if (late()) {
+        return { ready: false, error: feedSettleNotReached(state.counts) };
+      }
+      let counts;
+      try {
+        counts = await readFeedStartMarks(page);
+      } catch (error) {
+        return { ready: false, error };
+      }
+      if (late()) {
+        return { ready: false, error: feedSettleNotReached(state.counts) };
+      }
+      state.counts = counts;
+      return counts.started >= 1 && counts.started === counts.settled
+        ? { ready: true, counts }
+        : false;
+    },
+    FEED_SETTLE_WAIT_LABEL,
+    options.backstopMs ?? FEED_SETTLE_BACKSTOP_MS,
+  );
+  const outcome = await waiting;
+  if (!outcome.ready) throw outcome.error;
+  return outcome.counts;
+}
+
+/**
+ * Prints where the journey stands against the feed start: the mark counts, the page clock,
+ * the last settle's time, and the wait's length when one is given. It never gates the journey.
+ */
+async function logFeedStartTiming(page, point, waitedMs = null) {
+  const marks = await withinProbeBudget(() => readFeedStartMarks(page), null);
+  const waited = waitedMs === null ? "none" : waitedMs;
+  console.log(
+    marks === null
+      ? `[${ID}] feed-start point=${point} waitedMs=${waited} unread`
+      : `[${ID}] feed-start point=${point} waitedMs=${waited} ` +
+          `started=${marks.started} settled=${marks.settled} ` +
+          `nowMs=${marks.nowMs} lastSettledMs=${marks.lastSettledMs ?? "none"}`,
+  );
+}
+
 /**
  * Closes the gate's app. A close failure replaces the journey's own failure only
  * when the journey has none. With a failure in flight, the harness has already
@@ -373,11 +535,23 @@ export function createMastraAgentTurnJourney({ configureWorkspace }) {
       try {
         const invoke = (command, args) =>
           harness.invokeOk(gate.page, command, args);
+        // The app's own open of this workspace starts at launch. The journey's open below is
+        // a same-path reopen, and an overlapping one can fail the app's open (WORKSPACE_SWITCHING),
+        // so the journey waits for the app's open first.
+        await waitForStartupOpenHydrated(harness, gate.page, workspace);
+        await logFeedStartTiming(gate.page, "startup-hydrated");
+        // The app's feed start for this open reads its cursor after the open has hydrated.
+        // The journey's own open waits until that start has settled, so it does not begin
+        // while the start is in flight.
+        const feedWaitBegan = Date.now();
+        await waitForExternalWriteFeedSettled(harness, gate.page);
+        const feedWaitedMs = Date.now() - feedWaitBegan;
         // The mark count before the open: the switch's quiescence is read from the marks after it.
         const marksBaseline = await withinProbeBudget(
           () => readQuiescenceMarkNames(gate.page),
           null,
         ).then((names) => (names === null ? null : names.length));
+        await logFeedStartTiming(gate.page, "before-open", feedWaitedMs);
         // Bind the main-trusted workspace (the identity carries it after Native's event).
         await invoke("open_workspace", { path: workspace });
         assert.deepEqual(
