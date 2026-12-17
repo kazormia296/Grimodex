@@ -1010,20 +1010,22 @@ export function useEditorPaneDocumentLoad({
   }, [load, codexPhaseStructureKey, saveFinishedNonce]);
 
   useEffect(() => {
-    // Let the post-switch render start the load against the new database. The
-    // dependency on workspaceSwitchInProgress guarantees an interrupted load is
-    // retried once hydration has settled. Only a local lease locks input itself.
-    if (
-      committed.current &&
-      (!workspaceSwitch ||
-        (workspaceSwitch === "local" &&
-          isQuiescenceLeaseActive("workspace-open")))
-    )
-      return;
-    committed.current = false;
     if (workspaceSwitch) {
+      // ローカルの静止中は lease が入力を止める。
+      if (
+        committed.current &&
+        workspaceSwitch === "local" &&
+        isQuiescenceLeaseActive("workspace-open")
+      )
+        return;
       setIsSceneContentLoading(true);
       setFailure(null);
+      return;
+    }
+    // path や open revision が変われば load が変わり、上の効果が確定を解除する。
+    // 同じ文書が確定済みなら、切替中の表示だけを終える。
+    if (committed.current) {
+      setIsSceneContentLoading(false);
       return;
     }
     return load();
