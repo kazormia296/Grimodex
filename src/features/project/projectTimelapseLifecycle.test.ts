@@ -39,6 +39,8 @@ let generation = 1;
 let currentProjectId = "project-1";
 let presentation: ProjectTimelapsePresentation;
 const retryProjectLoad = vi.fn();
+const FEED_STARTED_MARK = "grimodex.externalWriteFeed.started";
+const FEED_SETTLED_MARK = "grimodex.externalWriteFeed.settled";
 
 const lifecycle = createProjectTimelapseLifecycle({
   getCurrentProjectId: () => currentProjectId,
@@ -66,6 +68,7 @@ beforeEach(() => {
   runtime.initializeTimelapse.mockReset().mockResolvedValue(undefined);
   runtime.startExternalWriteFeed.mockReset().mockResolvedValue(undefined);
   retryProjectLoad.mockReset();
+  performance.clearMarks();
 });
 
 describe("Project Timelapse lifecycle", () => {
@@ -87,6 +90,66 @@ describe("Project Timelapse lifecycle", () => {
     const providerError = (rejection as AggregateError)
       .errors[0] as AggregateError;
     expect(providerError.errors[0]).toBe(failure);
+  });
+
+  it("marks a tracked feed start begun, then settled, once each, on success", async () => {
+    lifecycle.scheduleExternalWriteFeedStart("project-1", generation);
+    await vi.waitFor(() =>
+      expect(performance.getEntriesByName(FEED_SETTLED_MARK)).toHaveLength(1),
+    );
+
+    const [begun] = performance.getEntriesByName(FEED_STARTED_MARK);
+    const [settled] = performance.getEntriesByName(FEED_SETTLED_MARK);
+    expect(performance.getEntriesByName(FEED_STARTED_MARK)).toHaveLength(1);
+    expect(begun.startTime).toBeLessThanOrEqual(settled.startTime);
+  });
+
+  it("marks a feed start whose run rejects as settled once, and the rejection still reaches the scoped drain", async () => {
+    runtime.startExternalWriteFeed.mockRejectedValueOnce(
+      new Error("feed persistence rejected"),
+    );
+
+    lifecycle.scheduleExternalWriteFeedStart("project-1", generation);
+    await vi.waitFor(() =>
+      expect(performance.getEntriesByName(FEED_SETTLED_MARK)).toHaveLength(1),
+    );
+    expect(performance.getEntriesByName(FEED_STARTED_MARK)).toHaveLength(1);
+
+    const rejection = await flushQuiescenceProviderStage(
+      "scoped-mutations",
+    ).catch((error: unknown) => error);
+    expect(rejection).toMatchObject({
+      name: "QuiescenceProviderStageError",
+    });
+  });
+
+  it("marks a feed start whose genesis was rejected begun and settled, without reading the cursor", async () => {
+    const genesis = Promise.reject(new Error("genesis rejected"));
+    genesis.catch(() => undefined);
+
+    lifecycle.scheduleExternalWriteFeedStart("project-1", generation, genesis);
+    await vi.waitFor(() =>
+      expect(performance.getEntriesByName(FEED_SETTLED_MARK)).toHaveLength(1),
+    );
+    expect(performance.getEntriesByName(FEED_STARTED_MARK)).toHaveLength(1);
+    expect(runtime.startExternalWriteFeed).not.toHaveBeenCalled();
+  });
+
+  it("marks a feed start that its own gate declines begun and settled, once each", async () => {
+    let declined = false;
+    runtime.startExternalWriteFeed.mockImplementationOnce(
+      async (activation) => {
+        declined = !activation.canStart();
+      },
+    );
+
+    lifecycle.scheduleExternalWriteFeedStart("project-1", generation);
+    generation = 2;
+    await vi.waitFor(() =>
+      expect(performance.getEntriesByName(FEED_SETTLED_MARK)).toHaveLength(1),
+    );
+    expect(declined).toBe(true);
+    expect(performance.getEntriesByName(FEED_STARTED_MARK)).toHaveLength(1);
   });
 
   it("retries a failed genesis through the registered Project callback", async () => {
