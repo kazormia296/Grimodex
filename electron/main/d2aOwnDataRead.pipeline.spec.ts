@@ -569,6 +569,14 @@ function readCalls(ws: Workspace): ReadCall[] {
       expectError: "EntryNotFound",
     },
     {
+      // 年表の出来事の取り込み記録と今の出来事の比較（DR-SRA1-S6-9）。作者本人の作品内の読み取り。
+      // 取り込み記録の無い出来事は null が返る。制限中も開いた時と同じ値で、書込みは起きない。
+      name: "chronicle record comparison (no applied record)",
+      cmd: "chronicle_event_record_comparison",
+      args: { projectId: ws.projectId, eventId: "no-such-event" },
+      expectValue: null,
+    },
+    {
       name: "audit verify",
       cmd: "ai_audit_verify",
       args: { expectedWorkspacePath: ws.path, projectId: ws.projectId },

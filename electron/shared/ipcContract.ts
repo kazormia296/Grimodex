@@ -936,6 +936,10 @@ export interface NapiBackendLike {
   ): Promise<string>;
   lintTermDictionaryDelete?(projectId: string, id: string): Promise<void>;
   eventGetVersion?(projectId: string, eventId: string): Promise<string>;
+  chronicleEventRecordComparison?(
+    projectId: string,
+    eventId: string,
+  ): Promise<string>;
   eventSetParticipants?(payload: unknown): Promise<string>;
   projectCalendarUpsert?(payload: unknown): Promise<string>;
   authorshipReplaceLane?(payload: unknown): Promise<void>;
@@ -10816,6 +10820,29 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         )(
           requireNonEmptyString(a, "projectId", "event_get_version"),
           requireNonEmptyString(a, "eventId", "event_get_version"),
+        ),
+      ),
+  },
+  // 年表の出来事の取り込み記録と今の出来事の比較（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
+  // 読み取りだけ。引数は main でも空でない文字列として検査してから Native へ渡す。
+  chronicle_event_record_comparison: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.chronicleEventRecordComparison,
+          "chronicleEventRecordComparison",
+        )(
+          requireNonEmptyString(
+            a,
+            "projectId",
+            "chronicle_event_record_comparison",
+          ),
+          requireNonEmptyString(
+            a,
+            "eventId",
+            "chronicle_event_record_comparison",
+          ),
         ),
       ),
   },
