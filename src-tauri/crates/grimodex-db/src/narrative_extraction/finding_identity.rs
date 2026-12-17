@@ -14,6 +14,10 @@ pub const MAINTENANCE_FAILURE_FINDING_RULE_VERSION: u32 = 2;
 
 const EDGE_IDENTITY_SCOPE: &str = "edge";
 const MAINTENANCE_WORK_IDENTITY_SCOPE: &str = "maintenance-work";
+const AMBIGUOUS_IDENTITY_RULE_ID: &str = "narrative.health.ambiguous-identity";
+const ENTRY_SURFACE_IDENTITY_SCOPE: &str = "entry-surface";
+const ENTRY_SURFACE_REASON: &str = "surface-matches-multiple-entries";
+const ENTRY_SURFACE_FIELDS: &[&str] = &["stableSubject", "reasonCode", "evidenceDetailDigest"];
 const DURABLE_DERIVED_HISTORY_STORAGE_CLASS: &str = "durable-derived-history";
 const MAINTENANCE_RUN_FINALIZATION_AUTHORITY: &str = "maintenance-run-finalization-transaction";
 const EDGE_REQUIRED_FIELDS: &[&str] =
@@ -51,17 +55,39 @@ pub struct FindingRule {
     pub observation_fields: Vec<String>,
     #[serde(rename = "materialBasisFields")]
     pub material_basis_fields: Vec<String>,
-    /// Only the terminal maintenance rule may override the contract-wide
-    /// rebuildable observation default.  Keep this parsed at runtime so a
-    /// malformed bundled policy cannot silently fall back to an unsafe
-    /// default when the JSON schema is bypassed.
+    /// Durable rules declare their own storage class and writer.
     #[serde(rename = "observationStorageClass")]
     pub observation_storage_class: Option<String>,
-    /// The terminal rule is written by the maintenance Run finalization
-    /// transaction, not by the evaluator publish authority used by edge
-    /// observations.
     #[serde(rename = "writerAuthority")]
     pub writer_authority: Option<String>,
+    #[serde(
+        rename = "reasonCodes",
+        default,
+        deserialize_with = "deserialize_reason_codes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason_codes: Option<Vec<String>>,
+}
+
+// A missing list preserves the legacy canonical form; an explicit null is invalid.
+fn deserialize_reason_codes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
+}
+
+impl FindingRule {
+    pub(crate) fn validate_reason_code(&self, reason: &str) -> anyhow::Result<()> {
+        if let Some(codes) = &self.reason_codes {
+            anyhow::ensure!(
+                codes.iter().any(|code| code == reason),
+                "NEX_FINDING_REASON_INVALID: reason is not declared by '{}@{}'",
+                self.rule_id,
+                self.version
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -156,40 +182,36 @@ fn validate_finding_rule(rule: &FindingRule, index: usize) -> anyhow::Result<()>
         rule.version > 0,
         "NEX_FINDING_RULE_REGISTRY_INVALID: rule {index} has an invalid version"
     );
-    anyhow::ensure!(
-        matches!(
-            rule.identity_scope.as_str(),
-            EDGE_IDENTITY_SCOPE | MAINTENANCE_WORK_IDENTITY_SCOPE
-        ),
-        "NEX_FINDING_RULE_REGISTRY_INVALID: rule '{}@{}' has unsupported identityScope '{}'",
-        rule.rule_id,
-        rule.version,
-        rule.identity_scope
-    );
-    let (required_observation_fields, required_material_basis_fields) = match rule
-        .identity_scope
-        .as_str()
-    {
+    let (observation_fields, basis_fields) = match rule.identity_scope.as_str() {
         EDGE_IDENTITY_SCOPE => (EDGE_REQUIRED_FIELDS, EDGE_REQUIRED_MATERIAL_BASIS_FIELDS),
         MAINTENANCE_WORK_IDENTITY_SCOPE => (
             MAINTENANCE_WORK_REQUIRED_FIELDS,
             MAINTENANCE_WORK_REQUIRED_MATERIAL_BASIS_FIELDS,
         ),
+        ENTRY_SURFACE_IDENTITY_SCOPE => (ENTRY_SURFACE_FIELDS, ENTRY_SURFACE_FIELDS),
         _ => anyhow::bail!(
-            "NEX_FINDING_RULE_REGISTRY_INVALID: unsupported identityScope '{}', rule validation did not accept it",
+            "NEX_FINDING_RULE_REGISTRY_INVALID: rule '{}@{}' has unsupported identityScope '{}'",
+            rule.rule_id,
+            rule.version,
             rule.identity_scope
         ),
     };
+    if rule.identity_scope != ENTRY_SURFACE_IDENTITY_SCOPE {
+        anyhow::ensure!(
+            rule.reason_codes.is_none() && rule.rule_id != AMBIGUOUS_IDENTITY_RULE_ID,
+            "NEX_FINDING_RULE_REGISTRY_INVALID: ambiguous identity and rule-local reasonCodes require entry-surface"
+        );
+    }
     validate_declared_fields(
         rule,
         &rule.observation_fields,
-        required_observation_fields,
+        observation_fields,
         "observationFields",
     )?;
     validate_declared_fields(
         rule,
         &rule.material_basis_fields,
-        required_material_basis_fields,
+        basis_fields,
         "materialBasisFields",
     )?;
     match rule.identity_scope.as_str() {
@@ -224,6 +246,23 @@ fn validate_finding_rule(rule: &FindingRule, index: usize) -> anyhow::Result<()>
                 MAINTENANCE_RUN_FINALIZATION_AUTHORITY
             );
         }
+        ENTRY_SURFACE_IDENTITY_SCOPE => {
+            anyhow::ensure!(
+                rule.rule_id == AMBIGUOUS_IDENTITY_RULE_ID && rule.version == 1,
+                "NEX_FINDING_RULE_REGISTRY_INVALID: unsupported entry-surface rule"
+            );
+            anyhow::ensure!(
+                rule.observation_storage_class.as_deref()
+                    == Some(DURABLE_DERIVED_HISTORY_STORAGE_CLASS)
+                    && rule.writer_authority.as_deref()
+                        == Some("structure-health-detector-transaction"),
+                "NEX_FINDING_RULE_REGISTRY_INVALID: invalid entry-surface storage or writer"
+            );
+            anyhow::ensure!(
+                matches!(rule.reason_codes.as_deref(), Some([code]) if code == ENTRY_SURFACE_REASON),
+                "NEX_FINDING_RULE_REGISTRY_INVALID: invalid entry-surface reasonCodes"
+            );
+        }
         _ => unreachable!("identity scope validated above"),
     }
     Ok(())
@@ -233,7 +272,11 @@ fn validate_finding_rule(rule: &FindingRule, index: usize) -> anyhow::Result<()>
 /// policy is compiled into the binary, so a workspace cannot replace it; a
 /// malformed or incomplete bundle is an explicit fail-closed error.
 pub fn bundled_finding_rule_registry() -> anyhow::Result<FindingRuleRegistry> {
-    let document: FindingContractDocument = serde_json::from_str(BUNDLED_FINDING_CONTRACT)
+    parse_finding_rule_registry(BUNDLED_FINDING_CONTRACT)
+}
+
+fn parse_finding_rule_registry(contract: &str) -> anyhow::Result<FindingRuleRegistry> {
+    let document: FindingContractDocument = serde_json::from_str(contract)
         .map_err(|error| anyhow::anyhow!("NEX_FINDING_RULE_REGISTRY_INVALID: {error}"))?;
     anyhow::ensure!(
         document.schema_version == 1,
@@ -347,6 +390,7 @@ pub fn observation_digest(
         !input.stable_subject.trim().is_empty(),
         "NEX_FINDING_DIGEST_INVALID: stable subject is required"
     );
+    rule.validate_reason_code(input.reason_code)?;
     let declared_values = declared_field_values(&rule.observation_fields, |field| match field {
         "stableSubject" => Some(serde_json::json!(input.stable_subject)),
         "edgeId" => Some(serde_json::json!(input.edge_id)),
@@ -376,6 +420,7 @@ pub fn material_basis_digest(
         !input.stable_subject.trim().is_empty(),
         "NEX_FINDING_DIGEST_INVALID: stable subject is required"
     );
+    rule.validate_reason_code(input.reason_code)?;
     let declared_values =
         declared_field_values(&rule.material_basis_fields, |field| match field {
             "stableSubject" => Some(serde_json::json!(input.stable_subject)),
