@@ -25,10 +25,13 @@ import {
   withMastraGateEnvironment,
   AUDIT_DECISION_BUDGET_MS,
   AUDIT_WAIT_BACKSTOP_MS,
+  STARTUP_OPEN_BACKSTOP_MS,
+  STARTUP_OPEN_DECISION_BUDGET_MS,
   closeGateApp,
   lastWorkspaceOpenPhase,
   quiescenceStateSince,
   waitForAuditRows,
+  waitForStartupOpenHydrated,
   workspaceOpenHydrated,
 } from "../electron/scripts/mastra-agent-turn-product-journey.mjs";
 import { waitUntil } from "../electron/scripts/product-journey-harness.mjs";
@@ -536,4 +539,107 @@ test("the gate run rethrows its own failure when the close fails too", async () 
   }
   assert.equal(closes, 1);
   assert.deepEqual(timeouts, []);
+});
+
+test("the journey's own open waits for the app's open of this workspace to hydrate, before its baseline", () => {
+  const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
+  const wait = source.indexOf(
+    "await waitForStartupOpenHydrated(harness, gate.page, workspace);",
+  );
+  const baseline = source.indexOf(
+    "const marksBaseline = await withinProbeBudget(",
+  );
+  const open = source.indexOf(
+    'await invoke("open_workspace", { path: workspace });',
+  );
+  assert.ok(wait > 0);
+  assert.ok(wait < baseline && baseline < open);
+  assert.match(
+    source,
+    /waitForAuditRows\(harness, gate\.page, workspace,\s*\{\s*marksBaseline,?\s*\}\)/u,
+  );
+});
+
+test("the startup wait keeps the audit's 30 s decision budget, and its harness backstop stays above it", () => {
+  assert.equal(STARTUP_OPEN_DECISION_BUDGET_MS, AUDIT_DECISION_BUDGET_MS);
+  assert.ok(STARTUP_OPEN_BACKSTOP_MS > STARTUP_OPEN_DECISION_BUDGET_MS);
+});
+
+/**
+ * A harness for the app's open of the workspace. Its trace shows `phase` (none when
+ * null), and adds `new-scope-hydrated` from `hydratedAt` (fake ms on). Every trace read
+ * costs 10 s of fake time, so the budget runs on the fake clock. The wait is the real
+ * waitUntil with its onTimeout spied: a harness timeout would show up in `timeouts`.
+ */
+function startupFixture({
+  hydratedAt = Infinity,
+  phase = "quiescence-started",
+}) {
+  let clock = 0;
+  const timeouts = [];
+  const harness = {
+    readLifecycleTrace: async () => {
+      clock += 10_000;
+      const events =
+        phase === null ? [] : [workspaceEvent({ phase, sequence: 0 })];
+      if (clock >= hydratedAt) {
+        events.push(
+          workspaceEvent({ phase: "new-scope-hydrated", sequence: 1 }),
+        );
+      }
+      return events;
+    },
+    waitUntil: (fn, label, timeoutMs, _intervalMs, options = {}) =>
+      waitUntil(fn, label, timeoutMs, 0, {
+        ...options,
+        onTimeout: (error) => {
+          timeouts.push(error);
+        },
+      }),
+  };
+  return { harness, page: {}, timeouts, now: () => clock };
+}
+
+const startupWait = (fixture) =>
+  waitForStartupOpenHydrated(fixture.harness, fixture.page, AUDIT_WORKSPACE, {
+    now: fixture.now,
+  });
+
+test("the startup wait returns once the app's open has hydrated, inside its budget", async () => {
+  const fixture = startupFixture({ hydratedAt: 20_000 });
+  await startupWait(fixture);
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("an app's open that never hydrates fails at the budget with its fixed code and last phase, and the harness timeout stays unused", async () => {
+  const fixture = startupFixture({});
+  await assert.rejects(startupWait(fixture), {
+    message: "STARTUP_OPEN_NOT_HYDRATED: phase=quiescence-started",
+  });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("an app's open that never starts fails at the budget as phase none", async () => {
+  const fixture = startupFixture({ phase: null });
+  await assert.rejects(startupWait(fixture), {
+    message: "STARTUP_OPEN_NOT_HYDRATED: phase=none",
+  });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a hydration that arrives after the budget is not used", async () => {
+  const fixture = startupFixture({ hydratedAt: 30_000 });
+  await assert.rejects(startupWait(fixture), {
+    message: "STARTUP_OPEN_NOT_HYDRATED: phase=quiescence-started",
+  });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a trace read that throws fails the startup wait at once, with its own error", async () => {
+  const fixture = startupFixture({});
+  fixture.harness.readLifecycleTrace = async () => {
+    throw new Error("trace read failed");
+  };
+  await assert.rejects(startupWait(fixture), { message: "trace read failed" });
+  assert.deepEqual(fixture.timeouts, []);
 });
