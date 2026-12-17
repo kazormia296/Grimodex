@@ -33,6 +33,10 @@ pub fn chronicle_event_origin(
     event_id: &str,
 ) -> rusqlite::Result<Option<ChronicleEventOrigin>> {
     conn.query_row(ORIGIN_SQL, [project_id, event_id], |row| {
+        // Contract: the application columns are read strictly. A proposal, revision or commit ID
+        // that is not TEXT (a BLOB, say) makes this function return Err, and the comparison of
+        // this one event fails as a whole. Callers treat Err as "cannot compare". This reads a
+        // single event, never a list. Only the title below is read leniently.
         Ok(ChronicleEventOrigin {
             proposal_id: row.get(0)?,
             revision_id: row.get(1)?,
@@ -76,6 +80,9 @@ pub enum NotComparableReason {
     AmbiguousRecord,
     RecordUnreadable,
     MissingField,
+    /// The applied revision gives no usable title: it has none, it is not a string, or it cannot
+    /// be read (the payload is not JSON, it holds invalid UTF-8, or the revision row is missing).
+    /// These cases are not told apart. "Record" here means the revision, not the commit journal.
     NoTitleInRecord,
 }
 
@@ -96,6 +103,9 @@ fn compare<T: Eq>(then: Result<T, NotComparableReason>, now: T) -> ItemCompariso
 // Only projected columns are read. Raw invalid UTF-8 without a \u escape is not
 // checked here; a projected value that holds it reads as None (as_str().ok()) and
 // is reported as MissingField, or NoTitleInRecord for the title.
+// The CTEs hold each entity's whole snapshot inside SQLite, note, detail and secret included.
+// Only the final SELECT crosses into Rust: the seven date values, and the participants and
+// sceneLinks arrays (whole, so their role and incarnationToken come along and are ignored).
 const RECORD_SQL: &str = r"
 WITH RECURSIVE latest AS (
     SELECT after_json FROM narrative_commit_journals
@@ -157,6 +167,8 @@ fn recorded_ids(raw: Option<&str>, key: &str) -> Option<Vec<String>> {
     Some(ids)
 }
 
+// Strict like the other current-side reads: an ID that is not TEXT is an Err for the whole
+// comparison, not a row to skip.
 fn current_ids(conn: &Connection, sql: &str, event_id: &str) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([event_id], |row| row.get(0))?;
@@ -173,6 +185,11 @@ pub fn chronicle_event_record_comparison(
     let Some(origin) = chronicle_event_origin(conn, project_id, event_id)? else {
         return Ok(None);
     };
+    // Contract for the current-side reads (events here, event_participants and scene_events
+    // below): a row of an unexpected type, such as TEXT in a date column or a BLOB ID, makes this
+    // function return Err, and the comparison of this one event fails as a whole instead of
+    // marking one item not comparable. Callers treat Err as "cannot compare". This reads a
+    // single event, never a list.
     let current = conn.query_row(
         "SELECT title, start_time, start_minute, start_granularity, end_time, end_minute, end_granularity, precision
            FROM events WHERE id = ?1 AND project_id = ?2",
@@ -184,6 +201,8 @@ pub fn chronicle_event_record_comparison(
     let Some((title, date)) = current else {
         return Ok(None);
     };
+    // The two reads below have no project_id: events.id is the table's primary key, and the
+    // events read above already matched this event to the project. They only return IDs.
     let participants = current_ids(
         conn,
         "SELECT codex_entry_id FROM event_participants WHERE event_id = ?1 ORDER BY codex_entry_id",
