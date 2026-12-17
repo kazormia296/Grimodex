@@ -178,8 +178,7 @@ export async function restoreBackupWithWorkspaceAuthority(
     beginWorkspaceSwitch();
     switchStarted = true;
     scope("before-unbind");
-    if (isCurrentWorkspaceIdentity(previousIdentity))
-      setCurrentWorkspaceIdentity(null);
+    setCurrentWorkspaceIdentity(null);
     lease.sealReadsForAuthorityCommit();
     try {
       const before = get();

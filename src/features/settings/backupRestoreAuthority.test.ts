@@ -216,6 +216,19 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
     });
   });
 
+  it("成功する差し替えの途中に、別の identity が残らない", async () => {
+    vi.mocked(cancelWorkspaceScopedSchedules).mockImplementationOnce(() =>
+      setCurrentWorkspaceIdentity({ ...identity, openRevision: 4 }),
+    );
+    restoreMock.mockImplementationOnce(async () => {
+      expect(getCurrentWorkspaceIdentity()).toBeNull();
+      return restoredOutcome();
+    });
+
+    await restoreBackupWithWorkspaceAuthority("backup.db");
+    expect(restoreMock).toHaveBeenCalledTimes(1);
+  });
+
   it("restores the renderer identity only for an exact unchanged proof", async () => {
     restoreMock.mockResolvedValue(unchangedOutcome());
 
@@ -403,7 +416,7 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
     "新しい identity",
     "静止中の identity 交替",
     "受信後の交替",
-  ])("保存未決：%s を上書きしない", async (scenario) => {
+  ])("照合不成立：%s で旧 identity を戻さない", async (scenario) => {
     const newer = { ...identity, openRevision: 4 };
     const error = refusal();
     restoreMock.mockImplementationOnce(async () => {
@@ -431,7 +444,7 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
       error,
     );
     expect(getCurrentImeWorkspaceIdentity()).toEqual(
-      scenario.includes("identity") ? newer : null,
+      scenario === "新しい identity" ? newer : null,
     );
     expect(get()).toMatchObject({
       view: scenario === "回復画面" ? "recovery" : "launcher",
