@@ -724,5 +724,4 @@ pub fn list_active_health_findings(
 }
 
 #[cfg(test)]
-#[path = "structure_health_tests.rs"]
 mod tests;
