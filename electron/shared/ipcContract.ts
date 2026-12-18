@@ -10834,6 +10834,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.chronicleEventRecordComparison,
           "chronicleEventRecordComparison",
         )(
+          // 識別子の検査は、履歴の id の規則と同じものを意図して共有する。
           requireStateId(a, "projectId", "chronicle_event_record_comparison"),
           requireStateId(a, "eventId", "chronicle_event_record_comparison"),
         ),
