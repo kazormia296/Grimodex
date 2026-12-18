@@ -879,7 +879,7 @@ export function ChronicleProposalReview({
               >
                 {t(
                   "chronicle.extract.bulkApprove",
-                  "見せる理由の無い提案をまとめて承認",
+                  "条件を満たす提案をまとめて承認",
                 )}
                 {bulkTargetCount > 0 ? ` (${bulkTargetCount})` : ""}
               </button>
@@ -942,7 +942,7 @@ export function ChronicleProposalReview({
             >
               {t(
                 "chronicle.extract.bulkApproveDescription",
-                "見せる理由の無い提案 {{count}} 件の秘密の印を外して承認します。場面の Scope が設定されていれば、根拠の本文が、後の場面の関連場面に出るようになります。年表に入れたいだけの提案は、1 件ずつ承認してください。",
+                "条件を満たす提案 {{count}} 件の秘密の印を外して承認します。承認した提案は、後の場面の関連する過去シーンに出ることがあります。出典の場面に Scope が設定されていれば、後の場面が Scope に合う時だけ出ます。関連する過去シーンには根拠の抜粋が出ます（本文は「根拠の本文を開く」から読めます）。年表だけに入れたい提案は、1 件ずつ承認してください。",
                 { count: bulkTargetCount },
               )}{" "}
               {t("chronicle.actionResult.batch.approveDescription")}
