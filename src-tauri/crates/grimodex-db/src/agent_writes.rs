@@ -2655,14 +2655,20 @@ fn patch_codex_entry(
         other => other,
     };
 
-    if let Some(aliases) = input.aliases {
-        if before_snapshot["aliases"].as_str() != Some(aliases) {
-            ensure_alias_storage_shape("aliases", aliases)?;
+    // 履歴の再生（undo・redo）は保存済みの値をそのまま適用するので、別名の形を検査しない。
+    // 検査は値が変わる通常の更新だけに掛ける（保存済みと同じ値は対象外）。
+    if replay.is_none() {
+        if let Some(aliases) = input.aliases {
+            if before_snapshot["aliases"].as_str() != Some(aliases) {
+                ensure_alias_storage_shape("aliases", aliases)?;
+            }
         }
-    }
-    if let Some(excluded_aliases) = normalize_nullable_sentinel(input.excluded_aliases).flatten() {
-        if before_snapshot["excludedAliases"].as_str() != Some(excluded_aliases) {
-            ensure_alias_storage_shape("excludedAliases", excluded_aliases)?;
+        if let Some(excluded_aliases) =
+            normalize_nullable_sentinel(input.excluded_aliases).flatten()
+        {
+            if before_snapshot["excludedAliases"].as_str() != Some(excluded_aliases) {
+                ensure_alias_storage_shape("excludedAliases", excluded_aliases)?;
+            }
         }
     }
 
@@ -25532,7 +25538,7 @@ pub(crate) mod tests {
             ),
         )
         .expect_err("changed aliases must be an array of strings");
-        assert!(error.to_string().contains("aliases"), "{error}");
+        assert_eq!(error.to_string(), "aliases must be a JSON array of strings");
         db.with_conn(|conn| {
             let (name, aliases, version): (String, String, i64) = conn.query_row(
                 "SELECT name, aliases, version FROM codex_entries
@@ -25566,6 +25572,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn codex_alias_shape_is_not_checked_on_history_replay() -> anyhow::Result<()> {
+        use NarrativeChangeOrigin::{Human, Redo, Undo};
+
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let entry_id = "codex-alias-shape-history";
+        tracked_codex_create(&db, &project_id, entry_id, "Before", 6);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_entries SET aliases = '{' WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![entry_id, project_id],
+            )?;
+            Ok(())
+        })?;
+
+        let mut update =
+            alias_shape_update_payload(&project_id, entry_id, 1, None, Some(r#"["Ali"]"#), None);
+        update.surface = Some("manual".to_string());
+        let receipt = renderer_codex_update_impl(
+            &db,
+            update,
+            codex_history_renderer_context(&db, Human, None),
+        )?;
+        assert_eq!(receipt["version"], 2);
+        let undo_journal_id = receipt["undoJournalId"]
+            .as_str()
+            .expect("update journal ID");
+        assert!(!undo_journal_id.is_empty());
+
+        let mut undo = alias_shape_update_payload(&project_id, entry_id, 2, None, Some("{"), None);
+        undo.surface = Some("manual".to_string());
+        let undone = renderer_codex_update_impl(
+            &db,
+            undo,
+            codex_history_renderer_context(&db, Undo, Some(&receipt)),
+        )?;
+        assert_eq!(undone["version"], 3);
+        db.with_conn(|conn| {
+            let (aliases, version): (String, i64) = conn.query_row(
+                "SELECT aliases, version FROM codex_entries WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![entry_id, project_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(aliases, "{");
+            assert_eq!(version, 3);
+            Ok(())
+        })?;
+
+        let mut redo =
+            alias_shape_update_payload(&project_id, entry_id, 3, None, Some(r#"["Ali"]"#), None);
+        redo.surface = Some("manual".to_string());
+        let redone = renderer_codex_update_impl(
+            &db,
+            redo,
+            codex_history_renderer_context(&db, Redo, Some(&receipt)),
+        )?;
+        assert_eq!(redone["version"], 4);
+        db.with_conn(|conn| {
+            let (aliases, version): (String, i64) = conn.query_row(
+                "SELECT aliases, version FROM codex_entries WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![entry_id, project_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(aliases, r#"["Ali"]"#);
+            assert_eq!(version, 4);
+            Ok(())
+        })?;
+
+        Ok(())
+    }
+
+    #[test]
     fn codex_alias_shape_on_update_rejects_bad_excluded_values() {
         let db = test_db();
         let project_id = insert_project(&db);
@@ -25577,7 +25655,10 @@ pub(crate) mod tests {
             alias_shape_update_payload(&project_id, entry_id, 1, None, None, Some("{")),
         )
         .expect_err("changed excluded aliases must be an array of strings");
-        assert!(error.to_string().contains("excludedAliases"), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "excludedAliases must be a JSON array of strings"
+        );
         db.with_conn(|conn| {
             let (version, excluded_aliases): (i64, Option<String>) = conn.query_row(
                 "SELECT version, excluded_aliases FROM codex_entries
@@ -25612,6 +25693,48 @@ pub(crate) mod tests {
             Ok(())
         })
         .expect("read cleared excluded aliases");
+    }
+
+    #[test]
+    fn codex_excluded_alias_shape_same_value_is_not_checked() -> anyhow::Result<()> {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let entry_id = "codex-excluded-alias-shape-same";
+        tracked_codex_create(&db, &project_id, entry_id, "Before", 6);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_entries SET excluded_aliases = '{' WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![entry_id, project_id],
+            )?;
+            Ok(())
+        })?;
+
+        let updated = agent_codex_update_impl(
+            &db,
+            alias_shape_update_payload(
+                &project_id,
+                entry_id,
+                1,
+                Some("Same malformed exclusion"),
+                None,
+                Some("{"),
+            ),
+        )?;
+        assert_eq!(updated["version"], 2);
+        db.with_conn(|conn| {
+            let (name, excluded_aliases, version): (String, Option<String>, i64) = conn.query_row(
+                "SELECT name, excluded_aliases, version FROM codex_entries
+                  WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![entry_id, project_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(name, "Same malformed exclusion");
+            assert_eq!(excluded_aliases.as_deref(), Some("{"));
+            assert_eq!(version, 2);
+            Ok(())
+        })?;
+
+        Ok(())
     }
 }
 

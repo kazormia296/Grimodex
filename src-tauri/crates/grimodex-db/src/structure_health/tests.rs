@@ -1561,13 +1561,41 @@ fn same_surface_check_rolls_back_independently_of_entry_save() -> Result<()> {
 #[test]
 fn same_surface_check_panic_keeps_the_save_and_the_connection() -> Result<()> {
     let db = fixture()?;
+    let finding_count = || -> Result<i64> {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM narrative_structure_health_findings WHERE project_id = ?1",
+                [PROJECT],
+                |row| row.get(0),
+            )?)
+        })
+    };
+    let findings_before = finding_count()?;
+    assert_eq!(findings_before, 0);
+
     PANIC_SURFACE_CHECK.set(true);
-    let renamed = save_surface(&db, 1, json!({"name": "Panic saved"}))?;
+    let renamed = save_surface(&db, 1, json!({"name": "ZUVEMI"}))?;
     assert_eq!(renamed["version"], 2);
     assert!(!PANIC_SURFACE_CHECK.get());
+    assert_eq!(finding_count()?, findings_before);
+    db.with_conn(|conn| {
+        assert!(conn.is_autocommit());
+        let (name, version): (String, i64) = conn.query_row(
+            "SELECT name, version FROM codex_entries WHERE id = ?1 AND project_id = ?2",
+            [ENTRY, PROJECT],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(name, "ZUVEMI");
+        assert_eq!(version, 2);
+        Ok(())
+    })?;
 
     let aliased = save_surface(&db, 2, json!({"aliases": "[\"PanicAlias\"]"}))?;
     assert_eq!(aliased["version"], 3);
+    assert_eq!(
+        db.with_conn(|conn| active_ambiguous_count(conn, PROJECT))?,
+        1
+    );
     db.with_conn(|conn| {
         assert!(conn.is_autocommit());
         let (name, aliases, version): (String, String, i64) = conn.query_row(
@@ -1575,7 +1603,7 @@ fn same_surface_check_panic_keeps_the_save_and_the_connection() -> Result<()> {
             [ENTRY],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        assert_eq!(name, "Panic saved");
+        assert_eq!(name, "ZUVEMI");
         assert_eq!(aliases, "[\"PanicAlias\"]");
         assert_eq!(version, 3);
         Ok(())
