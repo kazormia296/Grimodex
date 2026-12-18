@@ -2633,7 +2633,7 @@ fn same_surface_check_runs_from_commit_apply_path() -> Result<()> {
         .as_str()
         .expect("revision id")
         .to_string();
-    nx::narrative_extraction_append_decision(
+    nx::narrative_extraction_append_human_decision(
         &db,
         AppendDecisionPayload {
             run_id: run_id.to_string(),
@@ -2641,7 +2641,7 @@ fn same_surface_check_runs_from_commit_apply_path() -> Result<()> {
             proposal_id: proposal_id.clone(),
             revision_id: revision_id.clone(),
             decision: "approved".to_string(),
-            decision_json: Some(json!({"actorKind": "ai"})),
+            decision_json: Some(json!({"actorKind": "human"})),
             created_by: Some("agent:planner".to_string()),
         },
     )?;
@@ -2777,7 +2777,7 @@ fn same_surface_check_runs_from_commit_undo_and_redo_paths() -> Result<()> {
         .as_str()
         .expect("revision id")
         .to_string();
-    nx::narrative_extraction_append_decision(
+    nx::narrative_extraction_append_human_decision(
         &db,
         AppendDecisionPayload {
             run_id: run_id.to_string(),
@@ -2785,7 +2785,7 @@ fn same_surface_check_runs_from_commit_undo_and_redo_paths() -> Result<()> {
             proposal_id: proposal_id.clone(),
             revision_id: revision_id.clone(),
             decision: "approved".to_string(),
-            decision_json: Some(json!({"actorKind": "ai"})),
+            decision_json: Some(json!({"actorKind": "human"})),
             created_by: Some("agent:planner".to_string()),
         },
     )?;
@@ -2962,7 +2962,7 @@ fn apply_single_operation_commit_for_surface_test(
         .as_str()
         .expect("revision id")
         .to_string();
-    nx::narrative_extraction_append_decision(
+    nx::narrative_extraction_append_human_decision(
         db,
         AppendDecisionPayload {
             run_id: run_id.clone(),
@@ -2970,7 +2970,7 @@ fn apply_single_operation_commit_for_surface_test(
             proposal_id: proposal_id.clone(),
             revision_id: revision_id.clone(),
             decision: "approved".to_string(),
-            decision_json: Some(json!({"actorKind": "ai"})),
+            decision_json: Some(json!({"actorKind": "human"})),
             created_by: Some("agent:planner".to_string()),
         },
     )?;

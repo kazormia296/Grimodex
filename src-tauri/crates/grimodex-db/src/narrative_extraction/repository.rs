@@ -8423,6 +8423,16 @@ mod unit_tests {
         db: &Database,
         run_id: &str,
     ) -> (String, String, String) {
+        seed_terminal_current_chronicle_proposal_approved_by(db, run_id, append_decision)
+    }
+
+    /// Seeds a terminal current Chronicle Proposal and approves its current
+    /// revision through `approve`, which is either decision writer.
+    fn seed_terminal_current_chronicle_proposal_approved_by(
+        db: &Database,
+        run_id: &str,
+        approve: fn(&Database, AppendDecisionPayload) -> anyhow::Result<Value>,
+    ) -> (String, String, String) {
         let catalog = json!({
             "kind": CHRONICLE_EXISTING_EVENTS_CATALOG_KIND,
             "events": [],
@@ -8474,7 +8484,200 @@ mod unit_tests {
                 .map_err(Into::into)
             })
             .expect("read terminal current Proposal/Revision");
-        append_decision(
+        approve(
+            db,
+            AppendDecisionPayload {
+                run_id: run_id.to_string(),
+                project_id: "project-1".to_string(),
+                proposal_id: proposal_id.clone(),
+                revision_id: revision_id.clone(),
+                decision: "approved".to_string(),
+                decision_json: None,
+                created_by: Some("catalog-guard-test".to_string()),
+            },
+        )
+        .expect("approve current Chronicle catalog-guard Proposal");
+        (proposal_set_id, proposal_id, revision_id)
+    }
+
+    /// The chronicle proposal of the Envelope-bound fixtures. Its evidence points
+    /// at the Snapshot document the Run really holds (`D000001`).
+    fn bound_chronicle_proposal_payload(event_id: &str, title: &str) -> Value {
+        let mut payload = valid_chronicle_proposal(event_id, title);
+        payload["evidenceDocumentRefs"] = json!(["D000001"]);
+        payload["disclosure"]["revealDocumentRef"] = json!("D000001");
+        payload
+    }
+
+    /// The Native operation that the bound proposal compiles to. Its scene link
+    /// comes from the Snapshot document `D000001` (origin `scene-1`, version 0).
+    fn bound_chronicle_operation_payload(proposal: &Value) -> Value {
+        json!({
+            "eventId": proposal["eventId"],
+            "title": proposal["title"],
+            "note": proposal["note"],
+            "kind": "generic",
+            "precision": "unknown",
+            "placement": { "mode": "append-tail", "afterOrdinal": null },
+            "secret": false,
+            "revealSceneId": null,
+            "evidenceSceneLinks": [{
+                "sceneId": "scene-1",
+                "expectedSceneVersion": 0,
+                "evidenceAnchorIds": ["anchor:one"],
+            }],
+            "detail": null,
+            "primaryCodexId": null,
+            "locationCodexId": null,
+            "participants": [],
+            "startTime": null,
+            "endTime": null,
+            "startGranularity": "none",
+            "endGranularity": "none",
+            "semanticType": proposal["semanticType"],
+        })
+    }
+
+    /// A sealed-shape Envelope whose evidence set names the proposal's anchor and
+    /// the Snapshot document `D000001`.
+    fn bound_chronicle_envelope(run_id: &str, task_id: &str, revision_token: &str) -> Value {
+        use super::super::commit::digest_plan;
+        use sha2::{Digest as _, Sha256};
+        let source_key = format!("snapshot:{run_id}");
+        let read_set = json!([{
+            "inputRef": source_key,
+            "kind": "snapshot-document",
+            "revisionToken": revision_token,
+        }]);
+        let quote = "sealed evidence 0";
+        json!({
+            "schemaVersion": 1,
+            "runId": run_id,
+            "taskId": task_id,
+            "reconcilerId": "test.reconciler",
+            "reconcilerVersion": "1.0.0",
+            "proposalSchemaId": "narrative.test",
+            "proposalSchemaVersion": "1",
+            "sourceBasis": [{
+                "sourceKind": "snapshot-document",
+                "sourceKey": source_key,
+                "revisionToken": revision_token,
+            }],
+            "evidenceSet": [{
+                "evidenceRef": "anchor:one",
+                "documentRef": "D000001",
+                "sourceKey": source_key,
+                "revisionToken": revision_token,
+                "quote": quote,
+                "quoteDigest": format!("sha256:{}", hex::encode(Sha256::digest(quote.as_bytes()))),
+            }],
+            "readSet": read_set,
+            "readSetDigest": format!("sha256:{}", digest_plan(&read_set)),
+            "changeKind": "add",
+        })
+    }
+
+    fn bound_chronicle_prepare_payload(
+        run_id: &str,
+        proposal_set_id: &str,
+        proposal_id: &str,
+        revision_id: &str,
+        request_id: &str,
+    ) -> PrepareCommitPayload {
+        let mut prepare = current_catalog_guard_prepare_payload(
+            run_id,
+            proposal_set_id,
+            proposal_id,
+            revision_id,
+            request_id,
+        );
+        prepare.operations[0].payload = bound_chronicle_operation_payload(
+            &bound_chronicle_proposal_payload("event:catalog-guard", "Café guard proposal"),
+        );
+        prepare
+    }
+
+    /// Seeds a terminal current Chronicle Proposal whose revision is bound to a
+    /// sealed Envelope, then records `approve` as the latest Decision.
+    fn seed_bound_current_chronicle_proposal_approved_by(
+        db: &Database,
+        run_id: &str,
+        approve: fn(&Database, AppendDecisionPayload) -> anyhow::Result<Value>,
+    ) -> (String, String, String) {
+        let catalog = json!({
+            "kind": CHRONICLE_EXISTING_EVENTS_CATALOG_KIND,
+            "events": [],
+        });
+        let create_payload = current_chronicle_candidate_payload(run_id, "project-1", &catalog);
+        let snapshot_digest = create_payload
+            .snapshot_digest
+            .clone()
+            .expect("catalog-guard fixture Snapshot digest");
+        create_run(db, create_payload).expect("create current Chronicle catalog-guard Run");
+        let snapshot_payload = test_candidate_snapshot_payload(&snapshot_digest, Some(&catalog));
+        let snapshot_output =
+            test_candidate_snapshot_output(run_id, "project-1", &snapshot_payload);
+        complete_candidate_task_with_artifact(
+            db,
+            run_id,
+            "source.snapshot@1",
+            "source.snapshot@1",
+            snapshot_payload,
+            snapshot_output,
+        );
+        let (task_id, attempt_id) = claim_current_plan(db, run_id);
+        let proposal = valid_chronicle_proposal("event:catalog-guard", "Café guard proposal");
+        finish_task(
+            db,
+            current_plan_finish_payload(
+                run_id,
+                &task_id,
+                &attempt_id,
+                vec![proposal.clone()],
+                Some(vec![proposal]),
+            ),
+        )
+        .expect("terminalize current Chronicle ProposalSet");
+        let proposal_set_id = chronicle_plan_proposal_set_id(run_id, &task_id);
+        let (proposal_id, planned_revision_id): (String, String) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT id, current_revision_id
+                       FROM narrative_proposals
+                      WHERE proposal_set_id = ?1",
+                    params![proposal_set_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read terminal current Proposal/Revision");
+        seed_scene(db, "scene-1");
+        let bound = append_revision(
+            db,
+            AppendRevisionPayload {
+                run_id: run_id.to_string(),
+                project_id: "project-1".to_string(),
+                proposal_id: proposal_id.clone(),
+                payload_json: bound_chronicle_proposal_payload(
+                    "event:catalog-guard",
+                    "Café guard proposal",
+                ),
+                expected_current_revision_id: planned_revision_id,
+                created_by: Some("catalog-guard-test".to_string()),
+                reconciliation_envelope: Some(bound_chronicle_envelope(
+                    run_id,
+                    &task_id,
+                    &snapshot_digest,
+                )),
+                inherit_reconciliation_envelope: None,
+            },
+        )
+        .expect("bind current Chronicle revision to its Envelope");
+        let revision_id = bound["revisionId"]
+            .as_str()
+            .expect("bound revision id")
+            .to_string();
+        approve(
             db,
             AppendDecisionPayload {
                 run_id: run_id.to_string(),
@@ -10107,6 +10310,95 @@ mod unit_tests {
             .expect("read rejected Prepare DML state");
         assert_eq!(after, before);
         assert_eq!(after.1, 0, "duplicate review must precede Commit creation");
+    }
+
+    #[test]
+    fn current_chronicle_prepare_refuses_an_approval_made_by_automation() {
+        let db = current_schema_full_db();
+        enable_manual_apply_for_test(&db);
+        let run_id = "current-prepare-automated-approval";
+        let (proposal_set_id, proposal_id, revision_id) =
+            seed_bound_current_chronicle_proposal_approved_by(&db, run_id, append_decision);
+        let prepare = bound_chronicle_prepare_payload(
+            run_id,
+            &proposal_set_id,
+            &proposal_id,
+            &revision_id,
+            "request-prepare-automated-approval",
+        );
+        let error = super::super::commit::narrative_extraction_prepare_commit(&db, prepare)
+            .expect_err("an automated approval must not authorize Prepare");
+        assert_eq!(
+            error.to_string(),
+            "NARRATIVE_APPROVAL_REQUIRED: latest approval must be made by a human"
+        );
+    }
+
+    #[test]
+    fn current_chronicle_prepare_accepts_an_approval_made_by_a_human() {
+        let db = current_schema_full_db();
+        enable_manual_apply_for_test(&db);
+        let run_id = "current-prepare-human-approval";
+        let (proposal_set_id, proposal_id, revision_id) =
+            seed_bound_current_chronicle_proposal_approved_by(&db, run_id, append_human_decision);
+        let prepare = bound_chronicle_prepare_payload(
+            run_id,
+            &proposal_set_id,
+            &proposal_id,
+            &revision_id,
+            "request-prepare-human-approval",
+        );
+        super::super::commit::narrative_extraction_prepare_commit(&db, prepare)
+            .expect("a human approval must authorize Prepare");
+    }
+
+    #[test]
+    fn current_chronicle_apply_refuses_an_automated_approval_added_after_prepare() {
+        let db = current_schema_full_db();
+        enable_manual_apply_for_test(&db);
+        let run_id = "current-apply-automated-after-prepare";
+        let (proposal_set_id, proposal_id, revision_id) =
+            seed_bound_current_chronicle_proposal_approved_by(&db, run_id, append_human_decision);
+        let prepare = bound_chronicle_prepare_payload(
+            run_id,
+            &proposal_set_id,
+            &proposal_id,
+            &revision_id,
+            "request-apply-automated-after-prepare",
+        );
+        let prepared = super::super::commit::narrative_extraction_prepare_commit(&db, prepare)
+            .expect("a human approval must authorize Prepare");
+        append_decision(
+            &db,
+            AppendDecisionPayload {
+                run_id: run_id.to_string(),
+                project_id: "project-1".to_string(),
+                proposal_id: proposal_id.clone(),
+                revision_id: revision_id.clone(),
+                decision: "approved".to_string(),
+                decision_json: None,
+                created_by: Some("catalog-guard-test".to_string()),
+            },
+        )
+        .expect("record an automated approval after Prepare");
+        let error = super::super::commit::narrative_extraction_apply_commit(
+            &db,
+            ApplyCommitPayload {
+                project_id: "project-1".to_string(),
+                prepared_commit_id: prepared["preparedCommitId"]
+                    .as_str()
+                    .expect("prepared commit id")
+                    .to_string(),
+                request_id: "request-apply-automated-after-prepare".to_string(),
+                session_id: "catalog-guard-session".to_string(),
+                expected_version: Some(0),
+            },
+        )
+        .expect_err("an automated approval after Prepare must not authorize Apply");
+        assert_eq!(
+            error.to_string(),
+            "NARRATIVE_APPROVAL_REQUIRED: latest approval must be made by a human"
+        );
     }
 
     #[test]
