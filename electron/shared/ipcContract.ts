@@ -1678,7 +1678,7 @@ export interface NapiBackendLike {
   narrativeExtractionGetCommitStatus(payload: unknown): Promise<string>;
   narrativeExtractionUndoCommit(payload: unknown): Promise<string>;
   narrativeExtractionRedoCommit(payload: unknown): Promise<string>;
-  // Structure health: author decision (4a-write)
+  // Structure health: author decision
   narrativeStructureHealthDecide?(payload: unknown): Promise<string>;
   // Gate C2-T1: Attention typed writer / Maintenance Inbox read model
   narrativeMaintenanceAttentionSet?(payload: unknown): Promise<string>;
@@ -13662,7 +13662,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
-  // Structure health: author decision (4a-write)
+  // Structure health: author decision
   narrative_structure_health_decide: {
     run: async (b, a) =>
       parseWire(
