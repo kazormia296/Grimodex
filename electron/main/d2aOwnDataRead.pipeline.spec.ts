@@ -13,6 +13,7 @@
 //
 // 実 Native の addon が要るので `vitest.electron-native.config.ts` だけが拾う。
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -104,6 +105,8 @@ const MARKER = "D2A_EGRESS_DENIED:";
 const OWN_VERSIONED_SCENE = "own-versioned-scene";
 const OWN_RUN_ID = "own-run";
 const OWN_SNAPSHOT_ID = "own-snapshot";
+const OWN_APPLIED_RUN_ID = "own-applied-run";
+const OWN_APPLIED_EVENT_ID = "own-applied-event";
 /** A credential that exists in the profile; no read may return it. */
 const CREDENTIAL_SENTINEL = "sk-d2a-own-data-read-CREDENTIAL-SENTINEL";
 const roots: string[] = [];
@@ -258,6 +261,172 @@ interface Workspace {
   snapshotId: string;
   /** A codex entry of the sample workspace (the state history list reads it). */
   codexEntryId: string;
+}
+
+/** SHA-256 of the sorted-key, compact JSON: the digest the native side takes of a read set. */
+function canonicalDigest(value: unknown): string {
+  const sorted = (item: unknown): unknown => {
+    if (Array.isArray(item)) return item.map(sorted);
+    if (item === null || typeof item !== "object") return item;
+    const record = item as Record<string, unknown>;
+    return Object.fromEntries(
+      Object.keys(record)
+        .sort()
+        .map((key) => [key, sorted(record[key])]),
+    );
+  };
+  return createHash("sha256")
+    .update(JSON.stringify(sorted(value)))
+    .digest("hex");
+}
+
+/**
+ * 年表の出来事を 1 件、取り込みの経路で作る（実行・提案・承認・準備・適用）。
+ * 制限中と開いた時の比較を見る試験だけが使う。
+ */
+async function applyChronicleEvent(
+  rig: Rig,
+  workspacePath: string,
+  projectId: string,
+): Promise<void> {
+  const binding = ok<Record<string, unknown>>(
+    await rig.route("narrative_extraction_capture_workspace_binding", {
+      expectedWorkspacePath: workspacePath,
+    }),
+  );
+  const policy = ok<{ version: number }>(
+    await rig.route("narrative_runtime_policy_get", {}),
+  );
+  ok(
+    await rig.route("narrative_runtime_policy_set", {
+      payload: {
+        expectedVersion: policy.version,
+        runtimeMode: "manual-apply",
+        maintenanceEnabled: false,
+        genericImportEnabled: false,
+        backgroundAiEnabled: false,
+      },
+    }),
+  );
+  const runId = OWN_APPLIED_RUN_ID;
+  const key = `snapshot:${runId}`;
+  const reads = [
+    { inputRef: key, kind: "snapshot-document", revisionToken: "v1" },
+  ];
+  const operation = {
+    eventId: OWN_APPLIED_EVENT_ID,
+    title: "灯台の灯が消えた夜",
+    placement: { mode: "append-tail" },
+    startTime: 3,
+    startGranularity: "day",
+    precision: "exact",
+    participants: [],
+    evidenceSceneLinks: [],
+  };
+  ok(
+    await rig.route("narrative_extraction_create_run", {
+      payload: {
+        runId,
+        projectId,
+        surfacePathId: "chronicle.extract",
+        scopeJson: {},
+        specJson: { domain: "chronicle" },
+        specDigest: "spec",
+        snapshotDigest: "v1",
+        tasks: [{ taskId: "task-applied", taskKind: "extract_window" }],
+      },
+      workspaceBinding: binding,
+    }),
+  );
+  const saved = ok<{
+    proposals: Array<{ proposalId: string; revisionId: string }>;
+  }>(
+    await rig.route("narrative_extraction_save_proposal_set", {
+      payload: {
+        runId,
+        projectId,
+        proposalSetId: "own-applied-set",
+        setKind: "chronicle.extract.review@1",
+        proposals: [
+          {
+            proposalId: "own-applied-proposal",
+            proposalKey: "own-applied-proposal",
+            kind: "chronicle.event.create",
+            payloadJson: operation,
+            reconciliationEnvelope: {
+              schemaVersion: 1,
+              runId,
+              taskId: "task-applied",
+              reconcilerId: "test.record",
+              reconcilerVersion: "1.0.0",
+              proposalSchemaId: "narrative.test",
+              proposalSchemaVersion: "1",
+              sourceBasis: [
+                {
+                  sourceKind: "snapshot-document",
+                  sourceKey: key,
+                  revisionToken: "v1",
+                },
+              ],
+              evidenceSet: [],
+              readSet: reads,
+              readSetDigest: `sha256:${canonicalDigest(reads)}`,
+              changeKind: "add",
+            },
+          },
+        ],
+      },
+      workspaceBinding: binding,
+    }),
+  );
+  const proposal = saved.proposals[0];
+  if (!proposal) throw new Error("the saved proposal set has no proposal");
+  const applied = {
+    proposalId: proposal.proposalId,
+    revisionId: proposal.revisionId,
+  };
+  ok(
+    await rig.route("narrative_extraction_append_human_decision", {
+      payload: { runId, projectId, ...applied, decision: "approved" },
+    }),
+  );
+  const tail = ok<{ rows: Array<{ tail: string | null }> }>(
+    await rig.route("db_execute", {
+      sql: "SELECT max(ordinal) AS tail FROM events",
+      params: [],
+      method: "all",
+    }),
+  ).rows[0]?.tail;
+  const prepared = ok<{ preparedCommitId: string; version: number }>(
+    await rig.route("narrative_extraction_prepare_commit", {
+      payload: {
+        runId,
+        projectId,
+        proposalSetId: "own-applied-set",
+        requestId: runId,
+        sessionId: "session",
+        surface: "narrative-extraction",
+        planDigest: "ignored",
+        expectedTailOrdinal: tail ?? null,
+        operations: [
+          { kind: "chronicle.event.create", payload: operation, ...applied },
+        ],
+        applications: [applied],
+      },
+    }),
+  );
+  const done = ok<{ status: string }>(
+    await rig.route("narrative_extraction_apply_commit", {
+      payload: {
+        projectId,
+        requestId: runId,
+        sessionId: "session",
+        preparedCommitId: prepared.preparedCommitId,
+        expectedVersion: prepared.version,
+      },
+    }),
+  );
+  expect(done.status, "the approved proposal is applied").toBe("applied");
 }
 
 /** Sample workspace + a chat session with messages, written while unrestricted. */
@@ -577,6 +746,12 @@ function readCalls(ws: Workspace): ReadCall[] {
       expectValue: null,
     },
     {
+      // 取り込みの経路で作った出来事の比較。基準の値が非 null であることを別に確かめる。
+      name: "chronicle record comparison (applied record)",
+      cmd: "chronicle_event_record_comparison",
+      args: { projectId: ws.projectId, eventId: OWN_APPLIED_EVENT_ID },
+    },
+    {
       name: "audit verify",
       cmd: "ai_audit_verify",
       args: { expectedWorkspacePath: ws.path, projectId: ws.projectId },
@@ -861,6 +1036,7 @@ describe("own-data-read through the real router, gate and Native", () => {
     const rig = await startMain(appData);
     expect(rig.gate.restricted).toBe(false);
     const ws = await seedWorkspace(rig);
+    await applyChronicleEvent(rig, ws.path, ws.projectId);
 
     // The baseline: what an unrestricted profile returns for each read.
     const baseline = new Map<string, unknown>();
@@ -873,6 +1049,12 @@ describe("own-data-read through the real router, gate and Native", () => {
       JSON.stringify(baseline.get("chat history")),
       "the baseline holds the author's own chat",
     ).toContain("灯台");
+    expect(
+      JSON.stringify(
+        baseline.get("chronicle record comparison (applied record)"),
+      ),
+      "the baseline holds the applied record, not null",
+    ).toContain("灯台の灯が消えた夜");
     const digestBefore = dataDigest(ws.path);
     expect(
       digestBefore,
