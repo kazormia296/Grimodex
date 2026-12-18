@@ -17,10 +17,13 @@ import {
   ResizableHandle,
 } from "@/components/ui/resizable";
 import { useCodexStore, type CodexSortOrder } from "./codexStore";
+import { listCodexMatchTargets } from "./api";
+import { collectTakenSurfaces, pickUntitledName } from "./newEntryName";
+import { toast } from "sonner";
 import { CodexIntegrityReport } from "./CodexIntegrityReport";
 import { CodexCandidatesReport } from "./CodexCandidatesReport";
 import { sortEntries, CODEX_SORT_OPTIONS } from "./codexSort";
-import type { CodexEntry, CodexEntryType } from "./api";
+import type { CodexEntry, CodexEntryType, CodexMatchRow } from "./api";
 import type { CodexType } from "./typeApi";
 import { listCodexTypes, ensureBuiltinTypes } from "./typeApi";
 import { getTypeLabel } from "@/features/chat/utils/typeLabels";
@@ -49,6 +52,14 @@ import {
   getCurrentProjectId,
   getCurrentProjectLanguage,
 } from "@/features/project/projectStore";
+
+let newEntryQueue: Promise<unknown> = Promise.resolve();
+
+function runNewEntryInOrder<T>(task: () => Promise<T>): Promise<T> {
+  const run = newEntryQueue.then(task, task);
+  newEntryQueue = run.catch(() => undefined);
+  return run;
+}
 
 // Fallback colors for when types haven't loaded yet
 const FALLBACK_TYPE_COLORS: Record<string, string> = {
@@ -824,13 +835,32 @@ export function CodexManagementPanel({
     [setFilterType],
   );
 
-  const handleNewEntry = useCallback(async () => {
-    const entry = await create({ type: "character", name: "Untitled" });
-    setActiveDetailTab("details");
-    setSelectedEntry(entry);
-    setScrollToEntryId(entry.id);
-    if (isStackMode) setShowDetail(true);
-  }, [create, isStackMode, setSelectedEntry]);
+  const handleNewEntry = useCallback(
+    () =>
+      runNewEntryInOrder(async () => {
+        const projectId = getCurrentProjectId();
+        let rows: CodexMatchRow[];
+        try {
+          rows = await listCodexMatchTargets(projectId);
+        } catch {
+          toast.error(t("codex.store.createFailed"));
+          return;
+        }
+        if (getCurrentProjectId() !== projectId) return;
+
+        // 作成の失敗は codexStore.create が通知する。ここで受けて、直列化の列を止めない。
+        const entry = await create({
+          type: "character",
+          name: pickUntitledName(collectTakenSurfaces(rows)),
+        }).catch(() => undefined);
+        if (!entry) return;
+        setActiveDetailTab("details");
+        setSelectedEntry(entry);
+        setScrollToEntryId(entry.id);
+        if (isStackMode) setShowDetail(true);
+      }),
+    [create, isStackMode, setSelectedEntry, t],
+  );
 
   const confirmDelete = useCallback(async () => {
     const id = deleteConfirmId;
