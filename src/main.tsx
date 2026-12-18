@@ -10,12 +10,11 @@ import "./lib/imeLog";
 import "./index.css";
 import "./features/editor/stickies/editorStickyCard.css";
 import { installSuppressSystemMenuOnAlt } from "./lib/suppressSystemMenuOnAlt";
-import { isElectron, isTauri, listen } from "./lib/tauri";
+import { isElectron, isTauri } from "./lib/tauri";
 import { installDefaultEditorNavigation } from "./features/editor/editorNavigationPorts";
 import { installSnippetBodyReader } from "./features/trash-bin/snippetBodyText";
 import { RuntimeCapabilitiesProvider } from "./runtime/runtimeCapabilitiesContext";
 import { AiDataConsentGate } from "./features/ai-policy/AiDataConsentGate";
-import { requestWebEditorHandoffImport } from "./features/import/webEditorHandoffRequest";
 import { installSelectedBundledFontLoading } from "./features/settings/bundledFontLoader";
 
 performance.mark("grimodex:renderer-bootstrap");
@@ -33,23 +32,6 @@ if (isElectron()) {
 document.documentElement.dataset.runtimeTarget = isElectron()
   ? "electron"
   : "web";
-
-// Install this listener during module evaluation, before Electron's
-// did-finish-load signal. App may mount a little later; the request module
-// retains one pending UI request until the root subscribes.
-if (isElectron()) {
-  void listen<{ kind: string }>("web-editor-handoff:requested", (payload) => {
-    if (payload?.kind === "web-editor-handoff") {
-      requestWebEditorHandoffImport();
-    }
-  }).catch((error) => {
-    debugLog.error(
-      "WebEditorHandoff",
-      "failed to install desktop handoff listener",
-      errorDetail(error),
-    );
-  });
-}
 
 window.addEventListener("unhandledrejection", (event) => {
   debugLog.error("Global", "unhandled rejection", errorDetail(event.reason));
