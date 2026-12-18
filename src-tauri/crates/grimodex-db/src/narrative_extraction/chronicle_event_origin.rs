@@ -48,7 +48,9 @@ pub fn chronicle_event_origin(
     .optional()
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// The renderer reads this as JSON (camelCase keys); the shape is part of the N-API contract.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChronicleEventRecordComparison {
     pub title: ItemComparison<String>,
     pub date: ItemComparison<EventDateFields>,
@@ -56,7 +58,8 @@ pub struct ChronicleEventRecordComparison {
     pub scene_ids: ItemComparison<Vec<String>>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EventDateFields {
     pub start_time: Option<i64>,
     pub start_minute: Option<i64>,
@@ -67,14 +70,16 @@ pub struct EventDateFields {
     pub precision: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
 pub enum ItemComparison<T> {
     Same { value: T },
     Changed { then: T, now: T },
     NotComparable { reason: NotComparableReason },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum NotComparableReason {
     NoRecord,
     AmbiguousRecord,
@@ -255,4 +260,43 @@ pub fn chronicle_event_record_comparison(
         participant_ids: compare(then_participants, participants),
         scene_ids: compare(then_scenes, scenes),
     }))
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    #[test]
+    fn comparison_json_uses_camel_case_keys_and_status_tags() {
+        let comparison = ChronicleEventRecordComparison {
+            title: ItemComparison::Changed {
+                then: "旧題".to_owned(),
+                now: "今の題".to_owned(),
+            },
+            date: ItemComparison::NotComparable {
+                reason: NotComparableReason::NoRecord,
+            },
+            participant_ids: ItemComparison::Same {
+                value: vec!["p1".to_owned()],
+            },
+            scene_ids: ItemComparison::NotComparable {
+                reason: NotComparableReason::NoTitleInRecord,
+            },
+        };
+        let json = serde_json::to_value(&comparison).expect("serialize");
+        assert_eq!(json["title"]["status"], "changed");
+        assert_eq!(json["title"]["then"], "旧題");
+        assert_eq!(json["title"]["now"], "今の題");
+        assert_eq!(json["date"]["status"], "notComparable");
+        assert_eq!(json["date"]["reason"], "noRecord");
+        assert_eq!(json["participantIds"]["status"], "same");
+        assert_eq!(json["participantIds"]["value"][0], "p1");
+        assert_eq!(json["sceneIds"]["reason"], "noTitleInRecord");
+    }
+
+    #[test]
+    fn missing_origin_serializes_as_null() {
+        let none: Option<ChronicleEventRecordComparison> = None;
+        assert_eq!(serde_json::to_string(&none).expect("serialize"), "null");
+    }
 }

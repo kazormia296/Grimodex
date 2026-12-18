@@ -1,5 +1,5 @@
 // NIR-1 DA-1 ST3 (K3/2 "restricted 下の route 区分"): the five publication route
-// classes, the 48-command own-data-read ledger, the generic-SQL early
+// classes, the 49-command own-data-read ledger, the generic-SQL early
 // classification, and the Main -> Native own-data-read classification.
 //
 // The own-data-read opening is a single switch (`D2A_OWN_DATA_READ_OPEN`, true
@@ -70,7 +70,7 @@ vi.mock("./windows.js", () => ({
 
 const { registerIpcRouter } = await import("./ipc.js");
 
-/** K3/2 "区分の構成": the 48 own-data-read commands, by group. */
+/** K3/2 "区分の構成": the 49 own-data-read commands, by group. */
 const OWN_DATA_READ_BY_GROUP = {
   search: [
     "fts_search",
@@ -132,6 +132,7 @@ const OWN_DATA_READ_BY_GROUP = {
     "narrative_maintenance_stale_proposal_count",
     "narrative_maintenance_stale_proposal_scenes",
   ],
+  chronicleRecordComparison: ["chronicle_event_record_comparison"],
 } as const;
 const OWN_DATA_READ_COMMANDS: readonly string[] = Object.values(
   OWN_DATA_READ_BY_GROUP,
@@ -228,15 +229,23 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
     expect(route(command), command).toBe("own-data-read");
   });
 
-  it("holds exactly the 48 confirmed commands, each a real NAPI command", () => {
+  it("classifies the record comparison as own-data-read, not internal (DR-SRA1-S6-9)", () => {
+    const command = "chronicle_event_record_comparison";
     const ledgers = d2aRouteLedgersForTest();
-    expect(OWN_DATA_READ_COMMANDS).toHaveLength(48);
-    expect(new Set(OWN_DATA_READ_COMMANDS).size).toBe(48);
+    expect(ledgers.ownDataRead, command).toContain(command);
+    expect(ledgers.internal, command).not.toContain(command);
+    expect(route(command), command).toBe("own-data-read");
+  });
+
+  it("holds exactly the 49 confirmed commands, each a real NAPI command", () => {
+    const ledgers = d2aRouteLedgersForTest();
+    expect(OWN_DATA_READ_COMMANDS).toHaveLength(49);
+    expect(new Set(OWN_DATA_READ_COMMANDS).size).toBe(49);
     expect([...ledgers.ownDataRead].sort()).toEqual(
       [...OWN_DATA_READ_COMMANDS].sort(),
     );
     expect(Object.values(OWN_DATA_READ_BY_GROUP).map((g) => g.length)).toEqual([
-      7, 4, 9, 2, 2, 3, 2, 6, 13,
+      7, 4, 9, 2, 2, 3, 2, 6, 13, 1,
     ]);
     for (const command of OWN_DATA_READ_COMMANDS) {
       expect(Object.hasOwn(NAPI_COMMANDS, command), command).toBe(true);
@@ -865,6 +874,21 @@ describe("gate: own-data-read with the opening on", () => {
 
   it("requires a Main-issued identity for the state history list in restricted profiles (DR-M3-68)", async () => {
     const command = "codex_state_history_list";
+    const gate = await createProfileEgressGate(backend(true), open);
+    const callerIdentity = gate.issueCallerIdentity(11);
+    expect(() => gate.assertInvoke(command, {})).toThrow(
+      DENIED("own-data-read"),
+    );
+    expect(() => gate.assertInvoke(command, { callerIdentity })).not.toThrow();
+    expect(() =>
+      gate.assertInvoke(command, {
+        callerIdentity: { ...callerIdentity, callerId: "forged" },
+      }),
+    ).toThrow(DENIED("unclassified"));
+  });
+
+  it("requires a Main-issued identity for the record comparison in restricted profiles (DR-SRA1-S6-9)", async () => {
+    const command = "chronicle_event_record_comparison";
     const gate = await createProfileEgressGate(backend(true), open);
     const callerIdentity = gate.issueCallerIdentity(11);
     expect(() => gate.assertInvoke(command, {})).toThrow(
