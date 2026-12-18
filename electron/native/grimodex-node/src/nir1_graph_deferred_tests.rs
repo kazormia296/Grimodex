@@ -809,6 +809,9 @@ struct DriftPlan {
     drifted: AtomicUsize,
     registering: AtomicBool,
     registration_ms: AtomicU64,
+    /// Holds the registration after it has set `registering`, until the
+    /// test's commit has landed (control 1 places the commit inside it).
+    registration_gate_closed: AtomicBool,
     /// Holds a query after it entered the worker, before its drift check.
     query_gate_closed: AtomicBool,
     /// The workers created so far.
@@ -889,6 +892,12 @@ impl GraphWorker for DriftWorker {
         })?;
         *lock(&self.plan.registered_title) = Some(title);
         self.plan.registering.store(true, Ordering::SeqCst);
+        let gate_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while self.plan.registration_gate_closed.load(Ordering::SeqCst)
+            && std::time::Instant::now() < gate_deadline
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
         thread::sleep(Duration::from_millis(
             self.plan.registration_ms.load(Ordering::SeqCst),
         ));
@@ -1056,12 +1065,16 @@ fn i_a_a_query_released_after_the_begins_commits_is_valid_and_the_controls_are_r
 
     // Control 1: released before the begin's commits (the release placed
     // before the audited embedding): the registration overlaps them.
+    // The gate keeps the registration open until the commit has landed, so the
+    // registration's second read always sees the commit.
+    plan.registration_gate_closed.store(true, Ordering::SeqCst);
     let early = pending(begin_deferred(&fixture, "entity"));
     early.release_after_own_commits();
     wait_until("the registration", || {
         plan.registering.load(Ordering::SeqCst)
     });
     commit_like_a_begin(Arc::clone(&product_writer), inference);
+    plan.registration_gate_closed.store(false, Ordering::SeqCst);
     assert_unavailable(outcome(&early), GraphUnavailable::RegistrationUnavailable);
     early.finish(GraphTicketUse::Unused);
     assert_eq!(plan.refused.load(Ordering::SeqCst), 1);
