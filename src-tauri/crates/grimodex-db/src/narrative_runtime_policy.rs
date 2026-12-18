@@ -1139,6 +1139,36 @@ mod tests {
     }
 
     #[test]
+    fn apply_authority_admits_only_the_exact_human_actor_kind() {
+        let _guard = env_lock().lock().expect("env lock");
+        for actor_kind in ["automated", "Human"] {
+            let db = open_db();
+            set_manual_apply_for_approval_tests(&db);
+            db.with_conn(|conn| {
+                seed_approval_decisions(
+                    conn,
+                    &[(
+                        "d-kind",
+                        "approved",
+                        actor_kind,
+                        "electron:human-review",
+                        "2026-01-01T00:00:00Z",
+                    )],
+                )?;
+                let error = require_manual_apply_authority_in_tx(conn, "ps-1", "prop-1", "rev-1")
+                    .expect_err("only the exact human actor kind may authorize apply");
+                assert_eq!(
+                    error.to_string(),
+                    "NARRATIVE_APPROVAL_REQUIRED: latest approval must be made by a human",
+                    "actor_kind {actor_kind:?} must not authorize apply"
+                );
+                Ok(())
+            })
+            .expect("fixture");
+        }
+    }
+
+    #[test]
     fn manual_apply_authority_reads_db_not_caller_strings() {
         let db = open_db();
         let before = load_narrative_runtime_policy_from_db(&db).expect("load");
