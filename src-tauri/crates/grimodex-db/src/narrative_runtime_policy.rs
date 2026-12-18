@@ -1024,6 +1024,7 @@ mod tests {
 
     #[test]
     fn apply_authority_refuses_an_approval_made_by_automation() {
+        let _guard = env_lock().lock().expect("env lock");
         let db = open_db();
         set_manual_apply_for_approval_tests(&db);
         db.with_conn(|conn| {
@@ -1050,6 +1051,7 @@ mod tests {
 
     #[test]
     fn apply_authority_accepts_an_approval_made_by_a_human() {
+        let _guard = env_lock().lock().expect("env lock");
         let db = open_db();
         set_manual_apply_for_approval_tests(&db);
         db.with_conn(|conn| {
@@ -1071,6 +1073,7 @@ mod tests {
 
     #[test]
     fn apply_authority_judges_only_the_latest_decision_actor() {
+        let _guard = env_lock().lock().expect("env lock");
         let db = open_db();
         set_manual_apply_for_approval_tests(&db);
         db.with_conn(|conn| {
@@ -1106,6 +1109,7 @@ mod tests {
 
     #[test]
     fn apply_authority_accepts_a_later_human_approval_after_an_automated_one() {
+        let _guard = env_lock().lock().expect("env lock");
         let db = open_db();
         set_manual_apply_for_approval_tests(&db);
         db.with_conn(|conn| {
