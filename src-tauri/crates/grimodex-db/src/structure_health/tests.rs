@@ -1,3 +1,6 @@
+use super::decision::{
+    decide_health_finding, DecideError, DecideView, StructureHealthDecidePayload, MAX_SAFE_INTEGER,
+};
 use super::*;
 use crate::{
     agent_writes::{
@@ -3544,4 +3547,603 @@ fn listing_marks_related_entries_incomplete_while_an_unreadable_row_holds_the_ch
         assert!(!detail.related_complete);
         Ok(())
     })
+}
+
+// --- Author decisions through the write entry (decision.rs) -----------------------------------
+
+fn record_present_generic(db: &Database) -> Result<(FindingId, i64)> {
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let id = record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 100)?;
+        tx.commit()?;
+        let version = detail(conn, &id, 100)?.finding.version;
+        Ok((id, version))
+    })
+}
+
+fn decide_payload(
+    project_id: &str,
+    id: &FindingId,
+    version: i64,
+    lineage: &str,
+    decision: &str,
+    until_ms: Option<i64>,
+) -> StructureHealthDecidePayload {
+    StructureHealthDecidePayload {
+        project_id: project_id.to_string(),
+        finding_id: hex::encode(id),
+        expected_version: version,
+        expected_lineage: lineage.to_string(),
+        decision: decision.to_string(),
+        until_ms,
+    }
+}
+
+fn decide_through_entry(
+    db: &Database,
+    payload: StructureHealthDecidePayload,
+    now_ms: i64,
+) -> Result<std::result::Result<DecideView, DecideError>> {
+    db.with_conn_mut(|conn| Ok(decide_health_finding(conn, payload, now_ms)))
+}
+
+fn lineage_of(db: &Database) -> Result<String> {
+    db.with_conn(|conn| Ok(read_db_clock(conn)?.lineage))
+}
+
+#[test]
+fn decide_applies_each_decision_and_moves_the_version_once_per_change() -> Result<()> {
+    let db = fixture()?;
+    let (id, first_version) = record_present_generic(&db)?;
+    let lineage = lineage_of(&db)?;
+    let history_before = db.with_conn(|conn| Ok(detail(conn, &id, 200)?.history.len()))?;
+    let mut version = first_version;
+    for (decision, until) in [
+        ("snooze", Some(1_000)),
+        ("confirm", None),
+        ("dismiss", None),
+        ("reopen", None),
+    ] {
+        let payload = decide_payload(PROJECT, &id, version, &lineage, decision, until);
+        assert_eq!(
+            decide_through_entry(&db, payload, 200)??,
+            DecideView::Applied {
+                version: version + 1
+            },
+            "{decision}"
+        );
+        version += 1;
+        let stored = db.with_conn(|conn| Ok(detail(conn, &id, 200)?.finding.version))?;
+        assert_eq!(stored, version, "{decision}");
+    }
+    // A decision is recorded as the current state and version only: no history row is added.
+    let history_after = db.with_conn(|conn| Ok(detail(conn, &id, 200)?.history.len()))?;
+    assert_eq!(history_after, history_before);
+    Ok(())
+}
+
+#[test]
+fn decide_the_current_decision_on_the_current_version_is_unchanged() -> Result<()> {
+    let db = fixture()?;
+    let (id, version) = record_present_generic(&db)?;
+    let lineage = lineage_of(&db)?;
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version, &lineage, "confirm", None),
+            200
+        )??,
+        DecideView::Applied {
+            version: version + 1
+        }
+    );
+    let before = db.with_conn(counters)?;
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version + 1, &lineage, "confirm", None),
+            200
+        )??,
+        DecideView::Unchanged
+    );
+    assert_eq!(db.with_conn(counters)?, before, "unchanged writes nothing");
+    let stored = db.with_conn(|conn| Ok(detail(conn, &id, 200)?.finding.version))?;
+    assert_eq!(stored, version + 1);
+    Ok(())
+}
+
+#[test]
+fn decide_the_same_snooze_again_is_unchanged_and_a_new_deadline_applies() -> Result<()> {
+    let db = fixture()?;
+    let (id, version) = record_present_generic(&db)?;
+    let lineage = lineage_of(&db)?;
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version, &lineage, "snooze", Some(1_000)),
+            200
+        )??,
+        DecideView::Applied {
+            version: version + 1
+        }
+    );
+    let before = db.with_conn(counters)?;
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version + 1, &lineage, "snooze", Some(1_000)),
+            200
+        )??,
+        DecideView::Unchanged
+    );
+    assert_eq!(db.with_conn(counters)?, before, "unchanged writes nothing");
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version + 1, &lineage, "snooze", Some(2_000)),
+            200
+        )??,
+        DecideView::Applied {
+            version: version + 2
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn decide_repeated_on_the_old_version_is_stale_even_for_the_same_decision() -> Result<()> {
+    let db = fixture()?;
+    let (id, version) = record_present_generic(&db)?;
+    let lineage = lineage_of(&db)?;
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version, &lineage, "confirm", None),
+            200
+        )??,
+        DecideView::Applied {
+            version: version + 1
+        }
+    );
+    let before = db.with_conn(counters)?;
+    // The same request again, and a different decision, both name the version that has moved.
+    for decision in ["confirm", "dismiss"] {
+        assert_eq!(
+            decide_through_entry(
+                &db,
+                decide_payload(PROJECT, &id, version, &lineage, decision, None),
+                200
+            )??,
+            DecideView::Stale,
+            "{decision}"
+        );
+    }
+    assert_eq!(db.with_conn(counters)?, before, "stale writes nothing");
+    Ok(())
+}
+
+#[test]
+fn decide_refuses_another_project_and_a_rotated_lineage_without_writing() -> Result<()> {
+    let db = fixture()?;
+    let (id, version) = record_present_generic(&db)?;
+    let lineage = lineage_of(&db)?;
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(OTHER_PROJECT, &id, version, &lineage, "confirm", None),
+            200
+        )??,
+        DecideView::Stale
+    );
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version, "different-lineage", "confirm", None),
+            200
+        )??,
+        DecideView::Stale
+    );
+    let rotated = db.with_conn(rotate_db_lineage)?;
+    assert_ne!(rotated, lineage);
+    let before = db.with_conn(counters)?;
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version, &lineage, "confirm", None),
+            200
+        )??,
+        DecideView::Stale,
+        "the old lineage is stale after rotation"
+    );
+    assert_eq!(db.with_conn(counters)?, before);
+    let stored = db.with_conn(|conn| Ok(detail(conn, &id, 200)?.finding))?;
+    assert_eq!(stored.version, version);
+    assert_eq!(stored.disposition, None);
+    Ok(())
+}
+
+#[test]
+fn decide_rejects_a_snooze_that_is_not_after_the_callers_clock_without_writing() -> Result<()> {
+    let db = fixture()?;
+    let (id, version) = record_present_generic(&db)?;
+    let lineage = lineage_of(&db)?;
+    let before = db.with_conn(counters)?;
+    for until in [100, 99, 1] {
+        let outcome = decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version, &lineage, "snooze", Some(until)),
+            100,
+        )?;
+        assert!(
+            matches!(
+                outcome,
+                Err(DecideError::Storage(HealthStorageError::InvalidDeadline))
+            ),
+            "until {until} is not after the clock"
+        );
+    }
+    assert_eq!(db.with_conn(counters)?, before);
+    Ok(())
+}
+
+#[test]
+fn decide_checks_the_payload_before_any_write() -> Result<()> {
+    let db = fixture()?;
+    let (id, version) = record_present_generic(&db)?;
+    let lineage = lineage_of(&db)?;
+    let hex_id = hex::encode(id);
+    let before = db.with_conn(counters)?;
+    let cases = [
+        (
+            "snooze without untilMs",
+            decide_payload(PROJECT, &id, version, &lineage, "snooze", None),
+        ),
+        (
+            "confirm with untilMs",
+            decide_payload(PROJECT, &id, version, &lineage, "confirm", Some(1_000)),
+        ),
+        (
+            "snooze with zero",
+            decide_payload(PROJECT, &id, version, &lineage, "snooze", Some(0)),
+        ),
+        (
+            "snooze past the safe range",
+            decide_payload(
+                PROJECT,
+                &id,
+                version,
+                &lineage,
+                "snooze",
+                Some(MAX_SAFE_INTEGER + 1),
+            ),
+        ),
+        (
+            "unknown decision",
+            decide_payload(PROJECT, &id, version, &lineage, "delete", None),
+        ),
+        (
+            "negative version",
+            decide_payload(PROJECT, &id, -1, &lineage, "confirm", None),
+        ),
+        (
+            "version past the safe range",
+            decide_payload(
+                PROJECT,
+                &id,
+                MAX_SAFE_INTEGER + 1,
+                &lineage,
+                "confirm",
+                None,
+            ),
+        ),
+        (
+            "uppercase finding id",
+            StructureHealthDecidePayload {
+                finding_id: hex_id.to_uppercase(),
+                ..decide_payload(PROJECT, &id, version, &lineage, "confirm", None)
+            },
+        ),
+        (
+            "short finding id",
+            StructureHealthDecidePayload {
+                finding_id: hex_id[..63].to_string(),
+                ..decide_payload(PROJECT, &id, version, &lineage, "confirm", None)
+            },
+        ),
+        (
+            "empty project id",
+            decide_payload("", &id, version, &lineage, "confirm", None),
+        ),
+        (
+            "empty lineage",
+            decide_payload(PROJECT, &id, version, "", "confirm", None),
+        ),
+        (
+            "oversized project id",
+            decide_payload(&"p".repeat(257), &id, version, &lineage, "confirm", None),
+        ),
+    ];
+    for (name, payload) in cases {
+        let outcome = decide_through_entry(&db, payload, 200)?;
+        assert!(
+            matches!(outcome, Err(DecideError::InvalidPayload)),
+            "{name}"
+        );
+    }
+    assert_eq!(db.with_conn(counters)?, before, "no case writes");
+    Ok(())
+}
+
+#[test]
+fn decide_view_carries_only_the_outcome_and_the_version() -> Result<()> {
+    assert_eq!(
+        serde_json::to_value(DecideView::Applied { version: 5 })?,
+        json!({"outcome": "applied", "version": 5})
+    );
+    assert_eq!(
+        serde_json::to_value(DecideView::Unchanged)?,
+        json!({"outcome": "unchanged"})
+    );
+    assert_eq!(
+        serde_json::to_value(DecideView::Stale)?,
+        json!({"outcome": "stale"})
+    );
+    Ok(())
+}
+
+#[test]
+fn decide_reopen_of_an_expired_snooze_advances_the_version_and_nulls_snoozed_until_ms() -> Result<()>
+{
+    // The read view hides an expired snooze, but reopen clears its stored deadline and advances
+    // the version.
+    let db = fixture()?;
+    let (id, version) = record_present_generic(&db)?;
+    let lineage = lineage_of(&db)?;
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version, &lineage, "snooze", Some(150)),
+            100
+        )??,
+        DecideView::Applied {
+            version: version + 1
+        }
+    );
+    let stored_deadline = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT snoozed_until_ms FROM narrative_structure_health_findings
+             WHERE project_id = ?1 AND finding_id = ?2",
+            params![PROJECT, id],
+            |row| row.get::<_, Option<i64>>(0),
+        )?)
+    })?;
+    assert_eq!(stored_deadline, Some(150));
+    let shown = db.with_conn(|conn| Ok(detail(conn, &id, 200)?.finding.disposition))?;
+    assert_eq!(shown, None, "the snooze has expired");
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version + 1, &lineage, "reopen", None),
+            200
+        )??,
+        DecideView::Applied {
+            version: version + 2
+        }
+    );
+    let stored_deadline = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT snoozed_until_ms FROM narrative_structure_health_findings
+             WHERE project_id = ?1 AND finding_id = ?2",
+            params![PROJECT, id],
+            |row| row.get::<_, Option<i64>>(0),
+        )?)
+    })?;
+    assert_eq!(stored_deadline, None);
+    Ok(())
+}
+
+#[test]
+fn decide_payload_reads_camel_case_and_refuses_unknown_fields() -> Result<()> {
+    let camel_case = json!({
+        "projectId": PROJECT,
+        "findingId": "a".repeat(64),
+        "expectedVersion": 7,
+        "expectedLineage": "lineage-a",
+        "decision": "confirm"
+    })
+    .to_string();
+    let payload: StructureHealthDecidePayload =
+        serde_json::from_str::<StructureHealthDecidePayload>(&camel_case)?;
+    assert_eq!(payload.project_id, PROJECT);
+    assert_eq!(payload.finding_id, "a".repeat(64));
+    assert_eq!(payload.expected_version, 7);
+    assert_eq!(payload.expected_lineage, "lineage-a");
+    assert_eq!(payload.decision, "confirm");
+    assert_eq!(payload.until_ms, None);
+
+    let with_deadline = json!({
+        "projectId": PROJECT,
+        "findingId": "a".repeat(64),
+        "expectedVersion": 7,
+        "expectedLineage": "lineage-a",
+        "decision": "snooze",
+        "untilMs": 150
+    });
+    let payload: StructureHealthDecidePayload =
+        serde_json::from_str::<StructureHealthDecidePayload>(&with_deadline.to_string())?;
+    assert_eq!(payload.until_ms, Some(150));
+
+    for key in ["origin", "authorityRoute", "extra"] {
+        let mut value: Value = serde_json::from_str(&camel_case)?;
+        value[key] = json!("unexpected");
+        assert!(serde_json::from_value::<StructureHealthDecidePayload>(value).is_err());
+    }
+    let mut snake_case: Value = serde_json::from_str(&camel_case)?;
+    snake_case["project_id"] = snake_case["projectId"].clone();
+    assert!(serde_json::from_value::<StructureHealthDecidePayload>(snake_case).is_err());
+
+    let mut missing_lineage: Value = serde_json::from_str(&camel_case)?;
+    let object = missing_lineage.as_object_mut().unwrap();
+    assert!(object.remove("expectedLineage").is_some());
+    assert!(serde_json::from_value::<StructureHealthDecidePayload>(missing_lineage).is_err());
+    Ok(())
+}
+
+#[test]
+fn decide_bounds_project_and_lineage_by_bytes_at_256() -> Result<()> {
+    let db = fixture()?;
+    let (id, version) = record_present_generic(&db)?;
+    let lineage = lineage_of(&db)?;
+    let before = db.with_conn(counters)?;
+
+    assert!(matches!(
+        decide_through_entry(
+            &db,
+            decide_payload(&"a".repeat(257), &id, version, &lineage, "confirm", None),
+            200,
+        )?,
+        Err(DecideError::InvalidPayload)
+    ));
+    assert!(matches!(
+        decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version, &"a".repeat(257), "confirm", None),
+            200,
+        )?,
+        Err(DecideError::InvalidPayload)
+    ));
+    assert_eq!(db.with_conn(counters)?, before);
+
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(&"a".repeat(256), &id, version, &lineage, "confirm", None),
+            200,
+        )??,
+        DecideView::Stale
+    );
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version, &"a".repeat(256), "confirm", None),
+            200,
+        )??,
+        DecideView::Stale
+    );
+    let unicode_258 = "あ".repeat(86);
+    assert!(matches!(
+        decide_through_entry(
+            &db,
+            decide_payload(&unicode_258, &id, version, &lineage, "confirm", None),
+            200,
+        )?,
+        Err(DecideError::InvalidPayload)
+    ));
+    let unicode_256 = format!("{}a", "あ".repeat(85));
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(&unicode_256, &id, version, &lineage, "confirm", None),
+            200,
+        )??,
+        DecideView::Stale
+    );
+    assert!(matches!(
+        decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version, &unicode_258, "confirm", None),
+            200,
+        )?,
+        Err(DecideError::InvalidPayload)
+    ));
+    assert_eq!(
+        decide_through_entry(
+            &db,
+            decide_payload(PROJECT, &id, version, &unicode_256, "confirm", None),
+            200,
+        )??,
+        DecideView::Stale
+    );
+    Ok(())
+}
+
+#[test]
+fn decide_takes_the_write_lock_up_front_so_a_busy_writer_is_not_read_as_stale() -> Result<()> {
+    let path = std::env::temp_dir().join(format!(
+        "grimodex-health-decide-busy-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    let run = || -> Result<Option<rusqlite::ErrorCode>> {
+        let db = Database::new(&path)?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id) VALUES (?1), (?2)",
+                [PROJECT, OTHER_PROJECT],
+            )?;
+            ensure_scope_registry_in_tx(conn, PROJECT, "2026-12-08T00:00:00.000Z")?;
+            insert_entry(conn, PROJECT, ENTRY)?;
+            insert_entry(conn, PROJECT, "entry-jiku")?;
+            insert_relation(conn)?;
+            Ok(())
+        })?;
+        let (id, version) = db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let id = record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 100)?;
+            tx.commit()?;
+            let version = detail(conn, &id, 100)?.finding.version;
+            Ok((id, version))
+        })?;
+        let lineage = db.with_conn(|conn| Ok(read_db_clock(conn)?.lineage))?;
+        let stale_lineage = format!("{lineage}-rotated");
+        db.with_conn(|conn| {
+            conn.busy_timeout(std::time::Duration::ZERO)?;
+            Ok(())
+        })?;
+
+        let writer = Connection::open(&path)?;
+        writer.execute_batch("BEGIN IMMEDIATE")?;
+        let attempt = db.with_conn_mut(|conn| {
+            Ok(decide_health_finding(
+                conn,
+                decide_payload(PROJECT, &id, version, &stale_lineage, "confirm", None),
+                200,
+            ))
+        });
+        let rollback = writer.execute_batch("ROLLBACK");
+        rollback?;
+        let decision = attempt?;
+        match decision {
+            Err(DecideError::Storage(HealthStorageError::Database(Some(code))))
+                if matches!(
+                    code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                Ok(Some(code))
+            }
+            Err(error) => anyhow::bail!("unexpected decision error: {error:?}"),
+            Ok(DecideView::Stale) => Ok(None),
+            Ok(view) => anyhow::bail!("unexpected decision view: {view:?}"),
+        }
+    };
+
+    let result = run();
+    for suffix in ["", "-wal", "-shm"] {
+        let mut filename = path.as_os_str().to_os_string();
+        filename.push(suffix);
+        let file = std::path::PathBuf::from(filename);
+        if file.exists() {
+            std::fs::remove_file(file)?;
+        }
+    }
+    let code = result?;
+    assert!(
+        matches!(
+            code,
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ),
+        "expected a busy or locked database error, got {code:?}"
+    );
+    Ok(())
 }

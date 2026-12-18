@@ -1678,6 +1678,8 @@ export interface NapiBackendLike {
   narrativeExtractionGetCommitStatus(payload: unknown): Promise<string>;
   narrativeExtractionUndoCommit(payload: unknown): Promise<string>;
   narrativeExtractionRedoCommit(payload: unknown): Promise<string>;
+  // Structure health: author decision
+  narrativeStructureHealthDecide?(payload: unknown): Promise<string>;
   // Gate C2-T1: Attention typed writer / Maintenance Inbox read model
   narrativeMaintenanceAttentionSet?(payload: unknown): Promise<string>;
   narrativeMaintenanceAttentionClear?(payload: unknown): Promise<string>;
@@ -2358,6 +2360,113 @@ const NARRATIVE_MAINTENANCE_ATTENTION_DISPOSITIONS = new Set([
   "dismissed",
   "flagged",
 ]);
+
+// 判断の口（narrative_structure_health_decide）。人の操作の経路（Main が origin "human" から
+// authorityRoute "human-direct" を結ぶ）だけを通す。Main が結ぶ権限の項目は許し、判断の 6 項目
+// 以外の項目は拒む。Native へ渡すのは 6 項目だけ（Rust の DTO は未知の項目を拒む）。
+const STRUCTURE_HEALTH_DECIDE_MAIN_BOUND_KEYS = [
+  "origin",
+  "authorityRoute",
+  "authoritySessionId",
+  "caller",
+  "controls",
+  "eventUid",
+  "originalTransactionId",
+  "provenance",
+  "undoJournalId",
+  "writesAuthorityProtectedField",
+] as const;
+const STRUCTURE_HEALTH_DECIDE_DECISIONS: ReadonlySet<string> = new Set([
+  "snooze",
+  "confirm",
+  "dismiss",
+  "reopen",
+]);
+const STRUCTURE_HEALTH_DECIDE_IDENTIFIER_MAX_BYTES = 256;
+
+function requireStructureHealthDecidePayload(args: CommandArgs): CommandArgs {
+  const command = "narrative_structure_health_decide";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set<string>([
+    "projectId",
+    "findingId",
+    "expectedVersion",
+    "expectedLineage",
+    "decision",
+    "untilMs",
+    ...STRUCTURE_HEALTH_DECIDE_MAIN_BOUND_KEYS,
+  ]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  if (payload.origin !== "human" || payload.authorityRoute !== "human-direct") {
+    throw new Error(
+      `invalid authority route for command \`${command}\`: only human-direct writes are allowed`,
+    );
+  }
+  const projectId = requireNonEmptyString(payload, "projectId", command);
+  const findingId = requireString(payload, "findingId", command);
+  if (!/^[0-9a-f]{64}$/.test(findingId)) {
+    throw new Error(
+      `invalid args \`findingId\` for command \`${command}\`: expected 64 lowercase hex digits`,
+    );
+  }
+  const expectedVersion = requireNonNegativeSafeInteger(
+    payload,
+    "expectedVersion",
+    command,
+  );
+  const expectedLineage = requireNonEmptyString(
+    payload,
+    "expectedLineage",
+    command,
+  );
+  const decision = requireString(payload, "decision", command);
+  if (!STRUCTURE_HEALTH_DECIDE_DECISIONS.has(decision)) {
+    throw new Error(
+      `invalid args \`decision\` for command \`${command}\`: expected snooze|confirm|dismiss|reopen`,
+    );
+  }
+  const encoder = new TextEncoder();
+  for (const [key, value] of [
+    ["projectId", projectId],
+    ["expectedLineage", expectedLineage],
+  ] as const) {
+    if (
+      encoder.encode(value).length >
+      STRUCTURE_HEALTH_DECIDE_IDENTIFIER_MAX_BYTES
+    ) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: too long`,
+      );
+    }
+  }
+  const result: CommandArgs = {
+    projectId,
+    findingId,
+    expectedVersion,
+    expectedLineage,
+    decision,
+  };
+  if (decision === "snooze") {
+    const untilMs = requireSafeInteger(payload, "untilMs", command);
+    if (untilMs <= 0) {
+      throw new Error(
+        `invalid args \`untilMs\` for command \`${command}\`: expected a positive safe integer`,
+      );
+    }
+    result.untilMs = untilMs;
+  } else if (payload.untilMs !== undefined && payload.untilMs !== null) {
+    throw new Error(
+      `invalid args \`untilMs\` for command \`${command}\`: only snooze takes a deadline`,
+    );
+  }
+  return result;
+}
 
 function requireNarrativeMaintenanceAttentionSetPayload(
   args: CommandArgs,
@@ -13551,6 +13660,17 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
             "narrative_extraction_redo_commit",
           ),
         ),
+      ),
+  },
+  // Structure health: author decision
+  narrative_structure_health_decide: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeStructureHealthDecide,
+          "narrativeStructureHealthDecide",
+        )(requireStructureHealthDecidePayload(a)),
       ),
   },
   // Gate C2-T1: Attention typed writer / Maintenance Inbox read model

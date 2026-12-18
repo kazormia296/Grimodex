@@ -1245,3 +1245,35 @@ describe("router: the own-data-read classification only comes from Main", () => 
     expect(dbExecute.mock.calls[0]).toHaveLength(4);
   });
 });
+
+describe("structure health decision is unclassified and closed while restricted (A5)", () => {
+  it("routes to unclassified: refused while closed, allowed while open", () => {
+    const command = "narrative_structure_health_decide";
+    const decided = route(command, { payload: { origin: "human" } });
+    expect(decided).toBe("unclassified");
+    expect(
+      d2aRouteDecision(decided, {
+        restricted: true,
+        unavailable: false,
+        activating: false,
+        identityIssued: true,
+      }).allow,
+    ).toBe(false);
+    expect(
+      d2aRouteDecision(decided, {
+        restricted: false,
+        unavailable: true,
+        activating: false,
+        identityIssued: true,
+      }).allow,
+    ).toBe(false);
+    expect(
+      d2aRouteDecision(decided, {
+        restricted: false,
+        unavailable: false,
+        activating: false,
+        identityIssued: false,
+      }).allow,
+    ).toBe(true);
+  });
+});

@@ -760,6 +760,7 @@ pub fn list_active_health_findings(
     })
 }
 
+pub mod decision;
 pub mod listing;
 
 #[cfg(test)]
