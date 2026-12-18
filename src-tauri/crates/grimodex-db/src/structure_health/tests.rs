@@ -3637,7 +3637,7 @@ fn decide_the_current_decision_on_the_current_version_is_unchanged() -> Result<(
             version: version + 1
         }
     );
-    let before = db.with_conn(|conn| counters(conn))?;
+    let before = db.with_conn(counters)?;
     assert_eq!(
         decide_through_entry(
             &db,
@@ -3646,11 +3646,7 @@ fn decide_the_current_decision_on_the_current_version_is_unchanged() -> Result<(
         )??,
         DecideView::Unchanged
     );
-    assert_eq!(
-        db.with_conn(|conn| counters(conn))?,
-        before,
-        "unchanged writes nothing"
-    );
+    assert_eq!(db.with_conn(counters)?, before, "unchanged writes nothing");
     let stored = db.with_conn(|conn| Ok(detail(conn, &id, 200)?.finding.version))?;
     assert_eq!(stored, version + 1);
     Ok(())
@@ -3671,7 +3667,7 @@ fn decide_the_same_snooze_again_is_unchanged_and_a_new_deadline_applies() -> Res
             version: version + 1
         }
     );
-    let before = db.with_conn(|conn| counters(conn))?;
+    let before = db.with_conn(counters)?;
     assert_eq!(
         decide_through_entry(
             &db,
@@ -3680,11 +3676,7 @@ fn decide_the_same_snooze_again_is_unchanged_and_a_new_deadline_applies() -> Res
         )??,
         DecideView::Unchanged
     );
-    assert_eq!(
-        db.with_conn(|conn| counters(conn))?,
-        before,
-        "unchanged writes nothing"
-    );
+    assert_eq!(db.with_conn(counters)?, before, "unchanged writes nothing");
     assert_eq!(
         decide_through_entry(
             &db,
@@ -3713,7 +3705,7 @@ fn decide_repeated_on_the_old_version_is_stale_even_for_the_same_decision() -> R
             version: version + 1
         }
     );
-    let before = db.with_conn(|conn| counters(conn))?;
+    let before = db.with_conn(counters)?;
     // The same request again, and a different decision, both name the version that has moved.
     for decision in ["confirm", "dismiss"] {
         assert_eq!(
@@ -3726,11 +3718,7 @@ fn decide_repeated_on_the_old_version_is_stale_even_for_the_same_decision() -> R
             "{decision}"
         );
     }
-    assert_eq!(
-        db.with_conn(|conn| counters(conn))?,
-        before,
-        "stale writes nothing"
-    );
+    assert_eq!(db.with_conn(counters)?, before, "stale writes nothing");
     Ok(())
 }
 
@@ -3755,9 +3743,9 @@ fn decide_refuses_another_project_and_a_rotated_lineage_without_writing() -> Res
         )??,
         DecideView::Stale
     );
-    let rotated = db.with_conn(|conn| rotate_db_lineage(conn))?;
+    let rotated = db.with_conn(rotate_db_lineage)?;
     assert_ne!(rotated, lineage);
-    let before = db.with_conn(|conn| counters(conn))?;
+    let before = db.with_conn(counters)?;
     assert_eq!(
         decide_through_entry(
             &db,
@@ -3767,7 +3755,7 @@ fn decide_refuses_another_project_and_a_rotated_lineage_without_writing() -> Res
         DecideView::Stale,
         "the old lineage is stale after rotation"
     );
-    assert_eq!(db.with_conn(|conn| counters(conn))?, before);
+    assert_eq!(db.with_conn(counters)?, before);
     let stored = db.with_conn(|conn| Ok(detail(conn, &id, 200)?.finding))?;
     assert_eq!(stored.version, version);
     assert_eq!(stored.disposition, None);
@@ -3779,7 +3767,7 @@ fn decide_rejects_a_snooze_that_is_not_after_the_callers_clock_without_writing()
     let db = fixture()?;
     let (id, version) = record_present_generic(&db)?;
     let lineage = lineage_of(&db)?;
-    let before = db.with_conn(|conn| counters(conn))?;
+    let before = db.with_conn(counters)?;
     for until in [100, 99, 1] {
         let outcome = decide_through_entry(
             &db,
@@ -3794,7 +3782,7 @@ fn decide_rejects_a_snooze_that_is_not_after_the_callers_clock_without_writing()
             "until {until} is not after the clock"
         );
     }
-    assert_eq!(db.with_conn(|conn| counters(conn))?, before);
+    assert_eq!(db.with_conn(counters)?, before);
     Ok(())
 }
 
@@ -3804,7 +3792,7 @@ fn decide_checks_the_payload_before_any_write() -> Result<()> {
     let (id, version) = record_present_generic(&db)?;
     let lineage = lineage_of(&db)?;
     let hex_id = hex::encode(id);
-    let before = db.with_conn(|conn| counters(conn))?;
+    let before = db.with_conn(counters)?;
     let cases = [
         (
             "snooze without untilMs",
@@ -3882,11 +3870,7 @@ fn decide_checks_the_payload_before_any_write() -> Result<()> {
             "{name}"
         );
     }
-    assert_eq!(
-        db.with_conn(|conn| counters(conn))?,
-        before,
-        "no case writes"
-    );
+    assert_eq!(db.with_conn(counters)?, before, "no case writes");
     Ok(())
 }
 
@@ -4010,7 +3994,7 @@ fn decide_bounds_project_and_lineage_by_bytes_at_256() -> Result<()> {
     let db = fixture()?;
     let (id, version) = record_present_generic(&db)?;
     let lineage = lineage_of(&db)?;
-    let before = db.with_conn(|conn| counters(conn))?;
+    let before = db.with_conn(counters)?;
 
     assert!(matches!(
         decide_through_entry(
@@ -4028,7 +4012,7 @@ fn decide_bounds_project_and_lineage_by_bytes_at_256() -> Result<()> {
         )?,
         Err(DecideError::InvalidPayload)
     ));
-    assert_eq!(db.with_conn(|conn| counters(conn))?, before);
+    assert_eq!(db.with_conn(counters)?, before);
 
     assert_eq!(
         decide_through_entry(
