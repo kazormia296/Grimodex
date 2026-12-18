@@ -622,7 +622,7 @@ fn seed_locked_entry_approved(db: &Database) -> anyhow::Result<(String, String, 
             proposal_id: proposal_id.clone(),
             revision_id: revision_id.clone(),
             decision: "approved".to_string(),
-            decision_json: Some(json!({"actorKind": "ai"})),
+            decision_json: Some(json!({"actorKind": "human"})),
             created_by: Some("agent:planner".to_string()),
         },
     )?;
