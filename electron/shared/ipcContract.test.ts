@@ -8213,6 +8213,8 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "narrative_scope_project_default_read",
       "narrative_scope_project_default_update",
       "narrative_structure_health_decide",
+      "narrative_structure_health_detail",
+      "narrative_structure_health_list",
       "nir1_change_review_read",
       "nir1_entity_relation_approved_codex_filter",
       "nir1_entity_relation_revision_create",
@@ -15671,5 +15673,221 @@ describe("narrative_structure_health_decide の契約（A4・A6）", () => {
         decision: valid.decision,
       });
     }
+  });
+});
+
+describe("構造健全性の読み取り契約", () => {
+  it("一覧は許可したキーとlimit、カーソルの形を検査する", async () => {
+    const list = vi.fn(async () => JSON.stringify({ findings: [] }));
+    const backend = {
+      narrativeStructureHealthList: list,
+    } as unknown as NapiBackendLike;
+    const invalid: Array<[string, unknown, string]> = [
+      [
+        "unknown field",
+        { projectId: "project-a", limit: 50, extra: true },
+        "unknown field",
+      ],
+      [
+        "zero limit",
+        { projectId: "project-a", limit: 0 },
+        "expected an integer from 1 to 200",
+      ],
+      [
+        "large limit",
+        { projectId: "project-a", limit: 201 },
+        "expected an integer from 1 to 200",
+      ],
+      [
+        "fractional limit",
+        { projectId: "project-a", limit: 1.5 },
+        "expected a safe integer",
+      ],
+      [
+        "string limit",
+        { projectId: "project-a", limit: "50" },
+        "expected a number",
+      ],
+      [
+        "uppercase cursor",
+        { projectId: "project-a", limit: 50, after: "A".repeat(64) },
+        "expected 64 lowercase hex digits",
+      ],
+      [
+        "short cursor",
+        { projectId: "project-a", limit: 50, after: "a".repeat(63) },
+        "expected 64 lowercase hex digits",
+      ],
+      ["payload is null", null, "expected an object"],
+      ["payload is an array", [], "expected an object"],
+      [
+        "empty project id",
+        { projectId: "", limit: 50 },
+        "expected a non-empty string",
+      ],
+      ["number project id", { projectId: 1, limit: 50 }, "expected a string"],
+      [
+        "negative limit",
+        { projectId: "project-a", limit: -1 },
+        "expected an integer from 1 to 200",
+      ],
+      [
+        "NaN limit",
+        { projectId: "project-a", limit: Number.NaN },
+        "expected a number",
+      ],
+      [
+        "number cursor",
+        { projectId: "project-a", limit: 50, after: 1 },
+        "expected a string",
+      ],
+      [
+        "array cursor",
+        { projectId: "project-a", limit: 50, after: [] },
+        "expected a string",
+      ],
+      [
+        "cursor with a leading space",
+        { projectId: "project-a", limit: 50, after: ` ${"a".repeat(64)}` },
+        "expected 64 lowercase hex digits",
+      ],
+      [
+        "cursor with a trailing space",
+        { projectId: "project-a", limit: 50, after: `${"a".repeat(64)} ` },
+        "expected 64 lowercase hex digits",
+      ],
+      [
+        "cursor with a trailing newline",
+        { projectId: "project-a", limit: 50, after: `${"a".repeat(64)}\n` },
+        "expected 64 lowercase hex digits",
+      ],
+    ];
+    for (const [name, payload, message] of invalid) {
+      await expect(
+        NAPI_COMMANDS.narrative_structure_health_list.run(
+          backend,
+          { payload },
+          {} as never,
+        ),
+        name,
+      ).rejects.toThrow(message);
+    }
+    await expect(
+      NAPI_COMMANDS.narrative_structure_health_list.run(
+        backend,
+        {},
+        {} as never,
+      ),
+    ).rejects.toThrow("missing required key payload");
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it("一覧は有効な引数を一度だけNativeへ渡す", async () => {
+    const accepted = [
+      {
+        payload: { projectId: "project-a", limit: 1 },
+        native: { projectId: "project-a", limit: 1 },
+      },
+      {
+        payload: { projectId: "project-a", limit: 200, after: null },
+        native: { projectId: "project-a", limit: 200, after: null },
+      },
+      {
+        payload: {
+          projectId: "project-a",
+          limit: 50,
+          after: "b".repeat(64),
+        },
+        native: {
+          projectId: "project-a",
+          limit: 50,
+          after: "b".repeat(64),
+        },
+      },
+    ];
+    for (const { payload, native } of accepted) {
+      const list = vi.fn(async () => JSON.stringify({ findings: [] }));
+      const backend = {
+        narrativeStructureHealthList: list,
+      } as unknown as NapiBackendLike;
+      await expect(
+        NAPI_COMMANDS.narrative_structure_health_list.run(
+          backend,
+          { payload },
+          {} as never,
+        ),
+      ).resolves.toEqual({ findings: [] });
+      expect(list).toHaveBeenCalledTimes(1);
+      expect(list).toHaveBeenCalledWith(native);
+    }
+  });
+
+  it("詳細は許可したキーとfindingIdの形を検査する", async () => {
+    const detail = vi.fn(async () => "null");
+    const backend = {
+      narrativeStructureHealthDetail: detail,
+    } as unknown as NapiBackendLike;
+    const valid = { projectId: "project-a", findingId: "a".repeat(64) };
+    const invalid: Array<[string, unknown, string]> = [
+      ["unknown field", { ...valid, extra: true }, "unknown field"],
+      [
+        "uppercase finding id",
+        { ...valid, findingId: "A".repeat(64) },
+        "expected 64 lowercase hex digits",
+      ],
+      [
+        "short finding id",
+        { ...valid, findingId: "a".repeat(63) },
+        "expected 64 lowercase hex digits",
+      ],
+      ["payload is null", null, "expected an object"],
+      ["payload is an array", [], "expected an object"],
+      [
+        "empty project id",
+        { ...valid, projectId: "" },
+        "expected a non-empty string",
+      ],
+      ["number project id", { ...valid, projectId: 1 }, "expected a string"],
+      ["missing finding id", { projectId: "project-a" }, "expected a string"],
+      ["number finding id", { ...valid, findingId: 1 }, "expected a string"],
+    ];
+    for (const [name, payload, message] of invalid) {
+      await expect(
+        NAPI_COMMANDS.narrative_structure_health_detail.run(
+          backend,
+          { payload },
+          {} as never,
+        ),
+        name,
+      ).rejects.toThrow(message);
+    }
+    await expect(
+      NAPI_COMMANDS.narrative_structure_health_detail.run(
+        backend,
+        {},
+        {} as never,
+      ),
+    ).rejects.toThrow("missing required key payload");
+    expect(detail).not.toHaveBeenCalled();
+  });
+
+  it("詳細はnullを返し、有効な引数でNativeを一度呼ぶ", async () => {
+    const detail = vi.fn(async () => "null");
+    const backend = {
+      narrativeStructureHealthDetail: detail,
+    } as unknown as NapiBackendLike;
+    const payload = {
+      projectId: "project-a",
+      findingId: "a".repeat(64),
+    };
+    await expect(
+      NAPI_COMMANDS.narrative_structure_health_detail.run(
+        backend,
+        { payload },
+        {} as never,
+      ),
+    ).resolves.toBeNull();
+    expect(detail).toHaveBeenCalledTimes(1);
+    expect(detail).toHaveBeenCalledWith(payload);
   });
 });

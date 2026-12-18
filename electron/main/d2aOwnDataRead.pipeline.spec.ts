@@ -752,6 +752,22 @@ function readCalls(ws: Workspace): ReadCall[] {
       args: { projectId: ws.projectId, eventId: OWN_APPLIED_EVENT_ID },
     },
     {
+      // 構造の健全性の一覧（DR-M3-70）。作者本人の作品内の読み取り。制限中も開いた時と同じ値が返り、
+      // 書込みは起きない。
+      name: "structure health list",
+      cmd: "narrative_structure_health_list",
+      args: { payload: { projectId: ws.projectId, limit: 50 } },
+    },
+    {
+      // 存在しない注意の詳細は null（DR-M3-70）。制限中も同じ値が返る。
+      name: "structure health detail (missing finding)",
+      cmd: "narrative_structure_health_detail",
+      args: {
+        payload: { projectId: ws.projectId, findingId: "0".repeat(64) },
+      },
+      expectValue: null,
+    },
+    {
       name: "audit verify",
       cmd: "ai_audit_verify",
       args: { expectedWorkspacePath: ws.path, projectId: ws.projectId },
