@@ -1680,6 +1680,9 @@ export interface NapiBackendLike {
   narrativeExtractionRedoCommit(payload: unknown): Promise<string>;
   // Structure health: author decision
   narrativeStructureHealthDecide?(payload: unknown): Promise<string>;
+  // Structure health: author reads
+  narrativeStructureHealthList?(payload: unknown): Promise<string>;
+  narrativeStructureHealthDetail?(payload: unknown): Promise<string>;
   // Gate C2-T1: Attention typed writer / Maintenance Inbox read model
   narrativeMaintenanceAttentionSet?(payload: unknown): Promise<string>;
   narrativeMaintenanceAttentionClear?(payload: unknown): Promise<string>;
@@ -2466,6 +2469,60 @@ function requireStructureHealthDecidePayload(args: CommandArgs): CommandArgs {
     );
   }
   return result;
+}
+
+function requireStructureHealthListPayload(args: CommandArgs): CommandArgs {
+  const command = "narrative_structure_health_list";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId", "limit", "after"]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const projectId = requireNonEmptyString(payload, "projectId", command);
+  const limit = requireSafeInteger(payload, "limit", command);
+  if (limit < 1 || limit > 200) {
+    throw new Error(
+      `invalid args \`limit\` for command \`${command}\`: expected an integer from 1 to 200`,
+    );
+  }
+  const result: CommandArgs = { projectId, limit };
+  if (payload.after !== undefined && payload.after !== null) {
+    const after = requireString(payload, "after", command);
+    if (!/^[0-9a-f]{64}$/.test(after)) {
+      throw new Error(
+        `invalid args \`after\` for command \`${command}\`: expected 64 lowercase hex digits`,
+      );
+    }
+    result.after = after;
+  } else if (payload.after === null) {
+    result.after = null;
+  }
+  return result;
+}
+
+function requireStructureHealthDetailPayload(args: CommandArgs): CommandArgs {
+  const command = "narrative_structure_health_detail";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId", "findingId"]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const projectId = requireNonEmptyString(payload, "projectId", command);
+  const findingId = requireString(payload, "findingId", command);
+  if (!/^[0-9a-f]{64}$/.test(findingId)) {
+    throw new Error(
+      `invalid args \`findingId\` for command \`${command}\`: expected 64 lowercase hex digits`,
+    );
+  }
+  return { projectId, findingId };
 }
 
 function requireNarrativeMaintenanceAttentionSetPayload(
@@ -13671,6 +13728,27 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.narrativeStructureHealthDecide,
           "narrativeStructureHealthDecide",
         )(requireStructureHealthDecidePayload(a)),
+      ),
+  },
+  /** unrecorded_count：読める項目が2つ以上ある表記のうち、まだ有効な注意の記録が無いものの数。読み取りの時に数え、保存しない。注意の一覧（findings）の件数とは別。 */
+  narrative_structure_health_list: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeStructureHealthList,
+          "narrativeStructureHealthList",
+        )(requireStructureHealthListPayload(a)),
+      ),
+  },
+  narrative_structure_health_detail: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeStructureHealthDetail,
+          "narrativeStructureHealthDetail",
+        )(requireStructureHealthDetailPayload(a)),
       ),
   },
   // Gate C2-T1: Attention typed writer / Maintenance Inbox read model
