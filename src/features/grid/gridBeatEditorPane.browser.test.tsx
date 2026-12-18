@@ -3082,6 +3082,9 @@ describe.each(["追加", "編集"])("Grid %s", (mode) => {
       expect(ai().status).toBe(status);
       await view.refused();
       await rejectAi();
+      // 却下の遅延フォーカス（次のフレーム）が、追加欄の mount より先に済むように待つ。
+      if (status === "diffShown")
+        await new Promise<void>((r) => requestAnimationFrame(() => r()));
       expect(view.field()).toBeNull();
       await view.edit();
       expectClean();
