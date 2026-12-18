@@ -3,13 +3,14 @@ import type {
   LegacyRunRecording,
 } from "./ipc.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MASTRA_AGENT_TOOL_ALLOWLIST } from "./mastra/agentRuntime.js";
 import { readFileSync } from "node:fs";
 import { getSchema } from "@tiptap/core";
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
-import { IPC } from "../shared/ipcContract.js";
+import { IPC, NAPI_COMMANDS } from "../shared/ipcContract.js";
 import { readSceneEditWrites } from "./sceneEditWrites.js";
 import { AGENT_APPROVAL_GET_COMMAND } from "../shared/agentApprovalChannel.js";
 import type { AgentApprovalIpcWiring } from "./agentApprovalIpc.js";
@@ -9476,5 +9477,118 @@ describe("get_model_capability_snapshot（PR-C2、読み取り専用の typed IP
     } finally {
       temp.cleanup();
     }
+  });
+});
+
+describe("structure health decision: human-direct route only (A1)", () => {
+  const command = "narrative_structure_health_decide";
+  const fields = {
+    projectId: "project-a",
+    findingId: "0".repeat(64),
+    expectedVersion: 3,
+    expectedLineage: "lineage-a",
+    decision: "confirm",
+  };
+
+  it("binds only origin human to human-direct and refuses every other origin", () => {
+    const human = bindRendererAuthorityForIpc(
+      command,
+      { payload: { ...fields, origin: "human" } },
+      719,
+    ).payload as Record<string, unknown>;
+    expect(human.authorityRoute).toBe("human-direct");
+    expect(human.origin).toBe("human");
+
+    for (const origin of [
+      "ai-apply",
+      "import",
+      "undo",
+      "redo",
+      "restore",
+      "migration",
+      "",
+      undefined,
+    ]) {
+      const refused = bindRendererAuthorityForIpc(
+        command,
+        { payload: { ...fields, origin } },
+        719,
+      ).payload as Record<string, unknown>;
+      expect(refused.authorityRoute, `origin ${String(origin)}`).toBe("");
+    }
+  });
+
+  it("does not take a route the renderer names for itself", () => {
+    const forged = bindRendererAuthorityForIpc(
+      command,
+      {
+        payload: {
+          ...fields,
+          origin: "ai-apply",
+          authorityRoute: "human-direct",
+        },
+      },
+      719,
+    ).payload as Record<string, unknown>;
+    expect(forged.authorityRoute).toBe("");
+  });
+
+  it("is in no AI tool command and no AI tool allowlist", () => {
+    const agentCommands = Object.values(AGENT_TOOL_COMMANDS).map(
+      (definition) => definition.command,
+    );
+    expect(agentCommands).not.toContain(command);
+    const allowlist: readonly string[] = MASTRA_AGENT_TOOL_ALLOWLIST;
+    expect(allowlist).not.toContain(command);
+    expect(allowlist.some((name) => name.includes("structure_health"))).toBe(
+      false,
+    );
+    for (const toolName of allowlist) {
+      const mapped = AGENT_TOOL_COMMANDS[toolName]?.command;
+      expect(mapped, toolName).not.toBe(command);
+    }
+  });
+});
+
+describe("structure health decision: what Native receives after Main binds (A4·A6)", () => {
+  it("hands Native only the six decision fields, not the keys Main binds", async () => {
+    const command = "narrative_structure_health_decide";
+    const decide = vi.fn(async () => JSON.stringify({ outcome: "stale" }));
+    const backend = {
+      narrativeStructureHealthDecide: decide,
+    } as unknown as NapiBackendLike;
+    const bound = bindRendererAuthorityForIpc(
+      command,
+      {
+        payload: {
+          origin: "human",
+          projectId: "project-a",
+          findingId: "a".repeat(64),
+          expectedVersion: 3,
+          expectedLineage: "lineage-a",
+          decision: "snooze",
+          untilMs: 1_000_000,
+        },
+      },
+      719,
+    );
+    // Main adds keys such as the authority route and the journal id: the binding is not a copy.
+    expect(Object.keys(bound.payload as object).length).toBeGreaterThan(7);
+
+    await expect(
+      NAPI_COMMANDS.narrative_structure_health_decide.run(
+        backend,
+        bound,
+        {} as never,
+      ),
+    ).resolves.toEqual({ outcome: "stale" });
+    expect(decide).toHaveBeenCalledWith({
+      projectId: "project-a",
+      findingId: "a".repeat(64),
+      expectedVersion: 3,
+      expectedLineage: "lineage-a",
+      decision: "snooze",
+      untilMs: 1_000_000,
+    });
   });
 });

@@ -8212,6 +8212,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "narrative_scene_scope_update",
       "narrative_scope_project_default_read",
       "narrative_scope_project_default_update",
+      "narrative_structure_health_decide",
       "nir1_change_review_read",
       "nir1_entity_relation_approved_codex_filter",
       "nir1_entity_relation_revision_create",
@@ -15478,5 +15479,98 @@ describe("resolveRequiredAiKeyAndSettings is shared, not copied (MP-3b, DR-MP3-1
       resolveRequiredAiKeyAndSettings(backend, {}, { backend, shell: {} }, "c"),
     ).rejects.toThrow("IPC_SECRETS_UNAVAILABLE");
     expect(settingsReads).toHaveLength(1);
+  });
+});
+
+describe("narrative_structure_health_decide の契約（A4・A6）", () => {
+  const valid = {
+    origin: "human",
+    authorityRoute: "human-direct",
+    projectId: "project-a",
+    findingId: "a".repeat(64),
+    expectedVersion: 3,
+    expectedLineage: "lineage-a",
+    decision: "confirm",
+  };
+
+  it("Native へは判断の 6 項目だけを渡す", async () => {
+    const decide = vi.fn(async () => JSON.stringify({ outcome: "stale" }));
+    const backend = {
+      narrativeStructureHealthDecide: decide,
+    } as unknown as NapiBackendLike;
+    await expect(
+      NAPI_COMMANDS.narrative_structure_health_decide.run(
+        backend,
+        { payload: valid },
+        {} as never,
+      ),
+    ).resolves.toEqual({ outcome: "stale" });
+    expect(decide).toHaveBeenCalledWith({
+      projectId: "project-a",
+      findingId: "a".repeat(64),
+      expectedVersion: 3,
+      expectedLineage: "lineage-a",
+      decision: "confirm",
+    });
+  });
+
+  it("snooze は未来の期限（正の安全な整数）を渡す", async () => {
+    const decide = vi.fn(async () =>
+      JSON.stringify({ outcome: "applied", version: 4 }),
+    );
+    const backend = {
+      narrativeStructureHealthDecide: decide,
+    } as unknown as NapiBackendLike;
+    await expect(
+      NAPI_COMMANDS.narrative_structure_health_decide.run(
+        backend,
+        { payload: { ...valid, decision: "snooze", untilMs: 1_000 } },
+        {} as never,
+      ),
+    ).resolves.toEqual({ outcome: "applied", version: 4 });
+    expect(decide).toHaveBeenCalledWith(
+      expect.objectContaining({ decision: "snooze", untilMs: 1_000 }),
+    );
+  });
+
+  it("人の経路以外と、形の違う payload は拒み、Native を呼ばない", async () => {
+    const decide = vi.fn(async () => "{}");
+    const backend = {
+      narrativeStructureHealthDecide: decide,
+    } as unknown as NapiBackendLike;
+    const refused: Array<[string, Record<string, unknown>]> = [
+      ["ai origin", { ...valid, origin: "ai-apply" }],
+      ["route not human-direct", { ...valid, authorityRoute: "" }],
+      ["unknown field", { ...valid, extra: 1 }],
+      ["uppercase finding id", { ...valid, findingId: "A".repeat(64) }],
+      ["short finding id", { ...valid, findingId: "a".repeat(63) }],
+      ["unknown decision", { ...valid, decision: "delete" }],
+      ["negative version", { ...valid, expectedVersion: -1 }],
+      ["fractional version", { ...valid, expectedVersion: 1.5 }],
+      ["empty project", { ...valid, projectId: "" }],
+      ["oversized lineage", { ...valid, expectedLineage: "l".repeat(257) }],
+      ["confirm with a deadline", { ...valid, untilMs: 1_000 }],
+      ["snooze without a deadline", { ...valid, decision: "snooze" }],
+      ["snooze with zero", { ...valid, decision: "snooze", untilMs: 0 }],
+      [
+        "snooze with a fraction",
+        { ...valid, decision: "snooze", untilMs: 1.5 },
+      ],
+      [
+        "snooze past the safe range",
+        { ...valid, decision: "snooze", untilMs: Number.MAX_SAFE_INTEGER + 1 },
+      ],
+    ];
+    for (const [name, payload] of refused) {
+      await expect(
+        NAPI_COMMANDS.narrative_structure_health_decide.run(
+          backend,
+          { payload },
+          {} as never,
+        ),
+        name,
+      ).rejects.toThrow();
+    }
+    expect(decide).not.toHaveBeenCalled();
   });
 });
