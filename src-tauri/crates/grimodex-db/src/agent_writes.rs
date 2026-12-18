@@ -4097,6 +4097,14 @@ fn agent_codex_create_internal(
                 )?;
                 anyhow::ensure!(!exists, "Codex entry '{entry_id}' version conflict during journal restore");
             }
+            if !replay {
+                if let Some(aliases) = aliases.as_deref() {
+                    ensure_alias_storage_shape("aliases", aliases)?;
+                }
+                if let Some(excluded_aliases) = excluded_aliases.as_deref() {
+                    ensure_alias_storage_shape("excludedAliases", excluded_aliases)?;
+                }
+            }
             check_surfaces = true;
             let mut created = apply_codex_entry_create_in_tx(
                 conn,
@@ -25480,15 +25488,139 @@ pub(crate) mod tests {
         }
     }
 
+    /// 変更の記録の無い行を生の INSERT で置く。作成の経路は通らない。
+    fn insert_legacy_codex_row(
+        db: &Database,
+        project_id: &str,
+        entry_id: &str,
+        name: &str,
+        aliases: Option<&str>,
+        excluded_aliases: Option<&str>,
+    ) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_entries
+                 (id, project_id, type, name, aliases, excluded_aliases, summary, content, version)
+                 VALUES (?1, ?2, 'character', ?3, ?4, ?5, '', '{}', 1)",
+                rusqlite::params![entry_id, project_id, name, aliases, excluded_aliases],
+            )?;
+            Ok(())
+        })
+        .expect("insert legacy codex row");
+    }
+
+    #[test]
+    fn codex_create_rejects_malformed_aliases_without_writing() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let entry_id = "codex-create-bad-aliases";
+        let mut malformed = tracked_codex_create_payload(&project_id, entry_id, "Before", 6);
+        malformed.aliases = Some("{".to_string());
+
+        let error = agent_codex_create_impl(&db, malformed)
+            .expect_err("malformed aliases must be rejected");
+        assert_eq!(error.to_string(), "aliases must be a JSON array of strings");
+        assert_eq!(table_count(&db, "codex_entries"), 0);
+        assert_eq!(table_count(&db, "undo_journal"), 0);
+        assert_eq!(table_count(&db, "change_events"), 0);
+
+        // 同じ request_id で正しい値を送り直すと作成できる（拒否の取引は記録を残さない）。
+        let valid = tracked_codex_create_payload(&project_id, entry_id, "Before", 6);
+        agent_codex_create_impl(&db, valid).expect("retry with a valid array");
+        db.with_conn(|conn| {
+            let aliases: String = conn.query_row(
+                "SELECT aliases FROM codex_entries WHERE id = ?1",
+                [entry_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(aliases, r#"["Before"]"#);
+            Ok(())
+        })
+        .expect("read the retried create");
+    }
+
+    #[test]
+    fn codex_create_rejects_malformed_excluded_aliases_without_writing() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let entry_id = "codex-create-bad-excluded";
+        let mut malformed = tracked_codex_create_payload(&project_id, entry_id, "Before", 6);
+        malformed.excluded_aliases = Some("{".to_string());
+
+        let error = agent_codex_create_impl(&db, malformed)
+            .expect_err("malformed excluded aliases must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "excludedAliases must be a JSON array of strings"
+        );
+        assert_eq!(table_count(&db, "codex_entries"), 0);
+        assert_eq!(table_count(&db, "undo_journal"), 0);
+        assert_eq!(table_count(&db, "change_events"), 0);
+    }
+
+    #[test]
+    fn renderer_codex_create_rejects_malformed_aliases_without_writing() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let payload = AgentCodexCreatePayload {
+            request_id: None,
+            entry_id: Some("renderer-codex-bad-aliases".to_string()),
+            project_id: project_id.clone(),
+            session_id: "renderer-session".to_string(),
+            surface: Some("manual".to_string()),
+            type_slug: "character".to_string(),
+            name: "Alice".to_string(),
+            summary: None,
+            content: None,
+            aliases: Some("{".to_string()),
+            excluded_aliases: None,
+            readings: None,
+            tags_cache: None,
+            parent_id: None,
+            source_chat_message_id: None,
+            model: None,
+            chat_message_id: None,
+            trace_id: None,
+            authorship_spans: vec![],
+        };
+        let context =
+            renderer_agent_context("renderer-create-bad-request", "renderer-create-bad-event");
+
+        let error = renderer_codex_create_impl(&db, payload, context)
+            .expect_err("malformed aliases must be rejected from the renderer path");
+        assert_eq!(error.to_string(), "aliases must be a JSON array of strings");
+        assert_eq!(table_count(&db, "codex_entries"), 0);
+        assert_eq!(table_count(&db, "undo_journal"), 0);
+        assert_eq!(table_count(&db, "change_events"), 0);
+    }
+
+    #[test]
+    fn codex_create_accepts_empty_and_array_aliases() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let mut blank = tracked_codex_create_payload(&project_id, "codex-blank", "Blank", 5);
+        blank.aliases = Some(String::new());
+        blank.excluded_aliases = Some("  ".to_string());
+        agent_codex_create_impl(&db, blank).expect("blank aliases are accepted");
+        let array = tracked_codex_create_payload(&project_id, "codex-array", "Array", 5);
+        agent_codex_create_impl(&db, array).expect("array aliases are accepted");
+        assert_eq!(table_count(&db, "codex_entries"), 2);
+    }
+
     #[test]
     fn codex_alias_shape_on_update_checks_only_changed_values() {
         let db = test_db();
         let project_id = insert_project(&db);
         let entry_id = "codex-alias-shape";
-        // 壊れた保存値は作成で入れる（直接の更新は変更の通知の連続性を切る）。
-        let mut malformed = tracked_codex_create_payload(&project_id, entry_id, "Before", 6);
-        malformed.aliases = Some("{".to_string());
-        agent_codex_create_impl(&db, malformed).expect("create with malformed stored aliases");
+        // 変更の記録の無い行を直接置く。
+        insert_legacy_codex_row(
+            &db,
+            &project_id,
+            entry_id,
+            "Before",
+            Some("{"),
+            Some(r#"["not-Before"]"#),
+        );
 
         let renamed = agent_codex_update_impl(
             &db,
@@ -25573,10 +25705,15 @@ pub(crate) mod tests {
         let db = test_db();
         let project_id = insert_project(&db);
         let entry_id = "codex-alias-shape-history";
-        // 壊れた保存値は作成で入れる（直接の更新は変更の通知の連続性を切る）。
-        let mut malformed = tracked_codex_create_payload(&project_id, entry_id, "Before", 6);
-        malformed.aliases = Some("{".to_string());
-        agent_codex_create_impl(&db, malformed)?;
+        // 変更の記録の無い行を直接置く。
+        insert_legacy_codex_row(
+            &db,
+            &project_id,
+            entry_id,
+            "Before",
+            Some("{"),
+            Some(r#"["not-Before"]"#),
+        );
 
         let mut update =
             alias_shape_update_payload(&project_id, entry_id, 1, None, Some(r#"["Ali"]"#), None);
@@ -25663,12 +25800,16 @@ pub(crate) mod tests {
         })
         .expect("read the rejected update's row");
 
-        // 壊れた保存値は作成で入れる（直接の更新は変更の通知の連続性を切る）。
+        // 変更の記録の無い行を直接置く。
         let stored_id = "codex-excluded-alias-shape-stored";
-        let mut malformed = tracked_codex_create_payload(&project_id, stored_id, "Clear", 6);
-        malformed.excluded_aliases = Some("{".to_string());
-        agent_codex_create_impl(&db, malformed)
-            .expect("create with malformed stored excluded aliases");
+        insert_legacy_codex_row(
+            &db,
+            &project_id,
+            stored_id,
+            "Clear",
+            Some(r#"["Clear"]"#),
+            Some("{"),
+        );
 
         let cleared = agent_codex_update_impl(
             &db,
@@ -25693,10 +25834,15 @@ pub(crate) mod tests {
         let db = test_db();
         let project_id = insert_project(&db);
         let entry_id = "codex-excluded-alias-shape-same";
-        // 壊れた保存値は作成で入れる（直接の更新は変更の通知の連続性を切る）。
-        let mut malformed = tracked_codex_create_payload(&project_id, entry_id, "Before", 6);
-        malformed.excluded_aliases = Some("{".to_string());
-        agent_codex_create_impl(&db, malformed)?;
+        // 変更の記録の無い行を直接置く。
+        insert_legacy_codex_row(
+            &db,
+            &project_id,
+            entry_id,
+            "Before",
+            Some(r#"["Before"]"#),
+            Some("{"),
+        );
 
         let updated = agent_codex_update_impl(
             &db,
