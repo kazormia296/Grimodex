@@ -614,7 +614,7 @@ fn seed_locked_entry_approved(db: &Database) -> anyhow::Result<(String, String, 
         .as_str()
         .expect("revision id")
         .to_string();
-    narrative_extraction::narrative_extraction_append_decision(
+    narrative_extraction::narrative_extraction_append_human_decision(
         db,
         AppendDecisionPayload {
             run_id: run_id.to_string(),
@@ -622,7 +622,7 @@ fn seed_locked_entry_approved(db: &Database) -> anyhow::Result<(String, String, 
             proposal_id: proposal_id.clone(),
             revision_id: revision_id.clone(),
             decision: "approved".to_string(),
-            decision_json: Some(json!({"actorKind": "ai"})),
+            decision_json: Some(json!({"actorKind": "human"})),
             created_by: Some("agent:planner".to_string()),
         },
     )?;
@@ -1577,7 +1577,7 @@ fn semantic_retraction_appends_compensation_and_preserves_prior_history() -> any
         .as_str()
         .expect("retraction revision id")
         .to_string();
-    narrative_extraction::narrative_extraction_append_decision(
+    narrative_extraction::narrative_extraction_append_human_decision(
         &db,
         AppendDecisionPayload {
             run_id: run_id_2.to_string(),
