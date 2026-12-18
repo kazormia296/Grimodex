@@ -698,6 +698,18 @@ fn build_retraction_prepare(
 #[test]
 fn review_only_blocks_prepare() {
     let db = migrated_db();
+    let before = load_narrative_runtime_policy_from_db(&db).expect("load");
+    set_narrative_runtime_policy(
+        &db,
+        SetNarrativeRuntimePolicyInput {
+            expected_version: before.version,
+            runtime_mode: "review-only".into(),
+            maintenance_enabled: false,
+            generic_import_enabled: false,
+            background_ai_enabled: false,
+        },
+    )
+    .expect("set review-only");
     let (run_id, set_id, proposal_id, revision_id) = seed_one_approved(&db);
     let err = narrative_extraction::narrative_extraction_prepare_commit(
         &db,

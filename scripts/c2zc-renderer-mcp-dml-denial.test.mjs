@@ -95,7 +95,7 @@ test("DML representative row is production-reachable before C2-ZC cutover", asyn
   ]);
   assert.match(
     migration,
-    /ensure_narrative_runtime_policy_row\(&conn\)/,
+    /ensure_narrative_runtime_policy_row_for_migration\(\s*&conn,/,
     "normal workspace migration must seed the policy singleton",
   );
   assert.match(

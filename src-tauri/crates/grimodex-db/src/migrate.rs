@@ -2879,7 +2879,11 @@ impl Database {
 
         // SCHEMA 4: Native-owned Narrative runtime policy (Release Gate B Foundation).
         // Must exist before the marker advances so renderer cannot own authority.
-        crate::narrative_runtime_policy::ensure_narrative_runtime_policy_row(&conn)?;
+        // The row's initial mode follows the user_version this open started from:
+        // workspaces that predate the policy table start at manual-apply.
+        crate::narrative_runtime_policy::ensure_narrative_runtime_policy_row_for_migration(
+            &conn, current,
+        )?;
         // Narrative Extraction persistence (Run / Proposal / Apply).
         // Mirrors src/db/schema.ts and the ensure_test_schema shape in
         // narrative_extraction/repository.rs, plus Apply／Provenance tables.
