@@ -39,11 +39,25 @@ describe("取り込んだ時との違いの欄", () => {
     expect(screen.queryByTestId("chronicle-change-since")).toBeNull();
   });
 
-  it("題が変わったら、取り込んだ時と今の題を出す", async () => {
+  it("題が変わったら、取り込んだ時と今の題を出し、日時は比べないと 1 行で示す", async () => {
     vi.mocked(invoke).mockResolvedValue(titleChanged("旧題", "新題"));
     render(<ChronicleRecordComparison eventId="e1" laneOptions={LANES} />);
     expect(await screen.findByText("取り込んだ時：旧題")).toBeTruthy();
     expect(screen.getByText("今：新題")).toBeTruthy();
+    expect(screen.getByText("日時は、この画面では比べません")).toBeTruthy();
+  });
+
+  it("違いが日時だけの時は、比較欄も日時の 1 行も出さない", async () => {
+    vi.mocked(invoke).mockResolvedValue({
+      title: { status: "same", value: "題" },
+      date: { status: "changed", then: {}, now: {} },
+      participantIds: { status: "same", value: [] },
+      sceneIds: { status: "same", value: [] },
+    });
+    render(<ChronicleRecordComparison eventId="e1" laneOptions={LANES} />);
+    await act(async () => {});
+    expect(screen.queryByTestId("chronicle-change-since")).toBeNull();
+    expect(screen.queryByText("日時は、この画面では比べません")).toBeNull();
   });
 
   it("読めなかった時は、違いが無いとせず、読み込めなかったことを出す", async () => {

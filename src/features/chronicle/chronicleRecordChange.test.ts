@@ -16,6 +16,8 @@ const LOOKUP = {
   scenes: new Map([["s1", "第一場"]]),
 };
 
+const DATE_NOT_COMPARED = { field: "date", kind: "notCompared" } as const;
+
 function comparison(
   overrides: Partial<ChronicleEventRecordComparison> = {},
 ): ChronicleEventRecordComparison {
@@ -33,24 +35,28 @@ describe("取り込み記録の比較から違いの行を作る", () => {
     expect(buildChangeRows(comparison(), LOOKUP)).toEqual([]);
   });
 
-  it("題が変わったら、取り込んだ時と今の題を行にする", () => {
+  it("題が変わったら、取り込んだ時と今の題を行にし、日時の 1 行を続ける", () => {
     const rows = buildChangeRows(
       comparison({ title: { status: "changed", then: "旧題", now: "新題" } }),
       LOOKUP,
     );
     expect(rows).toEqual([
       { field: "title", kind: "changed", then: "旧題", now: "新題" },
+      DATE_NOT_COMPARED,
     ]);
   });
 
-  it("記録に当時の名前が無い題は、比べずに「当時の名前が無い」の行にする", () => {
+  it("記録に当時の名前が無い題は、比べずに「当時の名前が無い」の行にし、日時の 1 行を続ける", () => {
     const rows = buildChangeRows(
       comparison({
         title: { status: "notComparable", reason: "noTitleInRecord" },
       }),
       LOOKUP,
     );
-    expect(rows).toEqual([{ field: "title", kind: "noName" }]);
+    expect(rows).toEqual([
+      { field: "title", kind: "noName" },
+      DATE_NOT_COMPARED,
+    ]);
   });
 
   it("ほかの理由で比べられない項目は、その項目だけ行にし、ほかの違いは表示する", () => {
@@ -63,6 +69,7 @@ describe("取り込み記録の比較から違いの行を作る", () => {
     );
     expect(rows).toEqual([
       { field: "title", kind: "notEnough" },
+      DATE_NOT_COMPARED,
       {
         field: "scenes",
         kind: "changed",
@@ -84,6 +91,7 @@ describe("取り込み記録の比較から違いの行を作る", () => {
       LOOKUP,
     );
     expect(rows).toEqual([
+      DATE_NOT_COMPARED,
       {
         field: "participants",
         kind: "changed",
@@ -93,7 +101,22 @@ describe("取り込み記録の比較から違いの行を作る", () => {
     ]);
   });
 
-  it("日時は、この欄では行にしない", () => {
+  it("日時の 1 行は、題と参加レーンの間に置く", () => {
+    const rows = buildChangeRows(
+      comparison({
+        title: { status: "changed", then: "旧題", now: "新題" },
+        participantIds: { status: "changed", then: [], now: ["c1"] },
+      }),
+      LOOKUP,
+    );
+    expect(rows.map((row) => row.field)).toEqual([
+      "title",
+      "date",
+      "participants",
+    ]);
+  });
+
+  it("日時だけが違う時は、違いの行を作らない（日時の 1 行も出さない）", () => {
     const rows = buildChangeRows(
       comparison({ date: { status: "changed", then: {}, now: {} } }),
       LOOKUP,

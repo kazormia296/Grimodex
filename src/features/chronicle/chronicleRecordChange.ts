@@ -13,7 +13,7 @@ export type ItemComparison<T> =
   | { status: "changed"; then: T; now: T }
   | { status: "notComparable"; reason: NotComparableReason };
 
-// date は暦の識別が契約に無いため、この欄では読まない（日時の欄は統合の判断を待つ）。
+// date は暦の識別が読み取りの契約に無いため、この欄では比べない（画面には「比べません」の 1 行だけを出す）。
 export interface ChronicleEventRecordComparison {
   title: ItemComparison<string>;
   date: ItemComparison<unknown>;
@@ -36,6 +36,7 @@ export type ChangeRow =
   | { field: "title"; kind: "changed"; then: string; now: string }
   | { field: "title"; kind: "noName" }
   | { field: "title" | "participants" | "scenes"; kind: "notEnough" }
+  | { field: "date"; kind: "notCompared" }
   | {
       field: "participants" | "scenes";
       kind: "changed";
@@ -74,35 +75,36 @@ function idRow(
 
 /**
  * 違いのある項目だけを行にする。同じ項目は出さず、比べられない項目はその項目だけ行にする。
- * 題は、記録に当時の名前が無い時だけ別の行にし、比べない。日時は、この関数では行にしない。
+ * 題は、記録に当時の名前が無い時だけ別の行にし、比べない。
+ * 日時は比べない。違いの行が 1 つでもある時だけ、題と参加レーンの間に「比べません」の 1 行を置く
+ * （違いが無い出来事には、比較欄自体を出さないため）。
  */
 export function buildChangeRows(
   comparison: ChronicleEventRecordComparison,
   lookup: ChangeNameLookup,
 ): ChangeRow[] {
-  const rows: ChangeRow[] = [];
+  const titleRows: ChangeRow[] = [];
   const title = comparison.title;
   if (title.status === "changed") {
-    rows.push({
+    titleRows.push({
       field: "title",
       kind: "changed",
       then: title.then,
       now: title.now,
     });
   } else if (title.status === "notComparable") {
-    rows.push(
+    titleRows.push(
       title.reason === "noTitleInRecord"
         ? { field: "title", kind: "noName" }
         : { field: "title", kind: "notEnough" },
     );
   }
-  for (const row of [
+  const idRows = [
     idRow("participants", comparison.participantIds, lookup.lanes),
     idRow("scenes", comparison.sceneIds, lookup.scenes),
-  ]) {
-    if (row !== null) rows.push(row);
-  }
-  return rows;
+  ].filter((row): row is ChangeRow => row !== null);
+  if (titleRows.length === 0 && idRows.length === 0) return [];
+  return [...titleRows, { field: "date", kind: "notCompared" }, ...idRows];
 }
 
 const COMMAND = "chronicle_event_record_comparison";

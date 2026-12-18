@@ -99,7 +99,9 @@ export function ChangeSinceView({
   failed?: boolean;
 }) {
   const { t } = useTranslation();
-  const showsNames = !failed && rows.some((row) => row.field !== "title");
+  const showsNames =
+    !failed &&
+    rows.some((row) => row.field === "participants" || row.field === "scenes");
   return (
     <section
       data-testid="chronicle-change-since"
@@ -129,6 +131,13 @@ export function ChangeSinceView({
 
 function ChangeRowView({ row }: { row: ChangeRow }) {
   const { t } = useTranslation();
+  if (row.kind === "notCompared") {
+    return (
+      <li className="min-w-0 break-words">
+        <span>{t("chronicle.changeSince.dateNotCompared")}</span>
+      </li>
+    );
+  }
   if (row.kind === "notEnough") {
     return (
       <li className="flex min-w-0 flex-col gap-0.5">

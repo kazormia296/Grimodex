@@ -18,6 +18,7 @@ const JA = {
   none: "なし",
   listSeparator: "、",
   loadFailed: "取り込んだ時の記録を読み込めませんでした。",
+  dateNotCompared: "日時は、この画面では比べません",
 } as const;
 
 const EN = {
@@ -38,6 +39,7 @@ const EN = {
   none: "None",
   listSeparator: ", ",
   loadFailed: "Couldn’t load the event as it was when added.",
+  dateNotCompared: "Dates and times are not compared on this screen.",
 } satisfies Record<keyof typeof JA, string>;
 
 export const CHANGE_SINCE_LABELS = { ja: JA, en: EN } as const;
