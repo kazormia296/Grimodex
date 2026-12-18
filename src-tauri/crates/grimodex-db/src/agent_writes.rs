@@ -25485,15 +25485,10 @@ pub(crate) mod tests {
         let db = test_db();
         let project_id = insert_project(&db);
         let entry_id = "codex-alias-shape";
-        tracked_codex_create(&db, &project_id, entry_id, "Before", 6);
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE codex_entries SET aliases = '{' WHERE id = ?1 AND project_id = ?2",
-                rusqlite::params![entry_id, project_id],
-            )?;
-            Ok(())
-        })
-        .expect("seed malformed stored aliases");
+        // 壊れた保存値は作成で入れる（直接の更新は変更の通知の連続性を切る）。
+        let mut malformed = tracked_codex_create_payload(&project_id, entry_id, "Before", 6);
+        malformed.aliases = Some("{".to_string());
+        agent_codex_create_impl(&db, malformed).expect("create with malformed stored aliases");
 
         let renamed = agent_codex_update_impl(
             &db,
@@ -25578,14 +25573,10 @@ pub(crate) mod tests {
         let db = test_db();
         let project_id = insert_project(&db);
         let entry_id = "codex-alias-shape-history";
-        tracked_codex_create(&db, &project_id, entry_id, "Before", 6);
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE codex_entries SET aliases = '{' WHERE id = ?1 AND project_id = ?2",
-                rusqlite::params![entry_id, project_id],
-            )?;
-            Ok(())
-        })?;
+        // 壊れた保存値は作成で入れる（直接の更新は変更の通知の連続性を切る）。
+        let mut malformed = tracked_codex_create_payload(&project_id, entry_id, "Before", 6);
+        malformed.aliases = Some("{".to_string());
+        agent_codex_create_impl(&db, malformed)?;
 
         let mut update =
             alias_shape_update_payload(&project_id, entry_id, 1, None, Some(r#"["Ali"]"#), None);
@@ -25667,26 +25658,28 @@ pub(crate) mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             assert_eq!(version, 1);
-            assert_eq!(excluded_aliases, None);
-            conn.execute(
-                "UPDATE codex_entries SET excluded_aliases = '{'
-                  WHERE id = ?1 AND project_id = ?2",
-                rusqlite::params![entry_id, project_id],
-            )?;
+            assert_eq!(excluded_aliases.as_deref(), Some(r#"["not-Before"]"#));
             Ok(())
         })
-        .expect("seed malformed stored excluded aliases");
+        .expect("read the rejected update's row");
+
+        // 壊れた保存値は作成で入れる（直接の更新は変更の通知の連続性を切る）。
+        let stored_id = "codex-excluded-alias-shape-stored";
+        let mut malformed = tracked_codex_create_payload(&project_id, stored_id, "Clear", 6);
+        malformed.excluded_aliases = Some("{".to_string());
+        agent_codex_create_impl(&db, malformed)
+            .expect("create with malformed stored excluded aliases");
 
         let cleared = agent_codex_update_impl(
             &db,
-            alias_shape_update_payload(&project_id, entry_id, 1, None, None, Some("")),
+            alias_shape_update_payload(&project_id, stored_id, 1, None, None, Some("")),
         )
         .expect("empty excluded aliases clear the malformed stored value");
         assert_eq!(cleared["version"], 2);
         db.with_conn(|conn| {
             let excluded_aliases: Option<String> = conn.query_row(
                 "SELECT excluded_aliases FROM codex_entries WHERE id = ?1 AND project_id = ?2",
-                rusqlite::params![entry_id, project_id],
+                rusqlite::params![stored_id, project_id],
                 |row| row.get(0),
             )?;
             assert_eq!(excluded_aliases, None);
@@ -25700,14 +25693,10 @@ pub(crate) mod tests {
         let db = test_db();
         let project_id = insert_project(&db);
         let entry_id = "codex-excluded-alias-shape-same";
-        tracked_codex_create(&db, &project_id, entry_id, "Before", 6);
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE codex_entries SET excluded_aliases = '{' WHERE id = ?1 AND project_id = ?2",
-                rusqlite::params![entry_id, project_id],
-            )?;
-            Ok(())
-        })?;
+        // 壊れた保存値は作成で入れる（直接の更新は変更の通知の連続性を切る）。
+        let mut malformed = tracked_codex_create_payload(&project_id, entry_id, "Before", 6);
+        malformed.excluded_aliases = Some("{".to_string());
+        agent_codex_create_impl(&db, malformed)?;
 
         let updated = agent_codex_update_impl(
             &db,
