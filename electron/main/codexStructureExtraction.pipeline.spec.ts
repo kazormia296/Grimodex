@@ -453,7 +453,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     );
     expect(decisions.map((row) => row.decision)).toContain("approved");
 
-    // --- 取り込み（作者が manual-apply を選んだ状態。既定は review-only）---
+    // --- 取り込み（作者が manual-apply を選んだ状態）---
     const policy = ok<Record<string, unknown> & { version: number }>(
       await route("narrative_runtime_policy_get", {}),
     );
