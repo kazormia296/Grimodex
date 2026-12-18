@@ -231,8 +231,8 @@ describe("Chronicle bulk approve (BAO/1)", () => {
       });
     const state = useChronicleExtractionStore.getState;
 
-    it("sends the 4097 available applied revisions in two batches, then reads once", async () => {
-      const available = Array.from({ length: 4097 }, (_, i) =>
+    it("sends the 201 available applied revisions in two batches, then reads once", async () => {
+      const available = Array.from({ length: 201 }, (_, i) =>
         applied(String(i)),
       );
       state().setProjection(
@@ -244,7 +244,7 @@ describe("Chronicle bulk approve (BAO/1)", () => {
           { ...applied("absent"), redecide: null },
         ]),
       );
-      expect(selectChronicleReapprovalCount(state())).toBe(4097);
+      expect(selectChronicleReapprovalCount(state())).toBe(201);
       const targets = available.map(({ proposalId, revisionId }) => ({
         proposalId,
         revisionId,
@@ -267,15 +267,15 @@ describe("Chronicle bulk approve (BAO/1)", () => {
         ),
       );
       expect(await reapproveChronicleProposals()).toEqual({
-        approved: 4097,
+        approved: 201,
         skipped: [],
         failed: [],
         stopped: false,
         refreshed: true,
       });
       expect(reapproveMock.mock.calls).toEqual([
-        [{ projectId: "project-a", targets: targets.slice(0, 4096) }],
-        [{ projectId: "project-a", targets: targets.slice(4096) }],
+        [{ projectId: "project-a", targets: targets.slice(0, 200) }],
+        [{ projectId: "project-a", targets: targets.slice(200) }],
       ]);
       expect(getRunReviewBundleMock).toHaveBeenCalledTimes(1);
     });

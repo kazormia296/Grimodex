@@ -28232,7 +28232,7 @@ export async function createBrowserMock(
       projectId.trim() !== projectId ||
       !Array.isArray(payload.targets) ||
       payload.targets.length < 1 ||
-      payload.targets.length > 4096
+      payload.targets.length > 200
     ) {
       throw new Error(command + ": invalid payload");
     }
