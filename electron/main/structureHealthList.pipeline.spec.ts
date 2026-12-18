@@ -1,6 +1,7 @@
 /**
  * 構造健全性の一覧と詳細の読み取りを、実 main の経路と実物の Native addon で通す。
  */
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -138,14 +139,77 @@ async function openFreshWorkspace(): Promise<{
   return { route, projectId: await openSampleWorkspace(route) };
 }
 
+type Finding = {
+  findingId: string;
+  kind: string;
+  subjectKind: string;
+  subjectId: string | null;
+  otherRuleId: string | null;
+  state: string;
+  version: number;
+  disposition: string | null;
+  snoozedUntilMs: number | null;
+  relatedEntryIds: string[];
+};
+
 type HealthList = {
   lineage: string;
   uncheckedEntryCount: number;
   relatedComplete: boolean;
   unrecordedCount: number;
-  findings: unknown[];
+  findings: Finding[];
   nextCursor: string | null;
 };
+
+type HealthDetail = {
+  lineage: string;
+  relatedComplete: boolean;
+  finding: Finding;
+  history: { version: number; changeKind: string; changedAtMs: number }[];
+};
+
+/** The FindingView keys on the wire (camelCase, none skipped). */
+const FINDING_KEYS = [
+  "disposition",
+  "findingId",
+  "kind",
+  "otherRuleId",
+  "relatedEntryIds",
+  "snoozedUntilMs",
+  "state",
+  "subjectId",
+  "subjectKind",
+  "version",
+];
+
+const SESSION_ID = "structure-health-list-pipeline";
+
+/** One human Codex entry, written through the real router with the canonical fields. */
+async function createCharacter(
+  route: Route,
+  projectId: string,
+  entryId: string,
+  name: string,
+): Promise<void> {
+  const requestId = randomUUID();
+  ok(
+    await route("codex_create", {
+      payload: {
+        projectId,
+        sessionId: SESSION_ID,
+        requestId,
+        eventUid: requestId,
+        origin: "human",
+        entryId,
+        typeSlug: "character",
+        name,
+        surface: "manual",
+        authorshipSpans: [],
+        canonicalPayload: { type: "character", name, parentId: null },
+      },
+    }),
+  );
+}
 
 describe("構造健全性の読み取り", () => {
   it("一覧と詳細の結果を実main経路で確認する", async () => {
@@ -176,5 +240,53 @@ describe("構造健全性の読み取り", () => {
       }),
     );
     expect(detail).toBeNull();
+  });
+
+  it("同じ名前の人物 2 件の注意を、一覧と詳細で実main経路から確認する", async () => {
+    const { route, projectId } = await openFreshWorkspace();
+    await createCharacter(route, projectId, "entry-same-name-a", "同名の人物");
+    await createCharacter(route, projectId, "entry-same-name-b", "同名の人物");
+
+    const listing = ok<HealthList>(
+      await route("narrative_structure_health_list", {
+        payload: { projectId, limit: 50 },
+      }),
+    );
+    const finding = listing.findings.find((item) =>
+      item.relatedEntryIds.includes("entry-same-name-a"),
+    );
+    if (!finding) throw new Error("the same-name entries recorded no finding");
+    expect(Object.keys(finding).sort()).toEqual([...FINDING_KEYS].sort());
+    expect(finding.relatedEntryIds).toEqual([
+      "entry-same-name-a",
+      "entry-same-name-b",
+    ]);
+
+    const detail = ok<HealthDetail>(
+      await route("narrative_structure_health_detail", {
+        payload: { projectId, findingId: finding.findingId },
+      }),
+    );
+    expect(Object.keys(detail).sort()).toEqual([
+      "finding",
+      "history",
+      "lineage",
+      "relatedComplete",
+    ]);
+    expect(detail.lineage).toEqual(expect.any(String));
+    expect(detail.relatedComplete).toEqual(expect.any(Boolean));
+    expect(Object.keys(detail.finding).sort()).toEqual(
+      [...FINDING_KEYS].sort(),
+    );
+    expect(detail.finding.findingId).toBe(finding.findingId);
+    expect(detail.history.length).toBeGreaterThan(0);
+    for (const entry of detail.history) {
+      expect(Object.keys(entry).sort()).toEqual([
+        "changeKind",
+        "changedAtMs",
+        "version",
+      ]);
+    }
+    expect(detail.history.map((entry) => entry.changeKind)).toContain("opened");
   });
 });

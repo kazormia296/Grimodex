@@ -15682,7 +15682,7 @@ describe("構造健全性の読み取り契約", () => {
     const backend = {
       narrativeStructureHealthList: list,
     } as unknown as NapiBackendLike;
-    const invalid: Array<[string, Record<string, unknown>, string]> = [
+    const invalid: Array<[string, unknown, string]> = [
       [
         "unknown field",
         { projectId: "project-a", limit: 50, extra: true },
@@ -15718,6 +15718,49 @@ describe("構造健全性の読み取り契約", () => {
         { projectId: "project-a", limit: 50, after: "a".repeat(63) },
         "expected 64 lowercase hex digits",
       ],
+      ["payload is null", null, "expected an object"],
+      ["payload is an array", [], "expected an object"],
+      [
+        "empty project id",
+        { projectId: "", limit: 50 },
+        "expected a non-empty string",
+      ],
+      ["number project id", { projectId: 1, limit: 50 }, "expected a string"],
+      [
+        "negative limit",
+        { projectId: "project-a", limit: -1 },
+        "expected an integer from 1 to 200",
+      ],
+      [
+        "NaN limit",
+        { projectId: "project-a", limit: Number.NaN },
+        "expected a number",
+      ],
+      [
+        "number cursor",
+        { projectId: "project-a", limit: 50, after: 1 },
+        "expected a string",
+      ],
+      [
+        "array cursor",
+        { projectId: "project-a", limit: 50, after: [] },
+        "expected a string",
+      ],
+      [
+        "cursor with a leading space",
+        { projectId: "project-a", limit: 50, after: ` ${"a".repeat(64)}` },
+        "expected 64 lowercase hex digits",
+      ],
+      [
+        "cursor with a trailing space",
+        { projectId: "project-a", limit: 50, after: `${"a".repeat(64)} ` },
+        "expected 64 lowercase hex digits",
+      ],
+      [
+        "cursor with a trailing newline",
+        { projectId: "project-a", limit: 50, after: `${"a".repeat(64)}\n` },
+        "expected 64 lowercase hex digits",
+      ],
     ];
     for (const [name, payload, message] of invalid) {
       await expect(
@@ -15729,6 +15772,13 @@ describe("構造健全性の読み取り契約", () => {
         name,
       ).rejects.toThrow(message);
     }
+    await expect(
+      NAPI_COMMANDS.narrative_structure_health_list.run(
+        backend,
+        {},
+        {} as never,
+      ),
+    ).rejects.toThrow("missing required key payload");
     expect(list).not.toHaveBeenCalled();
   });
 
@@ -15778,7 +15828,7 @@ describe("構造健全性の読み取り契約", () => {
       narrativeStructureHealthDetail: detail,
     } as unknown as NapiBackendLike;
     const valid = { projectId: "project-a", findingId: "a".repeat(64) };
-    const invalid: Array<[string, Record<string, unknown>, string]> = [
+    const invalid: Array<[string, unknown, string]> = [
       ["unknown field", { ...valid, extra: true }, "unknown field"],
       [
         "uppercase finding id",
@@ -15790,6 +15840,16 @@ describe("構造健全性の読み取り契約", () => {
         { ...valid, findingId: "a".repeat(63) },
         "expected 64 lowercase hex digits",
       ],
+      ["payload is null", null, "expected an object"],
+      ["payload is an array", [], "expected an object"],
+      [
+        "empty project id",
+        { ...valid, projectId: "" },
+        "expected a non-empty string",
+      ],
+      ["number project id", { ...valid, projectId: 1 }, "expected a string"],
+      ["missing finding id", { projectId: "project-a" }, "expected a string"],
+      ["number finding id", { ...valid, findingId: 1 }, "expected a string"],
     ];
     for (const [name, payload, message] of invalid) {
       await expect(
@@ -15801,6 +15861,13 @@ describe("構造健全性の読み取り契約", () => {
         name,
       ).rejects.toThrow(message);
     }
+    await expect(
+      NAPI_COMMANDS.narrative_structure_health_detail.run(
+        backend,
+        {},
+        {} as never,
+      ),
+    ).rejects.toThrow("missing required key payload");
     expect(detail).not.toHaveBeenCalled();
   });
 

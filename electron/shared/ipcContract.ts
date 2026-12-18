@@ -13730,7 +13730,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         )(requireStructureHealthDecidePayload(a)),
       ),
   },
-  /** unrecorded_count：読める項目が2つ以上ある表記のうち、まだ有効な注意の記録が無いものの数。読み取りの時に数え、保存しない。注意の一覧（findings）の件数とは別。 */
+  /** unrecordedCount：読める項目が2つ以上ある表記のうち、まだ有効な注意の記録が無いものの数。読み取りの時に数え、保存しない。注意の一覧（findings）の件数とは別。 */
   narrative_structure_health_list: {
     run: async (b, a) =>
       parseWire(
