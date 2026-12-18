@@ -1011,6 +1011,8 @@ export function useEditorPaneDocumentLoad({
 
   useEffect(() => {
     if (workspaceSwitch) {
+      // Native の遷移は確定を解除し、終えた後に読み直す。
+      if (workspaceSwitch === "native") committed.current = false;
       // ローカルの静止中は lease が入力を止める。
       if (
         committed.current &&

@@ -313,15 +313,21 @@ async function renderLifecycle(
   });
 }
 
-it("切替の描画を同じ編集器の Ready で終えると、読み直さず表示だけを終え、取消と履歴を保つ", async () => {
-  const { editor, load, checkRefusal } = await accepted();
+it("切替の描画を同じ編集器の Ready で終えても、native の切替は読み直し、取消の監視と編集履歴を引き継がない", async () => {
+  const { editor, load, container } = await accepted();
+  const revert = vi.spyOn(sceneBody, "revertProseStageWithSceneBody");
   const pane = editor.view.dom.closest("[data-editor-document-loading]");
   await renderLifecycle(2, "transition", "current");
   expect(pane).toHaveAttribute("data-editor-document-loading", "true");
   await renderLifecycle(3, "ready", "current");
-  expect(pane).toHaveAttribute("data-editor-document-loading", "false");
-  expect(load.mock.calls.length).toBe(0);
-  await checkRefusal();
+  await waitFor(() =>
+    expect(pane).toHaveAttribute("data-editor-document-loading", "false"),
+  );
+  expect(load).toHaveBeenCalledOnce();
+  expect(editorIn(container)).toBe(editor);
+  expect(editor.can().undo()).toBe(false);
+  await flush();
+  expect(revert).not.toHaveBeenCalled();
 });
 
 it("切替の描画を別の作業場の Ready で終えると、起動画面へ移り、編集器は作り直される", async () => {
