@@ -554,7 +554,7 @@ export function ChronicleExtractDialog({
         toast.info(
           t(
             "chronicle.extract.noticePendingReview",
-            "前の組の提案が{{count}}件残っています。提案は消えません。新しい組の提案をすべて取り込むか拒否すると、前の組に戻れます。承認済みで秘密の印を外した提案は、取り込まなくても関連場面に使われることがあります。",
+            "前の組に、取り込みや拒否がまだの提案が{{count}}件あります。前の組の提案は、この組とは別にそのまま保存されています。承認済みで秘密の印を外した提案は、取り込まなくても関連する過去シーンに使われることがあります。",
             { count: pendingCount },
           ),
         );
