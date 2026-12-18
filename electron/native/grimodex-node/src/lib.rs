@@ -11233,6 +11233,27 @@ impl Backend {
         .await
     }
 
+    /// 年表の出来事の取り込み記録と今の出来事を比べる（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
+    /// 読み取り取引の中で比べ、書き込みの経路を持たない。結果が無い時は null を返す。
+    #[napi]
+    pub async fn chronicle_event_record_comparison(
+        &self,
+        project_id: String,
+        event_id: String,
+    ) -> Result<String> {
+        use grimodex_db::narrative_extraction::chronicle_event_origin as origin;
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                let comparison = db.with_read_transaction(|conn| {
+                    Ok(origin::chronicle_event_record_comparison(conn, &project_id, &event_id)?)
+                })?;
+                Ok(serde_json::to_string(&comparison)?)
+            })
+        })
+        .await
+    }
+
     #[napi]
     pub async fn event_set_participants(&self, payload: serde_json::Value) -> Result<String> {
         let state = Arc::clone(&self.state);
