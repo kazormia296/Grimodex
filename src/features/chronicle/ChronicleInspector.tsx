@@ -1,13 +1,6 @@
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { ChronicleRecordComparisonSlot } from "./ChronicleRecordComparisonSlot";
 import {
   Trash2,
   AlertTriangle,
@@ -51,13 +44,6 @@ import type {
 // narrow（＝インスペクタ幅が狭い）ときに下部アクションのラベルを畳んでアイコンのみに
 // する。アクション行を `@container` にして各ラベル span に付ける（Tailwind v4 CQ・調整可）。
 const ACTION_COLLAPSE = "@max-[360px]:hidden";
-
-// 取り込んだ時との違いの欄は、文言と一緒に遅延 chunk にする（起動時の JS と辞書を増やさない）。
-const ChronicleRecordComparison = lazy(() =>
-  import("./ChronicleRecordComparison").then((m) => ({
-    default: m.ChronicleRecordComparison,
-  })),
-);
 
 export interface ChronicleInspectorProps {
   event: EventRow;
@@ -438,6 +424,12 @@ export function ChronicleInspector({
     (e) => e.id !== event.id && !causeIds.includes(e.id),
   );
   const lc = laneColorFor(event.primaryCodexId);
+  // 比較欄を読み直す目印。保存が確定して題・参加レーン・参照シーンが変わった時だけ変わる（打鍵中の下書きは含まない）。
+  const comparisonRevision = JSON.stringify([
+    event.title,
+    participantIds,
+    linkedSceneIds,
+  ]);
 
   return (
     <div
@@ -547,15 +539,13 @@ export function ChronicleInspector({
             </Banner>
           )}
 
-          {!isScene && (
-            <Suspense fallback={null}>
-              <ChronicleRecordComparison
-                eventId={event.id}
-                laneOptions={laneOptions}
-                scenes={scenes}
-              />
-            </Suspense>
-          )}
+          <ChronicleRecordComparisonSlot
+            isScene={isScene}
+            eventId={event.id}
+            revision={comparisonRevision}
+            laneOptions={laneOptions}
+            scenes={scenes}
+          />
 
           {/* 横幅があれば2カラムに流すカードグリッド（間延び解消） */}
           <div

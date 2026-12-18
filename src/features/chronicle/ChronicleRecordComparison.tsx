@@ -21,6 +21,8 @@ type LoadState =
 
 export interface ChronicleRecordComparisonProps {
   eventId: string;
+  /** 保存が確定して出来事が変わるたびに変わる値。打鍵中の下書きでは変えず、変わった時だけ読み直す。 */
+  revision: string;
   laneOptions: readonly { id: string; name: string }[];
   scenes?: readonly { id: string; title: string }[];
 }
@@ -34,15 +36,18 @@ const FIELD_LABEL_KEYS = {
 /**
  * 詳細欄の「取り込んだ時との違い」（読み取り専用）。
  * 取り込み記録が無い出来事（null）と、違いが無い出来事には何も出さない。読めなかった時は、
- * 違いが無いとは示さず、読み込めなかったことを示す。出来事を切り替えた後の遅い応答は捨てる。
+ * 違いが無いとは示さず、読み込めなかったことを示す。出来事や版が変わった後の遅い応答は使わない。
  */
 export function ChronicleRecordComparison({
   eventId,
+  revision,
   laneOptions,
   scenes = [],
 }: ChronicleRecordComparisonProps) {
+  const { t } = useTranslation();
   const projectId = useProjectStore((s) => s.currentProjectId);
-  const key = projectId ? `${projectId}\n${eventId}` : null;
+  // 版（revision）が変わると key も変わり、読み直す。key の一致しない応答は使わない。
+  const key = projectId ? `${projectId}\n${eventId}\n${revision}` : null;
   const [loaded, setLoaded] = useState<{
     key: string;
     state: LoadState;
@@ -70,19 +75,23 @@ export function ChronicleRecordComparison({
     };
   }, [key, projectId, eventId]);
 
+  const untitledScene = t("chronicle.untitledScene");
   const lookup = useMemo<ChangeNameLookup>(
     () => ({
       lanes: new Map<string, string>(
         laneOptions.map((lane): [string, string] => [lane.id, lane.name]),
       ),
       scenes: new Map<string, string>(
-        scenes.map((scene): [string, string] => [scene.id, scene.title]),
+        scenes.map((scene): [string, string] => [
+          scene.id,
+          scene.title.trim() === "" ? untitledScene : scene.title,
+        ]),
       ),
     }),
-    [laneOptions, scenes],
+    [laneOptions, scenes, untitledScene],
   );
 
-  // 出来事を切り替えた直後は、前の出来事の結果を出さない（key が一致する結果だけを使う）。
+  // 出来事や版が変わった直後は、前の結果を出さない（key が一致する結果だけを使う）。
   const state = loaded !== null && loaded.key === key ? loaded.state : null;
   if (state === null || state.kind === "idle") return null;
   if (state.kind === "failed") return <ChangeSinceView failed />;
@@ -112,7 +121,9 @@ export function ChangeSinceView({
         {t("chronicle.changeSince.intro")}
       </p>
       {failed ? (
-        <p className="mt-2">{t("chronicle.changeSince.loadFailed")}</p>
+        <p role="status" className="mt-2">
+          {t("chronicle.changeSince.loadFailed")}
+        </p>
       ) : (
         <ul className="mt-2 flex flex-col gap-2">
           {rows.map((row, index) => (
@@ -155,18 +166,19 @@ function ChangeRowView({ row }: { row: ChangeRow }) {
     );
   }
   if (row.field === "title") {
+    const untitledEvent = t("chronicle.untitled");
     return (
       <li className="flex min-w-0 flex-col gap-0.5">
         <span className="font-medium">{t(FIELD_LABEL_KEYS.title)}</span>
         <span className="break-words">
           {t("chronicle.changeSince.whenAdded", {
-            value: row.then,
+            value: row.then.trim() === "" ? untitledEvent : row.then,
             interpolation: { escapeValue: false },
           })}
         </span>
         <span className="break-words">
           {t("chronicle.changeSince.now", {
-            value: row.now,
+            value: row.now.trim() === "" ? untitledEvent : row.now,
             interpolation: { escapeValue: false },
           })}
         </span>
@@ -214,7 +226,12 @@ function SideLines({
         </span>
       ) : null}
       {side.unknown > 0 ? (
-        <span>{t(unknownKey, { number: side.unknown })}</span>
+        <span className="break-words">
+          {t(valueKey, {
+            value: t(unknownKey, { number: side.unknown }),
+            interpolation: { escapeValue: false },
+          })}
+        </span>
       ) : null}
     </>
   );

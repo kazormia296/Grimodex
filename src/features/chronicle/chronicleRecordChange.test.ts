@@ -30,6 +30,13 @@ function comparison(
   };
 }
 
+const VALID = {
+  title: { status: "same", value: "題" },
+  date: { status: "same", value: null },
+  participantIds: { status: "same", value: ["c1"] },
+  sceneIds: { status: "same", value: [] },
+};
+
 describe("取り込み記録の比較から違いの行を作る", () => {
   it("4 項目とも同じなら行を作らない", () => {
     expect(buildChangeRows(comparison(), LOOKUP)).toEqual([]);
@@ -101,7 +108,7 @@ describe("取り込み記録の比較から違いの行を作る", () => {
     ]);
   });
 
-  it("日時の 1 行は、題と参加レーンの間に置く", () => {
+  it("日時の 1 行は、題の行の後、参加レーンの行の前に置く", () => {
     const rows = buildChangeRows(
       comparison({
         title: { status: "changed", then: "旧題", now: "新題" },
@@ -141,8 +148,49 @@ describe("取り込み記録の読み取り", () => {
     });
   });
 
-  it("形が合わない戻り値は投げる（呼び手は読めなかった扱いにする）", async () => {
-    vi.mocked(invoke).mockResolvedValue({ title: "題" });
+  it("正しい形の応答は、そのまま返す", async () => {
+    vi.mocked(invoke).mockResolvedValue(VALID);
+    await expect(
+      readChronicleEventRecordComparison("p1", "e1"),
+    ).resolves.toEqual(VALID);
+  });
+
+  it.each([
+    [
+      "changed の題に now が無い",
+      { ...VALID, title: { status: "changed", then: "旧" } },
+    ],
+    [
+      "same の題が文字列でない",
+      { ...VALID, title: { status: "same", value: 1 } },
+    ],
+    [
+      "changed の参加者の番号に文字列でないものがある",
+      {
+        ...VALID,
+        participantIds: { status: "changed", then: ["c1", 2], now: [] },
+      },
+    ],
+    [
+      "same の参照シーンが配列でない",
+      { ...VALID, sceneIds: { status: "same", value: "s1" } },
+    ],
+    [
+      "notComparable の理由が文字列でない",
+      { ...VALID, sceneIds: { status: "notComparable" } },
+    ],
+    ["未知の状態", { ...VALID, title: { status: "unknown", value: "題" } }],
+    ["配列の応答", []],
+    [
+      "日時の項目が無い",
+      {
+        title: VALID.title,
+        participantIds: VALID.participantIds,
+        sceneIds: VALID.sceneIds,
+      },
+    ],
+  ])("%s は形が合わないものとして投げる", async (_label, value) => {
+    vi.mocked(invoke).mockResolvedValue(value);
     await expect(
       readChronicleEventRecordComparison("p1", "e1"),
     ).rejects.toThrow("unexpected shape");

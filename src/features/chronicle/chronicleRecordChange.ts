@@ -1,6 +1,6 @@
 import { invoke } from "@/lib/tauri";
 
-// 取り込み記録との比較（U8 の chronicle_event_record_comparison の戻り値）。形は Rust の serde の形に合わせる。
+// 取り込み記録との比較の読み取り（chronicle_event_record_comparison）の戻り値。形は Rust 側の serde の形に合わせる。
 export type NotComparableReason =
   | "noRecord"
   | "ambiguousRecord"
@@ -76,8 +76,8 @@ function idRow(
 /**
  * 違いのある項目だけを行にする。同じ項目は出さず、比べられない項目はその項目だけ行にする。
  * 題は、記録に当時の名前が無い時だけ別の行にし、比べない。
- * 日時は比べない。違いの行が 1 つでもある時だけ、題と参加レーンの間に「比べません」の 1 行を置く
- * （違いが無い出来事には、比較欄自体を出さないため）。
+ * 日時は比べない。違いの行が 1 つでもある時だけ、題の行の後、参加レーンと参照シーンの行の前に
+ * 「比べません」の 1 行を置く（違いが無い出来事には、比較欄自体を出さないため）。
  */
 export function buildChangeRows(
   comparison: ChronicleEventRecordComparison,
@@ -109,16 +109,48 @@ export function buildChangeRows(
 
 const COMMAND = "chronicle_event_record_comparison";
 
-function isItem(value: unknown): value is { status: string } {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as { status?: unknown }).status === "string"
-  );
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isText(value: unknown): boolean {
+  return typeof value === "string";
+}
+
+function isIdList(value: unknown): boolean {
+  return Array.isArray(value) && value.every((id) => typeof id === "string");
+}
+
+function anyValue(): boolean {
+  return true;
+}
+
+// 1 項目の形。same は value を、changed は then と now を、notComparable は文字列の reason を持つ。
+function isItemShape(
+  item: unknown,
+  isValue: (value: unknown) => boolean,
+): boolean {
+  if (!isRecord(item)) return false;
+  switch (item.status) {
+    case "same":
+      return "value" in item && isValue(item.value);
+    case "changed":
+      return (
+        "then" in item &&
+        "now" in item &&
+        isValue(item.then) &&
+        isValue(item.now)
+      );
+    case "notComparable":
+      return typeof item.reason === "string";
+    default:
+      return false;
+  }
 }
 
 /**
  * 読み取り専用。取り込み記録が無い出来事は null を返す。形が合わない戻り値は投げ、呼び手は読めなかった扱いにする。
+ * date は比べないため、中身の形は見ず、状態と両側の有無だけを確かめる。
  */
 export async function readChronicleEventRecordComparison(
   projectId: string,
@@ -126,17 +158,14 @@ export async function readChronicleEventRecordComparison(
 ): Promise<ChronicleEventRecordComparison | null> {
   const value = await invoke<unknown>(COMMAND, { projectId, eventId });
   if (value === null) return null;
-  if (typeof value !== "object" || value === null) {
-    throw new Error("chronicle_event_record_comparison: unexpected shape");
-  }
-  const fields = value as Record<string, unknown>;
   if (
-    !isItem(fields.title) ||
-    !isItem(fields.date) ||
-    !isItem(fields.participantIds) ||
-    !isItem(fields.sceneIds)
+    !isRecord(value) ||
+    !isItemShape(value.title, isText) ||
+    !isItemShape(value.date, anyValue) ||
+    !isItemShape(value.participantIds, isIdList) ||
+    !isItemShape(value.sceneIds, isIdList)
   ) {
     throw new Error("chronicle_event_record_comparison: unexpected shape");
   }
-  return value as ChronicleEventRecordComparison;
+  return value as unknown as ChronicleEventRecordComparison;
 }
