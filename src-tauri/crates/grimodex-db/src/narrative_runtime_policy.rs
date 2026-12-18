@@ -504,6 +504,8 @@ pub fn require_manual_apply_authority_in_tx(
 }
 
 /// Validate every application against Runtime Policy + DB Decision authority.
+/// The latest decision of each application must be a human approval of the
+/// current revision.
 pub fn validate_narrative_apply_authority_in_tx(
     conn: &Connection,
     proposal_set_id: &str,
@@ -601,15 +603,21 @@ pub fn validate_narrative_apply_authority_in_tx(
         }
 
         let decision = conn.query_row(
-            "SELECT decision, revision_id
+            "SELECT decision, revision_id, actor_kind
                FROM narrative_proposal_decisions
               WHERE proposal_id = ?1
               ORDER BY created_at DESC, rowid DESC
               LIMIT 1",
             [proposal_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
         );
-        let (decision, decision_revision_id) = decision.map_err(|_| {
+        let (decision, decision_revision_id, decision_actor_kind) = decision.map_err(|_| {
             deny(
                 NARRATIVE_APPROVAL_REQUIRED,
                 "no decision exists for proposal",
@@ -626,6 +634,12 @@ pub fn validate_narrative_apply_authority_in_tx(
             return Err(deny(
                 NARRATIVE_APPROVAL_REQUIRED,
                 "decision does not match current proposal revision",
+            ));
+        }
+        if decision_actor_kind != "human" {
+            return Err(deny(
+                NARRATIVE_APPROVAL_REQUIRED,
+                "latest approval must be made by a human",
             ));
         }
     }
@@ -886,6 +900,177 @@ mod tests {
             Ok(())
         })
         .expect("conn");
+    }
+
+    fn set_manual_apply_for_approval_tests(db: &Database) {
+        let before = load_narrative_runtime_policy_from_db(db).expect("load");
+        set_narrative_runtime_policy(
+            db,
+            SetNarrativeRuntimePolicyInput {
+                expected_version: before.version,
+                runtime_mode: "manual-apply".into(),
+                maintenance_enabled: false,
+                generic_import_enabled: false,
+                background_ai_enabled: false,
+            },
+        )
+        .expect("set");
+    }
+
+    /// One proposal whose current revision is `rev-1`, with the given
+    /// decisions inserted in order as `(id, decision, actor_kind, actor_id,
+    /// created_at)`.
+    fn seed_approval_decisions(
+        conn: &Connection,
+        decisions: &[(&str, &str, &str, &str, &str)],
+    ) -> anyhow::Result<()> {
+        conn.execute(
+            "INSERT INTO projects (id, title) VALUES ('p1', 'Project')",
+            [],
+        )?;
+        conn.execute_batch(
+            "INSERT INTO narrative_proposal_sets (
+                id, run_id, project_id, set_kind, status, summary_json,
+                created_at, updated_at, version
+             ) VALUES (
+                'ps-1', 'run-1', 'p1', 'test', 'draft', '{}',
+                '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0
+             );
+             INSERT INTO narrative_proposals (
+                id, proposal_set_id, proposal_key, kind, status, payload_json,
+                current_revision_id, created_at, updated_at
+             ) VALUES (
+                'prop-1', 'ps-1', 'key-1', 'test.op', 'approved', '{}',
+                'rev-1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+             );
+             INSERT INTO narrative_proposal_revisions (
+                id, proposal_id, revision_number, payload_json, created_at, created_by
+             ) VALUES (
+                'rev-1', 'prop-1', 1, '{}', '2026-01-01T00:00:00Z', 'test'
+             );",
+        )?;
+        for (id, decision, actor_kind, actor_id, created_at) in decisions {
+            conn.execute(
+                "INSERT INTO narrative_proposal_decisions (
+                    id, proposal_id, revision_id, decision, decision_json,
+                    created_at, created_by, actor_kind, actor_id
+                 ) VALUES (?1, 'prop-1', 'rev-1', ?2, '{}', ?3, 'test', ?4, ?5)",
+                rusqlite::params![id, decision, created_at, actor_kind, actor_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn apply_authority_refuses_an_approval_made_by_automation() {
+        let db = open_db();
+        set_manual_apply_for_approval_tests(&db);
+        db.with_conn(|conn| {
+            seed_approval_decisions(
+                conn,
+                &[(
+                    "d-auto",
+                    "approved",
+                    "ai",
+                    "electron:automated-review",
+                    "2026-01-01T00:00:00Z",
+                )],
+            )?;
+            let error = require_manual_apply_authority_in_tx(conn, "ps-1", "prop-1", "rev-1")
+                .expect_err("an automated approval must not authorize apply");
+            assert_eq!(
+                error.to_string(),
+                "NARRATIVE_APPROVAL_REQUIRED: latest approval must be made by a human"
+            );
+            Ok(())
+        })
+        .expect("fixture");
+    }
+
+    #[test]
+    fn apply_authority_accepts_an_approval_made_by_a_human() {
+        let db = open_db();
+        set_manual_apply_for_approval_tests(&db);
+        db.with_conn(|conn| {
+            seed_approval_decisions(
+                conn,
+                &[(
+                    "d-human",
+                    "approved",
+                    "human",
+                    "electron:human-review",
+                    "2026-01-01T00:00:00Z",
+                )],
+            )?;
+            require_manual_apply_authority_in_tx(conn, "ps-1", "prop-1", "rev-1")?;
+            Ok(())
+        })
+        .expect("fixture");
+    }
+
+    #[test]
+    fn apply_authority_judges_only_the_latest_decision_actor() {
+        let db = open_db();
+        set_manual_apply_for_approval_tests(&db);
+        db.with_conn(|conn| {
+            seed_approval_decisions(
+                conn,
+                &[
+                    (
+                        "d-human",
+                        "approved",
+                        "human",
+                        "electron:human-review",
+                        "2026-01-01T00:00:00Z",
+                    ),
+                    (
+                        "d-auto",
+                        "approved",
+                        "ai",
+                        "electron:automated-review",
+                        "2026-01-01T00:00:01Z",
+                    ),
+                ],
+            )?;
+            let error = require_manual_apply_authority_in_tx(conn, "ps-1", "prop-1", "rev-1")
+                .expect_err("a later automated approval replaces the human one");
+            assert_eq!(
+                error.to_string(),
+                "NARRATIVE_APPROVAL_REQUIRED: latest approval must be made by a human"
+            );
+            Ok(())
+        })
+        .expect("fixture");
+    }
+
+    #[test]
+    fn apply_authority_accepts_a_later_human_approval_after_an_automated_one() {
+        let db = open_db();
+        set_manual_apply_for_approval_tests(&db);
+        db.with_conn(|conn| {
+            seed_approval_decisions(
+                conn,
+                &[
+                    (
+                        "d-auto",
+                        "approved",
+                        "ai",
+                        "electron:automated-review",
+                        "2026-01-01T00:00:00Z",
+                    ),
+                    (
+                        "d-human",
+                        "approved",
+                        "human",
+                        "electron:human-review",
+                        "2026-01-01T00:00:01Z",
+                    ),
+                ],
+            )?;
+            require_manual_apply_authority_in_tx(conn, "ps-1", "prop-1", "rev-1")?;
+            Ok(())
+        })
+        .expect("fixture");
     }
 
     #[test]

@@ -8423,6 +8423,16 @@ mod unit_tests {
         db: &Database,
         run_id: &str,
     ) -> (String, String, String) {
+        seed_terminal_current_chronicle_proposal_approved_by(db, run_id, append_decision)
+    }
+
+    /// Seeds a terminal current Chronicle Proposal and approves its current
+    /// revision through `approve`, which is either decision writer.
+    fn seed_terminal_current_chronicle_proposal_approved_by(
+        db: &Database,
+        run_id: &str,
+        approve: fn(&Database, AppendDecisionPayload) -> anyhow::Result<Value>,
+    ) -> (String, String, String) {
         let catalog = json!({
             "kind": CHRONICLE_EXISTING_EVENTS_CATALOG_KIND,
             "events": [],
@@ -8474,7 +8484,7 @@ mod unit_tests {
                 .map_err(Into::into)
             })
             .expect("read terminal current Proposal/Revision");
-        append_decision(
+        approve(
             db,
             AppendDecisionPayload {
                 run_id: run_id.to_string(),
@@ -10107,6 +10117,103 @@ mod unit_tests {
             .expect("read rejected Prepare DML state");
         assert_eq!(after, before);
         assert_eq!(after.1, 0, "duplicate review must precede Commit creation");
+    }
+
+    #[test]
+    fn current_chronicle_prepare_refuses_an_approval_made_by_automation() {
+        let db = current_schema_full_db();
+        enable_manual_apply_for_test(&db);
+        let run_id = "current-prepare-automated-approval";
+        let (proposal_set_id, proposal_id, revision_id) =
+            seed_terminal_current_chronicle_proposal(&db, run_id);
+        let prepare = current_catalog_guard_prepare_payload(
+            run_id,
+            &proposal_set_id,
+            &proposal_id,
+            &revision_id,
+            "request-prepare-automated-approval",
+        );
+        let error = super::super::commit::narrative_extraction_prepare_commit(&db, prepare)
+            .expect_err("an automated approval must not authorize Prepare");
+        assert_eq!(
+            error.to_string(),
+            "NARRATIVE_APPROVAL_REQUIRED: latest approval must be made by a human"
+        );
+    }
+
+    #[test]
+    fn current_chronicle_prepare_accepts_an_approval_made_by_a_human() {
+        let db = current_schema_full_db();
+        enable_manual_apply_for_test(&db);
+        let run_id = "current-prepare-human-approval";
+        let (proposal_set_id, proposal_id, revision_id) =
+            seed_terminal_current_chronicle_proposal_approved_by(
+                &db,
+                run_id,
+                append_human_decision,
+            );
+        let prepare = current_catalog_guard_prepare_payload(
+            run_id,
+            &proposal_set_id,
+            &proposal_id,
+            &revision_id,
+            "request-prepare-human-approval",
+        );
+        super::super::commit::narrative_extraction_prepare_commit(&db, prepare)
+            .expect("a human approval must authorize Prepare");
+    }
+
+    #[test]
+    fn current_chronicle_apply_refuses_an_automated_approval_added_after_prepare() {
+        let db = current_schema_full_db();
+        enable_manual_apply_for_test(&db);
+        let run_id = "current-apply-automated-after-prepare";
+        let (proposal_set_id, proposal_id, revision_id) =
+            seed_terminal_current_chronicle_proposal_approved_by(
+                &db,
+                run_id,
+                append_human_decision,
+            );
+        let prepare = current_catalog_guard_prepare_payload(
+            run_id,
+            &proposal_set_id,
+            &proposal_id,
+            &revision_id,
+            "request-apply-automated-after-prepare",
+        );
+        let prepared = super::super::commit::narrative_extraction_prepare_commit(&db, prepare)
+            .expect("a human approval must authorize Prepare");
+        append_decision(
+            &db,
+            AppendDecisionPayload {
+                run_id: run_id.to_string(),
+                project_id: "project-1".to_string(),
+                proposal_id: proposal_id.clone(),
+                revision_id: revision_id.clone(),
+                decision: "approved".to_string(),
+                decision_json: None,
+                created_by: Some("catalog-guard-test".to_string()),
+            },
+        )
+        .expect("record an automated approval after Prepare");
+        let error = super::super::commit::narrative_extraction_apply_commit(
+            &db,
+            ApplyCommitPayload {
+                project_id: "project-1".to_string(),
+                prepared_commit_id: prepared["preparedCommitId"]
+                    .as_str()
+                    .expect("prepared commit id")
+                    .to_string(),
+                request_id: "request-apply-automated-after-prepare".to_string(),
+                session_id: "catalog-guard-session".to_string(),
+                expected_version: Some(0),
+            },
+        )
+        .expect_err("an automated approval after Prepare must not authorize Apply");
+        assert_eq!(
+            error.to_string(),
+            "NARRATIVE_APPROVAL_REQUIRED: latest approval must be made by a human"
+        );
     }
 
     #[test]
