@@ -3240,3 +3240,308 @@ fn same_surface_check_runs_from_snapshot_restore_changed_path() -> Result<()> {
     );
     Ok(())
 }
+
+// 読みの口（listing）。読むだけ・件数は読む時に数える・表記と照合の値は返さない。
+const LISTING_NOW: i64 = 200;
+
+fn health_rows_and_entries(conn: &Connection) -> Result<(i64, i64, i64, i64, i64, i64)> {
+    Ok(conn.query_row(
+        "SELECT (SELECT count(*) FROM narrative_structure_health_findings),
+                (SELECT coalesce(max(version), 0) FROM narrative_structure_health_findings),
+                (SELECT count(*) FROM narrative_structure_health_changes),
+                (SELECT coalesce(max(version), 0) FROM narrative_structure_health_changes),
+                (SELECT count(*) FROM codex_entries),
+                (SELECT coalesce(sum(version), 0) FROM codex_entries)",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        },
+    )?)
+}
+
+#[test]
+fn listing_reads_leave_the_health_rows_and_the_entries_unchanged() -> Result<()> {
+    let db = fixture()?;
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        confirm_finding(&tx, PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    let id =
+        SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?.finding_id(PROJECT);
+    let before = db.with_conn(health_rows_and_entries)?;
+    db.with_conn(|conn| {
+        let list = super::listing::read_health_list(conn, PROJECT, 50, None, LISTING_NOW)?;
+        assert_eq!(list.findings.len(), 1);
+        assert!(super::listing::read_health_detail(conn, PROJECT, &id, LISTING_NOW)?.is_some());
+        Ok(())
+    })?;
+    assert_eq!(db.with_conn(health_rows_and_entries)?, before);
+    Ok(())
+}
+
+#[test]
+fn listing_counts_unrecorded_duplicates_and_unreadable_rows_apart() -> Result<()> {
+    let db = fixture()?;
+    db.with_conn(|conn| {
+        // The fixture's two "Zuvemi" entries share a surface that no check has recorded yet.
+        let view = super::listing::read_health_list(conn, PROJECT, 50, None, LISTING_NOW)?;
+        assert_eq!(
+            (
+                view.unchecked_entry_count,
+                view.unrecorded_count,
+                view.findings.len()
+            ),
+            (0, 1, 0)
+        );
+        conn.execute(
+            "INSERT INTO codex_entries (project_id, id, name, aliases, version)
+             VALUES (?1, 'entry-broken', 'Broken', '[', 1)",
+            [PROJECT],
+        )?;
+        let view = super::listing::read_health_list(conn, PROJECT, 50, None, LISTING_NOW)?;
+        assert_eq!((view.unchecked_entry_count, view.unrecorded_count), (1, 1));
+        let tx = conn.unchecked_transaction()?;
+        confirm_finding(&tx, PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?;
+        tx.commit()?;
+        let view = super::listing::read_health_list(conn, PROJECT, 50, None, LISTING_NOW)?;
+        assert_eq!(
+            (
+                view.unchecked_entry_count,
+                view.unrecorded_count,
+                view.findings.len()
+            ),
+            (1, 0, 1)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn listing_pages_by_finding_id_with_disposition_and_related_ids() -> Result<()> {
+    let db = fixture()?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO codex_entries (project_id, id, name, version)
+             VALUES (?1, 'entry-mivo-a', 'Mivo', 1), (?1, 'entry-mivo-b', 'Mivo', 1)",
+            [PROJECT],
+        )?;
+        let tx = conn.unchecked_transaction()?;
+        confirm_finding(&tx, PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?;
+        confirm_finding(&tx, PROJECT, HealthSubject::AmbiguousIdentity("Mivo"))?;
+        tx.commit()?;
+        let first = super::listing::read_health_list(conn, PROJECT, 1, None, LISTING_NOW)?;
+        assert_eq!(first.findings.len(), 1);
+        let cursor = first.next_cursor.expect("a second page");
+        let second =
+            super::listing::read_health_list(conn, PROJECT, 1, Some(&cursor), LISTING_NOW)?;
+        assert_eq!(second.findings.len(), 1);
+        assert_eq!(second.next_cursor, None);
+        let shown = || first.findings.iter().chain(second.findings.iter());
+        let mut related: Vec<Vec<String>> = shown()
+            .map(|finding| finding.related_entry_ids.clone())
+            .collect();
+        related.sort();
+        assert_eq!(
+            related,
+            vec![
+                vec!["entry-fravi".to_string(), "entry-jiku".to_string()],
+                vec!["entry-mivo-a".to_string(), "entry-mivo-b".to_string()],
+            ]
+        );
+        assert!(shown().all(|finding| finding.disposition.as_deref() == Some("confirmed")));
+        Ok(())
+    })
+}
+
+#[test]
+fn listing_detail_returns_history_related_ids_and_none_for_an_absent_finding() -> Result<()> {
+    let db = fixture()?;
+    let id =
+        SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?.finding_id(PROJECT);
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        confirm_finding(&tx, PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?;
+        tx.commit()?;
+        let detail = super::listing::read_health_detail(conn, PROJECT, &id, LISTING_NOW)?
+            .expect("the finding exists");
+        assert_eq!(
+            detail.finding.related_entry_ids,
+            vec!["entry-fravi".to_string(), "entry-jiku".to_string()]
+        );
+        assert_eq!(detail.finding.disposition.as_deref(), Some("confirmed"));
+        assert!(!detail.history.is_empty());
+        assert!(
+            super::listing::read_health_detail(conn, PROJECT, &[0; 32], LISTING_NOW)?.is_none()
+        );
+        assert_eq!(super::listing::parse_finding_id(&hex::encode(id)), Some(id));
+        assert_eq!(super::listing::parse_finding_id("not-hex"), None);
+        Ok(())
+    })
+}
+
+#[test]
+fn listing_reads_an_expired_snooze_as_no_decision_and_returns_no_surface_text() -> Result<()> {
+    let db = fixture()?;
+    let id =
+        SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?.finding_id(PROJECT);
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        confirm_finding(&tx, PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?;
+        tx.commit()?;
+        conn.execute(
+            "UPDATE narrative_structure_health_findings
+                SET disposition = 'snoozed', snoozed_until_ms = 5000
+              WHERE project_id = ?1 AND finding_id = ?2",
+            params![PROJECT, &id],
+        )?;
+        let during = super::listing::read_health_list(conn, PROJECT, 50, None, 1000)?;
+        assert_eq!(during.findings[0].disposition.as_deref(), Some("snoozed"));
+        let after = super::listing::read_health_list(conn, PROJECT, 50, None, 6000)?;
+        assert_eq!(after.findings[0].disposition, None);
+        assert_eq!(after.findings[0].snoozed_until_ms, Some(5000));
+        assert!(!serde_json::to_string(&after)?
+            .to_lowercase()
+            .contains("zuvemi"));
+        assert!(!format!("{after:?}").to_lowercase().contains("zuvemi"));
+        Ok(())
+    })
+}
+
+#[test]
+fn listing_rejects_limits_outside_one_to_two_hundred() -> Result<()> {
+    let db = fixture()?;
+    db.with_conn(|conn| {
+        for limit in [0_u32, 201] {
+            assert!(matches!(
+                super::listing::read_health_list(conn, PROJECT, limit, None, LISTING_NOW),
+                Err(HealthStorageError::InvalidLimit)
+            ));
+        }
+        assert!(super::listing::read_health_list(conn, PROJECT, 200, None, LISTING_NOW).is_ok());
+        Ok(())
+    })
+}
+
+#[test]
+fn listing_keeps_another_project_out_of_this_project_views() -> Result<()> {
+    let db = fixture()?;
+    db.with_conn(|conn| {
+        // The other project gets its own duplicated surface, a finding and an unreadable row.
+        conn.execute(
+            "INSERT INTO codex_entries (project_id, id, name, version)
+             VALUES (?1, 'entry-fexo-b', 'Zuvemi', 1)",
+            [OTHER_PROJECT],
+        )?;
+        conn.execute(
+            "INSERT INTO codex_entries (project_id, id, name, aliases, version)
+             VALUES (?1, 'entry-fexo-broken', 'Broken', '[', 1)",
+            [OTHER_PROJECT],
+        )?;
+        let tx = conn.unchecked_transaction()?;
+        let own = record_health_change_in_tx(
+            &tx,
+            PROJECT,
+            HealthSubject::AmbiguousIdentity("Zuvemi"),
+            present(A),
+            100,
+        )?;
+        let other = record_health_change_in_tx(
+            &tx,
+            OTHER_PROJECT,
+            HealthSubject::AmbiguousIdentity("Zuvemi"),
+            present(A),
+            100,
+        )?;
+        tx.commit()?;
+        let view = super::listing::read_health_list(conn, PROJECT, 50, None, LISTING_NOW)?;
+        assert_eq!(view.findings.len(), 1);
+        assert_eq!(view.findings[0].finding_id, own);
+        assert_eq!(
+            view.findings[0].related_entry_ids,
+            vec!["entry-fravi".to_string(), "entry-jiku".to_string()]
+        );
+        assert_eq!((view.unchecked_entry_count, view.unrecorded_count), (0, 0));
+        assert!(view.related_complete);
+        assert!(super::listing::read_health_detail(conn, PROJECT, &other, LISTING_NOW)?.is_none());
+        let other_view =
+            super::listing::read_health_list(conn, OTHER_PROJECT, 50, None, LISTING_NOW)?;
+        assert_eq!(other_view.findings.len(), 1);
+        assert_eq!(other_view.findings[0].finding_id, other);
+        assert_eq!(
+            other_view.findings[0].related_entry_ids,
+            vec!["entry-fexo".to_string(), "entry-fexo-b".to_string()]
+        );
+        assert_eq!(other_view.unchecked_entry_count, 1);
+        assert!(!other_view.related_complete);
+        Ok(())
+    })
+}
+
+#[test]
+fn parse_finding_id_accepts_only_the_canonical_lowercase_form() {
+    let id = [0xab_u8; 32];
+    let canonical = hex::encode(id);
+    assert_eq!(super::listing::parse_finding_id(&canonical), Some(id));
+    let rejected = [
+        canonical.to_uppercase(),
+        format!(" {canonical}"),
+        format!("{canonical} "),
+        format!("0x{canonical}"),
+        canonical[..63].to_string(),
+        canonical[..62].to_string(),
+        format!("{canonical}0"),
+        format!("{canonical}00"),
+        format!("é{}", &canonical[..62]),
+        format!("０{}", &canonical[..61]),
+        String::new(),
+    ];
+    for text in &rejected {
+        assert_eq!(super::listing::parse_finding_id(text), None, "{text:?}");
+    }
+}
+
+#[test]
+fn listing_marks_related_entries_incomplete_while_an_unreadable_row_holds_the_check() -> Result<()>
+{
+    let db = fixture()?;
+    let id = db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let id = record_health_change_in_tx(
+            &tx,
+            PROJECT,
+            HealthSubject::AmbiguousIdentity("Zuvemi"),
+            present(A),
+            100,
+        )?;
+        tx.commit()?;
+        Ok(id)
+    })?;
+    db.with_conn(|conn| {
+        let complete = super::listing::read_health_list(conn, PROJECT, 50, None, LISTING_NOW)?;
+        assert!(complete.related_complete);
+        // An unreadable row takes one of the two Zuvemi entries out of the readable scan.
+        conn.execute(
+            "UPDATE codex_entries SET aliases = '[' WHERE project_id = ?1 AND id = 'entry-jiku'",
+            [PROJECT],
+        )?;
+        let view = super::listing::read_health_list(conn, PROJECT, 50, None, LISTING_NOW)?;
+        assert_eq!(view.unchecked_entry_count, 1);
+        assert!(!view.related_complete);
+        assert_eq!(view.findings.len(), 1);
+        assert!(view.findings[0].related_entry_ids.is_empty());
+        assert_eq!(view.unrecorded_count, 0);
+        let detail = super::listing::read_health_detail(conn, PROJECT, &id, LISTING_NOW)?
+            .expect("the finding exists");
+        assert!(!detail.related_complete);
+        Ok(())
+    })
+}
