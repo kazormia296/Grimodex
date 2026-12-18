@@ -3241,7 +3241,7 @@ fn same_surface_check_runs_from_snapshot_restore_changed_path() -> Result<()> {
     Ok(())
 }
 
-// 段 4a：読みの口（listing）。読むだけ・件数は読む時に数える・表記と照合の値は返さない。
+// 読みの口（listing）。読むだけ・件数は読む時に数える・表記と照合の値は返さない。
 const LISTING_NOW: i64 = 200;
 
 fn health_rows_and_entries(conn: &Connection) -> Result<(i64, i64, i64, i64, i64, i64)> {
@@ -3427,6 +3427,121 @@ fn listing_rejects_limits_outside_one_to_two_hundred() -> Result<()> {
             ));
         }
         assert!(super::listing::read_health_list(conn, PROJECT, 200, None, LISTING_NOW).is_ok());
+        Ok(())
+    })
+}
+
+#[test]
+fn listing_keeps_another_project_out_of_this_project_views() -> Result<()> {
+    let db = fixture()?;
+    db.with_conn(|conn| {
+        // The other project gets its own duplicated surface, a finding and an unreadable row.
+        conn.execute(
+            "INSERT INTO codex_entries (project_id, id, name, version)
+             VALUES (?1, 'entry-fexo-b', 'Zuvemi', 1)",
+            [OTHER_PROJECT],
+        )?;
+        conn.execute(
+            "INSERT INTO codex_entries (project_id, id, name, aliases, version)
+             VALUES (?1, 'entry-fexo-broken', 'Broken', '[', 1)",
+            [OTHER_PROJECT],
+        )?;
+        let tx = conn.unchecked_transaction()?;
+        let own = record_health_change_in_tx(
+            &tx,
+            PROJECT,
+            HealthSubject::AmbiguousIdentity("Zuvemi"),
+            present(A),
+            100,
+        )?;
+        let other = record_health_change_in_tx(
+            &tx,
+            OTHER_PROJECT,
+            HealthSubject::AmbiguousIdentity("Zuvemi"),
+            present(A),
+            100,
+        )?;
+        tx.commit()?;
+        let view = super::listing::read_health_list(conn, PROJECT, 50, None, LISTING_NOW)?;
+        assert_eq!(view.findings.len(), 1);
+        assert_eq!(view.findings[0].finding_id, own);
+        assert_eq!(
+            view.findings[0].related_entry_ids,
+            vec!["entry-fravi".to_string(), "entry-jiku".to_string()]
+        );
+        assert_eq!((view.unchecked_entry_count, view.unrecorded_count), (0, 0));
+        assert!(view.related_complete);
+        assert!(super::listing::read_health_detail(conn, PROJECT, &other, LISTING_NOW)?.is_none());
+        let other_view =
+            super::listing::read_health_list(conn, OTHER_PROJECT, 50, None, LISTING_NOW)?;
+        assert_eq!(other_view.findings.len(), 1);
+        assert_eq!(other_view.findings[0].finding_id, other);
+        assert_eq!(
+            other_view.findings[0].related_entry_ids,
+            vec!["entry-fexo".to_string(), "entry-fexo-b".to_string()]
+        );
+        assert_eq!(other_view.unchecked_entry_count, 1);
+        assert!(!other_view.related_complete);
+        Ok(())
+    })
+}
+
+#[test]
+fn parse_finding_id_accepts_only_the_canonical_lowercase_form() {
+    let id = [0xab_u8; 32];
+    let canonical = hex::encode(id);
+    assert_eq!(super::listing::parse_finding_id(&canonical), Some(id));
+    let rejected = [
+        canonical.to_uppercase(),
+        format!(" {canonical}"),
+        format!("{canonical} "),
+        format!("0x{canonical}"),
+        canonical[..63].to_string(),
+        canonical[..62].to_string(),
+        format!("{canonical}0"),
+        format!("{canonical}00"),
+        format!("é{}", &canonical[..62]),
+        format!("０{}", &canonical[..61]),
+        String::new(),
+    ];
+    for text in &rejected {
+        assert_eq!(super::listing::parse_finding_id(text), None, "{text:?}");
+    }
+}
+
+#[test]
+fn listing_marks_related_entries_incomplete_while_an_unreadable_row_holds_the_check() -> Result<()>
+{
+    let db = fixture()?;
+    let id = db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let id = record_health_change_in_tx(
+            &tx,
+            PROJECT,
+            HealthSubject::AmbiguousIdentity("Zuvemi"),
+            present(A),
+            100,
+        )?;
+        tx.commit()?;
+        Ok(id)
+    })?;
+    db.with_conn(|conn| {
+        let complete = super::listing::read_health_list(conn, PROJECT, 50, None, LISTING_NOW)?;
+        assert!(complete.related_complete);
+        // An unreadable row takes one of the two Zuvemi entries out of the readable scan.
+        conn.execute(
+            "UPDATE codex_entries SET aliases = '[' WHERE project_id = ?1 AND id = 'entry-jiku'",
+            [PROJECT],
+        )?;
+        let view = super::listing::read_health_list(conn, PROJECT, 50, None, LISTING_NOW)?;
+        assert_eq!(view.unchecked_entry_count, 1);
+        assert!(!view.related_complete);
+        assert_eq!(view.findings.len(), 1);
+        assert!(view.findings[0].related_entry_ids.is_empty());
+        assert_eq!(view.unrecorded_count, 0);
+        let detail = super::listing::read_health_detail(conn, PROJECT, &id, LISTING_NOW)?
+            .expect("the finding exists");
+        assert!(!detail.related_complete);
         Ok(())
     })
 }

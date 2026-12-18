@@ -1,4 +1,4 @@
-//! Read-only views of the same-surface attention findings for the attention screen (段 4a).
+//! Read-only views of the same-surface attention findings for the attention screen.
 //!
 //! Nothing here writes or stores anything. The two counts are taken from one scan of the
 //! current entries at read time: unreadable entry rows, and duplicated surfaces that have no
@@ -24,7 +24,7 @@ type Result<T> = std::result::Result<T, HealthStorageError>;
 pub struct StructureHealthListPayload {
     pub project_id: String,
     pub limit: u32,
-    /// Hex of the finding id after which the page starts (64 hex digits), if any.
+    /// Canonical hex (64 lowercase digits) of the finding id after which the page starts, if any.
     pub after: Option<String>,
 }
 
@@ -33,7 +33,7 @@ pub struct StructureHealthListPayload {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StructureHealthDetailPayload {
     pub project_id: String,
-    /// Hex of the finding id (64 hex digits).
+    /// Canonical hex (64 lowercase digits) of the finding id.
     pub finding_id: String,
 }
 
@@ -53,7 +53,8 @@ pub struct FindingView {
     pub disposition: Option<String>,
     pub snoozed_until_ms: Option<i64>,
     /// Ids of the readable entries that share this finding's surface, sorted. Empty when the
-    /// surface no longer has two entries (the finding is kept until the next check).
+    /// surface no longer has two readable entries, or when an unreadable row hid one of them.
+    /// Read `related_complete` before taking an empty list to mean that nothing is related.
     pub related_entry_ids: Vec<String>,
 }
 
@@ -63,6 +64,9 @@ pub struct HealthListView {
     pub lineage: String,
     /// Entry rows that could not be read as text or JSON; the check holds while any exist.
     pub unchecked_entry_count: usize,
+    /// True when no entry row is unreadable, so every `related_entry_ids` list is complete.
+    /// A screen that shows related entries must not present them as complete when this is false.
+    pub related_complete: bool,
     /// Duplicated surfaces (two or more readable entries) that have no active finding yet.
     pub unrecorded_count: usize,
     pub findings: Vec<FindingView>,
@@ -82,17 +86,28 @@ pub struct HistoryView {
 #[serde(rename_all = "camelCase")]
 pub struct HealthDetailView {
     pub lineage: String,
+    /// Same meaning as in `HealthListView`.
+    pub related_complete: bool,
     pub finding: FindingView,
     pub history: Vec<HistoryView>,
 }
 
-/// Reads a finding id from its 64-digit hex form. Anything else is `None`.
+/// Reads a finding id from its canonical form: exactly 64 lowercase hex digits, the form the
+/// views return. Uppercase, surrounding spaces, a `0x` prefix and any other length are `None`.
 pub fn parse_finding_id(text: &str) -> Option<FindingId> {
+    if text.len() != 64
+        || !text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
     hex::decode(text).ok()?.try_into().ok()
 }
 
 /// Lists the findings that are active, in id order after `after`, with the counts and the
-/// lineage read at the same time. `limit` must be between 1 and 200.
+/// lineage read at the same time. `limit` must be between 1 and 200. Call it inside one read
+/// transaction so that every statement sees the same snapshot.
 pub fn read_health_list(
     conn: &Connection,
     project_id: &str,
@@ -106,6 +121,7 @@ pub fn read_health_list(
     Ok(HealthListView {
         lineage,
         unchecked_entry_count: related.unchecked_entry_count,
+        related_complete: related.unchecked_entry_count == 0,
         unrecorded_count: related.unrecorded_count,
         findings: page
             .findings
@@ -117,12 +133,14 @@ pub fn read_health_list(
 }
 
 /// Reads one finding with its history. `None` when no finding has this id in the project.
+/// The lineage is read first, inside the caller's read transaction.
 pub fn read_health_detail(
     conn: &Connection,
     project_id: &str,
     finding_id: &FindingId,
     now_ms: i64,
 ) -> Result<Option<HealthDetailView>> {
+    let lineage = lineage(conn)?;
     let Some(HealthDetail { finding, history }) =
         read_health_finding(conn, project_id, finding_id, now_ms)?
     else {
@@ -130,7 +148,8 @@ pub fn read_health_detail(
     };
     let related = related_index(conn, project_id)?;
     Ok(Some(HealthDetailView {
-        lineage: lineage(conn)?,
+        lineage,
+        related_complete: related.unchecked_entry_count == 0,
         finding: finding_view(finding, &related),
         history: history
             .into_iter()

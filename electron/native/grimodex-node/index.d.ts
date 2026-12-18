@@ -1318,13 +1318,16 @@ export declare class Backend {
   narrativeMaintenanceHealthSummary(payload: any): Promise<string>
   /**
    * Read-only list of the same-surface attention findings for one project, with the
-   * lineage and the counts read at call time. Nothing is written or stored, and surface
-   * text and match values are never returned.
+   * lineage and the counts read at call time, in one read transaction. Nothing is written
+   * or stored, and surface text and match values are never returned. `relatedComplete` is
+   * false while an entry row is unreadable; then an empty related list does not mean none.
+   * `after` must be a finding id in its canonical form (64 lowercase hex digits).
    */
   narrativeStructureHealthList(payload: any): Promise<string>
   /**
-   * Read-only detail of one same-surface attention finding, with its history. Resolves to
-   * `null` when the project has no finding with this id. Nothing is written.
+   * Read-only detail of one same-surface attention finding, with its history, in one read
+   * transaction. Resolves to `null` when the project has no finding with this id. Nothing is
+   * written. `findingId` must be a finding id in its canonical form (64 lowercase hex digits).
    */
   narrativeStructureHealthDetail(payload: any): Promise<string>
   /** Read-only count of stale proposals for one project as of now. */
