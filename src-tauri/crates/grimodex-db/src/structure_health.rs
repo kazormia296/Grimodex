@@ -89,6 +89,8 @@ pub enum HealthStorageError {
     EmptySurface,
     #[error("structure health rule pair requires distinct rules")]
     DuplicateRule,
+    #[error("structure health reason is not registered")]
+    UnregisteredReason,
     #[error("structure health snooze deadline must be in the future")]
     InvalidDeadline,
     #[error("structure health page limit must be between 1 and 200")]
@@ -378,6 +380,18 @@ pub fn record_health_change_in_tx(
         return Ok(finding_id);
     };
     key.validate_subject(conn, project_id)?;
+    // Stage 2 checks reason codes against the registry only for ambiguous-identity.
+    // entry-unmentioned-without-evidence, generic-surface, unsupported-relation and
+    // correction-conflict are outside the scope of this check.
+    if key.kind == "ambiguous-identity" {
+        crate::narrative_extraction::bundled_finding_rule_registry()
+            .and_then(|registry| {
+                registry
+                    .resolve("narrative.health.ambiguous-identity", 1)?
+                    .validate_reason_code(basis.reason_code)
+            })
+            .map_err(|_| HealthStorageError::UnregisteredReason)?;
+    }
     let basis = basis.digest();
     let current: Option<(i64, bool, [u8; 32])> = conn
         .query_row(
