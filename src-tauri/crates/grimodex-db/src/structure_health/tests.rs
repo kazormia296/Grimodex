@@ -1519,6 +1519,7 @@ fn same_surface_follows_name_alias_and_exclusion_saves() -> Result<()> {
 #[cfg(feature = "test-failpoints")]
 thread_local! {
     pub(super) static FAIL_SURFACE_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static PANIC_SURFACE_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(feature = "test-failpoints")]
@@ -1554,6 +1555,47 @@ fn same_surface_check_rolls_back_independently_of_entry_save() -> Result<()> {
         );
         Ok(())
     })
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn same_surface_check_panic_keeps_the_save_and_the_connection() -> Result<()> {
+    let db = fixture()?;
+    PANIC_SURFACE_CHECK.set(true);
+    let renamed = save_surface(&db, 1, json!({"name": "Panic saved"}))?;
+    assert_eq!(renamed["version"], 2);
+    assert!(!PANIC_SURFACE_CHECK.get());
+
+    let aliased = save_surface(&db, 2, json!({"aliases": "[\"PanicAlias\"]"}))?;
+    assert_eq!(aliased["version"], 3);
+    db.with_conn(|conn| {
+        assert!(conn.is_autocommit());
+        let (name, aliases, version): (String, String, i64) = conn.query_row(
+            "SELECT name, aliases, version FROM codex_entries WHERE id = ?1",
+            [ENTRY],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(name, "Panic saved");
+        assert_eq!(aliases, "[\"PanicAlias\"]");
+        assert_eq!(version, 3);
+        Ok(())
+    })
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn same_surface_check_runs_from_history_undo_and_redo_paths() -> Result<()> {
+    let db = fixture()?;
+    let updated = save_surface(&db, 1, json!({"name": "History saved"}))?;
+
+    FAIL_SURFACE_CHECK.set(true);
+    replay(&db, &updated, "undo", "health-history-surface-undo")?;
+    assert!(!FAIL_SURFACE_CHECK.get());
+
+    FAIL_SURFACE_CHECK.set(true);
+    replay(&db, &updated, "redo", "health-history-surface-redo")?;
+    assert!(!FAIL_SURFACE_CHECK.get());
+    Ok(())
 }
 
 fn entry_delete_payload() -> AgentCodexDeletePayload {

@@ -353,15 +353,25 @@ fn detect_same_surfaces_in_tx(
 impl crate::Database {
     /// The caller still owns the writer connection, but the entry save is already durable.
     pub(crate) fn check_same_surfaces_after_commit(&self, conn: &mut Connection, project_id: &str) {
-        let result = crate::narrative_extraction::with_immediate_transaction(conn, |conn| {
-            detect_same_surfaces_in_tx(conn, project_id, chrono::Utc::now().timestamp_millis())?;
-            #[cfg(all(test, feature = "test-failpoints"))]
-            if tests::FAIL_SURFACE_CHECK.replace(false) {
-                anyhow::bail!("same-surface check failpoint");
-            }
-            Ok(())
-        });
-        if result.is_err() {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::narrative_extraction::with_immediate_transaction(&mut *conn, |conn| {
+                detect_same_surfaces_in_tx(
+                    conn,
+                    project_id,
+                    chrono::Utc::now().timestamp_millis(),
+                )?;
+                #[cfg(all(test, feature = "test-failpoints"))]
+                if tests::FAIL_SURFACE_CHECK.replace(false) {
+                    anyhow::bail!("same-surface check failpoint");
+                }
+                #[cfg(all(test, feature = "test-failpoints"))]
+                if tests::PANIC_SURFACE_CHECK.replace(false) {
+                    panic!("same-surface check panic failpoint");
+                }
+                Ok(())
+            })
+        }));
+        if !matches!(result, Ok(Ok(()))) {
             if !conn.is_autocommit() {
                 self.quarantine_connection("structure health transaction cleanup failed");
             }

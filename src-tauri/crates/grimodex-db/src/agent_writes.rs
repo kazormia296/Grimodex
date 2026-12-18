@@ -2558,6 +2558,15 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
     patch_codex_entry(conn, input, None)
 }
 
+fn ensure_alias_storage_shape(field: &str, raw: &str) -> anyhow::Result<()> {
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    serde_json::from_str::<Vec<String>>(raw)
+        .map(|_| ())
+        .map_err(|_| anyhow::anyhow!("{field} must be a JSON array of strings"))
+}
+
 fn patch_codex_entry(
     conn: &rusqlite::Connection,
     input: CodexEntryPatchTxInput<'_>,
@@ -2645,6 +2654,17 @@ fn patch_codex_entry(
         }
         other => other,
     };
+
+    if let Some(aliases) = input.aliases {
+        if before_snapshot["aliases"].as_str() != Some(aliases) {
+            ensure_alias_storage_shape("aliases", aliases)?;
+        }
+    }
+    if let Some(excluded_aliases) = normalize_nullable_sentinel(input.excluded_aliases).flatten() {
+        if before_snapshot["excludedAliases"].as_str() != Some(excluded_aliases) {
+            ensure_alias_storage_shape("excludedAliases", excluded_aliases)?;
+        }
+    }
 
     let mut sets = vec![
         "updated_at = ?1".to_string(),
@@ -25416,6 +25436,182 @@ pub(crate) mod tests {
                 "refused legacy redo",
             );
         }
+    }
+
+    fn alias_shape_update_payload(
+        project_id: &str,
+        entry_id: &str,
+        base_version: i64,
+        name: Option<&str>,
+        aliases: Option<&str>,
+        excluded_aliases: Option<&str>,
+    ) -> AgentCodexUpdatePayload {
+        AgentCodexUpdatePayload {
+            project_id: project_id.to_string(),
+            session_id: "alias-shape-test".to_string(),
+            surface: None,
+            entry_id: entry_id.to_string(),
+            base_version,
+            type_slug: None,
+            name: name.map(str::to_owned),
+            summary: None,
+            content: None,
+            timelapse_doc_step_coverage: None,
+            aliases: aliases.map(str::to_owned),
+            excluded_aliases: excluded_aliases.map(str::to_owned),
+            readings: None,
+            tags_cache: None,
+            parent_id: None,
+            context_mode: None,
+            icon: None,
+            children_budget: None,
+            notes: None,
+            model: None,
+            chat_message_id: None,
+            trace_id: None,
+            authorship_spans: None,
+            authorship_span_lanes: None,
+        }
+    }
+
+    #[test]
+    fn codex_alias_shape_on_update_checks_only_changed_values() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let entry_id = "codex-alias-shape";
+        tracked_codex_create(&db, &project_id, entry_id, "Before", 6);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_entries SET aliases = '{' WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![entry_id, project_id],
+            )?;
+            Ok(())
+        })
+        .expect("seed malformed stored aliases");
+
+        let renamed = agent_codex_update_impl(
+            &db,
+            alias_shape_update_payload(&project_id, entry_id, 1, Some("Name only"), None, None),
+        )
+        .expect("name-only update keeps the legacy malformed aliases");
+        assert_eq!(renamed["version"], 2);
+        let name: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT name FROM codex_entries WHERE id = ?1 AND project_id = ?2",
+                    rusqlite::params![entry_id, project_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("read name-only update");
+        assert_eq!(name, "Name only");
+
+        let same_bad_value = agent_codex_update_impl(
+            &db,
+            alias_shape_update_payload(
+                &project_id,
+                entry_id,
+                2,
+                Some("Same malformed aliases"),
+                Some("{"),
+                None,
+            ),
+        )
+        .expect("unchanged malformed aliases are not revalidated");
+        assert_eq!(same_bad_value["version"], 3);
+
+        let error = agent_codex_update_impl(
+            &db,
+            alias_shape_update_payload(
+                &project_id,
+                entry_id,
+                3,
+                Some("Must roll back"),
+                Some("[1]"),
+                None,
+            ),
+        )
+        .expect_err("changed aliases must be an array of strings");
+        assert!(error.to_string().contains("aliases"), "{error}");
+        db.with_conn(|conn| {
+            let (name, aliases, version): (String, String, i64) = conn.query_row(
+                "SELECT name, aliases, version FROM codex_entries
+                  WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![entry_id, project_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(name, "Same malformed aliases");
+            assert_eq!(aliases, "{");
+            assert_eq!(version, 3);
+            Ok(())
+        })
+        .expect("failed update leaves the row unchanged");
+
+        let valid = agent_codex_update_impl(
+            &db,
+            alias_shape_update_payload(&project_id, entry_id, 3, None, Some(r#"["Ali"]"#), None),
+        )
+        .expect("changed aliases with a string array are accepted");
+        assert_eq!(valid["version"], 4);
+        db.with_conn(|conn| {
+            let aliases: String = conn.query_row(
+                "SELECT aliases FROM codex_entries WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![entry_id, project_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(aliases, r#"["Ali"]"#);
+            Ok(())
+        })
+        .expect("read accepted aliases");
+    }
+
+    #[test]
+    fn codex_alias_shape_on_update_rejects_bad_excluded_values() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let entry_id = "codex-excluded-alias-shape";
+        tracked_codex_create(&db, &project_id, entry_id, "Before", 6);
+
+        let error = agent_codex_update_impl(
+            &db,
+            alias_shape_update_payload(&project_id, entry_id, 1, None, None, Some("{")),
+        )
+        .expect_err("changed excluded aliases must be an array of strings");
+        assert!(error.to_string().contains("excludedAliases"), "{error}");
+        db.with_conn(|conn| {
+            let (version, excluded_aliases): (i64, Option<String>) = conn.query_row(
+                "SELECT version, excluded_aliases FROM codex_entries
+                  WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![entry_id, project_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(version, 1);
+            assert_eq!(excluded_aliases, None);
+            conn.execute(
+                "UPDATE codex_entries SET excluded_aliases = '{'
+                  WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![entry_id, project_id],
+            )?;
+            Ok(())
+        })
+        .expect("seed malformed stored excluded aliases");
+
+        let cleared = agent_codex_update_impl(
+            &db,
+            alias_shape_update_payload(&project_id, entry_id, 1, None, None, Some("")),
+        )
+        .expect("empty excluded aliases clear the malformed stored value");
+        assert_eq!(cleared["version"], 2);
+        db.with_conn(|conn| {
+            let excluded_aliases: Option<String> = conn.query_row(
+                "SELECT excluded_aliases FROM codex_entries WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![entry_id, project_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(excluded_aliases, None);
+            Ok(())
+        })
+        .expect("read cleared excluded aliases");
     }
 }
 
