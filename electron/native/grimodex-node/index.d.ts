@@ -1316,6 +1316,17 @@ export declare class Backend {
   narrativeMaintenanceInboxList(payload: any): Promise<string>
   /** Read-only aggregate maintenance health counts for one project as of now. */
   narrativeMaintenanceHealthSummary(payload: any): Promise<string>
+  /**
+   * Read-only list of the same-surface attention findings for one project, with the
+   * lineage and the counts read at call time. Nothing is written or stored, and surface
+   * text and match values are never returned.
+   */
+  narrativeStructureHealthList(payload: any): Promise<string>
+  /**
+   * Read-only detail of one same-surface attention finding, with its history. Resolves to
+   * `null` when the project has no finding with this id. Nothing is written.
+   */
+  narrativeStructureHealthDetail(payload: any): Promise<string>
   /** Read-only count of stale proposals for one project as of now. */
   narrativeMaintenanceStaleProposalCount(payload: any): Promise<string>
   /** Read-only scene counts for stale proposals in one project. */
