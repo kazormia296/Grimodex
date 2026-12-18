@@ -126,18 +126,16 @@ fn assert_run_status(db: &Database, run_id: &str, status: &str) {
 }
 
 #[test]
-fn workspace_defaults_block_apply_and_allow_undo() {
+fn workspace_defaults_allow_manual_apply_and_undo() {
     let db = Database::new(std::path::Path::new(":memory:")).expect("open");
     db.migrate().expect("migrate");
     let policy = load_narrative_runtime_policy_from_db(&db).expect("load");
-    assert_eq!(policy.runtime_mode, NarrativeRuntimeMode::ReviewOnly);
+    assert_eq!(policy.runtime_mode, NarrativeRuntimeMode::ManualApply);
 
     db.with_conn(|conn| {
-        let err = require_narrative_apply_allowed(conn).expect_err("apply denied");
-        assert!(err.to_string().contains(NARRATIVE_REVIEW_ONLY));
+        require_narrative_apply_allowed(conn).expect("manual-apply allows apply");
         require_narrative_undo_allowed(conn).expect("undo allowed");
-        let err = require_narrative_redo_allowed(conn).expect_err("redo denied");
-        assert!(err.to_string().contains(NARRATIVE_REVIEW_ONLY));
+        require_narrative_redo_allowed(conn).expect("redo allowed in manual-apply");
         Ok(())
     })
     .expect("conn");
@@ -336,6 +334,18 @@ fn disabled_mode_blocks_extraction_entrypoints() {
 fn renderer_sql_cannot_promote_runtime_mode_to_automatic() {
     let db = Database::new(std::path::Path::new(":memory:")).expect("open");
     db.migrate().expect("migrate");
+    let before = load_narrative_runtime_policy_from_db(&db).expect("load");
+    set_narrative_runtime_policy(
+        &db,
+        SetNarrativeRuntimePolicyInput {
+            expected_version: before.version,
+            runtime_mode: "review-only".into(),
+            maintenance_enabled: false,
+            generic_import_enabled: false,
+            background_ai_enabled: false,
+        },
+    )
+    .expect("set review-only");
 
     let error = db
         .execute_renderer(
