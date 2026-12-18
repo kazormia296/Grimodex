@@ -2149,7 +2149,7 @@ fn envelope_revise_and_decide_prepare_apply_succeeds() {
         compiled_payload.clone(),
     );
 
-    let revised = narrative_extraction::narrative_extraction_revise_and_decide(
+    let revised = narrative_extraction::narrative_extraction_revise_and_decide_as_human(
         &db,
         ReviseAndDecidePayload {
             run_id: "run-env-apply".to_string(),
