@@ -1093,7 +1093,6 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         label: i18next.t("codex.history.deleted"),
         entityId: captured.id,
         async undo() {
-          cancelPendingTrash(trashTempId);
           const restored = await createCodexEntry(
             {
               id: captured.id,
@@ -1115,6 +1114,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             },
             { writeContext: undoWrite.acquire() },
           );
+          // 作成が済んでから、保留中のゴミ箱の記録を外す。
+          cancelPendingTrash(trashTempId);
           redoBaseVersion = restored.version;
           undoWrite.committed();
           await stickies.restore(captured.id);
