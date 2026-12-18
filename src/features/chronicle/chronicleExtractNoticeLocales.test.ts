@@ -5,9 +5,9 @@ import { describe, expect, it } from "vitest";
 const jaExtract: Record<string, string> = ja.chronicle.extract;
 const enExtract: Record<string, string> = en.chronicle.extract;
 
-// 問442 で承認された三つの案内の文。ja と en の両方を固定する。
+// 作者が決めた三つの案内の文。ja と en の両方を固定する。
 // 文言を変えるには、もう一度の確認が要る。
-describe("年表の抽出画面の案内（問442）の文言", () => {
+describe("年表の抽出画面の案内の文言", () => {
   it("keeps the approved ja wording exactly", () => {
     expect(jaExtract.noticePendingReview).toBe(
       "前の組に、取り込みや拒否がまだの提案が{{count}}件あります。前の組の提案は、この組とは別にそのまま保存されています。承認済みで秘密の印を外した提案は、取り込まなくても関連する過去シーンに使われることがあります。",
