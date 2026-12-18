@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import "@/application/composition/runtimeStoreComposition";
+import * as lifecycleTrace from "@/application/lifecycle/lifecycleTrace";
 import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { invalidateWorkspaceProjectLoads } from "@/application/project/workspaceProjectCommands";
@@ -21,6 +22,7 @@ import * as scheduler from "@/features/ime/scheduler";
 import { IpcInvokeError, invoke } from "@/lib/tauri";
 import { changeUiLanguage } from "@/lib/i18n";
 import { useWorkspaceStore } from "./store";
+import * as traceIntegration from "./workspaceOpenTraceIntegration";
 import {
   applyWorkspaceLifecycleProjectionForTest,
   noteExplicitWorkspaceHydration,
@@ -119,6 +121,47 @@ describe("open_workspace: 実保存未決", () => {
       error: null,
     });
     expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
+  });
+
+  it("gate の入口と出口は固定名の mark を、入口・出口の順に 1 回ずつ打つ（opt-in の時）", async () => {
+    performance.clearMarks();
+    vi.mocked(invoke).mockImplementationOnce(async () => {
+      throw refusal();
+    });
+    Object.assign(globalThis, {
+      [lifecycleTrace.LIFECYCLE_TRACE_OPT_IN_KEY]: true,
+    });
+    try {
+      await get().openWorkspace("/next");
+      expect(
+        performance
+          .getEntriesByType("mark")
+          .map((entry) => entry.name)
+          .filter((name) => name.startsWith("grimodex.workspaceOpen.gate.")),
+      ).toEqual([
+        "grimodex.workspaceOpen.gate.enter",
+        "grimodex.workspaceOpen.gate.exit",
+      ]);
+    } finally {
+      Reflect.deleteProperty(
+        globalThis,
+        lifecycleTrace.LIFECYCLE_TRACE_OPT_IN_KEY,
+      );
+    }
+  });
+
+  it("opt-in が無い時は、gate の mark を打たない", async () => {
+    performance.clearMarks();
+    vi.mocked(invoke).mockImplementationOnce(async () => {
+      throw refusal();
+    });
+    await get().openWorkspace("/next");
+    expect(
+      performance
+        .getEntriesByType("mark")
+        .map((entry) => entry.name)
+        .filter((name) => name.startsWith("grimodex.workspaceOpen.gate.")),
+    ).toEqual([]);
   });
 
   it.each([
@@ -427,6 +470,64 @@ describe("open_workspace: 実保存未決", () => {
       error: message,
     });
     expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+  });
+
+  it("報告は門が開いている時だけ組み立て、組立てが投げても open の結果は変えない", async () => {
+    const transitionSpy = vi.spyOn(
+      traceIntegration,
+      "createWorkspaceOpenTransition",
+    );
+    const describeSpy = vi.spyOn(lifecycleTrace, "describeSwitchError");
+    const reportSpy = vi.spyOn(lifecycleTrace, "reportWorkspaceSwitchFailure");
+
+    // The gate is closed: the failed open builds only the lease's own transition.
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("WORKSPACE_TEST: boom"));
+    await expect(get().openWorkspace("/next")).resolves.toBe("failed");
+    expect(transitionSpy).toHaveBeenCalledTimes(1);
+    expect(describeSpy).not.toHaveBeenCalled();
+    expect(reportSpy).not.toHaveBeenCalled();
+
+    // The gate is open and building the report's argument throws: the result is unchanged.
+    Object.assign(globalThis, {
+      [lifecycleTrace.LIFECYCLE_TRACE_OPT_IN_KEY]: true,
+    });
+    describeSpy.mockImplementationOnce(() => {
+      throw new Error("WORKSPACE_TEST: observation");
+    });
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("WORKSPACE_TEST: boom"));
+    try {
+      await expect(get().openWorkspace("/next")).resolves.toBe("failed");
+      expect(describeSpy).toHaveBeenCalledTimes(1);
+      expect(reportSpy).not.toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(
+        globalThis,
+        lifecycleTrace.LIFECYCLE_TRACE_OPT_IN_KEY,
+      );
+    }
+  });
+
+  it("拒否（生成中の応答の中断を断った時）は、open が始まる前に終わり、switch-failed を報告しない", async () => {
+    const chatStopConfirm =
+      await import("@/application/lifecycle/chatStopConfirm");
+    const reportSpy = vi.spyOn(lifecycleTrace, "reportWorkspaceSwitchFailure");
+    vi.spyOn(chatStopConfirm, "confirmStopActiveTurn").mockReturnValueOnce(
+      Promise.resolve(false),
+    );
+    Object.assign(globalThis, {
+      [lifecycleTrace.LIFECYCLE_TRACE_OPT_IN_KEY]: true,
+    });
+    try {
+      await expect(get().openWorkspace("/next")).resolves.toBe("blocked");
+      // The refusal happens before anything starts: no native call, no report.
+      expect(vi.mocked(invoke)).not.toHaveBeenCalled();
+      expect(reportSpy).not.toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(
+        globalThis,
+        lifecycleTrace.LIFECYCLE_TRACE_OPT_IN_KEY,
+      );
+    }
   });
 
   it.each(["同じ path の再 open", "別 path", "scope 消失", "回復画面へ交替"])(
