@@ -23,8 +23,9 @@ const ENV_DISABLE_MAINTENANCE: &str = "GRIMODEX_DISABLE_NARRATIVE_MAINTENANCE";
 const ENV_DISABLE_GENERIC_IMPORT: &str = "GRIMODEX_DISABLE_GENERIC_IMPORT";
 const ENV_DISABLE_BACKGROUND_AI: &str = "GRIMODEX_DISABLE_BACKGROUND_AI";
 
-/// Pre-Foundation shadow keys. Never promoted into Native authority — Schema 4
-/// always seeds Stage 1 defaults and deletes these rows if present.
+/// Pre-Foundation shadow keys. Never promoted into Native authority. The Schema 4
+/// migration seeds the policy row (`manual-apply` for a workspace opened before
+/// Schema 4, `review-only` from Schema 4 on; flags OFF) and deletes these rows if present.
 const LEGACY_SETTING_RUNTIME_MODE: &str = "narrative.runtimeMode";
 const LEGACY_SETTING_MAINTENANCE_ENABLED: &str = "narrative.maintenanceEnabled";
 const LEGACY_SETTING_GENERIC_IMPORT_ENABLED: &str = "narrative.genericImportEnabled";
@@ -248,12 +249,42 @@ fn delete_legacy_app_settings_shadow_keys(conn: &Connection) -> anyhow::Result<(
     Ok(())
 }
 
+/// 方針の表を導入した移行（SCHEMA 4）の版。これより前の版で開いた作業場（新規は 0、
+/// 公開版は 2）は、行を作る時の初期値を `manual-apply` にする。それ以降の版で行が無い
+/// 作業場（作り直した記録）は、従来どおり `review-only` で作る。
+pub(crate) const POLICY_INTRODUCED_SCHEMA_VERSION: i32 = 4;
+
 /// Ensure singleton row exists. Idempotent; safe during migrate and open.
 ///
 /// Never promotes legacy `app_settings` values into Native authority — no public
-/// release treated those keys as authority, so Schema 4 always seeds Stage 1
-/// defaults (`review-only` / flags OFF) and deletes any shadow rows.
+/// release treated those keys as authority. The Schema 4 migration seeds
+/// `manual-apply` for a workspace opened before Schema 4 and `review-only` for one
+/// opened at Schema 4 or later (see `ensure_narrative_runtime_policy_row_for_migration`),
+/// with flags OFF, and deletes any shadow rows.
+///
+/// 移行以外の呼び出し（保存の経路など）は、この既定（`review-only`）で行を作る。
 pub fn ensure_narrative_runtime_policy_row(conn: &Connection) -> anyhow::Result<()> {
+    ensure_narrative_runtime_policy_row_with_initial_mode(conn, NarrativeRuntimeMode::ReviewOnly)
+}
+
+/// 移行の DDL から、開く前の user_version（`opened_schema_version`）に応じた初期値で行を作る。
+/// 行が既にあれば何もしない（既存の設定は変えない）。
+pub(crate) fn ensure_narrative_runtime_policy_row_for_migration(
+    conn: &Connection,
+    opened_schema_version: i32,
+) -> anyhow::Result<()> {
+    let initial = if opened_schema_version < POLICY_INTRODUCED_SCHEMA_VERSION {
+        NarrativeRuntimeMode::ManualApply
+    } else {
+        NarrativeRuntimeMode::ReviewOnly
+    };
+    ensure_narrative_runtime_policy_row_with_initial_mode(conn, initial)
+}
+
+fn ensure_narrative_runtime_policy_row_with_initial_mode(
+    conn: &Connection,
+    initial: NarrativeRuntimeMode,
+) -> anyhow::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS narrative_runtime_policy (
             singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
@@ -275,13 +306,26 @@ pub fn ensure_narrative_runtime_policy_row(conn: &Connection) -> anyhow::Result<
         |row| row.get(0),
     )?;
     if exists == 0 {
-        conn.execute(
-            "INSERT INTO narrative_runtime_policy (
-                singleton_id, runtime_mode, maintenance_enabled,
-                generic_import_enabled, background_ai_enabled, version
-             ) VALUES (1, 'review-only', 0, 0, 0, 1)",
-            [],
-        )?;
+        match initial {
+            NarrativeRuntimeMode::ManualApply => {
+                conn.execute(
+                    "INSERT INTO narrative_runtime_policy (
+                        singleton_id, runtime_mode, maintenance_enabled,
+                        generic_import_enabled, background_ai_enabled, version
+                     ) VALUES (1, 'manual-apply', 0, 0, 0, 1)",
+                    [],
+                )?;
+            }
+            _ => {
+                conn.execute(
+                    "INSERT INTO narrative_runtime_policy (
+                        singleton_id, runtime_mode, maintenance_enabled,
+                        generic_import_enabled, background_ai_enabled, version
+                     ) VALUES (1, 'review-only', 0, 0, 0, 1)",
+                    [],
+                )?;
+            }
+        }
     }
 
     delete_legacy_app_settings_shadow_keys(conn)?;
@@ -651,18 +695,35 @@ mod tests {
     #[test]
     fn missing_policy_row_fail_closed_to_review_only_defaults() {
         let db = open_db();
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM narrative_runtime_policy", [])?;
+            Ok(())
+        })
+        .expect("remove the policy row");
         let policy = load_narrative_runtime_policy_from_db(&db).expect("load");
         assert_eq!(policy.runtime_mode, NarrativeRuntimeMode::ReviewOnly);
         assert!(!policy.maintenance_enabled);
         assert!(!policy.generic_import_enabled);
         assert!(!policy.background_ai_enabled);
-        assert!(policy.version >= 1);
+        assert_eq!(policy.version, 0, "a missing row has no stored version");
         assert!(!policy.domain_apply_allowed());
     }
 
     #[test]
     fn renderer_cannot_mutate_runtime_policy_table() {
         let db = open_db();
+        let before = load_narrative_runtime_policy_from_db(&db).expect("load");
+        set_narrative_runtime_policy(
+            &db,
+            SetNarrativeRuntimePolicyInput {
+                expected_version: before.version,
+                runtime_mode: "review-only".into(),
+                maintenance_enabled: false,
+                generic_import_enabled: false,
+                background_ai_enabled: false,
+            },
+        )
+        .expect("set review-only");
         let error = db
             .execute_renderer(
                 "UPDATE narrative_runtime_policy
@@ -952,5 +1013,87 @@ mod tests {
             Ok(())
         })
         .expect("fixture");
+    }
+
+    fn raw_policy_connection() -> rusqlite::Connection {
+        rusqlite::Connection::open_in_memory().expect("open raw connection")
+    }
+
+    #[test]
+    fn new_workspace_opens_manual_apply_by_default() {
+        let _guard = env_lock().lock().expect("env lock");
+        let conn = raw_policy_connection();
+        ensure_narrative_runtime_policy_row_for_migration(&conn, 0).expect("new workspace");
+        let policy = load_narrative_runtime_policy(&conn);
+        assert_eq!(policy.runtime_mode, NarrativeRuntimeMode::ManualApply);
+        assert_eq!(policy.version, 1);
+        require_narrative_apply_allowed(&conn).expect("manual-apply allows apply");
+    }
+
+    #[test]
+    fn public_v2_workspace_without_policy_table_opens_manual_apply() {
+        let _guard = env_lock().lock().expect("env lock");
+        let conn = raw_policy_connection();
+        ensure_narrative_runtime_policy_row_for_migration(&conn, 2).expect("public v2 workspace");
+        assert_eq!(
+            load_narrative_runtime_policy(&conn).runtime_mode,
+            NarrativeRuntimeMode::ManualApply
+        );
+    }
+
+    #[test]
+    fn dev_opened_workspace_keeps_its_review_only_row() {
+        let _guard = env_lock().lock().expect("env lock");
+        let conn = raw_policy_connection();
+        // 初期値を分ける前に作られた行（version 1・review-only・保存していない）。
+        ensure_narrative_runtime_policy_row(&conn).expect("seed review-only row");
+        ensure_narrative_runtime_policy_row_for_migration(&conn, 50).expect("reopen");
+        let policy = load_narrative_runtime_policy(&conn);
+        assert_eq!(policy.runtime_mode, NarrativeRuntimeMode::ReviewOnly);
+        assert_eq!(policy.version, 1);
+    }
+
+    #[test]
+    fn rebuilt_record_without_policy_row_opens_review_only() {
+        let _guard = env_lock().lock().expect("env lock");
+        let conn = raw_policy_connection();
+        // 現在の版の marker のまま、行だけが欠けた作業場（作り直した記録）。
+        ensure_narrative_runtime_policy_row_for_migration(&conn, grimodex_core::SCHEMA_VERSION)
+            .expect("rebuild missing row");
+        assert_eq!(
+            load_narrative_runtime_policy(&conn).runtime_mode,
+            NarrativeRuntimeMode::ReviewOnly
+        );
+    }
+
+    #[test]
+    fn saved_policy_is_not_changed_by_migration_under_the_new_default() {
+        let _guard = env_lock().lock().expect("env lock");
+        let conn = raw_policy_connection();
+        ensure_narrative_runtime_policy_row_for_migration(&conn, 0).expect("new workspace");
+        conn.execute(
+            "UPDATE narrative_runtime_policy
+                SET runtime_mode = 'review-only', version = version + 1
+              WHERE singleton_id = 1",
+            [],
+        )
+        .expect("save review-only");
+        ensure_narrative_runtime_policy_row_for_migration(&conn, 0).expect("reopen");
+        let policy = load_narrative_runtime_policy(&conn);
+        assert_eq!(policy.runtime_mode, NarrativeRuntimeMode::ReviewOnly);
+        assert_eq!(policy.version, 2);
+
+        conn.execute(
+            "UPDATE narrative_runtime_policy
+                SET runtime_mode = 'automatic', version = version + 1
+              WHERE singleton_id = 1",
+            [],
+        )
+        .expect("save automatic");
+        ensure_narrative_runtime_policy_row_for_migration(&conn, 0).expect("reopen automatic");
+        assert_eq!(
+            load_narrative_runtime_policy(&conn).runtime_mode,
+            NarrativeRuntimeMode::Automatic
+        );
     }
 }
