@@ -516,6 +516,7 @@ fn same_surface_unchecked_count_ignores_blank_aliases_and_other_projects() -> Re
         let scan = collect_entry_surfaces(conn, PROJECT)?;
         assert_eq!(scan.surfaces["zuvemi"].len(), 2);
         assert_eq!(scan.unchecked_entry_count(), 0);
+        assert_eq!(collect_entry_surfaces(conn, OTHER_PROJECT)?.unchecked_entry_count(), 1);
         assert_eq!(active_ambiguous_count(conn, PROJECT)?, 0);
         Ok(())
     })?;
@@ -527,7 +528,7 @@ fn same_surface_unchecked_count_ignores_blank_aliases_and_other_projects() -> Re
 }
 
 #[test]
-fn same_surface_unchecked_entry_deletion_does_not_resolve_a_surface_by_id() -> Result<()> {
+fn same_surface_entry_deletion_does_not_resolve_a_surface_by_id() -> Result<()> {
     fixture()?.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
         let confirmed = confirm_finding(&tx, PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?;
@@ -536,6 +537,88 @@ fn same_surface_unchecked_entry_deletion_does_not_resolve_a_surface_by_id() -> R
         assert_eq!(detail(&tx, &confirmed.finding.finding_id, 102)?, confirmed);
         Ok(())
     })
+}
+
+#[test]
+fn same_surface_unchecked_save_holds_findings_and_keeps_the_connection_usable() -> Result<()> {
+    let db = fixture()?;
+    save_surface(&db, 1, json!({"name": "ZUVEMI"}))?;
+    let id =
+        SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?.finding_id(PROJECT);
+    let rows = |conn: &Connection| -> Result<(i64, i64)> {
+        Ok(conn.query_row(
+            "SELECT (SELECT count(*) FROM narrative_structure_health_findings),
+                    (SELECT count(*) FROM narrative_structure_health_changes)",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?)
+    };
+    let before = db.with_conn(|conn| {
+        assert_eq!(active_ambiguous_count(conn, PROJECT)?, 1);
+        Ok((rows(conn)?, detail(conn, &id, 0)?))
+    })?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO codex_entries (project_id, id, name, aliases)
+             VALUES (?1, 'entry-broken', 'Broken', CAST(X'FF' AS TEXT))",
+            [PROJECT],
+        )?;
+        Ok(())
+    })?;
+    // The unreadable row holds the check that runs after this save's commit: the save
+    // succeeds, the connection stays usable, and the open finding is not resolved.
+    let saved = save_surface(&db, 2, json!({"name": "Solo"}))?;
+    assert_eq!(saved["version"], 3);
+    assert!(db.connection_reusable());
+    db.with_conn(|conn| {
+        assert_eq!(active_ambiguous_count(conn, PROJECT)?, 1);
+        assert_eq!(detail(conn, &id, 0)?, before.1);
+        assert_eq!(rows(conn)?, before.0);
+        Ok(())
+    })
+}
+
+#[test]
+fn same_surface_unchecked_entry_deleted_catches_up_on_the_delete_check() -> Result<()> {
+    let db = fixture()?;
+    save_surface(&db, 1, json!({"name": "ZUVEMI"}))?;
+    let id =
+        SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?.finding_id(PROJECT);
+    let opened = db.with_conn(|conn| {
+        assert_eq!(active_ambiguous_count(conn, PROJECT)?, 1);
+        detail(conn, &id, 0)
+    })?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO codex_entries (project_id, id, name, aliases, version)
+             VALUES (?1, 'entry-broken', 'Zuvemi', '[', 1)",
+            [PROJECT],
+        )?;
+        Ok(())
+    })?;
+    // While the unreadable row exists, the save path holds the check, so the open
+    // finding stays as it was even though the readable entries no longer share the surface.
+    save_surface(&db, 2, json!({"name": "Solo"}))?;
+    db.with_conn(|conn| {
+        assert_eq!(detail(conn, &id, 0)?, opened);
+        Ok(())
+    })?;
+    // Deleting the unreadable entry runs the check after its commit. The surface is no
+    // longer shared, so the finding must catch up and resolve.
+    let mut payload = entry_delete_payload();
+    payload.entry_id = "entry-broken".into();
+    payload.base_version = 1;
+    agent_codex_delete_impl(&db, payload)?;
+    db.with_conn(|conn| {
+        let caught_up = detail(conn, &id, 0)?;
+        assert_eq!(caught_up.finding.state, "resolved");
+        assert_eq!(caught_up.history[0].change_kind, "resolved");
+        assert!(caught_up.finding.version > opened.finding.version);
+        assert_eq!(active_ambiguous_count(conn, PROJECT)?, 0);
+        Ok(())
+    })?;
+    assert!(db.connection_reusable());
+    Ok(())
 }
 
 #[test]
