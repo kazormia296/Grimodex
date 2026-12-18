@@ -2625,7 +2625,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     },
   );
 
-  it("取り込み済み提案の再承認は最大4096件を受け付ける", async () => {
+  it("取り込み済み提案の再承認は最大200件を受け付ける", async () => {
     const method = vi
       .fn()
       .mockResolvedValue(
@@ -2636,7 +2636,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     });
     const payload = {
       projectId: "p1",
-      targets: Array.from({ length: 4096 }, (_, index) => ({
+      targets: Array.from({ length: 200 }, (_, index) => ({
         proposalId: `p${index}`,
         revisionId: `v${index}`,
       })),
@@ -2651,14 +2651,14 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(method).toHaveBeenCalledExactlyOnceWith(payload);
   });
 
-  it("取り込み済み提案の再承認は4096件を超えるpayloadをN-APIへ渡さない", async () => {
+  it("取り込み済み提案の再承認は200件を超えるpayloadをN-APIへ渡さない", async () => {
     const method = vi.fn();
     const { backend } = fakeBackend({
       narrativeExtractionReapproveAppliedProposals: method,
     });
     const payload = {
       projectId: "p1",
-      targets: Array.from({ length: 4097 }, (_, index) => ({
+      targets: Array.from({ length: 201 }, (_, index) => ({
         proposalId: `p${index}`,
         revisionId: `v${index}`,
       })),

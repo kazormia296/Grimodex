@@ -181,7 +181,7 @@ describe("summarizeRemovals", () => {
 });
 
 describe("reapproveInChunks", () => {
-  it.each([4096, 4097])(
+  it.each([200, 201])(
     "sends exactly the requested targets for %i proposals",
     async (size) => {
       const targets = targetsOfSize(size);
@@ -197,9 +197,7 @@ describe("reapproveInChunks", () => {
         unprocessed: 0,
       });
       const chunks =
-        size === 4096
-          ? [targets]
-          : [targets.slice(0, 4096), targets.slice(4096)];
+        size === 200 ? [targets] : [targets.slice(0, 200), targets.slice(200)];
       expect(reapprove.mock.calls).toEqual(
         chunks.map((targets) => [{ projectId, targets }]),
       );
@@ -218,7 +216,7 @@ describe("reapproveInChunks", () => {
   });
 
   it("keeps the sent chunk's results when the request becomes stale", async () => {
-    const targets = targetsOfSize(4097);
+    const targets = targetsOfSize(201);
     let current = true;
     reapprove.mockImplementationOnce(async ({ targets }) => {
       current = false;
@@ -228,7 +226,7 @@ describe("reapproveInChunks", () => {
     await expect(
       reapproveInChunks(projectId, targets, () => current),
     ).resolves.toEqual({
-      approved: 4096,
+      approved: 200,
       skipped: [],
       failed: [],
       stopped: true,
@@ -238,7 +236,7 @@ describe("reapproveInChunks", () => {
   });
 
   it("stops on Native's stopped result and counts only unsent targets", async () => {
-    const targets = targetsOfSize(4097);
+    const targets = targetsOfSize(201);
     reapprove.mockResolvedValueOnce({
       ...allApproved(targets.slice(0, 1)),
       stopped: true,
@@ -257,11 +255,11 @@ describe("reapproveInChunks", () => {
   });
 
   it("preserves earlier results and the original error when a later chunk rejects", async () => {
-    const targets = targetsOfSize(8193);
+    const targets = targetsOfSize(401);
     const error = new Error("command failed");
     const failed = [{ proposalId: "p-2", code: "NEX_REAPPROVE_FAILED" }];
     reapprove.mockResolvedValueOnce({
-      ...allApproved(targets.slice(3, 4096)),
+      ...allApproved(targets.slice(3, 200)),
       skipped: [
         { proposalId: "p-0", reasons: ["already-approved"] },
         { proposalId: "p-1", reasons: ["event-missing", "revision-changed"] },
@@ -272,7 +270,7 @@ describe("reapproveInChunks", () => {
 
     const result = await reapproveInChunks(projectId, targets, isCurrent);
     expect(result).toEqual({
-      approved: 4094,
+      approved: 198,
       skipped: [
         { proposalId: "p-1", reason: "event-missing" },
         { proposalId: "p-1", reason: "revision-changed" },

@@ -8,11 +8,14 @@ use uuid::Uuid;
 use super::bulk_approval::{failure_code, run_approval_targets, Outcome};
 pub(super) use super::redecidable_proposals::{judge_reapproval, Eligibility};
 use super::repository::{append_event_existence_decisions_in_tx, EventExistenceChange};
-use super::{with_immediate_transaction, ChronicleBulkApproveTarget, BULK_APPROVE_MAX_TARGETS};
+use super::{with_immediate_transaction, ChronicleBulkApproveTarget};
 use crate::narrative_runtime_policy::{
     require_narrative_extraction_allowed, NARRATIVE_ENGINE_DISABLED,
 };
 use crate::Database;
+
+/// 承認し直しの 1 命令が受け付ける件数の上限。一括承認の上限（`BULK_APPROVE_MAX_TARGETS`）とは別に持つ。
+const REAPPROVE_MAX_TARGETS: usize = 200;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -29,8 +32,8 @@ impl ReapproveAppliedProposalsPayload {
             "NEX_REAPPROVE_INVALID: invalid projectId"
         );
         anyhow::ensure!(
-            (1..=BULK_APPROVE_MAX_TARGETS).contains(&self.targets.len()),
-            "NEX_REAPPROVE_INVALID: targets must hold 1..={BULK_APPROVE_MAX_TARGETS} entries"
+            (1..=REAPPROVE_MAX_TARGETS).contains(&self.targets.len()),
+            "NEX_REAPPROVE_INVALID: targets must hold 1..={REAPPROVE_MAX_TARGETS} entries"
         );
         let mut seen = BTreeSet::new();
         for target in &self.targets {
