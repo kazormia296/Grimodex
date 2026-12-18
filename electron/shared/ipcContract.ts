@@ -2056,9 +2056,9 @@ function requireReapproveAppliedProposalsPayload(
   };
   const projectId = exactString(payload, "projectId", "projectId");
   const rawTargets = requireArray(payload, "targets", command);
-  if (rawTargets.length < 1 || rawTargets.length > 4096) {
+  if (rawTargets.length < 1 || rawTargets.length > 200) {
     throw new Error(
-      `invalid args \`targets\` for command \`${command}\`: expected 1..4096 items`,
+      `invalid args \`targets\` for command \`${command}\`: expected 1..200 items`,
     );
   }
   const seenProposalIds = new Set<string>();

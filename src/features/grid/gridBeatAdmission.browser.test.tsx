@@ -435,7 +435,7 @@ describe.each([true, false])("Grid 先着 (追加=%s)", (add) => {
     );
   }
 
-  it.each([true, false])("静止と離脱失敗の再試行 (失敗=%s)", async (fail) => {
+  it.each([true, false])("静止と離脱の保存 (失敗=%s)", async (fail) => {
     const view = grid(add);
     const input = await view.edit("new");
     const end = holdWrite(fail);
@@ -452,16 +452,19 @@ describe.each([true, false])("Grid 先着 (追加=%s)", (add) => {
         );
         expect(recovery()).toMatchObject([{ text: "new" }]);
         await checkAi(true);
-        await act(async () => flush());
+        // 閉じた後の失敗は、次の静止点では書かれず、回収に入る。
+        await act(async () => expect(flush()).rejects.toThrow());
       } else expect(error).toBeUndefined();
     } finally {
       lease.release();
     }
     expect(input.isConnected).toBe(false);
-    expect(recovery()).toEqual([]);
-    expect(row().version).toBe(2);
-    expect(writes).toHaveBeenCalledTimes(fail ? 2 : 1);
-    await checkAi(false);
+    expect(recovery()).toEqual(
+      fail ? [expect.objectContaining({ text: "new" })] : [],
+    );
+    expect(row().version).toBe(fail ? 1 : 2);
+    expect(writes).toHaveBeenCalledTimes(1);
+    await checkAi(fail);
   });
 
   it("離脱後の未取消失敗を明示破棄すると解放", async () => {

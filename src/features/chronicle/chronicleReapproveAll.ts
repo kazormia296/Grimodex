@@ -7,8 +7,11 @@ import {
   type ReapproveAppliedProposalsResult,
 } from "@/application/narrative-extraction/nativeApi";
 
-/** The command takes 1..4096 targets (Native: `BULK_APPROVE_MAX_TARGETS`). */
+/** Bulk approve takes 1..4096 targets (Native: `BULK_APPROVE_MAX_TARGETS`). */
 export const CHRONICLE_BULK_APPROVE_MAX_TARGETS = 4096;
+
+/** Reapprove takes 1..200 targets per command (Native: `REAPPROVE_MAX_TARGETS`). */
+export const CHRONICLE_REAPPROVE_MAX_TARGETS = 200;
 
 export type LoadRedecidableProposalsResult =
   | {
@@ -114,10 +117,7 @@ export async function reapproveInChunks(
       stopped = true;
       break;
     }
-    const chunk = targets.slice(
-      sent,
-      sent + CHRONICLE_BULK_APPROVE_MAX_TARGETS,
-    );
+    const chunk = targets.slice(sent, sent + CHRONICLE_REAPPROVE_MAX_TARGETS);
     sent += chunk.length;
     let result: ReapproveAppliedProposalsResult;
     try {

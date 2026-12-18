@@ -38,6 +38,7 @@ import {
   EXTERNAL_WRITE_FEED_STARTED_MARK,
   FEED_SETTLE_BACKSTOP_MS,
   FEED_SETTLE_DECISION_BUDGET_MS,
+  FEED_SETTLE_SAMPLE_MS,
 } from "../electron/scripts/mastra-agent-turn-product-journey.mjs";
 import { waitUntil } from "../electron/scripts/product-journey-harness.mjs";
 
@@ -554,8 +555,8 @@ test("the gate run rethrows its own failure when the close fails too", async () 
 
 test("the journey's own open waits for the app's open of this workspace to hydrate, before its baseline", () => {
   const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
-  const wait = source.indexOf(
-    "await waitForStartupOpenHydrated(harness, gate.page, workspace);",
+  const wait = source.search(
+    /await waitForStartupOpenHydrated\(\s*harness,\s*gate\.page,\s*workspace,\s*\{\s*report:\s*hydrateSampling,?\s*\}\s*,?\s*\)/u,
   );
   const baseline = source.indexOf(
     "const marksBaseline = await withinProbeBudget(",
@@ -573,11 +574,11 @@ test("the journey's own open waits for the app's open of this workspace to hydra
 
 test("the journey waits for the app's feed start to settle after its open hydrates, and before its open", () => {
   const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
-  const hydrated = source.indexOf(
-    "await waitForStartupOpenHydrated(harness, gate.page, workspace);",
+  const hydrated = source.search(
+    /await waitForStartupOpenHydrated\(\s*harness,\s*gate\.page,\s*workspace,\s*\{\s*report:\s*hydrateSampling,?\s*\}\s*,?\s*\)/u,
   );
   const settled = source.search(
-    /await waitForExternalWriteFeedSettled\(\s*harness,\s*gate\.page,?\s*\)/u,
+    /await waitForExternalWriteFeedSettled\(\s*harness,\s*gate\.page,\s*\{\s*report:\s*feedSampling,?\s*\}\s*,?\s*\)/u,
   );
   const baseline = source.indexOf(
     "const marksBaseline = await withinProbeBudget(",
@@ -587,6 +588,14 @@ test("the journey waits for the app's feed start to settle after its open hydrat
   );
   assert.ok(hydrated > 0 && hydrated < settled);
   assert.ok(settled < baseline && baseline < open);
+});
+
+test("the before-open timing log carries the time since the settle and the wait's sampling counts", () => {
+  const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
+  assert.match(source, /sinceSettledMs=\$\{sinceSettled\}/u);
+  assert.match(source, /samples=\$\{report\.samples\}/u);
+  assert.match(source, /readAvgMs=/u);
+  assert.match(source, /readMaxMs=/u);
 });
 
 test("the feed-start marks the journey waits for are the names the app records", () => {
@@ -644,6 +653,32 @@ test("the startup wait returns once the app's open has hydrated, inside its budg
   const fixture = startupFixture({ hydratedAt: 20_000 });
   await startupWait(fixture);
   assert.deepEqual(fixture.timeouts, []);
+});
+
+test("the startup wait asks the harness for the sample interval, not the 500 ms default", async () => {
+  const fixture = startupFixture({ hydratedAt: 20_000 });
+  const asked = [];
+  const fakeWaitUntil = fixture.harness.waitUntil;
+  fixture.harness.waitUntil = (fn, label, timeoutMs, intervalMs, options) => {
+    asked.push(intervalMs);
+    return fakeWaitUntil(fn, label, timeoutMs, intervalMs, options);
+  };
+  await startupWait(fixture);
+  assert.deepEqual(asked, [FEED_SETTLE_SAMPLE_MS]);
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("the startup wait reports its sample count for the timing log", async () => {
+  const fixture = startupFixture({ hydratedAt: 20_000 });
+  const report = {};
+  await waitForStartupOpenHydrated(
+    fixture.harness,
+    fixture.page,
+    AUDIT_WORKSPACE,
+    { now: fixture.now, report },
+  );
+  assert.equal(report.samples, 2);
+  assert.ok(report.readMsMax >= 0);
 });
 
 test("an app's open that never hydrates fails at the budget with its fixed code and last phase, and the harness timeout stays unused", async () => {
@@ -758,6 +793,19 @@ test("a mark read that throws ends the feed-start wait at once, with its own err
   const fixture = feedFixture({ readThrows: true });
   await assert.rejects(feedWait(fixture), { message: "mark read threw" });
   assert.deepEqual(fixture.timeouts, []);
+});
+
+test("the feed-start wait asks the harness for the sample interval, not the 500 ms default", async () => {
+  const fixture = feedFixture({ startedAt: 10_000, settledAt: 20_000 });
+  const asked = [];
+  const fakeWaitUntil = fixture.harness.waitUntil;
+  fixture.harness.waitUntil = (fn, label, timeoutMs, intervalMs, options) => {
+    asked.push(intervalMs);
+    return fakeWaitUntil(fn, label, timeoutMs, intervalMs, options);
+  };
+  assert.deepEqual(await feedWait(fixture), { started: 1, settled: 1 });
+  assert.deepEqual(asked, [FEED_SETTLE_SAMPLE_MS]);
+  assert.ok(FEED_SETTLE_SAMPLE_MS >= 10 && FEED_SETTLE_SAMPLE_MS <= 25);
 });
 
 test("the feed-start wait keeps the 30 s decision budget, and its harness backstop stays above it", () => {

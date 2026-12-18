@@ -394,6 +394,11 @@ interface BeatListItemProps {
   onEditingChange?: (editing: boolean) => void;
 }
 
+/** 欄の 1 回分の保存の状態。保存が失敗すると、その欄の参加者に失敗の印（failure）が付く。 */
+interface GridBeatEditSession {
+  failure: { error: unknown } | null;
+}
+
 // 読込中に一度でも所有・対象が替わったら、解除後もその読込では開かない。
 export function useGridBeatRead(sceneId: string) {
   const pending = useRef<(() => void) | null>(null);
@@ -445,6 +450,8 @@ function BeatListItem({
   const [draftBeatId, setDraftBeatId] = useState<string | null>(null);
   // 開いた時の行。保存は、DB の行がこれと同じ時だけ書く（別の窓の変更を消さない）。
   const draftBeforeRef = useRef<UnplacedBeat | null>(null);
+  // 欄の 1 回分。開くたびに新しい印から始め、閉じた欄の印は次の欄へ渡さない。
+  const editSessionRef = useRef<GridBeatEditSession | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const editingRef = useRef(false);
   const mountedRef = useRef(true);
@@ -513,6 +520,7 @@ function BeatListItem({
       setDraftBeatId(loaded.id);
       setDraft(loaded.text);
       setSavedDraft(loaded.text);
+      editSessionRef.current = { failure: null };
       setEditing(true);
       opened = true;
       setTimeout(() => {
@@ -535,12 +543,32 @@ function BeatListItem({
     options?: QuiescenceParticipantFlushOptions,
   ): Promise<void> {
     if (!editingRef.current) return;
+    // この保存を出した欄の印。拒まれた時も、例外で失敗した時も、その欄の参加者に付く。
+    const session = editSessionRef.current;
     const cancelled = field.mark.cancelled;
     field.update();
-    await draftController.save(options).finally(field.settled);
+    try {
+      await draftController.save(options).finally(field.settled);
+    } catch (error) {
+      if (session) session.failure = { error };
+      throw error;
+    }
+    // 保存に成功したら、その欄の印を外す。閉じた後の別の欄の印には触れない。
+    if (session) session.failure = null;
     if (field.mark.cancelled !== cancelled) return;
     endEditingSession();
     if (mountedRef.current) setEditing(false);
+  }
+
+  // 参加者からの flush（静止点・アンマウント時の背景の書込み）。欄がアンマウントされた後に、
+  // 保存に失敗した下書きは書かずに拒む。拒まれた下書きは参加者を外さず、回収の対象にする。
+  // 欄が開いたままなら、印があっても今のとおり再試行する。
+  function flushDraft(
+    options?: QuiescenceParticipantFlushOptions,
+  ): Promise<void> {
+    const failure = editSessionRef.current?.failure;
+    if (failure && !mountedRef.current) return Promise.reject(failure.error);
+    return commit(options);
   }
 
   function cancel() {
@@ -557,17 +585,20 @@ function BeatListItem({
     enabled: editing,
     isDirty: () => editingRef.current && draftController.dirty,
     generation: () => draftController.generation,
-    flush: commit,
+    flush: flushDraft,
     discard: cancel,
-    recovery: () =>
-      editingRef.current
-        ? {
-            kind: "grid-beat",
-            sceneId,
-            beatId: draftBeatId,
-            text: draftController.latestValue,
-          }
-        : null,
+    recovery: () => {
+      if (!editingRef.current) return null;
+      const text = draftController.latestValue;
+      return {
+        kind: "grid-beat",
+        sceneId,
+        beatId: draftBeatId,
+        text,
+        // 文が空（trim 後が空）の下書きは、書き出しで削除の印を付ける。編集の経路と同じ判定。
+        ...(text.trim() === "" ? { deletion: true } : {}),
+      };
+    },
   });
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
