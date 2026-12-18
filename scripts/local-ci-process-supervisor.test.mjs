@@ -9,6 +9,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { runLocalCiCommand } from "./local-ci-process-supervisor.mjs";
 import { resolveC2ZcRustAcceptanceCandidate } from "./c2zc-rust-acceptance-receipt.mjs";
@@ -60,6 +61,18 @@ test("captures successful stdout and stderr with exact hashes", async (t) => {
   }
 });
 
+async function waitForPid(file, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const text = await readFile(file, "utf8").catch(() => "");
+    if (/^\d+$/u.test(text)) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`grandchild pid not recorded within ${timeoutMs} ms`);
+    }
+    await delay(10);
+  }
+}
+
 test("timeout terminates the whole process group with TERM then KILL", async (t) => {
   const root = await fixture(t);
   const marker = path.join(root, "grandchild-ready");
@@ -69,14 +82,17 @@ test("timeout terminates the whole process group with TERM then KILL", async (t)
     `require('node:fs').writeFileSync(${JSON.stringify(marker)},String(child.pid));`,
     "process.on('SIGTERM',()=>{});setInterval(()=>{},1000);",
   ].join("");
-  const result = await runLocalCiCommand(nodeCommand(source), {
+  const running = runLocalCiCommand(nodeCommand(source), {
     killGraceMs: 1_000,
     logDirectory: ".logs",
     root,
     taskId: "timeout",
     termGraceMs: 50,
-    timeoutMs: 150,
+    timeoutMs: 2_000,
   });
+  // Wait until the grandchild pid is recorded, before the timeout sends TERM.
+  await waitForPid(marker, 1_500);
+  const result = await running;
 
   assert.equal(result.timedOut, true);
   assert.equal(result.cleanup.termSent, true);
