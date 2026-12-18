@@ -256,10 +256,19 @@ impl<'a> SubjectKey<'a> {
     }
 }
 
-fn collect_entry_surfaces(
-    conn: &Connection,
-    project_id: &str,
-) -> anyhow::Result<HashMap<String, Vec<String>>> {
+#[derive(Default)]
+struct EntrySurfaceScan {
+    surfaces: HashMap<String, Vec<String>>,
+    unchecked_entries: usize,
+}
+
+impl EntrySurfaceScan {
+    fn unchecked_entry_count(&self) -> usize {
+        self.unchecked_entries
+    }
+}
+
+fn collect_entry_surfaces(conn: &Connection, project_id: &str) -> anyhow::Result<EntrySurfaceScan> {
     fn aliases(raw: Option<String>) -> serde_json::Result<Vec<String>> {
         match raw {
             Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw),
@@ -267,12 +276,7 @@ fn collect_entry_surfaces(
         }
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT id, name, aliases, excluded_aliases FROM codex_entries WHERE project_id = ?1",
-    )?;
-    let mut rows = stmt.query([project_id])?;
-    let mut surfaces = HashMap::<String, Vec<String>>::new();
-    while let Some(row) = rows.next()? {
+    fn read_entry(row: &Row<'_>) -> anyhow::Result<(String, HashSet<String>)> {
         let id: String = row.get(0)?;
         let mut names: HashSet<_> = aliases(row.get(2)?)?
             .iter()
@@ -282,11 +286,24 @@ fn collect_entry_surfaces(
             names.remove(&normalize_surface(&excluded));
         }
         names.insert(normalize_surface(&row.get::<_, String>(1)?));
+        Ok((id, names))
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT id, name, aliases, excluded_aliases FROM codex_entries WHERE project_id = ?1",
+    )?;
+    let mut rows = stmt.query([project_id])?;
+    let mut scan = EntrySurfaceScan::default();
+    while let Some(row) = rows.next()? {
+        let Ok((id, names)) = read_entry(row) else {
+            scan.unchecked_entries += 1;
+            continue;
+        };
         for name in names.into_iter().filter(|name| !name.is_empty()) {
-            surfaces.entry(name).or_default().push(id.clone());
+            scan.surfaces.entry(name).or_default().push(id.clone());
         }
     }
-    Ok(surfaces)
+    Ok(scan)
 }
 
 fn detect_same_surfaces_in_tx(
@@ -295,7 +312,13 @@ fn detect_same_surfaces_in_tx(
     now_ms: i64,
 ) -> anyhow::Result<()> {
     require_transaction(conn)?;
-    let surfaces = collect_entry_surfaces(conn, project_id)?;
+    let scan = collect_entry_surfaces(conn, project_id)?;
+    let unchecked_entry_count = scan.unchecked_entry_count();
+    // A partial match set could change the basis or resolve a finding, clearing a decision.
+    if unchecked_entry_count != 0 {
+        tracing::warn!(unchecked_entry_count, "same-surface check skipped");
+        return Ok(());
+    }
     let mut previous = conn
         .prepare(
             "SELECT finding_id FROM narrative_structure_health_findings
@@ -303,7 +326,7 @@ fn detect_same_surfaces_in_tx(
         )?
         .query_map([project_id], |row| row.get::<_, FindingId>(0))?
         .collect::<rusqlite::Result<HashSet<_>>>()?;
-    for (surface, entries) in surfaces {
+    for (surface, entries) in scan.surfaces {
         if entries.len() < 2 {
             continue;
         }
