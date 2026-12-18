@@ -256,8 +256,10 @@ pub(crate) const POLICY_INTRODUCED_SCHEMA_VERSION: i32 = 4;
 /// Ensure singleton row exists. Idempotent; safe during migrate and open.
 ///
 /// Never promotes legacy `app_settings` values into Native authority — no public
-/// release treated those keys as authority, so Schema 4 always seeds Stage 1
-/// defaults (`review-only` / flags OFF) and deletes any shadow rows.
+/// release treated those keys as authority. The Schema 4 migration seeds
+/// `manual-apply` for a workspace opened before Schema 4 and `review-only` for one
+/// opened at Schema 4 or later (see `ensure_narrative_runtime_policy_row_for_migration`),
+/// with flags OFF, and deletes any shadow rows.
 ///
 /// 移行以外の呼び出し（保存の経路など）は、この既定（`review-only`）で行を作る。
 pub fn ensure_narrative_runtime_policy_row(conn: &Connection) -> anyhow::Result<()> {

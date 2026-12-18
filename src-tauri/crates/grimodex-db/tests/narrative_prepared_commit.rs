@@ -1733,7 +1733,7 @@ fn legacy_unbound_revision_fails_closed_at_prepare() {
             created_by: Some("reviewer".to_string()),
         },
     )
-    .expect("approve legacy proposal for review-only proof");
+    .expect("approve legacy proposal before prepare");
     enable_manual_apply(&db);
     let error = narrative_extraction::narrative_extraction_prepare_commit(
         &db,
