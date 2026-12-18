@@ -1,4 +1,7 @@
-import { captureCodexDeletion } from "@/features/trash-bin/captureHooks";
+import {
+  cancelPendingTrash,
+  captureCodexDeletion,
+} from "@/features/trash-bin/captureHooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setCodexEditConflictHandler, useCodexStore } from "./codexStore";
 import { CodexVersionConflictError } from "./occ";
@@ -110,6 +113,7 @@ vi.mock("@/features/trash-bin/captureHooks", async (importOriginal) => {
   return {
     ...actual,
     captureCodexDeletion: vi.fn(actual.captureCodexDeletion),
+    cancelPendingTrash: vi.fn(actual.cancelPendingTrash),
   };
 });
 
@@ -150,6 +154,7 @@ const mockGetCodexEntry = vi.mocked(getCodexEntry);
 const mockCreateCodexEntry = vi.mocked(createCodexEntry);
 const mockUpdateCodexEntry = vi.mocked(updateCodexEntry);
 const mockDeleteCodexEntry = vi.mocked(deleteCodexEntry);
+const mockCancelPendingTrash = vi.mocked(cancelPendingTrash);
 const mockSearchCodexEntries = vi.mocked(searchCodexEntries);
 const mockRecord = vi.mocked(recordChangeEvent);
 const mockAnnounce = vi.mocked(announce);
@@ -1305,6 +1310,50 @@ describe("codexStore", () => {
       expect(row.contextMode).toBe("mentioned");
       await replay("redo");
       expect(row.contextMode).toBe("always");
+    });
+  });
+
+  describe("項目の削除の取消し", () => {
+    // 削除を通った項目 ID は、この起動中ずっと版の対応を使わない（historyVersionLink）。
+    // 後の節と ID を分けて、他の試験の版の照合を汚さない。
+    const orderEntry = { ...mockEntry, id: "codex-order-1" };
+
+    beforeEach(() => {
+      useCodexStore.setState({
+        entries: [orderEntry],
+        selectedEntry: orderEntry,
+        completionTargets: [completionTarget(orderEntry)],
+      });
+      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      mockListCodexEntries.mockResolvedValue([]);
+    });
+
+    afterEach(() => {
+      mockCreateCodexEntry.mockReset();
+      mockDeleteCodexEntry.mockReset();
+      mockListCodexEntries.mockReset();
+    });
+
+    it("creates the entry before releasing the pending trash record", async () => {
+      await useCodexStore.getState().remove("codex-order-1");
+
+      let finishCreate!: (result: CodexEntryWriteResult) => void;
+      mockCreateCodexEntry.mockImplementationOnce(
+        () =>
+          new Promise<CodexEntryWriteResult>((resolve) => {
+            finishCreate = resolve;
+          }),
+      );
+      const undo = useGlobalHistoryStore.getState().undo();
+      await vi.waitFor(() => expect(mockCreateCodexEntry).toHaveBeenCalled());
+      expect(mockCancelPendingTrash).not.toHaveBeenCalled();
+
+      finishCreate(attachWrittenVersion({ ...orderEntry, version: 1 }, 1));
+      await undo;
+      expect(mockCancelPendingTrash).toHaveBeenCalledTimes(1);
+      expect(order(mockCancelPendingTrash)).toBeGreaterThan(
+        order(mockCreateCodexEntry),
+      );
     });
   });
 
