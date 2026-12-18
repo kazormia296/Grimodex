@@ -95,6 +95,8 @@ function GridSceneCardImpl({
   const [beatDraft, setBeatDraft] = useState("");
   const beatInputRef = useRef<HTMLTextAreaElement>(null);
   const addingBeatRef = useRef(false);
+  // 追加欄の保存が失敗した印。欄がアンマウントされた後の静止点で、書込みを拒むために使う。
+  const addFailureRef = useRef<{ error: unknown } | null>(null);
   // 押してから欄を開く（または止める・取り消す）まで、追加を一本に保つ同期の印（見た目は変えない）。
   const addRequestRef = useRef(false);
   const mountedRef = useRef(true);
@@ -301,7 +303,14 @@ function GridSceneCardImpl({
     options?: QuiescenceParticipantFlushOptions,
   ): Promise<void> {
     if (!addingBeatRef.current) return;
-    await beatController.save(options).finally(field.settled);
+    // 保存に失敗したら、その印を付ける。閉じた後の静止点で、この印があれば書込みを拒む。
+    try {
+      await beatController.save(options).finally(field.settled);
+    } catch (error) {
+      addFailureRef.current = { error };
+      throw error;
+    }
+    addFailureRef.current = null;
     addingBeatRef.current = false;
     if (mountedRef.current) {
       setAddingBeat(false);
@@ -309,11 +318,23 @@ function GridSceneCardImpl({
     }
   }
 
+  // 参加者からの flush（静止点・アンマウント時の背景の書込み）。欄がアンマウントされた後に、
+  // 保存に失敗した文は書かずに拒む。拒まれた文は参加者を外さず、回収の対象にする。
+  // 欄が開いたままなら、印があっても今のとおり再試行する。
+  function flushBeat(
+    options?: QuiescenceParticipantFlushOptions,
+  ): Promise<void> {
+    const failure = addFailureRef.current;
+    if (failure && !mountedRef.current) return Promise.reject(failure.error);
+    return commitBeat(options);
+  }
+
   function cancelBeat() {
     if (!addingBeatRef.current) return;
     const current = beatController.latestValue;
     beatController.reset({ ...current, text: "" });
     field.cancel();
+    addFailureRef.current = null;
     addingBeatRef.current = false;
     if (mountedRef.current) {
       setAddingBeat(false);
@@ -327,7 +348,7 @@ function GridSceneCardImpl({
     enabled: addingBeat,
     isDirty: () => addingBeatRef.current && beatController.dirty,
     generation: () => beatController.generation,
-    flush: commitBeat,
+    flush: flushBeat,
     discard: cancelBeat,
     recovery: () =>
       addingBeatRef.current
