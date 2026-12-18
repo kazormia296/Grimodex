@@ -172,7 +172,7 @@ export type D2aRoute =
 
 /**
  * `own-data-read` (K3/2): typed reads of the author's own data that publish
- * nothing outside the profile.  49 commands, each checked by K3/2 to have no
+ * nothing outside the profile.  51 commands, each checked by K3/2 to have no
  * write in its function body.  A command belongs here, in `DENIED_COMMANDS`,
  * in `INTERNAL_COMMANDS`, in the license ledger or in the typed-result
  * ledger, never two; adding or removing a command here needs a new draftRef.
@@ -241,6 +241,9 @@ const OWN_DATA_READ_COMMANDS = [
   "narrative_maintenance_stale_proposal_scenes",
   // Chronicle record comparison (1; chronicle_event_record_comparison is DR-SRA1-S6-9, read only)
   "chronicle_event_record_comparison",
+  // Structure health reads (2; DR-M3-70, read only)
+  "narrative_structure_health_list",
+  "narrative_structure_health_detail",
 ] as const satisfies readonly (keyof typeof NAPI_COMMANDS)[];
 
 /**

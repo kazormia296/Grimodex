@@ -4,7 +4,7 @@
  *
  * - 同じ名前の Codex を 2 件作ると、保存の後の検出器が同じ表記の注意（finding）を 1 件作る。
  *   その系譜と版は、narrative_structure_health_list を addon から直接読んで得る。この一覧は IPC の
- *   命令表（NAPI_COMMANDS）に無いので、IPC の経路だけでは系譜を取れない。
+ *   命令表（NAPI_COMMANDS）にも載っている。
  * - 期限が過去の snooze は Native の取引の検査が拒み、未来の snooze は版を 1 つ進める。
  * - 人の origin でない判断は、Main の結び付けが authorityRoute を空にし、契約の検査が
  *   「only human-direct writes are allowed」で拒む（ok が false）。Native へは届かない。
@@ -184,7 +184,7 @@ type ListedFinding = {
 };
 type HealthList = { lineage: string; findings: ListedFinding[] };
 
-/** The list is read from the addon directly, because it is not an IPC command. */
+/** Reads the list from the addon directly; the IPC command table lists it too. */
 async function listFindings(
   native: NapiBackendLike,
   projectId: string,
