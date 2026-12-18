@@ -42,6 +42,7 @@ import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore
 import {
   _resetGridBeatMutationQueueForTests,
   isGridBeatMutationRunning,
+  isGridBeatPending,
   runGridBeatMutation,
 } from "@/features/editor/beat/gridBeatMutationQueue";
 import { UnplacedBeatItem } from "@/features/editor/UnplacedBeatItem";
@@ -434,7 +435,7 @@ describe.each([true, false])("Grid 先着 (追加=%s)", (add) => {
     );
   }
 
-  it.each([true, false])("静止と離脱失敗の再試行 (失敗=%s)", async (fail) => {
+  it.each([true, false])("静止と離脱の保存 (失敗=%s)", async (fail) => {
     const view = grid(add);
     const input = await view.edit("new");
     const end = holdWrite(fail);
@@ -451,16 +452,19 @@ describe.each([true, false])("Grid 先着 (追加=%s)", (add) => {
         );
         expect(recovery()).toMatchObject([{ text: "new" }]);
         await checkAi(true);
-        await act(async () => flush());
+        // 閉じた後の失敗は、次の静止点では書かれず、回収に入る。
+        await act(async () => expect(flush()).rejects.toThrow());
       } else expect(error).toBeUndefined();
     } finally {
       lease.release();
     }
     expect(input.isConnected).toBe(false);
-    expect(recovery()).toEqual([]);
-    expect(row().version).toBe(2);
-    expect(writes).toHaveBeenCalledTimes(fail ? 2 : 1);
-    await checkAi(false);
+    expect(recovery()).toEqual(
+      fail ? [expect.objectContaining({ text: "new" })] : [],
+    );
+    expect(row().version).toBe(fail ? 1 : 2);
+    expect(writes).toHaveBeenCalledTimes(1);
+    await checkAi(fail);
   });
 
   it("離脱後の未取消失敗を明示破棄すると解放", async () => {
@@ -504,7 +508,7 @@ it("計画217: 未配置欄が追従した後の Escape・先行失敗で AI を
     store: stored(),
     field: text(),
     db: row().unplacedBeatsDoc,
-  }).toEqual({ store: [beat], field: "new", db: JSON.stringify([beat]) });
+  }).toEqual({ store: [beat], field: "old", db: JSON.stringify([beat]) });
   await checkAi(false);
   field.unmount();
   const reopened = render(<Field />);
@@ -730,6 +734,33 @@ for (const split of [false, true]) {
     },
   );
 }
+
+it("Grid 入力中の直送の insert と replace を、受取先の準備後に照合する", async () => {
+  const { editor, diff } = pane();
+  renderHook(() => useAgentProseStaging(editor, "s", diff, 0));
+  const input = await grid(true).edit("new");
+  const staging = useProseStagingStore.getState;
+  for (const mode of ["insert", "replace"] as const) {
+    expect(isGridBeatPending("s")).toBe(true);
+    await act(async () =>
+      staging().enqueue({
+        sceneId: "s",
+        stagingId: mode,
+        mode,
+        text: "x",
+        replaceFrom: 1,
+        replaceTo: 2,
+      }),
+    );
+    expect(ai.getState().status).toBe("diffShown");
+    expect(ai.getState().stagingId).toBe(mode);
+    expect(editor.getText()).toBe(mode === "insert" ? "xabc" : "axbc");
+    expect(staging().pending).toBeNull();
+    await act(async () => diff.rejectOrAbort());
+    expect(editor.getText()).toBe("abc");
+  }
+  press(input, "Escape");
+});
 
 const firstWorkspace = { path: "dummy", openRevision: 1 };
 const nextWorkspace = { ...firstWorkspace, openRevision: 2 };

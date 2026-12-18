@@ -4,6 +4,7 @@ import type { ProbableDuplicateChoice } from "@/features/chronicle/chronicleExtr
 import {
   eventReasonText,
   type InterpretationTranslate,
+  sceneCandidateRows,
 } from "./sceneProposalPresentation";
 
 const PREFIX = "editor.sceneDetail.interpretation";
@@ -58,11 +59,7 @@ export function SceneEventCandidates({
   readonly answerDisabled?: boolean;
 }) {
   const uid = useId();
-  if (!titles || item.chronicleState !== "not-applied") return null;
-  const rows = item.existingEvents.flatMap((hint) => {
-    const title = titles.get(hint.eventId);
-    return title === undefined ? [] : [{ hint, title }];
-  });
+  const rows = sceneCandidateRows(item, titles);
   if (rows.length === 0) return null;
   const shown = rows.map(({ hint }) => hint.eventId);
   // With one row, its 「同じ」 is in the group, as on U5b's card.

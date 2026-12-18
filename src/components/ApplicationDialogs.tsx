@@ -8,13 +8,6 @@ import { ProfileEgressStatusSlot } from "@/features/profile-egress/ProfileEgress
 import { useReleaseNotesStore } from "@/features/release-notes/releaseNotesStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { useDebugLogStore } from "@/lib/debugLog";
-import type { RuntimeCapabilities } from "@/runtime/runtimeCapabilities";
-
-const WebEditorWorkspaceImportDialog = lazy(() =>
-  import("@/features/import/WebEditorWorkspaceImportDialog").then((m) => ({
-    default: m.WebEditorWorkspaceImportDialog,
-  })),
-);
 
 const DebugLogViewer = lazy(() =>
   import("@/lib/DebugLogViewer").then((m) => ({
@@ -34,17 +27,7 @@ const WorkspaceTrustDialog = lazy(() =>
   })),
 );
 
-interface ApplicationDialogsProps {
-  onCloseWebEditorImport: () => void;
-  runtimeCapabilities: RuntimeCapabilities;
-  showWebEditorImport: boolean;
-}
-
-export function ApplicationDialogs({
-  onCloseWebEditorImport,
-  runtimeCapabilities,
-  showWebEditorImport,
-}: ApplicationDialogsProps) {
+export function ApplicationDialogs() {
   const debugLogOpen = useDebugLogStore((state) => state.isOpen);
   const releaseNotesOpen = useReleaseNotesStore((state) => state.isOpen);
   const pendingTrustPath = useWorkspaceStore((state) => state.pendingTrustPath);
@@ -62,14 +45,6 @@ export function ApplicationDialogs({
       {releaseNotesOpen && (
         <Suspense fallback={null}>
           <ReleaseNotesDialog />
-        </Suspense>
-      )}
-      {runtimeCapabilities.genericProjectTransfer && showWebEditorImport && (
-        <Suspense fallback={null}>
-          <WebEditorWorkspaceImportDialog
-            open
-            onClose={onCloseWebEditorImport}
-          />
         </Suspense>
       )}
       {debugLogOpen && (

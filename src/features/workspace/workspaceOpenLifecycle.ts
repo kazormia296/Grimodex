@@ -236,6 +236,21 @@ export function createWorkspaceOpenHandler(
           // concurrent owner may still be draining/replacing the workspace,
           // so never restore hydration, IME, recorder, or the old binding.
           swapDone = true;
+          cancelExplicitWorkspaceHydration(true);
+          invalidateWorkspaceBindingForLifecycle();
+          // この open の前の identity か、完了済み open の identity と一致する IME identity は外す
+          // （保存拒否の照合不能の枝と同じ条件）。
+          const { completedOpen } = scope();
+          const restoredIdentity = getCurrentImeWorkspaceIdentity();
+          if (
+            (restoredIdentity?.path === previous.activeWorkspacePath &&
+              restoredIdentity.openRevision ===
+                previous.workspaceOpenRevision) ||
+            (completedOpen &&
+              restoredIdentity?.path === completedOpen.workspacePath &&
+              restoredIdentity.openRevision === completedOpen.openRevision)
+          )
+            setCurrentImeWorkspaceIdentity(null);
           set({
             view: "launcher",
             workspaceSwitchInProgress: false,

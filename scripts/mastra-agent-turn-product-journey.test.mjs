@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import process from "node:process";
 import test from "node:test";
 import { URL } from "node:url";
 
@@ -22,7 +23,24 @@ import {
   createMastraAgentTurnJourney,
   startRequest,
   withMastraGateEnvironment,
+  AUDIT_DECISION_BUDGET_MS,
+  AUDIT_WAIT_BACKSTOP_MS,
+  STARTUP_OPEN_BACKSTOP_MS,
+  STARTUP_OPEN_DECISION_BUDGET_MS,
+  closeGateApp,
+  lastWorkspaceOpenPhase,
+  quiescenceStateSince,
+  waitForAuditRows,
+  waitForExternalWriteFeedSettled,
+  waitForStartupOpenHydrated,
+  workspaceOpenHydrated,
+  EXTERNAL_WRITE_FEED_SETTLED_MARK,
+  EXTERNAL_WRITE_FEED_STARTED_MARK,
+  FEED_SETTLE_BACKSTOP_MS,
+  FEED_SETTLE_DECISION_BUDGET_MS,
+  FEED_SETTLE_SAMPLE_MS,
 } from "../electron/scripts/mastra-agent-turn-product-journey.mjs";
+import { waitUntil } from "../electron/scripts/product-journey-harness.mjs";
 
 const CONTRACT = "mastra:agent-turn-gate-load-audit";
 
@@ -163,4 +181,634 @@ test("the journey drives Main's IPC directly and reaches key resolution without 
   });
   assert.equal(journey.id, ID);
   assert.equal(typeof journey.run, "function");
+});
+
+test("the first audit read waits for this path's open to hydrate, and for nothing earlier", () => {
+  const workspace = "/tmp/grimodex-product-x/mastra-agent-turn-gate-load-audit";
+  const event = (fields) => ({
+    schemaVersion: 1,
+    transitionId: "workspace:t1",
+    sequence: 0,
+    timestampMs: 0,
+    kind: "workspace",
+    phase: "new-scope-hydrated",
+    from: { workspacePath: null },
+    to: { workspacePath: workspace },
+    ...fields,
+  });
+  assert.equal(workspaceOpenHydrated([], workspace), false);
+  assert.equal(workspaceOpenHydrated(null, workspace), false);
+  assert.equal(
+    workspaceOpenHydrated(
+      [
+        event({ phase: "switch-requested", sequence: 0 }),
+        event({ phase: "quiescence-started", sequence: 1 }),
+        event({ phase: "authority-commit", sequence: 2 }),
+      ],
+      workspace,
+    ),
+    false,
+  );
+  assert.equal(
+    workspaceOpenHydrated([event({ kind: "project" })], workspace),
+    false,
+  );
+  assert.equal(
+    workspaceOpenHydrated(
+      [event({ to: { workspacePath: `${workspace}-other` } })],
+      workspace,
+    ),
+    false,
+  );
+  assert.equal(workspaceOpenHydrated([event({})], workspace), true);
+  const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
+  assert.match(source, /harness\.readLifecycleTrace\(page\)/);
+  assert.match(
+    source,
+    /waitForAuditRows\(harness, gate\.page, workspace,\s*\{\s*marksBaseline,?\s*\}\)/u,
+  );
+});
+
+test("lastWorkspaceOpenPhase reads the newest phase of this path's transition", () => {
+  const workspace = "/tmp/grimodex-product-x/mastra-agent-turn-gate-load-audit";
+  const event = (fields) => ({
+    schemaVersion: 1,
+    transitionId: "workspace:t1",
+    sequence: 0,
+    timestampMs: 0,
+    kind: "workspace",
+    phase: "switch-requested",
+    from: { workspacePath: null },
+    to: { workspacePath: workspace },
+    ...fields,
+  });
+  assert.equal(lastWorkspaceOpenPhase([], workspace), null);
+  assert.equal(lastWorkspaceOpenPhase(null, workspace), null);
+  assert.equal(
+    lastWorkspaceOpenPhase(
+      [
+        event({ phase: "switch-requested", sequence: 0 }),
+        event({ phase: "quiescence-started", sequence: 1 }),
+        event({ kind: "project", phase: "authority-commit", sequence: 2 }),
+        event({
+          phase: "new-scope-hydrated",
+          sequence: 3,
+          to: { workspacePath: `${workspace}-other` },
+        }),
+      ],
+      workspace,
+    ),
+    "quiescence-started",
+  );
+});
+
+test("the audit wait keeps its 30 s decision budget, and its harness backstop stays above it", () => {
+  assert.equal(AUDIT_DECISION_BUDGET_MS, 30_000);
+  assert.ok(AUDIT_WAIT_BACKSTOP_MS > AUDIT_DECISION_BUDGET_MS);
+  const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
+  assert.doesNotMatch(source, /annotateOpenTimeout/u);
+  assert.match(source, /await closeGateApp\(harness, gate, journeyFailed\)/u);
+});
+
+test("quiescenceStateSince reads only the switch's own run: its open stage, or how it ended", () => {
+  const start = "grimodex.quiescence.start";
+  const complete = "grimodex.quiescence.complete";
+  const failed = "grimodex.quiescence.failed";
+  const stage = (name, kind) => `grimodex.quiescence.${name}.${kind}`;
+  assert.equal(quiescenceStateSince([], 0), "none");
+  // An earlier run's marks, before the baseline, never count.
+  assert.equal(quiescenceStateSince([start, complete], 2), "none");
+  assert.equal(
+    quiescenceStateSince(
+      [start, complete, start, stage("autosave", "start")],
+      2,
+    ),
+    "open:autosave",
+  );
+  assert.equal(
+    quiescenceStateSince(
+      [
+        start,
+        stage("ai-executions", "start"),
+        stage("ai-executions", "complete"),
+        stage("autosave", "start"),
+      ],
+      0,
+    ),
+    "open:autosave",
+  );
+  assert.equal(quiescenceStateSince([start], 0), "between-stages");
+  assert.equal(
+    quiescenceStateSince(
+      [start, stage("autosave", "start"), stage("autosave", "complete")],
+      0,
+    ),
+    "between-stages",
+  );
+  assert.equal(
+    quiescenceStateSince(
+      [start, stage("autosave", "start"), stage("autosave", "failed"), failed],
+      0,
+    ),
+    "failed:autosave",
+  );
+  assert.equal(
+    quiescenceStateSince([start, stage("timelapse", "start"), complete], 0),
+    "complete",
+  );
+  // A name outside the fixed stages is not read as a stage.
+  assert.equal(
+    quiescenceStateSince([start, "grimodex.quiescence.not-a-stage.start"], 0),
+    "between-stages",
+  );
+  assert.equal(
+    quiescenceStateSince([start, stage("autosave", "start")], null),
+    "unreadable",
+  );
+  assert.equal(quiescenceStateSince(null, 0), "unreadable");
+});
+
+const AUDIT_WORKSPACE =
+  "/tmp/grimodex-product-x/mastra-agent-turn-gate-load-audit";
+// The harness's operationErrorCode pattern: the code must be recoverable from the message.
+const HARNESS_ERROR_CODE = /(?:^|: )([A-Z][A-Z0-9_]{2,63})(?::|$)/u;
+const workspaceEvent = (fields) => ({
+  schemaVersion: 1,
+  transitionId: "workspace:t1",
+  sequence: 0,
+  timestampMs: 0,
+  kind: "workspace",
+  phase: "quiescence-started",
+  from: { workspacePath: null },
+  to: { workspacePath: AUDIT_WORKSPACE },
+  ...fields,
+});
+
+/**
+ * A harness for the first audit read. The switch hydrates from `hydratedAt` (fake
+ * ms on), and every trace read and every db read costs fake time, so the decision
+ * budget runs on the fake clock. The wait is the real waitUntil with its onTimeout
+ * spied: a harness timeout would show up in `timeouts`.
+ */
+function auditFixture({
+  hydratedAt = Infinity,
+  readCostMs = 0,
+  answer,
+  marks = [],
+}) {
+  let clock = 0;
+  const reads = { db: 0 };
+  const timeouts = [];
+  const harness = {
+    readLifecycleTrace: async () => {
+      clock += 10_000;
+      return [
+        workspaceEvent({
+          phase:
+            clock >= hydratedAt ? "new-scope-hydrated" : "quiescence-started",
+        }),
+      ];
+    },
+    invokeOk: async () => {
+      reads.db += 1;
+      clock += readCostMs;
+      return answer();
+    },
+    waitUntil: (fn, label, timeoutMs, _intervalMs, options = {}) =>
+      waitUntil(fn, label, timeoutMs, 0, {
+        ...options,
+        onTimeout: (error) => {
+          timeouts.push(error);
+        },
+      }),
+  };
+  return {
+    harness,
+    page: { evaluate: async () => marks },
+    reads,
+    timeouts,
+    now: () => clock,
+  };
+}
+
+const auditWait = (fixture, marksBaseline = 0) =>
+  waitForAuditRows(fixture.harness, fixture.page, AUDIT_WORKSPACE, {
+    marksBaseline,
+    now: fixture.now,
+  });
+
+test("a switch that never hydrates fails the first audit read at the budget, with its code, last phase and open stage", async () => {
+  const fixture = auditFixture({
+    marks: ["grimodex.quiescence.start", "grimodex.quiescence.autosave.start"],
+  });
+  await assert.rejects(auditWait(fixture), (error) => {
+    assert.equal(
+      error.message,
+      "SWITCH_NOT_HYDRATED: phase=quiescence-started quiescence=open:autosave read=none",
+    );
+    assert.equal(
+      error.message.match(HARNESS_ERROR_CODE)[1],
+      "SWITCH_NOT_HYDRATED",
+    );
+    return true;
+  });
+  assert.equal(fixture.reads.db, 0);
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a hydration that arrives after the decision budget is not used", async () => {
+  const fixture = auditFixture({
+    hydratedAt: 30_000,
+    answer: () => ({ rows: [{ sequence: 1 }] }),
+  });
+  await assert.rejects(auditWait(fixture), {
+    message:
+      "SWITCH_NOT_HYDRATED: phase=quiescence-started quiescence=none read=none",
+  });
+  assert.equal(fixture.reads.db, 0);
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("switch-time answers that keep coming fail as AUDIT_READ_UNANSWERED at the budget, with the answer kind", async () => {
+  const switching = auditFixture({
+    hydratedAt: 0,
+    answer: () => {
+      throw new Error("db_execute rejected: WORKSPACE_SWITCHING: switching");
+    },
+  });
+  await assert.rejects(auditWait(switching), {
+    message:
+      "AUDIT_READ_UNANSWERED: phase=new-scope-hydrated quiescence=none read=switching",
+  });
+  assert.equal(switching.reads.db, 2);
+  assert.deepEqual(switching.timeouts, []);
+
+  const noWorkspace = auditFixture({
+    hydratedAt: 0,
+    answer: () => {
+      throw new Error("db_execute rejected: No workspace is open");
+    },
+  });
+  await assert.rejects(auditWait(noWorkspace), {
+    message:
+      "AUDIT_READ_UNANSWERED: phase=new-scope-hydrated quiescence=none read=no-workspace",
+  });
+});
+
+test("an answer that arrives after the decision budget is not used", async () => {
+  const fixture = auditFixture({
+    hydratedAt: 0,
+    readCostMs: 25_000,
+    answer: () => ({ rows: [{ sequence: 1 }] }),
+  });
+  await assert.rejects(auditWait(fixture), {
+    message:
+      "AUDIT_READ_UNANSWERED: phase=new-scope-hydrated quiescence=none read=answered-late",
+  });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a read inside the decision budget returns its rows", async () => {
+  const fixture = auditFixture({
+    hydratedAt: 0,
+    answer: () => ({ rows: [{ sequence: 1 }] }),
+  });
+  assert.deepEqual(await auditWait(fixture), [{ sequence: 1 }]);
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("any other read error fails at once, with its own message", async () => {
+  const fixture = auditFixture({
+    hydratedAt: 0,
+    answer: () => {
+      throw new Error("db_execute rejected: D2A_EGRESS_DENIED: denied");
+    },
+  });
+  await assert.rejects(auditWait(fixture), {
+    message: "db_execute rejected: D2A_EGRESS_DENIED: denied",
+  });
+  assert.equal(fixture.reads.db, 1);
+  assert.equal(fixture.now(), 10_000);
+});
+
+test("a close failure keeps the journey's own failure, and fails a journey that has none", async () => {
+  const gate = { app: {}, page: {} };
+  const closeError = new Error("close failed");
+  const closing = {
+    close: async () => {
+      throw closeError;
+    },
+  };
+  // With a failure in flight, the harness has recorded the close failure; the journey keeps its error.
+  await assert.doesNotReject(closeGateApp(closing, gate, true));
+  // A journey that passed: its close failure fails it, as before.
+  await assert.rejects(closeGateApp(closing, gate, false), closeError);
+});
+
+test("the gate run rethrows its own failure when the close fails too", async () => {
+  const journeyFailure = "db_execute rejected: D2A_EGRESS_DENIED: denied";
+  const timeouts = [];
+  let closes = 0;
+  // The feed start has begun and settled (its read passes an array); the quiescence read passes a string and sees no marks.
+  const page = {
+    evaluate: async (_work, arg) =>
+      Array.isArray(arg)
+        ? { started: 1, settled: 1, nowMs: 0, lastSettledMs: 0 }
+        : [],
+  };
+  const harness = {
+    workspacePath: () => AUDIT_WORKSPACE,
+    launch: async () => ({ app: {}, page }),
+    invokeOk: async (_page, command) => {
+      if (command === "db_execute") throw new Error(journeyFailure);
+      return {};
+    },
+    readLifecycleTrace: async () => [
+      workspaceEvent({ phase: "new-scope-hydrated" }),
+    ],
+    waitUntil: (fn, label, timeoutMs, _intervalMs, options = {}) =>
+      waitUntil(fn, label, timeoutMs, 0, {
+        ...options,
+        onTimeout: (error) => {
+          timeouts.push(error);
+        },
+      }),
+    close: async () => {
+      closes += 1;
+      throw new Error("close failed");
+    },
+  };
+  const journey = createMastraAgentTurnJourney({
+    configureWorkspace: async () => {},
+  });
+  const previousCi = process.env.CI;
+  process.env.CI = "true";
+  try {
+    await assert.rejects(journey.run(harness), { message: journeyFailure });
+  } finally {
+    if (previousCi === undefined) delete process.env.CI;
+    else process.env.CI = previousCi;
+  }
+  assert.equal(closes, 1);
+  assert.deepEqual(timeouts, []);
+});
+
+test("the journey's own open waits for the app's open of this workspace to hydrate, before its baseline", () => {
+  const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
+  const wait = source.search(
+    /await waitForStartupOpenHydrated\(\s*harness,\s*gate\.page,\s*workspace,\s*\{\s*report:\s*hydrateSampling,?\s*\}\s*,?\s*\)/u,
+  );
+  const baseline = source.indexOf(
+    "const marksBaseline = await withinProbeBudget(",
+  );
+  const open = source.indexOf(
+    'await invoke("open_workspace", { path: workspace });',
+  );
+  assert.ok(wait > 0);
+  assert.ok(wait < baseline && baseline < open);
+  assert.match(
+    source,
+    /waitForAuditRows\(harness, gate\.page, workspace,\s*\{\s*marksBaseline,?\s*\}\)/u,
+  );
+});
+
+test("the journey waits for the app's feed start to settle after its open hydrates, and before its open", () => {
+  const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
+  const hydrated = source.search(
+    /await waitForStartupOpenHydrated\(\s*harness,\s*gate\.page,\s*workspace,\s*\{\s*report:\s*hydrateSampling,?\s*\}\s*,?\s*\)/u,
+  );
+  const settled = source.search(
+    /await waitForExternalWriteFeedSettled\(\s*harness,\s*gate\.page,\s*\{\s*report:\s*feedSampling,?\s*\}\s*,?\s*\)/u,
+  );
+  const baseline = source.indexOf(
+    "const marksBaseline = await withinProbeBudget(",
+  );
+  const open = source.indexOf(
+    'await invoke("open_workspace", { path: workspace });',
+  );
+  assert.ok(hydrated > 0 && hydrated < settled);
+  assert.ok(settled < baseline && baseline < open);
+});
+
+test("the before-open timing log carries the time since the settle and the wait's sampling counts", () => {
+  const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
+  assert.match(source, /sinceSettledMs=\$\{sinceSettled\}/u);
+  assert.match(source, /samples=\$\{report\.samples\}/u);
+  assert.match(source, /readAvgMs=/u);
+  assert.match(source, /readMaxMs=/u);
+});
+
+test("the feed-start marks the journey waits for are the names the app records", () => {
+  const product = read("src/features/project/projectTimelapseLifecycle.ts");
+  assert.ok(product.includes(`"${EXTERNAL_WRITE_FEED_STARTED_MARK}"`));
+  assert.ok(product.includes(`"${EXTERNAL_WRITE_FEED_SETTLED_MARK}"`));
+});
+
+test("the startup wait keeps the audit's 30 s decision budget, and its harness backstop stays above it", () => {
+  assert.equal(STARTUP_OPEN_DECISION_BUDGET_MS, AUDIT_DECISION_BUDGET_MS);
+  assert.ok(STARTUP_OPEN_BACKSTOP_MS > STARTUP_OPEN_DECISION_BUDGET_MS);
+});
+
+/**
+ * A harness for the app's open of the workspace. Its trace shows `phase` (none when
+ * null), and adds `new-scope-hydrated` from `hydratedAt` (fake ms on). Every trace read
+ * costs 10 s of fake time, so the budget runs on the fake clock. The wait is the real
+ * waitUntil with its onTimeout spied: a harness timeout would show up in `timeouts`.
+ */
+function startupFixture({
+  hydratedAt = Infinity,
+  phase = "quiescence-started",
+}) {
+  let clock = 0;
+  const timeouts = [];
+  const harness = {
+    readLifecycleTrace: async () => {
+      clock += 10_000;
+      const events =
+        phase === null ? [] : [workspaceEvent({ phase, sequence: 0 })];
+      if (clock >= hydratedAt) {
+        events.push(
+          workspaceEvent({ phase: "new-scope-hydrated", sequence: 1 }),
+        );
+      }
+      return events;
+    },
+    waitUntil: (fn, label, timeoutMs, _intervalMs, options = {}) =>
+      waitUntil(fn, label, timeoutMs, 0, {
+        ...options,
+        onTimeout: (error) => {
+          timeouts.push(error);
+        },
+      }),
+  };
+  return { harness, page: {}, timeouts, now: () => clock };
+}
+
+const startupWait = (fixture) =>
+  waitForStartupOpenHydrated(fixture.harness, fixture.page, AUDIT_WORKSPACE, {
+    now: fixture.now,
+  });
+
+test("the startup wait returns once the app's open has hydrated, inside its budget", async () => {
+  const fixture = startupFixture({ hydratedAt: 20_000 });
+  await startupWait(fixture);
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("the startup wait asks the harness for the sample interval, not the 500 ms default", async () => {
+  const fixture = startupFixture({ hydratedAt: 20_000 });
+  const asked = [];
+  const fakeWaitUntil = fixture.harness.waitUntil;
+  fixture.harness.waitUntil = (fn, label, timeoutMs, intervalMs, options) => {
+    asked.push(intervalMs);
+    return fakeWaitUntil(fn, label, timeoutMs, intervalMs, options);
+  };
+  await startupWait(fixture);
+  assert.deepEqual(asked, [FEED_SETTLE_SAMPLE_MS]);
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("the startup wait reports its sample count for the timing log", async () => {
+  const fixture = startupFixture({ hydratedAt: 20_000 });
+  const report = {};
+  await waitForStartupOpenHydrated(
+    fixture.harness,
+    fixture.page,
+    AUDIT_WORKSPACE,
+    { now: fixture.now, report },
+  );
+  assert.equal(report.samples, 2);
+  assert.ok(report.readMsMax >= 0);
+});
+
+test("an app's open that never hydrates fails at the budget with its fixed code and last phase, and the harness timeout stays unused", async () => {
+  const fixture = startupFixture({});
+  await assert.rejects(startupWait(fixture), {
+    message: "STARTUP_OPEN_NOT_HYDRATED: phase=quiescence-started",
+  });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("an app's open that never starts fails at the budget as phase none", async () => {
+  const fixture = startupFixture({ phase: null });
+  await assert.rejects(startupWait(fixture), {
+    message: "STARTUP_OPEN_NOT_HYDRATED: phase=none",
+  });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a hydration that arrives after the budget is not used", async () => {
+  const fixture = startupFixture({ hydratedAt: 30_000 });
+  await assert.rejects(startupWait(fixture), {
+    message: "STARTUP_OPEN_NOT_HYDRATED: phase=quiescence-started",
+  });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a trace read that throws fails the startup wait at once, with its own error", async () => {
+  const fixture = startupFixture({});
+  fixture.harness.readLifecycleTrace = async () => {
+    throw new Error("trace read failed");
+  };
+  await assert.rejects(startupWait(fixture), { message: "trace read failed" });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+/**
+ * A harness for the app's feed start. The page's marks show `started` from `startedAt`
+ * and `settled` from `settledAt` (fake ms on). Every read costs 10 s of fake time, so the
+ * budget runs on the fake clock. The wait is the real waitUntil with its onTimeout spied.
+ */
+function feedFixture({
+  startedAt = Infinity,
+  settledAt = Infinity,
+  readThrows = false,
+}) {
+  let clock = 0;
+  const timeouts = [];
+  const harness = {
+    waitUntil: (fn, label, timeoutMs, _intervalMs, options = {}) =>
+      waitUntil(fn, label, timeoutMs, 0, {
+        ...options,
+        onTimeout: (error) => {
+          timeouts.push(error);
+        },
+      }),
+  };
+  const page = {
+    evaluate: async () => {
+      clock += 10_000;
+      if (readThrows) throw new Error("mark read threw");
+      return {
+        started: clock >= startedAt ? 1 : 0,
+        settled: clock >= settledAt ? 1 : 0,
+      };
+    },
+  };
+  return { harness, page, timeouts, now: () => clock };
+}
+
+const feedWait = (fixture) =>
+  waitForExternalWriteFeedSettled(fixture.harness, fixture.page, {
+    now: fixture.now,
+  });
+
+test("the feed-start wait returns once a begun start has settled, inside its budget", async () => {
+  const fixture = feedFixture({ startedAt: 10_000, settledAt: 20_000 });
+  assert.deepEqual(await feedWait(fixture), { started: 1, settled: 1 });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a start that begins during the wait is seen on a later read", async () => {
+  const fixture = feedFixture({ startedAt: 20_000, settledAt: 20_000 });
+  assert.deepEqual(await feedWait(fixture), { started: 1, settled: 1 });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a start that never begins reports FEED_START_NOT_OBSERVED at the budget, and the harness timeout stays unused", async () => {
+  const fixture = feedFixture({});
+  await assert.rejects(feedWait(fixture), {
+    message: "FEED_START_NOT_OBSERVED: started=0 settled=0",
+  });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a start that begins and never settles reports FEED_START_NOT_SETTLED at the budget", async () => {
+  const fixture = feedFixture({ startedAt: 10_000 });
+  await assert.rejects(feedWait(fixture), {
+    message: "FEED_START_NOT_SETTLED: started=1 settled=0",
+  });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a settle that lands after the budget is not used", async () => {
+  const fixture = feedFixture({ startedAt: 30_000, settledAt: 30_000 });
+  await assert.rejects(feedWait(fixture), {
+    message: "FEED_START_NOT_OBSERVED: started=0 settled=0",
+  });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("a mark read that throws ends the feed-start wait at once, with its own error", async () => {
+  const fixture = feedFixture({ readThrows: true });
+  await assert.rejects(feedWait(fixture), { message: "mark read threw" });
+  assert.deepEqual(fixture.timeouts, []);
+});
+
+test("the feed-start wait asks the harness for the sample interval, not the 500 ms default", async () => {
+  const fixture = feedFixture({ startedAt: 10_000, settledAt: 20_000 });
+  const asked = [];
+  const fakeWaitUntil = fixture.harness.waitUntil;
+  fixture.harness.waitUntil = (fn, label, timeoutMs, intervalMs, options) => {
+    asked.push(intervalMs);
+    return fakeWaitUntil(fn, label, timeoutMs, intervalMs, options);
+  };
+  assert.deepEqual(await feedWait(fixture), { started: 1, settled: 1 });
+  assert.deepEqual(asked, [FEED_SETTLE_SAMPLE_MS]);
+  assert.ok(FEED_SETTLE_SAMPLE_MS >= 10 && FEED_SETTLE_SAMPLE_MS <= 25);
+});
+
+test("the feed-start wait keeps the 30 s decision budget, and its harness backstop stays above it", () => {
+  assert.equal(FEED_SETTLE_DECISION_BUDGET_MS, AUDIT_DECISION_BUDGET_MS);
+  assert.ok(FEED_SETTLE_BACKSTOP_MS > FEED_SETTLE_DECISION_BUDGET_MS);
 });

@@ -24,7 +24,7 @@ function candidateEventKey(items: readonly SceneProposalItem[]): string {
 }
 
 /** The titles of the chronicle's events by number; `null` when it cannot be read. */
-async function readEventTitles(
+export async function readEventTitles(
   projectId: string,
 ): Promise<ReadonlyMap<string, string> | null> {
   try {

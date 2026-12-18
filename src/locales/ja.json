@@ -636,17 +636,7 @@
       "downloaded": "ダウンロード完了: {{filename}}",
       "downloadFailed": "引き継ぎファイルを作成できませんでした。Web Editorの編集内容は保持されています。もう一度お試しください。",
       "openGrimodex": "Grimodexを開く",
-      "launchFallback": "Grimodexが開かない場合は、ローカル版を手動で開き、「Web Editorから続ける」からダウンロード済みファイルを選択してください。"
-    },
-    "desktopImport": {
-      "action": "Web Editorから続ける",
-      "title": "Web Editorから続きを開く",
-      "description": "Web Editorでダウンロードした引き継ぎファイルから、編集内容をローカル版Grimodexへ取り込みます。",
-      "fileNotice": "ダウンロード済みの .grimodex-handoff ファイルを選択してください。元のファイルは変更されません。",
-      "selectFile": "引き継ぎファイルを選択",
-      "importing": "取り込み中…",
-      "unknownError": "不明なエラー",
-      "failed": "引き継ぎファイルを取り込めませんでした: {{error}}"
+      "launchFallback": "Grimodexが開かない場合は、ローカル版を手動で開いてください。"
     },
     "settings": {
       "categories": {
@@ -4975,6 +4965,7 @@
     "invalidPath": "ワークスペース \"{{path}}\" は存在しないか無効です。一覧から削除しました。",
     "openInProgress": "ワークスペースを開いています。完了までお待ちください",
     "switchBlockedBySave": "前の保存の完了を確認できなかったため、切り替えませんでした。少し待ってから、もう一度お試しください。",
+    "restoreBlockedBySave": "前の保存の完了を確認できなかったため、復元しませんでした。少し待ってから、もう一度お試しください。",
     "switchBlockedByPanelWindow": "別の窓を閉じられなかったため、切り替えませんでした。別の窓の作業を終えて閉じてから、もう一度切り替えてください。",
     "restoreBlockedByPanelWindow": "別の窓を閉じられなかったため、復元しませんでした。別の窓の作業を終えて閉じてから、もう一度復元してください。",
     "leaseTimeoutHint": "別のアプリがこのワークスペースを使用中のため、処理を始められませんでした。Grimodex の MCP を使う client（Claude Desktop など）を終了してから、開き直してください。",

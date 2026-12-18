@@ -853,6 +853,55 @@ fn different_answer_never_creates_or_promotes_a_hint_or_matches_itself() {
     }
 }
 
+// The scene's one-row 「作る」 sends that row's id as a different event, as the chronicle's card does.
+#[test]
+fn a_scene_one_row_different_answer_saves_and_marks_the_same_titled_scene() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let project = fixture.project();
+    let (_, parent) = proposal_titled(&db, SAME_RUN);
+    create_native_child(&db, &fixture, &parent, |payload| {
+        payload["title"] = json!(SIGNAL.to_uppercase())
+    });
+    insert_event(&db, project, "c", SIGNAL);
+    let page = list(&db, project, "mw-scene-2", None, None);
+    let source = item_titled(&page, &SIGNAL.to_uppercase());
+    let reasons_of_c = |hints: &Value| {
+        hints
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["eventId"] == "c"))
+            .map(|row| row["reasons"].clone())
+    };
+    let before = signal_hints(&db, &fixture, "mw-scene-1");
+    assert_eq!(reasons_of_c(&before), Some(json!(["same-title"])));
+    narrative_extraction_append_human_decision(
+        &db,
+        different_answer(source, project, json!(["c"])),
+    )
+    .unwrap();
+    let after = signal_hints(&db, &fixture, "mw-scene-1");
+    assert_eq!(
+        reasons_of_c(&after),
+        Some(json!(["same-title", "previously-different"]))
+    );
+    // The answering scene does not match its own answer.
+    let own = list(&db, project, "mw-scene-2", None, None);
+    let own_hints = json!(item_titled(&own, &SIGNAL.to_uppercase()))["existingEvents"].to_string();
+    assert!(!own_hints.contains("previously-different"), "{own_hints}");
+    let target_page = list(&db, project, "mw-scene-1", None, None);
+    let target = item_titled(&target_page, SIGNAL);
+    let err = narrative_extraction_append_human_decision(
+        &db,
+        different_answer(target, project, json!(["x"])),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("NEX_CHRONICLE_DIFFERENT_EVENT_INVALID:"),
+        "{err:#}"
+    );
+}
+
 #[test]
 fn same_answer_accepts_every_hint_before_the_page_cut_and_not_an_unrelated_event() {
     let fixture = Fixture::multi_window();

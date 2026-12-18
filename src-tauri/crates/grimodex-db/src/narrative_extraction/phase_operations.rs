@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::codex_operations::CommitMap;
+use super::commit::{proposal_kind_allows_operation, proposal_kind_base_of};
 
 pub(crate) const OP_KIND_PHASE_CREATE: &str = "codex.phase.create";
 pub(crate) const OP_KIND_PHASE_PATCH: &str = "codex.phase.patch";
@@ -77,6 +78,43 @@ pub(crate) fn parse_phase_create_payload(
 pub(crate) fn parse_phase_patch_payload(payload: &Value) -> anyhow::Result<CodexPhasePatchPayload> {
     serde_json::from_value(payload.clone())
         .map_err(|err| anyhow::anyhow!("invalid codex.phase.patch payload: {err}"))
+}
+
+pub(crate) fn ensure_patch_phase_in_project(
+    conn: &Connection,
+    project_id: &str,
+    proposal_kind: &str,
+    payload_json: &Value,
+) -> anyhow::Result<()> {
+    let is_envelope = payload_json.get("version").and_then(Value::as_u64) == Some(1)
+        && payload_json.get("reviewPayload").is_some();
+    // A bare patch is judged by the kind base (before `@`), as commit judges it.
+    let patch = if is_envelope {
+        let compiled = &payload_json["compiledOperation"];
+        if compiled["kind"] != OP_KIND_PHASE_PATCH {
+            return Ok(());
+        }
+        &compiled["payload"]
+    } else if proposal_kind_allows_operation(
+        proposal_kind_base_of(proposal_kind),
+        OP_KIND_PHASE_PATCH,
+    ) {
+        payload_json
+    } else {
+        return Ok(());
+    };
+    let phase_id = parse_phase_patch_payload(patch)?.phase_id;
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM codex_entry_phases AS p
+          JOIN codex_entries AS e ON e.id = p.entry_id
+         WHERE p.id = ?1 AND e.project_id = ?2",
+        params![phase_id, project_id],
+        |row| row.get(0),
+    )?;
+    if count == 0 {
+        anyhow::bail!("codex phase '{phase_id}' not found");
+    }
+    Ok(())
 }
 
 fn resolve_entry_id(
@@ -319,7 +357,7 @@ fn update_phase_row(
     )
 }
 
-fn ensure_entry_in_project(
+pub(crate) fn ensure_entry_in_project(
     conn: &Connection,
     project_id: &str,
     entry_id: &str,

@@ -18,6 +18,7 @@ import {
   applyWorkspaceLifecycleProjectionForTest,
   applyWorkspaceLifecycleUnchangedProof,
   beginExplicitWorkspaceHydration,
+  cancelExplicitWorkspaceHydration,
   isExplicitWorkspaceHydrationCurrent,
   noteExplicitWorkspaceHydration,
   resetWorkspaceLifecycleProjectionForTest,
@@ -176,6 +177,49 @@ describe("workspace lifecycle projection explicit Open ordering", () => {
     }
   });
 
+  it("遅着した Ready の扱いを照合する（照合不能の拒否）", () => {
+    const proof = {
+      workspacePath: "W1",
+      workspaceId: "w1",
+      workspaceName: "W1",
+      openRevision: 1,
+      lifecycleRevision: 3,
+      lifecycleBindingToken: "old-token",
+    };
+    noteExplicitWorkspaceHydration(proof);
+    cancelExplicitWorkspaceHydration(true);
+    set({ view: "launcher", workspaceHydrated: false });
+    const ready = lifecycle(3, "ready", "old-token");
+    applyWorkspaceLifecycleProjectionForTest(get, set, ready);
+    applyWorkspaceLifecycleProjectionForTest(get, set, ready);
+    expect(state).toMatchObject({
+      view: "launcher",
+      workspaceHydrated: false,
+      workspaceLifecycleRevision: 3,
+    });
+    expect(resumeWorkspaceBindingAfterExplicitOpen).not.toHaveBeenCalled();
+    expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+
+    const next = { ...proof, openRevision: 2, lifecycleRevision: 5 };
+    beginExplicitWorkspaceHydration(next);
+    applyWorkspaceLifecycleProjectionForTest(get, set, ready);
+    expect(isExplicitWorkspaceHydrationCurrent(next)).toBe(true);
+    set({ workspaceOpenRevision: 2, activeWorkspacePath: "W1" });
+    noteExplicitWorkspaceHydration(next);
+    applyWorkspaceLifecycleProjectionForTest(
+      get,
+      set,
+      lifecycle(5, "ready", "old-token"),
+    );
+    expect(state).toMatchObject({
+      view: "editor",
+      workspaceHydrated: true,
+      workspaceOpenRevision: 2,
+      workspaceLifecycleRevision: 5,
+    });
+    expect(resumeWorkspaceBindingAfterExplicitOpen).toHaveBeenCalledOnce();
+  });
+
   it("adopts a Ready event delivered after explicit hydration", () => {
     applyWorkspaceLifecycleProjectionForTest(
       get,
@@ -316,6 +360,46 @@ describe("workspace lifecycle projection explicit Open ordering", () => {
     lifecycleRevision: 4,
     lifecycleBindingToken: "new-token",
   };
+
+  it("遅着した Ready の扱いを照合する（照合不能の拒否）", () => {
+    noteExplicitWorkspaceHydration({
+      workspacePath: "W1",
+      workspaceId: "w1",
+      workspaceName: "W1",
+      openRevision: 1,
+      lifecycleRevision: 2,
+      lifecycleBindingToken: "old-token",
+    });
+    cancelExplicitWorkspaceHydration(true);
+    set({ view: "launcher", workspaceHydrated: false });
+    beginExplicitWorkspaceHydration(openProof);
+    state = makeState({
+      activeWorkspacePath: "W2",
+      activeWorkspaceId: "w2",
+      activeWorkspaceName: "W2",
+      workspaceOpenRevision: 2,
+    });
+    noteExplicitWorkspaceHydration(openProof);
+    applyWorkspaceLifecycleProjectionForTest(
+      get,
+      set,
+      lifecycle(2, "ready", "old-token"),
+    );
+    expect(resumeWorkspaceBindingAfterExplicitOpen).not.toHaveBeenCalled();
+    applyWorkspaceLifecycleProjectionForTest(
+      get,
+      set,
+      lifecycle(4, "ready", "new-token"),
+    );
+    expect(state).toMatchObject({
+      view: "editor",
+      activeWorkspacePath: "W2",
+      workspaceOpenRevision: 2,
+      workspaceHydrated: true,
+      workspaceLifecycleBindingToken: "new-token",
+    });
+    expect(resumeWorkspaceBindingAfterExplicitOpen).toHaveBeenCalledOnce();
+  });
 
   it.each(["during", "before-begin", "without-exact-ready"])(
     "keeps the original pending Open through background Ready advancement %s",

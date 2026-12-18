@@ -415,6 +415,10 @@ function fakeBackend(overrides: Partial<NapiBackendLike> = {}): {
         '[{"entryId":"c1","entryName":"太郎","entryType":"character","from":0,"to":2}]',
       ),
     ) as never,
+    chronicleEventRecordComparison: record(
+      "chronicleEventRecordComparison",
+      Promise.resolve("null"),
+    ) as never,
     codexStateHistoryList: record(
       "codexStateHistoryList",
       Promise.resolve('{"items":[],"nextCursor":null}'),
@@ -2621,7 +2625,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     },
   );
 
-  it("取り込み済み提案の再承認は最大4096件を受け付ける", async () => {
+  it("取り込み済み提案の再承認は最大200件を受け付ける", async () => {
     const method = vi
       .fn()
       .mockResolvedValue(
@@ -2632,7 +2636,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     });
     const payload = {
       projectId: "p1",
-      targets: Array.from({ length: 4096 }, (_, index) => ({
+      targets: Array.from({ length: 200 }, (_, index) => ({
         proposalId: `p${index}`,
         revisionId: `v${index}`,
       })),
@@ -2647,14 +2651,14 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(method).toHaveBeenCalledExactlyOnceWith(payload);
   });
 
-  it("取り込み済み提案の再承認は4096件を超えるpayloadをN-APIへ渡さない", async () => {
+  it("取り込み済み提案の再承認は200件を超えるpayloadをN-APIへ渡さない", async () => {
     const method = vi.fn();
     const { backend } = fakeBackend({
       narrativeExtractionReapproveAppliedProposals: method,
     });
     const payload = {
       projectId: "p1",
-      targets: Array.from({ length: 4097 }, (_, index) => ({
+      targets: Array.from({ length: 201 }, (_, index) => ({
         proposalId: `p${index}`,
         revisionId: `v${index}`,
       })),
@@ -8061,6 +8065,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "chat_session_delete",
       "chat_session_rename",
       "chronicle_bulk_mutate",
+      "chronicle_event_record_comparison",
       "codex_create",
       "codex_delete",
       "codex_index_entry",
@@ -9352,6 +9357,93 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(env).toMatchObject({
       ok: false,
       error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method codexStateHistoryList`,
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it("chronicle_event_record_comparison は projectId・eventId を写像し、null を parse して返す（DR-SRA1-S6-9）", async () => {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      "chronicle_event_record_comparison",
+      { projectId: "p1", eventId: "e1" },
+      { backend, shell: noShell },
+    );
+    expect(env).toEqual({ ok: true, value: null });
+    expect(calls).toEqual([
+      {
+        method: "chronicleEventRecordComparison",
+        args: ["p1", "e1"],
+      },
+    ]);
+  });
+
+  it("chronicle_event_record_comparison は空や欠けた projectId・eventId を native へ渡さず拒否する", async () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["projectId empty", { projectId: "", eventId: "e1" }],
+      ["eventId empty", { projectId: "p1", eventId: "" }],
+      ["projectId missing", { eventId: "e1" }],
+      ["eventId number", { projectId: "p1", eventId: 5 }],
+    ];
+    for (const [label, args] of cases) {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "chronicle_event_record_comparison",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(env, label).toMatchObject({ ok: false });
+      expect(calls, label).toEqual([]);
+    }
+  });
+
+  it("chronicle_event_record_comparison は履歴の id の規則に合わない projectId・eventId を native へ渡さず拒否する", async () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["projectId leading space", { projectId: " p1", eventId: "e1" }],
+      ["projectId trailing space", { projectId: "p1 ", eventId: "e1" }],
+      ["eventId only whitespace", { projectId: "p1", eventId: "   " }],
+      ["eventId control character", { projectId: "p1", eventId: "e1\u0007" }],
+      ["projectId lone surrogate", { projectId: "\uD800", eventId: "e1" }],
+      ["eventId over 256 bytes", { projectId: "p1", eventId: "e".repeat(257) }],
+    ];
+    for (const [label, args] of cases) {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "chronicle_event_record_comparison",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(env, label).toMatchObject({ ok: false });
+      expect(calls, label).toEqual([]);
+    }
+  });
+
+  it("chronicle_event_record_comparison は 256 バイトちょうどの eventId を通す", async () => {
+    const { backend, calls } = fakeBackend();
+    const eventId = "e".repeat(256);
+    const env = await dispatchInvoke(
+      "chronicle_event_record_comparison",
+      { projectId: "p1", eventId },
+      { backend, shell: noShell },
+    );
+    expect(env).toEqual({ ok: true, value: null });
+    expect(calls).toEqual([
+      { method: "chronicleEventRecordComparison", args: ["p1", eventId] },
+    ]);
+  });
+
+  it("chronicle_event_record_comparison reports native backend version skew explicitly", async () => {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      "chronicle_event_record_comparison",
+      { projectId: "p1", eventId: "e1" },
+      {
+        backend: { ...backend, chronicleEventRecordComparison: undefined },
+        shell: noShell,
+      },
+    );
+    expect(env).toMatchObject({
+      ok: false,
+      error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method chronicleEventRecordComparison`,
     });
     expect(calls).toEqual([]);
   });

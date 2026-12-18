@@ -925,7 +925,7 @@ pub fn restore(
         conflict_marker: "TRASH_BIN_RESTORE_IDEMPOTENCY_CONFLICT",
     };
 
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         let tx = conn.unchecked_transaction()?;
         if let Some(response) = load_idempotent_response(&tx, &idempotency_request)? {
             let result = serde_json::from_value(response)?;
@@ -1068,6 +1068,9 @@ pub fn restore(
             crate::codex_fts::flush_codex_fts_before_commit(&tx);
         }
         tx.commit()?;
+        if trash_row.1 == "codex-entry" {
+            db.check_same_surfaces_after_commit(conn, &payload.project_id);
+        }
         Ok(result)
     })
 }

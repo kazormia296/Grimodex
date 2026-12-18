@@ -65,14 +65,14 @@ export function useEditorPaneInlineAi({
     };
   }, []);
   useLayoutEffect(() => {
-    if (!dbNativeEditor || !isDatabaseScene) return;
-    const clear = () => proseRevertWatch.clear(nodeId, dbNativeEditor);
-    dbNativeEditor.on("destroy", clear);
+    if (!editor || !isDatabaseScene) return;
+    const clear = () => proseRevertWatch.clear(nodeId, editor);
+    editor.on("destroy", clear);
     return () => {
-      dbNativeEditor.off("destroy", clear);
+      editor.off("destroy", clear);
       clear();
     };
-  }, [dbNativeEditor, isDatabaseScene, nodeId]);
+  }, [editor, isDatabaseScene, nodeId]);
   const stagedProse = useMemo(
     () =>
       isElectron() && isDatabaseScene

@@ -637,17 +637,7 @@
       "downloaded": "Download complete: {{filename}}",
       "downloadFailed": "Could not create the handoff file. Your edits remain in the Web Editor. Please try again.",
       "openGrimodex": "Open Grimodex",
-      "launchFallback": "If Grimodex does not open, launch the local app manually, choose Continue from Web Editor, and select the downloaded file."
-    },
-    "desktopImport": {
-      "action": "Continue from Web Editor",
-      "title": "Continue from the Web Editor",
-      "description": "Import your edits into the local Grimodex app from the handoff file downloaded in the Web Editor.",
-      "fileNotice": "Select the downloaded .grimodex-handoff file. The original file will not be modified.",
-      "selectFile": "Select handoff file",
-      "importing": "Importing…",
-      "unknownError": "Unknown error",
-      "failed": "Could not import the handoff file: {{error}}"
+      "launchFallback": "If Grimodex does not open, launch the local app manually."
     },
     "settings": {
       "categories": {
@@ -4987,6 +4977,7 @@
     "invalidPath": "Workspace \"{{path}}\" does not exist or is invalid. Removed from the list.",
     "openInProgress": "A workspace is already being opened. Please wait for it to finish",
     "switchBlockedBySave": "The workspace wasn't switched because we couldn't confirm that the previous save had finished. Wait a moment, then try again.",
+    "restoreBlockedBySave": "Nothing was restored because we couldn't confirm that the previous save had finished. Wait a moment, then try again.",
     "switchBlockedByPanelWindow": "Another window couldn't be closed, so the workspace wasn't switched. Finish your work in that window, close it, and try again.",
     "restoreBlockedByPanelWindow": "Another window couldn't be closed, so nothing was restored. Finish your work in that window, close it, and try again.",
     "leaseTimeoutHint": "Another app is using this workspace, so the operation could not start. Quit any client that uses the Grimodex MCP (such as Claude Desktop), then open the workspace again.",

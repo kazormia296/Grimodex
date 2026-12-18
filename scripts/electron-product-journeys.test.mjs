@@ -8633,6 +8633,42 @@ test("failure evidence is published before a bounded optional screenshot", async
     .catch(() => undefined);
 });
 
+test("a failed journal record keeps the short error code and drops the free-form message", async (t) => {
+  const journalRoot = await mkdtemp(
+    path.join(os.tmpdir(), "grimodex-product-journal-error-code-"),
+  );
+  const journalPath = path.join(journalRoot, "operations.jsonl");
+  const journal = createProductJourneyJournal(journalPath);
+  t.after(() => rm(journalRoot, { recursive: true, force: true }));
+
+  await assert.rejects(
+    withOperationTimeout(
+      "ipc:db_execute",
+      async () => {
+        throw new Error(
+          "db_execute rejected: D2A_EGRESS_DENIED: dispatch binding was revoked",
+        );
+      },
+      {
+        phase: "journal/error-code",
+        requestId: "request-journal-error-code",
+        journal,
+        timeoutMs: 5_000,
+      },
+    ),
+    /D2A_EGRESS_DENIED/u,
+  );
+  await journal.close();
+  const text = await readFile(journalPath, "utf8");
+  const failed = text
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .find((entry) => entry.status === "failed");
+  assert.equal(failed?.errorCode, "D2A_EGRESS_DENIED");
+  assert.equal(text.includes("dispatch binding was revoked"), false);
+});
+
 test("journal close rejects appends before waiting for accepted writes", async (t) => {
   const journalRoot = await mkdtemp(
     path.join(os.tmpdir(), "grimodex-product-journal-close-"),
