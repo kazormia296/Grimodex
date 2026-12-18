@@ -324,6 +324,304 @@ fn same_surface_counts_distinct_entries_and_keeps_only_digests() -> Result<()> {
 }
 
 #[test]
+fn same_surface_unchecked_rows_are_skipped_as_whole_entries() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        conn.execute(
+            r#"INSERT INTO codex_entries (project_id, id, name, aliases, excluded_aliases) VALUES
+                (?1, NULL, 'Missing ID', NULL, NULL),
+                (?1, CAST(X'FF' AS TEXT), 'Bad ID', NULL, NULL),
+                (?1, 'name', CAST(X'FF' AS TEXT), '["Partial"]', NULL),
+                (?1, 'aliases', 'Bad aliases', CAST(X'FF' AS TEXT), NULL),
+                (?1, 'excluded', 'Bad exclusions', NULL, CAST(X'FF' AS TEXT)),
+                (?1, 'surrogate', 'Surrogate', '["\uD800"]', NULL),
+                (?1, 'broken', 'Broken', '["Partial"]', '['),
+                (?1, 'wrong-type', 'Wrong type', '[1]', NULL),
+                (?1, 'both', 'Both', 'not JSON', '{}'),
+                (?1, 'ok', 'Tavo', '["Kivi","Solo"]', '["Solo"]')"#,
+            [PROJECT],
+        )?;
+        let scan = collect_entry_surfaces(conn, PROJECT)?;
+        assert_eq!(scan.unchecked_entry_count(), 9);
+        let surfaces = scan.surfaces;
+        assert_eq!(surfaces.len(), 3);
+        assert_eq!(surfaces["zuvemi"].len(), 2);
+        assert_eq!(surfaces["tavo"], ["ok"]);
+        assert_eq!(surfaces["kivi"], ["ok"]);
+        Ok(())
+    })
+}
+
+#[test]
+fn same_surface_unchecked_project_preserves_findings_and_decisions() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        insert_entry(&tx, PROJECT, "third")?;
+        tx.execute(
+            r#"UPDATE codex_entries SET aliases = '["Tavo"]' WHERE project_id = ?1"#,
+            [PROJECT],
+        )?;
+        detect_same_surfaces_in_tx(&tx, PROJECT, 100)?;
+        let id = SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?
+            .finding_id(PROJECT);
+        let version = detail(&tx, &id, 100)?.finding.version;
+        assert_eq!(
+            apply_health_decision_in_tx(
+                &tx,
+                PROJECT,
+                &id,
+                version,
+                &read_db_clock(&tx)?.lineage,
+                HealthDecision::Snooze(200),
+                101,
+            )?,
+            DecisionOutcome::Applied {
+                version: version + 1
+            }
+        );
+        let snoozed = detail(&tx, &id, 102)?;
+        let old_alias =
+            SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity("Tavo"))?.finding_id(PROJECT);
+        let active = detail(&tx, &old_alias, 102)?;
+        let basis = || {
+            tx.query_row(
+                "SELECT basis_digest FROM narrative_structure_health_findings
+                  WHERE project_id = ?1 AND finding_id = ?2",
+                params![PROJECT, id],
+                |row| row.get::<_, [u8; 32]>(0),
+            )
+        };
+        let original_basis = basis()?;
+        // The readable subset would change Zuvemi, resolve Tavo and open Kivi.
+        tx.execute(
+            r#"UPDATE codex_entries SET aliases = '["Kivi"]' WHERE project_id = ?1"#,
+            [PROJECT],
+        )?;
+        tx.execute(
+            r#"UPDATE codex_entries SET aliases = '["\uD800"]' WHERE id = 'third'"#,
+            [],
+        )?;
+        let assert_stopped = || -> Result<()> {
+            let before = counters(&tx)?;
+            detect_same_surfaces_in_tx(&tx, PROJECT, 102)?;
+            assert_eq!(counters(&tx)?, before);
+            assert_eq!(active_ambiguous_count(&tx, PROJECT)?, 2);
+            assert_eq!(detail(&tx, &id, 102)?, snoozed);
+            assert_eq!(basis()?, original_basis);
+            assert_eq!(detail(&tx, &old_alias, 102)?, active);
+            Ok(())
+        };
+        assert_stopped()?;
+
+        // Only an unrelated entry's exclusions are unreadable this time.
+        tx.execute(
+            "UPDATE codex_entries SET name = 'Solo', aliases = NULL WHERE id = 'third'",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO codex_entries (project_id, id, name, excluded_aliases)
+             VALUES (?1, 'unrelated', 'Other', '[')",
+            [PROJECT],
+        )?;
+        assert_stopped()
+    })
+}
+
+#[test]
+fn same_surface_unchecked_subset_cannot_recur_until_repaired() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        insert_entry(&tx, PROJECT, "third")?;
+        detect_same_surfaces_in_tx(&tx, PROJECT, 100)?;
+        let id = SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?
+            .finding_id(PROJECT);
+        tx.execute(
+            "UPDATE codex_entries SET name = id WHERE project_id = ?1",
+            [PROJECT],
+        )?;
+        detect_same_surfaces_in_tx(&tx, PROJECT, 101)?;
+        let resolved = detail(&tx, &id, 101)?;
+        assert_eq!(resolved.finding.state, "resolved");
+
+        tx.execute(
+            "UPDATE codex_entries SET name = 'Zuvemi', aliases = CASE WHEN id = 'third' THEN '[' END
+              WHERE project_id = ?1",
+            [PROJECT],
+        )?;
+        detect_same_surfaces_in_tx(&tx, PROJECT, 102)?;
+        assert_eq!(detail(&tx, &id, 102)?, resolved);
+        tx.execute(
+            "UPDATE codex_entries SET aliases = NULL WHERE id = 'third'",
+            [],
+        )?;
+        detect_same_surfaces_in_tx(&tx, PROJECT, 103)?;
+        let recurred = detail(&tx, &id, 103)?;
+        assert_eq!(recurred.finding.state, "active");
+        assert_eq!(recurred.finding.version, resolved.finding.version + 1);
+        assert_eq!(recurred.finding.disposition, None);
+        assert_eq!(recurred.history[0].change_kind, "recurred");
+        Ok(())
+    })
+}
+
+#[test]
+fn same_surface_unchecked_count_is_read_only() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        detect_same_surfaces_in_tx(&tx, PROJECT, 100)?;
+        tx.execute(
+            "UPDATE codex_entries SET aliases = 'null', excluded_aliases = '[' WHERE project_id = ?1",
+            [PROJECT],
+        )?;
+        tx.commit()?;
+        let id = SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?
+            .finding_id(PROJECT);
+        let counts = || {
+            conn.query_row(
+                "SELECT (SELECT count(*) FROM narrative_structure_health_findings),
+                        (SELECT count(*) FROM narrative_structure_health_changes)",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+        };
+        let before = counters(conn)?;
+        let original = detail(conn, &id, 101)?;
+        assert_eq!(counts()?, (1, 1));
+        let scan = collect_entry_surfaces(conn, PROJECT)?;
+        assert_eq!(scan.unchecked_entry_count(), 2);
+        assert!(scan.surfaces.is_empty());
+        assert_eq!(counts()?, (1, 1));
+        assert_eq!(detail(conn, &id, 101)?, original);
+        assert_eq!(counters(conn)?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn same_surface_unchecked_count_ignores_blank_aliases_and_other_projects() -> Result<()> {
+    let db = fixture()?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE codex_entries SET aliases = '  ', excluded_aliases = NULL WHERE id = ?1",
+            [ENTRY],
+        )?;
+        conn.execute(
+            "UPDATE codex_entries SET aliases = NULL, excluded_aliases = ' \t\n' WHERE id = 'entry-jiku'",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE codex_entries SET aliases = '[' WHERE project_id = ?1",
+            [OTHER_PROJECT],
+        )?;
+        // A read does not backfill findings for a project that has never been checked.
+        let scan = collect_entry_surfaces(conn, PROJECT)?;
+        assert_eq!(scan.surfaces["zuvemi"].len(), 2);
+        assert_eq!(scan.unchecked_entry_count(), 0);
+        assert_eq!(collect_entry_surfaces(conn, OTHER_PROJECT)?.unchecked_entry_count(), 1);
+        assert_eq!(active_ambiguous_count(conn, PROJECT)?, 0);
+        Ok(())
+    })?;
+    save_surface(&db, 1, json!({"name": "ZUVEMI"}))?;
+    db.with_conn(|conn| {
+        assert_eq!(active_ambiguous_count(conn, PROJECT)?, 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn same_surface_entry_deletion_does_not_resolve_a_surface_by_id() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let confirmed = confirm_finding(&tx, PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?;
+        assert_eq!(confirmed.finding.subject_id, None);
+        resolve_deleted_health_subjects_in_tx(&tx, PROJECT, "entry", [ENTRY, "entry-jiku"], 102)?;
+        assert_eq!(detail(&tx, &confirmed.finding.finding_id, 102)?, confirmed);
+        Ok(())
+    })
+}
+
+#[test]
+fn same_surface_unchecked_save_holds_findings_and_keeps_the_connection_usable() -> Result<()> {
+    let db = fixture()?;
+    save_surface(&db, 1, json!({"name": "ZUVEMI"}))?;
+    let id =
+        SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?.finding_id(PROJECT);
+    let rows = |conn: &Connection| -> Result<(i64, i64)> {
+        Ok(conn.query_row(
+            "SELECT (SELECT count(*) FROM narrative_structure_health_findings),
+                    (SELECT count(*) FROM narrative_structure_health_changes)",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?)
+    };
+    let before = db.with_conn(|conn| {
+        assert_eq!(active_ambiguous_count(conn, PROJECT)?, 1);
+        Ok((rows(conn)?, detail(conn, &id, 0)?))
+    })?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO codex_entries (project_id, id, name, aliases)
+             VALUES (?1, 'entry-broken', 'Broken', CAST(X'FF' AS TEXT))",
+            [PROJECT],
+        )?;
+        Ok(())
+    })?;
+    // The unreadable row holds the check that runs after this save's commit: the save
+    // succeeds, the connection stays usable, and the open finding is not resolved.
+    let saved = save_surface(&db, 2, json!({"name": "Solo"}))?;
+    assert_eq!(saved["version"], 3);
+    assert!(db.connection_reusable());
+    db.with_conn(|conn| {
+        assert_eq!(active_ambiguous_count(conn, PROJECT)?, 1);
+        assert_eq!(detail(conn, &id, 0)?, before.1);
+        assert_eq!(rows(conn)?, before.0);
+        Ok(())
+    })
+}
+
+#[test]
+fn same_surface_unchecked_entry_deleted_catches_up_on_the_delete_check() -> Result<()> {
+    let db = fixture()?;
+    save_surface(&db, 1, json!({"name": "ZUVEMI"}))?;
+    let id =
+        SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?.finding_id(PROJECT);
+    let opened = db.with_conn(|conn| {
+        assert_eq!(active_ambiguous_count(conn, PROJECT)?, 1);
+        detail(conn, &id, 0)
+    })?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO codex_entries (project_id, id, name, aliases, version)
+             VALUES (?1, 'entry-broken', 'Zuvemi', '[', 1)",
+            [PROJECT],
+        )?;
+        Ok(())
+    })?;
+    // While the unreadable row exists, the save path holds the check, so the open
+    // finding stays as it was even though the readable entries no longer share the surface.
+    save_surface(&db, 2, json!({"name": "Solo"}))?;
+    db.with_conn(|conn| {
+        assert_eq!(detail(conn, &id, 0)?, opened);
+        Ok(())
+    })?;
+    // Deleting the unreadable entry runs the check after its commit. The surface is no
+    // longer shared, so the finding must catch up and resolve.
+    let mut payload = entry_delete_payload();
+    payload.entry_id = "entry-broken".into();
+    payload.base_version = 1;
+    agent_codex_delete_impl(&db, payload)?;
+    db.with_conn(|conn| {
+        let caught_up = detail(conn, &id, 0)?;
+        assert_eq!(caught_up.finding.state, "resolved");
+        assert_eq!(caught_up.history[0].change_kind, "resolved");
+        assert!(caught_up.finding.version > opened.finding.version);
+        assert_eq!(active_ambiguous_count(conn, PROJECT)?, 0);
+        Ok(())
+    })?;
+    assert!(db.connection_reusable());
+    Ok(())
+}
+
+#[test]
 #[ignore = "manual timing of the same-surface scan"]
 fn same_surface_scan_cost() -> Result<()> {
     for n in [100, 1_000, 5_000] {
@@ -340,7 +638,7 @@ fn same_surface_scan_cost() -> Result<()> {
             let mut samples = Vec::new();
             for _ in 0..7 {
                 let start = std::time::Instant::now();
-                let surfaces = collect_entry_surfaces(&tx, PROJECT)?;
+                let surfaces = collect_entry_surfaces(&tx, PROJECT)?.surfaces;
                 samples.push(start.elapsed());
                 assert_eq!(surfaces.len(), 2 * n);
             }
