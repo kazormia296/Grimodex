@@ -6,10 +6,6 @@ import {
   createCloseQuiescenceController,
   type CloseQuiescenceController,
 } from "@/application/lifecycle/closeQuiescenceController";
-import {
-  consumeWebEditorHandoffRequest,
-  subscribeWebEditorHandoffRequests,
-} from "@/features/import/webEditorHandoffRequest";
 import { useLicenseStateListener } from "@/features/license/useLicenseStateListener";
 import { useExternalMountListener } from "@/features/external-mount/useExternalMountListener";
 import { useModelDownloadListener } from "@/features/semantic-search/useModelDownloadListener";
@@ -47,11 +43,9 @@ import {
 export { applyCloseFailureToDialogState, classifyCloseFailure };
 
 export function ApplicationBootstrapHost({
-  onWebEditorImportRequested,
   renderCloseFailureDialog,
   runtimeCapabilities,
 }: {
-  onWebEditorImportRequested: () => void;
   runtimeCapabilities: RuntimeCapabilities;
   renderCloseFailureDialog: (props: {
     open: boolean;
@@ -91,14 +85,6 @@ export function ApplicationBootstrapHost({
     typeof classifyCloseFailure
   > | null>(null);
   const closeControllerRef = useRef<CloseQuiescenceController | null>(null);
-
-  useEffect(
-    () =>
-      subscribeWebEditorHandoffRequests(() => {
-        if (consumeWebEditorHandoffRequest()) onWebEditorImportRequested();
-      }),
-    [onWebEditorImportRequested],
-  );
 
   useReindexProgressListener();
   useModelDownloadListener();

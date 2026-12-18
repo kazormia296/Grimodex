@@ -133,7 +133,7 @@ fn generic() -> HealthSubject<'static> {
 fn present<'a>(facts: &'a [&'a str]) -> HealthChange<'a> {
     HealthChange::Present(HealthBasis {
         detector_version: "detector-1",
-        reason_code: "reason-tavo",
+        reason_code: "surface-matches-multiple-entries",
         facts,
     })
 }
@@ -144,6 +144,121 @@ fn detail(conn: &Connection, id: &FindingId, now_ms: i64) -> Result<HealthDetail
 
 fn counters(conn: &Connection) -> Result<(u64, i64)> {
     Ok((conn.total_changes(), read_db_clock(conn)?.seq))
+}
+
+#[test]
+fn entry_surface_rejects_unregistered_reasons_without_writing() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let record = |reason_code| {
+            record_health_change_in_tx(
+                &tx,
+                PROJECT,
+                HealthSubject::AmbiguousIdentity("Zuvemi"),
+                HealthChange::Present(HealthBasis {
+                    detector_version: "1",
+                    reason_code,
+                    facts: A,
+                }),
+                100,
+            )
+        };
+        let before = counters(&tx)?;
+        assert!(matches!(
+            record("unknown"),
+            Err(HealthStorageError::UnregisteredReason)
+        ));
+        assert_eq!(counters(&tx)?, before);
+        let id = record("surface-matches-multiple-entries")?;
+        let opened = detail(&tx, &id, 100)?;
+        let before = counters(&tx)?;
+        assert!(matches!(
+            record("source-missing"),
+            Err(HealthStorageError::UnregisteredReason)
+        ));
+        assert_eq!(counters(&tx)?, before);
+        assert_eq!(detail(&tx, &id, 100)?, opened);
+        Ok(())
+    })
+}
+
+#[test]
+fn entry_surface_reason_must_match_byte_for_byte() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let record = |reason_code| {
+            record_health_change_in_tx(
+                &tx,
+                PROJECT,
+                HealthSubject::AmbiguousIdentity("Zuvemi"),
+                HealthChange::Present(HealthBasis {
+                    detector_version: "1",
+                    reason_code,
+                    facts: &[ENTRY, "entry-jiku"],
+                }),
+                100,
+            )
+        };
+        let before = counters(&tx)?;
+        for reason in [
+            "",
+            "SURFACE-MATCHES-MULTIPLE-ENTRIES",
+            " surface-matches-multiple-entries ",
+            "surface－matches-multiple-entries",
+        ] {
+            assert!(
+                matches!(record(reason), Err(HealthStorageError::UnregisteredReason)),
+                "{reason:?}"
+            );
+            assert_eq!(counters(&tx)?, before, "{reason:?}");
+        }
+        let id = record("surface-matches-multiple-entries")?;
+        assert_eq!(active_ambiguous_count(&tx, PROJECT)?, 1);
+        assert_eq!(detail(&tx, &id, 100)?.history[0].change_kind, "opened");
+        Ok(())
+    })
+}
+
+fn entry_surface_basis_digest(facts: &[&str]) -> [u8; 32] {
+    HealthBasis {
+        detector_version: "1",
+        reason_code: "surface-matches-multiple-entries",
+        facts,
+    }
+    .digest()
+}
+
+#[test]
+fn basis_digest_ignores_fact_order_and_duplicates() {
+    let digest = entry_surface_basis_digest(&[ENTRY, "entry-jiku"]);
+    assert_eq!(digest, entry_surface_basis_digest(&["entry-jiku", ENTRY]));
+    assert_eq!(digest, entry_surface_basis_digest(&[ENTRY, ENTRY, "entry-jiku"]));
+}
+
+#[test]
+fn two_shared_notations_make_two_findings() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            r#"UPDATE codex_entries SET name = 'Zuvemi', aliases = '["Tavo"]'
+                WHERE project_id = ?1"#,
+            [PROJECT],
+        )?;
+        detect_same_surfaces_in_tx(&tx, PROJECT, 100)?;
+        assert_eq!(active_ambiguous_count(&tx, PROJECT)?, 2);
+        let expected = entry_surface_basis_digest(&[ENTRY, "entry-jiku"]);
+        for surface in ["Zuvemi", "Tavo"] {
+            let key = SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity(surface))?;
+            let basis: [u8; 32] = tx.query_row(
+                "SELECT basis_digest FROM narrative_structure_health_findings
+                  WHERE project_id = ?1 AND finding_id = ?2 AND state = 'active'",
+                params![PROJECT, key.finding_id(PROJECT)],
+                |row| row.get(0),
+            )?;
+            assert_eq!(basis, expected, "{surface}");
+        }
+        Ok(())
+    })
 }
 
 #[test]
@@ -233,6 +348,56 @@ fn same_surface_scan_cost() -> Result<()> {
             eprintln!("entries={n}, median={:?}, samples={samples:?}", samples[3]);
             Ok(())
         })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn entry_surface_normalization_and_finding_ids_match_captured_values() -> Result<()> {
+    // These are outputs of the current implementation, not an independent specification.
+    // Stop on drift. Changing normalization requires integrator approval and must document
+    // the intentional ID change and return to pending review for the affected surface.
+    for (surface, normalized, expected_id) in [
+        (
+            "ZUVEMI",
+            "zuvemi",
+            "aee72d85c17be679a59f532dde1b4ed6bb1216b3a9e6782922a46c3851356c3f",
+        ),
+        (
+            " \tTavo\n",
+            "tavo",
+            "5f731ba0e146a9786e713356542529c2d35972e0de289785489581b0509b9356",
+        ),
+        (
+            "ＡＢＣ１２３",
+            "ａｂｃ１２３",
+            "2ee33e0986ba13660c484f4d7dc688f2447e001a5fe391e20b92bc0d4f22e35e",
+        ),
+        (
+            "ZÉVUMI",
+            "zévumi",
+            "19b7fd5781aaf4b9d47fc8bb7c3a3fb87e8db6141bd2991a5596a9308e2e1d6a",
+        ),
+        (
+            "ZE\u{301}VUMI",
+            "zévumi",
+            "19b7fd5781aaf4b9d47fc8bb7c3a3fb87e8db6141bd2991a5596a9308e2e1d6a",
+        ),
+        (
+            "İ",
+            "i\u{307}",
+            "fd692474a11fea94f901504c9ceb516ac9dbb1b35fc3edf375a8c52b300957cf",
+        ),
+        (
+            "ΟΔΟΣ",
+            "οδος",
+            "cab0370315308d56a574274b72a84279eb6311616f18f8aab45b12cb65de4c65",
+        ),
+    ] {
+        assert_eq!(normalize_surface(surface), normalized, "{surface:?}");
+        let id = SubjectKey::new(PROJECT, HealthSubject::AmbiguousIdentity(surface))?
+            .finding_id(PROJECT);
+        assert_eq!(hex::encode(id), expected_id, "{surface:?}");
     }
     Ok(())
 }

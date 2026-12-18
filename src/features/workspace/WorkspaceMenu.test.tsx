@@ -279,15 +279,6 @@ describe("WorkspaceMenu panel", () => {
     );
   });
 
-  it("has no Web Editor handoff item", () => {
-    render(<WorkspaceMenu onOpenImport={vi.fn()} onOpenExport={vi.fn()} />);
-    const panel = openPanel();
-    expect(screen.queryByTestId("web-editor-handoff-open")).toBeNull();
-    expect(
-      within(panel).queryByText("hostedEditor.desktopImport.action"),
-    ).toBeNull();
-  });
-
   it("omits the command block and its divider when no command is provided", () => {
     const { unmount } = render(<WorkspaceMenu />);
     const bare = openPanel().querySelectorAll(".border-t").length;

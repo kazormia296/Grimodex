@@ -1,5 +1,3 @@
-import { useCallback, useState } from "react";
-
 import { WorkspaceViewHost } from "@/features/workspace/WorkspaceViewHost";
 import { AppToaster } from "@/components/AppToaster";
 import { LiveRegion } from "@/components/a11y/LiveRegion";
@@ -12,16 +10,10 @@ import { ApplicationBootstrapHost } from "@/application/bootstrap/ApplicationBoo
 // Root composition remains deliberately thin.
 function App() {
   const runtimeCapabilities = useRuntimeCapabilities();
-  const [showWebEditorImport, setShowWebEditorImport] = useState(false);
-  const requestWebEditorImport = useCallback(
-    () => setShowWebEditorImport(true),
-    [],
-  );
 
   return (
     <>
       <ApplicationBootstrapHost
-        onWebEditorImportRequested={requestWebEditorImport}
         runtimeCapabilities={runtimeCapabilities}
         renderCloseFailureDialog={(dialogProps) => (
           <CloseSaveFailureDialog {...dialogProps} />
@@ -31,11 +23,7 @@ function App() {
       <LiveRegion />
       <LifecycleStatus />
       <WorkspaceViewHost />
-      <ApplicationDialogs
-        onCloseWebEditorImport={() => setShowWebEditorImport(false)}
-        runtimeCapabilities={runtimeCapabilities}
-        showWebEditorImport={showWebEditorImport}
-      />
+      <ApplicationDialogs />
     </>
   );
 }
