@@ -10824,7 +10824,8 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       ),
   },
   // 年表の出来事の取り込み記録と今の出来事の比較（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
-  // 読み取りだけ。引数は main でも空でない文字列として検査してから Native へ渡す。
+  // 読み取りだけ。projectId・eventId は、履歴の id と同じ規則（requireStateId）で main が検査し、
+  // 空白・制御文字・lone surrogate・256 バイト超を Native へ渡す前に拒む。
   chronicle_event_record_comparison: {
     run: async (b, a) =>
       parseWire(
@@ -10833,16 +10834,8 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.chronicleEventRecordComparison,
           "chronicleEventRecordComparison",
         )(
-          requireNonEmptyString(
-            a,
-            "projectId",
-            "chronicle_event_record_comparison",
-          ),
-          requireNonEmptyString(
-            a,
-            "eventId",
-            "chronicle_event_record_comparison",
-          ),
+          requireStateId(a, "projectId", "chronicle_event_record_comparison"),
+          requireStateId(a, "eventId", "chronicle_event_record_comparison"),
         ),
       ),
   },

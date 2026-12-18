@@ -9396,6 +9396,41 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     }
   });
 
+  it("chronicle_event_record_comparison は履歴の id の規則に合わない projectId・eventId を native へ渡さず拒否する", async () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["projectId leading space", { projectId: " p1", eventId: "e1" }],
+      ["projectId trailing space", { projectId: "p1 ", eventId: "e1" }],
+      ["eventId only whitespace", { projectId: "p1", eventId: "   " }],
+      ["eventId control character", { projectId: "p1", eventId: "e1\u0007" }],
+      ["projectId lone surrogate", { projectId: "\uD800", eventId: "e1" }],
+      ["eventId over 256 bytes", { projectId: "p1", eventId: "e".repeat(257) }],
+    ];
+    for (const [label, args] of cases) {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "chronicle_event_record_comparison",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(env, label).toMatchObject({ ok: false });
+      expect(calls, label).toEqual([]);
+    }
+  });
+
+  it("chronicle_event_record_comparison は 256 バイトちょうどの eventId を通す", async () => {
+    const { backend, calls } = fakeBackend();
+    const eventId = "e".repeat(256);
+    const env = await dispatchInvoke(
+      "chronicle_event_record_comparison",
+      { projectId: "p1", eventId },
+      { backend, shell: noShell },
+    );
+    expect(env).toEqual({ ok: true, value: null });
+    expect(calls).toEqual([
+      { method: "chronicleEventRecordComparison", args: ["p1", eventId] },
+    ]);
+  });
+
   it("chronicle_event_record_comparison reports native backend version skew explicitly", async () => {
     const { backend, calls } = fakeBackend();
     const env = await dispatchInvoke(

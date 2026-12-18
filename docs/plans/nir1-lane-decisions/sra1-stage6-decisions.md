@@ -113,9 +113,10 @@ PR 1 の処理と PR 2 の節を、利用者の画面につなぐ。実装の計
 - **根拠。** 利用者の回答（2026-12-18 JST）：作者本人の作品内の読み取りの区分を 1 つ足してよい。他の区分と送信先は変えない。読み取りの命令は、制限中の作業場でも使える。中身は、年表の取り込み記録と今の出来事を比べる `chronicle_event_record_comparison`（`src-tauri/crates/grimodex-db/src/narrative_extraction/chronicle_event_origin.rs`）。
 - **事前点検（GDX-PRECHECK-001）。** 変更の前に、次を記録する。
   - 信頼する actor：作品の作者本人（作業場の所有者）。
-  - 信頼しない入力：renderer から届く IPC の引数。main の契約（`electron/shared/ipcContract.ts`）が `projectId`・`eventId` を空でない文字列として検査してから Native へ渡す。
+  - 信頼しない入力：renderer から届く IPC の引数。main の契約（`electron/shared/ipcContract.ts`）が `projectId`・`eventId` を、履歴の id と同じ規則（空でなく、両端に空白が無く、256 バイト以下で、制御文字と lone surrogate を含まない）で検査してから Native へ渡す。
   - 境界：作者本人の作品内の読み取り専用。プロフィールの外へ出さない。送り先・保存・秘密の送信は増やさない。
   - 防御：main の引数検査、Native の読み取り取引（書き込みの経路を持たない）、台帳の試験（区分の件数と一覧）、実 main の経路の試験（制限中の作業場でも結果が返り、書き込みが起きない）。
+  - 試験の範囲（12-18 の点検後）：実 main の経路の試験は「記録なし → null」の 1 件（制限中と開いた時が同じ値、保存データは変わらない）。比較結果ありの経路は、Rust の形の試験 2 件（JSON の形）だけで確かめている。防御の文の範囲は、統合が決める。
   - 受入れ：利用者の回答の範囲（区分 1 つ、新しい route class は作らない）。脅威モデルは draft のまま。利用者の確認で足りるかは統合が判断する。
   - 記録先：この節と、PR 本文の同じ趣旨の文。
 - **台帳の区分。** `electron/main/profileEgress.ts` の `OWN_DATA_READ_COMMANDS` に 1 件足す（48 → 49）。`policies/narrative/change-feed-writers.json` の `ignoredCommands` には足さない。semantic-core の検査（`scripts/quality/validate-semantic-core-boundary.mjs`）は、`mutationPrefixes` で始まる命令だけを見るので、この読み取りは元から検査の対象外で、足しても効かない。足さない形で、semantic-core・change-feed の検査と node 試験（3 本、175 件）、narrative の検査 4 本、narrativeFreshness（17 件）が通ることを確かめた。新しい `D2aRoute` は作らない。
