@@ -23,8 +23,9 @@ const ENV_DISABLE_MAINTENANCE: &str = "GRIMODEX_DISABLE_NARRATIVE_MAINTENANCE";
 const ENV_DISABLE_GENERIC_IMPORT: &str = "GRIMODEX_DISABLE_GENERIC_IMPORT";
 const ENV_DISABLE_BACKGROUND_AI: &str = "GRIMODEX_DISABLE_BACKGROUND_AI";
 
-/// Pre-Foundation shadow keys. Never promoted into Native authority — Schema 4
-/// always seeds Stage 1 defaults and deletes these rows if present.
+/// Pre-Foundation shadow keys. Never promoted into Native authority. The Schema 4
+/// migration seeds the policy row (`manual-apply` for a workspace opened before
+/// Schema 4, `review-only` from Schema 4 on; flags OFF) and deletes these rows if present.
 const LEGACY_SETTING_RUNTIME_MODE: &str = "narrative.runtimeMode";
 const LEGACY_SETTING_MAINTENANCE_ENABLED: &str = "narrative.maintenanceEnabled";
 const LEGACY_SETTING_GENERIC_IMPORT_ENABLED: &str = "narrative.genericImportEnabled";
@@ -1020,6 +1021,7 @@ mod tests {
 
     #[test]
     fn new_workspace_opens_manual_apply_by_default() {
+        let _guard = env_lock().lock().expect("env lock");
         let conn = raw_policy_connection();
         ensure_narrative_runtime_policy_row_for_migration(&conn, 0).expect("new workspace");
         let policy = load_narrative_runtime_policy(&conn);
@@ -1030,6 +1032,7 @@ mod tests {
 
     #[test]
     fn public_v2_workspace_without_policy_table_opens_manual_apply() {
+        let _guard = env_lock().lock().expect("env lock");
         let conn = raw_policy_connection();
         ensure_narrative_runtime_policy_row_for_migration(&conn, 2).expect("public v2 workspace");
         assert_eq!(
@@ -1040,6 +1043,7 @@ mod tests {
 
     #[test]
     fn dev_opened_workspace_keeps_its_review_only_row() {
+        let _guard = env_lock().lock().expect("env lock");
         let conn = raw_policy_connection();
         // 初期値を分ける前に作られた行（version 1・review-only・保存していない）。
         ensure_narrative_runtime_policy_row(&conn).expect("seed review-only row");
@@ -1051,6 +1055,7 @@ mod tests {
 
     #[test]
     fn rebuilt_record_without_policy_row_opens_review_only() {
+        let _guard = env_lock().lock().expect("env lock");
         let conn = raw_policy_connection();
         // 現在の版の marker のまま、行だけが欠けた作業場（作り直した記録）。
         ensure_narrative_runtime_policy_row_for_migration(&conn, grimodex_core::SCHEMA_VERSION)
@@ -1063,6 +1068,7 @@ mod tests {
 
     #[test]
     fn saved_policy_is_not_changed_by_migration_under_the_new_default() {
+        let _guard = env_lock().lock().expect("env lock");
         let conn = raw_policy_connection();
         ensure_narrative_runtime_policy_row_for_migration(&conn, 0).expect("new workspace");
         conn.execute(

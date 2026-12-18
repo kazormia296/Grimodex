@@ -100,8 +100,13 @@ test("DML representative row is production-reachable before C2-ZC cutover", asyn
   );
   assert.match(
     policy,
-    /INSERT INTO narrative_runtime_policy[\s\S]*?VALUES \(1, 'review-only', 0, 0, 0, 1\)/,
-    "pre-cutover policy row must have a deterministic version",
+    /INSERT INTO narrative_runtime_policy \([^)]*\)\s*VALUES \(1, 'manual-apply', 0, 0, 0, 1\)/,
+    "a workspace opened before Schema 4 must seed manual-apply",
+  );
+  assert.match(
+    policy,
+    /INSERT INTO narrative_runtime_policy \([^)]*\)\s*VALUES \(1, 'review-only', 0, 0, 0, 1\)/,
+    "a workspace opened at Schema 4 or later must seed review-only",
   );
   assert.match(
     registry,

@@ -13798,9 +13798,67 @@ mod tests {
                 grimodex_core::workspace_schema::has_v4_checkpoint_invariants(conn)?,
                 "runtime policy singleton must exist after migration"
             );
+            // 版 3 で開いた作業場は Schema 4 より前なので、行は manual-apply で作り直される。
+            assert_eq!(
+                crate::narrative_runtime_policy::load_narrative_runtime_policy(conn).runtime_mode,
+                crate::narrative_runtime_policy::NarrativeRuntimeMode::ManualApply,
+                "a schema 3 workspace seeds manual-apply when its policy row is recreated"
+            );
             Ok(())
         })
         .expect("verify schema 4 policy restore");
+    }
+
+    #[test]
+    fn policy_seed_mode_follows_the_opened_schema_version_through_migrate() {
+        use crate::narrative_runtime_policy::{
+            load_narrative_runtime_policy, NarrativeRuntimeMode,
+        };
+        // 行の初期値は開く前の user_version で決まる。境目は 3 と 4（POLICY_INTRODUCED_SCHEMA_VERSION）。
+        // 版 1 と 3 は manual-apply、4 と現在の版は review-only で作り直される。
+        let cases = [
+            (1_i32, NarrativeRuntimeMode::ManualApply),
+            (3, NarrativeRuntimeMode::ManualApply),
+            (4, NarrativeRuntimeMode::ReviewOnly),
+            (
+                grimodex_core::SCHEMA_VERSION,
+                NarrativeRuntimeMode::ReviewOnly,
+            ),
+        ];
+        for (opened_version, expected) in cases {
+            let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
+            db.migrate().expect("create current schema");
+            db.with_conn(|conn| {
+                conn.execute("DELETE FROM narrative_runtime_policy", [])?;
+                conn.pragma_update(None, "user_version", opened_version)?;
+                Ok(())
+            })
+            .expect("simulate a workspace opened at this version without a policy row");
+
+            db.migrate()
+                .expect("full migration must recreate the runtime policy row");
+            db.with_conn(|conn| {
+                let version: i32 =
+                    conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                assert_eq!(version, grimodex_core::SCHEMA_VERSION);
+                let rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM narrative_runtime_policy WHERE singleton_id = 1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(
+                    rows, 1,
+                    "opened at {opened_version}: the row must be recreated"
+                );
+                assert_eq!(
+                    load_narrative_runtime_policy(conn).runtime_mode,
+                    expected,
+                    "opened at {opened_version}"
+                );
+                Ok(())
+            })
+            .expect("verify the seeded policy row");
+        }
     }
 
     #[test]
