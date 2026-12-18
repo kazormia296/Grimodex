@@ -601,13 +601,10 @@ test("every approval carries the author actor and the authority of its own revis
 
 test("the button label count and the result line are read strictly", () => {
   assert.equal(
-    bulkApproveCountFromLabel("見せる理由の無い提案をまとめて承認 (1)"),
+    bulkApproveCountFromLabel("条件を満たす提案をまとめて承認 (1)"),
     1,
   );
-  assert.equal(
-    bulkApproveCountFromLabel("見せる理由の無い提案をまとめて承認"),
-    0,
-  );
+  assert.equal(bulkApproveCountFromLabel("条件を満たす提案をまとめて承認"), 0);
   const text = "1 件を承認しました。 個別に決める提案が 1 件残っています。";
   assertBulkApproveResultText(text, { approved: 1, remaining: 1 });
   for (const bad of [
@@ -633,7 +630,7 @@ function bulkButtonFakes({ enabled = true, label, result = "" }) {
     click: async () => {
       calls.clicks.push("bulk");
       state.enabled = false;
-      state.label = "見せる理由の無い提案をまとめて承認";
+      state.label = "条件を満たす提案をまとめて承認";
     },
   };
   const note = {
@@ -662,7 +659,7 @@ function bulkButtonFakes({ enabled = true, label, result = "" }) {
 test("a disabled bulk approve button fails the journey and is never clicked", async () => {
   const fake = bulkButtonFakes({
     enabled: false,
-    label: "見せる理由の無い提案をまとめて承認",
+    label: "条件を満たす提案をまとめて承認",
   });
   await assert.rejects(
     clickEnabledBulkApproveButton({
@@ -677,9 +674,9 @@ test("a disabled bulk approve button fails the journey and is never clicked", as
 
 test("a bulk approve count other than the expected one fails before the click", async () => {
   for (const label of [
-    "見せる理由の無い提案をまとめて承認 (2)",
-    "見せる理由の無い提案をまとめて承認 (0)",
-    "見せる理由の無い提案をまとめて承認",
+    "条件を満たす提案をまとめて承認 (2)",
+    "条件を満たす提案をまとめて承認 (0)",
+    "条件を満たす提案をまとめて承認",
   ]) {
     const fake = bulkButtonFakes({ label });
     await assert.rejects(
@@ -695,7 +692,7 @@ test("a bulk approve count other than the expected one fails before the click", 
 
 test("the bulk approve step presses once and returns the result line", async () => {
   const fake = bulkButtonFakes({
-    label: "見せる理由の無い提案をまとめて承認 (1)",
+    label: "条件を満たす提案をまとめて承認 (1)",
     result: " 1 件を承認しました。 ",
   });
   const text = await clickEnabledBulkApproveButton({
@@ -710,7 +707,7 @@ test("the bulk approve step presses once and returns the result line", async () 
 test("after the press the bulk approve button must be disabled with no target", async () => {
   const idle = bulkButtonFakes({
     enabled: false,
-    label: "見せる理由の無い提案をまとめて承認",
+    label: "条件を満たす提案をまとめて承認",
   });
   await assertBulkApproveButtonIdle({
     harness: idle.harness,
@@ -719,15 +716,15 @@ test("after the press the bulk approve button must be disabled with no target", 
   for (const fake of [
     bulkButtonFakes({
       enabled: true,
-      label: "見せる理由の無い提案をまとめて承認 (1)",
+      label: "条件を満たす提案をまとめて承認 (1)",
     }),
     bulkButtonFakes({
       enabled: false,
-      label: "見せる理由の無い提案をまとめて承認 (1)",
+      label: "条件を満たす提案をまとめて承認 (1)",
     }),
     bulkButtonFakes({
       enabled: true,
-      label: "見せる理由の無い提案をまとめて承認",
+      label: "条件を満たす提案をまとめて承認",
     }),
   ]) {
     await assert.rejects(

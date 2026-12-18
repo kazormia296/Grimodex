@@ -17170,6 +17170,39 @@ impl Backend {
         .await
     }
 
+    /// Records one author decision (snooze, confirm, dismiss, reopen) on a structure-health
+    /// finding, in one immediate transaction. The clock is read here, in the app. The result
+    /// is `applied` with the new version, `unchanged`, or `stale`: the version, lineage, or
+    /// project did not match, and nothing was written. Surface text and match values are never
+    /// returned. Main allows only the human-direct route to call this.
+    #[napi]
+    pub async fn narrative_structure_health_decide(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let dto: grimodex_db::structure_health::decision::StructureHealthDecidePayload =
+                from_wire("payload", payload)?;
+            with_db_state(&state.ws, |db| {
+                let now_ms = i64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_millis(),
+                )?;
+                let view = db.with_conn_mut(|conn| {
+                    Ok(
+                        grimodex_db::structure_health::decision::decide_health_finding(
+                            conn, dto, now_ms,
+                        )?,
+                    )
+                })?;
+                Ok(serde_json::to_string(&view)?)
+            })
+        })
+        .await
+    }
+
     /// Read-only list of the same-surface attention findings for one project, with the
     /// lineage and the counts read at call time, in one read transaction. Nothing is written
     /// or stored, and surface text and match values are never returned. `relatedComplete` is

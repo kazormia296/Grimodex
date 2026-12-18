@@ -1173,7 +1173,7 @@ describe("ChronicleProposalReview: bulk approve (BAO/1)", () => {
     );
     render(<ChronicleProposalReview />);
     expect(screen.getByTestId("chronicle-bulk-approve-safe")).toHaveTextContent(
-      "見せる理由の無い提案をまとめて承認 (1)",
+      "条件を満たす提案をまとめて承認 (1)",
     );
     expect(screen.getByTestId("chronicle-bulk-approve-safe")).toBeEnabled();
     expect(
@@ -1301,9 +1301,7 @@ describe("ChronicleProposalReview: bulk approve (BAO/1)", () => {
     render(<ChronicleProposalReview />);
     expect(
       screen.getByTestId("chronicle-bulk-approve-description"),
-    ).toHaveTextContent(
-      "見せる理由の無い提案 1 件の秘密の印を外して承認します",
-    );
+    ).toHaveTextContent("条件を満たす提案 1 件の秘密の印を外して承認します");
   });
 
   it("calls the command once on click, blocks a second run, and shows the result", async () => {

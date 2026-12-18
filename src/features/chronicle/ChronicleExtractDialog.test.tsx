@@ -1490,9 +1490,12 @@ describe("ChronicleExtractDialog 場面 1 つの抽出（SSE/1）", () => {
         ).toBeNull();
         expect(toastMocks.info).toHaveBeenCalledTimes(1);
         const message = String(toastMocks.info.mock.calls[0]?.[0]);
-        expect(message).toContain("前の組の提案が2件残っています");
-        expect(message).toContain("提案は消えません");
-        expect(message).toContain("秘密の印を外した提案は");
+        expect(message).toContain(
+          "前の組に、取り込みや拒否がまだの提案が2件あります。前の組の提案は、この組とは別にそのまま保存されています。",
+        );
+        expect(message).toContain(
+          "秘密の印を外した提案は、取り込まなくても関連する過去シーンに使われることがあります。",
+        );
         expect(toastMocks.error).not.toHaveBeenCalled();
         unmount();
         resetChronicleExtractionStoreForTests();
