@@ -2,8 +2,8 @@ import en from "@/locales/en.json";
 import ja from "@/locales/ja.json";
 import { describe, expect, it } from "vitest";
 
-const jaExtract: Record<string, string> = ja.chronicle.extract;
-const enExtract: Record<string, string> = en.chronicle.extract;
+const jaExtract: Record<string, unknown> = ja.chronicle.extract;
+const enExtract: Record<string, unknown> = en.chronicle.extract;
 
 // 作者が決めた三つの案内の文。ja と en の両方を固定する。
 // 文言を変えるには、もう一度の確認が要る。
