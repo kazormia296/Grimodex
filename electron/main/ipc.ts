@@ -213,6 +213,8 @@ const RENDERER_CHRONICLE_COMMANDS = new Set([
 ]);
 
 const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
+  // 構造の健全性の判断（保留・確認済み・却下・再開）。人の操作の経路だけを通す。
+  "narrative_structure_health_decide",
   // entity_tags_set stays in this set so that an origin without a route is
   // still blanked (bound) below; authorityRouteForRendererCommand gives it
   // import-apply as well, before the human-only branch.

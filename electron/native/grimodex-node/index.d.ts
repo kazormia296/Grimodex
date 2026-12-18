@@ -1317,6 +1317,14 @@ export declare class Backend {
   /** Read-only aggregate maintenance health counts for one project as of now. */
   narrativeMaintenanceHealthSummary(payload: any): Promise<string>
   /**
+   * Records one author decision (snooze, confirm, dismiss, reopen) on a structure-health
+   * finding, in one immediate transaction. The clock is read here, in the app. The result
+   * is `applied` with the new version, `unchanged`, or `stale`: the version, lineage, or
+   * project did not match, and nothing was written. Surface text and match values are never
+   * returned. Main allows only the human-direct route to call this.
+   */
+  narrativeStructureHealthDecide(payload: any): Promise<string>
+  /**
    * Read-only list of the same-surface attention findings for one project, with the
    * lineage and the counts read at call time, in one read transaction. Nothing is written
    * or stored, and surface text and match values are never returned. `relatedComplete` is
