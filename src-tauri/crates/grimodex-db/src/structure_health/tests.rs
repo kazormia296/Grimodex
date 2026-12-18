@@ -4099,6 +4099,7 @@ fn decide_takes_the_write_lock_up_front_so_a_busy_writer_is_not_read_as_stale() 
             )?;
             ensure_scope_registry_in_tx(conn, PROJECT, "2026-12-08T00:00:00.000Z")?;
             insert_entry(conn, PROJECT, ENTRY)?;
+            insert_entry(conn, PROJECT, "entry-jiku")?;
             insert_relation(conn)?;
             Ok(())
         })?;
