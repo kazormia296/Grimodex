@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   Trash2,
@@ -43,6 +51,13 @@ import type {
 // narrow（＝インスペクタ幅が狭い）ときに下部アクションのラベルを畳んでアイコンのみに
 // する。アクション行を `@container` にして各ラベル span に付ける（Tailwind v4 CQ・調整可）。
 const ACTION_COLLAPSE = "@max-[360px]:hidden";
+
+// 取り込んだ時との違いの欄は、文言と一緒に遅延 chunk にする（起動時の JS と辞書を増やさない）。
+const ChronicleRecordComparison = lazy(() =>
+  import("./ChronicleRecordComparison").then((m) => ({
+    default: m.ChronicleRecordComparison,
+  })),
+);
 
 export interface ChronicleInspectorProps {
   event: EventRow;
@@ -530,6 +545,16 @@ export function ChronicleInspector({
                 "2か所同時の矛盾: 同一人物が同時刻に別の場所にいる",
               )}
             </Banner>
+          )}
+
+          {!isScene && (
+            <Suspense fallback={null}>
+              <ChronicleRecordComparison
+                eventId={event.id}
+                laneOptions={laneOptions}
+                scenes={scenes}
+              />
+            </Suspense>
           )}
 
           {/* 横幅があれば2カラムに流すカードグリッド（間延び解消） */}
