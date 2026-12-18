@@ -95,13 +95,18 @@ test("DML representative row is production-reachable before C2-ZC cutover", asyn
   ]);
   assert.match(
     migration,
-    /ensure_narrative_runtime_policy_row\(&conn\)/,
+    /ensure_narrative_runtime_policy_row_for_migration\(\s*&conn,/,
     "normal workspace migration must seed the policy singleton",
   );
   assert.match(
     policy,
-    /INSERT INTO narrative_runtime_policy[\s\S]*?VALUES \(1, 'review-only', 0, 0, 0, 1\)/,
-    "pre-cutover policy row must have a deterministic version",
+    /INSERT INTO narrative_runtime_policy \([^)]*\)\s*VALUES \(1, 'manual-apply', 0, 0, 0, 1\)/,
+    "a workspace opened before Schema 4 must seed manual-apply",
+  );
+  assert.match(
+    policy,
+    /INSERT INTO narrative_runtime_policy \([^)]*\)\s*VALUES \(1, 'review-only', 0, 0, 0, 1\)/,
+    "a workspace opened at Schema 4 or later must seed review-only",
   );
   assert.match(
     registry,
