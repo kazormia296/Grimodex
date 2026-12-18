@@ -15538,30 +15538,100 @@ describe("narrative_structure_health_decide の契約（A4・A6）", () => {
     const backend = {
       narrativeStructureHealthDecide: decide,
     } as unknown as NapiBackendLike;
-    const refused: Array<[string, Record<string, unknown>]> = [
-      ["ai origin", { ...valid, origin: "ai-apply" }],
-      ["route not human-direct", { ...valid, authorityRoute: "" }],
-      ["unknown field", { ...valid, extra: 1 }],
-      ["uppercase finding id", { ...valid, findingId: "A".repeat(64) }],
-      ["short finding id", { ...valid, findingId: "a".repeat(63) }],
-      ["unknown decision", { ...valid, decision: "delete" }],
-      ["negative version", { ...valid, expectedVersion: -1 }],
-      ["fractional version", { ...valid, expectedVersion: 1.5 }],
-      ["empty project", { ...valid, projectId: "" }],
-      ["oversized lineage", { ...valid, expectedLineage: "l".repeat(257) }],
-      ["confirm with a deadline", { ...valid, untilMs: 1_000 }],
-      ["snooze without a deadline", { ...valid, decision: "snooze" }],
-      ["snooze with zero", { ...valid, decision: "snooze", untilMs: 0 }],
+    const refused: Array<[string, Record<string, unknown>, string]> = [
+      [
+        "ai origin",
+        { ...valid, origin: "ai-apply" },
+        "only human-direct writes are allowed",
+      ],
+      [
+        "route not human-direct",
+        { ...valid, authorityRoute: "" },
+        "only human-direct writes are allowed",
+      ],
+      ["unknown field", { ...valid, extra: 1 }, "unknown field"],
+      [
+        "uppercase finding id",
+        { ...valid, findingId: "A".repeat(64) },
+        "expected 64 lowercase hex digits",
+      ],
+      [
+        "short finding id",
+        { ...valid, findingId: "a".repeat(63) },
+        "expected 64 lowercase hex digits",
+      ],
+      [
+        "unknown decision",
+        { ...valid, decision: "delete" },
+        "expected snooze|confirm|dismiss|reopen",
+      ],
+      [
+        "negative version",
+        { ...valid, expectedVersion: -1 },
+        "expected a non-negative safe integer",
+      ],
+      [
+        "fractional version",
+        { ...valid, expectedVersion: 1.5 },
+        "expected a non-negative safe integer",
+      ],
+      [
+        "empty project",
+        { ...valid, projectId: "" },
+        "expected a non-empty string",
+      ],
+      [
+        "oversized lineage",
+        { ...valid, expectedLineage: "l".repeat(257) },
+        "invalid args `expectedLineage` for command `narrative_structure_health_decide`: too long",
+      ],
+      [
+        "project id over 256 bytes",
+        { ...valid, projectId: "a".repeat(257) },
+        "invalid args `projectId` for command `narrative_structure_health_decide`: too long",
+      ],
+      [
+        "project id over 256 bytes in UTF-8",
+        { ...valid, projectId: "あ".repeat(86) },
+        "invalid args `projectId` for command `narrative_structure_health_decide`: too long",
+      ],
+      [
+        "lineage over 256 bytes",
+        { ...valid, expectedLineage: "a".repeat(257) },
+        "invalid args `expectedLineage` for command `narrative_structure_health_decide`: too long",
+      ],
+      [
+        "lineage over 256 bytes in UTF-8",
+        { ...valid, expectedLineage: "あ".repeat(86) },
+        "invalid args `expectedLineage` for command `narrative_structure_health_decide`: too long",
+      ],
+      [
+        "confirm with a deadline",
+        { ...valid, untilMs: 1_000 },
+        "only snooze takes a deadline",
+      ],
+      [
+        "snooze without a deadline",
+        { ...valid, decision: "snooze" },
+        "expected a number",
+      ],
+      [
+        "snooze with zero",
+        { ...valid, decision: "snooze", untilMs: 0 },
+        "expected a positive safe integer",
+      ],
       [
         "snooze with a fraction",
         { ...valid, decision: "snooze", untilMs: 1.5 },
+        "expected a safe integer",
       ],
       [
         "snooze past the safe range",
         { ...valid, decision: "snooze", untilMs: Number.MAX_SAFE_INTEGER + 1 },
+        "expected a safe integer",
       ],
     ];
-    for (const [name, payload] of refused) {
+    for (const [name, payload, message] of refused) {
       await expect(
         NAPI_COMMANDS.narrative_structure_health_decide.run(
           backend,
@@ -15569,8 +15639,37 @@ describe("narrative_structure_health_decide の契約（A4・A6）", () => {
           {} as never,
         ),
         name,
-      ).rejects.toThrow();
+      ).rejects.toThrow(message);
     }
     expect(decide).not.toHaveBeenCalled();
+  });
+
+  it("256 バイトの projectId と expectedLineage を受け入れて Native に渡す", async () => {
+    const accepted = [
+      { ...valid, projectId: "a".repeat(256) },
+      { ...valid, projectId: `${"あ".repeat(85)}a` },
+      { ...valid, expectedLineage: `${"あ".repeat(85)}a` },
+    ];
+    for (const payload of accepted) {
+      const decide = vi.fn(async () => JSON.stringify({ outcome: "stale" }));
+      const backend = {
+        narrativeStructureHealthDecide: decide,
+      } as unknown as NapiBackendLike;
+      await expect(
+        NAPI_COMMANDS.narrative_structure_health_decide.run(
+          backend,
+          { payload },
+          {} as never,
+        ),
+      ).resolves.toEqual({ outcome: "stale" });
+      expect(decide).toHaveBeenCalledTimes(1);
+      expect(decide).toHaveBeenCalledWith({
+        projectId: payload.projectId,
+        findingId: valid.findingId,
+        expectedVersion: valid.expectedVersion,
+        expectedLineage: payload.expectedLineage,
+        decision: valid.decision,
+      });
+    }
   });
 });

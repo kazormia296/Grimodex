@@ -1678,10 +1678,11 @@ export interface NapiBackendLike {
   narrativeExtractionGetCommitStatus(payload: unknown): Promise<string>;
   narrativeExtractionUndoCommit(payload: unknown): Promise<string>;
   narrativeExtractionRedoCommit(payload: unknown): Promise<string>;
+  // Structure health: author decision (4a-write)
+  narrativeStructureHealthDecide?(payload: unknown): Promise<string>;
   // Gate C2-T1: Attention typed writer / Maintenance Inbox read model
   narrativeMaintenanceAttentionSet?(payload: unknown): Promise<string>;
   narrativeMaintenanceAttentionClear?(payload: unknown): Promise<string>;
-  narrativeStructureHealthDecide?(payload: unknown): Promise<string>;
   narrativeMaintenanceInboxList?(payload: unknown): Promise<string>;
   narrativeMaintenanceHealthSummary?(payload: unknown): Promise<string>;
   narrativeMaintenanceStaleProposalCount?(payload: unknown): Promise<string>;
@@ -13661,7 +13662,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
-  // Gate C2-T1: Attention typed writer / Maintenance Inbox read model
+  // Structure health: author decision (4a-write)
   narrative_structure_health_decide: {
     run: async (b, a) =>
       parseWire(
@@ -13672,6 +13673,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         )(requireStructureHealthDecidePayload(a)),
       ),
   },
+  // Gate C2-T1: Attention typed writer / Maintenance Inbox read model
   narrative_maintenance_attention_set: {
     run: async (b, a) =>
       parseWire(
