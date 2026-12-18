@@ -637,17 +637,7 @@
       "downloaded": "Download complete: {{filename}}",
       "downloadFailed": "Could not create the handoff file. Your edits remain in the Web Editor. Please try again.",
       "openGrimodex": "Open Grimodex",
-      "launchFallback": "If Grimodex does not open, launch the local app manually, choose Continue from Web Editor, and select the downloaded file."
-    },
-    "desktopImport": {
-      "action": "Continue from Web Editor",
-      "title": "Continue from the Web Editor",
-      "description": "Import your edits into the local Grimodex app from the handoff file downloaded in the Web Editor.",
-      "fileNotice": "Select the downloaded .grimodex-handoff file. The original file will not be modified.",
-      "selectFile": "Select handoff file",
-      "importing": "Importing…",
-      "unknownError": "Unknown error",
-      "failed": "Could not import the handoff file: {{error}}"
+      "launchFallback": "If Grimodex does not open, launch the local app manually."
     },
     "settings": {
       "categories": {

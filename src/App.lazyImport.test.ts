@@ -19,15 +19,6 @@ describe("App lazy import boundaries", () => {
     );
   });
 
-  it("mounts the Web Editor handoff importer only while it is open", () => {
-    expect(
-      applicationDialogsSource.match(/<WebEditorWorkspaceImportDialog\b/gu),
-    ).toHaveLength(1);
-    expect(applicationDialogsSource).toMatch(
-      /\{runtimeCapabilities\.genericProjectTransfer\s*&&\s*showWebEditorImport\s*&&\s*\(\s*<Suspense fallback=\{null\}>\s*<WebEditorWorkspaceImportDialog\s+open\s+/u,
-    );
-  });
-
   it("keeps the hidden debug log viewer outside the startup graph", () => {
     expect(applicationDialogsSource).toMatch(
       /const DebugLogViewer = lazy\(\(\) =>\s*import\("@\/lib\/DebugLogViewer"\)/u,
