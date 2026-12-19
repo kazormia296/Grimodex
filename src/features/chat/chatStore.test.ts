@@ -4251,6 +4251,123 @@ describe("useChatStore", () => {
       },
     );
 
+    it("clears streaming and releases the Mastra turn once Stop lets Main settle", async () => {
+      const transport = await import("@/lib/mastraAgentTurn");
+      const progress = vi
+        .spyOn(transport, "listenMastraAgentTurnProgress")
+        .mockResolvedValue(() => undefined);
+      const questions = vi
+        .spyOn(transport, "listenMastraAgentTurnQuestion")
+        .mockResolvedValue(() => undefined);
+      const cancel = vi
+        .spyOn(transport, "cancelMastraAgentTurn")
+        .mockResolvedValue({ kind: "ok", found: true });
+      let finish!: () => void;
+      const start = vi
+        .spyOn(transport, "startMastraAgentTurn")
+        .mockImplementation(async ({ turnId }, dispatch) => {
+          if (!dispatch?.()) return { kind: "cancelled-before-dispatch" };
+          progress.mock.calls[0]![1]({
+            turnId,
+            sequence: 1,
+            event: {
+              kind: "send-accepted",
+              sendIndex: 0,
+              cacheDowngradeReason: null,
+              usage: {
+                contextTokens: 0,
+                toolTokens: 0,
+                envelopeTokens: 0,
+                safetyMarginTokens: 0,
+                inputTokens: 1,
+                outputReservedTokens: 0,
+                reservedTotalTokens: 1,
+                contextWindow: 10,
+                remainingTokens: 9,
+                overflowTokens: 0,
+              },
+            },
+          });
+          await new Promise<void>((resolve) => {
+            finish = resolve;
+          });
+          return {
+            kind: "completed",
+            turnId,
+            executionId: "stop-execution",
+            response: {
+              blocks: [{ type: "text", content: "partial response" }],
+            },
+            loopResult: null,
+          };
+        });
+      const prepare = useChatStore.getState().refreshContextLayers;
+      const { AGENT_TOOLS } = await import("./agent/toolDefinitions");
+      useProjectStore.setState({ currentProjectId: "proj-1" });
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openrouter",
+          model: "openrouter/anthropic/claude-sonnet-4.6",
+        },
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        activeSceneId: "scene-1",
+        messages: [],
+        agentMode: true,
+        ragEnabled: false,
+        sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
+          (tool) => tool.name === "search_codex",
+        ),
+        refreshContextLayers: vi
+          .fn()
+          .mockResolvedValue({ prompt: "test", layers: [], totalTokens: 1 }),
+      });
+      const running = useChatStore
+        .getState()
+        .sendMessage("stop after the send is accepted");
+      try {
+        await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+        useChatStore.getState().stopGeneration();
+        expect(cancel).toHaveBeenCalledExactlyOnceWith({
+          turnId: start.mock.calls[0]![0].turnId,
+        });
+        // Main has not settled yet, so the turn still reads as streaming.
+        expect(useChatStore.getState().isStreaming).toBe(true);
+        finish();
+        await running;
+        expect(useChatStore.getState().isStreaming).toBe(false);
+        expect(useChatStore.getState().agentProgress).toBeNull();
+
+        // The turn claim is released: a new send is admitted and reaches Main.
+        start.mockImplementation(async ({ turnId }, dispatch) => {
+          if (!dispatch?.()) return { kind: "cancelled-before-dispatch" };
+          return {
+            kind: "completed",
+            turnId,
+            executionId: "second-execution",
+            response: {
+              blocks: [{ type: "text", content: "second response" }],
+            },
+            loopResult: null,
+          };
+        });
+        await useChatStore.getState().sendMessage("send after the stop");
+        expect(start).toHaveBeenCalledTimes(2);
+        expect(useChatStore.getState().isStreaming).toBe(false);
+      } finally {
+        finish?.();
+        await running;
+        start.mockRestore();
+        cancel.mockRestore();
+        questions.mockRestore();
+        progress.mockRestore();
+        useChatStore.setState({ refreshContextLayers: prepare });
+      }
+    });
+
     it("does not admit a turn while Tree navigation holds authority", async () => {
       useChatStore.setState({
         sessions: [session1],
