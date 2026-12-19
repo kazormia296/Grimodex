@@ -1,4 +1,5 @@
 import { useLayoutEffect, useMemo } from "react";
+import { create } from "zustand";
 import { noteDraftChange } from "@/lib/editorQuiescence";
 import {
   _resetBeatInputStateForTests,
@@ -17,6 +18,22 @@ export const isGridBeatPending = (id: string) =>
   beatInputState(beatInputScope(), id).active;
 
 type Draft = { identity: string; generation: number; dirty: boolean };
+
+// 在席中の表示だけを持つ。離脱しても稿・印・回収用の登録は外さない。
+export const useGridBeatConflicts = create<ReadonlyMap<Draft, number>>(
+  () => new Map(),
+);
+
+function showConflict(draft: Draft, show: boolean) {
+  const current = useGridBeatConflicts.getState();
+  if (show ? current.get(draft) === draft.generation : !current.has(draft))
+    return;
+  const next = new Map(current);
+  if (show) next.set(draft, draft.generation);
+  else next.delete(draft);
+  useGridBeatConflicts.setState(next, true);
+}
+
 export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
   const field = useMemo(() => {
     const mark = {
@@ -24,6 +41,7 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
       generation: -1,
       cancelled: -1,
       composing: false,
+      open: false,
     };
     function refresh(composing = mark.composing) {
       noteDraftChange();
@@ -33,6 +51,9 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
     }
     function update() {
       mark.generation = draft.dirty ? draft.generation : -1;
+      if (useGridBeatConflicts.getState().has(draft)) {
+        showConflict(draft, draft.dirty && mark.generation !== mark.cancelled);
+      }
       refresh();
     }
     function cancel() {
@@ -41,7 +62,9 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
       update();
     }
     function settled() {
-      if (draft.dirty && mark.generation !== mark.cancelled) return;
+      const retained = draft.dirty && mark.generation !== mark.cancelled;
+      showConflict(draft, mark.open && retained);
+      if (retained) return;
       mark.generation = -1;
       refresh();
     }
@@ -53,9 +76,14 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
   }, [id, draft]);
   useLayoutEffect(() => {
     if (!editing) return;
+    field.mark.open = true;
     noteDraftChange();
-    return field.composition.onCompositionEnd;
-  }, [editing, field]);
+    return () => {
+      field.mark.open = false;
+      showConflict(draft, false);
+      field.composition.onCompositionEnd();
+    };
+  }, [editing, field, draft]);
   return field;
 }
 

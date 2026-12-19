@@ -2938,6 +2938,11 @@
     "searchResultCount_other": "{{count}} results found"
   },
   "grid": {
+    "beatDraftConflict": {
+      "message": "Couldn't save this beat. Review your draft. You can copy any text you need before discarding it.",
+      "retry": "Try saving again",
+      "discard": "Discard only this draft"
+    },
     "empty": "No chapters yet. Use \"Add Chapter\" to get started.",
     "header": {
       "chapterCount": "{{count}} chapter(s)",
