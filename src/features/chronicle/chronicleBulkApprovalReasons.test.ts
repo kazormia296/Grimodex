@@ -1,3 +1,4 @@
+import i18next from "i18next";
 import { describe, expect, it } from "vitest";
 import { readLocaleJson } from "@/test-utils/localeJson";
 import {
@@ -260,6 +261,80 @@ describe("describeCandidateEventsCount", () => {
       ).toBeNull();
       expect(seen).toEqual([]);
     }
+  });
+});
+
+describe("candidate-events wording in English and Japanese", () => {
+  // A separate instance, so the language of other tests is not changed.
+  const instance = i18next.createInstance();
+  const ready = instance.init({
+    lng: "ja",
+    fallbackLng: "ja",
+    resources: {
+      ja: { translation: readLocaleJson("ja") as Record<string, unknown> },
+      en: { translation: readLocaleJson("en") as Record<string, unknown> },
+    },
+    interpolation: { escapeValue: false },
+  });
+  // The same shape as the screen's translator: the Japanese default text is the fallback.
+  const translate =
+    (lng: "ja" | "en") =>
+    (key: string, fallback: string, options?: { readonly count?: number }) =>
+      instance.t(key, { ...options, lng, defaultValue: fallback }) as string;
+
+  it("has the English count sentences and the English reason in the en dictionary", () => {
+    const en = readLocaleJson("en") as {
+      chronicle: {
+        extract: {
+          bulkResultCandidateEvents_one?: string;
+          bulkResultCandidateEvents_other?: string;
+          bulkReason: { candidateEvents?: string };
+        };
+      };
+    };
+    expect(en.chronicle.extract.bulkResultCandidateEvents_one).toBe(
+      "1 proposal has similar events, so check it one at a time.",
+    );
+    expect(en.chronicle.extract.bulkResultCandidateEvents_other).toBe(
+      "{{count}} proposals have similar events, so check each one at a time.",
+    );
+    expect(en.chronicle.extract.bulkReason.candidateEvents).toBe(
+      "There are similar-event candidates, so check each one at a time.",
+    );
+  });
+
+  it("uses the singular for one proposal and the plural for more", async () => {
+    await ready;
+    expect(describeCandidateEventsCount(1, translate("en"))).toBe(
+      "1 proposal has similar events, so check it one at a time.",
+    );
+    expect(describeCandidateEventsCount(3, translate("en"))).toBe(
+      "3 proposals have similar events, so check each one at a time.",
+    );
+  });
+
+  it("gives the English reason in English and the Japanese reason in Japanese", async () => {
+    await ready;
+    const judgement = {
+      eligible: false,
+      reasons: ["candidate-events"],
+    } as const;
+    expect(describeBulkApprovalReasons(judgement, translate("en"))).toEqual([
+      "There are similar-event candidates, so check each one at a time.",
+    ]);
+    expect(describeBulkApprovalReasons(judgement, translate("ja"))).toEqual([
+      "似た出来事の候補があるため、1 件ずつ確かめてください",
+    ]);
+  });
+
+  it("keeps the Japanese count sentences as the default", async () => {
+    await ready;
+    expect(describeCandidateEventsCount(1, translate("ja"))).toBe(
+      "1 件は、似た出来事があるため 1 件ずつ確かめてください",
+    );
+    expect(describeCandidateEventsCount(3, translate("ja"))).toBe(
+      "3 件は、似た出来事があるため 1 件ずつ確かめてください",
+    );
   });
 });
 
