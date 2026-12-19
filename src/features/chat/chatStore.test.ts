@@ -365,7 +365,7 @@ vi.mock("@/features/semantic-search/api", () => ({
 import * as chatApi from "./chatApi";
 import * as aiApi from "./api";
 import * as codexAppApi from "./codexAppApi";
-import { codexFailureCases } from "./cliFailure.testSupport";
+import { cliFailureCases } from "./cliFailure.testSupport";
 import type { ChatMessageResult, StreamCallbacks } from "./chatApi";
 import * as contextBuilder from "./contextBuilder";
 import {
@@ -9372,9 +9372,9 @@ describe("useChatStore", () => {
       expect(isStreaming).toBe(false);
     });
 
-    it.each(codexFailureCases)(
-      "codex の起動時の表示: %s %#",
-      async (locale, message, expected) => {
+    it.each(cliFailureCases)(
+      "CLI の起動時の表示: %s %s",
+      async (locale, message, expected, kind, model) => {
         const { changeUiLanguage } = await import("@/lib/i18n");
         const cliApi = await import("./cliApi");
         const previous = useAiSettingsStore.getState().settings;
@@ -9396,14 +9396,15 @@ describe("useChatStore", () => {
           settings: {
             ...DEFAULT_AI_SETTINGS,
             provider: "cli",
-            model: "gpt-5",
-            cli: { kind: "codex", binaryPath: "/opt/codex", model: "gpt-5" },
+            model,
+            cli: { kind, binaryPath: `/opt/${kind}`, model },
           },
         });
         useChatStore.setState({ agentMode: false, ragEnabled: false });
         vi.mocked(toast.error).mockClear();
         vi.mocked(toast.warning).mockClear();
         await useChatStore.getState().sendMessage("テスト");
+        expect(send).toHaveBeenCalledOnce();
         expect(toast.error).toHaveBeenCalledExactlyOnceWith(expected);
         expect(toast.warning).not.toHaveBeenCalled();
         expect(useChatStore.getState().error).toBe(expected);
@@ -9421,7 +9422,7 @@ describe("useChatStore", () => {
     );
 
     it("codex の自動選択時の表示", async () => {
-      const [, message, expected] = codexFailureCases[0];
+      const [, message, expected] = cliFailureCases[0];
       await import("./cliApi");
       const previous = useAiSettingsStore.getState().settings;
       onTestFinished(() => useAiSettingsStore.setState({ settings: previous }));

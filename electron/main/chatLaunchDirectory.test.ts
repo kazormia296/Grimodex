@@ -167,6 +167,23 @@ describe("prepareChatLaunchDirectory", () => {
     }
   });
 
+  it.skipIf(!process.getuid || process.getuid() === 0)(
+    "所有者の実行の権限が無い空の場所は固定文で断る",
+    async () => {
+      await mkdir(cwd, { mode: 0o700 });
+      await chmod(cwd, 0o600);
+      try {
+        await expect(prepareChatLaunchDirectory(base)).rejects.toThrow(
+          unavailable,
+        );
+        expect(await previous()).toEqual([]);
+        expect((await lstat(cwd)).mode & 0o777).toBe(0o600);
+      } finally {
+        await chmod(cwd, 0o700);
+      }
+    },
+  );
+
   it("作成できない場合の例外は固定文にする", async () => {
     await writeFile(cwd, "data");
     await expect(prepareChatLaunchDirectory(base)).rejects.toThrow(unavailable);

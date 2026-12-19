@@ -248,15 +248,10 @@ export async function prepareCodexChatLaunch(
     return;
   if (
     (await overlapsUserCodexHome(source, isolatedCodexHome(baseDir))) ||
-    (await overlapsUserCodexHome(source, chatLaunchDirectory(baseDir))) ||
-    (await overlapsUserCodexHome(
-      path.join(source, "config.toml"),
-      chatLaunchDirectory(baseDir),
-    )) ||
     stopped()
   )
     return;
-  const cwd = await prepareChatLaunchDirectory(baseDir);
+  const cwd = await prepareChatLaunchDirectory(baseDir, source, stopped);
   if (stopped()) return;
   const codexHome = await prepareIsolatedCodexHome({
     codexHomeDir: isolatedCodexHome(baseDir),

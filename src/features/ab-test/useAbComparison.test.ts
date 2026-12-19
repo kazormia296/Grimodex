@@ -30,7 +30,7 @@ import { buildAbSettingsAuthority, type AbDispatcher } from "./abHarness";
 import { normalizeAbConfig } from "./abConfig";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
-import { codexFailureCases } from "@/features/chat/cliFailure.testSupport";
+import { cliFailureCases } from "@/features/chat/cliFailure.testSupport";
 
 const okDispatch: AbDispatcher = async (_messages, config) => ({
   ok: true,
@@ -109,8 +109,8 @@ describe("useAbComparison", () => {
     ]);
   });
 
-  it.each(codexFailureCases)(
-    "codex の比較欄と履歴の文: %s %#",
+  it.each(cliFailureCases)(
+    "CLI の比較欄と履歴の文: %s %s",
     async (locale, code, expected) => {
       const { changeUiLanguage } = await import("@/lib/i18n");
       await changeUiLanguage(locale);

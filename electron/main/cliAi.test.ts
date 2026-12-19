@@ -1,6 +1,7 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -126,9 +127,23 @@ const fileStat = (
   ...extra,
 });
 
+function chatBase() {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "grimodex-cli-chat-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+const claudeEnv = {
+  CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+  CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+  CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1",
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+};
+const diagnostic =
+  "You cannot use --strict-mcp-config when an enterprise MCP config is present";
+
 function createHarness(options: Parameters<typeof createCliAiManager>[1] = {}) {
-  const baseDir = mkdtempSync(path.join(os.tmpdir(), "grimodex-cli-"));
-  onTestFinished(() => rmSync(baseDir, { recursive: true, force: true }));
+  const baseDir = chatBase();
   const source = path.join(baseDir, "source");
   mkdirSync(source);
   writeFileSync(path.join(source, "auth.json"), "{}");
@@ -174,6 +189,7 @@ describe("buildCliInvocation", () => {
     });
     expect(spec.executable).toBe("/opt/bin/claude");
     expect(spec.input).toBe(prompt);
+    expect(spec.env).toEqual(claudeEnv);
     expect(spec.args).toEqual([
       "-p",
       "--input-format",
@@ -183,8 +199,13 @@ describe("buildCliInvocation", () => {
       "--verbose",
       "--allowed-tools",
       "",
+      "--tools",
+      "",
+      "--strict-mcp-config",
       "--permission-mode",
       "default",
+      "--settings",
+      '{"disableAllHooks":true,"outputStyle":"default"}',
       "--model",
       "sonnet",
     ]);
@@ -1064,22 +1085,28 @@ describe("CliAiManager", () => {
     vi.useRealTimers();
   });
 
-  it.each(["claude", "opencode"] as const)(
-    "%s の会話の起動の指定",
+  it.each(["claude", "codex", "opencode"] as const)(
+    "%s の会話の起動場所と引数を混ぜない",
     async (cli) => {
-      const { manager, runner } = createHarness({
-        chatLaunchBaseDir: undefined,
-      });
+      const { manager, runner, baseDir } = createHarness();
       runner.nextRunning.finish();
       await manager.handlers.send_cli_chat_stream({
         streamId: "stream-test",
         payload: { cli, prompt: "hello" },
       });
-      expect(runner.runCalls).toHaveLength(0);
+      expect(runner.runCalls).toHaveLength(cli === "codex" ? 1 : 0);
       expect(runner.startCalls).toStrictEqual([
-        buildCliInvocation(cli, `/usr/local/bin/${cli}`, { prompt: "hello" }),
+        {
+          ...buildCliInvocation(cli, `/usr/local/bin/${cli}`, {
+            prompt: "hello",
+            codexFlags: runner.runCalls[0]?.spec.args.slice(2),
+          }),
+          ...(cli !== "opencode" && { cwd: path.join(baseDir, "cli-chat-cwd") }),
+          ...(cli === "codex" && {
+            codexHome: path.join(baseDir, "codex-app-server"),
+          }),
+        },
       ]);
-      expect(runner.startCalls[0].cwd).toBeUndefined();
     },
   );
 
@@ -1713,6 +1740,7 @@ describe("CliAiManager", () => {
       realPath: async (candidate) => candidate,
       hashFile,
       authorizeExecutable,
+      chatLaunchBaseDir: chatBase(),
       forceKillAfterMs: 20,
     });
 
@@ -1761,6 +1789,7 @@ describe("CliAiManager", () => {
       statFile: noStatFile,
       isFile: async () => true,
       realPath: async (candidate) => candidate,
+      chatLaunchBaseDir: chatBase(),
       hashFile: async () => hashes.shift() ?? "second-replacement-sha",
       authorizeExecutable: async () => true,
     });
@@ -1944,8 +1973,541 @@ describe("CliAiManager", () => {
     expect(runner.runCalls.at(-1)?.spec.kind).toBe("opencode");
   });
 
-  it("streamはchunkを配信し、adapter Doneを終端で一度だけemitする", async () => {
+  it.each(["claude", "codex"] as const)(
+    "%s の共通起動場所が利用者の Codex home なら退避も起動もしない",
+    async (cli) => {
+      const base = chatBase();
+      const cwd = path.join(base, "cli-chat-cwd");
+      mkdirSync(cwd, { mode: 0o700 });
+      writeFileSync(path.join(cwd, "config.toml"), 'model = "user"');
+      writeFileSync(path.join(cwd, "auth.json"), "{}");
+      const { manager, runner } = createHarness({
+        chatLaunchBaseDir: base,
+        env: { CODEX_HOME: cwd },
+      });
+      runner.nextRunning.finish();
+      await expect(
+        manager.handlers.send_cli_chat_stream({
+          streamId: "stream-home",
+          payload: { cli, prompt: "hello" },
+        }),
+      ).rejects.toThrow("Chat launch directory unavailable");
+      expect(readdirSync(base)).toEqual(["cli-chat-cwd"]);
+      expect(readFileSync(path.join(cwd, "config.toml"), "utf8")).toBe(
+        'model = "user"',
+      );
+      expect(runner.runCalls).toHaveLength(0);
+      expect(runner.startCalls).toHaveLength(0);
+    },
+  );
+
+  it.each(["unset", "link"])("claude の起動場所: %s", async (mode) => {
+    const dir = chatBase();
+    if (mode === "link") {
+      symlinkSync(chatBase(), path.join(dir, "cli-chat-cwd"), "junction");
+    }
+    const { manager, runner, events } = createHarness({
+      chatLaunchBaseDir: mode === "link" ? dir : undefined,
+    });
+    runner.nextRunning.finish();
+    const message = "Failed to spawn CLI: Chat launch directory unavailable";
+    await expect(
+      manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli: "claude", prompt: "hello" },
+      }),
+    ).rejects.toThrow(message);
+    expect(runner.startCalls).toHaveLength(0);
+    expect(events).toEqual([
+      {
+        channel: "cli:stream-error",
+        payload: { streamId: "stream-test", message },
+      },
+    ]);
+  });
+
+  it.each(["abort", "dispose", "deadline"])(
+    "claude の起動場所の準備中に %s",
+    async (mode) => {
+      if (mode === "deadline") {
+        vi.useFakeTimers();
+        onTestFinished(() => {
+          vi.useRealTimers();
+        });
+      }
+      const { manager, runner, events } = createHarness();
+      let resume!: (cwd: string) => void;
+      const gate = new Promise<string>((resolve) => {
+        resume = resolve;
+      });
+      const prepare = vi
+        .spyOn(chatLaunchDirectory, "prepareChatLaunchDirectory")
+        .mockReturnValueOnce(gate);
+      onTestFinished(() => prepare.mockRestore());
+      runner.nextRunning.finish();
+      const streamId = "stream-test";
+      const send = manager.handlers.send_cli_chat_stream({
+        streamId,
+        payload: { cli: "claude", prompt: "hello" },
+      });
+      await vi.waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+      if (mode === "abort") {
+        const abort = manager.handlers.abort_cli_chat_stream({ streamId });
+        resume(chatBase());
+        await expect(send).resolves.toBeNull();
+        await expect(abort).resolves.toEqual({
+          abortCommandAcknowledged: true,
+          transportTerminationObserved: true,
+        });
+        expect(events).toMatchObject([
+          {
+            channel: "cli:stream-done",
+            payload: { streamId, stop_reason: "stopped" },
+          },
+        ]);
+      } else if (mode === "deadline") {
+        vi.advanceTimersByTime(300_000);
+        resume(chatBase());
+        await expect(send).rejects.toThrow("CLI stream timed out");
+      } else {
+        manager.disposeAll();
+        resume(chatBase());
+        await expect(send).rejects.toThrow("CLI manager is disposed");
+      }
+      expect(runner.startCalls).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ["stderr", "", `network 429\n${diagnostic}\n`],
+    ["stderr: 色の指定と空白", "", `\u001b[31m  ${diagnostic}  \u001b[0m`],
+    ["stderr: Error の接頭辞と改行なし", "", `Error: ${diagnostic}`],
+  ])("claude の起動時の診断: %s", async (_, stdout, stderr) => {
     const { manager, runner, events } = createHarness();
+    runner.nextRunning.stdout.write(stdout);
+    runner.nextRunning.stderr.write(stderr);
+    runner.nextRunning.finish(1);
+    const message = "CLI_CLAUDE_MANAGED_MCP";
+    await expect(
+      manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli: "claude", prompt: "hello" },
+      }),
+    ).rejects.toThrow(message);
+    expect(events).toEqual([
+      {
+        channel: "cli:stream-error",
+        payload: { streamId: "stream-test", message },
+      },
+    ]);
+    expect(runner.startCalls).toHaveLength(1);
+  });
+
+  it.each([
+    [
+      "stdout: 平文の行",
+      `Error: ${diagnostic}\r\n`,
+      "",
+      "CLI `claude` exited with code 1",
+    ],
+    [
+      "stdout: error の行",
+      JSON.stringify({ type: "error", message: diagnostic }),
+      "",
+      "CLI `claude` exited with code 1",
+    ],
+    [
+      "stderr: 行の後ろに文字",
+      "",
+      `${diagnostic} (retry)\n`,
+      `CLI \`claude\` exited with code 1: ${diagnostic} (retry)`,
+    ],
+    [
+      "stderr: 行の前に文字",
+      "",
+      `note ${diagnostic}\n`,
+      `CLI \`claude\` exited with code 1: note ${diagnostic}`,
+    ],
+  ])(
+    "claude の起動時の診断が行全体と一致しない: %s",
+    async (_, stdout, stderr, message) => {
+      const { manager, runner, events } = createHarness();
+      runner.nextRunning.stdout.write(stdout);
+      runner.nextRunning.stderr.write(stderr);
+      runner.nextRunning.finish(1);
+      await expect(
+        manager.handlers.send_cli_chat_stream({
+          streamId: "stream-test",
+          payload: { cli: "claude", prompt: "hello" },
+        }),
+      ).rejects.toThrow(message);
+      expect(events).toEqual([
+        {
+          channel: "cli:stream-error",
+          payload: { streamId: "stream-test", message },
+        },
+      ]);
+      expect(runner.startCalls).toHaveLength(1);
+    },
+  );
+
+  it("claude の起動時の診断: stdout の is_error の result と判定の行の無い stderr", async () => {
+    const { manager, runner, events } = createHarness();
+    runner.nextRunning.stdout.write(
+      JSON.stringify({ type: "result", is_error: true, result: diagnostic }),
+    );
+    runner.nextRunning.finish(1);
+    const message = "CLI `claude` exited with code 1";
+    await expect(
+      manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli: "claude", prompt: "hello" },
+      }),
+    ).rejects.toThrow(message);
+    expect(events).toEqual([
+      {
+        channel: "cli:stream-error",
+        payload: { streamId: "stream-test", message },
+      },
+    ]);
+  });
+
+  it("claude の起動時の診断: is_error の result と判定の行の無い stderr は一般の失敗の文に stderr を添える", async () => {
+    const { manager, runner, events } = createHarness();
+    runner.nextRunning.stdout.write(
+      JSON.stringify({ type: "result", is_error: true, result: diagnostic }),
+    );
+    runner.nextRunning.stderr.write("network 429\n");
+    runner.nextRunning.finish(1);
+    const message = "CLI `claude` exited with code 1: network 429";
+    await expect(
+      manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli: "claude", prompt: "hello" },
+      }),
+    ).rejects.toThrow(message);
+    expect(events).toEqual([
+      {
+        channel: "cli:stream-error",
+        payload: { streamId: "stream-test", message },
+      },
+    ]);
+  });
+
+  it("claude の返答の後の is_error の result は成功の終端のまま", async () => {
+    const { manager, runner, events } = createHarness();
+    runner.nextRunning.stdout.write(
+      [
+        '{"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]}}',
+        JSON.stringify({ type: "result", is_error: true, result: diagnostic }),
+        "",
+      ].join("\n"),
+    );
+    runner.nextRunning.finish(1);
+    await expect(
+      manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli: "claude", prompt: "hello" },
+      }),
+    ).resolves.toBeNull();
+    expect(events).toMatchObject([
+      { channel: "cli:stream-chunk", payload: { delta: "answer" } },
+      { channel: "cli:stream-done", payload: { streamId: "stream-test" } },
+    ]);
+  });
+
+  it("claude の is_error の result の後に停止されても成功の終端のまま", async () => {
+    const { manager, runner, events } = createHarness();
+    const send = manager.handlers.send_cli_chat_stream({
+      streamId: "stream-error-then-abort",
+      payload: { cli: "claude", prompt: "hello" },
+    });
+    await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    runner.nextRunning.stdout.write(
+      `${JSON.stringify({ type: "result", is_error: true, result: diagnostic })}\n`,
+    );
+    const abort = manager.handlers.abort_cli_chat_stream({
+      streamId: "stream-error-then-abort",
+    });
+    runner.nextRunning.finish(1);
+    await expect(abort).resolves.toMatchObject({
+      abortCommandAcknowledged: true,
+    });
+    await expect(send).resolves.toBeNull();
+    expect(events).toMatchObject([
+      {
+        channel: "cli:stream-done",
+        payload: { streamId: "stream-error-then-abort" },
+      },
+    ]);
+  });
+
+  it("claude の is_error の result と子の 0 終了は成功の終端のまま", async () => {
+    const { manager, runner, events } = createHarness();
+    runner.nextRunning.stdout.write(
+      `${JSON.stringify({ type: "result", is_error: true, result: diagnostic })}\n`,
+    );
+    runner.nextRunning.finish(0);
+    await expect(
+      manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli: "claude", prompt: "hello" },
+      }),
+    ).resolves.toBeNull();
+    expect(events).toMatchObject([
+      { channel: "cli:stream-done", payload: { streamId: "stream-test" } },
+    ]);
+  });
+
+  it("claude の起動時の診断: is_error の result の後でも判定の行が stderr にあれば専用の失敗", async () => {
+    const { manager, runner, events } = createHarness();
+    runner.nextRunning.stdout.write(
+      `${JSON.stringify({ type: "result", is_error: true, result: "startup failed" })}\n`,
+    );
+    runner.nextRunning.stderr.write(`${diagnostic}\n`);
+    runner.nextRunning.finish(1);
+    const message = "CLI_CLAUDE_MANAGED_MCP";
+    await expect(
+      manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli: "claude", prompt: "hello" },
+      }),
+    ).rejects.toThrow(message);
+    expect(events).toEqual([
+      {
+        channel: "cli:stream-error",
+        payload: { streamId: "stream-test", message },
+      },
+    ]);
+  });
+
+  it("claude の起動時の診断: 成功の result と判定の行の stderr", async () => {
+    const { manager, runner, events } = createHarness();
+    runner.nextRunning.stdout.write(
+      `${JSON.stringify({ type: "result", is_error: false, result: "ok" })}\n`,
+    );
+    runner.nextRunning.stderr.write(`${diagnostic}\n`);
+    runner.nextRunning.finish(1);
+    await expect(
+      manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli: "claude", prompt: "hello" },
+      }),
+    ).resolves.toBeNull();
+    expect(events).toMatchObject([{ channel: "cli:stream-done" }]);
+  });
+
+  it.each([
+    ["同じ chunk", [`${diagnostic}\n`]],
+    [
+      "行の途中で chunk が割れる",
+      [diagnostic.slice(0, 30), `${diagnostic.slice(30)}\n`],
+    ],
+  ])(
+    "claude の起動時の診断: 判定の行の後に上限を超える stderr が続く（%s）",
+    async (_, chunks) => {
+      const { manager, runner, events } = createHarness();
+      for (const chunk of chunks) runner.nextRunning.stderr.write(chunk);
+      for (let i = 0; i < 5; i += 1) {
+        runner.nextRunning.stderr.write("x".repeat(16 * 1024));
+      }
+      runner.nextRunning.finish(1);
+      const message = "CLI_CLAUDE_MANAGED_MCP";
+      await expect(
+        manager.handlers.send_cli_chat_stream({
+          streamId: "stream-test",
+          payload: { cli: "claude", prompt: "hello" },
+        }),
+      ).rejects.toThrow(message);
+      expect(events).toEqual([
+        {
+          channel: "cli:stream-error",
+          payload: { streamId: "stream-test", message },
+        },
+      ]);
+    },
+  );
+
+  it("claude の起動時の診断: 複数行の入力と同じ内容の stderr", async () => {
+    const prompt = [
+      "[system]",
+      "answer briefly.",
+      "",
+      "[user]",
+      diagnostic,
+    ].join("\n");
+    const { manager, runner, events } = createHarness();
+    runner.nextRunning.stderr.write(prompt);
+    runner.nextRunning.finish(1);
+    const message = `CLI \`claude\` exited with code 1: ${prompt}`;
+    await expect(
+      manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli: "claude", prompt },
+      }),
+    ).rejects.toThrow(message);
+    expect(events).toEqual([
+      {
+        channel: "cli:stream-error",
+        payload: { streamId: "stream-test", message },
+      },
+    ]);
+  });
+
+  it.each(["file", "link"])(
+    "claude の起動場所と実行ファイルの再確認: %s",
+    async (mode) => {
+      const base = chatBase();
+      const cwd = path.join(base, "cli-chat-cwd");
+      const runner = new FakeRunner();
+      runner.runResult.stdout = "claude 1.2.3\n";
+      const fake = fakeExecutableFile({ sha256: "sha-1", stat: fileStat(1n) });
+      let confirm!: (allowed: boolean) => void;
+      let calls = 0;
+      const authorizeExecutable = vi.fn(async () => {
+        calls += 1;
+        if (calls === 1) return true;
+        return new Promise<boolean>((resolve) => {
+          confirm = resolve;
+        });
+      });
+      const manager = createCliAiManager(() => {}, {
+        runner,
+        platform: "linux",
+        isFile: async () => true,
+        realPath: async (candidate) => candidate,
+        hashFile: fake.hashFile,
+        statFile: fake.statFile,
+        detectBinary: async () => "/usr/local/bin/claude",
+        authorizeExecutable,
+        forceKillAfterMs: 20,
+        chatLaunchBaseDir: base,
+      });
+      await manager.handlers.test_cli_connection({ binaryPath: "/opt/claude" });
+      fake.file.sha256 = "sha-2";
+      fake.file.stat = fileStat(2n);
+      const send = manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli: "claude", binaryPath: "/opt/claude", prompt: "hello" },
+      });
+      await vi.waitFor(() =>
+        expect(authorizeExecutable).toHaveBeenCalledTimes(2),
+      );
+      rmSync(cwd, { recursive: true, force: true });
+      if (mode === "file") {
+        mkdirSync(cwd, { mode: 0o700 });
+        writeFileSync(path.join(cwd, "sample.txt"), "data");
+      } else {
+        const target = path.join(base, "target");
+        mkdirSync(target);
+        symlinkSync(target, cwd, "junction");
+      }
+      runner.nextRunning.finish();
+      confirm(true);
+      if (mode === "file") {
+        await expect(send).resolves.toBeNull();
+        expect(runner.startCalls).toHaveLength(1);
+        expect(runner.startCalls[0]?.cwd).toBe(cwd);
+        expect(lstatSync(cwd).isSymbolicLink()).toBe(false);
+        expect(readdirSync(cwd)).toEqual([]);
+      } else {
+        await expect(send).rejects.toThrow(
+          "Failed to spawn CLI: Chat launch directory unavailable",
+        );
+        expect(runner.startCalls).toHaveLength(0);
+      }
+    },
+  );
+
+  const ownerCannotEnterSkip = !process.getuid || process.getuid() === 0;
+  it.skipIf(ownerCannotEnterSkip)(
+    "claude の起動場所: 所有者の実行の権限が無い空の場所は断る",
+    async () => {
+      const base = chatBase();
+      const cwd = path.join(base, "cli-chat-cwd");
+      mkdirSync(cwd, { mode: 0o700 });
+      chmodSync(cwd, 0o600);
+      try {
+        const { manager, runner, events } = createHarness({
+          chatLaunchBaseDir: base,
+        });
+        runner.nextRunning.finish();
+        const message =
+          "Failed to spawn CLI: Chat launch directory unavailable";
+        await expect(
+          manager.handlers.send_cli_chat_stream({
+            streamId: "stream-test",
+            payload: { cli: "claude", prompt: "hello" },
+          }),
+        ).rejects.toThrow(message);
+        expect(runner.startCalls).toHaveLength(0);
+        expect(events).toEqual([
+          {
+            channel: "cli:stream-error",
+            payload: { streamId: "stream-test", message },
+          },
+        ]);
+      } finally {
+        chmodSync(cwd, 0o700);
+      }
+    },
+  );
+
+  it.each([
+    ["claude", "", "unknown option --strict-mcp-config"],
+    ["claude", JSON.stringify({ type: "user", message: diagnostic }), "other"],
+    ["claude", "", `prompt: ${diagnostic}`],
+    ["codex", "", diagnostic],
+  ])("%s の終了時の診断 %s %s", async (cli, stdout, stderr) => {
+    const { manager, runner } = createHarness();
+    runner.nextRunning.stdout.write(stdout);
+    runner.nextRunning.stderr.write(stderr);
+    runner.nextRunning.finish(2);
+    await expect(
+      manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli, prompt: diagnostic },
+      }),
+    ).rejects.toThrow(`exited with code 2: ${stderr}`);
+  });
+
+  it("claude の正常終了時の診断", async () => {
+    const { manager, runner, events } = createHarness();
+    runner.nextRunning.stderr.write(diagnostic);
+    runner.nextRunning.finish();
+    await manager.handlers.send_cli_chat_stream({
+      streamId: "stream-test",
+      payload: { cli: "claude", prompt: diagnostic },
+    });
+    expect(events).toMatchObject([{ channel: "cli:stream-done" }]);
+  });
+
+  it.each([0, 1])("claude の返答と終了コード %i", async (exitCode) => {
+    const { manager, runner, events } = createHarness();
+    runner.nextRunning.stdout.write(
+      JSON.stringify({
+        type: "assistant",
+        message: { content: [{ type: "text", text: diagnostic }] },
+      }),
+    );
+    runner.nextRunning.stderr.write(diagnostic);
+    runner.nextRunning.finish(exitCode);
+    const send = manager.handlers.send_cli_chat_stream({
+      streamId: "stream-test",
+      payload: { cli: "claude", prompt: "hello" },
+    });
+    if (exitCode)
+      await expect(send).rejects.toThrow(`exited with code 1: ${diagnostic}`);
+    else await expect(send).resolves.toBeNull();
+    expect(events[0]).toMatchObject({
+      channel: "cli:stream-chunk",
+      payload: { delta: diagnostic },
+    });
+  });
+
+  it("streamはchunkを配信し、adapter Doneを終端で一度だけemitする", async () => {
+    const chatLaunchBaseDir = chatBase();
+    const { manager, runner, events } = createHarness({ chatLaunchBaseDir });
     const send = manager.handlers.send_cli_chat_stream({
       streamId: "stream-test",
       payload: {
@@ -1956,6 +2518,13 @@ describe("CliAiManager", () => {
       },
     });
     await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+    expect(runner.startCalls[0]).toStrictEqual({
+      ...buildCliInvocation("claude", "/usr/local/bin/claude", {
+        model: "sonnet",
+        prompt: "hello",
+      }),
+      cwd: path.join(chatLaunchBaseDir, "cli-chat-cwd"),
+    });
     runner.nextRunning.stdout.write(
       '{"type":"assistant","message":{"content":[{"type":"text","text":"Hello"}]}}\n',
     );
@@ -2413,6 +2982,7 @@ describe("CliAiManager", () => {
         detectBinary: async (kind) => `/usr/local/bin/${kind}`,
         hashFile: stableHashFile,
         authorizeExecutable: async () => true,
+        chatLaunchBaseDir: chatBase(),
         maxStreamBytes: 64,
         maxStreamLines: 100,
         forceKillAfterMs: 20,
@@ -2442,6 +3012,7 @@ describe("CliAiManager", () => {
       hashFile: stableHashFile,
       authorizeExecutable: async () => true,
       maxStreamBytes: 1024,
+      chatLaunchBaseDir: chatBase(),
       maxStreamLines: 2,
       forceKillAfterMs: 20,
     });
@@ -2467,6 +3038,7 @@ describe("CliAiManager", () => {
       detectBinary: async (kind) => `/usr/local/bin/${kind}`,
       hashFile: stableHashFile,
       authorizeExecutable: async () => true,
+      chatLaunchBaseDir: chatBase(),
       streamTimeoutMs: 20,
       forceKillAfterMs: 20,
     });
@@ -2910,6 +3482,63 @@ describe("createNodeCliProcessRunner", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it.runIf(process.platform === "win32")("claude.cmd の引数の列", async () => {
+    const dir = chatBase();
+    const shim = path.join(dir, "claude.cmd");
+    writeFileSync(
+      shim,
+      `@"${process.execPath}" -e "process.stdout.write(JSON.stringify(process.argv.slice(1)))" -- %*\r\n`,
+    );
+    const spec = buildCliInvocation("claude", shim, {
+      prompt: "hello",
+      model: "sonnet",
+    });
+    const runner = createNodeCliProcessRunner();
+    const result = await runner.run(
+      { ...spec, cwd: dir },
+      { timeoutMs: 5_000, maxOutputBytes: 1024 },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual(spec.args);
+  });
+
+  it("Claudeの起動指定の環境変数は子processへ渡る", async () => {
+    for (const key of Object.keys(claudeEnv)) vi.stubEnv(key, "0");
+    vi.stubEnv("ANTHROPIC_API_KEY", "test-a");
+    vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "test-b");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const runner = createNodeCliProcessRunner(process.platform);
+    const spec = buildCliInvocation("claude", process.execPath, {
+      model: null,
+      prompt: "hello",
+    });
+    const result = await runner.run(
+      {
+        ...spec,
+        args: [
+          "-e",
+          "process.stdout.write(JSON.stringify(process.argv.slice(1).map(key => process.env[key])))",
+          ...Object.keys(claudeEnv),
+          "ANTHROPIC_API_KEY",
+          "ANTHROPIC_AUTH_TOKEN",
+        ],
+        input: undefined,
+      },
+      { timeoutMs: 5_000, maxOutputBytes: 1024 },
+    );
+    expect(JSON.parse(result.stdout)).toEqual([
+      "1",
+      "1",
+      "1",
+      "1",
+      "test-a",
+      "test-b",
+    ]);
+    runner.disposeAll?.();
   });
 
   it("passes environment keys referenced by an OpenCode config file", async () => {

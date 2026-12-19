@@ -19,9 +19,16 @@ import type {
   CommandArgs,
   ShellCommandHandlers,
 } from "../shared/ipcContract.js";
+import { prepareChatLaunchDirectory } from "./chatLaunchDirectory.js";
+import {
+  createClaudeManagedMcpLineScanner,
+  createCliLineAdapter,
+  hasClaudeManagedMcpLine,
+  type ClaudeManagedMcpLineScanner,
+  type CliKind,
+} from "./cliAdapters.js";
 import { resolveUserCodexHome } from "./codexAppServer/isolatedHome.js";
 import { prepareCodexChatLaunch } from "./codexChatLaunch.js";
-import { createCliLineAdapter, type CliKind } from "./cliAdapters.js";
 import { codexFeatureFlags } from "./codexFeatureFlags.js";
 import { mastraOriginalEnv, mastraOriginalEnvValue } from "./mastraEnv.js";
 
@@ -292,7 +299,17 @@ const CLI_ENV_KEYS: Record<CliKind, readonly string[]> = {
   ],
 };
 
-const SAFE_EXTRA_ENV_KEYS = new Set(["OPENCODE_PERMISSION"]);
+const CLAUDE_CHAT_ENV = {
+  CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+  CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+  CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1",
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+};
+
+const SAFE_EXTRA_ENV_KEYS = new Set([
+  ...Object.keys(CLAUDE_CHAT_ENV),
+  "OPENCODE_PERMISSION",
+]);
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const MAX_OPENCODE_CONFIG_BYTES = 1024 * 1024;
 
@@ -859,11 +876,22 @@ export function buildCliInvocation(
         "--verbose",
         "--allowed-tools",
         "",
+        "--tools",
+        "",
+        "--strict-mcp-config",
         "--permission-mode",
         "default",
+        "--settings",
+        JSON.stringify({ disableAllHooks: true, outputStyle: "default" }),
       ];
       if (model) args.push("--model", model);
-      return { executable, kind, args, input: options.prompt };
+      return {
+        executable,
+        kind,
+        args,
+        input: options.prompt,
+        env: { ...CLAUDE_CHAT_ENV },
+      };
     }
     case "codex": {
       const args = ["exec", "--json", "--sandbox", "read-only"];
@@ -1305,15 +1333,20 @@ function parseOpenCodeModels(raw: string): Array<{ id: string; name: string }> {
 async function collectStderrTail(
   stream: Readable,
   maxBytes: number,
+  lineScanner: ClaudeManagedMcpLineScanner | null,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     let tail = Buffer.alloc(0);
     stream.on("data", (chunk: Buffer | string) => {
       const next = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      lineScanner?.push(next);
       tail = Buffer.concat([tail, next]);
       if (tail.length > maxBytes) tail = tail.subarray(tail.length - maxBytes);
     });
-    stream.once("end", () => resolve(tail.toString("utf8")));
+    stream.once("end", () => {
+      lineScanner?.finish();
+      resolve(tail.toString("utf8"));
+    });
     stream.once("error", reject);
   });
 }
@@ -2112,6 +2145,24 @@ export function createCliAiManager(
       if (shouldStop()) return null;
       const ready = await prepareExecutableForSpawn(kind, authorized);
       if (shouldStop()) return null;
+      let cwd: string | undefined;
+      if (kind === "claude") {
+        if (supplied.chatLaunchBaseDir) {
+          cwd = await prepareChatLaunchDirectory(
+            supplied.chatLaunchBaseDir,
+            resolveUserCodexHome(supplied.env, homeDir),
+            stopped,
+          ).catch(() => undefined);
+          if (shouldStop()) return null;
+        }
+        if (!cwd) {
+          const error = new Error(
+            "Failed to spawn CLI: Chat launch directory unavailable",
+          );
+          emitError(streamId, error);
+          throw error;
+        }
+      }
       let codexFlags: string[] | undefined;
       if (codex) {
         const recheck = () => prepareExecutableForSpawn(kind, ready, false);
@@ -2131,6 +2182,7 @@ export function createCliAiManager(
         prompt,
         codexFlags,
       });
+      if (cwd) spec.cwd = cwd;
 
       let running: RunningCliProcess;
       try {
@@ -2175,6 +2227,7 @@ export function createCliAiManager(
       let outputTokens: number | null = null;
       let stopReason = "end_turn";
       let emittedBytes = 0;
+      let terminalIsError = false;
       const emitProviderDone = (): void => {
         broadcast("cli:stream-done", {
           streamId,
@@ -2205,6 +2258,7 @@ export function createCliAiManager(
               // the locally observed stopped outcome.
               if (run && !run.aborted) {
                 run.providerTerminalObserved = true;
+                terminalIsError = event.isError === true;
               }
               continue;
             }
@@ -2224,11 +2278,18 @@ export function createCliAiManager(
         maxStreamBytes,
         maxStreamLines,
       );
+      const stderrLine =
+        kind === "claude" ? createClaudeManagedMcpLineScanner() : null;
+      const promptEchoesLine =
+        kind === "claude" && hasClaudeManagedMcpLine(prompt);
       const stderrDone = collectStderrTail(
         running.stderr,
         MAX_STDERR_TAIL_BYTES,
+        stderrLine,
       );
 
+      let managedStartupFailure = false;
+      let terminalErrorFailure = false;
       try {
         const [result, , stderr] = await Promise.all([
           running.completion,
@@ -2236,6 +2297,35 @@ export function createCliAiManager(
           stderrDone,
         ]);
         clearRunTimers(run);
+        managedStartupFailure =
+          kind === "claude" &&
+          emittedBytes === 0 &&
+          (!run.providerTerminalObserved || terminalIsError) &&
+          stderrLine !== null &&
+          stderrLine.matched &&
+          !promptEchoesLine &&
+          result.exitCode !== 0 &&
+          !run.aborted &&
+          !run.timedOut;
+        if (managedStartupFailure) throw new Error("CLI_CLAUDE_MANAGED_MCP");
+        // 返答が無く is_error の終端の後に子が 0 以外で終わった claude は、一般の失敗にする。
+        terminalErrorFailure =
+          kind === "claude" &&
+          emittedBytes === 0 &&
+          terminalIsError &&
+          result.exitCode !== 0 &&
+          !run.aborted &&
+          !run.timedOut;
+        if (terminalErrorFailure) {
+          throw new Error(
+            runErrorMessage(
+              spec.executable,
+              result.exitCode,
+              result.signal,
+              stderr,
+            ),
+          );
+        }
         if (run.providerTerminalObserved) {
           emitProviderDone();
           return null;
@@ -2260,7 +2350,11 @@ export function createCliAiManager(
         emitProviderDone();
         return null;
       } catch (cause) {
-        if (run.providerTerminalObserved) {
+        if (
+          run.providerTerminalObserved &&
+          !managedStartupFailure &&
+          !terminalErrorFailure
+        ) {
           requestStop(run, false);
           await waitForStopped(run);
           emitProviderDone();

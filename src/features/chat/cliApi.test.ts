@@ -243,12 +243,16 @@ describe("chat/cliApi", () => {
     },
   );
 
-  it.each(["CLI_CODEX_SETTINGS_UNSUPPORTED", "CLI_CODEX_SIGN_IN_REQUIRED"])(
-    "codex の起動時の監査 %#",
-    async (message) => {
+  it.each([
+    ["codex", "CLI_CODEX_SETTINGS_UNSUPPORTED"],
+    ["codex", "CLI_CODEX_SIGN_IN_REQUIRED"],
+    ["claude", "CLI_CLAUDE_MANAGED_MCP"],
+  ] as const)(
+    "%s の起動時の識別子 %s を監査に記録する",
+    async (cli, message) => {
       const onError = vi.fn();
       const stream = await startCliChatStream(
-        { cli: "codex", prompt: "hello" },
+        { cli, prompt: "hello" },
         auditContext,
         {
           onTextDelta: vi.fn(),

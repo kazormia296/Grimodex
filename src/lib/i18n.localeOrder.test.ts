@@ -136,6 +136,12 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
       ).ensureChatStopConfirmTranslations(),
   },
   {
+    file: "features/chat/cliFailureTranslations.ts",
+    install: async () => {
+      await import("@/features/chat/cliFailureTranslations");
+    },
+  },
+  {
     file: "features/chat/components/agentApproval/agentApprovalTranslations.ts",
     install: async () =>
       (

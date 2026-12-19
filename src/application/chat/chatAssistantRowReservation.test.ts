@@ -18,7 +18,7 @@ import {
   sendableHistory,
 } from "./chatAssistantRowReservation";
 import { createGuardedExecuteTool } from "./chatAgentToolHandlers";
-import { codexFailureCases } from "@/features/chat/cliFailure.testSupport";
+import { cliFailureCases } from "@/features/chat/cliFailure.testSupport";
 
 type M = {
   id: string;
@@ -222,9 +222,9 @@ describe("createAssistantRowReservation", () => {
     },
   );
 
-  it.each(codexFailureCases)(
-    "codex の失敗の行の保存: %s %#",
-    async (locale, message, expected) => {
+  it.each(cliFailureCases)(
+    "CLI の失敗の行の保存: %s %s",
+    async (locale, message, expected, _kind, model) => {
       const { changeUiLanguage } = await import("@/lib/i18n");
       await import("@/features/chat/cliApi");
       await changeUiLanguage(locale);
@@ -235,7 +235,7 @@ describe("createAssistantRowReservation", () => {
         await reservation.finalizeAfterFailure(
           new Error(message),
           message,
-          "gpt-5",
+          model,
         );
         expect(addMessage).toHaveBeenLastCalledWith(
           "s1",
