@@ -7,6 +7,9 @@ import {
   useProjectStore,
 } from "@/features/project/projectStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
+import { loadRegisteredEnglishPrompts } from "@/prompts/englishLoaderPort";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import {
   applyAiPolicyChange,
@@ -26,6 +29,8 @@ export function useProjectSettings() {
     null,
   );
   const policyOperation = useRef(0);
+  // 執筆言語の変更の順番。読込の間に後の変更が出たら、前の変更は適用しない。
+  const languageRequest = useRef(0);
 
   const currentProjectId = useCurrentProjectId();
 
@@ -91,35 +96,67 @@ export function useProjectSettings() {
       onPersist?: () => void,
     ) => {
       if (!canScheduleQuiescenceMutation()) return;
-      const previousValue = project?.[field] ?? null;
-      setProject((prev) => (prev ? { ...prev, [field]: value } : prev));
+      const apply = () => {
+        const previousValue = project?.[field] ?? null;
+        setProject((prev) => (prev ? { ...prev, [field]: value } : prev));
 
-      // 執筆言語が変わったら loadProject と同じ reconcile を即時に行う:
-      // <html lang> (S1) 更新 + settings cache の言語デフォルト再適用
-      // (applyProjectLanguage)。これをしないと en の書体/行間/スマートクォート等が
-      // project 再読込まで ja のまま残る。
-      if (field === "language" && value) {
-        document.documentElement.lang = value;
-        useSettingsStore.getState().applyProjectLanguage(value);
+        // 執筆言語が変わったら loadProject と同じ reconcile を即時に行う:
+        // <html lang> (S1) 更新 + settings cache の言語デフォルト再適用
+        // (applyProjectLanguage)。これをしないと en の書体/行間/スマートクォート等が
+        // project 再読込まで ja のまま残る。
+        if (field === "language" && value) {
+          document.documentElement.lang = value;
+          useSettingsStore.getState().applyProjectLanguage(value);
+        }
+
+        scheduleProjectMetadataWrite({
+          projectId: currentProjectId,
+          field,
+          value,
+          // DB 書込後 (Rust の project_language JOIN が新言語を返す) に発火。
+          onPersist,
+          // A timer-triggered write is not allowed to leave an optimistic value
+          // looking persisted after Native OCC or disk failure. Strict
+          // quiescence still retains the patch for lifecycle recovery.
+          onFailure: () => {
+            setProject((prev) =>
+              prev && prev[field] === value
+                ? { ...prev, [field]: previousValue }
+                : prev,
+            );
+          },
+        });
+      };
+      if (field !== "language") {
+        apply();
+        return;
       }
-
-      scheduleProjectMetadataWrite({
-        projectId: currentProjectId,
-        field,
-        value,
-        // DB 書込後 (Rust の project_language JOIN が新言語を返す) に発火。
-        onPersist,
-        // A timer-triggered write is not allowed to leave an optimistic value
-        // looking persisted after Native OCC or disk failure. Strict
-        // quiescence still retains the patch for lifecycle recovery.
-        onFailure: () => {
-          setProject((prev) =>
-            prev && prev[field] === value
-              ? { ...prev, [field]: previousValue }
-              : prev,
-          );
+      // 言語の変更は、後から出した変更で置き換える（読込の間に戻した場合を含む）。
+      const request = ++languageRequest.current;
+      if (value !== "en") {
+        apply();
+        return;
+      }
+      // 英語は指示文を先に読み、読めてから適用する。読めなければ言語は変えない（D4）。
+      // 読込の間に作品が替わった時は、別の作品へは適用せず知らせる。
+      const projectAtRequest = currentProjectId;
+      void loadRegisteredEnglishPrompts().then(
+        () => {
+          if (request !== languageRequest.current) return;
+          if (!canScheduleQuiescenceMutation()) return;
+          if (
+            useProjectStore.getState().currentProjectId !== projectAtRequest
+          ) {
+            toast.error(i18next.t("chat.projectLanguageChangeInterrupted"));
+            return;
+          }
+          apply();
         },
-      });
+        () => {
+          if (request !== languageRequest.current) return;
+          toast.error(i18next.t("chat.englishPromptsLanguageNotApplied"));
+        },
+      );
     },
     [currentProjectId, project],
   );

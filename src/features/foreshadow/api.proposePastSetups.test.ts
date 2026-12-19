@@ -8,12 +8,67 @@ vi.mock("@/features/chat/chatApi", () => ({
   sendChatMessageWithThinking: mockSendChatMessageWithThinking,
 }));
 
+// 英語の指示文の「未読込」と「読込の失敗」だけを、この試験の中で作る（実体は読込み済みのまま）。
+const englishPrompts = vi.hoisted(() => ({ unloaded: false }));
+vi.mock("@/prompts/index", async (original) => {
+  const actual = await original<typeof import("@/prompts/index")>();
+  return {
+    ...actual,
+    englishPromptsPending: (lang: string) =>
+      englishPrompts.unloaded
+        ? lang === "en"
+        : actual.englishPromptsPending(lang),
+    ensurePromptsForLanguage: async (
+      lang: Parameters<typeof actual.ensurePromptsForLanguage>[0],
+    ) => {
+      if (englishPrompts.unloaded && lang === "en") {
+        throw new Error("英語の指示文の読込に失敗");
+      }
+      return actual.ensurePromptsForLanguage(lang);
+    },
+  };
+});
+// 作品の言語だけを、試験ごとに変えられるようにする（既定は ja で、従来と同じ経路）。
+const mockGetProject = vi.hoisted(() =>
+  vi.fn(async () => ({ language: "ja" })),
+);
+vi.mock("@/features/project/api", async (original) => ({
+  ...(await original<typeof import("@/features/project/api")>()),
+  getProject: mockGetProject,
+}));
+
 import { proposePastSetups, type ProposeRequest } from "./api";
 
 describe("proposePastSetups", () => {
   beforeEach(() => {
     mockSendChatMessageWithThinking.mockReset();
     useSettingsStore.setState({ cache: { ...DEFAULT_SETTINGS } });
+  });
+
+  it("英語の作品で指示文の読込に失敗したら、送信せずに止まる", async () => {
+    mockGetProject.mockResolvedValueOnce({ language: "en" });
+    englishPrompts.unloaded = true;
+    try {
+      await expect(
+        proposePastSetups({
+          intent: "古井戸の秘密が後半で明かされる",
+          payoffSceneId: "scene-9",
+          payoffExcerpt: "井戸の底から王家の印章が見つかった。",
+          pastScenes: [
+            {
+              sceneId: "scene-1",
+              title: "第一章",
+              excerpt: "古井戸の描写がある。",
+              orderIndex: 1,
+            },
+          ],
+          relatedCodex: [],
+        }),
+      ).rejects.toThrow();
+    } finally {
+      englishPrompts.unloaded = false;
+    }
+    expect(mockSendChatMessageWithThinking).not.toHaveBeenCalled();
   });
 
   it("returns parsed candidates from JSON response", async () => {
