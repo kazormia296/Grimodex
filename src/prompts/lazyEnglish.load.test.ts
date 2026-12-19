@@ -30,6 +30,23 @@ describe("英語の指示文の読込（失敗・日本語）", () => {
     expect(attempts).toBe(2);
   });
 
+  it("B4b: 同時に 2 回呼んでも、読込は 1 回で、同じ約束を返す", async () => {
+    let loads = 0;
+    vi.doMock("./en/lazyCatalog", async () => {
+      loads += 1;
+      return await vi.importActual<typeof import("./en/lazyCatalog")>(
+        "./en/lazyCatalog",
+      );
+    });
+    const prompts = await import("@/prompts/index");
+
+    const first = prompts.loadEnglishPrompts();
+    const second = prompts.loadEnglishPrompts();
+    expect(second).toBe(first);
+    await first;
+    expect(loads).toBe(1);
+  });
+
   it("B5: 日本語の作品では、英語の読込が一度も起きない", async () => {
     let loads = 0;
     vi.doMock("./en/lazyCatalog", async () => {

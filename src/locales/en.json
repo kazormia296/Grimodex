@@ -2183,6 +2183,8 @@
     "deleteMessageFailed": "Failed to delete message",
     "englishPromptsNotReady": "The English prompts are still loading, so the message was not sent. Please try again shortly.",
     "englishPromptsLanguageNotApplied": "The English prompts could not be loaded, so the writing language was not changed. Please try again.",
+    "englishPromptsUnavailable": "The English prompts are not loaded yet, so this action was not performed. Please try again shortly.",
+    "projectLanguageChangeInterrupted": "The project changed before the writing language could be applied, so it was not changed. Please try again.",
     "linkedSessionReference": "Started a new session referencing \"{{title}}\" (ID: {{sessionId}}).",
     "extractedToCodex": "Extracted to Codex",
     "scopeHint": {

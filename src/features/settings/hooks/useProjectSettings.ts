@@ -29,6 +29,8 @@ export function useProjectSettings() {
     null,
   );
   const policyOperation = useRef(0);
+  // 執筆言語の変更の順番。読込の間に後の変更が出たら、前の変更は適用しない。
+  const languageRequest = useRef(0);
 
   const currentProjectId = useCurrentProjectId();
 
@@ -125,19 +127,36 @@ export function useProjectSettings() {
           },
         });
       };
-      if (field === "language" && value === "en") {
-        // 英語の指示文を先に読み、読めてから適用する。読めなければ言語は変えない（D4）。
-        void loadEnglishPrompts().then(
-          () => {
-            if (canScheduleQuiescenceMutation()) apply();
-          },
-          () => {
-            toast.error(i18next.t("chat.englishPromptsLanguageNotApplied"));
-          },
-        );
+      if (field !== "language") {
+        apply();
         return;
       }
-      apply();
+      // 言語の変更は、後から出した変更で置き換える（読込の間に戻した場合を含む）。
+      const request = ++languageRequest.current;
+      if (value !== "en") {
+        apply();
+        return;
+      }
+      // 英語は指示文を先に読み、読めてから適用する。読めなければ言語は変えない（D4）。
+      // 読込の間に作品が替わった時は、別の作品へは適用せず知らせる。
+      const projectAtRequest = currentProjectId;
+      void loadEnglishPrompts().then(
+        () => {
+          if (request !== languageRequest.current) return;
+          if (!canScheduleQuiescenceMutation()) return;
+          if (
+            useProjectStore.getState().currentProjectId !== projectAtRequest
+          ) {
+            toast.error(i18next.t("chat.projectLanguageChangeInterrupted"));
+            return;
+          }
+          apply();
+        },
+        () => {
+          if (request !== languageRequest.current) return;
+          toast.error(i18next.t("chat.englishPromptsLanguageNotApplied"));
+        },
+      );
     },
     [currentProjectId, project],
   );

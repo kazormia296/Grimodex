@@ -2181,6 +2181,8 @@
     "deleteMessageFailed": "メッセージの削除に失敗しました",
     "englishPromptsNotReady": "英語の指示文の読み込みが終わっていないため、送信しませんでした。少し待ってから、もう一度送ってください。",
     "englishPromptsLanguageNotApplied": "英語の指示文を読み込めなかったため、執筆言語は変更しませんでした。もう一度お試しください。",
+    "englishPromptsUnavailable": "英語の指示文を読み込めていないため、この操作は行いませんでした。少し待ってからもう一度お試しください。",
+    "projectLanguageChangeInterrupted": "作品が切り替わったため、執筆言語は変更しませんでした。もう一度お試しください。",
     "linkedSessionReference": "前セッション「{{title}}」(ID: {{sessionId}}) を参照して新しいセッションを開始しました。",
     "extractedToCodex": "Codexに抽出しました",
     "scopeHint": {

@@ -51,7 +51,13 @@ export async function generateSynopsisFromBeats(
     // ignore
   }
   const lang = project?.language ?? "ja";
-  await ensurePromptsForLanguage(lang);
+  try {
+    await ensurePromptsForLanguage(lang);
+  } catch {
+    // 英語の指示文が読めない時は、生成を止めて知らせる（日本語へは落とさない）。
+    callbacks?.onError?.(i18next.t("chat.englishPromptsUnavailable"));
+    return;
+  }
 
   const beatList = beatInstructions
     .map((instr, i) => `${i + 1}. ${instr}`)

@@ -132,7 +132,9 @@ export function getPromptCatalog(lang: PromptLang | string): PromptCatalog {
   if (lang === "en") {
     if (englishCatalog) return englishCatalog;
     // 未読込の英語は ja で代用しない。読込は loadEnglishPrompts が行う。
-    throw new Error("英語の指示文が未読込です（loadEnglishPrompts を待つ）");
+    throw new Error(
+      "英語の指示文を読み込めていません。少し待ってからもう一度お試しください。",
+    );
   }
   warnUnknownLang(lang);
   return JA_CATALOG;
