@@ -12,7 +12,7 @@ import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
-import { getPromptCatalog } from "@/prompts/index";
+import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getProject } from "@/features/project/api";
@@ -152,6 +152,7 @@ export async function judgeCandidates(
   const validSurfaces = new Set(
     sendableCandidates.map((c) => candidateKey(c.surface)),
   );
+  await ensurePromptsForLanguage(lang);
   const prompt = getPromptCatalog(
     lang,
   ).codexJudgment.buildCandidateJudgmentPrompt({

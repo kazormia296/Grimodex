@@ -20,9 +20,8 @@ describe("英語の指示文の読込（失敗・日本語）", () => {
     });
     const prompts = await import("@/prompts/index");
 
-    await expect(prompts.loadEnglishPrompts()).rejects.toThrow(
-      "chunk load failed",
-    );
+    // vitest は factory の例外を包んで投げるため、ここでは拒否されたことだけを確かめる。
+    await expect(prompts.loadEnglishPrompts()).rejects.toThrow();
     expect(prompts.isEnglishPromptsLoaded()).toBe(false);
     expect(() => prompts.getPromptCatalog("en")).toThrow();
 

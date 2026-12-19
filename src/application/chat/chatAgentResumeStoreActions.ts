@@ -28,7 +28,7 @@ import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { invokeAgentRunResume } from "@/lib/agentRunResumeApi";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import i18next from "@/lib/i18n";
-import { getPromptCatalog } from "@/prompts";
+import { getAgentControlPrompts } from "@/prompts";
 import type { AgentRunInterruptedStatus } from "@/../electron/shared/agentRunResumeWire";
 import type { InterruptedConversation } from "./agentRunInterruptionStore";
 import {
@@ -552,7 +552,7 @@ export async function resumeAgentRun(
         }
         promptSnapshot = prepared.prompt;
         totalTokens = prepared.totalTokens;
-        const agentControl = getPromptCatalog(language).agentControl;
+        const agentControl = getAgentControlPrompts(language);
         const currentLimits = {
           tokenBudget: getToolTokenBudgetForContext(route.contextWindow),
           maxToolCalls: getAgentToolCallBudgetForContext(route.contextWindow),

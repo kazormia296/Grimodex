@@ -3,7 +3,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { streamInlineAiText } from "./streamInlineAiText";
 import { beatEditorOwner } from "./beatOperations";
-import { getPromptCatalog } from "@/prompts/index";
+import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import { getProject } from "@/features/project/api";
 import i18next from "@/lib/i18n";
 import {
@@ -51,6 +51,7 @@ export async function generateSynopsisFromBeats(
     // ignore
   }
   const lang = project?.language ?? "ja";
+  await ensurePromptsForLanguage(lang);
 
   const beatList = beatInstructions
     .map((instr, i) => `${i + 1}. ${instr}`)

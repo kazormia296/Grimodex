@@ -1,9 +1,12 @@
 import { ensureLocale } from "@/lib/i18n";
+import { loadEnglishPrompts } from "@/prompts/index";
 import { expect, vi } from "vitest";
 
 // 製品は英語の辞書を後から読む。試験は `changeLanguage("en")` を直接呼ぶものがあるので、
 // 先に入れておく（vitest では locale は fs 読みで、変換の費用はかからない）。
 await ensureLocale("en");
+// 英語の指示文も先に読む（製品は作品を開く時に読む。試験は既存の英語の経路をそのまま使う）。
+await loadEnglishPrompts();
 
 // Mock @tanstack/react-virtual for jsdom (no ResizeObserver / element dimensions)
 vi.mock("@tanstack/react-virtual", () => ({

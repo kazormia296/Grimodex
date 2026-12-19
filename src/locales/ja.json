@@ -2179,6 +2179,8 @@
     "sendCancelledScopeChanged": "送信先が変更されたため、下書きを保持したまま送信を中止しました。",
     "openSettings": "設定を開く",
     "deleteMessageFailed": "メッセージの削除に失敗しました",
+    "englishPromptsNotReady": "英語の指示文の読み込みが終わっていないため、送信しませんでした。少し待ってから、もう一度送ってください。",
+    "englishPromptsLanguageNotApplied": "英語の指示文を読み込めなかったため、執筆言語は変更しませんでした。もう一度お試しください。",
     "linkedSessionReference": "前セッション「{{title}}」(ID: {{sessionId}}) を参照して新しいセッションを開始しました。",
     "extractedToCodex": "Codexに抽出しました",
     "scopeHint": {

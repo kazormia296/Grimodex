@@ -10,7 +10,7 @@ import {
 import { getProject } from "@/features/project/api";
 import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { getPromptCatalog } from "@/prompts/index";
+import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import { resolveRoleSendOverride } from "./modelRouting";
 import { sanitizeSceneContent } from "./contextBuilder";
 import { loadSingleShotTransport } from "./lazyTransportApi";
@@ -39,6 +39,8 @@ export async function generateSynopsisFromContent(
     throw new Error();
   }
   const lang = project.language ?? "ja";
+  await ensurePromptsForLanguage(lang);
+  if (!isOwnerCurrent()) throw new Error();
   const messages = [
     {
       role: "user",
@@ -117,6 +119,7 @@ export async function generateSessionTitle(
       getEffortForTask("session_title"),
       "omitted",
     );
+    await ensurePromptsForLanguage(lang);
     const messages = [
       {
         role: "user",

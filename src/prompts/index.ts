@@ -2,7 +2,6 @@ import type { PromptLang } from "./shared/types";
 import { JA_CHAT_SYSTEM } from "./ja/chatSystem";
 import { JA_AGENT_CONTROL } from "./ja/agentControl";
 import { buildSummarizationPromptJa } from "./ja/summarization";
-import { buildSummarizationPromptEn } from "./en/summarization";
 import { buildBeatSystemPromptJa, buildBeatUserPromptJa } from "./ja/beat";
 import { buildMentionRolesPromptJa } from "./ja/inferMentionRoles";
 import {
@@ -28,30 +27,9 @@ import {
 import type { JA_POST_EFFECT } from "./ja/postEffect";
 import { buildCandidateJudgmentPromptJa } from "./ja/codexJudgment";
 import { buildYomiEstimationPromptJa } from "./ja/codexYomi";
-import { EN_CHAT_SYSTEM } from "./en/chatSystem";
+// 英語の agentControl は静的のまま（送信の前段・予約量が英語を読めるように。D2）。
+// 英語の残りの目録は、読込の時に取る（`./en/lazyCatalog`。`loadEnglishPrompts` だけが読む）。
 import { EN_AGENT_CONTROL } from "./en/agentControl";
-import { buildBeatSystemPromptEn, buildBeatUserPromptEn } from "./en/beat";
-import { buildMentionRolesPromptEn } from "./en/inferMentionRoles";
-import {
-  buildInlineAiSystemPromptEn,
-  buildInlineAiUserPromptEn,
-} from "./en/inlineAi";
-import {
-  buildGenerateBeatsMessagesEn,
-  buildGenerateSynopsisMessagesEn,
-} from "./en/beatGenerate";
-import {
-  buildProposePastSetupsPromptEn,
-  buildEvaluateSetupStrengthPromptEn,
-  buildAuditChapterPromptEn,
-} from "./en/foreshadow";
-import { buildProposePlotThreadsPromptEn } from "./en/plotThread";
-import { buildCandidateJudgmentPromptEn } from "./en/codexJudgment";
-import { buildYomiEstimationPromptEn } from "./en/codexYomi";
-import {
-  buildSynopsisFromContentPromptEn,
-  buildSessionTitlePromptEn,
-} from "./en/chatApi";
 
 const JA_CATALOG = {
   chatSystem: JA_CHAT_SYSTEM,
@@ -99,59 +77,74 @@ export type PostEffectPrompts = { [K in keyof typeof JA_POST_EFFECT]: string };
 
 export type PromptCatalog = typeof JA_CATALOG;
 
-// 完全な英語カタログ。チャット/Beat/インライン AI/伏線/chatApi/agentControl を
-// 英語版に差し替える（校閲(postEffect) は `loadPostEffectPrompts`）。
-const EN_CATALOG: PromptCatalog = {
-  chatSystem: EN_CHAT_SYSTEM,
-  agentControl: EN_AGENT_CONTROL,
-  summarization: {
-    buildPrompt: buildSummarizationPromptEn,
-  },
-  beat: {
-    buildSystemPrompt: buildBeatSystemPromptEn,
-    buildUserPrompt: buildBeatUserPromptEn,
-  },
-  inferMentionRoles: {
-    buildPrompt: buildMentionRolesPromptEn,
-  },
-  inlineAi: {
-    buildSystemPrompt: buildInlineAiSystemPromptEn,
-    buildUserPrompt: buildInlineAiUserPromptEn,
-  },
-  beatGenerate: {
-    buildGenerateBeatsMessages: buildGenerateBeatsMessagesEn,
-    buildGenerateSynopsisMessages: buildGenerateSynopsisMessagesEn,
-  },
-  foreshadow: {
-    buildProposePastSetupsPrompt: buildProposePastSetupsPromptEn,
-    buildEvaluateSetupStrengthPrompt: buildEvaluateSetupStrengthPromptEn,
-    buildAuditChapterPrompt: buildAuditChapterPromptEn,
-  },
-  plotThread: {
-    buildProposePlotThreadsPrompt: buildProposePlotThreadsPromptEn,
-  },
-  chatApi: {
-    buildSynopsisFromContentPrompt: buildSynopsisFromContentPromptEn,
-    buildSessionTitlePrompt: buildSessionTitlePromptEn,
-  },
-  codexJudgment: {
-    buildCandidateJudgmentPrompt: buildCandidateJudgmentPromptEn,
-  },
-  codexYomi: {
-    buildYomiEstimationPrompt: buildYomiEstimationPromptEn,
-  },
-};
+// 英語の目録は読込の後に入る（未読込の間は null）。残りの英語の本文は `./en/lazyCatalog`。
+let englishCatalog: PromptCatalog | null = null;
+let englishLoading: Promise<void> | null = null;
+
+/** 英語の目録が読込済みか（同期の確認。読込は行わない）。 */
+export function isEnglishPromptsLoaded(): boolean {
+  return englishCatalog !== null;
+}
+
+/**
+ * 英語の指示文を読む（1 回だけ。成功は保持し、失敗は次の呼出しでやり直す）。
+ * import() はこの 1 箇所だけにする（依存を別の chunk に複製しないため）。
+ */
+export function loadEnglishPrompts(): Promise<void> {
+  if (englishCatalog) return Promise.resolve();
+  if (!englishLoading) {
+    englishLoading = import("./en/lazyCatalog")
+      .then((mod) => {
+        englishCatalog = mod.EN_CATALOG_FULL;
+      })
+      .catch((error: unknown) => {
+        // 失敗は保持しない。次の呼出しで読み直す（成功側で例外が起きた時も同じ）。
+        englishLoading = null;
+        throw error;
+      });
+  }
+  return englishLoading;
+}
+
+/** 英語の作品で、まだ読んでいない時だけ true（同期の確認。送信の開始時刻を変えないため）。 */
+export function englishPromptsPending(lang: PromptLang | string): boolean {
+  return lang === "en" && englishCatalog === null;
+}
+
+/** 非同期の入口の先頭で使う。英語以外（日本語を含む）は何も読まない。 */
+export async function ensurePromptsForLanguage(
+  lang: PromptLang | string,
+): Promise<void> {
+  if (englishPromptsPending(lang)) await loadEnglishPrompts();
+}
 
 const _warned = new Set<string>();
 
-export function getPromptCatalog(lang: PromptLang | string): PromptCatalog {
-  if (lang === "ja") return JA_CATALOG;
-  if (lang === "en") return EN_CATALOG;
+function warnUnknownLang(lang: string): void {
   if (!_warned.has(lang)) {
     console.warn(`[prompts] no catalog for lang="${lang}", falling back to ja`);
     _warned.add(lang);
   }
+}
+
+export function getPromptCatalog(lang: PromptLang | string): PromptCatalog {
+  if (lang === "ja") return JA_CATALOG;
+  if (lang === "en") {
+    if (englishCatalog) return englishCatalog;
+    // 未読込の英語は ja で代用しない。読込は loadEnglishPrompts が行う。
+    throw new Error("英語の指示文が未読込です（loadEnglishPrompts を待つ）");
+  }
+  warnUnknownLang(lang);
   return JA_CATALOG;
+}
+
+/** 言語別の agent 制御。静的なので、英語も読込を要さない（送信の前段・予約量が使う）。 */
+export function getAgentControlPrompts(
+  lang: PromptLang | string,
+): PromptCatalog["agentControl"] {
+  if (lang === "en") return EN_AGENT_CONTROL;
+  if (lang !== "ja") warnUnknownLang(lang);
+  return JA_CATALOG.agentControl;
 }
 
 /**
@@ -162,7 +155,8 @@ export function getPromptCatalog(lang: PromptLang | string): PromptCatalog {
 export async function loadPostEffectPrompts(
   lang: PromptLang | string,
 ): Promise<PostEffectPrompts> {
-  if (getPromptCatalog(lang) === EN_CATALOG) {
+  if (lang !== "ja" && lang !== "en") warnUnknownLang(lang);
+  if (lang === "en") {
     return (await import("./en/postEffect")).EN_POST_EFFECT;
   }
   // ja/en は `as const` で互いに異なる文字列リテラル型になるため、string へ widen する。

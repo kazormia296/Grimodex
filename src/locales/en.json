@@ -2181,6 +2181,8 @@
     "sendCancelledScopeChanged": "The destination changed, so sending was cancelled and the draft was kept.",
     "openSettings": "Open Settings",
     "deleteMessageFailed": "Failed to delete message",
+    "englishPromptsNotReady": "The English prompts are still loading, so the message was not sent. Please try again shortly.",
+    "englishPromptsLanguageNotApplied": "The English prompts could not be loaded, so the writing language was not changed. Please try again.",
     "linkedSessionReference": "Started a new session referencing \"{{title}}\" (ID: {{sessionId}}).",
     "extractedToCodex": "Extracted to Codex",
     "scopeHint": {

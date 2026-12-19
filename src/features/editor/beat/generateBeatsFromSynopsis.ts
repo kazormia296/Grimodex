@@ -13,7 +13,7 @@ import { bindInlineAiPrompt } from "../inlineAi/inlineAiPhaseBody";
 import { documentKeyForEditor } from "../document/documentKey";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { isBeatType, type BeatType } from "./beatTypes";
-import { getPromptCatalog } from "@/prompts/index";
+import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import i18next from "@/lib/i18n";
 import {
   blockUnplacedBeatEditing,
@@ -103,6 +103,7 @@ export async function generateBeatsFromSynopsis(
     // ignore
   }
   const lang = project?.language ?? "ja";
+  await ensurePromptsForLanguage(lang);
 
   const messages = bindInlineAiPrompt(
     getPromptCatalog(lang).beatGenerate.buildGenerateBeatsMessages(

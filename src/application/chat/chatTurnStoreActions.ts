@@ -116,6 +116,8 @@ import type {
 } from "@/features/chat/codexAppApi";
 import { resolveScopeSessionKey } from "@/features/chat/chatScope";
 import type { getPromptCatalog } from "@/prompts/index";
+import { englishPromptsPending, loadEnglishPrompts } from "@/prompts/index";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
 import type {
@@ -211,6 +213,12 @@ export function createChatTurnStoreActions(
   return {
     sendMessage: async (content, commandInstruction, options) => {
       if (!content.trim()) return;
+      // 英語の作品の指示文が未読込なら、予約・書込みより前に止める（ja へは落とさない）。
+      if (englishPromptsPending(useSettingsStore.getState().projectLanguage)) {
+        void loadEnglishPrompts().catch(() => undefined);
+        toast.error(i18next.t("chat.englishPromptsNotReady"));
+        return;
+      }
       const sendStopGeneration = turnLifecycle.stopGenerationVersion();
       const turnCoordinator = turnRuntime.coordinator;
       const pendingCaptureWork = turnLifecycle.beforeSend(sendStopGeneration);
