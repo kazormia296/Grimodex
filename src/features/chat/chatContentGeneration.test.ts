@@ -142,6 +142,18 @@ async function expectRefused(result: Promise<string>) {
 }
 
 describe("generateSessionTitle の送信権限", () => {
+  it("英語の作品で英語の指示文の読込に失敗したら、送信せず null を返す", async () => {
+    englishPrompts.unloaded = true;
+    try {
+      await expect(
+        generateSessionTitle("質問", "返答", "model", "en", "A"),
+      ).resolves.toBeNull();
+    } finally {
+      englishPrompts.unloaded = false;
+    }
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   const title = (projectId = "A") =>
     generateSessionTitle("質問", "返答", "model", "ja", projectId);
 
