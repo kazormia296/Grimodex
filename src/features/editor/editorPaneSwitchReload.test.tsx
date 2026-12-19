@@ -17,6 +17,7 @@ import i18next from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { EditorPane } from "./EditorPane";
+import { beatDocOfList } from "./beat/unplacedBeatBasis";
 import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
 import type { EditorInstanceId } from "./document/documentKey";
 import { treeDocumentKey } from "./document/treeDocumentStorage";
@@ -173,7 +174,11 @@ it("切替中に Y の通知が届いても、Y の保持下書きを選んで�
     key,
     instance as EditorInstanceId,
     { plainText: "Y draft", prosemirror: JSON.parse(doc("Y draft")) },
-    { scope: draftScope(y.node.projectId), version: y.row.version },
+    {
+      scope: draftScope(y.node.projectId),
+      version: y.row.version,
+      beats: { readDoc: beatDocOfList([]), list: [] },
+    },
   );
   await switchWithReload(x, y);
   expect(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
