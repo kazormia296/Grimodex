@@ -155,6 +155,15 @@ export function getAgentControlPrompts(
   return JA_CATALOG.agentControl;
 }
 
+/** 言語別の chatSystem。静的なので、英語も読込を要さない（文脈の組立て・再開・プレビューが使う）。 */
+export function getChatSystemPrompts(
+  lang: PromptLang | string,
+): PromptCatalog["chatSystem"] {
+  if (lang === "en") return EN_CHAT_SYSTEM;
+  if (lang !== "ja") warnUnknownLang(lang);
+  return JA_CATALOG.chatSystem;
+}
+
 /**
  * 校閲(postEffect) の指示文を、使う時に読む。言語の選び方は `getPromptCatalog` と同じ。
  * typo カテゴリは英語向け(spelling/grammar/punctuation)を ja の5種に union 済

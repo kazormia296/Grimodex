@@ -3,7 +3,11 @@ import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
-import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
+import {
+  englishPromptsPending,
+  ensurePromptsForLanguage,
+  getPromptCatalog,
+} from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { getProject } from "@/features/project/api";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -139,7 +143,7 @@ export async function proposePlotThreads(
     .getState()
     .get("aiPrompt.custom.plotThread", "");
 
-  await ensurePromptsForLanguage(lang);
+  if (englishPromptsPending(lang)) await ensurePromptsForLanguage(lang);
   const prompt = getPromptCatalog(
     lang,
   ).plotThread.buildProposePlotThreadsPrompt({

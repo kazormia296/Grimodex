@@ -115,8 +115,11 @@ import type {
   CodexAppStreamCallbacks,
 } from "@/features/chat/codexAppApi";
 import { resolveScopeSessionKey } from "@/features/chat/chatScope";
-import type { getPromptCatalog } from "@/prompts/index";
-import { englishPromptsPending, loadEnglishPrompts } from "@/prompts/index";
+import {
+  englishPromptsPending,
+  getAgentControlPrompts,
+  loadEnglishPrompts,
+} from "@/prompts/index";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
@@ -159,7 +162,6 @@ interface ChatTurnStoreActionDependencies {
   resolveModelForPath: typeof resolveModelForPath;
   resolveRolePathConfig: typeof resolveRolePathConfig;
   getChatApiVariant: typeof getChatApiVariant;
-  getPromptCatalog: typeof getPromptCatalog;
   debugLog: typeof debugLog;
   errorDetail: typeof errorDetail;
   toast: typeof toast;
@@ -194,7 +196,6 @@ export function createChatTurnStoreActions(
     resolveModelForPath,
     resolveRolePathConfig,
     getChatApiVariant,
-    getPromptCatalog,
     debugLog,
     errorDetail,
     toast,
@@ -216,7 +217,7 @@ export function createChatTurnStoreActions(
       // 英語の作品の指示文が未読込なら、予約・書込みより前に止める（ja へは落とさない）。
       if (englishPromptsPending(useSettingsStore.getState().projectLanguage)) {
         void loadEnglishPrompts().catch(() => undefined);
-        toast.error(i18next.t("chat.englishPromptsNotReady"));
+        toast.error(i18next.t("chat.englishPromptsUnavailable"));
         return;
       }
       const sendStopGeneration = turnLifecycle.stopGenerationVersion();
@@ -869,9 +870,9 @@ export function createChatTurnStoreActions(
           // aliases が注入されているエントリ」に対して呼ばれた場合は、
           // executor (DB アクセス) を呼ばずスタブを返す。LLM はプロンプト
           // 指示に従わず再 fetch しがちなため、ランタイム側で受け止める。
-          const agentControl = getPromptCatalog(
+          const agentControl = getAgentControlPrompts(
             projectCtx?.language ?? "ja",
-          ).agentControl;
+          );
           const toolContext = createChatTurnToolContext({
             executeTool,
             executeReadOnlyTool,

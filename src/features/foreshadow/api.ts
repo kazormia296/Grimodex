@@ -11,7 +11,11 @@ import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPoli
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { invoke } from "@/lib/tauri";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
-import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
+import {
+  englishPromptsPending,
+  ensurePromptsForLanguage,
+  getPromptCatalog,
+} from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
@@ -1313,7 +1317,7 @@ export async function proposePastSetups(
     // ignore
   }
   const _lang = _project?.language ?? "ja";
-  await ensurePromptsForLanguage(_lang);
+  if (englishPromptsPending(_lang)) await ensurePromptsForLanguage(_lang);
 
   const sceneSummary = req.pastScenes
     .slice(0, 30)
@@ -1389,7 +1393,8 @@ export async function evaluateSetupStrength(
   } catch {
     // ignore
   }
-  await ensurePromptsForLanguage(_project?.language ?? "ja");
+  if (englishPromptsPending(_project?.language ?? "ja"))
+    await ensurePromptsForLanguage(_project?.language ?? "ja");
   const prompt = getPromptCatalog(
     _project?.language ?? "ja",
   ).foreshadow.buildEvaluateSetupStrengthPrompt({
@@ -1480,7 +1485,8 @@ export async function auditChapter(
     // ignore
   }
   const _auditLang = _auditProject?.language ?? "ja";
-  await ensurePromptsForLanguage(_auditLang);
+  if (englishPromptsPending(_auditLang))
+    await ensurePromptsForLanguage(_auditLang);
 
   const nonEmptyScenes = req.scenes.filter((s) => s.bodyText.trim().length > 0);
   if (nonEmptyScenes.length === 0) return [];

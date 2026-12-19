@@ -408,7 +408,10 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
           if (!p) throw new Error(`Project not found: ${projectId}`);
           // 英語の作品は指示文を先に読む。読めなくても開く（送信は読めるまで止まる）。
           if (p.language === "en") {
-            await loadRegisteredEnglishPrompts().catch(() => undefined);
+            await loadRegisteredEnglishPrompts().catch((error: unknown) => {
+              // 読めなくても開く。送信・生成の時に読み直すので、ここでは失敗だけを記録する。
+              console.warn("[prompts] 英語の指示文の先読みに失敗した", error);
+            });
             if (!isCurrentProjectLoad(generation)) return;
           }
 

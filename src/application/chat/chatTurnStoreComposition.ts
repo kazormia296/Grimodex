@@ -25,7 +25,6 @@ import {
   getLoadedProjectId,
 } from "@/application/project/currentProjectAuthority";
 import { getTreeProjectId } from "@/features/tree/treeProjection";
-import { getPromptCatalog } from "@/prompts/index";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
   getChatApiVariant,
@@ -97,7 +96,6 @@ export function createConfiguredChatTurnStoreActions(
     resolveModelForPath,
     resolveRolePathConfig,
     getChatApiVariant,
-    getPromptCatalog,
     debugLog,
     errorDetail,
     toast,

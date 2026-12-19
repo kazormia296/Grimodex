@@ -28,7 +28,12 @@ import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { invokeAgentRunResume } from "@/lib/agentRunResumeApi";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import i18next from "@/lib/i18n";
-import { getAgentControlPrompts } from "@/prompts";
+import {
+  englishPromptsPending,
+  getAgentControlPrompts,
+  loadEnglishPrompts,
+} from "@/prompts";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { AgentRunInterruptedStatus } from "@/../electron/shared/agentRunResumeWire";
 import type { InterruptedConversation } from "./agentRunInterruptionStore";
 import {
@@ -209,6 +214,13 @@ export async function resumeAgentRun(
       ? undefined
       : "resume_unknown";
   };
+  // 英語の作品の指示文が読めていなければ、run を取る（claim）より前に止める。
+  // 言語は設定の側で見る（DB の言語は claim の後でしか読めない）。
+  if (englishPromptsPending(useSettingsStore.getState().projectLanguage)) {
+    void loadEnglishPrompts().catch(() => undefined);
+    toast.error(i18next.t("chat.englishPromptsUnavailable"));
+    return;
+  }
   if (!canContinue() || !coordinator.claim(control)) return;
 
   const check = () => {
