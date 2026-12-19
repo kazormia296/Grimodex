@@ -23,6 +23,8 @@ const forbiddenFragments = [
   "structure_health",
   "structureHealth",
   "narrative_structure_health",
+  // 判断の口（5b）。人の画面からだけ呼ぶ。AI の道具には入れない。
+  "narrative_structure_health_decide",
 ];
 
 describe("構造健全性は AI agent tool ではない", () => {

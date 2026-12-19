@@ -137,3 +137,101 @@ function isSafeInteger(value: unknown): value is number {
 function malformed(): Error {
   return new Error(FAILURE_MESSAGE);
 }
+
+export const NARRATIVE_STRUCTURE_HEALTH_DECIDE_COMMAND =
+  "narrative_structure_health_decide";
+
+/** 判断の種類。snooze だけが期限（untilMs）を伴う。 */
+export type StructureHealthDecision =
+  | "snooze"
+  | "confirm"
+  | "dismiss"
+  | "reopen";
+
+/** 判断の結果。Native の DecideView と同じ形で、表記や照合の値は返らない。 */
+export type StructureHealthDecideOutcome =
+  | { readonly outcome: "applied"; readonly version: number }
+  | { readonly outcome: "unchanged" }
+  | { readonly outcome: "stale" };
+
+export interface StructureHealthDecideInput {
+  readonly projectId: string;
+  readonly findingId: string;
+  readonly expectedVersion: number;
+  readonly expectedLineage: string;
+  readonly decision: StructureHealthDecision;
+  /** snooze の時だけ。画面の時計で作った、未来の期限（ミリ秒）。 */
+  readonly untilMs?: number;
+}
+
+const DECIDE_FAILURE_MESSAGE =
+  "Could not record the structure health decision.";
+const DECISIONS: ReadonlySet<string> = new Set<StructureHealthDecision>([
+  "snooze",
+  "confirm",
+  "dismiss",
+  "reopen",
+]);
+
+/**
+ * 注意への判断を記録する。送るのは判断の 6 項目と origin の印だけ（権限の経路は Main が結ぶ）。
+ * 例外の文には、どの値も入れない（findingId を含む）。
+ */
+export async function decideStructureHealthFinding(
+  input: StructureHealthDecideInput,
+): Promise<StructureHealthDecideOutcome> {
+  if (!isValidDecideInput(input)) throw new Error(DECIDE_FAILURE_MESSAGE);
+
+  const payload: Record<string, unknown> = {
+    projectId: input.projectId,
+    findingId: input.findingId,
+    expectedVersion: input.expectedVersion,
+    expectedLineage: input.expectedLineage,
+    decision: input.decision,
+    origin: "human",
+  };
+  if (input.decision === "snooze") payload.untilMs = input.untilMs;
+
+  try {
+    // IPC の契約（requireStructureHealthDecidePayload）は引数を { payload } の形で受け取る。
+    const raw = await invoke<unknown>(
+      NARRATIVE_STRUCTURE_HEALTH_DECIDE_COMMAND,
+      { payload },
+    );
+    return parseDecideOutcome(raw);
+  } catch {
+    throw new Error(DECIDE_FAILURE_MESSAGE);
+  }
+}
+
+function isValidDecideInput(input: StructureHealthDecideInput): boolean {
+  if (typeof input.projectId !== "string" || input.projectId.length === 0) {
+    return false;
+  }
+  if (
+    typeof input.expectedLineage !== "string" ||
+    input.expectedLineage.length === 0
+  ) {
+    return false;
+  }
+  if (!FINDING_ID_PATTERN.test(input.findingId)) return false;
+  if (!isNonNegativeSafeInteger(input.expectedVersion)) return false;
+  if (!DECISIONS.has(input.decision)) return false;
+  const untilMs = input.untilMs;
+  if (input.decision === "snooze") {
+    return isSafeInteger(untilMs) && untilMs > 0;
+  }
+  return untilMs === undefined;
+}
+
+function parseDecideOutcome(raw: unknown): StructureHealthDecideOutcome {
+  if (!isRecord(raw)) throw new Error(DECIDE_FAILURE_MESSAGE);
+  const outcome = raw.outcome;
+  const version = raw.version;
+  if (outcome === "applied" && isNonNegativeSafeInteger(version)) {
+    return { outcome: "applied", version };
+  }
+  if (outcome === "unchanged") return { outcome: "unchanged" };
+  if (outcome === "stale") return { outcome: "stale" };
+  throw new Error(DECIDE_FAILURE_MESSAGE);
+}
