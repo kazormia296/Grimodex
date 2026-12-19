@@ -203,6 +203,9 @@ export async function rereadUnplacedBeatList(
       setLoadedBeats(sceneId, beats);
       if (Array.isArray(beats)) {
         recordUnplacedBeatBasis(sceneId, doc.version, beatDocOf(beats));
+      } else {
+        // 配列でない列は、読めなかった列と同じく基点を消す（前の基点で「戻す」を判定しない）。
+        clearUnplacedBeatBasis(sceneId);
       }
     } catch {
       clearUnplacedBeatBasis(sceneId);

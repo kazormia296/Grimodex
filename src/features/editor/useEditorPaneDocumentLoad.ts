@@ -16,8 +16,10 @@ import {
 import {
   beatDocOf,
   clearUnplacedBeatBasis,
+  getUnplacedBeatBasis,
   recordUnplacedBeatBasis,
 } from "./beat/unplacedBeatBasis";
+import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import {
@@ -434,6 +436,10 @@ export function useEditorPaneDocumentLoad({
               : null;
           if (externalReloadRequested) stagedProseReloadRef.current = null;
           // 読む前の置き場の印。読んでいる間に置き場が変わったら、読んだ列も基点も採らない（W10r-1）。
+          // 読み直しが残っていれば、その完了を待ってから下書きの選ぶ画面を出す（W10r-1）。
+          let pendingBeatReread: Promise<void> | null = null;
+          // この読込みで列を採れなかった（読み直しが失敗した、配列でない）。前の基点では照合しない。
+          let beatListUnread = false;
           const beatReadStart = startUnplacedBeatRead(nodeId);
           const loaded =
             prepared?.loaded ??
@@ -514,7 +520,7 @@ export function useEditorPaneDocumentLoad({
               beatLoad?.reread();
               // 読み直すまで、この読込みの版は引き継がせない（既存の期待を保つため。覆い隠しの防止ではない）。
               const releaseStaleVersionHold = holdSceneVersionHandoff(nodeId);
-              void rereadUnplacedBeatList(
+              pendingBeatReread = rereadUnplacedBeatList(
                 nodeId,
                 abandoned.signal,
                 async () => {
@@ -533,6 +539,8 @@ export function useEditorPaneDocumentLoad({
                 isLoadStale,
               )
                 .catch((error: unknown) => {
+                  // 読み直せなかった。前の基点は今の DB の列とは限らないので、「戻す」は出さない。
+                  beatListUnread = true;
                   debugLog.error(
                     "EditorPane",
                     `reread beats failed ${nodeId.slice(0, 8)}`,
@@ -554,6 +562,8 @@ export function useEditorPaneDocumentLoad({
                     loaded.binding.loadedVersion,
                     beatDocOf(beats),
                   );
+                } else {
+                  beatListUnread = true;
                 }
               } catch {
                 // 読めない列は読込みを見送る（置き場には入れない）。読んだ列の基点も消す（W10a-1）。
@@ -615,8 +625,26 @@ export function useEditorPaneDocumentLoad({
             const { chooseDraft, restoreDraftBody } =
               await import("./retainedEditorDraft");
             if (isLoadStale()) return;
-            const restore = await chooseDraft(abandoned.signal, (choice) =>
-              setFailure({ nodeId, hideBody: true, choice }),
+            // 場面の下書きは、読んだ列（基点）と今の DB の列が同じ時だけ「戻す」を出す。本文と組で戻すため。
+            // この読込みで列を採れなかった時は、前の基点で照合しない。
+            const restorable = () =>
+              !beatLoad ||
+              (!beatListUnread &&
+                draft.base.beats != null &&
+                getUnplacedBeatBasis(nodeId)?.doc === draft.base.beats.readDoc);
+            // 読み直しが残っていれば、列が決まってから選ぶ画面を出す（画面の時点の列を読み直し後のものにする）。
+            if (pendingBeatReread) {
+              await pendingBeatReread;
+              if (isLoadStale()) return;
+            }
+            // 選ぶ画面を出した時点の置き場の列。戻すときは、読んだ DB の列との差を組の列へ当てる。
+            const shownBeats = useUnplacedBeatsStore
+              .getState()
+              .getBeats(nodeId);
+            const restore = await chooseDraft(
+              abandoned.signal,
+              (choice) => setFailure({ nodeId, hideBody: true, choice }),
+              restorable(),
             );
             if (isLoadStale()) return;
             if (
@@ -625,9 +653,19 @@ export function useEditorPaneDocumentLoad({
             ) {
               return retryLoad();
             }
+            if (restore && !restorable()) {
+              // 押した後に基点が変わっていたら、黙って保存済みを開かず、選ぶ画面を出し直す。
+              return retryLoad();
+            }
             if (restore) {
               loadedBinding = mutationGate.runProgrammatic(() =>
-                restoreDraftBody(editor!, loadedBinding, draft),
+                restoreDraftBody(
+                  editor!,
+                  loadedBinding,
+                  draft,
+                  shownBeats,
+                  beatLoad ? useUnplacedBeatsStore.getState() : null,
+                ),
               );
             } else {
               resolveRetiringEditorSave(
