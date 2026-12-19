@@ -97,7 +97,11 @@ export function loadEnglishPrompts(): Promise<void> {
   if (!englishLoading) {
     englishLoading = import("./en/lazyCatalog")
       .then((mod) => {
-        englishCatalog = { ...mod.EN_CATALOG_LAZY, chatSystem: EN_CHAT_SYSTEM };
+        englishCatalog = {
+          ...mod.EN_CATALOG_LAZY,
+          chatSystem: EN_CHAT_SYSTEM,
+          agentControl: EN_AGENT_CONTROL,
+        };
       })
       .catch((error: unknown) => {
         // 失敗は保持しない。次の呼出しで読み直す（成功側で例外が起きた時も同じ）。

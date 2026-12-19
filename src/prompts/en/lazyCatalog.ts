@@ -1,9 +1,8 @@
 // 英語の目録の残り（読込の時に取る）。`chatSystem` と `agentControl` は index.ts に静的のまま。
-// 静的のまま置くのは、送信の前段・予約量が英語を読めるようにするため（agentControl は D2）、
-// および、この目録と共有する依存を別の chunk に分けないため（chatSystem）。
+// agentControl は index.ts の静的な import から組み立てる（送信の前段・予約量が英語を読めるように。D2）。
+// chatSystem も静的（この目録と共有する依存を、別の chunk に分けないため）。
 // この module は `loadEnglishPrompts`（index.ts）からだけ import() で読む。起動時の JS には入れない。
 import type { PromptCatalog } from "../index";
-import { EN_AGENT_CONTROL } from "./agentControl";
 import { buildSummarizationPromptEn } from "./summarization";
 import { buildBeatSystemPromptEn, buildBeatUserPromptEn } from "./beat";
 import { buildMentionRolesPromptEn } from "./inferMentionRoles";
@@ -28,10 +27,12 @@ import {
   buildSessionTitlePromptEn,
 } from "./chatApi";
 
-// 英語の目録（chatSystem を除く）。index.ts が chatSystem を足して完全な英語の目録にする。
+// 英語の目録（chatSystem と agentControl を除く）。index.ts が両方を静的に足して完全な英語の目録にする。
 // 校閲(postEffect) は `loadPostEffectPrompts`。
-export const EN_CATALOG_LAZY: Omit<PromptCatalog, "chatSystem"> = {
-  agentControl: EN_AGENT_CONTROL,
+export const EN_CATALOG_LAZY: Omit<
+  PromptCatalog,
+  "chatSystem" | "agentControl"
+> = {
   summarization: {
     buildPrompt: buildSummarizationPromptEn,
   },
