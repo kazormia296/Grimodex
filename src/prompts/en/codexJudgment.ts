@@ -1,8 +1,5 @@
 import { JSON_ONLY } from "../shared/jsonContract";
-import {
-  sanitizeCandidateField,
-  type CandidateJudgmentInput,
-} from "../ja/codexJudgment";
+import { sanitizeCandidateField, type CandidateJudgmentInput } from "../ja/cj";
 
 export type { CandidateJudgmentInput };
 
