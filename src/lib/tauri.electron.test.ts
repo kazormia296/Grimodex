@@ -979,6 +979,7 @@ describe("caller timeout policy（electron 分岐）", () => {
     "nir1_entity_relation_revision_restore",
     "nir1_change_review_read",
     "codex_state_history_list",
+    "narrative_structure_health_list",
     "narrative_scene_body_declaration_state",
     "get_model_capability_snapshot",
   ])(
