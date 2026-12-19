@@ -2,6 +2,7 @@
  * 項目名の surface 読みと構造健全性一覧を、制限中の実 main と Native で確認する。
  * vitest.electron-native.config.ts 専用（実 N-API addon が必要）。
  */
+import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -194,27 +195,53 @@ function installRendererBridge(rig: Rig): void {
   };
 }
 
-async function insertNameRows(route: Route, projectId: string): Promise<void> {
-  ok(
-    await route("db_execute", {
-      sql: `INSERT INTO codex_entries
-        (id, project_id, name, aliases, excluded_aliases)
-        VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)`,
-      params: [
-        "name-read-entry-alpha",
-        projectId,
-        "Alpha",
-        JSON.stringify(["Al"]),
-        JSON.stringify([]),
-        "name-read-entry-beta",
-        projectId,
-        "Beta",
-        JSON.stringify(["Alpha"]),
-        JSON.stringify(["Alpha"]),
-      ],
-      method: "run",
-    }),
-  );
+const NAME_READ_SESSION_ID = "structure-health-name-read-pipeline";
+
+/**
+ * Two human entries, written through the product's codex_create route (the route the renderer's
+ * createCodexEntry uses). codex_entries is a protected table, so a raw db_execute INSERT is refused.
+ */
+async function createNameRows(route: Route, projectId: string): Promise<void> {
+  const entries = [
+    {
+      id: "name-read-entry-alpha",
+      name: "Alpha",
+      aliases: ["Al"],
+      excludedAliases: [] as string[],
+    },
+    {
+      id: "name-read-entry-beta",
+      name: "Beta",
+      aliases: ["Alpha"],
+      excludedAliases: ["Alpha"],
+    },
+  ];
+  for (const entry of entries) {
+    const requestId = randomUUID();
+    ok(
+      await route("codex_create", {
+        payload: {
+          projectId,
+          sessionId: NAME_READ_SESSION_ID,
+          requestId,
+          eventUid: requestId,
+          origin: "human",
+          entryId: entry.id,
+          typeSlug: "character",
+          name: entry.name,
+          surface: "manual",
+          authorshipSpans: [],
+          canonicalPayload: {
+            type: "character",
+            name: entry.name,
+            parentId: null,
+          },
+          aliases: JSON.stringify(entry.aliases),
+          excludedAliases: JSON.stringify(entry.excludedAliases),
+        },
+      }),
+    );
+  }
 }
 
 const compareSurfaceRows = (left: EntrySurfaceRow, right: EntrySurfaceRow) =>
@@ -223,7 +250,7 @@ const compareSurfaceRows = (left: EntrySurfaceRow, right: EntrySurfaceRow) =>
 describe("構造健全性の名前読み取りを実 main と Native で確認する", () => {
   it("制限中も項目の名前・別名・除外別名を読み、制限前と同じ値を返す", async () => {
     const rig = await openFreshWorkspace();
-    await insertNameRows(rig.route, rig.projectId);
+    await createNameRows(rig.route, rig.projectId);
     installRendererBridge(rig);
     const { readEntrySurfaceRows } = await renderer(
       "@/features/narrative-extraction/maintenance-ui/structureHealthSurfaces",
