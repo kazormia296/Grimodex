@@ -25,7 +25,7 @@ import {
 // 校閲(postEffect) の指示文は起動時には読まない（`loadPostEffectPrompts` が使う時に読む）。
 // ここに静的な値の import を足すと、起動時の JS の graph に戻る。
 import type { JA_POST_EFFECT } from "./ja/postEffect";
-import { buildCandidateJudgmentPromptJa } from "./ja/codexJudgment";
+import { buildCandidateJudgmentPromptJa } from "./ja/cj";
 import { buildYomiEstimationPromptJa } from "./ja/codexYomi";
 // 英語の agentControl は静的のまま（送信の前段・予約量が英語を読めるように。D2）。
 // 英語の chatSystem も静的（遅延の目録と共有する依存を、共有 chunk に分けないため）。
