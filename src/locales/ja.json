@@ -2934,6 +2934,11 @@
     "searchResultCount_other": "検索結果 {{count}}件"
   },
   "grid": {
+    "beatDraftConflict": {
+      "message": "このビートを保存できませんでした。書きかけを確認してください。取り消す前に、必要な文をコピーできます。",
+      "retry": "もう一度保存する",
+      "discard": "この書きかけだけ取り消す"
+    },
     "empty": "章がありません。「章を追加」から始めましょう。",
     "header": {
       "chapterCount": "{{count}} 章",
