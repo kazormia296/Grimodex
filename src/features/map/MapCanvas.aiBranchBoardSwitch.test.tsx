@@ -9,11 +9,14 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ReactFlowProvider, useStoreApi } from "@xyflow/react";
 import { toast } from "sonner";
 import type { MapAiBranch, MapBoard, MapEdge, MapSticky } from "@/db/schema";
+import * as treeApi from "@/features/tree/api";
+import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -127,14 +130,18 @@ function board(id: string): MapBoard {
   } as MapBoard;
 }
 
-function position(boardId: string, kind: "sticky" | "ai_branch", id: string) {
+function position(
+  boardId: string,
+  kind: "sticky" | "ai_branch" | "scene",
+  id: string,
+) {
   return {
     id: `pos-${id}`,
     boardId,
     nodeRefType: kind,
     aiBranchId: kind === "ai_branch" ? id : null,
     stickyId: kind === "sticky" ? id : null,
-    treeNodeId: null,
+    treeNodeId: kind === "scene" ? id : null,
     codexEntryId: null,
     snippetId: null,
     x: 100,
@@ -784,6 +791,88 @@ it("付箋を元に戻した後で枝を元に戻すと、新しい付箋の配�
   await act(() => useGlobalHistoryStore.getState().undo());
   expect(renderedNodeIds()).toContain("ai_branch:branch-new");
   expect(canvasStickyPositions()).toEqual([recreatedPosition]);
+});
+
+describe("MapCanvas AI Branch — 確認画面の再起動", () => {
+  async function openFromNode(
+    user: ReturnType<typeof userEvent.setup>,
+    id: string,
+  ) {
+    const node = document.querySelector(`.react-flow__node[data-id="${id}"]`);
+    fireEvent.contextMenu(node!);
+    await user.click(
+      await screen.findByRole("menuitem", {
+        name: i18next.t("map.menu.generateAiBranch"),
+      }),
+    );
+  }
+
+  const dialog = () => within(screen.getByRole("dialog"));
+  const option = (name: string) => dialog().getByRole("button", { name });
+
+  it("確認中は節点とパレットから再起動しても入力と種を保ち、盤を替えても注記を読み直さない", async ({
+    onTestFinished,
+  }) => {
+    const { nodes } = useTreeStore.getState();
+    onTestFinished(() => useTreeStore.setState({ nodes }));
+    useTreeStore.setState({
+      nodes: [{ id: "s1", nodeType: "scene", title: "場面 A" } as TreeNodeData],
+    });
+    h.positions.get("board-a")!.push(position("board-a", "scene", "s1"));
+    const read = vi.spyOn(treeApi, "listNodes").mockResolvedValue([]);
+    const user = await renderOnBoardA();
+    await openFromNode(user, "scene:s1");
+    await user.type(dialog().getByRole("textbox"), PROMPT);
+    await user.click(option("8"));
+    await user.click(option("大胆"));
+
+    function expectDraft() {
+      expect(dialog().getByRole("textbox")).toHaveValue(PROMPT);
+      expect(option("8").style.fontWeight).toBe("600");
+      expect(option("大胆").style.fontWeight).toBe("600");
+      expect(dialog().getByText("場面 A")).toContainElement(
+        dialog().getByTestId("ai-branch-chip-not-sent"),
+      );
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(h.runAiBranchGeneration).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+    }
+
+    await openFromNode(user, "scene:s1");
+    expectDraft();
+    await user.click(screen.getByRole("button", { name: /AI Branch/ }));
+    expectDraft();
+    act(() => useMapStore.getState().setActiveBoardId("board-b"));
+    await waitFor(() => expect(renderedNodeIds()).toEqual(["sticky:sb"]));
+    await openFromNode(user, "sticky:sb");
+    expectDraft();
+
+    await user.click(option(i18next.t("common.cancel")));
+    await openFromNode(user, "sticky:sb");
+    expect(dialog().getByRole("textbox")).toHaveValue("");
+    expect(option("5").style.fontWeight).toBe("600");
+    expect(option("標準").style.fontWeight).toBe("600");
+    expect(dialog().getByText("B-STICKY")).toBeInTheDocument();
+    expect(dialog().queryByText("場面 A")).toBeNull();
+  });
+
+  it("確認中の再起動では方針の変更を通知せず、確定後は別の種で開ける", async () => {
+    const user = await renderOnBoardA();
+    await openDialogAndType(user);
+    act(() => setProjectPolicy(BROKEN_POLICY));
+    await user.click(screen.getByRole("button", { name: /AI Branch/ }));
+    expect(toast.error).not.toHaveBeenCalled();
+    act(() => setProjectPolicy(NEW_PROJECT_POLICY));
+    h.runAiBranchGeneration.mockResolvedValue([
+      { title: "NEW-STICKY", body: "{}" },
+    ]);
+    h.createAiBranch.mockResolvedValue(newBranchResult("board-a"));
+    await user.click(option("生成"));
+    expect(h.runAiBranchGeneration).toHaveBeenCalledTimes(1);
+    await openFromNode(user, "sticky:sa");
+    expect(dialog().getByText("A-STICKY")).toBeInTheDocument();
+    expect(dialog().getByRole("textbox")).toHaveValue("");
+  });
 });
 
 describe("MapCanvas AI Branch — 確認中の board 切替", () => {

@@ -62,7 +62,7 @@ import { useFrameDrawing } from "./hooks/useFrameDrawing";
 import { useMapKeyboard } from "./hooks/useMapKeyboard";
 import { useMapBoardData } from "./hooks/useMapBoardData";
 import { useMapBoardPersistence } from "./hooks/useMapBoardPersistence";
-import { useMapEdges } from "./hooks/useMapEdges";
+import { requestEdgeLabelEdit, useMapEdges } from "./hooks/useMapEdges";
 import { useMapNodes } from "./hooks/useMapNodes";
 import { useMapPositionPersistence } from "./hooks/useMapPositionPersistence";
 import { useMapContextMenu } from "./hooks/useMapContextMenu";
@@ -95,7 +95,6 @@ import {
   listNodePositions,
   listStickies,
   pendingAutoFocusIds,
-  pendingEdgeLabelEdits,
 } from "./mapApi";
 import {
   deleteAiBranchForHistory,
@@ -116,6 +115,7 @@ import {
   runAiBranchGeneration,
   buildAiBranchSeedChipMeta,
   listAiBranchCodexIdsNotSent,
+  listAiBranchTreeIdsNotSent,
   type AiBranchSeedChipMeta,
   AiBranchHiddenCheckFailedError,
   type AiBranchSeedSource,
@@ -1635,7 +1635,7 @@ export function MapCanvas() {
 
   const handleOpenAiBranch = useCallback(
     (explicitSeedNodeId?: string) => {
-      if (!boardId) return;
+      if (!boardId || aiBranchDialog) return;
       // 入力してもらった後で断らないように、開く前に確かめる。
       if (blockIfAiBranchStopped()) return;
       let authority: AiOperationAuthority;
@@ -1665,7 +1665,7 @@ export function MapCanvas() {
       // store にある最新 entity から body を抜き出して seed payload を構築。
       // 確認ダイアログ表示時点で確定させ、生成リクエスト時に再 fetch しない。
       const seeds = collectAiBranchSeeds(seedNodes, stickies, aiBranches);
-      // chip の題と Codex 由来の情報は同じ添字で運ぶ（題が空のノードを外しても揃う）。
+      // chip の題と注記用の情報は同じ添字で運ぶ（題が空のノードを外しても揃う）。
       const chips = seedNodes
         .map((n) => {
           const data = n.data as { title?: string; name?: string };
@@ -1707,7 +1707,15 @@ export function MapCanvas() {
         authority,
       });
     },
-    [aiBranches, boardId, getNodes, getSpawnPosition, stickies, t],
+    [
+      aiBranchDialog,
+      aiBranches,
+      boardId,
+      getNodes,
+      getSpawnPosition,
+      stickies,
+      t,
+    ],
   );
 
   const handleAiBranchConfirm = useCallback(
@@ -2154,6 +2162,7 @@ export function MapCanvas() {
 
       {aiBranchDialog && boardId && (
         <AINodeDialog
+          key={aiBranchDialog.authority.operationId}
           boardId={boardId}
           spawnPosition={aiBranchDialog.spawnPosition}
           seedNodeTitles={aiBranchDialog.seedNodeTitles}
@@ -2162,6 +2171,12 @@ export function MapCanvas() {
             listAiBranchCodexIdsNotSent({
               projectId: aiBranchDialog.authority.projectId,
               entryIds,
+            })
+          }
+          resolveNotSentTreeIds={(nodeIds) =>
+            listAiBranchTreeIdsNotSent({
+              projectId: aiBranchDialog.authority.projectId,
+              nodeIds,
             })
           }
           onConfirm={handleAiBranchConfirm}
@@ -2201,10 +2216,9 @@ export function MapCanvas() {
           onClose={() => setEdgeContextMenu(null)}
           onEditLabel={(field) => {
             const edgeId = edgeContextMenu.edgeId;
-            pendingEdgeLabelEdits.set(edgeId, field);
-            // Force re-render so useMapEdges picks up the pending edit signal
-            // and pipes it into the target InlineLabel.
-            setUserEdges((prev) => [...prev]);
+            if (requestEdgeLabelEdit(edges, nodesWithFocus, edgeId, field)) {
+              setUserEdges((prev) => [...prev]);
+            }
             setEdgeContextMenu(null);
           }}
           onStyleChange={async (style) => {

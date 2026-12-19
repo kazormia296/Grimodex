@@ -653,7 +653,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const undoPatch: Record<string, unknown> = {};
     for (const key of Object.keys(data)) {
       const v = (before as unknown as Record<string, unknown>)[key];
-      undoPatch[key] = historyTextFields.includes(key) ? (v ?? undefined) : v;
+      undoPatch[key] =
+        key !== "summary" && historyTextFields.includes(key)
+          ? (v ?? undefined)
+          : v;
     }
     // Defensive copy so later mutation of `data` by the caller cannot change
     // the redo behavior captured in this closure.
@@ -1090,7 +1093,6 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         label: i18next.t("codex.history.deleted"),
         entityId: captured.id,
         async undo() {
-          cancelPendingTrash(trashTempId);
           const restored = await createCodexEntry(
             {
               id: captured.id,
@@ -1112,6 +1114,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             },
             { writeContext: undoWrite.acquire() },
           );
+          // 作成が済んでから、保留中のゴミ箱の記録を外す。
+          cancelPendingTrash(trashTempId);
           redoBaseVersion = restored.version;
           undoWrite.committed();
           await stickies.restore(captured.id);

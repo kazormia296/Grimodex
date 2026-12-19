@@ -3,11 +3,19 @@ import { readLocaleJson } from "@/test-utils/localeJson";
 import {
   describeBulkApprovalOutcomeReason,
   describeBulkApprovalReasons,
+  describeCandidateEventsCount,
   hasReviewReason,
   orderProposalsForReview,
 } from "./chronicleBulkApprovalReasons";
 
 const identity = (_key: string, fallback: string) => fallback;
+
+/** The count sentence as i18next would fill it: `{{count}}` is replaced. */
+const counted = (
+  _key: string,
+  fallback: string,
+  options: { readonly count: number },
+) => fallback.replace("{{count}}", String(options.count));
 
 describe("describeBulkApprovalReasons", () => {
   it("gives the author-facing sentence for each review reason (RR/1)", () => {
@@ -51,6 +59,17 @@ describe("describeBulkApprovalReasons", () => {
     expect(sentence("parent-seal-missing")).toHaveLength(1);
     expect(sentence("already-nonsecret")).toHaveLength(1);
     expect(sentence("plan-unavailable")).toHaveLength(1);
+  });
+
+  it("gives the per-proposal sentence for a current candidate, which is not a review reason", () => {
+    const judgement = {
+      eligible: false,
+      reasons: ["candidate-events"],
+    } as const;
+    expect(describeBulkApprovalReasons(judgement, identity)).toEqual([
+      "似た出来事の候補があるため、1 件ずつ確かめてください",
+    ]);
+    expect(hasReviewReason(judgement)).toBe(false);
   });
 
   it("says nothing about review/apply state (the card already shows it)", () => {
@@ -217,6 +236,30 @@ describe("describeBulkApprovalOutcomeReason", () => {
     expect(describeBulkApprovalOutcomeReason("nope", identity)).toBe(
       "まとめて承認の対象ではありません",
     );
+    expect(
+      describeBulkApprovalOutcomeReason("candidate-events", identity),
+    ).toBe("似た出来事の候補があるため、1 件ずつ確かめてください");
+  });
+});
+
+describe("describeCandidateEventsCount", () => {
+  it("gives the count sentence of the proposals left out for a candidate", () => {
+    expect(describeCandidateEventsCount(3, counted)).toBe(
+      "3 件は、似た出来事があるため 1 件ずつ確かめてください",
+    );
+  });
+
+  it("gives no line, and does not translate, when the count is 0, missing or NaN", () => {
+    for (const count of [0, undefined as unknown as number, Number.NaN]) {
+      const seen: string[] = [];
+      expect(
+        describeCandidateEventsCount(count, (key, fallback, options) => {
+          seen.push(key);
+          return counted(key, fallback, options);
+        }),
+      ).toBeNull();
+      expect(seen).toEqual([]);
+    }
   });
 });
 

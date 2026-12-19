@@ -197,8 +197,26 @@ pub fn get_project(conn: &Connection, project_id: &str) -> Result<Project> {
     .with_context(|| format!("Project '{project_id}' not found"))
 }
 
-/// archived（`archived_at IS NOT NULL`。外部 Markdown のマウントが消失・重複で自動 archive した行）を
-/// 除いた一覧。行単位の規則で、祖先は見ない（DR-ARC-2）。木の構造が要る呼び手は
+// 別名だけ変えて同じ式を作る（tn・hn）。`NODE_AI_VISIBLE` の文字列は試験で固定する。
+macro_rules! node_ai_visible_clause {
+    ($alias:literal) => {
+        concat!(
+            "(",
+            $alias,
+            ".node_type <> 'note'\n    OR COALESCE(",
+            $alias,
+            ".context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))"
+        )
+    };
+}
+
+/// 節点の読みではノートだけを AI 向けの許可値で絞る。NULL は mentioned と同じ。
+const NODE_AI_VISIBLE: &str = node_ai_visible_clause!("tn");
+/// `NODE_AI_VISIBLE` と同じ式を `hn` の別名で使う（会話の題の判定の EXISTS 用）。
+const NODE_AI_VISIBLE_HN: &str = node_ai_visible_clause!("hn");
+
+/// archived と AI から除外したノートを除いた一覧。行単位の規則で、祖先は見ない
+/// （DR-ARC-2）。木の構造が要る呼び手は
 /// `list_tree_nodes_with_archived` と `collapse_archived_nodes` を使う。
 pub fn list_tree_nodes(
     conn: &Connection,
@@ -211,8 +229,8 @@ pub fn list_tree_nodes(
         .collect())
 }
 
-/// archived の行も含めた一覧。bool が archived。木を root から辿る呼び手
-/// （`list_tree`・`get_writing_context`）が、archived の folder の下の live の場面を
+/// 木の構築用。bool は archived または AI から除外したノートなら true。
+/// `list_tree`・`get_writing_context` が、繰り上げ対象の子孫を
 /// 見失わないための入力（`collapse_archived_nodes` に渡す）。
 pub fn list_tree_nodes_with_archived(
     conn: &Connection,
@@ -271,13 +289,15 @@ fn list_tree_rows(
     filter: &TreeFilter,
     include_archived: bool,
 ) -> Result<Vec<(TreeNode, bool)>> {
-    let mut sql = String::from(
+    let mut sql = format!(
         "SELECT id, project_id, parent_id, node_type, title, synopsis,
-                sort_order, status, created_at, updated_at, archived_at IS NOT NULL
-         FROM tree_nodes WHERE project_id = ?1",
+                sort_order, status, created_at, updated_at,
+                archived_at IS NOT NULL OR NOT {NODE_AI_VISIBLE}
+         FROM tree_nodes tn WHERE project_id = ?1"
     );
     if !include_archived {
-        sql.push_str(" AND archived_at IS NULL");
+        sql.push_str(" AND archived_at IS NULL AND ");
+        sql.push_str(NODE_AI_VISIBLE);
     }
     if filter.node_type.is_some() {
         sql.push_str(" AND node_type = ?2");
@@ -322,9 +342,12 @@ pub fn get_scene_meta(conn: &Connection, project_id: &str, scene_id: &str) -> Re
     // `project_id` でスコープしないと、別プロジェクトの scene_id を渡すだけで
     // クロスプロジェクト読み取りができてしまう（単一 DB に全プロジェクトを持つため）。
     conn.query_row(
-        "SELECT id, project_id, parent_id, node_type, title, synopsis,
-                sort_order, status, created_at, updated_at
-         FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND archived_at IS NULL",
+        &format!(
+            "SELECT id, project_id, parent_id, node_type, title, synopsis,
+                    sort_order, status, created_at, updated_at
+             FROM tree_nodes tn WHERE id = ?1 AND project_id = ?2
+               AND archived_at IS NULL AND {NODE_AI_VISIBLE}"
+        ),
         params![scene_id, project_id],
         map_tree_node,
     )
@@ -334,7 +357,10 @@ pub fn get_scene_meta(conn: &Connection, project_id: &str, scene_id: &str) -> Re
 /// Fetch the raw `content` column (ProseMirror JSON) for a scene.
 pub fn get_scene_content(conn: &Connection, project_id: &str, scene_id: &str) -> Result<String> {
     conn.query_row(
-        "SELECT content FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND archived_at IS NULL",
+        &format!(
+            "SELECT content FROM tree_nodes tn WHERE id = ?1 AND project_id = ?2
+               AND archived_at IS NULL AND {NODE_AI_VISIBLE}"
+        ),
         params![scene_id, project_id],
         |row| row.get(0),
     )
@@ -347,13 +373,13 @@ pub fn find_scene_by_title(
     title: &str,
 ) -> Result<Vec<TreeNode>> {
     let pattern = format!("%{title}%");
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, project_id, parent_id, node_type, title, synopsis,
                 sort_order, status, created_at, updated_at
-         FROM tree_nodes
-         WHERE project_id = ?1 AND title LIKE ?2 AND archived_at IS NULL
-         ORDER BY sort_order",
-    )?;
+         FROM tree_nodes tn
+         WHERE project_id = ?1 AND title LIKE ?2 AND archived_at IS NULL AND {NODE_AI_VISIBLE}
+         ORDER BY sort_order"
+    ))?;
     let rows = stmt.query_map(params![project_id, pattern], map_tree_node)?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .context("find_scene_by_title query failed")
@@ -868,9 +894,10 @@ pub fn search_fts(
     if scope == "all" || scope == "chat" {
         let session_visibility = chat_session_codex_visible();
         let message_visibility = chat_message_not_hidden_source("m");
+        let session_title = chat_session_title_sql();
         if use_like {
             let sql = format!(
-                "SELECT m.id, cs.title, substr(m.content, 1, 300)
+                "SELECT m.id, {session_title}, substr(m.content, 1, 300)
                  FROM chat_messages m
                  JOIN chat_sessions cs ON cs.id = m.session_id
                  WHERE cs.project_id = ?1 AND m.content LIKE ?2 AND {session_visibility}
@@ -891,7 +918,7 @@ pub fn search_fts(
             }
         } else {
             let sql = format!(
-                "SELECT m.id, cs.title, substr(m.content, 1, 300)
+                "SELECT m.id, {session_title}, substr(m.content, 1, 300)
                  FROM chat_messages_fts
                  JOIN chat_messages m ON m.rowid = chat_messages_fts.rowid
                  JOIN chat_sessions cs ON cs.id = m.session_id
@@ -924,23 +951,21 @@ pub fn list_chat_sessions(
 ) -> Result<Vec<ChatSession>> {
     let session_visibility = chat_session_codex_visible();
     let message_visibility = chat_message_not_hidden_source("cm");
-    let sql = if node_id.is_some() {
-        format!("SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
-                COUNT(cm.id) as message_count, cs.created_at, cs.updated_at
-         FROM chat_sessions cs
-         LEFT JOIN tree_nodes tn ON tn.id = cs.node_id
-         LEFT JOIN chat_messages cm ON cm.session_id = cs.id AND {message_visibility}
-         WHERE cs.project_id = ?1 AND cs.node_id = ?2 AND {session_visibility}
-         GROUP BY cs.id ORDER BY cs.updated_at DESC")
+    let node_filter = if node_id.is_some() {
+        "AND cs.node_id = ?2"
     } else {
-        format!("SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
+        ""
+    };
+    let session_title = chat_session_title_sql();
+    let sql = format!(
+        "SELECT cs.id, cs.project_id, cs.node_id, tn.title, {session_title}, cs.model,
                 COUNT(cm.id) as message_count, cs.created_at, cs.updated_at
          FROM chat_sessions cs
-         LEFT JOIN tree_nodes tn ON tn.id = cs.node_id
+         LEFT JOIN tree_nodes tn ON tn.id = cs.node_id AND {NODE_AI_VISIBLE}
          LEFT JOIN chat_messages cm ON cm.session_id = cs.id AND {message_visibility}
-         WHERE cs.project_id = ?1 AND {session_visibility}
-         GROUP BY cs.id ORDER BY cs.updated_at DESC")
-    };
+         WHERE cs.project_id = ?1 {node_filter} AND {session_visibility}
+         GROUP BY cs.id ORDER BY cs.updated_at DESC"
+    );
 
     let mut stmt = conn.prepare(&sql)?;
     let map_row = |row: &rusqlite::Row<'_>| {
@@ -1125,14 +1150,15 @@ pub fn get_attribution_report(
         // node_id 単独だと別プロジェクトの scene_id を渡すだけで他プロジェクトの
         // シーン帰属統計を読めてしまう。authorship_spans に project_id 列は無いため
         // tree_nodes へ JOIN して `tn.project_id` でゲートする (XPROJ read 防御)。
-        "SELECT a.source,
-                SUM(a.to_pos - a.from_pos) as char_count,
-                COUNT(*) as span_count
-         FROM authorship_spans a
-         JOIN tree_nodes tn ON tn.id = a.node_id
-         WHERE a.node_id = ?1 AND tn.project_id = ?2
-         GROUP BY a.source ORDER BY char_count DESC"
-            .to_string()
+        format!(
+            "SELECT a.source,
+                    SUM(a.to_pos - a.from_pos) as char_count,
+                    COUNT(*) as span_count
+             FROM authorship_spans a
+             JOIN tree_nodes tn ON tn.id = a.node_id
+             WHERE a.node_id = ?1 AND tn.project_id = ?2 AND {NODE_AI_VISIBLE}
+             GROUP BY a.source ORDER BY char_count DESC"
+        )
     } else {
         // Codex の分は、base が非公開値か不明な override を持つ項目の span と、hidden の
         // Phase に付いた span を数えない（件数・文字数も hidden の派生情報）。
@@ -1143,7 +1169,7 @@ pub fn get_attribution_report(
                SELECT a.source, (a.to_pos - a.from_pos) as char_count
                FROM authorship_spans a
                JOIN tree_nodes tn ON tn.id = a.node_id
-               WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL
+               WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL AND {NODE_AI_VISIBLE}
                UNION ALL
                SELECT a.source, (a.to_pos - a.from_pos) as char_count
                FROM authorship_spans a
@@ -1188,16 +1214,16 @@ pub fn get_attribution_report(
 
     // Per-scene breakdown (only when querying the whole project)
     let by_scene = if scene_id.is_none() {
-        let mut stmt2 = conn.prepare(
+        let mut stmt2 = conn.prepare(&format!(
             "SELECT tn.id, tn.title, a.source,
                     SUM(a.to_pos - a.from_pos) as char_count,
                     COUNT(*) as span_count
              FROM authorship_spans a
              JOIN tree_nodes tn ON tn.id = a.node_id
-             WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL
+             WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL AND {NODE_AI_VISIBLE}
              GROUP BY tn.id, a.source
-             ORDER BY tn.sort_order, tn.id, a.source",
-        )?;
+             ORDER BY tn.sort_order, tn.id, a.source"
+        ))?;
         let mut raw: Vec<(String, String, AttributionSourceSummary)> = stmt2
             .query_map(params![project_id], |row| {
                 Ok((
@@ -1269,6 +1295,17 @@ fn chat_session_codex_visible() -> String {
               AND {}
         ))",
         codex_visible_without_scene_for("ae")
+    )
+}
+
+/// 会話の題。節点が AI に見せない時は空にする。会話の行と件数は変えない。
+/// project_id では絞らない（ID で当たった節点が見せないものなら空にする側へ倒す）。
+fn chat_session_title_sql() -> String {
+    format!(
+        "CASE WHEN EXISTS (
+            SELECT 1 FROM tree_nodes hn
+            WHERE hn.id = cs.node_id AND NOT {NODE_AI_VISIBLE_HN}
+        ) THEN '' ELSE cs.title END"
     )
 }
 
@@ -1850,7 +1887,8 @@ pub fn list_open_foreshadows(
          WHERE foreshadow_id IN ({placeholders})
            AND NOT EXISTS (
              SELECT 1 FROM tree_nodes tn
-             WHERE tn.id = foreshadow_setups.scene_id AND tn.archived_at IS NOT NULL)"
+             WHERE tn.id = foreshadow_setups.scene_id
+               AND (tn.archived_at IS NOT NULL OR NOT {NODE_AI_VISIBLE}))"
     );
     let setup_params: Vec<rusqlite::types::Value> = ids
         .iter()
@@ -2023,8 +2061,10 @@ pub fn get_foreshadow_detail(
     // / import bug) cannot leak a foreign scene's title via this gated tool.
     let payoff_scene = if let Some(psid) = payoff_scene_id {
         conn.query_row(
-            "SELECT id, title FROM tree_nodes
-             WHERE id = ?1 AND project_id = ?2 AND archived_at IS NULL",
+            &format!(
+                "SELECT id, title FROM tree_nodes tn WHERE id = ?1 AND project_id = ?2
+                   AND archived_at IS NULL AND {NODE_AI_VISIBLE}"
+            ),
             params![psid, project_id],
             |row| {
                 Ok(ForeshadowPayoffScene {
@@ -2038,13 +2078,14 @@ pub fn get_foreshadow_detail(
         None
     };
 
-    let mut setup_stmt = conn.prepare(
+    let mut setup_stmt = conn.prepare(&format!(
         "SELECT fs.scene_id, fs.kind, fs.strength, fs.ai_strength, fs.attribution,
                 fs.ai_rationale, fs.is_orphan, tn.title
          FROM foreshadow_setups fs
          INNER JOIN tree_nodes tn ON fs.scene_id = tn.id
-         WHERE fs.foreshadow_id = ?1 AND tn.project_id = ?2 AND tn.archived_at IS NULL",
-    )?;
+         WHERE fs.foreshadow_id = ?1 AND tn.project_id = ?2
+           AND tn.archived_at IS NULL AND {NODE_AI_VISIBLE}"
+    ))?;
     let setups: Vec<ForeshadowSetupDetail> = setup_stmt
         .query_map(params![foreshadow_id, project_id], |row| {
             let strength: Option<String> = row.get(2)?;
@@ -2293,13 +2334,14 @@ pub fn chronicle_list_scene_events(
     conn: &Connection,
     project_id: &str,
 ) -> Result<Vec<ChronicleSceneEvent>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT se.scene_id, se.event_id
          FROM scene_events se
          JOIN events e ON e.id = se.event_id
-         WHERE e.project_id = ?1
-         ORDER BY se.event_id, se.scene_id",
-    )?;
+         WHERE e.project_id = ?1 AND NOT EXISTS (
+             SELECT 1 FROM tree_nodes tn WHERE tn.id = se.scene_id AND NOT {NODE_AI_VISIBLE})
+         ORDER BY se.event_id, se.scene_id"
+    ))?;
     let rows = stmt
         .query_map(params![project_id], |row| {
             Ok(ChronicleSceneEvent {
@@ -3583,6 +3625,7 @@ pub(crate) mod tests {
                 project_id TEXT NOT NULL,
                 parent_id TEXT,
                 node_type TEXT NOT NULL,
+                context_mode TEXT,
                 title TEXT NOT NULL DEFAULT 'Untitled',
                 synopsis TEXT,
                 sort_order TEXT NOT NULL DEFAULT 'a0',
@@ -4386,6 +4429,138 @@ pub(crate) mod tests {
         let sessions = list_chat_sessions(&conn, "p1", Some("s1")).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title, "S1 chat");
+    }
+
+    /// AI に見せる節点と見せない節点の会話を並べる。題の空欄を試験する共通の fixture。
+    fn seed_chat_title_visibility(conn: &Connection) {
+        insert_project(conn, "p1", "Novel");
+        insert_scene(conn, "s-scene", "p1", "Prologue", "draft");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, context_mode, title) VALUES
+               ('n-mentioned', 'p1', 'note', 'mentioned', '見せるノート'),
+               ('n-hidden', 'p1', 'note', 'hidden', '見せないノート');
+             INSERT INTO chat_sessions (id, project_id, node_id, title) VALUES
+               ('c-scene', 'p1', 's-scene', '場面の会話'),
+               ('c-mentioned', 'p1', 'n-mentioned', '見せる会話'),
+               ('c-hidden', 'p1', 'n-hidden', '節点の会話'),
+               ('c-unbound', 'p1', NULL, '全体の会話'),
+               ('c-missing', 'p1', 'gone', '消えた節点の会話');
+             INSERT INTO chat_messages (id, session_id, role, content) VALUES
+               ('m-scene', 'c-scene', 'user', '夜明けの場面'),
+               ('m-mentioned', 'c-mentioned', 'user', '夜明けの対話'),
+               ('m-hidden', 'c-hidden', 'user', '夜明けの独白'),
+               ('m-unbound', 'c-unbound', 'user', '夜明けの全体'),
+               ('m-missing', 'c-missing', 'user', '夜明けの残り');",
+        )
+        .unwrap();
+    }
+
+    /// 会話の題の期待値。m-hidden だけ空になり、件数は変わらない。
+    fn assert_chat_hit_titles(hits: &[SearchResult]) {
+        let expected = [
+            ("m-scene", "場面の会話"),
+            ("m-mentioned", "見せる会話"),
+            ("m-hidden", ""),
+            ("m-unbound", "全体の会話"),
+            ("m-missing", "消えた節点の会話"),
+        ];
+        assert_eq!(hits.len(), expected.len());
+        for (message_id, title) in expected {
+            let hit = hits
+                .iter()
+                .find(|hit| hit.id == message_id)
+                .expect("chat hit");
+            assert_eq!(hit.source_type, "chat");
+            assert_eq!(hit.title, title, "{message_id}");
+        }
+    }
+
+    #[test]
+    fn list_chat_sessions_blanks_title_only_for_sessions_on_nodes_not_shown_to_ai() {
+        let conn = make_simple_db();
+        seed_chat_title_visibility(&conn);
+        let sessions = list_chat_sessions(&conn, "p1", None).unwrap();
+        assert_eq!(sessions.len(), 5);
+        let session = |id: &str| sessions.iter().find(|s| s.id == id).expect("session row");
+        assert_eq!(session("c-scene").title, "場面の会話");
+        assert_eq!(session("c-mentioned").title, "見せる会話");
+        assert_eq!(session("c-hidden").title, "");
+        assert_eq!(session("c-unbound").title, "全体の会話");
+        assert_eq!(session("c-missing").title, "消えた節点の会話");
+        assert_eq!(session("c-hidden").node_title, None);
+        assert_eq!(
+            session("c-mentioned").node_title.as_deref(),
+            Some("見せるノート")
+        );
+        assert!(sessions.iter().all(|s| s.message_count == 1));
+    }
+
+    #[test]
+    fn search_chat_blanks_session_title_only_for_sessions_on_nodes_not_shown_to_ai() {
+        let conn = make_simple_db();
+        seed_chat_title_visibility(&conn);
+        // 2 文字は trigram に載らないので LIKE の腕を通る。
+        let like_hits = search_fts(&conn, "p1", "夜明", "chat", 20).unwrap();
+        assert_chat_hit_titles(&like_hits);
+        // 3 文字以上は trigram の腕を通る。この腕だけ chat_messages_fts を要する。
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE chat_messages_fts USING fts5(
+               content, content=chat_messages, content_rowid=rowid, tokenize='trigram');
+             INSERT INTO chat_messages_fts(chat_messages_fts) VALUES ('rebuild');",
+        )
+        .unwrap();
+        let fts_hits = search_fts(&conn, "p1", "夜明け", "chat", 20).unwrap();
+        assert_chat_hit_titles(&fts_hits);
+    }
+
+    #[test]
+    fn node_ai_visible_clause_keeps_previous_sql_text() {
+        assert_eq!(
+            NODE_AI_VISIBLE,
+            "(tn.node_type <> 'note'\n    OR COALESCE(tn.context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))"
+        );
+        assert_eq!(
+            NODE_AI_VISIBLE_HN,
+            "(hn.node_type <> 'note'\n    OR COALESCE(hn.context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))"
+        );
+    }
+
+    #[test]
+    fn list_chat_sessions_keeps_title_for_note_with_unset_context_mode() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, context_mode, title) VALUES
+               ('n-unset', 'p1', 'note', NULL, '未設定のノート');
+             INSERT INTO chat_sessions (id, project_id, node_id, title) VALUES
+               ('c-unset', 'p1', 'n-unset', '未設定の会話');",
+        )
+        .unwrap();
+        let sessions = list_chat_sessions(&conn, "p1", None).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "c-unset");
+        assert_eq!(sessions[0].title, "未設定の会話");
+        assert_eq!(sessions[0].node_title.as_deref(), Some("未設定のノート"));
+    }
+
+    #[test]
+    fn list_chat_sessions_blanks_title_when_bound_node_is_hidden_in_another_project() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        insert_project(&conn, "p2", "Other");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, context_mode, title) VALUES
+               ('n-other', 'p2', 'note', 'hidden', '別作品のノート');
+             INSERT INTO chat_sessions (id, project_id, node_id, title) VALUES
+               ('c-cross', 'p1', 'n-other', '別作品の会話');",
+        )
+        .unwrap();
+        let sessions = list_chat_sessions(&conn, "p1", None).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "c-cross");
+        // 節点は ID だけで引くので、別の作品にあっても AI に見せない節点なら題を空にする。
+        assert_eq!(sessions[0].title, "");
+        assert_eq!(sessions[0].node_title, None);
     }
 
     #[test]

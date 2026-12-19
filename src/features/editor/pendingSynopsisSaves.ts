@@ -31,6 +31,7 @@ interface SynopsisSaveSlot {
 }
 
 const slotsByKey = new Map<string, SynopsisSaveSlot>();
+let draftGeneration = 0;
 const changeListeners = new Set<() => void>();
 
 function notifyChange(): void {
@@ -168,6 +169,7 @@ export function schedulePendingSynopsisSave(options: {
   if (slot.timer) clearTimeout(slot.timer);
 
   // A new authoritative value supersedes any retained failure.
+  draftGeneration++;
   slot.failed = null;
   slot.pending = {
     owner: options.owner,
@@ -195,6 +197,7 @@ export function cancelPendingSynopsisSave(
   if (!slot) return;
 
   if (slot.pending?.owner === owner) {
+    draftGeneration++;
     slot.pending.cancelled = true;
     slot.pending = null;
     if (slot.timer) {
@@ -203,10 +206,12 @@ export function cancelPendingSynopsisSave(
     }
   }
   if (slot.failed?.request.owner === owner) {
+    draftGeneration++;
     slot.failed.request.cancelled = true;
     slot.failed = null;
   }
-  if (slot.runningRequest?.owner === owner) {
+  if (slot.runningRequest?.owner === owner && !slot.runningRequest.cancelled) {
+    draftGeneration++;
     slot.runningRequest.cancelled = true;
   }
   cleanupSlotIfIdle(slot);
@@ -289,6 +294,7 @@ export function flushPendingSynopsisSaves(): Promise<void> {
 }
 
 function discardPendingSynopsisSaves(): void {
+  if (slotsByKey.size) draftGeneration++;
   for (const slot of slotsByKey.values()) {
     if (slot.timer) clearTimeout(slot.timer);
     slot.timer = null;
@@ -307,6 +313,7 @@ registerQuiescenceProvider({
   stage: "scoped-mutations",
   flush: flushPendingSynopsisSaves,
   discard: discardPendingSynopsisSaves,
+  generation: () => draftGeneration,
   recovery: () =>
     [...slotsByKey.values()].flatMap((slot) => {
       const request = slot.pending ?? slot.failed?.request;

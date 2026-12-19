@@ -317,6 +317,7 @@ function buildReviewProposalFromPlanned(args: {
   readonly probableDuplicateChoice?: ProbableDuplicateChoice | null;
   readonly application?: ReviewBundleProposalApplication | null;
   readonly redecide?: RedecideStatus | null;
+  readonly existingEvents?: ReviewBundleProposal["existingEvents"];
   readonly bulkApproval?: ChronicleBulkApproval | null;
 }): ChronicleReviewProposal {
   // Match/safety is computed against the immutable plan-time payload. A
@@ -377,6 +378,7 @@ function buildReviewProposalFromPlanned(args: {
     probableDuplicateChoice: args.probableDuplicateChoice ?? null,
     application: args.application ?? null,
     redecide: args.redecide ?? null,
+    ...(args.existingEvents && { existingEvents: args.existingEvents }),
     bulkApproval: args.bulkApproval ?? null,
     blockedReason: fragmented
       ? "断片 Evidence のため適用不可（確認のみ）"
@@ -395,9 +397,17 @@ type SavedReviewSeed = {
   readonly probableDuplicateChoice?: ProbableDuplicateChoice | null;
   readonly application?: ReviewBundleProposalApplication | null;
   readonly redecide?: RedecideStatus | null;
+  readonly existingEvents?: ReviewBundleProposal["existingEvents"];
   /** Native's bulk-approval judgement, read with the review bundle (B3). */
   readonly bulkApproval?: ChronicleBulkApproval | null;
 };
+
+function cloneEventHints(proposal: ReviewBundleProposal) {
+  return proposal.existingEvents?.map(({ eventId, reasons }) => ({
+    eventId,
+    reasons: [...reasons],
+  }));
+}
 
 function cloneReviewApplication(
   application: ReviewBundleProposalApplication | null | undefined,
@@ -468,6 +478,7 @@ function savedSeedsFromBundle(
         payload,
         application: cloneReviewApplication(proposal.application),
         redecide: redecideFromBundle(proposal),
+        existingEvents: cloneEventHints(proposal),
         bulkApproval: cloneBulkApproval(proposal.bulkApproval),
         probableDuplicateChoice:
           proposal.latestDecision?.proposalId === proposal.proposalId &&
@@ -558,6 +569,7 @@ export function buildChronicleExtractionReviewProjection(args: {
         probableDuplicateChoice: seed.probableDuplicateChoice ?? null,
         application: seed.application ?? null,
         redecide: seed.redecide ?? null,
+        existingEvents: seed.existingEvents,
         bulkApproval: seed.bulkApproval ?? null,
       });
     },
@@ -1915,6 +1927,7 @@ export async function refreshChronicleReview(
             native.reconciliationEnvelopeSchemaVersion ?? null,
           application: cloneReviewApplication(native.application),
           redecide: redecideFromBundle(native),
+          existingEvents: cloneEventHints(native),
           probableDuplicateChoice:
             native.latestDecision?.proposalId === native.proposalId &&
             native.latestDecision.revisionId === native.currentRevisionId
@@ -2294,6 +2307,11 @@ export interface ChronicleBulkApproveOutcome {
   readonly refreshed: boolean;
   /** Proposals still to decide one by one (unreviewed, held, deferred). */
   readonly remaining: number;
+  /**
+   * Unreviewed, applicable proposals whose reasons include Native's `candidate-events`
+   * (other reasons may be attached too), counted on the list read after the command.
+   */
+  readonly candidateEvents: number;
 }
 
 /**
@@ -2360,6 +2378,22 @@ export async function reapproveChronicleProposals(
   return { approved, skipped, failed, stopped, refreshed };
 }
 
+/**
+ * Unreviewed, applicable proposals of this result whose reasons include Native's
+ * `candidate-events` (other reasons may be attached too); they are decided one by one.
+ */
+function countCandidateEventsProposals(runId: string): number {
+  const projection = useChronicleExtractionStore.getState().projection;
+  if (projection?.runId !== runId) return 0;
+  return projection.proposals.filter(
+    (proposal) =>
+      proposal.applicability === "applicable" &&
+      proposal.application === null &&
+      proposal.status === "unreviewed" &&
+      proposal.bulkApproval?.reasons.includes("candidate-events") === true,
+  ).length;
+}
+
 function countUndecidedProposals(runId: string): number {
   const projection = useChronicleExtractionStore.getState().projection;
   // Another Run became active meanwhile: its proposals are not this result's.
@@ -2400,6 +2434,7 @@ export async function bulkApproveChronicleProposals(): Promise<ChronicleBulkAppr
       notSent,
       refreshed: true,
       remaining: countUndecidedProposals(identity.runId),
+      candidateEvents: countCandidateEventsProposals(identity.runId),
     };
   }
   useChronicleExtractionStore.getState().advanceBulkJudgementEpoch();
@@ -2446,6 +2481,7 @@ export async function bulkApproveChronicleProposals(): Promise<ChronicleBulkAppr
     notSent,
     refreshed,
     remaining: countUndecidedProposals(identity.runId),
+    candidateEvents: countCandidateEventsProposals(identity.runId),
   };
 }
 

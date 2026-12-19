@@ -1,14 +1,20 @@
 import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import type { UnplacedBeat } from "./unplacedBeatsStore";
-import { saveSceneBeatsOnly } from "@/features/tree/api";
-import { useTreeStore } from "@/features/tree/treeStore";
 import {
+  commitGridBeatChange,
   prepareUnplacedBeatsForGrid,
-  type GridBeatWriteSnapshot,
 } from "./addUnplacedBeatFromGrid";
-import { runGridBeatMutation } from "./gridBeatMutationQueue";
-import { handOffSceneVersion } from "../sceneVersionHandoff";
+import {
+  isBeatWriting,
+  runGridBeatMutation,
+  withBeatWriting,
+} from "./gridBeatMutationQueue";
+import {
+  getConfirmedGridBeat,
+  getUnplacedBeatBasis,
+} from "./unplacedBeatBasis";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
+import type { BeatOperation } from "./applyBeatOperation";
 
 export function beatToPlainText(beat: UnplacedBeat): string {
   return (beat.content ?? [])
@@ -30,38 +36,69 @@ function containsRuby(nodes: unknown): boolean {
   );
 }
 
-async function hydrateIfEmpty(
+/**
+ * Load the full text by the ID captured on double-click. A removed Beat
+ * must not be replaced by the next Beat at the same preview position.
+ * The returned `before` is the row as opened; the save compares it with the
+ * DB row and refuses to write when another window has changed that row.
+ */
+export async function loadBeatTextById(
   sceneId: string,
-): Promise<{ beats: UnplacedBeat[]; writeSnapshot: GridBeatWriteSnapshot }> {
-  const writeSnapshot = await prepareUnplacedBeatsForGrid(sceneId);
-  return {
-    beats: useUnplacedBeatsStore.getState().getBeats(sceneId),
-    writeSnapshot,
-  };
+  beatId: string,
+): Promise<{
+  id: string;
+  text: string;
+  hasRuby: boolean;
+  before: UnplacedBeat;
+} | null> {
+  if (!beatId) return null;
+  await prepareUnplacedBeatsForGrid(sceneId);
+  const shown = resolveGridBeat(
+    useUnplacedBeatsStore.getState().getBeats(sceneId),
+    beatId,
+  );
+  if (!shown || !isBeatWriting(sceneId, beatId)) return shown;
+  // この番号の書込みが進んでいる間の表示の行には、まだ確定していない手元の変更が入ることがある。
+  // その時は、基点（DB が持つと読んだ行）を基点にする。表示の文はそのまま使う。
+  const known = basisRowOf(sceneId, beatId);
+  return known ? { ...shown, before: known } : shown;
 }
 
-/**
- * Load the full plain-text content of a Beat at the given grid-preview index.
- * Returns null if not found (scene without beats, index out of range).
- */
-export async function loadBeatTextByIndex(
-  sceneId: string,
-  index: number,
-): Promise<{ id: string; text: string; hasRuby: boolean } | null> {
-  const { beats } = await hydrateIfEmpty(sceneId);
-  // 一覧の番号は、文字の無いビートを飛ばして数える（extractUnplacedBeatPreview）。
-  const target = beats.filter((beat) => beatToPlainText(beat).trim())[index];
-  if (!target) return null;
+/** 基点（DB が持つと読んだ列）の中の、この番号の行。 */
+function basisRowOf(sceneId: string, beatId: string): UnplacedBeat | undefined {
+  const doc = getUnplacedBeatBasis(sceneId)?.doc;
+  if (!doc) return undefined;
+  const parsed: unknown = JSON.parse(doc);
+  if (!Array.isArray(parsed)) return undefined;
+  const matches = (parsed as UnplacedBeat[]).filter(
+    (beat) => beat != null && typeof beat === "object" && beat.id === beatId,
+  );
+  return matches.length === 1
+    ? (JSON.parse(JSON.stringify(matches[0])) as UnplacedBeat)
+    : undefined;
+}
+
+function resolveGridBeat(beats: UnplacedBeat[], beatId: string) {
+  // 更新・削除は同じ番号の全件に及ぶので、表示外や空欄も含めて数える。
+  const matches = beats.filter((beat) => beat.id === beatId);
+  if (matches.length !== 1) return null;
+  const [target] = matches;
+  const text = beatToPlainText(target);
+  if (!text.trim()) return null;
   return {
     id: target.id,
-    text: beatToPlainText(target),
+    text,
     hasRuby: containsRuby(target.content),
+    before: JSON.parse(JSON.stringify(target)) as UnplacedBeat,
   };
 }
 
 /**
  * Replace a Beat's content with plain text (or remove it if empty).
- * Saves immediately and updates the Grid preview.
+ * Saves immediately and updates the Grid preview. `before` is the row as it
+ * was when the editor opened; when that row is a different beat's (a cancel
+ * that runs after another number was opened), this window's last confirmed row
+ * for `beatId` is the base instead. The write is refused if the DB row differs.
  *
  * NOTE: any inline marks on the original beat are lost — the full editor is
  * the authoritative place for rich editing.
@@ -70,58 +107,39 @@ export async function editUnplacedBeatFromGrid(
   sceneId: string,
   beatId: string,
   newText: string,
+  before: UnplacedBeat,
 ): Promise<void> {
   await runGridBeatMutation(sceneId, async () => {
     const trimmed = newText.trim();
-    const { writeSnapshot } = await hydrateIfEmpty(sceneId);
+    await prepareUnplacedBeatsForGrid(sceneId);
     if (blockUnplacedBeatEditing(sceneId)) {
       throw new Error("Unplaced beats are locked by an inline AI diff");
     }
 
-    const store = useUnplacedBeatsStore.getState();
-    const prevBeats = store.getBeats(sceneId);
-    const target = prevBeats.find((b) => b.id === beatId);
-    if (!target) {
+    // 開いた行が同じ番号ならそれを基点にする。別の番号の行が残っていた時（同じ欄で別の番号を開いた後の
+    // 取消の保存）は、この番号をこの窓が最後に確定した行を基点にする（取消は元の番号で行う）。
+    const expected =
+      before.id === beatId ? before : getConfirmedGridBeat(sceneId, beatId);
+    const target = resolveGridBeat(
+      useUnplacedBeatsStore.getState().getBeats(sceneId),
+      beatId,
+    );
+    if (!target || !expected || expected.id !== beatId) {
       throw new Error(`Grid Beat edit target is unavailable: ${beatId}`);
     }
-    if (containsRuby(target.content)) {
+    if (target.hasRuby) {
       throw new Error(`Grid cannot edit a Beat with ruby: ${beatId}`);
     }
 
-    if (!trimmed) {
-      store.removeBeat(sceneId, beatId);
-    } else {
-      store.updateBeat(sceneId, beatId, {
-        content: [{ type: "text", text: trimmed }],
-      });
-    }
-
-    const beats = store.getBeats(sceneId);
-    const unplacedBeatsDoc = JSON.stringify(beats);
-
-    let unplacedBeatPreview: string | null;
-    let contentVersion: number;
-    try {
-      ({ unplacedBeatPreview, contentVersion } = await saveSceneBeatsOnly(
-        sceneId,
-        {
-          unplacedBeatsDoc,
-          projectId: writeSnapshot.projectId,
-          baseVersion: writeSnapshot.baseVersion,
-        },
-      ));
-    } catch (error) {
-      store.setBeats(sceneId, prevBeats);
-      throw error;
-    }
-    handOffSceneVersion(sceneId, {
-      from: writeSnapshot.baseVersion,
-      to: contentVersion,
-      unplacedBeatsDoc,
-    });
-
-    useTreeStore
-      .getState()
-      .setNodePreview(sceneId, { unplaced: unplacedBeatPreview });
+    const op: BeatOperation = trimmed
+      ? {
+          kind: "edit",
+          before: expected,
+          content: [{ type: "text", text: trimmed }],
+        }
+      : { kind: "delete", before: expected };
+    await withBeatWriting(sceneId, beatId, () =>
+      commitGridBeatChange(sceneId, beatId, op),
+    );
   });
 }

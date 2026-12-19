@@ -20,7 +20,7 @@ import {
   useProseStagingStore,
   type PendingProseProposal,
 } from "@/features/agent-writes/proseStagingStore";
-import { loadLatestProposedProse } from "@/features/agent-writes/prose";
+import { loadProposedProseById } from "@/features/agent-writes/prose";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 // 版の衝突の見せ方を登録する（projectStore がこの module を import する）。
@@ -376,7 +376,7 @@ async function fanOut(
     await projectors.reloadPlotThreads(projectId);
     if (!isAuthoritative()) return;
   }
-  await reloadExternalLists(domains, projectId, isAuthoritative);
+  await reloadExternalLists(domains, projectId, isAuthoritative, events);
 
   if (!isAuthoritative()) return;
   const editorEvents = events.filter(
@@ -391,33 +391,33 @@ async function fanOut(
     notifyEditorDocument(treeDocumentKey(sceneId), ev, inlineAiPending);
   }
 
-  const proseProposals = events.filter(
-    (e) => e.domain === "prose" && e.opType === "prose.propose" && e.sceneId,
-  );
-  const proseSceneIds = [...new Set(proseProposals.map((e) => e.sceneId!))];
-  for (const sceneId of proseSceneIds) {
+  for (const ev of events) {
+    if (ev.domain !== "prose" || ev.opType !== "prose.propose") continue;
+    if (ev.projectId !== projectId || ev.entityType !== "prose_staging")
+      continue;
+    const { sceneId, entityId: stagingId } = ev;
+    if (!sceneId || !stagingId) continue;
     if (!isAuthoritative()) return;
     try {
-      const proposal = await loadLatestProposedProse(sceneId);
+      // 通知の行だけを対象にする（場面の最新行は使わない）。
+      const scope = { projectId, sceneId };
+      const proposal = await loadProposedProseById(stagingId, scope);
       if (!isAuthoritative()) return;
       if (!proposal) continue;
+      let consumed = false;
       if (proseProposalHandler) {
-        let consumed = false;
         try {
           consumed = await proseProposalHandler(
             proposal,
             projectId,
             isAuthoritative,
           );
-          if (!isAuthoritative()) return;
         } catch (err) {
           console.warn("[externalWriteFeed] prose auto-apply failed", err);
         }
-        if (!isAuthoritative()) return;
-        if (consumed) continue;
       }
       if (!isAuthoritative()) return;
-      useProseStagingStore.getState().enqueue(proposal);
+      if (!consumed) useProseStagingStore.getState().enqueue(proposal);
     } catch {
       // ignore load failures; user can reopen scene to retry
     }

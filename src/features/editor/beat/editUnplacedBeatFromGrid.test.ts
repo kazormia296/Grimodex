@@ -16,16 +16,44 @@ vi.mock("@/features/tree/treeStore", () => ({
   },
 }));
 
+// 書く直前の DB の読み（loadBeatOperationTarget）も、下の DB の一行を読む模型にする。
+vi.mock("./loadBeatOperationTarget", () => ({
+  loadBeatOperationTarget: vi.fn(),
+}));
+
 import { loadSceneFull, saveSceneBeatsOnly } from "@/features/tree/api";
 import {
   beatToPlainText,
   editUnplacedBeatFromGrid,
-  loadBeatTextByIndex,
+  loadBeatTextById,
 } from "./editUnplacedBeatFromGrid";
+import { loadBeatOperationTarget } from "./loadBeatOperationTarget";
 import { _resetGridBeatMutationQueueForTests } from "./gridBeatMutationQueue";
+import { clearAllUnplacedBeatBases } from "./unplacedBeatBasis";
 
 const mockLoadSceneFull = vi.mocked(loadSceneFull);
 const mockSaveSceneBeatsOnly = vi.mocked(saveSceneBeatsOnly);
+const mockLoadBeatOperationTarget = vi.mocked(loadBeatOperationTarget);
+
+// この試験の DB の一行。loadSceneFull と loadBeatOperationTarget が同じ値を読む。
+let sceneDoc = { unplacedBeatsDoc: "[]", version: 0 };
+
+function setSceneDoc(doc: string | unknown[], version = 0): void {
+  const unplacedBeatsDoc = typeof doc === "string" ? doc : JSON.stringify(doc);
+  sceneDoc = { unplacedBeatsDoc, version };
+  mockLoadSceneFull.mockResolvedValue({
+    content: "",
+    unplacedBeatsDoc,
+    projectId: "project-1",
+    version,
+  });
+}
+
+/** 開いた時の状態（置き場と DB が同じ列）を作る。 */
+function openScene(beats: UnplacedBeat[]): void {
+  setSceneDoc(beats);
+  useUnplacedBeatsStore.getState().setBeats("s1", beats, "load");
+}
 
 function makeBeat(
   id: string,
@@ -44,11 +72,25 @@ beforeEach(() => {
   _resetGridBeatMutationQueueForTests();
   useUnplacedBeatsStore.setState({ sceneBeats: {} });
   vi.clearAllMocks();
-  mockLoadSceneFull.mockResolvedValue({
-    content: "",
-    unplacedBeatsDoc: "[]",
-    projectId: "project-1",
-    version: 0,
+  // 前の試験の基点と、未消費の応答の指定を残さない。
+  mockSaveSceneBeatsOnly.mockReset();
+  clearAllUnplacedBeatBases();
+  setSceneDoc("[]");
+  mockLoadBeatOperationTarget.mockImplementation(async () => {
+    // 壊れた要素（null や非オブジェクト）は、読込みと同じく飛ばす。
+    const parsed = JSON.parse(sceneDoc.unplacedBeatsDoc) as unknown[];
+    return {
+      status: "loaded",
+      projectId: "project-1",
+      version: sceneDoc.version,
+      content: "",
+      beats: parsed.filter((beat) => beat != null && typeof beat === "object"),
+      placedBeatIds: new Set<string>(),
+      expectedTarget: {
+        liveSceneFileBacked: false,
+        sceneIncarnationId: "incarnation",
+      },
+    } as unknown as Awaited<ReturnType<typeof loadBeatOperationTarget>>;
   });
   mockSaveSceneBeatsOnly.mockResolvedValue({
     unplacedBeatPreview: "preview",
@@ -76,21 +118,24 @@ describe("beatToPlainText", () => {
   });
 });
 
-describe("loadBeatTextByIndex", () => {
-  it("ストアが空のとき DB から hydrate して index で解決する", async () => {
-    const beats = [makeBeat("b1", [{ type: "text", text: "first" }])];
-    mockLoadSceneFull.mockResolvedValue({
-      content: "",
-      unplacedBeatsDoc: JSON.stringify(beats),
-      projectId: "project-1",
-      version: 0,
-    });
+describe("loadBeatTextById", () => {
+  it("ストアが空のとき DB から hydrate して番号で解決する", async () => {
+    const beats = [
+      makeBeat("b2", [{ type: "text", text: "other" }]),
+      makeBeat("b1", [{ type: "text", text: "first" }]),
+    ];
+    setSceneDoc(beats);
 
-    const result = await loadBeatTextByIndex("s1", 0);
-    expect(result).toEqual({ id: "b1", text: "first", hasRuby: false });
+    const result = await loadBeatTextById("s1", "b1");
+    expect(result).toEqual({
+      id: "b1",
+      text: "first",
+      hasRuby: false,
+      before: makeBeat("b1", [{ type: "text", text: "first" }]),
+    });
   });
 
-  it("index が範囲外なら null", async () => {
+  it("番号の指す先がなければ null", async () => {
     useUnplacedBeatsStore
       .getState()
       .setBeats(
@@ -98,16 +143,16 @@ describe("loadBeatTextByIndex", () => {
         [makeBeat("b1", [{ type: "text", text: "only" }])],
         "load",
       );
-    expect(await loadBeatTextByIndex("s1", 5)).toBeNull();
+    expect(await loadBeatTextById("s1", "missing")).toBeNull();
   });
 });
 
 describe("editUnplacedBeatFromGrid", () => {
   it("既存 beat の content を新しい text 1 ノードに置き換える", async () => {
     const beats = [makeBeat("b1", [{ type: "text", text: "old" }])];
-    useUnplacedBeatsStore.getState().setBeats("s1", beats, "load");
+    openScene(beats);
 
-    await editUnplacedBeatFromGrid("s1", "b1", "new text");
+    await editUnplacedBeatFromGrid("s1", "b1", "new text", beats[0]);
 
     const saved = JSON.parse(
       mockSaveSceneBeatsOnly.mock.calls[0][1].unplacedBeatsDoc,
@@ -121,9 +166,9 @@ describe("editUnplacedBeatFromGrid", () => {
       makeBeat("b1", [{ type: "text", text: "keep" }]),
       makeBeat("b2", [{ type: "text", text: "delete me" }]),
     ];
-    useUnplacedBeatsStore.getState().setBeats("s1", beats, "load");
+    openScene(beats);
 
-    await editUnplacedBeatFromGrid("s1", "b2", "   ");
+    await editUnplacedBeatFromGrid("s1", "b2", "   ", beats[1]);
 
     const saved = JSON.parse(
       mockSaveSceneBeatsOnly.mock.calls[0][1].unplacedBeatsDoc,
@@ -133,12 +178,16 @@ describe("editUnplacedBeatFromGrid", () => {
   });
 
   it("対象 beat が見つからないなら stale draft として拒否する", async () => {
-    useUnplacedBeatsStore
-      .getState()
-      .setBeats("s1", [makeBeat("b1", [{ type: "text", text: "x" }])], "load");
+    const beats = [makeBeat("b1", [{ type: "text", text: "x" }])];
+    openScene(beats);
 
     await expect(
-      editUnplacedBeatFromGrid("s1", "missing", "noop"),
+      editUnplacedBeatFromGrid(
+        "s1",
+        "missing",
+        "noop",
+        makeBeat("missing", [{ type: "text", text: "noop" }]),
+      ),
     ).rejects.toThrow("Grid Beat edit target is unavailable: missing");
 
     expect(mockSaveSceneBeatsOnly).not.toHaveBeenCalled();
@@ -146,11 +195,11 @@ describe("editUnplacedBeatFromGrid", () => {
 
   it("DB 書き込み失敗時はストアを元に戻す", async () => {
     const beats = [makeBeat("b1", [{ type: "text", text: "original" }])];
-    useUnplacedBeatsStore.getState().setBeats("s1", beats, "load");
+    openScene(beats);
     mockSaveSceneBeatsOnly.mockRejectedValueOnce(new Error("disk full"));
 
     await expect(
-      editUnplacedBeatFromGrid("s1", "b1", "edited"),
+      editUnplacedBeatFromGrid("s1", "b1", "edited", beats[0]),
     ).rejects.toThrow("disk full");
 
     const restored = useUnplacedBeatsStore.getState().getBeats("s1");
@@ -163,7 +212,7 @@ describe("editUnplacedBeatFromGrid", () => {
       rejectFirst = reject;
     });
     const beats = [makeBeat("b1", [{ type: "text", text: "original" }])];
-    useUnplacedBeatsStore.getState().setBeats("s1", beats, "load");
+    openScene(beats);
     mockSaveSceneBeatsOnly
       .mockImplementationOnce(() => firstSave)
       .mockResolvedValueOnce({
@@ -172,13 +221,23 @@ describe("editUnplacedBeatFromGrid", () => {
         contentUpdatedAt: "2026-01-01T00:00:00.000Z",
       });
 
-    const firstMutation = editUnplacedBeatFromGrid("s1", "b1", "first");
+    const firstMutation = editUnplacedBeatFromGrid(
+      "s1",
+      "b1",
+      "first",
+      beats[0],
+    );
     const firstFailure = expect(firstMutation).rejects.toThrow("disk full");
     await vi.waitFor(() => {
       expect(mockSaveSceneBeatsOnly).toHaveBeenCalledOnce();
     });
 
-    const secondMutation = editUnplacedBeatFromGrid("s1", "b1", "latest");
+    const secondMutation = editUnplacedBeatFromGrid(
+      "s1",
+      "b1",
+      "latest",
+      beats[0],
+    );
     await Promise.resolve();
     expect(mockSaveSceneBeatsOnly).toHaveBeenCalledOnce();
 
@@ -207,12 +266,7 @@ describe("ルビを含むビートは Grid で編集させない（問 105）", 
     attrs: { base: "漢字", annotation: "かんじ" },
   };
   const stored = (content: UnplacedBeat["content"]) =>
-    mockLoadSceneFull.mockResolvedValue({
-      content: "",
-      unplacedBeatsDoc: JSON.stringify([makeBeat("b1", content)]),
-      projectId: "project-1",
-      version: 0,
-    });
+    setSceneDoc([makeBeat("b1", content)]);
 
   // 一覧は文字の無いビートを出さないので、どの形にも文字を入れる。
   it.each([
@@ -227,26 +281,21 @@ describe("ルビを含むビートは Grid で編集させない（問 105）", 
     ],
     ["ルビが無い", [{ type: "text", text: "前" }], false],
   ])("読み込みは%sかどうかを返す", async (_name, content, hasRuby) => {
-    stored(content);
+    stored(content as UnplacedBeat["content"]);
 
-    await expect(loadBeatTextByIndex("s1", 0)).resolves.toMatchObject({
+    await expect(loadBeatTextById("s1", "b1")).resolves.toMatchObject({
       hasRuby,
     });
   });
 
-  it("一覧が飛ばす文字の無いビートは、番号に数えない", async () => {
-    mockLoadSceneFull.mockResolvedValue({
-      content: "",
-      unplacedBeatsDoc: JSON.stringify([
-        makeBeat("ruby-only", [ruby]),
-        makeBeat("empty", []),
-        makeBeat("b", [{ type: "text", text: "次の行" }]),
-      ]),
-      projectId: "project-1",
-      version: 0,
-    });
+  it("一覧が飛ばす文字の無いビートの後でも同じ番号を開く", async () => {
+    setSceneDoc([
+      makeBeat("ruby-only", [ruby]),
+      makeBeat("empty", []),
+      makeBeat("b", [{ type: "text", text: "次の行" }]),
+    ]);
 
-    await expect(loadBeatTextByIndex("s1", 0)).resolves.toMatchObject({
+    await expect(loadBeatTextById("s1", "b")).resolves.toMatchObject({
       id: "b",
       hasRuby: false,
     });
@@ -255,10 +304,14 @@ describe("ルビを含むビートは Grid で編集させない（問 105）", 
   it.each(["直した文", ""])(
     "ルビを含むビートの書き換え「%s」は書かずに拒む",
     async (next) => {
-      stored([{ type: "text", text: "前" }, ruby]);
+      const content: UnplacedBeat["content"] = [
+        { type: "text", text: "前" },
+        ruby,
+      ];
+      stored(content);
 
       await expect(
-        editUnplacedBeatFromGrid("s1", "b1", next),
+        editUnplacedBeatFromGrid("s1", "b1", next, makeBeat("b1", content)),
       ).rejects.toThrow();
 
       expect(mockSaveSceneBeatsOnly).not.toHaveBeenCalled();

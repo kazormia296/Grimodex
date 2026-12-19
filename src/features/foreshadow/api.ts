@@ -7,6 +7,7 @@ import { blockIfUnlicensed } from "@/features/license/gate";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { findMentionedEntriesAsync } from "@/features/codex/rustMatcher";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
+import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { invoke } from "@/lib/tauri";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
@@ -716,11 +717,14 @@ export async function getSceneForeshadowContext(
       .select({
         foreshadowId: foreshadowSetups.foreshadowId,
         sceneTitle: treeNodes.title,
+        nodeType: treeNodes.nodeType,
+        contextMode: treeNodes.contextMode,
       })
       .from(foreshadowSetups)
       .innerJoin(treeNodes, eq(foreshadowSetups.sceneId, treeNodes.id))
       .where(inArray(foreshadowSetups.foreshadowId, payoffIds));
     for (const row of setupSceneRows) {
+      if (isNoteHiddenFromAi(row)) continue;
       if (!(row.foreshadowId in setupSceneByForeshadow)) {
         setupSceneByForeshadow[row.foreshadowId] = row.sceneTitle;
       }

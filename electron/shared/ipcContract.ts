@@ -339,7 +339,7 @@ export const IPC = {
   closeReply: "grim:close-reply",
   /**
    * renderer → main: onCloseRequested ハンドラ登録数の通知（payload: number）。
-   * §6.4 手順 4（ハンドラ未登録の窓 — 起動直後など — は即 close）の判定に使う。
+   * 未登録や担当の交替では終了を通さない。
    */
   closeHandlerChanged: "grim:close-handler-changed",
   dialogOpenFolder: "grim:dialog-open-folder",
@@ -359,30 +359,42 @@ export const IPC = {
   panelExists: "grim:panel-exists-by-label",
 } as const;
 
-export interface CloseRequest {
-  requestId: number;
-  phase: "request";
-}
+export type CloseRequest =
+  | { requestId: number; phase: "request" | "continue" | "cancel" }
+  | { requestId: number; phase: "final"; discard: boolean };
+export type CloseReply = CloseRequest & { veto: boolean };
+export type CloseControl =
+  | { requestId: number; phase: "continue"; discard: boolean }
+  | { requestId: number; phase: "cancel" };
 
-export interface CloseReply extends CloseRequest {
-  veto: boolean;
+function isCloseMessage(value: unknown, control: boolean): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const message = value as Record<string, unknown>;
+  const { requestId, phase } = message;
+  const keys = Object.keys(message);
+  const needsChoice = phase === (control ? "continue" : "final");
+  return (
+    keys.includes("requestId") &&
+    typeof requestId === "number" &&
+    Number.isSafeInteger(requestId) &&
+    requestId > 0 &&
+    keys.includes("phase") &&
+    (phase === "cancel" ||
+      phase === "continue" ||
+      (!control && (phase === "request" || phase === "final"))) &&
+    (control || (keys.includes("veto") && typeof message.veto === "boolean")) &&
+    (!needsChoice ||
+      (keys.includes("discard") && typeof message.discard === "boolean")) &&
+    keys.length === (control ? 2 : 3) + Number(needsChoice)
+  );
 }
 
 export function isCloseReply(value: unknown): value is CloseReply {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const reply = value as Record<string, unknown>;
-  const keys = Object.keys(reply);
-  return (
-    keys.length === 3 &&
-    keys.includes("requestId") &&
-    keys.includes("phase") &&
-    keys.includes("veto") &&
-    typeof reply.requestId === "number" &&
-    Number.isSafeInteger(reply.requestId) &&
-    reply.requestId > 0 &&
-    reply.phase === "request" &&
-    typeof reply.veto === "boolean"
-  );
+  return isCloseMessage(value, false);
+}
+
+export function isCloseControl(value: unknown): value is CloseControl {
+  return isCloseMessage(value, true);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -924,6 +936,10 @@ export interface NapiBackendLike {
   ): Promise<string>;
   lintTermDictionaryDelete?(projectId: string, id: string): Promise<void>;
   eventGetVersion?(projectId: string, eventId: string): Promise<string>;
+  chronicleEventRecordComparison?(
+    projectId: string,
+    eventId: string,
+  ): Promise<string>;
   eventSetParticipants?(payload: unknown): Promise<string>;
   projectCalendarUpsert?(payload: unknown): Promise<string>;
   authorshipReplaceLane?(payload: unknown): Promise<void>;
@@ -1170,6 +1186,17 @@ export interface NapiBackendLike {
     text: string,
     excludeEntryIds: string[],
     matcherKey: string,
+  ): Promise<string>;
+  /**
+   * 履歴の一覧（DR-M3-68）。読み取りだけ。戻りは JSON（`{items, nextCursor}`）。
+   * Optional so an older native binding fails with an explicit version-skew marker.
+   */
+  codexStateHistoryList?(
+    projectId: string,
+    entryId: string,
+    includeDeleted: boolean,
+    limit: number,
+    cursor: string | null,
   ): Promise<string>;
   extractCodexCandidates(
     projectId: string,
@@ -1651,6 +1678,11 @@ export interface NapiBackendLike {
   narrativeExtractionGetCommitStatus(payload: unknown): Promise<string>;
   narrativeExtractionUndoCommit(payload: unknown): Promise<string>;
   narrativeExtractionRedoCommit(payload: unknown): Promise<string>;
+  // Structure health: author decision
+  narrativeStructureHealthDecide?(payload: unknown): Promise<string>;
+  // Structure health: author reads
+  narrativeStructureHealthList?(payload: unknown): Promise<string>;
+  narrativeStructureHealthDetail?(payload: unknown): Promise<string>;
   // Gate C2-T1: Attention typed writer / Maintenance Inbox read model
   narrativeMaintenanceAttentionSet?(payload: unknown): Promise<string>;
   narrativeMaintenanceAttentionClear?(payload: unknown): Promise<string>;
@@ -2029,9 +2061,9 @@ function requireReapproveAppliedProposalsPayload(
   };
   const projectId = exactString(payload, "projectId", "projectId");
   const rawTargets = requireArray(payload, "targets", command);
-  if (rawTargets.length < 1 || rawTargets.length > 4096) {
+  if (rawTargets.length < 1 || rawTargets.length > 200) {
     throw new Error(
-      `invalid args \`targets\` for command \`${command}\`: expected 1..4096 items`,
+      `invalid args \`targets\` for command \`${command}\`: expected 1..200 items`,
     );
   }
   const seenProposalIds = new Set<string>();
@@ -2331,6 +2363,167 @@ const NARRATIVE_MAINTENANCE_ATTENTION_DISPOSITIONS = new Set([
   "dismissed",
   "flagged",
 ]);
+
+// 判断の口（narrative_structure_health_decide）。人の操作の経路（Main が origin "human" から
+// authorityRoute "human-direct" を結ぶ）だけを通す。Main が結ぶ権限の項目は許し、判断の 6 項目
+// 以外の項目は拒む。Native へ渡すのは 6 項目だけ（Rust の DTO は未知の項目を拒む）。
+const STRUCTURE_HEALTH_DECIDE_MAIN_BOUND_KEYS = [
+  "origin",
+  "authorityRoute",
+  "authoritySessionId",
+  "caller",
+  "controls",
+  "eventUid",
+  "originalTransactionId",
+  "provenance",
+  "undoJournalId",
+  "writesAuthorityProtectedField",
+] as const;
+const STRUCTURE_HEALTH_DECIDE_DECISIONS: ReadonlySet<string> = new Set([
+  "snooze",
+  "confirm",
+  "dismiss",
+  "reopen",
+]);
+const STRUCTURE_HEALTH_DECIDE_IDENTIFIER_MAX_BYTES = 256;
+
+function requireStructureHealthDecidePayload(args: CommandArgs): CommandArgs {
+  const command = "narrative_structure_health_decide";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set<string>([
+    "projectId",
+    "findingId",
+    "expectedVersion",
+    "expectedLineage",
+    "decision",
+    "untilMs",
+    ...STRUCTURE_HEALTH_DECIDE_MAIN_BOUND_KEYS,
+  ]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  if (payload.origin !== "human" || payload.authorityRoute !== "human-direct") {
+    throw new Error(
+      `invalid authority route for command \`${command}\`: only human-direct writes are allowed`,
+    );
+  }
+  const projectId = requireNonEmptyString(payload, "projectId", command);
+  const findingId = requireString(payload, "findingId", command);
+  if (!/^[0-9a-f]{64}$/.test(findingId)) {
+    throw new Error(
+      `invalid args \`findingId\` for command \`${command}\`: expected 64 lowercase hex digits`,
+    );
+  }
+  const expectedVersion = requireNonNegativeSafeInteger(
+    payload,
+    "expectedVersion",
+    command,
+  );
+  const expectedLineage = requireNonEmptyString(
+    payload,
+    "expectedLineage",
+    command,
+  );
+  const decision = requireString(payload, "decision", command);
+  if (!STRUCTURE_HEALTH_DECIDE_DECISIONS.has(decision)) {
+    throw new Error(
+      `invalid args \`decision\` for command \`${command}\`: expected snooze|confirm|dismiss|reopen`,
+    );
+  }
+  const encoder = new TextEncoder();
+  for (const [key, value] of [
+    ["projectId", projectId],
+    ["expectedLineage", expectedLineage],
+  ] as const) {
+    if (
+      encoder.encode(value).length >
+      STRUCTURE_HEALTH_DECIDE_IDENTIFIER_MAX_BYTES
+    ) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: too long`,
+      );
+    }
+  }
+  const result: CommandArgs = {
+    projectId,
+    findingId,
+    expectedVersion,
+    expectedLineage,
+    decision,
+  };
+  if (decision === "snooze") {
+    const untilMs = requireSafeInteger(payload, "untilMs", command);
+    if (untilMs <= 0) {
+      throw new Error(
+        `invalid args \`untilMs\` for command \`${command}\`: expected a positive safe integer`,
+      );
+    }
+    result.untilMs = untilMs;
+  } else if (payload.untilMs !== undefined && payload.untilMs !== null) {
+    throw new Error(
+      `invalid args \`untilMs\` for command \`${command}\`: only snooze takes a deadline`,
+    );
+  }
+  return result;
+}
+
+function requireStructureHealthListPayload(args: CommandArgs): CommandArgs {
+  const command = "narrative_structure_health_list";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId", "limit", "after"]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const projectId = requireNonEmptyString(payload, "projectId", command);
+  const limit = requireSafeInteger(payload, "limit", command);
+  if (limit < 1 || limit > 200) {
+    throw new Error(
+      `invalid args \`limit\` for command \`${command}\`: expected an integer from 1 to 200`,
+    );
+  }
+  const result: CommandArgs = { projectId, limit };
+  if (payload.after !== undefined && payload.after !== null) {
+    const after = requireString(payload, "after", command);
+    if (!/^[0-9a-f]{64}$/.test(after)) {
+      throw new Error(
+        `invalid args \`after\` for command \`${command}\`: expected 64 lowercase hex digits`,
+      );
+    }
+    result.after = after;
+  } else if (payload.after === null) {
+    result.after = null;
+  }
+  return result;
+}
+
+function requireStructureHealthDetailPayload(args: CommandArgs): CommandArgs {
+  const command = "narrative_structure_health_detail";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId", "findingId"]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const projectId = requireNonEmptyString(payload, "projectId", command);
+  const findingId = requireString(payload, "findingId", command);
+  if (!/^[0-9a-f]{64}$/.test(findingId)) {
+    throw new Error(
+      `invalid args \`findingId\` for command \`${command}\`: expected 64 lowercase hex digits`,
+    );
+  }
+  return { projectId, findingId };
+}
 
 function requireNarrativeMaintenanceAttentionSetPayload(
   args: CommandArgs,
@@ -3435,6 +3628,87 @@ function requireSafeInteger(
   if (!Number.isSafeInteger(value)) {
     throw new Error(
       `invalid args \`${key}\` for command \`${command}\`: expected a safe integer`,
+    );
+  }
+  return value;
+}
+
+/**
+ * 契約の空白の符号位置（src/features/narrative-semantic-core/contracts/
+ * contractString.ts と grimodex-core の contract_string と同じ 26 個）。
+ * electron/shared は src を実行時に import しないので写しを置き、試験で突き合わせる。
+ */
+const CONTRACT_WHITESPACE_CODE_POINTS: ReadonlySet<number> = new Set([
+  0x0009, 0x000a, 0x000b, 0x000c, 0x000d, 0x0020, 0x0085, 0x00a0, 0x1680,
+  0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008,
+  0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+]);
+
+/**
+ * 履歴の id の規則（grimodex-core の `valid_state_id` と同じ）。空でなく、両端に
+ * 契約の空白が無く、UTF-8 で 256 バイト以下で、Cc の制御文字と lone surrogate
+ * （Rust の文字列にできない）を含まない。
+ */
+function isValidStateId(value: string): boolean {
+  const characters = Array.from(value);
+  const isWhitespace = (character: string) =>
+    CONTRACT_WHITESPACE_CODE_POINTS.has(character.codePointAt(0) ?? -1);
+  return (
+    characters.some((character) => !isWhitespace(character)) &&
+    !isWhitespace(characters[0]) &&
+    !isWhitespace(characters[characters.length - 1]) &&
+    new TextEncoder().encode(value).length <= 256 &&
+    !/[\p{Cc}\p{Cs}]/u.test(value)
+  );
+}
+
+function requireStateId(args: CommandArgs, key: string, cmd: string): string {
+  const value = requireString(args, key, cmd);
+  if (!isValidStateId(value)) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${cmd}\`: expected a valid state id`,
+    );
+  }
+  return value;
+}
+
+/** 範囲内の安全な整数だけを受け、丸めない（0・範囲外・小数・文字列は拒否）。 */
+function requireIntegerInRange(
+  args: CommandArgs,
+  key: string,
+  min: number,
+  max: number,
+  cmd: string,
+): number {
+  const value = args[key];
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${cmd}\`: expected an integer from ${min} to ${max}`,
+    );
+  }
+  return value;
+}
+
+/** null、または UTF-8 で maxBytes 以下の文字列。キーの欠落は拒否する。 */
+function requireNullableUtf8String(
+  args: CommandArgs,
+  key: string,
+  maxBytes: number,
+  cmd: string,
+): string | null {
+  const value = requirePresent(args, key, cmd);
+  if (value === null) return null;
+  if (
+    typeof value !== "string" ||
+    new TextEncoder().encode(value).length > maxBytes
+  ) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${cmd}\`: expected null or a string of at most ${maxBytes} UTF-8 bytes`,
     );
   }
   return value;
@@ -10715,6 +10989,23 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  // 年表の出来事の取り込み記録と今の出来事の比較（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
+  // 読み取りだけ。projectId・eventId は、履歴の id と同じ規則（requireStateId）で main が検査し、
+  // 空白・制御文字・lone surrogate・256 バイト超を Native へ渡す前に拒む。
+  chronicle_event_record_comparison: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.chronicleEventRecordComparison,
+          "chronicleEventRecordComparison",
+        )(
+          // 識別子の検査は、履歴の id の規則と同じものを意図して共有する。
+          requireStateId(a, "projectId", "chronicle_event_record_comparison"),
+          requireStateId(a, "eventId", "chronicle_event_record_comparison"),
+        ),
+      ),
+  },
   event_set_participants: {
     run: async (b, a) =>
       parseWire(
@@ -11531,6 +11822,43 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           excludeIds,
           requireString(a, "matcherKey", "codex_match_text"),
         ),
+      );
+    },
+  },
+  // 履歴の一覧（DR-M3-68、I2）。読み取りだけ。画面からは呼ばない（製品未接続）。
+  // 引数を先に検査してから、version skew を requireNapiMethod で明示エラーにする。
+  codex_state_history_list: {
+    run: async (b, a) => {
+      const projectId = requireStateId(
+        a,
+        "projectId",
+        "codex_state_history_list",
+      );
+      const entryId = requireStateId(a, "entryId", "codex_state_history_list");
+      const includeDeleted = requireBoolean(
+        a,
+        "includeDeleted",
+        "codex_state_history_list",
+      );
+      const limit = requireIntegerInRange(
+        a,
+        "limit",
+        1,
+        100,
+        "codex_state_history_list",
+      );
+      const cursor = requireNullableUtf8String(
+        a,
+        "cursor",
+        4096,
+        "codex_state_history_list",
+      );
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.codexStateHistoryList,
+          "codexStateHistoryList",
+        )(projectId, entryId, includeDeleted, limit, cursor),
       );
     },
   },
@@ -13389,6 +13717,38 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
             "narrative_extraction_redo_commit",
           ),
         ),
+      ),
+  },
+  // Structure health: author decision
+  narrative_structure_health_decide: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeStructureHealthDecide,
+          "narrativeStructureHealthDecide",
+        )(requireStructureHealthDecidePayload(a)),
+      ),
+  },
+  /** unrecordedCount：読める項目が2つ以上ある表記のうち、まだ有効な注意の記録が無いものの数。読み取りの時に数え、保存しない。注意の一覧（findings）の件数とは別。 */
+  narrative_structure_health_list: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeStructureHealthList,
+          "narrativeStructureHealthList",
+        )(requireStructureHealthListPayload(a)),
+      ),
+  },
+  narrative_structure_health_detail: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeStructureHealthDetail,
+          "narrativeStructureHealthDetail",
+        )(requireStructureHealthDetailPayload(a)),
       ),
   },
   // Gate C2-T1: Attention typed writer / Maintenance Inbox read model

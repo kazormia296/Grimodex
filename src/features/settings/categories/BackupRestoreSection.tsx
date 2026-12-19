@@ -5,6 +5,7 @@ import { RotateCcw } from "lucide-react";
 import { isPanelWindowsStillOpenError } from "@/../electron/shared/panelWorkspaceSwitchError";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { debugLog, errorDetail } from "@/lib/debugLog";
+import { isUnsettledSaveError } from "@/lib/tauri";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import { listBackups, type BackupInfo } from "../backupApi";
 import {
@@ -100,6 +101,12 @@ export function BackupRestoreSection() {
       // DB を丸ごと差し替えたので全フロント状態を捨てて作り直す。
       void reloadRendererAfterReleasingGpuSurfaces();
     } catch (err) {
+      setRestoringFile(null);
+      setConfirmFile(null);
+      if (isUnsettledSaveError(err, "restore_backup")) {
+        toast.error(t("workspace.restoreBlockedBySave"));
+        return;
+      }
       debugLog.error("backup-restore", "restore failed", errorDetail(err));
       const title = isPanelWindowsStillOpenError(err)
         ? t("workspace.restoreBlockedByPanelWindow")
@@ -112,8 +119,6 @@ export function BackupRestoreSection() {
       } else {
         toast.error(title);
       }
-      setRestoringFile(null);
-      setConfirmFile(null);
       // Native authorityの公開後またはforensic recoveryへの移行後は、旧renderer
       // identityを再開せずbootstrap open_workspaceへ戻す。それ以外の事前失敗だけが
       // 旧セッションを継続できる。

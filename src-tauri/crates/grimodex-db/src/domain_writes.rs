@@ -3157,6 +3157,22 @@ macro_rules! live_scene_path_cte {
     };
 }
 
+pub(crate) fn is_live_scene(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        concat!(
+            live_scene_path_cte!("node.id = walk.parent_id AND node.node_type = 'folder'"),
+            "SELECT EXISTS (SELECT 1 FROM walk WHERE id = ?1 AND node_type = 'scene')
+                AND EXISTS (SELECT 1 FROM walk WHERE parent_id IS NULL AND path_live)"
+        ),
+        params![scene_id, project_id],
+        |row| row.get(0),
+    )
+}
+
 fn check_scene_beats_target(
     conn: &rusqlite::Connection,
     payload: &TreeNodePatchPayload,

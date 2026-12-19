@@ -53,6 +53,7 @@ interface ActionTarget {
   readonly snapshot: NarrativeCorpusSnapshot;
   readonly anchorsByDocumentRef: ReadonlyMap<string, readonly string[]>;
   readonly requiresDuplicateChoice: boolean;
+  readonly hasExistingEventsCatalog: boolean;
 }
 
 interface StaleTarget {
@@ -162,7 +163,9 @@ function failure(
     retry:
       unknown ||
       code === "NEX_PROPOSAL_REVISION_CONFLICT" ||
-      code === "NEX_PROPOSAL_REVISION_MISMATCH"
+      code === "NEX_PROPOSAL_REVISION_MISMATCH" ||
+      code === "NEX_CHRONICLE_EXISTING_EVENT_INVALID" ||
+      code === "NEX_CHRONICLE_DIFFERENT_EVENT_INVALID"
         ? "reload"
         : evidenceChanged
           ? "reextract-or-reject"
@@ -316,9 +319,11 @@ export async function getChronicleProposalActionTarget(
     const planned = plan?.planned?.find(
       (row, index) => plannedProposalKey(row, index) === proposal.proposalKey,
     );
-    const snapshot = inlineArtifact<{
+    const snapshotArtifact = inlineArtifact<{
       readonly snapshot: NarrativeCorpusSnapshot;
-    }>(bundle, kinds.snapshot)?.snapshot;
+      readonly existingEventsCatalog?: { readonly kind: string };
+    }>(bundle, kinds.snapshot);
+    const snapshot = snapshotArtifact?.snapshot;
     const evidence = inlineArtifact<{
       readonly anchors: readonly ResolvedEvidenceAnchor[];
     }>(bundle, kinds.resolvedEvidence);
@@ -354,6 +359,9 @@ export async function getChronicleProposalActionTarget(
         payload,
         snapshot,
         anchorsByDocumentRef,
+        hasExistingEventsCatalog:
+          snapshotArtifact?.existingEventsCatalog?.kind ===
+          "chronicle.existing-events-catalog@1",
         requiresDuplicateChoice:
           planned.match.status === "probable-duplicate" ||
           planned.proposal.title !== payload.title,
@@ -370,15 +378,46 @@ export async function getChronicleProposalActionTarget(
   }
 }
 
+interface Resolution {
+  readonly kind: "resolve";
+  readonly origin: DuplicateReview["origin"] | "candidates";
+  readonly choice: ProbableDuplicateChoice;
+  readonly candidateEventIds: readonly string[];
+  readonly existingEventId?: string;
+}
+
 type Action =
   | { readonly kind: "approve" }
   | { readonly kind: "retry-apply" }
   | { readonly kind: "decide"; readonly decision: "rejected" | "held" }
-  | {
-      readonly kind: "resolve";
-      readonly origin: DuplicateReview["origin"];
-      readonly choice: ProbableDuplicateChoice;
-    };
+  | Resolution;
+
+function validCandidates(action: Resolution): boolean {
+  const { candidateEventIds: ids, existingEventId, origin, choice } = action;
+  if (origin === "candidates") {
+    if (ids.length === 0) return false;
+    if (choice === "skip-as-same" && existingEventId === undefined)
+      return false;
+  }
+  return (
+    ids.length <= 3 &&
+    ids.every((id) => typeof id === "string" && id.length > 0) &&
+    new Set(ids).size === ids.length &&
+    (existingEventId === undefined || ids.includes(existingEventId))
+  );
+}
+
+function duplicateDecision(action: Resolution, target: ActionTarget) {
+  const { choice, candidateEventIds, existingEventId } = action;
+  const answer = { probableDuplicateChoice: choice };
+  // Legacy runs reject the entire decision if either ID key is present.
+  if (!target.hasExistingEventsCatalog) return answer;
+  if (choice === "create-as-new" && candidateEventIds.length > 0)
+    return { ...answer, differentEventIds: candidateEventIds };
+  if (choice === "skip-as-same" && existingEventId !== undefined)
+    return { ...answer, existingEventId };
+  return answer;
+}
 
 export function approveAndApplyChronicleProposal(
   ref: ChronicleProposalActionRef,
@@ -400,11 +439,30 @@ export function retryChronicleProposalApply(ref: ChronicleProposalActionRef) {
 export function resolveChronicleProposalDuplicate(
   review: DuplicateReview,
   choice: ProbableDuplicateChoice,
+  candidateEventIds: readonly string[] = [],
+  existingEventId?: string,
 ) {
   return runAction(review.ref, {
     kind: "resolve",
     origin: review.origin,
     choice,
+    candidateEventIds: [...candidateEventIds],
+    existingEventId,
+  });
+}
+
+export function resolveChronicleProposalCandidates(
+  ref: ChronicleProposalActionRef,
+  choice: ProbableDuplicateChoice,
+  candidateEventIds: readonly string[],
+  existingEventId?: string,
+) {
+  return runAction(ref, {
+    kind: "resolve",
+    origin: "candidates",
+    choice,
+    candidateEventIds: [...candidateEventIds],
+    existingEventId,
   });
 }
 
@@ -412,6 +470,8 @@ async function runAction(
   ref: ChronicleProposalActionRef,
   action: Action,
 ): Promise<ChronicleProposalActionResult> {
+  if (action.kind === "resolve" && !validCandidates(action))
+    return { kind: "stale", ref };
   const authority = captureMutationAuthority(
     ref.projectId,
     getCurrentProjectId,
@@ -459,9 +519,8 @@ async function actOnTarget(
   const choice = action.kind === "resolve" ? action.choice : undefined;
   if (
     action.kind === "resolve" &&
-    (action.origin === "apply"
-      ? !approvalRecorded
-      : !target.requiresDuplicateChoice)
+    ((action.origin === "apply" && !approvalRecorded) ||
+      (action.origin === "review" && !target.requiresDuplicateChoice))
   ) {
     return { kind: "stale", ref };
   }
@@ -544,7 +603,9 @@ async function actOnTarget(
       proposalId: ref.proposalId,
       revisionId: ref.revisionId,
       decision,
-      ...(choice ? { decisionJson: { probableDuplicateChoice: choice } } : {}),
+      ...(action.kind === "resolve"
+        ? { decisionJson: duplicateDecision(action, target) }
+        : {}),
     });
   } catch (error) {
     if (nativeCode(error) === "NEX_PROPOSAL_ALREADY_APPLIED")

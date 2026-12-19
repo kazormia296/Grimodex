@@ -83,6 +83,10 @@ vi.mock("./api", () => ({
   listCodexEntriesByMessageId: vi.fn(() => Promise.resolve([])),
 }));
 
+vi.mock("sonner", () => ({
+  toast: { error: vi.fn() },
+}));
+
 vi.mock("./search", () => ({
   searchCodexEntries: vi.fn(() => Promise.resolve([])),
 }));
@@ -95,9 +99,24 @@ vi.mock("./typeApi", () => ({
   listCodexTypes: vi.fn(() => Promise.resolve([])),
 }));
 
-import { listCodexEntries, updateCodexEntry } from "./api";
+import {
+  createCodexEntry,
+  listCodexEntries,
+  listCodexMatchTargets,
+  updateCodexEntry,
+} from "./api";
+import type { CodexMatchRow } from "./api";
+import { toast } from "sonner";
+import i18next from "i18next";
+import {
+  getLoadedProjectId,
+  publishCurrentProjectId,
+} from "@/application/project/currentProjectAuthority";
 const mockListCodexEntries = vi.mocked(listCodexEntries);
 const mockUpdateCodexEntry = vi.mocked(updateCodexEntry);
+const mockCreateCodexEntry = vi.mocked(createCodexEntry);
+const mockListCodexMatchTargets = vi.mocked(listCodexMatchTargets);
+const mockToastError = vi.mocked(toast.error);
 
 const mockEntries: CodexEntryWriteResult[] = [
   {
@@ -778,6 +797,236 @@ describe("CodexManagementPanel", () => {
       await waitFor(() =>
         expect(screen.getByTestId("codex-detail-content")).toBeInTheDocument(),
       );
+    });
+
+    it("serializes double clicks and numbers from rows after the first create", async () => {
+      const user = userEvent.setup();
+      const rows: CodexMatchRow[] = [];
+      let releaseFirstCreate: (() => void) | undefined;
+      let firstCreatedEntry: CodexEntryWriteResult | undefined;
+      let secondCreatedEntry: CodexEntryWriteResult | undefined;
+      const firstCreatePending = new Promise<CodexEntryWriteResult>(
+        (resolve) => {
+          releaseFirstCreate = () =>
+            resolve(firstCreatedEntry ?? mockEntries[0]);
+        },
+      );
+      const requireWriteString = (
+        value: string | undefined,
+        field: string,
+      ): string => {
+        if (typeof value !== "string") {
+          throw new Error(`createCodexEntry received no ${field}`);
+        }
+        return value;
+      };
+      const rowFromWrite = (
+        write: Parameters<typeof createCodexEntry>[0],
+      ): CodexMatchRow => ({
+        id: write.id,
+        name: requireWriteString(write.name, "name"),
+        type: requireWriteString(write.type, "type"),
+        aliases: write.aliases ?? "[]",
+        excludedAliases: write.excludedAliases ?? "[]",
+      });
+      const resultFromWrite = (
+        write: Parameters<typeof createCodexEntry>[0],
+      ): CodexEntryWriteResult => {
+        const result = {
+          ...mockEntries[0],
+          id: write.id,
+          projectId: write.projectId,
+          type: write.type,
+          name: write.name,
+        } as CodexEntryWriteResult;
+        Object.defineProperty(result, "__writeReceipt", {
+          value: mockEntries[0].__writeReceipt,
+          configurable: true,
+        });
+        return result;
+      };
+
+      mockListCodexEntries.mockResolvedValue([]);
+      mockListCodexMatchTargets.mockImplementation(async () => rows);
+      mockCreateCodexEntry
+        .mockImplementationOnce((write) => {
+          firstCreatedEntry = resultFromWrite(write);
+          return firstCreatePending.then((entry) => {
+            rows.push(rowFromWrite(write));
+            return entry;
+          });
+        })
+        .mockImplementation(async (write) => {
+          secondCreatedEntry = resultFromWrite(write);
+          rows.push(rowFromWrite(write));
+          return secondCreatedEntry;
+        });
+
+      try {
+        render(<CodexManagementPanel />);
+        await waitFor(() =>
+          expect(
+            screen.getByTestId("codex-new-entry-button"),
+          ).toBeInTheDocument(),
+        );
+
+        const button = screen.getByTestId("codex-new-entry-button");
+        await user.click(button);
+        await waitFor(() =>
+          expect(mockCreateCodexEntry).toHaveBeenCalledTimes(1),
+        );
+        await user.click(button);
+
+        expect(mockCreateCodexEntry).toHaveBeenCalledTimes(1);
+
+        releaseFirstCreate?.();
+        await waitFor(() =>
+          expect(mockCreateCodexEntry).toHaveBeenCalledTimes(2),
+        );
+        expect(mockCreateCodexEntry.mock.calls[1]?.[0].name).toBe("Untitled 2");
+      } finally {
+        releaseFirstCreate?.();
+        if (secondCreatedEntry) {
+          await waitFor(() =>
+            expect(useCodexStore.getState().selectedEntry?.id).toBe(
+              secondCreatedEntry?.id,
+            ),
+          ).catch(() => undefined);
+        }
+        mockListCodexMatchTargets.mockReset();
+        mockListCodexMatchTargets.mockResolvedValue([]);
+        mockCreateCodexEntry.mockReset();
+        mockCreateCodexEntry.mockResolvedValue(mockEntries[0]);
+      }
+    });
+
+    it("uses rows returned from the fresh match target read", async () => {
+      const user = userEvent.setup();
+      mockListCodexEntries.mockResolvedValue([]);
+      mockCreateCodexEntry.mockResolvedValue(mockEntries[0]);
+      render(<CodexManagementPanel />);
+      await waitFor(() =>
+        expect(
+          screen.getByTestId("codex-new-entry-button"),
+        ).toBeInTheDocument(),
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("codex-empty-state")).toBeInTheDocument(),
+      );
+
+      mockListCodexMatchTargets.mockResolvedValueOnce([
+        {
+          id: "existing-untitled",
+          name: "Untitled",
+          type: "lore",
+          aliases: "[]",
+          excludedAliases: "[]",
+        },
+      ]);
+      try {
+        await user.click(screen.getByTestId("codex-new-entry-button"));
+        await waitFor(() =>
+          expect(mockCreateCodexEntry).toHaveBeenCalledTimes(1),
+        );
+        expect(mockCreateCodexEntry.mock.calls[0]?.[0].name).toBe("Untitled 2");
+      } finally {
+        mockListCodexMatchTargets.mockReset();
+        mockListCodexMatchTargets.mockResolvedValue([]);
+        mockCreateCodexEntry.mockReset();
+        mockCreateCodexEntry.mockResolvedValue(mockEntries[0]);
+      }
+    });
+
+    it("shows an error and does not create when the fresh read rejects", async () => {
+      const user = userEvent.setup();
+      mockListCodexEntries.mockResolvedValue([]);
+      render(<CodexManagementPanel />);
+      await waitFor(() =>
+        expect(
+          screen.getByTestId("codex-new-entry-button"),
+        ).toBeInTheDocument(),
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("codex-empty-state")).toBeInTheDocument(),
+      );
+
+      mockListCodexMatchTargets.mockRejectedValueOnce(
+        new Error("match target read failed"),
+      );
+      try {
+        await user.click(screen.getByTestId("codex-new-entry-button"));
+        await waitFor(() =>
+          expect(mockToastError).toHaveBeenCalledWith(
+            i18next.t("codex.store.createFailed"),
+          ),
+        );
+        expect(mockCreateCodexEntry).not.toHaveBeenCalled();
+      } finally {
+        mockListCodexMatchTargets.mockReset();
+        mockListCodexMatchTargets.mockResolvedValue([]);
+        mockCreateCodexEntry.mockReset();
+        mockCreateCodexEntry.mockResolvedValue(mockEntries[0]);
+      }
+    });
+
+    it("keeps the queue moving after a failed create", async () => {
+      const user = userEvent.setup();
+      mockListCodexEntries.mockResolvedValue([]);
+      mockCreateCodexEntry
+        .mockRejectedValueOnce(new Error("create failed"))
+        .mockResolvedValueOnce(mockEntries[0]);
+      render(<CodexManagementPanel />);
+      await waitFor(() =>
+        expect(screen.getByTestId("codex-empty-state")).toBeInTheDocument(),
+      );
+
+      const button = screen.getByTestId("codex-new-entry-button");
+      try {
+        await user.click(button);
+        await waitFor(() =>
+          expect(mockCreateCodexEntry).toHaveBeenCalledTimes(1),
+        );
+        await user.click(button);
+        await waitFor(() =>
+          expect(mockCreateCodexEntry).toHaveBeenCalledTimes(2),
+        );
+        expect(mockCreateCodexEntry.mock.calls[1]?.[0].name).toBe("Untitled");
+      } finally {
+        mockCreateCodexEntry.mockReset();
+        mockCreateCodexEntry.mockResolvedValue(mockEntries[0]);
+      }
+    });
+
+    it("does not create into another project when the project changes during the read", async () => {
+      const user = userEvent.setup();
+      const previousProjectId = getLoadedProjectId();
+      mockListCodexEntries.mockResolvedValue([]);
+      let readStarted = false;
+      let finishRead: (rows: CodexMatchRow[]) => void = () => undefined;
+      const pendingRead = new Promise<CodexMatchRow[]>((resolve) => {
+        finishRead = resolve;
+      });
+      render(<CodexManagementPanel />);
+      await waitFor(() =>
+        expect(screen.getByTestId("codex-empty-state")).toBeInTheDocument(),
+      );
+      mockListCodexMatchTargets.mockImplementationOnce(() => {
+        readStarted = true;
+        return pendingRead;
+      });
+      try {
+        await user.click(screen.getByTestId("codex-new-entry-button"));
+        await waitFor(() => expect(readStarted).toBe(true));
+        publishCurrentProjectId("another-project");
+        finishRead([]);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(mockCreateCodexEntry).not.toHaveBeenCalled();
+      } finally {
+        finishRead([]);
+        publishCurrentProjectId(previousProjectId);
+        mockCreateCodexEntry.mockReset();
+        mockCreateCodexEntry.mockResolvedValue(mockEntries[0]);
+      }
     });
   });
 

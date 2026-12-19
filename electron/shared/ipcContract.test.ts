@@ -4,6 +4,7 @@
  */
 import { readFileSync } from "node:fs";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import { CONTRACT_WHITESPACE_CODE_POINTS } from "../../src/features/narrative-semantic-core/contracts/contractString.js";
 import type {
   AGENT_RUN_RESUME_COMMANDS,
   AgentRunResumeResponses,
@@ -413,6 +414,14 @@ function fakeBackend(overrides: Partial<NapiBackendLike> = {}): {
       Promise.resolve(
         '[{"entryId":"c1","entryName":"太郎","entryType":"character","from":0,"to":2}]',
       ),
+    ) as never,
+    chronicleEventRecordComparison: record(
+      "chronicleEventRecordComparison",
+      Promise.resolve("null"),
+    ) as never,
+    codexStateHistoryList: record(
+      "codexStateHistoryList",
+      Promise.resolve('{"items":[],"nextCursor":null}'),
     ) as never,
     extractCodexCandidates: record(
       "extractCodexCandidates",
@@ -2616,7 +2625,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     },
   );
 
-  it("取り込み済み提案の再承認は最大4096件を受け付ける", async () => {
+  it("取り込み済み提案の再承認は最大200件を受け付ける", async () => {
     const method = vi
       .fn()
       .mockResolvedValue(
@@ -2627,7 +2636,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     });
     const payload = {
       projectId: "p1",
-      targets: Array.from({ length: 4096 }, (_, index) => ({
+      targets: Array.from({ length: 200 }, (_, index) => ({
         proposalId: `p${index}`,
         revisionId: `v${index}`,
       })),
@@ -2642,14 +2651,14 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(method).toHaveBeenCalledExactlyOnceWith(payload);
   });
 
-  it("取り込み済み提案の再承認は4096件を超えるpayloadをN-APIへ渡さない", async () => {
+  it("取り込み済み提案の再承認は200件を超えるpayloadをN-APIへ渡さない", async () => {
     const method = vi.fn();
     const { backend } = fakeBackend({
       narrativeExtractionReapproveAppliedProposals: method,
     });
     const payload = {
       projectId: "p1",
-      targets: Array.from({ length: 4097 }, (_, index) => ({
+      targets: Array.from({ length: 201 }, (_, index) => ({
         proposalId: `p${index}`,
         revisionId: `v${index}`,
       })),
@@ -8056,6 +8065,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "chat_session_delete",
       "chat_session_rename",
       "chronicle_bulk_mutate",
+      "chronicle_event_record_comparison",
       "codex_create",
       "codex_delete",
       "codex_index_entry",
@@ -8067,6 +8077,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "codex_rename_apply",
       "codex_rename_undo",
       "codex_semantic_search",
+      "codex_state_history_list",
       "codex_update",
       "db_execute",
       "db_execute_batch",
@@ -8201,6 +8212,9 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "narrative_scene_scope_update",
       "narrative_scope_project_default_read",
       "narrative_scope_project_default_update",
+      "narrative_structure_health_decide",
+      "narrative_structure_health_detail",
+      "narrative_structure_health_list",
       "nir1_change_review_read",
       "nir1_entity_relation_approved_codex_filter",
       "nir1_entity_relation_revision_create",
@@ -9219,6 +9233,222 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(calls).toEqual([
       { method: "codexMatchText", args: ["太郎は走った", ["c2"], "m1"] },
     ]);
+  });
+
+  const stateHistoryArgs = (overrides: Record<string, unknown> = {}) => ({
+    projectId: "p1",
+    entryId: "c1",
+    includeDeleted: false,
+    limit: 10,
+    cursor: null,
+    ...overrides,
+  });
+
+  it("codex_state_history_list は正しい引数を写像し、戻りを parse して返す（DR-M3-68）", async () => {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      "codex_state_history_list",
+      stateHistoryArgs({ limit: 100, cursor: "a".repeat(4096) }),
+      { backend, shell: noShell },
+    );
+    expect(env).toEqual({ ok: true, value: { items: [], nextCursor: null } });
+    expect(calls).toEqual([
+      {
+        method: "codexStateHistoryList",
+        args: ["p1", "c1", false, 100, "a".repeat(4096)],
+      },
+    ]);
+  });
+
+  it("codex_state_history_list は limit・cursor・includeDeleted の不正を native へ渡さず拒否する（丸めない）", async () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["limit 0", { limit: 0 }],
+      ["limit 101", { limit: 101 }],
+      ["limit 1.5", { limit: 1.5 }],
+      ['limit "5"', { limit: "5" }],
+      ["limit null", { limit: null }],
+      ["limit missing", { limit: undefined }],
+      ["cursor 4097 bytes", { cursor: "a".repeat(4097) }],
+      ["cursor 4098 bytes (multibyte)", { cursor: "あ".repeat(1366) }],
+      ["cursor number", { cursor: 5 }],
+      ["cursor missing", { cursor: undefined }],
+      ['includeDeleted "false"', { includeDeleted: "false" }],
+      ["includeDeleted missing", { includeDeleted: undefined }],
+    ];
+    for (const [label, overrides] of cases) {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "codex_state_history_list",
+        stateHistoryArgs(overrides),
+        { backend, shell: noShell },
+      );
+      expect(env, label).toMatchObject({ ok: false });
+      expect(calls, label).toEqual([]);
+    }
+  });
+
+  it("codex_state_history_list の id は valid_state_id と同じ入力で同じ結果になる（DR-M3-68）", async () => {
+    const accepted = ["a", "a b", "​", "a".repeat(256), "あ".repeat(85)];
+    const rejected = [
+      "",
+      " a",
+      "a ",
+      "a\u0001",
+      "あ".repeat(86),
+      "a".repeat(257),
+      "　a",
+      "a　",
+      "\ud800",
+    ];
+    for (const id of [...accepted, ...rejected]) {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "codex_state_history_list",
+        stateHistoryArgs({ projectId: id, entryId: id }),
+        { backend, shell: noShell },
+      );
+      const label = JSON.stringify(id);
+      if (accepted.includes(id)) {
+        expect(env, label).toMatchObject({ ok: true });
+        expect(calls, label).toHaveLength(1);
+      } else {
+        expect(env, label).toMatchObject({ ok: false });
+        expect(calls, label).toEqual([]);
+      }
+    }
+  });
+
+  it("codex_state_history_list は契約の空白の全 26 符号位置を、単独・先頭・末尾で拒否する（src の一覧と突き合わせる）", async () => {
+    for (const codePoint of CONTRACT_WHITESPACE_CODE_POINTS) {
+      const whitespace = String.fromCodePoint(codePoint);
+      const label = `U+${codePoint.toString(16).toUpperCase().padStart(4, "0")}`;
+      for (const id of [whitespace, `${whitespace}c`, `c${whitespace}`]) {
+        const { backend, calls } = fakeBackend();
+        const env = await dispatchInvoke(
+          "codex_state_history_list",
+          stateHistoryArgs({ entryId: id }),
+          { backend, shell: noShell },
+        );
+        expect(env, `${label} ${JSON.stringify(id)}`).toMatchObject({
+          ok: false,
+        });
+        expect(calls, label).toEqual([]);
+      }
+      // 内側の空白は有効なデータ。ただし Cc（U+0009〜U+000D・U+0085）は制御文字として拒否する。
+      const { backend, calls } = fakeBackend();
+      const inner = await dispatchInvoke(
+        "codex_state_history_list",
+        stateHistoryArgs({ entryId: `c${whitespace}c` }),
+        { backend, shell: noShell },
+      );
+      const isControl = /\p{Cc}/u.test(whitespace);
+      expect(inner.ok, `${label} inner`).toBe(!isControl);
+      expect(calls, `${label} inner`).toHaveLength(isControl ? 0 : 1);
+    }
+  });
+
+  it("codex_state_history_list reports native backend version skew explicitly", async () => {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      "codex_state_history_list",
+      stateHistoryArgs(),
+      {
+        backend: { ...backend, codexStateHistoryList: undefined },
+        shell: noShell,
+      },
+    );
+    expect(env).toMatchObject({
+      ok: false,
+      error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method codexStateHistoryList`,
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it("chronicle_event_record_comparison は projectId・eventId を写像し、null を parse して返す（DR-SRA1-S6-9）", async () => {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      "chronicle_event_record_comparison",
+      { projectId: "p1", eventId: "e1" },
+      { backend, shell: noShell },
+    );
+    expect(env).toEqual({ ok: true, value: null });
+    expect(calls).toEqual([
+      {
+        method: "chronicleEventRecordComparison",
+        args: ["p1", "e1"],
+      },
+    ]);
+  });
+
+  it("chronicle_event_record_comparison は空や欠けた projectId・eventId を native へ渡さず拒否する", async () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["projectId empty", { projectId: "", eventId: "e1" }],
+      ["eventId empty", { projectId: "p1", eventId: "" }],
+      ["projectId missing", { eventId: "e1" }],
+      ["eventId number", { projectId: "p1", eventId: 5 }],
+    ];
+    for (const [label, args] of cases) {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "chronicle_event_record_comparison",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(env, label).toMatchObject({ ok: false });
+      expect(calls, label).toEqual([]);
+    }
+  });
+
+  it("chronicle_event_record_comparison は履歴の id の規則に合わない projectId・eventId を native へ渡さず拒否する", async () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["projectId leading space", { projectId: " p1", eventId: "e1" }],
+      ["projectId trailing space", { projectId: "p1 ", eventId: "e1" }],
+      ["eventId only whitespace", { projectId: "p1", eventId: "   " }],
+      ["eventId control character", { projectId: "p1", eventId: "e1\u0007" }],
+      ["projectId lone surrogate", { projectId: "\uD800", eventId: "e1" }],
+      ["eventId over 256 bytes", { projectId: "p1", eventId: "e".repeat(257) }],
+    ];
+    for (const [label, args] of cases) {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "chronicle_event_record_comparison",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(env, label).toMatchObject({ ok: false });
+      expect(calls, label).toEqual([]);
+    }
+  });
+
+  it("chronicle_event_record_comparison は 256 バイトちょうどの eventId を通す", async () => {
+    const { backend, calls } = fakeBackend();
+    const eventId = "e".repeat(256);
+    const env = await dispatchInvoke(
+      "chronicle_event_record_comparison",
+      { projectId: "p1", eventId },
+      { backend, shell: noShell },
+    );
+    expect(env).toEqual({ ok: true, value: null });
+    expect(calls).toEqual([
+      { method: "chronicleEventRecordComparison", args: ["p1", eventId] },
+    ]);
+  });
+
+  it("chronicle_event_record_comparison reports native backend version skew explicitly", async () => {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      "chronicle_event_record_comparison",
+      { projectId: "p1", eventId: "e1" },
+      {
+        backend: { ...backend, chronicleEventRecordComparison: undefined },
+        shell: noShell,
+      },
+    );
+    expect(env).toMatchObject({
+      ok: false,
+      error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method chronicleEventRecordComparison`,
+    });
+    expect(calls).toEqual([]);
   });
 
   it("extract_codex_candidates は projectId + minCount を写像し候補を parse する", async () => {
@@ -15251,5 +15481,413 @@ describe("resolveRequiredAiKeyAndSettings is shared, not copied (MP-3b, DR-MP3-1
       resolveRequiredAiKeyAndSettings(backend, {}, { backend, shell: {} }, "c"),
     ).rejects.toThrow("IPC_SECRETS_UNAVAILABLE");
     expect(settingsReads).toHaveLength(1);
+  });
+});
+
+describe("narrative_structure_health_decide の契約（A4・A6）", () => {
+  const valid = {
+    origin: "human",
+    authorityRoute: "human-direct",
+    projectId: "project-a",
+    findingId: "a".repeat(64),
+    expectedVersion: 3,
+    expectedLineage: "lineage-a",
+    decision: "confirm",
+  };
+
+  it("Native へは判断の 6 項目だけを渡す", async () => {
+    const decide = vi.fn(async () => JSON.stringify({ outcome: "stale" }));
+    const backend = {
+      narrativeStructureHealthDecide: decide,
+    } as unknown as NapiBackendLike;
+    await expect(
+      NAPI_COMMANDS.narrative_structure_health_decide.run(
+        backend,
+        { payload: valid },
+        {} as never,
+      ),
+    ).resolves.toEqual({ outcome: "stale" });
+    expect(decide).toHaveBeenCalledWith({
+      projectId: "project-a",
+      findingId: "a".repeat(64),
+      expectedVersion: 3,
+      expectedLineage: "lineage-a",
+      decision: "confirm",
+    });
+  });
+
+  it("snooze は未来の期限（正の安全な整数）を渡す", async () => {
+    const decide = vi.fn(async () =>
+      JSON.stringify({ outcome: "applied", version: 4 }),
+    );
+    const backend = {
+      narrativeStructureHealthDecide: decide,
+    } as unknown as NapiBackendLike;
+    await expect(
+      NAPI_COMMANDS.narrative_structure_health_decide.run(
+        backend,
+        { payload: { ...valid, decision: "snooze", untilMs: 1_000 } },
+        {} as never,
+      ),
+    ).resolves.toEqual({ outcome: "applied", version: 4 });
+    expect(decide).toHaveBeenCalledWith(
+      expect.objectContaining({ decision: "snooze", untilMs: 1_000 }),
+    );
+  });
+
+  it("人の経路以外と、形の違う payload は拒み、Native を呼ばない", async () => {
+    const decide = vi.fn(async () => "{}");
+    const backend = {
+      narrativeStructureHealthDecide: decide,
+    } as unknown as NapiBackendLike;
+    const refused: Array<[string, Record<string, unknown>, string]> = [
+      [
+        "ai origin",
+        { ...valid, origin: "ai-apply" },
+        "only human-direct writes are allowed",
+      ],
+      [
+        "route not human-direct",
+        { ...valid, authorityRoute: "" },
+        "only human-direct writes are allowed",
+      ],
+      ["unknown field", { ...valid, extra: 1 }, "unknown field"],
+      [
+        "uppercase finding id",
+        { ...valid, findingId: "A".repeat(64) },
+        "expected 64 lowercase hex digits",
+      ],
+      [
+        "short finding id",
+        { ...valid, findingId: "a".repeat(63) },
+        "expected 64 lowercase hex digits",
+      ],
+      [
+        "unknown decision",
+        { ...valid, decision: "delete" },
+        "expected snooze|confirm|dismiss|reopen",
+      ],
+      [
+        "negative version",
+        { ...valid, expectedVersion: -1 },
+        "expected a non-negative safe integer",
+      ],
+      [
+        "fractional version",
+        { ...valid, expectedVersion: 1.5 },
+        "expected a non-negative safe integer",
+      ],
+      [
+        "empty project",
+        { ...valid, projectId: "" },
+        "expected a non-empty string",
+      ],
+      [
+        "oversized lineage",
+        { ...valid, expectedLineage: "l".repeat(257) },
+        "invalid args `expectedLineage` for command `narrative_structure_health_decide`: too long",
+      ],
+      [
+        "project id over 256 bytes",
+        { ...valid, projectId: "a".repeat(257) },
+        "invalid args `projectId` for command `narrative_structure_health_decide`: too long",
+      ],
+      [
+        "project id over 256 bytes in UTF-8",
+        { ...valid, projectId: "あ".repeat(86) },
+        "invalid args `projectId` for command `narrative_structure_health_decide`: too long",
+      ],
+      [
+        "lineage over 256 bytes",
+        { ...valid, expectedLineage: "a".repeat(257) },
+        "invalid args `expectedLineage` for command `narrative_structure_health_decide`: too long",
+      ],
+      [
+        "lineage over 256 bytes in UTF-8",
+        { ...valid, expectedLineage: "あ".repeat(86) },
+        "invalid args `expectedLineage` for command `narrative_structure_health_decide`: too long",
+      ],
+      [
+        "confirm with a deadline",
+        { ...valid, untilMs: 1_000 },
+        "only snooze takes a deadline",
+      ],
+      [
+        "snooze without a deadline",
+        { ...valid, decision: "snooze" },
+        "expected a number",
+      ],
+      [
+        "snooze with zero",
+        { ...valid, decision: "snooze", untilMs: 0 },
+        "expected a positive safe integer",
+      ],
+      [
+        "snooze with a fraction",
+        { ...valid, decision: "snooze", untilMs: 1.5 },
+        "expected a safe integer",
+      ],
+      [
+        "snooze past the safe range",
+        { ...valid, decision: "snooze", untilMs: Number.MAX_SAFE_INTEGER + 1 },
+        "expected a safe integer",
+      ],
+    ];
+    for (const [name, payload, message] of refused) {
+      await expect(
+        NAPI_COMMANDS.narrative_structure_health_decide.run(
+          backend,
+          { payload },
+          {} as never,
+        ),
+        name,
+      ).rejects.toThrow(message);
+    }
+    expect(decide).not.toHaveBeenCalled();
+  });
+
+  it("256 バイトの projectId と expectedLineage を受け入れて Native に渡す", async () => {
+    const accepted = [
+      { ...valid, projectId: "a".repeat(256) },
+      { ...valid, projectId: `${"あ".repeat(85)}a` },
+      { ...valid, expectedLineage: `${"あ".repeat(85)}a` },
+    ];
+    for (const payload of accepted) {
+      const decide = vi.fn(async () => JSON.stringify({ outcome: "stale" }));
+      const backend = {
+        narrativeStructureHealthDecide: decide,
+      } as unknown as NapiBackendLike;
+      await expect(
+        NAPI_COMMANDS.narrative_structure_health_decide.run(
+          backend,
+          { payload },
+          {} as never,
+        ),
+      ).resolves.toEqual({ outcome: "stale" });
+      expect(decide).toHaveBeenCalledTimes(1);
+      expect(decide).toHaveBeenCalledWith({
+        projectId: payload.projectId,
+        findingId: valid.findingId,
+        expectedVersion: valid.expectedVersion,
+        expectedLineage: payload.expectedLineage,
+        decision: valid.decision,
+      });
+    }
+  });
+});
+
+describe("構造健全性の読み取り契約", () => {
+  it("一覧は許可したキーとlimit、カーソルの形を検査する", async () => {
+    const list = vi.fn(async () => JSON.stringify({ findings: [] }));
+    const backend = {
+      narrativeStructureHealthList: list,
+    } as unknown as NapiBackendLike;
+    const invalid: Array<[string, unknown, string]> = [
+      [
+        "unknown field",
+        { projectId: "project-a", limit: 50, extra: true },
+        "unknown field",
+      ],
+      [
+        "zero limit",
+        { projectId: "project-a", limit: 0 },
+        "expected an integer from 1 to 200",
+      ],
+      [
+        "large limit",
+        { projectId: "project-a", limit: 201 },
+        "expected an integer from 1 to 200",
+      ],
+      [
+        "fractional limit",
+        { projectId: "project-a", limit: 1.5 },
+        "expected a safe integer",
+      ],
+      [
+        "string limit",
+        { projectId: "project-a", limit: "50" },
+        "expected a number",
+      ],
+      [
+        "uppercase cursor",
+        { projectId: "project-a", limit: 50, after: "A".repeat(64) },
+        "expected 64 lowercase hex digits",
+      ],
+      [
+        "short cursor",
+        { projectId: "project-a", limit: 50, after: "a".repeat(63) },
+        "expected 64 lowercase hex digits",
+      ],
+      ["payload is null", null, "expected an object"],
+      ["payload is an array", [], "expected an object"],
+      [
+        "empty project id",
+        { projectId: "", limit: 50 },
+        "expected a non-empty string",
+      ],
+      ["number project id", { projectId: 1, limit: 50 }, "expected a string"],
+      [
+        "negative limit",
+        { projectId: "project-a", limit: -1 },
+        "expected an integer from 1 to 200",
+      ],
+      [
+        "NaN limit",
+        { projectId: "project-a", limit: Number.NaN },
+        "expected a number",
+      ],
+      [
+        "number cursor",
+        { projectId: "project-a", limit: 50, after: 1 },
+        "expected a string",
+      ],
+      [
+        "array cursor",
+        { projectId: "project-a", limit: 50, after: [] },
+        "expected a string",
+      ],
+      [
+        "cursor with a leading space",
+        { projectId: "project-a", limit: 50, after: ` ${"a".repeat(64)}` },
+        "expected 64 lowercase hex digits",
+      ],
+      [
+        "cursor with a trailing space",
+        { projectId: "project-a", limit: 50, after: `${"a".repeat(64)} ` },
+        "expected 64 lowercase hex digits",
+      ],
+      [
+        "cursor with a trailing newline",
+        { projectId: "project-a", limit: 50, after: `${"a".repeat(64)}\n` },
+        "expected 64 lowercase hex digits",
+      ],
+    ];
+    for (const [name, payload, message] of invalid) {
+      await expect(
+        NAPI_COMMANDS.narrative_structure_health_list.run(
+          backend,
+          { payload },
+          {} as never,
+        ),
+        name,
+      ).rejects.toThrow(message);
+    }
+    await expect(
+      NAPI_COMMANDS.narrative_structure_health_list.run(
+        backend,
+        {},
+        {} as never,
+      ),
+    ).rejects.toThrow("missing required key payload");
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it("一覧は有効な引数を一度だけNativeへ渡す", async () => {
+    const accepted = [
+      {
+        payload: { projectId: "project-a", limit: 1 },
+        native: { projectId: "project-a", limit: 1 },
+      },
+      {
+        payload: { projectId: "project-a", limit: 200, after: null },
+        native: { projectId: "project-a", limit: 200, after: null },
+      },
+      {
+        payload: {
+          projectId: "project-a",
+          limit: 50,
+          after: "b".repeat(64),
+        },
+        native: {
+          projectId: "project-a",
+          limit: 50,
+          after: "b".repeat(64),
+        },
+      },
+    ];
+    for (const { payload, native } of accepted) {
+      const list = vi.fn(async () => JSON.stringify({ findings: [] }));
+      const backend = {
+        narrativeStructureHealthList: list,
+      } as unknown as NapiBackendLike;
+      await expect(
+        NAPI_COMMANDS.narrative_structure_health_list.run(
+          backend,
+          { payload },
+          {} as never,
+        ),
+      ).resolves.toEqual({ findings: [] });
+      expect(list).toHaveBeenCalledTimes(1);
+      expect(list).toHaveBeenCalledWith(native);
+    }
+  });
+
+  it("詳細は許可したキーとfindingIdの形を検査する", async () => {
+    const detail = vi.fn(async () => "null");
+    const backend = {
+      narrativeStructureHealthDetail: detail,
+    } as unknown as NapiBackendLike;
+    const valid = { projectId: "project-a", findingId: "a".repeat(64) };
+    const invalid: Array<[string, unknown, string]> = [
+      ["unknown field", { ...valid, extra: true }, "unknown field"],
+      [
+        "uppercase finding id",
+        { ...valid, findingId: "A".repeat(64) },
+        "expected 64 lowercase hex digits",
+      ],
+      [
+        "short finding id",
+        { ...valid, findingId: "a".repeat(63) },
+        "expected 64 lowercase hex digits",
+      ],
+      ["payload is null", null, "expected an object"],
+      ["payload is an array", [], "expected an object"],
+      [
+        "empty project id",
+        { ...valid, projectId: "" },
+        "expected a non-empty string",
+      ],
+      ["number project id", { ...valid, projectId: 1 }, "expected a string"],
+      ["missing finding id", { projectId: "project-a" }, "expected a string"],
+      ["number finding id", { ...valid, findingId: 1 }, "expected a string"],
+    ];
+    for (const [name, payload, message] of invalid) {
+      await expect(
+        NAPI_COMMANDS.narrative_structure_health_detail.run(
+          backend,
+          { payload },
+          {} as never,
+        ),
+        name,
+      ).rejects.toThrow(message);
+    }
+    await expect(
+      NAPI_COMMANDS.narrative_structure_health_detail.run(
+        backend,
+        {},
+        {} as never,
+      ),
+    ).rejects.toThrow("missing required key payload");
+    expect(detail).not.toHaveBeenCalled();
+  });
+
+  it("詳細はnullを返し、有効な引数でNativeを一度呼ぶ", async () => {
+    const detail = vi.fn(async () => "null");
+    const backend = {
+      narrativeStructureHealthDetail: detail,
+    } as unknown as NapiBackendLike;
+    const payload = {
+      projectId: "project-a",
+      findingId: "a".repeat(64),
+    };
+    await expect(
+      NAPI_COMMANDS.narrative_structure_health_detail.run(
+        backend,
+        { payload },
+        {} as never,
+      ),
+    ).resolves.toBeNull();
+    expect(detail).toHaveBeenCalledTimes(1);
+    expect(detail).toHaveBeenCalledWith(payload);
   });
 });

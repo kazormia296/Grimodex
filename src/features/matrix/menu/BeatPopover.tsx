@@ -1,5 +1,15 @@
-import { useRef, useLayoutEffect } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
+import {
+  isQuiescenceLeaseActive,
+  isRendererTeardownStarted,
+  subscribeQuiescenceLease,
+} from "@/application/lifecycle/quiescenceLease";
 import { finishBeatDraft, getBeatDraft, markBeatDraft } from "../beatDraft";
 
 interface Props {
@@ -10,6 +20,10 @@ interface Props {
   field: string;
   onConfirm: (text: string) => Promise<void>;
   onClose: () => void;
+}
+
+function isInputLocked() {
+  return isQuiescenceLeaseActive() || isRendererTeardownStarted();
 }
 
 /**
@@ -24,32 +38,46 @@ export function BeatPopover({
   onClose,
 }: Props) {
   const { t } = useTranslation();
+  const locked = useSyncExternalStore(subscribeQuiescenceLease, isInputLocked);
+  const focusTarget = useRef<"initial" | HTMLInputElement | null>("initial");
   const composing = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const ref = useRef<HTMLDivElement>(null);
+
+  // 末尾に置くのは初回だけ。固定解除時は同じ input が保持した選択を使う。
+  useLayoutEffect(() => {
+    const input = inputRef.current!;
+    const end = input.value.length;
+    input.setSelectionRange(end, end);
+  }, []);
 
   useLayoutEffect(() => {
     const input = inputRef.current!;
     const draft = getBeatDraft(field);
     if (draft) draft.close = onClose;
-    input.onbeforeinput = () => markBeatDraft(field, input.value, onClose);
-    inputRef.current?.focus();
-    // Place cursor at end
-    const len = input.value.length;
-    inputRef.current?.setSelectionRange(len, len);
+    if (locked) {
+      // 復帰前に再び固定されても、最初の固定で外した欄を忘れない。
+      if (document.activeElement === input) focusTarget.current = input;
+      input.blur();
+      composing.current = false;
+    } else {
+      input.onbeforeinput = () => markBeatDraft(field, input.value, onClose);
+      document.addEventListener("mousedown", onOutside);
+      document.addEventListener("keydown", onKey);
+    }
 
     function onOutside(e: MouseEvent) {
       if (ref.current && !ref.current.contains(e.target as Node)) onClose();
     }
     function onKey(e: KeyboardEvent) {
+      if (e.defaultPrevented) return;
       if (e.target === input || composing.current || e.isComposing) return;
       if (e.key === "Escape") {
         e.preventDefault();
+        if (e.repeat) return;
         onClose();
       }
     }
-    document.addEventListener("mousedown", onOutside);
-    document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("mousedown", onOutside);
       document.removeEventListener("keydown", onKey);
@@ -57,7 +85,25 @@ export function BeatPopover({
       const current = getBeatDraft(field);
       if (current?.close === onClose) current.close = undefined;
     };
-  }, [field, onClose]);
+  }, [field, onClose, locked]);
+
+  // Radix のフォーカス制限は layout effect より後、passive effect の cleanup で解ける。
+  useEffect(() => {
+    const input = inputRef.current;
+    if (locked || isInputLocked() || !input?.isConnected) return;
+    const target = focusTarget.current;
+    focusTarget.current = null;
+    if (target !== "initial") {
+      if (target !== input) return;
+      const active = document.activeElement;
+      if (
+        active !== document.body &&
+        !active?.closest('[role="alertdialog"][data-state="closed"]')
+      )
+        return;
+    }
+    input.focus();
+  }, [locked]);
 
   function mark() {
     return markBeatDraft(field, inputRef.current!.value, onClose);
@@ -72,15 +118,18 @@ export function BeatPopover({
         (e.key === "Insert" && e.shiftKey && !e.altKey);
     if (imeKey || edit || e.key === "Backspace" || e.key === "Delete") mark();
     if (imeKey || composing.current || e.nativeEvent.isComposing) return;
+    if (e.defaultPrevented) return;
     const draft = getBeatDraft(field);
     if (e.key === "Enter") {
       e.preventDefault();
+      if (e.repeat) return;
       if (e.currentTarget.value.trim())
         void finishBeatDraft(field, draft ?? mark(), onConfirm);
       else if (!draft) onClose();
     }
     if (e.key === "Escape") {
       e.preventDefault();
+      if (e.repeat) return;
       if (draft) void finishBeatDraft(field, draft);
       else onClose();
     }
@@ -89,6 +138,7 @@ export function BeatPopover({
   return (
     <div
       ref={ref}
+      inert={locked}
       className="fixed z-50 w-64 rounded-md border border-border bg-popover p-2 shadow-md"
       style={{ left: anchorX, top: anchorY }}
     >

@@ -35,6 +35,7 @@ import {
   approveAndApplyChronicleProposal,
   getChronicleProposalActionTarget,
   recordChronicleProposalRejectionOrHold,
+  resolveChronicleProposalCandidates,
   resolveChronicleProposalDuplicate,
   retryChronicleProposalApply,
 } from "./chronicleProposalActions";
@@ -80,6 +81,7 @@ function bundle({
   revisionId = ref.revisionId,
   title = proposalPayload.title,
   probable = false,
+  current = false,
   approved = false,
   proposalSetId = "set",
   application,
@@ -88,6 +90,7 @@ function bundle({
   revisionId?: string;
   title?: string;
   probable?: boolean;
+  current?: boolean;
   approved?: boolean;
   proposalSetId?: string;
   application?: ReviewBundleProposalApplication;
@@ -147,6 +150,12 @@ function bundle({
         ],
       }),
       artifact(kinds.snapshot, {
+        ...(current && {
+          existingEventsCatalog: {
+            kind: "chronicle.existing-events-catalog@1",
+            events: [],
+          },
+        }),
         snapshot: {
           documents: ["D1", "D2"].map((doc, i) => ({
             ref: doc,
@@ -828,6 +837,218 @@ describe("single Chronicle proposal", () => {
       });
     },
   );
+
+  describe("displayed event candidates", () => {
+    const ids = ["b", "a", "c"] as const;
+    const answers = [
+      ["skip-as-same", "rejected", "a", { existingEventId: "a" }],
+      ["create-as-new", "approved", undefined, { differentEventIds: ids }],
+      ["hold", "held", undefined, {}],
+    ] as const;
+
+    describe.each([
+      { current: true, approved: false },
+      { current: true, approved: true },
+      { current: false, approved: false },
+      { current: false, approved: true },
+    ])("current=$current, approved=$approved", (options) => {
+      it.each(answers)(
+        "records %s without a sealed match",
+        async (choice, decision, same, fields) => {
+          readBundle.mockResolvedValue(bundle(options));
+          const result = await resolveChronicleProposalCandidates(
+            ref,
+            choice,
+            ids,
+            same,
+          );
+          expect(decide).toHaveBeenCalledTimes(1);
+          expect(decide.mock.calls[0][0]).toStrictEqual({
+            ...ref,
+            decision,
+            decisionJson: {
+              probableDuplicateChoice: choice,
+              ...(options.current ? fields : {}),
+            },
+            createdBy: "chronicle-extract-dialog",
+          });
+          if (decision === "approved") {
+            expect(result).toMatchObject({
+              kind: "applied",
+              commitId: "commit",
+            });
+            expect(apply).toHaveBeenCalledTimes(1);
+          } else {
+            expect(result).toEqual({
+              kind: "decision-recorded",
+              ref: bound,
+              decision,
+              applied: false,
+            });
+            expect(timeline).toEqual([commands.bundle, commands.decide]);
+          }
+        },
+      );
+    });
+
+    async function duplicateReview(current = true) {
+      readBundle.mockResolvedValue(
+        bundle({ current, probable: true, secret: true }),
+      );
+      const review = await approveAndApplyChronicleProposal(ref);
+      if (review.kind !== "duplicate-review-required")
+        throw new Error("expected duplicate prompt");
+      return review;
+    }
+
+    it.each(answers)(
+      "adds only the relevant IDs to duplicate review: %s",
+      async (choice, decision, same, fields) => {
+        const review = await duplicateReview();
+        await resolveChronicleProposalDuplicate(review, choice, ids, same);
+        expect(decide.mock.calls[0][0]).toMatchObject({ decision });
+        expect(decide.mock.calls[0][0].decisionJson).toStrictEqual({
+          probableDuplicateChoice: choice,
+          ...fields,
+        });
+      },
+    );
+
+    it.each([
+      [true, "skip-as-same", undefined, undefined],
+      [true, "skip-as-same", ids, undefined],
+      [true, "create-as-new", [], undefined],
+      [false, "create-as-new", ids, undefined],
+      [false, "skip-as-same", ids, "b"],
+    ] as const)(
+      "keeps ID-free duplicate answers (current=%s, %s, %j)",
+      async (current, choice, displayed, same) => {
+        const review = await duplicateReview(current);
+        await resolveChronicleProposalDuplicate(
+          review,
+          choice,
+          displayed,
+          same,
+        );
+        expect(decide.mock.calls[0][0].decisionJson).toStrictEqual({
+          probableDuplicateChoice: choice,
+        });
+      },
+    );
+
+    it.each([
+      ["create-as-new", [...ids, "d"], undefined],
+      ["create-as-new", ["a", "a"], undefined],
+      ["create-as-new", ["a", ""], undefined],
+      ["skip-as-same", ids, "other"],
+      ["hold", ids, "other"],
+      ["create-as-new", [], "a"],
+    ] as const)(
+      "rejects invalid IDs before any write on either path: %s, %j, %s",
+      async (choice, displayed, same) => {
+        readBundle.mockResolvedValue(bundle({ current: true, secret: true }));
+        await expect(
+          resolveChronicleProposalCandidates(ref, choice, displayed, same),
+        ).resolves.toMatchObject({ kind: "stale" });
+        const review = await duplicateReview();
+        await expect(
+          resolveChronicleProposalDuplicate(review, choice, displayed, same),
+        ).resolves.toMatchObject({ kind: "stale" });
+        expect(timeline.every((command) => command === commands.bundle)).toBe(
+          true,
+        );
+      },
+    );
+
+    it.each([
+      ["create-as-new", []],
+      ["hold", []],
+      ["skip-as-same", ids],
+    ] as const)(
+      "requires candidates and a partner for same: %s",
+      async (choice, displayed) => {
+        readBundle.mockResolvedValue(bundle({ current: true, secret: true }));
+        await expect(
+          resolveChronicleProposalCandidates(ref, choice, displayed),
+        ).resolves.toMatchObject({ kind: "stale" });
+        expect(timeline.every((command) => command === commands.bundle)).toBe(
+          true,
+        );
+      },
+    );
+
+    it.each([
+      ["skip-as-same", "NEX_CHRONICLE_EXISTING_EVENT_INVALID"],
+      ["create-as-new", "NEX_CHRONICLE_DIFFERENT_EVENT_INVALID"],
+    ] as const)(
+      "requires reload if Native refuses %s",
+      async (choice, code) => {
+        readBundle.mockResolvedValue(bundle({ current: true }));
+        decide.mockRejectedValueOnce(
+          new Error(`${code}: not a live candidate`),
+        );
+        await expect(
+          resolveChronicleProposalCandidates(ref, choice, ids, "b"),
+        ).resolves.toMatchObject({
+          kind: "failed",
+          stage: "decision",
+          code,
+          retry: "reload",
+        });
+        expect(timeline).toEqual([commands.bundle, commands.decide]);
+      },
+    );
+
+    it("records the displayed IDs on the revised secret proposal and applies that child", async () => {
+      readBundle.mockResolvedValue(bundle({ current: true, secret: true }));
+      await expect(
+        resolveChronicleProposalCandidates(ref, "create-as-new", ids),
+      ).resolves.toMatchObject({
+        kind: "applied",
+        ref: { ...bound, revisionId: "r2" },
+      });
+      expect(decide).toHaveBeenCalledExactlyOnceWith({
+        ...ref,
+        revisionId: "r2",
+        decision: "approved",
+        decisionJson: {
+          probableDuplicateChoice: "create-as-new",
+          differentEventIds: ids,
+        },
+        createdBy: "chronicle-extract-dialog",
+      });
+      expect(prepare.mock.calls[0][0].applications).toEqual([
+        { proposalId: ref.proposalId, revisionId: "r2" },
+      ]);
+    });
+
+    it("returns the existing application instead of recording another answer", async () => {
+      readBundle.mockResolvedValue(
+        bundle({
+          current: true,
+          approved: true,
+          application: {
+            commitId: "original",
+            revisionId: ref.revisionId,
+            applicationKind: "normal",
+            appliedEntityKind: "chronicle-event",
+            appliedEntityId: "event-1",
+            createdAt: "2026-12-07",
+            compensatesApplicationId: null,
+          },
+        }),
+      );
+      await expect(
+        resolveChronicleProposalCandidates(ref, "hold", ids),
+      ).resolves.toEqual({
+        kind: "already-applied",
+        ref: bound,
+        applied: true,
+        commitId: "original",
+      });
+      expect(timeline).toEqual([commands.bundle]);
+    });
+  });
 
   it.each([{ probable: true }, { title: "An edited title" }])(
     "requires duplicate choice before revising or approving ($probable $title)",

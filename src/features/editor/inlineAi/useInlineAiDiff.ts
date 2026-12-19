@@ -12,6 +12,7 @@ import {
 } from "./InlineAIDiffPlugin";
 import { generateInlineAi } from "./inlineAiApi";
 import {
+  assertInlineAiNoteCanSend,
   assertInlineAiPhaseBodyCanSend,
   InlineAiPhaseBodyBlockedError,
 } from "./inlineAiPhaseBody";
@@ -386,6 +387,27 @@ export function useInlineAiDiff(
           // ignore
         }
         const lang = project?.language ?? "ja";
+        if (documentKey?.kind === "tree") {
+          await assertInlineAiNoteCanSend(documentKey.id);
+        }
+        const state = useInlineAiStore.getState();
+        if (
+          state.sessionId !== sessionId ||
+          state.activeEditor !== editor ||
+          abortController.signal.aborted ||
+          state.status !== "generating"
+        )
+          return;
+        if (
+          currentEditor.current !== editor ||
+          editor.isDestroyed ||
+          projection?.documentKeyRef?.current !== documentKey ||
+          !isSessionOwnedByEditor(editor, projection, projectionKey) ||
+          !isProjectionWritable(projection)
+        ) {
+          rollback(sessionId);
+          return;
+        }
         assertInlineAiPhaseBodyCanSend(documentKey);
         const result = await generateInlineAi(
           command,
@@ -467,6 +489,9 @@ export function useInlineAiDiff(
         }
       } catch (err) {
         if (err instanceof InlineAiPhaseBodyBlockedError) {
+          if (abortController.signal.aborted) return;
+          if (lastCallRef.current?.sessionId === sessionId)
+            lastCallRef.current = null;
           rollback(sessionId);
           return;
         }

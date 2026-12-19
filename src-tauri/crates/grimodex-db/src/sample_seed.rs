@@ -499,7 +499,7 @@ pub fn seed_sample_workspace(
     let now_dt = chrono::Utc::now().to_rfc3339();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         insert_seed_rows(
             conn,
             &seed,
@@ -512,6 +512,7 @@ pub fn seed_sample_workspace(
         if let Err(error) = crate::codex_fts::flush_codex_fts_dirty(conn) {
             tracing::warn!(%error, "failed to flush Codex FTS after seeding sample workspace");
         }
+        db.check_same_surfaces_after_commit(conn, &project_id);
         Ok(())
     })?;
 

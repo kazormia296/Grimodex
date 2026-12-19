@@ -16,6 +16,11 @@ import {
 } from "@/features/chronicle/chronicleCardFeedback";
 import { ChronicleBatchApplyStatus } from "@/features/chronicle/ChronicleBatchApplyStatus";
 import {
+  ChronicleSameBatchOutcomeNote,
+  type SameBatchOutcome,
+} from "@/features/chronicle/ChronicleSameBatchOutcomeNote";
+import { SAME_BATCH_TEXT } from "@/features/chronicle/chronicleSameBatch";
+import {
   chronicleActionResultText,
   ensureChronicleActionResultTranslations,
 } from "@/features/chronicle/chronicleActionResultText";
@@ -29,6 +34,7 @@ import {
 import {
   approveAndApplyChronicleProposal,
   recordChronicleProposalRejectionOrHold,
+  resolveChronicleProposalCandidates,
   resolveChronicleProposalDuplicate,
   retryChronicleProposalApply,
   type ChronicleProposalActionResult,
@@ -48,6 +54,7 @@ import {
   subscribeCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 import {
+  candidateAnswersOpen,
   chronicleStateText,
   currentSceneCardResult,
   duplicateNoteText,
@@ -62,11 +69,24 @@ import {
 } from "./sceneProposalPresentation";
 import { useSceneProposals } from "./useSceneProposals";
 import { useSceneBatch } from "./useSceneBatch";
+import { useSceneEventTitles } from "./useSceneEventTitles";
+import {
+  SceneEventCandidates,
+  type CandidateAnswerHandler,
+} from "./SceneEventCandidates";
 import {
   clearSceneBatch,
   runSceneBatch,
+  sceneBatchKey,
   stopSceneBatch,
 } from "./sceneBatchStore";
+import {
+  openSameTargets,
+  readSceneSameTargets,
+  runSceneSameBatch,
+  type SceneSameRead,
+  type SceneSameTarget,
+} from "./sceneSameBatch";
 import { ensureSceneInterpretationTranslations } from "./sceneInterpretationTranslations";
 import type { SceneInterpretationSectionProps } from "./SceneInterpretationSection";
 
@@ -102,6 +122,45 @@ function isApprovedUnapplied(item: SceneProposalItem) {
   return (
     item.reviewState === "approved" && item.chronicleState === "not-applied"
   );
+}
+
+/** U4c: the same call as the review's; `existingEventId` only for 「同じ」. */
+function candidatesAnswer(
+  ref: Parameters<typeof resolveChronicleProposalCandidates>[0],
+  {
+    choice,
+    candidateEventIds,
+    existingEventId,
+  }: Extract<SceneCardAction, { kind: "resolve-candidates" }>,
+) {
+  return existingEventId === undefined
+    ? resolveChronicleProposalCandidates(ref, choice, candidateEventIds)
+    : resolveChronicleProposalCandidates(
+        ref,
+        choice,
+        candidateEventIds,
+        existingEventId,
+      );
+}
+
+/**
+ * The duplicate choice. The numbers go only when the card carries them, which is the one
+ * row on screen for 「同じ」; otherwise the call is as before.
+ */
+function duplicateAnswer({
+  review,
+  choice,
+  candidateEventIds,
+  existingEventId,
+}: Extract<SceneCardAction, { kind: "resolve" }>) {
+  return candidateEventIds === undefined
+    ? resolveChronicleProposalDuplicate(review, choice)
+    : resolveChronicleProposalDuplicate(
+        review,
+        choice,
+        candidateEventIds,
+        existingEventId,
+      );
 }
 
 /**
@@ -177,6 +236,68 @@ export function SceneInterpretationPanel({
       setResults((current) => (current === results ? next : current));
   }, [items, results]);
 
+  const eventTitles = useSceneEventTitles({
+    workspacePath,
+    projectId,
+    sceneId,
+    enabled: open,
+    items,
+  });
+
+  // U4d (scene): the "前と同じ扱いにする" count. It is read only while the section is
+  // open, after the whole list is read (sceneSameBatch.ts). Nothing shows until a read
+  // ends; a read that stops or fails shows nothing at all.
+  const [sameRead, setSameRead] = useState<{
+    readonly key: string;
+    readonly items: readonly SceneProposalItem[];
+    readonly read: SceneSameRead;
+  } | null>(null);
+  const [sameOutcome, setSameOutcome] = useState<SameBatchOutcome | null>(null);
+  // Counts the scene again after a press whose list read failed (the list may still show it open).
+  const [sameGeneration, setSameGeneration] = useState(0);
+  const sameReadToken = useRef<symbol | null>(null);
+  const sameKey =
+    workspacePath && projectId && sceneId
+      ? sceneBatchKey(workspacePath, projectId, sceneId)
+      : null;
+  const listReady = status === "ready";
+  // The press's result belongs to the scene it was pressed in: a change of the scene drops it.
+  useEffect(() => {
+    setSameOutcome(null);
+  }, [sameKey]);
+  useEffect(() => {
+    // Nothing is shown while the count is not read: closed, no scene, or the list is loading.
+    if (!open || !sameKey || !projectId || !sceneId || !listReady) {
+      setSameRead(null);
+      return;
+    }
+    const token = Symbol();
+    sameReadToken.current = token;
+    setSameRead(null);
+    void readSceneSameTargets({
+      projectId,
+      sceneId,
+      shouldStop: () =>
+        sameReadToken.current !== token || getCurrentProjectId() !== projectId,
+    }).then((read) => {
+      if (sameReadToken.current === token)
+        setSameRead({ key: sameKey, items, read });
+    });
+    return () => {
+      if (sameReadToken.current === token) sameReadToken.current = null;
+    };
+    // A change of the list is a change of the count: the whole list is read again. So is a
+    // press whose list read failed (`sameGeneration`).
+  }, [open, sameKey, projectId, sceneId, listReady, items, sameGeneration]);
+  // A count made for an earlier list is not shown, even for the one render before the read ends.
+  const sameTargets =
+    sameKey !== null &&
+    sameRead?.key === sameKey &&
+    sameRead.items === items &&
+    sameRead.read.kind === "ready"
+      ? openSameTargets(sameRead.read.targets, results)
+      : null;
+
   if (!projectId || !sceneId) return null;
 
   const text: InterpretationTranslate = (key, fallback, values) =>
@@ -229,7 +350,16 @@ export function SceneInterpretationPanel({
     if (!release) return;
     try {
       if (trigger && document.activeElement === trigger) {
-        trigger.closest("li")?.focus({ preventScroll: true });
+        // A candidate answer sits in a row that cannot take focus, so the
+        // section's own heading takes it (U4c).
+        const target = trigger.closest("[data-scene-candidates]")
+          ? trigger
+              .closest("[data-collapsible-body]")
+              ?.parentElement?.querySelector<HTMLButtonElement>(
+                "button[aria-expanded]",
+              )
+          : trigger.closest("li");
+        target?.focus({ preventScroll: true });
       }
       if (!isCurrent()) return;
       setBusy(true);
@@ -239,6 +369,34 @@ export function SceneInterpretationPanel({
       release();
     }
   };
+
+  // U4d (scene): one press writes the counted proposals under the section's one lock
+  // (`run`), the same lock the other batch uses.
+  const pressSameBatch = (targets: readonly SceneSameTarget[]) =>
+    void run(async (isCurrent, _release, isProjectCurrent) => {
+      setSameOutcome(null);
+      const counts = await runSceneSameBatch({
+        projectId,
+        targets,
+        isProjectCurrent,
+        isCurrent,
+        onResult: (proposalId, result, action) => {
+          if (isCurrent())
+            setResults((previous) =>
+              new Map(previous).set(proposalId, { result, action }),
+            );
+        },
+        reloadList: () => proposals.reload(true),
+      });
+      // The note's `runId` field holds the scene's id here: this scene's press is the one shown.
+      if (counts && isCurrent()) {
+        setSameOutcome({ runId: sceneId, ...counts });
+        // The list could not be read again, so it may still show the written proposals as open:
+        // the count is read again from the chronicle, which holds the writes.
+        if (!counts.refreshed)
+          setSameGeneration((generation) => generation + 1);
+      }
+    });
 
   const applyApproved = () =>
     void run(async (_, release, isProjectCurrent) => {
@@ -327,12 +485,14 @@ export function SceneInterpretationPanel({
       let result: ChronicleProposalActionResult;
       try {
         result = await (action.kind === "resolve"
-          ? resolveChronicleProposalDuplicate(action.review, action.choice)
-          : action.kind === "decide"
-            ? recordChronicleProposalRejectionOrHold(ref, action.decision)
-            : action.kind === "apply"
-              ? retryChronicleProposalApply(ref)
-              : approveAndApplyChronicleProposal(ref));
+          ? duplicateAnswer(action)
+          : action.kind === "resolve-candidates"
+            ? candidatesAnswer(ref, action)
+            : action.kind === "decide"
+              ? recordChronicleProposalRejectionOrHold(ref, action.decision)
+              : action.kind === "apply"
+                ? retryChronicleProposalApply(ref)
+                : approveAndApplyChronicleProposal(ref));
       } catch {
         result = {
           kind: "failed",
@@ -356,6 +516,16 @@ export function SceneInterpretationPanel({
       );
     }, trigger);
 
+  // U4c: a candidate row's answer goes through handleCardAction, like the card's.
+  const answerCandidates =
+    (item: SceneProposalItem): CandidateAnswerHandler =>
+    (answer, trigger) =>
+      handleCardAction(
+        item,
+        { kind: "resolve-candidates", ...answer },
+        trigger,
+      );
+
   return (
     <CollapsibleSection
       title={t(`${PREFIX}.title`, "この場面の解釈")}
@@ -378,6 +548,39 @@ export function SceneInterpretationPanel({
       }
     >
       <div className="min-w-0 py-1 text-[11px] [overflow-wrap:anywhere]">
+        {sameTargets && (
+          <div className="flex flex-col gap-1 px-3 py-1">
+            <button
+              type="button"
+              data-testid="scene-same-batch"
+              disabled={sameTargets.length === 0 || writesDisabled}
+              className={BUTTON_CLASS}
+              onClick={() => pressSameBatch(sameTargets)}
+            >
+              {text(
+                "chronicle.extract.sameBatch.button",
+                SAME_BATCH_TEXT.button,
+                { count: sameTargets.length },
+              )}
+            </button>
+            {sameTargets.length > 0 && (
+              <p
+                className="text-[10px] leading-snug text-muted-foreground"
+                data-testid="scene-same-batch-description"
+              >
+                {text(
+                  "chronicle.extract.sameBatch.description",
+                  SAME_BATCH_TEXT.description,
+                )}
+              </p>
+            )}
+          </div>
+        )}
+        {sameOutcome !== null && sameOutcome.runId === sceneId && (
+          <div className="px-3 py-1">
+            <ChronicleSameBatchOutcomeNote outcome={sameOutcome} />
+          </div>
+        )}
         {anotherBatch && (
           <p role="status" className="px-3 py-1 text-muted-foreground">
             {t(
@@ -416,16 +619,23 @@ export function SceneInterpretationPanel({
               const entry = results.get(item.proposalId);
               const result =
                 entry && currentSceneCardResult(item, entry.result);
-              const buttons = sceneCardButtons(item, entry);
+              const buttons = sceneCardButtons(item, entry, eventTitles);
               return (
                 <SceneProposalCard
                   key={item.proposalId}
                   item={item}
                   sceneTitleOf={sceneTitleOf}
                   text={text}
+                  eventTitles={eventTitles}
                   showDuplicateNote={
                     result?.kind !== "duplicate-review-required"
                   }
+                  onAnswer={
+                    candidateAnswersOpen(item, entry)
+                      ? answerCandidates(item)
+                      : undefined
+                  }
+                  answerDisabled={writesDisabled}
                 >
                   {result && (
                     <p role="status" className="text-muted-foreground">
@@ -610,13 +820,19 @@ function SceneProposalCard({
   item,
   sceneTitleOf,
   text,
+  eventTitles,
   showDuplicateNote,
+  onAnswer,
+  answerDisabled = false,
   children,
 }: {
   readonly item: SceneProposalItem;
   readonly sceneTitleOf: (sceneId: string) => string | null;
   readonly text: InterpretationTranslate;
+  readonly eventTitles: ReadonlyMap<string, string> | null;
   readonly showDuplicateNote: boolean;
+  readonly onAnswer?: CandidateAnswerHandler;
+  readonly answerDisabled?: boolean;
   readonly children: React.ReactNode;
 }) {
   const reapprovalText: ReapprovalTranslate = (key, fallback, values) =>
@@ -687,6 +903,14 @@ function SceneProposalCard({
         />
       </div>
       {duplicate && <p className="break-words">{duplicate}</p>}
+      <SceneEventCandidates
+        item={item}
+        titles={eventTitles}
+        text={text}
+        showHeading={showDuplicateNote && !duplicate}
+        onAnswer={onAnswer}
+        answerDisabled={answerDisabled}
+      />
       {removed && (
         <p className="break-words text-muted-foreground">
           {describeRemoval(item, reapprovalText)}

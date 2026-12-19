@@ -2,6 +2,8 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { act, render, fireEvent, waitFor } from "@testing-library/react";
 import type { EventRow } from "./api";
+import { invoke } from "@/lib/tauri";
+import { useProjectStore } from "@/features/project/projectStore";
 
 // 重い子コンポーネントは軽量スタブへ（key の重複検出は親側で起きるので実装不要）。
 vi.mock("./ChronicleDatePicker", () => ({ ChronicleDatePicker: () => null }));
@@ -25,6 +27,11 @@ vi.mock("./CodexEntryPicker", () => ({
 }));
 vi.mock("./SceneLinkField", () => ({
   SceneLinkField: () => <div data-testid="scene-link" />,
+}));
+// 比較欄の読み取りの回数を数える。ほかの関数は本物のまま使う。
+vi.mock("@/lib/tauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/tauri")>()),
+  invoke: vi.fn(async () => null),
 }));
 vi.mock("@/components/ui/popover", () => ({
   Popover: ({ children }: { children: React.ReactNode }) => (
@@ -112,6 +119,52 @@ afterEach(() => {
   useExternalWriteStore.getState().clear();
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+function titleInspector(event: EventRow) {
+  return (
+    <ChronicleInspector
+      event={event}
+      laneOptions={[]}
+      locations={[]}
+      scenes={[]}
+      calendar={{ daysPerYear: 360, seasonBoundaries: [] }}
+      allEvents={[]}
+      onPatch={() => {}}
+      onDelete={() => {}}
+      onClose={() => {}}
+      onLinkScene={() => {}}
+      onUnlinkScene={() => {}}
+    />
+  );
+}
+
+function comparisonReads() {
+  return vi
+    .mocked(invoke)
+    .mock.calls.filter(
+      ([command]) => command === "chronicle_event_record_comparison",
+    ).length;
+}
+
+describe("ChronicleInspector — 取り込んだ時との違いの読み直し", () => {
+  it("題が保存で変わると比較欄を読み直し、変わらない再描画では読み直さない", async () => {
+    const previousProjectId = useProjectStore.getState().currentProjectId;
+    useProjectStore.setState({ currentProjectId: "p1" });
+    vi.mocked(invoke).mockClear();
+    vi.mocked(invoke).mockResolvedValue(null);
+    try {
+      const { rerender } = render(titleInspector(ev({ title: "旧題" })));
+      await waitFor(() => expect(comparisonReads()).toBe(1));
+      rerender(titleInspector(ev({ title: "新題" })));
+      await waitFor(() => expect(comparisonReads()).toBe(2));
+      rerender(titleInspector(ev({ title: "新題" })));
+      await act(async () => {});
+      expect(comparisonReads()).toBe(2);
+    } finally {
+      useProjectStore.setState({ currentProjectId: previousProjectId });
+    }
+  });
 });
 
 describe("ChronicleInspector — 開示シーン", () => {

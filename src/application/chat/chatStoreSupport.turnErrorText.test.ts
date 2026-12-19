@@ -24,7 +24,9 @@ vi.mock("@/lib/tauri", async (importOriginal) => ({
 }));
 
 import { createSession } from "@/features/chat/chatApi";
-import { turnErrorText } from "./chatStoreSupport";
+import { CodexContextReadError } from "@/features/chat/context/sources/codexContextIndex";
+import i18next from "@/lib/i18n";
+import { turnErrorText, turnFailure } from "./chatStoreSupport";
 
 let browser: PersistentBrowserMock;
 
@@ -44,6 +46,18 @@ afterEach(() => {
 });
 
 describe("turnErrorText", () => {
+  it("文脈の診断と原因の表示をそろえる", () => {
+    const cause = new CodexContextReadError();
+    const error = Object.assign(new Error("診断"), {
+      diagnostics: [null, { cause }],
+    });
+    const msg = i18next.t("common.error");
+    for (const value of [cause, error]) {
+      expect(turnErrorText(value)).toBe(msg);
+      expect(turnFailure(value)).toEqual({ kind: "context", msg });
+    }
+  });
+
   it("shows the refused new conversation as the generic text, without the statement, params or marker", async () => {
     const error: unknown = await createSession(
       "default-project",

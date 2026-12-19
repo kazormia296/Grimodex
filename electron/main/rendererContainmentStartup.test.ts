@@ -691,21 +691,29 @@ describe("実行中の失敗の graceful な終了は、未保存の renderer �
     let replyAfterFlush: (() => void) | undefined;
     let closed = false;
     const controller: CloseVetoController = createCloseVetoController({
-      requestClose: () => {
-        log.push("close-requested");
-        // 代役の renderer: 未保存の状態を持ち、flush が終わってから veto=false を返す。
-        replyAfterFlush = () => {
-          log.push("flush-done");
-          controller.onReply(false);
-        };
+      requestClose: (request) => {
+        if (request.phase === "request") log.push("close-requested");
+        controller.onReply({ ...request, veto: false });
+        if (request.phase === "continue")
+          replyAfterFlush = () => {
+            log.push("flush-done");
+            controller.control({
+              ...request,
+              phase: "continue",
+              discard: false,
+            });
+          };
       },
-      forceClose: () => requestWindowClose(),
+      canIssue: () => !closed,
+      confirm: async () => false,
+      issue: () => requestWindowClose(),
     });
     controller.setHandlerRegistered(true);
     function requestWindowClose(): void {
       if (closed) return;
       if (!controller.onCloseEvent()) return; // preventDefault 相当
       closed = true;
+      controller.dispose();
       log.push("closed");
     }
     return {

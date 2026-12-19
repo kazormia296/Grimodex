@@ -62,6 +62,19 @@ describe("useSlashCommandStore", () => {
     expect(s.commandFn).toBe(fn);
   });
 
+  it("候補を開いた Suggestion だけが確定先を更新する", () => {
+    const owner = Symbol();
+    const params = { items: [cmd("continue")], query: "con", rect, owner };
+    const { open, update } = useSlashCommandStore.getState();
+    const first = vi.fn();
+    const latest = vi.fn();
+    open({ ...params, commandFn: first });
+    update({ ...params, owner: Symbol(), commandFn: vi.fn() });
+    expect(useSlashCommandStore.getState().commandFn).toBe(first);
+    update({ ...params, commandFn: latest });
+    expect(useSlashCommandStore.getState().commandFn).toBe(latest);
+  });
+
   it("setKeyHandler() stores and clears the handler", () => {
     const handler = vi.fn(() => true);
     useSlashCommandStore.getState().setKeyHandler(handler);

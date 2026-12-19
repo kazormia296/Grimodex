@@ -84,6 +84,7 @@ describe("streamInlineAiText", () => {
       auditPathId: "beat_alternative",
       auditExpectedWorkspacePath: "/workspace",
     });
+    await vi.dynamicImportSettled();
     await vi.waitFor(() => expect(activeCount()).toBe(3));
 
     emit("inline-ai:stream-chunk", {

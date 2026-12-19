@@ -48,7 +48,7 @@ export interface IntegrityEntryInput {
   id: string;
   name: string;
   aliases?: string[] | string | null;
-  /** 照合から除外する表記。matcher が除外する分は衝突報告からも外す。 */
+  /** 照合から除外する表記。衝突報告からは外さない（matcher は位置単位でしか除外しないため。checkAliasCollisions の注記を参照）。 */
   excludedAliases?: string[] | string | null;
 }
 

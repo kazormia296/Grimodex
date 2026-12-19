@@ -363,7 +363,9 @@ export function useEditorPaneSave({
         try {
           if (mutationGate.mayClearDirty(snapshot)) {
             runProgrammaticProjectionUpdate(() => {
-              projected = staged.project();
+              projected = staged.project(
+                result.persistedSceneBody?.contentVersion,
+              );
               if (projected) {
                 splitLineage.edited();
                 savedLineage = splitLineage.current();
@@ -630,6 +632,7 @@ export function useEditorPaneSave({
       activeLoadedDocumentKey,
       editorInstanceId,
       recoveryProvider,
+      () => mutationGate.captureSave()?.editGeneration,
     );
     const restoredFrom = mutationGate.captureSave()?.binding.restoredFrom;
     if (

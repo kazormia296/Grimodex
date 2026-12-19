@@ -12,8 +12,11 @@ import { parseBeatPreview } from "./parseBeatPreview";
 import { InlineSynopsisEditor } from "@/features/editor/InlineSynopsisEditor";
 import {
   editUnplacedBeatFromGrid,
-  loadBeatTextByIndex,
+  loadBeatTextById,
 } from "@/features/editor/beat/editUnplacedBeatFromGrid";
+import { withGridBeatWriteNotice } from "@/features/editor/beat/gridBeatWriteNotice";
+import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
+import { getConfirmedGridBeat } from "@/features/editor/beat/unplacedBeatBasis";
 import { useGridStore } from "./gridStore";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import { useLatestValueDraftController } from "@/application/lifecycle/latestValueDraftController";
@@ -41,6 +44,7 @@ interface Props {
   nodeId: string;
   synopsis: string | null;
   unplacedBeatPreview: string | null;
+  unplacedBeatIds?: string[];
   placedBeatPreview?: string | null;
   showSynopsis: boolean;
   showBeats: boolean;
@@ -56,12 +60,14 @@ interface DisplayBeat {
   kind: "placed" | "unplaced";
   text: string;
   unplacedIndex?: number;
+  beatId?: string;
 }
 
 export function GridCardBody({
   nodeId,
   synopsis,
   unplacedBeatPreview,
+  unplacedBeatIds,
   placedBeatPreview = null,
   showSynopsis,
   showBeats,
@@ -85,6 +91,7 @@ export function GridCardBody({
       kind: "unplaced" as const,
       text,
       unplacedIndex: i,
+      beatId: unplacedBeatIds?.[i],
     })),
   ];
   const hasBeats = displayBeats.length > 0;
@@ -207,6 +214,7 @@ export function GridCardBody({
                 sceneId={nodeId}
                 kind={b.kind}
                 unplacedIndex={b.unplacedIndex}
+                beatId={b.beatId}
                 previewText={b.text}
                 compact={compact}
                 clamp={!beatsExpanded}
@@ -375,14 +383,20 @@ interface TabButtonProps {
 interface BeatListItemProps {
   sceneId: string;
   kind: "placed" | "unplaced";
-  /** Position in the unplaced-beats array (used to look up the editable beat). */
+  /** Position in the preview, for the visible row number only. */
   unplacedIndex?: number;
+  beatId?: string;
   previewText: string;
   compact?: boolean;
   /** When true, line-clamp the text to 1 (compact) or 2 lines. */
   clamp: boolean;
   disabled?: boolean;
   onEditingChange?: (editing: boolean) => void;
+}
+
+/** 欄の 1 回分の保存の状態。保存が失敗すると、その欄の参加者に失敗の印（failure）が付く。 */
+interface GridBeatEditSession {
+  failure: { error: unknown } | null;
 }
 
 // 読込中に一度でも所有・対象が替わったら、解除後もその読込では開かない。
@@ -422,6 +436,7 @@ function BeatListItem({
   sceneId,
   kind,
   unplacedIndex,
+  beatId,
   previewText,
   compact,
   clamp,
@@ -432,24 +447,35 @@ function BeatListItem({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [savedDraft, setSavedDraft] = useState<string | null>(null);
-  const beatIdRef = useRef<string | null>(null);
+  const [draftBeatId, setDraftBeatId] = useState<string | null>(null);
+  // 開いた時の行。保存は、DB の行がこれと同じ時だけ書く（別の窓の変更を消さない）。
+  const draftBeforeRef = useRef<UnplacedBeat | null>(null);
+  // 欄の 1 回分。開くたびに新しい印から始め、閉じた欄の印は次の欄へ渡さない。
+  const editSessionRef = useRef<GridBeatEditSession | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const editingRef = useRef(false);
   const mountedRef = useRef(true);
   const onEditingChangeRef = useRef(onEditingChange);
   onEditingChangeRef.current = onEditingChange;
 
-  const editable =
-    !disabled && kind === "unplaced" && unplacedIndex !== undefined;
+  const editable = !disabled && kind === "unplaced" && !!beatId;
   const draftController = useLatestValueDraftController(
-    `grid-beat:${sceneId}:${beatIdRef.current ?? unplacedIndex ?? "load"}`,
+    `grid-beat:${sceneId}:${draftBeatId ?? ""}`,
     savedDraft ?? previewText,
     async (next) => {
-      const beatId = beatIdRef.current;
-      if (!beatId) {
+      const before = draftBeforeRef.current;
+      if (!draftBeatId || !before) {
         throw new Error(`Grid Beat edit target is unavailable: ${sceneId}`);
       }
-      await editUnplacedBeatFromGrid(sceneId, beatId, next);
+      await withGridBeatWriteNotice(sceneId, () =>
+        editUnplacedBeatFromGrid(sceneId, draftBeatId, next, before),
+      );
+      // この編集が保存した行を、次の保存の基点にする。開いた時の行は、保存の後には古い（取消の保存が拒まれる）。
+      // 基点は欄の間で共有されるので、保存の間に別の番号を開いていたら、その番号の基点を上書きしない。
+      const confirmed = getConfirmedGridBeat(sceneId, draftBeatId);
+      if (confirmed && draftBeforeRef.current?.id === draftBeatId) {
+        draftBeforeRef.current = confirmed;
+      }
     },
   );
 
@@ -470,14 +496,14 @@ function BeatListItem({
 
   const beginRead = useGridBeatRead(sceneId);
   async function startEdit() {
-    if (editingRef.current || !editable || unplacedIndex === undefined) return;
+    if (editingRef.current || !editable || !beatId) return;
     const read = beginRead(endEditingSession);
     if (!read) return;
     editingRef.current = true;
     onEditingChangeRef.current?.(true);
     let opened = false;
     try {
-      const loaded = await loadBeatTextByIndex(sceneId, unplacedIndex);
+      const loaded = await loadBeatTextById(sceneId, beatId);
       if (!mountedRef.current || !read.current() || !loaded) return;
       if (loaded.hasRuby) {
         toast.info(
@@ -488,10 +514,13 @@ function BeatListItem({
         );
         return;
       }
-      beatIdRef.current = loaded.id;
-      draftController.reset(loaded.text);
+      // 別の番号なら新しい controller ができる。前の番号の取消保存には触れない。
+      if (draftBeatId === loaded.id) draftController.reset(loaded.text);
+      draftBeforeRef.current = loaded.before;
+      setDraftBeatId(loaded.id);
       setDraft(loaded.text);
       setSavedDraft(loaded.text);
+      editSessionRef.current = { failure: null };
       setEditing(true);
       opened = true;
       setTimeout(() => {
@@ -505,12 +534,7 @@ function BeatListItem({
         );
       }
     } finally {
-      if (read.finish() && !opened) {
-        beatIdRef.current = null;
-        draftController.reset(previewText);
-        if (mountedRef.current) setSavedDraft(null);
-        endEditingSession();
-      }
+      if (read.finish() && !opened) endEditingSession();
     }
   }
 
@@ -519,12 +543,32 @@ function BeatListItem({
     options?: QuiescenceParticipantFlushOptions,
   ): Promise<void> {
     if (!editingRef.current) return;
+    // この保存を出した欄の印。拒まれた時も、例外で失敗した時も、その欄の参加者に付く。
+    const session = editSessionRef.current;
     const cancelled = field.mark.cancelled;
     field.update();
-    await draftController.save(options).finally(field.settled);
+    try {
+      await draftController.save(options).finally(field.settled);
+    } catch (error) {
+      if (session) session.failure = { error };
+      throw error;
+    }
+    // 保存に成功したら、その欄の印を外す。閉じた後の別の欄の印には触れない。
+    if (session) session.failure = null;
     if (field.mark.cancelled !== cancelled) return;
     endEditingSession();
     if (mountedRef.current) setEditing(false);
+  }
+
+  // 参加者からの flush（静止点・アンマウント時の背景の書込み）。欄がアンマウントされた後に、
+  // 保存に失敗した下書きは書かずに拒む。拒まれた下書きは参加者を外さず、回収の対象にする。
+  // 欄が開いたままなら、印があっても今のとおり再試行する。
+  function flushDraft(
+    options?: QuiescenceParticipantFlushOptions,
+  ): Promise<void> {
+    const failure = editSessionRef.current?.failure;
+    if (failure && !mountedRef.current) return Promise.reject(failure.error);
+    return commit(options);
   }
 
   function cancel() {
@@ -540,17 +584,21 @@ function BeatListItem({
     scope: { kind: "tree-node", entityId: sceneId },
     enabled: editing,
     isDirty: () => editingRef.current && draftController.dirty,
-    flush: commit,
+    generation: () => draftController.generation,
+    flush: flushDraft,
     discard: cancel,
-    recovery: () =>
-      editingRef.current
-        ? {
-            kind: "grid-beat",
-            sceneId,
-            beatId: beatIdRef.current,
-            text: draftController.latestValue,
-          }
-        : null,
+    recovery: () => {
+      if (!editingRef.current) return null;
+      const text = draftController.latestValue;
+      return {
+        kind: "grid-beat",
+        sceneId,
+        beatId: draftBeatId,
+        text,
+        // 文が空（trim 後が空）の下書きは、書き出しで削除の印を付ける。編集の経路と同じ判定。
+        ...(text.trim() === "" ? { deletion: true } : {}),
+      };
+    },
   });
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {

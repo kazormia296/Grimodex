@@ -56,6 +56,8 @@ export function installSceneStorage(
   const beforeBodySave = vi.fn<() => string | undefined>();
   const afterWrite = vi.fn<(command: WriteCommand) => Promise<void>>();
   const readColumn = (name: string) => {
+    // 場面の束縛（narrative_scene_scope_bindings）の識別値。書込みの直前の読みが参照する。
+    if (name === "scene_incarnation_id") return `incarnation-${id}`;
     const column = columns.find(([, spec]) => spec.name === name);
     if (!column) throw new Error(`Unexpected scene column: ${name}`);
     return row[column[0] as keyof typeof row] ?? null;

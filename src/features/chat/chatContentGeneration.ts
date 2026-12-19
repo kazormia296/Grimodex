@@ -25,6 +25,7 @@ export async function generateSynopsisFromContent(
   sceneTitle: string,
   sceneContent: string,
   owner: SynopsisContentOwner,
+  canSend?: () => boolean,
 ): Promise<string> {
   const { projectId, workspace } = owner;
   if (!workspace || requireAuditProjectId(projectId) !== projectId) {
@@ -65,7 +66,7 @@ export async function generateSynopsisFromContent(
       expectedWorkspacePath: workspace.path,
       pathId: "synopsis",
       ipcDispatchGuard: {
-        allow: isOwnerCurrent,
+        allow: () => isOwnerCurrent() && (canSend?.() ?? true),
         cancellationReason: "workspace-scope-changed",
       },
     },

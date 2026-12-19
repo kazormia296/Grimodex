@@ -13,6 +13,7 @@
 //
 // 実 Native の addon が要るので `vitest.electron-native.config.ts` だけが拾う。
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -104,6 +105,8 @@ const MARKER = "D2A_EGRESS_DENIED:";
 const OWN_VERSIONED_SCENE = "own-versioned-scene";
 const OWN_RUN_ID = "own-run";
 const OWN_SNAPSHOT_ID = "own-snapshot";
+const OWN_APPLIED_RUN_ID = "own-applied-run";
+const OWN_APPLIED_EVENT_ID = "own-applied-event";
 /** A credential that exists in the profile; no read may return it. */
 const CREDENTIAL_SENTINEL = "sk-d2a-own-data-read-CREDENTIAL-SENTINEL";
 const roots: string[] = [];
@@ -256,6 +259,174 @@ interface Workspace {
   runId: string;
   /** A project snapshot created while unrestricted (restore-context read). */
   snapshotId: string;
+  /** A codex entry of the sample workspace (the state history list reads it). */
+  codexEntryId: string;
+}
+
+/** SHA-256 of the sorted-key, compact JSON: the digest the native side takes of a read set. */
+function canonicalDigest(value: unknown): string {
+  const sorted = (item: unknown): unknown => {
+    if (Array.isArray(item)) return item.map(sorted);
+    if (item === null || typeof item !== "object") return item;
+    const record = item as Record<string, unknown>;
+    return Object.fromEntries(
+      Object.keys(record)
+        .sort()
+        .map((key) => [key, sorted(record[key])]),
+    );
+  };
+  return createHash("sha256")
+    .update(JSON.stringify(sorted(value)))
+    .digest("hex");
+}
+
+/**
+ * 年表の出来事を 1 件、取り込みの経路で作る（実行・提案・承認・準備・適用）。
+ * 制限中と開いた時の比較を見る試験だけが使う。
+ */
+async function applyChronicleEvent(
+  rig: Rig,
+  workspacePath: string,
+  projectId: string,
+): Promise<void> {
+  const binding = ok<Record<string, unknown>>(
+    await rig.route("narrative_extraction_capture_workspace_binding", {
+      expectedWorkspacePath: workspacePath,
+    }),
+  );
+  const policy = ok<{ version: number }>(
+    await rig.route("narrative_runtime_policy_get", {}),
+  );
+  ok(
+    await rig.route("narrative_runtime_policy_set", {
+      payload: {
+        expectedVersion: policy.version,
+        runtimeMode: "manual-apply",
+        maintenanceEnabled: false,
+        genericImportEnabled: false,
+        backgroundAiEnabled: false,
+      },
+    }),
+  );
+  const runId = OWN_APPLIED_RUN_ID;
+  const key = `snapshot:${runId}`;
+  const reads = [
+    { inputRef: key, kind: "snapshot-document", revisionToken: "v1" },
+  ];
+  const operation = {
+    eventId: OWN_APPLIED_EVENT_ID,
+    title: "灯台の灯が消えた夜",
+    placement: { mode: "append-tail" },
+    startTime: 3,
+    startGranularity: "day",
+    precision: "exact",
+    participants: [],
+    evidenceSceneLinks: [],
+  };
+  ok(
+    await rig.route("narrative_extraction_create_run", {
+      payload: {
+        runId,
+        projectId,
+        surfacePathId: "chronicle.extract",
+        scopeJson: {},
+        specJson: { domain: "chronicle" },
+        specDigest: "spec",
+        snapshotDigest: "v1",
+        tasks: [{ taskId: "task-applied", taskKind: "extract_window" }],
+      },
+      workspaceBinding: binding,
+    }),
+  );
+  const saved = ok<{
+    proposals: Array<{ proposalId: string; revisionId: string }>;
+  }>(
+    await rig.route("narrative_extraction_save_proposal_set", {
+      payload: {
+        runId,
+        projectId,
+        proposalSetId: "own-applied-set",
+        setKind: "chronicle.extract.review@1",
+        proposals: [
+          {
+            proposalId: "own-applied-proposal",
+            proposalKey: "own-applied-proposal",
+            kind: "chronicle.event.create",
+            payloadJson: operation,
+            reconciliationEnvelope: {
+              schemaVersion: 1,
+              runId,
+              taskId: "task-applied",
+              reconcilerId: "test.record",
+              reconcilerVersion: "1.0.0",
+              proposalSchemaId: "narrative.test",
+              proposalSchemaVersion: "1",
+              sourceBasis: [
+                {
+                  sourceKind: "snapshot-document",
+                  sourceKey: key,
+                  revisionToken: "v1",
+                },
+              ],
+              evidenceSet: [],
+              readSet: reads,
+              readSetDigest: `sha256:${canonicalDigest(reads)}`,
+              changeKind: "add",
+            },
+          },
+        ],
+      },
+      workspaceBinding: binding,
+    }),
+  );
+  const proposal = saved.proposals[0];
+  if (!proposal) throw new Error("the saved proposal set has no proposal");
+  const applied = {
+    proposalId: proposal.proposalId,
+    revisionId: proposal.revisionId,
+  };
+  ok(
+    await rig.route("narrative_extraction_append_human_decision", {
+      payload: { runId, projectId, ...applied, decision: "approved" },
+    }),
+  );
+  const tail = ok<{ rows: Array<{ tail: string | null }> }>(
+    await rig.route("db_execute", {
+      sql: "SELECT max(ordinal) AS tail FROM events",
+      params: [],
+      method: "all",
+    }),
+  ).rows[0]?.tail;
+  const prepared = ok<{ preparedCommitId: string; version: number }>(
+    await rig.route("narrative_extraction_prepare_commit", {
+      payload: {
+        runId,
+        projectId,
+        proposalSetId: "own-applied-set",
+        requestId: runId,
+        sessionId: "session",
+        surface: "narrative-extraction",
+        planDigest: "ignored",
+        expectedTailOrdinal: tail ?? null,
+        operations: [
+          { kind: "chronicle.event.create", payload: operation, ...applied },
+        ],
+        applications: [applied],
+      },
+    }),
+  );
+  const done = ok<{ status: string }>(
+    await rig.route("narrative_extraction_apply_commit", {
+      payload: {
+        projectId,
+        requestId: runId,
+        sessionId: "session",
+        preparedCommitId: prepared.preparedCommitId,
+        expectedVersion: prepared.version,
+      },
+    }),
+  );
+  expect(done.status, "the approved proposal is applied").toBe("applied");
 }
 
 /** Sample workspace + a chat session with messages, written while unrestricted. */
@@ -268,6 +439,20 @@ async function seedWorkspace(rig: Rig): Promise<Workspace> {
     }),
   );
   ok(await rig.route("open_workspace", { path: seeded.path }));
+  // 作品の codex の項目（状態の履歴の一覧が読む項目）。サンプル作品は履歴を持たない。
+  const entries = ok<{ rows: Array<{ id: unknown }> }>(
+    await rig.route("db_execute", {
+      sql: "SELECT id FROM codex_entries WHERE project_id = ? ORDER BY id LIMIT 1",
+      params: [seeded.projectId],
+      method: "all",
+    }),
+  );
+  const codexEntryId = entries.rows[0]?.id;
+  if (typeof codexEntryId !== "string") {
+    throw new Error(
+      `the sample workspace has no codex entry id: ${JSON.stringify(codexEntryId)}`,
+    );
+  }
   const run = (sql: string, params: unknown[]) =>
     rig.route("db_execute", { sql, params, method: "run" });
   ok(
@@ -368,6 +553,7 @@ async function seedWorkspace(rig: Rig): Promise<Workspace> {
     projectId: seeded.projectId,
     runId: OWN_RUN_ID,
     snapshotId: OWN_SNAPSHOT_ID,
+    codexEntryId,
   };
 }
 
@@ -382,11 +568,46 @@ interface ReadCall {
    * D2A_EGRESS_DENIED, and the stored data must still be unchanged.
    */
   unavailableIsBaseline?: boolean;
+  /**
+   * The typed error this read must return, in every profile: exactly this
+   * string, never a value. Any other outcome fails the row, so a native binding
+   * without the command (its version-skew error) cannot pass as the same error.
+   * Not combined with the flag above.
+   */
+  expectError?: string;
+  /**
+   * The exact value this read must return, in every profile. It pins a success
+   * (here: the empty page of a codex entry without history), so a missing
+   * method or another page fails the row.
+   */
+  expectValue?: unknown;
 }
 
-/** What a read returned: its value, or (when tolerated) its typed error. */
+/** What a read returned: its value, or (when expected) its typed error. */
 function readOutcome(call: ReadCall, envelope: Envelope): unknown {
-  if (envelope.ok) return envelope.value;
+  if (call.expectError !== undefined) {
+    // A value where the typed error belongs fails the row, however right it looks.
+    if (envelope.ok) {
+      throw new Error(
+        `${call.name}: expected ${call.expectError}, got a value`,
+      );
+    }
+    if (
+      envelope.error.includes(MARKER) ||
+      envelope.error !== call.expectError
+    ) {
+      throw new Error(
+        `${call.name}: expected ${call.expectError}, got: ${envelope.error}`,
+      );
+    }
+    return { typedError: call.expectError };
+  }
+  if (envelope.ok) {
+    if (call.expectValue !== undefined) {
+      expect(envelope.value, call.name).toEqual(call.expectValue);
+    }
+    return envelope.value;
+  }
   if (call.unavailableIsBaseline && !envelope.error.includes(MARKER)) {
     return { unavailable: envelope.error };
   }
@@ -485,6 +706,66 @@ function readCalls(ws: Workspace): ReadCall[] {
       name: "codex highlight",
       cmd: "codex_match_text",
       args: { text: "灯台の場面", excludeEntryIds: [], matcherKey: "m1" },
+    },
+    {
+      // 履歴の一覧（DR-M3-68）。作品の実在の項目は、サンプル作品が履歴を持たないので
+      // 空の頁が成功として返る（値を完全一致で固定）。旧 .node（method が無い）では
+      // ok() が落ちて、この行が落ちる（旗で通さない）。
+      name: "state history list (existing entry, no history)",
+      cmd: "codex_state_history_list",
+      args: {
+        projectId: ws.projectId,
+        entryId: ws.codexEntryId,
+        includeDeleted: false,
+        limit: 10,
+        cursor: null,
+      },
+      expectValue: { items: [], nextCursor: null },
+    },
+    {
+      // 存在しない entryId なので、項目の所属の検査で EntryNotFound。
+      // 既存の項目で履歴が無ければ空の頁（上の行）。旧 .node では別の error になり、
+      // この行が落ちる（旗で通さない）。
+      name: "state history list (missing entry)",
+      cmd: "codex_state_history_list",
+      args: {
+        projectId: ws.projectId,
+        entryId: "no-such-entry",
+        includeDeleted: false,
+        limit: 10,
+        cursor: null,
+      },
+      expectError: "EntryNotFound",
+    },
+    {
+      // 年表の出来事の取り込み記録と今の出来事の比較（DR-SRA1-S6-9）。作者本人の作品内の読み取り。
+      // 取り込み記録の無い出来事は null が返る。制限中も開いた時と同じ値で、書込みは起きない。
+      name: "chronicle record comparison (no applied record)",
+      cmd: "chronicle_event_record_comparison",
+      args: { projectId: ws.projectId, eventId: "no-such-event" },
+      expectValue: null,
+    },
+    {
+      // 取り込みの経路で作った出来事の比較。基準の値が非 null であることを別に確かめる。
+      name: "chronicle record comparison (applied record)",
+      cmd: "chronicle_event_record_comparison",
+      args: { projectId: ws.projectId, eventId: OWN_APPLIED_EVENT_ID },
+    },
+    {
+      // 構造の健全性の一覧（DR-M3-70）。作者本人の作品内の読み取り。制限中も開いた時と同じ値が返り、
+      // 書込みは起きない。
+      name: "structure health list",
+      cmd: "narrative_structure_health_list",
+      args: { payload: { projectId: ws.projectId, limit: 50 } },
+    },
+    {
+      // 存在しない注意の詳細は null（DR-M3-70）。制限中も同じ値が返る。
+      name: "structure health detail (missing finding)",
+      cmd: "narrative_structure_health_detail",
+      args: {
+        payload: { projectId: ws.projectId, findingId: "0".repeat(64) },
+      },
+      expectValue: null,
     },
     {
       name: "audit verify",
@@ -771,6 +1052,7 @@ describe("own-data-read through the real router, gate and Native", () => {
     const rig = await startMain(appData);
     expect(rig.gate.restricted).toBe(false);
     const ws = await seedWorkspace(rig);
+    await applyChronicleEvent(rig, ws.path, ws.projectId);
 
     // The baseline: what an unrestricted profile returns for each read.
     const baseline = new Map<string, unknown>();
@@ -783,6 +1065,12 @@ describe("own-data-read through the real router, gate and Native", () => {
       JSON.stringify(baseline.get("chat history")),
       "the baseline holds the author's own chat",
     ).toContain("灯台");
+    expect(
+      JSON.stringify(
+        baseline.get("chronicle record comparison (applied record)"),
+      ),
+      "the baseline holds the applied record, not null",
+    ).toContain("灯台の灯が消えた夜");
     const digestBefore = dataDigest(ws.path);
     expect(
       digestBefore,
@@ -951,6 +1239,7 @@ describe("own-data-read through the real router, gate and Native", () => {
       projectId: "p",
       runId: "r",
       snapshotId: "s",
+      codexEntryId: "e",
     })) {
       expect(
         failureOf(await rig.route(call.cmd, call.args)),

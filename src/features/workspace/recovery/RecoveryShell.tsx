@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { isUnsettledSaveError } from "@/lib/tauri";
 import { useTranslation } from "react-i18next";
 import { workspaceOpenErrorText } from "../workspaceOpenErrorText";
 import { toast } from "sonner";
@@ -41,6 +42,14 @@ export function RecoveryShell({
   );
   const [busyAction, setBusyAction] = useState<BusyAction | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const recoveryRevision = useRef(0);
+
+  useLayoutEffect(() => {
+    const next = recoveryRevision.current + 1;
+    return () => {
+      recoveryRevision.current = next;
+    };
+  }, [recovery]);
 
   useEffect(() => {
     setCandidates(recovery?.candidates ?? []);
@@ -67,18 +76,28 @@ export function RecoveryShell({
     work: () => Promise<T>,
   ): Promise<T | null> {
     if (busyAction) return null;
+    const revision = recoveryRevision.current;
     setBusyAction(action);
     setNotice(null);
     try {
       return await work();
     } catch (error) {
-      const message =
-        action.startsWith("restore:") && isPanelWindowsStillOpenError(error)
-          ? t("workspace.restoreBlockedByPanelWindow")
-          : workspaceOpenErrorText(
-              error instanceof Error ? error.message : String(error),
-              t,
-            );
+      const restoring = action.startsWith("restore:");
+      let message: string;
+      if (
+        restoring &&
+        isUnsettledSaveError(error, "restore_recovery_candidate")
+      ) {
+        if (revision !== recoveryRevision.current) return null;
+        message = t("workspace.restoreBlockedBySave");
+      } else if (restoring && isPanelWindowsStillOpenError(error)) {
+        message = t("workspace.restoreBlockedByPanelWindow");
+      } else {
+        message = workspaceOpenErrorText(
+          error instanceof Error ? error.message : String(error),
+          t,
+        );
+      }
       toast.error(message);
       setNotice(message);
       return null;

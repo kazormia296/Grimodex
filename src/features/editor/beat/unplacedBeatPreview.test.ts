@@ -1,10 +1,55 @@
 import { describe, it, expect } from "vitest";
-import { extractUnplacedBeatPreview } from "./unplacedBeatPreview";
+import {
+  buildUnplacedBeatPreview,
+  extractUnplacedBeatPreview,
+} from "./unplacedBeatPreview";
 
 type UnplacedBeatLike = { content: { text?: string }[] };
 
 const beat = (text: string): UnplacedBeatLike => ({
   content: [{ text }],
+});
+
+it("表示外・空欄も含めて番号が重複する全行を番号なしにする", () => {
+  const beats = ["a", "b", "c", "c", "d", "e", "f", "g", "a"].map((id) => ({
+    id,
+    ...beat(id),
+  }));
+  expect(
+    buildUnplacedBeatPreview([...beats, { id: "b", content: [] }]),
+  ).toEqual({
+    unplacedBeatPreview: '["a","b","c","c","d","e","f","g"]',
+    unplacedBeatIds: ["", "", "", "", "d", "e", "f", "g"],
+  });
+});
+
+it.each([
+  ["null の行", null],
+  ["オブジェクトでない行", "不正"],
+  ["content が null", { id: "bad", content: null }],
+  ["content の要素が null", { id: "bad", content: [null] }],
+  ["content が文字列", { id: "bad", content: "文字列" }],
+  ["content が数", { id: "bad", content: 42 }],
+])("%s でも投げず、有効な行の表示と番号を残す", (_, row) => {
+  const rows = [
+    { id: "a", ...beat("前") },
+    row,
+    { id: "b", ...beat("後") },
+  ] as unknown as UnplacedBeatLike[];
+  expect(buildUnplacedBeatPreview(rows)).toEqual({
+    unplacedBeatPreview: '["前","後"]',
+    unplacedBeatIds: ["a", "b"],
+  });
+});
+
+it("同じ行の content の null・undefined だけを飛ばす", () => {
+  const rows = [
+    { id: "a", content: [null, { text: "前" }, undefined, { text: "後" }] },
+  ] as unknown as UnplacedBeatLike[];
+  expect(buildUnplacedBeatPreview(rows)).toEqual({
+    unplacedBeatPreview: '["前後"]',
+    unplacedBeatIds: ["a"],
+  });
 });
 
 describe("extractUnplacedBeatPreview", () => {

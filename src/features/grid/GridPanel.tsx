@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from "react";
+import { useIsPresent } from "motion/react";
 import {
   DndContext,
   DragOverlay,
@@ -14,6 +15,9 @@ import { useTranslation } from "react-i18next";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSceneCodexPinsStore } from "@/features/codex/sceneCodexPinsStore";
 import { useEnsureCodexTypeColors } from "@/features/codex/useEnsureCodexTypeColors";
+import type { SlotPanelProps } from "@/features/layout/layoutTypes";
+import { BeatRowRevision } from "./beatRowRefresh";
+import { useBeatRowReceiver } from "./beatRowReceiver";
 import { useGridStore } from "./gridStore";
 import { useGridDerivedData } from "./gridSelectors";
 import { useGridCardVisibility } from "./useGridCardVisibility";
@@ -65,10 +69,14 @@ const snapOverlayCenterToCursor: Modifier = ({
   };
 };
 
-export function GridPanel() {
+export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
   const __perfStart = performance.now();
   const { t } = useTranslation();
   const projectId = useTreeStore((s) => s.projectId);
+  const revision = useTreeStore((s) => s.hydratedWorkspaceOpenRevision);
+  const isPresent = useIsPresent();
+  // 表示中のパネルだけが、見えているカードの行を受ける（W10r-2）。
+  useBeatRowReceiver(isActive && isPresent);
   const moveNode = useTreeStore((s) => s.moveNode);
   const nodes = useTreeStore((s) => s.nodes);
   const deleteNode = useTreeStore((s) => s.deleteNode);
@@ -400,5 +408,9 @@ export function GridPanel() {
     </DndContext>
   );
   recordMark("gridPanel.render", performance.now() - __perfStart, __perfStart);
-  return __renderResult;
+  return (
+    <BeatRowRevision value={isActive && isPresent ? revision : null}>
+      {__renderResult}
+    </BeatRowRevision>
+  );
 }

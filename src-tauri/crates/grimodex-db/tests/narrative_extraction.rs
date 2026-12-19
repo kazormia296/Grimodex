@@ -1984,6 +1984,115 @@ fn apply_commit_creates_three_events_atomically() {
     assert_eq!(status["status"], "applied");
 }
 
+/// Synthetic, public-path timing. V1 envelopes exercise the candidate lookup
+/// even though (b) skips these proposals before any child is written.
+#[test]
+#[ignore = "release timing for 300 Chronicle targets"]
+fn measure_bulk_read_and_approve_300() -> anyhow::Result<()> {
+    use narrative_extraction::{ChronicleBulkApprovePayload, ChronicleBulkApproveTarget};
+    use std::time::Instant;
+
+    for imports in [false, true] {
+        let db = migrated_db();
+        insert_scene(&db, "scene-1", 0);
+        let run = "measure";
+        let set = current_chronicle_proposal_set_id(run);
+        let operations = (1..=300)
+            .map(|i| {
+                let id = format!("target-{i:04}");
+                event_create_payload(&id, &id, "scene-1", 0)
+            })
+            .collect::<Vec<_>>();
+        let pairs = seed_current_chronicle_proposals(&db, run, &set, &operations);
+        db.with_conn(|conn| {
+            // The test Plan builder orders the unpadded proposal ids lexically.
+            conn.execute(
+                "WITH roster AS (SELECT id, row_number() OVER (ORDER BY id) - 1 AS pos
+                                   FROM narrative_proposals WHERE proposal_set_id = ?1)
+                 UPDATE narrative_proposals AS p
+                    SET proposal_key = json_extract(p.payload_json, '$.eventId') || ':' || roster.pos
+                   FROM roster WHERE roster.id = p.id",
+                [&set],
+            )?;
+            conn.execute_batch(
+                r#"WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<500)
+                   INSERT INTO events (id,project_id,title)
+                   SELECT printf('event-%04d',n), 'project-1', printf('event-%04d',n) FROM seq;
+                   INSERT INTO narrative_proposal_sets (id,run_id,project_id,set_kind,created_at,updated_at)
+                   VALUES ('prior','prior','project-1','chronicle.extract.review@1','1','1');
+                   INSERT INTO narrative_proposals
+                       (id,proposal_set_id,proposal_key,kind,status,payload_json,current_revision_id,created_at,updated_at)
+                   SELECT id,'prior',id,'chronicle.create-event@1','approved',json_object('title',title),id,'1','1'
+                     FROM events;
+                   INSERT INTO narrative_proposal_revisions
+                       (id,proposal_id,revision_number,payload_json,reconciliation_envelope_json,created_at,created_by)
+                   SELECT id,id,1,payload_json,json_object('effectiveMaterialBasis',json_object('evidenceSet',
+                          json_array(json_object('sourceKey','project:scene:scene-1','quoteDigest',id)))),'1','test'
+                     FROM narrative_proposals WHERE proposal_set_id='prior';
+                   INSERT INTO narrative_proposal_decisions
+                       (id,proposal_id,revision_id,decision,decision_json,actor_kind,created_at,created_by)
+                   SELECT id,id,id,'approved',json_object('probableDuplicateChoice','create-as-new',
+                          'differentEventIds',json_array(id)),'human','1','test'
+                     FROM events ORDER BY id LIMIT 300;"#,
+            )?;
+            if imports {
+                conn.execute_batch(
+                    "INSERT INTO narrative_apply_commits
+                         (id,project_id,run_id,proposal_set_id,request_id,plan_digest,status,created_at)
+                     VALUES ('prior','project-1','prior','prior','prior','digest','applied','1');
+                     INSERT INTO narrative_proposal_applications
+                         (id,commit_id,proposal_id,revision_id,applied_entity_kind,applied_entity_id,created_at)
+                     SELECT id,'prior',id,id,'event',id,'1' FROM events;
+                     INSERT INTO narrative_application_contributions
+                         (id,project_id,application_id,commit_id,proposal_id,revision_id,
+                          target_object_identity,field_path,target_state,created_at)
+                     SELECT id,'project-1',id,'prior',id,id,id,'title','unchanged','1' FROM events;",
+                )?;
+            }
+            Ok(())
+        })?;
+        seal_run_as_current_chronicle(&db, run);
+        let payload = ChronicleBulkApprovePayload {
+            project_id: "project-1".into(),
+            run_id: run.into(),
+            targets: pairs
+                .into_iter()
+                .map(|(proposal_id, revision_id)| ChronicleBulkApproveTarget {
+                    proposal_id,
+                    revision_id,
+                })
+                .collect(),
+        };
+        let request = RunRefPayload {
+            project_id: payload.project_id.clone(),
+            run_id: payload.run_id.clone(),
+            chronicle_blocked_discard: None,
+        };
+        let start = Instant::now();
+        let bundle =
+            narrative_extraction::narrative_extraction_get_run_review_bundle(&db, request)?;
+        let read = start.elapsed();
+        let start = Instant::now();
+        let result = narrative_extraction::narrative_extraction_chronicle_bulk_approve(
+            &db,
+            payload,
+            &mut || false,
+        )?;
+        let approve = start.elapsed();
+        let rows = bundle["proposals"].as_array().unwrap();
+        assert_eq!(rows.len(), 300);
+        assert!(rows.iter().all(|row| row["application"].is_null()
+            && row["payloadJson"]["title"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty())
+            && !row["reconciliationEnvelopeSchemaVersion"].is_null()
+            && row["bulkApproval"]["reasons"] == json!(["r0-material-unavailable"])));
+        assert_eq!(result["skipped"].as_array().unwrap().len(), 300);
+        eprintln!("S{}: read={read:?}, approve={approve:?}", u8::from(imports));
+    }
+    Ok(())
+}
+
 #[test]
 fn current_chronicle_applies_one_with_unreviewed_and_held_siblings() {
     let db = migrated_db();
@@ -2142,6 +2251,386 @@ fn current_chronicle_prepare_rejects_unapproved_target() {
             "unexpected {status} error: {error:#}"
         );
     }
+}
+
+fn different_answer(ids: Value) -> Value {
+    json!({"probableDuplicateChoice":"create-as-new", "differentEventIds":ids})
+}
+
+fn assert_invalid_different(result: anyhow::Result<Value>) {
+    let err = result.unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("NEX_CHRONICLE_DIFFERENT_EVENT_INVALID:"),
+        "{err:#}"
+    );
+}
+
+fn assert_unreviewed_original(db: &Database, pair: &(String, String)) {
+    db.with_conn(|conn| {
+        let state: (String, String, i64, i64) = conn.query_row(
+            "SELECT status, current_revision_id,
+                    (SELECT count(*) FROM narrative_proposal_decisions WHERE proposal_id=p.id),
+                    (SELECT count(*) FROM narrative_proposal_revisions WHERE proposal_id=p.id)
+               FROM narrative_proposals p WHERE id=?1",
+            [&pair.0],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        assert_eq!(state, ("unreviewed".into(), pair.1.clone(), 0, 1));
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn assert_saved_different(db: &Database, receipt: &Value, revision: &str, ids: Value) {
+    let saved: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT decision_json FROM narrative_proposal_decisions
+          WHERE id=?1 AND revision_id=?2 AND actor_kind='human' AND decision='approved'",
+                [receipt["decisionId"].as_str().unwrap(), revision],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&saved).unwrap(),
+        different_answer(ids)
+    );
+}
+
+#[test]
+fn different_answer_accepts_only_distinct_live_candidates_on_create_as_new() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run = "run-different";
+    let set = current_chronicle_proposal_set_id(run);
+    let operation = event_create_payload("proposed", "New", "scene-1", 0);
+    let pairs = seed_current_chronicle_proposals(&db, run, &set, &[operation]);
+    seal_run_as_current_chronicle_with_matches(
+        &db,
+        run,
+        &[
+            json!({"status":"probable-duplicate", "candidates":["sealed","foreign","gone"], "reasons":["title-only"]}),
+        ],
+    );
+    for id in ["a", "b", "c", "d", "foreign", "gone"] {
+        insert_current_chronicle_catalog_event(&db, id, "New");
+    }
+    insert_current_chronicle_catalog_event(&db, "sealed", "Retitled");
+    insert_current_chronicle_catalog_event(&db, "other", "Other");
+    db.with_conn(|conn| Ok(conn.execute_batch(
+        "INSERT INTO projects (id) VALUES ('another');
+         UPDATE events SET project_id='another' WHERE id='foreign'; DELETE FROM events WHERE id='gone'",
+    )?)).unwrap();
+    assert_invalid_different(append_decision(
+        &db,
+        run,
+        &("missing".into(), pairs[0].1.clone()),
+        "approved",
+        Some(different_answer(json!([]))),
+    ));
+    let answer = |decision, value| append_decision(&db, run, &pairs[0], decision, Some(value));
+    for ids in [
+        json!(null),
+        json!("a"),
+        json!(["a", 1]),
+        json!([""]),
+        json!(["a", "a"]),
+        json!(["a", "b", "c", "d"]),
+        json!(["a", "foreign"]),
+        json!(["sealed", "gone"]),
+        json!(["a", "other", "b"]),
+    ] {
+        assert_invalid_different(answer("approved", different_answer(ids)));
+    }
+    for decision in ["held", "rejected", "deferred"] {
+        assert_invalid_different(answer(decision, different_answer(json!([]))));
+    }
+    assert_invalid_different(answer("approved", json!({"differentEventIds":[]})));
+    assert_invalid_different(answer(
+        "approved",
+        json!({"differentEventIds":[],"probableDuplicateChoice":"hold"}),
+    ));
+    assert_unreviewed_original(&db, &pairs[0]);
+    for ids in [json!([]), json!(["d", "sealed", "a"])] {
+        let receipt = answer("approved", different_answer(ids.clone())).unwrap();
+        assert_saved_different(&db, &receipt, &pairs[0].1, ids);
+    }
+}
+
+#[test]
+fn different_answer_requires_a_current_run_even_for_an_empty_array() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let operation = event_create_payload("proposed", "Title", "scene-1", 0);
+    let pairs = seed_current_chronicle_proposals(&db, "legacy", "legacy-set", &[operation]);
+    let approve = |value| append_decision(&db, "legacy", &pairs[0], "approved", Some(value));
+    assert_invalid_different(approve(different_answer(json!([]))));
+    assert_unreviewed_original(&db, &pairs[0]);
+    approve(json!({"probableDuplicateChoice":"create-as-new"})).unwrap();
+}
+
+#[test]
+fn different_answer_checks_the_new_revision_and_rolls_back_on_failure() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run = "run-different-edited";
+    let set = current_chronicle_proposal_set_id(run);
+    let original = event_create_payload("proposed", "Old", "scene-1", 0);
+    let pairs = seed_current_chronicle_proposals(&db, run, &set, &[original]);
+    seal_run_as_current_chronicle_with_matches(&db, run, &[json!({"status":"none"})]);
+    insert_current_chronicle_catalog_event(&db, "old", "Old");
+    insert_current_chronicle_catalog_event(&db, "new", "New");
+    let revised = event_create_payload("proposed", "New", "scene-1", 0);
+    let revise = |ids| {
+        narrative_extraction::narrative_extraction_revise_and_decide_as_human(
+            &db,
+            ReviseAndDecidePayload {
+                run_id: run.into(),
+                project_id: "project-1".into(),
+                proposal_id: pairs[0].0.clone(),
+                payload_json: current_chronicle_plan_proposal(&revised),
+                expected_current_revision_id: pairs[0].1.clone(),
+                decision: "approved".into(),
+                decision_json: Some(different_answer(ids)),
+                created_by: None,
+                reconciliation_envelope: Some(current_chronicle_envelope(
+                    run,
+                    &format!("{run}-task"),
+                    &revised,
+                )),
+                inherit_reconciliation_envelope: None,
+            },
+        )
+    };
+    assert_invalid_different(revise(json!(["new", "old"])));
+    assert_unreviewed_original(&db, &pairs[0]);
+    let receipt = revise(json!(["new"])).unwrap();
+    assert_saved_different(
+        &db,
+        &receipt,
+        receipt["revisionId"].as_str().unwrap(),
+        json!(["new"]),
+    );
+}
+
+fn same_event_answer(id: Value) -> Value {
+    json!({"probableDuplicateChoice":"skip-as-same", "existingEventId":id})
+}
+
+fn assert_invalid_event(result: anyhow::Result<Value>) {
+    let err = result.unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("NEX_CHRONICLE_EXISTING_EVENT_INVALID:"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn existing_event_id_requires_a_live_sealed_candidate_and_a_same_rejection() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run = "run-same";
+    let set = current_chronicle_proposal_set_id(run);
+    let operation = event_create_payload("proposed", "New", "scene-1", 0);
+    let pairs = seed_current_chronicle_proposals(&db, run, &set, &[operation]);
+    seal_run_as_current_chronicle_with_matches(
+        &db,
+        run,
+        &[
+            json!({"status":"probable-duplicate", "candidates":[42,"existing"], "reasons":["title-only"]}),
+        ],
+    );
+    insert_current_chronicle_catalog_event(&db, "existing", "Retitled");
+    insert_current_chronicle_catalog_event(&db, "42", "Unrelated");
+    assert_invalid_event(append_decision(
+        &db,
+        run,
+        &("missing".into(), pairs[0].1.clone()),
+        "rejected",
+        Some(same_event_answer(json!("existing"))),
+    ));
+    let answer =
+        |decision: &str, value: Value| append_decision(&db, run, &pairs[0], decision, Some(value));
+    for (decision, choice) in [
+        ("approved", "create-as-new"),
+        ("held", "hold"),
+        ("deferred", "skip-as-same"),
+        ("rejected", "hold"),
+    ] {
+        assert_invalid_event(answer(
+            decision,
+            json!({"probableDuplicateChoice":choice,"existingEventId":"existing"}),
+        ));
+    }
+    for id in [Value::Null, json!(42), json!(""), json!("42")] {
+        assert_invalid_event(answer("rejected", same_event_answer(id)));
+    }
+    let reject = || answer("rejected", same_event_answer(json!("existing")));
+    for sql in [
+        "INSERT INTO projects (id) VALUES ('foreign'); UPDATE events SET project_id='foreign' WHERE id='existing'",
+        "DELETE FROM events WHERE id='existing'",
+    ] {
+        db.with_conn(|conn| Ok(conn.execute_batch(sql)?)).unwrap();
+        assert_invalid_event(reject());
+    }
+    db.with_conn(|conn| {
+        let state: (String, i64) = conn.query_row(
+            "SELECT status, (SELECT count(*) FROM narrative_proposal_decisions WHERE proposal_id=p.id)
+               FROM narrative_proposals p WHERE id=?1",
+            [&pairs[0].0], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(state, ("unreviewed".into(), 0));
+        Ok(())
+    }).unwrap();
+    insert_current_chronicle_catalog_event(&db, "existing", "Retitled");
+    reject().unwrap();
+}
+
+#[test]
+fn same_revision_second_answer_replaces_the_first_in_both_orders() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run = "run-two-answers";
+    let set = current_chronicle_proposal_set_id(run);
+    let pairs = seed_current_chronicle_proposals(
+        &db,
+        run,
+        &set,
+        &[
+            event_create_payload("event-different-then-same", "First", "scene-1", 0),
+            event_create_payload("event-same-then-different", "Second", "scene-1", 0),
+        ],
+    );
+    let probable = json!({"status":"probable-duplicate", "candidates":["a","existing"], "reasons":["title-only"]});
+    seal_run_as_current_chronicle_with_matches(&db, run, &[probable.clone(), probable]);
+    for id in ["a", "existing"] {
+        insert_current_chronicle_catalog_event(&db, id, "Candidate");
+    }
+    let different = || ("approved", different_answer(json!(["a"])));
+    let same = || ("rejected", same_event_answer(json!("existing")));
+    // Latest Decision (created_at DESC, id DESC) as redecidable_proposals reads it,
+    // plus the Proposal status and the number of Decision rows.
+    let state = |pair: &(String, String)| -> (String, String, Value, i64, String) {
+        db.with_conn(|conn| {
+            let (status, count, revision): (String, i64, String) = conn.query_row(
+                "SELECT status,
+                        (SELECT count(*) FROM narrative_proposal_decisions WHERE proposal_id=p.id),
+                        current_revision_id
+                   FROM narrative_proposals p WHERE id=?1",
+                [&pair.0],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            let (decision, json): (String, String) = conn.query_row(
+                "SELECT decision, decision_json FROM narrative_proposal_decisions
+                  WHERE proposal_id=?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [&pair.0],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok((
+                status,
+                decision,
+                serde_json::from_str(&json).unwrap(),
+                count,
+                revision,
+            ))
+        })
+        .unwrap()
+    };
+    for (pair, first, second) in [
+        (&pairs[0], different(), same()),
+        (&pairs[1], same(), different()),
+    ] {
+        let first_receipt =
+            append_decision(&db, run, pair, first.0, Some(first.1.clone())).unwrap();
+        let (status, decision, json, count, revision) = state(pair);
+        assert_eq!((status.as_str(), decision.as_str()), (first.0, first.0));
+        assert_eq!(
+            (json, count, revision),
+            (first.1.clone(), 1, pair.1.clone())
+        );
+
+        // Same revision, the opposite answer: must succeed, not fail or be ignored.
+        let second_receipt =
+            append_decision(&db, run, pair, second.0, Some(second.1.clone())).unwrap();
+        assert_eq!(second_receipt["status"], second.0);
+        assert_ne!(second_receipt["decisionId"], first_receipt["decisionId"]);
+        let (status, decision, json, count, revision) = state(pair);
+        assert_eq!((status.as_str(), decision.as_str()), (second.0, second.0));
+        assert_eq!(json, second.1, "latest Decision carries the second answer");
+        assert_eq!(
+            json["probableDuplicateChoice"],
+            second.1["probableDuplicateChoice"]
+        );
+        assert_eq!(count, 2, "the first Decision row is kept, not overwritten");
+        assert_eq!(revision, pair.1, "the revision is unchanged");
+        let first_still_there: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM narrative_proposal_decisions
+                      WHERE id=?1 AND decision=?2 AND decision_json=?3",
+                    rusqlite::params![
+                        first_receipt["decisionId"].as_str().unwrap(),
+                        first.0,
+                        serde_json::to_string(&first.1).unwrap()
+                    ],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(first_still_there, 1);
+    }
+}
+
+#[test]
+fn existing_event_id_is_not_available_to_legacy_runs() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let operation = event_create_payload("proposed", "Title", "scene-1", 0);
+    let pairs = seed_current_chronicle_proposals(&db, "legacy", "legacy-set", &[operation]);
+    insert_current_chronicle_catalog_event(&db, "existing", "Title");
+    let reject = |value| append_decision(&db, "legacy", &pairs[0], "rejected", Some(value));
+    assert_invalid_event(reject(same_event_answer(json!("existing"))));
+    reject(json!({"probableDuplicateChoice":"skip-as-same"})).unwrap();
+}
+
+#[test]
+fn existing_event_id_is_checked_against_the_new_revision_in_revise_and_decide() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run = "run-same-edited";
+    let set = current_chronicle_proposal_set_id(run);
+    let original = event_create_payload("proposed", "Old", "scene-1", 0);
+    let pairs = seed_current_chronicle_proposals(&db, run, &set, &[original]);
+    seal_run_as_current_chronicle_with_matches(&db, run, &[json!({"status":"none"})]);
+    insert_current_chronicle_catalog_event(&db, "old", "Old");
+    insert_current_chronicle_catalog_event(&db, "new", "New");
+    let revised = event_create_payload("proposed", "New", "scene-1", 0);
+    let revise = |id: &str| {
+        narrative_extraction::narrative_extraction_revise_and_decide_as_human(
+            &db,
+            ReviseAndDecidePayload {
+                run_id: run.into(),
+                project_id: "project-1".into(),
+                proposal_id: pairs[0].0.clone(),
+                payload_json: current_chronicle_plan_proposal(&revised),
+                expected_current_revision_id: pairs[0].1.clone(),
+                decision: "rejected".into(),
+                decision_json: Some(same_event_answer(json!(id))),
+                created_by: None,
+                reconciliation_envelope: Some(current_chronicle_envelope(
+                    run,
+                    &format!("{run}-task"),
+                    &revised,
+                )),
+                inherit_reconciliation_envelope: None,
+            },
+        )
+    };
+    assert_invalid_event(revise("old"));
+    assert_eq!(revise("new").unwrap()["decision"], "rejected");
 }
 
 #[test]
@@ -5726,6 +6215,7 @@ fn get_run_review_bundle_returns_artifacts_proposals_and_latest_decision() {
     let proposals = bundle["proposals"].as_array().expect("proposals");
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0]["proposalId"], "prop-review-1");
+    assert!(proposals[0].get("existingEvents").is_none());
     assert_eq!(proposals[0]["proposalKey"], "ev-1:0");
     assert_eq!(proposals[0]["status"], "approved");
     assert_eq!(proposals[0]["currentRevisionId"], revision_id);

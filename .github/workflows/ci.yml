@@ -2311,12 +2311,13 @@ jobs:
           # The feature-off library suite already runs in the Shared Rust job. The
           # failpoint injection points are in backup_restore.rs and
           # migration_supervisor.rs, and the feature-only library tests are in
-          # backup_restore.rs and recovery.rs, so only these three modules' library
-          # tests are run here. Fail closed: a filter that stops matching, or a
-          # required failpoint-only test that did not run, fails.
+          # backup_restore.rs, recovery.rs and structure_health/tests.rs, so only
+          # these four modules' library tests are run here. Fail closed: a filter
+          # that stops matching, or a required failpoint-only test that did not run,
+          # fails.
           log="${RUNNER_TEMP:-/tmp}/migration-failpoint-lib.log"
           cargo test -p grimodex-db --features test-failpoints --lib -- \
-            backup_restore:: recovery:: migration_supervisor:: 2>&1 | tee "$log"
+            backup_restore:: recovery:: migration_supervisor:: structure_health:: 2>&1 | tee "$log"
           for required in \
             backup_restore::tests::finalize_marker_failpoint_keeps_restored_authority_and_runs_hook_once \
             backup_restore::tests::normal_restore_epoch_failpoints_never_leave_live_image_epochless \
@@ -2327,7 +2328,20 @@ jobs:
             recovery::tests::forensic_post_replace_failure_requires_recovery_not_main_only_success \
             recovery::tests::safe_mode_restore_after_live_seal_failpoint_keeps_wal_commits_and_marker \
             recovery::tests::safe_mode_restore_after_replace_failpoint_rolls_back_live \
-            recovery::tests::safe_mode_restore_after_rollback_snapshot_failpoint_leaves_live; do
+            recovery::tests::safe_mode_restore_after_rollback_snapshot_failpoint_leaves_live \
+            structure_health::tests::same_surface_check_panic_keeps_the_save_and_the_connection \
+            structure_health::tests::same_surface_check_rolls_back_independently_of_entry_save \
+            structure_health::tests::same_surface_check_runs_from_commit_apply_path \
+            structure_health::tests::same_surface_check_runs_from_commit_undo_and_redo_paths \
+            structure_health::tests::same_surface_check_runs_from_create_path \
+            structure_health::tests::same_surface_check_runs_from_history_undo_and_redo_paths \
+            structure_health::tests::same_surface_check_runs_from_map_extract_path \
+            structure_health::tests::same_surface_check_runs_from_sample_seed_path \
+            structure_health::tests::same_surface_check_runs_from_snapshot_restore_changed_path \
+            structure_health::tests::same_surface_check_runs_from_snapshot_restore_path \
+            structure_health::tests::same_surface_check_runs_from_trash_restore_path \
+            structure_health::tests::same_surface_check_skips_undo_of_bind_only_commit \
+            structure_health::tests::same_surface_check_skips_undo_of_relation_only_commit; do
             grep -Fxq "test $required ... ok" "$log"
           done
           passed="$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed; 0 failed;.*/\1/p' "$log" | head -n 1)"

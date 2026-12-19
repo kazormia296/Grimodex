@@ -10,7 +10,15 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import initSqlJs from "sql.js";
 import wasm from "sql.js/dist/sql-wasm.wasm?url";
 import { toast } from "sonner";
@@ -34,6 +42,7 @@ import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore
 import {
   _resetGridBeatMutationQueueForTests,
   isGridBeatMutationRunning,
+  isGridBeatPending,
   runGridBeatMutation,
 } from "@/features/editor/beat/gridBeatMutationQueue";
 import { UnplacedBeatItem } from "@/features/editor/UnplacedBeatItem";
@@ -49,6 +58,7 @@ import { useAgentProseStaging } from "@/features/editor/inlineAi/useAgentProseSt
 import { useInlineAiStore as ai } from "@/features/editor/inlineAi/inlineAiStore";
 import { registerEditorDocument } from "@/features/editor/inlineAi/editorDocumentRegistry";
 import { generateInlineAi } from "@/features/editor/inlineAi/inlineAiApi";
+import { canReadNodeForAi } from "@/features/tree/noteAiVisibility";
 import { GridSceneCard } from "./GridSceneCard";
 
 vi.mock("@/features/tree/api", async (original) => ({
@@ -65,6 +75,28 @@ vi.mock("@/features/editor/inlineAi/inlineAiApi", async (original) => ({
 vi.mock("@/features/project/api", async (original) => ({
   ...(await original<typeof import("@/features/project/api")>()),
   getProject: async () => ({ language: "ja" }),
+}));
+// 書く直前の DB の読み（loadBeatOperationTarget）は、この試験の DB の一行（版・置き場）を返す模型にする。
+// 書込みは下の saveSceneBeatsOnly の mock が行い、その行を更新する。
+vi.mock("@/features/editor/beat/loadBeatOperationTarget", () => ({
+  loadBeatOperationTarget: async () => {
+    const current = row();
+    const parsed: unknown = JSON.parse(current.unplacedBeatsDoc);
+    return {
+      status: "loaded",
+      projectId: current.projectId,
+      version: current.version,
+      content: current.content,
+      beats: (Array.isArray(parsed) ? parsed : []).filter(
+        (beat) => beat != null && typeof beat === "object",
+      ),
+      placedBeatIds: new Set<string>(),
+      expectedTarget: {
+        liveSceneFileBacked: false,
+        sceneIncarnationId: "incarnation-admission",
+      },
+    };
+  },
 }));
 vi.mock("@/features/agent-writes/prose", async (original) => ({
   ...(await original<typeof import("@/features/agent-writes/prose")>()),
@@ -144,6 +176,7 @@ const persist: typeof saveSceneBeatsOnly = async (_, payload) => {
   return {
     contentVersion: row().version,
     unplacedBeatPreview: JSON.stringify(stored().map((b) => b.content[0].text)),
+    unplacedBeatIds: stored().map((b) => b.id),
     contentUpdatedAt: "test",
   };
 };
@@ -157,13 +190,20 @@ function holdWrite(fail: boolean) {
   return () => act(async () => gate.release());
 }
 
+beforeAll(async () => {
+  // ブラウザ試験の保存先（browser mock）は、最初の読みで初期化される。
+  // その 1 回を、計時の対象になる試験の前に済ませる。
+  await canReadNodeForAi(scene.id);
+});
 beforeEach(() => {
   vi.clearAllMocks();
   seedWritableProject();
   useTreeStore.setState({
     nodes: [scene, makeNodeData({ id: "other" })],
     activeSceneId: "other",
-    nodePreviews: { s: { unplaced: '["old"]', placed: null } },
+    nodePreviews: {
+      s: { unplaced: '["old"]', placed: null, unplacedBeatIds: [beat.id] },
+    },
   });
   db.run("DELETE FROM scene").run("INSERT INTO scene VALUES(1,?)", [
     JSON.stringify([beat]),
@@ -251,6 +291,14 @@ async function checkAi(
     await act(async () => {
       await action();
     });
+    // 送らない経路の知らせは、保存値の読みの後に出ることがある。
+    // 0 回を数える前に知らせを待つ。
+    if (blocked)
+      await waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(
+          i18next.t("inlineAi.gridBeatPending"),
+        ),
+      );
     expect.soft(starts).toHaveBeenCalledTimes(blocked ? 0 : 1);
     expect.soft(generateInlineAi).toHaveBeenCalledTimes(blocked ? 0 : sends);
     if (blocked)
@@ -387,7 +435,7 @@ describe.each([true, false])("Grid 先着 (追加=%s)", (add) => {
     );
   }
 
-  it.each([true, false])("静止と離脱失敗の再試行 (失敗=%s)", async (fail) => {
+  it.each([true, false])("静止と離脱の保存 (失敗=%s)", async (fail) => {
     const view = grid(add);
     const input = await view.edit("new");
     const end = holdWrite(fail);
@@ -404,16 +452,19 @@ describe.each([true, false])("Grid 先着 (追加=%s)", (add) => {
         );
         expect(recovery()).toMatchObject([{ text: "new" }]);
         await checkAi(true);
-        await act(async () => flush());
+        // 閉じた後の失敗は、次の静止点では書かれず、回収に入る。
+        await act(async () => expect(flush()).rejects.toThrow());
       } else expect(error).toBeUndefined();
     } finally {
       lease.release();
     }
     expect(input.isConnected).toBe(false);
-    expect(recovery()).toEqual([]);
-    expect(row().version).toBe(2);
-    expect(writes).toHaveBeenCalledTimes(fail ? 2 : 1);
-    await checkAi(false);
+    expect(recovery()).toEqual(
+      fail ? [expect.objectContaining({ text: "new" })] : [],
+    );
+    expect(row().version).toBe(fail ? 1 : 2);
+    expect(writes).toHaveBeenCalledTimes(1);
+    await checkAi(fail);
   });
 
   it("離脱後の未取消失敗を明示破棄すると解放", async () => {
@@ -457,7 +508,7 @@ it("計画217: 未配置欄が追従した後の Escape・先行失敗で AI を
     store: stored(),
     field: text(),
     db: row().unplacedBeatsDoc,
-  }).toEqual({ store: [beat], field: "new", db: JSON.stringify([beat]) });
+  }).toEqual({ store: [beat], field: "old", db: JSON.stringify([beat]) });
   await checkAi(false);
   field.unmount();
   const reopened = render(<Field />);
@@ -586,6 +637,20 @@ for (const confirm of ["Enter", "blur", "静止"]) {
   );
 }
 
+it("保存の途中で取消して開き直した再編集は、先の保存が成功した後の保存も拒まない", async () => {
+  const view = grid(false);
+  const first = await view.edit("new1");
+  const end = holdWrite(false);
+  press(first, "Enter");
+  // 製品が書込みの前に DB の列を 1 回読む await を足したため、操作の直後には書込みが始まっていない。
+  await waitFor(() => expect(writes).toHaveBeenCalledOnce());
+  press(first, "Escape");
+  const again = await view.edit("new2");
+  press(again, "Enter");
+  await end();
+  expect(JSON.parse(row().unplacedBeatsDoc)[0].content[0].text).toBe("new2");
+});
+
 it("旧取消の失敗で再編集分と別欄の印を外さない", async () => {
   const a = grid(false);
   const old = await a.edit("first");
@@ -669,6 +734,33 @@ for (const split of [false, true]) {
     },
   );
 }
+
+it("Grid 入力中の直送の insert と replace を、受取先の準備後に照合する", async () => {
+  const { editor, diff } = pane();
+  renderHook(() => useAgentProseStaging(editor, "s", diff, 0));
+  const input = await grid(true).edit("new");
+  const staging = useProseStagingStore.getState;
+  for (const mode of ["insert", "replace"] as const) {
+    expect(isGridBeatPending("s")).toBe(true);
+    await act(async () =>
+      staging().enqueue({
+        sceneId: "s",
+        stagingId: mode,
+        mode,
+        text: "x",
+        replaceFrom: 1,
+        replaceTo: 2,
+      }),
+    );
+    expect(ai.getState().status).toBe("diffShown");
+    expect(ai.getState().stagingId).toBe(mode);
+    expect(editor.getText()).toBe(mode === "insert" ? "xabc" : "axbc");
+    expect(staging().pending).toBeNull();
+    await act(async () => diff.rejectOrAbort());
+    expect(editor.getText()).toBe("abc");
+  }
+  press(input, "Escape");
+});
 
 const firstWorkspace = { path: "dummy", openRevision: 1 };
 const nextWorkspace = { ...firstWorkspace, openRevision: 2 };

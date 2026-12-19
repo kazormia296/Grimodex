@@ -152,11 +152,44 @@
               }
             },
             "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "ruleId",
+              "version",
+              "identityScope",
+              "observationStorageClass",
+              "writerAuthority",
+              "reasonCodes",
+              "observationFields",
+              "materialBasisFields"
+            ],
+            "properties": {
+              "ruleId": { "const": "narrative.health.ambiguous-identity" },
+              "version": { "const": 1 },
+              "identityScope": { "const": "entry-surface" },
+              "observationStorageClass": { "const": "durable-derived-history" },
+              "writerAuthority": { "const": "structure-health-detector-transaction" },
+              "reasonCodes": { "const": ["surface-matches-multiple-entries"] },
+              "observationFields": { "$ref": "#/$defs/entrySurfaceFields" },
+              "materialBasisFields": { "$ref": "#/$defs/entrySurfaceFields" }
+            },
+            "additionalProperties": false
           }
         ]
       }
     },
     "negativeFixture": { "type": "string", "minLength": 1 }
+  },
+  "$defs": {
+    "entrySurfaceFields": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "uniqueItems": true,
+      "items": { "enum": ["stableSubject", "reasonCode", "evidenceDetailDigest"] }
+    }
   },
   "additionalProperties": false
 }

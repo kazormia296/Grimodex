@@ -1,0 +1,29 @@
+{
+  "codex": {
+    "stateHistory": {
+      "title": "Change history",
+      "showDeleted": "Show deleted changes",
+      "hideDeleted": "Hide deleted changes",
+      "empty": "No changes have been recorded for this entry yet.",
+      "entryNotFound": "This entry was not found in this work.",
+      "invalidCursor": "Could not load more. Please read again from the beginning.",
+      "unavailable": "Could not open the history. Please try again.",
+      "reloadFirst": "Read from the beginning",
+      "loadMore": "Load more",
+      "version": "Version {{version}}",
+      "deleted": "Deleted",
+      "valueUnknown": "(unknown)",
+      "valueEnded": "(ended)",
+      "placementInOrder": "Reading order {{position}}",
+      "placementOutside": "Outside reading order",
+      "sceneMissing": "Scene not found",
+      "unreadable": "This change cannot be read",
+      "facet": {
+        "role": "Role",
+        "age": "Age",
+        "goal": "Motivation & goals",
+        "other": "Other attribute"
+      }
+    }
+  }
+}

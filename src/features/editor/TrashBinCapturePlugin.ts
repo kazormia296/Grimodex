@@ -138,6 +138,7 @@ function flushBuffer(
 export function createTrashBinCapturePlugin(): Plugin<TrashBinCaptureState> {
   // バッファは plugin インスタンスごとに 1 つ (closure でエディタ単位)
   let buffer: BackspaceBuffer | null = null;
+  let generation = 0;
   const participantId = nextTempId().replace("trash-pending", "trash-capture");
 
   const flushCurrentBuffer = (): void => {
@@ -153,6 +154,7 @@ export function createTrashBinCapturePlugin(): Plugin<TrashBinCaptureState> {
   };
 
   const scheduleFlush = (b: BackspaceBuffer) => {
+    generation++;
     if (b.timerId !== null) clearTimeout(b.timerId);
     b.timerId = setTimeout(() => {
       try {
@@ -357,6 +359,7 @@ export function createTrashBinCapturePlugin(): Plugin<TrashBinCaptureState> {
       let unregister = () => {};
       const participant = {
         id: participantId,
+        generation: () => generation,
         flush: async () => {
           // participant stage precedes the trash store's scoped-mutations
           // provider, so the latter can durably drain this newly transferred

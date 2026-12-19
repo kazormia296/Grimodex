@@ -3968,6 +3968,321 @@ fn bulk_approve_writes_the_unsealed_child_and_its_human_approval() {
 
 const TWO_WINDOW_FIRST_EVENT: &str = "fbe1f4a3-bd22-4dd4-a6d1-87456eb7fc08";
 
+/// The title the first proposal's current Revision carries.
+fn first_proposal_title(conn: &Connection) -> String {
+    conn.query_row(
+        "SELECT json_extract(payload_json, '$.title') FROM narrative_proposal_revisions WHERE id = ?1",
+        [TWO_WINDOW_UNREVIEWED_REVISION],
+        |row| row.get(0),
+    )
+    .expect("the first proposal's title")
+}
+
+/// proposalId -> the candidate events the review card lists for it (`existingEvents`).
+fn card_candidate_events(
+    db: &Database,
+    fixture: &Fixture,
+    run: &str,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let bundle = narrative_extraction_get_run_review_bundle(
+        db,
+        RunRefPayload {
+            run_id: run.to_owned(),
+            project_id: fixture.project().to_owned(),
+            chronicle_blocked_discard: None,
+        },
+    )
+    .expect("review bundle");
+    bundle["proposals"]
+        .as_array()
+        .expect("proposals")
+        .iter()
+        .map(|proposal| {
+            let events = proposal["existingEvents"]
+                .as_array()
+                .expect("existingEvents")
+                .iter()
+                .map(|event| event["eventId"].as_str().expect("event id").to_owned())
+                .collect();
+            (
+                proposal["proposalId"]
+                    .as_str()
+                    .expect("proposal id")
+                    .to_owned(),
+                events,
+            )
+        })
+        .collect()
+}
+
+/// An event row of the Run's project that carries `title`: the fixture has none.
+fn insert_project_event(conn: &Connection, event: &str, title: &str) {
+    let inserted = conn
+        .execute(
+            "INSERT INTO events (id, project_id, title)
+             SELECT ?1, s.project_id, ?2
+               FROM narrative_proposals p
+               JOIN narrative_proposal_sets s ON s.id = p.proposal_set_id
+              WHERE p.id = ?3",
+            params![event, title, TWO_WINDOW_FIRST_PROPOSAL],
+        )
+        .expect("an event row of the project");
+    assert_eq!(inserted, 1, "the event belongs to the Run's project");
+}
+
+fn record_application(conn: &Connection, proposal: &str, id: &str) -> rusqlite::Result<()> {
+    let inserted = conn.execute(
+        "INSERT INTO narrative_proposal_applications
+             (id,commit_id,proposal_id,revision_id,applied_entity_kind,applied_entity_id,created_at)
+         SELECT ?2,?2,id,current_revision_id,'event',?2,'1' FROM narrative_proposals WHERE id=?1",
+        params![proposal, id],
+    )?;
+    assert_eq!(inserted, 1);
+    Ok(())
+}
+
+#[test]
+fn a_candidate_lookup_that_fails_keeps_the_proposal_out() {
+    let (fixture, db) = bulk_two_window_two_targets();
+    let before = read_bulk_approvals(&db, &fixture, TWO_WINDOW_RUN);
+    assert_eq!(before[TWO_WINDOW_FIRST_PROPOSAL]["eligible"], true);
+    assert_eq!(before[TWO_WINDOW_SECOND_PROPOSAL]["eligible"], true);
+    db.with_conn(|conn| {
+        // Only the candidate query requires this index (INDEXED BY). An applied
+        // sibling skips that query and proves the same Plan is still readable.
+        conn.execute_batch("DROP INDEX idx_narrative_decisions_proposal_created_id")?;
+        record_application(conn, TWO_WINDOW_SECOND_PROPOSAL, "control")?;
+        Ok(())
+    })
+    .expect("break only the candidate query");
+    assert_bulk_refused(&db, &fixture, TWO_WINDOW_SECOND_PROPOSAL, &["applied"]);
+    assert_bulk_refused(
+        &db,
+        &fixture,
+        TWO_WINDOW_FIRST_PROPOSAL,
+        &["plan-unavailable"],
+    );
+}
+
+#[test]
+fn an_applied_proposal_ignores_a_same_title_import_from_another_run() {
+    let (fixture, db) = bulk_two_window(|_| {});
+    db.with_conn(|conn| {
+        insert_project_event(conn, "other", &first_proposal_title(conn));
+        let inserted = conn.execute(
+            "INSERT INTO narrative_apply_commits
+                 (id,project_id,run_id,proposal_set_id,request_id,plan_digest,status,created_at)
+             SELECT 'other',s.project_id,s.run_id,s.id,'other','digest','applied','1'
+               FROM narrative_proposals p JOIN narrative_proposal_sets s ON s.id=p.proposal_set_id
+              WHERE p.id=?1 AND s.run_id<>?2",
+            params![TWO_WINDOW_OTHER_RUN_PROPOSAL, TWO_WINDOW_RUN],
+        )?;
+        assert_eq!(inserted, 1);
+        record_application(conn, TWO_WINDOW_OTHER_RUN_PROPOSAL, "other")?;
+        conn.execute_batch(
+            "INSERT INTO narrative_application_contributions
+                 (id,project_id,application_id,commit_id,proposal_id,revision_id,
+                  target_object_identity,field_path,target_state,created_at)
+             SELECT a.id,c.project_id,a.id,c.id,a.proposal_id,a.revision_id,
+                    a.applied_entity_id,'title','unchanged','1'
+               FROM narrative_proposal_applications a JOIN narrative_apply_commits c ON c.id=a.commit_id
+              WHERE a.id='other';",
+        )?;
+        Ok(())
+    })
+    .expect("another run's import");
+    assert_bulk_refused(
+        &db,
+        &fixture,
+        TWO_WINDOW_FIRST_PROPOSAL,
+        &["candidate-events"],
+    );
+    db.with_conn(|conn| {
+        record_application(conn, TWO_WINDOW_FIRST_PROPOSAL, "own")?;
+        Ok(())
+    })
+    .expect("apply the first proposal");
+    assert_bulk_refused(&db, &fixture, TWO_WINDOW_FIRST_PROPOSAL, &["applied"]);
+}
+
+#[test]
+fn a_new_candidate_between_approvals_prevents_the_second_write() {
+    let (fixture, db) = bulk_two_window_two_targets();
+    let before = read_bulk_approvals(&db, &fixture, TWO_WINDOW_RUN);
+    assert_eq!(before[TWO_WINDOW_SECOND_PROPOSAL]["eligible"], true);
+    let mut after_first = None;
+    let result = bulk_approve_both_with_a_write_between(&fixture, &db, |conn| {
+        let title = revision_title(&db, TWO_WINDOW_SECOND_ROOT);
+        insert_project_event(conn, "new-candidate", &title);
+        after_first = Some(bulk_state(&db));
+    });
+    assert_eq!(
+        result["approved"][0]["proposalId"],
+        TWO_WINDOW_FIRST_PROPOSAL
+    );
+    assert_eq!(result["failed"], json!([]));
+    assert_eq!(
+        result["skipped"],
+        json!([{"proposalId": TWO_WINDOW_SECOND_PROPOSAL, "reasons": ["candidate-events"]}])
+    );
+    assert_eq!(bulk_state(&db), after_first.expect("first target finished"));
+}
+
+/// The second proposal moved back to its AI root (as `bulk_two_window_two_targets` does)
+/// and given the first proposal's title, with its Envelope resealed. Its earlier answer
+/// is then recorded by `native_answer`.
+fn second_proposal_at_root_with_first_title(conn: &Connection) {
+    let title = first_proposal_title(conn);
+    conn.execute(
+        "UPDATE narrative_proposals
+            SET status = 'unreviewed', current_revision_id = ?2,
+                payload_json = (SELECT payload_json FROM narrative_proposal_revisions WHERE id = ?2)
+          WHERE id = ?1",
+        params![TWO_WINDOW_SECOND_PROPOSAL, TWO_WINDOW_SECOND_ROOT],
+    )
+    .expect("move the second proposal back to its AI root");
+    conn.execute(
+        "DELETE FROM narrative_proposal_decisions WHERE proposal_id = ?1",
+        params![TWO_WINDOW_SECOND_PROPOSAL],
+    )
+    .expect("remove the second proposal's approval");
+    reseal_event(
+        conn,
+        TWO_WINDOW_SECOND_ROOT,
+        &|payload| payload["title"] = json!(title),
+        &[("significance", "scene-level")],
+    );
+}
+
+/// A Human answer recorded by the production Native path, with the answer's fields as
+/// given. `decision` is the Proposal's status after the answer.
+fn native_answer(
+    db: &Database,
+    fixture: &Fixture,
+    revision: &str,
+    decision: &str,
+    decision_json: Value,
+) {
+    let proposal = db
+        .with_conn(|conn| Ok(proposal_id(conn, revision)))
+        .expect("proposal owner");
+    narrative_extraction_append_human_decision(
+        db,
+        AppendDecisionPayload {
+            run_id: fixture.manifest["runId"]
+                .as_str()
+                .expect("owning Run")
+                .to_owned(),
+            project_id: fixture.project().to_owned(),
+            proposal_id: proposal,
+            revision_id: revision.to_owned(),
+            decision: decision.to_owned(),
+            decision_json: Some(decision_json),
+            created_by: Some("nir1-retrieval-test".to_owned()),
+        },
+    )
+    .expect("production Native Human answer");
+}
+
+/// An event of the project carries the first proposal's title, so the card lists it as a
+/// candidate and the proposal is not a bulk-approval target. The write path refuses it
+/// the same way and writes nothing. One by one, the proposal is still approved.
+#[test]
+fn a_current_candidate_event_keeps_the_proposal_out_of_the_bulk_approval() {
+    let (fixture, db) = bulk_two_window(|conn| {
+        let title = first_proposal_title(conn);
+        insert_project_event(conn, TWO_WINDOW_FIRST_EVENT, &title);
+    });
+    let cards = card_candidate_events(&db, &fixture, TWO_WINDOW_RUN);
+    assert!(
+        cards[TWO_WINDOW_FIRST_PROPOSAL]
+            .iter()
+            .any(|event| event == TWO_WINDOW_FIRST_EVENT),
+        "the card lists the candidate: {cards:?}"
+    );
+    assert_bulk_refused(
+        &db,
+        &fixture,
+        TWO_WINDOW_FIRST_PROPOSAL,
+        &["candidate-events"],
+    );
+    native_human_decision(&db, &fixture, TWO_WINDOW_UNREVIEWED_REVISION, "approved");
+}
+
+/// An earlier answer "the same as this event" (rejected as the same, the event as
+/// `existingEventId`) names the event for the first proposal, which has the same title as
+/// the answered one. The Native path takes the answer only while the event is a candidate
+/// of the answered proposal, so the event is renamed after the answer: then only the earlier
+/// answer still makes it a candidate for the first proposal. The proposal stays out of the
+/// bulk approval.
+#[test]
+fn an_earlier_same_answer_keeps_the_proposal_out_of_the_bulk_approval() {
+    let (fixture, db) = bulk_two_window(|conn| {
+        second_proposal_at_root_with_first_title(conn);
+        let title = first_proposal_title(conn);
+        insert_project_event(conn, TWO_WINDOW_FIRST_EVENT, &title);
+    });
+    native_answer(
+        &db,
+        &fixture,
+        TWO_WINDOW_SECOND_ROOT,
+        "rejected",
+        json!({
+            "probableDuplicateChoice": "skip-as-same",
+            "existingEventId": TWO_WINDOW_FIRST_EVENT
+        }),
+    );
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE events SET title = 'The old quay' WHERE id = ?1",
+            [TWO_WINDOW_FIRST_EVENT],
+        )?;
+        Ok(())
+    })
+    .expect("the event is renamed after the answer");
+    let cards = card_candidate_events(&db, &fixture, TWO_WINDOW_RUN);
+    assert!(
+        cards[TWO_WINDOW_FIRST_PROPOSAL]
+            .iter()
+            .any(|event| event == TWO_WINDOW_FIRST_EVENT),
+        "the earlier answer still lists the event: {cards:?}"
+    );
+    assert_bulk_refused(
+        &db,
+        &fixture,
+        TWO_WINDOW_FIRST_PROPOSAL,
+        &["candidate-events"],
+    );
+}
+
+/// An earlier answer "a different event" (approved as a new event, the event in
+/// `differentEventIds`) does not remove the candidate: the event of the same title stays a
+/// candidate, and the proposal stays out of the bulk approval.
+#[test]
+fn an_earlier_different_answer_keeps_the_proposal_out_of_the_bulk_approval() {
+    let (fixture, db) = bulk_two_window(|conn| {
+        second_proposal_at_root_with_first_title(conn);
+        let title = first_proposal_title(conn);
+        insert_project_event(conn, TWO_WINDOW_FIRST_EVENT, &title);
+    });
+    native_answer(
+        &db,
+        &fixture,
+        TWO_WINDOW_SECOND_ROOT,
+        "approved",
+        json!({
+            "probableDuplicateChoice": "create-as-new",
+            "differentEventIds": [TWO_WINDOW_FIRST_EVENT]
+        }),
+    );
+    assert_bulk_refused(
+        &db,
+        &fixture,
+        TWO_WINDOW_FIRST_PROPOSAL,
+        &["candidate-events"],
+    );
+}
+
 /// 見せる理由（R1〜R4、未知の値は R0）が付く提案は、一覧に入れても書かれず、理由が返る。
 /// 読み出しの判定と、書く直前の判定は同じ。
 #[test]

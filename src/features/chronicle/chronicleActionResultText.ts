@@ -1,6 +1,7 @@
 import i18next from "@/lib/i18n";
 import type { TFunction } from "i18next";
 import type { ChronicleBatchApplyResult } from "./chronicleBatchApply";
+import { describeCandidateEventsCount } from "./chronicleBulkApprovalReasons";
 import type { ChronicleProposalActionResult } from "./extraction/chronicleProposalActions";
 
 const translations = {
@@ -78,6 +79,13 @@ const translations = {
       "create-as-new": "別の出来事として入れる",
       "skip-as-same": "同じものとして入れない",
       hold: "保留",
+    },
+    eventReasons: {
+      "same-title": "同じ題",
+      "same-imported-title": "取り込んだ時の題と同じ",
+      "same-quote": "同じ引用",
+      "previously-same": "前に『同じ』と答えた",
+      "previously-different": "前に違うと答えた",
     },
   },
   en: {
@@ -157,6 +165,13 @@ const translations = {
       "skip-as-same": "Skip as the same event",
       hold: "Put on hold",
     },
+    eventReasons: {
+      "same-title": "Same title",
+      "same-imported-title": "Same as the title at import",
+      "same-quote": "Same quote",
+      "previously-same": "You answered “same” before",
+      "previously-different": "You answered “different” before",
+    },
   },
 };
 
@@ -229,12 +244,21 @@ export function chronicleBatchApplyResultText(
   for (const { result } of items) {
     if (result.kind === "approved-not-applied") reasons[result.reason] += 1;
   }
-  const { "approved-not-applied": _approvedNotApplied, ...otherCounts } =
-    counts;
+  const {
+    "approved-not-applied": _approvedNotApplied,
+    "candidate-events": candidateEvents,
+    ...otherCounts
+  } = counts;
   const phrases = Object.entries({ ...otherCounts, ...reasons }).flatMap(
     ([kind, count]) =>
       count > 0 ? [t(`chronicle.actionResult.batch.${kind}`, { count })] : [],
   );
+  // 似た出来事の候補で見送った件数は、問 375 の既存の文を使う（英語の訳は無い）。
+  const candidateLine = describeCandidateEventsCount(
+    candidateEvents,
+    (key, fallback, options) => t(key, fallback, options),
+  );
+  if (candidateLine) phrases.push(candidateLine);
   return phrases.length > 0
     ? phrases.join(t("chronicle.actionResult.batch.separator")) +
         t("chronicle.actionResult.batch.end")

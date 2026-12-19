@@ -231,8 +231,8 @@ describe("Chronicle bulk approve (BAO/1)", () => {
       });
     const state = useChronicleExtractionStore.getState;
 
-    it("sends the 4097 available applied revisions in two batches, then reads once", async () => {
-      const available = Array.from({ length: 4097 }, (_, i) =>
+    it("sends the 201 available applied revisions in two batches, then reads once", async () => {
+      const available = Array.from({ length: 201 }, (_, i) =>
         applied(String(i)),
       );
       state().setProjection(
@@ -244,7 +244,7 @@ describe("Chronicle bulk approve (BAO/1)", () => {
           { ...applied("absent"), redecide: null },
         ]),
       );
-      expect(selectChronicleReapprovalCount(state())).toBe(4097);
+      expect(selectChronicleReapprovalCount(state())).toBe(201);
       const targets = available.map(({ proposalId, revisionId }) => ({
         proposalId,
         revisionId,
@@ -267,15 +267,15 @@ describe("Chronicle bulk approve (BAO/1)", () => {
         ),
       );
       expect(await reapproveChronicleProposals()).toEqual({
-        approved: 4097,
+        approved: 201,
         skipped: [],
         failed: [],
         stopped: false,
         refreshed: true,
       });
       expect(reapproveMock.mock.calls).toEqual([
-        [{ projectId: "project-a", targets: targets.slice(0, 4096) }],
-        [{ projectId: "project-a", targets: targets.slice(4096) }],
+        [{ projectId: "project-a", targets: targets.slice(0, 200) }],
+        [{ projectId: "project-a", targets: targets.slice(200) }],
       ]);
       expect(getRunReviewBundleMock).toHaveBeenCalledTimes(1);
     });
@@ -672,6 +672,95 @@ describe("Chronicle bulk approve (BAO/1)", () => {
       );
       expect(outcome.notSent).toBe(3);
     });
+
+    it("counts the unreviewed applicable proposals that wait for a candidate, also with other reasons", async () => {
+      const applied = {
+        commitId: "commit-x",
+        revisionId: "rev-x",
+        appliedEntityKind: "event",
+        appliedEntityId: "event-x",
+        createdAt: "2026-11-12T00:00:00.000Z",
+        applicationKind: "normal",
+        compensatesApplicationId: null,
+      } as const;
+      const waiting = {
+        eligible: false,
+        reasons: ["candidate-events"],
+      } as const;
+      useChronicleExtractionStore.getState().setProjection(
+        projection([
+          proposal("a", { bulkApproval: waiting }),
+          proposal("b", {
+            bulkApproval: {
+              eligible: false,
+              reasons: ["r3-significance", "candidate-events"],
+            },
+          }),
+          // Not counted: another status, not applicable, already applied, or no candidate.
+          proposal("c", { status: "held", bulkApproval: waiting }),
+          proposal("d", { status: "deferred", bulkApproval: waiting }),
+          proposal("e", { status: "rejected", bulkApproval: waiting }),
+          proposal("f", { status: "approved", bulkApproval: waiting }),
+          proposal("g", {
+            applicability: "already-satisfied",
+            bulkApproval: waiting,
+          }),
+          proposal("h", { application: applied, bulkApproval: waiting }),
+          proposal("i", {
+            bulkApproval: { eligible: false, reasons: ["r3-significance"] },
+          }),
+          proposal("j", { bulkApproval: null }),
+        ]),
+      );
+      // Nothing is sent, so the count reads the list as it is now.
+      const outcome = await bulkApproveChronicleProposals();
+      expect(bulkApproveMock).not.toHaveBeenCalled();
+      expect(outcome.candidateEvents).toBe(2);
+    });
+
+    it("counts the list read after the command, not the list before it", async () => {
+      useChronicleExtractionStore
+        .getState()
+        .setProjection(
+          projection([
+            proposal("a", { bulkApproval: ELIGIBLE }),
+            proposal("b", { bulkApproval: null }),
+            proposal("c", { bulkApproval: null }),
+          ]),
+        );
+      bulkApproveMock.mockResolvedValue({
+        approved: [
+          { proposalId: "a", revisionId: "rev-a-child", decisionId: "d-a" },
+        ],
+        skipped: [],
+        failed: [],
+        stopped: false,
+      });
+      getRunReviewBundleMock.mockResolvedValue(
+        bundle([
+          nativeRow("a", {
+            status: "approved",
+            currentRevisionId: "rev-a-child",
+            bulkApproval: { eligible: false, reasons: ["approved", "edited"] },
+          }),
+          nativeRow("b", {
+            bulkApproval: { eligible: false, reasons: ["candidate-events"] },
+          }),
+          nativeRow("c", {
+            bulkApproval: {
+              eligible: false,
+              reasons: ["r3-significance", "candidate-events"],
+            },
+          }),
+        ]),
+      );
+      const outcome = await bulkApproveChronicleProposals();
+      expect(outcome).toMatchObject({
+        approved: 1,
+        refreshed: true,
+        candidateEvents: 2,
+      });
+    });
   });
 
   describe("judgement re-read after one-at-a-time operations", () => {
@@ -999,6 +1088,26 @@ describe("Chronicle bulk approve (BAO/1)", () => {
       release(bundle([nativeRow("a")]));
       await slow;
       expect(rowsInStore()[0]?.bulkApproval).toBeNull();
+    });
+
+    it("copies event hints on refresh and clears them when absent", async () => {
+      useChronicleExtractionStore
+        .getState()
+        .setProjection(projection([proposal("a")]));
+      const existingEvents = [
+        { eventId: "e", reasons: ["same-quote"] },
+      ] as const;
+      getRunReviewBundleMock.mockResolvedValueOnce(
+        bundle([nativeRow("a", { existingEvents })]),
+      );
+      await refreshChronicleBulkApprovalJudgements();
+      const hints = rowsInStore()[0]?.existingEvents;
+      expect(hints).toEqual(existingEvents);
+      expect(hints).not.toBe(existingEvents);
+      expect(hints?.[0]?.reasons).not.toBe(existingEvents[0].reasons);
+      getRunReviewBundleMock.mockResolvedValueOnce(bundle([nativeRow("a")]));
+      await refreshChronicleBulkApprovalJudgements();
+      expect(rowsInStore()[0]?.existingEvents).toBeUndefined();
     });
 
     it("reflects Native’s latest decision on the same revision", async () => {

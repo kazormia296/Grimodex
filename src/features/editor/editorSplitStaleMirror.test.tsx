@@ -241,6 +241,33 @@ vi.mock("@/features/tree/api", async (importOriginal) => {
     saveSceneBeatsOnly: vi.fn(actual.saveSceneBeatsOnly),
   };
 });
+// Grid の書込みの直前の読み（loadBeatOperationTarget）は、この試験の偽の場面（harness.rows）の列を返す模型にする。
+vi.mock("@/features/editor/beat/loadBeatOperationTarget", () => ({
+  loadBeatOperationTarget: async (sceneId: string) => {
+    const { listPlacedBeatsFromJson } =
+      await import("@/features/editor/beat/listPlacedBeats");
+    const row = harness.rows[sceneId];
+    if (!row) return { status: "rejected", reason: "missing-scene" };
+    const parsed: unknown = JSON.parse(row.unplacedBeatsDoc ?? "[]");
+    const beats = (Array.isArray(parsed) ? parsed : []).filter(
+      (beat: unknown) => beat != null && typeof beat === "object",
+    );
+    return {
+      status: "loaded",
+      projectId: "project-1",
+      version: row.version,
+      content: row.content,
+      beats,
+      placedBeatIds: new Set(
+        listPlacedBeatsFromJson(JSON.parse(row.content)).map((p) => p.beatId),
+      ),
+      expectedTarget: {
+        liveSceneFileBacked: false,
+        sceneIncarnationId: "incarnation-1",
+      },
+    };
+  },
+}));
 vi.mock("@/features/license/useLicenseEditableSync", async () => {
   const { useEffect } = await import("react");
   return {
@@ -1169,14 +1196,33 @@ describe("場面を開いている間の Grid・AI の書込み", () => {
           };
         },
       );
+      // 開いている行（編集の before）。置き場と DB はこの時点で一致している。
+      const openedRow = (id: string): UnplacedBeat => {
+        const row = useUnplacedBeatsStore
+          .getState()
+          .getBeats(SCENE_ID)
+          .find((beat) => beat.id === id);
+        if (!row) throw new Error(`test: no beat ${id}`);
+        return row;
+      };
       const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
       const actEnvironment = env.IS_REACT_ACT_ENVIRONMENT;
       env.IS_REACT_ACT_ENVIRONMENT = false;
       try {
-        await editUnplacedBeatFromGrid(SCENE_ID, "grid-beat", "Grid の直し");
+        await editUnplacedBeatFromGrid(
+          SCENE_ID,
+          "grid-beat",
+          "Grid の直し",
+          openedRow("grid-beat"),
+        );
         expect(field.getText()).toBe("Grid の直し");
         await addUnplacedBeatFromGrid(SCENE_ID, "足したビート");
-        await editUnplacedBeatFromGrid(SCENE_ID, "grid-beat", "");
+        await editUnplacedBeatFromGrid(
+          SCENE_ID,
+          "grid-beat",
+          "",
+          openedRow("grid-beat"),
+        );
       } finally {
         env.IS_REACT_ACT_ENVIRONMENT = actEnvironment;
         vi.mocked(loadSceneFull).mockImplementation(load);
@@ -1227,7 +1273,12 @@ describe("場面を開いている間の Grid・AI の書込み", () => {
     );
     await act(async () => release());
     await waitFor(() => expect(harness.editors[0]?.isEditable).toBe(true));
-    expect(useUnplacedBeatsStore.getState().getBeats(SCENE_ID)).toEqual([]);
+    // 遅れた読込みは列を [] に戻さない。読み直した DB の列（Grid の分）を採る（W10r-1）。
+    await waitFor(() =>
+      expect(useUnplacedBeatsStore.getState().getBeats(SCENE_ID)).toEqual(
+        beats,
+      ),
+    );
     expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toBe(
       JSON.stringify(beats),
     );

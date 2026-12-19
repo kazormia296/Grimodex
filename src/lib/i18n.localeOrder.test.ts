@@ -12,6 +12,27 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
   install: () => Promise<void>;
 }> = [
   {
+    file: "features/chronicle/chronicleChangeTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/chronicle/chronicleChangeTranslations")
+      ).ensureChronicleChangeTranslations(),
+  },
+  {
+    file: "features/codex/stateHistoryI18n.ts",
+    install: async () =>
+      (
+        await import("@/features/codex/stateHistoryI18n")
+      ).ensureStateHistoryTranslations(),
+  },
+  {
+    file: "features/editor/beat/gridBeatWriteNoticeI18n.ts",
+    install: async () =>
+      (
+        await import("@/features/editor/beat/gridBeatWriteNoticeI18n")
+      ).ensureGridBeatWriteNoticeTranslations(),
+  },
+  {
     file: "application/chat/agentRunInterruptTranslations.ts",
     install: async () =>
       (

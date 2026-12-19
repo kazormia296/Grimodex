@@ -636,17 +636,7 @@
       "downloaded": "ダウンロード完了: {{filename}}",
       "downloadFailed": "引き継ぎファイルを作成できませんでした。Web Editorの編集内容は保持されています。もう一度お試しください。",
       "openGrimodex": "Grimodexを開く",
-      "launchFallback": "Grimodexが開かない場合は、ローカル版を手動で開き、「Web Editorから続ける」からダウンロード済みファイルを選択してください。"
-    },
-    "desktopImport": {
-      "action": "Web Editorから続ける",
-      "title": "Web Editorから続きを開く",
-      "description": "Web Editorでダウンロードした引き継ぎファイルから、編集内容をローカル版Grimodexへ取り込みます。",
-      "fileNotice": "ダウンロード済みの .grimodex-handoff ファイルを選択してください。元のファイルは変更されません。",
-      "selectFile": "引き継ぎファイルを選択",
-      "importing": "取り込み中…",
-      "unknownError": "不明なエラー",
-      "failed": "引き継ぎファイルを取り込めませんでした: {{error}}"
+      "launchFallback": "Grimodexが開かない場合は、ローカル版を手動で開いてください。"
     },
     "settings": {
       "categories": {
@@ -2063,6 +2053,7 @@
     "agentSuggestLabel": "Agent modeで送る？（探索が必要そうです）",
     "agentSuggestTitle": "クリックすると今回だけAgent modeでツールを使って送信します",
     "agentSuggestDismiss": "提案を閉じる",
+    "excludedSceneNoteNotice": "このノートは「AI から除外」のため、内容は AI に送りません。",
     "agentRetryLabel": "Agent modeで再試行",
     "agentRetryTitle": "ツール使用ありで同じ質問をやり直します",
     "thinkingMode": "Thinking",
@@ -4375,6 +4366,7 @@
     "deferDone": "提案を残しました。場面を開き直すと表示されます",
     "deferFailed": "「あとで」を保存できませんでした。差分はそのままです",
     "generateFailed": "生成に失敗しました",
+    "noteHidden": "「AI から除外」のノートは AI に送れません。AI を使う時は、ノートの「AI コンテキスト設定」を変えてください。",
     "entryBodyHidden": "基本設定が「AI から除外」（hidden）の項目の本文は AI に送れません。AI に直させたいときは、項目の設定で「AI から除外」を一時的に外してください。",
     "entryVisibilityUnavailable": "項目の AI 露出設定を確認できないため、本文を送れません。項目一覧の読み込みが終わっていない可能性があります。少し待つか、プロジェクトを開き直してください。",
     "phaseBodyHidden": "hidden の Phase の本文は AI に送れません。AI に直させたいときは、hidden を一時的に外してください。",
@@ -4923,6 +4915,7 @@
     "retry": "保存を再試行",
     "export": "復旧用ファイルを書き出す",
     "discard": "破棄して終了",
+    "chatDraftNotSaved": "チャットの下書きを保存できないため、終了を中止しました。",
     "exportFailed": "復旧用ファイルを書き出せませんでした",
     "switchExportDiscard": "書き出してから破棄して切り替える"
   },
@@ -4971,6 +4964,8 @@
   "workspace": {
     "invalidPath": "ワークスペース \"{{path}}\" は存在しないか無効です。一覧から削除しました。",
     "openInProgress": "ワークスペースを開いています。完了までお待ちください",
+    "switchBlockedBySave": "前の保存の完了を確認できなかったため、切り替えませんでした。少し待ってから、もう一度お試しください。",
+    "restoreBlockedBySave": "前の保存の完了を確認できなかったため、復元しませんでした。少し待ってから、もう一度お試しください。",
     "switchBlockedByPanelWindow": "別の窓を閉じられなかったため、切り替えませんでした。別の窓の作業を終えて閉じてから、もう一度切り替えてください。",
     "restoreBlockedByPanelWindow": "別の窓を閉じられなかったため、復元しませんでした。別の窓の作業を終えて閉じてから、もう一度復元してください。",
     "leaseTimeoutHint": "別のアプリがこのワークスペースを使用中のため、処理を始められませんでした。Grimodex の MCP を使う client（Claude Desktop など）を終了してから、開き直してください。",
@@ -6287,11 +6282,11 @@
       "currentSceneNotInFolder": "フォルダに入っていない場面は、今の場面としては選べません（フォルダは選べます）。",
       "sceneEmpty": "本文が空のため抽出できません。",
       "sceneUnavailable": "選んだ場面が見つからないか、フォルダに入っていません。選び直してください。",
-      "noticePendingReview": "前の組の提案が{{count}}件残っています。提案は消えません。新しい組の提案をすべて取り込むか拒否すると、前の組に戻れます。承認済みで秘密の印を外した提案は、取り込まなくても関連場面に使われることがあります。",
+      "noticePendingReview": "前の組に、取り込みや拒否がまだの提案が{{count}}件あります。前の組の提案は、この組とは別にそのまま保存されています。承認済みで秘密の印を外した提案は、取り込まなくても関連する過去シーンに使われることがあります。",
       "noticeSameSceneApproved": "この場面には、承認済みで取り込んでいない提案があります。抽出し直すと、前の提案と新しい提案の両方が関連場面に使われることがあります。",
       "noticeRestart": "もう一度「解析」を押すと始めます。",
-      "bulkApprove": "見せる理由の無い提案をまとめて承認",
-      "bulkApproveDescription": "見せる理由の無い提案 {{count}} 件の秘密の印を外して承認します。場面の Scope が設定されていれば、根拠の本文が、後の場面の関連場面に出るようになります。年表に入れたいだけの提案は、1 件ずつ承認してください。",
+      "bulkApprove": "条件を満たす提案をまとめて承認",
+      "bulkApproveDescription": "条件を満たす提案 {{count}} 件の秘密の印を外して承認します。承認した提案は、後の場面の関連する過去シーンに出ることがあります。出典の場面に Scope が設定されていれば、後の場面が Scope に合う時だけ出ます。関連する過去シーンには根拠の抜粋が出ます（本文は「根拠の本文を開く」から読めます）。年表だけに入れたい提案は、1 件ずつ承認してください。",
       "bulkApproveFailed": "まとめて承認に失敗しました。一覧を読み直しました。もう一度試してください。",
       "bulkApproveFailedNoRefresh": "まとめて承認に失敗しました。一覧も読み直せませんでした。画面を開き直してください。",
       "bulkApproveNone": "まとめて承認の対象はありません。",

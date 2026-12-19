@@ -60,6 +60,7 @@ import {
   streamAssistantMetadata,
   sendableHistory,
   turnErrorText,
+  turnFailure,
 } from "./chatStoreSupport";
 import { createTurnAgentRun } from "./agentRunTurnWiring";
 import {
@@ -208,22 +209,7 @@ export function createChatTurnStoreActions(
     errorDetail,
   });
   return {
-    sendMessage: async (
-      content: string,
-      commandInstruction?: string,
-      options?: {
-        overrideAgentMode?: boolean;
-        mentionedSceneIds?: string[];
-        mentionedCodexIds?: string[];
-        /** Regeneration-only: hide this answer from turn history, then delete it
-         * only after the replacement assistant has been persisted. */
-        _replaceAssistantMessageId?: string;
-        /** 429 リトライの内部カウンタ（外部呼び出しでは指定しない）。 */
-        _rateLimitRetry?: number;
-        /** Internal UI handshake fired after owned placeholders are published. */
-        _onAccepted?: () => void;
-      },
-    ) => {
+    sendMessage: async (content, commandInstruction, options) => {
       if (!content.trim()) return;
       const sendStopGeneration = turnLifecycle.stopGenerationVersion();
       const turnCoordinator = turnRuntime.coordinator;
@@ -1328,8 +1314,7 @@ export function createChatTurnStoreActions(
               return;
             }
           }
-          const kind = classifyError(e);
-          const msg = e instanceof Error ? e.message : String(e);
+          const { kind, msg } = turnFailure(e);
           if (!transportStarted) removeOwnedTurnMessages();
           await assistantRow.finalizeAfterFailure(
             e,
@@ -1337,7 +1322,8 @@ export function createChatTurnStoreActions(
             currentAgentModel,
             agentRun,
           );
-          if (kind === "auth") {
+          if (kind === "context") toast.error(msg);
+          else if (kind === "auth") {
             toast.error(i18next.t("chat.invalidApiKey"));
           } else if (kind === "network") {
             toast.error(i18next.t("chat.networkError"));
@@ -1384,6 +1370,10 @@ export function createChatTurnStoreActions(
       // -----------------------------------------------------------------------
       // Normal mode path (existing)
       // -----------------------------------------------------------------------
+      const cliInput = turnLifecycle.createCliInputRecovery(
+        sendControl,
+        options,
+      );
       try {
         const projectCtx = await fetchRequiredProjectContext(turnProjectId);
         if (cancelBeforeTransport()) return;
@@ -1638,12 +1628,14 @@ export function createChatTurnStoreActions(
 
           const callbacks: StreamCallbacks = {
             onTextDelta: (delta: string) => {
+              cliInput.received();
               if (!isCurrentTurn()) return;
               observedResponseText += delta;
               pendingDelta += delta;
               scheduleFlush();
             },
             onThinkingDelta: (delta: string) => {
+              cliInput.received();
               if (!isCurrentTurn()) return;
               thinkingAccumulator += delta;
             },
@@ -1657,6 +1649,7 @@ export function createChatTurnStoreActions(
             }) => {
               if (callbacksSettled) return;
               callbacksSettled = true;
+              cliInput.received();
               turnRuntime.clearStoppedStreamFinalizerIf(finalizeStoppedStream);
               if (!isCurrentTurn()) {
                 pendingDelta = "";
@@ -2034,6 +2027,7 @@ export function createChatTurnStoreActions(
               callbacksSettled = true;
               turnRuntime.clearStoppedStreamFinalizerIf(finalizeStoppedStream);
               if (!isCurrentTurn()) {
+                if (cliInput.restore()) removeOwnedTurnMessages();
                 pendingDelta = "";
                 turnStreamCleanup?.();
                 resolve();
@@ -2193,7 +2187,11 @@ export function createChatTurnStoreActions(
               }
             })
             .catch((error) => {
-              if (isCurrentTurn()) reject(error);
+              if (cliInput.pending && sendControl.transport === "cli-exec") {
+                callbacks.onError(
+                  error instanceof Error ? error.message : String(error),
+                );
+              } else if (isCurrentTurn()) reject(error);
               else resolve();
             });
         });
@@ -2227,15 +2225,18 @@ export function createChatTurnStoreActions(
           !(e instanceof ChatTurnPersistenceError) &&
           !captureCleanupFailed
         ) {
+          // 中断の経路では、戻しの結果にかかわらず、この回の行を一覧から外す。
+          // 戻しが断られた時は、入力欄と保存先を書き換えない。
+          cliInput.restore();
           cancelBeforeTransport();
           return;
         }
-        const kind = classifyError(e);
-        const msg = e instanceof Error ? e.message : String(e);
+        const { kind, msg } = turnFailure(e);
         if (transportStarted) finalizeStreamingDraft();
-        if (!transportStarted) removeOwnedTurnMessages();
-
-        if (kind === "auth") {
+        if (!transportStarted || (kind !== "rate_limit" && cliInput.restore()))
+          removeOwnedTurnMessages();
+        if (kind === "context") toast.error(msg);
+        else if (kind === "auth") {
           toast.error(i18next.t("chat.invalidApiKey"), {
             action: {
               label: i18next.t("chat.openSettings"),
@@ -2252,23 +2253,18 @@ export function createChatTurnStoreActions(
           });
         } else if (kind === "rate_limit") {
           toast.warning(i18next.t("chat.rateLimited"));
+          const attempt = (options?._rateLimitRetry ?? 0) + 1;
+          const terminal =
+            attempt > MAX_RATE_LIMIT_RETRIES || captureCleanupFailed;
+          // 上限で終わる時だけ、入力欄への戻しを 1 回試す（再送の予約は次の回へ渡す）。
+          if (terminal) cliInput.restore();
           // 失敗した placeholder（user + 空 assistant）を除去し、再送時の重複
           // バブル（同じ user メッセージが 2 通 + 宙に浮いた空 assistant）を防ぐ。
-          set((s) => ({
-            messages: s.messages.filter(
-              (m) => m.id !== userMsg.id && m.id !== assistantMsg.id,
-            ),
-            streamingDraft:
-              s.streamingDraft?.messageId === assistantMsg.id
-                ? null
-                : s.streamingDraft,
-            isStreaming: false,
-          }));
+          turnLifecycle.dropTurnRows(userMsg.id, assistantMsg.id);
           // 永続 429 での無限リトライ（10 秒ごとに API を叩き続け、messages が
           // 2 通/回で無限増殖）を防ぐため上限を設ける。新規送信は
           // _rateLimitRetry=undefined から始まるのでカウンタは自然にリセットされる。
-          const attempt = (options?._rateLimitRetry ?? 0) + 1;
-          if (attempt > MAX_RATE_LIMIT_RETRIES || captureCleanupFailed) {
+          if (terminal) {
             set({ error: msg });
             return;
           }
@@ -2276,9 +2272,13 @@ export function createChatTurnStoreActions(
           // いたら再送を中止する（別会話への誤送信防止）。
           const retrySessionId = get().activeSessionId;
           setTimeout(() => {
-            if (get().activeSessionId !== retrySessionId) return;
+            if (get().activeSessionId !== retrySessionId) {
+              cliInput.restore();
+              return;
+            }
             void get().sendMessage(content, commandInstruction, {
               ...options,
+              _onCliNoResponse: cliInput.pending,
               _rateLimitRetry: attempt,
             });
           }, 10_000);

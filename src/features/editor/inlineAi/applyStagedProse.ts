@@ -15,6 +15,7 @@ import { getCurrentProjectId } from "@/features/project/projectStore";
 import { awaitPendingSceneContentWrite } from "@/features/tree/pendingSceneWrites";
 import { useTreeStore } from "@/features/tree/treeStore";
 import i18next from "@/lib/i18n";
+import { beatDocOf, recordUnplacedBeatBasis } from "../beat/unplacedBeatBasis";
 import { buildSceneBeatIndex } from "../beat/sceneBeatIndex";
 import {
   useUnplacedBeatsStore,
@@ -46,7 +47,8 @@ export interface StagedProseApply {
   payload: StagedProseSave;
   isCurrent: () => boolean;
   isCurrentScope: () => boolean;
-  project: () => boolean;
+  /** 書いた後の版（保存の結果）を受け取り、置き場を書いた列に合わせる。 */
+  project: (contentVersion?: number) => boolean;
 }
 
 export interface PreparedStagedProseReload {
@@ -284,7 +286,7 @@ export async function applyStagedProse(
           },
           isCurrent: sameDiff,
           isCurrentScope: scopeIsCurrent,
-          project() {
+          project(contentVersion) {
             if (!samePreview()) return false;
             const acceptance = acceptTransaction();
             const strip = editor.state.tr;
@@ -303,6 +305,14 @@ export async function applyStagedProse(
             const unplaced = useUnplacedBeatsStore.getState();
             if (beats !== unplaced.getBeats(sceneId))
               unplaced.setBeats(sceneId, beats, "load");
+            // 書いた列（置き場へ合わせた後）と、保存の結果の版を基点にする（W10a-1 の R6）。版が無い時は記録しない。
+            if (contentVersion !== undefined) {
+              recordUnplacedBeatBasis(
+                sceneId,
+                contentVersion,
+                beatDocOf(beats),
+              );
+            }
             docAfterProjection = editor.state.doc;
             if (screenBehindStore) return false;
             editor.commands.focus();

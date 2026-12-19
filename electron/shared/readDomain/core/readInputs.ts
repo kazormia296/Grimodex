@@ -48,6 +48,7 @@ export interface ReadInputTreeRow {
  */
 export interface ReadChronicleTreeRow extends ReadInputTreeRow {
   readonly title: string;
+  readonly contextMode?: string | null;
   readonly chronicleStartTime: number | null;
   readonly chronicleStartMinute: number | null;
   readonly chronicleStartGranularity: string;
@@ -176,6 +177,7 @@ export function buildChronicleNodes(
     // Not narrowed, as in `toTreeNodeData`: only `scene` is acted on.
     nodeType: row.nodeType as NodeType,
     title: row.title,
+    contextMode: row.contextMode,
     sortOrder: row.sortOrder,
     storyTimeOrder: row.storyTimeOrder,
     archivedAt: row.archivedAt,

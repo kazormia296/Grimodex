@@ -1,5 +1,12 @@
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
-import { useRef, useEffect, useState, useCallback, useMemo } from "react";
+import {
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useState,
+  useCallback,
+  useMemo,
+} from "react";
 import { createPortal } from "react-dom";
 import type { MutableRefObject } from "react";
 import {
@@ -60,6 +67,7 @@ import {
   CHAT_COMMAND_LISTBOX_ID,
   chatCommandOptionId,
 } from "./ChatCommandPopup";
+import { ExcludedSceneNoteNotice } from "./ExcludedSceneNoteNotice";
 import { ReasoningEffortChip } from "./ReasoningEffortChip";
 import type { ReasoningEffortValue } from "./ReasoningEffortChip";
 import { useAnchoredPopover } from "@/components/ui/useAnchoredPopover";
@@ -97,6 +105,7 @@ import {
 } from "./useChatInputDraftPersistence";
 
 interface ChatSendOptions {
+  _onCliNoResponse?: (sessionId: string) => boolean;
   overrideAgentMode?: boolean;
   /** @ で指定された scene ID 一覧（送信時に context へ一時 pin される） */
   mentionedSceneIds?: string[];
@@ -349,12 +358,20 @@ export function ChatInput({
   const [abChat, setAbChat] = useState<{
     basePrompt: string;
     userDraft: string;
-    mentionedSceneIds: string[];
+    promptOptions: NonNullable<Parameters<typeof buildPromptForCopy>[1]>;
     projectId: string;
     isConversationCurrent: () => boolean;
     draftDoc: Editor["state"]["doc"];
     commandId: string | null;
   } | null>(null);
+  const abOpening = useRef({ generation: 0, open: false });
+  useLayoutEffect(() => {
+    const gate = abOpening.current;
+    gate.open = abChat !== null;
+    return () => {
+      gate.generation++;
+    };
+  }, [abChat]);
   const modelTriggerRef = useRef<HTMLButtonElement>(null);
   // モデルメニューは入力欄上部に開く。チャットパネル内の stacking context に
   // 埋もれないよう document.body へ portal する。
@@ -413,41 +430,44 @@ export function ChatInput({
     async (
       markdown: string,
       options?: Omit<ChatSendOptions, "commandInstruction">,
-    ): Promise<boolean> => {
-      if (isStreaming || submissionPendingRef.current) return false;
+    ): Promise<void> => {
+      if (isStreaming || submissionPendingRef.current) return;
       submissionPendingRef.current = true;
       setIsSubmitting(true);
       const commandId = pendingCommandRef.current;
       const commandInstruction = buildPendingCommandInstruction(commandId);
       const draftCapture = draftDiscardRef.current?.captureForSend() ?? null;
+      let failed = false;
       try {
         const accepted = await onSend(markdown, {
           ...options,
           commandInstruction,
+          _onCliNoResponse: (sessionId) => {
+            failed = true;
+            return draftCapture?.onCliNoResponse(sessionId) ?? false;
+          },
         });
-        if (accepted && pendingCommandRef.current === commandId) {
-          pendingCommandRef.current = null;
-        }
+        if (!accepted || failed) return;
         // 送信を受け付けたら書きかけの保存を消す（失敗時は残して再送できるようにする）。
         // 返り値は「入力欄を空にしてよいか」。準備中に別の会話へ移り、入力欄がその会話の
         // 下書きに入れ替わっていたら空にしない。
-        if (!accepted) return false;
-        return draftDiscardRef.current?.discardAfterSend(draftCapture) ?? true;
+        const controller = draftDiscardRef.current;
+        if (
+          controller?.discardAfterSend(draftCapture) &&
+          isEditorViewReady(controller.editor)
+        ) {
+          if (pendingCommandRef.current === commandId)
+            pendingCommandRef.current = null;
+          controller.editor.commands.clearContent();
+        }
       } catch {
-        return false;
+        return;
       } finally {
         submissionPendingRef.current = false;
         setIsSubmitting(false);
       }
     },
     [buildPendingCommandInstruction, isStreaming, onSend],
-  );
-
-  const handleSubmit = useCallback(
-    (markdown: string): Promise<boolean> => {
-      return submitDraft(markdown);
-    },
-    [submitDraft],
   );
 
   const handleStop = () => {
@@ -457,7 +477,7 @@ export function ChatInput({
   const editor = useEditor({
     extensions: getChatInputExtensions({
       placeholder,
-      onSubmit: handleSubmit,
+      onSubmit: submitDraft,
       onStop: handleStop,
       onEditLast: () => editLastFnRef.current(),
       setMentionPopup: (state) => {
@@ -883,12 +903,11 @@ export function ChatInput({
     const markdown: string = markdownStorage.markdown?.getMarkdown?.() ?? text;
     const mentionedSceneIds = collectMentionedSceneIds();
     const mentionedCodexIds = collectMentionedCodexIds();
-    const accepted = await submitDraft(markdown, {
+    await submitDraft(markdown, {
       ...options,
       mentionedSceneIds,
       mentionedCodexIds,
     });
-    if (accepted) editor.commands.clearContent();
   };
 
   const handleSendWithAgent = () => {
@@ -933,7 +952,9 @@ export function ChatInput({
   // A/B 比較を起動: 現在の下書き + 文脈から buildPromptForCopy で基底プロンプトを
   // 組み立て、専用モーダルを開く。ライブ送信 (onSend) は呼ばない。
   const handleOpenAbCompare = useCallback(async () => {
-    if (!editor || isStreaming) return;
+    const gate = abOpening.current;
+    if (!editor || isStreaming || gate.open) return;
+    const generation = ++gate.generation;
     const markdownStorage = editor.storage as unknown as Record<
       string,
       { getMarkdown?: () => string } | undefined
@@ -953,22 +974,26 @@ export function ChatInput({
     const draftDoc = editor.state.doc;
     const commandId = pendingCommandRef.current;
     try {
-      const prompt = await buildPromptForCopy(markdown, {
+      const promptOptions = {
         mentionedSceneIds,
         mentionedCodexIds,
         commandInstruction: buildPendingCommandInstruction(commandId),
-      });
+      };
+      const prompt = await buildPromptForCopy(markdown, promptOptions);
+      if (generation !== gate.generation) return;
+      gate.open = true;
       setAbChat({
         basePrompt: prompt,
         userDraft: markdown,
-        mentionedSceneIds: mentionedSceneIds ?? [],
+        promptOptions,
         projectId,
         isConversationCurrent,
         draftDoc,
         commandId,
       });
     } catch {
-      toast.error(t("abTest.buildPromptFailed"));
+      if (generation === gate.generation)
+        toast.error(t("abTest.buildPromptFailed"));
     }
   }, [
     editor,
@@ -993,7 +1018,7 @@ export function ChatInput({
       const ok = await appendAdoptedAbTurn({
         userDraft: current.userDraft,
         basePrompt: current.basePrompt,
-        mentionedSceneIds: current.mentionedSceneIds,
+        mentionedSceneIds: current.promptOptions.mentionedSceneIds ?? [],
         assistantText: text,
         model,
       });
@@ -1089,6 +1114,9 @@ export function ChatInput({
             </button>
           </div>
         )}
+
+      {/* 場面の範囲で開いているノートが AI から除外なら、送られない旨を 1 行出す */}
+      <ExcludedSceneNoteNotice />
 
       {/* 1px border + 8px inset + 16px action radius = 25px. The shell and
           Send/Stop arcs therefore share the same bottom-right centre. */}
@@ -1298,6 +1326,10 @@ export function ChatInput({
           }}
           projectId={abChat.projectId}
           basePrompt={abChat.basePrompt}
+          rebuildPrompt={() =>
+            buildPromptForCopy(abChat.userDraft, abChat.promptOptions)
+          }
+          isConversationCurrent={abChat.isConversationCurrent}
           beforeAdopt={
             AGENT_RUN_NOTIFY_ENABLED
               ? (targetIsCurrent) => {

@@ -53,9 +53,7 @@ export async function generateInlineAi(
     { role: "user", content: buildUserPrompt(command, context, lang) },
   ];
 
-  if (documentKey?.kind === "codex") {
-    bindInlineAiPrompt(messages, documentKey);
-  }
+  if (documentKey) bindInlineAiPrompt(messages, documentKey);
 
   // 機能別モデル: inline ロールが設定されていればそれを使い、未設定なら
   // 既定モデル（Rust が settings.model に解決）。未設定時 byte-identical。
@@ -66,6 +64,7 @@ export async function generateInlineAi(
   let accumulated = "";
   const cleanupRef: { fn: (() => void) | null } = { fn: null };
   let abortRequested = false;
+  let dispatched = false;
 
   const result = await new Promise<{
     stopReason: string;
@@ -104,7 +103,7 @@ export async function generateInlineAi(
     };
     if (signal) {
       if (signal.aborted) {
-        onAbort();
+        return onAbort();
       } else {
         signal.addEventListener("abort", onAbort, { once: true });
       }
@@ -117,6 +116,9 @@ export async function generateInlineAi(
         pathId: "inline_ai_stream",
       },
       {
+        onDispatch: () => {
+          dispatched = true;
+        },
         onTextDelta: (delta) => {
           accumulated += delta;
           onChunk(delta);
@@ -140,6 +142,7 @@ export async function generateInlineAi(
         },
       },
       {
+        signal,
         model: roleModel,
         apiVariant: ov.apiVariant,
         provider: ov.provider,
@@ -151,6 +154,7 @@ export async function generateInlineAi(
         if (abortRequested) c();
       })
       .catch((e: unknown) => {
+        signal?.removeEventListener("abort", onAbort);
         rejectOnce(e instanceof Error ? e : new Error(String(e)));
       });
   });
@@ -158,12 +162,13 @@ export async function generateInlineAi(
   cleanupRef.fn?.();
 
   // N4: インライン AI 生成の usage を台帳に記録する (model は設定値を採用)。
-  void recordAiUsage({
-    surface: "inline_ai",
-    tokensIn: result.inputTokens,
-    tokensOut: result.outputTokens,
-    costUsd: result.cost,
-  });
+  if (!abortRequested || dispatched)
+    void recordAiUsage({
+      surface: "inline_ai",
+      tokensIn: result.inputTokens,
+      tokensOut: result.outputTokens,
+      costUsd: result.cost,
+    });
 
   return {
     text: accumulated,

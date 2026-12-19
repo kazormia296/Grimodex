@@ -1,16 +1,20 @@
 import { useLayoutEffect, useMemo } from "react";
-import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
-import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { noteDraftChange } from "@/lib/editorQuiescence";
+import {
+  _resetBeatInputStateForTests,
+  addBeatInputMark,
+  beatInputKey,
+  beatInputScope,
+  beatInputState,
+  removeBeatInputMark,
+} from "./beatInputState";
 
 const sceneTails = new Map<string, Promise<void>>();
-type Owner = { identity: string } | Promise<void>;
-const marks = new Map<Owner, string>();
-const scope = (id: string) =>
-  JSON.stringify([getCurrentWorkspaceIdentity(), getCurrentProjectId(), id]);
+const scope = (id: string) => beatInputKey(beatInputScope(), id);
 
 export { scope as gridBeatScope };
 export const isGridBeatPending = (id: string) =>
-  [...marks.values()].includes(scope(id));
+  beatInputState(beatInputScope(), id).active;
 
 type Draft = { identity: string; generation: number; dirty: boolean };
 export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
@@ -22,9 +26,10 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
       composing: false,
     };
     function refresh(composing = mark.composing) {
+      noteDraftChange();
       mark.composing = composing;
-      if (!composing && mark.generation < 0) marks.delete(mark);
-      else if (!marks.has(mark)) marks.set(mark, scope(id));
+      if (!composing && mark.generation < 0) removeBeatInputMark(mark);
+      else addBeatInputMark(mark, scope(id));
     }
     function update() {
       mark.generation = draft.dirty ? draft.generation : -1;
@@ -47,7 +52,9 @@ export function useGridBeatDraft(id: string, draft: Draft, editing: boolean) {
     return { mark, composition, update, cancel, settled };
   }, [id, draft]);
   useLayoutEffect(() => {
-    if (editing) return field.composition.onCompositionEnd;
+    if (!editing) return;
+    noteDraftChange();
+    return field.composition.onCompositionEnd;
   }, [editing, field]);
   return field;
 }
@@ -70,12 +77,41 @@ export function runGridBeatMutation<T>(
     () => undefined,
   );
   sceneTails.set(sceneId, tail);
-  marks.set(tail, scope(sceneId));
+  addBeatInputMark(tail, scope(sceneId));
   void tail.finally(() => {
     if (sceneTails.get(sceneId) === tail) sceneTails.delete(sceneId);
-    marks.delete(tail);
+    removeBeatInputMark(tail);
   });
   return run;
+}
+
+/** 書込みが進んでいる番号（場面と番号の組）の数。表示に未確定の変更が入る間だけ数える。 */
+const writingBeats = new Map<string, number>();
+
+function writingKey(sceneId: string, beatId: string): string {
+  return `${sceneId}\u0000${beatId}`;
+}
+
+/** Grid がこの番号の行を書いている間は true（読込みは表示の行ではなく基点の行を返す）。 */
+export function isBeatWriting(sceneId: string, beatId: string): boolean {
+  return writingBeats.has(writingKey(sceneId, beatId));
+}
+
+/** この番号の書込みを、書込みの間の印で包む。印は書き終わるまで外れない。 */
+export async function withBeatWriting<T>(
+  sceneId: string,
+  beatId: string,
+  write: () => Promise<T>,
+): Promise<T> {
+  const key = writingKey(sceneId, beatId);
+  writingBeats.set(key, (writingBeats.get(key) ?? 0) + 1);
+  try {
+    return await write();
+  } finally {
+    const count = (writingBeats.get(key) ?? 1) - 1;
+    if (count > 0) writingBeats.set(key, count);
+    else writingBeats.delete(key);
+  }
 }
 
 /** Grid がこの場面の置き場と DB を書いている間は true。 */
@@ -83,7 +119,15 @@ export function isGridBeatMutationRunning(sceneId: string): boolean {
   return sceneTails.has(sceneId);
 }
 
+/** この場面で、まだ終わっていない Grid の書込みの末尾（無ければ undefined）。末尾は失敗しても解ける。 */
+export function gridBeatMutationTail(
+  sceneId: string,
+): Promise<void> | undefined {
+  return sceneTails.get(sceneId);
+}
+
 export function _resetGridBeatMutationQueueForTests(): void {
   sceneTails.clear();
-  marks.clear();
+  writingBeats.clear();
+  _resetBeatInputStateForTests();
 }

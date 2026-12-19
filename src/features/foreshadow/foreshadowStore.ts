@@ -24,6 +24,7 @@ import {
   isCreateResultEntityPresent,
 } from "@/lib/createResultMetadata";
 import { loadSceneContents } from "@/features/tree/api";
+import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { rebaselineScenesAtTail } from "@/features/timelapse/rebaseline";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
@@ -906,6 +907,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         foreshadow.payoffSceneId,
       );
 
+      if (await blockHiddenNote(foreshadow.payoffSceneId)) return;
       const selectedSceneNodes = sceneNodes.slice(0, 30);
       const sceneContents = await loadSceneContents([
         ...selectedSceneNodes.map((scene) => scene.id),
@@ -930,6 +932,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         { sceneIds: [foreshadow.payoffSceneId] },
       );
 
+      if (await blockHiddenNote(foreshadow.payoffSceneId)) return;
       const results = await proposePastSetups({
         intent: foreshadow.intent ?? foreshadow.title,
         payoffSceneId: foreshadow.payoffSceneId,

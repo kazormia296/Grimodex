@@ -9,6 +9,7 @@ import {
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { createEditorInstanceId } from "@/features/editor/document/documentKey";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
   isProjectLoading,
   resetProjectLoadGateForTests,
@@ -93,7 +94,8 @@ vi.mock("@/features/semantic-search/scheduler", () => ({
   cancelAllScheduledSemanticIndexes: cancelAllScheduledSemanticIndexesMock,
 }));
 
-vi.mock("@/lib/tauri", () => ({
+vi.mock("@/lib/tauri", async (original) => ({
+  ...(await original<typeof import("@/lib/tauri")>()),
   invoke: vi.fn(),
   listen: vi.fn(
     async (_channel: string, listener: (payload: unknown) => void) => {
@@ -105,7 +107,7 @@ vi.mock("@/lib/tauri", () => ({
 
 // Import the mocked modules to configure per-test
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
-import { invoke } from "@/lib/tauri";
+import { IpcInvokeError, invoke } from "@/lib/tauri";
 import {
   applyWorkspaceLifecycleProjectionForTest,
   resetWorkspaceLifecycleProjectionForTest,
@@ -1424,6 +1426,129 @@ describe("useWorkspaceStore", () => {
           unsubscribe();
           useSettingsStore.setState({ loadAll: previousLoadAll });
           resetWorkspaceLifecycleProjectionForTest();
+        }
+      },
+    );
+
+    it.each([
+      ["not-admitted", "before"],
+      ["not-admitted", "after"],
+      ["save", "before"],
+      ["save", "after"],
+    ])(
+      "遅着した Ready の扱いを照合する（照合不能の拒否）",
+      async (route, order) => {
+        const { getState: get, setState: set } = useWorkspaceStore;
+        const ready = (revision: number, bindingToken: string) => ({
+          schemaVersion: 1,
+          revision,
+          status: "ready",
+          activation: "ready",
+          bindingToken,
+        });
+        const previous = ready(2, "previous");
+        const next = ready(5, "next");
+        const deliver = () => {
+          applyWorkspaceLifecycleProjectionForTest(get, set, {
+            ...ready(1, "opening"),
+            status: "transition",
+            activation: "none",
+          });
+          applyWorkspaceLifecycleProjectionForTest(get, set, previous);
+        };
+        resetWorkspaceLifecycleProjectionForTest();
+        recorder._resetRecorderForTests();
+        mockInvoke.mockImplementation(async (command, args) => {
+          if (command === "open_workspace") {
+            const lifecycle = args?.path === "/previous" ? previous : next;
+            return {
+              status: "ready",
+              workspace: { name: lifecycle.bindingToken, isExisting: true },
+              lifecycle,
+            };
+          }
+          if (command === "get_global_settings")
+            return { recentWorkspaces: [] };
+          return { rows: [] };
+        });
+        const event = {
+          domain: "editor",
+          opType: "step",
+          payload: {},
+        } as const;
+        const publications: string[] = [];
+        const unsubscribe = useWorkspaceStore.subscribe((state) => {
+          if (state.workspaceHydrated && state.activeWorkspacePath)
+            publications.push(state.activeWorkspacePath);
+        });
+        try {
+          await expect(get().openWorkspace("/previous")).resolves.toBe(
+            "opened",
+          );
+          const write = captureWorkspaceWriteScope("project");
+          expect(write.isCurrent()).toBe(true);
+          await recorder.initRecorderForProject("project", "/previous");
+          recorder.setRecorderEnabled(true);
+          expect(recorder.recordChangeEvent(event)).not.toBeNull();
+          recorder.resetRecorderChain();
+          publications.length = 0;
+          mockInvoke.mockImplementationOnce(async () => {
+            if (order === "before") deliver();
+            if (route === "not-admitted")
+              return {
+                status: "not-admitted",
+                reasonCode: "busy",
+                snapshot: { state: "transition", revision: 3 },
+              };
+            throw new IpcInvokeError("open_workspace", {
+              code: "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE",
+              outcome: "failed",
+              retryable: false,
+              message: "save",
+            });
+          });
+          await expect(get().openWorkspace("/target")).resolves.toBe(
+            route === "not-admitted" ? "blocked" : "failed",
+          );
+          expect(get()).toMatchObject({
+            view: "launcher",
+            workspaceHydrated: false,
+          });
+          const { error } = get();
+          if (order === "after") deliver();
+          expect.soft(get()).toMatchObject({
+            view: "launcher",
+            workspaceHydrated: false,
+            workspaceSwitchInProgress: false,
+            workspaceLifecycleRevision: 2,
+            error,
+          });
+          // 先着の行は照合の確定より前の publish を含むため、後着の行だけで見る。
+          if (order === "after") expect.soft(publications).toEqual([]);
+          expect.soft(getCurrentImeWorkspaceIdentity()).toBeNull();
+          expect.soft(write.isCurrent()).toBe(false);
+          expect.soft(recorder.recordChangeEvent(event)).toBeNull();
+          recorder.setRecorderEnabled(false);
+          expect(isQuiescenceLeaseActive()).toBe(false);
+          await expect(get().openWorkspace("/next")).resolves.toBe("opened");
+          applyWorkspaceLifecycleProjectionForTest(get, set, next);
+          expect(get()).toMatchObject({
+            view: "editor",
+            activeWorkspacePath: "/next",
+            workspaceHydrated: true,
+            workspaceLifecycleBindingToken: "next",
+            error: null,
+          });
+          expect(getCurrentImeWorkspaceIdentity()).toEqual({
+            path: "/next",
+            openRevision: 2,
+          });
+          expect(write.isCurrent()).toBe(false);
+        } finally {
+          unsubscribe();
+          recorder._resetRecorderForTests();
+          resetWorkspaceLifecycleProjectionForTest();
+          setCurrentImeWorkspaceIdentity(null);
         }
       },
     );

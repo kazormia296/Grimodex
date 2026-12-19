@@ -4,6 +4,8 @@ export interface QuiescenceParticipant {
   id: string;
   scope?: QuiescenceParticipantScope;
   isDirty?: () => boolean;
+  /** 窓内の終了確認専用。回復ファイルには含めない。 */
+  generation?: () => number;
   flush: (options?: QuiescenceParticipantFlushOptions) => Promise<void>;
   discard?: () => void;
   recovery?: () => unknown | null;
@@ -127,6 +129,13 @@ export function getQuiescenceParticipantRegistryRevision(): number {
 /** Explicitly destructive path. Call only after a user chooses discard. */
 export function discardQuiescenceParticipants(): void {
   for (const participant of participants.values()) participant.discard?.();
+}
+
+export function captureCloseParticipants() {
+  return Array.from(participants.values(), (p) => ({
+    state: [p.id, p.scope, p.isDirty?.(), p.generation?.()],
+    recovery: p.recovery?.() ?? null,
+  }));
 }
 
 export function collectQuiescenceParticipantRecovery(): unknown[] {

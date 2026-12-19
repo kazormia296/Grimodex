@@ -12,7 +12,10 @@ import { Plugin } from "@tiptap/pm/state";
 import { Step } from "@tiptap/pm/transform";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { _resetQuiescenceLeasesForTests } from "@/application/lifecycle/quiescenceLease";
+import {
+  _resetQuiescenceLeasesForTests,
+  acquireQuiescenceLease,
+} from "@/application/lifecycle/quiescenceLease";
 import { flushQuiescenceParticipants } from "@/application/lifecycle/quiescenceParticipants";
 import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -41,6 +44,7 @@ import {
 import { useEditorStore } from "./editorStore";
 import { toggleLinearModeAfterSave } from "./toggleLinearModeAfterSave";
 import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
+import { beatDocOf, getUnplacedBeatBasis } from "./beat/unplacedBeatBasis";
 import i18next from "@/lib/i18n";
 import { hasUnresolvedEditorChanges } from "@/lib/editorQuiescence";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -518,6 +522,12 @@ function Workspace() {
 const applyButton = () =>
   screen.queryByRole<HTMLButtonElement>("button", { name: /^反映/ });
 const editorBody = () => document.querySelector(".tiptap.ProseMirror");
+function pressBodyKey(key: "Tab" | "Escape") {
+  const dom = useEditorStore.getState().editor!.view.dom;
+  dom.focus();
+  expect(document.activeElement).toBe(dom);
+  fireEvent.keyDown(dom, { key });
+}
 const diff = () =>
   editorBody()?.querySelector(".diff-add")?.textContent ?? null;
 const bodyHasProposal = () => body.content.includes(PROPOSAL);
@@ -712,6 +722,41 @@ describe("作者の本文提案の取り消し", () => {
     });
   });
 
+  async function flushDuringQuiescence() {
+    act(() => {
+      acquireQuiescenceLease("workspace-open");
+    });
+    expect(editorBody()?.getAttribute("contenteditable")).toBe("false");
+    expect(revertRequests).toHaveLength(0);
+    expect(ordinaryPayloads).toHaveLength(0);
+    await act(() => flushAllAutoSaves({ preexistingDraft: true }));
+  }
+
+  it("静止の lease 中の flush で本文が反映前と一致すれば取消を 1 回送り、通常の保存は行わない", async () => {
+    const editor = await accepted();
+    act(() => expect(editor.commands.undo()).toBe(true));
+    expect(editor.state.doc.textContent).toBe(ORIGINAL);
+    await flushDuringQuiescence();
+
+    expect({ revertRequests, ordinaryPayloads }).toMatchObject({
+      revertRequests: [{ stagingId: STAGING, body: { origin: "human" } }],
+      ordinaryPayloads: [],
+    });
+  });
+
+  it("静止の lease 中の flush で本文が反映前と違えば取消は送らず、通常の保存を 1 回行う", async () => {
+    const editor = await accepted();
+    act(() => {
+      expect(editor.commands.undo()).toBe(true);
+      expect(editor.commands.insertContent("字")).toBe(true);
+    });
+    expect(editor.state.doc.textContent).not.toBe(ORIGINAL);
+    await flushDuringQuiescence();
+
+    expect(revertRequests).toHaveLength(0);
+    expect(ordinaryPayloads).toHaveLength(1);
+  });
+
   it("先に打鍵を保存したら、後で反映前に戻っても通常保存だけを使う", async () => {
     const editor = await accepted();
     act(() => editor.commands.insertContent("手入力"));
@@ -858,6 +903,18 @@ describe("本文提案を『あとで』にする", () => {
 });
 
 describe("作者の本文提案の反映", () => {
+  // 反映の保存が書いた列と保存の結果の版を、Grid の書込みの基点にする（W10a-1 の R6）。
+  it("反映の保存が成功したら、書いた列と保存の結果の版を基点にする", async () => {
+    await start();
+    await apply();
+    await waitFor(() => expect(diff()).toBeNull());
+    expect(staging).toBe("accepted");
+    expect(getUnplacedBeatBasis(SCENE)).toEqual({
+      version: body.version,
+      doc: beatDocOf(JSON.parse(savedBeats)),
+    });
+  });
+
   it("差分中は履歴に残さない挿入も拒み、破棄で元の本文に戻る", async () => {
     mode = "replace";
     await start();
@@ -948,8 +1005,8 @@ describe("作者の本文提案の反映", () => {
     await act(async () => {
       fireEvent.click(button);
       fireEvent.click(discard);
-      fireEvent.keyDown(window, { key: "Tab" });
-      fireEvent.keyDown(window, { key: "Escape" });
+      pressBodyKey("Tab");
+      pressBodyKey("Escape");
     });
     expect(acceptRequests).toHaveLength(1);
     await act(toggleLinearModeAfterSave);
@@ -1412,7 +1469,7 @@ describe("作者の本文提案の反映", () => {
       expect(discard.disabled).toBe(true);
       act(() => {
         fireEvent.click(discard);
-        fireEvent.keyDown(window, { key: "Escape" });
+        pressBodyKey("Escape");
         useEditorStore.getState().editor!.commands.insertContent("入力不可");
       });
       expect(editorBody()?.textContent).not.toContain("入力不可");
@@ -1425,7 +1482,7 @@ describe("作者の本文提案の反映", () => {
       if (fault === "lost") await apply();
       else
         await act(async () => {
-          fireEvent.keyDown(window, { key: "Tab" });
+          pressBodyKey("Tab");
         });
       await waitFor(() => expect(diff()).toBeNull());
       expect(staging).toBe("accepted");

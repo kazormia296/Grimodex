@@ -286,6 +286,7 @@ export function useEditorPaneTitle({
         : undefined,
     enabled: titleEditingCurrentDocument,
     isDirty: () => titleController.dirty,
+    generation: () => titleController.generation,
     flush: handleTitleSave,
     discard: handleTitleCancel,
     recovery: () =>

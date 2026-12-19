@@ -7,9 +7,23 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { ChronicleEvidencePane } from "./ChronicleEvidencePane";
-import { appliedState, ChronicleProposalCard } from "./ChronicleProposalCard";
+import {
+  appliedState,
+  ChronicleProposalCard,
+  type ChronicleCandidateRow,
+} from "./ChronicleProposalCard";
+import { useChronicleEventTitles } from "./useChronicleEventTitles";
 import { ChronicleBulkApproveOutcomeNote } from "./ChronicleBulkApproveOutcomeNote";
 import { ChronicleReapproveOutcomeNote } from "./ChronicleReapproveOutcomeNote";
+import {
+  ChronicleSameBatchOutcomeNote,
+  type SameBatchOutcome,
+} from "./ChronicleSameBatchOutcomeNote";
+import {
+  sameAsBeforeEventId,
+  sameCandidateIds,
+  SAME_BATCH_TEXT,
+} from "./chronicleSameBatch";
 import { describeRemoval } from "./chronicleReapprovalText";
 import { orderProposalsForReview } from "./chronicleBulkApprovalReasons";
 import {
@@ -47,7 +61,9 @@ import {
 import { ensureChronicleActionResultTranslations } from "./chronicleActionResultText";
 import {
   approveAndApplyChronicleProposal,
+  getChronicleProposalActionTarget,
   recordChronicleProposalRejectionOrHold,
+  resolveChronicleProposalCandidates,
   resolveChronicleProposalDuplicate,
   retryChronicleProposalApply,
   type ChronicleProposalActionRef,
@@ -75,11 +91,95 @@ type CardAction =
       kind: "resolve";
       review: DuplicateReview;
       choice: ProbableDuplicateChoice;
+      candidateEventIds?: readonly string[];
+      existingEventId?: string;
+    }
+  | {
+      /** A candidates-only card (no title match): its own origin. */
+      kind: "resolve-candidates";
+      ref: ChronicleProposalActionRef;
+      choice: ProbableDuplicateChoice;
+      candidateEventIds: readonly string[];
+      existingEventId?: string;
     };
 type CardFeedback = {
   result: ChronicleProposalActionResult;
   action: CardAction;
 };
+
+/**
+ * One target of "前と同じ扱いにする" (U4d): what the count saw, and the action the
+ * card itself would send for it. The re-read before each write compares against these.
+ */
+interface SameBatchItem {
+  readonly proposalId: string;
+  readonly ref: ChronicleProposalActionRef;
+  readonly eventId: string;
+  readonly hintIds: readonly string[];
+  readonly action: Extract<
+    CardAction,
+    { kind: "resolve" | "resolve-candidates" }
+  >;
+}
+
+/** A proposal whose candidate rows can show: not applied and not already satisfied. */
+function isOpenProposal(proposal: ChronicleReviewProposal): boolean {
+  return (
+    proposal.applicability !== "already-satisfied" &&
+    proposal.application === null
+  );
+}
+
+/** The rows on screen: Native's order, only numbers that the timeline still has. */
+function candidateRowsFor(
+  proposal: ChronicleReviewProposal,
+  titles: ReadonlyMap<string, string> | null,
+): ChronicleCandidateRow[] {
+  if (!titles || !isOpenProposal(proposal)) return [];
+  return (proposal.existingEvents ?? []).flatMap((hint) => {
+    const title = titles.get(hint.eventId);
+    return title === undefined
+      ? []
+      : [{ eventId: hint.eventId, title, reasons: hint.reasons }];
+  });
+}
+
+/** Passes the numbers only when a row was on screen; otherwise the call is as before. */
+function duplicateAnswer(
+  action: Extract<CardAction, { kind: "resolve" }>,
+): Promise<ChronicleProposalActionResult> {
+  if (action.candidateEventIds === undefined)
+    return resolveChronicleProposalDuplicate(action.review, action.choice);
+  if (action.existingEventId === undefined)
+    return resolveChronicleProposalDuplicate(
+      action.review,
+      action.choice,
+      action.candidateEventIds,
+    );
+  return resolveChronicleProposalDuplicate(
+    action.review,
+    action.choice,
+    action.candidateEventIds,
+    action.existingEventId,
+  );
+}
+
+function candidatesAnswer(
+  action: Extract<CardAction, { kind: "resolve-candidates" }>,
+): Promise<ChronicleProposalActionResult> {
+  if (action.existingEventId === undefined)
+    return resolveChronicleProposalCandidates(
+      action.ref,
+      action.choice,
+      action.candidateEventIds,
+    );
+  return resolveChronicleProposalCandidates(
+    action.ref,
+    action.choice,
+    action.candidateEventIds,
+    action.existingEventId,
+  );
+}
 
 export interface ChronicleProposalReviewProps {
   readonly proposals?: readonly ChronicleReviewProposal[];
@@ -149,6 +249,24 @@ export function ChronicleProposalReview({
     () => orderProposalsForReview(proposals),
     [proposals],
   );
+  // The candidate numbers of the open cards, in display order. Titles are read only
+  // while some open card has candidates (the hook reads nothing for an empty list).
+  const openCandidateEventIds = useMemo(
+    () => [
+      ...new Set(
+        displayProposals.flatMap((proposal) =>
+          isOpenProposal(proposal)
+            ? (proposal.existingEvents ?? []).map((hint) => hint.eventId)
+            : [],
+        ),
+      ),
+    ],
+    [displayProposals],
+  );
+  const eventTitles = useChronicleEventTitles(
+    storeProjection?.projectId,
+    openCandidateEventIds,
+  );
   const selectedProposalId =
     selectedProp !== undefined
       ? selectedProp
@@ -213,6 +331,80 @@ export function ChronicleProposalReview({
     });
   const [bulkOutcome, setBulkOutcome] =
     useState<ChronicleBulkApproveOutcome | null>(null);
+  const [sameOutcome, setSameOutcome] = useState<SameBatchOutcome | null>(null);
+  // U4d: the "前と同じ扱いにする" targets. The count, the press and the re-read use
+  // this one list, so the number shown is the number that can be written (問383).
+  // A card whose last result for this proposal is stale or failed is not a target until it
+  // is reloaded or answered again.
+  const sameBatchItems = useMemo((): readonly SameBatchItem[] => {
+    if (!boundToStore || !storeProjection) return [];
+    const { projectId, runId, proposalSetId } = storeProjection;
+    if (!proposalSetId) return [];
+    return displayProposals.flatMap((proposal): SameBatchItem[] => {
+      const revisionId = proposal.revisionId;
+      if (!revisionId || !isOpenProposal(proposal)) return [];
+      const previous = cards?.get(proposal.proposalId)?.result;
+      const matches = previous?.ref.revisionId === revisionId;
+      const result: ChronicleProposalActionResult | undefined =
+        previous?.kind === "failed" && previous.retry !== "reload" && !matches
+          ? { kind: "stale", ref: previous.ref }
+          : previous;
+      const duplicate =
+        result?.kind === "duplicate-review-required" && matches ? result : null;
+      if (result?.kind === "stale" || result?.kind === "failed") return [];
+      const rows = candidateRowsFor(proposal, eventTitles);
+      const eventId = sameAsBeforeEventId({
+        unapplied: proposal.application === null,
+        currentChoice: proposal.probableDuplicateChoice,
+        candidates: proposal.existingEvents ?? [],
+      });
+      if (eventId === null || !rows.some((row) => row.eventId === eventId)) {
+        return [];
+      }
+      const ref = {
+        projectId,
+        runId,
+        proposalSetId,
+        proposalId: proposal.proposalId,
+        revisionId,
+      };
+      const candidateEventIds = rows.map((row) => row.eventId);
+      // The entry the card uses: a title-matched card answers with its duplicate
+      // origin, a candidates-only card with its own origin (see the card's choice()).
+      const titleMatched =
+        proposal.match.status === "probable-duplicate" || duplicate !== null;
+      const action: SameBatchItem["action"] = titleMatched
+        ? {
+            kind: "resolve",
+            choice: "skip-as-same",
+            candidateEventIds,
+            existingEventId: eventId,
+            review: duplicate ?? {
+              kind: "duplicate-review-required",
+              origin: "review",
+              ref,
+              applied: false,
+              approvalRecorded: proposal.status === "approved",
+            },
+          }
+        : {
+            kind: "resolve-candidates",
+            ref,
+            choice: "skip-as-same",
+            candidateEventIds,
+            existingEventId: eventId,
+          };
+      return [
+        {
+          proposalId: proposal.proposalId,
+          ref,
+          eventId,
+          hintIds: (proposal.existingEvents ?? []).map((hint) => hint.eventId),
+          action,
+        },
+      ];
+    });
+  }, [boundToStore, storeProjection, displayProposals, cards, eventTitles]);
   const [batch, setBatch] = useState<ChronicleBatchStatus | null>(null);
   const stopRequested = useRef(false);
   const [stopping, setStopping] = useState(false);
@@ -292,12 +484,14 @@ export function ChronicleProposalReview({
       let result: ChronicleProposalActionResult;
       try {
         result = await (action.kind === "resolve"
-          ? resolveChronicleProposalDuplicate(action.review, action.choice)
-          : action.kind === "decide"
-            ? recordChronicleProposalRejectionOrHold(ref, action.decision)
-            : action.kind === "retry-apply"
-              ? retryChronicleProposalApply(ref)
-              : approveAndApplyChronicleProposal(ref));
+          ? duplicateAnswer(action)
+          : action.kind === "resolve-candidates"
+            ? candidatesAnswer(action)
+            : action.kind === "decide"
+              ? recordChronicleProposalRejectionOrHold(ref, action.decision)
+              : action.kind === "retry-apply"
+                ? retryChronicleProposalApply(ref)
+                : approveAndApplyChronicleProposal(ref));
       } catch {
         result = {
           kind: "failed",
@@ -579,6 +773,91 @@ export function ChronicleProposalReview({
     });
   };
 
+  /**
+   * One target, read again and written only when it is still the one that was counted:
+   * the same candidate numbers and the same "same as before" event. Otherwise nothing is
+   * written and the target counts as changed since loading.
+   */
+  const answerSameItem = async (
+    item: SameBatchItem,
+  ): Promise<ChronicleProposalActionResult> => {
+    try {
+      const loaded = await getChronicleProposalActionTarget(item.ref);
+      if (loaded.kind !== "target") return loaded;
+      const { proposal } = loaded.target;
+      const latest = proposal.latestDecision;
+      const currentChoice =
+        latest &&
+        latest.proposalId === item.ref.proposalId &&
+        latest.revisionId === item.ref.revisionId
+          ? latest.decisionJson?.probableDuplicateChoice
+          : null;
+      const hints = proposal.existingEvents ?? [];
+      const eventId = sameAsBeforeEventId({
+        unapplied: proposal.application === null,
+        currentChoice: typeof currentChoice === "string" ? currentChoice : null,
+        candidates: hints,
+      });
+      if (
+        eventId !== item.eventId ||
+        !sameCandidateIds(
+          hints.map((hint) => hint.eventId),
+          item.hintIds,
+        )
+      ) {
+        return { kind: "stale", ref: item.ref };
+      }
+      // Awaited inside the try, so a rejected write reaches the catch as a failed result
+      // (the same as handleCardAction) instead of stopping the batch.
+      return await (item.action.kind === "resolve"
+        ? duplicateAnswer(item.action)
+        : candidatesAnswer(item.action));
+    } catch {
+      return {
+        kind: "failed",
+        ref: item.ref,
+        stage: "target",
+        code: "UNKNOWN",
+        applied: "unknown",
+        approvalRecorded: "unknown",
+        retry: "reload",
+        evidenceChanged: false,
+        changedSceneIds: [],
+      };
+    }
+  };
+
+  /**
+   * "前と同じ扱いにする" (U4d): one press writes the counted targets one by one under
+   * one review lock, through the same per-proposal entries the cards use, then reads
+   * the list once. Each result goes to its card as a card result would.
+   */
+  const handleSameBatch = (items: readonly SameBatchItem[]) => {
+    if (!storeProjection || items.length === 0) return;
+    const { runId } = storeProjection;
+    void runPersist(async (canReport, isCurrent) => {
+      setBulkOutcome(null);
+      setSameOutcome(null);
+      const counts = { written: 0, stale: 0, failed: 0 };
+      for (const item of items) {
+        if (!isCurrent()) return;
+        // The screen is gone: write no more (the approved batch stops the same way).
+        // The last re-read below still runs while the project is the same.
+        if (!canReport()) break;
+        const result = await answerSameItem(item);
+        if (result.kind === "decision-recorded") counts.written += 1;
+        else if (result.kind === "failed") counts.failed += 1;
+        else counts.stale += 1;
+        if (canReport())
+          rememberResult(item.proposalId, { result, action: item.action });
+      }
+      if (!isCurrent()) return;
+      const refreshed = await refreshChronicleReview(isCurrent);
+      if (!canReport()) return;
+      setSameOutcome({ runId, ...counts, refreshed: refreshed !== "failed" });
+    });
+  };
+
   const review = (
     <div
       className="grid min-h-[220px] grid-cols-1 gap-2 overflow-hidden rounded border border-border md:grid-cols-[minmax(180px,38%)_1fr]"
@@ -600,7 +879,7 @@ export function ChronicleProposalReview({
               >
                 {t(
                   "chronicle.extract.bulkApprove",
-                  "見せる理由の無い提案をまとめて承認",
+                  "条件を満たす提案をまとめて承認",
                 )}
                 {bulkTargetCount > 0 ? ` (${bulkTargetCount})` : ""}
               </button>
@@ -663,12 +942,47 @@ export function ChronicleProposalReview({
             >
               {t(
                 "chronicle.extract.bulkApproveDescription",
-                "見せる理由の無い提案 {{count}} 件の秘密の印を外して承認します。場面の Scope が設定されていれば、根拠の本文が、後の場面の関連場面に出るようになります。年表に入れたいだけの提案は、1 件ずつ承認してください。",
+                "条件を満たす提案 {{count}} 件の秘密の印を外して承認します。承認した提案は、後の場面の関連する過去シーンに出ることがあります。出典の場面に Scope が設定されていれば、後の場面が Scope に合う時だけ出ます。関連する過去シーンには根拠の抜粋が出ます（本文は「根拠の本文を開く」から読めます）。年表だけに入れたい提案は、1 件ずつ承認してください。",
                 { count: bulkTargetCount },
               )}{" "}
               {t("chronicle.actionResult.batch.approveDescription")}
             </p>
           )}
+          {boundToStore && (
+            <div className="flex flex-col gap-1">
+              <button
+                type="button"
+                className="self-start rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={sameBatchItems.length === 0 || reviewControlsDisabled}
+                onClick={() => handleSameBatch(sameBatchItems)}
+                data-testid="chronicle-same-batch"
+              >
+                {t(
+                  "chronicle.extract.sameBatch.button",
+                  SAME_BATCH_TEXT.button,
+                  {
+                    count: sameBatchItems.length,
+                  },
+                )}
+              </button>
+              {sameBatchItems.length > 0 && (
+                <p
+                  className="text-[10px] leading-snug text-muted-foreground"
+                  data-testid="chronicle-same-batch-description"
+                >
+                  {t(
+                    "chronicle.extract.sameBatch.description",
+                    SAME_BATCH_TEXT.description,
+                  )}
+                </p>
+              )}
+            </div>
+          )}
+          {boundToStore &&
+            sameOutcome !== null &&
+            sameOutcome.runId === storeProjection?.runId && (
+              <ChronicleSameBatchOutcomeNote outcome={sameOutcome} />
+            )}
           {boundToStore &&
             bulkOutcome &&
             bulkOutcome.runId === storeProjection?.runId && (
@@ -709,14 +1023,41 @@ export function ChronicleProposalReview({
               const blocked = reload || reviewControlsDisabled || !boundToStore;
               const action = (next: CardAction) =>
                 handleCardAction(proposal, next);
-              const choice = (choice: ProbableDuplicateChoice) => {
+              // A title-matched card (probable, or a duplicate result) answers with
+              // the duplicate origin; a candidates-only card with its own origin.
+              const titleMatched =
+                proposal.match.status === "probable-duplicate" ||
+                duplicate !== null;
+              const choice = (
+                choice: ProbableDuplicateChoice,
+                candidateEventIds?: readonly string[],
+                existingEventId?: string,
+              ) => {
                 const { proposalId, revisionId } = proposal;
                 if (!revisionId || !storeProjection) return;
                 const { projectId, runId, proposalSetId } = storeProjection;
                 if (!proposalSetId) return;
+                if (!titleMatched) {
+                  action({
+                    kind: "resolve-candidates",
+                    ref: {
+                      projectId,
+                      runId,
+                      proposalSetId,
+                      proposalId,
+                      revisionId,
+                    },
+                    choice,
+                    candidateEventIds: candidateEventIds ?? [],
+                    existingEventId,
+                  });
+                  return;
+                }
                 action({
                   kind: "resolve",
                   choice,
+                  candidateEventIds,
+                  existingEventId,
                   review: duplicate ?? {
                     kind: "duplicate-review-required",
                     origin: "review",
@@ -753,6 +1094,9 @@ export function ChronicleProposalReview({
                       return () => action(failedAction);
                     return;
                   case "duplicate-choice":
+                    // A candidates-only card starts again from its choices, with its own origin.
+                    if (failedAction.kind === "resolve-candidates")
+                      return () => rememberResult(proposal.proposalId, null);
                     if (failedAction.kind === "resolve")
                       return () =>
                         rememberResult(proposal.proposalId, {
@@ -795,6 +1139,7 @@ export function ChronicleProposalReview({
                   onReapprove={() => handleReapprove([proposal.proposalId])}
                   onRecover={recovery()}
                   duplicateCandidateName={candidateName}
+                  candidates={candidateRowsFor(proposal, eventTitles)}
                   result={result}
                   duplicate={duplicate}
                   disabled={blocked}

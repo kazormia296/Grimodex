@@ -1658,6 +1658,23 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     await sleep(80);
   }
 
+  // 値が異なる時は書込み自体が来ない。帯が出た時点で未送信と下書きを確かめる。
+  async function rejectsSummary(
+    view: ReturnType<typeof render>,
+    value = "meta",
+  ) {
+    const kept = { ...h.phase };
+    h.saves.length = 0;
+    typeSummary(view, value);
+    await waitFor(
+      () => expect(view.getByTestId("external-edit-keep")).toBeVisible(),
+      { timeout: 8_000 },
+    );
+    expect(summaryValue(view)).toBe(value);
+    expect(h.saves).toEqual([]);
+    expect(h.phase).toEqual(kept);
+  }
+
   const body = () => JSON.stringify(h.phase!.contentOverride);
 
   it("詳細欄の保存の直後に外が書いたら、詳細欄の次の保存は拒まれる", async () => {
@@ -1666,8 +1683,7 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     await sleep(150);
     outsideRightAfterNextSave({ summaryOverride: "outside" });
     await summarySaveRuns(() => typeSummary(view, "meta"));
-    await summarySaveRuns(() => typeSummary(view, "meta2"));
-    expect(h.saves.every((x) => !x.ok)).toBe(true);
+    await rejectsSummary(view, "meta2");
     expect(h.phase!.summaryOverride).toBe("outside");
   });
 
@@ -1725,8 +1741,7 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     await type(editor, "[T1]");
     expect(await save(d)).toBe(true);
     await sleep(80);
-    await summarySaveRuns(() => typeSummary(view, "meta"));
-    expect(h.saves.every((x) => !x.ok)).toBe(true);
+    await rejectsSummary(view);
     expect(h.phase!.summaryOverride).toBe("outside");
   });
 
@@ -1780,7 +1795,7 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     const view = tab();
     await sleep(150);
     writeOutside({ summaryOverride: "outside" });
-    await summarySaveRuns(() => typeSummary(view, "meta"));
+    await rejectsSummary(view);
     await preview(d, "__base__");
     await preview(d, null);
     expect(summaryValue(view)).toBe("meta");
@@ -1788,7 +1803,7 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     typeSummary(view, "meta2");
     await sleep(2_000);
     expect(h.phase!.summaryOverride).toBe("outside");
-    expect(h.saves.every((x) => !x.ok)).toBe(true);
+    expect(h.saves).toEqual([]);
   });
 
   it("未保存の中央は、本文を書いた相手の保存では版を進めない", async () => {
@@ -1908,17 +1923,22 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     return { editor, close };
   }
 
-  /** 別の窓が AI への出し方を変え、中央で本文を保存してから、詳細欄で要約を打つ。 */
-  async function reachRejectedSummary() {
+  /** 別の窓の変更の後、中央で本文を保存する。 */
+  async function saveCenterAfterOutside(summaryOverride: string) {
     const d = seedPhaseRow();
     const view = await openHost();
-    act(() => writeOutside({ contextModeOverride: "hidden" }));
+    act(() => writeOutside({ contextModeOverride: "hidden", summaryOverride }));
     const center = await openClosableCenter(d);
     await type(center.editor, "[T1]");
     expect(await save(d)).toBe(true);
     await sleep(80);
-    await summarySaveRuns(() => typeSummary(view, "meta"));
     return { d, view, center };
+  }
+
+  async function reachRejectedSummary() {
+    const opened = await saveCenterAfterOutside("outside");
+    await rejectsSummary(opened.view);
+    return opened;
   }
 
   async function keepMine(view: ReturnType<typeof render>) {
@@ -1931,10 +1951,16 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     });
   }
 
-  it("別の窓の書込みの後は、中央が本文を保存しても要約は拒まれ、打った文は残る", async () => {
-    const { view } = await reachRejectedSummary();
-    expect(h.saves.every((x) => !x.ok)).toBe(true);
-    expect(h.phase!.summaryOverride).toBe("s0");
+  it("別の窓の書込みと中央の本文保存を挟んでも、同じ要約なら両方の変更を残して書く", async () => {
+    const { view } = await saveCenterAfterOutside("s0");
+    await summarySaveRuns(() => typeSummary(view, "meta"));
+    expect(h.saves).toEqual([
+      { fields: ["summaryOverride"], base: 2, ok: true },
+    ]);
+    expect(h.phase!.summaryOverride).toBe("meta");
+    expect(h.phase!.contextModeOverride).toBe("hidden");
+    expect(body()).toContain("[T1]");
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
     expect(summaryValue(view)).toBe("meta");
   });
 
@@ -2045,16 +2071,6 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
       expect(h.phase!.summaryOverride).toBe(value);
     }
 
-    async function rejectsSummary(
-      view: ReturnType<typeof render>,
-      value = "meta",
-    ) {
-      const kept = { ...h.phase };
-      await summarySaveRuns(() => typeSummary(view, value));
-      expect(h.saves.every((x) => !x.ok)).toBe(true);
-      expect(h.phase).toEqual(kept);
-    }
-
     it("独自項目を 2 回変えた後に打った要約が保存される", async () => {
       const { view } = await openFields();
       await override("一");
@@ -2163,33 +2179,28 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
       expect(body()).not.toContain("[T1]");
     });
 
-    it.each([
-      ["要約", { summaryOverride: "outside" }],
-      ["本文", { contentOverride: pmDoc("outside") }],
-      ["AI への出し方", { contextModeOverride: "hidden" }],
-    ])(
-      "独自項目の書込みの前に外が%sを変えていたら、詳細欄の保存は拒まれる",
-      async (_name, patch) => {
+    describe.each(["前", "後"])("独自項目の書込みの%sに外が変更", (when) => {
+      it.each([
+        ["要約", { summaryOverride: "outside" }],
+        ["本文", { contentOverride: pmDoc("outside") }],
+        ["AI への出し方", { contextModeOverride: "hidden" }],
+      ] as const)("外の%sを上書きしない", async (_, patch) => {
         const { view } = await openFields();
-        writeOutside(patch);
+        if (when === "前") writeOutside(patch);
         await override("一");
-        await rejectsSummary(view);
-      },
-    );
-
-    it.each([
-      ["要約", { summaryOverride: "outside" }],
-      ["本文", { contentOverride: pmDoc("outside") }],
-      ["AI への出し方", { contextModeOverride: "hidden" }],
-    ])(
-      "独自項目の書込みの後に外が%sを変えたら、詳細欄の保存は拒まれる",
-      async (_name, patch) => {
-        const { view } = await openFields();
-        await override("一");
-        writeOutside(patch);
-        await rejectsSummary(view);
-      },
-    );
+        if (when === "後") writeOutside(patch);
+        if ("summaryOverride" in patch) {
+          await rejectsSummary(view);
+        } else {
+          await savesSummary(view, "meta");
+          expect(h.saves).toEqual([
+            { fields: ["summaryOverride"], base: 2, ok: true },
+          ]);
+        }
+        expect(h.phase).toMatchObject(patch);
+        expect(h.overrides.map((o) => o.value)).toEqual(["一"]);
+      });
+    });
 
     it("自分の保存の直後に外が書いた欄は、独自項目の後も拒まれる", async () => {
       const { view } = await openFields();

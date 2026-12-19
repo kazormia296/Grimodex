@@ -2,6 +2,10 @@ import { create } from "zustand";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import type { BeatType } from "./beatTypes";
 import { toInlineBeats } from "./inlineBeatContent";
+import {
+  clearAllUnplacedBeatBases,
+  clearUnplacedBeatBasis,
+} from "./unplacedBeatBasis";
 
 export interface UnplacedBeat {
   id: string;
@@ -67,6 +71,43 @@ interface UnplacedBeatsState {
 const editRevisions = new WeakMap<UnplacedBeat["content"], number>();
 let latestEditRevision = 0;
 
+// 置き場を丸ごと入れ替えた回数を、場面ごとに数える（読込み・戻し・AI の適用・全消去を含む）。
+// 行単位の編集（追加・編集・削除・並べ替え）では増えない。書込みの途中で増えたら、その場面の置き場の中身は
+// 書いた内容に行単位の編集を重ねたものとは限らない。作品の切替（resetForProject）は全体の世代を進める。
+const wholeListReplacementsByScene = new Map<string, number>();
+let projectGeneration = 0;
+
+/** 置き場の入れ替えの印。場面の回数と、作品の世代。 */
+export interface UnplacedBeatListMark {
+  project: number;
+  scene: number;
+}
+
+export function unplacedBeatListMark(sceneId: string): UnplacedBeatListMark {
+  return {
+    project: projectGeneration,
+    scene: wholeListReplacementsByScene.get(sceneId) ?? 0,
+  };
+}
+
+/** 印を取った後に、この場面の置き場が丸ごと入れ替わったか（作品の切替を含む）。 */
+export function isUnplacedBeatListReplacedSince(
+  sceneId: string,
+  mark: UnplacedBeatListMark,
+): boolean {
+  return (
+    mark.project !== projectGeneration ||
+    mark.scene !== (wholeListReplacementsByScene.get(sceneId) ?? 0)
+  );
+}
+
+function countWholeListReplacement(sceneId: string): void {
+  wholeListReplacementsByScene.set(
+    sceneId,
+    (wholeListReplacementsByScene.get(sceneId) ?? 0) + 1,
+  );
+}
+
 export function unplacedBeatEditRevision(
   content: UnplacedBeat["content"],
 ): number {
@@ -96,7 +137,9 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     sceneBeats: {},
 
     resetForProject() {
+      projectGeneration += 1;
       subscribers.clear();
+      clearAllUnplacedBeatBases();
       set({ sceneBeats: {} });
     },
 
@@ -105,6 +148,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     },
 
     setBeats(sceneId, beats, source = "user") {
+      countWholeListReplacement(sceneId);
       // 保存済みの中身は、読み込む所で欄の形に直す。
       const next = source === "load" ? toInlineBeats(beats) : beats;
       set((state) => ({
@@ -167,6 +211,8 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     },
 
     clearScene(sceneId) {
+      countWholeListReplacement(sceneId);
+      clearUnplacedBeatBasis(sceneId);
       set((state) => {
         const next = { ...state.sceneBeats };
         delete next[sceneId];

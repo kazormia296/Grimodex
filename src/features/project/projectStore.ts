@@ -38,7 +38,9 @@ import {
   prepareExternalWriteFeedStop,
 } from "@/application/project/projectRuntime";
 import {
+  advanceProjectLoadGeneration,
   getCurrentProjectId,
+  getProjectLoadGeneration,
   publishCurrentProjectId,
 } from "@/application/project/currentProjectAuthority";
 import type { LifecycleTransitionTrace } from "@/application/lifecycle/lifecycleTrace";
@@ -80,6 +82,8 @@ interface ProjectLoadLifecycleOptions {
 interface ProjectState {
   /** The Project currently open in the editor. `null` until initCurrentProject resolves. */
   currentProjectId: string | null;
+  /** Window-local publication stamp for rejecting late deliveries, not authority. */
+  projectPublication: { projectId: string | null; revision: number };
   /** Cached project list for switcher UI. */
   projects: Project[];
   projectLoadStatus: "idle" | "loading" | "ready" | "degraded" | "recovering";
@@ -102,7 +106,6 @@ interface ProjectState {
   deleteProjectById: (projectId: string) => Promise<void>;
 }
 
-let loadProjectGeneration = 0;
 let projectStrictQuiescenceTail: Promise<void> = Promise.resolve();
 let projectLoadCommitTail: Promise<void> = Promise.resolve();
 let refreshProjectsGeneration = 0;
@@ -111,10 +114,9 @@ let lastNonLoadingProjectPresentation: {
   degradedParticipants: string[];
 } | null = null;
 const deletedProjectIds = new Set<string>();
-
-function isCurrentProjectLoad(generation: number): boolean {
-  return generation === loadProjectGeneration;
-}
+export { getProjectLoadGeneration };
+const isCurrentProjectLoad = (generation: number): boolean =>
+  generation === getProjectLoadGeneration();
 
 /**
  * Overlapping loads may supersede an earlier request after it published the
@@ -122,11 +124,7 @@ function isCurrentProjectLoad(generation: number): boolean {
  * newer request that fails before commit restores a usable old Project status
  * instead of treating the superseded request's spinner as stable state.
  */
-function capturePreviousProjectState(state: ProjectState): {
-  currentProjectId: string | null;
-  projectLoadStatus: ProjectState["projectLoadStatus"];
-  degradedParticipants: string[];
-} {
+function capturePreviousProjectState(state: ProjectState) {
   if (state.projectLoadStatus !== "loading") {
     lastNonLoadingProjectPresentation = {
       projectLoadStatus: state.projectLoadStatus,
@@ -139,20 +137,14 @@ function capturePreviousProjectState(state: ProjectState): {
   };
   return {
     currentProjectId: state.currentProjectId,
-    projectLoadStatus:
-      state.projectLoadStatus === "loading"
-        ? presentation.projectLoadStatus
-        : state.projectLoadStatus,
-    degradedParticipants:
-      state.projectLoadStatus === "loading"
-        ? [...presentation.degradedParticipants]
-        : [...state.degradedParticipants],
+    projectLoadStatus: presentation.projectLoadStatus,
+    degradedParticipants: [...presentation.degradedParticipants],
   };
 }
 
 /** Invalidates every async Project load/list refresh before a Workspace swap. */
 export function invalidateProjectLoadsForWorkspaceSwitch(): void {
-  loadProjectGeneration++;
+  advanceProjectLoadGeneration();
   refreshProjectsGeneration++;
   deletedProjectIds.clear();
   projectTimelapseLifecycle.invalidateForWorkspaceSwitch();
@@ -299,6 +291,7 @@ export function _resetProjectBackgroundMutationsForTests(): void {
 
 export const useProjectStore = create<ProjectState>()((set, get) => ({
   currentProjectId: null,
+  projectPublication: { projectId: null, revision: 0 },
   projects: [],
   projectLoadStatus: "idle",
   degradedParticipants: [],
@@ -313,6 +306,8 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
     set({
       projects: projectRows,
       currentProjectId: projectId,
+      // Resolution alone is provisional, even when the id did not change.
+      projectPublication: { ...get().projectPublication, projectId: null },
     });
   },
 
@@ -390,11 +385,16 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
           await flushProjectStrictQuiescence(quiescenceLease.transition);
           clearRetainedEditorRecoveryDraftsForScopeChange();
         }
-        const generation = ++loadProjectGeneration;
+        const generation = advanceProjectLoadGeneration();
         quiescenceLease.openTargetReadPhase();
         if (!isCurrentProjectLoad(generation)) return;
         const previousState = capturePreviousProjectState(get());
         const previousId = previousState.currentProjectId;
+        const publishProject = (projectId: string) =>
+          set(({ projectPublication: { revision } }) => ({
+            currentProjectId: projectId,
+            projectPublication: { projectId, revision: revision + 1 },
+          }));
         const realBrowserRuntime = isProjectTimelapseBrowserRuntime();
         set({ projectLoadStatus: "loading", degradedParticipants: [] });
         let committed = false;
@@ -432,7 +432,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
               committed = true;
               stopExternalWriteFeed?.();
               useGlobalHistoryStore.getState().clear();
-              set({ currentProjectId: projectId });
+              publishProject(projectId);
               applyProjectMetadata(p);
               quiescenceLease.transition?.advance("authority-commit");
               return true;
@@ -573,7 +573,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
                     projectTimelapseLifecycle.beginGenesisBarrier(previousId);
                 }
                 quiescenceLease.sealReadsForAuthorityCommit();
-                set({ currentProjectId: previousId });
+                publishProject(previousId);
                 applyProjectMetadata(previousProject);
                 return true;
               };
@@ -680,7 +680,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
         getCurrentProjectId(),
         getCurrentProjectId,
       );
-      const generation = ++loadProjectGeneration;
+      const generation = advanceProjectLoadGeneration();
       try {
         await flushProjectStrictQuiescence();
         quiescenceLease.openTargetReadPhase();
@@ -775,7 +775,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
         getCurrentProjectId(),
         getCurrentProjectId,
       );
-      const generation = ++loadProjectGeneration;
+      const generation = advanceProjectLoadGeneration();
       try {
         await flushProjectStrictQuiescence();
         quiescenceLease.openTargetReadPhase();
@@ -853,7 +853,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
 
 const projectTimelapseLifecycle = createProjectTimelapseLifecycle({
   getCurrentProjectId,
-  getLoadGeneration: () => loadProjectGeneration,
+  getLoadGeneration: getProjectLoadGeneration,
   isCurrentProjectLoad,
   retryProjectLoad: (projectId) => {
     void runProjectLoadWithFailureToast(() =>

@@ -1,4 +1,6 @@
+import { useId } from "react";
 import { useTranslation } from "react-i18next";
+import type { ChronicleEventHint } from "@/application/narrative-extraction/nativeApi";
 import { describeBulkApprovalReasons } from "./chronicleBulkApprovalReasons";
 import {
   describeReapprovalReason,
@@ -28,11 +30,37 @@ export interface ChronicleProposalCardProps {
   > | null;
   readonly reloadDisabled?: boolean;
   readonly duplicateCandidateName?: string;
-  readonly onDuplicateChoice?: (choice: ProbableDuplicateChoice) => void;
+  /** The candidate rows on screen, in Native's order, with their titles read. */
+  readonly candidates?: readonly ChronicleCandidateRow[];
+  /**
+   * `candidateEventIds` is the candidate numbers on screen; `existingEventId`
+   * is the one answered "same". Both are omitted when no row is on screen.
+   */
+  readonly onDuplicateChoice?: (
+    choice: ProbableDuplicateChoice,
+    candidateEventIds?: readonly string[],
+    existingEventId?: string,
+  ) => void;
   /** SRD/1 RA7: re-approve this one proposal (Native decides if it can). */
   readonly onReapprove?: () => void;
   readonly disabled?: boolean;
 }
+
+/** One candidate row: an existing timeline Event that may be the same as this proposal. */
+export interface ChronicleCandidateRow {
+  readonly eventId: string;
+  readonly title: string;
+  readonly reasons: readonly ChronicleEventHint["reasons"][number][];
+}
+
+// The reason signs the screen can name (the table in chronicleActionResultText).
+const KNOWN_EVENT_REASONS: ReadonlySet<string> = new Set([
+  "same-title",
+  "same-imported-title",
+  "same-quote",
+  "previously-same",
+  "previously-different",
+]);
 
 /**
  * How an applied proposal stands now (SRD/1 RD1/RD2, Native's values only):
@@ -77,11 +105,13 @@ export function ChronicleProposalCard({
   duplicate,
   reloadDisabled,
   duplicateCandidateName,
+  candidates,
   onDuplicateChoice,
   onReapprove,
   disabled = false,
 }: ChronicleProposalCardProps) {
   const { t } = useTranslation();
+  const uid = useId();
   const nodes = useTreeStore((state) =>
     result?.kind === "failed" && result.changedSceneIds.length > 0
       ? state.nodes
@@ -141,8 +171,52 @@ export function ChronicleProposalCard({
     !alreadySatisfied && !applied && isBulkApprovalTarget(proposal);
   const approved = proposal.status === "approved";
   const actionable = !alreadySatisfied && !applied;
+  // Candidate rows show only while the proposal is still open (`actionable`).
+  const candidateRows = actionable ? (candidates ?? []) : [];
+  const rowsShown = candidateRows.length > 0;
+  // This revision was answered "different": the candidate question is not asked again.
+  const answeredDifferent =
+    proposal.probableDuplicateChoice === "create-as-new";
+  // A title-matched card (probable, or a duplicate result) keeps its card-level choices.
+  const titleMatched = probable !== null || duplicate != null;
   const showDuplicateChoices =
-    actionable && (duplicate || (probable && !retry && !reload));
+    actionable &&
+    (duplicate ||
+      (probable && !retry && !reload) ||
+      (rowsShown && !retry && !reload && !answeredDifferent));
+  // Two or more candidates: no card-level "same" choice; each row carries its own.
+  const choiceKinds: readonly ProbableDuplicateChoice[] =
+    candidateRows.length >= 2
+      ? ["create-as-new", "hold"]
+      : ["create-as-new", "skip-as-same", "hold"];
+  // The rows' "same" follows the card's choices: a candidates-only card answered
+  // "different" shows no choices, so it has no row "same" either.
+  const rowSkipShown = showDuplicateChoices && candidateRows.length >= 2;
+  // The heading the card already shows: the probable note, or the duplicate result's text.
+  const headingShown =
+    (probable !== null && actionable && !duplicate) ||
+    result?.kind === "duplicate-review-required";
+  const showCandidateHeading = rowsShown && !headingShown;
+  // What a choice sends: the candidate numbers on screen, and the "same" one.
+  // With no row on screen the call is the same as before (no numbers).
+  const answer = (
+    choice: ProbableDuplicateChoice,
+    existingEventId?: string,
+  ) => {
+    if (!rowsShown) {
+      onDuplicateChoice?.(choice);
+      return;
+    }
+    // A title-matched "hold" keeps its record without numbers. A candidates-only
+    // "hold" sends the numbers on screen, since an empty list is refused as stale.
+    if (choice === "hold" && titleMatched) {
+      onDuplicateChoice?.(choice);
+      return;
+    }
+    const ids = candidateRows.map((row) => row.eventId);
+    if (existingEventId === undefined) onDuplicateChoice?.(choice, ids);
+    else onDuplicateChoice?.(choice, ids, existingEventId);
+  };
   const reasonSentences =
     alreadySatisfied || applied || bulkTarget
       ? []
@@ -280,6 +354,63 @@ export function ChronicleProposalCard({
         </div>
       )}
 
+      {showCandidateHeading && (
+        <p className="pl-6 text-[10px] text-amber-700 dark:text-amber-400">
+          {t("chronicle.actionResult.duplicate")}
+        </p>
+      )}
+      {rowsShown && (
+        <ul
+          className="flex flex-col gap-0.5 pl-6"
+          data-testid={`chronicle-candidate-rows-${proposal.proposalId}`}
+        >
+          {candidateRows.map((row, index) => {
+            const titleId = `${uid}-candidate-${index}`;
+            const reasonText = row.reasons
+              .filter((reason) => KNOWN_EVENT_REASONS.has(reason))
+              .map((reason) =>
+                t(`chronicle.actionResult.eventReasons.${reason}`),
+              )
+              .join(t("chronicle.actionResult.sceneSeparator"));
+            return (
+              <li
+                key={row.eventId}
+                className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[11px]"
+                data-testid={`chronicle-candidate-row-${proposal.proposalId}-${row.eventId}`}
+              >
+                <span
+                  id={titleId}
+                  className="min-w-0 text-foreground [overflow-wrap:anywhere]"
+                >
+                  {row.title.trim() ||
+                    t("chronicle.reapproveAll.noTitle", "（題なし）")}
+                </span>
+                {reasonText && (
+                  <span className="text-[10px] text-muted-foreground">
+                    {reasonText}
+                  </span>
+                )}
+                {rowSkipShown && (
+                  <button
+                    type="button"
+                    className={`rounded border px-1.5 py-0.5 text-[10px] disabled:opacity-40 ${
+                      proposal.probableDuplicateChoice === "skip-as-same"
+                        ? "border-primary bg-primary/10 text-primary"
+                        : "border-border text-muted-foreground hover:bg-accent"
+                    }`}
+                    aria-describedby={titleId}
+                    disabled={disabled}
+                    onClick={() => answer("skip-as-same", row.eventId)}
+                  >
+                    {t("chronicle.actionResult.choices.skip-as-same")}
+                  </button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
       {actionable && (!showDuplicateChoices || (approved && !duplicate)) && (
         <div className="flex flex-wrap gap-1 pl-6">
           {(!retry || retry === "reload") && (
@@ -335,7 +466,7 @@ export function ChronicleProposalCard({
           className="flex flex-col gap-1 pl-6"
           data-testid={`chronicle-duplicate-choices-${proposal.proposalId}`}
         >
-          {duplicateCandidateName && (
+          {duplicateCandidateName && !rowsShown && (
             <p className="text-[10px] text-muted-foreground">
               {t("chronicle.actionResult.duplicateCandidate", {
                 name: duplicateCandidateName,
@@ -343,22 +474,37 @@ export function ChronicleProposalCard({
             </p>
           )}
           <div className="flex flex-wrap gap-1">
-            {(["create-as-new", "skip-as-same", "hold"] as const).map(
-              (choice) => (
-                <button
-                  key={choice}
-                  type="button"
-                  className={`rounded border px-1.5 py-0.5 text-[10px] ${
-                    proposal.probableDuplicateChoice === choice
-                      ? "border-primary bg-primary/10 text-primary"
-                      : "border-border text-muted-foreground hover:bg-accent"
-                  }`}
-                  onClick={() => onDuplicateChoice?.(choice)}
-                  disabled={disabled}
-                >
-                  {t(`chronicle.actionResult.choices.${choice}`)}
-                </button>
-              ),
+            {choiceKinds.map((choice) => (
+              <button
+                key={choice}
+                type="button"
+                className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                  proposal.probableDuplicateChoice === choice
+                    ? "border-primary bg-primary/10 text-primary"
+                    : "border-border text-muted-foreground hover:bg-accent"
+                }`}
+                onClick={() =>
+                  answer(
+                    choice,
+                    choice === "skip-as-same"
+                      ? candidateRows[0]?.eventId
+                      : undefined,
+                  )
+                }
+                disabled={disabled}
+              >
+                {t(`chronicle.actionResult.choices.${choice}`)}
+              </button>
+            ))}
+            {rowsShown && !titleMatched && (
+              <button
+                type="button"
+                className="rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
+                disabled={disabled || proposal.status === "rejected"}
+                onClick={() => onDecide?.("rejected")}
+              >
+                {t("chronicle.actionResult.reject")}
+              </button>
             )}
           </div>
         </div>

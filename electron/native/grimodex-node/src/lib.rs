@@ -11233,6 +11233,27 @@ impl Backend {
         .await
     }
 
+    /// 年表の出来事の取り込み記録と今の出来事を比べる（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
+    /// 読み取り取引の中で比べ、書き込みの経路を持たない。結果が無い時は null を返す。
+    #[napi]
+    pub async fn chronicle_event_record_comparison(
+        &self,
+        project_id: String,
+        event_id: String,
+    ) -> Result<String> {
+        use grimodex_db::narrative_extraction::chronicle_event_origin as origin;
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                let comparison = db.with_read_transaction(|conn| {
+                    Ok(origin::chronicle_event_record_comparison(conn, &project_id, &event_id)?)
+                })?;
+                Ok(serde_json::to_string(&comparison)?)
+            })
+        })
+        .await
+    }
+
     #[napi]
     pub async fn event_set_participants(&self, payload: serde_json::Value) -> Result<String> {
         let state = Arc::clone(&self.state);
@@ -13657,6 +13678,52 @@ impl Backend {
                 guard.match_text(&matcher_key, &text, &exclude_entry_ids);
             serde_json::to_string(&matches)
                 .map_err(|e| Error::from_reason(format!("failed to serialize matches: {e}")))
+        })
+        .await
+        .map_err(join_err_to_napi)?
+    }
+
+    #[napi]
+    pub async fn codex_state_history_list(
+        &self,
+        project_id: String,
+        entry_id: String,
+        include_deleted: bool,
+        limit: u32,
+        cursor: Option<String>,
+    ) -> Result<String> {
+        use grimodex_db::StateHistoryListError;
+
+        let state = Arc::clone(&self.state);
+        let workspace_operation = state
+            .begin_workspace_operation()
+            .map_err(|error| app_err_to_napi(AppError::Anyhow(error)))?;
+        let workspace = active_workspace_snapshot(&state.ws).map_err(app_err_to_napi)?;
+        napi::tokio::task::spawn_blocking(move || -> Result<String> {
+            let _workspace_operation = workspace_operation;
+            // 履歴の入口が読み取り取引を開くため、取引の外の接続を渡す。
+            let page = workspace
+                .db()
+                .with_conn(|conn| {
+                    Ok(grimodex_db::codex_state_history_list(
+                        conn,
+                        &project_id,
+                        &entry_id,
+                        include_deleted,
+                        limit,
+                        cursor.as_deref(),
+                    ))
+                })
+                .map_err(|error| app_err_to_napi(AppError::Anyhow(error)))?;
+            page.map_err(|error| {
+                Error::from_reason(match error {
+                    StateHistoryListError::EntryNotFound => "EntryNotFound",
+                    StateHistoryListError::InvalidArgument => "InvalidArgument",
+                    StateHistoryListError::InvalidCursor => "InvalidCursor",
+                    StateHistoryListError::StaleCursor => "StaleCursor",
+                    StateHistoryListError::Unavailable => "Unavailable",
+                })
+            })
         })
         .await
         .map_err(join_err_to_napi)?
@@ -17098,6 +17165,116 @@ impl Backend {
                     narrative_extraction::maintenance_health_summary(conn, &dto.project_id, &now)
                 })?;
                 Ok(serde_json::to_string(&summary)?)
+            })
+        })
+        .await
+    }
+
+    /// Records one author decision (snooze, confirm, dismiss, reopen) on a structure-health
+    /// finding, in one immediate transaction. The clock is read here, in the app. The result
+    /// is `applied` with the new version, `unchanged`, or `stale`: the version, lineage, or
+    /// project did not match, and nothing was written. Surface text and match values are never
+    /// returned. Main allows only the human-direct route to call this.
+    #[napi]
+    pub async fn narrative_structure_health_decide(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let dto: grimodex_db::structure_health::decision::StructureHealthDecidePayload =
+                from_wire("payload", payload)?;
+            with_db_state(&state.ws, |db| {
+                let now_ms = i64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_millis(),
+                )?;
+                let view = db.with_conn_mut(|conn| {
+                    Ok(
+                        grimodex_db::structure_health::decision::decide_health_finding(
+                            conn, dto, now_ms,
+                        )?,
+                    )
+                })?;
+                Ok(serde_json::to_string(&view)?)
+            })
+        })
+        .await
+    }
+
+    /// Read-only list of the same-surface attention findings for one project, with the
+    /// lineage and the counts read at call time, in one read transaction. Nothing is written
+    /// or stored, and surface text and match values are never returned. `relatedComplete` is
+    /// false while an entry row is unreadable; then an empty related list does not mean none.
+    /// `after` must be a finding id in its canonical form (64 lowercase hex digits).
+    #[napi]
+    pub async fn narrative_structure_health_list(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let dto: grimodex_db::structure_health::listing::StructureHealthListPayload =
+                from_wire("payload", payload)?;
+            with_db_state(&state.ws, |db| {
+                let after = match dto.after.as_deref() {
+                    Some(text) => Some(
+                        grimodex_db::structure_health::listing::parse_finding_id(text)
+                            .ok_or_else(|| anyhow::anyhow!("invalid findingId"))?,
+                    ),
+                    None => None,
+                };
+                let now_ms = i64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_millis(),
+                )?;
+                let view = db.with_read_transaction(|conn| {
+                    Ok(grimodex_db::structure_health::listing::read_health_list(
+                        conn,
+                        &dto.project_id,
+                        dto.limit,
+                        after.as_ref(),
+                        now_ms,
+                    )?)
+                })?;
+                Ok(serde_json::to_string(&view)?)
+            })
+        })
+        .await
+    }
+
+    /// Read-only detail of one same-surface attention finding, with its history, in one read
+    /// transaction. Resolves to `null` when the project has no finding with this id. Nothing is
+    /// written. `findingId` must be a finding id in its canonical form (64 lowercase hex digits).
+    #[napi]
+    pub async fn narrative_structure_health_detail(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let dto: grimodex_db::structure_health::listing::StructureHealthDetailPayload =
+                from_wire("payload", payload)?;
+            with_db_state(&state.ws, |db| {
+                let finding_id =
+                    grimodex_db::structure_health::listing::parse_finding_id(&dto.finding_id)
+                        .ok_or_else(|| anyhow::anyhow!("invalid findingId"))?;
+                let now_ms = i64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_millis(),
+                )?;
+                let view = db.with_read_transaction(|conn| {
+                    Ok(grimodex_db::structure_health::listing::read_health_detail(
+                        conn,
+                        &dto.project_id,
+                        &finding_id,
+                        now_ms,
+                    )?)
+                })?;
+                Ok(serde_json::to_string(&view)?)
             })
         })
         .await

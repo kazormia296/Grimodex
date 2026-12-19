@@ -96,6 +96,7 @@ export function TimelineInspector({
       labelController.dirty &&
       labelDraft !== (node.storyTimeLabel ?? ""),
     isDirty: () => !!node && labelController.dirty,
+    generation: () => labelController.generation,
     flush: commitLabel,
     discard: discardLabel,
     recovery: () =>

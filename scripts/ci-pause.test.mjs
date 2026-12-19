@@ -440,7 +440,7 @@ test("registered CI exposes only opt-in canonical source contracts without gener
 // The `test-failpoints` library step of migration-recovery-gate runs only the
 // modules that hold the feature. These constants are the single source for the
 // step's expected run text and for the source scan below.
-const failpointLibraryModules = ["backup_restore", "recovery", "migration_supervisor"];
+const failpointLibraryModules = ["backup_restore", "recovery", "migration_supervisor", "structure_health"];
 const failpointLibraryRequiredTests = [
   "backup_restore::tests::finalize_marker_failpoint_keeps_restored_authority_and_runs_hook_once",
   "backup_restore::tests::normal_restore_epoch_failpoints_never_leave_live_image_epochless",
@@ -452,6 +452,19 @@ const failpointLibraryRequiredTests = [
   "recovery::tests::safe_mode_restore_after_live_seal_failpoint_keeps_wal_commits_and_marker",
   "recovery::tests::safe_mode_restore_after_replace_failpoint_rolls_back_live",
   "recovery::tests::safe_mode_restore_after_rollback_snapshot_failpoint_leaves_live",
+  "structure_health::tests::same_surface_check_panic_keeps_the_save_and_the_connection",
+  "structure_health::tests::same_surface_check_rolls_back_independently_of_entry_save",
+  "structure_health::tests::same_surface_check_runs_from_commit_apply_path",
+  "structure_health::tests::same_surface_check_runs_from_commit_undo_and_redo_paths",
+  "structure_health::tests::same_surface_check_runs_from_create_path",
+  "structure_health::tests::same_surface_check_runs_from_history_undo_and_redo_paths",
+  "structure_health::tests::same_surface_check_runs_from_map_extract_path",
+  "structure_health::tests::same_surface_check_runs_from_sample_seed_path",
+  "structure_health::tests::same_surface_check_runs_from_snapshot_restore_changed_path",
+  "structure_health::tests::same_surface_check_runs_from_snapshot_restore_path",
+  "structure_health::tests::same_surface_check_runs_from_trash_restore_path",
+  "structure_health::tests::same_surface_check_skips_undo_of_bind_only_commit",
+  "structure_health::tests::same_surface_check_skips_undo_of_relation_only_commit",
 ];
 const failpointLibraryPassedFloor = 58;
 const failpointLibraryRunLines = [

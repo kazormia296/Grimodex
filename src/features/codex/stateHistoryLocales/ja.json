@@ -1,0 +1,29 @@
+{
+  "codex": {
+    "stateHistory": {
+      "title": "変化の履歴",
+      "showDeleted": "削除した変化を表示",
+      "hideDeleted": "削除した変化を隠す",
+      "empty": "この項目の変化は、まだありません。",
+      "entryNotFound": "この項目は、この作品に見つかりません。",
+      "invalidCursor": "続きを読めませんでした。先頭から読み直してください。",
+      "unavailable": "履歴を開けませんでした。もう一度お試しください。",
+      "reloadFirst": "先頭から読み直す",
+      "loadMore": "続きを読む",
+      "version": "版 {{version}}",
+      "deleted": "削除済み",
+      "valueUnknown": "（不明）",
+      "valueEnded": "（終了）",
+      "placementInOrder": "読む順 {{position}}",
+      "placementOutside": "読む順の外",
+      "sceneMissing": "場面が見つかりません",
+      "unreadable": "この変化は読めません",
+      "facet": {
+        "role": "役割",
+        "age": "年齢",
+        "goal": "動機・目的",
+        "other": "その他の属性"
+      }
+    }
+  }
+}

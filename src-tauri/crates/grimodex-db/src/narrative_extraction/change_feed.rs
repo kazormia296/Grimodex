@@ -6,6 +6,7 @@
 //! transaction so domain mutation, Undo journal, canonical Change Event, and
 //! the maintenance feed commit or roll back together.
 
+use grimodex_core::state_change::valid_state_id;
 use grimodex_core::summary_document::summary_plain;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -371,9 +372,35 @@ fn latest_restore_marker_sequence(
     conn: &Connection,
     project_id: &str,
 ) -> anyhow::Result<Option<i64>> {
-    Ok(conn
-        .query_row(
-            "SELECT t.source_change_event_sequence
+    latest_restore_sequence(conn, project_id, false)
+}
+
+pub(crate) fn latest_codex_restore_sequence(
+    conn: &Connection,
+    project_id: &str,
+) -> anyhow::Result<Option<i64>> {
+    latest_restore_sequence(conn, project_id, true)
+}
+
+fn latest_restore_sequence(
+    conn: &Connection,
+    project_id: &str,
+    codex_only: bool,
+) -> anyhow::Result<Option<i64>> {
+    use crate::project_snapshots::RestoreScope;
+
+    #[derive(Deserialize)]
+    struct RestorePayload {
+        scopes: Vec<RestoreScope>,
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT t.source_change_event_sequence,
+                CASE WHEN ?4 THEN (
+                    SELECT payload FROM change_events e
+                     WHERE e.project_id = t.project_id AND e.event_uid = t.source_change_event_uid
+                       AND e.sequence = t.source_change_event_sequence
+                ) END
                FROM narrative_change_transactions t
               WHERE t.project_id = ?1
                 AND t.origin = ?2
@@ -386,16 +413,26 @@ fn latest_restore_marker_sequence(
                        AND json_extract(m.object_key_json, '$.kind') = 'project'
                        AND json_extract(m.structural_impact_json, '$.event')
                            = 'project-restored')
-              ORDER BY t.source_change_event_sequence DESC
-              LIMIT 1",
-            params![
-                project_id,
-                NarrativeChangeOrigin::Restore.as_str(),
-                SNAPSHOT_RESTORE_SOURCE_DOMAIN
-            ],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?)
+              ORDER BY t.source_change_event_sequence DESC",
+    )?;
+    let mut markers = stmt.query(params![
+        project_id,
+        NarrativeChangeOrigin::Restore.as_str(),
+        SNAPSHOT_RESTORE_SOURCE_DOMAIN,
+        codex_only,
+    ])?;
+    while let Some(marker) = markers.next()? {
+        // 出典の補完だけは、元のイベントから Codex が対象外と分かる復元を飛ばす。
+        let payload: Option<String> = marker.get(1)?;
+        if payload.as_deref()
+            .and_then(|raw| serde_json::from_str::<RestorePayload>(raw).ok())
+            .is_some_and(|p| !p.scopes.is_empty() && !p.scopes.contains(&RestoreScope::Codex))
+        {
+            continue;
+        }
+        return Ok(Some(marker.get(0)?));
+    }
+    Ok(None)
 }
 
 /// True when the project has a snapshot restore whose canonical sequence is
@@ -1599,9 +1636,12 @@ pub(crate) fn canonical_scene_storage_with_admission(
 /// lazy-load re-anchoring path stays byte-for-byte consistent with the text
 /// impact digests computed here.
 pub(crate) fn scene_canonical_text(storage: &str) -> String {
-    let Ok(document) = serde_json::from_str::<Value>(storage) else {
-        return storage.to_string();
-    };
+    try_scene_canonical_text(storage).unwrap_or_else(|| storage.to_string())
+}
+
+/// Quote verification must not search the legacy storage fallback.
+pub(super) fn try_scene_canonical_text(storage: &str) -> Option<String> {
+    let document = serde_json::from_str::<Value>(storage).ok()?;
     let mut output = String::new();
     let result: Result<(), std::convert::Infallible> = collect_canonical_blocks(
         &document,
@@ -1613,7 +1653,7 @@ pub(crate) fn scene_canonical_text(storage: &str) -> String {
         &mut || Ok(()),
     );
     match result {
-        Ok(()) => output,
+        Ok(()) => Some(output),
         Err(never) => match never {},
     }
 }
@@ -2032,6 +2072,18 @@ pub(crate) fn validate_event(event: &NarrativeChangeEventInput) -> anyhow::Resul
             .ok_or_else(|| anyhow::anyhow!("objectKey.{required_identity} is required"))?,
         &format!("objectKey.{required_identity}"),
     )?;
+    // The feed stores the key verbatim. Never carry state or evidence alongside the id.
+    if kind == "codex-state-change" {
+        anyhow::ensure!(key.len() == 2, "unexpected codex-state-change key field");
+        // The changeId is a state history id: the contract the state history
+        // writer enforces (grimodex-core `valid_state_id`), not a per-language trim.
+        anyhow::ensure!(
+            key.get("changeId")
+                .and_then(Value::as_str)
+                .is_some_and(valid_state_id),
+            "objectKey.changeId is not a valid state change id"
+        );
+    }
     if let Some(import_object_key) = key.get("objectKey") {
         anyhow::ensure!(
             kind == "import-source",
@@ -2204,6 +2256,13 @@ fn ensure_feed_object_project_scope(
                JOIN codex_entries entry ON entry.id = phase.entry_id
               WHERE phase.id = ?1",
             identity("phaseId")?,
+        )),
+        "codex-state-change" => Some((
+            "SELECT entry.project_id
+               FROM codex_state_changes change
+               JOIN codex_entries entry ON entry.id = change.entry_id
+              WHERE change.change_id = ?1",
+            identity("changeId")?,
         )),
         "codex-detail-definition" => Some((
             "SELECT project_id FROM codex_detail_definitions WHERE id = ?1",
@@ -3727,6 +3786,9 @@ pub fn narrative_object_key(entity_kind: &str, entity_id: &str) -> Value {
         "codex_phase" | "codex_entry_phase" => {
             json!({ "kind": "codex-phase", "phaseId": entity_id })
         }
+        "codex_state_change" => {
+            json!({ "kind": "codex-state-change", "changeId": entity_id })
+        }
         "codex_detail_definition" => {
             json!({ "kind": "codex-detail-definition", "definitionId": entity_id })
         }
@@ -3808,6 +3870,7 @@ pub(crate) fn object_key_identity_field(kind: &str) -> anyhow::Result<&'static s
         "identity-correction-application" => "applicationId",
         "codex-relation" => "relationId",
         "codex-phase" => "phaseId",
+        "codex-state-change" => "changeId",
         "codex-detail-definition" => "definitionId",
         "codex-detail-value" => "valueId",
         "plot-thread" => "threadId",
@@ -4151,6 +4214,128 @@ mod tests {
         ];
         let undo = events_from_journal_entities(&mixed, NarrativeChangeCauseKind::Undo).unwrap();
         assert_eq!(undo.len(), 1);
+    }
+
+    #[test]
+    fn codex_state_change_key_round_trips_and_checks_the_parent_project() -> anyhow::Result<()> {
+        crate::test_support::current_schema_memory()?.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects(id) VALUES ('p1'), ('p2');
+                 INSERT INTO codex_entries(id, project_id, type, name)
+                 VALUES ('entry', 'p1', 'character', 'entry');
+                 INSERT INTO codex_state_changes(change_id, entry_id, occurrence_key, version, state_json)
+                 VALUES ('change:1', 'entry', 'key', 1, 'not-json');",
+            )?;
+            let key = narrative_object_key("codex_state_change", "change:1");
+            assert_eq!(
+                key,
+                json!({"kind": "codex-state-change", "changeId": "change:1"})
+            );
+            let head = crate::canonical_feed_snapshots::object_key_identity(&key)?;
+            assert_eq!(serde_json::from_str::<Value>(&head)?, key);
+            assert_eq!(
+                contribution_target_identity_from_object_key(conn, &key)?,
+                "codex-state-change:change:1"
+            );
+            let mut event: NarrativeChangeEventInput = serde_json::from_value(json!({
+                "objectKey": key, "changeKind": "metadata", "mutationKind": "update",
+                "beforeVersion": 1, "afterVersion": 2
+            }))?;
+            validate_event(&event)?;
+            ensure_feed_object_project_scope(conn, "p1", &event)?;
+            assert!(ensure_feed_object_project_scope(conn, "p2", &event).is_err());
+
+            event.mutation_kind = "delete".into();
+            event.after_version = None;
+            validate_event(&event)?;
+            assert!(ensure_feed_object_project_scope(conn, "p2", &event).is_err());
+            conn.execute(
+                "DELETE FROM codex_state_changes WHERE change_id = 'change:1'",
+                [],
+            )?;
+            ensure_feed_object_project_scope(conn, "p1", &event)?;
+            for mutation in ["create", "update", "restore"] {
+                event.mutation_kind = mutation.into();
+                event.before_version = (mutation == "update").then_some(1);
+                event.after_version = Some(2);
+                validate_event(&event)?;
+                assert!(ensure_feed_object_project_scope(conn, "p1", &event).is_err());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn codex_state_change_key_rejects_invalid_or_unknown_keys() -> anyhow::Result<()> {
+        for key in [
+            json!({"kind": "codex-state-change"}),
+            json!({"kind": "codex-state-change", "changeId": ""}),
+            json!({"kind": "codex-state-change", "changeId": " "}),
+            json!({"kind": "codex-state-change", "changeId": 1}),
+            json!({"kind": "codex-state-change", "changeId": "c", "extra": true}),
+            json!({"kind": "unknown", "changeId": "c"}),
+        ] {
+            let event = serde_json::from_value(json!({
+                "objectKey": key, "changeKind": "metadata", "mutationKind": "delete",
+                "beforeVersion": 1
+            }))?;
+            assert!(validate_event(&event).is_err());
+        }
+        Ok(())
+    }
+
+    /// The state history's id contract (`valid_state_id`). The Feed accepts and
+    /// refuses the same values as the TypeScript key check: U+FEFF and U+0085
+    /// alone, contract whitespace at either end, Cc controls, and the 256-byte
+    /// UTF-8 limit.
+    #[test]
+    fn codex_state_change_key_rejects_state_ids_the_contract_refuses() -> anyhow::Result<()> {
+        let event_for = |change_id: &str| -> anyhow::Result<NarrativeChangeEventInput> {
+            Ok(serde_json::from_value(json!({
+                "objectKey": {"kind": "codex-state-change", "changeId": change_id},
+                "changeKind": "metadata", "mutationKind": "delete", "beforeVersion": 1
+            }))?)
+        };
+        let refused = [
+            "\u{feff}".to_string(),
+            "\u{85}".to_string(),
+            " c".to_string(),
+            "c\u{feff}".to_string(),
+            "a\u{1}b".to_string(),
+            "a\tb".to_string(),
+            "\u{7f}".to_string(),
+            "a\u{85}b".to_string(),
+            "a".repeat(257),
+            "あ".repeat(86),
+        ];
+        let accepted = [
+            "change:1".to_string(),
+            "a".repeat(256),
+            "あ".repeat(85) + "a",
+            "a b".to_string(),
+            "a\u{feff}b".to_string(),
+        ];
+        let mut wrongly_accepted = Vec::new();
+        for change_id in &refused {
+            if validate_event(&event_for(change_id.as_str())?).is_ok() {
+                wrongly_accepted.push(change_id.as_str());
+            }
+        }
+        anyhow::ensure!(
+            wrongly_accepted.is_empty(),
+            "refused state change ids were accepted: {wrongly_accepted:?}"
+        );
+        let mut wrongly_refused = Vec::new();
+        for change_id in &accepted {
+            if validate_event(&event_for(change_id.as_str())?).is_err() {
+                wrongly_refused.push(change_id.as_str());
+            }
+        }
+        anyhow::ensure!(
+            wrongly_refused.is_empty(),
+            "valid state change ids were refused: {wrongly_refused:?}"
+        );
+        Ok(())
     }
 
     #[test]

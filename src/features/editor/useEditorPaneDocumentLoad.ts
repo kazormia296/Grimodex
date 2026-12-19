@@ -1,11 +1,23 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
 import type { useEditor } from "@tiptap/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
-import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import {
+  isUnplacedBeatReadStale,
+  rereadUnplacedBeatList,
+  setLoadedBeats,
+  startUnplacedBeatRead,
+  useBeginUnplacedBeatLoad,
+} from "./beat/unplacedBeatLoad";
+import {
+  beatDocOf,
+  clearUnplacedBeatBasis,
+  recordUnplacedBeatBasis,
+} from "./beat/unplacedBeatBasis";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import {
@@ -196,9 +208,10 @@ export function useEditorPaneDocumentLoad({
   const workspaceOpenRevision = useWorkspaceStore(
     (state) => state.workspaceOpenRevision,
   );
-  const workspaceSwitchInProgress = useWorkspaceStore(
-    (state) => state.workspaceSwitchInProgress,
-  );
+  const workspaceSwitch = useWorkspaceStore((state) => {
+    if (!state.workspaceSwitchInProgress) return null;
+    return state.workspaceLifecycleStatus === "transition" ? "native" : "local";
+  });
 
   const preserveCurrentLoadedDocumentRef = useRef<string | null>(null);
   // 失敗した文書の画面。editor に残る本文は、最後に読込みを確定した文書のもの。
@@ -222,13 +235,15 @@ export function useEditorPaneDocumentLoad({
     };
   }
 
-  // Load content when nodeId changes
-  useEffect(() => {
+  const beginBeatLoad = useBeginUnplacedBeatLoad();
+  // 読み込み済みの文書は、切替の静止が拒まれただけでは読み直さない。
+  // 再登録で切替通知の写しを失効させないよう、切替中の印以外の依存をまとめる。
+  const committed = useRef(false);
+  const load = useCallback(() => {
     if (!editor || !nodeId) return;
 
     let cancelled = false;
     const abandoned = new AbortController();
-    const retryLoad = () => setSaveFinishedNonce((n) => n + 1);
     setIsSceneContentLoading(true);
     setFailure(null);
     const loadWorkspacePath = activeWorkspacePath;
@@ -246,15 +261,12 @@ export function useEditorPaneDocumentLoad({
       );
     };
 
-    // Let the post-switch render start the load against the new database. The
-    // dependency on workspaceSwitchInProgress guarantees this effect is
-    // retried once hydration has settled.
-    if (workspaceSwitchInProgress) {
-      return () => {
-        cancelled = true;
-      };
-    }
-
+    const beatLoad =
+      !isEntryMode && treeNodeType === "scene" ? beginBeatLoad(nodeId) : null;
+    const retryLoad = () => {
+      beatLoad?.retry();
+      setSaveFinishedNonce((n) => n + 1);
+    };
     const target = targetFromTab(contentType, nodeId, {
       tree: {
         nodeType: treeNodeType,
@@ -421,6 +433,8 @@ export function useEditorPaneDocumentLoad({
               ? stagedReload
               : null;
           if (externalReloadRequested) stagedProseReloadRef.current = null;
+          // 読む前の置き場の印。読んでいる間に置き場が変わったら、読んだ列も基点も採らない（W10r-1）。
+          const beatReadStart = startUnplacedBeatRead(nodeId);
           const loaded =
             prepared?.loaded ??
             (await loadEditorDocument(target, {
@@ -487,11 +501,64 @@ export function useEditorPaneDocumentLoad({
                 fileBacked: isFileBacked,
               }),
             );
-            try {
-              const beats = JSON.parse(loaded.unplacedBeatsDoc ?? "[]");
-              useUnplacedBeatsStore.getState().setBeats(nodeId, beats, "load");
-            } catch {
-              useUnplacedBeatsStore.getState().setBeats(nodeId, [], "load");
+            if (
+              isUnplacedBeatReadStale(
+                nodeId,
+                beatReadStart,
+                loaded.unplacedBeatsDoc,
+              )
+            ) {
+              // 読んでいる間に置き場が変わった（書込みなど）。読んだ列と基点は採らず、書込みが終わってから
+              // 列と基点だけを読み直す（W10r-1）。読み直すまで読込みの保留を持ち、追加は止めたままにする。
+              // 本文と版は、この読込みのものをそのまま使う。
+              beatLoad?.reread();
+              // 読み直すまで、この読込みの版は引き継がせない（既存の期待を保つため。覆い隠しの防止ではない）。
+              const releaseStaleVersionHold = holdSceneVersionHandoff(nodeId);
+              void rereadUnplacedBeatList(
+                nodeId,
+                abandoned.signal,
+                async () => {
+                  const again = await loadEditorDocument(target, {
+                    codex: {
+                      phase: phaseContext,
+                      sceneTimeIndex: phaseSceneTimeIndex,
+                      resolutionMode: phaseResolutionMode,
+                    },
+                  });
+                  return {
+                    version: again.binding.loadedVersion,
+                    unplacedBeatsDoc: again.unplacedBeatsDoc,
+                  };
+                },
+                isLoadStale,
+              )
+                .catch((error: unknown) => {
+                  debugLog.error(
+                    "EditorPane",
+                    `reread beats failed ${nodeId.slice(0, 8)}`,
+                    errorDetail(error),
+                  );
+                })
+                .finally(() => {
+                  releaseStaleVersionHold();
+                  beatLoad?.settle();
+                });
+            } else {
+              try {
+                const beats = JSON.parse(loaded.unplacedBeatsDoc ?? "[]");
+                setLoadedBeats(nodeId, beats);
+                // 読んだ列を基点にする（W10a-1 の R2）。配列でなければ置き場も基点も触らない。
+                if (Array.isArray(beats)) {
+                  recordUnplacedBeatBasis(
+                    nodeId,
+                    loaded.binding.loadedVersion,
+                    beatDocOf(beats),
+                  );
+                }
+              } catch {
+                // 読めない列は読込みを見送る（置き場には入れない）。読んだ列の基点も消す（W10a-1）。
+                clearUnplacedBeatBasis(nodeId);
+              }
             }
             const curPreview = useTreeStore.getState().nodePreviews[nodeId];
             if (!prepared && curPreview?.placed == null) {
@@ -757,7 +824,10 @@ export function useEditorPaneDocumentLoad({
             );
           useExternalWriteStore.getState().shiftConflict(reloadedDocumentKey);
         }
-        if (!isLoadStale()) onStagedProseLoaded?.();
+        if (!isLoadStale()) {
+          onStagedProseLoaded?.();
+          committed.current = true;
+        }
       } catch (err) {
         if (!isLoadStale()) {
           if (!loadStarted) {
@@ -871,6 +941,7 @@ export function useEditorPaneDocumentLoad({
         }
         throw err;
       } finally {
+        if (!cancelled) beatLoad?.finish();
         centerBody?.abandon();
         markEnd("editor.switchScene");
       }
@@ -883,8 +954,10 @@ export function useEditorPaneDocumentLoad({
     return () => {
       cancelled = true;
       abandoned.abort();
+      beatLoad?.cancel();
     };
   }, [
+    beginBeatLoad,
     nodeId,
     editor,
     activeTreeProjectId,
@@ -903,11 +976,8 @@ export function useEditorPaneDocumentLoad({
     effectiveInputScopeKey,
     externalReloadNonce,
     stagedProseReloadRef,
-    saveFinishedNonce,
     inputTargetProjectionKey,
     workspaceOpenRevision,
-    workspaceSwitchInProgress,
-    codexPhaseStructureKey,
     phaseResolutionSceneId,
     phaseSceneTimeIndex,
     phaseResolutionMode,
@@ -933,6 +1003,40 @@ export function useEditorPaneDocumentLoad({
     setIsSceneContentLoading,
     setLoadedProjection,
     wasEmptyRef,
+  ]);
+
+  useEffect(() => {
+    committed.current = false;
+  }, [load, codexPhaseStructureKey, saveFinishedNonce]);
+
+  useEffect(() => {
+    if (workspaceSwitch) {
+      // Native の遷移は確定を解除し、終えた後に読み直す。
+      if (workspaceSwitch === "native") committed.current = false;
+      // ローカルの静止中は lease が入力を止める。
+      if (
+        committed.current &&
+        workspaceSwitch === "local" &&
+        isQuiescenceLeaseActive("workspace-open")
+      )
+        return;
+      setIsSceneContentLoading(true);
+      setFailure(null);
+      return;
+    }
+    // path や open revision が変われば load が変わり、上の効果が確定を解除する。
+    // 同じ文書が確定済みなら、切替中の表示だけを終える。
+    if (committed.current) {
+      setIsSceneContentLoading(false);
+      return;
+    }
+    return load();
+  }, [
+    load,
+    codexPhaseStructureKey,
+    saveFinishedNonce,
+    workspaceSwitch,
+    setIsSceneContentLoading,
   ]);
 
   return failure?.nodeId === nodeId ? failure : null;

@@ -98,6 +98,11 @@ const REASONS: Readonly<Record<string, ReasonEntry>> = {
     key: "chronicle.extract.bulkReason.parentSealMissing",
     text: "元の版の封印の記録がありません",
   },
+  "candidate-events": {
+    kind: "info",
+    key: "chronicle.extract.bulkReason.candidateEvents",
+    text: "似た出来事の候補があるため、1 件ずつ確かめてください",
+  },
   approved: { kind: "state", key: "", text: "" },
   rejected: { kind: "state", key: "", text: "" },
   held: { kind: "state", key: "", text: "" },
@@ -125,6 +130,31 @@ const UNKNOWN_REASON = {
   key: "chronicle.extract.bulkReason.unknown",
   text: "まとめて承認の対象ではありません",
 } as const;
+
+/** Translator for a sentence with a count: the default text carries `{{count}}`. */
+export type BulkApprovalCountTranslate = (
+  key: string,
+  defaultValue: string,
+  options: { readonly count: number },
+) => string;
+
+const CANDIDATE_EVENTS_COUNT = {
+  key: "chronicle.extract.bulkResultCandidateEvents",
+  text: "{{count}} 件は、似た出来事があるため 1 件ずつ確かめてください",
+} as const;
+
+/**
+ * The count line of a bulk approval result: how many proposals have Native's
+ * `candidate-events` among their reasons (other reasons may be attached too).
+ * No line when there are none.
+ */
+export function describeCandidateEventsCount(
+  count: number,
+  t: BulkApprovalCountTranslate,
+): string | null {
+  if (!(count > 0)) return null;
+  return t(CANDIDATE_EVENTS_COUNT.key, CANDIDATE_EVENTS_COUNT.text, { count });
+}
 
 /**
  * Codes after which the proposal is decided (or applied) and the card shows

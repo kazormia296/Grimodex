@@ -17,7 +17,11 @@ import {
 } from "@/../electron/shared/readDomain/core/codexReadExecutors";
 import { LEGACY_CODEX_READ_CONTEXT } from "./codexReadContext";
 import { createCodexEntryExecutors } from "@/../electron/shared/readDomain/core/codexEntryExecutors";
-import { LEGACY_CODEX_ENTRY_CONTEXT } from "./codexEntryReadContext";
+import {
+  canResolveCodexEntry,
+  codexEntryContext,
+  LEGACY_CODEX_ENTRY_CONTEXT,
+} from "./codexEntryReadContext";
 import {
   CoreProjectRequiredError,
   type CoreReadContext,
@@ -666,6 +670,21 @@ async function updateCodexEntryTool(
       "update_codex_entry",
       params,
     );
+    if (!isCurrentCodexOwner(owner)) throw new Error("Entry not found");
+    const baseVersion = await getCodexEntryVersion(owner.projectId, id).catch(
+      () => null,
+    );
+    const resolved =
+      baseVersion !== null &&
+      isCurrentCodexOwner(owner) &&
+      (await canResolveCodexEntry(
+        owner.projectId,
+        turnSceneId(context),
+        id,
+      ).catch(() => false));
+    if (!resolved || !isCurrentCodexOwner(owner)) {
+      throw new Error("Entry not found");
+    }
     const entry = await agentUpdateCodexEntry(
       {
         requestId,
@@ -685,6 +704,7 @@ async function updateCodexEntryTool(
       },
       authorization?.chatMessageId,
       {
+        baseVersion,
         writeOpts: authorization
           ? {
               agentAuthorityCapability: authorization.capability,
@@ -877,24 +897,15 @@ function codexReadExecutor(name: CodexReadToolName): Executor {
   };
 }
 
-/** `get_codex_entry` は turn scene と store の project を既存の読取規則のまま渡す。 */
+/** `get_codex_entry` は回の場面と store の作品を項目の読取 context に渡す。 */
 function codexEntryExecutor(): Executor {
   return async (params, _requestId, _authorization, context) => {
-    const currentSceneId = turnSceneId(context);
-    let scopedTreeState: ReturnType<typeof useTreeStore.getState> | undefined;
-    const run =
-      currentSceneId !== undefined
-        ? createCodexEntryExecutors({
-            ...LEGACY_CODEX_ENTRY_CONTEXT,
-            getTreeState: () => {
-              scopedTreeState ??= useTreeStore.getState();
-              return {
-                ...scopedTreeState,
-                activeSceneId: currentSceneId,
-              };
-            },
-          }).get_codex_entry
-        : CORE_CODEX_ENTRY_EXECUTORS.get_codex_entry;
+    const ctx = codexEntryContext(turnSceneId(context));
+    const run = (
+      ctx === LEGACY_CODEX_ENTRY_CONTEXT
+        ? CORE_CODEX_ENTRY_EXECUTORS
+        : createCodexEntryExecutors(ctx)
+    ).get_codex_entry;
     try {
       return await run(
         params,
@@ -1469,9 +1480,9 @@ export async function executeTool(
       ? captureMutationAuthority(getCurrentProjectId(), getCurrentProjectId)
       : null;
     // An unloaded project and the real default-project share the legacy write ID.
-    const receiptProjectId =
-      (name === "create_codex_entry" || name === "update_codex_entry") &&
-      context?.includeSourceBasis === true
+    const codexProjectId =
+      name === "update_codex_entry" ||
+      (name === "create_codex_entry" && context?.includeSourceBasis === true)
         ? getLoadedProjectId()
         : undefined;
     const requestId =
@@ -1487,7 +1498,7 @@ export async function executeTool(
     // let a pre-switch tool call resume against a replacement Project/Workspace.
     if (
       mutationAuthority &&
-      !isCurrentToolOwner(mutationAuthority, receiptProjectId)
+      !isCurrentToolOwner(mutationAuthority, codexProjectId)
     ) {
       throw new Error("agent tool mutation authority changed");
     }
@@ -1496,7 +1507,7 @@ export async function executeTool(
       requestId,
       boundAuthorization,
       context,
-      mutationAuthority && receiptProjectId === mutationAuthority.projectId
+      mutationAuthority && codexProjectId === mutationAuthority.projectId
         ? mutationAuthority
         : undefined,
     );

@@ -6,13 +6,17 @@ import {
   useSyncExternalStore,
 } from "react";
 import type { MutableRefObject } from "react";
-import type { Editor } from "@tiptap/core";
+import type { Editor, EditorEvents } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
+import { registerDiscardPreparation } from "@/lib/closePreparation";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import {
   getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
   subscribeCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 import { useChatStore } from "../chatStore";
@@ -54,8 +58,8 @@ interface DraftBinding {
   target: ChatInputDraftTarget;
   /** bind した時点の削除記録の長さ。これより後の削除と照合する。 */
   purgeIndex: number;
-  /** bind の後にユーザーが入力したか（復元しただけの内容と区別する）。 */
-  typed: boolean;
+  /** 持ち越し後の未編集稿。送信受付後は入力欄を空にする update まで区別する。 */
+  carry: "untouched" | "sent" | null;
   /** 未保存の変化があるか。 */
   pending: boolean;
   /** 入力欄の今の内容が、この鍵に保存済みか（"saved"）を表す直近の結果。 */
@@ -72,10 +76,13 @@ interface DraftBinding {
 /** 送信の直前の保存先と、そのときに既にあった session の id。 */
 export interface ChatInputDraftSendCapture {
   key: string;
+  commandId: string | null;
   sessionIds: ReadonlySet<string>;
+  onCliNoResponse: (sessionId: string) => boolean;
 }
 
 export interface ChatInputDraftController {
+  editor: Editor | null;
   /** 送信の直前に、いまの保存先と既存の session を捕まえる。 */
   captureForSend: () => ChatInputDraftSendCapture | null;
   /**
@@ -101,17 +108,60 @@ function isDraftDocEmpty(doc: ProseMirrorNode): boolean {
 }
 
 /** 送った・空にした内容の保存を消し、bind を初期の状態に戻す。 */
-function resetBinding(binding: DraftBinding): void {
-  removeChatInputDraft(binding.key);
+function resetBinding(binding: DraftBinding, keepStored = false): void {
+  if (!keepStored) removeChatInputDraft(binding.key);
   binding.pending = false;
-  binding.typed = false;
+  binding.carry = null;
   binding.carriedFromSend = false;
   binding.protectStored = false;
   binding.lastResult = "removed";
 }
 
+function draftScopeSlot(...args: Parameters<typeof resolveScopeSessionKey>) {
+  const scope = resolveScopeSessionKey(...args);
+  return [
+    args[0],
+    scope.nodeId ?? "",
+    scope.codexAnchorId ?? "",
+    scope.snippetAnchorId ?? "",
+  ].join(":");
+}
+
+function isCurrentTarget(target: ChatInputDraftTarget) {
+  const chat = useChatStore.getState();
+  return (
+    !chat.isLoadingSessions &&
+    !chat.isLoadingMessages &&
+    getCurrentWorkspaceIdentity()?.path === target.workspacePath &&
+    (chat.activeProjectId ?? getLoadedProjectId()) === target.projectId &&
+    chat.activeSessionId === target.sessionId &&
+    (target.sessionId !== null ||
+      draftScopeSlot(chat.chatScope, chat.activeSceneId, chat.scopeAnchorId) ===
+        target.scopeSlot)
+  );
+}
+
 function isKnownCommand(id: string | null): id is string {
   return id !== null && CHAT_COMMANDS.some((command) => command.id === id);
+}
+
+function restoredCommandId(id: string | null): string | null {
+  return isKnownCommand(id) ? id : null;
+}
+
+function matchesStoredDraft(
+  key: string,
+  doc: ProseMirrorNode,
+  commandId: string | null,
+): boolean {
+  const stored = readChatInputDraft(key);
+  if (!stored || restoredCommandId(stored.commandId) !== commandId)
+    return false;
+  try {
+    return doc.type.schema.nodeFromJSON(stored.doc).eq(doc);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -148,21 +198,11 @@ export function useChatInputDraftPersistence(
   const projectId = activeProjectId ?? getLoadedProjectId();
   const target = useMemo<ChatInputDraftTarget | null>(() => {
     if (loading || !projectId || workspacePath === null) return null;
-    const scopeKey = resolveScopeSessionKey(
-      chatScope,
-      activeSceneId,
-      scopeAnchorId,
-    );
     return {
       workspacePath,
       projectId,
       sessionId: activeSessionId,
-      scopeSlot: [
-        chatScope,
-        scopeKey.nodeId ?? "",
-        scopeKey.codexAnchorId ?? "",
-        scopeKey.snippetAnchorId ?? "",
-      ].join(":"),
+      scopeSlot: draftScopeSlot(chatScope, activeSceneId, scopeAnchorId),
     };
   }, [
     loading,
@@ -187,48 +227,66 @@ export function useChatInputDraftPersistence(
     }
   }, []);
 
-  const save = useCallback((): void => {
-    clearTimer();
-    const binding = bindingRef.current;
-    const doc = latestDocRef.current;
-    if (!binding || !doc) return;
-    binding.pending = false;
-    const content = isDraftDocEmpty(doc)
-      ? null
-      : { doc: doc.toJSON(), commandId: pendingCommandRef.current };
-    const result = writeChatInputDraft(
-      binding.key,
-      binding.target,
-      binding.purgeIndex,
-      content,
-      Date.now(),
-      binding.protectStored,
-    );
-    if (result === "purged") {
-      // 履歴の全消去で消えた分は、すぐには書き戻さない。新しいチャット（n:）の入力欄に
-      // 残った文は、次の flush（blur・別の会話へ移る前など）で保存する。全消去で session は
-      // すべて消えるので、s: の鍵へは書き戻さない（移り先へ持ち越す）。session／project の
-      // 削除は恒久の記録なので、引き続き書かない。
-      binding.purgeIndex = getChatInputDraftPurges().length;
-      binding.pending =
-        content !== null &&
-        binding.target.sessionId === null &&
-        !isChatInputDraftPurged(binding.target, binding.purgeIndex);
-    }
-    binding.lastResult = result;
-  }, [clearTimer, pendingCommandRef]);
+  const save = useCallback(
+    (replaceKey?: string): void => {
+      clearTimer();
+      const binding = bindingRef.current;
+      const doc = latestDocRef.current;
+      if (!binding || !doc) return;
+      binding.pending = false;
+      // 予約後に届いた稿も保護する。削除記録の照合は通常の保存と同じにする。
+      if (
+        binding.carry &&
+        !isChatInputDraftPurged(binding.target, binding.purgeIndex) &&
+        hasChatInputDraft(binding.key)
+      ) {
+        binding.protectStored = true;
+        binding.lastResult = null;
+        return;
+      }
+      const content = isDraftDocEmpty(doc)
+        ? null
+        : { doc: doc.toJSON(), commandId: pendingCommandRef.current };
+      const result = writeChatInputDraft(
+        binding.key,
+        binding.target,
+        binding.purgeIndex,
+        content,
+        Date.now(),
+        binding.protectStored || !!binding.carry,
+        binding.carry ? { replaceKey } : undefined,
+      );
+      if (result === "purged") {
+        // 履歴の全消去で消えた分は、すぐには書き戻さない。新しいチャット（n:）の入力欄に
+        // 残った文は、次の flush（blur・別の会話へ移る前など）で保存する。全消去で session は
+        // すべて消えるので、s: の鍵へは書き戻さない（移り先へ持ち越す）。session／project の
+        // 削除は恒久の記録なので、引き続き書かない。
+        binding.purgeIndex = getChatInputDraftPurges().length;
+        binding.pending =
+          content !== null &&
+          binding.target.sessionId === null &&
+          !isChatInputDraftPurged(binding.target, binding.purgeIndex);
+      }
+      binding.lastResult = result;
+    },
+    [clearTimer, pendingCommandRef],
+  );
 
   const flush = useCallback(() => {
     if (bindingRef.current?.pending) save();
   }, [save]);
 
-  const scheduleSave = useCallback(() => {
-    const binding = bindingRef.current;
-    if (!binding) return;
-    binding.pending = true;
-    clearTimer();
-    timerRef.current = window.setTimeout(save, CHAT_INPUT_DRAFT_DEBOUNCE_MS);
-  }, [clearTimer, save]);
+  const scheduleSave = useCallback(
+    (carried = false) => {
+      const binding = bindingRef.current;
+      if (!binding) return;
+      binding.carry = carried ? "untouched" : null;
+      binding.pending = true;
+      clearTimer();
+      timerRef.current = window.setTimeout(save, CHAT_INPUT_DRAFT_DEBOUNCE_MS);
+    },
+    [clearTimer, save],
+  );
 
   useEffect(() => {
     if (!AGENT_RUN_NOTIFY_ENABLED || !editor || !targetKey || !target) return;
@@ -265,6 +323,7 @@ export function useChatInputDraftPersistence(
           applied = editor.state.doc;
           clearTimer();
           binding.pending = false;
+          binding.carry = null;
           binding.protectStored = false;
           binding.lastResult = "saved";
           editor.commands.focus("end");
@@ -297,13 +356,23 @@ export function useChatInputDraftPersistence(
   // 入力の変化と flush の契機。
   useEffect(() => {
     if (!editor) return;
-    const onUpdate = ({ editor: updated }: { editor: Editor }) => {
+    const onUpdate = ({
+      editor: updated,
+      transaction,
+    }: EditorEvents["update"]) => {
+      // setEditable だけでも update が来る。持ち越しを移り先の編集にしない。
+      if (!transaction.docChanged) return;
       latestDocRef.current = updated.state.doc;
       const binding = bindingRef.current;
       if (!binding) return;
-      binding.typed = true;
-      // 持ち越した内容を一度空にしたら、以後は移り先の入力として普通に扱う。
-      if (isDraftDocEmpty(updated.state.doc)) binding.protectStored = false;
+      if (isDraftDocEmpty(updated.state.doc)) {
+        binding.protectStored = false;
+        // 受付時に送った稿だけを処理済み。欄を空にするための削除は予約しない。
+        if (binding.carry === "sent") {
+          binding.carry = null;
+          return;
+        }
+      }
       scheduleSave();
     };
     const onVisibility = () => {
@@ -314,7 +383,50 @@ export function useChatInputDraftPersistence(
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", flush);
     window.addEventListener("beforeunload", flush);
+    const unregister = registerDiscardPreparation(() => {
+      const binding = bindingRef.current;
+      const workspace = getCurrentWorkspaceIdentity();
+      const confirmed = () => {
+        if (
+          !isEditorViewReady(editor) ||
+          editor.view.composing ||
+          binding !== bindingRef.current
+        )
+          return false;
+        const doc = editor.state.doc;
+        const empty = isDraftDocEmpty(doc);
+        if (
+          !binding ||
+          !workspace ||
+          !isCurrentWorkspaceIdentity(workspace) ||
+          !isCurrentTarget(binding.target) ||
+          !latestDocRef.current?.eq(doc) ||
+          isChatInputDraftPurged(binding.target, binding.purgeIndex)
+        )
+          return empty;
+        // 入力の予約だけを処理する。空なら削除の成否にかかわらず失う稿はない。
+        flush();
+        if (empty) return true;
+        if (binding.lastResult !== "saved" && binding.lastResult !== "restored")
+          return false;
+        return matchesStoredDraft(binding.key, doc, pendingCommandRef.current);
+      };
+      let notified = false;
+      return () => {
+        if (confirmed()) return true;
+        if (
+          !notified &&
+          isEditorViewReady(editor) &&
+          !isDraftDocEmpty(editor.state.doc)
+        ) {
+          notified = true;
+          toast.error(i18next.t("closeSaveFailure.chatDraftNotSaved"));
+        }
+        return false;
+      };
+    });
     return () => {
+      unregister();
       flush();
       clearTimer();
       editor.off("update", onUpdate);
@@ -323,7 +435,7 @@ export function useChatInputDraftPersistence(
       window.removeEventListener("pagehide", flush);
       window.removeEventListener("beforeunload", flush);
     };
-  }, [editor, flush, clearTimer, scheduleSave]);
+  }, [editor, flush, clearTimer, scheduleSave, pendingCommandRef]);
 
   // 保存先の bind と、保存先が変わったときの入れ替え・復元。
   useEffect(() => {
@@ -335,7 +447,13 @@ export function useChatInputDraftPersistence(
     if (
       previous &&
       (previous.pending ||
-        isChatInputDraftPurged(previous.target, previous.purgeIndex))
+        isChatInputDraftPurged(
+          previous.target,
+          // 保存不能の稿は恒久削除だけを照合し、履歴全消去後も再予約しない。
+          previous.lastResult === "unavailable"
+            ? Number.MAX_SAFE_INTEGER
+            : previous.purgeIndex,
+        ))
     ) {
       save();
     }
@@ -345,7 +463,7 @@ export function useChatInputDraftPersistence(
       key: targetKey,
       target,
       purgeIndex: getChatInputDraftPurges().length,
-      typed: false,
+      carry: null,
       pending: false,
       lastResult: null,
       carriedFromSend: false,
@@ -381,25 +499,32 @@ export function useChatInputDraftPersistence(
         (previous.lastResult === "saved" ||
           previous.lastResult === "restored" ||
           previous.lastResult === "purged");
-      if (carriesToCreatedSession && previous) {
-        removeChatInputDraft(previous.key);
-        bindingRef.current = { ...next, typed: true, carriedFromSend: true };
-        scheduleSave();
-        return;
-      }
-      if (!storedUnderPrevious) {
-        // 前の保存先に残せていない内容（復元前の入力・pre-fill・上限超過など）は
-        // 入力欄から消さずに持ち越す。別の会話から持ち越すときに移り先に保存済みの
-        // 下書きがあるなら、それを上書きする・消す書込みは予約しない（次の入力からは
-        // 移り先の内容として扱う）。最初の bind の前に打った内容は、この会話の入力なので保存する。
-        const targetHasDraft =
-          previous !== null && hasChatInputDraft(targetKey);
-        bindingRef.current = {
-          ...next,
-          typed: true,
-          protectStored: targetHasDraft,
-        };
-        if (!targetHasDraft) scheduleSave();
+      if (carriesToCreatedSession || !storedUnderPrevious) {
+        bindingRef.current = next;
+        // 最初の bind 前に打った内容は、この会話の入力として保存する。
+        if (!previous) {
+          scheduleSave();
+          return;
+        }
+        next.carry = "untouched";
+        next.carriedFromSend = carriesToCreatedSession;
+        if (carriesToCreatedSession) {
+          // 送信の引継ぎはその場で書き、同じ稿が残っている旧い鍵だけを後で消す。
+          const replaceKey =
+            storedUnderPrevious &&
+            matchesStoredDraft(previous.key, doc, pendingCommandRef.current)
+              ? previous.key
+              : undefined;
+          save(replaceKey);
+          if (
+            replaceKey &&
+            (next.lastResult === "saved" || next.lastResult === "too-large")
+          )
+            removeChatInputDraft(replaceKey);
+        } else {
+          next.protectStored = hasChatInputDraft(targetKey);
+          if (!next.protectStored) scheduleSave(true);
+        }
         return;
       }
       // 別の会話へ移った。今の内容は前の保存先に残っている（削除済みなら消えている）ので、
@@ -420,9 +545,7 @@ export function useChatInputDraftPersistence(
       return;
     }
     editor.commands.setContent(draft.doc, { emitUpdate: false });
-    pendingCommandRef.current = isKnownCommand(draft.commandId)
-      ? draft.commandId
-      : null;
+    pendingCommandRef.current = restoredCommandId(draft.commandId);
     latestDocRef.current = editor.state.doc;
     next.lastResult = "restored";
   }, [
@@ -437,30 +560,87 @@ export function useChatInputDraftPersistence(
 
   const captureForSend = useCallback((): ChatInputDraftSendCapture | null => {
     const binding = bindingRef.current;
-    const capture = binding
-      ? {
-          key: binding.key,
-          sessionIds: new Set(
-            useChatStore.getState().sessions.map((session) => session.id),
-          ),
+    if (!binding || !editor) {
+      sendCaptureRef.current = null;
+      return null;
+    }
+    const doc = editor.state.doc;
+    const commandId = pendingCommandRef.current;
+    const { target, purgeIndex } = binding;
+    const content = { doc: doc.toJSON(), commandId };
+    const capture: ChatInputDraftSendCapture = {
+      key: binding.key,
+      commandId,
+      sessionIds: new Set(
+        useChatStore.getState().sessions.map((session) => session.id),
+      ),
+      onCliNoResponse: (sessionId) => {
+        const destination = { ...target, sessionId };
+        const key = chatInputDraftKey(destination);
+        if (isChatInputDraftPurged(destination, purgeIndex)) return false;
+        const current = bindingRef.current;
+        const visible =
+          isCurrentTarget(destination) &&
+          isEditorViewReady(editor) &&
+          editor.view.dom.isConnected;
+        if (
+          visible &&
+          sendCaptureRef.current === capture &&
+          editor.state.doc === doc &&
+          pendingCommandRef.current === commandId
+        ) {
+          // 欄そのものが送った内容を持つので、保存値とは照合しない（保存は debounce で書かれる）。
+          return true;
         }
-      : null;
+        if (hasChatInputDraft(key)) return false;
+        if (!visible || current?.key !== key) {
+          return (
+            writeChatInputDraft(
+              key,
+              destination,
+              purgeIndex,
+              content,
+              Date.now(),
+              true,
+              {},
+            ) === "saved"
+          );
+        }
+        if (
+          !editor.isEmpty ||
+          editor.view.composing ||
+          pendingCommandRef.current !== null
+        )
+          return false;
+        if (!editor.commands.setContent(content.doc)) return false;
+        pendingCommandRef.current = commandId;
+        return true;
+      },
+    };
     sendCaptureRef.current = capture;
     return capture;
-  }, []);
+  }, [editor, pendingCommandRef]);
 
   const discardAfterSend = useCallback(
     (capture: ChatInputDraftSendCapture | null): boolean => {
       sendCaptureRef.current = null;
       const binding = bindingRef.current;
       if (!capture) return true;
-      removeChatInputDraft(capture.key);
+      const carried = binding?.carry === "untouched";
+      const doc = latestDocRef.current;
+      const matches = (key: string) =>
+        doc && matchesStoredDraft(key, doc, capture.commandId);
+      if (!carried || (capture.key !== binding.key && matches(capture.key)))
+        removeChatInputDraft(capture.key);
       const ownsComposer =
         binding !== null &&
         (binding.key === capture.key || binding.carriedFromSend);
       if (ownsComposer) {
         clearTimer();
-        resetBinding(binding);
+        const keepStored =
+          carried && (binding.lastResult !== "saved" || !matches(binding.key));
+        resetBinding(binding, keepStored);
+        binding.carry = "sent";
       }
       return ownsComposer;
     },
@@ -474,7 +654,13 @@ export function useChatInputDraftPersistence(
   }, [clearTimer]);
 
   return useMemo(
-    () => ({ captureForSend, discardAfterSend, discardCurrent, scheduleSave }),
-    [captureForSend, discardAfterSend, discardCurrent, scheduleSave],
+    () => ({
+      editor,
+      captureForSend,
+      discardAfterSend,
+      discardCurrent,
+      scheduleSave,
+    }),
+    [editor, captureForSend, discardAfterSend, discardCurrent, scheduleSave],
   );
 }

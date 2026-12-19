@@ -294,6 +294,7 @@ export type ChronicleBulkApprovalReasonCode =
   | "scope-authority-unavailable"
   | "semantic-epoch-missing"
   | "parent-seal-missing"
+  | "candidate-events"
   | "proposal-not-found"
   | "revision-changed";
 
@@ -317,6 +318,7 @@ export interface ReviewBundleProposal
   readonly reconciliationEnvelopeDigest?: string | null;
   readonly reconciliationEnvelopeSchemaVersion?: 1 | 2 | null;
   readonly latestDecision: ReviewBundleLatestDecision | null;
+  readonly existingEvents?: readonly ChronicleEventHint[];
   /** Present when Native already applied this proposal (partial Apply / cold-start). */
   readonly application?: ReviewBundleProposalApplication | null;
   /** Native's bulk-approval judgement; current Chronicle reviews only. */
@@ -1152,7 +1154,13 @@ export interface RedecideStatus {
 
 export interface ChronicleEventHint {
   readonly eventId: string;
-  readonly reasons: readonly ("same-title" | "same-imported-title")[];
+  readonly reasons: readonly (
+    | "same-title"
+    | "same-imported-title"
+    | "same-quote"
+    | "previously-same"
+    | "previously-different"
+  )[];
 }
 
 export interface SceneProposalItem extends RedecideStatus {
