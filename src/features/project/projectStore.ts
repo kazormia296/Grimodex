@@ -14,7 +14,7 @@ import {
   LICENSE_WRITE_RESTRICTED_ERROR,
 } from "@/features/license/gate";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
-import { loadEnglishPrompts } from "@/prompts/index";
+import { loadRegisteredEnglishPrompts } from "@/prompts/englishLoaderPort";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import { withProjectLoad, type ProjectLoadContext } from "./projectLoadGate";
 import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelapse/genesisQuiescence";
@@ -408,7 +408,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
           if (!p) throw new Error(`Project not found: ${projectId}`);
           // 英語の作品は指示文を先に読む。読めなくても開く（送信は読めるまで止まる）。
           if (p.language === "en") {
-            await loadEnglishPrompts().catch(() => undefined);
+            await loadRegisteredEnglishPrompts().catch(() => undefined);
             if (!isCurrentProjectLoad(generation)) return;
           }
 

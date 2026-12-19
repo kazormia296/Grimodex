@@ -9,7 +9,7 @@ import {
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
-import { loadEnglishPrompts } from "@/prompts/index";
+import { loadRegisteredEnglishPrompts } from "@/prompts/englishLoaderPort";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import {
   applyAiPolicyChange,
@@ -140,7 +140,7 @@ export function useProjectSettings() {
       // 英語は指示文を先に読み、読めてから適用する。読めなければ言語は変えない（D4）。
       // 読込の間に作品が替わった時は、別の作品へは適用せず知らせる。
       const projectAtRequest = currentProjectId;
-      void loadEnglishPrompts().then(
+      void loadRegisteredEnglishPrompts().then(
         () => {
           if (request !== languageRequest.current) return;
           if (!canScheduleQuiescenceMutation()) return;

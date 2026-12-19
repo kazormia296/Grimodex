@@ -4,7 +4,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import i18next from "@/lib/i18n";
-import { loadEnglishPrompts } from "@/prompts/index";
+import { loadRegisteredEnglishPrompts } from "@/prompts/englishLoaderPort";
 import { scheduleProjectMetadataWrite } from "./projectMetadataWriteQueue";
 import { useProjectSettings } from "./useProjectSettings";
 
@@ -39,15 +39,15 @@ vi.mock("./projectMetadataWriteQueue", () => ({
   scheduleAiPolicyChange: vi.fn(),
   scheduleProjectMetadataWrite: vi.fn(),
 }));
-vi.mock("@/prompts/index", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/prompts/index")>()),
-  loadEnglishPrompts: vi.fn(),
+vi.mock("@/prompts/englishLoaderPort", () => ({
+  registerEnglishPromptLoader: vi.fn(),
+  loadRegisteredEnglishPrompts: vi.fn(),
 }));
 
 /** 読込を、呼出し側が完了させられる約束にする。 */
 function controllableLoad(): () => void {
   let finish: () => void = () => {};
-  vi.mocked(loadEnglishPrompts).mockReturnValueOnce(
+  vi.mocked(loadRegisteredEnglishPrompts).mockReturnValueOnce(
     new Promise<void>((resolve) => {
       finish = resolve;
     }),
@@ -58,7 +58,7 @@ function controllableLoad(): () => void {
 describe("執筆言語を英語に変える時の先読み（B3・D4）", () => {
   beforeEach(() => {
     // 未消費の once の値を次の試験へ残さないため、既定値へ戻す（mockReset）。
-    vi.mocked(loadEnglishPrompts).mockReset();
+    vi.mocked(loadRegisteredEnglishPrompts).mockReset();
     vi.mocked(scheduleProjectMetadataWrite).mockReset();
     toastError.mockReset();
     useSettingsStore.setState({ projectLanguage: "ja" });
@@ -89,7 +89,9 @@ describe("執筆言語を英語に変える時の先読み（B3・D4）", () => 
   });
 
   it("B3b: 先読みが失敗したら言語は変えず、失敗を知らせる", async () => {
-    vi.mocked(loadEnglishPrompts).mockRejectedValueOnce(new Error("chunk"));
+    vi.mocked(loadRegisteredEnglishPrompts).mockRejectedValueOnce(
+      new Error("chunk"),
+    );
     const { result } = renderHook(() => useProjectSettings());
     await waitFor(() => expect(result.current.isLoading).toBe(false));
 
@@ -174,7 +176,7 @@ describe("執筆言語を英語に変える時の先読み（B3・D4）", () => 
     act(() => {
       result.current.updateField("language", "ja");
     });
-    expect(loadEnglishPrompts).not.toHaveBeenCalled();
+    expect(loadRegisteredEnglishPrompts).not.toHaveBeenCalled();
     expect(scheduleProjectMetadataWrite).toHaveBeenCalledWith(
       expect.objectContaining({ field: "language", value: "ja" }),
     );

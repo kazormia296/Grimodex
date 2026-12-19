@@ -28,8 +28,10 @@ import type { JA_POST_EFFECT } from "./ja/postEffect";
 import { buildCandidateJudgmentPromptJa } from "./ja/codexJudgment";
 import { buildYomiEstimationPromptJa } from "./ja/codexYomi";
 // 英語の agentControl は静的のまま（送信の前段・予約量が英語を読めるように。D2）。
+// 英語の chatSystem も静的（遅延の目録と共有する依存を、共有 chunk に分けないため）。
 // 英語の残りの目録は、読込の時に取る（`./en/lazyCatalog`。`loadEnglishPrompts` だけが読む）。
 import { EN_AGENT_CONTROL } from "./en/agentControl";
+import { EN_CHAT_SYSTEM } from "./en/chatSystem";
 
 const JA_CATALOG = {
   chatSystem: JA_CHAT_SYSTEM,
@@ -95,7 +97,7 @@ export function loadEnglishPrompts(): Promise<void> {
   if (!englishLoading) {
     englishLoading = import("./en/lazyCatalog")
       .then((mod) => {
-        englishCatalog = mod.EN_CATALOG_FULL;
+        englishCatalog = { ...mod.EN_CATALOG_LAZY, chatSystem: EN_CHAT_SYSTEM };
       })
       .catch((error: unknown) => {
         // 失敗は保持しない。次の呼出しで読み直す（成功側で例外が起きた時も同じ）。
