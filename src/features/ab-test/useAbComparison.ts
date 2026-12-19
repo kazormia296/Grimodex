@@ -11,8 +11,21 @@ import {
   type AbSurface,
 } from "./abHarness";
 import { createAbRun, setAbRunChosen, type AbRunSlotRecord } from "./api";
-import { cliFailureText } from "@/features/chat/cliFailureText";
+import i18next from "@/lib/i18n";
 import { useAiSettingsStore } from "@/features/chat/store";
+
+// cliFailureText.ts と同じ内容を保つ。試験が見る。
+export const abCliFailureKeys = new Map<string, string>([
+  ["CLI_CODEX_SETTINGS_UNSUPPORTED", "chat.codexSettingsUnsupported"],
+  ["CLI_CODEX_SIGN_IN_REQUIRED", "chat.codexSignInRequired"],
+  ["CLI_CLAUDE_MANAGED_MCP", "chat.claudeManagedMcp"],
+  ["CLI_OPENCODE_UNSUPPORTED", "chat.opencodeUnsupported"],
+]);
+
+function cliFailureText(message: string): string | null {
+  const key = abCliFailureKeys.get(message);
+  return key ? i18next.t(key) : null;
+}
 
 export function currentAbSettingsAuthority(): string | null {
   const { settings } = useAiSettingsStore.getState();
