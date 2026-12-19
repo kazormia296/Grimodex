@@ -24,6 +24,28 @@ vi.mock("./context/codexHiddenAnyPhase", () => ({
   listCodexIdsClosedForAiWithoutScene: mockHidden,
 }));
 
+// 英語の指示文の「未読込」と「読込の失敗」だけを、この試験の中で作る（実体は読込み済みのまま）。
+const englishPrompts = vi.hoisted(() => ({ unloaded: false }));
+vi.mock("@/prompts/index", async (original) => {
+  const actual = await original<typeof import("@/prompts/index")>();
+  return {
+    ...actual,
+    englishPromptsPending: (lang: string) =>
+      englishPrompts.unloaded
+        ? lang === "en"
+        : actual.englishPromptsPending(lang),
+    ensurePromptsForLanguage: async (
+      lang: Parameters<typeof actual.ensurePromptsForLanguage>[0],
+    ) => {
+      if (englishPrompts.unloaded && lang === "en") {
+        throw new Error("英語の指示文の読込に失敗");
+      }
+      return actual.ensurePromptsForLanguage(lang);
+    },
+  };
+});
+
+import { getProject } from "@/features/project/api";
 import { judgeCandidates } from "./candidateJudgment";
 import type { CodexCandidate } from "./candidateExtractor";
 
@@ -44,6 +66,22 @@ function aiReturns(judgments: unknown[]) {
     outputTokens: 1,
   });
 }
+
+describe("judgeCandidates — 英語の指示文", () => {
+  it("英語の作品で指示文の読込に失敗したら、隠し判定も送信もせずに止まる", async () => {
+    vi.mocked(getProject).mockResolvedValueOnce({ language: "en" } as never);
+    mockHidden.mockReset();
+    mockSend.mockReset();
+    englishPrompts.unloaded = true;
+    try {
+      await expect(judgeCandidates([cand("円明")], [])).rejects.toThrow();
+    } finally {
+      englishPrompts.unloaded = false;
+    }
+    expect(mockHidden).not.toHaveBeenCalled();
+    expect(mockSend).not.toHaveBeenCalled();
+  });
+});
 
 describe("judgeCandidates", () => {
   beforeEach(() => {
