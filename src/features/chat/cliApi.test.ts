@@ -247,6 +247,7 @@ describe("chat/cliApi", () => {
     ["codex", "CLI_CODEX_SETTINGS_UNSUPPORTED"],
     ["codex", "CLI_CODEX_SIGN_IN_REQUIRED"],
     ["claude", "CLI_CLAUDE_MANAGED_MCP"],
+    ["opencode", "CLI_OPENCODE_UNSUPPORTED"],
   ] as const)(
     "%s の起動時の識別子 %s を監査に記録する",
     async (cli, message) => {

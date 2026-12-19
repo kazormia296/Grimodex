@@ -1,7 +1,17 @@
 import i18next from "@/lib/i18n";
+import { cliFailureKeys } from "./cliFailureText";
+
+cliFailureKeys.set(
+  "CLI_CODEX_SETTINGS_UNSUPPORTED",
+  "chat.codexSettingsUnsupported",
+);
+cliFailureKeys.set("CLI_CODEX_SIGN_IN_REQUIRED", "chat.codexSignInRequired");
+cliFailureKeys.set("CLI_CLAUDE_MANAGED_MCP", "chat.claudeManagedMcp");
+cliFailureKeys.set("CLI_OPENCODE_UNSUPPORTED", "chat.opencodeUnsupported");
 
 for (const [language, chat] of Object.entries({
   ja: {
+    opencodeUnsupported: "この版では、OpenCode での送信に対応していません。",
     claudeManagedMcp:
       "管理者が MCP を設定している環境では、Claude Code での送信に対応していません。",
     codexSettingsUnsupported:
@@ -10,6 +20,8 @@ for (const [language, chat] of Object.entries({
       "Codex のログイン情報が見つからないため、送信できません。端末で codex login を実行してください。",
   },
   en: {
+    opencodeUnsupported:
+      "Sending with OpenCode isn't supported in this version.",
     claudeManagedMcp:
       "Sending with Claude Code isn't supported where an administrator manages MCP servers.",
     codexSettingsUnsupported:

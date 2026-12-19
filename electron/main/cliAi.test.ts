@@ -150,6 +150,7 @@ function createHarness(options: Parameters<typeof createCliAiManager>[1] = {}) {
   const events: EmittedEvent[] = [];
   const runner = new FakeRunner();
   const detectBinary = vi.fn(async (kind: string) => `/usr/local/bin/${kind}`);
+  const authorizeExecutable = vi.fn(async () => true);
   const manager = createCliAiManager(
     (channel, payload) => events.push({ channel, payload }),
     {
@@ -159,7 +160,7 @@ function createHarness(options: Parameters<typeof createCliAiManager>[1] = {}) {
       isFile: async () => true,
       realPath: async (candidate) => candidate,
       hashFile: stableHashFile,
-      authorizeExecutable: async () => true,
+      authorizeExecutable,
       detectBinary,
       chatLaunchBaseDir: baseDir,
       env: { CODEX_HOME: source },
@@ -167,7 +168,15 @@ function createHarness(options: Parameters<typeof createCliAiManager>[1] = {}) {
       ...options,
     },
   );
-  return { events, runner, detectBinary, manager, baseDir, source };
+  return {
+    events,
+    runner,
+    detectBinary,
+    authorizeExecutable,
+    manager,
+    baseDir,
+    source,
+  };
 }
 
 const optionalFeatures = [
@@ -1085,7 +1094,7 @@ describe("CliAiManager", () => {
     vi.useRealTimers();
   });
 
-  it.each(["claude", "codex", "opencode"] as const)(
+  it.each(["claude", "codex"] as const)(
     "%s の会話の起動場所と引数を混ぜない",
     async (cli) => {
       const { manager, runner, baseDir } = createHarness();
@@ -1101,7 +1110,7 @@ describe("CliAiManager", () => {
             prompt: "hello",
             codexFlags: runner.runCalls[0]?.spec.args.slice(2),
           }),
-          ...(cli !== "opencode" && { cwd: path.join(baseDir, "cli-chat-cwd") }),
+          cwd: path.join(baseDir, "cli-chat-cwd"),
           ...(cli === "codex" && {
             codexHome: path.join(baseDir, "codex-app-server"),
           }),
@@ -1926,7 +1935,7 @@ describe("CliAiManager", () => {
     expect(runner.startCalls).toHaveLength(0);
   });
 
-  it("Claudeは静的model、Codex/OpenCodeは安全なargvの出力をparseする", async () => {
+  it("Claudeは静的model、Codexは安全なargvの出力をparseする", async () => {
     const { manager, runner } = createHarness();
     const claude = await manager.handlers.list_cli_models({
       cli: "claude",
@@ -1959,18 +1968,121 @@ describe("CliAiManager", () => {
       "models",
       "--bundled",
     ]);
+  });
 
-    runner.runResult.stdout = "openai/gpt-5\nanthropic/claude\ninvalid\n";
+  it("Codexの一覧は、出力のmodel idをそのまま一覧にし、非表示の項目を除く", async () => {
+    const { manager, runner } = createHarness();
+    runner.runResult.stdout = JSON.stringify({
+      models: [
+        { slug: "openai/gpt-5", display_name: "gpt-5" },
+        { slug: "anthropic/claude", display_name: "claude" },
+        { slug: "invalid", visibility: "hide" },
+      ],
+    });
     await expect(
       manager.handlers.list_cli_models({
-        cli: "opencode",
-        binaryPath: "/usr/local/bin/opencode",
+        cli: "codex",
+        binaryPath: "/usr/local/bin/codex",
       }),
     ).resolves.toEqual([
       { id: "openai/gpt-5", name: "gpt-5" },
       { id: "anthropic/claude", name: "claude" },
     ]);
-    expect(runner.runCalls.at(-1)?.spec.kind).toBe("opencode");
+    expect(runner.runCalls.at(-1)?.spec.kind).toBe("codex");
+  });
+
+  it.each([null, "/usr/local/bin/opencode"])(
+    "OpenCodeの一覧は実行ファイルを起動せず、空の一覧を返す（binaryPath: %s）",
+    async (binaryPath) => {
+      const { manager, runner, detectBinary, authorizeExecutable } =
+        createHarness();
+      runner.runResult.stdout = "openai/gpt-5\n";
+      await expect(
+        manager.handlers.list_cli_models({ cli: "opencode", binaryPath }),
+      ).resolves.toEqual([]);
+      expect(runner.runCalls).toHaveLength(0);
+      expect(detectBinary).not.toHaveBeenCalled();
+      expect(authorizeExecutable).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { model: "openai/gpt-5", binaryPath: "opencode" },
+    { model: undefined, binaryPath: "opencode" },
+    { model: "openai/gpt-5", binaryPath: "/usr/local/bin/opencode" },
+    { model: undefined, binaryPath: "/usr/local/bin/opencode" },
+  ])(
+    "OpenCodeの送信は実行ファイルを起動せず、未対応の識別子で失敗する（model: $model, binaryPath: $binaryPath）",
+    async ({ model, binaryPath }) => {
+      const { manager, runner, events, detectBinary, authorizeExecutable } =
+        createHarness();
+      // 子が起動した時も終わるように、先に終えておく。
+      runner.nextRunning.finish();
+      await expect(
+        manager.handlers.send_cli_chat_stream({
+          streamId: "stream-opencode",
+          payload: { cli: "opencode", binaryPath, model, prompt: "hello" },
+        }),
+      ).rejects.toMatchObject({ message: "CLI_OPENCODE_UNSUPPORTED" });
+      expect(runner.startCalls).toHaveLength(0);
+      expect(runner.runCalls).toHaveLength(0);
+      expect(detectBinary).not.toHaveBeenCalled();
+      expect(authorizeExecutable).not.toHaveBeenCalled();
+      expect(events).toEqual([
+        {
+          channel: "cli:stream-error",
+          payload: {
+            streamId: "stream-opencode",
+            message: "CLI_OPENCODE_UNSUPPORTED",
+          },
+        },
+      ]);
+
+      runner.nextRunning = new FakeRunningProcess();
+      const next = manager.handlers.send_cli_chat_stream({
+        streamId: "stream-codex",
+        payload: {
+          cli: "codex",
+          binaryPath: "/usr/local/bin/codex",
+          prompt: "next",
+        },
+      });
+      await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
+      runner.nextRunning.finish();
+      await expect(next).resolves.toBeNull();
+    },
+  );
+
+  it("OpenCodeの送信は、先に中止されていた時は実行せず中止として終わる", async () => {
+    const { manager, runner, events } = createHarness();
+    await expect(
+      manager.handlers.abort_cli_chat_stream({ streamId: "stream-opencode" }),
+    ).resolves.toEqual({
+      abortCommandAcknowledged: true,
+      transportTerminationObserved: false,
+    });
+    await expect(
+      manager.handlers.send_cli_chat_stream({
+        streamId: "stream-opencode",
+        payload: {
+          cli: "opencode",
+          binaryPath: "/usr/local/bin/opencode",
+          prompt: "hello",
+        },
+      }),
+    ).resolves.toBeNull();
+    expect(runner.startCalls).toHaveLength(0);
+    expect(events).toEqual([
+      {
+        channel: "cli:stream-done",
+        payload: {
+          streamId: "stream-opencode",
+          stop_reason: "stopped",
+          input_tokens: null,
+          output_tokens: null,
+        },
+      },
+    ]);
   });
 
   it.each(["claude", "codex"] as const)(
@@ -2602,11 +2714,11 @@ describe("CliAiManager", () => {
     ]);
   });
 
-  it("abortは対象childだけをTERMし、late deltaを旧IDのまま残してから次streamを分離する", async () => {
+  it("Codexの送信でもabortは対象childだけをTERMし、late deltaを旧IDのまま残してから次streamを分離する", async () => {
     const { manager, runner, events } = createHarness();
     const send = manager.handlers.send_cli_chat_stream({
       streamId: "stream-test",
-      payload: { cli: "opencode", prompt: "hello" },
+      payload: { cli: "codex", prompt: "hello" },
     });
     await vi.waitFor(() => expect(runner.startCalls).toHaveLength(1));
 
@@ -2615,7 +2727,7 @@ describe("CliAiManager", () => {
     });
     expect(runner.nextRunning.terminate).toHaveBeenCalledWith("SIGTERM");
     runner.nextRunning.stdout.write(
-      '{"type":"text","part":{"id":"p1","text":"late"}}\n',
+      '{"type":"item.updated","item":{"id":"m1","item_type":"assistant_message","text":"late"}}\n',
     );
     runner.nextRunning.finish(null, "SIGTERM");
     await expect(abort).resolves.toEqual({

@@ -1322,14 +1322,6 @@ function parseCodexModels(raw: string): Array<{ id: string; name: string }> {
   });
 }
 
-function parseOpenCodeModels(raw: string): Array<{ id: string; name: string }> {
-  return raw
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .filter((line) => line.includes("/"))
-    .map((id) => ({ id, name: id.split("/").at(-1) ?? id }));
-}
-
 async function collectStderrTail(
   stream: Readable,
   maxBytes: number,
@@ -2112,6 +2104,11 @@ export function createCliAiManager(
         emitStopped(streamId);
         return null;
       }
+      if (kind === "opencode") {
+        const error = new Error("CLI_OPENCODE_UNSUPPORTED");
+        emitError(streamId, error);
+        throw error;
+      }
       const shouldStop = (): boolean => {
         ensureNotDisposed();
         if (deadlineExpired) {
@@ -2434,18 +2431,19 @@ export function createCliAiManager(
       if (kind === "claude") {
         return CLAUDE_MODELS.map((model) => ({ ...model }));
       }
+      if (kind === "opencode") {
+        return [];
+      }
       const rawBinary = optionalString(args.binaryPath, "binaryPath") ?? kind;
       const authorized = await resolveExecutable(kind, rawBinary);
       const { executable } = await prepareExecutableForSpawn(kind, authorized);
       const spec: CliCommandSpec = {
         executable,
         kind,
-        args: kind === "codex" ? ["debug", "models", "--bundled"] : ["models"],
+        args: ["debug", "models", "--bundled"],
       };
       const result = await runCapturedChecked(trackedRunner, spec);
-      return kind === "codex"
-        ? parseCodexModels(result.stdout)
-        : parseOpenCodeModels(result.stdout);
+      return parseCodexModels(result.stdout);
     }),
 
     send_cli_chat_stream: trackedHandler(sendCliStream),

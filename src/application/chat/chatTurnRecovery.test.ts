@@ -9,6 +9,11 @@ import {
   createTurnRequest,
 } from "@/features/chat/turn/turnCoordinator";
 import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
+import { cliFailureCases } from "@/features/chat/cliFailure.testSupport";
+import { CodexContextReadError } from "@/features/chat/context/codexContextReadError";
+import i18next, { changeUiLanguage } from "@/lib/i18n";
+import { chatFailure } from "./chatStoreSupport";
+import "@/features/chat/cliFailureTranslations";
 
 describe("createTurnRecovery", () => {
   it("persists the captured completed turn and retains its retry callback", async () => {
@@ -66,7 +71,7 @@ describe("createTurnRecovery", () => {
       routeModel: undefined,
       isAiFeatureBlockedByPolicy: () => false,
       isWriteRestrictedByLicense: () => false,
-      classifyError: () => "unknown",
+      chatFailure,
       aiFailureToastText: () => "failed",
       toast: { error: vi.fn(), warning: vi.fn() },
       i18next: { t: (key) => key },
@@ -192,7 +197,7 @@ function setupAgentRunRecovery(recorded = true) {
     routeModel: undefined,
     isAiFeatureBlockedByPolicy: () => false,
     isWriteRestrictedByLicense: () => false,
-    classifyError: () => "unknown",
+    chatFailure,
     aiFailureToastText: String,
     toast: { error: vi.fn(), warning: vi.fn() },
     i18next: { t: (key) => key },
@@ -254,6 +259,106 @@ function setupAgentRunRecovery(recorded = true) {
     stoppedArgs,
   };
 }
+
+describe("CLI の識別子で失敗した保存済みの回", () => {
+  async function checkRecovery(error: Error, expected: string) {
+    const userMessage = {
+      id: "user-1",
+      sessionId: "session-1",
+      role: "user",
+      content: "hello",
+      createdAt: "1",
+    } as ChatMessage;
+    const assistantMessage = {
+      id: "assistant-1",
+      sessionId: "session-1",
+      role: "assistant",
+      content: "",
+      createdAt: "2",
+    } as ChatMessage;
+    const persistCompletedTurn = vi.fn(async () => {});
+    const toast = { error: vi.fn(), warning: vi.fn() };
+    const recovery = createTurnRecovery({
+      runtime: {
+        persistCompletedTurn,
+      } as unknown as ChatTurnRuntime,
+      turnId: "turn-1",
+      workspaceIdentity: null,
+      projectId: "project-1",
+      userMessage,
+      content: "hello",
+      chatApi: {
+        getSessionForProject: vi.fn(),
+        addMessage: vi.fn(),
+        generateSessionTitle: vi.fn(),
+        saveMessagePrompt: vi.fn(),
+        updateSessionTitleIfAutomatic: vi.fn(),
+      },
+      get: () =>
+        ({
+          chatScope: "folder",
+          scopeAnchorId: "anchor-2",
+          activeProjectId: "project-1",
+          sessions: [],
+        }) as unknown as ChatState,
+      set: vi.fn(),
+      getSessionId: () => "session-1",
+      isCapturedWorkspaceCurrent: () => true,
+      isCapturedProjectCurrent: () => true,
+      isCurrentTurn: () => true,
+      isAborted: () => false,
+      transportStarted: () => true,
+      isAgentPath: false,
+      transport: "http",
+      chatScope: "folder",
+      scopeAnchorId: "anchor-1",
+      assistantMessage,
+      getObservedResponseText: () => "partial",
+      model: "model-1",
+      routeModel: undefined,
+      isAiFeatureBlockedByPolicy: () => false,
+      isWriteRestrictedByLicense: () => false,
+      chatFailure,
+      aiFailureToastText: () => "failed",
+      toast,
+      i18next: { t: (key) => key },
+      debugLog: { error: vi.fn(), warn: vi.fn() },
+      errorDetail: String,
+    });
+
+    await expect(recovery.preserveFailedAnchoredTurn(error)).resolves.toBe(
+      true,
+    );
+    expect(persistCompletedTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        assistantMessage: expect.objectContaining({
+          metadata: JSON.stringify({ runtime_error: expected }),
+        }),
+      }),
+    );
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(expected);
+    expect(toast.warning).not.toHaveBeenCalled();
+  }
+
+  it.each(cliFailureCases)(
+    "文を toast と保存する行の runtime_error に入れる: %s %s",
+    async (locale, code, expected) => {
+      await changeUiLanguage(locale);
+      try {
+        await checkRecovery(new Error(code), expected);
+      } finally {
+        await changeUiLanguage("ja");
+      }
+    },
+  );
+
+  it("文脈の読取失敗の診断を通知にも保存行にも残さない", async () => {
+    await checkRecovery(
+      new CodexContextReadError("CLI_OPENCODE_UNSUPPORTED"),
+      i18next.t("common.error"),
+    );
+  });
+});
 
 describe("AgentRun recovery hooks", () => {
   it("brackets completed agent persistence with finalizing and finalized", async () => {

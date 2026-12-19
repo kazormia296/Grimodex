@@ -41,4 +41,18 @@ export const cliFailureCases = [
     "claude",
     "sonnet",
   ],
+  [
+    "ja",
+    "CLI_OPENCODE_UNSUPPORTED",
+    "この版では、OpenCode での送信に対応していません。",
+    "opencode",
+    "openai/gpt-5",
+  ],
+  [
+    "en",
+    "CLI_OPENCODE_UNSUPPORTED",
+    "Sending with OpenCode isn't supported in this version.",
+    "opencode",
+    "openai/gpt-5",
+  ],
 ] as const;

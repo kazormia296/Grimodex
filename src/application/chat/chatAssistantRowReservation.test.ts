@@ -243,6 +243,7 @@ describe("createAssistantRowReservation", () => {
           "",
           expect.objectContaining({
             metadata: JSON.stringify({ runtime_error: expected }),
+            replaceReservedAssistant: true,
           }),
         );
       } finally {

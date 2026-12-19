@@ -49,7 +49,6 @@ import {
   MAX_RATE_LIMIT_RETRIES,
   aiFailureToastText,
   chatFailure,
-  classifyError,
   createAssistantReplacement,
   createAssistantRowReservation,
   createRetryableCompletedTurnPersistence,
@@ -603,7 +602,7 @@ export function createChatTurnStoreActions(
         routeModel: turnRoute?.model,
         isAiFeatureBlockedByPolicy,
         isWriteRestrictedByLicense,
-        classifyError,
+        chatFailure,
         aiFailureToastText,
         toast,
         i18next,
@@ -2231,6 +2230,7 @@ export function createChatTurnStoreActions(
           cancelBeforeTransport();
           return;
         }
+        // CLI の固定文は通常の失敗として入力を戻し、再送は予約しない。
         const { msg, fixed, kind } = chatFailure(e);
         if (transportStarted) finalizeStreamingDraft();
         if (!transportStarted || (kind !== "rate_limit" && cliInput.restore()))

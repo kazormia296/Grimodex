@@ -1,7 +1,7 @@
 import { advanceActiveLifecycleTransition } from "@/application/lifecycle/lifecycleTrace";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import type { ChatMessage } from "@/features/chat/chatTypes";
-import { cliFailureText } from "@/features/chat/cliFailureText";
+import type { chatFailure } from "./chatStoreSupport";
 import { reserveChatMessageAdds } from "@/features/timelapse/captureChat";
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
@@ -110,9 +110,7 @@ export function createTurnRecovery(input: {
   routeModel: string | undefined;
   isAiFeatureBlockedByPolicy: (feature: "chat") => boolean;
   isWriteRestrictedByLicense: () => boolean;
-  classifyError: (
-    error: unknown,
-  ) => "auth" | "rate_limit" | "network" | "context_length" | "unknown";
+  chatFailure: typeof chatFailure;
   aiFailureToastText: (key: string, message: string) => string;
   toast: {
     error: (message: string) => void;
@@ -364,9 +362,8 @@ export function createTurnRecovery(input: {
       return true;
     }
 
-    const message = error instanceof Error ? error.message : String(error);
-    const fixed = cliFailureText(message);
-    const failureMessage = fixed ?? message;
+    const { kind, msg, fixed } = input.chatFailure(error);
+    const failureMessage = fixed ?? msg;
     const userMetadata =
       input.options?.mentionedSceneIds &&
       input.options.mentionedSceneIds.length > 0
@@ -429,9 +426,8 @@ export function createTurnRecovery(input: {
       );
     }
 
-    const kind = fixed ? null : input.classifyError(error);
-    if (fixed) {
-      input.toast.error(fixed);
+    if (fixed || kind === "context") {
+      input.toast.error(failureMessage);
     } else if (kind === "auth") {
       input.toast.error(input.i18next.t("chat.invalidApiKey"));
     } else if (kind === "rate_limit") {

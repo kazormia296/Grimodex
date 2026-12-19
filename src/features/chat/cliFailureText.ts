@@ -1,11 +1,9 @@
 import i18next from "@/lib/i18n";
 
+// CLI と比較画面の遅延読込時に、識別子と訳を一緒に登録する。
+export const cliFailureKeys = new Map<string, string>();
+
 export function cliFailureText(message: string): string | null {
-  if (message === "CLI_CODEX_SETTINGS_UNSUPPORTED")
-    return i18next.t("chat.codexSettingsUnsupported");
-  if (message === "CLI_CODEX_SIGN_IN_REQUIRED")
-    return i18next.t("chat.codexSignInRequired");
-  if (message === "CLI_CLAUDE_MANAGED_MCP")
-    return i18next.t("chat.claudeManagedMcp");
-  return null;
+  const key = cliFailureKeys.get(message);
+  return key ? i18next.t(key) : null;
 }
