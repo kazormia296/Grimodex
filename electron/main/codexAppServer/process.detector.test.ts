@@ -50,6 +50,68 @@ describe("Codex default executable detector lifecycle", () => {
     );
   });
 
+  it("注入した runner は最初の検出で使い切り、再起動では新しい runner を作る", async () => {
+    const injected = {
+      ...createRunner(async () => {}),
+      run: vi.fn(),
+      start: vi.fn(),
+    };
+    const features = {
+      ...createRunner(async () => {}),
+      run: vi.fn(async () => ({
+        exitCode: 0,
+        stdout: "view_image stable true",
+      })),
+    };
+    const restartedDetector = {
+      ...createRunner(async () => {}),
+      run: vi.fn(),
+      start: vi.fn(),
+    };
+    const restartedFeatures = {
+      ...createRunner(async () => {}),
+      run: vi.fn(async () => ({
+        exitCode: 0,
+        stdout: "view_image stable true",
+      })),
+    };
+    mocks.createNodeCliProcessRunner
+      .mockReturnValueOnce(features)
+      .mockReturnValueOnce(restartedDetector)
+      .mockReturnValueOnce(restartedFeatures);
+    mocks.detectCliBinaryMain.mockResolvedValue("/opt/codex");
+    const spawn = vi.fn(() => {
+      throw new Error("test spawn");
+    });
+    const { CodexAppServerProcess } = await import("./process.js");
+    const server = new CodexAppServerProcess({
+      ...(await temporaryHomeOptions()),
+      runner: injected,
+      realPath: async (candidate) => candidate,
+      isFile: async () => true,
+      hashFile: async () => "sha256",
+      authorizeExecutable: async () => true,
+      spawn: spawn as never,
+    });
+    await expect(server.start()).rejects.toThrow("test spawn");
+    await expect(server.start()).rejects.toThrow("test spawn");
+    expect(mocks.detectCliBinaryMain).toHaveBeenNthCalledWith(
+      1,
+      "codex",
+      expect.objectContaining({ runner: injected }),
+    );
+    expect(mocks.detectCliBinaryMain).toHaveBeenNthCalledWith(
+      2,
+      "codex",
+      expect.objectContaining({ runner: restartedDetector }),
+    );
+    expect(injected.disposeAll).toHaveBeenCalledOnce();
+    expect(restartedDetector.disposeAll).toHaveBeenCalledOnce();
+    expect(features.run).toHaveBeenCalledOnce();
+    expect(restartedFeatures.run).toHaveBeenCalledOnce();
+    expect(mocks.createNodeCliProcessRunner).toHaveBeenCalledTimes(3);
+  });
+
   it.each([false, true])(
     "検出の後は一覧用の runner を使う (検出用の指定: %s)",
     async (supplied) => {
