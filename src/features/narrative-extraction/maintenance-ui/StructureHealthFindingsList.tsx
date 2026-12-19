@@ -12,6 +12,8 @@ import { StructureHealthFindingRow } from "./StructureHealthFindingRow";
 
 interface Props {
   readonly projectId: string;
+  /** 提案が一つも無い時だけ true。空の文は、一覧に行が無い時だけ出す。 */
+  readonly nothingToInspect: boolean;
 }
 
 type ListState =
@@ -23,7 +25,10 @@ type ListState =
       readonly index: SpellingIndex;
     };
 
-export default function StructureHealthFindingsList({ projectId }: Props) {
+export default function StructureHealthFindingsList({
+  projectId,
+  nothingToInspect,
+}: Props) {
   const { t, i18n } = useTranslation();
   const [state, setState] = useState<ListState>({ kind: "loading" });
   const [loadingMore, setLoadingMore] = useState(false);
@@ -102,6 +107,14 @@ export default function StructureHealthFindingsList({ projectId }: Props) {
     }
   }
 
+  // 提案が無い時の文。一覧に行が無い時（読めなかった時を含む）だけ出す。同名の注意の行が
+  // あれば、「対象がまだ無い」という文は出さない。
+  const emptyNote = nothingToInspect ? (
+    <p className="text-muted-foreground" data-testid="structure-health-empty">
+      {t("narrativeMaintenance.inbox.empty", "点検の対象がまだありません。")}
+    </p>
+  ) : null;
+
   if (state.kind === "loading") {
     return (
       <p className="mt-3 text-xs text-muted-foreground">
@@ -111,16 +124,19 @@ export default function StructureHealthFindingsList({ projectId }: Props) {
   }
   if (state.kind === "failed") {
     return (
-      <p
-        className="mt-3 text-xs text-muted-foreground"
-        data-testid="structure-health-findings-failed"
-        role="alert"
-      >
-        {t(
-          "narrativeMaintenance.inbox.failed",
-          "件数を読み込めませんでした。閉じてもう一度開くと、読み直します。",
-        )}
-      </p>
+      <>
+        {emptyNote}
+        <p
+          className="mt-3 text-xs text-muted-foreground"
+          data-testid="structure-health-findings-failed"
+          role="alert"
+        >
+          {t(
+            "narrativeMaintenance.inbox.failed",
+            "件数を読み込めませんでした。閉じてもう一度開くと、読み直します。",
+          )}
+        </p>
+      </>
     );
   }
 
@@ -131,6 +147,7 @@ export default function StructureHealthFindingsList({ projectId }: Props) {
 
   return (
     <section className="mt-3 space-y-2 text-xs" aria-busy={loadingMore}>
+      {rows.length === 0 && emptyNote}
       <dl className="space-y-1 text-sm">
         <div className="flex justify-between gap-3">
           <dt>{t("narrativeMaintenance.health.uncheckedLabel")}</dt>

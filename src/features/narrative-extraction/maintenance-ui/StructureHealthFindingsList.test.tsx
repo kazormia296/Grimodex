@@ -87,7 +87,12 @@ function deferred<T>() {
 }
 
 function renderList() {
-  return render(<StructureHealthFindingsList projectId="project-1" />);
+  return render(
+    <StructureHealthFindingsList
+      projectId="project-1"
+      nothingToInspect={false}
+    />,
+  );
 }
 
 describe("StructureHealthFindingsList", () => {

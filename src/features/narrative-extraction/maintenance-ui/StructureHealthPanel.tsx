@@ -145,17 +145,6 @@ export function StructureHealthPanel({ onClose }: Props) {
                 )}
               </p>
             )}
-            {state.kind === "ready" && isNothingToInspect(state.summary) && (
-              <p
-                className="text-muted-foreground"
-                data-testid="structure-health-empty"
-              >
-                {t(
-                  "narrativeMaintenance.inbox.empty",
-                  "点検の対象がまだありません。",
-                )}
-              </p>
-            )}
             {state.kind === "ready" && !isNothingToInspect(state.summary) && (
               <dl className="space-y-1" data-testid="structure-health-counts">
                 <div className="flex justify-between gap-3">
@@ -236,7 +225,10 @@ export function StructureHealthPanel({ onClose }: Props) {
                 </p>
               }
             >
-              <StructureHealthFindingsList projectId={state.projectId} />
+              <StructureHealthFindingsList
+                projectId={state.projectId}
+                nothingToInspect={isNothingToInspect(state.summary)}
+              />
             </Suspense>
           )}
         </div>

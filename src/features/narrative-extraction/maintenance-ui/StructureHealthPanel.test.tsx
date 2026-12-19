@@ -228,6 +228,36 @@ describe("StructureHealthPanel", () => {
     expect(screen.queryByTestId("structure-health-counts")).toBeNull();
   });
 
+  it("hides the nothing-to-check sentence, and keeps the list, when a same-name finding exists", async () => {
+    summaryMock.mockResolvedValue(summary());
+    healthListMock.mockResolvedValue(
+      structureHealthList({
+        findings: [
+          {
+            findingId: "a".repeat(64),
+            kind: "ambiguous-identity",
+            subjectKind: "entry",
+            subjectId: "entry-a",
+            otherRuleId: null,
+            state: "active",
+            version: 1,
+            disposition: null,
+            snoozedUntilMs: null,
+            relatedEntryIds: ["entry-a", "entry-b"],
+          },
+        ],
+      }),
+    );
+    entrySurfacesMock.mockResolvedValue([
+      { id: "entry-a", name: "Zulu", aliases: [], excludedAliases: [] },
+      { id: "entry-b", name: "Zulu", aliases: [], excludedAliases: [] },
+    ]);
+    render(<StructureHealthPanel onClose={() => {}} />);
+
+    await screen.findByTestId("structure-health-finding-row");
+    expect(screen.queryByTestId("structure-health-empty")).toBeNull();
+  });
+
   it("shows a failure that is distinct from zero", async () => {
     summaryMock.mockRejectedValue(new Error("boom"));
     render(<StructureHealthPanel onClose={() => {}} />);
