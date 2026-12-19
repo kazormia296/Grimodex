@@ -56,6 +56,8 @@ import { useEditorSettings } from "@/features/settings/hooks/useEditorSettings";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { peerPersistedBindingDisposition } from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { retainedBeatsOf } from "@/features/editor/beat/unplacedBeatBasis";
+import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import {
   announcePersistedBinding,
   registerSaveHandler,
@@ -1007,7 +1009,17 @@ export function useEditorPaneSave({
           activeLoadedDocumentKey,
           editorInstanceId,
           draft,
-          binding && { scope: recoveryScope, version: binding.loadedVersion },
+          binding && {
+            scope: recoveryScope,
+            version: binding.loadedVersion,
+            beats:
+              activeLoadedDocumentKey.kind === "tree"
+                ? retainedBeatsOf(
+                    binding.id,
+                    useUnplacedBeatsStore.getState().getBeats(binding.id),
+                  )
+                : undefined,
+          },
         );
       }
       unregisterSaveHandler(activeLoadedDocumentKey, editorInstanceId, handler);

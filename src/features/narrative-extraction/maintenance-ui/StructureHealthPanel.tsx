@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import {
@@ -11,6 +11,10 @@ import {
   type StaleBreakdownKey,
 } from "./structureHealthModel";
 import { StaleProposalScenesList } from "./StaleProposalScenesList";
+
+const StructureHealthFindingsList = lazy(
+  () => import("./StructureHealthFindingsList"),
+);
 
 interface Props {
   readonly onClose: () => void;
@@ -91,7 +95,7 @@ export function StructureHealthPanel({ onClose }: Props) {
             <p className="mt-1 text-xs text-muted-foreground">
               {t(
                 "narrativeMaintenance.previewNote",
-                "プレビュー: 保守が見ている項目を、開いたときに1回だけ数えます。自動では何も直さず、AI も使いません。",
+                "開いたときの作品の状態を数えて見せます。自動では何も直さず、AI は使いません。判断は、押したときだけ記録されます。",
               )}
             </p>
           </div>
@@ -138,17 +142,6 @@ export function StructureHealthPanel({ onClose }: Props) {
                 {t(
                   "narrativeMaintenance.inbox.noProject",
                   "作品が読み込まれていないため、数えられません。",
-                )}
-              </p>
-            )}
-            {state.kind === "ready" && isNothingToInspect(state.summary) && (
-              <p
-                className="text-muted-foreground"
-                data-testid="structure-health-empty"
-              >
-                {t(
-                  "narrativeMaintenance.inbox.empty",
-                  "点検の対象がまだありません。",
                 )}
               </p>
             )}
@@ -224,6 +217,20 @@ export function StructureHealthPanel({ onClose }: Props) {
               onOpened={onClose}
             />
           )}
+          {state.kind === "ready" && (
+            <Suspense
+              fallback={
+                <p className="mt-3 text-xs text-muted-foreground">
+                  {t("narrativeMaintenance.inbox.loading", "数えています…")}
+                </p>
+              }
+            >
+              <StructureHealthFindingsList
+                projectId={state.projectId}
+                nothingToInspect={isNothingToInspect(state.summary)}
+              />
+            </Suspense>
+          )}
         </div>
 
         <p
@@ -232,14 +239,14 @@ export function StructureHealthPanel({ onClose }: Props) {
         >
           {t(
             "narrativeMaintenance.inbox.partialNote",
-            "今は一部の点検だけを数えています（根拠が古くなった提案と、保守が止まった記録）。この件数に含まれない問題がある可能性があります。",
+            "今は次の点検だけを数えています（根拠が古くなった提案・保守が止まった記録・同じ名前か別名の項目）。この件数に含まれない問題がある可能性があります。",
           )}
         </p>
 
         <div className="mt-4 rounded border border-dashed border-border p-3 text-xs text-muted-foreground">
           {t(
             "narrativeMaintenance.principles",
-            "この画面は読むだけです。数えるだけで、変更・再解析・書き換えは行いません。",
+            "この画面は作品の本文や設定を変えません。再解析はせず、注意への判断を記録するだけです。",
           )}
         </div>
       </div>

@@ -36,7 +36,7 @@ import {
   parseWebSearchControls,
 } from "@/features/chat/webSearchConfig";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
-import { getPromptCatalog } from "@/prompts/index";
+import { getAgentControlPrompts } from "@/prompts/index";
 
 type ChatPreflightAiState = Pick<
   AiSettingsState,
@@ -468,7 +468,7 @@ export function createChatTurnPreflight(
         const ragInstructionTokenReserve = publicWebSearchPath
           ? Math.max(
               ...(["ja", "en"] as const).map((language) => {
-                const control = getPromptCatalog(language).agentControl;
+                const control = getAgentControlPrompts(language);
                 const instruction = useHermesRagInstruction
                   ? control.webSearchInstructionHermes
                   : control.webSearchInstruction;

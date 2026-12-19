@@ -19,6 +19,7 @@ import {
   createProseAdmission,
 } from "@/features/agent-writes/proseAdmission";
 import { PROJECT_ID } from "./constants";
+import { loadRegisteredEnglishPrompts } from "@/prompts/englishLoaderPort";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
@@ -78,6 +79,15 @@ const projectToastH = vi.hoisted(() => ({
 vi.mock("sonner", () => ({
   toast: projectToastH,
 }));
+
+// 読込の本体は本物のまま、呼び出しの回数だけを数える（英語の作品だけが読むことを確かめる）。
+vi.mock("@/prompts/englishLoaderPort", async (original) => {
+  const actual = await original<typeof import("@/prompts/englishLoaderPort")>();
+  return {
+    ...actual,
+    loadRegisteredEnglishPrompts: vi.fn(actual.loadRegisteredEnglishPrompts),
+  };
+});
 
 vi.mock("./reloadProjectData", () => ({
   reloadProjectData: vi.fn().mockResolvedValue(undefined),
@@ -811,6 +821,37 @@ describe("useProjectStore", () => {
         "workspace.lastActiveProjectId",
         "proj-b",
       );
+    });
+
+    it("英語の作品は開く前に英語の指示文を読み、日本語の作品は読まない", async () => {
+      const now = new Date().toISOString();
+      await db.insert(projects).values([
+        {
+          id: "proj-lang-ja",
+          title: "日本語の作品",
+          language: "ja",
+          phaseResolutionMode: "reading",
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "proj-lang-en",
+          title: "English Novel",
+          language: "en",
+          phaseResolutionMode: "reading",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]);
+      await useProjectStore.getState().refreshProjects();
+      vi.mocked(loadRegisteredEnglishPrompts).mockClear();
+
+      await useProjectStore.getState().loadProject("proj-lang-ja");
+      expect(loadRegisteredEnglishPrompts).not.toHaveBeenCalled();
+
+      await useProjectStore.getState().loadProject("proj-lang-en");
+      expect(loadRegisteredEnglishPrompts).toHaveBeenCalledTimes(1);
+      expect(useProjectStore.getState().currentProjectId).toBe("proj-lang-en");
     });
 
     it("traces the successful Project transition through hydration with one id", async () => {
