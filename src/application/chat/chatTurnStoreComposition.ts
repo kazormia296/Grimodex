@@ -26,6 +26,7 @@ import {
 } from "@/application/project/currentProjectAuthority";
 import { getTreeProjectId } from "@/features/tree/treeProjection";
 import { debugLog, errorDetail } from "@/lib/debugLog";
+import { chatEnglishPrompts } from "./chatEnglishPrompts";
 import {
   getChatApiVariant,
   isTurnSendConditionUnchanged,
@@ -96,6 +97,7 @@ export function createConfiguredChatTurnStoreActions(
     resolveModelForPath,
     resolveRolePathConfig,
     getChatApiVariant,
+    englishPrompts: chatEnglishPrompts,
     debugLog,
     errorDetail,
     toast,

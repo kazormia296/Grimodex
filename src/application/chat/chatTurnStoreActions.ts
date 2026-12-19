@@ -115,12 +115,7 @@ import type {
   CodexAppStreamCallbacks,
 } from "@/features/chat/codexAppApi";
 import { resolveScopeSessionKey } from "@/features/chat/chatScope";
-import {
-  englishPromptsPending,
-  getAgentControlPrompts,
-  loadEnglishPrompts,
-} from "@/prompts/index";
-import { useSettingsStore } from "@/features/settings/settingsStore";
+import type { ChatEnglishPromptPort } from "./chatEnglishPrompts";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
 import type {
@@ -162,6 +157,7 @@ interface ChatTurnStoreActionDependencies {
   resolveModelForPath: typeof resolveModelForPath;
   resolveRolePathConfig: typeof resolveRolePathConfig;
   getChatApiVariant: typeof getChatApiVariant;
+  englishPrompts: ChatEnglishPromptPort;
   debugLog: typeof debugLog;
   errorDetail: typeof errorDetail;
   toast: typeof toast;
@@ -196,6 +192,7 @@ export function createChatTurnStoreActions(
     resolveModelForPath,
     resolveRolePathConfig,
     getChatApiVariant,
+    englishPrompts,
     debugLog,
     errorDetail,
     toast,
@@ -213,13 +210,7 @@ export function createChatTurnStoreActions(
   });
   return {
     sendMessage: async (content, commandInstruction, options) => {
-      if (!content.trim()) return;
-      // 英語の作品の指示文が未読込なら、予約・書込みより前に止める（ja へは落とさない）。
-      if (englishPromptsPending(useSettingsStore.getState().projectLanguage)) {
-        void loadEnglishPrompts().catch(() => undefined);
-        toast.error(i18next.t("chat.englishPromptsUnavailable"));
-        return;
-      }
+      if (!content.trim() || englishPrompts.guard()) return;
       const sendStopGeneration = turnLifecycle.stopGenerationVersion();
       const turnCoordinator = turnRuntime.coordinator;
       const pendingCaptureWork = turnLifecycle.beforeSend(sendStopGeneration);
@@ -870,7 +861,7 @@ export function createChatTurnStoreActions(
           // aliases が注入されているエントリ」に対して呼ばれた場合は、
           // executor (DB アクセス) を呼ばずスタブを返す。LLM はプロンプト
           // 指示に従わず再 fetch しがちなため、ランタイム側で受け止める。
-          const agentControl = getAgentControlPrompts(
+          const agentControl = englishPrompts.agentControl(
             projectCtx?.language ?? "ja",
           );
           const toolContext = createChatTurnToolContext({
