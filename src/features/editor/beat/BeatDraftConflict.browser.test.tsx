@@ -199,6 +199,9 @@ it.each([false, true])(
           .getAllByRole("button")
           .map((b) => b.textContent),
       ).toEqual(text.slice(1));
+      const labelId = section.getAttribute("aria-labelledby");
+      expect(labelId).toBeTruthy();
+      expect(document.getElementById(labelId!)?.textContent).toBe(text[0]);
     }
     expect(writes).toHaveBeenCalledTimes(1);
   },
@@ -308,4 +311,52 @@ it("再描画と再読込で登録と稿を保ち、離脱後は回収だけに�
   expect(recovery()).toEqual(before);
   expect(isGridBeatPending("a")).toBe(true);
   expect(writes).toHaveBeenCalledTimes(1);
+});
+
+it("書きかけの pre を押す・選択しても、blur で保存せず、解決欄を残す", async () => {
+  render(shell());
+  const input = await rejectDraft("a");
+  input.focus();
+  expect(document.activeElement).toBe(input);
+  const pre = await screen.findByText("draft-a", { selector: "pre" });
+  await act(() => userEvent.click(pre));
+  const range = document.createRange();
+  range.selectNodeContents(pre);
+  const selection = window.getSelection();
+  selection?.removeAllRanges();
+  selection?.addRange(range);
+  await act(async () => {});
+  expect(writes).toHaveBeenCalledTimes(1);
+  expect(pre).toBeVisible();
+  expect(isGridBeatPending("a")).toBe(true);
+});
+
+it("Tab で解決欄のボタンへ移る間も、blur で保存せず、書込みを増やさない", async () => {
+  render(shell());
+  const input = await rejectDraft("a");
+  const retry = await screen.findByText(ja[1]);
+  input.focus();
+  for (let i = 0; i < 60 && document.activeElement !== retry; i++) {
+    await act(() => userEvent.tab());
+  }
+  expect(writes).toHaveBeenCalledTimes(1);
+  expect(document.activeElement).toBe(retry);
+  expect(screen.getByText("draft-a", { selector: "pre" })).toBeVisible();
+});
+
+it("再試行の保存中に取り消すと、欄を閉じ、保存の後に別の書込みを出さない", async () => {
+  render(shell());
+  const input = await rejectDraft("a");
+  const retry = await screen.findByText(ja[1]);
+  const finish = holdSave();
+  await act(async () => {
+    fireEvent.click(retry);
+  });
+  expect(writes).toHaveBeenCalledTimes(2);
+  await act(() => userEvent.click(screen.getByText(ja[2])));
+  expect(input.isConnected).toBe(false);
+  await finish();
+  expect(writes).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText(ja[0])).toBeNull();
+  expect(recovery()).toEqual([]);
 });

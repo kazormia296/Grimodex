@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo } from "react";
 import { create } from "zustand";
+import { _resetMountedDraftsForTests } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import { noteDraftChange } from "@/lib/editorQuiescence";
 import {
   _resetBeatInputStateForTests,
@@ -158,4 +159,6 @@ export function _resetGridBeatMutationQueueForTests(): void {
   sceneTails.clear();
   writingBeats.clear();
   _resetBeatInputStateForTests();
+  useGridBeatConflicts.setState(new Map(), true);
+  _resetMountedDraftsForTests();
 }

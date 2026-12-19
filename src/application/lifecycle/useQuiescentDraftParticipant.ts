@@ -34,6 +34,10 @@ export function findMountedDraft(id: string, generation: number) {
   return matches.length === 1 ? matches[0] : undefined;
 }
 
+export function _resetMountedDraftsForTests(): void {
+  mountedDrafts.clear();
+}
+
 interface DraftSession {
   id: string;
   current: QuiescentDraftParticipantOptions;
