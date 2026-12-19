@@ -1241,6 +1241,12 @@ fn write_scene_body_bundle(
                     staging_id,
                     &format!("{}:prose.accept", payload.event_uid),
                 )?;
+                crate::session_work::record_prose_outcome_in_tx(
+                    conn,
+                    &payload.project_id,
+                    staging_id,
+                    crate::session_work::LinkOutcome::Applied,
+                )?;
             } else if let ProseStageStep::Revert(staging_id) = &stage_step {
                 crate::agent_writes::revert_prose_stage_in_tx(
                     conn,
@@ -1249,6 +1255,12 @@ fn write_scene_body_bundle(
                     &payload.scene_id,
                     staging_id,
                     &format!("{}:prose.revert", payload.event_uid),
+                )?;
+                crate::session_work::record_prose_outcome_in_tx(
+                    conn,
+                    &payload.project_id,
+                    staging_id,
+                    crate::session_work::LinkOutcome::Reverted,
                 )?;
             }
 
@@ -2595,6 +2607,657 @@ mod tests {
             flag.into_iter().map(Value::Object).collect(),
             events.into_iter().map(Value::Object).collect(),
         )
+    }
+
+    mod session_tasks {
+        use super::*;
+        use crate::agent_writes::{
+            agent_accept_prose_stage_impl, agent_discard_prose_stage_impl, AgentProseStageIdPayload,
+        };
+        use crate::session_work::{
+            self as work, DoneBy, LinkKind, LinkOutcome as Outcome, NewTask, PlanStatus,
+            SessionWorkError as Error, StoredLinkValue, ToolEffect, WorkTaskStatus as Status,
+            WorkTaskTransitionRejectionReason as Rejection,
+        };
+
+        fn add(db: &Database, plan: &str, id: &str) {
+            work::add_tasks(
+                db,
+                "p1",
+                "chat",
+                plan,
+                &[NewTask {
+                    task_id: id,
+                    title: id,
+                    criterion: None,
+                    expects_write: false,
+                }],
+            )
+            .unwrap();
+        }
+
+        fn fixture() -> Database {
+            let db = test_db();
+            db.execute(
+                "INSERT INTO chat_sessions(id, project_id) VALUES ('chat', 'p1')",
+                &[],
+                "run",
+            )
+            .unwrap();
+            add(&db, "plan", "task");
+            seed_stage(&db, "ps1", "s1", "proposed");
+            db
+        }
+
+        fn link(db: &Database, task: &str, id: &str, outcome: Option<Outcome>) {
+            work::main_record_task_link(
+                db,
+                "p1",
+                "chat",
+                task,
+                LinkKind::ToolCall,
+                id,
+                Some(ToolEffect::Stage),
+                outcome,
+            )
+            .unwrap();
+        }
+
+        fn linked() -> Database {
+            let db = fixture();
+            link(&db, "task", "ps1", Some(Outcome::Proposed));
+            db
+        }
+
+        fn task(db: &Database) -> work::SessionTask {
+            work::list_project_plans(db, "p1")
+                .unwrap()
+                .into_iter()
+                .flat_map(|plan| plan.tasks)
+                .find(|t| t.task_id == "task")
+                .unwrap()
+        }
+
+        fn agent(db: &Database, status: Status) -> Result<(), Error> {
+            work::agent_set_task_status(db, "p1", "chat", "task", task(db).version, status, None)
+        }
+
+        fn apply(db: &Database) {
+            apply_prose_stage_with_scene_body(db, apply_payload("ps1", 0)).unwrap();
+        }
+
+        fn revert(db: &Database) {
+            revert_prose_stage_with_scene_body(db, revert_payload(1)).unwrap();
+        }
+
+        fn main_done(db: &Database) {
+            let t = task(db);
+            assert_eq!((t.status, t.done_by), (Status::Done, Some(DoneBy::Main)));
+        }
+
+        #[test]
+        fn review_then_body_apply_completes_in_active_plan() {
+            let db = linked();
+            add(&db, "plan", "next");
+            agent(&db, Status::Review).unwrap();
+            assert_eq!(task(&db).status, Status::Review);
+            apply(&db);
+            main_done(&db);
+            revert(&db);
+            let t = task(&db);
+            assert_eq!((t.status, t.done_by), (Status::Review, None));
+            assert_eq!(t.status_reason.as_deref(), Some("提案の反映が取り消された"));
+            assert!(matches!(
+                agent(&db, Status::Done),
+                Err(Error::Transition(Rejection::ProposalUnresolved))
+            ));
+            agent(&db, Status::InProgress).unwrap();
+            agent(&db, Status::Review).unwrap();
+            link(&db, "task", "other", Some(Outcome::Rejected));
+            link(&db, "task", "ps1", Some(Outcome::Proposed));
+            assert_eq!(task(&db).status, Status::Review);
+            let before = apply_state(&db);
+            let mut manual = apply_payload("ps1", 2);
+            manual.body.origin = NarrativeChangeOrigin::Human;
+            manual.body.include_sidecars = false;
+            let error = apply_prose_stage_with_scene_body(&db, manual).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::Conflict)
+            ));
+            assert_eq!(apply_state(&db), before);
+            agent_discard_prose_stage_impl(&db, stage_id("ps1")).unwrap();
+            assert_eq!(task(&db).status, Status::Review);
+            seed_stage(&db, "fresh", "s1", "proposed");
+            link(&db, "task", "fresh", Some(Outcome::Proposed));
+            let mut fresh = apply_payload("fresh", 2);
+            fresh.body.include_sidecars = false;
+            apply_prose_stage_with_scene_body(&db, fresh).unwrap();
+            main_done(&db);
+        }
+
+        fn apply_another(db: &Database, id: &str, version: i64) {
+            seed_stage(db, id, "s1", "proposed");
+            link(db, "task", id, Some(Outcome::Proposed));
+            let mut input = apply_payload(id, version);
+            input.body.include_sidecars = false;
+            apply_prose_stage_with_scene_body(db, input).unwrap();
+        }
+
+        fn assert_outcome(db: &Database, id: &str, expected: Outcome) {
+            let t = task(db);
+            let link = t.links.iter().find(|link| link.ref_id == id).unwrap();
+            assert_eq!(link.outcome, Some(StoredLinkValue::Known(expected)));
+        }
+
+        #[test]
+        fn new_application_resolves_reverted_links_only_on_its_task() {
+            let db = linked();
+            add(&db, "plan", "other");
+            link(&db, "other", "unrelated", Some(Outcome::Reverted));
+            agent(&db, Status::Review).unwrap();
+            apply(&db);
+            main_done(&db);
+            revert(&db);
+            assert_outcome(&db, "ps1", Outcome::Reverted);
+            assert_eq!(task(&db).status, Status::Review);
+
+            apply_another(&db, "fresh", 2);
+            assert_outcome(&db, "ps1", Outcome::Rejected);
+            assert_outcome(&db, "fresh", Outcome::Applied);
+            main_done(&db);
+            let plan = work::read_session_plan(&db, "p1", "chat").unwrap().unwrap();
+            assert_eq!(
+                plan.tasks[1].links[0].outcome,
+                Some(StoredLinkValue::Known(Outcome::Reverted))
+            );
+        }
+
+        fn assert_discard_preserves_rejected_link(db: &Database) {
+            assert_outcome(db, "ps1", Outcome::Rejected);
+            let plans = work::list_project_plans(db, "p1").unwrap();
+            agent_discard_prose_stage_impl(db, stage_id("ps1")).unwrap();
+            assert_eq!(apply_state(db).2, "discarded");
+            assert_eq!(work::list_project_plans(db, "p1").unwrap(), plans);
+        }
+
+        #[test]
+        fn discard_after_newer_application_leaves_the_rejected_link_alone() {
+            let db = linked();
+            agent(&db, Status::Review).unwrap();
+            apply(&db);
+            assert_outcome(&db, "ps1", Outcome::Applied);
+            revert(&db);
+            assert_eq!(apply_state(&db).2, "proposed");
+            assert_outcome(&db, "ps1", Outcome::Reverted);
+
+            apply_another(&db, "fresh", 2);
+            assert_outcome(&db, "fresh", Outcome::Applied);
+            main_done(&db);
+            assert_discard_preserves_rejected_link(&db);
+        }
+
+        fn discard_reverted_with_another_application() -> Database {
+            let db = linked();
+            apply(&db);
+            apply_another(&db, "second", 1);
+            agent(&db, Status::Review).unwrap();
+            main_done(&db);
+            assert_outcome(&db, "ps1", Outcome::Applied);
+            assert_outcome(&db, "second", Outcome::Applied);
+            revert_prose_stage_with_scene_body(&db, revert_payload(2)).unwrap();
+            assert_eq!(task(&db).status, Status::Review);
+            assert_outcome(&db, "ps1", Outcome::Reverted);
+
+            agent_discard_prose_stage_impl(&db, stage_id("ps1")).unwrap();
+            assert_eq!(apply_state(&db).2, "discarded");
+            db
+        }
+
+        #[test]
+        fn discarding_reverted_stage_waits_for_a_new_application() {
+            let db = discard_reverted_with_another_application();
+            assert_outcome(&db, "ps1", Outcome::Reverted);
+            assert_outcome(&db, "second", Outcome::Applied);
+            let t = task(&db);
+            assert_eq!((t.status, t.done_by), (Status::Review, None));
+            apply_another(&db, "fresh", 3);
+            main_done(&db);
+        }
+
+        #[test]
+        fn reverted_discard_keeps_review_after_ai_review() {
+            let db = discard_reverted_with_another_application();
+            agent(&db, Status::InProgress).unwrap();
+            agent(&db, Status::Review).unwrap();
+            assert_eq!(task(&db).status, Status::Review);
+            assert_outcome(&db, "ps1", Outcome::Reverted);
+        }
+
+        #[test]
+        fn reverted_discard_keeps_review_after_main_records_an_outcome() {
+            let db = discard_reverted_with_another_application();
+            link(&db, "task", "other", Some(Outcome::Rejected));
+            assert_outcome(&db, "other", Outcome::Rejected);
+            assert_eq!(task(&db).status, Status::Review);
+            assert_outcome(&db, "ps1", Outcome::Reverted);
+        }
+
+        #[test]
+        fn new_application_after_reverted_discard_completes_and_rejects_the_old_link() {
+            let db = linked();
+            agent(&db, Status::Review).unwrap();
+            apply(&db);
+            revert(&db);
+            agent_discard_prose_stage_impl(&db, stage_id("ps1")).unwrap();
+            apply_another(&db, "fresh", 2);
+            main_done(&db);
+            assert_outcome(&db, "ps1", Outcome::Rejected);
+            assert_outcome(&db, "fresh", Outcome::Applied);
+        }
+
+        #[test]
+        fn discarding_proposed_stage_can_complete_an_applied_task() {
+            let db = linked();
+            apply_another(&db, "second", 0);
+            agent(&db, Status::Review).unwrap();
+            assert_eq!(task(&db).status, Status::Review);
+            agent_discard_prose_stage_impl(&db, stage_id("ps1")).unwrap();
+            main_done(&db);
+        }
+
+        #[test]
+        fn closed_review_only_records_application() {
+            let db = linked();
+            agent(&db, Status::Review).unwrap();
+            work::author_close_plan(&db, "p1", "chat", "plan", 1).unwrap();
+            apply(&db);
+            let t = task(&db);
+            assert_eq!(t.status, Status::Review);
+            assert_eq!(
+                t.links[0].outcome,
+                Some(StoredLinkValue::Known(Outcome::Applied))
+            );
+        }
+
+        #[test]
+        fn body_apply_then_agent_review_completes_in_review_transaction() {
+            let db = linked();
+            apply(&db);
+            let t = task(&db);
+            assert_eq!(t.status, Status::Ready);
+            assert_eq!(
+                t.links[0].outcome,
+                Some(StoredLinkValue::Known(Outcome::Applied))
+            );
+            assert!(matches!(
+                agent(&db, Status::Done),
+                Err(Error::Transition(Rejection::MainCompletionOnly))
+            ));
+            agent(&db, Status::Review).unwrap();
+            main_done(&db);
+        }
+
+        #[test]
+        fn open_stage_outcomes_keep_applied_task_in_review() {
+            for outcome in [
+                None,
+                Some(Outcome::Proposed),
+                Some(Outcome::Pending),
+                Some(Outcome::PendingApproval),
+                Some(Outcome::Unknown),
+            ] {
+                let db = linked();
+                link(&db, "task", "other", outcome);
+                assert_eq!(
+                    task(&db).links[0].outcome,
+                    outcome.map(StoredLinkValue::Known)
+                );
+                apply(&db);
+                assert!(agent(&db, Status::Done).is_err());
+                agent(&db, Status::Review).unwrap();
+                assert_eq!(task(&db).status, Status::Review);
+            }
+        }
+
+        #[test]
+        fn revert_moves_to_active_tail_or_reopens_at_original_tail() {
+            for another in [false, true] {
+                let db = linked();
+                add(&db, "plan", "last");
+                work::agent_set_task_status(&db, "p1", "chat", "last", 0, Status::Done, None)
+                    .unwrap();
+                agent(&db, Status::Review).unwrap();
+                apply(&db);
+                main_done(&db);
+                let original = work::list_project_plans(&db, "p1").unwrap().remove(0);
+                assert_eq!(original.status, PlanStatus::Closed);
+                if another {
+                    add(&db, "new", "first");
+                }
+                revert(&db);
+                let plan = work::read_session_plan(&db, "p1", "chat").unwrap().unwrap();
+                assert_eq!(plan.plan_id, if another { "new" } else { "plan" });
+                assert_eq!(plan.tasks.len(), 2);
+                let t = &plan.tasks[1];
+                assert_eq!(t.task_id, "task");
+                assert_eq!(t.version, original.tasks[0].version + 1);
+                assert_eq!(t.status, Status::Review);
+                assert_eq!(plan.version, if another { 2 } else { original.version + 1 });
+            }
+        }
+
+        #[test]
+        fn revert_fills_last_slot_in_active_plan() {
+            let db = linked();
+            agent(&db, Status::Review).unwrap();
+            apply(&db);
+            for i in 0..49 {
+                add(&db, "new", &format!("new-{i}"));
+            }
+            revert(&db);
+            let plan = work::read_session_plan(&db, "p1", "chat").unwrap().unwrap();
+            assert_eq!(plan.plan_id, "new");
+            assert_eq!(plan.tasks.len(), 50);
+            assert_eq!(plan.tasks[49].task_id, "task");
+            assert_eq!(plan.tasks[49].status, Status::Review);
+        }
+
+        #[test]
+        fn revert_reopens_full_plan_without_adding_a_task() {
+            let db = linked();
+            for i in 0..49 {
+                add(&db, "plan", &format!("other-{i}"));
+            }
+            agent(&db, Status::Review).unwrap();
+            apply(&db);
+            main_done(&db);
+            work::author_close_plan(&db, "p1", "chat", "plan", 50).unwrap();
+            revert(&db);
+            let plan = work::read_session_plan(&db, "p1", "chat").unwrap().unwrap();
+            assert_eq!(plan.plan_id, "plan");
+            assert_eq!(plan.tasks.len(), 50);
+            assert_eq!(plan.tasks[49].task_id, "task");
+            assert_eq!(plan.tasks[49].status, Status::Review);
+        }
+
+        #[test]
+        fn full_destination_keeps_applied_body_and_closed_task_together() {
+            let db = linked();
+            agent(&db, Status::Review).unwrap();
+            apply(&db);
+            for i in 0..50 {
+                add(&db, "new", &format!("new-{i}"));
+            }
+            let before = apply_state(&db);
+            let error = revert_prose_stage_with_scene_body(&db, revert_payload(1)).unwrap_err();
+            assert!(matches!(error.downcast_ref::<Error>(), Some(Error::Limit)));
+            assert_eq!(apply_state(&db), before);
+            main_done(&db);
+        }
+
+        #[test]
+        fn author_done_and_nonterminal_status_survive_revert() {
+            for author in [false, true] {
+                let db = linked();
+                if author {
+                    work::author_set_task_status(&db, "p1", "chat", "task", 0, Status::Done, None)
+                        .unwrap();
+                }
+                let before = task(&db);
+                apply(&db);
+                revert(&db);
+                let t = task(&db);
+                assert_eq!(
+                    (t.status, t.done_by, t.version),
+                    (before.status, before.done_by, before.version)
+                );
+                assert_eq!(
+                    t.links[0].outcome,
+                    Some(StoredLinkValue::Known(Outcome::Reverted))
+                );
+            }
+        }
+
+        fn stage_id(id: &str) -> AgentProseStageIdPayload {
+            AgentProseStageIdPayload {
+                request_id: None,
+                project_id: "p1".into(),
+                session_id: "chat".into(),
+                staging_id: id.into(),
+            }
+        }
+
+        #[test]
+        fn legacy_accept_and_direct_status_write_keep_proposed_evidence() {
+            for legacy in [false, true] {
+                let db = linked();
+                if legacy {
+                    agent_accept_prose_stage_impl(&db, stage_id("ps1")).unwrap();
+                } else {
+                    db.execute(
+                        "UPDATE prose_staging SET status = 'accepted' WHERE id = 'ps1'",
+                        &[],
+                        "run",
+                    )
+                    .unwrap();
+                }
+                agent(&db, Status::Review).unwrap();
+                let t = task(&db);
+                assert_eq!(t.status, Status::Review);
+                assert_eq!(
+                    t.links[0].outcome,
+                    Some(StoredLinkValue::Known(Outcome::Proposed))
+                );
+            }
+        }
+
+        #[test]
+        fn legacy_accept_revert_preserves_proposed_link_and_task() {
+            let db = linked();
+            agent(&db, Status::Review).unwrap();
+            agent_accept_prose_stage_impl(&db, stage_id("ps1")).unwrap();
+            assert_eq!(apply_state(&db).2, "accepted");
+            assert_outcome(&db, "ps1", Outcome::Proposed);
+            let before = task(&db);
+            let input = revert_payload(0);
+            let content = input.body.content_json.clone();
+            revert_prose_stage_with_scene_body(&db, input).unwrap();
+            let (body, version, status, ..) = apply_state(&db);
+            assert_eq!((body, version, status.as_str()), (content, 1, "proposed"));
+            assert_eq!(revert_rows(&db).0.len(), 1);
+            assert_eq!(task(&db), before);
+        }
+
+        #[test]
+        fn unlinked_mcp_proposal_preserves_task_across_apply_and_revert() {
+            let db = fixture();
+            let before = task(&db);
+            apply(&db);
+            assert_eq!(task(&db), before);
+            revert(&db);
+            assert_eq!(task(&db), before);
+        }
+
+        #[test]
+        fn two_stage_links_roll_back_the_body_transaction() {
+            let db = linked();
+            add(&db, "plan", "other");
+            link(&db, "other", "ps1", Some(Outcome::Proposed));
+            agent(&db, Status::Review).unwrap();
+            let error =
+                apply_prose_stage_with_scene_body(&db, apply_payload("ps1", 0)).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::Conflict)
+            ));
+            assert_eq!(apply_state(&db), untouched("proposed"));
+            assert_eq!(task(&db).status, Status::Review);
+        }
+
+        #[test]
+        fn apply_requires_proposed_link() {
+            for outcome in [
+                None,
+                Some(Outcome::Pending),
+                Some(Outcome::Failed),
+                Some(Outcome::Applied),
+            ] {
+                let db = fixture();
+                link(&db, "task", "ps1", None);
+                link(&db, "task", "ps1", outcome);
+                let error =
+                    apply_prose_stage_with_scene_body(&db, apply_payload("ps1", 0)).unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref::<Error>(),
+                    Some(Error::Conflict)
+                ));
+                assert_eq!(apply_state(&db), untouched("proposed"));
+            }
+        }
+
+        #[test]
+        fn foreign_task_link_rolls_back_apply_and_revert() {
+            for reverting in [false, true] {
+                let db = fixture();
+                if reverting {
+                    apply(&db);
+                }
+                db.with_conn(|conn| {
+                    conn.execute_batch(
+                        "INSERT INTO projects(id) VALUES ('p2');
+                         INSERT INTO chat_sessions(id, project_id) VALUES ('chat2', 'p2');",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+                work::add_tasks(
+                    &db,
+                    "p2",
+                    "chat2",
+                    "plan2",
+                    &[NewTask {
+                        task_id: "foreign",
+                        title: "T",
+                        criterion: None,
+                        expects_write: false,
+                    }],
+                )
+                .unwrap();
+                let record = |outcome| {
+                    work::main_record_task_link(
+                        &db,
+                        "p2",
+                        "chat2",
+                        "foreign",
+                        LinkKind::ToolCall,
+                        "ps1",
+                        Some(ToolEffect::Stage),
+                        Some(outcome),
+                    )
+                    .unwrap();
+                };
+                record(Outcome::Proposed);
+                if reverting {
+                    record(Outcome::Applied);
+                }
+                let before = apply_state(&db);
+                let foreign = work::list_project_plans(&db, "p2").unwrap();
+                let error = if reverting {
+                    revert_prose_stage_with_scene_body(&db, revert_payload(1))
+                } else {
+                    apply_prose_stage_with_scene_body(&db, apply_payload("ps1", 0))
+                }
+                .unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref::<Error>(),
+                    Some(Error::NotFound)
+                ));
+                assert_eq!(apply_state(&db), before);
+                assert_eq!(work::list_project_plans(&db, "p2").unwrap(), foreign);
+                assert!(revert_rows(&db).0.is_empty());
+            }
+        }
+
+        fn assert_discard_conflict(db: &Database) {
+            let before = apply_state(db);
+            let plans = work::list_project_plans(db, "p1").unwrap();
+            let error = agent_discard_prose_stage_impl(db, stage_id("ps1")).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::Conflict)
+            ));
+            assert_eq!(apply_state(db), before);
+            assert_eq!(work::list_project_plans(db, "p1").unwrap(), plans);
+        }
+
+        #[test]
+        fn two_stage_links_roll_back_discard() {
+            let db = linked();
+            add(&db, "plan", "other");
+            link(&db, "other", "ps1", Some(Outcome::Proposed));
+            assert_discard_conflict(&db);
+        }
+
+        #[test]
+        fn discard_rejects_open_and_failed_links_but_preserves_reverted_links() {
+            use Outcome::{
+                Failed, Pending, PendingApproval, Proposed, Rejected, Reverted, Unknown,
+            };
+            for (outcome, expected) in [
+                (None, Rejected),
+                (Some(Pending), Rejected),
+                (Some(PendingApproval), Rejected),
+                (Some(Proposed), Rejected),
+                (Some(Unknown), Rejected),
+                (Some(Failed), Rejected),
+                (Some(Reverted), Reverted),
+            ] {
+                let db = fixture();
+                link(&db, "task", "ps1", outcome);
+                agent_discard_prose_stage_impl(&db, stage_id("ps1")).unwrap();
+                assert_eq!(apply_state(&db).2, "discarded");
+                assert_outcome(&db, "ps1", expected);
+            }
+        }
+
+        #[test]
+        fn discard_preserves_rejected_but_conflicts_with_applied_or_unrecognized_links() {
+            let db = linked();
+            link(&db, "task", "ps1", Some(Outcome::Applied));
+            assert_discard_conflict(&db);
+
+            let db = linked();
+            link(&db, "task", "ps1", Some(Outcome::Rejected));
+            assert_discard_preserves_rejected_link(&db);
+
+            let db = linked();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE session_work_task_links SET outcome = 'unrecognized' WHERE ref_id = 'ps1'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            assert_discard_conflict(&db);
+        }
+
+        #[test]
+        fn discarded_proposal_allows_review_of_replacement() {
+            let db = fixture();
+            seed_stage(&db, "old", "s1", "proposed");
+            link(&db, "task", "old", Some(Outcome::Proposed));
+            agent_discard_prose_stage_impl(&db, stage_id("old")).unwrap();
+            assert_eq!(
+                task(&db).links[0].outcome,
+                Some(StoredLinkValue::Known(Outcome::Rejected))
+            );
+            link(&db, "task", "ps1", Some(Outcome::Proposed));
+            agent(&db, Status::Review).unwrap();
+            apply(&db);
+            main_done(&db);
+        }
     }
 
     #[test]

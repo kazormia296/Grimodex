@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use super::links::completion_evidence;
 use super::read::{active_plan, require_plan, require_session, require_task_and_plan};
@@ -12,6 +12,8 @@ use crate::Database;
 
 const MAX_TASKS: usize = 50;
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewTask<'a> {
     pub task_id: &'a str,
     pub title: &'a str,
@@ -47,7 +49,7 @@ fn optional_text(value: Option<&str>, max: usize) -> Result<Option<&str>> {
     Ok(value.filter(|text| !text.is_empty()))
 }
 
-pub(super) fn validate_id(value: &str) -> Result<()> {
+pub(crate) fn validate_id(value: &str) -> Result<()> {
     validate_text(value, 1, 256)
 }
 
@@ -190,7 +192,7 @@ pub fn add_tasks(
     })
 }
 
-fn task_count_and_last_position(tx: &Transaction<'_>, plan: &SessionPlan) -> Result<(usize, i64)> {
+fn task_count_and_last_position(tx: &Connection, plan: &SessionPlan) -> Result<(usize, i64)> {
     let (count, last): (i64, i64) = tx.query_row(
         "SELECT count(*), coalesce(max(position), -1)
          FROM session_work_tasks WHERE plan_id = ?1 AND project_id = ?2",
@@ -364,7 +366,7 @@ fn set_task_status(
         }
 
         if reopening {
-            reopen_task(tx, &task, &plan, status_reason)
+            reopen_task(tx, &task, &plan, Ready, status_reason)
         } else {
             finish_task(tx, &task, &plan, status, status_reason, done_by)
         }
@@ -499,7 +501,7 @@ pub fn author_delete_plan(
 }
 
 pub(super) fn finish_task(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     task: &SessionTask,
     plan: &SessionPlan,
     status: WorkTaskStatus,
@@ -522,38 +524,51 @@ pub(super) fn finish_task(
     update_plan_after_task_change(tx, plan, false)
 }
 
-fn reopen_task(
-    tx: &Transaction<'_>,
+pub(super) fn reopen_task(
+    tx: &Connection,
     task: &SessionTask,
     plan: &SessionPlan,
+    status: WorkTaskStatus,
     status_reason: Option<&str>,
 ) -> Result<()> {
-    if let Some(target) = active_plan(tx, &plan.project_id, &plan.chat_session_id)? {
-        let (_, last) = task_count_and_last_position(tx, &target)?;
-        let position = last.checked_add(1).ok_or(SessionWorkError::Limit)?;
-        tx.execute(
-            "UPDATE session_work_tasks
-             SET plan_id = ?1, position = ?2, status = 'ready', status_reason = ?3, done_by = NULL,
-                 version = version + 1, updated_at = datetime('now')
-             WHERE project_id = ?4 AND task_id = ?5",
-            params![
-                target.plan_id,
-                position,
-                status_reason,
-                task.project_id,
-                task.task_id
-            ],
-        )?;
-        update_plan(tx, &target, target.status)?;
-        update_plan(tx, plan, plan.status)
-    } else {
-        finish_task(tx, task, plan, WorkTaskStatus::Ready, status_reason, None)?;
-        update_plan(tx, plan, PlanStatus::Active)
+    let active = active_plan(tx, &plan.project_id, &plan.chat_session_id)?;
+    if active.is_none() && status == WorkTaskStatus::Ready {
+        finish_task(tx, task, plan, status, status_reason, None)?;
+        return update_plan(tx, plan, PlanStatus::Active);
     }
+    let target = active.as_ref().unwrap_or(plan);
+    let (count, last) = task_count_and_last_position(tx, target)?;
+    // 作者が ready にする操作は満杯でも移せる。開き直しでは元の 1 件を含む。
+    if status == WorkTaskStatus::Review && count + usize::from(active.is_some()) > MAX_TASKS {
+        return Err(SessionWorkError::Limit);
+    }
+    let position = last.checked_add(1).ok_or(SessionWorkError::Limit)?;
+    if tx.execute(
+        "UPDATE session_work_tasks
+         SET plan_id = ?1, position = ?2, status = ?3, status_reason = ?4, done_by = NULL,
+             version = version + 1, updated_at = datetime('now')
+         WHERE project_id = ?5 AND task_id = ?6 AND version = ?7",
+        params![
+            target.plan_id,
+            position,
+            status.as_str(),
+            status_reason,
+            task.project_id,
+            task.task_id,
+            task.version
+        ],
+    )? != 1
+    {
+        return Err(SessionWorkError::Conflict);
+    }
+    if active.is_some() {
+        update_plan(tx, plan, plan.status)?;
+    }
+    update_plan(tx, target, PlanStatus::Active)
 }
 
 fn update_plan_after_task_change(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     plan: &SessionPlan,
     membership_changed: bool,
 ) -> Result<()> {
@@ -575,12 +590,15 @@ fn update_plan_after_task_change(
     Ok(())
 }
 
-fn update_plan(tx: &Transaction<'_>, plan: &SessionPlan, status: PlanStatus) -> Result<()> {
-    tx.execute(
+fn update_plan(tx: &Connection, plan: &SessionPlan, status: PlanStatus) -> Result<()> {
+    if tx.execute(
         "UPDATE session_work_plans
          SET status = ?1, version = version + 1, updated_at = datetime('now')
-         WHERE project_id = ?2 AND plan_id = ?3",
-        params![status.as_str(), plan.project_id, plan.plan_id],
-    )?;
+         WHERE project_id = ?2 AND plan_id = ?3 AND version = ?4",
+        params![status.as_str(), plan.project_id, plan.plan_id, plan.version],
+    )? != 1
+    {
+        return Err(SessionWorkError::Conflict);
+    }
     Ok(())
 }

@@ -5201,6 +5201,7 @@ fn agent_snippet_create_with_surface_and_renderer_context(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentProposeSceneBodyPayload {
+    pub staging_id: Option<String>,
     pub project_id: String,
     pub session_id: String,
     pub scene_id: String,
@@ -5242,7 +5243,28 @@ pub fn agent_propose_scene_body_impl(
     db: &Database,
     payload: AgentProposeSceneBodyPayload,
 ) -> anyhow::Result<Value> {
-    let staging_id = uuid::Uuid::new_v4().to_string();
+    let staging_id = payload
+        .staging_id
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    crate::session_work::validate_id(&staging_id)?;
+    // 控えには本文・その指紋・再送時に変わりうる場面の版を残さない。
+    let mut identity = json!({
+        "stagingId": staging_id,
+        "projectId": payload.project_id,
+        "sessionId": payload.session_id,
+        "sceneId": payload.scene_id,
+        "mode": payload.mode,
+        "replaceFrom": payload.replace_from,
+        "replaceTo": payload.replace_to,
+    });
+    canonicalize_json_value(&mut identity);
+    let hash = hex::encode(Sha256::digest(serde_json::to_vec(&identity)?));
+    let request = IdempotencyRequest {
+        domain: "agent_prose_propose",
+        request_id: Some(&staging_id),
+        payload_hash: &hash,
+        conflict_marker: "AGENT_PROSE_PROPOSE_IDEMPOTENCY_CONFLICT",
+    };
     let event_uid = uuid::Uuid::new_v4().to_string();
     let timestamp = chrono::Utc::now().timestamp_millis();
     let now = chrono::Utc::now().to_rfc3339();
@@ -5251,6 +5273,9 @@ pub fn agent_propose_scene_body_impl(
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<ProseStageResult> {
+            if let Some(saved) = load_idempotent_response(conn, &request)? {
+                return Ok(serde_json::from_value(saved)?);
+            }
             let (base_version, source_uri): (i64, Option<String>) = conn.query_row(
                 "SELECT version, source_uri FROM tree_nodes
                  WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'",
@@ -5309,11 +5334,18 @@ pub fn agent_propose_scene_body_impl(
                 }],
             )?;
 
-            Ok(ProseStageResult {
+            let response = ProseStageResult {
                 staging_id: staging_id.clone(),
                 scene_id: payload.scene_id.clone(),
                 status: "proposed".to_string(),
-            })
+            };
+            insert_idempotent_response(
+                conn,
+                &request,
+                &payload.project_id,
+                &serde_json::to_value(&response)?,
+            )?;
+            Ok(response)
         })();
 
         match result {
@@ -5578,6 +5610,12 @@ pub fn agent_discard_prose_stage_impl(
                 "UPDATE prose_staging SET status = 'discarded', updated_at = ?1
                  WHERE id = ?2 AND project_id = ?3",
                 rusqlite::params![now, payload.staging_id, payload.project_id],
+            )?;
+            crate::session_work::record_prose_outcome_in_tx(
+                conn,
+                &payload.project_id,
+                &payload.staging_id,
+                crate::session_work::LinkOutcome::Rejected,
             )?;
 
             let change_payload = json!({
@@ -17451,6 +17489,94 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn session_tasks_proposal_receipt_replays_without_body_or_extra_events() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let scene = insert_scene(&db, &project);
+        let input = json!({
+            "stagingId": "proposal", "projectId": project, "sceneId": scene,
+            "sessionId": "chat", "sourceSurface": "in-app-agent", "proposedContent": "first text",
+            "mode": "replace", "replaceFrom": 1, "replaceTo": 3,
+        });
+        let propose =
+            |value| agent_propose_scene_body_impl(&db, serde_json::from_value(value).unwrap());
+        let expected = json!({"stagingId":"proposal", "sceneId":scene, "status":"proposed"});
+        assert_eq!(propose(input.clone()).unwrap(), expected);
+        db.execute(
+            "UPDATE tree_nodes SET version = version + 1 WHERE id = ?",
+            &[json!(scene)],
+            "run",
+        )
+        .unwrap();
+        assert_eq!(propose(input.clone()).unwrap(), expected);
+        for (key, value) in [
+            ("proposedContent", "second text"),
+            ("sourceSurface", "other"),
+        ] {
+            let mut retry = input.clone();
+            retry[key] = json!(value);
+            assert_eq!(propose(retry).unwrap(), expected);
+        }
+        for (key, value) in [
+            ("projectId", json!("other")),
+            ("sessionId", json!("other")),
+            ("sceneId", json!("other")),
+            ("mode", json!("append")),
+            ("replaceFrom", json!(2)),
+            ("replaceTo", json!(4)),
+        ] {
+            let mut retry = input.clone();
+            retry[key] = value;
+            assert!(
+                propose(retry)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("AGENT_PROSE_PROPOSE_IDEMPOTENCY_CONFLICT"),
+                "{key}"
+            );
+        }
+        assert_eq!(table_count(&db, "prose_staging"), 1);
+        assert_eq!(table_count(&db, "change_events"), 1);
+        db.with_conn(|conn| {
+            let (receipt, hash, content): (String, String, String) = conn.query_row(
+                "SELECT r.tombstone_json, r.payload_hash, s.proposed_content FROM idempotency_requests r
+                 JOIN prose_staging s ON s.id = r.request_id AND s.project_id = r.project_id
+                 WHERE r.domain = 'agent_prose_propose' AND r.request_id = 'proposal'",
+                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(serde_json::from_str::<Value>(&receipt)?, expected);
+            assert_eq!(serde_json::from_str::<Value>(&content)?["text"], "first text");
+            let mut identity = input.clone();
+            identity.as_object_mut().unwrap().remove("proposedContent");
+            identity.as_object_mut().unwrap().remove("sourceSurface");
+            canonicalize_json_value(&mut identity);
+            assert_eq!(hash, hex::encode(Sha256::digest(serde_json::to_vec(&identity)?)));
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn session_tasks_proposal_id_uses_native_id_bounds() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let scene = insert_scene(&db, &project);
+        for id in ["", "a\0b", &"あ".repeat(257), &"あ".repeat(256)] {
+            let input = serde_json::from_value(json!({
+                "stagingId": id, "projectId": project, "sceneId": scene, "sessionId": "chat",
+                "sourceSurface": "in-app-agent", "proposedContent": "text", "mode": "append",
+            }))
+            .unwrap();
+            let result = agent_propose_scene_body_impl(&db, input);
+            if id.chars().count() == 256 {
+                assert_eq!(result.unwrap()["stagingId"], id);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        assert_eq!(table_count(&db, "prose_staging"), 1);
+    }
+
+    #[test]
     fn prose_propose_matches_parity_fixture_in_app() {
         let fixture: serde_json::Value = serde_json::from_str(PROSE_FIXTURE).unwrap();
         let db = test_db();
@@ -17470,6 +17596,7 @@ pub(crate) mod tests {
         agent_propose_scene_body_impl(
             &db,
             AgentProposeSceneBodyPayload {
+                staging_id: None,
                 project_id: project_id.clone(),
                 session_id: "sess".to_string(),
                 scene_id: scene_id.clone(),
@@ -17533,6 +17660,7 @@ pub(crate) mod tests {
         let proposed = agent_propose_scene_body_impl(
             &db,
             AgentProposeSceneBodyPayload {
+                staging_id: None,
                 project_id: project_id.clone(),
                 session_id: "prose-session".to_string(),
                 scene_id: scene_id.clone(),
@@ -17582,6 +17710,7 @@ pub(crate) mod tests {
         let second_proposed = agent_propose_scene_body_impl(
             &db,
             AgentProposeSceneBodyPayload {
+                staging_id: None,
                 project_id: project_id.clone(),
                 session_id: "prose-session".to_string(),
                 scene_id,
