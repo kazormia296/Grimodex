@@ -254,9 +254,12 @@ export function chronicleBatchApplyResultText(
       count > 0 ? [t(`chronicle.actionResult.batch.${kind}`, { count })] : [],
   );
   // 似た出来事の候補で見送った件数は、問 375 の既存の文を使う（英語の訳は無い）。
+  // 英語の件数の文は末尾に「.」があり、この行の英語の区切り・終わりと続けると重なるので、
+  // ここは既定の日本語の文を件数を入れて出す（英語の表示でも、これまでどおり）。
   const candidateLine = describeCandidateEventsCount(
     candidateEvents,
-    (key, fallback, options) => t(key, fallback, options),
+    (_key, fallback, options) =>
+      fallback.replace("{{count}}", String(options.count)),
   );
   if (candidateLine) phrases.push(candidateLine);
   return phrases.length > 0

@@ -2,7 +2,6 @@ import { create } from "zustand";
 import { PROJECT_ID as FALLBACK_PROJECT_ID } from "./constants";
 import {
   listProjects,
-  getProject,
   createProject as createProjectRow,
   deleteProject as deleteProjectRow,
   type Project,
@@ -14,6 +13,7 @@ import {
   LICENSE_WRITE_RESTRICTED_ERROR,
 } from "@/features/license/gate";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { readProjectWithPrompts } from "./projectRead";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import { withProjectLoad, type ProjectLoadContext } from "./projectLoadGate";
 import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelapse/genesisQuiescence";
@@ -402,7 +402,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
         let genesisActivationScheduled = false;
         let timelapseReady: Promise<void> | null = null;
         try {
-          const p = await getProject(projectId);
+          const p = await readProjectWithPrompts(projectId);
           if (!isCurrentProjectLoad(generation)) return;
           if (!p) throw new Error(`Project not found: ${projectId}`);
 
@@ -559,7 +559,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
           set({ projectLoadStatus: "recovering" });
           if (previousId) {
             try {
-              const previousProject = await getProject(previousId);
+              const previousProject = await readProjectWithPrompts(previousId);
               if (!previousProject) {
                 throw new Error(`Previous Project not found: ${previousId}`, {
                   cause: e,

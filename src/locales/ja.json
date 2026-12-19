@@ -2179,6 +2179,9 @@
     "sendCancelledScopeChanged": "送信先が変更されたため、下書きを保持したまま送信を中止しました。",
     "openSettings": "設定を開く",
     "deleteMessageFailed": "メッセージの削除に失敗しました",
+    "englishPromptsLanguageNotApplied": "英語の指示文を読み込めなかったため、執筆言語は変更しませんでした。もう一度お試しください。",
+    "englishPromptsUnavailable": "英語の指示文を読み込めていないため、この操作は行いませんでした。少し待ってからもう一度お試しください。",
+    "projectLanguageChangeInterrupted": "作品が切り替わったため、執筆言語は変更しませんでした。もう一度お試しください。",
     "linkedSessionReference": "前セッション「{{title}}」(ID: {{sessionId}}) を参照して新しいセッションを開始しました。",
     "extractedToCodex": "Codexに抽出しました",
     "scopeHint": {
@@ -6805,9 +6808,9 @@
     "title": "構造の健全性",
     "shortLabel": "健全性",
     "openPreview": "構造の健全性（プレビュー）",
-    "previewNote": "プレビュー: 保守が見ている項目を、開いたときに1回だけ数えます。自動では何も直さず、AI も使いません。",
+    "previewNote": "開いたときの作品の状態を数えて見せます。自動では何も直さず、AI は使いません。判断は、押したときだけ記録されます。",
     "modeLabel": "モード",
-    "principles": "この画面は読むだけです。数えるだけで、変更・再解析・書き換えは行いません。",
+    "principles": "この画面は作品の本文や設定を変えません。再解析はせず、注意への判断を記録するだけです。",
     "inbox": {
       "loading": "数えています…",
       "noProject": "作品が読み込まれていないため、数えられません。",
@@ -6825,7 +6828,7 @@
       },
       "maintenanceStopped": "保守が止まった記録",
       "unrecognized": "読み取れなかった項目",
-      "partialNote": "今は一部の点検だけを数えています（根拠が古くなった提案と、保守が止まった記録）。この件数に含まれない問題がある可能性があります。"
+      "partialNote": "今は次の点検だけを数えています（根拠が古くなった提案・保守が止まった記録・同じ名前か別名の項目）。この件数に含まれない問題がある可能性があります。"
     },
     "scenes": {
       "heading": "引用した場面",
@@ -6845,7 +6848,22 @@
       "contentStale": "本文が変更された",
       "contextStale": "周辺文脈が変更された",
       "coverageStale": "分析範囲が変わった",
-      "sourceMissing": "根拠が見つからない"
+      "sourceMissing": "根拠が見つからない",
+      "rowTitle": "「{{name}}」が {{count}} 件の項目に当たります",
+      "rowCount": "{{count}} 件の項目に当たります",
+      "rowCountOnlyNote": "どの名前か決められないため、件数だけ出しています。",
+      "rowSupplement": "どの項目を指すのか分からなくなるおそれがあります。",
+      "uncheckedLabel": "点検できませんでした",
+      "unrecordedLabel": "まだ記録されていない件数",
+      "stateConfirmed": "確認した",
+      "stateDismissed": "問題ない",
+      "stateSnoozed": "あとで確認（{{date}}まで）",
+      "listNote": "この一覧は、開いた時点の状態です。",
+      "incompleteNote": "読めない項目があるため、件数は全部ではありません。",
+      "showMore": "もっと見る",
+      "noteSameName": "注意は、名前・別名の変更や、項目の作成・削除などの時に数え直します。本文だけの変更では変わりません。",
+      "noteAliasConflict": "「別名衝突」の数とは数え方が違うため、一致しないことがあります。",
+      "noteDecisionReset": "同じ名前・別名に当たる項目が増えたり減ったりすると、判断は外れて確認待ちに戻ります。"
     }
   },
   "workLayer": {

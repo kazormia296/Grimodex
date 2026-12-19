@@ -2181,6 +2181,9 @@
     "sendCancelledScopeChanged": "The destination changed, so sending was cancelled and the draft was kept.",
     "openSettings": "Open Settings",
     "deleteMessageFailed": "Failed to delete message",
+    "englishPromptsLanguageNotApplied": "The English prompts could not be loaded, so the writing language was not changed. Please try again.",
+    "englishPromptsUnavailable": "The English prompts are not loaded yet, so this action was not performed. Please try again shortly.",
+    "projectLanguageChangeInterrupted": "The project changed before the writing language could be applied, so it was not changed. Please try again.",
     "linkedSessionReference": "Started a new session referencing \"{{title}}\" (ID: {{sessionId}}).",
     "extractedToCodex": "Extracted to Codex",
     "scopeHint": {
@@ -6320,6 +6323,8 @@
       "bulkResultApproved": "Approved {{count}} proposals.",
       "bulkResultApproved_one": "Approved {{count}} proposal.",
       "bulkResultApproved_other": "Approved {{count}} proposals.",
+      "bulkResultCandidateEvents_one": "1 proposal has similar events, so check it one at a time.",
+      "bulkResultCandidateEvents_other": "{{count}} proposals have similar events, so check each one at a time.",
       "bulkResultSkipped": "Skipped {{count}} ({{reasons}}).",
       "bulkResultRemaining": "{{count}} proposals are left to decide one by one.",
       "bulkResultRemaining_one": "{{count}} proposal is left to decide one by one.",
@@ -6366,6 +6371,7 @@
         "planUnavailable": "Could not check for a duplicate of an existing event",
         "evidenceUnverified": "The evidence quote could not be verified in the text",
         "alreadyNonsecret": "The secret mark is already removed",
+        "candidateEvents": "There are similar-event candidates, so check each one at a time.",
         "revealSceneUnresolved": "Could not resolve the scene of the evidence document",
         "scopeAuthorityUnavailable": "The scene's Scope cannot be checked",
         "semanticEpochMissing": "The project has no semantic-epoch record",
@@ -6904,9 +6910,9 @@
     "title": "Structure health",
     "shortLabel": "Health",
     "openPreview": "Structure health (preview)",
-    "previewNote": "Preview: counts what maintenance is watching, read once when you open this. Nothing is fixed automatically and AI is not used.",
+    "previewNote": "Shows the state as of when you opened this. Nothing is fixed automatically, and AI is not used. A decision is recorded only when you press a button.",
     "modeLabel": "Mode",
-    "principles": "This screen only reads. It counts; it never changes, re-analyzes, or rewrites anything.",
+    "principles": "This screen does not change the work's text or settings. It does not re-analyze; it only records your decisions on attention items.",
     "inbox": {
       "loading": "Counting…",
       "noProject": "No project is loaded, so nothing can be counted.",
@@ -6924,7 +6930,7 @@
       },
       "maintenanceStopped": "Maintenance stopped partway",
       "unrecognized": "Items that could not be read",
-      "partialNote": "Only some checks are counted for now (proposals with out-of-date evidence, and stopped maintenance). This does not mean nothing else is wrong."
+      "partialNote": "For now, only these checks are counted: proposals whose evidence is out of date, stopped maintenance records, and items with the same name or alias. Problems outside this count may still exist."
     },
     "scenes": {
       "heading": "Cited scenes",
@@ -6944,7 +6950,22 @@
       "contentStale": "Source text changed",
       "contextStale": "Surrounding context changed",
       "coverageStale": "Coverage root changed",
-      "sourceMissing": "Evidence missing"
+      "sourceMissing": "Evidence missing",
+      "rowTitle": "“{{name}}” matches {{count}} items.",
+      "rowCount": "{{count}} items match.",
+      "rowCountOnlyNote": "The name cannot be determined, so only the count is shown.",
+      "rowSupplement": "This may make it unclear which items are meant.",
+      "uncheckedLabel": "Could not be checked",
+      "unrecordedLabel": "Not yet recorded",
+      "stateConfirmed": "Checked",
+      "stateDismissed": "No problem",
+      "stateSnoozed": "Check later (until {{date}})",
+      "listNote": "This list shows the state as of when it was opened.",
+      "incompleteNote": "Some items could not be read, so the counts are not complete.",
+      "showMore": "Show more",
+      "noteSameName": "Attention items are counted again when a name or alias changes, or when an entry is created or deleted, and at similar times. Changes to the body text alone do not change them.",
+      "noteAliasConflict": "This count is worked out differently from the “alias conflict” count, so the two may not match.",
+      "noteDecisionReset": "If the number of items that share a name or alias goes up or down, the decision no longer applies and the item goes back to waiting for review."
     }
   },
   "workLayer": {

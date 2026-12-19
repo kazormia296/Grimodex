@@ -2,13 +2,22 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MaintenanceHealthSummary } from "@/application/narrative-extraction/nativeApi";
+import type { StructureHealthListView } from "@/lib/structureHealth";
 import enLocale from "@/locales/en.json";
 import jaLocale from "@/locales/ja.json";
 
-const { summaryMock, loadedProjectIdMock, readSpy } = vi.hoisted(() => ({
+const {
+  summaryMock,
+  loadedProjectIdMock,
+  readSpy,
+  healthListMock,
+  entrySurfacesMock,
+} = vi.hoisted(() => ({
   summaryMock: vi.fn(),
   loadedProjectIdMock: vi.fn(),
   readSpy: vi.fn(),
+  healthListMock: vi.fn(),
+  entrySurfacesMock: vi.fn(),
 }));
 
 vi.mock("@/application/narrative-extraction/nativeApi", () => ({
@@ -16,6 +25,12 @@ vi.mock("@/application/narrative-extraction/nativeApi", () => ({
 }));
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getLoadedProjectId: loadedProjectIdMock,
+}));
+vi.mock("@/application/narrative-extraction/structureHealthList", () => ({
+  readStructureHealthListPage: healthListMock,
+}));
+vi.mock("./structureHealthSurfaces", () => ({
+  readEntrySurfaceRows: entrySurfacesMock,
 }));
 
 // Observe whether a late response is still processed after unmount.
@@ -64,6 +79,20 @@ function summary(
   };
 }
 
+function structureHealthList(
+  patch: Partial<StructureHealthListView> = {},
+): StructureHealthListView {
+  return {
+    lineage: "lineage-private",
+    uncheckedEntryCount: 0,
+    relatedComplete: true,
+    unrecordedCount: 0,
+    findings: [],
+    nextCursor: null,
+    ...patch,
+  };
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason: unknown) => void;
@@ -78,6 +107,8 @@ describe("StructureHealthPanel", () => {
   beforeEach(() => {
     summaryMock.mockReset();
     readSpy.mockReset();
+    healthListMock.mockReset().mockResolvedValue(structureHealthList());
+    entrySurfacesMock.mockReset().mockResolvedValue([]);
     loadedProjectIdMock.mockReset();
     loadedProjectIdMock.mockReturnValue("project-1");
   });
@@ -88,10 +119,18 @@ describe("StructureHealthPanel", () => {
     await waitFor(() =>
       expect(screen.getByTestId("structure-health-counts")).toBeInTheDocument(),
     );
+    // 一覧は遅延読込なので、初回の読込に時間がかかることがある（並列の試験でも落ちないように期限を延ばす）。
+    await screen.findByTestId(
+      "structure-health-unchecked",
+      {},
+      { timeout: 5000 },
+    );
     rerender(<StructureHealthPanel onClose={() => {}} />);
     expect(summaryMock).toHaveBeenCalledExactlyOnceWith({
       projectId: "project-1",
     });
+    expect(healthListMock).toHaveBeenCalledExactlyOnceWith("project-1");
+    expect(entrySurfacesMock).toHaveBeenCalledExactlyOnceWith("project-1");
   });
 
   it("shows loading first, then the counts with a breakdown and the partial-check note", async () => {
@@ -129,6 +168,28 @@ describe("StructureHealthPanel", () => {
     expect(
       screen.getByTestId("structure-health-partial-note"),
     ).toBeInTheDocument();
+    expect(
+      [
+        jaLocale.narrativeMaintenance.inbox.partialNote,
+        enLocale.narrativeMaintenance.inbox.partialNote,
+      ].some(
+        (text) =>
+          screen.getByTestId("structure-health-partial-note").textContent ===
+          text,
+      ),
+    ).toBe(true);
+    expect(
+      [
+        jaLocale.narrativeMaintenance.previewNote,
+        enLocale.narrativeMaintenance.previewNote,
+      ].some((text) => screen.queryByText(text)),
+    ).toBe(true);
+    expect(
+      [
+        jaLocale.narrativeMaintenance.principles,
+        enLocale.narrativeMaintenance.principles,
+      ].some((text) => screen.queryByText(text)),
+    ).toBe(true);
   });
 
   it("lists scenes for the loaded project only when something is out of date", async () => {
@@ -167,6 +228,36 @@ describe("StructureHealthPanel", () => {
     expect(screen.queryByTestId("structure-health-counts")).toBeNull();
   });
 
+  it("hides the nothing-to-check sentence, and keeps the list, when a same-name finding exists", async () => {
+    summaryMock.mockResolvedValue(summary());
+    healthListMock.mockResolvedValue(
+      structureHealthList({
+        findings: [
+          {
+            findingId: "a".repeat(64),
+            kind: "ambiguous-identity",
+            subjectKind: "entry",
+            subjectId: "entry-a",
+            otherRuleId: null,
+            state: "active",
+            version: 1,
+            disposition: null,
+            snoozedUntilMs: null,
+            relatedEntryIds: ["entry-a", "entry-b"],
+          },
+        ],
+      }),
+    );
+    entrySurfacesMock.mockResolvedValue([
+      { id: "entry-a", name: "Zulu", aliases: [], excludedAliases: [] },
+      { id: "entry-b", name: "Zulu", aliases: [], excludedAliases: [] },
+    ]);
+    render(<StructureHealthPanel onClose={() => {}} />);
+
+    await screen.findByTestId("structure-health-finding-row");
+    expect(screen.queryByTestId("structure-health-empty")).toBeNull();
+  });
+
   it("shows a failure that is distinct from zero", async () => {
     summaryMock.mockRejectedValue(new Error("boom"));
     render(<StructureHealthPanel onClose={() => {}} />);
@@ -183,6 +274,25 @@ describe("StructureHealthPanel", () => {
     );
   });
 
+  it("keeps the panel counts visible when only the findings list fails", async () => {
+    summaryMock.mockResolvedValue(
+      summary({ proposalsChecked: 4, proposalsStale: 2 }),
+    );
+    healthListMock.mockRejectedValue(new Error("private finding data"));
+    render(<StructureHealthPanel onClose={() => {}} />);
+
+    expect(
+      await screen.findByTestId("structure-health-findings-failed"),
+    ).toBeVisible();
+    expect(screen.getByTestId("structure-health-checked")).toHaveTextContent(
+      "4",
+    );
+    expect(screen.getByTestId("structure-health-stale")).toHaveTextContent("2");
+    expect(
+      screen.getByTestId("structure-health-findings-failed"),
+    ).not.toHaveTextContent("private finding data");
+  });
+
   it("does not read when no project is loaded", async () => {
     loadedProjectIdMock.mockReturnValue(null);
     render(<StructureHealthPanel onClose={() => {}} />);
@@ -190,6 +300,8 @@ describe("StructureHealthPanel", () => {
       await screen.findByTestId("structure-health-no-project"),
     ).toBeInTheDocument();
     expect(summaryMock).not.toHaveBeenCalled();
+    expect(healthListMock).not.toHaveBeenCalled();
+    expect(entrySurfacesMock).not.toHaveBeenCalled();
   });
 
   it("drops a response that arrives after unmount", async () => {
