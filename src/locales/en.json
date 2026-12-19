@@ -6899,9 +6899,9 @@
     "title": "Structure health",
     "shortLabel": "Health",
     "openPreview": "Structure health (preview)",
-    "previewNote": "Preview: counts what maintenance is watching, read once when you open this. Nothing is fixed automatically and AI is not used.",
+    "previewNote": "Shows the state as of when you opened this. Nothing is fixed automatically, and AI is not used. A decision is recorded only when you press a button.",
     "modeLabel": "Mode",
-    "principles": "This screen only reads. It counts; it never changes, re-analyzes, or rewrites anything.",
+    "principles": "This screen does not change the work's text or settings. It does not re-analyze; it only records your decisions on attention items.",
     "inbox": {
       "loading": "Counting…",
       "noProject": "No project is loaded, so nothing can be counted.",
@@ -6919,7 +6919,7 @@
       },
       "maintenanceStopped": "Maintenance stopped partway",
       "unrecognized": "Items that could not be read",
-      "partialNote": "Only some checks are counted for now (proposals with out-of-date evidence, and stopped maintenance). This does not mean nothing else is wrong."
+      "partialNote": "For now, only these checks are counted: proposals whose evidence is out of date, stopped maintenance records, and items with the same name or alias. Problems outside this count may still exist."
     },
     "scenes": {
       "heading": "Cited scenes",
@@ -6939,7 +6939,22 @@
       "contentStale": "Source text changed",
       "contextStale": "Surrounding context changed",
       "coverageStale": "Coverage root changed",
-      "sourceMissing": "Evidence missing"
+      "sourceMissing": "Evidence missing",
+      "rowTitle": "“{{name}}” matches {{count}} items.",
+      "rowCount": "{{count}} items match.",
+      "rowCountOnlyNote": "The name cannot be determined, so only the count is shown.",
+      "rowSupplement": "This may make it unclear which items are meant.",
+      "uncheckedLabel": "Could not be checked",
+      "unrecordedLabel": "Not yet recorded",
+      "stateConfirmed": "Checked",
+      "stateDismissed": "No problem",
+      "stateSnoozed": "Check later (until {{date}})",
+      "listNote": "This list shows the state as of when it was opened.",
+      "incompleteNote": "Some items could not be read, so the counts are not complete.",
+      "showMore": "Show more",
+      "noteSameName": "Attention items are counted again when a name or alias changes, or when an entry is created or deleted, and at similar times. Changes to the body text alone do not change them.",
+      "noteAliasConflict": "This count is worked out differently from the “alias conflict” count, so the two may not match.",
+      "noteDecisionReset": "If the number of items that share a name or alias goes up or down, the decision no longer applies and the item goes back to waiting for review."
     }
   },
   "workLayer": {

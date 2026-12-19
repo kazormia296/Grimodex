@@ -319,6 +319,7 @@ const READ_ONLY_COMMAND_TIMEOUTS = new Map<string, number>([
   // M3 D3 の履歴の一覧（読み取りだけ）。載せないと mutation 扱いになり、timeout が無く、
   // 作品の切替・終了の静止を待たせる（src/lib/codexStateHistory.ts）。
   ["codex_state_history_list", IPC_TIMEOUT_MS],
+  ["narrative_structure_health_list", IPC_TIMEOUT_MS],
   // chat IR (DR-CHATIR-S1-3): a read lane with a caller timeout. Left out, the
   // command would be a mutation: no timeout, and a hold on the workspace
   // switch and close quiescence. The route itself is closed (S1-A).
