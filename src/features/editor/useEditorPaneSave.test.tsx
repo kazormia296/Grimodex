@@ -3,7 +3,10 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import type { Editor } from "@tiptap/core";
 import { Schema } from "@tiptap/pm/model";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { _resetQuiescenceLeasesForTests } from "@/application/lifecycle/quiescenceLease";
+import {
+  _resetQuiescenceLeasesForTests,
+  acquireQuiescenceLease,
+} from "@/application/lifecycle/quiescenceLease";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import {
@@ -32,6 +35,7 @@ import { createLoadedEditorBinding } from "./document/types";
 import {
   _resetRetainedEditorRecoveryDraftsForTests,
   hasRetainedRecoveryDraftForDocument,
+  saveDocument,
   saveScene,
 } from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
@@ -352,6 +356,13 @@ it("T6 前倒しが世代を確定できないときは予約を残す", async (
   expect(await save.prepareSave()).toBe("deferred");
   expect(pending()).toBe(true);
   expect(write).toHaveBeenCalledTimes(1);
+  // 期限を過ぎても書かない（この予約には timer が無い）。次の打鍵で通常の timer に戻り、
+  // 期限後に保存を試みる（この mock は版を進めないので、その試行の成否は見ない）。
+  await advance(delay * 2);
+  expect(write).toHaveBeenCalledTimes(1);
+  edit("乙");
+  await advance(delay);
+  expect(write).toHaveBeenCalledTimes(2);
 });
 
 it("T6 直接保存が同じ稿を確定した時だけ予約を解消", async () => {
@@ -658,4 +669,108 @@ it("T10 帯中も自動保存の失敗を直接保存の成功と取り違えな
   expect(showProvidedText).not.toHaveBeenCalled();
   expect(pending()).toBe(true);
   expect(write).toHaveBeenCalledTimes(2);
+});
+
+// 提案の経路は前倒し（prepare）で保存する。保持の予約は書かず、提案も出さない（計画の要件）。
+it("T10 保持の予約は提案の経路でも前倒しで書かず、提案を出さない", async () => {
+  const { save, edit, stage, write } = mount();
+  edit();
+  save.schedule("keep");
+  const { showProvidedText } = stage();
+  await advance();
+  expect(write).not.toHaveBeenCalled();
+  expect(showProvidedText).not.toHaveBeenCalled();
+  expect(pending()).toBe(true);
+});
+
+// 既存の呼び手（改名の波及の前・分割の AI 開始）は基点の schedule と flush で保存する。
+// 提案の経路の前倒し（prepare）とは別の意味で、飛行中の追加入力まで保存し切る。
+it("改名の波及の前の保存は、自分の保存の飛行中の追加入力まで保存し切る", async () => {
+  const { edit, hold, row, write } = mount();
+  const first = hold();
+  edit("甲");
+  await advance(delay);
+  expect(write).toHaveBeenCalledTimes(1);
+  edit("乙");
+  const renamed = saveDocument(key, () => true);
+  first.release();
+  await renamed;
+  expect(row.text).toBe("乙");
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(pending()).toBe(false);
+});
+
+it("改名の波及の前の保存は、保持の予約があっても本文を保存する", async () => {
+  const { save, edit, row, write } = mount();
+  edit();
+  save.schedule("keep");
+  await saveDocument(key, () => true);
+  expect(row.text).toBe("甲");
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(pending()).toBe(false);
+});
+
+it("分割の AI 開始の保存は、直接保存の列の後に最新稿を保存してから返る", async () => {
+  const { edit, hold, row } = mount();
+  const first = hold();
+  edit();
+  const a = direct();
+  await advance();
+  const started = saveDocument(key, () => true);
+  first.release();
+  await a;
+  await started;
+  expect(row.text).toBe("甲");
+  expect(pending()).toBe(false);
+});
+
+// 依頼が名指しした保持・直接保存の列・破壊的な lease・unmount の分岐を、
+// 単一条件の変異で落ちる形で固定する。
+it("保持の予約は前倒しせず、本文を書かずに予約を残す", async () => {
+  const { save, edit, write } = mount();
+  edit();
+  save.schedule("keep");
+  expect(await save.prepareSave()).toBe("deferred");
+  await advance();
+  expect(write).not.toHaveBeenCalled();
+  expect(pending()).toBe(true);
+});
+
+it("直接保存が列にある間は前倒しを合流させず、同期で延期する", async () => {
+  const { save, edit, hold, write } = mount();
+  const first = hold();
+  edit();
+  const a = direct();
+  await advance();
+  expect(save.prepareSave()).toBe("deferred");
+  first.release();
+  await a;
+  await advance();
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+it("破壊的な静止 lease の間は、前倒しせず書込みもしない", async () => {
+  const { save, edit, write } = mount();
+  edit();
+  const lease = acquireQuiescenceLease("data-delete");
+  expect(await save.prepareSave()).toBe("deferred");
+  await advance();
+  expect(write).not.toHaveBeenCalled();
+  expect(pending()).toBe(true);
+  lease.release();
+});
+
+it("前倒しの保存が保留中に unmount しても、書込みは 1 回に保つ", async () => {
+  const { save, edit, hold, close, row, write } = mount();
+  const first = hold();
+  edit();
+  const prepared = save.prepareSave();
+  await advance();
+  close();
+  first.release();
+  expect(await prepared).toBe("deferred");
+  await flushAllAutoSaves();
+  await advance();
+  expect(row.text).toBe("甲");
+  expect(write).toHaveBeenCalledTimes(1);
 });

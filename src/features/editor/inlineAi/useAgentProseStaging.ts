@@ -499,7 +499,7 @@ export function useAgentProseStaging(
           isCurrent() &&
           useInlineAiStore.getState().status === "idle" &&
           !isEditorComposing(editor);
-        void saveDocument(key, canSave)
+        void saveDocument(key, canSave, { prepare: true })
           .then(() => {
             if (!canSave() || replacementMoved() || hasUnsaved())
               return finish(false);

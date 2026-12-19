@@ -72,6 +72,7 @@ import {
   unregisterRecoveryDraftProvider,
   dirtyGatedSaveHandler,
   type PersistedPeerContext,
+  type SaveDocumentOptions,
 } from "@/features/editor/editorSaveRegistry";
 import { applyPeerDocument, resetPeerUndo } from "./document/applyPeerDocument";
 import { registerStandaloneKeepMine } from "./standaloneKeepMine";
@@ -658,11 +659,31 @@ export function useEditorPaneSave({
       () => isDirtyRef.current,
       () => saveFn(undefined, captureReservation),
     );
-    const handler = async (canSave?: () => boolean) => {
+    const saveStateKey = externalDocumentStateKey(activeLoadedDocumentKey);
+    const handler = async (
+      canSave?: () => boolean,
+      options?: SaveDocumentOptions,
+    ) => {
       if (!canSave) return saveIfDirty();
-      if ((await prepareSave(canSave)) === "failed") {
-        throw new AlreadyNotifiedSaveError("AutoSave failed");
+      if (options?.prepare) {
+        // 提案の経路だけが、予約を前倒しで書く準備を使う。
+        if ((await prepareSave(canSave)) === "failed") {
+          throw new AlreadyNotifiedSaveError("AutoSave failed");
+        }
+        return;
       }
+      // 既存の呼び手（改名の波及の前、分割の AI 開始、列の後続）は基点どおり。
+      const canSaveThisPane = () =>
+        loadedDocumentKeyRef.current === activeLoadedDocumentKey &&
+        !hasExternalEditConflictForStateKey(saveStateKey) &&
+        canSave();
+      if (!canSaveThisPane()) return;
+      // A direct save leaves the debounce timer (or failed attempt) armed.
+      if (isDirtyRef.current && !schedule()) return;
+      await flush({
+        editorStaysOpen: true,
+        canSaveBeforeInlineAi: canSaveThisPane,
+      });
     };
     registerSaveHandler(activeLoadedDocumentKey, editorInstanceId, handler);
     const recoveryProvider = () => {
@@ -1019,6 +1040,7 @@ export function useEditorPaneSave({
     captureReservation,
     prepareSave,
     schedule,
+    flush,
     runForeshadowRefresh,
     setIsDirtyRef,
     splitLineage,
