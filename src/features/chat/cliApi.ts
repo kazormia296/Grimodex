@@ -9,6 +9,7 @@
  */
 
 import { invoke, listen } from "@/lib/tauri";
+import "./cliFailureTranslations";
 import type { CliKind } from "./types";
 import {
   attemptAiAuditPersistenceFailureTerminal,

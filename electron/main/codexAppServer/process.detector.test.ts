@@ -34,14 +34,7 @@ vi.mock("../cliAi.js", async () => {
   };
 });
 
-interface DetectorRunner {
-  disposeAll: ReturnType<typeof vi.fn>;
-  quiesceForProfileEgress: ReturnType<typeof vi.fn>;
-}
-
-function createRunner(
-  quiesceForProfileEgress: () => Promise<void>,
-): DetectorRunner {
+function createRunner(quiesceForProfileEgress: () => Promise<void>) {
   return {
     disposeAll: vi.fn(),
     quiesceForProfileEgress: vi.fn(quiesceForProfileEgress),
@@ -51,9 +44,96 @@ function createRunner(
 describe("Codex default executable detector lifecycle", () => {
   afterEach(async () => {
     vi.clearAllMocks();
+    mocks.createNodeCliProcessRunner.mockReset();
     await Promise.all(
       temporaryRoots.splice(0).map((root) => rm(root, { recursive: true })),
     );
+  });
+
+  it.each([false, true])(
+    "検出の後は一覧用の runner を使う (検出用の指定: %s)",
+    async (supplied) => {
+      const detector = {
+        ...createRunner(async () => {}),
+        run: vi.fn(),
+        start: vi.fn(),
+      };
+      const features = {
+        ...createRunner(async () => {}),
+        run: vi.fn(async () => ({
+          exitCode: 0,
+          stdout: "view_image stable true",
+        })),
+      };
+      if (!supplied)
+        mocks.createNodeCliProcessRunner.mockReturnValueOnce(detector);
+      mocks.createNodeCliProcessRunner.mockReturnValueOnce(features);
+      mocks.detectCliBinaryMain.mockResolvedValue("/opt/codex");
+      const spawn = vi.fn(() => {
+        throw new Error("test spawn");
+      });
+      const { CodexAppServerProcess } = await import("./process.js");
+      const server = new CodexAppServerProcess({
+        ...(await temporaryHomeOptions()),
+        runner: supplied ? detector : undefined,
+        realPath: async (candidate) => candidate,
+        isFile: async () => true,
+        hashFile: async () => "sha256",
+        authorizeExecutable: async () => true,
+        spawn: spawn as never,
+      });
+      await expect(server.start()).rejects.toThrow("test spawn");
+      expect(mocks.detectCliBinaryMain).toHaveBeenCalledWith(
+        "codex",
+        expect.objectContaining({ runner: detector }),
+      );
+      expect(detector.disposeAll).toHaveBeenCalledOnce();
+      expect(detector.quiesceForProfileEgress).toHaveBeenCalledOnce();
+      expect(detector.run).not.toHaveBeenCalled();
+      expect(features.run).toHaveBeenCalledOnce();
+      expect(features.disposeAll).toHaveBeenCalledOnce();
+      expect(features.quiesceForProfileEgress).toHaveBeenCalledOnce();
+      expect(spawn).toHaveBeenCalledWith(
+        "/opt/codex",
+        [
+          "app-server",
+          "--strict-config",
+          "--disable",
+          "view_image",
+          "--listen",
+          "stdio://",
+        ],
+        expect.anything(),
+      );
+    },
+  );
+
+  it("一覧取得後の終了確認にも期限を設ける", async () => {
+    const runner = {
+      ...createRunner(() => new Promise<void>(() => {})),
+      run: vi.fn().mockRejectedValue(new Error("timed out")),
+      start: vi.fn(),
+    };
+    const spawn = vi.fn();
+    const { CodexAppServerProcess, CodexAppServerTerminationUnconfirmedError } =
+      await import("./process.js");
+    const server = new CodexAppServerProcess({
+      ...(await temporaryHomeOptions()),
+      resolveExecutable: async () => "/opt/codex",
+      realPath: async (candidate) => candidate,
+      isFile: async () => true,
+      hashFile: async () => "sha256",
+      authorizeExecutable: async () => true,
+      forceKillAfterMs: 1,
+      runner,
+      spawn: spawn as never,
+    });
+    await expect(server.start()).rejects.toBeInstanceOf(
+      CodexAppServerTerminationUnconfirmedError,
+    );
+    expect(runner.disposeAll).toHaveBeenCalledOnce();
+    expect(runner.quiesceForProfileEgress).toHaveBeenCalledOnce();
+    expect(spawn).not.toHaveBeenCalled();
   });
 
   it("waits for the detector runner child close after an early rejection", async () => {

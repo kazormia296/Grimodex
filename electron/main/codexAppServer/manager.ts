@@ -29,6 +29,7 @@ import { JsonRpcConnection, JsonRpcRemoteError } from "./jsonRpcConnection.js";
 import {
   CodexAppServerProcess,
   isCodexAppServerTerminationUnconfirmedError,
+  isCodexExecutableChangedAfterFeatureList,
   type CodexAppServerProcessOptions,
 } from "./process.js";
 import {
@@ -969,7 +970,7 @@ export function createCodexAppServerManager(
     return new CodexAppServerError(
       `Codex App Serverとの接続に失敗しました: ${message}`,
       CODEX_APP_SERVER_PRE_TURN_CODE,
-      true,
+      !isCodexExecutableChangedAfterFeatureList(cause),
     );
   };
 
@@ -1994,6 +1995,8 @@ export function createCodexAppServerManager(
       );
     } catch (cause) {
       if (cause instanceof CodexAppServerError) throw cause;
+      // dispose 中は ensureReady が setFailure を通さず元の例外を返す。
+      if (isCodexExecutableChangedAfterFeatureList(cause)) throw cause;
       const preTurn = !starting.turnStartDispatched;
       throw new CodexAppServerError(
         cause instanceof Error ? cause.message : String(cause),

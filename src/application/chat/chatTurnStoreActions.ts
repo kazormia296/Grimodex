@@ -48,6 +48,7 @@ import {
   ChatTurnPersistenceError,
   MAX_RATE_LIMIT_RETRIES,
   aiFailureToastText,
+  chatFailure,
   classifyError,
   createAssistantReplacement,
   createAssistantRowReservation,
@@ -60,7 +61,6 @@ import {
   streamAssistantMetadata,
   sendableHistory,
   turnErrorText,
-  turnFailure,
 } from "./chatStoreSupport";
 import { createTurnAgentRun } from "./agentRunTurnWiring";
 import {
@@ -1314,7 +1314,7 @@ export function createChatTurnStoreActions(
               return;
             }
           }
-          const { kind, msg } = turnFailure(e);
+          const { msg, fixed, kind } = chatFailure(e);
           if (!transportStarted) removeOwnedTurnMessages();
           await assistantRow.finalizeAfterFailure(
             e,
@@ -1328,11 +1328,11 @@ export function createChatTurnStoreActions(
           } else if (kind === "network") {
             toast.error(i18next.t("chat.networkError"));
           } else {
-            toast.error(aiFailureToastText("chat.agentFailed", msg));
+            toast.error(fixed ?? aiFailureToastText("chat.agentFailed", msg));
           }
           const failedContextWindowUsage = contextWindowUsageFromError(e);
           set({
-            error: msg,
+            error: fixed ?? msg,
             ...(failedContextWindowUsage
               ? {
                   contextTokenCount: failedContextWindowUsage.inputTokens,
@@ -2231,7 +2231,7 @@ export function createChatTurnStoreActions(
           cancelBeforeTransport();
           return;
         }
-        const { kind, msg } = turnFailure(e);
+        const { msg, fixed, kind } = chatFailure(e);
         if (transportStarted) finalizeStreamingDraft();
         if (!transportStarted || (kind !== "rate_limit" && cliInput.restore()))
           removeOwnedTurnMessages();
@@ -2287,12 +2287,12 @@ export function createChatTurnStoreActions(
           toast.error(i18next.t("chat.networkError"));
         } else {
           // D-10 (a), DR-DA2-34: the activation's AI stop has a fixed reason.
-          toast.error(aiFailureToastText("chat.sendFailed", msg));
+          toast.error(fixed ?? aiFailureToastText("chat.sendFailed", msg));
         }
 
         const failedContextWindowUsage = contextWindowUsageFromError(e);
         set({
-          error: msg,
+          error: fixed ?? msg,
           ...(failedContextWindowUsage
             ? {
                 contextTokenCount: failedContextWindowUsage.inputTokens,

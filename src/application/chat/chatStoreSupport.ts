@@ -1,4 +1,5 @@
 import * as chatApi from "@/features/chat/chatApi";
+import { cliFailureText } from "@/features/chat/cliFailureText";
 import { aiFailureText } from "@/features/profile-egress/profileEgressAiStop";
 import i18next from "@/lib/i18n";
 import { rootCause } from "@/lib/debugLog";
@@ -26,6 +27,13 @@ export function turnFailure(error: unknown) {
     kind: classifyError(error),
     msg: error instanceof Error ? error.message : String(error),
   };
+}
+
+export function chatFailure(error: unknown) {
+  const { kind, msg } = turnFailure(error);
+  if (kind === "context") return { msg, fixed: null, kind };
+  const fixed = cliFailureText(msg);
+  return { msg, fixed, kind: fixed ? null : kind };
 }
 
 export function classifyError(

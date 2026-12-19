@@ -11,6 +11,8 @@ import {
   type AbSurface,
 } from "./abHarness";
 import { createAbRun, setAbRunChosen, type AbRunSlotRecord } from "./api";
+import { cliFailureText } from "@/features/chat/cliFailureText";
+import "@/features/chat/cliFailureTranslations";
 import { useAiSettingsStore } from "@/features/chat/store";
 
 export function currentAbSettingsAuthority(): string | null {
@@ -233,6 +235,9 @@ export function useAbComparison({
         > = {};
         const results: Record<string, AbRunResult | null> = {};
         slots.forEach((slot, i) => {
+          const result = out[i].result;
+          const error = !result.ok && cliFailureText(result.error);
+          if (error) out[i].result = { ok: false, error };
           byId[slot.id] = {
             config: slot.config,
             result: out[i].result,

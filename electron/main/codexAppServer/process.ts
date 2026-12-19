@@ -13,16 +13,18 @@ import {
   detectCliBinaryMain,
   type CliProcessRunner,
 } from "../cliAi.js";
+import { codexFeatureFlags } from "../codexFeatureFlags.js";
 import { prepareIsolatedCodexHome } from "./isolatedHome.js";
 import { mastraOriginalEnv } from "../mastraEnv.js";
 import type { JsonRpcWire } from "./jsonRpcConnection.js";
 
-const CODEX_APP_SERVER_ARGS = [
+const appServerArgs = (flags: string[]) => [
   "app-server",
   "--strict-config",
+  ...flags,
   "--listen",
   "stdio://",
-] as const;
+];
 const FORCE_KILL_AFTER_MS = 2_000;
 const DETECTOR_BARRIER_TIMEOUT_MARGIN_MS = 100;
 const MAX_STDERR_TAIL_BYTES = 64 * 1024;
@@ -59,6 +61,19 @@ function errorFrom(value: unknown): Error {
   return value instanceof Error ? value : new Error(String(value));
 }
 
+export class CodexExecutableChangedAfterFeatureListError extends Error {}
+
+const cleanupErrorsWithExecutableChange = new WeakSet<Error>();
+
+export function isCodexExecutableChangedAfterFeatureList(
+  cause: unknown,
+): boolean {
+  return (
+    cause instanceof CodexExecutableChangedAfterFeatureListError ||
+    (cause instanceof Error && cleanupErrorsWithExecutableChange.has(cause))
+  );
+}
+
 export class CodexAppServerTerminationUnconfirmedError extends Error {
   constructor(message: string, cause?: unknown) {
     super(message, cause === undefined ? undefined : { cause });
@@ -82,29 +97,34 @@ async function defaultHashFile(candidate: string): Promise<string | null> {
   });
 }
 
-async function defaultResolveExecutable(
-  suppliedRunner: CliProcessRunner | undefined,
-  barrierTimeoutMs: number,
+function defaultResolveExecutable(
+  runner: CliProcessRunner,
 ): Promise<string | null> {
-  const platform = process.platform;
-  const runner = suppliedRunner ?? createNodeCliProcessRunner(platform);
+  return detectCliBinaryMain("codex", {
+    runner,
+    platform: process.platform,
+    env: mastraOriginalEnv(),
+    homeDir: os.homedir(),
+    isFile: async (candidate) => {
+      try {
+        return (await stat(candidate)).isFile();
+      } catch {
+        return false;
+      }
+    },
+  });
+}
+
+async function runDetector<T>(
+  runner: CliProcessRunner,
+  barrierTimeoutMs: number,
+  detect: (runner: CliProcessRunner) => Promise<T>,
+): Promise<T> {
   let detectionFailed = false;
   let detectionFailure: unknown;
-  let detectionResult: string | null = null;
+  let detectionResult!: T;
   try {
-    detectionResult = await detectCliBinaryMain("codex", {
-      runner,
-      platform,
-      env: mastraOriginalEnv(),
-      homeDir: os.homedir(),
-      isFile: async (candidate) => {
-        try {
-          return (await stat(candidate)).isFile();
-        } catch {
-          return false;
-        }
-      },
-    });
+    detectionResult = await detect(runner);
   } catch (cause) {
     detectionFailed = true;
     detectionFailure = cause;
@@ -266,6 +286,7 @@ function defaultProcessTreeAlive(
 /** Main-only stdio process for `codex app-server --listen stdio://`. */
 export class CodexAppServerProcess implements JsonRpcWire {
   private child: ChildProcess | null = null;
+  private featureListRunner?: CliProcessRunner;
   private closed = false;
   private closeError: Error | undefined;
   private disposeRequested = false;
@@ -311,13 +332,22 @@ export class CodexAppServerProcess implements JsonRpcWire {
       this.options.platform,
     );
     this.ensureStartAllowed();
+    const withRunner = <T>(
+      detect: (runner: CliProcessRunner) => Promise<T>,
+    ) => {
+      const runner =
+        this.options.runner ??
+        createNodeCliProcessRunner(this.options.platform);
+      this.options.runner = undefined;
+      return runDetector(
+        runner,
+        this.options.forceKillAfterMs + DETECTOR_BARRIER_TIMEOUT_MARGIN_MS,
+        detect,
+      );
+    };
     const resolveExecutable =
       this.options.resolveExecutable ??
-      (() =>
-        defaultResolveExecutable(
-          this.options.runner,
-          this.options.forceKillAfterMs + DETECTOR_BARRIER_TIMEOUT_MARGIN_MS,
-        ));
+      (() => withRunner(defaultResolveExecutable));
     const candidate = configured ?? (await resolveExecutable());
     this.ensureStartAllowed();
     if (!candidate) throw new Error("Codex CLI executable was not found");
@@ -365,22 +395,40 @@ export class CodexAppServerProcess implements JsonRpcWire {
     // Authorization covers an executable identity, not merely a pathname.
     // Re-resolve and re-hash immediately before spawn so a symlink target or
     // file replaced while the confirmation dialog was open is rejected.
-    const spawnCanonical = await (this.options.realPath ?? realpath)(candidate);
-    if (spawnCanonical !== canonical || !(await isFile(spawnCanonical))) {
-      throw new Error("Codex CLI executable changed after authorization");
-    }
-    const spawnSha256 = await (this.options.hashFile ?? defaultHashFile)(
-      spawnCanonical,
+    const sameExecutable = async () =>
+      (await (this.options.realPath ?? realpath)(candidate)) === canonical &&
+      (await isFile(canonical)) &&
+      (await (this.options.hashFile ?? defaultHashFile)(canonical)) === sha256;
+    const changedMessage = "Codex CLI executable changed after authorization";
+    if (!(await sameExecutable())) throw new Error(changedMessage);
+    this.ensureStartAllowed();
+    const features = await withRunner(async (runner) => {
+      this.featureListRunner = runner;
+      try {
+        return await codexFeatureFlags(runner, canonical, isolatedCodexHome);
+      } finally {
+        this.featureListRunner = undefined;
+      }
+    }).then(
+      (flags) => ({ flags }),
+      (cause: unknown) => ({ cause }),
     );
-    if (!spawnSha256 || spawnSha256 !== sha256) {
-      throw new Error("Codex CLI executable changed after authorization");
+    const matches = await sameExecutable().catch(() => false);
+    if ("cause" in features) {
+      if (matches) throw features.cause;
+      const cause = errorFrom(features.cause);
+      cleanupErrorsWithExecutableChange.add(cause);
+      throw cause;
+    }
+    if (!matches) {
+      throw new CodexExecutableChangedAfterFeatureListError(changedMessage);
     }
     this.ensureStartAllowed();
 
     const spawn = this.options.spawn ?? crossSpawn;
     let child: ChildProcess;
     try {
-      child = spawn(canonical, [...CODEX_APP_SERVER_ARGS], {
+      child = spawn(canonical, appServerArgs(features.flags), {
         stdio: ["pipe", "pipe", "pipe"],
         shell: false,
         windowsHide: true,
@@ -487,6 +535,11 @@ export class CodexAppServerProcess implements JsonRpcWire {
     this.disposeRequested = true;
     if (this.closePromise) return this.closePromise;
     this.closePromise = (async () => {
+      try {
+        this.featureListRunner?.disposeAll?.();
+      } catch {
+        // 後始末と終了確認の結果は runDetector が返す。
+      }
       const child = this.child;
       if (!child) {
         this.closed = true;

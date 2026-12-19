@@ -243,6 +243,32 @@ describe("chat/cliApi", () => {
     },
   );
 
+  it.each(["CLI_CODEX_SETTINGS_UNSUPPORTED", "CLI_CODEX_SIGN_IN_REQUIRED"])(
+    "codex の起動時の監査 %#",
+    async (message) => {
+      const onError = vi.fn();
+      const stream = await startCliChatStream(
+        { cli: "codex", prompt: "hello" },
+        auditContext,
+        {
+          onTextDelta: vi.fn(),
+          onThinkingDelta: vi.fn(),
+          onDone: vi.fn(),
+          onError,
+        },
+      );
+      emit("cli:stream-error", { message });
+      await expect(stream.result).resolves.toMatchObject({
+        status: "failed",
+        message,
+      });
+      expect(onError).toHaveBeenCalledExactlyOnceWith(message);
+      expect(
+        vi.mocked(auditApi.failAiAuditExecution).mock.calls[0]?.[1],
+      ).toMatchObject({ error: { name: "CliRuntimeError", message } });
+    },
+  );
+
   it("invoke rejectもonErrorへ渡す", async () => {
     invokeMock.mockRejectedValueOnce(new Error("spawn failed"));
     const onError = vi.fn();

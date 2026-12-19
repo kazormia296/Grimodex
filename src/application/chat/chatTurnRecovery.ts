@@ -1,6 +1,7 @@
 import { advanceActiveLifecycleTransition } from "@/application/lifecycle/lifecycleTrace";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import type { ChatMessage } from "@/features/chat/chatTypes";
+import { cliFailureText } from "@/features/chat/cliFailureText";
 import { reserveChatMessageAdds } from "@/features/timelapse/captureChat";
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
@@ -363,8 +364,9 @@ export function createTurnRecovery(input: {
       return true;
     }
 
-    const failureMessage =
-      error instanceof Error ? error.message : String(error);
+    const message = error instanceof Error ? error.message : String(error);
+    const fixed = cliFailureText(message);
+    const failureMessage = fixed ?? message;
     const userMetadata =
       input.options?.mentionedSceneIds &&
       input.options.mentionedSceneIds.length > 0
@@ -427,8 +429,10 @@ export function createTurnRecovery(input: {
       );
     }
 
-    const kind = input.classifyError(error);
-    if (kind === "auth") {
+    const kind = fixed ? null : input.classifyError(error);
+    if (fixed) {
+      input.toast.error(fixed);
+    } else if (kind === "auth") {
       input.toast.error(input.i18next.t("chat.invalidApiKey"));
     } else if (kind === "rate_limit") {
       input.toast.warning(input.i18next.t("chat.rateLimited"));

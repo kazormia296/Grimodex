@@ -1,10 +1,22 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { open } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
+import * as chatLaunchDirectory from "./chatLaunchDirectory.js";
 import {
   buildCliInvocation,
   createCliAiManager,
@@ -17,6 +29,8 @@ import {
   type CliProcessRunner,
   type RunningCliProcess,
 } from "./cliAi.js";
+import * as isolatedHome from "./codexAppServer/isolatedHome.js";
+import { GRIMODEX_CODEX_CONFIG } from "./codexAppServer/isolatedHome.js";
 
 class FakeRunningProcess implements RunningCliProcess {
   readonly pid = 4242;
@@ -112,7 +126,12 @@ const fileStat = (
   ...extra,
 });
 
-function createHarness() {
+function createHarness(options: Parameters<typeof createCliAiManager>[1] = {}) {
+  const baseDir = mkdtempSync(path.join(os.tmpdir(), "grimodex-cli-"));
+  onTestFinished(() => rmSync(baseDir, { recursive: true, force: true }));
+  const source = path.join(baseDir, "source");
+  mkdirSync(source);
+  writeFileSync(path.join(source, "auth.json"), "{}");
   const events: EmittedEvent[] = [];
   const runner = new FakeRunner();
   const detectBinary = vi.fn(async (kind: string) => `/usr/local/bin/${kind}`);
@@ -127,11 +146,24 @@ function createHarness() {
       hashFile: stableHashFile,
       authorizeExecutable: async () => true,
       detectBinary,
+      chatLaunchBaseDir: baseDir,
+      env: { CODEX_HOME: source },
       forceKillAfterMs: 20,
+      ...options,
     },
   );
-  return { events, runner, detectBinary, manager };
+  return { events, runner, detectBinary, manager, baseDir, source };
 }
+
+const optionalFeatures = [
+  "view_image",
+  "apps",
+  "hooks",
+  "multi_agent",
+  "plugins",
+  "remote_plugin",
+  "skill_mcp_dependency_install",
+];
 
 describe("buildCliInvocation", () => {
   it("Claudeはpromptをargvへ載せずstdinへ渡し、全toolを無効化する", () => {
@@ -158,26 +190,45 @@ describe("buildCliInvocation", () => {
     ]);
   });
 
-  it("Codexはread-only sandbox、OpenCodeは全tool denyを固定する", () => {
-    expect(
-      buildCliInvocation("codex", "codex", {
-        model: "gpt-5",
-        prompt: "write?",
-      }),
-    ).toMatchObject({
-      executable: "codex",
-      args: [
+  it.each(["gpt-5", null])(
+    "Codex exec の起動の指定を App Server の隔離設定と照合する (model: %s)",
+    (model) => {
+      const disabled = ["shell_tool", "unified_exec"];
+      const spec = buildCliInvocation("codex", "codex", {
+        model,
+        prompt: "hello",
+      });
+      expect(spec.executable).toBe("codex");
+      expect(spec.args).toEqual([
         "exec",
         "--json",
         "--sandbox",
         "read-only",
-        "--model",
-        "gpt-5",
+        "--skip-git-repo-check",
+        "--ephemeral",
+        ...disabled.flatMap((name) => ["--disable", name]),
+        "-c",
+        "web_search=disabled",
+        "-c",
+        "analytics.enabled=false",
+        ...(model ? ["--model", model] : []),
         "-",
-      ],
-      input: "write?",
-    });
+      ]);
+      expect(spec.input).toBe("hello");
 
+      const features = GRIMODEX_CODEX_CONFIG.split("\n[features]\n")[1]
+        ?.split("\n[")[0]
+        .split("\n");
+      for (const name of [...disabled, ...optionalFeatures]) {
+        if (name !== "view_image")
+          expect(features).toContain(`${name} = false`);
+      }
+      expect(GRIMODEX_CODEX_CONFIG).not.toContain("view_image");
+      expect(GRIMODEX_CODEX_CONFIG).toContain('web_search = "disabled"');
+    },
+  );
+
+  it("OpenCodeは全tool denyを固定する", () => {
     const opencode = buildCliInvocation("opencode", "opencode", {
       model: null,
       prompt: "hello",
@@ -216,9 +267,836 @@ describe("buildCliInvocation", () => {
   });
 });
 
+describe("Codex exec の版ごとの起動の指定", () => {
+  const request = {
+    streamId: "codex-stream",
+    payload: { cli: "codex", model: "gpt-5", prompt: "hello" },
+  };
+  const executable = "/usr/local/bin/codex";
+  const config = [
+    "-c",
+    "project_doc_max_bytes=0",
+    "-c",
+    "developer_instructions=",
+    "-c",
+    "notify=[]",
+    "-c",
+    "skills.include_instructions=false",
+  ];
+  const listed = optionalFeatures
+    .map((name) => `${name} stable true`)
+    .join("\n");
+
+  it.each([
+    { label: "全件", stdout: listed, names: optionalFeatures },
+    {
+      label: "一部",
+      stdout: [
+        "  hooks\tremoved false  ",
+        "apps deprecated true",
+        "apps stable false",
+        "remote_plugin under development false",
+        "other stable true",
+        "plugins_extra stable true",
+        "plugins stable",
+      ].join("\r\n"),
+      names: ["apps", "hooks", "remote_plugin"],
+    },
+    { label: "再取得", stdout: listed, names: optionalFeatures },
+    { label: "exit 1", stdout: listed, names: [] },
+    { label: "throw", stdout: listed, names: [] },
+    { label: "時間切れ", stdout: listed, names: [] },
+    { label: "出力上限", stdout: listed, names: [] },
+  ])("機能一覧: $label", async ({ label, stdout, names }) => {
+    const { manager, runner, baseDir } = createHarness();
+    const run = vi.spyOn(runner, "run");
+    runner.runResult.stdout = stdout;
+    runner.runResult.stderr = "view_image stable true";
+    if (label === "再取得") {
+      run.mockResolvedValueOnce({
+        ...runner.runResult,
+        exitCode: 1,
+        stdout: "",
+      });
+    }
+    if (label === "exit 1") runner.runResult.exitCode = 1;
+    if (label === "throw") {
+      run.mockImplementationOnce(() => {
+        throw new Error("spawn failed");
+      });
+    }
+    if (label === "時間切れ") {
+      run.mockRejectedValueOnce(
+        new Error("CLI command timed out after 8000ms"),
+      );
+    }
+    if (label === "出力上限") {
+      run.mockRejectedValueOnce(new Error("CLI command output exceeds limit"));
+    }
+    runner.nextRunning.finish();
+    await manager.handlers.send_cli_chat_stream(request);
+    const probes = [["features", "list", ...config]];
+    if (label === "再取得" || label === "exit 1")
+      probes.push(["features", "list"]);
+    const cwd = path.join(baseDir, "cli-chat-cwd");
+    const codexHome = path.join(baseDir, "codex-app-server");
+    expect(run.mock.calls).toStrictEqual(
+      probes.map((args) => [
+        { kind: "codex", executable, args, cwd, codexHome },
+        { timeoutMs: 8_000, maxOutputBytes: 64 * 1024 },
+      ]),
+    );
+    expect(runner.startCalls).toEqual([
+      {
+        kind: "codex",
+        executable,
+        cwd,
+        codexHome,
+        input: "hello",
+        args: [
+          "exec",
+          "--json",
+          "--sandbox",
+          "read-only",
+          "--skip-git-repo-check",
+          "--ephemeral",
+          "--disable",
+          "shell_tool",
+          "--disable",
+          "unified_exec",
+          "-c",
+          "web_search=disabled",
+          "-c",
+          "analytics.enabled=false",
+          ...(label === "全件" || label === "一部" ? config : []),
+          ...names.flatMap((name) => ["--disable", name]),
+          "--model",
+          "gpt-5",
+          "-",
+        ],
+      },
+    ]);
+  });
+
+  it("開始ごとにその時点の承認済みの版で一覧を取得する", async () => {
+    const hashFile = vi.fn(stableHashFile).mockResolvedValueOnce("initial");
+    const authorizeExecutable = vi.fn(async () => true);
+    const { manager, runner } = createHarness({
+      hashFile,
+      authorizeExecutable,
+    });
+    for (const stdout of [listed, ""]) {
+      runner.runResult.stdout = stdout;
+      runner.nextRunning = new FakeRunningProcess();
+      runner.nextRunning.finish();
+      await manager.handlers.send_cli_chat_stream(request);
+    }
+    expect(authorizeExecutable).toHaveBeenCalledTimes(2);
+    expect(runner.runCalls.map(({ spec }) => spec.args)).toEqual([
+      ["features", "list", ...config],
+      ["features", "list", ...config],
+    ]);
+    expect(runner.startCalls[0].args).toContain("plugins");
+    expect(runner.startCalls[1].args).not.toContain("plugins");
+    expect(runner.startCalls[1].args).toContain("developer_instructions=");
+  });
+
+  it.each([
+    "未指定",
+    "リンク",
+    "作成失敗",
+    ...(process.getuid ? ["モード"] : []),
+  ])("起動場所の確認: %s", async (kind) => {
+    const { manager, runner, events, baseDir } = createHarness(
+      kind === "未指定" ? { chatLaunchBaseDir: undefined } : {},
+    );
+    const cwd = path.join(baseDir, "cli-chat-cwd");
+    if (kind === "リンク") {
+      const target = path.join(baseDir, "target");
+      mkdirSync(target, { mode: 0o700 });
+      symlinkSync(target, cwd, "junction");
+    } else if (kind === "作成失敗") {
+      writeFileSync(cwd, "data");
+    } else if (kind === "モード") {
+      mkdirSync(cwd, { mode: 0o700 });
+      chmodSync(cwd, 0o720);
+    }
+    runner.nextRunning.finish();
+    const message = "Failed to spawn CLI: Chat launch directory unavailable";
+    await expect(
+      manager.handlers.send_cli_chat_stream(request),
+    ).rejects.toThrow(message);
+    expect(runner.runCalls).toHaveLength(0);
+    expect(runner.startCalls).toHaveLength(0);
+    expect(events).toEqual([
+      {
+        channel: "cli:stream-error",
+        payload: { streamId: request.streamId, message },
+      },
+    ]);
+  });
+
+  it("起動場所の確認: ファイル", async () => {
+    const { manager, runner, events, baseDir } = createHarness();
+    const cwd = path.join(baseDir, "cli-chat-cwd");
+    mkdirSync(cwd, { mode: 0o700 });
+    writeFileSync(path.join(cwd, "sample.txt"), "data");
+    runner.nextRunning.finish();
+    await manager.handlers.send_cli_chat_stream(request);
+    expect(runner.startCalls.map((spec) => spec.cwd)).toEqual([cwd]);
+    expect(events).toMatchObject([
+      {
+        channel: "cli:stream-done",
+        payload: { streamId: request.streamId, stop_reason: "end_turn" },
+      },
+    ]);
+    expect(readdirSync(cwd)).toEqual([]);
+    const dirs = readdirSync(baseDir).filter((name) =>
+      name.startsWith("cli-chat-cwd.prev-"),
+    );
+    expect(dirs).toHaveLength(1);
+    expect(
+      readFileSync(path.join(baseDir, dirs[0], "sample.txt"), "utf8"),
+    ).toBe("data");
+  });
+
+  it("ファイル管理の通常のファイルがある場所で起動する", async () => {
+    const { manager, runner, baseDir } = createHarness();
+    const cwd = path.join(baseDir, "cli-chat-cwd");
+    mkdirSync(cwd, { mode: 0o700 });
+    for (const name of [".DS_Store", "desktop.ini", "Thumbs.db"]) {
+      writeFileSync(path.join(cwd, name), "data");
+    }
+    runner.nextRunning.finish();
+    await manager.handlers.send_cli_chat_stream(request);
+    expect(runner.startCalls.map((spec) => spec.cwd)).toEqual([cwd]);
+    expect(readdirSync(baseDir).sort()).toEqual([
+      "cli-chat-cwd",
+      "codex-app-server",
+      "source",
+    ]);
+    writeFileSync(path.join(cwd, "sample.txt"), "data");
+    runner.nextRunning = new FakeRunningProcess();
+    runner.nextRunning.finish();
+    await manager.handlers.send_cli_chat_stream(request);
+    expect(runner.startCalls.map((spec) => spec.cwd)).toEqual([cwd, cwd]);
+    expect(readdirSync(cwd)).toEqual([]);
+  });
+
+  const stopCases = [
+    "一覧取得",
+    "再取得前",
+    "再取得の確認",
+    "起動場所の準備",
+    "home の準備",
+  ].flatMap((phase) =>
+    ["中止", "期限", "終了"].map((stop) => ({ phase, stop })),
+  );
+  it.each(stopCases)(
+    "$phase: $stop で会話のプロセスを起動しない",
+    async ({ phase, stop }) => {
+      vi.useFakeTimers();
+      try {
+        const hashFile = vi.fn(stableHashFile);
+        const { manager, runner, events } = createHarness({
+          streamTimeoutMs: 20,
+          hashFile,
+        });
+        let abort: Promise<unknown> | undefined;
+        const stopNow = () => {
+          if (stop === "中止")
+            abort = manager.handlers.abort_cli_chat_stream(request);
+          if (stop === "期限") vi.advanceTimersByTime(20);
+          if (stop === "終了") manager.disposeAll();
+        };
+        const run = vi.spyOn(runner, "run");
+        if (phase === "起動場所の準備") {
+          const prepare = vi
+            .spyOn(chatLaunchDirectory, "prepareChatLaunchDirectory")
+            .mockImplementationOnce(async (base) => {
+              stopNow();
+              return path.join(base, "cli-chat-cwd");
+            });
+          onTestFinished(() => prepare.mockRestore());
+        } else if (phase === "home の準備") {
+          const prepareHome = isolatedHome.prepareIsolatedCodexHome;
+          const prepare = vi
+            .spyOn(isolatedHome, "prepareIsolatedCodexHome")
+            .mockImplementationOnce(async (options) => {
+              stopNow();
+              return prepareHome(options);
+            });
+          onTestFinished(() => prepare.mockRestore());
+        } else if (phase === "再取得の確認") {
+          run.mockImplementationOnce(async () => {
+            hashFile.mockImplementationOnce(async () => {
+              stopNow();
+              return stableHashFile();
+            });
+            return { ...runner.runResult, exitCode: 1 };
+          });
+        } else {
+          run.mockImplementationOnce(async () => {
+            stopNow();
+            return {
+              ...runner.runResult,
+              exitCode: phase === "再取得前" ? 1 : 0,
+            };
+          });
+        }
+        runner.nextRunning.finish();
+        const send = manager.handlers.send_cli_chat_stream(request);
+        if (stop === "中止") {
+          await expect(send).resolves.toBeNull();
+          expect(runner.startCalls).toHaveLength(0);
+          await expect(abort).resolves.toMatchObject({
+            transportTerminationObserved: true,
+          });
+          expect(events).toMatchObject([
+            { payload: { stop_reason: "stopped" } },
+          ]);
+        } else {
+          await expect(send).rejects.toThrow(
+            stop === "期限" ? /timed out/ : /disposed/,
+          );
+        }
+        if (phase.endsWith("準備")) {
+          expect(run).not.toHaveBeenCalled();
+        } else {
+          expect(run).toHaveBeenCalledOnce();
+          expect(run.mock.calls[0][0].args).toEqual([
+            "features",
+            "list",
+            ...config,
+          ]);
+        }
+        expect(runner.startCalls).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["一覧取得", "承認"])(
+    "%s中に受け付けた中止の指定を stream ごとに持つ",
+    async (phase) => {
+      let resume!: () => void;
+      const pause = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resume = resolve;
+          }),
+      );
+      const { manager, runner, events } = createHarness({
+        authorizeExecutable: async () => {
+          if (phase === "承認") await pause();
+          return true;
+        },
+      });
+      if (phase === "一覧取得") {
+        vi.spyOn(runner, "run").mockImplementationOnce(async () => {
+          await pause();
+          return runner.runResult;
+        });
+      }
+      runner.nextRunning.finish();
+      const { send_cli_chat_stream, abort_cli_chat_stream } = manager.handlers;
+      const send = send_cli_chat_stream(request);
+      await vi.waitFor(() => expect(pause).toHaveBeenCalledOnce());
+      const abort = abort_cli_chat_stream({ streamId: request.streamId });
+      for (let i = 0; i < 256; i++) {
+        await abort_cli_chat_stream({ streamId: `other-${i}` });
+      }
+      resume();
+
+      await expect(send).resolves.toBeNull();
+      await expect(abort).resolves.toEqual({
+        abortCommandAcknowledged: true,
+        transportTerminationObserved: true,
+      });
+      expect(runner.startCalls).toHaveLength(0);
+      expect(events).toMatchObject([
+        {
+          channel: "cli:stream-done",
+          payload: { streamId: request.streamId, stop_reason: "stopped" },
+        },
+      ]);
+
+      await expect(send_cli_chat_stream(request)).resolves.toBeNull();
+      expect(runner.startCalls).toHaveLength(1);
+      expect(events[1]).toMatchObject({
+        channel: "cli:stream-done",
+        payload: { streamId: request.streamId, stop_reason: "end_turn" },
+      });
+    },
+  );
+
+  it.each([
+    { nth: 1, exitCode: 0 },
+    { nth: 1, exitCode: 1 },
+    { nth: 2, exitCode: 0 },
+  ])("一覧取得の$nth 回目の版の変更: $exitCode", async ({ nth, exitCode }) => {
+    const fake = fakeExecutableFile({ sha256: "first", stat: fileStat(1n) });
+    const authorizeExecutable = vi.fn(async () => true);
+    const { manager, runner } = createHarness({ ...fake, authorizeExecutable });
+    const run = vi.spyOn(runner, "run");
+    if (nth === 2)
+      run.mockResolvedValueOnce({ ...runner.runResult, exitCode: 1 });
+    run.mockImplementationOnce(async () => {
+      fake.file.sha256 = "second";
+      fake.file.stat = fileStat(2n);
+      return { ...runner.runResult, exitCode };
+    });
+    runner.nextRunning.finish();
+    await expect(
+      manager.handlers.send_cli_chat_stream(request),
+    ).rejects.toThrow("CLI executable changed after authorization");
+    expect(run).toHaveBeenCalledTimes(nth);
+    expect(authorizeExecutable).toHaveBeenCalledOnce();
+    expect(runner.startCalls).toHaveLength(0);
+  });
+
+  it.each([false, true])(
+    "承認されなければ一覧も取得しない (初回承認: %s)",
+    async (initial) => {
+      const { manager, runner } = createHarness({
+        hashFile: vi.fn(stableHashFile).mockResolvedValueOnce("initial"),
+        authorizeExecutable: vi
+          .fn(async () => false)
+          .mockResolvedValueOnce(initial),
+      });
+      runner.nextRunning.finish();
+      await expect(
+        manager.handlers.send_cli_chat_stream(request),
+      ).rejects.toThrow(/not authorized/);
+      expect(runner.runCalls).toHaveLength(0);
+      expect(runner.startCalls).toHaveLength(0);
+    },
+  );
+});
+
+describe("Codex exec の会話の home", () => {
+  const request = {
+    streamId: "chat-home",
+    payload: { cli: "codex", prompt: "hello" },
+  };
+  const unavailable = "Failed to spawn CLI: Chat launch directory unavailable";
+  const unsupported = "CLI_CODEX_SETTINGS_UNSUPPORTED";
+  const settings = `model = "gpt-5.1"\nmodel_reasoning_effort = 'high'`;
+
+  async function expectUnavailable(
+    harness: ReturnType<typeof createHarness>,
+    message: string,
+  ) {
+    const { manager, events, runner } = harness;
+    runner.nextRunning.finish();
+    await expect(
+      manager.handlers.send_cli_chat_stream(request),
+    ).rejects.toMatchObject({ message });
+    expect(runner.runCalls).toHaveLength(0);
+    expect(runner.startCalls).toHaveLength(0);
+    expect(events).toEqual([
+      {
+        channel: "cli:stream-error",
+        payload: { streamId: request.streamId, message },
+      },
+    ]);
+  }
+
+  it("起動ごとに home のファイルを用意する", async () => {
+    const { manager, runner, baseDir, source } = createHarness();
+    const home = path.join(baseDir, "codex-app-server");
+    writeFileSync(path.join(source, "config.toml"), settings);
+    const start = runner.start.bind(runner);
+    for (const auth of ["{}", '{"v":2}']) {
+      writeFileSync(path.join(source, "auth.json"), auth);
+      vi.spyOn(runner, "start").mockImplementationOnce((spec) => {
+        expect(spec.codexHome).toBe(home);
+        expect(readFileSync(path.join(home, "config.toml"), "utf8")).toBe(
+          GRIMODEX_CODEX_CONFIG,
+        );
+        expect(readFileSync(path.join(home, "auth.json"), "utf8")).toBe(auth);
+        return start(spec);
+      });
+      runner.nextRunning = new FakeRunningProcess();
+      runner.nextRunning.finish();
+      await manager.handlers.send_cli_chat_stream(request);
+      expect(readFileSync(path.join(source, "config.toml"), "utf8")).toBe(
+        settings,
+      );
+    }
+    expect(runner.startCalls).toHaveLength(2);
+  });
+
+  it.each([
+    "auth なし",
+    "auth サイズ",
+    "auth 保存",
+    "home の作成",
+    "config サイズ",
+    "config ディレクトリ",
+    "config 文字コード",
+    "managed",
+    ...(process.platform === "win32" ? [] : ["auth リンク", "config リンク"]),
+  ])("ファイルの確認: %s", async (kind) => {
+    const h = createHarness({
+      platform: kind === "managed" ? "win32" : "linux",
+    });
+    const home = path.join(h.baseDir, "codex-app-server");
+    const auth = path.join(h.source, "auth.json");
+    const config = path.join(h.source, "config.toml");
+    if (kind === "auth なし") {
+      mkdirSync(home);
+      writeFileSync(path.join(home, "auth.json"), "{}");
+      rmSync(auth);
+    }
+    if (kind === "auth サイズ")
+      writeFileSync(auth, Buffer.alloc(4 * 1024 * 1024 + 1));
+    if (kind === "auth リンク") {
+      rmSync(auth);
+      writeFileSync(config, "");
+      symlinkSync(config, auth);
+    }
+    if (kind === "auth 保存")
+      mkdirSync(path.join(home, "auth.json"), { recursive: true });
+    if (kind === "home の作成") writeFileSync(home, "");
+    if (kind === "config サイズ")
+      writeFileSync(config, "#" + "a".repeat(1024 * 1024));
+    if (kind === "config ディレクトリ") mkdirSync(config);
+    if (kind === "config 文字コード")
+      writeFileSync(config, Buffer.from([35, 255]));
+    if (kind === "config リンク") symlinkSync(config, config);
+    if (kind === "managed")
+      writeFileSync(path.join(h.source, "managed_config.toml"), "");
+    const message =
+      kind === "auth なし"
+        ? "CLI_CODEX_SIGN_IN_REQUIRED"
+        : kind.startsWith("config") || kind === "managed"
+          ? unsupported
+          : unavailable;
+    await expectUnavailable(h, message);
+  });
+
+  it("ファイルの確認: 読み取り", async () => {
+    const h = createHarness();
+    const file = path.join(h.source, "config.toml");
+    writeFileSync(file, settings);
+    const handle = await open(file);
+    await handle.close();
+    const read = vi
+      .spyOn(Object.getPrototypeOf(handle), "read")
+      .mockResolvedValueOnce({ bytesRead: 0 });
+    onTestFinished(() => read.mockRestore());
+    await expectUnavailable(h, unsupported);
+    expect(read).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    'model_provider = "local"',
+    "model_provider = 1",
+    'openai_base_url = "x"',
+    'chatgpt_base_url = "x"',
+    'cli_auth_credentials_store = "keyring"',
+    'cli_auth_credentials_store = "auto"',
+    'cli_auth_credentials_store = "ephemeral"',
+    '"model_provider" = "local"',
+    "'openai_base_url' = 'x'",
+    '"chatgpt_base_url" = "x"',
+    "'cli_auth_credentials_store' = 'auto'",
+    '[profiles.p]\nmodel_provider = "local"',
+    '[profiles."p.q"]\nopenai_base_url = "x"',
+    'profile = "a"\n[profiles.a]\n[profiles.p]\nchatgpt_base_url = "x"',
+    "[profiles.'p'.settings]\ncli_auth_credentials_store = 'auto'",
+    'profiles.p.model_provider = "local"',
+    '[profiles]\n"p" . model_provider = 1',
+    '[profiles.p]\na.openai_base_url = "x"',
+    'profiles = { p = { model = "x" } }',
+    'profiles.p = { model = "x" }',
+    '[profiles]\np = { model = "x" }',
+    'profile = "p"\n[profiles.other]',
+    "profile = 1",
+    "[model_providers.openai]",
+    'model_providers.openai.name = "x"',
+    '[model_providers]\n"openai" = {}',
+    'model_providers = { x = {}, "openai" = {name = "x"} }',
+    'model_providers = { openai.name = "x" }',
+    "model_reasoning_effort = 1",
+    'model_reasoning_effort = ""',
+    'model_reasoning_effort = "High"',
+    `model_reasoning_effort = "${"a".repeat(33)}"`,
+    "model = false",
+    'model = ""',
+    'model = "-x"',
+    'model = "x y"',
+    `model = "${"a".repeat(129)}"`,
+    'x = "a',
+    "x = '''a",
+    'x = [1, "x"',
+    "x = { a = 2",
+    "x = [1, 2}",
+    'x = "v" tail',
+    "[x]\nother",
+    "[x\na = 1",
+    "x = # a",
+    'x = 1\n"x" = 2',
+    "[x]\na = 1\n[x]\na = 2",
+    "x.y = 1\n[x]\ny = 2",
+    '"mo\\u0064el" = "x"',
+    '[profiles."p\\u0031"]',
+  ])("config の確認 %#", async (text) => {
+    const h = createHarness();
+    writeFileSync(path.join(h.source, "config.toml"), text);
+    await expectUnavailable(h, unsupported);
+    expect(h.detectBinary).not.toHaveBeenCalled();
+    expect(readdirSync(h.baseDir)).toEqual(["source"]);
+  });
+
+  it.each([
+    undefined,
+    'model_provider = "openai"\ncli_auth_credentials_store = "file"',
+    '[model_providers.x]\nname = "x"',
+    'model_providers.x.name = "x"',
+    'model_providers = { x = { name = "openai" } }',
+    '[other]\nopenai_base_url = "x"\nmodel = "x"\nmodel_reasoning_effort = "low"',
+    'profile = "p"\n[profiles.p]\nmodel = "x"\nmodel_provider = "openai"',
+    'profile = "p"\nprofiles.p.model = "x"',
+    'profile = "p"\n[profiles]\np.model = "x"',
+    'x = """\nmodel = "x"\nopenai_base_url = "x"\n"""',
+    `x = [\n'''\nmodel = "x"\n''',\n{model = "x"}\n]`,
+  ])("既定の指定 %#", async (text) => {
+    const { source, manager, runner } = createHarness();
+    if (text) writeFileSync(path.join(source, "config.toml"), text);
+    runner.nextRunning.finish();
+    await manager.handlers.send_cli_chat_stream(request);
+    const { args } = runner.startCalls[0];
+    expect(args).not.toContain("--model");
+    expect(args.some((arg) => arg.startsWith("model_reasoning_effort="))).toBe(
+      false,
+    );
+  });
+
+  it.each([
+    { text: settings },
+    { text: settings, model: "app" },
+    { text: settings.replace("gpt-5.1", "-x"), model: "app" },
+    { text: settings, retry: true },
+    { text: settings, error: true },
+    ...(process.platform === "win32" ? [] : [{ text: settings, link: true }]),
+    {
+      text: `\uFEFF  "model" = 'gpt-5.1' # a\r\n# b\r\n 'model_reasoning_effort' = "high"\r\n[x]`,
+    },
+    {
+      text: `a = [\n  1, # ]\n [2], { b = "#" },\n]\nc = '''\n[table]\n'''\n${settings}`,
+    },
+    { text: `a = """\n[table]\n"""\nb = {\n a = ["}"]\n}\n${settings}` },
+    {
+      text: `bool = true\nn = 1\nd = 1.5\nwhen = 1979-05-27 07:32:00Z\nlist = [1,2]\na.b = { k = 1 }\n${settings}\n[[items]]\na = 1\n[[items]]\na = 2\n[mcp_servers.x]\nenv = { A = "#" }`,
+    },
+  ])("model と強さ %#", async ({ text, model, retry, error, link }) => {
+    const { source, manager, runner } = createHarness();
+    const config = path.join(source, "config.toml");
+    if (link) symlinkSync(path.join(source, "sample.toml"), config);
+    writeFileSync(config, text);
+    if (retry)
+      vi.spyOn(runner, "run").mockResolvedValueOnce({
+        ...runner.runResult,
+        exitCode: 1,
+      });
+    if (error) vi.spyOn(runner, "run").mockRejectedValueOnce(new Error());
+    runner.nextRunning.finish();
+    await manager.handlers.send_cli_chat_stream({
+      ...request,
+      payload: { ...request.payload, model },
+    });
+    const { args } = runner.startCalls[0];
+    expect(args.slice(-5)).toEqual([
+      "-c",
+      "model_reasoning_effort=high",
+      "--model",
+      model ?? "gpt-5.1",
+      "-",
+    ]);
+  });
+
+  function fixtureRoot(): string {
+    const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-cli-home-"));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    return root;
+  }
+
+  it.each([
+    { name: "codex-app-server", present: true },
+    { name: "codex-app-server", present: false },
+    { name: "cli-chat-cwd", present: true },
+    { name: "cli-chat-cwd", present: false },
+  ])(
+    "CODEX_HOME が $name の別名なら config.toml を変えない（既存: $present）",
+    async ({ name, present }) => {
+      const root = fixtureRoot();
+      const home = path.join(root, name);
+      const alias = path.join(root, name.toUpperCase());
+      mkdirSync(home);
+      if (!existsSync(alias)) symlinkSync(home, alias, "junction");
+      const config = path.join(alias, "config.toml");
+      if (present) writeFileSync(config, settings);
+      const h = createHarness({
+        chatLaunchBaseDir: root,
+        env: { CODEX_HOME: alias + path.sep },
+      });
+      await expectUnavailable(h, unavailable);
+      if (present) expect(readFileSync(config, "utf8")).toBe(settings);
+      else expect(readdirSync(alias)).toEqual([]);
+    },
+  );
+
+  it.skipIf(process.platform === "win32").each([
+    ["cli-chat-cwd", "config.toml"],
+    ["codex-app-server", "config.toml"],
+    ["codex-app-server", "auth.json"],
+  ])("利用者の config.toml のリンク先 %s/%s を保つ", async (dir, file) => {
+    const h = createHarness();
+    const internal = path.join(h.baseDir, dir);
+    mkdirSync(internal);
+    const config = path.join(h.source, "config.toml");
+    symlinkSync(path.join(internal, file), config);
+    writeFileSync(config, settings);
+    h.runner.nextRunning.finish();
+    await expect
+      .soft(h.manager.handlers.send_cli_chat_stream(request))
+      .rejects.toMatchObject({ message: unavailable });
+    expect(readFileSync(config, "utf8")).toBe(settings);
+    expect(h.runner.runCalls).toHaveLength(0);
+    expect(h.runner.startCalls).toHaveLength(0);
+  });
+
+  it("起動の home の準備の確認 1", async () => {
+    const root = fixtureRoot();
+    const dirA = path.join(root, "dir-a");
+    const userHome = path.join(dirA, "codex-app-server");
+    mkdirSync(userHome, { recursive: true });
+    writeFileSync(path.join(userHome, "config.toml"), settings);
+    writeFileSync(path.join(userHome, "auth.json"), "{}");
+    symlinkSync(dirA, path.join(root, "dir-b"), "junction");
+    const h = createHarness({
+      chatLaunchBaseDir: path.join(root, "dir-b"),
+      env: { CODEX_HOME: userHome },
+    });
+    await expectUnavailable(h, unavailable);
+    expect(readFileSync(path.join(userHome, "config.toml"), "utf8")).toBe(
+      settings,
+    );
+    expect(readFileSync(path.join(userHome, "auth.json"), "utf8")).toBe("{}");
+    expect(readdirSync(dirA)).toEqual(["codex-app-server"]);
+  });
+
+  it("起動の home の準備の確認 2", async () => {
+    const root = fixtureRoot();
+    const userHome = path.join(root, "user-codex");
+    mkdirSync(userHome);
+    writeFileSync(path.join(userHome, "config.toml"), settings);
+    writeFileSync(path.join(userHome, "auth.json"), "{}");
+    symlinkSync(userHome, path.join(root, "dir-b"), "junction");
+    const h = createHarness({
+      chatLaunchBaseDir: path.join(root, "dir-b", "work"),
+      env: { CODEX_HOME: userHome },
+    });
+    await expectUnavailable(h, unavailable);
+    expect(readdirSync(userHome).sort()).toEqual(["auth.json", "config.toml"]);
+  });
+
+  it("起動の home の準備の確認 3", async () => {
+    const root = fixtureRoot();
+    const dirA = path.join(root, "dir-a");
+    const userHome = path.join(dirA, "work", "cli-chat-cwd");
+    mkdirSync(userHome, { recursive: true });
+    writeFileSync(path.join(userHome, "config.toml"), settings);
+    writeFileSync(path.join(userHome, "auth.json"), "{}");
+    symlinkSync(dirA, path.join(root, "dir-b"), "junction");
+    const h = createHarness({
+      chatLaunchBaseDir: path.join(root, "dir-b", "work"),
+      env: { CODEX_HOME: userHome },
+    });
+    await expectUnavailable(h, unavailable);
+    expect(readdirSync(path.join(dirA, "work"))).toEqual(["cli-chat-cwd"]);
+    expect(readdirSync(userHome).sort()).toEqual(["auth.json", "config.toml"]);
+  });
+
+  it.each([
+    { bytes: 1024 * 1024, launches: true },
+    { bytes: 1024 * 1024 + 1, launches: false },
+  ])("起動の home の準備の確認 4-%#", async ({ bytes, launches }) => {
+    const h = createHarness();
+    writeFileSync(path.join(h.source, "auth.json"), Buffer.alloc(bytes));
+    if (!launches) {
+      await expectUnavailable(h, unavailable);
+      return;
+    }
+    h.runner.nextRunning.finish();
+    await h.manager.handlers.send_cli_chat_stream(request);
+    expect(h.runner.startCalls).toHaveLength(1);
+    expect(
+      readFileSync(path.join(h.baseDir, "codex-app-server", "auth.json"))
+        .byteLength,
+    ).toBe(bytes);
+  });
+
+  it("起動の home の準備の確認 5", async () => {
+    const root = fixtureRoot();
+    const userHome = path.join(root, "dir-a");
+    mkdirSync(userHome);
+    writeFileSync(path.join(userHome, "config.toml"), settings);
+    writeFileSync(path.join(userHome, "auth.json"), "{}");
+    symlinkSync(userHome, path.join(root, "dir-b"), "junction");
+    const h = createHarness({
+      env: { CODEX_HOME: path.join(root, "dir-b") },
+    });
+    h.runner.nextRunning.finish();
+    await h.manager.handlers.send_cli_chat_stream(request);
+    expect(h.runner.startCalls.map((spec) => spec.cwd)).toEqual([
+      path.join(h.baseDir, "cli-chat-cwd"),
+    ]);
+    expect(readdirSync(userHome).sort()).toEqual(["auth.json", "config.toml"]);
+  });
+});
+
 describe("CliAiManager", () => {
   beforeEach(() => {
     vi.useRealTimers();
+  });
+
+  it.each(["claude", "opencode"] as const)(
+    "%s の会話の起動の指定",
+    async (cli) => {
+      const { manager, runner } = createHarness({
+        chatLaunchBaseDir: undefined,
+      });
+      runner.nextRunning.finish();
+      await manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli, prompt: "hello" },
+      });
+      expect(runner.runCalls).toHaveLength(0);
+      expect(runner.startCalls).toStrictEqual([
+        buildCliInvocation(cli, `/usr/local/bin/${cli}`, { prompt: "hello" }),
+      ]);
+      expect(runner.startCalls[0].cwd).toBeUndefined();
+    },
+  );
+
+  it("Codex の接続確認とモデル一覧の起動の指定", async () => {
+    const { manager, runner } = createHarness();
+    const executable = "/usr/local/bin/codex";
+    await manager.handlers.test_cli_connection({ binaryPath: executable });
+    runner.runResult.stdout = '{"models":[]}';
+    await manager.handlers.list_cli_models({
+      cli: "codex",
+      binaryPath: executable,
+    });
+    expect(runner.runCalls.map(({ spec }) => spec)).toStrictEqual([
+      { executable, args: ["--version"] },
+      { executable, kind: "codex", args: ["debug", "models", "--bundled"] },
+    ]);
+    expect(runner.startCalls).toHaveLength(0);
   });
 
   it("detectは厳格なCliKindだけを受け、見つからなければnull", async () => {
@@ -1912,6 +2790,54 @@ describe("CliAiManager", () => {
 });
 
 describe("createNodeCliProcessRunner", () => {
+  it("Codex の run と start で home を指定する", async () => {
+    const runner = createNodeCliProcessRunner();
+    const cwd = process.cwd();
+    const codexHome = path.join(cwd, "codex-app-server");
+    vi.stubEnv("CODEX_HOME", path.join(cwd, "source"));
+    try {
+      const spec: CliCommandSpec = {
+        kind: "codex",
+        executable: process.execPath,
+        args: [
+          "-e",
+          "if (process.env.CODEX_HOME !== process.argv[1]) process.exitCode = 1",
+          codexHome,
+        ],
+        codexHome,
+        cwd,
+      };
+      const result = await runner.run(spec, {
+        timeoutMs: 2_000,
+        maxOutputBytes: 1024,
+      });
+      expect(result.exitCode).toBe(0);
+      expect((await runner.start(spec).completion).exitCode).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+      runner.disposeAll?.();
+    }
+  });
+
+  it("一覧取得以外の指定では CODEX_HOME を上書きしない", async () => {
+    const runner = createNodeCliProcessRunner();
+    const cwd = process.cwd();
+    const result = await runner.run(
+      {
+        kind: "codex",
+        executable: process.execPath,
+        args: [
+          "-e",
+          "if (process.env.CODEX_HOME === process.cwd()) process.exitCode = 1",
+        ],
+        cwd,
+        env: { CODEX_HOME: cwd },
+      },
+      { timeoutMs: 2_000, maxOutputBytes: 1024 },
+    );
+    expect(result.exitCode).toBe(0);
+  });
+
   it("passes prompt input through stdin instead of argv", async () => {
     const runner = createNodeCliProcessRunner(process.platform);
     const result = await runner.run(
