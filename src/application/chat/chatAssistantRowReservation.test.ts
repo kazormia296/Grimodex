@@ -19,6 +19,8 @@ import {
 } from "./chatAssistantRowReservation";
 import { createGuardedExecuteTool } from "./chatAgentToolHandlers";
 import { cliFailureCases } from "@/features/chat/cliFailure.testSupport";
+// 失敗の文の訳は、本番では初期の chatStoreSupport が登録する。試験でも先に登録する。
+import "@/features/chat/cliFailureTranslations";
 
 type M = {
   id: string;

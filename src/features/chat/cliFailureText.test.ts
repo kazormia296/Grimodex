@@ -7,7 +7,7 @@ describe("CLI の送信の識別子に対応する文", () => {
     const { cliFailureText: translate } = await import("./cliFailureText");
     const [, code, expected] = cliFailureCases[0];
     expect(translate(code)).toBeNull();
-    await import("./cliApi");
+    await import("./cliFailureTranslations");
     expect(translate(code)).toBe(expected);
   });
 

@@ -12,7 +12,6 @@ import {
 } from "./abHarness";
 import { createAbRun, setAbRunChosen, type AbRunSlotRecord } from "./api";
 import { cliFailureText } from "@/features/chat/cliFailureText";
-import "@/features/chat/cliFailureTranslations";
 import { useAiSettingsStore } from "@/features/chat/store";
 
 export function currentAbSettingsAuthority(): string | null {

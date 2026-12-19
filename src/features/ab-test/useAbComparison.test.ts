@@ -28,6 +28,8 @@ import { snapshotAiAuditWorkspacePath } from "@/features/ai-audit/api";
 import { useAbComparison } from "./useAbComparison";
 import { buildAbSettingsAuthority, type AbDispatcher } from "./abHarness";
 import { normalizeAbConfig } from "./abConfig";
+// 失敗の文の訳は、本番では初期の chatStoreSupport が登録する。試験でも先に登録する。
+import "@/features/chat/cliFailureTranslations";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import { cliFailureCases } from "@/features/chat/cliFailure.testSupport";
