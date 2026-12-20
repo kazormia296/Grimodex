@@ -25,7 +25,7 @@
 | D8 | 状態の遷移（DR-RB-2）と `done` の条件（DR-RB-3）は、TS では判定しない。Rust の `rules.rs`・`set_task_status_agent`（① の試験で確認済み）が強制する。TS は値の形だけを検証する。 | 設計 DR-RB-2・3、§2(3) |
 | D9 | 同じ応答の中で、提案（`propose_scene_body`）と `done` が並ぶ時、`done` を拒む。main は応答の全部の呼出しを受け付けてから実行する。 | 受入れ 7、設計 117 行 |
 | D8a | **stagingId の発行と上書きは、全ての提案で無条件。** main が turn owner（`mastraTurnOwner.ts` の capability を記録する所、1046〜1058 行付近。`turn.identity` を持つ）で発行し、capability の記録（main の memory）に持つ。`bindMainOwnedAgentMutation` で payload の stagingId を必ず上書きし、renderer と AI の欄は落とす。renderer は自分で stagingId を作らない（`src/features/agent-writes` は受け取った値だけを使う）。 | 持ち越し 6.1、受入れ 16、助言 1・11 |
-| D9 | 提案の受付（結び付け）：提案の呼出しを受け取った時点（D8a と同じ場所）で、同じ会話の active な plan の `in_progress` 手順を数える。1 件なら、pending の link（`tool_call`・`stage`・`pending`）を提案の呼出しより前に書く（`main_record_task_link`、会話は `turn.identity` から）。**0 件・2 件以上なら、この提案を拒む**（D10 の範囲のみ）。 | 受入れ 9、20、設計 177 行、統合の決定 4（案） |
+| D9a | 提案の受付（結び付け、旧 D9。D9 の重複を改番）：提案の呼出しを受け取った時点（D8a と同じ場所）で、同じ会話の active な plan の `in_progress` 手順を数える。1 件なら、pending の link（`tool_call`・`stage`・`pending`）を提案の呼出しより前に書く（`main_record_task_link`、会話は `turn.identity` から）。**0 件・2 件以上なら、この提案を拒む**（D10 の範囲のみ）。 | 受入れ 9、20、設計 177 行、統合の決定 4（案） |
 | D10 | D9 の件数の規則は、**会話に active な plan がある時だけ**適用する。plan が無い会話の提案は、従来どおり手順に結ばない（設計の限界の行、DR-RB-3）。 | **要確認（U1）**。統合の決定 4 が「案」のため、範囲を読みで決めた |
 | D11 | 提案の結果で、同じ link の outcome を更新する（同じ ref の再記録）。成功は `proposed`、renderer が拒んだ・失敗したは `failed`。反映・取り消しは本文の経路（`record_prose_outcome_in_tx`）だけが決める。 | ① の `links.rs`（同じ ref は outcome の更新）、受入れ 1・6 |
 | D11a | **結果不明の扱い（案・U4）。** pending のまま残る場合：turn の停止・失効、capability の期限切れ、renderer が呼ばない。pending・結果不明の link がある間は、AI は `done` にできない（DR-RB-3 の既存の条件）。作者は手で `done` にできる。自動では閉じない。`authority-revoked` で renderer が「実行しなかった」と返した場合だけ `failed` にする。 | 設計 DR-RB-3、r2 の未決（261 行）、助言 10 |
@@ -137,3 +137,29 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 | D44 | 結果は `{ok:true}` だけ（add_tasks は main が発行した taskIds を返す）。手順の題・条件は返さない（読みは `get_session_plan`）。 | 受入れ 14 の趣旨。最小限にする。 |
 | D45 | 許可一覧に `update_session_plan` を足す（D31 の予定どおり段 4 で）。owner への振り分けと wire の受付は足さない（段 6）。 | D31・D33。 |
 | D46 | 道具の説明文は短く英語で書く。grimodex-author の点検は PR の前（D34、U5）。 | D20。 |
+
+## 10. 段 5 の判断（提案の受付、D47 以降）
+
+統合の承認（段 5 の進め方と条件 (a)〜(d)）に従う。mutation の前にここへ書く。
+
+| ID | 判断 | 根拠 |
+| --- | --- | --- |
+| D47 | stagingId は `propose_scene_body` の全ての提案で main が発行し、bind で payload の値を必ず上書きする。AI の引数と renderer が送った値は無視する（拒む形は採らず、一本に固定）。 | 統合の条件 (a)、受入れ 16、持ち越し 6.1 |
+| D48 | 発行の場所は ipc の capability の記録（`issueAgentAuthorityCapabilitiesForSender` が record を作る所）。`AgentAuthorityCapabilityRecord` に `stagingId`（propose のみ）を足す。grant（`AgentWireCapabilityGrant`）は増やさず、既存の欄の意味は変えない。owner は読むだけ（`agentAuthorityStagingIdFor`、消費しない）。**D8a の発行場所の改訂**：D8a は owner の capability の記録（1046〜1058 行）での発行としたが、owner の map が持つのは grant だけで、bind が読むのは ipc の record だけなので、発行は ipc の record の作成に置く。 | 統合の条件 (b)。D8a の改訂。 |
+| D49 | **段 5 では owner への配線を入れない（未接続。段 6 で接続）。** 件数の規則（D9a・D10）と結び付けの書込みは、owner の注入の口（`sessionPlanProposal`）だけを作る。注入しない既定では、native の読みも書きも 0 回。本番で注入するのは段 6（旗と一緒）。 | 統合の条件 (d)、助言 1。 |
+| D50 | 結び付けの順：requestUiTool の送信前の検査（turn の生存・権限・質問の重複）の後、登録と送信の前（`beforeSend`）に、件数の規則と pending の link を書く。件数の規則が拒む、または link が記録されなければ、提案を送らない。 | D9a、受入れ 20、助言 3。 |
+| D51 | 結果で outcome を更新する（同じ ref の再記録、`record_task_link`）。(a) 成功（resolved、error なし、content.stagingId が発行値と一致）→ `proposed`。(b) renderer の result.error → pending のまま（Rust で行が出来た後の失敗があり得るので failed にしない）。(c) renderer の `authority-revoked`（refusal）→ `failed`。新しい `MastraAgentUiRefused` は `MastraAgentLoopStopped` の子で、名前は変えない。(d) 期限切れ・停止・送信後の権限の再確認の失敗・配送の失敗 → pending のまま。 | D11・D11a の改訂。統合の U4（failed は authority-revoked だけ）。 |
+| D52 | outcome の更新が失敗したら、提案の結果は変えず、固定の文面（`MASTRA_AGENT_SESSION_PLAN_LINK_UNSETTLED`）で返す。link は pending のまま残り、作者が閉じられる。 | 助言 3。 |
+| D53 | 停止が link の書込みの後・送信の前に入った場合、送っていない提案の link が pending で残る。保守側として受け入れる（AI は done にできず、作者は閉じられる）。 | D9a（pending の先行）の性質。 |
+| D54 | 手順の更新の 1 turn の上限は、turn の `maxToolCalls`（既存の入力値）。束ね（`createSessionPlanUpdateBinding`）は turn の中で数え、超えた呼出しを固定の拒否で返す。step 上限 `max(2, maxToolCalls + maxUserQuestions)` の下に収まる。新しい数字は作らない。配線は段 6。 | 統合の回答 (2)。`agentLoopRules.ts` の導出。 |
+| D55 | 提案の集合は名前の定数で持ち、manifest から派生させた集合と一致する試験で固定する。`SESSION_PLAN_PROPOSAL_TOOL_NAMES`（同じ応答の done を拒む、2 本）と `SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME`（stagingId と結び付けを受ける、`propose_scene_body` の 1 本）。試験は、manifest の effect が `stage` の道具、または名前が `propose_` で始まる道具を数える。main は manifest を import しない（main.cjs の byte）。 | 統合の条件 (3)、助言 7。manifest に提案の effect は無い（stage 1 本、ui 3 本）。 |
+| D56 | **受入れ 13 を狭めた**（統合の承認）：「1 turn あたりで有界。会話あたりの累積は上限なし（利用者の turn 数に比例して増える）」。理由：Rust の上限は 1 つの計画の 50 件（`write.rs`）で、会話あたりの累積は ① の変更（累積の数え）と再検査を要し、守るものが小さい。 | 統合の判断 1。 |
+| D57 | 受入れ 7（同じ応答の done）は、段 5 では関数として試験するが、owner への接続は段 6（未接続）。PR の前の確認項目に載せ、旗を開ける PR の前に owner 経由の試験で接続を固定する。 | 統合の条件 (c) と判断 2。 |
+| D58 | 結合試験（D35）は段 5 で、注入した状態（旗を開けた相当）の owner 経由の経路（提案 → pending の先行 → 結果 → outcome 更新）と、注入しない既定（native の読みも書きも 0 回）を、同じ試験群で確かめる。段 6 では、本番の旗の配線で同じ試験を通す。 | 統合の条件 (c)、D35。 |
+| D59 | 決定文書の番号の重複を直す：結び付けの行（旧 D9）を `D9a` にする。同じ応答の done の行は D9 のまま。 | 決定文書の整合。 |
+| D60 | Rust の確認（① の変更は入れない）：stage の有効な結果は pending・pending_approval・proposed・applied・reverted・rejected・failed・unknown（`rules.rs`）。pending・proposed・reverted は `Review`（`has_unresolved_proposal`、done にならない）。`record_task_link` は applied・reverted を拒む（`command.rs`）。同じ ref の更新は、pending から proposed・failed へは Recorded、確定後は Conflict、pending・proposed への戻しは Unchanged（`links.rs` の `update_outcome`）。新しい完了の link は active な plan だけ（`require_active`）。 | D11a の既存の条件の確認。実 Rust の試験は napi 未ビルドのため段 5 では実行しない（下記の未実行の記録）。 |
+
+### 段 5 の検証の計画と未実行
+
+- 単体：ipc（record の発行、bind の上書き、peek、grant の形）、sessionPlanProposal（件数・link・settle・固定の文面）、owner（注入の経路、順序、outcome の分類、注入しない既定で 0 回）、sessionPlanWrite（1 turn の上限、集合の試験）、D13 の静的試験（`main_complete_applied_proposal` の呼出し元は store_tests だけ）。
+- 未実行：`electron/main/sessionTasksProse.pipeline.spec.ts` は実 Rust（napi）を要し、`electron/native/grimodex-node` に `.node` が無いので、段 5 では実行しない。期待の書換え（renderer の stagingId を返さない）は行うが、PR の前に実行する。
