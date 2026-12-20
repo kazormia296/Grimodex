@@ -452,6 +452,7 @@ const failpointLibraryRequiredTests = [
   "recovery::tests::safe_mode_restore_after_live_seal_failpoint_keeps_wal_commits_and_marker",
   "recovery::tests::safe_mode_restore_after_replace_failpoint_rolls_back_live",
   "recovery::tests::safe_mode_restore_after_rollback_snapshot_failpoint_leaves_live",
+  "structure_health::tests::same_surface_check_failure_keeps_snapshot_restore_and_recomputes_on_next_save",
   "structure_health::tests::same_surface_check_panic_keeps_the_save_and_the_connection",
   "structure_health::tests::same_surface_check_rolls_back_independently_of_entry_save",
   "structure_health::tests::same_surface_check_runs_from_commit_apply_path",
@@ -463,6 +464,7 @@ const failpointLibraryRequiredTests = [
   "structure_health::tests::same_surface_check_runs_from_snapshot_restore_changed_path",
   "structure_health::tests::same_surface_check_runs_from_snapshot_restore_path",
   "structure_health::tests::same_surface_check_runs_from_trash_restore_path",
+  "structure_health::tests::same_surface_check_skips_snapshot_restore_without_codex_scope",
   "structure_health::tests::same_surface_check_skips_undo_of_bind_only_commit",
   "structure_health::tests::same_surface_check_skips_undo_of_relation_only_commit",
 ];
