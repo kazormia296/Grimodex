@@ -109,7 +109,7 @@ export async function resumeAgentRun(
 ): Promise<"resume_unknown" | "route_unsupported" | undefined> {
   const {
     aiFailureToastText,
-    classifyError,
+    chatFailure,
     fetchRequiredProjectContext,
     ChatTurnPersistenceError,
     createTurnRecovery,
@@ -808,7 +808,7 @@ export async function resumeAgentRun(
         routeModel: route.model,
         isAiFeatureBlockedByPolicy,
         isWriteRestrictedByLicense,
-        classifyError,
+        chatFailure,
         aiFailureToastText,
         toast,
         i18next,

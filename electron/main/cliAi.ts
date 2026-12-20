@@ -19,7 +19,23 @@ import type {
   CommandArgs,
   ShellCommandHandlers,
 } from "../shared/ipcContract.js";
-import { createCliLineAdapter, type CliKind } from "./cliAdapters.js";
+import { prepareChatLaunchDirectory } from "./chatLaunchDirectory.js";
+import {
+  createClaudeManagedMcpLineScanner,
+  createCliLineAdapter,
+  hasClaudeManagedMcpLine,
+  type ClaudeManagedMcpLineScanner,
+  type CliKind,
+} from "./cliAdapters.js";
+import { resolveUserCodexHome } from "./codexAppServer/isolatedHome.js";
+import {
+  prepareCodexChatLocation,
+  readCodexChatSettings,
+} from "./codexChatLaunch.js";
+import {
+  CODEX_FEATURES_UNVERIFIED,
+  codexFeatureFlags,
+} from "./codexFeatureFlags.js";
 import { mastraOriginalEnv, mastraOriginalEnvValue } from "./mastraEnv.js";
 
 export const MAX_CLI_LINE_BYTES = 1024 * 1024;
@@ -74,6 +90,7 @@ export interface CliCommandSpec {
   args: string[];
   /** CLI種別ごとの環境変数allowlistを選ぶための内部識別子。 */
   kind?: CliKind;
+  codexHome?: string;
   /** allowlistへ追加する内部環境変数。任意のrenderer値は受け付けない。 */
   env?: NodeJS.ProcessEnv;
   /** 選択したproviderが必要とする追加の環境変数名。 */
@@ -107,7 +124,14 @@ export interface RunningCliProcess {
 export interface CliProcessRunner {
   run(
     spec: CliCommandSpec,
-    options: { timeoutMs: number; maxOutputBytes: number },
+    options: {
+      timeoutMs: number;
+      maxOutputBytes: number;
+      /** 中止されると、子を止めて終了を待ってから返す。 */
+      signal?: AbortSignal;
+      /** 中止の後、SIGTERM から SIGKILL までの待ち（ミリ秒）。 */
+      forceKillAfterMs?: number;
+    },
   ): Promise<CliProcessResult>;
   start(spec: CliCommandSpec): RunningCliProcess;
   /** Electron終了時に、このrunnerが起動した全childを同期的に停止する。 */
@@ -157,6 +181,7 @@ export interface CliDetectDependencies {
 
 interface CliAiDependencies {
   runner?: CliProcessRunner;
+  chatLaunchBaseDir?: string;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
@@ -193,6 +218,9 @@ interface ActiveRun {
 }
 
 interface StreamLifecycle {
+  abortRequested: boolean;
+  /** 照会の子を止めるための受け口。中止と破棄の時に abort する。 */
+  readonly abort: AbortController;
   readonly settled: Promise<boolean>;
   readonly resolveSettled: (transportTerminationObserved: boolean) => void;
 }
@@ -286,7 +314,17 @@ const CLI_ENV_KEYS: Record<CliKind, readonly string[]> = {
   ],
 };
 
-const SAFE_EXTRA_ENV_KEYS = new Set(["OPENCODE_PERMISSION"]);
+const CLAUDE_CHAT_ENV = {
+  CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+  CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+  CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1",
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+};
+
+const SAFE_EXTRA_ENV_KEYS = new Set([
+  ...Object.keys(CLAUDE_CHAT_ENV),
+  "OPENCODE_PERMISSION",
+]);
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const MAX_OPENCODE_CONFIG_BYTES = 1024 * 1024;
 
@@ -515,6 +553,12 @@ function forceTerminateChildTree(
   }
 }
 
+function commandEnv(spec: CliCommandSpec): NodeJS.ProcessEnv {
+  const env = mergedEnv(spec.kind, spec.env, spec.envKeys, spec.cwd);
+  if (spec.kind === "codex" && spec.codexHome) env.CODEX_HOME = spec.codexHome;
+  return env;
+}
+
 export function createNodeCliProcessRunner(
   platform: NodeJS.Platform = process.platform,
 ): CliProcessRunner {
@@ -542,8 +586,13 @@ export function createNodeCliProcessRunner(
         return Promise.reject(new Error("CLI process runner is disposed"));
       }
       return new Promise<CliProcessResult>((resolve, reject) => {
+        if (options.signal?.aborted) {
+          reject(new Error("CLI command was stopped"));
+          return;
+        }
         let child: ChildProcess;
         try {
+          const env = commandEnv(spec);
           child = crossSpawn(spec.executable, spec.args, {
             stdio: [
               spec.input === undefined ? "ignore" : "pipe",
@@ -553,7 +602,7 @@ export function createNodeCliProcessRunner(
             shell: false,
             windowsHide: true,
             detached: platform !== "win32",
-            env: mergedEnv(spec.kind, spec.env, spec.envKeys, spec.cwd),
+            env,
             cwd: spec.cwd,
           });
         } catch (cause) {
@@ -568,10 +617,34 @@ export function createNodeCliProcessRunner(
         const stdout: Buffer[] = [];
         const stderr: Buffer[] = [];
 
+        const stopTimers: ReturnType<typeof setTimeout>[] = [];
+        const clearStop = (): void => {
+          options.signal?.removeEventListener("abort", onAbort);
+          for (const stopTimer of stopTimers) clearTimeout(stopTimer);
+        };
+        const onAbort = (): void => {
+          // 中止: 子の木を SIGTERM で止め、終わらなければ forceKillAfterMs の後に SIGKILL にする。
+          const forceAfterMs = options.forceKillAfterMs ?? 0;
+          terminateChildTree(child, platform, "SIGTERM");
+          stopTimers.push(
+            setTimeout(() => {
+              terminateChildTree(child, platform, "SIGKILL");
+            }, forceAfterMs).unref(),
+            setTimeout(
+              () => {
+                finishReject(
+                  new Error("CLI command termination was not confirmed"),
+                );
+              },
+              forceAfterMs * 2 + 250,
+            ).unref(),
+          );
+        };
         const finishReject = (cause: unknown): void => {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
+          clearStop();
           terminateChildTree(child, platform, "SIGKILL");
           reject(toError(cause));
         };
@@ -596,6 +669,7 @@ export function createNodeCliProcessRunner(
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
+          clearStop();
           resolve({
             exitCode,
             signal,
@@ -619,6 +693,10 @@ export function createNodeCliProcessRunner(
           );
         }, options.timeoutMs);
         timer.unref();
+        if (!settled) {
+          options.signal?.addEventListener("abort", onAbort, { once: true });
+          if (options.signal?.aborted) onAbort();
+        }
       });
     },
 
@@ -629,7 +707,7 @@ export function createNodeCliProcessRunner(
         shell: false,
         windowsHide: true,
         detached: platform !== "win32",
-        env: mergedEnv(spec.kind, spec.env, spec.envKeys, spec.cwd),
+        env: commandEnv(spec),
         cwd: spec.cwd,
       });
       track(child);
@@ -822,7 +900,7 @@ async function validateCliExecutable(
 export function buildCliInvocation(
   kind: CliKind,
   executable: string,
-  options: { model?: string | null; prompt: string },
+  options: { model?: string | null; prompt: string; codexFlags?: string[] },
 ): CliCommandSpec {
   const model = options.model;
   switch (kind) {
@@ -836,14 +914,29 @@ export function buildCliInvocation(
         "--verbose",
         "--allowed-tools",
         "",
+        "--tools",
+        "",
+        "--strict-mcp-config",
         "--permission-mode",
         "default",
+        "--settings",
+        JSON.stringify({ disableAllHooks: true, outputStyle: "default" }),
       ];
       if (model) args.push("--model", model);
-      return { executable, kind, args, input: options.prompt };
+      return {
+        executable,
+        kind,
+        args,
+        input: options.prompt,
+        env: { ...CLAUDE_CHAT_ENV },
+      };
     }
     case "codex": {
       const args = ["exec", "--json", "--sandbox", "read-only"];
+      args.push("--skip-git-repo-check", "--ephemeral");
+      args.push("--disable", "shell_tool", "--disable", "unified_exec");
+      args.push("-c", "web_search=disabled", "-c", "analytics.enabled=false");
+      args.push(...(options.codexFlags ?? []));
       if (model) args.push("--model", model);
       args.push("-");
       return { executable, kind, args, input: options.prompt };
@@ -1267,26 +1360,23 @@ function parseCodexModels(raw: string): Array<{ id: string; name: string }> {
   });
 }
 
-function parseOpenCodeModels(raw: string): Array<{ id: string; name: string }> {
-  return raw
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .filter((line) => line.includes("/"))
-    .map((id) => ({ id, name: id.split("/").at(-1) ?? id }));
-}
-
 async function collectStderrTail(
   stream: Readable,
   maxBytes: number,
+  lineScanner: ClaudeManagedMcpLineScanner | null,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     let tail = Buffer.alloc(0);
     stream.on("data", (chunk: Buffer | string) => {
       const next = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      lineScanner?.push(next);
       tail = Buffer.concat([tail, next]);
       if (tail.length > maxBytes) tail = tail.subarray(tail.length - maxBytes);
     });
-    stream.once("end", () => resolve(tail.toString("utf8")));
+    stream.once("end", () => {
+      lineScanner?.finish();
+      resolve(tail.toString("utf8"));
+    });
     stream.once("error", reject);
   });
 }
@@ -1812,7 +1902,8 @@ export function createCliAiManager(
   const prepareExecutableForSpawn = async (
     kind: CliKind,
     authorized: AuthorizedCliExecutable,
-  ): Promise<string> => {
+    allowReauthorization = true,
+  ): Promise<AuthorizedCliExecutable> => {
     const wasDetected = detectedExecutables.get(kind) === authorized;
     const wasExplicit =
       authorizedExecutables.get(kind)?.get(authorized.executable) ===
@@ -1839,13 +1930,16 @@ export function createCliAiManager(
     ensureNotDisposed();
 
     // stat が承認時と同じ（または SHA-256 が同じ）なら、承認は有効のまま。
-    if (check.unchanged) return authorized.executable;
+    if (check.unchanged) return authorized;
     const current = check.current;
 
     // A path or content change invalidates the old consent. Re-confirm the new
     // canonical identity, then check it once more after the dialog and
     // immediately before spawn.
     invalidate();
+    if (!allowReauthorization) {
+      throw new Error("CLI executable changed after authorization");
+    }
     if (
       !(await authorizeExecutable(kind, current.executable, {
         sha256: current.sha256,
@@ -1874,7 +1968,7 @@ export function createCliAiManager(
       rememberDetectedApproval(kind, confirmed);
     }
     if (wasExplicit) trustAuthorizedExecutable(kind, confirmed);
-    return confirmed.executable;
+    return confirmed;
   };
 
   let active: ActiveRun | null = null;
@@ -2017,7 +2111,12 @@ export function createCliAiManager(
     busy = true;
     completedAbortReceipts.delete(streamId);
     let resolveLifecycle!: (transportTerminationObserved: boolean) => void;
+    const pendingAbortRequested = pendingAbortIds.delete(streamId);
+    const lifecycleAbort = new AbortController();
+    if (pendingAbortRequested) lifecycleAbort.abort();
     const lifecycle: StreamLifecycle = {
+      abortRequested: pendingAbortRequested,
+      abort: lifecycleAbort,
       settled: new Promise<boolean>((resolve) => {
         resolveLifecycle = resolve;
       }),
@@ -2030,6 +2129,8 @@ export function createCliAiManager(
     let deadlineExpired = false;
     const deadlineTimer = setTimeout(() => {
       deadlineExpired = true;
+      // 起動の前の照会の子も、期限で止める（起動の後は、下の run の停止で止まる）。
+      lifecycle.abort.abort();
       if (!run || run.completed) return;
       run.timedOut = true;
       requestStop(run, false);
@@ -2043,32 +2144,123 @@ export function createCliAiManager(
       const model = optionalString(payload.model, "payload.model");
       const rawBinary =
         optionalString(payload.binaryPath, "payload.binaryPath") ?? kind;
-      if (pendingAbortIds.has(streamId)) {
+      if (lifecycle.abortRequested) {
         emitStopped(streamId);
         return null;
+      }
+      if (kind === "opencode") {
+        const error = new Error("CLI_OPENCODE_UNSUPPORTED");
+        emitError(streamId, error);
+        throw error;
+      }
+      const shouldStop = (): boolean => {
+        ensureNotDisposed();
+        if (deadlineExpired) {
+          throw new Error(`CLI stream timed out after ${streamTimeoutMs}ms`);
+        }
+        if (!lifecycle.abortRequested) return false;
+        emitStopped(streamId);
+        return true;
+      };
+      const stopped = () =>
+        disposed || deadlineExpired || lifecycle.abortRequested;
+      // 承認の前は、設定の読込と拒否だけ。起動場所と認証の写しは承認の後に作る。
+      const codexSettings =
+        kind === "codex"
+          ? await readCodexChatSettings(
+              supplied.chatLaunchBaseDir,
+              resolveUserCodexHome(supplied.env, homeDir),
+              platform,
+              model,
+              stopped,
+            ).catch(() => undefined)
+          : undefined;
+      if (shouldStop()) return null;
+      if (
+        typeof codexSettings === "string" ||
+        (kind === "codex" && !codexSettings)
+      ) {
+        const error = new Error(
+          codexSettings ??
+            "Failed to spawn CLI: Chat launch directory unavailable",
+        );
+        emitError(streamId, error);
+        throw error;
       }
       const authorized = await resolveExecutable(kind, rawBinary);
-      if (disposed) throw new Error("CLI manager is disposed");
-      if (deadlineExpired) {
-        throw new Error(`CLI stream timed out after ${streamTimeoutMs}ms`);
+      if (shouldStop()) return null;
+      const ready = await prepareExecutableForSpawn(kind, authorized);
+      if (shouldStop()) return null;
+      const codex =
+        kind === "codex" && codexSettings && typeof codexSettings !== "string"
+          ? await prepareCodexChatLocation(
+              supplied.chatLaunchBaseDir,
+              resolveUserCodexHome(supplied.env, homeDir),
+              codexSettings,
+              stopped,
+            ).catch(() => undefined)
+          : undefined;
+      if (shouldStop()) return null;
+      if (typeof codex === "string" || (kind === "codex" && !codex)) {
+        const error = new Error(
+          codex ?? "Failed to spawn CLI: Chat launch directory unavailable",
+        );
+        emitError(streamId, error);
+        throw error;
       }
-      if (pendingAbortIds.has(streamId)) {
-        emitStopped(streamId);
-        return null;
+      let cwd: string | undefined;
+      if (kind === "claude") {
+        if (supplied.chatLaunchBaseDir) {
+          cwd = await prepareChatLaunchDirectory(
+            supplied.chatLaunchBaseDir,
+            resolveUserCodexHome(supplied.env, homeDir),
+            stopped,
+          ).catch(() => undefined);
+          if (shouldStop()) return null;
+        }
+        if (!cwd) {
+          const error = new Error(
+            "Failed to spawn CLI: Chat launch directory unavailable",
+          );
+          emitError(streamId, error);
+          throw error;
+        }
       }
-      const executable = await prepareExecutableForSpawn(kind, authorized);
-      if (disposed) throw new Error("CLI manager is disposed");
-      if (deadlineExpired) {
-        throw new Error(`CLI stream timed out after ${streamTimeoutMs}ms`);
+      let codexFlags: string[] | undefined;
+      if (codex) {
+        const recheck = () => prepareExecutableForSpawn(kind, ready, false);
+        codexFlags = await codexFeatureFlags(trackedRunner, ready.executable, {
+          ...codex.location,
+          stopped,
+          recheck,
+          signal: lifecycle.abort.signal,
+          forceKillAfterMs,
+        }).catch((cause: unknown) => {
+          // 確かめられなかった断りは、画面に識別子を出してから投げ直す。
+          if (
+            cause instanceof Error &&
+            cause.message === CODEX_FEATURES_UNVERIFIED
+          ) {
+            emitError(streamId, cause);
+          }
+          throw cause;
+        });
+        if (shouldStop()) return null;
+        await recheck();
+        if (shouldStop()) return null;
+        if (codex.effort)
+          codexFlags.push("-c", `model_reasoning_effort=${codex.effort}`);
       }
-      if (pendingAbortIds.has(streamId)) {
-        emitStopped(streamId);
-        return null;
-      }
-      const spec = buildCliInvocation(kind, executable, { model, prompt });
+      const spec = buildCliInvocation(kind, ready.executable, {
+        model: model ?? codex?.model,
+        prompt,
+        codexFlags,
+      });
+      if (cwd) spec.cwd = cwd;
 
       let running: RunningCliProcess;
       try {
+        if (codex) Object.assign(spec, codex.location);
         running = runner.start(spec);
       } catch (cause) {
         const error = new Error(
@@ -2109,6 +2301,7 @@ export function createCliAiManager(
       let outputTokens: number | null = null;
       let stopReason = "end_turn";
       let emittedBytes = 0;
+      let terminalIsError = false;
       const emitProviderDone = (): void => {
         broadcast("cli:stream-done", {
           streamId,
@@ -2139,6 +2332,7 @@ export function createCliAiManager(
               // the locally observed stopped outcome.
               if (run && !run.aborted) {
                 run.providerTerminalObserved = true;
+                terminalIsError = event.isError === true;
               }
               continue;
             }
@@ -2158,11 +2352,18 @@ export function createCliAiManager(
         maxStreamBytes,
         maxStreamLines,
       );
+      const stderrLine =
+        kind === "claude" ? createClaudeManagedMcpLineScanner() : null;
+      const promptEchoesLine =
+        kind === "claude" && hasClaudeManagedMcpLine(prompt);
       const stderrDone = collectStderrTail(
         running.stderr,
         MAX_STDERR_TAIL_BYTES,
+        stderrLine,
       );
 
+      let managedStartupFailure = false;
+      let terminalErrorFailure = false;
       try {
         const [result, , stderr] = await Promise.all([
           running.completion,
@@ -2170,6 +2371,36 @@ export function createCliAiManager(
           stderrDone,
         ]);
         clearRunTimers(run);
+        managedStartupFailure =
+          kind === "claude" &&
+          emittedBytes === 0 &&
+          (!run.providerTerminalObserved || terminalIsError) &&
+          stderrLine !== null &&
+          stderrLine.matched &&
+          !promptEchoesLine &&
+          result.exitCode !== 0 &&
+          !run.aborted &&
+          !run.timedOut;
+        if (managedStartupFailure) throw new Error("CLI_CLAUDE_MANAGED_MCP");
+        // 返答が無く is_error の終端の後に子が 0 以外で終わった claude は、一般の失敗にする。
+        terminalErrorFailure =
+          kind === "claude" &&
+          emittedBytes === 0 &&
+          terminalIsError &&
+          result.exitCode !== 0 &&
+          !run.aborted &&
+          !run.timedOut;
+        if (terminalErrorFailure) {
+          // 新しい失敗の文は stderr の末尾を入れない（画面・保存に残さない）。
+          throw new Error(
+            runErrorMessage(
+              spec.executable,
+              result.exitCode,
+              result.signal,
+              "",
+            ),
+          );
+        }
         if (run.providerTerminalObserved) {
           emitProviderDone();
           return null;
@@ -2194,7 +2425,11 @@ export function createCliAiManager(
         emitProviderDone();
         return null;
       } catch (cause) {
-        if (run.providerTerminalObserved) {
+        if (
+          run.providerTerminalObserved &&
+          !managedStartupFailure &&
+          !terminalErrorFailure
+        ) {
           requestStop(run, false);
           await waitForStopped(run);
           emitProviderDone();
@@ -2222,7 +2457,6 @@ export function createCliAiManager(
         clearTimeout(deadlineTimer);
       }
       if (active === run) active = null;
-      pendingAbortIds.delete(streamId);
       busy = false;
       const transportTerminationObserved = run?.completed ?? true;
       addCompletedReceipt(streamId, transportTerminationObserved);
@@ -2261,7 +2495,7 @@ export function createCliAiManager(
       ensureNotDisposed();
       const kind = cliKindFromExecutable(args.binaryPath, platform);
       const authorized = await resolveExecutable(kind, args.binaryPath);
-      const executable = await prepareExecutableForSpawn(kind, authorized);
+      const { executable } = await prepareExecutableForSpawn(kind, authorized);
       const result = await runCapturedChecked(trackedRunner, {
         executable,
         args: ["--version"],
@@ -2275,18 +2509,19 @@ export function createCliAiManager(
       if (kind === "claude") {
         return CLAUDE_MODELS.map((model) => ({ ...model }));
       }
+      if (kind === "opencode") {
+        return [];
+      }
       const rawBinary = optionalString(args.binaryPath, "binaryPath") ?? kind;
       const authorized = await resolveExecutable(kind, rawBinary);
-      const executable = await prepareExecutableForSpawn(kind, authorized);
+      const { executable } = await prepareExecutableForSpawn(kind, authorized);
       const spec: CliCommandSpec = {
         executable,
         kind,
-        args: kind === "codex" ? ["debug", "models", "--bundled"] : ["models"],
+        args: ["debug", "models", "--bundled"],
       };
       const result = await runCapturedChecked(trackedRunner, spec);
-      return kind === "codex"
-        ? parseCodexModels(result.stdout)
-        : parseOpenCodeModels(result.stdout);
+      return parseCodexModels(result.stdout);
     }),
 
     send_cli_chat_stream: trackedHandler(sendCliStream),
@@ -2294,14 +2529,18 @@ export function createCliAiManager(
     abort_cli_chat_stream: trackedHandler(async (args) => {
       ensureNotDisposed();
       const streamId = requireTrimmedNonEmptyString(args.streamId, "streamId");
+      const lifecycle = lifecycles.get(streamId);
       const completed = completedAbortReceipts.get(streamId);
-      if (completed !== undefined && !lifecycles.has(streamId)) {
+      if (completed !== undefined && !lifecycle) {
         return {
           abortCommandAcknowledged: true,
           transportTerminationObserved: completed,
         };
       }
-      const lifecycle = lifecycles.get(streamId);
+      if (lifecycle) {
+        lifecycle.abortRequested = true;
+        lifecycle.abort.abort();
+      }
       const matchingRun =
         active?.streamId === streamId && !active.completed ? active : null;
       if (!matchingRun) {
@@ -2312,13 +2551,11 @@ export function createCliAiManager(
             transportTerminationObserved: false,
           };
         }
-        addBoundedSet(pendingAbortIds, streamId);
         return {
           abortCommandAcknowledged: true,
           transportTerminationObserved: await waitForLifecycle(lifecycle),
         };
       }
-      addBoundedSet(pendingAbortIds, streamId);
       requestStop(matchingRun, true);
       const processStopped = await waitForStopped(matchingRun);
       const lifecycleStopped =
@@ -2333,8 +2570,11 @@ export function createCliAiManager(
   const disposeAllNow = (): void => {
     if (disposed) return;
     disposed = true;
+    for (const lifecycle of lifecycles.values()) {
+      lifecycle.abortRequested = true;
+      lifecycle.abort.abort();
+    }
     if (active && !active.completed) {
-      addBoundedSet(pendingAbortIds, active.streamId);
       active.aborted = true;
       active.process.terminate("SIGTERM");
       active.process.terminate("SIGKILL");

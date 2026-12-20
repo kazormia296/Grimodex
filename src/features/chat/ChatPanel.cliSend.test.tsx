@@ -9,6 +9,7 @@ import {
 import type { Editor } from "@tiptap/core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { toast } from "sonner";
+import "@/features/chat/cliFailureTranslations";
 import { registerChatContextPreparation } from "@/application/chat/chatContextPreparation";
 import { chatContextPreparationComposition } from "@/application/composition/chatContextPreparationComposition";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -198,6 +199,68 @@ it.each([
     vi.mocked(cliApi.sendCliChatStream).mock.calls[1][2].onError("ENOENT");
   });
   expect(editor.getText()).toBe("質問B");
+});
+
+const opencodeUnsupportedText =
+  "この版では、OpenCode での送信に対応していません。";
+
+function selectOpenCode() {
+  useAiSettingsStore.setState({
+    settings: {
+      ...settings,
+      cli: {
+        kind: "opencode",
+        model: "openai/gpt-5",
+        binaryPath: "/bin/opencode",
+      },
+    },
+  });
+}
+
+function submitUnsupportedOpenCode() {
+  selectOpenCode();
+  vi.mocked(cliApi.sendCliChatStream).mockImplementationOnce(
+    async (_, __, callbacks) => {
+      callbacks.onError("CLI_OPENCODE_UNSUPPORTED");
+      throw new Error("CLI_OPENCODE_UNSUPPORTED");
+    },
+  );
+  return submit();
+}
+
+it("OpenCode の送信が未対応の識別子で失敗した回は、文を出す", async () => {
+  await submitUnsupportedOpenCode();
+  expect(state().error).toBe(opencodeUnsupportedText);
+  expect(screen.getByText(opencodeUnsupportedText)).toBeInTheDocument();
+  expect(toast.error).toHaveBeenCalledExactlyOnceWith(opencodeUnsupportedText);
+});
+
+it("OpenCode の送信が未対応の識別子で失敗した回は、入力欄と下書きを戻す", async () => {
+  const { input, editor, draft } = await submitUnsupportedOpenCode();
+  expect(chatApi.addMessage).not.toHaveBeenCalled();
+  expect(state().messages).toEqual(history);
+  expect(state().streamingDraft).toBeNull();
+  expect(editor.getJSON()).toEqual(draft.doc);
+  fireEvent.blur(input);
+  expect(readChatInputDraft(key)).toEqual(draft);
+});
+
+it("OpenCode の送信が未対応の識別子で失敗した後は、分類の表示も 10 秒後の再送もない", async () => {
+  selectOpenCode();
+  vi.useFakeTimers();
+  vi.mocked(cliApi.sendCliChatStream).mockRejectedValue(
+    new Error("CLI_OPENCODE_UNSUPPORTED"),
+  );
+  await state().sendMessage("質問A", undefined, {
+    _onCliNoResponse: vi.fn(() => true),
+    _onAccepted: vi.fn(),
+  });
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(cliApi.sendCliChatStream).toHaveBeenCalledOnce();
+  expect(state().error).toBe(opencodeUnsupportedText);
+  expect(toast.error).toHaveBeenCalledExactlyOnceWith(opencodeUnsupportedText);
+  expect(toast.warning).not.toHaveBeenCalled();
+  expect(state().messages).toEqual(history);
 });
 
 it("新しい会話の送信でセッションを作成した後の CLI の通知", async () => {

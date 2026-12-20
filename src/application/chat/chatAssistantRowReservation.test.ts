@@ -18,6 +18,9 @@ import {
   sendableHistory,
 } from "./chatAssistantRowReservation";
 import { createGuardedExecuteTool } from "./chatAgentToolHandlers";
+import { cliFailureCases } from "@/features/chat/cliFailure.testSupport";
+// 失敗の文の訳は、本番では初期の chatStoreSupport が登録する。試験でも先に登録する。
+import "@/features/chat/cliFailureTranslations";
 
 type M = {
   id: string;
@@ -218,6 +221,36 @@ describe("createAssistantRowReservation", () => {
           replaceReservedAssistant: true,
         }),
       );
+    },
+  );
+
+  it.each(cliFailureCases)(
+    "CLI の失敗の行の保存: %s %s",
+    async (locale, message, expected, _kind, model) => {
+      const { changeUiLanguage } = await import("@/lib/i18n");
+      await import("@/features/chat/cliApi");
+      await changeUiLanguage(locale);
+      const addMessage = vi.fn().mockResolvedValue({});
+      const { reservation } = setup({ addMessage });
+      try {
+        await reservation.before("create_snippet", "t1", true);
+        await reservation.finalizeAfterFailure(
+          new Error(message),
+          message,
+          model,
+        );
+        expect(addMessage).toHaveBeenLastCalledWith(
+          "s1",
+          "assistant",
+          "",
+          expect.objectContaining({
+            metadata: JSON.stringify({ runtime_error: expected }),
+            replaceReservedAssistant: true,
+          }),
+        );
+      } finally {
+        await changeUiLanguage("ja");
+      }
     },
   );
 

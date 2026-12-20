@@ -2025,6 +2025,27 @@ describe("useAiSettingsStore", () => {
       expect(useAiSettingsStore.getState().models).toEqual(models);
     });
 
+    it("CLI の一覧が空の時は、空の一覧として入り、読込の誤りは立てない", async () => {
+      useAiSettingsStore.setState({
+        settings: {
+          ...defaultSettings,
+          provider: "cli",
+          cli: { kind: "opencode", binaryPath: "/usr/bin/opencode" },
+        },
+      });
+      mockListCliModels.mockResolvedValueOnce([]);
+
+      await useAiSettingsStore.getState().loadModels();
+
+      expect(mockListCliModels).toHaveBeenCalledWith(
+        "opencode",
+        "/usr/bin/opencode",
+      );
+      expect(useAiSettingsStore.getState().models).toEqual([]);
+      expect(useAiSettingsStore.getState().isLoadingModels).toBe(false);
+      expect(useAiSettingsStore.getState().modelLoadError).toBeNull();
+    });
+
     it("fetches models from the Codex App Server transport", async () => {
       useAiSettingsStore.setState({
         settings: {

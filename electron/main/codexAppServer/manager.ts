@@ -25,10 +25,12 @@ import { mapCodexNotification } from "./eventMapper.js";
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 
+import { CODEX_FEATURES_UNVERIFIED } from "../codexFeatureFlags.js";
 import { JsonRpcConnection, JsonRpcRemoteError } from "./jsonRpcConnection.js";
 import {
   CodexAppServerProcess,
   isCodexAppServerTerminationUnconfirmedError,
+  isCodexExecutableChangedAfterFeatureList,
   type CodexAppServerProcessOptions,
 } from "./process.js";
 import {
@@ -44,6 +46,14 @@ export const CODEX_APP_SERVER_REQUEST_DENIED_CODE =
 
 const MAX_ID_LENGTH = 256;
 const MAX_WORKSPACE_PATH_BYTES = 32 * 1024;
+
+// 画面の固定文に対応する CLI の失敗の識別子。前置きを付けると、固定文との完全一致から外れる。
+const CLI_FAILURE_IDENTIFIERS: ReadonlySet<string> = new Set([
+  CODEX_FEATURES_UNVERIFIED,
+  "CLI_CODEX_SETTINGS_UNSUPPORTED",
+  "CLI_CODEX_SIGN_IN_REQUIRED",
+]);
+
 const MAX_PACKET_BYTES = 8 * 1024 * 1024;
 const MAX_RPC_LINE_BYTES = MAX_PACKET_BYTES + 512 * 1024;
 const MAX_MODEL_LIST_PAGES = 100;
@@ -966,10 +976,13 @@ export function createCodexAppServerManager(
   const setFailure = (cause: unknown): CodexAppServerError => {
     const message = cause instanceof Error ? cause.message : String(cause);
     status = { ...status, state: "failed", lastError: message };
+    // 画面の固定文と完全一致させるため、既知の CLI の識別子には前置きを付けない。
     return new CodexAppServerError(
-      `Codex App Serverとの接続に失敗しました: ${message}`,
+      CLI_FAILURE_IDENTIFIERS.has(message)
+        ? message
+        : `Codex App Serverとの接続に失敗しました: ${message}`,
       CODEX_APP_SERVER_PRE_TURN_CODE,
-      true,
+      !isCodexExecutableChangedAfterFeatureList(cause),
     );
   };
 
@@ -1994,6 +2007,8 @@ export function createCodexAppServerManager(
       );
     } catch (cause) {
       if (cause instanceof CodexAppServerError) throw cause;
+      // dispose 中は ensureReady が setFailure を通さず元の例外を返す。
+      if (isCodexExecutableChangedAfterFeatureList(cause)) throw cause;
       const preTurn = !starting.turnStartDispatched;
       throw new CodexAppServerError(
         cause instanceof Error ? cause.message : String(cause),
