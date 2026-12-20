@@ -1160,7 +1160,10 @@ describe("中央の場面：AI 操作の文書", { timeout: 15000 }, () => {
       await waitLong(() =>
         expect(useInlineAiStore.getState().status).toBe("generating"),
       );
-      expect(harness.writes).toHaveLength(0);
+      // 生成中の保存は、押した時点の打鍵の 1 件だけ（U3a の門）。生成文は入らない。
+      expect(harness.writes).toHaveLength(1);
+      expect(harness.writes[0]!.body).toContain(TYPED);
+      expect(harness.writes[0]!.body).not.toContain("[AI]");
       if (mode === "IPC 直前")
         vi.mocked(generateInlineAi).mockRejectedValueOnce(
           new InlineAiPhaseBodyBlockedError(),
@@ -1200,7 +1203,10 @@ describe("中央の場面：AI 操作の文書", { timeout: 15000 }, () => {
       );
     });
     await waitLong(() => expect(editor.getText()).toContain("[AI]"));
-    expect(harness.writes).toHaveLength(0);
+    // 押した時点の打鍵は AI 開始の前に 1 件保存される（U3a の門）。保存に生成文は入らない。
+    expect(harness.writes).toHaveLength(1);
+    expect(harness.writes[0]!.body).toContain(TYPED);
+    expect(harness.writes[0]!.body).not.toContain("[AI]");
     view.rerender(pane("scene", ENTRY, 2));
     await waitLong(() =>
       expect(useInlineAiStore.getState().status).toBe("idle"),
