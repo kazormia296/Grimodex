@@ -253,6 +253,15 @@ pub(super) const PARK_COLUMNS: &[ParkColumn] = &[
         Some(Body),
         Some("event_reveal_scene"),
     ),
+    // 作者の開示の場面（問 485・486）。損失の種類は既存の event_reveal_scene を使う（利用者に見える文言を増やさない）。
+    col(
+        "events",
+        "author_reveal_scene_id",
+        Tn,
+        SetNull,
+        Some(Body),
+        Some("event_reveal_scene"),
+    ),
     col(
         "foreshadow_payoffs",
         "scene_id",

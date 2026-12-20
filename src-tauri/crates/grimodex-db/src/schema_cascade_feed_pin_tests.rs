@@ -65,6 +65,7 @@ const PATHS: &[&str] = &[
     // `phase_cascade_feed::collect_anchored_in`.
     "tree_nodes > codex_entry_phases.anchor_node_id SET NULL",
     "tree_nodes > events.reveal_scene_id SET NULL",
+    "tree_nodes > events.author_reveal_scene_id SET NULL",
     "tree_nodes > foreshadow_payoffs.scene_id CASCADE",
     "tree_nodes > foreshadow_setups.scene_id CASCADE",
     "tree_nodes > foreshadows.payoff_scene_id SET NULL",
