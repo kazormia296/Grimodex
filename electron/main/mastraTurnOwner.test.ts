@@ -8341,6 +8341,80 @@ describe("段 6 the session-plan tools: the flag, the presentation, the bindings
     ]);
   });
 
+  it("(e2) a provider id reused in a later response is not refused by an earlier response's done (D65, P3-1)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      responses: [
+        callsResponse([
+          {
+            id: "call-done",
+            name: "update_session_plan",
+            input: {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "done",
+            },
+          },
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        callsResponse([
+          {
+            id: "call-done",
+            name: "update_session_plan",
+            input: {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "ready",
+            },
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    const pending = sessionWorkMain.mock.calls.find(
+      ([payload]) =>
+        payload.op === "record_task_link" && payload.outcome === "pending",
+    )?.[0];
+    await h.owner.answer(
+      context,
+      proposalAnswer(question, {
+        stagingId: pending?.refId,
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    completed(await started);
+
+    // Only the first response's done is refused; the second response reuses the id,
+    // and its update reaches Native.
+    expect(observed.errors).toEqual([
+      { id: "call-done", message: "SESSION_PLAN_REFUSED" },
+    ]);
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toContain(
+      "set_task_status_agent",
+    );
+  });
+
   it("(f) the plan writes are capped by the turn's tool-call budget, and a refused call never reaches Native (D54)", async () => {
     const sessionWorkMain = planNative("in_progress");
     const observed = newObserved();

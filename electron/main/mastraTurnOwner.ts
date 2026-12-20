@@ -1114,6 +1114,9 @@ export function createMastraTurnOwner(
       // `done` that shares the response with a proposal is refused; the proposal runs.
       // Only while the plan tools are open: with the flag closed this is not run.
       if (sameResponseDone) {
+        // 集合は応答ごとに作り直す。前の応答の id は、provider が次の応答で再利用しうる（P3-1）。
+        // 前の応答の道具は、この応答を送る前に全部済んでいる（逐次の実行）。
+        sameResponseDone.clear();
         const responseCalls = response.blocks.flatMap((block) =>
           block.type === "tool_use"
             ? [{ name: block.name, args: block.input, id: block.id }]
