@@ -25,7 +25,7 @@ import {
 
 /** AI に渡す説明（英語。D46：短く、grimodex-author の点検は PR の前）。 */
 export const SESSION_PLAN_UPDATE_DESCRIPTION =
-  "Change this conversation's task plan. Use action add_tasks to add tasks (title, optional criterion, expectsWrite), set_task_status to change one task's status (taskId and expectedTaskVersion exactly as get_session_plan returns them; statusReason is optional), reorder_tasks to reorder the active plan (taskIds in the new order and expectedPlanVersion), or raise_expects_write to set expectsWrite to true on one task. Titles and criteria cannot be changed later, and tasks cannot be deleted. A task can be marked done only when its completion conditions are met; otherwise the call is refused.";
+  "Change this conversation's task plan, one action per call. add_tasks adds tasks (title, expectsWrite, optional criterion). set_task_status sets a task's status (taskId, status, expectedTaskVersion = its get_session_plan version; optional statusReason). reorder_tasks reorders the plan (taskIds in the new order; expectedPlanVersion = the plan's version). raise_expects_write sets expectsWrite to true (taskId, expectedTaskVersion). Titles and criteria are fixed; tasks are never deleted. A task can be marked done only when its completion conditions are met; otherwise the call is refused.";
 
 const ACTIONS = [
   "add_tasks",
