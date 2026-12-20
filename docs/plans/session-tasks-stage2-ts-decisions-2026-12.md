@@ -75,3 +75,21 @@
 7. 起動 JS の測定（段 6 の後。独立した commit で報告）。
 
 各段の後に、対象の試験を Node 22 で流し、Rust の検査（`cargo-fast.sh` の下、`heavy-build.lock`）を回す。mutation の前に、この判断記録を読み直す。
+
+## 7. 統合の返事と決定（12-20、d7387c69c への回答）
+
+本節は 5 節と 6 節を置き換える。5 節の U1〜U5 は下のとおり決まった。
+
+- **U1（了承）：** 件数の規則は、active な plan がある会話だけに適用する。`in_progress` が 0 件・2 件以上なら提案を拒む。拒否の文は固定文にする（例：「in_progress の手順を 1 件にしてから提案してください」）。手順の題・条件の文は入れない。release-limits 用に 1 行（文面と発生条件）を報告に付ける。段 5 は進めてよい。
+- **U2（了承）：** 旗は main 側だけに置き、既定は閉じ、renderer は変えない。この枝では開けない。開けるのは利用者の確認の後（統合が伺う）。
+- **U3（(i) に決定）：** manifest に `update_session_plan` を入れる。問 471 で利用者に「ほかの道具に plan を付けるとビルドの検査が拒む」と約束しているため、(ii) では守れない。条件は次のとおり。
+  1. parity の除外は名前の定数にする（`get_session_plan` と `update_session_plan` の 2 本ちょうど）。「除外の集合がこの 2 本と一致する」試験を足す。3 本目が増えたら赤になる。
+  2. golden は 45 件に改める。diff は「追加の 1 件だけ」にし、PR 本文に示す。
+  3. plan 効果の道具が、capability の発行・承認の経路・renderer の executor・MCP の道具の一覧に出ないことを、静的試験で固定する。
+  4. TS と Rust（build.rs）の両方の検査が、他の道具の `plan` を拒む試験を持つ。
+  5. manifest の JSON は renderer の起動 graph に入る見込みなので、増分を測って報告する（非 H2 の枠 +4,096 B 内。独立 commit）。
+- **U4（了承）：** 自動では閉じない。AI は done にできない。作者は done にできる。`authority-revoked` で renderer が実行しなかったと返した時だけ `failed` にする。release-limits 用に「結果不明の pending は、作者が閉じるまで AI の done を止める」を 1 行報告に付ける。
+- **U5（軽い品質ゲートは PR の前、LLM の影響評価は旗を開ける前）：** 説明文は grimodex-author の手順で短く書き、`test:quality` と関連の検査を PR の前に通す。LLM を使う評価の実走（API 費用）は、旗が閉じている間は説明文が AI に出ないため、旗を開ける前の条件として PR 本文と本記録に書く。impact-gate の skill が PR 前の実施を必須にしているかは、skill を読んで確かめて報告する（未確認）。
+- **FYI（D16）：** 了承。
+- **順序：** 段 2（manifest と ADR）→ 3（読み）→ 4（書き）→ 5（提案の受付）→ 6（旗）→ 7（起動 JS の測定）。push はしない。
+- **起動 JS の基点：** origin/master `a362f9516` が CI の値（初回 1,241,894、MapPanel 100,691）と一致することを、/tmp の作業場で確かめてから比べる。5b の merge の後は基点が変わる（5b は +182 B、MapPanel +5 B）ので、測るたびに基点を取り直す。/tmp は `df -i` で 20 万以上の空きを確かめる。hard link は tmpfs と NVMe の間で張れないため、node_modules は実体の複製（cp -a）にし、測ったら複製を消す。
