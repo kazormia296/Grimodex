@@ -58,7 +58,7 @@ struct ReferenceBefore {
     version: Option<i64>,
     digest: String,
     // Keep the reference fields and digest instead of holding every affected scene body.
-    fields: Vec<(&'static str, &'static str, Value)>,
+    fields: Vec<(&'static str, &'static str, Option<Value>)>,
 }
 
 #[derive(Default)]
@@ -116,13 +116,7 @@ impl ReferenceCascade {
                 digest,
                 fields: fields
                     .iter()
-                    .map(|&(path, pointer)| {
-                        (
-                            path,
-                            pointer,
-                            snapshot.pointer(pointer).cloned().unwrap_or_default(),
-                        )
-                    })
+                    .map(|&(path, pointer)| (path, pointer, snapshot.pointer(pointer).cloned()))
                     .collect(),
             });
         }
@@ -140,7 +134,7 @@ impl ReferenceCascade {
             let changed_paths = before
                 .fields
                 .iter()
-                .filter(|(_, pointer, value)| after.pointer(pointer) != Some(value))
+                .filter(|(_, pointer, value)| after.pointer(pointer) != value.as_ref())
                 .map(|(path, _, _)| (*path).to_string())
                 .collect::<Vec<_>>();
             if changed_paths.is_empty() {

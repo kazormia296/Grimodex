@@ -7427,7 +7427,14 @@ pub(crate) fn collect_event_snapshot(
         rusqlite::params![event_id],
         |row| row.get(0),
     )?;
-    let event_data: Value = serde_json::from_str(&event_json)?;
+    let mut event_data: serde_json::Map<String, Value> = serde_json::from_str(&event_json)?;
+    // 未設定なら列追加前の journal と同じ鍵・並びを保つ。
+    if event_data
+        .get("authorRevealSceneId")
+        .is_some_and(Value::is_null)
+    {
+        event_data.shift_remove("authorRevealSceneId");
+    }
 
     let participants = {
         let mut stmt = conn.prepare(
@@ -7974,11 +7981,11 @@ pub(crate) fn apply_event_snapshot(
         None => None,
     };
 
-    // 作者の開示の場面も、旧欄と同じ確認を通す（統合 D-8）。journal の値を戻すが、参照先が無ければ NULL。
+    // 作者の開示先は、同じ作品の場面として残っている場合だけ戻す。
     let author_reveal_scene_id: Option<String> = match ed["authorRevealSceneId"].as_str() {
         Some(sid) => {
             let n: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
+                "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'",
                 rusqlite::params![sid, project_id],
                 |r| r.get(0),
             )?;
@@ -10278,16 +10285,16 @@ fn agent_event_update_with_request_and_authority_impl(
                 authority_paths,
                 ..
             } = derived;
+            let has_date_input = payload.precision.is_some()
+                || payload.start_granularity.is_some()
+                || payload.end_granularity.is_some()
+                || payload.start_time.is_some()
+                || payload.end_time.is_some()
+                || payload.start_minute.is_some()
+                || payload.end_minute.is_some();
             if payload.surface.as_deref() == Some("mcp")
                 && authority_paths.is_empty()
-                && !(repair.is_some()
-                    && (payload.precision.is_some()
-                        || payload.start_granularity.is_some()
-                        || payload.end_granularity.is_some()
-                        || payload.start_time.is_some()
-                        || payload.end_time.is_some()
-                        || payload.start_minute.is_some()
-                        || payload.end_minute.is_some()))
+                && !(repair.is_some() && has_date_input)
             {
                 anyhow::bail!("NEX_EVENT_UPDATE_NO_CHANGE: event update must change at least one field");
             }
@@ -10453,7 +10460,11 @@ fn agent_event_update_with_request_and_authority_impl(
             if let Some(repair) = repair {
                 repair.record_authority(conn, &payload.project_id, &payload.event_id, &now)?;
             }
-            if payload.surface.as_deref() == Some("manual") {
+            // 同値の日・分や補修時の日付は authority_paths に残らないので、入力の有無も見る。
+            let author_only = payload.author_reveal_scene_id.is_some()
+                && authority_paths.is_empty()
+                && !has_date_input;
+            if payload.surface.as_deref() == Some("manual") && !author_only {
                 // Keep existing manual ownership behavior outside generated or explicitly locked dates.
                 let mut protected = std::collections::HashSet::new();
                 if repair.is_none() {

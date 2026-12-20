@@ -28,9 +28,8 @@ use crate::idempotency::{
     insert_idempotent_response, load_idempotent_response, payload_fingerprint, IdempotencyRequest,
 };
 use crate::narrative_extraction::change_feed::{
-    append_narrative_change_transaction_in_tx, drop_null_author_reveal_key,
-    AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind, NarrativeChangeEventInput,
-    NarrativeChangeOrigin,
+    append_narrative_change_transaction_in_tx, AppendNarrativeChangeTransactionInput,
+    NarrativeChangeCauseKind, NarrativeChangeEventInput, NarrativeChangeOrigin,
 };
 use crate::narrative_extraction::{
     append_event_existence_decisions_in_tx, EventExistenceChange, RemovedVia,
@@ -392,9 +391,6 @@ fn feed_snapshot_digest(value: Option<&Value>) -> anyhow::Result<Option<String>>
         return Ok(None);
     };
     let mut canonical = value.clone();
-    if let Some(event_data) = canonical.get_mut("eventData").and_then(Value::as_object_mut) {
-        drop_null_author_reveal_key(event_data);
-    }
     canonicalize_feed_snapshot(&mut canonical);
     Ok(Some(format!(
         "sha256:{}",
@@ -1965,18 +1961,6 @@ mod tests {
 
     fn test_db() -> Database {
         crate::test_support::current_schema_memory().expect("current-schema fixture")
-    }
-
-    #[test]
-    fn bulk_journal_digest_ignores_only_a_null_author_scene_in_event_data() {
-        let digest = |snapshot: &Value| feed_snapshot_digest(Some(snapshot)).unwrap().unwrap();
-        let old = digest(&json!({"eventData": {"id": "event"}}));
-        let mut snapshot = json!({"eventData": {"id": "event", "authorRevealSceneId": null}});
-        assert_eq!(digest(&snapshot), old);
-        snapshot["eventData"]["authorRevealSceneId"] = json!("scene-a");
-        assert_ne!(digest(&snapshot), old);
-        let outer = json!({"eventData": {"id": "event"}, "authorRevealSceneId": null});
-        assert_ne!(digest(&outer), old);
     }
 
     fn set_event_day(event_id: String, base_version: i64) -> ChronicleBulkOperation {

@@ -163,17 +163,34 @@ fn the_author_edit_creates_no_authority_record() {
     let (initial, author) = authority_row_counts(&db);
     assert_eq!(author, 0);
 
-    // manual は保護された日付以外の一覧の欄を所有する。解除でその記録を作ってから設定する。
+    // 初回の自動日付補修後、作者の欄だけの手動解除・設定では所有を増やさない。
     let clear = update_body(2, json!({"surface": "manual", "authorRevealSceneId": ""}));
     agent_event_update_with_authority_impl(&db, clear, human_context("manual-clear")).unwrap();
     assert_eq!(author_scene(&db), None);
-    let (before, author) = authority_row_counts(&db);
-    assert!(before > initial);
-    assert_eq!(author, 0);
+    assert_eq!(authority_row_counts(&db), (initial, 0));
     let set = update_body(3, json!({"surface": "manual", "authorRevealSceneId": "scene-a"}));
     agent_event_update_with_authority_impl(&db, set, human_context("manual-set")).unwrap();
     assert_eq!(author_scene(&db).as_deref(), Some("scene-a"));
-    assert_eq!(authority_row_counts(&db), (before, 0));
+    assert_eq!(authority_row_counts(&db), (initial, 0));
+}
+
+#[test]
+fn a_manual_author_edit_with_an_unchanged_authority_field_keeps_manual_ownership() {
+    for mut extra in [json!({"title": "Event"}), json!({"startTime": 10})] {
+        let db = test_db();
+        insert_scene(&db, "scene-a", PROJECT);
+        let dated = update_body(1, json!({"startTime": 10, "startGranularity": "day"}));
+        agent_event_update_with_authority_impl(&db, dated, human_context("date")).unwrap();
+        assert_eq!(authority_row_counts(&db), (0, 0));
+        extra["surface"] = json!("manual");
+        extra["authorRevealSceneId"] = json!("scene-a");
+        agent_event_update_with_authority_impl(&db, update_body(2, extra), human_context("mixed"))
+            .unwrap();
+        assert_eq!(
+            authority_row_counts(&db),
+            (EVENT_AUTHORITY_FIELDS.len() as i64, 0)
+        );
+    }
 }
 
 #[test]
@@ -262,27 +279,65 @@ fn restoring_a_snapshot_keeps_the_author_scene_only_while_the_scene_exists() {
 }
 
 #[test]
-fn a_null_author_reveal_key_does_not_change_the_event_fingerprint() -> anyhow::Result<()> {
-    const EXPECTED_PRE_COLUMN_DIGEST: &str = "TO_BE_FILLED_BY_CHRONICLE";
+fn restoring_an_author_scene_does_not_accept_a_folder_in_the_same_project() {
     let db = test_db();
-    let mut snapshot = db.with_conn(|conn| collect_event_snapshot(conn, "event"))?;
-    // SQLite の現在時刻を固定し、作者の鍵だけを変えて比較する。
-    for field in ["createdAt", "updatedAt"] {
-        snapshot["eventData"][field] = json!("2026-01-01 00:00:00");
-    }
-    let current = narrative_snapshot_digest(&snapshot)?;
-    let removed = snapshot["eventData"]
-        .as_object_mut()
-        .unwrap()
-        .remove("authorRevealSceneId");
-    assert_eq!(removed, Some(Value::Null));
-    let legacy = narrative_snapshot_digest(&snapshot)?;
-    assert_eq!(legacy, EXPECTED_PRE_COLUMN_DIGEST);
-    assert_eq!(current, EXPECTED_PRE_COLUMN_DIGEST);
-    snapshot["eventData"]["authorRevealSceneId"] = json!("scene-a");
-    let populated = narrative_snapshot_digest(&snapshot)?;
-    assert_ne!(populated, EXPECTED_PRE_COLUMN_DIGEST);
-    Ok(())
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO tree_nodes (id, project_id, node_type) VALUES ('folder', ?1, 'folder')",
+            [PROJECT],
+        )?;
+        let mut snapshot = collect_event_snapshot(conn, "event")?;
+        snapshot["eventData"]["authorRevealSceneId"] = json!("folder");
+        apply_event_snapshot(conn, PROJECT, &snapshot, Some(2), false)
+    })
+    .unwrap();
+    assert_eq!(author_scene(&db), None);
+}
+
+#[test]
+fn a_null_author_reveal_key_keeps_the_pre_column_fingerprint() -> anyhow::Result<()> {
+    const EXPECTED_PRE_COLUMN_DIGEST: &str =
+        "sha256:d5ba1ecdd168461c4c44d1dfcad5d1d33de60ca4d706ea94df738fe662ee9ea7";
+    let db = crate::test_support::current_schema_memory()?;
+    insert_project(&db, "pinned-project");
+    insert_scene(&db, "scene-a", "pinned-project");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO events (id, project_id, title, ordinal, precision, kind, secret, version,
+                                 created_at, updated_at)
+             VALUES ('event', 'pinned-project', 'Pinned event', 'a0', 'exact', 'generic', 0, 1,
+                     '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+            [],
+        )?;
+        let mut expected = json!({
+            "eventData": {
+                "createdAt": "2026-01-01 00:00:00", "detail": null, "endGranularity": "none",
+                "endMinute": null, "endTime": null, "id": "event", "kind": "generic",
+                "laneGroup": null, "locationCodexId": null, "note": null, "ordinal": "a0",
+                "precision": "exact", "primaryCodexId": null, "projectId": "pinned-project",
+                "revealSceneId": null, "secret": 0, "startGranularity": "none", "startMinute": null,
+                "startTime": null, "title": "Pinned event", "updatedAt": "2026-01-01 00:00:00",
+                "version": 1
+            },
+            "participants": [], "relations": {"asCause": [], "asEffect": []}, "sceneLinks": []
+        });
+        let snapshot = collect_event_snapshot(conn, "event")?;
+        assert_eq!(snapshot, expected);
+        assert_eq!(
+            narrative_snapshot_digest(&snapshot)?,
+            EXPECTED_PRE_COLUMN_DIGEST
+        );
+
+        expected["eventData"]["authorRevealSceneId"] = json!("scene-a");
+        apply_event_snapshot(conn, "pinned-project", &expected, Some(1), false)?;
+        let populated = collect_event_snapshot(conn, "event")?;
+        assert_eq!(populated, expected);
+        assert_ne!(
+            narrative_snapshot_digest(&populated)?,
+            EXPECTED_PRE_COLUMN_DIGEST
+        );
+        Ok(())
+    })
 }
 
 #[test]
@@ -386,6 +441,7 @@ src-tauri/crates/grimodex-db/src/agent_writes.rs:sets.push("@ = NULL".to_string(
 src-tauri/crates/grimodex-db/src/agent_writes.rs:sets.push(format!("@ = ?{param_idx}"));
 src-tauri/crates/grimodex-db/src/agent_writes.rs:if let Some(scene_id) = payload.@.as_deref() {
 src-tauri/crates/grimodex-db/src/agent_writes.rs:ensure_author_reveal_request_allowed(author_route, payload.@.as_deref())?;
+src-tauri/crates/grimodex-db/src/agent_writes.rs:let author_only = payload.@.is_some()
 src-tauri/crates/grimodex-db/src/agent_writes.rs:@: None,
 src-tauri/crates/grimodex-db/src/agent_writes/author_reveal_tests.rs:"SELECT @ FROM events WHERE id = 'event'",
 src-tauri/crates/grimodex-db/src/agent_writes/author_reveal_tests.rs:WHERE \"from\" = '@'",
@@ -399,7 +455,11 @@ src-tauri/crates/grimodex-db/src/migrate.rs:@ TEXT REFERENCES tree_nodes(id) ON 
 src-tauri/crates/grimodex-db/src/migrate.rs:"@",
 src-tauri/crates/grimodex-db/src/migrate.rs:"@",
 src-tauri/crates/grimodex-db/src/migrate.rs:conn.execute_batch("ALTER TABLE events DROP COLUMN @;")?;
+src-tauri/crates/grimodex-db/src/project_snapshots.rs:"INSERT INTO events (id, project_id, title, @)
+src-tauri/crates/grimodex-db/src/project_snapshots.rs:"SELECT @ FROM events WHERE id = 'e1'",
 src-tauri/crates/grimodex-db/src/project_snapshots/restore_links.rs:"@",
+src-tauri/crates/grimodex-db/src/project_snapshots/restore_missing_parents.rs:"@",
+src-tauri/crates/grimodex-db/src/project_snapshots/restore_missing_parents/tests.rs:if !given || (fk.table == "events" && fk.column == "@") {
 src-tauri/crates/grimodex-db/src/reference_cascade_feed.rs:OR @ IN (SELECT id FROM subtree)
 src-tauri/crates/grimodex-db/src/reference_cascade_feed_tests.rs:"SELECT @ FROM events WHERE id = 'event'",
 src-tauri/crates/grimodex-db/src/schema_cascade_feed_pin_tests.rs:"tree_nodes > events.@ SET NULL",

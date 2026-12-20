@@ -7777,6 +7777,31 @@ mod commit_undo_after_restore {
         )
     }
 
+    #[test]
+    fn undo_accepts_an_unedited_event_from_a_pre_author_column_journal() -> anyhow::Result<()> {
+        let db = prepared_db();
+        let applied = apply_current_chronicle_event(&db, "legacy-run", "event", "Event");
+        let journal = applied["journalId"].as_str().unwrap();
+        db.with_conn(|conn| {
+            // 旧版の journal は未設定の作者の鍵を持たない。live の出来事は編集しない。
+            assert_eq!(
+                conn.execute(
+                    "UPDATE narrative_commit_journals
+                     SET after_json = json_remove(
+                         after_json, '$.entities[0].snapshot.eventData.authorRevealSceneId')
+                     WHERE id = ?1 AND json_extract(after_json, '$.entities[0].entityId') = 'event'",
+                    [journal],
+                )?,
+                1
+            );
+            Ok(())
+        })?;
+        let undone = undo(&db, applied["commitId"].as_str().unwrap(), "legacy-undo")?;
+        assert_eq!(undone["status"], "undone");
+        assert_eq!(event_count(&db), 0);
+        Ok(())
+    }
+
     /// (a) 取り込み → スナップショット → 編集 → 復元 → 編集 → 取り消し。
     /// 復元の後の編集は、取り消しで消えない。
     #[test]
