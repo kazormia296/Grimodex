@@ -28,10 +28,10 @@
 | D9a | 提案の受付（結び付け、旧 D9。D9 の重複を改番）：提案の呼出しを受け取った時点（D8a と同じ場所）で、同じ会話の active な plan の `in_progress` 手順を数える。1 件なら、pending の link（`tool_call`・`stage`・`pending`）を提案の呼出しより前に書く（`main_record_task_link`、会話は `turn.identity` から）。**0 件・2 件以上なら、この提案を拒む**（D10 の範囲のみ）。 | 受入れ 9、20、設計 177 行、統合の決定 4（案） |
 | D10 | D9 の件数の規則は、**会話に active な plan がある時だけ**適用する。plan が無い会話の提案は、従来どおり手順に結ばない（設計の限界の行、DR-RB-3）。 | **要確認（U1）**。統合の決定 4 が「案」のため、範囲を読みで決めた |
 | D11 | 提案の結果で、同じ link の outcome を更新する（同じ ref の再記録）。成功は `proposed`、renderer が拒んだ・失敗したは `failed`。反映・取り消しは本文の経路（`record_prose_outcome_in_tx`）だけが決める。 | ① の `links.rs`（同じ ref は outcome の更新）、受入れ 1・6 |
-| D11a | **結果不明の扱い（案・U4）。** pending のまま残る場合：turn の停止・失効、capability の期限切れ、renderer が呼ばない。pending・結果不明の link がある間は、AI は `done` にできない（DR-RB-3 の既存の条件）。作者は手で `done` にできる。自動では閉じない。`authority-revoked` で renderer が「実行しなかった」と返した場合だけ `failed` にする。 | 設計 DR-RB-3、r2 の未決（261 行）、助言 10 |
+| D11a | **結果不明の扱い（案・U4）。** pending のまま残る場合：turn の停止・失効、capability の期限切れ、renderer が呼ばない。pending・結果不明の link がある間は、AI は `done` にできない（DR-RB-3 の既存の条件）。作者は手で `done` にできる。自動では閉じない。`authority-revoked` で renderer が「実行しなかった」と返した場合だけ `failed` にする。この例外の範囲は D14 の注記（統合の了承、12-20）が正：pending→failed の 1 種だけ（D67）。 | 設計 DR-RB-3、r2 の未決（261 行）、助言 10 |
 | D12 | 同じ会話の照合は、結び付けの書込みを `main_record_task_link` だけで行う（`require_plan_chat` が照合する）。逆引きの SQL（`links.rs` の ref だけで引く）は、TS から使わない。 | 持ち越し 6.2 |
 | D13 | `main_complete_applied_proposal` は製品のコードから呼ばない。静的試験で、呼出し元が store_tests だけであることを固定する。 | 持ち越し 6.3（推奨の 1 つ目） |
-| D14 | 停止・turn の失効では、読み・書き・結び付けを拒む（`hooks.assertLive` を呼出しの前後に置く）。再開で書込みは再実行しない。 | 受入れ 11、§1.5 |
+| D14 | 停止・turn の失効では、読み・書き・結び付けを拒む（`hooks.assertLive` を呼出しの前後に置く）。再開で書込みは再実行しない。【注記・例外（統合の了承、12-20）】D11a の例外として、main が既に作った pending の link の outcome を pending→failed に更新する 1 種だけは、失効の後も書く。これは AI の呼出しに起因する書込みではなく、main の記録の整合（宙に浮いた pending を残さない）のため。他の値への更新（proposed・applied など）、新しい link の作成、AI の呼出し（get_session_plan・update_session_plan）は、失効の後も拒む（D67）。 | 受入れ 11、§1.5、D11a |
 | D15 | **旗は main 側だけに置く。** 既定は閉じ（`SESSION_PLAN_TOOLS_OPEN = false` 相当、main の `mastraTurnOwner` が見ている門の隣）。閉じている時は、main が 2 本の名前を提示せず、呼ばれても拒む。renderer は変更しない（renderer は信頼しない側。道具の名前を足さない）。旗を開けるのは利用者の確認の後。 | 助言 2、設計 DR-RB-4（Mastra の経路だけ）。**U2** |
 | D16 | 履歴の復元：`get_session_plan` の保存結果は、M4 の読みと同じく `CHANGED_SOURCE_RESULT` に置く（`durableMemoryHistory.ts:113` の `readTools` に足す形、または同等の集合）。`update_session_plan` は既存の書込みの扱い。手順の文が、古い結果として再注入されるのを減らす。問 458 の範囲（手順の文の送信は承認済み）の内側。 | 助言 7（`durableMemoryHistory.ts:21・113` を読んだ） |
 | D18 | ADR 008 の追補は、問 471 の文言で書く（名指しの 2 本、`plan`、`request_task_grant` の除外、広げる時は確認）。 | 問 471、統合の決定（ADR 案は設計 220 行の範囲で了承） |
@@ -165,3 +165,20 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 - 未実行：`electron/main/sessionTasksProse.pipeline.spec.ts` は実 Rust（napi）を要し、`electron/native/grimodex-node` に `.node` が無いので、段 5 では実行しない。期待の書換え（renderer の stagingId を返さない）は行うが、PR の前に実行する。
 - 実行（Node 22、2026-12-20、commit da6630fa2・ec6c89f4c・3125088ed・375e8a8d7 の時点）：`sessionPlanProposal.test.ts` 11 件、`sessionPlanWrite`・`sessionPlanProposal`・`sessionPlanRead` の 3 ファイル 94 件、`mastraTurnOwner.test.ts` と周辺の owner の試験・静的試験 5 ファイル 281 件（段 5 の describe は 8 件）、`sessionPlanTools.static.test.ts` 10 件、electron の `tsc --noEmit` は rc=0。変更したファイルの eslint は、`mastraTurnOwner.ts` の `no-useless-assignment`（update_codex_entry の分岐）1 件を除いて rc=0。この 1 件は段 5 より前（HEAD）から出ていて、段 5 の変更では無い。
 - 手順の更新の上限（D54）と集合の試験（D55）は、束ね（`createSessionPlanUpdateBinding`）の `maxCallsPerTurn` の試験と、manifest から導く集合の試験で確かめた。配線（owner から渡す値）は段 6 の作業。
+
+## 11. 段 6 の判断（旗、owner の配線、D61 以降）
+
+- 統合の返事（12-20、段 5 の確認への回答）：D14 への D11a の例外の注記は了承。例外は「main が既に作った pending の link の outcome を pending→failed に更新する 1 種だけ」。失効の後も AI の呼出し（読み・書き）と新しい link の作成は拒む。注記は、AI の呼出しに起因する書込みではなく main の記録の整合のためと書く。段 6（旗、owner の配線、D35 の結合試験、受入れ 7 の接続）に進んでよい。push はしない。`mastraTurnOwner.ts` の既存の `no-useless-assignment` は触らない。
+- 事実（コードで確かめた）：renderer の `MASTRA_MAIN_TOOL_NAMES`（`chatTurnMastraEngine.ts`）に両名は無い。wire の起動の検査で両名は拒まれる（D33）。owner は `request.tools` の名前ごとに束を引き、無い名前は `invalid`。モデルへの定義と宣言（`declaredToolNames`）は `toolDefinitions` から来る（`auditRequest.tools`）。確認は `assertTurnAuthority`（`ai_policy` の読み、停止と失効）。停止の口は `h.owner.cancel`（試験）。
+
+| ID | 判断 | 根拠 |
+| --- | --- | --- |
+| D61 | 旗は `export const SESSION_PLAN_TOOLS_OPEN: boolean = false`（`mastraTurnOwner.ts`、既存の門 `open` の隣）。owner のオプション `sessionPlanToolsOpen` は、既定で旗の値を使う。本番（`index.ts`）は渡さない。試験だけが true を渡す。旗の値を真にする変更は、利用者の確認の後の別の変更（この枝では開けない）。 | D15、U2、統合の条件 (c)。 |
+| D62 | 道具の提示は main が turn ごとに行う。旗が開いている時だけ、両名（`get_session_plan`・`update_session_plan`）の定義・束・宣言を足す。renderer の要求（`request.tools`）に名前が無くても足す。要求が両名を含む時は、旗が閉じていれば現行どおり `invalid` で拒み、開いていれば main の提示に一つにまとめる。 | D15「main が提示」。renderer は変えない（`MASTRA_MAIN_TOOL_NAMES` に名前が無い、事実）。 |
+| D63 | **D33 からの変更**：wire（`mastraAgentTurnWire.ts` の `MASTRA_AGENT_TURN_START_TOOL_NAMES`）には、段 6 でも両名を足さない。提示を main の内部で行うので wire の受付は要らず、足すと renderer の要求で道具の有無が決まる経路になる（D15 と合わない）。**統合の確認を求める**（D33 の分け方を変えるため）。 | D15、D33、統合の分け方。 |
+| D64 | 読みと書きの確認は、既存の `assertTurnAuthority`（停止・失効・`projectAiChatPolicyAllows`）を注入する（D42）。停止の確認は `assertActionLive`（N-API の呼出しの前と後。D30）。新しい確認は作らない。 | D42、D30、D25。 |
+| D65 | 同じ応答の done の規則（受入れ 7）は、送信の関数（`sendFor`）が応答を受けた直後に、応答の全部の `tool_use` へ `sameResponseDoneRefusals` を適用し、拒む呼出しの toolCallId を turn の集合に入れる。update の束の前で、その呼出しを `SESSION_PLAN_REFUSED` で拒む（N-API も上限も使わない）。同じ応答の提案は実行する。 | D41、受入れ 7。応答の全部を見られるのは `sendFor` だけ。 |
+| D66 | 結び付けの口（`sessionPlanProposal`）は、旗が開いている時だけ使う。閉じていれば、注入があっても読みも書きも走らない（D49 の既定）。本番の注入は `index.ts` で、旗の値が真の時だけ行う。 | D49（本番の注入は段 6、旗と一緒）。 |
+| D67 | 失効後の例外（統合の了承）：settle は pending→failed の 1 種だけ（`outcome: "failed"` の固定）。失効の後は `assertLive` を呼ばない（例外だから）。AI の読み・書き・新しい結び付けは、失効の後は確認で拒む（N-API を呼ばない）。試験：D35 群の「権限失効」。 | D14 の注記、D11a、統合の了承。 |
+| D68 | 結合試験（D35、統合の条件 (c)、同じ試験群）：(a) 旗を開いた経路：get_session_plan → update（in_progress にする）→ propose（pending を質問の前に書く）→ 受入れ → proposed。(b) 旗が閉じた既定：両名は束にも定義にも現れず、呼ばれても拒み、読みも書きも 0 回。結び付けの口を注入しても、旗が閉じていれば読みも書きも 0 回。(c) 停止（cancel）で読みと書きが拒まれる。(d) 権限失効（chat 方針の変更）で読みと書きが拒まれる。(e) 同じ応答の done は拒み、提案は実行する。(f) cap は turn の `maxToolCalls`（D54 の配線）。 | D35、受入れ 7・11・13・20、統合の条件 (c)。 |
+| D69 | 未実行・未決：pipeline spec（`.node` が無い。PR の前）、起動時の JS の測定（段 7）、道具の説明文の品質ゲート（U5、PR の前）、`mastraTurnOwner.ts` の既存の `no-useless-assignment`（触らない）。 | 統合の指示。 |
