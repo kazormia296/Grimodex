@@ -8198,6 +8198,21 @@ describe("段 6 the session-plan tools: the flag, the presentation, the bindings
             { toolCallId: "call-read", signal: input.signal },
           ),
         ).rejects.toThrow();
+        const write = input.bindings?.find(
+          (candidate) => candidate.name === "update_session_plan",
+        );
+        if (!write) throw new Error("write binding missing");
+        await expect(
+          write.execute(
+            {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "in_progress",
+            },
+            { toolCallId: "call-set", signal: input.signal },
+          ),
+        ).rejects.toThrow();
       },
     });
     const { context } = h.newContext();
@@ -8206,11 +8221,8 @@ describe("段 6 the session-plan tools: the flag, the presentation, the bindings
     };
     await h.owner.start(context, startRequest(TURN_A));
 
-    expect(
-      sessionWorkMain.mock.calls.filter(
-        ([payload]) => payload.op === "read_plan",
-      ),
-    ).toHaveLength(0);
+    // Neither the read nor the write reached Native.
+    expect(sessionWorkMain).not.toHaveBeenCalled();
   });
 
   it("(d) a revoked chat policy refuses the plan read before it reaches Native, as the send check does (D64)", async () => {
@@ -8243,11 +8255,27 @@ describe("段 6 the session-plan tools: the flag, the presentation, the bindings
             { toolCallId: "call-read", signal: input.signal },
           ),
         ).rejects.toThrow();
+        const write = input.bindings?.find(
+          (candidate) => candidate.name === "update_session_plan",
+        );
+        if (!write) throw new Error("write binding missing");
+        await expect(
+          write.execute(
+            {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "in_progress",
+            },
+            { toolCallId: "call-set", signal: input.signal },
+          ),
+        ).rejects.toThrow();
       },
     });
     const { context } = h.newContext();
     await h.owner.start(context, startRequest(TURN_A));
 
+    // Neither the read nor the write reached Native.
     expect(sessionWorkMain).not.toHaveBeenCalled();
   });
 
