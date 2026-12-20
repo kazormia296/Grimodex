@@ -4238,6 +4238,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn chronicle_reveal_author_scene_before_the_old_scene_is_still_chosen() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, title, status, sort_order)
+               VALUES ('s1', 'p1', 'scene', 'S1', 'draft', 1), ('s2', 'p1', 'scene', 'S2', 'draft', 2);",
+        )
+        .unwrap();
+        insert_reveal_event(&conn, "e1", Some("s2"), Some("s1"));
+        assert_eq!(
+            chronicle_event_reveal_scene_ids(&conn, "p1").unwrap(),
+            vec![("e1".to_string(), "s1".to_string())]
+        );
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        assert_eq!(rows[0].reveal_scene_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn an_empty_old_field_with_no_author_scene_is_not_a_reveal_in_either_schema() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        insert_reveal_event(&conn, "e-empty", Some(""), None);
+        assert!(chronicle_event_reveal_scene_ids(&conn, "p1").unwrap().is_empty());
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        assert_eq!(rows[0].reveal_scene_id, None);
+
+        conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")
+            .unwrap();
+        assert!(chronicle_event_reveal_scene_ids(&conn, "p1").unwrap().is_empty());
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        assert_eq!(rows[0].reveal_scene_id, None);
+    }
+
+    #[test]
+    fn a_read_only_version_56_db_without_the_author_column_reads_the_old_field() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        insert_scene(&conn, "s1", "p1", "S1", "draft");
+        insert_reveal_event(&conn, "old-only", Some("s1"), None);
+        conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")
+            .unwrap();
+        conn.pragma_update(None, "user_version", 56).unwrap();
+        conn.pragma_update(None, "query_only", true).unwrap();
+
+        assert_eq!(
+            chronicle_event_reveal_scene_ids(&conn, "p1").unwrap(),
+            vec![("old-only".to_string(), "s1".to_string())]
+        );
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        assert_eq!(rows[0].reveal_scene_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
     fn test_get_project() {
         let conn = make_simple_db();
         insert_project(&conn, "proj1", "My Novel");
