@@ -8417,6 +8417,60 @@ describe("段 6 the session-plan tools: the flag, the presentation, the bindings
     });
   });
 
+  it("(g2) when main's own check fails at the answer, the link stays pending: only the renderer's refusal, with the check passing, settles it failed (D51c, D67)", async () => {
+    let policyAllowed = true;
+    const sessionWorkMain = planNative("in_progress");
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      policyDbExecute: async () =>
+        readAnswer([
+          {
+            ai_policy: policyAllowed
+              ? FULL_AI_POLICY_JSON
+              : DISABLED_POLICY_JSON,
+          },
+        ]),
+      responses: [
+        callsResponse([
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    policyAllowed = false;
+    await h.owner.answer(context, {
+      requestId: question.requestId,
+      refusal: "authority-revoked",
+    });
+    await started.catch(() => undefined);
+
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
+      "read_plan",
+      "record_task_link",
+    ]);
+    expect(sessionWorkMain.mock.calls.at(-1)?.[0]).toMatchObject({
+      outcome: "pending",
+    });
+    expect(observed.errors.map((error) => error.id)).toEqual(["call-propose"]);
+  });
+
   it("keeps the flag closed in this change (D15, D61)", () => {
     expect(SESSION_PLAN_TOOLS_OPEN).toBe(false);
   });
