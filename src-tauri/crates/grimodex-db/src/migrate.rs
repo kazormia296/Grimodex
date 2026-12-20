@@ -521,10 +521,8 @@ impl Database {
         Ok(())
     }
 
-    /// 復元の検査（force_full）の移行。列の無い健全な版 53〜56 は差分移行、列のある健全な版 56 とそれ以外の版は全移行を通る。
+    /// 復元の検査では、現行の版に揃った DB は通常の移行と同じく早期終了する。
     /// 移行した写しは、復元などでそのまま作品の DB になる。
-    /// Normal workspace open uses `migrate()` so current schemas stay on the
-    /// read-only fast path.
     pub(crate) fn migrate_for_restore_preflight(&self) -> anyhow::Result<()> {
         self.migrate_impl(true)
     }
@@ -537,46 +535,40 @@ impl Database {
             current <= SCHEMA_VERSION,
             "workspace schema version {current} is newer than supported version {SCHEMA_VERSION}"
         );
-        if !force_full {
-            if current == SCHEMA_VERSION {
-                // A current marker is not sufficient when an interrupted or
-                // prerelease migration left required physical objects absent.
-                // The checkpoint is read-only, so a healthy workspace retains
-                // the non-blocking open path.
-                if !has_current_schema_checkpoint_invariants(&conn)? {
-                    // Fall through to the idempotent DDL below.
-                } else {
-                    // Crash recovery is an open-time operational invariant, not a
-                    // schema revision. The helper first performs a read-only EXISTS
-                    // check, so the healthy current-version path never takes a write
-                    // lock (and cannot sit behind an unrelated SQLite writer).
-                    Self::recover_interrupted_post_effect_runs(&conn)?;
-                    return Ok(());
-                }
-            }
+        if current == SCHEMA_VERSION
+            && has_current_schema_checkpoint_invariants(&conn)?
+            // 復元候補では、checkpoint の対象外の context_mode 列も確認し、欠けていれば全移行で補う。
+            && (!force_full
+                || conn
+                    .prepare("SELECT 1 FROM pragma_table_info('tree_nodes') WHERE name='context_mode'")?
+                    .exists([])?)
+        {
+            Self::recover_interrupted_post_effect_runs(&conn)?;
+            return Ok(());
+        }
 
-            if current == grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION
-                && grimodex_core::workspace_schema::is_previous_workspace_schema_write_compatible(
-                    &conn,
-                )?
-            {
-                // The immediately previous marker may already carry every
-                // current physical invariant after a prerelease/interrupted
-                // marker update. Avoid replaying the full migration merely to
-                // advance the marker. Finalization rechecks the invariant under
-                // a zero-wait write reservation so an older process cannot
-                // mutate the schema between the probe and stamp.
-                let recovery_required = Self::has_interrupted_post_effect_runs(&conn)?;
-                match Self::try_finalize_previous_schema_without_wait(&conn, SCHEMA_VERSION)? {
-                    ConvergedPreviousFinalize::Finalized => return Ok(()),
-                    ConvergedPreviousFinalize::Busy if !recovery_required => return Ok(()),
-                    ConvergedPreviousFinalize::Busy => {
-                        anyhow::bail!(
-                            "workspace crash recovery is blocked by another SQLite writer; retry after it finishes"
-                        )
-                    }
-                    ConvergedPreviousFinalize::NeedsFullMigration => {}
+        if !force_full
+            && current == grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION
+            && grimodex_core::workspace_schema::is_previous_workspace_schema_write_compatible(
+                &conn,
+            )?
+        {
+            // The immediately previous marker may already carry every
+            // current physical invariant after a prerelease/interrupted
+            // marker update. Avoid replaying the full migration merely to
+            // advance the marker. Finalization rechecks the invariant under
+            // a zero-wait write reservation so an older process cannot
+            // mutate the schema between the probe and stamp.
+            let recovery_required = Self::has_interrupted_post_effect_runs(&conn)?;
+            match Self::try_finalize_previous_schema_without_wait(&conn, SCHEMA_VERSION)? {
+                ConvergedPreviousFinalize::Finalized => return Ok(()),
+                ConvergedPreviousFinalize::Busy if !recovery_required => return Ok(()),
+                ConvergedPreviousFinalize::Busy => {
+                    anyhow::bail!(
+                        "workspace crash recovery is blocked by another SQLite writer; retry after it finishes"
+                    )
                 }
+                ConvergedPreviousFinalize::NeedsFullMigration => {}
             }
         }
 
@@ -11202,33 +11194,112 @@ mod tests {
     }
 
     #[test]
-    fn a_healthy_version_56_db_with_the_column_runs_the_full_migration_under_force_full() -> anyhow::Result<()> {
-        // この試験は、列のある健全な版 56 の強制移行（force_full）が全移行を通る従来の挙動を保つことを確かめる。
-        // 全移行だけが書く context_mode の補修で判別する。
-        let path = temp_database_path("author-reveal-v56-full");
-        let db = Database::new(&path)?;
-        db.migrate()?;
-        db.with_conn(|conn| {
-            conn.execute_batch(
-                "INSERT INTO projects (id) VALUES ('p');
-                 INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
-                 VALUES ('note', 'p', 'note', 'a0', NULL);",
+    fn restore_preflight_preserves_note_and_payoff_rows_on_healthy_v56() -> anyhow::Result<()> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        for (kind, order) in [("note", "a0"), ("scene", "a1")] {
+            crate::domain_writes::tree_node_create(
+                &db,
+                serde_json::from_value(json!({
+                    "projectId": "default-project", "id": kind, "nodeType": kind,
+                    "title": kind, "sortOrder": order, "origin": "human",
+                    "requestId": kind, "eventUid": kind, "sessionId": "session"
+                }))?,
             )?;
+        }
+        crate::foreshadow::create(
+            &db,
+            serde_json::from_value(json!({
+                "projectId": "default-project", "id": "f", "title": "伏線", "origin": "human",
+                "requestId": "create-f", "eventUid": "create-f", "sessionId": "session",
+                "payoffSceneId": "scene", "payoffFromPos": 1, "payoffToPos": 2
+            }))?,
+        )?;
+        let rows = || {
+            [
+                "SELECT * FROM tree_nodes WHERE id = 'note'",
+                "SELECT * FROM foreshadows WHERE id = 'f'",
+                "SELECT COUNT(*) AS count FROM foreshadow_payoffs",
+            ]
+            .map(|sql| db.execute(sql, &[], "all").expect("read rows"))
+        };
+        let before = rows();
+        assert_eq!(before[0][0]["context_mode"], serde_json::Value::Null);
+        assert_eq!(before[1][0]["payoff_scene_id"], "scene");
+        assert_eq!(before[2][0]["count"], 0);
+        let changes = db.with_conn(|conn| {
+            assert_empty_v56(conn)?;
+            Ok(conn.total_changes())
+        })?;
+        db.migrate_for_restore_preflight()?;
+        assert_eq!(rows(), before);
+        db.with_conn(|conn| {
+            assert_eq!(conn.total_changes(), changes);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn restore_preflight_repairs_missing_context_mode_on_current_schema() -> anyhow::Result<()> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch("ALTER TABLE tree_nodes DROP COLUMN context_mode")?;
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
             Ok(())
         })?;
         db.migrate_for_restore_preflight()?;
         db.with_conn(|conn| {
-            let mode: Option<String> = conn.query_row(
-                "SELECT context_mode FROM tree_nodes WHERE id = 'note'",
+            conn.prepare("SELECT context_mode FROM tree_nodes")?;
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn restore_preflight_repairs_a_missing_clock_trigger_on_current_schema() -> anyhow::Result<()> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER grimodex_clock_codex_state_changes_au")?;
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        db.migrate_for_restore_preflight()?;
+        db.with_conn(assert_empty_v56)
+    }
+
+    #[test]
+    fn restore_preflight_rejects_a_future_schema() -> anyhow::Result<()> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            Ok(conn.pragma_update(None, "user_version", grimodex_core::SCHEMA_VERSION + 1)?)
+        })?;
+        let error = db
+            .migrate_for_restore_preflight()
+            .expect_err("future schema");
+        assert!(error.to_string().contains("newer than supported version"));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_preflight_recovers_running_post_effect_on_current_schema() -> anyhow::Result<()> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO post_effect_runs
+                    (id, project_id, effect_type, scope_type, model, prompt_version, status)
+                 VALUES ('review', 'default-project', 'review', 'project', 'model', 'v1', 'running')",
+            )?;
+            assert_empty_v56(conn)
+        })?;
+        db.migrate_for_restore_preflight()?;
+        db.with_conn(|conn| {
+            let status: String = conn.query_row(
+                "SELECT status FROM post_effect_runs WHERE id = 'review'",
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(mode.as_deref(), Some("mentioned"));
+            assert_eq!(status, "failed");
             Ok(())
-        })?;
-        drop(db);
-        std::fs::remove_dir_all(path.parent().expect("test directory"))?;
-        Ok(())
+        })
     }
 
     #[test]
