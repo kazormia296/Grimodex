@@ -8,6 +8,7 @@ import { useAgentProseStaging } from "./useAgentProseStaging";
 import {
   useInlineAiDiff,
   type InlineAiProjectionAuthority,
+  type PrepareInlineAiSave,
 } from "./useInlineAiDiff";
 import { hasNoInlineAiPreview, useInlineAiStore } from "./inlineAiStore";
 import { proseRevertWatch } from "./proseRevertWatch";
@@ -21,6 +22,7 @@ interface EditorPaneInlineAiOptions {
   splitSceneKey: DocumentKey | null;
   stagingGroup?: GroupIndex;
   isDatabaseScene: boolean;
+  prepareSave?: PrepareInlineAiSave;
   captureSave: StagedProsePorts["captureSave"];
   persistStagedProse: StagedProsePorts["persist"];
   reloadStagedProse: StagedProsePorts["reload"];
@@ -38,6 +40,7 @@ export function useEditorPaneInlineAi({
   splitSceneKey,
   stagingGroup,
   isDatabaseScene,
+  prepareSave,
   captureSave,
   persistStagedProse,
   reloadStagedProse,
@@ -50,6 +53,7 @@ export function useEditorPaneInlineAi({
     groupIndex,
     inlineAiProjection,
     splitSceneKey,
+    isDatabaseScene ? prepareSave : undefined,
   );
   const { generate, retry, showProvidedText } = inlineAiDiff;
   // 分割ビューで両ペインが同じツールバーを二重表示しないよう、pending セッションを
