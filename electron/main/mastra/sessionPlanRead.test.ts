@@ -28,14 +28,16 @@ function plan(tasks: unknown[] = [task()]) {
 function makeBinding(raw: unknown) {
   const sessionWorkMain = vi.fn(async () => JSON.stringify(raw));
   const assertLive = vi.fn();
+  const assertAuthority = vi.fn(async () => undefined);
   const binding = createSessionPlanReadBinding({
     backend: { sessionWorkMain },
     projectId: "novel",
     chatSessionId: "chat-1",
+    assertAuthority,
     assertLive,
     countTokens: (text) => text.length,
   });
-  return { binding, sessionWorkMain, assertLive };
+  return { binding, sessionWorkMain, assertLive, assertAuthority };
 }
 
 describe("get_session_plan definition and binding", () => {
@@ -116,6 +118,7 @@ describe("get_session_plan definition and binding", () => {
       backend: { sessionWorkMain },
       projectId: "novel",
       chatSessionId: "chat-1",
+      assertAuthority: async () => undefined,
       assertLive: () => undefined,
       countTokens: () => 42,
     });
@@ -146,13 +149,15 @@ describe("get_session_plan definition and binding", () => {
     }
   });
 
-  it("checks liveness before the call and again after it", async () => {
-    const { binding, sessionWorkMain, assertLive } = makeBinding(plan());
+  it("checks the turn's authority before the call and liveness after it", async () => {
+    const { binding, sessionWorkMain, assertLive, assertAuthority } =
+      makeBinding(plan());
     await binding.execute(undefined, {
       toolCallId: "call-1",
       signal: new AbortController().signal,
     });
-    expect(assertLive).toHaveBeenCalledTimes(2);
+    expect(assertAuthority).toHaveBeenCalledTimes(1);
+    expect(assertLive).toHaveBeenCalledTimes(1);
     expect(sessionWorkMain).toHaveBeenCalledTimes(1);
   });
 
@@ -162,9 +167,10 @@ describe("get_session_plan definition and binding", () => {
       backend: { sessionWorkMain },
       projectId: "novel",
       chatSessionId: "chat-1",
-      assertLive: () => {
+      assertAuthority: async () => {
         throw new Error("MASTRA_TURN_STOPPED");
       },
+      assertLive: () => undefined,
       countTokens: () => 1,
     });
     await expect(
@@ -176,15 +182,38 @@ describe("get_session_plan definition and binding", () => {
     expect(sessionWorkMain).not.toHaveBeenCalled();
   });
 
+  it("does not read the plan when the chat policy no longer allows the turn (D42)", async () => {
+    const sessionWorkMain = vi.fn(async () => JSON.stringify(plan()));
+    const binding = createSessionPlanReadBinding({
+      backend: { sessionWorkMain },
+      projectId: "novel",
+      chatSessionId: "chat-1",
+      assertAuthority: async () => {
+        throw new Error("MASTRA_AGENT_LOOP_STOPPED");
+      },
+      assertLive: () => undefined,
+      countTokens: () => 1,
+    });
+    await expect(
+      binding.execute(undefined, {
+        toolCallId: "call-1",
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow("MASTRA_AGENT_LOOP_STOPPED");
+    expect(sessionWorkMain).not.toHaveBeenCalled();
+  });
+
   it("discards the result when the turn stops during the call", async () => {
     let calls = 0;
     const binding = createSessionPlanReadBinding({
       backend: { sessionWorkMain: vi.fn(async () => JSON.stringify(plan())) },
       projectId: "novel",
       chatSessionId: "chat-1",
+      assertAuthority: async () => undefined,
       assertLive: () => {
         calls += 1;
-        if (calls === 2) throw new Error("MASTRA_TURN_STOPPED");
+        // 読みでは、確認（assertAuthority）の後、N-API の後に一度だけ assertLive を呼ぶ。
+        if (calls === 1) throw new Error("MASTRA_TURN_STOPPED");
       },
       countTokens: () => 1,
     });
@@ -201,6 +230,7 @@ describe("get_session_plan definition and binding", () => {
       backend: {},
       projectId: "novel",
       chatSessionId: "chat-1",
+      assertAuthority: async () => undefined,
       assertLive: () => undefined,
       countTokens: () => 1,
     });
@@ -218,6 +248,7 @@ describe("get_session_plan definition and binding", () => {
         backend: { sessionWorkMain: vi.fn(async () => "null") },
         projectId: "",
         chatSessionId: "chat-1",
+        assertAuthority: async () => undefined,
         assertLive: () => undefined,
         countTokens: () => 1,
       }),

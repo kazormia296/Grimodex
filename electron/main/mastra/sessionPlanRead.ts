@@ -61,7 +61,12 @@ export interface SessionPlanReadBindingOptions {
   /** 呼び手が turn から渡す scope。AI は渡せない。 */
   readonly projectId: string;
   readonly chatSessionId: string;
-  /** 停止・失効なら投げる。呼ぶ前と呼んだ後に使う。 */
+  /**
+   * 呼ぶ前に一度、turn の確認（停止・失効と chat 方針。D42）を行う。
+   * 投げたら読まない（送信の前だけでなく、道具の実行の前にも方針を見る）。
+   */
+  readonly assertAuthority: () => Promise<void>;
+  /** 停止・失効なら投げる。N-API の呼出しの後に使う（D14）。 */
   readonly assertLive: () => void;
   readonly countTokens: (text: string) => number;
 }
@@ -197,8 +202,14 @@ function assertNoModelInput(args: unknown): void {
 export function createSessionPlanReadBinding(
   options: SessionPlanReadBindingOptions,
 ): MastraAgentToolBinding {
-  const { backend, projectId, chatSessionId, assertLive, countTokens } =
-    options;
+  const {
+    backend,
+    projectId,
+    chatSessionId,
+    assertAuthority,
+    assertLive,
+    countTokens,
+  } = options;
   if (!isId(projectId) || !isId(chatSessionId)) {
     throw new Error("SESSION_PLAN_SCOPE_INVALID");
   }
@@ -207,7 +218,7 @@ export function createSessionPlanReadBinding(
     description: SESSION_PLAN_READ_DESCRIPTION,
     execute: async (args: unknown) => {
       assertNoModelInput(args);
-      assertLive();
+      await assertAuthority();
       if (typeof backend.sessionWorkMain !== "function") {
         throw new Error("SESSION_PLAN_BACKEND_UNAVAILABLE");
       }

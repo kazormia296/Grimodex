@@ -126,3 +126,14 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 | D33 | owner の振り分け（`mastraTurnOwner.ts` の tools の受付）と wire の受付（`mastraAgentTurnWire.ts` の `MASTRA_AGENT_TURN_START_TOOL_NAMES`）は足さない。現状、turn 開始の wire の検査で get_session_plan は拒まれ、owner には届かない。 | 統合の分け方。段 6 の門（既定で閉じる）と一緒に入れる。 |
 | D34 | 道具の説明文（英語）は、grimodex-author の手順での点検が未了。段 3 の時点では仮の文。PR の前に点検する。 | D20。AI 指示は動作契約として品質の門を通す。 |
 | D35 | 統合の条件の結合試験（turn owner を通る。flag を開いた状態で get_session_plan → update_session_plan → 受入れ → outcome 更新。flag 閉じた既定では両名が現れず、呼ばれても拒む。停止と権限失効でも拒む）は、段 4・5 の部品が揃ってから入れる。段 3 では入れない。PR の前の条件として残す。 | 統合の返事（段 3 の範囲の分け方）。受入れと outcome 更新が無い段階では、試験が通る流れを作れない。 |
+| D36 | 書込みの道具は 1 本（`update_session_plan`）で、`action` で 4 種（`add_tasks`・`set_task_status`・`reorder_tasks`・`raise_expects_write`）に分ける。各 action で許す鍵は決まっていて、それ以外の鍵は拒む（identity、`op`、`executionId`、`doneBy`、`actor`、`planId`、作成の `taskId` を含む）。 | 受入れ 8（identity と ID を引数から受けない）、D5。DR-RB-4 の「手順の追加・並べ替え・状態の変更」の範囲。 |
+| D37 | 作成（`add_tasks`）の planId と task の taskId は main が発行する。planId は、会話に active な plan があればその ID（`read_plan` で読む）、無ければ新しい ID。task の taskId は毎回新しい ID。 | D6、受入れ 8。Rust の `add_tasks` は active な plan があれば、引数の planId を使わない（`write.rs` の active_plan の分岐）。 |
+| D38 | 件数の上限は N-API の前に TS で見る：配列は 1〜50、active な plan の手順数（取消し済みを含む）＋今回の件数が 50 を超えれば拒む。正本は Rust の上限（`write.rs` の `MAX_TASKS`）。 | 受入れ 13、D7。取消し済みを数えるのは Rust の数え方と同じ。 |
+| D39 | 文字数はコードポイント（`[...s].length`）で数え、NUL と単独サロゲートを拒む。題は 1〜200、条件は 0〜500（省略可）、理由は 0〜200、ID は 1〜256。 | D7、Rust の `validate_text`。単独サロゲートは Rust へ渡す前に拒む（壊れた 1 行で読み全体が落ちた教訓）。 |
+| D40 | 状態の遷移・done の条件・cancel の条件は TS で判定しない。Rust が強制する。TS は値の形だけを検査する。 | D8、DR-RB-2・3。 |
+| D41 | 同じ応答の done の規則（受入れ 7）は、応答の全部の呼出しを受けてから判定する関数（`sameResponseDoneRefusals`）として置く。提案の道具は `propose_scene_body` と `propose_setting_change` の 2 本（後者を数えるのは保守側の判断）。owner への接続は段 6 の門と一緒に入れる。 | D9、受入れ 7。1 件ずつの呼出しでは同じ応答を見られない。**統合へ（方針の分かれ目）**。 |
+| D42 | 書込みの前に、owner の確認（停止と chat 方針）を `assertAuthority` として注入し、呼ぶ。道具の実行の前にも chat 方針を見る（送信の前だけでは足りない）。読みの束（段 3）も同じ形に改める。束は方針を自分で読まない。 | D25 の判断（段 4 で決める）。既存の確認（`mastraTurnOwner.ts` の `assertTurnAuthority`）を再利用し、重ねて作らない。 |
+| D43 | N-API のエラーは固定のコードに写す（`version-conflict` → `SESSION_PLAN_VERSION_CONFLICT`、他 → `SESSION_PLAN_REFUSED`）。Rust の文面は AI に渡さない。成功の戻りは `null` だけを認める。 | 信頼境界（内部の文面を AI と UI に出さない）。adapter は束の例外の文面を UI の summary に出す。 |
+| D44 | 結果は `{ok:true}` だけ（add_tasks は main が発行した taskIds を返す）。手順の題・条件は返さない（読みは `get_session_plan`）。 | 受入れ 14 の趣旨。最小限にする。 |
+| D45 | 許可一覧に `update_session_plan` を足す（D31 の予定どおり段 4 で）。owner への振り分けと wire の受付は足さない（段 6）。 | D31・D33。 |
+| D46 | 道具の説明文は短く英語で書く。grimodex-author の点検は PR の前（D34、U5）。 | D20。 |

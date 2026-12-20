@@ -142,6 +142,7 @@ describe("session plan tools stay out of the renderer, legacy, capability and MC
         "sessionWorkMain",
         "session_work_main",
         "sessionPlanRead",
+        "sessionPlanWrite",
       ]),
     ).toEqual([]);
   });
