@@ -8145,12 +8145,11 @@ describe("段 6 the session-plan tools: the flag, the presentation, the bindings
     );
     completed(await started);
 
-    expect(observed.bindings[0]).not.toEqual(
-      expect.arrayContaining(["get_session_plan", "update_session_plan"]),
-    );
-    expect(observed.toolDefinitions[0]).not.toEqual(
-      expect.arrayContaining(["get_session_plan", "update_session_plan"]),
-    );
+    // 名前ごとに見る（片方だけが漏れても通す形にしない。P3-6）。
+    for (const name of ["get_session_plan", "update_session_plan"]) {
+      expect(observed.bindings[0]).not.toContain(name);
+      expect(observed.toolDefinitions[0]).not.toContain(name);
+    }
     // A call to a plan tool that is not presented has no binding and runs nothing.
     expect(observed.errors).toEqual([
       { id: "call-read", message: "no binding: get_session_plan" },

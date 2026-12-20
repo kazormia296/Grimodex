@@ -501,6 +501,27 @@ it("refuses a done that shares a response with a proposal before Native, and the
   expect(JSON.stringify(h.sends[1])).toContain("SESSION_PLAN_REFUSED");
 });
 
+it("with the flag closed (the default), the plan tools are not presented and a call to them runs nothing, in the real SDK loop (D61, P3-6)", async () => {
+  // No sessionPlan is given: the flag is closed, so no plan binding exists in this turn.
+  const h = fixture([], {
+    responses: [[{ id: "call-read", name: "get_session_plan", input: {} }]],
+    tools: ["propose_scene_body"],
+  });
+  await h.run();
+
+  // The provider is not offered either plan tool. The offered tool is shown in the same
+  // form, so the absence below is not a false pass from a different serialization.
+  expect(JSON.stringify(h.sends[0])).toContain('"name":"propose_scene_body"');
+  expect(JSON.stringify(h.sends[0])).not.toContain('"name":"get_session_plan"');
+  expect(JSON.stringify(h.sends[0])).not.toContain(
+    '"name":"update_session_plan"',
+  );
+  // The call comes back to the model as an unavailable tool, and nothing else runs.
+  expect(JSON.stringify(h.sends[1])).toContain(
+    "Tool not available this turn: get_session_plan",
+  );
+});
+
 it("sends started and finished with the provider ID for each read after a write", async () => {
   const calls: Call[] = [
     writes[0]!,
