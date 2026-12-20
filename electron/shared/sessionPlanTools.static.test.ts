@@ -46,6 +46,27 @@ function filesNaming(
   });
 }
 
+/** 定数の名前と、定数を置く module の import 指定。リテラルを書かずに道具を名指す形も捕まえる（P2-2）。 */
+const PLAN_TOOL_CONSTANT_NAMES = [
+  "SESSION_PLAN_TOOL_NAMES",
+  "SESSION_PLAN_READ_TOOL_NAME",
+  "SESSION_PLAN_UPDATE_TOOL_NAME",
+] as const;
+const PLAN_TOOL_MODULE_SPECIFIER = "/sessionPlanTools";
+const PLAN_TOOL_NAMING_NEEDLES = [
+  ...SESSION_PLAN_TOOL_NAMES,
+  ...PLAN_TOOL_CONSTANT_NAMES,
+  PLAN_TOOL_MODULE_SPECIFIER,
+];
+/** renderer で、定数と module の名前を置いてよい file。manifest の表示の分類に必要な 1 本だけ。 */
+const RENDERER_NAMING_ALLOWED_FILES = [
+  "src/features/chat/agent/toolManifest.ts",
+];
+
+function repoRelative(file: string): string {
+  return path.relative(REPO, file).split(path.sep).join("/");
+}
+
 describe("session plan tools stay out of the renderer, legacy, capability and MCP paths", () => {
   it("fixes the plan tool names to the two names of ADR 008's addendum", () => {
     expect(SESSION_PLAN_READ_TOOL_NAME).toBe("get_session_plan");
@@ -72,9 +93,19 @@ describe("session plan tools stay out of the renderer, legacy, capability and MC
     expect(filesNaming(files, SESSION_PLAN_TOOL_NAMES)).toEqual([]);
   });
 
-  it("names neither plan tool in the capability issuance module (ipc.ts)", () => {
+  it("names the plan tool constants and their module only in the manifest classification module", () => {
+    // 許す file は名前で固定する。除外の filter で抜けると、守りにならない（P2-2）。
+    const files = listFiles(path.join(REPO, "src")).filter((file) =>
+      isProductSource(file, [".ts", ".tsx"]),
+    );
+    expect(
+      filesNaming(files, PLAN_TOOL_NAMING_NEEDLES).map(repoRelative),
+    ).toEqual(RENDERER_NAMING_ALLOWED_FILES);
+  });
+
+  it("names neither plan tool, nor its constants or module, in the capability issuance module (ipc.ts)", () => {
     const ipc = path.join(REPO, "electron/main/ipc.ts");
-    expect(filesNaming([ipc], SESSION_PLAN_TOOL_NAMES)).toEqual([]);
+    expect(filesNaming([ipc], PLAN_TOOL_NAMING_NEEDLES)).toEqual([]);
   });
 
   it("names neither plan tool in the approval path (承認・権限の module の全件)", () => {
@@ -90,7 +121,7 @@ describe("session plan tools stay out of the renderer, legacy, capability and MC
           !/\.(test|spec|browser\.test|pipeline\.spec)\.[a-z]+$/.test(file),
       );
     expect(files.length).toBeGreaterThan(10);
-    expect(filesNaming(files, SESSION_PLAN_TOOL_NAMES)).toEqual([]);
+    expect(filesNaming(files, PLAN_TOOL_NAMING_NEEDLES)).toEqual([]);
   });
 
   it("names neither plan tool in the MCP crate's sources", () => {
