@@ -1,4 +1,4 @@
-import { useRef, useCallback, useEffect } from "react";
+import { useRef, useEffect, useState } from "react";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { announce } from "@/lib/a11y/announcer";
@@ -64,12 +64,19 @@ export interface AutoSaveFlushOptions extends QuiescenceProviderFlushOptions {
   canSaveBeforeInlineAi?: () => boolean;
 }
 
+type Preparation = "done" | "failed" | "deferred";
+
 export interface AutoSave {
   /**
    * Queues a new user mutation. Returns false while a destructive lifecycle
    * lease is active; already-pending persistence remains drainable by flush().
    */
-  schedule: () => boolean;
+  schedule: (reason?: "keep") => boolean;
+  captureReservation: () => (confirmed: () => boolean) => void;
+  prepare: (
+    dirty: () => boolean,
+    canSave: () => boolean,
+  ) => Preparation | Promise<Preparation>;
   cancel: () => void;
   /**
    * Stop background persistence without discarding the queued edit. Explicit
@@ -113,7 +120,10 @@ const autoSaveDocumentKeyProviders = new WeakMap<
   AutoSave,
   () => DocumentKey | null
 >();
-const autoSavePendingWorkChecks = new WeakMap<AutoSave, () => boolean>();
+const autoSavePendingWorkChecks = new WeakMap<
+  AutoSave,
+  (proposal?: boolean) => boolean
+>();
 const autoSaveDetachedOwners = new WeakMap<AutoSave, () => string | null>();
 let autoSaveRegistryRevision = 0;
 let draftGeneration = 0;
@@ -330,6 +340,7 @@ function autoSaveTargetsDocument(
  */
 export function hasPendingOrFailedAutoSaveForDocument(
   documentKey: DocumentKey,
+  proposal = false,
 ): boolean {
   const target = encodeDocumentKey(documentKey);
   const instances = new Set([
@@ -339,7 +350,7 @@ export function hasPendingOrFailedAutoSaveForDocument(
   return [...instances].some(
     (autoSave) =>
       autoSaveTargetsDocument(autoSave, target) &&
-      (autoSavePendingWorkChecks.get(autoSave)?.() ?? true),
+      (autoSavePendingWorkChecks.get(autoSave)?.(proposal) ?? true),
   );
 }
 
@@ -464,6 +475,9 @@ export function createAutoSave(
   let timerArmed = false;
   let delayMs = normalizeDelay(initialDelayMs);
   let pending = false;
+  // 通常予約だけに既存の受理通番を控える。保持と混ざった予約は通常保存に任せる。
+  let reservation = 0;
+  let confirmed: (() => boolean) | undefined;
   let lastFailed = false;
   let paused = false;
   /**
@@ -593,6 +607,7 @@ export function createAutoSave(
     label: "save" | "flush",
     singlePass = false,
     canSaveBeforeInlineAi?: () => boolean,
+    prepareDrain = false,
   ): Promise<void> {
     let runs = 0;
     while (pending) {
@@ -621,13 +636,15 @@ export function createAutoSave(
       // snapshot をもう 1 回保存する。失敗時は runSave が reject し、次の
       // schedule / flush まで自動再試行しない。
       pending = false;
+      confirmed = undefined;
       const epochAtStart = cancelEpoch;
       const outcome = await runSave(label, canSaveBeforeInlineAi);
       if (outcome !== "done") {
         // 失敗ではなく「今は保存しない」。dirty を戻して通常の経路（startDrain の
         // finally）に timer を張らせる。drain は pending=false にしてから呼ぶので、
         // 戻さないと打った分の再保存が消える。cancel をまたいだ場合は戻さない。
-        if (cancelEpoch === epochAtStart) {
+        // 前倒し（prepareDrain）だけは、延期の間に打った分を通常の debounce に任せる。
+        if (cancelEpoch === epochAtStart && !(prepareDrain && pending)) {
           pending = true;
           nextTimerDelayMs = outcome === "defer" ? SAVE_DEFER_RETRY_MS : null;
         }
@@ -651,12 +668,22 @@ export function createAutoSave(
     label: "save" | "flush",
     singlePass = false,
     canSaveBeforeInlineAi?: () => boolean,
+    uncommitted?: () => boolean,
   ): Promise<void> {
     if (inFlight) return inFlight;
     // drain の開始を microtask へ送ってから inFlight を公開する。saveFn が
     // 同期的に schedule しても「idle」と誤認して timer を作らない。
     const run = Promise.resolve()
-      .then(() => drain(label, singlePass, canSaveBeforeInlineAi))
+      .then(() => {
+        if (uncommitted && !uncommitted()) return;
+        // uncommitted を渡すのは前倒し（prepare）の呼び出しだけ。
+        return drain(
+          label,
+          singlePass,
+          canSaveBeforeInlineAi,
+          uncommitted !== undefined,
+        );
+      })
       .finally(() => {
         if (inFlight !== run) return;
         inFlight = null;
@@ -664,6 +691,8 @@ export function createAutoSave(
         // 失わない。flush 待機中なら flush 側がこの timer を消して即時 drain
         // し、background なら通常どおり debounce する。
         if (pending && !timerArmed) armTimer();
+        // 前倒しで版だけ進んだ場合は未確定のまま残し、勝手に再送しない。
+        if (!pending && !lastFailed && uncommitted?.()) pending = true;
         notifyAutoSaveUnsavedState();
       });
     inFlight = run;
@@ -700,6 +729,7 @@ export function createAutoSave(
     if (pending || lastFailed || inFlight) draftGeneration++;
     clearTimer();
     cancelEpoch++;
+    confirmed = undefined;
     nextTimerDelayMs = null;
     silentStreak = null;
     pending = false;
@@ -721,9 +751,12 @@ export function createAutoSave(
     if (pending && !inFlight) armTimer();
   }
 
-  function schedule(): boolean {
+  function schedule(reason?: "keep"): boolean {
     if (!canScheduleQuiescenceMutation()) return false;
     draftGeneration++;
+    if (!pending || reservation)
+      reservation = reason === "keep" ? 0 : draftGeneration;
+    confirmed = undefined;
     clearTimer();
     pending = true;
     // 実行中なら drain が pending を観測して直列 rerun する。別 timer を
@@ -806,8 +839,55 @@ export function createAutoSave(
     return pending || lastFailed ? "unsaved" : "clean";
   }
 
+  function captureReservation() {
+    const issued = pending && reservation;
+    return (check: () => boolean) => {
+      if (issued && reservation === issued && pending) confirmed = check;
+    };
+  }
+
+  // flush と違い、失敗を再試行せず、合流後の新しい予約も取りに行かない。
+  const prepare: AutoSave["prepare"] = (dirty, canSave) => {
+    const epoch = cancelEpoch;
+    const issued = reservation;
+    const sameDraft = () => epoch === cancelEpoch && issued === reservation;
+    const current = () =>
+      sameDraft() &&
+      activeAutoSaves.has(instance) &&
+      !retiringAutoSaves.has(instance) &&
+      !paused &&
+      canScheduleQuiescenceMutation() &&
+      canSave();
+    if (lastFailed || quarantineError !== null) return "failed";
+    if (!current()) return "deferred";
+    if (!inFlight && pending) {
+      if (!reservation || silentStreak || flushing || !timerArmed)
+        return "deferred";
+      if (dirty()) {
+        clearTimer();
+        startDrain(
+          "save",
+          false,
+          () => dirty() && current(),
+          () => sameDraft() && dirty(),
+        );
+      } else {
+        if (!confirmed?.()) return "deferred";
+        clearTimer();
+        pending = false;
+        confirmed = undefined;
+        notifyAutoSaveUnsavedState();
+      }
+    }
+    const result = () =>
+      current() && status() === "clean" && !dirty() ? "done" : "deferred";
+    return inFlight ? inFlight.then(result, () => "failed" as const) : result();
+  };
+
   const instance = {
     schedule,
+    captureReservation,
+    prepare,
     cancel,
     pause,
     resume,
@@ -817,7 +897,11 @@ export function createAutoSave(
   };
   autoSavePendingWorkChecks.set(
     instance,
-    () => pending || lastFailed || inFlight !== null || timerArmed,
+    (proposal) =>
+      lastFailed ||
+      inFlight !== null ||
+      ((pending || timerArmed) &&
+        !(proposal && !silentStreak && confirmed?.())),
   );
   autoSaveWriteChecks.set(
     instance,
@@ -831,64 +915,31 @@ export function useAutoSave(
   delayMs = 2000,
   lifecycle?: AutoSaveLifecycle,
 ): AutoSave {
-  const autoSaveRef = useRef<AutoSave | null>(null);
   const latestSaveFnRef = useRef(saveFn);
   const lifecycleRef = useRef(lifecycle);
   latestSaveFnRef.current = saveFn;
   lifecycleRef.current = lifecycle;
 
-  if (autoSaveRef.current === null) {
-    autoSaveRef.current = createAutoSave(
-      (options) => latestSaveFnRef.current(options),
-      delayMs,
-    );
-  }
+  // 予約の捕捉も前倒しも登録した同じ instance に閉じる。保存先だけは毎回最新を読む。
+  const [instance] = useState(() =>
+    createAutoSave((options) => latestSaveFnRef.current(options), delayMs),
+  );
   autoSaveDocumentKeyProviders.set(
-    autoSaveRef.current,
+    instance,
     () => lifecycleRef.current?.documentKey?.() ?? null,
   );
   autoSaveDetachedOwners.set(
-    autoSaveRef.current,
+    instance,
     () => lifecycleRef.current?.detachedOwner?.() ?? null,
   );
 
-  const schedule = useCallback((): boolean => {
-    return autoSaveRef.current?.schedule() ?? false;
-  }, []);
-
-  const cancel = useCallback(() => {
-    autoSaveRef.current?.cancel();
-  }, []);
-
-  const pause = useCallback(() => {
-    autoSaveRef.current?.pause();
-  }, []);
-
-  const resume = useCallback(() => {
-    autoSaveRef.current?.resume();
-  }, []);
-
-  const flush = useCallback(async (options?: AutoSaveFlushOptions) => {
-    await autoSaveRef.current?.flush(options);
-  }, []);
-
-  const setDelay = useCallback((nextDelayMs: number) => {
-    autoSaveRef.current?.setDelay(nextDelayMs);
-  }, []);
-
-  const status = useCallback(
-    (): AutoSaveStatus => autoSaveRef.current?.status() ?? "clean",
-    [],
-  );
+  useEffect(() => {
+    instance.setDelay(delayMs);
+  }, [delayMs, instance]);
 
   useEffect(() => {
-    setDelay(delayMs);
-  }, [delayMs, setDelay]);
-
-  useEffect(() => {
-    const instance = autoSaveRef.current;
     lifecycleRef.current?.onActivate?.();
-    const unregister = instance ? registerAutoSaveForQuiesce(instance) : null;
+    const unregister = registerAutoSaveForQuiesce(instance);
     return () => {
       // A retiring document save session must freeze its freshness boundary
       // before flush() can invoke the detached editor closure.
@@ -897,14 +948,10 @@ export function useAutoSave(
       // 契約に任せ、reject は終端して未処理 Promise にしない。flush が完了
       // するまでは registry に残し、直後の workspace 切替がこの書き込みを
       // 待てるようにする。
-      if (!instance) {
-        unregister?.();
-        return;
-      }
       const existingUnregisters = retiringAutoSaves.get(instance);
       const unregisters = existingUnregisters ?? new Set();
       const previousSize = unregisters.size;
-      if (unregister) unregisters.add(unregister);
+      unregisters.add(unregister);
       retiringAutoSaves.set(instance, unregisters);
       if (!existingUnregisters || unregisters.size !== previousSize) {
         markAutoSaveRegistryChanged();
@@ -919,7 +966,7 @@ export function useAutoSave(
           // already unmounted.
         });
     };
-  }, []);
+  }, [instance]);
 
-  return { schedule, cancel, pause, resume, flush, setDelay, status };
+  return { ...instance };
 }
