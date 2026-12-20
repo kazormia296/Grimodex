@@ -533,6 +533,7 @@ describe("normalizeEvent", () => {
       kind: "birth",
       secret: true,
       revealSceneId: "s3",
+      authorRevealSceneId: null,
       version: 4,
       createdAt: NOW,
       updatedAt: NOW,

@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import { markChronicleRevealScene } from "./chronicleRevealMark.js";
+import {
+  chronicleRevealMarks,
+  markChronicleRevealScene,
+} from "./chronicleRevealMark.js";
 
 const order = new Map([
   ["s1", 0],
@@ -58,4 +61,40 @@ describe("markChronicleRevealScene", () => {
       });
     },
   );
+});
+
+describe("chronicleRevealMarks の元（作者の欄を優先）", () => {
+  const view = {
+    nodes: [
+      { id: "s1", title: "Scene 1" },
+      { id: "s2", title: "Scene 2" },
+      { id: "s3", title: "Scene 3" },
+    ],
+    currentSceneId: "s1",
+    readingOrder: new Map([
+      ["s1", 0],
+      ["s2", 1],
+      ["s3", 2],
+    ]),
+  };
+
+  it("作者の欄の場面を印にし、旧欄は使わない", () => {
+    const mark = chronicleRevealMarks(
+      [{ id: "e1", revealSceneId: "s2", authorRevealSceneId: "s3" }],
+      () => view,
+    );
+    expect(mark("e1")).toEqual({
+      revealScene: { id: "s3", title: "Scene 3", revealedToReader: false },
+    });
+  });
+
+  it("作者の欄が無い（null）時は、旧欄の場面を印にする", () => {
+    const mark = chronicleRevealMarks(
+      [{ id: "e1", revealSceneId: "s2", authorRevealSceneId: null }],
+      () => view,
+    );
+    expect(mark("e1")).toEqual({
+      revealScene: { id: "s2", title: "Scene 2", revealedToReader: false },
+    });
+  });
 });
