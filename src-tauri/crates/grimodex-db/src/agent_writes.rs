@@ -54,6 +54,9 @@ mod codex_tag_history_tests;
 mod creation_feed_tests;
 #[cfg(test)]
 mod snippet_history_feed_tests;
+#[cfg(test)]
+#[path = "agent_writes/author_reveal_tests.rs"]
+mod author_reveal_tests;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -9759,6 +9762,18 @@ fn derive_event_update_fields_with_snapshot(
         set_field("reveal_scene_id", "revealSceneId", value, false);
     }
 
+    // 作者の開示の場面は権限の一覧に載せず（統合 D-7）、SET 句へ直接入れる。権限の記録は作らない。
+    // 経路の検査は呼出し側（ensure_author_reveal_request_allowed）で済んでいる。
+    if let Some(ref requested) = payload.author_reveal_scene_id {
+        if requested.is_empty() {
+            sets.push("author_reveal_scene_id = NULL".to_string());
+        } else {
+            sets.push(format!("author_reveal_scene_id = ?{param_idx}"));
+            params.push(Box::new(requested.clone()));
+            param_idx += 1;
+        }
+    }
+
     let mut authority_paths = fields
         .iter()
         .map(|field| {
@@ -9991,6 +10006,25 @@ fn derive_interactive_event_update<'a>(
     Ok((derived, range, None))
 }
 
+/// 作者の開示の場面（`events.author_reveal_scene_id`）を書けるのは、人の画面の経路だけ（問 480・485）。
+/// 経路は main が command と origin から決め、renderer context で渡したもの（payload の自己申告では決まらない）。
+pub(crate) const AUTHOR_REVEAL_WRITE_ROUTE: &str = "human-direct";
+
+/// 非人の経路（AI・MCP・取り込み・承認・内部の呼出し）は、欄が送られたら空文字でも拒む。
+/// 欄が送られていない（None）時は何も書かない。
+pub(crate) fn ensure_author_reveal_request_allowed(
+    route: &str,
+    requested: Option<&str>,
+) -> anyhow::Result<()> {
+    match requested {
+        None => Ok(()),
+        Some(_) if route == AUTHOR_REVEAL_WRITE_ROUTE => Ok(()),
+        Some(_) => anyhow::bail!(
+            "NEX_FIELD_AUTHORITY_DENIED: authorRevealSceneId is written only by the author's direct edit (route '{route}')"
+        ),
+    }
+}
+
 fn validate_event_update_references(
     conn: &rusqlite::Connection,
     payload: &AgentEventUpdatePayload,
@@ -10020,6 +10054,11 @@ fn validate_event_update_references(
         }
     }
     if let Some(scene_id) = payload.reveal_scene_id.as_deref() {
+        if !scene_id.is_empty() {
+            ensure_scene_in_project(conn, &payload.project_id, scene_id)?;
+        }
+    }
+    if let Some(scene_id) = payload.author_reveal_scene_id.as_deref() {
         if !scene_id.is_empty() {
             ensure_scene_in_project(conn, &payload.project_id, scene_id)?;
         }
@@ -10093,6 +10132,14 @@ fn agent_event_update_with_request_and_authority_impl(
         let request_id = request_id.ok_or_else(|| anyhow::anyhow!("requestId is required"))?;
         validate_renderer_chronicle_context(request_id, context)?;
     }
+    // 作者の開示の場面の経路（問 480・485）。renderer context があればその経路、無くて surface が mcp なら MCP、
+    // それ以外は内部の呼出し。非人の経路で欄が送られたら、ここで拒む。
+    let author_route = match renderer_context.as_ref() {
+        Some(context) => context.authority_route.as_str(),
+        None if payload.surface.as_deref() == Some("mcp") => "mcp",
+        None => "internal",
+    };
+    ensure_author_reveal_request_allowed(author_route, payload.author_reveal_scene_id.as_deref())?;
     let is_interactive = renderer_context
         .as_ref()
         .is_some_and(|context| context.authority_route == "interactive-agent-command");
