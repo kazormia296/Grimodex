@@ -182,9 +182,9 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 | D66 | 結び付けの口（`sessionPlanProposal`）は、旗が開いている時だけ使う。閉じていれば、注入があっても読みも書きも走らない（D49 の既定）。本番の注入は `index.ts` で、旗の値が真の時だけ行う。 | D49（本番の注入は段 6、旗と一緒）。 |
 | D67 | 失効後の例外（統合の了承）：settle は pending→failed の 1 種だけ（`outcome: "failed"` の固定）。失効の後は `assertLive` を呼ばない（例外だから）。AI の読み・書き・新しい結び付けは、失効の後は確認で拒む（N-API を呼ばない）。試験は (g)、(g2)、(g3)。回答の処理は、回答のたびに先に `assertTurnAuthority` を行う（既存）。その確認が chat の政策の拒否で落ち、回答が拒否（`refusal`）だった時は failed にする（(g2)、統合の判断 3、12-20。失効の拒否（U4）と同じ扱い）。結果（`result`）の回答が落ちた時は pending のまま（(g4)）：renderer は回答の前に提案を実行して staging に置くので、failed にすると提案の実在と矛盾し、後の settle が Rust で Conflict になる（settled→other）。政策の分岐が投げた例外に印（`chatPolicyRefusals`、同一性で判定）を付け、回答の catch が拒否の回答の時だけ、その例外を `refusedAnswerChecks` へ移す。link の失敗の処理はその集合を見る。renderer の拒否が main の確認を通った時も failed（(g)）。利用者の停止は pending のまま（(g3)）：停止の `cancel` は問いを `MastraAgentLoopStopped` で閉じ、政策の分岐を通らないので印は付かない。残る制限：印は順序に依存する。政策の失効を別の確認（送信の前の確認など）が先に見つけて停止が立つと、回答の時の確認は印を付けずに止まり、拒否の回答でも pending が残る（D11a の既定どおり）。 | D14 の注記、D11a、統合の了承。 |
 | D68 | 結合試験（D35、統合の条件 (c)、同じ試験群）：(a) 旗を開いた経路：get_session_plan → update（in_progress にする）→ propose（pending を質問の前に書く）→ 受入れ → proposed。(b) 旗が閉じた既定：両名は束にも定義にも現れず、呼ばれても拒み、読みも書きも 0 回。結び付けの口を注入しても、旗が閉じていれば読みも書きも 0 回。(c) 停止（cancel）で読みと書きが拒まれる。(d) 権限失効（chat 方針の変更）で読みと書きが拒まれる。(e) 同じ応答の done は拒み、提案は実行する。(f) cap は turn の `maxToolCalls`（D54 の配線）。 | D35、受入れ 7・11・13・20、統合の条件 (c)。 |
-| D69 | 未実行・未決：pipeline spec（`.node` が無い。PR の前）、起動時の JS の測定（段 7）、道具の説明文の品質ゲート（U5、PR の前）、`mastraTurnOwner.ts` の既存の `no-useless-assignment`（触らない）。 | 統合の指示。 |
+| D69 | 未決（12-20 時点）：取り込み後の起動時の JS の再計測（§12）、道具の説明文の品質ゲートの評価（U5、§11 の追補）、`mastraTurnOwner.ts` の既存の `no-useless-assignment`（触らない）。pipeline spec は 12-20 に通過（§11 の追補）。 | 統合の指示。 |
 | D70 | 境界（統合の判断 1、12-20）：許可一覧は広げない。`sessionPlanRead.ts`・`sessionPlanWrite.ts`・`sessionPlanProposal.ts` と、それぞれの試験を `electron/main/sessionWork/` へ移す。三つは `mastra/` の runtime・adapter・loader を import しない（leaf）。移動を妨げたのは型 `MastraAgentToolBinding` だけで、その型を `electron/shared/agentToolBinding.ts` へ移し、`agentToolAdapter.ts` は再 export する。owner と `index.ts` は新しい場所から import する。静的試験 `electron/main/sessionWork/sessionWork.static.test.ts` が leaf であることを固定する。 | 統合の判断 1（配置で解く。移せない時だけ許可一覧に、具体の名前で足す）。`agentLanguageModel.test.ts` は変えていない。 |
-| D71 | 旗を開ける前の条件（統合、12-20）：道具の schema の追加の鍵（`maxItems`・`additionalProperties`、update の定義）が、Anthropic の送信経路で保たれるかは未確認。grimodex-ai の `input_schema` は JSON の値のまま渡るが、Anthropic の経路は確かめていない。確かめるまで旗は開けない。 | 統合の条件。 |
+| D71 | 旗を開ける前の条件・未確認（統合、12-20）：道具の schema の追加の鍵（`maxItems`・`additionalProperties`、update の定義）が、Anthropic の実 API で受け付けられるかは未確認。送信の経路の試験は済み（`grimodex-ai` の `anthropic_agent_body_keeps_tool_input_schema_keywords_verbatim`、3670a2e46、1 件通過。`input_schema` は JSON の値のまま本文に入る）。実呼出しは、Anthropic の残高が 12-14 に失効しているため今は取れない（統合の返事）。送信は既存の経路で新しい送信先ではないが、実呼出しは利用者に伺う事項なので、旗を開ける時の確認に載せる。旗は閉じたまま。 | 統合の条件（12-20）。 |
 | D72 | PR の前に 1 件（統合、12-20、済）：同じ応答の done の実 SDK ループの試験（`toolCallId.test.ts`、「refuses a done that shares a response with a proposal …」）。fixture に、応答ごとの呼出しと、計画の道具の任意の欄（既定では従来どおり）を足した。提案の質問には回答し、done は Native に届かず SESSION_PLAN_REFUSED で拒まれ、拒みは次の送信で模型に届くことを見る。集合の id を書き換えると（変異）、done が Native に届いて試験が落ちることを確かめた。owner の試験 (e) は脚本の応答で、実 SDK の id の対応は通らない。この試験は結び付けの口（`sessionPlanProposal`）を注入していない：見るのは、提案の質問の配送と回答、done の拒み（Native に届かない）まで。link の更新は見ていない（owner の試験 (g)〜(g4) で見る）。段 7 の計測（§12）は、判断の修正（34cdb56e9）を含む code commit で取り直した。 | 統合の条件。 |
 
 ### 段 6 の検証の実行結果
@@ -195,13 +195,23 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 - 配線：`index.ts` の結び付けの口は `SESSION_PLAN_TOOLS_OPEN` が真の時だけ注入する（静的試験で確かめる）。現在は偽のため、本番では注入されない。旗の既定は閉じたまま（D15）。
 - 統合の判断の対応（12-20）と残り：
   1. 境界の試験（`electron/main/mastra/agentLanguageModel.test.ts`）：解いた（配置で解いた。D70）。許可一覧は変えていない。赤かったのは段 5b（ec6c89f4c）から。
-  2. (g2)：回答が拒否（refusal）の時だけ failed（D67。試験 (g2)、(g3)、(g4)）。結果の回答の拒みは pending のまま（下の 4 を伺う）。
-  3. 段 7 の測定：§12 で済（main.cjs の前後差を記録）。PR の前の残り：D71（schema の鍵の確認、旗を開ける前）、pipeline spec、U5。D72（同じ応答の実 SDK 試験）は済。
-  4. 統合へ伺う（12-20）：判断 3 の「回答の時点の chat 権限の拒否」を、拒否の回答（refusal）に限って failed とした。結果の回答を拒んだ時は、renderer が提案を実行して staging に置いているため pending のまま残す（failed にすると提案の実在と矛盾し、後の settle が Rust で Conflict になる）。この範囲で合っているかを統合が決める。合わなければ、結果の回答を拒んだ時の扱いを変える。
+  2. (g2)：回答が拒否（refusal）の時だけ failed（D67。試験 (g2)、(g3)、(g4)）。結果の回答の拒みは pending のまま（下の 4 のとおり、統合が了承）。
+  3. 段 7 の測定：§12 で済（main.cjs の前後差を記録）。PR の前の残り（12-20 時点）：pipeline spec は通過（下の追補）、U5 の説明文は直した（c01b8369d）、品質ゲートの評価は下の追補の実行結果による。D71 は旗を開ける前の条件として記録（D71）。D72（同じ応答の実 SDK 試験）は済。
+  4. 統合の了承（12-20）：判断 3 の「回答の時点の chat 権限の拒否」を、拒否の回答（refusal）に限って failed とした。結果の回答（result）を拒んだ時は、renderer が提案を実行して staging に置いているため pending のまま残す（failed にすると提案の実在と矛盾し、後の settle が Rust で Conflict になる：settled→other）。統合は 12-20 の返事で了承した（結果の拒否は pending、拒否の回答は failed。理由はこの項のとおり。試験は (g2) と (g4)）。
 - 確かめたこと（未確認を含む）：
   - 集合のキー（応答の `block.id`）と、束が受ける `ctx.toolCallId` は同じ id。橋は `providerIdsBySdkId` を通すが、既存の書きの capability も同じ前提で、実 SDK ループの試験（`toolCallId.test.ts`、`toolCallId: id`）が固定している。同じ応答の done の実 SDK ループの試験は、D72 で入れた（変異で落ちることを確かめた）。
-  - 道具の schema の追加の鍵（`maxItems`・`additionalProperties`）が送信の経路で保たれるかは未確認。grimodex-ai の `input_schema` は JSON の値のまま渡るが、Anthropic の経路は確かめていない。
+  - 道具の schema の追加の鍵（`maxItems`・`additionalProperties`）：送信の本文（grimodex-ai の `input_schema`）が JSON の値のまま入ることは試験で確かめた（3670a2e46）。実 API がその鍵を受け付けるかは未確認（実呼出しは残高の失効で今は取れない。旗を開ける前の条件、D71）。
   - 移動で外れた設定（12-20、517caaf74）：移した三つの橋は、旧配置の `electron/main/mastra/` の path 指定（`.github/workflows/packaged-smoke.yml` の `pull_request.paths`）で走っていた。同じ範囲を保つため `electron/main/sessionWork/**` を足し、`scripts/release-workflows.test.mjs` の固定の一覧も同じ順で合わせた（38 件通過）。リポジトリ全体で、移したファイルを旧配置で指す参照を検索した。判断記録のほかに無かった（方針・評価・skill の区分に、旧配置を指すものは無い）。
+
+### 12-20 の追補：PR の前の残り（pipeline spec・U5・D71・取り込み）
+
+- pipeline spec：`electron/main/sessionTasksProse.pipeline.spec.ts` は 1 ファイル・2 件とも通過（`vitest.electron-native.config.ts`、Node 22）。`.node` は `electron/native/grimodex-node` で root の `napi build`（debug）を heavy-build.lock の下で 1 本だけ流して作った（13:12〜13:16 JST、3 分 39 秒、rc=0。cargo-fast は使っていない）。試験の後、`.node` と crate の `target` を fs.rmSync で消した（13:19:13 JST。n2 の空きは 25G → 37G）。再び要る時は作り直す。
+- D71 の試験：`anthropic_agent_body_keeps_tool_input_schema_keywords_verbatim`（3670a2e46、1 件通過、cargo-fast で実行）。試験の後、その cargo の target（n0）は fs.rmSync で消した（13:19:13 JST）。実 API の受付は未確認（D71）。
+- U5（道具の説明文）：`SESSION_PLAN_UPDATE_DESCRIPTION` を直した（c01b8369d、592 → 589 字、英語のまま、非 ASCII は無い）。直した点：従来は「get_session_plan が返すとおり」と書き、返る鍵は `version` で、引数名の `expectedTaskVersion` と一致しなかった。今は、`set_task_status` の `expectedTaskVersion` は get_session_plan の `version`、`reorder_tasks` の `expectedPlanVersion` は計画の `version`、`raise_expects_write` の必要な鍵（taskId・expectedTaskVersion）を書いた。試験は定数の同一性（`toBe`）で固定しているので、文面の変更で試験は変わらない。sessionWork の 5 ファイル 107 件通過、変更ファイルの eslint は rc=0。
+- 取り込み（12-20、60b644ced）：origin/master の最新 b18fe7f6e（#1926、renderer の自動保存と編集の保存、7 ファイル、+1,184／−92 行）を通常の merge で取り込んだ。衝突はない。lock と manifest は変わっていない。
+- master に対する差分（60b644ced、`origin/master...HEAD`）：全体 50 ファイル、+6,542／−209 行。① の 14 ファイル（f443ffedd、+1,707／−52）を含む。②だけは 36 ファイル（+4,776／−157）。①と②の両方が触ったのは 2 ファイル（`electron/main/sessionTasksProse.pipeline.spec.ts`、`src-tauri/crates/grimodex-ai/src/lib.rs`）。②だけの一覧（ディレクトリ別）：`electron/main/sessionWork` 7、`electron/main` 7、`src/features/chat/agent` 5、`electron/shared` 5、`electron/main/mastra` 5、`src-tauri/crates/grimodex-ai` 2、`scripts` 1、`docs/plans` 1、`docs/adr` 1、`.github/workflows` 1、root 1（`agent-tool-manifest.json`）。
+- 取り込み後の検査（60b644ced、Node 22）：renderer の `tsc --noEmit` は rc=0、electron の `tsc --noEmit` は rc=0。vitest（`vitest.config.ts`）で取り込んだ試験（`useAgentProseStaging`・`useEditorPaneSave`・`useAutoSave`）と `src/features/chat/agent` を流した：62 ファイル中 61 通過・1 スキップ、1,583 件中 1,580 通過・3 スキップ、rc=0。
+- U5（品質ゲート）：`verify:quality`（Node 22）は c01b8369d の時点で rc=0（取り込み前）。差分評価（`eval:impact -- --base origin/master --head HEAD --run`、Light）の結果：実行後に下の欄へ記入する。LLM を使う評価（旗を開ける前の影響評価）は別の工程で、今回は実行していない（Anthropic の残高が 12-14 に失効。統合の返事）。
 
 ## 12. 段 7 の計測（起動時 JS と main の byte、12-20）
 
@@ -213,4 +223,21 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 - +88 B の読み（未計測の推定）：renderer から見える枝の変更は、段 2 ② の manifest（`src/features/chat/agent/toolManifest.ts` +21 行）と `electron/shared/sessionPlanTools.ts`（+21 行）、`electron/shared/ipcContract.ts`（+5 行、型）。主因はこの二つと読めるが、段ごとの内訳は計測していない。
 - main の byte（静的 import の増）：main.cjs は 4,619,675 → 4,643,976（1395a4a51 の値。+24,301 B、約 0.5%。34cdb56e9 は上の再計測）。preload.cjs は 37,046 で不変。mastra-agent.cjs は 16,742,177 → 16,742,717（+540 B。内訳は未確認）。main.cjs の増は electron/main の枝の変更（19 ファイル、+4,146／−38 行）による。旗が閉じていても、owner と index.ts の静的 import（sessionWork の三つの橋、結び付けの口）は起動時に評価される（D61・D66 の既定）。PR の CI にこの gate は無いので、記録のみ。遅延（await import）にするかは、今は決めず統合に判断を渡す（旗が閉じた今の起動で全員が払う増分なので、数値を載せて伺う）。
 - 判断：上限は超えない（再計測の後も同じ）。余り 2,457 B は「500 B を切ったら減らす直しを先」の条件に届かない。ただし gzip は中身が同じでも約 ±120 B 揺れるので、最終の判定は PR の CI の perf-budget で行う。
-- 未了：PR の CI の perf-budget（最終）。PR の前の残り（D71・pipeline spec・U5）は §11 のとおり。D72 は済。
+- 取り込み後（12-20、60b644ced）：基点（origin/master の最新 b18fe7f6e）の main.cjs は 4,619,675 B（b7c4ae838 と同じ。#1926 は main の bundle を変えない）。候補は 4,644,231 B（c01b8369d と同じ）。増分は **+24,556 B（+0.53%）**。
+- **main.cjs の増分の内訳**（統合の依頼により、了承の前に記録。esbuild の metafile の入力ごとの bytesInOutput の差）：
+
+| 入力（module） | 増分（B） | 種類 |
+| --- | ---: | --- |
+| `electron/main/sessionWork/sessionPlanWrite.ts` | +10,558 | 新規（update の道具） |
+| `electron/main/mastraTurnOwner.ts` | +5,570 | 既存（68,656 → 74,226） |
+| `electron/main/sessionWork/sessionPlanRead.ts` | +4,093 | 新規（read の道具） |
+| `electron/main/sessionWork/sessionPlanProposal.ts` | +2,812 | 新規（結び付けの口） |
+| `electron/main/ipc.ts` | +715 | 既存（75,412 → 76,127） |
+| その他（`electron/main/index.ts` +365、`electron/shared/sessionPlanTools.ts` +226、`electron/shared/mastraRead/sql.ts` +25） | +616 | |
+| 入力の合計（8 件） | +24,364 | |
+| 入力に紐づかない差（bundle の枠など） | +192 | |
+| **増分** | **+24,556** | |
+
+- 内訳の読み：増分はすべて自分の `electron/` のコード（新規の三つの module で +17,463、既存の三つで +6,650、`electron/shared` で +251）。node_modules の入力は増えていない（変わった入力は 8 件）。遅延（動的 import）にはしない（統合の決定、今回。electron の main は一つの bundle）。統合が前に示した目安（約 0.5%、自分の本体なら可）をわずかに超える（+0.53%）。旗が閉じている間は、この PR からさらに main を増やさない（統合の条件）。
+- **統合の了承（段 7 の main.cjs の増分）：未記入。統合が内訳を読んでから記入する。**
+- 未了：PR の CI の perf-budget（最終）。取り込み後の起動 JS（gzip）の再計測は、下の欄に記入する（実行後）。D71 は旗を開ける前の条件。D72 は済。
