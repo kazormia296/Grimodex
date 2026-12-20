@@ -1130,6 +1130,7 @@ describe("packaged smoke workflow (CP-2b P2)", () => {
       "electron/scripts/mastra-ee-*.mjs",
       "electron/scripts/build.mjs",
       "electron/main/mastra/**",
+      "electron/main/sessionWork/**",
     ]);
     assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs).sort(), ["candidate_ref", "os"]);
     assert.deepEqual(workflow.on.workflow_dispatch.inputs.os.options, ["all", "linux", "windows", "mac"]);

@@ -23,6 +23,8 @@ on:
       # 3 つ目の bundle（mastra-agent.cjs）を作る build と、その entry（Mastra 移行 MP-3a）
       - electron/scripts/build.mjs
       - electron/main/mastra/**
+      # 段 6 で mastra/ から移した session-plan の橋渡し（旧配置で既に走っていた分を、同じく走らせる）
+      - electron/main/sessionWork/**
   workflow_dispatch:
     inputs:
       candidate_ref:
