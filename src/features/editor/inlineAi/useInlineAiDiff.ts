@@ -432,11 +432,11 @@ export function useInlineAiDiff(
           const leave = () => finish(false);
           // 押した後に本文・選択だけが変わって降りるときは、取りやめを見せる（sendWhenFresh
           // の onAbandon と同じ慣例）。ほかの理由で降りるときは従来どおり黙って降りる。
-          function abandon() {
+          const abandon = () => {
             leave();
             if (canSave() && !isSplitInlineAiSnapshotCurrent(editor, snapshot))
               requestInlineAiAttention();
-          }
+          };
           const unsubscribe = useInlineAiStore.subscribe((state) => {
             if (state.status !== "idle") leave();
           });
