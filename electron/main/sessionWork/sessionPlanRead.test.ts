@@ -242,6 +242,27 @@ describe("get_session_plan definition and binding", () => {
     ).rejects.toThrow("SESSION_PLAN_BACKEND_UNAVAILABLE");
   });
 
+  it("maps a native rejection to the fixed refusal code and passes none of its text on", async () => {
+    const binding = createSessionPlanReadBinding({
+      backend: {
+        sessionWorkMain: vi.fn(async () => {
+          throw new Error("panic: spawn_blocking join error (native text)");
+        }),
+      },
+      projectId: "novel",
+      chatSessionId: "chat-1",
+      assertAuthority: async () => undefined,
+      assertLive: () => undefined,
+      countTokens: () => 1,
+    });
+    await expect(
+      binding.execute(undefined, {
+        toolCallId: "call-1",
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow(/^SESSION_PLAN_REFUSED$/);
+  });
+
   it("rejects a scope that is not an identifier when it is created", () => {
     expect(() =>
       createSessionPlanReadBinding({

@@ -222,11 +222,17 @@ export function createSessionPlanReadBinding(
       if (typeof backend.sessionWorkMain !== "function") {
         throw new Error("SESSION_PLAN_BACKEND_UNAVAILABLE");
       }
-      const raw = await backend.sessionWorkMain({
-        projectId,
-        chatSessionId,
-        op: "read_plan",
-      });
+      // N-API の失敗は固定のコードに写す。Rust の文面（panic や DB の文）は AI と UI へ出さない（D43）。
+      let raw: string;
+      try {
+        raw = await backend.sessionWorkMain({
+          projectId,
+          chatSessionId,
+          op: "read_plan",
+        });
+      } catch {
+        throw new Error("SESSION_PLAN_REFUSED");
+      }
       assertLive();
       const plan = parseSessionPlanReadResult(raw);
       const text = JSON.stringify({ plan });
