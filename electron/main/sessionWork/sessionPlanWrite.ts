@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 
 import type { NapiBackendLike } from "../../shared/ipcContract.js";
 import { SESSION_PLAN_UPDATE_TOOL_NAME } from "../../shared/sessionPlanTools.js";
-import type { MastraAgentToolBinding } from "./agentToolAdapter.js";
+import type { MastraAgentToolBinding } from "../../shared/agentToolBinding.js";
 import {
   parseSessionPlanReadResult,
   type SessionPlanReadPlan,

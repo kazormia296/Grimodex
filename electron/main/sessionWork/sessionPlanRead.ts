@@ -12,7 +12,7 @@
 import type { AgentReadToolDefinition } from "../../shared/agentReadToolDefinitions.js";
 import type { NapiBackendLike } from "../../shared/ipcContract.js";
 import { SESSION_PLAN_READ_TOOL_NAME } from "../../shared/sessionPlanTools.js";
-import type { MastraAgentToolBinding } from "./agentToolAdapter.js";
+import type { MastraAgentToolBinding } from "../../shared/agentToolBinding.js";
 
 /** AI に渡す説明（英語。ほかの道具と同じく、説明文は品質の検査の対象）。 */
 export const SESSION_PLAN_READ_DESCRIPTION =

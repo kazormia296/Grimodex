@@ -65,7 +65,7 @@ import {
   type SessionPlanProposalPort,
   SessionPlanProposalRefused,
   settleSessionPlanProposal,
-} from "./mastra/sessionPlanProposal.js";
+} from "./sessionWork/sessionPlanProposal.js";
 import type { CoreReadContext } from "../shared/mastraRead/ports.js";
 import { createReadExecutors } from "../shared/readDomain/core/readExecutors.js";
 import type {
@@ -8466,7 +8466,7 @@ describe("段 6 the session-plan tools: the flag, the presentation, the bindings
     });
   });
 
-  it("(g2) when main's own check fails at the answer, the link stays pending: only the renderer's refusal, with the check passing, settles it failed (D51c, D67)", async () => {
+  it("(g2) when main's own chat check refuses at the answer, the link settles failed, as a revocation does (D51c, D67)", async () => {
     let policyAllowed = true;
     const sessionWorkMain = planNative("in_progress");
     const observed = newObserved();
@@ -8508,6 +8508,49 @@ describe("段 6 the session-plan tools: the flag, the presentation, the bindings
       requestId: question.requestId,
       refusal: "authority-revoked",
     });
+    await started.catch(() => undefined);
+
+    // The refusal is the same as an authority revocation (U4): pending -> failed, once.
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
+      "read_plan",
+      "record_task_link",
+      "record_task_link",
+    ]);
+    expect(sessionWorkMain.mock.calls.at(-1)?.[0]).toMatchObject({
+      outcome: "failed",
+    });
+    expect(observed.errors.map((error) => error.id)).toEqual(["call-propose"]);
+  });
+
+  it("(g3) a user's stop while the question waits keeps the link pending: a stop is not a refusal (g2, D67)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      policyDbExecute: async () =>
+        readAnswer([{ ai_policy: FULL_AI_POLICY_JSON }]),
+      responses: [
+        callsResponse([
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    h.owner.cancel(context, { turnId: TURN_A });
     await started.catch(() => undefined);
 
     expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([

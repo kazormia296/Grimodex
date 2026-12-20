@@ -52,7 +52,7 @@ import {
 import {
   linkSessionPlanProposal,
   settleSessionPlanProposal,
-} from "./mastra/sessionPlanProposal.js";
+} from "./sessionWork/sessionPlanProposal.js";
 import type { CommandArgs, LegacyRunRecording } from "./ipc.js";
 import { createMastraAgentLoader } from "./mastraAgentLoader.js";
 import {

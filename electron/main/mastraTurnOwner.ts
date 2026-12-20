@@ -114,16 +114,16 @@ import {
   SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME,
   type SessionPlanLinkResult,
   type SessionPlanProposalPort,
-} from "./mastra/sessionPlanProposal.js";
+} from "./sessionWork/sessionPlanProposal.js";
 import {
   createSessionPlanReadBinding,
   createSessionPlanReadDefinition,
-} from "./mastra/sessionPlanRead.js";
+} from "./sessionWork/sessionPlanRead.js";
 import {
   createSessionPlanUpdateBinding,
   createSessionPlanUpdateDefinition,
   sameResponseDoneRefusals,
-} from "./mastra/sessionPlanWrite.js";
+} from "./sessionWork/sessionPlanWrite.js";
 import {
   SESSION_PLAN_READ_TOOL_NAME,
   SESSION_PLAN_UPDATE_TOOL_NAME,
@@ -966,6 +966,10 @@ export function createMastraTurnOwner(
     trackInFlight: (settled) => trackRead(turn, settled),
   });
 
+  // (g2): the errors that the chat-policy refusal throws, marked by identity. A user's
+  // stop never reaches that branch: assertLive throws first, since userStop is set.
+  const chatPolicyRefusals = new WeakSet<object>();
+
   /** The same Stop/profile/identity/chat-policy check used before every send. */
   const assertTurnAuthority = async (
     turn: Turn,
@@ -993,8 +997,12 @@ export function createMastraTurnOwner(
     if (!projectAiChatPolicyAllows(rawPolicy)) {
       turn.userStop = true;
       turn.cancelObserved = true;
-      if (turn.completed === null) throw new MastraTurnCancelled();
-      throw new MastraAgentLoopStopped();
+      const refusal =
+        turn.completed === null
+          ? new MastraTurnCancelled()
+          : new MastraAgentLoopStopped();
+      chatPolicyRefusals.add(refusal);
+      throw refusal;
     }
   };
 
@@ -2064,13 +2072,17 @@ export function createMastraTurnOwner(
                     }
                   : undefined,
               ).catch(async (error: unknown) => {
-                // D51(c)：renderer の authority-revoked だけが「実行しなかった」。
-                // それ以外（期限切れ・停止・配送の失敗など）は pending のまま。
+                // D51(c) と (g2)：renderer の authority-revoked と、回答の時点の chat 権限の
+                // 拒否だけが「実行しなかった」（failed）。利用者の停止・期限切れ・配送の
+                // 失敗などは pending のまま。
                 if (
                   linking &&
                   stagingId &&
                   linked.value &&
-                  error instanceof MastraAgentUiRefused
+                  (error instanceof MastraAgentUiRefused ||
+                    (typeof error === "object" &&
+                      error !== null &&
+                      chatPolicyRefusals.has(error)))
                 ) {
                   await linking.settle({
                     backend,
