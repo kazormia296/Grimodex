@@ -26,6 +26,15 @@ vi.mock("./structureHealthSurfaces", () => ({
 }));
 
 import StructureHealthFindingsList from "./StructureHealthFindingsList";
+import { STRUCTURE_HEALTH_RECOUNT_TRANSLATIONS } from "./structureHealthRecountTranslations";
+
+// 復元のあとの数え直しの注（R13）は、一覧の遅延 chunk で登録する文。ja・en の両方を見る。
+const recountNotes = [
+  STRUCTURE_HEALTH_RECOUNT_TRANSLATIONS.ja.narrativeMaintenance.health
+    .noteRestoreRecount,
+  STRUCTURE_HEALTH_RECOUNT_TRANSLATIONS.en.narrativeMaintenance.health
+    .noteRestoreRecount,
+];
 
 type HealthTexts = typeof jaLocale.narrativeMaintenance.health;
 const either = (pick: (texts: HealthTexts) => string) => [
@@ -448,6 +457,7 @@ describe("StructureHealthFindingsList", () => {
         either((text) => text[note]).some((text) => screen.queryByText(text)),
       ).toBe(true);
     }
+    expect(recountNotes.some((text) => screen.queryByText(text))).toBe(true);
 
     populated.unmount();
     listMock.mockResolvedValue(view());
@@ -469,6 +479,7 @@ describe("StructureHealthFindingsList", () => {
         either((text) => text[note]).some((text) => screen.queryByText(text)),
       ).toBe(false);
     }
+    expect(recountNotes.some((text) => screen.queryByText(text))).toBe(false);
   });
 
   it("keeps existing rows and retries the same cursor after a later read fails", async () => {

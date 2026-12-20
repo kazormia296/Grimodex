@@ -16,6 +16,7 @@ import {
 } from "./structureHealthRows";
 import { readEntrySurfaceRows } from "./structureHealthSurfaces";
 import { StructureHealthFindingRow } from "./StructureHealthFindingRow";
+import "./structureHealthRecountTranslations";
 
 interface Props {
   readonly projectId: string;
@@ -325,6 +326,7 @@ export default function StructureHealthFindingsList({
           <p>{t("narrativeMaintenance.health.noteSameName")}</p>
           <p>{t("narrativeMaintenance.health.noteAliasConflict")}</p>
           <p>{t("narrativeMaintenance.health.noteDecisionReset")}</p>
+          <p>{t("narrativeMaintenance.health.noteRestoreRecount")}</p>
         </div>
       )}
     </section>
