@@ -2653,6 +2653,7 @@ impl Database {
                                    CHECK(kind IN ('generic','birth','death')),
                 secret           INTEGER NOT NULL DEFAULT 0,
                 reveal_scene_id  TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL,
+                author_reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL,
                 created_at       TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at       TEXT NOT NULL DEFAULT (datetime('now')),
                 version          INTEGER NOT NULL DEFAULT 0
@@ -2696,6 +2697,14 @@ impl Database {
             &conn,
             "events",
             "reveal_scene_id",
+            "TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
+        )?;
+        // 作者が決める読者への開示の場面（問 480・485）。既定 NULL。既存の出来事は
+        // 空から始め、旧欄の値は移さない。既存 DB へは素 ALTER で追加する。
+        Self::add_column_if_missing(
+            &conn,
+            "events",
+            "author_reveal_scene_id",
             "TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
         )?;
         // 出来事の詳細（リッチテキスト = ProseMirror JSON）。既存 DB へは素 ALTER で追加。

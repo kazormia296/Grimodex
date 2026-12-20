@@ -7161,6 +7161,10 @@ pub struct AgentEventUpdatePayload {
     pub secret: Option<bool>,
     /// 読む順の開示アンカー（set-if-present・空文字は NULL=自動導出へ戻す）。
     pub reveal_scene_id: Option<String>,
+    /// 作者が決める読者への開示の場面（問 480・485）。人の画面の経路だけが受理する。
+    /// 省略は「変えない」。空文字は NULL（解除）。送らない時は直列化しない（request hash を変えない）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_reveal_scene_id: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -7413,6 +7417,7 @@ pub(crate) fn collect_event_snapshot(
             'endMinute', end_minute, 'startGranularity', start_granularity,
             'endGranularity', end_granularity, 'precision', precision, 'kind', kind,
             'secret', secret, 'revealSceneId', reveal_scene_id,
+            'authorRevealSceneId', author_reveal_scene_id,
             'version', version,
             'createdAt', created_at, 'updatedAt', updated_at
          ) FROM events WHERE id = ?1",
@@ -7966,13 +7971,26 @@ pub(crate) fn apply_event_snapshot(
         None => None,
     };
 
+    // 作者の開示の場面も、旧欄と同じ確認を通す（統合 D-8）。journal の値を戻すが、参照先が無ければ NULL。
+    let author_reveal_scene_id: Option<String> = match ed["authorRevealSceneId"].as_str() {
+        Some(sid) => {
+            let n: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![sid, project_id],
+                |r| r.get(0),
+            )?;
+            (n > 0).then(|| sid.to_string())
+        }
+        None => None,
+    };
+
     conn.execute(
         "INSERT INTO events
          (id, project_id, title, note, ordinal, primary_codex_id, lane_group, location_codex_id,
           start_time, end_time, start_minute, end_minute, start_granularity,
           end_granularity, precision, kind, secret, reveal_scene_id,
-          created_at, updated_at, detail, version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+          created_at, updated_at, detail, version, author_reveal_scene_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title, note = excluded.note, detail = excluded.detail,
             ordinal = excluded.ordinal,
@@ -7985,6 +8003,7 @@ pub(crate) fn apply_event_snapshot(
             end_granularity = excluded.end_granularity,
             precision = excluded.precision, kind = excluded.kind,
             secret = excluded.secret, reveal_scene_id = excluded.reveal_scene_id,
+            author_reveal_scene_id = excluded.author_reveal_scene_id,
             updated_at = excluded.updated_at, version = excluded.version",
         rusqlite::params![
             id,
@@ -8009,6 +8028,7 @@ pub(crate) fn apply_event_snapshot(
             ed["updatedAt"].as_str().unwrap_or(&now),
             ed["detail"].as_str(),
             restored_version,
+            author_reveal_scene_id,
         ],
     )?;
 
@@ -18451,6 +18471,7 @@ pub(crate) mod tests {
             kind: None,
             secret: None,
             reveal_scene_id: None,
+            author_reveal_scene_id: None,
             human_approval: None,
         }
     }
