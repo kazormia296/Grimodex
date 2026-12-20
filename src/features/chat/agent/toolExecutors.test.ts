@@ -444,6 +444,9 @@ describe("EXECUTORS — read-only allowlist invariant", () => {
         .filter((name) => !mainOnly.includes(name))
         .sort(),
     ).toEqual([...executorNames].sort());
+    // 手順の道具は renderer の遮断集合に入っている（段 2、統合の条件 D21(4)）。
+    expect(MUTATING_TOOL_NAMES.has(SESSION_PLAN_UPDATE_TOOL_NAME)).toBe(true);
+    expect(executorNames.has(SESSION_PLAN_UPDATE_TOOL_NAME)).toBe(false);
   });
 
   it("covers every AGENT_TOOL except the chatStore-intercepted ones", () => {
