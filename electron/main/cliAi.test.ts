@@ -479,6 +479,37 @@ describe("Codex exec の版ごとの起動の指定", () => {
     expect(runner.startCalls).toHaveLength(1);
   });
 
+  it("期限を過ぎたら、起動の前の照会の子も止め、会話は起動しない", async () => {
+    vi.useFakeTimers();
+    try {
+      const { manager, runner } = createHarness({ streamTimeoutMs: 20 });
+      let probeSignal: AbortSignal | undefined;
+      vi.spyOn(runner, "run").mockImplementationOnce(
+        (_spec, options) =>
+          new Promise<CliProcessResult>((resolve) => {
+            probeSignal = options.signal;
+            options.signal?.addEventListener("abort", () => {
+              resolve({
+                exitCode: null,
+                signal: "SIGTERM",
+                stdout: "",
+                stderr: "",
+              });
+            });
+            vi.advanceTimersByTime(20);
+          }),
+      );
+
+      await expect(
+        manager.handlers.send_cli_chat_stream(request),
+      ).rejects.toThrow(/timed out/);
+      expect(probeSignal?.aborted).toBe(true);
+      expect(runner.startCalls).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("開始ごとにその時点の承認済みの版で一覧を取得する", async () => {
     const hashFile = vi.fn(stableHashFile).mockResolvedValueOnce("initial");
     const authorizeExecutable = vi.fn(async () => true);
@@ -2632,32 +2663,23 @@ describe("CliAiManager", () => {
 
   const ownerCannotEnterSkip = !process.getuid || process.getuid() === 0;
   it.skipIf(ownerCannotEnterSkip)(
-    "claude の起動場所: 所有者の実行の権限が無い空の場所は断る",
+    "claude の起動場所: 所有者の実行の権限が無い空の場所も 0700 に絞って起動する",
     async () => {
       const base = chatBase();
       const cwd = path.join(base, "cli-chat-cwd");
       mkdirSync(cwd, { mode: 0o700 });
       chmodSync(cwd, 0o600);
       try {
-        const { manager, runner, events } = createHarness({
+        const { manager, runner } = createHarness({
           chatLaunchBaseDir: base,
         });
         runner.nextRunning.finish();
-        const message =
-          "Failed to spawn CLI: Chat launch directory unavailable";
-        await expect(
-          manager.handlers.send_cli_chat_stream({
-            streamId: "stream-test",
-            payload: { cli: "claude", prompt: "hello" },
-          }),
-        ).rejects.toThrow(message);
-        expect(runner.startCalls).toHaveLength(0);
-        expect(events).toEqual([
-          {
-            channel: "cli:stream-error",
-            payload: { streamId: "stream-test", message },
-          },
-        ]);
+        await manager.handlers.send_cli_chat_stream({
+          streamId: "stream-test",
+          payload: { cli: "claude", prompt: "hello" },
+        });
+        expect(runner.startCalls.map((spec) => spec.cwd)).toEqual([cwd]);
+        expect(lstatSync(cwd).mode & 0o777).toBe(0o700);
       } finally {
         chmodSync(cwd, 0o700);
       }
@@ -3627,7 +3649,87 @@ describe("createNodeCliProcessRunner", () => {
     runner.disposeAll?.();
   }, 10_000);
 
-  it("spec.env の CODEX_HOME では home を決めない", async () => {
+  it("事前に中止されていた指定は、子を起動せずに中止として返す", async () => {
+    const runner = createNodeCliProcessRunner();
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      runner.run(
+        {
+          kind: "codex",
+          executable: process.execPath,
+          args: ["-e", "process.exitCode = 0"],
+          cwd: process.cwd(),
+        },
+        {
+          timeoutMs: 2_000,
+          maxOutputBytes: 1024,
+          signal: controller.signal,
+        },
+      ),
+    ).rejects.toThrow("CLI command was stopped");
+    runner.disposeAll?.();
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "中止の後、終了が来なければ上限の時間で断る",
+    async () => {
+      const pidFile = path.join(chatBase(), "grandchild.pid");
+      // 孫は別の process group にいて、中止が届かない。stdio を握るので、子の close は来ない。
+      const script = [
+        'const fs = require("node:fs");',
+        'const { spawn } = require("node:child_process");',
+        'const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "inherit" });',
+        `fs.writeFileSync(${JSON.stringify(pidFile)}, String(grandchild.pid));`,
+        "setInterval(() => {}, 1000);",
+      ].join("\n");
+      const runner = createNodeCliProcessRunner();
+      const controller = new AbortController();
+      const settled = runner
+        .run(
+          {
+            kind: "codex",
+            executable: process.execPath,
+            args: ["-e", script],
+            cwd: process.cwd(),
+          },
+          {
+            timeoutMs: 10_000,
+            maxOutputBytes: 1024,
+            signal: controller.signal,
+            forceKillAfterMs: 20,
+          },
+        )
+        .catch((cause: unknown) => cause);
+      let grandchild = 0;
+      try {
+        await vi.waitFor(
+          () => {
+            const text = readFileSync(pidFile, "utf8");
+            expect(text).toMatch(/^\d+$/u);
+            grandchild = Number(text);
+          },
+          { timeout: 5_000 },
+        );
+        controller.abort();
+        await expect(settled).resolves.toEqual(
+          new Error("CLI command termination was not confirmed"),
+        );
+      } finally {
+        if (grandchild) {
+          try {
+            process.kill(grandchild, "SIGKILL");
+          } catch {
+            // 既に終わっていれば、片付けは済んでいる。
+          }
+        }
+        runner.disposeAll?.();
+      }
+    },
+    10_000,
+  );
+
+  it("spec.env の CODEX_HOME は子の環境に渡さない", async () => {
     const runner = createNodeCliProcessRunner();
     const cwd = process.cwd();
     const result = await runner.run(

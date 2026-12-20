@@ -1,7 +1,8 @@
 import "@/features/chat/cliFailureTranslations";
 import { describe, expect, it } from "vitest";
-import i18next from "@/lib/i18n";
+import i18next, { changeUiLanguage } from "@/lib/i18n";
 import { CodexContextReadError } from "@/features/chat/context/codexContextReadError";
+import { cliFailureCases } from "@/features/chat/cliFailure.testSupport";
 import { chatFailure } from "./chatStoreSupport";
 
 describe("chatFailure", () => {
@@ -21,6 +22,28 @@ describe("chatFailure", () => {
       kind: "context",
     });
   });
+
+  it.each(["ja", "en"] as const)(
+    "App Server が断った識別子は、%s の固定文になる",
+    async (language) => {
+      const expected = cliFailureCases.find(
+        ([lang, code]) =>
+          lang === language && code === "CLI_CODEX_FEATURES_UNVERIFIED",
+      )?.[2];
+      expect(expected).toBeDefined();
+      await changeUiLanguage(language);
+      try {
+        const failure = chatFailure(new Error("CLI_CODEX_FEATURES_UNVERIFIED"));
+        expect(failure).toEqual({
+          msg: "CLI_CODEX_FEATURES_UNVERIFIED",
+          fixed: expected,
+          kind: null,
+        });
+      } finally {
+        await changeUiLanguage("ja");
+      }
+    },
+  );
 
   it("識別子以外は、文字列と分類を今のまま返す", () => {
     expect(chatFailure(new Error("ENOENT"))).toEqual({

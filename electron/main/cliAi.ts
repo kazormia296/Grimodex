@@ -2129,6 +2129,8 @@ export function createCliAiManager(
     let deadlineExpired = false;
     const deadlineTimer = setTimeout(() => {
       deadlineExpired = true;
+      // 起動の前の照会の子も、期限で止める（起動の後は、下の run の停止で止まる）。
+      lifecycle.abort.abort();
       if (!run || run.completed) return;
       run.timedOut = true;
       requestStop(run, false);

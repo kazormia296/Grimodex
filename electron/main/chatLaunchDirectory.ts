@@ -53,8 +53,8 @@ async function prepare(
       ) {
         break;
       }
-      if (process.getuid && (info.mode & 0o077) !== 0) {
-        // 自分の場所で group・other に権限があれば、0700 に絞ってから使う。
+      if (process.getuid && (info.mode & 0o777) !== 0o700) {
+        // 自分の場所が 0700 でなければ（group・other の権限や所有者の x の欠けを含む）、0700 に絞ってから使う。
         await chmod(directory, 0o700);
         info = await lstat(directory);
       }
