@@ -218,7 +218,8 @@ function chatSettings(text: string, appModel: string | null) {
   return { model, effort };
 }
 
-export async function prepareCodexChatLaunch(
+/** 承認の前に行う、設定の読込と拒否。読んだ設定か、拒否の識別子を返す。 */
+export async function readCodexChatSettings(
   baseDir: string | undefined,
   source: string,
   platform: NodeJS.Platform,
@@ -226,14 +227,26 @@ export async function prepareCodexChatLaunch(
   stopped: () => boolean,
 ) {
   if (!baseDir || !path.isAbsolute(baseDir)) return;
-  let settings;
   try {
     const text = await readConfig(source, platform);
     if (stopped()) return;
-    settings = chatSettings(text.replaceAll("\r\n", "\n"), model);
+    return chatSettings(text.replaceAll("\r\n", "\n"), model);
   } catch {
     return "CLI_CODEX_SETTINGS_UNSUPPORTED";
   }
+}
+
+/**
+ * 承認の後に行う、起動場所と隔離 home の準備（認証の写しを含む）。
+ * 設定は承認の前に読んだ値を使う。
+ */
+export async function prepareCodexChatLocation(
+  baseDir: string | undefined,
+  source: string,
+  settings: NonNullable<ReturnType<typeof chatSettings>>,
+  stopped: () => boolean,
+) {
+  if (!baseDir || !path.isAbsolute(baseDir)) return;
   const [base, user] = await Promise.all(
     [baseDir, source].map(
       async (dir) => (await realpath(dir).catch(missing)) ?? dir,

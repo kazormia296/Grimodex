@@ -8,6 +8,10 @@ cliFailureKeys.set(
 cliFailureKeys.set("CLI_CODEX_SIGN_IN_REQUIRED", "chat.codexSignInRequired");
 cliFailureKeys.set("CLI_CLAUDE_MANAGED_MCP", "chat.claudeManagedMcp");
 cliFailureKeys.set("CLI_OPENCODE_UNSUPPORTED", "chat.opencodeUnsupported");
+cliFailureKeys.set(
+  "CLI_CODEX_FEATURES_UNVERIFIED",
+  "chat.codexFeaturesUnverified",
+);
 
 for (const [language, chat] of Object.entries({
   ja: {
@@ -18,6 +22,8 @@ for (const [language, chat] of Object.entries({
       "Codex の設定に、送り先が変わり得る指定や対応していない指定があるため、送信できません。",
     codexSignInRequired:
       "Codex のログイン情報が見つからないため、送信できません。端末で codex login を実行してください。",
+    codexFeaturesUnverified:
+      "Codex の機能の一覧を確かめられないため、送信できません。Codex CLI の版を確かめて、もう一度お試しください。",
   },
   en: {
     opencodeUnsupported:
@@ -28,6 +34,8 @@ for (const [language, chat] of Object.entries({
       "Can't send: your Codex settings include options that could change where data goes or that aren't supported.",
     codexSignInRequired:
       "Can't send: no Codex sign-in was found. Run codex login in a terminal.",
+    codexFeaturesUnverified:
+      "Can't send: the Codex feature list couldn't be confirmed. Check your Codex CLI version, then try again.",
   },
 })) {
   i18next.addResourceBundle(language, "translation", { chat }, true, false);

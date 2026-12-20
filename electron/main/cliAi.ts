@@ -28,8 +28,14 @@ import {
   type CliKind,
 } from "./cliAdapters.js";
 import { resolveUserCodexHome } from "./codexAppServer/isolatedHome.js";
-import { prepareCodexChatLaunch } from "./codexChatLaunch.js";
-import { codexFeatureFlags } from "./codexFeatureFlags.js";
+import {
+  prepareCodexChatLocation,
+  readCodexChatSettings,
+} from "./codexChatLaunch.js";
+import {
+  CODEX_FEATURES_UNVERIFIED,
+  codexFeatureFlags,
+} from "./codexFeatureFlags.js";
 import { mastraOriginalEnv, mastraOriginalEnvValue } from "./mastraEnv.js";
 
 export const MAX_CLI_LINE_BYTES = 1024 * 1024;
@@ -118,7 +124,14 @@ export interface RunningCliProcess {
 export interface CliProcessRunner {
   run(
     spec: CliCommandSpec,
-    options: { timeoutMs: number; maxOutputBytes: number },
+    options: {
+      timeoutMs: number;
+      maxOutputBytes: number;
+      /** 中止されると、子を止めて終了を待ってから返す。 */
+      signal?: AbortSignal;
+      /** 中止の後、SIGTERM から SIGKILL までの待ち（ミリ秒）。 */
+      forceKillAfterMs?: number;
+    },
   ): Promise<CliProcessResult>;
   start(spec: CliCommandSpec): RunningCliProcess;
   /** Electron終了時に、このrunnerが起動した全childを同期的に停止する。 */
@@ -206,6 +219,8 @@ interface ActiveRun {
 
 interface StreamLifecycle {
   abortRequested: boolean;
+  /** 照会の子を止めるための受け口。中止と破棄の時に abort する。 */
+  readonly abort: AbortController;
   readonly settled: Promise<boolean>;
   readonly resolveSettled: (transportTerminationObserved: boolean) => void;
 }
@@ -571,19 +586,13 @@ export function createNodeCliProcessRunner(
         return Promise.reject(new Error("CLI process runner is disposed"));
       }
       return new Promise<CliProcessResult>((resolve, reject) => {
+        if (options.signal?.aborted) {
+          reject(new Error("CLI command was stopped"));
+          return;
+        }
         let child: ChildProcess;
         try {
           const env = commandEnv(spec);
-          if (
-            spec.kind === "codex" &&
-            spec.args.length === 2 &&
-            spec.args[0] === "features" &&
-            spec.args[1] === "list" &&
-            spec.cwd &&
-            spec.env?.CODEX_HOME === spec.cwd
-          ) {
-            env.CODEX_HOME = spec.cwd;
-          }
           child = crossSpawn(spec.executable, spec.args, {
             stdio: [
               spec.input === undefined ? "ignore" : "pipe",
@@ -608,10 +617,34 @@ export function createNodeCliProcessRunner(
         const stdout: Buffer[] = [];
         const stderr: Buffer[] = [];
 
+        const stopTimers: ReturnType<typeof setTimeout>[] = [];
+        const clearStop = (): void => {
+          options.signal?.removeEventListener("abort", onAbort);
+          for (const stopTimer of stopTimers) clearTimeout(stopTimer);
+        };
+        const onAbort = (): void => {
+          // 中止: 子の木を SIGTERM で止め、終わらなければ forceKillAfterMs の後に SIGKILL にする。
+          const forceAfterMs = options.forceKillAfterMs ?? 0;
+          terminateChildTree(child, platform, "SIGTERM");
+          stopTimers.push(
+            setTimeout(() => {
+              terminateChildTree(child, platform, "SIGKILL");
+            }, forceAfterMs).unref(),
+            setTimeout(
+              () => {
+                finishReject(
+                  new Error("CLI command termination was not confirmed"),
+                );
+              },
+              forceAfterMs * 2 + 250,
+            ).unref(),
+          );
+        };
         const finishReject = (cause: unknown): void => {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
+          clearStop();
           terminateChildTree(child, platform, "SIGKILL");
           reject(toError(cause));
         };
@@ -636,6 +669,7 @@ export function createNodeCliProcessRunner(
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
+          clearStop();
           resolve({
             exitCode,
             signal,
@@ -659,6 +693,10 @@ export function createNodeCliProcessRunner(
           );
         }, options.timeoutMs);
         timer.unref();
+        if (!settled) {
+          options.signal?.addEventListener("abort", onAbort, { once: true });
+          if (options.signal?.aborted) onAbort();
+        }
       });
     },
 
@@ -2073,8 +2111,12 @@ export function createCliAiManager(
     busy = true;
     completedAbortReceipts.delete(streamId);
     let resolveLifecycle!: (transportTerminationObserved: boolean) => void;
+    const pendingAbortRequested = pendingAbortIds.delete(streamId);
+    const lifecycleAbort = new AbortController();
+    if (pendingAbortRequested) lifecycleAbort.abort();
     const lifecycle: StreamLifecycle = {
-      abortRequested: pendingAbortIds.delete(streamId),
+      abortRequested: pendingAbortRequested,
+      abort: lifecycleAbort,
       settled: new Promise<boolean>((resolve) => {
         resolveLifecycle = resolve;
       }),
@@ -2120,13 +2162,39 @@ export function createCliAiManager(
       };
       const stopped = () =>
         disposed || deadlineExpired || lifecycle.abortRequested;
-      const codex =
+      // 承認の前は、設定の読込と拒否だけ。起動場所と認証の写しは承認の後に作る。
+      const codexSettings =
         kind === "codex"
-          ? await prepareCodexChatLaunch(
+          ? await readCodexChatSettings(
               supplied.chatLaunchBaseDir,
               resolveUserCodexHome(supplied.env, homeDir),
               platform,
               model,
+              stopped,
+            ).catch(() => undefined)
+          : undefined;
+      if (shouldStop()) return null;
+      if (
+        typeof codexSettings === "string" ||
+        (kind === "codex" && !codexSettings)
+      ) {
+        const error = new Error(
+          codexSettings ??
+            "Failed to spawn CLI: Chat launch directory unavailable",
+        );
+        emitError(streamId, error);
+        throw error;
+      }
+      const authorized = await resolveExecutable(kind, rawBinary);
+      if (shouldStop()) return null;
+      const ready = await prepareExecutableForSpawn(kind, authorized);
+      if (shouldStop()) return null;
+      const codex =
+        kind === "codex" && codexSettings && typeof codexSettings !== "string"
+          ? await prepareCodexChatLocation(
+              supplied.chatLaunchBaseDir,
+              resolveUserCodexHome(supplied.env, homeDir),
+              codexSettings,
               stopped,
             ).catch(() => undefined)
           : undefined;
@@ -2138,10 +2206,6 @@ export function createCliAiManager(
         emitError(streamId, error);
         throw error;
       }
-      const authorized = await resolveExecutable(kind, rawBinary);
-      if (shouldStop()) return null;
-      const ready = await prepareExecutableForSpawn(kind, authorized);
-      if (shouldStop()) return null;
       let cwd: string | undefined;
       if (kind === "claude") {
         if (supplied.chatLaunchBaseDir) {
@@ -2167,6 +2231,17 @@ export function createCliAiManager(
           ...codex.location,
           stopped,
           recheck,
+          signal: lifecycle.abort.signal,
+          forceKillAfterMs,
+        }).catch((cause: unknown) => {
+          // 確かめられなかった断りは、画面に識別子を出してから投げ直す。
+          if (
+            cause instanceof Error &&
+            cause.message === CODEX_FEATURES_UNVERIFIED
+          ) {
+            emitError(streamId, cause);
+          }
+          throw cause;
         });
         if (shouldStop()) return null;
         await recheck();
@@ -2314,12 +2389,13 @@ export function createCliAiManager(
           !run.aborted &&
           !run.timedOut;
         if (terminalErrorFailure) {
+          // 新しい失敗の文は stderr の末尾を入れない（画面・保存に残さない）。
           throw new Error(
             runErrorMessage(
               spec.executable,
               result.exitCode,
               result.signal,
-              stderr,
+              "",
             ),
           );
         }
@@ -2459,7 +2535,10 @@ export function createCliAiManager(
           transportTerminationObserved: completed,
         };
       }
-      if (lifecycle) lifecycle.abortRequested = true;
+      if (lifecycle) {
+        lifecycle.abortRequested = true;
+        lifecycle.abort.abort();
+      }
       const matchingRun =
         active?.streamId === streamId && !active.completed ? active : null;
       if (!matchingRun) {
@@ -2491,6 +2570,7 @@ export function createCliAiManager(
     disposed = true;
     for (const lifecycle of lifecycles.values()) {
       lifecycle.abortRequested = true;
+      lifecycle.abort.abort();
     }
     if (active && !active.completed) {
       active.aborted = true;

@@ -29,6 +29,20 @@ export const cliFailureCases = [
   ],
   [
     "ja",
+    "CLI_CODEX_FEATURES_UNVERIFIED",
+    "Codex の機能の一覧を確かめられないため、送信できません。Codex CLI の版を確かめて、もう一度お試しください。",
+    "codex",
+    "gpt-5",
+  ],
+  [
+    "en",
+    "CLI_CODEX_FEATURES_UNVERIFIED",
+    "Can't send: the Codex feature list couldn't be confirmed. Check your Codex CLI version, then try again.",
+    "codex",
+    "gpt-5",
+  ],
+  [
+    "ja",
     "CLI_CLAUDE_MANAGED_MCP",
     "管理者が MCP を設定している環境では、Claude Code での送信に対応していません。",
     "claude",

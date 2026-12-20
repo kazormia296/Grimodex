@@ -36,8 +36,8 @@ import { cliFailureCases } from "@/features/chat/cliFailure.testSupport";
 import { cliFailureKeys } from "@/features/chat/cliFailureText";
 
 describe("CLI の失敗の文の対応（hook の表と cliFailureText の表）", () => {
-  it("hook の表は cliFailureText の表と全 4 件が一致する", () => {
-    expect(abCliFailureKeys.size).toBe(4);
+  it("hook の表は cliFailureText の表と全 5 件が一致する", () => {
+    expect(abCliFailureKeys.size).toBe(5);
     expect([...abCliFailureKeys.entries()].sort()).toEqual(
       [...cliFailureKeys.entries()].sort(),
     );

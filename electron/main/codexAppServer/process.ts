@@ -13,7 +13,10 @@ import {
   detectCliBinaryMain,
   type CliProcessRunner,
 } from "../cliAi.js";
-import { codexFeatureFlags } from "../codexFeatureFlags.js";
+import {
+  CODEX_FEATURES_UNVERIFIED,
+  codexFeatureFlags,
+} from "../codexFeatureFlags.js";
 import { prepareIsolatedCodexHome } from "./isolatedHome.js";
 import { mastraOriginalEnv } from "../mastraEnv.js";
 import type { JsonRpcWire } from "./jsonRpcConnection.js";
@@ -415,7 +418,18 @@ export class CodexAppServerProcess implements JsonRpcWire {
     );
     const matches = await sameExecutable().catch(() => false);
     if ("cause" in features) {
-      if (matches) throw features.cause;
+      if (matches) {
+        // 停止や破棄が先なら、その理由で止める（確かめられなかった断りにしない）。
+        this.ensureStartAllowed();
+        throw features.cause;
+      }
+      // 版が変わった後に一覧を確かめられなかったのは、版の変更として報告する。
+      if (
+        features.cause instanceof Error &&
+        features.cause.message === CODEX_FEATURES_UNVERIFIED
+      ) {
+        throw new CodexExecutableChangedAfterFeatureListError(changedMessage);
+      }
       const cause = errorFrom(features.cause);
       cleanupErrorsWithExecutableChange.add(cause);
       throw cause;

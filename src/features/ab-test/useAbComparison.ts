@@ -18,6 +18,7 @@ import { useAiSettingsStore } from "@/features/chat/store";
 export const abCliFailureKeys = new Map<string, string>([
   ["CLI_CODEX_SETTINGS_UNSUPPORTED", "chat.codexSettingsUnsupported"],
   ["CLI_CODEX_SIGN_IN_REQUIRED", "chat.codexSignInRequired"],
+  ["CLI_CODEX_FEATURES_UNVERIFIED", "chat.codexFeaturesUnverified"],
   ["CLI_CLAUDE_MANAGED_MCP", "chat.claudeManagedMcp"],
   ["CLI_OPENCODE_UNSUPPORTED", "chat.opencodeUnsupported"],
 ]);

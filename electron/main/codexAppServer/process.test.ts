@@ -65,7 +65,7 @@ function trustedFileOptions() {
     run: vi.fn<CliProcessRunner["run"]>().mockResolvedValue({
       exitCode: 0,
       signal: null,
-      stdout: "",
+      stdout: "apps stable true",
       stderr: "",
     }),
     start: vi.fn(),
@@ -89,20 +89,16 @@ describe("CodexAppServerProcess", () => {
       flags: ["--disable", "view_image"],
     },
     { label: "該当なし", stdout: "apps stable true", flags: [] },
-    { label: "exit 1", stdout: "view_image stable true", flags: [] },
-    { label: "時間切れ", stdout: "", flags: [] },
-  ])("版ごとの起動の指定: $label", async ({ label, stdout, flags }) => {
+  ])("版ごとの起動の指定: $label", async ({ stdout, flags }) => {
     const home = await temporaryHomeOptions();
     const file = trustedFileOptions();
     const { runner } = file;
     runner.run.mockResolvedValue({
-      exitCode: label === "exit 1" ? 1 : 0,
+      exitCode: 0,
       signal: null,
       stdout,
       stderr: "view_image stable true",
     });
-    if (label === "時間切れ")
-      runner.run.mockRejectedValue(new Error("timed out"));
     const spawn = vi.fn((..._args: unknown[]) => spawnedChild());
     const server = new CodexAppServerProcess({
       ...file,
@@ -119,7 +115,7 @@ describe("CodexAppServerProcess", () => {
         executable: "/canonical/codex",
         args: ["features", "list"],
         cwd: home.codexHomeDir,
-        env: { CODEX_HOME: home.codexHomeDir },
+        codexHome: home.codexHomeDir,
       },
       { timeoutMs: 8_000, maxOutputBytes: 64 * 1024 },
     );
@@ -132,8 +128,57 @@ describe("CodexAppServerProcess", () => {
     );
   });
 
+  it.each([
+    {
+      label: "exit 1",
+      exitCode: 1,
+      error: null,
+      stdout: "view_image stable true",
+    },
+    {
+      label: "時間切れ",
+      exitCode: 0,
+      error: "CLI command timed out after 8000ms",
+      stdout: "",
+    },
+    {
+      label: "出力上限",
+      exitCode: 0,
+      error: "CLI command output exceeds limit",
+      stdout: "",
+    },
+    { label: "行の無い一覧", exitCode: 0, error: null, stdout: "" },
+  ])(
+    "機能一覧を確かめられない時は起動せず断る: $label",
+    async ({ exitCode, error, stdout }) => {
+      const home = await temporaryHomeOptions();
+      const file = trustedFileOptions();
+      const { runner } = file;
+      if (error) runner.run.mockRejectedValue(new Error(error));
+      else
+        runner.run.mockResolvedValue({
+          exitCode,
+          signal: null,
+          stdout,
+          stderr: "",
+        });
+      const spawn = vi.fn((..._args: unknown[]) => spawnedChild());
+      const server = new CodexAppServerProcess({
+        ...file,
+        ...home,
+        realPath: async () => "/canonical/codex",
+        authorizeExecutable: async () => true,
+        spawn: spawn as never,
+      });
+      await expect(server.start()).rejects.toThrow(
+        "CLI_CODEX_FEATURES_UNVERIFIED",
+      );
+      expect(spawn).not.toHaveBeenCalled();
+    },
+  );
+
   it.runIf(nodeProcess.platform !== "win32")(
-    "一覧取得と起動で隔離設定の場所をそろえる",
+    "一覧取得は利用者の CODEX_HOME を読まず、隔離設定の場所で走る",
     async () => {
       const home = await temporaryHomeOptions();
       const executable = path.join(path.dirname(home.codexHomeDir), "codex");
@@ -152,7 +197,16 @@ describe("CodexAppServerProcess", () => {
         runner: createNodeCliProcessRunner(),
         spawn: spawn as never,
       });
-      await server.start();
+      const userHome = path.join(
+        path.dirname(home.codexHomeDir),
+        "user-codex-home",
+      );
+      vi.stubEnv("CODEX_HOME", userHome);
+      try {
+        await server.start();
+      } finally {
+        vi.unstubAllEnvs();
+      }
       expect(spawn.mock.calls[0][1]).toEqual([
         "app-server",
         "--strict-config",
@@ -412,7 +466,7 @@ describe("CodexAppServerProcess", () => {
   }, 1_000);
 
   it.each([false, true])(
-    "機能一覧の取得中の版の変更と dispose（disposeAll の例外: %s）",
+    "機能一覧の取得中の版の変更と dispose（disposeAll の例外: %s。例外の時は、後始末の失敗を束ねた文に含める）",
     async (disposeFails) => {
       const { file, spawn, manager, startTurn } = await setupFeatureListTurn();
       file.hashFile = async () =>
@@ -429,10 +483,11 @@ describe("CodexAppServerProcess", () => {
       });
       const turn = await startTurn();
       await disposing;
+      // 一覧の取得と後始末が両方失敗した時は、両方を束ねた文で報告する。
       expect(turn).toEqual({
         ok: false,
         error: disposeFails
-          ? "disposeAll failed"
+          ? "Codex CLI detector failed"
           : "Codex CLI executable changed after authorization",
       });
       expect(file.runner.quiesceForProfileEgress).toHaveBeenCalledOnce();

@@ -246,6 +246,7 @@ describe("chat/cliApi", () => {
   it.each([
     ["codex", "CLI_CODEX_SETTINGS_UNSUPPORTED"],
     ["codex", "CLI_CODEX_SIGN_IN_REQUIRED"],
+    ["codex", "CLI_CODEX_FEATURES_UNVERIFIED"],
     ["claude", "CLI_CLAUDE_MANAGED_MCP"],
     ["opencode", "CLI_OPENCODE_UNSUPPORTED"],
   ] as const)(

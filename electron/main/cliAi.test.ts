@@ -72,7 +72,7 @@ class FakeRunner implements CliProcessRunner {
   runResult: CliProcessResult = {
     exitCode: 0,
     signal: null,
-    stdout: "",
+    stdout: "other stable true",
     stderr: "",
   };
   nextRunning = new FakeRunningProcess();
@@ -81,7 +81,12 @@ class FakeRunner implements CliProcessRunner {
 
   async run(
     spec: CliCommandSpec,
-    options: { timeoutMs: number; maxOutputBytes: number },
+    options: {
+      timeoutMs: number;
+      maxOutputBytes: number;
+      signal?: AbortSignal;
+      forceKillAfterMs?: number;
+    },
   ): Promise<CliProcessResult> {
     this.runCalls.push({ spec, options });
     return this.runResult;
@@ -333,10 +338,6 @@ describe("Codex exec の版ごとの起動の指定", () => {
       names: ["apps", "hooks", "remote_plugin"],
     },
     { label: "再取得", stdout: listed, names: optionalFeatures },
-    { label: "exit 1", stdout: listed, names: [] },
-    { label: "throw", stdout: listed, names: [] },
-    { label: "時間切れ", stdout: listed, names: [] },
-    { label: "出力上限", stdout: listed, names: [] },
   ])("機能一覧: $label", async ({ label, stdout, names }) => {
     const { manager, runner, baseDir } = createHarness();
     const run = vi.spyOn(runner, "run");
@@ -349,31 +350,21 @@ describe("Codex exec の版ごとの起動の指定", () => {
         stdout: "",
       });
     }
-    if (label === "exit 1") runner.runResult.exitCode = 1;
-    if (label === "throw") {
-      run.mockImplementationOnce(() => {
-        throw new Error("spawn failed");
-      });
-    }
-    if (label === "時間切れ") {
-      run.mockRejectedValueOnce(
-        new Error("CLI command timed out after 8000ms"),
-      );
-    }
-    if (label === "出力上限") {
-      run.mockRejectedValueOnce(new Error("CLI command output exceeds limit"));
-    }
     runner.nextRunning.finish();
     await manager.handlers.send_cli_chat_stream(request);
     const probes = [["features", "list", ...config]];
-    if (label === "再取得" || label === "exit 1")
-      probes.push(["features", "list"]);
+    if (label === "再取得") probes.push(["features", "list"]);
     const cwd = path.join(baseDir, "cli-chat-cwd");
     const codexHome = path.join(baseDir, "codex-app-server");
     expect(run.mock.calls).toStrictEqual(
       probes.map((args) => [
         { kind: "codex", executable, args, cwd, codexHome },
-        { timeoutMs: 8_000, maxOutputBytes: 64 * 1024 },
+        {
+          timeoutMs: 8_000,
+          maxOutputBytes: 64 * 1024,
+          signal: expect.any(AbortSignal),
+          forceKillAfterMs: expect.any(Number),
+        },
       ]),
     );
     expect(runner.startCalls).toEqual([
@@ -408,6 +399,86 @@ describe("Codex exec の版ごとの起動の指定", () => {
     ]);
   });
 
+  it.each([
+    { label: "exit 1", probes: 2 },
+    { label: "throw", probes: 1 },
+    { label: "時間切れ", probes: 1 },
+    { label: "出力上限", probes: 1 },
+    { label: "行の無い一覧", probes: 1 },
+  ])(
+    "機能一覧を確かめられない時は起動せず断る: $label",
+    async ({ label, probes }) => {
+      const { manager, runner, events } = createHarness();
+      const run = vi.spyOn(runner, "run");
+      runner.runResult.stdout = label === "行の無い一覧" ? "" : listed;
+      runner.runResult.stderr = "view_image stable true";
+      if (label === "exit 1") runner.runResult.exitCode = 1;
+      if (label === "throw") {
+        run.mockImplementationOnce(() => {
+          throw new Error("spawn failed");
+        });
+      }
+      if (label === "時間切れ") {
+        run.mockRejectedValueOnce(
+          new Error("CLI command timed out after 8000ms"),
+        );
+      }
+      if (label === "出力上限") {
+        run.mockRejectedValueOnce(
+          new Error("CLI command output exceeds limit"),
+        );
+      }
+      await expect(
+        manager.handlers.send_cli_chat_stream(request),
+      ).rejects.toMatchObject({
+        message: "CLI_CODEX_FEATURES_UNVERIFIED",
+      });
+      expect(run).toHaveBeenCalledTimes(probes);
+      expect(runner.startCalls).toHaveLength(0);
+      expect(events).toEqual([
+        {
+          channel: "cli:stream-error",
+          payload: {
+            streamId: request.streamId,
+            message: "CLI_CODEX_FEATURES_UNVERIFIED",
+          },
+        },
+      ]);
+    },
+  );
+
+  it("照会の中止は照会の子に届き、送信は早く返り、すぐの再送を断らない", async () => {
+    const { manager, runner } = createHarness();
+    let probeSignal: AbortSignal | undefined;
+    vi.spyOn(runner, "run").mockImplementationOnce(
+      (_spec, options) =>
+        new Promise<CliProcessResult>((resolve) => {
+          probeSignal = options.signal;
+          options.signal?.addEventListener("abort", () => {
+            resolve({
+              exitCode: null,
+              signal: "SIGTERM",
+              stdout: "",
+              stderr: "",
+            });
+          });
+        }),
+    );
+    const send = manager.handlers.send_cli_chat_stream(request);
+    await vi.waitFor(() => expect(probeSignal).toBeDefined());
+    await manager.handlers.abort_cli_chat_stream({
+      streamId: request.streamId,
+    });
+    await expect(send).resolves.toBeNull();
+    expect(probeSignal?.aborted).toBe(true);
+    expect(runner.startCalls).toHaveLength(0);
+
+    runner.runResult.stdout = listed;
+    runner.nextRunning.finish();
+    await manager.handlers.send_cli_chat_stream(request);
+    expect(runner.startCalls).toHaveLength(1);
+  });
+
   it("開始ごとにその時点の承認済みの版で一覧を取得する", async () => {
     const hashFile = vi.fn(stableHashFile).mockResolvedValueOnce("initial");
     const authorizeExecutable = vi.fn(async () => true);
@@ -415,7 +486,7 @@ describe("Codex exec の版ごとの起動の指定", () => {
       hashFile,
       authorizeExecutable,
     });
-    for (const stdout of [listed, ""]) {
+    for (const stdout of [listed, "other stable true"]) {
       runner.runResult.stdout = stdout;
       runner.nextRunning = new FakeRunningProcess();
       runner.nextRunning.finish();
@@ -431,12 +502,8 @@ describe("Codex exec の版ごとの起動の指定", () => {
     expect(runner.startCalls[1].args).toContain("developer_instructions=");
   });
 
-  it.each([
-    "未指定",
-    "リンク",
-    "作成失敗",
-    ...(process.getuid ? ["モード"] : []),
-  ])("起動場所の確認: %s", async (kind) => {
+  const launchDirectoryCases = ["未指定", "リンク", "作成失敗"];
+  it.each(launchDirectoryCases)("起動場所の確認: %s", async (kind) => {
     const { manager, runner, events, baseDir } = createHarness(
       kind === "未指定" ? { chatLaunchBaseDir: undefined } : {},
     );
@@ -447,9 +514,6 @@ describe("Codex exec の版ごとの起動の指定", () => {
       symlinkSync(target, cwd, "junction");
     } else if (kind === "作成失敗") {
       writeFileSync(cwd, "data");
-    } else if (kind === "モード") {
-      mkdirSync(cwd, { mode: 0o700 });
-      chmodSync(cwd, 0o720);
     }
     runner.nextRunning.finish();
     const message = "Failed to spawn CLI: Chat launch directory unavailable";
@@ -512,6 +576,25 @@ describe("Codex exec の版ごとの起動の指定", () => {
     expect(runner.startCalls.map((spec) => spec.cwd)).toEqual([cwd, cwd]);
     expect(readdirSync(cwd)).toEqual([]);
   });
+
+  it.skipIf(!process.getuid)(
+    "起動場所の確認: group・other に権限があれば 0700 に絞って起動する",
+    async () => {
+      const { manager, runner, baseDir } = createHarness();
+      const cwd = path.join(baseDir, "cli-chat-cwd");
+      mkdirSync(cwd, { mode: 0o700 });
+      chmodSync(cwd, 0o720);
+      runner.nextRunning.finish();
+      await manager.handlers.send_cli_chat_stream(request);
+      expect(runner.startCalls.map((spec) => spec.cwd)).toEqual([cwd]);
+      expect(lstatSync(cwd).mode & 0o777).toBe(0o700);
+      expect(
+        readdirSync(baseDir).filter((name) =>
+          name.startsWith("cli-chat-cwd.prev-"),
+        ),
+      ).toEqual([]);
+    },
+  );
 
   const stopCases = [
     "一覧取得",
@@ -703,6 +786,24 @@ describe("Codex exec の版ごとの起動の指定", () => {
       expect(runner.startCalls).toHaveLength(0);
     },
   );
+
+  it("承認が拒否されたら、認証ファイルの写しも起動場所も作らない", async () => {
+    const { manager, runner, baseDir } = createHarness({
+      authorizeExecutable: vi.fn(async () => false),
+    });
+    runner.nextRunning.finish();
+    await expect(
+      manager.handlers.send_cli_chat_stream(request),
+    ).rejects.toThrow(/not authorized/);
+    expect(existsSync(path.join(baseDir, "codex-app-server"))).toBe(false);
+    expect(existsSync(path.join(baseDir, "cli-chat-cwd"))).toBe(false);
+    expect(
+      readdirSync(baseDir).filter((name) =>
+        name.startsWith("cli-chat-cwd.prev-"),
+      ),
+    ).toEqual([]);
+    expect(runner.startCalls).toHaveLength(0);
+  });
 });
 
 describe("Codex exec の会話の home", () => {
@@ -910,7 +1011,6 @@ describe("Codex exec の会話の home", () => {
     { text: settings, model: "app" },
     { text: settings.replace("gpt-5.1", "-x"), model: "app" },
     { text: settings, retry: true },
-    { text: settings, error: true },
     ...(process.platform === "win32" ? [] : [{ text: settings, link: true }]),
     {
       text: `\uFEFF  "model" = 'gpt-5.1' # a\r\n# b\r\n 'model_reasoning_effort' = "high"\r\n[x]`,
@@ -922,7 +1022,7 @@ describe("Codex exec の会話の home", () => {
     {
       text: `bool = true\nn = 1\nd = 1.5\nwhen = 1979-05-27 07:32:00Z\nlist = [1,2]\na.b = { k = 1 }\n${settings}\n[[items]]\na = 1\n[[items]]\na = 2\n[mcp_servers.x]\nenv = { A = "#" }`,
     },
-  ])("model と強さ %#", async ({ text, model, retry, error, link }) => {
+  ])("model と強さ %#", async ({ text, model, retry, link }) => {
     const { source, manager, runner } = createHarness();
     const config = path.join(source, "config.toml");
     if (link) symlinkSync(path.join(source, "sample.toml"), config);
@@ -932,7 +1032,6 @@ describe("Codex exec の会話の home", () => {
         ...runner.runResult,
         exitCode: 1,
       });
-    if (error) vi.spyOn(runner, "run").mockRejectedValueOnce(new Error());
     runner.nextRunning.finish();
     await manager.handlers.send_cli_chat_stream({
       ...request,
@@ -2284,14 +2383,14 @@ describe("CliAiManager", () => {
     ]);
   });
 
-  it("claude の起動時の診断: is_error の result と判定の行の無い stderr は一般の失敗の文に stderr を添える", async () => {
+  it("claude の起動時の診断: is_error の result と判定の行の無い stderr は一般の失敗の文に stderr を入れない", async () => {
     const { manager, runner, events } = createHarness();
     runner.nextRunning.stdout.write(
       JSON.stringify({ type: "result", is_error: true, result: diagnostic }),
     );
     runner.nextRunning.stderr.write("network 429\n");
     runner.nextRunning.finish(1);
-    const message = "CLI `claude` exited with code 1: network 429";
+    const message = "CLI `claude` exited with code 1";
     await expect(
       manager.handlers.send_cli_chat_stream({
         streamId: "stream-test",
@@ -3503,7 +3602,32 @@ describe("createNodeCliProcessRunner", () => {
     }
   });
 
-  it("一覧取得以外の指定では CODEX_HOME を上書きしない", async () => {
+  it("中止を受けると、照会の子を止めて終了を待ってから返す", async () => {
+    const runner = createNodeCliProcessRunner();
+    const controller = new AbortController();
+    const running = runner.run(
+      {
+        kind: "codex",
+        executable: process.execPath,
+        args: ["-e", "setInterval(() => {}, 1000)"],
+        cwd: process.cwd(),
+      },
+      {
+        timeoutMs: 10_000,
+        maxOutputBytes: 1024,
+        signal: controller.signal,
+        forceKillAfterMs: 500,
+      },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    controller.abort();
+    const result = await running;
+    expect(result.exitCode).toBeNull();
+    expect(result.signal).toBe("SIGTERM");
+    runner.disposeAll?.();
+  }, 10_000);
+
+  it("spec.env の CODEX_HOME では home を決めない", async () => {
     const runner = createNodeCliProcessRunner();
     const cwd = process.cwd();
     const result = await runner.run(
