@@ -132,20 +132,24 @@ describe("prepareChatLaunchDirectory", () => {
     }
   });
 
-  it.skipIf(!process.getuid).each([0o720, 0o702])(
-    "既存のモードを保って失敗する: %i",
-    async (mode) => {
+  it.skipIf(!process.getuid).each([
+    ["0755", 0o755],
+    ["0744", 0o744],
+    ["0720", 0o720],
+    ["0702", 0o702],
+  ])(
+    "group・other に権限がある既存の場所は 0700 に絞って使う: %s",
+    async (_label, mode) => {
       await mkdir(cwd);
       await chmod(cwd, mode);
-      await expect(prepareChatLaunchDirectory(base)).rejects.toThrow(
-        unavailable,
-      );
-      await writeFile(path.join(cwd, "sample.txt"), "data");
-      await expect(prepareChatLaunchDirectory(base)).rejects.toThrow(
-        unavailable,
-      );
+      await expect(prepareChatLaunchDirectory(base)).resolves.toBe(cwd);
+      expect((await lstat(cwd)).mode & 0o777).toBe(0o700);
       expect(await previous()).toEqual([]);
-      expect((await lstat(cwd)).mode & 0o777).toBe(mode);
+      await writeFile(path.join(cwd, "sample.txt"), "data");
+      await expect(prepareChatLaunchDirectory(base)).resolves.toBe(cwd);
+      expect(await readdir(cwd)).toEqual([]);
+      expect((await lstat(cwd)).mode & 0o777).toBe(0o700);
+      expect(await previous()).toHaveLength(1);
     },
   );
 

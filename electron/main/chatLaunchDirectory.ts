@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, rename } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, rename } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -45,14 +45,22 @@ async function prepare(
     }
     await mkdir(directory, { recursive: true, mode: 0o700 });
     for (let attempt = 0; attempt < 2; attempt++) {
-      const info = await lstat(directory);
+      let info = await lstat(directory);
       if (
         !info.isDirectory() ||
         info.isSymbolicLink() ||
-        (process.getuid &&
-          (info.uid !== process.getuid() ||
-            (info.mode & 0o022) !== 0 ||
-            (info.mode & 0o100) === 0))
+        (process.getuid && info.uid !== process.getuid())
+      ) {
+        break;
+      }
+      if (process.getuid && (info.mode & 0o077) !== 0) {
+        // 自分の場所で group・other に権限があれば、0700 に絞ってから使う。
+        await chmod(directory, 0o700);
+        info = await lstat(directory);
+      }
+      if (
+        process.getuid &&
+        ((info.mode & 0o077) !== 0 || (info.mode & 0o100) === 0)
       ) {
         break;
       }
