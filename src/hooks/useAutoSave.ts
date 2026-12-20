@@ -607,6 +607,7 @@ export function createAutoSave(
     label: "save" | "flush",
     singlePass = false,
     canSaveBeforeInlineAi?: () => boolean,
+    prepareDrain = false,
   ): Promise<void> {
     let runs = 0;
     while (pending) {
@@ -642,10 +643,8 @@ export function createAutoSave(
         // 失敗ではなく「今は保存しない」。dirty を戻して通常の経路（startDrain の
         // finally）に timer を張らせる。drain は pending=false にしてから呼ぶので、
         // 戻さないと打った分の再保存が消える。cancel をまたいだ場合は戻さない。
-        if (
-          cancelEpoch === epochAtStart &&
-          !(canSaveBeforeInlineAi && pending)
-        ) {
+        // 前倒し（prepareDrain）だけは、延期の間に打った分を通常の debounce に任せる。
+        if (cancelEpoch === epochAtStart && !(prepareDrain && pending)) {
           pending = true;
           nextTimerDelayMs = outcome === "defer" ? SAVE_DEFER_RETRY_MS : null;
         }
@@ -677,7 +676,13 @@ export function createAutoSave(
     const run = Promise.resolve()
       .then(() => {
         if (uncommitted && !uncommitted()) return;
-        return drain(label, singlePass, canSaveBeforeInlineAi);
+        // uncommitted を渡すのは前倒し（prepare）の呼び出しだけ。
+        return drain(
+          label,
+          singlePass,
+          canSaveBeforeInlineAi,
+          uncommitted !== undefined,
+        );
       })
       .finally(() => {
         if (inFlight !== run) return;
