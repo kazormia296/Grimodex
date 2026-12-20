@@ -81,6 +81,7 @@ pub struct PairInput {
 /// 候補の組には、今の提案カードが答えを受け付ける提案のものだけを入れる。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkInput {
+    /// 同じ場面 id は 1 行にする（重複があれば先頭の行を使う）。
     pub scenes: Vec<SceneInput>,
     pub events: Vec<AuthorEventInput>,
     pub proposals: Vec<ProposalInput>,
@@ -113,8 +114,8 @@ impl NotComparableReason {
     }
 }
 
-/// 手作成か「判定不能」と、抽出を確かめられず「比べられない」は別の区分。
-/// 作者が変えた印がない場合も「宣言に数えない」と「欄が判定不能」を分ける。
+/// 出来事の「判定不能」（手作成かを判定できない）と「比べられない」（抽出が確かめられない）は別の区分。
+/// 「宣言に数えない」と「欄が判定不能」も別の区分。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EventOutcome {
     NotHandMade,
@@ -147,6 +148,7 @@ pub struct EventResult {
 pub enum ProposalOutcome {
     Matched,
     SameAsUncountedEvent,
+    /// 相手の出来事の結果は問わない。
     CandidatePending,
     ExtractionOnly,
 }
@@ -596,6 +598,25 @@ mod tests {
     }
 
     #[test]
+    fn the_first_row_for_a_duplicate_scene_id_determines_extraction_status() {
+        let mut input = base_input();
+        input
+            .scenes
+            .push(scene("s1", NotConfirmed(RunNotCompleted)));
+        assert_eq!(
+            reconcile_work(&input).events[0].outcome,
+            DeclarationOnly { declared: TITLE }
+        );
+        input.scenes.reverse();
+        assert_eq!(
+            reconcile_work(&input).events[0].outcome,
+            NotComparable {
+                reason: Scene(RunNotCompleted)
+            }
+        );
+    }
+
+    #[test]
     fn the_first_unconfirmed_scene_in_binding_order_supplies_the_reason() {
         let mut input = base_input();
         input
@@ -743,6 +764,59 @@ mod tests {
                 proposal_result("p2", Other, ProposalOutcome::CandidatePending),
             ]
         );
+    }
+
+    fn assert_uncounted_same_precedes_candidate_in_either_event_order(verdict: HandMadeVerdict) {
+        let mut input = base_input();
+        input.events[0].hand_made = verdict;
+        input.events[0].title = NotChanged;
+        input.events.insert(0, event("e2"));
+        input.pairs = vec![pair("p1", "e2", Candidate), pair("p1", "e1", Same)];
+        for _ in 0..2 {
+            assert_eq!(
+                reconcile_work(&input).proposals[0].outcome,
+                ProposalOutcome::SameAsUncountedEvent
+            );
+            input.events.reverse();
+        }
+    }
+
+    #[test]
+    fn an_unchanged_same_partner_beats_a_candidate_in_either_event_order() {
+        assert_uncounted_same_precedes_candidate_in_either_event_order(HandMadeVerdict::HandMade);
+    }
+
+    #[test]
+    fn a_non_hand_made_same_partner_beats_a_candidate_in_either_event_order() {
+        assert_uncounted_same_precedes_candidate_in_either_event_order(
+            HandMadeVerdict::NotHandMade,
+        );
+    }
+
+    #[test]
+    fn a_same_partner_of_unknown_origin_beats_a_candidate_in_either_event_order() {
+        assert_uncounted_same_precedes_candidate_in_either_event_order(
+            HandMadeVerdict::Undeterminable,
+        );
+    }
+
+    #[test]
+    fn a_proposal_stays_pending_even_when_its_candidate_is_not_hand_made_or_not_counted() {
+        let mut input = base_input();
+        input.pairs = vec![pair("p1", "e1", Candidate)];
+        for (verdict, title, expected) in [
+            (HandMadeVerdict::NotHandMade, AuthorChanged, NotHandMade),
+            (HandMadeVerdict::HandMade, NotChanged, NotCounted),
+        ] {
+            input.events[0].hand_made = verdict;
+            input.events[0].title = title;
+            let result = reconcile_work(&input);
+            assert_eq!(result.events[0].outcome, expected);
+            assert_eq!(
+                result.proposals[0].outcome,
+                ProposalOutcome::CandidatePending
+            );
+        }
     }
 
     #[test]
