@@ -1,6 +1,53 @@
 import { describe, expect, it } from "vitest";
 
-import { createCliLineAdapter } from "./cliAdapters.js";
+import {
+  createClaudeManagedMcpLineScanner,
+  createCliLineAdapter,
+  hasClaudeManagedMcpLine,
+} from "./cliAdapters.js";
+
+const managedMcpLine =
+  "You cannot use --strict-mcp-config when an enterprise MCP config is present";
+
+describe("Claude の判定の行の走査", () => {
+  it.each([
+    ["行全体", managedMcpLine, true],
+    [
+      "前後の空白と色の指定",
+      `  \u001b[1;31m${managedMcpLine}\u001b[0m \t\r`,
+      true,
+    ],
+    ["先頭の Error:", `Error: ${managedMcpLine}`, true],
+    ["別の行の間", `x\n${managedMcpLine}\ny`, true],
+    [
+      "行の途中の色の指定",
+      `\u001b[31mYou cannot use --strict-mcp-config when an \u001b[1menterprise MCP config is present\u001b[0m`,
+      true,
+    ],
+    ["後ろに文字が続く", `${managedMcpLine} (retry)`, false],
+    ["前に文字が付く", `note ${managedMcpLine}`, false],
+    ["色以外の制御列", `\u001b[2K${managedMcpLine}`, false],
+    ["接頭辞だけ", "Error: ", false],
+  ])("%s", (_name, text, expected) => {
+    expect(hasClaudeManagedMcpLine(text)).toBe(expected);
+  });
+
+  it("chunk の境目で割れても同じ結果になる", () => {
+    const scanner = createClaudeManagedMcpLineScanner();
+    for (const char of `\u001b[31m  Error: ${managedMcpLine}  \u001b[0m`) {
+      scanner.push(char);
+    }
+    scanner.finish();
+    expect(scanner.matched).toBe(true);
+  });
+
+  it("長い行の後の行も判定する", () => {
+    const scanner = createClaudeManagedMcpLineScanner();
+    scanner.push(`${"x".repeat(200_000)}\n${managedMcpLine}`);
+    scanner.finish();
+    expect(scanner.matched).toBe(true);
+  });
+});
 
 describe("CLI NDJSON adapters", () => {
   it("Claudeは累積textのUnicode suffixだけを出し、tool blockを無視する", () => {
