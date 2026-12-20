@@ -611,9 +611,8 @@ export function EditorPane({
     persistedBindingHandlerRef,
     handleKeepExternalEdit,
     handleReloadExternalEdit,
-    persistStagedProse,
-    reloadStagedProse,
     stagedProseReloadRef,
+    ...inlineAiSave
   } = useEditorPaneSave({
     documentSession,
     activeLoadedDocumentKey,
@@ -1297,9 +1296,10 @@ export function EditorPane({
     stagingGroup:
       usesSplitSceneInlineAi && !isEntryMode ? groupIndex : undefined,
     isDatabaseScene,
+    prepareSave: inlineAiSave.prepareSave,
     captureSave: mutationGate.captureSave,
-    persistStagedProse,
-    reloadStagedProse,
+    persistStagedProse: inlineAiSave.persistStagedProse,
+    reloadStagedProse: inlineAiSave.reloadStagedProse,
     cancel,
     isDirtyRef,
     schedule,
