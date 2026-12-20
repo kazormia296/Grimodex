@@ -179,6 +179,12 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 | D64 | 読みと書きの確認は、既存の `assertTurnAuthority`（停止・失効・`projectAiChatPolicyAllows`）を注入する（D42）。停止の確認は `assertActionLive`（N-API の呼出しの前と後。D30）。新しい確認は作らない。 | D42、D30、D25。 |
 | D65 | 同じ応答の done の規則（受入れ 7）は、送信の関数（`sendFor`）が応答を受けた直後に、応答の全部の `tool_use` へ `sameResponseDoneRefusals` を適用し、拒む呼出しの toolCallId を turn の集合に入れる。update の束の前で、その呼出しを `SESSION_PLAN_REFUSED` で拒む（N-API も上限も使わない）。同じ応答の提案は実行する。 | D41、受入れ 7。応答の全部を見られるのは `sendFor` だけ。 |
 | D66 | 結び付けの口（`sessionPlanProposal`）は、旗が開いている時だけ使う。閉じていれば、注入があっても読みも書きも走らない（D49 の既定）。本番の注入は `index.ts` で、旗の値が真の時だけ行う。 | D49（本番の注入は段 6、旗と一緒）。 |
-| D67 | 失効後の例外（統合の了承）：settle は pending→failed の 1 種だけ（`outcome: "failed"` の固定）。失効の後は `assertLive` を呼ばない（例外だから）。AI の読み・書き・新しい結び付けは、失効の後は確認で拒む（N-API を呼ばない）。試験：D35 群の「権限失効」。 | D14 の注記、D11a、統合の了承。 |
+| D67 | 失効後の例外（統合の了承）：settle は pending→failed の 1 種だけ（`outcome: "failed"` の固定）。失効の後は `assertLive` を呼ばない（例外だから）。AI の読み・書き・新しい結び付けは、失効の後は確認で拒む（N-API を呼ばない）。試験は (g) と (g2)。回答の処理は、回答のたびに先に `assertTurnAuthority` を行う（既存）。その確認が落ちると回答は停止として扱われ、`MastraAgentUiRefused` ではない拒否になる。そのため link は failed にならず pending のまま残る（(g2)）。failed になるのは、renderer の拒否が main の確認を通った時だけ（(g)）。 | D14 の注記、D11a、統合の了承。 |
 | D68 | 結合試験（D35、統合の条件 (c)、同じ試験群）：(a) 旗を開いた経路：get_session_plan → update（in_progress にする）→ propose（pending を質問の前に書く）→ 受入れ → proposed。(b) 旗が閉じた既定：両名は束にも定義にも現れず、呼ばれても拒み、読みも書きも 0 回。結び付けの口を注入しても、旗が閉じていれば読みも書きも 0 回。(c) 停止（cancel）で読みと書きが拒まれる。(d) 権限失効（chat 方針の変更）で読みと書きが拒まれる。(e) 同じ応答の done は拒み、提案は実行する。(f) cap は turn の `maxToolCalls`（D54 の配線）。 | D35、受入れ 7・11・13・20、統合の条件 (c)。 |
 | D69 | 未実行・未決：pipeline spec（`.node` が無い。PR の前）、起動時の JS の測定（段 7）、道具の説明文の品質ゲート（U5、PR の前）、`mastraTurnOwner.ts` の既存の `no-useless-assignment`（触らない）。 | 統合の指示。 |
+
+### 段 6 の検証の実行結果
+
+- 実行（Node 22、2026-12-20、commit 962210766 の時点）：`mastraTurnOwner.test.ts` の「段 6」の describe の 10 件（(a)、(b)、(b2)、(c)〜(g)、(g2)、旗の定数）を含む、所有者・静的・計画の試験 8 ファイル 386 件が通過。electron の `tsc --noEmit` は rc=0。変更したファイルの eslint は、`mastraTurnOwner.ts` の既存の `no-useless-assignment` 1 件だけ（HEAD から出ている。触らない）。
+- 未実行：`electron/main/sessionTasksProse.pipeline.spec.ts`（`.node` が無い。PR の前）、起動時の JS の測定（段 7）、道具の説明文の品質ゲート（U5、PR の前）。
+- 配線：`index.ts` の結び付けの口は `SESSION_PLAN_TOOLS_OPEN` が真の時だけ注入する（静的試験で確かめる）。現在は偽のため、本番では注入されない。旗の既定は閉じたまま（D15）。
