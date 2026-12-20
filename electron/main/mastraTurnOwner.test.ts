@@ -55,9 +55,17 @@ import {
 import type { CommandArgs, NapiBackendLike } from "../shared/ipcContract.js";
 import {
   agentAuthorityRequestId,
+  agentAuthorityStagingIdFor,
   consumeAndBindAgentAuthorityCapability,
   issueAgentAuthorityCapabilitiesForSender,
 } from "./ipc.js";
+import {
+  linkSessionPlanProposal,
+  SESSION_PLAN_PROPOSAL_IN_PROGRESS_REFUSAL,
+  type SessionPlanProposalPort,
+  SessionPlanProposalRefused,
+  settleSessionPlanProposal,
+} from "./mastra/sessionPlanProposal.js";
 import type { CoreReadContext } from "../shared/mastraRead/ports.js";
 import { createReadExecutors } from "../shared/readDomain/core/readExecutors.js";
 import type {
@@ -7494,6 +7502,329 @@ describe("MP-5 main-owned question holds", () => {
       });
     },
   );
+});
+
+describe("段 5 the session-plan link of a proposal (D9a, D50, D51)", () => {
+  /** The owner's proposal turn, with the link port injected (or not). */
+  async function startProposalTurn(
+    port: SessionPlanProposalPort | undefined,
+    observed: { error?: unknown },
+    extra: Partial<Parameters<typeof harness>[0]> = {},
+  ) {
+    const name = "propose_scene_body";
+    const args = { sceneId: "scene-1", text: "Proposal", mode: "append" };
+    const response: AgentWireResponse = {
+      blocks: [{ type: "tool_use", id: `call-${name}`, name, input: args }],
+      stopReason: "tool_use",
+    };
+    const h = harness({
+      ...extra,
+      sessionPlanProposal: port,
+      responses: [response, { blocks: [], stopReason: "end_turn" }],
+      issueWriteCapabilities: (
+        senderId,
+        request,
+        result,
+        backend,
+        identity,
+        defer,
+      ) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          request as never,
+          result,
+          backend,
+          identity as never,
+          defer,
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      sendWriteCompleted: vi.fn(() => true),
+      runTurn: async (input) => {
+        const first = await sendPreparedRequest(
+          input,
+          auditRequestFor(input),
+          0,
+        );
+        const tool = first.response.blocks[0];
+        if (tool?.type !== "tool_use") throw new Error("write tool missing");
+        const binding = input.bindings?.find((item) => item.name === name);
+        if (!binding) throw new Error("write binding missing");
+        try {
+          await binding.execute(tool.input, {
+            toolCallId: tool.id,
+            signal: input.signal,
+          });
+        } catch (error) {
+          observed.error = error;
+        }
+        await sendPreparedRequest(input, auditRequestFor(input), 1);
+      },
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: [name] as never }),
+    );
+    return { h, context, started };
+  }
+
+  const resultFor = (
+    question: MastraAgentTurnQuestionPayload,
+    content: unknown,
+    error?: string,
+  ) => ({
+    requestId: question.requestId,
+    result: {
+      toolCallId: question.toolCallId,
+      name: "propose_scene_body" as const,
+      content,
+      summary: "staged",
+      tokensUsed: 1,
+      ...(error === undefined ? {} : { error }),
+    },
+  });
+
+  it("links the proposal before it is delivered, then settles it proposed (D9a, D51a)", async () => {
+    const link = vi.fn(async (input: { stagingId: string }) => {
+      expect(questionDeliveries).toHaveLength(0);
+      expect(input.stagingId).toEqual(expect.any(String));
+      return { taskId: "task-1" };
+    });
+    const settle = vi.fn(async () => undefined);
+    const { h, context, started } = await startProposalTurn(
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
+      {},
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    const stagingId = link.mock.calls[0]?.[0].stagingId;
+    await h.owner.answer(
+      context,
+      resultFor(question, {
+        stagingId,
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    completed(await started);
+    expect(settle).toHaveBeenCalledExactlyOnceWith({
+      backend: expect.anything(),
+      projectId: "project-1",
+      chatSessionId: expect.any(String),
+      stagingId,
+      taskId: "task-1",
+      outcome: "proposed",
+    });
+  });
+
+  it("sends no proposal and settles nothing when the link refuses (D9a, D50)", async () => {
+    const link = vi.fn(async () => {
+      throw new SessionPlanProposalRefused(
+        SESSION_PLAN_PROPOSAL_IN_PROGRESS_REFUSAL,
+      );
+    });
+    const settle = vi.fn(async () => undefined);
+    const observed: { error?: unknown } = {};
+    const { started } = await startProposalTurn(
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
+      observed,
+    );
+    await started;
+    expect(questionDeliveries).toHaveLength(0);
+    expect(observed.error).toBeInstanceOf(SessionPlanProposalRefused);
+    expect((observed.error as Error).message).toBe(
+      SESSION_PLAN_PROPOSAL_IN_PROGRESS_REFUSAL,
+    );
+    expect(settle).not.toHaveBeenCalled();
+  });
+
+  it("settles failed only for the renderer's authority-revoked refusal (D51c)", async () => {
+    const link = vi.fn(async () => ({ taskId: "task-1" }));
+    const settle = vi.fn(async () => undefined);
+    const { h, context, started } = await startProposalTurn(
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
+      {},
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(context, {
+      requestId: question.requestId,
+      refusal: "authority-revoked",
+    });
+    await started.catch(() => undefined);
+    expect(settle).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ outcome: "failed", taskId: "task-1" }),
+    );
+  });
+
+  it("keeps the link pending when the renderer reports an error result (D51b)", async () => {
+    const link = vi.fn(async () => ({ taskId: "task-1" }));
+    const settle = vi.fn(async () => undefined);
+    const observed: { error?: unknown } = {};
+    const { h, context, started } = await startProposalTurn(
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
+      observed,
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(context, resultFor(question, null, "renderer failed"));
+    await started;
+    expect((observed.error as Error).message).toBe("renderer failed");
+    expect(settle).not.toHaveBeenCalled();
+  });
+
+  it("keeps the link pending when the renderer's staging id differs from the issued one (D47, D51a)", async () => {
+    const link = vi.fn(async () => ({ taskId: "task-1" }));
+    const settle = vi.fn(async () => undefined);
+    const observed: { error?: unknown } = {};
+    const { h, context, started } = await startProposalTurn(
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
+      observed,
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(
+      context,
+      resultFor(question, {
+        stagingId: "stage-other",
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    await started;
+    expect((observed.error as Error).message).toBe(
+      "MASTRA_AGENT_WRITE_RESULT_INVALID",
+    );
+    expect(settle).not.toHaveBeenCalled();
+  });
+
+  it("refuses before the question when the proposal has no main-issued staging id (D47)", async () => {
+    const link = vi.fn(async () => ({ taskId: "task-1" }));
+    const settle = vi.fn(async () => undefined);
+    const observed: { error?: unknown } = {};
+    const { started } = await startProposalTurn(
+      { stagingIdOf: () => null, link, settle },
+      observed,
+    );
+    await started;
+    expect(questionDeliveries).toHaveLength(0);
+    expect((observed.error as Error).message).toBe(
+      "MASTRA_AGENT_WRITE_CAPABILITY_MISSING",
+    );
+    expect(link).not.toHaveBeenCalled();
+    expect(settle).not.toHaveBeenCalled();
+  });
+
+  // The real link module through the owner, with the native `sessionWorkMain` spied.
+  const onePlan = JSON.stringify({
+    planId: "plan",
+    version: 1,
+    tasks: [
+      {
+        taskId: "task-1",
+        version: 1,
+        title: "T",
+        criterion: null,
+        expectsWrite: false,
+        status: "in_progress",
+        statusReason: null,
+        doneBy: null,
+      },
+    ],
+  });
+
+  it("reads the plan, links pending before delivery, then settles proposed through the owner (D35)", async () => {
+    const sessionWorkMain = vi.fn(async (payload: Record<string, unknown>) => {
+      if (payload.op === "read_plan") return onePlan;
+      if (payload.op === "record_task_link") {
+        // The pending link must already be written when the question is delivered.
+        if (payload.outcome === "pending") {
+          expect(questionDeliveries).toHaveLength(0);
+        }
+        return '"recorded"';
+      }
+      throw new Error(`unexpected op ${String(payload.op)}`);
+    });
+    const port = {
+      stagingIdOf: agentAuthorityStagingIdFor,
+      link: (input: Parameters<typeof linkSessionPlanProposal>[0]) =>
+        linkSessionPlanProposal(input),
+      settle: (input: Parameters<typeof settleSessionPlanProposal>[0]) =>
+        settleSessionPlanProposal(input),
+    };
+    const observed: { error?: unknown } = {};
+    const { h, context, started } = await startProposalTurn(port, observed, {
+      nativeWriterMethods: { sessionWorkMain } as never,
+    });
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    const pending = sessionWorkMain.mock.calls.find(
+      ([payload]) => payload.outcome === "pending",
+    )?.[0];
+    const stagingId = pending?.refId;
+    expect(stagingId).toEqual(expect.any(String));
+    await h.owner.answer(
+      context,
+      resultFor(question, {
+        stagingId,
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    completed(await started);
+    expect(observed.error).toBeUndefined();
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload)).toEqual([
+      {
+        projectId: "project-1",
+        chatSessionId: expect.any(String),
+        op: "read_plan",
+      },
+      expect.objectContaining({
+        op: "record_task_link",
+        taskId: "task-1",
+        kind: "tool_call",
+        refId: stagingId,
+        effect: "stage",
+        outcome: "pending",
+      }),
+      expect.objectContaining({
+        op: "record_task_link",
+        taskId: "task-1",
+        refId: stagingId,
+        outcome: "proposed",
+      }),
+    ]);
+  });
+
+  it("makes no plan read or write and still stages the proposal when no port is injected (closed default, D49)", async () => {
+    const sessionWorkMain = vi.fn(async () => "null");
+    const observed: { error?: unknown } = {};
+    const { h, context, started } = await startProposalTurn(
+      undefined,
+      observed,
+      { nativeWriterMethods: { sessionWorkMain } as never },
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(
+      context,
+      resultFor(question, {
+        stagingId: "stage-1",
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    completed(await started);
+    expect(observed.error).toBeUndefined();
+    expect(sessionWorkMain).not.toHaveBeenCalled();
+  });
 });
 
 describe("MP-6 Main bindings for the tree plan and staged scene body", () => {

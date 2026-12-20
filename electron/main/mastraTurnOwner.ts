@@ -110,6 +110,11 @@ import {
   type MainAgentAuditSink,
 } from "./mastra/agentAuditSink.js";
 import { projectAiChatPolicyAllows } from "./mastraChatPolicy.js";
+import {
+  SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME,
+  type SessionPlanLinkResult,
+  type SessionPlanProposalPort,
+} from "./mastra/sessionPlanProposal.js";
 import { authorizeBackgroundMemorySend } from "./mastraBackgroundConsent.js";
 import type {
   BackgroundMemoryRole,
@@ -216,6 +221,12 @@ export class MastraAgentLoopStopped extends Error {
   }
 }
 
+/**
+ * The renderer refused a question as `authority-revoked`, so the operation did
+ * not run (D51(c)). A subclass: every catch of the parent still sees this stop.
+ */
+export class MastraAgentUiRefused extends MastraAgentLoopStopped {}
+
 // ---------------------------------------------------------------------------
 // What the owner needs of Electron and of the profile gate.
 // ---------------------------------------------------------------------------
@@ -312,6 +323,12 @@ export interface MastraTurnOwnerOptions {
     backend: MastraTurnBackend,
     identity: MainIssuedCallerIdentity,
   ) => CommandArgs | null | Promise<CommandArgs | null>;
+  /**
+   * The session-plan link of a proposal (D9a, D10, D50–D53). Not injected by
+   * default: with no port a proposal does no plan read and no plan write. The
+   * production wiring is at 段 6 (未接続).
+   */
+  readonly sessionPlanProposal?: SessionPlanProposalPort;
   readonly sendWriteCompleted?: (
     webContentsId: number,
     payload: unknown,
@@ -1252,6 +1269,7 @@ export function createMastraTurnOwner(
     toolName: MastraAgentTurnQuestionToolName,
     args: Readonly<Record<string, unknown>>,
     authorization?: AgentWireCapabilityGrant,
+    beforeSend?: () => Promise<void>,
   ): Promise<MastraAgentTurnUiToolResult> {
     const turn = attached.get(turnId);
     if (!turn || turn.finished) throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
@@ -1286,6 +1304,17 @@ export function createMastraTurnOwner(
       throw new Error("MASTRA_AGENT_TURN_QUESTION_ID_COLLISION");
     }
     turn.assertCurrentMemoryRun?.();
+    if (beforeSend) {
+      // D50: the plan link is written before the question is registered or sent.
+      // A refusal here throws, so the renderer never receives the proposal.
+      await beforeSend();
+      if (turn.finished || attached.get(turnId) !== turn) {
+        throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
+      }
+      if (questionByWindow.has(turn.windowId)) {
+        throw new Error("MASTRA_AGENT_TURN_QUESTION_ALREADY_PENDING");
+      }
+    }
 
     let pending!: PendingQuestion;
     const result = new Promise<MastraAgentTurnUiToolResult>(
@@ -1394,7 +1423,7 @@ export function createMastraTurnOwner(
     if ("refusal" in request) {
       pending.turn.userStop = true;
       pending.turn.cancelObserved = true;
-      pending.reject(new MastraAgentLoopStopped());
+      pending.reject(new MastraAgentUiRefused());
     } else {
       pending.resolve(request.result);
     }
@@ -1903,15 +1932,73 @@ export function createMastraTurnOwner(
               name === "apply_ai_tree_plan" ||
               name === "propose_scene_body"
             ) {
+              // D9a・D50・D51：結び付けは注入された時だけ行う（段 5 では注入しない）。
+              const linking =
+                name === SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME
+                  ? options.sessionPlanProposal
+                  : undefined;
+              const stagingId = linking
+                ? linking.stagingIdOf(grant.capability, {
+                    senderId: turn.senderId,
+                    projectId: turn.projectId,
+                    toolCallId,
+                    executionId: grant.executionId,
+                  })
+                : null;
+              if (linking && !stagingId) {
+                throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_MISSING");
+              }
+              const linked: { value: SessionPlanLinkResult | null } = {
+                value: null,
+              };
               const result = await requestUiTool(
                 turn.turnId,
                 toolCallId,
                 name,
                 normalized,
                 grant,
-              );
+                linking && stagingId
+                  ? async () => {
+                      linked.value = await linking.link({
+                        backend,
+                        projectId: turn.projectId,
+                        chatSessionId: turn.chatSessionId,
+                        stagingId,
+                        assertLive: () => assertActionLive(turn),
+                      });
+                    }
+                  : undefined,
+              ).catch(async (error: unknown) => {
+                // D51(c)：renderer の authority-revoked だけが「実行しなかった」。
+                // それ以外（期限切れ・停止・配送の失敗など）は pending のまま。
+                if (
+                  linking &&
+                  stagingId &&
+                  linked.value &&
+                  error instanceof MastraAgentUiRefused
+                ) {
+                  await linking.settle({
+                    backend,
+                    projectId: turn.projectId,
+                    chatSessionId: turn.chatSessionId,
+                    stagingId,
+                    taskId: linked.value.taskId,
+                    outcome: "failed",
+                  });
+                }
+                throw error;
+              });
               uiToolResults.set(key, result);
               if (result.error) throw new Error(result.error);
+              if (linking && stagingId && linked.value) {
+                // D51(a)：発行値と一致しない結果は壊れている。何も更新せず、link は pending のまま。
+                const content = result.content as
+                  | Record<string, unknown>
+                  | undefined;
+                if (content?.stagingId !== stagingId) {
+                  throw new Error("MASTRA_AGENT_WRITE_RESULT_INVALID");
+                }
+              }
               if (result.content !== undefined) {
                 writeToolResults.set(key, {
                   content: result.content,
@@ -1940,6 +2027,17 @@ export function createMastraTurnOwner(
                 });
               }
               assertLive(turn);
+              if (linking && stagingId && linked.value) {
+                // D51(a)・D14：生きている turn の中でだけ、proposed に更新する。
+                await linking.settle({
+                  backend,
+                  projectId: turn.projectId,
+                  chatSessionId: turn.chatSessionId,
+                  stagingId,
+                  taskId: linked.value.taskId,
+                  outcome: "proposed",
+                });
+              }
               const text = JSON.stringify(result.content);
               return {
                 text,
