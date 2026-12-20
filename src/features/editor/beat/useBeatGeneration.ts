@@ -31,6 +31,10 @@ import {
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { buildBeatMessages, type BeatPromptInput } from "./beatPromptBuilder";
+import {
+  englishPromptsPending,
+  ensurePromptsForLanguage,
+} from "@/prompts/index";
 import { replaceBeatBlock } from "./beatOperations";
 import { buildBeatContextForGeneration } from "./buildBeatContext";
 import {
@@ -401,6 +405,17 @@ export function useBeatGeneration(
         }
       }
 
+      // 英語の作品で指示文が読めていなければ、本文の生成を始める前に画面に見える失敗にする。
+      // 役割推定は本文の生成の後にだけ来るので、この守りの内側に入る。
+      if (englishPromptsPending(ctx.lang)) {
+        try {
+          await ensurePromptsForLanguage(ctx.lang);
+        } catch {
+          reportError(i18next.t("chat.englishPromptsUnavailable"));
+          return;
+        }
+        if (!current()) return;
+      }
       const promptInput: BeatPromptInput = {
         instructions,
         beatType,

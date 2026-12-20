@@ -12,7 +12,11 @@ import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
-import { getPromptCatalog } from "@/prompts/index";
+import {
+  englishPromptsPending,
+  ensurePromptsForLanguage,
+  getPromptCatalog,
+} from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getProject } from "@/features/project/api";
@@ -117,6 +121,9 @@ export async function judgeCandidates(
   } catch {
     // ignore — ja 既定
   }
+
+  // 英語の作品の指示文は、hidden の判定より前に読む（判定と送信の間を広げないため）。
+  if (englishPromptsPending(lang)) await ensurePromptsForLanguage(lang);
 
   // 送信の直前に hidden を判定して除く。判定に失敗したら送らない（fail-closed）。
   let sendableEntries: ReadonlyArray<EntryLike>;

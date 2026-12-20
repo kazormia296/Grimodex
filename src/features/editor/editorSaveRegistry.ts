@@ -14,6 +14,7 @@ import {
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import type { LoadedEditorBinding } from "./document/types";
 import type { Lineage } from "./document/splitLineage";
+import type { UnplacedBeat } from "./beat/unplacedBeatsStore";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
 
 type SaveHandler = (canSaveBeforeInlineAi?: () => boolean) => Promise<void>;
@@ -82,7 +83,17 @@ const recoveryDraftProviders = new Map<
     providers: Map<string, RegisteredRecoveryProvider>;
   }
 >();
-type RetainedBase = { scope: string; version: number };
+/**
+ * 未配置ビートの組（tree の下書きが持つ。戻すのは場面の下書きだけ）。`readDoc` は退避の時点でこの窓が読んだ DB の列
+ * （基点の形）、`list` は下書きの本文と組になる置き場の列。読んだ列が無い時は `null`（照合できない）。
+ */
+export type RetainedBeats = { readDoc: string; list: UnplacedBeat[] };
+type RetainedBase = {
+  scope: string;
+  version: number;
+  /** scene 以外の下書きは持たない（undefined）。 */
+  beats?: RetainedBeats | null;
+};
 const retainedRecoveryDrafts = new Map<
   string,
   EditorRecoveryDraft & { base?: RetainedBase }

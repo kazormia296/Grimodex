@@ -8,7 +8,7 @@ import * as jaBeat from "./ja/beat";
 import * as jaBeatGenerate from "./ja/beatGenerate";
 import * as jaChatApi from "./ja/chatApi";
 import * as jaChatSystem from "./ja/chatSystem";
-import * as jaCodexJudgment from "./ja/codexJudgment";
+import * as jaCodexJudgment from "./ja/cj";
 import * as jaCodexYomi from "./ja/codexYomi";
 import * as jaForeshadow from "./ja/foreshadow";
 import * as jaInferMentionRoles from "./ja/inferMentionRoles";
