@@ -1,0 +1,776 @@
+// @vitest-environment happy-dom
+import { act, cleanup, renderHook } from "@testing-library/react";
+import type { Editor } from "@tiptap/core";
+import { Schema } from "@tiptap/pm/model";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  _resetQuiescenceLeasesForTests,
+  acquireQuiescenceLease,
+} from "@/application/lifecycle/quiescenceLease";
+import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+  hasPendingOrFailedAutoSaveForDocument,
+  SAVE_DEFER_RETRY_MS,
+} from "@/hooks/useAutoSave";
+import { _resetEditorAnalysisSchedulerForTests } from "@/lib/editorAnalysisScheduler";
+import {
+  createEditorInstanceId,
+  documentKeyForEditor,
+} from "./document/documentKey";
+import {
+  _resetDocumentSaveCoordinatorForTests,
+  acquireExclusiveDocumentMutationLease,
+  hasPendingCoordinatedDocumentMutation,
+} from "./document/documentSaveCoordinator";
+import { defaultEditorDocumentServices as services } from "./document/saveEditorDocument";
+import {
+  AlreadyNotifiedSaveError,
+  SaveDeferredError,
+} from "./document/saveErrors";
+import { createSplitLineage } from "./document/splitLineage";
+import { createLoadedEditorBinding } from "./document/types";
+import {
+  _resetRetainedEditorRecoveryDraftsForTests,
+  hasRetainedRecoveryDraftForDocument,
+  saveDocument,
+  saveScene,
+} from "./editorSaveRegistry";
+import { useEditorSessionStore } from "./editorSessionStore";
+import { useInlineAiStore } from "./inlineAi/inlineAiStore";
+import { resetPendingGuardThrottle } from "./inlineAi/pendingGuard";
+import { useAgentProseStaging } from "./inlineAi/useAgentProseStaging";
+import { createPaneSessionBinding } from "./sceneSession/paneSessionBinding";
+import { useEditorPaneSave } from "./useEditorPaneSave";
+
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), info: vi.fn() } }));
+vi.mock("@/lib/a11y/announcer", () => ({ announce: vi.fn() }));
+vi.mock("@/features/settings/hooks/useEditorSettings", () => ({
+  useEditorSettings: () => ({ autoSaveDelay: 2000 }),
+}));
+vi.mock("@/features/tree/api", async (original) => ({
+  ...(await original<typeof import("@/features/tree/api")>()),
+  getSceneVersion: async () => 1,
+}));
+vi.mock("@/features/agent-writes/prose", () => ({
+  loadLatestProposedProse: async () => null,
+}));
+
+const key = documentKeyForEditor("scene", "save-ahead");
+const schema = new Schema({ nodes: { doc: { content: "text*" }, text: {} } });
+const pending = () => hasPendingOrFailedAutoSaveForDocument(key);
+const advance = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
+const direct = () => saveScene(key.id);
+const delay = 2000;
+
+// 実際の保存列・世代確定を通し、DB 境界で発行順と確定版を別々に数える。
+function mount() {
+  const pane = createPaneSessionBinding();
+  const gate = pane.mutationGate;
+  gate.commitLoad(createLoadedEditorBinding("scene", key.id));
+  const id = createEditorInstanceId();
+  const state = { doc: schema.node("doc") };
+  const editor = {
+    state,
+    getText: () => state.doc.textContent,
+    getJSON: () => state.doc.toJSON(),
+    view: { dom: document.createElement("div") },
+    on: vi.fn(),
+    off: vi.fn(),
+  } as unknown as Editor;
+  const row = { version: 0, text: "" };
+  const write = vi.spyOn(services, "persistSceneBody");
+  const commit: typeof services.persistSceneBody = async (
+    scene,
+    doc,
+    options,
+  ) => {
+    expect(scene).toBe(key.id);
+    expect(options.baseVersion).toBe(row.version);
+    expect(options.preexistingDraft).toBeUndefined();
+    row.text = doc.textContent;
+    return {
+      contentVersion: ++row.version,
+      contentJson: JSON.stringify(doc.toJSON()),
+      contentUpdatedAt: "",
+      foreshadowRows: [],
+    };
+  };
+  write.mockImplementation(commit);
+  function hold() {
+    let release!: () => void;
+    let fail!: (error: Error) => void;
+    const wait = new Promise<void>((resolve, reject) => {
+      release = resolve;
+      fail = reject;
+    });
+    write.mockImplementationOnce(async (...args) => {
+      await wait;
+      return commit(...args);
+    });
+    return { release, fail };
+  }
+  const options = {
+    documentSession: {
+      ...pane,
+      sceneBodyBaselineRef: { current: null },
+      isDirty: false,
+    },
+    activeLoadedDocumentKey: key,
+    sceneDocumentKey: key,
+    editorRef: { current: editor },
+    editorInstanceIdRef: { current: id },
+    loadedDocumentKeyRef: { current: key },
+    loadedTimelapseDescriptorRef: { current: null },
+    inputProjectionReadyRef: { current: true },
+    inputProjectionKeyRef: { current: "projection" },
+    splitLineage: createSplitLineage(id),
+    beginApplyingExternalUpdate: () => () => {},
+    runProgrammaticProjectionUpdate: (run: () => void) => run(),
+    groupIndex: 0 as const,
+  };
+  const view = renderHook(() => useEditorPaneSave(options));
+  const save = view.result.current;
+  function edit(text = "甲") {
+    state.doc = schema.node("doc", null, schema.text(text));
+    expect(save.schedule()).toBe(true);
+    pane.setDirtyRef.current(true);
+    useEditorSessionStore.getState().setDocumentDirty(key, true, id);
+  }
+  function stage(mode: "append" | "replace" = "append") {
+    const atShow: boolean[] = [];
+    const showProvidedText = vi.fn(() => {
+      atShow.push(hasPendingCoordinatedDocumentMutation(key));
+      return true;
+    });
+    const ports = {
+      captureSave: gate.captureSave,
+      isCurrentEditor: () => true,
+      persist: save.persistStagedProse,
+      reload: save.reloadStagedProse,
+    };
+    useProseStagingStore.getState().enqueue({
+      sceneId: key.id,
+      stagingId: "proposal",
+      mode,
+      ...(mode === "replace" && { replaceFrom: 0, replaceTo: 1 }),
+      text: "案",
+    });
+    const staging = renderHook(() =>
+      useAgentProseStaging(
+        editor,
+        key.id,
+        {
+          showProvidedText,
+          accept: vi.fn(),
+          rejectOrAbort: vi.fn(),
+          getActiveStagingId: () => null,
+        },
+        undefined,
+        ports,
+      ),
+    );
+    return { showProvidedText, atShow, leave: staging.unmount };
+  }
+  return {
+    save,
+    edit,
+    editor,
+    pane,
+    gate,
+    row,
+    write,
+    hold,
+    stage,
+    close: view.unmount,
+  };
+}
+
+function conflict() {
+  useExternalWriteStore.getState().pushConflict({
+    documentKey: key,
+    sceneId: key.id,
+    domain: "editor",
+    opType: "scene.update",
+    entityId: key.id,
+  });
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  _resetEditorAnalysisSchedulerForTests();
+});
+afterEach(async () => {
+  discardAllAutoSaves();
+  cleanup();
+  await advance();
+  discardAllAutoSaves();
+  useProseStagingStore.getState().clear();
+  useInlineAiStore.setState(useInlineAiStore.getInitialState());
+  resetPendingGuardThrottle();
+  useExternalWriteStore.getState().clear();
+  useEditorSessionStore.getState().resetForProject();
+  _resetRetainedEditorRecoveryDraftsForTests();
+  _resetDocumentSaveCoordinatorForTests();
+  _resetQuiescenceLeasesForTests();
+  _resetEditorAnalysisSchedulerForTests();
+  vi.resetAllMocks();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+it("T1 通常予約を一度だけ前倒しし、旧期限を過ぎても一版", async () => {
+  const { save, edit, row, write } = mount();
+  edit();
+  await advance(delay - 1);
+  const result = await save.prepareSave();
+  const reserved = pending();
+  expect(row).toEqual({ version: 1, text: "甲" });
+  await advance(delay * 2);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(row.version).toBe(1);
+  expect(result).toBe("done");
+  expect(reserved).toBe(false);
+});
+
+it("T2 保存中は決着まで合流し、書き直さない", async () => {
+  const { save, edit, hold, write } = mount();
+  const first = hold();
+  edit();
+  await advance(delay);
+  expect(write).toHaveBeenCalledTimes(1);
+  const settled = vi.fn();
+  const joined = Promise.resolve(save.prepareSave()).then(settled);
+  await advance();
+  expect(settled).not.toHaveBeenCalled();
+  first.release();
+  await joined;
+  expect(settled).toHaveBeenCalledWith("done");
+  await advance(delay);
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+it("T3 別の面に残る停止済みの旧稿には触れない", async () => {
+  const old = mount();
+  old.edit();
+  old.write.mockRejectedValueOnce(new Error("disk"));
+  old.close();
+  await advance();
+  old.write.mockRestore();
+  const { save, write } = mount();
+  expect(save.prepareSave()).toBe("done");
+  expect(write).not.toHaveBeenCalled();
+  expect(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
+  expect(pending()).toBe(true);
+});
+
+it("T3 登録済みで仕事がなければ同期で完了", () => {
+  const { save, write } = mount();
+  expect(save.prepareSave()).toBe("done");
+  expect(write).not.toHaveBeenCalled();
+});
+
+it.each(["disk", "WORKSPACE_QUARANTINED"])(
+  "T4 %s を消さず再試行しない",
+  async (code) => {
+    const { save, edit, write } = mount();
+    write.mockRejectedValueOnce(Object.assign(new Error(code), { code }));
+    edit();
+    await advance(delay);
+    expect(pending()).toBe(true);
+    expect(await save.prepareSave()).toBe("failed");
+    await advance(delay);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(pending()).toBe(true);
+  },
+);
+
+it("T4 先行失敗は後続の直接保存成功後も残る", async () => {
+  const { save, edit, write, hold, row } = mount();
+  const first = hold();
+  edit();
+  const prepared = save.prepareSave();
+  await advance();
+  const later = direct();
+  first.fail(new Error("first"));
+  expect(await prepared).toBe("failed");
+  await later;
+  expect(row.version).toBe(1);
+  expect(pending()).toBe(true);
+  expect(await save.prepareSave()).toBe("failed");
+  expect(write).toHaveBeenCalledTimes(2);
+});
+
+it("T4 後続失敗は呼出元へ返し、先行確定を戻さない", async () => {
+  const { save, edit, write, hold, row, gate } = mount();
+  const first = hold();
+  edit();
+  const prepared = save.prepareSave();
+  await advance();
+  write.mockRejectedValueOnce(new Error("later"));
+  const later = expect(direct()).rejects.toThrow("later");
+  first.release();
+  await Promise.all([prepared, later]);
+  expect(gate.captureSave()?.binding.loadedVersion).toBe(1);
+  expect(row).toEqual({ version: 1, text: "甲" });
+  expect(pending()).toBe(false);
+});
+
+it("T5 延期中の予約は前倒しせず元の短い期限を守る", async () => {
+  const { save, edit, write } = mount();
+  write.mockRejectedValueOnce(new SaveDeferredError());
+  edit();
+  expect(await save.prepareSave()).toBe("deferred");
+  await advance(SAVE_DEFER_RETRY_MS - 1);
+  expect(await save.prepareSave()).toBe("deferred");
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(pending()).toBe(true);
+  await advance(1);
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(pending()).toBe(false);
+});
+
+it("T5 列登録前の排他で延期し、離脱で保存できなくても稿を残す", async () => {
+  const { save, edit, write, close } = mount();
+  edit();
+  const prepared = save.prepareSave();
+  const lease = acquireExclusiveDocumentMutationLease(key);
+  expect(await prepared).toBe("deferred");
+  close();
+  await advance();
+  expect(write).not.toHaveBeenCalled();
+  expect(pending()).toBe(true);
+  expect(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
+  lease.release();
+  await flushAllAutoSaves();
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(pending()).toBe(false);
+});
+
+it("T6 前倒しが世代を確定できないときは予約を残す", async () => {
+  const { save, edit, gate, write } = mount();
+  edit();
+  vi.spyOn(gate, "commitSave").mockReturnValueOnce(false);
+  expect(await save.prepareSave()).toBe("deferred");
+  expect(pending()).toBe(true);
+  expect(write).toHaveBeenCalledTimes(1);
+  // 期限を過ぎても書かない（この予約には timer が無い）。次の打鍵で通常の timer に戻り、
+  // 期限後に保存を試みる（この mock は版を進めないので、その試行の成否は見ない）。
+  await advance(delay * 2);
+  expect(write).toHaveBeenCalledTimes(1);
+  edit("乙");
+  await advance(delay);
+  expect(write).toHaveBeenCalledTimes(2);
+});
+
+it("T6 直接保存が同じ稿を確定した時だけ予約を解消", async () => {
+  const { save, edit, row, write } = mount();
+  edit();
+  await direct();
+  expect(pending()).toBe(true);
+  expect(await save.prepareSave()).toBe("done");
+  expect(pending()).toBe(false);
+  await advance(delay);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(row.version).toBe(1);
+});
+
+it("T6 dirty=false でも世代の確定が拒まれた予約は残す", async () => {
+  const { save, edit, pane, gate, write } = mount();
+  const commit = gate.commitSave;
+  vi.spyOn(gate, "commitSave").mockImplementationOnce((snapshot, binding) => {
+    commit(snapshot, binding);
+    return false;
+  });
+  edit();
+  await direct();
+  pane.setDirtyRef.current(false);
+  expect(await save.prepareSave()).toBe("deferred");
+  expect(pending()).toBe(true);
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+it.each(["世代", "予約", "版"])(
+  "T6 直接保存後に%sが変われば予約を解消しない",
+  async (change) => {
+    const { save, edit, gate, write } = mount();
+    edit();
+    await direct();
+    if (change === "世代") gate.markEdited();
+    if (change === "予約") save.schedule();
+    if (change === "版")
+      gate.advancePeerSave(
+        createLoadedEditorBinding("scene", key.id, undefined, null, 2),
+      );
+    expect(await save.prepareSave()).toBe("deferred");
+    expect(pending()).toBe(true);
+    expect(write).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("T7 保持の版待ち中に同じ面が差分を持てば保持を受け付けない", async () => {
+  const { save, gate, editor } = mount();
+  conflict();
+  const keep = save.handleKeepExternalEdit();
+  useInlineAiStore.setState({ status: "diffShown", activeEditor: editor });
+  await expect(keep).rejects.toBeInstanceOf(AlreadyNotifiedSaveError);
+  expect(gate.captureSave()?.binding.loadedVersion).toBe(0);
+  expect(pending()).toBe(false);
+});
+
+it("T7 pause の反映前でも帯と予約を残し、解除後は通常保存", async () => {
+  const { save, edit, write } = mount();
+  edit();
+  conflict();
+  expect(await save.prepareSave()).toBe("deferred");
+  save.pause();
+  await advance(delay);
+  expect(write).not.toHaveBeenCalled();
+  expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+  expect(pending()).toBe(true);
+  useExternalWriteStore.getState().shiftConflict(key);
+  save.resume();
+  await advance(delay);
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+it("T8 列の受付後でも本文捕捉前の破棄は復活させない", async () => {
+  const { save, edit, write } = mount();
+  edit();
+  const prepared = save.prepareSave();
+  await Promise.resolve();
+  expect(hasPendingCoordinatedDocumentMutation(key)).toBe(true);
+  discardAllAutoSaves();
+  await prepared;
+  await advance(delay);
+  expect(write).not.toHaveBeenCalled();
+  expect(pending()).toBe(false);
+});
+
+it("T8 明示破棄された予約は dirty が残っても復活させない", async () => {
+  const { save, edit, write } = mount();
+  edit();
+  discardAllAutoSaves();
+  expect(await save.prepareSave()).toBe("deferred");
+  await advance(delay);
+  expect(write).not.toHaveBeenCalled();
+  expect(pending()).toBe(false);
+});
+
+it("T9 捕捉前の追加入力は次の通常予約に任せる", async () => {
+  const { save, edit, write, row } = mount();
+  edit();
+  const prepared = save.prepareSave();
+  edit("乙");
+  expect(await prepared).toBe("deferred");
+  await advance(delay - 1);
+  expect(write).not.toHaveBeenCalled();
+  await advance(1);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(row.text).toBe("乙");
+});
+
+it.each(["なし", "直保存前", "直保存後"])(
+  "T9 通常と同じ順で最新稿まで比較：追加入力%s",
+  async (input) => {
+    async function run(ahead: boolean) {
+      const { save, edit, hold, write, row, close } = mount();
+      const first = hold();
+      const second = hold();
+      edit();
+      const prepared = ahead ? save.prepareSave() : undefined;
+      await advance(ahead ? 0 : delay);
+      expect(write).toHaveBeenCalledTimes(1);
+      const later = direct();
+      if (input === "直保存前") edit("乙");
+      first.release();
+      await advance();
+      expect(write).toHaveBeenCalledTimes(2);
+      if (ahead) expect(await prepared).toBe("deferred");
+      if (input === "直保存後") edit("乙");
+      second.release();
+      await Promise.all([prepared, later]);
+      await advance(delay * 2);
+      expect(row.text).toBe(input === "なし" ? "甲" : "乙");
+      expect(pending()).toBe(false);
+      const writes = write.mock.calls.map(([, doc]) => doc.textContent);
+      close();
+      await advance();
+      write.mockRestore();
+      return { writes, versions: row.version };
+    }
+    const normal = await run(false);
+    expect(normal.versions).toBe(input === "なし" ? 2 : 3);
+    expect(await run(true)).toEqual(normal);
+  },
+);
+
+it.each(["成功", "失敗→後続成功"])(
+  "T10 直接保存列の%s後にだけ同じ提案を一度再照合",
+  async (order) => {
+    const { save, edit, hold, stage, write, row } = mount();
+    const first = hold();
+    edit();
+    const a = direct();
+    await advance();
+    conflict();
+    save.pause();
+    const { showProvidedText, atShow } = stage();
+    await advance();
+    expect(showProvidedText).not.toHaveBeenCalled();
+    if (order === "成功") {
+      first.release();
+      await a;
+    } else {
+      const b = direct();
+      first.fail(new Error("first"));
+      await expect(a).rejects.toThrow("first");
+      await b;
+    }
+    await advance();
+    expect(showProvidedText).toHaveBeenCalledTimes(1);
+    expect(atShow).toEqual([false]);
+    expect(showProvidedText).toHaveBeenCalledWith(
+      "案",
+      expect.objectContaining({ stagingId: "proposal" }),
+    );
+    expect(useProseStagingStore.getState().pending).toBeNull();
+    expect(write).toHaveBeenCalledTimes(order === "成功" ? 1 : 2);
+    expect(row.version).toBe(1);
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+  },
+);
+
+it("T10 前倒し中の提案は列の決着後に一度だけ再照合し、保存を再発行しない", async () => {
+  const { save, edit, hold, stage, write } = mount();
+  const first = hold();
+  edit();
+  const prepared = save.prepareSave();
+  await advance();
+  const { showProvidedText, atShow } = stage();
+  await advance();
+  expect(showProvidedText).not.toHaveBeenCalled();
+  first.release();
+  await prepared;
+  await advance(delay);
+  expect(showProvidedText).toHaveBeenCalledTimes(1);
+  expect(atShow).toEqual([false]);
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+it("T10 前倒し後の追加入力は、提案があっても通常期限まで待つ", async () => {
+  const { save, edit, hold, stage, write, row } = mount();
+  const first = hold();
+  edit();
+  const prepared = save.prepareSave();
+  await advance();
+  const { showProvidedText } = stage();
+  edit("乙");
+  first.release();
+  await prepared;
+  await advance(delay - 1);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(showProvidedText).not.toHaveBeenCalled();
+  await advance(1);
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(row.text).toBe("乙");
+  expect(showProvidedText).toHaveBeenCalledTimes(1);
+});
+
+it("T10 提案側の準備中に直接保存が並べば末尾の決着まで表示しない", async () => {
+  const { edit, hold, stage, write } = mount();
+  const first = hold();
+  const second = hold();
+  edit();
+  const { showProvidedText, atShow } = stage();
+  await advance();
+  const later = direct();
+  first.release();
+  await advance();
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(showProvidedText).not.toHaveBeenCalled();
+  second.release();
+  await later;
+  await advance();
+  expect(atShow).toEqual([false]);
+});
+
+it("T10 列を待つ間に本文が動いた置換を古い座標で表示しない", async () => {
+  const { edit, hold, stage } = mount();
+  const first = hold();
+  edit();
+  const a = direct();
+  await advance();
+  const { showProvidedText } = stage("replace");
+  edit("乙");
+  first.release();
+  await a;
+  await advance(delay);
+  expect(showProvidedText).not.toHaveBeenCalled();
+  expect(useProseStagingStore.getState().pending).toBeNull();
+});
+
+it("T10 直接保存の失敗時に再照合から再保存しない", async () => {
+  const { edit, hold, stage, write } = mount();
+  const first = hold();
+  edit();
+  const a = direct();
+  await advance();
+  const { showProvidedText } = stage();
+  first.fail(new Error("first"));
+  await expect(a).rejects.toThrow("first");
+  await advance();
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(showProvidedText).not.toHaveBeenCalled();
+  expect(pending()).toBe(true);
+  await advance(delay);
+  expect(showProvidedText).toHaveBeenCalledTimes(1);
+});
+
+it("T10 文書排他中は待ち直さず解放時に一度だけ照合する", async () => {
+  const { stage, write } = mount();
+  const lease = acquireExclusiveDocumentMutationLease(key);
+  const { showProvidedText } = stage();
+  await advance();
+  expect(showProvidedText).not.toHaveBeenCalled();
+  lease.release();
+  await advance();
+  expect(write).not.toHaveBeenCalled();
+  expect(showProvidedText).toHaveBeenCalledTimes(1);
+});
+
+it("T10 前倒し失敗の決着通知で提案側から再試行しない", async () => {
+  const { save, edit, hold, stage, write } = mount();
+  const first = hold();
+  edit();
+  const prepared = save.prepareSave();
+  await advance();
+  const { showProvidedText } = stage();
+  first.fail(new Error("disk"));
+  expect(await prepared).toBe("failed");
+  await advance(delay);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(showProvidedText).not.toHaveBeenCalled();
+  expect(pending()).toBe(true);
+});
+
+it("T10 帯中も自動保存の失敗を直接保存の成功と取り違えない", async () => {
+  const { save, edit, stage, write } = mount();
+  edit();
+  write.mockRejectedValueOnce(new Error("disk"));
+  await advance(delay);
+  conflict();
+  save.pause();
+  await direct();
+  const { showProvidedText } = stage();
+  await advance();
+  expect(showProvidedText).not.toHaveBeenCalled();
+  expect(pending()).toBe(true);
+  expect(write).toHaveBeenCalledTimes(2);
+});
+
+// 提案の経路は前倒し（prepare）で保存する。保持の予約は書かず、提案も出さない（計画の要件）。
+it("T10 保持の予約は提案の経路でも前倒しで書かず、提案を出さない", async () => {
+  const { save, edit, stage, write } = mount();
+  edit();
+  save.schedule("keep");
+  const { showProvidedText } = stage();
+  await advance();
+  expect(write).not.toHaveBeenCalled();
+  expect(showProvidedText).not.toHaveBeenCalled();
+  expect(pending()).toBe(true);
+});
+
+// 既存の呼び手（改名の波及の前・分割の AI 開始）は基点の schedule と flush で保存する。
+// 提案の経路の前倒し（prepare）とは別の意味で、飛行中の追加入力まで保存し切る。
+it("改名の波及の前の保存は、自分の保存の飛行中の追加入力まで保存し切る", async () => {
+  const { edit, hold, row, write } = mount();
+  const first = hold();
+  edit("甲");
+  await advance(delay);
+  expect(write).toHaveBeenCalledTimes(1);
+  edit("乙");
+  const renamed = saveDocument(key, () => true);
+  first.release();
+  await renamed;
+  expect(row.text).toBe("乙");
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(pending()).toBe(false);
+});
+
+it("改名の波及の前の保存は、保持の予約があっても本文を保存する", async () => {
+  const { save, edit, row, write } = mount();
+  edit();
+  save.schedule("keep");
+  await saveDocument(key, () => true);
+  expect(row.text).toBe("甲");
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(pending()).toBe(false);
+});
+
+it("分割の AI 開始の保存は、直接保存の列の後に最新稿を保存してから返る", async () => {
+  const { edit, hold, row } = mount();
+  const first = hold();
+  edit();
+  const a = direct();
+  await advance();
+  const started = saveDocument(key, () => true);
+  first.release();
+  await a;
+  await started;
+  expect(row.text).toBe("甲");
+  expect(pending()).toBe(false);
+});
+
+// 依頼が名指しした保持・直接保存の列・破壊的な lease・unmount の分岐を、
+// 単一条件の変異で落ちる形で固定する。
+it("保持の予約は前倒しせず、本文を書かずに予約を残す", async () => {
+  const { save, edit, write } = mount();
+  edit();
+  save.schedule("keep");
+  expect(await save.prepareSave()).toBe("deferred");
+  await advance();
+  expect(write).not.toHaveBeenCalled();
+  expect(pending()).toBe(true);
+});
+
+it("直接保存が列にある間は前倒しを合流させず、同期で延期する", async () => {
+  const { save, edit, hold, write } = mount();
+  const first = hold();
+  edit();
+  const a = direct();
+  await advance();
+  expect(save.prepareSave()).toBe("deferred");
+  first.release();
+  await a;
+  await advance();
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+it("破壊的な静止 lease の間は、前倒しせず書込みもしない", async () => {
+  const { save, edit, write } = mount();
+  edit();
+  const lease = acquireQuiescenceLease("data-delete");
+  expect(await save.prepareSave()).toBe("deferred");
+  await advance();
+  expect(write).not.toHaveBeenCalled();
+  expect(pending()).toBe(true);
+  lease.release();
+});
+
+it("前倒しの保存が保留中に unmount しても、書込みは 1 回に保つ", async () => {
+  const { save, edit, hold, close, row, write } = mount();
+  const first = hold();
+  edit();
+  const prepared = save.prepareSave();
+  await advance();
+  close();
+  first.release();
+  expect(await prepared).toBe("deferred");
+  await flushAllAutoSaves();
+  await advance();
+  expect(row.text).toBe("甲");
+  expect(write).toHaveBeenCalledTimes(1);
+});

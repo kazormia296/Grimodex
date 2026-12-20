@@ -5,6 +5,17 @@ import {
   useProseStagingStore,
   type PendingProseProposal,
 } from "@/features/agent-writes/proseStagingStore";
+import type { Editor } from "@tiptap/core";
+import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import {
+  createEditorInstanceId,
+  documentKeyForEditor,
+} from "@/features/editor/document/documentKey";
+import { externalDocumentStateKey } from "@/features/concurrency/externalWriteStore";
+import {
+  registerExternalEditConflict,
+  unregisterExternalEditConflict,
+} from "@/lib/externalEditConflictRegistry";
 
 /**
  * Regression: when headless auto-apply is ON, an append proposal is applied by
@@ -26,6 +37,8 @@ const h = vi.hoisted(() => ({
   agentAcceptProseStage: vi.fn(async () => ({})),
   agentDiscardProseStage: vi.fn(async () => ({})),
   saveScene: vi.fn(async () => {}),
+  saveDocument: vi.fn(async () => {}),
+  unsavedListeners: new Set<() => void>(),
   unapplied: null as string | null,
   toastInfo: vi.fn(),
   toastError: vi.fn(),
@@ -44,7 +57,11 @@ vi.mock("@/features/agent-writes/proseStagingStore", async (importOriginal) => {
   return {
     useProseStagingStore: Object.assign(
       (selector: (s: unknown) => unknown) => selector(getState()),
-      { getState, subscribe: actual.useProseStagingStore.subscribe },
+      {
+        getState,
+        setState: actual.useProseStagingStore.setState,
+        subscribe: actual.useProseStagingStore.subscribe,
+      },
     ),
   };
 });
@@ -64,7 +81,20 @@ vi.mock("@/lib/i18n", () => ({
 }));
 vi.mock("@/features/editor/editorSaveRegistry", () => ({
   saveScene: h.saveScene,
+  saveDocument: h.saveDocument,
 }));
+vi.mock("@/hooks/useAutoSave", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useAutoSave")>();
+  return {
+    ...actual,
+    subscribeAutoSaveUnsavedState: (listener: () => void) => {
+      h.unsavedListeners.add(listener);
+      return () => {
+        h.unsavedListeners.delete(listener);
+      };
+    },
+  };
+});
 vi.mock("@/features/agent-writes/autoAcceptGate", () => ({
   isAutoAcceptEnabled: h.isAutoAcceptEnabled,
   isHeadlessAppliable: (p: { mode: string; anchorText?: string }) =>
@@ -409,5 +439,71 @@ describe("useAgentProseStaging — accept/reject の staging 連携", () => {
     await waitFor(() => expect(order).toContain("load"));
     expect(order).toEqual(["saveScene", "load"]);
     expect(h.saveScene).toHaveBeenCalledWith("scene-1");
+  });
+});
+
+describe("useAgentProseStaging — 保存の帯の中での一打", () => {
+  it("帯の中の一打は、帯の前に立てた基準を理由に置換の提案を捨てない", async () => {
+    h.unsavedListeners.clear();
+    const key = documentKeyForEditor("scene", "scene-1");
+    const instance = createEditorInstanceId("band-test");
+    const stateKey = externalDocumentStateKey(key);
+    const docOf = (name: string) =>
+      ({
+        name,
+        eq(other: unknown) {
+          return other === this;
+        },
+      }) as unknown as Editor["state"]["doc"];
+    const state = { doc: docOf("A") };
+    const editor = {
+      state,
+      isDestroyed: false,
+      on: vi.fn(),
+      off: vi.fn(),
+      view: { dom: document.createElement("div"), composing: false },
+    } as unknown as Editor;
+    const stagedProse = {
+      captureSave: () => null,
+      isCurrentEditor: () => true,
+      persist: vi.fn(async () => {}),
+      reload: vi.fn(),
+    };
+    useEditorSessionStore.getState().setDocumentDirty(key, true, instance);
+    registerExternalEditConflict(stateKey, {
+      documentId: "scene-1",
+      documentKind: "scene",
+    });
+    useProseStagingStore.setState({
+      pending: {
+        stagingId: "band-1",
+        sceneId: "scene-1",
+        text: "差し替えの本文",
+        mode: "replace",
+        replaceFrom: 1,
+        replaceTo: 3,
+      } as PendingProseProposal,
+    });
+    const { unmount } = renderHook(() =>
+      useAgentProseStaging(editor, "scene-1", diffApi, undefined, stagedProse),
+    );
+    try {
+      await flush();
+      // 帯の中では保存も提案の差し替えも始めず、保存の通知を受ける側が張られている
+      expect(h.saveDocument).not.toHaveBeenCalled();
+      expect(h.unsavedListeners.size).toBeGreaterThan(0);
+      h.clear.mockClear();
+      // 帯の中の一打: 本文が一つ動き、保存の状態の通知（settled）が届く
+      state.doc = docOf("B");
+      for (const listener of [...h.unsavedListeners]) listener();
+      await flush();
+      expect(h.clear).not.toHaveBeenCalled();
+      expect(useProseStagingStore.getState().pending?.stagingId).toBe("band-1");
+    } finally {
+      unmount();
+      unregisterExternalEditConflict(stateKey);
+      useEditorSessionStore.getState().setDocumentDirty(key, false, instance);
+      useProseStagingStore.setState({ pending: null });
+    }
   });
 });
