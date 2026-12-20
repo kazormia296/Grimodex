@@ -185,7 +185,7 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 | D69 | 未実行・未決：pipeline spec（`.node` が無い。PR の前）、起動時の JS の測定（段 7）、道具の説明文の品質ゲート（U5、PR の前）、`mastraTurnOwner.ts` の既存の `no-useless-assignment`（触らない）。 | 統合の指示。 |
 | D70 | 境界（統合の判断 1、12-20）：許可一覧は広げない。`sessionPlanRead.ts`・`sessionPlanWrite.ts`・`sessionPlanProposal.ts` と、それぞれの試験を `electron/main/sessionWork/` へ移す。三つは `mastra/` の runtime・adapter・loader を import しない（leaf）。移動を妨げたのは型 `MastraAgentToolBinding` だけで、その型を `electron/shared/agentToolBinding.ts` へ移し、`agentToolAdapter.ts` は再 export する。owner と `index.ts` は新しい場所から import する。静的試験 `electron/main/sessionWork/sessionWork.static.test.ts` が leaf であることを固定する。 | 統合の判断 1（配置で解く。移せない時だけ許可一覧に、具体の名前で足す）。`agentLanguageModel.test.ts` は変えていない。 |
 | D71 | 旗を開ける前の条件（統合、12-20）：道具の schema の追加の鍵（`maxItems`・`additionalProperties`、update の定義）が、Anthropic の送信経路で保たれるかは未確認。grimodex-ai の `input_schema` は JSON の値のまま渡るが、Anthropic の経路は確かめていない。確かめるまで旗は開けない。 | 統合の条件。 |
-| D72 | PR の前に 1 件（統合、12-20、未了）：同じ応答の done の実 SDK ループの試験。既存の `toolCallId.test.ts` の fixture は一つの応答に一つの呼出ししか返せず、計画の提案には質問への回答の経路も要るため、別に組む。owner の試験 (e) は脚本の応答で、実 SDK の id の対応は通らない。段 7 の計測には影響しない（試験だけ）。 | 統合の条件。 |
+| D72 | PR の前に 1 件（統合、12-20、済）：同じ応答の done の実 SDK ループの試験（`toolCallId.test.ts`、「refuses a done that shares a response with a proposal …」）。fixture に、応答ごとの呼出しと、計画の道具の任意の欄（既定では従来どおり）を足した。提案の質問には回答し、done は Native に届かず SESSION_PLAN_REFUSED で拒まれ、拒みは次の送信で模型に届くことを見る。集合の id を書き換えると（変異）、done が Native に届いて試験が落ちることを確かめた。owner の試験 (e) は脚本の応答で、実 SDK の id の対応は通らない。段 7 の計測には影響しない（試験だけ）。 | 統合の条件。 |
 
 ### 段 6 の検証の実行結果
 
@@ -195,9 +195,9 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 - 統合の判断の対応（12-20）と残り：
   1. 境界の試験（`electron/main/mastra/agentLanguageModel.test.ts`）：解いた（配置で解いた。D70）。許可一覧は変えていない。赤かったのは段 5b（ec6c89f4c）から。
   2. (g2)：failed に広げた（D67。試験 (g2) と (g3)）。
-  3. 段 7 の測定に、main.cjs の byte の前後差を加える（静的 import の増）。PR の前の残り：D71（schema の鍵の確認、旗を開ける前）、D72（同じ応答の実 SDK 試験）、pipeline spec、U5。
+  3. 段 7 の測定に、main.cjs の byte の前後差を加える（静的 import の増）。PR の前の残り：D71（schema の鍵の確認、旗を開ける前）、pipeline spec、U5。D72（同じ応答の実 SDK 試験）は済。
 - 確かめたこと（未確認を含む）：
-  - 集合のキー（応答の `block.id`）と、束が受ける `ctx.toolCallId` は同じ id。橋は `providerIdsBySdkId` を通すが、既存の書きの capability も同じ前提で、実 SDK ループの試験（`toolCallId.test.ts`、`toolCallId: id`）が固定している。同じ応答の done の実 SDK ループの試験は、まだ無い（D72、PR の前に 1 件）。
+  - 集合のキー（応答の `block.id`）と、束が受ける `ctx.toolCallId` は同じ id。橋は `providerIdsBySdkId` を通すが、既存の書きの capability も同じ前提で、実 SDK ループの試験（`toolCallId.test.ts`、`toolCallId: id`）が固定している。同じ応答の done の実 SDK ループの試験は、D72 で入れた（変異で落ちることを確かめた）。
   - 道具の schema の追加の鍵（`maxItems`・`additionalProperties`）が送信の経路で保たれるかは未確認。grimodex-ai の `input_schema` は JSON の値のまま渡るが、Anthropic の経路は確かめていない。
 
 ## 12. 段 7 の計測（起動時 JS と main の byte、12-20）
