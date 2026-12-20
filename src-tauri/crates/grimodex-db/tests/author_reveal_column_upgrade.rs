@@ -1,5 +1,5 @@
 //! 版 56 の既存 DB（作者の開示の場面の列なし）を移行した時に、列が入ることを確かめる。
-//! 早道の判定は列の無い DB を早道に通さないため、冪等な DDL に落ちて列を足す。
+//! 列の無い DB は早道を外れ、既存行を変えない差分移行で列を足す。
 //! 列が入った後の移行は、同じ結果で早道に乗る。
 
 use grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants;
@@ -41,6 +41,8 @@ fn a_version_56_db_without_the_author_reveal_column_gains_it_on_migrate() {
         db.with_conn(|conn| {
             conn.execute_batch(
                 "INSERT INTO projects (id) VALUES ('project');
+                 INSERT INTO tree_nodes (id, project_id, node_type, context_mode)
+                 VALUES ('note', 'project', 'note', NULL);
                  INSERT INTO events (id, project_id, title, start_time, start_granularity)
                  VALUES ('existing', 'project', 'Existing', 1, 'day');",
             )?;
@@ -63,7 +65,7 @@ fn a_version_56_db_without_the_author_reveal_column_gains_it_on_migrate() {
     })
     .expect("stripped database checks");
 
-    // 移行は冪等な DDL に落ち、列を足す。既存の行は NULL のまま。
+    // 全移行ならノートの context_mode が 'mentioned' に変わる。
     db.migrate().expect("migrate adds the column");
     db.with_conn(|conn| {
         assert!(column_present(conn), "the migration must add the column");
@@ -74,7 +76,14 @@ fn a_version_56_db_without_the_author_reveal_column_gains_it_on_migrate() {
             |row| row.get(0),
         )?;
         assert_eq!(scene, None, "existing events start without an author scene");
+        let mode: Option<String> = conn.query_row(
+            "SELECT context_mode FROM tree_nodes WHERE id = 'note'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(mode, None, "差分移行ではノートの設定を変えない");
         assert!(has_current_schema_checkpoint_invariants(conn)?);
+        conn.pragma_update(None, "query_only", true)?;
         Ok(())
     })
     .expect("migrated database checks");

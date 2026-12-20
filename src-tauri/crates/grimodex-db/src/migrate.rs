@@ -2,7 +2,8 @@ use anyhow::Context;
 use grimodex_core::workspace_schema::{
     codex_fts_has_entry_id, has_current_schema_checkpoint_invariants, has_v53_common_invariants,
     has_v54_schema_checkpoint_invariants, has_v55_codex_fts, has_v55_schema_checkpoint_invariants,
-    CODEX_FTS_DIRTY_TRIGGERS, LEGACY_CODEX_FTS_TRIGGERS, STRUCTURE_HEALTH_V54_DDL,
+    has_v56_checkpoint_invariants_without_author_column, CODEX_FTS_DIRTY_TRIGGERS,
+    LEGACY_CODEX_FTS_TRIGGERS, STRUCTURE_HEALTH_V54_DDL,
 };
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use std::time::Duration;
@@ -519,9 +520,7 @@ impl Database {
         Ok(())
     }
 
-    /// Restore preflight operates on a disposable copy and must retain the
-    /// historical full idempotent migration as its schema-compatibility probe.
-    /// 健全な v53〜v55 の版上げは、退避コピーでも差分の移行だけで行う。
+    /// 退避コピーでは早道を使わず、健全な v53〜v56 は差分移行、それ以外は全移行で検査する。
     /// Normal workspace open uses `migrate()` so current schemas stay on the
     /// read-only fast path.
     pub(crate) fn migrate_for_restore_preflight(&self) -> anyhow::Result<()> {
@@ -582,8 +581,10 @@ impl Database {
         if (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
             || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
             || (current == 53 && has_v53_common_invariants(&conn)?)
+            || (current == SCHEMA_VERSION
+                && has_v56_checkpoint_invariants_without_author_column(&conn)?)
         {
-            // 健全な v53〜v55 では既存行に触れる旧 migration を通らない。
+            // v56 で作者の開示場面の列だけが欠けた場合も、既存行を変える旧移行を通さない。
             let upgrade = conn.savepoint()?;
             Self::finish_schema_upgrade(&upgrade)?;
             upgrade.commit()?;
@@ -11050,6 +11051,12 @@ impl Database {
 }
 
 #[cfg(test)]
+pub(crate) fn strip_author_column_for_test(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")?;
+    Ok(())
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
@@ -11135,6 +11142,58 @@ mod tests {
         })?;
         db.migrate()?;
         db.with_conn(assert_empty_v56)
+    }
+
+    #[test]
+    fn a_version_56_db_without_the_author_column_takes_the_differential_upgrade(
+    ) -> anyhow::Result<()> {
+        fn assert_untouched(conn: &Connection) -> anyhow::Result<()> {
+            assert_eq!(
+                conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?,
+                56
+            );
+            let (mode, payoffs): (Option<String>, i64) = conn.query_row(
+                "SELECT context_mode,
+                        (SELECT COUNT(*) FROM foreshadow_payoffs WHERE foreshadow_id = 'f')
+                   FROM tree_nodes WHERE id = 'note'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(mode, None);
+            assert_eq!(payoffs, 0);
+            Ok(())
+        }
+
+        for migrate in [Database::migrate, Database::migrate_for_restore_preflight] {
+            let path = temp_database_path("author-reveal-v56");
+            let db = Database::new(&path)?;
+            db.migrate()?;
+            let before = db.with_conn(|conn| {
+                strip_author_column_for_test(conn)?;
+                conn.execute_batch(
+                    "INSERT INTO projects (id) VALUES ('p');
+                     INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
+                     VALUES ('note', 'p', 'note', 'a0', NULL), ('scene', 'p', 'scene', 'a1', NULL);
+                     INSERT INTO foreshadows (id, project_id, title, payoff_scene_id,
+                         payoff_from_pos, payoff_to_pos, created_at, updated_at)
+                     VALUES ('f', 'p', '伏線', 'scene', 1, 2, 1, 1);",
+                )?;
+                assert!(has_v56_checkpoint_invariants_without_author_column(conn)?);
+                assert!(!has_current_schema_checkpoint_invariants(conn)?);
+                assert_untouched(conn)?;
+                Ok(conn.total_changes())
+            })?;
+            migrate(&db)?;
+            db.with_conn(|conn| {
+                assert_untouched(conn)?;
+                assert_eq!(conn.total_changes(), before, "旧データ修復を再実行しない");
+                assert!(has_current_schema_checkpoint_invariants(conn)?);
+                Ok(())
+            })?;
+            drop(db);
+            std::fs::remove_dir_all(path.parent().expect("test directory"))?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -11310,8 +11369,7 @@ mod tests {
                          PRAGMA user_version = 53;",
                     )?;
                 }
-                conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")?;
-                Ok(())
+                strip_author_column_for_test(conn)
             })?;
             let db = Database::new(&path)?;
             db.with_conn(|conn| {

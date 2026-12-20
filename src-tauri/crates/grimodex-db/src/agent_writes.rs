@@ -7130,9 +7130,7 @@ pub struct AgentEventCreatePayload {
     pub scene_ids: Option<Vec<String>>,
 }
 
-/// Patch-style update. Each field is set-if-present (a missing field is left
-/// untouched). Clearing a nullable column to NULL is not expressible here —
-/// matches the codex update contract.
+/// Patch-style update: omitted fields stay unchanged; `""` clears supported fields to NULL.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentEventUpdatePayload {
