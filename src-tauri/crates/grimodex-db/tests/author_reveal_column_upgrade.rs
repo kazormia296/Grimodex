@@ -21,33 +21,12 @@ fn user_version(conn: &rusqlite::Connection) -> i32 {
         .expect("user_version")
 }
 
-/// 版 56 の既存 DB の形を作る：現在の版で作った空の表から、作者の欄の定義だけを外す。
-/// 表は空なので、行の並びは崩れない。版（user_version）は 56 のまま。
+/// 版は変えず、既存行の列の並びも SQLite に詰め直させる。
 fn strip_author_column(path: &std::path::Path) {
-    let conn = rusqlite::Connection::open(path).expect("open for stripping");
-    let sql: String = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'events'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("events sql");
-    let needle = "author_reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL";
-    let start = sql.find(needle).expect("author column definition");
-    let mut end = start + needle.len();
-    if sql[end..].starts_with(',') {
-        end += 1;
-    }
-    let stripped = format!("{}{}", &sql[..start], sql[end..].trim_start());
-    conn.execute_batch("PRAGMA writable_schema = ON;")
-        .expect("writable schema on");
-    conn.execute(
-        "UPDATE sqlite_master SET sql = ?1 WHERE type = 'table' AND name = 'events'",
-        [stripped],
-    )
-    .expect("strip the column definition");
-    conn.execute_batch("PRAGMA writable_schema = OFF;")
-        .expect("writable schema off");
+    rusqlite::Connection::open(path)
+        .expect("open for stripping")
+        .execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")
+        .expect("strip the author column");
 }
 
 #[test]
@@ -59,6 +38,15 @@ fn a_version_56_db_without_the_author_reveal_column_gains_it_on_migrate() {
     {
         let db = Database::new(&path).expect("fresh database");
         db.migrate().expect("fresh migrate");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id) VALUES ('project');
+                 INSERT INTO events (id, project_id, title, start_time, start_granularity)
+                 VALUES ('existing', 'project', 'Existing', 1, 'day');",
+            )?;
+            Ok(())
+        })
+        .expect("seed existing event");
     }
     strip_author_column(&path);
 
@@ -80,12 +68,12 @@ fn a_version_56_db_without_the_author_reveal_column_gains_it_on_migrate() {
     db.with_conn(|conn| {
         assert!(column_present(conn), "the migration must add the column");
         assert_eq!(user_version(conn), SCHEMA_VERSION);
-        let set: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM events WHERE author_reveal_scene_id IS NOT NULL",
+        let scene: Option<String> = conn.query_row(
+            "SELECT author_reveal_scene_id FROM events WHERE id = 'existing'",
             [],
             |row| row.get(0),
         )?;
-        assert_eq!(set, 0, "existing events start without an author scene");
+        assert_eq!(scene, None, "existing events start without an author scene");
         assert!(has_current_schema_checkpoint_invariants(conn)?);
         Ok(())
     })
@@ -101,7 +89,15 @@ fn a_version_56_db_without_the_author_reveal_column_gains_it_on_migrate() {
     .expect("second migrate checks");
     drop(db);
 
-    let _ = std::fs::remove_file(&path);
+    for file in [
+        path.with_extension("db-wal"),
+        path.with_extension("db-shm"),
+        path,
+    ] {
+        if file.exists() {
+            std::fs::remove_file(file).expect("remove test database file");
+        }
+    }
 }
 
 /// 健全な版 55 の DB（列なし）は、移行の最後の検査を通り、現在の版と列を得る。

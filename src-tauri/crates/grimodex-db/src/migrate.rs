@@ -5078,6 +5078,12 @@ impl Database {
             crate::codex_fts::rebuild_codex_fts(conn)?;
         }
         conn.execute_batch(grimodex_core::codex_state_storage::CODEX_STATE_V56_DDL)?;
+        Self::add_column_if_missing(
+            conn,
+            "events",
+            "author_reveal_scene_id",
+            "TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
+        )?;
         // Install the per-table clock triggers after all schema additions.
         crate::write_clock::install_write_clock_in_tx(conn)?;
         anyhow::ensure!(
@@ -11245,7 +11251,11 @@ mod tests {
     }
 
     fn codex_fts_populated_v54() -> anyhow::Result<Database> {
-        let db = Database::new(std::path::Path::new(":memory:"))?;
+        codex_fts_populated_v54_at(std::path::Path::new(":memory:"))
+    }
+
+    fn codex_fts_populated_v54_at(path: &std::path::Path) -> anyhow::Result<Database> {
+        let db = Database::new(path)?;
         db.migrate()?;
         db.with_conn(|conn| {
             if conn
@@ -11285,6 +11295,42 @@ mod tests {
     fn codex_fts_assert_v56(conn: &Connection) -> anyhow::Result<()> {
         assert_empty_v56(conn)?;
         assert!(!crate::codex_fts::codex_fts_pending(conn)?);
+        Ok(())
+    }
+
+    #[test]
+    fn healthy_v53_and_v54_gain_the_author_reveal_column_on_reopen() -> anyhow::Result<()> {
+        for version in [53, 54] {
+            let path = temp_database_path("author-reveal");
+            codex_fts_populated_v54_at(&path)?.with_conn(|conn| {
+                if version == 53 {
+                    conn.execute_batch(
+                        "DROP TABLE narrative_structure_health_changes;
+                         DROP TABLE narrative_structure_health_findings;
+                         PRAGMA user_version = 53;",
+                    )?;
+                }
+                conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")?;
+                Ok(())
+            })?;
+            let db = Database::new(&path)?;
+            db.with_conn(|conn| {
+                assert_eq!(
+                    conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+                    version
+                );
+                if version == 53 {
+                    assert!(has_v53_common_invariants(conn)?);
+                } else {
+                    assert!(has_v54_schema_checkpoint_invariants(conn)?);
+                }
+                Ok(())
+            })?;
+            db.migrate()?;
+            db.with_conn(assert_empty_v56)?;
+            drop(db);
+            std::fs::remove_dir_all(path.parent().expect("test directory"))?;
+        }
         Ok(())
     }
 
