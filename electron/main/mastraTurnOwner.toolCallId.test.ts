@@ -78,8 +78,19 @@ const receipts = [1, 2].map((i) => ({
   undoJournalId: `undo-${i}`,
 }));
 
+type FixtureOptions = {
+  /** One response per send, each with its blocks. Default: one call per send from `calls`. */
+  readonly responses?: readonly (readonly AgentWireToolUse[])[];
+  /** The request's tools. Default: the names in `calls`. */
+  readonly tools?: readonly string[];
+  /** Turns the session-plan tools on (D61) and gives Main its Native (D72). */
+  readonly sessionPlan?: {
+    readonly sessionWorkMain: (payload: unknown) => Promise<string>;
+  };
+};
+
 // 実 owner・実 SDK・Main の発行/消費を通す。Native と窓の配送だけを差し替える。
-function fixture(calls: Call[]) {
+function fixture(calls: Call[], options: FixtureOptions = {}) {
   const context = {
     sender: Object.assign(new EventEmitter(), {
       id: 7,
@@ -127,11 +138,18 @@ function fixture(calls: Call[]) {
         ],
       }),
     sendAgentMessage: async (args: AgentWireArgs) => {
-      const call = calls[sends.length];
+      const turn: readonly AgentWireToolUse[] = options.responses
+        ? (options.responses[sends.length] ?? [])
+        : [calls[sends.length]].filter(
+            (call): call is Call => call !== undefined,
+          );
       sends.push(structuredClone(args));
       return JSON.stringify(
-        call
-          ? { blocks: [{ type: "tool_use", ...call }], stopReason: "tool_use" }
+        turn.length > 0
+          ? {
+              blocks: turn.map((call) => ({ type: "tool_use", ...call })),
+              stopReason: "tool_use",
+            }
           : {
               blocks: [{ type: "text", content: "done" }],
               stopReason: "end_turn",
@@ -140,6 +158,7 @@ function fixture(calls: Call[]) {
     },
     agentForeshadowCreate: writer,
     foreshadowListOpenForContext: reader,
+    sessionWorkMain: options.sessionPlan?.sessionWorkMain,
   } as unknown as NapiBackendLike;
   const owner = createMastraTurnOwner({
     open: true,
@@ -178,6 +197,7 @@ function fixture(calls: Call[]) {
     bindWriteCapability: bind,
     sendWriteCompleted: () => true,
     sendQuestion,
+    ...(options.sessionPlan ? { sessionPlanToolsOpen: true } : {}),
   });
   async function run() {
     const result = await owner.start(context, {
@@ -206,7 +226,9 @@ function fixture(calls: Call[]) {
       systemCacheSegments: null,
       systemVolatileTail: null,
       fullyInjectedIds: [],
-      tools: [...new Set(calls.map((call) => call.name))],
+      tools: (options.tools ?? [
+        ...new Set(calls.map((call) => call.name)),
+      ]) as MastraAgentTurnStartRequest["tools"],
       loop: {
         tokenBudget: 10000,
         maxToolCalls: 10,
@@ -427,6 +449,56 @@ it("reserves first uses after an over-depth repeated write", async () => {
     "undo-1",
     "undo-3",
   ]);
+});
+
+it("refuses a done that shares a response with a proposal before Native, and the proposal still runs, in the real SDK loop (D65, D72)", async () => {
+  // The done's id is the provider's block id. Main refuses it by that id, so the
+  // binding's ctx.toolCallId must be the same id for the refusal to happen.
+  const sessionWorkMain = vi.fn(async () => "null");
+  const h = fixture([], {
+    responses: [
+      [
+        {
+          id: "call-done",
+          name: "update_session_plan",
+          input: {
+            action: "set_task_status",
+            taskId: "task-1",
+            expectedTaskVersion: 1,
+            status: "done",
+          },
+        },
+        {
+          id: "call-propose",
+          name: "propose_scene_body",
+          input: { sceneId: "scene-1", text: "Proposal", mode: "append" },
+        },
+      ],
+    ],
+    tools: ["propose_scene_body"],
+    sessionPlan: { sessionWorkMain },
+  });
+  const running = h.run();
+  await vi.waitFor(() => expect(h.sendQuestion).toHaveBeenCalledTimes(1), {
+    timeout: 10_000,
+  });
+  const question = h.sendQuestion.mock.calls[0]?.[1];
+  if (!question) throw new Error("the proposal's question was not sent");
+  await h.owner.answer(h.context, {
+    requestId: question.requestId,
+    result: {
+      toolCallId: question.toolCallId,
+      name: question.toolName,
+      content: { ok: true },
+      summary: "staged",
+      tokensUsed: 1,
+    },
+  });
+  await running;
+
+  // The done never reaches Native, and the refusal reaches the model in the next send.
+  expect(sessionWorkMain).not.toHaveBeenCalled();
+  expect(JSON.stringify(h.sends[1])).toContain("SESSION_PLAN_REFUSED");
 });
 
 it("sends started and finished with the provider ID for each read after a write", async () => {
