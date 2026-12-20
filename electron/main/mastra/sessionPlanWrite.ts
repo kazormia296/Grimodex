@@ -128,6 +128,11 @@ export interface SessionPlanUpdateBindingOptions {
   /** N-API の呼出しの後に使う。停止・失効なら投げる（D14）。 */
   readonly assertLive: () => void;
   readonly countTokens: (text: string) => number;
+  /**
+   * 1 turn の手順の更新の上限（D54）。呼び手が turn の `maxToolCalls` を渡す（新しい数字は作らない）。
+   * 束ねは呼出しを数え、超えた呼出しは固定の拒否で返す。N-API へは送らない。
+   */
+  readonly maxCallsPerTurn: number;
   /** 作成時の planId と task の taskId を発行する。既定は UUID（D37）。試験では決まった値を注入する。 */
   readonly issueId?: () => string;
 }
@@ -442,6 +447,12 @@ export function createSessionPlanUpdateBinding(
   ) {
     throw refuse("SESSION_PLAN_SCOPE_INVALID");
   }
+  const maxCallsPerTurn = options.maxCallsPerTurn;
+  if (!Number.isSafeInteger(maxCallsPerTurn) || maxCallsPerTurn < 0) {
+    throw refuse("SESSION_PLAN_INPUT_INVALID");
+  }
+  // 束ねは turn の中で数える（D54）。binding は turn ごとに作られる。
+  let calls = 0;
   const send = async (payload: unknown): Promise<unknown> => {
     if (typeof backend.sessionWorkMain !== "function") {
       throw refuse("SESSION_PLAN_BACKEND_UNAVAILABLE");
@@ -456,6 +467,9 @@ export function createSessionPlanUpdateBinding(
     name: SESSION_PLAN_UPDATE_TOOL_NAME,
     description: SESSION_PLAN_UPDATE_DESCRIPTION,
     execute: async (args: unknown) => {
+      // 上限は検査より前に数える（D54）。拒む呼出しも数え、超えた呼出しは外へ出ない。
+      calls += 1;
+      if (calls > maxCallsPerTurn) throw refuse("SESSION_PLAN_LIMIT_EXCEEDED");
       // 検査は、確認と N-API の前に行う。拒む入力は一度も外へ出ない。
       const input = parseSessionPlanUpdateInput(args);
       await assertAuthority();

@@ -1,5 +1,9 @@
+import fs from "node:fs";
+import path from "node:path";
+
 import { describe, expect, it, vi } from "vitest";
 import { SESSION_PLAN_UPDATE_TOOL_NAME } from "../../shared/sessionPlanTools.js";
+import { SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME } from "./sessionPlanProposal.js";
 import {
   createSessionPlanUpdateBinding,
   createSessionPlanUpdateDefinition,
@@ -66,6 +70,7 @@ function makeBinding(options: WriteOptions = {}) {
     assertAuthority,
     assertLive,
     countTokens: (text) => text.length,
+    maxCallsPerTurn: 10,
     issueId: options.issueId ?? ids("plan-new", "task-1", "task-2", "task-3"),
   });
   return { binding, sessionWorkMain, assertAuthority, assertLive };
@@ -647,6 +652,7 @@ describe("update_session_plan binding", () => {
       assertAuthority: async () => undefined,
       assertLive: () => undefined,
       countTokens: () => 1,
+      maxCallsPerTurn: 10,
     });
     await expect(
       binding.execute(
@@ -671,6 +677,7 @@ describe("update_session_plan binding", () => {
       assertAuthority: async () => undefined,
       assertLive: () => undefined,
       countTokens: () => 1,
+      maxCallsPerTurn: 10,
     });
     const result = await binding.execute(
       { action: "add_tasks", tasks: [{ title: "A", expectsWrite: false }] },
@@ -697,6 +704,7 @@ describe("update_session_plan binding", () => {
         assertAuthority: async () => undefined,
         assertLive: () => undefined,
         countTokens: () => 1,
+        maxCallsPerTurn: 10,
       }),
     ).toThrow("SESSION_PLAN_SCOPE_INVALID");
   });
@@ -754,5 +762,114 @@ describe("sameResponseDoneRefusals (受入れ 7)", () => {
       "propose_scene_body",
       "propose_setting_change",
     ]);
+  });
+
+  it("derives the same names from the manifest: effect stage, or a propose_ name (D55)", () => {
+    const manifest = JSON.parse(
+      fs.readFileSync(
+        path.resolve(__dirname, "../../../agent-tool-manifest.json"),
+        "utf8",
+      ),
+    ) as { tools: { name: string; effect: string }[] };
+    const derived = manifest.tools
+      .filter(
+        (tool) => tool.effect === "stage" || tool.name.startsWith("propose_"),
+      )
+      .map((tool) => tool.name)
+      .sort();
+    expect(derived).toEqual([...SESSION_PLAN_PROPOSAL_TOOL_NAMES].sort());
+    expect(
+      manifest.tools.find(
+        (tool) => tool.name === SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME,
+      )?.effect,
+    ).toBe("stage");
+  });
+});
+
+describe("the plan update is capped per turn (D54)", () => {
+  const cancel = {
+    action: "set_task_status",
+    taskId: "task-1",
+    expectedTaskVersion: 0,
+    status: "cancelled",
+    statusReason: null,
+  };
+
+  function cappedBinding(maxCallsPerTurn: number) {
+    const sessionWorkMain = vi.fn(async () => "null");
+    const assertAuthority = vi.fn(async () => undefined);
+    const binding = createSessionPlanUpdateBinding({
+      backend: { sessionWorkMain },
+      projectId: "novel",
+      chatSessionId: "chat-1",
+      assertAuthority,
+      assertLive: () => undefined,
+      countTokens: () => 1,
+      maxCallsPerTurn,
+    });
+    return { binding, sessionWorkMain, assertAuthority };
+  }
+
+  it("refuses the call past the cap before the authority check and the backend", async () => {
+    const { binding, sessionWorkMain, assertAuthority } = cappedBinding(2);
+    await binding.execute(cancel, context());
+    await binding.execute(cancel, context());
+    await expect(binding.execute(cancel, context())).rejects.toThrow(
+      "SESSION_PLAN_LIMIT_EXCEEDED",
+    );
+    expect(sessionWorkMain).toHaveBeenCalledTimes(2);
+    expect(assertAuthority).toHaveBeenCalledTimes(2);
+  });
+
+  it("counts the refused calls too, so a repeated cancel stops at the cap", async () => {
+    const { binding, sessionWorkMain } = cappedBinding(3);
+    const outcomes: string[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      await binding.execute(cancel, context()).then(
+        () => outcomes.push("ok"),
+        (error: Error) => outcomes.push(error.message),
+      );
+    }
+    expect(outcomes).toEqual([
+      "ok",
+      "ok",
+      "ok",
+      "SESSION_PLAN_LIMIT_EXCEEDED",
+      "SESSION_PLAN_LIMIT_EXCEEDED",
+    ]);
+    expect(sessionWorkMain).toHaveBeenCalledTimes(3);
+  });
+
+  it("counts an invalid call as a call, so it uses up the turn's only slot", async () => {
+    const { binding, sessionWorkMain } = cappedBinding(1);
+    await expect(
+      binding.execute({ action: "nope" }, context()),
+    ).rejects.toThrow("SESSION_PLAN_INPUT_INVALID");
+    await expect(binding.execute(cancel, context())).rejects.toThrow(
+      "SESSION_PLAN_LIMIT_EXCEEDED",
+    );
+    expect(sessionWorkMain).not.toHaveBeenCalled();
+  });
+
+  it("refuses every call when the turn allows no tool calls", async () => {
+    const { binding, sessionWorkMain, assertAuthority } = cappedBinding(0);
+    await expect(binding.execute(cancel, context())).rejects.toThrow(
+      "SESSION_PLAN_LIMIT_EXCEEDED",
+    );
+    expect(sessionWorkMain).not.toHaveBeenCalled();
+    expect(assertAuthority).not.toHaveBeenCalled();
+  });
+
+  it("rejects a cap that is not a non-negative safe integer when it is created", () => {
+    for (const maxCallsPerTurn of [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      expect(() => cappedBinding(maxCallsPerTurn)).toThrow(
+        "SESSION_PLAN_INPUT_INVALID",
+      );
+    }
   });
 });

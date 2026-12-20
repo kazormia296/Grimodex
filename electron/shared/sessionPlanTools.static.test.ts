@@ -158,3 +158,30 @@ describe("session plan tools stay out of the renderer, legacy, capability and MC
     expect(SESSION_PLAN_READ_TOOL_NAME).toBe("get_session_plan");
   });
 });
+
+describe("the completion write of an applied proposal stays out of product code (D13)", () => {
+  it("is called only from the Rust store tests, never from product code", () => {
+    // The needle is built from parts so that this file does not match itself.
+    const call = ["main_complete_applied_proposal", "("].join("");
+    const definition = ["fn ", call].join("");
+    const callers = [
+      ...new Set(
+        ["src-tauri/crates", "electron", "src"]
+          .flatMap((dir) => listFiles(path.join(REPO, dir)))
+          .filter((file) => /\.(rs|ts|tsx)$/.test(file))
+          .filter((file) =>
+            fs
+              .readFileSync(file, "utf8")
+              .split("\n")
+              .some(
+                (line) => line.includes(call) && !line.includes(definition),
+              ),
+          )
+          .map((file) => path.relative(REPO, file).split(path.sep).join("/")),
+      ),
+    ];
+    expect(callers).toEqual([
+      "src-tauri/crates/grimodex-db/src/session_work/store_tests.rs",
+    ]);
+  });
+});
