@@ -7612,7 +7612,7 @@ describe("段 5 the session-plan link of a proposal (D9a, D50, D51)", () => {
     expect(settle).toHaveBeenCalledExactlyOnceWith({
       backend: expect.anything(),
       projectId: "project-1",
-      chatSessionId: expect.any(String),
+      chatSessionId: `session-${TURN_A}`,
       stagingId,
       taskId: "task-1",
       outcome: "proposed",
@@ -7782,11 +7782,13 @@ describe("段 5 the session-plan link of a proposal (D9a, D50, D51)", () => {
     expect(sessionWorkMain.mock.calls.map(([payload]) => payload)).toEqual([
       {
         projectId: "project-1",
-        chatSessionId: expect.any(String),
+        chatSessionId: `session-${TURN_A}`,
         op: "read_plan",
       },
       expect.objectContaining({
         op: "record_task_link",
+        projectId: "project-1",
+        chatSessionId: `session-${TURN_A}`,
         taskId: "task-1",
         kind: "tool_call",
         refId: stagingId,
@@ -7795,6 +7797,8 @@ describe("段 5 the session-plan link of a proposal (D9a, D50, D51)", () => {
       }),
       expect.objectContaining({
         op: "record_task_link",
+        projectId: "project-1",
+        chatSessionId: `session-${TURN_A}`,
         taskId: "task-1",
         refId: stagingId,
         outcome: "proposed",
