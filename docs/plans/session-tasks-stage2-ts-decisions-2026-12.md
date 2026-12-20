@@ -241,3 +241,13 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 - 内訳の読み：増分はすべて自分の `electron/` のコード（新規の三つの module で +17,463、既存の三つで +6,650、`electron/shared` で +251）。node_modules の入力は増えていない（変わった入力は 8 件）。遅延（動的 import）にはしない（統合の決定、今回。electron の main は一つの bundle）。統合が前に示した目安（約 0.5%、自分の本体なら可）をわずかに超える（+0.53%）。旗が閉じている間は、この PR からさらに main を増やさない（統合の条件）。
 - **統合の了承（段 7 の main.cjs の増分）：統合 12-20 了承（条件：旗が閉じている間は増分を足さない。足す時は先に統合へ知らせる）。統合は decisions.md に記録する。**
 - 未了：PR の CI の perf-budget（最終）。取り込み後の起動 JS（gzip）の再計測は、下の欄に記入する（実行後）。D71 は旗を開ける前の条件。D72 は済。
+
+### 12-20 の追補：取り込み後の差分評価と計測（統合の指示）
+
+- **差分評価（`pnpm eval:impact -- --base origin/master --head HEAD --run`、Light）は、取り込み後の head で一括に流した結果が rc=1。** 10 suite のうち 8 件が一括で通過。失敗は `nir1-capacity-diagnostics`（`nir1_capacity_binary`、exit 101）：テストバイナリに埋め込まれた古い絶対パス（再マウント前の n0 側）が NotFound になった環境の失敗。自分の target の古い実行ファイル 2 件だけを消して再ビルドし、同じ試験は 3 件すべて通過（3 passed）。コードと試験は b18fe7f6e からの差分なし。
+- **`nir1-entity-relation-review` は一括では完走していない（前段で止まった）。** 単独で、eval と同じ 41 コマンド・同じ順・同じ設定で流した結果：40 件が通過。残る 1 件（`observation-prep.test.mjs` と `seed-pin-addendum.test.mjs`、125 件中 1 件の「bytes pins」の試験）は失敗。原因は bytes ではなく、`origin/master` の先頭が HEAD の祖先かの確認（c5ee06470 から decee185d へ進んだため）。
+- **取り込み：** `origin/master`（c5ee06470、--no-ff、6d1f6758e）と、`origin/master`（decee185d、--no-ff、a7fd21706）。decee185d の取り込みで変わったのは docs の 1 ファイルだけ（`git diff --stat 6d1f6758e a7fd21706`：1 file changed、6 insertions）。
+- **取り込み後の再実行：** その 1 コマンドを単独で再実行 → 125 件すべて通過（rc=0）。
+- **まとめ（記録の基準）：** nir1-entity-relation-review は「40 コマンドは取り込み前の単独の実行で通過、1 コマンドは取り込み後に単独で通過」。全 suite が一回の実行で通ったとは書かない。pin・golden・manifest・evals は更新していない。
+- **起動 JS の計測（直列、heavy-build.lock）：** 基点 c5ee06470 は CI の値と一致（初回 gzip 1,241,456、MapPanel 100,495）。候補 6d1f6758e（② ＋ master の取り込み）：初回 gzip 1,241,435（−21 B。余り 966 B）、MapPanel gzip 100,487（−8 B。余り 213 B）。main.cjs 4,647,500 → 4,672,496（+24,996 B）、preload.cjs は変化なし、mastra-agent.cjs +550 B。main.cjs の増分は、新しい module の本体の分（外部依存は増えていない。統合が差分の import で確認）。記録：`handoff/startup-js-stage2-ts-20261220/` の `base-c5ee-c5ee06470`、`cand-6d1f67-6d1f6758e`。
+- **一括の試験が落ちうる事実：** `fts::identity_search` の関連規則の試験は、負荷で一度落ちうる（150 ms の期限。12-20 の crate 全体の実行で 1 回のみ）。
