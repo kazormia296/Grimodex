@@ -327,6 +327,7 @@ export default function StructureHealthFindingsList({
           <p>{t("narrativeMaintenance.health.noteAliasConflict")}</p>
           <p>{t("narrativeMaintenance.health.noteDecisionReset")}</p>
           <p>{t("narrativeMaintenance.health.noteRestoreRecount")}</p>
+          <p>{t("narrativeMaintenance.health.noteBackupRestoreRecount")}</p>
         </div>
       )}
     </section>
