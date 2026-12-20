@@ -2273,14 +2273,15 @@ pub fn chronicle_list_events(
     project_id: &str,
 ) -> Result<Vec<ChronicleEventRow>> {
     // The shared source for all Chronicle read tools; scope rows to the active project.
-    let mut stmt = conn.prepare(
+    let reveal = reveal_scene_sql(conn)?;
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, title, note, ordinal, primary_codex_id, location_codex_id,
                 start_time, end_time, start_minute, end_minute,
                 start_granularity, end_granularity, precision, kind, version,
-                COALESCE(NULLIF(author_reveal_scene_id, ''), NULLIF(reveal_scene_id, ''))
+                {reveal}
          FROM events WHERE project_id = ?1
          ORDER BY ordinal ASC, id ASC",
-    )?;
+    ))?;
     let rows = stmt
         .query_map(params![project_id], map_chronicle_event)?
         .collect::<rusqlite::Result<Vec<_>>>()
@@ -2411,17 +2412,29 @@ pub fn chronicle_scene_titles(
     Ok(rows.into_iter().collect())
 }
 
+/// 開示の場面の式。作者の欄が無い版の DB（前の版を読み専用で開いた時）は、旧欄だけを読む。
+fn reveal_scene_sql(conn: &Connection) -> Result<&'static str> {
+    Ok(
+        if grimodex_core::workspace_schema::has_author_reveal_scene_column(conn)? {
+            "COALESCE(NULLIF(author_reveal_scene_id, ''), NULLIF(reveal_scene_id, ''))"
+        } else {
+            "NULLIF(reveal_scene_id, '')"
+        },
+    )
+}
+
 /// プロジェクト内イベントの id と開示場面 id を返す。作者の欄があればそれ、無ければ旧欄。
 pub fn chronicle_event_reveal_scene_ids(
     conn: &Connection,
     project_id: &str,
 ) -> Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, COALESCE(NULLIF(author_reveal_scene_id, ''), NULLIF(reveal_scene_id, '')) AS scene
+    let reveal = reveal_scene_sql(conn)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, {reveal} AS scene
          FROM events
          WHERE project_id = ?1
-           AND COALESCE(NULLIF(author_reveal_scene_id, ''), NULLIF(reveal_scene_id, '')) IS NOT NULL",
-    )?;
+           AND {reveal} IS NOT NULL",
+    ))?;
     let rows = stmt
         .query_map(params![project_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -4202,6 +4215,25 @@ pub(crate) mod tests {
         assert_eq!(of("author-only").as_deref(), Some("s2"));
         assert_eq!(of("both").as_deref(), Some("s2"));
         assert_eq!(of("empty-author").as_deref(), Some("s1"));
+        assert_eq!(of("neither"), None);
+    }
+
+    #[test]
+    fn chronicle_reveal_reads_fall_back_to_the_old_field_without_the_author_column() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        insert_scene(&conn, "s1", "p1", "S1", "draft");
+        insert_reveal_event(&conn, "old-only", Some("s1"), None);
+        insert_reveal_event(&conn, "neither", None, None);
+        conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")
+            .unwrap();
+
+        let ids = chronicle_event_reveal_scene_ids(&conn, "p1").unwrap();
+        assert_eq!(ids, vec![("old-only".to_string(), "s1".to_string())]);
+
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        let of = |id: &str| rows.iter().find(|r| r.id == id).unwrap().reveal_scene_id.clone();
+        assert_eq!(of("old-only").as_deref(), Some("s1"));
         assert_eq!(of("neither"), None);
     }
 
