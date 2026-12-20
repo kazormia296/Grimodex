@@ -163,3 +163,5 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 
 - 単体：ipc（record の発行、bind の上書き、peek、grant の形）、sessionPlanProposal（件数・link・settle・固定の文面）、owner（注入の経路、順序、outcome の分類、注入しない既定で 0 回）、sessionPlanWrite（1 turn の上限、集合の試験）、D13 の静的試験（`main_complete_applied_proposal` の呼出し元は store_tests だけ）。
 - 未実行：`electron/main/sessionTasksProse.pipeline.spec.ts` は実 Rust（napi）を要し、`electron/native/grimodex-node` に `.node` が無いので、段 5 では実行しない。期待の書換え（renderer の stagingId を返さない）は行うが、PR の前に実行する。
+- 実行（Node 22、2026-12-20、commit da6630fa2・ec6c89f4c・3125088ed・375e8a8d7 の時点）：`sessionPlanProposal.test.ts` 11 件、`sessionPlanWrite`・`sessionPlanProposal`・`sessionPlanRead` の 3 ファイル 94 件、`mastraTurnOwner.test.ts` と周辺の owner の試験・静的試験 5 ファイル 281 件（段 5 の describe は 8 件）、`sessionPlanTools.static.test.ts` 10 件、electron の `tsc --noEmit` は rc=0。変更したファイルの eslint は、`mastraTurnOwner.ts` の `no-useless-assignment`（update_codex_entry の分岐）1 件を除いて rc=0。この 1 件は段 5 より前（HEAD）から出ていて、段 5 の変更では無い。
+- 手順の更新の上限（D54）と集合の試験（D55）は、束ね（`createSessionPlanUpdateBinding`）の `maxCallsPerTurn` の試験と、manifest から導く集合の試験で確かめた。配線（owner から渡す値）は段 6 の作業。
