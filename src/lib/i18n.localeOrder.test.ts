@@ -155,6 +155,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
         await import("@/features/chat/components/messageStopReasonTranslations")
       ).ensureMessageStopReasonTranslations(),
   },
+  {
+    file: "features/narrative-extraction/maintenance-ui/structureHealthRecountTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/narrative-extraction/maintenance-ui/structureHealthRecountTranslations")
+      ).ensureStructureHealthRecountTranslations(),
+  },
 ];
 
 const SRC_ROOT = path.resolve(__dirname, "..");
