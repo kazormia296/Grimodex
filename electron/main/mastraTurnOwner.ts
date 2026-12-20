@@ -578,6 +578,11 @@ function findContextWindowExceeded(
   return null;
 }
 
+/** Whether a value is one of the errors a WeakSet marks, by identity (g2). */
+function isMarked(marks: WeakSet<object>, value: unknown): value is object {
+  return typeof value === "object" && value !== null && marks.has(value);
+}
+
 export function findAgentLoopStopped(error: unknown): boolean {
   return hasTurnError(error, MastraAgentLoopStopped);
 }
@@ -969,6 +974,10 @@ export function createMastraTurnOwner(
   // (g2): the errors that the chat-policy refusal throws, marked by identity. A user's
   // stop never reaches that branch: assertLive throws first, since userStop is set.
   const chatPolicyRefusals = new WeakSet<object>();
+  // (g2): among those, the ones that met a refusal answer. The renderer refused, so it
+  // did not run the operation (D51(c)). A result answer is not in this set: the renderer
+  // had already run the proposal (mastraAgentTurnResponder), so its link stays pending.
+  const refusedAnswerChecks = new WeakSet<object>();
 
   /** The same Stop/profile/identity/chat-policy check used before every send. */
   const assertTurnAuthority = async (
@@ -1474,6 +1483,11 @@ export function createMastraTurnOwner(
       pending.turn.userStop = true;
       pending.turn.cancelObserved = true;
       if (removeQuestion(pending)) {
+        // (g2): a refusal answer that main's chat check refuses did not run, as the
+        // renderer's refusal did (D51(c)). A result answer did run (the renderer ran it).
+        if ("refusal" in request && isMarked(chatPolicyRefusals, error)) {
+          refusedAnswerChecks.add(error);
+        }
         pending.reject(
           error instanceof MastraTurnAborted ||
             error instanceof MastraTurnCancelled ||
@@ -2072,17 +2086,16 @@ export function createMastraTurnOwner(
                     }
                   : undefined,
               ).catch(async (error: unknown) => {
-                // D51(c) と (g2)：renderer の authority-revoked と、回答の時点の chat 権限の
-                // 拒否だけが「実行しなかった」（failed）。利用者の停止・期限切れ・配送の
-                // 失敗などは pending のまま。
+                // D51(c) と (g2)：拒否の回答（renderer の authority-revoked。回答の時点の
+                // chat 権限の確認が落ちた拒否を含む）だけが「実行しなかった」（failed）。
+                // 結果の回答は renderer が既に実行しているので pending のまま。利用者の
+                // 停止・期限切れ・配送の失敗なども pending のまま。
                 if (
                   linking &&
                   stagingId &&
                   linked.value &&
                   (error instanceof MastraAgentUiRefused ||
-                    (typeof error === "object" &&
-                      error !== null &&
-                      chatPolicyRefusals.has(error)))
+                    isMarked(refusedAnswerChecks, error))
                 ) {
                   await linking.settle({
                     backend,
