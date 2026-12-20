@@ -8838,6 +8838,47 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_agent_body_keeps_tool_input_schema_keywords_verbatim() {
+        // The session-plan update definition sends JSON Schema keywords (maxItems,
+        // nested additionalProperties). The TS side sends `inputSchema`; it must reach
+        // `input_schema` of the request body unchanged. Whether the API accepts these
+        // keywords needs a live call and is not checked here.
+        let settings = AiSettings::default();
+        let params = anthropic_audit_test_params(&settings, "claude-sonnet-4-6");
+        let messages = vec![AgentMessage::User {
+            content: "update the plan".to_string(),
+        }];
+        let input_schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {
+                        "type": "object",
+                        "properties": { "title": { "type": "string" } },
+                        "required": ["title"],
+                        "additionalProperties": false
+                    }
+                },
+                "expectedPlanVersion": { "type": "integer", "minimum": 0 }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        });
+        let definition: AgentToolDef = serde_json::from_value(serde_json::json!({
+            "name": "update_session_plan",
+            "description": "Change the plan.",
+            "inputSchema": input_schema.clone(),
+        }))
+        .expect("the wire tool definition deserializes");
+        let body = build_anthropic_agent_body(&params, &messages, &[definition]);
+
+        assert_eq!(body["tools"][0]["name"], "update_session_plan");
+        assert_eq!(body["tools"][0]["input_schema"], input_schema);
+    }
+
+    #[test]
     fn anthropic_stream_prepared_receipt_equals_final_body() {
         let settings = AiSettings::default();
         let mut params = anthropic_audit_test_params(&settings, "claude-sonnet-4-6");
