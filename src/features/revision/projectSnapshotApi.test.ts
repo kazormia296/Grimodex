@@ -1153,7 +1153,7 @@ describe("projectSnapshotApi", () => {
     expect(idx("events")).toBeLessThan(idx("event_relations"));
   });
 
-  it("body restore of a structured snapshot made before the author column does not add the author key to the event plan", async () => {
+  it("a structured snapshot saved before the author column restores through apply without adding the author key", async () => {
     const { invoke } = await import("@/lib/tauri");
     const now = new Date().toISOString();
     type Rows<T> = { rows: T[] };
@@ -1198,42 +1198,53 @@ describe("projectSnapshotApi", () => {
 
     const snap = await createProjectSnapshot({ name: "pre-author-column" });
 
-    // 作者の欄の追加より前に作った構造付きスナップショットを再現する：
-    // 復元の文脈の events 行から作者のキーを消す（保存済みの行にキーが無い）。
-    const original = snapshotNative.loadNativeProjectSnapshotRestoreContext;
-    vi.spyOn(
-      snapshotNative,
-      "loadNativeProjectSnapshotRestoreContext",
-    ).mockImplementation(async (...args) => {
-      const context = await original(...args);
-      for (const aux of context.auxRows) {
-        if (aux.scope !== "events") continue;
-        const payload = JSON.parse(aux.payloadJson) as {
-          rows: Array<Record<string, unknown>>;
-        };
-        expect(payload.rows.length).toBeGreaterThan(0);
-        for (const row of payload.rows) delete row.author_reveal_scene_id;
-        aux.payloadJson = JSON.stringify(payload);
-      }
-      return context;
-    });
-    // 計画を確かめたら apply は走らせない（ここで止める）。
-    const applySpy = vi
-      .spyOn(snapshotNative, "applyNativeProjectSnapshotRestore")
-      .mockRejectedValueOnce(new Error("stop after plan"));
+    // 作者の欄の追加より前に保存したスナップショットを再現する：保存済みの events 行からキーを消す。
+    const eventsAux = await all<{ payload_json: string }>(
+      "SELECT payload_json FROM project_snapshot_aux WHERE snapshot_id = ? AND scope = 'events'",
+      [snap.id],
+    );
+    const legacyPayload = JSON.parse(eventsAux.rows[0]!.payload_json) as {
+      rows: Array<Record<string, unknown>>;
+    };
+    expect(legacyPayload.rows.length).toBeGreaterThan(0);
+    for (const row of legacyPayload.rows) {
+      delete row.author_reveal_scene_id;
+    }
+    await run(
+      "UPDATE project_snapshot_aux SET payload_json = ? WHERE snapshot_id = ? AND scope = 'events'",
+      [JSON.stringify(legacyPayload), snap.id],
+    );
 
+    await run("DELETE FROM events WHERE project_id = ?", [PROJECT_ID]);
+
+    // apply まで実際に流す。照合（保存行と計画の一致）が通り、復元が完了すること。
+    const applySpy = vi.spyOn(
+      snapshotNative,
+      "applyNativeProjectSnapshotRestore",
+    );
     await expect(
       restoreProjectSnapshot(snap.id, "pre-author-column", {
         scopes: new Set(["body", "codex"]),
       }),
-    ).rejects.toThrow("stop after plan");
-
-    const inserts = applySpy.mock.calls[0]![0].inserts;
-    const eventInsert = inserts.find((insert) => insert.table === "events");
-    expect(eventInsert).toBeDefined();
-    expect(Object.hasOwn(eventInsert!.row, "author_reveal_scene_id")).toBe(
+    ).resolves.toBeDefined();
+    expect(applySpy).toHaveBeenCalledOnce();
+    // 計画の events 行に作者のキーを足していないこと（保存行と一致させるため）。
+    const plannedEvent = applySpy.mock.calls[0]![0].inserts.find(
+      (insert) => insert.table === "events",
+    );
+    expect(Object.hasOwn(plannedEvent!.row, "author_reveal_scene_id")).toBe(
       false,
     );
+
+    const restored = await all<{
+      id: string;
+      author_reveal_scene_id: string | null;
+    }>("SELECT id, author_reveal_scene_id FROM events WHERE project_id = ?", [
+      PROJECT_ID,
+    ]);
+    expect(restored.rows).toEqual([
+      { id: "e-old", author_reveal_scene_id: null },
+    ]);
   });
 
   it("body+codex restore brings back Chronicle events, scene links, relations and calendar (regression)", async () => {

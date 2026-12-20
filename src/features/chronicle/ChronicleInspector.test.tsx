@@ -744,3 +744,71 @@ describe("ChronicleInspector — 作者の開示場面", () => {
     expect(onPatch).toHaveBeenCalledWith({ authorRevealSceneId: "" });
   });
 });
+
+describe("ChronicleInspector — 作者の開示場面の優先関係の注記", () => {
+  const NOTE = "作者の開示場面が選ばれているため、この欄は AI に使われません。";
+
+  it("作者の欄が選ばれている間だけ、旧欄に注記を出し、旧欄から結び付ける", () => {
+    const { getByLabelText, getByText } = renderInspector({
+      event: ev({ authorRevealSceneId: "s2", revealSceneId: "s2" }),
+      scenes: [{ id: "s2", title: "第二章" }],
+      authorRevealScenes: [{ id: "s2", title: "第二章" }],
+    });
+    const old = getByLabelText("開示シーン") as HTMLSelectElement;
+    const note = getByText(NOTE);
+    expect(old.disabled).toBe(false);
+    expect(old.getAttribute("aria-describedby")).toBe(note.id);
+  });
+
+  it("作者の欄が無い時は注記も結び付けも出さない", () => {
+    const { getByLabelText, queryByText } = renderInspector({
+      event: ev({ authorRevealSceneId: null, revealSceneId: "s2" }),
+      scenes: [{ id: "s2", title: "第二章" }],
+      authorRevealScenes: [{ id: "s2", title: "第二章" }],
+    });
+    expect(queryByText(NOTE)).toBeNull();
+    expect(
+      (getByLabelText("開示シーン") as HTMLSelectElement).hasAttribute(
+        "aria-describedby",
+      ),
+    ).toBe(false);
+  });
+
+  it("作者の欄を解除すると注記が消え、旧欄は変えられたまま patch できる", () => {
+    const onPatch = vi.fn();
+    const { getByLabelText, queryByText, rerender } = render(
+      <ChronicleInspector
+        event={ev({ authorRevealSceneId: "s2" })}
+        laneOptions={[]}
+        locations={[]}
+        scenes={[{ id: "s2", title: "第二章" }]}
+        authorRevealScenes={[{ id: "s2", title: "第二章" }]}
+        calendar={{ daysPerYear: 360, seasonBoundaries: [] }}
+        allEvents={[]}
+        onPatch={onPatch}
+        onDelete={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(queryByText(NOTE)).not.toBeNull();
+    rerender(
+      <ChronicleInspector
+        event={ev({ authorRevealSceneId: null })}
+        laneOptions={[]}
+        locations={[]}
+        scenes={[{ id: "s2", title: "第二章" }]}
+        authorRevealScenes={[{ id: "s2", title: "第二章" }]}
+        calendar={{ daysPerYear: 360, seasonBoundaries: [] }}
+        allEvents={[]}
+        onPatch={onPatch}
+        onDelete={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(queryByText(NOTE)).toBeNull();
+    fireEvent.change(getByLabelText("開示シーン"), {
+      target: { value: "s2" },
+    });
+    expect(onPatch).toHaveBeenLastCalledWith({ revealSceneId: "s2" });
+  });
+});

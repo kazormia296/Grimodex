@@ -436,7 +436,7 @@ export async function agentCreateEvent(
   return { id: result.entityId, title: input.title ?? "" };
 }
 
-export interface AgentEventUpdateInput {
+interface EventUpdateBaseInput {
   eventId: string;
   /** Version observed when this editing session loaded the event. */
   baseVersion?: number;
@@ -461,12 +461,18 @@ export interface AgentEventUpdateInput {
 }
 
 /**
- * 人の画面の経路だけが送る入力。作者の開示の場面（""=解除・undefined=未指定で不変）を足す。
- * AI の経路の型（AgentEventUpdateInput）には入れない（型の上でも渡せないようにする）。
+ * AI の経路の入力。作者の開示の場面は型の上で `undefined` のみ（値を持つ変数も渡せない）。
  */
-export interface HumanEventUpdateInput extends AgentEventUpdateInput {
+export type AgentEventUpdateInput = EventUpdateBaseInput & {
+  authorRevealSceneId?: undefined;
+};
+
+/**
+ * 人の画面の経路だけが送る入力。作者の開示の場面（""=解除・undefined=未指定で不変）を持つ。
+ */
+export type HumanEventUpdateInput = EventUpdateBaseInput & {
   authorRevealSceneId?: string | null;
-}
+};
 
 /** AI の経路：作者の欄は型の上で渡せない。 */
 export function agentUpdateEvent(

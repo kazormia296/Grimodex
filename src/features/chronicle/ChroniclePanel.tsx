@@ -306,7 +306,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   // 出来事の欄ごとの「最後に保存が確定した値」と、未確定の書込みの数。
   // 連続した保存が失敗しても、未確定の選択を巻き戻し先にしないために使う。
   const pendingEventFieldsRef = useRef(
-    new Map<string, { confirmed: unknown; count: number }>(),
+    new Map<string, { confirmed: unknown; count: number; lastSeq: number }>(),
   );
   const bulkDateWriteChainsRef = useRef(new Map<string, Promise<void>>());
 
@@ -593,11 +593,12 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           const entryKey = `${id}\u0000${String(key)}`;
           let entry = pendingEventFieldsRef.current.get(entryKey);
           if (!entry) {
-            entry = { confirmed: before[key], count: 0 };
+            entry = { confirmed: before[key], count: 0, lastSeq: 0 };
             pendingEventFieldsRef.current.set(entryKey, entry);
           }
           entry.count += 1;
-          return { key, entryKey, entry };
+          entry.lastSeq += 1;
+          return { key, entryKey, entry, seq: entry.lastSeq };
         },
       );
       const workspaceAtStart = getCurrentWorkspaceIdentity();
@@ -639,17 +640,25 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         }
         return result;
       } catch (error) {
+        // 欄ごとに、その欄の最後の操作（通し番号が最新）だけを巻き戻す。
+        // 後から同じ欄の別の操作が続いていれば、その操作の値が正しく、古い失敗では戻さない。
+        const latestFields = fieldEntries.filter(
+          (field) => field.entry.lastSeq === field.seq,
+        );
+        const restorable = Object.fromEntries(
+          latestFields.map((field) => [field.key, patch[field.key]]),
+        ) as Partial<EventRow>;
         // 巻き戻し先は、画面の未確定の値ではなく、最後に保存が確定した値。
         const confirmedBefore: EventRow = {
           ...before,
           ...Object.fromEntries(
-            fieldEntries.map((field) => [field.key, field.entry.confirmed]),
+            latestFields.map((field) => [field.key, field.entry.confirmed]),
           ),
         };
         mutateEvents((current) =>
           current.map((event) =>
             event.id === id
-              ? rollbackOptimisticEventPatch(event, confirmedBefore, patch)
+              ? rollbackOptimisticEventPatch(event, confirmedBefore, restorable)
               : event,
           ),
         );

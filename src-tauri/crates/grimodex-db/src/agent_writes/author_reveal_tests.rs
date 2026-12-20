@@ -159,6 +159,93 @@ fn the_author_edit_refuses_a_scene_that_is_already_archived() {
     assert_eq!(author_scene(&db), None);
 }
 
+fn archive_node(db: &Database, id: &str) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE tree_nodes SET archived_at = '2026-12-21T00:00:00.000Z' WHERE id = ?1",
+            rusqlite::params![id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn insert_folder_with_scene(db: &Database, folder: &str, scene: &str) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+             VALUES (?1, ?2, 'folder', 'Folder', 'a1')",
+            rusqlite::params![folder, PROJECT],
+        )?;
+        conn.execute(
+            "INSERT INTO tree_nodes (id, project_id, parent_id, node_type, title, content, sort_order)
+             VALUES (?1, ?2, ?3, 'scene', 'Scene', '{}', 'a0')",
+            rusqlite::params![scene, PROJECT, folder],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn the_author_edit_refuses_a_scene_under_an_archived_folder() {
+    let db = test_db();
+    insert_folder_with_scene(&db, "folder-a", "scene-in-folder");
+    archive_node(&db, "folder-a");
+
+    // 祖先のフォルダがアーカイブ済みの場面は、読む順に載らないので、作者の欄へ新規に入れない。
+    let set = update_body(1, json!({"authorRevealSceneId": "scene-in-folder"}));
+    assert!(agent_event_update_with_authority_impl(&db, set, human_context("ancestor")).is_err());
+    assert_eq!(author_scene(&db), None);
+}
+
+#[test]
+fn clearing_the_author_edit_is_allowed_while_it_points_at_an_archived_scene() {
+    let db = test_db();
+    insert_scene(&db, "scene-a", PROJECT);
+    let set = update_body(1, json!({"authorRevealSceneId": "scene-a"}));
+    agent_event_update_with_authority_impl(&db, set, human_context("set-live")).unwrap();
+    archive_node(&db, "scene-a");
+
+    // 既に指している場面がアーカイブされても、解除（空文字）は通る。
+    let clear = update_body(2, json!({"authorRevealSceneId": ""}));
+    agent_event_update_with_authority_impl(&db, clear, human_context("clear-archived")).unwrap();
+    assert_eq!(author_scene(&db), None);
+}
+
+#[test]
+fn the_old_field_still_accepts_an_archived_scene() {
+    let db = test_db();
+    insert_scene(&db, "scene-a", PROJECT);
+    archive_node(&db, "scene-a");
+
+    // 旧欄は、アーカイブ済みの場面を今まで通り受ける（検査は場面の存在と作品だけ）。
+    let old = update_body(1, json!({"revealSceneId": "scene-a"}));
+    agent_event_update_with_authority_impl(&db, old, human_context("old-archived")).unwrap();
+}
+
+#[test]
+fn undo_and_redo_still_accept_an_archived_author_scene() {
+    let db = test_db();
+    insert_scene(&db, "scene-a", PROJECT);
+    let set = update_body(1, json!({"authorRevealSceneId": "scene-a"}));
+    let updated = agent_event_update_with_authority_impl(&db, set, human_context("set-live")).unwrap();
+    let journal_id = updated["undoJournalId"].as_str().unwrap().to_string();
+    archive_node(&db, "scene-a");
+
+    // undo・redo は、アーカイブ済みの場面を引き続き受ける（検査を掛けない経路）。
+    for (direction, expected) in [("undo", None), ("redo", Some("scene-a"))] {
+        let undo: AgentUndoJournalPayload = payload(json!({
+            "requestId": format!("{direction}-archived"), "projectId": PROJECT,
+            "sessionId": "author-reveal-session", "journalId": journal_id,
+            "direction": direction, "authorityRoute": "history-replay", "origin": direction,
+            "caller": "undo-redo-command", "controls": HISTORY_REPLAY_CONTROLS,
+        }));
+        agent_undo_journal_impl(&db, undo).unwrap();
+        assert_eq!(author_scene(&db).as_deref(), expected, "{direction}");
+    }
+}
+
 #[test]
 fn a_null_author_reveal_input_leaves_the_human_selection_unchanged() {
     let db = test_db();

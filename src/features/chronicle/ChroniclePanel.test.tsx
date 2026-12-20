@@ -1380,6 +1380,131 @@ describe("ChroniclePanel optimistic patch", () => {
     );
   });
 
+  it("A→B→A で最初の A だけ失敗しても、後の A の値を戻さず、成功した最後の A を残す", async () => {
+    apiMocks.listEvents.mockResolvedValue([
+      makeEvent({ id: "ea", title: "原題", authorRevealSceneId: null }),
+    ]);
+    const settle: Array<{
+      resolve: (value: { version: number }) => void;
+      reject: (error: Error) => void;
+    }> = [];
+    eventMocks.uiUpdateEvent.mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          settle.push({ resolve, reject });
+        }),
+    );
+
+    useProjectStore.setState({ currentProjectId: "p1" });
+    render(<ChroniclePanel />);
+    await screen.findByTestId("viewport");
+    act(() => {
+      useChronicleStore.setState({ selectedEventId: "ea" });
+    });
+
+    fireEvent.click(screen.getByTestId("author-s1-btn"));
+    await waitFor(() => expect(settle).toHaveLength(1));
+    fireEvent.click(screen.getByTestId("author-s2-btn"));
+    fireEvent.click(screen.getByTestId("author-s1-btn"));
+
+    // 最初の A が失敗しても、後の A が未確定の間は画面を戻さない。
+    await act(async () => {
+      settle[0]!.reject(new Error("first A failed"));
+    });
+    await waitFor(() => expect(settle).toHaveLength(2));
+    expect(screen.getByTestId("insp-author").textContent).toBe("s1");
+
+    // B の失敗も同様。
+    await act(async () => {
+      settle[1]!.reject(new Error("B failed"));
+    });
+    await waitFor(() => expect(settle).toHaveLength(3));
+    expect(screen.getByTestId("insp-author").textContent).toBe("s1");
+
+    // 最後の A が成功すれば、その値が確定して残る。
+    await act(async () => {
+      settle[2]!.resolve({ version: 2 });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("insp-author").textContent).toBe("s1");
+    });
+  });
+
+  it("成功の後の失敗は、最後に確定した値（この場合は s1）へ戻す", async () => {
+    apiMocks.listEvents.mockResolvedValue([
+      makeEvent({ id: "ea", title: "原題", authorRevealSceneId: null }),
+    ]);
+    const settle: Array<{
+      resolve: (value: { version: number }) => void;
+      reject: (error: Error) => void;
+    }> = [];
+    eventMocks.uiUpdateEvent.mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          settle.push({ resolve, reject });
+        }),
+    );
+
+    useProjectStore.setState({ currentProjectId: "p1" });
+    render(<ChroniclePanel />);
+    await screen.findByTestId("viewport");
+    act(() => {
+      useChronicleStore.setState({ selectedEventId: "ea" });
+    });
+
+    fireEvent.click(screen.getByTestId("author-s1-btn"));
+    await waitFor(() => expect(settle).toHaveLength(1));
+    fireEvent.click(screen.getByTestId("author-s2-btn"));
+    await act(async () => {
+      settle[0]!.resolve({ version: 1 });
+    });
+    await waitFor(() => expect(settle).toHaveLength(2));
+    await act(async () => {
+      settle[1]!.reject(new Error("second failed"));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("insp-author").textContent).toBe("s1");
+    });
+  });
+
+  it("別の欄の保存は互いに巻き戻さない（題の失敗は題だけ戻し、作者の欄の成功は残す）", async () => {
+    apiMocks.listEvents.mockResolvedValue([
+      makeEvent({ id: "ea", title: "原題", authorRevealSceneId: null }),
+    ]);
+    const settle: Array<{
+      resolve: (value: { version: number }) => void;
+      reject: (error: Error) => void;
+    }> = [];
+    eventMocks.uiUpdateEvent.mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          settle.push({ resolve, reject });
+        }),
+    );
+
+    useProjectStore.setState({ currentProjectId: "p1" });
+    render(<ChroniclePanel />);
+    await screen.findByTestId("viewport");
+    act(() => {
+      useChronicleStore.setState({ selectedEventId: "ea" });
+    });
+
+    fireEvent.click(screen.getByTestId("patch-btn"));
+    await waitFor(() => expect(settle).toHaveLength(1));
+    fireEvent.click(screen.getByTestId("author-s1-btn"));
+    await act(async () => {
+      settle[0]!.reject(new Error("title failed"));
+    });
+    await waitFor(() => expect(settle).toHaveLength(2));
+    await act(async () => {
+      settle[1]!.resolve({ version: 2 });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("insp-title").textContent).toBe("原題");
+      expect(screen.getByTestId("insp-author").textContent).toBe("s1");
+    });
+  });
+
   it("pullで返ったversionを次の編集のbaseVersionへ進める", async () => {
     apiMocks.listEvents.mockResolvedValue([
       makeEvent({ id: "ea", version: 7 }),

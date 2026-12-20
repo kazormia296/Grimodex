@@ -785,6 +785,11 @@ export function ChronicleInspector({
                       onPatch({ revealSceneId: e.target.value })
                     }
                     aria-label={t("chronicle.revealSceneLabel", "開示シーン")}
+                    aria-describedby={
+                      authorRevealSceneId !== ""
+                        ? `chronicle-reveal-overridden-${event.id}`
+                        : undefined
+                    }
                     className={selectCls}
                   >
                     <option value="">
@@ -811,6 +816,17 @@ export function ChronicleInspector({
                       "選ぶと、それより前の場面では AI に「読者はまだ知らない」と伝えます。",
                     )}
                   </span>
+                  {authorRevealSceneId !== "" && (
+                    <span
+                      id={`chronicle-reveal-overridden-${event.id}`}
+                      className="min-w-40 flex-1 text-[11px] text-muted-foreground"
+                    >
+                      {t(
+                        "chronicle.revealSceneOverriddenNote",
+                        "作者の開示場面が選ばれているため、この欄は AI に使われません。",
+                      )}
+                    </span>
+                  )}
                 </div>
               </div>
             )}
@@ -855,7 +871,7 @@ export function ChronicleInspector({
                   <span className="min-w-40 flex-1 text-[11px] text-muted-foreground">
                     {t(
                       "chronicle.authorRevealDesc",
-                      "作者が決める、読者にこの出来事を明かす場面。選ぶと、それより前の場面では AI に「読者はまだ知らない」と伝えます。",
+                      "作者が決める、読者にこの出来事を明かす場面。選ぶと、それより前の場面では AI に「読者はまだ知らない」と伝えます。「開示シーン」より優先され、解除すると「開示シーン」が使われます。ゴミ箱の場面は選べません。",
                     )}
                   </span>
                 </div>

@@ -9072,24 +9072,6 @@ pub(crate) fn ensure_codex_referenceable(
 /// row in `scene_events` — a project-A event linked to a project-B scene — and
 /// from anchoring an event on a folder or other non-scene node of the same
 /// project. Mirrors `agent_scene_event_mutate_impl`'s guard.
-/// 作者の開示の場面の新規設定にだけ使う：アーカイブ済みの場面は指せない（Codex P2-2、Opus P3-1）。
-/// undo・復元の経路と旧欄の検査は `ensure_scene_in_project` のまま（拒むだけを増やし、保存範囲は変えない）。
-pub(crate) fn ensure_live_scene_in_project(
-    conn: &rusqlite::Connection,
-    project_id: &str,
-    scene_id: &str,
-) -> anyhow::Result<()> {
-    let ok: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene' AND archived_at IS NULL",
-        rusqlite::params![scene_id, project_id],
-        |r| r.get(0),
-    )?;
-    if ok == 0 {
-        anyhow::bail!("scene '{scene_id}' is not a live scene in project '{project_id}'");
-    }
-    Ok(())
-}
-
 pub(crate) fn ensure_scene_in_project(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -9103,6 +9085,22 @@ pub(crate) fn ensure_scene_in_project(
     if ok == 0 {
         anyhow::bail!("scene '{scene_id}' not found in project '{project_id}'");
     }
+    Ok(())
+}
+
+/// 作者の開示の場面の新規設定にだけ使う。`ensure_scene_in_project` の拒否を保ったうえで、
+/// 場面自身と祖先（フォルダ）がアーカイブされていないことを `is_live_scene`（画面の読む順と同じ判定）で確かめる。
+/// 同じトランザクションの中で呼ぶ。undo・復元の経路と旧欄の検査は変えない（拒むだけを増やし、保存範囲は変えない）。
+pub(crate) fn ensure_live_scene_in_project(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> anyhow::Result<()> {
+    ensure_scene_in_project(conn, project_id, scene_id)?;
+    anyhow::ensure!(
+        crate::domain_writes::is_live_scene(conn, project_id, scene_id)?,
+        "scene '{scene_id}' is not a live scene (archived, or under an archived folder) in project '{project_id}'"
+    );
     Ok(())
 }
 
