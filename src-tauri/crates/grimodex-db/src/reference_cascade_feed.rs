@@ -313,6 +313,7 @@ pub(crate) fn collect_for_tree(
         "{subtree}
          SELECT id FROM events
           WHERE project_id = ?1 AND (reveal_scene_id IN (SELECT id FROM subtree)
+             OR author_reveal_scene_id IN (SELECT id FROM subtree)
              OR id IN (SELECT event_id FROM scene_events WHERE scene_id IN (SELECT id FROM subtree)))
           ORDER BY id"
     ), project_id, &root_ids)?;
@@ -357,6 +358,7 @@ pub(crate) fn collect_for_tree(
         Target::Event,
         &[
             ("/revealSceneId", "/eventData/revealSceneId"),
+            ("/authorRevealSceneId", "/eventData/authorRevealSceneId"),
             ("/sceneIds", "/sceneLinks"),
         ],
     )?;
