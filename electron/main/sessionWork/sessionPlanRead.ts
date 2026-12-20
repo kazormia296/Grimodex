@@ -88,12 +88,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** ID の長さは code point で数える（書きと Rust と同じ。UTF-16 で数えると astral の文字で食い違う）。 */
 function isId(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length > 0 &&
-    value.length <= MAX_ID_LENGTH
-  );
+  if (typeof value !== "string" || value.length === 0) return false;
+  // 1 つの code point は UTF-16 の 1〜2 単位なので、数える前に長すぎるものを落とす。
+  if (value.length > MAX_ID_LENGTH * 2) return false;
+  return [...value].length <= MAX_ID_LENGTH;
 }
 
 function isCount(value: unknown): value is number {

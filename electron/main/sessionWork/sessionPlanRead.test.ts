@@ -306,9 +306,22 @@ describe("parseSessionPlanReadResult", () => {
     });
   });
 
+  it("counts an identifier in code points, so 256 astral characters are accepted", () => {
+    // 1 文字が UTF-16 の 2 単位。Rust（validate_id）と同じく、文字の数で上限を見る。
+    const id = "\u{20000}".repeat(256);
+    const parsed = parseSessionPlanReadResult(
+      JSON.stringify(plan([task({ taskId: id })])),
+    );
+    expect(parsed?.tasks[0]?.taskId).toBe(id);
+  });
+
   it.each([
     ["not JSON", "not json"],
     ["a non-string value", 12],
+    [
+      "a task id of 257 astral characters",
+      JSON.stringify(plan([task({ taskId: "\u{20000}".repeat(257) })])),
+    ],
     ["an empty object", "{}"],
     ["an unknown status", JSON.stringify(plan([task({ status: "unknown" })]))],
     ["an unknown done-by", JSON.stringify(plan([task({ doneBy: "robot" })]))],
