@@ -173,6 +173,7 @@ import {
 import { MUTATING_TOOL_NAMES } from "../toolProtocolParse";
 import { runAgentLoop, type AgentLoopOptions } from "./agentLoop";
 import { AGENT_TOOL_MANIFEST } from "./toolManifest";
+import { SESSION_PLAN_UPDATE_TOOL_NAME } from "../../../../electron/shared/sessionPlanTools";
 import {
   getDeterministicAgentTools,
   READ_ONLY_TOOL_NAMES,
@@ -430,9 +431,19 @@ describe("EXECUTORS — read-only allowlist invariant", () => {
   it("MUTATING_TOOL_NAMES (Hermes write block) tracks MUTATING_EXECUTORS", () => {
     // The Hermes body-channel block list must cover every mutating executor,
     // or a new write tool could be invoked via injected <tool_call> body text.
-    expect([...MUTATING_TOOL_NAMES].sort()).toEqual(
-      Object.keys(MUTATING_EXECUTORS).sort(),
-    );
+    const executorNames = new Set(Object.keys(MUTATING_EXECUTORS));
+    // 手順の道具（段 2）は main だけで実行し、renderer の executor を持たない。
+    // Hermes の遮断には入れる（本文の <tool_call> で手順を書き換えさせない）。
+    // この 1 本だけを例外にし、例外の集合はこの名前に固定する。
+    const mainOnly = [...MUTATING_TOOL_NAMES]
+      .filter((name) => !executorNames.has(name))
+      .sort();
+    expect(mainOnly).toEqual([SESSION_PLAN_UPDATE_TOOL_NAME]);
+    expect(
+      [...MUTATING_TOOL_NAMES]
+        .filter((name) => !mainOnly.includes(name))
+        .sort(),
+    ).toEqual([...executorNames].sort());
   });
 
   it("covers every AGENT_TOOL except the chatStore-intercepted ones", () => {

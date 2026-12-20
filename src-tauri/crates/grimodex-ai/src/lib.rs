@@ -15,6 +15,11 @@ pub mod params;
 #[cfg(test)]
 mod mastra_wire_parity_tests;
 
+// build.rs と同じ一件ごとの検査を、試験でも読む（手順の効果 plan が名指しの 1 本だけに付くこと）。
+#[cfg(test)]
+#[path = "../tool_manifest_rules.rs"]
+mod tool_manifest_rules;
+
 include!(concat!(env!("OUT_DIR"), "/agent_tool_manifest.rs"));
 
 // チャット送信パラメータ準備の pure helper（Tauri / napi 共用）を crate root へ
@@ -7517,6 +7522,8 @@ mod tests {
             "update_codex_entry",
             "update_event",
             "update_foreshadow",
+            // 手順の道具（段 2、問 471）。main が実行し、Hermes の本文の経路から遮断する。
+            "update_session_plan",
             "run_app_command",
             "apply_layout_preset",
         ];

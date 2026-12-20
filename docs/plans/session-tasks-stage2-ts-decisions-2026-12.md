@@ -92,4 +92,21 @@
 - **U5（軽い品質ゲートは PR の前、LLM の影響評価は旗を開ける前）：** 説明文は grimodex-author の手順で短く書き、`test:quality` と関連の検査を PR の前に通す。LLM を使う評価の実走（API 費用）は、旗が閉じている間は説明文が AI に出ないため、旗を開ける前の条件として PR 本文と本記録に書く。impact-gate の skill が PR 前の実施を必須にしているかは、skill を読んで確かめて報告する（未確認）。
 - **FYI（D16）：** 了承。
 - **順序：** 段 2（manifest と ADR）→ 3（読み）→ 4（書き）→ 5（提案の受付）→ 6（旗）→ 7（起動 JS の測定）。push はしない。
-- **起動 JS の基点：** origin/master `a362f9516` が CI の値（初回 1,241,894、MapPanel 100,691）と一致することを、/tmp の作業場で確かめてから比べる。5b の merge の後は基点が変わる（5b は +182 B、MapPanel +5 B）ので、測るたびに基点を取り直す。/tmp は `df -i` で 20 万以上の空きを確かめる。hard link は tmpfs と NVMe の間で張れないため、node_modules は実体の複製（cp -a）にし、測ったら複製を消す。
+- **起動 JS の基点：** origin/master `a362f9516` が CI の値（初回 1,241,894、MapPanel 100,691）と一致することを、/tmp の作業場で確かめてから比べる。5b の merge の後は基点が変わる（5b は +182 B、MapPanel +5 B）ので、測るたびに基点を取り直す。/tmp は `df -i` で 20 万以上の空きを確かめる。
+
+## 8. 段 2 ②の実装の記録（step 2：manifest の `plan` 効果）
+
+6 節の起動 JS の測定の方法（cp -a の複製）は、統合の 12-20 の指示で改めた。node_modules は Pub-G Gap の `nm-real` からの hard link（`cp -al`）にする（Pub-G Gap の許可の条件つき。nm-real は書かない、ビルドは複製の中だけ、同時は複製 2 本まで、測ったら自分の複製を消す）。
+
+step 2 で決めたこと（編集の前の判断は本節の表に書き、実装の後に変えた点は下に足す）。
+
+| ID | 決定 | 理由・範囲 |
+|---|---|---|
+| D21 | 既存の試験「MUTATING_TOOL_NAMES は MUTATING_EXECUTORS と一致する」（toolExecutors.test.ts）の例外は `update_session_plan` の 1 本だけ。例外は名前で固定し、ほかの道具が executor を持たずに遮断集合に入れば赤になる。 | 手順の道具は renderer の executor を持たない（D1・D4、U3(3)）。Hermes の遮断には入れる（本文の `<tool_call>` で手順を書き換えさせない。Rust の遮断集合の注記とも一致させる）。 |
+| D22 | build.rs の一件ごとの検査を `src-tauri/crates/grimodex-ai/tool_manifest_rules.rs` に移す。build.rs と、試験専用の lib.rs（`#[cfg(test)]` の `#[path]`）が同じ規則を読む。生成物（`HERMES_READ_ONLY_TOOL_NAMES`・`HERMES_BLOCKED_TOOL_NAMES`）は元の build.rs と同じ。 | `plan` を他の道具に付ける負の試験を、Rust の側でも持つ（U3(4)）。TS の側は toolManifest.test.ts。 |
+| D23 | `hermes_blocked_tool_names_are_frozen` の期待値に `update_session_plan` を足す。 | 遮断集合は manifest の非 read から派生する。TS の `MUTATING_TOOL_NAMES` も同じ。 |
+| D24 | 静的試験（electron/shared/sessionPlanTools.static.test.ts）の対象は、renderer の `src/` の製品 source、`electron/main/ipc.ts`（capability の発行）、承認の経路（`electron/main`・`electron/shared` の approval・mainGrant・authorityRequest・humanApprovalGuard の製品 file）、`grimodex-mcp` の `.rs`。`MASTRA_AGENT_WRITE_TOOL_NAMES` にも入れない。 | U3(3) の 4 箇所を読んで固定する。段 3・4 で main の binding を足すと、名前はその binding と Mastra の経路にだけ現れる（対象の file には入れない）。 |
+| D25 | `update_session_plan` の `requiredPolicy` は `chat`。非 read の道具に必須の欄で、既存の ui の 3 本と同じ値。`isAgentToolPolicyAllowed`（ipc.ts）は `AGENT_TOOL_COMMANDS` の policy を引き、manifest の欄は読まない。 | 欄の意味を取り違えないため。main の chat ポリシーの判定を段 4 で入れるかは、段 4 の判断記録で決める（未決）。 |
+| D26 | legacy の定義（`AGENT_TOOLS`）と capability の発行（`agentAuthorityCapabilities`）には入れない。ui と同じく manifest にだけ入れる。golden は 45 件、diff は「追加の 1 件（`plan: ["update_session_plan"]`）」だけ（U3(2)）。 | U3(1)〜(2)。parity の除外は `SESSION_PLAN_TOOL_NAMES`（2 本ちょうど）。 |
+
+U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験の例外 1 本）と D22（build.rs の検査の共有 module）。どちらも段 2 の報告で示す。
