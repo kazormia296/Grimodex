@@ -48,6 +48,7 @@ import {
 } from "./prepareSplitInlineAi";
 import {
   captureEditorSendSnapshot,
+  requestInlineAiAttention,
   type EditorSendSnapshot,
 } from "./sendWhenFresh";
 
@@ -398,6 +399,7 @@ export function useInlineAiDiff(
         if (useInlineAiStore.getState().sessionId !== sessionId) return;
       } else if (prepareRef.current) {
         if (pendingStart.current) return;
+        const snapshot = captureEditorSendSnapshot(editor);
         const canSave = () =>
           currentEditor.current === editor &&
           !editor.isDestroyed &&
@@ -412,8 +414,8 @@ export function useInlineAiDiff(
           (!documentKey ||
             !hasExternalEditConflictForStateKey(
               externalDocumentStateKey(documentKey),
-            ));
-        const snapshot = captureEditorSendSnapshot(editor);
+            )) &&
+          isSplitInlineAiSnapshotCurrent(editor, snapshot);
         const startIfFresh = () =>
           isSplitInlineAiSnapshotCurrent(editor, snapshot) &&
           !gridBlocks(projection) &&
@@ -428,6 +430,13 @@ export function useInlineAiDiff(
           let saving = false;
           let timer: ReturnType<typeof setTimeout> | undefined;
           const leave = () => finish(false);
+          // 押した後に本文・選択だけが変わって降りるときは、取りやめを見せる（sendWhenFresh
+          // の onAbandon と同じ慣例）。ほかの理由で降りるときは従来どおり黙って降りる。
+          function abandon() {
+            leave();
+            if (canSave() && !isSplitInlineAiSnapshotCurrent(editor, snapshot))
+              requestInlineAiAttention();
+          }
           const unsubscribe = useInlineAiStore.subscribe((state) => {
             if (state.status !== "idle") leave();
           });
@@ -455,7 +464,8 @@ export function useInlineAiDiff(
             press = false,
           ) {
             saving = false;
-            if (settled || !current()) return leave();
+            if (settled) return;
+            if (!current()) return abandon();
             if (expired() || result === "deferred") return;
             // 押した時点で同期に "failed" なら、前の保存の失敗が残っている。その失敗の
             // 通知は出し済みで今は見えないので、開始しなかった理由を一度だけ伝える。
@@ -473,7 +483,7 @@ export function useInlineAiDiff(
               !current() ||
               (documentKey && isGridBeatPending(documentKey.id))
             )
-              return leave();
+              return abandon();
             if (expired()) return;
             if (!saving) {
               const result = prepare(canSave);

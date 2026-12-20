@@ -427,6 +427,41 @@ it.each([false, true])(
   },
 );
 
+it("T12 押した後の打鍵で、保存の保留中の待ちを降りて注意だけ出し、開始も取り直しもしない", async () => {
+  const release = hold();
+  const { generate } = pane();
+  const attention = useInlineAiStore.getState().attentionNonce;
+  const run = generate();
+  expect(prepare).toHaveBeenCalledTimes(1);
+  editor.view.updateState(
+    editor.state.apply(editor.state.tr.insertText("z", 2, 3)),
+  );
+  await vi.advanceTimersByTimeAsync(50);
+  expect(vi.getTimerCount()).toBe(0);
+  await run;
+  expect(useInlineAiStore.getState().attentionNonce).toBe(attention + 1);
+  release("done");
+  await Promise.resolve();
+  expect(prepare).toHaveBeenCalledTimes(1);
+  expect(start).not.toHaveBeenCalled();
+  expect(toast.error).not.toHaveBeenCalled();
+});
+
+it("T12 押した後の打鍵があれば、延期の取り直しを続けず、開始もしない", async () => {
+  prepare.mockReturnValue("deferred");
+  const { generate } = pane();
+  const attention = useInlineAiStore.getState().attentionNonce;
+  const run = generate();
+  editor.view.updateState(
+    editor.state.apply(editor.state.tr.insertText("z", 2, 3)),
+  );
+  await vi.advanceTimersByTimeAsync(500);
+  expect(prepare).toHaveBeenCalledTimes(1);
+  await run;
+  expect(start).not.toHaveBeenCalled();
+  expect(useInlineAiStore.getState().attentionNonce).toBe(attention + 1);
+});
+
 it.each(["Linear", "note", "entry"] as const)(
   "T11 %s は中央の待ちを通らず同期で開始する",
   async (kind) => {
