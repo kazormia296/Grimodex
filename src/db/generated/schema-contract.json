@@ -3795,8 +3795,15 @@
     "events": {
       "kind": "table",
       "columns": {
-        "created_at": {
+        "author_reveal_scene_id": {
           "ordinal": 18,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "created_at": {
+          "ordinal": 19,
           "declaredType": "TEXT",
           "notNull": true,
           "default": "datetime('now')",
@@ -3845,7 +3852,7 @@
           "primaryKey": 0
         },
         "lane_group": {
-          "ordinal": 21,
+          "ordinal": 22,
           "declaredType": "TEXT",
           "notNull": false,
           "default": null,
@@ -3936,14 +3943,14 @@
           "primaryKey": 0
         },
         "updated_at": {
-          "ordinal": 19,
+          "ordinal": 20,
           "declaredType": "TEXT",
           "notNull": true,
           "default": "datetime('now')",
           "primaryKey": 0
         },
         "version": {
-          "ordinal": 20,
+          "ordinal": 21,
           "declaredType": "INTEGER",
           "notNull": true,
           "default": "0",
@@ -3955,7 +3962,7 @@
           "id": 0,
           "sequence": 0,
           "table": "tree_nodes",
-          "from": "reveal_scene_id",
+          "from": "author_reveal_scene_id",
           "to": "id",
           "onUpdate": "NO ACTION",
           "onDelete": "SET NULL",
@@ -3964,8 +3971,8 @@
         {
           "id": 1,
           "sequence": 0,
-          "table": "codex_entries",
-          "from": "location_codex_id",
+          "table": "tree_nodes",
+          "from": "reveal_scene_id",
           "to": "id",
           "onUpdate": "NO ACTION",
           "onDelete": "SET NULL",
@@ -3975,7 +3982,7 @@
           "id": 2,
           "sequence": 0,
           "table": "codex_entries",
-          "from": "primary_codex_id",
+          "from": "location_codex_id",
           "to": "id",
           "onUpdate": "NO ACTION",
           "onDelete": "SET NULL",
@@ -3983,6 +3990,16 @@
         },
         {
           "id": 3,
+          "sequence": 0,
+          "table": "codex_entries",
+          "from": "primary_codex_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "SET NULL",
+          "match": "NONE"
+        },
+        {
+          "id": 4,
           "sequence": 0,
           "table": "projects",
           "from": "project_id",
@@ -3993,7 +4010,7 @@
         }
       ],
       "uniqueConstraints": [],
-      "createSql": "CREATE TABLE events ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL DEFAULT '', note TEXT, detail TEXT, ordinal TEXT NOT NULL DEFAULT 'a0', primary_codex_id TEXT REFERENCES codex_entries(id) ON DELETE SET NULL, location_codex_id TEXT REFERENCES codex_entries(id) ON DELETE SET NULL, start_time INTEGER, end_time INTEGER, start_minute INTEGER, end_minute INTEGER, start_granularity TEXT NOT NULL DEFAULT 'none' CHECK(start_granularity IN ('none','season','year','month','day','time')), end_granularity TEXT NOT NULL DEFAULT 'none' CHECK(end_granularity IN ('none','season','year','month','day','time')), precision TEXT NOT NULL DEFAULT 'exact' CHECK(precision IN ('exact','approx','unknown')), kind TEXT NOT NULL DEFAULT 'generic' CHECK(kind IN ('generic','birth','death')), secret INTEGER NOT NULL DEFAULT 0, reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), version INTEGER NOT NULL DEFAULT 0 , lane_group TEXT)"
+      "createSql": "CREATE TABLE events ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL DEFAULT '', note TEXT, detail TEXT, ordinal TEXT NOT NULL DEFAULT 'a0', primary_codex_id TEXT REFERENCES codex_entries(id) ON DELETE SET NULL, location_codex_id TEXT REFERENCES codex_entries(id) ON DELETE SET NULL, start_time INTEGER, end_time INTEGER, start_minute INTEGER, end_minute INTEGER, start_granularity TEXT NOT NULL DEFAULT 'none' CHECK(start_granularity IN ('none','season','year','month','day','time')), end_granularity TEXT NOT NULL DEFAULT 'none' CHECK(end_granularity IN ('none','season','year','month','day','time')), precision TEXT NOT NULL DEFAULT 'exact' CHECK(precision IN ('exact','approx','unknown')), kind TEXT NOT NULL DEFAULT 'generic' CHECK(kind IN ('generic','birth','death')), secret INTEGER NOT NULL DEFAULT 0, reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL, author_reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), version INTEGER NOT NULL DEFAULT 0 , lane_group TEXT)"
     },
     "foreshadow_codex_links": {
       "kind": "table",

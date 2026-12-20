@@ -47,6 +47,7 @@ export function chronicleRevealMarks(
   events: Iterable<{
     readonly id: string;
     readonly revealSceneId: string | null;
+    readonly authorRevealSceneId?: string | null;
   }>,
   read: () => ChronicleRevealView,
 ): (eventId: string) => { revealScene?: ChronicleRevealMark } {
@@ -54,11 +55,13 @@ export function chronicleRevealMarks(
   let view: ChronicleRevealView | undefined;
   let titles: Map<string, string> | undefined;
   for (const event of events) {
-    if (event.revealSceneId == null || event.revealSceneId === "") continue;
+    // 作者の欄があればそれを使い、無ければ旧欄を使う（値が入るまでは旧欄と同じ結果）。
+    const sceneId = event.authorRevealSceneId || event.revealSceneId;
+    if (sceneId == null || sceneId === "") continue;
     view ??= read();
     titles ??= new Map(view.nodes.map((n) => [n.id, n.title] as const));
     const mark = markChronicleRevealScene(
-      event.revealSceneId,
+      sceneId,
       view.currentSceneId,
       view.readingOrder,
       titles,

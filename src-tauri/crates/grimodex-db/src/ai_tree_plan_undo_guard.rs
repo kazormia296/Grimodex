@@ -131,6 +131,7 @@ pub(super) const ADDED_CONTENT_SQL: &str = "
     UNION ALL SELECT 'plot scene link' FROM plot_thread_scene_links WHERE node_id IN created
     UNION ALL SELECT 'plot branch' FROM plot_thread_branches WHERE at_node_id IN created
     UNION ALL SELECT 'reveal scene link' FROM events WHERE reveal_scene_id IN created
+    UNION ALL SELECT 'author reveal scene link' FROM events WHERE author_reveal_scene_id IN created
     UNION ALL SELECT 'chronicle scene link' FROM scene_events WHERE scene_id IN created
     UNION ALL SELECT 'manual revision' FROM content_versions
         WHERE entity_id IN created AND entity_type IN ('scene', 'note') AND snapshot_type = 'manual'

@@ -1557,6 +1557,11 @@ export const events = sqliteTable(
     revealSceneId: text("reveal_scene_id").references(() => treeNodes.id, {
       onDelete: "set null",
     }),
+    // 作者が決める読者への開示の場面（人の画面だけが書く。問 480・485）。
+    authorRevealSceneId: text("author_reveal_scene_id").references(
+      () => treeNodes.id,
+      { onDelete: "set null" },
+    ),
     createdAt: text("created_at").notNull().$defaultFn(nowInstantString),
     updatedAt: text("updated_at").notNull().$defaultFn(nowInstantString),
     /** Aggregate optimistic-lock version for the event row and participants. */

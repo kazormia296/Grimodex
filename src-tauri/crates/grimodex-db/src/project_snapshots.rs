@@ -4256,6 +4256,43 @@ mod tests {
     }
 
     #[test]
+    fn body_restore_clears_an_author_reveal_scene_missing_from_the_snapshot() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO events (id, project_id, title, author_reveal_scene_id)
+                 VALUES ('e1', 'p1', 'Event', 't1')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        // 出来事は DB から採取されるが、木の写しには参照先の t1 がない。
+        let mut snapshot = empty_snapshot("s-author");
+        snapshot.tree_rows.clear();
+        create_project_snapshot(&db, snapshot)?;
+        let scopes = vec![RestoreScope::Body];
+        let preview =
+            project_snapshot_restore_context(&db, "p1".into(), "s-author".into(), scopes.clone())?;
+        let payload = canonical_restore_payload(&db, "restore-author", "s-author", scopes);
+        let restored = apply_project_snapshot_restore(&db, payload)?;
+        assert_eq!(restored.dropped, preview.loss_notices);
+        assert!(restored.dropped.contains(&LossNotice {
+            kind: "event_reveal_scene".into(),
+            count: 1,
+        }));
+        db.with_conn(|conn| {
+            let scene: Option<String> = conn.query_row(
+                "SELECT author_reveal_scene_id FROM events WHERE id = 'e1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(scene, None);
+            assert!(!conn.prepare("PRAGMA foreign_key_check(events)")?.exists([])?);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn body_restore_assigns_scene_event_a_fresh_incarnation() {
         let db = fixture();
         db.with_conn(|conn| {
