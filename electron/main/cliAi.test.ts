@@ -3644,8 +3644,14 @@ describe("createNodeCliProcessRunner", () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     controller.abort();
     const result = await running;
-    expect(result.exitCode).toBeNull();
-    expect(result.signal).toBe("SIGTERM");
+    if (process.platform === "win32") {
+      // Windows は taskkill /F で木ごと強制終了するため、signal は立たず、終了コードは 0 以外になる。
+      // 子の script は自分では終わらないので、0 で終わったなら止まっていないことになる。
+      expect(result.exitCode !== 0 || result.signal !== null).toBe(true);
+    } else {
+      expect(result.exitCode).toBeNull();
+      expect(result.signal).toBe("SIGTERM");
+    }
     runner.disposeAll?.();
   }, 10_000);
 
