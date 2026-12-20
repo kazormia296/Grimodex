@@ -1,4 +1,5 @@
 import type * as chatApi from "@/features/chat/chatApi";
+import { cliFailureText } from "@/features/chat/cliFailureText";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { ToolResult } from "@/features/chat/agent/agentTypes";
 import { SOURCE_CHAT_MESSAGE_TOOLS } from "@/features/chat/agent/sourceChatMessageTools";
@@ -232,7 +233,7 @@ export function createAssistantRowReservation(deps: {
       if (error instanceof ChatTurnPersistenceError) return;
       const saved = await settle(
         model,
-        { runtime_error: failure },
+        { runtime_error: cliFailureText(failure) ?? failure },
         deps.resume?.persistUnreservedFailure?.(),
       );
       if (agentRun) {

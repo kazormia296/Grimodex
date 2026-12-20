@@ -365,6 +365,7 @@ vi.mock("@/features/semantic-search/api", () => ({
 import * as chatApi from "./chatApi";
 import * as aiApi from "./api";
 import * as codexAppApi from "./codexAppApi";
+import { cliFailureCases } from "./cliFailure.testSupport";
 import type { ChatMessageResult, StreamCallbacks } from "./chatApi";
 import * as contextBuilder from "./contextBuilder";
 import {
@@ -9369,6 +9370,85 @@ describe("useChatStore", () => {
       const { error, isStreaming } = useChatStore.getState();
       expect(error).toBe("API error");
       expect(isStreaming).toBe(false);
+    });
+
+    it.each(cliFailureCases)(
+      "CLI の起動時の表示: %s %s",
+      async (locale, message, expected, kind, model) => {
+        const { changeUiLanguage } = await import("@/lib/i18n");
+        const cliApi = await import("./cliApi");
+        const previous = useAiSettingsStore.getState().settings;
+        const send = vi
+          .spyOn(cliApi, "sendCliChatStream")
+          .mockImplementation(async (_payload, _context, callbacks) => {
+            vi.useFakeTimers();
+            callbacks.onError(message);
+            return () => {};
+          });
+        onTestFinished(async () => {
+          vi.useRealTimers();
+          send.mockRestore();
+          useAiSettingsStore.setState({ settings: previous });
+          await changeUiLanguage("ja");
+        });
+        await changeUiLanguage(locale);
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "cli",
+            model,
+            cli: { kind, binaryPath: `/opt/${kind}`, model },
+          },
+        });
+        useChatStore.setState({ agentMode: false, ragEnabled: false });
+        vi.mocked(toast.error).mockClear();
+        vi.mocked(toast.warning).mockClear();
+        await useChatStore.getState().sendMessage("テスト");
+        expect(send).toHaveBeenCalledOnce();
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith(expected);
+        expect(toast.warning).not.toHaveBeenCalled();
+        expect(useChatStore.getState().error).toBe(expected);
+        expect(useChatStore.getState().isStreaming).toBe(false);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(send).toHaveBeenCalledOnce();
+        const { chatFailure } =
+          await import("@/application/chat/chatStoreSupport");
+        expect(chatFailure(new Error(message))).toEqual({
+          msg: message,
+          fixed: expected,
+          kind: null,
+        });
+      },
+    );
+
+    it("codex の自動選択時の表示", async () => {
+      const [, message, expected] = cliFailureCases[0];
+      await import("./cliApi");
+      const previous = useAiSettingsStore.getState().settings;
+      onTestFinished(() => useAiSettingsStore.setState({ settings: previous }));
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "cli",
+          model: "gpt-5",
+          cli: {
+            kind: "codex",
+            binaryPath: "/opt/codex",
+            model: "gpt-5",
+            codexTransport: "auto",
+          },
+        },
+      });
+      useChatStore.setState({ agentMode: false, ragEnabled: false });
+      mockSendCodexAppTurn.mockImplementationOnce(async (_, callbacks) => {
+        callbacks.onFallback?.();
+        callbacks.onError(message);
+        return () => {};
+      });
+      vi.mocked(toast.error).mockClear();
+      await useChatStore.getState().sendMessage("テスト");
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(expected);
+      expect(useChatStore.getState().error).toBe(expected);
     });
 
     it("toasts the reason of the profile activation's AI terminal, keeping the raw code in the store (DA-2 D-10 (a))", async () => {

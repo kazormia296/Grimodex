@@ -1,24 +1,33 @@
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import {
   chmod,
   lstat,
   mkdir,
   open,
+  readlink,
+  realpath,
   rename,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-const MAX_AUTH_JSON_BYTES = 4 * 1024 * 1024;
+import { isWithinDir } from "../fsScope.js";
+
+const MAX_AUTH_JSON_BYTES = 1024 * 1024;
+const NOT_ISOLATED_MESSAGE =
+  "Grimodex Codex home must be isolated from the user home";
+const MAX_PATH_HOPS = 40;
 const PRIVATE_DIRECTORY_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 
 export const GRIMODEX_CODEX_CONFIG = `approval_policy = "never"
 sandbox_mode = "read-only"
 web_search = "disabled"
+project_doc_max_bytes = 0
 
 [features]
 apps = false
@@ -112,9 +121,102 @@ export function resolveUserCodexHome(
   return configured ? path.resolve(configured) : path.join(homeDir, ".codex");
 }
 
+export function isolatedCodexHome(baseDir: string): string {
+  return path.join(baseDir, "codex-app-server");
+}
+
+interface Place {
+  physical: string;
+  chain: string[];
+  identity: string | null;
+}
+
+function errorCode(cause: unknown): unknown {
+  return typeof cause === "object" && cause !== null && "code" in cause
+    ? cause.code
+    : undefined;
+}
+
+function identityOf(info: BigIntStats): string | null {
+  return info.ino === 0n ? null : `${info.dev}:${info.ino}`;
+}
+
+async function statIfPresent(candidate: string): Promise<BigIntStats | null> {
+  try {
+    return await stat(candidate, { bigint: true });
+  } catch (cause) {
+    const code = errorCode(cause);
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw cause;
+  }
+}
+
+async function danglingTarget(candidate: string): Promise<string | null> {
+  const info = await lstat(candidate).catch((cause: unknown) => {
+    const code = errorCode(cause);
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw cause;
+  });
+  if (info === null || !info.isSymbolicLink()) return null;
+  return path.resolve(path.dirname(candidate), await readlink(candidate));
+}
+
+async function locate(candidate: string, hops = 0): Promise<Place> {
+  let existing = candidate;
+  let info = await statIfPresent(existing);
+  while (info === null) {
+    const target = await danglingTarget(existing);
+    if (target !== null) {
+      if (hops >= MAX_PATH_HOPS) throw new Error(NOT_ISOLATED_MESSAGE);
+      return locate(
+        path.join(target, path.relative(existing, candidate)),
+        hops + 1,
+      );
+    }
+    const parent = path.dirname(existing);
+    if (parent === existing) throw new Error(NOT_ISOLATED_MESSAGE);
+    existing = parent;
+    info = await statIfPresent(existing);
+  }
+  const real = await realpath(existing);
+  const chain: string[] = [];
+  for (let dir = real; ; dir = path.dirname(dir)) {
+    const key = identityOf(await stat(dir, { bigint: true }));
+    if (key !== null) chain.push(key);
+    if (path.dirname(dir) === dir) break;
+  }
+  const tail = path.relative(existing, candidate);
+  return {
+    physical: path.join(real, tail),
+    chain,
+    identity: tail === "" ? identityOf(info) : null,
+  };
+}
+
+function sameOrInside(inner: Place, outer: Place): boolean {
+  return (
+    isWithinDir(outer.physical, inner.physical) ||
+    (outer.identity !== null && inner.chain.includes(outer.identity))
+  );
+}
+
+export async function overlapsUserCodexHome(
+  userCodexHome: string,
+  candidate: string,
+): Promise<boolean> {
+  const [user, target] = await Promise.all([
+    locate(path.resolve(userCodexHome)),
+    locate(path.resolve(candidate)),
+  ]);
+  return sameOrInside(target, user) || sameOrInside(user, target);
+}
+
+const preparations = new Map<string, Promise<string>>();
+
 export interface PrepareIsolatedCodexHomeOptions {
   codexHomeDir: string;
   sourceCodexHomeDir?: string;
+  maxAuthJsonBytes?: number;
 }
 
 /**
@@ -131,9 +233,31 @@ export async function prepareIsolatedCodexHome(
     "Source Codex home",
   );
   if (codexHomeDir === sourceCodexHomeDir) {
-    throw new Error("Grimodex Codex home must be isolated from the user home");
+    throw new Error(NOT_ISOLATED_MESSAGE);
   }
+  const maxAuthBytes = options.maxAuthJsonBytes ?? MAX_AUTH_JSON_BYTES;
 
+  const prepare = () =>
+    prepareHome(codexHomeDir, sourceCodexHomeDir, maxAuthBytes);
+  const previous = preparations.get(codexHomeDir) ?? Promise.resolve();
+  const current = previous.then(prepare, prepare);
+  preparations.set(codexHomeDir, current);
+  try {
+    return await current;
+  } finally {
+    if (preparations.get(codexHomeDir) === current)
+      preparations.delete(codexHomeDir);
+  }
+}
+
+async function prepareHome(
+  codexHomeDir: string,
+  sourceCodexHomeDir: string,
+  maxAuthBytes: number,
+) {
+  if (await overlapsUserCodexHome(sourceCodexHomeDir, codexHomeDir)) {
+    throw new Error(NOT_ISOLATED_MESSAGE);
+  }
   await mkdir(codexHomeDir, {
     recursive: true,
     mode: PRIVATE_DIRECTORY_MODE,
@@ -144,10 +268,17 @@ export async function prepareIsolatedCodexHome(
   }
   await chmod(codexHomeDir, PRIVATE_DIRECTORY_MODE);
 
-  await writePrivateFile(
-    path.join(codexHomeDir, "config.toml"),
-    GRIMODEX_CODEX_CONFIG,
-  );
+  const destinationConfig = path.join(codexHomeDir, "config.toml");
+  const [userConfig, home, config] = await Promise.all([
+    locate(path.join(sourceCodexHomeDir, "config.toml")),
+    locate(codexHomeDir),
+    locate(destinationConfig),
+  ]);
+  // 隔離先への symlink に加え、別のディレクトリにある hardlink も拒否する。
+  if (sameOrInside(userConfig, home) || sameOrInside(userConfig, config)) {
+    throw new Error(NOT_ISOLATED_MESSAGE);
+  }
+  await writePrivateFile(destinationConfig, GRIMODEX_CODEX_CONFIG);
 
   const sourceAuth = path.join(sourceCodexHomeDir, "auth.json");
   const destinationAuth = path.join(codexHomeDir, "auth.json");
@@ -162,7 +293,7 @@ export async function prepareIsolatedCodexHome(
   if (sourceInfo.isSymbolicLink() || !sourceInfo.isFile()) {
     throw new Error("User Codex auth.json is not a regular file");
   }
-  if (sourceInfo.size > MAX_AUTH_JSON_BYTES) {
+  if (sourceInfo.size > maxAuthBytes) {
     throw new Error("User Codex auth.json exceeds the size limit");
   }
   const sourceHandle = await open(
@@ -176,10 +307,10 @@ export async function prepareIsolatedCodexHome(
     if (!openedInfo.isFile()) {
       throw new Error("User Codex auth.json is not a regular file");
     }
-    if (openedInfo.size > MAX_AUTH_JSON_BYTES) {
+    if (openedInfo.size > maxAuthBytes) {
       throw new Error("User Codex auth.json exceeds the size limit");
     }
-    const buffer = Buffer.allocUnsafe(MAX_AUTH_JSON_BYTES + 1);
+    const buffer = Buffer.allocUnsafe(maxAuthBytes + 1);
     let offset = 0;
     while (offset < buffer.byteLength) {
       const { bytesRead } = await sourceHandle.read(
@@ -191,7 +322,7 @@ export async function prepareIsolatedCodexHome(
       if (bytesRead === 0) break;
       offset += bytesRead;
     }
-    if (offset > MAX_AUTH_JSON_BYTES) {
+    if (offset > maxAuthBytes) {
       throw new Error("User Codex auth.json exceeds the size limit");
     }
     auth = buffer.subarray(0, offset);
