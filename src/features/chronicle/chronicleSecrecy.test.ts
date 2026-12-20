@@ -51,6 +51,16 @@ describe("effectiveRevealSceneId", () => {
     ).toBe("s3");
   });
 
+  it("an author field alone, with the old field null, is the anchor", () => {
+    expect(
+      effectiveRevealSceneId(
+        { id: "e1", revealSceneId: null, authorRevealSceneId: "s1" },
+        [],
+        ORDER,
+      ),
+    ).toBe("s1");
+  });
+
   it("auto-derives the reading-order-min stamped scene (not insert order)", () => {
     const e = { id: "e1", revealSceneId: null };
     // inserted s3 first, then s1 — reading-order min is s1.

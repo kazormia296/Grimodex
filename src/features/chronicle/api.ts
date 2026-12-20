@@ -39,7 +39,7 @@ import { EventVersionConflictError } from "./eventOcc";
 import { ProjectCalendarVersionConflictError } from "./calendarOcc";
 import {
   agentCreateEvent,
-  agentUpdateEvent,
+  humanUpdateEvent,
   agentDeleteEvent,
   agentLinkSceneEvent,
   agentLinkSceneEventsBatch,
@@ -197,7 +197,7 @@ export async function updateEvent(
   if (!current) return null;
   const baseVersion = opts?.baseVersion ?? current.version;
   try {
-    await agentUpdateEvent(
+    await humanUpdateEvent(
       { eventId: id, baseVersion, ...patch },
       manualApiWriteOpts(projectId),
     );

@@ -141,6 +141,25 @@ fn the_author_edit_sets_and_clears_the_scene_and_refuses_another_project() {
 }
 
 #[test]
+fn the_author_edit_refuses_a_scene_that_is_already_archived() {
+    let db = test_db();
+    insert_scene(&db, "scene-a", PROJECT);
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE tree_nodes SET archived_at = '2026-12-21T00:00:00.000Z' WHERE id = 'scene-a'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 候補を表示してから保存するまでにアーカイブされた場面を、作者の欄へ新規に入れない。
+    let set = update_body(1, json!({"authorRevealSceneId": "scene-a"}));
+    assert!(agent_event_update_with_authority_impl(&db, set, human_context("archived")).is_err());
+    assert_eq!(author_scene(&db), None);
+}
+
+#[test]
 fn a_null_author_reveal_input_leaves_the_human_selection_unchanged() {
     let db = test_db();
     insert_scene(&db, "scene-a", PROJECT);
@@ -440,6 +459,7 @@ src-tauri/crates/grimodex-db/src/agent_writes.rs:if let Some(ref requested) = pa
 src-tauri/crates/grimodex-db/src/agent_writes.rs:sets.push("@ = NULL".to_string());
 src-tauri/crates/grimodex-db/src/agent_writes.rs:sets.push(format!("@ = ?{param_idx}"));
 src-tauri/crates/grimodex-db/src/agent_writes.rs:if let Some(scene_id) = payload.@.as_deref() {
+src-tauri/crates/grimodex-db/src/agent_writes.rs:.@
 src-tauri/crates/grimodex-db/src/agent_writes.rs:ensure_author_reveal_request_allowed(author_route, payload.@.as_deref())?;
 src-tauri/crates/grimodex-db/src/agent_writes.rs:let author_only = payload.@.is_some()
 src-tauri/crates/grimodex-db/src/agent_writes.rs:@: None,

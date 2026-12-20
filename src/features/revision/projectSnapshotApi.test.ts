@@ -1153,6 +1153,89 @@ describe("projectSnapshotApi", () => {
     expect(idx("events")).toBeLessThan(idx("event_relations"));
   });
 
+  it("body restore of a structured snapshot made before the author column does not add the author key to the event plan", async () => {
+    const { invoke } = await import("@/lib/tauri");
+    const now = new Date().toISOString();
+    type Rows<T> = { rows: T[] };
+    const run = (sql: string, params: (string | number | null)[] = []) =>
+      invoke("db_execute", { sql, params, method: "run" });
+    const all = <T>(sql: string, params: (string | number | null)[] = []) =>
+      invoke("db_execute", { sql, params, method: "all" }) as Promise<Rows<T>>;
+
+    await run(`CREATE TABLE IF NOT EXISTS events (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      title TEXT NOT NULL DEFAULT '',
+      note TEXT,
+      ordinal TEXT NOT NULL DEFAULT 'a0',
+      primary_codex_id TEXT,
+      location_codex_id TEXT,
+      start_time INTEGER,
+      end_time INTEGER,
+      precision TEXT NOT NULL DEFAULT 'exact',
+      kind TEXT NOT NULL DEFAULT 'generic',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`);
+    const cols = await all<{ name: string }>(
+      "SELECT name FROM pragma_table_info('events')",
+    );
+    if (!cols.rows.some((c) => c.name === "author_reveal_scene_id")) {
+      await run(
+        "ALTER TABLE events ADD COLUMN author_reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
+      );
+    }
+    await run("DELETE FROM scene_events");
+    await run("DELETE FROM events");
+    await seedScene('{"type":"doc","content":[]}', {
+      id: "s1",
+      sortOrder: "a0",
+    });
+    await run(
+      "INSERT INTO events (id, project_id, title, ordinal, precision, kind, created_at, updated_at, author_reveal_scene_id) VALUES (?,?,?,?,?,?,?,?,?)",
+      ["e-old", PROJECT_ID, "旧形式", "a0", "exact", "generic", now, now, "s1"],
+    );
+
+    const snap = await createProjectSnapshot({ name: "pre-author-column" });
+
+    // 作者の欄の追加より前に作った構造付きスナップショットを再現する：
+    // 復元の文脈の events 行から作者のキーを消す（保存済みの行にキーが無い）。
+    const original = snapshotNative.loadNativeProjectSnapshotRestoreContext;
+    vi.spyOn(
+      snapshotNative,
+      "loadNativeProjectSnapshotRestoreContext",
+    ).mockImplementation(async (...args) => {
+      const context = await original(...args);
+      for (const aux of context.auxRows) {
+        if (aux.scope !== "events") continue;
+        const payload = JSON.parse(aux.payloadJson) as {
+          rows: Array<Record<string, unknown>>;
+        };
+        expect(payload.rows.length).toBeGreaterThan(0);
+        for (const row of payload.rows) delete row.author_reveal_scene_id;
+        aux.payloadJson = JSON.stringify(payload);
+      }
+      return context;
+    });
+    // 計画を確かめたら apply は走らせない（ここで止める）。
+    const applySpy = vi
+      .spyOn(snapshotNative, "applyNativeProjectSnapshotRestore")
+      .mockRejectedValueOnce(new Error("stop after plan"));
+
+    await expect(
+      restoreProjectSnapshot(snap.id, "pre-author-column", {
+        scopes: new Set(["body", "codex"]),
+      }),
+    ).rejects.toThrow("stop after plan");
+
+    const inserts = applySpy.mock.calls[0]![0].inserts;
+    const eventInsert = inserts.find((insert) => insert.table === "events");
+    expect(eventInsert).toBeDefined();
+    expect(Object.hasOwn(eventInsert!.row, "author_reveal_scene_id")).toBe(
+      false,
+    );
+  });
+
   it("body+codex restore brings back Chronicle events, scene links, relations and calendar (regression)", async () => {
     const { invoke } = await import("@/lib/tauri");
     const { db } = await import("@/db/client");

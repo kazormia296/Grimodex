@@ -458,12 +458,34 @@ export interface AgentEventUpdateInput {
   kind?: EventKind;
   /** 読む順の開示アンカー（""=自動導出へ戻す・undefined=未指定で不変）。 */
   revealSceneId?: string | null;
-  /** 作者の開示の場面（""=解除・undefined=未指定で不変）。人の画面の経路だけが送る。 */
+}
+
+/**
+ * 人の画面の経路だけが送る入力。作者の開示の場面（""=解除・undefined=未指定で不変）を足す。
+ * AI の経路の型（AgentEventUpdateInput）には入れない（型の上でも渡せないようにする）。
+ */
+export interface HumanEventUpdateInput extends AgentEventUpdateInput {
   authorRevealSceneId?: string | null;
 }
 
-export async function agentUpdateEvent(
+/** AI の経路：作者の欄は型の上で渡せない。 */
+export function agentUpdateEvent(
   input: AgentEventUpdateInput,
+  opts?: TrackedWriteOpts,
+): Promise<AgentWriteResult> {
+  return writeEventUpdate(input, opts);
+}
+
+/** 人の画面の経路（作者の欄を含む）。 */
+export function humanUpdateEvent(
+  input: HumanEventUpdateInput,
+  opts?: TrackedWriteOpts,
+): Promise<AgentWriteResult> {
+  return writeEventUpdate(input, opts);
+}
+
+async function writeEventUpdate(
+  input: HumanEventUpdateInput,
   opts?: TrackedWriteOpts,
 ): Promise<AgentWriteResult> {
   const { eventId, baseVersion: suppliedBaseVersion, ...patch } = input;
@@ -638,13 +660,13 @@ export function uiCreateEvent(
 }
 
 export function uiUpdateEvent(
-  input: AgentEventUpdateInput,
+  input: HumanEventUpdateInput,
   options?: {
     suppressDocumentNotification?: boolean;
     preexistingDraft?: boolean;
   },
 ): Promise<AgentWriteResult> {
-  return agentUpdateEvent(input, {
+  return writeEventUpdate(input, {
     ...UI_WRITE_OPTS,
     requestId: crypto.randomUUID(),
     suppressDocumentNotification: options?.suppressDocumentNotification,

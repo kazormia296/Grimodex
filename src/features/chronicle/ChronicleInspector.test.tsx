@@ -685,10 +685,27 @@ describe("ChronicleInspector — 作者の開示場面", () => {
     expect(onPatch).toHaveBeenLastCalledWith({ authorRevealSceneId: "s2" });
     fireEvent.change(select, { target: { value: "" } });
     expect(onPatch).toHaveBeenLastCalledWith({ authorRevealSceneId: "" });
-    // 旧欄の選択は、作者の欄の patch を送らない。
-    expect(onPatch).not.toHaveBeenCalledWith(
-      expect.objectContaining({ revealSceneId: expect.anything() }),
-    );
+    // 作者の欄の選択は、旧欄の鍵を送らない。
+    for (const [patch] of onPatch.mock.calls) {
+      expect(Object.hasOwn(patch as object, "revealSceneId")).toBe(false);
+    }
+  });
+
+  it("旧欄を変えた時、patch に作者の欄の鍵を含めない", () => {
+    const onPatch = vi.fn();
+    const { getByLabelText } = renderInspector({
+      event: ev({ revealSceneId: null, authorRevealSceneId: "s2" }),
+      scenes: [{ id: "s2", title: "第二章" }],
+      authorRevealScenes: [{ id: "s2", title: "第二章" }],
+      onPatch,
+    });
+    fireEvent.change(getByLabelText("開示シーン"), {
+      target: { value: "s2" },
+    });
+    expect(onPatch).toHaveBeenCalledTimes(1);
+    const [patch] = onPatch.mock.calls[0]!;
+    expect(patch).toEqual({ revealSceneId: "s2" });
+    expect(Object.hasOwn(patch as object, "authorRevealSceneId")).toBe(false);
   });
 
   it("候補はゴミ箱の外の場面（authorRevealScenes）だけで、旧欄の候補（scenes）は別に保つ", () => {
