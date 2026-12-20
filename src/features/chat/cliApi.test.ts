@@ -243,6 +243,38 @@ describe("chat/cliApi", () => {
     },
   );
 
+  it.each([
+    ["codex", "CLI_CODEX_SETTINGS_UNSUPPORTED"],
+    ["codex", "CLI_CODEX_SIGN_IN_REQUIRED"],
+    ["codex", "CLI_CODEX_FEATURES_UNVERIFIED"],
+    ["claude", "CLI_CLAUDE_MANAGED_MCP"],
+    ["opencode", "CLI_OPENCODE_UNSUPPORTED"],
+  ] as const)(
+    "%s の起動時の識別子 %s を監査に記録する",
+    async (cli, message) => {
+      const onError = vi.fn();
+      const stream = await startCliChatStream(
+        { cli, prompt: "hello" },
+        auditContext,
+        {
+          onTextDelta: vi.fn(),
+          onThinkingDelta: vi.fn(),
+          onDone: vi.fn(),
+          onError,
+        },
+      );
+      emit("cli:stream-error", { message });
+      await expect(stream.result).resolves.toMatchObject({
+        status: "failed",
+        message,
+      });
+      expect(onError).toHaveBeenCalledExactlyOnceWith(message);
+      expect(
+        vi.mocked(auditApi.failAiAuditExecution).mock.calls[0]?.[1],
+      ).toMatchObject({ error: { name: "CliRuntimeError", message } });
+    },
+  );
+
   it("invoke rejectもonErrorへ渡す", async () => {
     invokeMock.mockRejectedValueOnce(new Error("spawn failed"));
     const onError = vi.fn();
