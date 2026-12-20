@@ -4807,3 +4807,43 @@ mod tests {
         assert_eq!(write_rejected, read_hidden);
     }
 }
+
+#[cfg(test)]
+mod author_reveal_ai_output_tests {
+    use super::reveal_scene_context;
+
+    #[test]
+    fn ai_output_judges_an_author_scene_after_the_current_scene_as_not_revealed() {
+        let conn = crate::db::tests::make_simple_db();
+        conn.execute_batch(
+            "INSERT INTO projects (id, title) VALUES ('p1', 'P');
+             INSERT INTO tree_nodes (id, project_id, node_type, title, status, parent_id, sort_order)
+               VALUES ('s1', 'p1', 'scene', 'S1', 'draft', NULL, 1),
+                      ('s2', 'p1', 'scene', 'S2', 'draft', NULL, 2);
+             INSERT INTO events (id, project_id, title, reveal_scene_id, author_reveal_scene_id, created_at, updated_at)
+               VALUES ('e-author', 'p1', 'A', NULL, 's2', '', ''),
+                      ('e-old', 'p1', 'O', 's1', NULL, '', ''),
+                      ('e-both', 'p1', 'B', 's1', 's2', '', ''),
+                      ('e-none', 'p1', 'N', NULL, NULL, '', '');",
+        )
+        .unwrap();
+
+        // 現在の場面は s1。作者の欄の場面 s2 は、まだ読者に開示されていない。
+        let ctx = reveal_scene_context(&conn, "p1", Some("s1")).unwrap();
+        assert!(!ctx.scene_id_outside_reading_order);
+
+        let author = ctx.by_event_id.get("e-author").expect("作者の欄の印");
+        assert_eq!(author.id, "s2");
+        assert_eq!(author.revealed_to_reader, Some(false));
+
+        let both = ctx.by_event_id.get("e-both").expect("両方ある出来事の印");
+        assert_eq!(both.id, "s2", "作者の欄が旧欄より優先される");
+        assert_eq!(both.revealed_to_reader, Some(false));
+
+        let old = ctx.by_event_id.get("e-old").expect("旧欄だけの印");
+        assert_eq!(old.id, "s1");
+        assert_eq!(old.revealed_to_reader, Some(true));
+
+        assert!(!ctx.by_event_id.contains_key("e-none"), "どちらも無ければ印は無い");
+    }
+}

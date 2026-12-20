@@ -2196,6 +2196,7 @@ pub struct ChronicleEventRow {
     pub precision: String,
     pub kind: String,
     pub version: i64,
+    /// 開示の場面。作者の欄があればそれ、無ければ旧欄（一覧の SQL で決める）。
     #[serde(skip_serializing)]
     pub reveal_scene_id: Option<String>,
 }
@@ -2276,7 +2277,7 @@ pub fn chronicle_list_events(
         "SELECT id, title, note, ordinal, primary_codex_id, location_codex_id,
                 start_time, end_time, start_minute, end_minute,
                 start_granularity, end_granularity, precision, kind, version,
-                reveal_scene_id
+                COALESCE(NULLIF(author_reveal_scene_id, ''), NULLIF(reveal_scene_id, ''))
          FROM events WHERE project_id = ?1
          ORDER BY ordinal ASC, id ASC",
     )?;
@@ -2410,14 +2411,16 @@ pub fn chronicle_scene_titles(
     Ok(rows.into_iter().collect())
 }
 
-/// プロジェクト内イベントの id と開示場面 id を返す。
+/// プロジェクト内イベントの id と開示場面 id を返す。作者の欄があればそれ、無ければ旧欄。
 pub fn chronicle_event_reveal_scene_ids(
     conn: &Connection,
     project_id: &str,
 ) -> Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
-        "SELECT id, reveal_scene_id FROM events
-         WHERE project_id = ?1 AND reveal_scene_id IS NOT NULL AND reveal_scene_id <> ''",
+        "SELECT id, COALESCE(NULLIF(author_reveal_scene_id, ''), NULLIF(reveal_scene_id, '')) AS scene
+         FROM events
+         WHERE project_id = ?1
+           AND COALESCE(NULLIF(author_reveal_scene_id, ''), NULLIF(reveal_scene_id, '')) IS NOT NULL",
     )?;
     let rows = stmt
         .query_map(params![project_id], |row| {
@@ -4157,6 +4160,49 @@ pub(crate) mod tests {
             row.get(0)
         })
         .expect("table count")
+    }
+
+    fn insert_reveal_event(conn: &Connection, id: &str, old: Option<&str>, author: Option<&str>) {
+        conn.execute(
+            "INSERT INTO events (id, project_id, title, reveal_scene_id, author_reveal_scene_id, created_at, updated_at)
+             VALUES (?1, 'p1', ?1, ?2, ?3, '', '')",
+            params![id, old, author],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn chronicle_reveal_scene_prefers_the_author_field_then_the_old_field() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        insert_scene(&conn, "s1", "p1", "S1", "draft");
+        insert_scene(&conn, "s2", "p1", "S2", "draft");
+        insert_reveal_event(&conn, "old-only", Some("s1"), None);
+        insert_reveal_event(&conn, "author-only", None, Some("s2"));
+        insert_reveal_event(&conn, "both", Some("s1"), Some("s2"));
+        insert_reveal_event(&conn, "empty-author", Some("s1"), Some(""));
+        insert_reveal_event(&conn, "neither", None, None);
+
+        let mut ids = chronicle_event_reveal_scene_ids(&conn, "p1").unwrap();
+        ids.sort();
+        let expected: Vec<(String, String)> = [
+            ("author-only", "s2"),
+            ("both", "s2"),
+            ("empty-author", "s1"),
+            ("old-only", "s1"),
+        ]
+        .iter()
+        .map(|(e, s)| (e.to_string(), s.to_string()))
+        .collect();
+        assert_eq!(ids, expected);
+
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        let of = |id: &str| rows.iter().find(|r| r.id == id).unwrap().reveal_scene_id.clone();
+        assert_eq!(of("old-only").as_deref(), Some("s1"));
+        assert_eq!(of("author-only").as_deref(), Some("s2"));
+        assert_eq!(of("both").as_deref(), Some("s2"));
+        assert_eq!(of("empty-author").as_deref(), Some("s1"));
+        assert_eq!(of("neither"), None);
     }
 
     #[test]
