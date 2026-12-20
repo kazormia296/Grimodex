@@ -2941,6 +2941,11 @@
     "searchResultCount_other": "{{count}} results found"
   },
   "grid": {
+    "beatDraftConflict": {
+      "message": "Couldn't save this beat. Review your draft. You can copy any text you need before discarding it.",
+      "retry": "Try saving again",
+      "discard": "Discard only this draft"
+    },
     "empty": "No chapters yet. Use \"Add Chapter\" to get started.",
     "header": {
       "chapterCount": "{{count}} chapter(s)",
@@ -6960,7 +6965,15 @@
       "showMore": "Show more",
       "noteSameName": "Attention items are counted again when a name or alias changes, or when an entry is created or deleted, and at similar times. Changes to the body text alone do not change them.",
       "noteAliasConflict": "This count is worked out differently from the “alias conflict” count, so the two may not match.",
-      "noteDecisionReset": "If the number of items that share a name or alias goes up or down, the decision no longer applies and the item goes back to waiting for review."
+      "noteDecisionReset": "If the number of items that share a name or alias goes up or down, the decision no longer applies and the item goes back to waiting for review.",
+      "snoozeButton": "Check later",
+      "confirmButton": "Checked",
+      "dismissButton": "No problem",
+      "reopenButton": "Check again",
+      "snoozeWeek": "1 week",
+      "snoozeMonth": "1 month",
+      "decisionRefused": "The decision could not be recorded. Reopen the list and try again.",
+      "decisionStale": "This item changed in the meantime. The list has been reloaded."
     }
   },
   "workLayer": {

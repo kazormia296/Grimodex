@@ -9,13 +9,17 @@ import type {
 import enLocale from "@/locales/en.json";
 import jaLocale from "@/locales/ja.json";
 
-const { listMock, surfacesMock } = vi.hoisted(() => ({
+const { listMock, surfacesMock, decideMock } = vi.hoisted(() => ({
   listMock: vi.fn(),
   surfacesMock: vi.fn(),
+  decideMock: vi.fn(),
 }));
 
 vi.mock("@/application/narrative-extraction/structureHealthList", () => ({
   readStructureHealthListPage: listMock,
+}));
+vi.mock("@/application/narrative-extraction/structureHealthDecision", () => ({
+  recordStructureHealthDecision: decideMock,
 }));
 vi.mock("./structureHealthSurfaces", () => ({
   readEntrySurfaceRows: surfacesMock,
@@ -60,6 +64,10 @@ function finding(
   };
 }
 
+/** 「もっと見る」の名前（日本語・英語のどちらでも当たる）。判断のボタンと区別するために使う。 */
+const isShowMore = (name: string) =>
+  either((texts) => texts.showMore).includes(name);
+
 function view(
   patch: Partial<StructureHealthListView> = {},
 ): StructureHealthListView {
@@ -91,6 +99,7 @@ function renderList() {
     <StructureHealthFindingsList
       projectId="project-1"
       nothingToInspect={false}
+      restricted={false}
     />,
   );
 }
@@ -99,6 +108,7 @@ describe("StructureHealthFindingsList", () => {
   beforeEach(() => {
     listMock.mockReset().mockResolvedValue(view());
     surfacesMock.mockReset().mockResolvedValue([]);
+    decideMock.mockReset();
   });
 
   it("orders named rows by their heading", async () => {
@@ -233,7 +243,7 @@ describe("StructureHealthFindingsList", () => {
     ]);
     renderList();
 
-    const button = await screen.findByRole("button");
+    const button = await screen.findByRole("button", { name: isShowMore });
     await userEvent.click(button);
     expect(button).toBeDisabled();
     await userEvent.click(button);
@@ -253,7 +263,7 @@ describe("StructureHealthFindingsList", () => {
     const rows = screen.getAllByTestId("structure-health-finding-row");
     expect(rows[0]).toHaveTextContent("Alpha");
     expect(rows[1]).toHaveTextContent("Zulu");
-    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("button", { name: isShowMore })).toBeNull();
     expect(surfacesMock).toHaveBeenCalledExactlyOnceWith("project-1");
   });
 
@@ -282,7 +292,7 @@ describe("StructureHealthFindingsList", () => {
     ]);
     renderList();
 
-    const button = await screen.findByRole("button");
+    const button = await screen.findByRole("button", { name: isShowMore });
     await userEvent.click(button);
 
     await waitFor(() => expect(listMock).toHaveBeenCalledTimes(3));
@@ -307,7 +317,7 @@ describe("StructureHealthFindingsList", () => {
         ),
       ).toBe(true),
     );
-    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("button", { name: isShowMore })).toBeNull();
     expect(screen.getByTestId("structure-health-unchecked")).toHaveTextContent(
       "4",
     );
@@ -410,18 +420,25 @@ describe("StructureHealthFindingsList", () => {
     ).toBeNull();
   });
 
-  it("has no decision buttons and shows the three bottom notes only with rows", async () => {
+  it("shows the open-state decision buttons on an attention row, and the three bottom notes only with rows", async () => {
     listMock.mockResolvedValue(
       view({ findings: [finding(["missing-entry"])], nextCursor: "next" }),
     );
     const populated = renderList();
     await screen.findByTestId("structure-health-finding-row");
-    expect(screen.getAllByRole("button")).toHaveLength(1);
-    expect(
-      screen.queryByRole("button", {
-        name: /あとで確認|確認した|問題ない|もう一度確認する/u,
-      }),
-    ).toBeNull();
+    // 未判断の注意には三つの判断のボタン（5b）。「もっと見る」は別に一つだけ。
+    for (const pick of [
+      (texts: HealthTexts) => texts.snoozeButton,
+      (texts: HealthTexts) => texts.confirmButton,
+      (texts: HealthTexts) => texts.dismissButton,
+    ]) {
+      expect(
+        screen.getAllByRole("button", {
+          name: (name) => either(pick).includes(name),
+        }),
+      ).toHaveLength(1);
+    }
+    expect(screen.getAllByRole("button", { name: isShowMore })).toHaveLength(1);
     for (const note of [
       "noteSameName",
       "noteAliasConflict",
@@ -464,7 +481,9 @@ describe("StructureHealthFindingsList", () => {
       )
       .mockRejectedValueOnce(new Error("private finding data"));
     renderList();
-    await userEvent.click(await screen.findByRole("button"));
+    await userEvent.click(
+      await screen.findByRole("button", { name: isShowMore }),
+    );
 
     const alert = await screen.findByRole("alert");
     expect([
@@ -475,7 +494,7 @@ describe("StructureHealthFindingsList", () => {
     expect(screen.getAllByTestId("structure-health-finding-row")).toHaveLength(
       1,
     );
-    const button = screen.getByRole("button");
+    const button = screen.getByRole("button", { name: isShowMore });
     expect(button).toBeEnabled();
     await userEvent.click(button);
     expect(listMock).toHaveBeenLastCalledWith("project-1", "cursor-2");

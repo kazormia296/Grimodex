@@ -98,10 +98,23 @@ export function headingFor(
   return { kind: "named", name: entry.display };
 }
 
+/** 行と、その行の注意の位置（view.findings の添字）。判断の呼び出しの引数を引くためだけに使う。 */
+export interface StructureHealthRowEntry {
+  readonly row: StructureHealthRow;
+  readonly findingIndex: number;
+}
+
 export function buildRows(
   view: StructureHealthListView,
   index: SpellingIndex,
 ): StructureHealthRow[] {
+  return buildRowEntries(view, index).map((entry) => entry.row);
+}
+
+export function buildRowEntries(
+  view: StructureHealthListView,
+  index: SpellingIndex,
+): StructureHealthRowEntry[] {
   const rows = view.findings.flatMap((finding, inputOrder) => {
     if (finding.kind !== "ambiguous-identity") return [];
     const heading = headingFor(finding, view.relatedComplete, index);
@@ -128,7 +141,10 @@ export function buildRows(
       return headingOrder || left.inputOrder - right.inputOrder;
     });
   const countOnlyRows = rows.filter((item) => item.row.heading === null);
-  return [...namedRows, ...countOnlyRows].map((item) => item.row);
+  return [...namedRows, ...countOnlyRows].map((item) => ({
+    row: item.row,
+    findingIndex: item.inputOrder,
+  }));
 }
 
 function displaySpelling(text: string): string {

@@ -2934,6 +2934,11 @@
     "searchResultCount_other": "検索結果 {{count}}件"
   },
   "grid": {
+    "beatDraftConflict": {
+      "message": "このビートを保存できませんでした。書きかけを確認してください。取り消す前に、必要な文をコピーできます。",
+      "retry": "もう一度保存する",
+      "discard": "この書きかけだけ取り消す"
+    },
     "empty": "章がありません。「章を追加」から始めましょう。",
     "header": {
       "chapterCount": "{{count}} 章",
@@ -6858,7 +6863,15 @@
       "showMore": "もっと見る",
       "noteSameName": "注意は、名前・別名の変更や、項目の作成・削除などの時に数え直します。本文だけの変更では変わりません。",
       "noteAliasConflict": "「別名衝突」の数とは数え方が違うため、一致しないことがあります。",
-      "noteDecisionReset": "同じ名前・別名に当たる項目が増えたり減ったりすると、判断は外れて確認待ちに戻ります。"
+      "noteDecisionReset": "同じ名前・別名に当たる項目が増えたり減ったりすると、判断は外れて確認待ちに戻ります。",
+      "snoozeButton": "あとで確認",
+      "confirmButton": "確認した",
+      "dismissButton": "問題ない",
+      "reopenButton": "もう一度確認する",
+      "snoozeWeek": "1 週間",
+      "snoozeMonth": "1 か月",
+      "decisionRefused": "判断できませんでした。一覧を開き直して、もう一度お試しください。",
+      "decisionStale": "この注意は、いつの間にか変わっていました。一覧を読み直しました。"
     }
   },
   "workLayer": {

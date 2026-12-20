@@ -135,6 +135,16 @@ export default defineConfig(async ({ command, mode }) => {
       ],
     },
 
+    // JS の chunk と entry の hash を 7 文字にして、起動 JS の byte を減らす（CSS と画像は既定のまま）。
+    build: {
+      rolldownOptions: {
+        output: {
+          chunkFileNames: "assets/[name]-[hash:7].js",
+          entryFileNames: "assets/[name]-[hash:7].js",
+        },
+      },
+    },
+
     // Keep build errors visible and use the same renderer port as electron:dev.
     clearScreen: false,
     server: {
