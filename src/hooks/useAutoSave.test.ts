@@ -99,6 +99,26 @@ describe("createAutoSave", () => {
     expect(saveFn).not.toHaveBeenCalled();
   });
 
+  it("保持の予約は、後の打鍵で通常の予約に戻らず、前倒しは書かずに延期する", async () => {
+    const saveFn = vi.fn(async () => {});
+    const autoSave = createAutoSave(saveFn, 2000);
+    const unregister = registerAutoSaveForQuiesce(autoSave);
+
+    autoSave.schedule("keep");
+    autoSave.schedule();
+    expect(
+      autoSave.prepare(
+        () => true,
+        () => true,
+      ),
+    ).toBe("deferred");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(saveFn).not.toHaveBeenCalled();
+
+    autoSave.cancel();
+    unregister();
+  });
+
   it("rejects a new schedule while a destructive lifecycle lease is active", async () => {
     const saveFn = vi.fn().mockResolvedValue(undefined);
     const autoSave = createAutoSave(saveFn, 500);
@@ -753,6 +773,25 @@ describe("createAutoSave", () => {
       expect(saveFn).toHaveBeenCalledTimes(2);
       expect(saveFn).toHaveBeenLastCalledWith();
       expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+    });
+
+    it("前倒しの印が無い canSave 付き flush は、保存中に打っても延期の張り直しを短い間隔にする", async () => {
+      const saveFn = vi.fn(async () => {});
+      const autoSave = createAutoSave(saveFn, 2000);
+      saveFn.mockImplementationOnce(async () => {
+        autoSave.schedule(); // 保存中の打鍵
+        throw new SaveDeferredError();
+      });
+
+      autoSave.schedule();
+      await autoSave.flush({
+        editorStaysOpen: true,
+        canSaveBeforeInlineAi: () => true,
+      });
+      expect(saveFn).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(SAVE_DEFER_RETRY_MS);
+      expect(saveFn).toHaveBeenCalledTimes(2);
+      autoSave.cancel();
     });
   });
 
