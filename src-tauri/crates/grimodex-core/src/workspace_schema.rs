@@ -924,7 +924,7 @@ pub fn has_v56_checkpoint_invariants_without_author_column(
 
 /// 作者の開示の場面の列（events.author_reveal_scene_id）。版 56 の DB にも後から足す列なので、
 /// 版が 56 でも列が無ければ早道を外し、冪等な DDL（migrate の add_column_if_missing）で足す。
-fn has_author_reveal_scene_column(conn: &Connection) -> anyhow::Result<bool> {
+pub fn has_author_reveal_scene_column(conn: &Connection) -> anyhow::Result<bool> {
     Ok(table_columns(conn, "events")?
         .iter()
         .any(|column| column.name == "author_reveal_scene_id"))

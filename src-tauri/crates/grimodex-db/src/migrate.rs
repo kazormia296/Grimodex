@@ -2,7 +2,8 @@ use anyhow::Context;
 use grimodex_core::workspace_schema::{
     codex_fts_has_entry_id, has_current_schema_checkpoint_invariants, has_v53_common_invariants,
     has_v54_schema_checkpoint_invariants, has_v55_codex_fts, has_v55_schema_checkpoint_invariants,
-    has_v56_checkpoint_invariants_without_author_column, CODEX_FTS_DIRTY_TRIGGERS,
+    has_author_reveal_scene_column, has_v56_checkpoint_invariants_without_author_column,
+    CODEX_FTS_DIRTY_TRIGGERS,
     LEGACY_CODEX_FTS_TRIGGERS, STRUCTURE_HEALTH_V54_DDL,
 };
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
@@ -582,7 +583,8 @@ impl Database {
             || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
             || (current == 53 && has_v53_common_invariants(&conn)?)
             || (current == SCHEMA_VERSION
-                && has_v56_checkpoint_invariants_without_author_column(&conn)?)
+                && has_v56_checkpoint_invariants_without_author_column(&conn)?
+                && !has_author_reveal_scene_column(&conn)?)
         {
             // v56 で作者の開示場面の列だけが欠けた場合も、既存行を変える旧移行を通さない。
             let upgrade = conn.savepoint()?;
@@ -11193,6 +11195,36 @@ mod tests {
             drop(db);
             std::fs::remove_dir_all(path.parent().expect("test directory"))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_healthy_version_56_db_with_the_column_keeps_the_full_restore_preflight() -> anyhow::Result<()> {
+        // 列のある健全な版 56 は、復元の preflight（force_full）で従来どおり全移行を通る。
+        // 全移行だけが書く context_mode の補修で判別する。
+        let path = temp_database_path("author-reveal-v56-full");
+        let db = Database::new(&path)?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id) VALUES ('p');
+                 INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
+                 VALUES ('note', 'p', 'note', 'a0', NULL);",
+            )?;
+            Ok(())
+        })?;
+        db.migrate_for_restore_preflight()?;
+        db.with_conn(|conn| {
+            let mode: Option<String> = conn.query_row(
+                "SELECT context_mode FROM tree_nodes WHERE id = 'note'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(mode.as_deref(), Some("mentioned"));
+            Ok(())
+        })?;
+        drop(db);
+        std::fs::remove_dir_all(path.parent().expect("test directory"))?;
         Ok(())
     }
 
