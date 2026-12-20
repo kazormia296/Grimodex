@@ -630,7 +630,7 @@ function refuseSameResponseDone(
 ): MastraAgentToolBinding {
   return {
     ...binding,
-    execute: (args, ctx) => {
+    execute: async (args, ctx) => {
       if (refused.has(ctx.toolCallId)) throw new Error("SESSION_PLAN_REFUSED");
       return binding.execute(args, ctx);
     },
@@ -1072,7 +1072,7 @@ export function createMastraTurnOwner(
     credentials: { readonly settings: unknown; readonly apiKey: string },
     capabilities: Map<string, AgentWireCapabilityGrant>,
     announceSendAccepted: () => void,
-    sameResponseDone: Set<string>,
+    sameResponseDone: Set<string> | undefined,
   ): AgentSend => {
     return async (args: AgentWireArgs) => {
       assertActionLive(turn);
@@ -1095,14 +1095,17 @@ export function createMastraTurnOwner(
       const response = JSON.parse(raw) as AgentWireResponse;
       // D65: the whole response is known here, before any of its calls runs. A
       // `done` that shares the response with a proposal is refused; the proposal runs.
-      const responseCalls = response.blocks.flatMap((block) =>
-        block.type === "tool_use"
-          ? [{ name: block.name, args: block.input, id: block.id }]
-          : [],
-      );
-      for (const index of sameResponseDoneRefusals(responseCalls)) {
-        const call = responseCalls[index];
-        if (call) sameResponseDone.add(call.id);
+      // Only while the plan tools are open: with the flag closed this is not run.
+      if (sameResponseDone) {
+        const responseCalls = response.blocks.flatMap((block) =>
+          block.type === "tool_use"
+            ? [{ name: block.name, args: block.input, id: block.id }]
+            : [],
+        );
+        for (const index of sameResponseDoneRefusals(responseCalls)) {
+          const call = responseCalls[index];
+          if (call) sameResponseDone.add(call.id);
+        }
       }
       if (turn.assertCurrentMemoryRun) assertActionLive(turn);
       // An M run can change while the issuer reads policy for each tool. Keep
@@ -1652,8 +1655,8 @@ export function createMastraTurnOwner(
     // the request's other names plus these two, once each.
     if (planToolsOpen) {
       // The update's schema uses JSON Schema keys beyond the read subset type
-      // (`maxItems`, `additionalProperties`); the JSON sent is the whole schema. The
-      // shared type is not widened here (D19).
+      // (`maxItems`, `additionalProperties`). The shared type is not widened here
+      // (D19); whether every key reaches the model is not checked by this change.
       toolDefinitions.push(
         createSessionPlanReadDefinition(),
         createSessionPlanUpdateDefinition() as AgentReadToolDefinition,
@@ -2316,7 +2319,7 @@ export function createMastraTurnOwner(
               cacheDowngradeReason: prepared.cacheDowngradeReason,
             });
           },
-          sameResponseDone,
+          planToolsOpen ? sameResponseDone : undefined,
         ),
         audit: guardedSink(turn),
         assertSendAllowed: async ({ sendIndex }) => {

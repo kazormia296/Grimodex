@@ -8412,6 +8412,21 @@ describe("段 6 the session-plan tools: the flag, the presentation, the bindings
             input: PROPOSAL_ARGS,
           },
           { id: "call-read", name: "get_session_plan", input: {} },
+          {
+            id: "call-set",
+            name: "update_session_plan",
+            input: {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "in_progress",
+            },
+          },
+          {
+            id: "call-again",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
         ]),
         END_RESPONSE,
       ],
@@ -8431,9 +8446,15 @@ describe("段 6 the session-plan tools: the flag, the presentation, the bindings
     });
     await started.catch(() => undefined);
 
-    expect(observed.errors.map((error) => error.id)).toEqual(
-      expect.arrayContaining(["call-propose", "call-read"]),
-    );
+    // After the revocation: the read, the write and a new proposal are all refused,
+    // and no second question is delivered.
+    expect(observed.errors.map((error) => error.id)).toEqual([
+      "call-propose",
+      "call-read",
+      "call-set",
+      "call-again",
+    ]);
+    expect(questionDeliveries).toHaveLength(1);
     expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
       "read_plan",
       "record_task_link",
