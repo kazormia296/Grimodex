@@ -717,6 +717,19 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         .map((e) => ({ id: e.id, name: e.name })),
     [entries],
   );
+  // 作者の開示場面の候補。ゴミ箱の場面は選べない（既存の開示の候補は変えない）。
+  const authorRevealScenes = useMemo(() => {
+    const order = computeGlobalSceneOrder(nodes);
+    return nodes
+      .filter((n) => n.nodeType === "scene" && !n.archivedAt)
+      .map((n) => ({
+        id: n.id,
+        title: n.title,
+        pos: order.get(n.id) ?? Number.POSITIVE_INFINITY,
+      }))
+      .sort((a, b) => a.pos - b.pos)
+      .map(({ id, title }) => ({ id, title }));
+  }, [nodes]);
   const scenes = useMemo(() => {
     const order = computeGlobalSceneOrder(nodes);
     return nodes
@@ -2479,6 +2492,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               laneOptions={laneOptions}
               locations={locations}
               scenes={scenes}
+              authorRevealScenes={authorRevealScenes}
               calendar={cal}
               conflicts={conflicts.filter((c) => c.eventId === selected.id)}
               ageConflicts={ageConflicts.filter(

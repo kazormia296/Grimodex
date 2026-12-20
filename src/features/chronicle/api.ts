@@ -188,6 +188,7 @@ export async function updateEvent(
       | "precision"
       | "kind"
       | "revealSceneId"
+      | "authorRevealSceneId"
     >
   >,
   opts?: { baseVersion?: number },

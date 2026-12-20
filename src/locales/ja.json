@@ -6527,6 +6527,8 @@
     "makePoint": "点にする",
     "makeInterval": "期間にする",
     "revealSceneDesc": "選ぶと、それより前の場面では AI に「読者はまだ知らない」と伝えます。",
+    "authorRevealLabel": "作者の開示場面",
+    "authorRevealDesc": "作者が決める、読者にこの出来事を明かす場面。選ぶと、それより前の場面では AI に「読者はまだ知らない」と伝えます。ゴミ箱の場面は選べません。",
     "selectHint": "イベントをクリックすると、ここで詳細を編集できます。",
     "totalCount": "全 {{count}} 件",
     "issueCount": "整合警告 {{count}} 件",

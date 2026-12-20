@@ -657,12 +657,24 @@ async function restoreStructural(
         revealSceneId = null;
         skipped.eventRevealSceneCleared++;
       }
+      // 作者の開示場面も、旧欄と同じ規則（参照先が復元ツリーに無ければ null 化し、同じ損失として数える）。
+      let authorRevealSceneId =
+        (row.author_reveal_scene_id as string | null) ?? null;
+      if (
+        !scopes.has("body") &&
+        typeof authorRevealSceneId === "string" &&
+        !liveTreeNodeIds.has(authorRevealSceneId)
+      ) {
+        authorRevealSceneId = null;
+        skipped.eventRevealSceneCleared++;
+      }
       pushStmt(
         buildInsert("events", {
           ...row,
           primary_codex_id: primaryCodexId,
           location_codex_id: locationCodexId,
           reveal_scene_id: revealSceneId,
+          author_reveal_scene_id: authorRevealSceneId,
         }),
       );
     }

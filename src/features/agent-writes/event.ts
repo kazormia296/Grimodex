@@ -458,6 +458,8 @@ export interface AgentEventUpdateInput {
   kind?: EventKind;
   /** 読む順の開示アンカー（""=自動導出へ戻す・undefined=未指定で不変）。 */
   revealSceneId?: string | null;
+  /** 作者の開示の場面（""=解除・undefined=未指定で不変）。人の画面の経路だけが送る。 */
+  authorRevealSceneId?: string | null;
 }
 
 export async function agentUpdateEvent(

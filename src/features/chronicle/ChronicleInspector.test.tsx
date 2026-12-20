@@ -93,6 +93,7 @@ function renderInspector(
     event?: EventRow;
     isScene?: boolean;
     scenes?: { id: string; title: string; hasDate?: boolean }[];
+    authorRevealScenes?: { id: string; title: string }[];
     onPatch?: (patch: Partial<EventRow>) => void;
   } = {},
 ) {
@@ -102,6 +103,7 @@ function renderInspector(
       laneOptions={[]}
       locations={[]}
       scenes={over.scenes ?? []}
+      authorRevealScenes={over.authorRevealScenes}
       calendar={{ daysPerYear: 360, seasonBoundaries: [] }}
       allEvents={[]}
       onPatch={over.onPatch ?? (() => {})}
@@ -667,5 +669,61 @@ describe("ChronicleInspector の参加者の操作", () => {
     expect(onChangeParticipants).toHaveBeenLastCalledWith({ remove: "c1" });
     fireEvent.click(view.getByLabelText("＋参加レーン"));
     expect(onChangeParticipants).toHaveBeenLastCalledWith({ add: "c2" });
+  });
+});
+
+describe("ChronicleInspector — 作者の開示場面", () => {
+  it("選ぶと authorRevealSceneId で patch し、指定なしは空文字（解除）で patch する", () => {
+    const onPatch = vi.fn();
+    const { getByLabelText } = renderInspector({
+      event: ev({ authorRevealSceneId: null }),
+      authorRevealScenes: [{ id: "s2", title: "第二章" }],
+      onPatch,
+    });
+    const select = getByLabelText("作者の開示場面") as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "s2" } });
+    expect(onPatch).toHaveBeenLastCalledWith({ authorRevealSceneId: "s2" });
+    fireEvent.change(select, { target: { value: "" } });
+    expect(onPatch).toHaveBeenLastCalledWith({ authorRevealSceneId: "" });
+    // 旧欄の選択は、作者の欄の patch を送らない。
+    expect(onPatch).not.toHaveBeenCalledWith(
+      expect.objectContaining({ revealSceneId: expect.anything() }),
+    );
+  });
+
+  it("候補はゴミ箱の外の場面（authorRevealScenes）だけで、旧欄の候補（scenes）は別に保つ", () => {
+    const { getByLabelText } = renderInspector({
+      event: ev(),
+      scenes: [
+        { id: "s2", title: "第二章" },
+        { id: "trash", title: "ゴミ箱の場面" },
+      ],
+      authorRevealScenes: [{ id: "s2", title: "第二章" }],
+    });
+    const author = getByLabelText("作者の開示場面") as HTMLSelectElement;
+    expect([...author.options].map((o) => o.textContent)).toEqual([
+      "指定なし",
+      "第二章",
+    ]);
+    const old = getByLabelText("開示シーン") as HTMLSelectElement;
+    expect([...old.options].map((o) => o.textContent)).toContain(
+      "ゴミ箱の場面",
+    );
+  });
+
+  it("候補に無い場面（後からゴミ箱に入れた場面など）を指すとき、見つからない表示にし、解除できる", () => {
+    const onPatch = vi.fn();
+    const { getByLabelText } = renderInspector({
+      event: ev({ authorRevealSceneId: "trashed" }),
+      authorRevealScenes: [{ id: "s2", title: "第二章" }],
+      onPatch,
+    });
+    const author = getByLabelText("作者の開示場面") as HTMLSelectElement;
+    expect(author.value).toBe("trashed");
+    expect(author.selectedOptions[0]?.textContent).toBe(
+      "（見つからないシーン）",
+    );
+    fireEvent.change(author, { target: { value: "" } });
+    expect(onPatch).toHaveBeenCalledWith({ authorRevealSceneId: "" });
   });
 });

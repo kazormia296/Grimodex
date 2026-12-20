@@ -6593,6 +6593,8 @@
     "makePoint": "Make point",
     "makeInterval": "Make interval",
     "revealSceneDesc": "Once chosen, the AI is told readers don't know this yet in earlier scenes.",
+    "authorRevealLabel": "Author disclosure scene",
+    "authorRevealDesc": "The scene where you, the author, reveal this event to readers. Before it, the AI is told readers do not know yet. Trashed scenes cannot be chosen.",
     "selectHint": "Click an event to edit its details here.",
     "totalCount": "{{count}} total",
     "issueCount": "{{count}} issue(s)",

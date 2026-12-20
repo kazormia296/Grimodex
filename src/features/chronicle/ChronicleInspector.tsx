@@ -54,6 +54,8 @@ export interface ChronicleInspectorProps {
   /** 開示シーン候補（読む順のシーン）。hasDate=シーンに日時設定済み
    * （SceneLinkField が追加時に優先ダイアログを出すか判定する）。 */
   scenes?: { id: string; title: string; hasDate?: boolean }[];
+  /** 作者の開示場面の候補（ゴミ箱の外の場面）。省略時は scenes。 */
+  authorRevealScenes?: { id: string; title: string }[];
   calendar: ChronicleCalendar;
   conflicts?: SeasonConflict[];
   ageConflicts?: AgeConflict[];
@@ -339,6 +341,7 @@ export function ChronicleInspector({
   laneOptions,
   locations,
   scenes = [],
+  authorRevealScenes = scenes,
   calendar,
   conflicts,
   ageConflicts,
@@ -377,6 +380,11 @@ export function ChronicleInspector({
   const revealSceneId = event.revealSceneId ?? "";
   const revealSceneMissing =
     revealSceneId !== "" && !scenes.some((s) => s.id === revealSceneId);
+  // 作者の開示場面。候補に無い id（後からゴミ箱に入れた場面など）は、見つからない表示にする。
+  const authorRevealSceneId = event.authorRevealSceneId ?? "";
+  const authorRevealSceneMissing =
+    authorRevealSceneId !== "" &&
+    !authorRevealScenes.some((s) => s.id === authorRevealSceneId);
   const inspectorDocumentKey = useMemo<DocumentKey>(
     () =>
       isScene
@@ -801,6 +809,53 @@ export function ChronicleInspector({
                     {t(
                       "chronicle.revealSceneDesc",
                       "選ぶと、それより前の場面では AI に「読者はまだ知らない」と伝えます。",
+                    )}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* 作者の開示場面。人の画面の入力だけが送る。候補はゴミ箱の外の場面。 */}
+            {!isScene && (
+              <div className="flex flex-col gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] text-muted-foreground">
+                    {t("chronicle.authorRevealLabel", "作者の開示場面")}
+                  </span>
+                  <select
+                    value={authorRevealSceneId}
+                    onChange={(e) =>
+                      // 空文字＝解除（NULL に戻す）。
+                      onPatch({ authorRevealSceneId: e.target.value })
+                    }
+                    aria-label={t(
+                      "chronicle.authorRevealLabel",
+                      "作者の開示場面",
+                    )}
+                    className={selectCls}
+                  >
+                    <option value="">
+                      {t("chronicle.revealSceneNone", "指定なし")}
+                    </option>
+                    {authorRevealSceneMissing && (
+                      <option value={authorRevealSceneId}>
+                        {t(
+                          "chronicle.revealSceneMissing",
+                          "（見つからないシーン）",
+                        )}
+                      </option>
+                    )}
+                    {authorRevealScenes.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.title ||
+                          t("chronicle.untitledScene", "無題のシーン")}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="min-w-40 flex-1 text-[11px] text-muted-foreground">
+                    {t(
+                      "chronicle.authorRevealDesc",
+                      "作者が決める、読者にこの出来事を明かす場面。選ぶと、それより前の場面では AI に「読者はまだ知らない」と伝えます。",
                     )}
                   </span>
                 </div>
