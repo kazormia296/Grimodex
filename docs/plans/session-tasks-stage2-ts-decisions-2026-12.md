@@ -199,3 +199,14 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 - 確かめたこと（未確認を含む）：
   - 集合のキー（応答の `block.id`）と、束が受ける `ctx.toolCallId` は同じ id。橋は `providerIdsBySdkId` を通すが、既存の書きの capability も同じ前提で、実 SDK ループの試験（`toolCallId.test.ts`、`toolCallId: id`）が固定している。同じ応答の done の実 SDK ループの試験は、まだ無い（D72、PR の前に 1 件）。
   - 道具の schema の追加の鍵（`maxItems`・`additionalProperties`）が送信の経路で保たれるかは未確認。grimodex-ai の `input_schema` は JSON の値のまま渡るが、Anthropic の経路は確かめていない。
+
+## 12. 段 7 の計測（起動時 JS と main の byte、12-20）
+
+- 取り込み：origin/master の 6 commit（#1916・#1918・#1919・#1922・#1923・#1925）を、枝へ通常の merge で取り込んだ。衝突はない。計測の対象は merge commit `1395a4a51`。起動 JS の基点は測るたびに取り直す（§7 の規則）。
+- 方法：`measure-s2-hl.sh` と同じ手順（git archive の展開、node_modules は nm-real の hard link、heavy-build.lock の下、Node 22）。vite build の後に `electron/scripts/build.mjs` を流し、main.cjs・preload.cjs・mastra-agent.cjs の byte を記録した（手順の複製は `measure-s7.sh`。作業場は fs.rmSync で消した。ログは `startup-js-stage2-ts-20261220/` の `m0base-b7c4ae838.run.log` と `m1cand-1395a4a51.run.log`）。
+- 基点の確認：origin/master（b7c4ae838）を /tmp で測ると、initial JS graph は raw=3,881,214、gzip=1,239,856、MapPanel は raw=325,529、gzip=100,499。CI（run 50570469875）の perf-budget と完全に一致した。この手順で値は再現する。
+- 候補（merge 1395a4a51）：initial JS graph は raw=3,881,423（+209）、gzip=1,239,944（+88）。上限（gzip 1,242,401）に対する余りは 2,457 B（基点は 2,545 B）。MapPanel は gzip 100,502（+3）で、lazy の境界は範囲内。上限は超えない。
+- +88 B の読み（未計測の推定）：renderer から見える枝の変更は、段 2 ② の manifest（`src/features/chat/agent/toolManifest.ts` +21 行）と `electron/shared/sessionPlanTools.ts`（+21 行）、`electron/shared/ipcContract.ts`（+5 行、型）。主因はこの二つと読めるが、段ごとの内訳は計測していない。
+- main の byte（静的 import の増）：main.cjs は 4,619,675 → 4,643,976（+24,301 B、約 0.5%）。preload.cjs は 37,046 で不変。mastra-agent.cjs は 16,742,177 → 16,742,717（+540 B。内訳は未確認）。main.cjs の増は electron/main の枝の変更（19 ファイル、+4,146／−38 行）による。旗が閉じていても、owner と index.ts の静的 import（sessionWork の三つの橋、結び付けの口）は起動時に評価される（D61・D66 の既定）。PR の CI にこの gate は無いので、記録のみ。遅延（await import）にするかは、旗を開ける時に統合と決める。
+- 判断：上限は超えない。余り 2,457 B は「500 B を切ったら減らす直しを先」の条件に届かない。ただし gzip は中身が同じでも約 ±120 B 揺れるので、最終の判定は PR の CI の perf-budget で行う。
+- 未了：PR の CI の perf-budget（最終）。PR の前の残り（D71・D72・pipeline spec・U5）は §11 のとおり。
