@@ -5635,7 +5635,7 @@ fn editing_an_unrelated_scene_does_not_stop_the_import() {
             Fixture::multi_window(false)
         };
         let db = Database::new(&fixture.path).expect("Native private fixture");
-    db.migrate().expect("migrate the private fixture copy");
+        db.migrate().expect("migrate the private fixture copy");
         enable_manual_apply(&db);
         let (writ, fire) = (
             fixture.child_of("three", WRIT),

@@ -1,5 +1,5 @@
 //! 作者の開示の場面（`events.author_reveal_scene_id`、問 480・485・486）の書込みの規則。
-//! 人の画面（`human-direct`）だけが書く。非人の経路は欄が送られたら拒む。戻し・復元は
+//! 人の画面（`human-direct`）だけが書く。非人の経路は空文字を含む文字列を拒む。戻し・復元は
 //! journal・スナップショットの値を書き、参照先が無ければ NULL（統合 D-8）。
 
 use super::*;
@@ -71,15 +71,14 @@ fn event_title(db: &Database) -> String {
     .unwrap()
 }
 
-fn author_reveal_authority_rows(db: &Database) -> i64 {
+fn authority_row_counts(db: &Database) -> (i64, i64) {
     db.with_conn(|conn| {
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM narrative_field_authority
-             WHERE project_id = ?1 AND field_path LIKE '%author%reveal%'",
+        Ok(conn.query_row(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE field_path LIKE '%author%reveal%')
+             FROM narrative_field_authority WHERE project_id = ?1",
             [PROJECT],
-            |row| row.get(0),
-        )?;
-        Ok(count)
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
     })
     .unwrap()
 }
@@ -142,6 +141,18 @@ fn the_author_edit_sets_and_clears_the_scene_and_refuses_another_project() {
 }
 
 #[test]
+fn a_null_author_reveal_input_leaves_the_human_selection_unchanged() {
+    let db = test_db();
+    insert_scene(&db, "scene-a", PROJECT);
+    let set = update_body(1, json!({"surface": "manual", "authorRevealSceneId": "scene-a"}));
+    agent_event_update_with_authority_impl(&db, set, human_context("set")).unwrap();
+    assert_eq!(author_scene(&db).as_deref(), Some("scene-a"));
+    let keep = update_body(2, json!({"surface": "manual", "authorRevealSceneId": null}));
+    agent_event_update_with_authority_impl(&db, keep, human_context("keep")).unwrap();
+    assert_eq!(author_scene(&db).as_deref(), Some("scene-a"));
+}
+
+#[test]
 fn the_author_edit_creates_no_authority_record() {
     let db = test_db();
     insert_scene(&db, "scene-a", PROJECT);
@@ -149,8 +160,20 @@ fn the_author_edit_creates_no_authority_record() {
     agent_event_update_with_authority_impl(&db, set, human_context("owner")).unwrap();
     assert_eq!(author_scene(&db).as_deref(), Some("scene-a"));
     // 作者の欄は権限の一覧（EVENT_AUTHORITY_FIELDS）に入らないので、その記録を作らない（D-7）。
-    // 一覧の欄の記録は既存の経路の挙動で、ここでは数えない。
-    assert_eq!(author_reveal_authority_rows(&db), 0);
+    let (initial, author) = authority_row_counts(&db);
+    assert_eq!(author, 0);
+
+    // manual は保護された日付以外の一覧の欄を所有する。解除でその記録を作ってから設定する。
+    let clear = update_body(2, json!({"surface": "manual", "authorRevealSceneId": ""}));
+    agent_event_update_with_authority_impl(&db, clear, human_context("manual-clear")).unwrap();
+    assert_eq!(author_scene(&db), None);
+    let (before, author) = authority_row_counts(&db);
+    assert!(before > initial);
+    assert_eq!(author, 0);
+    let set = update_body(3, json!({"surface": "manual", "authorRevealSceneId": "scene-a"}));
+    agent_event_update_with_authority_impl(&db, set, human_context("manual-set")).unwrap();
+    assert_eq!(author_scene(&db).as_deref(), Some("scene-a"));
+    assert_eq!(authority_row_counts(&db), (before, 0));
 }
 
 #[test]
@@ -238,43 +261,160 @@ fn restoring_a_snapshot_keeps_the_author_scene_only_while_the_scene_exists() {
     .unwrap();
 }
 
-/// 書込みの地点（統合 D-9）：新しい欄へ書く SQL は、人の更新の SET 句と、戻し・復元の書戻し
-/// （`apply_event_snapshot`）だけにある。地点の数を固定し、増えた時は地点を承認し直す。
+#[test]
+fn a_null_author_reveal_key_does_not_change_the_event_fingerprint() -> anyhow::Result<()> {
+    const EXPECTED_PRE_COLUMN_DIGEST: &str = "TO_BE_FILLED_BY_CHRONICLE";
+    let db = test_db();
+    let mut snapshot = db.with_conn(|conn| collect_event_snapshot(conn, "event"))?;
+    // SQLite の現在時刻を固定し、作者の鍵だけを変えて比較する。
+    for field in ["createdAt", "updatedAt"] {
+        snapshot["eventData"][field] = json!("2026-01-01 00:00:00");
+    }
+    let current = narrative_snapshot_digest(&snapshot)?;
+    let removed = snapshot["eventData"]
+        .as_object_mut()
+        .unwrap()
+        .remove("authorRevealSceneId");
+    assert_eq!(removed, Some(Value::Null));
+    let legacy = narrative_snapshot_digest(&snapshot)?;
+    assert_eq!(legacy, EXPECTED_PRE_COLUMN_DIGEST);
+    assert_eq!(current, EXPECTED_PRE_COLUMN_DIGEST);
+    snapshot["eventData"]["authorRevealSceneId"] = json!("scene-a");
+    let populated = narrative_snapshot_digest(&snapshot)?;
+    assert_ne!(populated, EXPECTED_PRE_COLUMN_DIGEST);
+    Ok(())
+}
+
+#[test]
+fn human_edits_chain_from_a_bulk_head_with_and_without_an_author_scene() -> anyhow::Result<()> {
+    use crate::narrative_extraction::change_feed::{narrative_object_key, previous_event_after_state};
+
+    let db = test_db();
+    insert_scene(&db, "scene-a", PROJECT);
+    let check_head = |version| {
+        db.with_conn(|conn| {
+            let key = narrative_object_key("event", "event");
+            let identity = crate::canonical_feed_snapshots::object_key_identity(&key)?;
+            let digest = narrative_snapshot_digest(&collect_event_snapshot(conn, "event")?)?;
+            assert_eq!(
+                previous_event_after_state(conn, PROJECT, &identity)?,
+                Some((Some(version), Some(digest)))
+            );
+            Ok(())
+        })
+    };
+    let bulk = payload(json!({
+        "projectId": PROJECT, "sessionId": "author-reveal-session", "requestId": "bulk",
+        "surface": "manual", "operations": [{
+            "kind": "eventSetDate", "eventId": "event", "baseVersion": 1,
+            "startTime": 30, "startGranularity": "day", "endGranularity": "none"
+        }]
+    }));
+    crate::chronicle_bulk::agent_chronicle_bulk_mutate_impl(&db, bulk)?;
+    check_head(2)?;
+    let set = update_body(2, json!({"authorRevealSceneId": "scene-a"}));
+    agent_event_update_with_authority_impl(&db, set, human_context("set"))?;
+    assert_eq!(author_scene(&db).as_deref(), Some("scene-a"));
+    check_head(3)?;
+    let edit = update_body(3, json!({"title": "Edited"}));
+    agent_event_update_with_authority_impl(&db, edit, human_context("edit"))?;
+    assert_eq!(event_title(&db), "Edited");
+    assert_eq!(author_scene(&db).as_deref(), Some("scene-a"));
+    check_head(4)
+}
+
+/// 書込みの地点（統合 D-9）：列名を含む行は、読み・DDL・試験の補助も含めて承認する。
 #[test]
 fn only_the_approved_write_points_name_the_author_reveal_column() {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
+            if path.is_symlink() || path.ends_with("target") || path.ends_with("node_modules") {
+                continue;
+            }
             if path.is_dir() {
                 walk(&path, out);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
+            } else if matches!(
+                path.extension().and_then(|s| s.to_str()),
+                Some("rs" | "sql" | "mjs" | "js" | "ts")
+            ) {
                 out.push(path);
             }
         }
     }
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    const COLUMN: &str = "author_reveal_scene_id";
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let mut files = Vec::new();
-    walk(&src, &mut files);
+    for dir in [
+        "src-tauri/crates/grimodex-db",
+        "src-tauri/crates/grimodex-mcp",
+        "src-tauri/crates/grimodex-core",
+        "electron/native",
+    ] {
+        walk(&root.join(dir), &mut files);
+    }
     let mut hits = Vec::new();
     for path in files {
-        let rel = path.strip_prefix(&src).unwrap().display().to_string();
-        // テストの補助（`tests/` の下と `*test*.rs`）は書込みの地点ではない。
-        if rel.contains("test") {
+        let text = std::fs::read_to_string(&path).unwrap();
+        if !text.contains(COLUMN) {
             continue;
         }
-        let text = std::fs::read_to_string(&path).unwrap();
-        let count = text
-            .lines()
-            .filter(|line| {
-                line.contains("author_reveal_scene_id = ") || line.contains("author_reveal_scene_id)")
-            })
-            .count();
-        if count > 0 {
-            hits.push((rel, count));
+        let rel = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        for line in text.lines().map(str::trim) {
+            if !line.contains(COLUMN) || line.starts_with("//") || line.starts_with("--") {
+                continue;
+            }
+            if line
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word == COLUMN)
+            {
+                hits.push(format!("{rel}:{line}"));
+            }
         }
     }
-    // 人の更新の SET（設定・解除）2 行、戻し・復元の ON CONFLICT 1 行、INSERT の列の並び 1 行。
-    assert_eq!(hits, vec![("agent_writes.rs".to_string(), 4)]);
+    // 一覧自体を数えないよう、列名だけを @ で表す。同じ行の重複も残す。
+    let approved = r#"
+src-tauri/crates/grimodex-core/src/workspace_schema.rs:.any(|column| column.name == "@"))
+src-tauri/crates/grimodex-db/src/agent_writes.rs:pub @: Option<String>,
+src-tauri/crates/grimodex-db/src/agent_writes.rs:'authorRevealSceneId', @,
+src-tauri/crates/grimodex-db/src/agent_writes.rs:let @: Option<String> = match ed["authorRevealSceneId"].as_str() {
+src-tauri/crates/grimodex-db/src/agent_writes.rs:created_at, updated_at, detail, version, @)
+src-tauri/crates/grimodex-db/src/agent_writes.rs:@ = excluded.@,
+src-tauri/crates/grimodex-db/src/agent_writes.rs:@,
+src-tauri/crates/grimodex-db/src/agent_writes.rs:if let Some(ref requested) = payload.@ {
+src-tauri/crates/grimodex-db/src/agent_writes.rs:sets.push("@ = NULL".to_string());
+src-tauri/crates/grimodex-db/src/agent_writes.rs:sets.push(format!("@ = ?{param_idx}"));
+src-tauri/crates/grimodex-db/src/agent_writes.rs:if let Some(scene_id) = payload.@.as_deref() {
+src-tauri/crates/grimodex-db/src/agent_writes.rs:ensure_author_reveal_request_allowed(author_route, payload.@.as_deref())?;
+src-tauri/crates/grimodex-db/src/agent_writes.rs:@: None,
+src-tauri/crates/grimodex-db/src/agent_writes/author_reveal_tests.rs:"SELECT @ FROM events WHERE id = 'event'",
+src-tauri/crates/grimodex-db/src/agent_writes/author_reveal_tests.rs:WHERE \"from\" = '@'",
+src-tauri/crates/grimodex-db/src/agent_writes/author_reveal_tests.rs:"SELECT @ FROM events WHERE id = 'event'", [], |row| row.get(0),
+src-tauri/crates/grimodex-db/src/agent_writes/author_reveal_tests.rs:"SELECT @ FROM events WHERE id = 'event'", [], |row| row.get(0),
+src-tauri/crates/grimodex-db/src/agent_writes/author_reveal_tests.rs:const COLUMN: &str = "@";
+src-tauri/crates/grimodex-db/src/ai_tree_plan_undo_guard.rs:UNION ALL SELECT 'author reveal scene link' FROM events WHERE @ IN created
+src-tauri/crates/grimodex-db/src/domain_writes/tests/ai_tree_plan_undo.rs:"UPDATE events SET @ = 'ai-scene' WHERE id = 'event'",
+src-tauri/crates/grimodex-db/src/domain_writes/tests/ai_tree_plan_undo.rs:"UPDATE events SET @ = NULL WHERE id = 'event'",
+src-tauri/crates/grimodex-db/src/migrate.rs:@ TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL,
+src-tauri/crates/grimodex-db/src/migrate.rs:"@",
+src-tauri/crates/grimodex-db/src/migrate.rs:"@",
+src-tauri/crates/grimodex-db/src/migrate.rs:conn.execute_batch("ALTER TABLE events DROP COLUMN @;")?;
+src-tauri/crates/grimodex-db/src/project_snapshots/restore_links.rs:"@",
+src-tauri/crates/grimodex-db/src/reference_cascade_feed.rs:OR @ IN (SELECT id FROM subtree)
+src-tauri/crates/grimodex-db/src/reference_cascade_feed_tests.rs:"SELECT @ FROM events WHERE id = 'event'",
+src-tauri/crates/grimodex-db/src/schema_cascade_feed_pin_tests.rs:"tree_nodes > events.@ SET NULL",
+src-tauri/crates/grimodex-db/tests/author_reveal_column_upgrade.rs:"SELECT COUNT(*) FROM pragma_table_info('events') WHERE name = '@'",
+src-tauri/crates/grimodex-db/tests/author_reveal_column_upgrade.rs:.execute_batch("ALTER TABLE events DROP COLUMN @;")
+src-tauri/crates/grimodex-db/tests/author_reveal_column_upgrade.rs:"SELECT @ FROM events WHERE id = 'existing'",
+src-tauri/crates/grimodex-mcp/src/db.rs:@ TEXT,
+src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:@: None,
+"#
+    .trim()
+    .replace('@', COLUMN);
+    let mut expected = approved.lines().collect::<Vec<_>>();
+    hits.sort();
+    expected.sort();
+    assert_eq!(hits, expected);
 }
 
 /// 版 21〜56 の旧 build は、作者の欄の鍵を持たない形の出来事で指紋を作り、head に残した。

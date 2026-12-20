@@ -10010,8 +10010,8 @@ fn derive_interactive_event_update<'a>(
 /// 経路は main が command と origin から決め、renderer context で渡したもの（payload の自己申告では決まらない）。
 pub(crate) const AUTHOR_REVEAL_WRITE_ROUTE: &str = "human-direct";
 
-/// 非人の経路（AI・MCP・取り込み・承認・内部の呼出し）は、欄が送られたら空文字でも拒む。
-/// 欄が送られていない（None）時は何も書かない。
+/// 非人の経路（AI・MCP・取り込み・承認・内部の呼出し）は、空文字を含む文字列を拒む。
+/// JSON の `null` は省略と同じく `Option<String>` の `None` になり、拒まず SET 句にも入れない。
 pub(crate) fn ensure_author_reveal_request_allowed(
     route: &str,
     requested: Option<&str>,
@@ -10133,7 +10133,7 @@ fn agent_event_update_with_request_and_authority_impl(
         validate_renderer_chronicle_context(request_id, context)?;
     }
     // 作者の開示の場面の経路（問 480・485）。renderer context があればその経路、無くて surface が mcp なら MCP、
-    // それ以外は内部の呼出し。非人の経路で欄が送られたら、ここで拒む。
+    // それ以外は内部の呼出し。非人の経路からの設定・解除はここで拒む。
     let author_route = match renderer_context.as_ref() {
         Some(context) => context.authority_route.as_str(),
         None if payload.surface.as_deref() == Some("mcp") => "mcp",

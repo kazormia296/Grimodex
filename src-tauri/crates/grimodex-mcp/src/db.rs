@@ -2451,9 +2451,8 @@ fn in_immediate_tx<T>(
 }
 
 /// Self-contained snapshot of an event row + participants + scene links +
-/// relations (both directions). Byte-identical shape to
-/// `agent_writes.rs::collect_event_snapshot` so undo payloads are cross-surface
-/// portable.
+/// relations (both directions). Unlike `agent_writes.rs::collect_event_snapshot`,
+/// this legacy MCP snapshot omits `authorRevealSceneId`.
 #[allow(dead_code)]
 fn collect_event_snapshot(conn: &Connection, event_id: &str) -> anyhow::Result<serde_json::Value> {
     use serde_json::json;

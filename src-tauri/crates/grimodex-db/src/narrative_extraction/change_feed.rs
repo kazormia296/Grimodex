@@ -3700,10 +3700,18 @@ fn normalize_feed_snapshot(value: &mut Value) {
     // storage for compatibility; the Feed canonical root treats those
     // minutes as semantically absent.
     if let Some(event_data) = object.get_mut("eventData").and_then(Value::as_object_mut) {
+        drop_null_author_reveal_key(event_data);
         normalize_legacy_chronicle_minute(event_data, "startGranularity", "startMinute");
         normalize_legacy_chronicle_minute(event_data, "endGranularity", "endMinute");
         normalize_legacy_chronicle_minute(event_data, "start_granularity", "start_minute");
         normalize_legacy_chronicle_minute(event_data, "end_granularity", "end_minute");
+    }
+}
+
+/// 列の追加前に書かれた head とつなぐため、未設定の作者の欄だけを指紋から外す。
+pub(crate) fn drop_null_author_reveal_key(event_data: &mut serde_json::Map<String, Value>) {
+    if event_data.get("authorRevealSceneId").is_some_and(Value::is_null) {
+        event_data.remove("authorRevealSceneId");
     }
 }
 
