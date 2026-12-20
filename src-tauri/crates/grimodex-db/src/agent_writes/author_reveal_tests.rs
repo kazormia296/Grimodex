@@ -467,7 +467,17 @@ src-tauri/crates/grimodex-db/tests/author_reveal_column_upgrade.rs:"SELECT COUNT
 src-tauri/crates/grimodex-db/tests/author_reveal_column_upgrade.rs:.execute_batch("ALTER TABLE events DROP COLUMN @;")
 src-tauri/crates/grimodex-db/tests/author_reveal_column_upgrade.rs:"SELECT @ FROM events WHERE id = 'existing'",
 src-tauri/crates/grimodex-mcp/src/db.rs:@ TEXT,
+src-tauri/crates/grimodex-mcp/src/db.rs:"COALESCE(NULLIF(@, ''), NULLIF(reveal_scene_id, ''))"
+src-tauri/crates/grimodex-mcp/src/db.rs:"INSERT INTO events (id, project_id, title, reveal_scene_id, @, created_at, updated_at)
+src-tauri/crates/grimodex-mcp/src/db.rs:conn.execute_batch("ALTER TABLE events DROP COLUMN @;")
+src-tauri/crates/grimodex-mcp/src/db.rs:conn.execute_batch("ALTER TABLE events DROP COLUMN @;")
+src-tauri/crates/grimodex-mcp/src/db.rs:conn.execute_batch("ALTER TABLE events DROP COLUMN @;")
 src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:@: None,
+src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:"INSERT INTO events (id, project_id, title, ordinal, kind, start_time, start_granularity, @, created_at, updated_at)
+src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:ALTER TABLE events DROP COLUMN @;",
+src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:INSERT INTO events (id, project_id, title, reveal_scene_id, @, created_at, updated_at)
+src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:INSERT INTO events (id, project_id, title, reveal_scene_id, @, created_at, updated_at)
+src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:INSERT INTO events (id, project_id, title, reveal_scene_id, @, created_at, updated_at)
 "#
     .trim()
     .replace('@', COLUMN);
