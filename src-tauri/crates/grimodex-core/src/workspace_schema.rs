@@ -914,6 +914,7 @@ pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Re
 }
 
 /// 版 56 の差分移行用。後から加わった作者の開示場面の列の有無だけは問わない。
+/// 版 56 に固定している。SCHEMA_VERSION を上げる時は、この述語と migrate.rs の差分移行の腕を見直す。
 pub fn has_v56_checkpoint_invariants_without_author_column(
     conn: &Connection,
 ) -> anyhow::Result<bool> {

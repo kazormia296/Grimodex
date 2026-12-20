@@ -521,7 +521,8 @@ impl Database {
         Ok(())
     }
 
-    /// 退避コピーでは早道を使わず、健全な v53〜v56 は差分移行、それ以外は全移行で検査する。
+    /// 復元の検査（force_full）の移行。列の無い健全な版 53〜56 は差分移行、列のある健全な版 56 とそれ以外の版は全移行を通る。
+    /// 移行した写しは、復元などでそのまま作品の DB になる。
     /// Normal workspace open uses `migrate()` so current schemas stay on the
     /// read-only fast path.
     pub(crate) fn migrate_for_restore_preflight(&self) -> anyhow::Result<()> {
@@ -579,6 +580,8 @@ impl Database {
             }
         }
 
+        // 版 56 の腕は、述語 has_v56_checkpoint_invariants_without_author_column と同じ版 56 に固定している。
+        // SCHEMA_VERSION を上げる時は、この腕と述語を見直す。
         if (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
             || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
             || (current == 53 && has_v53_common_invariants(&conn)?)
@@ -11199,8 +11202,8 @@ mod tests {
     }
 
     #[test]
-    fn a_healthy_version_56_db_with_the_column_keeps_the_full_restore_preflight() -> anyhow::Result<()> {
-        // 列のある健全な版 56 は、復元の preflight（force_full）で従来どおり全移行を通る。
+    fn a_healthy_version_56_db_with_the_column_runs_the_full_migration_under_force_full() -> anyhow::Result<()> {
+        // この試験は、列のある健全な版 56 の強制移行（force_full）が全移行を通る従来の挙動を保つことを確かめる。
         // 全移行だけが書く context_mode の補修で判別する。
         let path = temp_database_path("author-reveal-v56-full");
         let db = Database::new(&path)?;
@@ -11221,6 +11224,40 @@ mod tests {
                 |row| row.get(0),
             )?;
             assert_eq!(mode.as_deref(), Some("mentioned"));
+            Ok(())
+        })?;
+        drop(db);
+        std::fs::remove_dir_all(path.parent().expect("test directory"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_unhealthy_version_56_db_without_the_author_column_takes_the_full_migration() -> anyhow::Result<()> {
+        // 列の無い版 56 でも、codex 状態の表が健全でなければ差分移行に入らず、全移行で検査する。
+        // 全移行だけが書く context_mode の補修で判別する。
+        let path = temp_database_path("author-reveal-v56-unhealthy");
+        let db = Database::new(&path)?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            strip_author_column_for_test(conn)?;
+            conn.execute_batch(
+                "DROP TABLE codex_state_captures;
+                 INSERT INTO projects (id) VALUES ('p');
+                 INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
+                 VALUES ('note', 'p', 'note', 'a0', NULL);",
+            )?;
+            assert!(!has_v56_checkpoint_invariants_without_author_column(conn)?);
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            let mode: Option<String> = conn.query_row(
+                "SELECT context_mode FROM tree_nodes WHERE id = 'note'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(mode.as_deref(), Some("mentioned"));
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
             Ok(())
         })?;
         drop(db);
