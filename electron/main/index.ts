@@ -43,11 +43,16 @@ import {
 } from "./bodyDeclarationCiSeam.js";
 import {
   agentAuthorityRequestId,
+  agentAuthorityStagingIdFor,
   consumeAndBindAgentAuthorityCapability,
   issueAgentAuthorityCapabilitiesForSender,
   nir1LocalGenerationLaunchFromApp,
   registerIpcRouter,
 } from "./ipc.js";
+import {
+  linkSessionPlanProposal,
+  settleSessionPlanProposal,
+} from "./mastra/sessionPlanProposal.js";
 import type { CommandArgs, LegacyRunRecording } from "./ipc.js";
 import { createMastraAgentLoader } from "./mastraAgentLoader.js";
 import {
@@ -58,7 +63,10 @@ import {
   openMastraAgentTurnGate,
   parseMastraAgentTurnCiSeam,
 } from "./mastraAgentTurnGate.js";
-import { createMastraTurnOwner } from "./mastraTurnOwner.js";
+import {
+  createMastraTurnOwner,
+  SESSION_PLAN_TOOLS_OPEN,
+} from "./mastraTurnOwner.js";
 import {
   createMainGrantController,
   createMainGrantInFlight,
@@ -693,6 +701,15 @@ if (!gotSingleInstanceLock) {
         ),
       agentAuthorityRequestId,
       bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      // D66: the proposal's plan link is wired with the flag. While the flag is
+      // closed nothing is injected, and a proposal makes no plan read or write.
+      sessionPlanProposal: SESSION_PLAN_TOOLS_OPEN
+        ? {
+            stagingIdOf: agentAuthorityStagingIdFor,
+            link: linkSessionPlanProposal,
+            settle: settleSessionPlanProposal,
+          }
+        : undefined,
       appVersion: app.getVersion(),
       log: (level, message) => {
         console[level](`[mastra-turn-owner] ${message}`);

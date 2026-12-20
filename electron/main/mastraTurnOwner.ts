@@ -115,6 +115,19 @@ import {
   type SessionPlanLinkResult,
   type SessionPlanProposalPort,
 } from "./mastra/sessionPlanProposal.js";
+import {
+  createSessionPlanReadBinding,
+  createSessionPlanReadDefinition,
+} from "./mastra/sessionPlanRead.js";
+import {
+  createSessionPlanUpdateBinding,
+  createSessionPlanUpdateDefinition,
+  sameResponseDoneRefusals,
+} from "./mastra/sessionPlanWrite.js";
+import {
+  SESSION_PLAN_READ_TOOL_NAME,
+  SESSION_PLAN_UPDATE_TOOL_NAME,
+} from "../shared/sessionPlanTools.js";
 import { authorizeBackgroundMemorySend } from "./mastraBackgroundConsent.js";
 import type {
   BackgroundMemoryRole,
@@ -134,6 +147,7 @@ import type {
 import type {
   MastraAgentRuntime,
   MastraAgentRuntimeModule,
+  MastraAgentToolBinding,
   MastraAgentTurnInput,
   MastraSummaryRoleInput,
   MemoryRuntimeOwner,
@@ -324,11 +338,16 @@ export interface MastraTurnOwnerOptions {
     identity: MainIssuedCallerIdentity,
   ) => CommandArgs | null | Promise<CommandArgs | null>;
   /**
-   * The session-plan link of a proposal (D9a, D10, D50–D53). Not injected by
-   * default: with no port a proposal does no plan read and no plan write. The
-   * production wiring is at 段 6 (未接続).
+   * The session-plan link of a proposal (D9a, D10, D50–D53). Used only while the
+   * session-plan tools are open (D66): with the flag closed, a proposal does no
+   * plan read and no plan write, whether a port is injected or not.
    */
   readonly sessionPlanProposal?: SessionPlanProposalPort;
+  /**
+   * The session-plan tools' flag for this owner (D61). It defaults to
+   * `SESSION_PLAN_TOOLS_OPEN` (false). Production passes nothing; only tests set it.
+   */
+  readonly sessionPlanToolsOpen?: boolean;
   readonly sendWriteCompleted?: (
     webContentsId: number,
     payload: unknown,
@@ -584,6 +603,38 @@ function hasTurnError(
     }
   }
   return false;
+}
+
+/**
+ * The session-plan tools' flag (D15, D61). It is main-side only and false: a turn
+ * presents `get_session_plan` and `update_session_plan` only while it is true.
+ * Opening it is a separate change, made after the user's confirmation (U2).
+ */
+export const SESSION_PLAN_TOOLS_OPEN: boolean = false;
+
+/** The two plan tools' names (D62). The renderer never sends them; main presents them. */
+function isSessionPlanToolName(name: string): boolean {
+  return (
+    name === SESSION_PLAN_READ_TOOL_NAME ||
+    name === SESSION_PLAN_UPDATE_TOOL_NAME
+  );
+}
+
+/**
+ * D65: a `done` in the same response as a proposal is refused before the update
+ * runs (no native call, no count). The proposal of that response still runs.
+ */
+function refuseSameResponseDone(
+  binding: MastraAgentToolBinding,
+  refused: ReadonlySet<string>,
+): MastraAgentToolBinding {
+  return {
+    ...binding,
+    execute: (args, ctx) => {
+      if (refused.has(ctx.toolCallId)) throw new Error("SESSION_PLAN_REFUSED");
+      return binding.execute(args, ctx);
+    },
+  };
 }
 
 export function createMastraTurnOwner(
@@ -1021,6 +1072,7 @@ export function createMastraTurnOwner(
     credentials: { readonly settings: unknown; readonly apiKey: string },
     capabilities: Map<string, AgentWireCapabilityGrant>,
     announceSendAccepted: () => void,
+    sameResponseDone: Set<string>,
   ): AgentSend => {
     return async (args: AgentWireArgs) => {
       assertActionLive(turn);
@@ -1041,6 +1093,17 @@ export function createMastraTurnOwner(
         send.call(backend, nativeArgs, settings, apiKey),
       );
       const response = JSON.parse(raw) as AgentWireResponse;
+      // D65: the whole response is known here, before any of its calls runs. A
+      // `done` that shares the response with a proposal is refused; the proposal runs.
+      const responseCalls = response.blocks.flatMap((block) =>
+        block.type === "tool_use"
+          ? [{ name: block.name, args: block.input, id: block.id }]
+          : [],
+      );
+      for (const index of sameResponseDoneRefusals(responseCalls)) {
+        const call = responseCalls[index];
+        if (call) sameResponseDone.add(call.id);
+      }
       if (turn.assertCurrentMemoryRun) assertActionLive(turn);
       // An M run can change while the issuer reads policy for each tool. Keep
       // these grants inactive until the whole response is back in this turn.
@@ -1546,7 +1609,15 @@ export function createMastraTurnOwner(
     const readToolNames: M4ReadToolName[] = [];
     const uiToolNames: MastraUiToolName[] = [];
     const writeToolNames: MastraAgentWriteToolName[] = [];
+    const planToolsOpen =
+      options.sessionPlanToolsOpen ?? SESSION_PLAN_TOOLS_OPEN;
     for (const name of request.tools) {
+      if (isSessionPlanToolName(name)) {
+        // D62: a request that names a plan tool is refused while the flag is closed;
+        // while it is open, main presents the two tools itself (below).
+        if (!planToolsOpen) return refusal("invalid");
+        continue;
+      }
       const readToolName = M4_READ_TOOL_NAMES.find(
         (candidate) => candidate === name,
       );
@@ -1577,6 +1648,26 @@ export function createMastraTurnOwner(
       toolDefinitions.push(writeDefinition);
       writeToolNames.push(writeToolName);
     }
+    // D62: with the flag open, main presents both plan tools. The turn's names are
+    // the request's other names plus these two, once each.
+    if (planToolsOpen) {
+      // The update's schema uses JSON Schema keys beyond the read subset type
+      // (`maxItems`, `additionalProperties`); the JSON sent is the whole schema. The
+      // shared type is not widened here (D19).
+      toolDefinitions.push(
+        createSessionPlanReadDefinition(),
+        createSessionPlanUpdateDefinition() as AgentReadToolDefinition,
+      );
+    }
+    const turnToolNames: readonly string[] = planToolsOpen
+      ? [
+          ...request.tools.filter((name) => !isSessionPlanToolName(name)),
+          SESSION_PLAN_READ_TOOL_NAME,
+          SESSION_PLAN_UPDATE_TOOL_NAME,
+        ]
+      : request.tools;
+    // D65: the calls of a response whose `done` is refused, filled by `sendFor`.
+    const sameResponseDone = new Set<string>();
 
     let rejectForced: (error: Error) => void = () => undefined;
     const forcedRace = new Promise<never>((_resolve, reject) => {
@@ -1933,8 +2024,9 @@ export function createMastraTurnOwner(
               name === "propose_scene_body"
             ) {
               // D9a・D50・D51：結び付けは注入された時だけ行う（段 5 では注入しない）。
+              // D66: the link is written only while the plan tools are open.
               const linking =
-                name === SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME
+                planToolsOpen && name === SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME
                   ? options.sessionPlanProposal
                   : undefined;
               const stagingId = linking
@@ -2165,10 +2257,40 @@ export function createMastraTurnOwner(
           },
         };
       });
+      // D62–D65, D64: the plan tools are bound only while the flag is open. Their
+      // checks are the owner's own (`assertTurnAuthority`, the chat policy included).
+      const planAuthority = () => assertTurnAuthority(turn, backend);
+      const planLive = () => assertActionLive(turn);
+      const planCountTokens = (text: string) => tokenizer.countTokens(text);
+      const sessionPlanBindings: MastraAgentToolBinding[] = planToolsOpen
+        ? [
+            createSessionPlanReadBinding({
+              backend,
+              projectId: turn.projectId,
+              chatSessionId: turn.chatSessionId,
+              assertAuthority: planAuthority,
+              assertLive: planLive,
+              countTokens: planCountTokens,
+            }),
+            refuseSameResponseDone(
+              createSessionPlanUpdateBinding({
+                backend,
+                projectId: turn.projectId,
+                chatSessionId: turn.chatSessionId,
+                assertAuthority: planAuthority,
+                assertLive: planLive,
+                countTokens: planCountTokens,
+                maxCallsPerTurn: request.loop.maxToolCalls,
+              }),
+              sameResponseDone,
+            ),
+          ]
+        : [];
       const bindings = [
         ...(turnReadBindings?.bindings ?? []),
         ...uiToolBindings,
         ...writeToolBindings,
+        ...sessionPlanBindings,
       ];
       const runtimeInput: MastraAgentTurnInput = {
         instructions: split.instructions,
@@ -2176,19 +2298,26 @@ export function createMastraTurnOwner(
         route: request.route as unknown as AgentRoute,
         systemCacheSegments: request.systemCacheSegments,
         systemVolatileTail: request.systemVolatileTail,
-        send: sendFor(turn, backend, credentials, writeCapabilities, () => {
-          const prepared = preparedSendProgress;
-          if (prepared === null) {
-            throw new Error("MASTRA_AGENT_SEND_PROGRESS_MISSING");
-          }
-          preparedSendProgress = null;
-          progress.send({
-            kind: "send-accepted",
-            sendIndex: prepared.sendIndex + 1,
-            usage: prepared.usage,
-            cacheDowngradeReason: prepared.cacheDowngradeReason,
-          });
-        }),
+        send: sendFor(
+          turn,
+          backend,
+          credentials,
+          writeCapabilities,
+          () => {
+            const prepared = preparedSendProgress;
+            if (prepared === null) {
+              throw new Error("MASTRA_AGENT_SEND_PROGRESS_MISSING");
+            }
+            preparedSendProgress = null;
+            progress.send({
+              kind: "send-accepted",
+              sendIndex: prepared.sendIndex + 1,
+              usage: prepared.usage,
+              cacheDowngradeReason: prepared.cacheDowngradeReason,
+            });
+          },
+          sameResponseDone,
+        ),
         audit: guardedSink(turn),
         assertSendAllowed: async ({ sendIndex }) => {
           await assertTurnAuthority(turn, backend);
@@ -2198,7 +2327,7 @@ export function createMastraTurnOwner(
           }
         },
         toolDefinitions,
-        bindings: request.tools.map(
+        bindings: turnToolNames.map(
           (name) => bindings.find((binding) => binding.name === name)!,
         ),
         isToolDeclared: (name) => declaredToolNames.has(name),

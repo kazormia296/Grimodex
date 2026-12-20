@@ -113,6 +113,7 @@ import {
   MASTRA_TURN_PER_SENDER_MAX,
   MASTRA_TURN_QUIT_BOUND_MS,
   MASTRA_TURN_TOTAL_MAX,
+  SESSION_PLAN_TOOLS_OPEN,
   type MastraTurnInvokeContext,
   type MastraTurnOwner,
   type MastraTurnOwnerOptions,
@@ -7518,6 +7519,8 @@ describe("段 5 the session-plan link of a proposal (D9a, D50, D51)", () => {
       stopReason: "tool_use",
     };
     const h = harness({
+      // The link is written only while the plan tools are open (D66).
+      sessionPlanToolsOpen: true,
       ...extra,
       sessionPlanProposal: port,
       responses: [response, { blocks: [], stopReason: "end_turn" }],
@@ -7812,7 +7815,10 @@ describe("段 5 the session-plan link of a proposal (D9a, D50, D51)", () => {
     const { h, context, started } = await startProposalTurn(
       undefined,
       observed,
-      { nativeWriterMethods: { sessionWorkMain } as never },
+      {
+        sessionPlanToolsOpen: false,
+        nativeWriterMethods: { sessionWorkMain } as never,
+      },
     );
     await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
     const question =
@@ -7828,6 +7834,591 @@ describe("段 5 the session-plan link of a proposal (D9a, D50, D51)", () => {
     completed(await started);
     expect(observed.error).toBeUndefined();
     expect(sessionWorkMain).not.toHaveBeenCalled();
+  });
+});
+
+describe("段 6 the session-plan tools: the flag, the presentation, the bindings (D35, D61–D68)", () => {
+  const PROPOSAL_ARGS = {
+    sceneId: "scene-1",
+    text: "Proposal",
+    mode: "append",
+  };
+  const DISABLED_POLICY_JSON = JSON.stringify({
+    preset: "off",
+    toggles: {
+      chat: false,
+      bodyWrite: false,
+      analysis: false,
+      structureWrite: false,
+      knowledgeWrite: false,
+    },
+  });
+  const linkPort: SessionPlanProposalPort = {
+    stagingIdOf: agentAuthorityStagingIdFor,
+    link: linkSessionPlanProposal,
+    settle: settleSessionPlanProposal,
+  };
+
+  interface ScriptedCall {
+    readonly id: string;
+    readonly name: string;
+    readonly input: Record<string, unknown>;
+  }
+
+  /** A response that asks for these calls, in this order. */
+  const callsResponse = (
+    calls: readonly ScriptedCall[],
+  ): AgentWireResponse => ({
+    blocks: calls.map((call): AgentWireResponse["blocks"][number] => ({
+      type: "tool_use",
+      id: call.id,
+      name: call.name,
+      input: call.input,
+    })),
+    stopReason: "tool_use",
+  });
+  const END_RESPONSE: AgentWireResponse = {
+    blocks: [],
+    stopReason: "end_turn",
+  };
+
+  interface Observed {
+    readonly results: { readonly id: string; readonly text: string }[];
+    readonly errors: { readonly id: string; readonly message: string }[];
+    readonly bindings: string[][];
+    readonly toolDefinitions: string[][];
+  }
+  const newObserved = (): Observed => ({
+    results: [],
+    errors: [],
+    bindings: [],
+    toolDefinitions: [],
+  });
+
+  /**
+   * The turn as the adapter runs it: each response's calls run in order through the
+   * turn's own bindings. A call that throws is recorded, and the next call still runs.
+   */
+  function scriptedRun(observed: Observed) {
+    return async (input: MastraAgentTurnInput) => {
+      observed.bindings.push(
+        (input.bindings ?? []).map((binding) => binding.name),
+      );
+      observed.toolDefinitions.push(
+        (input.toolDefinitions ?? []).map((definition) => definition.name),
+      );
+      for (let sendIndex = 0; sendIndex < 8; sendIndex += 1) {
+        const { response } = await sendPreparedRequest(
+          input,
+          auditRequestFor(input),
+          sendIndex,
+        );
+        let asked = 0;
+        for (const block of response.blocks) {
+          if (block.type !== "tool_use") continue;
+          asked += 1;
+          try {
+            const binding = input.bindings?.find(
+              (candidate) => candidate.name === block.name,
+            );
+            if (!binding) throw new Error(`no binding: ${block.name}`);
+            const result = await binding.execute(block.input, {
+              toolCallId: block.id,
+              signal: input.signal,
+            });
+            observed.results.push({ id: block.id, text: result.text });
+          } catch (error) {
+            observed.errors.push({
+              id: block.id,
+              message: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        if (asked === 0) return;
+      }
+    };
+  }
+
+  /**
+   * The native plan. `read_plan` returns it, a status write changes it, and a
+   * link is recorded. A pending link must be written before the question is delivered.
+   */
+  function planNative(
+    initialStatus: "ready" | "in_progress",
+    onLinkWrite: (payload: Record<string, unknown>) => void = () => undefined,
+  ) {
+    let status: string = initialStatus;
+    let version = 1;
+    return vi.fn(async (payload: Record<string, unknown>) => {
+      if (payload.op === "read_plan") {
+        return JSON.stringify({
+          planId: "plan-1",
+          version: 1,
+          tasks: [
+            {
+              taskId: "task-1",
+              version,
+              title: "T",
+              criterion: null,
+              expectsWrite: false,
+              status,
+              statusReason: null,
+              doneBy: null,
+            },
+          ],
+        });
+      }
+      if (payload.op === "set_task_status_agent") {
+        status = String(payload.status);
+        version += 1;
+        return "null";
+      }
+      if (payload.op === "record_task_link") {
+        if (payload.outcome === "pending") {
+          expect(questionDeliveries).toHaveLength(0);
+        }
+        onLinkWrite(payload);
+        return '"recorded"';
+      }
+      throw new Error(`unexpected op ${String(payload.op)}`);
+    });
+  }
+
+  const proposalWiring = (): Pick<
+    MastraTurnOwnerOptions,
+    | "issueWriteCapabilities"
+    | "agentAuthorityRequestId"
+    | "bindWriteCapability"
+    | "sendWriteCompleted"
+  > => ({
+    issueWriteCapabilities: (
+      senderId,
+      request,
+      result,
+      backend,
+      identity,
+      defer,
+    ) =>
+      issueAgentAuthorityCapabilitiesForSender(
+        senderId,
+        request as never,
+        result,
+        backend,
+        identity as never,
+        defer,
+      ),
+    agentAuthorityRequestId,
+    bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+    sendWriteCompleted: vi.fn(() => true),
+  });
+
+  const proposalAnswer = (
+    question: MastraAgentTurnQuestionPayload,
+    content: unknown,
+  ) => ({
+    requestId: question.requestId,
+    result: {
+      toolCallId: question.toolCallId,
+      name: "propose_scene_body" as const,
+      content,
+      summary: "staged",
+      tokensUsed: 1,
+    },
+  });
+
+  it("(a) with the flag open, reads, sets a task in progress, links the proposal pending before delivery, and settles it proposed (D35, D62)", async () => {
+    const sessionWorkMain = planNative("ready");
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      responses: [
+        callsResponse([
+          { id: "call-read", name: "get_session_plan", input: {} },
+        ]),
+        callsResponse([
+          {
+            id: "call-set",
+            name: "update_session_plan",
+            input: {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "in_progress",
+            },
+          },
+        ]),
+        callsResponse([
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    // The request names only the proposal; main presents the two plan tools itself.
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    const pending = sessionWorkMain.mock.calls.find(
+      ([payload]) =>
+        payload.op === "record_task_link" && payload.outcome === "pending",
+    )?.[0];
+    await h.owner.answer(
+      context,
+      proposalAnswer(question, {
+        stagingId: pending?.refId,
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    completed(await started);
+
+    expect(observed.errors).toEqual([]);
+    expect(observed.bindings[0]).toEqual(
+      expect.arrayContaining([
+        "get_session_plan",
+        "update_session_plan",
+        "propose_scene_body",
+      ]),
+    );
+    const readText = observed.results.find((r) => r.id === "call-read")?.text;
+    expect(JSON.parse(readText ?? "null")).toMatchObject({
+      plan: { tasks: [{ taskId: "task-1", status: "ready" }] },
+    });
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
+      "read_plan",
+      "set_task_status_agent",
+      "read_plan",
+      "record_task_link",
+      "record_task_link",
+    ]);
+    expect(sessionWorkMain.mock.calls.at(-1)?.[0]).toMatchObject({
+      op: "record_task_link",
+      outcome: "proposed",
+      refId: pending?.refId,
+    });
+  });
+
+  it("(b) by default the flag is closed: no plan tool is presented, and a proposal with the port injected reads and writes no plan (D61, D66)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      responses: [
+        callsResponse([
+          { id: "call-read", name: "get_session_plan", input: {} },
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(
+      context,
+      proposalAnswer(question, { sceneId: "scene-1", status: "proposed" }),
+    );
+    completed(await started);
+
+    expect(observed.bindings[0]).not.toEqual(
+      expect.arrayContaining(["get_session_plan", "update_session_plan"]),
+    );
+    expect(observed.toolDefinitions[0]).not.toEqual(
+      expect.arrayContaining(["get_session_plan", "update_session_plan"]),
+    );
+    // A call to a plan tool that is not presented has no binding and runs nothing.
+    expect(observed.errors).toEqual([
+      { id: "call-read", message: "no binding: get_session_plan" },
+    ]);
+    expect(sessionWorkMain).not.toHaveBeenCalled();
+  });
+
+  it("(b2) with the flag closed, a request that names a plan tool is refused at start (D62)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+    });
+    const { context } = h.newContext();
+    for (const name of ["get_session_plan", "update_session_plan"]) {
+      expect(
+        await h.owner.start(
+          context,
+          startRequest(uuid(), { tools: [name] as never }),
+        ),
+      ).toEqual({ status: "refused", command: "start", reason: "invalid" });
+    }
+    expect(sessionWorkMain).not.toHaveBeenCalled();
+  });
+
+  it("(c) a stop of the turn refuses the plan read before it reaches Native (D30, D64)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    let stop: () => void = () => undefined;
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      responses: [END_RESPONSE],
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        stop();
+        const binding = input.bindings?.find(
+          (candidate) => candidate.name === "get_session_plan",
+        );
+        if (!binding) throw new Error("read binding missing");
+        await expect(
+          binding.execute(
+            {},
+            { toolCallId: "call-read", signal: input.signal },
+          ),
+        ).rejects.toThrow();
+      },
+    });
+    const { context } = h.newContext();
+    stop = () => {
+      h.owner.cancel(context, { turnId: TURN_A });
+    };
+    await h.owner.start(context, startRequest(TURN_A));
+
+    expect(
+      sessionWorkMain.mock.calls.filter(
+        ([payload]) => payload.op === "read_plan",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("(d) a revoked chat policy refuses the plan read before it reaches Native, as the send check does (D64)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    let policyAllowed = true;
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      policyDbExecute: async () =>
+        readAnswer([
+          {
+            ai_policy: policyAllowed
+              ? FULL_AI_POLICY_JSON
+              : DISABLED_POLICY_JSON,
+          },
+        ]),
+      responses: [END_RESPONSE],
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        policyAllowed = false;
+        const binding = input.bindings?.find(
+          (candidate) => candidate.name === "get_session_plan",
+        );
+        if (!binding) throw new Error("read binding missing");
+        await expect(
+          binding.execute(
+            {},
+            { toolCallId: "call-read", signal: input.signal },
+          ),
+        ).rejects.toThrow();
+      },
+    });
+    const { context } = h.newContext();
+    await h.owner.start(context, startRequest(TURN_A));
+
+    expect(sessionWorkMain).not.toHaveBeenCalled();
+  });
+
+  it("(e) a done in the same response as a proposal is refused before Native, and the proposal still runs (D65)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      responses: [
+        callsResponse([
+          {
+            id: "call-done",
+            name: "update_session_plan",
+            input: {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "done",
+            },
+          },
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    const pending = sessionWorkMain.mock.calls.find(
+      ([payload]) =>
+        payload.op === "record_task_link" && payload.outcome === "pending",
+    )?.[0];
+    await h.owner.answer(
+      context,
+      proposalAnswer(question, {
+        stagingId: pending?.refId,
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    completed(await started);
+
+    expect(observed.errors).toEqual([
+      { id: "call-done", message: "SESSION_PLAN_REFUSED" },
+    ]);
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
+      "read_plan",
+      "record_task_link",
+      "record_task_link",
+    ]);
+  });
+
+  it("(f) the plan writes are capped by the turn's tool-call budget, and a refused call never reaches Native (D54)", async () => {
+    const sessionWorkMain = planNative("in_progress");
+    const observed = newObserved();
+    const setStatus = (id: string): ScriptedCall => ({
+      id,
+      name: "update_session_plan",
+      input: {
+        action: "set_task_status",
+        taskId: "task-1",
+        expectedTaskVersion: 1,
+        status: "in_progress",
+      },
+    });
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      responses: [
+        callsResponse([setStatus("call-1")]),
+        callsResponse([setStatus("call-2")]),
+        callsResponse([setStatus("call-3")]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    await h.owner.start(
+      context,
+      startRequest(TURN_A, { loop: { maxToolCalls: 2 } as never }),
+    );
+
+    expect(
+      sessionWorkMain.mock.calls.filter(
+        ([payload]) => payload.op === "set_task_status_agent",
+      ),
+    ).toHaveLength(2);
+    expect(observed.results.map((r) => r.id)).toEqual(["call-1", "call-2"]);
+    expect(observed.errors).toEqual([
+      { id: "call-3", message: "SESSION_PLAN_LIMIT_EXCEEDED" },
+    ]);
+  });
+
+  it("(g) after the renderer reports the authority revoked, the link settles failed once and no plan read or write follows (D67)", async () => {
+    // The revocation takes effect once the renderer's refusal has settled the link: from
+    // then on the chat policy refuses every plan call (D67).
+    let policyAllowed = true;
+    const sessionWorkMain = planNative("in_progress", (payload) => {
+      if (payload.outcome === "failed") policyAllowed = false;
+    });
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      policyDbExecute: async () =>
+        readAnswer([
+          {
+            ai_policy: policyAllowed
+              ? FULL_AI_POLICY_JSON
+              : DISABLED_POLICY_JSON,
+          },
+        ]),
+      responses: [
+        callsResponse([
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+          { id: "call-read", name: "get_session_plan", input: {} },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(context, {
+      requestId: question.requestId,
+      refusal: "authority-revoked",
+    });
+    await started.catch(() => undefined);
+
+    expect(observed.errors.map((error) => error.id)).toEqual(
+      expect.arrayContaining(["call-propose", "call-read"]),
+    );
+    expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
+      "read_plan",
+      "record_task_link",
+      "record_task_link",
+    ]);
+    expect(sessionWorkMain.mock.calls.at(-1)?.[0]).toMatchObject({
+      op: "record_task_link",
+      outcome: "failed",
+    });
+  });
+
+  it("keeps the flag closed in this change (D15, D61)", () => {
+    expect(SESSION_PLAN_TOOLS_OPEN).toBe(false);
   });
 });
 
