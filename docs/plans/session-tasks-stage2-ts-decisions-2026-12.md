@@ -41,7 +41,7 @@
 
 ## 3. 信頼境界（GDX-PRECHECK-001）
 
-- **信頼するもの**：作者本人の操作、アプリの本体（main・Native）、turn の identity（main が発行）。
+- **信頼するもの**：作者本人の操作、アプリの本体（main・Native）、turn の identity（main が発行し、turn の開始時に受け取って turn の間は保持する値。AI は渡せない）。
 - **信頼しないもの**：AI の出力と引数、作品や外部の文章に仕込まれた指示、保存された手順の文、renderer の入力。
 - **新しい口**：main 専用の N-API（`sessionWorkMain`）。renderer の IPC には載せない。静的試験で固定する（受入れ 5）。
 - **外へ出るもの**：手順の題・条件・理由が AI の提供元へ（問 458）。送信先は増やさない。
@@ -89,6 +89,7 @@
   4. TS と Rust（build.rs）の両方の検査が、他の道具の `plan` を拒む試験を持つ。
   5. manifest の JSON は renderer の起動 graph に入る見込みなので、増分を測って報告する（非 H2 の枠 +4,096 B 内。独立 commit）。
 - **U4（了承）：** 自動では閉じない。AI は done にできない。作者は done にできる。`authority-revoked` で renderer が実行しなかったと返した時だけ `failed` にする。release-limits 用に「結果不明の pending は、作者が閉じるまで AI の done を止める」を 1 行報告に付ける。
+- **U4 の (a) の後の行（12-21）：** pending は作者が反映も破棄もできる。failed は反映を拒む（failed→applied は Conflict）。release-limits 用に「反映の経路によっては、手順の完了の根拠にならない」を併せて付ける。pre-(a) の「反映できず、破棄だけ」は使わない。
 - **U5（軽い品質ゲートは PR の前、LLM の影響評価は旗を開ける前）：** 説明文は grimodex-author の手順で短く書き、`test:quality` と関連の検査を PR の前に通す。LLM を使う評価の実走（API 費用）は、旗が閉じている間は説明文が AI に出ないため、旗を開ける前の条件として PR 本文と本記録に書く。impact-gate の skill が PR 前の実施を必須にしているかは、skill を読んで確かめて報告する（未確認）。
 - **FYI（D16）：** 了承。
 - **順序：** 段 2（manifest と ADR）→ 3（読み）→ 4（書き）→ 5（提案の受付）→ 6（旗）→ 7（起動 JS の測定）。push はしない。
@@ -180,12 +181,15 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 | D64 | 読みと書きの確認は、既存の `assertTurnAuthority`（停止・失効・`projectAiChatPolicyAllows`）を注入する（D42）。停止の確認は `assertActionLive`（N-API の呼出しの前と後。D30）。新しい確認は作らない。 | D42、D30、D25。 |
 | D65 | 同じ応答の done の規則（受入れ 7）は、送信の関数（`sendFor`）が応答を受けた直後に、応答の全部の `tool_use` へ `sameResponseDoneRefusals` を適用し、拒む呼出しの toolCallId を turn の集合に入れる。update の束の前で、その呼出しを `SESSION_PLAN_REFUSED` で拒む（N-API も上限も使わない）。同じ応答の提案は実行する。 | D41、受入れ 7。応答の全部を見られるのは `sendFor` だけ。 |
 | D66 | 結び付けの口（`sessionPlanProposal`）は、旗が開いている時だけ使う。閉じていれば、注入があっても読みも書きも走らない（D49 の既定）。本番の注入は `index.ts` で、旗の値が真の時だけ行う。 | D49（本番の注入は段 6、旗と一緒）。 |
-| D67 | 失効後の例外（統合の了承）：settle は pending→failed の 1 種だけ（`outcome: "failed"` の固定）。失効の後は `assertLive` を呼ばない（例外だから）。AI の読み・書き・新しい結び付けは、失効の後は確認で拒む（N-API を呼ばない）。試験は (g)、(g2)、(g3)。回答の処理は、回答のたびに先に `assertTurnAuthority` を行う（既存）。その確認が chat の政策の拒否で落ち、回答が拒否（`refusal`）だった時は failed にする（(g2)、統合の判断 3、12-20。失効の拒否（U4）と同じ扱い）。結果（`result`）の回答が落ちた時は pending のまま（(g4)）：renderer は回答の前に提案を実行して staging に置くので、failed にすると提案の実在と矛盾し、後の settle が Rust で Conflict になる（settled→other）。政策の分岐が投げた例外に印（`chatPolicyRefusals`、同一性で判定）を付け、回答の catch が拒否の回答の時だけ、その例外を `refusedAnswerChecks` へ移す。link の失敗の処理はその集合を見る。renderer の拒否が main の確認を通った時も failed（(g)）。利用者の停止は pending のまま（(g3)）：停止の `cancel` は問いを `MastraAgentLoopStopped` で閉じ、政策の分岐を通らないので印は付かない。残る制限：印は順序に依存する。政策の失効を別の確認（送信の前の確認など）が先に見つけて停止が立つと、回答の時の確認は印を付けずに止まり、拒否の回答でも pending が残る（D11a の既定どおり）。 | D14 の注記、D11a、統合の了承。 |
+| D67 | 失効後の例外（統合の了承）：settle は pending→failed の 1 種だけ（`outcome: "failed"` の固定）。失効の後は `assertLive` を呼ばない（例外だから）。AI の読み・書き・新しい結び付けは、失効の後は確認で拒む（N-API を呼ばない）。試験は (g)、(g2)、(g3)。回答の処理は、回答のたびに先に `assertTurnAuthority` を行う（既存）。その確認が chat の政策の拒否で落ち、回答が拒否（`refusal`）だった時は failed にする（(g2)、統合の判断 3、12-20。失効の拒否（U4）と同じ扱い）。結果（`result`）の回答が落ちた時は pending のまま（(g4)）：renderer は回答の前に提案を実行して staging に置くので、failed にすると提案の実在と矛盾し、後で提案が実在して settle(proposed) が来ても、`update_outcome` は failed→proposed を成功（Unchanged）とする。Conflict になるのは failed→applied（反映）と failed→rejected（破棄）だけなので、failed にすると作者が反映できなくなる。そのため pending のまま残す（(a) の後）。政策の分岐が投げた例外に印（`chatPolicyRefusals`、同一性で判定）を付け、回答の catch が拒否の回答の時だけ、その例外を `refusedAnswerChecks` へ移す。link の失敗の処理はその集合を見る。renderer の拒否が main の確認を通った時も failed（(g)）。利用者の停止は pending のまま（(g3)）：停止の `cancel` は問いを `MastraAgentLoopStopped` で閉じ、政策の分岐を通らないので印は付かない。残る制限：印は順序に依存する。政策の失効を別の確認（送信の前の確認など）が先に見つけて停止が立つと、回答の時の確認は印を付けずに止まり、拒否の回答でも pending が残る（D11a の既定どおり）。 | D14 の注記、D11a、統合の了承。 |
 | D68 | 結合試験（D35、統合の条件 (c)、同じ試験群）：(a) 旗を開いた経路：get_session_plan → update（in_progress にする）→ propose（pending を質問の前に書く）→ 受入れ → proposed。(b) 旗が閉じた既定：両名は束にも定義にも現れず、呼ばれても拒み、読みも書きも 0 回。結び付けの口を注入しても、旗が閉じていれば読みも書きも 0 回。(c) 停止（cancel）で読みと書きが拒まれる。(d) 権限失効（chat 方針の変更）で読みと書きが拒まれる。(e) 同じ応答の done は拒み、提案は実行する。(f) cap は turn の `maxToolCalls`（D54 の配線）。 | D35、受入れ 7・11・13・20、統合の条件 (c)。 |
 | D69 | 未決（12-20 時点）：取り込み後の起動時の JS の再計測（§12）、道具の説明文の品質ゲートの評価（U5、§11 の追補）、`mastraTurnOwner.ts` の既存の `no-useless-assignment`（触らない）。pipeline spec は 12-20 に通過（§11 の追補）。 | 統合の指示。 |
 | D70 | 境界（統合の判断 1、12-20）：許可一覧は広げない。`sessionPlanRead.ts`・`sessionPlanWrite.ts`・`sessionPlanProposal.ts` と、それぞれの試験を `electron/main/sessionWork/` へ移す。三つは `mastra/` の runtime・adapter・loader を import しない（leaf）。移動を妨げたのは型 `MastraAgentToolBinding` だけで、その型を `electron/shared/agentToolBinding.ts` へ移し、`agentToolAdapter.ts` は再 export する。owner と `index.ts` は新しい場所から import する。静的試験 `electron/main/sessionWork/sessionWork.static.test.ts` が leaf であることを固定する。 | 統合の判断 1（配置で解く。移せない時だけ許可一覧に、具体の名前で足す）。`agentLanguageModel.test.ts` は変えていない。 |
 | D71 | 旗を開ける前の条件・未確認（統合、12-20）：道具の schema の追加の鍵（`maxItems`・`additionalProperties`、update の定義）が、Anthropic の実 API で受け付けられるかは未確認。送信の経路の試験は済み（`grimodex-ai` の `anthropic_agent_body_keeps_tool_input_schema_keywords_verbatim`、3670a2e46、1 件通過。`input_schema` は JSON の値のまま本文に入る）。実呼出しは、Anthropic の残高が 12-14 に失効しているため今は取れない（統合の返事）。送信は既存の経路で新しい送信先ではないが、実呼出しは利用者に伺う事項なので、旗を開ける時の確認に載せる。旗は閉じたまま。 | 統合の条件（12-20）。 |
 | D72 | PR の前に 1 件（統合、12-20、済）：同じ応答の done の実 SDK ループの試験（`toolCallId.test.ts`、「refuses a done that shares a response with a proposal …」）。fixture に、応答ごとの呼出しと、計画の道具の任意の欄（既定では従来どおり）を足した。提案の質問には回答し、done は Native に届かず SESSION_PLAN_REFUSED で拒まれ、拒みは次の送信で模型に届くことを見る。集合の id を書き換えると（変異）、done が Native に届いて試験が落ちることを確かめた。owner の試験 (e) は脚本の応答で、実 SDK の id の対応は通らない。この試験は結び付けの口（`sessionPlanProposal`）を注入していない：見るのは、提案の質問の配送と回答、done の拒み（Native に届かない）まで。link の更新は見ていない（owner の試験 (g)〜(g4) で見る）。段 7 の計測（§12）は、判断の修正（34cdb56e9）を含む code commit で取り直した。 | 統合の条件。 |
+| D73 | pending または proposed の link からも、本文の保存と同じ取引で applied に記録する（(a)）。staging が proposed の時だけ（`accept_prose_stage_in_tx` の確認）。failed からの反映は拒む（Conflict のまま）。(Applied, Reverted) は従来どおり。link の行が無い反映は、`record_prose_outcome_in_tx` の早期 return で従来どおり。 | P2-1（review、Opus、12-20）の (a)。統合の了承。試験：`apply_requires_a_staged_link`、`apply_accepts_a_pending_link`、`unlinked_mcp_proposal_preserves_task_across_apply_and_revert`。commit 65667d5f5。 |
+| D74 | (Applied, Proposed) の settle は Unchanged（成功）。Conflict にしない：TS の settle が UNSETTLED を投げると、「提案は保留のまま」という偽の事実になる。 | 統合の了承。試験 `settle_proposed_after_apply_leaves_the_link_applied`。 |
+| D75 | 旧 accept（`agent_accept_prose_stage_impl`）は link を記録しない（staging を accepted にするだけ）。事実：`useAgentProseStaging.ts:632` は、staging id はあるが stagedProse が無い時に呼ぶ。`autoApplyProse.ts:299` は非 Electron（`atomic` が偽）の時に呼ぶ。その後は反映も破棄も `proposed` の確認で拒まれ、画面からその link を閉じる口は無い。旗を開ける前の条件として、選択を利用者に伺う：(a) 旧 accept も Applied を記録する（①の範囲が広がり、legacy の試験の期待が変わる）、(b) 旧 accept の呼出し元を link 付きの反映の経路へ寄せる、(c) 画面に見える制限として受け入れ、作者が Proposed の link を閉じられないことを制限として書く。推奨は書かない。 | 統合が利用者へ伺う（旗を開ける前の条件）。未決。 |
 
 ### 段 6 の検証の実行結果
 
@@ -251,3 +255,12 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 - **まとめ（記録の基準）：** nir1-entity-relation-review は「40 コマンドは取り込み前の単独の実行で通過、1 コマンドは取り込み後に単独で通過」。全 suite が一回の実行で通ったとは書かない。pin・golden・manifest・evals は更新していない。
 - **起動 JS の計測（直列、heavy-build.lock）：** 基点 c5ee06470 は CI の値と一致（初回 gzip 1,241,456、MapPanel 100,495）。候補 6d1f6758e（② ＋ master の取り込み）：初回 gzip 1,241,435（−21 B。余り 966 B）、MapPanel gzip 100,487（−8 B。余り 213 B）。main.cjs 4,647,500 → 4,672,496（+24,996 B）、preload.cjs は変化なし、mastra-agent.cjs +550 B。main.cjs の増分は、新しい module の本体の分（外部依存は増えていない。統合が差分の import で確認）。記録：`handoff/startup-js-stage2-ts-20261220/` の `base-c5ee-c5ee06470`、`cand-6d1f67-6d1f6758e`。
 - **一括の試験が落ちうる事実：** `fts::identity_search` の関連規則の試験は、負荷で一度落ちうる（150 ms の期限。12-20 の crate 全体の実行で 1 回のみ）。
+
+### 12-21 の追補：P3 の記録（②の Opus review を出典）
+
+- 出典：`/home/grimodex/fusion-eval-data/handoff/review-sessiontasks-stage2-ts-opus-20261220.md`。
+- P3-1、P3-3、P3-5、P3-6、P3-7、P3-9、P3-10 は、上の commit と本文の記録で閉じた（直し済み）。
+- P3-2：期限が beforeSend の前に決まる。記録のみ、直さない。
+- P3-4：D14 の書込みの後で停止すると、履歴に skipped が残る。記録のみ（重複の余地）。
+- P3-8：2 本が「Tool unavailable this turn.」の空の定義として表に載る。記録のみ。
+- P3-11：次の依頼文は ② の切り出しを書く（`origin/master...HEAD` から ① の 14 ファイルを除く）。

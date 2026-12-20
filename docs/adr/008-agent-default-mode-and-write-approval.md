@@ -340,6 +340,6 @@ Agent Auto既定化後、設定破損が自動書き込み許可へ変換され�
 
 1. **理由。** §3 の値（と `ui`）には、作品の本文と版を変えず、作者の作業の状態（手順）だけを AI が変える道具の値が無い。利用者は、手順の道具の 2 本を承認なしにすると決めた（問 471、2026-12-20）。
 2. **範囲。** 名指しの 2 本に限る。`get_session_plan` は `read / none` の道具で、Mastra の許可一覧に入る（段 3）。manifest には入れない（read の派生集合にも入らない）。`update_session_plan` は `plan / none` で、manifest にこの 1 本だけ入る。TS と Rust（build.rs）の検査が、ほかの道具の `plan` を拒む。`request_task_grant` は含めない。
-3. **扱い。** `plan` の `approvalMode` は `none`。作品の正本（本文と版）は変えない。手順の状態は main が DR-RB-2 の表で強制する。`done` は DR-RB-3 の条件を満たす時だけで、手順の題・条件の書き換えと削除はできない。
+3. **扱い。** `plan` の `approvalMode` は `none`。作品の正本（本文と版）は変えない。手順の状態はアプリの本体（Rust）が DR-RB-2 の表で強制する。`done` は DR-RB-3 の条件を満たす時だけで、手順の題・条件の書き換えと削除はできない。
 4. **変えないもの。** §4 の Capability の発行の時点、Invariants、`requiresUserConfirmation`（2 本とも偽）。手順の道具は、capability の発行・承認の経路・renderer の executor・MCP の道具の一覧に出ない（静的試験で固定）。
 5. **広げる場合。** 2 本以外へ `plan` を広げる、承認の有無を変える、または手順の変更が作品の内容に及ぶ場合は、利用者に確認し、本 ADR を改める（既存の `ui` の追補と同じ規則）。
