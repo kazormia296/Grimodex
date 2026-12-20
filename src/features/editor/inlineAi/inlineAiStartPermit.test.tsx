@@ -224,10 +224,54 @@ it.each(["T3 変換中", "T4 lease", "T8 帯"])(
       await generate();
       expect(prepare).toHaveBeenCalledTimes(1);
       expect(start).not.toHaveBeenCalled();
-      expect(toast.error).not.toHaveBeenCalled();
+      // 押した時点の同期の failed は、前の保存の失敗が残っている。通知を一度だけ出す。
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+        i18next.t("inlineAi.saveNotConfirmed"),
+      );
     }
   },
 );
+
+it("T8 待ちの途中で届いた Promise の failed は、保存側の通知だけにする", async () => {
+  const release = hold();
+  const run = pane().generate();
+  release("failed");
+  await run;
+  expect(start).not.toHaveBeenCalled();
+  expect(toast.error).not.toHaveBeenCalled();
+});
+
+it("T8 待つ途中の同期の failed は、押した時の通知と重ねない", async () => {
+  prepare.mockReturnValueOnce("deferred").mockReturnValueOnce("failed");
+  const run = pane().generate();
+  await vi.advanceTimersByTimeAsync(50);
+  await run;
+  expect(prepare).toHaveBeenCalledTimes(2);
+  expect(start).not.toHaveBeenCalled();
+  expect(toast.error).not.toHaveBeenCalled();
+});
+
+it("T8 本物の保存が失敗したあとの押下は、同期の failed を一度だけ通知する", async () => {
+  const failing = renderHook(() =>
+    useAutoSave(async () => {
+      throw new Error("保存に失敗");
+    }, 2000),
+  );
+  const save = failing.result.current;
+  save.schedule();
+  prepare.mockImplementation((canSave) => save.prepare(() => true, canSave));
+  const notConfirmed = i18next.t("inlineAi.saveNotConfirmed");
+  const { generate } = pane();
+  await generate();
+  expect(start).not.toHaveBeenCalled();
+  // 最初の押下は保存の失敗（保存側の通知）だけで、開始しなかった理由は重ねない。
+  expect(toast.error).toHaveBeenCalledTimes(1);
+  expect(toast.error).not.toHaveBeenCalledWith(notConfirmed);
+  await generate();
+  expect(start).not.toHaveBeenCalled();
+  expect(toast.error).toHaveBeenCalledTimes(2);
+  expect(toast.error).toHaveBeenLastCalledWith(notConfirmed);
+});
 
 it.each(["変換中", "未取消の失敗", "書込み末尾"])(
   "T5 Grid の%sを保存より先に拒否する",

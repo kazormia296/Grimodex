@@ -450,14 +450,23 @@ export function useInlineAiDiff(
             toast.error(i18next.t("inlineAi.saveNotConfirmed"));
             return true;
           }
-          function prepared(result: Awaited<ReturnType<PrepareInlineAiSave>>) {
+          function prepared(
+            result: Awaited<ReturnType<PrepareInlineAiSave>>,
+            press = false,
+          ) {
             saving = false;
             if (settled || !current()) return leave();
             if (expired() || result === "deferred") return;
+            // 押した時点で同期に "failed" なら、前の保存の失敗が残っている。その失敗の
+            // 通知は出し済みで今は見えないので、開始しなかった理由を一度だけ伝える。
+            // 待つ途中に届いた "failed" は保存側が通知済みなので、ここでは重ねない。
+            if (press && result === "failed")
+              toast.error(i18next.t("inlineAi.saveNotConfirmed"));
             finish(result === "done");
           }
           // 保存中も離脱と期限だけは監視し、同じ Promise を取り直さない。
-          function check() {
+          // press は押した直後の最初の確認（同期の結果の扱いを変える）。
+          function check(press = false) {
             const prepare = prepareRef.current;
             if (
               !prepare ||
@@ -468,7 +477,7 @@ export function useInlineAiDiff(
             if (expired()) return;
             if (!saving) {
               const result = prepare(canSave);
-              if (typeof result === "string") prepared(result);
+              if (typeof result === "string") prepared(result, press);
               else {
                 saving = true;
                 void result.then(prepared, leave);
@@ -477,7 +486,7 @@ export function useInlineAiDiff(
             if (!settled)
               timer = setTimeout(check, Math.min(50, deadline - Date.now()));
           }
-          check();
+          check(true);
         });
         if (!started || useInlineAiStore.getState().sessionId !== sessionId)
           return;
