@@ -242,6 +242,14 @@ pub(super) const MISSING_PARENT_EDGES: &[MissingParentEdge] = &[
         "snippet_source_message",
     ),
     edge(
+        T::Events,
+        "author_reveal_scene_id",
+        Tn,
+        SetNull,
+        Body,
+        "event_reveal_scene",
+    ),
+    edge(
         T::PostEffectAnnotations,
         "run_id",
         Run,

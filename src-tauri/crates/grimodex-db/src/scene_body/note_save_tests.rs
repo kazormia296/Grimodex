@@ -271,7 +271,20 @@ fn legacy_note_body_save_chains_from_version_without_change_feed() {
     rename_save_delete_undo_and_save(&db, first.content_version);
 }
 
-fn rename_save_delete_undo_and_save(db: &Database, first_version: i64) {
+#[test]
+fn a_note_can_be_renamed_and_saved_after_the_v56_author_column_upgrade() -> anyhow::Result<()> {
+    for migrate in [Database::migrate, Database::migrate_for_restore_preflight] {
+        let db = fixture();
+        let note = create_node(&db, PROJECT, NOTE, "note", None);
+        assert_eq!(note.get("contextMode"), Some(&Value::Null));
+        db.with_conn(crate::migrate::strip_author_column_for_test)?;
+        migrate(&db)?;
+        rename_and_save(&db, note["version"].as_i64().expect("version"));
+    }
+    Ok(())
+}
+
+fn rename_and_save(db: &Database, first_version: i64) {
     tree_node_patch(
         db,
         serde_json::from_value(json!({
@@ -288,6 +301,10 @@ fn rename_save_delete_undo_and_save(db: &Database, first_version: i64) {
         db,
         body(NOTE, "note-after-rename", first_version, "改題後の本文"),
     );
+}
+
+fn rename_save_delete_undo_and_save(db: &Database, first_version: i64) {
+    rename_and_save(db, first_version);
     let before_delete = snapshot(db, PROJECT, NOTE);
     let deleted = tree_node_delete(
         db,

@@ -1592,6 +1592,7 @@ fn drain_freshness(db: &Database) {
 fn edited_revisions_pass_chronicle_prepare_and_apply_as_unmarked_events() {
     let fixture = Fixture::new();
     let db = Database::new(&fixture.path).expect("Native private fixture");
+    db.migrate().expect("migrate the private fixture copy");
     enable_manual_apply(&db);
     let revisions = current_revisions(&db);
     assert_eq!(revisions.len(), 2);
@@ -1647,6 +1648,7 @@ fn edited_revisions_pass_chronicle_prepare_and_apply_as_unmarked_events() {
 fn approved_nonsecret_child_stays_eligible_after_unmarked_chronicle_apply() {
     let fixture = Fixture::new();
     let db = Database::new(&fixture.path).expect("Native private fixture");
+    db.migrate().expect("migrate the private fixture copy");
     enable_manual_apply(&db);
     let revisions = current_revisions(&db);
     assert_eq!(revisions.len(), 2);
@@ -1721,6 +1723,7 @@ fn application_dependency_edges(db: &Database) -> (i64, i64) {
 fn edited_revision_apply_survives_undo_and_redo_as_unmarked_events() {
     let fixture = Fixture::new();
     let db = Database::new(&fixture.path).expect("Native private fixture");
+    db.migrate().expect("migrate the private fixture copy");
     enable_manual_apply(&db);
     let revisions = current_revisions(&db);
     let prepare = chronicle_prepare_payload(&db, &fixture, "era-undo-request", &revisions);
@@ -1819,6 +1822,7 @@ fn apply_all_current(db: &Database, fixture: &Fixture, request_id: &str) -> Prep
 fn title_only_edited_revision_applies_with_the_edited_title() {
     let fixture = Fixture::new();
     let db = Database::new(&fixture.path).expect("Native private fixture");
+    db.migrate().expect("migrate the private fixture copy");
     enable_manual_apply(&db);
     let edited = create_native_child(&db, &fixture, fixture.child(), |payload| {
         payload["title"] = json!("作者が直した題");
@@ -1837,6 +1841,7 @@ fn title_only_edited_revision_applies_with_the_edited_title() {
 fn twice_edited_disclosure_revision_applies() {
     let fixture = Fixture::new();
     let db = Database::new(&fixture.path).expect("Native private fixture");
+    db.migrate().expect("migrate the private fixture copy");
     enable_manual_apply(&db);
     let current = native_fresh_nonsecret_child(&db, &fixture);
     apply_all_current(&db, &fixture, "era-twice-request");
@@ -1850,6 +1855,7 @@ fn twice_edited_disclosure_revision_applies() {
 fn four_times_edited_disclosure_revision_applies() {
     let fixture = Fixture::new();
     let db = Database::new(&fixture.path).expect("Native private fixture");
+    db.migrate().expect("migrate the private fixture copy");
     enable_manual_apply(&db);
     let mut current = fixture.child().to_owned();
     for secret in [true, false, true, false] {
@@ -5629,6 +5635,7 @@ fn editing_an_unrelated_scene_does_not_stop_the_import() {
             Fixture::multi_window(false)
         };
         let db = Database::new(&fixture.path).expect("Native private fixture");
+        db.migrate().expect("migrate the private fixture copy");
         enable_manual_apply(&db);
         let (writ, fire) = (
             fixture.child_of("three", WRIT),
@@ -5712,6 +5719,7 @@ fn chronicle_event_ids_follow_the_applied_events() {
 
     let fixture = Fixture::new();
     let db = Database::new(&fixture.path).expect("Native private fixture");
+    db.migrate().expect("migrate the private fixture copy");
     enable_manual_apply(&db);
     let revisions = current_revisions(&db);
     assert_eq!(revisions.len(), 2);
