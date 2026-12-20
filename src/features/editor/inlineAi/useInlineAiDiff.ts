@@ -2,6 +2,14 @@ import { useEffect, useCallback, useLayoutEffect, useRef } from "react";
 import type { Editor } from "@tiptap/core";
 import i18next from "i18next";
 import { toast } from "sonner";
+import {
+  canScheduleQuiescenceMutation,
+  subscribeQuiescenceLease,
+} from "@/application/lifecycle/quiescenceLease";
+import { externalDocumentStateKey } from "@/features/concurrency/externalWriteStore";
+import type { AutoSave } from "@/hooks/useAutoSave";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
+import { isEditorComposing } from "../pendingForeshadowRefresh";
 import { isBeatStreaming } from "../beat/insertBeatStream";
 import { isGridBeatPending } from "../beat/gridBeatMutationQueue";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
@@ -54,6 +62,11 @@ import {
 } from "./stagedProsePreview";
 import { dispatchAsOneUndoStep } from "./dispatchAsOneUndoStep";
 import { rangeHoldsText, stopInlineAiAfterDrift } from "./inlineAiDrift";
+
+const SAVE_TIMEOUT_MS = 10_000;
+export type PrepareInlineAiSave = (
+  canSave: () => boolean,
+) => ReturnType<AutoSave["prepare"]>;
 
 export interface ProvidedTextOptions {
   mode: "insert" | "replace";
@@ -189,7 +202,22 @@ export function useInlineAiDiff(
   activeEditorGroup: GroupIndex | null = null,
   projection?: InlineAiProjectionAuthority,
   splitSceneKey?: DocumentKey | null,
+  prepareSave?: PrepareInlineAiSave,
 ) {
+  const prepareRef = useRef(prepareSave);
+  const pendingStart = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    prepareRef.current = prepareSave;
+  }, [prepareSave]);
+  // 同じ編集器で投影が往復しても、離れた時点で旧要求を失効させる。
+  const renderedKey =
+    projection?.readyRef.current && isProjectionWritable(projection)
+      ? projection.keyRef.current
+      : null;
+  useLayoutEffect(
+    () => () => pendingStart.current?.(),
+    [editor, projection, renderedKey, splitSceneKey],
+  );
   const lastCallRef = useRef<{
     command: InlineAiCommand;
     context: InlineAiContext;
@@ -368,6 +396,91 @@ export function useInlineAiDiff(
           return;
         }
         if (useInlineAiStore.getState().sessionId !== sessionId) return;
+      } else if (prepareRef.current) {
+        if (pendingStart.current) return;
+        const canSave = () =>
+          currentEditor.current === editor &&
+          !editor.isDestroyed &&
+          isProjectionCurrent(projection, projectionKey) &&
+          isProjectionWritable(projection) &&
+          useInlineAiStore.getState().status === "idle" &&
+          !isEditorComposing(editor);
+        const current = () =>
+          canSave() &&
+          projection?.documentKeyRef?.current === documentKey &&
+          canScheduleQuiescenceMutation() &&
+          (!documentKey ||
+            !hasExternalEditConflictForStateKey(
+              externalDocumentStateKey(documentKey),
+            ));
+        const snapshot = captureEditorSendSnapshot(editor);
+        const startIfFresh = () =>
+          isSplitInlineAiSnapshotCurrent(editor, snapshot) &&
+          !gridBlocks(projection) &&
+          !needsSplitInlineAiPreparation(editor, splitSceneKey) &&
+          !isBeatStreaming(editor) &&
+          !isAiFeatureBlockedByPolicy("bodyWrite") &&
+          !isWriteRestrictedByLicense() &&
+          start();
+        const deadline = Date.now() + SAVE_TIMEOUT_MS;
+        const started = await new Promise<boolean>((resolve) => {
+          let settled = false;
+          let saving = false;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const leave = () => finish(false);
+          const unsubscribe = useInlineAiStore.subscribe((state) => {
+            if (state.status !== "idle") leave();
+          });
+          const unsubscribeLease = subscribeQuiescenceLease(() => {
+            if (!canScheduleQuiescenceMutation()) leave();
+          });
+          pendingStart.current = leave;
+          function finish(done: boolean) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            unsubscribe();
+            unsubscribeLease();
+            pendingStart.current = null;
+            resolve(done && startIfFresh());
+          }
+          function expired() {
+            if (Date.now() < deadline) return false;
+            leave();
+            toast.error(i18next.t("inlineAi.saveNotConfirmed"));
+            return true;
+          }
+          function prepared(result: Awaited<ReturnType<PrepareInlineAiSave>>) {
+            saving = false;
+            if (settled || !current()) return leave();
+            if (expired() || result === "deferred") return;
+            finish(result === "done");
+          }
+          // 保存中も離脱と期限だけは監視し、同じ Promise を取り直さない。
+          function check() {
+            const prepare = prepareRef.current;
+            if (
+              !prepare ||
+              !current() ||
+              (documentKey && isGridBeatPending(documentKey.id))
+            )
+              return leave();
+            if (expired()) return;
+            if (!saving) {
+              const result = prepare(canSave);
+              if (typeof result === "string") prepared(result);
+              else {
+                saving = true;
+                void result.then(prepared, leave);
+              }
+            }
+            if (!settled)
+              timer = setTimeout(check, Math.min(50, deadline - Date.now()));
+          }
+          check();
+        });
+        if (!started || useInlineAiStore.getState().sessionId !== sessionId)
+          return;
       } else if (!start()) {
         return;
       }
