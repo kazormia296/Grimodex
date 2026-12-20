@@ -69,6 +69,8 @@ import {
   type StagedProsePorts,
 } from "./applyStagedProse";
 
+const SAVE_WAIT_MS = 10_000;
+
 interface InlineAiDiffApi {
   showProvidedText: (
     text: string,
@@ -366,6 +368,20 @@ export function useAgentProseStaging(
     let attempting = false;
     let deferredByBeat = false;
     let replacementBase: ProseMirrorNode | null = null;
+    let waiting = false;
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    const settle = (run: () => void) => {
+      if (!waiting) return;
+      waiting = false;
+      clearTimeout(waitTimer);
+      run();
+    };
+    const expire = () => {
+      attempting = false;
+      replacementBase = null;
+      if (useProseStagingStore.getState().pending === pending) clearPending();
+      toast.error(i18next.t("inlineAi.proposalSaveNotConfirmed"));
+    };
     const replacementMoved = () =>
       replacementBase !== null &&
       !(isSplit
@@ -502,13 +518,17 @@ export function useAgentProseStaging(
           isCurrent() &&
           useInlineAiStore.getState().status === "idle" &&
           !isEditorComposing(editor);
-        void saveDocument(key, canSave, { prepare: true })
-          .then(() => {
+        const saved = () =>
+          settle(() => {
             if (!canSave() || replacementMoved() || hasUnsaved())
               return finish(false);
             attempting = false;
             tryShow();
-          })
+          });
+        waiting = true;
+        waitTimer = setTimeout(() => settle(expire), SAVE_WAIT_MS);
+        void saveDocument(key, canSave, { prepare: true })
+          .then(saved, (error) => settle(() => handleError(error)))
           .catch(handleError);
         return;
       }
@@ -535,6 +555,8 @@ export function useAgentProseStaging(
     tryShow();
     return () => {
       cancelled = true;
+      waiting = false;
+      clearTimeout(waitTimer);
       editor.off("transaction", onChange);
       compositionTarget?.removeEventListener("compositionend", onChange);
       unsubscribeLease();

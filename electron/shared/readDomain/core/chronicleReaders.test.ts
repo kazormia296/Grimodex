@@ -66,6 +66,7 @@ const EVENT_ROW = {
   kind: "generic",
   secret: 1,
   reveal_scene_id: null,
+  author_reveal_scene_id: null,
   created_at: "c",
   updated_at: "u",
   version: 2,

@@ -604,6 +604,41 @@ fn deleting_scenes_folders_and_notes_preserves_surviving_references() -> Result<
 }
 
 #[test]
+fn deleting_a_scene_records_the_event_whose_author_reveal_scene_it_was() -> Result<()> {
+    let db = db()?;
+    create_node(&db, "root", "scene", None, "a0")?;
+    // 出来事は場面を sceneIds で指さない（既存の記録の /sceneIds を混ぜない）。
+    create_event(&db, "event", json!({}))?;
+    // 直接の SQL で欄を書くと、変更の記録（指紋）と食い違う。人の更新の経路で設定する。
+    let context = human();
+    let author = dto(wire(
+        &context,
+        json!({
+            "eventId": "event", "baseVersion": stamp(&db, "events", "event")?.0,
+            "authorRevealSceneId": "root",
+        }),
+    ));
+    agent_event_update_with_authority_impl(&db, author, context)?;
+    let receipt = delete_node(&db, "root")?;
+    assert_update(
+        &db,
+        &receipt,
+        narrative_object_key("event", "event"),
+        &["/authorRevealSceneId"],
+    )?;
+    db.with_conn(|conn| {
+        let value: Option<String> = conn.query_row(
+            "SELECT author_reveal_scene_id FROM events WHERE id = 'event'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(value, None, "the foreign key clears the author's scene");
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
 fn deleting_a_pov_referenced_by_hundreds_of_scenes_uses_one_transaction() -> Result<()> {
     const SCENES: i64 = 501;
     let db = db()?;

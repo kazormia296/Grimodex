@@ -2,7 +2,9 @@ use anyhow::Context;
 use grimodex_core::workspace_schema::{
     codex_fts_has_entry_id, has_current_schema_checkpoint_invariants, has_v53_common_invariants,
     has_v54_schema_checkpoint_invariants, has_v55_codex_fts, has_v55_schema_checkpoint_invariants,
-    CODEX_FTS_DIRTY_TRIGGERS, LEGACY_CODEX_FTS_TRIGGERS, STRUCTURE_HEALTH_V54_DDL,
+    has_author_reveal_scene_column, has_v56_checkpoint_invariants_without_author_column,
+    CODEX_FTS_DIRTY_TRIGGERS,
+    LEGACY_CODEX_FTS_TRIGGERS, STRUCTURE_HEALTH_V54_DDL,
 };
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use std::time::Duration;
@@ -519,9 +521,8 @@ impl Database {
         Ok(())
     }
 
-    /// Restore preflight operates on a disposable copy and must retain the
-    /// historical full idempotent migration as its schema-compatibility probe.
-    /// 健全な v53〜v55 の版上げは、退避コピーでも差分の移行だけで行う。
+    /// 復元の検査（force_full）の移行。列の無い健全な版 53〜56 は差分移行、列のある健全な版 56 とそれ以外の版は全移行を通る。
+    /// 移行した写しは、復元などでそのまま作品の DB になる。
     /// Normal workspace open uses `migrate()` so current schemas stay on the
     /// read-only fast path.
     pub(crate) fn migrate_for_restore_preflight(&self) -> anyhow::Result<()> {
@@ -579,11 +580,16 @@ impl Database {
             }
         }
 
+        // 版 56 の腕は、述語 has_v56_checkpoint_invariants_without_author_column と同じ版 56 に固定している。
+        // SCHEMA_VERSION を上げる時は、この腕と述語を見直す。
         if (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
             || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
             || (current == 53 && has_v53_common_invariants(&conn)?)
+            || (current == SCHEMA_VERSION
+                && has_v56_checkpoint_invariants_without_author_column(&conn)?
+                && !has_author_reveal_scene_column(&conn)?)
         {
-            // 健全な v53〜v55 では既存行に触れる旧 migration を通らない。
+            // v56 で作者の開示場面の列だけが欠けた場合も、既存行を変える旧移行を通さない。
             let upgrade = conn.savepoint()?;
             Self::finish_schema_upgrade(&upgrade)?;
             upgrade.commit()?;
@@ -2653,6 +2659,7 @@ impl Database {
                                    CHECK(kind IN ('generic','birth','death')),
                 secret           INTEGER NOT NULL DEFAULT 0,
                 reveal_scene_id  TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL,
+                author_reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL,
                 created_at       TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at       TEXT NOT NULL DEFAULT (datetime('now')),
                 version          INTEGER NOT NULL DEFAULT 0
@@ -2696,6 +2703,14 @@ impl Database {
             &conn,
             "events",
             "reveal_scene_id",
+            "TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
+        )?;
+        // 作者が決める読者への開示の場面（問 480・485）。既定 NULL。既存の出来事は
+        // 空から始め、旧欄の値は移さない。既存 DB へは素 ALTER で追加する。
+        Self::add_column_if_missing(
+            &conn,
+            "events",
+            "author_reveal_scene_id",
             "TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
         )?;
         // 出来事の詳細（リッチテキスト = ProseMirror JSON）。既存 DB へは素 ALTER で追加。
@@ -5069,6 +5084,12 @@ impl Database {
             crate::codex_fts::rebuild_codex_fts(conn)?;
         }
         conn.execute_batch(grimodex_core::codex_state_storage::CODEX_STATE_V56_DDL)?;
+        Self::add_column_if_missing(
+            conn,
+            "events",
+            "author_reveal_scene_id",
+            "TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
+        )?;
         // Install the per-table clock triggers after all schema additions.
         crate::write_clock::install_write_clock_in_tx(conn)?;
         anyhow::ensure!(
@@ -11035,6 +11056,12 @@ impl Database {
 }
 
 #[cfg(test)]
+pub(crate) fn strip_author_column_for_test(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")?;
+    Ok(())
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
@@ -11120,6 +11147,122 @@ mod tests {
         })?;
         db.migrate()?;
         db.with_conn(assert_empty_v56)
+    }
+
+    #[test]
+    fn a_version_56_db_without_the_author_column_takes_the_differential_upgrade(
+    ) -> anyhow::Result<()> {
+        fn assert_untouched(conn: &Connection) -> anyhow::Result<()> {
+            assert_eq!(
+                conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?,
+                56
+            );
+            let (mode, payoffs): (Option<String>, i64) = conn.query_row(
+                "SELECT context_mode,
+                        (SELECT COUNT(*) FROM foreshadow_payoffs WHERE foreshadow_id = 'f')
+                   FROM tree_nodes WHERE id = 'note'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(mode, None);
+            assert_eq!(payoffs, 0);
+            Ok(())
+        }
+
+        for migrate in [Database::migrate, Database::migrate_for_restore_preflight] {
+            let path = temp_database_path("author-reveal-v56");
+            let db = Database::new(&path)?;
+            db.migrate()?;
+            let before = db.with_conn(|conn| {
+                strip_author_column_for_test(conn)?;
+                conn.execute_batch(
+                    "INSERT INTO projects (id) VALUES ('p');
+                     INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
+                     VALUES ('note', 'p', 'note', 'a0', NULL), ('scene', 'p', 'scene', 'a1', NULL);
+                     INSERT INTO foreshadows (id, project_id, title, payoff_scene_id,
+                         payoff_from_pos, payoff_to_pos, created_at, updated_at)
+                     VALUES ('f', 'p', '伏線', 'scene', 1, 2, 1, 1);",
+                )?;
+                assert!(has_v56_checkpoint_invariants_without_author_column(conn)?);
+                assert!(!has_current_schema_checkpoint_invariants(conn)?);
+                assert_untouched(conn)?;
+                Ok(conn.total_changes())
+            })?;
+            migrate(&db)?;
+            db.with_conn(|conn| {
+                assert_untouched(conn)?;
+                assert_eq!(conn.total_changes(), before, "旧データ修復を再実行しない");
+                assert!(has_current_schema_checkpoint_invariants(conn)?);
+                Ok(())
+            })?;
+            drop(db);
+            std::fs::remove_dir_all(path.parent().expect("test directory"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_healthy_version_56_db_with_the_column_runs_the_full_migration_under_force_full() -> anyhow::Result<()> {
+        // この試験は、列のある健全な版 56 の強制移行（force_full）が全移行を通る従来の挙動を保つことを確かめる。
+        // 全移行だけが書く context_mode の補修で判別する。
+        let path = temp_database_path("author-reveal-v56-full");
+        let db = Database::new(&path)?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id) VALUES ('p');
+                 INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
+                 VALUES ('note', 'p', 'note', 'a0', NULL);",
+            )?;
+            Ok(())
+        })?;
+        db.migrate_for_restore_preflight()?;
+        db.with_conn(|conn| {
+            let mode: Option<String> = conn.query_row(
+                "SELECT context_mode FROM tree_nodes WHERE id = 'note'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(mode.as_deref(), Some("mentioned"));
+            Ok(())
+        })?;
+        drop(db);
+        std::fs::remove_dir_all(path.parent().expect("test directory"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_unhealthy_version_56_db_without_the_author_column_takes_the_full_migration() -> anyhow::Result<()> {
+        // 列の無い版 56 でも、codex 状態の表が健全でなければ差分移行に入らず、全移行で検査する。
+        // 全移行だけが書く context_mode の補修で判別する。
+        let path = temp_database_path("author-reveal-v56-unhealthy");
+        let db = Database::new(&path)?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            strip_author_column_for_test(conn)?;
+            conn.execute_batch(
+                "DROP TABLE codex_state_captures;
+                 INSERT INTO projects (id) VALUES ('p');
+                 INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
+                 VALUES ('note', 'p', 'note', 'a0', NULL);",
+            )?;
+            assert!(!has_v56_checkpoint_invariants_without_author_column(conn)?);
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            let mode: Option<String> = conn.query_row(
+                "SELECT context_mode FROM tree_nodes WHERE id = 'note'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(mode.as_deref(), Some("mentioned"));
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        drop(db);
+        std::fs::remove_dir_all(path.parent().expect("test directory"))?;
+        Ok(())
     }
 
     #[test]
@@ -11236,7 +11379,11 @@ mod tests {
     }
 
     fn codex_fts_populated_v54() -> anyhow::Result<Database> {
-        let db = Database::new(std::path::Path::new(":memory:"))?;
+        codex_fts_populated_v54_at(std::path::Path::new(":memory:"))
+    }
+
+    fn codex_fts_populated_v54_at(path: &std::path::Path) -> anyhow::Result<Database> {
+        let db = Database::new(path)?;
         db.migrate()?;
         db.with_conn(|conn| {
             if conn
@@ -11276,6 +11423,41 @@ mod tests {
     fn codex_fts_assert_v56(conn: &Connection) -> anyhow::Result<()> {
         assert_empty_v56(conn)?;
         assert!(!crate::codex_fts::codex_fts_pending(conn)?);
+        Ok(())
+    }
+
+    #[test]
+    fn healthy_v53_and_v54_gain_the_author_reveal_column_on_reopen() -> anyhow::Result<()> {
+        for version in [53, 54] {
+            let path = temp_database_path("author-reveal");
+            codex_fts_populated_v54_at(&path)?.with_conn(|conn| {
+                if version == 53 {
+                    conn.execute_batch(
+                        "DROP TABLE narrative_structure_health_changes;
+                         DROP TABLE narrative_structure_health_findings;
+                         PRAGMA user_version = 53;",
+                    )?;
+                }
+                strip_author_column_for_test(conn)
+            })?;
+            let db = Database::new(&path)?;
+            db.with_conn(|conn| {
+                assert_eq!(
+                    conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+                    version
+                );
+                if version == 53 {
+                    assert!(has_v53_common_invariants(conn)?);
+                } else {
+                    assert!(has_v54_schema_checkpoint_invariants(conn)?);
+                }
+                Ok(())
+            })?;
+            db.migrate()?;
+            db.with_conn(assert_empty_v56)?;
+            drop(db);
+            std::fs::remove_dir_all(path.parent().expect("test directory"))?;
+        }
         Ok(())
     }
 

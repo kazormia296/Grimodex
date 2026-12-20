@@ -438,6 +438,12 @@ fn ai_tree_plan_undo_refuses_added_scene_content_until_removed() {
             "reveal scene link",
         ),
         (
+            "SELECT * FROM events WHERE id = 'event'",
+            "UPDATE events SET author_reveal_scene_id = 'ai-scene' WHERE id = 'event'",
+            "UPDATE events SET author_reveal_scene_id = NULL WHERE id = 'event'",
+            "author reveal scene link",
+        ),
+        (
             "SELECT * FROM scene_events WHERE scene_id = 'ai-scene'",
             "INSERT INTO scene_events (scene_id, event_id, incarnation_token)
                 VALUES ('ai-scene', 'event', 'scene-event-link')",

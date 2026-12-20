@@ -4387,6 +4387,7 @@
       "save": "左右の画面の保存が終わらなかったため、AIの差分を開始できませんでした"
     },
     "proposalApplyFailed": "反映できませんでした。本文は変わっていません。",
+    "proposalSaveNotConfirmed": "本文の保存を確認できず、提案を表示しませんでした。",
     "proposalApplyUnknown": "反映できたかを確かめられません。「反映」を押すと、もう一度確かめます。",
     "proposalApplyConflictRetry": "本文が更新されたため、読み直して提案を出し直しました。",
     "proposalApplyConflictReplace": "本文が更新されたため、提案を閉じました。提案は残っています。",
