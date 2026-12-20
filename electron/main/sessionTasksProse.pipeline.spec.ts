@@ -7,6 +7,7 @@ import * as contract from "../shared/ipcContract.js";
 import { registerEventBus } from "./events.js";
 import {
   agentAuthorityRequestId,
+  agentAuthorityStagingIdFor,
   issueAgentAuthorityCapabilitiesForSender,
   registerIpcRouter,
 } from "./ipc.js";
@@ -158,7 +159,17 @@ it("routes proposal, apply and revert through main and replays the Native receip
       executionId,
       toolCallId,
     });
-    const stagingId = "stage-from-main";
+    // D47: the staging id is issued by main with the capability. The renderer value
+    // below is ignored, and the binding overwrites it with the main-issued id.
+    const stagingId = agentAuthorityStagingIdFor(grant.capability!, {
+      senderId: sender,
+      projectId,
+      toolCallId,
+      executionId,
+    });
+    if (stagingId === null) {
+      throw new Error("the proposal capability carries no staging id");
+    }
     const payload = {
       projectId,
       sceneId,
@@ -166,7 +177,7 @@ it("routes proposal, apply and revert through main and replays the Native receip
       executionId,
       chatMessageId,
       toolCallId,
-      stagingId,
+      stagingId: "stage-from-renderer",
       authoritySessionId: "from-renderer",
       eventUid: `${requestId}:event`,
       origin: "ai-apply",
