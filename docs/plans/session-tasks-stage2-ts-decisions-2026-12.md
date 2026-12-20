@@ -117,7 +117,7 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 
 | ID | 決定 | 理由・範囲 |
 | --- | --- | --- |
-| D27 | 読みの束（`createSessionPlanReadBinding`、`electron/main/mastra/sessionPlanRead.ts`）は、turn から渡す projectId・chatSessionId だけを N-API に渡す（op は `read_plan` 固定）。AI の引数が一つでもあれば、N-API を呼ぶ前に拒む（`SESSION_PLAN_INPUT_INVALID`）。 | 受入れ 8（scope を AI から受け取らない）。 |
+| D27 | 読みの束（`createSessionPlanReadBinding`、段 3 の時点では `electron/main/mastra/sessionPlanRead.ts`。段 6 で `electron/main/sessionWork/` へ移した、D70）は、turn から渡す projectId・chatSessionId だけを N-API に渡す（op は `read_plan` 固定）。AI の引数が一つでもあれば、N-API を呼ぶ前に拒む（`SESSION_PLAN_INPUT_INVALID`）。 | 受入れ 8（scope を AI から受け取らない）。 |
 | D28 | 結果は `parseSessionPlanReadResult` で形を検査し、AI に渡す欄だけを作り直す（planId・version、各 task の taskId・version・title・criterion・expectsWrite・status・statusReason・doneBy）。link の id は残さない。形が違えば `SESSION_PLAN_RESULT_INVALID` で閉じる。 | 受入れ 14（link の id を AI に渡さない）。Rust の上限（手順 50、題 200・条件 500・理由 200 の code point、status の値）を読む側でも閉じる。 |
 | D29 | `NapiBackendLike.sessionWorkMain?` を main 専用の任意の欄として足す。NAPI_COMMANDS には入れない（静的試験で固定）。 | DR-RB-4 の経路。段 2 の `advanceChatRuntimeThreadHistoryRevision?` と同じ形。 |
 | D30 | 停止・失効は、N-API を呼ぶ前と呼んだ後の両方で `assertLive` で確かめる。呼んだ後に落ちたら結果は捨てる。 | 受入れ 11 の読み側。 |
@@ -169,29 +169,33 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 ## 11. 段 6 の判断（旗、owner の配線、D61 以降）
 
 - 統合の返事（12-20、段 5 の確認への回答）：D14 への D11a の例外の注記は了承。例外は「main が既に作った pending の link の outcome を pending→failed に更新する 1 種だけ」。失効の後も AI の呼出し（読み・書き）と新しい link の作成は拒む。注記は、AI の呼出しに起因する書込みではなく main の記録の整合のためと書く。段 6（旗、owner の配線、D35 の結合試験、受入れ 7 の接続）に進んでよい。push はしない。`mastraTurnOwner.ts` の既存の `no-useless-assignment` は触らない。
+- 統合の返事（12-20、段 6 の報告への回答）：判断 1（境界の試験）は許可一覧を広げず、配置で解く（採った：移動。D70）。判断 2（D63）は了承。条件は、旗が閉じた既定で両名が提示されず拒まれること、renderer から呼べないことを試験で固定すること（D13）。判断 3（(g2)）は failed に広げる。回答の時点の chat 権限の拒否は失効の拒否（U4）と同じで、利用者の停止は pending のまま。区別を判断記録に書き、試験を足す（(g2)、(g3)）。未確認の道具の schema の鍵は旗を開ける前の条件（D71）。同じ応答の done の実 SDK ループの試験は PR の前に 1 件（D72）。
 - 事実（コードで確かめた）：renderer の `MASTRA_MAIN_TOOL_NAMES`（`chatTurnMastraEngine.ts`）に両名は無い。wire の起動の検査で両名は拒まれる（D33）。owner は `request.tools` の名前ごとに束を引き、無い名前は `invalid`。モデルへの定義と宣言（`declaredToolNames`）は `toolDefinitions` から来る（`auditRequest.tools`）。確認は `assertTurnAuthority`（`ai_policy` の読み、停止と失効）。停止の口は `h.owner.cancel`（試験）。
 
 | ID | 判断 | 根拠 |
 | --- | --- | --- |
 | D61 | 旗は `export const SESSION_PLAN_TOOLS_OPEN: boolean = false`（`mastraTurnOwner.ts`、既存の門 `open` の隣）。owner のオプション `sessionPlanToolsOpen` は、既定で旗の値を使う。本番（`index.ts`）は渡さない。試験だけが true を渡す。旗の値を真にする変更は、利用者の確認の後の別の変更（この枝では開けない）。 | D15、U2、統合の条件 (c)。 |
 | D62 | 道具の提示は main が turn ごとに行う。旗が開いている時だけ、両名（`get_session_plan`・`update_session_plan`）の定義・束・宣言を足す。renderer の要求（`request.tools`）に名前が無くても足す。要求が両名を含む時は、旗が閉じていれば現行どおり `invalid` で拒み、開いていれば main の提示に一つにまとめる。 | D15「main が提示」。renderer は変えない（`MASTRA_MAIN_TOOL_NAMES` に名前が無い、事実）。 |
-| D63 | **D33 からの変更**：wire（`mastraAgentTurnWire.ts` の `MASTRA_AGENT_TURN_START_TOOL_NAMES`）には、段 6 でも両名を足さない。提示を main の内部で行うので wire の受付は要らず、足すと renderer の要求で道具の有無が決まる経路になる（D15 と合わない）。**統合の確認を求める**（D33 の分け方を変えるため）。 | D15、D33、統合の分け方。 |
+| D63 | **D33 からの変更**：wire（`mastraAgentTurnWire.ts` の `MASTRA_AGENT_TURN_START_TOOL_NAMES`）には、段 6 でも両名を足さない。提示を main の内部で行うので wire の受付は要らず、足すと renderer の要求で道具の有無が決まる経路になる（D15 と合わない）。統合が了承した（12-20、判断 2）。D33 はこの D63 で置き換える。拒みは `electron/shared/mastraAgentTurnWire.test.ts` の「refuses both session-plan names as turn-start tools」で固定する（wire の検査が両名を `tools` として拒む）。 | D15、D33、統合の分け方。 |
 | D64 | 読みと書きの確認は、既存の `assertTurnAuthority`（停止・失効・`projectAiChatPolicyAllows`）を注入する（D42）。停止の確認は `assertActionLive`（N-API の呼出しの前と後。D30）。新しい確認は作らない。 | D42、D30、D25。 |
 | D65 | 同じ応答の done の規則（受入れ 7）は、送信の関数（`sendFor`）が応答を受けた直後に、応答の全部の `tool_use` へ `sameResponseDoneRefusals` を適用し、拒む呼出しの toolCallId を turn の集合に入れる。update の束の前で、その呼出しを `SESSION_PLAN_REFUSED` で拒む（N-API も上限も使わない）。同じ応答の提案は実行する。 | D41、受入れ 7。応答の全部を見られるのは `sendFor` だけ。 |
 | D66 | 結び付けの口（`sessionPlanProposal`）は、旗が開いている時だけ使う。閉じていれば、注入があっても読みも書きも走らない（D49 の既定）。本番の注入は `index.ts` で、旗の値が真の時だけ行う。 | D49（本番の注入は段 6、旗と一緒）。 |
-| D67 | 失効後の例外（統合の了承）：settle は pending→failed の 1 種だけ（`outcome: "failed"` の固定）。失効の後は `assertLive` を呼ばない（例外だから）。AI の読み・書き・新しい結び付けは、失効の後は確認で拒む（N-API を呼ばない）。試験は (g) と (g2)。回答の処理は、回答のたびに先に `assertTurnAuthority` を行う（既存）。その確認が落ちると回答は停止として扱われ、`MastraAgentUiRefused` ではない拒否になる。そのため link は failed にならず pending のまま残る（(g2)）。failed になるのは、renderer の拒否が main の確認を通った時だけ（(g)）。(g2) の扱い（回答の時点の失効で pending のまま）は、統合の返事を待つ。現状は D53 の停止と同じ扱い。 | D14 の注記、D11a、統合の了承。 |
+| D67 | 失効後の例外（統合の了承）：settle は pending→failed の 1 種だけ（`outcome: "failed"` の固定）。失効の後は `assertLive` を呼ばない（例外だから）。AI の読み・書き・新しい結び付けは、失効の後は確認で拒む（N-API を呼ばない）。試験は (g)、(g2)、(g3)。回答の処理は、回答のたびに先に `assertTurnAuthority` を行う（既存）。その確認が chat の政策の拒否で落ちた時は failed にする（(g2)、統合の判断 3、12-20。失効の拒否（U4）と同じ扱い）。政策の分岐が投げた例外に印（`chatPolicyRefusals`、同一性で判定）を付け、link の失敗の処理がその印を見る。renderer の拒否が main の確認を通った時も failed（(g)）。利用者の停止は pending のまま（(g3)）：停止の `cancel` は問いを `MastraAgentLoopStopped` で閉じ、政策の分岐を通らないので印は付かない。 | D14 の注記、D11a、統合の了承。 |
 | D68 | 結合試験（D35、統合の条件 (c)、同じ試験群）：(a) 旗を開いた経路：get_session_plan → update（in_progress にする）→ propose（pending を質問の前に書く）→ 受入れ → proposed。(b) 旗が閉じた既定：両名は束にも定義にも現れず、呼ばれても拒み、読みも書きも 0 回。結び付けの口を注入しても、旗が閉じていれば読みも書きも 0 回。(c) 停止（cancel）で読みと書きが拒まれる。(d) 権限失効（chat 方針の変更）で読みと書きが拒まれる。(e) 同じ応答の done は拒み、提案は実行する。(f) cap は turn の `maxToolCalls`（D54 の配線）。 | D35、受入れ 7・11・13・20、統合の条件 (c)。 |
 | D69 | 未実行・未決：pipeline spec（`.node` が無い。PR の前）、起動時の JS の測定（段 7）、道具の説明文の品質ゲート（U5、PR の前）、`mastraTurnOwner.ts` の既存の `no-useless-assignment`（触らない）。 | 統合の指示。 |
+| D70 | 境界（統合の判断 1、12-20）：許可一覧は広げない。`sessionPlanRead.ts`・`sessionPlanWrite.ts`・`sessionPlanProposal.ts` と、それぞれの試験を `electron/main/sessionWork/` へ移す。三つは `mastra/` の runtime・adapter・loader を import しない（leaf）。移動を妨げたのは型 `MastraAgentToolBinding` だけで、その型を `electron/shared/agentToolBinding.ts` へ移し、`agentToolAdapter.ts` は再 export する。owner と `index.ts` は新しい場所から import する。静的試験 `electron/main/sessionWork/sessionWork.static.test.ts` が leaf であることを固定する。 | 統合の判断 1（配置で解く。移せない時だけ許可一覧に、具体の名前で足す）。`agentLanguageModel.test.ts` は変えていない。 |
+| D71 | 旗を開ける前の条件（統合、12-20）：道具の schema の追加の鍵（`maxItems`・`additionalProperties`、update の定義）が、Anthropic の送信経路で保たれるかは未確認。grimodex-ai の `input_schema` は JSON の値のまま渡るが、Anthropic の経路は確かめていない。確かめるまで旗は開けない。 | 統合の条件。 |
+| D72 | PR の前に 1 件（統合、12-20、未了）：同じ応答の done の実 SDK ループの試験。既存の `toolCallId.test.ts` の fixture は一つの応答に一つの呼出ししか返せず、計画の提案には質問への回答の経路も要るため、別に組む。owner の試験 (e) は脚本の応答で、実 SDK の id の対応は通らない。段 7 の計測には影響しない（試験だけ）。 | 統合の条件。 |
 
 ### 段 6 の検証の実行結果
 
-- 実行（Node 22、2026-12-20、commit 609087aca の時点）：`mastraTurnOwner.test.ts` の「段 6」の describe の 10 件（(a)、(b)、(b2)、(c)〜(g)、(g2)、旗の定数）を含む、所有者・静的・計画・実 SDK ループの試験 15 ファイル 575 件のうち 574 件が通過。残る 1 件は境界の試験で、下の未解決の 1 にある。electron の `tsc --noEmit` は rc=0。変更したファイルの eslint は、`mastraTurnOwner.ts` の既存の `no-useless-assignment` 1 件だけ（HEAD から出ている。触らない）。
+- 実行（Node 22、2026-12-20、本 commit の時点）：`electron/main/mastra`・`electron/main/mastraTurn*`・`electron/main/sessionWork`・`electron/shared/mastraAgentTurnWire.test.ts`・`electron/shared/sessionPlanTools.static.test.ts` の 40 ファイル 983 件がすべて通過（境界の試験を含む）。段 6 の describe は 11 件（(a)、(b)、(b2)、(c)〜(g)、(g2)、(g3)、旗の定数）。electron の `tsc --noEmit` は rc=0。変更したファイルの eslint は、`mastraTurnOwner.ts` の既存の `no-useless-assignment` 1 件だけ（HEAD から出ている。触らない）。
 - 未実行：`electron/main/sessionTasksProse.pipeline.spec.ts`（`.node` が無い。PR の前）、起動時の JS の測定（段 7）、道具の説明文の品質ゲート（U5、PR の前）。
 - 配線：`index.ts` の結び付けの口は `SESSION_PLAN_TOOLS_OPEN` が真の時だけ注入する（静的試験で確かめる）。現在は偽のため、本番では注入されない。旗の既定は閉じたまま（D15）。
-- 未解決（統合の判断を待つ）：
-  1. 境界の試験（`electron/main/mastra/agentLanguageModel.test.ts`、「製品の経路が mastra/ を参照するのは、owner と loader の決まった specifier だけ」）が、段 5b（ec6c89f4c）から赤い。owner の `sessionPlanProposal`・`sessionPlanRead`・`sessionPlanWrite` の import と、`index.ts` の `sessionPlanProposal` の import が、許可一覧に無いため。許可一覧に足すか、配置を変えるかを決める。どちらも境界の規則の変更なので、この枝では決めない。
-  2. (g2) の扱い（回答の時点の権限失効で、link を pending のまま残す）。現状の維持か、refusal を failed に広げるか。
-  3. 段 7 の測定に、main.cjs の byte の前後差を加える（静的 import の増）。
+- 統合の判断の対応（12-20）と残り：
+  1. 境界の試験（`electron/main/mastra/agentLanguageModel.test.ts`）：解いた（配置で解いた。D70）。許可一覧は変えていない。赤かったのは段 5b（ec6c89f4c）から。
+  2. (g2)：failed に広げた（D67。試験 (g2) と (g3)）。
+  3. 段 7 の測定に、main.cjs の byte の前後差を加える（静的 import の増）。PR の前の残り：D71（schema の鍵の確認、旗を開ける前）、D72（同じ応答の実 SDK 試験）、pipeline spec、U5。
 - 確かめたこと（未確認を含む）：
-  - 集合のキー（応答の `block.id`）と、束が受ける `ctx.toolCallId` は同じ id。橋は `providerIdsBySdkId` を通すが、既存の書きの capability も同じ前提で、実 SDK ループの試験（`toolCallId.test.ts`、`toolCallId: id`）が固定している。同じ応答の done の実 SDK ループの試験は、まだ無い。
+  - 集合のキー（応答の `block.id`）と、束が受ける `ctx.toolCallId` は同じ id。橋は `providerIdsBySdkId` を通すが、既存の書きの capability も同じ前提で、実 SDK ループの試験（`toolCallId.test.ts`、`toolCallId: id`）が固定している。同じ応答の done の実 SDK ループの試験は、まだ無い（D72、PR の前に 1 件）。
   - 道具の schema の追加の鍵（`maxItems`・`additionalProperties`）が送信の経路で保たれるかは未確認。grimodex-ai の `input_schema` は JSON の値のまま渡るが、Anthropic の経路は確かめていない。
