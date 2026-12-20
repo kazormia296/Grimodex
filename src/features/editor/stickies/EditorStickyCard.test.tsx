@@ -41,6 +41,8 @@ vi.mock("motion/react", () => ({
 
 vi.mock("@/application/lifecycle/useQuiescentDraftParticipant", () => ({
   useQuiescentDraftParticipant: () => undefined,
+  findMountedDraft: () => undefined,
+  _resetMountedDraftsForTests: () => undefined,
 }));
 
 vi.mock("@/features/sticky/StickyBodyEditor", () => ({

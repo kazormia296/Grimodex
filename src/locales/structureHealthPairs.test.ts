@@ -24,6 +24,14 @@ const HEALTH_KEYS = [
   "noteSameName",
   "noteAliasConflict",
   "noteDecisionReset",
+  "snoozeButton",
+  "confirmButton",
+  "dismissButton",
+  "reopenButton",
+  "snoozeWeek",
+  "snoozeMonth",
+  "decisionRefused",
+  "decisionStale",
 ] as const satisfies readonly (keyof typeof ja.narrativeMaintenance.health)[];
 
 const messagePairs = [
