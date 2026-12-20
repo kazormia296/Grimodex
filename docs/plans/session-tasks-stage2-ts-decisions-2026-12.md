@@ -1,0 +1,77 @@
+# SessionTasks 段 2 ②（TS）の判断記録（2026-12-20）
+
+- 状態：実装の前の判断（GDX-PRECHECK-001）。編集の前に残す。push しない。統合が点検して利用者の確認を得てから merge する。
+- 基点：① の枝 `pi/sessiontasks-stage2-rust`（head `f443ffedd`）。① は未 merge。② は ① の上に積む。
+- 正本：段 2 の precheck（リポジトリの外の handoff 文書 `sessiontasks-stage2-ts-precheck-20261220.md` の §2〜§6）、段 2 の precheck r2（同じく handoff。§2(3) 必須の防御、§2(4) 受入れ 20 件）、回答票の問 469・470・471、統合の指示（12-20）。以下の「統合の決定 n」は precheck r2 の番号。
+- 設計の正本：[段 2 の設計](release-b-session-tasks-design.md)（DR-RB-2・DR-RB-3・DR-RB-4）、[ADR 008](../adr/008-agent-default-mode-and-write-approval.md)。
+
+## 1. 利用者と統合が決めたこと（前提）
+
+- **問 469**：① を draft の PR にする。merge は、② の持ち越し 3 条件（呼出し側の stagingId の破棄、同じ会話の照合、`main_complete_applied_proposal` を製品から呼ばないこと）が入った後。
+- **問 470**：読みを「作者本人の作品内の読み取り」の区分に入れない。手順の読みは main だけで行い、画面からは呼べない。区分の一覧は変えない。
+- **問 471**：ADR 008 の追補は、名指しの 2 本だけ。`get_session_plan`（読み・承認なし）と `update_session_plan`（新しい効果の値 `plan`、承認なし）。`request_task_grant` は含めない。手順は作品の本文・版を変えず、完了は決めた条件を満たす時だけ。手順の題・条件の書き換えと削除はできない。2 本以外へ広げる、承認の有無を変える、作品の内容に及ぶ場合は、あらためて伺う。
+
+## 2. 判断（D 番号つき）
+
+| ID | 判断 | 根拠 |
+| --- | --- | --- |
+| D1 | 読みも書きも main の束ねで行う。`session_work_main` は NAPI_COMMANDS・renderer の IPC・台帳（own-data-read）のどれにも載せない。 | 問 470、統合の決定 3、precheck §2.2 A |
+| D2 | `get_session_plan`（読み・`none`）は、main が `read_plan` を呼ぶ。Mastra の許可一覧（`agentRuntime.ts` の `MASTRA_AGENT_TOOL_ALLOWLIST`）にだけ足す。manifest の read には入れない（派生集合に入らない）。 | 統合の決定 5、受入れ 10。ADR の「read / none」は分類の説明で、manifest の項目ではない |
+| D3 | `update_session_plan` の分類（capability `write`、effect `plan`、approvalMode `none`）。**manifest に入れるかは未決（U3）。** 入れると、`toolDefinitions.test.ts:189` の「legacy の定義と manifest の完全一致」と、`toolManifest.test.ts:53` の 44 件の golden（reviewed）が変わる。入れない場合、Rust の build 検査は `plan` を見られない（`ui` と同じ形にならない）。 | 問 471、ADR 追補案（precheck §4）、受入れ 10。**統合へ** |
+| D4 | 両方の道具の実行は main の束ね（Mastra の turn owner の読みの経路と同じ形）。renderer の executor と IPC を通らない。承認の要求（capability）は発行しない。 | precheck §2.3 W1、受入れ 5 |
+| D5 | 会話と作品の identity（projectId・chatSessionId）は turn の identity（turn owner が持つ）から取る。AI の引数に同名の鍵・`op`・`executionId` が入っていたら、拒む。payload は、検証した項目だけで組む（spread しない）。 | 受入れ 8、統合の決定 4、助言 6 |
+| D6 | 新しい plan_id・task_id は main が発行する。AI の引数では受け取らない（作成時）。既存の task_id は、`get_session_plan` の結果から AI が渡し、Rust が照合する。 | 受入れ 8、設計 118–119 行 |
+| D7 | 引数の配列と文字列の長さは、N-API に入る前に TS で拒む。Rust の上限は**文字数**（`chars().count()`）で、title は 1〜200、criterion は 0〜500、status_reason は 0〜200、NUL は拒否（`write.rs:37–52`、421–422）。TS も同じ数え方（コードポイント）で揃える。手順の件数は 50（`write.rs:13`）。 | 受入れ 13、P2-6（助言 8 の確認済み） |
+| D8 | 状態の遷移（DR-RB-2）と `done` の条件（DR-RB-3）は、TS では判定しない。Rust の `rules.rs`・`set_task_status_agent`（① の試験で確認済み）が強制する。TS は値の形だけを検証する。 | 設計 DR-RB-2・3、§2(3) |
+| D9 | 同じ応答の中で、提案（`propose_scene_body`）と `done` が並ぶ時、`done` を拒む。main は応答の全部の呼出しを受け付けてから実行する。 | 受入れ 7、設計 117 行 |
+| D8a | **stagingId の発行と上書きは、全ての提案で無条件。** main が turn owner（`mastraTurnOwner.ts` の capability を記録する所、1046〜1058 行付近。`turn.identity` を持つ）で発行し、capability の記録（main の memory）に持つ。`bindMainOwnedAgentMutation` で payload の stagingId を必ず上書きし、renderer と AI の欄は落とす。renderer は自分で stagingId を作らない（`src/features/agent-writes` は受け取った値だけを使う）。 | 持ち越し 6.1、受入れ 16、助言 1・11 |
+| D9 | 提案の受付（結び付け）：提案の呼出しを受け取った時点（D8a と同じ場所）で、同じ会話の active な plan の `in_progress` 手順を数える。1 件なら、pending の link（`tool_call`・`stage`・`pending`）を提案の呼出しより前に書く（`main_record_task_link`、会話は `turn.identity` から）。**0 件・2 件以上なら、この提案を拒む**（D10 の範囲のみ）。 | 受入れ 9、20、設計 177 行、統合の決定 4（案） |
+| D10 | D9 の件数の規則は、**会話に active な plan がある時だけ**適用する。plan が無い会話の提案は、従来どおり手順に結ばない（設計の限界の行、DR-RB-3）。 | **要確認（U1）**。統合の決定 4 が「案」のため、範囲を読みで決めた |
+| D11 | 提案の結果で、同じ link の outcome を更新する（同じ ref の再記録）。成功は `proposed`、renderer が拒んだ・失敗したは `failed`。反映・取り消しは本文の経路（`record_prose_outcome_in_tx`）だけが決める。 | ① の `links.rs`（同じ ref は outcome の更新）、受入れ 1・6 |
+| D11a | **結果不明の扱い（案・U4）。** pending のまま残る場合：turn の停止・失効、capability の期限切れ、renderer が呼ばない。pending・結果不明の link がある間は、AI は `done` にできない（DR-RB-3 の既存の条件）。作者は手で `done` にできる。自動では閉じない。`authority-revoked` で renderer が「実行しなかった」と返した場合だけ `failed` にする。 | 設計 DR-RB-3、r2 の未決（261 行）、助言 10 |
+| D12 | 同じ会話の照合は、結び付けの書込みを `main_record_task_link` だけで行う（`require_plan_chat` が照合する）。逆引きの SQL（`links.rs` の ref だけで引く）は、TS から使わない。 | 持ち越し 6.2 |
+| D13 | `main_complete_applied_proposal` は製品のコードから呼ばない。静的試験で、呼出し元が store_tests だけであることを固定する。 | 持ち越し 6.3（推奨の 1 つ目） |
+| D14 | 停止・turn の失効では、読み・書き・結び付けを拒む（`hooks.assertLive` を呼出しの前後に置く）。再開で書込みは再実行しない。 | 受入れ 11、§1.5 |
+| D15 | **旗は main 側だけに置く。** 既定は閉じ（`SESSION_PLAN_TOOLS_OPEN = false` 相当、main の `mastraTurnOwner` が見ている門の隣）。閉じている時は、main が 2 本の名前を提示せず、呼ばれても拒む。renderer は変更しない（renderer は信頼しない側。道具の名前を足さない）。旗を開けるのは利用者の確認の後。 | 助言 2、設計 DR-RB-4（Mastra の経路だけ）。**U2** |
+| D16 | 履歴の復元：`get_session_plan` の保存結果は、M4 の読みと同じく `CHANGED_SOURCE_RESULT` に置く（`durableMemoryHistory.ts:113` の `readTools` に足す形、または同等の集合）。`update_session_plan` は既存の書込みの扱い。手順の文が、古い結果として再注入されるのを減らす。問 458 の範囲（手順の文の送信は承認済み）の内側。 | 助言 7（`durableMemoryHistory.ts:21・113` を読んだ） |
+| D18 | ADR 008 の追補は、問 471 の文言で書く（名指しの 2 本、`plan`、`request_task_grant` の除外、広げる時は確認）。 | 問 471、統合の決定（ADR 案は設計 220 行の範囲で了承） |
+| D18b | 起動 JS：renderer に変更を入れない（D15）。shared の名前の集合（`mastraAgentTurnWire.ts`・`chatTurnMastraEngine.ts` が読む）に、段 2 の名前を足さない。main 側の module に置く。測定は 3 回（編集の前の基点、shared を触った後、段 6 の後）。増分は独立した commit で報告する（非 H2 の共有の枠 +4,096 B。統合の数字：余り 325 B、MapPanel 4 B）。 | precheck §5、助言 3、`startup-js-ci-log-is-truth` |
+| D19 | `toolManifest.ts` の静的 import を増やさない（manifest の JSON の項目が増えても、名前の集合を main の module に置く）。 | precheck §5 |
+| D20 | 道具の説明文は AI への指示なので、品質規則（grimodex-author・grimodex-impact-gate）の対象。② では説明を短くする。品質ゲートの実施時期は **U5**。 | AGENTS.md（AI 指示は品質ゲートの対象） |
+
+## 3. 信頼境界（GDX-PRECHECK-001）
+
+- **信頼するもの**：作者本人の操作、アプリの本体（main・Native）、turn の identity（main が発行）。
+- **信頼しないもの**：AI の出力と引数、作品や外部の文章に仕込まれた指示、保存された手順の文、renderer の入力。
+- **新しい口**：main 専用の N-API（`sessionWorkMain`）。renderer の IPC には載せない。静的試験で固定する（受入れ 5）。
+- **外へ出るもの**：手順の題・条件・理由が AI の提供元へ（問 458）。送信先は増やさない。
+- **守る誤り**：AI が条件を満たさずに手順を完了にする；AI が自分の条件を弱める；古い版への書込み；別の作品・別の会話への書込み；renderer や AI の stagingId で結び付けをすり替える；止まった turn からの書込み。
+- **対象外**：MCP 経由の提案（独立した経路で、この枝は触らない）；OS 層の改ざん；AI 提供元の保存方針。
+
+## 4. 受入れの担当（段 2 の受入れ 20 件のうち、②）
+
+- ② が担当する：5（renderer から呼べない・静的）、7（同じ応答の done）、8（identity と ID を引数から受けない）、9（in_progress の件数）、10（派生集合に無い・静的）、11（停止・失効）、13（上限・N-API の前で拒否）、14（active だけ・link の ID を返さない）、16（stagingId の上書き）、20（pending の先行）。
+- ① の DB 側で済んでいる：1・2・3・4（一部）・6・12・15・18・19。② の試験で重ねて確かめるものは、試験に入れる。
+- 対象外：17（MCP。この枝は MCP の crate に触れない）。
+
+## 5. 未確認・伺う点
+
+- **U1（統合）**：D9・D10。件数の規則（`in_progress` が 0 件・2 件以上で提案を拒む）を、active な plan のある会話だけに適用してよいか。全会話に適用すると、手順を使わない会話の提案が止まるため、範囲を狭めた。段 5（提案の受付）はこの返事を待つ。
+- **U2（利用者）**：D15 の旗（main 側、既定は閉じ）。開けるのは利用者の確認の後。この枝では開けない。
+- **U3（統合）**：D3 の manifest への入れ方。`toolDefinitions.test.ts:189` は「legacy の定義と manifest の名前が完全一致」、`toolManifest.test.ts:53` は 44 件の golden。(i) manifest に入れ、parity の試験を「Mastra だけの名前（段 2 の 2 本）」を明示して除外し、golden を 45 件に改める。(ii) manifest に入れず、`plan` の分類は ADR と main の表にだけ置く（Rust の build 検査は `plan` を見られない）。**推奨は (i)**。ただし試験の契約を改めるため、統合の判断を仰ぐ。段 2 の manifest 部分はこの返事を待つ。
+- **U4（統合）**：D11a の結果不明の扱い。pending が残るのは、Stop・失効・期限切れ・renderer が呼ばない場合。案は「自動では閉じず、AI は done にできず、作者は done にできる」。
+- **U5（統合）**：D20 の道具の説明文の品質ゲート（grimodex-author・grimodex-impact-gate）を、② の PR の前に回すかどうか。
+- **FYI（統合）**：D16 の履歴の扱い（`get_session_plan` の保存結果を、読みと同じ `CHANGED_SOURCE_RESULT` に置く）。境界の決めとして記録する。反対があれば U4 と束ねて返す。
+
+## 6. 順序（コミットの計画）
+
+0. 編集の前に、起動 JS の基点を測る（`/tmp` の作業場。基点が CI の値と一致することを確かめてから）。
+1. この判断記録（docs のみ）を commit する。
+2. ADR 008 の追補（問 471 の文言。名前と範囲は U3 と無関係）。manifest の `plan` 効果、TS と Rust（build.rs）の検査は U3 の返事まで止める。
+3. main の読み（`get_session_plan`）：Mastra の許可一覧、履歴の扱い（D16）、静的試験（NAPI_COMMANDS と renderer の import に無い。受入れ 5・10・14）。
+4. main の書き（`update_session_plan`）：ID の発行（D6）、上限（D7）、identity と引数の拒否（D5）、同じ応答の規則（受入れ 7）、停止・失効（D14）、受入れ 8・11・13。起動 JS を測る（shared の変更の後）。
+5. 提案の受付（U1 の返事の後）：stagingId の発行と上書き（D8a）、pending の先行と outcome の更新（D9・D11）、件数の規則（D10）、既存の spec の期待（161・184）の改訂。受入れ 9・16・20 と持ち越し 3 条件の試験。
+6. 旗（D15、既定は閉じ）：main 側の門と、閉じている時の拒否の試験。
+7. 起動 JS の測定（段 6 の後。独立した commit で報告）。
+
+各段の後に、対象の試験を Node 22 で流し、Rust の検査（`cargo-fast.sh` の下、`heavy-build.lock`）を回す。mutation の前に、この判断記録を読み直す。
