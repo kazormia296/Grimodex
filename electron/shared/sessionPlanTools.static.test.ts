@@ -10,6 +10,7 @@ import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
+import { NAPI_COMMANDS } from "./ipcContract.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "./mastraWriteToolDefinitions.js";
 import {
   SESSION_PLAN_READ_TOOL_NAME,
@@ -118,5 +119,41 @@ describe("session plan tools stay out of the renderer, legacy, capability and MC
       expect(tool.approvalMode).toBe("none");
       expect(tool.requiresUserConfirmation).toBe(false);
     }
+  });
+
+  it("keeps the session work bridge out of the N-API command table and the renderer (段 3、受入れ 5)", () => {
+    // 主の専用の橋は NapiBackendLike の任意の欄だけにあり、NAPI_COMMANDS（IPC の表）には無い。
+    const commandNames = Object.keys(NAPI_COMMANDS);
+    expect(commandNames.filter((name) => /session_?work/i.test(name))).toEqual(
+      [],
+    );
+    const contract = fs.readFileSync(
+      path.join(REPO, "electron/shared/ipcContract.ts"),
+      "utf8",
+    );
+    expect(contract).toContain(
+      "sessionWorkMain?(payload: unknown): Promise<string>;",
+    );
+    const renderer = listFiles(path.join(REPO, "src")).filter((file) =>
+      isProductSource(file, [".ts", ".tsx"]),
+    );
+    expect(
+      filesNaming(renderer, [
+        "sessionWorkMain",
+        "session_work_main",
+        "sessionPlanRead",
+      ]),
+    ).toEqual([]);
+  });
+
+  it("keeps the get_session_plan binding out of the manifest and the legacy definitions (段 3)", () => {
+    // 読みの束は main の module の中だけ。manifest の read の集合には入らない（受入れ 10）。
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(REPO, "agent-tool-manifest.json"), "utf8"),
+    ) as { tools: { name: string }[] };
+    expect(manifest.tools.map((tool) => tool.name)).not.toContain(
+      SESSION_PLAN_READ_TOOL_NAME,
+    );
+    expect(SESSION_PLAN_READ_TOOL_NAME).toBe("get_session_plan");
   });
 });

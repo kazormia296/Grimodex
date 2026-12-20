@@ -110,3 +110,19 @@ step 2 で決めたこと（編集の前の判断は本節の表に書き、実�
 | D26 | legacy の定義（`AGENT_TOOLS`）と capability の発行（`agentAuthorityCapabilities`）には入れない。ui と同じく manifest にだけ入れる。golden は 45 件、diff は「追加の 1 件（`plan: ["update_session_plan"]`）」だけ（U3(2)）。 | U3(1)〜(2)。parity の除外は `SESSION_PLAN_TOOL_NAMES`（2 本ちょうど）。 |
 
 U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験の例外 1 本）と D22（build.rs の検査の共有 module）。どちらも段 2 の報告で示す。
+
+## 9. 段 3 の実装の記録（step 3：main の読み `get_session_plan`）
+
+統合の決定（12-20、段 3 の範囲の分け方）：読みの部品は今の段に入れる。owner の振り分けと wire の受付は段 6 の門と一緒に入れる。PR の前に、実際の turn owner（`mastraTurnOwner.ts`）を通る結合試験を 1 組入れる。
+
+| ID | 決定 | 理由・範囲 |
+| --- | --- | --- |
+| D27 | 読みの束（`createSessionPlanReadBinding`、`electron/main/mastra/sessionPlanRead.ts`）は、turn から渡す projectId・chatSessionId だけを N-API に渡す（op は `read_plan` 固定）。AI の引数が一つでもあれば、N-API を呼ぶ前に拒む（`SESSION_PLAN_INPUT_INVALID`）。 | 受入れ 8（scope を AI から受け取らない）。 |
+| D28 | 結果は `parseSessionPlanReadResult` で形を検査し、AI に渡す欄だけを作り直す（planId・version、各 task の taskId・version・title・criterion・expectsWrite・status・statusReason・doneBy）。link の id は残さない。形が違えば `SESSION_PLAN_RESULT_INVALID` で閉じる。 | 受入れ 14（link の id を AI に渡さない）。Rust の上限（手順 50、題 200・条件 500・理由 200 の code point、status の値）を読む側でも閉じる。 |
+| D29 | `NapiBackendLike.sessionWorkMain?` を main 専用の任意の欄として足す。NAPI_COMMANDS には入れない（静的試験で固定）。 | DR-RB-4 の経路。段 2 の `advanceChatRuntimeThreadHistoryRevision?` と同じ形。 |
+| D30 | 停止・失効は、N-API を呼ぶ前と呼んだ後の両方で `assertLive` で確かめる。呼んだ後に落ちたら結果は捨てる。 | 受入れ 11 の読み側。 |
+| D31 | `MASTRA_AGENT_TOOL_ALLOWLIST` に get_session_plan を足す（update_session_plan は段 4 まで入れない）。bundle 試験の完全一致は、この一件を足した形に直す。 | 統合の承認範囲（Mastra の allowlist）。 |
+| D32 | 履歴の再入（`durableMemoryHistory.ts`）の readTools に get_session_plan を足す。保存された結果に source の基準が無ければ、再入で変更済みとして置き換える。試験を 1 件足す。 | D16。 |
+| D33 | owner の振り分け（`mastraTurnOwner.ts` の tools の受付）と wire の受付（`mastraAgentTurnWire.ts` の `MASTRA_AGENT_TURN_START_TOOL_NAMES`）は足さない。現状、turn 開始の wire の検査で get_session_plan は拒まれ、owner には届かない。 | 統合の分け方。段 6 の門（既定で閉じる）と一緒に入れる。 |
+| D34 | 道具の説明文（英語）は、grimodex-author の手順での点検が未了。段 3 の時点では仮の文。PR の前に点検する。 | D20。AI 指示は動作契約として品質の門を通す。 |
+| D35 | 統合の条件の結合試験（turn owner を通る。flag を開いた状態で get_session_plan → update_session_plan → 受入れ → outcome 更新。flag 閉じた既定では両名が現れず、呼ばれても拒む。停止と権限失効でも拒む）は、段 4・5 の部品が揃ってから入れる。段 3 では入れない。PR の前の条件として残す。 | 統合の返事（段 3 の範囲の分け方）。受入れと outcome 更新が無い段階では、試験が通る流れを作れない。 |

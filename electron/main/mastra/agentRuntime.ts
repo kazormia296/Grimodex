@@ -55,6 +55,7 @@ import {
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 import { NativeMemoryVector } from "./nativeMemoryVector.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "../../shared/mastraWriteToolDefinitions.js";
+import { SESSION_PLAN_READ_TOOL_NAME } from "../../shared/sessionPlanTools.js";
 
 export type { MastraAgentToolBinding } from "./agentToolAdapter.js";
 export type { MemoryRuntimeOwner } from "./memoryRuntimeOwner.js";
@@ -89,6 +90,8 @@ export const MASTRA_AGENT_TOOL_ALLOWLIST: readonly string[] = Object.freeze([
   "get_ui_state",
   "get_app_help_index",
   "get_app_help",
+  // 段 3：手順の読み（main 専用。manifest と legacy の定義には入らない。DR-RB-4）。
+  SESSION_PLAN_READ_TOOL_NAME,
   ...MASTRA_AGENT_WRITE_TOOL_NAMES,
 ] as string[]);
 
