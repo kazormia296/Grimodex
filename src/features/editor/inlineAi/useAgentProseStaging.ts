@@ -492,7 +492,10 @@ export function useAgentProseStaging(
       };
       if (stagedProse && !isSplit && hasUnsaved()) {
         if (hasExternalEditConflictForStateKey(externalDocumentStateKey(key))) {
+          // 帯の中では保存も表示も始めない。ここで立てた置換の基準を残すと、
+          // 帯の中の一打を「対象が動いた」と誤認して提案を捨ててしまう。
           attempting = false;
+          replacementBase = null;
           return;
         }
         const canSave = () =>
