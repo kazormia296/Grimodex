@@ -276,3 +276,39 @@ fn only_the_approved_write_points_name_the_author_reveal_column() {
     // 人の更新の SET（設定・解除）2 行、戻し・復元の ON CONFLICT 1 行、INSERT の列の並び 1 行。
     assert_eq!(hits, vec![("agent_writes.rs".to_string(), 4)]);
 }
+
+/// 版 21〜56 の旧 build は、作者の欄の鍵を持たない形の出来事で指紋を作り、head に残した。
+/// 値が NULL の欄は指紋から外れるので、その head に対して人の更新は連続性で止まらない。
+#[test]
+fn a_head_written_before_the_author_column_still_chains_for_a_human_edit() {
+    let db = test_db();
+    agent_event_update_with_authority_impl(
+        &db,
+        update_body(1, json!({"title": "First"})),
+        human_context("first"),
+    )
+    .unwrap();
+    db.with_conn(|conn| {
+        let mut before_column = collect_event_snapshot(conn, "event")?;
+        before_column["eventData"]
+            .as_object_mut()
+            .unwrap()
+            .remove("authorRevealSceneId");
+        let digest = crate::narrative_extraction::change_feed::narrative_snapshot_digest(
+            &before_column,
+        )?;
+        conn.execute(
+            "UPDATE narrative_change_object_heads SET after_digest = ?1 WHERE project_id = ?2",
+            rusqlite::params![digest, PROJECT],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    agent_event_update_with_authority_impl(
+        &db,
+        update_body(2, json!({"title": "Second"})),
+        human_context("second"),
+    )
+    .expect("a human edit chains from the head the pre-column build wrote");
+    assert_eq!(event_title(&db), "Second");
+}

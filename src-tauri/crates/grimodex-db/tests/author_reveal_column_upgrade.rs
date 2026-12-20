@@ -103,3 +103,48 @@ fn a_version_56_db_without_the_author_reveal_column_gains_it_on_migrate() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+/// 健全な版 55 の DB（列なし）は、移行の最後の検査を通り、現在の版と列を得る。
+/// 版 55 は codex の表が無い形（移行の前の形）で作る。
+#[test]
+fn a_healthy_version_55_db_without_the_column_upgrades_to_the_current_schema() {
+    let path = std::env::temp_dir().join(format!(
+        "grimodex-author-reveal-v55-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    {
+        let db = Database::new(&path).expect("fresh database");
+        db.migrate().expect("fresh migrate");
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).expect("open for the version-55 shape");
+        conn.execute_batch(
+            "DROP TABLE codex_state_changes;
+             DROP TABLE codex_state_captures;
+             PRAGMA user_version = 55;",
+        )
+        .expect("version-55 shape");
+    }
+    strip_author_column(&path);
+
+    let db = Database::new(&path).expect("reopen the version-55 database");
+    db.with_conn(|conn| {
+        assert_eq!(user_version(conn), 55);
+        assert!(!column_present(conn));
+        Ok(())
+    })
+    .expect("version-55 database checks");
+
+    db.migrate()
+        .expect("a healthy version-55 database upgrades and gains the column");
+    db.with_conn(|conn| {
+        assert_eq!(user_version(conn), SCHEMA_VERSION);
+        assert!(column_present(conn));
+        assert!(has_current_schema_checkpoint_invariants(conn)?);
+        Ok(())
+    })
+    .expect("upgraded database checks");
+    drop(db);
+
+    let _ = std::fs::remove_file(&path);
+}
