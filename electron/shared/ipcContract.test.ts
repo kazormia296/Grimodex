@@ -15891,3 +15891,39 @@ describe("構造健全性の読み取り契約", () => {
     expect(detail).toHaveBeenCalledWith(payload);
   });
 });
+
+describe("作者の開示の場面（authorRevealSceneId）の IPC 拒否", () => {
+  const base = {
+    requestId: "req-1",
+    projectId: "p1",
+    sessionId: "s1",
+    eventId: "ev-1",
+    baseVersion: 1,
+  };
+
+  it.each([null, "", "scene-1"])(
+    "AI の作成・更新の payload は欄の値（%j）によらず拒む",
+    async (value) => {
+      const backend = {
+        agentEventCreate: vi.fn().mockResolvedValue({}),
+        agentEventUpdate: vi.fn().mockResolvedValue({}),
+      };
+      await expect(
+        NAPI_COMMANDS.agent_event_create.run(
+          backend as never,
+          { payload: { ...base, authorRevealSceneId: value } },
+          {} as never,
+        ),
+      ).rejects.toThrow(/authorRevealSceneId/);
+      await expect(
+        NAPI_COMMANDS.agent_event_update.run(
+          backend as never,
+          { payload: { ...base, authorRevealSceneId: value } },
+          {} as never,
+        ),
+      ).rejects.toThrow(/authorRevealSceneId/);
+      expect(backend.agentEventCreate).not.toHaveBeenCalled();
+      expect(backend.agentEventUpdate).not.toHaveBeenCalled();
+    },
+  );
+});

@@ -33,6 +33,8 @@ export interface EventRow {
   secret: boolean;
   /** 読む順の開示アンカー（明示上書き専用）。null=自動導出 or 恒久秘匿。 */
   revealSceneId: string | null;
+  /** 作者が決める読者への開示の場面。値があれば旧欄より優先して印の元にする。 */
+  authorRevealSceneId?: string | null;
   /** Aggregate OCC version (event row + participant set). */
   version: number;
   createdAt: string;
