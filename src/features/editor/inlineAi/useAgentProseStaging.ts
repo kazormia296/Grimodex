@@ -30,6 +30,12 @@ import { getCurrentProjectId } from "@/features/project/projectStore";
 import { saveDocument, saveScene } from "@/features/editor/editorSaveRegistry";
 import { documentKeyForEditor } from "@/features/editor/document/documentKey";
 import {
+  awaitCoordinatedDocumentMutationsForDocuments,
+  hasPendingCoordinatedDocumentMutation,
+  isExclusiveDocumentLeaseActive,
+  subscribeExclusiveDocumentLease,
+} from "../document/documentSaveCoordinator";
+import {
   isBeatStreaming,
   subscribeBeatStreamEnd,
 } from "../beat/insertBeatStream";
@@ -352,12 +358,10 @@ export function useAgentProseStaging(
     }
 
     const key = documentKeyForEditor("scene", sceneId);
-    // 競合の帯は自動保存の予約を止め、帯を解決するまで予約が残る。直接の保存で
-    // 本文が保存済みなら、残った予約は数えずに差分を出す（未保存の印は数える）。
+    // 帯中も直接保存で確定した同じ稿の予約だけを除き、失敗や保持は数える。
     const hasUnsaved = () =>
       useEditorSessionStore.getState().isDocumentDirty(key) ||
-      (!hasExternalEditConflictForStateKey(externalDocumentStateKey(key)) &&
-        hasPendingOrFailedAutoSaveForDocument(key));
+      hasPendingOrFailedAutoSaveForDocument(key, !!stagedProse);
     let cancelled = false;
     let attempting = false;
     let deferredByBeat = false;
@@ -399,7 +403,7 @@ export function useAgentProseStaging(
         };
       }
     };
-    const tryShow = () => {
+    const tryShow = (settled = false) => {
       if (
         attempting ||
         !isCurrent() ||
@@ -407,6 +411,29 @@ export function useAgentProseStaging(
         (stagedProse &&
           (isBeatStreaming(editor) || (!isSplit && isEditorComposing(editor))))
       ) {
+        return;
+      }
+      // dirty 解除は列の決着より早い。集約の成否にかかわらず一度だけ再照合し、
+      // この継続から次の保存や列待ちは始めない。
+      const busy = stagedProse && hasPendingCoordinatedDocumentMutation(key);
+      if (settled && replacementMoved()) return finish(false);
+      if (settled && (busy || hasUnsaved())) return;
+      if (busy) {
+        if (isExclusiveDocumentLeaseActive(key)) return;
+        attempting = true;
+        replacementBase = originalRange ? editor.state.doc : null;
+        const authority = captureMutationAuthority(
+          getCurrentProjectId(),
+          getCurrentProjectId,
+        );
+        const resume = () => {
+          attempting = false;
+          if (isCurrentMutationAuthority(authority)) retry(true);
+        };
+        void awaitCoordinatedDocumentMutationsForDocuments([key]).then(
+          resume,
+          resume,
+        );
         return;
       }
       const failed = failedAttempt.current;
@@ -464,16 +491,25 @@ export function useAgentProseStaging(
         );
       };
       if (stagedProse && !isSplit && hasUnsaved()) {
+        if (hasExternalEditConflictForStateKey(externalDocumentStateKey(key))) {
+          // 帯の中では保存も表示も始めない。ここで立てた置換の基準を残すと、
+          // 帯の中の一打を「対象が動いた」と誤認して提案を捨ててしまう。
+          attempting = false;
+          replacementBase = null;
+          return;
+        }
         const canSave = () =>
           isCurrent() &&
           useInlineAiStore.getState().status === "idle" &&
           !isEditorComposing(editor);
-        void saveDocument(key, canSave)
+        void saveDocument(key, canSave, { prepare: true })
           .then(() => {
-            if (!canSave() || replacementMoved() || hasUnsaved()) return false;
-            return show();
+            if (!canSave() || replacementMoved() || hasUnsaved())
+              return finish(false);
+            attempting = false;
+            tryShow();
           })
-          .then(finish, handleError);
+          .catch(handleError);
         return;
       }
       const started = show();
@@ -481,19 +517,27 @@ export function useAgentProseStaging(
       else void started.then(finish, handleError);
     };
     // 保存・transaction の処理中に、別の保存や差分を開始しない。
-    const retry = () => queueMicrotask(tryShow);
-    editor.on("transaction", retry);
+    const retry = (settled = false) => queueMicrotask(() => tryShow(settled));
+    const onChange = () => retry();
+    editor.on("transaction", onChange);
     const compositionTarget = stagedProse && !isSplit ? editor.view.dom : null;
-    compositionTarget?.addEventListener("compositionend", retry);
-    const unsubscribeDirty = useEditorSessionStore.subscribe(retry);
-    const unsubscribeAutoSave = subscribeAutoSaveUnsavedState(retry);
+    compositionTarget?.addEventListener("compositionend", onChange);
+    const unsubscribeLease = subscribeExclusiveDocumentLease(
+      stagedProse ? key : null,
+      onChange,
+    );
+    const unsubscribeDirty = useEditorSessionStore.subscribe(onChange);
+    const unsubscribeAutoSave = subscribeAutoSaveUnsavedState(() =>
+      retry(true),
+    );
     const unsubscribeBeat =
-      stagedProse && subscribeBeatStreamEnd(editor, retry);
+      stagedProse && subscribeBeatStreamEnd(editor, onChange);
     tryShow();
     return () => {
       cancelled = true;
-      editor.off("transaction", retry);
-      compositionTarget?.removeEventListener("compositionend", retry);
+      editor.off("transaction", onChange);
+      compositionTarget?.removeEventListener("compositionend", onChange);
+      unsubscribeLease();
       unsubscribeDirty();
       unsubscribeAutoSave();
       if (unsubscribeBeat) unsubscribeBeat();

@@ -26,6 +26,7 @@ import {
 import {
   useAutoSave,
   resolveRetiringEditorSave,
+  type AutoSave,
   type AutoSaveSaveOptions,
 } from "@/hooks/useAutoSave";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
@@ -73,6 +74,7 @@ import {
   unregisterRecoveryDraftProvider,
   dirtyGatedSaveHandler,
   type PersistedPeerContext,
+  type SaveDocumentOptions,
 } from "@/features/editor/editorSaveRegistry";
 import { applyPeerDocument, resetPeerUndo } from "./document/applyPeerDocument";
 import { registerStandaloneKeepMine } from "./standaloneKeepMine";
@@ -80,6 +82,8 @@ import { peerSaveStep } from "./document/splitLineage";
 import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
 import {
   createDocumentSaveSession,
+  hasPendingCoordinatedDocumentMutation,
+  isExclusiveDocumentLeaseActive,
   runCoordinatedDocumentSave,
   type DocumentSaveContext,
 } from "@/features/editor/document/documentSaveCoordinator";
@@ -230,6 +234,7 @@ export function useEditorPaneSave({
       // 列に並んでいる間に閉じられた保存も数えるため、依頼の時の値を受ける。
       discardCountAtIssue: number = discardCountRef.current,
       staged?: StagedProseApply,
+      direct?: AutoSave["captureReservation"],
     ): Promise<EditorSaveAttemptResult> => {
       // T0 の直前（doc の捕捉より前）：前の保存で未適用の伏線 mark の baseVersion を
       // 適用する。適用できない（日本語の変換中）背景の保存は、doc の捕捉・setIsSaving・
@@ -263,6 +268,8 @@ export function useEditorPaneSave({
         debugLog.warn("EditorPane", "saveFn skipped: document is not loaded");
         return { persisted: false, committed: false };
       }
+      const confirm = direct?.();
+      const loaded = loadedDocumentKeyRef.current;
       const heldKey = documentKeyFromBinding(snapshot.binding);
       const codexBody = heldKey.kind === "codex" && heldKey.phaseId === null;
       const snippetOrEvent =
@@ -499,9 +506,24 @@ export function useEditorPaneSave({
             .getNumber("revision.keepCount", 50),
         });
       }
-      return { persisted: true, committed };
+      const attempt = { persisted: true, committed };
+      if (confirm && shouldClearRetainedEditorRecoveryDraft(attempt)) {
+        const saved = {
+          binding: result.binding,
+          editGeneration: snapshot.editGeneration,
+        };
+        confirm(
+          () =>
+            loaded === loadedDocumentKeyRef.current &&
+            !isDirtyRef.current &&
+            editorRef.current?.state.doc === doc &&
+            mutationGate.mayClearDirty(saved),
+        );
+      }
+      return attempt;
     },
     [
+      loadedDocumentKeyRef,
       coreSave,
       beginApplyingExternalUpdate,
       runProgrammaticProjectionUpdate,
@@ -517,7 +539,10 @@ export function useEditorPaneSave({
     ],
   );
   const saveFn = useCallback(
-    async (context?: AutoSaveSaveOptions) => {
+    async (
+      context?: AutoSaveSaveOptions,
+      direct?: AutoSave["captureReservation"],
+    ) => {
       const saveKey = activeLoadedDocumentKey ?? loadedDocumentKeyRef.current;
       const canSave = context?.canSaveBeforeInlineAi;
       const discardCountAtIssue = discardCountRef.current;
@@ -532,7 +557,7 @@ export function useEditorPaneSave({
             );
           }
         : (saveContext?: DocumentSaveContext) =>
-            saveLatestFn(saveContext, discardCountAtIssue);
+            saveLatestFn(saveContext, discardCountAtIssue, undefined, direct);
       if (!saveKey) {
         const result = await saveLatest(context);
         if (!result.persisted && isDirtyRef.current) {
@@ -560,15 +585,42 @@ export function useEditorPaneSave({
     ],
   );
 
-  const { schedule, cancel, pause, resume, flush } = useAutoSave(
-    saveFn,
-    autoSaveDelay,
-    {
-      onActivate: documentSaveSession.activate,
-      onRetire: () => documentSaveSession.retire(loadedDocumentKeyRef.current),
-      documentKey: () => loadedDocumentKeyRef.current,
-      detachedOwner: () => editorInstanceIdRef.current,
+  const autoSave = useAutoSave(saveFn, autoSaveDelay, {
+    onActivate: documentSaveSession.activate,
+    onRetire: () => documentSaveSession.retire(loadedDocumentKeyRef.current),
+    documentKey: () => loadedDocumentKeyRef.current,
+    detachedOwner: () => editorInstanceIdRef.current,
+  });
+  const { schedule, cancel, pause, resume, flush } = autoSave;
+  const { prepare, captureReservation, status } = autoSave;
+  const prepareSave = useCallback(
+    (canSave?: () => boolean) => {
+      const key = activeLoadedDocumentKey;
+      const snapshot = mutationGate.captureSave();
+      if (!key || !snapshot) return "deferred";
+      return prepare(
+        () => isDirtyRef.current,
+        () =>
+          loadedDocumentKeyRef.current === key &&
+          inputProjectionReadyRef.current &&
+          mutationGate.captureSave()?.editGeneration ===
+            snapshot.editGeneration &&
+          !hasExternalEditConflictForStateKey(externalDocumentStateKey(key)) &&
+          !(status() === "saving"
+            ? isExclusiveDocumentLeaseActive(key)
+            : hasPendingCoordinatedDocumentMutation(key)) &&
+          canSave?.() !== false,
+      );
     },
+    [
+      activeLoadedDocumentKey,
+      inputProjectionReadyRef,
+      isDirtyRef,
+      loadedDocumentKeyRef,
+      mutationGate,
+      prepare,
+      status,
+    ],
   );
 
   const persistStagedProse = useCallback(
@@ -605,10 +657,24 @@ export function useEditorPaneSave({
   useEffect(() => {
     if (!activeLoadedDocumentKey) return;
     const editorInstanceId = editorInstanceIdRef.current;
-    const saveIfDirty = dirtyGatedSaveHandler(() => isDirtyRef.current, saveFn);
+    const saveIfDirty = dirtyGatedSaveHandler(
+      () => isDirtyRef.current,
+      () => saveFn(undefined, captureReservation),
+    );
     const saveStateKey = externalDocumentStateKey(activeLoadedDocumentKey);
-    const handler = async (canSave?: () => boolean) => {
+    const handler = async (
+      canSave?: () => boolean,
+      options?: SaveDocumentOptions,
+    ) => {
       if (!canSave) return saveIfDirty();
+      if (options?.prepare) {
+        // 提案の経路だけが、予約を前倒しで書く準備を使う。
+        if ((await prepareSave(canSave)) === "failed") {
+          throw new AlreadyNotifiedSaveError("AutoSave failed");
+        }
+        return;
+      }
+      // 既存の呼び手（改名の波及の前、分割の AI 開始、列の後続）は基点どおり。
       const canSaveThisPane = () =>
         loadedDocumentKeyRef.current === activeLoadedDocumentKey &&
         !hasExternalEditConflictForStateKey(saveStateKey) &&
@@ -983,8 +1049,10 @@ export function useEditorPaneSave({
     runProgrammaticProjectionUpdate,
     saveFn,
     sceneDocumentKey,
-    flush,
+    captureReservation,
+    prepareSave,
     schedule,
+    flush,
     runForeshadowRefresh,
     setIsDirtyRef,
     splitLineage,
@@ -1109,6 +1177,13 @@ export function useEditorPaneSave({
       persistedBinding = { ...snapshot.binding, loadedVersion: version };
     }
 
+    if (
+      editorRef.current &&
+      useInlineAiStore.getState().activeEditor === editorRef.current &&
+      guardInlineAiPending()
+    ) {
+      throw new AlreadyNotifiedSaveError(INLINE_AI_SAVE_BLOCKED_MESSAGE);
+    }
     if (!mutationGate.advancePeerSave(persistedBinding)) {
       throw new Error(
         "The editor document changed while resolving the conflict",
@@ -1144,7 +1219,7 @@ export function useEditorPaneSave({
           editorInstanceIdRef.current,
         );
     }
-    schedule();
+    schedule("keep");
   }, [
     editorInstanceIdRef,
     editorRef,
@@ -1189,6 +1264,7 @@ export function useEditorPaneSave({
   }, [cancel]);
 
   return {
+    prepareSave,
     schedule,
     cancel,
     pause,
