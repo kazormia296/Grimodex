@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
+import { useLicenseWriteRestricted } from "@/features/license/gate";
 import {
   narrativeMaintenanceHealthSummary,
   type MaintenanceHealthSummary,
@@ -49,6 +50,8 @@ const STALE_LABEL_KEYS: Readonly<Record<StaleBreakdownKey, string>> = {
 export function StructureHealthPanel({ onClose }: Props) {
   const { t } = useTranslation();
   const [state, setState] = useState<LoadState>({ kind: "loading" });
+  // 制限中の判定は親（ここ）で読み、一覧に渡す。一覧は判断の口の画面の制限だけを担う。
+  const restricted = useLicenseWriteRestricted();
 
   // One read when the panel opens (the panel mounts only while open). No
   // polling, no subscription; closing and reopening reads again. A response
@@ -228,6 +231,7 @@ export function StructureHealthPanel({ onClose }: Props) {
               <StructureHealthFindingsList
                 projectId={state.projectId}
                 nothingToInspect={isNothingToInspect(state.summary)}
+                restricted={restricted}
               />
             </Suspense>
           )}
