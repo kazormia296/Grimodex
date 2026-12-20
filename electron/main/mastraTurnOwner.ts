@@ -2100,14 +2100,20 @@ export function createMastraTurnOwner(
                   (error instanceof MastraAgentUiRefused ||
                     isMarked(refusedAnswerChecks, error))
                 ) {
-                  await linking.settle({
-                    backend,
-                    projectId: turn.projectId,
-                    chatSessionId: turn.chatSessionId,
-                    stagingId,
-                    taskId: linked.value.taskId,
-                    outcome: "failed",
-                  });
+                  try {
+                    await linking.settle({
+                      backend,
+                      projectId: turn.projectId,
+                      chatSessionId: turn.chatSessionId,
+                      stagingId,
+                      taskId: linked.value.taskId,
+                      outcome: "failed",
+                    });
+                  } catch (settleError) {
+                    // 例外の伝わり方は変えない（settle の例外が出る）。記録だけを残す（P3-3）。
+                    log("warn", "MASTRA_AGENT_SESSION_PLAN_LINK_SETTLE_FAILED");
+                    throw settleError;
+                  }
                 }
                 throw error;
               });

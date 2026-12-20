@@ -61,6 +61,7 @@ import {
 } from "./ipc.js";
 import {
   linkSessionPlanProposal,
+  SESSION_PLAN_LINK_UNSETTLED_MESSAGE,
   SESSION_PLAN_PROPOSAL_IN_PROGRESS_REFUSAL,
   type SessionPlanProposalPort,
   SessionPlanProposalRefused,
@@ -8594,6 +8595,63 @@ describe("段 6 the session-plan tools: the flag, the presentation, the bindings
       outcome: "failed",
     });
     expect(observed.errors.map((error) => error.id)).toEqual(["call-propose"]);
+  });
+
+  it("(g2b) when the settle of a refused answer fails, a fixed warning is logged and the settle's own error comes out (P3-3)", async () => {
+    let policyAllowed = true;
+    const base = planNative("in_progress");
+    const sessionWorkMain = vi.fn(async (payload: Record<string, unknown>) => {
+      if (payload.op === "record_task_link" && payload.outcome === "failed") {
+        throw new Error("database is locked");
+      }
+      return base(payload);
+    });
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      policyDbExecute: async () =>
+        readAnswer([
+          {
+            ai_policy: policyAllowed
+              ? FULL_AI_POLICY_JSON
+              : DISABLED_POLICY_JSON,
+          },
+        ]),
+      responses: [
+        callsResponse([
+          {
+            id: "call-propose",
+            name: "propose_scene_body",
+            input: PROPOSAL_ARGS,
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    policyAllowed = false;
+    await h.owner.answer(context, {
+      requestId: question.requestId,
+      refusal: "authority-revoked",
+    });
+    await started.catch(() => undefined);
+
+    // The fixed code is logged; the error that comes out is the settle's own (unchanged).
+    expect(h.logs).toContain("MASTRA_AGENT_SESSION_PLAN_LINK_SETTLE_FAILED");
+    expect(observed.errors).toEqual([
+      { id: "call-propose", message: SESSION_PLAN_LINK_UNSETTLED_MESSAGE },
+    ]);
   });
 
   it("(g3) a user's stop while the question waits keeps the link pending: a stop is not a refusal (g2, D67)", async () => {
