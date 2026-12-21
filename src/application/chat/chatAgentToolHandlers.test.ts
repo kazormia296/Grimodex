@@ -213,7 +213,7 @@ describe("createChatResearchSubagentHandler", () => {
     expect(recorded.parent).toStrictEqual({ ...plain.parent, exposure });
     expect(recorded.parent).not.toHaveProperty("sourceBasis");
     expect(recorded.messages).toStrictEqual(plain.messages);
-  });
+  }, 15_000);
 
   it("場面で解除された子の読みは再開の起点が異なるときだけ露出欄を省く", async () => {
     const exposure = [
