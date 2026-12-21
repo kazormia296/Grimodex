@@ -893,6 +893,30 @@ describe("作者の本文提案の取り消し", () => {
       checkExit();
     });
 
+    it("保存を止めたまま解除した遅着の印は、作業場の切替で印とタイマーを外し再提示を出さない", async () => {
+      const saveGate = deferred();
+      await undoAndWait(saveGate);
+      act(changeProjection);
+      expect(state().lastReleaseReason).toBe("scope-changed");
+      const timers = vi.getTimerCount();
+      act(() =>
+        setCurrentWorkspaceIdentity({
+          path: "/late-mark-switch.gdx",
+          openRevision: 2,
+        }),
+      );
+      expect(vi.getTimerCount()).toBe(timers - 1);
+      await act(async () => {
+        revertGate!.release();
+        saveGate.release();
+      });
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(shown).toEqual([]);
+      expect(state().reproposalHold).toBeNull();
+      expect(harness.generate).not.toHaveBeenCalled();
+      act(() => state().clear());
+    });
+
     it("変換中に引き渡した提案は優先を解いても変換終了で一度表示する", async () => {
       const { editor, release, handOff } = await undoAndWait();
       fireEvent.compositionStart(editor.view.dom);
