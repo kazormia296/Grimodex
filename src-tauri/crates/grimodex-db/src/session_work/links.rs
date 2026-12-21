@@ -178,7 +178,9 @@ pub(crate) fn record_prose_outcome_in_tx(
     match (stored, outcome) {
         // 旧 accept は本文の反映を link に記録しない。
         (Some(Proposed), Reverted) => return Ok(()),
-        (Some(Proposed), Applied) | (Some(Applied), Reverted) => {}
+        // 結び付けの pending のまま反映が走った時（settle(proposed) より先の自動反映）も、
+        // 反映は本文の保存と同じ取引で記録する。staging の実在は accept_prose_stage_in_tx が見る。
+        (Some(Pending | Proposed), Applied) | (Some(Applied), Reverted) => {}
         (
             None
             | Some(Pending | PendingApproval | Proposed | Unknown | Failed | Reverted | Rejected),

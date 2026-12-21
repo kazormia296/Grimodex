@@ -3096,13 +3096,8 @@ mod tests {
         }
 
         #[test]
-        fn apply_requires_proposed_link() {
-            for outcome in [
-                None,
-                Some(Outcome::Pending),
-                Some(Outcome::Failed),
-                Some(Outcome::Applied),
-            ] {
+        fn apply_requires_a_staged_link() {
+            for outcome in [None, Some(Outcome::Failed), Some(Outcome::Applied)] {
                 let db = fixture();
                 link(&db, "task", "ps1", None);
                 link(&db, "task", "ps1", outcome);
@@ -3114,6 +3109,36 @@ mod tests {
                 ));
                 assert_eq!(apply_state(&db), untouched("proposed"));
             }
+        }
+
+        #[test]
+        fn apply_accepts_a_pending_link() {
+            let db = fixture();
+            link(&db, "task", "ps1", Some(Outcome::Pending));
+            apply(&db);
+            assert_outcome(&db, "ps1", Outcome::Applied);
+            let (content, _, status, ..) = apply_state(&db);
+            assert_eq!(status, "accepted");
+            assert_ne!(content, "{\"old\":true}");
+        }
+
+        #[test]
+        fn settle_proposed_after_apply_leaves_the_link_applied() {
+            let db = fixture();
+            link(&db, "task", "ps1", Some(Outcome::Pending));
+            apply(&db);
+            let record = work::main_record_task_link(
+                &db,
+                "p1",
+                "chat",
+                "task",
+                LinkKind::ToolCall,
+                "ps1",
+                Some(ToolEffect::Stage),
+                Some(Outcome::Proposed),
+            );
+            assert!(matches!(record, Ok(work::LinkRecord::Unchanged)));
+            assert_outcome(&db, "ps1", Outcome::Applied);
         }
 
         #[test]
