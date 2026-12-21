@@ -20,7 +20,7 @@ export interface TimelineKeyboardControllerOptions {
   setZoom: (zoom: number) => void;
   clearSelection: () => void;
   setAxisMode: (mode: "reading" | "story" | "write") => void;
-  deleteNode: (id: string) => Promise<unknown>;
+  deleteNodes: (ids: readonly string[]) => Promise<unknown>;
   selectNode: (id: string) => void;
   setPendingEditNodeId: (id: string | null) => void;
   rangeSelectTo: (id: string, orderedIds: string[]) => void;
@@ -48,7 +48,7 @@ export function useTimelineKeyboardController({
   setZoom,
   clearSelection,
   setAxisMode,
-  deleteNode,
+  deleteNodes,
   selectNode,
   setPendingEditNodeId,
   rangeSelectTo,
@@ -226,7 +226,8 @@ export function useTimelineKeyboardController({
           const { selectedNodeIds: ids } = ps;
           if (ids.length > 0) {
             e.preventDefault();
-            for (const id of [...ids]) void deleteNode(id);
+            // 一括の削除は、ゲートで 1 回だけ確認する。
+            void deleteNodes([...ids]);
           }
           break;
         }
@@ -310,7 +311,7 @@ export function useTimelineKeyboardController({
     scenes,
     clearSelection,
     setAxisMode,
-    deleteNode,
+    deleteNodes,
     selectNode,
     setPendingEditNodeId,
     rangeSelectTo,

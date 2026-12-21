@@ -84,6 +84,12 @@ function renderer(specifier: string): Promise<Record<string, any>> {
   return import(/* @vite-ignore */ specifier);
 }
 
+// 削除の確認ゲートを、許可の代役で登録する（この試験は削除の後の挙動を見る。確認の判断は別の試験で扱う）。
+beforeAll(async () => {
+  const gate = await renderer("@/features/tree/deleteConfirmGate");
+  gate.registerDeleteConfirmGate(async () => true);
+});
+
 const ADDON = path.join(
   path.resolve(__dirname, "..", ".."),
   "electron",

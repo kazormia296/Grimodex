@@ -12,6 +12,13 @@ const EXPECTED: Record<string, string[]> = {
   "features/revision/ProjectSnapshotModal.tsx": ["snapshot-restore"],
   "features/revision/RevisionHistoryModal.tsx": ["snapshot-restore"],
   "features/settings/categories/DataCategory.tsx": ["data-delete"],
+  "features/tree/deleteRevealGate.tsx": ["data-delete"],
+  "features/tree/DeleteConfirmDialog.tsx": ["data-delete"],
+  "features/grid/ChapterColumnDeleteDialog.tsx": ["data-delete"],
+  "features/grid/GridFolderMenu.tsx": ["data-delete"],
+  "features/grid/GridFolderCardContextMenu.tsx": ["data-delete"],
+  "features/layout/adaptive/mobile/PhoneSceneNavigator.tsx": ["data-delete"],
+  "features/grid/GridPanel.tsx": ["data-delete"],
   "features/trash-bin/ConfirmDialog.tsx": ["data-delete"],
   "features/workspace/WorkspaceTrustDialog.tsx": ["workspace-switch"],
 };

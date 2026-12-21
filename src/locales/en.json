@@ -5378,6 +5378,9 @@
     "filterPlaceholder": "Filter...",
     "deleteConfirmTitle": "Confirm Delete",
     "deleteConfirmBody": "{{count}} scenes have content or synopsis. Are you sure you want to delete?",
+    "deleteRevealCount_one": "{{count}} event uses this scene as its reveal scene. Deleting it removes the reveal mark from that event.",
+    "deleteRevealCount_other": "{{count}} events use this scene as their reveal scene. Deleting it removes the reveal mark from those events.",
+    "deleteRevealUnknown": "Could not check whether any events use this scene as their reveal scene. Deleting it may remove reveal marks from some events.",
     "empty": "No scenes yet. Use the “+” button to create your first scene."
   },
   "history": {
