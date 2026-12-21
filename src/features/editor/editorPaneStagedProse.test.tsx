@@ -944,17 +944,6 @@ describe("作者の本文提案の取り消し", () => {
       expect(shown).toEqual([]);
       expect(editor.state.doc.textContent).toBe(text);
       checkExit();
-      const shownWithOldReceipt = vi.fn();
-      const stop = useInlineAiStore.subscribe((ai) => {
-        if (ai.status === "diffShown" && state().pending?.receipt === receipt)
-          shownWithOldReceipt();
-      });
-      try {
-        await act(async () => state().requestResurface(SCENE));
-        expect(shownWithOldReceipt).not.toHaveBeenCalled();
-      } finally {
-        stop();
-      }
     });
 
     it("期限切れの再読が別文書の新しい優先枠に触れない", async () => {

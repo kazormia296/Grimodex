@@ -180,13 +180,20 @@ function expectLateNotice(
   receipt: ReproposalReceipt | false,
 ) {
   if (!saving) return;
+  const revision = getWorkspaceBindingRevision();
   const clear = () => {
-    if (pane.late?.clear !== clear) return;
-    pane.late = undefined;
+    if (pane.late?.clear === clear) pane.late = undefined;
     clearTimeout(timer);
     unsubscribe();
+    unsubscribeWorkspace();
+    unsubscribeProject();
   };
   const unsubscribe = onSaveSettled(saving, clear);
+  // 作業場・作品の切替で、解除済みの遅着の印とタイマーを残さない。
+  const unsubscribeWorkspace = subscribeCurrentWorkspaceIdentity(() => {
+    if (revision !== getWorkspaceBindingRevision()) clear();
+  });
+  const unsubscribeProject = subscribeCurrentProjectChange(clear);
   const timer = setTimeout(clear, REPROPOSAL_PRIORITY_MS);
   pane.late = {
     receipt,
@@ -315,7 +322,8 @@ export function acquireReproposalPriority(
       for (const dispose of disposers) dispose();
       if (owner?.awaiting === hold) {
         owner.awaiting = undefined;
-        // 列に入る前に元要求が失効すれば、保存元から取消通知は来ない。
+        // 失効の時点で保存が列に入っている時だけ、その保存の決着まで遅着の印を残す。
+        // 後の通常の保存が書いた通知は、この印の外で通常の経路が受ける。
         if (
           (reason === "superseded" ||
             reason === "expired" ||
