@@ -9252,17 +9252,18 @@ mod tests {
 
         #[test]
         fn the_restore_preflight_of_a_current_workspace_leaves_its_dead_letters() {
-            // The restore preflight migrates a copy that is then installed as
-            // live, so a full pass over a 45 workspace must not release what a
-            // 45 build left visible (a guard race without Feed evidence, a
-            // deterministic mismatch). The supervisor's current-version
-            // invariant-repair path is the same full pass.
+            // A missing clock trigger makes each preflight take the same full
+            // pass as supervisor repair. The copy becomes live, so dead-letters
+            // from schema 45 onward must retain their cursor reservations.
             let db = dead_lettered_by_contention();
             assert_eq!(user_version(&db), grimodex_core::SCHEMA_VERSION);
             let before = terminal_records(&db);
             let reserved = reservation(&db);
-            db.migrate_for_restore_preflight().expect("first full pass");
-            db.migrate_for_restore_preflight().expect("second full pass");
+            for pass in ["first full pass", "second full pass"] {
+                db.with_conn(crate::migrate::drop_clock_trigger_for_full_migration)
+                    .expect("prepare full migration");
+                db.migrate_for_restore_preflight().expect(pass);
+            }
             assert_eq!(terminal_records(&db), before);
             assert_eq!(reservation(&db), reserved);
             assert!(reserved.0.is_some());

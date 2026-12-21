@@ -1779,10 +1779,9 @@ fn test_en_fts_no_orphan_on_cascade_delete() {
     assert_eq!(reindexed, 1, "new en scene indexed cleanly after cascade");
 }
 
-/// 再生（full DDL）の経路でも、収束済みの DB の `_en` の repair は早期に return する。
-/// `migrate_for_restore_preflight`（restore preflight と supervisor の修復が使う `force_full`）は
-/// fast path を通らず `ensure_en_fts` まで進むが、`_en` の 5 表を作り直したり trigger に触れたり
-/// してはならない（作り直しは既存の行を全部消して入れ直す）。guard 付きの旧形なら直す。
+/// clock trigger が欠けて checkpoint が偽の復元候補は全移行を通る。
+/// このとき `ensure_en_fts` は収束済みの `_en` を作り直さず、
+/// guard 付きの旧 trigger があれば修復して `_en` を作り直す。
 #[test]
 fn force_full_migrate_leaves_a_converged_en_fts_alone_and_repairs_a_guarded_one() {
     let db = current_schema_db();
@@ -1793,7 +1792,7 @@ fn force_full_migrate_leaves_a_converged_en_fts_alone_and_repairs_a_guarded_one(
              INSERT INTO chat_sessions(id, project_id, title, model) VALUES ('s1', 'p_en', 'S', 'm');
              INSERT INTO chat_messages(id, session_id, role, content)
                VALUES ('m1', 's1', 'assistant', 'alpha live row');
-             -- 本体に無い rowid の行。`_en` の作り直しがあれば消える（目印）。
+             -- 本体にない rowid の行を、`_en` が作り直されていないことの目印にする。
              INSERT INTO chat_messages_fts_en(rowid, content) VALUES (999999, 'sentinelword');",
         )
         .expect("seed a live row and a sentinel");
@@ -1809,6 +1808,8 @@ fn force_full_migrate_leaves_a_converged_en_fts_alone_and_repairs_a_guarded_one(
     };
     assert_eq!(sentinel(&db), 1);
 
+    db.with_conn(crate::migrate::drop_clock_trigger_for_full_migration)
+        .expect("prepare full migration");
     db.migrate_for_restore_preflight()
         .expect("force-full migrate of a converged database");
     {

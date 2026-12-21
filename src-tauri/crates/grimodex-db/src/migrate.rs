@@ -537,7 +537,7 @@ impl Database {
         );
         if current == SCHEMA_VERSION
             && has_current_schema_checkpoint_invariants(&conn)?
-            // 復元候補では、checkpoint の対象外の context_mode 列も確認し、欠けていれば全移行で補う。
+            // 復元候補では checkpoint の対象外の列のうち context_mode を確認し、欠けていれば全移行で補う。
             && (!force_full
                 || conn
                     .prepare("SELECT 1 FROM pragma_table_info('tree_nodes') WHERE name='context_mode'")?
@@ -4805,13 +4805,12 @@ impl Database {
             // connection, or any other post-rekey failure must roll back the
             // edge/history/derived-state changes, marker, and schema version
             // together so the next open can retry the complete migration.
-            // SCHEMA 45 / DR-JF-9 M1: a data-only step, after every table and
-            // data migration above, in the same savepoint as the stamp. Only a
-            // workspace that has not reached 45 yet: a full pass over a 45
-            // workspace (the restore preflight and the supervisor's
-            // invariant-repair path both install the migrated copy as live)
-            // must leave the dead-letters a 45 build created, which are the
-            // visible ones (no Feed evidence, deterministic mismatch).
+            // SCHEMA 45: release reservations only when upgrading from below 45,
+            // in the same savepoint as the stamp. A full pass for a restore
+            // candidate that fails the checkpoint or for supervisor repair
+            // must preserve dead-letters from 45 onward (no Feed evidence,
+            // deterministic mismatch).
+            // Both paths install the migrated copy as live.
             if current < 45 {
                 Self::release_contended_freshness_exhaustions_v45(&conn)?;
             }
@@ -11048,6 +11047,13 @@ impl Database {
 }
 
 #[cfg(test)]
+pub(crate) fn drop_clock_trigger_for_full_migration(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch("DROP TRIGGER grimodex_clock_codex_state_changes_au")?;
+    assert!(!has_current_schema_checkpoint_invariants(conn)?);
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn strip_author_column_for_test(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")?;
     Ok(())
@@ -11599,6 +11605,7 @@ mod tests {
             db.migrate()?;
             assert_eq!(db.with_conn(sqlite_schema_objects)?, before);
             db.with_conn_mut(|conn| {
+                drop_clock_trigger_for_full_migration(conn)?;
                 conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
                     AuthAction::CreateTrigger { trigger_name, .. }
                         if LEGACY_CODEX_FTS_TRIGGERS.contains(&trigger_name) =>
@@ -11725,7 +11732,7 @@ mod tests {
                     conn,
                     required + 2
                 )?);
-                Ok(())
+                drop_clock_trigger_for_full_migration(conn)
             })?;
             db.migrate_for_restore_preflight()?;
             assert_eq!(
@@ -12089,7 +12096,7 @@ mod tests {
                  VALUES ('custom-project', 'Custom project', 'en')",
                 [],
             )?;
-            Ok(())
+            drop_clock_trigger_for_full_migration(conn)
         })
         .expect("seed custom-only project");
 
@@ -12740,6 +12747,8 @@ mod tests {
 
         db.migrate()
             .expect("ordinary current migration must retain the missing row");
+        db.with_conn(drop_clock_trigger_for_full_migration)
+            .expect("prepare full migration");
         db.migrate_for_restore_preflight()
             .expect("current restore preflight must retain the missing row");
 
