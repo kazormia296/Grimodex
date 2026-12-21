@@ -52,6 +52,7 @@ import {
   registerDiscardHandler,
   registerRecoveryDraftProvider,
   registerSaveHandler,
+  draftScope,
   retainEditorRecoveryDraft,
   clearRetainedEditorRecoveryDraft,
   unregisterDiscardHandler,
@@ -85,6 +86,7 @@ import {
   beatDocOf,
   clearUnplacedBeatBasis,
   recordUnplacedBeatBasis,
+  retainedBeatsOf,
 } from "./beat/unplacedBeatBasis";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
@@ -339,6 +341,7 @@ function MountedSceneBlock({
   // headless 適用の resync がその編集を上書き消失させる。
   const editGenerationRef = useRef(0);
   const sceneVersionRef = useRef(0);
+  const retainScopeRef = useRef("");
   const loadGenerationRef = useRef(0);
   const sceneBodyBaselineRef = useRef<SceneBodyBaseline | null>(null);
   // 変換中に届いた peer の保存の通知（変換が終わったら処理し直す）。
@@ -553,6 +556,7 @@ function MountedSceneBlock({
       onActivate: documentSaveSession.activate,
       onRetire: () => documentSaveSession.retire(documentKey),
       documentKey: () => documentKey,
+      detachedOwner: () => editorInstanceIdRef.current,
     },
   );
 
@@ -904,7 +908,23 @@ function MountedSceneBlock({
     return () => {
       const draft = recoveryProvider();
       if (draft) {
-        retainEditorRecoveryDraft(documentKey, instanceId, draft);
+        // 中央の保持と同じ条件。AI の差分が保留中（未採用の文が本文にある）の時、
+        // 読み直しの間（基点が読めていない）の時は、基点を付けない。
+        // 基点が無い下書きは中央の選択に出ず、保存済みの本文も変わらない。
+        const pendingDiff =
+          useInlineAiStore.getState().activeEditor === editorRef.current;
+        const base =
+          !pendingDiff && !loadFailedRef.current
+            ? {
+                scope: retainScopeRef.current,
+                version: sceneVersionRef.current,
+                beats: retainedBeatsOf(
+                  sceneId,
+                  useUnplacedBeatsStore.getState().getBeats(sceneId),
+                ),
+              }
+            : undefined;
+        retainEditorRecoveryDraft(documentKey, instanceId, draft, base);
       }
       unregisterSaveHandler(documentKey, instanceId, handler);
       unregisterRecoveryDraftProvider(
@@ -913,7 +933,7 @@ function MountedSceneBlock({
         recoveryProvider,
       );
     };
-  }, [documentKey, saveFn]);
+  }, [documentKey, saveFn, sceneId]);
 
   // A split tab editor can persist the same scene while this linear block is
   // mounted. Adopt its returned OCC version before the next linear save.
@@ -1187,6 +1207,8 @@ function MountedSceneBlock({
       // 初回 mount は初期値 true なので no-op。ロード成功時のみ false に戻る。
       // 「未ロード/再ロード窓の保存禁止」は本文消失の最終防衛線 (59ab7c94)。
       loadFailedRef.current = true;
+      // 読込みの間は、前の読込みの作業場の範囲を持ち越さない（基点は読込みの成功で取り直す）。
+      retainScopeRef.current = "";
       // 再ロードする doc は DB の現在の version を持つ。古い pending の baseVersion で巻き戻さない。
       discardPendingForeshadowRefresh(editor!);
       deferredPeerPersistRef.current = null;
@@ -1359,6 +1381,7 @@ function MountedSceneBlock({
         // Re-enable input only after authorship application and history/dirty
         // reset. Earlier publication creates a window where user edits are
         // later cleared as if they belonged to document hydration.
+        retainScopeRef.current = draftScope(currentProjectId);
         loadFailedRef.current = false;
         loadedTimelapseDescriptorRef.current = createLoadedTimelapseDescriptor(
           loadProjectId,

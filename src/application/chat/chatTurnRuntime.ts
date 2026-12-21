@@ -159,6 +159,13 @@ export function createChatTurnRuntime(options?: {
           failures.push(error);
         }
       }
+      // Retry finalization can register a title write on this runtime.
+      while (pendingTurns.size > 0) {
+        await Promise.allSettled([...pendingTurns]);
+      }
+      failures.push(
+        ...settledTurnFailures.splice(0, settledTurnFailures.length),
+      );
       if (failures.length > 0) {
         const message =
           failures.length === 1 && failures[0] instanceof Error
