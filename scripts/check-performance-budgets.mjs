@@ -149,7 +149,12 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // H2 U1b（master ca737fe76 を取り込んだ候補の実測）：起動 JS の gzip 実測 1,242,401 B（electron:build と perf:budget を 2 回、2 回とも同じ値）。
   // 上限 1,242,294 B の超過分 107 B だけを allowance・absoluteMax の gzip に足す（測った分だけ。余りは足さない）。
   // raw は上限の内側（3,895,186 B）で、変えない。H2 の累計 4,280 B／28,000 B。CI は push 後に確かめ、超えたら超過分をまた足す。
-  allowance: { rawBytes: 109_988, gzipBytes: 47_201 },
+  // 2026-12-21（削除の前の確認、PR 3b-4）：起動 JS の gzip 実測 1,243,041 B（e6fc72c00、perf:budget）。
+  // 上限 1,242,401 B の超過分 640 B に余り 300 B を足した 940 B だけを allowance・absoluteMax の gzip に足す（統合の指示どおり）。
+  // 増分の内訳は、削除の確認ゲート（未登録なら削除しない口）と件数の行、既存の確認の変更、一括の削除の入口。
+  // 件数の数え上げと確認の本体は遅延 chunk に置いた。raw は上限の内側（3,888,949 B）で、変えない。
+  // 非 H2 の累計は、直前の記録 127 B／4,096 B に今回の 940 B を足して 1,067 B／4,096 B。
+  allowance: { rawBytes: 109_988, gzipBytes: 48_141 },
   // raw は 4_250_000 から 700 byte だけ上げた。チャット入力の書きかけを session／project の
   // 削除と一緒に消す処理（chatInputDraftPurge.ts）が初期 graph の store に入るため
   // （実測 raw 4,249,993 → 4,250,669 で +676、gzip 1,342,871 → 1,343,227 で +356）。
@@ -195,7 +200,7 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // 上限は旧上限より raw 379,400／gzip 123,200 低い。allowance は raw 32,768 → 98,304、
   // gzip 16,384 → 36,864 に広げた。機能を足すたびに数百 byte ずつ上限を上げる運用を
   // やめるためで、広げても実効の上限（baseline＋allowance）は旧上限よりずっと低い。
-  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_242_401 },
+  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_243_341 },
 };
 // 既定フォント (Noto Serif JP / M PLUS 1) の CSS を含む。可変フォントに移行したため、
 // 従来の「japanese 全体を 1 face」から「約 120 の unicode-range slice」になり CSS は
