@@ -65,7 +65,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 | X19 | Mastra bundle 内の subprocess 一般               | 未確認                                          | 未確認                              | T1              |
 | X20 | 観測の限界（捕捉できていない経路）               | -                                               | -                                   | T1              |
 | X21 | AbortSignal が届かない仕事                       | -                                               | -                                   | T5              |
-| X22 | `memory.settled()` と quit／workspace 切替の証跡 | -                                               | `isBuffering*` の flag              | T5              |
+| X22 | `memory.settled()` と lifecycle の終了証跡、renderer の題名生成 | 題名用または利用者の既定 provider（Rust 経由） | `isBuffering*` の flag、`chat_sessions.title`（代替題名の DB 書込み） | T5              |
 | X23 | adapter の storage 往復（N-API）                 | -                                               | `chat_*` と新表                     | T6              |
 
 ### 2.2 A. 背景の LLM 呼出し（X1〜X10）
@@ -235,11 +235,16 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - 決定：AbortSignal が届かない仕事は、ambiguous の audit 行で閉じる（2026-11-18）。quit の遅れの上限 `T_quit` は暫定 5 秒（P11。実 provider の遅延を測ってから改めて伺う）。
 - 根拠：S-M6、設計 §5.1 の W1・W9・W10。
 
-**X22 `memory.settled()` と quit／workspace 切替の終了証跡**
+**X22 `memory.settled()` と lifecycle の終了証跡**
 
-- 事実：`settled()` は背景 observer を待つ（613 ms で解決。実行。S-M6）が、**題名生成を待たない**（settled の後に走る。実行。S-M4）。
+- 事実：S-M6 では `settled()` が背景 observer を待ち、613 ms で解決した。現行の Mastra Memory は `generateTitle: false`。renderer は通常チャットと Agent の完了ターン保存の最終段 `finalize` で別に題名生成を開始し、その Promise を `pendingTurns` に登録する。`memory.settled()` の待機対象には renderer の題名生成が含まれない。
   したがって `settled()` の resolve は終了証跡にならない（GDX-PRECHECK-001：error event・reject・resolve だけは証跡ではない）。
-- 必要な証跡：inflight 計数 0、audit の terminal 行、Native の terminal receipt。題名生成の handle を計数に含める手当ては**未解決**。
+- 確認済み（コード経路）：quit の `window-close` lease は AI 監査の受付を閉じる。lease 中に `finalize` から始まる題名のモデル送信は AI 監査の受付で拒否され、代替題名の DB 書込みに進む。`scoped-mutations` 内の保存リトライで登録された題名の Promise は、`pendingTurns` の待機ループの後に追加されるため、その回の待機に所有されず、同段の完了後にも書込みが走り得る。workspace の open・切替、project-load、backup の復元、data-delete、audit export は strict quiescence を通る lifecycle で、同じ受付と待機の順序がある。`narrative-snapshot` の lease は受付を閉じるが、`scoped-mutations` の保存リトライは通らない。各 lifecycle での実行時の書込み順序と結果は未確認。
+- 必要な証跡：inflight 計数 0、audit の terminal 行、Native の terminal receipt。
+  題名の Promise を同じ flush の待機に含める手当ては、後続の単位（U3d）で扱う。
+  Native の terminal receipt は後続の単位（U3e）で確認する。U3e は、実 N-API 経由で observer／reflector の終端を書き、旧 DB に同一 `executionId` の `execution.failed` が 1 件だけあること、quit は監査終端の後に Native の `{ status: "closed" }` を受け取る順序、切替は旧 DB の監査終端が Native の open に先行する順序を検証する（既存の `mastraQuitAudit.pipeline.spec.ts` を土台にする）。D11・MP-11 の受入れは U3e の証跡が揃うまで保留する。
+- 確認済み（コード経路）：lease の前に受付済みの題名のモデル送信は時限なしで待たれ、実 provider での遅延は未確認。
+- 確認済み（コード経路）：通常の finalize と再保存の finalize では、自動題名の `UPDATE` が成功しても、手動改名を確認する `SELECT` が IPC の空き枠を待つ間は、読取りの 10 秒期限が始まらず、後段の取消にも進めないため、quit が待ち続け得る。自動題名の `UPDATE` の失敗はログに記録されて題名処理の Promise は解決するため、flush の成功だけでは自動題名の保存成功を確認できない。
 - 決定：届かない仕事は ambiguous の audit 行で閉じる（X21）。
 - 根拠：S-M4、S-M5、S-M6。
 
@@ -472,6 +477,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - `T_settle`、`T_title`、`T_embed`、`T_switch`、`T_quit` は記号のまま。workload とリスクから導く。固定値を先に置かない。
 - `T_quit` は暫定 5 秒（P11）。選んだ理由は、quit の遅れが利用者に見える範囲に収まること、既存の 30 秒の予算に余地を残すこと、の 2 点だけで、値そのものの根拠ではない。
   実 provider の observer・題名・embedding の遅延（P50／P95）を測ってから決め直し、そのときに改めて伺う。受入れ時に、ambiguous の件数を audit から数える。
+  実測の事実：MP-10 A の provider 応答（観察 n=20、整理 n=5）では、25 回すべてが 5 秒を超えた（観察 p50 11.5 s、整理 p50 6.2 s）。`T_quit` は利用者の決定待ち。
 - `T_switch` は、既存の egress participant の上限 30 秒と整合させる。未測定のまま値は決めない。
 - ambiguous の audit 行は「request が provider に届いたかもしれない」状態を表し、再試行しない（GDX-POLICY-001）。
 
