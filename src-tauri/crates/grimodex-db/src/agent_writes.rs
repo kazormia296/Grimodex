@@ -10580,11 +10580,7 @@ pub fn agent_event_delete_with_authority_impl(
     context: RendererCanonicalWriteContext,
 ) -> anyhow::Result<Value> {
     let request_id = context.request_id.clone();
-    let via = if context.authority_route == "interactive-agent-command" {
-        RemovedVia::AgentDelete
-    } else {
-        RemovedVia::ScreenDelete
-    };
+    let via = removed_via_for_authority_route(&context.authority_route);
     agent_event_delete_with_request_and_authority_impl(
         db,
         payload,
@@ -10592,6 +10588,35 @@ pub fn agent_event_delete_with_authority_impl(
         Some(context),
         via,
     )
+}
+
+/// 認可の経路から、削除の由来（RemovedVia）を決める。単体と一括で共用する。
+pub(crate) fn removed_via_for_authority_route(authority_route: &str) -> RemovedVia {
+    if authority_route == "interactive-agent-command" {
+        RemovedVia::AgentDelete
+    } else {
+        RemovedVia::ScreenDelete
+    }
+}
+
+pub(crate) fn ensure_event_delete_allowed(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+    via: RemovedVia,
+) -> anyhow::Result<()> {
+    if !matches!(via, RemovedVia::AgentDelete | RemovedVia::McpDelete) {
+        return Ok(());
+    }
+    let scene: Option<String> = conn.query_row(
+        "SELECT author_reveal_scene_id FROM events WHERE id = ?1 AND project_id = ?2",
+        rusqlite::params![event_id, project_id],
+        |row| row.get(0),
+    )?;
+    if scene.is_some_and(|id| !id.trim().is_empty()) {
+        anyhow::bail!("EVENT_AUTHOR_REVEAL_DELETE_DENIED: author reveal scene is set");
+    }
+    Ok(())
 }
 
 fn agent_event_delete_with_request_and_authority_impl(
@@ -10669,6 +10694,8 @@ fn agent_event_delete_with_request_and_authority_impl(
                     current_version
                 );
             }
+
+            ensure_event_delete_allowed(conn, &payload.project_id, &payload.event_id, via)?;
 
             // Capture the full cascade snapshot BEFORE the DELETE fires the
             // ON DELETE CASCADE on participants / scene_events / relations.
