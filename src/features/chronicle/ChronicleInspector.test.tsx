@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, afterEach } from "vitest";
+import { readFileSync } from "node:fs";
 import { act, render, fireEvent, waitFor } from "@testing-library/react";
 import type { EventRow } from "./api";
 import { invoke } from "@/lib/tauri";
@@ -810,5 +811,20 @@ describe("ChronicleInspector — 作者の開示場面の優先関係の注記",
       target: { value: "s2" },
     });
     expect(onPatch).toHaveBeenLastCalledWith({ revealSceneId: "s2" });
+  });
+});
+
+describe("ChronicleInspector — 作者の開示場面の説明文", () => {
+  it("画面の既定文が ja.json の authorRevealDesc と一致する", () => {
+    const source = readFileSync(
+      "src/features/chronicle/ChronicleInspector.tsx",
+      "utf8",
+    );
+    const match = source.match(/"chronicle\.authorRevealDesc",\s*"([^"]+)"/);
+    expect(match).not.toBeNull();
+    const ja = JSON.parse(readFileSync("src/locales/ja.json", "utf8")) as {
+      chronicle: { authorRevealDesc: string };
+    };
+    expect(match?.[1]).toBe(ja.chronicle.authorRevealDesc);
   });
 });
