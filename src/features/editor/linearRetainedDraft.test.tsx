@@ -1,0 +1,257 @@
+// @vitest-environment happy-dom
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { beforeEach, expect, it } from "vitest";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { useProjectStore } from "@/features/project/projectStore";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
+import { hasRetiringSave } from "@/hooks/useAutoSave";
+import i18next from "@/lib/i18n";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { makeNodeData } from "@/test-utils/nodeFixture";
+import { EditorPane } from "./EditorPane";
+import { LinearSceneBlock } from "./LinearSceneBlock";
+import { placeBeatAtEnd } from "./beat/beatOperations";
+import { listPlacedBeatsFromJson } from "./beat/listPlacedBeats";
+import { clearUnplacedBeatBasis } from "./beat/unplacedBeatBasis";
+import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
+import { treeDocumentKey } from "./document/treeDocumentStorage";
+import {
+  collectEditorRecoveryDrafts,
+  draftScope,
+  retainedDraftFor,
+  saveScene,
+} from "./editorSaveRegistry";
+import { useEditorSessionStore } from "./editorSessionStore";
+import {
+  append,
+  doc,
+  docText,
+  editorIn,
+  flush,
+  ID,
+  installSceneStorage,
+} from "./sceneBodyDateSave.testSupport";
+import { handOffSceneVersion } from "./sceneVersionHandoff";
+
+const scene = makeNodeData({ id: ID, status: "draft" });
+const { projectId } = scene;
+const path = "/linear.gdx";
+const noop = () => {};
+const beat = (id: string) => ({
+  id,
+  beatType: "free" as const,
+  pov: null,
+  collapsed: false,
+  content: [{ type: "text", text: id }],
+});
+const store = useUnplacedBeatsStore.getState;
+let db: ReturnType<typeof installSceneStorage>;
+
+beforeEach(() => {
+  publishCurrentProjectId(projectId);
+  setCurrentWorkspaceIdentity({ path, openRevision: 1 });
+  useWorkspaceStore.setState({
+    activeWorkspaceId: path,
+    activeWorkspacePath: path,
+    workspaceOpenRevision: 1,
+    workspaceHydrated: true,
+    workspaceSwitchInProgress: false,
+  });
+  useProjectStore.setState({ currentProjectId: projectId });
+  useTreeStore.setState({ projectId, nodes: [scene] });
+  useExternalWriteStore.getState().clear();
+  store().resetForProject();
+  db = installSceneStorage(scene, "[]");
+});
+
+async function ready(container: HTMLElement, text: string) {
+  await waitFor(() => {
+    const editor = editorIn(container);
+    expect(editor.isEditable).toBe(true);
+    expect(editor.state.doc.textContent).toBe(text);
+  });
+  return editorIn(container);
+}
+
+async function editLinear(text = " + draft") {
+  const { container, unmount } = render(
+    <LinearSceneBlock
+      sceneId={ID}
+      scene={scene}
+      isMounted
+      isActive
+      placeholderHeight={100}
+      onHeightChange={noop}
+      onFocus={noop}
+    />,
+  );
+  const editor = await ready(container, "old body");
+  append(editor, text);
+  const leaveUnsaved = async () => {
+    db.beforeBodySave.mockReturnValueOnce("save failed");
+    unmount();
+    await waitFor(() =>
+      expect(hasRetiringSave(treeDocumentKey(ID))).toBe(false),
+    );
+    expect(docText(db.row.content)).toBe("old body");
+    expect(collectEditorRecoveryDrafts()).toContainEqual(
+      expect.objectContaining({ plainText: expect.stringContaining(text) }),
+    );
+  };
+  return { editor, unmount, leaveUnsaved };
+}
+
+function openCentral() {
+  return render(
+    <EditorPane
+      nodeId={ID}
+      groupIndex={0}
+      contentType="scene"
+      onFocus={noop}
+    />,
+  );
+}
+
+const restore = () => screen.findByText(i18next.t("sceneLoad.restoreDraft"));
+const openSaved = () => screen.findByText(i18next.t("sceneLoad.openSavedBody"));
+
+it("linear から中央へ下書きを戻し、引き継いだ版から続きまで一度だけ保存する", async () => {
+  const { leaveUnsaved } = await editLinear();
+  db.outsideWrite({});
+  act(() =>
+    handOffSceneVersion(ID, { from: 0, to: 1, unplacedBeatsDoc: "[]" }),
+  );
+  await leaveUnsaved();
+  const { container } = openCentral();
+  await openSaved();
+  expect(editorIn(container).isEditable).toBe(false);
+  fireEvent.click(await restore());
+  const editor = await ready(container, "old body + draft");
+  expect(
+    useEditorSessionStore.getState().isDocumentDirty(treeDocumentKey(ID)),
+  ).toBe(true);
+  append(editor, " + next");
+  await flush();
+  expect(db.bodyWrites().map((write) => write.baseVersion)).toEqual([1, 1]);
+  expect(docText(db.row.content)).toBe("old body + draft + next");
+  expect(collectEditorRecoveryDrafts()).toEqual([]);
+});
+
+it("保存済みの本文を開くと、linear の下書きは書き出し用に残り、保存済みの本文は変わらない", async () => {
+  const { leaveUnsaved } = await editLinear();
+  await leaveUnsaved();
+  const { container } = openCentral();
+  await restore();
+  fireEvent.click(await openSaved());
+  await ready(container, "old body");
+  await expect(flush()).rejects.toThrow("AutoSave is paused");
+  expect(db.bodyWrites()).toHaveLength(1);
+  expect(docText(db.row.content)).toBe("old body");
+  expect(collectEditorRecoveryDrafts().map((d) => d.plainText)).toEqual([
+    "old body + draft",
+  ]);
+});
+
+it("linear を離れる時に保存できた本文は中央でそのまま開く", async () => {
+  const { unmount } = await editLinear();
+  unmount();
+  const { container } = openCentral();
+  await ready(container, "old body + draft");
+  expect(db.row.version).toBe(1);
+  expect(collectEditorRecoveryDrafts()).toEqual([]);
+});
+
+it("同じ場面に二つの下書きがあるときは新しい方を中央で戻し、先の下書きは保持する", async () => {
+  const first = await editLinear(" + first");
+  await first.leaveUnsaved();
+  const second = await editLinear(" + second");
+  await second.leaveUnsaved();
+  const { container } = openCentral();
+  fireEvent.click(await restore());
+  await ready(container, "old body + second");
+  await act(() => saveScene(ID));
+  expect(docText(db.row.content)).toBe("old body + second");
+  expect(collectEditorRecoveryDrafts().map((d) => d.plainText)).toEqual([
+    "old body + first",
+  ]);
+});
+
+it("linear の下書きは読込み時の作業場と作品に属する", async () => {
+  const { leaveUnsaved } = await editLinear();
+  const scope = draftScope(projectId);
+  const otherProject = draftScope("other");
+  setCurrentWorkspaceIdentity({ path, openRevision: 2 });
+  await leaveUnsaved();
+  const key = treeDocumentKey(ID);
+  expect(retainedDraftFor(key, scope)?.plainText).toBe("old body + draft");
+  expect(retainedDraftFor(key, otherProject)).toBeUndefined();
+  expect(retainedDraftFor(key, draftScope(projectId))).toBeUndefined();
+});
+
+it("一覧が同じで版が進んだ場合は、中央に下書きを戻しても外の本文を上書きしない", async () => {
+  const { leaveUnsaved } = await editLinear();
+  await leaveUnsaved();
+  db.outsideWrite({ content: doc("outside") });
+  const { container } = openCentral();
+  fireEvent.click(await restore());
+  await ready(container, "old body + draft");
+  await expect(flush()).rejects.toThrow();
+  expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+  expect(docText(db.row.content)).toBe("outside");
+  expect(db.row.version).toBe(1);
+});
+
+it.each(["基点なし", "版と一覧が変更済み"])(
+  "%s の場合は中央で保存済みだけを選べる",
+  async (condition) => {
+    const { leaveUnsaved } = await editLinear();
+    if (condition === "基点なし") clearUnplacedBeatBasis(ID);
+    await leaveUnsaved();
+    if (condition === "版と一覧が変更済み") {
+      db.outsideWrite({ unplacedBeatsDoc: JSON.stringify([beat("other")]) });
+    }
+    const { container } = openCentral();
+    const saved = await openSaved();
+    expect(screen.queryByText(i18next.t("sceneLoad.restoreDraft"))).toBeNull();
+    fireEvent.click(saved);
+    await ready(container, "old body");
+    expect(store().getBeats(ID)).toEqual(JSON.parse(db.row.unplacedBeatsDoc));
+    expect(collectEditorRecoveryDrafts()[0]?.plainText).toBe(
+      "old body + draft",
+    );
+  },
+);
+
+it("linear の下書きを中央で戻す前後で、本文と未配置のビートの一覧を保つ", async () => {
+  const placed = beat("placed");
+  const added = beat("added");
+  db.row.unplacedBeatsDoc = JSON.stringify([placed]);
+  const { editor, leaveUnsaved } = await editLinear();
+  act(() => {
+    expect(placeBeatAtEnd(editor, ID, placed)).toBe(true);
+    store().addBeat(ID, added);
+  });
+  const placedIds = (body: unknown) =>
+    listPlacedBeatsFromJson(body).map((row) => row.beatId);
+  expect(placedIds(editor.getJSON())).toEqual([placed.id]);
+  expect(store().getBeats(ID)).toEqual([added]);
+  await leaveUnsaved();
+  const { container } = openCentral();
+  const button = await restore();
+  expect(store().getBeats(ID)).toEqual([placed]);
+  fireEvent.click(button);
+  const restored = await ready(container, "old body + draftplaced");
+  expect(placedIds(restored.getJSON())).toEqual([placed.id]);
+  expect(store().getBeats(ID)).toEqual([added]);
+  await flush();
+  expect(placedIds(JSON.parse(db.row.content))).toEqual([placed.id]);
+  expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([added]);
+});
