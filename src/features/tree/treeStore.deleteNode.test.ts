@@ -619,3 +619,33 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     );
   });
 });
+
+describe("treeStore delete confirm gate refusal", () => {
+  it("deleteNode does not touch the repository when the gate declines", async () => {
+    registerDeleteConfirmGate(async () => false);
+    const scene = {
+      ...baseNode,
+      id: "gate-declined",
+      nodeType: "scene" as const,
+    };
+    useTreeStore.setState({ nodes: [scene], scenes: [scene] });
+
+    await useTreeStore.getState().deleteNode(scene.id);
+
+    expect(api.deleteNode).not.toHaveBeenCalled();
+    expect(useTreeStore.getState().nodes).toContainEqual(scene);
+  });
+
+  it("deleteNodes asks once and deletes nothing when the gate declines", async () => {
+    const gate = vi.fn(async () => false);
+    registerDeleteConfirmGate(gate);
+    const a = { ...baseNode, id: "gate-a", nodeType: "scene" as const };
+    const b = { ...baseNode, id: "gate-b", nodeType: "scene" as const };
+    useTreeStore.setState({ nodes: [a, b], scenes: [a, b] });
+
+    await useTreeStore.getState().deleteNodes([a.id, b.id]);
+
+    expect(gate).toHaveBeenCalledTimes(1);
+    expect(api.deleteNode).not.toHaveBeenCalled();
+  });
+});
