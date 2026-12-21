@@ -15,12 +15,10 @@ describe("EventUpdate の入力の型", () => {
     expect(human.authorRevealSceneId).toBe("s1");
   });
 
-  it("AI の経路の入力は作者の欄を持てない（値の直接指定も拒まれる）", () => {
-    const agent: AgentEventUpdateInput = {
-      eventId: "e1",
-      // @ts-expect-error AI の経路の型では作者の欄に値を入れられない
-      authorRevealSceneId: "s1",
-    };
+  it("開示場面の値を含む変数は AI 経路の入力に代入できない", () => {
+    const patch = { eventId: "e1", authorRevealSceneId: "s1" };
+    // @ts-expect-error 余分なプロパティの検査ではなく、場面 ID の型で拒む
+    const agent: AgentEventUpdateInput = patch;
     void agent;
     const ok: AgentEventUpdateInput = { eventId: "e1", title: "題" };
     expect(ok.eventId).toBe("e1");
