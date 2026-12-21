@@ -100,7 +100,7 @@ function result(name: string, toolCallId: string): ToolResult {
 
 describe("createChatResearchSubagentHandler", () => {
   // 最初の試験で tokenizer の初期化（動的 import と WASM の読込み）が走り、5 秒の既定の時限を超えることがある。
-  // 初期化を試験の計時の外（beforeAll）で済ませる。失敗しても既存の経路（ヒューリスティック）に戻る。
+  // 初期化を試験の計時の外（beforeAll）で済ませる。失敗しても既存の経路（ヒューリスティック）で続く。
   beforeAll(async () => {
     await ensureTokenizer();
   }, 30_000);
