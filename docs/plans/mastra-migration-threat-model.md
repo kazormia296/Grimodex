@@ -65,7 +65,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 | X19 | Mastra bundle 内の subprocess 一般               | 未確認                                          | 未確認                              | T1              |
 | X20 | 観測の限界（捕捉できていない経路）               | -                                               | -                                   | T1              |
 | X21 | AbortSignal が届かない仕事                       | -                                               | -                                   | T5              |
-| X22 | `memory.settled()` と lifecycle の終了証跡、renderer の題名生成 | 題名用または利用者の既定 provider（Rust 経由） | `isBuffering*` の flag、代替題名の DB 書込み | T5              |
+| X22 | `memory.settled()` と lifecycle の終了証跡、renderer の題名生成 | 題名用または利用者の既定 provider（Rust 経由） | `isBuffering*` の flag、`chat_sessions.title`（代替題名の DB 書込み） | T5              |
 | X23 | adapter の storage 往復（N-API）                 | -                                               | `chat_*` と新表                     | T6              |
 
 ### 2.2 A. 背景の LLM 呼出し（X1〜X10）
@@ -242,9 +242,9 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - 確認済み（コード経路）：quit の `window-close` lease は AI 監査の受付を閉じる。lease 中に `finalize` から始まる題名のモデル送信は AI 監査の受付で拒否され、代替題名の DB 書込みに進む。`scoped-mutations` 内の保存リトライで登録された題名の Promise は、`pendingTurns` の待機ループの後に追加されるため、その回の待機に所有されず、同段の完了後にも書込みが走り得る。workspace の open・切替、project-load、backup の復元、data-delete、audit export は strict quiescence を通る lifecycle で、同じ受付と待機の順序がある。`narrative-snapshot` の lease は受付を閉じるが、`scoped-mutations` の保存リトライは通らない。各 lifecycle での実行時の書込み順序と結果は未確認。
 - 必要な証跡：inflight 計数 0、audit の terminal 行、Native の terminal receipt。
   題名の Promise を同じ flush の待機に含める手当ては、後続の単位（U3d）で扱う。
+  Native の terminal receipt は後続の単位（U3e）で確認する。U3e は、実 N-API 経由で observer／reflector の終端を書き、旧 DB に同一 `executionId` の `execution.failed` が 1 件だけあること、quit は監査終端の後に Native の `{ status: "closed" }` を受け取る順序、切替は旧 DB の監査終端が Native の open に先行する順序を検証する（既存の `mastraQuitAudit.pipeline.spec.ts` を土台にする）。D11・MP-11 の受入れは U3e の証跡が揃うまで保留する。
 - 確認済み（コード経路）：lease の前に受付済みの題名のモデル送信は時限なしで待たれ、実 provider での遅延は未確認。
 - 確認済み（コード経路）：通常の finalize と再保存の finalize では、自動題名の `UPDATE` が成功しても、手動改名を確認する `SELECT` が IPC の空き枠を待つ間は、読取りの 10 秒期限が始まらず、後段の取消にも進めないため、quit が待ち続け得る。自動題名の `UPDATE` の失敗はログに記録されて題名処理の Promise は解決するため、flush の成功だけでは自動題名の保存成功を確認できない。
-- Native の terminal receipt の結合確認は未実施。
 - 決定：届かない仕事は ambiguous の audit 行で閉じる（X21）。
 - 根拠：S-M4、S-M5、S-M6。
 

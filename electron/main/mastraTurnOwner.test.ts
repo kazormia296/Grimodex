@@ -4444,6 +4444,48 @@ describe("workspace switch: the owner's lease (DR-MP3-12)", () => {
     completed(await next);
   });
 
+  it("the switch's ambiguous terminal goes to the old workspace only, and the lease (so the next workspace's open) waits for that write", async () => {
+    const NEXT_WORKSPACE = "/work/next";
+    const h = harness({ native: "hold" });
+    const c = h.newContext();
+    const started = h.owner.start(c.context, startRequest(TURN_A));
+    started.catch(() => undefined);
+    await flush();
+    // Hold only the appends from here on: the switch's terminal write.
+    h.appendBehavior.hang = deferred<void>();
+    const order: string[] = [];
+    const switching = h.owner.quiesceForWorkspaceSwitch().then((lease) => {
+      order.push("lease");
+      return lease;
+    });
+    await flush();
+    expect(order).toEqual([]);
+    expect(h.terminalsOf()).toHaveLength(0);
+    h.appendBehavior.hang.resolve();
+    const lease = await switching;
+    expect(order).toEqual(["lease"]);
+    // The one terminal is in the old workspace; the next workspace has none.
+    expect(h.terminalsOf()).toHaveLength(1);
+    expect(h.appended.filter((call) => call.path === WORKSPACE)).toHaveLength(
+      h.appended.length,
+    );
+    expect(
+      h.appended.filter((call) => call.path === NEXT_WORKSPACE),
+    ).toHaveLength(0);
+    await lease.resume(true);
+    // The next workspace's turn writes its own rows there, not the old terminal.
+    const next = h.newContext();
+    (next.identity as { workspaceId: string }).workspaceId = NEXT_WORKSPACE;
+    const nextStart = h.owner.start(next.context, startRequest(uuid()));
+    nextStart.catch(() => undefined);
+    await flush();
+    expect(
+      h.appended.filter((call) => call.path === NEXT_WORKSPACE).length,
+    ).toBeGreaterThan(0);
+    expect(h.terminalsOf()).toHaveLength(1);
+    for (const hold of h.nativeSends) hold.resolve(JSON.stringify(RESPONSE));
+  });
+
   it("with no turn it writes nothing; two switches at once keep admission closed until both resume", async () => {
     const h = harness();
     const first = await h.owner.quiesceForWorkspaceSwitch();
