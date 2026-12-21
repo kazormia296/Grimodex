@@ -158,6 +158,13 @@ export function hasPendingCoordinatedDocumentMutation(
   );
 }
 
+/** 現在の末尾だけを待つ。後から並ぶ保存や書き込みの結果は引き継がない。 */
+export function currentDocumentMutationSettled(documentKey: DocumentKey) {
+  const task = saveTails.get(encodeDocumentKey(documentKey));
+  const settled = () => {};
+  return task?.then(settled, settled);
+}
+
 /** Drain only persistence/replacement work for the requested documents. */
 export async function awaitCoordinatedDocumentMutationsForDocuments(
   documentKeys: readonly DocumentKey[],
