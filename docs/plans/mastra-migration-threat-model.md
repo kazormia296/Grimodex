@@ -65,7 +65,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 | X19 | Mastra bundle 内の subprocess 一般               | 未確認                                          | 未確認                              | T1              |
 | X20 | 観測の限界（捕捉できていない経路）               | -                                               | -                                   | T1              |
 | X21 | AbortSignal が届かない仕事                       | -                                               | -                                   | T5              |
-| X22 | `memory.settled()` と quit／workspace 切替の証跡 | -                                               | `isBuffering*` の flag              | T5              |
+| X22 | `memory.settled()` と lifecycle の終了証跡、renderer の題名生成 | lease 中に始まる題名のモデル送信は AI 監査の受付で拒否 | `isBuffering*` の flag、代替題名の DB 書込み | T5              |
 | X23 | adapter の storage 往復（N-API）                 | -                                               | `chat_*` と新表                     | T6              |
 
 ### 2.2 A. 背景の LLM 呼出し（X1〜X10）
@@ -235,11 +235,12 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - 決定：AbortSignal が届かない仕事は、ambiguous の audit 行で閉じる（2026-11-18）。quit の遅れの上限 `T_quit` は暫定 5 秒（P11。実 provider の遅延を測ってから改めて伺う）。
 - 根拠：S-M6、設計 §5.1 の W1・W9・W10。
 
-**X22 `memory.settled()` と quit／workspace 切替の終了証跡**
+**X22 `memory.settled()` と lifecycle の終了証跡**
 
-- 事実：`settled()` は背景 observer を待つ（613 ms で解決。実行。S-M6）が、**題名生成を待たない**（settled の後に走る。実行。S-M4）。
+- 事実：S-M6 では `settled()` が背景 observer を待ち、613 ms で解決した。現行の Mastra Memory は `generateTitle: false`。renderer は通常チャットと Agent の完了ターン保存の最終段 `finalize` で別に題名生成を開始し、その Promise を `pendingTurns` に登録する。`memory.settled()` の待機対象には renderer の題名生成が含まれない。
   したがって `settled()` の resolve は終了証跡にならない（GDX-PRECHECK-001：error event・reject・resolve だけは証跡ではない）。
-- 必要な証跡：inflight 計数 0、audit の terminal 行、Native の terminal receipt。題名生成の handle を計数に含める手当ては**未解決**。
+- 確認済み（コード経路）：quit の `window-close` lease は AI 監査の受付を閉じる。lease 中に `finalize` から始まる題名生成は監査の受付で拒否され、モデル送信なしで代替題名の DB 書込みに進む。`scoped-mutations` 内の保存リトライで登録された題名の Promise は、`pendingTurns` の待機ループの後に追加されるため、その回の待機に所有されず、同段の完了後にも書込みが走り得る。workspace の open・切替、project-load、backup の復元、data-delete、audit export にも同じ受付と待機の順序がある。各 lifecycle での実行時の書込み順序と結果は未確認。
+- 必要な証跡：inflight 計数 0、audit の terminal 行、Native の terminal receipt。
 - 決定：届かない仕事は ambiguous の audit 行で閉じる（X21）。
 - 根拠：S-M4、S-M5、S-M6。
 

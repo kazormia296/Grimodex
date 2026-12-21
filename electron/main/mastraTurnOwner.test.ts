@@ -91,6 +91,7 @@ import type {
 import type {
   MastraAgentRuntimeModule,
   MastraAgentTurnInput,
+  MastraSummaryRoleInput,
 } from "./mastra/agentRuntime.js";
 import type {
   AgentAuditRequest,
@@ -3494,6 +3495,26 @@ describe("workspace lifecycle with the optional M participant", () => {
     };
   }
 
+  function generateSummary(role: MastraSummaryRoleInput, signal?: AbortSignal) {
+    const { model } = createAgentLanguageModel({
+      audit: role.audit,
+      send: role.send,
+      assertSendAllowed: role.assertSendAllowed,
+      originalTools: [],
+      fixedRequestOptions: {
+        route: role.route,
+        systemCacheSegments: null,
+        systemVolatileTail: null,
+      },
+    });
+    return model.doGenerate({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "synthetic" }] },
+      ],
+      abortSignal: signal,
+    });
+  }
+
   it.each(["missing", "revoked", "observer-only", "current"] as const)(
     "admits scoped background sends only with current consent (%s)",
     async (consent) => {
@@ -3630,26 +3651,7 @@ describe("workspace lifecycle with the optional M participant", () => {
           try {
             const role = input.memory?.summary?.[name];
             if (!role) throw new Error("expected summary model");
-            const { model } = createAgentLanguageModel({
-              audit: role.audit,
-              send: role.send,
-              assertSendAllowed: role.assertSendAllowed,
-              originalTools: [],
-              fixedRequestOptions: {
-                route: role.route,
-                systemCacheSegments: null,
-                systemVolatileTail: null,
-              },
-            });
-            await model.doGenerate({
-              prompt: [
-                {
-                  role: "user",
-                  content: [{ type: "text", text: "synthetic" }],
-                },
-              ],
-              abortSignal: input.signal,
-            });
+            await generateSummary(role, input.signal);
             runtimeSettled.resolve(null);
           } catch (error) {
             runtimeSettled.resolve(error);
@@ -3695,6 +3697,134 @@ describe("workspace lifecycle with the optional M participant", () => {
         origin: { message: "MASTRA_AGENT_TURN_ABORTED: quit" },
       });
       expect(rows).toHaveLength(4);
+    },
+  );
+
+  it.each(["observer", "reflector"] as const)(
+    "quit waits for one ambiguous %s terminal after memory settles",
+    async (name) => {
+      const { InMemoryStore } = await import("@mastra/core/storage");
+      const { Memory } = await import("@mastra/memory");
+      const memory = new Memory({
+        storage: new InMemoryStore(),
+        options: {
+          generateTitle: false,
+          observationalMemory: {
+            scope: "thread",
+            retrieval: false,
+            observation: { bufferTokens: false },
+          },
+        },
+      });
+      const engine = await memory.omEngine;
+      if (!engine) throw new Error("expected observational memory");
+      vi.useFakeTimers();
+
+      const dispatched = deferred<void>();
+      const response = deferred<string>();
+      const terminalStarted = deferred<void>();
+      const commitTerminal = deferred<void>();
+      const lateFailure = deferred<void>();
+      const summaryDone = deferred<unknown>();
+      const rows: AiAuditEventInput[] = [];
+      const request = startRequest(TURN_A);
+      // The synthetic SDK work ends at dispatch while Main still owns the send.
+      engine.trackBackgroundWork(dispatched.promise, {
+        threadId: request.chatSessionId,
+      });
+      const h = harness({
+        ...memoryRun(),
+        nativeMemoryMethods: {
+          authorMemorySettingsGet: async () =>
+            JSON.stringify({
+              observationalMemory: true,
+              semanticRecall: false,
+              workingMemory: false,
+              memoryModel: "",
+            }),
+          mastraMemoryAuthorizeSend: async () => undefined,
+          async mastraMemoryAppendAuditBatch(_workspace, _project, events) {
+            const batch = events as AiAuditEventInput[];
+            if (batch.some((row) => row.eventType === "execution.failed")) {
+              terminalStarted.resolve();
+              await commitTerminal.promise;
+            }
+            rows.push(...batch);
+            return JSON.stringify({ insertedCount: batch.length });
+          },
+          sendChatMessage: () => {
+            dispatched.resolve();
+            return response.promise;
+          },
+        },
+        async beforeModel(input) {
+          const role = input.memory?.summary?.[name];
+          if (!role) throw new Error("expected summary model");
+          const fail = role.audit.fail;
+          vi.spyOn(role.audit, "fail").mockImplementation((handle, error) => {
+            const write = fail(handle, error);
+            lateFailure.resolve();
+            return write;
+          });
+          const summary = generateSummary(role);
+          void summary.then(summaryDone.resolve, summaryDone.resolve);
+          await Promise.race([dispatched.promise, summary]);
+        },
+      });
+
+      try {
+        await expect(
+          h.owner.start(h.newContext().context, request),
+        ).resolves.toMatchObject({ status: "completed" });
+        await memory.settled();
+        const summarySettled = vi.fn();
+        void summaryDone.promise.then(summarySettled);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(summarySettled).not.toHaveBeenCalled();
+        expect(rows.map((row) => row.eventType)).toEqual([
+          "execution.started",
+          "request.prepared",
+          "request.dispatched",
+        ]);
+
+        const quitDone = vi.fn();
+        const quitting = h.owner.shutdown().then(quitDone);
+        await Promise.race([terminalStarted.promise, quitting]);
+        expect(quitDone).not.toHaveBeenCalled();
+
+        response.resolve(JSON.stringify(RESPONSE));
+        await lateFailure.promise;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(quitDone).not.toHaveBeenCalled();
+        expect(summarySettled).not.toHaveBeenCalled();
+
+        commitTerminal.resolve();
+        await quitting;
+        expect(await summaryDone.promise).toMatchObject({
+          kind: "send-failed",
+        });
+        expect(rows.map((row) => row.eventType)).toEqual([
+          "execution.started",
+          "request.prepared",
+          "request.dispatched",
+          "execution.failed",
+        ]);
+        expect(rows.at(-1)).toMatchObject({
+          executionId: rows[0]!.executionId,
+          pathId: `memory_${name}`,
+          payload: {
+            remoteOutcome: "unknown",
+            responseObserved: false,
+            error: {
+              name: "AgentTurnAmbiguousOutcome",
+              message: expect.stringContaining("quit"),
+            },
+          },
+        });
+      } finally {
+        response.resolve(JSON.stringify(RESPONSE));
+        commitTerminal.resolve();
+      }
     },
   );
 
