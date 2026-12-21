@@ -284,7 +284,7 @@ export interface AgentAuthorityCapabilityRecord {
   readonly approvedTarget?: AgentApprovalApprovedTarget;
   /**
    * Main-issued staging id of a `propose_scene_body` capability (D47). The
-   * renderer and the model never supply it; bind overwrites any payload value.
+   * renderer and the model never supply it; bind replaces any payload value.
    */
   readonly stagingId?: string;
   readonly ledgerCall?: AgentLedgerCall;
@@ -1284,7 +1284,7 @@ function bindMainOwnedAgentMutation(
   }
   if (capability.toolName === "propose_scene_body") {
     // D47: the staging id is main-issued for every proposal. A value from the
-    // renderer or the model is overwritten; a record without one is refused.
+    // renderer or the model is replaced; a record without one is refused.
     if (!capability.stagingId) return null;
     bound.stagingId = capability.stagingId;
     bound.sourceSurface = "in-app-agent";

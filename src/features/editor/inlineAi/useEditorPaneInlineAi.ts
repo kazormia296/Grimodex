@@ -113,6 +113,8 @@ export function useEditorPaneInlineAi({
     inlineAiDiff,
     stagingGroup,
     stagedProse,
+    inlineAiProjection,
+    groupIndex,
   );
   // 差分の間は保存せず、生成文の挿入前に止まった場合だけ打鍵の予約を戻す。
   const inlineAiStatus = useInlineAiStore((s) => s.status);

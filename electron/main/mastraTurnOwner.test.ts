@@ -100,6 +100,7 @@ import type {
 import type {
   MastraAgentRuntimeModule,
   MastraAgentTurnInput,
+  MastraSummaryRoleInput,
 } from "./mastra/agentRuntime.js";
 import type {
   AgentAuditRequest,
@@ -3504,6 +3505,26 @@ describe("workspace lifecycle with the optional M participant", () => {
     };
   }
 
+  function generateSummary(role: MastraSummaryRoleInput, signal?: AbortSignal) {
+    const { model } = createAgentLanguageModel({
+      audit: role.audit,
+      send: role.send,
+      assertSendAllowed: role.assertSendAllowed,
+      originalTools: [],
+      fixedRequestOptions: {
+        route: role.route,
+        systemCacheSegments: null,
+        systemVolatileTail: null,
+      },
+    });
+    return model.doGenerate({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "synthetic" }] },
+      ],
+      abortSignal: signal,
+    });
+  }
+
   it.each(["missing", "revoked", "observer-only", "current"] as const)(
     "admits scoped background sends only with current consent (%s)",
     async (consent) => {
@@ -3640,26 +3661,7 @@ describe("workspace lifecycle with the optional M participant", () => {
           try {
             const role = input.memory?.summary?.[name];
             if (!role) throw new Error("expected summary model");
-            const { model } = createAgentLanguageModel({
-              audit: role.audit,
-              send: role.send,
-              assertSendAllowed: role.assertSendAllowed,
-              originalTools: [],
-              fixedRequestOptions: {
-                route: role.route,
-                systemCacheSegments: null,
-                systemVolatileTail: null,
-              },
-            });
-            await model.doGenerate({
-              prompt: [
-                {
-                  role: "user",
-                  content: [{ type: "text", text: "synthetic" }],
-                },
-              ],
-              abortSignal: input.signal,
-            });
+            await generateSummary(role, input.signal);
             runtimeSettled.resolve(null);
           } catch (error) {
             runtimeSettled.resolve(error);
@@ -3705,6 +3707,154 @@ describe("workspace lifecycle with the optional M participant", () => {
         origin: { message: "MASTRA_AGENT_TURN_ABORTED: quit" },
       });
       expect(rows).toHaveLength(4);
+    },
+  );
+
+  it.each([
+    ["quit", "observer"],
+    ["quit", "reflector"],
+    ["workspace-switch", "observer"],
+    ["workspace-switch", "reflector"],
+  ] as const)(
+    "%s waits for the owner's single ambiguous %s terminal in the old workspace",
+    async (cause, name) => {
+      const { InMemoryStore } = await import("@mastra/core/storage");
+      const { Memory } = await import("@mastra/memory");
+      const memory = new Memory({
+        storage: new InMemoryStore(),
+        options: {
+          generateTitle: false,
+          observationalMemory: {
+            scope: "thread",
+            retrieval: false,
+            observation: { bufferTokens: false },
+          },
+        },
+      });
+      const engine = await memory.omEngine;
+      if (!engine) throw new Error("expected observational memory");
+      vi.useFakeTimers();
+
+      const dispatched = deferred<void>();
+      const response = deferred<string>();
+      const terminalStarted = deferred<void>();
+      const commitTerminal = deferred<void>();
+      const lateFailure = deferred<void>();
+      const summaryDone = deferred<unknown>();
+      const rows: AiAuditEventInput[] = [];
+      const terminalWorkspaces: string[] = [];
+      const request = startRequest(TURN_A);
+      // This Memory is separate from the owner. settled() sets up the scenario.
+      // The assertions on the owner check slot ownership and terminal ordering.
+      engine.trackBackgroundWork(dispatched.promise, {
+        threadId: request.chatSessionId,
+      });
+      const h = harness({
+        ...memoryRun(),
+        nativeMemoryMethods: {
+          authorMemorySettingsGet: async () =>
+            JSON.stringify({
+              observationalMemory: true,
+              semanticRecall: false,
+              workingMemory: false,
+              memoryModel: "",
+            }),
+          mastraMemoryAuthorizeSend: async () => undefined,
+          async mastraMemoryAppendAuditBatch(workspace, _project, events) {
+            const batch = events as AiAuditEventInput[];
+            if (batch.some((row) => row.eventType === "execution.failed")) {
+              terminalStarted.resolve();
+              await commitTerminal.promise;
+              terminalWorkspaces.push(workspace);
+            }
+            rows.push(...batch);
+            return JSON.stringify({ insertedCount: batch.length });
+          },
+          sendChatMessage: () => {
+            dispatched.resolve();
+            return response.promise;
+          },
+        },
+        async beforeModel(input) {
+          const role = input.memory?.summary?.[name];
+          if (!role) throw new Error("expected summary model");
+          const fail = role.audit.fail;
+          vi.spyOn(role.audit, "fail").mockImplementation((handle, error) => {
+            const write = fail(handle, error);
+            lateFailure.resolve();
+            return write;
+          });
+          const summary = generateSummary(role);
+          void summary.then(summaryDone.resolve, summaryDone.resolve);
+          await Promise.race([dispatched.promise, summary]);
+        },
+      });
+
+      try {
+        await expect(
+          h.owner.start(h.newContext().context, request),
+        ).resolves.toMatchObject({ status: "completed" });
+        await memory.settled();
+        const summarySettled = vi.fn();
+        void summaryDone.promise.then(summarySettled);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(summarySettled).not.toHaveBeenCalled();
+        expect(rows.map((row) => row.eventType)).toEqual([
+          "execution.started",
+          "request.prepared",
+          "request.dispatched",
+        ]);
+
+        const lifecycleDone = vi.fn();
+        const finishing = (
+          cause === "quit"
+            ? h.owner.shutdown()
+            : h.owner.quiesceForWorkspaceSwitch()
+        ).then((lease) => {
+          lifecycleDone(rows.length);
+          return lease;
+        });
+        await Promise.race([terminalStarted.promise, finishing]);
+        expect(lifecycleDone).not.toHaveBeenCalled();
+
+        expect(h.owner.slotsInUse()).toBe(1);
+        response.resolve(JSON.stringify(RESPONSE));
+        await lateFailure.promise;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(lifecycleDone).not.toHaveBeenCalled();
+        expect(summarySettled).not.toHaveBeenCalled();
+
+        commitTerminal.resolve();
+        const lease = await finishing;
+        expect(h.owner.slotsInUse()).toBe(0);
+        expect(lifecycleDone).toHaveBeenCalledExactlyOnceWith(4);
+        expect(terminalWorkspaces).toEqual([WORKSPACE]);
+        expect(await summaryDone.promise).toMatchObject({
+          kind: "send-failed",
+        });
+        expect(rows.map((row) => row.eventType)).toEqual([
+          "execution.started",
+          "request.prepared",
+          "request.dispatched",
+          "execution.failed",
+        ]);
+        expect(rows.at(-1)).toMatchObject({
+          executionId: rows[0]!.executionId,
+          pathId: `memory_${name}`,
+          payload: {
+            remoteOutcome: "unknown",
+            responseObserved: false,
+            error: {
+              name: "AgentTurnAmbiguousOutcome",
+              message: expect.stringContaining(cause),
+            },
+          },
+        });
+        await lease?.resume(true);
+      } finally {
+        response.resolve(JSON.stringify(RESPONSE));
+        commitTerminal.resolve();
+      }
     },
   );
 
@@ -4302,6 +4452,48 @@ describe("workspace switch: the owner's lease (DR-MP3-12)", () => {
     h.nativeSends.at(-1)?.resolve(JSON.stringify(RESPONSE));
     h.nativeSends[0]?.resolve(JSON.stringify(RESPONSE));
     completed(await next);
+  });
+
+  it("the switch's ambiguous terminal goes to the old workspace only, and the lease (so the next workspace's open) waits for that write", async () => {
+    const NEXT_WORKSPACE = "/work/next";
+    const h = harness({ native: "hold" });
+    const c = h.newContext();
+    const started = h.owner.start(c.context, startRequest(TURN_A));
+    started.catch(() => undefined);
+    await flush();
+    // Hold only the appends from here on: the switch's terminal write.
+    h.appendBehavior.hang = deferred<void>();
+    const order: string[] = [];
+    const switching = h.owner.quiesceForWorkspaceSwitch().then((lease) => {
+      order.push("lease");
+      return lease;
+    });
+    await flush();
+    expect(order).toEqual([]);
+    expect(h.terminalsOf()).toHaveLength(0);
+    h.appendBehavior.hang.resolve();
+    const lease = await switching;
+    expect(order).toEqual(["lease"]);
+    // The one terminal is in the old workspace; the next workspace has none.
+    expect(h.terminalsOf()).toHaveLength(1);
+    expect(h.appended.filter((call) => call.path === WORKSPACE)).toHaveLength(
+      h.appended.length,
+    );
+    expect(
+      h.appended.filter((call) => call.path === NEXT_WORKSPACE),
+    ).toHaveLength(0);
+    await lease.resume(true);
+    // The next workspace's turn writes its own rows there, not the old terminal.
+    const next = h.newContext();
+    (next.identity as { workspaceId: string }).workspaceId = NEXT_WORKSPACE;
+    const nextStart = h.owner.start(next.context, startRequest(uuid()));
+    nextStart.catch(() => undefined);
+    await flush();
+    expect(
+      h.appended.filter((call) => call.path === NEXT_WORKSPACE).length,
+    ).toBeGreaterThan(0);
+    expect(h.terminalsOf()).toHaveLength(1);
+    for (const hold of h.nativeSends) hold.resolve(JSON.stringify(RESPONSE));
   });
 
   it("with no turn it writes nothing; two switches at once keep admission closed until both resume", async () => {

@@ -10,7 +10,15 @@ import type { Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
-import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
+import {
+  stagingPanes,
+  useProseStagingStore,
+} from "@/features/agent-writes/proseStagingStore";
+import type {
+  ReproposalNotice,
+  StagingPane,
+} from "@/features/agent-writes/reproposalPriority";
+import { REPROPOSAL_PRIORITY_MS } from "@/features/agent-writes/reproposalPriorityTiming";
 import {
   agentAcceptProseStage,
   agentDiscardProseStage,
@@ -59,8 +67,11 @@ import {
   isSceneDisplayedInGroup,
 } from "./editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAiStore";
+import type {
+  InlineAiProjectionAuthority,
+  ProvidedTextOptions,
+} from "./useInlineAiDiff";
 import { areSplitInlineAiDocumentsEqual } from "./prepareSplitInlineAi";
-import type { ProvidedTextOptions } from "./useInlineAiDiff";
 
 import {
   applyStagedProse,
@@ -69,7 +80,8 @@ import {
   type StagedProsePorts,
 } from "./applyStagedProse";
 
-const SAVE_WAIT_MS = 10_000;
+const SAVE_WAIT_MS = REPROPOSAL_PRIORITY_MS;
+const state = useProseStagingStore.getState;
 
 interface InlineAiDiffApi {
   showProvidedText: (
@@ -134,8 +146,11 @@ export function useAgentProseStaging(
   diffApi: InlineAiDiffApi,
   groupIndex?: GroupIndex,
   stagedProse?: StagedProsePorts,
+  projection?: InlineAiProjectionAuthority,
+  paneGroup = groupIndex,
 ) {
   const pending = useProseStagingStore((s) => s.pending);
+  const pane = useRef<StagingPane>({ sceneId, isRecipient: false });
   const clearPending = useProseStagingStore((s) => s.clear);
   const enqueue = useProseStagingStore((s) => s.enqueue);
   const { showProvidedText } = diffApi;
@@ -154,8 +169,12 @@ export function useAgentProseStaging(
   }, [dedicated, sceneId]);
   const deferredInScene = useRef(new Set<string>());
   useLayoutEffect(() => {
+    const current = pane.current;
+    stagingPanes.add(current);
     return () => {
       deferredInScene.current = new Set();
+      stagingPanes.delete(current);
+      state().receiver?.update(current, true);
     };
   }, [sceneId]);
   const uncertain = useInlineAiStore(
@@ -189,6 +208,16 @@ export function useAgentProseStaging(
     (s) => sceneId !== null && acceptsStaging(sceneId, groupIndex, s),
   );
 
+  useLayoutEffect(() => {
+    Object.assign(pane.current, {
+      sceneId,
+      projection,
+      groupIndex: paneGroup,
+      isRecipient,
+    });
+    state().receiver?.update(pane.current);
+  });
+
   /**
    * シーンの最新 proposed 行を diff UI へ乗せる。mount 時と accept/reject
    * 完了後のチェーンが共用する (判定の食い違い防止)。
@@ -212,23 +241,30 @@ export function useAgentProseStaging(
     async (
       targetSceneId: string,
       isCancelled?: () => boolean,
+      notice?: ReproposalNotice,
     ): Promise<void> => {
       const deferred = deferredInScene.current;
       const load = () => loadLatestProposedProse(targetSceneId, [...deferred]);
       const cancelled = () =>
-        isCancelled?.() || deferred !== deferredInScene.current;
+        isCancelled?.() ||
+        deferred !== deferredInScene.current ||
+        notice?.cancelled();
       const isDeferredHere = (stagingId: string) => {
         if (!deferred.has(stagingId)) return false;
-        if (useProseStagingStore.getState().pending?.stagingId === stagingId) {
+        if (state().pending?.stagingId === stagingId) {
           clearPending();
         }
         return true;
       };
       const projectId = getCurrentProjectId();
       const proposal = await load();
-      if (cancelled() || !proposal || isDeferredHere(proposal.stagingId))
-        return;
-      if (useInlineAiStore.getState().status !== "idle") return;
+      if (cancelled()) return;
+      if (!proposal) return notice?.release("no-target");
+      if (
+        isDeferredHere(proposal.stagingId) ||
+        useInlineAiStore.getState().status !== "idle"
+      )
+        return notice?.release("suppressed");
       if (
         isHeadlessAppliable(proposal) &&
         !isAutoApplyUnapplied(proposal.stagingId) &&
@@ -250,9 +286,11 @@ export function useAgentProseStaging(
           );
           stale = false;
         }
-        if (!stale) return;
+        if (!stale) return notice?.release("suppressed");
       }
-      if (cancelled() || isDeferredHere(proposal.stagingId)) return;
+      if (cancelled()) return;
+      if (isDeferredHere(proposal.stagingId))
+        return notice?.release("suppressed");
       // 幽霊 diff レースの防止: 上の suppression 判定 (IPC await) の間に
       // drain/poller が適用済みにしている可能性がある。enqueue 直前に DB を
       // 再読し、同一 stagingId がまだ最新 proposed 行のときだけ乗せる
@@ -262,15 +300,20 @@ export function useAgentProseStaging(
       // レース窓はこの再読〜enqueue の同期区間まで縮み、残余は accept 側の
       // not-in-proposed backstop (acceptWithStaging) が拾う。
       const fresh = await load();
+      if (cancelled()) return;
+      if (!fresh) return notice?.release("no-target");
+      if (isDeferredHere(fresh.stagingId)) return notice?.release("suppressed");
+      if (fresh.stagingId !== proposal.stagingId)
+        return notice?.release("no-target");
       if (
-        cancelled() ||
-        !fresh ||
-        isDeferredHere(fresh.stagingId) ||
-        fresh.stagingId !== proposal.stagingId
-      ) {
+        notice?.deliver(
+          fresh,
+          skipForGrid(fresh.stagingId) ||
+            useInlineAiStore.getState().status !== "idle",
+        )
+      )
         return;
-      }
-      const current = useProseStagingStore.getState().pending;
+      const current = state().pending;
       if (
         current?.stagingId === fresh.stagingId ||
         useInlineAiStore.getState().stagingId === fresh.stagingId
@@ -285,7 +328,7 @@ export function useAgentProseStaging(
       ) {
         return;
       }
-      enqueue(fresh);
+      enqueue(notice ? { ...fresh, receipt: notice.receipt } : fresh);
     },
     [clearPending, enqueue, skipForGrid],
   );
@@ -293,8 +336,9 @@ export function useAgentProseStaging(
   useEffect(() => {
     if (!sceneId) return;
     let cancelled = false;
-    const surface = (isCancelled: () => boolean) => {
-      void surfaceLatestProposal(sceneId, isCancelled).catch((e) => {
+    const surface = (isCancelled: () => boolean, notice?: ReproposalNotice) => {
+      void surfaceLatestProposal(sceneId, isCancelled, notice).catch((e) => {
+        notice?.release("load-failed");
         // reject を握って unhandled rejection を防ぐ。取りこぼしても次回
         // mount / accept 後チェーンで再ロードされる。
         debugLog.warn(
@@ -315,7 +359,17 @@ export function useAgentProseStaging(
         getCurrentProjectId(),
         getCurrentProjectId,
       );
-      surface(() => cancelled || !isCurrentMutationAuthority(authority));
+      const current = pane.current;
+      const notice = state.receiver?.notice(current, state.resurfaceNonce);
+      const latest = current.latest;
+      if (notice !== false)
+        surface(
+          () =>
+            cancelled ||
+            (latest !== undefined && latest !== current.latest) ||
+            !isCurrentMutationAuthority(authority),
+          notice,
+        );
     });
     return () => {
       cancelled = true;
@@ -325,15 +379,27 @@ export function useAgentProseStaging(
 
   useEffect(() => {
     if (!sceneId || pending?.sceneId !== sceneId || !isRecipient) return;
-    const canConsumePending = () =>
-      useProseStagingStore.getState().pending === pending &&
-      !skipForGrid(pending.stagingId);
-    if (!canConsumePending() || !editor) return;
+    if (state().pending !== pending) return;
+    let hold = state().reproposalHold;
+    const canConsumePending = () => {
+      if (hold && !hold.matches(pending, pane.current)) hold = null;
+      return (
+        state().pending === pending &&
+        pending.receipt?.matches(pane.current) !== false &&
+        !skipForGrid(pending.stagingId)
+      );
+    };
+    if (!canConsumePending() || !editor) return hold?.skipDisplay(!!editor);
     if (deferredInScene.current.has(pending.stagingId)) {
+      hold?.release("suppressed");
       clearPending();
       return;
     }
-    if (!idle || useInlineAiStore.getState().status !== "idle") return;
+    if (!idle || useInlineAiStore.getState().status !== "idle") {
+      if (useInlineAiStore.getState().stagingId !== pending.stagingId)
+        hold?.release("suppressed");
+      return;
+    }
 
     const { stagingId, text, mode, replaceFrom, replaceTo } = pending;
     const originalRange =
@@ -343,19 +409,18 @@ export function useAgentProseStaging(
     if (!isSplit && !stagedProse) {
       failedAttempt.current = null;
       clearPending();
-      void showProvidedText(
-        text,
-        originalRange
-          ? { mode: "replace", stagingId, originalRange }
-          : {
-              mode: "insert",
-              stagingId,
-              insertPos:
-                mode === "insert"
-                  ? editor.state.selection.from
-                  : editor.state.doc.content.size,
-            },
-      );
+      const options: ProvidedTextOptions = originalRange
+        ? { mode: "replace", stagingId, originalRange }
+        : {
+            mode: "insert",
+            stagingId,
+            insertPos:
+              mode === "insert"
+                ? editor.state.selection.from
+                : editor.state.doc.content.size,
+          };
+      if (hold) hold.show(() => showProvidedText(text, options));
+      else void showProvidedText(text, options);
       return;
     }
 
@@ -376,10 +441,30 @@ export function useAgentProseStaging(
       clearTimeout(waitTimer);
       run();
     };
+    let stoppedByPriority = false;
+    const stop = () => {
+      cancelled = true;
+      attempting = waiting = false;
+      replacementBase = null;
+      clearTimeout(waitTimer);
+    };
+    // 表示が idle を抜けた cleanup と、元の保存待ちの失効を区別する。
+    const unsubscribePriority = useProseStagingStore.subscribe(
+      (next, previous) => {
+        if (
+          next.pending !== pending &&
+          previous.reproposalHold?.original(pending)
+        ) {
+          stoppedByPriority = true;
+          stop();
+        }
+      },
+    );
     const expire = () => {
+      hold?.release("expired");
       attempting = false;
       replacementBase = null;
-      if (useProseStagingStore.getState().pending === pending) clearPending();
+      if (state().pending === pending) clearPending();
       toast.error(i18next.t("inlineAi.proposalSaveNotConfirmed"));
     };
     const replacementMoved = () =>
@@ -395,8 +480,10 @@ export function useAgentProseStaging(
       (stagedProse?.isCurrentEditor(editor) ??
         isSceneDisplayedInBothGroups(sceneId, useTabStore.getState()));
     const finish = (started: boolean) => {
+      if (stoppedByPriority) return;
       attempting = false;
-      if (started && useProseStagingStore.getState().pending === pending) {
+      hold?.release(started ? "shown" : "show-failed");
+      if (started && state().pending === pending) {
         failedAttempt.current = null;
         clearPending();
       } else if (
@@ -407,7 +494,7 @@ export function useAgentProseStaging(
         // 置換は座標で当てるので、本文が変わった後に出し直すと別の箇所を指す。
         // ここで手放し、場面を開き直したときに読み直す。画面の切替や分割の
         // 終わりでも出し直さない。
-        if (useProseStagingStore.getState().pending === pending) clearPending();
+        if (state().pending === pending) clearPending();
       } else if (deferredByBeat) {
         if (!isBeatStreaming(editor)) retry();
       } else if (!started && isCurrent()) {
@@ -420,20 +507,21 @@ export function useAgentProseStaging(
       }
     };
     const tryShow = (settled = false) => {
+      if (attempting || cancelled) return;
+      if (!isCurrent()) return hold?.release("scope-changed");
       if (
-        attempting ||
-        !isCurrent() ||
         useInlineAiStore.getState().status !== "idle" ||
         (stagedProse &&
           (isBeatStreaming(editor) || (!isSplit && isEditorComposing(editor))))
       ) {
-        return;
+        return hold?.release("suppressed");
       }
       // dirty 解除は列の決着より早い。集約の成否にかかわらず一度だけ再照合し、
       // この継続から次の保存や列待ちは始めない。
       const busy = stagedProse && hasPendingCoordinatedDocumentMutation(key);
       if (settled && replacementMoved()) return finish(false);
-      if (settled && (busy || hasUnsaved())) return;
+      if (settled && (busy || hasUnsaved()))
+        return hold?.release("save-failed");
       if (busy) {
         if (isExclusiveDocumentLeaseActive(key)) return;
         attempting = true;
@@ -445,10 +533,15 @@ export function useAgentProseStaging(
         const resume = () => {
           attempting = false;
           if (isCurrentMutationAuthority(authority)) retry(true);
+          else hold?.release("workspace-reset");
         };
         void awaitCoordinatedDocumentMutationsForDocuments([key]).then(
           resume,
-          resume,
+          () => {
+            if (hold && state().reproposalHold === hold)
+              hold.release("save-failed");
+            resume();
+          },
         );
         return;
       }
@@ -458,7 +551,8 @@ export function useAgentProseStaging(
         const recovered = failed.unsaved && !unsaved;
         failed.unsaved = unsaved;
         // 保存が失敗し続ける間は、打つたびに保存し直さない。
-        if (!recovered && (unsaved || editor.state.doc.eq(failed.doc))) return;
+        if (!recovered && (unsaved || editor.state.doc.eq(failed.doc)))
+          return hold?.release("suppressed");
       }
       attempting = true;
       deferredByBeat = false;
@@ -512,7 +606,7 @@ export function useAgentProseStaging(
           // 帯の中の一打を「対象が動いた」と誤認して提案を捨ててしまう。
           attempting = false;
           replacementBase = null;
-          return;
+          return hold?.release("suppressed");
         }
         const canSave = () =>
           isCurrent() &&
@@ -520,6 +614,7 @@ export function useAgentProseStaging(
           !isEditorComposing(editor);
         const saved = () =>
           settle(() => {
+            if (hold?.original(pending)) return hold.release("normal-save");
             if (!canSave() || replacementMoved() || hasUnsaved())
               return finish(false);
             attempting = false;
@@ -527,11 +622,19 @@ export function useAgentProseStaging(
           });
         waiting = true;
         waitTimer = setTimeout(() => settle(expire), SAVE_WAIT_MS);
-        void saveDocument(key, canSave, { prepare: true })
-          .then(saved, (error) => settle(() => handleError(error)))
+        const saving = saveDocument(key, canSave, { prepare: true });
+        if (hold) hold.saving = saving;
+        void saving
+          .then(saved, (error) =>
+            settle(() => {
+              hold?.release("save-failed");
+              handleError(error);
+            }),
+          )
           .catch(handleError);
         return;
       }
+      if (hold) return hold.show(show, finish, handleError);
       const started = show();
       if (typeof started === "boolean") finish(started);
       else void started.then(finish, handleError);
@@ -554,9 +657,8 @@ export function useAgentProseStaging(
       stagedProse && subscribeBeatStreamEnd(editor, onChange);
     tryShow();
     return () => {
-      cancelled = true;
-      waiting = false;
-      clearTimeout(waitTimer);
+      stop();
+      unsubscribePriority();
       editor.off("transaction", onChange);
       compositionTarget?.removeEventListener("compositionend", onChange);
       unsubscribeLease();
@@ -720,7 +822,7 @@ export function useAgentProseStaging(
       deferred.add(stagingId);
       if (!isCurrent()) return;
       // 閉じた直後は、同じ場面に積まれていた差分も開かない。
-      if (useProseStagingStore.getState().pending?.sceneId === sceneId) {
+      if (state().pending?.sceneId === sceneId) {
         clearPending();
       }
       diffApi.rejectOrAbort();

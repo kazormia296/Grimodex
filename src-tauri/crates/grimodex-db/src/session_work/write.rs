@@ -524,6 +524,7 @@ pub(super) fn finish_task(
     update_plan_after_task_change(tx, plan, false)
 }
 
+/// 開き直しは件数の上限（MAX_TASKS）を掛けない。件数の上限は新しく足す操作だけに掛ける。
 pub(super) fn reopen_task(
     tx: &Connection,
     task: &SessionTask,
@@ -537,11 +538,7 @@ pub(super) fn reopen_task(
         return update_plan(tx, plan, PlanStatus::Active);
     }
     let target = active.as_ref().unwrap_or(plan);
-    let (count, last) = task_count_and_last_position(tx, target)?;
-    // 作者が ready にする操作は満杯でも移せる。開き直しでは元の 1 件を含む。
-    if status == WorkTaskStatus::Review && count + usize::from(active.is_some()) > MAX_TASKS {
-        return Err(SessionWorkError::Limit);
-    }
+    let (_, last) = task_count_and_last_position(tx, target)?;
     let position = last.checked_add(1).ok_or(SessionWorkError::Limit)?;
     if tx.execute(
         "UPDATE session_work_tasks
