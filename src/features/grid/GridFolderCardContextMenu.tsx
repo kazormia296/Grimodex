@@ -9,6 +9,12 @@ import {
   Trash2,
 } from "lucide-react";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { CONFIRMED_IN_EXISTING_DIALOG } from "@/features/tree/deleteConfirmGate";
+import {
+  revealNotice,
+  type RevealCount,
+} from "@/features/tree/deleteRevealText";
+import { useRevealCountRequest } from "./revealCountRequest";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -54,7 +60,10 @@ export function GridFolderCardContextMenu({
 }: Props) {
   const { t } = useTranslation();
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [reveal, setReveal] = useState<RevealCount | null>(null);
+  const [revealProjectId, setRevealProjectId] = useState("");
   const [busy, setBusy] = useState(false);
+  const countRequest = useRevealCountRequest();
 
   const folder = useTreeStore((s) => s.nodes.find((n) => n.id === folderId));
 
@@ -66,7 +75,11 @@ export function GridFolderCardContextMenu({
     if (busy) return;
     setBusy(true);
     try {
-      await useTreeStore.getState().deleteNode(folderId);
+      // 件数の行を見せた確認の確定。ゲートは通さない（確認は 1 回）。
+      await useTreeStore.getState().deleteNodes([folderId], {
+        confirmed: CONFIRMED_IN_EXISTING_DIALOG,
+        projectId: revealProjectId,
+      });
       setDeleteOpen(false);
     } finally {
       setBusy(false);
@@ -103,7 +116,14 @@ export function GridFolderCardContextMenu({
           </ContextMenuItem>
 
           <ContextMenuItem
-            onSelect={() => setDeleteOpen(true)}
+            onSelect={() => {
+              // 確認を開く前に、開示場面の件数を数える（画面をまたぐ共有の守り）。
+              countRequest([folderId], (counted) => {
+                setReveal(counted.reveal);
+                setRevealProjectId(counted.projectId);
+                setDeleteOpen(true);
+              });
+            }}
             className="text-destructive focus:text-destructive"
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -115,6 +135,7 @@ export function GridFolderCardContextMenu({
       <Dialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <DialogContent
           className="max-w-sm"
+          data-blocking-confirm="data-delete"
           onOpenAutoFocus={(e) => e.preventDefault()}
         >
           <DialogHeader>
@@ -127,6 +148,7 @@ export function GridFolderCardContextMenu({
                 "「{{title}}」と配下のすべてのシーンを削除します。元に戻せません。",
                 { title: folder?.title ?? "" },
               )}
+              {revealNotice(reveal, t) ? ` ${revealNotice(reveal, t)}` : null}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

@@ -9,9 +9,17 @@ export const BLOCKING_CONFIRMS = [
 
 export type BlockingConfirm = (typeof BLOCKING_CONFIRMS)[number];
 
+/**
+ * 確認が見えている間だけ、印を数える。inert・hidden の祖先の中の印（見えない層の確認）は数えない。
+ */
 export function isBlockingConfirmOpen(): boolean {
-  return (
-    typeof document !== "undefined" &&
-    document.querySelector(`[${BLOCKING_CONFIRM_ATTRIBUTE}]`) !== null
-  );
+  if (typeof document === "undefined") return false;
+  for (const el of document.querySelectorAll(
+    `[${BLOCKING_CONFIRM_ATTRIBUTE}]`,
+  )) {
+    if (el.closest("[inert], [hidden]") !== null) continue;
+    if (el.checkVisibility?.({ visibilityProperty: true }) === false) continue;
+    return true;
+  }
+  return false;
 }
