@@ -1,5 +1,14 @@
 import { create } from "zustand";
-import type { WorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { subscribeCurrentProjectChange } from "@/application/project/currentProjectAuthority";
+import type { EncodedDocumentKey } from "@/features/editor/document/documentKey";
+import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import type { GroupIndex } from "@/features/editor/tabStore";
+import {
+  getWorkspaceBindingRevision,
+  subscribeCurrentWorkspaceIdentity,
+  type WorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
+import { REPROPOSAL_PRIORITY_MS } from "./reproposalPriorityTiming";
 import type { ProseStagingMode } from "./prose";
 
 export interface PendingProseProposal {
@@ -29,8 +38,91 @@ export interface PendingProseProposal {
   sourceSessionId?: string | null;
 }
 
+export interface ProseStagingScope {
+  sceneId: string;
+  documentKey: EncodedDocumentKey | null;
+  projectionKey: string | null;
+  groupIndex: GroupIndex | null;
+}
+
+export type ReproposalReleaseReason =
+  | "shown"
+  | "no-target"
+  | "suppressed"
+  | "save-failed"
+  | "load-failed"
+  | "show-failed"
+  | "expired"
+  | "left-scene"
+  | "scope-changed"
+  | "lease-released"
+  | "superseded"
+  | "normal-save"
+  | "workspace-reset";
+
+export interface ReproposalPriorityHold {
+  readonly token: symbol;
+  readonly scope: ProseStagingScope;
+  readonly stagingId: string;
+  readonly expiresAt: number;
+}
+
+export interface SupersededRequest {
+  readonly stagingId: string;
+  readonly epoch: number;
+}
+
+export type HandOffResult =
+  | { ok: true }
+  | {
+      ok: false;
+      reason:
+        | "stale-notice"
+        | "scope-mismatch"
+        | "duplicate"
+        | "expired"
+        | "no-hold";
+    };
+
+const handOffRelease = {
+  "stale-notice": "scope-changed",
+  "scope-mismatch": "scope-changed",
+  duplicate: "shown",
+  expired: "expired",
+} as const satisfies Record<string, ReproposalReleaseReason>;
+
+export function sameProseStagingScope(
+  a: ProseStagingScope,
+  b: ProseStagingScope,
+) {
+  return (
+    a.sceneId === b.sceneId &&
+    a.documentKey === b.documentKey &&
+    a.projectionKey === b.projectionKey &&
+    a.groupIndex === b.groupIndex
+  );
+}
+
 interface ProseStagingState {
   pending: PendingProseProposal | null;
+  reproposalHold: ReproposalPriorityHold | null;
+  supersededRequest: SupersededRequest | null;
+  acquireReproposalPriority(
+    scope: ProseStagingScope,
+    stagingId: string,
+  ): ReproposalPriorityHold | null;
+  isReproposalPriorityHeld(now?: number): boolean;
+  releaseReproposalPriority(
+    hold: ReproposalPriorityHold,
+    reason: ReproposalReleaseReason,
+  ): boolean;
+  supersedeStagedProposal(hold: ReproposalPriorityHold): boolean;
+  handOffReproposal(
+    hold: ReproposalPriorityHold,
+    proposal: PendingProseProposal,
+    currentScope: ProseStagingScope,
+    currentNonce: number,
+  ): HandOffResult;
   resurfaceNonce: number;
   resurfaceSceneId: string | null;
   requestResurface: (sceneId: string) => void;
@@ -38,8 +130,92 @@ interface ProseStagingState {
   clear: () => void;
 }
 
-export const useProseStagingStore = create<ProseStagingState>((set) => ({
+let disposePriority: (() => void) | undefined;
+
+export const useProseStagingStore = create<ProseStagingState>((set, get) => ({
   pending: null,
+  reproposalHold: null,
+  supersededRequest: null,
+  acquireReproposalPriority(scope, stagingId) {
+    const now = Date.now();
+    if (get().isReproposalPriorityHeld(now)) return null;
+    disposePriority?.();
+    const hold = Object.freeze({
+      token: Symbol(),
+      scope: Object.freeze({ ...scope }),
+      stagingId,
+      expiresAt: now + REPROPOSAL_PRIORITY_MS,
+    });
+    const reset = () =>
+      get().releaseReproposalPriority(hold, "workspace-reset");
+    const revision = getWorkspaceBindingRevision();
+    const unsubscribeWorkspace = subscribeCurrentWorkspaceIdentity(() => {
+      if (revision !== getWorkspaceBindingRevision()) reset();
+    });
+    const unsubscribeProject = subscribeCurrentProjectChange(reset);
+    const timer = setTimeout(
+      () => get().releaseReproposalPriority(hold, "expired"),
+      REPROPOSAL_PRIORITY_MS,
+    );
+    disposePriority = () => {
+      clearTimeout(timer);
+      unsubscribeWorkspace();
+      unsubscribeProject();
+    };
+    set({ reproposalHold: hold });
+    return hold;
+  },
+  isReproposalPriorityHeld(now = Date.now()) {
+    const hold = get().reproposalHold;
+    return hold !== null && now < hold.expiresAt;
+  },
+  releaseReproposalPriority(hold) {
+    if (get().reproposalHold?.token !== hold.token) return false;
+    disposePriority?.();
+    disposePriority = undefined;
+    set({ reproposalHold: null });
+    return true;
+  },
+  supersedeStagedProposal(hold) {
+    const { reproposalHold, pending, supersededRequest } = get();
+    if (
+      reproposalHold?.token !== hold.token ||
+      (pending && pending.stagingId !== hold.stagingId)
+    )
+      return false;
+    set({
+      pending: null,
+      supersededRequest: {
+        stagingId: hold.stagingId,
+        epoch: (supersededRequest?.epoch ?? 0) + 1,
+      },
+    });
+    return true;
+  },
+  handOffReproposal(hold, proposal, currentScope, currentNonce) {
+    const state = get();
+    if (state.reproposalHold?.token !== hold.token)
+      return { ok: false, reason: "no-hold" };
+    const reject = (reason: keyof typeof handOffRelease): HandOffResult => {
+      state.releaseReproposalPriority(hold, handOffRelease[reason]);
+      return { ok: false, reason };
+    };
+    if (!state.isReproposalPriorityHeld()) return reject("expired");
+    if (currentNonce !== state.resurfaceNonce) return reject("stale-notice");
+    if (
+      !sameProseStagingScope(hold.scope, currentScope) ||
+      proposal.sceneId !== currentScope.sceneId ||
+      proposal.stagingId !== hold.stagingId
+    )
+      return reject("scope-mismatch");
+    if (
+      state.pending?.stagingId === hold.stagingId ||
+      useInlineAiStore.getState().stagingId === hold.stagingId
+    )
+      return reject("duplicate");
+    state.enqueue(proposal);
+    return { ok: true };
+  },
   resurfaceNonce: 0,
   resurfaceSceneId: null,
   requestResurface(sceneId) {
@@ -49,7 +225,11 @@ export const useProseStagingStore = create<ProseStagingState>((set) => ({
     }));
   },
   enqueue(proposal) {
+    const hold = get().reproposalHold;
     set({ pending: proposal });
+    if (hold && hold.stagingId !== proposal.stagingId) {
+      get().releaseReproposalPriority(hold, "superseded");
+    }
   },
   clear() {
     set({ pending: null });

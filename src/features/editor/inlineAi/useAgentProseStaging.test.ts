@@ -116,7 +116,12 @@ vi.mock("@/features/editor/inlineAi/inlineAiStore", () => {
   };
 });
 
-import { useAgentProseStaging } from "./useAgentProseStaging";
+import { REPROPOSAL_PRIORITY_MS } from "@/features/agent-writes/reproposalPriorityTiming";
+import { SAVE_WAIT_MS, useAgentProseStaging } from "./useAgentProseStaging";
+
+it("保存待ちと再提示の優先は同じ期限を使う", () => {
+  expect(SAVE_WAIT_MS).toBe(REPROPOSAL_PRIORITY_MS);
+});
 
 const diffApi = {
   showProvidedText: vi.fn(),
@@ -510,6 +515,34 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
       );
     return { ...mount(), mount, proposal, resolve, reject, transaction };
   }
+
+  it.each(["失効", "保持の消失"])(
+    "%s で進行中の待ちを終了し、遅い決着では表示も再送もしない",
+    async (exit) => {
+      const { proposal, resolve, transaction } = start();
+      const store = useProseStagingStore.getState();
+      const hold = store.acquireReproposalPriority(
+        {
+          sceneId: proposal.sceneId,
+          documentKey: null,
+          projectionKey: null,
+          groupIndex: null,
+        },
+        proposal.stagingId,
+      )!;
+      if (exit === "失効") store.supersedeStagedProposal(hold);
+      else store.releaseReproposalPriority(hold, "scope-changed");
+      expect(pending()).toBeNull();
+      expect(vi.getTimerCount()).toBe(exit === "失効" ? 1 : 0);
+      dirty(false);
+      resolve();
+      transaction();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.saveDocument).toHaveBeenCalledOnce();
+      expect(diffApi.showProvidedText).not.toHaveBeenCalled();
+      expect(h.toastError).not.toHaveBeenCalled();
+    },
+  );
 
   it("T1 返らない保存は再入せず、10 秒で待ちを解き、同じ保存を再発行しない", async () => {
     const { proposal, transaction } = start();
