@@ -212,9 +212,8 @@ it("一覧が同じで版が進んだ時は、中央に戻した下書きの保�
   fireEvent.click(await restore());
   await ready(container, "old body + draft");
   await expect(flush()).rejects.toThrow();
-  const attempts = db.bodyWrites().length;
   await expect(flush()).rejects.toThrow();
-  expect(db.bodyWrites()).toHaveLength(attempts);
+  expect(db.bodyWrites().map((write) => write.baseVersion)).toEqual([0]);
   expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
   expect(docText(db.row.content)).toBe("outside");
   expect(db.row.version).toBe(1);
@@ -281,5 +280,52 @@ it("AI の差分が保留中に linear を離れた下書きには基点を付�
     expect(docText(db.row.content)).toBe("old body");
   } finally {
     act(() => useInlineAiStore.setState({ activeEditor: null }));
+  }
+});
+
+it("再読込みの途中（読込みが終わる前）に linear を離れた下書きには基点を付けず、中央に戻す選択を出さない", async () => {
+  const { leaveUnsaved } = await editLinear();
+  const bridge = (
+    globalThis as unknown as {
+      grimodex: {
+        invoke: (command: string, args?: { sql?: string }) => Promise<unknown>;
+      };
+    }
+  ).grimodex;
+  const invoke = bridge.invoke;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let holdNext = true;
+  bridge.invoke = async (command, args) => {
+    const sql = args?.sql ?? "";
+    if (
+      holdNext &&
+      command === "db_execute" &&
+      sql.startsWith("select ") &&
+      sql.includes('from "tree_nodes"')
+    ) {
+      holdNext = false;
+      await held;
+    }
+    return invoke(command, args);
+  };
+  try {
+    act(() => {
+      useExternalWriteStore.getState().bumpReloadNonce({
+        kind: "tree",
+        id: ID,
+        storage: "database",
+      });
+    });
+    await waitFor(() => expect(holdNext).toBe(false));
+    await leaveUnsaved();
+    expect(
+      retainedDraftFor(treeDocumentKey(ID), draftScope(projectId)),
+    ).toBeUndefined();
+  } finally {
+    release();
+    bridge.invoke = invoke;
   }
 });
