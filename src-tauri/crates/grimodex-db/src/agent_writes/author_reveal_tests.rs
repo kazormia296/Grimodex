@@ -405,6 +405,27 @@ fn event_delete_interactive_checks_author_scene_after_version() {
     assert_eq!(author_scene(&db).as_deref(), Some("scene-a"));
 }
 
+fn write_counts(db: &Database) -> (i64, i64) {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM undo_journal), (SELECT COUNT(*) FROM change_events)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_refused_event_delete_writes_no_journal_or_change_row() {
+    let (db, delete) = delete_fixture(Some("scene-a"));
+    let before = write_counts(&db);
+    let error = interactive_delete(&db, delete).unwrap_err();
+    assert!(error.to_string().starts_with("EVENT_AUTHOR_REVEAL_DELETE_DENIED:"), "{error}");
+    assert_eq!(write_counts(&db), before);
+    assert!(event_exists(&db));
+}
+
 #[test]
 fn event_delete_mcp_checks_author_scene() {
     let (db, mut delete) = delete_fixture(Some("scene-a"));

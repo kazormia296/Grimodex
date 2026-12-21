@@ -20,8 +20,8 @@ use grimodex_core::chronicle_time::{
 use crate::agent_writes::canonical_payload_with_authority_context;
 use crate::agent_writes::{
     apply_event_snapshot, chronicle_event_transition_input, collect_event_snapshot,
-    delete_event_cascade, ensure_event_delete_allowed, validate_renderer_chronicle_context,
-    RendererCanonicalWriteContext,
+    delete_event_cascade, ensure_event_delete_allowed, removed_via_for_authority_route,
+    validate_renderer_chronicle_context, RendererCanonicalWriteContext,
 };
 use crate::canonical_feed_snapshots::canonical_scene_snapshot;
 use crate::change_events::{append_change_events_in_tx, AppendChangeEvent};
@@ -1523,6 +1523,16 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                                 record.version
                             );
                         }
+                        if matches!(operation, ChronicleBulkOperation::EventDelete { .. }) {
+                            if let Some(context) = renderer_context.as_ref() {
+                                ensure_event_delete_allowed(
+                                    conn,
+                                    &payload.project_id,
+                                    event_id,
+                                    removed_via_for_authority_route(&context.authority_route),
+                                )?;
+                            }
+                        }
                         let kind = match operation {
                             ChronicleBulkOperation::EventDelete { .. } => "eventDelete",
                             ChronicleBulkOperation::EventClearDate { .. } => anyhow::bail!(grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED),
@@ -1771,16 +1781,6 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                         event_id,
                         base_version,
                     } => {
-                        if renderer_context.as_ref().is_some_and(|context| {
-                            context.authority_route == "interactive-agent-command"
-                        }) {
-                            ensure_event_delete_allowed(
-                                conn,
-                                &payload.project_id,
-                                event_id,
-                                RemovedVia::AgentDelete,
-                            )?;
-                        }
                         delete_event_cascade(
                             conn,
                             &payload.project_id,

@@ -10580,11 +10580,7 @@ pub fn agent_event_delete_with_authority_impl(
     context: RendererCanonicalWriteContext,
 ) -> anyhow::Result<Value> {
     let request_id = context.request_id.clone();
-    let via = if context.authority_route == "interactive-agent-command" {
-        RemovedVia::AgentDelete
-    } else {
-        RemovedVia::ScreenDelete
-    };
+    let via = removed_via_for_authority_route(&context.authority_route);
     agent_event_delete_with_request_and_authority_impl(
         db,
         payload,
@@ -10592,6 +10588,15 @@ pub fn agent_event_delete_with_authority_impl(
         Some(context),
         via,
     )
+}
+
+/// 認可の経路から、削除の由来（RemovedVia）を決める。単体と一括で共用する。
+pub(crate) fn removed_via_for_authority_route(authority_route: &str) -> RemovedVia {
+    if authority_route == "interactive-agent-command" {
+        RemovedVia::AgentDelete
+    } else {
+        RemovedVia::ScreenDelete
+    }
 }
 
 pub(crate) fn ensure_event_delete_allowed(
