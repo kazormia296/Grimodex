@@ -149,7 +149,7 @@ fn session_tasks_reopen_conflicts_on_stale_task_or_plan_version() {
             snapshot.version -= 1;
         }
         let result = write::immediate(&db, |tx| {
-            write::reopen_task(tx, &snapshot.tasks[0], &snapshot, Status::Review, None, true)
+            write::reopen_task(tx, &snapshot.tasks[0], &snapshot, Status::Review, None)
         });
         assert!(matches!(result, Err(Error::Conflict)));
         assert_eq!(stored_plan(&db, PLAN), closed);
@@ -485,6 +485,29 @@ fn failed_stage_link_ignores_a_proposed_replay() {
             "task",
             LinkKind::ToolCall,
             "ps-failed",
+            Some(Effect::Stage),
+            Some(Outcome::Proposed),
+        )
+        .unwrap(),
+        LinkRecord::Unchanged
+    );
+    assert_eq!(active(&db), before);
+}
+
+#[test]
+fn reverted_stage_link_ignores_a_proposed_replay() {
+    let db = fixture();
+    add(&db, &["task"]);
+    record(&db, "task", "ps-reverted", Effect::Stage, Outcome::Reverted).unwrap();
+    let before = active(&db);
+    assert_eq!(
+        main_record_task_link(
+            &db,
+            PROJECT,
+            CHAT,
+            "task",
+            LinkKind::ToolCall,
+            "ps-reverted",
             Some(Effect::Stage),
             Some(Outcome::Proposed),
         )

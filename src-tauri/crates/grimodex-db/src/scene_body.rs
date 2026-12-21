@@ -2696,7 +2696,7 @@ mod tests {
         }
 
         #[test]
-        fn review_then_manual_apply_on_a_proposed_link_records_applied() {
+        fn review_then_manual_apply_on_a_reverted_link_records_applied() {
             let db = linked();
             add(&db, "plan", "next");
             agent(&db, Status::Review).unwrap();
@@ -2715,6 +2715,7 @@ mod tests {
             agent(&db, Status::Review).unwrap();
             link(&db, "task", "other", Some(Outcome::Rejected));
             link(&db, "task", "ps1", Some(Outcome::Proposed));
+            assert_outcome(&db, "ps1", Outcome::Reverted);
             assert_eq!(task(&db).status, Status::Review);
             let mut manual = apply_payload("ps1", 2);
             manual.body.origin = NarrativeChangeOrigin::Human;
@@ -2972,7 +2973,7 @@ mod tests {
         }
 
         #[test]
-        fn full_destination_keeps_applied_body_and_closed_task_together() {
+        fn revert_into_a_full_active_plan_moves_the_task_past_the_count_limit() {
             let db = linked();
             agent(&db, Status::Review).unwrap();
             apply(&db);
@@ -2985,6 +2986,7 @@ mod tests {
             let plan = work::read_session_plan(&db, "p1", "chat").unwrap().unwrap();
             assert_eq!(plan.plan_id, "new");
             assert_eq!(plan.tasks.len(), 51);
+            assert_eq!(plan.tasks[50].task_id, "task");
             assert_eq!(plan.tasks[50].status, Status::Review);
         }
 
@@ -3075,6 +3077,26 @@ mod tests {
             apply_prose_stage_with_scene_body(&db, manual).unwrap();
             assert_outcome(&db, "ps1", Outcome::Applied);
             assert_eq!(apply_state(&db).2, "accepted");
+            main_done(&db);
+        }
+
+        #[test]
+        fn discarded_reverted_proposal_cannot_be_reapplied() {
+            let db = linked();
+            agent(&db, Status::Review).unwrap();
+            apply(&db);
+            revert(&db);
+            agent_discard_prose_stage_impl(&db, stage_id("ps1")).unwrap();
+            assert_outcome(&db, "ps1", Outcome::Reverted);
+
+            let mut manual = apply_payload("ps1", 2);
+            manual.body.origin = NarrativeChangeOrigin::Human;
+            let error = apply_prose_stage_with_scene_body(&db, manual).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("staging entry is not in proposed status"));
+            assert_outcome(&db, "ps1", Outcome::Reverted);
+            assert_eq!(apply_state(&db).2, "discarded");
         }
 
         #[test]
@@ -3105,7 +3127,14 @@ mod tests {
 
         #[test]
         fn apply_requires_a_staged_link() {
-            for outcome in [None, Some(Outcome::Failed), Some(Outcome::Applied)] {
+            for outcome in [
+                None,
+                Some(Outcome::PendingApproval),
+                Some(Outcome::Unknown),
+                Some(Outcome::Rejected),
+                Some(Outcome::Failed),
+                Some(Outcome::Applied),
+            ] {
                 let db = fixture();
                 link(&db, "task", "ps1", None);
                 link(&db, "task", "ps1", outcome);

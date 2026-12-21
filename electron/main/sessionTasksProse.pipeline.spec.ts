@@ -160,7 +160,7 @@ it("routes proposal, apply and revert through main and replays the Native receip
       toolCallId,
     });
     // D47: the staging id is issued by main with the capability. The renderer value
-    // below is ignored, and the binding overwrites it with the main-issued id.
+    // below is ignored, and the binding replaces it with the main-issued id.
     const stagingId = agentAuthorityStagingIdFor(grant.capability!, {
       senderId: sender,
       projectId,
