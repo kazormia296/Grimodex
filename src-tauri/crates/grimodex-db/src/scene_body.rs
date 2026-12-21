@@ -2696,7 +2696,7 @@ mod tests {
         }
 
         #[test]
-        fn review_then_body_apply_completes_in_active_plan() {
+        fn review_then_manual_apply_on_a_proposed_link_records_applied() {
             let db = linked();
             add(&db, "plan", "next");
             agent(&db, Status::Review).unwrap();
@@ -2716,23 +2716,13 @@ mod tests {
             link(&db, "task", "other", Some(Outcome::Rejected));
             link(&db, "task", "ps1", Some(Outcome::Proposed));
             assert_eq!(task(&db).status, Status::Review);
-            let before = apply_state(&db);
             let mut manual = apply_payload("ps1", 2);
             manual.body.origin = NarrativeChangeOrigin::Human;
             manual.body.include_sidecars = false;
-            let error = apply_prose_stage_with_scene_body(&db, manual).unwrap_err();
-            assert!(matches!(
-                error.downcast_ref::<Error>(),
-                Some(Error::Conflict)
-            ));
-            assert_eq!(apply_state(&db), before);
-            agent_discard_prose_stage_impl(&db, stage_id("ps1")).unwrap();
-            assert_eq!(task(&db).status, Status::Review);
-            seed_stage(&db, "fresh", "s1", "proposed");
-            link(&db, "task", "fresh", Some(Outcome::Proposed));
-            let mut fresh = apply_payload("fresh", 2);
-            fresh.body.include_sidecars = false;
-            apply_prose_stage_with_scene_body(&db, fresh).unwrap();
+            apply_prose_stage_with_scene_body(&db, manual).unwrap();
+            assert_eq!(apply_state(&db).1, 3);
+            assert_eq!(apply_state(&db).2, "accepted");
+            assert_outcome(&db, "ps1", Outcome::Applied);
             main_done(&db);
         }
 
@@ -2989,11 +2979,13 @@ mod tests {
             for i in 0..50 {
                 add(&db, "new", &format!("new-{i}"));
             }
-            let before = apply_state(&db);
-            let error = revert_prose_stage_with_scene_body(&db, revert_payload(1)).unwrap_err();
-            assert!(matches!(error.downcast_ref::<Error>(), Some(Error::Limit)));
-            assert_eq!(apply_state(&db), before);
-            main_done(&db);
+            revert(&db);
+            assert_eq!(apply_state(&db).2, "proposed");
+            assert_outcome(&db, "ps1", Outcome::Reverted);
+            let plan = work::read_session_plan(&db, "p1", "chat").unwrap().unwrap();
+            assert_eq!(plan.plan_id, "new");
+            assert_eq!(plan.tasks.len(), 51);
+            assert_eq!(plan.tasks[50].status, Status::Review);
         }
 
         #[test]
@@ -3067,6 +3059,22 @@ mod tests {
             assert_eq!((body, version, status.as_str()), (content, 1, "proposed"));
             assert_eq!(revert_rows(&db).0.len(), 1);
             assert_eq!(task(&db), before);
+        }
+
+        #[test]
+        fn reapplying_a_reverted_proposal_records_applied_again() {
+            let db = linked();
+            agent(&db, Status::Review).unwrap();
+            apply(&db);
+            revert(&db);
+            assert_eq!(apply_state(&db).2, "proposed");
+            assert_outcome(&db, "ps1", Outcome::Reverted);
+
+            let mut manual = apply_payload("ps1", 2);
+            manual.body.origin = NarrativeChangeOrigin::Human;
+            apply_prose_stage_with_scene_body(&db, manual).unwrap();
+            assert_outcome(&db, "ps1", Outcome::Applied);
+            assert_eq!(apply_state(&db).2, "accepted");
         }
 
         #[test]

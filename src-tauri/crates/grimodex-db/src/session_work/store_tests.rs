@@ -149,7 +149,7 @@ fn session_tasks_reopen_conflicts_on_stale_task_or_plan_version() {
             snapshot.version -= 1;
         }
         let result = write::immediate(&db, |tx| {
-            write::reopen_task(tx, &snapshot.tasks[0], &snapshot, Status::Review, None)
+            write::reopen_task(tx, &snapshot.tasks[0], &snapshot, Status::Review, None, true)
         });
         assert!(matches!(result, Err(Error::Conflict)));
         assert_eq!(stored_plan(&db, PLAN), closed);

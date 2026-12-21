@@ -366,7 +366,7 @@ fn set_task_status(
         }
 
         if reopening {
-            reopen_task(tx, &task, &plan, Ready, status_reason)
+            reopen_task(tx, &task, &plan, Ready, status_reason, true)
         } else {
             finish_task(tx, &task, &plan, status, status_reason, done_by)
         }
@@ -524,12 +524,15 @@ pub(super) fn finish_task(
     update_plan_after_task_change(tx, plan, false)
 }
 
+/// `count_cap` が真の時だけ、移す先の件数の上限（MAX_TASKS）を掛ける。
+/// 反映の取り消しは上限を掛けない（上限は新しく足す操作だけに掛ける。取り消しで手順が上限を超えうる）。
 pub(super) fn reopen_task(
     tx: &Connection,
     task: &SessionTask,
     plan: &SessionPlan,
     status: WorkTaskStatus,
     status_reason: Option<&str>,
+    count_cap: bool,
 ) -> Result<()> {
     let active = active_plan(tx, &plan.project_id, &plan.chat_session_id)?;
     if active.is_none() && status == WorkTaskStatus::Ready {
@@ -539,7 +542,10 @@ pub(super) fn reopen_task(
     let target = active.as_ref().unwrap_or(plan);
     let (count, last) = task_count_and_last_position(tx, target)?;
     // 作者が ready にする操作は満杯でも移せる。開き直しでは元の 1 件を含む。
-    if status == WorkTaskStatus::Review && count + usize::from(active.is_some()) > MAX_TASKS {
+    if count_cap
+        && status == WorkTaskStatus::Review
+        && count + usize::from(active.is_some()) > MAX_TASKS
+    {
         return Err(SessionWorkError::Limit);
     }
     let position = last.checked_add(1).ok_or(SessionWorkError::Limit)?;

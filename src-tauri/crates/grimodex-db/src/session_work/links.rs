@@ -180,7 +180,8 @@ pub(crate) fn record_prose_outcome_in_tx(
         (Some(Proposed), Reverted) => return Ok(()),
         // 結び付けの pending のまま反映が走った時（settle(proposed) より先の自動反映）も、
         // 反映は本文の保存と同じ取引で記録する。staging の実在は accept_prose_stage_in_tx が見る。
-        (Some(Pending | Proposed), Applied) | (Some(Applied), Reverted) => {}
+        // 取り消し後に同じ提案が proposed に戻って反映し直された時も、staging が proposed の時だけ許す。
+        (Some(Pending | Proposed | Reverted), Applied) | (Some(Applied), Reverted) => {}
         (
             None
             | Some(Pending | PendingApproval | Proposed | Unknown | Failed | Reverted | Rejected),
@@ -210,7 +211,7 @@ pub(crate) fn record_prose_outcome_in_tx(
     if task.status == WorkTaskStatus::Done && task.done_by == Some(DoneBy::Main) {
         let reason = Some("提案の反映が取り消された");
         if plan.status == PlanStatus::Closed {
-            reopen_task(tx, &task, &plan, WorkTaskStatus::Review, reason)?;
+            reopen_task(tx, &task, &plan, WorkTaskStatus::Review, reason, false)?;
         } else {
             finish_task(tx, &task, &plan, WorkTaskStatus::Review, reason, None)?;
         }
