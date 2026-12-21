@@ -243,6 +243,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - 必要な証跡：inflight 計数 0、audit の terminal 行、Native の terminal receipt。
   題名の Promise を同じ flush の待機に含める手当ては、後続の単位（U3d）で扱う。
 - 確認済み（コード経路）：lease の前に受付済みの題名のモデル送信は時限なしで待たれ、実 provider での遅延は未確認。
+- 確認済み（コード経路）：通常の finalize と再保存の finalize では、自動題名の `UPDATE` が成功しても、手動改名を確認する `SELECT` が IPC の空き枠を待つ間は、読取りの 10 秒期限が始まらず、後段の取消にも進めないため、quit が待ち続け得る。自動題名の `UPDATE` の失敗はログに記録されて題名処理の Promise は解決するため、flush の成功だけでは自動題名の保存成功を確認できない。
 - Native の terminal receipt の結合確認は未実施。
 - 決定：届かない仕事は ambiguous の audit 行で閉じる（X21）。
 - 根拠：S-M4、S-M5、S-M6。
@@ -476,6 +477,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - `T_settle`、`T_title`、`T_embed`、`T_switch`、`T_quit` は記号のまま。workload とリスクから導く。固定値を先に置かない。
 - `T_quit` は暫定 5 秒（P11）。選んだ理由は、quit の遅れが利用者に見える範囲に収まること、既存の 30 秒の予算に余地を残すこと、の 2 点だけで、値そのものの根拠ではない。
   実 provider の observer・題名・embedding の遅延（P50／P95）を測ってから決め直し、そのときに改めて伺う。受入れ時に、ambiguous の件数を audit から数える。
+  実測の事実：MP-10 A の provider 応答（観察 n=20、整理 n=5）では、25 回すべてが 5 秒を超えた（観察 p50 11.5 s、整理 p50 6.2 s）。`T_quit` は利用者の決定待ち。
 - `T_switch` は、既存の egress participant の上限 30 秒と整合させる。未測定のまま値は決めない。
 - ambiguous の audit 行は「request が provider に届いたかもしれない」状態を表し、再試行しない（GDX-POLICY-001）。
 
