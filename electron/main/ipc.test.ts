@@ -4399,9 +4399,9 @@ describe("registerIpcRouter fail-soft logging", () => {
       toolCallId: "call-1",
       executionId: consumed.executionId!,
     };
-    expect(
-      agentAuthorityStagingIdFor(consumed.capability!, expected),
-    ).toEqual(expect.any(String));
+    expect(agentAuthorityStagingIdFor(consumed.capability!, expected)).toEqual(
+      expect.any(String),
+    );
     expect(
       consumeAgentAuthorityCapability(
         "agent_propose_scene_body",
