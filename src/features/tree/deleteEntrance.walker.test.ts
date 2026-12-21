@@ -3,7 +3,7 @@
  *
  * 1. 削除の DB 呼出し（tree/api の deleteNode）。直接の呼出し・名前の import・別名（import * as）の
  *    呼出しのいずれも、許可の file（treeStore・tree/api・外部マウント）に限る。
- *    外部マウントの掃除は確認の対象外（問 496）。
+ *    外部マウントの掃除は、場面の削除の確認の対象にしない（件数を数える経路を増やさないため）。
  * 2. IPC の経路名 "tree_node_delete" の文字列。定義（tree/api）と試験の模擬（browser-mock）に限る。
  * 3. 削除の本体 deleteTreeSubtree の import。treeStore と、その定義に限る。
  * 4. 内部の印 APPROVED_BY_GATE の import。ゲートの treeStore と定義に限る。
@@ -108,8 +108,11 @@ function importsName(text: string, name: string): boolean {
 
 describe("scene delete entrance", () => {
   it("registers the confirm gate at product start (main.tsx)", () => {
-    const main = readFileSync(join(SRC, "main.tsx"), "utf8");
-    expect(main).toMatch(/installDeleteConfirmGate\(\);/);
+    // コメントを除いた本文で見る（コメントに書かれた呼出しで通さない）。
+    const main = readFileSync(join(SRC, "main.tsx"), "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/.*$/gm, "");
+    expect(main).toMatch(/^\s*installDeleteConfirmGate\(\);\s*$/m);
   });
 
   const files = walk(SRC, []);

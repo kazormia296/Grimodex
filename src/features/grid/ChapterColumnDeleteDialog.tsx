@@ -42,6 +42,7 @@ export function ChapterColumnDeleteDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         className="max-w-sm"
+        data-blocking-confirm="data-delete"
         onOpenAutoFocus={(e) => e.preventDefault()}
       >
         <DialogHeader>

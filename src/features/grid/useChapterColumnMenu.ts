@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useGridStore } from "./gridStore";
 import { CONFIRMED_IN_EXISTING_DIALOG } from "@/features/tree/deleteConfirmGate";
@@ -49,8 +49,24 @@ export function useChapterColumnMenu(folderId: string): ChapterColumnMenu {
     useTreeStore.getState().setPendingRenameId(folderId);
   }
 
+  // 数えている間の再要求は無視する（二重に数えない）。閉じた後（取り外し）の応答も捨てる。
+  const countingRef = useRef(false);
+  const requestRef = useRef(0);
+  useEffect(
+    () => () => {
+      requestRef.current += 1;
+    },
+    [],
+  );
+
   function requestDelete() {
+    if (countingRef.current) return;
+    countingRef.current = true;
+    const request = requestRef.current + 1;
+    requestRef.current = request;
     void countBeforeConfirm([folderId]).then((counted) => {
+      if (requestRef.current !== request) return;
+      countingRef.current = false;
       if (!counted) return;
       setReveal(counted.reveal);
       setRevealProjectId(counted.projectId);

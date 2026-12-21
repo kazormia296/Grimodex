@@ -17,6 +17,8 @@ vi.mock("@/features/chronicle/api", () => ({
 import { CONFIRMED_IN_EXISTING_DIALOG } from "@/features/tree/deleteConfirmGate";
 import { DeleteConfirmDialog } from "@/features/tree/DeleteConfirmDialog";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { countBeforeConfirm } from "@/features/tree/deleteRevealText";
+import { isBlockingConfirmOpen } from "@/lib/blockingConfirm";
 import { ChapterColumnDeleteDialog } from "./ChapterColumnDeleteDialog";
 import { useChapterColumnMenu } from "./useChapterColumnMenu";
 
@@ -97,5 +99,93 @@ describe("existing chapter column confirm (useChapterColumnMenu + ChapterColumnD
       confirmed: CONFIRMED_IN_EXISTING_DIALOG,
       projectId: "proj-existing",
     });
+  });
+});
+
+describe("existing confirms carry the blocking mark and handle stale counts", () => {
+  it("marks the sidebar and chapter confirms as blocking while open", () => {
+    render(
+      <DeleteConfirmDialog
+        ids={["scene-1"]}
+        childMap={{}}
+        nodeMap={{}}
+        reveal={null}
+        projectId="proj-existing"
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+    expect(isBlockingConfirmOpen()).toBe(true);
+  });
+
+  it("marks the chapter column confirm as blocking while open", () => {
+    render(
+      <ChapterColumnDeleteDialog
+        open
+        onOpenChange={vi.fn()}
+        folderTitle="第一章"
+        busy={false}
+        reveal={null}
+        onConfirm={vi.fn()}
+      />,
+    );
+    expect(
+      document.querySelector("[data-blocking-confirm='data-delete']"),
+    ).not.toBeNull();
+  });
+
+  it("counts once while a count is in progress (a second request is ignored)", async () => {
+    let finish: (value: unknown[]) => void = () => {};
+    listEventsMock.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { result } = renderHook(() => useChapterColumnMenu("folder-1"));
+    act(() => {
+      result.current.requestDelete();
+      result.current.requestDelete();
+    });
+    // 件数は遅延の読込の後に数える。二度目の要求は数えを増やさない。
+    await waitFor(() => expect(listEventsMock).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      finish([]);
+    });
+    await waitFor(() => expect(result.current.deleteOpen).toBe(true));
+  });
+
+  it("opens no dialog when the chapter menu unmounts during the count", async () => {
+    let finish: (value: unknown[]) => void = () => {};
+    listEventsMock.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { result, unmount } = renderHook(() =>
+      useChapterColumnMenu("folder-1"),
+    );
+    act(() => {
+      result.current.requestDelete();
+    });
+    unmount();
+    await act(async () => {
+      finish([
+        { id: "e1", authorRevealSceneId: "scene-1", revealSceneId: null },
+      ]);
+    });
+    expect(result.current.deleteOpen).toBe(false);
+  });
+
+  it("countBeforeConfirm gives null when the project changes while counting", async () => {
+    let finish: (value: unknown[]) => void = () => {};
+    listEventsMock.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const pending = countBeforeConfirm(["scene-1"]);
+    useTreeStore.setState({ projectId: "proj-other" });
+    finish([]);
+    await expect(pending).resolves.toBeNull();
   });
 });

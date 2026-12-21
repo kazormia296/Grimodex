@@ -38,10 +38,10 @@ export function countBeforeConfirm(
 ): Promise<CountedForConfirm | null> {
   const startProjectId = useTreeStore.getState().projectId;
   return import("./deleteRevealCount")
-    .then((m) => m.countDeleteRevealForIds(ids))
+    .then((m) => m.countRevealEvents(startProjectId, ids))
     .catch((): RevealCount => ({ kind: "unknown" }))
     .then((reveal) =>
-      useTreeStore.getState().projectId === startProjectId
+      reveal !== null && useTreeStore.getState().projectId === startProjectId
         ? { projectId: startProjectId, reveal }
         : null,
     );

@@ -360,7 +360,10 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
         />
 
         {deleteConfirm && (
-          <div className="absolute inset-0 z-50 flex items-center justify-center bg-background/80">
+          <div
+            className="absolute inset-0 z-50 flex items-center justify-center bg-background/80"
+            data-blocking-confirm="data-delete"
+          >
             <div className="rounded-lg border border-border bg-popover p-4 shadow-xl w-72">
               <p className="text-sm font-medium mb-1">
                 {t("scenes.deleteConfirmTitle", "削除の確認")}
@@ -389,11 +392,13 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
                   onClick={() => {
                     const ids = deleteConfirm.ids;
                     setDeleteConfirm(null);
-                    clearSelection();
                     // 件数の行を見せた確認の確定。ゲートは通さない（確認は 1 回）。
+                    // 削除できた時だけ選択を外す（取りやめ・失敗では選択を残す）。
                     void deleteNodes(ids, {
                       confirmed: CONFIRMED_IN_EXISTING_DIALOG,
                       projectId: deleteConfirm.projectId,
+                    }).then((done) => {
+                      if (done) clearSelection();
                     });
                   }}
                 >

@@ -58,7 +58,8 @@ export function PhoneSceneNavigator({
   const [deleteReveal, setDeleteReveal] = useState<RevealCount | null>(null);
   const [deleteProjectId, setDeleteProjectId] = useState("");
   // 件数を数えている対象。数えている間に別の場面を選んだら、古い結果で開かない。
-  const pendingDeleteRef = useRef<string | null>(null);
+  // 削除の要求ごとの通し番号。古い要求の応答（同じ場面でも）は捨てる。
+  const deleteRequestRef = useRef(0);
   const filtered = useMemo(() => {
     const normalized = query.trim().toLocaleLowerCase();
     return normalized
@@ -76,7 +77,7 @@ export function PhoneSceneNavigator({
     setCreateMenuOpen(false);
     setMenuSceneId(null);
     setDeleteSceneId(null);
-    pendingDeleteRef.current = null;
+    deleteRequestRef.current += 1;
   }, [active]);
 
   return (
@@ -182,11 +183,12 @@ export function PhoneSceneNavigator({
                     onClick={() => {
                       if (action === "delete") {
                         // 確認を開く前に、開示場面の件数を数える。
-                        pendingDeleteRef.current = scene.id;
+                        const request = deleteRequestRef.current + 1;
+                        deleteRequestRef.current = request;
                         void countBeforeConfirm([scene.id]).then((counted) => {
                           if (
                             !counted ||
-                            pendingDeleteRef.current !== scene.id
+                            deleteRequestRef.current !== request
                           ) {
                             return;
                           }
@@ -218,6 +220,7 @@ export function PhoneSceneNavigator({
           role="alertdialog"
           showClose={false}
           className="max-w-xs"
+          data-blocking-confirm="data-delete"
         >
           <DialogHeader>
             <DialogTitle>

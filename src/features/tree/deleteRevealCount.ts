@@ -47,50 +47,30 @@ export function effectiveRevealSceneId(event: {
   return event.authorRevealSceneId || event.revealSceneId || null;
 }
 
+/**
+ * 削除する ids（配下を含む）の件数を数える。
+ *
+ * 集合は、年表を読み終えた後の今の木から作る（待つ前の木を使わない）。読み終えた時に
+ * 作品が変わっていたら null（その結果では確認を開かず、削除の判断にも使わない）。
+ * 年表が読めない時は unknown。
+ */
 export async function countRevealEvents(
   projectId: string,
   ids: readonly string[],
-  nodes: readonly NodeLike[],
-): Promise<RevealCount> {
-  let events: Awaited<ReturnType<typeof listEvents>>;
+): Promise<RevealCount | null> {
+  let events: Awaited<ReturnType<typeof listEvents>> | null;
   try {
     events = await listEvents(projectId);
   } catch {
-    return { kind: "unknown" };
+    events = null;
   }
-  const deleted = collectDeletedIds(ids, nodes);
+  const state = useTreeStore.getState();
+  if (state.projectId !== projectId) return null;
+  if (events === null) return { kind: "unknown" };
+  const deleted = collectDeletedIds(ids, state.nodes);
   const count = events.filter((event) => {
     const scene = effectiveRevealSceneId(event);
     return scene !== null && deleted.has(scene);
   }).length;
   return { kind: "count", count };
-}
-
-/** 確認の中身の比較に使う、対象の集合（配下を含む）の印と件数。 */
-export interface DeleteSnapshot {
-  /** 削除の対象（配下を含む）の id をソートして並べた印。集合の同一性を比べる。 */
-  readonly key: string;
-  readonly reveal: RevealCount;
-}
-
-/**
- * 対象の集合（配下を含む）と件数を、同じ時点の状態から数える。
- * 確認を開いた時の値と、確定の時に数え直した値を比べるために使う。
- */
-export async function snapshotForDelete(
-  projectId: string,
-  ids: readonly string[],
-  nodes: readonly NodeLike[],
-): Promise<DeleteSnapshot> {
-  const key = [...collectDeletedIds(ids, nodes)].sort().join("\u0000");
-  const reveal = await countRevealEvents(projectId, ids, nodes);
-  return { key, reveal };
-}
-
-/** 今の作品の場面の状態から、削除する ids（配下を含む）の件数を数える。 */
-export function countDeleteRevealForIds(
-  ids: readonly string[],
-): Promise<RevealCount> {
-  const { projectId, nodes } = useTreeStore.getState();
-  return countRevealEvents(projectId, ids, nodes);
 }

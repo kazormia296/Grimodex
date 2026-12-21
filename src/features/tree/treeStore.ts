@@ -1620,7 +1620,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
     }
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
     const stickies = createOwnerStickyMemory(get().projectId);
-    await deleteTreeSubtree(id, {
+    return deleteTreeSubtree(id, {
       guardPending: guardInlineAiPending,
       tryAcquireNavigationAuthority: tryAcquireTreeNavigationAuthority,
       getNodes: () => get().nodes,
@@ -1753,7 +1753,6 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         }),
       deletedLabel: i18next.t("tree.undo.deleted"),
     });
-    return true;
   },
 
   async updateSynopsis(id, synopsis, options) {

@@ -726,3 +726,40 @@ describe("treeStore delete entrance: confirm token and project boundary", () => 
     );
   });
 });
+
+describe("treeStore delete result", () => {
+  it("deleteNode returns true only when the subtree was deleted", async () => {
+    useTreeStore.setState({
+      nodes: [{ ...baseNode, id: "done-scene", nodeType: "scene" as const }],
+    });
+    await expect(
+      useTreeStore.getState().deleteNode("done-scene"),
+    ).resolves.toBe(true);
+  });
+
+  it("deleteNode returns false, and keeps the scene, when the native delete fails", async () => {
+    useTreeStore.setState({
+      nodes: [{ ...baseNode, id: "failed-scene", nodeType: "scene" as const }],
+    });
+    vi.mocked(api.deleteNode).mockRejectedValueOnce(new Error("forced"));
+    await expect(
+      useTreeStore.getState().deleteNode("failed-scene"),
+    ).resolves.toBe(false);
+    expect(useTreeStore.getState().nodes.map((n) => n.id)).toContain(
+      "failed-scene",
+    );
+  });
+
+  it("deleteNodes returns false when one of the deletes fails", async () => {
+    useTreeStore.setState({
+      nodes: [
+        { ...baseNode, id: "many-a", nodeType: "scene" as const },
+        { ...baseNode, id: "many-b", nodeType: "scene" as const },
+      ],
+    });
+    vi.mocked(api.deleteNode).mockRejectedValueOnce(new Error("forced"));
+    await expect(
+      useTreeStore.getState().deleteNodes(["many-a", "many-b"]),
+    ).resolves.toBe(false);
+  });
+});

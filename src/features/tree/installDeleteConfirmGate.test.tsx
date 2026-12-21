@@ -33,11 +33,16 @@ describe("installDeleteConfirmGate (product registration path)", () => {
     });
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
     expect(screen.getByText(/2 件あります/)).toBeInTheDocument();
-    // 確認は一度だけ開く（同じ対象の二度目の要求は、同じ結果を待つ）。
+    // 同じ対象の二度目の要求は、新しい確認を開かず、開いている確認の結果を待つ。
+    const second = requestDeleteConfirm({
+      ids: ["scene-x"],
+      projectId: "proj-install",
+    });
     expect(document.querySelectorAll("[role='dialog']")).toHaveLength(1);
 
     fireEvent.click(screen.getByRole("button", { name: "削除する" }));
     await expect(answer).resolves.toBe(true);
+    await expect(second).resolves.toBe(true);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 

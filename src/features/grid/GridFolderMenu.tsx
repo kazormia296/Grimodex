@@ -144,6 +144,7 @@ export function GridFolderMenu({
       <Dialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <DialogContent
           className="max-w-sm"
+          data-blocking-confirm="data-delete"
           onOpenAutoFocus={(e) => e.preventDefault()}
         >
           <DialogHeader>

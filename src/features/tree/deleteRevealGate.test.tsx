@@ -152,3 +152,69 @@ describe("askDeleteConfirm", () => {
     await expect(answer).resolves.toBe(true);
   });
 });
+
+describe("askDeleteConfirm with a changed project", () => {
+  it("returns false and opens no dialog when the project changes while counting", async () => {
+    let finish: (value: unknown[]) => void = () => {};
+    listEventsMock.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const answer = askDeleteConfirm({
+      ids: [SCENE_A.id],
+      projectId: "proj-gate",
+    });
+    // 数えている間に作品が切り替わった（古い要求）。
+    useTreeStore.setState({ projectId: "proj-other" });
+    finish(reveals(SCENE_A.id));
+    await expect(answer).resolves.toBe(false);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("does not delete when the project changes during the confirm recount", async () => {
+    listEventsMock.mockResolvedValueOnce(reveals(SCENE_A.id));
+    const answer = askDeleteConfirm({
+      ids: [SCENE_A.id],
+      projectId: "proj-gate",
+    });
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+
+    let finish: (value: unknown[]) => void = () => {};
+    listEventsMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "削除する" }));
+    useTreeStore.setState({ projectId: "proj-other" });
+    finish(reveals(SCENE_A.id));
+    await expect(answer).resolves.toBe(false);
+  });
+});
+
+describe("askDeleteConfirm counts from the tree after the events", () => {
+  it("counts a scene that was added while the events were being read", async () => {
+    let finish: (value: unknown[]) => void = () => {};
+    listEventsMock.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const answer = askDeleteConfirm({
+      ids: [SCENE_A.id],
+      projectId: "proj-gate",
+    });
+    useTreeStore.setState({
+      nodes: [
+        SCENE_A,
+        { id: "scene-a-child", parentId: SCENE_A.id, nodeType: "scene" },
+      ] as never,
+    });
+    finish(reveals("scene-a-child"));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByText(/1 件あります/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "削除する" }));
+    await expect(answer).resolves.toBe(true);
+  });
+});

@@ -57,7 +57,7 @@ export function DeleteConfirmDialog({
         if (!open) onCancel();
       }}
     >
-      <DialogContent className="max-w-xs">
+      <DialogContent className="max-w-xs" data-blocking-confirm="data-delete">
         <DialogHeader>
           <DialogTitle>{t("scenes.deleteConfirmTitle")}</DialogTitle>
           <DialogDescription>

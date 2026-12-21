@@ -14,6 +14,7 @@ import {
   countRevealEvents,
   effectiveRevealSceneId,
 } from "./deleteRevealCount";
+import { useTreeStore } from "./treeStore";
 
 describe("deleteConfirmGate", () => {
   beforeEach(() => {
@@ -67,6 +68,7 @@ describe("delete reveal count", () => {
 
   beforeEach(() => {
     listEventsMock.mockReset();
+    useTreeStore.setState({ projectId: "p", nodes: nodes as never });
   });
 
   it("includes the descendants of a deleted folder", () => {
@@ -105,7 +107,7 @@ describe("delete reveal count", () => {
       { id: "e3", authorRevealSceneId: "other", revealSceneId: "folder" },
       { id: "e4", authorRevealSceneId: null, revealSceneId: null },
     ]);
-    await expect(countRevealEvents("p", ["folder"], nodes)).resolves.toEqual({
+    await expect(countRevealEvents("p", ["folder"])).resolves.toEqual({
       kind: "count",
       count: 2,
     });
@@ -113,15 +115,44 @@ describe("delete reveal count", () => {
 
   it("reports zero when no events use the scene", async () => {
     listEventsMock.mockResolvedValue([]);
-    await expect(countRevealEvents("p", ["folder"], nodes)).resolves.toEqual({
+    await expect(countRevealEvents("p", ["folder"])).resolves.toEqual({
       kind: "count",
       count: 0,
     });
   });
 
+  it("counts from the tree read after the events, not the one before the wait", async () => {
+    let finish: (value: unknown[]) => void = () => {};
+    listEventsMock.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const pending = countRevealEvents("p", ["folder"]);
+    // 年表を待っている間に、フォルダの下へ場面が入る。
+    useTreeStore.setState({
+      nodes: [...nodes, { id: "added", parentId: "folder" }] as never,
+    });
+    finish([{ id: "e1", authorRevealSceneId: "added", revealSceneId: null }]);
+    await expect(pending).resolves.toEqual({ kind: "count", count: 1 });
+  });
+
+  it("returns null when the project changes while the events are read", async () => {
+    let finish: (value: unknown[]) => void = () => {};
+    listEventsMock.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const pending = countRevealEvents("p", ["folder"]);
+    useTreeStore.setState({ projectId: "other" });
+    finish([]);
+    await expect(pending).resolves.toBeNull();
+  });
+
   it("reports unknown when the events cannot be read", async () => {
     listEventsMock.mockRejectedValue(new Error("read failed"));
-    await expect(countRevealEvents("p", ["folder"], nodes)).resolves.toEqual({
+    await expect(countRevealEvents("p", ["folder"])).resolves.toEqual({
       kind: "unknown",
     });
   });
