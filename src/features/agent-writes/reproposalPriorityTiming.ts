@@ -1,0 +1,1 @@
+export const REPROPOSAL_PRIORITY_MS = 10_000;
