@@ -1,11 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useGridStore } from "./gridStore";
 import { CONFIRMED_IN_EXISTING_DIALOG } from "@/features/tree/deleteConfirmGate";
-import {
-  countBeforeConfirm,
-  type RevealCount,
-} from "@/features/tree/deleteRevealText";
+import type { RevealCount } from "@/features/tree/deleteRevealText";
+import { useRevealCountRequest } from "./revealCountRequest";
 
 export interface ChapterColumnMenu {
   diveIn: () => void;
@@ -49,25 +47,10 @@ export function useChapterColumnMenu(folderId: string): ChapterColumnMenu {
     useTreeStore.getState().setPendingRenameId(folderId);
   }
 
-  // 数えている間の再要求は無視する（二重に数えない）。閉じた後（取り外し）の応答も捨てる。
-  const countingRef = useRef(false);
-  const requestRef = useRef(0);
-  useEffect(
-    () => () => {
-      requestRef.current += 1;
-    },
-    [],
-  );
-
+  // 件数は画面をまたぐ共有の守りで数える（古い応答では開かない）。
+  const countRequest = useRevealCountRequest();
   function requestDelete() {
-    if (countingRef.current) return;
-    countingRef.current = true;
-    const request = requestRef.current + 1;
-    requestRef.current = request;
-    void countBeforeConfirm([folderId]).then((counted) => {
-      if (requestRef.current !== request) return;
-      countingRef.current = false;
-      if (!counted) return;
+    countRequest([folderId], (counted) => {
       setReveal(counted.reveal);
       setRevealProjectId(counted.projectId);
       setDeleteOpen(true);

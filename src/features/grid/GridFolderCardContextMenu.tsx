@@ -11,10 +11,10 @@ import {
 import { useTreeStore } from "@/features/tree/treeStore";
 import { CONFIRMED_IN_EXISTING_DIALOG } from "@/features/tree/deleteConfirmGate";
 import {
-  countBeforeConfirm,
   revealNotice,
   type RevealCount,
 } from "@/features/tree/deleteRevealText";
+import { useRevealCountRequest } from "./revealCountRequest";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -63,6 +63,7 @@ export function GridFolderCardContextMenu({
   const [reveal, setReveal] = useState<RevealCount | null>(null);
   const [revealProjectId, setRevealProjectId] = useState("");
   const [busy, setBusy] = useState(false);
+  const countRequest = useRevealCountRequest();
 
   const folder = useTreeStore((s) => s.nodes.find((n) => n.id === folderId));
 
@@ -116,9 +117,8 @@ export function GridFolderCardContextMenu({
 
           <ContextMenuItem
             onSelect={() => {
-              // 確認を開く前に、開示場面の件数を数える。
-              void countBeforeConfirm([folderId]).then((counted) => {
-                if (!counted) return;
+              // 確認を開く前に、開示場面の件数を数える（画面をまたぐ共有の守り）。
+              countRequest([folderId], (counted) => {
                 setReveal(counted.reveal);
                 setRevealProjectId(counted.projectId);
                 setDeleteOpen(true);

@@ -763,3 +763,47 @@ describe("treeStore delete result", () => {
     ).resolves.toBe(false);
   });
 });
+
+describe("treeStore deleteNodes over a selection", () => {
+  it("skips an id that went with an earlier item's subtree and deletes the rest", async () => {
+    // 展開した F の配下に S1・S2、その後ろに T。選択は F・S1・S2・T の順。
+    useTreeStore.setState({
+      nodes: [
+        { ...baseNode, id: "F", nodeType: "folder" as const },
+        { ...baseNode, id: "S1", parentId: "F", nodeType: "scene" as const },
+        { ...baseNode, id: "S2", parentId: "F", nodeType: "scene" as const },
+        { ...baseNode, id: "T", nodeType: "scene" as const },
+      ],
+    });
+    await expect(
+      useTreeStore.getState().deleteNodes(["F", "S1", "S2", "T"]),
+    ).resolves.toBe(true);
+    const deleted = vi.mocked(api.deleteNode).mock.calls.map((call) => call[0]);
+    expect(deleted).toEqual(["F", "T"]);
+    expect(useTreeStore.getState().nodes).toEqual([]);
+  });
+
+  it("keeps going after a real failure, and returns false only then", async () => {
+    useTreeStore.setState({
+      nodes: [
+        { ...baseNode, id: "A", nodeType: "scene" as const },
+        { ...baseNode, id: "B", nodeType: "scene" as const },
+        { ...baseNode, id: "C", nodeType: "scene" as const },
+      ],
+    });
+    vi.mocked(api.deleteNode).mockImplementation(async (id: string) => {
+      if (id === "B") throw new Error("forced");
+      return {
+        changeEventUid: "event",
+        maintenanceTransactionId: "transaction",
+        undoJournalId: "journal",
+      };
+    });
+    await expect(
+      useTreeStore.getState().deleteNodes(["A", "B", "C"]),
+    ).resolves.toBe(false);
+    const deleted = vi.mocked(api.deleteNode).mock.calls.map((call) => call[0]);
+    expect(deleted).toEqual(["A", "B", "C"]);
+    expect(useTreeStore.getState().nodes.map((n) => n.id)).toEqual(["B"]);
+  });
+});

@@ -218,3 +218,20 @@ describe("askDeleteConfirm counts from the tree after the events", () => {
     await expect(answer).resolves.toBe(true);
   });
 });
+
+describe("askDeleteConfirm when the count drops to zero", () => {
+  it("resolves true without asking again, as for a scene that no event uses", async () => {
+    listEventsMock.mockResolvedValueOnce(reveals(SCENE_A.id, SCENE_A.id));
+    const answer = askDeleteConfirm({
+      ids: [SCENE_A.id],
+      projectId: "proj-gate",
+    });
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByText(/2 件あります/)).toBeInTheDocument();
+
+    // 確定の時に数え直すと、件数は 0 になっている（開示の印が外れた）。
+    listEventsMock.mockResolvedValueOnce([]);
+    fireEvent.click(screen.getByRole("button", { name: "削除する" }));
+    await expect(answer).resolves.toBe(true);
+  });
+});

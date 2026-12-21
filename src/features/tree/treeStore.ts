@@ -805,9 +805,9 @@ interface TreeState {
     title: string,
     options?: TreeNodeMutationOptions,
   ) => Promise<void>;
-  /** 削除した時は true。確認で取りやめた時や、作品が変わった時は false。 */
+  /** 削除した時は true。取りやめ・作品の変更・永続化の失敗・権限が取れない時は false。 */
   deleteNode: (id: string, options?: DeleteNodeOptions) => Promise<boolean>;
-  /** 削除した時は true。確認で取りやめた時や、作品が変わった時は false。 */
+  /** 削除した時は true。取りやめ・作品の変更・永続化の失敗・権限が取れない時は false。 */
   deleteNodes: (
     ids: readonly string[],
     options?: DeleteNodeOptions,
@@ -1592,14 +1592,18 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       // 確認の間に作品が変わっていたら、確認の結果で別の作品を消さない。
       if (!ok || get().projectId !== startProjectId) return false;
     }
+    let allDone = true;
     for (const id of ids) {
+      // 前の項目の配下として消えた id は、今の木に無ければ飛ばす（もう消えている）。
+      if (!get().nodes.some((node) => node.id === id)) continue;
+      // 本当の失敗の後も次へ進む。全部できた時だけ true を返す。
       const done = await get().deleteNode(id, {
         confirmed: APPROVED_BY_GATE,
         projectId: startProjectId,
       });
-      if (!done) return false;
+      if (!done) allDone = false;
     }
-    return true;
+    return allDone;
   },
 
   async deleteNode(id, options) {

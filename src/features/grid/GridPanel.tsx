@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useIsPresent } from "motion/react";
 import {
   DndContext,
@@ -15,10 +15,10 @@ import { useTranslation } from "react-i18next";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { CONFIRMED_IN_EXISTING_DIALOG } from "@/features/tree/deleteConfirmGate";
 import {
-  countBeforeConfirm,
   revealNotice,
   type RevealCount,
 } from "@/features/tree/deleteRevealText";
+import { useRevealCountRequest } from "./revealCountRequest";
 import { useSceneCodexPinsStore } from "@/features/codex/sceneCodexPinsStore";
 import { useEnsureCodexTypeColors } from "@/features/codex/useEnsureCodexTypeColors";
 import type { SlotPanelProps } from "@/features/layout/layoutTypes";
@@ -129,6 +129,15 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
     reveal: RevealCount | null;
     projectId: string;
   } | null>(null);
+  // 隠れた（別のパネルに切り替わった）か、作品が変わったら、確認を閉じる。
+  // 閉じていない確認の印は、見えないところで Undo などを止め続けるため。
+  const visibleConfirm =
+    deleteConfirm && isActive && deleteConfirm.projectId === projectId
+      ? deleteConfirm
+      : null;
+  useEffect(() => {
+    if (deleteConfirm && visibleConfirm === null) setDeleteConfirm(null);
+  }, [deleteConfirm, visibleConfirm]);
   const panelRef = useRef<HTMLDivElement>(null);
   const dragController = useGridDragController({
     nodes,
@@ -159,7 +168,7 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
     clearSelection,
     selectAll,
     panelRef,
-    deleteConfirmOpen: deleteConfirm !== null,
+    deleteConfirmOpen: visibleConfirm !== null,
   });
 
   // Click outside: clear selection
@@ -176,6 +185,7 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
   }
 
   // Bulk delete handler
+  const countRequest = useRevealCountRequest();
   const handleDeleteScenes = useCallback(
     (ids: string[]) => {
       const charCounts = useTreeStore.getState().charCounts;
@@ -185,15 +195,12 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
       });
       if (anyHasContent) {
         // 既存の確認を開く前に、開示場面の件数を数える。
-        void countBeforeConfirm(ids).then((counted) => {
-          // 数えている間に作品が変わっていたら、古い結果で確認を開かない。
-          if (counted) {
-            setDeleteConfirm({
-              ids,
-              reveal: counted.reveal,
-              projectId: counted.projectId,
-            });
-          }
+        countRequest(ids, (counted) => {
+          setDeleteConfirm({
+            ids,
+            reveal: counted.reveal,
+            projectId: counted.projectId,
+          });
         });
       } else {
         // 件数の確認はゲートで決める（件数 0 なら確認なし）。
@@ -203,7 +210,7 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
         });
       }
     },
-    [nodeById, clearSelection, deleteNodes],
+    [nodeById, clearSelection, deleteNodes, countRequest],
   );
 
   const sensors = useSensors(
@@ -359,7 +366,7 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
           displayedScenes={allDisplayedScenes}
         />
 
-        {deleteConfirm && (
+        {visibleConfirm && (
           <div
             className="absolute inset-0 z-50 flex items-center justify-center bg-background/80"
             data-blocking-confirm="data-delete"
@@ -372,10 +379,10 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
                 {t(
                   "scenes.deleteConfirmBody",
                   "{{count}}件のシーンに本文またはsynopsisがあります。削除してもよいですか？",
-                  { count: deleteConfirm.ids.length },
+                  { count: visibleConfirm.ids.length },
                 )}
-                {revealNotice(deleteConfirm.reveal, t)
-                  ? ` ${revealNotice(deleteConfirm.reveal, t)}`
+                {revealNotice(visibleConfirm.reveal, t)
+                  ? ` ${revealNotice(visibleConfirm.reveal, t)}`
                   : null}
               </p>
               <div className="flex gap-2 justify-end">
@@ -390,13 +397,13 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
                   type="button"
                   className="rounded px-3 py-1 text-xs bg-destructive text-destructive-foreground hover:bg-destructive/90"
                   onClick={() => {
-                    const ids = deleteConfirm.ids;
+                    const ids = visibleConfirm.ids;
                     setDeleteConfirm(null);
                     // 件数の行を見せた確認の確定。ゲートは通さない（確認は 1 回）。
-                    // 削除できた時だけ選択を外す（取りやめ・失敗では選択を残す）。
+                    // 削除できた時だけ選択を外す（失敗では選択を残す）。
                     void deleteNodes(ids, {
                       confirmed: CONFIRMED_IN_EXISTING_DIALOG,
-                      projectId: deleteConfirm.projectId,
+                      projectId: visibleConfirm.projectId,
                     }).then((done) => {
                       if (done) clearSelection();
                     });

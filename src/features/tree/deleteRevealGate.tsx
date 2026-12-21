@@ -4,7 +4,7 @@
  * 件数を数え、開示場面にしている出来事が無ければ確認なしで続ける。1 件以上、または件数が読めない時だけ
  * 確認を出す。確認は既存の確認とは別の root で描く（起動時の graph を増やさない）。
  *
- * 確定の時に、対象の集合（配下を含む）と件数を数え直す。開いた時の値と違えば削除せず、確認の中身を
+ * 確定の時に、件数を数え直す。開いた時の値と違えば削除せず、確認の中身を
  * 新しい値に更新する（利用者がもう一度確定する）。
  */
 import { Component, useState, type ReactNode } from "react";
@@ -110,14 +110,15 @@ function RevealConfirm({
     if (checking) return;
     setChecking(true);
     try {
-      // 確定の時に、対象と件数を数え直す。違えば削除せず、中身を新しい値にする。
+      // 確定の時に、件数を数え直す。違えば削除せず、中身を新しい値にする。
       const now = await countRevealEvents(request.projectId, request.ids);
       // 作品が変わっていたら、この確認では消さない。
       if (now === null) {
         onResult(false);
         return;
       }
-      if (sameReveal(now, shown)) {
+      // 件数が 0 になったら、確認なしの規則（0 件は確認しない）と同じく削除に進む。
+      if (sameReveal(now, shown) || (now.kind === "count" && now.count === 0)) {
         onResult(true);
         return;
       }

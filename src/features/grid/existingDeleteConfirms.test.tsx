@@ -134,46 +134,38 @@ describe("existing confirms carry the blocking mark and handle stale counts", ()
     ).not.toBeNull();
   });
 
-  it("counts once while a count is in progress (a second request is ignored)", async () => {
-    let finish: (value: unknown[]) => void = () => {};
-    listEventsMock.mockReturnValue(
-      new Promise((resolve) => {
-        finish = resolve;
-      }),
-    );
+  it("a later request replaces an earlier one: the earlier late answer does not open the dialog", async () => {
+    let finishFirst: (value: unknown[]) => void = () => {};
+    listEventsMock
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishFirst = resolve;
+        }),
+      )
+      .mockResolvedValueOnce([
+        { id: "e2", authorRevealSceneId: "scene-1", revealSceneId: null },
+      ]);
     const { result } = renderHook(() => useChapterColumnMenu("folder-1"));
     act(() => {
       result.current.requestDelete();
-      result.current.requestDelete();
     });
-    // 件数は遅延の読込の後に数える。二度目の要求は数えを増やさない。
     await waitFor(() => expect(listEventsMock).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      finish([]);
-    });
-    await waitFor(() => expect(result.current.deleteOpen).toBe(true));
-  });
-
-  it("opens no dialog when the chapter menu unmounts during the count", async () => {
-    let finish: (value: unknown[]) => void = () => {};
-    listEventsMock.mockReturnValue(
-      new Promise((resolve) => {
-        finish = resolve;
-      }),
-    );
-    const { result, unmount } = renderHook(() =>
-      useChapterColumnMenu("folder-1"),
-    );
     act(() => {
       result.current.requestDelete();
     });
-    unmount();
+    await waitFor(() => expect(result.current.deleteOpen).toBe(true));
+    expect(result.current.reveal).toEqual({ kind: "count", count: 1 });
+
+    // 一度目の古い応答（件数 3）は、後から届いても反映しない。
     await act(async () => {
-      finish([
+      finishFirst([
         { id: "e1", authorRevealSceneId: "scene-1", revealSceneId: null },
+        { id: "e3", authorRevealSceneId: "scene-1", revealSceneId: null },
+        { id: "e4", authorRevealSceneId: "scene-1", revealSceneId: null },
       ]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(result.current.deleteOpen).toBe(false);
+    expect(result.current.reveal).toEqual({ kind: "count", count: 1 });
   });
 
   it("countBeforeConfirm gives null when the project changes while counting", async () => {
