@@ -130,7 +130,7 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
     projectId: string;
   } | null>(null);
   // 隠れた（別のパネルに切り替わった）か、作品が変わったら、確認を閉じる。
-  // 閉じていない確認の印は、見えないところで Undo などを止め続けるため。
+  // 確認が見えている間だけ、印を DOM に置く。
   const visibleConfirm =
     deleteConfirm && isActive && deleteConfirm.projectId === projectId
       ? deleteConfirm

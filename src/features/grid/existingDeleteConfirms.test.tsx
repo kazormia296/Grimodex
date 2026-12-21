@@ -103,7 +103,7 @@ describe("existing chapter column confirm (useChapterColumnMenu + ChapterColumnD
 });
 
 describe("existing confirms carry the blocking mark and handle stale counts", () => {
-  it("marks the sidebar and chapter confirms as blocking while open", () => {
+  it("marks the sidebar confirm as blocking while open", () => {
     render(
       <DeleteConfirmDialog
         ids={["scene-1"]}

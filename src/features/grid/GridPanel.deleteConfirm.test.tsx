@@ -285,3 +285,17 @@ describe("GridPanel delete confirm and a stale count", () => {
     expect(screen.queryByText(/1 件あります/)).toBeNull();
   });
 });
+
+describe("GridPanel delete confirm after the panel is shown again", () => {
+  it("stays closed, with no blocking mark, when the panel is hidden and shown again", async () => {
+    const { rerender } = render(<GridPanel isActive />);
+    fireEvent.click(screen.getByRole("button", { name: "選択の削除" }));
+    await screen.findByText("削除の確認");
+
+    rerender(<GridPanel isActive={false} />);
+    rerender(<GridPanel isActive />);
+    expect(screen.queryByText("削除の確認")).toBeNull();
+    expect(document.querySelector("[data-blocking-confirm]")).toBeNull();
+    expect(deleteNodesSpy).not.toHaveBeenCalled();
+  });
+});

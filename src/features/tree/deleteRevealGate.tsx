@@ -5,7 +5,8 @@
  * 確認を出す。確認は既存の確認とは別の root で描く（起動時の graph を増やさない）。
  *
  * 確定の時に、件数を数え直す。開いた時の値と違えば削除せず、確認の中身を
- * 新しい値に更新する（利用者がもう一度確定する）。
+ * 新しい値に更新する（利用者がもう一度確定する）。件数が 0 になった時は、確認なしの規則と同じく
+ * 削除に進む（この例外だけ、確定の時に確認を閉じる）。
  */
 import { Component, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
