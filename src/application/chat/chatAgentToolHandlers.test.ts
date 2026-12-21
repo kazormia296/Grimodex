@@ -1,6 +1,15 @@
 import { DrizzleQueryError } from "drizzle-orm/errors";
 import i18next from "i18next";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { ensureTokenizer } from "@/features/chat/contextBuilder";
 import type { ToolResult } from "@/features/chat/agent/agentTypes";
 import type { ChatIrUsedIds } from "@/features/chat/agent/chatTurnToolScope";
 import { formatAgentLoopToolResult } from "@/features/chat/agent/agentLoopResume";
@@ -90,6 +99,11 @@ function result(name: string, toolCallId: string): ToolResult {
 }
 
 describe("createChatResearchSubagentHandler", () => {
+  // 最初の試験で tokenizer の初期化（動的 import と WASM の読込み）が走り、5 秒の既定の時限を超えることがある。
+  // 初期化を試験の計時の外（beforeAll）で済ませる。失敗しても既存の経路（ヒューリスティック）に戻る。
+  beforeAll(async () => {
+    await ensureTokenizer();
+  }, 30_000);
   type Options = Parameters<typeof createChatResearchSubagentHandler>[0];
   function setup(sceneOrigin?: Options["research"]["sceneOrigin"]) {
     const send = vi.fn<Options["sendAgentMessage"]>().mockResolvedValue({
