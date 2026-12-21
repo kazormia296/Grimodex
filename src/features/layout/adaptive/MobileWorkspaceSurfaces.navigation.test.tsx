@@ -251,9 +251,10 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       ),
     );
     await waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
-    expect(deleteNodes).toHaveBeenCalledWith(["scene-1"], {
-      confirmed: CONFIRMED_IN_EXISTING_DIALOG,
-    });
+    expect(deleteNodes).toHaveBeenCalledWith(
+      ["scene-1"],
+      expect.objectContaining({ confirmed: CONFIRMED_IN_EXISTING_DIALOG }),
+    );
   });
 
   it("creates a phone scene with history but without desktop rename/reveal intent", async () => {

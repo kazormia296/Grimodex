@@ -66,6 +66,27 @@ export async function countRevealEvents(
   return { kind: "count", count };
 }
 
+/** 確認の中身の比較に使う、対象の集合（配下を含む）の印と件数。 */
+export interface DeleteSnapshot {
+  /** 削除の対象（配下を含む）の id をソートして並べた印。集合の同一性を比べる。 */
+  readonly key: string;
+  readonly reveal: RevealCount;
+}
+
+/**
+ * 対象の集合（配下を含む）と件数を、同じ時点の状態から数える。
+ * 確認を開いた時の値と、確定の時に数え直した値を比べるために使う。
+ */
+export async function snapshotForDelete(
+  projectId: string,
+  ids: readonly string[],
+  nodes: readonly NodeLike[],
+): Promise<DeleteSnapshot> {
+  const key = [...collectDeletedIds(ids, nodes)].sort().join("\u0000");
+  const reveal = await countRevealEvents(projectId, ids, nodes);
+  return { key, reveal };
+}
+
 /** 今の作品の場面の状態から、削除する ids（配下を含む）の件数を数える。 */
 export function countDeleteRevealForIds(
   ids: readonly string[],

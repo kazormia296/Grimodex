@@ -41,6 +41,7 @@ describe("PhoneSceneNavigator mobile actions", () => {
       "s1",
       "delete",
       CONFIRMED_IN_EXISTING_DIALOG,
+      expect.any(String),
     );
   });
 });

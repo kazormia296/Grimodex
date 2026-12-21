@@ -1,11 +1,19 @@
 import { useState } from "react";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useGridStore } from "./gridStore";
+import { CONFIRMED_IN_EXISTING_DIALOG } from "@/features/tree/deleteConfirmGate";
+import {
+  countBeforeConfirm,
+  type RevealCount,
+} from "@/features/tree/deleteRevealText";
 
 export interface ChapterColumnMenu {
   diveIn: () => void;
   addScene: () => Promise<void>;
   requestRename: () => void;
+  /** 確認を開く前に、開示場面の件数を数えてから開く。 */
+  requestDelete: () => void;
+  reveal: RevealCount | null;
   commitDelete: () => Promise<void>;
   deleteOpen: boolean;
   setDeleteOpen: (open: boolean) => void;
@@ -21,6 +29,8 @@ export interface ChapterColumnMenu {
 export function useChapterColumnMenu(folderId: string): ChapterColumnMenu {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [reveal, setReveal] = useState<RevealCount | null>(null);
+  const [revealProjectId, setRevealProjectId] = useState("");
 
   const folder = useTreeStore((s) => s.nodes.find((n) => n.id === folderId));
   const projectId = useTreeStore((s) => s.projectId);
@@ -39,11 +49,24 @@ export function useChapterColumnMenu(folderId: string): ChapterColumnMenu {
     useTreeStore.getState().setPendingRenameId(folderId);
   }
 
+  function requestDelete() {
+    void countBeforeConfirm([folderId]).then((counted) => {
+      if (!counted) return;
+      setReveal(counted.reveal);
+      setRevealProjectId(counted.projectId);
+      setDeleteOpen(true);
+    });
+  }
+
   async function commitDelete() {
     if (busy) return;
     setBusy(true);
     try {
-      await useTreeStore.getState().deleteNode(folderId);
+      // 件数の行を見せた確認の確定。ゲートは通さない（確認は 1 回）。
+      await useTreeStore.getState().deleteNodes([folderId], {
+        confirmed: CONFIRMED_IN_EXISTING_DIALOG,
+        projectId: revealProjectId,
+      });
       setDeleteOpen(false);
     } finally {
       setBusy(false);
@@ -54,6 +77,8 @@ export function useChapterColumnMenu(folderId: string): ChapterColumnMenu {
     diveIn,
     addScene,
     requestRename,
+    requestDelete,
+    reveal,
     commitDelete,
     deleteOpen,
     setDeleteOpen,

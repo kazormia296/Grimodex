@@ -195,6 +195,7 @@ export function ScenesPanel() {
   const [deleteConfirm, setDeleteConfirm] = useState<{
     ids: string[];
     reveal: RevealCount | null;
+    projectId: string;
   } | null>(null);
   // 件数を数えている間は、二度目の削除の操作を受けない（連打で二重に開かない）。
   const countingRef = useRef(false);
@@ -296,7 +297,16 @@ export function ScenesPanel() {
         if (countingRef.current) return;
         countingRef.current = true;
         void countBeforeConfirm(ids)
-          .then((reveal) => setDeleteConfirm({ ids, reveal }))
+          .then((counted) => {
+            // 数えている間に作品が変わっていたら、古い結果で確認を開かない。
+            if (counted) {
+              setDeleteConfirm({
+                ids,
+                reveal: counted.reveal,
+                projectId: counted.projectId,
+              });
+            }
+          })
           .finally(() => {
             countingRef.current = false;
           });
@@ -486,6 +496,7 @@ export function ScenesPanel() {
             <DeleteConfirmDialog
               ids={deleteConfirm.ids}
               reveal={deleteConfirm.reveal}
+              projectId={deleteConfirm.projectId}
               childMap={childMap}
               nodeMap={nodeMap}
               onCancel={() => setDeleteConfirm(null)}

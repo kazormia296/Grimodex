@@ -19,6 +19,11 @@ export type DeleteConfirmToken =
 
 export interface DeleteNodeOptions {
   readonly confirmed?: DeleteConfirmToken;
+  /**
+   * 印つきの確認を開いた時の作品。今の作品と違えば消さない（確認の間に作品が変わった場合）。
+   * 内部の呼出し（APPROVED_BY_GATE）では、確認の時の作品を渡す。
+   */
+  readonly projectId?: string;
 }
 
 export interface DeleteConfirmRequest {
@@ -57,9 +62,12 @@ export function requestDeleteConfirm(
   const existing = pending.get(key);
   if (existing) return existing;
   const gate = registered;
-  const result = gate(request).finally(() => {
-    pending.delete(key);
-  });
+  // 同期の例外も拒否に変え、保留の印は結果（成功・失敗のどちらでも）の後に必ず外す。
+  const result = Promise.resolve()
+    .then(() => gate(request))
+    .finally(() => {
+      pending.delete(key);
+    });
   pending.set(key, result);
   return result;
 }

@@ -6,7 +6,10 @@ import {
   treeStickyKeys,
 } from "@/features/editor/stickies/ownerStickyMemory";
 import { useTreeStore } from "./treeStore";
-import { registerDeleteConfirmGate } from "./deleteConfirmGate";
+import {
+  CONFIRMED_IN_EXISTING_DIALOG,
+  registerDeleteConfirmGate,
+} from "./deleteConfirmGate";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import {
   __resetChatNavigationGuardForTests,
@@ -647,5 +650,79 @@ describe("treeStore delete confirm gate refusal", () => {
 
     expect(gate).toHaveBeenCalledTimes(1);
     expect(api.deleteNode).not.toHaveBeenCalled();
+  });
+});
+
+describe("treeStore delete entrance: confirm token and project boundary", () => {
+  it("a confirmed call does not ask the gate again", async () => {
+    const gate = vi.fn(async () => false);
+    registerDeleteConfirmGate(gate);
+    const scene = {
+      ...baseNode,
+      id: "token-scene",
+      nodeType: "scene" as const,
+    };
+    useTreeStore.setState({ nodes: [scene], scenes: [scene] });
+
+    await expect(
+      useTreeStore.getState().deleteNodes([scene.id], {
+        confirmed: CONFIRMED_IN_EXISTING_DIALOG,
+        projectId: "proj-1",
+      }),
+    ).resolves.toBe(true);
+
+    expect(gate).not.toHaveBeenCalled();
+    expect(api.deleteNode).toHaveBeenCalledTimes(1);
+  });
+
+  it("a confirmed call from another project deletes nothing", async () => {
+    const scene = {
+      ...baseNode,
+      id: "other-project-scene",
+      nodeType: "scene" as const,
+    };
+    useTreeStore.setState({ nodes: [scene], scenes: [scene] });
+
+    await expect(
+      useTreeStore.getState().deleteNodes([scene.id], {
+        confirmed: CONFIRMED_IN_EXISTING_DIALOG,
+        projectId: "proj-before-switch",
+      }),
+    ).resolves.toBe(false);
+
+    expect(api.deleteNode).not.toHaveBeenCalled();
+  });
+
+  it("deletes nothing when the project changes while the gate is open", async () => {
+    registerDeleteConfirmGate(async () => {
+      // 確認の間に、利用者が別の作品へ切り替えた。
+      useTreeStore.setState({ projectId: "proj-switched" });
+      return true;
+    });
+    const scene = {
+      ...baseNode,
+      id: "switch-scene",
+      nodeType: "scene" as const,
+    };
+    useTreeStore.setState({ nodes: [scene], scenes: [scene] });
+
+    await expect(useTreeStore.getState().deleteNode(scene.id)).resolves.toBe(
+      false,
+    );
+
+    expect(api.deleteNode).not.toHaveBeenCalled();
+  });
+
+  it("returns true when the node was deleted", async () => {
+    const scene = {
+      ...baseNode,
+      id: "returns-true",
+      nodeType: "scene" as const,
+    };
+    useTreeStore.setState({ nodes: [scene], scenes: [scene] });
+
+    await expect(useTreeStore.getState().deleteNode(scene.id)).resolves.toBe(
+      true,
+    );
   });
 });

@@ -233,6 +233,7 @@ function ConnectedSceneSurface() {
     sceneId: string,
     action: PhoneSceneAction,
     confirmed?: DeleteConfirmToken,
+    projectId?: string,
   ): void => {
     const scene = nodes.find((node) => node.id === sceneId);
     if (!scene) return;
@@ -242,7 +243,7 @@ function ConnectedSceneSurface() {
     const index = siblings.findIndex((node) => node.id === sceneId);
     if (action === "delete") {
       // 確認は場面の操作の確認ダイアログで済んでいる（その確定の印を渡す）。
-      runPhoneSceneMutation(deleteNodes([sceneId], { confirmed }));
+      runPhoneSceneMutation(deleteNodes([sceneId], { confirmed, projectId }));
       return;
     }
     if (action === "move-up" && index > 0) {

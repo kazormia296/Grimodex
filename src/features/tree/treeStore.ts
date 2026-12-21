@@ -805,11 +805,13 @@ interface TreeState {
     title: string,
     options?: TreeNodeMutationOptions,
   ) => Promise<void>;
-  deleteNode: (id: string, options?: DeleteNodeOptions) => Promise<void>;
+  /** 削除した時は true。確認で取りやめた時や、作品が変わった時は false。 */
+  deleteNode: (id: string, options?: DeleteNodeOptions) => Promise<boolean>;
+  /** 削除した時は true。確認で取りやめた時や、作品が変わった時は false。 */
   deleteNodes: (
     ids: readonly string[],
     options?: DeleteNodeOptions,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   updateSynopsis: (
     id: string,
     synopsis: string,
@@ -1577,26 +1579,44 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
 
   async deleteNodes(ids, options) {
     // 対象の集合に 1 回だけ確認する（個々の削除で確認を重ねない）。
-    if (!options?.confirmed) {
-      const ok = await requestDeleteConfirm({
-        ids,
-        projectId: get().projectId,
-      });
-      if (!ok) return;
+    const startProjectId = get().projectId;
+    if (options?.confirmed) {
+      // 件数の行を見せた確認の確定。開いた時の作品と今の作品が違えば消さない。
+      if (
+        options.projectId !== undefined &&
+        options.projectId !== startProjectId
+      )
+        return false;
+    } else {
+      const ok = await requestDeleteConfirm({ ids, projectId: startProjectId });
+      // 確認の間に作品が変わっていたら、確認の結果で別の作品を消さない。
+      if (!ok || get().projectId !== startProjectId) return false;
     }
     for (const id of ids) {
-      await get().deleteNode(id, { confirmed: APPROVED_BY_GATE });
+      const done = await get().deleteNode(id, {
+        confirmed: APPROVED_BY_GATE,
+        projectId: startProjectId,
+      });
+      if (!done) return false;
     }
+    return true;
   },
 
   async deleteNode(id, options) {
     // 利用者の削除の入口。確認済みの印が無ければ、ゲートで件数を確かめてから消す。
-    if (!options?.confirmed) {
+    if (options?.confirmed) {
+      if (
+        options.projectId !== undefined &&
+        options.projectId !== get().projectId
+      )
+        return false;
+    } else {
+      const startProjectId = get().projectId;
       const ok = await requestDeleteConfirm({
         ids: [id],
-        projectId: get().projectId,
+        projectId: startProjectId,
       });
-      if (!ok) return;
+      if (!ok || get().projectId !== startProjectId) return false;
     }
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
     const stickies = createOwnerStickyMemory(get().projectId);
@@ -1733,6 +1753,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         }),
       deletedLabel: i18next.t("tree.undo.deleted"),
     });
+    return true;
   },
 
   async updateSynopsis(id, synopsis, options) {

@@ -56,6 +56,7 @@ export function GridFolderMenu({
   const { t } = useTranslation();
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [reveal, setReveal] = useState<RevealCount | null>(null);
+  const [revealProjectId, setRevealProjectId] = useState("");
   const [busy, setBusy] = useState(false);
 
   const folder = useTreeStore((s) => s.nodes.find((n) => n.id === folderId));
@@ -69,9 +70,10 @@ export function GridFolderMenu({
     setBusy(true);
     try {
       // 件数の行を見せた確認の確定。ゲートは通さない（確認は 1 回）。
-      await useTreeStore
-        .getState()
-        .deleteNodes([folderId], { confirmed: CONFIRMED_IN_EXISTING_DIALOG });
+      await useTreeStore.getState().deleteNodes([folderId], {
+        confirmed: CONFIRMED_IN_EXISTING_DIALOG,
+        projectId: revealProjectId,
+      });
       setDeleteOpen(false);
     } finally {
       setBusy(false);
@@ -125,7 +127,9 @@ export function GridFolderMenu({
             onSelect={() => {
               // 確認を開く前に、開示場面の件数を数える。
               void countBeforeConfirm([folderId]).then((counted) => {
-                setReveal(counted);
+                if (!counted) return;
+                setReveal(counted.reveal);
+                setRevealProjectId(counted.projectId);
                 setDeleteOpen(true);
               });
             }}

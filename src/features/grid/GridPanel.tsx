@@ -127,6 +127,7 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
   const [deleteConfirm, setDeleteConfirm] = useState<{
     ids: string[];
     reveal: RevealCount | null;
+    projectId: string;
   } | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const dragController = useGridDragController({
@@ -184,13 +185,22 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
       });
       if (anyHasContent) {
         // 既存の確認を開く前に、開示場面の件数を数える。
-        void countBeforeConfirm(ids).then((reveal) =>
-          setDeleteConfirm({ ids, reveal }),
-        );
+        void countBeforeConfirm(ids).then((counted) => {
+          // 数えている間に作品が変わっていたら、古い結果で確認を開かない。
+          if (counted) {
+            setDeleteConfirm({
+              ids,
+              reveal: counted.reveal,
+              projectId: counted.projectId,
+            });
+          }
+        });
       } else {
         // 件数の確認はゲートで決める（件数 0 なら確認なし）。
-        clearSelection();
-        void deleteNodes(ids);
+        // 取りやめた時（確認のキャンセル）は選択を外さない。
+        void deleteNodes(ids).then((done) => {
+          if (done) clearSelection();
+        });
       }
     },
     [nodeById, clearSelection, deleteNodes],
@@ -383,6 +393,7 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
                     // 件数の行を見せた確認の確定。ゲートは通さない（確認は 1 回）。
                     void deleteNodes(ids, {
                       confirmed: CONFIRMED_IN_EXISTING_DIALOG,
+                      projectId: deleteConfirm.projectId,
                     });
                   }}
                 >

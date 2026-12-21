@@ -48,6 +48,8 @@ describe("deleteConfirmGate", () => {
     registerDeleteConfirmGate(gate);
     const first = requestDeleteConfirm({ ids: ["b", "a"], projectId: "p" });
     const second = requestDeleteConfirm({ ids: ["a", "b"], projectId: "p" });
+    // 受付の後で、ゲートは一度だけ呼ばれる（同期の例外も拒否に変えるため、一度待つ）。
+    await Promise.resolve();
     expect(gate).toHaveBeenCalledTimes(1);
     answer(true);
     await expect(first).resolves.toBe(true);
@@ -122,5 +124,38 @@ describe("delete reveal count", () => {
     await expect(countRevealEvents("p", ["folder"], nodes)).resolves.toEqual({
       kind: "unknown",
     });
+  });
+});
+
+describe("deleteConfirmGate pending cleanup", () => {
+  it("clears the pending key after the gate throws, so the next request opens a new dialog", async () => {
+    const throwing = vi.fn(() => {
+      throw new Error("render failed");
+    });
+    registerDeleteConfirmGate(throwing);
+    await expect(
+      requestDeleteConfirm({ ids: ["p1"], projectId: "p" }),
+    ).rejects.toThrow("render failed");
+
+    const next = vi.fn(async () => true);
+    registerDeleteConfirmGate(next);
+    await expect(
+      requestDeleteConfirm({ ids: ["p1"], projectId: "p" }),
+    ).resolves.toBe(true);
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears the pending key after a rejected gate result", async () => {
+    registerDeleteConfirmGate(async () => {
+      throw new Error("dialog failed");
+    });
+    await expect(
+      requestDeleteConfirm({ ids: ["p2"], projectId: "p" }),
+    ).rejects.toThrow("dialog failed");
+
+    registerDeleteConfirmGate(async () => false);
+    await expect(
+      requestDeleteConfirm({ ids: ["p2"], projectId: "p" }),
+    ).resolves.toBe(false);
   });
 });

@@ -21,6 +21,8 @@ interface DeleteConfirmDialogProps {
   onConfirm: () => void;
   /** 開示場面にしている出来事の件数（確認を開く前に数えたもの）。無ければ行を出さない。 */
   reveal?: RevealCount | null;
+  /** 確認を開いた時の作品。確定の時に今の作品と違えば消さない。 */
+  projectId: string;
 }
 
 /** Modal shown when deleting non-empty nodes (or folders containing them).
@@ -32,6 +34,7 @@ export function DeleteConfirmDialog({
   onCancel,
   onConfirm,
   reveal,
+  projectId,
 }: DeleteConfirmDialogProps) {
   const { t } = useTranslation();
   const charCounts = useTreeStore((s) => s.charCounts);
@@ -75,7 +78,10 @@ export function DeleteConfirmDialog({
               // 件数の行を見せた確認の確定。ゲートは通さない（確認は 1 回）。
               useTreeStore
                 .getState()
-                .deleteNodes(ids, { confirmed: CONFIRMED_IN_EXISTING_DIALOG })
+                .deleteNodes(ids, {
+                  confirmed: CONFIRMED_IN_EXISTING_DIALOG,
+                  projectId,
+                })
                 .catch(() => {});
               onConfirm();
             }}

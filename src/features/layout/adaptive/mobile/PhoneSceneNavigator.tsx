@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Dialog,
@@ -37,6 +37,7 @@ interface Props {
     sceneId: string,
     action: PhoneSceneAction,
     confirmed?: DeleteConfirmToken,
+    projectId?: string,
   ) => void;
   active?: boolean;
 }
@@ -55,6 +56,9 @@ export function PhoneSceneNavigator({
   const [menuSceneId, setMenuSceneId] = useState<string | null>(null);
   const [deleteSceneId, setDeleteSceneId] = useState<string | null>(null);
   const [deleteReveal, setDeleteReveal] = useState<RevealCount | null>(null);
+  const [deleteProjectId, setDeleteProjectId] = useState("");
+  // 件数を数えている対象。数えている間に別の場面を選んだら、古い結果で開かない。
+  const pendingDeleteRef = useRef<string | null>(null);
   const filtered = useMemo(() => {
     const normalized = query.trim().toLocaleLowerCase();
     return normalized
@@ -72,6 +76,7 @@ export function PhoneSceneNavigator({
     setCreateMenuOpen(false);
     setMenuSceneId(null);
     setDeleteSceneId(null);
+    pendingDeleteRef.current = null;
   }, [active]);
 
   return (
@@ -177,8 +182,16 @@ export function PhoneSceneNavigator({
                     onClick={() => {
                       if (action === "delete") {
                         // 確認を開く前に、開示場面の件数を数える。
+                        pendingDeleteRef.current = scene.id;
                         void countBeforeConfirm([scene.id]).then((counted) => {
-                          setDeleteReveal(counted);
+                          if (
+                            !counted ||
+                            pendingDeleteRef.current !== scene.id
+                          ) {
+                            return;
+                          }
+                          setDeleteReveal(counted.reveal);
+                          setDeleteProjectId(counted.projectId);
                           setDeleteSceneId(scene.id);
                         });
                       } else {
@@ -246,6 +259,7 @@ export function PhoneSceneNavigator({
                     deleteScene.id,
                     "delete",
                     CONFIRMED_IN_EXISTING_DIALOG,
+                    deleteProjectId,
                   );
                 }
                 setDeleteSceneId(null);
