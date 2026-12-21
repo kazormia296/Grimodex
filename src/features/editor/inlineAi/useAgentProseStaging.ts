@@ -361,12 +361,13 @@ export function useAgentProseStaging(
       );
       const current = pane.current;
       const notice = state.receiver?.notice(current, state.resurfaceNonce);
-      const latest = current.latest;
+      const latestAtNotice = current.latest;
       if (notice !== false)
         surface(
           () =>
             cancelled ||
-            (latest !== undefined && latest !== current.latest) ||
+            (latestAtNotice !== undefined &&
+              latestAtNotice !== current.latest) ||
             !isCurrentMutationAuthority(authority),
           notice,
         );

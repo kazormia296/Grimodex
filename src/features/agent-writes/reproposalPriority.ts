@@ -269,7 +269,7 @@ export function acquireReproposalPriority(
     if (owner || !sameScope(scope, currentScope(pane))) return;
     owner = pane;
     pane.awaiting = hold;
-    pane.latest = state().resurfaceNonce;
+    pane.latest ??= state().resurfaceNonce;
     pane.late?.clear();
     const loaded = pane.projection?.documentKeyRef?.current;
     if (loaded && scope.documentKey !== encodeDocumentKey(key)) {
