@@ -98,7 +98,9 @@ vi.mock("../useEditorPaneSave", async (original) => {
           return result.then(async (prepared) => {
             waiting.settled.release();
             await waiting.reply.promise;
-            return prepared;
+            if (waiting.outcome === "reject")
+              throw new Error("保存の応答を拒否");
+            return waiting.outcome ?? prepared;
           });
         },
       };
@@ -137,6 +139,7 @@ let saveWait:
       settled: ReturnType<typeof gate>;
       reply: ReturnType<typeof gate>;
       holdAtPrepare?: string;
+      outcome?: "failed" | "deferred" | "reject";
     }
   | undefined;
 
@@ -591,6 +594,63 @@ it.each([
       waiting.reply.release();
       readReply.release();
       unsubscribe();
+    }
+  },
+);
+
+it.each([
+  { outcome: "failed", reason: "save-failed", redisplay: false },
+  { outcome: "deferred", reason: "normal-save", redisplay: true },
+  { outcome: "reject", reason: "save-failed", redisplay: false },
+] as const)(
+  "非同期の保存応答が $outcome なら保持を一度解除し、通常生成を始めない",
+  async ({ outcome, reason, redisplay }) => {
+    const pane = await acceptProposal();
+    prepareSaveCalled.mockClear();
+    const waiting = { settled: gate(), reply: gate(), outcome };
+    saveWait = waiting;
+    const readReply = gate();
+    const preview = redisplay ? nextProposal : null;
+    load
+      .mockImplementationOnce(async () => {
+        await readReply.promise;
+        return preview;
+      })
+      .mockResolvedValueOnce(preview);
+    const shown: (string | null)[] = [];
+    const stopWatchingDisplay = useInlineAiStore.subscribe((next, previous) => {
+      if (next.status === "diffShown" && previous.status !== "diffShown") {
+        shown.push(next.stagingId);
+      }
+    });
+    let releases = 0;
+    const stopWatchingHold = store.subscribe((next, previous) => {
+      if (previous.reproposalHold && !next.reproposalHold) {
+        releases++;
+        readReply.release();
+      }
+    });
+    try {
+      await keyStart(pane.editor);
+      await pane.requested.promise;
+      await act(async () => pane.reply.release());
+      await waiting.settled.promise;
+      expect(state().reproposalHold?.stagingId).toBe(nextProposal.stagingId);
+      await act(async () => waiting.reply.release());
+
+      await waitFor(() => expect(state().lastReleaseReason).toBe(reason));
+      if (redisplay)
+        await waitFor(() => expect(shown).toEqual([nextProposal.stagingId]));
+      else expect(shown).toEqual([]);
+      expect(releases).toBe(1);
+      expect(prepareSaveCalled).toHaveBeenCalledOnce();
+      expect(generateInlineAi).not.toHaveBeenCalled();
+    } finally {
+      pane.reply.release();
+      waiting.reply.release();
+      readReply.release();
+      stopWatchingDisplay();
+      stopWatchingHold();
     }
   },
 );
