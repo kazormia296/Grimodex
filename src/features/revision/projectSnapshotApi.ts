@@ -657,12 +657,30 @@ async function restoreStructural(
         revealSceneId = null;
         skipped.eventRevealSceneCleared++;
       }
+      // 作者の開示場面も、旧欄と同じ規則（参照先が復元ツリーに無ければ null 化し、同じ損失として数える）。
+      // 元の行にキーが無い（作者の欄の追加より前に作った構造付きスナップショット）時は、キーを足さない。
+      // 足すと、保存された行との照合（行全体の一致）が外れて復元全体が拒まれる。
+      const hasAuthorKey = Object.hasOwn(row, "author_reveal_scene_id");
+      let authorRevealSceneId = hasAuthorKey
+        ? ((row.author_reveal_scene_id as string | null) ?? null)
+        : undefined;
+      if (
+        !scopes.has("body") &&
+        typeof authorRevealSceneId === "string" &&
+        !liveTreeNodeIds.has(authorRevealSceneId)
+      ) {
+        authorRevealSceneId = null;
+        skipped.eventRevealSceneCleared++;
+      }
       pushStmt(
         buildInsert("events", {
           ...row,
           primary_codex_id: primaryCodexId,
           location_codex_id: locationCodexId,
           reveal_scene_id: revealSceneId,
+          ...(hasAuthorKey
+            ? { author_reveal_scene_id: authorRevealSceneId }
+            : {}),
         }),
       );
     }
