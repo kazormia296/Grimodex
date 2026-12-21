@@ -3700,9 +3700,14 @@ describe("workspace lifecycle with the optional M participant", () => {
     },
   );
 
-  it.each(["observer", "reflector"] as const)(
-    "quit waits for one ambiguous %s terminal after memory settles",
-    async (name) => {
+  it.each([
+    ["quit", "observer"],
+    ["quit", "reflector"],
+    ["workspace-switch", "observer"],
+    ["workspace-switch", "reflector"],
+  ] as const)(
+    "%s waits for the owner's single ambiguous %s terminal in the old workspace",
+    async (cause, name) => {
       const { InMemoryStore } = await import("@mastra/core/storage");
       const { Memory } = await import("@mastra/memory");
       const memory = new Memory({
@@ -3727,8 +3732,10 @@ describe("workspace lifecycle with the optional M participant", () => {
       const lateFailure = deferred<void>();
       const summaryDone = deferred<unknown>();
       const rows: AiAuditEventInput[] = [];
+      const terminalWorkspaces: string[] = [];
       const request = startRequest(TURN_A);
-      // The synthetic SDK work ends at dispatch while Main still owns the send.
+      // This Memory is separate from the owner. settled() sets up the scenario.
+      // The assertions on the owner check slot ownership and terminal ordering.
       engine.trackBackgroundWork(dispatched.promise, {
         threadId: request.chatSessionId,
       });
@@ -3743,11 +3750,12 @@ describe("workspace lifecycle with the optional M participant", () => {
               memoryModel: "",
             }),
           mastraMemoryAuthorizeSend: async () => undefined,
-          async mastraMemoryAppendAuditBatch(_workspace, _project, events) {
+          async mastraMemoryAppendAuditBatch(workspace, _project, events) {
             const batch = events as AiAuditEventInput[];
             if (batch.some((row) => row.eventType === "execution.failed")) {
               terminalStarted.resolve();
               await commitTerminal.promise;
+              terminalWorkspaces.push(workspace);
             }
             rows.push(...batch);
             return JSON.stringify({ insertedCount: batch.length });
@@ -3787,19 +3795,30 @@ describe("workspace lifecycle with the optional M participant", () => {
           "request.dispatched",
         ]);
 
-        const quitDone = vi.fn();
-        const quitting = h.owner.shutdown().then(quitDone);
-        await Promise.race([terminalStarted.promise, quitting]);
-        expect(quitDone).not.toHaveBeenCalled();
+        const lifecycleDone = vi.fn();
+        const finishing = (
+          cause === "quit"
+            ? h.owner.shutdown()
+            : h.owner.quiesceForWorkspaceSwitch()
+        ).then((lease) => {
+          lifecycleDone(rows.length);
+          return lease;
+        });
+        await Promise.race([terminalStarted.promise, finishing]);
+        expect(lifecycleDone).not.toHaveBeenCalled();
 
+        expect(h.owner.slotsInUse()).toBe(1);
         response.resolve(JSON.stringify(RESPONSE));
         await lateFailure.promise;
         await vi.advanceTimersByTimeAsync(0);
-        expect(quitDone).not.toHaveBeenCalled();
+        expect(lifecycleDone).not.toHaveBeenCalled();
         expect(summarySettled).not.toHaveBeenCalled();
 
         commitTerminal.resolve();
-        await quitting;
+        const lease = await finishing;
+        expect(h.owner.slotsInUse()).toBe(0);
+        expect(lifecycleDone).toHaveBeenCalledExactlyOnceWith(4);
+        expect(terminalWorkspaces).toEqual([WORKSPACE]);
         expect(await summaryDone.promise).toMatchObject({
           kind: "send-failed",
         });
@@ -3817,10 +3836,11 @@ describe("workspace lifecycle with the optional M participant", () => {
             responseObserved: false,
             error: {
               name: "AgentTurnAmbiguousOutcome",
-              message: expect.stringContaining("quit"),
+              message: expect.stringContaining(cause),
             },
           },
         });
+        await lease?.resume(true);
       } finally {
         response.resolve(JSON.stringify(RESPONSE));
         commitTerminal.resolve();
