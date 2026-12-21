@@ -7956,7 +7956,7 @@ describe("U3f: restricted and quit, the reflector path and the ambiguous count",
     const first = h.owner.start(c.context, startRequest(TURN_A));
     await flush();
     h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
-    const completed = await first;
+    await first;
     expect(
       h.types().filter((type) => type === "execution.succeeded"),
     ).toHaveLength(1);
@@ -7968,7 +7968,11 @@ describe("U3f: restricted and quit, the reflector path and the ambiguous count",
       .terminalsOf()
       .filter((row) => row.payload?.remoteOutcome === "unknown");
     expect(ambiguous).toHaveLength(1);
-    expect(ambiguous[0]?.executionId).not.toBe(completed.executionId);
+    const succeeded = h.appended
+      .flatMap((call) => call.events)
+      .filter((event) => event.eventType === "execution.succeeded");
+    expect(succeeded).toHaveLength(1);
+    expect(ambiguous[0]?.executionId).not.toBe(succeeded[0]?.executionId);
     expect(
       h.types().filter((type) => type === "execution.failed"),
     ).toHaveLength(1);
