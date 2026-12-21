@@ -58,7 +58,14 @@ if (isElectron()) {
   installSuppressSystemMenuOnAlt();
 }
 
+import { registerDeleteConfirmGate } from "@/features/tree/deleteConfirmGate";
+
 const rootElement = document.getElementById("root") as HTMLElement;
+
+// 削除の確認ゲートの登録（未登録なら削除は止まる）。ダイアログ本体は遅延の chunk。
+registerDeleteConfirmGate((request) =>
+  import("@/features/tree/deleteConfirmDialog").then((m) => m.askDeleteConfirm(request)),
+);
 
 function renderApplication(): void {
   ReactDOM.createRoot(rootElement).render(
