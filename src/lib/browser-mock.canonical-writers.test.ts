@@ -683,14 +683,18 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
     ).toEqual([{ domain_rows: 1, journals: 1, receipts: 1 }]);
   });
 
-  async function setAuthorRevealScene(archivedId: string | null) {
+  async function setAuthorRevealScene(
+    archivedId: string | null,
+    surface: "manual" | "in-app-agent" = "manual",
+  ) {
     await mock.invoke("db_execute", {
       sql: `INSERT INTO tree_nodes (id, project_id, parent_id, node_type, archived_at)
             VALUES ('root', 'default-project', NULL, 'folder', ?),
-                   ('inner', 'default-project', 'root', 'folder', NULL),
+                   ('inner', 'default-project', 'root', 'folder', ?),
                    ('scene', 'default-project', 'inner', 'scene', ?)`,
       params: [
         archivedId === "root" ? "now" : null,
+        archivedId === "inner" ? "now" : null,
         archivedId === "scene" ? "now" : null,
       ],
       method: "run",
@@ -706,7 +710,7 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
         requestId: "set-reveal",
         projectId: "default-project",
         sessionId: "reveal-session",
-        surface: "manual",
+        surface,
         eventId: "event",
         baseVersion: 1,
         authorRevealSceneId: "scene",
@@ -714,7 +718,7 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
     });
   }
 
-  it.each(["scene", "root"])(
+  it.each(["scene", "inner", "root"])(
     "rejects an author reveal scene when the %s is archived",
     async (archivedId) => {
       await expect(setAuthorRevealScene(archivedId)).rejects.toThrow(
@@ -722,6 +726,24 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
       );
     },
   );
+
+  it("keeps the author reveal scene NULL after a rejected archived scene", async () => {
+    await expect(setAuthorRevealScene("inner")).rejects.toThrow(
+      "is not a live scene",
+    );
+    expect(
+      await rows(
+        mock,
+        "SELECT author_reveal_scene_id FROM events WHERE id = 'event'",
+      ),
+    ).toEqual([{ author_reveal_scene_id: null }]);
+  });
+
+  it("does not apply the live-scene check to a non-human surface", async () => {
+    await expect(
+      setAuthorRevealScene("scene", "in-app-agent"),
+    ).resolves.toBeDefined();
+  });
 
   it("accepts a live nested author reveal scene", async () => {
     await setAuthorRevealScene(null);
