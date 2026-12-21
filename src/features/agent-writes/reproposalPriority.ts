@@ -315,12 +315,13 @@ export function acquireReproposalPriority(
       for (const dispose of disposers) dispose();
       if (owner?.awaiting === hold) {
         owner.awaiting = undefined;
+        // 列に入る前に元要求が失効すれば、保存元から取消通知は来ない。
         if (
-          reason === "superseded" ||
-          reason === "expired" ||
-          reason === "lease-released" ||
-          (reason === "scope-changed" &&
-            hasPendingCoordinatedDocumentMutation(key))
+          (reason === "superseded" ||
+            reason === "expired" ||
+            reason === "lease-released" ||
+            reason === "scope-changed") &&
+          hasPendingCoordinatedDocumentMutation(key)
         )
           expectLateNotice(
             owner,
