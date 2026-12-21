@@ -52,6 +52,7 @@ import {
   registerDiscardHandler,
   registerRecoveryDraftProvider,
   registerSaveHandler,
+  draftScope,
   retainEditorRecoveryDraft,
   clearRetainedEditorRecoveryDraft,
   unregisterDiscardHandler,
@@ -85,6 +86,7 @@ import {
   beatDocOf,
   clearUnplacedBeatBasis,
   recordUnplacedBeatBasis,
+  retainedBeatsOf,
 } from "./beat/unplacedBeatBasis";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
@@ -339,6 +341,7 @@ function MountedSceneBlock({
   // headless 適用の resync がその編集を上書き消失させる。
   const editGenerationRef = useRef(0);
   const sceneVersionRef = useRef(0);
+  const retainScopeRef = useRef("");
   const loadGenerationRef = useRef(0);
   const sceneBodyBaselineRef = useRef<SceneBodyBaseline | null>(null);
   // 変換中に届いた peer の保存の通知（変換が終わったら処理し直す）。
@@ -553,6 +556,7 @@ function MountedSceneBlock({
       onActivate: documentSaveSession.activate,
       onRetire: () => documentSaveSession.retire(documentKey),
       documentKey: () => documentKey,
+      detachedOwner: () => editorInstanceIdRef.current,
     },
   );
 
@@ -904,7 +908,14 @@ function MountedSceneBlock({
     return () => {
       const draft = recoveryProvider();
       if (draft) {
-        retainEditorRecoveryDraft(documentKey, instanceId, draft);
+        retainEditorRecoveryDraft(documentKey, instanceId, draft, {
+          scope: retainScopeRef.current,
+          version: sceneVersionRef.current,
+          beats: retainedBeatsOf(
+            sceneId,
+            useUnplacedBeatsStore.getState().getBeats(sceneId),
+          ),
+        });
       }
       unregisterSaveHandler(documentKey, instanceId, handler);
       unregisterRecoveryDraftProvider(
@@ -913,7 +924,7 @@ function MountedSceneBlock({
         recoveryProvider,
       );
     };
-  }, [documentKey, saveFn]);
+  }, [documentKey, saveFn, sceneId]);
 
   // A split tab editor can persist the same scene while this linear block is
   // mounted. Adopt its returned OCC version before the next linear save.
@@ -1359,6 +1370,7 @@ function MountedSceneBlock({
         // Re-enable input only after authorship application and history/dirty
         // reset. Earlier publication creates a window where user edits are
         // later cleared as if they belonged to document hydration.
+        retainScopeRef.current = draftScope(currentProjectId);
         loadFailedRef.current = false;
         loadedTimelapseDescriptorRef.current = createLoadedTimelapseDescriptor(
           loadProjectId,
