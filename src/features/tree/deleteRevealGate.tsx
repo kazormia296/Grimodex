@@ -49,7 +49,7 @@ function openRevealConfirm(
   shown: DeleteSnapshot,
 ): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
-    // 閉じた後にフォーカスを戻す先（確認を開く直前の要素）。
+    // 閉じた後にフォーカスを移す先（確認を開く直前の要素）。
     const opener =
       typeof document !== "undefined"
         ? (document.activeElement as HTMLElement | null)
@@ -125,7 +125,7 @@ function RevealConfirm({
         className="max-w-xs"
         data-blocking-confirm="data-delete"
         onCloseAutoFocus={(event) => {
-          // 閉じた後のフォーカスは、確認を開いた直前の要素へ戻す。
+          // 閉じた後のフォーカスは、確認を開いた直前の要素に置く。
           if (opener) {
             event.preventDefault();
             opener.focus();
