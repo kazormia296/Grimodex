@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useIsPresent } from "motion/react";
 import {
   DndContext,
@@ -13,6 +13,12 @@ import { getEventCoordinates } from "@dnd-kit/utilities";
 import { gridCollisionDetection } from "./gridCollisionDetection";
 import { useTranslation } from "react-i18next";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { CONFIRMED_IN_EXISTING_DIALOG } from "@/features/tree/deleteConfirmGate";
+import {
+  revealNotice,
+  type RevealCount,
+} from "@/features/tree/deleteRevealText";
+import { useRevealCountRequest } from "./revealCountRequest";
 import { useSceneCodexPinsStore } from "@/features/codex/sceneCodexPinsStore";
 import { useEnsureCodexTypeColors } from "@/features/codex/useEnsureCodexTypeColors";
 import type { SlotPanelProps } from "@/features/layout/layoutTypes";
@@ -79,7 +85,7 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
   useBeatRowReceiver(isActive && isPresent);
   const moveNode = useTreeStore((s) => s.moveNode);
   const nodes = useTreeStore((s) => s.nodes);
-  const deleteNode = useTreeStore((s) => s.deleteNode);
+  const deleteNodes = useTreeStore((s) => s.deleteNodes);
 
   const containerId = useGridStore((s) => s.containerId);
   const display = useGridStore((s) => s.display);
@@ -118,9 +124,20 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
   const setToolbarOpen = useGridStore((s) => s.setToolbarOpen);
 
   const [manageLabelsOpen, setManageLabelsOpen] = useState(false);
-  const [deleteConfirmIds, setDeleteConfirmIds] = useState<string[] | null>(
-    null,
-  );
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    ids: string[];
+    reveal: RevealCount | null;
+    projectId: string;
+  } | null>(null);
+  // 隠れた（別のパネルに切り替わった）か、作品が変わったら、確認を閉じる。
+  // 確認が見えている間だけ、印を DOM に置く。
+  const visibleConfirm =
+    deleteConfirm && isActive && deleteConfirm.projectId === projectId
+      ? deleteConfirm
+      : null;
+  useEffect(() => {
+    if (deleteConfirm && visibleConfirm === null) setDeleteConfirm(null);
+  }, [deleteConfirm, visibleConfirm]);
   const panelRef = useRef<HTMLDivElement>(null);
   const dragController = useGridDragController({
     nodes,
@@ -151,7 +168,7 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
     clearSelection,
     selectAll,
     panelRef,
-    deleteConfirmOpen: deleteConfirmIds !== null,
+    deleteConfirmOpen: visibleConfirm !== null,
   });
 
   // Click outside: clear selection
@@ -168,6 +185,7 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
   }
 
   // Bulk delete handler
+  const countRequest = useRevealCountRequest();
   const handleDeleteScenes = useCallback(
     (ids: string[]) => {
       const charCounts = useTreeStore.getState().charCounts;
@@ -176,13 +194,23 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
         return n && ((charCounts[id] ?? n.charCount ?? 0) > 0 || !!n.synopsis);
       });
       if (anyHasContent) {
-        setDeleteConfirmIds(ids);
+        // 既存の確認を開く前に、開示場面の件数を数える。
+        countRequest(ids, (counted) => {
+          setDeleteConfirm({
+            ids,
+            reveal: counted.reveal,
+            projectId: counted.projectId,
+          });
+        });
       } else {
-        clearSelection();
-        for (const id of ids) void deleteNode(id);
+        // 件数の確認はゲートで決める（件数 0 なら確認なし）。
+        // 取りやめた時（確認のキャンセル）は選択を外さない。
+        void deleteNodes(ids).then((done) => {
+          if (done) clearSelection();
+        });
       }
     },
-    [nodeById, clearSelection, deleteNode],
+    [nodeById, clearSelection, deleteNodes, countRequest],
   );
 
   const sensors = useSensors(
@@ -338,8 +366,11 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
           displayedScenes={allDisplayedScenes}
         />
 
-        {deleteConfirmIds && (
-          <div className="absolute inset-0 z-50 flex items-center justify-center bg-background/80">
+        {visibleConfirm && (
+          <div
+            className="absolute inset-0 z-50 flex items-center justify-center bg-background/80"
+            data-blocking-confirm="data-delete"
+          >
             <div className="rounded-lg border border-border bg-popover p-4 shadow-xl w-72">
               <p className="text-sm font-medium mb-1">
                 {t("scenes.deleteConfirmTitle", "削除の確認")}
@@ -348,14 +379,17 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
                 {t(
                   "scenes.deleteConfirmBody",
                   "{{count}}件のシーンに本文またはsynopsisがあります。削除してもよいですか？",
-                  { count: deleteConfirmIds.length },
+                  { count: visibleConfirm.ids.length },
                 )}
+                {revealNotice(visibleConfirm.reveal, t)
+                  ? ` ${revealNotice(visibleConfirm.reveal, t)}`
+                  : null}
               </p>
               <div className="flex gap-2 justify-end">
                 <button
                   type="button"
                   className="rounded px-3 py-1 text-xs border border-border hover:bg-accent"
-                  onClick={() => setDeleteConfirmIds(null)}
+                  onClick={() => setDeleteConfirm(null)}
                 >
                   {t("common.cancel", "キャンセル")}
                 </button>
@@ -363,10 +397,16 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
                   type="button"
                   className="rounded px-3 py-1 text-xs bg-destructive text-destructive-foreground hover:bg-destructive/90"
                   onClick={() => {
-                    const ids = deleteConfirmIds;
-                    setDeleteConfirmIds(null);
-                    clearSelection();
-                    for (const id of ids) void deleteNode(id);
+                    const ids = visibleConfirm.ids;
+                    setDeleteConfirm(null);
+                    // 件数の行を見せた確認の確定。ゲートは通さない（確認は 1 回）。
+                    // 削除できた時だけ選択を外す（失敗では選択を残す）。
+                    void deleteNodes(ids, {
+                      confirmed: CONFIRMED_IN_EXISTING_DIALOG,
+                      projectId: visibleConfirm.projectId,
+                    }).then((done) => {
+                      if (done) clearSelection();
+                    });
                   }}
                 >
                   {t("common.deleteConfirm", "削除する")}

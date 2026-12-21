@@ -4395,6 +4395,7 @@
       "save": "The AI diff could not start because both panes could not be saved."
     },
     "proposalApplyFailed": "Could not apply the proposal. The scene text is unchanged.",
+    "proposalSaveNotConfirmed": "The suggestion wasn't shown because the text couldn't be confirmed as saved.",
     "proposalApplyUnknown": "Could not confirm whether the proposal was applied. Select Accept to check again.",
     "proposalApplyConflictRetry": "The scene text changed. It was reloaded and the proposal is shown again.",
     "proposalApplyConflictReplace": "The scene text changed, so the preview was closed. The proposal is still available.",
@@ -5377,6 +5378,9 @@
     "filterPlaceholder": "Filter...",
     "deleteConfirmTitle": "Confirm Delete",
     "deleteConfirmBody": "{{count}} scenes have content or synopsis. Are you sure you want to delete?",
+    "deleteRevealCount_one": "{{count}} event uses this scene as its reveal scene. Deleting it removes the reveal mark from that event.",
+    "deleteRevealCount_other": "{{count}} events use this scene as their reveal scene. Deleting it removes the reveal mark from those events.",
+    "deleteRevealUnknown": "Could not check whether any events use this scene as their reveal scene. Deleting it may remove reveal marks from some events.",
     "empty": "No scenes yet. Use the “+” button to create your first scene."
   },
   "history": {
@@ -6593,6 +6597,9 @@
     "makePoint": "Make point",
     "makeInterval": "Make interval",
     "revealSceneDesc": "Once chosen, the AI is told readers don't know this yet in earlier scenes.",
+    "authorRevealLabel": "Author disclosure scene",
+    "authorRevealDesc": "The scene where you, the author, reveal this event to readers. Before it, the AI is told readers do not know yet. It takes priority over the reveal scene; clearing it makes the reveal scene apply again. Trashed scenes cannot be chosen.",
+    "revealSceneOverriddenNote": "An author disclosure scene is chosen, so the AI does not use this field.",
     "selectHint": "Click an event to edit its details here.",
     "totalCount": "{{count}} total",
     "issueCount": "{{count}} issue(s)",

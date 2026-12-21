@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Dialog,
@@ -9,6 +9,15 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import {
+  CONFIRMED_IN_EXISTING_DIALOG,
+  type DeleteConfirmToken,
+} from "@/features/tree/deleteConfirmGate";
+import {
+  countBeforeConfirm,
+  revealNotice,
+  type RevealCount,
+} from "@/features/tree/deleteRevealText";
 
 export interface PhoneSceneItem {
   id: string;
@@ -24,7 +33,12 @@ interface Props {
   currentSceneId?: string;
   onOpenScene: (sceneId: string) => void;
   onCreateNode?: (nodeType: "scene" | "note") => void;
-  onSceneAction?: (sceneId: string, action: PhoneSceneAction) => void;
+  onSceneAction?: (
+    sceneId: string,
+    action: PhoneSceneAction,
+    confirmed?: DeleteConfirmToken,
+    projectId?: string,
+  ) => void;
   active?: boolean;
 }
 
@@ -41,6 +55,11 @@ export function PhoneSceneNavigator({
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const [menuSceneId, setMenuSceneId] = useState<string | null>(null);
   const [deleteSceneId, setDeleteSceneId] = useState<string | null>(null);
+  const [deleteReveal, setDeleteReveal] = useState<RevealCount | null>(null);
+  const [deleteProjectId, setDeleteProjectId] = useState("");
+  // 件数を数えている対象。数えている間に別の場面を選んだら、古い結果で開かない。
+  // 削除の要求ごとの通し番号。古い要求の応答（同じ場面でも）は捨てる。
+  const deleteRequestRef = useRef(0);
   const filtered = useMemo(() => {
     const normalized = query.trim().toLocaleLowerCase();
     return normalized
@@ -58,6 +77,7 @@ export function PhoneSceneNavigator({
     setCreateMenuOpen(false);
     setMenuSceneId(null);
     setDeleteSceneId(null);
+    deleteRequestRef.current += 1;
   }, [active]);
 
   return (
@@ -162,7 +182,20 @@ export function PhoneSceneNavigator({
                     className="min-h-11 rounded px-3 text-left"
                     onClick={() => {
                       if (action === "delete") {
-                        setDeleteSceneId(scene.id);
+                        // 確認を開く前に、開示場面の件数を数える。
+                        const request = deleteRequestRef.current + 1;
+                        deleteRequestRef.current = request;
+                        void countBeforeConfirm([scene.id]).then((counted) => {
+                          if (
+                            !counted ||
+                            deleteRequestRef.current !== request
+                          ) {
+                            return;
+                          }
+                          setDeleteReveal(counted.reveal);
+                          setDeleteProjectId(counted.projectId);
+                          setDeleteSceneId(scene.id);
+                        });
                       } else {
                         onSceneAction?.(scene.id, action);
                       }
@@ -187,6 +220,7 @@ export function PhoneSceneNavigator({
           role="alertdialog"
           showClose={false}
           className="max-w-xs"
+          data-blocking-confirm="data-delete"
         >
           <DialogHeader>
             <DialogTitle>
@@ -205,6 +239,9 @@ export function PhoneSceneNavigator({
                   title: deleteScene?.title ?? "",
                 },
               )}
+              {revealNotice(deleteReveal, t)
+                ? ` ${revealNotice(deleteReveal, t)}`
+                : null}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -220,7 +257,13 @@ export function PhoneSceneNavigator({
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
               onClick={() => {
                 if (deleteScene) {
-                  onSceneAction?.(deleteScene.id, "delete");
+                  // 件数の行を見せた確認の確定（ゲートは通さない）。
+                  onSceneAction?.(
+                    deleteScene.id,
+                    "delete",
+                    CONFIRMED_IN_EXISTING_DIALOG,
+                    deleteProjectId,
+                  );
                 }
                 setDeleteSceneId(null);
               }}

@@ -9,7 +9,7 @@ import type { TreeNodeData } from "@/features/tree/treeStore";
 
 vi.mock("@/lib/tauri", () => ({ invoke: vi.fn() }));
 
-const mockDeleteNode = vi.fn();
+const mockDeleteNodes = vi.fn();
 const mockOpenPinned = vi.fn();
 const mockOpenInSecondaryGroup = vi.fn();
 const mockOpenPreview = vi.fn();
@@ -42,7 +42,7 @@ vi.mock("@/features/tree/treeStore", () => {
           nodes: [],
           setActiveScene: vi.fn(),
           updateStoryTime: vi.fn(),
-          deleteNode: mockDeleteNode,
+          deleteNodes: mockDeleteNodes,
         }),
       ),
       { getState: () => ({ setActiveScene: vi.fn() }) },
@@ -277,7 +277,7 @@ describe("TimelinePanel – plain-key shortcuts (#3)", () => {
     expect(useTimelineStore.getState().axisMode).toBe("write");
   });
 
-  it("panel focused + selected → Delete calls deleteNode with first selected id", () => {
+  it("panel focused + selected → Delete calls deleteNodes with the selected id", () => {
     useTimelineStore.setState({ selectedNodeIds: ["scene-x"] });
     const { getByTestId } = render(<TimelinePanel />);
     act(() => {
@@ -288,10 +288,10 @@ describe("TimelinePanel – plain-key shortcuts (#3)", () => {
         new KeyboardEvent("keydown", { key: "Delete", bubbles: true }),
       );
     });
-    expect(mockDeleteNode).toHaveBeenCalledWith("scene-x");
+    expect(mockDeleteNodes).toHaveBeenCalledWith(["scene-x"]);
   });
 
-  it("panel focused + multiple selected → Delete calls deleteNode for each id", () => {
+  it("panel focused + multiple selected → Delete calls deleteNodes once with all ids", () => {
     useTimelineStore.setState({ selectedNodeIds: ["s1", "s2"] });
     const { getByTestId } = render(<TimelinePanel />);
     act(() => {
@@ -302,9 +302,8 @@ describe("TimelinePanel – plain-key shortcuts (#3)", () => {
         new KeyboardEvent("keydown", { key: "Delete", bubbles: true }),
       );
     });
-    expect(mockDeleteNode).toHaveBeenCalledWith("s1");
-    expect(mockDeleteNode).toHaveBeenCalledWith("s2");
-    expect(mockDeleteNode).toHaveBeenCalledTimes(2);
+    expect(mockDeleteNodes).toHaveBeenCalledWith(["s1", "s2"]);
+    expect(mockDeleteNodes).toHaveBeenCalledTimes(1);
   });
 
   it("プロット(スレッド/マーカー)選択中の Delete はシーンを消さない", () => {
@@ -326,7 +325,7 @@ describe("TimelinePanel – plain-key shortcuts (#3)", () => {
         new KeyboardEvent("keydown", { key: "Delete", bubbles: true }),
       );
     });
-    expect(mockDeleteNode).not.toHaveBeenCalled();
+    expect(mockDeleteNodes).not.toHaveBeenCalled();
     threadSpy.mockRestore();
   });
 
@@ -372,7 +371,7 @@ describe("TimelinePanel – plain-key shortcuts (#3)", () => {
         new KeyboardEvent("keydown", { key: "Delete", bubbles: true }),
       );
     });
-    expect(mockDeleteNode).not.toHaveBeenCalled();
+    expect(mockDeleteNodes).not.toHaveBeenCalled();
     spy.mockRestore();
   });
 
@@ -457,7 +456,7 @@ describe("TimelinePanel – plain-key shortcuts (#3)", () => {
         new KeyboardEvent("keydown", { key: "Delete", bubbles: true }),
       );
     });
-    expect(mockDeleteNode).not.toHaveBeenCalled();
+    expect(mockDeleteNodes).not.toHaveBeenCalled();
     threadSpy.mockRestore();
   });
 
@@ -485,7 +484,7 @@ describe("TimelinePanel – plain-key shortcuts (#3)", () => {
       );
     });
     expect(threadSpy).not.toHaveBeenCalled();
-    expect(mockDeleteNode).not.toHaveBeenCalled();
+    expect(mockDeleteNodes).not.toHaveBeenCalled();
     threadSpy.mockRestore();
   });
 
@@ -846,7 +845,7 @@ function mockTreeWith(nodes: TreeNodeData[], activeSceneId = "") {
       activeSceneId,
       setActiveScene: vi.fn(),
       updateStoryTime: vi.fn(),
-      deleteNode: mockDeleteNode,
+      deleteNodes: mockDeleteNodes,
     }),
   );
 }

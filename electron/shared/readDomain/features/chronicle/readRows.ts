@@ -69,6 +69,9 @@ export function normalizeEvent(raw: unknown): EventRow {
     kind: s(r.kind, "generic") as EventKind,
     secret: boolFrom(r.secret),
     revealSceneId: nullableStr(r.revealSceneId ?? r.reveal_scene_id),
+    authorRevealSceneId: nullableStr(
+      r.authorRevealSceneId ?? r.author_reveal_scene_id,
+    ),
     version: Number(r.version ?? 0),
     createdAt: s(r.createdAt ?? r.created_at),
     updatedAt: s(r.updatedAt ?? r.updated_at),

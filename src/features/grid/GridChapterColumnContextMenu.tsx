@@ -29,6 +29,8 @@ export function GridChapterColumnContextMenu({ folderId, children }: Props) {
     diveIn,
     addScene,
     requestRename,
+    requestDelete,
+    reveal,
     commitDelete,
     deleteOpen,
     setDeleteOpen,
@@ -59,7 +61,7 @@ export function GridChapterColumnContextMenu({ folderId, children }: Props) {
           </ContextMenuItem>
 
           <ContextMenuItem
-            onSelect={() => setDeleteOpen(true)}
+            onSelect={() => requestDelete()}
             className="text-destructive focus:text-destructive"
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -73,6 +75,7 @@ export function GridChapterColumnContextMenu({ folderId, children }: Props) {
         onOpenChange={setDeleteOpen}
         folderTitle={folderTitle}
         busy={busy}
+        reveal={reveal}
         onConfirm={() => void commitDelete()}
       />
     </>

@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { debugLog } from "@/lib/debugLog";
 import { renderHook, waitFor } from "@testing-library/react";
 import {
   useProseStagingStore,
@@ -439,6 +440,207 @@ describe("useAgentProseStaging — accept/reject の staging 連携", () => {
     await waitFor(() => expect(order).toContain("load"));
     expect(order).toEqual(["saveScene", "load"]);
     expect(h.saveScene).toHaveBeenCalledWith("scene-1");
+  });
+});
+
+describe("useAgentProseStaging — 提案の保存待ち", () => {
+  const key = documentKeyForEditor("scene", "scene-1");
+  const instance = createEditorInstanceId("save-wait");
+  const dirty = (value: boolean) =>
+    useEditorSessionStore.getState().setDocumentDirty(key, value, instance);
+  const pending = () => useProseStagingStore.getState().pending;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(debugLog, "warn").mockImplementation(() => {});
+    h.clear.mockImplementation(() =>
+      useProseStagingStore.setState({ pending: null }),
+    );
+    diffApi.showProvidedText.mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    h.clear.mockReset();
+    h.enqueue.mockReset();
+    diffApi.showProvidedText.mockReset();
+    useProseStagingStore.setState({ pending: null });
+    dirty(false);
+  });
+
+  function start(mode: "insert" | "replace" = "insert") {
+    const proposal: PendingProseProposal = {
+      sceneId: "scene-1",
+      stagingId: "waiting",
+      text: "提案",
+      mode,
+      ...(mode === "replace" && { replaceFrom: 1, replaceTo: 3 }),
+    };
+    useProseStagingStore.setState({ pending: proposal });
+    dirty(true);
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    h.saveDocument.mockReturnValueOnce(
+      new Promise<void>((yes, no) => {
+        resolve = yes;
+        reject = no;
+      }),
+    );
+    const events = new EventTarget();
+    const transaction = () => events.dispatchEvent(new Event("transaction"));
+    const doc = { eq: (other: unknown) => other === doc };
+    const editor = {
+      state: { doc },
+      view: { dom: document.createElement("div"), composing: false },
+      on: events.addEventListener.bind(events),
+      off: events.removeEventListener.bind(events),
+    } as unknown as Editor;
+    const ports = {
+      captureSave: () => null,
+      isCurrentEditor: () => true,
+      persist: vi.fn(async () => {}),
+      reload: vi.fn(),
+    };
+    const mount = () =>
+      renderHook(
+        (scene: string) =>
+          useAgentProseStaging(editor, scene, diffApi, 0, ports),
+        { initialProps: proposal.sceneId },
+      );
+    return { ...mount(), mount, proposal, resolve, reject, transaction };
+  }
+
+  it("T1 返らない保存は再入せず、10 秒で待ちを解き、同じ保存を再発行しない", async () => {
+    const { proposal, transaction } = start();
+    expect(h.saveDocument).toHaveBeenCalledExactlyOnceWith(
+      key,
+      expect.any(Function),
+      { prepare: true },
+    );
+    const read = vi.spyOn(useProseStagingStore, "getState");
+    transaction();
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(read).not.toHaveBeenCalled();
+    expect(pending()).toBe(proposal);
+    expect(h.toastError).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pending()).toBeNull();
+    expect(h.toastError).toHaveBeenCalledExactlyOnceWith(
+      "inlineAi.proposalSaveNotConfirmed",
+    );
+    read.mockClear();
+    transaction();
+    await vi.advanceTimersByTimeAsync(0);
+    // このストアの mock は再描画しないので、同じ effect が再び照合できる。
+    expect(read).toHaveBeenCalled();
+    expect(h.saveDocument).toHaveBeenCalledTimes(1);
+    expect(diffApi.showProvidedText).not.toHaveBeenCalled();
+  });
+
+  it("T2 9.9 秒で完了すれば一度だけ表示し、タイマーを解除する", async () => {
+    const { resolve } = start();
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(9_900);
+    dirty(false);
+    resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(diffApi.showProvidedText).toHaveBeenCalledTimes(1);
+    expect(pending()).toBeNull();
+    expect(h.toastError).not.toHaveBeenCalled();
+  });
+
+  it("T3 遅れた完了では、手放した pending を再照合も表示もしない", async () => {
+    const { resolve } = start();
+    await vi.advanceTimersByTimeAsync(10_001);
+    expect(pending()).toBeNull();
+    dirty(false);
+    await vi.advanceTimersByTimeAsync(0);
+    const read = vi.spyOn(useProseStagingStore, "getState");
+    resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).not.toHaveBeenCalled();
+    expect(pending()).toBeNull();
+    expect(h.clear).toHaveBeenCalledTimes(1);
+    expect(h.toastError).toHaveBeenCalledTimes(1);
+    expect(diffApi.showProvidedText).not.toHaveBeenCalled();
+  });
+
+  it.each(["場面の切替", "unmount"])(
+    "T4 %s でタイマーを解除し、遅い決着を無視する",
+    async (exit) => {
+      const { rerender, unmount, resolve, reject, proposal } = start();
+      expect(vi.getTimerCount()).toBe(1);
+      if (exit === "unmount") unmount();
+      else rerender("scene-2");
+      expect(vi.getTimerCount()).toBe(0);
+      if (exit === "unmount") reject(new Error("late"));
+      else resolve();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(pending()).toBe(proposal);
+      expect(diffApi.showProvidedText).not.toHaveBeenCalled();
+      expect(debugLog.warn).not.toHaveBeenCalled();
+      expect(h.toastError).not.toHaveBeenCalled();
+    },
+  );
+
+  it("T5 保存の reject は既存の警告を記録し、pending を保つ", async () => {
+    const { reject, proposal } = start();
+    reject(new Error("save failed"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(debugLog.warn).toHaveBeenCalledExactlyOnceWith(
+      "proseStaging",
+      "proposal の表示に失敗",
+      expect.stringContaining("save failed"),
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(pending()).toBe(proposal);
+    expect(h.toastError).not.toHaveBeenCalled();
+    expect(diffApi.showProvidedText).not.toHaveBeenCalled();
+  });
+
+  it.each(["insert", "replace"] as const)(
+    "T6 %s の取りやめはメモリ上の提案だけを手放す",
+    async (mode) => {
+      const { transaction } = start(mode);
+      await vi.advanceTimersByTimeAsync(10_000);
+      dirty(false);
+      transaction();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pending()).toBeNull();
+      expect(h.clear).toHaveBeenCalledTimes(1);
+      expect(h.toastError).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(diffApi.showProvidedText).not.toHaveBeenCalled();
+      expect(h.agentAcceptProseStage).not.toHaveBeenCalled();
+      expect(h.agentDiscardProseStage).not.toHaveBeenCalled();
+    },
+  );
+
+  it("T7 開き直しで proposed を読み直し、保存済みなら同じ提案を表示する", async () => {
+    const { proposal, unmount, mount } = start();
+    h.proposal = { ...proposal };
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(pending()).toBeNull();
+    unmount();
+    dirty(false);
+    h.loadLatestProposedProse.mockClear();
+    h.enqueue.mockImplementation((pending) =>
+      useProseStagingStore.setState({ pending }),
+    );
+    const reopened = mount();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.loadLatestProposedProse).toHaveBeenCalledTimes(2);
+    expect(h.enqueue).toHaveBeenCalledExactlyOnceWith(proposal);
+    reopened.rerender(proposal.sceneId);
+    expect(diffApi.showProvidedText).toHaveBeenCalledExactlyOnceWith(
+      proposal.text,
+      expect.objectContaining({ stagingId: proposal.stagingId }),
+    );
+    expect(pending()).toBeNull();
   });
 });
 

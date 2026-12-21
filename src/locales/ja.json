@@ -4387,6 +4387,7 @@
       "save": "左右の画面の保存が終わらなかったため、AIの差分を開始できませんでした"
     },
     "proposalApplyFailed": "反映できませんでした。本文は変わっていません。",
+    "proposalSaveNotConfirmed": "本文の保存を確認できず、提案を表示しませんでした。",
     "proposalApplyUnknown": "反映できたかを確かめられません。「反映」を押すと、もう一度確かめます。",
     "proposalApplyConflictRetry": "本文が更新されたため、読み直して提案を出し直しました。",
     "proposalApplyConflictReplace": "本文が更新されたため、提案を閉じました。提案は残っています。",
@@ -5365,6 +5366,8 @@
     "filterPlaceholder": "フィルター...",
     "deleteConfirmTitle": "削除の確認",
     "deleteConfirmBody": "{{count}}件のシーンに本文またはsynopsisがあります。削除してもよいですか？",
+    "deleteRevealCount": "この場面を開示場面にしている出来事が {{count}} 件あります。削除すると、その出来事の開示の印が外れます。",
+    "deleteRevealUnknown": "この場面を開示場面にしている出来事があるかどうか確かめられませんでした。削除すると、その出来事の開示の印が外れる恐れがあります。",
     "empty": "シーンがありません。「＋」から最初のシーンを作成しましょう。"
   },
   "history": {
@@ -6527,6 +6530,9 @@
     "makePoint": "点にする",
     "makeInterval": "期間にする",
     "revealSceneDesc": "選ぶと、それより前の場面では AI に「読者はまだ知らない」と伝えます。",
+    "authorRevealLabel": "作者の開示場面",
+    "authorRevealDesc": "作者が決める、読者にこの出来事を明かす場面。選ぶと、それより前の場面では AI に「読者はまだ知らない」と伝えます。「開示シーン」より優先され、解除すると「開示シーン」が使われます。ゴミ箱の場面は選べません。",
+    "revealSceneOverriddenNote": "作者の開示場面が選ばれているため、この欄は AI に使われません。",
     "selectHint": "イベントをクリックすると、ここで詳細を編集できます。",
     "totalCount": "全 {{count}} 件",
     "issueCount": "整合警告 {{count}} 件",
