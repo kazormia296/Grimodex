@@ -9,6 +9,7 @@ import {
 import { beforeEach, expect, it } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -26,6 +27,7 @@ import { treeDocumentKey } from "./document/treeDocumentStorage";
 import {
   collectEditorRecoveryDrafts,
   draftScope,
+  hasRetainedRecoveryDraftForDocument,
   retainedDraftFor,
   saveScene,
 } from "./editorSaveRegistry";
@@ -166,6 +168,10 @@ it("linear を離れる時に保存できた本文は中央でそのまま開く
   const { container } = openCentral();
   await ready(container, "old body + draft");
   expect(db.row.version).toBe(1);
+  expect(screen.queryByText(i18next.t("sceneLoad.restoreDraft"))).toBeNull();
+  expect(
+    retainedDraftFor(treeDocumentKey(ID), draftScope(projectId)),
+  ).toBeUndefined();
   expect(collectEditorRecoveryDrafts()).toEqual([]);
 });
 
@@ -192,11 +198,13 @@ it("linear の下書きは読込み時の作業場と作品に属する", async 
   await leaveUnsaved();
   const key = treeDocumentKey(ID);
   expect(retainedDraftFor(key, scope)?.plainText).toBe("old body + draft");
+  expect(retainedDraftFor(key, scope)?.base.version).toBe(0);
+  expect(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
   expect(retainedDraftFor(key, otherProject)).toBeUndefined();
   expect(retainedDraftFor(key, draftScope(projectId))).toBeUndefined();
 });
 
-it("一覧が同じで版が進んだ場合は、中央に下書きを戻しても外の本文を上書きしない", async () => {
+it("一覧が同じで版が進んだ時は、中央に戻した下書きの保存が版の競合として止まり、再送されない", async () => {
   const { leaveUnsaved } = await editLinear();
   await leaveUnsaved();
   db.outsideWrite({ content: doc("outside") });
@@ -204,6 +212,9 @@ it("一覧が同じで版が進んだ場合は、中央に下書きを戻して�
   fireEvent.click(await restore());
   await ready(container, "old body + draft");
   await expect(flush()).rejects.toThrow();
+  const attempts = db.bodyWrites().length;
+  await expect(flush()).rejects.toThrow();
+  expect(db.bodyWrites()).toHaveLength(attempts);
   expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
   expect(docText(db.row.content)).toBe("outside");
   expect(db.row.version).toBe(1);
@@ -254,4 +265,21 @@ it("linear の下書きを中央で戻す前後で、本文と未配置のビー
   await flush();
   expect(placedIds(JSON.parse(db.row.content))).toEqual([placed.id]);
   expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([added]);
+});
+
+it("AI の差分が保留中に linear を離れた下書きには基点を付けず、中央に戻す選択を出さない", async () => {
+  const { editor, leaveUnsaved } = await editLinear();
+  act(() => useInlineAiStore.setState({ activeEditor: editor }));
+  try {
+    await leaveUnsaved();
+    expect(
+      retainedDraftFor(treeDocumentKey(ID), draftScope(projectId)),
+    ).toBeUndefined();
+    const { container } = openCentral();
+    await ready(container, "old body");
+    expect(screen.queryByText(i18next.t("sceneLoad.restoreDraft"))).toBeNull();
+    expect(docText(db.row.content)).toBe("old body");
+  } finally {
+    act(() => useInlineAiStore.setState({ activeEditor: null }));
+  }
 });

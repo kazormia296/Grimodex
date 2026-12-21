@@ -908,14 +908,23 @@ function MountedSceneBlock({
     return () => {
       const draft = recoveryProvider();
       if (draft) {
-        retainEditorRecoveryDraft(documentKey, instanceId, draft, {
-          scope: retainScopeRef.current,
-          version: sceneVersionRef.current,
-          beats: retainedBeatsOf(
-            sceneId,
-            useUnplacedBeatsStore.getState().getBeats(sceneId),
-          ),
-        });
+        // 中央の保持と同じ条件。AI の差分が保留中（未採用の文が本文にある）の時、
+        // 読み直しの間（基点が読めていない）の時は、基点を付けない。
+        // 基点が無い下書きは中央の選択に出ず、保存済みの本文も変わらない。
+        const pendingDiff =
+          useInlineAiStore.getState().activeEditor === editorRef.current;
+        const base =
+          !pendingDiff && !loadFailedRef.current
+            ? {
+                scope: retainScopeRef.current,
+                version: sceneVersionRef.current,
+                beats: retainedBeatsOf(
+                  sceneId,
+                  useUnplacedBeatsStore.getState().getBeats(sceneId),
+                ),
+              }
+            : undefined;
+        retainEditorRecoveryDraft(documentKey, instanceId, draft, base);
       }
       unregisterSaveHandler(documentKey, instanceId, handler);
       unregisterRecoveryDraftProvider(
@@ -1198,6 +1207,8 @@ function MountedSceneBlock({
       // 初回 mount は初期値 true なので no-op。ロード成功時のみ false に戻る。
       // 「未ロード/再ロード窓の保存禁止」は本文消失の最終防衛線 (59ab7c94)。
       loadFailedRef.current = true;
+      // 読込みの間は、前の読込みの作業場の範囲を持ち越さない（基点は読込みの成功で取り直す）。
+      retainScopeRef.current = "";
       // 再ロードする doc は DB の現在の version を持つ。古い pending の baseVersion で巻き戻さない。
       discardPendingForeshadowRefresh(editor!);
       deferredPeerPersistRef.current = null;
