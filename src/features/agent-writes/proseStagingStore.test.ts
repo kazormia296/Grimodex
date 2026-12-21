@@ -7,6 +7,7 @@ import {
 import { runCoordinatedDocumentSave } from "@/features/editor/document/documentSaveCoordinator";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { createProseAdmission, type ProseOwner } from "./proseAdmission";
 import {
   acquireReproposalPriority,
   isReproposalPriorityHeld,
@@ -273,4 +274,113 @@ describe("再提示の優先", () => {
     expect(release).toHaveBeenCalledExactlyOnceWith("workspace-reset");
     expect(state().reproposalHold).toBeNull();
   });
+});
+
+it("maintains one pending proposal and an independent resurface request", () => {
+  const initial = state();
+  const first = {
+    stagingId: "1",
+    sceneId: "a",
+    text: "",
+    mode: "append",
+  } as const;
+  const second = { ...first, stagingId: "2", sceneId: "b" };
+  expect(initial.pending).toBeNull();
+  initial.enqueue(first);
+  expect(state().pending).toBe(first);
+  initial.enqueue(second);
+  expect(state().pending).toBe(second);
+  initial.requestResurface(first.sceneId);
+  initial.clear();
+  expect(state()).toMatchObject({
+    pending: null,
+    resurfaceNonce: initial.resurfaceNonce + 1,
+    resurfaceSceneId: first.sceneId,
+  });
+});
+
+it("keeps a released wait settled when its row appears in a scene response", () => {
+  const owner = {
+    path: "/workspace",
+    openRevision: 1,
+    projectId: "A",
+    publication: 1,
+  };
+  const queue = createProseAdmission(() => owner);
+  const scene = { kind: "scene", sceneId: "s" } as const;
+  const first = { kind: "row", sceneId: "s", stagingId: "1" } as const;
+  const second = { sceneId: "s", stagingId: "2" };
+  const read = queue.beginRead(owner, scene)!;
+  const [wait] = queue.completeRead(read, first, [first])!;
+  expect(queue.release(wait)).toBe(true);
+  expect(queue.completeRead(read, scene, [first, second])).toMatchObject([
+    second,
+  ]);
+  expect(queue.select((row) => row.stagingId === "1")).toBeUndefined();
+  expect(queue.unresolvedReads()).toBe(0);
+});
+
+it("keeps another scene eligible for overlap after a partial response during temporary unbind", () => {
+  const owner = {
+    path: "/workspace",
+    openRevision: 1,
+    projectId: "A",
+    publication: 1,
+  };
+  let current: ProseOwner | null = owner;
+  const queue = createProseAdmission(() => current);
+  const a = { kind: "scene", sceneId: "a" } as const;
+  const b = { kind: "scene", sceneId: "b" } as const;
+  const rowA = { sceneId: "a", stagingId: "1" };
+  const rowB = { sceneId: "b", stagingId: "1" };
+  const read = queue.beginRead(owner, { kind: "project" })!;
+  expect(queue.narrowRead(read, [a, b])).toBe(true);
+  queue.setSceneInputActive(owner, "a", true);
+
+  current = null;
+  expect(queue.completeRead(read, a, [rowA])).toBeUndefined();
+  expect(queue.unresolvedReads()).toBe(1);
+  current = owner;
+  expect(queue.select(() => true)).toBeUndefined();
+  expect(queue.readMarks(owner, "a", "1").readUnknown).toBe(true);
+  expect(queue.readMarks(owner, "b", "1").readUnknown).toBe(false);
+  queue.setSceneInputActive(owner, "b", true);
+  queue.setSceneInputActive(owner, "b", false);
+  const later = queue.beginRead(owner, b)!;
+  const [wait] = queue.completeRead(later, b, [rowB])!;
+  expect(queue.readMarks(owner, "b", "1")).toEqual({
+    inputOverlap: false,
+    possibleReadOverlap: true,
+    readUnknown: false,
+  });
+  expect(queue.completeRead(read, b, [rowB])).toEqual([wait]);
+  expect(queue.unresolvedReads()).toBe(0);
+});
+
+it("marks pending rows in an unbound response and keeps the response range settled after rebinding", () => {
+  const owner = {
+    path: "/workspace",
+    openRevision: 1,
+    projectId: "A",
+    publication: 1,
+  };
+  let current: ProseOwner | null = owner;
+  const queue = createProseAdmission(() => current);
+  const a = { kind: "scene", sceneId: "a" } as const;
+  const first = { kind: "row", sceneId: "a", stagingId: "1" } as const;
+  const second = { sceneId: "a", stagingId: "2" };
+  const read = queue.beginRead(owner, a)!;
+  const [wait] = queue.completeRead(read, first, [first])!;
+  expect(queue.release(wait)).toBe(true);
+  queue.setSceneInputActive(owner, "a", true);
+  queue.setSceneInputActive(owner, "b", true);
+
+  current = null;
+  expect(queue.completeRead(read, a, [first, second])).toBeUndefined();
+  current = owner;
+  expect(queue.readMarks(owner, "a", "1").readUnknown).toBe(false);
+  expect(queue.readMarks(owner, "a", "2").readUnknown).toBe(true);
+  expect(queue.readMarks(owner, "b", "1").readUnknown).toBe(false);
+  expect(queue.completeRead(read, a, [first, second])).toBeUndefined();
+  expect(queue.select(() => true)).toBeUndefined();
 });
