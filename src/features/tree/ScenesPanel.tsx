@@ -40,6 +40,7 @@ import { RootContextMenu } from "./RootContextMenu";
 import { ScenesToolbar } from "./ScenesToolbar";
 import { ScenesFilterBar } from "./ScenesFilterBar";
 import { DeleteConfirmDialog } from "./DeleteConfirmDialog";
+import { countBeforeConfirm, type RevealCount } from "./deleteRevealText";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { useDropTarget } from "@/features/trash-bin/useDropTarget";
 import { recordMark } from "@/lib/perfLog";
@@ -191,7 +192,12 @@ export function ScenesPanel() {
     }),
     [],
   );
-  const [deleteConfirm, setDeleteConfirm] = useState<string[] | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    ids: string[];
+    reveal: RevealCount | null;
+  } | null>(null);
+  // 件数を数えている間は、二度目の削除の操作を受けない（連打で二重に開かない）。
+  const countingRef = useRef(false);
 
   const { childMap, nodeMap, flatRows, flatNodes } = useScenesDerivedData({
     nodes,
@@ -286,14 +292,19 @@ export function ScenesPanel() {
         return (liveCharCounts[id] ?? 0) > 0 || !!node.synopsis;
       });
       if (needsConfirm) {
-        setDeleteConfirm(ids);
+        // 既存の確認を開く前に、開示場面の件数を数える（件数の行を足すため）。
+        if (countingRef.current) return;
+        countingRef.current = true;
+        void countBeforeConfirm(ids)
+          .then((reveal) => setDeleteConfirm({ ids, reveal }))
+          .finally(() => {
+            countingRef.current = false;
+          });
       } else {
-        // Delete sequentially to avoid state race conditions
-        ids
-          .reduce(
-            (p, id) => p.then(() => useTreeStore.getState().deleteNode(id)),
-            Promise.resolve(),
-          )
+        // 確認が要るかはゲートで決める（件数 0 なら確認なし）。
+        useTreeStore
+          .getState()
+          .deleteNodes(ids)
           .catch(() => {});
       }
     },
@@ -473,7 +484,8 @@ export function ScenesPanel() {
 
           {deleteConfirm && (
             <DeleteConfirmDialog
-              ids={deleteConfirm}
+              ids={deleteConfirm.ids}
+              reveal={deleteConfirm.reveal}
               childMap={childMap}
               nodeMap={nodeMap}
               onCancel={() => setDeleteConfirm(null)}

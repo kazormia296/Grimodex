@@ -38,6 +38,11 @@ import {
 } from "@/features/codex/phaseProjection";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { cmpKeys, generateKeyBetween } from "./fractionalIndex";
+import {
+  APPROVED_BY_GATE,
+  requestDeleteConfirm,
+  type DeleteNodeOptions,
+} from "./deleteConfirmGate";
 import { moveTreeNode } from "@/application/tree/moveTreeNode";
 import { createTreeNode } from "@/application/tree/createTreeNode";
 import {
@@ -800,7 +805,11 @@ interface TreeState {
     title: string,
     options?: TreeNodeMutationOptions,
   ) => Promise<void>;
-  deleteNode: (id: string) => Promise<void>;
+  deleteNode: (id: string, options?: DeleteNodeOptions) => Promise<void>;
+  deleteNodes: (
+    ids: readonly string[],
+    options?: DeleteNodeOptions,
+  ) => Promise<void>;
   updateSynopsis: (
     id: string,
     synopsis: string,
@@ -1566,7 +1575,29 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
     }
   },
 
-  async deleteNode(id) {
+  async deleteNodes(ids, options) {
+    // 対象の集合に 1 回だけ確認する（個々の削除で確認を重ねない）。
+    if (!options?.confirmed) {
+      const ok = await requestDeleteConfirm({
+        ids,
+        projectId: get().projectId,
+      });
+      if (!ok) return;
+    }
+    for (const id of ids) {
+      await get().deleteNode(id, { confirmed: APPROVED_BY_GATE });
+    }
+  },
+
+  async deleteNode(id, options) {
+    // 利用者の削除の入口。確認済みの印が無ければ、ゲートで件数を確かめてから消す。
+    if (!options?.confirmed) {
+      const ok = await requestDeleteConfirm({
+        ids: [id],
+        projectId: get().projectId,
+      });
+      if (!ok) return;
+    }
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
     const stickies = createOwnerStickyMemory(get().projectId);
     await deleteTreeSubtree(id, {

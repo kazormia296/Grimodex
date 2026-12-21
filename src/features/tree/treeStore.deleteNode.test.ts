@@ -6,6 +6,7 @@ import {
   treeStickyKeys,
 } from "@/features/editor/stickies/ownerStickyMemory";
 import { useTreeStore } from "./treeStore";
+import { registerDeleteConfirmGate } from "./deleteConfirmGate";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import {
   __resetChatNavigationGuardForTests,
@@ -125,6 +126,8 @@ const baseNode = {
 };
 
 beforeEach(() => {
+  // 削除の確認ゲートは別の試験で扱う。ここは本体の挙動だけを見るため、確認を通す。
+  registerDeleteConfirmGate(async () => true);
   vi.clearAllMocks();
   __resetChatNavigationGuardForTests();
   _resetQuiescenceLeasesForTests();

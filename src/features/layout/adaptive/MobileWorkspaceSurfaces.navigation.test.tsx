@@ -27,6 +27,7 @@ import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { AdaptiveWorkspaceShell } from "./AdaptiveWorkspaceShell";
 import { ConnectedMobileWorkspaceSurface } from "./MobileWorkspaceSurfaces";
 import { useCompactNavigationStore } from "./compactNavigationStore";
+import { CONFIRMED_IN_EXISTING_DIALOG } from "@/features/tree/deleteConfirmGate";
 
 const selectResult = vi.hoisted(() => vi.fn());
 const toastInfo = vi.hoisted(() => vi.fn());
@@ -34,7 +35,7 @@ const toastError = vi.hoisted(() => vi.fn());
 const getCodexEntry = vi.hoisted(() => vi.fn());
 const updateCodexEntry = vi.hoisted(() => vi.fn());
 const originalCreateNode = useTreeStore.getState().createNode;
-const originalDeleteNode = useTreeStore.getState().deleteNode;
+const originalDeleteNodes = useTreeStore.getState().deleteNodes;
 const originalMoveNode = useTreeStore.getState().moveNode;
 const originalSaveTypeAndSummary = useCodexStore.getState().saveTypeAndSummary;
 const searchResult = vi.hoisted(
@@ -111,7 +112,7 @@ beforeEach(async () => {
   useCompactNavigationStore.getState().openSurface("search");
   useTreeStore.setState({
     createNode: originalCreateNode,
-    deleteNode: originalDeleteNode,
+    deleteNodes: originalDeleteNodes,
     moveNode: originalMoveNode,
     activeSceneId: "scene-0",
     nodes: [
@@ -204,11 +205,11 @@ describe("ConnectedMobileWorkspaceSurface", () => {
 
   it("reports rejected move and delete actions without unhandled promises", async () => {
     const moveNode = vi.fn().mockRejectedValue(new Error("move failed"));
-    const deleteNode = vi.fn().mockRejectedValue(new Error("delete failed"));
+    const deleteNodes = vi.fn().mockRejectedValue(new Error("delete failed"));
     useCompactNavigationStore.getState().openSurface("scenes");
     useTreeStore.setState({
       moveNode,
-      deleteNode,
+      deleteNodes,
       nodes: [
         {
           id: "scene-0",
@@ -241,9 +242,18 @@ describe("ConnectedMobileWorkspaceSurface", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Oneの操作" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "削除" }));
-    fireEvent.click(screen.getByRole("button", { name: "削除する" }));
+    // 件数を数えてから確認が開く。
+    fireEvent.click(
+      await screen.findByRole(
+        "button",
+        { name: "削除する" },
+        { timeout: 5000 },
+      ),
+    );
     await waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
-    expect(deleteNode).toHaveBeenCalledWith("scene-1");
+    expect(deleteNodes).toHaveBeenCalledWith(["scene-1"], {
+      confirmed: CONFIRMED_IN_EXISTING_DIALOG,
+    });
   });
 
   it("creates a phone scene with history but without desktop rename/reveal intent", async () => {

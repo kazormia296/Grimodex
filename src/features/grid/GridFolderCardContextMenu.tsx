@@ -9,6 +9,12 @@ import {
   Trash2,
 } from "lucide-react";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { CONFIRMED_IN_EXISTING_DIALOG } from "@/features/tree/deleteConfirmGate";
+import {
+  countBeforeConfirm,
+  revealNotice,
+  type RevealCount,
+} from "@/features/tree/deleteRevealText";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -54,6 +60,7 @@ export function GridFolderCardContextMenu({
 }: Props) {
   const { t } = useTranslation();
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [reveal, setReveal] = useState<RevealCount | null>(null);
   const [busy, setBusy] = useState(false);
 
   const folder = useTreeStore((s) => s.nodes.find((n) => n.id === folderId));
@@ -66,7 +73,10 @@ export function GridFolderCardContextMenu({
     if (busy) return;
     setBusy(true);
     try {
-      await useTreeStore.getState().deleteNode(folderId);
+      // 件数の行を見せた確認の確定。ゲートは通さない（確認は 1 回）。
+      await useTreeStore
+        .getState()
+        .deleteNodes([folderId], { confirmed: CONFIRMED_IN_EXISTING_DIALOG });
       setDeleteOpen(false);
     } finally {
       setBusy(false);
@@ -103,7 +113,13 @@ export function GridFolderCardContextMenu({
           </ContextMenuItem>
 
           <ContextMenuItem
-            onSelect={() => setDeleteOpen(true)}
+            onSelect={() => {
+              // 確認を開く前に、開示場面の件数を数える。
+              void countBeforeConfirm([folderId]).then((counted) => {
+                setReveal(counted);
+                setDeleteOpen(true);
+              });
+            }}
             className="text-destructive focus:text-destructive"
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -127,6 +143,7 @@ export function GridFolderCardContextMenu({
                 "「{{title}}」と配下のすべてのシーンを削除します。元に戻せません。",
                 { title: folder?.title ?? "" },
               )}
+              {revealNotice(reveal, t) ? ` ${revealNotice(reveal, t)}` : null}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

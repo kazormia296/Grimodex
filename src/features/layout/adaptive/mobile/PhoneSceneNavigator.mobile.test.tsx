@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { CONFIRMED_IN_EXISTING_DIALOG } from "@/features/tree/deleteConfirmGate";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { PhoneSceneNavigator } from "./PhoneSceneNavigator";
@@ -11,7 +12,7 @@ describe("PhoneSceneNavigator mobile actions", () => {
 
   afterEach(cleanup);
 
-  it("creates documents and confirms destructive actions before dispatching them", () => {
+  it("creates documents and confirms destructive actions before dispatching them", async () => {
     const onCreateNode = vi.fn();
     const onSceneAction = vi.fn();
     render(
@@ -31,8 +32,15 @@ describe("PhoneSceneNavigator mobile actions", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "削除" }));
 
     expect(onSceneAction).not.toHaveBeenCalled();
-    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    // 件数を数えてから開くので、確認は非同期に現れる。
+    expect(
+      await screen.findByRole("alertdialog", {}, { timeout: 5000 }),
+    ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "削除する" }));
-    expect(onSceneAction).toHaveBeenCalledWith("s1", "delete");
+    expect(onSceneAction).toHaveBeenCalledWith(
+      "s1",
+      "delete",
+      CONFIRMED_IN_EXISTING_DIALOG,
+    );
   });
 });

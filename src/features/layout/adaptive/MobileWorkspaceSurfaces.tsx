@@ -35,6 +35,7 @@ import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import type { DeleteConfirmToken } from "@/features/tree/deleteConfirmGate";
 import {
   getCurrentProjectId,
   useProjectStore,
@@ -211,7 +212,7 @@ function ConnectedSceneSurface() {
   const nodes = useTreeStore((state) => state.nodes);
   const activeSceneId = useTreeStore((state) => state.activeSceneId);
   const createNode = useTreeStore((state) => state.createNode);
-  const deleteNode = useTreeStore((state) => state.deleteNode);
+  const deleteNodes = useTreeStore((state) => state.deleteNodes);
   const moveNode = useTreeStore((state) => state.moveNode);
   const active = useCompactNavigationStore(
     (state) => state.activeSurface === "scenes",
@@ -228,7 +229,11 @@ function ConnectedSceneSurface() {
     [nodes],
   );
 
-  const onSceneAction = (sceneId: string, action: PhoneSceneAction): void => {
+  const onSceneAction = (
+    sceneId: string,
+    action: PhoneSceneAction,
+    confirmed?: DeleteConfirmToken,
+  ): void => {
     const scene = nodes.find((node) => node.id === sceneId);
     if (!scene) return;
     const siblings = nodes
@@ -236,7 +241,8 @@ function ConnectedSceneSurface() {
       .sort((left, right) => left.sortOrder.localeCompare(right.sortOrder));
     const index = siblings.findIndex((node) => node.id === sceneId);
     if (action === "delete") {
-      runPhoneSceneMutation(deleteNode(sceneId));
+      // 確認は場面の操作の確認ダイアログで済んでいる（その確定の印を渡す）。
+      runPhoneSceneMutation(deleteNodes([sceneId], { confirmed }));
       return;
     }
     if (action === "move-up" && index > 0) {
