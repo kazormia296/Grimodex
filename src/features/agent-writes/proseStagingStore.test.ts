@@ -356,3 +356,31 @@ it("keeps another scene eligible for overlap after a partial response during tem
   expect(queue.completeRead(read, b, [rowB])).toEqual([wait]);
   expect(queue.unresolvedReads()).toBe(0);
 });
+
+it("marks pending rows in an unbound response and keeps the response range settled after rebinding", () => {
+  const owner = {
+    path: "/workspace",
+    openRevision: 1,
+    projectId: "A",
+    publication: 1,
+  };
+  let current: ProseOwner | null = owner;
+  const queue = createProseAdmission(() => current);
+  const a = { kind: "scene", sceneId: "a" } as const;
+  const first = { kind: "row", sceneId: "a", stagingId: "1" } as const;
+  const second = { sceneId: "a", stagingId: "2" };
+  const read = queue.beginRead(owner, a)!;
+  const [wait] = queue.completeRead(read, first, [first])!;
+  expect(queue.release(wait)).toBe(true);
+  queue.setSceneInputActive(owner, "a", true);
+  queue.setSceneInputActive(owner, "b", true);
+
+  current = null;
+  expect(queue.completeRead(read, a, [first, second])).toBeUndefined();
+  current = owner;
+  expect(queue.readMarks(owner, "a", "1").readUnknown).toBe(false);
+  expect(queue.readMarks(owner, "a", "2").readUnknown).toBe(true);
+  expect(queue.readMarks(owner, "b", "1").readUnknown).toBe(false);
+  expect(queue.completeRead(read, a, [first, second])).toBeUndefined();
+  expect(queue.select(() => true)).toBeUndefined();
+});

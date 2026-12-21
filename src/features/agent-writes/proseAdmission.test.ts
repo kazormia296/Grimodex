@@ -402,6 +402,23 @@ describe("prose admission", () => {
     expect(queue.readMarks(owner, "s", "1").readUnknown).toBe(true);
   });
 
+  it("marks read uncertainty only within the response range during temporary unbind", () => {
+    let current: ProseOwner | null = owner;
+    const queue = createProseAdmission(() => current);
+    const a = sceneRange("a");
+    const b = sceneRange("b");
+    const read = queue.beginRead(owner, projectRange)!;
+    expect(queue.narrowRead(read, [a, b])).toBe(true);
+    queue.setSceneInputActive(owner, "a", true);
+    queue.setSceneInputActive(owner, "b", true);
+
+    current = null;
+    expect(queue.completeRead(read, a, [rowRange("a", "1")])).toBeUndefined();
+    current = owner;
+    expect(queue.readMarks(owner, "a", "1").readUnknown).toBe(true);
+    expect(queue.readMarks(owner, "b", "1").readUnknown).toBe(false);
+  });
+
   it("narrows to confirmed scenes during temporary unbind", () => {
     let current: ProseOwner | null = owner;
     const queue = createProseAdmission(() => current);
@@ -417,7 +434,7 @@ describe("prose admission", () => {
     expect(queue.unresolvedReads()).toBe(0);
   });
 
-  it("rejects out-of-scope rows during temporary unbind and accepts a valid response", () => {
+  it("rejects out-of-scope rows during temporary unbind and keeps the read for a valid response after rebinding", () => {
     let current: ProseOwner | null = owner;
     const queue = createProseAdmission(() => current);
     const scene = sceneRange("a");
@@ -434,6 +451,23 @@ describe("prose admission", () => {
     expect(queue.readMarks(owner, "a", "1").readUnknown).toBe(false);
     expect(queue.completeRead(read, scene, [row])).toHaveLength(1);
     expect(queue.unresolvedReads()).toBe(0);
+  });
+
+  it("checks the response range independently of its rows during temporary unbind", () => {
+    let current: ProseOwner | null = owner;
+    const queue = createProseAdmission(() => current);
+    const read = queue.beginRead(owner, projectRange)!;
+    expect(queue.narrowRead(read, [sceneRange("a"), sceneRange("b")])).toBe(
+      true,
+    );
+    queue.setSceneInputActive(owner, "c", true);
+
+    current = null;
+    expect(
+      queue.completeRead(read, sceneRange("c"), [rowRange("c", "1")]),
+    ).toBeUndefined();
+    current = owner;
+    expect(queue.readMarks(owner, "c", "1").readUnknown).toBe(false);
   });
 
   it("keeps pending scenes when a settled scene responds during temporary unbind", () => {
@@ -468,6 +502,52 @@ describe("prose admission", () => {
     queue.setSceneInputActive(owner, "s", false);
     expect(queue.completeRead(read, row, [row])).toEqual([wait]);
     expect(queue.readMarks(owner, "s", "1").inputOverlap).toBe(true);
+  });
+
+  it("keeps input active in each publication when an earlier input end arrives during unbind", () => {
+    let current: ProseOwner | null = owner;
+    const queue = createProseAdmission(() => current);
+    const next = { ...owner, publication: 2 };
+    const row = rowRange("s", "1");
+    queue.setSceneInputActive(owner, "s", true);
+    current = next;
+    expect(queue.nextSequence(next)).toBeDefined();
+    queue.setSceneInputActive(next, "s", true);
+
+    current = null;
+    queue.setSceneInputActive(owner, "s", false);
+
+    current = next;
+    const nextRead = queue.beginRead(next, row)!;
+    expect(queue.completeRead(nextRead, row, [row])).toHaveLength(1);
+    expect(queue.readMarks(next, "s", "1").inputOverlap).toBe(true);
+    current = owner;
+    const earlierRead = queue.beginRead(owner, row)!;
+    expect(queue.completeRead(earlierRead, row, [row])).toHaveLength(1);
+    expect(queue.readMarks(owner, "s", "1").inputOverlap).toBe(true);
+  });
+
+  it("preserves an earlier read when its response arrives during unbind after a publication switch", () => {
+    let current: ProseOwner | null = owner;
+    const queue = createProseAdmission(() => current);
+    const next = { ...owner, publication: 2 };
+    const row = rowRange("s", "1");
+    const read = queue.beginRead(owner, row)!;
+    queue.setSceneInputActive(owner, "s", true);
+    current = next;
+    expect(queue.reads()).toEqual([]);
+
+    current = null;
+    expect(queue.completeRead(read, row, [row])).toBeUndefined();
+
+    current = owner;
+    expect({
+      readUnknown: queue.readMarks(owner, "s", "1").readUnknown,
+      admitted: queue.completeRead(read, row, [row]),
+    }).toMatchObject({
+      readUnknown: false,
+      admitted: [{ sceneId: "s", stagingId: "1" }],
+    });
   });
 
   it.each([

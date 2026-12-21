@@ -66,6 +66,12 @@ export function captureProseOwner(): ProseOwner | null {
   };
 }
 
+/**
+ * Call an admission API such as `discardStale()` once per confirmed publication,
+ * or call `setSceneInputActive(owner, sceneId, true)` again for active scenes after rebinding.
+ * During unbind, eligibility is limited to the last publication observed by admission.
+ * On permanent `null`, the caller disposes of state by ending the admission instance's lifetime.
+ */
 export function createProseAdmission(current = captureProseOwner) {
   const publications = new Map<string, PublicationReads>();
   const reads = new Map<ProseRead, ReadCoverage>();
@@ -210,7 +216,11 @@ export function createProseAdmission(current = captureProseOwner) {
         return endRead(read);
       return true;
     },
-    /** Returns admitted rows while bound, or undefined for rejection or unbound settlement. */
+    /**
+     * Returns admitted rows while bound. `undefined` indicates rejection or
+     * settlement of the response range during unbind, with no rows admitted.
+     * During unbind, `reads()` returns `[]`. The caller must reread the range after rebinding.
+     */
     completeRead(read: ProseRead, range: ReadRange, rows: readonly ReadRow[]) {
       const boundKey = currentKey();
       const coverage = reads.get(read);
