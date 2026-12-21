@@ -161,19 +161,13 @@ function mount() {
       ...(mode === "replace" && { replaceFrom: 0, replaceTo: 1 }),
       text: "案",
     };
+    const projection = {
+      keyRef: options.inputProjectionKeyRef,
+      readyRef: options.inputProjectionReadyRef,
+      documentKeyRef: options.loadedDocumentKeyRef,
+    };
     const state = useProseStagingStore.getState();
-    if (priority) {
-      const scope = {
-        sceneId: key.id,
-        documentKey: encodeDocumentKey(key),
-        projectionKey: null,
-        groupIndex: null,
-      };
-      const hold = acquireReproposalPriority(scope, proposal.stagingId)!;
-      expect(hold.handOff(proposal, scope, state.resurfaceNonce)).toEqual({
-        ok: true,
-      });
-    } else state.enqueue(proposal);
+    if (!priority) state.enqueue(proposal);
     const staging = renderHook(() =>
       useAgentProseStaging(
         editor,
@@ -186,9 +180,24 @@ function mount() {
         },
         undefined,
         ports,
+        priority ? projection : undefined,
       ),
     );
-    return { showProvidedText, atShow, leave: staging.unmount };
+    if (priority) {
+      const scope = {
+        sceneId: key.id,
+        documentKey: encodeDocumentKey(key),
+        projectionKey: projection.keyRef.current,
+        groupIndex: null,
+      };
+      act(() => {
+        const hold = acquireReproposalPriority(scope, proposal.stagingId)!;
+        expect(hold.handOff(proposal, scope, state.resurfaceNonce)).toEqual({
+          ok: true,
+        });
+      });
+    }
+    return { showProvidedText, atShow, projection, leave: staging.unmount };
   }
   return {
     save,
@@ -223,7 +232,7 @@ afterEach(async () => {
   cleanup();
   await advance();
   discardAllAutoSaves();
-  useProseStagingStore.getState().clear();
+  useProseStagingStore.setState(useProseStagingStore.getInitialState(), true);
   useInlineAiStore.setState(useInlineAiStore.getInitialState());
   resetPendingGuardThrottle();
   useExternalWriteStore.getState().clear();
@@ -619,6 +628,27 @@ it("引渡し後に保存中の追加入力で優先を解いても、次の通�
   expect(useProseStagingStore.getState().pending).toBeNull();
 });
 
+it("再描画前の変換終了でも投影の変わった提案を表示しない", async () => {
+  const { editor, stage } = mount();
+  Object.assign(editor.view, { composing: true });
+  const { projection, showProvidedText } = stage("append", true);
+  const state = useProseStagingStore.getState;
+  const proposal = state().pending;
+  expect(proposal?.receipt).toBeDefined();
+  expect(state().lastReleaseReason).toBe("suppressed");
+  Object.assign(editor.view, { composing: false });
+  const finishComposition = async (key: string) => {
+    projection.keyRef.current = key;
+    editor.view.dom.dispatchEvent(new Event("compositionend"));
+    await advance();
+  };
+  await finishComposition("other");
+  expect(state().pending).toBe(proposal);
+  expect(showProvidedText).not.toHaveBeenCalled();
+  await finishComposition("projection");
+  expect(showProvidedText).toHaveBeenCalledOnce();
+});
+
 it("保存列の決着後の再試行で表示が同期的に失敗しても優先を解く", async () => {
   const { stage } = mount();
   const prepared = runCoordinatedDocumentSave(key, async () => {});
@@ -681,6 +711,23 @@ it("T10 直接保存の失敗時に再照合から再保存しない", async () 
   expect(pending()).toBe(true);
   await advance(delay);
   expect(showProvidedText).toHaveBeenCalledTimes(1);
+});
+
+it("引渡し後に保存列が拒否されても未保存がなければ次の通知なしで一度表示する", async () => {
+  const { stage, write } = mount();
+  const saving = runCoordinatedDocumentSave(key, async () => {
+    throw new Error("disk");
+  });
+  const { showProvidedText, atShow } = stage("append", true);
+  expect(showProvidedText).not.toHaveBeenCalled();
+  await act(async () => {
+    await expect(saving).rejects.toThrow("disk");
+  });
+  await advance();
+  expect(useProseStagingStore.getState().lastReleaseReason).toBe("save-failed");
+  expect(atShow).toEqual([false]);
+  expect(useProseStagingStore.getState().pending).toBeNull();
+  expect(write).not.toHaveBeenCalled();
 });
 
 it("引渡し後の保存列が失敗しても次の通常保存で再試行できる", async () => {

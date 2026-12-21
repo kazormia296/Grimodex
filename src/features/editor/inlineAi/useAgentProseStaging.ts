@@ -366,7 +366,7 @@ export function useAgentProseStaging(
         surface(
           () =>
             cancelled ||
-            latest !== current.latest ||
+            (latest !== undefined && latest !== current.latest) ||
             !isCurrentMutationAuthority(authority),
           notice,
         );
@@ -538,9 +538,9 @@ export function useAgentProseStaging(
         void awaitCoordinatedDocumentMutationsForDocuments([key]).then(
           resume,
           () => {
-            if (!hold || state().reproposalHold !== hold) return resume();
-            attempting = false;
-            hold.release("save-failed");
+            if (hold && state().reproposalHold === hold)
+              hold.release("save-failed");
+            resume();
           },
         );
         return;
@@ -622,7 +622,9 @@ export function useAgentProseStaging(
           });
         waiting = true;
         waitTimer = setTimeout(() => settle(expire), SAVE_WAIT_MS);
-        void saveDocument(key, canSave, { prepare: true })
+        const saving = saveDocument(key, canSave, { prepare: true });
+        if (hold) hold.saving = saving;
+        void saving
           .then(saved, (error) =>
             settle(() => {
               hold?.release("save-failed");

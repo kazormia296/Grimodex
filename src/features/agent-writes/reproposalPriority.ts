@@ -6,6 +6,7 @@ import {
   type EncodedDocumentKey,
 } from "@/features/editor/document/documentKey";
 import {
+  currentDocumentMutationSettled,
   hasPendingCoordinatedDocumentMutation,
   isExclusiveDocumentLeaseActive,
   subscribeExclusiveDocumentLease,
@@ -68,26 +69,28 @@ export interface StagingPane {
   isRecipient: boolean;
   awaiting?: ReproposalPriorityHold;
   latest?: number;
-  late?: ReproposalReceipt | false;
+  late?: {
+    receipt: ReproposalReceipt | false;
+    expiresAt: number;
+    clear(): void;
+  };
 }
 
 export interface ReproposalReceipt {
   readonly scope: ProseStagingScope;
-  readonly pane?: StagingPane;
+  readonly pane: StagingPane;
   matches(pane: StagingPane): boolean;
 }
 
 function receiptFor(
   scope: ProseStagingScope,
-  pane?: StagingPane,
+  pane: StagingPane,
 ): ReproposalReceipt {
   return {
     scope,
     pane,
     matches(current) {
-      return (
-        (!pane || pane === current) && sameScope(scope, currentScope(current))
-      );
+      return pane === current && sameScope(scope, currentScope(current));
     },
   };
 }
@@ -123,6 +126,7 @@ export interface ReproposalPriorityHold {
   readonly scope: ProseStagingScope;
   readonly stagingId: string;
   readonly expiresAt: number;
+  saving?: Promise<void>;
   bind(pane: StagingPane): void;
   leave(pane: StagingPane): void;
   skipDisplay(hasEditor: boolean): void;
@@ -159,6 +163,38 @@ function occupied() {
   return reproposalHold !== null || pending !== null;
 }
 
+// 応答が返らなくても、期限や離脱でペインへの参照を外す。
+function onSaveSettled(saving: Promise<void>, clear: () => void) {
+  let notify: (() => void) | undefined = clear;
+  const settled = () => notify?.();
+  void saving.then(settled, settled);
+  return () => {
+    notify = undefined;
+  };
+}
+
+// 取消の通知は保存の決着前に届く。決着後の独立した通知には引き継がない。
+function expectLateNotice(
+  pane: StagingPane,
+  saving: Promise<void> | undefined,
+  receipt: ReproposalReceipt | false,
+) {
+  if (!saving) return;
+  const clear = () => {
+    if (pane.late?.clear !== clear) return;
+    pane.late = undefined;
+    clearTimeout(timer);
+    unsubscribe();
+  };
+  const unsubscribe = onSaveSettled(saving, clear);
+  const timer = setTimeout(clear, REPROPOSAL_PRIORITY_MS);
+  pane.late = {
+    receipt,
+    expiresAt: Date.now() + REPROPOSAL_PRIORITY_MS,
+    clear,
+  };
+}
+
 // 初回取得で接続する。保持を参照し続けず、期限後も同じペインで通知と表示を照合する。
 const receiver = {
   update(pane: StagingPane, leaving = false) {
@@ -166,7 +202,7 @@ const receiver = {
     if (leaving) {
       hold?.leave(pane);
       pane.latest = undefined;
-      pane.late = undefined;
+      pane.late?.clear();
     } else hold?.bind(pane);
     const receipt = state().pending?.receipt;
     if (receipt?.pane === pane && (leaving || !receipt.matches(pane)))
@@ -176,12 +212,14 @@ const receiver = {
     pane: StagingPane,
     nonce: number,
   ): ReproposalNotice | false | undefined {
-    const receipt = pane.late;
-    pane.late = undefined;
+    const late = pane.late;
+    late?.clear();
     const notice = state().reproposalHold?.notice(pane, nonce);
     if (notice !== undefined) return notice;
     if (pane.latest !== undefined) pane.latest = nonce;
-    if (!receipt) return receipt;
+    if (!late || Date.now() >= late.expiresAt) return;
+    const { receipt } = late;
+    if (!receipt) return false;
     return {
       receipt,
       cancelled: () =>
@@ -225,7 +263,7 @@ export function acquireReproposalPriority(
     owner = pane;
     pane.awaiting = hold;
     pane.latest = state().resurfaceNonce;
-    pane.late = undefined;
+    pane.late?.clear();
     const loaded = pane.projection?.documentKeyRef?.current;
     if (loaded && scope.documentKey !== encodeDocumentKey(key)) {
       unsubscribeLease();
@@ -277,14 +315,18 @@ export function acquireReproposalPriority(
       for (const dispose of disposers) dispose();
       if (owner?.awaiting === hold) {
         owner.awaiting = undefined;
-        if (reason === "superseded") owner.late = false;
-        else if (
+        if (
+          reason === "superseded" ||
           reason === "expired" ||
           reason === "lease-released" ||
           (reason === "scope-changed" &&
             hasPendingCoordinatedDocumentMutation(key))
         )
-          owner.late = receiptFor(scope, owner);
+          expectLateNotice(
+            owner,
+            hold.saving ?? currentDocumentMutationSettled(key),
+            reason === "superseded" ? false : receiptFor(scope, owner),
+          );
       }
       const lostScope =
         reason === "left-scene" ||
@@ -322,7 +364,7 @@ export function acquireReproposalPriority(
       return true;
     },
     handOff(proposal, current, nonce) {
-      if (!active()) return { ok: false, reason: "no-hold" };
+      if (!active() || !owner) return { ok: false, reason: "no-hold" };
       if (nonce !== state().resurfaceNonce)
         return { ok: false, reason: "stale-notice" };
       if (!isReproposalPriorityHeld()) {

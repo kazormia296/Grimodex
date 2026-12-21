@@ -4,6 +4,7 @@ import {
   documentKeyForEditor,
   encodeDocumentKey,
 } from "@/features/editor/document/documentKey";
+import { runCoordinatedDocumentSave } from "@/features/editor/document/documentSaveCoordinator";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
@@ -15,9 +16,10 @@ import {
 import { useProseStagingStore as store } from "./proseStagingStore";
 import { REPROPOSAL_PRIORITY_MS } from "./reproposalPriorityTiming";
 
+const key = documentKeyForEditor("scene", "scene");
 const scope: ProseStagingScope = {
-  sceneId: "scene",
-  documentKey: encodeDocumentKey(documentKeyForEditor("scene", "scene")),
+  sceneId: key.id,
+  documentKey: encodeDocumentKey(key),
   projectionKey: "projection",
   groupIndex: 0,
 };
@@ -30,11 +32,27 @@ const proposal = {
 const state = store.getState;
 const acquire = () => acquireReproposalPriority(scope, proposal.stagingId)!;
 
+function bind() {
+  const hold = acquire();
+  const pane = {
+    sceneId: scope.sceneId,
+    groupIndex: 0 as const,
+    isRecipient: true,
+    projection: {
+      keyRef: { current: scope.projectionKey! },
+      readyRef: { current: true },
+      documentKeyRef: { current: key },
+    },
+  };
+  hold.bind(pane);
+  return { hold, pane };
+}
+
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => {
   const hold = state().reproposalHold;
   hold?.release("workspace-reset");
-  store.setState(store.getInitialState());
+  store.setState(store.getInitialState(), true);
   useInlineAiStore.getState().reset();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -82,7 +100,7 @@ describe("再提示の優先", () => {
   ] satisfies ReproposalReleaseReason[])(
     "解除理由 %s で保持とタイマーを外す",
     (reason) => {
-      const hold = acquire();
+      const { hold } = bind();
       expect(hold.handOff(proposal, scope, 0)).toEqual({ ok: true });
       const pending = state().pending;
       hold.release(reason);
@@ -99,7 +117,7 @@ describe("再提示の優先", () => {
   );
 
   it("同じ ID の元要求だけ失効し、引渡し後も表示成立まで保持する", () => {
-    const hold = acquire();
+    const { hold } = bind();
     state().enqueue(proposal);
     expect(hold.supersede()).toBe(true);
     expect(state().pending).toBeNull();
@@ -136,6 +154,44 @@ describe("再提示の優先", () => {
     expect(state().reproposalHold).toBeNull();
   });
 
+  it("後続の保存を待たずに元の保存の決着で遅着の抑止を終える", async () => {
+    const first = runCoordinatedDocumentSave(key, async () => {});
+    const { hold, pane } = bind();
+    hold.release("superseded");
+    const next = runCoordinatedDocumentSave(key, async () =>
+      state().receiver!.notice(pane, 1),
+    );
+    await first;
+    await expect(next).resolves.toBeUndefined();
+  });
+
+  it.each(["保存の拒否", "期限", "タイマーの遅れ"])(
+    "別 ID への交替後の%sで遅着の抑止を終える",
+    async (exit) => {
+      let fail!: (error: Error) => void;
+      const wait = new Promise<void>((_, reject) => {
+        fail = reject;
+      });
+      const saving = runCoordinatedDocumentSave(key, () => wait);
+      const { hold, pane } = bind();
+      hold.release("superseded");
+      await vi.advanceTimersByTimeAsync(0);
+      const reject = async () => {
+        fail(new Error("save failed"));
+        await expect(saving).rejects.toThrow("save failed");
+      };
+      try {
+        if (exit === "保存の拒否") await reject();
+        else if (exit === "期限")
+          await vi.advanceTimersByTimeAsync(REPROPOSAL_PRIORITY_MS);
+        else vi.setSystemTime(Date.now() + REPROPOSAL_PRIORITY_MS);
+        expect(state().receiver!.notice(pane, 1)).toBeUndefined();
+      } finally {
+        if (exit !== "保存の拒否") await reject();
+      }
+    },
+  );
+
   it.each([
     ["stale-notice", null, () => state().requestResurface(scope.sceneId)],
     ["scope-mismatch", "scope-changed", () => {}],
@@ -152,7 +208,7 @@ describe("再提示の優先", () => {
     ],
     ["no-hold", null, () => state().reproposalHold!.release("left-scene")],
   ] as const)("引渡し %s → %s", (reason, released, arrange) => {
-    const hold = acquire();
+    const { hold } = bind();
     arrange();
     const current =
       reason === "scope-mismatch"
@@ -171,19 +227,7 @@ describe("再提示の優先", () => {
   });
 
   it("結び付いた通知が抑止されたときは優先だけを解いて通常の引渡しに戻す", () => {
-    const hold = acquire();
-    const pane = {
-      sceneId: scope.sceneId,
-      groupIndex: 0 as const,
-      isRecipient: true,
-      projection: {
-        keyRef: { current: scope.projectionKey! },
-        readyRef: { current: true },
-        documentKeyRef: {
-          current: documentKeyForEditor("scene", scope.sceneId),
-        },
-      },
-    };
+    const { hold, pane } = bind();
     const notice = hold.notice(pane, 0);
     expect(notice).toBeTruthy();
     expect(notice && notice.deliver(proposal, true)).toBe(false);
@@ -203,7 +247,7 @@ describe("再提示の優先", () => {
     [true, "suppressed"],
     [false, "no-target"],
   ] as const)("表示を見送ると優先だけを解く（editor=%s）", (editor, reason) => {
-    const hold = acquire();
+    const { hold } = bind();
     expect(hold.handOff(proposal, scope, 0)).toEqual({ ok: true });
     const pending = state().pending;
     hold.skipDisplay(editor);
