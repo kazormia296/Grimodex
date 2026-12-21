@@ -11,6 +11,7 @@ import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   createEditorInstanceId,
   documentKeyForEditor,
+  encodeDocumentKey,
 } from "@/features/editor/document/documentKey";
 import { externalDocumentStateKey } from "@/features/concurrency/externalWriteStore";
 import {
@@ -116,11 +117,20 @@ vi.mock("@/features/editor/inlineAi/inlineAiStore", () => {
   };
 });
 
+import { acquireReproposalPriority } from "@/features/agent-writes/reproposalPriority";
 import { REPROPOSAL_PRIORITY_MS } from "@/features/agent-writes/reproposalPriorityTiming";
-import { SAVE_WAIT_MS, useAgentProseStaging } from "./useAgentProseStaging";
+import { useAgentProseStaging } from "./useAgentProseStaging";
 
-it("保存待ちと再提示の優先は同じ期限を使う", () => {
-  expect(SAVE_WAIT_MS).toBe(REPROPOSAL_PRIORITY_MS);
+it("保持なしの zen 切替では初読をやり直さない", async () => {
+  const { rerender } = renderHook(
+    (group: 0 | undefined) =>
+      useAgentProseStaging(null, "scene-1", diffApi, group),
+    { initialProps: 0 as 0 | undefined },
+  );
+  rerender(undefined);
+  rerender(0);
+  await flush();
+  expect(h.loadLatestProposedProse).toHaveBeenCalledOnce();
 });
 
 const diffApi = {
@@ -520,18 +530,17 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
     "%s で進行中の待ちを終了し、遅い決着では表示も再送もしない",
     async (exit) => {
       const { proposal, resolve, transaction } = start();
-      const store = useProseStagingStore.getState();
-      const hold = store.acquireReproposalPriority(
+      const hold = acquireReproposalPriority(
         {
           sceneId: proposal.sceneId,
-          documentKey: null,
+          documentKey: encodeDocumentKey(key),
           projectionKey: null,
-          groupIndex: null,
+          groupIndex: 0,
         },
         proposal.stagingId,
       )!;
-      if (exit === "失効") store.supersedeStagedProposal(hold);
-      else store.releaseReproposalPriority(hold, "scope-changed");
+      if (exit === "失効") hold.supersede();
+      else hold.release("scope-changed");
       expect(pending()).toBeNull();
       expect(vi.getTimerCount()).toBe(exit === "失効" ? 1 : 0);
       dirty(false);
@@ -553,7 +562,7 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
     );
     const read = vi.spyOn(useProseStagingStore, "getState");
     transaction();
-    await vi.advanceTimersByTimeAsync(9_999);
+    await vi.advanceTimersByTimeAsync(REPROPOSAL_PRIORITY_MS - 1);
     expect(read).not.toHaveBeenCalled();
     expect(pending()).toBe(proposal);
     expect(h.toastError).not.toHaveBeenCalled();

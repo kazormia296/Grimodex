@@ -23,6 +23,10 @@ import { createCloseQuiescenceController } from "@/application/lifecycle/closeQu
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import * as prose from "@/features/agent-writes/prose";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
+import {
+  acquireReproposalPriority,
+  isReproposalPriorityHeld,
+} from "@/features/agent-writes/reproposalPriority";
 import { DEFAULT_AI_POLICY } from "@/features/ai-policy/types";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -65,6 +69,7 @@ import {
   _resetRetainedEditorRecoveryDraftsForTests,
   saveScene,
 } from "./editorSaveRegistry";
+import * as registry from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
 import { STAGED_PROSE_COMMITTED } from "./inlineAi/stagedProsePreview";
 import { INLINE_AI_COMMANDS } from "./inlineAi/inlineAiCommands";
@@ -696,19 +701,27 @@ describe("作者の本文提案の取り消し", () => {
   describe("再提示の優先", () => {
     const state = useProseStagingStore.getState;
     const acquire = () =>
-      state().acquireReproposalPriority(
+      acquireReproposalPriority(
         {
           sceneId: SCENE,
-          documentKey: null,
-          projectionKey: null,
-          groupIndex: null,
+          documentKey: encodeDocumentKey(documentKeyForEditor("scene", SCENE)),
+          projectionKey: document.querySelector<HTMLElement>(
+            "[data-editor-target-projection-key]",
+          )!.dataset.editorTargetProjectionKey!,
+          groupIndex: 0,
         },
         STAGING,
       )!;
     let shown: string[];
     let unsubscribe: () => void;
 
-    async function undoAndWait() {
+    function changeProjection() {
+      useTabStore.setState(({ tabs }) => ({
+        tabs: tabs.map((tab) => ({ ...tab, overridePhaseId: "other" })),
+      }));
+    }
+
+    async function undoAndWait(saveGate?: ReturnType<typeof deferred>) {
       harness.autoSaveDelay = 60_000;
       const editor = await accepted();
       shown = [];
@@ -722,8 +735,14 @@ describe("作者の本文提案の取り消し", () => {
       });
       revertGate = deferred();
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-      const release = vi.spyOn(state(), "releaseReproposalPriority");
-      const handOff = vi.spyOn(state(), "handOffReproposal");
+
+      const save = registry.saveDocument;
+      const waited = vi
+        .spyOn(registry, "saveDocument")
+        .mockImplementationOnce(async (...args) => {
+          await save(...args);
+          if (saveGate) await saveGate.promise;
+        });
       await act(async () => {
         expect(editor.commands.undo()).toBe(true);
         acquire();
@@ -735,8 +754,11 @@ describe("作者の本文提案の取り消し", () => {
         });
       });
       expect(revertRequests).toHaveLength(1);
-      expect(state().isReproposalPriorityHeld()).toBe(true);
-      return { release, handOff, hold: state().reproposalHold! };
+      expect(isReproposalPriorityHeld()).toBe(true);
+      const hold = state().reproposalHold!;
+      const release = vi.spyOn(hold, "release");
+      const handOff = vi.spyOn(hold, "handOff");
+      return { release, handOff, editor, undone: editor.state.doc, waited };
     }
 
     afterEach(() => unsubscribe?.());
@@ -750,23 +772,136 @@ describe("作者の本文提案の取り消し", () => {
     }
 
     it("取消成功で元の保存待ちを失効し、同じ ID を一度引き渡して表示成立で解く", async () => {
-      const { release, handOff, hold } = await undoAndWait();
+      const { release, handOff } = await undoAndWait();
       await act(async () => revertGate!.release());
       expect(state().supersededRequest?.stagingId).toBe(STAGING);
       expect(handOff).toHaveReturnedWith({ ok: true });
-      expect(release).toHaveBeenCalledExactlyOnceWith(hold, "shown");
+      expect(release).toHaveBeenCalledExactlyOnceWith("shown");
       expect(shown).toEqual([STAGING]);
       expect(diff()).toBe(PROPOSAL);
+      checkExit();
+    });
+
+    function pauseRead(index: 1 | 2) {
+      const gate = deferred();
+      const read = prose.loadLatestProposedProse;
+      const load = vi.spyOn(prose, "loadLatestProposedProse");
+      if (index === 2) load.mockImplementationOnce(read);
+      load.mockImplementationOnce(async (...args) => {
+        const result = await read(...args);
+        await gate.promise;
+        return result;
+      });
+      return { gate, load };
+    }
+
+    it.each([1, 2] as const)(
+      "%i 回目の読込中に期限が来ても通常の受取を続ける",
+      async (index) => {
+        const { release, waited } = await undoAndWait();
+        const { gate, load } = pauseRead(index);
+        await act(async () => revertGate!.release());
+        expect(load).toHaveBeenCalledTimes(index);
+        await expect(waited.mock.results[0].value).resolves.toBeUndefined();
+        expect(shown).toEqual([]);
+        await act(() => vi.advanceTimersByTimeAsync(10_000));
+        expect(release).toHaveBeenCalledExactlyOnceWith("expired");
+        await act(async () => gate.release());
+        expect(shown).toEqual([STAGING]);
+        checkExit();
+      },
+    );
+
+    it("保存待ちの決着より先に再読が終わっても元要求に戻らず、閉じた後も旧 redo を止める", async () => {
+      const gate = deferred();
+      const { editor, undone, waited } = await undoAndWait(gate);
+      await act(async () => revertGate!.release());
+      expect(shown).toEqual([STAGING]);
+      expect(staging).toBe("proposed");
+      expect(body.content).toBe(JSON.stringify(undone.toJSON()));
+      await act(async () => gate.release());
+      expect(waited).toHaveBeenCalledOnce();
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "あとで" })),
+      );
+      expect(diff()).toBeNull();
+      act(() => {
+        redo(editor.state, editor.view.dispatch);
+        expect(editor.state.doc.eq(undone)).toBe(true);
+        editor.commands.insertContent("手入力");
+        const edited = editor.state.doc;
+        expect(editor.commands.undo()).toBe(true);
+        expect(redo(editor.state, editor.view.dispatch)).toBe(true);
+        expect(editor.state.doc.eq(edited)).toBe(true);
+      });
+      expect(shown).toEqual([STAGING]);
+      checkExit();
+    });
+
+    it("再読中の重複通知では古い読込が最新の保持を解かない", async () => {
+      const { release, handOff } = await undoAndWait();
+      const { gate, load } = pauseRead(2);
+      await act(async () => revertGate!.release());
+      const latest = deferred();
+      load.mockImplementationOnce(async () => {
+        await latest.promise;
+        return { sceneId: SCENE, stagingId: STAGING, mode, text: PROPOSAL };
+      });
+      await act(async () => state().requestResurface(SCENE));
+      await act(async () => gate.release());
+      expect(handOff).not.toHaveBeenCalled();
+      expect(release).not.toHaveBeenCalled();
+      await act(async () => latest.release());
+      expect(shown).toEqual([STAGING]);
+      expect(release).toHaveBeenCalledExactlyOnceWith("shown");
+      checkExit();
+    });
+
+    it.each([true, false])(
+      "引渡し済みの pending は重複通知で消えず一度表示（期限切れ=%s）",
+      async (expired) => {
+        const { release, handOff } = await undoAndWait();
+        const lease = acquireExclusiveDocumentMutationLease(
+          documentKeyForEditor("scene", SCENE),
+        );
+        await act(async () => revertGate!.release());
+        const pending = state().pending;
+        expect(pending?.stagingId).toBe(STAGING);
+        await act(async () => state().requestResurface(SCENE));
+        expect(handOff).toHaveReturnedWith({ ok: false, reason: "duplicate" });
+        expect(release).not.toHaveBeenCalled();
+        if (expired) await act(() => vi.advanceTimersByTimeAsync(10_000));
+        expect(state().pending).toBe(pending);
+        await act(async () => lease.release());
+        expect(release).toHaveBeenCalledExactlyOnceWith(
+          expired ? "expired" : "lease-released",
+        );
+        expect(shown).toEqual([STAGING]);
+        checkExit();
+      },
+    );
+
+    it("別 ID への交替後、古い読込は新 pending を上書きしない", async () => {
+      const { release } = await undoAndWait();
+      const { gate } = pauseRead(2);
+      await act(async () => revertGate!.release());
+      const next = { sceneId: "other", stagingId: "other", mode, text: "次" };
+      act(() => state().enqueue(next));
+      await act(async () => gate.release());
+      expect(release).toHaveBeenCalledExactlyOnceWith("superseded");
+      expect(state().pending).toBe(next);
+      expect(shown).toEqual([]);
+      act(() => state().clear());
       checkExit();
     });
 
     it.each([true, false])(
       "期限後に別文書を開始、取消応答あり=%s",
       async (reply) => {
-        const { release, hold } = await undoAndWait();
+        const { release, editor, undone } = await undoAndWait();
         await act(() => vi.advanceTimersByTimeAsync(10_000));
-        expect(state().isReproposalPriorityHeld()).toBe(false);
-        expect(release).toHaveBeenCalledExactlyOnceWith(hold, "expired");
+        expect(isReproposalPriorityHeld()).toBe(false);
+        expect(release).toHaveBeenCalledExactlyOnceWith("expired");
         const other = new Editor({ extensions: [StarterKit] });
         const key = encodeDocumentKey(documentKeyForEditor("scene", "other"));
         const unregister = registerEditorDocument(other, () => key);
@@ -792,6 +927,11 @@ describe("作者の本文提案の取り消し", () => {
           expect(shown).toEqual([]);
           checkExit();
           if (!reply) return;
+          expect(deferralMarker).toBe("1");
+          expect(body.content).toBe(JSON.stringify(undone.toJSON()));
+          expect(redoDepth(editor.state)).toBeGreaterThan(0);
+          act(() => redo(editor.state, editor.view.dispatch));
+          expect(editor.state.doc.eq(undone)).toBe(true);
           vi.useRealTimers();
           cleanup();
           useInlineAiStore.getState().reset();
@@ -807,34 +947,30 @@ describe("作者の本文提案の取り消し", () => {
       },
     );
 
-    it.each(["left-scene", "scope-changed", "lease-released"])(
-      "再読中の %s で旧面に表示しない",
+    it.each(["left-scene", "scope-changed", "workspace-reset"])(
+      "読込中の %s で旧面に表示しない",
       async (reason) => {
-        const { release, hold } = await undoAndWait();
+        const { release } = await undoAndWait();
         proposalGate = deferred();
         await act(async () => revertGate!.release());
         expect(staging).toBe("proposed");
         act(() => {
           if (reason === "left-scene") cleanup();
-          else if (reason === "scope-changed")
-            useInlineAiStore.setState({ projectionKey: "other" });
-          else
-            acquireExclusiveDocumentMutationLease(
-              documentKeyForEditor("scene", SCENE),
-            ).release();
+          else if (reason === "scope-changed") changeProjection();
+          else publishCurrentProjectId("other");
         });
         await act(async () => proposalGate.release());
-        expect(release).toHaveBeenCalledExactlyOnceWith(hold, reason);
+        expect(release).toHaveBeenCalledExactlyOnceWith(reason);
         expect(shown).toEqual([]);
         checkExit();
       },
     );
 
     it("応答前に投影が変われば元の面に表示しない", async () => {
-      const { release, hold } = await undoAndWait();
-      act(() => useInlineAiStore.setState({ projectionKey: "other" }));
+      const { release } = await undoAndWait();
+      act(changeProjection);
       await act(async () => revertGate!.release());
-      expect(release).toHaveBeenCalledExactlyOnceWith(hold, "scope-changed");
+      expect(release).toHaveBeenCalledExactlyOnceWith("scope-changed");
       expect(shown).toEqual([]);
       checkExit();
     });
@@ -842,7 +978,7 @@ describe("作者の本文提案の取り消し", () => {
     it.each(["no-target", "suppressed", "load-failed", "show-failed"])(
       "再提示が %s なら保持を残さない",
       async (reason) => {
-        const { release, hold } = await undoAndWait();
+        const { release } = await undoAndWait();
         const load = vi.spyOn(prose, "loadLatestProposedProse");
         if (reason === "no-target") load.mockResolvedValueOnce(null);
         if (reason === "load-failed")
@@ -854,7 +990,7 @@ describe("作者の本文提案の取り消し", () => {
           replaceTo = 999;
         }
         await act(async () => revertGate!.release());
-        expect(release).toHaveBeenCalledExactlyOnceWith(hold, reason);
+        expect(release).toHaveBeenCalledExactlyOnceWith(reason);
         expect(shown).toEqual([]);
         checkExit();
       },
@@ -864,16 +1000,16 @@ describe("作者の本文提案の取り消し", () => {
       "自動保存が %s で終われば再提示を待たない",
       async (reason) => {
         const editor = await accepted();
-        const release = vi.spyOn(state(), "releaseReproposalPriority");
+
         revertFault =
           reason === "normal-save" ? "stage revert deferred" : "write failed";
         act(() => {
           editor.commands.undo();
           acquire();
         });
-        const hold = state().reproposalHold;
+        const release = vi.spyOn(state().reproposalHold!, "release");
         await waitFor(() =>
-          expect(release).toHaveBeenCalledExactlyOnceWith(hold, reason),
+          expect(release).toHaveBeenCalledExactlyOnceWith(reason),
         );
         expect(state().reproposalHold).toBeNull();
         expect(diff()).toBeNull();
@@ -884,11 +1020,11 @@ describe("作者の本文提案の取り消し", () => {
     it.each(["normal-save", "save-failed"])(
       "取消から %s で表示せず優先を解く",
       async (reason) => {
-        const { release, hold } = await undoAndWait();
+        const { release } = await undoAndWait();
         revertFault =
           reason === "normal-save" ? "stage revert deferred" : "write failed";
         await act(async () => revertGate!.release());
-        expect(release).toHaveBeenCalledExactlyOnceWith(hold, reason);
+        expect(release).toHaveBeenCalledExactlyOnceWith(reason);
         expect(state().reproposalHold).toBeNull();
         expect(state().pending).toBeNull();
         expect(ordinaryPayloads).toHaveLength(reason === "normal-save" ? 1 : 0);

@@ -4,12 +4,15 @@ import {
   documentKeyForEditor,
   encodeDocumentKey,
 } from "@/features/editor/document/documentKey";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
-  useProseStagingStore as store,
+  acquireReproposalPriority,
+  isReproposalPriorityHeld,
   type ProseStagingScope,
   type ReproposalReleaseReason,
-} from "./proseStagingStore";
+} from "./reproposalPriority";
+import { useProseStagingStore as store } from "./proseStagingStore";
 import { REPROPOSAL_PRIORITY_MS } from "./reproposalPriorityTiming";
 
 const scope: ProseStagingScope = {
@@ -25,13 +28,12 @@ const proposal = {
   mode: "insert",
 } as const;
 const state = store.getState;
-const acquire = () =>
-  state().acquireReproposalPriority(scope, proposal.stagingId)!;
+const acquire = () => acquireReproposalPriority(scope, proposal.stagingId)!;
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => {
   const hold = state().reproposalHold;
-  if (hold) state().releaseReproposalPriority(hold, "workspace-reset");
+  hold?.release("workspace-reset");
   store.setState(store.getInitialState());
   useInlineAiStore.getState().reset();
   vi.restoreAllMocks();
@@ -43,22 +45,22 @@ describe("再提示の優先", () => {
     const hold = acquire();
     expect(hold.expiresAt).toBe(Date.now() + 10_000);
     vi.advanceTimersByTime(9_999);
-    expect(state().isReproposalPriorityHeld()).toBe(true);
+    expect(isReproposalPriorityHeld()).toBe(true);
     expect(acquire()).toBeNull();
     vi.advanceTimersByTime(1);
-    expect(state().isReproposalPriorityHeld()).toBe(false);
+    expect(isReproposalPriorityHeld()).toBe(false);
     expect(state().reproposalHold).toBeNull();
   });
 
   it("掃除の遅れは同期判定に影響せず、読みでは更新せず次の取得で交替する", () => {
     const old = acquire();
     vi.setSystemTime(old.expiresAt);
-    expect(state().isReproposalPriorityHeld()).toBe(false);
+    expect(isReproposalPriorityHeld()).toBe(false);
     expect(state().reproposalHold).toBe(old);
     const next = acquire();
     expect(next.token).not.toBe(old.token);
-    expect(state().releaseReproposalPriority(old, "shown")).toBe(false);
-    expect(state().supersedeStagedProposal(old)).toBe(false);
+    old.release("shown");
+    expect(old.supersede()).toBe(false);
     expect(state().reproposalHold).toBe(next);
     expect(vi.getTimerCount()).toBe(1);
   });
@@ -81,8 +83,9 @@ describe("再提示の優先", () => {
     "解除理由 %s で保持とタイマーを外す",
     (reason) => {
       const hold = acquire();
-      expect(state().releaseReproposalPriority(hold, reason)).toBe(true);
+      hold.release(reason);
       expect(state().reproposalHold).toBeNull();
+      expect(state().lastReleaseReason).toBe(reason);
       expect(vi.getTimerCount()).toBe(0);
     },
   );
@@ -90,19 +93,21 @@ describe("再提示の優先", () => {
   it("同じ ID の元要求だけ失効し、引渡し後も表示成立まで保持する", () => {
     const hold = acquire();
     state().enqueue(proposal);
-    expect(state().supersedeStagedProposal(hold)).toBe(true);
+    expect(hold.supersede()).toBe(true);
     expect(state().pending).toBeNull();
     const first = state().supersededRequest;
     expect(first).toEqual({ stagingId: "p", epoch: 1 });
     expect(state().reproposalHold).toBe(hold);
-    expect(state().handOffReproposal(hold, proposal, scope, 0)).toEqual({
+    expect(hold.handOff(proposal, scope, 0)).toEqual({
       ok: true,
     });
+    expect(hold.supersede()).toBe(true);
+    expect(state().supersededRequest).toBe(first);
     expect(state().pending).toBe(proposal);
     expect(state().reproposalHold).toBe(hold);
-    expect(state().releaseReproposalPriority(hold, "shown")).toBe(true);
+    hold.release("shown");
     expect(state().reproposalHold).toBeNull();
-    state().supersedeStagedProposal(acquire());
+    acquire().supersede();
     expect(state().supersededRequest?.epoch).toBe(2);
     expect(first?.epoch).toBe(1);
   });
@@ -111,45 +116,33 @@ describe("再提示の優先", () => {
     state().enqueue({ ...proposal, stagingId: "other" });
     const hold = acquire();
     const before = state();
-    expect(state().supersedeStagedProposal(hold)).toBe(false);
+    expect(hold.supersede()).toBe(false);
     expect(state()).toBe(before);
   });
 
   it("別 ID への交替は superseded で旧保持だけ解く", () => {
     const hold = acquire();
     state().enqueue(proposal);
-    const release = vi.spyOn(state(), "releaseReproposalPriority");
+    const release = vi.spyOn(hold, "release");
     const other = { ...proposal, stagingId: "other" };
     state().enqueue(other);
-    expect(release).toHaveBeenCalledExactlyOnceWith(hold, "superseded");
+    expect(release).toHaveBeenCalledExactlyOnceWith("superseded");
     expect(state().pending).toBe(other);
     expect(state().supersededRequest).toBeNull();
     expect(state().reproposalHold).toBeNull();
   });
 
   it.each([
-    [
-      "stale-notice",
-      "scope-changed",
-      () => state().requestResurface(scope.sceneId),
-    ],
+    ["stale-notice", null, () => state().requestResurface(scope.sceneId)],
     ["scope-mismatch", "scope-changed", () => {}],
-    ["duplicate", "shown", () => state().enqueue(proposal)],
-    ["duplicate", "shown", () => useInlineAiStore.setState({ stagingId: "p" })],
+    ["duplicate", null, () => state().enqueue(proposal)],
+    ["duplicate", null, () => useInlineAiStore.setState({ stagingId: "p" })],
     [
       "expired",
       "expired",
       () => vi.setSystemTime(Date.now() + REPROPOSAL_PRIORITY_MS),
     ],
-    [
-      "no-hold",
-      null,
-      () =>
-        state().releaseReproposalPriority(
-          state().reproposalHold!,
-          "left-scene",
-        ),
-    ],
+    ["no-hold", null, () => state().reproposalHold!.release("left-scene")],
   ] as const)("引渡し %s → %s", (reason, released, arrange) => {
     const hold = acquire();
     arrange();
@@ -157,23 +150,33 @@ describe("再提示の優先", () => {
       reason === "scope-mismatch"
         ? { ...scope, projectionKey: "other" }
         : scope;
-    const release = vi.spyOn(state(), "releaseReproposalPriority");
-    expect(state().handOffReproposal(hold, proposal, current, 0)).toEqual({
+    const release = vi.spyOn(hold, "release");
+    expect(hold.handOff(proposal, current, 0)).toEqual({
       ok: false,
       reason,
     });
-    if (released)
-      expect(release).toHaveBeenCalledExactlyOnceWith(hold, released);
+    if (released) expect(release).toHaveBeenCalledExactlyOnceWith(released);
     else expect(release).not.toHaveBeenCalled();
+    expect(state().reproposalHold).toBe(
+      released || reason === "no-hold" ? null : hold,
+    );
+  });
+
+  it("同じ作業場でも作品の変更で解く", () => {
+    publishCurrentProjectId("before");
+    acquire();
+    publishCurrentProjectId("after");
+    expect(state().lastReleaseReason).toBe("workspace-reset");
     expect(state().reproposalHold).toBeNull();
+    publishCurrentProjectId(null);
   });
 
   it("作品を閉じると保持を解く", () => {
     setCurrentWorkspaceIdentity({ path: "test", openRevision: 1 });
     const hold = acquire();
-    const release = vi.spyOn(state(), "releaseReproposalPriority");
+    const release = vi.spyOn(hold, "release");
     setCurrentWorkspaceIdentity(null);
-    expect(release).toHaveBeenCalledExactlyOnceWith(hold, "workspace-reset");
+    expect(release).toHaveBeenCalledExactlyOnceWith("workspace-reset");
     expect(state().reproposalHold).toBeNull();
   });
 });
