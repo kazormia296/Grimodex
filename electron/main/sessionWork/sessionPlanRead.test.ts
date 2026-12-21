@@ -339,13 +339,23 @@ describe("parseSessionPlanReadResult", () => {
       JSON.stringify(plan([task({ expectsWrite: "yes" })])),
     ],
     [
-      "more tasks than the plan allows",
-      JSON.stringify(plan(Array.from({ length: 51 }, () => task()))),
+      "more tasks than the read bound allows",
+      JSON.stringify(plan(Array.from({ length: 501 }, () => task()))),
     ],
     ["a missing plan id", JSON.stringify({ version: 1, tasks: [] })],
   ])("fails closed on %s", (_label, input) => {
     expect(() => parseSessionPlanReadResult(input)).toThrow(
       "SESSION_PLAN_RESULT_INVALID",
     );
+  });
+});
+
+describe("reading a plan that has more than the write limit", () => {
+  it("reads 51 tasks after a closed task was moved back into an active plan", () => {
+    const tasks = Array.from({ length: 51 }, () => task({ status: "ready" }));
+    const parsed = parseSessionPlanReadResult(
+      JSON.stringify({ planId: "plan-1", version: 2, tasks }),
+    );
+    expect(parsed?.tasks).toHaveLength(51);
   });
 });

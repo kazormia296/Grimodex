@@ -19,10 +19,15 @@ export const SESSION_PLAN_READ_DESCRIPTION =
   "Read the task plan of this conversation: its active plan's planId and version, and each task's taskId, version, title, criterion, status, statusReason, expectsWrite and doneBy. Read-only. Returns {\"plan\": null} when this conversation has no active plan. Use taskId and version exactly as returned.";
 
 /**
- * 手順の数・題・条件・理由の上限は、Rust 側（grimodex-db の session_work/write.rs）と同じ値。
+ * 題・条件・理由の上限は、Rust 側（grimodex-db の session_work/write.rs）と同じ値。
  * 結果の大きさを、読む側でも閉じるために置く。ID の長さの上限は読む側だけの健全性の検査（Rust に対応する定数は無い）。
  */
-const MAX_TASKS = 50;
+/**
+ * 読みの手順の数の上限。書込みの上限（50 件、Rust の MAX_TASKS）は新しく足す操作だけに掛け、
+ * 取り消しで手順が 51 件以上になりうるため、読む側は既定の上限を超える件数も読む。
+ * ここの上限は、結果の大きさを閉じるための健全性の検査だけ（Rust の読みには件数の上限が無い）。
+ */
+const MAX_READ_TASKS = 500;
 const MAX_ID_LENGTH = 256;
 const MAX_TITLE_CODE_POINTS = 200;
 const MAX_CRITERION_CODE_POINTS = 500;
@@ -179,7 +184,7 @@ export function parseSessionPlanReadResult(
     !isId(planId) ||
     !isCount(version) ||
     !Array.isArray(tasks) ||
-    tasks.length > MAX_TASKS
+    tasks.length > MAX_READ_TASKS
   ) {
     throw invalidResult();
   }
