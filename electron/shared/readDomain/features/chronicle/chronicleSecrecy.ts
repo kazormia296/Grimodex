@@ -8,7 +8,8 @@ import type { EventRow, SceneEventRow } from "./eventRows.js";
 export type ReadingOrder = Map<string, number>;
 
 /** 開示アンカー算出に必要な最小イベント形（EventRow も満たす）。 */
-type RevealEvent = Pick<EventRow, "id" | "revealSceneId">;
+type RevealEvent = Pick<EventRow, "id" | "revealSceneId"> &
+  Partial<Pick<EventRow, "authorRevealSceneId">>;
 
 /** 読む順 index。未知シーンは +Infinity(fail-safe で「前方」扱いされない)。 */
 export function readingPos(order: ReadingOrder, sceneId: string): number {
@@ -17,7 +18,7 @@ export function readingPos(order: ReadingOrder, sceneId: string): number {
 
 /**
  * 開示アンカーの effective 値(動的算出)。
- *  - 明示 `revealSceneId` があればそれ(作者上書き)。
+ *  - 明示の開示場面があればそれ(作者の欄を優先し、空なら旧欄)。
  *  - 無ければ「読む順 index が最小のスタンプ済シーン」(初出シーン)。
  *    scene_events の INSERT 順ではなく readingOrder 上の最小を取る。
  *  - スタンプ無し / すべて order 外 → null(開示アンカーを導出できない)。
@@ -27,7 +28,8 @@ export function effectiveRevealSceneId(
   sceneEvents: SceneEventRow[],
   readingOrder: ReadingOrder,
 ): string | null {
-  if (event.revealSceneId != null) return event.revealSceneId;
+  const explicit = event.authorRevealSceneId || event.revealSceneId;
+  if (explicit != null) return explicit;
   let best: string | null = null;
   let bestPos = Number.POSITIVE_INFINITY;
   for (const se of sceneEvents) {

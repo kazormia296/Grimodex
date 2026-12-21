@@ -9088,6 +9088,22 @@ pub(crate) fn ensure_scene_in_project(
     Ok(())
 }
 
+/// 作者の開示の場面の新規設定にだけ使う。`ensure_scene_in_project` の拒否を保ったうえで、
+/// 場面自身と祖先（フォルダ）がアーカイブされていないことを `is_live_scene`（画面の読む順と同じ判定）で確かめる。
+/// 同じトランザクションの中で呼ぶ。undo・復元の経路と旧欄の検査は変えない（拒むだけを増やし、保存範囲は変えない）。
+pub(crate) fn ensure_live_scene_in_project(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> anyhow::Result<()> {
+    ensure_scene_in_project(conn, project_id, scene_id)?;
+    anyhow::ensure!(
+        crate::domain_writes::is_live_scene(conn, project_id, scene_id)?,
+        "scene '{scene_id}' is not a live scene (archived, or under an archived folder) in project '{project_id}'"
+    );
+    Ok(())
+}
+
 /// Keep the MCP project-scope check inside the Native transaction so a
 /// concurrent row change cannot race the tool-layer preflight.
 fn ensure_event_writable_for_surface(
@@ -10249,6 +10265,16 @@ fn agent_event_update_with_request_and_authority_impl(
                 );
             }
             let stored = &before["eventData"];
+            // 作者の欄の新規設定（人の画面の直接編集）だけ、生きた場面に限る。
+            if author_route == AUTHOR_REVEAL_WRITE_ROUTE {
+                if let Some(scene_id) = payload
+                    .author_reveal_scene_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                {
+                    ensure_live_scene_in_project(conn, &payload.project_id, scene_id)?;
+                }
+            }
             let (derived, canonical, repair) = if is_interactive {
                 validate_event_update_references(conn, &payload)?;
                 derive_interactive_event_update(conn, &payload, &current, stored)?

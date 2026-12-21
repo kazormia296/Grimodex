@@ -303,6 +303,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   const eventVersionScopeRef = useRef<string | null>(scopeKey);
   const eventVersionsRef = useRef(new Map<string, number>());
   const eventWriteChainsRef = useRef(new Map<string, Promise<unknown>>());
+  // 出来事の欄ごとの「最後に保存が確定した値」と、未確定の書込みの数。
+  // 連続した保存が失敗しても、未確定の選択を巻き戻し先にしないために使う。
+  const pendingEventFieldsRef = useRef(
+    new Map<string, { confirmed: unknown; count: number; lastSeq: number }>(),
+  );
   const bulkDateWriteChainsRef = useRef(new Map<string, Promise<void>>());
 
   if (eventVersionScopeRef.current !== scopeKey) {
@@ -582,6 +587,20 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     ) => {
       const before = latestEventsRef.current.find((event) => event.id === id);
       if (!before) return;
+      // 欄ごとに、未確定の書込みが無い時の値（＝確定値）を覚える。未確定の間は覚え直さない。
+      const fieldEntries = (Object.keys(patch) as (keyof EventRow)[]).map(
+        (key) => {
+          const entryKey = `${id}\u0000${String(key)}`;
+          let entry = pendingEventFieldsRef.current.get(entryKey);
+          if (!entry) {
+            entry = { confirmed: before[key], count: 0, lastSeq: 0 };
+            pendingEventFieldsRef.current.set(entryKey, entry);
+          }
+          entry.count += 1;
+          entry.lastSeq += 1;
+          return { key, entryKey, entry, seq: entry.lastSeq };
+        },
+      );
       const workspaceAtStart = getCurrentWorkspaceIdentity();
       const inspectorAtStart = inspectorOwnerRef.current;
       const replayingAtStart = useGlobalHistoryStore.getState().isReplaying;
@@ -604,6 +623,9 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             },
           },
         );
+        for (const field of fieldEntries) {
+          field.entry.confirmed = patch[field.key];
+        }
         if (result) {
           mutateEvents((current) =>
             current.map((event) =>
@@ -618,10 +640,25 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         }
         return result;
       } catch (error) {
+        // 欄ごとに、その欄の最後の操作（通し番号が最新）だけを巻き戻す。
+        // 後から同じ欄の別の操作が続いていれば、その操作の値が正しく、古い失敗では戻さない。
+        const latestFields = fieldEntries.filter(
+          (field) => field.entry.lastSeq === field.seq,
+        );
+        const restorable = Object.fromEntries(
+          latestFields.map((field) => [field.key, patch[field.key]]),
+        ) as Partial<EventRow>;
+        // 巻き戻し先は、画面の未確定の値ではなく、最後に保存が確定した値。
+        const confirmedBefore: EventRow = {
+          ...before,
+          ...Object.fromEntries(
+            latestFields.map((field) => [field.key, field.entry.confirmed]),
+          ),
+        };
         mutateEvents((current) =>
           current.map((event) =>
             event.id === id
-              ? rollbackOptimisticEventPatch(event, before, patch)
+              ? rollbackOptimisticEventPatch(event, confirmedBefore, restorable)
               : event,
           ),
         );
@@ -657,6 +694,13 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
                 error instanceof Error ? error.message : String(error),
                 { cause: error },
               );
+        }
+      } finally {
+        for (const field of fieldEntries) {
+          field.entry.count -= 1;
+          if (field.entry.count === 0) {
+            pendingEventFieldsRef.current.delete(field.entryKey);
+          }
         }
       }
     },
@@ -717,6 +761,20 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         .map((e) => ({ id: e.id, name: e.name })),
     [entries],
   );
+  // 作者の開示場面の候補。ゴミ箱の場面は選べない（既存の開示の候補は変えない）。
+  const authorRevealScenes = useMemo(() => {
+    const order = computeGlobalSceneOrder(nodes);
+    // 読む順に載る場面だけ（祖先がゴミ箱の場面は読む順に入らないため、候補にも出さない）。
+    return nodes
+      .filter((n) => n.nodeType === "scene" && !n.archivedAt && order.has(n.id))
+      .map((n) => ({
+        id: n.id,
+        title: n.title,
+        pos: order.get(n.id) ?? Number.POSITIVE_INFINITY,
+      }))
+      .sort((a, b) => a.pos - b.pos)
+      .map(({ id, title }) => ({ id, title }));
+  }, [nodes]);
   const scenes = useMemo(() => {
     const order = computeGlobalSceneOrder(nodes);
     return nodes
@@ -2479,6 +2537,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               laneOptions={laneOptions}
               locations={locations}
               scenes={scenes}
+              authorRevealScenes={authorRevealScenes}
               calendar={cal}
               conflicts={conflicts.filter((c) => c.eventId === selected.id)}
               ageConflicts={ageConflicts.filter(
