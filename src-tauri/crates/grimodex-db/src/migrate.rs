@@ -4807,9 +4807,9 @@ impl Database {
             // together so the next open can retry the complete migration.
             // SCHEMA 45: release reservations only when upgrading from below 45,
             // in the same savepoint as the stamp. A full pass for a restore
-            // candidate that fails the checkpoint or for supervisor repair
-            // must preserve dead-letters from 45 onward (no Feed evidence,
-            // deterministic mismatch).
+            // candidate that fails the checkpoint or lacks tree_nodes.context_mode,
+            // or for supervisor repair, must preserve dead-letters from 45
+            // onward (no Feed evidence, deterministic mismatch).
             // Both paths install the migrated copy as live.
             if current < 45 {
                 Self::release_contended_freshness_exhaustions_v45(&conn)?;
