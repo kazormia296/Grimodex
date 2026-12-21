@@ -1,26 +1,108 @@
-import { act, cleanup, renderHook } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { afterEach, expect, it, vi } from "vitest";
+import { userEvent } from "vitest/browser";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { loadLatestProposedProse } from "@/features/agent-writes/prose";
 import {
   useProseStagingStore as store,
   type PendingProseProposal,
 } from "@/features/agent-writes/proseStagingStore";
 import { acquireReproposalPriority } from "@/features/agent-writes/reproposalPriority";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import i18next from "@/lib/i18n";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { makeNodeData } from "@/test-utils/nodeFixture";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import {
   documentKeyForEditor,
   encodeDocumentKey,
 } from "../document/documentKey";
+import { EditorPane } from "../EditorPane";
+import { _resetRetainedEditorRecoveryDraftsForTests } from "../editorSaveRegistry";
+import { useEditorStore } from "../editorStore";
+import type { SaveSceneBodyBundlePayload } from "../sceneBodyBundleApi";
+import { useTabStore } from "../tabStore";
 import { useAgentProseStaging } from "./useAgentProseStaging";
 import { useInlineAiDiff } from "./useInlineAiDiff";
 import { useInlineAiStore } from "./inlineAiStore";
+import { proseRevertWatch } from "./proseRevertWatch";
 
 vi.mock("@/features/agent-writes/prose", async (original) => ({
   ...(await original<typeof import("@/features/agent-writes/prose")>()),
   loadLatestProposedProse: vi.fn(),
 }));
+
+const { generateInlineAi } = vi.hoisted(() => ({
+  generateInlineAi: vi.fn(async () => ({
+    text: "",
+    model: "test",
+    stopReason: "end",
+    promptText: "",
+  })),
+}));
+vi.mock("./inlineAiApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./inlineAiApi")>()),
+  generateInlineAi,
+}));
+vi.mock("@/features/settings/hooks/useEditorSettings", async (original) => {
+  const actual =
+    await original<
+      typeof import("@/features/settings/hooks/useEditorSettings")
+    >();
+  return {
+    ...actual,
+    useEditorSettings: () => ({
+      ...actual.useEditorSettings(),
+      autoSaveDelay: 60_000,
+    }),
+  };
+});
+vi.mock(
+  "@/features/revision/autoRevisionScheduler",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/features/revision/autoRevisionScheduler")
+    >()),
+    scheduleAutoRevision: vi.fn(() => false),
+  }),
+);
+vi.mock("../useEditorPaneSave", async (original) => {
+  const actual = await original<typeof import("../useEditorPaneSave")>();
+  return {
+    ...actual,
+    useEditorPaneSave: (
+      ...args: Parameters<typeof actual.useEditorPaneSave>
+    ) => {
+      const save = actual.useEditorPaneSave(...args);
+      return {
+        ...save,
+        prepareSave: (canSave?: () => boolean) => {
+          const waiting = saveWait;
+          if (waiting)
+            waiting.holdAtPrepare = state().reproposalHold?.stagingId;
+          const result = save.prepareSave(canSave);
+          if (!waiting || typeof result === "string") return result;
+          return result.then(async (prepared) => {
+            waiting.settled.release();
+            await waiting.reply.promise;
+            return prepared;
+          });
+        },
+      };
+    },
+  };
+});
 
 const proposal: PendingProseProposal = {
   sceneId: "scene-priority",
@@ -47,12 +129,30 @@ function gate() {
   return { promise, release };
 }
 
+let saveWait:
+  | {
+      settled: ReturnType<typeof gate>;
+      reply: ReturnType<typeof gate>;
+      holdAtPrepare?: string;
+    }
+  | undefined;
+
 afterEach(() => {
   cleanup();
+  discardAllAutoSaves();
+  _resetRetainedEditorRecoveryDraftsForTests();
   state().reproposalHold?.release("left-scene");
   store.setState(store.getInitialState(), true);
   useInlineAiStore.getState().reset();
+  useTabStore.setState(useTabStore.getInitialState());
+  setCurrentWorkspaceIdentity(null);
+  publishCurrentProjectId(null);
   load.mockReset();
+  generateInlineAi.mockClear();
+  saveWait?.reply.release();
+  saveWait = undefined;
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 it.each([
@@ -107,6 +207,329 @@ it.each([
     }
   },
 );
+
+const nextProposal = {
+  ...proposal,
+  stagingId: "proposal-next",
+  text: "次の場面を書いた。",
+};
+const originalText = "窓が開いていた。";
+const projectId = "project-priority";
+
+async function acceptProposal() {
+  const reply = gate();
+  const requested = gate();
+  const writes: string[] = [];
+  const holdsAtWrite: (string | undefined)[] = [];
+  let status = "proposed";
+  const initialContent = JSON.stringify({
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: originalText }] },
+    ],
+  });
+  let body = {
+    content: initialContent,
+    version: 0,
+    updatedAt: "2026-12-22T00:00:00.000Z",
+    sourceUri: null,
+    projectId,
+    unplacedBeatsDoc: "[]",
+  };
+  vi.stubGlobal("grimodex", {
+    shell: "electron",
+    invoke: async (command: string, args?: Record<string, unknown>) => {
+      if (command === "db_execute") {
+        const sql = args?.sql as string;
+        if (
+          sql.includes('from "tree_nodes"') &&
+          (args?.params as unknown[])[0] === scope.sceneId
+        ) {
+          if (sql.startsWith('select "version" from'))
+            return { ok: true, value: { rows: [[body.version]] } };
+          if (
+            sql.startsWith(
+              'select "content", "unplaced_beats_doc", "project_id", "version"',
+            )
+          )
+            return {
+              ok: true,
+              value: {
+                rows: [
+                  [
+                    body.content,
+                    body.unplacedBeatsDoc,
+                    projectId,
+                    body.version,
+                  ],
+                ],
+              },
+            };
+          if (
+            sql.startsWith(
+              'select "version", "content", "unplaced_beats_doc", "source_uri", "updated_at"',
+            )
+          )
+            return {
+              ok: true,
+              value: {
+                rows: [
+                  [
+                    body.version,
+                    body.content,
+                    body.unplacedBeatsDoc,
+                    body.sourceUri,
+                    body.updatedAt,
+                  ],
+                ],
+              },
+            };
+          if (sql.startsWith('select "id", "node_type", "context_mode"'))
+            return {
+              ok: true,
+              value: { rows: [[scope.sceneId, "scene", null]] },
+            };
+        }
+        return { ok: true, value: { rows: [] } };
+      }
+      const apply = command === "agent_apply_prose_stage";
+      const revert = command === "agent_revert_prose_stage";
+      if (apply || revert || command === "save_scene_body_bundle") {
+        writes.push(command);
+        const request = args?.payload as {
+          body: SaveSceneBodyBundlePayload;
+          stagingId: string;
+        };
+        const payload =
+          apply || revert
+            ? request.body
+            : (args?.payload as SaveSceneBodyBundlePayload);
+        if (apply || revert)
+          expect(request.stagingId).toBe(nextProposal.stagingId);
+        expect(payload.baseVersion).toBe(body.version);
+        if (apply) status = "accepted";
+        if (revert) {
+          holdsAtWrite.push(state().reproposalHold?.stagingId);
+          requested.release();
+          await reply.promise;
+          status = "proposed";
+        }
+        body = {
+          ...body,
+          version: body.version + 1,
+          content: payload.contentJson,
+          updatedAt: payload.updatedAt,
+        };
+        return {
+          ok: true,
+          value: {
+            contentVersion: body.version,
+            contentUpdatedAt: body.updatedAt,
+            placedBeatPreview: null,
+            unplacedBeatPreview: null,
+            foreshadowRows: [],
+            dbTransactionCount: 1,
+          },
+        };
+      }
+      return {
+        ok: true,
+        value:
+          command === "list_annotations_for_scene" ? { annotations: [] } : [],
+      };
+    },
+  });
+  await i18next.changeLanguage("ja");
+  publishCurrentProjectId(projectId);
+  setCurrentWorkspaceIdentity({ path: "/priority.gdx", openRevision: 1 });
+  seedWritableProject();
+  const scene = makeNodeData({ id: scope.sceneId, projectId });
+  useTreeStore.setState({
+    projectId,
+    nodes: [scene],
+    scenes: [scene],
+    activeSceneId: scene.id,
+  });
+  useTabStore.getState().openPinned(scene.id);
+  load
+    .mockResolvedValue(null)
+    .mockResolvedValueOnce(nextProposal)
+    .mockResolvedValueOnce(nextProposal);
+  render(
+    <EditorPane
+      nodeId={scene.id}
+      contentType="scene"
+      groupIndex={0}
+      onFocus={() => {}}
+    />,
+  );
+  const button = await screen.findByRole("button", { name: /^反映/ });
+  load.mockClear();
+  await act(async () => fireEvent.click(button));
+  await waitFor(() => {
+    expect(proseRevertWatch.get(scene.id)?.stagingId).toBe(
+      nextProposal.stagingId,
+    );
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+  expect(status).toBe("accepted");
+  const editor = useEditorStore.getState().editor!;
+  return {
+    editor,
+    reply,
+    requested,
+    writes,
+    holdsAtWrite,
+    data: () => ({ status, body }),
+  };
+}
+
+async function keyStart(editor: Editor) {
+  editor.view.dom.focus();
+  await userEvent.keyboard("{Control>}z{/Control}");
+  expect(editor.state.doc.textContent).toBe(originalText);
+  const undone = JSON.stringify(editor.state.doc.toJSON());
+  await userEvent.keyboard("{Control>}{Shift>}[Space]{/Shift}{/Control}");
+  const input = await screen.findByPlaceholderText(
+    i18next.t("inlineAi.additionalPrompt"),
+  );
+  await waitFor(() => expect(input).toHaveFocus());
+  await userEvent.keyboard("{Enter}");
+  return undone;
+}
+
+it.each([true, false])(
+  "単一ペインのキー操作で取消と最新の再読を一度表示する（受取登録済み=%s）",
+  async (connected) => {
+    const pane = await acceptProposal();
+    const paneScope = {
+      ...scope,
+      groupIndex: 0 as const,
+      projectionKey: document.querySelector<HTMLElement>(
+        "[data-editor-target-projection-key]",
+      )!.dataset.editorTargetProjectionKey!,
+    };
+    const shown: (string | null)[] = [];
+    const unsubscribe = useInlineAiStore.subscribe((next, previous) => {
+      if (next.status === "diffShown" && previous.status !== "diffShown")
+        shown.push(next.stagingId);
+    });
+    const oldRead = gate();
+    const oldReply = gate();
+    const initialRead = gate();
+    const initialReply = gate();
+    const latestRead = gate();
+    const latestReply = gate();
+    try {
+      if (connected)
+        acquireReproposalPriority(paneScope, proposal.stagingId)!.release(
+          "normal-save",
+        );
+      load
+        .mockResolvedValueOnce(proposal)
+        .mockImplementationOnce(async () => {
+          oldRead.release();
+          await oldReply.promise;
+          return proposal;
+        })
+        .mockImplementationOnce(async () => {
+          initialRead.release();
+          await initialReply.promise;
+          return nextProposal;
+        })
+        .mockImplementationOnce(async () => {
+          latestRead.release();
+          await latestReply.promise;
+          return nextProposal;
+        });
+      act(() => state().requestResurface(scope.sceneId));
+      await oldRead.promise;
+      const waiting = { settled: gate(), reply: gate() };
+      saveWait = waiting;
+      const undone = await keyStart(pane.editor);
+      await pane.requested.promise;
+      expect(saveWait.holdAtPrepare).toBe(nextProposal.stagingId);
+      expect(pane.holdsAtWrite).toEqual([nextProposal.stagingId]);
+      const hold = state().reproposalHold!;
+      expect(hold.scope).toEqual(paneScope);
+      const handOff = vi.spyOn(hold, "handOff");
+      await act(async () => pane.reply.release());
+      await initialRead.promise;
+      if (connected) {
+        await waiting.settled.promise;
+        await act(async () => waiting.reply.release());
+        await act(async () => oldReply.release());
+        expect(shown).toEqual([]);
+      }
+      await act(async () => initialReply.release());
+      await latestRead.promise;
+      await act(async () => latestReply.release());
+      await waiting.settled.promise;
+      await act(async () => waiting.reply.release());
+      await act(async () => oldReply.release());
+      expect(shown).toEqual([nextProposal.stagingId]);
+      expect(handOff).toHaveBeenCalledExactlyOnceWith(
+        nextProposal,
+        paneScope,
+        2,
+      );
+      expect(handOff).toHaveReturnedWith({ ok: true });
+      expect(state().lastReleaseReason).toBe("shown");
+      expect(load).toHaveBeenCalledTimes(5);
+      expect(pane.writes).toEqual([
+        "agent_apply_prose_stage",
+        "agent_revert_prose_stage",
+      ]);
+      expect(pane.data()).toMatchObject({
+        status: "proposed",
+        body: { content: undone },
+      });
+      expect(document.querySelector(".diff-add")).toHaveTextContent(
+        nextProposal.text,
+      );
+      expect(generateInlineAi).not.toHaveBeenCalled();
+
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "あとで" })),
+      );
+      pane.editor.view.dom.focus();
+      await userEvent.keyboard("{Control>}{Shift>}z{/Shift}{/Control}");
+      expect(pane.editor.state.doc.textContent).toBe(originalText);
+      await userEvent.keyboard("a");
+      const edited = pane.editor.state.doc;
+      await userEvent.keyboard("{Control>}z{/Control}");
+      expect(pane.editor.state.doc.textContent).toBe(originalText);
+      await userEvent.keyboard("{Control>}{Shift>}z{/Shift}{/Control}");
+      expect(pane.editor.state.doc.eq(edited)).toBe(true);
+    } finally {
+      pane.reply.release();
+      oldReply.release();
+      initialReply.release();
+      latestReply.release();
+      unsubscribe();
+    }
+  },
+);
+
+it("別の提案が待機中なら通常の取消保存を使う", async () => {
+  const pane = await acceptProposal();
+  const pending = { ...proposal, sceneId: "other-scene" };
+  try {
+    act(() => state().enqueue(pending));
+    const undone = await keyStart(pane.editor);
+    await pane.requested.promise;
+    expect(pane.holdsAtWrite).toEqual([undefined]);
+    expect(state().pending).toBe(pending);
+    expect(state().reproposalHold).toBeNull();
+    await act(async () => pane.reply.release());
+    expect(pane.data()).toMatchObject({
+      status: "proposed",
+      body: { content: undone },
+    });
+  } finally {
+    await act(async () => pane.reply.release());
+  }
+});
 
 it.each([
   { title: "別場面の通知", nextScene: false, otherScene: true },
