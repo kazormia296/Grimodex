@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
+import { toast } from "sonner";
 import { afterEach, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -88,6 +89,7 @@ vi.mock("../useEditorPaneSave", async (original) => {
       return {
         ...save,
         prepareSave: (canSave?: () => boolean) => {
+          prepareSaveCalled();
           const waiting = saveWait;
           if (waiting)
             waiting.holdAtPrepare = state().reproposalHold?.stagingId;
@@ -120,6 +122,7 @@ const scope = {
 };
 const state = store.getState;
 const load = vi.mocked(loadLatestProposedProse);
+const prepareSaveCalled = vi.fn();
 
 function gate() {
   let release!: () => void;
@@ -149,6 +152,7 @@ afterEach(() => {
   publishCurrentProjectId(null);
   load.mockReset();
   generateInlineAi.mockClear();
+  prepareSaveCalled.mockClear();
   saveWait?.reply.release();
   saveWait = undefined;
   vi.restoreAllMocks();
@@ -384,18 +388,39 @@ async function acceptProposal() {
   };
 }
 
-async function keyStart(editor: Editor) {
+async function pressGenerate(editor: Editor) {
   editor.view.dom.focus();
-  await userEvent.keyboard("{Control>}z{/Control}");
-  expect(editor.state.doc.textContent).toBe(originalText);
-  const undone = JSON.stringify(editor.state.doc.toJSON());
   await userEvent.keyboard("{Control>}{Shift>}[Space]{/Shift}{/Control}");
   const input = await screen.findByPlaceholderText(
     i18next.t("inlineAi.additionalPrompt"),
   );
   await waitFor(() => expect(input).toHaveFocus());
   await userEvent.keyboard("{Enter}");
+}
+
+async function keyStart(editor: Editor) {
+  editor.view.dom.focus();
+  await userEvent.keyboard("{Control>}z{/Control}");
+  expect(editor.state.doc.textContent).toBe(originalText);
+  const undone = JSON.stringify(editor.state.doc.toJSON());
+  await pressGenerate(editor);
   return undone;
+}
+
+function watchStartRechecks() {
+  const timer = vi.spyOn(window, "setTimeout");
+  return async () => {
+    timer.mockClear();
+    await waitFor(() => {
+      const rechecks = timer.mock.calls.filter(
+        ([callback, delay]) =>
+          typeof callback === "function" &&
+          callback.name === "check" &&
+          delay === 50,
+      );
+      expect(rechecks.length).toBeGreaterThanOrEqual(2);
+    });
+  };
 }
 
 it.each([true, false])(
@@ -510,6 +535,91 @@ it.each([true, false])(
     }
   },
 );
+
+it.each([
+  { title: "再読が null", reason: "no-target" },
+  { title: "再読が reject", reason: "load-failed" },
+  { title: "保持中に再確認を継続", reason: "no-target", recheck: true },
+])(
+  "単一ペインで$title の後に通常生成を一度表示する",
+  async ({ reason, recheck }) => {
+    const pane = await acceptProposal();
+    prepareSaveCalled.mockClear();
+    const error = vi.spyOn(toast, "error");
+    const info = vi.spyOn(toast, "info");
+    const shown: (string | null)[] = [];
+    const unsubscribe = useInlineAiStore.subscribe((next, previous) => {
+      if (next.status === "diffShown" && previous.status !== "diffShown")
+        shown.push(next.stagingId);
+    });
+    const reading = gate();
+    const readReply = gate();
+    const waiting = { settled: gate(), reply: gate() };
+    saveWait = waiting;
+    const waitForRechecks = recheck ? watchStartRechecks() : undefined;
+    load
+      .mockResolvedValueOnce(nextProposal)
+      .mockImplementationOnce(async () => {
+        reading.release();
+        await readReply.promise;
+        if (reason === "load-failed") throw new Error("再読に失敗");
+        return null;
+      });
+    try {
+      const pressedAt = Date.now();
+      await keyStart(pane.editor);
+      await pane.requested.promise;
+      await act(async () => pane.reply.release());
+      await reading.promise;
+      await waiting.settled.promise;
+      await act(async () => waiting.reply.release());
+      await waitForRechecks?.();
+      expect(state().reproposalHold?.stagingId).toBe(nextProposal.stagingId);
+      expect(generateInlineAi).not.toHaveBeenCalled();
+      expect(shown).toEqual([]);
+
+      await act(async () => readReply.release());
+      expect(state().lastReleaseReason).toBe(reason);
+      await waitFor(() => expect(shown).toEqual([null]));
+      expect(Date.now() - pressedAt).toBeLessThan(10_000);
+      expect(generateInlineAi).toHaveBeenCalledOnce();
+      expect(prepareSaveCalled).toHaveBeenCalledOnce();
+      expect(error).not.toHaveBeenCalled();
+      expect(info).not.toHaveBeenCalled();
+    } finally {
+      pane.reply.release();
+      waiting.reply.release();
+      readReply.release();
+      unsubscribe();
+    }
+  },
+);
+
+it("別場面の保持中は保存済みの場面でも通常生成を待つ", async () => {
+  const pane = await acceptProposal();
+  prepareSaveCalled.mockClear();
+  const waitForRechecks = watchStartRechecks();
+  const sceneId = "other-scene";
+  const hold = acquireReproposalPriority(
+    {
+      ...scope,
+      sceneId,
+      documentKey: encodeDocumentKey(documentKeyForEditor("scene", sceneId)),
+    },
+    proposal.stagingId,
+  );
+  expect(hold).not.toBeNull();
+  await pressGenerate(pane.editor);
+  await waitForRechecks();
+  expect(state().reproposalHold).toBe(hold);
+  expect(prepareSaveCalled).not.toHaveBeenCalled();
+  expect(generateInlineAi).not.toHaveBeenCalled();
+
+  act(() => hold!.release("normal-save"));
+  await waitFor(() => expect(generateInlineAi).toHaveBeenCalledOnce());
+  expect(prepareSaveCalled).toHaveBeenCalledOnce();
+  expect(pane.writes).toEqual(["agent_apply_prose_stage"]);
+});
 
 it("別の提案が待機中なら通常の取消保存を使う", async () => {
   const pane = await acceptProposal();

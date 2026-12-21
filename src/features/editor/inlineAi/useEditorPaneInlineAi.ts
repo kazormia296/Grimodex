@@ -56,6 +56,7 @@ export function useEditorPaneInlineAi({
 }: EditorPaneInlineAiOptions) {
   const previewProposal = useRef<PendingProseProposal | null>(null);
   const acceptedProposal = useRef<PendingProseProposal | null>(null);
+  const savedStarts = useRef<WeakSet<() => boolean> | null>(null);
   const prepareSinglePaneStart: PrepareInlineAiSave | undefined =
     isDatabaseScene && prepareSave
       ? (canSave) => {
@@ -70,6 +71,7 @@ export function useEditorPaneInlineAi({
           const { pending, reproposalHold, enqueue } =
             useProseStagingStore.getState();
           if (reproposalHold) return "deferred";
+          if (savedStarts.current?.delete(canSave)) return "done";
           const proposal = acceptedProposal.current;
           const watch = proseRevertWatch.get(nodeId);
           const key = inlineAiProjection.documentKeyRef?.current;
@@ -100,18 +102,6 @@ export function useEditorPaneInlineAi({
             watch.stagingId,
           );
           if (!hold) return prepareSave(canSave);
-          let ordinarySave = false;
-          const unsubscribe = useProseStagingStore.subscribe(
-            (next, previous) => {
-              if (
-                previous.reproposalHold !== hold ||
-                next.reproposalHold === hold
-              )
-                return;
-              ordinarySave = next.lastReleaseReason === "normal-save";
-              unsubscribe();
-            },
-          );
           const saving = prepareSave(canSave);
           if (typeof saving === "string") {
             hold.release(saving === "failed" ? "save-failed" : "normal-save");
@@ -119,8 +109,17 @@ export function useEditorPaneInlineAi({
           }
           return saving.then(
             (result) => {
-              if (result === "failed") hold.release("save-failed");
-              return ordinarySave ? result : "failed";
+              if (result !== "done") {
+                hold.release(
+                  result === "failed" ? "save-failed" : "normal-save",
+                );
+                return result;
+              }
+              if (useProseStagingStore.getState().reproposalHold !== hold)
+                return result;
+              // 再確認にも押下時の canSave が渡るので、その押下だけに保存結果を引き継ぐ。
+              (savedStarts.current ??= new WeakSet()).add(canSave);
+              return "deferred";
             },
             () => {
               hold.release("save-failed");
