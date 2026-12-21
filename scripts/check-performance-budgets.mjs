@@ -156,12 +156,12 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // 非 H2 の累計は、直前の記録 127 B／4,096 B に今回の 940 B を足して 1,067 B／4,096 B。
   // H2 U3.2（再提示の優先の受け皿と hook の配線。master 383d82504 を取り込んだ head a1eb5d875 の手元の実測）：
   // 起動 JS の gzip 実測 1,243,732 B（perf:budget）。上限 1,243,341 B の超過分 391 B に余り 16 B を足した
-  // 407 B だけを allowance・absoluteMax の gzip に足す（統合の指示どおり、測った分だけ）。
+  // 407 B だけを allowance・absoluteMax の gzip に足す（測った分だけ）。
   // raw は上限の内側（3,891,404 B）で、変えない。H2 の累計 4,280 B → 4,687 B／28,000 B（問295。
-  // 台帳の値は統合が確かめる）。CI は push 後に確かめ、超えたら超過分をまた足す。
+  // 台帳の値は確かめる）。CI は push 後に確かめ、超えたら超過分をまた足す。
   // H2 U3.2 第 2 回（文書の排他中の再提示の受取と同一ペインの再取得の試験。head b7cb12c7a の手元の実測）：
   // 起動 JS の gzip 実測が上限 1,243,748 B を 27 B 超えた。超過分 27 B に余り 16 B を足した 43 B だけを
-  // allowance・absoluteMax の gzip に足す（統合の指示どおり）。raw は変えない。
+  // allowance・absoluteMax の gzip に足す。raw は変えない。
   // H2 の累計 4,687 B → 4,730 B／28,000 B（問295）。CI は push 後に確かめ、超えたら超過分をまた足す。
   allowance: { rawBytes: 109_988, gzipBytes: 48_591 },
   // raw は 4_250_000 から 700 byte だけ上げた。チャット入力の書きかけを session／project の
