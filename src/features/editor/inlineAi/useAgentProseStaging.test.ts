@@ -14,6 +14,7 @@ import {
   encodeDocumentKey,
 } from "@/features/editor/document/documentKey";
 import { externalDocumentStateKey } from "@/features/concurrency/externalWriteStore";
+import { acquireExclusiveDocumentMutationLease } from "../document/documentSaveCoordinator";
 import {
   registerExternalEditConflict,
   unregisterExternalEditConflict,
@@ -62,6 +63,7 @@ vi.mock("@/features/agent-writes/proseStagingStore", async (importOriginal) => {
     return state;
   };
   return {
+    ...actual,
     useProseStagingStore: Object.assign(
       (selector: (s: unknown) => unknown) => selector(getState()),
       {
@@ -558,6 +560,77 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
       expect(h.toastError).not.toHaveBeenCalled();
     },
   );
+
+  it("保持の期限が保存待ちより早ければ、失効した元要求の未確認通知を出さない", async () => {
+    acquireReproposalPriority(
+      {
+        sceneId: key.id,
+        documentKey: encodeDocumentKey(key),
+        projectionKey: null,
+        groupIndex: 0,
+      },
+      "waiting",
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    const { resolve } = start();
+    await vi.advanceTimersByTimeAsync(REPROPOSAL_PRIORITY_MS - 100);
+    expect(useProseStagingStore.getState().lastReleaseReason).toBe("expired");
+    expect(pending()).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(100);
+    resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.toastError).not.toHaveBeenCalled();
+    expect(h.saveDocument).toHaveBeenCalledOnce();
+    expect(diffApi.showProvidedText).not.toHaveBeenCalled();
+  });
+
+  it("editor が外れても場面の既定キーでなく投影中の文書の排他を待つ", () => {
+    const documentKey = documentKeyForEditor("scene", key.id, {
+      storage: "file",
+    });
+    const projection = {
+      keyRef: { current: "projection" },
+      readyRef: { current: true },
+      documentKeyRef: { current: documentKey },
+    };
+    const scope = {
+      sceneId: key.id,
+      documentKey: encodeDocumentKey(documentKey),
+      projectionKey: projection.keyRef.current,
+      groupIndex: 0 as const,
+    };
+    const lease = acquireExclusiveDocumentMutationLease(documentKey);
+    const state = useProseStagingStore.getState;
+    h.enqueue.mockImplementation((pending) =>
+      useProseStagingStore.setState({ pending }),
+    );
+    const hook = renderHook(() =>
+      useAgentProseStaging(null, key.id, diffApi, 0, undefined, projection),
+    );
+    const hold = acquireReproposalPriority(scope, "held")!;
+    const proposal = {
+      sceneId: key.id,
+      stagingId: "held",
+      text: "案",
+      mode: "insert",
+    } as const;
+    try {
+      expect(hold.handOff(proposal, scope, state().resurfaceNonce)).toEqual({
+        ok: true,
+      });
+      hook.rerender();
+      expect(state().reproposalHold).toBe(hold);
+      acquireExclusiveDocumentMutationLease(key).release();
+      expect(state().reproposalHold).toBe(hold);
+      lease.release();
+      expect(state().lastReleaseReason).toBe("lease-released");
+      expect(pending()?.stagingId).toBe("held");
+    } finally {
+      lease.release();
+      hook.unmount();
+    }
+  });
 
   it("T1 返らない保存は再入せず、10 秒で待ちを解き、同じ保存を再発行しない", async () => {
     const { proposal, transaction } = start();

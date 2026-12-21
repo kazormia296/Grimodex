@@ -83,7 +83,15 @@ describe("再提示の優先", () => {
     "解除理由 %s で保持とタイマーを外す",
     (reason) => {
       const hold = acquire();
+      expect(hold.handOff(proposal, scope, 0)).toEqual({ ok: true });
+      const pending = state().pending;
       hold.release(reason);
+      const discard = [
+        "left-scene",
+        "scope-changed",
+        "workspace-reset",
+      ].includes(reason);
+      expect(state().pending).toBe(discard ? null : pending);
       expect(state().reproposalHold).toBeNull();
       expect(state().lastReleaseReason).toBe(reason);
       expect(vi.getTimerCount()).toBe(0);
@@ -95,21 +103,18 @@ describe("再提示の優先", () => {
     state().enqueue(proposal);
     expect(hold.supersede()).toBe(true);
     expect(state().pending).toBeNull();
-    const first = state().supersededRequest;
-    expect(first).toEqual({ stagingId: "p", epoch: 1 });
     expect(state().reproposalHold).toBe(hold);
     expect(hold.handOff(proposal, scope, 0)).toEqual({
       ok: true,
     });
+    const delivered = state().pending;
+    expect(delivered).toMatchObject({ ...proposal, receipt: { scope } });
     expect(hold.supersede()).toBe(true);
-    expect(state().supersededRequest).toBe(first);
-    expect(state().pending).toBe(proposal);
+    expect(state().pending).toBe(delivered);
     expect(state().reproposalHold).toBe(hold);
     hold.release("shown");
     expect(state().reproposalHold).toBeNull();
-    acquire().supersede();
-    expect(state().supersededRequest?.epoch).toBe(2);
-    expect(first?.epoch).toBe(1);
+    expect(state().pending).toBe(delivered);
   });
 
   it("別の pending は失効させない", () => {
@@ -128,7 +133,6 @@ describe("再提示の優先", () => {
     state().enqueue(other);
     expect(release).toHaveBeenCalledExactlyOnceWith("superseded");
     expect(state().pending).toBe(other);
-    expect(state().supersededRequest).toBeNull();
     expect(state().reproposalHold).toBeNull();
   });
 
@@ -136,7 +140,11 @@ describe("再提示の優先", () => {
     ["stale-notice", null, () => state().requestResurface(scope.sceneId)],
     ["scope-mismatch", "scope-changed", () => {}],
     ["duplicate", null, () => state().enqueue(proposal)],
-    ["duplicate", null, () => useInlineAiStore.setState({ stagingId: "p" })],
+    [
+      "duplicate",
+      "shown",
+      () => useInlineAiStore.setState({ status: "diffShown", stagingId: "p" }),
+    ],
     [
       "expired",
       "expired",
@@ -160,6 +168,48 @@ describe("再提示の優先", () => {
     expect(state().reproposalHold).toBe(
       released || reason === "no-hold" ? null : hold,
     );
+  });
+
+  it("結び付いた通知が抑止されたときは優先だけを解いて通常の引渡しに戻す", () => {
+    const hold = acquire();
+    const pane = {
+      sceneId: scope.sceneId,
+      groupIndex: 0 as const,
+      isRecipient: true,
+      projection: {
+        keyRef: { current: scope.projectionKey! },
+        readyRef: { current: true },
+        documentKeyRef: {
+          current: documentKeyForEditor("scene", scope.sceneId),
+        },
+      },
+    };
+    const notice = hold.notice(pane, 0);
+    expect(notice).toBeTruthy();
+    expect(notice && notice.deliver(proposal, true)).toBe(false);
+    expect(state().lastReleaseReason).toBe("suppressed");
+    expect(state().reproposalHold).toBeNull();
+  });
+
+  it("受取ペインがなければ通知時に保持を解いて通常の再読に戻す", () => {
+    const hold = acquire();
+    const pane = { sceneId: scope.sceneId, isRecipient: false };
+    expect(hold.notice(pane, 0)).toBeUndefined();
+    expect(state().lastReleaseReason).toBe("no-target");
+    expect(state().reproposalHold).toBeNull();
+  });
+
+  it.each([
+    [true, "suppressed"],
+    [false, "no-target"],
+  ] as const)("表示を見送ると優先だけを解く（editor=%s）", (editor, reason) => {
+    const hold = acquire();
+    expect(hold.handOff(proposal, scope, 0)).toEqual({ ok: true });
+    const pending = state().pending;
+    hold.skipDisplay(editor);
+    expect(state().lastReleaseReason).toBe(reason);
+    expect(state().reproposalHold).toBeNull();
+    expect(state().pending).toBe(pending);
   });
 
   it("同じ作業場でも作品の変更で解く", () => {

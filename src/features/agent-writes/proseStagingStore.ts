@@ -2,11 +2,19 @@ import { create } from "zustand";
 import type { WorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import type {
   ReproposalPriorityHold,
+  ReproposalReceipt,
+  ReproposalReceiver,
   ReproposalReleaseReason,
+  StagingPane,
 } from "./reproposalPriority";
 import type { ProseStagingMode } from "./prose";
 
+// React の次の描画を待たず、取得時に受取ペインを結び付ける。
+export const stagingPanes = new Set<StagingPane>();
+
 export interface PendingProseProposal {
+  /** 再提示の引渡し先。優先を解いた後も表示の直前まで照合する。 */
+  receipt?: ReproposalReceipt;
   stagingId: string;
   sceneId: string;
   text: string;
@@ -36,11 +44,8 @@ export interface PendingProseProposal {
 interface ProseStagingState {
   pending: PendingProseProposal | null;
   reproposalHold: ReproposalPriorityHold | null;
+  receiver?: ReproposalReceiver;
   readonly lastReleaseReason: ReproposalReleaseReason | null;
-  supersededRequest: {
-    readonly stagingId: string;
-    readonly epoch: number;
-  } | null;
   resurfaceNonce: number;
   resurfaceSceneId: string | null;
   requestResurface: (sceneId: string) => void;
@@ -52,7 +57,6 @@ export const useProseStagingStore = create<ProseStagingState>((set) => ({
   pending: null,
   reproposalHold: null,
   lastReleaseReason: null,
-  supersededRequest: null,
   resurfaceNonce: 0,
   resurfaceSceneId: null,
   requestResurface(sceneId) {

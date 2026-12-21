@@ -22,6 +22,7 @@ import {
 } from "@/runtime/workspaceIdentity";
 import {
   useProseStagingStore as store,
+  stagingPanes,
   type PendingProseProposal,
 } from "./proseStagingStore";
 import { REPROPOSAL_PRIORITY_MS } from "./reproposalPriorityTiming";
@@ -66,6 +67,29 @@ export interface StagingPane {
   groupIndex?: GroupIndex;
   isRecipient: boolean;
   awaiting?: ReproposalPriorityHold;
+  latest?: number;
+  late?: ReproposalReceipt | false;
+}
+
+export interface ReproposalReceipt {
+  readonly scope: ProseStagingScope;
+  readonly pane?: StagingPane;
+  matches(pane: StagingPane): boolean;
+}
+
+function receiptFor(
+  scope: ProseStagingScope,
+  pane?: StagingPane,
+): ReproposalReceipt {
+  return {
+    scope,
+    pane,
+    matches(current) {
+      return (
+        (!pane || pane === current) && sameScope(scope, currentScope(current))
+      );
+    },
+  };
 }
 
 function currentScope(pane: StagingPane): ProseStagingScope | null {
@@ -102,6 +126,11 @@ export interface ReproposalPriorityHold {
   bind(pane: StagingPane): void;
   leave(pane: StagingPane): void;
   skipDisplay(hasEditor: boolean): void;
+  show(
+    start: () => boolean | Promise<boolean>,
+    finish?: (started: boolean) => void,
+    fail?: (error: unknown) => void,
+  ): void;
   release(reason: ReproposalReleaseReason): void;
   supersede(): boolean;
   handOff(
@@ -118,10 +147,51 @@ export interface ReproposalPriorityHold {
 }
 
 export interface ReproposalNotice {
+  readonly receipt: ReproposalReceipt;
   cancelled(): boolean;
   release(reason: ReproposalReleaseReason): void;
   deliver(proposal: PendingProseProposal, blocked: boolean): boolean;
 }
+
+// 優先なしで読込を続けるときは、新しい保持にも別の pending にも触れない。
+function occupied() {
+  const { reproposalHold, pending } = state();
+  return reproposalHold !== null || pending !== null;
+}
+
+// 初回取得で接続する。保持を参照し続けず、期限後も同じペインで通知と表示を照合する。
+const receiver = {
+  update(pane: StagingPane, leaving = false) {
+    const hold = state().reproposalHold;
+    if (leaving) {
+      hold?.leave(pane);
+      pane.latest = undefined;
+      pane.late = undefined;
+    } else hold?.bind(pane);
+    const receipt = state().pending?.receipt;
+    if (receipt?.pane === pane && (leaving || !receipt.matches(pane)))
+      state().clear();
+  },
+  notice(
+    pane: StagingPane,
+    nonce: number,
+  ): ReproposalNotice | false | undefined {
+    const receipt = pane.late;
+    pane.late = undefined;
+    const notice = state().reproposalHold?.notice(pane, nonce);
+    if (notice !== undefined) return notice;
+    if (pane.latest !== undefined) pane.latest = nonce;
+    if (!receipt) return receipt;
+    return {
+      receipt,
+      cancelled: () =>
+        pane.latest !== nonce || !receipt.matches(pane) || occupied(),
+      release() {},
+      deliver: () => false,
+    };
+  },
+};
+export type ReproposalReceiver = typeof receiver;
 
 export function isReproposalPriorityHeld(now = Date.now()) {
   const hold = state().reproposalHold;
@@ -141,15 +211,26 @@ export function acquireReproposalPriority(
   const key = documentKeyForEditor("scene", sceneId);
   const watch = proseRevertWatch.get(sceneId);
   let owner: StagingPane | undefined;
-  let delivered: PendingProseProposal | undefined;
-  let latest: number | undefined;
-  let ended: ReproposalReleaseReason | undefined;
+  let notified = false;
+  let invalidated = false;
   const active = () => state().reproposalHold === hold;
   const release = (reason: ReproposalReleaseReason) => {
     if (active()) hold.release(reason);
   };
   const checkTime = () => {
     if (Date.now() >= hold.expiresAt) release("expired");
+  };
+  const attach = (pane: StagingPane) => {
+    if (owner || !sameScope(scope, currentScope(pane))) return;
+    owner = pane;
+    pane.awaiting = hold;
+    pane.latest = state().resurfaceNonce;
+    pane.late = undefined;
+    const loaded = pane.projection?.documentKeyRef?.current;
+    if (loaded && scope.documentKey !== encodeDocumentKey(key)) {
+      unsubscribeLease();
+      unsubscribeLease = subscribeLease(loaded);
+    }
   };
   const hold: ReproposalPriorityHold = {
     token: Symbol(),
@@ -158,10 +239,7 @@ export function acquireReproposalPriority(
     expiresAt: now + REPROPOSAL_PRIORITY_MS,
     bind(pane) {
       if (!active()) return;
-      if (!owner && sameScope(scope, currentScope(pane))) {
-        owner = pane;
-        if (latest === undefined) pane.awaiting = hold;
-      }
+      attach(pane);
       if (owner === pane && !sameScope(scope, currentScope(pane)))
         release(pane.sceneId === sceneId ? "scope-changed" : "left-scene");
     },
@@ -171,28 +249,60 @@ export function acquireReproposalPriority(
     skipDisplay(hasEditor) {
       // 排他中は EditorPane が一時的に editor を外す。解除か期限まで引渡しを続ける。
       if (hasEditor) release("suppressed");
-      else if (!isExclusiveDocumentLeaseActive(key)) release("no-target");
+      else if (
+        !isExclusiveDocumentLeaseActive(
+          owner?.projection?.documentKeyRef?.current ?? key,
+        )
+      )
+        release("no-target");
+    },
+    show(
+      start,
+      finish = (started) => release(started ? "shown" : "show-failed"),
+      fail = () => release("show-failed"),
+    ) {
+      let started;
+      try {
+        started = start();
+      } catch (error) {
+        fail(error);
+        return;
+      }
+      if (typeof started === "boolean") finish(started);
+      else void started.then(finish, fail);
     },
     release(reason) {
       if (!active()) return;
-      ended = reason;
       clearTimeout(timer);
       for (const dispose of disposers) dispose();
-      const { pending } = state();
-      const keep =
-        pending === delivered &&
-        (reason === "expired" ||
+      if (owner?.awaiting === hold) {
+        owner.awaiting = undefined;
+        if (reason === "superseded") owner.late = false;
+        else if (
+          reason === "expired" ||
           reason === "lease-released" ||
-          reason === "shown");
+          (reason === "scope-changed" &&
+            hasPendingCoordinatedDocumentMutation(key))
+        )
+          owner.late = receiptFor(scope, owner);
+      }
+      const lostScope =
+        reason === "left-scene" ||
+        reason === "scope-changed" ||
+        reason === "workspace-reset";
+      invalidated = lostScope || reason === "superseded";
+      const { pending } = state();
       store.setState({
         reproposalHold: null,
         lastReleaseReason: reason,
-        ...(pending?.stagingId === stagingId && !keep && { pending: null }),
+        ...(pending?.stagingId === stagingId &&
+          pending.sceneId === sceneId &&
+          (!pending.receipt || lostScope) && { pending: null }),
       });
     },
     original(pending) {
       return (
-        pending !== delivered &&
+        !pending.receipt &&
         pending.stagingId === stagingId &&
         pending.sceneId === sceneId
       );
@@ -205,18 +315,10 @@ export function acquireReproposalPriority(
       return active() && owner === pane;
     },
     supersede() {
-      const { pending, supersededRequest } = state();
+      const { pending } = state();
       if (!active() || (pending && pending.stagingId !== stagingId))
         return false;
-      if (pending !== delivered && latest === undefined) {
-        store.setState({
-          pending: null,
-          supersededRequest: {
-            stagingId,
-            epoch: (supersededRequest?.epoch ?? 0) + 1,
-          },
-        });
-      }
+      if (pending && !notified && hold.original(pending)) state().clear();
       return true;
     },
     handOff(proposal, current, nonce) {
@@ -235,58 +337,59 @@ export function acquireReproposalPriority(
         release("scope-changed");
         return { ok: false, reason: "scope-mismatch" };
       }
-      if (
-        state().pending?.stagingId === stagingId ||
-        useInlineAiStore.getState().stagingId === stagingId
-      )
+      if (useInlineAiStore.getState().stagingId === stagingId) {
+        release("shown");
         return { ok: false, reason: "duplicate" };
-      delivered = proposal;
-      state().enqueue(proposal);
+      }
+      if (state().pending?.stagingId === stagingId)
+        return { ok: false, reason: "duplicate" };
+      state().enqueue({ ...proposal, receipt: receiptFor(scope, owner) });
       return { ok: true };
     },
     notice(pane, nonce) {
       if (pane.sceneId !== sceneId) return;
       hold.bind(pane);
+      if (!owner) {
+        release("no-target");
+        return;
+      }
       if (owner !== pane) return false;
-      pane.awaiting = undefined;
+      pane.latest = nonce;
+      if (pane.awaiting === hold) pane.awaiting = undefined;
       checkTime();
       if (active() && !hold.supersede()) {
         release("superseded");
         return false;
       }
-      latest = nonce;
+      notified = true;
+      const receipt = receiptFor(scope, pane);
       const cancelled = () => {
-        if (
-          latest !== nonce ||
-          (ended && ended !== "expired" && ended !== "lease-released")
-        )
-          return true;
-        if (!sameScope(scope, currentScope(pane))) {
+        if (pane.latest !== nonce || invalidated) return true;
+        if (!receipt.matches(pane)) {
           release("scope-changed");
           return true;
         }
         checkTime();
-        return false;
+        return !active() && occupied();
       };
       if (cancelled()) return false;
       return {
+        receipt,
         cancelled,
         release(reason) {
           if (!cancelled()) release(reason);
         },
         deliver(proposal, blocked) {
-          if (!active()) return false;
           if (blocked) release("suppressed");
-          else {
-            const result = hold.handOff(proposal, currentScope(pane), nonce);
-            if (
-              !result.ok &&
-              result.reason === "stale-notice" &&
-              latest === nonce
-            )
-              release("scope-changed");
-            if (!result.ok && result.reason === "expired") return false;
-          }
+          if (!active()) return cancelled();
+          const result = hold.handOff(proposal, currentScope(pane), nonce);
+          if (
+            !result.ok &&
+            result.reason === "stale-notice" &&
+            pane.latest === nonce
+          )
+            release("scope-changed");
+          if (!result.ok && result.reason === "expired") return cancelled();
           return true;
         },
       };
@@ -295,14 +398,17 @@ export function acquireReproposalPriority(
   const reset = () => release("workspace-reset");
   const revision = getWorkspaceBindingRevision();
   const timer = setTimeout(() => release("expired"), REPROPOSAL_PRIORITY_MS);
+  const subscribeLease = (target: typeof key) =>
+    subscribeExclusiveDocumentLease(target, () => {
+      if (!isExclusiveDocumentLeaseActive(target)) release("lease-released");
+    });
+  let unsubscribeLease = subscribeLease(key);
   const disposers = [
     subscribeCurrentWorkspaceIdentity(() => {
       if (revision !== getWorkspaceBindingRevision()) reset();
     }),
     subscribeCurrentProjectChange(reset),
-    subscribeExclusiveDocumentLease(key, () => {
-      if (!isExclusiveDocumentLeaseActive(key)) release("lease-released");
-    }),
+    () => unsubscribeLease(),
     subscribeQuiescenceLease(({ active }) => {
       if (!active) release("lease-released");
     }),
@@ -319,7 +425,7 @@ export function acquireReproposalPriority(
     disposers.push(
       subscribeAutoSaveUnsavedState(() => {
         if (
-          latest !== undefined ||
+          notified ||
           proseRevertWatch.get(sceneId) === watch ||
           hasPendingCoordinatedDocumentMutation(key)
         )
@@ -331,6 +437,7 @@ export function acquireReproposalPriority(
         );
       }),
     );
-  store.setState({ reproposalHold: hold });
+  for (const pane of stagingPanes) attach(pane);
+  store.setState({ reproposalHold: hold, receiver });
   return hold;
 }

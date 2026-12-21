@@ -8,6 +8,7 @@ import {
   acquireQuiescenceLease,
 } from "@/application/lifecycle/quiescenceLease";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
+import { acquireReproposalPriority } from "@/features/agent-writes/reproposalPriority";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import {
   discardAllAutoSaves,
@@ -19,11 +20,13 @@ import { _resetEditorAnalysisSchedulerForTests } from "@/lib/editorAnalysisSched
 import {
   createEditorInstanceId,
   documentKeyForEditor,
+  encodeDocumentKey,
 } from "./document/documentKey";
 import {
   _resetDocumentSaveCoordinatorForTests,
   acquireExclusiveDocumentMutationLease,
   hasPendingCoordinatedDocumentMutation,
+  runCoordinatedDocumentSave,
 } from "./document/documentSaveCoordinator";
 import { defaultEditorDocumentServices as services } from "./document/saveEditorDocument";
 import {
@@ -139,7 +142,7 @@ function mount() {
     pane.setDirtyRef.current(true);
     useEditorSessionStore.getState().setDocumentDirty(key, true, id);
   }
-  function stage(mode: "append" | "replace" = "append") {
+  function stage(mode: "append" | "replace" = "append", priority = false) {
     const atShow: boolean[] = [];
     const showProvidedText = vi.fn(() => {
       atShow.push(hasPendingCoordinatedDocumentMutation(key));
@@ -151,13 +154,26 @@ function mount() {
       persist: save.persistStagedProse,
       reload: save.reloadStagedProse,
     };
-    useProseStagingStore.getState().enqueue({
+    const proposal = {
       sceneId: key.id,
       stagingId: "proposal",
       mode,
       ...(mode === "replace" && { replaceFrom: 0, replaceTo: 1 }),
       text: "案",
-    });
+    };
+    const state = useProseStagingStore.getState();
+    if (priority) {
+      const scope = {
+        sceneId: key.id,
+        documentKey: encodeDocumentKey(key),
+        projectionKey: null,
+        groupIndex: null,
+      };
+      const hold = acquireReproposalPriority(scope, proposal.stagingId)!;
+      expect(hold.handOff(proposal, scope, state.resurfaceNonce)).toEqual({
+        ok: true,
+      });
+    } else state.enqueue(proposal);
     const staging = renderHook(() =>
       useAgentProseStaging(
         editor,
@@ -579,6 +595,44 @@ it("T10 前倒し後の追加入力は、提案があっても通常期限まで
   expect(showProvidedText).toHaveBeenCalledTimes(1);
 });
 
+it("引渡し後に保存中の追加入力で優先を解いても、次の通常保存で一度表示する", async () => {
+  const { save, edit, hold, stage, write, row } = mount();
+  const first = hold();
+  edit();
+  const prepared = save.prepareSave();
+  await advance();
+  const { showProvidedText, atShow } = stage("append", true);
+  await act(async () => {
+    edit("乙");
+    first.release();
+    await prepared;
+  });
+  await advance(delay - 1);
+  expect(useProseStagingStore.getState().lastReleaseReason).toBe("save-failed");
+  expect(useProseStagingStore.getState().pending?.stagingId).toBe("proposal");
+  expect(showProvidedText).not.toHaveBeenCalled();
+  expect(write).toHaveBeenCalledOnce();
+  await advance(1);
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(row.text).toBe("乙");
+  expect(atShow).toEqual([false]);
+  expect(useProseStagingStore.getState().pending).toBeNull();
+});
+
+it("保存列の決着後の再試行で表示が同期的に失敗しても優先を解く", async () => {
+  const { stage } = mount();
+  const prepared = runCoordinatedDocumentSave(key, async () => {});
+  const { showProvidedText } = stage("append", true);
+  showProvidedText.mockImplementationOnce(() => {
+    throw new Error("show failed");
+  });
+  await act(async () => prepared);
+  await advance();
+  expect(showProvidedText).toHaveBeenCalledOnce();
+  expect(useProseStagingStore.getState().lastReleaseReason).toBe("show-failed");
+  expect(useProseStagingStore.getState().reproposalHold).toBeNull();
+});
+
 it("T10 提案側の準備中に直接保存が並べば末尾の決着まで表示しない", async () => {
   const { edit, hold, stage, write } = mount();
   const first = hold();
@@ -627,6 +681,26 @@ it("T10 直接保存の失敗時に再照合から再保存しない", async () 
   expect(pending()).toBe(true);
   await advance(delay);
   expect(showProvidedText).toHaveBeenCalledTimes(1);
+});
+
+it("引渡し後の保存列が失敗しても次の通常保存で再試行できる", async () => {
+  const { edit, hold, stage, write } = mount();
+  const first = hold();
+  edit();
+  const saving = direct();
+  await advance();
+  const { showProvidedText } = stage("append", true);
+  await act(async () => {
+    first.fail(new Error("disk"));
+    await expect(saving).rejects.toThrow("disk");
+  });
+  await advance();
+  expect(useProseStagingStore.getState().lastReleaseReason).toBe("save-failed");
+  expect(write).toHaveBeenCalledOnce();
+  expect(showProvidedText).not.toHaveBeenCalled();
+  await advance(delay);
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(showProvidedText).toHaveBeenCalledOnce();
 });
 
 it("T10 文書排他中は待ち直さず解放時に一度だけ照合する", async () => {
