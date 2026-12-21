@@ -164,9 +164,10 @@ export function useAgentProseStaging(
   }, [dedicated, sceneId]);
   const deferredInScene = useRef(new Set<string>());
   useLayoutEffect(() => {
+    const current = pane.current;
     return () => {
       deferredInScene.current = new Set();
-      pane.current.awaiting = undefined;
+      current.awaiting = undefined;
     };
   }, [sceneId]);
   const uncertain = useInlineAiStore(
@@ -381,8 +382,7 @@ export function useAgentProseStaging(
       if (hold && !hold.matches(pending, pane.current)) hold = null;
       return state().pending === pending && !skipForGrid(pending.stagingId);
     };
-    if (!canConsumePending() || !editor)
-      return hold?.release(editor ? "suppressed" : "no-target");
+    if (!canConsumePending() || !editor) return hold?.skipDisplay(!!editor);
     if (deferredInScene.current.has(pending.stagingId)) {
       hold?.release("suppressed");
       clearPending();

@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -465,6 +466,42 @@ describe("split inline-AI start", () => {
       expect(showProvidedText).toHaveBeenCalledOnce();
     },
   );
+
+  it("StrictMode で同じペインが再取得した保持を初回の cleanup で解かない", () => {
+    const { editor } = openPane();
+    const state = useProseStagingStore.getState;
+    const acquire = () =>
+      acquireReproposalPriority(
+        {
+          sceneId: key.id,
+          documentKey: encodeDocumentKey(key),
+          projectionKey: null,
+          groupIndex: 0,
+        },
+        "single",
+      )!;
+    const first = acquire();
+    const leave = vi.spyOn(first, "leave");
+    const hook = renderHook(
+      () => {
+        const diff = useInlineAiDiff(editor, 0, undefined, key);
+        useAgentProseStaging(editor, key.id, diff, 0);
+        useLayoutEffect(() => {
+          if (!state().reproposalHold) acquire();
+        }, []);
+      },
+      { reactStrictMode: true },
+    );
+    const second = state().reproposalHold!;
+    expect(second.token).not.toBe(first.token);
+    const [owner] = leave.mock.calls[0];
+    expect(owner.awaiting).toBe(second);
+    first.leave(owner);
+    expect(state().reproposalHold).toBe(second);
+    hook.unmount();
+    expect(state().reproposalHold).toBeNull();
+    expect(state().lastReleaseReason).toBe("left-scene");
+  });
 
   it.each([true, false])(
     "単画面の表示の決着で解き、別ペインの cleanup では解かない（成功=%s）",

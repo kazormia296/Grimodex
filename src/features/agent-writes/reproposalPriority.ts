@@ -101,6 +101,7 @@ export interface ReproposalPriorityHold {
   readonly expiresAt: number;
   bind(pane: StagingPane): void;
   leave(pane: StagingPane): void;
+  skipDisplay(hasEditor: boolean): void;
   release(reason: ReproposalReleaseReason): void;
   supersede(): boolean;
   handOff(
@@ -166,6 +167,11 @@ export function acquireReproposalPriority(
     },
     leave(pane) {
       if (owner === pane) release("left-scene");
+    },
+    skipDisplay(hasEditor) {
+      // 排他中は EditorPane が一時的に editor を外す。解除か期限まで引渡しを続ける。
+      if (hasEditor) release("suppressed");
+      else if (!isExclusiveDocumentLeaseActive(key)) release("no-target");
     },
     release(reason) {
       if (!active()) return;

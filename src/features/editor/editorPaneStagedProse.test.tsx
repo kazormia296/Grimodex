@@ -860,11 +860,15 @@ describe("作者の本文提案の取り消し", () => {
     it.each([true, false])(
       "引渡し済みの pending は重複通知で消えず一度表示（期限切れ=%s）",
       async (expired) => {
-        const { release, handOff } = await undoAndWait();
+        const { release, handOff, editor } = await undoAndWait();
         const lease = acquireExclusiveDocumentMutationLease(
           documentKeyForEditor("scene", SCENE),
         );
+        expect(editor.isEditable).toBe(false);
         await act(async () => revertGate!.release());
+        expect(release).not.toHaveBeenCalled();
+        expect(handOff).toHaveReturnedWith({ ok: true });
+        expect(shown).toEqual([]);
         const pending = state().pending;
         expect(pending?.stagingId).toBe(STAGING);
         await act(async () => state().requestResurface(SCENE));

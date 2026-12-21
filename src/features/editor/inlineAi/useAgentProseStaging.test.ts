@@ -30,6 +30,7 @@ const h = vi.hoisted(() => ({
   enabled: false,
   stale: false,
   proposal: null as PendingProseProposal | null,
+  reads: [] as ReturnType<typeof useProseStagingStore.getState>[],
   enqueue: vi.fn(),
   clear: vi.fn(),
   loadLatestProposedProse: vi.fn(async () => h.proposal),
@@ -51,11 +52,15 @@ vi.mock("@/features/agent-writes/proseStagingStore", async (importOriginal) => {
     await importOriginal<
       typeof import("@/features/agent-writes/proseStagingStore")
     >();
-  const getState = () => ({
-    ...actual.useProseStagingStore.getState(),
-    clear: h.clear,
-    enqueue: h.enqueue,
-  });
+  const getState = () => {
+    const state = {
+      ...actual.useProseStagingStore.getState(),
+      clear: h.clear,
+      enqueue: h.enqueue,
+    };
+    h.reads.push(state);
+    return state;
+  };
   return {
     useProseStagingStore: Object.assign(
       (selector: (s: unknown) => unknown) => selector(getState()),
@@ -144,6 +149,7 @@ const flush = () => new Promise((r) => setTimeout(r, 0));
 
 beforeEach(() => {
   vi.clearAllMocks();
+  h.reads.length = 0;
   h.enabled = false;
   h.stale = false;
   h.proposal = null;
@@ -560,10 +566,12 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
       expect.any(Function),
       { prepare: true },
     );
-    const read = vi.spyOn(useProseStagingStore, "getState");
+    const before = useProseStagingStore.getState();
+    expect(before.reproposalHold).toBeNull();
+    const waiting = h.reads.length;
     transaction();
     await vi.advanceTimersByTimeAsync(REPROPOSAL_PRIORITY_MS - 1);
-    expect(read).not.toHaveBeenCalled();
+    expect(h.reads).toHaveLength(waiting);
     expect(pending()).toBe(proposal);
     expect(h.toastError).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
@@ -571,11 +579,11 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
     expect(h.toastError).toHaveBeenCalledExactlyOnceWith(
       "inlineAi.proposalSaveNotConfirmed",
     );
-    read.mockClear();
+    const expired = h.reads.length;
     transaction();
     await vi.advanceTimersByTimeAsync(0);
-    // このストアの mock は再描画しないので、同じ effect が再び照合できる。
-    expect(read).toHaveBeenCalled();
+    // 再描画しない mock なので、同じ effect が一度だけ空の枠を照合する。
+    expect(h.reads.slice(expired)).toEqual([{ ...before, pending: null }]);
     expect(h.saveDocument).toHaveBeenCalledTimes(1);
     expect(diffApi.showProvidedText).not.toHaveBeenCalled();
   });
@@ -600,10 +608,10 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
     expect(pending()).toBeNull();
     dirty(false);
     await vi.advanceTimersByTimeAsync(0);
-    const read = vi.spyOn(useProseStagingStore, "getState");
+    const expired = h.reads.length;
     resolve();
     await vi.advanceTimersByTimeAsync(0);
-    expect(read).not.toHaveBeenCalled();
+    expect(h.reads).toHaveLength(expired);
     expect(pending()).toBeNull();
     expect(h.clear).toHaveBeenCalledTimes(1);
     expect(h.toastError).toHaveBeenCalledTimes(1);
