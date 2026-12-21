@@ -1,6 +1,10 @@
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import {
+  revealNotice,
+  type RevealCount,
+} from "@/features/tree/deleteRevealText";
+import {
   Dialog,
   DialogContent,
   DialogDescription,
@@ -16,6 +20,8 @@ interface Props {
   folderTitle: string;
   /** Disables both footer buttons while the delete is in flight. */
   busy: boolean;
+  /** 開示場面にしている出来事の件数（確認を開く前に数えたもの）。 */
+  reveal?: RevealCount | null;
   onConfirm: () => void;
 }
 
@@ -28,6 +34,7 @@ export function ChapterColumnDeleteDialog({
   onOpenChange,
   folderTitle,
   busy,
+  reveal,
   onConfirm,
 }: Props) {
   const { t } = useTranslation();
@@ -35,6 +42,7 @@ export function ChapterColumnDeleteDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         className="max-w-sm"
+        data-blocking-confirm="data-delete"
         onOpenAutoFocus={(e) => e.preventDefault()}
       >
         <DialogHeader>
@@ -47,6 +55,7 @@ export function ChapterColumnDeleteDialog({
               "「{{title}}」と配下のすべてのシーンを削除します。元に戻せません。",
               { title: folderTitle },
             )}
+            {revealNotice(reveal, t) ? ` ${revealNotice(reveal, t)}` : null}
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>

@@ -78,26 +78,25 @@ describe("moveScenesToChapter", () => {
 
 describe("deleteScenes", () => {
   it("各シーンを順番に削除する", async () => {
-    const deleteNode = vi.fn().mockResolvedValue(undefined);
+    const deleteNodes = vi.fn().mockResolvedValue(undefined);
     mockGetState.mockReturnValue({
-      deleteNode,
+      deleteNodes,
     } as unknown as ReturnType<typeof useTreeStore.getState>);
 
     await deleteScenes(["s1", "s2"]);
 
-    expect(deleteNode).toHaveBeenCalledTimes(2);
-    expect(deleteNode).toHaveBeenNthCalledWith(1, "s1");
-    expect(deleteNode).toHaveBeenNthCalledWith(2, "s2");
+    expect(deleteNodes).toHaveBeenCalledTimes(1);
+    expect(deleteNodes).toHaveBeenCalledWith(["s1", "s2"]);
   });
 
   it("空配列を渡した場合は何もしない", async () => {
-    const deleteNode = vi.fn().mockResolvedValue(undefined);
+    const deleteNodes = vi.fn().mockResolvedValue(undefined);
     mockGetState.mockReturnValue({
-      deleteNode,
+      deleteNodes,
     } as unknown as ReturnType<typeof useTreeStore.getState>);
 
     await deleteScenes([]);
 
-    expect(deleteNode).not.toHaveBeenCalled();
+    expect(deleteNodes).not.toHaveBeenCalled();
   });
 });

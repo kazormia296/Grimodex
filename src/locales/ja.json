@@ -5366,6 +5366,8 @@
     "filterPlaceholder": "フィルター...",
     "deleteConfirmTitle": "削除の確認",
     "deleteConfirmBody": "{{count}}件のシーンに本文またはsynopsisがあります。削除してもよいですか？",
+    "deleteRevealCount": "この場面を開示場面にしている出来事が {{count}} 件あります。削除すると、その出来事の開示の印が外れます。",
+    "deleteRevealUnknown": "この場面を開示場面にしている出来事があるかどうか確かめられませんでした。削除すると、その出来事の開示の印が外れる恐れがあります。",
     "empty": "シーンがありません。「＋」から最初のシーンを作成しましょう。"
   },
   "history": {

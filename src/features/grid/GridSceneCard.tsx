@@ -178,8 +178,10 @@ function GridSceneCardImpl({
       if (needsConfirm && onRequestDeleteConfirm) {
         onRequestDeleteConfirm([scene.id]);
       } else {
-        clearSelection();
-        void deleteNode(scene.id);
+        // 取りやめた時（確認のキャンセル）は選択を外さない。
+        void deleteNode(scene.id).then((done) => {
+          if (done) clearSelection();
+        });
       }
     }
   }
