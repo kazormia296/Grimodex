@@ -56,6 +56,7 @@ import {
   createEditorInstanceId,
   encodeDocumentKey,
 } from "./document/documentKey";
+import * as sidecars from "./document/sceneSidecars";
 import { EditorPane } from "./EditorPane";
 import {
   clearRetainedEditorRecoveryDraft,
@@ -1276,6 +1277,24 @@ describe.each(["central", "linear"] as const)(
   },
 );
 
+it("central: ノートの下書きはビートの組がなくても本文だけを戻せる", async () => {
+  const note = { ...scene, nodeType: "note" as const };
+  useTreeStore.setState({ nodes: [note, other] });
+  retainEditorRecoveryDraft(
+    key,
+    createEditorInstanceId(),
+    { plainText: "draft", prosemirror: JSON.parse(doc("draft")) },
+    { scope: draftScope(projectId), version: db.row.version },
+  );
+  const view = render(pane("central", note));
+  fireEvent.click(await screen.findByText(i18next.t("sceneLoad.restoreDraft")));
+  await ready(view.container, "draft");
+  expect(current()).toEqual([saved]);
+  await flush();
+  expect(docText(db.row.content)).toBe("draft");
+  expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([saved]);
+});
+
 describe("central: 保持の下書きの「戻す」は、読んだ一覧と揃う時だけ出し、本文と組で戻す", () => {
   const extra: UnplacedBeat = {
     id: "extra",
@@ -1471,6 +1490,7 @@ describe("central: 保持の下書きの「戻す」は、読んだ一覧と揃�
     // 前の読込みの基点は、下書きが読んだ列と同じ（DB の列は変えない）。組の列には extra を入れる。
     recordUnplacedBeatBasis(ID, db.row.version, beatDocOf([saved]));
     retainDraft({ readDoc, list: [extra] });
+    const applied = vi.spyOn(sidecars, "applySceneSidecars");
     const first = holdSelect();
     const view = render(pane("central"));
     await first.held();
@@ -1482,10 +1502,9 @@ describe("central: 保持の下書きの「戻す」は、読んだ一覧と揃�
     const again = holdSelect();
     await first.release();
     await again.held();
-    // 読み直しを待たずに判定へ進む形なら、この間に選ぶ画面が出る（正しい版は、読み直しが終わるまで出ない）。
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 300));
-    });
+    // 本文の付随情報を反映し、選択画面のモジュールを読み終えるまで待つ。
+    await waitFor(() => expect(applied).toHaveBeenCalled());
+    await act(() => vi.dynamicImportSettled());
     // 読み直しが終わるまで、選ぶ画面を出さない（前の基点のまま判定しない）。
     expect(screen.queryByText(i18next.t("sceneLoad.restoreDraft"))).toBeNull();
     expect(screen.queryByText(i18next.t("sceneLoad.openSavedBody"))).toBeNull();
