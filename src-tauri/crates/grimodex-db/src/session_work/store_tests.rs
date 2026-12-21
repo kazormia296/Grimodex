@@ -472,6 +472,29 @@ fn recorded_final_link_outcomes_ignore_replays_and_reject_conflicting_outcomes()
 }
 
 #[test]
+fn failed_stage_link_ignores_a_proposed_replay() {
+    let db = fixture();
+    add(&db, &["task"]);
+    record(&db, "task", "ps-failed", Effect::Stage, Outcome::Failed).unwrap();
+    let before = active(&db);
+    assert_eq!(
+        main_record_task_link(
+            &db,
+            PROJECT,
+            CHAT,
+            "task",
+            LinkKind::ToolCall,
+            "ps-failed",
+            Some(Effect::Stage),
+            Some(Outcome::Proposed),
+        )
+        .unwrap(),
+        LinkRecord::Unchanged
+    );
+    assert_eq!(active(&db), before);
+}
+
+#[test]
 fn only_main_completes_review_after_all_proposals_are_resolved() {
     let db = fixture();
     add(&db, &["early", "late"]);
