@@ -243,6 +243,8 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - 必要な証跡：inflight 計数 0、audit の terminal 行、Native の terminal receipt。
   題名の Promise を同じ flush の待機に含める手当ては、後続の単位（U3d）で扱う。
   Native の terminal receipt は後続の単位（U3e）で確認する。U3e は、実 N-API 経由で observer／reflector の終端を書き、旧 DB に同一 `executionId` の `execution.failed` が 1 件だけあること、quit は監査終端の後に Native の `{ status: "closed" }` を受け取る順序、切替は旧 DB の監査終端が Native の open に先行する順序を検証する（既存の `mastraQuitAudit.pipeline.spec.ts` を土台にする）。D11・MP-11 の受入れは U3e の証跡が揃うまで保留する。
+- 確認済み（実 N-API）：`electron/main/mastraTerminalReceipt.pipeline.spec.ts` は実の addon と実の IPC 経路（`open_workspace`）を使う。observer と reflector の終端は旧 DB に同一 `executionId` で 1 件書かれ、その追記が成功した後にだけ Native の shutdown と open が始まる。終端の追記を保留している間は、shutdown と open のどちらも Native に届かない。切替の後、旧 DB に 1 件、新 DB に 0 件。この順序と件数は、製品の順序・書込み先を変えると赤になる（変異 M1〜M4 で確認）。
+- 未確認：Electron の will-quit 全体、T_quit の値、D11・MP-11 の受入れ（この記録では宣言しない）。
 - 確認済み（コード経路）：lease の前に受付済みの題名のモデル送信は時限なしで待たれ、実 provider での遅延は未確認。
 - 確認済み（コード経路）：通常の finalize と再保存の finalize では、自動題名の `UPDATE` が成功しても、手動改名を確認する `SELECT` が IPC の空き枠を待つ間は、読取りの 10 秒期限が始まらず、後段の取消にも進めないため、quit が待ち続け得る。自動題名の `UPDATE` の失敗はログに記録されて題名処理の Promise は解決するため、flush の成功だけでは自動題名の保存成功を確認できない。
 - 決定：届かない仕事は ambiguous の audit 行で閉じる（X21）。
