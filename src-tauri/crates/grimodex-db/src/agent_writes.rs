@@ -10594,6 +10594,26 @@ pub fn agent_event_delete_with_authority_impl(
     )
 }
 
+pub(crate) fn ensure_event_delete_allowed(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+    via: RemovedVia,
+) -> anyhow::Result<()> {
+    if !matches!(via, RemovedVia::AgentDelete | RemovedVia::McpDelete) {
+        return Ok(());
+    }
+    let scene: Option<String> = conn.query_row(
+        "SELECT author_reveal_scene_id FROM events WHERE id = ?1 AND project_id = ?2",
+        rusqlite::params![event_id, project_id],
+        |row| row.get(0),
+    )?;
+    if scene.is_some_and(|id| !id.trim().is_empty()) {
+        anyhow::bail!("EVENT_AUTHOR_REVEAL_DELETE_DENIED: author reveal scene is set");
+    }
+    Ok(())
+}
+
 fn agent_event_delete_with_request_and_authority_impl(
     db: &Database,
     payload: AgentEventIdPayload,
@@ -10669,6 +10689,8 @@ fn agent_event_delete_with_request_and_authority_impl(
                     current_version
                 );
             }
+
+            ensure_event_delete_allowed(conn, &payload.project_id, &payload.event_id, via)?;
 
             // Capture the full cascade snapshot BEFORE the DELETE fires the
             // ON DELETE CASCADE on participants / scene_events / relations.

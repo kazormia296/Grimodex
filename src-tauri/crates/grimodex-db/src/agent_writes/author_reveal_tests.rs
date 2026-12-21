@@ -10,13 +10,15 @@ fn payload<T: serde::de::DeserializeOwned>(value: Value) -> T {
     serde_json::from_value(value).unwrap()
 }
 
-fn test_db() -> Database {
+fn project_db() -> Database {
     let db = crate::test_support::current_schema_memory().unwrap();
+    insert_project(&db, PROJECT);
+    db
+}
+
+fn test_db() -> Database {
+    let db = project_db();
     db.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO projects (id, title) VALUES (?1, 'Author reveal')",
-            [PROJECT],
-        )?;
         conn.execute(
             "INSERT INTO events (id, project_id, title, version) VALUES ('event', ?1, 'Event', 1)",
             [PROJECT],
@@ -352,6 +354,158 @@ fn mcp_and_internal_updates_refuse_the_field_before_any_write() {
     assert_eq!(event_title(&db), "Event");
 }
 
+fn delete_fixture(scene: Option<&str>) -> (Database, AgentEventIdPayload) {
+    let db = project_db();
+    let created = agent_event_create_with_authority_impl(
+        &db,
+        payload(json!({
+            "projectId": PROJECT, "sessionId": "session", "requestId": "create",
+            "surface": "in-app-agent", "eventId": "event", "title": "Event", "startTime": 10,
+        })),
+        Some(tests::renderer_agent_context("create", "create-event")),
+    )
+    .unwrap();
+    let mut version = created["version"].as_i64().unwrap();
+    if let Some(scene) = scene {
+        insert_scene(&db, scene, PROJECT);
+        let set = update_body(version, json!({"surface": "manual", "authorRevealSceneId": scene}));
+        let updated = agent_event_update_with_authority_impl(&db, set, human_context("set")).unwrap();
+        version = updated["version"].as_i64().unwrap();
+        assert_eq!(author_scene(&db).as_deref(), Some(scene));
+    }
+    let delete = payload(json!({
+        "projectId": PROJECT, "sessionId": "session", "surface": "in-app-agent",
+        "eventId": "event", "baseVersion": version,
+    }));
+    (db, delete)
+}
+
+fn interactive_delete(db: &Database, delete: AgentEventIdPayload) -> anyhow::Result<Value> {
+    agent_event_delete_with_authority_impl(
+        db,
+        delete,
+        tests::renderer_agent_context("delete", "delete-event"),
+    )
+}
+
+fn event_exists(db: &Database) -> bool {
+    db.with_conn(|conn| Ok(collect_event_snapshot_optional(conn, PROJECT, "event")?.is_some()))
+        .unwrap()
+}
+
+#[test]
+fn event_delete_interactive_checks_author_scene_after_version() {
+    let (db, delete) = delete_fixture(Some("scene-a"));
+    let mut stale = delete.clone();
+    stale.base_version -= 1;
+    let error = interactive_delete(&db, stale).unwrap_err();
+    assert!(error.to_string().contains("version conflict"), "{error}");
+    let error = interactive_delete(&db, delete).unwrap_err();
+    assert!(error.to_string().starts_with("EVENT_AUTHOR_REVEAL_DELETE_DENIED:"), "{error}");
+    assert_eq!(author_scene(&db).as_deref(), Some("scene-a"));
+}
+
+#[test]
+fn event_delete_mcp_checks_author_scene() {
+    let (db, mut delete) = delete_fixture(Some("scene-a"));
+    delete.surface = Some("mcp".into());
+    let error = agent_event_delete_with_request_impl(&db, delete, Some("delete")).unwrap_err();
+    assert!(error.to_string().starts_with("EVENT_AUTHOR_REVEAL_DELETE_DENIED:"), "{error}");
+    assert_eq!(author_scene(&db).as_deref(), Some("scene-a"));
+}
+
+#[test]
+fn event_delete_interactive_accepts_empty_author_scene() {
+    for scene in [None, Some(" \t　")] {
+        let (db, delete) = delete_fixture(scene);
+        interactive_delete(&db, delete).unwrap();
+        assert!(!event_exists(&db));
+    }
+}
+
+#[test]
+fn event_delete_interactive_accepts_cleared_author_scene() {
+    let (db, mut delete) = delete_fixture(Some("scene-a"));
+    let clear = update_body(delete.base_version, json!({"surface": "manual", "authorRevealSceneId": ""}));
+    let updated = agent_event_update_with_authority_impl(&db, clear, human_context("clear")).unwrap();
+    assert_eq!(author_scene(&db), None);
+    delete.base_version = updated["version"].as_i64().unwrap();
+    interactive_delete(&db, delete).unwrap();
+    assert!(!event_exists(&db));
+}
+
+fn replay(db: &Database, journal_id: &str, direction: &str) {
+    let undo = payload(json!({
+        "requestId": format!("{direction}-request"), "projectId": PROJECT,
+        "sessionId": "author-reveal-session", "journalId": journal_id,
+        "direction": direction, "authorityRoute": "history-replay", "origin": direction,
+        "caller": "undo-redo-command", "controls": HISTORY_REPLAY_CONTROLS,
+    }));
+    agent_undo_journal_impl(db, undo).unwrap();
+}
+
+#[test]
+fn event_delete_screen_and_history_accept_author_scene() {
+    let (db, mut delete) = delete_fixture(Some("scene-a"));
+    delete.surface = Some("manual".into());
+    let result = agent_event_delete_with_authority_impl(&db, delete, human_context("delete")).unwrap();
+    assert!(!event_exists(&db));
+    let journal = result["undoJournalId"].as_str().unwrap();
+    replay(&db, journal, "undo");
+    assert_eq!(author_scene(&db).as_deref(), Some("scene-a"));
+    replay(&db, journal, "redo");
+    assert!(!event_exists(&db));
+}
+
+#[test]
+fn chronicle_bulk_event_delete_checks_author_scene_atomically() -> anyhow::Result<()> {
+    use crate::chronicle_bulk::agent_chronicle_bulk_mutate_with_authority_impl;
+
+    let (db, delete) = delete_fixture(Some("scene-a"));
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO events (id, project_id, title, version) VALUES ('first', ?1, 'First', 1)",
+            [PROJECT],
+        )?;
+        Ok(())
+    })?;
+    let first_exists = || {
+        db.with_conn(|conn| Ok(collect_event_snapshot_optional(conn, PROJECT, "first")?.is_some()))
+    };
+    let batch = |surface: &str, context: RendererCanonicalWriteContext| {
+        let body = payload(json!({
+            "projectId": PROJECT, "sessionId": "session", "requestId": context.request_id,
+            "surface": surface, "operations": [
+                {"kind": "eventDelete", "eventId": "first", "baseVersion": 1},
+                {"kind": "eventDelete", "eventId": "event", "baseVersion": delete.base_version},
+            ],
+        }));
+        agent_chronicle_bulk_mutate_with_authority_impl(&db, body, Some(context))
+    };
+    let error = batch("in-app-agent", tests::renderer_agent_context("bulk", "bulk-event")).unwrap_err();
+    assert!(error.to_string().starts_with("EVENT_AUTHOR_REVEAL_DELETE_DENIED:"), "{error}");
+    assert!(first_exists()?);
+    assert_eq!(author_scene(&db).as_deref(), Some("scene-a"));
+
+    batch("manual", human_context("screen"))?;
+    assert!(!first_exists()?);
+    assert!(!event_exists(&db));
+    Ok(())
+}
+
+#[test]
+fn event_delete_retry_returns_receipt_before_author_scene_check() {
+    let (db, delete) = delete_fixture(None);
+    let result = interactive_delete(&db, delete.clone()).unwrap();
+    assert_eq!(interactive_delete(&db, delete.clone()).unwrap(), result);
+    replay(&db, result["undoJournalId"].as_str().unwrap(), "undo");
+    insert_scene(&db, "scene-a", PROJECT);
+    let set = update_body(delete.base_version + 1, json!({"authorRevealSceneId": "scene-a"}));
+    agent_event_update_with_authority_impl(&db, set, human_context("set")).unwrap();
+    assert_eq!(interactive_delete(&db, delete).unwrap(), result);
+    assert_eq!(author_scene(&db).as_deref(), Some("scene-a"));
+}
+
 #[test]
 fn undo_and_redo_restore_the_journal_value_of_the_author_scene() {
     let db = test_db();
@@ -361,13 +515,7 @@ fn undo_and_redo_restore_the_journal_value_of_the_author_scene() {
     let journal_id = updated["undoJournalId"].as_str().unwrap().to_string();
 
     for (direction, expected) in [("undo", None), ("redo", Some("scene-a"))] {
-        let undo: AgentUndoJournalPayload = payload(json!({
-            "requestId": format!("{direction}-request"), "projectId": PROJECT,
-            "sessionId": "author-reveal-session", "journalId": journal_id,
-            "direction": direction, "authorityRoute": "history-replay", "origin": direction,
-            "caller": "undo-redo-command", "controls": HISTORY_REPLAY_CONTROLS,
-        }));
-        agent_undo_journal_impl(&db, undo).unwrap();
+        replay(&db, &journal_id, direction);
         assert_eq!(author_scene(&db).as_deref(), expected, "{direction}");
     }
 }
@@ -566,6 +714,7 @@ src-tauri/crates/grimodex-db/src/agent_writes.rs:if let Some(scene_id) = payload
 src-tauri/crates/grimodex-db/src/agent_writes.rs:.@
 src-tauri/crates/grimodex-db/src/agent_writes.rs:ensure_author_reveal_request_allowed(author_route, payload.@.as_deref())?;
 src-tauri/crates/grimodex-db/src/agent_writes.rs:let author_only = payload.@.is_some()
+src-tauri/crates/grimodex-db/src/agent_writes.rs:"SELECT @ FROM events WHERE id = ?1 AND project_id = ?2",
 src-tauri/crates/grimodex-db/src/agent_writes.rs:@: None,
 src-tauri/crates/grimodex-db/src/agent_writes/author_reveal_tests.rs:"SELECT @ FROM events WHERE id = 'event'",
 src-tauri/crates/grimodex-db/src/agent_writes/author_reveal_tests.rs:WHERE \"from\" = '@'",
@@ -597,6 +746,7 @@ src-tauri/crates/grimodex-mcp/src/db.rs:conn.execute_batch("ALTER TABLE events D
 src-tauri/crates/grimodex-mcp/src/db.rs:conn.execute_batch("ALTER TABLE events DROP COLUMN @;")
 src-tauri/crates/grimodex-mcp/src/db.rs:conn.execute_batch("ALTER TABLE events DROP COLUMN @;")
 src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:@: None,
+src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:"UPDATE events SET @ = 'scene' WHERE id = 'e1'",
 src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:"INSERT INTO events (id, project_id, title, ordinal, kind, start_time, start_granularity, @, created_at, updated_at)
 src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:ALTER TABLE events DROP COLUMN @;",
 src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:INSERT INTO events (id, project_id, title, reveal_scene_id, @, created_at, updated_at)
