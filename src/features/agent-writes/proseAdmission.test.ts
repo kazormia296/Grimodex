@@ -9,6 +9,10 @@ const owner = {
   publication: 1,
 };
 const everyone = () => true;
+const projectRange = { kind: "project" } as const;
+const sceneRange = (sceneId: string) => ({ kind: "scene", sceneId }) as const;
+const rowRange = (sceneId: string, stagingId: string) =>
+  ({ kind: "row", sceneId, stagingId }) as const;
 
 describe("prose admission", () => {
   it("keeps distinct ids, scenes and Projects in arrival order and merges duplicates in place", () => {
@@ -96,6 +100,143 @@ describe("prose admission", () => {
     expect(queue.reads()).toEqual([project, scene, later]);
   });
 
+  it("registers before the first await and admits every row in batch order", async () => {
+    const queue = createProseAdmission(() => owner);
+    const a = rowRange("a", "1");
+    const b = rowRange("b", "2");
+    const c = rowRange("b", "3");
+    let respond!: () => void;
+    const response = new Promise<void>((resolve) => {
+      respond = resolve;
+    });
+    const initial = queue.admit(owner, a.sceneId, a.stagingId);
+    const run = (async () => {
+      const read = queue.beginRead(owner, projectRange)!;
+      await response;
+      expect(queue.narrowRead(read, [sceneRange("a"), sceneRange("b")])).toBe(
+        true,
+      );
+      expect(queue.narrowRead(read, [a, sceneRange("b")])).toBe(true);
+      expect(queue.completeRead(read, a, [a])).toEqual([initial]);
+      expect(queue.unresolvedReads()).toBe(1);
+      expect(queue.completeRead(read, sceneRange("b"), [b, c])).toMatchObject(
+        [b, c].map(({ sceneId, stagingId }) => ({ sceneId, stagingId })),
+      );
+    })();
+    expect(queue.reads()).toHaveLength(1);
+    queue.setSceneInputActive(owner, "b", true);
+    queue.setSceneInputActive(owner, "b", false);
+    respond();
+    await run;
+    expect(queue.readMarks(owner, "b", "2").inputOverlap).toBe(true);
+    expect(queue.readMarks(owner, "b", "3").inputOverlap).toBe(true);
+    expect(queue.unresolvedReads()).toBe(0);
+  });
+
+  it("settles only the confirmed range and keeps each scene's input interval", () => {
+    const queue = createProseAdmission(() => owner);
+    const a = rowRange("a", "1");
+    const b = rowRange("b", "1");
+    const read = queue.beginRead(owner, projectRange)!;
+    queue.setSceneInputActive(owner, "a", true);
+    queue.setSceneInputActive(owner, "b", true);
+    queue.setSceneInputActive(owner, "a", false);
+    expect(queue.completeRead(read, sceneRange("a"), [b])).toBeUndefined();
+    expect(queue.select(everyone)).toBeUndefined();
+    expect(queue.completeRead(read, sceneRange("a"), [a])).toHaveLength(1);
+    expect(queue.readMarks(owner, "a", "1").inputOverlap).toBe(true);
+    expect(queue.completeRead(read, a, [a])).toBeUndefined();
+    expect(queue.unresolvedReads()).toBe(1);
+    queue.setSceneInputActive(owner, "b", false);
+    expect(queue.completeRead(read, projectRange, [b])).toHaveLength(1);
+    expect(queue.readMarks(owner, "b", "1").inputOverlap).toBe(true);
+    expect(queue.unresolvedReads()).toBe(0);
+    const later = queue.beginRead(owner, b)!;
+    const other = rowRange("b", "2");
+    expect(queue.narrowRead(later, [other])).toBe(false);
+    expect(queue.completeRead(later, b, [b])).toHaveLength(1);
+    expect(queue.readMarks(owner, "b", "1").inputOverlap).toBe(true);
+    expect(queue.unresolvedReads()).toBe(0);
+  });
+
+  it("keeps independent rereads of the same scene", () => {
+    const queue = createProseAdmission(() => owner);
+    const range = sceneRange("s");
+    queue.setSceneInputActive(owner, "s", true);
+    const first = queue.beginRead(owner, range)!;
+    queue.setSceneInputActive(owner, "s", false);
+    const second = queue.beginRead(owner, range)!;
+    const row = rowRange("s", "id");
+    expect(queue.reads()).toEqual([first, second]);
+    expect(first.readId).not.toBe(second.readId);
+    expect(queue.completeRead(second, range, [row])).toHaveLength(1);
+    expect(queue.readMarks(owner, "s", "id")).toMatchObject({
+      inputOverlap: false,
+      possibleReadOverlap: true,
+    });
+    expect(queue.reads()).toEqual([first]);
+    expect(queue.completeRead(first, range, [])).toEqual([]);
+    expect(queue.readMarks(owner, "s", "id").possibleReadOverlap).toBe(true);
+    expect(queue.unresolvedReads()).toBe(0);
+  });
+
+  it("records read uncertainty for the unsettled rows when a batch fails", () => {
+    const queue = createProseAdmission(() => owner);
+    const range = sceneRange("s");
+    const settled = rowRange("s", "settled");
+    const affected = rowRange("s", "affected");
+    const read = queue.beginRead(owner, projectRange)!;
+    const waiting = queue.admit(owner, "s", "affected");
+    queue.setSceneInputActive(owner, "s", true);
+    queue.setSceneInputActive(owner, "s", false);
+    const later = queue.beginRead(owner, range)!;
+    expect(queue.narrowRead(read, [range, sceneRange("other")])).toBe(true);
+    expect(queue.completeRead(read, settled, [settled])).toHaveLength(1);
+    expect(queue.failRead(read)).toBe(true);
+    expect(queue.readMarks(owner, "s", "settled").readUnknown).toBe(false);
+    expect(queue.readMarks(owner, "other", "id").readUnknown).toBe(false);
+    expect(queue.readMarks(owner, "s", "affected").readUnknown).toBe(true);
+    expect(queue.readMarks(owner, "s", "future").readUnknown).toBe(true);
+    expect(queue.select((row) => row === waiting)).toBe(waiting);
+    expect(queue.reads()).toEqual([later]);
+    expect(queue.completeRead(read, range, [affected])).toBeUndefined();
+    expect(queue.failRead(read)).toBe(false);
+    expect(queue.endRead(read)).toBe(false);
+    expect(queue.completeRead(later, range, [affected])).toEqual([waiting]);
+    expect(queue.unresolvedReads()).toBe(0);
+  });
+
+  it.each([
+    { reason: "deadline", range: rowRange("s", "1"), otherRow: false },
+    { reason: "invalidation", range: sceneRange("s"), otherRow: true },
+  ])("ends only the affected read on $reason", ({ range, otherRow }) => {
+    const queue = createProseAdmission(() => owner);
+    queue.setSceneInputActive(owner, "s", true);
+    const read = queue.beginRead(owner, range)!;
+    const pending = queue.beginRead(owner, sceneRange("other"))!;
+    expect(queue.failRead(read)).toBe(true);
+    expect(queue.readMarks(owner, "s", "1").readUnknown).toBe(true);
+    expect(queue.readMarks(owner, "s", "2").readUnknown).toBe(otherRow);
+    expect(queue.readMarks(owner, "other", "1").readUnknown).toBe(false);
+    expect(queue.reads()).toEqual([pending]);
+    expect(queue.completeRead(read, range, [])).toBeUndefined();
+    expect(queue.endRead(pending)).toBe(true);
+    expect(queue.unresolvedReads()).toBe(0);
+  });
+
+  it("settles an empty or unissued read independently", () => {
+    const queue = createProseAdmission(() => owner);
+    const range = rowRange("s", "1");
+    const empty = queue.beginRead(owner, range)!;
+    const unissued = queue.beginRead(owner, projectRange)!;
+    queue.setSceneInputActive(owner, "s", true);
+    expect(queue.narrowRead(empty, [])).toBe(true);
+    expect(queue.reads()).toEqual([unissued]);
+    expect(queue.endRead(unissued)).toBe(true);
+    expect(queue.readMarks(owner, "s", "1").readUnknown).toBe(false);
+    expect(queue.unresolvedReads()).toBe(0);
+  });
+
   it("retains the original scope when a temporary unbind ends in a refused switch", () => {
     let current: ProseOwner | null = owner;
     const queue = createProseAdmission(() => current);
@@ -103,6 +244,8 @@ describe("prose admission", () => {
     const read = queue.beginRead(owner, { kind: "project" })!;
     current = null;
     queue.discardStale();
+    expect(queue.unresolvedReads()).toBe(1);
+    expect(queue.endRead(read)).toBe(false);
     expect(queue.select(everyone)).toBeUndefined();
     expect(queue.reads()).toEqual([]);
     current = { ...owner };
@@ -122,6 +265,10 @@ describe("prose admission", () => {
     const queue = createProseAdmission(() => current);
     const old = queue.admit(owner, "scene", "id")!;
     const read = queue.beginRead(owner, { kind: "project" })!;
+    const failed = queue.beginRead(owner, sceneRange("scene"))!;
+    queue.setSceneInputActive(owner, "scene", true);
+    queue.setSceneInputActive(owner, "scene", false);
+    expect(queue.failRead(failed)).toBe(true);
     current = null;
     expect(queue.admit(owner, "scene", "late")).toBeUndefined();
     expect(queue.beginRead(owner, { kind: "project" })).toBeUndefined();
@@ -132,15 +279,24 @@ describe("prose admission", () => {
     expect(queue.select(everyone)).toBeUndefined();
     expect(queue.reads()).toEqual([]);
     const fresh = queue.admit(current, "scene", "id")!;
-    const latest = queue.beginRead(current, { kind: "project" });
+    const latest = queue.beginRead(current, { kind: "project" })!;
+    expect(queue.endRead(read)).toBe(false);
+    expect(queue.failRead(read)).toBe(false);
     queue.discardStale();
+    expect(queue.unresolvedReads()).toBe(1);
     expect(queue.release(old)).toBe(false);
     expect(queue.update(old, "checked")).toBeUndefined();
     expect(queue.endRead(read)).toBe(false);
     expect(queue.select(everyone)).toBe(fresh);
     expect(queue.reads()).toEqual([latest]);
+    expect(queue.completeRead(read, projectRange, [])).toBeUndefined();
+    const range = rowRange("scene", "id");
+    expect(queue.completeRead(latest, projectRange, [range])).toEqual([fresh]);
+    expect(queue.readMarks(current, "scene", "id").readUnknown).toBe(false);
+    expect(queue.unresolvedReads()).toBe(0);
     current = owner;
     expect(queue.select(everyone)).toBeUndefined();
     expect(queue.reads()).toEqual([]);
+    expect(queue.readMarks(owner, "scene", "id").readUnknown).toBe(false);
   });
 });
