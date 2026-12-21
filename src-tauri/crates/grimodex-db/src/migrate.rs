@@ -1885,7 +1885,7 @@ impl Database {
         )?;
 
         // Note AI context injection (Phase A): context_mode / aliases on tree_nodes.
-        Self::migrate_tree_nodes_note_context(&conn)?;
+        Self::migrate_tree_nodes_note_context(&conn, current)?;
         Self::migrate_tree_nodes_intent(&conn)?;
         // 本格暦化: Chronicle（作中暦日付）列を tree_nodes と snapshot ミラーへ追加。
         Self::migrate_tree_nodes_chronicle(&conn)?;
@@ -3269,9 +3269,12 @@ impl Database {
                      WHERE b.semantic_key = a.semantic_key
                        AND b.rowid < a.rowid
                  )
-             );
-
-            INSERT INTO foreshadow_payoffs (
+             );",
+        )?;
+        // 回収の子表は版 14 で導入した。親からの補完はそれより前の版に限る。
+        if current < 14 {
+            conn.execute_batch(
+                "INSERT INTO foreshadow_payoffs (
                 id, foreshadow_id, scene_id, from_pos, to_pos, role, confirmed,
                 is_primary, attribution, ai_rationale, is_orphan, evidence_anchor_id,
                 semantic_key, created_at, updated_at
@@ -3297,8 +3300,11 @@ impl Database {
                AND NOT EXISTS (
                    SELECT 1 FROM foreshadow_payoffs payoff
                     WHERE payoff.id = 'legacy-payoff:' || root.id
-               );
-            UPDATE foreshadow_payoffs
+               );",
+            )?;
+        }
+        conn.execute_batch(
+            "UPDATE foreshadow_payoffs
                SET semantic_key = foreshadow_id || '|' || scene_id || '|' || COALESCE(from_pos, '') || '|' || COALESCE(to_pos, '')
              WHERE semantic_key IS NULL OR semantic_key = '';
             UPDATE foreshadow_payoffs
@@ -10103,9 +10109,11 @@ impl Database {
         Ok(())
     }
 
-    /// One-shot migration: add Note AI context columns to tree_nodes.
-    /// Non-note rows keep context_mode NULL; existing notes default to 'mentioned'.
-    pub(super) fn migrate_tree_nodes_note_context(conn: &Connection) -> anyhow::Result<()> {
+    /// ノートの AI コンテキスト列を追加し、版 3 未満のノートだけ NULL を 'mentioned' で補う。
+    pub(super) fn migrate_tree_nodes_note_context(
+        conn: &Connection,
+        current: i32,
+    ) -> anyhow::Result<()> {
         Self::add_column_if_missing(conn, "tree_nodes", "context_mode", "TEXT")?;
         Self::add_column_if_missing(conn, "tree_nodes", "aliases", "TEXT NOT NULL DEFAULT '[]'")?;
         Self::add_column_if_missing(
@@ -10114,10 +10122,12 @@ impl Database {
             "excluded_aliases",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
-        conn.execute_batch(
-            "UPDATE tree_nodes SET context_mode = 'mentioned'
-             WHERE node_type = 'note' AND context_mode IS NULL;",
-        )?;
+        if current < 3 {
+            conn.execute_batch(
+                "UPDATE tree_nodes SET context_mode = 'mentioned'
+                 WHERE node_type = 'note' AND context_mode IS NULL;",
+            )?;
+        }
         Ok(())
     }
 
@@ -11147,6 +11157,13 @@ mod tests {
         db.with_conn(assert_empty_v56)
     }
 
+    fn has_tree_story_time_index(conn: &Connection) -> rusqlite::Result<bool> {
+        conn.prepare(
+            "SELECT 1 FROM pragma_index_list('tree_nodes') WHERE name='idx_tree_story_time'",
+        )?
+        .exists([])
+    }
+
     #[test]
     fn a_version_56_db_without_the_author_column_takes_the_differential_upgrade(
     ) -> anyhow::Result<()> {
@@ -11171,10 +11188,11 @@ mod tests {
             let path = temp_database_path("author-reveal-v56");
             let db = Database::new(&path)?;
             db.migrate()?;
-            let before = db.with_conn(|conn| {
+            db.with_conn(|conn| {
                 strip_author_column_for_test(conn)?;
                 conn.execute_batch(
-                    "INSERT INTO projects (id) VALUES ('p');
+                    "DROP INDEX idx_tree_story_time;
+                     INSERT INTO projects (id) VALUES ('p');
                      INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
                      VALUES ('note', 'p', 'note', 'a0', NULL), ('scene', 'p', 'scene', 'a1', NULL);
                      INSERT INTO foreshadows (id, project_id, title, payoff_scene_id,
@@ -11183,18 +11201,118 @@ mod tests {
                 )?;
                 assert!(has_v56_checkpoint_invariants_without_author_column(conn)?);
                 assert!(!has_current_schema_checkpoint_invariants(conn)?);
-                assert_untouched(conn)?;
-                Ok(conn.total_changes())
+                assert_untouched(conn)
             })?;
             migrate(&db)?;
             db.with_conn(|conn| {
                 assert_untouched(conn)?;
-                assert_eq!(conn.total_changes(), before, "旧データ修復を再実行しない");
+                assert!(!has_tree_story_time_index(conn)?);
                 assert!(has_current_schema_checkpoint_invariants(conn)?);
                 Ok(())
             })?;
             drop(db);
             std::fs::remove_dir_all(path.parent().expect("test directory"))?;
+        }
+        Ok(())
+    }
+
+    fn db_with_parent_payoff() -> anyhow::Result<Database> {
+        let db = crate::test_support::fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO tree_nodes (id, project_id, node_type)
+                 VALUES ('scene', 'default-project', 'scene');
+                 INSERT INTO foreshadows (id, project_id, title, payoff_scene_id,
+                     payoff_from_pos, payoff_to_pos, created_at, updated_at)
+                 VALUES ('f', 'default-project', '伏線', 'scene', 1, 2, 1, 1);",
+            )?;
+            Ok(())
+        })?;
+        Ok(db)
+    }
+
+    #[test]
+    fn restore_preflight_preserves_aggregate_payoff_on_full_migration() -> anyhow::Result<()> {
+        let db = db_with_parent_payoff()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO foreshadow_payoffs (id, foreshadow_id, scene_id, from_pos, to_pos,
+                     is_primary, attribution, semantic_key, created_at, updated_at)
+                 VALUES ('agg', 'f', 'scene', 1, 2, 1, 'ai', 'f|scene|1|2', 1, 1);",
+            )?;
+            drop_clock_trigger_for_full_migration(conn)
+        })?;
+        let rows = || {
+            [
+                "SELECT payoff_scene_id, payoff_from_pos, payoff_to_pos, payoff_confirmed
+                 FROM foreshadows WHERE id = 'f'",
+                "SELECT * FROM foreshadow_payoffs WHERE foreshadow_id = 'f'",
+            ]
+            .map(|sql| db.execute(sql, &[], "all").expect("payoff rows"))
+        };
+        let before = rows();
+        assert_eq!(before[1].len(), 1);
+        assert_eq!(before[1][0]["id"], "agg");
+        db.migrate_for_restore_preflight()?;
+        assert_eq!(rows(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn version_14_keeps_the_payoff_on_the_parent_only() -> anyhow::Result<()> {
+        let db = db_with_parent_payoff()?;
+        db.with_conn(|conn| {
+            conn.pragma_update(None, "user_version", 14)?;
+            drop_clock_trigger_for_full_migration(conn)
+        })?;
+        db.migrate()?;
+        assert!(db
+            .execute("SELECT id FROM foreshadow_payoffs", &[], "all")?
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn version_4_populates_the_payoff_table_from_the_parent() -> anyhow::Result<()> {
+        let db = db_with_parent_payoff()?;
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TABLE foreshadow_payoffs; PRAGMA user_version = 4;")?;
+            drop_clock_trigger_for_full_migration(conn)
+        })?;
+        db.migrate()?;
+        let rows = db.execute(
+            "SELECT id, semantic_key FROM foreshadow_payoffs",
+            &[],
+            "all",
+        )?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "legacy-payoff:f");
+        assert_eq!(rows[0]["semantic_key"], "f|scene|1|2");
+        Ok(())
+    }
+
+    #[test]
+    fn note_context_mode_at_versions_2_and_3() -> anyhow::Result<()> {
+        for (version, expected) in [(2, Some("mentioned")), (3, None)] {
+            let db = crate::test_support::fresh_migrated_memory()?;
+            db.with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO tree_nodes (id, project_id, node_type, context_mode)
+                     VALUES ('note', 'default-project', 'note', NULL);",
+                )?;
+                conn.pragma_update(None, "user_version", version)?;
+                drop_clock_trigger_for_full_migration(conn)
+            })?;
+            db.migrate()?;
+            db.with_conn(|conn| {
+                let mode: Option<String> = conn.query_row(
+                    "SELECT context_mode FROM tree_nodes WHERE id = 'note'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(mode.as_deref(), expected, "schema {version}");
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -11311,7 +11429,7 @@ mod tests {
     #[test]
     fn an_unhealthy_version_56_db_without_the_author_column_takes_the_full_migration() -> anyhow::Result<()> {
         // 列の無い版 56 でも、codex 状態の表が健全でなければ差分移行に入らず、全移行で検査する。
-        // 全移行だけが書く context_mode の補修で判別する。
+        // checkpoint の対象外の索引は全移行だけが作る。
         let path = temp_database_path("author-reveal-v56-unhealthy");
         let db = Database::new(&path)?;
         db.migrate()?;
@@ -11319,6 +11437,7 @@ mod tests {
             strip_author_column_for_test(conn)?;
             conn.execute_batch(
                 "DROP TABLE codex_state_captures;
+                 DROP INDEX idx_tree_story_time;
                  INSERT INTO projects (id) VALUES ('p');
                  INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
                  VALUES ('note', 'p', 'note', 'a0', NULL);",
@@ -11333,7 +11452,8 @@ mod tests {
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(mode.as_deref(), Some("mentioned"));
+            assert_eq!(mode, None);
+            assert!(has_tree_story_time_index(conn)?);
             assert!(has_current_schema_checkpoint_invariants(conn)?);
             Ok(())
         })?;
