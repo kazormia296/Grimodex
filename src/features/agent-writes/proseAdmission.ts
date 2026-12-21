@@ -70,6 +70,7 @@ export function createProseAdmission(current = captureProseOwner) {
   const publications = new Map<string, PublicationReads>();
   const reads = new Map<ProseRead, ReadCoverage>();
   let readId = 0;
+  // While unbound, only the last publication observed by admission is eligible.
   let lastBoundKey: string | null = null;
   function currentKey() {
     const owner = current();
@@ -78,14 +79,13 @@ export function createProseAdmission(current = captureProseOwner) {
     return lastBoundKey;
   }
   const waits = createProseWaits(currentKey);
-  function publicationFor(owner: ProseOwner, allowUnbound = false) {
+  function publicationFor(
+    owner: ProseOwner,
+    allowUnbound = false,
+    boundKey = currentKey(),
+  ) {
     const key = proseOwnerKey(owner);
-    const boundKey = currentKey();
-    if (boundKey === null) {
-      if (allowUnbound && key === lastBoundKey) return publications.get(key);
-      return;
-    }
-    if (key !== boundKey) return;
+    if (key !== (boundKey ?? (allowUnbound ? lastBoundKey : null))) return;
     let publication = publications.get(key);
     if (!publication) {
       publication = {
@@ -124,11 +124,11 @@ export function createProseAdmission(current = captureProseOwner) {
     return lastEnd === null || (lastEnd !== undefined && lastEnd > read.start);
   }
 
-  // Failure, deadline, and invalidation share the same terminal transition.
-  function failRead(read: ProseRead) {
-    const coverage = reads.get(read);
-    const publication = coverage && publicationFor(read.owner, true);
-    if (!coverage || !publication) return false;
+  function recordReadUnknown(
+    publication: PublicationReads,
+    read: ProseRead,
+    coverage: ReadCoverage,
+  ) {
     const ranges: ReadRange[] = [];
     for (const [sceneId] of publication.input) {
       if (!overlapsInput(publication, read, sceneId)) continue;
@@ -144,12 +144,30 @@ export function createProseAdmission(current = captureProseOwner) {
     }
     if (ranges.length > 0) {
       const unknown = {
-        ranges,
+        ranges: ranges.map((range) => ({ ...range })),
         settled: coverage.settled.map((range) => ({ ...range })),
       };
       publication.unknown.set(JSON.stringify(unknown), unknown);
     }
+  }
+
+  // Failure, deadline, and invalidation share the same terminal transition.
+  function failRead(read: ProseRead) {
+    const coverage = reads.get(read);
+    const publication = coverage && publicationFor(read.owner, true);
+    if (!coverage || !publication) return false;
+    recordReadUnknown(publication, read, coverage);
     return endRead(read);
+  }
+
+  function settleRead(
+    read: ProseRead,
+    coverage: ReadCoverage,
+    range: ReadRange,
+  ) {
+    coverage.settled.push({ ...range });
+    if (coverage.ranges.every((pending) => isSettled(coverage, pending)))
+      endRead(read);
   }
 
   return {
@@ -183,7 +201,7 @@ export function createProseAdmission(current = captureProseOwner) {
       const coverage = reads.get(read);
       if (
         !coverage ||
-        proseOwnerKey(read.owner) !== currentKey() ||
+        !publicationFor(read.owner, true) ||
         !ranges.every((range) => inScope(coverage, range))
       )
         return false;
@@ -192,20 +210,27 @@ export function createProseAdmission(current = captureProseOwner) {
         return endRead(read);
       return true;
     },
+    /** Returns admitted rows while bound, or undefined for rejection or unbound settlement. */
     completeRead(read: ProseRead, range: ReadRange, rows: readonly ReadRow[]) {
-      if (currentKey() === null) {
-        failRead(read);
-        return;
-      }
+      const boundKey = currentKey();
       const coverage = reads.get(read);
-      const publication = coverage && publicationFor(read.owner);
-      if (!coverage || !publication || !covers(coverage, range)) return;
+      if (!coverage || !covers(coverage, range)) return;
       const delivered = rows.map(({ sceneId, stagingId }) => ({
         kind: "row" as const,
         sceneId,
         stagingId,
       }));
       if (!delivered.every((row) => contains(range, row))) return;
+      const publication = publicationFor(read.owner, true, boundKey);
+      if (!publication) return;
+      if (boundKey === null) {
+        recordReadUnknown(publication, read, {
+          ranges: [range],
+          settled: coverage.settled,
+        });
+        settleRead(read, coverage, range);
+        return;
+      }
 
       const otherReads = activeReads().filter((other) => other !== read);
       const pendingRows = delivered.filter((row) => covers(coverage, row));
@@ -227,9 +252,7 @@ export function createProseAdmission(current = captureProseOwner) {
         }
         return waits.admit(read.owner, sceneId, stagingId)!;
       });
-      coverage.settled.push({ ...range });
-      if (coverage.ranges.every((pending) => isSettled(coverage, pending)))
-        endRead(read);
+      settleRead(read, coverage, range);
       return admitted;
     },
     readMarks(owner: ProseOwner, sceneId: string, stagingId: string) {

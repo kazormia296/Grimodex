@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { createProseAdmission, type ProseOwner } from "./proseAdmission";
 import { useProseStagingStore } from "./proseStagingStore";
 
@@ -307,39 +307,31 @@ describe("prose admission", () => {
     expect(queue.unresolvedReads()).toBe(0);
   });
 
-  it("copies the array and entries of settled ranges into each uncertainty snapshot", () => {
+  it("keeps read uncertainty fixed when the original ranges change", () => {
     const queue = createProseAdmission(() => owner);
-    const row = rowRange("s", "1");
+    const scene = { kind: "scene" as const, sceneId: "s" };
+    const ranges = [scene];
+    const settled = { kind: "row" as const, sceneId: "s", stagingId: "1" };
     queue.setSceneInputActive(owner, "s", true);
     const read = queue.beginRead(owner, projectRange)!;
-    expect(queue.completeRead(read, row, [row])).toHaveLength(1);
+    expect(queue.narrowRead(read, ranges)).toBe(true);
+    expect(queue.completeRead(read, settled, [settled])).toHaveLength(1);
+    expect(queue.failRead(read)).toBe(true);
 
-    const snapshots: unknown[][] = [];
-    const interrupted = new Error("serialization interrupted");
-    const stringify = JSON.stringify;
-    const spy = vi
-      .spyOn(JSON, "stringify")
-      .mockImplementation((value: unknown) => {
-        if (
-          value &&
-          typeof value === "object" &&
-          "settled" in value &&
-          Array.isArray(value.settled)
-        ) {
-          snapshots.push(value.settled);
-          if (snapshots.length === 1) throw interrupted;
-        }
-        return stringify(value);
-      });
-    try {
-      expect(() => queue.failRead(read)).toThrow(interrupted);
-      expect(queue.failRead(read)).toBe(true);
-    } finally {
-      spy.mockRestore();
-    }
-    expect(snapshots).toEqual([[row], [row]]);
-    expect(snapshots[0]).not.toBe(snapshots[1]);
-    expect(snapshots[0][0]).not.toBe(snapshots[1][0]);
+    queue.setSceneInputActive(owner, "other", true);
+    const single = queue.beginRead(owner, rowRange("other", "1"))!;
+    expect(queue.failRead(single)).toBe(true);
+
+    ranges.length = 0;
+    scene.sceneId = "changed";
+    settled.stagingId = "2";
+    Object.assign(single.range, { stagingId: "2" });
+
+    expect(queue.readMarks(owner, "s", "1").readUnknown).toBe(false);
+    expect(queue.readMarks(owner, "s", "2").readUnknown).toBe(true);
+    expect(queue.readMarks(owner, "changed", "2").readUnknown).toBe(false);
+    expect(queue.readMarks(owner, "other", "1").readUnknown).toBe(true);
+    expect(queue.readMarks(owner, "other", "2").readUnknown).toBe(false);
   });
 
   it("settles an empty or unissued read independently", () => {
@@ -410,6 +402,74 @@ describe("prose admission", () => {
     expect(queue.readMarks(owner, "s", "1").readUnknown).toBe(true);
   });
 
+  it("narrows to confirmed scenes during temporary unbind", () => {
+    let current: ProseOwner | null = owner;
+    const queue = createProseAdmission(() => current);
+    const read = queue.beginRead(owner, projectRange)!;
+    const a = sceneRange("a");
+    const b = sceneRange("b");
+
+    current = null;
+    expect(queue.narrowRead(read, [a, b])).toBe(true);
+    current = owner;
+    expect(queue.completeRead(read, a, [rowRange("a", "1")])).toHaveLength(1);
+    expect(queue.completeRead(read, b, [rowRange("b", "1")])).toHaveLength(1);
+    expect(queue.unresolvedReads()).toBe(0);
+  });
+
+  it("rejects out-of-scope rows during temporary unbind and accepts a valid response", () => {
+    let current: ProseOwner | null = owner;
+    const queue = createProseAdmission(() => current);
+    const scene = sceneRange("a");
+    const row = rowRange("a", "1");
+    const read = queue.beginRead(owner, scene)!;
+    queue.setSceneInputActive(owner, "a", true);
+
+    current = null;
+    expect(
+      queue.completeRead(read, scene, [row, rowRange("b", "1")]),
+    ).toBeUndefined();
+    expect(queue.unresolvedReads()).toBe(1);
+    current = owner;
+    expect(queue.readMarks(owner, "a", "1").readUnknown).toBe(false);
+    expect(queue.completeRead(read, scene, [row])).toHaveLength(1);
+    expect(queue.unresolvedReads()).toBe(0);
+  });
+
+  it("keeps pending scenes when a settled scene responds during temporary unbind", () => {
+    let current: ProseOwner | null = owner;
+    const queue = createProseAdmission(() => current);
+    const a = sceneRange("a");
+    const b = sceneRange("b");
+    const read = queue.beginRead(owner, projectRange)!;
+    expect(queue.narrowRead(read, [a, b])).toBe(true);
+    const row = rowRange("a", "1");
+    expect(queue.completeRead(read, a, [row])).toHaveLength(1);
+
+    current = null;
+    expect(queue.completeRead(read, a, [row])).toBeUndefined();
+    expect(queue.unresolvedReads()).toBe(1);
+    current = owner;
+    expect(queue.completeRead(read, b, [rowRange("b", "1")])).toHaveLength(1);
+    expect(queue.unresolvedReads()).toBe(0);
+  });
+
+  it("tracks input begun during temporary unbind after wait-only admission", () => {
+    let current: ProseOwner | null = owner;
+    const queue = createProseAdmission(() => current);
+    const row = rowRange("s", "1");
+    const wait = queue.admit(owner, "s", "1");
+    expect(queue.select(everyone)).toBe(wait);
+
+    current = null;
+    queue.setSceneInputActive(owner, "s", true);
+    current = owner;
+    const read = queue.beginRead(owner, row)!;
+    queue.setSceneInputActive(owner, "s", false);
+    expect(queue.completeRead(read, row, [row])).toEqual([wait]);
+    expect(queue.readMarks(owner, "s", "1").inputOverlap).toBe(true);
+  });
+
   it.each([
     { publication: 2 },
     { projectId: "B" },
@@ -443,8 +503,9 @@ describe("prose admission", () => {
     expect(queue.endRead(read)).toBe(false);
     expect(queue.failRead(read)).toBe(false);
     expect(queue.narrowRead(read, [])).toBe(false);
+    expect(queue.narrowRead(read, [sceneRange("scene")])).toBe(false);
     expect(queue.completeRead(read, projectRange, [])).toBeUndefined();
-    expect(queue.unresolvedReads()).toBe(2);
+    expect(queue.unresolvedReads(), "after the unbound response").toBe(2);
     current = nextOwner;
     queue.discardStale();
     expect(queue.unresolvedReads()).toBe(1);

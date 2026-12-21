@@ -7,7 +7,7 @@ import {
 import { runCoordinatedDocumentSave } from "@/features/editor/document/documentSaveCoordinator";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { createProseAdmission } from "./proseAdmission";
+import { createProseAdmission, type ProseOwner } from "./proseAdmission";
 import {
   acquireReproposalPriority,
   isReproposalPriorityHeld,
@@ -317,5 +317,42 @@ it("keeps a released wait settled when its row appears in a scene response", () 
     second,
   ]);
   expect(queue.select((row) => row.stagingId === "1")).toBeUndefined();
+  expect(queue.unresolvedReads()).toBe(0);
+});
+
+it("keeps another scene eligible for overlap after a partial response during temporary unbind", () => {
+  const owner = {
+    path: "/workspace",
+    openRevision: 1,
+    projectId: "A",
+    publication: 1,
+  };
+  let current: ProseOwner | null = owner;
+  const queue = createProseAdmission(() => current);
+  const a = { kind: "scene", sceneId: "a" } as const;
+  const b = { kind: "scene", sceneId: "b" } as const;
+  const rowA = { sceneId: "a", stagingId: "1" };
+  const rowB = { sceneId: "b", stagingId: "1" };
+  const read = queue.beginRead(owner, { kind: "project" })!;
+  expect(queue.narrowRead(read, [a, b])).toBe(true);
+  queue.setSceneInputActive(owner, "a", true);
+
+  current = null;
+  expect(queue.completeRead(read, a, [rowA])).toBeUndefined();
+  expect(queue.unresolvedReads()).toBe(1);
+  current = owner;
+  expect(queue.select(() => true)).toBeUndefined();
+  expect(queue.readMarks(owner, "a", "1").readUnknown).toBe(true);
+  expect(queue.readMarks(owner, "b", "1").readUnknown).toBe(false);
+  queue.setSceneInputActive(owner, "b", true);
+  queue.setSceneInputActive(owner, "b", false);
+  const later = queue.beginRead(owner, b)!;
+  const [wait] = queue.completeRead(later, b, [rowB])!;
+  expect(queue.readMarks(owner, "b", "1")).toEqual({
+    inputOverlap: false,
+    possibleReadOverlap: true,
+    readUnknown: false,
+  });
+  expect(queue.completeRead(read, b, [rowB])).toEqual([wait]);
   expect(queue.unresolvedReads()).toBe(0);
 });
