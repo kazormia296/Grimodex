@@ -7,6 +7,7 @@ import {
 import { runCoordinatedDocumentSave } from "@/features/editor/document/documentSaveCoordinator";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { createProseAdmission } from "./proseAdmission";
 import {
   acquireReproposalPriority,
   isReproposalPriorityHeld,
@@ -296,4 +297,25 @@ it("maintains one pending proposal and an independent resurface request", () => 
     resurfaceNonce: initial.resurfaceNonce + 1,
     resurfaceSceneId: first.sceneId,
   });
+});
+
+it("keeps a released wait settled when its row appears in a scene response", () => {
+  const owner = {
+    path: "/workspace",
+    openRevision: 1,
+    projectId: "A",
+    publication: 1,
+  };
+  const queue = createProseAdmission(() => owner);
+  const scene = { kind: "scene", sceneId: "s" } as const;
+  const first = { kind: "row", sceneId: "s", stagingId: "1" } as const;
+  const second = { sceneId: "s", stagingId: "2" };
+  const read = queue.beginRead(owner, scene)!;
+  const [wait] = queue.completeRead(read, first, [first])!;
+  expect(queue.release(wait)).toBe(true);
+  expect(queue.completeRead(read, scene, [first, second])).toMatchObject([
+    second,
+  ]);
+  expect(queue.select((row) => row.stagingId === "1")).toBeUndefined();
+  expect(queue.unresolvedReads()).toBe(0);
 });

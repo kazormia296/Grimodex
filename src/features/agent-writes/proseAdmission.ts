@@ -30,11 +30,16 @@ function contains(outer: ReadRange, inner: ReadRange): boolean {
   );
 }
 
-function covers({ ranges, settled }: ReadCoverage, range: ReadRange): boolean {
-  return (
-    ranges.some((outer) => contains(outer, range)) &&
-    !settled.some((outer) => contains(outer, range))
-  );
+function inScope({ ranges }: ReadCoverage, range: ReadRange): boolean {
+  return ranges.some((outer) => contains(outer, range));
+}
+
+function isSettled({ settled }: ReadCoverage, range: ReadRange): boolean {
+  return settled.some((outer) => contains(outer, range));
+}
+
+function covers(coverage: ReadCoverage, range: ReadRange): boolean {
+  return inScope(coverage, range) && !isSettled(coverage, range);
 }
 
 type PublicationReads = {
@@ -65,14 +70,22 @@ export function createProseAdmission(current = captureProseOwner) {
   const publications = new Map<string, PublicationReads>();
   const reads = new Map<ProseRead, ReadCoverage>();
   let readId = 0;
+  let lastBoundKey: string | null = null;
   function currentKey() {
     const owner = current();
-    return owner && proseOwnerKey(owner);
+    if (!owner) return null;
+    lastBoundKey = proseOwnerKey(owner);
+    return lastBoundKey;
   }
   const waits = createProseWaits(currentKey);
-  function publicationFor(owner: ProseOwner) {
+  function publicationFor(owner: ProseOwner, allowUnbound = false) {
     const key = proseOwnerKey(owner);
-    if (key !== currentKey()) return;
+    const boundKey = currentKey();
+    if (boundKey === null) {
+      if (allowUnbound && key === lastBoundKey) return publications.get(key);
+      return;
+    }
+    if (key !== boundKey) return;
     let publication = publications.get(key);
     if (!publication) {
       publication = {
@@ -96,7 +109,11 @@ export function createProseAdmission(current = captureProseOwner) {
     );
   }
   function endRead(read: ProseRead) {
-    return proseOwnerKey(read.owner) === currentKey() && reads.delete(read);
+    return (
+      reads.has(read) &&
+      !!publicationFor(read.owner, true) &&
+      reads.delete(read)
+    );
   }
   function overlapsInput(
     publication: PublicationReads,
@@ -106,11 +123,40 @@ export function createProseAdmission(current = captureProseOwner) {
     const lastEnd = publication.input.get(sceneId);
     return lastEnd === null || (lastEnd !== undefined && lastEnd > read.start);
   }
+
+  // Failure, deadline, and invalidation share the same terminal transition.
+  function failRead(read: ProseRead) {
+    const coverage = reads.get(read);
+    const publication = coverage && publicationFor(read.owner, true);
+    if (!coverage || !publication) return false;
+    const ranges: ReadRange[] = [];
+    for (const [sceneId] of publication.input) {
+      if (!overlapsInput(publication, read, sceneId)) continue;
+      const scene = { kind: "scene", sceneId } as const;
+      if (covers(coverage, scene)) ranges.push(scene);
+      else {
+        ranges.push(
+          ...coverage.ranges.filter(
+            (range) => contains(scene, range) && covers(coverage, range),
+          ),
+        );
+      }
+    }
+    if (ranges.length > 0) {
+      const unknown = {
+        ranges,
+        settled: coverage.settled.map((range) => ({ ...range })),
+      };
+      publication.unknown.set(JSON.stringify(unknown), unknown);
+    }
+    return endRead(read);
+  }
+
   return {
     ...waits,
     nextSequence,
     setSceneInputActive(owner: ProseOwner, sceneId: string, active: boolean) {
-      const publication = publicationFor(owner);
+      const publication = publicationFor(owner, true);
       if (!publication || (publication.input.get(sceneId) === null) === active)
         return;
       const sequence = ++publication.sequence;
@@ -131,19 +177,26 @@ export function createProseAdmission(current = captureProseOwner) {
     reads: activeReads,
     unresolvedReads: () => reads.size,
     endRead,
+    failRead,
     narrowRead(read: ProseRead, ranges: readonly ReadRange[]) {
+      if (ranges.length === 0) return endRead(read);
       const coverage = reads.get(read);
       if (
         !coverage ||
         proseOwnerKey(read.owner) !== currentKey() ||
-        !ranges.every((range) => covers(coverage, range))
+        !ranges.every((range) => inScope(coverage, range))
       )
         return false;
-      if (ranges.length === 0) return endRead(read);
       coverage.ranges = ranges.map((range) => ({ ...range }));
+      if (ranges.every((range) => isSettled(coverage, range)))
+        return endRead(read);
       return true;
     },
     completeRead(read: ProseRead, range: ReadRange, rows: readonly ReadRow[]) {
+      if (currentKey() === null) {
+        failRead(read);
+        return;
+      }
       const coverage = reads.get(read);
       const publication = coverage && publicationFor(read.owner);
       if (!coverage || !publication || !covers(coverage, range)) return;
@@ -152,13 +205,11 @@ export function createProseAdmission(current = captureProseOwner) {
         sceneId,
         stagingId,
       }));
-      if (
-        !delivered.every((row) => contains(range, row) && covers(coverage, row))
-      )
-        return;
+      if (!delivered.every((row) => contains(range, row))) return;
 
       const otherReads = activeReads().filter((other) => other !== read);
-      const admitted = delivered.map((row) => {
+      const pendingRows = delivered.filter((row) => covers(coverage, row));
+      const admitted = pendingRows.map((row) => {
         const { sceneId, stagingId } = row;
         const key = JSON.stringify([sceneId, stagingId]);
         const previous = publication.overlaps.get(key);
@@ -176,36 +227,10 @@ export function createProseAdmission(current = captureProseOwner) {
         }
         return waits.admit(read.owner, sceneId, stagingId)!;
       });
-      coverage.ranges = coverage.ranges.filter(
-        (pending) => !contains(range, pending),
-      );
-      if (coverage.ranges.length === 0) endRead(read);
-      else coverage.settled.push({ ...range });
+      coverage.settled.push({ ...range });
+      if (coverage.ranges.every((pending) => isSettled(coverage, pending)))
+        endRead(read);
       return admitted;
-    },
-    // Failure, deadline, and invalidation share the same terminal transition.
-    failRead(read: ProseRead) {
-      const coverage = reads.get(read);
-      const publication = coverage && publicationFor(read.owner);
-      if (!coverage || !publication) return false;
-      const ranges: ReadRange[] = [];
-      for (const [sceneId] of publication.input) {
-        if (!overlapsInput(publication, read, sceneId)) continue;
-        const scene = { kind: "scene", sceneId } as const;
-        if (covers(coverage, scene)) ranges.push(scene);
-        else {
-          ranges.push(
-            ...coverage.ranges.filter(
-              (range) => contains(scene, range) && covers(coverage, range),
-            ),
-          );
-        }
-      }
-      if (ranges.length > 0) {
-        const unknown = { ranges, settled: coverage.settled };
-        publication.unknown.set(JSON.stringify(unknown), unknown);
-      }
-      return endRead(read);
     },
     readMarks(owner: ProseOwner, sceneId: string, stagingId: string) {
       const key = proseOwnerKey(owner);
