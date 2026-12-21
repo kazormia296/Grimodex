@@ -195,8 +195,25 @@ fn the_author_edit_refuses_a_scene_under_an_archived_folder() {
 
     // 祖先のフォルダがアーカイブ済みの場面は、読む順に載らないので、作者の欄へ新規に入れない。
     let set = update_body(1, json!({"authorRevealSceneId": "scene-in-folder"}));
-    assert!(agent_event_update_with_authority_impl(&db, set, human_context("ancestor")).is_err());
+    let error = agent_event_update_with_authority_impl(&db, set, human_context("ancestor"))
+        .expect_err("a scene under an archived folder must be refused")
+        .to_string();
+    // 拒否の理由は「生きた場面でない」検査によるもの（別の理由で落ちていないことを見る）。
+    assert!(
+        error.contains("is not a live scene"),
+        "refused for another reason: {error}"
+    );
     assert_eq!(author_scene(&db), None);
+}
+
+#[test]
+fn the_author_edit_accepts_a_scene_under_a_live_folder() {
+    // 対照：同じ形で、フォルダがアーカイブ済みでなければ通る（拒否が形のせいでないこと）。
+    let db = test_db();
+    insert_folder_with_scene(&db, "folder-live", "scene-in-live-folder");
+    let set = update_body(1, json!({"authorRevealSceneId": "scene-in-live-folder"}));
+    agent_event_update_with_authority_impl(&db, set, human_context("live-folder")).unwrap();
+    assert_eq!(author_scene(&db), Some("scene-in-live-folder".to_string()));
 }
 
 #[test]
