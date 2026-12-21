@@ -142,7 +142,7 @@ import {
   type SceneForeshadowContext,
 } from "@/features/foreshadow/api";
 import { listNodeLabels } from "@/features/labels/labelApi";
-import { getPromptCatalog } from "@/prompts/index";
+import { getAgentControlPrompts } from "@/prompts/index";
 
 const PLOT_THREAD_MAX_MARKERS = 24;
 
@@ -445,7 +445,7 @@ function buildPublicWebSearchSystemPrompt(input: {
   commandInstruction?: string;
   useHermes: boolean;
 }): string {
-  const control = getPromptCatalog(input.language).agentControl;
+  const control = getAgentControlPrompts(input.language);
   const instruction = input.useHermes
     ? control.webSearchInstructionHermes
     : control.webSearchInstruction;

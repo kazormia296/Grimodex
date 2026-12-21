@@ -6,7 +6,7 @@ export const NEW_ENTRY_BASE_NAME = "Untitled";
 const RUST_WHITE_SPACE_AT_EDGES =
   /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
 
-function trimRustWhiteSpace(text: string): string {
+export function trimRustWhiteSpace(text: string): string {
   return text.replace(RUST_WHITE_SPACE_AT_EDGES, "");
 }
 
@@ -15,7 +15,7 @@ export function normalizeEntrySurface(text: string): string {
   return trimRustWhiteSpace(text).toLowerCase().normalize("NFC");
 }
 
-function readSurfaceArray(
+export function readSurfaceArray(
   value: unknown,
 ): { readable: true; values: string[] } | { readable: false; values: [] } {
   if (value === null || value === undefined) {

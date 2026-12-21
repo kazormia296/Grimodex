@@ -1,3 +1,5 @@
+import { StringDecoder } from "node:string_decoder";
+
 export type CliKind = "claude" | "codex" | "opencode";
 
 export type CliAdapterEvent =
@@ -8,6 +10,7 @@ export type CliAdapterEvent =
       inputTokens: number | null;
       outputTokens: number | null;
       stopReason: string;
+      isError?: true;
     };
 
 export interface CliLineAdapter {
@@ -75,6 +78,130 @@ function takeUnicodeSuffixDelta(
   return delta.length > 0 ? delta : null;
 }
 
+const CLAUDE_MANAGED_MCP_LINE =
+  "You cannot use --strict-mcp-config when an enterprise MCP config is present";
+const CLAUDE_MANAGED_MCP_PREFIX = "Error:";
+const WHITESPACE = /\s/u;
+const CSI_PARAMETER = /[0-9;]/u;
+
+export interface ClaudeManagedMcpLineScanner {
+  push(chunk: string | Buffer): void;
+  finish(): void;
+  readonly matched: boolean;
+}
+
+export function createClaudeManagedMcpLineScanner(): ClaudeManagedMcpLineScanner {
+  const decoder = new StringDecoder("utf8");
+  let matched = false;
+  let phase: "lead" | "prefix" | "afterPrefix" | "core" | "trail" | "dead" =
+    "lead";
+  let position = 0;
+  let sgr: "none" | "esc" | "csi" = "none";
+
+  const startLine = (): void => {
+    phase = "lead";
+    position = 0;
+    sgr = "none";
+  };
+  const advance = (char: string): void => {
+    switch (phase) {
+      case "lead":
+        if (WHITESPACE.test(char)) return;
+        if (char === CLAUDE_MANAGED_MCP_LINE[0]) {
+          phase = "core";
+          position = 1;
+        } else if (char === CLAUDE_MANAGED_MCP_PREFIX[0]) {
+          phase = "prefix";
+          position = 1;
+        } else {
+          phase = "dead";
+        }
+        return;
+      case "prefix":
+        if (char !== CLAUDE_MANAGED_MCP_PREFIX[position]) {
+          phase = "dead";
+          return;
+        }
+        position += 1;
+        if (position === CLAUDE_MANAGED_MCP_PREFIX.length) {
+          phase = "afterPrefix";
+          position = 0;
+        }
+        return;
+      case "afterPrefix":
+        if (WHITESPACE.test(char)) return;
+        if (char === CLAUDE_MANAGED_MCP_LINE[0]) {
+          phase = "core";
+          position = 1;
+        } else {
+          phase = "dead";
+        }
+        return;
+      case "core":
+        if (char !== CLAUDE_MANAGED_MCP_LINE[position]) {
+          phase = "dead";
+          return;
+        }
+        position += 1;
+        if (position === CLAUDE_MANAGED_MCP_LINE.length) phase = "trail";
+        return;
+      case "trail":
+        if (!WHITESPACE.test(char)) phase = "dead";
+        return;
+      case "dead":
+        return;
+    }
+  };
+  const endLine = (): void => {
+    if (phase === "trail" && sgr === "none") matched = true;
+    startLine();
+  };
+  const consume = (text: string): void => {
+    for (let i = 0; i < text.length && !matched; i += 1) {
+      const char = text.charAt(i);
+      if (char === "\n") {
+        endLine();
+        continue;
+      }
+      if (phase === "dead") continue;
+      if (sgr === "esc") {
+        if (char === "[") sgr = "csi";
+        else phase = "dead";
+        continue;
+      }
+      if (sgr === "csi") {
+        if (char === "m") sgr = "none";
+        else if (!CSI_PARAMETER.test(char)) phase = "dead";
+        continue;
+      }
+      if (char === "\u001b") sgr = "esc";
+      else advance(char);
+    }
+  };
+
+  return {
+    push(chunk) {
+      if (matched) return;
+      consume(typeof chunk === "string" ? chunk : decoder.write(chunk));
+    },
+    finish() {
+      if (matched) return;
+      consume(decoder.end());
+      endLine();
+    },
+    get matched() {
+      return matched;
+    },
+  };
+}
+
+export function hasClaudeManagedMcpLine(text: string): boolean {
+  const scanner = createClaudeManagedMcpLineScanner();
+  scanner.push(text);
+  scanner.finish();
+  return scanner.matched;
+}
+
 class ClaudeLineAdapter implements CliLineAdapter {
   private lastEmittedCodePoints = 0;
 
@@ -93,6 +220,9 @@ class ClaudeLineAdapter implements CliLineAdapter {
           inputTokens: getTokenCount(getProperty(usage, "input_tokens")),
           outputTokens: getTokenCount(getProperty(usage, "output_tokens")),
           stopReason: getString(json, "stop_reason") ?? "end_turn",
+          ...(getProperty(json, "is_error") === true
+            ? { isError: true as const }
+            : {}),
         },
       ];
     }

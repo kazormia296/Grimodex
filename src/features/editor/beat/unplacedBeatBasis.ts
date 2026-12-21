@@ -1,3 +1,4 @@
+import type { RetainedBeats } from "../editorSaveRegistry";
 import type { UnplacedBeat } from "./unplacedBeatsStore";
 import { toInlineBeats } from "./inlineBeatContent";
 
@@ -15,6 +16,11 @@ const bases = new Map<string, UnplacedBeatBasis>();
 // Grid の草稿（同じ番号）が、この窓で最後に確定した行。追加・編集・削除の before に使う。
 const confirmed = new Map<string, Map<string, UnplacedBeat>>();
 
+/** 置き場の列を、基点を比べる形の JSON に直す。配列を渡すので戻り値は必ず文字列。 */
+export function beatDocOfList(rows: UnplacedBeat[]): string {
+  return JSON.stringify(toInlineBeats(rows));
+}
+
 /**
  * 列の値（JSON を読んだ後）を、基点を比べる形の JSON に直す。配列でなければ null。
  * null や非オブジェクトの要素は飛ばす（置き場の読込みと同じ規則）。
@@ -24,7 +30,7 @@ export function beatDocOf(value: unknown): string | null {
   const rows = value.filter(
     (beat): beat is UnplacedBeat => beat != null && typeof beat === "object",
   );
-  return JSON.stringify(toInlineBeats(rows));
+  return beatDocOfList(rows);
 }
 
 /** JSON の文字列の列を、基点を比べる形の JSON に直す。読めなければ null。 */
@@ -40,6 +46,18 @@ export function getUnplacedBeatBasis(
   sceneId: string,
 ): UnplacedBeatBasis | undefined {
   return bases.get(sceneId);
+}
+
+/**
+ * 下書きを退避する時の組：この窓が読んだ（または書いて成功した）DB の列と、退避の時点の置き場の列。
+ * 読んだ列が無い場面（読めない列など）は null。照合できないので、下書きの「戻す」は出さない。
+ */
+export function retainedBeatsOf(
+  sceneId: string,
+  list: UnplacedBeat[],
+): RetainedBeats | null {
+  const basis = getUnplacedBeatBasis(sceneId);
+  return basis ? { readDoc: basis.doc, list } : null;
 }
 
 /** 読んだ列、または書いて成功した列を基点にする。doc が null なら基点を消す。 */

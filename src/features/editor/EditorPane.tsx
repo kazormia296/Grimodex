@@ -25,6 +25,7 @@ import type {
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { bindInlineAiPrompt } from "./inlineAi/inlineAiPhaseBody";
+import { blockEnglishAb, buildAbMessages } from "./inlineAi/abSubmit";
 import { buildInlineAiContextForPane } from "@/features/editor/inlineAi/buildInlineAiContextForPane";
 import {
   captureEditorSendSnapshot,
@@ -90,10 +91,6 @@ import {
 } from "@/features/editor/useTypewriterScroll";
 import { rollbackInlineAiSession } from "@/features/editor/inlineAi/useInlineAiDiff";
 import { useEditorPaneInlineAi } from "./inlineAi/useEditorPaneInlineAi";
-import {
-  buildSystemPrompt as buildInlineSystemPrompt,
-  buildUserPrompt as buildInlineUserPrompt,
-} from "@/features/editor/inlineAi/inlineAiApi";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import {
   isSceneDisplayedInGroup,
@@ -614,9 +611,8 @@ export function EditorPane({
     persistedBindingHandlerRef,
     handleKeepExternalEdit,
     handleReloadExternalEdit,
-    persistStagedProse,
-    reloadStagedProse,
     stagedProseReloadRef,
+    ...inlineAiSave
   } = useEditorPaneSave({
     documentSession,
     activeLoadedDocumentKey,
@@ -1300,9 +1296,10 @@ export function EditorPane({
     stagingGroup:
       usesSplitSceneInlineAi && !isEntryMode ? groupIndex : undefined,
     isDatabaseScene,
+    prepareSave: inlineAiSave.prepareSave,
     captureSave: mutationGate.captureSave,
-    persistStagedProse,
-    reloadStagedProse,
+    persistStagedProse: inlineAiSave.persistStagedProse,
+    reloadStagedProse: inlineAiSave.reloadStagedProse,
     cancel,
     isDirtyRef,
     schedule,
@@ -1617,6 +1614,8 @@ export function EditorPane({
         return;
       }
       const lang = getCurrentProjectLanguage();
+      // 英語の作品の指示文が読めなければ、判定や送信の前に止めて知らせる。
+      if (blockEnglishAb(lang)) return;
       // hidden（AI に秘匿）の Codex を除く判定が DB を引くので非同期。送信時点の
       // 選択・文書・projection を控え、判定の間に変わっていたら今の状態で 1 回だけ
       // 作り直す（別の文書へ移ったときは送らない）。適用先の範囲は context を作った
@@ -1644,16 +1643,7 @@ export function EditorPane({
           inputProjectionKeyRef.current === snapshot.projectionKey,
         run: (context, snapshot) => {
           const { from, to, projectionKey, doc: documentSnapshot } = snapshot;
-          const messages: AbInlineState["messages"] = [
-            {
-              role: "system",
-              content: buildInlineSystemPrompt(command, context, lang),
-            },
-            {
-              role: "user",
-              content: buildInlineUserPrompt(command, context, lang),
-            },
-          ];
+          const messages = buildAbMessages(command, context, lang);
           const isReplace = command.mode === "replace" && from !== to;
           bindInlineAiPrompt(messages, loadedDocumentKeyRef.current);
           setAbInline({

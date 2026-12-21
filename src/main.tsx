@@ -16,12 +16,16 @@ import { installSnippetBodyReader } from "./features/trash-bin/snippetBodyText";
 import { RuntimeCapabilitiesProvider } from "./runtime/runtimeCapabilitiesContext";
 import { AiDataConsentGate } from "./features/ai-policy/AiDataConsentGate";
 import { installSelectedBundledFontLoading } from "./features/settings/bundledFontLoader";
+import { loadEnglishPrompts } from "./prompts/index";
+import { registerEnglishPromptLoader } from "./prompts/englishLoaderPort";
 
 performance.mark("grimodex:renderer-bootstrap");
 
 installDefaultEditorNavigation();
 installSnippetBodyReader();
 installSelectedBundledFontLoading();
+// 英語の指示文の読込を、作品を開く・言語を切り替える側へ渡す（読込の本体はここで登録する）。
+registerEnglishPromptLoader(loadEnglishPrompts);
 
 // Electron シェル判定フラグ。S6 の drag-region CSS
 // （html[data-shell="electron"] セレクタ、設計書 §6.2）がこの属性を条件に
@@ -54,7 +58,12 @@ if (isElectron()) {
   installSuppressSystemMenuOnAlt();
 }
 
+import { installDeleteConfirmGate } from "@/features/tree/installDeleteConfirmGate";
+
 const rootElement = document.getElementById("root") as HTMLElement;
+
+// 削除の確認ゲートの登録（未登録なら削除は止まる）。ダイアログ本体は遅延の chunk。
+installDeleteConfirmGate();
 
 function renderApplication(): void {
   ReactDOM.createRoot(rootElement).render(

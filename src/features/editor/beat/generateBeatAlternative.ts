@@ -10,6 +10,10 @@ import { buildBeatContextForGeneration } from "./buildBeatContext";
 import { beatEditorOwner } from "./beatOperations";
 import { isEditorBusyWithInlineAi } from "../inlineAi/inlineAiPeerGuard";
 import { guardInlineAiPending } from "../inlineAi/pendingGuard";
+import {
+  englishPromptsPending,
+  ensurePromptsForLanguage,
+} from "@/prompts/index";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import {
@@ -70,6 +74,16 @@ export async function generateBeatAlternative(
   );
   if (!ctxResult.ok || !current()) return;
   const ctx = ctxResult.ctx;
+  // 英語の作品の指示文が読めなければ、生成を止めて知らせる（日本語へは落とさない）。
+  if (englishPromptsPending(ctx.lang)) {
+    try {
+      await ensurePromptsForLanguage(ctx.lang);
+    } catch {
+      callbacks?.onError?.(i18next.t("chat.englishPromptsUnavailable"));
+      return;
+    }
+    if (!current()) return;
+  }
   const {
     instructions,
     beatType,

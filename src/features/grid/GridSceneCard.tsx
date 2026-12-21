@@ -50,7 +50,10 @@ import {
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { useLatestValueDraftController } from "@/application/lifecycle/latestValueDraftController";
-import { useGridBeatDraft } from "@/features/editor/beat/gridBeatMutationQueue";
+import {
+  useGridBeatConflicts,
+  useGridBeatDraft,
+} from "@/features/editor/beat/gridBeatMutationQueue";
 import type { QuiescenceParticipantFlushOptions } from "@/application/lifecycle/quiescenceParticipants";
 
 interface Props {
@@ -175,8 +178,10 @@ function GridSceneCardImpl({
       if (needsConfirm && onRequestDeleteConfirm) {
         onRequestDeleteConfirm([scene.id]);
       } else {
-        clearSelection();
-        void deleteNode(scene.id);
+        // 取りやめた時（確認のキャンセル）は選択を外さない。
+        void deleteNode(scene.id).then((done) => {
+          if (done) clearSelection();
+        });
       }
     }
   }
@@ -585,7 +590,12 @@ function GridSceneCardImpl({
                   setBeatDraft(e.target.value);
                 }}
                 onKeyDown={handleBeatKeyDown}
-                onBlur={() => void commitBeat().catch(() => {})}
+                onBlur={() => {
+                  // 解決欄が出ている稿は blur で保存しない。再試行は解決欄・Enter・静止点だけ。
+                  if (useGridBeatConflicts.getState().has(beatController))
+                    return;
+                  void commitBeat().catch(() => {});
+                }}
                 title={t(
                   "grid.card.beatEditHint",
                   "Enter で確定、Shift+Enter で改行、Esc で取消",

@@ -18,6 +18,8 @@ import { EditorWorkspaceProviders } from "@/features/editor/EditorWorkspaceProvi
 import { isWorkLayerAvailable } from "@/features/editor/workLayerAvailability";
 import { WorkLayerSurfaceHost } from "@/features/work-layer/WorkLayerSurfaceHost";
 import { CodexStructureReviewHost } from "@/features/codex/CodexStructureReviewHost";
+import BeatDraftConflict from "./beat/BeatDraftConflict";
+import { useGridBeatConflicts } from "./beat/gridBeatMutationQueue";
 
 // 狭い画面（phone の幅）でだけ描くので、起動時には読まない。
 const ConnectedMobileWorkspaceSurface = lazy(() =>
@@ -97,6 +99,7 @@ export function EditorWorkspaceShell({
   onSetHostedHandoff,
 }: EditorWorkspaceShellProps) {
   const { t } = useTranslation();
+  const hasConflicts = useGridBeatConflicts((drafts) => drafts.size > 0);
   const workLayerActive = isWorkLayerAvailable({
     lifecycleLocked,
     editorZenMode,
@@ -236,6 +239,7 @@ export function EditorWorkspaceShell({
               />
             )}
             <WorkLayerSurfaceHost />
+            {hasConflicts && <BeatDraftConflict />}
           </main>
           <ZenModeController />
           <BackgroundStudioHost zenMode={editorZenMode} />

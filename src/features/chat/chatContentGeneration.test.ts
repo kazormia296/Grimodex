@@ -49,6 +49,26 @@ const titleState = vi.hoisted(() => ({
   restricted: false,
   refresh: vi.fn(),
 }));
+// 英語の指示文の「未読込」と「読込の失敗」だけを、この試験の中で作る（実体は読込み済みのまま）。
+const englishPrompts = vi.hoisted(() => ({ unloaded: false }));
+vi.mock("@/prompts/index", async (original) => {
+  const actual = await original<typeof import("@/prompts/index")>();
+  return {
+    ...actual,
+    englishPromptsPending: (lang: string) =>
+      englishPrompts.unloaded
+        ? lang === "en"
+        : actual.englishPromptsPending(lang),
+    ensurePromptsForLanguage: async (
+      lang: Parameters<typeof actual.ensurePromptsForLanguage>[0],
+    ) => {
+      if (englishPrompts.unloaded && lang === "en") {
+        throw new Error("英語の指示文の読込に失敗");
+      }
+      return actual.ensurePromptsForLanguage(lang);
+    },
+  };
+});
 vi.mock("@/features/ai-policy/refreshMissingProject", () => ({
   refreshProjectListOnceIfCurrentMissing: titleState.refresh,
 }));
@@ -122,6 +142,18 @@ async function expectRefused(result: Promise<string>) {
 }
 
 describe("generateSessionTitle の送信権限", () => {
+  it("英語の作品で英語の指示文の読込に失敗したら、送信せず null を返す", async () => {
+    englishPrompts.unloaded = true;
+    try {
+      await expect(
+        generateSessionTitle("質問", "返答", "model", "en", "A"),
+      ).resolves.toBeNull();
+    } finally {
+      englishPrompts.unloaded = false;
+    }
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   const title = (projectId = "A") =>
     generateSessionTitle("質問", "返答", "model", "ja", projectId);
 
@@ -187,6 +219,22 @@ describe("generateSessionTitle の送信権限", () => {
 });
 
 describe("generateSynopsisFromContent の作品境界", () => {
+  it("英語の作品で英語の指示文の読込に失敗したら、送信も監査もせずに拒む", async () => {
+    englishPrompts.unloaded = true;
+    try {
+      await expect(
+        generateSynopsisFromContent("題", "本文", {
+          projectId: "A",
+          workspace,
+        }),
+      ).rejects.toThrow();
+    } finally {
+      englishPrompts.unloaded = false;
+    }
+    expect(invoke).not.toHaveBeenCalled();
+    expect(beginAudit).not.toHaveBeenCalled();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     setCurrentWorkspaceIdentity(workspace);

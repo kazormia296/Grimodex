@@ -5,7 +5,7 @@ import {
 } from "./chatStoreSupport";
 import type { SessionMutationAuthority } from "./chatSessionAuthority";
 import { regenerationSourceUser } from "@/features/chat/chatMessageRows";
-import { getPromptCatalog } from "@/prompts/index";
+import { getAgentControlPrompts } from "@/prompts/index";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
 import type { AgentRunSendOptions } from "./agentRunInterruptionEntry";
 
@@ -57,7 +57,7 @@ export function createChatContinuationStoreActions(deps: {
           ?.language ?? "ja";
       if (!(await deps.awaitWritableAuthority(authority))) return;
       if (get().agentContinuation !== cont) return;
-      const continuePrompt = getPromptCatalog(lang).agentControl.continuePrompt;
+      const continuePrompt = getAgentControlPrompts(lang).continuePrompt;
       if (AGENT_RUN_NOTIFY_ENABLED) {
         const interruptedContinuation = () => get().agentContinuation === cont;
         const options: AgentRunSendOptions = {

@@ -54,6 +54,9 @@ mod codex_tag_history_tests;
 mod creation_feed_tests;
 #[cfg(test)]
 mod snippet_history_feed_tests;
+#[cfg(test)]
+#[path = "agent_writes/author_reveal_tests.rs"]
+mod author_reveal_tests;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -7165,9 +7168,7 @@ pub struct AgentEventCreatePayload {
     pub scene_ids: Option<Vec<String>>,
 }
 
-/// Patch-style update. Each field is set-if-present (a missing field is left
-/// untouched). Clearing a nullable column to NULL is not expressible here —
-/// matches the codex update contract.
+/// Patch-style update: omitted fields stay unchanged; `""` clears supported fields to NULL.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentEventUpdatePayload {
@@ -7199,6 +7200,10 @@ pub struct AgentEventUpdatePayload {
     pub secret: Option<bool>,
     /// 読む順の開示アンカー（set-if-present・空文字は NULL=自動導出へ戻す）。
     pub reveal_scene_id: Option<String>,
+    /// 作者が決める読者への開示の場面（問 480・485）。人の画面の経路だけが受理する。
+    /// 省略は「変えない」。空文字は NULL（解除）。送らない時は直列化しない（request hash を変えない）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_reveal_scene_id: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -7451,13 +7456,21 @@ pub(crate) fn collect_event_snapshot(
             'endMinute', end_minute, 'startGranularity', start_granularity,
             'endGranularity', end_granularity, 'precision', precision, 'kind', kind,
             'secret', secret, 'revealSceneId', reveal_scene_id,
+            'authorRevealSceneId', author_reveal_scene_id,
             'version', version,
             'createdAt', created_at, 'updatedAt', updated_at
          ) FROM events WHERE id = ?1",
         rusqlite::params![event_id],
         |row| row.get(0),
     )?;
-    let event_data: Value = serde_json::from_str(&event_json)?;
+    let mut event_data: serde_json::Map<String, Value> = serde_json::from_str(&event_json)?;
+    // 未設定なら列追加前の journal と同じ鍵・並びを保つ。
+    if event_data
+        .get("authorRevealSceneId")
+        .is_some_and(Value::is_null)
+    {
+        event_data.shift_remove("authorRevealSceneId");
+    }
 
     let participants = {
         let mut stmt = conn.prepare(
@@ -8004,13 +8017,26 @@ pub(crate) fn apply_event_snapshot(
         None => None,
     };
 
+    // 作者の開示先は、同じ作品の場面として残っている場合だけ戻す。
+    let author_reveal_scene_id: Option<String> = match ed["authorRevealSceneId"].as_str() {
+        Some(sid) => {
+            let n: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'",
+                rusqlite::params![sid, project_id],
+                |r| r.get(0),
+            )?;
+            (n > 0).then(|| sid.to_string())
+        }
+        None => None,
+    };
+
     conn.execute(
         "INSERT INTO events
          (id, project_id, title, note, ordinal, primary_codex_id, lane_group, location_codex_id,
           start_time, end_time, start_minute, end_minute, start_granularity,
           end_granularity, precision, kind, secret, reveal_scene_id,
-          created_at, updated_at, detail, version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+          created_at, updated_at, detail, version, author_reveal_scene_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title, note = excluded.note, detail = excluded.detail,
             ordinal = excluded.ordinal,
@@ -8023,6 +8049,7 @@ pub(crate) fn apply_event_snapshot(
             end_granularity = excluded.end_granularity,
             precision = excluded.precision, kind = excluded.kind,
             secret = excluded.secret, reveal_scene_id = excluded.reveal_scene_id,
+            author_reveal_scene_id = excluded.author_reveal_scene_id,
             updated_at = excluded.updated_at, version = excluded.version",
         rusqlite::params![
             id,
@@ -8047,6 +8074,7 @@ pub(crate) fn apply_event_snapshot(
             ed["updatedAt"].as_str().unwrap_or(&now),
             ed["detail"].as_str(),
             restored_version,
+            author_reveal_scene_id,
         ],
     )?;
 
@@ -9098,6 +9126,22 @@ pub(crate) fn ensure_scene_in_project(
     Ok(())
 }
 
+/// 作者の開示の場面の新規設定にだけ使う。`ensure_scene_in_project` の拒否を保ったうえで、
+/// 場面自身と祖先（フォルダ）がアーカイブされていないことを `is_live_scene`（画面の読む順と同じ判定）で確かめる。
+/// 同じトランザクションの中で呼ぶ。undo・復元の経路と旧欄の検査は変えない（拒むだけを増やし、保存範囲は変えない）。
+pub(crate) fn ensure_live_scene_in_project(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> anyhow::Result<()> {
+    ensure_scene_in_project(conn, project_id, scene_id)?;
+    anyhow::ensure!(
+        crate::domain_writes::is_live_scene(conn, project_id, scene_id)?,
+        "scene '{scene_id}' is not a live scene (archived, or under an archived folder) in project '{project_id}'"
+    );
+    Ok(())
+}
+
 /// Keep the MCP project-scope check inside the Native transaction so a
 /// concurrent row change cannot race the tool-layer preflight.
 fn ensure_event_writable_for_surface(
@@ -9777,6 +9821,18 @@ fn derive_event_update_fields_with_snapshot(
         set_field("reveal_scene_id", "revealSceneId", value, false);
     }
 
+    // 作者の開示の場面は権限の一覧に載せず（統合 D-7）、SET 句へ直接入れる。権限の記録は作らない。
+    // 経路の検査は呼出し側（ensure_author_reveal_request_allowed）で済んでいる。
+    if let Some(ref requested) = payload.author_reveal_scene_id {
+        if requested.is_empty() {
+            sets.push("author_reveal_scene_id = NULL".to_string());
+        } else {
+            sets.push(format!("author_reveal_scene_id = ?{param_idx}"));
+            params.push(Box::new(requested.clone()));
+            param_idx += 1;
+        }
+    }
+
     let mut authority_paths = fields
         .iter()
         .map(|field| {
@@ -10009,6 +10065,25 @@ fn derive_interactive_event_update<'a>(
     Ok((derived, range, None))
 }
 
+/// 作者の開示の場面（`events.author_reveal_scene_id`）を書けるのは、人の画面の経路だけ（問 480・485）。
+/// 経路は main が command と origin から決め、renderer context で渡したもの（payload の自己申告では決まらない）。
+pub(crate) const AUTHOR_REVEAL_WRITE_ROUTE: &str = "human-direct";
+
+/// 非人の経路（AI・MCP・取り込み・承認・内部の呼出し）は、空文字を含む文字列を拒む。
+/// JSON の `null` は省略と同じく `Option<String>` の `None` になり、拒まず SET 句にも入れない。
+pub(crate) fn ensure_author_reveal_request_allowed(
+    route: &str,
+    requested: Option<&str>,
+) -> anyhow::Result<()> {
+    match requested {
+        None => Ok(()),
+        Some(_) if route == AUTHOR_REVEAL_WRITE_ROUTE => Ok(()),
+        Some(_) => anyhow::bail!(
+            "NEX_FIELD_AUTHORITY_DENIED: authorRevealSceneId is written only by the author's direct edit (route '{route}')"
+        ),
+    }
+}
+
 fn validate_event_update_references(
     conn: &rusqlite::Connection,
     payload: &AgentEventUpdatePayload,
@@ -10038,6 +10113,11 @@ fn validate_event_update_references(
         }
     }
     if let Some(scene_id) = payload.reveal_scene_id.as_deref() {
+        if !scene_id.is_empty() {
+            ensure_scene_in_project(conn, &payload.project_id, scene_id)?;
+        }
+    }
+    if let Some(scene_id) = payload.author_reveal_scene_id.as_deref() {
         if !scene_id.is_empty() {
             ensure_scene_in_project(conn, &payload.project_id, scene_id)?;
         }
@@ -10111,6 +10191,14 @@ fn agent_event_update_with_request_and_authority_impl(
         let request_id = request_id.ok_or_else(|| anyhow::anyhow!("requestId is required"))?;
         validate_renderer_chronicle_context(request_id, context)?;
     }
+    // 作者の開示の場面の経路（問 480・485）。renderer context があればその経路、無くて surface が mcp なら MCP、
+    // それ以外は内部の呼出し。非人の経路からの設定・解除はここで拒む。
+    let author_route = match renderer_context.as_ref() {
+        Some(context) => context.authority_route.as_str(),
+        None if payload.surface.as_deref() == Some("mcp") => "mcp",
+        None => "internal",
+    };
+    ensure_author_reveal_request_allowed(author_route, payload.author_reveal_scene_id.as_deref())?;
     let is_interactive = renderer_context
         .as_ref()
         .is_some_and(|context| context.authority_route == "interactive-agent-command");
@@ -10215,6 +10303,16 @@ fn agent_event_update_with_request_and_authority_impl(
                 );
             }
             let stored = &before["eventData"];
+            // 作者の欄の新規設定（人の画面の直接編集）だけ、生きた場面に限る。
+            if author_route == AUTHOR_REVEAL_WRITE_ROUTE {
+                if let Some(scene_id) = payload
+                    .author_reveal_scene_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                {
+                    ensure_live_scene_in_project(conn, &payload.project_id, scene_id)?;
+                }
+            }
             let (derived, canonical, repair) = if is_interactive {
                 validate_event_update_references(conn, &payload)?;
                 derive_interactive_event_update(conn, &payload, &current, stored)?
@@ -10249,16 +10347,16 @@ fn agent_event_update_with_request_and_authority_impl(
                 authority_paths,
                 ..
             } = derived;
+            let has_date_input = payload.precision.is_some()
+                || payload.start_granularity.is_some()
+                || payload.end_granularity.is_some()
+                || payload.start_time.is_some()
+                || payload.end_time.is_some()
+                || payload.start_minute.is_some()
+                || payload.end_minute.is_some();
             if payload.surface.as_deref() == Some("mcp")
                 && authority_paths.is_empty()
-                && !(repair.is_some()
-                    && (payload.precision.is_some()
-                        || payload.start_granularity.is_some()
-                        || payload.end_granularity.is_some()
-                        || payload.start_time.is_some()
-                        || payload.end_time.is_some()
-                        || payload.start_minute.is_some()
-                        || payload.end_minute.is_some()))
+                && !(repair.is_some() && has_date_input)
             {
                 anyhow::bail!("NEX_EVENT_UPDATE_NO_CHANGE: event update must change at least one field");
             }
@@ -10424,7 +10522,11 @@ fn agent_event_update_with_request_and_authority_impl(
             if let Some(repair) = repair {
                 repair.record_authority(conn, &payload.project_id, &payload.event_id, &now)?;
             }
-            if payload.surface.as_deref() == Some("manual") {
+            // 同値の日・分や補修時の日付は authority_paths に残らないので、入力の有無も見る。
+            let author_only = payload.author_reveal_scene_id.is_some()
+                && authority_paths.is_empty()
+                && !has_date_input;
+            if payload.surface.as_deref() == Some("manual") && !author_only {
                 // Keep existing manual ownership behavior outside generated or explicitly locked dates.
                 let mut protected = std::collections::HashSet::new();
                 if repair.is_none() {
@@ -18580,6 +18682,7 @@ pub(crate) mod tests {
             kind: None,
             secret: None,
             reveal_scene_id: None,
+            author_reveal_scene_id: None,
             human_approval: None,
         }
     }

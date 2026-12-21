@@ -2196,6 +2196,7 @@ pub struct ChronicleEventRow {
     pub precision: String,
     pub kind: String,
     pub version: i64,
+    /// 開示の場面。作者の欄があればそれ、無ければ旧欄（一覧の SQL で決める）。
     #[serde(skip_serializing)]
     pub reveal_scene_id: Option<String>,
 }
@@ -2272,14 +2273,15 @@ pub fn chronicle_list_events(
     project_id: &str,
 ) -> Result<Vec<ChronicleEventRow>> {
     // The shared source for all Chronicle read tools; scope rows to the active project.
-    let mut stmt = conn.prepare(
+    let reveal = reveal_scene_sql(conn)?;
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, title, note, ordinal, primary_codex_id, location_codex_id,
                 start_time, end_time, start_minute, end_minute,
                 start_granularity, end_granularity, precision, kind, version,
-                reveal_scene_id
+                {reveal}
          FROM events WHERE project_id = ?1
          ORDER BY ordinal ASC, id ASC",
-    )?;
+    ))?;
     let rows = stmt
         .query_map(params![project_id], map_chronicle_event)?
         .collect::<rusqlite::Result<Vec<_>>>()
@@ -2410,15 +2412,29 @@ pub fn chronicle_scene_titles(
     Ok(rows.into_iter().collect())
 }
 
-/// プロジェクト内イベントの id と開示場面 id を返す。
+/// 開示の場面の式。作者の欄が無い版の DB（前の版を読み専用で開いた時）は、旧欄だけを読む。
+fn reveal_scene_sql(conn: &Connection) -> Result<&'static str> {
+    Ok(
+        if grimodex_core::workspace_schema::has_author_reveal_scene_column(conn)? {
+            "COALESCE(NULLIF(author_reveal_scene_id, ''), NULLIF(reveal_scene_id, ''))"
+        } else {
+            "NULLIF(reveal_scene_id, '')"
+        },
+    )
+}
+
+/// プロジェクト内イベントの id と開示場面 id を返す。作者の欄があればそれ、無ければ旧欄。
 pub fn chronicle_event_reveal_scene_ids(
     conn: &Connection,
     project_id: &str,
 ) -> Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, reveal_scene_id FROM events
-         WHERE project_id = ?1 AND reveal_scene_id IS NOT NULL AND reveal_scene_id <> ''",
-    )?;
+    let reveal = reveal_scene_sql(conn)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, {reveal} AS scene
+         FROM events
+         WHERE project_id = ?1
+           AND {reveal} IS NOT NULL",
+    ))?;
     let rows = stmt
         .query_map(params![project_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -2451,9 +2467,8 @@ fn in_immediate_tx<T>(
 }
 
 /// Self-contained snapshot of an event row + participants + scene links +
-/// relations (both directions). Byte-identical shape to
-/// `agent_writes.rs::collect_event_snapshot` so undo payloads are cross-surface
-/// portable.
+/// relations (both directions). Unlike `agent_writes.rs::collect_event_snapshot`,
+/// this legacy MCP snapshot omits `authorRevealSceneId`.
 #[allow(dead_code)]
 fn collect_event_snapshot(conn: &Connection, event_id: &str) -> anyhow::Result<serde_json::Value> {
     use serde_json::json;
@@ -3881,6 +3896,7 @@ pub(crate) mod tests {
                 kind TEXT NOT NULL DEFAULT 'generic',
                 secret INTEGER NOT NULL DEFAULT 0,
                 reveal_scene_id TEXT,
+                author_reveal_scene_id TEXT,
                 version INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -4157,6 +4173,121 @@ pub(crate) mod tests {
             row.get(0)
         })
         .expect("table count")
+    }
+
+    fn insert_reveal_event(conn: &Connection, id: &str, old: Option<&str>, author: Option<&str>) {
+        conn.execute(
+            "INSERT INTO events (id, project_id, title, reveal_scene_id, author_reveal_scene_id, created_at, updated_at)
+             VALUES (?1, 'p1', ?1, ?2, ?3, '', '')",
+            params![id, old, author],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn chronicle_reveal_scene_prefers_the_author_field_then_the_old_field() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        insert_scene(&conn, "s1", "p1", "S1", "draft");
+        insert_scene(&conn, "s2", "p1", "S2", "draft");
+        insert_reveal_event(&conn, "old-only", Some("s1"), None);
+        insert_reveal_event(&conn, "author-only", None, Some("s2"));
+        insert_reveal_event(&conn, "both", Some("s1"), Some("s2"));
+        insert_reveal_event(&conn, "empty-author", Some("s1"), Some(""));
+        insert_reveal_event(&conn, "neither", None, None);
+
+        let mut ids = chronicle_event_reveal_scene_ids(&conn, "p1").unwrap();
+        ids.sort();
+        let expected: Vec<(String, String)> = [
+            ("author-only", "s2"),
+            ("both", "s2"),
+            ("empty-author", "s1"),
+            ("old-only", "s1"),
+        ]
+        .iter()
+        .map(|(e, s)| (e.to_string(), s.to_string()))
+        .collect();
+        assert_eq!(ids, expected);
+
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        let of = |id: &str| rows.iter().find(|r| r.id == id).unwrap().reveal_scene_id.clone();
+        assert_eq!(of("old-only").as_deref(), Some("s1"));
+        assert_eq!(of("author-only").as_deref(), Some("s2"));
+        assert_eq!(of("both").as_deref(), Some("s2"));
+        assert_eq!(of("empty-author").as_deref(), Some("s1"));
+        assert_eq!(of("neither"), None);
+    }
+
+    #[test]
+    fn chronicle_reveal_reads_fall_back_to_the_old_field_without_the_author_column() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        insert_scene(&conn, "s1", "p1", "S1", "draft");
+        insert_reveal_event(&conn, "old-only", Some("s1"), None);
+        insert_reveal_event(&conn, "neither", None, None);
+        conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")
+            .unwrap();
+
+        let ids = chronicle_event_reveal_scene_ids(&conn, "p1").unwrap();
+        assert_eq!(ids, vec![("old-only".to_string(), "s1".to_string())]);
+
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        let of = |id: &str| rows.iter().find(|r| r.id == id).unwrap().reveal_scene_id.clone();
+        assert_eq!(of("old-only").as_deref(), Some("s1"));
+        assert_eq!(of("neither"), None);
+    }
+
+    #[test]
+    fn chronicle_reveal_author_scene_before_the_old_scene_is_still_chosen() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, title, status, sort_order)
+               VALUES ('s1', 'p1', 'scene', 'S1', 'draft', 1), ('s2', 'p1', 'scene', 'S2', 'draft', 2);",
+        )
+        .unwrap();
+        insert_reveal_event(&conn, "e1", Some("s2"), Some("s1"));
+        assert_eq!(
+            chronicle_event_reveal_scene_ids(&conn, "p1").unwrap(),
+            vec![("e1".to_string(), "s1".to_string())]
+        );
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        assert_eq!(rows[0].reveal_scene_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn an_empty_old_field_with_no_author_scene_is_not_a_reveal_in_either_schema() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        insert_reveal_event(&conn, "e-empty", Some(""), None);
+        assert!(chronicle_event_reveal_scene_ids(&conn, "p1").unwrap().is_empty());
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        assert_eq!(rows[0].reveal_scene_id, None);
+
+        conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")
+            .unwrap();
+        assert!(chronicle_event_reveal_scene_ids(&conn, "p1").unwrap().is_empty());
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        assert_eq!(rows[0].reveal_scene_id, None);
+    }
+
+    #[test]
+    fn a_read_only_version_56_db_without_the_author_column_reads_the_old_field() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "P");
+        insert_scene(&conn, "s1", "p1", "S1", "draft");
+        insert_reveal_event(&conn, "old-only", Some("s1"), None);
+        conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")
+            .unwrap();
+        conn.pragma_update(None, "user_version", 56).unwrap();
+        conn.pragma_update(None, "query_only", true).unwrap();
+
+        assert_eq!(
+            chronicle_event_reveal_scene_ids(&conn, "p1").unwrap(),
+            vec![("old-only".to_string(), "s1".to_string())]
+        );
+        let rows = chronicle_list_events(&conn, "p1").unwrap();
+        assert_eq!(rows[0].reveal_scene_id.as_deref(), Some("s1"));
     }
 
     #[test]

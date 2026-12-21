@@ -2181,6 +2181,9 @@
     "sendCancelledScopeChanged": "The destination changed, so sending was cancelled and the draft was kept.",
     "openSettings": "Open Settings",
     "deleteMessageFailed": "Failed to delete message",
+    "englishPromptsLanguageNotApplied": "The English prompts could not be loaded, so the writing language was not changed. Please try again.",
+    "englishPromptsUnavailable": "The English prompts are not loaded yet, so this action was not performed. Please try again shortly.",
+    "projectLanguageChangeInterrupted": "The project changed before the writing language could be applied, so it was not changed. Please try again.",
     "linkedSessionReference": "Started a new session referencing \"{{title}}\" (ID: {{sessionId}}).",
     "extractedToCodex": "Extracted to Codex",
     "scopeHint": {
@@ -2938,6 +2941,11 @@
     "searchResultCount_other": "{{count}} results found"
   },
   "grid": {
+    "beatDraftConflict": {
+      "message": "Couldn't save this beat. Review your draft. You can copy any text you need before discarding it.",
+      "retry": "Try saving again",
+      "discard": "Discard only this draft"
+    },
     "empty": "No chapters yet. Use \"Add Chapter\" to get started.",
     "header": {
       "chapterCount": "{{count}} chapter(s)",
@@ -4387,6 +4395,7 @@
       "save": "The AI diff could not start because both panes could not be saved."
     },
     "proposalApplyFailed": "Could not apply the proposal. The scene text is unchanged.",
+    "proposalSaveNotConfirmed": "The suggestion wasn't shown because the text couldn't be confirmed as saved.",
     "proposalApplyUnknown": "Could not confirm whether the proposal was applied. Select Accept to check again.",
     "proposalApplyConflictRetry": "The scene text changed. It was reloaded and the proposal is shown again.",
     "proposalApplyConflictReplace": "The scene text changed, so the preview was closed. The proposal is still available.",
@@ -4397,6 +4406,7 @@
     "driftStoppedReplace": "The text changed while the AI result was shown, so it wasn't applied. Both the original and the generated text remain; please review and tidy them.",
     "peerLocked": "This pane is read-only while the other pane is showing an AI diff.",
     "gridBeatPending": "A beat edit is pending in the grid. Once saving or cancellation finishes, try AI again.",
+    "saveNotConfirmed": "AI didn’t start because the text couldn’t be confirmed as saved. Check that it’s saved, then try again.",
     "gridBeatLocked": "Finish AI editing in this scene, then try editing the beat again.",
     "unplacedBeatsLocked": "Unplaced beats can’t be changed in either pane while an AI diff is shown.",
     "additionalPrompt": "Additional instructions (optional)",
@@ -5368,6 +5378,9 @@
     "filterPlaceholder": "Filter...",
     "deleteConfirmTitle": "Confirm Delete",
     "deleteConfirmBody": "{{count}} scenes have content or synopsis. Are you sure you want to delete?",
+    "deleteRevealCount_one": "{{count}} event uses this scene as its reveal scene. Deleting it removes the reveal mark from that event.",
+    "deleteRevealCount_other": "{{count}} events use this scene as their reveal scene. Deleting it removes the reveal mark from those events.",
+    "deleteRevealUnknown": "Could not check whether any events use this scene as their reveal scene. Deleting it may remove reveal marks from some events.",
     "empty": "No scenes yet. Use the “+” button to create your first scene."
   },
   "history": {
@@ -6584,6 +6597,9 @@
     "makePoint": "Make point",
     "makeInterval": "Make interval",
     "revealSceneDesc": "Once chosen, the AI is told readers don't know this yet in earlier scenes.",
+    "authorRevealLabel": "Author disclosure scene",
+    "authorRevealDesc": "The scene where you, the author, reveal this event to readers. Before it, the AI is told readers do not know yet. It takes priority over the reveal scene; clearing it makes the reveal scene apply again. Trashed scenes cannot be chosen.",
+    "revealSceneOverriddenNote": "An author disclosure scene is chosen, so the AI does not use this field.",
     "selectHint": "Click an event to edit its details here.",
     "totalCount": "{{count}} total",
     "issueCount": "{{count}} issue(s)",
@@ -6902,9 +6918,9 @@
     "title": "Structure health",
     "shortLabel": "Health",
     "openPreview": "Structure health (preview)",
-    "previewNote": "Preview: counts what maintenance is watching, read once when you open this. Nothing is fixed automatically and AI is not used.",
+    "previewNote": "Shows the state as of when you opened this. Nothing is fixed automatically, and AI is not used. A decision is recorded only when you press a button.",
     "modeLabel": "Mode",
-    "principles": "This screen only reads. It counts; it never changes, re-analyzes, or rewrites anything.",
+    "principles": "This screen does not change the work's text or settings. It does not re-analyze; it only records your decisions on attention items.",
     "inbox": {
       "loading": "Counting…",
       "noProject": "No project is loaded, so nothing can be counted.",
@@ -6922,7 +6938,7 @@
       },
       "maintenanceStopped": "Maintenance stopped partway",
       "unrecognized": "Items that could not be read",
-      "partialNote": "Only some checks are counted for now (proposals with out-of-date evidence, and stopped maintenance). This does not mean nothing else is wrong."
+      "partialNote": "For now, only these checks are counted: proposals whose evidence is out of date, stopped maintenance records, and items with the same name or alias. Problems outside this count may still exist."
     },
     "scenes": {
       "heading": "Cited scenes",
@@ -6942,7 +6958,30 @@
       "contentStale": "Source text changed",
       "contextStale": "Surrounding context changed",
       "coverageStale": "Coverage root changed",
-      "sourceMissing": "Evidence missing"
+      "sourceMissing": "Evidence missing",
+      "rowTitle": "“{{name}}” matches {{count}} items.",
+      "rowCount": "{{count}} items match.",
+      "rowCountOnlyNote": "The name cannot be determined, so only the count is shown.",
+      "rowSupplement": "This may make it unclear which items are meant.",
+      "uncheckedLabel": "Could not be checked",
+      "unrecordedLabel": "Not yet recorded",
+      "stateConfirmed": "Checked",
+      "stateDismissed": "No problem",
+      "stateSnoozed": "Check later (until {{date}})",
+      "listNote": "This list shows the state as of when it was opened.",
+      "incompleteNote": "Some items could not be read, so the counts are not complete.",
+      "showMore": "Show more",
+      "noteSameName": "Attention items are counted again when a name or alias changes, or when an entry is created or deleted, and at similar times. Changes to the body text alone do not change them.",
+      "noteAliasConflict": "This count is worked out differently from the “alias conflict” count, so the two may not match.",
+      "noteDecisionReset": "If the number of items that share a name or alias goes up or down, the decision no longer applies and the item goes back to waiting for review.",
+      "snoozeButton": "Check later",
+      "confirmButton": "Checked",
+      "dismissButton": "No problem",
+      "reopenButton": "Check again",
+      "snoozeWeek": "1 week",
+      "snoozeMonth": "1 month",
+      "decisionRefused": "The decision could not be recorded. Reopen the list and try again.",
+      "decisionStale": "This item changed in the meantime. The list has been reloaded."
     }
   },
   "workLayer": {

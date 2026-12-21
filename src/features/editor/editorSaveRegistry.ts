@@ -14,9 +14,21 @@ import {
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import type { LoadedEditorBinding } from "./document/types";
 import type { Lineage } from "./document/splitLineage";
+import type { UnplacedBeat } from "./beat/unplacedBeatsStore";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
 
-type SaveHandler = (canSaveBeforeInlineAi?: () => boolean) => Promise<void>;
+/**
+ * 保存口の任意の付記。`prepare` は提案の経路だけが指定し、その場合は予約を
+ * 前倒しで書く（延期・失敗の扱いは準備の結果による）。指定しなければ従来どおり
+ * schedule と flush で保存する。
+ */
+export interface SaveDocumentOptions {
+  prepare?: boolean;
+}
+type SaveHandler = (
+  canSaveBeforeInlineAi?: () => boolean,
+  options?: SaveDocumentOptions,
+) => Promise<void>;
 type DiscardHandler = () => void;
 type DocumentReference = string | DocumentKey;
 /** 分割の相手が版を進めてよいか判定するための、tree の本文の保存の付記。 */
@@ -82,7 +94,17 @@ const recoveryDraftProviders = new Map<
     providers: Map<string, RegisteredRecoveryProvider>;
   }
 >();
-type RetainedBase = { scope: string; version: number };
+/**
+ * 未配置ビートの組（tree の下書きが持つ。戻すのは場面の下書きだけ）。`readDoc` は退避の時点でこの窓が読んだ DB の列
+ * （基点の形）、`list` は下書きの本文と組になる置き場の列。読んだ列が無い時は `null`（照合できない）。
+ */
+export type RetainedBeats = { readDoc: string; list: UnplacedBeat[] };
+type RetainedBase = {
+  scope: string;
+  version: number;
+  /** scene 以外の下書きは持たない（undefined）。 */
+  beats?: RetainedBeats | null;
+};
 const retainedRecoveryDrafts = new Map<
   string,
   EditorRecoveryDraft & { base?: RetainedBase }
@@ -501,6 +523,7 @@ export async function saveScene(nodeId: string): Promise<void> {
 export async function saveDocument(
   key: DocumentKey,
   canSaveBeforeInlineAi?: () => boolean,
+  options?: SaveDocumentOptions,
 ): Promise<void> {
   const bucket = handlers.get(encodeDocumentKey(key));
   if (!bucket) return;
@@ -509,7 +532,9 @@ export async function saveDocument(
     return;
   }
   const results = await Promise.allSettled(
-    [...bucket.handlers.values()].map(async (fn) => fn(canSaveBeforeInlineAi)),
+    [...bucket.handlers.values()].map(async (fn) =>
+      fn(canSaveBeforeInlineAi, options),
+    ),
   );
   for (const result of results) {
     if (result.status === "rejected") throw result.reason;

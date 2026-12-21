@@ -59,10 +59,29 @@ vi.mock("@/features/snippets/snippetStore", () => ({
   },
 }));
 
+const englishPrompts = vi.hoisted(() => ({ unloaded: false }));
+vi.mock("@/prompts/index", async (original) => {
+  const actual = await original<typeof import("@/prompts/index")>();
+  return {
+    ...actual,
+    englishPromptsPending: (lang: string) =>
+      englishPrompts.unloaded
+        ? lang === "en"
+        : actual.englishPromptsPending(lang),
+    ensurePromptsForLanguage: async (lang: string) => {
+      if (englishPrompts.unloaded && lang === "en") {
+        throw new Error("英語の指示文を読めない（試験）");
+      }
+      return actual.ensurePromptsForLanguage(lang);
+    },
+  };
+});
+
 vi.mock("@/features/project/api", () => ({
   getProject: vi.fn(() => Promise.resolve({ language: "ja" })),
 }));
 
+import { getProject } from "@/features/project/api";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
@@ -513,6 +532,26 @@ describe("generateBeatAlternative", () => {
     expect(createMock).not.toHaveBeenCalled();
     expect(onError).toHaveBeenCalledWith("API error");
     editor.destroy();
+  });
+
+  it("英語の作品で指示文の読込に失敗したら、送らずに onError で止まる", async () => {
+    vi.mocked(getProject).mockResolvedValueOnce({ language: "en" } as never);
+    englishPrompts.unloaded = true;
+    const editor = createEditorWithBeat("b1");
+    const onError = vi.fn();
+    try {
+      await generateBeatAlternative(editor, "b1", "scene-1", { onError });
+      expect(onError).toHaveBeenCalledWith(
+        i18next.t("chat.englishPromptsUnavailable"),
+      );
+      expect(
+        invokeMock.mock.calls.some(([cmd]) => cmd === "send_inline_ai_stream"),
+      ).toBe(false);
+      expect(createMock).not.toHaveBeenCalled();
+    } finally {
+      englishPrompts.unloaded = false;
+      editor.destroy();
+    }
   });
 
   it("beat のモデル属性(provider/variant/endpoint)を send_inline_ai_stream に渡す", async () => {
