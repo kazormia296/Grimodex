@@ -10,7 +10,7 @@ const SHARED_DIR = path.resolve(MAIN_DIR, "../shared");
 // D70: the session-plan bridges live outside mastra/ and are leaves. They import no
 // runtime, adapter or loader from mastra/, so the product-path boundary test
 // (agentLanguageModel.test.ts) needs no allowlist entry for them. This pins that.
-// 橋の一覧は sessionWork/ の列挙で作る（固定の列挙だと、増えた橋が検査から漏れる。P3-9）。
+// 橋の一覧は sessionWork/ の列挙で作る（固定の列挙だと、増えた橋が検査の対象から外れる。P3-9）。
 function listProductFiles(dir: string): string[] {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(dir, entry.name);

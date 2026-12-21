@@ -186,7 +186,7 @@ describe("toolDefinitions", () => {
   });
 
   it("keeps the tool definitions and security manifest in exact parity", () => {
-    // 手順の道具（段 2）は manifest にだけ入り、legacy の定義には入らない（DR-RB-4、受入れ 10）。
+    // 手順の道具は manifest にだけ入り、legacy の定義には入らない（DR-RB-4、受入れ 10）。
     // 除外は名前の定数の 2 本だけで、その集合は sessionPlanTools の試験が固定する。
     const legacyNames = [...new Set(AGENT_TOOLS.map((tool) => tool.name))];
     for (const name of SESSION_PLAN_TOOL_NAMES) {

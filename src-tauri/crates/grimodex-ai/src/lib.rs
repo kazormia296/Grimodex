@@ -7522,7 +7522,7 @@ mod tests {
             "update_codex_entry",
             "update_event",
             "update_foreshadow",
-            // 手順の道具（段 2、問 471）。main が実行し、Hermes の本文の経路から遮断する。
+            // 手順の道具（2026-12-20 の決定）。main が実行し、Hermes の本文の経路から遮断する。
             "update_session_plan",
             "run_app_command",
             "apply_layout_preset",

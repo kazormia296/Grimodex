@@ -1,5 +1,5 @@
 /**
- * SessionTasks 段 4：main の書き `update_session_plan`（DR-RB-2・DR-RB-4、判断記録 D36〜D46）。
+ * SessionTasks：main の書き `update_session_plan`（DR-RB-2・DR-RB-4、判断記録 D36〜D46）。
  *
  * - 道具は 1 本で、`action` で 4 種に分かれる。許す鍵は action ごとに決まり、それ以外は N-API の前に拒む。
  *   identity（projectId・chatSessionId）、`op`、`executionId`、`doneBy`、`actor`、`planId`、作成の `taskId` は
@@ -10,7 +10,7 @@
  * - N-API のエラーは固定のコードに写す（D43）。Rust の文面は AI にも UI にも渡さない。
  * - 書込みの前に、turn の確認（停止と chat 方針）を注入された関数で行う。N-API の後に、停止を確かめる（D14、D42）。
  * - 同じ応答の done の規則（受入れ 7）は、応答の全部の呼出しを受けてから判定する `sameResponseDoneRefusals` で行う（D41）。
- *   owner への接続は段 6 の門と一緒に入れる。この段では owner の振り分けに足さない。
+ *   owner への接続は門と一緒に入れる。ここでは owner の振り分けに足さない。
  * - Node（`randomUUID`）は main の側だけで使う。Mastra の bundle には入れない（ID の発行は注入できる）。
  */
 import { randomUUID } from "node:crypto";

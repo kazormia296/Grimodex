@@ -93,9 +93,9 @@ export const MASTRA_AGENT_TOOL_ALLOWLIST: readonly string[] = Object.freeze([
   "get_ui_state",
   "get_app_help_index",
   "get_app_help",
-  // 段 3：手順の読み（main 専用。manifest と legacy の定義には入らない。DR-RB-4）。
+  // 手順の読み（main 専用。manifest と legacy の定義には入らない。DR-RB-4）。
   SESSION_PLAN_READ_TOOL_NAME,
-  // 段 4：手順の書込み（D45）。owner の振り分けは段 6 の門と一緒に入る。
+  // 手順の書込み（D45）。owner の振り分けは、門と一緒に入る。
   SESSION_PLAN_UPDATE_TOOL_NAME,
   ...MASTRA_AGENT_WRITE_TOOL_NAMES,
 ] as string[]);

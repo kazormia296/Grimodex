@@ -411,7 +411,7 @@ describe("the real Agent in the third bundle", () => {
 
 describe("the runtime tool allow-list (DR-MP3-14, layer 2)", () => {
   it("matches the M4 and MP-5 shared names, and a tool outside it is refused by name", () => {
-    // 段 3・4 で、手順の読み（get_session_plan）と書込み（update_session_plan）を足した。それ以外の並びは変えない。
+    // 手順の読み（get_session_plan）と書込み（update_session_plan）を足した。それ以外の並びは変えない。
     expect([...MASTRA_AGENT_TOOL_ALLOWLIST]).toEqual([
       ...M4_READ_TOOL_NAMES,
       ...MASTRA_UI_TOOL_NAMES,

@@ -7698,7 +7698,7 @@ describe("MP-5 main-owned question holds", () => {
   );
 });
 
-describe("段 5 the session-plan link of a proposal (D9a, D50, D51)", () => {
+describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
   /** The owner's proposal turn, with the link port injected (or not). */
   async function startProposalTurn(
     port: SessionPlanProposalPort | undefined,
@@ -8030,7 +8030,7 @@ describe("段 5 the session-plan link of a proposal (D9a, D50, D51)", () => {
   });
 });
 
-describe("段 6 the session-plan tools: the flag, the presentation, the bindings (D35, D61–D68)", () => {
+describe("the session-plan tools: the flag, the presentation, the bindings (D35, D61–D68)", () => {
   const PROPOSAL_ARGS = {
     sceneId: "scene-1",
     text: "Proposal",
@@ -8337,7 +8337,7 @@ describe("段 6 the session-plan tools: the flag, the presentation, the bindings
     );
     completed(await started);
 
-    // 名前ごとに見る（片方だけが漏れても通す形にしない。P3-6）。
+    // 名前ごとに見る（片方だけが外れても通す形にしない。P3-6）。
     for (const name of ["get_session_plan", "update_session_plan"]) {
       expect(observed.bindings[0]).not.toContain(name);
       expect(observed.toolDefinitions[0]).not.toContain(name);

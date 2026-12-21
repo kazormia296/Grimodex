@@ -66,7 +66,7 @@ export function validateAgentToolManifest(
     if (tool.effect === "ui" && !UI_TOOL_NAMES.has(tool.name)) {
       throw new Error(`ui effect is not allowed for ${tool.name}`);
     }
-    // 手順の効果は、名指しの 1 本だけ（問 471）。その 1 本は、ほかの効果を使えない。
+    // 手順の効果は、名指しの 1 本だけ（2026-12-20 の決定）。その 1 本は、ほかの効果を使えない。
     if (tool.effect === "plan") {
       if (
         tool.name !== SESSION_PLAN_UPDATE_TOOL_NAME ||

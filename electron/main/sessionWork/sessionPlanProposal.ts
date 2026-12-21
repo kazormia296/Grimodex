@@ -1,7 +1,7 @@
 /**
  * 提案（`propose_scene_body`）と手順（session plan）の結び付け（D9a・D10・D50〜D53）。
  *
- * owner は、この口を注入された時だけ使う。段 5 では注入しない（本番の配線は段 6 の
+ * owner は、この口を注入された時だけ使う。注入しない既定では使わない（本番の配線は、門と
  * 旗と一緒に入れる、未接続）。注入しない既定では、ここの読みも書きも走らない。
  *
  * - `linkSessionPlanProposal`：同じ会話に active な plan がある時だけ、`in_progress`
@@ -64,7 +64,7 @@ export interface SessionPlanSettleInput {
   readonly outcome: "proposed" | "failed";
 }
 
-/** owner に注入する口。段 5 の時点では、どこからも注入しない（未接続）。 */
+/** owner に注入する口。いまはどこからも注入しない（未接続）。 */
 export interface SessionPlanProposalPort {
   readonly stagingIdOf: (
     capability: string,

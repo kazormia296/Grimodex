@@ -1,12 +1,12 @@
 /**
- * SessionTasks 段 3：main の読み `get_session_plan`（DR-RB-4、ADR 008 の追補、問 471）。
+ * SessionTasks：main の読み `get_session_plan`（DR-RB-4、ADR 008 の追補）。
  *
  * - 道具の定義（AI に渡る説明と、空の入力）と、main の束（binding）を作る。
  *   束は、呼び手（turn owner）が渡す scope（projectId・chatSessionId）だけで、N-API の
  *   `sessionWorkMain`（op `read_plan`）を呼ぶ。AI が渡した引数は一つも使わない（キーが一つでもあれば拒む）。
  * - N-API の結果は形を検査し、AI に渡す欄だけを残す。link の id は残さない（受入れ 14）。形が違えば拒む。
  * - 停止と失効は、呼ぶ前と呼んだ後の両方で確かめる（`assertLive`。受入れ 11 の読み側）。
- * - 段 3 では owner の振り分けと wire の受付を足さない。閉じたままで、段 6 の門と一緒に入れる。
+ * - owner の振り分けと wire の受付は足さない。閉じたままで、門と一緒に入れる。
  * - Node／Electron に依存しない。束が使うのは渡された backend だけ。
  */
 import type { AgentReadToolDefinition } from "../../shared/agentReadToolDefinitions.js";

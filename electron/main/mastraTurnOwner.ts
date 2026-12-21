@@ -2051,7 +2051,7 @@ export function createMastraTurnOwner(
               name === "apply_ai_tree_plan" ||
               name === "propose_scene_body"
             ) {
-              // D9a・D50・D51：結び付けは注入された時だけ行う（段 5 では注入しない）。
+              // D9a・D50・D51：結び付けは注入された時だけ行う（注入しない既定では行わない）。
               // D66: the link is written only while the plan tools are open.
               const linking =
                 planToolsOpen && name === SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME

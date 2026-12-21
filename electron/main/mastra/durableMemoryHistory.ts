@@ -19,7 +19,7 @@ type SourceDisposition = "current" | "changed" | "hidden";
 
 const CHANGED_SOURCE_RESULT =
   "This result was removed because its source changed while the run was paused. Read the source again if needed.";
-// 手順の読み（段 3、DR-RB-4 と D16）は、保存された結果が source の基準を持たないので、再入の時に変更済みとして置き換える。
+// 手順の読み（DR-RB-4 と D16）は、保存された結果が source の基準を持たないので、再入の時に変更済みとして置き換える。
 const readTools: ReadonlySet<string> = new Set<string>([
   ...M4_READ_TOOL_NAMES,
   SESSION_PLAN_READ_TOOL_NAME,

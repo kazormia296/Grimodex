@@ -432,7 +432,7 @@ describe("EXECUTORS — read-only allowlist invariant", () => {
     // The Hermes body-channel block list must cover every mutating executor,
     // or a new write tool could be invoked via injected <tool_call> body text.
     const executorNames = new Set(Object.keys(MUTATING_EXECUTORS));
-    // 手順の道具（段 2）は main だけで実行し、renderer の executor を持たない。
+    // 手順の道具は main だけで実行し、renderer の executor を持たない。
     // Hermes の遮断には入れる（本文の <tool_call> で手順を書き換えさせない）。
     // この 1 本だけを例外にし、例外の集合はこの名前に固定する。
     const mainOnly = [...MUTATING_TOOL_NAMES]
@@ -444,7 +444,7 @@ describe("EXECUTORS — read-only allowlist invariant", () => {
         .filter((name) => !mainOnly.includes(name))
         .sort(),
     ).toEqual([...executorNames].sort());
-    // 手順の道具は renderer の遮断集合に入っている（段 2、統合の条件 D21(4)）。
+    // 手順の道具は renderer の遮断集合に入っている（判断の条件 D21(4)）。
     expect(MUTATING_TOOL_NAMES.has(SESSION_PLAN_UPDATE_TOOL_NAME)).toBe(true);
     expect(executorNames.has(SESSION_PLAN_UPDATE_TOOL_NAME)).toBe(false);
   });

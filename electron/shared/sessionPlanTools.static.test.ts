@@ -1,5 +1,5 @@
 /**
- * 段 2（SessionTasks）の手順の道具の静的な試験（DR-RB-4、ADR 008 の追補、問 471、統合の条件 U3(3)）。
+ * 手順の道具の静的な試験（DR-RB-4、ADR 008 の追補、判断の条件 U3(3)）。
  *
  * 手順の道具（`get_session_plan`・`update_session_plan`）は、Mastra の経路だけで main が実行する。
  * renderer の executor、legacy の定義、capability の発行、承認の経路、MCP の道具の一覧には出ない。
@@ -94,7 +94,7 @@ describe("session plan tools stay out of the renderer, legacy, capability and MC
   });
 
   it("names the plan tool constants and their module only in the manifest classification module", () => {
-    // 許す file は名前で固定する。除外の filter で抜けると、守りにならない（P2-2）。
+    // 許す file は名前で固定する。除外の filter で外れると、守りにならない（P2-2）。
     const files = listFiles(path.join(REPO, "src")).filter((file) =>
       isProductSource(file, [".ts", ".tsx"]),
     );
@@ -152,7 +152,7 @@ describe("session plan tools stay out of the renderer, legacy, capability and MC
     }
   });
 
-  it("keeps the session work bridge out of the N-API command table and the renderer (段 3、受入れ 5)", () => {
+  it("keeps the session work bridge out of the N-API command table and the renderer (受入れ 5)", () => {
     // 主の専用の橋は NapiBackendLike の任意の欄だけにあり、NAPI_COMMANDS（IPC の表）には無い。
     const commandNames = Object.keys(NAPI_COMMANDS);
     expect(commandNames.filter((name) => /session_?work/i.test(name))).toEqual(
@@ -178,7 +178,7 @@ describe("session plan tools stay out of the renderer, legacy, capability and MC
     ).toEqual([]);
   });
 
-  it("keeps the get_session_plan binding out of the manifest and the legacy definitions (段 3)", () => {
+  it("keeps the get_session_plan binding out of the manifest and the legacy definitions", () => {
     // 読みの束は main の module の中だけ。manifest の read の集合には入らない（受入れ 10）。
     const manifest = JSON.parse(
       fs.readFileSync(path.join(REPO, "agent-tool-manifest.json"), "utf8"),

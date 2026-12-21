@@ -1,5 +1,5 @@
 // agent-tool-manifest.json の一件ごとの検査。build.rs と、この crate の試験（src/lib.rs の
-// `#[path]`）が同じ規則を読む。手順の効果（`plan`、段 2・DR-RB-4・ADR 008 の追補）は、名指しの
+// `#[path]`）が同じ規則を読む。手順の効果（`plan`、DR-RB-4・ADR 008 の追補）は、名指しの
 // 1 本（update_session_plan）だけに付けられる。ほかの道具に付くと、ここで拒む。
 use serde::Deserialize;
 

@@ -495,7 +495,7 @@ describe("Mastra adapter の特性試験（現行の loop と bytes 一致）", 
       ),
     ) as { tools: { name: string }[] };
     const snapshot = snapshotAgentTools();
-    // 手順の道具（段 2）は manifest にだけ入る。snapshot（legacy の 44 本）には入らない（受入れ 10）。
+    // 手順の道具は manifest にだけ入る。snapshot（legacy の 44 本）には入らない（受入れ 10）。
     expect(snapshot.map((tool) => tool.name).sort()).toEqual(
       manifest.tools
         .map((tool) => tool.name)
