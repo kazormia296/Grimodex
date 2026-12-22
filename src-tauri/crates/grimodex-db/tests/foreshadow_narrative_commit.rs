@@ -347,6 +347,68 @@ fn foreshadow_aggregate_create_is_atomic() {
     .unwrap();
 }
 
+fn assert_aggregate_payoff_after_full_migration(semantic_key: Option<&str>) -> anyhow::Result<()> {
+    let db = migrated_db();
+    seed_scene(&db, "scene-1", "Scene One");
+    seed_scene(&db, "scene-2", "Scene Two");
+    let mut create = aggregate_create("fs-1", "foreshadow-thread:watch");
+    create["payoffs"][0]["semanticKey"] = json!(semantic_key);
+    let items = [("foreshadow.aggregate.create", create)];
+    let pairs = seed_approved_proposals(&db, "run-fs-1", "set-fs-1", &items);
+    let applied = prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-fs-1",
+            "digest-fs-1",
+            "set-fs-1",
+            "run-fs-1",
+            zip_ops(&pairs, &items),
+        ),
+    );
+    assert_eq!(applied["status"], "applied");
+
+    let parent = || {
+        db.execute(
+            "SELECT payoff_scene_id, payoff_from_pos, payoff_to_pos, payoff_confirmed
+             FROM foreshadows WHERE id = 'fs-1'",
+            &[],
+            "all",
+        )
+    };
+    let before = parent()?;
+    assert_eq!(before[0]["payoff_scene_id"], "scene-2");
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER grimodex_clock_codex_state_changes_au")?;
+        assert!(!grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(conn)?);
+        Ok(())
+    })?;
+    db.migrate()?;
+    assert_eq!(parent()?, before);
+    let rows = db.execute(
+        "SELECT id, semantic_key, is_primary FROM foreshadow_payoffs WHERE foreshadow_id = 'fs-1'",
+        &[],
+        "all",
+    )?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], "po-1");
+    assert_eq!(
+        rows[0]["semantic_key"],
+        semantic_key.unwrap_or("fs-1|scene-2|0|8")
+    );
+    assert_eq!(rows[0]["is_primary"], 1);
+    Ok(())
+}
+
+#[test]
+fn full_migration_preserves_aggregate_payoff_with_position_key() -> anyhow::Result<()> {
+    assert_aggregate_payoff_after_full_migration(None)
+}
+
+#[test]
+fn full_migration_preserves_aggregate_payoff_with_explicit_key() -> anyhow::Result<()> {
+    assert_aggregate_payoff_after_full_migration(Some("watch-reveal"))
+}
+
 #[test]
 fn payoff_failure_rolls_back_foreshadow_root() {
     let db = migrated_db();
