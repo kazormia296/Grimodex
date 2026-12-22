@@ -32,6 +32,10 @@ import { useTabStore } from "../tabStore";
 import { useLicenseStore } from "@/features/license/store";
 import { useInlineAiStore } from "./inlineAiStore";
 import { getInlineAiCommands } from "./inlineAiCommands";
+import {
+  type InlineAiProjectionAuthority,
+  rollbackInlineAiSession,
+} from "./useInlineAiDiff";
 
 const REWRITE_COMMAND = getInlineAiCommands().find(
   (cmd) => cmd.id === "rewrite",
@@ -438,5 +442,72 @@ describe("全選択（Ctrl+A）の置換で、生成文を文書の末尾に入�
       expect(authorshipAt(editor, posOf(editor, ch))).toBe("unknown");
     }
     expect(authorshipAt(editor, posOf(editor, "一"))).toBeUndefined();
+  });
+});
+
+describe("範囲が一致しない時の知らせは、印を付けた時だけ（実 EditorPane）", () => {
+  it("印を付けた時は、破棄（Esc）で知らせる", async () => {
+    startFakeGeneration();
+    const { editor } = await openScene();
+    await pressGenerate(editor);
+    generation!.onChunk(GEN_CHUNK_1);
+    generation!.onChunk(GEN_CHUNK_2);
+    generation!.finish();
+    await waitFor(() => expect(ai().status).toBe("diffShown"));
+    writeOutside(editor, posOf(editor, GEN_CHUNK_1[1]!));
+    const warn = vi.spyOn(toast, "warning");
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(ai().status).toBe("idle"));
+    expect(genChars(editor)).toBe(GEN_CHUNK_1.length + GEN_CHUNK_2.length);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it("投影が今の文書と合わず、印を付けられない時の巻き戻しは、知らせない", async () => {
+    startFakeGeneration();
+    const { editor } = await openScene();
+    await pressGenerate(editor);
+    generation!.onChunk(GEN_CHUNK_1);
+    generation!.onChunk(GEN_CHUNK_2);
+    generation!.finish();
+    await waitFor(() => expect(ai().status).toBe("diffShown"));
+    writeOutside(editor, posOf(editor, GEN_CHUNK_1[1]!));
+    const sessionId = ai().sessionId;
+    // 投影の鍵が今の文書と違うので、印は付けられない（生成文は残り、印は無いまま）。
+    const projection = {
+      keyRef: { current: "another-projection" },
+      readyRef: { current: true },
+    } as unknown as InlineAiProjectionAuthority;
+    const warn = vi.spyOn(toast, "warning");
+    rollbackInlineAiSession(editor, projection, sessionId, { leaving: false });
+    expect(warn).not.toHaveBeenCalled();
+    expect(genChars(editor)).toBe(GEN_CHUNK_1.length + GEN_CHUNK_2.length);
+    expect(
+      authorshipAt(editor, posOf(editor, GEN_CHUNK_1[0]!)),
+    ).toBeUndefined();
+    warn.mockRestore();
+  });
+
+  it("投影が今の文書と合う時の巻き戻しは、印を付けて知らせる", async () => {
+    startFakeGeneration();
+    const { editor } = await openScene();
+    await pressGenerate(editor);
+    generation!.onChunk(GEN_CHUNK_1);
+    generation!.onChunk(GEN_CHUNK_2);
+    generation!.finish();
+    await waitFor(() => expect(ai().status).toBe("diffShown"));
+    writeOutside(editor, posOf(editor, GEN_CHUNK_1[1]!));
+    const sessionId = ai().sessionId;
+    const projection = {
+      keyRef: { current: ai().projectionKey },
+      readyRef: { current: true },
+    } as unknown as InlineAiProjectionAuthority;
+    const warn = vi.spyOn(toast, "warning");
+    rollbackInlineAiSession(editor, projection, sessionId, { leaving: false });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(authorshipAt(editor, posOf(editor, GEN_CHUNK_1[0]!))).toBe(
+      "unknown",
+    );
+    warn.mockRestore();
   });
 });

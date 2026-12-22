@@ -223,6 +223,7 @@ export function rollbackInlineAiSession(
     // the marks below are positioned on the current document. They ride in the
     // same transaction as `preventUpdate`, which the projection guard admits
     // even while writes are restricted.
+    let marked = false;
     if (
       drifted &&
       !restoredStaged &&
@@ -230,7 +231,7 @@ export function rollbackInlineAiSession(
       generatedRange &&
       isProjectionCurrent(projection, state.projectionKey)
     ) {
-      markDriftedInlineAiText(transaction, {
+      marked = markDriftedInlineAiText(transaction, {
         generatedText: state.generatedText,
         staleRange: generatedRange,
         model: state.model ?? DEFAULT_MODEL,
@@ -238,7 +239,8 @@ export function rollbackInlineAiSession(
       });
     }
     editor.view.dispatch(transaction);
-    if (drifted && !restoredStaged && !options?.leaving) {
+    // 印を付けられた時だけ知らせる。印を付けずに「止めた」と知らせない。
+    if (marked && !options?.leaving) {
       notifyInlineAiDrift(state.mode);
     }
   } catch {
