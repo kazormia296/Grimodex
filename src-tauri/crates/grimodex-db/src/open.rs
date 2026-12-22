@@ -585,25 +585,43 @@ fn newest_backup_age_secs(dir: &Path) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-/// Keep the newest `keep` backups (timestamped names sort chronologically),
-/// deleting older ones.
+/// 自動バックアップと復元前の退避の時刻を YYYYMMDD-HHMMSSmmm に揃える。
+fn backup_timestamp(name: &str) -> Option<String> {
+    let stem = name.strip_prefix("grimodex-")?;
+    let stem = stem.strip_prefix("pre-restore-").unwrap_or(stem);
+    let stamp = stem
+        .strip_suffix(".db")
+        .or_else(|| stem.strip_suffix(".db.gz"))?;
+    let (date, time) = stamp.split_once('-')?;
+    if date.len() != 8
+        || !matches!(time.len(), 6 | 9)
+        || !date.bytes().chain(time.bytes()).all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("{date}-{time:0<9}"))
+}
+
+/// Keep the newest `keep` backups, sorting unrecognized names last.
 fn rotate_backups(dir: &Path, keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut files: Vec<PathBuf> = entries
+    let mut files: Vec<_> = entries
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(is_auto_backup_file)
-                .unwrap_or(false)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            if !is_auto_backup_file(name) {
+                return None;
+            }
+            let timestamp = backup_timestamp(name);
+            Some((timestamp.is_none(), timestamp, path))
         })
         .collect();
     files.sort();
     if files.len() > keep {
-        for old in &files[..files.len() - keep] {
+        for (_, _, old) in &files[..files.len() - keep] {
             if let Err(e) = std::fs::remove_file(old) {
                 tracing::warn!("auto-backup: cannot remove old backup {old:?}: {e}");
             }
@@ -1545,6 +1563,91 @@ mod tests {
         assert!(dir.join(alias).exists());
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn assert_backup_rotation(removed: &[&str], kept: &[&str]) {
+        let dir = std::env::temp_dir().join(format!("grimodex-rotate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).expect("mkdir");
+        let names = removed.iter().chain(kept).copied();
+        for name in names.clone() {
+            std::fs::write(dir.join(name), b"backup").expect("write backup");
+        }
+
+        rotate_backups(&dir, kept.len());
+
+        let remaining: Vec<_> = names.filter(|name| dir.join(name).exists()).collect();
+        std::fs::remove_dir_all(dir).expect("cleanup");
+        assert_eq!(remaining, kept);
+    }
+
+    #[test]
+    fn rotate_backups_removes_oldest_of_three_pre_restore_backups() {
+        assert_backup_rotation(
+            &["grimodex-pre-restore-20260101-000000000.db"],
+            &[
+                "grimodex-pre-restore-20260102-000000000.db",
+                "grimodex-pre-restore-20260103-000000000.db",
+                "grimodex-20260104-000000000.db.gz",
+            ],
+        );
+    }
+
+    #[test]
+    fn rotate_backups_keeps_only_newer_auto_backup() {
+        assert_backup_rotation(
+            &["grimodex-pre-restore-20260101-000000000.db"],
+            &["grimodex-20260101-000001000.db.gz"],
+        );
+    }
+
+    #[test]
+    fn rotate_backups_keeps_newest_pre_restore_backup() {
+        assert_backup_rotation(
+            &["grimodex-20260101-000000000.db.gz"],
+            &[
+                "grimodex-20260101-000001000.db.gz",
+                "grimodex-pre-restore-20260101-000002000.db",
+            ],
+        );
+    }
+
+    #[test]
+    fn rotate_backups_orders_mixed_formats_by_milliseconds_then_name() {
+        assert_backup_rotation(
+            &[
+                "grimodex-20260101-000000999.db.gz",
+                "grimodex-pre-restore-20260101-000001.db",
+            ],
+            &[
+                "grimodex-20260101-000001001.db.gz",
+                "grimodex-20260101-000002.db",
+            ],
+        );
+        assert_backup_rotation(
+            &["grimodex-20260101-000001000.db.gz"],
+            &["grimodex-pre-restore-20260101-000001.db"],
+        );
+    }
+
+    #[test]
+    fn rotate_backups_sorts_renamed_backups_after_timestamped_ones() {
+        assert_backup_rotation(
+            &["grimodex-pre-restore-20260101-000000000.db"],
+            &["grimodex-mybackup.db"],
+        );
+        assert_backup_rotation(&["grimodex-mybackup.db"], &["grimodex-renamed.db.gz"]);
+    }
+
+    #[test]
+    fn rotate_backups_treats_malformed_timestamps_as_names() {
+        assert_backup_rotation(
+            &["grimodex-20260101-000000.db"],
+            &[
+                "grimodex-20250101-00000.db",
+                "grimodex-20250101-00000x.db.gz",
+                "grimodex-2025010日-000000.db",
+            ],
+        );
     }
 
     #[test]
