@@ -139,12 +139,42 @@ fn is_publish_guard_race(error: &anyhow::Error) -> bool {
         .is_some_and(|outermost| outermost.is::<PublishGuardConflict>())
 }
 
+/// The idle checkpoint's Feed head moved past its zero-width reservation
+/// between the reservation and its publication. The Database mutex is released
+/// between them by design, so a foreground write can land in that window. Only
+/// a head that moved forward constructs it (a head that moved backward keeps
+/// the plain refusal). It is the idle counterpart of `PublishGuardConflict` and
+/// is classified by type, never by message text.
+#[derive(Debug)]
+struct IdleCheckpointFeedAdvanced(String);
+
+impl std::fmt::Display for IdleCheckpointFeedAdvanced {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for IdleCheckpointFeedAdvanced {}
+
+fn idle_checkpoint_feed_advanced(message: String) -> anyhow::Error {
+    anyhow::Error::new(IdleCheckpointFeedAdvanced(message))
+}
+
+/// Outermost error only, as `is_publish_guard_race`: a wrapped error (for
+/// example a failed cleanup) stays an ordinary failure.
+fn is_idle_checkpoint_feed_advanced(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .next()
+        .is_some_and(|outermost| outermost.is::<IdleCheckpointFeedAdvanced>())
+}
+
 /// The cycle lost a publication race to a foreground writer and its Attempt
 /// was durably requeued as retryable in the same authority (Attempt failed
 /// with `NEX_INCREMENTAL_FRESHNESS_RETRYABLE`, Task queued, cursor reservation
 /// kept for this Run). The next cycle resumes the same range with this Run,
-/// except after an Epoch rotation: then it supersedes this Run and reserves a
-/// new one under the current Epoch.
+/// except after an Epoch rotation or a Feed advance past an idle checkpoint:
+/// then it supersedes this Run and reserves a new one under the current Epoch.
 ///
 /// It is still an `Err`: the cycle did not complete, so no liveness
 /// capability is minted. Only the shared crate constructs it, after the
@@ -742,7 +772,9 @@ fn run_serialized_cycle_with_control(
             // after the retryable requeue committed; every other failure,
             // retry exhaustion and an unapplied requeue keep the original
             // error for the owner's recovery path.
-            if requeue == RequeueOutcome::Retryable && is_publish_guard_race(&error) {
+            if requeue == RequeueOutcome::Retryable
+                && (is_publish_guard_race(&error) || is_idle_checkpoint_feed_advanced(&error))
+            {
                 return Err(anyhow::Error::new(IncrementalFreshnessCycleRequeued {
                     project_id: batch.project_id.clone(),
                     run_id: batch.run_id.clone(),
@@ -753,7 +785,9 @@ fn run_serialized_cycle_with_control(
             // The last Attempt lost the guard race: the Run is closed and the
             // reservation returned (DR-JF-9). The owner releases its permit
             // normally; the next cycle makes a new Run for the same range.
-            if requeue == RequeueOutcome::ContendedRunClosed && is_publish_guard_race(&error) {
+            if requeue == RequeueOutcome::ContendedRunClosed
+                && (is_publish_guard_race(&error) || is_idle_checkpoint_feed_advanced(&error))
+            {
                 return Err(anyhow::Error::new(IncrementalFreshnessCycleContended {
                     project_id: batch.project_id.clone(),
                     run_id: batch.run_id.clone(),
@@ -2141,8 +2175,21 @@ fn resume_active_batch_in_tx(
             active.acknowledged_through_sequence == active.through_sequence,
             "NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_SHAPE_INVALID: resumed checkpoint is not zero-width"
         );
+        let live_feed_head = current_feed_head(conn, project_id)?;
+        if live_feed_head > active.through_sequence {
+            // A Feed write landed while this checkpoint was reserved, and its
+            // publication never committed. Close the checkpoint as a contended
+            // Run and reserve the Feed range in this transaction (DR-JF-16). A
+            // checkpoint that is refused or held by another worker keeps the
+            // STALE refusal, or yields Idle, inside the helper.
+            if let Some(outcome) =
+                resume_moved_idle_checkpoint_in_tx(conn, project_id, semantic_epoch_id, &active)?
+            {
+                return Ok(outcome);
+            }
+        }
         anyhow::ensure!(
-            current_feed_head(conn, project_id)? == active.through_sequence,
+            live_feed_head == active.through_sequence,
             "NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_STALE: Feed head changed before resume"
         );
         return claim_reserved_batch_in_tx(
@@ -2178,6 +2225,160 @@ fn resume_active_batch_in_tx(
         prepared.error,
         has_more,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Resume of an idle checkpoint whose Feed head moved past its reserved
+/// through. Only an intact checkpoint that no worker holds is closed, the way a
+/// contended publication closes its Run: the Task and the Run become failed
+/// with the contended code, the reservation is returned without an
+/// acknowledgement, and the Feed range is reserved in the same transaction.
+/// Returns `None` when the checkpoint is not intact, so the caller keeps the
+/// STALE refusal; returns `Idle` while another worker holds it.
+fn resume_moved_idle_checkpoint_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    semantic_epoch_id: &str,
+    active: &ActiveReservation,
+) -> anyhow::Result<Option<ReservationOutcome>> {
+    let identity = IdleCheckpointIdentity {
+        project_id,
+        run_id: &active.run_id,
+        semantic_epoch_id,
+        from_sequence_exclusive: active.acknowledged_through_sequence,
+        through_sequence_inclusive: active.through_sequence,
+    };
+    if !idle_checkpoint_is_intact_in_tx(conn, &identity)? {
+        return Ok(None);
+    }
+    if task_is_held_by_a_live_lease_in_tx(conn, &active.run_id)? {
+        return Ok(Some(ReservationOutcome::Idle));
+    }
+    close_moved_idle_checkpoint_in_tx(conn, project_id, semantic_epoch_id, active)?;
+    create_and_claim_batch_in_tx(conn, project_id, semantic_epoch_id).map(Some)
+}
+
+/// Closes the moved checkpoint's Run the way a contended publication closes one
+/// (`requeue_after_failure`): the Attempt, the Task and the Run become failed
+/// with the contended code, and the cursor keeps the contended `last_error`
+/// until a later publication acknowledges the Feed range. The reservation is
+/// then returned without an acknowledgement, in the caller's transaction.
+/// The Run is closed as a failure, not superseded, because the epoch's
+/// readiness reader does not accept a superseded Run.
+fn close_moved_idle_checkpoint_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    semantic_epoch_id: &str,
+    active: &ActiveReservation,
+) -> anyhow::Result<()> {
+    const MESSAGE: &str = "incremental Freshness Feed head moved past the idle checkpoint";
+    let lifecycle_at = idle_checkpoint_lifecycle_timestamp_in_tx(conn, &active.run_id)?;
+    conn.execute(
+        "UPDATE narrative_extraction_attempts
+            SET status = 'failed', completed_at = ?1, error_message = ?2,
+                failure_code = ?3, retry_disposition = 'terminal', policy_version = ?4,
+                next_attempt_at = NULL
+          WHERE status = 'running'
+            AND task_id IN (
+              SELECT id FROM narrative_extraction_tasks WHERE run_id = ?5
+            )",
+        params![
+            lifecycle_at,
+            MESSAGE,
+            PUBLISH_CONTENDED,
+            FAILURE_POLICY_VERSION,
+            active.run_id
+        ],
+    )?;
+    let task_updated = conn.execute(
+        "UPDATE narrative_extraction_tasks
+            SET status = 'failed', error_message = ?1,
+                lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
+                completed_at = ?2, version = version + 1
+          WHERE run_id = ?3 AND status IN ('queued', 'running')",
+        params![MESSAGE, lifecycle_at, active.run_id],
+    )?;
+    anyhow::ensure!(
+        task_updated == 1,
+        "NEX_INCREMENTAL_FRESHNESS_LEASE_LOST: moved idle checkpoint Task changed owner"
+    );
+    transition_run_status_in_tx(conn, &active.run_id, NarrativeRunStatus::Failed)?;
+    conn.execute(
+        "UPDATE narrative_extraction_runs
+            SET terminal_reason_code = ?1
+          WHERE id = ?2 AND status = 'failed'",
+        params![PUBLISH_CONTENDED, active.run_id],
+    )?;
+    let cursor_updated = conn.execute(
+        "UPDATE narrative_change_cursors
+            SET lease_owner = NULL, lease_expires_at = NULL,
+                last_error = ?1, updated_at = datetime('now')
+          WHERE project_id = ?2 AND consumer_id = ?3
+            AND active_run_id = ?4 AND semantic_epoch_id = ?5
+            AND reserved_through_sequence = ?6",
+        params![
+            MESSAGE,
+            project_id,
+            CURSOR_CONSUMER_ID,
+            active.run_id,
+            semantic_epoch_id,
+            active.through_sequence,
+        ],
+    )?;
+    anyhow::ensure!(
+        cursor_updated == 1,
+        "NEX_INCREMENTAL_FRESHNESS_LEASE_LOST: moved idle checkpoint cursor changed owner"
+    );
+    release_cursor_reservation_in_tx(
+        conn,
+        project_id,
+        CURSOR_CONSUMER_ID,
+        &active.run_id,
+        semantic_epoch_id,
+        active.through_sequence,
+    )
+}
+
+/// Whether the checkpoint's single Task and its Run still name its
+/// coordinates, checked with the same validators publication uses.
+fn idle_checkpoint_is_intact_in_tx(
+    conn: &Connection,
+    identity: &IdleCheckpointIdentity<'_>,
+) -> anyhow::Result<bool> {
+    let tasks: Vec<(String, String)> = {
+        let mut statement = conn.prepare(
+            "SELECT task_kind, input_json FROM narrative_extraction_tasks WHERE run_id = ?1",
+        )?;
+        let rows = statement.query_map([identity.run_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let [(task_kind, input_json)] = tasks.as_slice() else {
+        return Ok(false);
+    };
+    if task_kind.as_str() != TASK_KIND {
+        return Ok(false);
+    }
+    let Ok(input_digest) = validate_idle_checkpoint_task_input(input_json, identity) else {
+        return Ok(false);
+    };
+    Ok(validate_idle_checkpoint_run_metadata(conn, identity, &input_digest).is_ok())
+}
+
+/// Whether a Task of the Run is held by a worker. As in `claim_next_task`, a
+/// queued Task, or a running one whose lease has expired, is claimable; any
+/// other running Task (including one without a lease) is not.
+fn task_is_held_by_a_live_lease_in_tx(conn: &Connection, run_id: &str) -> anyhow::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM narrative_extraction_tasks
+            WHERE run_id = ?1 AND status = 'running'
+              AND NOT (lease_expires_at IS NOT NULL
+                       AND julianday(lease_expires_at) < julianday('now'))
+         )",
+        params![run_id],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3488,8 +3689,9 @@ fn publish_idle_checkpoint_in_tx(conn: &Connection, batch: &ClaimedBatch) -> any
         task_kind == TASK_KIND,
         "NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_TASK_KIND_INVALID: Task kind is not the canonical Freshness batch"
     );
-    let input_digest = validate_idle_checkpoint_task_input(&input_json, batch)?;
-    validate_idle_checkpoint_run_metadata(conn, batch, &input_digest)?;
+    let identity = IdleCheckpointIdentity::of_batch(batch);
+    let input_digest = validate_idle_checkpoint_task_input(&input_json, &identity)?;
+    validate_idle_checkpoint_run_metadata(conn, &identity, &input_digest)?;
     let epoch = get_current_epoch(conn, &batch.project_id)?.ok_or_else(|| {
         anyhow::anyhow!(
             "NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_EPOCH_MISSING: current Semantic Epoch disappeared before publication"
@@ -3499,8 +3701,17 @@ fn publish_idle_checkpoint_in_tx(conn: &Connection, batch: &ClaimedBatch) -> any
         epoch.id == batch.semantic_epoch_id,
         "NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_EPOCH_STALE: current Semantic Epoch changed before publication"
     );
+    let live_feed_head = current_feed_head(conn, &batch.project_id)?;
+    if live_feed_head > batch.through_sequence_inclusive {
+        // Only a head that moved forward is the publication race; a head that
+        // moved backward keeps the plain refusal below.
+        return Err(idle_checkpoint_feed_advanced(
+            "NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_STALE: Feed head changed before publication"
+                .to_owned(),
+        ));
+    }
     anyhow::ensure!(
-        current_feed_head(conn, &batch.project_id)? == batch.through_sequence_inclusive,
+        live_feed_head == batch.through_sequence_inclusive,
         "NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_STALE: Feed head changed before publication"
     );
 
@@ -3560,9 +3771,32 @@ fn publish_idle_checkpoint_in_tx(conn: &Connection, batch: &ClaimedBatch) -> any
     Ok(())
 }
 
+/// The coordinates an idle checkpoint's Run and Task must name. Publication and
+/// resume check the same identity, so neither accepts a checkpoint that the
+/// other refuses.
+struct IdleCheckpointIdentity<'a> {
+    project_id: &'a str,
+    run_id: &'a str,
+    semantic_epoch_id: &'a str,
+    from_sequence_exclusive: i64,
+    through_sequence_inclusive: i64,
+}
+
+impl<'a> IdleCheckpointIdentity<'a> {
+    fn of_batch(batch: &'a ClaimedBatch) -> Self {
+        Self {
+            project_id: &batch.project_id,
+            run_id: &batch.run_id,
+            semantic_epoch_id: &batch.semantic_epoch_id,
+            from_sequence_exclusive: batch.from_sequence_exclusive,
+            through_sequence_inclusive: batch.through_sequence_inclusive,
+        }
+    }
+}
+
 fn validate_idle_checkpoint_task_input(
     input_json: &str,
-    batch: &ClaimedBatch,
+    identity: &IdleCheckpointIdentity<'_>,
 ) -> anyhow::Result<String> {
     let input: Value = serde_json::from_str(input_json).map_err(|error| {
         anyhow::anyhow!(
@@ -3575,19 +3809,19 @@ fn validate_idle_checkpoint_task_input(
         "NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_INPUT_INVALID: task input tag/version is invalid"
     );
     anyhow::ensure!(
-        input.get("projectId").and_then(Value::as_str) == Some(batch.project_id.as_str())
+        input.get("projectId").and_then(Value::as_str) == Some(identity.project_id)
             && input.get("semanticEpochId").and_then(Value::as_str)
-                == Some(batch.semantic_epoch_id.as_str())
+                == Some(identity.semantic_epoch_id)
             && input
                 .get("fromSequenceExclusive")
                 .and_then(Value::as_i64)
-                == Some(batch.from_sequence_exclusive)
+                == Some(identity.from_sequence_exclusive)
             && input
                 .get("throughSequenceInclusive")
                 .and_then(Value::as_i64)
-                == Some(batch.through_sequence_inclusive)
+                == Some(identity.through_sequence_inclusive)
             && input.get("feedHead").and_then(Value::as_i64)
-                == Some(batch.through_sequence_inclusive),
+                == Some(identity.through_sequence_inclusive),
         "NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_INPUT_INVALID: task input coordinates do not match the reservation"
     );
     let input_digest = input
@@ -3634,7 +3868,7 @@ fn validate_idle_checkpoint_task_input(
 
 fn validate_idle_checkpoint_run_metadata(
     conn: &Connection,
-    batch: &ClaimedBatch,
+    identity: &IdleCheckpointIdentity<'_>,
     input_digest: &str,
 ) -> anyhow::Result<()> {
     let (spec_json, spec_digest, work_key): (String, String, String) = conn.query_row(
@@ -3643,7 +3877,11 @@ fn validate_idle_checkpoint_run_metadata(
           WHERE id = ?1 AND project_id = ?2
             AND run_kind = 'freshness-evaluation'
             AND semantic_epoch_id = ?3",
-        params![batch.run_id, batch.project_id, batch.semantic_epoch_id],
+        params![
+            identity.run_id,
+            identity.project_id,
+            identity.semantic_epoch_id
+        ],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let spec: Value = serde_json::from_str(&spec_json).map_err(|error| {
@@ -3676,9 +3914,9 @@ fn validate_idle_checkpoint_run_metadata(
     );
     let expected_work_key = format!(
         "incremental-freshness:{}:{}:{}:{}",
-        batch.semantic_epoch_id,
-        batch.from_sequence_exclusive,
-        batch.through_sequence_inclusive,
+        identity.semantic_epoch_id,
+        identity.from_sequence_exclusive,
+        identity.through_sequence_inclusive,
         input_digest.trim_start_matches("sha256:")
     );
     anyhow::ensure!(
@@ -3707,17 +3945,23 @@ fn requeue_after_failure(
             // Only an unwrapped publication guard race on the last Attempt of a
             // non-idle batch, with evidence of a foreground write during that
             // Attempt, closes the Run instead of dead-lettering it (DR-JF-9).
-            // The classification is the crate's private guard type, never
-            // message text. The evidence is the Change Feed head having moved
-            // since this Attempt was claimed: a foreground write that changes
-            // a guarded Source commits its Feed event in the same transaction.
-            // Without it (a deterministic evaluation/publication mismatch, or
-            // a write the Feed does not record) the failure keeps the
-            // dead-letter and recovery path, so it stays visible and the number
-            // of closed Runs is bounded by the number of Feed events.
+            // An idle checkpoint closes the same way only on the typed Feed
+            // advance (DR-JF-16); its other failures keep the dead-letter and
+            // recovery path. The classification is the crate's private types,
+            // never message text. The evidence is the Change Feed head having
+            // moved since this Attempt was claimed: a foreground write that
+            // changes a guarded Source commits its Feed event in the same
+            // transaction. Without it (a deterministic evaluation/publication
+            // mismatch, or a write the Feed does not record) the failure keeps
+            // the dead-letter and recovery path, so it stays visible and the
+            // number of closed Runs is bounded by the number of Feed events.
+            let publication_race = if batch.idle_checkpoint {
+                is_idle_checkpoint_feed_advanced(error)
+            } else {
+                is_publish_guard_race(error)
+            };
             let contended = terminal
-                && !batch.idle_checkpoint
-                && is_publish_guard_race(error)
+                && publication_race
                 && current_feed_head(conn, &batch.project_id)? > batch.feed_head_at_claim;
             let failure_code = if contended {
                 PUBLISH_CONTENDED
@@ -6411,6 +6655,440 @@ mod tests {
         assert_eq!(freshness_cursor(&db), (head, None));
     }
 
+    /// The Freshness Attempts and Tasks still `running`, as (attempts, tasks).
+    fn running_freshness_rows(db: &Database) -> (i64, i64) {
+        db.with_conn(|conn| {
+            Ok((
+                conn.query_row(
+                    "SELECT COUNT(*) FROM narrative_extraction_attempts WHERE status = 'running'",
+                    [],
+                    |row| row.get(0),
+                )?,
+                conn.query_row(
+                    "SELECT COUNT(*) FROM narrative_extraction_tasks WHERE status = 'running'",
+                    [],
+                    |row| row.get(0),
+                )?,
+            ))
+        })
+        .expect("running Freshness Attempts and Tasks")
+    }
+
+    fn cursor_last_error(db: &Database) -> Option<String> {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT last_error FROM narrative_change_cursors
+                  WHERE project_id = ?1 AND consumer_id = ?2",
+                params![PROJECT_ID, CURSOR_CONSUMER_ID],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("cursor last_error")
+    }
+
+    /// The durable Freshness rows that a refused or yielded cycle must leave
+    /// exactly as they were.
+    fn durable_freshness_state(db: &Database) -> Vec<String> {
+        db.with_conn(|conn| {
+            let mut rows = Vec::new();
+            for sql in [
+                "SELECT 'run|' || id || '|' || status || '|' || COALESCE(terminal_reason_code, '')
+                   FROM narrative_extraction_runs ORDER BY id",
+                "SELECT 'task|' || id || '|' || status || '|' || attempt_count || '|'
+                        || COALESCE(lease_owner, '') || '|' || COALESCE(lease_expires_at, '')
+                   FROM narrative_extraction_tasks ORDER BY id",
+                "SELECT 'attempt|' || id || '|' || status || '|' || COALESCE(failure_code, '')
+                   FROM narrative_extraction_attempts ORDER BY id",
+                "SELECT 'cursor|' || project_id || '|' || acknowledged_through_sequence || '|'
+                        || COALESCE(reserved_through_sequence, '') || '|'
+                        || COALESCE(active_run_id, '') || '|' || COALESCE(lease_owner, '') || '|'
+                        || COALESCE(last_error, '')
+                   FROM narrative_change_cursors ORDER BY project_id",
+            ] {
+                let mut statement = conn.prepare(sql)?;
+                let mapped = statement.query_map([], |row| row.get::<_, String>(0))?;
+                for row in mapped {
+                    rows.push(row?);
+                }
+            }
+            Ok::<_, anyhow::Error>(rows)
+        })
+        .expect("durable Freshness state")
+    }
+
+    /// A refused publication or resume that is neither the typed requeue nor
+    /// the typed contended close: the plain idle STALE error, as before.
+    fn assert_plain_idle_stale(error: &anyhow::Error) {
+        assert!(
+            error
+                .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+                .is_none(),
+            "a stale idle checkpoint is not a requeue here: {error:#}"
+        );
+        assert!(
+            error
+                .downcast_ref::<IncrementalFreshnessCycleContended>()
+                .is_none(),
+            "a stale idle checkpoint is not a contended close here: {error:#}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_STALE"),
+            "the STALE message is kept: {error:#}"
+        );
+    }
+
+    /// Removes the copied database files when the test ends, also on a panic.
+    struct TempDatabaseFiles(std::path::PathBuf);
+
+    impl Drop for TempDatabaseFiles {
+        fn drop(&mut self) {
+            remove_database_files(&self.0);
+        }
+    }
+
+    fn copy_database_to_file(source: &Database, path: &std::path::Path) {
+        source
+            .with_conn(|source| {
+                let mut target = rusqlite::Connection::open(path)?;
+                let backup = rusqlite::backup::Backup::new(source, &mut target)?;
+                anyhow::ensure!(
+                    matches!(backup.step(-1)?, rusqlite::backup::StepResult::Done),
+                    "copy of the idle checkpoint fixture did not complete"
+                );
+                Ok(())
+            })
+            .expect("copy the idle checkpoint fixture to a file");
+    }
+
+    fn remove_database_files(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let _ = std::fs::remove_file(name);
+        }
+    }
+
+    #[test]
+    fn idle_checkpoint_feed_advance_requeues_then_the_next_cycle_resumes_as_a_normal_batch() {
+        let db = rotated_idle_checkpoint_db();
+        let _race = arm_scene_publish_race_with_feed_write(&db);
+        let error = run_incremental_freshness_cycle(&db)
+            .expect_err("a Feed write during the idle checkpoint publication never commits");
+        let requeued = error
+            .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+            .unwrap_or_else(|| {
+                panic!("the idle publication race must be the typed requeue: {error:#}")
+            });
+        assert_eq!(requeued.through_sequence_inclusive(), 1);
+        let old_run = requeued.run_id().to_owned();
+        assert_eq!(
+            latest_attempt(&db),
+            (
+                "failed".to_owned(),
+                Some("NEX_INCREMENTAL_FRESHNESS_RETRYABLE".to_owned()),
+                Some("retryable".to_owned()),
+            ),
+            "the requeue is durable before the typed result is returned"
+        );
+        assert_eq!(freshness_cursor(&db), (1, Some(old_run.clone())));
+
+        let outcome =
+            run_incremental_freshness_cycle(&db).expect("the next cycle resumes the range");
+        let IncrementalFreshnessCycleOutcome::Processed(summary) = outcome else {
+            panic!("the next cycle must publish the Feed range after the checkpoint: {outcome:?}");
+        };
+        assert_ne!(summary.run_id, old_run);
+        assert_eq!(summary.from_sequence_exclusive, 1);
+        assert_eq!(summary.through_sequence_inclusive, 2);
+        assert_eq!(freshness_cursor(&db), (2, None));
+        assert_eq!(cursor_last_error(&db), None);
+        assert_eq!(running_freshness_rows(&db), (0, 0));
+        let runs = freshness_runs(&db);
+        assert!(
+            runs.contains(&(
+                "failed".to_owned(),
+                Some("NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED".to_owned()),
+            )),
+            "the checkpoint's Run is closed as a contended failure: {runs:?}"
+        );
+    }
+
+    #[test]
+    fn idle_checkpoint_stuck_by_a_feed_advance_resumes_after_reopening_the_file() {
+        let source = rotated_idle_checkpoint_db();
+        let path =
+            std::env::temp_dir().join(format!("freshness-idle-reopen-{}.db", uuid::Uuid::new_v4()));
+        let _files = TempDatabaseFiles(path.clone());
+        copy_database_to_file(&source, &path);
+        drop(source);
+
+        let db = Database::new(&path).expect("open the copied idle checkpoint database");
+        {
+            let _race = arm_scene_publish_race_with_feed_write(&db);
+            // The first publication loses the race; what it returns is not
+            // this test's concern. What it leaves durable is.
+            let _first = run_incremental_freshness_cycle(&db)
+                .expect_err("the first publication races the Feed write");
+        }
+        assert!(
+            freshness_cursor(&db).1.is_some(),
+            "the checkpoint reservation is left for the next cycle"
+        );
+        drop(db);
+
+        let reopened = Database::new(&path).expect("reopen the same database file");
+        let outcome = run_incremental_freshness_cycle(&reopened)
+            .expect("the reopened database resumes the Feed range");
+        let IncrementalFreshnessCycleOutcome::Processed(summary) = outcome else {
+            panic!("the reopened database must publish the Feed range: {outcome:?}");
+        };
+        assert_eq!(summary.through_sequence_inclusive, 2);
+        assert_eq!(freshness_cursor(&reopened), (2, None));
+        drop(reopened);
+    }
+
+    #[test]
+    fn idle_checkpoint_feed_advance_on_the_last_attempt_closes_the_run_and_returns_the_range() {
+        let db = rotated_idle_checkpoint_db();
+        // The checkpoint's worker dies after the claim. Its retry budget is one
+        // Attempt short of the last, so the next claim is the last Attempt.
+        let (run_id, task_id) = reserve_unpublished_idle_checkpoint(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE narrative_extraction_tasks
+                    SET attempt_count = ?1
+                  WHERE id = ?2 AND run_id = ?3",
+                params![MAX_ATTEMPTS_PER_BATCH - 1, task_id, run_id],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("leave one Attempt before the last");
+
+        let _race = arm_scene_publish_race_with_feed_write(&db);
+        let error = run_incremental_freshness_cycle(&db)
+            .expect_err("the last Attempt races the Feed write");
+        assert!(
+            error
+                .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+                .is_none(),
+            "the closed Run is never reported as a requeue: {error:#}"
+        );
+        let contended = error
+            .downcast_ref::<IncrementalFreshnessCycleContended>()
+            .unwrap_or_else(|| {
+                panic!("the last Attempt must be the typed contended close: {error:#}")
+            });
+        assert_eq!(contended.through_sequence_inclusive(), 1);
+        assert_eq!(contended.run_id(), run_id);
+        assert_eq!(
+            freshness_cursor(&db),
+            (1, None),
+            "the range is returned without an acknowledgement"
+        );
+        assert_eq!(
+            freshness_runs(&db).last(),
+            Some(&(
+                "failed".to_owned(),
+                Some("NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED".to_owned()),
+            )),
+            "the Run is closed, not dead-lettered"
+        );
+        assert_eq!(running_freshness_rows(&db), (0, 0));
+
+        let outcome = run_incremental_freshness_cycle(&db)
+            .expect("the next cycle makes a new Run for the returned range");
+        let IncrementalFreshnessCycleOutcome::Processed(summary) = outcome else {
+            panic!("the next cycle must publish the returned range: {outcome:?}");
+        };
+        assert_ne!(summary.run_id, run_id);
+        assert_eq!(summary.through_sequence_inclusive, 2);
+        assert_eq!(freshness_cursor(&db), (2, None));
+    }
+
+    #[test]
+    fn idle_checkpoint_resume_yields_to_a_live_worker_lease() {
+        let db = rotated_idle_checkpoint_db();
+        // A claim that has not expired: the lease rule of `claim_next_task`
+        // says no other worker may take this Run over.
+        let _held = reserve_claimed_idle_checkpoint(&db);
+        db.with_conn(|conn| append_scene_feed_event(conn, 2))
+            .expect("the Feed moves past the held checkpoint");
+        let before = durable_freshness_state(&db);
+
+        let outcome = run_incremental_freshness_cycle(&db)
+            .expect("a live lease held by another worker is not an error");
+        assert!(
+            matches!(outcome, IncrementalFreshnessCycleOutcome::Idle),
+            "the cycle yields to the live lease: {outcome:?}"
+        );
+        assert_eq!(
+            durable_freshness_state(&db),
+            before,
+            "the held Run, its Task and its reservation are untouched"
+        );
+    }
+
+    #[test]
+    fn idle_checkpoint_stale_error_stays_for_a_backward_head_and_tampered_checkpoints() {
+        // A head that moved backward is not a publication race: the plain STALE
+        // error stays, and the next resume refuses the same reservation.
+        {
+            let db = rotated_idle_checkpoint_db();
+            let hook_failure = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+            let recorded = std::sync::Arc::clone(&hook_failure);
+            let _race = publish_race_for_test::arm(&db, move |db| {
+                let moved = db.with_conn(|conn| {
+                    // The schema keeps a canonical sequence above zero, so the
+                    // head moves backward by removing the only Feed event.
+                    conn.execute(
+                        "DELETE FROM narrative_change_events
+                          WHERE id = 'event-phase-cas' AND project_id = ?1",
+                        [PROJECT_ID],
+                    )?;
+                    Ok::<_, anyhow::Error>(())
+                });
+                // A panic here would poison the cycle serializer, so the failure
+                // is recorded and asserted after the cycles have run.
+                if let Err(error) = moved {
+                    let message = format!("{error:#}");
+                    *recorded.lock().expect("record the hook failure") = Some(message);
+                }
+            });
+            let error = run_incremental_freshness_cycle(&db)
+                .expect_err("a head that moved backward never publishes");
+            assert_plain_idle_stale(&error);
+            let error = run_incremental_freshness_cycle(&db)
+                .expect_err("the next resume keeps refusing the stale checkpoint");
+            assert_plain_idle_stale(&error);
+            assert_eq!(
+                hook_failure
+                    .lock()
+                    .expect("read the hook failure")
+                    .as_deref(),
+                None,
+                "the Feed head moves backward before publication"
+            );
+        }
+
+        // A checkpoint whose task kind, input digest or Run metadata does not
+        // match its own coordinates is never taken over: the STALE error stays
+        // and the durable rows stay as they were.
+        for mutation in ["task-kind", "input-digest", "run-metadata"] {
+            let db = rotated_idle_checkpoint_db();
+            let _held = reserve_claimed_idle_checkpoint(&db);
+            db.with_conn(|conn| {
+                match mutation {
+                    "task-kind" => {
+                        conn.execute(
+                            "UPDATE narrative_extraction_tasks
+                                SET task_kind = 'incremental-freshness-other'",
+                            [],
+                        )?;
+                    }
+                    "input-digest" => {
+                        let input_json: String = conn.query_row(
+                            "SELECT input_json FROM narrative_extraction_tasks",
+                            [],
+                            |row| row.get(0),
+                        )?;
+                        let mut input: Value = serde_json::from_str(&input_json)?;
+                        input["inputDigest"] = Value::String(format!("sha256:{}", "0".repeat(64)));
+                        conn.execute(
+                            "UPDATE narrative_extraction_tasks SET input_json = ?1",
+                            [serde_json::to_string(&input)?],
+                        )?;
+                    }
+                    "run-metadata" => {
+                        conn.execute(
+                            "UPDATE narrative_extraction_runs
+                                SET spec_digest = ?1
+                              WHERE run_kind = 'freshness-evaluation'",
+                            [format!("sha256:{}", "0".repeat(64))],
+                        )?;
+                    }
+                    _ => unreachable!("test mutation is exhaustive"),
+                }
+                append_scene_feed_event(conn, 2)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .expect("tamper the held idle checkpoint and move the Feed");
+            let before = durable_freshness_state(&db);
+            let error =
+                run_incremental_freshness_cycle(&db).expect_err("a tampered checkpoint is refused");
+            assert_plain_idle_stale(&error);
+            assert_eq!(
+                durable_freshness_state(&db),
+                before,
+                "mutation {mutation}: the refused resume leaves the rows as they were"
+            );
+        }
+    }
+
+    /// A checkpoint whose worker died after its claim, with a Feed write that
+    /// landed while it was reserved. Its leases are expired, so the next wake
+    /// takes it over through the normal recovery path.
+    fn checkpoint_closed_by_a_feed_advance() -> Database {
+        let db = rotated_idle_checkpoint_db();
+        let _checkpoint = reserve_unpublished_idle_checkpoint(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET version = version + 1
+                  WHERE id = ?1 AND project_id = ?2",
+                params![SCENE_ID, PROJECT_ID],
+            )?;
+            let head = current_feed_head(conn, PROJECT_ID)?;
+            append_scene_feed_event(conn, head + 1)
+        })
+        .expect("a Feed write lands while the checkpoint is reserved");
+        db
+    }
+
+    #[test]
+    fn idle_checkpoint_closed_by_a_feed_advance_leaves_no_running_rows() {
+        let db = checkpoint_closed_by_a_feed_advance();
+        let outcome = run_incremental_freshness_cycle(&db)
+            .expect("the expired checkpoint is closed and its Feed range is published");
+        let IncrementalFreshnessCycleOutcome::Processed(summary) = outcome else {
+            panic!("the next cycle must publish the Feed range: {outcome:?}");
+        };
+        assert_eq!(summary.from_sequence_exclusive, 1);
+        assert_eq!(summary.through_sequence_inclusive, 2);
+        assert_eq!(freshness_cursor(&db), (2, None));
+        assert_eq!(cursor_last_error(&db), None);
+        assert_eq!(running_freshness_rows(&db), (0, 0));
+        let runs = freshness_runs(&db);
+        assert!(
+            runs.contains(&(
+                "failed".to_owned(),
+                Some("NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED".to_owned()),
+            )),
+            "the reserved checkpoint's Run is closed as a contended failure: {runs:?}"
+        );
+        assert_eq!(runs.last(), Some(&("completed".to_owned(), None)));
+    }
+
+    #[test]
+    fn idle_checkpoint_closed_by_a_feed_advance_leaves_the_epoch_readable() {
+        use crate::narrative_extraction::c2z_preparation::{
+            inspect_project_cutover_readiness, ReadinessState,
+        };
+
+        let db = checkpoint_closed_by_a_feed_advance();
+        run_incremental_freshness_cycle(&db)
+            .expect("the expired checkpoint is closed and its Feed range is published");
+        let readiness = db
+            .with_conn_mut(|conn| inspect_project_cutover_readiness(conn, PROJECT_ID))
+            .expect("the current epoch readiness reads the closed Run");
+        assert_ne!(
+            readiness.incremental_runtime.state,
+            ReadinessState::Blocked,
+            "a closed checkpoint Run must not block the epoch: {:?}",
+            readiness.incremental_runtime.reasons
+        );
+    }
+
     fn mark_component_schema_change(db: &Database) {
         db.with_conn(|conn| {
             conn.execute(
@@ -7220,7 +7898,7 @@ mod tests {
         db: &Database,
     ) -> publish_race_for_test::ArmedPublishRace {
         publish_race_for_test::arm(db, |db| {
-            db.with_conn(|conn| {
+            let written = db.with_conn(|conn| {
                 conn.execute(
                     "UPDATE tree_nodes SET version = version + 1
                       WHERE id = ?1 AND project_id = ?2",
@@ -7229,8 +7907,12 @@ mod tests {
                 let head = current_feed_head(conn, PROJECT_ID)?;
                 append_scene_feed_event(conn, head + 1)?;
                 Ok(())
-            })
-            .expect("foreground write with a Feed event between evaluation and publication");
+            });
+            if let Err(error) = written {
+                // Not a panic: a panic inside the cycle poisons its serializer.
+                // The test's outcome assertion reports the write that is missing.
+                eprintln!("foreground write with a Feed event failed: {error:#}");
+            }
         })
     }
 

@@ -773,3 +773,112 @@ DR-JF-14 の判断 4 は、10 秒で閉じない別窓を残して切替へ進�
   いると、Main は閉じる要求を出し直し、その時の終了前の確認は editor の文書の未保存しか見ない。付箋など
   それ以外の下書きは失われ得る（切替でも OS の閉じる操作でも同じ。コードの読みで、実機の再現はしていない）。
   この timer は応答しない別窓を閉じる逃げ道でもあるので、ここでは変えない。
+
+## DR-JF-16 idle checkpoint の途中で Feed が進んだら、旧 Run を競合の失敗で閉じ、予約を解いて通常の批へ進み、cycle を止めない（2026-12-23。NIR-1 の freshness／lifecycle の委任の範囲。DR-JF-9 の「非 idle に限る」を、この型に限って改める）
+
+統合の依頼（直しの A・B の型と試験の条件）と、origin/master の読みに基づく。NIR-1 の lifecycle の技術判断として
+ユーザーが事前に委任した範囲で、実装の細部を選び、mutation の前にここへ記録した（個別の承認ではない）。信頼境界は変えない。
+
+### 不具合（確認済みの事実）
+
+- idle checkpoint の予約と公開の間は、意図して Database の mutex を手放す（`run_serialized_cycle_with_control`）。
+  この間に Feed へ書込みが入ると、公開（`publish_idle_checkpoint_in_tx`）が
+  `NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_STALE: Feed head changed before publication` で失敗する。
+- この失敗は素の Err で、requeue が Retryable でも `IncrementalFreshnessCycleRequeued` にならない。Native は
+  recovery に移し、descriptor を作る。
+- 予約は残るため、次の cycle は `resume_active_batch_in_tx` の idle の枝に入る。保存された through と今の head が違うので、
+  `…IDLE_CHECKPOINT_STALE: Feed head changed before resume` で失敗し続ける。この Err は tx を巻き戻すので、予約も試行も
+  変わらず、解く道が無い（epoch が変わった時と、Run が pending／running でなくなった時だけ解ける）。
+- 既に止まった DB も同じ経路で止まったままになる。
+
+### 判断
+
+1. 再開の側（A）。同じ epoch・Run が pending／running・idle checkpoint・head が through より**大きい**・checkpoint の
+   検証（task の種類、task input の digest、Run の metadata）が通り、他 worker の有効な lease が無い、の時だけ、
+   同じ tx で次を行う。Run を `failed`（terminal_reason_code は `NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED`）にし、
+   Attempt と Task を failed にし、cursor の last_error に閉じた理由の文を入れ、予約を `release_cursor_reservation_in_tx`
+   で ack せずに返し、`create_and_claim_batch_in_tx` で通常の範囲の予約へ進む。閉じ方は、基点の非 idle の contended 閉じ
+   （`requeue_after_failure`）と、既存の「中断されて retry を使い切った Task」の再開の枝と同じ形にする。
+   - `supersede_run_in_tx` は使わない。superseded の Run は、current epoch の readiness の読み
+     （`c2z_preparation.rs` の `select_latest_incremental_readiness_run`）が受け付けず、current epoch を blocked にする。
+     readiness の側は今回の範囲外のため変えない。
+   - Task は cancelled ではなく failed にする。基点の contended 閉じと既存の再開の枝が Task を failed にしているため、
+     同じ形に揃えた。cancelled は supersede の形なので、今回は使わない。
+2. 他 worker の有効な lease がある時は奪わず、`Idle` を返す。引き取る条件は `claim_next_task` と同じ（queued、または
+   lease が NULL でなく期限切れの running）。Err にすると毎秒 recovery に入るため、Err にはしない。
+3. 検証が落ちる時（task の種類・digest・Run の metadata の不一致）、head が through より小さい時、checkpoint の幅が
+   0 でない時は、今の STALE の Err のまま変えない。
+4. 公開の側（B）。「公開の前に Feed の head が進んだ」だけを、crate 内部の型 `IdleCheckpointFeedAdvanced` で表す
+   （`PublishGuardConflict` と同じ作り。文字列では判定しない）。head が through より小さい時はこの型にしない。
+5. requeue が Retryable なら `IncrementalFreshnessCycleRequeued` を返す。次の cycle は 1 で前へ進む。
+6. 最後の Attempt でこの型の時は dead-letter にせず、非 idle の contended と同じ形にする（Run を
+   `NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED` で failed にし、同じ tx で予約を ack せずに返し、
+   `IncrementalFreshnessCycleContended` を返す）。idle では、この型の時だけ許す。ほかの idle の失敗（epoch 変更の
+   guard を含む）は今のまま。
+7. 失敗コードは新しく足さない（既存の `NEX_INCREMENTAL_FRESHNESS_RETRYABLE` と `…PUBLISH_CONTENDED` を使う）。
+   STALE の文字列も変えない（既存の試験が文字列で確かめるため）。
+8. `PUBLISH_GUARD_MESSAGE_PREFIXES`（移行 DR-JF-9 M1 が使う）は 4 つの値も個数も変えない。新しい型は一覧に入れない。
+   移行は RETRY_EXHAUSTED の行だけを、保存された message の接頭辞で選ぶ。idle の新しい型は RETRY_EXHAUSTED にならない
+   （最後の Attempt は PUBLISH_CONTENDED で閉じる）ので、移行の対象は変わらない。
+9. checkpoint の検証関数（`validate_idle_checkpoint_task_input`、`validate_idle_checkpoint_run_metadata`）は、
+   `&ClaimedBatch` の代わりに識別子の構造体を受け、再開の側と公開の側で同じ検証を使う（動作は変えない）。
+10. 予約と公開を 1 つの tx にまとめる案は採らない（mutex を手放す設計を変える。今回の範囲外）。
+11. schema・IPC・設定・画面の文は変えない。Native の製品の行も変えない（Native は既存の Requeued／Contended の経路で
+    処理する）。
+12. 閉じた後の Feed の範囲は、通常の批として同じ tx で予約する。cursor の last_error は次の公開が成功するまで残る。
+    readiness は cursor の error を blocked として読むため、閉じてから次の公開までは blocked になる。これは既存の
+    retry の扱いと同じで、今回は変えない。
+
+### 信頼境界（脅威モデルの改訂は無い）
+
+行為者は既存のまま（同じ DB への書込み、同じ process の cycle、ほかの worker）。新しい送信先・保存範囲・閾値・
+authority は無い。lease の規則は今のまま。
+
+### owner／lifecycle の matrix（GDX-PRECHECK-001）
+
+owner は cycle の呼び手（CYCLE_SERIALIZER と Database の mutex）と、cursor の lease（task の lease と同じ規則）。
+新しい待ち・新しい background 作業は作らない。終了の証拠は、Run の status、Task・Attempt の終端、cursor の予約の有無
+（DB の行）。
+
+| 出来事 | Run | Task・Attempt | cursor の予約 | 返り値 |
+| --- | --- | --- | --- | --- |
+| idle の予約（既存） | pending／running で作る | Task を claim（running）、Attempt は running | through は head。ack は変えない | Claimed |
+| 再開・head が through と同じ（既存） | 変えない | 期限切れの running は failed（retryable） | 変えない | claim（有効な lease の他 worker は Idle） |
+| 再開・head が through より大きい・検証が通る・有効な lease が無い（A） | failed（PUBLISH_CONTENDED） | Attempt と Task は failed（Task は queued／running のどちらでも） | release（ack は変えない）。cursor の last_error を残す | 同じ tx の通常の批（Claimed） |
+| 再開・有効な他 worker の lease（A） | 変えない | 変えない | 変えない | Idle |
+| 再開・head が through より大きいが検証が落ちる、または head が小さい（A の外） | 変えない（tx は巻き戻る） | 変えない | 変えない | Err（今の STALE） |
+| 公開・head が through より大きい・requeue が Retryable（B） | pending／running のまま | Attempt は failed（RETRYABLE）、Task は queued | 残す（last_error は STALE の文） | Err（IncrementalFreshnessCycleRequeued） |
+| 公開・head が through より大きい・最後の Attempt（B） | failed（PUBLISH_CONTENDED） | Attempt と Task は failed | release（ack は変えない） | Err（IncrementalFreshnessCycleContended） |
+| 公開・head が through より小さい（B の外） | 今のまま | 今のまま | 今のまま | 素の Err（今のまま） |
+| 公開・epoch 変更の guard（既存） | 今のまま | 今のまま | 今のまま | Requeued（既存） |
+
+### 試験
+
+- 新規:
+  - `idle_checkpoint_feed_advance_requeues_then_the_next_cycle_resumes_as_a_normal_batch`（公開の Feed 書込み →
+    Requeued → 次の cycle が通常の批で前へ進む。閉じた Run は failed（PUBLISH_CONTENDED）で残り、予約・running の
+    Attempt／Task は残らない）
+  - `idle_checkpoint_stuck_by_a_feed_advance_resumes_after_reopening_the_file`（止まった file DB を開き直す。
+    一時 file は guard で消す）
+  - `idle_checkpoint_feed_advance_on_the_last_attempt_closes_the_run_and_returns_the_range`
+  - `idle_checkpoint_resume_yields_to_a_live_worker_lease`
+  - `idle_checkpoint_stale_error_stays_for_a_backward_head_and_tampered_checkpoints`（負試験。hook は panic せず、
+    失敗を記録して cycle の後で確かめる）
+  - `idle_checkpoint_closed_by_a_feed_advance_leaves_no_running_rows`（期限切れの checkpoint を閉じて前へ進む。
+    予約・running の行が残らない）
+  - `idle_checkpoint_closed_by_a_feed_advance_leaves_the_epoch_readable`（閉じた後の current epoch の readiness が
+    blocked にならない。Run の閉じ方を superseded に変えると、この試験が赤になる）
+  - Native（`electron/native/grimodex-node/src/lib.rs`）：`idle_checkpoint_feed_advance_race_keeps_the_workspace_ready`
+    （recovery の descriptor が作られず、lifecycle が Ready のままで、次の cycle が前へ進む）
+- 既存を維持：`idle_checkpoint_publish_rejects_epoch_rotation_and_feed_advance`、
+  `idle_checkpoint_epoch_rotation_requeues_and_next_cycle_finishes`、`publish_race_is_a_typed_durable_requeue_and_the_next_cycle_publishes`、
+  `a_wrapped_guard_error_on_the_last_attempt_is_not_a_contended_close`、
+  `a_last_attempt_guard_race_without_a_feed_advance_keeps_the_dead_letter_path`。
+- 変異で確かめる対象：A を外す、B を外す、A の閉じ方を supersede にする。各変異で、対応する試験が落ちることを見る。
+
+### 残る制限
+
+- この直しは、既に止まった DB を次の cycle で前へ進めるが、その時点で残っている recovery の descriptor は消さない。
+- 他 worker の lease が切れるまで、この作品の cycle は Idle のまま待つ（claim の既存の規則どおり）。
+- 閉じてから次の公開が成功するまで、cursor の last_error により readiness は blocked として読まれる（既存の retry と同じ）。
+- head が through と同じ（0 を含む）形の試験は、through=1 の fixture で代表させる。through=0 の専用の fixture は入れていない。
