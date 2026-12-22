@@ -7156,6 +7156,10 @@ mod unit_tests {
         include!("../event_existence_tests.rs");
     }
 
+    mod author_declaration_tests {
+        include!("../author_declaration_tests.rs");
+    }
+
     #[test]
     fn project_creation_reservations_count_and_release_without_run_id_leaks() {
         let project_id = format!("lifecycle-reservation-{}", Uuid::new_v4());

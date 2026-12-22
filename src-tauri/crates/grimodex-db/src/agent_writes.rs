@@ -24135,7 +24135,23 @@ pub(crate) mod tests {
         assert_eq!(event_title(&db, &event_id), Some("new".to_string()));
         assert_eq!(event_start(&db, &event_id), Some(200));
 
+        let edges = || {
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT base_version, result_version FROM undo_journal
+                     WHERE project_id=?1 AND entity_kind='event' AND entity_id=?2
+                     ORDER BY base_version",
+                )?;
+                let rows = stmt.query_map([&project_id, &event_id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+        };
+        assert_eq!(edges(), [(0, 1), (1, 2), (2, 3)]);
         agent_undo_journal_impl(&db, undo_payload(&project_id, &journal_id, "undo")).unwrap();
+        assert_eq!(edges(), [(0, 1), (1, 4), (4, 3)]);
         assert_eq!(event_title(&db, &event_id), Some("old".to_string()));
         assert_eq!(event_start(&db, &event_id), Some(100));
         assert_eq!(
@@ -24152,6 +24168,7 @@ pub(crate) mod tests {
             5,
             "redo must allocate another fresh version instead of restoring version 3"
         );
+        assert_eq!(edges(), [(0, 1), (1, 4), (4, 5)]);
 
         agent_undo_journal_impl(&db, undo_payload(&project_id, &journal_id, "undo")).unwrap();
         assert_eq!(event_title(&db, &event_id), Some("old".to_string()));

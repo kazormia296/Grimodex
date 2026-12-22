@@ -752,6 +752,30 @@ function readCalls(ws: Workspace): ReadCall[] {
       args: { projectId: ws.projectId, eventId: OWN_APPLIED_EVENT_ID },
     },
     {
+      name: "author declaration counts",
+      cmd: "author_declaration_summary",
+      args: { projectId: ws.projectId },
+      expectValue: {
+        notHandMade: 1,
+        undeterminable: 0,
+        notCounted: 0,
+        fieldsUndeterminable: 0,
+        matchedConfirmed: 0,
+        matchedNotConfirmed: 0,
+        candidatePending: 0,
+        notComparable: 0,
+        notComparableByReason: {
+          sceneNotInScope: 0,
+          runNotCompleted: 0,
+          sceneNotInSnapshot: 0,
+          bodyVersionMismatch: 0,
+          unknown: 0,
+          noBoundScene: 0,
+        },
+        declarationOnly: 0,
+      },
+    },
+    {
       // 構造の健全性の一覧（DR-M3-70）。作者本人の作品内の読み取り。制限中も開いた時と同じ値が返り、
       // 書込みは起きない。
       name: "structure health list",
@@ -1177,6 +1201,7 @@ describe("own-data-read through the real router, gate and Native", () => {
     const appData = newAppData();
     const first = await startMain(appData);
     const ws = await seedWorkspace(first);
+    await applyChronicleEvent(first, ws.path, ws.projectId);
     const baseline = new Map<string, unknown>();
     for (const call of readCalls(ws)) {
       baseline.set(
@@ -1234,6 +1259,14 @@ describe("own-data-read through the real router, gate and Native", () => {
     const appData = newAppData();
     const rig = await startMain(appData, { unavailable: true });
     expect(rig.gate.unavailable).toBe(true);
+    expect(
+      await rig.route("author_declaration_summary", {
+        projectId: "private-project-827",
+      }),
+    ).toStrictEqual({
+      ok: false,
+      error: `${MARKER} own-data-read: route author_declaration_summary is unavailable until the Native profile gate is ready`,
+    });
     for (const call of readCalls({
       path: "/none",
       projectId: "p",

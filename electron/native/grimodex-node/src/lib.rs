@@ -11255,6 +11255,19 @@ impl Backend {
     }
 
     #[napi]
+    pub async fn author_declaration_summary(&self, project_id: String) -> Result<String> {
+        use grimodex_db::narrative_extraction::author_declaration_summary::{summary, READ_FAILED};
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                Ok(serde_json::to_string(&summary(db, &project_id)?)?)
+            })
+        })
+        .await
+        .map_err(|_| Error::from_reason(READ_FAILED))
+    }
+
+    #[napi]
     pub async fn event_set_participants(&self, payload: serde_json::Value) -> Result<String> {
         let state = Arc::clone(&self.state);
         run_blocking(move || {

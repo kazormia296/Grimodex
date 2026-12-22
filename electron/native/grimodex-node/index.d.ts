@@ -416,6 +416,7 @@ export declare class Backend {
    * 読み取り取引の中で比べ、書き込みの経路を持たない。結果が無い時は null を返す。
    */
   chronicleEventRecordComparison(projectId: string, eventId: string): Promise<string>
+  authorDeclarationSummary(projectId: string): Promise<string>
   eventSetParticipants(payload: any): Promise<string>
   /**
    * Project Calendar create/update, single-row OCC (see `chronicle` module

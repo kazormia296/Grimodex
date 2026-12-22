@@ -3,6 +3,7 @@
 pub(crate) mod application_contributions;
 mod attention;
 pub mod author_declaration_reconcile;
+pub mod author_declaration_summary;
 mod bulk_approval;
 mod reapproval;
 mod redecidable_proposals;
