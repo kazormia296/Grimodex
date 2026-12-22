@@ -120,6 +120,7 @@ import {
   reviseCodexStructureProposal,
   reviseCodexStructureRelation,
   startCodexStructureExtraction,
+  swapCodexStructureRelationEndpoints,
 } from "./codexStructureExtractionApi";
 import {
   buildCodexEntityProposalSafetyFlags,
@@ -3124,6 +3125,221 @@ describe("already-satisfied Relation auto-decision queue", () => {
       .projection?.proposals.find((row) => row.proposalId === "ent-2");
     expect(entity?.revisionId).toBe("rev-e2b");
     expect(entity?.proposal.payload.binding.kind).toBe("bind-existing");
+  });
+
+  describe("判断を記録する編集キュー", () => {
+    type RelationFields = {
+      readonly directionality: "directed" | "symmetric";
+      readonly forwardLabel: string;
+      readonly inverseLabel: string;
+    };
+    const friend: RelationFields = {
+      directionality: "symmetric",
+      forwardLabel: "友人",
+      inverseLabel: "友人",
+    };
+    const comrade: RelationFields = {
+      directionality: "symmetric",
+      forwardLabel: "仲間",
+      inverseLabel: "仲間",
+    };
+    const mentor: RelationFields = {
+      directionality: "directed",
+      forwardLabel: "師匠",
+      inverseLabel: "弟子",
+    };
+
+    const relationRow = (proposalId: string) =>
+      useCodexStructureExtractionStore
+        .getState()
+        .projection!.relationProposals.find(
+          (row) => row.proposalId === proposalId,
+        )!;
+
+    /**
+     * 両端を既存の項目（ne-1 は entry-laika、ne-2 は entry-belka）に結び終えた状態で、確認中の関係
+     * rel-1（ne-1 → ne-2）を `relation` の内容に、登録済みの関係を `registered` の内容にする。
+     */
+    function seedBoundRelation(
+      relation: RelationFields,
+      registered: RelationFields & {
+        readonly fromCodexId: string;
+        readonly toCodexId: string;
+      },
+    ) {
+      seedBindingRematchProjection();
+      const store = useCodexStructureExtractionStore.getState();
+      const projection = store.projection!;
+      store.setProjection({
+        ...projection,
+        existingRelations: projection.existingRelations!.map((row) => ({
+          ...row,
+          ...registered,
+          semanticKey: buildCodexRelationSemanticKey({
+            projectId: projection.projectId,
+            relationType: row.relationType,
+            ...registered,
+          }),
+        })),
+      });
+      store.reviseRelationFields("rel-1", relation);
+      store.resolveBinding("ent-2", {
+        kind: "bind-existing",
+        entityRef: "K0002",
+      });
+      store.updateProposalStatus("ent-2", "approved");
+    }
+
+    it.each([
+      {
+        operation: "編集",
+        seed: () =>
+          seedBoundRelation(comrade, {
+            ...friend,
+            fromCodexId: "entry-laika",
+            toCodexId: "entry-belka",
+          }),
+        edit: () =>
+          reviseCodexStructureRelation({
+            proposalId: "rel-1",
+            patch: { forwardLabel: "友人", inverseLabel: "友人" },
+          }),
+      },
+      {
+        operation: "端点の入れ替え",
+        // 登録済みの関係は rel-1 と逆向き。
+        seed: () =>
+          seedBoundRelation(mentor, {
+            ...mentor,
+            fromCodexId: "entry-belka",
+            toCodexId: "entry-laika",
+          }),
+        edit: () =>
+          swapCodexStructureRelationEndpoints({ proposalId: "rel-1" }),
+      },
+    ])(
+      "関係の$operationで登録済みの関係に一致したら、編集後の revision に判断を記録し、次の編集も完了する",
+      async ({ seed, edit }) => {
+        seed();
+        expect(relationRow("rel-1").applicability).toBe("applicable");
+        appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-rel-2" });
+
+        await expect(edit()).resolves.toBeUndefined();
+
+        expect(appendDecisionMock).toHaveBeenCalledTimes(1);
+        expect(appendDecisionMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            proposalId: "rel-1",
+            revisionId: "rev-rel-2",
+            decision: "deferred",
+            decisionJson: {
+              reason: "already-satisfied",
+              existingRelationRef: "R0001",
+            },
+          }),
+        );
+        expect(relationRow("rel-1")).toMatchObject({
+          applicability: "already-satisfied",
+          revisionId: "rev-rel-2",
+        });
+
+        // 一致した関係は編集を受け付けないので、次の編集はその理由で完了する。
+        await expect(
+          reviseCodexStructureRelation({
+            proposalId: "rel-1",
+            patch: { forwardLabel: "仲間" },
+          }),
+        ).rejects.toThrow(/already-satisfied/);
+      },
+      // 編集が完了することを確かめる試験なので、時間切れを短くする。
+      2_000,
+    );
+
+    it.each([
+      {
+        trigger: "項目の結び付け",
+        relationId: "rel-1",
+        seed: () => seedBindingRematchProjection(),
+        run: () =>
+          resolveCodexStructureBinding({
+            proposalId: "ent-2",
+            resolution: { kind: "bind-existing", entityRef: "K0002" },
+          }),
+      },
+      {
+        trigger: "別の関係の編集",
+        relationId: "rel-2",
+        seed: () => {
+          seedBindingRematchProjection();
+          const beforeBinding = relationRow("rel-1");
+          seedBoundRelation(comrade, {
+            ...friend,
+            fromCodexId: "entry-laika",
+            toCodexId: "entry-belka",
+          });
+          // 画面の状態は変わるたびに全件を判定し直すので、結ぶ前に判定した行を直接置く。
+          useCodexStructureExtractionStore.setState(({ projection }) => ({
+            projection: {
+              ...projection!,
+              relationProposals: [
+                ...projection!.relationProposals,
+                {
+                  ...beforeBinding,
+                  proposalId: "rel-2",
+                  revisionId: "rev-other-1",
+                },
+              ],
+            },
+          }));
+        },
+        run: () =>
+          reviseCodexStructureRelation({
+            proposalId: "rel-1",
+            patch: { forwardLabel: "相棒" },
+          }),
+      },
+    ])(
+      "$triggerで登録済みの関係に一致した関係は、自分の編集キューで先の編集に続いて判断を記録する",
+      async ({ relationId, seed, run }) => {
+        seed();
+        let completeEdit!: (result: { revisionId: string }) => void;
+        appendRevisionMock
+          .mockReturnValueOnce(
+            new Promise((resolve) => {
+              completeEdit = resolve;
+            }),
+          )
+          .mockResolvedValueOnce({ revisionId: "rev-run" });
+        const editing = reviseCodexStructureRelation({
+          proposalId: relationId,
+          patch: { forwardLabel: "友人" },
+        });
+        await vi.waitFor(() => {
+          expect(appendRevisionMock).toHaveBeenCalledTimes(1);
+        });
+
+        const running = run();
+        await vi.waitFor(() => {
+          expect(relationRow(relationId).applicability).toBe(
+            "already-satisfied",
+          );
+        });
+        expect(appendDecisionMock).not.toHaveBeenCalled();
+
+        completeEdit({ revisionId: "rev-edited" });
+        await expect(editing).resolves.toBeUndefined();
+        await expect(running).resolves.toBeUndefined();
+
+        expect(appendDecisionMock).toHaveBeenCalledTimes(1);
+        expect(appendDecisionMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            proposalId: relationId,
+            revisionId: "rev-edited",
+            decision: "deferred",
+          }),
+        );
+      },
+    );
   });
 });
 
