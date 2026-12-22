@@ -1416,6 +1416,25 @@ describe("MP-5 UI question and answer wire", () => {
     ).toEqual({ ok: false, issue: "args" });
   });
 
+  it("rejects a scene-body question whose mode is not append or insert", () => {
+    const parse = (mode: string) =>
+      parseMastraAgentTurnQuestionPayload(
+        question({
+          toolName: "propose_scene_body",
+          args: { sceneId: "scene-1", text: "Proposal", mode },
+          authorization: {
+            capability: "cap-1",
+            executionId: "execution-1",
+            chatMessageId: "message-1",
+            mainOwnedProvenanceId: "provenance-1",
+          },
+        }),
+      );
+    expect(parse("replace")).toEqual({ ok: false, issue: "args" });
+    expect(parse("append").ok).toBe(true);
+    expect(parse("insert").ok).toBe(true);
+  });
+
   it("bounds the absolute deadline to the tool's approved wait", () => {
     expect(
       parseMastraAgentTurnQuestionPayload(
