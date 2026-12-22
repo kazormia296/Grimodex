@@ -148,7 +148,7 @@ pub fn evidence_from_links(
                 }
             }
             Some(Stage) => match outcome {
-                Some(Proposed | Pending) => evidence.has_unresolved_proposal = true,
+                Some(Proposed | Pending | Reverted) => evidence.has_unresolved_proposal = true,
                 Some(PendingApproval) => evidence.has_pending_approval = true,
                 Some(Applied) => evidence.has_applied_proposal = true,
                 Some(Rejected | Failed) => evidence.has_rejected_proposal = true,
@@ -187,7 +187,16 @@ pub fn is_valid_effect_outcome(effect: Option<&str>, outcome: Option<&str>) -> b
         ),
         Stage => matches!(
             outcome,
-            Some(Pending | PendingApproval | Proposed | Applied | Rejected | Failed | Unknown)
+            Some(
+                Pending
+                    | PendingApproval
+                    | Proposed
+                    | Applied
+                    | Reverted
+                    | Rejected
+                    | Failed
+                    | Unknown
+            )
         ),
     }
 }
