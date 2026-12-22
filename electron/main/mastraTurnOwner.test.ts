@@ -1227,6 +1227,171 @@ describe("start: the turn's route and result", () => {
   });
 });
 
+describe("監査の行の操作 ID", () => {
+  const rowsOf = (h: Harness): AiAuditEventInput[] =>
+    h.appended.flatMap((call) => call.events);
+  const operationsOf = (rows: readonly AiAuditEventInput[]) => [
+    ...new Set(rows.map((row) => row.operationId)),
+  ];
+
+  it("1 つの回で 2 回送っても、全部の行と送信の文脈の操作 ID は、その回の ID になる", async () => {
+    const h = harness({
+      responses: [
+        responseWith("tool_use", "Earlier answer.", ["get_scene"]),
+        RESPONSE as AgentWireResponse,
+      ],
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        input.onToolResult?.({
+          toolCallId: "call-1",
+          tokens: 1,
+          toolName: "get_scene",
+          summary: "get_scene result",
+        });
+        await sendPreparedRequest(input, request, 1);
+      },
+    });
+    const { context } = h.newContext();
+    completed(await h.owner.start(context, startRequest(TURN_A)));
+    const rows = rowsOf(h);
+    expect(rows).toHaveLength(10);
+    expect(operationsOf(rows)).toEqual([TURN_A]);
+    const contexts = h.sends.map(
+      (send) =>
+        send.args.auditContext as { operationId: string; executionId: string },
+    );
+    expect(contexts.map((sent) => sent.operationId)).toEqual([TURN_A, TURN_A]);
+    const executions = new Set(rows.map((row) => row.executionId));
+    expect(executions.size).toBe(2);
+    expect(executions.has(TURN_A)).toBe(false);
+    expect(new Set(contexts.map((sent) => sent.executionId))).toEqual(
+      executions,
+    );
+  });
+
+  it("同時に動く 2 つの回の行は、それぞれの回の ID を操作 ID に持つ", async () => {
+    const h = harness({ native: "hold" });
+    const { context } = h.newContext();
+    const ids = [TURN_A, uuid()];
+    const starts = ids.map((turnId, index) =>
+      h.owner.start(
+        context,
+        startRequest(turnId, { chatSessionId: `s${index}` }),
+      ),
+    );
+    await flush();
+    expect(h.nativeSends).toHaveLength(2);
+    h.nativeSends[1]!.resolve(JSON.stringify(RESPONSE));
+    await flush();
+    h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+    const results = (await Promise.all(starts)).map((value) =>
+      completed(value),
+    );
+    expect(results.map((result) => result.turnId)).toEqual(ids);
+    for (const result of results) {
+      const rows = rowsOf(h).filter(
+        (row) => row.executionId === result.executionId,
+      );
+      expect(rows).toHaveLength(5);
+      expect(operationsOf(rows)).toEqual([result.turnId]);
+    }
+    expect(rowsOf(h)).toHaveLength(10);
+  });
+
+  it.each<
+    [
+      string,
+      (h: Harness, c: ReturnType<Harness["newContext"]>) => Promise<void>,
+    ]
+  >([
+    [
+      "成功",
+      async (h, c) => {
+        const started = h.owner.start(c.context, startRequest(TURN_A));
+        await flush();
+        h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+        completed(await started);
+      },
+    ],
+    [
+      "provider の失敗",
+      async (h, c) => {
+        const started = h.owner.start(c.context, startRequest(TURN_A));
+        started.catch(() => undefined);
+        await flush();
+        h.nativeSends[0]!.reject(new Error("provider 500"));
+        await expect(started).rejects.toThrow("provider 500");
+      },
+    ],
+    [
+      "送信の前の停止",
+      async (h, c) => {
+        h.appendBehavior.hang = deferred<void>();
+        const started = h.owner.start(c.context, startRequest(TURN_A));
+        started.catch(() => undefined);
+        await flush();
+        h.owner.cancel(c.context, { turnId: TURN_A });
+        h.appendBehavior.hang.resolve();
+        await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
+        expect(h.sends).toHaveLength(0);
+      },
+    ],
+    [
+      "送信中の送り手の破棄",
+      async (h, c) => {
+        const started = h.owner.start(c.context, startRequest(TURN_A));
+        started.catch(() => undefined);
+        await flush();
+        c.sender.emit("destroyed");
+        await expect(started).rejects.toThrow(/ABORTED: sender-gone/);
+        await flush();
+        h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+        await flush();
+      },
+    ],
+  ])(
+    "終わり方が違っても、終端の行の操作 ID は、その回の ID になる（%s）",
+    async (_label, run) => {
+      const h = harness({ native: "hold" });
+      await run(h, h.newContext());
+      expect(h.terminalsOf()).toHaveLength(1);
+      expect(rowsOf(h).length).toBeGreaterThanOrEqual(3);
+      expect(operationsOf(rowsOf(h))).toEqual([TURN_A]);
+    },
+  );
+
+  it.each(["restricted", "sender-refused", "invalid", "busy"] as const)(
+    "受け付けなかった回は、監査の行を書かない（%s）",
+    async (reason) => {
+      const h = harness({ native: "hold" });
+      const c = h.newContext();
+      const base = startRequest(TURN_A);
+      let request = base;
+      let first: Promise<unknown> | null = null;
+      if (reason === "restricted") h.profile.restricted = true;
+      if (reason === "sender-refused") h.issued.delete(c.identity);
+      if (reason === "invalid")
+        request = { ...base, route: { ...base.route, model: null } };
+      if (reason === "busy") {
+        first = h.owner.start(c.context, base);
+        await flush();
+        request = startRequest(TURN_A, { chatSessionId: "other" });
+      }
+      const before = rowsOf(h).length;
+      expect(before).toBe(reason === "busy" ? 3 : 0);
+      expect(refusalReason(await h.owner.start(c.context, request))).toBe(
+        reason,
+      );
+      expect(rowsOf(h)).toHaveLength(before);
+      if (first) {
+        h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+        completed(await first);
+      }
+    },
+  );
+});
+
 describe("per-send payload finalization (R2-b1)", () => {
   it("sends one ordered send-accepted event per successful send", async () => {
     const h = harness({
