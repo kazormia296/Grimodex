@@ -62,14 +62,9 @@ import {
   writeInlineAiAcceptance,
 } from "./stagedProsePreview";
 import { dispatchAsOneUndoStep } from "./dispatchAsOneUndoStep";
-import {
-  isReorderActiveInEditor,
-  settleReorderForInlineAi,
-} from "../reorder/ReorderInteractionExtension";
-import {
-  getEditorDocumentKey,
-  getSplitSceneEditors,
-} from "./editorDocumentRegistry";
+import { settleReorderForInlineAi } from "../reorder/ReorderInteractionExtension";
+import { sameDocumentEditors } from "./editorDocumentRegistry";
+import { isReorderActiveInSameDocument } from "./sameDocumentReorder";
 import {
   markDriftedInlineAiText,
   notifyInlineAiDrift,
@@ -103,13 +98,6 @@ export interface ProvidedTextOptions {
   model?: string;
   isCurrent?: () => boolean;
   captureStagedBase?: (sessionId: string) => boolean;
-}
-
-/** 同じ本文を映す画面（分割の相手を含む）。自分の画面を先頭にする。 */
-function sameDocumentEditors(editor: Editor): Editor[] {
-  const key = getEditorDocumentKey(editor);
-  const peers = key ? getSplitSceneEditors(key) : [];
-  return [editor, ...peers.filter((peer) => peer !== editor)];
 }
 
 export interface InlineAiProjectionAuthority {
@@ -443,8 +431,7 @@ export function useInlineAiDiff(
         if (splitKey) gridBusy = gridBlocks(projection);
         if (gridBusy) return false;
         // 分割の準備や保存を待つ間に並べ替えが始まっていれば、この生成は始めない。
-        if (sameDocumentEditors(editor).some(isReorderActiveInEditor))
-          return false;
+        if (isReorderActiveInSameDocument(editor)) return false;
         lastCallRef.current = {
           command,
           context,
@@ -1041,8 +1028,7 @@ export function useInlineAiDiff(
       const start = () => {
         if (splitKey && !fromStaging) gridBusy = gridBlocks(projection);
         if (gridBusy) return false;
-        if (sameDocumentEditors(editor).some(isReorderActiveInEditor))
-          return false;
+        if (isReorderActiveInSameDocument(editor)) return false;
         const insertPos =
           (silent || opts.captureStagedBase) && !originalRange
             ? opts.appendAtEnd

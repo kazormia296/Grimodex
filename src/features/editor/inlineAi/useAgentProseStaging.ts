@@ -65,7 +65,9 @@ import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRe
 import {
   isSceneDisplayedInBothGroups,
   isSceneDisplayedInGroup,
+  sameDocumentEditors,
 } from "./editorDocumentRegistry";
+import { isReorderActiveInSameDocument } from "./sameDocumentReorder";
 import { useInlineAiStore } from "./inlineAiStore";
 import type {
   InlineAiProjectionAuthority,
@@ -498,28 +500,31 @@ export function useAgentProseStaging(
         if (state().pending === pending) clearPending();
       } else if (deferredByBeat) {
         if (!isBeatStreaming(editor)) retry();
-      } else if (
-        !started &&
-        isCurrent() &&
-        // 並べ替えの途中で始められなかった時は失敗として覚えない。覚えると、本文が
-        // 変わらない限り出し直されない（並べ替えが終わった次の変化で出し直す）。
-        !isReorderActiveInEditor(editor)
-      ) {
-        failedAttempt.current = {
-          editor,
-          pending,
-          doc: editor.state.doc,
-          unsaved: hasUnsaved(),
-        };
+      } else if (!started && isCurrent()) {
+        // 並べ替えの途中（分割の相手の画面を含む）で始められなかった時は失敗として覚えない。
+        // 覚えると、本文が変わらない限り出し直されない。並べ替えの終わりで試し直す。
+        if (isReorderActiveInSameDocument(editor)) {
+          wakeOnPeerReorder();
+        } else {
+          failedAttempt.current = {
+            editor,
+            pending,
+            doc: editor.state.doc,
+            unsaved: hasUnsaved(),
+          };
+        }
       }
     };
     const tryShow = (settled = false) => {
       if (attempting || cancelled) return;
       if (!isCurrent()) return hold?.release("scope-changed");
+      // 並べ替えの途中（分割の相手の画面を含む）は出さない。終わった次の変化で改めて試みる。
+      if (isReorderActiveInSameDocument(editor)) {
+        wakeOnPeerReorder();
+        return hold?.release("suppressed");
+      }
       if (
         useInlineAiStore.getState().status !== "idle" ||
-        // 並べ替えの途中は出さない。終わった次の変化で改めて試みる。
-        isReorderActiveInEditor(editor) ||
         (stagedProse &&
           (isBeatStreaming(editor) || (!isSplit && isEditorComposing(editor))))
       ) {
@@ -651,6 +656,17 @@ export function useAgentProseStaging(
     // 保存・transaction の処理中に、別の保存や差分を開始しない。
     const retry = (settled = false) => queueMicrotask(() => tryShow(settled));
     const onChange = () => retry();
+    // 相手の画面で並べ替えが途中の間は、その画面の変化（並べ替えの終わり）を受けて試し直す。
+    // こちらの画面には、相手の並べ替えの終わりで変化が来ないことがあるため。
+    const peerWakes = new Map<Editor, () => void>();
+    const wakeOnPeerReorder = () => {
+      for (const peer of sameDocumentEditors(editor)) {
+        if (peer === editor || peerWakes.has(peer)) continue;
+        if (!isReorderActiveInEditor(peer)) continue;
+        peer.on("transaction", onChange);
+        peerWakes.set(peer, () => peer.off("transaction", onChange));
+      }
+    };
     editor.on("transaction", onChange);
     const compositionTarget = stagedProse && !isSplit ? editor.view.dom : null;
     compositionTarget?.addEventListener("compositionend", onChange);
@@ -669,6 +685,8 @@ export function useAgentProseStaging(
       stop();
       unsubscribePriority();
       editor.off("transaction", onChange);
+      for (const off of peerWakes.values()) off();
+      peerWakes.clear();
       compositionTarget?.removeEventListener("compositionend", onChange);
       unsubscribeLease();
       unsubscribeDirty();

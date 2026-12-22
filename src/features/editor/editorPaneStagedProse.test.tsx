@@ -95,7 +95,10 @@ const harness = vi.hoisted(() => ({
 }));
 
 // 並べ替えの途中かどうかを試験から立てる。立てない時は実物の判定をそのまま使う。
-const reorderHarness = vi.hoisted(() => ({ active: false }));
+const reorderHarness = vi.hoisted(() => ({
+  active: false,
+  activeEditors: new Set<unknown>(),
+}));
 vi.mock(
   "@/features/editor/reorder/ReorderInteractionExtension",
   async (importOriginal) => {
@@ -107,7 +110,10 @@ vi.mock(
       ...actual,
       isReorderActiveInEditor: (
         editor: Parameters<typeof actual.isReorderActiveInEditor>[0],
-      ) => reorderHarness.active || actual.isReorderActiveInEditor(editor),
+      ) =>
+        reorderHarness.active ||
+        reorderHarness.activeEditors.has(editor) ||
+        actual.isReorderActiveInEditor(editor),
     };
   },
 );
@@ -2634,6 +2640,43 @@ describe("確定の後の取り消し", () => {
   describe("並べ替えの途中で届いた提案", () => {
     afterEach(() => {
       reorderHarness.active = false;
+      reorderHarness.activeEditors.clear();
+    });
+
+    it("分割の相手の画面だけが並べ替え中なら出さず、相手の並べ替えが終わった次の変化で出す", async () => {
+      // 相手の画面は、同じ場面を分割で映す別の編集画面として登録する。
+      const peer = new Editor({ extensions: [StarterKit] });
+      const key = encodeDocumentKey(documentKeyForEditor("scene", SCENE));
+      const unregister = registerEditorDocument(
+        peer,
+        () => key,
+        () => true,
+      );
+      reorderHarness.activeEditors.add(peer);
+      try {
+        render(<Workspace />);
+        await openScene(ORIGINAL, false);
+        expect(staging).toBe("proposed");
+        expect(bodyHasProposal()).toBe(false);
+
+        // 保留中の非同期の処理を流し切ってから、相手の画面だけで並べ替えを終える。
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        });
+        reorderHarness.activeEditors.delete(peer);
+        // 相手の画面の変化が来るまでは、こちらの画面から出し直さない。
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        });
+        expect(diff()).toBeNull();
+        act(() => {
+          peer.view.dispatch(peer.state.tr.setMeta("addToHistory", false));
+        });
+        await waitFor(() => expect(diff()).toBe(PROPOSAL));
+      } finally {
+        unregister();
+        peer.destroy();
+      }
     });
 
     it("並べ替えの途中では出さず、並べ替えが終わった次の変化で出す（本文の順は変わらない）", async () => {
