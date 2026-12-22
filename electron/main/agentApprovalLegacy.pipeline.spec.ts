@@ -647,6 +647,7 @@ async function openFixture() {
         "-e",
         `const { DatabaseSync } = require("node:sqlite");
          const db = new DatabaseSync(process.argv[1]);
+         db.exec("PRAGMA busy_timeout = 10000");
          const { changes } = db.prepare("UPDATE codex_entries SET context_mode = 'hidden' WHERE project_id = ? AND id = ?")
            .run(process.argv[2], process.argv[3]);
          db.close();
@@ -655,7 +656,7 @@ async function openFixture() {
         projectId,
         id,
       ],
-      { stdio: "inherit", timeout: waitMs },
+      { stdio: "inherit", timeout: 15_000 },
     );
   }
 
@@ -1091,6 +1092,7 @@ it("settles a pending approval without a grant across a workspace switch and reo
   expect(
     await fixture.invoke("open_workspace", { path: fixture.workspacePath }),
   ).toMatchObject({ ok: true });
+  await turn.expectClosed(approval, "suspended");
   await turn.expectInterrupted(
     approval.target.interactionId,
     "workspace_switched",
