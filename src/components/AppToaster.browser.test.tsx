@@ -96,8 +96,9 @@ function Phone({
 
 /**
  * トーストの出る動き（sonner の CSS transition）が終わるまで待つ。`data-mounted` は
- * 出きった合図なので、これと組にする。組にしないと、動きが始まる前の「実行中が 0 件」で
- * 通ってしまう。`expanded` のときは、展開の合図（`data-expanded`）も待つ。
+ * 出る動きの開始時に付く合図で、動きの終わりは示さない。そこで、まず `data-mounted` で
+ * 動きが始まったことを確かめ、そのあとで toaster の中の実行中のアニメーションが 0 件に
+ * なるのを待つ。`expanded` のときは、展開の合図（`data-expanded`）も待つ。
  */
 async function settle(expanded = false) {
   await act(async () => {});
@@ -110,11 +111,13 @@ async function settle(expanded = false) {
         if (expanded) {
           expect(el.getAttribute("data-expanded")).toBe("true");
         }
-        const running = el
-          .getAnimations({ subtree: true })
-          .filter((a) => a.playState === "running");
-        expect(running).toHaveLength(0);
       }
+      const toaster = document.querySelector("[data-sonner-toaster]");
+      expect(toaster).not.toBeNull();
+      const running = toaster!
+        .getAnimations({ subtree: true })
+        .filter((a) => a.playState === "running");
+      expect(running).toHaveLength(0);
     },
     { timeout: 3000 },
   );
@@ -270,17 +273,22 @@ describe("toast placement on the phone workspace (real Chromium)", () => {
     const wide = rectOf(document.querySelector("[data-sonner-toast]"), "wide");
     expect(wide.bottom).toBeGreaterThan(700);
     await page.viewport(360, 640);
-    // 幅を変えると、トーストは画面の上側へ移る。移った後の位置（上端が 120 未満）を待つ。
-    const phone = await waitFor(
+    // 幅を変えると、トーストは画面の上側へ移る。toaster の配置が top に替わるのを待ち、
+    // 出る動きが終わってから位置を測る（動きの途中の位置で通さないため）。
+    await waitFor(
       () => {
-        const box = rectOf(
-          document.querySelector("[data-sonner-toast]"),
-          "phone",
-        );
-        expect(box.top).toBeLessThan(120);
-        return box;
+        expect(
+          document
+            .querySelector("[data-sonner-toaster]")
+            ?.getAttribute("data-y-position"),
+        ).toBe("top");
       },
       { timeout: 3000 },
+    );
+    await settle();
+    const phone = rectOf(
+      document.querySelector("[data-sonner-toast]"),
+      "phone",
     );
     expect(phone.top).toBeLessThan(120);
   });

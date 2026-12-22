@@ -108,8 +108,8 @@ describe("local generation disclosure geometry", () => {
         );
         await act(async () => {});
         // 「全部見る」で伸びた吹き出しは、配置の計算が終わって画面の内へ置き直されるまで
-        // 画面の外に出たままのことがある。置き直した後の矩形が画面の内に収まるまで待ってから、
-        // 同じ検査をする。
+        // 画面の外に出たままのことがある。置き直した後の矩形が画面の内に収まり、吹き出しの
+        // 実行中のアニメーションが 0 件になるまで待ってから、同じ検査をする。
         await waitFor(
           () => {
             const rect = summary.getBoundingClientRect();
@@ -123,6 +123,10 @@ describe("local generation disclosure geometry", () => {
             expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
               window.innerWidth,
             );
+            const running = summary
+              .getAnimations({ subtree: true })
+              .filter((a) => a.playState === "running");
+            expect(running).toHaveLength(0);
           },
           { timeout: 2000 },
         );

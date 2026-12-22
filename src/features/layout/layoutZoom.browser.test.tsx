@@ -13,7 +13,6 @@
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, act, waitFor } from "@testing-library/react";
-import { DURATIONS } from "@/lib/animation";
 import type { PanelId } from "./panelIds";
 import { LayoutStoryPanelStub } from "./stories/LayoutStoryPanelStub";
 
@@ -405,7 +404,12 @@ describe("panel zoom geometry invariants (real Chromium)", () => {
     const cell = container.querySelector<HTMLElement>(
       '[data-zoom-cell="left"]',
     )!;
-    const maximizedAt = performance.now();
+    // 突入の前から対象セルの clip-path の変化を記録する（途中の inset を後で確かめるため）
+    const seen: string[] = [];
+    const observer = new MutationObserver(() => {
+      seen.push(cell.style.clipPath);
+    });
+    observer.observe(cell, { attributes: true, attributeFilter: ["style"] });
     maximize("scenes");
 
     // reveal 開始直後は対象セルに inline clip-path（First 矩形の inset）が乗る
@@ -414,27 +418,19 @@ describe("panel zoom geometry invariants (real Chromium)", () => {
 
     // 実際に進行する（開始値でスタックしない）。inset の 1値/4値構造
     // 不一致で文字列補間が discrete に落ちる回帰の gate。
-    // 開始値から途中の inset へ進むまで待つ。空に戻るのは動きの長さ（DURATIONS.slow）が
-    // 過ぎてから。それより前に空になったら、途中を通らずに終わったことになる。
-    await waitFor(
-      () => {
-        const clip = cell.style.clipPath;
-        if (clip === "") {
-          expect(performance.now() - maximizedAt).toBeGreaterThanOrEqual(
-            DURATIONS.slow * 1000,
-          );
-        } else {
-          expect(clip).toContain("inset(");
-          expect(clip).not.toBe(startClip);
-        }
-      },
-      { timeout: 2000 },
+    // 動きが終わる（inline clip-path が空になる）まで待ってから、途中に開始値と違う
+    // inset が通ったことを、突入の前から記録した変化で確かめる。
+    try {
+      // アニメ完了で inline clip-path は除去される（残留 clip の禁止）
+      await waitFor(() => expect(cell.style.clipPath).toBe(""), {
+        timeout: 2000,
+      });
+    } finally {
+      observer.disconnect();
+    }
+    expect(seen.some((c) => c.includes("inset(") && c !== startClip)).toBe(
+      true,
     );
-
-    // アニメ完了で inline clip-path は除去される（残留 clip の禁止）
-    await waitFor(() => expect(cell.style.clipPath).toBe(""), {
-      timeout: 2000,
-    });
 
     // 解除後も残留しない
     clearMaximize();
