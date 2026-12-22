@@ -27,7 +27,9 @@ use super::models::UndoCommitPayload;
 use super::nir_feed_canonical::{
     current_state, events_with_canonical_state, transitions_from_applied_states, FeedTransition,
 };
-use super::phase_operations::{collect_phase_snapshot, ensure_phase_id_available};
+use super::phase_operations::{
+    collect_phase_snapshot, ensure_definition_in_project, ensure_phase_id_available,
+};
 use super::phase_snapshots::{phase_snapshot_version, phase_version_in_project};
 use super::phase_undo::{
     reapply_detail_value_create_snapshot, reapply_phase_create_snapshot,
@@ -1549,6 +1551,12 @@ fn preflight_redo_entity(
                 "phase journal snapshot id mismatch"
             );
             let expected_version = phase_snapshot_version(entity)?;
+            for item in target["detailOverrides"].as_array().into_iter().flatten() {
+                let definition_id = item["definitionId"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("override missing definitionId"))?;
+                ensure_definition_in_project(conn, project_id, definition_id)?;
+            }
             match entity
                 .get("opKind")
                 .and_then(Value::as_str)

@@ -381,7 +381,7 @@ pub(crate) fn ensure_entry_in_project(
     Ok(())
 }
 
-fn ensure_definition_in_project(
+pub(super) fn ensure_definition_in_project(
     conn: &Connection,
     project_id: &str,
     definition_id: &str,

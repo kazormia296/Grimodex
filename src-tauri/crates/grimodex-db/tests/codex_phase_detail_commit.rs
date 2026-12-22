@@ -1443,6 +1443,133 @@ fn phase_summary_legacy_to_same_text_marked_undo_redo() -> anyhow::Result<()> {
     check_phase_summary_replay(Some("青"))
 }
 
+fn phase_delete_payload(
+    request: &str,
+    expected_version: i64,
+) -> grimodex_db::codex_writes::AgentCodexMutationPayload {
+    serde_json::from_value(json!({
+        "operation": "phase.delete",
+        "projectId": "project-1",
+        "requestId": request,
+        "sessionId": "sess-phase",
+        "eventUid": format!("{request}-event"),
+        "origin": "human",
+        "surface": "manual",
+        "phaseId": "phase-existing",
+        "expectedVersion": expected_version,
+    }))
+    .expect("phase.delete payload")
+}
+
+/// Redo は、詳細の定義が採用時と同じ作品にあることを、採用の時と同じく確かめる。
+#[test]
+fn phase_redo_requires_detail_definitions_in_the_project() -> anyhow::Result<()> {
+    let db = migrated_db();
+    let (commit, version) = patch_a_phase_by_commit_then_undo(&db, "definition", true);
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "INSERT INTO projects (id, title) VALUES ('project-other', 'Other');
+             UPDATE codex_detail_definitions SET project_id = 'project-other'
+              WHERE id = 'def-status';",
+        )?)
+    })?;
+    let err = narrative_extraction::narrative_extraction_redo_commit(
+        &db,
+        replay_payload(&commit, "redo"),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("not found in project"), "{err}");
+    assert_eq!(commit_status(&db, &commit), "undone");
+    let live: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT version FROM codex_entry_phases WHERE id = 'phase-existing'",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(live, version);
+    Ok(())
+}
+
+#[test]
+fn phase_create_redo_requires_detail_definitions_in_the_project() -> anyhow::Result<()> {
+    let db = migrated_db();
+    seed_definition(&db, "def-status", "状態");
+    db.execute(
+        "INSERT INTO codex_entries (id, project_id) VALUES ('entry-existing', 'project-1')",
+        &[],
+        "run",
+    )?;
+    let kind = "codex.phase.create";
+    let payload = json!({
+        "phaseId":"phase-existing", "entryId":"entry-existing", "label":"新",
+        "detailOverrides":[{ "definitionId":"def-status", "value":"新値" }]
+    });
+    let pairs = seed_approved_proposals(&db, "run-d", "set-d", &[(kind, payload.clone())]);
+    let applied = prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-d",
+            "digest-d",
+            "set-d",
+            "run-d",
+            vec![(pairs[0].0.clone(), pairs[0].1.clone(), kind.into(), payload)],
+            vec![],
+        ),
+    );
+    let commit = applied["commitId"].as_str().expect("commit id").to_owned();
+    // 定義が同じ作品にある間は、Redo が通る（拒否の理由が作品だけであること）。
+    narrative_extraction::narrative_extraction_undo_commit(&db, replay_payload(&commit, "undo-1"))?;
+    narrative_extraction::narrative_extraction_redo_commit(&db, replay_payload(&commit, "redo-1"))?;
+    assert_eq!(phase_rows(&db, "phase-existing"), 1);
+    narrative_extraction::narrative_extraction_undo_commit(&db, replay_payload(&commit, "undo-2"))?;
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "INSERT INTO projects (id, title) VALUES ('project-other', 'Other');
+             UPDATE codex_detail_definitions SET project_id = 'project-other'
+              WHERE id = 'def-status';",
+        )?)
+    })?;
+    let err = narrative_extraction::narrative_extraction_redo_commit(
+        &db,
+        replay_payload(&commit, "redo-2"),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("not found in project"), "{err}");
+    assert_eq!(phase_rows(&db, "phase-existing"), 0);
+    assert_eq!(commit_status(&db, &commit), "undone");
+    Ok(())
+}
+
+/// 作品の復元より古い採用の Redo は断り、何も変えない。
+#[test]
+fn redo_of_a_phase_commit_after_a_snapshot_restore_is_refused_and_changes_nothing(
+) -> anyhow::Result<()> {
+    for previous in [None, Some(marked_phase_summary("赤"))] {
+        let db = migrated_db();
+        let commit = apply_phase_summary(&db, previous.as_deref(), &marked_phase_summary("青"));
+        narrative_extraction::narrative_extraction_undo_commit(
+            &db,
+            replay_payload(&commit, "undo"),
+        )?;
+        let before = previous.is_some().then(|| phase_summary_and_version(&db));
+        snapshot_restore::restore_a_scene_after_snapshot(&db, "project-1", "sess-restore", "ph");
+        assert_superseded_by_restore(
+            narrative_extraction::narrative_extraction_redo_commit(
+                &db,
+                replay_payload(&commit, "redo"),
+            ),
+            "redo of a phase commit after the restore",
+        );
+        match before {
+            Some(before) => assert_eq!(phase_summary_and_version(&db), before),
+            None => assert_eq!(phase_rows(&db, "phase-existing"), 0),
+        }
+        assert_eq!(commit_status(&db, &commit), "undone");
+    }
+    Ok(())
+}
+
 /// Undo 後の版を控えた別の窓は、Redo と次の編集の後では、更新も削除もできない。
 #[test]
 fn phase_summary_redo_never_reuses_the_version_seen_after_undo() -> anyhow::Result<()> {
@@ -1459,24 +1586,13 @@ fn phase_summary_redo_never_reuses_the_version_seen_after_undo() -> anyhow::Resu
 
     let update = agent_codex_mutate_impl(&db, phase_update_payload("stale-update", stale));
     assert!(update.is_err(), "a stale window must not update the phase");
-    let delete = agent_codex_mutate_impl(
-        &db,
-        serde_json::from_value(json!({
-            "operation": "phase.delete",
-            "projectId": "project-1",
-            "requestId": "stale-delete",
-            "sessionId": "sess-phase",
-            "eventUid": "stale-delete-event",
-            "origin": "human",
-            "surface": "manual",
-            "phaseId": "phase-existing",
-            "expectedVersion": stale,
-        }))?,
-    );
+    let delete = agent_codex_mutate_impl(&db, phase_delete_payload("stale-delete", stale));
     assert!(delete.is_err(), "a stale window must not delete the phase");
     assert_eq!(phase_summary_and_version(&db), live);
-    // 今の版なら同じ形の更新が通る（拒否の理由が版だけであること）。
+    // 今の版なら同じ形の更新と削除が通る（拒否の理由が版だけであること）。
     agent_codex_mutate_impl(&db, phase_update_payload("current-update", live.1))?;
+    agent_codex_mutate_impl(&db, phase_delete_payload("current-delete", live.1 + 1))?;
+    assert_eq!(phase_rows(&db, "phase-existing"), 0);
     Ok(())
 }
 
