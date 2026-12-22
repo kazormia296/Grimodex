@@ -1,7 +1,7 @@
 import type { JSONContent } from "@tiptap/core";
 
 export interface SceneBodyRow {
-  kind: "same" | "mineOnly" | "savedOnly" | "both" | "added" | "removed";
+  kind: "same" | "mineOnly" | "savedOnly" | "both";
   base: JSONContent | null;
   mine: JSONContent | null;
   saved: JSONContent | null;
@@ -22,16 +22,16 @@ function sortedObject(_key: string, value: unknown): unknown {
   );
 }
 
-function blocks(json: string): Block[] {
+function blocks(json: string): Block[] | null {
   try {
     const doc: JSONContent = JSON.parse(json);
-    if (!Array.isArray(doc?.content)) return [];
+    if (!Array.isArray(doc?.content)) return null;
     return doc.content.map((node) => ({
       node,
       key: JSON.stringify(node, sortedObject),
     }));
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -103,9 +103,8 @@ function classify(
 ): SceneBodyRow["kind"] {
   if (mine?.key === saved?.key) return "same";
   if (unknownBase) return "both";
-  if (!base) return mine && saved ? "both" : "added";
-  if (mine?.key === base.key) return saved ? "savedOnly" : "removed";
-  if (saved?.key === base.key) return mine ? "mineOnly" : "removed";
+  if (mine?.key === base?.key) return "savedOnly";
+  if (saved?.key === base?.key) return "mineOnly";
   return "both";
 }
 
@@ -114,25 +113,25 @@ export function reconcileSceneBody(
   mine: string,
   saved: string,
 ): SceneBodyRow[] {
+  const original = base === null ? null : blocks(base);
   const rows: SceneBodyRow[] = [];
   function append(b: Block | null, m: Block | null, s: Block | null) {
     if (!m && !s) return;
     rows.push({
-      kind: classify(b, m, s, base === null),
+      kind: classify(b, m, s, original === null),
       base: b?.node ?? null,
       mine: m?.node ?? null,
       saved: s?.node ?? null,
     });
   }
 
-  const local = blocks(mine);
-  const stored = blocks(saved);
-  if (base === null) {
+  const local = blocks(mine) ?? [];
+  const stored = blocks(saved) ?? [];
+  if (original === null) {
     for (const [m, s] of align(local, stored)) append(null, m, s);
     return rows;
   }
 
-  const original = blocks(base);
   const left = align(original, local);
   const right = align(original, stored);
   let i = 0;

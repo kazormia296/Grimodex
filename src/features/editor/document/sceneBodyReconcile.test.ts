@@ -45,35 +45,45 @@ describe("reconcileSceneBody", () => {
     },
   );
 
-  it("途中の追加・削除で後続の一致や別の変更をずらさない", () => {
+  it.each([
+    ["追加", "mineOnly", doc(), doc(a), doc()],
+    ["追加", "savedOnly", doc(), doc(), doc(a)],
+    ["削除", "mineOnly", doc(a), doc(), doc(a)],
+    ["削除", "savedOnly", doc(a), doc(a), doc()],
+  ])("片側だけの区切りの%sを %s にする", (_, kind, base, mine, saved) => {
+    const rows = reconcileSceneBody(base, mine, saved);
+    expect(rows.map((row) => row.kind)).toEqual([kind]);
+  });
+
+  it("この画面の追加と保存側の削除を区別し、後続の一致をずらさない", () => {
     expect(
       reconcileSceneBody(doc(a, b, c), doc(a, x, b, c), doc(a, c)),
     ).toEqual([
       { kind: "same", base: a, mine: a, saved: a },
-      { kind: "added", base: null, mine: x, saved: null },
-      { kind: "removed", base: b, mine: b, saved: null },
+      { kind: "mineOnly", base: null, mine: x, saved: null },
+      { kind: "savedOnly", base: b, mine: b, saved: null },
       { kind: "same", base: c, mine: c, saved: c },
     ]);
   });
 
-  it("先頭の一致候補より長い共通部分列を優先する", () => {
+  it("長い共通部分列を優先し、この画面での移動の両端を mineOnly にする", () => {
     const body = doc(a, b, c);
     expect(reconcileSceneBody(body, doc(c, a, b), body)).toEqual([
-      { kind: "added", base: null, mine: c, saved: null },
+      { kind: "mineOnly", base: null, mine: c, saved: null },
       { kind: "same", base: a, mine: a, saved: a },
       { kind: "same", base: b, mine: b, saved: b },
-      { kind: "removed", base: c, mine: null, saved: c },
+      { kind: "mineOnly", base: c, mine: null, saved: c },
     ]);
   });
 
-  it("同じ隙間では先頭から対にして余りを追加・削除にする", () => {
+  it("同じ隙間では先頭から対にして余りを変更した側で分類する", () => {
     expect(
       reconcileSceneBody(doc(a, b, c), doc(x, c), doc(a, b, c, y)),
     ).toEqual([
       { kind: "mineOnly", base: a, mine: x, saved: a },
-      { kind: "removed", base: b, mine: null, saved: b },
+      { kind: "mineOnly", base: b, mine: null, saved: b },
       { kind: "same", base: c, mine: c, saved: c },
-      { kind: "added", base: null, mine: null, saved: y },
+      { kind: "savedOnly", base: null, mine: null, saved: y },
     ]);
   });
 
@@ -100,14 +110,25 @@ describe("reconcileSceneBody", () => {
     ]);
   });
 
+  it.each(["{", '{"type":"doc","content":{}}'])(
+    "読めない基点 %s は基点不明と同じく一致だけを same にする",
+    (invalid) => {
+      const mine = doc(a, b, c);
+      const saved = doc(x, a, y, c);
+      expect(reconcileSceneBody(invalid, mine, saved)).toEqual(
+        reconcileSceneBody(null, mine, saved),
+      );
+    },
+  );
+
   it.each(["{", "null", "{}", '{"type":"doc","content":{}}'])(
-    "読めない列 %s は空として扱い、基点不明とは区別する",
+    "読めない本文 %s は基点なら不明、この画面と保存側なら空として扱う",
     (invalid) => {
       expect(reconcileSceneBody(invalid, doc(a), invalid)).toEqual([
-        { kind: "added", base: null, mine: a, saved: null },
+        { kind: "both", base: null, mine: a, saved: null },
       ]);
       expect(reconcileSceneBody(doc(a), invalid, doc(a))).toEqual([
-        { kind: "removed", base: a, mine: null, saved: a },
+        { kind: "mineOnly", base: a, mine: null, saved: a },
       ]);
     },
   );
