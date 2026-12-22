@@ -2734,7 +2734,7 @@
       "manual": "手動のみ",
       "manualDesc": "Spotlight / Codex スコープで明示選択した時のみ注入",
       "hidden": "AI から除外",
-      "hiddenDesc": "AI コンテキストに一切注入しない"
+      "hiddenDesc": "この項目そのものは AI コンテキストに入れません。それまでの会話に出た内容は、残って AI に渡ることがあります。"
     },
     "readings": {
       "label": "読み（ふりがな）",
