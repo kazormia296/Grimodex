@@ -1,17 +1,17 @@
 use super::*;
 use crate::narrative_extraction::author_declaration_summary::{read_only, READ_FAILED};
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default, Debug)]
 struct Trace {
-    writes: usize,
+    writes: Vec<&'static str>,
     settings: usize,
     transactions: Vec<String>,
     denied: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Fault {
     None,
     Read(&'static str, &'static str),
@@ -36,8 +36,14 @@ fn observe(db: &Database, fault: Fault) -> anyhow::Result<Arc<Mutex<Trace>>> {
                     matches!(fault, Fault::Restore) && seen.settings == 2
                 }
                 AuthAction::Transaction { operation } => {
-                    let name = format!("{operation:?}");
-                    let deny = matches!(fault,Fault::End(end) if end==name);
+                    // rusqlite 0.41.1 はこの読み取り取引の COMMIT を Unknown と通知する。
+                    let name = match operation {
+                        TransactionOperation::Unknown if seen.transactions == ["Begin"] => {
+                            "Commit".to_owned()
+                        }
+                        _ => format!("{operation:?}"),
+                    };
+                    let deny = matches!(fault, Fault::End(end) if end == name);
                     seen.transactions.push(name);
                     deny
                 }
@@ -46,8 +52,22 @@ fn observe(db: &Database, fault: Fault) -> anyhow::Result<Arc<Mutex<Trace>>> {
                     column_name,
                 } => matches!(fault,Fault::Read(t,c) if t==table_name && c==column_name),
                 AuthAction::Select | AuthAction::Recursive | AuthAction::Function { .. } => false,
+                AuthAction::Update {
+                    table_name,
+                    column_name,
+                } => {
+                    seen.writes
+                        .push(match (table_name, column_name, ctx.accessor) {
+                            ("events", "title", None) => "events.title",
+                            ("grimodex_write_clock", "seq", Some("grimodex_clock_events_au")) => {
+                                "grimodex_clock_events_au: grimodex_write_clock.seq"
+                            }
+                            _ => "other update",
+                        });
+                    false
+                }
                 _ => {
-                    seen.writes += 1;
+                    seen.writes.push("other action");
                     false
                 }
             };
@@ -121,8 +141,12 @@ fn one_read_transaction_and_no_write_attempts() -> anyhow::Result<()> {
         );
         detach(&db)?;
         let trace = trace.lock().unwrap();
-        assert_eq!(trace.writes, 0);
-        assert_eq!(trace.transactions, ["Begin", "Commit"]);
+        assert!(trace.writes.is_empty(), "{trace:?}");
+        assert_eq!(
+            trace.transactions,
+            ["Begin", "Commit"],
+            "query_only={original}"
+        );
         assert_eq!(trace.settings, 2);
         assert_eq!(before, fingerprint(&db)?);
         next_operation(&db, original)?;
@@ -147,7 +171,14 @@ fn query_only_refuses_an_update_of_an_existing_row() -> anyhow::Result<()> {
     );
     detach(&db)?;
     let trace = trace.lock().unwrap();
-    assert_eq!(trace.writes, 1);
+    // PROBE は 1 文だが、authorizer にはそのトリガー内の時計の更新も届く。
+    assert_eq!(
+        trace.writes,
+        [
+            "events.title",
+            "grimodex_clock_events_au: grimodex_write_clock.seq"
+        ]
+    );
     assert_eq!(trace.transactions, ["Begin", "Rollback"]);
     assert_eq!(before, fingerprint(&db)?);
     next_operation(&db, false)
@@ -174,7 +205,7 @@ fn prepare_errors_are_fixed_and_original_settings_survive() -> anyhow::Result<()
             detach(&db)?;
             let trace = trace.lock().unwrap();
             assert_eq!(trace.denied, 1);
-            assert_eq!(trace.writes, 0);
+            assert!(trace.writes.is_empty(), "{trace:?}");
             assert_eq!(trace.transactions, ["Begin", "Rollback"]);
             assert_eq!(trace.settings, 2);
             assert_eq!(before, fingerprint(&db)?);
@@ -194,11 +225,20 @@ fn a_failed_transaction_end_or_setting_restore_quarantines_the_connection() -> a
         } else {
             summary(&db, PROJECT)
         };
-        assert_eq!(result.unwrap_err().to_string(), READ_FAILED);
-        assert!(db.with_conn(|_| Ok(())).is_err());
+        assert_eq!(
+            result.err().map(|e| e.to_string()).as_deref(),
+            Some(READ_FAILED),
+            "{fault:?}: 読み取りの失敗"
+        );
+        assert!(db.with_conn(|_| Ok(())).is_err(), "{fault:?}: 接続の隔離");
         let trace = trace.lock().unwrap();
-        assert!(trace.denied > 0);
-        assert_eq!(trace.writes, 0);
+        assert!(trace.denied > 0, "{fault:?}: 拒否");
+        if matches!(fault, Fault::End("Commit")) {
+            let (cleanup, attempt) = trace.transactions.split_last().unwrap();
+            assert_eq!(attempt, ["Begin", "Commit"], "{fault:?}: 取引の終了試行");
+            assert_eq!(cleanup, "Rollback", "{fault:?}: 拒否後の処理");
+        }
+        assert!(trace.writes.is_empty(), "{trace:?}");
     }
     Ok(())
 }
