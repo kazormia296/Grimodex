@@ -271,4 +271,10 @@ U3 の文言に無い実装上の調整は二つ。D21（既存の drift 試験�
 - **agent の op の入口で `done` を拒否済み**（`session_work/command.rs` の `SetTaskStatusAgent` の枝、2026-12-22、Opus・high の点検の P2-3）。AI の経路は、TS の写像（D8b）と Rust の入口の二重の守りになる。内部の `agent_set_task_status` は `done` を受け付ける（作者の完了の経路を作る段で扱う。内部関数が `done` を受ける試験の一覧：`session_work/store_tests.rs` の `session_tasks_agent_done_for_no_write_and_confirmed_write`、`agent_cannot_remove_a_condition_or_cancel_restricted_tasks`、`author_can_move_a_finished_task_into_a_full_active_plan`、`only_main_completes_review_after_all_proposals_are_resolved`、`pending_mutation_blocks_completion_and_finished_tasks_reject_new_links`、`plans_close_automatically_and_authors_can_reopen_or_move_finished_tasks`、`session_tasks_reopen_conflicts_on_stale_task_or_plan_version`、`read_and_non_tool_links_share_a_cap_and_do_not_affect_completion_or_versions`、`unknown_stored_effects_and_outcomes_block_agent_completion`、`write_success_requires_a_receipt_for_the_current_task`、`completion_link_cap_blocks_agent_and_main_but_allows_authors`、`scene_body.rs:2919`）。
 - **必須条件（作者の完了の経路を作る段）**：(a) agent の op の `done` の拒否を、内部の関数でも拒否に変え、上の試験を作者の経路の試験へ書き換える。(b) **review から main が自動で `done` にする経路（`write.rs` の 341〜365 行、`links.rs` の 222〜240 行、`scene_body.rs` の 1244〜1249 行）を、作者が押せる状態に変える**（Rust の rules と試験を合わせる）。作品の設定「AI の本文提案を自動で受け入れる」（既定は無効）を有効にした作品では、今は手順の作者の操作なしに完了になる。これは問514 の答え（完了は作者が押す）と合わない。
 - **旗を開ける前の必須条件**：上の (b) と同じ内容（review から main が自動で `done` にする経路を、作者が押せる状態に変える）。旗を開ける前に、この経路が残っていないことを試験で確かめる。
+- **旗を開ける前の必須条件（① の最終の点検からの追加、2026-12-22）**：どれも、計画の道具を製品につなぐ前に、直しと試験で済ませる。
+  - 結び付ける提案が、手順と同じ作品・会話の物であることを、link の登録と本文側の逆引きの両方で確かめる。main が `stagingId` を発行する時に作品・会話を結び付ける形を起案する。新しい保存が要る場合は、保存の範囲の拡大に当たるかを先に判定する。`source_session_id` は本文の記録のセッションなので、会話の ID の代わりにしない。
+  - 取り消した提案と同じ手順で別の提案を反映した後の、取り消した提案の扱い（もう一度反映できるようにするか、置き換え済みとして一覧から外すか）を決め、提案の状態と link を同じ取引でそろえる。
+  - 場面の削除・復元で提案の行が無くなった時に、その提案の link を解決済みにする。
+  - 互換用の Tauri の入口は、`stagingId` を Rust で採番し、呼出し側の値を受け取らない。
+  - Electron main が提案の要求を拒む時は、N-API の引数に呼出し側の `stagingId` を残さない。
 - 試したこと（12-22）：Rust 側で agent の `done` を `review` に写すと、上の一覧のうち 12 件が赤になった（`cargo test -p grimodex-db session_work`、rc=101）。採らず、入口の拒否だけにした。
