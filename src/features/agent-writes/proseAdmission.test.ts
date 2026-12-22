@@ -1036,6 +1036,72 @@ describe("prose decisions", () => {
     },
   );
 
+  it.each(["claimed", "unclaimed"] as const)(
+    "does not return a row finished during unbind to the first direct admission (%s)",
+    (kind) => {
+      let current: ProseOwner | null = owner;
+      const queue = createProseAdmission(() => current);
+      const first = queue.admit(owner, "s", "1")!;
+      const claim =
+        kind === "claimed" ? queue.claimAuto(first, auto)! : undefined;
+      const stale = claim?.wait ?? first;
+      const other = queue.admit(owner, "s", "2")!;
+      current = null;
+      if (claim) expect(queue.settleAuto(claim, "finished")).toBe(true);
+      else expect(queue.finish(owner, "s", "1")).toBe(true);
+      current = owner;
+      // 復帰後の最初の呼び出しは admit。終了した待ちは、占有の有無によらず返さない。
+      const fresh = queue.admit(owner, "s", "1")!;
+      expect({
+        reused: fresh === stale,
+        newer: fresh.attempt > stale.attempt,
+      }).toEqual({ reused: false, newer: true });
+      expect(queue.decide(stale, auto)).toBeUndefined();
+      expect(queue.claimAuto(stale, auto)).toBeUndefined();
+      if (claim) expect(queue.settleAuto(claim, "unapplied")).toBe(false);
+      expect(queue.decisionMarks(owner, "s", "1")).toEqual(noDecisionMarks);
+      expect(queue.select((wait) => wait.stagingId === "1")).toBe(fresh);
+      expect(queue.decide(fresh, auto)).toBe("auto");
+      expect(queue.select((wait) => wait === other)).toBe(other);
+    },
+  );
+
+  it.each(["claimed", "unclaimed"] as const)(
+    "does not admit a row finished during unbind to a read that began before it (%s)",
+    (kind) => {
+      let current: ProseOwner | null = owner;
+      const queue = createProseAdmission(() => current);
+      const first = queue.admit(owner, "s", "1")!;
+      const claim =
+        kind === "claimed" ? queue.claimAuto(first, auto)! : undefined;
+      const stale = claim?.wait ?? first;
+      const other = queue.admit(owner, "s", "2")!;
+      const read = queue.beginRead(owner, projectRange)!;
+      current = null;
+      if (claim) expect(queue.settleAuto(claim, "finished")).toBe(true);
+      else expect(queue.finish(owner, "s", "1")).toBe(true);
+      current = owner;
+      // 読取は終了より前に始まっている。復帰後の最初の呼び出しは completeRead。
+      // 同じ配送のほかの行は、既存の待ちを返す。
+      const admitted = queue.completeRead(read, projectRange, [
+        rowRange("s", "1"),
+        rowRange("s", "2"),
+      ])!;
+      expect(admitted).toHaveLength(1);
+      expect(admitted[0]).toBe(other);
+      expect(queue.select((wait) => wait.stagingId === "1")).toBeUndefined();
+      expect(queue.decide(stale, auto)).toBeUndefined();
+      expect(queue.claimAuto(stale, auto)).toBeUndefined();
+      const direct = queue.admit(owner, "s", "1")!;
+      expect({
+        reused: direct === stale,
+        newer: direct.attempt > stale.attempt,
+      }).toEqual({ reused: false, newer: true });
+      expect(queue.decide(direct, auto)).toBe("auto");
+      expect(queue.unresolvedReads()).toBe(0);
+    },
+  );
+
   it("invalidates an open attempt when its row is finished elsewhere", () => {
     const queue = createProseAdmission(() => owner);
     const claim = queue.claimAuto(queue.admit(owner, "s", "1")!, auto)!;
