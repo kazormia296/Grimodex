@@ -62,7 +62,12 @@ import {
   writeInlineAiAcceptance,
 } from "./stagedProsePreview";
 import { dispatchAsOneUndoStep } from "./dispatchAsOneUndoStep";
-import { rangeHoldsText, stopInlineAiAfterDrift } from "./inlineAiDrift";
+import {
+  markDriftedInlineAiText,
+  notifyInlineAiDrift,
+  rangeHoldsText,
+  stopInlineAiAfterDrift,
+} from "./inlineAiDrift";
 
 const SAVE_TIMEOUT_MS = 10_000;
 type SplitPriority = {
@@ -143,11 +148,16 @@ function isSessionOwnedByEditor(
  * meaningful and must not be applied to the new document; the canonical load
  * will replace that document instead. `inlineAiRollback` is consumed by the
  * editor update policy so cleanup never becomes a persisted body edit.
+ *
+ * When the range no longer holds the generated text, nothing is deleted and the
+ * remaining text is marked instead. `options.leaving` (the pane is going away)
+ * suppresses the notice.
  */
 export function rollbackInlineAiSession(
   editor: Editor | null,
   projection: InlineAiProjectionAuthority | undefined,
   expectedSessionId?: string | null,
+  options?: { leaving?: boolean; traceId?: string | null },
 ): boolean {
   if (!editor) return false;
   const state = useInlineAiStore.getState();
@@ -160,9 +170,16 @@ export function rollbackInlineAiSession(
   }
 
   const generatedRange = state.generatedRange;
+  const drifted =
+    generatedRange != null &&
+    generatedRange.from < generatedRange.to &&
+    !editor.isDestroyed &&
+    isEditorViewReady(editor) &&
+    !rangeHoldsText(editor, generatedRange, state.generatedText);
   const canDeletePreview =
     generatedRange != null &&
     generatedRange.from < generatedRange.to &&
+    !drifted &&
     !editor.isDestroyed &&
     isEditorViewReady(editor) &&
     isProjectionCurrent(projection, state.projectionKey) &&
@@ -179,11 +196,13 @@ export function rollbackInlineAiSession(
       .setMeta("inlineAiRollback", true)
       .setMeta("preventUpdate", true)
       .setMeta("addToHistory", false);
+    let restoredStaged = false;
     if (staged) {
       transaction.setMeta(STAGED_PROSE_PREVIEW, true);
       if (isProjectionCurrent(projection, state.projectionKey)) {
         if (transaction.doc.eq(staged.doc)) {
           for (const step of staged.inverse) transaction.step(step);
+          restoredStaged = true;
         } else if (canDeletePreview) {
           transaction.delete(generatedRange.from, generatedRange.to);
         }
@@ -191,7 +210,28 @@ export function rollbackInlineAiSession(
     } else if (canDeletePreview) {
       transaction.delete(generatedRange!.from, generatedRange!.to);
     }
+    // A drifted range is never deleted, so this transaction has no steps yet and
+    // the marks below are positioned on the current document. They ride in the
+    // same transaction as `preventUpdate`, which the projection guard admits
+    // even while writes are restricted.
+    if (
+      drifted &&
+      !restoredStaged &&
+      !transaction.docChanged &&
+      generatedRange &&
+      isProjectionCurrent(projection, state.projectionKey)
+    ) {
+      markDriftedInlineAiText(transaction, {
+        generatedText: state.generatedText,
+        staleRange: generatedRange,
+        model: state.model ?? DEFAULT_MODEL,
+        traceId: options?.traceId ?? null,
+      });
+    }
     editor.view.dispatch(transaction);
+    if (drifted && !restoredStaged && !options?.leaving) {
+      notifyInlineAiDrift(state.mode);
+    }
   } catch {
     // The editor may be destroyed between the readiness check and dispatch.
     // The store reset is still the safe outcome; never rethrow during cleanup.
@@ -300,7 +340,9 @@ export function useInlineAiDiff(
 
   const rollback = useCallback(
     (expectedSessionId?: string | null) =>
-      rollbackInlineAiSession(editor, projection, expectedSessionId),
+      rollbackInlineAiSession(editor, projection, expectedSessionId, {
+        traceId: lastCallRef.current?.traceId ?? null,
+      }),
     [editor, projection],
   );
 
@@ -776,6 +818,7 @@ export function useInlineAiDiff(
             generatedText,
             model: resolvedModel,
             traceId,
+            staleRange: generatedRange,
           });
         }
       }
@@ -827,6 +870,7 @@ export function useInlineAiDiff(
           generatedText,
           model: model ?? DEFAULT_MODEL,
           traceId: lastCallRef.current?.traceId ?? null,
+          staleRange: generatedRange,
         });
       } else if (from < to) {
         editor

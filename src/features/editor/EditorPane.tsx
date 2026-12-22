@@ -729,7 +729,9 @@ export function EditorPane({
 
     const ai = useInlineAiStore.getState();
     if (ai.activeEditor === editor && ai.status !== "idle") {
-      rollbackInlineAiSession(editor, inlineAiProjection, ai.sessionId);
+      rollbackInlineAiSession(editor, inlineAiProjection, ai.sessionId, {
+        leaving: projectionChanged,
+      });
     }
     setAbInline(null);
     setPaletteOpen(false);
@@ -851,7 +853,9 @@ export function EditorPane({
     return () => {
       const ai = useInlineAiStore.getState();
       if (ai.status !== "idle" && ai.activeEditor === editor) {
-        rollbackInlineAiSession(editor, inlineAiProjection, ai.sessionId);
+        rollbackInlineAiSession(editor, inlineAiProjection, ai.sessionId, {
+          leaving: true,
+        });
       }
     };
     // nodeId も依存に含める: EditorPane は activeTabId 変更で remount せず同じ
