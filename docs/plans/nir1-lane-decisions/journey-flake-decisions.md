@@ -793,21 +793,28 @@ DR-JF-14 の判断 4 は、10 秒で閉じない別窓を残して切替へ進�
 
 ### 判断
 
-1. 再開の側（A）。同じ epoch・Run が pending／running・idle checkpoint・head が through より**大きい**・checkpoint の
-   検証（task の種類、task input の digest、Run の metadata）が通り、他 worker の有効な lease が無い、の時だけ、
+1. 再開の側（A）。同じ epoch・Run が pending／running・idle checkpoint・幅 0・head が through より**大きい**・checkpoint の
+   検証（task の種類、task input の digest、Run の metadata）が通り、Task が閉じられる状態（判断 2）、の時だけ、
    同じ tx で次を行う。Run を `failed`（terminal_reason_code は `NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED`）にし、
-   Attempt と Task を failed にし、cursor の last_error に閉じた理由の文を入れ、予約を `release_cursor_reservation_in_tx`
-   で ack せずに返し、`create_and_claim_batch_in_tx` で通常の範囲の予約へ進む。閉じ方は、基点の非 idle の contended 閉じ
-   （`requeue_after_failure`）と、既存の「中断されて retry を使い切った Task」の再開の枝と同じ形にする。
+   running の Attempt は failed（PUBLISH_CONTENDED、terminal、next_attempt_at NULL）に 1 回だけ閉じ、既に failed の Attempt の
+   履歴は書き換えない。Task は failed にし、cursor の last_error に閉じた理由の文を入れ、予約を `release_cursor_reservation_in_tx`
+   で ack せずに返し、`create_and_claim_batch_in_tx` で通常の範囲の予約へ進む。この判定は、使い切った Task（3 回目の claim の後に
+   worker が落ちた形）と、期限切れの Attempt の汎用の閉じ（再試行予定を付ける）より**先**に行う。使い切った Task でも A の条件が
+   成り立てば 4 回目は claim せず、この閉じ方で通常の批へ進む。閉じ方は、基点の非 idle の contended 閉じ（`requeue_after_failure`）
+   と同じ形にする。
    - `supersede_run_in_tx` は使わない。superseded の Run は、current epoch の readiness の読み
      （`c2z_preparation.rs` の `select_latest_incremental_readiness_run`）が受け付けず、current epoch を blocked にする。
      readiness の側は今回の範囲外のため変えない。
    - Task は cancelled ではなく failed にする。基点の contended 閉じと既存の再開の枝が Task を failed にしているため、
      同じ形に揃えた。cancelled は supersede の形なので、今回は使わない。
-2. 他 worker の有効な lease がある時は奪わず、`Idle` を返す。引き取る条件は `claim_next_task` と同じ（queued、または
-   lease が NULL でなく期限切れの running）。Err にすると毎秒 recovery に入るため、Err にはしない。
+   - queued から failed へ直接書くのは、この閉じ方の例外である（`task_transition_allowed` の表には無い。閉じるのは判断 2 の Task だけ）。
+2. 他 worker の有効な lease がある時は奪わず、`Idle` を返す。閉じられる Task は `claim_next_task` と同じ集合（queued、または
+   lease が NULL でなく、期限が時刻として読めて過ぎた running）で、肯定形の述語 `task_is_closable_in_tx` で判定する。lease が NULL・
+   期限が読めない・期限が有効な時は閉じず `Idle` を返す。queued・running 以外の Task も閉じず `Idle` を返す。旧の否定形は、
+   読めない期限を「保持なし」と読み、閉じてしまっていた。Err にすると毎秒 recovery に入るため、Err にはしない。
 3. 検証が落ちる時（task の種類・digest・Run の metadata の不一致）、head が through より小さい時、checkpoint の幅が
-   0 でない時は、今の STALE の Err のまま変えない。
+   0 でない時は、今の STALE の Err のまま変えない。使い切った Task は、A の条件が成り立たない時に今の RETRY_EXHAUSTED を確定する
+   （A が先に判定し、成り立たない時は既存の枝へ戻る）。
 4. 公開の側（B）。「公開の前に Feed の head が進んだ」だけを、crate 内部の型 `IdleCheckpointFeedAdvanced` で表す
    （`PublishGuardConflict` と同じ作り。文字列では判定しない）。head が through より小さい時はこの型にしない。
 5. requeue が Retryable なら `IncrementalFreshnessCycleRequeued` を返す。次の cycle は 1 で前へ進む。
@@ -815,6 +822,9 @@ DR-JF-14 の判断 4 は、10 秒で閉じない別窓を残して切替へ進�
    `NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED` で failed にし、同じ tx で予約を ack せずに返し、
    `IncrementalFreshnessCycleContended` を返す）。idle では、この型の時だけ許す。ほかの idle の失敗（epoch 変更の
    guard を含む）は今のまま。
+   idle では、さらに、失敗を記録する tx の中で請求時の epoch が現行であることを確かめる（`idle_checkpoint_epoch_is_current_in_tx`）。
+   epoch が回転していれば contended で閉じず、Run は `RETRY_EXHAUSTED` で終端し、予約は残す。次の cycle の既存の epoch 変更の扱い
+   （予約の解放）が予約を解く。予約の同一性は、同じ tx の cursor の UPDATE が確かめる（既存）。非 idle の guard の集合は変えない。
 7. 失敗コードは新しく足さない（既存の `NEX_INCREMENTAL_FRESHNESS_RETRYABLE` と `…PUBLISH_CONTENDED` を使う）。
    STALE の文字列も変えない（既存の試験が文字列で確かめるため）。
 8. `PUBLISH_GUARD_MESSAGE_PREFIXES`（移行 DR-JF-9 M1 が使う）は 4 つの値も個数も変えない。新しい型は一覧に入れない。
@@ -825,9 +835,9 @@ DR-JF-14 の判断 4 は、10 秒で閉じない別窓を残して切替へ進�
 10. 予約と公開を 1 つの tx にまとめる案は採らない（mutex を手放す設計を変える。今回の範囲外）。
 11. schema・IPC・設定・画面の文は変えない。Native の製品の行も変えない（Native は既存の Requeued／Contended の経路で
     処理する）。
-12. 閉じた後の Feed の範囲は、通常の批として同じ tx で予約する。cursor の last_error は次の公開が成功するまで残る。
-    readiness は cursor の error を blocked として読むため、閉じてから次の公開までは blocked になる。これは既存の
-    retry の扱いと同じで、今回は変えない。
+12. 閉じた後の Feed の範囲は、通常の批として同じ tx で予約する。同じ tx の次の claim が cursor の last_error を NULL にする
+    （claim のコードは変えない）。このため、閉じてから範囲の公開までは readiness は Incomplete（`cursor-acknowledges-before-feed-head`）
+    として読まれ、blocked にはならない。試験 `idle_checkpoint_closed_by_a_feed_advance_is_incomplete_until_its_range_is_published` が確かめる。
 
 ### 信頼境界（脅威モデルの改訂は無い）
 
@@ -844,11 +854,13 @@ owner は cycle の呼び手（CYCLE_SERIALIZER と Database の mutex）と、c
 | --- | --- | --- | --- | --- |
 | idle の予約（既存） | pending／running で作る | Task を claim（running）、Attempt は running | through は head。ack は変えない | Claimed |
 | 再開・head が through と同じ（既存） | 変えない | 期限切れの running は failed（retryable） | 変えない | claim（有効な lease の他 worker は Idle） |
-| 再開・head が through より大きい・検証が通る・有効な lease が無い（A） | failed（PUBLISH_CONTENDED） | Attempt と Task は failed（Task は queued／running のどちらでも） | release（ack は変えない）。cursor の last_error を残す | 同じ tx の通常の批（Claimed） |
+| 再開・head が through より大きい・検証が通る・Task が閉じられる状態（A。使い切った Task を含む） | failed（PUBLISH_CONTENDED） | running の Attempt は failed（PUBLISH_CONTENDED・terminal・next_attempt_at NULL）、既に failed の Attempt は変えない。Task は failed（queued、または期限切れの running） | release（ack は変えない）。cursor の last_error は同じ tx の次の claim で NULL | 同じ tx の通常の批（Claimed） |
+| 再開・使い切った Task（3 回目の後）・A の外（head が同じ、検証が落ちる、head が小さい） | failed（RETRY_EXHAUSTED） | Attempt と Task は failed（terminal）。4 回目は claim しない | 残す（last_error は RETRY_EXHAUSTED の文） | Idle |
 | 再開・有効な他 worker の lease（A） | 変えない | 変えない | 変えない | Idle |
 | 再開・head が through より大きいが検証が落ちる、または head が小さい（A の外） | 変えない（tx は巻き戻る） | 変えない | 変えない | Err（今の STALE） |
 | 公開・head が through より大きい・requeue が Retryable（B） | pending／running のまま | Attempt は failed（RETRYABLE）、Task は queued | 残す（last_error は STALE の文） | Err（IncrementalFreshnessCycleRequeued） |
-| 公開・head が through より大きい・最後の Attempt（B） | failed（PUBLISH_CONTENDED） | Attempt と Task は failed | release（ack は変えない） | Err（IncrementalFreshnessCycleContended） |
+| 公開・head が through より大きい・最後の Attempt・請求時の epoch が現行（B） | failed（PUBLISH_CONTENDED） | Attempt と Task は failed | release（ack は変えない） | Err（IncrementalFreshnessCycleContended） |
+| 公開・head が through より大きい・最後の Attempt・epoch が回転（B の外） | failed（RETRY_EXHAUSTED） | Attempt と Task は failed（terminal） | 残す。次の cycle の epoch 変更の扱いが解く | 既存の終端（Terminal） |
 | 公開・head が through より小さい（B の外） | 今のまま | 今のまま | 今のまま | 素の Err（今のまま） |
 | 公開・epoch 変更の guard（既存） | 今のまま | 今のまま | 今のまま | Requeued（既存） |
 
@@ -870,15 +882,32 @@ owner は cycle の呼び手（CYCLE_SERIALIZER と Database の mutex）と、c
     blocked にならない。Run の閉じ方を superseded に変えると、この試験が赤になる）
   - Native（`electron/native/grimodex-node/src/lib.rs`）：`idle_checkpoint_feed_advance_race_keeps_the_workspace_ready`
     （recovery の descriptor が作られず、lifecycle が Ready のままで、次の cycle が前へ進む）
+  - a（使い切った Task）：`exhausted_idle_checkpoint_closed_by_a_feed_advance_takes_a_normal_batch`（3 回目の後に worker が落ち、
+    Feed が進んだ。通常の批へ進み、4 回目は claim しない）、`exhausted_idle_checkpoint_at_the_same_head_stays_retry_exhausted`
+    （head が同じなら RETRY_EXHAUSTED のまま）
+  - c（Attempt の形と readiness）：`closed_idle_checkpoint_keeps_the_failed_history_and_closes_the_running_attempt_once`
+    （既に failed の Attempt は全列が変わらない。running の Attempt は 1 回だけ閉じる）、
+    `idle_checkpoint_closed_by_a_feed_advance_is_incomplete_until_its_range_is_published`（閉じた直後の last_error は NULL、readiness は Incomplete）
+  - b（lease の 4 通り）：`idle_checkpoint_closes_only_for_a_confirmed_expired_lease`（有効・期限切れ・NULL・読めない期限）
+  - d（B の最後の Attempt）：`last_idle_attempt_after_an_epoch_rotation_and_a_feed_advance_is_retry_exhausted`、
+    `last_idle_attempt_after_a_verification_mismatch_and_a_feed_advance_is_retry_exhausted`、
+    `last_idle_attempt_with_a_head_behind_its_claim_is_retry_exhausted`（いずれも Requeued でも Contended でもなく、RETRY_EXHAUSTED、予約は残る）
+  - e（閉じた後の範囲）：`closed_idle_checkpoint_hands_the_feed_range_over_once_and_in_order`（33 件以上。ack の次から連続した範囲で 1 度ずつ）
 - 既存を維持：`idle_checkpoint_publish_rejects_epoch_rotation_and_feed_advance`、
   `idle_checkpoint_epoch_rotation_requeues_and_next_cycle_finishes`、`publish_race_is_a_typed_durable_requeue_and_the_next_cycle_publishes`、
   `a_wrapped_guard_error_on_the_last_attempt_is_not_a_contended_close`、
   `a_last_attempt_guard_race_without_a_feed_advance_keeps_the_dead_letter_path`。
-- 変異で確かめる対象：A を外す、B を外す、A の閉じ方を supersede にする。各変異で、対応する試験が落ちることを見る。
+- 変異で確かめる対象：A を外す、B を外す、A の閉じ方を supersede にする（前版の対象）。今版の対象：(1) A の判定を使い切った Task の枝の後ろへ移す
+  （`exhausted_idle_checkpoint_closed_by_a_feed_advance_takes_a_normal_batch` が赤）、(2) 汎用の期限切れ Attempt の閉じを A より前へ移す
+  （`closed_idle_checkpoint_keeps_the_failed_history_and_closes_the_running_attempt_once` が赤）、(3) lease の述語を否定形へ戻す
+  （`idle_checkpoint_closes_only_for_a_confirmed_expired_lease` が赤）、(4) B の epoch の条件を外す
+  （`last_idle_attempt_after_an_epoch_rotation_and_a_feed_advance_is_retry_exhausted` が赤）。各変異で、対応する試験が落ちることを見る。
 
 ### 残る制限
 
 - この直しは、既に止まった DB を次の cycle で前へ進めるが、その時点で残っている recovery の descriptor は消さない。
-- 他 worker の lease が切れるまで、この作品の cycle は Idle のまま待つ（claim の既存の規則どおり）。
-- 閉じてから次の公開が成功するまで、cursor の last_error により readiness は blocked として読まれる（既存の retry と同じ）。
+- 他 worker の lease が切れるまで、この作品の cycle は Idle のまま待つ（claim の既存の規則どおり）。同じ DB の他の作品も同じ待ちで、既存の動きであり、この直しでは変えない。
+- 旧い版で既に RETRY_EXHAUSTED になった Run（この直しより前に、使い切った idle の Task が終端した行）は、この直しでは書き換えない。新しい epoch が来るまで残る。
+- 閉じてから範囲の公開までは readiness は Incomplete（`cursor-acknowledges-before-feed-head`）として読まれる（判断 12）。
+- 期限の文字列が数字だけの時は、SQLite が通日（Julian day）として読む。`claim_next_task` も同じ読みで、今回は変えない。
 - head が through と同じ（0 を含む）形の試験は、through=1 の fixture で代表させる。through=0 の専用の fixture は入れていない。

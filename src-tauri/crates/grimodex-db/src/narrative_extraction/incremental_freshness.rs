@@ -173,8 +173,10 @@ fn is_idle_checkpoint_feed_advanced(error: &anyhow::Error) -> bool {
 /// was durably requeued as retryable in the same authority (Attempt failed
 /// with `NEX_INCREMENTAL_FRESHNESS_RETRYABLE`, Task queued, cursor reservation
 /// kept for this Run). The next cycle resumes the same range with this Run,
-/// except after an Epoch rotation or a Feed advance past an idle checkpoint:
-/// then it supersedes this Run and reserves a new one under the current Epoch.
+/// except after an Epoch rotation: then it supersedes this Run and reserves a
+/// new one under the current Epoch. After a Feed advance past an idle
+/// checkpoint, the next cycle closes this Run as a failure with the contended
+/// code and reserves the range again in the same transaction (DR-JF-16).
 ///
 /// It is still an `Err`: the cycle did not complete, so no liveness
 /// capability is minted. Only the shared crate constructs it, after the
@@ -2041,6 +2043,22 @@ fn resume_active_batch_in_tx(
     active: ActiveReservation,
 ) -> anyhow::Result<ReservationOutcome> {
     let idle_checkpoint = idle_checkpoint_intent_in_tx(conn, &active, semantic_epoch_id)?;
+    // DR-JF-16: a zero-width checkpoint whose Feed head moved past it is decided
+    // before the exhausted-Task and expired-Attempt handling below. The close keeps
+    // the Attempt, the Task and the Run in the contended shape, and a Task on its
+    // last Attempt is closed the same way rather than terminalized. `None` means the
+    // checkpoint is not intact, so the branches below and the refusal further down
+    // decide it.
+    if idle_checkpoint
+        && active.acknowledged_through_sequence == active.through_sequence
+        && current_feed_head(conn, project_id)? > active.through_sequence
+    {
+        if let Some(outcome) =
+            resume_moved_idle_checkpoint_in_tx(conn, project_id, semantic_epoch_id, &active)?
+        {
+            return Ok(outcome);
+        }
+    }
     let exhausted_interrupted_task: Option<String> = conn
         .query_row(
             "SELECT id
@@ -2175,19 +2193,9 @@ fn resume_active_batch_in_tx(
             active.acknowledged_through_sequence == active.through_sequence,
             "NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_SHAPE_INVALID: resumed checkpoint is not zero-width"
         );
+        // A head that moved past the checkpoint was decided above (DR-JF-16); a
+        // checkpoint that is not intact is refused here.
         let live_feed_head = current_feed_head(conn, project_id)?;
-        if live_feed_head > active.through_sequence {
-            // A Feed write landed while this checkpoint was reserved, and its
-            // publication never committed. Close the checkpoint as a contended
-            // Run and reserve the Feed range in this transaction (DR-JF-16). A
-            // checkpoint that is refused or held by another worker keeps the
-            // STALE refusal, or yields Idle, inside the helper.
-            if let Some(outcome) =
-                resume_moved_idle_checkpoint_in_tx(conn, project_id, semantic_epoch_id, &active)?
-            {
-                return Ok(outcome);
-            }
-        }
         anyhow::ensure!(
             live_feed_head == active.through_sequence,
             "NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_STALE: Feed head changed before resume"
@@ -2251,7 +2259,7 @@ fn resume_moved_idle_checkpoint_in_tx(
     if !idle_checkpoint_is_intact_in_tx(conn, &identity)? {
         return Ok(None);
     }
-    if task_is_held_by_a_live_lease_in_tx(conn, &active.run_id)? {
+    if !task_is_closable_in_tx(conn, &active.run_id)? {
         return Ok(Some(ReservationOutcome::Idle));
     }
     close_moved_idle_checkpoint_in_tx(conn, project_id, semantic_epoch_id, active)?;
@@ -2259,12 +2267,16 @@ fn resume_moved_idle_checkpoint_in_tx(
 }
 
 /// Closes the moved checkpoint's Run the way a contended publication closes one
-/// (`requeue_after_failure`): the Attempt, the Task and the Run become failed
-/// with the contended code, and the cursor keeps the contended `last_error`
-/// until a later publication acknowledges the Feed range. The reservation is
-/// then returned without an acknowledgement, in the caller's transaction.
-/// The Run is closed as a failure, not superseded, because the epoch's
-/// readiness reader does not accept a superseded Run.
+/// (`requeue_after_failure`). A running Attempt becomes failed with the contended
+/// code, terminal, with `next_attempt_at` NULL; an Attempt that already failed
+/// keeps its history. The Task and the Run become failed with the contended code.
+/// The cursor records the contended message in `last_error`, and the reservation
+/// is returned without an acknowledgement, in the caller's transaction. The next
+/// claim in that same transaction clears `last_error` (the claim code is
+/// unchanged), so until the Feed range is published the readiness reader reports
+/// Incomplete (`cursor-acknowledges-before-feed-head`). The Run is closed as a
+/// failure, not superseded, because the epoch's readiness reader does not accept
+/// a superseded Run.
 fn close_moved_idle_checkpoint_in_tx(
     conn: &Connection,
     project_id: &str,
@@ -2364,21 +2376,36 @@ fn idle_checkpoint_is_intact_in_tx(
     Ok(validate_idle_checkpoint_run_metadata(conn, identity, &input_digest).is_ok())
 }
 
-/// Whether a Task of the Run is held by a worker. As in `claim_next_task`, a
-/// queued Task, or a running one whose lease has expired, is claimable; any
-/// other running Task (including one without a lease) is not.
-fn task_is_held_by_a_live_lease_in_tx(conn: &Connection, run_id: &str) -> anyhow::Result<bool> {
+/// Whether the checkpoint's Task may be closed by the moved-checkpoint close: a
+/// queued Task, or a running one whose lease is not NULL and whose expiry reads
+/// as a timestamp that has passed. That is the set `claim_next_task` reclaims. A
+/// NULL lease, an expiry that does not read as a timestamp, and a lease that is
+/// still valid all keep the Task held. The predicate is affirmative on purpose:
+/// negating the comparison would turn an unreadable expiry (NULL) into "not held".
+fn task_is_closable_in_tx(conn: &Connection, run_id: &str) -> anyhow::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(
            SELECT 1 FROM narrative_extraction_tasks
-            WHERE run_id = ?1 AND status = 'running'
-              AND NOT (lease_expires_at IS NOT NULL
-                       AND julianday(lease_expires_at) < julianday('now'))
-         )",
+            WHERE run_id = ?1
+              AND (status = 'queued'
+                   OR (status = 'running'
+                       AND lease_expires_at IS NOT NULL
+                       AND julianday(lease_expires_at) IS NOT NULL
+                       AND julianday(lease_expires_at) < julianday('now'))))",
         params![run_id],
         |row| row.get(0),
     )
     .map_err(Into::into)
+}
+
+/// Whether the claim's Epoch is still the current one, read in the failure
+/// transaction. Only the idle checkpoint's contended close depends on it.
+fn idle_checkpoint_epoch_is_current_in_tx(
+    conn: &Connection,
+    batch: &ClaimedBatch,
+) -> anyhow::Result<bool> {
+    Ok(get_current_epoch(conn, &batch.project_id)?
+        .is_some_and(|epoch| epoch.id == batch.semantic_epoch_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3960,9 +3987,16 @@ fn requeue_after_failure(
             } else {
                 is_publish_guard_race(error)
             };
+            // An idle checkpoint closes as contended only in the Epoch its claim
+            // named. After an Epoch rotation the existing epoch-change handling
+            // supersedes or releases the reservation instead (DR-JF-16). The
+            // reservation's identity is matched by the cursor UPDATE below, in this
+            // same transaction.
             let contended = terminal
                 && publication_race
-                && current_feed_head(conn, &batch.project_id)? > batch.feed_head_at_claim;
+                && current_feed_head(conn, &batch.project_id)? > batch.feed_head_at_claim
+                && (!batch.idle_checkpoint
+                    || idle_checkpoint_epoch_is_current_in_tx(conn, batch)?);
             let failure_code = if contended {
                 PUBLISH_CONTENDED
             } else if terminal {
@@ -7087,6 +7121,445 @@ mod tests {
             "a closed checkpoint Run must not block the epoch: {:?}",
             readiness.incremental_runtime.reasons
         );
+    }
+
+    /// One checkpoint Attempt row: status, failure code, retry disposition,
+    /// next_attempt_at, completed_at, error message and policy version.
+    type AttemptRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+
+    fn checkpoint_attempt_rows(db: &Database, task_id: &str) -> Vec<AttemptRow> {
+        db.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT status, failure_code, retry_disposition, next_attempt_at,
+                        completed_at, error_message, policy_version
+                   FROM narrative_extraction_attempts
+                  WHERE task_id = ?1
+                  ORDER BY rowid",
+            )?;
+            let rows = statement.query_map(params![task_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })?;
+            Ok::<_, anyhow::Error>(rows.collect::<rusqlite::Result<Vec<AttemptRow>>>()?)
+        })
+        .expect("Attempt rows of the checkpoint Task")
+    }
+
+    fn checkpoint_task_attempt_count(db: &Database, task_id: &str) -> i64 {
+        db.with_conn(|conn| {
+            Ok::<_, anyhow::Error>(conn.query_row(
+                "SELECT attempt_count FROM narrative_extraction_tasks WHERE id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("attempt_count of the checkpoint Task")
+    }
+
+    fn expire_checkpoint_leases(db: &Database, run_id: &str, task_id: &str) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE narrative_extraction_tasks
+                    SET lease_expires_at = '2000-01-01T00:00:00.000Z',
+                        heartbeat_at = '2000-01-01T00:00:00.000Z'
+                  WHERE id = ?1 AND run_id = ?2",
+                params![task_id, run_id],
+            )?;
+            conn.execute(
+                "UPDATE narrative_change_cursors
+                    SET lease_expires_at = '2000-01-01T00:00:00.000Z'
+                  WHERE project_id = ?1 AND consumer_id = ?2 AND active_run_id = ?3",
+                params![PROJECT_ID, CURSOR_CONSUMER_ID, run_id],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("expire the checkpoint leases as a crashed worker leaves them");
+    }
+
+    /// The checkpoint is claimed `MAX_ATTEMPTS_PER_BATCH` times through the real
+    /// resume path, each worker lost to an expired lease, so the last claim is
+    /// a running Attempt and the earlier ones are failed history. With
+    /// `feed_write` the Feed head then moves past the checkpoint.
+    fn exhausted_idle_checkpoint(db: &Database, feed_write: bool) -> (String, String) {
+        let batch = reserve_claimed_idle_checkpoint(db);
+        let run_id = batch.run_id.clone();
+        let task_id = batch.task_id.clone();
+        expire_checkpoint_leases(db, &run_id, &task_id);
+        for _ in 1..MAX_ATTEMPTS_PER_BATCH {
+            let reservation = db
+                .with_conn_mut(|conn| {
+                    with_immediate_transaction(conn, |conn| {
+                        reserve_or_resume_batch_in_tx(conn, None)
+                    })
+                })
+                .expect("the expired checkpoint is reclaimed");
+            assert!(
+                matches!(reservation, ReservationOutcome::Claimed(_)),
+                "reclaiming an expired checkpoint is a claim"
+            );
+            expire_checkpoint_leases(db, &run_id, &task_id);
+        }
+        if feed_write {
+            db.with_conn(|conn| {
+                let head = current_feed_head(conn, PROJECT_ID)?;
+                append_scene_feed_event(conn, head + 1)
+            })
+            .expect("a Feed write lands after the last claim is lost");
+        }
+        (run_id, task_id)
+    }
+
+    #[test]
+    fn exhausted_idle_checkpoint_closed_by_a_feed_advance_takes_a_normal_batch() {
+        let db = rotated_idle_checkpoint_db();
+        let (_, task_id) = exhausted_idle_checkpoint(&db, true);
+        let outcome = run_incremental_freshness_cycle(&db)
+            .expect("the last expired claim is closed and its Feed range is published");
+        let IncrementalFreshnessCycleOutcome::Processed(summary) = outcome else {
+            panic!(
+                "an expired last claim with a Feed advance must take a normal batch: {outcome:?}"
+            );
+        };
+        assert_eq!(summary.from_sequence_exclusive, 1);
+        assert_eq!(summary.through_sequence_inclusive, 2);
+        assert_eq!(freshness_cursor(&db), (2, None));
+        assert_eq!(running_freshness_rows(&db), (0, 0));
+        assert!(
+            freshness_runs(&db)
+                .contains(&("failed".to_owned(), Some(PUBLISH_CONTENDED.to_owned()),)),
+            "the exhausted checkpoint's Run is closed as contended, not RETRY_EXHAUSTED: {:?}",
+            freshness_runs(&db)
+        );
+        assert_eq!(
+            freshness_runs(&db).last(),
+            Some(&("completed".to_owned(), None))
+        );
+        assert_eq!(
+            checkpoint_task_attempt_count(&db, &task_id),
+            MAX_ATTEMPTS_PER_BATCH,
+            "the closed Task is not claimed a fourth time"
+        );
+        assert_eq!(
+            checkpoint_attempt_rows(&db, &task_id).len(),
+            MAX_ATTEMPTS_PER_BATCH as usize,
+            "no fourth Attempt row exists for the closed Task"
+        );
+    }
+
+    #[test]
+    fn exhausted_idle_checkpoint_at_the_same_head_stays_retry_exhausted() {
+        let db = rotated_idle_checkpoint_db();
+        let (run_id, task_id) = exhausted_idle_checkpoint(&db, false);
+        let outcome = run_incremental_freshness_cycle(&db)
+            .expect("the exhausted checkpoint is closed as a dead letter");
+        assert!(
+            matches!(outcome, IncrementalFreshnessCycleOutcome::Idle),
+            "an exhausted checkpoint at the same head is a dead letter: {outcome:?}"
+        );
+        let exhausted = "NEX_INCREMENTAL_FRESHNESS_RETRY_EXHAUSTED";
+        assert_eq!(
+            freshness_runs(&db).last(),
+            Some(&("failed".to_owned(), Some(exhausted.to_owned())))
+        );
+        assert_eq!(
+            latest_attempt(&db),
+            (
+                "failed".to_owned(),
+                Some(exhausted.to_owned()),
+                Some("terminal".to_owned()),
+            )
+        );
+        assert_eq!(
+            freshness_cursor(&db).1.as_deref(),
+            Some(run_id.as_str()),
+            "the reservation remains"
+        );
+        assert_eq!(
+            checkpoint_task_attempt_count(&db, &task_id),
+            MAX_ATTEMPTS_PER_BATCH
+        );
+    }
+
+    #[test]
+    fn closed_idle_checkpoint_keeps_the_failed_history_and_closes_the_running_attempt_once() {
+        let db = rotated_idle_checkpoint_db();
+        let (_, task_id) = exhausted_idle_checkpoint(&db, true);
+        let before = checkpoint_attempt_rows(&db, &task_id);
+        assert_eq!(before.len(), MAX_ATTEMPTS_PER_BATCH as usize);
+        assert_eq!(
+            before[2].0, "running",
+            "the last claim is the running Attempt"
+        );
+        run_incremental_freshness_cycle(&db).expect("the moved checkpoint is closed");
+        let after = checkpoint_attempt_rows(&db, &task_id);
+        assert_eq!(
+            after.len(),
+            before.len(),
+            "no Attempt row is added or removed"
+        );
+        assert_eq!(
+            &after[..2],
+            &before[..2],
+            "the already-failed Attempts keep every column, including their retry times"
+        );
+        let closed = &after[2];
+        assert_eq!(closed.0, "failed");
+        assert_eq!(closed.1.as_deref(), Some(PUBLISH_CONTENDED), "failure code");
+        assert_eq!(closed.2.as_deref(), Some("terminal"), "retry disposition");
+        assert_eq!(closed.3, None, "a closed Attempt has no retry time");
+        assert!(closed.4.is_some(), "a closed Attempt has a completion time");
+    }
+
+    #[test]
+    fn idle_checkpoint_closed_by_a_feed_advance_is_incomplete_until_its_range_is_published() {
+        use crate::narrative_extraction::c2z_preparation::{
+            inspect_project_cutover_readiness, ReadinessState,
+        };
+
+        let db = checkpoint_closed_by_a_feed_advance();
+        // The close and the next claim share one transaction; nothing is published yet.
+        let reservation = db
+            .with_conn_mut(|conn| {
+                with_immediate_transaction(conn, |conn| reserve_or_resume_batch_in_tx(conn, None))
+            })
+            .expect("the moved checkpoint is closed and its Feed range is claimed");
+        assert!(
+            matches!(reservation, ReservationOutcome::Claimed(_)),
+            "the moved checkpoint yields a claimed normal batch"
+        );
+        assert_eq!(
+            cursor_last_error(&db),
+            None,
+            "the next claim clears the contended message in the same transaction"
+        );
+        let readiness = db
+            .with_conn_mut(|conn| inspect_project_cutover_readiness(conn, PROJECT_ID))
+            .expect("the current epoch readiness reads the closed Run");
+        assert_eq!(
+            readiness.incremental_runtime.state,
+            ReadinessState::Incomplete,
+            "readiness: {:?}",
+            readiness.incremental_runtime.reasons
+        );
+        assert!(
+            readiness
+                .incremental_runtime
+                .reasons
+                .iter()
+                .any(|reason| reason == "cursor-acknowledges-before-feed-head"),
+            "readiness reasons: {:?}",
+            readiness.incremental_runtime.reasons
+        );
+    }
+
+    #[test]
+    fn idle_checkpoint_closes_only_for_a_confirmed_expired_lease() {
+        let cases: [(&str, Option<&str>, bool); 4] = [
+            ("a valid lease", Some("2999-01-01T00:00:00.000Z"), false),
+            ("an expired lease", Some("2000-01-01T00:00:00.000Z"), true),
+            ("a NULL lease", None, false),
+            ("an unreadable expiry", Some("not-a-timestamp"), false),
+        ];
+        for (case, lease, should_close) in cases {
+            let db = checkpoint_closed_by_a_feed_advance();
+            let run_id = freshness_cursor(&db).1.expect("the checkpoint is reserved");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE narrative_extraction_tasks SET lease_expires_at = ?1 WHERE run_id = ?2",
+                    params![lease, run_id],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .expect("set the Task lease for this case");
+            let outcome = run_incremental_freshness_cycle(&db)
+                .unwrap_or_else(|error| panic!("{case}: the cycle must not fail: {error:#}"));
+            match (should_close, outcome) {
+                (true, IncrementalFreshnessCycleOutcome::Processed(_)) => {}
+                (
+                    false,
+                    IncrementalFreshnessCycleOutcome::Idle
+                    | IncrementalFreshnessCycleOutcome::Held(_),
+                ) => {
+                    assert_eq!(
+                        freshness_cursor(&db).1.as_deref(),
+                        Some(run_id.as_str()),
+                        "{case}: the reservation stays"
+                    );
+                    assert!(
+                        !freshness_runs(&db)
+                            .contains(&("failed".to_owned(), Some(PUBLISH_CONTENDED.to_owned()),)),
+                        "{case}: the Run is not closed"
+                    );
+                }
+                (expected, outcome) => {
+                    panic!("{case}: closed={expected}, but the outcome was {outcome:?}")
+                }
+            }
+        }
+    }
+
+    /// Records the failure of the checkpoint's last Attempt with `error` and
+    /// returns what the failure transaction recorded.
+    fn last_idle_attempt_fails(
+        db: &Database,
+        batch: &ClaimedBatch,
+        error: anyhow::Error,
+    ) -> RequeueOutcome {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE narrative_extraction_tasks SET attempt_count = ?1 WHERE id = ?2",
+                params![MAX_ATTEMPTS_PER_BATCH, batch.task_id],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("the claim is on its last Attempt");
+        requeue_after_failure(db, batch, &error).expect("the failure transaction commits")
+    }
+
+    /// The last Attempt is closed as RETRY_EXHAUSTED and the reservation remains.
+    fn assert_last_attempt_is_retry_exhausted(db: &Database, batch: &ClaimedBatch) {
+        let exhausted = "NEX_INCREMENTAL_FRESHNESS_RETRY_EXHAUSTED";
+        assert_eq!(
+            freshness_runs(db).last(),
+            Some(&("failed".to_owned(), Some(exhausted.to_owned())))
+        );
+        assert_eq!(
+            latest_attempt(db),
+            (
+                "failed".to_owned(),
+                Some(exhausted.to_owned()),
+                Some("terminal".to_owned()),
+            )
+        );
+        assert_eq!(
+            freshness_cursor(db).1.as_deref(),
+            Some(batch.run_id.as_str()),
+            "the reservation remains"
+        );
+    }
+
+    #[test]
+    fn last_idle_attempt_after_an_epoch_rotation_and_a_feed_advance_is_retry_exhausted() {
+        let db = rotated_idle_checkpoint_db();
+        let batch = reserve_claimed_idle_checkpoint(&db);
+        db.with_conn_mut(|conn| {
+            with_immediate_transaction(conn, |conn| {
+                crate::narrative_extraction::restore_rebuild::rotate_epoch_for_restore_in_tx(
+                    conn,
+                    PROJECT_ID,
+                    "project-restored",
+                    Some("restore-feed-event"),
+                )?;
+                let head = current_feed_head(conn, PROJECT_ID)?;
+                append_scene_feed_event(conn, head + 1)
+            })
+        })
+        .expect("an Epoch rotation and a Feed write land before the failure transaction");
+        let outcome = last_idle_attempt_fails(
+            &db,
+            &batch,
+            idle_checkpoint_feed_advanced("the publication saw a Feed advance".to_owned()),
+        );
+        assert!(
+            matches!(outcome, RequeueOutcome::Terminal),
+            "after an Epoch rotation the close is not contended: {outcome:?}"
+        );
+        assert_last_attempt_is_retry_exhausted(&db, &batch);
+    }
+
+    #[test]
+    fn last_idle_attempt_after_a_verification_mismatch_and_a_feed_advance_is_retry_exhausted() {
+        let db = rotated_idle_checkpoint_db();
+        let batch = reserve_claimed_idle_checkpoint(&db);
+        db.with_conn(|conn| {
+            let head = current_feed_head(conn, PROJECT_ID)?;
+            append_scene_feed_event(conn, head + 1)
+        })
+        .expect("a Feed write lands before the failure transaction");
+        let outcome = last_idle_attempt_fails(
+            &db,
+            &batch,
+            anyhow::anyhow!("verification mismatch in the checkpoint fixture"),
+        );
+        assert!(
+            matches!(outcome, RequeueOutcome::Terminal),
+            "a verification mismatch is not a contended close: {outcome:?}"
+        );
+        assert_last_attempt_is_retry_exhausted(&db, &batch);
+    }
+
+    #[test]
+    fn last_idle_attempt_with_a_head_behind_its_claim_is_retry_exhausted() {
+        let db = rotated_idle_checkpoint_db();
+        let mut batch = reserve_claimed_idle_checkpoint(&db);
+        // The claim recorded a head ahead of the current one: the head moved backward.
+        batch.feed_head_at_claim = batch.through_sequence_inclusive + 1;
+        let outcome = last_idle_attempt_fails(
+            &db,
+            &batch,
+            idle_checkpoint_feed_advanced("the publication saw a Feed advance".to_owned()),
+        );
+        assert!(
+            matches!(outcome, RequeueOutcome::Terminal),
+            "a head that moved backward is not a contended close: {outcome:?}"
+        );
+        assert_last_attempt_is_retry_exhausted(&db, &batch);
+    }
+
+    #[test]
+    fn closed_idle_checkpoint_hands_the_feed_range_over_once_and_in_order() {
+        let db = checkpoint_closed_by_a_feed_advance();
+        db.with_conn(|conn| {
+            for _ in 0..MAX_CANONICAL_SEQUENCES_PER_BATCH {
+                let head = current_feed_head(conn, PROJECT_ID)?;
+                append_scene_feed_event(conn, head + 1)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("more Feed writes land past the checkpoint");
+        let mut ranges = Vec::new();
+        loop {
+            match run_incremental_freshness_cycle(&db)
+                .expect("the moved range is published in bounded batches")
+            {
+                IncrementalFreshnessCycleOutcome::Processed(summary) => {
+                    ranges.push((
+                        summary.from_sequence_exclusive,
+                        summary.through_sequence_inclusive,
+                    ));
+                }
+                IncrementalFreshnessCycleOutcome::Idle => break,
+                outcome => panic!("the moved range must publish, not hold: {outcome:?}"),
+            }
+            assert!(
+                ranges.len() <= 4,
+                "the moved range must finish in a few batches: {ranges:?}"
+            );
+        }
+        let split = 1 + MAX_CANONICAL_SEQUENCES_PER_BATCH;
+        let through = 2 + MAX_CANONICAL_SEQUENCES_PER_BATCH;
+        assert_eq!(
+            ranges,
+            vec![(1, split), (split, through)],
+            "each batch starts where the previous one ended, from the acknowledged sequence"
+        );
+        assert_eq!(freshness_cursor(&db), (through, None));
+        assert_eq!(cursor_last_error(&db), None);
     }
 
     fn mark_component_schema_change(db: &Database) {
