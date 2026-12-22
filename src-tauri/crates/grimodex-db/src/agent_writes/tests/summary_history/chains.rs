@@ -21,7 +21,7 @@ fn delete_chain(renderer: bool, legacy: bool) {
     let (db, project) = setup_with_body();
     replace(&db, vec![body_span(), span(Some(OLD))]);
     let before = codex_spans(&db, ENTRY);
-    let edit = agent_codex_update_impl(&db, patch(&project, 1, DOCUMENT)).unwrap();
+    let edit = legacy_update(&db, patch(&project, 1, DOCUMENT));
     let after = codex_spans(&db, ENTRY);
     let deleted = delete(&db, &project, 2, renderer);
     if legacy {
@@ -69,7 +69,7 @@ fn legacy_renderer_cascade_restores_both_lanes() {
 fn cascade_uses_the_connected_before_snapshot_after_an_undo() {
     let (db, project) = setup_with_body();
     let original = codex_spans(&db, ENTRY);
-    let edit = agent_codex_update_impl(&db, patch(&project, 1, DOCUMENT)).unwrap();
+    let edit = legacy_update(&db, patch(&project, 1, DOCUMENT));
     replay(&db, &project, &edit, "undo").unwrap();
     let deleted = delete(&db, &project, 3, true);
     undo_delete(&db, &project, &deleted, true);
@@ -88,7 +88,7 @@ fn cascade_skips_disconnected_different_or_disputed_snapshots() {
            '$.authorshipSpans[0].traceId', 'other', '$.authorshipSpans[1].traceId', 'other')",
     ] {
         let (db, project) = setup_with_body();
-        agent_codex_update_impl(&db, patch(&project, 1, DOCUMENT)).unwrap();
+        legacy_update(&db, patch(&project, 1, DOCUMENT));
         let deleted = delete(&db, &project, 2, false);
         make_legacy(&db);
         db.with_conn(|conn| {
