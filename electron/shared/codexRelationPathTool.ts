@@ -33,11 +33,14 @@ interface RelationPathToolHop {
   }[];
 }
 
+/** この戻り値は core の材料に限る。`entryIds` と `inverseLabel` を AI に渡すかは未決で、欄があることは渡してよい根拠にならない。 */
 export type RelationPathToolResult =
   | { readonly kind: "invalid_args" }
   | { readonly kind: "not_found" }
-  /** maxHops 段以内に通れる道がない。 */
+  /** 両端が同じか、除外後に両端がつながっていない。 */
   | { readonly kind: "no_path"; readonly maxHops: number }
+  /** 除外後もつながっているが、maxHops 段以内に通れる道がない。 */
+  | { readonly kind: "no_path_within_limit"; readonly maxHops: number }
   | {
       readonly kind: "paths";
       readonly maxHops: number;
@@ -58,6 +61,35 @@ function isValidId(value: unknown): value is string {
     value.length <= MAX_ID_LENGTH &&
     value.trim().length > 0
   );
+}
+
+function areConnected(
+  rows: readonly RelationPathRow[],
+  startId: string,
+  endId: string,
+): boolean {
+  const neighbors = new Map<string, string[]>();
+  function add(from: string, to: string) {
+    const ids = neighbors.get(from) ?? [];
+    ids.push(to);
+    neighbors.set(from, ids);
+  }
+  for (const { fromCodexId, toCodexId } of rows) {
+    add(fromCodexId, toCodexId);
+    add(toCodexId, fromCodexId);
+  }
+
+  const queue = [startId];
+  const visited = new Set(queue);
+  for (const id of queue) {
+    for (const next of neighbors.get(id) ?? []) {
+      if (visited.has(next)) continue;
+      if (next === endId) return true;
+      visited.add(next);
+      queue.push(next);
+    }
+  }
+  return false;
 }
 
 export function runRelationPathTool({
@@ -88,9 +120,10 @@ export function runRelationPathTool({
     }
   }
 
+  const searchableRows = [...rowsById.values()];
   const result = findRelationPaths({
     ...SEARCH_LIMITS,
-    relations: [...rowsById.values()],
+    relations: searchableRows,
     allowedEntryIds: searchableIds,
     startId,
     endId,
@@ -98,7 +131,11 @@ export function runRelationPathTool({
   });
   if (result.kind === "endpoint_unavailable") return { kind: "not_found" };
   const { maxHops } = SEARCH_LIMITS;
-  if (!result.paths.length) return { kind: "no_path", maxHops };
+  if (!result.paths.length) {
+    return startId !== endId && areConnected(searchableRows, startId, endId)
+      ? { kind: "no_path_within_limit", maxHops }
+      : { kind: "no_path", maxHops };
+  }
 
   const entryIds = new Set<string>();
   const paths = result.paths.map((path) => {

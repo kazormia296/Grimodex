@@ -68,15 +68,35 @@ describe("runRelationPathTool", () => {
   );
 
   it("両端が見えていて道が無い場合は no_path を返す", () => {
-    const result = runRelationPathTool({ ...board, relations: [] });
+    const result = runRelationPathTool({
+      ...board,
+      relations: [row("s", "visible"), row("another", "t")],
+    });
     expect(result).toStrictEqual({ kind: "no_path", maxHops: 6 });
     expect(result).not.toEqual({ kind: "not_found" });
   });
 
-  it("直線の道が 6 段なら paths、7 段なら no_path を上限付きで返す", () => {
+  it.each([hiddenIds[0], suppressIds[0]])(
+    "除外した %s を通る道しかない場合は、最初からない盤面と同じ no_path を返す",
+    (id) => {
+      const result = runRelationPathTool({
+        ...board,
+        names: new Map([...board.names, [id, id]]),
+        relations: [row("s", id), row(id, "t")],
+      });
+      expect(result).toStrictEqual({ kind: "no_path", maxHops: 6 });
+      expect(result).toStrictEqual(
+        runRelationPathTool({ ...board, relations: [] }),
+      );
+    },
+  );
+
+  it("向きを無視して 6 段なら paths、7 段なら no_path_within_limit を返す", () => {
     const ids = ["s", "1", "2", "3", "4", "5", "6", "7"];
     const input = {
-      relations: ids.slice(1).map((id, i) => row(ids[i], id)),
+      relations: ids
+        .slice(1)
+        .map((id, i) => (i % 2 === 0 ? row(id, ids[i]) : row(ids[i], id))),
       ...entries(ids),
     };
     const search = (endId: string) =>
@@ -86,7 +106,10 @@ describe("runRelationPathTool", () => {
       maxHops: 6,
       paths: [{ entryIds: ids.slice(0, 7) }],
     });
-    expect(search("7")).toStrictEqual({ kind: "no_path", maxHops: 6 });
+    expect(search("7")).toStrictEqual({
+      kind: "no_path_within_limit",
+      maxHops: 6,
+    });
   });
 
   it("直通の道を返し、展開が 10,000 回を超える時だけ打ち切りを示す", () => {
