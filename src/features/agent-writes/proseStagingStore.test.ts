@@ -227,6 +227,33 @@ describe("再提示の優先", () => {
     );
   });
 
+  it("取得時の通知世代で引き渡す", () => {
+    state().requestResurface("other");
+    const { resurfaceNonce } = state();
+    const { hold } = bind();
+    expect(hold.handOff(proposal, scope, resurfaceNonce)).toEqual({ ok: true });
+  });
+
+  it("別場面の通知後も引渡しを受け付け、保持を続ける", () => {
+    const { hold } = bind();
+    state().requestResurface("other");
+    expect(hold.handOff(proposal, scope, 0)).toEqual({ ok: true });
+    expect(state().reproposalHold).toBe(hold);
+  });
+
+  it("同じ場面と別場面の通知が続くと、同じ場面の最新世代で引き渡す", () => {
+    const { hold } = bind();
+    state().requestResurface(scope.sceneId);
+    state().requestResurface("other");
+    const release = vi.spyOn(hold, "release");
+    expect(hold.handOff(proposal, scope, 0)).toEqual({
+      ok: false,
+      reason: "stale-notice",
+    });
+    expect(release).not.toHaveBeenCalled();
+    expect(hold.handOff(proposal, scope, 1)).toEqual({ ok: true });
+  });
+
   it("結び付いた通知が抑止されたときは優先だけを解いて通常の引渡しに戻す", () => {
     const { hold, pane } = bind();
     const notice = hold.notice(pane, 0);

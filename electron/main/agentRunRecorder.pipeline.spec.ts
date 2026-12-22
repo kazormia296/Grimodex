@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AgentRunErrorCode } from "../shared/agentRunTypes.js";
+import { summaryPlain } from "../shared/summaryDocument.js";
 import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
 import {
@@ -831,17 +832,15 @@ describe("AgentRun recorder against the real Native addon", () => {
       ok: false,
       error: expect.stringContaining("IDEMPOTENCY_CONFLICT"),
     });
-    expect(
-      JSON.parse(
-        await native.dbExecute(
-          "SELECT summary, version FROM codex_entries WHERE project_id = ? AND id = ?",
-          [projectId, entry.id],
-          "all",
-        ),
+    const { rows } = JSON.parse(
+      await native.dbExecute(
+        "SELECT summary, version FROM codex_entries WHERE project_id = ? AND id = ?",
+        [projectId, entry.id],
+        "all",
       ),
-    ).toMatchObject({
-      rows: [{ summary: "Second update", version: entry.version + 2 }],
-    });
+    );
+    expect(rows).toMatchObject([{ version: entry.version + 2 }]);
+    expect(summaryPlain(rows[0].summary)).toBe("Second update");
   });
 
   it("opens and decides a recorded tool call through the real approval exchange", async () => {
