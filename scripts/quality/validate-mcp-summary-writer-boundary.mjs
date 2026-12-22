@@ -89,9 +89,29 @@ function checkFile(file, source) {
     return i + 1;
   }
 
+  // A `use` statement rooted at `grimodex_db::` (plain or grouped).
+  function inGrimodexDbUse(i) {
+    for (let j = i - 1; j >= 0 && tokens[j] !== ";"; j--) {
+      if (tokens[j] === "use") {
+        return tokens[j + 1] === "grimodex_db" && tokens[j + 2] === "::";
+      }
+    }
+    return false;
+  }
+
   for (const [i, name] of tokens.entries()) {
     if (name === "grimodex_db" && tokens[i + 1] === "::") {
       checkPath(i + 2, name);
+    }
+    // Every `agent_writes` must be reached as `grimodex_db::agent_writes`
+    // (directly or in a grimodex_db use tree). Crate aliases (`g::`), globs
+    // and bare module names would otherwise bypass the table.
+    if (
+      name === "agent_writes" &&
+      !(tokens[i - 1] === "::" && tokens[i - 2] === "grimodex_db") &&
+      !inGrimodexDbUse(i)
+    ) {
+      denied.add(i);
     }
     if (FORBIDDEN.test(name) || denied.has(i)) {
       errors.push(`${file}:${lines[i]}: ${name}`);

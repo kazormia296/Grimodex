@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 
@@ -9,7 +9,15 @@ function validateFixture(t, file, source) {
   const scratchpad = path.resolve(import.meta.dirname, "../../scratchpad");
   mkdirSync(scratchpad, { recursive: true });
   const repoRoot = mkdtempSync(path.join(scratchpad, "mcp-writer-"));
-  t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(repoRoot, { recursive: true, force: true });
+    // Remove the shared fixture parent only when this test left it empty.
+    try {
+      rmdirSync(scratchpad);
+    } catch {
+      // Not empty: another fixture or the caller still owns it.
+    }
+  });
   const target = path.join(repoRoot, "src-tauri/crates/grimodex-mcp/src", file);
   mkdirSync(path.dirname(target), { recursive: true });
   writeFileSync(target, source);
@@ -72,6 +80,22 @@ describe("validate-mcp-summary-writer-boundary", () => {
     assert.deepEqual(validateFixture(t, "tools/codex.rs", source), [
       "tools/codex.rs:1: unknown_impl",
     ]);
+  });
+
+  it("rejects crate aliases, globs and bare module paths to agent_writes", (t) => {
+    const cases = [
+      "use grimodex_db as g;\nfn f() { g::agent_writes::evil_impl(); }",
+      "use grimodex_db::*;\nfn f() { agent_writes::evil_impl(); }",
+      "use grimodex_db::{self as g};\nfn f() { g::agent_writes::evil_impl(); }",
+      "extern crate grimodex_db as g;\nfn f() { g::agent_writes::evil_impl(); }",
+    ];
+    for (const source of cases) {
+      const errors = validateFixture(t, "tools/codex.rs", source);
+      assert.ok(
+        errors.some((line) => line.endsWith(": agent_writes")),
+        `expected an agent_writes violation for: ${source}`,
+      );
+    }
   });
 
   it("rejects wildcard and module imports that bypass the list", (t) => {
