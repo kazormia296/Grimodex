@@ -205,4 +205,16 @@ describe("ChatMessage — 停止の印（stopped）", () => {
     await waitBadgeFetched();
     expect(screen.queryByTestId("badge-stopped-m1")).toBeNull();
   });
+
+  it("再開中（resuming）の返答には、停止の印を出さない", async () => {
+    renderMsg({
+      metadata: JSON.stringify({
+        tool_calls: [],
+        stopped: true,
+        resuming: true,
+      }),
+    });
+    await waitBadgeFetched();
+    expect(screen.queryByTestId("badge-stopped-m1")).toBeNull();
+  });
 });
