@@ -1,6 +1,11 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
+  _resetProseAdmissionForTests,
   createProseAdmission,
+  getProseAdmission,
+  PROSE_ADMISSION_ENABLED,
   type AutoFacts,
   type ProseOwner,
 } from "./proseAdmission";
@@ -1056,4 +1061,40 @@ describe("prose decisions", () => {
       expect(queue.decide(current, auto)).toBe("auto");
     }
   });
+});
+
+it("provides one closed shared admission", () => {
+  expect(PROSE_ADMISSION_ENABLED).toBe(false);
+  const first = getProseAdmission();
+  expect(getProseAdmission()).toBe(first);
+  _resetProseAdmissionForTests();
+  expect(getProseAdmission()).not.toBe(first);
+  _resetProseAdmissionForTests();
+});
+
+it("keeps the admission without production callers", () => {
+  const files = execFileSync(
+    "git",
+    ["ls-files", "-z", "--", "src", "electron"],
+    {
+      encoding: "utf8",
+      timeout: 10000,
+    },
+  )
+    .split("\0")
+    .filter((file) => /\.tsx?$/u.test(file));
+  const production = files.filter(
+    (file) =>
+      file !== "src/features/agent-writes/proseAdmission.ts" &&
+      !/\.(?:test\.tsx?|spec\.ts)$/u.test(file),
+  );
+  const importsAdmission = (file: string) =>
+    /\b(?:from|import(?:\s*\()?|require\s*\()\s*["'`](?:@|\.\.?)\/(?:[^"'`\r\n]*\/)?proseAdmission(?:\.[jt]sx?)?["'`]/u.test(
+      readFileSync(file, "utf8"),
+    );
+  const control = "src/features/agent-writes/proseStagingStore.test.ts";
+  expect(production.length).toBeGreaterThan(0);
+  expect(files).toContain(control);
+  expect(importsAdmission(control)).toBe(true);
+  expect(production.filter(importsAdmission)).toEqual([]);
 });

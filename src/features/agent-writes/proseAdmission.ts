@@ -493,3 +493,15 @@ export function createProseAdmission(current = captureProseOwner) {
     },
   };
 }
+
+export const PROSE_ADMISSION_ENABLED: boolean = false;
+
+let shared: ReturnType<typeof createProseAdmission> | undefined;
+
+export function getProseAdmission(): ReturnType<typeof createProseAdmission> {
+  return (shared ??= createProseAdmission());
+}
+
+export function _resetProseAdmissionForTests(): void {
+  shared = undefined;
+}
