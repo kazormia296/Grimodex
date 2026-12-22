@@ -82,6 +82,7 @@ const atStart: {
 const ownedWrites: string[] = [];
 const gates: (() => void)[] = [];
 const saves: Promise<void>[] = [];
+const foreshadowReply: { rows: unknown[] } = { rows: [] };
 let unsubscribe: () => void;
 
 function gate() {
@@ -137,7 +138,7 @@ function installBridge() {
           contentUpdatedAt: new Date().toISOString(),
           placedBeatPreview: null,
           unplacedBeatPreview: null,
-          foreshadowRows: [],
+          foreshadowRows: foreshadowReply.rows,
           dbTransactionCount: 1,
         },
       };
@@ -233,6 +234,7 @@ afterEach(async () => {
     saves.length =
     gates.length =
       0;
+  foreshadowReply.rows = [];
   send.mockReset();
   vi.clearAllMocks();
   vi.restoreAllMocks();
@@ -573,4 +575,21 @@ it("L11 「自分の版を残す」の直後の AI は前倒しで書かず、�
   expect(issues).toHaveLength(1);
   expect(db[A].version).toBe(5);
   expect(send).toHaveBeenCalledOnce();
+});
+
+it("伏線の印がある場面でも、本文の保存の後に連続表示の AI が始まる", async () => {
+  foreshadowReply.rows = [{ id: "foreshadow-linear", version: 1 }];
+  const errors = vi.spyOn(toast, "error");
+  const { editor } = await mount();
+  type(editor);
+  await slash(editor);
+  await tick(delay + 50);
+  expect({ issues, atStart, sends: send.mock.calls.length }).toEqual({
+    issues: [first],
+    atStart: [started(1, "稿甲", 1)],
+    sends: 1,
+  });
+  expect(errors).not.toHaveBeenCalledWith(
+    i18next.t("inlineAi.saveNotConfirmed"),
+  );
 });
