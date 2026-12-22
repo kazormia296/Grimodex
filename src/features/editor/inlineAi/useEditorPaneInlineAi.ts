@@ -1,9 +1,15 @@
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
 import type { Editor } from "@tiptap/core";
+import {
+  useProseStagingStore,
+  type PendingProseProposal,
+} from "@/features/agent-writes/proseStagingStore";
+import { acquireReproposalPriority } from "@/features/agent-writes/reproposalPriority";
 import { isElectron } from "@/lib/shell";
-import type { DocumentKey } from "../document/documentKey";
-import type { GroupIndex } from "../tabStore";
+import { encodeDocumentKey, type DocumentKey } from "../document/documentKey";
+import { useTabStore, type GroupIndex } from "../tabStore";
 import type { StagedProsePorts } from "./applyStagedProse";
+import { isSceneDisplayedInBothGroups } from "./editorDocumentRegistry";
 import { useAgentProseStaging } from "./useAgentProseStaging";
 import {
   useInlineAiDiff,
@@ -48,12 +54,86 @@ export function useEditorPaneInlineAi({
   isDirtyRef,
   schedule,
 }: EditorPaneInlineAiOptions) {
+  const previewProposal = useRef<PendingProseProposal | null>(null);
+  const acceptedProposal = useRef<PendingProseProposal | null>(null);
+  const savedStarts = useRef<WeakSet<() => boolean> | null>(null);
+  const prepareSinglePaneStart: PrepareInlineAiSave | undefined =
+    isDatabaseScene && prepareSave
+      ? (canSave) => {
+          if (
+            !isElectron() ||
+            !dbNativeEditor ||
+            (splitSceneKey &&
+              isSceneDisplayedInBothGroups(nodeId, useTabStore.getState()))
+          )
+            return prepareSave(canSave);
+
+          const { pending, reproposalHold, enqueue } =
+            useProseStagingStore.getState();
+          if (reproposalHold) return "deferred";
+          if (savedStarts.current?.delete(canSave)) return "done";
+          const proposal = acceptedProposal.current;
+          const watch = proseRevertWatch.get(nodeId);
+          const key = inlineAiProjection.documentKeyRef?.current;
+          if (
+            !isDirtyRef.current ||
+            !key ||
+            key.id !== nodeId ||
+            !watch ||
+            watch.editor !== dbNativeEditor ||
+            proposal?.sceneId !== nodeId ||
+            proposal.stagingId !== watch.stagingId ||
+            (pending && pending.stagingId !== watch.stagingId) ||
+            pending?.receipt ||
+            JSON.stringify(dbNativeEditor.state.doc.toJSON()) !==
+              watch.preContentJson ||
+            captureSave()?.binding.loadedVersion == null
+          )
+            return prepareSave(canSave);
+
+          if (!pending) enqueue({ ...proposal, receipt: undefined });
+          const hold = acquireReproposalPriority(
+            {
+              sceneId: nodeId,
+              documentKey: encodeDocumentKey(key),
+              projectionKey: inlineAiProjection.keyRef.current,
+              groupIndex,
+            },
+            watch.stagingId,
+          );
+          if (!hold) return prepareSave(canSave);
+          const saving = prepareSave(canSave);
+          if (typeof saving === "string") {
+            hold.release(saving === "failed" ? "save-failed" : "normal-save");
+            return saving;
+          }
+          return saving.then(
+            (result) => {
+              if (result !== "done") {
+                hold.release(
+                  result === "failed" ? "save-failed" : "normal-save",
+                );
+                return result;
+              }
+              if (useProseStagingStore.getState().reproposalHold !== hold)
+                return result;
+              // 再確認にも押下時の canSave が渡るので、その押下だけに保存結果を引き継ぐ。
+              (savedStarts.current ??= new WeakSet()).add(canSave);
+              return "deferred";
+            },
+            () => {
+              hold.release("save-failed");
+              return "failed";
+            },
+          );
+        }
+      : undefined;
   const inlineAiDiff = useInlineAiDiff(
     dbNativeEditor,
     groupIndex,
     inlineAiProjection,
     splitSceneKey,
-    isDatabaseScene ? prepareSave : undefined,
+    prepareSinglePaneStart,
   );
   const { generate, retry, showProvidedText } = inlineAiDiff;
   // 分割ビューで両ペインが同じツールバーを二重表示しないよう、pending セッションを
@@ -81,7 +161,11 @@ export function useEditorPaneInlineAi({
     () =>
       isElectron() && isDatabaseScene
         ? {
-            captureSave,
+            captureSave: () => {
+              const snapshot = captureSave();
+              previewProposal.current = useProseStagingStore.getState().pending;
+              return snapshot;
+            },
             isCurrentEditor: (candidate: Editor) =>
               mounted.current &&
               !candidate.isDestroyed &&
@@ -103,7 +187,7 @@ export function useEditorPaneInlineAi({
     ],
   );
   const {
-    acceptWithStaging,
+    acceptWithStaging: acceptStagedProse,
     rejectWithStaging,
     deferWithStaging,
     isApplyingStagedProse,
@@ -116,6 +200,12 @@ export function useEditorPaneInlineAi({
     inlineAiProjection,
     groupIndex,
   );
+  const acceptWithStaging = useCallback(async () => {
+    const proposal = previewProposal.current;
+    await acceptStagedProse();
+    if (proposal?.stagingId === proseRevertWatch.get(nodeId)?.stagingId)
+      acceptedProposal.current = proposal;
+  }, [acceptStagedProse, nodeId]);
   // 差分の間は保存せず、生成文の挿入前に止まった場合だけ打鍵の予約を戻す。
   const inlineAiStatus = useInlineAiStore((s) => s.status);
   useLayoutEffect(() => {
