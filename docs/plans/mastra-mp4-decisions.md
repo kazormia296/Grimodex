@@ -2044,3 +2044,9 @@ DR-MP4-54〜56 の後に、4c-1 の「範囲」と受入れの項目を `master`
 - `send-accepted` は audit の begin の前に出るので、begin の待ちの間の Stop では、送らなかった send の通知が残る。受け側を作る 4c-2 で位置を決める。
 
 **残る点：** 方針の DB への反映の遅れ（K-17。Q5 で受容済み）。DR-MP4-56 の未確認（packaged の tokenizer の実読込など）は変わらない。
+
+### DR-MP4-59 chat の回の監査の操作 ID を、turn の ID にそろえる（技術判断。2026-12-23）
+
+chat の回の監査の sink に、その turn の `turnId` を `operationId` として渡す。この turn の chat の送信の行と、送信に添える監査の文脈が、同じ操作 ID を持つ。`executionId` は送信ごとに新しい値、`parentExecutionId` は `null` のまま（DR-MP4-53 の (1)）。この項は、`:219` の「sink は自前の UUID」を、chat の回について改める。
+
+行の項目、表、送信の引数、IPC の欄は増えない。行の hash は保存された操作 ID から計算し直すので、操作 ID の違う実行が同じ記録に並んでも、照合と書き出しは成り立つ。使用量の記録（`ai_usage`）は操作 ID を持たない（K-8）。
