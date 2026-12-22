@@ -73,6 +73,137 @@ fn record(
 }
 
 #[test]
+fn session_tasks_reverted_is_unresolved_stage_evidence() {
+    let reverted = Outcome::parse("reverted").expect("stage outcome");
+    assert_eq!(reverted.as_str(), "reverted");
+    assert!(is_valid_effect_outcome(Some("stage"), Some("reverted")));
+    assert!(!is_valid_effect_outcome(Some("read"), Some("reverted")));
+    let evidence = evidence_from_links(&[("tool_call", Some("stage"), Some("reverted"))]);
+    assert!(evidence.has_unresolved_proposal);
+    assert!(!evidence.has_applied_proposal);
+}
+
+#[test]
+fn session_tasks_main_rejects_reverted_outcome() {
+    let db = fixture();
+    add(&db, &["t"]);
+    record(&db, "t", "stage", Effect::Stage, Outcome::Proposed).unwrap();
+    let input = serde_json::json!({
+        "op":"record_task_link", "projectId":PROJECT, "chatSessionId":CHAT,
+        "taskId":"t", "kind":"tool_call", "refId":"stage", "effect":"stage", "outcome":"reverted"
+    });
+    assert!(matches!(
+        session_work_main(&db, input),
+        Err(Error::InvalidInput)
+    ));
+}
+
+#[test]
+fn session_tasks_main_rejects_unknown_update_and_link_fields() {
+    let db = fixture();
+    add(&db, &["t"]);
+    for input in [
+        serde_json::json!({
+            "op":"update_plan_agent", "projectId":PROJECT, "chatSessionId":CHAT,
+            "update":{"kind":"reorder_tasks", "planId":PLAN, "expectedPlanVersion":1,
+                      "taskIds":["t"], "actor":"author"}
+        }),
+        serde_json::json!({
+            "op":"record_task_link", "projectId":PROJECT, "chatSessionId":CHAT,
+            "taskId":"t", "kind":"tool_call", "refId":"stage", "effect":"stage",
+            "outcome":"proposed", "actor":"author"
+        }),
+    ] {
+        assert!(matches!(
+            session_work_main(&db, input),
+            Err(Error::InvalidInput)
+        ));
+    }
+}
+
+#[test]
+fn session_tasks_agent_done_for_no_write_and_confirmed_write() {
+    let db = fixture();
+    add(&db, &["read", "write"]);
+    agent_set_task_status(&db, PROJECT, CHAT, "read", 0, Status::Done, None).unwrap();
+    record(&db, "write", "call", Effect::Mutate, Outcome::Pending).unwrap();
+    record(&db, "write", "call", Effect::Mutate, Outcome::Confirmed).unwrap();
+    agent_set_task_status(&db, PROJECT, CHAT, "write", 1, Status::Done, None).unwrap();
+    for task in stored_plan(&db, PLAN).tasks {
+        assert_eq!(task.done_by, Some(DoneBy::Agent));
+    }
+}
+
+#[test]
+fn session_tasks_reopen_conflicts_on_stale_task_or_plan_version() {
+    let db = fixture();
+    add(&db, &["t"]);
+    agent_set_task_status(&db, PROJECT, CHAT, "t", 0, Status::Done, None).unwrap();
+    let closed = stored_plan(&db, PLAN);
+    assert_eq!(closed.status, PlanStatus::Closed);
+    for stale_task in [true, false] {
+        let mut snapshot = closed.clone();
+        if stale_task {
+            snapshot.tasks[0].version -= 1;
+        } else {
+            snapshot.version -= 1;
+        }
+        let result = write::immediate(&db, |tx| {
+            write::reopen_task(tx, &snapshot.tasks[0], &snapshot, Status::Review, None)
+        });
+        assert!(matches!(result, Err(Error::Conflict)));
+        assert_eq!(stored_plan(&db, PLAN), closed);
+    }
+}
+
+#[test]
+fn session_tasks_text_rejects_nul_and_reads_surrogate_with_other_tasks() {
+    let db = fixture();
+    for task in [
+        NewTask {
+            title: "a\0b",
+            ..new_task("a")
+        },
+        NewTask {
+            criterion: Some("a\0b"),
+            ..new_task("a")
+        },
+    ] {
+        assert!(matches!(
+            add_tasks(&db, PROJECT, CHAT, PLAN, &[task]),
+            Err(Error::InvalidInput)
+        ));
+    }
+    add(&db, &["a", "b"]);
+    assert!(matches!(
+        agent_set_task_status(&db, PROJECT, CHAT, "a", 0, Status::Blocked, Some("a\0b")),
+        Err(Error::InvalidInput)
+    ));
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE session_work_tasks SET title = CAST(x'EDA080' AS TEXT),
+                    criterion = CAST(x'EDA080' AS TEXT), status_reason = CAST(x'EDA080' AS TEXT)
+             WHERE task_id = 'a'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let tasks = active(&db).tasks;
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks[0].title.contains('\u{fffd}'));
+    assert!(tasks[0].criterion.as_ref().unwrap().contains('\u{fffd}'));
+    assert!(tasks[0]
+        .status_reason
+        .as_ref()
+        .unwrap()
+        .contains('\u{fffd}'));
+    assert_eq!(tasks[1].title, "Task");
+    assert_eq!(tasks[1].criterion, None);
+    assert_eq!(tasks[1].status_reason, None);
+}
+
+#[test]
 fn add_tasks_replay_cannot_raise_write_expectation() {
     let db = fixture();
     add(&db, &["a", "b"]);
@@ -338,6 +469,52 @@ fn recorded_final_link_outcomes_ignore_replays_and_reject_conflicting_outcomes()
             assert_eq!(active(&db), before);
         }
     }
+}
+
+#[test]
+fn failed_stage_link_ignores_a_proposed_replay() {
+    let db = fixture();
+    add(&db, &["task"]);
+    record(&db, "task", "ps-failed", Effect::Stage, Outcome::Failed).unwrap();
+    let before = active(&db);
+    assert_eq!(
+        main_record_task_link(
+            &db,
+            PROJECT,
+            CHAT,
+            "task",
+            LinkKind::ToolCall,
+            "ps-failed",
+            Some(Effect::Stage),
+            Some(Outcome::Proposed),
+        )
+        .unwrap(),
+        LinkRecord::Unchanged
+    );
+    assert_eq!(active(&db), before);
+}
+
+#[test]
+fn reverted_stage_link_ignores_a_proposed_replay() {
+    let db = fixture();
+    add(&db, &["task"]);
+    record(&db, "task", "ps-reverted", Effect::Stage, Outcome::Reverted).unwrap();
+    let before = active(&db);
+    assert_eq!(
+        main_record_task_link(
+            &db,
+            PROJECT,
+            CHAT,
+            "task",
+            LinkKind::ToolCall,
+            "ps-reverted",
+            Some(Effect::Stage),
+            Some(Outcome::Proposed),
+        )
+        .unwrap(),
+        LinkRecord::Unchanged
+    );
+    assert_eq!(active(&db), before);
 }
 
 #[test]

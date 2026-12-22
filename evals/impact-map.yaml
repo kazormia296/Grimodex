@@ -321,6 +321,8 @@ rules:
       - electron/shared/ipcContract.test.ts
       - scripts/quality/validate-change-feed-writers.mjs
       - scripts/quality/validate-change-feed-writers.test.mjs
+      - scripts/quality/validate-mcp-summary-writer-boundary.mjs
+      - scripts/quality/validate-mcp-summary-writer-boundary.test.mjs
       - src-tauri/crates/grimodex-core/src/canonical_json.rs
       - src-tauri/crates/grimodex-core/tests/canonical_json.rs
       - src-tauri/crates/grimodex-core/src/narrative_ir.rs
