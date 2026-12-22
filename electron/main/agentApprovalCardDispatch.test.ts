@@ -159,6 +159,46 @@ const fixtures: Record<ToolName, Fixture> = {
 };
 
 describe("buildAgentApprovalCard", () => {
+  it.each(["event_field_locked", "event_no_change"] as const)(
+    "refuses update_event with %s even with a usable preview",
+    (updateRefusal) => {
+      const { modelInput, facts } = fixtures.update_event;
+      for (const preview of [undefined, facts]) {
+        expect(
+          buildAgentApprovalCard("update_event", modelInput, {
+            refLabels,
+            ...preview,
+            updateRefusal,
+          }),
+        ).toStrictEqual({ kind: "refused", reason: updateRefusal });
+      }
+    },
+  );
+
+  it.each(
+    AGENT_APPROVAL_PROTECTED_TOOL_NAMES.filter(
+      (tool) => tool !== "update_event",
+    ),
+  )("ignores update refusals for %s", (tool) => {
+    const { modelInput, facts } = fixtures[tool];
+    const expected = buildAgentApprovalCard(tool, modelInput, {
+      refLabels,
+      ...facts,
+    });
+    for (const updateRefusal of [
+      "event_field_locked",
+      "event_no_change",
+    ] as const) {
+      expect(
+        buildAgentApprovalCard(tool, modelInput, {
+          refLabels,
+          ...facts,
+          updateRefusal,
+        }),
+      ).toStrictEqual(expected);
+    }
+  });
+
   it.each(AGENT_APPROVAL_PROTECTED_TOOL_NAMES)(
     "builds the card for %s",
     (toolName) => {
