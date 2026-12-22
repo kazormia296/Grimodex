@@ -14,6 +14,7 @@ import { getTableColumns, getTableName } from "drizzle-orm";
 import i18next from "i18next";
 import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { replaceSummary, summaryText } from "./summaryField.testSupport";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
@@ -1301,11 +1302,14 @@ it("同時に帯がある時、項目の保持は要約だけを書き、欄の�
   await elapse(1000);
 
   expect(updateEntry).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ summary: "要約の下書き", baseVersion: 2 }),
+    expect.objectContaining({
+      summary: summaryDocFromPlain("要約の下書き"),
+      baseVersion: 2,
+    }),
   );
   expect(savedEntry()).toEqual({
     ...before,
-    summary: "要約の下書き",
+    summary: summaryDocFromPlain("要約の下書き"),
     version: 3,
   });
   expect(itemBanner.queryByTestId(keepId)).not.toBeInTheDocument();

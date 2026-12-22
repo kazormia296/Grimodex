@@ -4,10 +4,7 @@
  */
 import i18next from "i18next";
 import { toast } from "sonner";
-import {
-  summaryDisplay,
-  summaryLF,
-} from "@/../electron/shared/summaryDocument";
+import { summaryDraftFromStored } from "./summaryDraft";
 import { useDetachedDraft } from "@/hooks/detachedDrafts";
 import {
   AlreadyNotifiedSaveError,
@@ -26,16 +23,16 @@ const FIELDS: readonly CodexTextField[] = ["summary", "content", "notes"];
 
 type Texts = Partial<Record<CodexTextField, string | null>>;
 
-/** 送った概要は文書に見えても平文。本文とメモの `{}` は空。 */
+/** 送った概要は下書きのまま。本文とメモの `{}` は空。 */
 function sentText(data: Texts, field: CodexTextField): string {
   const raw = data[field] ?? "";
-  if (field === "summary") return summaryLF(raw);
+  if (field === "summary") return raw;
   return raw === "{}" ? "" : raw;
 }
 
 function storedText(row: Texts, field: CodexTextField): string {
   return field === "summary"
-    ? summaryDisplay(row.summary)
+    ? summaryDraftFromStored(row.summary)
     : sentText(row, field);
 }
 
@@ -85,9 +82,7 @@ export function createCodexDraftBase(
       }
     },
     same(field, value) {
-      return (
-        base.saved[field] === (field === "summary" ? summaryLF(value) : value)
-      );
+      return base.saved[field] === value;
     },
     // 版は項目全体で進むので、欄の値で比べる（DR-M4G-23）。
     async assertStillBased(data) {

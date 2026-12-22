@@ -13,6 +13,10 @@ import {
 import { getTableColumns, getTableName } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  summaryDisplay,
+  summaryDocFromPlain,
+} from "@/../electron/shared/summaryDocument";
+import {
   isSummaryEditorDom,
   replaceSummary,
   summaryText,
@@ -550,7 +554,9 @@ async function edit(surface: Surface, value = draft) {
 }
 
 function stored(field: Field) {
-  return field === "summary" ? row().summary : body(row()[field]);
+  return field === "summary"
+    ? summaryDisplay(row().summary as string)
+    : body(row()[field]);
 }
 
 async function replay(direction: "undo" | "redo") {
@@ -729,10 +735,10 @@ it.each(["name", "aliases", "readings", "summary"] as const)(
       await flush();
       expect(row()).toMatchObject({
         name: entry.name,
-        summary: draft,
+        summary: summaryDocFromPlain(draft),
         version: 3,
       });
-      expectSaved(2, 2, { summary: draft });
+      expectSaved(2, 2, { summary: summaryDocFromPlain(draft) });
     } else {
       await act(async () => {
         if (field === "aliases") fireEvent.keyDown(input, { key: "Enter" });
@@ -1125,7 +1131,7 @@ it.each([
     if (edits) expect(log[2].sent).toStrictEqual({ type: "location" });
     await edit("summary");
     await flush();
-    expectSaved(3, 3, { summary: draft });
+    expectSaved(3, 3, { summary: summaryDocFromPlain(draft) });
     await edit("central", "central draft");
     await flush();
     expectSaved(4, 4, { content: row().content });
@@ -1476,7 +1482,7 @@ it("an unversioned phase title save advances a dirty base editor and the detail 
   expect(row()).toMatchObject({
     version: 3,
     name: "Stage title",
-    summary: "Saved summary",
+    summary: summaryDocFromPlain("Saved summary"),
   });
   expect(log).toMatchObject([
     { base: 0, ok: true },

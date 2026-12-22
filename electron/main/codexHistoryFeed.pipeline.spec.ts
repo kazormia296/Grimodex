@@ -336,6 +336,61 @@ it("undoes a Codex creation after redoing it", async () => {
   await expectLabel("codex_entries", id, null);
 });
 
+it("概要の下書きを保存し、文字と出典を同じ下書きに読み戻せる", async () => {
+  const { summaryDraftFromPlain, summaryDraftFromStored } = await renderer(
+    "@/features/codex/components/summaryDraft",
+  );
+  const { useCodexStore } = await renderer("@/features/codex/codexStore");
+  const id = await createCodex("Summary", "初期値");
+  const attrs = {
+    source: "ai",
+    timestamp: "10:00",
+    model: "123",
+    chatMessageId: "message",
+    traceId: "trace",
+    toolName: "tool",
+    toolVersion: "1.0",
+    manualOverride: true,
+    originalLength: 2,
+  };
+  const marked = JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          {
+            type: "text",
+            text: "概要",
+            marks: [{ type: "authorship", attrs }],
+          },
+        ],
+      },
+    ],
+  });
+  for (const [draft, expected] of [
+    [summaryDraftFromPlain(""), ""],
+    [summaryDraftFromStored(marked), "概要"],
+    [summaryDraftFromPlain('{"type":"doc"}'), '{"type":"doc"}'],
+    [summaryDraftFromPlain("\ud800"), "�"],
+    [summaryDraftFromPlain(marked), marked],
+    [summaryDraftFromStored(marked), "概要"],
+  ]) {
+    expect(
+      await useCodexStore.getState().updateText(id, { summary: draft }),
+    ).toMatchObject({ persisted: true });
+    const [{ summary }] = await query<{ summary: string }>(
+      "SELECT summary FROM codex_entries WHERE id = ?",
+      [id],
+    );
+    expect(summaryPlain(summary)).toBe(expected);
+    expect(summaryDraftFromStored(summary)).toBe(draft);
+    if (expected === "概要")
+      expect(JSON.parse(summary)).toEqual(JSON.parse(marked));
+    if (!expected) expect(summary).toBe("");
+  }
+});
+
 it("restores the stored summary even when replay sends display text", async () => {
   const raw = `{ "type": "doc", "content": [
     {"type":"paragraph","content":[{"type":"text","text":"概要"}]}

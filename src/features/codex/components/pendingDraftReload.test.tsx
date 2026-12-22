@@ -8,6 +8,7 @@ import {
   screen,
 } from "@testing-library/react";
 import type { Editor } from "@tiptap/core";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -224,7 +225,7 @@ describe("項目の詳細欄の保存待ち", () => {
       replaceRichText("手元の文");
 
       await advance(1000);
-      expect(persisted.summary).toBe("手元の要約");
+      expect(summaryDisplay(persisted.summary)).toBe("手元の要約");
       expect(persisted[field]).toBe(initial[field]);
       expect(isDirty()).toBe(true);
 
@@ -327,7 +328,7 @@ describe("項目の詳細欄の保存待ち", () => {
       fireEvent.click(screen.getByTestId("external-edit-keep"));
     });
     expect(writeText).toHaveBeenCalledTimes(1);
-    expect(persisted.summary).toBe("手元の要約");
+    expect(summaryDisplay(persisted.summary)).toBe("手元の要約");
     expect(persisted.content).toBe(doc("中央の本文"));
     expect(screen.queryByTestId(conflictTestId)).toBeNull();
     expect(isDirty()).toBe(false);

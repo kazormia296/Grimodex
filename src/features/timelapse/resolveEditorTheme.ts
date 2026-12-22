@@ -109,7 +109,7 @@ export function resolveEditorTheme(): EditorRenderTheme {
 
     // フォントは live エディタ面の computed を採用(serif/18px/lineHeight 2.0→px を解決済)。
     const editorNode = document.querySelector<HTMLElement>(
-      ".tiptap, .ProseMirror",
+      ".tiptap:not([data-ui-typography]), .ProseMirror:not([data-ui-typography])",
     );
     const fontCs = editorNode ? getComputedStyle(editorNode) : null;
     const fontFamily = fontCs?.fontFamily?.trim() || DEFAULT_THEME.fontFamily;

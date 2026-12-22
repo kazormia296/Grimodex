@@ -35,6 +35,16 @@ vi.mock("@/components/ui/resizable", () => ({
   ResizableHandle: () => <div data-testid="resizable-handle" />,
 }));
 
+vi.mock("./components/SummaryField", async () => {
+  const { summaryDisplay } =
+    await import("@/../electron/shared/summaryDocument");
+  return {
+    SummaryField: ({ value, testId }: { value: string; testId: string }) => (
+      <textarea readOnly data-testid={testId} value={summaryDisplay(value)} />
+    ),
+  };
+});
+
 // Mock TipTap - provide minimal editor mock
 vi.mock("@tiptap/react", () => {
   const EditorContent = ({

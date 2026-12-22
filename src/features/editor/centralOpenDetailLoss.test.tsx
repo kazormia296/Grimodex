@@ -25,6 +25,7 @@ import type { ReactNode } from "react";
 import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import {
   isSummaryEditable,
   replaceSummary,
@@ -764,7 +765,9 @@ describe(
           "start.[K1][K3]",
         ]);
         expect(dbBody(d.a)).toBe("start.[K1][K3]");
-        expect(h.rows.get(d.a)!.summary).toBe(withSummary ? "meta" : "");
+        expect(summaryDisplay(h.rows.get(d.a)!.summary as string)).toBe(
+          withSummary ? "meta" : "",
+        );
         expect(h.saves.every((s) => s.ok)).toBe(true);
         expect(h.toasts).toEqual([]);
       },
@@ -1711,7 +1714,7 @@ describe(
 
     const stored = (id: string, field: RestoreField) => {
       const value = (h.rows.get(id)![field] as string | undefined) ?? "";
-      if (field === "summary") return value;
+      if (field === "summary") return summaryDisplay(value);
       return value ? plainText(value) : "";
     };
 
@@ -4750,7 +4753,9 @@ describe("帯の「DB から再読み込み」と下書き", () => {
         await act(async () => read.open());
       }
       expect(summaryOf(detail)).toBe("次の項目の要約");
-      expect(h.rows.get(d.b)!.summary).toBe("次の項目の要約");
+      expect(summaryDisplay(h.rows.get(d.b)!.summary as string)).toBe(
+        "次の項目の要約",
+      );
       expect(h.rows.get(d.a)!.summary).toBe("外の要約");
       expect(useExternalWriteStore.getState().conflicts).toEqual([]);
     },
@@ -5022,7 +5027,9 @@ describe("帯の「DB から再読み込み」と下書き", () => {
     });
     await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
     reads.fail = false;
-    expect(h.rows.get(d.a)!.summary).toBe("手元の要約");
+    expect(summaryDisplay(h.rows.get(d.a)!.summary as string)).toBe(
+      "手元の要約",
+    );
     expect(
       detail.container.querySelector('[data-testid="external-edit-conflict"]'),
     ).toBeNull();

@@ -20,6 +20,7 @@ import i18next from "i18next";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import {
   replaceSummary,
   summaryText,
@@ -512,7 +513,9 @@ function changeField(d: Doc, detail: Detail, value: string, shown?: string) {
   });
 }
 const field = (d: Doc) =>
-  h.row![d.kind === "codex" ? "summary" : "title"] as string;
+  d.kind === "codex"
+    ? summaryDisplay(h.row!.summary as string)
+    : (h.row!.title as string);
 
 const waitField = (d: Doc, value: string) =>
   waitFor(() => expect(field(d)).toBe(value), { timeout: 8_000 });

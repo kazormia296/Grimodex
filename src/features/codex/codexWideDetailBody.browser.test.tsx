@@ -7,7 +7,9 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
-import { userEvent } from "vitest/browser";
+import { cdp, userEvent } from "vitest/browser";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
+import { summaryDraftFromEditor } from "./components/summaryDraft";
 import {
   focusSummaryEnd,
   isSummaryEditorDom,
@@ -70,6 +72,10 @@ vi.mock("./CodexIntegrityReport", () => ({
 
 import { CodexManagementPanel } from "./CodexManagementPanel";
 import { useCodexStore } from "./codexStore";
+import {
+  applyRemoteLockEvent,
+  releaseLock,
+} from "./multiwindow/codexEditLockStore";
 import type { CodexEntry } from "./api";
 import { codexEntries, codexEntryPhases } from "@/db/schema";
 import { usePhaseStore } from "./phaseStore";
@@ -80,7 +86,7 @@ import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -110,6 +116,7 @@ function textOf(content: unknown): string {
   return walk(JSON.parse(content as string));
 }
 const dbText = () => textOf(h.row!.content);
+const dbSummary = () => summaryDisplay(h.row!.summary as string);
 const sleep = (ms: number) =>
   act(async () => {
     await new Promise((resolve) => setTimeout(resolve, ms));
@@ -270,7 +277,10 @@ function installBridge() {
 
 let counter = 0;
 
-async function setup(width: number, options: { phase?: boolean } = {}) {
+async function setup(
+  width: number,
+  options: { phase?: boolean; summary?: string } = {},
+) {
   counter += 1;
   const stamp = "2026-01-01T00:00:00.000Z";
   const row = {
@@ -278,7 +288,7 @@ async function setup(width: number, options: { phase?: boolean } = {}) {
     projectId: PROJECT_ID,
     type: "character",
     name: "N",
-    summary: "",
+    summary: options.summary ?? "",
     content: doc("start."),
     icon: null,
     aliases: "[]",
@@ -451,6 +461,188 @@ afterEach(async () => {
 const T = 40_000;
 /** 自動保存（本文は 2 秒）を待つ上限。 */
 const SAVED = { timeout: 15_000 };
+
+describe("概要欄でのキー操作と変換", () => {
+  type Send = (method: string, params: object) => Promise<unknown>;
+  const send: Send = (method, params) =>
+    (cdp() as unknown as { send: Send }).send(method, params);
+  const compose = (text: string) =>
+    send("Input.imeSetComposition", {
+      text,
+      selectionStart: text.length,
+      selectionEnd: text.length,
+    });
+  const ai = {
+    source: "ai",
+    timestamp: "12:00",
+    model: "123",
+    chatMessageId: "msg",
+    traceId: "trace",
+    toolName: "tool",
+    toolVersion: "1.0",
+    manualOverride: false,
+    originalLength: 3,
+  };
+  const text = (text: string, attrs?: object) => ({
+    type: "text",
+    text,
+    ...(attrs && { marks: [{ type: "authorship", attrs }] }),
+  });
+  const line = (...content: object[]) =>
+    JSON.stringify({ type: "doc", content: [{ type: "paragraph", content }] });
+  const initial = line(text("甲乙丙", ai));
+  const edited = line(text("甲", ai), text("字"), text("乙丙", ai));
+  const saves = () =>
+    h.saves.flatMap((s) => (s.summary === undefined ? [] : [s.summary]));
+  async function open(summary = initial, width = NARROW) {
+    const s = await setup(width, { summary });
+    if (width === WIDE) await s.centralReady("start.");
+    else await s.detailReady("start.");
+    const field = () => s.view.getByTestId("codex-detail-summary");
+    const editor = (field() as HTMLElement & { editor: TiptapEditor }).editor;
+    const select = (from: number, to = from) => {
+      editor.commands.setTextSelection({ from, to });
+      editor.view.focus();
+    };
+    select(2);
+    await sleep(50);
+    return { ...s, field, editor, select };
+  }
+  it(
+    "Esc を消費せず Tab で移り、矢印と Delete は一覧に渡さない",
+    async () => {
+      const s = await open();
+      const event = new KeyboardEvent("keydown", {
+        key: "Escape",
+        cancelable: true,
+        bubbles: true,
+      });
+      s.field().dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(false);
+      await userEvent.keyboard("{ArrowUp}{ArrowDown}{Delete}");
+      expect(useCodexStore.getState().selectedEntry?.id).toBe(s.id);
+      expect(s.view.queryByRole("alertdialog")).toBeNull();
+      await userEvent.tab();
+      expect(document.activeElement).not.toBe(s.field());
+      expect(document.activeElement).not.toBe(document.body);
+    },
+    T,
+  );
+  it.each([
+    "再読込",
+    "中央を閉じる",
+    "読み取り専用",
+    "別の項目",
+    "書き切り",
+    "確定",
+    "焦点を移す",
+    "自動保存",
+  ])(
+    "変換中の文字に出典を付けずに残す（%s）",
+    async (mode) => {
+      const plain = mode === "確定" || mode === "焦点を移す";
+      const s = await open(
+        plain ? doc("甲乙丙") : initial,
+        mode === "中央を閉じる" ? WIDE : NARROW,
+      );
+      await compose("字");
+      await sleep(80);
+      expect(s.editor.view.composing).toBe(true);
+      const expected = plain ? doc("甲字乙丙") : edited;
+      if (mode === "再読込") {
+        h.row = { ...h.row, summary: "外", version: 1 };
+        act(() =>
+          useExternalWriteStore
+            .getState()
+            .bumpReloadNonce({ kind: "codex", id: s.id, phaseId: null }),
+        );
+        await waitFor(() =>
+          expect(s.view.getByTestId("external-edit-conflict")).toBeVisible(),
+        );
+        expect(summaryText(s.field())).toBe("甲字乙丙");
+        expect(saves()).toEqual([]);
+        return;
+      }
+      if (mode === "中央を閉じる") {
+        s.resize(NARROW);
+        await s.detailReady("start.");
+      }
+      if (mode === "読み取り専用") {
+        act(() => {
+          releaseLock(s.id);
+          applyRemoteLockEvent({
+            type: "acquire",
+            entryId: s.id,
+            windowId: "panel-codex",
+            ts: Date.now(),
+          });
+        });
+        expect(s.field()).toBeInstanceOf(HTMLTextAreaElement);
+      }
+      if (mode === "別の項目")
+        act(() =>
+          useCodexStore.setState({
+            selectedEntry: { ...h.row, id: "other" } as CodexEntry,
+          }),
+        );
+      if (mode === "書き切り")
+        await act(async () => {
+          await flushAllAutoSaves();
+        });
+      if (mode === "焦点を移す")
+        s.view.getByTestId("codex-detail-name").focus();
+      if (mode === "自動保存") {
+        await sleep(1300);
+        expect(saves()).toEqual([expected]);
+      }
+      if (mode === "確定" || mode === "自動保存")
+        await send("Input.insertText", { text: "字" });
+      await sleep(1300);
+      expect(saves().length).toBeGreaterThan(0);
+      for (const value of saves()) expect(value).toBe(expected);
+      expect(h.row!.summary).toBe(expected);
+      if (mode !== "別の項目") expect(summaryText(s.field())).toBe("甲字乙丙");
+    },
+    T,
+  );
+  it.each(["挿入を取消", "再変換を取消", "区間をまたいで取消", "同じ文で確定"])(
+    "変換終了後の出典まで保存する（%s）",
+    async (mode) => {
+      const multi = mode === "区間をまたいで取消";
+      const other = { ...ai, source: "unknown" };
+      const original = multi
+        ? line(text("甲乙", ai), text("丙丁", other))
+        : initial;
+      const s = await open(original);
+      const insert = mode === "挿入を取消";
+      const commit = mode === "同じ文で確定";
+      const restored = insert ? "" : multi ? "乙丙" : "乙";
+      s.select(2, 2 + restored.length);
+      await compose(commit ? "乙" : "候補");
+      await sleep(80);
+      expect(s.editor.view.composing).toBe(true);
+      if (commit) await send("Input.insertText", { text: "乙" });
+      else if (insert) await compose("");
+      else {
+        // 再変換の取り消しで IME が元の文字を戻してから空の終端通知を送る。
+        await compose(restored);
+        await sleep(50);
+        s.field().dispatchEvent(
+          new CompositionEvent("compositionend", { bubbles: true, data: "" }),
+        );
+      }
+      await sleep(1300);
+      const expected = commit
+        ? line(text("甲", ai), text("乙"), text("丙", ai))
+        : multi
+          ? line(text("甲", ai), text("乙丙"), text("丁", other))
+          : original;
+      expect(summaryDraftFromEditor(s.editor.getJSON())).toBe(expected);
+      expect(saves().at(-1)).toBe(expected);
+    },
+    T,
+  );
+});
 
 describe("広い表示と中央の Codex タブ", () => {
   it.each([
@@ -747,14 +939,14 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
         await s.typeAtEnd(s.central()!, "(T1)");
         await typeBaseSummary(s, "S1");
         // 要約の保存が先に届いて版が進み、中央はまだ保存していない。
-        await waitFor(() => expect(h.row!.summary).toBe("S1"), SAVED);
+        await waitFor(() => expect(dbSummary()).toBe("S1"), SAVED);
         expect(s.contentSaves()).toEqual([]);
         // 版を引き継いだ中央は、その後の保存が拒まれず、打った文が残る。
         await waitFor(() => expect(dbText()).toBe("start.(T1)"), {
           timeout: 20_000,
         });
         await sleep(2500);
-        expect(h.row!.summary).toBe("S1");
+        expect(dbSummary()).toBe("S1");
         expect(dbText()).toBe("start.(T1)");
         expect(s.contentSaves().every((save) => save.ok)).toBe(true);
       } finally {
@@ -779,7 +971,7 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
       await waitFor(() => expect(s.central()).toBeDefined(), {
         interval: 10,
       });
-      expect(h.row!.summary).toBe("S1");
+      expect(dbSummary()).toBe("S1");
     },
     T,
   );
@@ -1055,7 +1247,7 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
       // 項目の行は読み終え、Phase の行の読込みを待っている間に要約を保存する。
       await sleep(300);
       await typeBaseSummary(s, "S1");
-      await waitFor(() => expect(h.row!.summary).toBe("S1"), SAVED);
+      await waitFor(() => expect(dbSummary()).toBe("S1"), SAVED);
       await sleep(200);
       expect(s.detailVisible()).toBe(false);
       h.holdPhaseRead = null;
@@ -1067,7 +1259,7 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
       await typeBaseSummary(s, "S2");
       await s.typeAtEnd(s.detail()!, "(D1)");
       await waitFor(() => {
-        expect(h.row!.summary).toBe("S1S2");
+        expect(dbSummary()).toBe("S1S2");
         expect(dbText()).toBe("start.(D1)");
       }, SAVED);
       expect(h.saves.every((save) => save.ok)).toBe(true);
@@ -1279,7 +1471,7 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
       expect(summaryText(s.view.getByTestId("codex-detail-summary"))).toBe(
         "S1",
       );
-      await waitFor(() => expect(h.row!.summary).toBe("S1"), SAVED);
+      await waitFor(() => expect(dbSummary()).toBe("S1"), SAVED);
       // 版を進めない側の後も、本文を保存できる。
       await s.typeAtEnd(s.detail()!, "(D1)");
       await waitFor(() => expect(dbText()).toBe("start.(T1)(D1)"), SAVED);
@@ -1300,7 +1492,7 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
       await s.typeAtEnd(s.detail()!, "(D1)");
       await waitFor(() => {
         expect(dbText()).toBe("start.(T1)(D1)");
-        expect(h.row!.summary).toBe("S1");
+        expect(dbSummary()).toBe("S1");
       }, SAVED);
       expect(h.saves.every((save) => save.ok)).toBe(true);
     },
@@ -1421,7 +1613,7 @@ describe("幅を切り替える直前に打った、遅れて保存する欄", (
     userEvent.click(s.view.getByTestId(`detail-tab-${id}`));
   const summaryState = (s: Setup) => ({
     screen: summaryText(field(s, "codex-detail-summary")),
-    db: h.row!.summary,
+    db: dbSummary(),
   });
   /** ほかの項目の、その場で保存する操作。着地すると未保存の印が消える。 */
   const changeContextMode = async (s: Setup) => {
@@ -1515,7 +1707,7 @@ describe("幅を切り替える直前に打った、遅れて保存する欄", (
       expect(summaryState(s)).toEqual({ screen: "S1", db: "" });
       h.failText = false;
       await typeBaseSummary(s, "S2");
-      await waitFor(() => expect(h.row!.summary).toBe("S1S2"), SAVED);
+      await waitFor(() => expect(dbSummary()).toBe("S1S2"), SAVED);
     },
     T,
   );

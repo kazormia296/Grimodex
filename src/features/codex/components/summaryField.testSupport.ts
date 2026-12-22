@@ -33,7 +33,7 @@ export function summaryMarks(field: HTMLElement) {
   editorOf(field).state.doc.descendants((node) => {
     if (node.isText) {
       for (const mark of node.marks) {
-        const { summaryManual, ...attrs } = mark.attrs;
+        const { summaryManual, ...attrs } = { ...mark.attrs };
         if (summaryManual !== undefined) attrs.manualOverride = summaryManual;
         spans.push({ from: offset, to: offset + node.nodeSize, attrs });
       }
@@ -85,9 +85,13 @@ export function undoSummary(field: HTMLElement) {
 
 export function focusSummaryEnd(field: HTMLElement) {
   act(() => {
-    field.focus();
-    if (field instanceof HTMLTextAreaElement)
+    if (field instanceof HTMLTextAreaElement) {
+      field.focus();
       field.setSelectionRange(field.value.length, field.value.length);
-    else editorOf(field).commands.focus("end");
+    } else {
+      const editor = editorOf(field);
+      editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+      editor.view.focus();
+    }
   });
 }

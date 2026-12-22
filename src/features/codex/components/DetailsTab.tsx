@@ -3,7 +3,10 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
+import { SummaryField } from "./SummaryField";
+import { isEditableSummaryDraft, type SummaryDraft } from "./summaryDraft";
 import {
+  summaryDisplay,
   summaryLF,
   summaryPlainOrNull,
 } from "@/../electron/shared/summaryDocument";
@@ -81,11 +84,13 @@ interface DetailsTabProps {
   entry: CodexEntry;
   summaryOwner: SynopsisContentOwner;
   draftContextModeRef: React.RefObject<string>;
-  /** Base の表示用の平文。 */
-  summary: string;
+  /** Base の下書き。表示の平文はこの中で作る。 */
+  summary: SummaryDraft;
   /** 表示中の概要を読み出した行が空の文書だったか。 */
   summaryFromBlankDoc?: boolean;
-  onSummaryChange: (value: string) => void;
+  onSummaryChange: (value: SummaryDraft) => void;
+  onSummaryReadState?: (draft: SummaryDraft, readable: boolean) => void;
+  onGeneratedSummary?: (generated: string) => void;
   onContentChange: (
     content: string,
     timelapseDocument?: TimelapseDocumentRef,
@@ -115,9 +120,11 @@ export function DetailsTab({
   entry,
   summaryOwner,
   draftContextModeRef,
-  summary,
+  summary: summaryDraft,
   summaryFromBlankDoc,
   onSummaryChange,
+  onSummaryReadState,
+  onGeneratedSummary,
   onContentChange,
   onExternalSync,
   contentReloadToken = 0,
@@ -131,6 +138,8 @@ export function DetailsTab({
   onBodySaved,
 }: DetailsTabProps) {
   const { t } = useTranslation();
+  const summary = summaryDisplay(summaryDraft);
+  const readableRef = useRef(false);
   const emptyContent = !entry.content || entry.content === "{}";
   const [isGenerating, setIsGenerating] = useState(false);
   const summaryHidden = (
@@ -1056,15 +1065,10 @@ export function DetailsTab({
     draft.reservation = { scheduled: schedule() };
   };
 
-  // Summary変更ハンドラ
-  const handleSummaryChange = (value: string) => {
-    if (isPreviewMode) return;
-    if (isActivePhaseSummaryMode && activePhase) {
-      setPhaseSummaryLocal(value);
-      editPhase(activePhase.id, "summary", value);
-    } else {
-      onSummaryChange(value);
-    }
+  const handlePhaseSummaryChange = (value: string) => {
+    if (!isActivePhaseSummaryMode || !activePhase) return;
+    setPhaseSummaryLocal(value);
+    editPhase(activePhase.id, "summary", value);
   };
 
   // Content変更ハンドラ
@@ -1167,7 +1171,7 @@ export function DetailsTab({
           <div className="border-l-2 border-primary pl-2">
             <textarea
               value={phaseSummaryLocal}
-              onChange={(e) => handleSummaryChange(e.target.value)}
+              onChange={(e) => handlePhaseSummaryChange(e.target.value)}
               rows={3}
               className="w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-sm"
               placeholder={t("codex.detail.phaseSummaryPlaceholder")}
@@ -1179,13 +1183,17 @@ export function DetailsTab({
             )}
           </div>
         ) : (
-          <textarea
-            data-testid="codex-detail-summary"
-            value={summary}
-            onChange={(e) => handleSummaryChange(e.target.value)}
+          <SummaryField
+            testId="codex-detail-summary"
+            value={summaryDraft}
+            onChange={onSummaryChange}
+            onReadState={(readable) => {
+              readableRef.current = readable;
+              onSummaryReadState?.(summaryDraft, readable);
+            }}
             readOnly={readOnly || isPreviewMode}
             rows={3}
-            className="w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-sm read-only:opacity-60"
+            ariaLabel={t("codex.detail.summaryLabel")}
             placeholder="Short description..."
           />
         )}
@@ -1209,6 +1217,11 @@ export function DetailsTab({
               data-testid="codex-generate-summary"
               disabled={isGenerating}
               onClick={async () => {
+                if (
+                  !readableRef.current ||
+                  !isEditableSummaryDraft(summaryDraft)
+                )
+                  return;
                 // On-demand AI generation of persisted text → bodyWrite gate
                 // (same generateSynopsisFromContent primitive as scene synopsis).
                 if (blockIfPolicyOff("bodyWrite")) return;
@@ -1228,7 +1241,7 @@ export function DetailsTab({
                     plainText,
                     summaryOwner,
                   );
-                  onSummaryChange(generated);
+                  onGeneratedSummary?.(generated);
                 } catch {
                   toast.error(t("codex.detail.aiSummaryFailed"));
                 } finally {

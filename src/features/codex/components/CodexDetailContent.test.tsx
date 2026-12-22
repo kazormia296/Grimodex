@@ -16,7 +16,11 @@ import {
   vi,
 } from "vitest";
 import type { CodexEntry } from "../api";
-import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import {
+  summaryDisplay,
+  summaryDocFromPlain,
+} from "@/../electron/shared/summaryDocument";
+import { summaryDraftFromPlain } from "./summaryDraft";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { getCodexEntry } from "../api";
 import { inferReadings, listYomiHiddenIds } from "../codexYomi";
@@ -183,8 +187,12 @@ vi.mock("./DetailsTab", () => ({
       />
       <textarea
         data-testid="draft-summary"
-        value={props.summary}
-        onChange={(event) => props.onSummaryChange(event.currentTarget.value)}
+        value={summaryDisplay(props.summary)}
+        onChange={(event) =>
+          props.onSummaryChange(
+            summaryDraftFromPlain(event.currentTarget.value),
+          )
+        }
       />
       <output data-testid="stored-summary">{props.entry.summary}</output>
       <output data-testid="draft-content">{props.entry.content}</output>
@@ -673,11 +681,13 @@ describe("CodexDetailContent draft integrity", () => {
     open();
     await waitFor(() => expect(write).toHaveBeenCalledTimes(2));
     expect(screen.getByTestId("draft-summary")).toHaveValue("下書き");
-    expect(write.mock.calls[1][1]).toEqual({ summary: "下書き" });
+    expect(write.mock.calls[1][1]).toEqual({
+      summary: summaryDocFromPlain("下書き"),
+    });
     expect(useExternalWriteStore.getState().conflicts).toHaveLength(0);
   });
 
-  it("土台は読み込み時だけ平文化し、送った文書風の文字列はそのまま比べる", async () => {
+  it("土台は送った文書風の文字列も下書きの形で比べる", async () => {
     const plain = '{"type":"doc"}';
     const entry = { ...INITIAL_ENTRY, summary: summaryDocFromPlain(plain) };
     const base = createCodexDraftBase(entry, {
@@ -685,18 +695,18 @@ describe("CodexDetailContent draft integrity", () => {
       id: entry.id,
       phaseId: null,
     });
-    expect(base.saved.summary).toBe(plain);
+    expect(base.saved.summary).toBe(entry.summary);
     base.load({ summary: "甲\r\n乙" }, ["summary"]);
-    expect(base.saved.summary).toBe("甲\n乙");
-    expect(base.same("summary", "甲\r乙")).toBe(true);
+    expect(base.saved.summary).toBe(summaryDocFromPlain("甲\n乙"));
+    expect(base.same("summary", summaryDraftFromPlain("甲\r乙"))).toBe(true);
     base.restored.add("summary");
     mockGetCodexEntry.mockResolvedValue(entry);
     await expect(
-      base.assertStillBased({ summary: plain }),
+      base.assertStillBased({ summary: entry.summary }),
     ).resolves.toBeUndefined();
-    base.wrote({ summary: plain });
-    expect(base.saved.summary).toBe(plain);
-    expect(base.same("summary", plain)).toBe(true);
+    base.wrote({ summary: entry.summary });
+    expect(base.saved.summary).toBe(entry.summary);
+    expect(base.same("summary", entry.summary)).toBe(true);
     expect(base.restored.has("summary")).toBe(false);
   });
 
@@ -1103,7 +1113,7 @@ describe("CodexDetailContent の改名（名前の確定）の順序", () => {
     // 下書きの保存は、名前の保存が進めた版の上に載る。
     expect(vi.mocked(useCodexStore.getState().updateText)).toHaveBeenCalledWith(
       INITIAL_ENTRY.id,
-      { summary: "Local summary" },
+      { summary: summaryDocFromPlain("Local summary") },
       expect.objectContaining({ baseVersion: 2 }),
     );
     expect(toast.warning).not.toHaveBeenCalled();
