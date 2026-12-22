@@ -11322,7 +11322,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_preflight_preserves_note_and_payoff_rows_on_healthy_v56() -> anyhow::Result<()> {
+    fn healthy_v56_keeps_note_and_payoff_rows_on_both_migration_paths() -> anyhow::Result<()> {
         let db = crate::test_support::fresh_migrated_memory()?;
         for (kind, order) in [("note", "a0"), ("scene", "a1")] {
             crate::domain_writes::tree_node_create(
@@ -11358,12 +11358,15 @@ mod tests {
             assert_empty_v56(conn)?;
             Ok(conn.total_changes())
         })?;
-        db.migrate_for_restore_preflight()?;
-        assert_eq!(rows(), before);
-        db.with_conn(|conn| {
-            assert_eq!(conn.total_changes(), changes);
-            Ok(())
-        })
+        for migrate in [Database::migrate, Database::migrate_for_restore_preflight] {
+            migrate(&db)?;
+            assert_eq!(rows(), before);
+            db.with_conn(|conn| {
+                assert_eq!(conn.total_changes(), changes);
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]
