@@ -9,6 +9,7 @@ import { getSchema } from "@tiptap/core";
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 
+import { deferred } from "../test-fixtures/deferred.js";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import { IPC, NAPI_COMMANDS } from "../shared/ipcContract.js";
 import {
@@ -608,8 +609,13 @@ describe("legacy の台帳更新", () => {
       },
       humanApproval: stamp,
     };
-    function setup(withIdentity = false) {
-      const f = fixture("update_event", modelInput, "agentEventUpdate", false);
+    function setup({ withIdentity = false, recording = false } = {}) {
+      const f = fixture(
+        "update_event",
+        modelInput,
+        "agentEventUpdate",
+        recording,
+      );
       const identity = withIdentity
         ? {
             senderId: f.sender.id,
@@ -622,8 +628,10 @@ describe("legacy の台帳更新", () => {
         : undefined;
       f.register(true, identity);
       const humanApproval = structuredClone(stamp);
+      const stillApproved = vi.fn(input.stillApproved);
       const prepared = prepareAgentAuthorityCapability({
         ...input,
+        stillApproved,
         humanApproval,
       })!;
       const grant = {
@@ -631,13 +639,13 @@ describe("legacy の台帳更新", () => {
         requestId: agentAuthorityRequestId(input),
       };
       prepared.activate();
-      return { ...f, prepared, humanApproval, identity, grant };
+      return { ...f, prepared, humanApproval, identity, grant, stillApproved };
     }
 
     it.each([false, true])(
       "一度だけ固定した印を渡す（呼び手の識別情報：%s）",
       async (withIdentity) => {
-        const f = setup(withIdentity);
+        const f = setup({ withIdentity });
         expect(JSON.stringify(f.prepared.grant)).not.toMatch(
           /humanApproval|approvedPaths|private-fingerprint/,
         );
@@ -711,6 +719,46 @@ describe("legacy の台帳更新", () => {
         expect((await f.run(f.grant, wire)).ok).toBe(false);
         expect((await f.run(f.grant, wire)).ok).toBe(false);
         expect(f.native).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["停止", "期限切れ"])(
+      "印のある許可の消費を記録中に%sなら Native を呼ばない",
+      async (reason) => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        const f = setup({ recording: true });
+        const consumed = deferred<void>();
+        const resume = deferred<void>();
+        const update = f.recorder.updateToolCall.getMockImplementation()!;
+        f.recorder.updateToolCall.mockImplementationOnce(async (...args) => {
+          await update(...args);
+          if (args[2].capabilityState === "consumed") {
+            consumed.resolve();
+            await resume.promise;
+          }
+        });
+        const writing = f.run(f.grant, wire);
+        try {
+          await Promise.race([consumed.promise, writing]);
+          expect(f.calls).toEqual(["consumed"]);
+          expect(f.assertInvoke).toHaveBeenCalledWith(
+            "agent_event_update",
+            expect.objectContaining({
+              [MAIN_EVENT_UPDATE_APPROVAL_SIDECAR]: stamp,
+            }),
+          );
+          expect(f.native).not.toHaveBeenCalled();
+          if (reason === "停止") f.stillApproved.mockReturnValue(false);
+          else vi.setSystemTime(Date.now() + AGENT_APPROVAL_CAPABILITY_TTL_MS);
+        } finally {
+          resume.resolve();
+        }
+        await expect(writing).resolves.toEqual({
+          ok: false,
+          error: "AGENT_APPROVAL_OWNER_UNAVAILABLE",
+        });
+        expect(f.native).not.toHaveBeenCalled();
+        expect(f.calls).toEqual(["consumed", "failed"]);
       },
     );
 

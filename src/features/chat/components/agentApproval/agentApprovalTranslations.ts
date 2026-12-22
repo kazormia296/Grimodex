@@ -192,7 +192,6 @@ export const AGENT_APPROVAL_TRANSLATIONS = {
 
 const GATE_TRANSLATIONS = {
   ja: {
-    // 出来事の更新を断る 2 文の英訳は未定。承認を有効にする前に追加する。
     eventFieldLocked: "この出来事には、AI からは変えられない項目がある。",
     eventNoChange: "変更する項目がなかった。",
     tooLarge: "変更の内容が大きすぎて表示できないため、実行していません。",

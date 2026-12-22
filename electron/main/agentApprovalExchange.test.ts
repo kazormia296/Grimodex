@@ -498,6 +498,18 @@ describe("reopening a saved approval", () => {
       expect(f.activated).toEqual([]);
     });
 
+    it.each(["allow", "unknown"])(
+      "表示時の分類だけが %s なら承認を記録せず無効にする",
+      async (classification) => {
+        const f = await open(eventTarget({ ...preview, classification }));
+        f.readTarget.mockReturnValueOnce(eventTarget(preview));
+        expect(f.exchange.resolve(f.answer)).toBe("accepted");
+        await expect(f.completion).resolves.toEqual({ kind: "superseded" });
+        expect(f.decide).not.toHaveBeenCalled();
+        expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+      },
+    );
+
     it("承認の要らない下見には印を付けない", async () => {
       const f = await open(allowedTarget);
       expect(f.exchange.resolve(f.answer)).toBe("accepted");

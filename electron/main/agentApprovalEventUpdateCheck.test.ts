@@ -191,6 +191,18 @@ it.each([
   ).toEqual(refused);
 });
 
+it.each(["allow", "unknown"])(
+  "欄が同じでも表示時の分類だけが %s なら印を作らない",
+  (classification) => {
+    expect(
+      checkAgentEventUpdateApproval({
+        ...input,
+        shownPreview: { ...preview, classification },
+      }),
+    ).toStrictEqual(refused);
+  },
+);
+
 it("承認が新たに必要な時やロック中は承認しない", () => {
   expect(
     checkAgentEventUpdateApproval({ ...input, shownPreview: allow }),

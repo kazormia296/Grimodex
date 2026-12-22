@@ -76,6 +76,7 @@ export function checkAgentEventUpdateApproval(input: {
       shownFields === null ||
       own(shown, "status") !== "preview" ||
       own(current, "status") !== "preview" ||
+      own(shown, "classification") !== own(current, "classification") ||
       own(shown, "eventVersion") !== own(current, "eventVersion") ||
       own(shown, "eventFingerprint") !== own(current, "eventFingerprint") ||
       !sameFields(

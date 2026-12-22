@@ -63,7 +63,7 @@ describe("承認ゲートの固定の文言", () => {
     eventNoChange: "変更する項目がなかった。",
   };
 
-  it("英語が未定の eventFieldLocked と eventNoChange 以外は ja と en で同じ key を登録する", () => {
+  it("承認の結果を言語ごとに決めたキーで登録する", () => {
     const expected = [...EXISTING_KEYS, ...Object.keys(ADDED.ja)].sort();
     expect(Object.keys(gateBundle("ja")).sort()).toEqual(
       [...expected, ...Object.keys(updates)].sort(),
@@ -72,7 +72,7 @@ describe("承認ゲートの固定の文言", () => {
   });
 
   it.each(Object.entries(updates))(
-    "%s は日本語にだけ登録し、英語表示でも日本語の文を使う",
+    "%s は表示言語によらず同じ固定文を返す",
     (key, text) => {
       expect(gateBundle("ja")[key]).toBe(text);
       expect(gateBundle("en")).not.toHaveProperty(key);

@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseAgentApprovalBeginResult } from "../shared/agentApprovalChannel.js";
+import { deferred } from "../test-fixtures/deferred.js";
 import { buildAgentApprovalCard } from "./agentApprovalCardDispatch.js";
-import { createAgentApprovalExchange } from "./agentApprovalExchange.js";
+import {
+  createAgentApprovalExchange,
+  type AgentApprovalRunHandle,
+} from "./agentApprovalExchange.js";
 import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
 import { agentToolInputDigest } from "./agentToolInputDigest.js";
@@ -11,6 +15,24 @@ const modelInput = {
   eventId: "event",
   title: "private-title",
   note: "private-value",
+};
+const allow = {
+  status: "preview",
+  classification: "allow",
+  eventVersion,
+  eventTitle: "元の題",
+  eventFingerprint: "fingerprint",
+  approvalFields: [],
+  touchedFields: ["/title", "/note"].map((path) => ({
+    eventId: modelInput.eventId,
+    path,
+  })),
+  plannedState: {
+    fields: [
+      { path: "/title", before: "元の題", after: modelInput.title },
+      { path: "/note", before: null, after: modelInput.note },
+    ],
+  },
 };
 const cases = [
   ["event_no_change", { status: "no-change" }],
@@ -61,11 +83,17 @@ async function setup(preview: unknown, saved = false) {
     });
   }
   const buildCard = vi.fn(buildAgentApprovalCard);
+  const readPreview = vi.fn(async () => JSON.stringify(preview));
+  const pending = deferred<void>();
   const effects = {
     newId: vi.fn(() => "new"),
     setTimer: vi.fn(() => vi.fn()),
-    onPending: vi.fn(),
-    prepareCapability: vi.fn(() => null),
+    onPending: vi.fn(() => pending.resolve()),
+    prepareCapability: vi.fn(() => ({
+      grant: { mainOwnedProvenanceId: "provenance" },
+      activate: vi.fn(),
+      revoke: vi.fn(),
+    })),
   };
   const writes = [
     vi.spyOn(port, "openApproval"),
@@ -80,15 +108,15 @@ async function setup(preview: unknown, saved = false) {
     inputDigest: agentToolInputDigest,
     readTarget: createAgentApprovalTargetReader({
       readDb,
-      eventPreviews: {
-        backend: {
-          agentEventUpdatePreview: async () => JSON.stringify(preview),
-        },
-      },
+      eventPreviews: { backend: { agentEventUpdatePreview: readPreview } },
     }),
     buildCard,
     ...effects,
   });
+  const run: AgentApprovalRunHandle = {
+    runId,
+    transact: (op) => op(port.readRun(runId).version),
+  };
   const request = {
     ...target,
     ...call,
@@ -96,14 +124,93 @@ async function setup(preview: unknown, saved = false) {
     chatMessageId: ledgerEntry.chatMessageId,
     model: ledgerEntry.model,
     observed,
-    run: { runId, transact: vi.fn() },
+    run,
     signal: new AbortController().signal,
   };
-  return { port, runId, ledgerEntry, exchange, request, buildCard, writes };
+  return {
+    port,
+    runId,
+    ledgerEntry,
+    exchange,
+    request,
+    buildCard,
+    writes,
+    readPreview,
+    pending: pending.promise,
+    prepare: effects.prepareCapability,
+  };
 }
 
-describe("update_event refusals", () => {
+async function openCard(saved: boolean) {
+  const f = await setup(allow, saved);
+  const { exchange, request, port, runId, ledgerEntry } = f;
+  let completion;
+  if (saved) {
+    const interaction = (await port.getPendingApproval(runId))!;
+    const opened = await exchange.reopen({
+      ...request,
+      interaction,
+      ledgerEntry,
+    });
+    if (opened.kind !== "opened") throw new Error(opened.kind);
+    completion = opened.completion;
+  } else {
+    completion = exchange.request(request);
+    await Promise.race([f.pending, completion]);
+  }
+  const answer = {
+    senderId: request.senderId,
+    projectId: request.projectId,
+    interactionId: saved ? "saved" : "new",
+    decision: "approved",
+  } as const;
+  expect(exchange.getAwaiting(answer)?.card).toMatchObject({
+    layout: "fields",
+    toolName: "update_event",
+    fields: [
+      { field: "title", after: { text: modelInput.title } },
+      { field: "note", after: { text: modelInput.note } },
+    ],
+  });
+  return { ...f, answer, completion };
+}
+
+describe("update_event", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it.each(["request", "reopen"])(
+    "%s で下見が allow のままなら印なしで承認する",
+    async (entry) => {
+      const f = await openCard(entry === "reopen");
+      expect(f.exchange.resolve(f.answer)).toBe("accepted");
+      await expect(f.completion).resolves.toMatchObject({ kind: "approved" });
+      expect(f.readPreview).toHaveBeenCalledTimes(2);
+      expect(f.port.decideApproval).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ decision: "approved" }),
+      );
+      expect(f.prepare).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        expect.anything(),
+        null,
+      );
+    },
+  );
+
+  it.each(cases)(
+    "回答時の下見が %s なら承認を記録せず無効にする",
+    async (_, preview) => {
+      const f = await openCard(false);
+      f.readPreview.mockResolvedValueOnce(JSON.stringify(preview));
+      expect(f.exchange.resolve(f.answer)).toBe("accepted");
+      await expect(f.completion).resolves.toEqual({ kind: "superseded" });
+      expect(f.readPreview).toHaveBeenCalledTimes(2);
+      expect(f.port.readInteraction(f.answer.interactionId)?.status).toBe(
+        "superseded",
+      );
+      expect(f.port.decideApproval).not.toHaveBeenCalled();
+      expect(f.prepare).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(cases)(
     "returns only %s without opening an approval",
