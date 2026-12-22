@@ -17,6 +17,8 @@
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import process from "node:process";
+import { clearTimeout, setTimeout } from "node:timers";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const OUTPUT_LIMIT = 64 * 1024;
@@ -26,15 +28,23 @@ const defaultProc = {
   exe: (pid) => fs.readlinkSync(`/proc/${pid}/exe`),
   cmdline: (pid) => fs.readFileSync(`/proc/${pid}/cmdline`, "latin1"),
 };
-const defaultExec = (command, args, options) => execFileSync(command, args, options);
+const defaultExec = (command, args, options) =>
+  execFileSync(command, args, options);
 
 /**
  * 実行体の dir の下の実行ファイルを持つ process の pid（自分自身は除く）。走査できない OS・失敗は null。
  * options.proc（Linux の /proc の読取）と options.exec（macOS／Windows の command）は試験が差し替える。
  */
-export function processesUnder(dir, platform = process.platform, { proc = defaultProc, exec = defaultExec } = {}) {
+export function processesUnder(
+  dir,
+  platform = process.platform,
+  { proc = defaultProc, exec = defaultExec } = {},
+) {
   const root = path.resolve(dir);
-  const inside = (file) => typeof file === "string" && file.length > 0 && path.resolve(file).startsWith(root + path.sep);
+  const inside = (file) =>
+    typeof file === "string" &&
+    file.length > 0 &&
+    path.resolve(file).startsWith(root + path.sep);
   try {
     if (platform === "linux") {
       const out = [];
@@ -58,17 +68,39 @@ export function processesUnder(dir, platform = process.platform, { proc = defaul
     }
     if (platform === "darwin") {
       // args（-ww で切り詰めない）の先頭は実行体の path（Chromium は macOS で argv を書き換えない）
-      const text = exec("ps", ["-axww", "-o", "pid=,args="], { encoding: "utf8", timeout: 30_000 });
-      return String(text).split("\n").map((line) => /^\s*(\d+)\s+(.+)$/.exec(line)).filter(Boolean)
-        .filter((match) => Number(match[1]) !== process.pid && match[2].trim().startsWith(root + path.sep))
+      const text = exec("ps", ["-axww", "-o", "pid=,args="], {
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      return String(text)
+        .split("\n")
+        .map((line) => /^\s*(\d+)\s+(.+)$/.exec(line))
+        .filter(Boolean)
+        .filter(
+          (match) =>
+            Number(match[1]) !== process.pid &&
+            match[2].trim().startsWith(root + path.sep),
+        )
         .map((match) => Number(match[1]));
     }
     if (platform === "win32") {
-      const script = "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($env:GRIMODEX_SMOKE_DIR + '\\', [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { $_.ProcessId }";
-      const text = exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-        encoding: "utf8", timeout: 60_000, env: { ...process.env, GRIMODEX_SMOKE_DIR: root }, windowsHide: true,
-      });
-      return String(text).split(/\r?\n/).map((line) => line.trim()).filter((line) => /^\d+$/.test(line)).map(Number)
+      const script =
+        "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($env:GRIMODEX_SMOKE_DIR + '\\', [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { $_.ProcessId }";
+      const text = exec(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", script],
+        {
+          encoding: "utf8",
+          timeout: 60_000,
+          env: { ...process.env, GRIMODEX_SMOKE_DIR: root },
+          windowsHide: true,
+        },
+      );
+      return String(text)
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => /^\d+$/.test(line))
+        .map(Number)
         .filter((pid) => pid !== process.pid);
     }
   } catch {
@@ -91,7 +123,16 @@ export function groupAlive(pgid) {
  * 子を起動して owner を返す。owner は close の結果と出力の末尾を持つ。
  * options: { command, args, env, cwd, exeDir, label, platform }
  */
-export function launchOwned({ command, args, env, cwd, exeDir, label, platform = process.platform, windowsHide = false }) {
+export function launchOwned({
+  command,
+  args,
+  env,
+  cwd,
+  exeDir,
+  label,
+  platform = process.platform,
+  windowsHide = false,
+}) {
   const posix = platform !== "win32";
   // GUI の実行体は windowsHide にしない（SW_HIDE で最初の窓が隠れ、隠れた窓の timer の間引きで行の時間が伸びうる）
   const child = spawn(command, args, {
@@ -112,9 +153,13 @@ export function launchOwned({ command, args, env, cwd, exeDir, label, platform =
   let spawnError = null;
   // 'exit'（process の終了。pid はこの後に再利用されうる）は 'close'（stdio も閉じた）より先に来る。両方を分けて持つ
   let processExit = null;
-  child.once("exit", (code, signal) => { processExit = { code, signal, at: Date.now() }; });
+  child.once("exit", (code, signal) => {
+    processExit = { code, signal, at: Date.now() };
+  });
   const exited = new Promise((resolve) => {
-    child.once("error", (error) => { spawnError = String(error?.message ?? error); });
+    child.once("error", (error) => {
+      spawnError = String(error?.message ?? error);
+    });
     child.once("close", (code, signal) => {
       closed = { code, signal, at: Date.now() };
       resolve(closed);
@@ -125,7 +170,7 @@ export function launchOwned({ command, args, env, cwd, exeDir, label, platform =
     platform,
     child,
     pid: child.pid ?? null,
-    pgid: posix ? child.pid ?? null : null,
+    pgid: posix ? (child.pid ?? null) : null,
     exeDir,
     startedAt: Date.now(),
     exited,
@@ -142,8 +187,12 @@ export function launchOwned({ command, args, env, cwd, exeDir, label, platform =
  */
 export function settlesWithin(promise, ms) {
   let timer;
-  const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(false), ms); });
-  return Promise.race([promise.then(() => true), timeout]).finally(() => clearTimeout(timer));
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  return Promise.race([promise.then(() => true), timeout]).finally(() =>
+    clearTimeout(timer),
+  );
 }
 
 async function waitClosed(owner, ms) {
@@ -153,7 +202,11 @@ async function waitClosed(owner, ms) {
 
 function taskkill(pid, force) {
   try {
-    execFileSync("taskkill", ["/PID", String(pid), "/T", ...(force ? ["/F"] : [])], { stdio: "ignore", timeout: 30_000, windowsHide: true });
+    execFileSync(
+      "taskkill",
+      ["/PID", String(pid), "/T", ...(force ? ["/F"] : [])],
+      { stdio: "ignore", timeout: 30_000, windowsHide: true },
+    );
     return "requested";
   } catch (error) {
     return `taskkill-failed:${error?.status ?? error?.code ?? "?"}`;
@@ -165,7 +218,12 @@ function taskkill(pid, force) {
  * 観測できて 0。どれか 1 つでも欠ければ false（kill の要求や close だけを証拠にしない）。
  */
 export function terminationProven({ isClosed, groupGone, residual }) {
-  return isClosed === true && groupGone !== false && Array.isArray(residual) && residual.length === 0;
+  return (
+    isClosed === true &&
+    groupGone !== false &&
+    Array.isArray(residual) &&
+    residual.length === 0
+  );
 }
 
 const defaultDeps = {
@@ -181,19 +239,38 @@ const defaultDeps = {
  * ok は「close を見た」かつ「group が消えた（POSIX）」かつ「実行体の dir の下の process が 0」（`terminationProven`）。
  * deps（groupAlive、processesUnder、killPid、killGroup、taskkill）は試験が差し替える。
  */
-export async function terminateOwned(owner, { graceMs = 15_000, forceMs = 10_000, settleMs = 5_000, deps = {} } = {}) {
+export async function terminateOwned(
+  owner,
+  { graceMs = 15_000, forceMs = 10_000, settleMs = 5_000, deps = {} } = {},
+) {
   const use = { ...defaultDeps, ...deps };
   const steps = [];
   let forced = false;
   if (owner.pid == null) {
-    return { ok: false, steps: ["spawn-failed"], closed: owner.closed(), groupGone: null, residual: [], forced, spawnError: owner.spawnError() };
+    return {
+      ok: false,
+      steps: ["spawn-failed"],
+      closed: owner.closed(),
+      groupGone: null,
+      residual: [],
+      forced,
+      spawnError: owner.spawnError(),
+    };
   }
   const posix = owner.platform !== "win32";
   // root の process が exit した後は、その pid に signal／taskkill を送らない（pid の再利用で無関係な process に届きうる）
-  const rootExited = () => (typeof owner.hasExited === "function" ? owner.hasExited() : owner.closed() != null);
+  const rootExited = () =>
+    typeof owner.hasExited === "function"
+      ? owner.hasExited()
+      : owner.closed() != null;
   if (owner.isAlive() && !rootExited()) {
     if (posix) {
-      try { use.killPid(owner.pid, "SIGTERM"); steps.push("SIGTERM(pid)"); } catch (error) { steps.push(`SIGTERM-failed:${error?.code}`); }
+      try {
+        use.killPid(owner.pid, "SIGTERM");
+        steps.push("SIGTERM(pid)");
+      } catch (error) {
+        steps.push(`SIGTERM-failed:${error?.code}`);
+      }
     } else {
       steps.push(`taskkill /T:${use.taskkill(owner.pid, false)}`);
     }
@@ -201,12 +278,18 @@ export async function terminateOwned(owner, { graceMs = 15_000, forceMs = 10_000
     steps.push("already-closed");
   }
   let isClosed = await waitClosed(owner, graceMs);
-  const groupStillAlive = () => posix && owner.pgid != null && use.groupAlive(owner.pgid);
+  const groupStillAlive = () =>
+    posix && owner.pgid != null && use.groupAlive(owner.pgid);
   if (!isClosed || groupStillAlive()) {
     forced = true;
     if (posix) {
       // process group は直接の子が作った自分のもの（detached）。group を抜けた process には届かない
-      try { use.killGroup(owner.pgid, "SIGKILL"); steps.push("SIGKILL(group)"); } catch (error) { steps.push(`SIGKILL-failed:${error?.code}`); }
+      try {
+        use.killGroup(owner.pgid, "SIGKILL");
+        steps.push("SIGKILL(group)");
+      } catch (error) {
+        steps.push(`SIGKILL-failed:${error?.code}`);
+      }
     } else if (!rootExited()) {
       // exit を見た後は pid が再利用されうるので送らない（close の前でも。孤児は下の走査が残存として報告する）
       steps.push(`taskkill /T /F:${use.taskkill(owner.pid, true)}`);
@@ -214,15 +297,27 @@ export async function terminateOwned(owner, { graceMs = 15_000, forceMs = 10_000
     isClosed = await waitClosed(owner, forceMs);
   }
   // group と実行体の dir の下の process が消えるのを有限に待つ（close の後も孫が残りうる）。path で見つけた process は kill しない
-  const scan = () => (owner.exeDir ? use.processesUnder(owner.exeDir, owner.platform) : null);
+  const scan = () =>
+    owner.exeDir ? use.processesUnder(owner.exeDir, owner.platform) : null;
   let groupGone = posix ? !groupStillAlive() : null;
   let residual = scan();
   const deadline = Date.now() + settleMs;
-  while ((groupGone === false || (residual?.length ?? 0) > 0) && Date.now() < deadline) {
+  while (
+    (groupGone === false || (residual?.length ?? 0) > 0) &&
+    Date.now() < deadline
+  ) {
     await sleep(250);
     groupGone = posix ? !groupStillAlive() : null;
     residual = scan();
   }
   const ok = terminationProven({ isClosed, groupGone, residual });
-  return { ok, steps, closed: owner.closed(), groupGone, residual, residualObservable: Array.isArray(residual), forced };
+  return {
+    ok,
+    steps,
+    closed: owner.closed(),
+    groupGone,
+    residual,
+    residualObservable: Array.isArray(residual),
+    forced,
+  };
 }
