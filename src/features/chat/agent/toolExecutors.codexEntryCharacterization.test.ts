@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { AGENT_READ_FAILURE_MESSAGE } from "@/../electron/shared/agentToolFailure";
 
 /** MP-4b 10b commit ① の読み取り順を保ち、get_codex_entry の結果は N1・N5・N6 に追従する。 */
 vi.mock("@/lib/tauri", async (importOriginal) => {
@@ -242,12 +243,14 @@ describe("get_codex_entry の legacy 特性", () => {
     expect(selectCalls()).toEqual([]);
   });
 
-  it("壊れた aliases の JSON は tool error にする", async () => {
+  // 読み取りの失敗の返答を共有の固定文にそろえたため、固定文を期待する。
+  it("壊れた aliases は読みの失敗（固定の文）にする", async () => {
     await setWorld(MAIN_S1);
     const result = await run("ge-malformed");
     expect(result.content).toBeNull();
     expect(result.summary).toMatch(/^Error: /u);
-    expect(result.error).toMatch(/JSON/u);
+    expect(result.error).toBe(AGENT_READ_FAILURE_MESSAGE);
+    expect(JSON.stringify(result)).not.toMatch(/JSON|Unexpected/u);
     expect(result.tokensUsed).toBe(0);
   });
 

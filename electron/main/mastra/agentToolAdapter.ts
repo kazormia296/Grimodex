@@ -2,11 +2,19 @@ import { jsonSchema } from "ai";
 import { createTool } from "@mastra/core/tools";
 import type { AnalysisReadBasisEntryV1 } from "../../shared/agentRunTypes.js";
 
+import {
+  AGENT_READ_FAILURE_MESSAGES,
+  agentReadFailureCode,
+  agentReadFailureLine,
+  agentToolErrorKind,
+  isAgentToolGuidanceError,
+} from "../../shared/agentToolFailure.js";
 import { formatToolResult } from "./agentLoopRules.js";
 
 export interface MastraAgentToolBinding {
   readonly name: string;
   readonly description: string;
+  readonly readOnly?: boolean;
   readonly execute: (
     args: unknown,
     ctx: {
@@ -47,6 +55,7 @@ function truncatedToolError(
 export function createMastraAgentTools(input: {
   readonly names: readonly string[];
   readonly bindings: readonly MastraAgentToolBinding[];
+  readonly logReadFailure?: (line: string) => void;
   readonly providerIdsBySdkId?: ReadonlyMap<string, string>;
   readonly tokenBudget: number;
   readonly countTokens: (text: string) => number;
@@ -128,14 +137,31 @@ export function createMastraAgentTools(input: {
               });
             } catch (error) {
               if (isStopped()) return TURN_STOPPED_RESULT;
-              const message =
-                error instanceof Error ? error.message : String(error);
+              let message: string;
+              if (binding.readOnly !== true) {
+                message =
+                  error instanceof Error ? error.message : String(error);
+              } else if (isAgentToolGuidanceError(error)) {
+                message = error.message;
+              } else {
+                const code = agentReadFailureCode(error);
+                message = AGENT_READ_FAILURE_MESSAGES[code];
+                try {
+                  input.logReadFailure?.(
+                    agentReadFailureLine(name, code, agentToolErrorKind(error)),
+                  );
+                } catch {
+                  // 記録の失敗で道具の返答を変えない。
+                }
+              }
               input.onToolResult?.({
                 toolCallId,
                 toolName: name,
                 tokens: 0,
                 summary: message,
               });
+              // eslint-disable-next-line preserve-caught-error -- 読みの元の例外は SDK に渡さない。
+              if (binding.readOnly === true) throw new Error(message);
               throw new Error(
                 truncatedToolError(
                   message,

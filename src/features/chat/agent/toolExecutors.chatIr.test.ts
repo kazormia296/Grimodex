@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { AGENT_READ_FAILURE_MESSAGE } from "@/../electron/shared/agentToolFailure";
 
 /**
  * search_events with approved IR (chat IR S1-B PR-B2, commit 3b): B-T7〜B-T15.
@@ -544,7 +545,8 @@ describe("B-T12: authority after the await", () => {
     });
     const result = await runSearch(ir);
     expect(order).toEqual(["invoke", "assertCurrent"]);
-    expect(result.error).toBe("project changed");
+    expect(result.error).toBe(AGENT_READ_FAILURE_MESSAGE);
+    expect(JSON.stringify(result)).not.toContain("project changed");
     expect(result.content).toBeNull();
     expect(noted).toEqual([]);
   });

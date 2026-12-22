@@ -517,6 +517,7 @@ function createRuntime(
       const tools =
         bindings.length > 0
           ? createMastraAgentTools({
+              logReadFailure: (line) => options.log?.("warn", line),
               names: MASTRA_AGENT_TOOL_ALLOWLIST,
               bindings,
               providerIdsBySdkId,

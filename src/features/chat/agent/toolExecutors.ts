@@ -15,6 +15,7 @@ import {
   createCodexReadExecutors,
   type CodexReadToolName,
 } from "@/../electron/shared/readDomain/core/codexReadExecutors";
+import { readFailureReply } from "./agentToolFailureLog";
 import { LEGACY_CODEX_READ_CONTEXT } from "./codexReadContext";
 import { createCodexEntryExecutors } from "@/../electron/shared/readDomain/core/codexEntryExecutors";
 import {
@@ -1419,27 +1420,21 @@ async function toolMutationRequestId(
   return `agent-tool:${hex}`;
 }
 
-async function executorError(
+function executorError(
   name: string,
   toolCallId: string,
   e: unknown,
-  recording?: boolean,
-): Promise<ToolResult> {
-  let redact = false;
+): ToolResult {
   if (READ_ONLY_EXECUTORS[name]) {
-    const { AGENT_RUN_NOTIFY_ENABLED } =
-      await import("@/application/chat/agentRunNotifyAvailability");
-    // Native の例外にも SQL が入り得る。通知時は例外を調べず、文字列化もしない。
-    redact =
-      AGENT_RUN_NOTIFY_ENABLED ||
-      // 通知なしで記録だけを指定した呼び手には従来の保護を残す。
-      (recording === true && e instanceof Error && "query" in e);
+    return {
+      toolCallId,
+      name,
+      content: null,
+      tokensUsed: 0,
+      ...readFailureReply(name, e),
+    };
   }
-  const msg = redact
-    ? i18next.t("common.error")
-    : e instanceof Error
-      ? e.message
-      : String(e);
+  const msg = e instanceof Error ? e.message : String(e);
   return {
     toolCallId,
     name,
@@ -1513,7 +1508,7 @@ export async function executeTool(
     );
     return { toolCallId, ...result };
   } catch (e) {
-    return executorError(name, toolCallId, e, context?.includeSourceBasis);
+    return executorError(name, toolCallId, e);
   }
 }
 
@@ -1547,6 +1542,6 @@ export async function executeReadOnlyTool(
     const result = await executor(params, undefined, undefined, context);
     return { toolCallId, ...result };
   } catch (e) {
-    return executorError(name, toolCallId, e, context?.includeSourceBasis);
+    return executorError(name, toolCallId, e);
   }
 }

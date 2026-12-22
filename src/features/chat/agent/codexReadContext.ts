@@ -8,7 +8,12 @@ import {
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { listPhasesByEntryIds } from "@/features/codex/phaseApi";
 import { codexSemanticSearch } from "@/features/semantic-search/api";
-import { debugLog, errorDetail } from "@/lib/debugLog";
+import { debugLog } from "@/lib/debugLog";
+import {
+  agentReadFailureCode,
+  agentReadFailureLine,
+  agentToolErrorKind,
+} from "@/../electron/shared/agentToolFailure";
 import type { CoreCodexReadContext } from "@/../electron/shared/mastraRead/ports";
 import { countTokens } from "../contextBuilder";
 
@@ -47,11 +52,20 @@ export const LEGACY_CODEX_READ_CONTEXT: CoreCodexReadContext = {
     fts: (args) => invoke("fts_search", args),
     codexSemantic: (args) =>
       codexSemanticSearch(args).catch((e) => {
-        debugLog.warn(
-          "search_codex",
-          "dense codex search failed (sparse-only fallback)",
-          errorDetail(e),
-        );
+        try {
+          const code = agentReadFailureCode(e);
+          const kind = agentToolErrorKind(e);
+          debugLog.warn(
+            "ChatAgent",
+            agentReadFailureLine("search_codex", code, kind),
+            {
+              sensitivity: "safe",
+              fields: { tool: "search_codex", code, kind },
+            },
+          );
+        } catch {
+          // 記録できなくても空配列に退避する。
+        }
         return [];
       }),
   },

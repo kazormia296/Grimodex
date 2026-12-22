@@ -1,5 +1,6 @@
 import { and, eq, isNull } from "drizzle-orm";
 
+import { AgentToolGuidanceError } from "../../agentToolFailure.js";
 import type { CoreReadContext } from "../../mastraRead/ports.js";
 import { foreshadows, foreshadowSetups, treeNodes } from "../db/schema.js";
 import {
@@ -41,7 +42,7 @@ export async function listOpenForeshadows(
     params["includeSettled"] !== undefined &&
     typeof params["includeSettled"] !== "boolean"
   ) {
-    throw new Error("includeSettled must be a boolean");
+    throw new AgentToolGuidanceError("includeSettled must be a boolean");
   }
   const projectId = requireCoreProjectId(ctx);
   if (params["includeSettled"] === true) {

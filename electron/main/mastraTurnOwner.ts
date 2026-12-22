@@ -32,6 +32,7 @@ import {
   type NapiBackendLike,
   type SecretsResolver,
 } from "../shared/ipcContract.js";
+import { AgentToolGuidanceError } from "../shared/agentToolFailure.js";
 import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
 import {
   mastraAgentTurnRefusalValue,
@@ -815,7 +816,7 @@ export function createMastraTurnOwner(
       pending.reject(new MastraAgentLoopStopped());
     } else {
       pending.reject(
-        new Error(
+        new AgentToolGuidanceError(
           "MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT: outcome is uncertain; do not repeat the operation",
         ),
       );
@@ -1827,8 +1828,13 @@ export function createMastraTurnOwner(
       const uiToolBindings = uiToolNames.map((name) => {
         const definition = uiTools?.get(name);
         if (!definition) throw new Error("MASTRA_AGENT_UI_TOOL_MISSING");
+        const readOnly =
+          name === "get_ui_state" ||
+          name === "get_app_help_index" ||
+          name === "get_app_help";
         return {
           name,
+          readOnly,
           description: definition.description,
           execute: async (
             args: unknown,
@@ -1849,7 +1855,10 @@ export function createMastraTurnOwner(
               args as Readonly<Record<string, unknown>>,
             );
             uiToolResults.set(key, result);
-            if (result.error) throw new Error(result.error);
+            if (result.error) {
+              if (readOnly) throw new AgentToolGuidanceError(result.error);
+              throw new Error(result.error);
+            }
             return {
               text:
                 result.content == null

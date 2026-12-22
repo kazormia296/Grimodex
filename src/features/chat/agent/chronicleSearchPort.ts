@@ -1,5 +1,10 @@
 import { eventsSemanticSearch } from "@/features/semantic-search/api";
-import { debugLog, errorDetail } from "@/lib/debugLog";
+import { debugLog } from "@/lib/debugLog";
+import {
+  agentReadFailureCode,
+  agentReadFailureLine,
+  agentToolErrorKind,
+} from "@/../electron/shared/agentToolFailure";
 import {
   CHRONICLE_SEARCH_TOOL_NAMES,
   createChronicleSearchExecutors,
@@ -36,11 +41,20 @@ export function denseEventHitsOrEmpty(args: {
   limit: number;
 }): ReturnType<typeof eventsSemanticSearch> {
   return eventsSemanticSearch(args).catch((e) => {
-    debugLog.warn(
-      "search_events",
-      "dense events search failed (empty fallback)",
-      errorDetail(e),
-    );
+    try {
+      const code = agentReadFailureCode(e);
+      const kind = agentToolErrorKind(e);
+      debugLog.warn(
+        "ChatAgent",
+        agentReadFailureLine("search_events", code, kind),
+        {
+          sensitivity: "safe",
+          fields: { tool: "search_events", code, kind },
+        },
+      );
+    } catch {
+      // 記録できなくても空配列に退避する。
+    }
     return [] as Awaited<ReturnType<typeof eventsSemanticSearch>>;
   });
 }

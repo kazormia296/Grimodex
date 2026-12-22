@@ -300,19 +300,23 @@ export function createChatResearchSubagentHandler({
         }
       }
     } catch (error) {
-      const redact = AGENT_RUN_NOTIFY_ENABLED;
-      const msg = redact
-        ? i18next.t("common.error")
-        : error instanceof Error
-          ? error.message
-          : String(error);
+      const failureLog =
+        await import("@/features/chat/agent/agentToolFailureLog").catch(
+          () => null,
+        );
+      const reply = failureLog
+        ? failureLog.readFailureReply(RESEARCH_SUBAGENT_TOOL, error)
+        : {
+            error:
+              "read_failed: The read did not complete. Retry at most once; if it fails again, tell the user.",
+            summary: `Error: ${i18next.t("common.error")}`,
+          };
       return {
         toolCallId,
         name: RESEARCH_SUBAGENT_TOOL,
         content: null,
-        summary: redact ? msg : `Research sub-agent failed: ${msg}`,
         tokensUsed: 0,
-        error: msg,
+        ...reply,
       };
     } finally {
       if (isCurrentTurn()) set({ subAgentProgress: null });

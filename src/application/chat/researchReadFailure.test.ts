@@ -1,0 +1,153 @@
+import i18next from "i18next";
+import { afterEach, expect, it, vi } from "vitest";
+import * as audit from "@/features/ai-audit/api";
+import {
+  runAgentLoop,
+  type AgentLoopOptions,
+} from "@/features/chat/agent/agentLoop";
+import { AGENT_TOOLS } from "@/features/chat/agent/toolDefinitions";
+import { sendAgentMessage } from "@/features/chat/chatApi";
+import { debugLog } from "@/lib/debugLog";
+import { createChatResearchSubagentHandler } from "./chatAgentToolHandlers";
+
+const gate = vi.hoisted(() => ({ notify: false }));
+vi.mock("./agentRunNotifyAvailability", () => ({
+  get AGENT_RUN_NOTIFY_ENABLED() {
+    return gate.notify;
+  },
+}));
+const failed =
+  "read_failed: The read did not complete. Retry at most once; if it fails again, tell the user.";
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+function handler(send: typeof sendAgentMessage) {
+  return createChatResearchSubagentHandler({
+    set: vi.fn(),
+    sendAgentMessage: send,
+    research: {
+      executeReadOnlyTool: vi.fn(),
+      sceneOrigin: { activeSceneId: null, effectiveSceneId: null },
+    },
+    recordAiUsage: vi.fn(),
+    assertTurnAuthority: vi.fn(),
+    isCurrentTurn: () => true,
+    shouldAbortTurn: () => false,
+    signal: new AbortController().signal,
+    getParentAuditExecutionId: () => "parent",
+    resolveTransportOverride: () => ({}),
+    turnRoute: null,
+    turnProjectId: "project",
+    operationId: "turn",
+    assistantMessageId: "assistant",
+    projectLanguage: "ja",
+    model: "model",
+    provider: "provider",
+    usageRoute: null,
+    tokenEstimatorFamily: "o200k_base",
+    apiVariant: null,
+    thinkingParams: {},
+    tokenBudget: 8000,
+    parentMaxToolCalls: 10,
+    systemPrompt: "Research",
+    limitMessage: "Summarize",
+  });
+}
+
+it.each(["送信", "監査保存"])(
+  "run_research の%s失敗は親の記録と次の送信を分ける",
+  async (source) => {
+    const failure = new Error("research failure detail");
+    const begin = vi
+      .spyOn(audit, "beginAiAuditExecution")
+      .mockRejectedValue(failure);
+    const log = vi.spyOn(debugLog, "error").mockImplementation(() => {});
+    for (const notify of [false, true]) {
+      gate.notify = notify;
+      const run = handler(
+        source === "監査保存"
+          ? sendAgentMessage
+          : vi.fn().mockRejectedValue(failure),
+      );
+      const executeTool = vi.fn<AgentLoopOptions["executeTool"]>(
+        (name, id, args) => run(name, id, args)!,
+      );
+      const sendToLLM = vi
+        .fn<AgentLoopOptions["sendToLLM"]>()
+        .mockResolvedValueOnce({
+          blocks: [
+            {
+              type: "tool_use",
+              name: "run_research",
+              id: "child",
+              input: { task: "調査" },
+            },
+          ],
+          stopReason: "tool_use",
+        })
+        .mockResolvedValueOnce({ blocks: [], stopReason: "end_turn" });
+      const parent = await runAgentLoop({
+        messages: [],
+        tools: AGENT_TOOLS,
+        tokenBudget: 8000,
+        sendToLLM,
+        executeTool,
+        onProgress: vi.fn(),
+        onTextChunk: vi.fn(),
+        callLimitMessage: "",
+        tokenBudgetMessage: "",
+      });
+      const result = executeTool.mock.settledResults[0]!.value;
+      const messages = sendToLLM.mock.calls[1]![0];
+      const summary = `Error: ${i18next.t("common.error")}`;
+      expect(result).toMatchObject({
+        error: failed,
+        summary,
+        content: null,
+        tokensUsed: 0,
+      });
+      expect(result).not.toHaveProperty("exposure");
+      expect(parent.toolCallRecords[0]?.resultSummary).toBe(summary);
+      expect(messages).toContainEqual({
+        role: "tool_result",
+        toolUseId: "child",
+        content: `Error: ${failed}`,
+        isError: true,
+      });
+      expect(JSON.stringify([result, messages])).not.toContain(failure.message);
+      expect(log.mock.calls.map((call) => call[1])).toEqual([
+        "read_failed tool=run_research kind=Error",
+      ]);
+      log.mockClear();
+    }
+    expect(begin).toHaveBeenCalledTimes(source === "監査保存" ? 2 : 0);
+  },
+  30000,
+);
+
+it("run_research の記録モジュールを読めなくても固定の返答になる", async ({
+  onTestFinished,
+}) => {
+  onTestFinished(() => {
+    vi.resetModules();
+  });
+  const load = vi.fn(() => {
+    throw new Error("load failed");
+  });
+  vi.doMock("@/features/chat/agent/agentToolFailureLog", load);
+  const log = vi.spyOn(debugLog, "error");
+  for (const notify of [false, true]) {
+    gate.notify = notify;
+    const result = await handler(
+      vi.fn().mockRejectedValue(new Error("send failed")),
+    )("run_research", "child", { task: "調査" });
+    expect(result).toMatchObject({
+      error: failed,
+      summary: `Error: ${i18next.t("common.error")}`,
+    });
+    expect(result).not.toHaveProperty("exposure");
+  }
+  expect(load).toHaveBeenCalled();
+  expect(log).not.toHaveBeenCalled();
+});

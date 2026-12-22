@@ -1,3 +1,5 @@
+import i18next from "i18next";
+import { isAgentReadFailureMessage } from "@/../electron/shared/agentToolFailure";
 import type { AgentLoopResult } from "@/features/chat/agent/agentLoop";
 import {
   isTruncatedStopReason,
@@ -256,6 +258,9 @@ function toAgentLoopResult(
     const proposal = toSettingProposal(settingProposal);
     return {
       ...fields,
+      resultSummary: isAgentReadFailureMessage(record.resultSummary)
+        ? `Error: ${i18next.t("common.error")}`
+        : record.resultSummary,
       params: { ...record.params },
       ...(proposal ? { settingProposal: proposal } : {}),
     };
