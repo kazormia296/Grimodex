@@ -2076,6 +2076,99 @@ describe("AI tree dialog history", () => {
   });
 });
 
+describe("応答に添える道具の許可", () => {
+  const senderId = 723;
+  const projectId = "p1";
+  const executionId = "execution-1";
+  const toolName = "create_foreshadow";
+  const input = { title: "Opening clue" };
+  const block = (id: string) => ({
+    type: "tool_use",
+    id,
+    name: toolName,
+    input,
+  });
+  const invalid = { ...block("__proto__"), input: null };
+  const backend = { dbExecute: async () => policyRow(true, true) };
+  const issue = (response: unknown) =>
+    issueAgentAuthorityCapabilitiesForSender(
+      senderId,
+      {
+        chatMessageId: "assistant-1",
+        auditContext: { projectId, executionId, pathId: "chat_agent_main" },
+      },
+      response,
+      backend as unknown as NapiBackendLike,
+    ) as Promise<Pick<AgentWireResponse, "agentAuthorityCapabilities">>;
+
+  function consume(toolCallId: string, grant: AgentAuthorityCapabilityGrant) {
+    const requestId = agentAuthorityRequestId({
+      toolName,
+      projectId,
+      executionId,
+      toolCallId,
+    });
+    return consumeAgentAuthorityCapability(
+      "agent_foreshadow_create",
+      agentCapabilityPayload(
+        { ...grant, requestId },
+        { ...input, toolCallId, foreshadowId: grant.expectedEntityId },
+      ),
+      senderId,
+    );
+  }
+
+  const names = [
+    "__proto__",
+    "toString",
+    "constructor",
+    "hasOwnProperty",
+    "valueOf",
+  ];
+  it.each(names.flatMap((id) => [{ ids: [id] }, { ids: [id, "call-2"] }]))(
+    "呼出し ID $ids をそのまま鍵にし、各許可を 1 回だけ使える",
+    async ({ ids }) => {
+      const result = await issue({ blocks: ids.map(block) });
+      const clone = structuredClone(result);
+      for (const response of [result, clone]) {
+        const grants = response.agentAuthorityCapabilities!;
+        expect(grants).toBeDefined();
+        expect(Object.keys(grants)).toEqual(ids);
+        expect(Object.getPrototypeOf(grants)).toBe(Object.prototype);
+        for (const id of ids) expect(Object.hasOwn(grants, id)).toBe(true);
+      }
+      const grants = clone.agentAuthorityCapabilities!;
+      if (ids.length === 2) {
+        const first = grants[ids[0]!]!;
+        const second = grants["call-2"]!;
+        expect(first.capability).not.toBe(second.capability);
+        expect(first.mainOwnedProvenanceId).not.toBe(
+          second.mainOwnedProvenanceId,
+        );
+      }
+      for (const [toolCallId, grant] of Object.entries(grants)) {
+        expect(consume(toolCallId, grant)).toMatchObject({ toolCallId });
+        expect(consume(toolCallId, grant)).toBeNull();
+      }
+    },
+  );
+
+  it("入力がオブジェクトの呼出しだけに許可を添える", async () => {
+    const result = await issue({ blocks: [invalid, block("call-2")] });
+    const grants = result.agentAuthorityCapabilities!;
+    expect(Object.keys(grants)).toEqual(["call-2"]);
+    expect(Object.hasOwn(grants, "__proto__")).toBe(false);
+    expect(consume("call-2", grants["call-2"]!)).not.toBeNull();
+  });
+
+  it("許可を発行しないときは欄を付けずに応答そのものを返す", async () => {
+    const response = { blocks: [invalid] };
+    const result = await issue(response);
+    expect(result).toBe(response);
+    expect(Object.hasOwn(result, "agentAuthorityCapabilities")).toBe(false);
+  });
+});
+
 describe("Agent approval capability exchange helpers", () => {
   it.each([
     ["structureWrite", null, false],

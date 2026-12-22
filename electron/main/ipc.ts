@@ -1480,7 +1480,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
   }
 
   pruneAgentAuthorityCapabilities();
-  const issued: Record<string, AgentAuthorityCapabilityGrant> = {};
+  const issued = new Map<string, AgentAuthorityCapabilityGrant>();
   for (const block of responseBlocks(response)) {
     if (block.type !== "tool_use") continue;
     const toolCallId = block.id;
@@ -1542,10 +1542,13 @@ export async function issueAgentAuthorityCapabilitiesForSender(
     }
     if (deferActivation) deferActivation(() => prepared.activate(ledgerCall));
     else prepared.activate(ledgerCall);
-    issued[toolCallId] = prepared.grant;
+    issued.set(toolCallId, prepared.grant);
   }
-  if (Object.keys(issued).length === 0 || !isRecord(response)) return response;
-  return { ...response, agentAuthorityCapabilities: issued };
+  if (issued.size === 0 || !isRecord(response)) return response;
+  return {
+    ...response,
+    agentAuthorityCapabilities: Object.fromEntries(issued),
+  };
 }
 
 /** Main-only one-shot capability consumer shared by renderer and Main writers. */

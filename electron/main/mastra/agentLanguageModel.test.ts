@@ -1255,6 +1255,24 @@ describe("capability を tool の execute の文脈へ届ける", () => {
     mainOwnedProvenanceId: "prov-1",
   };
 
+  it("呼出し ID __proto__ で許可を 1 回だけ引ける", async () => {
+    const h = harness([
+      toolStep("__proto__", {
+        agentAuthorityCapabilities: { ["__proto__"]: grant },
+      }),
+    ]);
+    const { content } = await h.model.doGenerate({
+      prompt: [],
+      providerOptions: providerOptions(),
+    });
+    expect(content[0]).toMatchObject({
+      type: "tool-call",
+      toolCallId: "__proto__",
+    });
+    expect(h.capabilities.get("__proto__")).toEqual(grant);
+    expect(h.capabilities.get("__proto__")).toBeUndefined();
+  });
+
   it("execute は context.agent.toolCallId で turn 内の map を引ける。capability は Mastra の結果・message に残らない", async () => {
     const h = harness([
       toolStep("call_cap", { agentAuthorityCapabilities: { call_cap: grant } }),

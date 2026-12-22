@@ -214,17 +214,17 @@ afterEach(() => {
 });
 
 describe("executeTool — main authorization for protected writes", () => {
-  it("the legacy loop dispatches only the tool call named by the main grant", async () => {
+  async function expectGrantedWrite(toolCallId: string) {
     const name = "create_snippet";
     const sendToLLM = vi
       .fn<AgentLoopOptions["sendToLLM"]>()
       .mockResolvedValueOnce({
         blocks: [
           { type: "tool_use", id: "first", name, input: { title: "Skipped" } },
-          { type: "tool_use", id: "second", name, input: { title: "Kept" } },
+          { type: "tool_use", id: toolCallId, name, input: { title: "Kept" } },
         ],
         stopReason: "tool_use",
-        agentAuthorityCapabilities: { second: mainGrant },
+        agentAuthorityCapabilities: { [toolCallId]: mainGrant },
       })
       .mockResolvedValueOnce({ blocks: [], stopReason: "end_turn" });
     mockAgentCreateSnippet
@@ -247,7 +247,7 @@ describe("executeTool — main authorization for protected writes", () => {
       expect.objectContaining({ title: "Kept" }),
       mainGrant.chatMessageId,
       expect.objectContaining({
-        toolCallId: "second",
+        toolCallId,
         agentAuthorityCapability: mainGrant.capability,
       }),
     );
@@ -257,7 +257,14 @@ describe("executeTool — main authorization for protected writes", () => {
       content: "Error: Tool execution requires authorization.",
       isError: true,
     });
-  });
+  }
+
+  it("the legacy loop dispatches only the tool call named by the main grant", () =>
+    expectGrantedWrite("second"));
+
+  it("画面のループは許可の付いた呼出し ID __proto__ だけを書込みに渡す", () =>
+    expectGrantedWrite("__proto__"));
+
   const protectedTools = AGENT_TOOL_MANIFEST.filter(
     ({ effect }) => effect === "mutate" || effect === "destructive",
   );
