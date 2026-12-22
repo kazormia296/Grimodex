@@ -554,6 +554,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attribution_report_counts_ai_summary_written_by_create_codex_entry() {
+        let server = make_writable_server();
+        create_codex_entry(
+            &server,
+            CreateCodexEntryParams {
+                request_id: "create-with-summary".to_string(),
+                type_slug: "character".to_string(),
+                name: "Alice".to_string(),
+                aliases: None,
+                summary: Some("概要テスト".to_string()),
+                content: None,
+                tags: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let conn = server.conn.lock().unwrap();
+        let summary: String = conn
+            .query_row("SELECT summary FROM codex_entries", [], |row| row.get(0))
+            .unwrap();
+        assert!(grimodex_core::summary_document::is_summary_document(&summary));
+        let counts = grimodex_core::authorship_count::count_json_or_plain(&summary);
+        assert_eq!((counts.ai, counts.total()), (5, 5));
+
+        let report = db::get_attribution_report(&conn, "p1", None).unwrap();
+        let ai = report.by_source.iter().find(|row| row.source == "ai");
+        assert_eq!(ai.map(|r| (r.char_count, r.span_count)), Some((5, 1)));
+    }
+
+    #[tokio::test]
     async fn create_codex_entry_is_atomic_and_idempotent_on_mcp_surface() {
         let server = make_writable_server();
         let request_id = "mcp-codex-create-1";

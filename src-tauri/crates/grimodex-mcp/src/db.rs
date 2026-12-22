@@ -4782,6 +4782,188 @@ pub(crate) mod tests {
         assert_eq!(snips.len(), 2);
     }
 
+    fn summary_doc(lines: &[&str], source: &str) -> String {
+        use serde_json::json;
+        let marks = match source {
+            "ai" => json!([{"type":"authorship","attrs":{"source":"ai","model":"test-model"}}]),
+            "human" => json!([{"type":"authorship","attrs":{"source":"human"}}]),
+            _ => json!([]),
+        };
+        let content: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                json!({"type":"paragraph","content":[{"type":"text","text":line,"marks":marks}]})
+            })
+            .collect();
+        json!({"type":"doc","content":content}).to_string()
+    }
+
+    fn summary_entry(conn: &Connection, project: &str, id: &str, summary: &str) {
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, summary) VALUES (?1, ?2, ?3)",
+            params![id, project, summary],
+        )
+        .unwrap();
+    }
+
+    fn summary_span(
+        conn: &Connection,
+        entry: &str,
+        source: &str,
+        model: &str,
+        phase: Option<&str>,
+        len: i64,
+    ) {
+        conn.execute(
+            "INSERT OR ABORT INTO authorship_spans
+             (id, codex_entry_id, source, model, phase_id, from_pos, to_pos)
+             VALUES (?1 || ?3, ?1, ?2, ?3, ?4, 0, ?5)",
+            params![entry, source, model, phase, len],
+        )
+        .unwrap();
+    }
+
+    fn plain_summary_entries(conn: &Connection) {
+        summary_entry(conn, "p1", "E2", "XYZ");
+        summary_entry(conn, "p1", "E3", "PQ");
+        summary_span(conn, "E3", "ai", "__lane_summary__", None, 2);
+    }
+
+    fn phased_summary_entries(conn: &Connection) {
+        summary_entry(conn, "p1", "E1", &summary_doc(&["AB", "C"], "ai"));
+        summary_entry(conn, "p1", "E5", &summary_doc(&["WX"], "ai"));
+        conn.execute(
+            "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'E5'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO codex_entry_phases (id, entry_id, summary_override, context_mode_override)
+             VALUES ('P1', 'E1', ?1, NULL), ('P2', 'E1', ?2, 'hidden')",
+            params![summary_doc(&["RST"], "ai"), summary_doc(&["UV"], "ai")],
+        )
+        .unwrap();
+    }
+
+    fn marked_summary_with_span(conn: &Connection, project: &str, id: &str) {
+        summary_entry(conn, project, id, &summary_doc(&["AB"], "ai"));
+        summary_span(conn, id, "ai", "__lane_summary__", None, 5);
+    }
+
+    fn assert_ai_report(conn: &Connection, project: &str, chars: i64, spans: i64) {
+        let report = get_attribution_report(conn, project, None).unwrap();
+        let ai = report.by_source.iter().find(|row| row.source == "ai");
+        assert_eq!(
+            ai.map(|r| (r.char_count, r.span_count)),
+            Some((chars, spans))
+        );
+        assert_eq!(report.total_char_count, chars);
+    }
+
+    #[test]
+    fn get_attribution_report_counts_project_summary_documents_and_spans() {
+        let conn = make_simple_db();
+        phased_summary_entries(&conn);
+        plain_summary_entries(&conn);
+        marked_summary_with_span(&conn, "p1", "E4");
+        summary_entry(&conn, "p1", "E6", &summary_doc(&["😀"], "ai"));
+        summary_entry(&conn, "p2", "E7", &summary_doc(&["ZZZZ"], "ai"));
+        assert_ai_report(&conn, "p1", 12, 5);
+    }
+
+    #[test]
+    fn get_attribution_report_uses_spans_for_plain_summaries() {
+        let conn = make_simple_db();
+        plain_summary_entries(&conn);
+        assert_ai_report(&conn, "p1", 2, 1);
+    }
+
+    #[test]
+    fn get_attribution_report_prefers_ai_marks_to_summary_spans() {
+        let conn = make_simple_db();
+        marked_summary_with_span(&conn, "p1", "E4");
+        assert_ai_report(&conn, "p1", 2, 1);
+    }
+
+    #[test]
+    fn get_attribution_report_counts_visible_entry_and_phase_summaries() {
+        let conn = make_simple_db();
+        phased_summary_entries(&conn);
+        assert_ai_report(&conn, "p1", 6, 2);
+    }
+
+    #[test]
+    fn get_attribution_report_counts_summary_utf16_units() {
+        let conn = make_simple_db();
+        summary_entry(&conn, "p1", "E6", &summary_doc(&["😀"], "ai"));
+        assert_ai_report(&conn, "p1", 2, 1);
+    }
+
+    #[test]
+    fn get_attribution_report_scopes_summaries_to_project() {
+        let conn = make_simple_db();
+        summary_entry(&conn, "p2", "E7", &summary_doc(&["ZZZZ"], "ai"));
+        let report = get_attribution_report(&conn, "p1", None).unwrap();
+        assert_eq!(report.total_char_count, 0);
+    }
+
+    #[test]
+    fn get_attribution_report_keeps_human_summary_spans() {
+        let conn = make_simple_db();
+        summary_entry(&conn, "p6", "E8h", &summary_doc(&["HI"], "human"));
+        summary_span(&conn, "E8h", "human", "__lane_summary__", None, 3);
+        let report = get_attribution_report(&conn, "p6", None).unwrap();
+        assert_eq!(report.by_source.len(), 1);
+        let row = &report.by_source[0];
+        assert_eq!(
+            (row.source.as_str(), row.char_count, row.span_count),
+            ("human", 3, 1)
+        );
+    }
+
+    #[test]
+    fn get_attribution_report_keeps_ai_summary_spans_only_for_unmarked_documents() {
+        let conn = make_simple_db();
+        summary_entry(&conn, "p3", "E8", &summary_doc(&["QR"], "unmarked"));
+        summary_span(&conn, "E8", "ai", "__lane_summary__", None, 2);
+        assert_ai_report(&conn, "p3", 2, 1);
+        marked_summary_with_span(&conn, "p3", "E10");
+        assert_ai_report(&conn, "p3", 4, 2);
+    }
+
+    #[test]
+    fn get_attribution_report_omits_ai_for_human_marked_summary() {
+        let conn = make_simple_db();
+        summary_entry(&conn, "p4", "E9", &summary_doc(&["HI"], "human"));
+        summary_span(&conn, "E9", "ai", "__lane_summary__", None, 2);
+        let report = get_attribution_report(&conn, "p4", None).unwrap();
+        assert!(report.by_source.iter().all(|row| row.source != "ai"));
+    }
+
+    #[test]
+    fn get_attribution_report_keeps_spans_for_non_document_json_and_plain_text() {
+        let conn = make_simple_db();
+        for (id, value) in [("G1", "{}"), ("G2", r#""doc""#), ("G3", "{")] {
+            summary_entry(&conn, "p5", id, value);
+            summary_span(&conn, id, "ai", "__lane_summary__", None, 1);
+        }
+        assert_ai_report(&conn, "p5", 3, 3);
+    }
+
+    #[test]
+    fn get_attribution_report_keeps_other_model_and_phase_spans() {
+        let conn = make_simple_db();
+        summary_entry(&conn, "p7", "E11", &summary_doc(&["AB"], "ai"));
+        conn.execute(
+            "INSERT INTO codex_entry_phases (id, entry_id) VALUES ('P_x', 'E11')",
+            [],
+        )
+        .unwrap();
+        summary_span(&conn, "E11", "ai", "x-model", None, 3);
+        summary_span(&conn, "E11", "ai", "__lane_summary__", Some("P_x"), 4);
+        assert_ai_report(&conn, "p7", 9, 3);
+    }
+
     #[test]
     fn test_get_attribution_report_empty() {
         let conn = make_simple_db();
