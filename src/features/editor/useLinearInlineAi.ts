@@ -5,6 +5,7 @@ import i18next from "@/lib/i18n";
 import {
   useInlineAiDiff,
   type InlineAiProjectionAuthority,
+  type PrepareInlineAiSave,
 } from "@/features/editor/inlineAi/useInlineAiDiff";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { buildInlineAiContextForSend } from "@/features/editor/inlineAi/inlineAiContext";
@@ -20,7 +21,6 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import { useCodexStore } from "@/features/codex/codexStore";
-import { isGridBeatPending } from "./beat/gridBeatMutationQueue";
 import { useLinearEditorStore } from "./linearEditorStore";
 
 /**
@@ -52,6 +52,7 @@ export function useLinearInlineAi(params: {
   projectionKey: string;
   projectionReady: boolean;
   projectionWritable: boolean;
+  prepareSave: PrepareInlineAiSave;
 }) {
   const {
     sceneId,
@@ -61,11 +62,14 @@ export function useLinearInlineAi(params: {
     projectionKey,
     projectionReady,
     projectionWritable,
+    prepareSave,
   } = params;
   const { generate, accept, rejectOrAbort, retry, rollback } = useInlineAiDiff(
     inlineAiEditor,
     null,
     projection,
+    undefined,
+    prepareSave,
   );
 
   const ownerScene = useLinearEditorStore(
@@ -165,16 +169,18 @@ export function useLinearInlineAi(params: {
             isEditorSendSnapshotCurrent(inlineAiEditor, snapshot)
           );
         },
-        run: (context) => {
-          const linear = useLinearEditorStore.getState();
-          if (
-            linear.inlineAiOwnerSceneId === sceneId &&
-            useInlineAiStore.getState().status === "idle" &&
-            isGridBeatPending(sceneId)
-          ) {
-            linear.setInlineAiOwner(null);
+        run: async (context) => {
+          try {
+            await generate(command, context);
+          } finally {
+            const linear = useLinearEditorStore.getState();
+            if (
+              linear.inlineAiOwnerSceneId === sceneId &&
+              useInlineAiStore.getState().status === "idle"
+            ) {
+              linear.setInlineAiOwner(null);
+            }
           }
-          void generate(command, context);
         },
       });
     },

@@ -88,7 +88,12 @@ import {
   recordUnplacedBeatBasis,
   retainedBeatsOf,
 } from "./beat/unplacedBeatBasis";
-import { useAutoSave } from "@/hooks/useAutoSave";
+import {
+  useAutoSave,
+  type AutoSave,
+  type AutoSaveSaveOptions,
+} from "@/hooks/useAutoSave";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
 import { useCursorOverlay } from "@/features/editor/useCursorOverlay";
 import { useImeDiagnostics } from "@/features/editor/useImeDiagnostics";
@@ -158,6 +163,8 @@ import {
 import { getTreeIndex } from "@/features/tree/treeIndex";
 import {
   createDocumentSaveSession,
+  hasPendingCoordinatedDocumentMutation,
+  isExclusiveDocumentLeaseActive,
   runCoordinatedDocumentSave,
   type DocumentSaveContext,
 } from "@/features/editor/document/documentSaveCoordinator";
@@ -273,6 +280,8 @@ function MountedSceneBlock({
     }),
     [isFileBacked, sceneId],
   );
+  const documentKeyRef = useRef(documentKey);
+  documentKeyRef.current = documentKey;
   const editorInstanceIdRef = useRef(createEditorInstanceId("linear"));
   const [documentSaveSession] = useState(createDocumentSaveSession);
   const isDirtyRef = useRef(false);
@@ -416,6 +425,7 @@ function MountedSceneBlock({
   const coreSave = useCallback(
     async (
       context: DocumentSaveContext = {},
+      direct?: AutoSave["captureReservation"],
     ): Promise<EditorSaveAttemptResult> => {
       const ed = editorRef.current;
       if (!ed) return { persisted: false, committed: false };
@@ -462,6 +472,8 @@ function MountedSceneBlock({
       // annotation anchor / beat キャッシュ / 帰属 / semantic index) は
       // persistSceneBody が正本。タブエディタ (EditorPane) と同一経路。
       const docAtStart = ed.state.doc;
+      const loadGenAtStart = loadGenerationRef.current;
+      const confirm = direct?.();
       const persistedContent = docAtStart.toJSON();
       const timelapseDescriptor = loadedTimelapseDescriptorRef.current;
       const baselineAtStart = sceneBodyBaselineRef.current;
@@ -525,6 +537,13 @@ function MountedSceneBlock({
         useEditorSessionStore
           .getState()
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+        confirm?.(
+          () =>
+            loadGenerationRef.current === loadGenAtStart &&
+            !isDirtyRef.current &&
+            ed.state.doc === docAtStart &&
+            editGenerationRef.current === editGenAtStart,
+        );
       }
       return { persisted: true, committed };
     },
@@ -532,12 +551,20 @@ function MountedSceneBlock({
   );
 
   const saveFn = useCallback(
-    async (context?: DocumentSaveContext) => {
-      const result = await runCoordinatedDocumentSave(documentKey, coreSave, {
+    async (
+      context?: AutoSaveSaveOptions,
+      direct?: AutoSave["captureReservation"],
+    ) => {
+      const canSave = context?.canSaveBeforeInlineAi;
+      const saveLatest = (saveContext?: DocumentSaveContext) => {
+        if (canSave && !canSave()) throw new SaveDeferredError();
+        return coreSave(saveContext, direct);
+      };
+      const result = await runCoordinatedDocumentSave(documentKey, saveLatest, {
         session: documentSaveSession,
         didPersist: (attempt) => attempt.persisted,
         ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
-        ...(context?.background ? { background: true } : {}),
+        ...(canSave || context?.background ? { background: true } : {}),
       });
       if (shouldClearRetainedEditorRecoveryDraft(result)) {
         clearRetainedEditorRecoveryDraft(
@@ -549,15 +576,37 @@ function MountedSceneBlock({
     [coreSave, documentKey, documentSaveSession],
   );
 
-  const { schedule, cancel, pause, resume } = useAutoSave(
-    saveFn,
-    editorSettings.autoSaveDelay,
-    {
-      onActivate: documentSaveSession.activate,
-      onRetire: () => documentSaveSession.retire(documentKey),
-      documentKey: () => documentKey,
-      detachedOwner: () => editorInstanceIdRef.current,
+  const autoSave = useAutoSave(saveFn, editorSettings.autoSaveDelay, {
+    onActivate: documentSaveSession.activate,
+    onRetire: () => documentSaveSession.retire(documentKey),
+    documentKey: () => documentKey,
+    detachedOwner: () => editorInstanceIdRef.current,
+  });
+  const { schedule, cancel, pause, resume } = autoSave;
+  const { prepare, captureReservation, status } = autoSave;
+  const prepareSave = useCallback(
+    (canSave?: () => boolean) => {
+      const load = loadGenerationRef.current;
+      const edit = editGenerationRef.current;
+      return prepare(
+        () => isDirtyRef.current,
+        () =>
+          documentKeyRef.current === documentKey &&
+          loadGenerationRef.current === load &&
+          editGenerationRef.current === edit &&
+          !loadFailedRef.current &&
+          inputProjectionReadyRef.current &&
+          editorWritableRef.current &&
+          !hasExternalEditConflictForStateKey(
+            externalDocumentStateKey(documentKey),
+          ) &&
+          !(status() === "saving"
+            ? isExclusiveDocumentLeaseActive(documentKey)
+            : hasPendingCoordinatedDocumentMutation(documentKey)) &&
+          canSave?.() !== false,
+      );
     },
+    [documentKey, prepare, status],
   );
 
   useEffect(() => {
@@ -567,7 +616,7 @@ function MountedSceneBlock({
 
   const handleKeepExternalEdit = useCallback(async () => {
     sceneVersionRef.current = await getSceneVersion(sceneId);
-    schedule();
+    schedule("keep");
   }, [schedule, sceneId]);
 
   const handleReloadExternalEdit = useCallback(() => {
@@ -876,6 +925,7 @@ function MountedSceneBlock({
     projectionKey: inputTargetProjectionKey,
     projectionReady: inputProjectionReady,
     projectionWritable: editorWritable,
+    prepareSave,
   });
 
   // saveScene(sceneId) で外部から flush 可能にする (EditorPane と同じ契約)。
@@ -887,7 +937,10 @@ function MountedSceneBlock({
   // (onUpdate で同期セット / coreSave 成功時とunmount で解除)。
   useLayoutEffect(() => {
     const instanceId = editorInstanceIdRef.current;
-    const handler = dirtyGatedSaveHandler(() => isDirtyRef.current, saveFn);
+    const handler = dirtyGatedSaveHandler(
+      () => isDirtyRef.current,
+      () => saveFn(undefined, captureReservation),
+    );
     const recoveryProvider = () => {
       const currentEditor = editorRef.current;
       if (!isDirtyRef.current || !currentEditor || currentEditor.isDestroyed) {
@@ -933,7 +986,7 @@ function MountedSceneBlock({
         recoveryProvider,
       );
     };
-  }, [documentKey, saveFn, sceneId]);
+  }, [captureReservation, documentKey, saveFn, sceneId]);
 
   // A split tab editor can persist the same scene while this linear block is
   // mounted. Adopt its returned OCC version before the next linear save.
