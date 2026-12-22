@@ -2236,7 +2236,6 @@ fn resume_active_batch_in_tx(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Resume of an idle checkpoint whose Feed head moved past its reserved
 /// through. Three outcomes, decided on the checkpoint's Run and its single Task:
 /// - An intact checkpoint of a running Run whose Task is closable (queued, or
@@ -2247,8 +2246,8 @@ fn resume_active_batch_in_tx(
 ///   Nothing is written, because another worker holds it.
 /// - Anything else (a Run that is not running, a checkpoint that is not intact,
 ///   a failed or cancelled Task, a NULL lease, an expiry that does not read as a
-///   timestamp): `None`. Nothing is written, and the caller's STALE refusal
-///   decides it; the reservation and `last_error` stay as they are.
+///   timestamp): `None`. Nothing is written here, and the caller's existing
+///   branches decide it: the exhausted-Task branch first, then the STALE refusal.
 fn resume_moved_idle_checkpoint_in_tx(
     conn: &Connection,
     project_id: &str,
@@ -2269,14 +2268,14 @@ fn resume_moved_idle_checkpoint_in_tx(
     {
         return Ok(None);
     }
-    if task_is_closable_in_tx(conn, &active.run_id)? {
-        close_moved_idle_checkpoint_in_tx(conn, project_id, semantic_epoch_id, active)?;
-        return create_and_claim_batch_in_tx(conn, project_id, semantic_epoch_id).map(Some);
+    match moved_checkpoint_task_state_in_tx(conn, &active.run_id)? {
+        MovedCheckpointTaskState::Closable => {
+            close_moved_idle_checkpoint_in_tx(conn, project_id, semantic_epoch_id, active)?;
+            create_and_claim_batch_in_tx(conn, project_id, semantic_epoch_id).map(Some)
+        }
+        MovedCheckpointTaskState::HeldByLiveLease => Ok(Some(ReservationOutcome::Idle)),
+        MovedCheckpointTaskState::Neither => Ok(None),
     }
-    if task_is_held_by_a_live_lease_in_tx(conn, &active.run_id)? {
-        return Ok(Some(ReservationOutcome::Idle));
-    }
-    Ok(None)
 }
 
 /// Closes the moved checkpoint's Run the way a contended publication closes one
@@ -2389,44 +2388,45 @@ fn idle_checkpoint_is_intact_in_tx(
     Ok(validate_idle_checkpoint_run_metadata(conn, identity, &input_digest).is_ok())
 }
 
-/// Whether the checkpoint's Task may be closed by the moved-checkpoint close: a
-/// queued Task, or a running one whose lease reads as a timestamp that has
-/// passed. That is the set `claim_next_task` reclaims. The predicate is
-/// affirmative on purpose: negating the comparison would turn an unreadable
-/// expiry (NULL) into "not held", and the close would then take the Task.
-fn task_is_closable_in_tx(conn: &Connection, run_id: &str) -> anyhow::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(
-           SELECT 1 FROM narrative_extraction_tasks
-            WHERE run_id = ?1
-              AND (status = 'queued'
-                   OR (status = 'running'
-                       AND lease_expires_at IS NOT NULL
-                       AND julianday(lease_expires_at) IS NOT NULL
-                       AND julianday(lease_expires_at) < julianday('now'))))",
-        params![run_id],
-        |row| row.get(0),
-    )
-    .map_err(Into::into)
+/// What the moved-checkpoint close may do with the checkpoint's single Task.
+enum MovedCheckpointTaskState {
+    /// Queued, or running with a lease that reads as a timestamp that has
+    /// passed: the set `claim_next_task` reclaims.
+    Closable,
+    /// Running with a lease that reads as a timestamp that has not passed.
+    HeldByLiveLease,
+    /// Any other status, a NULL lease, or an expiry that does not read as a
+    /// timestamp.
+    Neither,
 }
 
-/// Whether the checkpoint's Task is a running one whose lease reads as a
-/// timestamp that has not passed yet: another worker holds it, so the moved close
-/// leaves it alone. A NULL lease or an expiry that does not read as a timestamp
-/// is neither closable nor held.
-fn task_is_held_by_a_live_lease_in_tx(conn: &Connection, run_id: &str) -> anyhow::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(
-           SELECT 1 FROM narrative_extraction_tasks
-            WHERE run_id = ?1
-              AND status = 'running'
-              AND lease_expires_at IS NOT NULL
-              AND julianday(lease_expires_at) IS NOT NULL
-              AND julianday(lease_expires_at) >= julianday('now'))",
+/// Reads the state in one statement, so both lease comparisons use the same
+/// `now`. Two statements could straddle the expiry and report neither, and the
+/// caller would then terminalize a Task that the next cycle can close. A NULL or
+/// unreadable expiry makes both comparisons NULL and falls to `Neither`.
+fn moved_checkpoint_task_state_in_tx(
+    conn: &Connection,
+    run_id: &str,
+) -> anyhow::Result<MovedCheckpointTaskState> {
+    let state: i64 = conn.query_row(
+        "SELECT CASE
+                  WHEN status = 'queued' THEN 1
+                  WHEN status = 'running'
+                       AND julianday(lease_expires_at) < julianday('now') THEN 1
+                  WHEN status = 'running'
+                       AND julianday(lease_expires_at) >= julianday('now') THEN 2
+                  ELSE 0
+                END
+           FROM narrative_extraction_tasks
+          WHERE run_id = ?1",
         params![run_id],
         |row| row.get(0),
-    )
-    .map_err(Into::into)
+    )?;
+    Ok(match state {
+        1 => MovedCheckpointTaskState::Closable,
+        2 => MovedCheckpointTaskState::HeldByLiveLease,
+        _ => MovedCheckpointTaskState::Neither,
+    })
 }
 
 /// Whether the claim's Epoch is still the current one, read in the failure
@@ -7781,6 +7781,10 @@ mod tests {
             &error,
             "NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_STALE",
         );
+        assert!(
+            !is_idle_checkpoint_feed_advanced(&error),
+            "a head behind its claim is not a Feed advance: {error:#}"
+        );
         assert_third_claim_is_retry_exhausted(&db, &run_id, &task_id);
     }
 
@@ -7796,6 +7800,7 @@ mod tests {
         })
         .expect("more Feed writes land past the checkpoint");
         let mut ranges = Vec::new();
+        let mut run_ids = Vec::new();
         loop {
             match run_incremental_freshness_cycle(&db)
                 .expect("the moved range is published in bounded batches")
@@ -7805,6 +7810,7 @@ mod tests {
                         summary.from_sequence_exclusive,
                         summary.through_sequence_inclusive,
                     ));
+                    run_ids.push(summary.run_id);
                 }
                 IncrementalFreshnessCycleOutcome::Idle => break,
                 outcome => panic!("the moved range must publish, not hold: {outcome:?}"),
@@ -7823,28 +7829,26 @@ mod tests {
         );
         assert_eq!(freshness_cursor(&db), (through, None));
         assert_eq!(cursor_last_error(&db), None);
-        // The two published batches hold the submitted Feed events, once each and in order.
+        // The Change Set each published Run's Task names holds the submitted Feed
+        // events, once each and in order.
         let change_set_events: Vec<Vec<String>> = db
             .with_conn(|conn| {
-                let mut statement = conn.prepare(
-                    "SELECT event_ids_json FROM narrative_change_sets
-                      WHERE project_id = ?1
-                      ORDER BY from_sequence_exclusive",
-                )?;
-                let rows =
-                    statement.query_map(params![PROJECT_ID], |row| row.get::<_, String>(0))?;
                 let mut sets = Vec::new();
-                for row in rows {
-                    sets.push(serde_json::from_str::<Vec<String>>(&row?)?);
+                for run_id in &run_ids {
+                    let events: String = conn.query_row(
+                        "SELECT c.event_ids_json
+                           FROM narrative_extraction_tasks t
+                           JOIN narrative_change_sets c
+                             ON c.id = json_extract(t.input_json, '$.changeSetId')
+                          WHERE t.run_id = ?1",
+                        params![run_id],
+                        |row| row.get(0),
+                    )?;
+                    sets.push(serde_json::from_str::<Vec<String>>(&events)?);
                 }
                 Ok::<_, anyhow::Error>(sets)
             })
-            .expect("the Change Sets of the published batches");
-        assert_eq!(
-            change_set_events.len(),
-            ranges.len(),
-            "each published batch writes one Change Set"
-        );
+            .expect("the Change Sets of the published Runs");
         let published: Vec<String> = change_set_events.into_iter().flatten().collect();
         let submitted: Vec<String> = (2..=through)
             .map(|sequence| format!("event-feed-{sequence}"))

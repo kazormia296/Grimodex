@@ -809,9 +809,10 @@ DR-JF-14 の判断 4 は、10 秒で閉じない別窓を残して切替へ進�
      同じ形に揃えた。cancelled は supersede の形なので、今回は使わない。
    - queued から failed へ直接書くのは、この閉じ方の例外である（`task_transition_allowed` の表には無い。閉じるのは判断 2 の Task だけ）。
 2. 残りの Task は三つに分け、A は次のとおり動く。(a) 閉じられる Task（queued、または lease が NULL でなく、期限が時刻として読めて過ぎた running）は、
-   `claim_next_task` と同じ集合で、肯定形の述語 `task_is_closable_in_tx` で判定し、閉じて通常の批へ進む。(b) 他 worker の有効な lease がある running
-   （期限が時刻として読めて、まだ過ぎていない。述語 `task_is_held_by_a_live_lease_in_tx`）は奪わず、`Idle` を返す。書込みは無い。(c) それ以外（failed・cancelled・
-   期限が NULL か読めない running）は、A は何もせず `None` を返し、基点と同じ STALE の Err へ落とす。書込みはしない（予約も cursor の last_error も変えない）。
+   `claim_next_task` と同じ集合で、閉じて通常の批へ進む。(b) 他 worker の有効な lease がある running
+   （期限が時刻として読めて、まだ過ぎていない）は奪わず、`Idle` を返す。書込みは無い。(c) それ以外（failed・cancelled・
+   期限が NULL か読めない running）は、A は何もせず `None` を返し、既存の枝へ進める（使い切った Task の枝が先、次に STALE の Err。この 4 形は前者に当たらないので STALE になる）。A は書込みをしない。
+   三つの判定は 1 つの SQL 文（`moved_checkpoint_task_state_in_tx`）で行い、期限の比較に同じ時刻を使う。2 文に分けると、その間に期限が切れた時にどちらにも当たらず、使い切った Task の枝が RETRY_EXHAUSTED を確定し得るため。
    Idle にはしない。Idle にすると、壊れた行が保持として黙って残るため。旧の否定形は、読めない期限を「保持なし」と読み、閉じてしまっていた。
 3. 検証が落ちる時（task の種類・digest・Run の metadata の不一致）、head が through より小さい時、checkpoint の幅が
    0 でない時は、今の STALE の Err のまま変えない。使い切った Task は、A の条件が成り立たない時に今の RETRY_EXHAUSTED を確定する
@@ -830,7 +831,7 @@ DR-JF-14 の判断 4 は、10 秒で閉じない別窓を残して切替へ進�
    STALE の文字列も変えない（既存の試験が文字列で確かめるため）。
 8. `PUBLISH_GUARD_MESSAGE_PREFIXES`（移行 DR-JF-9 M1 が使う）は 4 つの値も個数も変えない。新しい型は一覧に入れない。
    移行は RETRY_EXHAUSTED の行だけを、保存された message の接頭辞で選ぶ。idle の最後の Attempt は、epoch が回転した時に RETRY_EXHAUSTED になる（判断 6）。
-   その保存の文（`NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_EPOCH_STALE: …`）は、4 つの接頭辞（`NEX_INCREMENTAL_FRESHNESS_EDGE_CHANGED: `、`…_SOURCE_CHANGED: `、
+   その保存の文は、公開の前に回転した時は `NEX_PUBLISH_RUNTIME_STALE_RESERVATION`、公開が Feed の前進を見つけた後に回転した時は `NEX_INCREMENTAL_FRESHNESS_IDLE_CHECKPOINT_STALE` で、4 つの接頭辞（`NEX_INCREMENTAL_FRESHNESS_EDGE_CHANGED: `、`…_SOURCE_CHANGED: `、
    `…_TYPED_SOURCE_CHANGED: `、`NEX_SEMANTIC_EPOCH_CHANGED: `）のどれにも合わないので、移行の対象外。移行は変えない。epoch が回転しない時は
    PUBLISH_CONTENDED で閉じ、移行の対象は変わらない。
 9. checkpoint の検証関数（`validate_idle_checkpoint_task_input`、`validate_idle_checkpoint_run_metadata`）は、
@@ -898,7 +899,7 @@ owner は cycle の呼び手（CYCLE_SERIALIZER と Database の mutex）と、c
     `third_idle_claim_with_a_stored_mismatch_and_a_feed_advance_is_retry_exhausted`（保存の spec_digest を実際に不一致にし、Feed も進める）、
     `third_idle_claim_whose_feed_head_moved_back_is_retry_exhausted`（公開の前に最新の Feed 行を消し、head を through より後退させる）。
     いずれも Err は Requeued・Contended ではない素の Err で、Attempt は RETRY_EXHAUSTED・terminal、予約は残る（epoch 回転の Err は公開の実行時の検査 `NEX_PUBLISH_RUNTIME_STALE_RESERVATION`）。直接呼ぶ検証不一致・head 後退の 2 件は実経路の試験に置き換えた。
-  - e（閉じた後の範囲）：`closed_idle_checkpoint_hands_the_feed_range_over_once_and_in_order`（33 件。ack の次から連続した範囲で 1 度ずつ。2 つの完了した批の Change Set の event_ids_json をつなぎ、投入した `canonical-feed-N` と順序込みで一致）
+  - e（閉じた後の範囲）：`closed_idle_checkpoint_hands_the_feed_range_over_once_and_in_order`（33 件。ack の次から連続した範囲で 1 度ずつ。2 つの完了した批の Change Set の event_ids_json をつなぎ、投入した `event-feed-N` と順序込みで一致。Change Set は、公開した各 Run の Task が指す物を読む）
 - 既存を維持：`idle_checkpoint_publish_rejects_epoch_rotation_and_feed_advance`、
   `idle_checkpoint_epoch_rotation_requeues_and_next_cycle_finishes`、`publish_race_is_a_typed_durable_requeue_and_the_next_cycle_publishes`、
   `a_wrapped_guard_error_on_the_last_attempt_is_not_a_contended_close`、
