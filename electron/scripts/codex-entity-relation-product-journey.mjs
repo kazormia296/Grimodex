@@ -156,6 +156,7 @@ export async function openPanel(page, panelId, readyTestId) {
 }
 
 export async function createCodexEntryThroughUi(harness, page, { name, summary }) {
+  const { summaryPlain } = await import("../shared/summaryDocument.ts");
   const existingEntryIds = new Set(
     (await rows(harness, page, "SELECT id FROM codex_entries")).map((entry) =>
       String(entry.id),
@@ -199,9 +200,11 @@ export async function createCodexEntryThroughUi(harness, page, { name, summary }
       rows(
         harness,
         page,
-        "SELECT id, project_id AS projectId, name, summary FROM codex_entries WHERE id = ? AND name = ? AND summary = ?",
-        [createdEntryId, name, summary],
-      ).then((result) => result[0] ?? null),
+        "SELECT id, project_id AS projectId, name, summary FROM codex_entries WHERE id = ? AND name = ?",
+        [createdEntryId, name],
+      ).then(([entry]) =>
+        entry && summaryPlain(entry.summary) === summary ? entry : null,
+      ),
     `Codex entry ${name} summary persistence`,
     30_000,
   );
