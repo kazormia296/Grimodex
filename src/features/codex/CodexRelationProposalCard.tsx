@@ -13,6 +13,8 @@ export interface CodexRelationProposalCardProps {
   readonly onDecide?: (
     status: Exclude<NarrativeProposalStatus, "unreviewed">,
   ) => void;
+  /** 承認を送っている間（送信中の名前の直しを待っている）は、承認を押せない。 */
+  readonly approving?: boolean;
 }
 
 /** 同じ内容の関係を承認済みで止めた行。承認だけを止め、却下と保留はできる。 */
@@ -44,6 +46,7 @@ export function CodexRelationProposalCard({
   selected = false,
   onSelect,
   onDecide,
+  approving = false,
 }: CodexRelationProposalCardProps) {
   const { t } = useTranslation();
   const blocked = proposal.applicability === "blocked";
@@ -107,7 +110,12 @@ export function CodexRelationProposalCard({
             <button
               type="button"
               className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
-              disabled={blocked || registered || proposal.status === "approved"}
+              disabled={
+                blocked ||
+                registered ||
+                proposal.status === "approved" ||
+                approving
+              }
               onClick={() => onDecide?.("approved")}
               data-testid={`codex-relation-approve-${proposal.proposalId}`}
             >

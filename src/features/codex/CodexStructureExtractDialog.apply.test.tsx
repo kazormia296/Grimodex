@@ -1,7 +1,15 @@
 // @vitest-environment happy-dom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CodexRelationHypothesis } from "@/features/narrative-extraction/ir/inferences/codexRelationHypothesis";
 import { createNewBindCodexEntityProposal } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
+import { createCodexRelationProposalFromHypothesis } from "@/features/narrative-extraction/proposals/createCodexRelationProposal";
 
 const toastMocks = vi.hoisted(() => ({
   error: vi.fn(),
@@ -23,12 +31,18 @@ vi.mock("./codexStructureExtractionApi", async (importOriginal) => {
     restoreCodexStructureExtractionReview: vi.fn(async () => null),
   };
 });
+const currentProjectIdMock = vi.hoisted(() => ({ value: "p1" }));
 vi.mock("@/features/project/projectStore", () => ({
-  getCurrentProjectId: () => "p1",
+  getCurrentProjectId: () => currentProjectIdMock.value,
   getCurrentProjectLanguage: () => "ja",
 }));
 
 import { CodexStructureExtractDialog } from "./CodexStructureExtractDialog";
+import {
+  registerRelationDraftFlusher,
+  relationEditWaitPolicy,
+  trackRelationEdit,
+} from "./relationEditQueue";
 import {
   buildCodexEntityProposalSafetyFlags,
   resetCodexStructureExtractionStoreForTests,
@@ -105,8 +119,110 @@ function publishApprovedProjection() {
   });
 }
 
+/**
+ * 承認済みの Entity 2 件（ミナ・ヨル）と、その間の承認済みの関係 rel-1（ミナ → 師匠 → ヨル）を置く。
+ * 承認数は 3。関係の欄を見せて、その関係を選んだ状態にする。
+ */
+function publishApprovedRelationProjection() {
+  publishApprovedProjection();
+  const base = useCodexStructureExtractionStore.getState().projection;
+  if (!base) throw new Error("projection を準備できていません");
+  const second = createNewBindCodexEntityProposal(
+    {
+      narrativeEntityId: "ne-2",
+      canonicalName: "ヨル",
+      aliases: [],
+      coarseClass: "person",
+      typeResolution: { status: "resolved", typeRef: "T0001" },
+      binding: {
+        kind: "create-new",
+        entry: { name: "ヨル", aliases: [], summary: null },
+      },
+    },
+    { proposalId: "c2" },
+  );
+  const hypothesis: CodexRelationHypothesis = {
+    hypothesisId: "h-rel-1",
+    observationRefs: ["obs-1"],
+    subjectResolved: true,
+    objectResolved: true,
+    payload: {
+      subjectEntityId: "ne-1",
+      objectEntityId: "ne-2",
+      predicate: "師匠",
+      family: "social",
+      validity: "current",
+      directionality: "directed",
+      forwardLabelSuggestion: "師匠",
+      inverseLabelSuggestion: "弟子",
+    },
+    epistemic: {
+      polarity: "affirmed",
+      commitment: "story-fact",
+      support: "direct",
+      narrativeFrame: "primary",
+    },
+  };
+  const relation = createCodexRelationProposalFromHypothesis({
+    hypothesis,
+    gate: { kind: "proposal", validity: "current" },
+    logicalRef: "rel-1",
+    relation: {
+      relationType: "師匠",
+      directionality: "directed",
+      forwardLabel: "師匠",
+      inverseLabel: "弟子",
+    },
+    dependencyProposalIds: ["c1", "c2"],
+    createId: () => "rel-1",
+  });
+  if (!relation) throw new Error("関係の提案を作れませんでした");
+  useCodexStructureExtractionStore.getState().setProjection({
+    ...base,
+    proposals: [
+      ...base.proposals,
+      {
+        proposalId: "c2",
+        revisionId: "rev-c2",
+        proposalKey: "key-c2",
+        status: "approved",
+        applicability: "applicable",
+        displayTitle: "ヨル",
+        proposal: second,
+        evidence: [],
+        safety: buildCodexEntityProposalSafetyFlags({
+          bindingKind: "create-new",
+          typeStatus: "resolved",
+          evidenceMethods: ["exact"],
+          hasExistingCandidates: false,
+          hasProperNameMention: true,
+          aliasesAllExplicit: true,
+        }),
+      },
+    ],
+    relationProposals: [
+      {
+        proposalId: "rel-1",
+        revisionId: "rev-rel-1",
+        proposalKey: "key-rel-1",
+        status: "approved",
+        applicability: "applicable",
+        displayTitle: "ミナ → 師匠 → ヨル",
+        proposal: relation,
+        evidence: [],
+        subjectLabel: "ミナ",
+        objectLabel: "ヨル",
+      },
+    ],
+    entityCount: 2,
+    relationCount: 1,
+  });
+  useCodexStructureExtractionStore.getState().selectRelationProposal("rel-1");
+}
+
 describe("CodexStructureExtractDialog の適用", () => {
   beforeEach(() => {
+    currentProjectIdMock.value = "p1";
     resetCodexStructureExtractionStoreForTests();
     applyMock.mockReset();
     readEntriesMock.mockReset();
@@ -128,6 +244,7 @@ describe("CodexStructureExtractDialog の適用", () => {
         version: 2,
       },
     ]);
+    toastMocks.error.mockClear();
     toastMocks.warning.mockClear();
     toastMocks.success.mockClear();
     useCodexStore.setState({
@@ -347,4 +464,347 @@ describe("CodexStructureExtractDialog の適用", () => {
     expect(message).not.toContain("名前5");
     expect(message).toContain("+3");
   });
+
+  it("送信中の関係の直しが済むまで、まとめての適用を待つ", async () => {
+    publishApprovedProjection();
+    const edit = deferred();
+    trackRelationEdit(edit.promise);
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await flushAll();
+    expect(applyMock).not.toHaveBeenCalled();
+
+    edit.resolve(true);
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+  });
+
+  it("送信中の関係の直しが失敗したら、まとめての適用はしない", async () => {
+    publishApprovedProjection();
+    const edit = deferred();
+    trackRelationEdit(edit.promise);
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await flushAll();
+
+    edit.resolve(false);
+    await flushAll();
+    expect(applyMock).not.toHaveBeenCalled();
+    expect(screen.getByTestId("codex-structure-apply")).not.toBeDisabled();
+  });
+
+  it("まとめての適用の前に、名前欄の打ちかけを送り出す", async () => {
+    publishApprovedProjection();
+    const flush = vi.fn();
+    const unregister = registerRelationDraftFlusher(flush);
+    try {
+      render(
+        <CodexStructureExtractDialog
+          open
+          onOpenChange={vi.fn()}
+          folderId="f1"
+        />,
+      );
+      fireEvent.click(screen.getByTestId("codex-structure-apply"));
+      await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+      expect(flush).toHaveBeenCalledTimes(1);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("待つ間に作品が切り替わったら、まとめての適用はしない", async () => {
+    publishApprovedProjection();
+    const edit = deferred();
+    trackRelationEdit(edit.promise);
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await flushAll();
+
+    currentProjectIdMock.value = "p2";
+    edit.resolve(true);
+    await flushAll();
+    expect(applyMock).not.toHaveBeenCalled();
+  });
+
+  it("上限までに送信が済まない時は、まとめての適用をせず、処理中の表示を解いて知らせる", async () => {
+    const limit = relationEditWaitPolicy.limitMs;
+    relationEditWaitPolicy.limitMs = 20;
+    try {
+      publishApprovedProjection();
+      trackRelationEdit(deferred().promise);
+      render(
+        <CodexStructureExtractDialog
+          open
+          onOpenChange={vi.fn()}
+          folderId="f1"
+        />,
+      );
+      fireEvent.click(screen.getByTestId("codex-structure-apply"));
+      await waitFor(() =>
+        expect(screen.getByTestId("codex-structure-apply")).not.toBeDisabled(),
+      );
+
+      expect(applyMock).not.toHaveBeenCalled();
+      expect(toastMocks.error).toHaveBeenCalledTimes(1);
+    } finally {
+      relationEditWaitPolicy.limitMs = limit;
+    }
+  });
+
+  it("上限を超えた後も、送信が済むまで押し直しはまとめての適用をしない", async () => {
+    const limit = relationEditWaitPolicy.limitMs;
+    relationEditWaitPolicy.limitMs = 20;
+    try {
+      publishApprovedProjection();
+      const edit = deferred();
+      trackRelationEdit(edit.promise);
+      render(
+        <CodexStructureExtractDialog
+          open
+          onOpenChange={vi.fn()}
+          folderId="f1"
+        />,
+      );
+      fireEvent.click(screen.getByTestId("codex-structure-apply"));
+      await waitFor(() =>
+        expect(screen.getByTestId("codex-structure-apply")).not.toBeDisabled(),
+      );
+      fireEvent.click(screen.getByTestId("codex-structure-apply"));
+      await waitFor(() =>
+        expect(screen.getByTestId("codex-structure-apply")).not.toBeDisabled(),
+      );
+      expect(applyMock).not.toHaveBeenCalled();
+      expect(toastMocks.error).toHaveBeenCalledTimes(2);
+
+      edit.resolve(true);
+      await flushAll();
+      fireEvent.click(screen.getByTestId("codex-structure-apply"));
+      await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+    } finally {
+      relationEditWaitPolicy.limitMs = limit;
+    }
+  });
+
+  it("別の抽出の送信中の直しは、まとめての適用を待たせない", async () => {
+    publishApprovedProjection();
+    const base = useCodexStructureExtractionStore.getState().projection;
+    if (!base) throw new Error("projection was not published");
+    const otherRun = deferred();
+    useCodexStructureExtractionStore
+      .getState()
+      .setProjection({ ...base, runId: "run-other" });
+    trackRelationEdit(otherRun.promise);
+    useCodexStructureExtractionStore.getState().setProjection(base);
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+  });
+
+  it("上限を超えた後に待っていた直しが保存されても、まとめての適用は勝手に走らない", async () => {
+    const limit = relationEditWaitPolicy.limitMs;
+    relationEditWaitPolicy.limitMs = 20;
+    try {
+      publishApprovedProjection();
+      const before = useCodexStructureExtractionStore.getState().projection;
+      const edit = deferred();
+      trackRelationEdit(edit.promise);
+      const onOpenChange = vi.fn();
+      render(
+        <CodexStructureExtractDialog
+          open
+          onOpenChange={onOpenChange}
+          folderId="f1"
+        />,
+      );
+      fireEvent.click(screen.getByTestId("codex-structure-apply"));
+      await waitFor(() =>
+        expect(screen.getByTestId("codex-structure-apply")).not.toBeDisabled(),
+      );
+      expect(applyMock).not.toHaveBeenCalled();
+      expect(toastMocks.error).toHaveBeenCalledTimes(1);
+      expect(useCodexStructureExtractionStore.getState().projection).toBe(
+        before,
+      );
+
+      edit.resolve(true);
+      await flushAll();
+      expect(applyMock).not.toHaveBeenCalled();
+      expect(toastMocks.error).toHaveBeenCalledTimes(1);
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(useCodexStructureExtractionStore.getState().projection).toBe(
+        before,
+      );
+    } finally {
+      relationEditWaitPolicy.limitMs = limit;
+    }
+  });
+
+  it("名前欄が変換中なら、まとめての適用はしない", async () => {
+    publishApprovedProjection();
+    const unregister = registerRelationDraftFlusher(() => "composing");
+    try {
+      const onOpenChange = vi.fn();
+      render(
+        <CodexStructureExtractDialog
+          open
+          onOpenChange={onOpenChange}
+          folderId="f1"
+        />,
+      );
+      fireEvent.click(screen.getByTestId("codex-structure-apply"));
+      await flushAll();
+      expect(applyMock).not.toHaveBeenCalled();
+      expect(onOpenChange).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+    }
+  });
+
+  it("待つ間に承認済みの関係の名前を直して承認が外れたら、まとめての適用はせず、画面も閉じず、関係は承認待ちとして残る", async () => {
+    publishApprovedRelationProjection();
+    const edit = deferred();
+    trackRelationEdit(edit.promise);
+    const onOpenChange = vi.fn();
+    render(
+      <CodexStructureExtractDialog
+        open
+        onOpenChange={onOpenChange}
+        folderId="f1"
+      />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    const countAtPress =
+      useCodexStructureExtractionStore.getState().projection?.approvedCount ??
+      0;
+    expect(countAtPress).toBe(3);
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await flushAll();
+    expect(applyMock).not.toHaveBeenCalled();
+
+    // 待つ間に、承認済みの関係の名前を直す（store の本当の操作。承認は外れる）
+    act(() => {
+      useCodexStructureExtractionStore
+        .getState()
+        .reviseRelationFields("rel-1", { forwardLabel: "仲間" });
+    });
+    const renamed = useCodexStructureExtractionStore
+      .getState()
+      .projection?.relationProposals.find(
+        (item) => item.proposalId === "rel-1",
+      );
+    expect(renamed?.status).toBe("unreviewed");
+    expect(
+      useCodexStructureExtractionStore.getState().projection?.approvedCount,
+    ).toBe(countAtPress - 1);
+
+    edit.resolve(true);
+    await waitFor(() =>
+      expect(screen.getByTestId("codex-structure-apply")).not.toBeDisabled(),
+    );
+    expect(applyMock).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    // 関係は承認待ちのまま残り、承認の操作が出ている（自動では承認されない）
+    expect(
+      useCodexStructureExtractionStore
+        .getState()
+        .projection?.relationProposals.find(
+          (item) => item.proposalId === "rel-1",
+        )?.status,
+    ).toBe("unreviewed");
+    expect(screen.getByTestId("codex-relation-approve-rel-1")).toBeDefined();
+  });
+
+  it("まとめての適用の待ち中は、関係の名前欄を触れなくする", async () => {
+    publishApprovedRelationProjection();
+    applyMock.mockResolvedValue(1);
+    const edit = deferred();
+    trackRelationEdit(edit.promise);
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    expect(
+      (screen.getByTestId("codex-relation-forward-label") as HTMLInputElement)
+        .disabled,
+    ).toBe(false);
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await flushAll();
+    expect(
+      (screen.getByTestId("codex-relation-forward-label") as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+
+    edit.resolve(true);
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+  });
+
+  it("待つ間に閉じたら、待ちが明けてもまとめての適用はしない", async () => {
+    publishApprovedProjection();
+    const edit = deferred();
+    trackRelationEdit(edit.promise);
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await flushAll();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await flushAll();
+
+    edit.resolve(true);
+    await flushAll();
+    expect(applyMock).not.toHaveBeenCalled();
+  });
+
+  it("待つ間に二度押しされても、まとめての適用は 1 回だけ行う", async () => {
+    publishApprovedProjection();
+    const edit = deferred();
+    trackRelationEdit(edit.promise);
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await flushAll();
+
+    edit.resolve(true);
+    await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+    await flushAll();
+    expect(applyMock).toHaveBeenCalledTimes(1);
+  });
 });
+
+/** 送った後の解決（複数の非同期の段）を、マクロタスクまで流しきる。 */
+function flushAll() {
+  return act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+/**
+ * 送信中の直しの解決を、試験から切り替える（resolve の値で成否を決める）。試験が途中で落ちても、
+ * 解けないまま後続の試験へ送信中の数を残さないよう、後始末で未解決のものを解く。
+ */
+const unresolvedEdits: ((value: boolean) => void)[] = [];
+afterEach(() => {
+  for (const release of unresolvedEdits.splice(0)) release(true);
+});
+
+function deferred(): {
+  readonly promise: Promise<boolean>;
+  readonly resolve: (value: boolean) => void;
+} {
+  let resolve!: (value: boolean) => void;
+  const promise = new Promise<boolean>((res) => {
+    resolve = res;
+  });
+  unresolvedEdits.push(resolve);
+  return { promise, resolve };
+}

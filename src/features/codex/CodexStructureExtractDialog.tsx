@@ -27,6 +27,7 @@ import { CodexStructureCarryoverNote } from "./CodexStructureCarryoverNote";
 import { CodexStructureExtractionProgress } from "./CodexStructureExtractionProgress";
 import { CodexEntityProposalReview } from "./CodexEntityProposalReview";
 import { CodexRelationProposalReview } from "./CodexRelationProposalReview";
+import { flushRelationDrafts, settleRelationEdits } from "./relationEditQueue";
 import { CodexStatePhaseReview } from "./extraction-ui/CodexStatePhaseReview";
 import { useCodexStructureExtractionStore } from "./codexStructureExtractionStore";
 import {
@@ -297,9 +298,35 @@ export function CodexStructureExtractDialog({
   const handleApply = async () => {
     const projectId = getCurrentProjectId();
     if (!projectId || !projection || approvedCount === 0) return;
+    const generation = generationRef.current;
     setApplying(true);
     setError(null);
     try {
+      // 名前欄の打ちかけを送り、送信中の関係の直しが済むまで待つ（上限まで）。失敗・上限超えでは適用しない
+      // （失敗の知らせは送った時に出ている。上限超えは、ここで知らせる）。待つ間は適用ボタンが処理中の表示になる。
+      // 変換中の名前欄は送っていない。適用は、変換が終わって押し直してから行う。
+      if (flushRelationDrafts() === "composing") return;
+      const settlement = await settleRelationEdits();
+      // 待つ間に閉じた・フォルダを選び直した・作品を切り替えた時は、適用も知らせもしない（開き直して押し直す）。
+      if (
+        generationRef.current !== generation ||
+        getCurrentProjectId() !== projectId
+      ) {
+        return;
+      }
+      if (settlement !== "saved") {
+        // 失敗の知らせは送った時に出ている。上限を超えた時は、ここで知らせる。
+        if (settlement === "timeout") {
+          toast.error(t("codex.structureReview.relationReview.saveFailed"));
+        }
+        return;
+      }
+      // 待つ間の名前の保存で関係の承認が外れていたら（承認数が押した時より減っていたら）、取り込まず、
+      // 画面も閉じない。外れた関係は承認待ちとして残るので、承認し直してから押し直す。
+      const approvedAfterWait =
+        useCodexStructureExtractionStore.getState().projection?.approvedCount ??
+        0;
+      if (approvedAfterWait < approvedCount) return;
       let excludedCount = 0;
       // 画面の store は検索・種別で絞られうるので、Apply の前の古さの検査には DB から読んだ
       // プロジェクト全体の Entry を使う。読めなければ空にして、検査を飛ばす（従来どおり）。
@@ -548,6 +575,7 @@ export function CodexStructureExtractDialog({
                 <CodexRelationProposalReview
                   boundToStore
                   onEvidenceClick={handleEvidenceClick}
+                  applying={applying}
                 />
               ) : (
                 <CodexStatePhaseReview boundToStore />

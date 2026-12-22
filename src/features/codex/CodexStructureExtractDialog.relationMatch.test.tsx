@@ -1,0 +1,401 @@
+// @vitest-environment happy-dom
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CodexRelationHypothesis } from "@/features/narrative-extraction/ir/inferences/codexRelationHypothesis";
+import { bindExistingCodexEntityProposal } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
+import { createCodexRelationProposalFromHypothesis } from "@/features/narrative-extraction/proposals/createCodexRelationProposal";
+import { useWorkspaceStore } from "@/features/workspace/store";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { CodexStructureExtractDialog } from "./CodexStructureExtractDialog";
+import { resetCodexStructureExtractionApiCachesForTests } from "./codexStructureExtractionApi";
+import {
+  buildCodexEntityProposalSafetyFlags,
+  resetCodexStructureExtractionStoreForTests,
+  useCodexStructureExtractionStore,
+} from "./codexStructureExtractionStore";
+import { useCodexStore } from "./codexStore";
+import { buildCodexRelationSemanticKey } from "./extraction/relationVocabulary";
+
+/*
+ * 画面の経路で、名前の直し・端の入れ替えが既存の関係に一致したあとの承認と適用を試験する。
+ * 直し・入れ替えは実物（reviseCodexStructureRelation・swapCodexStructureRelationEndpoints）を使い、
+ * 保存の口（repository）と適用だけを差し替える。上限（10 秒）は縮めず、待ちは既定の 1 秒で判定する。
+ */
+
+const toastMocks = vi.hoisted(() => ({
+  error: vi.fn(),
+  success: vi.fn(),
+  warning: vi.fn(),
+}));
+vi.mock("sonner", () => ({ toast: toastMocks }));
+
+const applyMock = vi.hoisted(() => vi.fn());
+const readEntriesMock = vi.hoisted(() => vi.fn());
+const loadEntriesMock = vi.hoisted(() => vi.fn());
+vi.mock("./codexStructureExtractionApi", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("./codexStructureExtractionApi")>();
+  return {
+    ...actual,
+    applyCodexStructureExtractionReview: applyMock,
+    readCurrentCodexEntries: readEntriesMock,
+    restoreCodexStructureExtractionReview: vi.fn(async () => null),
+  };
+});
+
+const appendDecisionMock = vi.hoisted(() => vi.fn());
+const appendHumanDecisionMock = vi.hoisted(() => vi.fn());
+const appendRevisionMock = vi.hoisted(() => vi.fn());
+const reviseAndDecideAsHumanMock = vi.hoisted(() => vi.fn());
+const saveProposalSetMock = vi.hoisted(() => vi.fn());
+const buildNativeReconciliationEnvelopeMock = vi.hoisted(() => vi.fn());
+const buildSnapshotSourceBasisMock = vi.hoisted(() => vi.fn());
+vi.mock(
+  "@/application/narrative-extraction/proposalRepository",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/application/narrative-extraction/proposalRepository")
+    >()),
+    saveProposalSet: saveProposalSetMock,
+    buildNativeReconciliationEnvelope: buildNativeReconciliationEnvelopeMock,
+    buildSnapshotSourceBasis: buildSnapshotSourceBasisMock,
+    appendDecision: appendDecisionMock,
+    appendHumanDecision: appendHumanDecisionMock,
+    appendRevision: appendRevisionMock,
+    reviseAndDecideAsHuman: reviseAndDecideAsHumanMock,
+  }),
+);
+
+const currentProjectIdMock = vi.hoisted(() => ({ value: "p1" }));
+vi.mock("@/features/project/projectStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/project/projectStore")>()),
+  getCurrentProjectId: () => currentProjectIdMock.value,
+}));
+
+type Scenario = "revise" | "swap";
+
+const SCENARIOS = [
+  { label: "名前の直し", scenario: "revise" },
+  { label: "端の入れ替え", scenario: "swap" },
+] as const satisfies readonly { label: string; scenario: Scenario }[];
+
+const MINA = "entry-mina";
+const YORU = "entry-yoru";
+
+const safety = buildCodexEntityProposalSafetyFlags({
+  bindingKind: "create-new",
+  typeStatus: "resolved",
+  evidenceMethods: ["exact"],
+  hasExistingCandidates: true,
+  hasProperNameMention: true,
+  aliasesAllExplicit: true,
+});
+
+function entityProposal(args: {
+  readonly proposalId: string;
+  readonly narrativeEntityId: string;
+  readonly canonicalName: string;
+  readonly entityRef: string;
+}) {
+  return bindExistingCodexEntityProposal(
+    {
+      narrativeEntityId: args.narrativeEntityId,
+      canonicalName: args.canonicalName,
+      aliases: [],
+      coarseClass: "person",
+      typeResolution: { status: "resolved", typeRef: "T0001" },
+      binding: {
+        kind: "bind-existing",
+        entityRef: args.entityRef,
+        enrichment: { aliasesToAdd: [], summary: { kind: "leave" } },
+      },
+    },
+    { proposalId: args.proposalId },
+  );
+}
+
+function relationProposal(args: {
+  readonly logicalRef: string;
+  readonly forwardLabel: string;
+  readonly inverseLabel: string;
+}) {
+  const hypothesis: CodexRelationHypothesis = {
+    hypothesisId: `hyp-${args.logicalRef}`,
+    observationRefs: [],
+    subjectResolved: true,
+    objectResolved: true,
+    payload: {
+      subjectEntityId: "ne-1",
+      objectEntityId: "ne-2",
+      predicate: "friend_of",
+      family: "social",
+      validity: "current",
+      directionality: "directed",
+      forwardLabelSuggestion: args.forwardLabel,
+      inverseLabelSuggestion: args.inverseLabel,
+    },
+    epistemic: {
+      polarity: "affirmed",
+      commitment: "story-fact",
+      support: "direct",
+      narrativeFrame: "primary",
+    },
+  };
+  const relation = createCodexRelationProposalFromHypothesis({
+    hypothesis,
+    gate: { kind: "proposal", validity: "current" },
+    logicalRef: args.logicalRef,
+    relation: {
+      relationType: "friend_of",
+      directionality: "directed",
+      forwardLabel: args.forwardLabel,
+      inverseLabel: args.inverseLabel,
+    },
+    dependencyProposalIds: ["ent-1", "ent-2"],
+    createId: () => args.logicalRef,
+  });
+  if (!relation) throw new Error(`関係 ${args.logicalRef} を作れませんでした`);
+  return relation;
+}
+
+/**
+ * ミナ・ヨルは承認済み。rel-1 は「ミナ → 友人／師匠 → ヨル」で未審査。
+ * 既存の関係が一つあり、rel-1 は直し（名前）か入れ替え（端）でそれに一致する。
+ * rel-2（ミナ → 協力 → ヨル）は一致しないので、承認できる。
+ */
+function publishReview(runId: string, scenario: Scenario): void {
+  // revise: 既存は「ミナ → 師匠 → ヨル」。rel-1 の名前を師匠にして一致させる。
+  // swap:   既存は「ヨル → 師匠 → ミナ」。rel-1（ミナ → 師匠 → ヨル）の端を入れ替えて一致させる。
+  const existing =
+    scenario === "revise" ? { from: MINA, to: YORU } : { from: YORU, to: MINA };
+  const rel1Forward = scenario === "revise" ? "友人" : "師匠";
+  const semanticKey = buildCodexRelationSemanticKey({
+    projectId: "p1",
+    fromCodexId: existing.from,
+    toCodexId: existing.to,
+    relationType: "friend_of",
+    directionality: "directed",
+    forwardLabel: "師匠",
+    inverseLabel: "弟子",
+  });
+  useCodexStructureExtractionStore.getState().setProjection({
+    runId,
+    projectId: "p1",
+    workspacePath: "/w",
+    openRevision: 1,
+    proposalSetId: "ps-1",
+    folderId: "f1",
+    status: "completed",
+    coverage: {},
+    taskCounts: {
+      queued: 0,
+      running: 0,
+      completed: 1,
+      failed: 0,
+      cancelled: 0,
+    },
+    proposals: [
+      {
+        proposalId: "ent-1",
+        revisionId: "rev-ent-1",
+        proposalKey: "ne-1",
+        status: "approved",
+        applicability: "applicable",
+        displayTitle: "ミナ",
+        // 関係の承認は、承認済みの両端の操作（entryId）から保存の対応表を作る。無いと拒まれる。
+        compiledOperation: {
+          kind: "codex.entity.bind-existing",
+          payload: { entryId: MINA, narrativeEntityId: "ne-1", baseVersion: 1 },
+        },
+        proposal: entityProposal({
+          proposalId: "ent-1",
+          narrativeEntityId: "ne-1",
+          canonicalName: "ミナ",
+          entityRef: "K0001",
+        }),
+        evidence: [],
+        safety,
+      },
+      {
+        proposalId: "ent-2",
+        revisionId: "rev-ent-2",
+        proposalKey: "ne-2",
+        status: "approved",
+        applicability: "applicable",
+        displayTitle: "ヨル",
+        compiledOperation: {
+          kind: "codex.entity.bind-existing",
+          payload: { entryId: YORU, narrativeEntityId: "ne-2", baseVersion: 1 },
+        },
+        proposal: entityProposal({
+          proposalId: "ent-2",
+          narrativeEntityId: "ne-2",
+          canonicalName: "ヨル",
+          entityRef: "K0002",
+        }),
+        evidence: [],
+        safety,
+      },
+    ],
+    relationProposals: [
+      {
+        proposalId: "rel-1",
+        revisionId: "rev-rel-1",
+        proposalKey: "rel-key-1",
+        status: "unreviewed",
+        applicability: "applicable",
+        displayTitle: `ミナ → ${rel1Forward} → ヨル`,
+        proposal: relationProposal({
+          logicalRef: "rel-1",
+          forwardLabel: rel1Forward,
+          inverseLabel: "弟子",
+        }),
+        evidence: [],
+        subjectLabel: "ミナ",
+        objectLabel: "ヨル",
+      },
+      {
+        proposalId: "rel-2",
+        revisionId: "rev-rel-2",
+        proposalKey: "rel-key-2",
+        status: "unreviewed",
+        applicability: "applicable",
+        displayTitle: "ミナ → 協力 → ヨル",
+        proposal: relationProposal({
+          logicalRef: "rel-2",
+          forwardLabel: "協力",
+          inverseLabel: "協力",
+        }),
+        evidence: [],
+        subjectLabel: "ミナ",
+        objectLabel: "ヨル",
+      },
+    ],
+    entityCount: 2,
+    relationCount: 2,
+    baseDetailProposals: [],
+    phaseProposals: [],
+    baseDetailCount: 0,
+    phaseCount: 0,
+    unresolvedCount: 0,
+    approvedCount: 2,
+    catalog: {
+      entities: [
+        { ref: "K0001", sourceKey: MINA, name: "ミナ", typeRef: "T0001" },
+        { ref: "K0002", sourceKey: YORU, name: "ヨル", typeRef: "T0001" },
+      ],
+      types: [
+        {
+          ref: "T0001",
+          sourceKey: "character",
+          slug: "character",
+          label: "character",
+        },
+      ],
+    },
+    existingRelations: [
+      {
+        ref: "R0001",
+        sourceKey: "rel-existing",
+        semanticKey,
+        fromCodexId: existing.from,
+        toCodexId: existing.to,
+        relationType: "friend_of",
+        directionality: "directed",
+        forwardLabel: "師匠",
+        inverseLabel: "弟子",
+      },
+    ],
+  });
+  useCodexStructureExtractionStore.getState().selectRelationProposal("rel-1");
+}
+
+function relationOf(proposalId: string) {
+  return useCodexStructureExtractionStore
+    .getState()
+    .projection?.relationProposals.find(
+      (item) => item.proposalId === proposalId,
+    );
+}
+
+/**
+ * 画面で直す（名前欄の確定、または端の入れ替え）→ 一致を確かめる → rel-2 を承認する。
+ * 押す前に、一致・直しの 1 回・エラーの知らせなしを確かめる（前提が崩れていたら、その行で落ちる）。
+ */
+async function matchThenApprove(runId: string, scenario: Scenario) {
+  publishReview(runId, scenario);
+  render(
+    <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+  );
+  fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+
+  if (scenario === "revise") {
+    const input = screen.getByTestId(
+      "codex-relation-forward-label",
+    ) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "師匠" } });
+    fireEvent.blur(input);
+  } else {
+    fireEvent.click(screen.getByTestId("codex-relation-swap-endpoints"));
+  }
+
+  await waitFor(() =>
+    expect(relationOf("rel-1")?.applicability).toBe("already-satisfied"),
+  );
+  expect(appendRevisionMock).toHaveBeenCalledTimes(1);
+  expect(toastMocks.error).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+  await waitFor(() => expect(relationOf("rel-2")?.status).toBe("approved"));
+}
+
+describe("画面で、直しと入れ替えが既存の関係に一致したあとの承認と適用", () => {
+  beforeEach(() => {
+    setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 });
+    currentProjectIdMock.value = "p1";
+    useWorkspaceStore.setState({
+      activeWorkspacePath: "/w",
+      workspaceOpenRevision: 1,
+    } as never);
+    resetCodexStructureExtractionStoreForTests();
+    resetCodexStructureExtractionApiCachesForTests();
+    applyMock.mockReset().mockResolvedValue(1);
+    readEntriesMock.mockReset().mockResolvedValue([]);
+    loadEntriesMock.mockReset().mockResolvedValue(undefined);
+    appendRevisionMock.mockReset().mockResolvedValue({ revisionId: "rev-new" });
+    appendDecisionMock.mockReset().mockResolvedValue({});
+    appendHumanDecisionMock.mockReset().mockResolvedValue({});
+    reviseAndDecideAsHumanMock
+      .mockReset()
+      .mockResolvedValue({ revisionId: "rev-rel-2-approved" });
+    saveProposalSetMock.mockReset();
+    buildNativeReconciliationEnvelopeMock.mockReset();
+    buildSnapshotSourceBasisMock.mockReset();
+    toastMocks.error.mockClear();
+    toastMocks.success.mockClear();
+    toastMocks.warning.mockClear();
+    useCodexStore.setState({
+      loadEntries: loadEntriesMock,
+      entries: [],
+    } as never);
+  });
+
+  afterEach(() => {
+    setCurrentWorkspaceIdentity(null);
+  });
+
+  describe.each(SCENARIOS)(
+    "$label で既存の関係に一致したあと",
+    ({ scenario }) => {
+      it("別の関係の承認が、待たずに通る", async () => {
+        await matchThenApprove(`run-${scenario}-approve`, scenario);
+      });
+
+      it("まとめての適用が、待たずに通る", async () => {
+        await matchThenApprove(`run-${scenario}-apply`, scenario);
+        fireEvent.click(screen.getByTestId("codex-structure-apply"));
+        await waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1));
+      });
+    },
+  );
+});
