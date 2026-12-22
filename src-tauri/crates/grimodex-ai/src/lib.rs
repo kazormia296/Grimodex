@@ -7263,6 +7263,13 @@ mod tests {
     }
 
     #[test]
+    fn session_tasks_are_not_hermes_read_tools() {
+        for name in ["get_session_plan", "update_session_plan"] {
+            assert!(!HERMES_READ_ONLY_TOOL_NAMES.contains(&name));
+        }
+    }
+
+    #[test]
     fn hermes_allowed_tool_names_drops_mutating_tools() {
         let tool = |n: &str| AgentToolDef {
             name: n.to_string(),

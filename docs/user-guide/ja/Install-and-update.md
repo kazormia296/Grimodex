@@ -8,7 +8,7 @@
 
 ## 使う配布物を選ぶ
 
-最新の公開状態、チェックサム、Assetsの実在は、必ず[GitHub Releases](https://github.com/kazormia296/GrimodexReleases/releases)で確認してください。v2.0.10の配布形式は次の構成です。
+最新の公開状態、チェックサム、Assetsの実在は、必ず[GitHub Releases](https://github.com/kazormia296/Grimodex/releases)で確認してください。v2.0.10の配布形式は次の構成です。
 
 | 環境 | 公開区分 | 手動導入用形式 |
 | --- | --- | --- |
@@ -48,7 +48,7 @@ APIキーの保存方式を含む設定移行が必要な場合があります�
 
 ## v2.0.10以前から更新する
 
-配布先変更のため、最新版を[新しい公開Release](https://github.com/kazormia296/GrimodexReleases/releases/latest)から手動で再インストールしてください。更新前にワークスペース全体をバックアップし、再インストール後に既存ワークスペースを開けることを確認してください。
+現在の最新版は[公開Release](https://github.com/kazormia296/Grimodex/releases/latest)にあります。次の版から配布先が変わる予定で、v2.0.10以前にはアプリ内更新で届きません。次の版が公開された後は、手動で再インストールしてください。更新前にワークスペース全体をバックアップし、再インストール後に既存ワークスペースを開けることを確認してください。
 
 ## 古いv0.10.4から移行する
 
