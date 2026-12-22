@@ -422,4 +422,21 @@ describe("全選択（Ctrl+A）の置換で、生成文を文書の末尾に入�
     expect(markedText(editor, "ai")).toBe(GEN_CHUNK_1 + GEN_CHUNK_2);
     expect(editor.state.doc.childCount).toBe(1);
   });
+
+  it("生成文が範囲とずれた時、段落の外から始まる範囲でも、生成文の字だけに不明の印が付き、元の文は変わらない", async () => {
+    startFakeGeneration();
+    const { editor, pane } = await openScene();
+    await generateOverSelectAll(editor);
+    // 生成文の真ん中へ画面の外からの字を入れ、生成文を分けておく。
+    writeOutside(editor, posOf(editor, GEN_CHUNK_1[1]!));
+    pane.unmount();
+    expect(sortedChars(userText(editor))).toBe(
+      sortedChars(USER_TEXT + OUTSIDE),
+    );
+    expect(genChars(editor)).toBe(GEN_CHUNK_1.length + GEN_CHUNK_2.length);
+    for (const ch of GEN_CHUNK_1 + GEN_CHUNK_2) {
+      expect(authorshipAt(editor, posOf(editor, ch))).toBe("unknown");
+    }
+    expect(authorshipAt(editor, posOf(editor, "一"))).toBeUndefined();
+  });
 });

@@ -1,5 +1,5 @@
 import type { Editor } from "@tiptap/core";
-import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import type { Mark, MarkType, Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { Transaction } from "@tiptap/pm/state";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
@@ -49,7 +49,8 @@ function findUniqueTextIn(
 /**
  * 範囲と生成文が一致しない時に本文へ残る文へ、帰属の印を tr に積む。
  * 生成文を一意に見つけられた時は AI の印。見つけられない時（分かれた・動いた）は、
- * 古い範囲がある段落の、印の無い字を「不明」にする。人の文にはしない。既にある印は変えない。
+ * 古い範囲の中の、印の無い字を「不明」にする（範囲の外の字は変えない）。人の文にはしない。
+ * 既にある印は変えない。印を 1 字でも付けられたら true。
  */
 export function markDriftedInlineAiText(
   tr: Transaction,
@@ -59,39 +60,89 @@ export function markDriftedInlineAiText(
     model: string;
     traceId: string | null;
   },
-): void {
+): boolean {
   const authorship = tr.doc.type.schema.marks["authorship"];
-  if (!authorship) return;
+  if (!authorship) return false;
   const found = findUniqueTextIn(tr.doc, info.generatedText);
   if (found) {
-    tr.addMark(
-      found.from,
-      found.to,
+    return addMarkToUnmarkedText(
+      tr,
+      found,
+      authorship,
       authorship.create({
         source: "ai",
         model: info.model,
         traceId: info.traceId,
       }),
     );
-    return;
   }
-  const size = tr.doc.content.size;
-  const from = Math.min(info.staleRange.from, size);
-  const to = Math.min(info.staleRange.to, size);
-  const $from = tr.doc.resolve(from);
-  const $to = tr.doc.resolve(to);
-  if (!$from.parent.isTextblock || !$to.parent.isTextblock) return;
-  const start = $from.start();
-  const end = $to.end();
-  const unknown = authorship.create({ source: "unknown" });
-  tr.doc.nodesBetween(start, end, (node, pos) => {
+  return markGeneratedCharsUnknown(tr, info, authorship);
+}
+
+/**
+ * 範囲の中の、印の無い字に mark を付ける。範囲は段落の外から始まってもよい
+ * （文書の末尾への挿入は、段落の外の位置から範囲が始まる）。既にある印は変えない。
+ * 1 字でも付けたら true。
+ */
+function addMarkToUnmarkedText(
+  tr: Transaction,
+  range: { from: number; to: number },
+  authorship: MarkType,
+  mark: Mark,
+): boolean {
+  if (range.to <= range.from) return false;
+  const targets: Array<{ from: number; to: number }> = [];
+  tr.doc.nodesBetween(range.from, range.to, (node, pos) => {
     if (!node.isText || node.marks.some((m) => m.type === authorship)) return;
-    tr.addMark(
-      Math.max(pos, start),
-      Math.min(pos + node.nodeSize, end),
-      unknown,
-    );
+    targets.push({
+      from: Math.max(pos, range.from),
+      to: Math.min(pos + node.nodeSize, range.to),
+    });
   });
+  for (const target of targets) tr.addMark(target.from, target.to, mark);
+  return targets.length > 0;
+}
+
+/**
+ * 生成文が一意に見つからない時の印。古い範囲の始まりから生成文の字を順に探し、見つけた字だけに
+ * 「不明」を付ける。画面の外からの字が間に入っても拾えるよう、探すのは古い範囲の終わりから
+ * 生成文の長さの分まで。生成文の字でない字（範囲の中でも、範囲の外でも）は変えない。
+ * 既にある印は変えない。1 字でも付けたら true。
+ */
+function markGeneratedCharsUnknown(
+  tr: Transaction,
+  info: { generatedText: string; staleRange: { from: number; to: number } },
+  authorship: MarkType,
+): boolean {
+  const want = info.generatedText;
+  const size = tr.doc.content.size;
+  const from = Math.max(0, Math.min(info.staleRange.from, size));
+  const to = Math.max(from, Math.min(info.staleRange.to, size));
+  const limit = Math.min(size, to + want.length);
+  if (!want || limit <= from) return false;
+  const chars: Array<{ pos: number; char: string; marked: boolean }> = [];
+  tr.doc.nodesBetween(from, limit, (node, pos) => {
+    if (!node.isText || !node.text) return;
+    const marked = node.marks.some((m) => m.type === authorship);
+    for (let i = 0; i < node.text.length; i++) {
+      const at = pos + i;
+      if (at >= from && at < limit) {
+        chars.push({ pos: at, char: node.text[i]!, marked });
+      }
+    }
+  });
+  const unknown = authorship.create({ source: "unknown" });
+  let next = 0;
+  let marked = false;
+  for (const c of chars) {
+    if (next >= want.length) break;
+    if (c.char !== want[next]) continue;
+    next += 1;
+    if (c.marked) continue;
+    tr.addMark(c.pos, c.pos + 1, unknown);
+    marked = true;
+  }
+  return marked;
 }
 
 /** 範囲がずれた時の知らせ（反映を止めた旨）。 */
