@@ -798,7 +798,7 @@ describe("ContextBar グループ化", () => {
         "context-decision-policy-hidden-hint",
       );
       expect(hint).toHaveTextContent(
-        "AI に渡らない Codex は、Codex 自身が『AI に見せない』設定のものです。",
+        "AI に渡らない Codex には、「AI から除外」にしたものがあります。量の上限で外れたものもあります。",
       );
     });
 

@@ -2053,7 +2053,7 @@
     "agentSuggestLabel": "Agent modeで送る？（探索が必要そうです）",
     "agentSuggestTitle": "クリックすると今回だけAgent modeでツールを使って送信します",
     "agentSuggestDismiss": "提案を閉じる",
-    "excludedSceneNoteNotice": "このノートは「AI から除外」のため、内容は AI に送りません。",
+    "excludedSceneNoteNotice": "このノートは「AI から除外」のため、内容は新しくは AI に送りません。それまでの会話に出た内容は、残って AI に渡ることがあります。",
     "agentRetryLabel": "Agent modeで再試行",
     "agentRetryTitle": "ツール使用ありで同じ質問をやり直します",
     "thinkingMode": "Thinking",
@@ -2331,7 +2331,7 @@
       "decisionTrimmed": "予算により除外",
       "decisionExcluded": "ポリシーにより対象外",
       "decisionMore": "他 {{count}} 件",
-      "policyHiddenHint": "AI に渡らない Codex は、Codex 自身が『AI に見せない』設定のものです。",
+      "policyHiddenHint": "AI に渡らない Codex には、「AI から除外」にしたものがあります。量の上限で外れたものもあります。",
       "heading": "コンテキスト"
     },
     "conversationSummary": "会話要約",

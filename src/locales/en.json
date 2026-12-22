@@ -2055,7 +2055,7 @@
     "agentSuggestLabel": "Send with Agent mode? (looks like an exploratory question)",
     "agentSuggestTitle": "Click to send this one message with Agent mode tools enabled",
     "agentSuggestDismiss": "Dismiss suggestion",
-    "excludedSceneNoteNotice": "This note is excluded from AI, so its content isn't sent.",
+    "excludedSceneNoteNotice": "This note is excluded from AI, so its content is not newly sent to the AI. Content that came up in earlier conversations may remain and still reach the AI.",
     "agentRetryLabel": "Retry with Agent mode",
     "agentRetryTitle": "Re-run the question with tool use enabled",
     "thinkingMode": "Thinking",
@@ -2333,7 +2333,7 @@
       "decisionTrimmed": "Trimmed by budget",
       "decisionExcluded": "Excluded by policy",
       "decisionMore": "and {{count}} more",
-      "policyHiddenHint": "An entry may not be sent to the AI because the entry itself is set to hidden.",
+      "policyHiddenHint": "Some Codex entries that do not reach the AI are set to \"Exclude from AI\". Some others were also left out because of the amount limit.",
       "heading": "Context"
     },
     "conversationSummary": "Conversation summary",

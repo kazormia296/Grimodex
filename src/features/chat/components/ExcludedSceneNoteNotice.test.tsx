@@ -6,8 +6,10 @@ import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import { useChatStore } from "../chatStore";
 import { ExcludedSceneNoteNotice } from "./ExcludedSceneNoteNotice";
 
-const JA_TEXT = "このノートは「AI から除外」のため、内容は AI に送りません。";
-const EN_TEXT = "This note is excluded from AI, so its content isn't sent.";
+const JA_TEXT =
+  "このノートは「AI から除外」のため、内容は新しくは AI に送りません。それまでの会話に出た内容は、残って AI に渡ることがあります。";
+const EN_TEXT =
+  "This note is excluded from AI, so its content is not newly sent to the AI. Content that came up in earlier conversations may remain and still reach the AI.";
 
 function node(
   id: string,
