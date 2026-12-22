@@ -201,9 +201,12 @@ function linuxWrapper(groupGoneAt = 0) {
   let closed = null;
   let killed = false;
   const { promise, resolve } = Promise.withResolvers();
-  const wrapper = "/repo/scripts/local-ci-xvfb.mjs";
-  const exeDir = fs.realpathSync(process.cwd());
-  const app = path.join(exeDir, "grimodex");
+  const wrapper = path.resolve(
+    import.meta.dirname,
+    "../../../scripts/local-ci-xvfb.mjs",
+  );
+  const exeDir = fs.realpathSync(import.meta.dirname);
+  const app = path.join(exeDir, "run.mjs");
   const owner = {
     ...closedOwner("linux"),
     exeDir,
@@ -257,6 +260,36 @@ test("Linux wrapper: 再探索で見つけた直下の本体だけに SIGTERM �
   assert.deepEqual(result.steps, ["SIGTERM(app)"]);
   assert.equal(result.forced, false);
   assert.equal(result.ok, true);
+});
+
+test("Linux wrapper: 同じ dir の補助だけが直下にいれば wrapper に SIGTERM を送る", async () => {
+  const { owner, deps, calls } = linuxWrapper();
+  deps.proc.exe = () => path.join(owner.exeDir, "process-tree.mjs");
+  const result = await terminateOwned(owner, { deps });
+  assert.deepEqual(calls.filter(Array.isArray), [[owner.pid, "SIGTERM"]]);
+  assert.deepEqual(result.steps, ["SIGTERM(pid)"]);
+});
+
+test("Linux wrapper: 同じ dir の補助と本体が直下にいれば本体だけに SIGTERM を送る", async () => {
+  const { owner, deps, calls } = linuxWrapper();
+  deps.proc.children = () => [50, 51];
+  deps.proc.exe = (pid) =>
+    pid === 50
+      ? path.join(owner.exeDir, "process-tree.mjs")
+      : owner.child.spawnargs[2];
+  const result = await terminateOwned(owner, { deps });
+  assert.deepEqual(calls, [[51, "SIGTERM"]]);
+  assert.deepEqual(result.steps, ["SIGTERM(app)"]);
+});
+
+test("Linux wrapper: 実行ファイルを解決できなければ理由を記録して wrapper に送る", async (t) => {
+  const { owner, deps, calls } = linuxWrapper();
+  owner.exeDir = tempAppDir(t);
+  owner.child.spawnargs[2] = path.join(owner.exeDir, "missing");
+  deps.proc.exe = () => owner.child.spawnargs[2];
+  const result = await terminateOwned(owner, { deps });
+  assert.deepEqual(calls, [[owner.pid, "SIGTERM"]]);
+  assert.deepEqual(result.steps, ["app-realpath-failed", "SIGTERM(pid)"]);
 });
 
 test("Linux wrapper: 本体が応答しなければ graceMs 後に group を強制終了する", async () => {
@@ -324,17 +357,33 @@ function tempAppDir(t) {
   return fs.realpathSync(dir);
 }
 
+test("同じ Node で起動した別の path の同名 script は wrapper とみなさない", async (t) => {
+  const { owner, deps, calls } = linuxWrapper();
+  owner.child.spawnargs[1] = path.join(tempAppDir(t), "local-ci-xvfb.mjs");
+  fs.writeFileSync(owner.child.spawnargs[1], "");
+  await terminateOwned(owner, { deps });
+  assert.deepEqual(calls, [[owner.pid, "SIGTERM"]]);
+});
+
+function symlinkApp(t, owner) {
+  const dir = tempAppDir(t);
+  const real = path.join(dir, "app");
+  fs.mkdirSync(real);
+  owner.exeDir = path.join(dir, "link");
+  fs.symlinkSync(real, owner.exeDir);
+  const app = path.join(real, "grimodex");
+  fs.writeFileSync(app, "");
+  owner.child.spawnargs[2] = path.join(owner.exeDir, "grimodex");
+  return app;
+}
+
 test(
   "Linux wrapper: exeDir が symlink でも実パスで本体を選び、残存を見落とさない",
   posixOnly,
   async (t) => {
     const { owner, deps, calls } = linuxWrapper();
-    const dir = tempAppDir(t);
-    const real = path.join(dir, "app");
-    fs.mkdirSync(real);
-    owner.exeDir = path.join(dir, "link");
-    fs.symlinkSync(real, owner.exeDir);
-    deps.proc.exe = () => path.join(real, "grimodex");
+    const app = symlinkApp(t, owner);
+    deps.proc.exe = () => app;
     const other = process.pid + 1;
     deps.proc.list = () => [String(other)];
     const result = await terminateOwned(owner, { deps, settleMs: 0 });
@@ -344,10 +393,31 @@ test(
   },
 );
 
+test(
+  "Linux wrapper: exe が EACCES でも argv[0] が起動時の symlink の path なら残存とする",
+  posixOnly,
+  async (t) => {
+    const { owner, deps, calls, close } = linuxWrapper();
+    symlinkApp(t, owner);
+    close();
+    const other = process.pid + 1;
+    deps.proc.list = () => [String(other)];
+    deps.proc.exe = () => {
+      throw Object.assign(new Error("denied"), { code: "EACCES" });
+    };
+    deps.proc.cmdline = () => `${owner.child.spawnargs[2]}\0--type=zygote\0`;
+    const result = await terminateOwned(owner, { deps, settleMs: 0 });
+    assert.deepEqual(result.residual, [other]);
+    assert.equal(result.ok, false);
+    assert.deepEqual(calls, []);
+  },
+);
+
 test("Linux wrapper: exeDir の解決に失敗したら wrapper に送り、元の path で走査する", async (t) => {
   const { owner, deps, calls } = linuxWrapper();
   owner.exeDir = path.join(tempAppDir(t), "missing");
-  deps.proc.exe = () => path.join(owner.exeDir, "grimodex");
+  owner.child.spawnargs[2] = path.join(owner.exeDir, "grimodex");
+  deps.proc.exe = () => owner.child.spawnargs[2];
   const other = process.pid + 1;
   deps.proc.list = () => [String(other)];
   const result = await terminateOwned(owner, { deps, settleMs: 0 });

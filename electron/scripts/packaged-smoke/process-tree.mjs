@@ -1,5 +1,5 @@
 /**
- * CP-2b P2 の packaged smoke の子 process の起動と終了（cp2b-decisions §8.4 の owner／lifecycle matrix）。
+ * packaged smoke の子 process の起動と終了。
  *
  * - 起動は `launchOwned()` の 1 か所。POSIX は新しい process group（`detached: true`）、Windows は通常の子（tree は `taskkill /T`）。
  *   Linux は `scripts/local-ci-xvfb.mjs` を host の namespace で前に置ける（`unshare` を使わない）。
@@ -12,7 +12,7 @@
  *   残っていれば `ok: false`。走査できなければ null（観測できない＝証明にならない）。
  * - 直接の子の `exit`（`close` より先に来る）を見た後は、その pid に signal も `taskkill` も送らない（pid の再利用で無関係な
  *   process を殺しうる）。Windows の残存は CIM の走査で、POSIX は process group の消滅で確かめる。
- * - Node に pidfd がなく、本体の再確認後の pid と wrapper の close 後の pgid は、pid_max を一周すると再利用されうる。
+ * - process の番号の再割り当ては、番号だけでは防げない。
  * - 観測と kill の関数は `deps` で差し替えられる（試験が配線を確かめる）。
  */
 import { execFileSync, spawn } from "node:child_process";
@@ -24,6 +24,10 @@ import { clearTimeout, setTimeout } from "node:timers";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const OUTPUT_LIMIT = 64 * 1024;
+const XVFB_WRAPPER = path.resolve(
+  import.meta.dirname,
+  "../../../scripts/local-ci-xvfb.mjs",
+);
 
 const defaultProc = {
   list: () => fs.readdirSync("/proc"),
@@ -48,13 +52,17 @@ const defaultExec = (command, args, options) =>
 export function processesUnder(
   dir,
   platform = process.platform,
-  { proc = defaultProc, exec = defaultExec } = {},
+  { proc = defaultProc, exec = defaultExec, realDir } = {},
 ) {
   const root = path.resolve(dir);
-  const inside = (file) =>
-    typeof file === "string" &&
-    file.length > 0 &&
-    path.resolve(file).startsWith(root + path.sep);
+  const inside = (file) => {
+    if (typeof file !== "string" || !file) return false;
+    const resolved = path.resolve(file);
+    return (
+      resolved.startsWith(root + path.sep) ||
+      (realDir && resolved.startsWith(realDir + path.sep))
+    );
+  };
   try {
     if (platform === "linux") {
       const out = [];
@@ -119,13 +127,29 @@ export function processesUnder(
   return null;
 }
 
+function realPath(file) {
+  if (typeof file !== "string" || !path.isAbsolute(file)) return null;
+  try {
+    return fs.realpathSync(file);
+  } catch {
+    return null;
+  }
+}
+
+function xvfbPaths({ platform, child, exeDir }) {
+  const [node, script, executable] = child?.spawnargs ?? [];
+  if (platform !== "linux" || node !== process.execPath) return null;
+  const wrapper = realPath(script);
+  if (!wrapper || wrapper !== realPath(XVFB_WRAPPER)) return null;
+  return { app: realPath(executable), realDir: realPath(exeDir) };
+}
+
 /** 残存の走査と違い、送信先の判定では exe を argv[0] で代用しない。 */
-function appChildPids(pid, exeDir, proc) {
-  const root = exeDir + path.sep;
+function appChildPids(pid, executable, proc) {
   try {
     const candidates = proc.children(pid).filter((child) => {
       try {
-        if (!proc.exe(child).startsWith(root)) return false;
+        if (proc.exe(child) !== executable) return false;
         const cmdline = proc.cmdline(child);
         return cmdline && !cmdline.includes("--type=");
       } catch {
@@ -204,6 +228,7 @@ export function launchOwned({
     pid: child.pid ?? null,
     pgid: posix ? (child.pid ?? null) : null,
     exeDir,
+    xvfb: xvfbPaths({ platform, child, exeDir }),
     startedAt: Date.now(),
     exited,
     isAlive: () => closed == null && spawnError == null,
@@ -316,29 +341,20 @@ async function terminateOnce(
     typeof owner.hasExited === "function"
       ? owner.hasExited()
       : owner.closed() != null;
-  const viaXvfb =
-    owner.platform === "linux" &&
-    owner.child?.spawnargs?.[0] === process.execPath &&
-    path.basename(owner.child.spawnargs[1] ?? "") === "local-ci-xvfb.mjs";
-  let realDir = null;
-  if (viaXvfb && owner.exeDir) {
-    try {
-      realDir = fs.realpathSync(owner.exeDir);
-    } catch {
-      // 未解決の path は残存の走査にだけ使う。
-    }
-  }
+  const { xvfb = xvfbPaths(owner) } = owner;
   let appPid = null;
-  if (realDir) {
-    // wrapper に送ると本体が 500 ms で強制終了される。起動途中なら少し待つ。
+  if (xvfb?.app && xvfb.realDir) {
+    // wrapper は本体が SIGTERM から 500 ms 以内に終了しない場合に限り強制終了する。起動途中なら少し待つ。
     for (let attempt = 0; attempt < 20; attempt++) {
       if (attempt > 0) await use.sleep(50);
       if (!owner.isAlive() || rootExited()) break;
-      const candidates = appChildPids(owner.pid, realDir, use.proc);
+      const candidates = appChildPids(owner.pid, xvfb.app, use.proc);
       if (candidates.length === 0) continue;
       if (candidates.length === 1) appPid = candidates[0];
       break;
     }
+  } else if (xvfb) {
+    steps.push("app-realpath-failed");
   }
   if (owner.isAlive() && !rootExited()) {
     if (posix) {
@@ -358,7 +374,7 @@ async function terminateOnce(
   const groupStillAlive = () =>
     posix && owner.pgid != null && use.groupAlive(owner.pgid);
   let groupRemains = isClosed && groupStillAlive();
-  if (viaXvfb && groupRemains) {
+  if (xvfb && groupRemains) {
     // wrapper の close 後も Chromium の子が終了処理中のことがある。
     const deadline = use.now() + drainMs;
     while (groupRemains) {
@@ -385,10 +401,12 @@ async function terminateOnce(
     isClosed = await waitClosed(owner, forceMs);
   }
   // group と実行体の dir の下の process が消えるのを有限に待つ（close の後も孫が残りうる）。path で見つけた process は kill しない
-  const exeDir = realDir ?? owner.exeDir;
   const scan = () =>
-    exeDir
-      ? use.processesUnder(exeDir, owner.platform, { proc: use.proc })
+    owner.exeDir
+      ? use.processesUnder(owner.exeDir, owner.platform, {
+          proc: use.proc,
+          realDir: xvfb?.realDir,
+        })
       : null;
   let groupGone = posix ? !groupStillAlive() : null;
   let residual = scan();
