@@ -94,6 +94,23 @@ const harness = vi.hoisted(() => ({
   recorded: [] as unknown[][],
 }));
 
+// 並べ替えの途中かどうかを試験から立てる。立てない時は実物の判定をそのまま使う。
+const reorderHarness = vi.hoisted(() => ({ active: false }));
+vi.mock(
+  "@/features/editor/reorder/ReorderInteractionExtension",
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import("@/features/editor/reorder/ReorderInteractionExtension")
+      >();
+    return {
+      ...actual,
+      isReorderActiveInEditor: (
+        editor: Parameters<typeof actual.isReorderActiveInEditor>[0],
+      ) => reorderHarness.active || actual.isReorderActiveInEditor(editor),
+    };
+  },
+);
 vi.mock("@/features/timelapse/recorder", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/features/timelapse/recorder")>();
@@ -2613,4 +2630,26 @@ describe("確定の後の取り消し", () => {
     await flushQuiescenceParticipants();
     useTrashBinStore.setState({ pendingQueue: [] });
   }, 20_000);
+
+  describe("並べ替えの途中で届いた提案", () => {
+    afterEach(() => {
+      reorderHarness.active = false;
+    });
+
+    it("並べ替えの途中では出さず、並べ替えが終わった次の変化で出す（本文の順は変わらない）", async () => {
+      reorderHarness.active = true;
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      expect(staging).toBe("proposed");
+      expect(bodyHasProposal()).toBe(false);
+
+      reorderHarness.active = false;
+      act(() => {
+        const editor = useEditorStore.getState().editor!;
+        editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false));
+      });
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+      expect(applyButton()).toBeInstanceOf(HTMLButtonElement);
+    });
+  });
 });

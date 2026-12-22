@@ -79,6 +79,7 @@ import {
   STAGED_PROSE_UNKNOWN_NOTICE_ID,
   type StagedProsePorts,
 } from "./applyStagedProse";
+import { isReorderActiveInEditor } from "../reorder/ReorderInteractionExtension";
 
 const SAVE_WAIT_MS = REPROPOSAL_PRIORITY_MS;
 const state = useProseStagingStore.getState;
@@ -497,7 +498,13 @@ export function useAgentProseStaging(
         if (state().pending === pending) clearPending();
       } else if (deferredByBeat) {
         if (!isBeatStreaming(editor)) retry();
-      } else if (!started && isCurrent()) {
+      } else if (
+        !started &&
+        isCurrent() &&
+        // 並べ替えの途中で始められなかった時は失敗として覚えない。覚えると、本文が
+        // 変わらない限り出し直されない（並べ替えが終わった次の変化で出し直す）。
+        !isReorderActiveInEditor(editor)
+      ) {
         failedAttempt.current = {
           editor,
           pending,
@@ -511,6 +518,8 @@ export function useAgentProseStaging(
       if (!isCurrent()) return hold?.release("scope-changed");
       if (
         useInlineAiStore.getState().status !== "idle" ||
+        // 並べ替えの途中は出さない。終わった次の変化で改めて試みる。
+        isReorderActiveInEditor(editor) ||
         (stagedProse &&
           (isBeatStreaming(editor) || (!isSplit && isEditorComposing(editor))))
       ) {
