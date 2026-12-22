@@ -39,19 +39,21 @@ const NETWORK_FS_TYPES = new Set([
   "fuse.gvfsd-fuse",
   "fuse.glusterfs",
   "fuse.curlftpfs",
-  // KDE（Dolphin）の共有（kio-fuse）と、ceph-fuse の共有（fuse.ceph と、起動名から見込まれる
-  // fuse.ceph-fuse）。種類名はソースの読みによる（実機の mountinfo での表示は未確認）。
+  // KDE（Dolphin）の共有（kio-fuse）と、ceph-fuse の共有。既定の起動で表に出る種類は fuse.ceph-fuse で、
+  // fuse.ceph は -o subtype=ceph を付けた時だけ出るので念のため入れる。種類名はソースの読みによる
+  // （実機の mountinfo での表示は未確認）。
   "fuse.kio-fuse",
   "fuse.ceph-fuse",
   "fuse.ceph",
 ]);
 
 /**
- * 種類がちょうど `fuse`（subtype の無い fuse）で、mount 元が http(s) の URL の行を共有とする。davfs2 の
- * mount がこの形になる（ソースの読み。実機の表示は未確認）。`fuse` を一覧に入れると subtype の無い
- * fuse の mount がすべて network になるため、一覧ではなく mount 元で判定する。
+ * 種類がちょうど `fuse`（subtype の無い fuse）で、mount 元が URL（http(s)://）か host の形（host/path、
+ * host:port/path、[v6]/path）の行を共有とする。davfs2 は scheme を省いた URL も受け付け、その文字列を
+ * mount 元として渡す（davfs2 のソースの読み。実機の mountinfo での表示は未確認）。`fuse` を一覧に入れると
+ * subtype の無い fuse の mount がすべて network になるため、一覧ではなく mount 元で判定する。
  */
-const URL_MOUNT_SOURCE = /^https?:\/\//i;
+const DAVFS_MOUNT_SOURCE = /^(?:https?:\/\/|\[|[^/:]+(?:\/|:\d))/i;
 
 function decodeMountPoint(value: string): string {
   return value.replace(/\\(040|011|012|134)/g, (_, code: string) => {
@@ -83,7 +85,8 @@ function parseMountInfo(mountInfo: string): Mount[] | null {
     if (line.trim() === "") continue;
     const separator = line.indexOf(" - ");
     if (separator < 0) return null;
-    const mountFields = line.slice(0, separator).trim().split(/\s+/);
+    // 左の欄は半角空白だけで区切る。path の空白は \040 で書かれ、全角空白は path の一部として読む。
+    const mountFields = line.slice(0, separator).trim().split(" ");
     // fstype・mount 元・super options は空白 1 つずつで区切られる。mount 元が空の行は空白が続くので、
     // 連続する空白をまとめずに区切る。
     const fsFields = line
@@ -124,7 +127,9 @@ function classifyLinuxPath(
     ) {
       matched = true;
       if (NETWORK_FS_TYPES.has(fsType)) return "network";
-      if (fsType === "fuse" && URL_MOUNT_SOURCE.test(source)) return "network";
+      if (fsType === "fuse" && DAVFS_MOUNT_SOURCE.test(source)) {
+        return "network";
+      }
     }
   }
   return matched ? "local" : "unknown";

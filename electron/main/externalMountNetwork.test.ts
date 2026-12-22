@@ -123,12 +123,15 @@ describe("classifyMountLocation on Linux", () => {
   });
 
   it.each([
-    ["https", "https://dav.example.test/books"],
-    ["http", "http://dav.example.test/books"],
-    ["upper-case HTTPS", "HTTPS://dav.example.test/books"],
-    ["mixed-case Http", "Http://dav.example.test/books"],
+    ["an https URL", "https://dav.example.test/books"],
+    ["an http URL", "http://dav.example.test/books"],
+    ["an upper-case HTTPS URL", "HTTPS://dav.example.test/books"],
+    ["a mixed-case Http URL", "Http://dav.example.test/books"],
+    ["a host and path without a scheme", "dav.example.test/books"],
+    ["a host, port and path without a scheme", "dav.example.test:8443/books"],
+    ["an IPv6 literal in brackets", "[2001:db8::10]/books"],
   ] as const)(
-    "treats a fuse mount with no subtype and an %s source as network (davfs2 shape)",
+    "treats a fuse mount with no subtype whose source is %s as network (davfs2 shape)",
     async (_label, source) => {
       const deps = linuxDeps(mount(1, "/dav", "fuse", source));
       await expect(classifyMountLocation("/dav/book.md", deps)).resolves.toBe(
@@ -144,6 +147,8 @@ describe("classifyMountLocation on Linux", () => {
       "x-https://dav.example.test/books",
     ],
     ["a non-URL source", "vault"],
+    ["an absolute path", "/srv/dav/books"],
+    ["a device path", "/dev/fuse"],
   ] as const)(
     "keeps a fuse mount with no subtype local for %s",
     async (_label, source) => {
@@ -153,6 +158,27 @@ describe("classifyMountLocation on Linux", () => {
       );
     },
   );
+
+  it("keeps the other subtype-less fuse mounts local when one fuse mount has a URL source", async () => {
+    // URL の行が 1 つあっても、同じ表の別の fuse 行は、それぞれの mount 元で判定する。
+    const deps = linuxDeps(
+      [
+        mount(1, "/", "ext4"),
+        mount(2, "/dav", "fuse", "https://dav.example.test/books"),
+        mount(3, "/vault", "fuse", "vault"),
+        mount(4, "/dev-fuse", "fuse", "/dev/fuse"),
+      ].join("\n"),
+    );
+    await expect(classifyMountLocation("/dav/book.md", deps)).resolves.toBe(
+      "network",
+    );
+    await expect(classifyMountLocation("/vault/book.md", deps)).resolves.toBe(
+      "local",
+    );
+    await expect(
+      classifyMountLocation("/dev-fuse/book.md", deps),
+    ).resolves.toBe("local");
+  });
 
   it("reads a row with an empty mount source without rejecting the table", async () => {
     // mount 元が空の行は、空白が続く形で出る。その行だけを空の mount 元として読む。
@@ -240,6 +266,34 @@ describe("classifyMountLocation on Linux", () => {
     await expect(classifyMountLocation(`${point}/book.md`, deps)).resolves.toBe(
       "network",
     );
+  });
+
+  it("reads a mount point containing a full-width space as one path", async () => {
+    // 全角空白（U+3000）は区切りではなく、path の一部として読む。
+    const point = "/media/共有\u3000書庫";
+    const deps = linuxDeps(
+      [mount(1, "/", "ext4"), mount(2, point, "cifs")].join("\n"),
+    );
+    await expect(classifyMountLocation(`${point}/book.md`, deps)).resolves.toBe(
+      "network",
+    );
+    await expect(
+      classifyMountLocation("/media/共有/book.md", deps),
+    ).resolves.toBe("local");
+  });
+
+  it("reads a root path containing a full-width space as one field", async () => {
+    // mountinfo の root（元のフォルダー名）の全角空白も、区切りにしない。
+    const deps = linuxDeps(
+      [
+        mount(1, "/", "ext4"),
+        "2 1 0:50 /exports/books\u3000shelf /mnt/share rw - nfs4 server:/exports/books\u3000shelf rw",
+      ].join("\n"),
+    );
+    await expect(
+      classifyMountLocation("/mnt/share/book.md", deps),
+    ).resolves.toBe("network");
+    await expect(classifyMountLocation("/a.md", deps)).resolves.toBe("local");
   });
 
   it("denies when any ancestor mount is network (over-mounts are not resolved)", async () => {
