@@ -766,6 +766,38 @@ fn previous_release_plot_rows_survive_migration_reopen_and_link_update() -> anyh
 }
 
 #[test]
+fn version_2_note_without_context_mode_defaults_to_mentioned() -> anyhow::Result<()> {
+    let workspace = temp_workspace("note-context");
+    let db_path = seed_previous_release_workspace(&workspace);
+    rusqlite::Connection::open(db_path)?.execute(
+        "INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
+         VALUES ('note', ?1, 'note', 'a2', NULL)",
+        [release_schema_fixture::PROJECT_ID],
+    )?;
+    let WorkspaceOpenDbOutcome::Migrated {
+        from_schema,
+        opened,
+        ..
+    } = migration_supervisor::open_or_migrate_workspace_db(&workspace)?
+    else {
+        panic!("expected a schema 2 migration");
+    };
+    assert_eq!(from_schema, 2);
+    opened.database.with_conn(|conn| {
+        let mode: Option<String> = conn.query_row(
+            "SELECT context_mode FROM tree_nodes WHERE id = 'note'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(mode.as_deref(), Some("mentioned"));
+        Ok(())
+    })?;
+    drop(opened);
+    fs::remove_dir_all(workspace)?;
+    Ok(())
+}
+
+#[test]
 fn previous_release_foreshadows_survive_migration_reopen_and_setup_update() -> anyhow::Result<()> {
     use rusqlite::{config::DbConfig, Connection};
     use serde_json::json;

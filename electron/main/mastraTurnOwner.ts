@@ -143,9 +143,10 @@ import {
   sendMastraAgentWriteCompletedToWindow,
 } from "./events.js";
 import { runNativeRead, type MainReadHooks } from "./mastraRead/nativeCall.js";
-import type {
-  MainEgressParticipantContext,
-  MainIssuedCallerIdentity,
+import {
+  D2A_EGRESS_DENIED_MARKER,
+  type MainEgressParticipantContext,
+  type MainIssuedCallerIdentity,
 } from "./profileEgress.js";
 
 /** `T_quit`: the quit finalizer's wait for the owner (provisional; DR-MP3-13, P11). */
@@ -423,6 +424,7 @@ interface Turn {
     Promise<MainAgentAuditHandle>,
     MainAgentAuditSink
   >;
+  writeDispatched: boolean;
   userStop: boolean;
   /** A guard ended the turn as cancelled (the user's stop before the dispatch). */
   cancelObserved: boolean;
@@ -1312,6 +1314,7 @@ export function createMastraTurnOwner(
 
     let sent = false;
     try {
+      if (authorization) turn.writeDispatched = true;
       sent = sendQuestion(turn.senderId, parsed.value);
     } catch {
       // A synchronous transport error closes the registered question below.
@@ -1410,13 +1413,18 @@ export function createMastraTurnOwner(
     if (turn.cancelObserved) return new MastraTurnCancelled();
     if (error instanceof MastraTurnCancelled) return error;
     if (error instanceof MastraTurnAborted) return error;
-    // The adapter wraps a send's failure; the renderer sees the cause's message,
-    // as a failed legacy send shows it.
+    // The adapter wraps a send's failure. Check the message the renderer sees.
     const cause =
       isAgentModelError(error) && error.origin !== undefined
         ? error.origin
         : error;
-    return new Error(cause instanceof Error ? cause.message : String(cause));
+    const message = cause instanceof Error ? cause.message : String(cause);
+    if (turn.writeDispatched && message.includes(D2A_EGRESS_DENIED_MARKER)) {
+      return new Error(
+        "MASTRA_AGENT_TURN_FAILED: the turn failed after a write request",
+      );
+    }
+    return new Error(message);
   }
 
   const admissionRefusal = (
@@ -1564,6 +1572,7 @@ export function createMastraTurnOwner(
       // Native's dispatch precondition checks the same scope the rows are in.
       projectId: request.projectId,
       chatMessageId: request.chatMessageId,
+      operationId: request.turnId,
       expectedWorkspacePath: workspacePath,
       randomUUID,
     });
@@ -1608,6 +1617,7 @@ export function createMastraTurnOwner(
       handle: null,
       beginPromise: null,
       backgroundExecutions: new Map(),
+      writeDispatched: false,
       userStop: false,
       cancelObserved: false,
       forcedCause: null,
@@ -2031,6 +2041,7 @@ export function createMastraTurnOwner(
               throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_INVALID");
             assertActionLive(turn);
             if (win.isDestroyed()) throw new MastraTurnAborted("sender-gone");
+            turn.writeDispatched = true;
             const content = await spec.run(
               backend,
               { payload: bound },
