@@ -4,7 +4,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { visualizer } from "rollup-plugin-visualizer";
 import path from "path";
-import { createStartupJsPreload } from "./vite.startup-js-preload";
+import { createStartupJsPreload } from "./src/lib/startupJsPreload";
 
 // @ts-expect-error process is a nodejs global
 const analyze = process.env.ANALYZE === "1";
@@ -53,7 +53,7 @@ function stripWoffFromFontsource() {
 }
 
 // 起動時 JS の先読み一覧から、entry の静的 import の閉包（起動時に読込み済みの JS）を外す。
-// 閉包は build の結果から作る（vite.startup-js-preload.ts）。
+// 閉包は build の結果から作る（entry が複数なら全 entry の共通部分。src/lib/startupJsPreload.ts）。
 const startupJsPreload = createStartupJsPreload();
 
 // https://vite.dev/config/
