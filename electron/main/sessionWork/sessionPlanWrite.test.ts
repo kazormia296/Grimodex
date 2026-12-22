@@ -310,16 +310,19 @@ describe("parseSessionPlanUpdateInput", () => {
     ).toThrow("SESSION_PLAN_LIMIT_EXCEEDED");
   });
 
-  it("refuses a status that is not one of the six", () => {
-    expect(() =>
-      parseSessionPlanUpdateInput({
-        action: "set_task_status",
-        taskId: "task-1",
-        expectedTaskVersion: 0,
-        status: "finished",
-      }),
-    ).toThrow("SESSION_PLAN_INPUT_INVALID");
-  });
+  it.each(["finished", "Done", "done ", ["done"]])(
+    "refuses a status that is not one of the six (%j)",
+    (status) => {
+      expect(() =>
+        parseSessionPlanUpdateInput({
+          action: "set_task_status",
+          taskId: "task-1",
+          expectedTaskVersion: 0,
+          status,
+        }),
+      ).toThrow("SESSION_PLAN_INPUT_INVALID");
+    },
+  );
 
   it.each([1.5, -1, "2", null])(
     "refuses a version that is not a non-negative integer (%j)",
@@ -708,7 +711,7 @@ describe("update_session_plan binding", () => {
       },
       context(),
     );
-    expect(JSON.parse(result.text)).toBeDefined();
+    expect(JSON.parse(result.text)).toEqual({ ok: true });
     const [write] = writePayloads(sessionWorkMain);
     expect(write).toMatchObject({
       op: "set_task_status_agent",
@@ -716,25 +719,25 @@ describe("update_session_plan binding", () => {
     });
   });
 
-  it("keeps the other statuses an agent sends unchanged", async () => {
-    const { binding, sessionWorkMain } = makeBinding({
-      active: plan(1, "in_progress"),
-    });
-    await binding.execute(
-      {
-        action: "set_task_status",
-        taskId: "task-1",
-        expectedTaskVersion: 1,
-        status: "blocked",
-      },
-      context(),
-    );
-    const [write] = writePayloads(sessionWorkMain);
-    expect(write).toMatchObject({
-      op: "set_task_status_agent",
-      status: "blocked",
-    });
-  });
+  it.each(["ready", "in_progress", "blocked", "review", "cancelled"])(
+    "keeps the status %s that an agent sends unchanged",
+    async (status) => {
+      const { binding, sessionWorkMain } = makeBinding({
+        active: plan(1, "in_progress"),
+      });
+      await binding.execute(
+        {
+          action: "set_task_status",
+          taskId: "task-1",
+          expectedTaskVersion: 1,
+          status,
+        },
+        context(),
+      );
+      const [write] = writePayloads(sessionWorkMain);
+      expect(write).toMatchObject({ op: "set_task_status_agent", status });
+    },
+  );
 
   it("rejects a scope that is not an identifier when it is created", () => {
     expect(() =>

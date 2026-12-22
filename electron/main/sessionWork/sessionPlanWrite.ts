@@ -6,7 +6,7 @@
  *   どれも AI から受けない（D5、受入れ 8）。
  * - 作成の planId と task の taskId は main が発行する（D37）。会話に active な plan があれば、その planId を使う。
  * - 文字数はコードポイントで数え、NUL と単独サロゲートを拒む（D39）。件数は N-API の前に見る（D38、受入れ 13）。
- * - 状態の遷移・done・cancel の条件は Rust が強制する（D40）。TS は値の形だけを検査する。
+ * - 状態の遷移・done・cancel の条件は Rust が強制する（D40）。TS は値の形だけを検査する。AI の done の要求は review に写す（D8b。完了の可否の判定ではない）。
  * - N-API のエラーは固定のコードに写す（D43）。Rust の文面は AI にも UI にも渡さない。
  * - 書込みの前に、turn の確認（停止と chat 方針）を注入された関数で行う。N-API の後に、停止を確かめる（D14、D42）。
  * - 同じ応答の done の規則（受入れ 7）は、応答の全部の呼出しを受けてから判定する `sameResponseDoneRefusals` で行う（D41）。
@@ -25,7 +25,7 @@ import {
 
 /** AI に渡す説明（英語。D46：短く、grimodex-author の点検は PR の前）。 */
 export const SESSION_PLAN_UPDATE_DESCRIPTION =
-  "Change this conversation's task plan, one action per call. add_tasks adds tasks (title, expectsWrite, optional criterion). set_task_status sets a task's status (taskId, status, expectedTaskVersion = its get_session_plan version; optional statusReason). reorder_tasks reorders the plan (taskIds in the new order; expectedPlanVersion = the plan's version). raise_expects_write sets expectsWrite to true (taskId, expectedTaskVersion). Titles and criteria are fixed; tasks are never deleted. Only the author marks a task done; an agent's done request moves the task to review.";
+  "Change this conversation's task plan, one action per call. add_tasks adds tasks (title, expectsWrite, optional criterion). set_task_status sets a task's status (taskId, status, expectedTaskVersion = its get_session_plan version; optional statusReason). reorder_tasks reorders the plan (taskIds in the new order; expectedPlanVersion = the plan's version). raise_expects_write sets expectsWrite to true (taskId, expectedTaskVersion). Titles and criteria are fixed; tasks are never deleted. Agents cannot mark a task done. A done request moves a ready or in_progress task to review; other states refuse it. The author completes tasks.";
 
 const ACTIONS = [
   "add_tasks",
@@ -229,7 +229,7 @@ function taskIdList(value: unknown): string[] {
 
 /**
  * AI の引数を検査して、N-API に入れてよい形にする。鍵と値の形だけを見る。
- * 状態の遷移や done の条件は見ない（Rust が強制する。D40）。
+ * 状態の遷移や done の条件は見ない（Rust が強制する。D40）。done の写像（review）は D8b による。
  */
 export function parseSessionPlanUpdateInput(
   args: unknown,
