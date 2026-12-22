@@ -195,6 +195,157 @@ function closedOwner(platform) {
   };
 }
 
+function linuxWrapper(groupGoneAt = 0) {
+  const calls = [];
+  let now = 0;
+  let closed = null;
+  let killed = false;
+  const { promise, resolve } = Promise.withResolvers();
+  const wrapper = "/repo/scripts/local-ci-xvfb.mjs";
+  const owner = {
+    ...closedOwner("linux"),
+    child: { spawnargs: [process.execPath, wrapper, "/opt/app/grimodex"] },
+    exited: promise,
+    isAlive: () => !closed,
+    closed: () => closed,
+  };
+  const close = () => {
+    closed = { code: 0, signal: null, at: now };
+    resolve(closed);
+  };
+  const deps = {
+    proc: {
+      list: () => [],
+      children: (pid) => (pid === owner.pid ? [51] : []),
+      exe: () => "/opt/app/grimodex",
+      cmdline: () => "grimodex\0--log-net-log=test\0",
+    },
+    now: () => now,
+    sleep: async (ms) => {
+      calls.push(ms);
+      now += ms;
+    },
+    killPid: (pid, signal) => {
+      calls.push([pid, signal]);
+      close();
+    },
+    groupAlive: () => !killed && (!closed || now < groupGoneAt),
+    killGroup: (pgid, signal) => {
+      calls.push([pgid, signal]);
+      killed = true;
+      if (!closed) close();
+    },
+  };
+  return { owner, deps, calls, close };
+}
+
+test("Linux wrapper: 再探索で見つけた直下の本体だけに SIGTERM を送る", async () => {
+  const { owner, deps, calls } = linuxWrapper();
+  deps.proc.children = (pid) =>
+    pid === owner.pid && deps.now() >= 50 ? [48, 49, 50, 51] : [];
+  deps.proc.exe = (pid) => {
+    if (pid === 48) throw new Error("EACCES");
+    return pid === 49 ? "/opt/application/x" : "/opt/app/grimodex";
+  };
+  deps.proc.cmdline = (pid) =>
+    pid === 50 ? "grimodex\0--type=utility\0" : "/opt/app/grimodex\0";
+  const result = await terminateOwned(owner, { deps });
+  assert.deepEqual(calls, [50, [51, "SIGTERM"]]);
+  assert.deepEqual(result.steps, ["SIGTERM(app)"]);
+  assert.equal(result.forced, false);
+  assert.equal(result.ok, true);
+});
+
+test("Linux wrapper: 本体が応答しなければ graceMs 後に group を強制終了する", async () => {
+  const { owner, deps, calls } = linuxWrapper();
+  deps.killPid = (pid, signal) => {
+    calls.push([pid, signal]);
+    setTimeout(() => calls.push("waiting"), 5);
+  };
+  const result = await terminateOwned(owner, { graceMs: 20, deps });
+  assert.deepEqual(calls, [
+    [51, "SIGTERM"],
+    "waiting",
+    [owner.pgid, "SIGKILL"],
+  ]);
+  assert.deepEqual(result.steps, ["SIGTERM(app)", "SIGKILL(group)"]);
+  assert.equal(result.forced, true);
+  assert.equal(result.ok, true);
+});
+
+test("Linux wrapper: 本体を確認できなければ有限回で wrapper に戻す", async () => {
+  const { owner, deps, calls } = linuxWrapper();
+  deps.proc.cmdline = () => {
+    throw new Error("ENOENT");
+  };
+  const result = await terminateOwned(owner, { deps });
+  assert.deepEqual(calls, [...Array(19).fill(50), [owner.pid, "SIGTERM"]]);
+  assert.deepEqual(result.steps, ["SIGTERM(pid)"]);
+  assert.equal(result.ok, true);
+});
+
+test("Linux wrapper: 再探索の待機中に exit したら pid には送らない", async () => {
+  const { owner, deps, calls, close } = linuxWrapper();
+  deps.proc.children = () => [];
+  deps.sleep = async () => {
+    owner.hasExited = () => true;
+    setTimeout(close, 5);
+  };
+  const result = await terminateOwned(owner, { deps });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(result.steps, ["already-closed"]);
+  assert.equal(result.ok, true);
+});
+
+test("Linux wrapper: close 後 drainMs 内に group が消えれば強制終了しない", async () => {
+  const { owner, deps, calls } = linuxWrapper(180);
+  const result = await terminateOwned(owner, { drainMs: 250, deps });
+  assert.deepEqual(calls, [[51, "SIGTERM"], 100, 100]);
+  assert.equal(result.forced, false);
+  assert.equal(result.groupGone, true);
+  assert.equal(result.ok, true);
+});
+
+test("Linux wrapper: close 後 drainMs まで残る group は強制終了する", async () => {
+  const { owner, deps, calls } = linuxWrapper(1000);
+  const result = await terminateOwned(owner, { drainMs: 250, deps });
+  assert.deepEqual(calls, [
+    [51, "SIGTERM"],
+    100,
+    100,
+    50,
+    [owner.pgid, "SIGKILL"],
+  ]);
+  assert.deepEqual(result.steps, ["SIGTERM(app)", "SIGKILL(group)"]);
+  assert.equal(result.forced, true);
+  assert.equal(result.groupGone, true);
+  assert.equal(result.ok, true);
+});
+
+test("Linux wrapper: すでに close していても既定の 3 秒までは group を待つ", async () => {
+  const { owner, deps, calls, close } = linuxWrapper(3000);
+  close();
+  const result = await terminateOwned(owner, { deps });
+  assert.deepEqual(calls, Array(30).fill(100));
+  assert.equal(result.forced, false);
+  assert.equal(result.ok, true);
+});
+
+test("wrapper なしの POSIX は従来どおり root に送り、残る group を強制終了する", async () => {
+  for (const platform of ["linux", "darwin"]) {
+    const { owner, deps, calls } = linuxWrapper(1000);
+    deps.processesUnder = () => [];
+    owner.platform = platform;
+    owner.child.spawnargs = ["/opt/app/grimodex"];
+    const result = await terminateOwned(owner, { deps });
+    assert.deepEqual(calls, [
+      [owner.pid, "SIGTERM"],
+      [owner.pgid, "SIGKILL"],
+    ]);
+    assert.equal(result.ok, true);
+  }
+});
+
 test("terminateOwned の配線: group が残る・走査できない・残存がある、のどれでも ok にしない。残存の pid に kill を送らない", async () => {
   const calls = [];
   const deps = (over) => ({

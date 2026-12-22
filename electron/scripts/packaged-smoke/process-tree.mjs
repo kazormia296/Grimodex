@@ -3,8 +3,8 @@
  *
  * - 起動は `launchOwned()` の 1 か所。POSIX は新しい process group（`detached: true`）、Windows は通常の子（tree は `taskkill /T`）。
  *   Linux は `scripts/local-ci-xvfb.mjs` を host の namespace で前に置ける（`unshare` を使わない）。
- * - 終了は `terminateOwned()`。graceful（POSIX は owner の pid に SIGTERM、Windows は `taskkill /PID <pid> /T`）→ 期限で強制
- *   （POSIX は process group に SIGKILL、Windows は `taskkill /PID <pid> /T /F`）→ 証拠の確認。
+ * - 終了は `terminateOwned()`。POSIX は owner（Linux の Xvfb wrapper では直下の本体を優先）に SIGTERM、Windows は
+ *   `taskkill /PID <pid> /T`。期限で強制（POSIX は process group に SIGKILL、Windows は `/T /F`）→ 証拠の確認。
  * - 終了の証拠は kill の要求ではなく、(1) 直接の子の `close`、(2) POSIX は process group が消えたこと（`kill(-pgid, 0)` が ESRCH）、
  *   (3) 実行体の dir の下の実行ファイルを持つ process が 0（Linux は `/proc/<pid>/exe`、読めない〔EACCES。sandbox の子など
  *   non-dumpable〕ときは `/proc/<pid>/cmdline` の argv[0]、macOS は `ps -axww -o pid=,args=` の先頭、Windows は
@@ -17,6 +17,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import process from "node:process";
 import { clearTimeout, setTimeout } from "node:timers";
 
@@ -25,6 +26,14 @@ const OUTPUT_LIMIT = 64 * 1024;
 
 const defaultProc = {
   list: () => fs.readdirSync("/proc"),
+  // wrapper のメインスレッドが spawn した直接の子だけを列挙する。
+  children: (pid) =>
+    fs
+      .readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8")
+      .trim()
+      .split(/\s+/)
+      .map(Number)
+      .filter((child) => child > 0),
   exe: (pid) => fs.readlinkSync(`/proc/${pid}/exe`),
   cmdline: (pid) => fs.readFileSync(`/proc/${pid}/cmdline`, "latin1"),
 };
@@ -105,6 +114,29 @@ export function processesUnder(
     }
   } catch {
     return null;
+  }
+  return null;
+}
+
+/** 残存の走査と違い、送信先の判定では exe を argv[0] で代用しない。 */
+function appChildPid({ pid, exeDir }, proc) {
+  const root = path.posix.resolve(exeDir) + "/";
+  let children;
+  try {
+    children = proc.children(pid);
+  } catch {
+    return null;
+  }
+  for (const child of children) {
+    try {
+      if (!proc.exe(child).startsWith(root)) continue;
+      const cmdline = proc.cmdline(child);
+      if (!cmdline || cmdline.includes("--type=")) continue;
+      // exe と cmdline を読んでいる間に終了した pid は使わない。
+      if (proc.children(pid).includes(child)) return child;
+    } catch {
+      // 読めない子、すでに消えた子は候補にしない。
+    }
   }
   return null;
 }
@@ -227,6 +259,9 @@ export function terminationProven({ isClosed, groupGone, residual }) {
 }
 
 const defaultDeps = {
+  proc: defaultProc,
+  now: () => performance.now(),
+  sleep,
   groupAlive,
   processesUnder,
   killPid: (pid, signal) => process.kill(pid, signal),
@@ -237,11 +272,17 @@ const defaultDeps = {
 /**
  * 終了させて証拠を返す。戻り値: { ok, steps, closed, groupGone, residual, forced }
  * ok は「close を見た」かつ「group が消えた（POSIX）」かつ「実行体の dir の下の process が 0」（`terminationProven`）。
- * deps（groupAlive、processesUnder、killPid、killGroup、taskkill）は試験が差し替える。
+ * deps（proc、now、sleep、groupAlive、processesUnder、killPid、killGroup、taskkill）は試験が差し替える。
  */
 export async function terminateOwned(
   owner,
-  { graceMs = 15_000, forceMs = 10_000, settleMs = 5_000, deps = {} } = {},
+  {
+    graceMs = 15_000,
+    drainMs = 3_000,
+    forceMs = 10_000,
+    settleMs = 5_000,
+    deps = {},
+  } = {},
 ) {
   const use = { ...defaultDeps, ...deps };
   const steps = [];
@@ -263,11 +304,25 @@ export async function terminateOwned(
     typeof owner.hasExited === "function"
       ? owner.hasExited()
       : owner.closed() != null;
+  const viaXvfb =
+    owner.platform === "linux" &&
+    owner.child?.spawnargs?.[0] === process.execPath &&
+    path.basename(owner.child.spawnargs[1] ?? "") === "local-ci-xvfb.mjs";
+  let appPid = null;
+  if (viaXvfb && owner.exeDir) {
+    // wrapper に送ると本体が 500 ms で強制終了される。起動途中なら少し待つ。
+    for (let attempt = 0; attempt < 20; attempt++) {
+      if (attempt > 0) await use.sleep(50);
+      if (!owner.isAlive() || rootExited()) break;
+      appPid = appChildPid(owner, use.proc);
+      if (appPid != null) break;
+    }
+  }
   if (owner.isAlive() && !rootExited()) {
     if (posix) {
       try {
-        use.killPid(owner.pid, "SIGTERM");
-        steps.push("SIGTERM(pid)");
+        use.killPid(appPid ?? owner.pid, "SIGTERM");
+        steps.push(appPid == null ? "SIGTERM(pid)" : "SIGTERM(app)");
       } catch (error) {
         steps.push(`SIGTERM-failed:${error?.code}`);
       }
@@ -280,7 +335,18 @@ export async function terminateOwned(
   let isClosed = await waitClosed(owner, graceMs);
   const groupStillAlive = () =>
     posix && owner.pgid != null && use.groupAlive(owner.pgid);
-  if (!isClosed || groupStillAlive()) {
+  let groupRemains = isClosed && groupStillAlive();
+  if (viaXvfb && groupRemains) {
+    // wrapper の close 後も Chromium の子が終了処理中のことがある。
+    const deadline = use.now() + drainMs;
+    while (groupRemains) {
+      const remaining = deadline - use.now();
+      if (!Number.isFinite(remaining) || remaining <= 0) break;
+      await use.sleep(Math.min(100, remaining));
+      groupRemains = groupStillAlive();
+    }
+  }
+  if (!isClosed || groupRemains) {
     forced = true;
     if (posix) {
       // process group は直接の子が作った自分のもの（detached）。group を抜けた process には届かない
@@ -298,7 +364,9 @@ export async function terminateOwned(
   }
   // group と実行体の dir の下の process が消えるのを有限に待つ（close の後も孫が残りうる）。path で見つけた process は kill しない
   const scan = () =>
-    owner.exeDir ? use.processesUnder(owner.exeDir, owner.platform) : null;
+    owner.exeDir
+      ? use.processesUnder(owner.exeDir, owner.platform, { proc: use.proc })
+      : null;
   let groupGone = posix ? !groupStillAlive() : null;
   let residual = scan();
   const deadline = Date.now() + settleMs;
