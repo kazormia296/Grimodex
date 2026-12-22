@@ -58,11 +58,27 @@ describe("承認ゲートの固定の文言", () => {
     },
   );
 
-  it("key は ja と en で同じで、既存の 5 つを変えずに 3 つだけ足す", () => {
+  const updates = {
+    eventFieldLocked: "この出来事には、AI からは変えられない項目がある。",
+    eventNoChange: "変更する項目がなかった。",
+  };
+
+  it("英語が未定の eventFieldLocked と eventNoChange 以外は ja と en で同じ key を登録する", () => {
     const expected = [...EXISTING_KEYS, ...Object.keys(ADDED.ja)].sort();
-    expect(Object.keys(gateBundle("ja")).sort()).toEqual(expected);
+    expect(Object.keys(gateBundle("ja")).sort()).toEqual(
+      [...expected, ...Object.keys(updates)].sort(),
+    );
     expect(Object.keys(gateBundle("en")).sort()).toEqual(expected);
   });
+
+  it.each(Object.entries(updates))(
+    "%s は日本語にだけ登録し、英語表示でも日本語の文を使う",
+    (key, text) => {
+      expect(gateBundle("ja")[key]).toBe(text);
+      expect(gateBundle("en")).not.toHaveProperty(key);
+      expect(i18next.getFixedT("en")(`${GATE}.${key}`)).toBe(text);
+    },
+  );
 
   it.each(["ja", "en"] as const)(
     "%s：どの文も空でなく、補間の印（{{）や、loop が足す「Error:」の接頭辞を含まない",
