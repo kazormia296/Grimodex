@@ -93,6 +93,13 @@ it("承認の印がある時だけ許可の準備に渡す", () => {
   const projectId = "project";
   const toolCallId = "call";
   const eventId = "event";
+  vi.mocked(createAgentApprovalExchange).mockReturnValueOnce({
+    request: vi.fn(),
+    reopen: vi.fn(),
+    resolve: vi.fn(),
+    recordExecution: vi.fn(),
+    getAwaiting: vi.fn(),
+  });
   createMainAgentApprovalExchange(
     {
       sender: { id: senderId, isDestroyed: () => false },
