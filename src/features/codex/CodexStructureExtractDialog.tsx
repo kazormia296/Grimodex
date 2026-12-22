@@ -29,7 +29,10 @@ import { CodexEntityProposalReview } from "./CodexEntityProposalReview";
 import { CodexRelationProposalReview } from "./CodexRelationProposalReview";
 import { flushRelationDrafts, settleRelationEdits } from "./relationEditQueue";
 import { CodexStatePhaseReview } from "./extraction-ui/CodexStatePhaseReview";
-import type { CodexStructureExtractionReviewProjection } from "./codexStructureExtractionStore";
+import type {
+  CodexRelationReviewProposal,
+  CodexStructureExtractionReviewProjection,
+} from "./codexStructureExtractionStore";
 import { useCodexStructureExtractionStore } from "./codexStructureExtractionStore";
 import {
   applyCodexStructureExtractionReview,
@@ -89,6 +92,60 @@ function approvedApplicableKeys(
   collect("detail", projection.baseDetailProposals);
   collect("phase", projection.phaseProposals);
   return keys;
+}
+
+/** 関係の名前（順・逆）の印。名前の直しで変わる（向き・端の入れ替えでは変わらないことがある）。 */
+function relationNameSignature(item: CodexRelationReviewProposal): string {
+  const relation = item.proposal.payload.relation;
+  return `${relation.forwardLabel}\u0000${relation.inverseLabel ?? ""}`;
+}
+
+/**
+ * 押した時に承認されていた関係の、名前の印（関係の提案 ID ごと）。
+ * 待った後に、名前が変わって承認が外れたかを見るために使う。
+ */
+function approvedRelationNames(
+  projection: CodexStructureExtractionReviewProjection | null,
+): ReadonlyMap<string, string> {
+  const names = new Map<string, string>();
+  if (!projection) return names;
+  for (const item of projection.relationProposals) {
+    if (
+      item.applicability === "applicable" &&
+      item.status === "approved" &&
+      !item.application
+    ) {
+      names.set(item.proposalId, relationNameSignature(item));
+    }
+  }
+  return names;
+}
+
+/**
+ * 押した時に承認されていた関係が、待った後に名前を変えられて承認が外れた（未確認に戻った）か。
+ * 名前の印が変わっていて、まだ承認の対象（applicable）の時だけ真にする。
+ * 登録済みになった時は承認し直せないので含めない（別の扱い）。
+ */
+function approvalLostByRename(
+  pressedNames: ReadonlyMap<string, string>,
+  projection: CodexStructureExtractionReviewProjection | null,
+  approvedAfterWait: ReadonlySet<string>,
+): boolean {
+  for (const [proposalId, pressedName] of pressedNames) {
+    if (approvedAfterWait.has(`relation:${proposalId}`)) continue;
+    const current = projection?.relationProposals.find(
+      (item) => item.proposalId === proposalId,
+    );
+    if (
+      current &&
+      current.applicability === "applicable" &&
+      current.status === "unreviewed" &&
+      relationNameSignature(current) !== pressedName
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -335,10 +392,11 @@ export function CodexStructureExtractDialog({
     const projectId = getCurrentProjectId();
     if (!projectId || !projection || approvedCount === 0) return;
     const generation = generationRef.current;
-    // 押した時に承認されていた項目（待った後に、外れていないかを比べる）。
-    const pressedApproved = approvedApplicableKeys(
-      useCodexStructureExtractionStore.getState().projection,
-    );
+    // 押した時に承認されていた項目（待った後に、外れていないかを比べる）と、その関係の名前の印。
+    const pressedProjection =
+      useCodexStructureExtractionStore.getState().projection;
+    const pressedApproved = approvedApplicableKeys(pressedProjection);
+    const pressedRelationNames = approvedRelationNames(pressedProjection);
     setApplying(true);
     setError(null);
     try {
@@ -364,11 +422,23 @@ export function CodexStructureExtractDialog({
       // 待つ間に、押した時に承認されていた項目が 1 つでも外れていたら、取り込まず、画面も閉じない
       // （承認数が同じでも、別の項目に入れ替わっていることがあるので、件数では比べない）。
       // 外れた項目は承認待ちとして残るので、承認し直してから押し直す。
-      const approvedAfterWait = approvedApplicableKeys(
-        useCodexStructureExtractionStore.getState().projection,
-      );
-      for (const key of pressedApproved) {
-        if (!approvedAfterWait.has(key)) return;
+      const afterProjection =
+        useCodexStructureExtractionStore.getState().projection;
+      const approvedAfterWait = approvedApplicableKeys(afterProjection);
+      if ([...pressedApproved].some((key) => !approvedAfterWait.has(key))) {
+        // 名前の直しで外れた時だけ、承認し直す知らせを出す（送信の失敗・上限超えでは、上の知らせのまま）。
+        if (
+          approvalLostByRename(
+            pressedRelationNames,
+            afterProjection,
+            approvedAfterWait,
+          )
+        ) {
+          toast.warning(
+            t("codex.structureReview.relationReview.approvalLostOnApply"),
+          );
+        }
+        return;
       }
       let excludedCount = 0;
       // 画面の store は検索・種別で絞られうるので、Apply の前の古さの検査には DB から読んだ

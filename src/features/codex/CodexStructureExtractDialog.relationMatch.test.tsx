@@ -12,6 +12,7 @@ import type { CodexRelationHypothesis } from "@/features/narrative-extraction/ir
 import { bindExistingCodexEntityProposal } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
 import { createCodexRelationProposalFromHypothesis } from "@/features/narrative-extraction/proposals/createCodexRelationProposal";
 import { useWorkspaceStore } from "@/features/workspace/store";
+import i18next from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { CodexStructureExtractDialog } from "./CodexStructureExtractDialog";
 import { resetCodexStructureExtractionApiCachesForTests } from "./codexStructureExtractionApi";
@@ -660,6 +661,75 @@ describe("画面で、直しと入れ替えが既存の関係に一致したあ�
       ).toBe(false),
     );
   });
+
+  it("待つ間の名前の直しで承認が外れたら、適用せず、承認し直す知らせを出し、画面は閉じない", async () => {
+    publishReview("run-rename-lost", "revise");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    await waitFor(() => expect(relationOf("rel-2")?.status).toBe("approved"));
+
+    // 名前の直しを送信中のままにして、適用を押す（押した時は、rel-2 は承認済み）。
+    const name = deferredSend<boolean>();
+    trackRelationEdit(name.promise);
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+
+    // 名前の保存が済んだ時の状態（名前が変わり、承認は未確認に戻る）を写して、保存を完了させる。
+    await act(async () => {
+      renameRelationAsSaved("rel-2", "仲間");
+      name.resolve(true);
+    });
+    await waitFor(() => expect(toastMocks.warning).toHaveBeenCalledTimes(1));
+    expect(toastMocks.warning).toHaveBeenCalledWith(
+      i18next.t("codex.structureReview.relationReview.approvalLostOnApply"),
+    );
+    await waitFor(() =>
+      expect(
+        (screen.getByTestId("codex-structure-apply") as HTMLButtonElement)
+          .disabled,
+      ).toBe(false),
+    );
+    expect(applyMock).not.toHaveBeenCalled();
+    expect(screen.getByTestId("codex-structure-extract-dialog")).toBeTruthy();
+    expect(relationOf("rel-2")?.status).toBe("unreviewed");
+  });
+
+  it("別の関係の名前の直しが失敗した時は、その間に承認が外れた関係があっても、承認し直す知らせは出さない", async () => {
+    publishReview("run-rename-fails-with-loss", "revise", {
+      thirdRelation: true,
+    });
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-2"));
+    await waitFor(() => expect(relationOf("rel-2")?.status).toBe("approved"));
+    fireEvent.click(screen.getByTestId("codex-relation-approve-rel-3"));
+    await waitFor(() => expect(relationOf("rel-3")?.status).toBe("approved"));
+
+    // rel-2 の名前の保存は済み（承認は外れる）、rel-3 の名前の保存は失敗する。
+    const renamed = deferredSend<boolean>();
+    const failed = deferredSend<boolean>();
+    trackRelationEdit(renamed.promise);
+    trackRelationEdit(failed.promise);
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await act(async () => {
+      renameRelationAsSaved("rel-2", "仲間");
+      renamed.resolve(true);
+      failed.resolve(false);
+    });
+    await waitFor(() =>
+      expect(
+        (screen.getByTestId("codex-structure-apply") as HTMLButtonElement)
+          .disabled,
+      ).toBe(false),
+    );
+    expect(applyMock).not.toHaveBeenCalled();
+    expect(toastMocks.warning).not.toHaveBeenCalled();
+    expect(screen.getByTestId("codex-structure-extract-dialog")).toBeTruthy();
+  });
 });
 
 type SendOutcome<T> = {
@@ -683,6 +753,33 @@ function deferredSend<T>(): SendOutcome<T> {
 function rejectRelation(proposalId: string) {
   const card = screen.getByTestId(`codex-relation-proposal-card-${proposalId}`);
   fireEvent.click(within(card).getByRole("button", { name: "拒否" }));
+}
+
+/**
+ * 名前の保存が済んだあとの状態を、ストアに写す（名前の欄が変わり、承認は未確認に戻る）。
+ * 保存そのものは送らない。画面の状態の写しだけを更新する。
+ */
+function renameRelationAsSaved(proposalId: string, forwardLabel: string): void {
+  const projection = useCodexStructureExtractionStore.getState().projection;
+  if (!projection) throw new Error("確認の画面がありません");
+  useCodexStructureExtractionStore.getState().setProjection({
+    ...projection,
+    relationProposals: projection.relationProposals.map((item) =>
+      item.proposalId === proposalId
+        ? {
+            ...item,
+            status: "unreviewed" as const,
+            proposal: {
+              ...item.proposal,
+              payload: {
+                ...item.proposal.payload,
+                relation: { ...item.proposal.payload.relation, forwardLabel },
+              },
+            },
+          }
+        : item,
+    ),
+  });
 }
 
 /** 送信の解決の後の段（マクロタスク）を、少し待って流しきる。 */

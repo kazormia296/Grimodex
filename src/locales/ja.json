@@ -2492,7 +2492,8 @@
         "selectProposal": "提案を選択してください",
         "appliedReadonly": "適用済みのため編集できません",
         "alreadySatisfiedReadonly": "既存Relationと一致するため編集できません",
-        "saveFailed": "関係の保存に失敗しました"
+        "saveFailed": "関係の保存に失敗しました",
+        "approvalLostOnApply": "名前を直したため、この関係の承認が外れています。承認し直してから、もう一度適用してください"
       },
       "relationCard": {
         "directionality": { "directed": "一方向", "symmetric": "双方向" },
