@@ -63,6 +63,10 @@ import {
 } from "./stagedProsePreview";
 import { dispatchAsOneUndoStep } from "./dispatchAsOneUndoStep";
 import {
+  isReorderActiveInEditor,
+  settleReorderForInlineAi,
+} from "../reorder/ReorderInteractionExtension";
+import {
   markDriftedInlineAiText,
   notifyInlineAiDrift,
   rangeHoldsText,
@@ -380,6 +384,9 @@ export function useInlineAiDiff(
         if (splitKey) notifySplitInlineAiFailure("busy");
         return;
       }
+      // 並べ替えの途中（Alt+Shift・ドラッグ）は、今の順で確定してから生成を始める。
+      // 確定できなければ生成は始めない。
+      if (!settleReorderForInlineAi(editor)) return;
       const projectionKey = projection?.keyRef.current ?? null;
       const documentKey = projection?.documentKeyRef?.current;
       const sessionId = crypto.randomUUID();
@@ -405,6 +412,8 @@ export function useInlineAiDiff(
       const start = () => {
         if (splitKey) gridBusy = gridBlocks(projection);
         if (gridBusy) return false;
+        // 分割の準備や保存を待つ間に並べ替えが始まっていれば、この生成は始めない。
+        if (isReorderActiveInEditor(editor)) return false;
         lastCallRef.current = {
           command,
           context,
@@ -1002,6 +1011,7 @@ export function useInlineAiDiff(
       const start = () => {
         if (splitKey && !fromStaging) gridBusy = gridBlocks(projection);
         if (gridBusy) return false;
+        if (isReorderActiveInEditor(editor)) return false;
         const insertPos =
           (silent || opts.captureStagedBase) && !originalRange
             ? opts.appendAtEnd
