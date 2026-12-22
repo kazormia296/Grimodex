@@ -532,9 +532,16 @@ export function useAgentProseStaging(
           getCurrentProjectId,
         );
         const resume = () => {
-          attempting = false;
-          if (isCurrentMutationAuthority(authority)) retry(true);
-          else hold?.release("workspace-reset");
+          // 先に積まれた再試行は決着後の再照合を通らないので、順番が来るまで始めさせない。
+          if (isCurrentMutationAuthority(authority))
+            queueMicrotask(() => {
+              attempting = false;
+              tryShow(true);
+            });
+          else {
+            attempting = false;
+            hold?.release("workspace-reset");
+          }
         };
         void awaitCoordinatedDocumentMutationsForDocuments([key]).then(
           resume,
