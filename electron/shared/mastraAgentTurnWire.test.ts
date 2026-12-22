@@ -1083,6 +1083,12 @@ describe("parseMastraAgentTurnStartRequest", () => {
     }
   });
 
+  it("refuses both session-plan names as turn-start tools, so the renderer cannot request them (D63, D33 replaced)", () => {
+    for (const name of ["get_session_plan", "update_session_plan"]) {
+      expect(issueOf(start({ tools: [name] })), name).toBe("tools");
+    }
+  });
+
   it("allows only distinct M4, MP-5 UI and MP-6 write tool names", () => {
     expect(issueOf(start({ tools: [...M4_READ_TOOL_NAMES] }))).toBeNull();
     expect(issueOf(start({ tools: [...MASTRA_UI_TOOL_NAMES] }))).toBeNull();

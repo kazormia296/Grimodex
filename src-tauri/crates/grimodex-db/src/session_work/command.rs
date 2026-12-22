@@ -138,6 +138,10 @@ pub fn session_work_main(db: &Database, payload: Value) -> Result<Value> {
             status_reason,
         } => {
             let status = WorkTaskStatus::parse(status).ok_or(SessionWorkError::InvalidInput)?;
+            // AI の入口では完了を受け付けない。完了は作者が押す。
+            if status == WorkTaskStatus::Done {
+                return Err(SessionWorkError::InvalidInput);
+            }
             agent_set_task_status(
                 db,
                 project_id,
@@ -292,12 +296,18 @@ mod tests {
         call(
             json!({"op":"update_plan_agent", "update":{"kind":"raise_expects_write", "taskId":"a", "expectedTaskVersion":1}}),
         );
-        call(
-            json!({"op":"set_task_status_agent", "taskId":"b", "expectedTaskVersion":1, "status":"done"}),
-        );
+        // AI の入口は done を受け付けない。拒否で、手順は変わらない。
+        assert!(matches!(
+            session_work_main(
+                &db,
+                json!({"op":"set_task_status_agent", "projectId":"p", "chatSessionId":"chat", "taskId":"b", "expectedTaskVersion":1, "status":"done"}),
+            ),
+            Err(SessionWorkError::InvalidInput)
+        ));
         let plan = call(json!({"op":"read_plan"}));
         assert_eq!(plan["planId"], "plan");
-        assert_eq!(plan["tasks"][0]["doneBy"], "agent");
+        assert_eq!(plan["tasks"][0]["status"], "ready");
+        assert!(plan["tasks"][0]["doneBy"].is_null());
         assert_eq!(plan["tasks"][1]["expectsWrite"], true);
         for private in ["private-ref", "foreign", "other-ref", "closed"] {
             assert!(!plan.to_string().contains(private));
