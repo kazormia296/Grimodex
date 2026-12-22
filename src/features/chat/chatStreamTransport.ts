@@ -21,6 +21,7 @@ import type { AiAuditExecutionHandle } from "@/features/ai-audit/types";
 import { debugLog } from "@/lib/debugLog";
 import { invoke, listen } from "@/lib/tauri";
 import { AGENT_TOOL_STOP_CODE } from "@/../electron/shared/agentToolFailure";
+import { AI_REQUEST_STOPPED_BY_USER } from "@/../electron/shared/aiRequestStop";
 import type { ThinkingParams } from "./agent/modelLimits";
 import {
   chatAuditRouteCoverage,
@@ -471,7 +472,7 @@ export async function runStoppableAgentSend<T>(
     if (
       signal?.aborted &&
       error instanceof Error &&
-      error.message === "AI_REQUEST_STOPPED_BY_USER"
+      error.message === AI_REQUEST_STOPPED_BY_USER
     ) {
       const receipt = await aborting;
       await cancelAiAuditExecution(audit, {

@@ -1,6 +1,7 @@
 import { access } from "node:fs/promises";
 import path from "node:path";
 
+import { AI_REQUEST_STOPPED_BY_USER } from "../shared/aiRequestStop.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { productJourneyChronicleResponse } from "./productJourneyChronicleAi.js";
 
@@ -207,13 +208,13 @@ export function wrapBackendForProductJourneyAi(
         throw new Error("product journey Agent executionId is already active");
       }
       if (pendingAgentAborts.delete(executionId)) {
-        throw new Error("AI_REQUEST_STOPPED_BY_USER");
+        throw new Error(AI_REQUEST_STOPPED_BY_USER);
       }
 
       let aborted = false;
       let rejectAborted = (_error: Error) => {};
       let resolveQuiesced = () => {};
-      const abortError = new Error("AI_REQUEST_STOPPED_BY_USER");
+      const abortError = new Error(AI_REQUEST_STOPPED_BY_USER);
       const abortPromise = new Promise<never>((_resolve, reject) => {
         rejectAborted = reject;
       });

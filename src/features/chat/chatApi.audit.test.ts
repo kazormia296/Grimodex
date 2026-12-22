@@ -99,6 +99,7 @@ import { DEFAULT_AI_SETTINGS } from "./types";
 import { useAiSettingsStore } from "./store";
 import { debugLog } from "@/lib/debugLog";
 import { AGENT_TOOL_STOP_CODE } from "@/../electron/shared/agentToolFailure";
+import { AI_REQUEST_STOPPED_BY_USER } from "@/../electron/shared/aiRequestStop";
 
 const AGENT_PATHS = [
   "AI audit path: chat_agent_main",
@@ -317,6 +318,20 @@ describe("chat and Agent audit contracts", () => {
     controller.abort();
     rejectSend?.(new Error("D2A_EGRESS_DENIED: legacy-request-stopped"));
     await expect(send).rejects.toThrow("D2A_EGRESS_DENIED");
+    await expect(send).rejects.not.toHaveProperty("code", AGENT_TOOL_STOP_CODE);
+
+    expect(failMock).toHaveBeenCalledOnce();
+    expect(cancelMock).not.toHaveBeenCalled();
+  });
+
+  it("does not treat the exact stop marker as Stop while the signal has not fired", async () => {
+    invokeMock.mockRejectedValueOnce(new Error(AI_REQUEST_STOPPED_BY_USER));
+    const send = sendAgentMessageWithSignal(
+      "execution-stop-marker-without-signal",
+      new AbortController().signal,
+    );
+
+    await expect(send).rejects.toThrow(AI_REQUEST_STOPPED_BY_USER);
     await expect(send).rejects.not.toHaveProperty("code", AGENT_TOOL_STOP_CODE);
 
     expect(failMock).toHaveBeenCalledOnce();
