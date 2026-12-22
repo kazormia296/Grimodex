@@ -1696,11 +1696,12 @@ export function EditorPane({
         insertPos: abInline.insertPos ?? undefined,
         isCurrent,
       });
-      // 画面が 1 つのときは同期で返り、今までどおり閉じる。分割のときは両側の
-      // 保存を待つので、始められなければ閉じずに残す。
+      // 画面が 1 つのときは同期で返る。始められた時だけ閉じ、始められなければ閉じずに
+      // false を返す（採用文を失わないよう、A/B の窓は残る。対話側も false なら閉じない）。
+      // 分割のときは両側の保存を待つので、非同期で返り、同じ条件で閉じる。
       if (typeof started === "boolean") {
-        closeAbInline();
-        return;
+        if (started) closeAbInline();
+        return started;
       }
       return started.then((ok) => {
         if (ok) closeAbInline();
