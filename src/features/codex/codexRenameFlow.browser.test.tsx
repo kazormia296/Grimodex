@@ -13,6 +13,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
+import {
+  focusSummaryEnd,
+  summaryText,
+  isSummaryEditorDom,
+} from "./components/summaryField.testSupport";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
@@ -433,7 +438,8 @@ async function setup(width: number, options: SetupOptions = {}) {
     );
   const inDetail = (e: TiptapEditor) =>
     !!e.view.dom.closest('[data-testid="codex-detail-panel"]');
-  const detail = () => editors().find(inDetail);
+  const detail = () =>
+    editors().find((e) => inDetail(e) && !isSummaryEditorDom(e.view.dom));
   const central = () => editors().find((e) => !inDetail(e));
   const detailVisible = () =>
     !!detail() && detail()!.view.dom.getClientRects().length > 0;
@@ -465,8 +471,7 @@ async function setup(width: number, options: SetupOptions = {}) {
   };
   const nameField = () =>
     view.getByTestId("codex-detail-name") as HTMLTextAreaElement;
-  const summaryField = () =>
-    view.getByTestId("codex-detail-summary") as HTMLTextAreaElement;
+  const summaryField = () => view.getByTestId("codex-detail-summary");
 
   return {
     view,
@@ -764,7 +769,8 @@ describe("改名の波及の後の保存", () => {
         const spies = spyToasts();
         const s = await setup(WIDE);
         await s.centralReady(`start. ${OLD}`);
-        await userEvent.type(s.summaryField(), `${OLD} met`);
+        focusSummaryEnd(s.summaryField());
+        await userEvent.keyboard(`${OLD} met`);
         await s.typeAtEnd(s.central()!, " (C)");
         await commitName(s, NEW);
         expect(await waitDialog(8_000), logOf()).toBe(true);
@@ -776,7 +782,7 @@ describe("改名の波及の後の保存", () => {
             expect(s.central()!.state.doc.textContent).toBe(
               `start. ${NEW} (C)`,
             );
-            expect(s.summaryField().value).toBe(`${NEW} met`);
+            expect(summaryText(s.summaryField())).toBe(`${NEW} met`);
           },
           { timeout: 8_000 },
         );
@@ -784,7 +790,8 @@ describe("改名の波及の後の保存", () => {
         expect(dbText(), logOf()).toBe(`start. ${NEW} (C)`);
         expect(h.row!.name).toBe(NEW);
 
-        await userEvent.type(s.summaryField(), " X");
+        focusSummaryEnd(s.summaryField());
+        await userEvent.keyboard(" X");
         await s.typeAtEnd(s.central()!, " (Q)");
         await expectDb(`start. ${NEW} (C) (Q)`);
         await waitFor(() => expect(h.row!.summary).toBe(`${NEW} met X`));

@@ -18,6 +18,7 @@ import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
 import { useCallback } from "react";
 import { afterEach, describe, expect, it } from "vitest";
+import { isSummaryEditorDom } from "@/features/codex/components/summaryField.testSupport";
 
 const PROJECT_ID = "project-1";
 
@@ -554,7 +555,9 @@ describe("保存せず閉じた後に書き終わった保存", { timeout: 20_00
       const { view } = await openDetail(d, { bodyEditable: false });
       const detailEditor = () =>
         (
-          view.container.querySelector(".ProseMirror") as HTMLElement & {
+          Array.from(view.container.querySelectorAll(".ProseMirror")).find(
+            (el) => !isSummaryEditorDom(el),
+          ) as HTMLElement & {
             editor: TiptapEditor;
           }
         )?.editor;
@@ -605,7 +608,9 @@ describe("保存せず閉じた後に書き終わった保存", { timeout: 20_00
         : (await openDetail(d, { bodyEditable: false })).view;
       const detailEditor = () =>
         (
-          detail!.container.querySelector(".ProseMirror") as HTMLElement & {
+          Array.from(detail!.container.querySelectorAll(".ProseMirror")).find(
+            (el) => !isSummaryEditorDom(el),
+          ) as HTMLElement & {
             editor: TiptapEditor;
           }
         )?.editor;

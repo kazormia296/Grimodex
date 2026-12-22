@@ -8,6 +8,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
+import {
+  focusSummaryEnd,
+  isSummaryEditorDom,
+  summaryText,
+} from "./components/summaryField.testSupport";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
@@ -358,7 +363,8 @@ async function setup(width: number, options: { phase?: boolean } = {}) {
     );
   const inDetail = (e: TiptapEditor) =>
     !!e.view.dom.closest('[data-testid="codex-detail-panel"]');
-  const detail = () => editors().find(inDetail);
+  const detail = () =>
+    editors().find((e) => inDetail(e) && !isSummaryEditorDom(e.view.dom));
   const central = () => editors().find((e) => !inDetail(e));
   const detailVisible = () =>
     !!detail() && detail()!.view.dom.getClientRects().length > 0;
@@ -739,7 +745,7 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
         const s = await setup(WIDE);
         await s.centralReady("start.");
         await s.typeAtEnd(s.central()!, "(T1)");
-        await userEvent.type(s.view.getByTestId("codex-detail-summary"), "S1");
+        await typeBaseSummary(s, "S1");
         // 要約の保存が先に届いて版が進み、中央はまだ保存していない。
         await waitFor(() => expect(h.row!.summary).toBe("S1"), SAVED);
         expect(s.contentSaves()).toEqual([]);
@@ -768,7 +774,7 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
     async () => {
       const s = await setup(NARROW);
       await s.detailReady("start.");
-      await userEvent.type(s.view.getByTestId("codex-detail-summary"), "S1");
+      await typeBaseSummary(s, "S1");
       s.resize(WIDE);
       await waitFor(() => expect(s.central()).toBeDefined(), {
         interval: 10,
@@ -847,10 +853,9 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
       h.row = { ...h.row, summary: "external", version: 1 };
       s.resize(NARROW);
       await s.detailReady("start.");
-      expect(
-        (s.view.getByTestId("codex-detail-summary") as HTMLTextAreaElement)
-          .value,
-      ).toBe("external");
+      expect(summaryText(s.view.getByTestId("codex-detail-summary"))).toBe(
+        "external",
+      );
     },
     T,
   );
@@ -1049,17 +1054,17 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
       s.resize(NARROW);
       // 項目の行は読み終え、Phase の行の読込みを待っている間に要約を保存する。
       await sleep(300);
-      const summary = () =>
-        s.view.getByTestId("codex-detail-summary") as HTMLTextAreaElement;
-      await userEvent.type(summary(), "S1");
+      await typeBaseSummary(s, "S1");
       await waitFor(() => expect(h.row!.summary).toBe("S1"), SAVED);
       await sleep(200);
       expect(s.detailVisible()).toBe(false);
       h.holdPhaseRead = null;
       release();
       await s.detailReady("start.");
-      expect(summary().value).toBe("S1");
-      await userEvent.type(summary(), "S2");
+      expect(summaryText(s.view.getByTestId("codex-detail-summary"))).toBe(
+        "S1",
+      );
+      await typeBaseSummary(s, "S2");
       await s.typeAtEnd(s.detail()!, "(D1)");
       await waitFor(() => {
         expect(h.row!.summary).toBe("S1S2");
@@ -1268,13 +1273,12 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
       await s.centralReady("start.");
       await s.typeAtEnd(s.central()!, "(T1)");
       await waitFor(() => expect(dbText()).toBe("start.(T1)"), SAVED);
-      await userEvent.type(s.view.getByTestId("codex-detail-summary"), "S1");
+      await typeBaseSummary(s, "S1");
       s.resize(NARROW);
       await s.detailReady("start.(T1)");
-      expect(
-        (s.view.getByTestId("codex-detail-summary") as HTMLTextAreaElement)
-          .value,
-      ).toBe("S1");
+      expect(summaryText(s.view.getByTestId("codex-detail-summary"))).toBe(
+        "S1",
+      );
       await waitFor(() => expect(h.row!.summary).toBe("S1"), SAVED);
       // 版を進めない側の後も、本文を保存できる。
       await s.typeAtEnd(s.detail()!, "(D1)");
@@ -1290,7 +1294,7 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
       const s = await setup(WIDE);
       await s.centralReady("start.");
       await s.typeAtEnd(s.central()!, "(T1)");
-      await userEvent.type(s.view.getByTestId("codex-detail-summary"), "S1");
+      await typeBaseSummary(s, "S1");
       s.resize(NARROW);
       await s.detailReady("start.(T1)");
       await s.typeAtEnd(s.detail()!, "(D1)");
@@ -1401,6 +1405,14 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
   );
 });
 
+async function typeBaseSummary(
+  s: Awaited<ReturnType<typeof setup>>,
+  text: string,
+) {
+  focusSummaryEnd(s.view.getByTestId("codex-detail-summary"));
+  await userEvent.keyboard(text);
+}
+
 describe("幅を切り替える直前に打った、遅れて保存する欄", () => {
   type Setup = Awaited<ReturnType<typeof setup>>;
   const field = (s: Setup, id: string) =>
@@ -1408,7 +1420,7 @@ describe("幅を切り替える直前に打った、遅れて保存する欄", (
   const tab = (s: Setup, id: string) =>
     userEvent.click(s.view.getByTestId(`detail-tab-${id}`));
   const summaryState = (s: Setup) => ({
-    screen: field(s, "codex-detail-summary").value,
+    screen: summaryText(field(s, "codex-detail-summary")),
     db: h.row!.summary,
   });
   /** ほかの項目の、その場で保存する操作。着地すると未保存の印が消える。 */
@@ -1442,7 +1454,7 @@ describe("幅を切り替える直前に打った、遅れて保存する欄", (
     "要約を打ってすぐ狭くしても、画面と DB に残る",
     async () => {
       const s = await open(WIDE);
-      await userEvent.type(field(s, "codex-detail-summary"), "S1");
+      await typeBaseSummary(s, "S1");
       await narrowed(s);
       await sleep(2000);
       expect(summaryState(s)).toEqual({ screen: "S1", db: "S1" });
@@ -1455,7 +1467,7 @@ describe("幅を切り替える直前に打った、遅れて保存する欄", (
     "要約を打ち、ほかの項目を保存してすぐ%sにしても、要約が残る",
     async (direction) => {
       const s = await open(direction === "広→狭" ? WIDE : NARROW);
-      await userEvent.type(field(s, "codex-detail-summary"), "S1");
+      await typeBaseSummary(s, "S1");
       await changeContextMode(s);
       await tab(s, "details");
       if (direction === "広→狭") await narrowed(s);
@@ -1494,7 +1506,7 @@ describe("幅を切り替える直前に打った、遅れて保存する欄", (
       const wideFirst = start === "広い表示で打つ";
       const s = await open(wideFirst ? WIDE : NARROW);
       h.failText = true;
-      await userEvent.type(field(s, "codex-detail-summary"), "S1");
+      await typeBaseSummary(s, "S1");
       await changeContextMode(s);
       await tab(s, "details");
       if (!wideFirst) await widened(s);
@@ -1502,7 +1514,7 @@ describe("幅を切り替える直前に打った、遅れて保存する欄", (
       await sleep(1500);
       expect(summaryState(s)).toEqual({ screen: "S1", db: "" });
       h.failText = false;
-      await userEvent.type(field(s, "codex-detail-summary"), "{End}S2");
+      await typeBaseSummary(s, "S2");
       await waitFor(() => expect(h.row!.summary).toBe("S1S2"), SAVED);
     },
     T,
@@ -1518,7 +1530,7 @@ describe("幅を切り替える直前に打った、遅れて保存する欄", (
       await sleep(300);
       // 項目の行は読み終えている。ここからの保存は読んだ行に無い。
       h.failText = true;
-      await userEvent.type(field(s, "codex-detail-summary"), "S1");
+      await typeBaseSummary(s, "S1");
       await changeContextMode(s);
       await tab(s, "details");
       h.holdPhaseRead = null;
@@ -1543,7 +1555,7 @@ describe("幅を切り替える直前に打った、遅れて保存する欄", (
       await sleep(200);
       // 要約の書き切りは済み、メモの保存を待っている間に打つ。ほかの項目の保存は
       // この後に並び、着地すると未保存の印が消える。
-      await userEvent.type(field(s, "codex-detail-summary"), "S1");
+      await typeBaseSummary(s, "S1");
       await tab(s, "tracking");
       await userEvent.selectOptions(
         s.view.getByTestId("context-mode-selector"),

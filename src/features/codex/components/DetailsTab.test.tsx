@@ -1,6 +1,12 @@
 // @vitest-environment happy-dom
 import { type ComponentProps, useState } from "react";
 import {
+  appendSummary,
+  replaceSummary,
+  summaryText,
+  undoSummary,
+} from "./summaryField.testSupport";
+import {
   afterEach,
   beforeEach,
   describe,
@@ -234,10 +240,9 @@ const markedSummary = JSON.stringify({
   ],
 });
 
-function editAndRevert(field: HTMLTextAreaElement) {
-  const initial = field.value;
-  fireEvent.change(field, { target: { value: `${initial}甲` } });
-  fireEvent.change(field, { target: { value: initial } });
+function editAndRevert(field: HTMLElement) {
+  appendSummary(field, "甲");
+  undoSummary(field);
 }
 
 const workspace = { path: "/a", openRevision: 1 };
@@ -330,7 +335,7 @@ describe("DetailsTab Base の概要生成", () => {
     "詳細欄で空の文書を開いても生成ボタンとヒントを出さない (readOnly=%s)",
     (readOnly) => {
       renderSummary(base, "", readOnly);
-      expect(screen.getByTestId("codex-detail-summary")).toHaveValue("");
+      expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe("");
       expect(screen.queryByTestId(buttonId)).toBeNull();
       expect(screen.queryByText(hint())).toBeNull();
     },
@@ -339,8 +344,8 @@ describe("DetailsTab Base の概要生成", () => {
   it("文のある概要を消すとすぐ生成ボタンとヒントを出す", () => {
     renderSummary(base, "概要");
     const field = screen.getByTestId("codex-detail-summary");
-    expect(field).toHaveValue("概要");
-    fireEvent.change(field, { target: { value: "" } });
+    expect(summaryText(field)).toBe("概要");
+    replaceSummary(field, "");
     discardAllAutoSaves();
     expect(screen.getByTestId(buttonId)).toBeEnabled();
     expect(screen.getByText(hint())).toBeVisible();
@@ -362,7 +367,7 @@ describe("DetailsTab Base の概要生成", () => {
       );
       rerender(<CodexDetailContent {...props} center="none" />);
       expect(await screen.findByText(content)).toBeVisible();
-      expect(screen.getByTestId("codex-detail-summary")).toHaveValue("");
+      expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe("");
       expect.soft(screen.queryAllByTestId(buttonId)).toHaveLength(count);
       expect.soft(screen.queryAllByText(hint())).toHaveLength(count);
     },
@@ -385,14 +390,12 @@ describe("DetailsTab Base の概要生成", () => {
         onDelete={vi.fn()}
       />,
     );
-    const field = screen.getByTestId<HTMLTextAreaElement>(
-      "codex-detail-summary",
-    );
+    const field = screen.getByTestId("codex-detail-summary");
     editAndRevert(field);
     await act(async () => {
       await flushAllAutoSaves();
     });
-    expect(field).toHaveValue('{"type":"doc"}');
+    expect(summaryText(field)).toBe('{"type":"doc"}');
     expect(write).toHaveBeenCalledExactlyOnceWith(
       entry.id,
       { summary: '{"type":"doc"}' },
@@ -549,7 +552,9 @@ describe("DetailsTab Base の概要生成", () => {
     render(<Tab />);
     fireEvent.click(screen.getByTestId(buttonId));
     await waitFor(() =>
-      expect(screen.getByTestId("codex-detail-summary")).toHaveValue("概要"),
+      expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe(
+        "概要",
+      ),
     );
   });
 
@@ -563,9 +568,9 @@ describe("DetailsTab Base の概要生成", () => {
     render(<Tab />);
     fireEvent.click(screen.getByTestId(buttonId));
     const summary = screen.getByTestId("codex-detail-summary");
-    fireEvent.change(summary, { target: { value: "手入力" } });
+    replaceSummary(summary, "手入力");
     expect(screen.queryByTestId(buttonId)).toBeNull();
-    fireEvent.change(summary, { target: { value: "" } });
+    replaceSummary(summary, "");
     const button = screen.getByTestId(buttonId);
     expect(button).toBeDisabled();
     fireEvent.click(button);

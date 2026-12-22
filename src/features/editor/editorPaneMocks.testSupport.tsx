@@ -47,14 +47,22 @@ vi.mock("sonner", () => {
 vi.mock("@tiptap/react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@tiptap/react")>();
   const { useEffect } = await import("react");
+  const { summaryTestIds } =
+    await import("@/features/codex/components/summaryField.testSupport");
   return {
     ...actual,
     useEditor: (config: Record<string, unknown>, deps?: unknown[]) => {
       const editor = actual.useEditor(config as never, deps as never);
+      const props = config.editorProps as
+        | { attributes?: Record<string, string> }
+        | undefined;
+      const summary = summaryTestIds.has(
+        props?.attributes?.["data-testid"] ?? "",
+      );
       useEffect(() => {
-        if (editor && !paneMockState.editors.includes(editor))
+        if (!summary && editor && !paneMockState.editors.includes(editor))
           paneMockState.editors.push(editor);
-      }, [editor]);
+      }, [editor, summary]);
       return editor;
     },
   };

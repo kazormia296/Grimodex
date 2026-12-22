@@ -12,6 +12,11 @@ import {
 } from "@testing-library/react";
 import { getTableColumns, getTableName } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  isSummaryEditorDom,
+  replaceSummary,
+  summaryText,
+} from "./components/summaryField.testSupport";
 import type { Editor } from "@tiptap/core";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -391,8 +396,7 @@ afterEach(() => {
 
 const nameInput = () =>
   screen.getByTestId("codex-detail-name") as HTMLInputElement;
-const summaryInput = () =>
-  screen.getByTestId("codex-detail-summary") as HTMLTextAreaElement;
+const summaryInput = () => screen.getByTestId("codex-detail-summary");
 const toasts = () =>
   toast
     .getHistory()
@@ -406,8 +410,11 @@ const getTab = (index: 1 | 2) =>
 const host = () =>
   document.querySelector<HTMLElement>('[data-editor-group="0"]')!;
 const editorIn = (container: HTMLElement) =>
-  container.querySelector<HTMLElement & { editor?: Editor }>(".ProseMirror")
-    ?.editor;
+  Array.from(
+    container.querySelectorAll<HTMLElement & { editor?: Editor }>(
+      ".ProseMirror",
+    ),
+  ).find((el) => !isSummaryEditorDom(el))?.editor;
 const central = () => editorIn(host());
 const body = (value: unknown) =>
   JSON.parse(String(value || "{}")).content?.[0]?.content?.[0]?.text ?? "";
@@ -531,7 +538,7 @@ async function open(surface: Surface) {
 
 async function edit(surface: Surface, value = draft) {
   if (surface === "summary") {
-    fireEvent.change(summaryInput(), { target: { value } });
+    replaceSummary(summaryInput(), value);
   } else if (surface === "central") {
     await typeEditor(central()!, value);
   } else {
@@ -712,10 +719,12 @@ it.each(["name", "aliases", "readings", "summary"] as const)(
                 ? "codex-hero-reading-input"
                 : "aliases-input",
             );
-    fireEvent.change(input, { target: { value: draft } });
+    if (field === "summary") replaceSummary(input, draft);
+    else fireEvent.change(input, { target: { value: draft } });
     await undo();
     expect(input).toBeInTheDocument();
-    expect(input).toHaveValue(draft);
+    if (field === "summary") expect(summaryText(input)).toBe(draft);
+    else expect(input).toHaveValue(draft);
     if (field === "summary") {
       await flush();
       expect(row()).toMatchObject({
@@ -984,7 +993,9 @@ it("cannot overwrite restored summary with a delayed generated summary", async (
   await act(async () => {
     reply.resolve("late AI summary");
   });
-  await waitFor(() => expect(summaryInput()).toHaveValue("late AI summary"));
+  await waitFor(() =>
+    expect(summaryText(summaryInput())).toBe("late AI summary"),
+  );
   await act(async () => {
     await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
   });
@@ -1370,11 +1381,13 @@ it.each([
                   ? "aliases-input"
                   : "codex-hero-reading-input",
               );
-  if (input) fireEvent.change(input, { target: { value: draft } });
+  if (field === "summary") replaceSummary(input!, draft);
+  else if (input) fireEvent.change(input, { target: { value: draft } });
   else await edit("central");
   const operation = field === "title" || field === "aliases" ? "type" : "name";
   await applyOutsideWrite(operation);
-  if (input) expect(input).toHaveValue(draft);
+  if (field === "summary") expect(summaryText(input!)).toBe(draft);
+  else if (input) expect(input).toHaveValue(draft);
   else expect(central()?.getText()).toBe(draft);
   if (field === "central" || field === "summary") {
     await flush();
