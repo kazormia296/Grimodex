@@ -180,14 +180,14 @@ describe("prepareRelationPathSend", () => {
 
   const sameName = new Map(entryNames).set("z", "アキ");
   const differentTypes = new Map([
-    ["a", "人物"],
+    ["a", "キャラクター"],
     ["z", "場所"],
   ]);
 
   it("同名で種類が違う二項目には種類だけを添える", () => {
     expect(
       textFor({ entryNames: sameName, entryTypeLabels: differentTypes }),
-    ).toBe("アキ（場所）はアキ（人物）の知人。");
+    ).toBe("アキ（場所）はアキ（キャラクター）の知人。");
     expect(
       textFor({
         lang: "en",
@@ -222,21 +222,21 @@ describe("prepareRelationPathSend", () => {
     );
   });
 
-  it("同名三項目のうち人物二人だけに番号を付け、どの文でも同じ表記にする", () => {
+  it("同名三項目のうちキャラクター二人だけに番号を付け、どの文でも同じ表記にする", () => {
     const selected = {
       ...twoHops,
       entryNames: new Map(entryNames).set("s", "アキ").set("h", "アキ"),
       entryTypeLabels: new Map([
-        ["h", "人物"],
+        ["h", "キャラクター"],
         ["s", "場所"],
-        ["a", "人物"],
+        ["a", "キャラクター"],
       ]),
     };
     expect(textFor(selected)).toBe(
-      "アキ（場所）はアキ（人物・1）の弟子。アキ（場所）とアキ（人物・2）は友人。",
+      "アキ（場所）はアキ（キャラクター・1）の弟子。アキ（場所）とアキ（キャラクター・2）は友人。",
     );
     expect(textFor({ ...selected, lang: "en" })).toBe(
-      "アキ (場所) is アキ (人物 1)'s 弟子. アキ (人物 2) is アキ (場所)'s 友人.",
+      "アキ (場所) is アキ (キャラクター 1)'s 弟子. アキ (キャラクター 2) is アキ (場所)'s 友人.",
     );
   });
 
@@ -248,8 +248,23 @@ describe("prepareRelationPathSend", () => {
     ).toBe(shown.text);
   });
 
+  it("道の外に同名・同種の項目と関係を足しても日英の文が変わらない", () => {
+    const before = { entryNames: sameName, entryTypeLabels: differentTypes };
+    const added = row("8", "a", "outside", "友人");
+    const after = {
+      entryNames: new Map(sameName).set("outside", "アキ"),
+      entryTypeLabels: new Map(differentTypes).set("outside", "キャラクター"),
+      relationDisplays: new Map(input.relationDisplays).set(added.id, added),
+    };
+    for (const lang of ["ja", "en"] as const) {
+      expect
+        .soft(textFor({ ...after, lang }))
+        .toBe(textFor({ ...before, lang }));
+    }
+  });
+
   it.each([
-    new Map([["a", "人物"]]),
+    new Map([["a", "キャラクター"]]),
     new Map(differentTypes).set("z", ""),
     new Map(differentTypes).set("z", " \r\n\u0000　"),
   ])(
