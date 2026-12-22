@@ -68,6 +68,9 @@ pub mod policy;
 // C2・C3 の診断用。保存・起動経路には接続しない。
 #[cfg_attr(not(test), allow(dead_code))]
 mod projection_range_plan;
+// 場面の旧い出典の位置を text に対応づける。
+#[cfg_attr(not(test), allow(dead_code))]
+mod scene_pm_positions;
 pub mod snapshots;
 // 製品の入口には接続せず、後続の投影計画からだけ使う。
 #[cfg_attr(not(test), allow(dead_code))]
