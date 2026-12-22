@@ -8,6 +8,7 @@ import {
 } from "../shared/mastraAgentTurnWire.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import { deferred } from "../test-fixtures/deferred.js";
+import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import {
   agentAuthorityRequestId,
   consumeAndBindAgentAuthorityCapability,
@@ -72,6 +73,14 @@ export function fixture(
     >
   > = {},
 ) {
+  const callerIdentity: MainIssuedCallerIdentity = {
+    profileId: "profile",
+    callerId: "caller",
+    callerEpoch: 1,
+    senderId: 7,
+    workspaceId: "/fixture",
+    sessionId: "session",
+  };
   const context = {
     sender: Object.assign(new EventEmitter(), {
       id: 7,
@@ -82,14 +91,7 @@ export function fixture(
       webContents: {},
       isDestroyed: (): boolean => false,
     }),
-    callerIdentity: {
-      profileId: "profile",
-      callerId: "caller",
-      callerEpoch: 1,
-      senderId: 7,
-      workspaceId: "/fixture",
-      sessionId: "session",
-    },
+    callerIdentity,
   };
   let sends = 0;
   let written = 0;

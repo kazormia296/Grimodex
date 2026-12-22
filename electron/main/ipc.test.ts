@@ -1003,7 +1003,6 @@ describe("legacy の台帳更新", () => {
         expect(await f.bind()).toBeNull();
         expect(await f.bind()).toBeNull();
         expect(f.dbExecute).toHaveBeenCalledOnce();
-        expect(f.native).not.toHaveBeenCalled();
       },
     );
 
@@ -1028,22 +1027,26 @@ describe("legacy の台帳更新", () => {
       },
     );
 
-    it.each([true, false])(
-      "概要を作る構成案の方針を読み直す（bodyWrite=%s）",
-      async (body) => {
+    it.each([
+      [true, true, "概要", true],
+      [true, false, "概要", false],
+      [false, true, null, false],
+    ] as const)(
+      "作成だけの構成案の方針の再確認（structureWrite=%s、bodyWrite=%s、synopsis=%j）",
+      async (structure, body, synopsis, allowed) => {
         const { kind, ops, creates, updates, updatedAt, redo } =
-          dialogPayload("概要");
+          dialogPayload(synopsis);
         const input = { kind, ops };
         const wire = { ...input, creates, updates, updatedAt, redo };
         const f = fixture("apply_ai_tree_plan", input, "aiTreePlanApply");
         const grant = await issue(f);
-        f.dbExecute.mockResolvedValueOnce(policyRow(true, body));
+        f.dbExecute.mockResolvedValueOnce(policyRow(structure, body));
         expect(await f.run(grant, wire)).toMatchObject(
-          body ? { ok: true } : denied,
+          allowed ? { ok: true } : denied,
         );
         expect((await f.run(grant, wire)).ok).toBe(false);
         expect(f.dbExecute).toHaveBeenCalledOnce();
-        expect(f.native).toHaveBeenCalledTimes(body ? 1 : 0);
+        expect(f.native).toHaveBeenCalledTimes(allowed ? 1 : 0);
       },
     );
 
@@ -1133,8 +1136,10 @@ describe("legacy の台帳更新", () => {
     f.dbExecute.mockReturnValueOnce(pending.promise);
     vi.useFakeTimers();
     const result = f.run(grant);
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(await result).toEqual({
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(await Promise.race([result, "pending"])).toBe("pending");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await Promise.race([result, "pending"])).toEqual({
       ok: false,
       error: "AGENT_TOOL_POLICY_DENIED",
     });

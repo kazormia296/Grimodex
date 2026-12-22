@@ -1,6 +1,8 @@
 import { expect, it, vi } from "vitest";
 import { MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX } from "../shared/mastraAgentTurnWire.js";
 import { deferred } from "../test-fixtures/deferred.js";
+import { nativeSqlPolicyV3 } from "./d2aSqlPolicyFixture.js";
+import { createProfileEgressGate } from "./profileEgress.js";
 import {
   fixture,
   projectId,
@@ -44,6 +46,41 @@ const help = {
   input: { id: "topic:layout.presets" },
 } as const;
 
+async function workspaceGate(h: ReturnType<typeof fixture>) {
+  const gate = await createProfileEgressGate({
+    ...h.backend,
+    initializeProfileEgress: async () =>
+      JSON.stringify({
+        profileId: "profile",
+        callerEpoch: 1,
+        restricted: false,
+        handlesInvalidated: false,
+        inFlightStopped: true,
+        sqlPolicy: nativeSqlPolicyV3(),
+      }),
+    registerProfileEgressCaller: vi.fn(),
+    invalidateProfileEgressCallers: vi.fn(),
+  });
+  // Open の結果が先に届き、同じ workspace の通知だけを待っている状態。
+  gate.observeWorkspaceOpenResult?.(
+    {
+      status: "ready",
+      lifecycle: {
+        schemaVersion: 1,
+        revision: 1,
+        status: "ready",
+        activation: "ready",
+        bindingToken: "first",
+      },
+    },
+    "/first",
+  );
+  h.context.callerIdentity = gate.issueCallerIdentity(h.context.sender.id);
+  expect(h.context.callerIdentity.workspaceId).toBe("/first");
+  h.profile.isIssuedCallerIdentity = gate.isIssuedCallerIdentity.bind(gate);
+  return gate;
+}
+
 it.each([
   "送信元",
   "窓",
@@ -56,6 +93,7 @@ it.each([
   "書込みの方針を待つ間の変化（%s）で書き込まず、許可は再利用できない",
   async (changed) => {
     const h = fixture([writes[0]!]);
+    const gate = changed === "workspace" ? await workspaceGate(h) : null;
     const pending = deferred<string>();
     const entered = deferred<void>();
     const dbExecute = vi
@@ -81,23 +119,23 @@ it.each([
       );
       if (changed === "送信元") h.context.sender.isDestroyed = () => true;
       if (changed === "窓") h.context.win.isDestroyed = () => true;
-      if (changed === "workspace")
-        h.context.callerIdentity = {
-          ...h.context.callerIdentity,
-          workspaceId: "/second",
-        };
+      gate?.observeBackendEvent?.("workspace:opened", { path: "/second" });
       if (changed === "profile") h.profile.activating = true;
       if (changed === "caller identity")
         h.profile.isIssuedCallerIdentity = () => false;
       if (changed === "上限超過") {
-        await vi.advanceTimersByTimeAsync(10_000);
+        const binding = h.bindWriteCapability.mock.results[0]!.value;
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(await Promise.race([binding, "pending"])).toBe("pending");
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await Promise.race([binding, "pending"])).toBeNull();
         vi.useRealTimers();
       } else {
         pending.resolve(h.policyRow(changed !== "方針の拒否"));
       }
       const denied = changed === "上限超過" || changed === "方針の拒否";
       if (denied || changed === "窓") {
-        if (denied)
+        if (changed === "方針の拒否")
           await expect(
             h.bindWriteCapability.mock.results[0]!.value,
           ).resolves.toBeNull();
@@ -113,6 +151,13 @@ it.each([
             ],
           },
         });
+      } else if (gate) {
+        await expect(started).rejects.toThrow(
+          /MASTRA_AGENT_TURN_ABORTED: workspace-switch/,
+        );
+        expect(gate.issueCallerIdentity(h.context.sender.id).workspaceId).toBe(
+          "/second",
+        );
       } else {
         await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_ABORTED/);
       }
