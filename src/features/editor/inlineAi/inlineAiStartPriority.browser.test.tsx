@@ -30,15 +30,22 @@ import {
   encodeDocumentKey,
 } from "../document/documentKey";
 import { EditorPane } from "../EditorPane";
-import { _resetRetainedEditorRecoveryDraftsForTests } from "../editorSaveRegistry";
+import {
+  _resetRetainedEditorRecoveryDraftsForTests,
+  saveDocument,
+} from "../editorSaveRegistry";
 import { useEditorStore } from "../editorStore";
 import type { SaveSceneBodyBundlePayload } from "../sceneBodyBundleApi";
+import { repairTabGroups } from "../tabGroupInvariant";
 import { useTabStore } from "../tabStore";
+import { getSplitSceneEditors } from "./editorDocumentRegistry";
 import { useAgentProseStaging } from "./useAgentProseStaging";
 import { useInlineAiDiff } from "./useInlineAiDiff";
 import { useInlineAiStore } from "./inlineAiStore";
 import { proseRevertWatch } from "./proseRevertWatch";
 
+vi.mock("../tabGroupInvariant", { spy: true });
+vi.mock("../editorSaveRegistry", { spy: true });
 vi.mock("@/features/agent-writes/prose", async (original) => ({
   ...(await original<typeof import("@/features/agent-writes/prose")>()),
   loadLatestProposedProse: vi.fn(),
@@ -158,6 +165,7 @@ afterEach(() => {
   prepareSaveCalled.mockClear();
   saveWait?.reply.release();
   saveWait = undefined;
+  vi.mocked(repairTabGroups).mockReset();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -223,7 +231,7 @@ const nextProposal = {
 const originalText = "窓が開いていた。";
 const projectId = "project-priority";
 
-async function acceptProposal() {
+async function acceptProposal(split = false) {
   const reply = gate();
   const requested = gate();
   const writes: string[] = [];
@@ -362,11 +370,12 @@ async function acceptProposal() {
     .mockResolvedValue(null)
     .mockResolvedValueOnce(nextProposal)
     .mockResolvedValueOnce(nextProposal);
-  render(
+  const { unmount } = render(
     <EditorPane
       nodeId={scene.id}
       contentType="scene"
       groupIndex={0}
+      inputProjectionAuthority={split ? "workspace" : "standalone"}
       onFocus={() => {}}
     />,
   );
@@ -387,6 +396,7 @@ async function acceptProposal() {
     requested,
     writes,
     holdsAtWrite,
+    unmount,
     data: () => ({ status, body }),
   };
 }
@@ -651,6 +661,85 @@ it.each([
       readReply.release();
       stopWatchingDisplay();
       stopWatchingHold();
+    }
+  },
+);
+
+it.each(["相手", "開始元"])(
+  "同じ場面の分割表示で%sが離れたときの再提示",
+  async (leaving) => {
+    const pane = await acceptProposal(true);
+    // 同じ場面を両面に表示する条件だけを固定する。
+    vi.mocked(repairTabGroups).mockImplementation((_prev, next) => next);
+    act(() => {
+      useTabStore.setState({
+        secondaryTabs: useTabStore.getState().tabs,
+        secondaryActiveTabId: scope.sceneId,
+        secondaryGroupOpen: true,
+        activeGroupIndex: 0,
+      });
+    });
+    const peer = render(
+      <EditorPane
+        nodeId={scope.sceneId}
+        contentType="scene"
+        groupIndex={1}
+        inputProjectionAuthority="workspace"
+        onFocus={() => {}}
+      />,
+    );
+    await waitFor(() =>
+      expect(getSplitSceneEditors(scope.documentKey)).toHaveLength(2),
+    );
+    vi.mocked(saveDocument).mockClear();
+    const read = gate();
+    load.mockImplementation(async () => {
+      await read.promise;
+      return nextProposal;
+    });
+    const shown: (string | null)[] = [];
+    const unsubscribe = useInlineAiStore.subscribe((next, previous) => {
+      if (next.status === "diffShown" && previous.status !== "diffShown")
+        shown.push(next.stagingId);
+    });
+    try {
+      await keyStart(pane.editor);
+      await pane.requested.promise;
+      expect(pane.holdsAtWrite).toEqual([nextProposal.stagingId]);
+      const hold = state().reproposalHold!;
+      expect(hold.scope.groupIndex).toBe(0);
+      expect(saveDocument).toHaveBeenCalledOnce();
+      if (leaving === "相手") {
+        await pressGenerate(pane.editor);
+        expect(saveDocument).toHaveBeenCalledOnce();
+        peer.unmount();
+        act(() => useTabStore.setState({ secondaryGroupOpen: false }));
+      }
+      await act(async () => pane.reply.release());
+      expect(saveDocument).toHaveBeenCalledTimes(leaving === "相手" ? 2 : 1);
+      expect(state().reproposalHold).toBe(hold);
+      expect(shown).toEqual([]);
+      if (leaving === "開始元") {
+        pane.unmount();
+        expect(state().reproposalHold).toBeNull();
+        expect(state().lastReleaseReason).toBe("left-scene");
+      }
+      await act(async () => read.release());
+      if (leaving === "相手") {
+        await waitFor(() => expect(shown).toEqual([nextProposal.stagingId]));
+        expect(state().lastReleaseReason).toBe("shown");
+        expect(saveDocument).toHaveBeenCalledTimes(2);
+      } else expect(shown).toEqual([]);
+      expect(generateInlineAi).not.toHaveBeenCalled();
+      expect(state().reproposalHold).toBeNull();
+      expect(pane.writes).toEqual([
+        "agent_apply_prose_stage",
+        "agent_revert_prose_stage",
+      ]);
+    } finally {
+      pane.reply.release();
+      read.release();
+      unsubscribe();
     }
   },
 );

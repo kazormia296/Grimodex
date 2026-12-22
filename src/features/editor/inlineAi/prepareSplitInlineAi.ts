@@ -100,6 +100,7 @@ export async function prepareSplitInlineAi(
   projectionIsCurrent: () => boolean,
   inputIsFresh: () => boolean,
   start: () => boolean,
+  beforeSave?: () => boolean,
 ): Promise<StartFailure | null> {
   const encoded = encodeDocumentKey(key);
   const current = () =>
@@ -127,6 +128,7 @@ export async function prepareSplitInlineAi(
       current() &&
       idle() &&
       !getSplitSceneEditors(encoded).some(isEditorComposing);
+    if (beforeSave && !beforeSave()) return null;
     try {
       await saveDocument(key, canSave);
     } catch {

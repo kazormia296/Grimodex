@@ -65,6 +65,9 @@ import { dispatchAsOneUndoStep } from "./dispatchAsOneUndoStep";
 import { rangeHoldsText, stopInlineAiAfterDrift } from "./inlineAiDrift";
 
 const SAVE_TIMEOUT_MS = 10_000;
+type SplitPriority = {
+  release(reason: "save-failed" | "scope-changed" | "suppressed"): void;
+};
 export type PrepareInlineAiSave = (
   canSave: () => boolean,
 ) => ReturnType<AutoSave["prepare"]>;
@@ -205,7 +208,12 @@ export function useInlineAiDiff(
   splitSceneKey?: DocumentKey | null,
   prepareSave?: PrepareInlineAiSave,
 ) {
-  const prepareRef = useRef(prepareSave);
+  const prepareRef = useRef<
+    | (PrepareInlineAiSave & {
+        acquireSplit?: () => SplitPriority | "deferred" | null | undefined;
+      })
+    | undefined
+  >(prepareSave);
   const pendingStart = useRef<(() => void) | null>(null);
   useLayoutEffect(() => {
     prepareRef.current = prepareSave;
@@ -373,6 +381,7 @@ export function useInlineAiDiff(
         });
       };
       if (splitKey && inputSnapshot) {
+        let hold: SplitPriority | undefined;
         const failure = await prepareSplitInlineAi(
           editor,
           splitKey,
@@ -389,10 +398,25 @@ export function useInlineAiDiff(
               )) &&
             !isAiFeatureBlockedByPolicy("bodyWrite") &&
             !isWriteRestrictedByLicense(),
-          start,
+          // 保持中は通常生成を始めず、取消通知を受けたペインに表示を任せる。
+          () => !!hold || start(),
+          () => {
+            if (hold) return true;
+            const priority = prepareRef.current?.acquireSplit?.();
+            if (priority === "deferred" || priority === null) return false;
+            hold = priority;
+            return true;
+          },
         );
         if (gridBusy) return;
         if (failure) {
+          hold?.release(
+            failure === "save"
+              ? "save-failed"
+              : failure === "changed"
+                ? "scope-changed"
+                : "suppressed",
+          );
           notifySplitInlineAiFailure(failure);
           return;
         }
